@@ -1,0 +1,275 @@
+"""开发监控接口只使用临时日志和进程内 ASGI 客户端。"""
+
+import asyncio
+import json
+import logging
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.types import Message, Scope
+
+from backend.config import DevelopmentLogSettings, DevelopmentSettings
+from core.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
+from core.monitor.backend import create_app
+from core.monitor.backend.event_feed import EventFeed
+from core.roles import Role
+
+_ORIGIN = "http://127.0.0.1:8765"
+
+
+def _line(event: str = "request.started", **fields: object) -> bytes:
+    row = {
+        "timestamp": "2026-12-16T09:00:00+08:00",
+        "request_id": "task-1",
+        "level": "INFO",
+        "event": event,
+        **fields,
+    }
+    return json.dumps(row).encode() + b"\n"
+
+
+def test_reads_configured_development_log(tmp_path: Path) -> None:
+    settings = DevelopmentSettings(logging=DevelopmentLogSettings(directory=tmp_path))
+    configure_llm_logging(settings.logging)
+    try:
+        with request_context("task-5"):
+            log_event("agent.created", "PRIVATE", role=Role.TEST_ENGINEER, stage="agent")
+        with patch(
+            "core.monitor.backend.monitor_api.get_development_settings", return_value=settings
+        ):
+            app = create_app(static_directory=tmp_path / "dist")
+        with TestClient(app, base_url=_ORIGIN) as client:
+            response = client.get("/api/events")
+            assert "PRIVATE" not in response.text
+            (event,) = response.json()["events"]
+            assert event["request_id"] == "task-5" and event["role"] == "test_engineer"
+            assert event["event"] == "agent.created" and event["stage"] == "agent"
+    finally:
+        shutdown_llm_logging()
+
+
+def test_snapshot_orders_archives_and_rebuilds_safe_messages(tmp_path: Path) -> None:
+    logs = tmp_path / "logs"
+    with TestClient(create_app(logs, tmp_path / "dist"), base_url=_ORIGIN) as client:
+        assert "npm run build" in client.get("/").text
+        assert client.get("/api/events").json() == {
+            "events": [],
+            "skipped": 0,
+            "truncated": False,
+            "source": "empty",
+        }
+        assert not logs.exists()
+        logs.mkdir()
+        (logs / "llm.jsonl.2026-12-15").write_bytes(
+            _line("agent.created", role="backend_developer")
+        )
+        (logs / "llm.jsonl.2026-12-14").write_bytes(_line(request_id="-"))
+        (logs / "llm.jsonl.2026-12-32").write_bytes(_line("agent.failed"))
+        (logs / "other.jsonl").write_bytes(_line("agent.failed"))
+        active = logs / "llm.jsonl"
+        original = (
+            _line(
+                "tool.completed",
+                tool="command_execution",
+                item_id="item_42",
+                message="PRIVATE",
+                command="PRIVATE",
+                stack="PRIVATE",
+                error="PRIVATE",
+                path="PRIVATE",
+                elapsed_ms=2.5,
+                authorized=False,
+                input_tokens=82,
+            )
+            + _line("PRIVATE")
+            + _line(item_id="PRIVATE")
+            + _line(input_tokens=-1)
+            + _line(request_id="../PRIVATE")
+            + _line(tool="PRIVATE")
+            + _line(status="PRIVATE")
+            + _line(stage="PRIVATE")
+            + _line(sandbox="PRIVATE")
+            + _line(intent="PRIVATE")
+            + _line(timestamp="PRIVATE")
+            + _line(message="x" * 65536)
+            + b"\x80bad-json\n"
+            + _line("request.finished")[:-1]
+        )
+        active.write_bytes(original)
+        response = client.get("/api/events", headers={"Origin": _ORIGIN})
+        assert response.status_code == 200 and "PRIVATE" not in response.text
+        assert response.headers["Cache-Control"] == "no-store"
+        batch = response.json()
+        assert batch["source"] == "ready" and batch["skipped"] == 12
+        first, second, last = batch["events"]
+        assert first["request_id"] == "-"
+        assert second["role"] == "backend_developer"
+        assert last == {
+            "event": "tool.completed",
+            "message": "工具调用完成",
+            "request_id": "task-1",
+            "timestamp": "2026-12-16T09:00:00+08:00",
+            "level": "INFO",
+            "tool": "command_execution",
+            "item_id": "item_42",
+            "elapsed_ms": 2.5,
+            "authorized": False,
+            "input_tokens": 82,
+        }
+        assert active.read_bytes() == original
+
+
+def test_only_local_read_only_access(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("monitor", encoding="utf-8")
+    (dist / "llm.jsonl").write_bytes(_line(message="PRIVATE"))
+    (dist / "assets").mkdir()
+    (dist / "assets" / "index-example.js").write_text("monitor()", encoding="utf-8")
+    caplog.set_level(logging.INFO, logger="uvicorn.monitor")
+    with TestClient(create_app(tmp_path / "logs", dist), base_url=_ORIGIN) as client:
+        assert client.get("/").text == "monitor"
+        navigation = {
+            "Sec-Fetch-Site": "cross-site",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "document",
+        }
+        assert client.get("/", headers=navigation).text == "monitor"
+        assert client.get("/api/events", headers=navigation).status_code == 403
+        assert client.get("/assets/index-example.js").text == "monitor()"
+        assert client.get("/llm.jsonl").status_code == 404
+        assert client.get("/docs").status_code == 404
+        assert client.post("/api/events").status_code == 405
+        for route in ("/api/events", "/api/stream"):
+            assert client.get(route + "?path=PRIVATE").status_code == 400
+            for headers in (
+                {"Host": "localhost.example.org"},
+                {"Origin": "http://127.0.0.1:9999"},
+                {"Origin": "null"},
+                {"Sec-Fetch-Site": "cross-site"},
+            ):
+                assert client.get(route, headers=headers).status_code == 403
+    messages = [r.message for r in caplog.records if r.name == "uvicorn.monitor"]
+    assert any("route=/api/events | status=400" in m for m in messages)
+    assert all("PRIVATE" not in m for m in messages)
+
+
+def test_unavailable_link_does_not_disclose_target_and_recovers(tmp_path: Path) -> None:
+    private = tmp_path / "other"
+    private.write_bytes(_line(request_id="PRIVATE"))
+    active = tmp_path / "llm.jsonl"
+    active.hardlink_to(private)
+    with TestClient(create_app(tmp_path, tmp_path / "dist"), base_url=_ORIGIN) as client:
+        response = client.get("/api/events")
+        assert response.json()["source"] == "unavailable"
+        assert response.json()["events"] == [] and "PRIVATE" not in response.text
+        active.unlink()
+        active.write_bytes(_line())
+        assert client.get("/api/events").json()["source"] == "ready"
+
+
+def test_feed_handles_partial_lines_reconnection_and_rotation(tmp_path: Path) -> None:
+    active = tmp_path / "llm.jsonl"
+    active.write_bytes(_line())
+    feed = EventFeed(tmp_path)
+    first = feed.read()
+    assert first and first[1] == "snapshot"
+    with patch("core.monitor.backend.event_feed._LogFile.read_from", side_effect=AssertionError):
+        assert feed.read(first[0]) is None
+    with active.open("ab") as file:
+        file.write(_line("request.finished")[:-1])
+    assert feed.read(first[0]) is None
+    with active.open("ab") as file:
+        file.write(b"\nbad\n")
+    delta = feed.read(first[0])
+    assert delta and delta[1] == "append" and delta[2].skipped == 1
+    assert [item.event for item in delta[2].events] == ["request.finished"]
+    reconnect = feed.read()
+    assert reconnect and reconnect[1] == "snapshot" and len(reconnect[2].events) == 2
+
+    archive = tmp_path / "llm.jsonl.2026-12-15"
+    active.rename(archive)
+    active.write_bytes(_line("agent.started"))
+    rotated = feed.read(delta[0])
+    assert rotated and rotated[1] == "snapshot" and len(rotated[2].events) == 3
+    active.write_bytes(_line("tool.started") + _line("tool.completed"))
+    rewritten = feed.read(rotated[0])
+    assert rewritten and rewritten[1] == "snapshot" and len(rewritten[2].events) == 4
+    archive.unlink()
+    reduced = feed.read(rewritten[0])
+    assert reduced and reduced[1] == "snapshot" and len(reduced[2].events) == 2
+    active.write_bytes(b"")
+    cleared = feed.read(reduced[0])
+    assert cleared and cleared[1] == "snapshot" and cleared[2].source == "empty"
+
+
+def test_recent_window_and_incremental_updates_are_bounded(tmp_path: Path) -> None:
+    active = tmp_path / "llm.jsonl"
+    active.write_bytes(b"".join(_line(request_id=str(i)) for i in range(4001)))
+    feed = EventFeed(tmp_path)
+    window = feed.read()
+    assert window and window[2].truncated and len(window[2].events) == 4000
+    assert window[2].events[0].request_id == "1"
+    with active.open("ab") as file:
+        file.write(_line(request_id="4001"))
+    delta = feed.read(window[0])
+    assert delta and delta[1] == "append" and len(delta[2].events) == 1
+    with active.open("ab") as file:
+        file.write(b"invalid\n")
+    reset = feed.read(delta[0])
+    assert reset and reset[1] == "snapshot" and reset[2].skipped == 1
+    assert len(reset[2].events) == 3999 and reset[2].events[-1].request_id == "4001"
+
+
+@pytest.mark.parametrize("stop_server", [False, True])
+def test_sse_snapshot_append_and_disconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_server: bool
+) -> None:
+    # 直接驱动 ASGI，避免普通测试客户端等到无限事件流结束才交付数据。
+    monkeypatch.setattr("core.monitor.backend.monitor_api._POLL_SECONDS", 0.01)
+    shutting_down = asyncio.Event()
+    app = create_app(tmp_path, tmp_path / "dist", should_stop=shutting_down.is_set)
+    active = tmp_path / "llm.jsonl"
+    active.write_bytes(_line())
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "scheme": "http",
+        "method": "GET",
+        "path": "/api/stream",
+        "query_string": b"",
+        "headers": [(b"host", b"localhost")],
+        "server": ("localhost", 80),
+        "client": ("127.0.0.1", 9000),
+    }
+    frames: list[tuple[str, str]] = []
+    stopped = asyncio.Event()
+
+    async def receive() -> Message:
+        await stopped.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+            assert b"text/event-stream" in dict(message["headers"])[b"content-type"]
+        elif body := message.get("body"):
+            frame = dict(line.split(": ", 1) for line in body.decode().splitlines() if ": " in line)
+            if "event" not in frame:
+                return
+            payload = json.loads(frame["data"])
+            assert len(payload["events"]) == 1
+            frames.append((frame["event"], payload["events"][0]["event"]))
+            if len(frames) == 1:
+                with active.open("ab") as file:
+                    file.write(_line("request.finished"))
+            elif stop_server:
+                shutting_down.set()
+            else:
+                stopped.set()
+
+    asyncio.run(asyncio.wait_for(app(scope, receive, send), timeout=5))
+    assert frames == [("snapshot", "request.started"), ("append", "request.finished")]

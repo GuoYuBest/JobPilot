@@ -4,6 +4,8 @@
 
 ## 查看一次调用
 
+打开[本地 Agent 监测台](../monitor/README.md)可以按请求查看角色创建、复用和工具结果。写入端和监测端共用 `get_llm_log_directory`、文件名、请求编号和事件标签约束。只有写入端会创建目录并轮转文件。
+
 通过[开发入口](../development/README.md)发起请求后，终端在标准错误中实时显示进度，标准输出仍只有一份结果 JSON。首次运行后，可在 PowerShell 查看最近 30 条事件并持续跟踪。
 
 ```powershell

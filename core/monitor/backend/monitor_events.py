@@ -1,0 +1,118 @@
+"""浏览器可见的事件契约，拒绝未经确认的事件类型和自由文本。"""
+
+from typing import Annotated, Literal
+
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    computed_field,
+    field_validator,
+)
+
+from core.logger.llm_log import EVENT_LABELS, ITEM_ID_PATTERN, REQUEST_ID_PATTERN
+from core.roles import Role
+
+_MESSAGES = {
+    "log.unavailable": "开发日志文件不可用",
+    "config.failed": "开发配置加载失败",
+    "request.started": "开发请求开始",
+    "request.blocked": "开发入口未启用或拒绝递归调用",
+    "request.finished": "开发请求结束",
+    "router.created": "意图路由已初始化",
+    "router.failed": "意图路由初始化失败",
+    "intent.started": "开始识别意图",
+    "intent.matched": "已匹配角色",
+    "intent.clarify": "需求待澄清",
+    "intent.unsupported": "未匹配到可用角色",
+    "intent.blocked": "请求或角色没有执行权限",
+    "intent.unavailable": "角色模型配置不完整",
+    "intent.routed": "意图路由完成",
+    "agent.created": "Agent 创建成功",
+    "agent.failed": "Agent 创建失败",
+    "agent.reused": "复用 Agent",
+    "agent.started": "Agent 开始处理",
+    "agent.conflict": "角色已绑定其他模型",
+    "agent.empty": "角色未返回有效文本",
+    "model.completed": "模型调用完成",
+    "model.failed": "模型调用失败",
+    "chain.completed": "链执行完成",
+    "chain.failed": "链执行失败",
+    "codex.requested": "请求调用 Codex CLI",
+    "codex.started": "Codex 会话已启动",
+    "codex.warning": "Codex 报告非致命错误",
+    "codex.error": "Codex 报告错误",
+    "codex.timeout": "Codex CLI 调用超时",
+    "codex.failed": "Codex CLI 异常退出",
+    "stream.warning": "事件流读取或解析异常",
+    "turn.started": "Codex 开始处理",
+    "turn.completed": "Codex 本轮结束",
+    "turn.failed": "Codex 本轮失败",
+    "tool.started": "工具调用开始",
+    "tool.completed": "工具调用完成",
+    "tool.failed": "工具调用失败",
+    "tool.unconfirmed": "工具调用结束，结果未确认",
+    "execution.report": "角色执行回执",
+    "execution.invalid": "角色执行回执无效",
+}
+
+type Counter = Annotated[int, Field(ge=0, le=2**53 - 1)]
+
+
+class MonitorEvent(BaseModel):
+    """仅列出可展示的字段。丢弃原文、异常、路径和调用栈。"""
+
+    model_config = ConfigDict(
+        extra="ignore", strict=True, frozen=True, allow_inf_nan=False, hide_input_in_errors=True
+    )
+    timestamp: AwareDatetime
+    request_id: str = Field(pattern=f"^{REQUEST_ID_PATTERN.pattern}$")
+    level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+    event: str
+    role: Role | None = None
+    stage: str | None = None
+    intent: str | None = None
+    status: str | None = None
+    authorized: bool | None = None
+    sandbox: str | None = None
+    tool: str | None = None
+    item_id: str | None = Field(default=None, pattern=f"^{ITEM_ID_PATTERN.pattern}$")
+    elapsed_ms: float | None = Field(default=None, ge=0, le=2**53 - 1)
+    exit_code: int | None = Field(default=None, ge=-(2**31), lt=2**31)
+    role_count: Counter | None = None
+    file_count: Counter | None = None
+    input_tokens: Counter | None = None
+    cached_input_tokens: Counter | None = None
+    cache_write_input_tokens: Counter | None = None
+    output_tokens: Counter | None = None
+    reasoning_output_tokens: Counter | None = None
+
+    @field_validator("event")
+    @classmethod
+    def validate_event(cls, value: str) -> str:
+        if value not in _MESSAGES:
+            raise ValueError("事件类型不在白名单中")
+        return value
+
+    @field_validator("stage", "intent", "status", "sandbox", "tool")
+    @classmethod
+    def validate_label(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is not None and value not in EVENT_LABELS.get(info.field_name or "", set()):
+            raise ValueError("开发事件标签不在白名单中")
+        return value
+
+    @computed_field
+    def message(self) -> str:
+        return _MESSAGES[self.event]
+
+
+class EventBatch(BaseModel):
+    """快照和增量共用的传输结构。"""
+
+    model_config = ConfigDict(frozen=True)
+    events: tuple[MonitorEvent, ...] = ()
+    skipped: int = 0
+    truncated: bool = False
+    source: Literal["ready", "empty", "unavailable"] = "empty"

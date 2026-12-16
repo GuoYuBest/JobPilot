@@ -1,0 +1,198 @@
+.switch {
+  display: flex;
+  gap: 2px;
+  height: 31px;
+  background: var(--hover);
+  padding: 3px;
+  border-radius: 8px;
+}
+.switch button {
+  padding: 0 13px;
+  color: var(--sub);
+  font-size: 12px;
+  border-radius: 6px;
+}
+.switch button[aria-pressed='true'] {
+  background: var(--card);
+  color: var(--primary);
+  font-weight: 600;
+  box-shadow: 0 1px 3px #1814351c;
+}
+.graph-wrap,
+.timeline {
+  flex: 1;
+  min-height: 0;
+  background: var(--canvas);
+  position: relative;
+}
+.graph-wrap .react-flow__handle {
+  opacity: 0;
+}
+.graph-wrap .react-flow__attribution {
+  background: transparent;
+  color: var(--muted);
+  padding: 3px 7px;
+}
+.graph-wrap .react-flow__attribution a {
+  color: inherit;
+}
+.graph-wrap .react-flow__panel.zoom {
+  display: flex;
+  gap: 1px;
+  font-size: 12px;
+  align-items: center;
+  margin: 12px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 2px 6px #162f570a;
+  overflow: hidden;
+  color: var(--sub);
+}
+.zoom button {
+  width: 30px;
+  height: 29px;
+}
+.zoom button:hover {
+  background: var(--hover);
+  color: var(--primary);
+}
+.zoom span {
+  width: 37px;
+  text-align: center;
+}
+.zoom button:last-child {
+  border-left: 1px solid var(--line);
+}
+.step-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  color: var(--primary);
+  background: var(--accent);
+}
+.step-icon.request {
+  color: var(--blue);
+  background: var(--blue-bg);
+}
+.step-icon.result {
+  color: var(--green);
+  background: var(--green-bg);
+}
+.step-icon.tool {
+  color: var(--sub);
+  background: var(--hover);
+}
+.stage {
+  pointer-events: auto;
+  width: 138px;
+  height: 102px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  text-align: left;
+  gap: 4px;
+  padding: 11px 13px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  box-shadow: 0 3px 8px #2025540a;
+  border-radius: 12px;
+}
+.stage-top,
+.stage strong,
+.stage small,
+.focus-caption,
+.timeline button > span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.stage-top {
+  margin-bottom: 1px;
+  justify-content: space-between;
+  align-items: flex-start;
+}
+.stage strong {
+  font-size: 14px;
+}
+.stage small {
+  font-size: 12px;
+  color: var(--sub);
+}
+.stage.tool {
+  height: 67px;
+  padding: 10px 11px;
+  gap: 5px;
+  border-radius: 10px;
+}
+.stage.tool strong {
+  font-size: 13px;
+  gap: 6px;
+}
+.stage.tool strong svg {
+  color: var(--sub);
+  stroke-width: 2;
+}
+.stage.tool .status-icon {
+  width: 14px;
+  height: 14px;
+}
+.stage.failed {
+  border-color: color-mix(in srgb, var(--red) 53%, var(--card));
+  background: color-mix(in srgb, var(--red-bg) 55%, var(--card));
+}
+.stage.failed small,
+.stage.failed strong svg {
+  color: var(--red);
+}
+.stage:hover {
+  border-color: var(--primary);
+}
+.stage.active {
+  border-color: var(--primary);
+  box-shadow:
+    inset 0 0 0 1px var(--primary),
+    0 0 0 4px color-mix(in srgb, var(--primary) 14%, transparent);
+}
+.stage.active .step-icon.agent {
+  color: var(--card);
+  background: var(--primary);
+}
+.timeline {
+  overflow: auto;
+  padding: 10px;
+}
+.timeline button {
+  background: var(--card);
+  padding: 12px;
+  width: 100%;
+  justify-content: flex-start;
+  gap: 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin-bottom: 6px;
+  font-size: 13px;
+}
+.timeline button:hover,
+.timeline button[aria-pressed='true'] {
+  border-color: var(--ring);
+  background: var(--selected);
+}
+.timeline time {
+  font: 12px var(--mono);
+  color: var(--sub);
+}
+.timeline small,
+.timeline button > span:last-child {
+  color: var(--muted);
+}
+.timeline button > span:last-child {
+  margin-left: auto;
+}
+.focus-caption {
+  padding: 10px;
+  justify-content: center;
+  font-size: 13px;
+  color: var(--sub);
+  border-top: 1px solid var(--line);
+}

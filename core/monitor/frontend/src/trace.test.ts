@@ -1,0 +1,235 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { buildTraces, type LogEvent } from './trace.ts'
+
+const base = Date.parse('2026-01-01T00:00:00Z')
+const backend = { role: 'backend_developer' }
+const frontend = { role: 'frontend_developer' }
+const command = { tool: 'command_execution', item_id: 'item_1' }
+
+function row(event: string, ms: number, fields: Partial<LogEvent> = {}): LogEvent {
+  return {
+    timestamp: new Date(base + ms).toISOString(),
+    request_id: 'a',
+    event,
+    level: 'INFO',
+    message: event,
+    ...fields,
+  }
+}
+
+test('工具失败与最终路由成功分开统计，只计 turn.completed 用量和链实际耗时', () => {
+  const events = [
+    row('request.started', 0),
+    row('intent.started', 1),
+    row('turn.completed', 4, {
+      input_tokens: 100,
+      cached_input_tokens: 60,
+      output_tokens: 18,
+      reasoning_output_tokens: 8,
+    }),
+    row('chain.completed', 5, { stage: 'intent', elapsed_ms: 4 }),
+    row('intent.matched', 5, { ...backend, intent: 'execution' }),
+    row('agent.created', 6, { ...backend, elapsed_ms: 1 }),
+    row('agent.started', 7, backend),
+    row('tool.started', 8, { ...backend, ...command }),
+    row('tool.failed', 12, { ...backend, ...command, exit_code: 1 }),
+    row('turn.completed', 15, {
+      ...backend,
+      input_tokens: 80,
+      cache_write_input_tokens: 10,
+      output_tokens: 2,
+    }),
+    row('model.completed', 16, { ...backend, elapsed_ms: 8, input_tokens: 80, output_tokens: 2 }),
+    row('chain.completed', 16, { ...backend, elapsed_ms: 9.2 }),
+    row('execution.report', 17, { ...backend, status: 'completed' }),
+    row('intent.routed', 17, { intent: 'execution' }),
+    row('request.finished', 18, { status: 'routed', elapsed_ms: 18.24 }),
+  ]
+  const [trace] = buildTraces(events)
+  assert.equal(trace.status, 'routed')
+  assert.equal(trace.state, 'success')
+  assert.equal(trace.intent, 'execution')
+  assert.equal(trace.elapsedMs, 18.24)
+  assert.deepEqual([trace.inputTokens, trace.outputTokens], [180, 20])
+  assert.deepEqual([trace.toolCount, trace.failedTools], [1, 1])
+  assert.deepEqual(
+    trace.steps.map((step) => step.kind),
+    ['request', 'intent', 'agent', 'tool', 'result'],
+  )
+  const [, intent, agent, tool] = trace.steps
+  assert.deepEqual([intent.inputTokens, intent.outputTokens, intent.elapsedMs], [100, 18, 4])
+  assert.deepEqual([agent.inputTokens, agent.outputTokens, agent.elapsedMs], [80, 2, 9.2])
+  assert.equal(agent.state, 'success')
+  assert.equal(tool.parentId, agent.id)
+  assert.equal(tool.state, 'failed')
+  assert.equal(tool.elapsedMs, 4)
+  assert.strictEqual(tool.events[0], events[7])
+})
+
+test('跨角色和意图阶段复用同一 item_id 时各自配对，支持仅有结束事件和未确认结果', () => {
+  const [trace] = buildTraces([
+    row('intent.started', 0),
+    row('tool.started', 1, command),
+    row('tool.completed', 2, command),
+    row('agent.started', 3, backend),
+    row('agent.started', 3, frontend),
+    row('tool.started', 4, { ...backend, ...command }),
+    row('tool.started', 5, { ...frontend, ...command }),
+    row('tool.completed', 6, { ...backend, item_id: 'item_1' }),
+    row('tool.unconfirmed', 8, { ...frontend, ...command }),
+    row('tool.completed', 9, { ...backend, ...command }),
+    row('tool.completed', 10, { ...frontend, tool: 'file_change', file_count: 2 }),
+  ])
+  const [intent, a, b] = trace.steps.filter((step) => step.kind !== 'tool')
+  const tools = trace.steps.filter((step) => step.kind === 'tool')
+  assert.deepEqual(trace.roles, [backend.role, frontend.role])
+  assert.equal(trace.toolCount, 5)
+  assert.equal(trace.failedTools, 0)
+  assert.deepEqual(
+    tools.map((t) => t.parentId),
+    [intent.id, a.id, b.id, a.id, b.id],
+  )
+  assert.deepEqual(
+    tools.map((t) => t.elapsedMs),
+    [1, 2, 3, undefined, undefined],
+  )
+  assert.deepEqual(
+    tools.map((t) => t.state),
+    ['success', 'success', 'unknown', 'success', 'success'],
+  )
+  assert.equal(new Set(trace.steps.map((step) => step.id)).size, trace.steps.length)
+})
+
+test('同一角色下一轮重用编号时，缺失的结束记录保持未确认', () => {
+  const [trace] = buildTraces(
+    [
+      row('request.started', 0),
+      row('agent.started', 1, backend),
+      row('tool.started', 2, { ...backend, ...command }),
+      row('turn.completed', 4, { ...backend, input_tokens: 10 }),
+      row('turn.started', 6, backend),
+      row('tool.completed', 8, { ...backend, ...command, exit_code: 1 }),
+      row('turn.completed', 10, { ...backend, input_tokens: 15 }),
+    ],
+    base + 11,
+  )
+  assert.equal(trace.state, 'running')
+  assert.equal(trace.inputTokens, 25)
+  assert.deepEqual([trace.toolCount, trace.failedTools], [2, 1])
+  assert.deepEqual(
+    trace.steps.filter((s) => s.kind === 'tool').map((s) => [s.state, s.elapsedMs]),
+    [
+      ['unknown', undefined],
+      ['failed', undefined],
+    ],
+  )
+})
+
+test('按最后活动排序，保留事件原对象和同毫秒写入顺序，输入不变', () => {
+  const later = row('request.finished', 20, { status: 'routed' })
+  const first = row('request.started', 0, { timestamp: '2026-01-01T08:00:00+08:00' })
+  const second = row('intent.started', 0)
+  const other = row('request.started', 10, { request_id: 'b' })
+  const original = [later, other, first, second]
+  const traces = buildTraces(original, base + 25)
+  assert.deepEqual(
+    traces.map((t) => t.id),
+    ['a', 'b'],
+  )
+  assert.deepEqual(traces[0].events, [first, second, later])
+  assert.strictEqual(traces[0].events[0], first)
+  assert.strictEqual(original[0], later)
+  assert.equal(traces[0].elapsedMs, 20)
+  assert.equal(traces[1].elapsedMs, 15)
+})
+
+test('未结束请求只在有近期活动时显示运行，预先创建但未调用的角色保持未确认', () => {
+  const events = [
+    row('request.started', 0),
+    row('agent.reused', 1, backend),
+    row('agent.created', 2, frontend),
+    row('agent.started', 3, backend),
+    row('tool.started', 4, { ...backend, ...command }),
+  ]
+  const [active] = buildTraces(events, base + 10)
+  assert.equal(active.state, 'running')
+  assert.deepEqual(
+    active.steps.map((s) => s.state),
+    ['success', 'running', 'unknown', 'running'],
+  )
+  assert.equal(active.steps[1].elapsedMs, 7)
+  assert.equal(active.steps[3].elapsedMs, 6)
+  assert.equal(
+    active.steps.some((s) => s.kind === 'result'),
+    false,
+  )
+  const [stale] = buildTraces(events, base + 300_005)
+  assert.equal(stale.state, 'unknown')
+  assert.equal(stale.elapsedMs, undefined)
+  assert.equal(
+    stale.steps.some((step) => step.state === 'running'),
+    false,
+  )
+})
+
+test('仅命中角色但无执行权限时不生成 Agent，入口拦截时不生成意图', () => {
+  const [denied] = buildTraces([
+    row('request.started', 0),
+    row('intent.matched', 1, { ...backend, intent: 'execution' }),
+    row('intent.blocked', 2),
+    row('request.finished', 3, { status: 'unavailable' }),
+  ])
+  assert.equal(denied.state, 'blocked')
+  assert.deepEqual(denied.roles, [backend.role])
+  assert.deepEqual(
+    denied.steps.map((s) => s.kind),
+    ['request', 'intent', 'result'],
+  )
+  assert.equal(denied.steps[1].state, 'blocked')
+  const [disabled] = buildTraces([
+    row('request.started', 0),
+    row('request.blocked', 1),
+    row('request.finished', 2, { status: 'unavailable' }),
+  ])
+  assert.deepEqual(
+    disabled.steps.map((s) => s.kind),
+    ['request', 'result'],
+  )
+})
+
+test('链完成无法单独确认执行结果，失败和受限以角色回执为准', () => {
+  const chain = row('chain.completed', 1, backend)
+  const end = row('request.finished', 3, { status: 'error', intent: 'execution' })
+  const [failed] = buildTraces([chain, row('execution.report', 2, { ...backend, status: 'failed' }), end])
+  assert.equal(failed.state, 'failed')
+  assert.equal(failed.steps[0].state, 'failed')
+  const [blocked] = buildTraces([chain, row('execution.report', 2, { ...backend, status: 'blocked' }), end])
+  assert.equal(blocked.steps[0].state, 'blocked')
+  const [partial] = buildTraces([chain, end])
+  assert.equal(partial.steps[0].state, 'unknown')
+})
+
+test('残缺片段保留可见证据，区分无用量与零用量，独立事件不合并', () => {
+  assert.deepEqual(buildTraces([]), [])
+  const [partial, fragment, standalone] = buildTraces(
+    [
+      row('config.failed', 0, { request_id: '-' }),
+      row('agent.created', 0, { ...frontend, request_id: '-' }),
+      row('tool.completed', 1, { ...backend, ...command }),
+      row('turn.completed', 2, { ...backend, output_tokens: 0 }),
+    ],
+    base + 3,
+  )
+  assert.notEqual(fragment.id, standalone.id)
+  assert.equal(fragment.events.length, 1)
+  assert.equal(standalone.events.length, 1)
+  assert.equal(partial.state, 'unknown')
+  assert.deepEqual(
+    partial.steps.map((s) => s.kind),
+    ['tool', 'agent'],
+  )
+  assert.equal(partial.steps[0].parentId, partial.steps[1].id)
+  assert.equal(partial.inputTokens, undefined)
+  assert.equal(partial.outputTokens, 0)
+})

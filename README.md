@@ -2,7 +2,7 @@
 
 JobPilot 是面向个人求职者的 Web 项目。前端使用 TypeScript，后端使用 Python，AI 功能基于 LangChain 开发。目标是把分散在各个平台的职位汇成一个岗位库，让用户选定岗位和简历后，生成有项目依据的问候词，并通过支持的渠道一键投递。
 
-**当前阶段为后端开发。** [配置](backend/config/README.md)、[日志](backend/logger/README.md)和 [Qdrant 向量数据库](backend/database/README.md)模块已支持 Python 调用。Web 页面和 HTTP API 尚未实现，未接入真实账号、嵌入模型或招聘平台。
+**当前阶段为后端开发。** [配置](backend/config/README.md)、[日志](backend/logger/README.md)和 [Qdrant 向量数据库](backend/database/README.md)模块已支持 Python 调用。求职业务的 Web 页面和 HTTP API 尚未实现，未接入真实求职账号、嵌入模型或招聘平台。
 
 ## 开发入口
 
@@ -11,6 +11,8 @@ JobPilot 是面向个人求职者的 Web 项目。前端使用 TypeScript，后�
 [core/](core/README.md) 提供五个 [LangChain 开发 Agent](core/roles/README.md)。[开发入口](core/development/README.md)复用本机已登录的 Codex CLI，先[识别意图](core/intent/README.md)，再由匹配的角色调用 Codex。模型默认跟随本机设置，开发配置与求职业务模型分开。
 
 在本仓库的 Codex 对话里输入“JobPilot 讨论 后端岗位查询接口如何分页？”即可请求只读建议。需要实际操作时明确使用“JobPilot 执行”前缀。执行受角色权限和本机沙箱限制，受限时会说明未完成项。
+
+[Agent 监测台](core/monitor/README.md)提供独立的本地只读 Web 页面，能查看意图识别、角色创建与复用、Codex 工具调用及最终结果。按说明首次构建后，运行 `uv run --locked python -m core.monitor`，访问 [127.0.0.1:8765](http://127.0.0.1:8765/)。
 
 ## 从岗位到投递
 

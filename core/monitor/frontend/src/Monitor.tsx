@@ -1,0 +1,226 @@
+import { useEffect, useRef, useState } from 'react'
+import {
+  CalendarDays,
+  CircleHelp,
+  Download,
+  FileClock,
+  Menu,
+  Moon,
+  Pause,
+  Play,
+  RefreshCw,
+  Sun,
+  X,
+} from 'lucide-react'
+import { History } from './History'
+import { CopyId, Details, Metrics, StatePill } from './Details'
+import FlowPanel from './FlowPanel'
+import { LogPanel, allLogs, type LogFilter } from './LogPanel'
+import { exportLog } from './labels'
+import type { Trace } from './trace'
+import { useEvents } from './use-events'
+import mark from '../mark.svg'
+
+function RequestView({ trace }: { trace: Trace }) {
+  const [active, select] = useState<string>()
+  const [filters, setFilters] = useState(allLogs)
+  const [expanded, setExpanded] = useState(false)
+  const selected =
+    trace.steps.find((s) => s.id === active) ??
+    trace.steps.find((s) => s.kind === 'agent' && s.state === 'running') ??
+    trace.steps.find((s) => s.kind === 'agent') ??
+    trace.steps.find((s) => s.kind === 'intent') ??
+    trace.steps[0]
+  function showLogs(filter: LogFilter) {
+    setFilters(filter)
+    const logs = document.getElementById('events')
+    if (logs && logs.getBoundingClientRect().top > window.innerHeight - 160) {
+      logs.scrollIntoView({ block: 'nearest' })
+    }
+  }
+  useEffect(() => {
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExpanded(false)
+    }
+    window.addEventListener('keydown', escape)
+    return () => window.removeEventListener('keydown', escape)
+  }, [])
+  return (
+    <>
+      <div className="summary">
+        <div className="row">
+          <h1>请求详情</h1>
+          <CopyId id={trace.id} />
+          <StatePill trace={trace} />
+        </div>
+        <div className="row">
+          <time title={trace.startedAt}>
+            <CalendarDays size={15} />
+            {trace.startedAt.slice(0, 19).replace('T', ' ')}
+          </time>
+          <button
+            className="outline"
+            onClick={() => exportLog(trace)}
+            aria-label="导出日志"
+            title="导出当前请求的脱敏日志"
+          >
+            <Download size={15} />
+            <span>导出日志</span>
+          </button>
+        </div>
+      </div>
+      <Metrics trace={trace} onErrors={() => showLogs({ level: 'errors', query: '' })} />
+      <div className="workspace">
+        <FlowPanel trace={trace} selected={selected} select={select} />
+        <Details trace={trace} step={selected} seeLogs={() => showLogs({ ...allLogs, scope: selected.id })} />
+      </div>
+      <LogPanel
+        trace={trace}
+        filters={filters}
+        setFilters={setFilters}
+        select={select}
+        expanded={expanded}
+        setExpanded={setExpanded}
+      />
+    </>
+  )
+}
+
+const connectionLabels = {
+  connected: '实时连接',
+  connecting: '连接中',
+  paused: '已暂停',
+  retrying: '连接中断',
+}
+export function Monitor() {
+  const { traces, connection, paused, setPaused, reconnect, data } = useEvents()
+  const [pinned, setPinned] = useState<string>()
+  const [drawer, setDrawer] = useState(false)
+  const [dark, setDark] = useState(() => localStorage.getItem('monitor-theme') === 'dark')
+  const help = useRef<HTMLDialogElement>(null)
+  const trace = traces.find((t) => t.id === pinned) ?? traces[0]
+  const unavailable = data.source === 'unavailable'
+  const retry = connection === 'retrying'
+  const action = retry ? '重新连接' : paused ? '继续接收' : '暂停接收'
+  const theme = dark ? '切换浅色' : '切换深色'
+  useEffect(() => {
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDrawer(false)
+    }
+    window.addEventListener('keydown', escape)
+    return () => window.removeEventListener('keydown', escape)
+  }, [])
+  return (
+    <div className={'app' + (dark ? ' dark' : '') + (drawer ? ' drawer' : '')}>
+      <header>
+        <button className="icon-button mobile" aria-label="请求历史" onClick={() => setDrawer(true)}>
+          <Menu />
+        </button>
+        <img width="34" height="34" src={mark} alt="" />
+        <b>JobPilot</b>
+        <span className="divider" />
+        <strong>Agent 监测台</strong>
+        <div className={'connection ' + connection} aria-live="polite">
+          <i />
+          {connectionLabels[connection]}
+        </div>
+        <button
+          className="outline"
+          onClick={() => (retry ? reconnect() : setPaused(!paused))}
+          title={action}
+          aria-label={action}
+        >
+          {retry ? <RefreshCw size={15} /> : paused ? <Play size={14} /> : <Pause size={14} />}{' '}
+          <span>{action}</span>
+        </button>
+        <span className="divider secondary" />
+        <button
+          className="icon-button secondary"
+          aria-label="使用说明"
+          title="使用说明"
+          onClick={() => help.current?.showModal()}
+        >
+          <CircleHelp />
+        </button>
+        <button
+          className="icon-button"
+          title={theme}
+          aria-label={theme}
+          onClick={() => {
+            localStorage.setItem('monitor-theme', dark ? 'light' : 'dark')
+            setDark(!dark)
+          }}
+        >
+          {dark ? <Sun /> : <Moon />}
+        </button>
+      </header>
+      {drawer && <button className="backdrop" aria-label="收起请求历史" onClick={() => setDrawer(false)} />}
+      <History
+        traces={traces}
+        count={data.events.length}
+        current={trace?.id}
+        pinned={!!pinned && trace?.id === pinned}
+        select={(id) => {
+          setPinned(id)
+          setDrawer(false)
+        }}
+        close={() => setDrawer(false)}
+      />
+      <main key={trace?.id}>
+        {(retry || unavailable || data.skipped > 0 || data.truncated) && (
+          <div className="notice" role="status">
+            {retry && '实时连接已断开，显示上次读取的记录。'}
+            {unavailable && '开发日志读取失败，请检查本机日志目录和读权限。'}
+            {data.truncated && '仅显示最近的事件，部分请求记录可能不完整。'}
+            {!!data.skipped && `已跳过 ${data.skipped} 条不符合格式的记录。`}
+          </div>
+        )}
+        {trace ? (
+          <RequestView trace={trace} />
+        ) : (
+          <div className="empty">
+            <FileClock size={36} />
+            <h2>
+              {connection === 'connecting'
+                ? '正在连接本地日志'
+                : unavailable
+                  ? '无法读取开发日志'
+                  : '暂无开发请求'}
+            </h2>
+            <p>页面只读取开发入口生成的 LLM 日志，普通 Codex 对话不会出现在这里。</p>
+            <button className="outline" onClick={reconnect}>
+              <RefreshCw size={15} />
+              重新连接
+            </button>
+          </div>
+        )}
+      </main>
+      <dialog ref={help} aria-label="使用说明">
+        <div className="panel-bar">
+          <h2>监测台使用说明</h2>
+          <button className="icon-button" aria-label="关闭说明" onClick={() => help.current?.close()}>
+            <X />
+          </button>
+        </div>
+        <article>
+          <h3>查看一次开发请求</h3>
+          <p>
+            默认跟随最新请求。点击历史记录可固定查看，点击历史栏的天线图标恢复跟随。暂停接收只影响当前页面。
+          </p>
+          <h3>定位工具失败</h3>
+          <p>
+            点选节点可以查看详情，点击“查看相关日志”可筛选该节点及其工具。点击日志行可展开字段并定位节点。工具失败后请求仍可能完成。
+          </p>
+          <h3>数据范围</h3>
+          <p>
+            本机只读，最多展示最近 4000 条开发日志。时间沿用日志时区。请求连续 5
+            分钟没有新事件且缺少结束记录时标记为未确认。缺失的耗时和用量以 — 表示。
+          </p>
+          <p>
+            导出仅包含当前请求在窗口内的脱敏事件，不含需求、命令和模型原文。请求完成不代表代码已经通过验收。
+          </p>
+        </article>
+      </dialog>
+    </div>
+  )
+}

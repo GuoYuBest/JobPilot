@@ -1,0 +1,260 @@
+@media (max-width: 1250px), (max-height: 820px) {
+  .app {
+    --header: 55px;
+  }
+  main {
+    padding: 13px 16px;
+    gap: 12px;
+  }
+  .metrics,
+  .workspace {
+    gap: 12px;
+  }
+  .metrics > * {
+    gap: 10px;
+    padding: 12px;
+  }
+  .metrics strong {
+    font-size: 22px;
+  }
+  .metric-icon {
+    width: 36px;
+    height: 36px;
+    border-radius: 9px;
+  }
+  .panel-bar {
+    height: 48px;
+    padding-left: 14px;
+  }
+  .node-identity {
+    padding: 10px 0;
+  }
+  dl {
+    padding-top: 9px;
+    gap: 6px;
+  }
+  .related {
+    margin-bottom: 10px;
+  }
+  .logs {
+    flex-basis: 165px;
+  }
+}
+@media (max-width: 1130px) {
+  .app {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mobile {
+    display: inline-flex;
+  }
+  .history {
+    display: none;
+  }
+  .drawer .history {
+    display: flex;
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 22;
+    width: min(300px, 88vw);
+  }
+  .drawer .backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 21;
+  }
+  .summary h1 {
+    font-size: 19px;
+  }
+  header {
+    padding: 0 15px;
+  }
+}
+@media (max-width: 870px) {
+  .workspace {
+    height: auto;
+    grid-template-columns: 1fr;
+  }
+  .flow-panel {
+    height: 365px;
+  }
+  .flow-panel.expanded {
+    height: auto;
+  }
+  .details dl {
+    grid-template-columns: max-content 1fr max-content 1fr;
+    column-gap: 20px;
+  }
+  .metrics {
+    grid-template-columns: 1fr 1fr;
+  }
+  .metrics > * {
+    padding: 10px 16px;
+    gap: 14px;
+  }
+  .log-filters .search {
+    width: 135px;
+  }
+  .logs {
+    flex-basis: 350px;
+  }
+  .summary time {
+    display: none;
+  }
+  .history-item {
+    padding: 12px;
+  }
+}
+@media (max-width: 660px) {
+  header {
+    gap: 5px;
+    padding: 0 9px;
+  }
+  header img {
+    width: 28px;
+    height: 28px;
+  }
+  header b {
+    font-size: 18px;
+  }
+  header strong {
+    font-size: 14px;
+  }
+  header .divider {
+    margin: 0 4px;
+  }
+  .secondary,
+  .summary .outline span,
+  header .outline span {
+    display: none;
+  }
+  .outline {
+    padding: 0 8px;
+  }
+  .connection {
+    font-size: 12px;
+    padding-right: 5px;
+    gap: 5px;
+  }
+  main {
+    padding: 12px 10px;
+    gap: 11px;
+  }
+  .summary > .row {
+    gap: 7px;
+  }
+  .summary h1 {
+    font-size: 17px;
+  }
+  .summary .pill,
+  .id-copy {
+    font-size: 11px;
+  }
+  .metrics {
+    gap: 8px;
+  }
+  .metrics > * {
+    padding: 10px;
+    gap: 9px;
+    font-size: 12px;
+  }
+  .metrics strong {
+    font-size: 20px;
+  }
+  .metrics small {
+    font-size: 12px;
+  }
+  .metric-icon {
+    width: 33px;
+    height: 33px;
+  }
+  .metric-icon svg {
+    width: 19px;
+    height: 19px;
+  }
+  .panel-bar {
+    padding: 8px 8px 8px 13px;
+  }
+  .panel-bar .row {
+    gap: 5px;
+  }
+  .panel h2 {
+    font-size: 14px;
+    gap: 7px;
+  }
+  .switch button {
+    padding: 0 9px;
+  }
+  .details dl {
+    grid-template-columns: max-content 1fr;
+  }
+  .flow-panel {
+    height: 295px;
+  }
+  .panel.expanded {
+    inset: 6px;
+  }
+  .timeline {
+    padding: 6px;
+  }
+  .timeline button {
+    padding: 10px 7px;
+    gap: 7px;
+  }
+  .timeline small {
+    display: none;
+  }
+  .log-filters {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+  .log-filters .search {
+    flex: 1;
+    width: auto;
+  }
+  .log-filters .scope {
+    width: 100%;
+  }
+  .logs .panel-bar {
+    flex-wrap: wrap;
+    height: auto;
+    padding: 12px;
+  }
+  .event-table,
+  tbody {
+    display: block;
+    min-width: 0;
+    font-size: 12px;
+  }
+  thead {
+    display: none;
+  }
+  tbody tr {
+    display: grid;
+    grid-template-columns: max-content max-content 1fr;
+    gap: 3px 10px;
+    align-items: center;
+    border-bottom: 1px solid var(--line);
+    padding: 10px 14px;
+  }
+  td,
+  td:first-child {
+    width: auto;
+    padding: 0;
+    border: 0;
+  }
+  td:nth-child(n + 4) {
+    grid-column: 1/-1;
+    min-width: 0;
+  }
+  .message {
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+}
+@media (max-width: 400px) {
+  header b,
+  header .divider {
+    display: none;
+  }
+}

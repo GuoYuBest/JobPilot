@@ -7,3 +7,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+node_modules/
+core/monitor/frontend/dist/
+output/playwright/
+.playwright-cli/

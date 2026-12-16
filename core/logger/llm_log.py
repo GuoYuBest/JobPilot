@@ -27,6 +27,8 @@ _logger.propagate = False
 _lock = RLock()
 _request = ContextVar("development_request_id", default="-")
 _active: DevelopmentLogSettings | None = None
+LLM_LOG_FILE = "llm.jsonl"
+REQUEST_ID_PATTERN = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
 ITEM_ID_PATTERN = re.compile(r"item_[0-9]{1,10}")
 TOOL_TYPES = frozenset(
     {
@@ -51,7 +53,7 @@ _METRICS = {
     "output_tokens",
     "reasoning_output_tokens",
 }
-_LABELS: dict[str, set[str] | frozenset[str]] = {
+EVENT_LABELS: dict[str, set[str] | frozenset[str]] = {
     "intent": {"discussion", "draft", "execution", "clarify", "unsupported"},
     "status": {
         "routed",
@@ -69,6 +71,11 @@ _LABELS: dict[str, set[str] | frozenset[str]] = {
 }
 
 
+def get_llm_log_directory(settings: DevelopmentLogSettings) -> Path:
+    """读写双方按相同配置定位开发日志，此处不创建目录。"""
+    return settings.directory or Path.home() / ".jobpilot" / "development"
+
+
 def get_request_id() -> str:
     return _request.get()
 
@@ -76,7 +83,7 @@ def get_request_id() -> str:
 @contextmanager
 def request_context(request_id: str | None = None) -> Iterator[str]:
     """为一次开发调用分配独立编号，允许宿主提供已有的内部编号。"""
-    if not request_id or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", request_id):
+    if not request_id or not REQUEST_ID_PATTERN.fullmatch(request_id):
         request_id = uuid4().hex
     token = _request.set(request_id)
     try:
@@ -136,9 +143,9 @@ def configure_llm_logging(settings: DevelopmentLogSettings) -> None:
         _logger.setLevel(settings.level)
         _active = settings
         try:
-            directory = settings.directory or Path.home() / ".jobpilot" / "development"
+            directory = get_llm_log_directory(settings)
             directory.mkdir(parents=True, exist_ok=True)
-            path = directory / "llm.jsonl"
+            path = directory / LLM_LOG_FILE
             if path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
                 raise OSError("开发日志文件不能指向其他文件")
             handler = _EventFile(
@@ -174,7 +181,7 @@ def log_event(
                 data[key] = value.value
             elif key == "item_id" and ITEM_ID_PATTERN.fullmatch(value):
                 data[key] = value
-            elif value in _LABELS.get(key, set()):
+            elif value in EVENT_LABELS.get(key, set()):
                 data[key] = value
     if exc_info and (error := sys.exception()) is not None:
         data["error_type"] = type(error).__name__
