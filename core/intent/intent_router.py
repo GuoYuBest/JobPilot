@@ -7,11 +7,12 @@ from typing import Literal
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
-from pydantic import BaseModel, ConfigDict, InstanceOf, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, InstanceOf, TypeAdapter, ValidationError
 
 from core.logger import get_request_id, is_request_tracked, log_event
 from core.roles import ROLE_REGISTRY, ProjectContext, Role, get_agent
 
+from .execution_report import ExecutionReport, ReuseReview
 from .intent_recognition import Intent, IntentDecision, build_recognizer
 
 _NO_MATCH = "暂时找不到能处理这项需求的 Agent。"
@@ -33,16 +34,7 @@ class RouteResult(BaseModel):
     summary: str = ""
     request_id: str | None = None
     monitor_url: str | None = None
-
-
-class ExecutionReport(BaseModel):
-    """角色必须明确报告执行结果。CLI 正常退出只表示它完成了回答。"""
-
-    model_config = ConfigDict(
-        extra="forbid", hide_input_in_errors=True, str_strip_whitespace=True, str_min_length=1
-    )
-    status: Literal["completed", "blocked", "failed"]
-    message: str
+    reuse_reviews: dict[Role, ReuseReview] = Field(default_factory=dict)
 
 
 def _read_execution_report(reply: str, role: Role) -> ExecutionReport:
@@ -57,7 +49,9 @@ def _read_execution_report(reply: str, role: Role) -> ExecutionReport:
             level=logging.ERROR,
             exc_info=True,
         )
-        return ExecutionReport(status="failed", message=_EXECUTION_UNCONFIRMED)
+        return ExecutionReport(
+            status="failed", message=f"执行回执或复用依据无效。{_EXECUTION_UNCONFIRMED}"
+        )
     log_event(
         "execution.report",
         "角色执行回执",
@@ -168,6 +162,7 @@ class IntentRouter:
                 message="无法核对本次 JobPilot 请求编号与开发日志，未调用任何角色。",
             )
         replies: list[str] = []
+        reuse_reviews: dict[Role, ReuseReview] = {}
         try:
             agents = [
                 get_agent(role, self._model if models is None else models[role]) for role in roles
@@ -188,12 +183,15 @@ class IntentRouter:
                 if intent == "execution":
                     report = _read_execution_report(reply, role)
                     reply = report.message
+                    if report.reuse_review is not None:
+                        reuse_reviews[role] = report.reuse_review
                     if report.status != "completed":
                         replies.append(f"【{role.value}】\n{reply}")
                         return RouteResult(
                             status="unavailable" if report.status == "blocked" else "error",
                             intent=intent,
                             roles=roles,
+                            reuse_reviews=reuse_reviews,
                             message="\n\n".join(replies),
                         )
                 if not reply.strip():
@@ -208,6 +206,7 @@ class IntentRouter:
                         status="error",
                         intent=intent,
                         roles=roles,
+                        reuse_reviews=reuse_reviews,
                         message="\n\n".join([*replies, _EXECUTION_UNCONFIRMED]),
                     )
         except Exception:
@@ -216,6 +215,7 @@ class IntentRouter:
                     status="error",
                     intent=intent,
                     roles=roles,
+                    reuse_reviews=reuse_reviews,
                     message="\n\n".join([*replies, _EXECUTION_UNCONFIRMED]),
                 )
             return RouteResult(
@@ -227,6 +227,7 @@ class IntentRouter:
             intent=intent,
             summary=decision.summary,
             roles=roles,
+            reuse_reviews=reuse_reviews,
             message="\n\n".join(replies),
         )
 

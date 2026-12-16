@@ -47,10 +47,38 @@ print(router.route("请设计一个品牌 Logo").message)
 | `unavailable` | 缺少指定模型、授权不足、开发入口关闭或角色报告执行受阻 |
 | `error` | 识别或调用失败、执行失败或回执无效。不会改派或自动重试，先前角色可能已执行部分操作 |
 
-执行模型必须按 [ExecutionReport](intent_router.py) 返回完整 JSON，其中 `message` 说明实际结果。`completed` 表示角色报告完成，仍需入口核验。`blocked` 和 `failed` 分别返回 `unavailable` 和 `error`，并停止调用剩余角色。
+## 执行回执
+
+执行模型按 [ExecutionReport](execution_report.py) 返回完整 JSON。`message` 说明实际改动、验证结果和未完成项。只有 `completed` 且 `reuse_review` 通过校验才能继续下一角色。下例为虚构回执。
+
+```json
+{
+  "status": "completed",
+  "message": "已复用现有加载器，模拟文档用例通过。",
+  "reuse_review": {
+    "checks": [
+      {
+        "source": "langchain",
+        "interface": "langchain_core.document_loaders.BaseLoader.lazy_load",
+        "decision": "reused",
+        "reason": "已选加载器支持按需迭代文档，无需再次实现批量读取。",
+        "verification": "模拟加载两篇文档，按顺序读取并核对了元数据。"
+      }
+    ],
+    "langchain_not_applicable_reason": null
+  }
+}
+```
+
+- `checks` 至少一项。每项写明来源、具体接口、取舍、理由和验证依据。来源可选 `langchain`（含相关集成）、`project`、`stdlib`、`dependency`。取舍可选 `reused`（直接复用）、`extended`（仅补缺口）、`rejected`（不采用）。后两者须说明接口与约束之间的差距。
+- 只要核对过 LangChain 候选，即使未采用也列出该候选，`langchain_not_applicable_reason` 填 `null`。无对应场景时填写具体原因，并列出实际核对过的其他接口。仅运行测试可列出复用的测试入口及结果。
+- `blocked` 和 `failed` 分别返回 `unavailable` 和 `error`，证据不全时 `reuse_review` 填 `null`。旧版这两种回执可省略该字段。旧版仅含状态与说明的完成回执、缺项、空白、常见占位符、矛盾的适用性说明及截断 JSON 均按无效回执处理，返回 `error`。上述异常均停止后续角色，不自动重试。
+- `RouteResult.reuse_reviews` 按角色标识返回已校验的复用记录。中途失败保留此前的记录，讨论和草案返回空映射。记录只交给调用方核实，不进入日志或下一角色的提示词。程序检查字段与一致性，真实接口、取舍和验证结论仍由入口结合代码与测试核查。
 
 ## 实现说明
 
 [意图识别](intent_recognition.py)通过 `ChatPromptTemplate` 和 `MessagesPlaceholder` 组织输入，优先使用 `with_structured_output`。模型未实现该接口时使用 `PydanticOutputParser` 生成格式说明，配合 `StrOutputParser` 和 Pydantic 的 `model_validate_json` 严格解析完整对象，避免截断数据被补全后错误分派。识别失败不会切换模型重试。
+
+执行回执沿用 LangChain 角色调用和 Pydantic 校验。锁定版 `langchain-core` 的 `PydanticOutputParser.parse_result` 会经过允许补齐截断内容的 `parse_json_markdown`，执行结果必须以完整 JSON 为准，因此继续使用 `ExecutionReport.model_validate_json`。用同一模型生成 CLI 所需的序列化模式，额外校验完成状态与复用记录、候选来源与不适用理由的关系，无需额外模型调用。
 
 [路由器](intent_router.py)在调用 [get_agent](../roles/role_agents.py) 前逐项核对角色和能力。它能拒绝虚构标识和不匹配的组合，不能保证模型对每句话的语义判断正确。增加角色时按[角色注册说明](../roles/README.md#角色注册)修改注册表即可，无需增加路由分支。

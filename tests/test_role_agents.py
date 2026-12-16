@@ -74,6 +74,15 @@ def test_role_rules_apply_once_without_jobpilot_documents(
     assert prompt.count(DEVELOPMENT_RULES) == int(has_development_rules)
     assert prompt.count(LOGGING_RULES) == int(has_logging_rules)
     assert prompt.count(VERIFICATION_RULES) == int(role != Role.PROJECT_MANAGER)
+    if has_development_rules:
+        assert "HTML 解析" in prompt and "必须直接复用" in prompt
+        assert "使用 LangChain 时" not in prompt and "涉及 LangChain 时" not in prompt
+    if role != Role.PROJECT_MANAGER:
+        assert "核对的接口" in prompt and "验证依据" in prompt
+    if role == Role.BACKEND_DEVELOPER:
+        assert "必须优先核对 LangChain" in prompt and "未安装、未核实和能力不足" in prompt
+    if role == Role.CODE_REVIEWER:
+        assert "核实复用记录" in prompt
     for principle in ("SOLID", "DRY", "KISS", "YAGNI"):
         assert (principle in prompt) == has_development_rules
 

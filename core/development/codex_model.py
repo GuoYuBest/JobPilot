@@ -131,6 +131,13 @@ class CodexChatModel(BaseChatModel):
                 "本次仅执行工作区内原始需求中属于本角色的部分，遵守实际沙箱限制。"
                 "返回执行回执。实际完成才填 completed，权限或前置条件不足填 blocked，"
                 "失败填 failed。message 写明实际改动、验证及未完成项。"
+                "completed 必须在 reuse_review.checks 逐项列出来源 source、具体接口 interface、"
+                "取舍 decision（reused 直接复用、extended 仅补缺口、rejected 不采用）、"
+                "理由或缺口 reason、实际验证依据 verification（代码位置、测试及结果等）。"
+                "LangChain 及其集成用 source=langchain，langchain_not_applicable_reason 填 null。"
+                "确无适用场景时该字段写明原因，仍须列出核对过的项目、标准库或依赖接口。"
+                "只运行测试可列出复用的测试入口和结果。禁止虚构依据。"
+                "受阻或失败且依据不全时 reuse_review 填 null。"
                 "若工作区只读，不尝试绕过，说明原因并给出具体修改建议。"
                 if can_write
                 else "本次只读，仅作分析或提供草案，禁止改动文件或运行测试。"
@@ -143,7 +150,10 @@ class CodexChatModel(BaseChatModel):
             output = Path(directory) / "reply.txt"
             if can_write:
                 schema = Path(directory) / "execution-report.json"
-                schema.write_text(json.dumps(ExecutionReport.model_json_schema()), encoding="utf-8")
+                schema.write_text(
+                    json.dumps(ExecutionReport.model_json_schema(mode="serialization")),
+                    encoding="utf-8",
+                )
                 command.extend(["--output-schema", str(schema)])
             role = self.role
             log_event(

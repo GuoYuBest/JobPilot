@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 import pytest
 from langchain_core.caches import InMemoryCache
 from langchain_core.globals import get_llm_cache, set_llm_cache
+from pydantic import ValidationError
 
 from backend.config import DevelopmentLogSettings, DevelopmentSettings
 from core.development import ChatRequest, run_development
@@ -28,6 +29,14 @@ from core.logger.event_labels import is_request_summary, summarize_request
 from core.logger.llm_log import _EventFile
 from core.monitor.backend.event_feed import EventFeed
 from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, Role
+
+_CHECK = {
+    "source": "langchain",
+    "interface": "langchain_core.output_parsers.PydanticOutputParser",
+    "decision": "rejected",
+    "reason": "底层 JSON 解析会补全截断的回执",
+    "verification": "模拟截断输入用例已验证，改用完整 JSON 校验",
+}
 
 
 def _decision(intent: Intent, *roles: Role) -> str:
@@ -50,7 +59,13 @@ def _set_replies(cli: Mock, *replies: str) -> None:
 
 
 def _completed(message: str) -> str:
-    return ExecutionReport(status="completed", message=message).model_dump_json()
+    return json.dumps(
+        {
+            "status": "completed",
+            "message": message,
+            "reuse_review": {"checks": [_CHECK], "langchain_not_applicable_reason": None},
+        }
+    )
 
 
 def _read_options(cli: Mock, option: str) -> list[str]:
@@ -132,12 +147,16 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role)
         f"http://127.0.0.1:8765/#request={result.request_id}"
     )
     assert result.message == "模拟执行回执"
+    assert set(result.reuse_reviews) == {role}
+    assert result.reuse_reviews[role].checks[0].model_dump() == _CHECK
     _assert_permissions(cli, ["read-only", "workspace-write"])
     for (args,), options in cli.call_args_list:
         assert args[1] == "exec" and "--model" not in args and "-m" not in args
         assert options["env"]["JOBPILOT_CODEX_CHILD"] == "1"
         assert text in options["input"].decode("utf-8")
-    assert ROLE_PROMPTS[role] in cli.call_args.kwargs["input"].decode("utf-8")
+    prompt = cli.call_args.kwargs["input"].decode("utf-8")
+    assert ROLE_PROMPTS[role] in prompt
+    assert "reuse_review.checks" in prompt and "langchain_not_applicable_reason" in prompt
 
 
 def test_writes_do_not_persist_across_calls_to_same_agent(cli: Mock) -> None:
@@ -156,6 +175,7 @@ def test_writes_do_not_persist_across_calls_to_same_agent(cli: Mock) -> None:
     for request in ("讨论接口", "给出接口草稿"):
         result = run_development(request, execute=True)
         assert result.status == "routed" and "只读答复" in result.message
+        assert not result.reuse_reviews and "--output-schema" not in cli.call_args.args[0]
     assert run_development("修改接口").status == "unavailable"
     _assert_permissions(cli, ["read-only", "workspace-write"] + ["read-only"] * 5)
 
@@ -177,8 +197,13 @@ def test_explicit_rerun_cannot_replay_cached_execution(cli: Mock) -> None:
     ("reply", "status"),
     [
         ('{"status":"blocked","message":"只读沙箱，无法写入"}', "unavailable"),
+        ('{"status":"blocked","message":"只读沙箱","reuse_review":null}', "unavailable"),
         ('{"status":"failed","message":"测试未通过"}', "error"),
-        ('{"status":"completed","message":" "}', "error"),
+        ('{"status":"failed","message":"测试未通过","reuse_review":null}', "error"),
+        ('{"status":"completed","message":"已完成并检查复用"}', "error"),
+        ('{"status":"completed","message":"已完成","reuse_review":null}', "error"),
+        (_completed(" "), "error"),
+        (_completed("已完成")[:-1], "error"),
         ("不完整的回执", "error"),
     ],
 )
@@ -191,6 +216,11 @@ def test_incomplete_execution_stops_before_next_role(
     assert cli.call_count == 2 and "--output-schema" in cli.call_args.args[0]
     if status == "unavailable":
         assert "只读沙箱" in result.message
+    elif "测试未通过" in reply:
+        assert "测试未通过" in result.message
+    else:
+        assert "复用依据无效" in result.message and "勿自动重试" in result.message
+    assert not result.reuse_reviews
     update = EventFeed(tmp_path).read()
     assert update and not update[2].skipped
     events = update[2].events
@@ -203,6 +233,87 @@ def test_incomplete_execution_stops_before_next_role(
         Role.TEST_ENGINEER,
     ]
     assert [e.role for e in events if e.event == "agent.started"] == [Role.BACKEND_DEVELOPER]
+
+
+@pytest.mark.parametrize(
+    "review",
+    [
+        {},
+        {"checks": [], "langchain_not_applicable_reason": "仅调整界面"},
+        {"checks": [_CHECK], "langchain_not_applicable_reason": "仅调整界面"},
+        {"checks": [_CHECK | {"source": "project"}], "langchain_not_applicable_reason": None},
+        {"checks": [_CHECK | {"source": "stdlib"}], "langchain_not_applicable_reason": "不适用"},
+        {"checks": [_CHECK | {"source": "dependency"}], "langchain_not_applicable_reason": "  "},
+        {
+            "checks": [_CHECK, _CHECK | {"decision": "unknown"}],
+            "langchain_not_applicable_reason": None,
+        },
+        {"checks": [_CHECK | {"extra": "数据"}], "langchain_not_applicable_reason": None},
+    ],
+)
+def test_completed_requires_consistent_reuse_review(review: dict[str, object]) -> None:
+    reply = json.dumps({"status": "completed", "message": "已完成", "reuse_review": review})
+    with pytest.raises(ValidationError):
+        ExecutionReport.model_validate_json(reply)
+
+
+@pytest.mark.parametrize("field", _CHECK)
+@pytest.mark.parametrize("value", [None, " \n ", " N/A "])
+def test_each_candidate_requires_complete_evidence(field: str, value: str | None) -> None:
+    check = _CHECK.copy()
+    if value is None:
+        del check[field]
+    else:
+        check[field] = value
+    reply = json.loads(_completed("已完成"))
+    reply["reuse_review"]["checks"].append(check)
+    with pytest.raises(ValidationError):
+        ExecutionReport.model_validate_json(json.dumps(reply))
+
+
+@pytest.mark.parametrize("is_valid", [True, False])
+def test_reuse_checks_are_isolated_by_role_and_kept_out_of_logs(
+    cli: Mock, tmp_path: Path, capsys: pytest.CaptureFixture[str], is_valid: bool
+) -> None:
+    roles = (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER, Role.TEST_ENGINEER)
+    frontend = json.loads(_completed("private-message"))
+    frontend["reuse_review"] = {
+        "checks": [
+            {
+                "source": "project",
+                "interface": "private-JobList",
+                "decision": "extended",
+                "reason": "现有列表缺少空状态提示",
+                "verification": "模拟空列表用例通过" if is_valid else " ",
+            }
+        ],
+        "langchain_not_applicable_reason": "仅修改页面显示",
+    }
+    _set_replies(
+        cli,
+        _decision("execution", *roles),
+        _completed("后端回执"),
+        json.dumps(frontend),
+        _completed("测试回执"),
+    )
+    result = run_development("调整接口、页面及测试", execute=True)
+    assert result.reuse_reviews[roles[0]].checks[0].model_dump() == _CHECK
+    assert _CHECK["interface"] not in cli.call_args_list[2].kwargs["input"].decode()
+    if is_valid:
+        assert result.status == "routed" and cli.call_count == 4
+        assert set(result.reuse_reviews) == set(roles)
+        assert result.reuse_reviews[roles[1]].model_dump(mode="json") == frontend["reuse_review"]
+        assert "private-JobList" not in cli.call_args.kwargs["input"].decode()
+    else:
+        assert result.status == "error" and cli.call_count == 3
+        assert set(result.reuse_reviews) == {roles[0]}
+        assert "后端回执" in result.message and "private" not in result.message
+    logs = (tmp_path / "llm.jsonl").read_text("utf-8")
+    assert "private" not in logs + capsys.readouterr().err
+    rows = [json.loads(line) for line in logs.splitlines()]
+    invalid = [row for row in rows if row["event"] == "execution.invalid"]
+    assert [row["level"] for row in invalid] == ([] if is_valid else ["ERROR"])
+    assert all(row["level"] == "INFO" for row in rows if row["event"] == "execution.report")
 
 
 @pytest.mark.parametrize(
@@ -303,7 +414,11 @@ def test_execution_failure_is_not_retried_or_logged_verbatim(
 
     cli.side_effect = respond
     result = run_development("private-input", execute=True)
-    assert schemas == [ExecutionReport.model_json_schema()]
+    assert schemas == [ExecutionReport.model_json_schema(mode="serialization")]
+    assert "reuse_review" in schemas[0]["required"]
+    for schema in (schemas[0], *schemas[0]["$defs"].values()):
+        assert schema["additionalProperties"] is False
+        assert set(schema["required"]) == set(schema["properties"])
     assert result.status == "error" and "未确认" in result.message and cli.call_count == 2
     logs = capsys.readouterr().err
     assert "ERROR" in logs and "private" not in logs + result.message
@@ -350,11 +465,27 @@ def test_cli_reads_utf8_and_emits_one_json_result(
     monkeypatch.setattr(
         sys, "stdin", io.TextIOWrapper(io.BytesIO("请修改页面".encode("utf-8-sig")))
     )
-    _set_replies(cli, _decision("execution", Role.FRONTEND_DEVELOPER), _completed("模拟回执"))
+    report = json.loads(_completed("模拟回执"))
+    report["reuse_review"] = {
+        "checks": [
+            {
+                "source": "project",
+                "interface": "JobList",
+                "decision": "reused",
+                "reason": "列表组件已有加载提示",
+                "verification": "加载中状态用例通过",
+            }
+        ],
+        "langchain_not_applicable_reason": "仅调整前端列表的加载提示",
+    }
+    _set_replies(cli, _decision("execution", Role.FRONTEND_DEVELOPER), json.dumps(report))
     code = main()
     result = json.loads(capsys.readouterr().out)
     assert code == (0 if execute else 1)
     assert result["status"] == ("routed" if execute else "unavailable")
+    assert result["reuse_reviews"] == (
+        {"frontend_developer": report["reuse_review"]} if execute else {}
+    )
     assert "请修改页面" in cli.call_args.kwargs["input"].decode("utf-8")
 
 
