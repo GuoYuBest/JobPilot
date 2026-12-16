@@ -1,9 +1,21 @@
 import json
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from backend.config import DevelopmentSettings, Settings, load_settings
+import backend.config as config
+from backend.config import (
+    DevelopmentLogSettings,
+    DevelopmentSettings,
+    Settings,
+    get_development_settings,
+    load_settings,
+)
+from backend.config.settings import load_development_settings
 
 
 def _write_settings(directory: Path, data: dict[str, object]) -> Path:
@@ -38,8 +50,15 @@ def test_windows_utf8_bom_preserves_relative_path_base(tmp_path: Path) -> None:
 
 
 def test_development_defaults_are_disabled_for_old_configs(tmp_path: Path) -> None:
-    settings = load_settings(_write_settings(tmp_path, {"llm": {"model": "business-model"}}))
+    source = _write_settings(
+        tmp_path,
+        {"llm": {"model": "business-model"}, "logging": {"level": "ERROR", "directory": "app"}},
+    )
+    settings = load_settings(source)
     assert settings.development == Settings().development == DevelopmentSettings()
+    assert settings.development.logging == DevelopmentLogSettings(
+        directory=None, level="INFO", backup_count=14
+    )
     assert not settings.development.enabled
     assert not settings.development.allow_writes
     assert settings.development.intent_model is None
@@ -54,6 +73,58 @@ def test_development_uses_local_codex_defaults(tmp_path: Path) -> None:
     assert development.intent_model is None
     assert development.role_model is None
     assert development.timeout_seconds == 300
+
+
+def test_development_startup_does_not_import_business_logging() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, backend.config; backend.config.get_development_settings(); "
+            "print('backend.logger' in sys.modules)",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        check=True,
+    )
+    assert result.stdout.strip() == b"False" and not result.stderr
+
+
+def test_development_settings_only_validate_own_section_and_share_instance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _write_settings(tmp_path, {"development": {"logging": {"unknown": "private"}}})
+    monkeypatch.setattr(config, "_active", None)
+    monkeypatch.setattr(config, "_development", None)
+    monkeypatch.setattr("backend.config.settings._DEFAULT_FILE", source)
+    with pytest.raises(ValueError) as error:
+        get_development_settings()
+    assert "private" not in str(error.value)
+    _write_settings(
+        tmp_path,
+        {
+            "logging": {"level": "invalid"},
+            "development": {"logging": {"level": "DEBUG", "directory": "dev", "backup_count": 3}},
+        },
+    )
+    with (
+        patch.object(config, "load_development_settings", wraps=load_development_settings) as read,
+        ThreadPoolExecutor(max_workers=4) as pool,
+    ):
+        results = list(pool.map(lambda _: get_development_settings(), range(12)))
+    read.assert_called_once()
+    assert all(result is results[0] for result in results)
+    assert results[0].logging == DevelopmentLogSettings(
+        directory=tmp_path / "dev", level="DEBUG", backup_count=3
+    )
+    assert config._active is None and list(tmp_path.iterdir()) == [source]
+
+
+def test_development_reuses_existing_business_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(development=DevelopmentSettings(enabled=True))
+    monkeypatch.setattr(config, "_active", settings)
+    monkeypatch.setattr(config, "_development", None)
+    assert get_development_settings() is settings.development
 
 
 @pytest.mark.parametrize(
@@ -146,6 +217,12 @@ def test_read_service_urls(tmp_path: Path) -> None:
         {"development": {"timeout_seconds": 86_401}},
         {"development": {"timeout_seconds": True}},
         {"development": {"timeout_seconds": 1.5}},
+        {"development": {"logging": {"directory": "  "}}},
+        {"development": {"logging": {"level": "TRACE"}}},
+        {"development": {"logging": {"level": None}}},
+        {"development": {"logging": {"backup_count": 0}}},
+        {"development": {"logging": {"backup_count": True}}},
+        {"development": {"logging": {"retention_days": 30}}},
         {"development": {"api_key": "unsupported"}},
         {"retrieval": {"topk": 3}},
         {"unknown": {}},

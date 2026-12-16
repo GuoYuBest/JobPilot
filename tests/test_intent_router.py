@@ -12,10 +12,10 @@ from langchain_core.language_models.fake_chat_models import (
 )
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-from backend.config import LoggingSettings
-from backend.logger import configure_logging, shutdown_logging
+from backend.config import DevelopmentLogSettings
 from core.intent import get_router
 from core.intent.intent_recognition import IntentDecision
+from core.logger import configure_llm_logging, shutdown_llm_logging
 from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, ProjectContext, Role
 
 _BACKEND = ("backend_developer", "backend")
@@ -207,7 +207,7 @@ def test_routing_logs_and_failures_do_not_expose_content(
 ) -> None:
     model = FakeListChatModel(responses=["private-invalid-json", _decision("draft", _BACKEND)])
     worker = FakeMessagesListChatModel(responses=[AIMessage(content="private-reply")])
-    configure_logging(LoggingSettings(directory=tmp_path))
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
     try:
         router = get_router(model)
         invalid = router.route("private-input")
@@ -222,6 +222,7 @@ def test_routing_logs_and_failures_do_not_expose_content(
         for result in (invalid, outage, failed):
             assert result.status == "error" and "private" not in result.message
     finally:
-        shutdown_logging()
-    for output in (capsys.readouterr().err, (tmp_path / "jobpilot.log").read_text("utf-8")):
+        shutdown_llm_logging()
+    assert not (tmp_path / "jobpilot.log").exists()
+    for output in (capsys.readouterr().err, (tmp_path / "llm.jsonl").read_text("utf-8")):
         assert "ERROR" in output and "private" not in output

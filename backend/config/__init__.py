@@ -2,12 +2,39 @@
 
 from threading import Lock
 
-from .settings import DevelopmentSettings, LoggingSettings, Settings, load_settings
+from .settings import (
+    DevelopmentLogSettings,
+    DevelopmentSettings,
+    LoggingSettings,
+    Settings,
+    load_development_settings,
+    load_settings,
+)
 
-__all__ = ["DevelopmentSettings", "LoggingSettings", "Settings", "get_settings", "load_settings"]
+__all__ = [
+    "DevelopmentLogSettings",
+    "DevelopmentSettings",
+    "LoggingSettings",
+    "Settings",
+    "get_development_settings",
+    "get_settings",
+    "load_settings",
+]
 
 _lock = Lock()
 _active: Settings | None = None
+_development: DevelopmentSettings | None = None
+
+
+def get_development_settings() -> DevelopmentSettings:
+    """复用已有配置，单独启动开发工具时不初始化业务服务及其日志。"""
+    global _development
+    with _lock:
+        if _development is None:
+            if _active is not None:
+                return _active.development
+            _development = load_development_settings()
+        return _development
 
 
 def get_settings() -> Settings:

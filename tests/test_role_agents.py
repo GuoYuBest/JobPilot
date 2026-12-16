@@ -10,8 +10,8 @@ from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 
 import core.roles.role_agents as role_agents
-from backend.config import LoggingSettings
-from backend.logger import configure_logging, shutdown_logging
+from backend.config import DevelopmentLogSettings
+from core.logger import configure_llm_logging, shutdown_llm_logging
 from core.roles import ROLE_PROMPTS, ProjectContext, Role, get_agent
 from core.roles.prompts.shared_rules import (
     COMMON_RULES,
@@ -187,7 +187,7 @@ def test_agent_logs_exclude_prompts_messages_and_model_errors(
     rules = root / "AGENTS.md"
     rules.write_text("private-rules", encoding="utf-8")
     context = ProjectContext(root=root)
-    configure_logging(LoggingSettings(directory=tmp_path))
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
     try:
         model = FakeListChatModel(responses=["private-reply"])
         agent = get_agent(Role.TEST_ENGINEER, model)
@@ -204,9 +204,10 @@ def test_agent_logs_exclude_prompts_messages_and_model_errors(
             agent.invoke({"messages": [HumanMessage(content="private-request")]}, context=context)
         invoke.assert_not_called()
     finally:
-        shutdown_logging()
+        shutdown_llm_logging()
 
-    for output in (capsys.readouterr().err, (tmp_path / "jobpilot.log").read_text("utf-8")):
+    assert not (tmp_path / "jobpilot.log").exists()
+    for output in (capsys.readouterr().err, (tmp_path / "llm.jsonl").read_text("utf-8")):
         assert any("INFO" in line and "链执行完成" in line for line in output.splitlines())
         assert any("ERROR" in line and "链执行失败" in line for line in output.splitlines())
         assert (

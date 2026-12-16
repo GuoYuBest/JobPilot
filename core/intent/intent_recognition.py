@@ -8,7 +8,7 @@ from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import Runnable, RunnableLambda
 from pydantic import BaseModel, ConfigDict
 
-from backend.logger import log_run
+from core.logger import log_chain_end, log_chain_start
 from core.roles import ROLE_REGISTRY
 
 type Intent = Literal["discussion", "draft", "execution", "clarify", "unsupported"]
@@ -76,4 +76,6 @@ def build_recognizer(model: BaseChatModel) -> Runnable[dict[str, Any], IntentDec
             ("human", "{text}"),
         ]
     ).partial(catalog=catalog, format_instructions=instructions)
-    return (prompt | output).with_listeners(on_end=log_run, on_error=log_run)
+    return (prompt | output).with_listeners(
+        on_start=log_chain_start, on_end=log_chain_end, on_error=log_chain_end
+    )

@@ -33,6 +33,9 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | `development.role_model` | `null` | 角色调用模型，留空跟随 Codex 默认模型 |
 | `development.timeout_seconds` | `300` | 单次调用超时秒数，取 1 至 86400 的整数 |
 | `development.allow_writes` | `true` | 允许授权角色写入，仍需本次显式授权、执行意图和角色权限同时满足 |
+| `development.logging.directory` | `null` | 开发日志目录，留空时写入 `~/.jobpilot/development/llm.jsonl` |
+| `development.logging.level` | `"INFO"` | 开发日志最低等级，可选 DEBUG、INFO、WARNING、ERROR 或 CRITICAL |
+| `development.logging.backup_count` | `14` | 每日轮转，最多保留的归档文件份数，须为正整数 |
 
 手动构造 `Settings()` 或加载缺少对应开关的旧配置时，两个开关分别默认关闭。开关使用 Pydantic 的 `StrictBool`，只接受 JSON 布尔值。模型标识需以英文字母或数字开头，不能夹带命令行参数。可执行文件通过标准库 `pathlib` 和格式校验区分单个路径与命令字符串，加载时不检查程序是否已安装。
 
@@ -46,7 +49,9 @@ print(settings.retrieval.top_k)
 print(settings.crawler.sites)
 ```
 
-应用代码统一调用 [get_settings()](__init__.py)。首次调用读取文件并初始化[日志](../logger/README.md)，后续调用共享同一个只读实例。修改文件后重启进程生效。初始化失败后可修正文件再试。
+业务代码统一调用 [get_settings()](__init__.py)。首次调用读取完整配置并初始化[业务日志](../logger/README.md)，后续调用共享同一个只读实例。修改文件后重启进程生效。初始化失败后可修正文件再试。
+
+开发工具调用 [get_development_settings()](__init__.py) 获取进程内共享的开发配置。首次调用时如已有完整配置，直接复用其中的 `development`。单独启动时通过 Pydantic 只校验 `development` 节，忽略其他顶层模块，仍严格拒绝开发配置中的未知字段。读取开发配置不会导入或初始化业务日志，也不会创建文件。[开发 LLM 日志](../../core/logger/README.md)使用独立的 `development.logging`，不继承顶层 `logging` 的等级、目录或保留策略。
 
 需要单独校验文件时使用 [load_settings(path)](settings.py)，它每次读取新的配置快照，默认不创建日志文件，也不会替换进程正在使用的配置。字段拼写错误、数值无效或本地与远程数据库地址冲突时会报错。
 

@@ -7,17 +7,19 @@ import sys
 from collections.abc import Iterator
 from itertools import pairwise
 from pathlib import Path
+from typing import BinaryIO
 from unittest.mock import Mock, patch
 
 import pytest
 from langchain_core.caches import InMemoryCache
 from langchain_core.globals import get_llm_cache, set_llm_cache
 
-from backend.config import DevelopmentSettings, Settings
+from backend.config import DevelopmentLogSettings, DevelopmentSettings
 from core.development import run_development
 from core.development.__main__ import main
 from core.intent import ExecutionReport
 from core.intent.intent_recognition import Intent, IntentDecision, Target
+from core.logger import shutdown_llm_logging
 from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, Role
 
 
@@ -61,9 +63,11 @@ def _assert_permissions(cli: Mock, modes: list[str]) -> None:
 
 
 @pytest.fixture
-def cli(monkeypatch: pytest.MonkeyPatch) -> Iterator[Mock]:
-    settings = DevelopmentSettings(enabled=True, allow_writes=True)
-    monkeypatch.setattr("backend.config._active", Settings(development=settings))
+def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mock]:
+    settings = DevelopmentSettings(
+        enabled=True, allow_writes=True, logging=DevelopmentLogSettings(directory=tmp_path)
+    )
+    monkeypatch.setattr("backend.config._development", settings)
     monkeypatch.setattr("core.intent.intent_router._router", None)
     monkeypatch.setattr("core.roles.role_agents._agents", {})
     monkeypatch.setattr("core.development._service", None)
@@ -72,7 +76,10 @@ def cli(monkeypatch: pytest.MonkeyPatch) -> Iterator[Mock]:
         patch("core.development.codex_model.shutil.which", return_value=sys.executable),
         patch("core.development.codex_model.subprocess.run") as run,
     ):
-        yield run
+        try:
+            yield run
+        finally:
+            shutdown_llm_logging()
 
 
 @pytest.mark.parametrize(
@@ -155,9 +162,16 @@ def test_read_only_target_blocks_entire_execution(cli: Mock, roles: tuple[Role, 
     _assert_permissions(cli, ["read-only"])
 
 
-def test_model_overrides_do_not_grant_writes(cli: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
-    settings = DevelopmentSettings(enabled=True, intent_model="classifier", role_model="worker")
-    monkeypatch.setattr("backend.config._active", Settings(development=settings))
+def test_model_overrides_do_not_grant_writes(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = DevelopmentSettings(
+        enabled=True,
+        intent_model="classifier",
+        role_model="worker",
+        logging=DevelopmentLogSettings(directory=tmp_path),
+    )
+    monkeypatch.setattr("backend.config._development", settings)
     role = Role.BACKEND_DEVELOPER
     _set_replies(cli, _decision("discussion", role), "分析", _decision("execution", role))
     assert run_development("讨论接口").message == "分析"
@@ -175,12 +189,15 @@ def test_unmatched_request_never_reaches_worker(cli: Mock) -> None:
 
 @pytest.mark.parametrize("is_child", [False, True])
 def test_disabled_or_nested_request_never_starts_cli(
-    cli: Mock, monkeypatch: pytest.MonkeyPatch, is_child: bool
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, is_child: bool, tmp_path: Path
 ) -> None:
     if is_child:
         monkeypatch.setenv("JOBPILOT_CODEX_CHILD", "1")
     else:
-        monkeypatch.setattr("backend.config._active", Settings())
+        monkeypatch.setattr(
+            "backend.config._development",
+            DevelopmentSettings(logging=DevelopmentLogSettings(directory=tmp_path)),
+        )
     assert run_development("执行改动", execute=True).status == "unavailable"
     cli.assert_not_called()
 
@@ -260,3 +277,63 @@ def test_cli_rejects_abbreviated_authorization(cli: Mock, monkeypatch: pytest.Mo
         main()
     assert caught.value.code == 2
     cli.assert_not_called()
+
+
+def test_cli_traces_match_agent_lifecycle_and_tool_outcome_without_content(
+    cli: Mock, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    role = Role.BACKEND_DEVELOPER
+
+    def respond(
+        args: list[str], *, stdout: BinaryIO, **kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        answer = _decision("execution", role)
+        if "--output-schema" in args:
+            answer = _completed("private-result")
+            item = {"type": "command_execution", "id": "item_1", "command": "private-command"}
+            stdout.write(b"private-malformed\n")
+            for kind in ("item.started", "item.completed"):
+                event = {
+                    "type": kind,
+                    "item": {
+                        **item,
+                        "status": "completed",
+                        "exit_code": 0,
+                        "aggregated_output": "private-output",
+                    },
+                }
+                stdout.write(json.dumps(event).encode() + b"\n")
+        stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":23}}\n')
+        Path(args[args.index("--output-last-message") + 1]).write_text(answer, encoding="utf-8")
+        return subprocess.CompletedProcess(args, 0)
+
+    cli.side_effect = respond
+    for _ in range(2):
+        assert run_development("private-request", execute=True).message == "private-result"
+    assert cli.call_count == 4 and all("--json" in call.args[0] for call in cli.call_args_list)
+    output = (tmp_path / "llm.jsonl").read_text("utf-8")
+    assert not (tmp_path / "jobpilot.log").exists()
+    assert "private" not in output + capsys.readouterr().err
+    rows = [json.loads(line) for line in output.splitlines()]
+    ids = list(dict.fromkeys(row["request_id"] for row in rows))
+    assert len(ids) == 2 and "-" not in ids
+    for request_id, lifecycle in zip(ids, ("agent.created", "agent.reused"), strict=True):
+        trace = [row for row in rows if row["request_id"] == request_id]
+        events = [row["event"] for row in trace]
+        assert events[0] == "request.started" and events[-1] == "request.finished"
+        assert trace[-1]["status"] == "routed" and trace[-1]["elapsed_ms"] >= 0
+        assert (
+            events.index("intent.matched") < events.index(lifecycle) < events.index("agent.started")
+        )
+        assert (
+            events.index("tool.started")
+            < events.index("tool.completed")
+            < events.index("execution.report")
+        )
+        assert events.count("model.completed") == 2
+        assert [row["input_tokens"] for row in trace if row["event"] == "turn.completed"] == [
+            23,
+            23,
+        ]
+        tool = trace[events.index("tool.completed")]
+        assert tool["role"] == role and tool["item_id"] == "item_1" and tool["exit_code"] == 0

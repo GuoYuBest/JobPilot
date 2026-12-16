@@ -1,0 +1,198 @@
+"""开发 LLM 独立日志。只接收固定事件和运行指标，不接收模型正文。"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sys
+import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+from datetime import datetime
+from enum import StrEnum
+from logging.handlers import TimedRotatingFileHandler
+from pathlib import Path
+from threading import RLock
+from typing import TYPE_CHECKING, LiteralString, override
+from uuid import uuid4
+
+if TYPE_CHECKING:
+    from backend.config import DevelopmentLogSettings
+
+_logger = logging.getLogger("jobpilot_llm")
+_logger.setLevel(logging.WARNING)
+_logger.propagate = False
+_lock = RLock()
+_request = ContextVar("development_request_id", default="-")
+_active: DevelopmentLogSettings | None = None
+ITEM_ID_PATTERN = re.compile(r"item_[0-9]{1,10}")
+TOOL_TYPES = frozenset(
+    {
+        "command_execution",
+        "file_change",
+        "mcp_tool_call",
+        "web_search",
+        "collab_tool_call",
+        "dynamic_tool_call",
+        "tool_call",
+    }
+)
+_METRICS = {
+    "authorized",
+    "elapsed_ms",
+    "role_count",
+    "exit_code",
+    "file_count",
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+}
+_LABELS: dict[str, set[str] | frozenset[str]] = {
+    "intent": {"discussion", "draft", "execution", "clarify", "unsupported"},
+    "status": {
+        "routed",
+        "unavailable",
+        "error",
+        "clarify",
+        "unsupported",
+        "blocked",
+        "failed",
+        "completed",
+    },
+    "sandbox": {"workspace-write", "read-only"},
+    "stage": {"intent", "agent"},
+    "tool": TOOL_TYPES,
+}
+
+
+def get_request_id() -> str:
+    return _request.get()
+
+
+@contextmanager
+def request_context(request_id: str | None = None) -> Iterator[str]:
+    """为一次开发调用分配独立编号，允许宿主提供已有的内部编号。"""
+    if not request_id or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", request_id):
+        request_id = uuid4().hex
+    token = _request.set(request_id)
+    try:
+        yield request_id
+    finally:
+        _request.reset(token)
+
+
+class _Console(logging.Handler):
+    @override
+    def emit(self, record: logging.LogRecord) -> None:
+        # 只写标准错误，命令行的标准输出留给最终 JSON。
+        with suppress(OSError, ValueError):
+            if sys.stderr is not None:
+                print(self.format(record), file=sys.stderr, flush=True)
+
+
+class _EventFile(TimedRotatingFileHandler):
+    @override
+    def handleError(self, record: logging.LogRecord) -> None:
+        # logging 默认错误处理可能打印整个记录和异常原文。
+        with suppress(OSError, ValueError):
+            if sys.stderr is not None:
+                print("WARNING | 开发 LLM 日志写入失败", file=sys.stderr)
+
+
+class _JsonFormatter(logging.Formatter):
+    @override
+    def format(self, record: logging.LogRecord) -> str:
+        return json.dumps(record.__dict__["llm_event"], ensure_ascii=False, allow_nan=False)
+
+
+_console = _Console()
+_console.setFormatter(logging.Formatter("%(levelname)s | %(request_id)s | %(message)s"))
+_logger.addHandler(_console)
+
+
+def shutdown_llm_logging() -> None:
+    """释放本模块自己的文件，启动前及关闭后保留告警输出。"""
+    global _active
+    with _lock:
+        for handler in list(_logger.handlers):
+            if handler is not _console:
+                _logger.removeHandler(handler)
+                handler.close()
+        _active = None
+        _logger.setLevel(logging.WARNING)
+
+
+def configure_llm_logging(settings: DevelopmentLogSettings) -> None:
+    """同一配置只打开一次，重配不影响其他日志器。"""
+    global _active
+    with _lock:
+        if _active == settings:
+            return
+        shutdown_llm_logging()
+        _logger.setLevel(settings.level)
+        _active = settings
+        try:
+            directory = settings.directory or Path.home() / ".jobpilot" / "development"
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / "llm.jsonl"
+            if path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
+                raise OSError("开发日志文件不能指向其他文件")
+            handler = _EventFile(
+                path, when="midnight", backupCount=settings.backup_count, encoding="utf-8"
+            )
+        except OSError:
+            log_event(
+                "log.unavailable", "开发 LLM 日志文件不可用，保留终端输出", level=logging.WARNING
+            )
+            return
+        handler.setFormatter(_JsonFormatter())
+        _logger.addHandler(handler)
+
+
+def log_event(
+    event: LiteralString,
+    message: LiteralString,
+    *,
+    level: int = logging.INFO,
+    exc_info: bool = False,
+    **fields: str | int | float | bool | None,
+) -> None:
+    """事件名和中文说明只能使用代码常量。动态值仅允许已知标识和数值。"""
+    if not _logger.isEnabledFor(level):
+        return
+    data: dict[str, object] = {}
+    for key, value in fields.items():
+        if key in _METRICS and type(value) in (int, float, bool):
+            data[key] = value
+        elif isinstance(value, str):
+            if key == "role" and isinstance(value, StrEnum):
+                # 只接受调用方已解析的枚举，拒绝直接记录模型给出的未知角色文本。
+                data[key] = value.value
+            elif key == "item_id" and ITEM_ID_PATTERN.fullmatch(value):
+                data[key] = value
+            elif value in _LABELS.get(key, set()):
+                data[key] = value
+    if exc_info and (error := sys.exception()) is not None:
+        data["error_type"] = type(error).__name__
+        data["stack"] = [
+            f"{Path(frame.f_code.co_filename).name}:{number} {frame.f_code.co_name}"
+            for frame, number in traceback.walk_tb(error.__traceback__)
+        ]
+    request_id = get_request_id()
+    entry = {
+        "timestamp": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+        "level": logging.getLevelName(level),
+        "request_id": request_id,
+        "event": event,
+        "message": message,
+        **data,
+    }
+    details = "".join(f" | {key}={value}" for key, value in data.items() if key != "stack")
+    with _lock:
+        _logger.log(
+            level, "%s%s", message, details, extra={"request_id": request_id, "llm_event": entry}
+        )

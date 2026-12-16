@@ -18,7 +18,7 @@
 
 在项目根目录运行 `uv sync --locked`，使用 `codex login status` 确认本机已登录。[开发配置](../../backend/config/README.md#开发专用-codex)中的两个模型均为 `null` 时，不向 CLI 传入 `--model`。无需在仓库填写 API Key。使用本机登录仍会消耗相应账号的模型额度。
 
-PowerShell 示例使用 UTF-8 管道。标准输出是一份 JSON，日志写入标准错误及项目日志目录。
+PowerShell 示例使用 UTF-8 管道。标准输出是一份 JSON，[开发 LLM 日志](../logger/README.md)实时写入标准错误和独立的 `~/.jobpilot/development/llm.jsonl`，按 `request_id` 可查看角色创建和工具调用。
 
 ```powershell
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -39,7 +39,7 @@ print(result.status, result.roles, result.message)
 - [调用适配](codex_model.py)复用 LangChain 的 `BaseChatModel`、`get_buffer_string` 和请求级配置。锁定依赖中的通用聊天接口不能直接使用本机 Codex 登录和 CLI 沙箱，因此只用标准库 `subprocess.run` 衔接 [codex exec](https://learn.chatgpt.com/docs/non-interactive-mode)。不额外实现 Agent 循环或工作流。
 - 本次角色标识只随 LangChain 调用传递。CLI 子进程同时指定沙箱模式和匹配的权限配置。分类、讨论和草案使用 `read-only` 和 `:read-only`，已授权的执行请求使用 `workspace-write` 和 `:workspace`。启用[受管权限配置](https://learn.chatgpt.com/docs/permissions)时，单独传入 `--sandbox` 可能仍沿用本机默认权限。程序不会修改系统策略或切换到完全访问模式。
 - 工作区沙箱不能替代外部工具自身的权限控制，只在可信的本机 Codex 配置下使用。子进程设置递归标记，关闭应用连接和多 Agent 功能，无权自行扩大授权。
-- 请求经标准输入传递，使用 `--ephemeral` 和临时结果文件。入口关闭 LangSmith 外发追踪及模型缓存，不记录原文、CLI 输出或凭据。模型仍会接收必要的角色指令和项目资料，禁止传入密钥或真实简历。
+- 请求经标准输入传递，使用 `--ephemeral` 和临时结果文件。`--json` 事件流只提取状态和统计值。入口关闭 LangSmith 外发追踪及模型缓存，不记录原文、CLI 原始输出或凭据。模型仍会接收必要的角色指令和项目资料，禁止传入密钥或真实简历。
 
 ## 如何判断结果
 

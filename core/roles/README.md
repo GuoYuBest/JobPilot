@@ -67,7 +67,7 @@ print(result["messages"][-1].content)
 
 ## 使用边界
 
-- [get_agent](role_agents.py) 接受 `Role` 成员或上表的调用标识。首次使用时通过 LangChain 的 `create_agent` 创建角色，使用 `with_listeners` 接入[统一日志](../../backend/logger/README.md)。Pydantic 校验请求上下文，项目代码只负责选择文档、限制读取范围和管理角色实例。
+- [get_agent](role_agents.py) 接受 `Role` 成员或上表的调用标识。首次使用时通过 LangChain 的 `create_agent` 创建角色，使用 `with_listeners` 接入[开发 LLM 日志](../logger/README.md)。Pydantic 校验请求上下文，项目代码只负责选择文档、限制读取范围和管理角色实例。
 - 模块用锁保证同一进程内每个角色只初始化一次。不同角色可以共享模型，也可以分别使用不同模型。重复获取同一角色时须传入首次绑定的模型对象，换用其他对象会抛出 `ValueError`。
 - 模块不在单例中保存项目文档或会话历史。对话只接受用户消息和助手历史消息，调用方按需提供代码片段与验证记录。项目资料会随系统消息交给所选模型，只能使用获准提供给该模型的资料。禁止从用户输入直接构造项目路径。
 - 各角色独立调用，项目经理只建议分工。通用 Agent 不绑定文件或命令工具。[开发入口](../development/README.md)注入本机 Codex CLI 聊天模型。只有前端、后端和测试角色设置了 `can_execute=True`，还需要本次授权、执行意图和允许写入的开发配置。新角色默认只读，角色提示词不能授予执行权限。

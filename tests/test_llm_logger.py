@@ -1,0 +1,136 @@
+"""验证开发 LLM 日志的独立生命周期、请求隔离和输出边界。"""
+
+import json
+import logging
+import os
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from threading import Barrier
+from unittest.mock import patch
+
+import pytest
+
+from backend import logger as business
+from backend.config import DevelopmentLogSettings, LoggingSettings
+from core.logger import (
+    configure_llm_logging,
+    get_request_id,
+    log_event,
+    request_context,
+    shutdown_llm_logging,
+)
+
+
+@pytest.fixture(autouse=True)
+def _reset_logging() -> Iterator[None]:
+    yield
+    shutdown_llm_logging()
+    business.shutdown_logging()
+
+
+def _read_events(directory: Path) -> list[dict[str, object]]:
+    return [json.loads(line) for line in (directory / "llm.jsonl").read_text("utf-8").splitlines()]
+
+
+def test_concurrent_setup_and_level_change(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings = DevelopmentLogSettings(directory=tmp_path)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(configure_llm_logging, [settings] * 8))
+    with request_context("demo"):
+        log_event("request.started", "开发请求开始", authorized=True)
+    [event] = _read_events(tmp_path)
+    assert event["timestamp"] and event["request_id"] == "demo"
+    assert event["event"] == "request.started" and event["level"] == "INFO"
+    assert event["message"] == "开发请求开始" and event["authorized"] is True
+    assert capsys.readouterr().err.count("开发请求开始") == 1
+
+    second = tmp_path / "second"
+    configure_llm_logging(DevelopmentLogSettings(directory=second, level="WARNING"))
+    log_event("request.started", "低于阈值")
+    log_event("stream.warning", "事件损坏", level=logging.WARNING)
+    log_event("turn.failed", "调用失败", level=logging.ERROR)
+    assert [row["level"] for row in _read_events(second)] == ["WARNING", "ERROR"]
+    assert _read_events(tmp_path) == [event]
+    stdout, stderr = capsys.readouterr()
+    assert not stdout and "低于阈值" not in stderr and "事件损坏" in stderr
+
+
+def test_independent_of_business_logging_in_both_directions(tmp_path: Path) -> None:
+    root = logging.getLogger()
+    original = (root.level, list(root.handlers))
+    business.configure_logging(LoggingSettings(directory=tmp_path))
+    with patch.object(Path, "home", return_value=tmp_path):
+        configure_llm_logging(DevelopmentLogSettings())
+    jobs = business.get_logger("jobs")
+    with business.request_context("business"), request_context("development"):
+        jobs.info("业务查询")
+        log_event("request.started", "开发请求开始")
+    shutdown_llm_logging()
+    jobs.info("业务查询结束")
+    output = (tmp_path / "jobpilot.log").read_text("utf-8")
+    assert "request_id=business" in output and "业务查询结束" in output
+    assert "开发请求开始" not in output and "development" not in output
+
+    directory = tmp_path / ".jobpilot" / "development"
+    configure_llm_logging(DevelopmentLogSettings(directory=directory))
+    business.shutdown_logging()
+    log_event("request.finished", "开发请求结束")
+    first, last = _read_events(directory)
+    assert first["request_id"] == "development"
+    assert [first["message"], last["message"]] == ["开发请求开始", "开发请求结束"]
+    assert "业务查询" not in (directory / "llm.jsonl").read_text("utf-8")
+    assert (root.level, root.handlers) == original
+
+
+def test_concurrent_requests_restore_context_after_failure(tmp_path: Path) -> None:
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    ready = Barrier(2)
+
+    def emit(name: str) -> None:
+        with request_context(name):
+            with pytest.raises(ValueError), request_context("nested"):
+                raise ValueError
+            ready.wait(timeout=5)
+            assert get_request_id() == name
+            log_event("request.started", "开发请求开始", authorized=name == "first")
+
+    with request_context() as parent, ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(emit, ("first", "second")))
+        assert parent and parent != "-" and get_request_id() == parent
+    events = _read_events(tmp_path)
+    assert len(events) == 2
+    assert {e["request_id"]: e["authorized"] for e in events} == {"first": True, "second": False}
+
+
+def test_file_failure_keeps_console_without_exposing_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    blocked = tmp_path / "private-path"
+    blocked.touch()
+    configure_llm_logging(DevelopmentLogSettings(directory=blocked))
+    log_event("request.started", "开发请求开始")
+    stdout, stderr = capsys.readouterr()
+    assert not stdout and "WARNING" in stderr and "开发请求开始" in stderr
+    assert blocked.name not in stderr
+
+
+def test_daily_rollover_limits_only_llm_archives(tmp_path: Path) -> None:
+    today = date.today()
+    oldest, keep, yesterday = (today - timedelta(days=i) for i in (3, 2, 1))
+    active = tmp_path / "llm.jsonl"
+    expired = tmp_path / f"llm.jsonl.{oldest}"
+    retained = tmp_path / f"llm.jsonl.{keep}"
+    unrelated = tmp_path / f"jobpilot.log.{oldest}"
+    for path in (active, expired, retained, unrelated):
+        path.write_text("旧内容", encoding="utf-8")
+    stamp = datetime.combine(yesterday, datetime.min.time()).replace(hour=12).timestamp()
+    os.utime(active, (stamp, stamp))
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path, backup_count=2))
+    log_event("request.started", "开发请求开始")
+    assert not expired.exists() and retained.exists() and unrelated.exists()
+    assert (tmp_path / f"llm.jsonl.{yesterday}").read_text("utf-8") == "旧内容"
+    assert _read_events(tmp_path)[0]["event"] == "request.started"

@@ -33,6 +33,11 @@
     "intent_model": null,
     "role_model": null,
     "timeout_seconds": 300,
-    "allow_writes": true
+    "allow_writes": true,
+    "logging": {
+      "directory": null,
+      "level": "INFO",
+      "backup_count": 14
+    }
   }
 }

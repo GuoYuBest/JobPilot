@@ -1,5 +1,6 @@
 """校验全部候选角色后独立调用，任何角色都不作为默认接收者。"""
 
+import logging
 from collections.abc import Mapping, Sequence
 from threading import Lock
 from typing import Literal
@@ -8,12 +9,11 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import BaseModel, ConfigDict, InstanceOf, TypeAdapter, ValidationError
 
-from backend.logger import get_logger, log_operation
+from core.logger import log_event
 from core.roles import ROLE_REGISTRY, ProjectContext, Role, get_agent
 
 from .intent_recognition import Intent, IntentDecision, build_recognizer
 
-_logger = get_logger("intent")
 _NO_MATCH = "暂时找不到能处理这项需求的 Agent。"
 _CLARIFY = "请说明具体需求和希望得到的结果。"
 _EXECUTION_UNCONFIRMED = "执行结果未确认，可能已有部分改动。请先检查工作区，勿自动重试。"
@@ -48,12 +48,23 @@ def _read_execution_report(reply: str, role: Role) -> ExecutionReport:
     try:
         report = ExecutionReport.model_validate_json(reply)
     except ValidationError:
-        _logger.error("角色执行回执无效 | 角色=%s", role.value, exc_info=True)
+        log_event(
+            "execution.invalid",
+            "角色执行回执无效",
+            role=role,
+            level=logging.ERROR,
+            exc_info=True,
+        )
         return ExecutionReport(status="failed", message=_EXECUTION_UNCONFIRMED)
-    if report.status == "blocked":
-        _logger.warning("角色执行受限 | 角色=%s", role.value)
-    elif report.status == "failed":
-        _logger.error("角色执行未完成 | 角色=%s", role.value)
+    log_event(
+        "execution.report",
+        "角色执行回执",
+        role=role,
+        status=report.status,
+        level={"completed": logging.INFO, "blocked": logging.WARNING, "failed": logging.ERROR}[
+            report.status
+        ],
+    )
     return report
 
 
@@ -90,6 +101,7 @@ class IntentRouter:
     ) -> RouteResult:
         """处理一条用户消息。历史属于当前请求，不写入单例。"""
         if not text.strip():
+            log_event("intent.clarify", "请求为空，需要澄清")
             return RouteResult(status="clarify", intent="clarify", message=_CLARIFY)
         previous = []
         for item in history:
@@ -104,26 +116,28 @@ class IntentRouter:
         try:
             decision = self._recognizer.invoke({"text": text, "history": previous})
         except Exception:
-            # 链的错误已由 log_run 脱敏记录，不能把解析异常中的原文返回给用户。
+            # 链的错误已由开发日志监听器记录，不能把解析异常中的原文返回给用户。
             return RouteResult(status="error", message="暂时无法可靠识别需求，未调用角色。")
 
         intent = decision.intent
         roles = _match_roles(decision)
         can_clarify_without_role = intent == "clarify" and not decision.targets
         if intent == "unsupported" or (not roles and not can_clarify_without_role):
-            _logger.info("未匹配到可用角色")
+            log_event("intent.unsupported", "未匹配到可用角色")
             return RouteResult(status="unsupported", intent="unsupported", message=_NO_MATCH)
         if intent == "clarify" or decision.question:
-            _logger.info("意图待澄清")
+            log_event("intent.clarify", "意图待澄清")
             return RouteResult(
                 status="clarify", intent="clarify", message=decision.question or _CLARIFY
             )
+        for role in roles:
+            log_event("intent.matched", "已匹配角色", intent=intent, role=role)
         if intent == "execution" and (
             allow_execution is not True
             or models is None
             or any(not ROLE_REGISTRY[role].can_execute for role in roles)
         ):
-            _logger.warning("本次请求或匹配角色没有执行权限")
+            log_event("intent.blocked", "本次请求或匹配角色没有执行权限", level=logging.WARNING)
             return RouteResult(
                 status="unavailable",
                 intent=intent,
@@ -132,7 +146,7 @@ class IntentRouter:
             )
 
         if models is not None and not all(role in models for role in roles):
-            _logger.warning("未为全部匹配角色提供模型")
+            log_event("intent.unavailable", "未为全部匹配角色提供模型", level=logging.WARNING)
             return RouteResult(
                 status="unavailable",
                 intent=intent,
@@ -168,7 +182,7 @@ class IntentRouter:
                             message="\n\n".join(replies),
                         )
                 if not reply.strip():
-                    _logger.error("角色未返回有效文本")
+                    log_event("agent.empty", "角色未返回有效文本", level=logging.ERROR, role=role)
                     return RouteResult(
                         status="error", intent=intent, roles=roles, message="角色答复不完整。"
                     )
@@ -184,7 +198,7 @@ class IntentRouter:
             return RouteResult(
                 status="error", intent=intent, roles=roles, message="角色调用失败，未获得完整答复。"
             )
-        _logger.info("意图路由完成 | 角色数=%d", len(roles))
+        log_event("intent.routed", "意图路由完成", role_count=len(roles), intent=intent)
         return RouteResult(
             status="routed",
             intent=intent,
@@ -205,8 +219,12 @@ def get_router(model: BaseChatModel) -> IntentRouter:
         raise TypeError("请传入 LangChain 聊天模型实例")
     with _lock:
         if _router is None:
-            with log_operation(_logger, "初始化意图路由"):
+            try:
                 _router = IntentRouter(model)
+            except Exception:
+                log_event("router.failed", "初始化意图路由失败", level=logging.ERROR, exc_info=True)
+                raise
+            log_event("router.created", "意图路由已初始化", level=logging.DEBUG)
         elif _router._model is not model:
             raise ValueError("意图路由已绑定其他模型，请复用首次传入的模型实例")
         return _router

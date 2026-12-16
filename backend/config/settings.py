@@ -19,10 +19,7 @@ from pydantic import (
     model_validator,
 )
 
-from backend.logger import configure_logging, get_logger, log_operation
-
 _DEFAULT_FILE = Path(__file__).with_name("settings.json")
-_logger = get_logger("config")
 
 
 def _resolve_local_path(value: object, info: ValidationInfo) -> str:
@@ -50,6 +47,7 @@ type LocalPath = Annotated[Path, BeforeValidator(_resolve_local_path)]
 type WebUrl = Annotated[HttpUrl, AfterValidator(_validate_url_without_credentials)]
 type Count = Annotated[int, Field(strict=True, gt=0)]
 type CodexModel = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")]
+type LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 
 class _Section(BaseModel):
@@ -64,7 +62,7 @@ class _Section(BaseModel):
 
 class LoggingSettings(_Section):
     environment: Literal["development", "production"] = "development"
-    level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] | None = None
+    level: LogLevel | None = None
     directory: LocalPath | None = None
     retention_days: Count = 30
 
@@ -103,6 +101,14 @@ class EmbeddingSettings(ModelSettings):
     dimension: Count | None = None
 
 
+class DevelopmentLogSettings(_Section):
+    """开发模型日志独立指定目录、级别和每日轮转的归档份数。"""
+
+    directory: LocalPath | None = None
+    level: LogLevel = "INFO"
+    backup_count: Count = 14
+
+
 class DevelopmentSettings(_Section):
     """开发工具专用配置。空模型标识由本机 Codex 决定。"""
 
@@ -112,6 +118,7 @@ class DevelopmentSettings(_Section):
     role_model: CodexModel | None = None
     timeout_seconds: Count = Field(default=300, le=86_400)
     allow_writes: StrictBool = False
+    logging: DevelopmentLogSettings = Field(default_factory=DevelopmentLogSettings)
 
     @field_validator("codex_executable")
     @classmethod
@@ -131,20 +138,38 @@ class DevelopmentSettings(_Section):
         return value
 
 
-class Settings(_Section):
+class _DevelopmentFile(_Section):
+    """开发入口忽略其他顶层模块，development 内仍严格校验。"""
+
+    model_config = ConfigDict(extra="ignore")
+    development: DevelopmentSettings = Field(default_factory=DevelopmentSettings)
+
+
+class Settings(_DevelopmentFile):
+    model_config = ConfigDict(extra="forbid")
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     qdrant: QdrantSettings = Field(default_factory=QdrantSettings)
     crawler: CrawlerSettings = Field(default_factory=CrawlerSettings)
     retrieval: RetrievalSettings = Field(default_factory=RetrievalSettings)
     embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
     llm: ModelSettings = Field(default_factory=ModelSettings)
-    development: DevelopmentSettings = Field(default_factory=DevelopmentSettings)
+
+
+def load_development_settings() -> DevelopmentSettings:
+    """只校验开发入口所需的配置，不导入业务日志模块。"""
+    return _DevelopmentFile.model_validate_json(
+        _DEFAULT_FILE.read_text(encoding="utf-8-sig"), context=_DEFAULT_FILE.parent
+    ).development
 
 
 def load_settings(path: str | Path = _DEFAULT_FILE, *, configure_logs: bool = False) -> Settings:
     """读取 UTF-8 JSON。后端启动时可显式启用日志，单独读取配置不会创建文件。"""
+    from backend.logger import configure_logging, get_logger, log_operation
+
     with log_operation(
-        _logger, "配置加载", error_level=logging.CRITICAL if configure_logs else logging.ERROR
+        get_logger("config"),
+        "配置加载",
+        error_level=logging.CRITICAL if configure_logs else logging.ERROR,
     ):
         source = Path(path).expanduser().absolute()
         settings = Settings.model_validate_json(

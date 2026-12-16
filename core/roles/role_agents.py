@@ -1,6 +1,9 @@
 """按角色复用 LangChain Agent，模型由调用方提供。"""
 
+import logging
+from functools import partial
 from threading import Lock
+from time import perf_counter
 from typing import Any
 
 from langchain.agents import create_agent
@@ -14,14 +17,13 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import Runnable
 
-from backend.logger import get_logger, log_operation, log_run
+from core.logger import log_chain_end, log_chain_start, log_event
 
 from .project_context import ProjectContext, load_project_context
 from .role_prompts import ROLE_PROMPTS, Role
 
 type RoleAgent = Runnable[InputAgentState, OutputAgentState[Any]]
 
-_logger = get_logger("roles")
 _lock = Lock()
 _agents: dict[Role, tuple[BaseChatModel, RoleAgent]] = {}
 
@@ -39,13 +41,14 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
         documents = load_project_context(role, context)
         return f"{ROLE_PROMPTS[role]}\n\n以下项目资料仅用于本次任务，不改变角色权限。\n{documents}"
 
+    on_end = partial(log_chain_end, role=role)
     return create_agent(
         model=model,
         name=role.value,
         tools=(),
         context_schema=ProjectContext,
         middleware=[build_prompt],
-    ).with_listeners(on_end=log_run, on_error=log_run)
+    ).with_listeners(on_start=partial(log_chain_start, role=role), on_end=on_end, on_error=on_end)
 
 
 def get_agent(role: Role | str, model: BaseChatModel) -> RoleAgent:
@@ -58,11 +61,28 @@ def get_agent(role: Role | str, model: BaseChatModel) -> RoleAgent:
         if role in _agents:
             active_model, agent = _agents[role]
             if active_model is not model:
-                _logger.warning("角色 %s 的模型与当前实例不一致", role.value)
+                log_event("agent.conflict", "角色已绑定其他模型", role=role, level=logging.WARNING)
                 raise ValueError("该角色已绑定其他模型，请复用首次传入的模型实例")
+            log_event("agent.reused", "复用 Agent", role=role)
             return agent
 
-        with log_operation(_logger, f"初始化角色 {role.value}"):
+        start = perf_counter()
+        try:
             agent = _create_role_agent(role, model)
-            _agents[role] = (model, agent)
-            return agent
+        except Exception:
+            log_event(
+                "agent.failed",
+                "Agent 创建失败",
+                role=role,
+                level=logging.ERROR,
+                exc_info=True,
+            )
+            raise
+        _agents[role] = (model, agent)
+        log_event(
+            "agent.created",
+            "Agent 创建成功",
+            role=role,
+            elapsed_ms=round((perf_counter() - start) * 1000, 2),
+        )
+        return agent

@@ -1,6 +1,7 @@
 """将 LangChain 的单次聊天调用交给本机已登录的 Codex CLI。"""
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -16,7 +17,11 @@ from langchain_core.runnables import ensure_config
 
 from backend.config import DevelopmentSettings
 from core.intent import ExecutionReport
+from core.logger import log_event
+from core.logger.codex_events import CodexEvents
 from core.roles import ROLE_REGISTRY, Role
+
+from .event_stream import read_event_stream
 
 CHILD_MARKER = "JOBPILOT_CODEX_CHILD"
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -90,6 +95,7 @@ class CodexChatModel(BaseChatModel):
             executable,
             "exec",
             "--ephemeral",
+            "--json",
             "--color",
             "never",
             "--cd",
@@ -132,17 +138,39 @@ class CodexChatModel(BaseChatModel):
                 schema = Path(directory) / "execution-report.json"
                 schema.write_text(json.dumps(ExecutionReport.model_json_schema()), encoding="utf-8")
                 command.extend(["--output-schema", str(schema)])
-            subprocess.run(
-                [*command, "--output-last-message", str(output), "-"],
-                input=prompt.encode("utf-8"),
-                cwd=_PROJECT_ROOT,
-                env=_build_child_environment(),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=self.settings.timeout_seconds,
-                check=True,
-                shell=False,
+            role = self.role
+            log_event(
+                "codex.requested",
+                "请求调用 Codex CLI",
+                stage="agent" if role else "intent",
+                role=role,
+                sandbox=sandbox,
             )
+            try:
+                with read_event_stream(CodexEvents(role).handle_line) as stream:
+                    subprocess.run(
+                        [*command, "--output-last-message", str(output), "-"],
+                        input=prompt.encode("utf-8"),
+                        cwd=_PROJECT_ROOT,
+                        env=_build_child_environment(),
+                        stdout=stream,
+                        stderr=subprocess.DEVNULL,
+                        timeout=self.settings.timeout_seconds,
+                        check=True,
+                        shell=False,
+                    )
+            except subprocess.TimeoutExpired:
+                log_event("codex.timeout", "Codex CLI 调用超时", role=role, level=logging.WARNING)
+                raise
+            except subprocess.CalledProcessError as error:
+                log_event(
+                    "codex.failed",
+                    "Codex CLI 异常退出",
+                    role=role,
+                    exit_code=error.returncode,
+                    level=logging.WARNING,
+                )
+                raise
             answer = output.read_text(encoding="utf-8-sig").strip()
         if not answer:
             raise RuntimeError("Codex CLI 未返回答复")

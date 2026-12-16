@@ -1,0 +1,109 @@
+"""将 Codex CLI 的公开 JSONL 事件投影为白名单字段，不转发任何正文。"""
+
+import json
+import logging
+from enum import StrEnum
+from typing import TypedDict
+
+from .llm_log import ITEM_ID_PATTERN, TOOL_TYPES, log_event
+
+_TOKEN_FIELDS = (
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+)
+
+
+class _ToolFields(TypedDict, total=False):
+    tool: str
+    item_id: str
+    file_count: int
+    exit_code: int
+
+
+class CodexEvents:
+    """每次 CLI 调用只保存宿主指定的角色和该流是否已告警。"""
+
+    def __init__(self, role: StrEnum | None) -> None:
+        self.role = role
+        self._has_warned = False
+
+    def _warn_invalid(self) -> None:
+        if not self._has_warned:
+            self._has_warned = True
+            log_event(
+                "stream.warning",
+                "Codex 事件格式无效，已跳过",
+                level=logging.WARNING,
+                role=self.role,
+            )
+
+    def handle_line(self, line: bytes) -> None:
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            self._warn_invalid()
+            return
+        if not isinstance(event, dict) or not isinstance(kind := event.get("type"), str):
+            self._warn_invalid()
+            return
+        if kind == "thread.started":
+            log_event("codex.started", "Codex 会话已启动", role=self.role)
+        elif kind == "turn.started":
+            log_event("turn.started", "Codex 开始处理", role=self.role)
+        elif kind == "turn.completed":
+            usage = event.get("usage", {})
+            if not isinstance(usage, dict):
+                self._warn_invalid()
+                usage = {}
+            counts = {
+                key: count
+                for key in _TOKEN_FIELDS
+                if type(count := usage.get(key)) is int and 0 <= count < 2**63
+            }
+            log_event("turn.completed", "Codex 本轮结束", role=self.role, exc_info=False, **counts)
+        elif kind == "turn.failed":
+            log_event("turn.failed", "Codex 本轮失败", level=logging.ERROR, role=self.role)
+        elif kind == "error":
+            log_event("codex.error", "Codex 报告错误", level=logging.ERROR, role=self.role)
+        elif kind in ("item.started", "item.completed"):
+            item = event.get("item")
+            if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+                self._warn_invalid()
+            elif item["type"] in TOOL_TYPES:
+                self._log_tool(kind, item["type"], item)
+            elif item["type"] == "error":
+                log_event(
+                    "codex.warning", "Codex 报告非致命错误", level=logging.WARNING, role=self.role
+                )
+
+    def _log_tool(self, kind: str, tool: str, item: dict[str, object]) -> None:
+        fields: _ToolFields = {"tool": tool}
+        item_id = item.get("id")
+        if isinstance(item_id, str) and ITEM_ID_PATTERN.fullmatch(item_id):
+            fields["item_id"] = item_id
+        if kind == "item.started":
+            log_event("tool.started", "工具调用开始", role=self.role, **fields)
+            return
+
+        code = item.get("exit_code") if tool == "command_execution" else None
+        if type(code) is int and -(2**31) <= code < 2**31:
+            fields["exit_code"] = code
+        changes = item.get("changes")
+        if tool == "file_change" and isinstance(changes, list):
+            fields["file_count"] = len(changes)
+
+        # item.completed 仅表示工具已结束，非零退出码或失败状态优先。
+        status = item.get("status")
+        if (
+            status in ("failed", "interrupted")
+            or fields.get("exit_code", 0) != 0
+            or item.get("error") is not None
+        ):
+            log_event("tool.failed", "工具调用失败", level=logging.ERROR, role=self.role, **fields)
+        elif status == "completed" and (code is None or "exit_code" in fields):
+            log_event("tool.completed", "工具调用完成", role=self.role, **fields)
+        else:
+            log_event("tool.unconfirmed", "工具调用结束，结果未确认", role=self.role, **fields)
