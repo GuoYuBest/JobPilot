@@ -11,6 +11,7 @@
 | `qdrant.path` | 本地 Qdrant 数据目录 | 与 `qdrant.url` 二选一，建议放在源码目录外 |
 | `qdrant.url` | 独立 Qdrant 服务地址 | HTTP 或 HTTPS 地址，包含实际端口 |
 | `qdrant.collection` | 向量集合名称 | 英文字母、数字、下划线或连字符 |
+| `qdrant.is_multivector` | 每个点是否保存多个向量 | 可选布尔值，默认 `false`。使用[解析岗位分段入库](../retrieval/README.md#解析岗位分段入库)时设为 `true` 并选择专用新集合。已有集合不能直接切换模式 |
 | `crawler.sites` | 计划采集的招聘网站 | HTTP 或 HTTPS 网址组成的数组 |
 | `retrieval.top_k` | 未指定 `limit` 时的召回数量 | 仓库配置为 10。正整数，留空时需在检索时传入 `limit` |
 | `embedding.model` | 文本向量模型名称 | 本机模块使用 `BAAI/bge-small-zh-v1.5` |
@@ -18,6 +19,8 @@
 | `embedding.path` | Hugging Face Hub 缓存根目录 | 留空使用本机默认缓存，详见[离线准备](../embedding/README.md) |
 | `embedding.base_url` | 预留推理服务地址 | 本机嵌入要求留空，填写后拒绝加载 |
 | `embedding.dimension` | 向量维度 | 本机模型为 512。Qdrant 使用同一值，单独使用数据库时可填其他正整数 |
+| `embedding.chunk_size` | [解析岗位分段入库](../retrieval/README.md#解析岗位分段入库)的单段正文上限 | BGE token 数，严格正整数，默认 384。标题、章节名和特殊标记另计，整段最多 512 个 token |
+| `embedding.chunk_overlap` | 同一章节相邻片段的目标重叠量 | BGE token 数，默认 48。须为整数且满足 `0 ≤ chunk_overlap < chunk_size`，设为 0 关闭重叠 |
 | `llm.model` | Ollama 模型标识 | 仓库配置为 `qwen3.5:4b`，仅使用已安装的本机模型 |
 | `llm.path` | 预留本地路径 | Ollama 要求为 `null` |
 | `llm.base_url` | 本机服务根地址 | 仓库配置为 `http://127.0.0.1:11434`。只接受 HTTP 回环地址 `127.0.0.1`、`localhost`、`[::1]`，不附带路径、查询参数或片段 |
@@ -25,7 +28,9 @@
 | `llm.num_ctx` | Ollama 上下文长度 | 正整数，默认 8192 个 token，实际可用长度取决于模型和服务 |
 | `llm.timeout_seconds` | 本机 HTTP 超时 | 1 至 86400 的整数秒，默认 120。按连接、读写等操作分别计时，流式响应可持续更久 |
 
-旧配置可继续读取已有的模型名、路径及地址，缺少新增的三个数值字段时使用默认值。缺少模型名、服务地址或部署方式不兼容时，[open_llm](../llm/README.md) 在创建客户端前拒绝调用。客户端不使用环境中的代理或默认服务地址。
+旧配置缺少切分参数时分别使用默认值。若将 `chunk_size` 调至 48 或以下，须同时调小 `chunk_overlap`。两项均拒绝布尔值、小数、字符串和 `null`。读取时复用 Pydantic 严格整数约束和 `model_validator` 校验两项的大小关系。标题占用空间和整词边界可能缩小实际窗口，详见[文档切分](../embedding/README.md#文档切分)。
+
+旧配置可继续读取已有的模型名、路径及地址，缺少大语言模型的三个数值字段时使用默认值。缺少模型名、服务地址或部署方式不兼容时，[open_llm](../llm/README.md) 在创建客户端前拒绝调用。客户端不使用环境中的代理或默认服务地址。
 
 Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在目录为基准。账号、密钥和会话凭据不得写入配置文件或网址。
 

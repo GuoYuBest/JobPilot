@@ -2,6 +2,7 @@
 
 import logging
 import math
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -9,7 +10,9 @@ from threading import Lock
 from typing import override
 
 from langchain_core.embeddings import Embeddings
-from tokenizers import Tokenizer
+from langchain_text_splitters.base import Tokenizer as WindowTokenizer
+from langchain_text_splitters.base import split_text_on_tokens
+from tokenizers import Encoding, Tokenizer
 
 from backend.config import Settings
 from backend.config.settings import EmbeddingSettings
@@ -26,6 +29,72 @@ _logger = get_logger("embedding")
 class _Encoder:
     model: Embeddings
     tokenizer: Tokenizer
+
+    def count_tokens(self, text: str) -> int:
+        # HuggingFaceEmbeddings 先将换行换成空格。分段和推理预检共用同一规则。
+        return len(self.tokenizer.encode(text.replace("\n", " "), add_special_tokens=True))
+
+
+def _split_body(text: str, encoded: Encoding, size: int, overlap: int) -> list[tuple[int, str]]:
+    """用 token 位置代替词表 ID，让解码保留原文及准确的字符起点。"""
+    ends = [0, *(end for _, end in encoded.offsets)]
+    words = encoded.word_ids
+    count = len(words)
+    if not count:
+        raise ValueError("正文缺少可嵌入的 token")
+    ends[-1] = len(text)
+    # 只有完整词的两侧可以切分，避免续词在新段开头重新分词。
+    boundaries = [0, *(i for i in range(1, count) if words[i - 1] != words[i]), count]
+    starts: list[int] = []
+    covered = 0
+    shift = 0
+
+    def encode_positions(_: str) -> list[int]:
+        return list(range(max(0, covered - overlap), count))
+
+    def decode_window(positions: list[int]) -> str:
+        nonlocal covered, shift
+        if covered == count:
+            return ""
+        # 收窄重叠，确保本段至少容纳一个尚未覆盖的完整词。
+        next_end = boundaries[bisect_right(boundaries, covered)]
+        if next_end - covered > size:
+            raise ValueError("正文 token 空间不足以容纳一个完整单词")
+        left = max(positions[0] + shift, next_end - size)
+        first = boundaries[bisect_left(boundaries, left)]
+        right = min(first + size, count)
+        last = boundaries[bisect_right(boundaries, right) - 1]
+        if last < count:
+            # 优先换行、句末，不能只切出上一段的重叠部分。
+            lower = ends[max(covered, first + overlap)]
+            upper = ends[last]
+            boundary = text.rfind("\n", lower, upper)
+            if boundary < 0:
+                boundary = max(text.rfind(mark, lower, upper) for mark in "。！？；")
+            if boundary >= 0 and text[lower : boundary + 1].strip():
+                candidate = bisect_right(ends, boundary + 1) - 1
+                if candidate > max(covered, first + overlap) and (
+                    words[candidate - 1] != words[candidate]
+                ):
+                    last = candidate
+        starts.append(ends[first])
+        # 整词对齐后，同步平移后续窗口，避免漏词或多计重叠。
+        covered = last
+        shift = last - (positions[-1] + 1)
+        return text[ends[first] : ends[last]]
+
+    chunks: list[str] = []
+    tokenizer = WindowTokenizer(
+        tokens_per_chunk=size,
+        chunk_overlap=overlap,
+        encode=encode_positions,
+        decode=decode_window,
+    )
+    # 整词收边可能使最后一个窗口提前结束，仅对未覆盖的尾部继续切分。
+    while covered < count:
+        shift = 0
+        chunks.extend(split_text_on_tokens(text=text, tokenizer=tokenizer))
+    return list(zip(starts, chunks, strict=True))
 
 
 def _require_cuda() -> None:
@@ -106,6 +175,27 @@ class BgeEmbeddings(Embeddings):
             # 单进程模式没有 close 接口，清空引用使持有旧句柄的调用方也释放模型。
             self._encoder = None
 
+    def split_document(self, text: str, *, prefix: str) -> list[str]:
+        """返回不含前缀的正文片段，相邻片段可重叠。"""
+        return [part for _, part in self.split_document_with_offsets(text, prefix=prefix)]
+
+    def split_document_with_offsets(self, text: str, *, prefix: str) -> list[tuple[int, str]]:
+        """返回各段在原始正文中的字符起点和原文，偏移按章节独立计算。"""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("待切分正文不能为空")
+        if not isinstance(prefix, str) or not prefix.strip() or not prefix.endswith("\n"):
+            raise ValueError("文档前缀须以换行分隔正文")
+        with self._lock:
+            encoder = self._encoder
+            if encoder is None:
+                raise RuntimeError("嵌入模型已释放，请重新打开")
+            budget = min(self._settings.chunk_size, _MAX_TOKENS - encoder.count_tokens(prefix))
+            if budget <= 0:
+                raise ValueError("文档前缀未给正文留出 token 空间")
+            # 直接按原文偏移切片，避免 decode 将大小写、空白和未知词改写。
+            encoded = encoder.tokenizer.encode(text.replace("\n", " "), add_special_tokens=False)
+            return _split_body(text, encoded, budget, min(self._settings.chunk_overlap, budget - 1))
+
     @override
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         return self._encode(texts, is_query=False)
@@ -129,9 +219,7 @@ class BgeEmbeddings(Embeddings):
             for text in texts:
                 if not isinstance(text, str) or not text.strip():
                     raise ValueError("嵌入文本必须是非空字符串")
-                # HuggingFaceEmbeddings 先将换行换成空格，再由模型给查询添加指令。
-                prepared = prefix + text.replace("\n", " ")
-                if len(encoder.tokenizer.encode(prepared, add_special_tokens=True)) > _MAX_TOKENS:
+                if encoder.count_tokens(prefix + text) > _MAX_TOKENS:
                     raise ValueError("文本含查询指令和特殊符号后不能超过 512 个 token")
             try:
                 if is_query:

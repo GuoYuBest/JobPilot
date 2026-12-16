@@ -5,11 +5,13 @@ import math
 from collections.abc import Sequence
 from numbers import Real
 from threading import Lock
-from typing import cast
+from typing import cast, override
 from uuid import UUID
 
+from langchain_core.callbacks import CallbackManagerForRetrieverRun
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
+from langchain_core.retrievers import BaseRetriever
 from langchain_core.runnables import Runnable
 from langchain_qdrant import QdrantVectorStore
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
@@ -86,12 +88,16 @@ class QdrantStore:
         vector_size: int,
         *,
         default_limit: int | None = 10,
+        is_multivector: bool = False,
     ) -> None:
         with log_operation(_logger, "Qdrant 连接检查", expected=(ValueError,)):
             self._client = client
             self._add_lock = Lock()
             self._collection = validate_collection_name(collection)
             self._vector_size = _validate_positive_int(vector_size, "vector_size")
+            if not isinstance(is_multivector, bool):
+                raise ValueError("is_multivector 必须为布尔值")
+            self._is_multivector = is_multivector
             self._default_limit = (
                 _validate_positive_int(default_limit, "default_limit")
                 if default_limit is not None
@@ -104,12 +110,19 @@ class QdrantStore:
                 raise RuntimeError(f"需要 Qdrant 1.17 或更高版本，当前为 {version}")
 
         with log_operation(_logger, "Qdrant 集合初始化") as stats:
+            multi_config = (
+                models.MultiVectorConfig(comparator=models.MultiVectorComparator.MAX_SIM)
+                if is_multivector
+                else None
+            )
             is_created = False
             if not client.collection_exists(collection):
                 is_created = client.create_collection(
                     collection,
                     vectors_config=models.VectorParams(
-                        size=self._vector_size, distance=models.Distance.COSINE
+                        size=self._vector_size,
+                        distance=models.Distance.COSINE,
+                        multivector_config=multi_config,
                     ),
                 )
             params = client.get_collection(collection).config.params
@@ -118,14 +131,20 @@ class QdrantStore:
                 not isinstance(vectors, models.VectorParams)
                 or vectors.size != self._vector_size
                 or vectors.distance != models.Distance.COSINE
-                or vectors.multivector_config is not None
+                or vectors.multivector_config != multi_config
                 or vectors.datatype not in (None, models.Datatype.FLOAT32)
                 or params.sparse_vectors
             ):
                 raise ValueError(
-                    f"集合 {collection} 需要单个 {self._vector_size} 维无名 float32 余弦向量"
+                    f"集合 {collection} 需要 {self._vector_size} 维无名 float32 余弦向量，"
+                    f"is_multivector={is_multivector}"
                 )
             stats["新建集合"] = is_created
+
+    @property
+    def is_multivector(self) -> bool:
+        """集合是否按一个点对应多个向量、取最高相似度的方式检索。"""
+        return self._is_multivector
 
     def _normalize_vector(self, vector: Sequence[float]) -> list[float]:
         # 在转换为 Qdrant 的 float32 前归一化，避免极端值溢出或被舍入为全零。
@@ -135,14 +154,18 @@ class QdrantStore:
     def _write(
         self,
         point_id: PointId,
-        vector: Sequence[float],
+        vectors: Sequence[Sequence[float]],
         payload: Payload,
         mode: models.UpdateMode,
     ) -> None:
         key = normalize_point_id(point_id)
         _validate_payload(payload)
-        values = self._normalize_vector(vector)
-        point = models.PointStruct(id=key, vector=values, payload=payload)
+        if not vectors or (not self.is_multivector and len(vectors) != 1):
+            raise ValueError("向量条数与集合模式不符")
+        values = [self._normalize_vector(vector) for vector in vectors]
+        point = models.PointStruct(
+            id=key, vector=values if self.is_multivector else values[0], payload=payload
+        )
         if mode == models.UpdateMode.INSERT_ONLY and self._client.retrieve(
             self._collection, ids=[key], with_payload=False, with_vectors=False
         ):
@@ -155,18 +178,34 @@ class QdrantStore:
             if mode == models.UpdateMode.UPDATE_ONLY:
                 raise KeyError(key)
             raise RuntimeError("未读到新增记录，请核实写入结果")
-        stored = cast(list[float] | None, saved.vector)
-        if saved.payload != payload or stored is None or not math.dist(stored, values) <= 1e-5:
+        stored = cast(list[list[float]], saved.vector if self.is_multivector else [saved.vector])
+        if (
+            saved.payload != payload
+            or not isinstance(stored, list)
+            or len(stored) != len(values)
+            or any(
+                not isinstance(row, list)
+                or len(row) != self._vector_size
+                or not math.dist(row, expected) <= 1e-5
+                for row, expected in zip(stored, values, strict=True)
+            )
+        ):
             raise RuntimeError("写入后核对不一致，请检查数据及并发写入")
 
     def add(
         self, point_id: PointId, vector: Sequence[float], payload: Payload | None = None
     ) -> None:
         """只新增，不覆盖已有点。"""
+        self.add_vectors(point_id, [vector], payload)
+
+    def add_vectors(
+        self, point_id: PointId, vectors: Sequence[Sequence[float]], payload: Payload | None = None
+    ) -> None:
+        """一次条件新增一个点及其所有向量。单向量集合只允许一行。"""
         # 同一进程并发新增完全相同的载荷时，仅靠回读无法判断由谁插入。
         with self._add_lock, log_operation(_logger, "新增向量", expected=(ValueError,)):
             self._write(
-                point_id, vector, {} if payload is None else payload, models.UpdateMode.INSERT_ONLY
+                point_id, vectors, {} if payload is None else payload, models.UpdateMode.INSERT_ONLY
             )
 
     def _retrieve(self, key: PointId) -> models.Record | None:
@@ -187,7 +226,7 @@ class QdrantStore:
     def update(self, point_id: PointId, vector: Sequence[float], payload: Payload) -> None:
         """整体替换已有点的向量和载荷，未找到时抛出 KeyError。"""
         with log_operation(_logger, "更新向量", expected=(ValueError, KeyError)):
-            self._write(point_id, vector, payload, models.UpdateMode.UPDATE_ONLY)
+            self._write(point_id, [vector], payload, models.UpdateMode.UPDATE_ONLY)
 
     def delete(self, point_id: PointId) -> None:
         """按 ID 删除，重复删除不报错。"""
@@ -238,20 +277,32 @@ class QdrantStore:
         with log_operation(_logger, "向量检索", expected=(ValueError,)) as stats:
             limit = self._resolve_search_limit(limit)
             _validate_score_threshold(score_threshold)
-            points = self._client.query_points(
-                self._collection,
-                query=self._normalize_vector(vector),
-                limit=limit,
-                query_filter=query_filter,
-                score_threshold=score_threshold,
-                with_payload=True,
-                with_vectors=False,
-            ).points
+            points = self._query_points(vector, limit, query_filter, score_threshold)
             stats["命中数"] = len(points)
             return points
 
+    def _query_points(
+        self,
+        vector: Sequence[float],
+        limit: int,
+        query_filter: models.Filter | None,
+        score_threshold: float | None,
+    ) -> list[models.ScoredPoint]:
+        values = self._normalize_vector(vector)
+        return self._client.query_points(
+            self._collection,
+            query=[values] if self.is_multivector else values,
+            limit=limit,
+            query_filter=query_filter,
+            score_threshold=score_threshold,
+            with_payload=True,
+            with_vectors=False,
+        ).points
+
     def as_langchain(self, embeddings: Embeddings) -> QdrantVectorStore:
         """复用集合创建原生 LangChain 接口。其 add_documents 对同 ID 执行覆盖写入。"""
+        if self.is_multivector:
+            raise ValueError("多向量集合请用 add_vectors 和 as_retriever")
         with log_operation(_logger, "LangChain 向量接口初始化", level=logging.DEBUG):
             return QdrantVectorStore(
                 client=self._client,
@@ -270,11 +321,44 @@ class QdrantStore:
         score_threshold: float | None = None,
     ) -> Runnable[str, list[Document]]:
         """为原生检索器绑定召回数量、Qdrant 过滤条件、余弦阈值和安全日志。"""
-        options: dict[str, object] = {"k": self._resolve_search_limit(limit)}
+        limit = self._resolve_search_limit(limit)
         _validate_score_threshold(score_threshold)
+        if self.is_multivector:
+            return _MultiVectorRetriever(
+                store=self,
+                embeddings=embeddings,
+                limit=limit,
+                query_filter=query_filter,
+                score_threshold=score_threshold,
+            ).with_listeners(on_end=log_run, on_error=log_run)
+        options: dict[str, object] = {"k": limit}
         if score_threshold is not None:
             options["score_threshold"] = score_threshold
         if query_filter is not None:
             options["filter"] = query_filter
         retriever = self.as_langchain(embeddings).as_retriever(search_kwargs=options)
         return retriever.with_listeners(on_end=log_run, on_error=log_run)
+
+
+class _MultiVectorRetriever(BaseRetriever):
+    """官方稠密检索器发送一维向量。多向量集合需要单行查询矩阵。"""
+
+    store: QdrantStore
+    embeddings: Embeddings
+    limit: int
+    query_filter: models.Filter | None
+    score_threshold: float | None
+
+    @override
+    def _get_relevant_documents(
+        self, query: str, *, run_manager: CallbackManagerForRetrieverRun
+    ) -> list[Document]:
+        points = self.store._query_points(
+            self.embeddings.embed_query(query), self.limit, self.query_filter, self.score_threshold
+        )
+        return [
+            QdrantVectorStore._document_from_point(
+                point, self.store._collection, "page_content", "metadata"
+            )
+            for point in points
+        ]

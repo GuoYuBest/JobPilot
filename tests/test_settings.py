@@ -38,10 +38,18 @@ def test_unset_settings_stay_empty(tmp_path: Path) -> None:
     assert settings.retrieval.top_k is None
     assert settings.embedding.device == "cuda"
     assert settings.embedding.dimension is None
+    assert (settings.embedding.chunk_size, settings.embedding.chunk_overlap) == (384, 48)
     for model in (settings.embedding, settings.llm):
         assert model.model is None
         assert model.path is None
         assert model.base_url is None
+
+
+@pytest.mark.parametrize(("size", "overlap"), [(1, 0), (32, 31), (384, 0)])
+def test_read_embedding_window(tmp_path: Path, size: int, overlap: int) -> None:
+    path = _write_settings(tmp_path, {"embedding": {"chunk_size": size, "chunk_overlap": overlap}})
+    settings = load_settings(path)
+    assert (settings.embedding.chunk_size, settings.embedding.chunk_overlap) == (size, overlap)
 
 
 def test_windows_utf8_bom_preserves_relative_path_base(tmp_path: Path) -> None:
@@ -219,6 +227,19 @@ def test_read_service_urls(tmp_path: Path) -> None:
         {"embedding": {"device": "auto"}},
         {"embedding": {"device": None}},
         {"embedding": {"device": True}},
+        {"embedding": {"chunk_size": 0, "chunk_overlap": 0}},
+        {"embedding": {"chunk_size": -1}},
+        {"embedding": {"chunk_size": True, "chunk_overlap": 0}},
+        {"embedding": {"chunk_size": 384.0}},
+        {"embedding": {"chunk_size": "384"}},
+        {"embedding": {"chunk_size": None}},
+        {"embedding": {"chunk_overlap": -1}},
+        {"embedding": {"chunk_overlap": False}},
+        {"embedding": {"chunk_overlap": 1.5}},
+        {"embedding": {"chunk_overlap": "48"}},
+        {"embedding": {"chunk_overlap": None}},
+        {"embedding": {"chunk_size": 48}},
+        {"embedding": {"chunk_size": 4, "chunk_overlap": 5}},
         {"development": {"enabled": 1}},
         {"development": {"allow_writes": "false"}},
         {"development": {"auto_route": "true"}},

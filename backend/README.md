@@ -15,7 +15,7 @@ AI 功能基于 LangChain 开发。模型只能生成建议或草稿，投递和
 - [database/](database/README.md) 提供 Qdrant 向量数据读写、过滤分页、相似度检索和 LangChain 文档接口，可通过 `open_store(settings)` 打开。
 - [embedding/](embedding/README.md) 通过 `open_embeddings(settings)` 共享本机中文 BGE 模型，为文档和查询生成向量。
 - [llm/](llm/README.md) 通过 `open_llm(settings)` 共享本机 Ollama 客户端，支持文本、流式和 Pydantic 结构化输出。
-- [retrieval/](retrieval/README.md) 提供 `JobDocument` 和 `JobRetriever`，支持岗位入库、城市过滤和语义检索。
+- [retrieval/](retrieval/README.md) 提供 `JobDocument` 和 `JobRetriever`，支持短岗位入库、解析岗位按章节分段入库、城市过滤和按快照检索。
 - [vector_validation.py](vector_validation.py) 统一校验向量维度、实数元素和有限正范数，供模型与数据库复用。
 
 ## 开发环境

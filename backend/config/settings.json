@@ -21,7 +21,9 @@
     "device": "cuda",
     "path": null,
     "base_url": null,
-    "dimension": 512
+    "dimension": 512,
+    "chunk_size": 384,
+    "chunk_overlap": 48
   },
   "llm": {
     "model": "qwen3.5:4b",

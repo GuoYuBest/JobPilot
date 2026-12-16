@@ -47,7 +47,9 @@ def _connect(identity: _Identity, api_key: str | None) -> _SharedStore:
         else:
             client = QdrantClient(url=str(db.url), api_key=api_key)
     try:
-        store = QdrantStore(client, db.collection, size, default_limit=limit)
+        store = QdrantStore(
+            client, db.collection, size, default_limit=limit, is_multivector=db.is_multivector
+        )
     except BaseException:
         client.close()
         raise

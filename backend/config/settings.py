@@ -83,6 +83,7 @@ class QdrantSettings(_Section):
     path: LocalPath | None = None
     url: WebUrl | None = None
     collection: Annotated[str, AfterValidator(validate_collection_name)] | None = None
+    is_multivector: StrictBool = False
 
     @model_validator(mode="after")
     def check_location(self) -> Self:
@@ -108,6 +109,14 @@ class ModelSettings(_Section):
 class EmbeddingSettings(ModelSettings):
     device: Literal["cuda", "cpu"] = "cuda"
     dimension: Count | None = None
+    chunk_size: Count = 384
+    chunk_overlap: Annotated[int, Field(strict=True, ge=0)] = 48
+
+    @model_validator(mode="after")
+    def check_chunk_overlap(self) -> Self:
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError("embedding.chunk_overlap 必须小于 embedding.chunk_size")
+        return self
 
 
 class LlmSettings(ModelSettings):

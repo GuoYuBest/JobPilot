@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from traceback import format_exception
@@ -10,7 +11,8 @@ from langchain_core.documents import Document
 from langchain_core.embeddings import DeterministicFakeEmbedding
 from qdrant_client import QdrantClient, models
 
-from backend.database import PointAlreadyExistsError, QdrantStore
+from backend.config import Settings
+from backend.database import PointAlreadyExistsError, QdrantStore, open_store
 
 
 @pytest.fixture
@@ -223,3 +225,77 @@ def test_langchain_document_round_trip(store: QdrantStore) -> None:
     assert match.metadata["city"] == "深圳"
     store.delete(key)
     assert documents.similarity_search(doc.page_content) == []
+
+
+def test_multivector_mode_survives_reopen_and_rejects_incompatible_collections(
+    tmp_path: Path,
+) -> None:
+    db = {"path": tmp_path, "collection": "jobs"}
+    with pytest.raises(ValueError):
+        Settings.model_validate({"qdrant": {**db, "is_multivector": 1}})
+    config = {"embedding": {"dimension": 2}, "retrieval": {"top_k": 2}}
+    single = Settings.model_validate({**config, "qdrant": db})
+    multi = Settings.model_validate({**config, "qdrant": {**db, "is_multivector": True}})
+    with open_store(multi) as store:
+        with pytest.raises(RuntimeError, match="活动连接"), open_store(single):
+            pytest.fail("不得以不同模式复用集合")
+        store.add_vectors(1, [[5, 0], [0, 3]])
+        store.add(2, [3, 4])
+        with pytest.raises(ValueError, match="多向量"):
+            store.as_langchain(DeterministicFakeEmbedding(size=2))
+    with pytest.raises(ValueError, match="is_multivector"), open_store(single):
+        pytest.fail("不得用单向量模式打开多向量集合")
+    with open_store(multi) as reopened:
+        saved = reopened.get(1)
+        assert saved and saved.vector == [[1, 0], [0, 1]]
+        assert [p.id for p in reopened.search([0, 1])] == [1, 2]
+        assert [p.id for p in reopened.search([1, 0], score_threshold=0.9)] == [1]
+
+
+def test_multivector_insert_validates_whole_batch_and_has_one_winner() -> None:
+    with closing(QdrantClient(":memory:")) as client:
+        single = QdrantStore(client, "legacy", 2)
+        rows = [[1.0, 0.0], [0.0, 1.0]]
+        with pytest.raises(ValueError):
+            single.add_vectors(1, rows)
+        with pytest.raises(ValueError):
+            QdrantStore(client, "legacy", 2, is_multivector=True)
+        assert single.get(1) is None
+        store = QdrantStore(client, "chunks", 2, is_multivector=True)
+        for invalid in ([], [rows[0], [1.0]], [rows[0], [float("nan"), 1.0]]):
+            with pytest.raises(ValueError):
+                store.add_vectors(1, invalid)
+        assert store.get(1) is None
+
+        def insert(_: int) -> bool:
+            try:
+                store.add_vectors(1, rows)
+            except PointAlreadyExistsError:
+                return False
+            return True
+
+        with (
+            patch.object(client, "upsert", wraps=client.upsert) as write,
+            ThreadPoolExecutor(max_workers=4) as pool,
+        ):
+            assert sum(pool.map(insert, range(4))) == 1
+            write.assert_called_once()
+        saved = store.get(1)
+        assert saved and saved.vector == rows
+
+
+def test_multivector_readback_checks_all_rows_in_order() -> None:
+    with closing(QdrantClient(":memory:")) as client:
+        store = QdrantStore(client, "chunks", 2, is_multivector=True)
+        rows = [[1.0, 0.0], [0.0, 1.0]]
+        for key, readback in enumerate((rows[:1], rows[::-1], [rows[0], rows[0]])):
+            wrong = models.Record(id=key, payload={}, vector=readback)
+            with (
+                patch.object(client, "retrieve", side_effect=[[], [wrong]]),
+                patch.object(client, "upsert", wraps=client.upsert) as write,
+                pytest.raises(RuntimeError, match="核对不一致"),
+            ):
+                store.add_vectors(key, rows)
+            write.assert_called_once()
+            saved = store.get(key)
+            assert saved and saved.vector == rows

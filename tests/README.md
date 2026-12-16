@@ -8,6 +8,8 @@
 
 [嵌入测试](test_embedding.py)用模拟模型与本机构造的分词器验证查询前缀、截断边界、输出校验、并发复用、释放、异常恢复和脱敏。[岗位检索测试](test_job_retrieval.py)用模拟向量及真实本地 Qdrant 验证条件新增、复合过滤、排序、阈值、召回数量、异常与损坏快照。
 
+[解析岗位分段入库](../backend/retrieval/README.md#解析岗位分段入库)运行 `uv run --locked pytest tests/test_embedding.py tests/test_job_retrieval.py tests/test_qdrant_store.py tests/test_qdrant_connection.py tests/test_settings.py tests/test_job_parser.py tests/test_html_parser.py tests/test_logger.py`。虚构 HTML 配合模拟嵌入验证旧配置默认值、切分参数校验、无重叠拼接、重叠区间回查、快照原文无重复、WordPiece 词边界、512 token 预算、尾段检索、列表隔离、冲突和异常脱敏。Qdrant 内存与临时磁盘测试验证每个快照只占一个名额、并发条件新增、逐行回读、模式冲突与重开。该组测试不加载真实模型，真实 GPU 需另用模块示例验证。
+
 [本机大模型测试](test_local_llm.py)使用虚构输入与模拟响应。运行 `uv run --locked pytest tests/test_local_llm.py tests/test_settings.py tests/test_logger.py -rs`，核对普通、流式与结构化输出、取消与中断、配置限制、并发释放和日志隔离。官方集成的 HTTP 契约用例必须在装有 `langchain-ollama` 的环境中通过，跳过时该项未验证。真实模型、GPU 和 BGE 共存的检查步骤见[本机大语言模型](../backend/llm/README.md#验证)。
 
 在仓库根目录运行 `uv run --locked pytest tests/test_embedding.py tests/test_job_retrieval.py tests/test_settings.py`。以下用例无需模型缓存或实际 GPU。

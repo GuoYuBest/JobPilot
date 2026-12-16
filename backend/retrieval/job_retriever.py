@@ -19,6 +19,7 @@ from backend.config.settings import SourceUrl
 from backend.database import QdrantStore
 from backend.database.qdrant_store import PointId, normalize_point_id
 from backend.embedding import BgeEmbeddings
+from backend.job_parser import ParsedJob, ParsedJobs
 from backend.logger import get_logger, log_operation, use_error_listener
 
 type _Text = Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1)]
@@ -64,6 +65,63 @@ def _read_job(document: Document, scope: dict[str, str]) -> JobDocument:
     )
 
 
+def _select_job(parsed: ParsedJobs, index: int | None) -> tuple[int, ParsedJob]:
+    if not isinstance(parsed, ParsedJobs) or not parsed.jobs:
+        raise ValueError("没有可入库的解析岗位")
+    if index is None:
+        if parsed.kind != "detail":
+            raise ValueError("列表页须明确指定 job_index")
+        index = 0
+    if type(index) is not int or not 0 <= index < len(parsed.jobs):
+        raise ValueError("job_index 必须是有效的岗位序号")
+    return index, parsed.jobs[index]
+
+
+def _prepare_snapshot(
+    parsed: ParsedJobs, snapshot_id: PointId, job_index: int | None, embeddings: BgeEmbeddings
+) -> tuple[JobDocument, list[str], dict[str, object]]:
+    index, job = _select_job(parsed, job_index)
+    conflicts = job.conflicts
+    if {"title", "responsibilities", "requirements"}.intersection(conflicts):
+        raise ValueError("标题、职责或要求存在冲突，请先核对原文")
+    if not job.title.value:
+        raise ValueError("岗位缺少标题")
+    sections = []
+    for name, heading, field in (
+        ("responsibilities", "岗位职责", job.responsibilities),
+        ("requirements", "任职要求", job.requirements),
+    ):
+        if value := field.value:
+            source = next(item.source for item in field.evidence if item.value == value)
+            sections.append((name, heading, value, source))
+    if not sections:
+        # description 可能是整页正文，不能用来自动补齐未授权的字段。
+        raise ValueError("岗位缺少职责和任职要求")
+    snapshot = JobDocument(
+        id=snapshot_id,
+        title=job.title.value,
+        description="\n".join(f"{heading}\n{value}" for _, heading, value, _ in sections),
+        city=None if "city" in conflicts else job.city.value,
+        source_url=parsed.source_url,
+    )
+    texts = []
+    chunks = []
+    for name, heading, value, source in sections:
+        prefix = f"{snapshot.title}\n{heading}\n"
+        for start, part in embeddings.split_document_with_offsets(value, prefix=prefix):
+            texts.append(prefix + part)
+            end = start + len(part)
+            chunks.append({"field": name, "source": source, "start": start, "end": end})
+    metadata: dict[str, object] = {
+        "job_index": index,
+        "conflicts": list(conflicts),
+        "chunks": chunks,
+    }
+    for key in ("job_id", "company", "salary", "education", "experience"):
+        metadata[key] = None if key in conflicts else getattr(job, key).value
+    return snapshot, texts, metadata
+
+
 class JobRetriever:
     """复用宿主提供的连接和向量模型，不保存本次查询及其结果。"""
 
@@ -79,18 +137,42 @@ class JobRetriever:
     def add(self, job: JobDocument) -> None:
         """按点 ID 严格新增岗位。向量和载荷由数据库回读核验。"""
         job = JobDocument.model_validate(job)
+        self._add_snapshot(job, {}, None)
+
+    def add_parsed(
+        self, parsed: ParsedJobs, *, snapshot_id: PointId, job_index: int | None = None
+    ) -> int:
+        """仅索引选定岗位的标题、职责和要求，完成单点回读后返回分段数。"""
+        with log_operation(_logger, "岗位切分", expected=(ValueError,)) as stats:
+            if not self._store.is_multivector:
+                raise ValueError("解析岗位需要专用的多向量集合")
+            if not isinstance(self._embeddings, BgeEmbeddings):
+                raise ValueError("解析岗位需要本机 BGE 的实际分词器")
+            job, texts, metadata = _prepare_snapshot(
+                parsed, snapshot_id, job_index, self._embeddings
+            )
+            stats["分段数"] = len(texts)
+        self._add_snapshot(job, metadata, texts)
+        return len(texts)
+
+    def _add_snapshot(
+        self, job: JobDocument, metadata: dict[str, object], texts: list[str] | None
+    ) -> None:
         document = Document(
             page_content=f"{job.title}\n{job.description}",
             metadata={
+                **metadata,
                 **self._scope,
                 **job.model_dump(mode="json", exclude={"id", "description"}),
             },
         )
-        vectors = self._embeddings.embed_documents([document.page_content])
-        if len(vectors) != 1:
-            raise ValueError("单条岗位必须对应一个向量")
+        if texts is None:
+            texts = [document.page_content]
+        vectors = self._embeddings.embed_documents(texts)
+        if len(vectors) != len(texts):
+            raise ValueError("岗位分段数与向量条数不符")
         payload = document.model_dump(mode="json", include={"page_content", "metadata"})
-        self._store.add(job.id, vectors[0], payload)
+        self._store.add_vectors(job.id, vectors, payload)
 
     def search(
         self,

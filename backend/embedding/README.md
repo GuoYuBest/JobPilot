@@ -23,6 +23,14 @@ with request_context(), open_embeddings(get_settings()) as embeddings:
 
 同一进程中重叠的上下文按 `settings.embedding` 复用模型。活动期间配置冲突会抛出 `RuntimeError`。调用方应在应用生命周期内保持外层上下文，分词和推理按批次串行执行。最后一个使用者退出时等待正在执行的推理完成，清除模型及分词器引用，旧句柄不可继续使用。
 
+## 文档切分
+
+[岗位检索器](../retrieval/README.md#解析岗位分段入库)按职责、要求分别调用 `split_document_with_offsets(text, prefix=...)`，返回每段的 `(原文字符起点, 正文片段)`。只需要片段时仍可调用 `split_document(text, prefix=...)`。前缀包含标题和章节名，以换行结束。返回的片段不含前缀。开启重叠后，使用原始章节保存快照，不能直接拼接片段。
+
+[配置](../config/README.md)中的 `embedding.chunk_size` 和 `embedding.chunk_overlap` 均按正文的 BGE token 数计，默认 384 和 48。每段正文上限取配置值与 512 扣除前缀和特殊标记后余量的较小值。相邻片段最多重叠配置量，余量过小时重叠最多为正文上限减一。优先在换行、中文句末标点处分段，整词对齐时按需减少重叠，保证下一段至少增加一个完整词。前缀过长、一个完整词超出正文上限或正文没有有效 token 时抛出 `ValueError`。分段不做推理。调用方为每段加回相同前缀后，一批调用 `embed_documents`，保留整批长度预检。
+
+使用与 langchain-core 1.9.5 兼容的 `langchain-text-splitters` 1.2.0。直接复用 `langchain_text_splitters.base.Tokenizer` 和 `split_text_on_tokens` 生成重叠窗口。传入已加载的 BGE 分词器生成的 token 位置序列，通过 Tokenizers 0.23.3 的 `Encoding.offsets` 和 `word_ids` 对齐整词并切取原文。收短窗口后同步修正后续位置，继续切完尾部。这样能保留大小写、空白和未知词，即使正文重复也能定位。`SentenceTransformersTokenTextSplitter` 会另建模型并从词表 ID 解码。设置 `add_start_index=True` 后，`TextSplitter.create_documents` 用字符长度减去重叠量再查找子串，无法保证 token 重叠下的原文位置准确。
+
 ## 复用与校验
 
 - 加载时先用 `torch.cuda.is_available()` 检查所请求的 CUDA，再通过 `HuggingFaceEmbeddings.model_kwargs` 传入设备。官方集成不公开实际设备，加载后核对其 `_client.device.type`。Sentence Transformers 的 `encode` 默认沿用模型设备，岗位文档和查询共用该模型。只切换设备无需重建岗位集合。

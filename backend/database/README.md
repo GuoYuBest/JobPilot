@@ -45,7 +45,15 @@ with open_store(settings, api_key=os.getenv("QDRANT_API_KEY")) as jobs:
 
 通过 `open_store` 打开时，`search` 和 `as_retriever` 优先使用调用方指定的 `limit`，其次使用 `retrieval.top_k`。两者都为空时提示补充。直接构造 `QdrantStore` 保留原有默认值 10。分页大小由 `scroll` 单独控制。
 
-服务端版本由 Qdrant SDK 的 `parse_version` 解析。项目依赖[条件写入模式](https://qdrant.tech/documentation/manage-data/points/#update-mode)，因此在创建集合前检查服务端版本是否达到 1.17。集合不存在时创建。已有集合必须是相同维度的单个无名 float32 余弦向量，配置冲突时抛出异常，保留原数据。
+服务端版本由 Qdrant SDK 的 `parse_version` 解析。项目依赖[条件写入模式](https://qdrant.tech/documentation/manage-data/points/#update-mode)，因此在创建集合前检查服务端版本是否达到 1.17。集合不存在时创建。已有集合必须使用相同维度的无名 float32 余弦向量，单向量或多向量模式也必须一致。配置冲突时抛出异常，保留原数据。
+
+## 多向量集合
+
+默认保持单向量模式。新建[解析岗位专用集合](../retrieval/README.md#解析岗位分段入库)时，在配置中指定新的集合名和 `qdrant.is_multivector=true`，直接构造时使用 `QdrantStore(client, "parsed_jobs", 512, is_multivector=True)`。模式参与活动连接的配置比对。两类集合不能互相覆盖或原地切换。
+
+多向量模式使用 Qdrant 的 `MultiVectorComparator.MAX_SIM`。每次查询只传一行向量，点分数取其与各行向量的最高余弦相似度。过滤、阈值和数量都针对点。一次新增只写一个点，所有行共用该点的 ID 和载荷。写前逐行校验及归一化，条件写入后按顺序回读核对全部向量和载荷。`get` 读到的向量是二维列表。调用原有 `add` 或 `update` 时写入单行矩阵，更新仍会整体替换已有内容。
+
+锁定的 langchain-qdrant 1.1.0 稠密检索发送一维向量，无法直接查询多向量集合。该模式下 `as_langchain` 拒绝调用，`as_retriever` 复用 LangChain `BaseRetriever`、`Embeddings.embed_query`、`with_listeners` 及 Qdrant 客户端的 `query_points`，补充单行查询矩阵。结果复用官方集成的 `QdrantVectorStore._document_from_point` 还原文档和点 ID，升级集成时需复核该内部接口。
 
 ## 接口约定
 
@@ -54,6 +62,7 @@ with open_store(settings, api_key=os.getenv("QDRANT_API_KEY")) as jobs:
 | 方法 | 行为 |
 | --- | --- |
 | `add(id, vector, payload)` | 只新增，已存在时抛出 `PointAlreadyExistsError` |
+| `add_vectors(id, vectors, payload)` | 一次严格新增一个点，至少一行，单向量集合只允许一行 |
 | `get(id)` | 返回含向量和载荷的记录，未找到返回 `None` |
 | `update(id, vector, payload)` | 整体替换向量和载荷，未传入的旧字段会移除。记录不存在时抛出 `KeyError` |
 | `delete(id)` | 删除指定点，可重复执行 |
@@ -66,7 +75,7 @@ with open_store(settings, api_key=os.getenv("QDRANT_API_KEY")) as jobs:
 
 业务文档检索优先使用 `store.as_retriever(embeddings).invoke(query)`。它复用 LangChain 原生检索器并绑定召回数量和[日志监听器](../logger/README.md)。可选参数 `query_filter`、`score_threshold`、`limit` 与 `search` 共用过滤、余弦阈值和数量语义。检索正文、向量、元数据和过滤条件不进入日志。按岗位类型和城市检索见[岗位检索器](../retrieval/README.md)。
 
-调用 `store.as_langchain(embeddings)` 获得原生 [QdrantVectorStore](https://docs.langchain.com/oss/python/integrations/vectorstores/qdrant)。由调用方提供已配置的 LangChain `Embeddings`。文档集合使用 `page_content` 和 `metadata` 字段，避免与任意格式的向量记录混存。
+单向量集合调用 `store.as_langchain(embeddings)` 获得原生 [QdrantVectorStore](https://docs.langchain.com/oss/python/integrations/vectorstores/qdrant)。由调用方提供已配置的 LangChain `Embeddings`。文档集合使用 `page_content` 和 `metadata` 字段，避免与任意格式的向量记录混存。
 
 需要返回原始向量、完整载荷、分页游标和写入回执时，直接使用 Qdrant 客户端接口。文档接口的返回类型和覆盖行为无法满足这些约束。删除时将校验过的 ID 列表传给 `QdrantClient.delete`，由客户端构建选择器，项目检查完成状态。向量相似度计算和过滤均由数据库执行。
 
