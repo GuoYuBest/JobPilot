@@ -24,9 +24,12 @@
     "dimension": 512
   },
   "llm": {
-    "model": null,
+    "model": "qwen3.5:4b",
     "path": null,
-    "base_url": null
+    "base_url": "http://127.0.0.1:11434",
+    "temperature": 0.2,
+    "num_ctx": 8192,
+    "timeout_seconds": 120
   },
   "development": {
     "enabled": true,

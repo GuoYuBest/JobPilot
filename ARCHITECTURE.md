@@ -6,7 +6,7 @@
 
 JobPilot 采用 **Web 架构**。TypeScript 前端在浏览器中运行，通过 API 调用 Python 后端。后端负责业务校验、数据存储和招聘平台接入，使用 LangChain 编排模型调用。前端只接收展示和交互所需的数据。
 
-向量数据库采用 [Qdrant](backend/database/README.md)，用于向量、关联字段和相似度检索。首版建议面向本机单用户，由 Python 服务提供前端静态资源和 API。投递防重与回执记录所需的事务存储、Web 框架、模型提供方和首批渠道仍待选定。
+向量数据库采用 [Qdrant](backend/database/README.md)，用于向量、关联字段和相似度检索。大语言模型先接入[本机 Ollama](backend/llm/README.md)。首版建议面向本机单用户，由 Python 服务提供前端静态资源和 API。投递防重与回执记录所需的事务存储、Web 框架和首批渠道仍待选定。
 
 ## 用户界面
 
@@ -27,6 +27,7 @@ Web 前端位于 [frontend/](frontend/README.md)，其余业务模块位于 [bac
 | [后端配置](backend/config/README.md) | 读取并校验日志、Qdrant、招聘网站、召回数量、向量模型与本地大模型参数 | 不启动连接、采集或模型推理 |
 | [日志](backend/logger/README.md) | 分级输出、请求追踪、操作计时、异常栈脱敏和按天清理 | 不记录用户正文、凭据或模型输入输出 |
 | [本机嵌入](backend/embedding/README.md) | 通过 LangChain 官方集成加载离线 BGE，校验输入长度和输出向量 | 不下载模型，不保存岗位或查询 |
+| [本机大语言模型](backend/llm/README.md) | 通过 LangChain 调用本机 Ollama，提供文本、流式和结构化输出 | 不决定业务事实，不执行工具或投递 |
 | [岗位检索](backend/retrieval/README.md) | 岗位快照向量化、严格新增，按模型和城市过滤后取相似岗位 | 不判断投递资格，不联系招聘平台 |
 | 岗位库 | 搜索计划、标准化、去重、时效、匹配理由 | 只读取职位信息，不能提交申请 |
 | 简历 | 简历版本、项目事实、附件校验和字段授权 | 原始文件与可供模型使用的事实分开 |
@@ -47,7 +48,7 @@ Web 前端位于 [frontend/](frontend/README.md)，其余业务模块位于 [bac
 
 ## 运行与恢复
 
-- 后端各模块的服务实例在进程内单例运行。配置通过 `get_settings()` 初始化，日志器按模块名复用，Qdrant 活动连接通过 `open_store` 共享，嵌入模型通过 `open_embeddings` 共享。请求标识和业务数据按请求隔离。
+- 后端各模块的服务实例在进程内单例运行。配置通过 `get_settings()` 初始化，日志器按模块名复用，Qdrant 活动连接通过 `open_store` 共享，嵌入模型通过 `open_embeddings` 共享，Ollama 客户端通过 `open_llm` 共享。请求标识和业务数据按请求隔离。
 - 收集和生成可分批处理，已完成的项目立即保存。单个来源或模型故障不影响已保存的结果。
 - 同一平台账号的提交按队列顺序执行。每次外部提交前先保存任务状态，重启后先检查未结束的任务。
 - 申请记录以平台结果为准。本地记录和外部平台之间无法保证同一个事务，存在请求已送达但回执丢失的可能。此时暂停重发，按[一键投递](docs/03-one-click-apply.md)核对。

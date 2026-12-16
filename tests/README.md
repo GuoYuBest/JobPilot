@@ -4,6 +4,8 @@
 
 [嵌入测试](test_embedding.py)用模拟模型与本机构造的分词器验证查询前缀、截断边界、输出校验、并发复用、释放、异常恢复和脱敏。[岗位检索测试](test_job_retrieval.py)用模拟向量及真实本地 Qdrant 验证条件新增、复合过滤、排序、阈值、召回数量、异常与损坏快照。
 
+[本机大模型测试](test_local_llm.py)使用虚构输入与模拟响应。运行 `uv run --locked pytest tests/test_local_llm.py tests/test_settings.py tests/test_logger.py -rs`，核对普通、流式与结构化输出、取消与中断、配置限制、并发释放和日志隔离。官方集成的 HTTP 契约用例必须在装有 `langchain-ollama` 的环境中通过，跳过时该项未验证。真实模型、GPU 和 BGE 共存的检查步骤见[本机大语言模型](../backend/llm/README.md#验证)。
+
 在仓库根目录运行 `uv run --locked pytest tests/test_embedding.py tests/test_job_retrieval.py tests/test_settings.py`。以下用例无需模型缓存或实际 GPU。
 
 | 验证范围 | 前置条件与操作 | 通过标准 |

@@ -103,6 +103,12 @@ class EmbeddingSettings(ModelSettings):
     dimension: Count | None = None
 
 
+class LlmSettings(ModelSettings):
+    temperature: Annotated[float, Field(strict=True, ge=0, le=2, allow_inf_nan=False)] = 0.2
+    num_ctx: Count = 8192
+    timeout_seconds: TimeoutSeconds = 120
+
+
 class DevelopmentLogSettings(_Section):
     """开发模型日志独立指定目录、级别和每日轮转的归档份数。"""
 
@@ -158,7 +164,7 @@ class Settings(_DevelopmentFile):
     crawler: CrawlerSettings = Field(default_factory=CrawlerSettings)
     retrieval: RetrievalSettings = Field(default_factory=RetrievalSettings)
     embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
-    llm: ModelSettings = Field(default_factory=ModelSettings)
+    llm: LlmSettings = Field(default_factory=LlmSettings)
 
 
 def load_development_settings() -> DevelopmentSettings:
