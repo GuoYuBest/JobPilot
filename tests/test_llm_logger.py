@@ -101,6 +101,49 @@ def test_log_rejects_free_text_and_misplaced_labels(
     assert "private" not in str(rows) + capsys.readouterr().err
 
 
+def test_log_filters_diagnostics_at_write_time(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    log_event(
+        "tool.completed",
+        "完成",
+        tool="command_execution",
+        tool_name="git",
+        tool_action="git status",
+        failure_reason="权限不足",
+    )
+    log_event(
+        "tool.failed",
+        "失败",
+        tool="command_execution",
+        tool_name="git",
+        tool_action="git status private",
+        failure_reason="private",
+    )
+    log_event(
+        "tool.failed",
+        "失败",
+        tool="command_execution",
+        tool_name="git",
+        tool_action="npm test",
+        failure_reason="权限不足",
+    )
+    log_event(
+        "request.started",
+        "开始",
+        tool="command_execution",
+        tool_name="git",
+        tool_action="git status",
+        failure_reason="权限不足",
+    )
+    success, invalid, mismatch, unrelated = _read_events(tmp_path)
+    assert success["tool_action"] == "git status" and "failure_reason" not in success
+    assert mismatch["failure_reason"] == "权限不足" and "tool_action" not in mismatch
+    assert all({"tool_action", "failure_reason"}.isdisjoint(row) for row in (invalid, unrelated))
+    assert "private" not in str(invalid) + capsys.readouterr().err
+
+
 def test_concurrent_requests_restore_context_after_failure(tmp_path: Path) -> None:
     configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
     ready = Barrier(2)

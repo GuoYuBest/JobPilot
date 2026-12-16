@@ -18,6 +18,7 @@ import {
   clockTime,
   duration,
   entryName,
+  failureReason,
   formatCount,
   instanceLabel,
   intentName,
@@ -207,7 +208,13 @@ export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; se
           )}
           {step.kind === 'tool' && (
             <>
-              {!step.toolName && (
+              {step.state === 'failed' && (
+                <>
+                  <dt>失败原因</dt>
+                  <dd className="danger-text">{failureReason(last)}</dd>
+                </>
+              )}
+              {!step.toolName && !step.toolAction && (
                 <>
                   <dt>具体名称</dt>
                   <dd>未记录</dd>

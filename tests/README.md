@@ -18,6 +18,8 @@
 
 [开发日志测试](test_llm_logger.py)检查业务日志隔离、并发、等级、降级和轮转。[事件流测试](test_event_stream.py)以本地 Python 子进程验证实时读取和超时。[Codex 事件测试](test_codex_events.py)覆盖命令包装、显式工具名、未知名称降级、工具结果、用量统计、错误行与敏感内容过滤。开发日志和监测接口分别检查摘要与工具名的白名单及事件归属，接口还覆盖过渡版主题、静默告警、通道故障、快照和增量。
 
+工具诊断测试以虚构 CLI 事件验证 PowerShell 包装、组合操作、失败分类、旧记录和敏感字段隔离，检查终端、日志、快照和增量。前端[分组测试](../core/monitor/frontend/src/tool-groups.test.ts)覆盖多阶段、部分展开、全部展开和日志重新定位。浏览器验收时，用临时日志分别检查 41 次和 95 次调用，核对收起后计数不变、预览最多 5 条、各组独立展开、末项可选，按失败原因筛选后能查看对应调用。
+
 在项目根目录运行 `uv sync --locked` 和 `uv run pytest`。代码检查使用 `uv run ruff format --check backend core tests`、`uv run ruff check backend core tests` 和 `uv run mypy`。
 
 [监测接口测试](test_monitor_api.py)验证开发日志读取、字段过滤、本机同源约束、归档轮转、增量推送、重连、断开及服务退出。[监测前端](../core/monitor/frontend/README.md)使用 Node.js 24。在根目录运行 `npm --prefix core/monitor/frontend ci`、`npm --prefix core/monitor/frontend test` 和 `npm --prefix core/monitor/frontend run build`，验证事件归组、跨角色工具配对、结果状态、用量和严格类型。浏览器检查可使用临时日志目录模拟追加，在暂停接收期间写入结束记录，恢复时应补齐事件且无重复。

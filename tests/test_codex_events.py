@@ -129,6 +129,113 @@ def test_tool_name_requires_an_allowlisted_program_or_explicit_tool(
 
 
 @pytest.mark.parametrize(
+    ("command", "action"),
+    [
+        (
+            r'"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command '
+            '"$OutputEncoding = [System.Text.UTF8Encoding]::new($false); '
+            'uv run --locked python -m pytest private"',
+            "uv run python -m pytest",
+        ),
+        (
+            r"C:\Program Files\PowerShell\7\pwsh.exe -Command "
+            """'$env:PRIVATE="git"; $data = Get-Content private; git -C private status'""",
+            "Get-Content、git status",
+        ),
+        (
+            "pwsh -c 'git status; rg private; git status; git log; git show'",
+            "git status、rg、git log",
+        ),
+        ("pwsh -c 'npm --prefix private run build'", "npm run build"),
+        ("pwsh -Command \"npm --prefix 'private path' run check\"", "npm run check"),
+        ("cmd /c npm --prefix private test", "npm test"),
+        (
+            "bash -lc 'uv run --locked ruff check . && uv run mypy'",
+            "uv run ruff check、uv run mypy",
+        ),
+        ("pwsh -c \"@'\nprint('private'); git status\n'@ | uv run python -\"", "uv run python"),
+        ("pwsh -c 'Write-Output \"private; git log\"'", None),
+        (r'pwsh -Command "python -c \"print(1); git status; rg private\""', "python"),
+        (r'pwsh -Command "rg -n \"(git|git push|python|rg)\" core"', "rg"),
+        ("pwsh -c 'private git status'", None),
+        ("pwsh -c 'git status", None),
+        ("pwsh -Command 'git private status'", "git"),
+        ("rg 'private; git status' .", "rg"),
+    ],
+)
+def test_command_actions_keep_only_known_operations(command: str, action: str | None) -> None:
+    item = {"type": "command_execution", "id": "item_8", "command": command}
+    with patch("core.logger.codex_events.log_event") as log:
+        stream = CodexEvents(None)
+        stream.handle_line(_line("item.started", item=item))
+        stream.handle_line(_line("item.completed", item={**item, "status": "completed"}))
+    assert len(log.call_args_list) == 2
+    for call in log.call_args_list:
+        assert call.kwargs.get("tool_action") == action
+        if action:
+            assert call.kwargs["tool_name"] == action.split("、")[0].split()[0]
+        assert "failure_reason" not in call.kwargs
+    assert "private" not in str(log.call_args_list).lower()
+
+
+@pytest.mark.parametrize(
+    ("details", "reason"),
+    [
+        (
+            {"aggregated_output": "PermissionError: [Errno 13] Permission denied: private"},
+            "权限不足",
+        ),
+        ({"stderr": "拒绝访问 private"}, "权限不足"),
+        ({"error": {"code": "EACCES", "message": "private"}}, "权限不足"),
+        ({"error": {"message": "CommandNotFoundException: private"}}, "未找到命令"),
+        ({"aggregated_output": "Get-Content: Cannot find path 'private'"}, "文件或路径不存在"),
+        ({"stderr": "找不到路径 private"}, "文件或路径不存在"),
+        ({"error": "command timed out after 1000ms"}, "执行超时"),
+        ({"aggregated_output": "ModuleNotFoundError: No module named 'private'"}, "缺少依赖"),
+        ({"aggregated_output": "ParserError: private"}, "语法错误"),
+        ({"error": {"message": "Connection refused: private"}}, "连接失败"),
+        ({"aggregated_output": "private\n===== 2 failed, 1 passed in 2s ====="}, "测试未通过"),
+        (
+            {
+                "aggregated_output": "FAILED tests/test_file.py::test_permission_denied\n"
+                "1 failed in 0.01s"
+            },
+            "测试未通过",
+        ),
+        (
+            {
+                "aggregated_output": "FAILED tests/test_file.py::test_filenotfounderror\n"
+                "1 failed in 0.01s"
+            },
+            "测试未通过",
+        ),
+        ({"aggregated_output": "test_permission_denied test_filenotfounderror"}, "原因未识别"),
+        ({"aggregated_output": "private\nFound 1 error."}, "代码检查未通过"),
+        ({"type": "file_change", "error": "Failed to apply patch to private"}, "补丁应用失败"),
+        ({"type": "mcp_tool_call", "error": {"code": "ETIMEDOUT"}}, "执行超时"),
+        ({"status": "interrupted", "error": "permission denied"}, "调用已中断"),
+        ({"aggregated_output": "private", "command": "rg 'permission denied'"}, "原因未识别"),
+        ({"error": {"message": ["private"]}, "stderr": False}, "原因未识别"),
+        ({"exit_code": 1, "status": "completed"}, "原因未识别"),
+    ],
+)
+def test_failure_reasons_are_classified_without_forwarding_tool_text(
+    details: dict[str, object], reason: str
+) -> None:
+    item = {"type": "command_execution", "id": "item_5", "status": "failed", **details}
+    with patch("core.logger.codex_events.log_event") as log:
+        stream = CodexEvents(None)
+        stream.handle_line(_line("item.started", item=item))
+        stream.handle_line(_line("item.completed", item=item))
+    start, end = log.call_args_list
+    assert "failure_reason" not in start.kwargs
+    assert end.args[0] == "tool.failed" and end.kwargs["failure_reason"] == reason
+    assert end.kwargs["level"] == logging.ERROR
+    assert not stream.has_failed
+    assert "private" not in str(log.call_args_list)
+
+
+@pytest.mark.parametrize(
     ("item", "expected"),
     [
         ({"type": "command_execution", "status": "completed", "exit_code": 1}, "tool.failed"),

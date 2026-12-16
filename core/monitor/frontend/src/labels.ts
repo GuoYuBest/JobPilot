@@ -86,6 +86,15 @@ export function resultTitle(t: Trace) {
   if (t.state === 'blocked') return statusName(t.status)
   return stateText[t.state]
 }
+const shells = new Set(['pwsh', 'powershell', 'cmd', 'bash', 'sh', 'zsh'])
+function toolLabel(name?: string, action?: string) {
+  if (action) return action
+  if (name && shells.has(name)) return name + '（操作未记录）'
+  return name
+}
+export function failureReason(event: LogEvent) {
+  return event.failure_reason ?? '原因未记录'
+}
 export function stepTitle(step: Step) {
   switch (step.kind) {
     case 'request':
@@ -95,13 +104,14 @@ export function stepTitle(step: Step) {
     case 'agent':
       return roleName(step.role)
     case 'tool':
-      return step.toolName ?? toolType(step.toolType)
+      return toolLabel(step.toolName, step.toolAction) ?? toolType(step.toolType)
     case 'result':
       return '返回结果'
   }
 }
 export function toolList(steps: Step[]) {
-  return [...new Set(steps.filter((s) => s.kind === 'tool').map(stepTitle))].join('、')
+  const actions = steps.filter((s) => s.kind === 'tool').flatMap((s) => stepTitle(s).split('、'))
+  return [...new Set(actions)].join('、')
 }
 export function toolCaller(step: Step) {
   if (step.role) return roleName(step.role)
@@ -116,7 +126,9 @@ export function matchesRequest(t: Trace, search: string) {
   if (fields.join(' ').toLowerCase().includes(search)) return true
   return t.steps.some((step) => {
     if (step.kind !== 'tool') return false
-    return [step.toolName, step.toolType, toolType(step.toolType)].join(' ').toLowerCase().includes(search)
+    const fields = [step.toolName, stepTitle(step), step.toolType, toolType(step.toolType)]
+    if (step.state === 'failed') fields.push(failureReason(step.events.at(-1)!))
+    return fields.join(' ').toLowerCase().includes(search)
   })
 }
 export function instanceLabel(step: Step) {
@@ -143,7 +155,7 @@ export function stepCaption(step: Step, trace: Trace) {
     }
     case 'tool': {
       const last = step.events.at(-1)!
-      const result = stateText[step.state]
+      const result = step.state === 'failed' ? '失败 · ' + failureReason(last) : stateText[step.state]
       if (last.exit_code != null) return result + ' · 退出码 ' + last.exit_code
       if (last.file_count != null) return result + ' · ' + last.file_count + ' 个文件'
       return result
@@ -185,9 +197,14 @@ export function logMessage(e: LogEvent, trace: Trace, owner?: Step) {
       return role + ' · 执行回执 · ' + statusName(e.status)
   }
   if (owner?.kind === 'tool') {
-    const result = e.event === 'tool.started' ? '开始调用' : stateText[owner.state]
-    const name = e.tool_name ?? (e.item_id ? owner.toolName : undefined)
-    return [toolCaller(owner), toolType(owner.toolType), name, result].filter(Boolean).join(' · ')
+    const started = e.event === 'tool.started'
+    const result = started ? '开始调用' : stateText[owner.state]
+    const reason = !started && owner.state === 'failed' ? failureReason(e) : undefined
+    const name = toolLabel(
+      e.tool_name ?? (e.item_id ? owner.toolName : undefined),
+      e.tool_action ?? (e.item_id ? owner.toolAction : undefined),
+    )
+    return [toolCaller(owner), toolType(owner.toolType), name, result, reason].filter(Boolean).join(' · ')
   }
   const stage = e.role ? role : owner?.kind === 'intent' && !e.event.startsWith('intent.') ? '意图识别' : ''
   return stage ? stage + ' · ' + e.message : e.message
@@ -211,7 +228,8 @@ export function matchesLog(e: LogEvent, message: string, facts: string, search: 
   // 中文展示和原有结构化字段都可搜索，展开与导出仍使用接口事件。
   return [
     message, facts, logSource(e), e.event, e.message, e.level, e.timestamp, e.role, e.intent,
-    e.stage, e.sandbox, e.tool, e.status, e.exit_code != null ? 'exit_code=' + e.exit_code : '',
+    e.stage, e.sandbox, e.tool, e.tool_name, e.tool_action, e.failure_reason, e.status,
+    e.exit_code != null ? 'exit_code=' + e.exit_code : '',
   ].join(' ').toLowerCase().includes(search)
 }
 export function exportLog(t: Trace) {

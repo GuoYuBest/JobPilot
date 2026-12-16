@@ -84,6 +84,8 @@ class MonitorEvent(BaseModel):
     sandbox: str | None = None
     tool: str | None = None
     tool_name: str | None = None
+    tool_action: str | None = None
+    failure_reason: str | None = None
     item_id: str | None = Field(default=None, pattern=f"^{ITEM_ID_PATTERN.pattern}$")
     elapsed_ms: float | None = Field(default=None, ge=0, le=2**53 - 1)
     exit_code: int | None = Field(default=None, ge=-(2**31), lt=2**31)
@@ -103,13 +105,22 @@ class MonitorEvent(BaseModel):
         return value
 
     @field_validator(
-        "entry", "request_summary", "stage", "intent", "status", "sandbox", "tool", "tool_name"
+        "entry",
+        "request_summary",
+        "stage",
+        "intent",
+        "status",
+        "sandbox",
+        "tool",
+        "tool_name",
+        "tool_action",
+        "failure_reason",
     )
     @classmethod
     def validate_label(cls, value: str | None, info: ValidationInfo) -> str | None:
         event = info.data.get("event", "")
         if value is None or is_event_label(
-            event, info.field_name or "", value, info.data.get("tool")
+            event, info.field_name or "", value, info.data.get("tool"), info.data.get("tool_name")
         ):
             return value
         if (
@@ -123,8 +134,8 @@ class MonitorEvent(BaseModel):
     @computed_field
     def message(self) -> str:
         message = _MESSAGES[self.event]
-        label = self.request_summary or self.tool_name
-        return f"{message} · {label}" if label else message
+        label = self.request_summary or self.tool_action or self.tool_name
+        return " · ".join(part for part in (message, label, self.failure_reason) if part)
 
 
 class EventBatch(BaseModel):

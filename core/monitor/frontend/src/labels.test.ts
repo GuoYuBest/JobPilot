@@ -135,6 +135,44 @@ test('旧记录只展示已知类型，不从文案、匹配或实例推测摘�
   assert.ok(!matchesRequest(trace, 'git'))
 })
 
+test('按调用编号显示具体操作，失败原因只出现在对应的终态日志和工具详情', () => {
+  const command = { ...event, tool: 'command_execution', item_id: 'item_1', tool_name: 'uv' }
+  const start = { ...command, event: 'tool.started', tool_action: 'uv run python -m pytest' }
+  const failure = { ...command, event: 'tool.failed', exit_code: 1, failure_reason: '权限不足' }
+  const [trace] = buildTraces([start, failure])
+  const [tool] = trace.steps
+  const message = logMessage(failure, trace, tool)
+  assert.equal(message, '后端开发 · 命令执行 · uv run python -m pytest · 失败 · 权限不足')
+  assert.equal(logMessage(start, trace, tool), '后端开发 · 命令执行 · uv run python -m pytest · 开始调用')
+  assert.equal(stepCaption(tool, trace), '失败 · 权限不足 · 退出码 1')
+  assert.equal(toolList(trace.steps), start.tool_action)
+  for (const term of ['pytest', '权限不足']) {
+    assert.ok(matchesRequest(trace, term))
+    assert.ok(matchesLog(failure, message, logFacts(failure), term))
+  }
+  assert.equal(trace.events[1].tool_action, undefined)
+  assert.equal(trace.events[0].failure_reason, undefined)
+})
+
+test('组合命令在日志中保留操作顺序，概览对操作去重', () => {
+  const git = { ...event, tool: 'command_execution', event: 'tool.completed', tool_name: 'git' }
+  const [trace] = buildTraces([
+    { ...git, tool_action: 'git status、rg' },
+    { ...git, tool_action: 'git status、git diff' },
+  ])
+  assert.equal(toolList(trace.steps), 'git status、rg、git diff')
+  assert.match(logMessage(trace.events[1], trace, trace.steps[1]), /git status、git diff · 已完成/)
+})
+
+test('只有外壳或退出码的旧日志明确标出缺失信息，区分新事件的未识别原因', () => {
+  const old = { ...event, event: 'tool.failed', tool: 'command_execution', tool_name: 'pwsh', exit_code: 1 }
+  const recent = { ...old, tool_name: 'git', tool_action: 'git status', failure_reason: '原因未识别' }
+  const [trace] = buildTraces([old, recent])
+  assert.match(logMessage(old, trace, trace.steps[0]), /pwsh（操作未记录） · 失败 · 原因未记录/)
+  assert.equal(stepCaption(trace.steps[0], trace), '失败 · 原因未记录 · 退出码 1')
+  assert.match(logMessage(recent, trace, trace.steps[1]), /git status · 失败 · 原因未识别/)
+})
+
 test('只使用请求开始事件标注来源，旧记录和缺少开始事件时不推测', () => {
   const started = { ...event, event: 'request.started', role: undefined }
   for (const [entry, expected] of [

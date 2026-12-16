@@ -12,6 +12,8 @@ export type LogEvent = {
   status?: string
   tool?: string
   tool_name?: string
+  tool_action?: string
+  failure_reason?: string
   item_id?: string
   sandbox?: string
   authorized?: boolean
@@ -44,6 +46,7 @@ export type Step = Timeline & {
   parentId?: string
   calledAt?: string
   toolName?: string
+  toolAction?: string
   toolType?: string
 }
 
@@ -152,7 +155,7 @@ function toolOwner(role?: string) {
   return role ? 'agent-' + role : 'intent'
 }
 
-function recordTool(trace: Trace, row: LogEvent, pending: Map<string, Step>) {
+function recordTool(trace: Trace, row: LogEvent, pending: Map<string, Step>, ids: Map<string, number>) {
   const key = row.item_id ?? 'unnamed-' + row.tool
   const isStart = row.event === 'tool.started'
   const previous = pending.get(key)
@@ -161,15 +164,21 @@ function recordTool(trace: Trace, row: LogEvent, pending: Map<string, Step>) {
   if (
     tool &&
     ((tool.toolName && row.tool_name && tool.toolName !== row.tool_name) ||
+      (tool.toolAction && row.tool_action && tool.toolAction !== row.tool_action) ||
       (tool.toolType && row.tool && tool.toolType !== row.tool))
   ) {
     tool.state = 'unknown'
     tool = undefined
   }
   if (!tool) {
+    // 事件窗口滚动时，前面的调用会离开窗口。不能用可见序号绑定选中项和日志筛选。
+    const identity = [row.role, row.timestamp, row.event, key].join('-')
+    const occurrence = (ids.get(identity) ?? 0) + 1
+    ids.set(identity, occurrence)
+    trace.toolCount++
     tool = {
       kind: 'tool',
-      id: 'tool-' + ++trace.toolCount,
+      id: 'tool-' + identity + '-' + occurrence,
       state: 'unknown',
       startedAt: row.timestamp,
       events: [],
@@ -179,6 +188,7 @@ function recordTool(trace: Trace, row: LogEvent, pending: Map<string, Step>) {
   }
   tool.toolType ??= row.tool
   tool.toolName ??= row.tool_name
+  tool.toolAction ??= row.tool_action
   tool.events.push(row)
   if (isStart) {
     if (previous) previous.state = 'unknown'
@@ -198,6 +208,7 @@ function recordTool(trace: Trace, row: LogEvent, pending: Map<string, Step>) {
 
 function buildSteps(trace: Trace, now: number) {
   const stages = new Map<string, Step>()
+  const toolIds = new Map<string, number>()
   // 两个角色的 CLI 可能同时使用相同 item_id，且每轮都可能重新编号。
   const pending = new Map<string, Map<string, Step>>()
   const unfinished = trace.state === 'running' ? 'running' : 'unknown'
@@ -207,7 +218,7 @@ function buildSteps(trace: Trace, now: number) {
       const owner = toolOwner(row.role)
       const tools = pending.get(owner) ?? new Map<string, Step>()
       pending.set(owner, tools)
-      recordTool(trace, row, tools)
+      recordTool(trace, row, tools, toolIds)
       continue
     }
 

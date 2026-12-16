@@ -1,8 +1,8 @@
 """从请求和 CLI 条目生成固定标签。日志与监测接口共用同一份词表。"""
 
 import re
-import shlex
-from pathlib import PureWindowsPath
+
+from .command_labels import COMMAND_NAMES, parse_command
 
 # 只概括诉求，不能用于判断授权、角色或执行结果。
 _ACTIONS = {
@@ -178,44 +178,6 @@ def is_request_summary(value: str) -> bool:
     return False
 
 
-_SHELL_OPTIONS = {
-    "powershell": ("-command", "-c"),
-    "pwsh": ("-command", "-c"),
-    "bash": ("-c", "-lc"),
-    "sh": ("-c", "-lc"),
-    "zsh": ("-c", "-lc"),
-    "cmd": ("/c",),
-}
-_COMMANDS = {
-    name.casefold(): name
-    for name in (
-        *_SHELL_OPTIONS,
-        "git",
-        "rg",
-        "uv",
-        "python",
-        "python3",
-        "pytest",
-        "ruff",
-        "mypy",
-        "node",
-        "npm",
-        "npx",
-        "tsc",
-        "Get-Content",
-        "Get-ChildItem",
-        "Get-Item",
-        "Get-Location",
-        "Select-String",
-        "Test-Path",
-        "Set-Content",
-        "New-Item",
-        "Remove-Item",
-        "cat",
-        "ls",
-        "grep",
-    )
-}
 _NAMED_TOOLS = {
     "exec_command",
     "write_stdin",
@@ -235,8 +197,8 @@ _NAMED_TOOLS = {
     "browser_click",
     "browser_take_screenshot",
 }
-_TOOL_NAMES = {
-    "command_execution": set(_COMMANDS.values()),
+_TOOL_NAMES: dict[str, set[str] | frozenset[str]] = {
+    "command_execution": COMMAND_NAMES,
     "file_change": {"apply_patch"},
     "web_search": {"web_search"},
     "collab_tool_call": {"spawn_agent", "send_input", "wait", "close_agent", "resume_agent"},
@@ -251,49 +213,55 @@ def is_tool_name(tool: object, value: str) -> bool:
     return isinstance(tool, str) and value in _TOOL_NAMES.get(tool, set())
 
 
-def _program_name(token: str) -> str | None:
-    if "=" in token or "://" in token or token.endswith(("/", "\\")):
-        return None
-    name = PureWindowsPath(token).name.casefold().removesuffix(".exe")
-    return _COMMANDS.get(name)
-
-
-def _extract_program(command: str) -> str | None:
-    """只认命令开头的程序及常见 shell 包装的首个程序，不搜索参数或展开脚本。"""
-    if len(command) > 4096 or "\0" in command:
-        return None
-    lexer = shlex.shlex(command, posix=False)
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    try:
-        program = _program_name(next(lexer, "").strip("\"'"))
-        if program and program in _SHELL_OPTIONS:
-            option = next(lexer, "")
-            if program in ("powershell", "pwsh", "cmd"):
-                option = option.casefold()
-                flags = (
-                    ("/d", "/s")
-                    if program == "cmd"
-                    else ("-noprofile", "-nologo", "-noninteractive")
-                )
-                while option in flags:
-                    option = next(lexer, "").casefold()
-            if option in _SHELL_OPTIONS[program]:
-                body = next(lexer, "").strip("\"'").split(maxsplit=1)
-                if body:
-                    return _program_name(body[0]) or program
-        return program
-    except ValueError:
-        # CLI 未提供完整的可识别命令时仍保留工具类型和结果。
-        return None
-
-
 def extract_tool_name(tool: str, item: dict[str, object]) -> str | None:
     """不接收服务器名、自由格式的标识符、调用参数或工具输出。"""
     if tool == "command_execution":
-        command = item.get("command")
-        return _extract_program(command) if isinstance(command, str) else None
+        return parse_command(item.get("command"))[0]
     names = [item[key] for key in ("tool", "name", "tool_name") if key in item]
     if not names or not isinstance(names[0], str) or not is_tool_name(tool, names[0]):
         return None
     return names[0] if all(name == names[0] for name in names) else None
+
+
+# 只输出下列常量，避免路径、命令、测试输出和第三方错误详情进入日志。
+_FAILURE_PATTERNS = {
+    # 测试名和断言也可能含错误关键词，同一段输出优先采信明确的失败汇总。
+    "测试未通过": r"\b[1-9]\d* failed(?:,| in |\s*=+)|^failed [^\n]+::|测试失败",
+    "代码检查未通过": r"found [1-9]\d* errors?\b|would reformat:|error ts\d+:",
+    "权限不足": r"\bpermission(?:error|[ _]denied)\b|access (?:is |to .{1,256} is )?denied|"
+    r"\b(?:unauthorizedaccessexception|eacces|eperm)\b|\[winerror 5\]|拒绝访问|访问被拒绝|权限不足",
+    "未找到命令": r"\bcommandnotfoundexception\b|command[ _]not[ _]found|is not recognized as|"
+    r"不是内部或外部命令|无法将.{1,128}识别为|找不到命令",
+    "文件或路径不存在": r"\bfilenotfounderror\b|no such file or directory|cannot find path|"
+    r"cannot find the (?:file|path)|\b(?:pathnotfound|enoent)\b|找不到路径|系统找不到指定的文件|"
+    r"文件不存在",
+    "执行超时": r"timed? out|\btimeouterror\b|deadline exceeded|timeout expired|"
+    r"^(?:timeout|etimedout)$|执行超时|请求超时|操作超时",
+    "缺少依赖": r"\bmodulenotfounderror\b|no module named|cannot find module|未找到模块",
+    "语法错误": r"\b(?:parsererror|syntaxerror):|syntax error|语法错误",
+    "连接失败": r"\bconnection(?:refusederror|error| refused| reset)\b|failed to connect|"
+    r"连接失败|连接被拒绝",
+    "补丁应用失败": r"failed to apply patch|apply_patch verification failed|patch does not apply",
+}
+_INTERRUPTED = "调用已中断"
+_UNKNOWN_FAILURE = "原因未识别"
+FAILURE_REASONS = frozenset((*_FAILURE_PATTERNS, _INTERRUPTED, _UNKNOWN_FAILURE))
+
+
+def classify_tool_failure(item: dict[str, object]) -> str:
+    """工具已判失败时才归类。优先看错误字段，缺少证据时不从退出码猜原因。"""
+    if item.get("status") == "interrupted":
+        return _INTERRUPTED
+    error = item.get("error")
+    diagnostics: tuple[object, ...] = (
+        (error.get("code"), error.get("message")) if isinstance(error, dict) else (error,)
+    )
+    if item.get("type") == "command_execution":
+        diagnostics += (item.get("stderr"), item.get("aggregated_output"))
+    for value in diagnostics:
+        if isinstance(value, str):
+            tail = value[-4096:].casefold()
+            for reason, pattern in _FAILURE_PATTERNS.items():
+                if re.search(pattern, tail, re.MULTILINE):
+                    return reason
+    return _UNKNOWN_FAILURE

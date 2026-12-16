@@ -19,12 +19,14 @@ import FlowPanel from './FlowPanel'
 import { LogPanel, allLogs, type LogFilter } from './LogPanel'
 import { entryName, exportLog } from './labels'
 import { readRequestPin, requestHash, selectTrace } from './request-link'
+import { revealFromLog, type GroupModes } from './tool-groups'
 import type { Trace } from './trace'
 import { useEvents } from './use-events'
 import mark from '../mark.svg'
 
 function RequestView({ trace }: { trace: Trace }) {
   const [active, select] = useState<string>()
+  const [modes, setModes] = useState<GroupModes>({})
   const [filters, setFilters] = useState(allLogs)
   const [expanded, setExpanded] = useState(false)
   const selected =
@@ -76,14 +78,23 @@ function RequestView({ trace }: { trace: Trace }) {
       <RequestOverview trace={trace} />
       <Metrics trace={trace} onErrors={() => showLogs({ level: 'errors', query: '' })} />
       <div className="workspace">
-        <FlowPanel trace={trace} selected={selected} select={select} />
+        <FlowPanel
+          trace={trace}
+          selected={selected}
+          select={select}
+          modes={modes}
+          change={(id, mode) => setModes((current) => ({ ...current, [id]: mode }))}
+        />
         <Details trace={trace} step={selected} seeLogs={() => showLogs({ ...allLogs, scope: selected.id })} />
       </div>
       <LogPanel
         trace={trace}
         filters={filters}
         setFilters={setFilters}
-        select={select}
+        select={(step) => {
+          select(step.id)
+          setModes((current) => revealFromLog(current, step))
+        }}
         expanded={expanded}
         setExpanded={setExpanded}
       />
@@ -237,7 +248,12 @@ export function Monitor() {
           </p>
           <h3>定位工具失败</h3>
           <p>
-            点选节点可以查看详情，点击“查看相关日志”可筛选该节点及其工具。点击日志行可展开字段并定位节点。未记录名称时仅显示工具类型。工具失败后请求仍可能完成。
+            每个阶段的工具默认收起，展开可预览最多 5 次调用，再点“全部展开”可查看该阶段的所有调用。
+            点选节点可查看详情和相关日志，点击日志行可展开字段并定位节点。
+          </p>
+          <p>
+            点击“错误日志”可按具体操作或失败原因搜索。只显示能识别的工具和操作，组合命令中的某一项失败时，无法仅凭顺序确定是哪一项。
+            旧日志缺少原因时显示“原因未记录”。单次工具失败后，请求仍可能完成。
           </p>
           <h3>数据范围</h3>
           <p>

@@ -255,6 +255,32 @@ test('同编号工具名称来自同一角色的开始或结束，名称冲突�
   assert.equal(trace.events[1].tool_name, undefined)
 })
 
+test('同一工具不同操作不能因编号复用而错误归因', () => {
+  const common = { ...command, ...backend, tool_name: 'git' }
+  const [trace] = buildTraces([
+    row('tool.started', 0, { ...common, tool_action: 'git status' }),
+    row('tool.failed', 2, { ...common, tool_action: 'git diff', failure_reason: '权限不足' }),
+  ])
+  assert.deepEqual(
+    trace.steps.map((step) => [step.toolAction, step.state, step.elapsedMs]),
+    [['git status', 'unknown', undefined], ['git diff', 'failed', undefined]],
+  )
+  assert.equal(trace.failedTools, 1)
+})
+
+test('窗口淘汰较早事件后仍能按原节点定位同一次调用，同毫秒的重复记录独立展示', () => {
+  const rows = [
+    row('tool.completed', 1, command),
+    row('tool.started', 2, command),
+    row('tool.failed', 3, command),
+  ]
+  const [before] = buildTraces(rows)
+  const [after] = buildTraces([...rows.slice(1), row('tool.failed', 3, command), row('tool.failed', 3, command)])
+  assert.equal(before.steps[1].id, after.steps[0].id)
+  assert.equal(new Set(after.steps.map((s) => s.id)).size, 3)
+  assert.equal(after.toolCount, 3)
+})
+
 test('链完成无法单独确认执行结果，失败和受限以角色回执为准', () => {
   const chain = row('chain.completed', 1, backend)
   const end = row('request.finished', 3, { status: 'error', intent: 'execution' })

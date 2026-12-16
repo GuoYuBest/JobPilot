@@ -18,7 +18,8 @@ from threading import RLock
 from typing import TYPE_CHECKING, LiteralString, override
 from uuid import uuid4
 
-from .event_labels import TOOL_TYPES, is_request_summary, is_tool_name
+from .command_labels import is_command_action
+from .event_labels import FAILURE_REASONS, TOOL_TYPES, is_request_summary, is_tool_name
 
 if TYPE_CHECKING:
     from backend.config import DevelopmentLogSettings
@@ -64,12 +65,27 @@ EVENT_LABELS: dict[str, set[str] | frozenset[str]] = {
 }
 
 
-def is_event_label(event: str, key: str, value: str, tool: object) -> bool:
+def is_event_label(
+    event: str, key: str, value: str, tool: object, tool_name: object = None
+) -> bool:
     """写入和读取都校验标签与其所属事件，防止自由文本通过新增字段进入监测台。"""
     if key == "request_summary":
         return event == "request.started" and is_request_summary(value)
     if key == "tool_name":
         return event in _TOOL_EVENTS and is_tool_name(tool, value)
+    if key == "tool_action":
+        return (
+            event in _TOOL_EVENTS
+            and tool == "command_execution"
+            and is_command_action(tool_name, value)
+        )
+    if key == "failure_reason":
+        return (
+            event == "tool.failed"
+            and isinstance(tool, str)
+            and tool in TOOL_TYPES
+            and value in FAILURE_REASONS
+        )
     return value in EVENT_LABELS.get(key, set())
 
 
@@ -183,7 +199,7 @@ def log_event(
                 data[key] = value.value
             elif key == "item_id" and ITEM_ID_PATTERN.fullmatch(value):
                 data[key] = value
-            elif is_event_label(event, key, value, fields.get("tool")):
+            elif is_event_label(event, key, value, fields.get("tool"), fields.get("tool_name")):
                 data[key] = value
     if exc_info and (error := sys.exception()) is not None:
         data["error_type"] = type(error).__name__

@@ -5,7 +5,8 @@ import logging
 from enum import StrEnum
 from typing import TypedDict
 
-from .event_labels import TOOL_TYPES, extract_tool_name
+from .command_labels import parse_command
+from .event_labels import TOOL_TYPES, classify_tool_failure, extract_tool_name
 from .llm_log import ITEM_ID_PATTERN, log_event
 
 _TOKEN_FIELDS = (
@@ -20,6 +21,8 @@ _TOKEN_FIELDS = (
 class _ToolFields(TypedDict, total=False):
     tool: str
     tool_name: str
+    tool_action: str
+    failure_reason: str
     item_id: str
     file_count: int
     exit_code: int
@@ -91,7 +94,13 @@ class CodexEvents:
 
     def _log_tool(self, kind: str, tool: str, item: dict[str, object]) -> None:
         fields: _ToolFields = {"tool": tool}
-        if name := extract_tool_name(tool, item):
+        if tool == "command_execution":
+            name, action = parse_command(item.get("command"))
+            if action:
+                fields["tool_action"] = action
+        else:
+            name = extract_tool_name(tool, item)
+        if name:
             fields["tool_name"] = name
         item_id = item.get("id")
         if isinstance(item_id, str) and ITEM_ID_PATTERN.fullmatch(item_id):
@@ -114,6 +123,7 @@ class CodexEvents:
             or fields.get("exit_code", 0) != 0
             or item.get("error") is not None
         ):
+            fields["failure_reason"] = classify_tool_failure(item)
             log_event("tool.failed", "工具调用失败", level=logging.ERROR, role=self.role, **fields)
         elif status == "completed" and (code is None or "exit_code" in fields):
             log_event("tool.completed", "工具调用完成", role=self.role, **fields)

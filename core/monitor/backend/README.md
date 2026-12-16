@@ -6,7 +6,7 @@
 
 - `monitor_api.py` 的 `create_app()` 默认使用 `development.logging.directory`，留空时读取 `~/.jobpilot/development`。静态目录默认为 `../frontend/dist`。仅宿主可在构造时替换目录，两个 API 都不接受查询参数。
 - 入口只监听 IPv4 回环地址，接受 `localhost` 或 `127.0.0.1` 的 Host。拒绝跨源浏览器请求。只开放页面、构建资源和下列接口。访问日志只记固定路由类别、状态码和响应头耗时。本机其他进程也能读取接口，请勿反向代理或共享端口。
-- `monitor_events.py` 通过 Pydantic 严格校验时间戳、级别、请求编号、角色、工具类型及指标。复用角色枚举、开发日志的条目编号规则和[标签校验](../../logger/event_labels.py)。`message` 由事件对应的固定中文说明和已验证的摘要或工具名重建。文件中的原始文案、命令、路径、参数、堆栈及额外字段不会返回。
+- `monitor_events.py` 通过 Pydantic 严格校验时间戳、级别、请求编号、角色、工具类型及指标。复用角色枚举、开发日志的条目编号规则和[标签校验](../../logger/llm_log.py)。`message` 由事件对应的固定中文说明、已验证的摘要或操作标签、失败原因重建。文件中的原始文案、命令、路径、参数、堆栈及额外字段不会返回。
 
 ## 事件接口
 
@@ -32,6 +32,8 @@
 | `execution.silent` | 授权执行仍在观察，`role` 标识角色，`elapsed_ms` 为本段静默时长。可在事件日志筛选 WARNING |
 | `stream.failed` | 授权执行的输入或事件通道中断。与跳过单条坏事件的 `stream.warning` 分开显示 |
 | `tool.started`、`tool.completed`、`tool.failed`、`tool.unconfirmed` | `tool` 是工具类型，`tool_name` 是可核实的程序名或工具名，例如 `git`、`read_file`。按事件区分开始、完成、失败、结果未确认，保留可用的 `item_id`、`exit_code` 和 `file_count` |
+| 上述四类工具事件中的 `command_execution` | 可选的 `tool_action` 按[操作词表](../../logger/command_labels.py)校验。接受 1 至 3 个不重复的标签，用「、」分隔。首个程序须与 `tool_name` 一致。例如 `git` 对应「git status、rg」 |
+| `tool.failed` | `failure_reason` 只接受[预设原因](../../logger/event_labels.py)。没有足够证据时为「原因未识别」。旧记录可能缺失该字段，接口不会根据退出码推断。错误原因和操作标签含自由文本或归属错误时，整行计入 `skipped` |
 
 ## 文件读取
 

@@ -12,6 +12,7 @@ from starlette.types import Message, Scope
 
 from backend.config import DevelopmentLogSettings, DevelopmentSettings
 from core.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
+from core.logger.codex_events import CodexEvents
 from core.monitor.backend import create_app
 from core.monitor.backend.event_feed import EventFeed
 from core.monitor.backend.monitor_events import MonitorEvent
@@ -149,6 +150,59 @@ def test_snapshot_validates_topic_and_tool_labels_and_keeps_legacy_events(tmp_pa
     assert "tool_name" not in old_tool and old_tool["message"] == "工具调用开始"
     assert start["request_summary"] == summary and summary in start["message"]
     assert tool["tool_name"] == "read_file" and tool["message"] == "工具调用失败 · read_file"
+
+
+def test_monitor_replays_only_safe_diagnostics_from_codex(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    item = {
+        "type": "command_execution",
+        "command": "pwsh -Command 'uv run --locked python -m pytest private'",
+        "id": "item_1",
+        "exit_code": 1,
+        "aggregated_output": "Access to private is denied.",
+    }
+    try:
+        with request_context("task-5"):
+            stream = CodexEvents(Role.TEST_ENGINEER)
+            for kind in ("item.started", "item.completed"):
+                stream.handle_line(json.dumps({"type": kind, "item": item}).encode())
+    finally:
+        shutdown_llm_logging()
+    with TestClient(create_app(tmp_path, tmp_path / "dist"), base_url=_ORIGIN) as client:
+        response = client.get("/api/events")
+    console = capsys.readouterr().err
+    raw = (tmp_path / "llm.jsonl").read_text("utf-8")
+    assert "private" not in raw + console + response.text
+    assert "failure_reason=权限不足" in console and "tool_action=uv run python -m pytest" in console
+    start, failed = response.json()["events"]
+    assert failed["tool_name"] == start["tool_name"] == "uv"
+    assert failed["tool_action"] == start["tool_action"] == "uv run python -m pytest"
+    assert "failure_reason" not in start and failed["failure_reason"] == "权限不足"
+    assert failed["message"] == "工具调用失败 · uv run python -m pytest · 权限不足"
+    assert failed["level"] == "ERROR" and failed["exit_code"] == 1
+
+
+def test_monitor_rejects_modified_diagnostics_and_preserves_legacy_failures(tmp_path: Path) -> None:
+    labels = {"tool": "command_execution", "tool_name": "git"}
+    (tmp_path / "llm.jsonl").write_bytes(
+        _line("tool.failed", **labels, exit_code=1)
+        + _line("tool.failed", **labels, failure_reason="权限不足 PRIVATE")
+        + _line("tool.failed", **labels, tool_action="git status、PRIVATE")
+        + _line("tool.failed", **labels, tool_action="npm run build")
+        + _line("tool.failed", **labels, tool_action="git log、git log")
+        + _line("tool.failed", **labels, tool_action="git log、git status、git diff、uv")
+        + _line("tool.failed", tool="web_search", tool_action="git status")
+        + _line("tool.completed", **labels, failure_reason="权限不足")
+        + _line("request.started", failure_reason="权限不足")
+    )
+    with TestClient(create_app(tmp_path, tmp_path / "dist"), base_url=_ORIGIN) as client:
+        response = client.get("/api/events")
+    assert "PRIVATE" not in response.text and response.json()["skipped"] == 8
+    (legacy,) = response.json()["events"]
+    assert "tool_action" not in legacy and "failure_reason" not in legacy
+    assert legacy["message"] == "工具调用失败 · git"
 
 
 @pytest.mark.parametrize(
@@ -344,18 +398,22 @@ def test_sse_snapshot_append_and_disconnect(
                 with active.open("ab") as file:
                     file.write(
                         _line(
-                            "tool.completed",
+                            "tool.failed",
                             tool="command_execution",
                             tool_name="rg",
+                            tool_action="rg、git status",
+                            failure_reason="权限不足",
                             command="PRIVATE",
                         )
                     )
             else:
                 assert payload["events"][0]["tool_name"] == "rg"
+                assert payload["events"][0]["tool_action"] == "rg、git status"
+                assert payload["events"][0]["failure_reason"] == "权限不足"
                 if stop_server:
                     shutting_down.set()
                 else:
                     stopped.set()
 
     asyncio.run(asyncio.wait_for(app(scope, receive, send), timeout=5))
-    assert frames == [("snapshot", "request.started"), ("append", "tool.completed")]
+    assert frames == [("snapshot", "request.started"), ("append", "tool.failed")]

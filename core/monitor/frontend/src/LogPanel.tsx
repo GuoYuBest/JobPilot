@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react'
 import { clockTime, logFacts, logMessage, logSource, matchesLog, stepTitle } from './labels'
-import type { Step, Trace } from './trace'
+import type { LogEvent, Step, Trace } from './trace'
 
 export type LogFilter = { level: string; query: string; scope?: string }
 export const allLogs: LogFilter = { level: '', query: '' }
@@ -19,7 +19,7 @@ type Props = {
   trace: Trace
   filters: LogFilter
   setFilters: (filters: LogFilter) => void
-  select: (id: string) => void
+  select: (step: Step) => void
   expanded: boolean
   setExpanded: (value: boolean) => void
 }
@@ -27,7 +27,7 @@ type Props = {
 export function LogPanel({ trace, filters, setFilters, select, expanded, setExpanded }: Props) {
   const { query, level, scope } = filters
   const search = query.trim().toLowerCase()
-  const [openRow, setOpenRow] = useState<number>()
+  const [openRow, setOpenRow] = useState<LogEvent>()
   const selected = trace.steps.find((s) => s.id === scope)
   const owners = new Map(trace.steps.flatMap((s) => s.events.map((e) => [e, s] as const)))
   function inScope(s?: Step) {
@@ -67,7 +67,7 @@ export function LogPanel({ trace, filters, setFilters, select, expanded, setExpa
             <input
               type="search"
               aria-label="搜索日志"
-              placeholder="摘要、角色、工具…"
+              placeholder="操作、失败原因…"
               value={query}
               onChange={(e) => setFilters({ ...filters, query: e.target.value })}
             />
@@ -120,13 +120,13 @@ export function LogPanel({ trace, filters, setFilters, select, expanded, setExpa
             <tbody>
               {rows.reverse().map(({ event: e, message, facts, index, owner }) => {
                 const toggle = () => {
-                  setOpenRow(openRow === index ? undefined : index)
-                  if (owner) select(owner.id)
+                  setOpenRow(openRow === e ? undefined : e)
+                  if (owner) select(owner)
                 }
                 return (
                   <tr
                     key={index}
-                    className={'log-' + e.level + (openRow === index ? ' open' : '')}
+                    className={'log-' + e.level + (openRow === e ? ' open' : '')}
                     onClick={toggle}
                   >
                     <td>
@@ -137,16 +137,16 @@ export function LogPanel({ trace, filters, setFilters, select, expanded, setExpa
                     </td>
                     <td>{logSource(e)}</td>
                     <td>
-                      <button className="event-name" aria-expanded={openRow === index}>
+                      <button className="event-name" aria-expanded={openRow === e}>
                         {e.event}
                       </button>
                     </td>
                     <td>
                       <div className="message">
                         {message}
-                        {facts && <span>{facts}</span>}
+                        {facts && <span> {facts}</span>}
                       </div>
-                      {openRow === index && <pre>{JSON.stringify(e, null, 2)}</pre>}
+                      {openRow === e && <pre>{JSON.stringify(e, null, 2)}</pre>}
                     </td>
                   </tr>
                 )
