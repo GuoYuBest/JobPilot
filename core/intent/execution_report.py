@@ -10,12 +10,24 @@ _REPORT_CONFIG = ConfigDict(
 
 
 def _reject_placeholder(value: str) -> str:
-    if value.casefold() in {"-", "n/a", "none", "null", "todo", "无", "不适用", "未核对", "待补充"}:
-        raise ValueError("复用依据不能仅填占位符")
+    if value.casefold() in {
+        "-",
+        "n/a",
+        "none",
+        "null",
+        "todo",
+        "无",
+        "不适用",
+        "未核对",
+        "待补充",
+        "未知",
+        "无证据",
+    }:
+        raise ValueError("验证依据不能仅填占位符")
     return value
 
 
-_Evidence = Annotated[str, AfterValidator(_reject_placeholder)]
+Evidence = Annotated[str, AfterValidator(_reject_placeholder)]
 
 
 class ReuseCheck(BaseModel):
@@ -23,10 +35,10 @@ class ReuseCheck(BaseModel):
 
     model_config = _REPORT_CONFIG
     source: Literal["langchain", "project", "stdlib", "dependency"]
-    interface: _Evidence
+    interface: Evidence
     decision: Literal["reused", "extended", "rejected"]
-    reason: _Evidence
-    verification: _Evidence
+    reason: Evidence
+    verification: Evidence
 
 
 class ReuseReview(BaseModel):
@@ -34,7 +46,7 @@ class ReuseReview(BaseModel):
 
     model_config = _REPORT_CONFIG
     checks: tuple[ReuseCheck, ...] = Field(min_length=1)
-    langchain_not_applicable_reason: _Evidence | None
+    langchain_not_applicable_reason: Evidence | None
 
     @model_validator(mode="after")
     def validate_checks(self) -> Self:

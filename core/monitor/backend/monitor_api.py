@@ -8,7 +8,8 @@ from pathlib import Path
 from time import perf_counter
 
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import PlainTextResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
@@ -19,6 +20,7 @@ from core.logger.llm_log import get_llm_log_directory
 
 from .event_feed import EventFeed
 from .monitor_events import EventBatch
+from .task_api import TASK_PATH, create_task_router
 
 _HOST = re.compile(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", re.IGNORECASE)
 _STATIC_PATH = re.compile(r"/(?:index\.html|mark\.svg|assets/[\w.-]+\.(?:js|css|svg|woff2?))?")
@@ -33,6 +35,9 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
     fetch_site = request.headers.get("sec-fetch-site", "none")
     path = request.scope["path"]
     route = path.rstrip("/") if path.rstrip("/") in ("/api/events", "/api/stream") else "static"
+    is_task = TASK_PATH.fullmatch(path) is not None
+    if is_task:
+        route = "/api/tasks/decisions" if path.endswith("/decisions") else "/api/tasks"
     # 允许从聊天链接打开首页，跨站请求不能直接读取日志或静态资源。
     is_navigation = (
         path in ("/", "/index.html")
@@ -42,12 +47,34 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
     )
     if (
         not _HOST.fullmatch(host)
+        or len(request.headers.getlist("host")) != 1
+        or len(request.headers.getlist("origin")) > 1
         or (origin is not None and origin.lower() != f"{request.scope['scheme']}://{host.lower()}")
         or (fetch_site not in ("none", "same-origin") and not is_navigation)
+        or (is_task and request.headers.getlist("sec-fetch-site") != ["same-origin"])
+        or (is_task and request.method == "POST" and origin is None)
     ):
-        response: Response = PlainTextResponse("仅支持本机同源访问", status_code=403)
+        response: Response = (
+            JSONResponse({"detail": "仅支持本机同源访问"}, status_code=403)
+            if is_task
+            else PlainTextResponse("仅支持本机同源访问", status_code=403)
+        )
     elif route != "static" and request.scope["query_string"]:
-        response = PlainTextResponse("接口不接收查询参数", status_code=400)
+        response = (
+            JSONResponse({"detail": "接口不接收查询参数"}, status_code=400)
+            if is_task
+            else PlainTextResponse("接口不接收查询参数", status_code=400)
+        )
+    elif (
+        is_task
+        and request.method == "POST"
+        and (
+            len(request.headers.getlist("content-type")) != 1
+            or request.headers["content-type"].split(";", 1)[0].strip().lower()
+            != "application/json"
+        )
+    ):
+        response = JSONResponse({"detail": "仅接收 JSON 决策"}, status_code=415)
     elif route == "static" and not _STATIC_PATH.fullmatch(path):
         # 即使日志误写到前端构建目录，也不经静态文件服务暴露原文。
         response = PlainTextResponse("资源不存在", status_code=404)
@@ -72,13 +99,19 @@ def create_app(
     *,
     should_stop: Callable[[], bool] | None = None,
 ) -> FastAPI:
-    """每个服务实例共享一个事件窗口；不修改日志、不执行模型或工具。"""
+    """共享只读事件窗口，人工操作由可信开发入口处理。"""
     if log_directory is None:
         log_directory = get_llm_log_directory(get_development_settings().logging)
     static = static_directory or Path(__file__).resolve().parents[1] / "frontend" / "dist"
     feed = EventFeed(log_directory)
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     app.middleware("http")(_check_access)
+    app.include_router(create_task_router())
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_input(request: Request, error: RequestValidationError) -> Response:
+        # FastAPI 默认的校验错误含 input，不能回显补充说明或未授权参数。
+        return JSONResponse({"detail": "请核对操作、版本和必填字段"}, status_code=422)
 
     @app.get("/api/events", response_model_exclude_none=True)
     def get_events() -> EventBatch:

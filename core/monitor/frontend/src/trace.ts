@@ -79,6 +79,8 @@ function outcome(status?: string): State {
     case 'unavailable':
     case 'unsupported':
     case 'clarify':
+    case 'waiting_confirmation':
+    case 'cancel_requested':
       return 'blocked'
     default:
       return 'unknown'
@@ -258,15 +260,42 @@ function buildSteps(trace: Trace, now: number) {
 
 function summarize(id: string, events: LogEvent[], now: number): Trace {
   const start = events.find((row) => row.event === 'request.started')
-  const end = events.find((row) => row.event === 'request.finished')
+  // 暂停和恢复共用编号。只有最近一次调用的结束事件能说明当前分派结果。
+  let active = start
+  let end: LogEvent | undefined
+  let status: string | undefined
+  let intent: string | undefined
+  for (const row of events) {
+    if (row.intent) intent = row.intent
+    switch (row.event) {
+      case 'request.paused':
+      case 'request.supplemented':
+        status = 'waiting_confirmation'
+        break
+      case 'request.cancelled':
+        status = 'cancel_requested'
+        break
+      case 'request.confirmed':
+      case 'request.resumed':
+        status = undefined
+        end = undefined
+        active = row.event === 'request.resumed' ? row : undefined
+        if (intent === 'clarify') intent = undefined
+        break
+      case 'request.finished':
+        end = row
+        status = row.status
+        break
+    }
+  }
   const last = events[events.length - 1]!
   const age = now - Date.parse(last.timestamp)
-  const isLive = start && age >= 0 && age <= IDLE_MS
+  const isLive = active && !status && age >= 0 && age <= IDLE_MS
   const trace: Trace = {
     id,
     events,
     startedAt: (start ?? events[0]!).timestamp,
-    state: end ? outcome(end.status) : isLive ? 'running' : 'unknown',
+    state: status || end ? outcome(status) : isLive ? 'running' : 'unknown',
     roles: [...new Set(events.flatMap((row) => (row.role ? [row.role] : [])))],
     candidateRoles: [],
     calledRoles: [],
@@ -274,14 +303,13 @@ function summarize(id: string, events: LogEvent[], now: number): Trace {
     toolCount: 0,
     failedTools: 0,
   }
-  const intent = end?.intent ?? events.find((row) => row.intent)?.intent
   if (start?.entry) trace.entry = start.entry
   if (start?.request_summary) trace.requestSummary = start.request_summary
   if (intent) trace.intent = intent
-  if (end?.status) trace.status = end.status
+  if (status) trace.status = status
   if (end?.elapsed_ms !== undefined) trace.elapsedMs = end.elapsed_ms
-  else if (start && (end || isLive))
-    trace.elapsedMs = interval(start.timestamp, end ? Date.parse(end.timestamp) : now)
+  else if (active && (end || isLive))
+    trace.elapsedMs = interval(active.timestamp, end ? Date.parse(end.timestamp) : now)
   buildSteps(trace, now)
   return trace
 }

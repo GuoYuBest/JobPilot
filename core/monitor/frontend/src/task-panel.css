@@ -1,0 +1,110 @@
+.task-panel {
+  gap: 12px;
+  line-height: 1.65;
+}
+.task-panel .progress-heading {
+  flex-wrap: wrap;
+}
+.task-response,
+.task-text {
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: var(--soft);
+  color: var(--ink);
+  white-space: pre-wrap;
+}
+.task-text.question,
+.grant {
+  background: var(--selected);
+}
+.question strong {
+  color: var(--primary);
+}
+.task-decisions {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.task-decisions label {
+  display: flex;
+  justify-content: space-between;
+  color: var(--ink);
+  gap: 8px;
+}
+.task-decisions textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 68px;
+  font: inherit;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--card);
+  color: var(--ink);
+}
+.task-decisions textarea:focus-visible,
+.task-decisions input:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+.task-decisions .grant {
+  justify-content: flex-start;
+  align-items: center;
+  padding: 10px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.grant input {
+  accent-color: var(--primary);
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.task-decisions .row {
+  margin-top: 4px;
+  flex-wrap: wrap;
+}
+.task-decisions .confirm {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--card);
+}
+.task-decisions .confirm:enabled:hover {
+  filter: brightness(1.12);
+}
+.task-decisions .cancel {
+  color: var(--red);
+}
+.task-panel button:disabled,
+.task-decisions:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+.decision-history {
+  border-top: 1px solid var(--line);
+  padding-top: 9px;
+}
+.decision-history > span {
+  margin-left: 12px;
+}
+.decision-history ol {
+  max-height: 170px;
+  overflow: auto;
+  margin-top: 5px;
+}
+.decision-history li {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 3px 0;
+}
+.decision-history li::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--primary);
+}

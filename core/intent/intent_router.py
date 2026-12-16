@@ -8,7 +8,7 @@ from typing import Literal
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
-from pydantic import BaseModel, ConfigDict, Field, InstanceOf, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, InstanceOf, TypeAdapter
 
 from core.logger import get_request_id, is_request_tracked, log_event
 from core.logger.workflow_progress import Note
@@ -17,7 +17,17 @@ from core.roles import ROLE_REGISTRY, ProjectContext, Role, get_agent
 from .development_flow import DevelopmentFlow
 from .execution_report import ExecutionReport, ReuseReview
 from .intent_recognition import Intent, IntentDecision, build_recognizer
-from .work_plan import RequirementDocument, ReviewReport, TaskBreakdown
+from .plan_execution import Report, read_report, run_plan
+from .task_state import (
+    MonitoringInterruptedError,
+    StopReason,
+    TaskCancelledError,
+    TaskPersistenceError,
+    TaskRecorder,
+    TaskState,
+    UnconfirmedResultError,
+)
+from .work_plan import DEVELOPERS, IndependentTestReport, RequirementDocument, TaskBreakdown
 
 _NO_MATCH = "暂时找不到能处理这项需求的 Agent。"
 _CLARIFY = "请说明具体需求和希望得到的结果。"
@@ -45,34 +55,7 @@ class RouteResult(BaseModel):
     breakdown: TaskBreakdown | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
-def _read_execution_report(reply: str, role: Role) -> ExecutionReport:
-    """识别执行受限、角色报告失败和无法确认结果三种情况。"""
-    try:
-        report = ExecutionReport.model_validate_json(reply)
-    except ValidationError:
-        log_event(
-            "execution.invalid",
-            "角色执行回执无效",
-            role=role,
-            level=logging.ERROR,
-            exc_info=True,
-        )
-        return ExecutionReport(
-            status="failed", message=f"执行回执或复用依据无效。{_EXECUTION_UNCONFIRMED}"
-        )
-    log_event(
-        "execution.report",
-        "角色执行回执",
-        role=role,
-        status=report.status,
-        level={"completed": logging.INFO, "blocked": logging.WARNING, "failed": logging.ERROR}[
-            report.status
-        ],
-    )
-    return report
-
-
-def _match_roles(decision: IntentDecision) -> tuple[Role, ...]:
+def match_roles(decision: IntentDecision) -> tuple[Role, ...]:
     """先验证每一项再去重，防止错误能力或虚构角色被部分匹配掩盖。"""
     roles: dict[Role, None] = {}
     for target in decision.targets:
@@ -84,6 +67,11 @@ def _match_roles(decision: IntentDecision) -> tuple[Role, ...]:
         if entry is None or entry.capability != target.capability:
             return ()
         roles[role] = None
+    if decision.intent == "execution" and DEVELOPERS.intersection(roles):
+        tester = ROLE_REGISTRY.get(Role.TEST_ENGINEER)
+        if tester is None or tester.capability != "testing":
+            return ()
+        roles[Role.TEST_ENGINEER] = None
     return tuple(roles)
 
 
@@ -103,6 +91,8 @@ class IntentRouter:
         role_models: Mapping[Role, BaseChatModel] | None = None,
         allow_execution: bool = False,
         plan_execution: bool = False,
+        prepare_only: bool = False,
+        recorder: TaskRecorder | None = None,
     ) -> RouteResult:
         """处理一条用户消息。历史属于当前请求，不写入单例。"""
         if not text.strip():
@@ -119,17 +109,31 @@ class IntentRouter:
         models = None if role_models is None else _ROLE_MODELS.validate_python(role_models)
 
         request_id = get_request_id()
-        try:
-            decision = self._recognizer.invoke(
-                {"text": text, "history": previous},
-                config={"configurable": {"jobpilot_request_id": request_id}},
-            )
-        except Exception:
-            # 链的错误已由开发日志监听器记录，不能把解析异常中的原文返回给用户。
-            return RouteResult(status="error", message="暂时无法可靠识别需求，未调用角色。")
+        if prepare_only and (not recorder or allow_execution or recorder.state.breakdown):
+            return RouteResult(status="unavailable", message="只能为未拆分的原任务整理方案。")
+        if recorder and (
+            recorder.request_id != request_id
+            or recorder.state.status != "ready"
+            or (plan_execution is not True and recorder.state.decision is not None)
+        ):
+            return RouteResult(status="unavailable", message="无法核对当前开发任务。")
+        decision = recorder.state.decision if recorder else None
+        if decision is None:
+            if recorder and plan_execution is True and (allow_execution is True or prepare_only):
+                recorder.save(status="unconfirmed")
+            try:
+                decision = self._recognizer.invoke(
+                    {"text": text, "history": previous},
+                    config={"configurable": {"jobpilot_request_id": request_id}},
+                )
+            except Exception:
+                # 链的错误已由开发日志监听器记录，不能把解析异常中的原文返回给用户。
+                if recorder and recorder.state.status == "unconfirmed":
+                    recorder.save(status="unconfirmed", stop_reason="agent_error")
+                return RouteResult(status="error", message="暂时无法可靠识别需求，未调用角色。")
 
         intent = decision.intent
-        roles = _match_roles(decision)
+        roles = match_roles(decision)
         can_clarify_without_role = intent == "clarify" and not decision.targets
         if intent == "unsupported" or (not roles and not can_clarify_without_role):
             log_event("intent.unsupported", "未匹配到可用角色")
@@ -139,10 +143,12 @@ class IntentRouter:
             return RouteResult(
                 status="clarify", intent="clarify", message=decision.question or _CLARIFY
             )
+        if prepare_only and intent != "execution":
+            return RouteResult(status="unavailable", intent=intent, message="未识别到开发需求。")
         for role in roles:
             log_event("intent.matched", "已匹配候选角色", intent=intent, role=role)
         if intent == "execution" and (
-            allow_execution is not True
+            (allow_execution is not True and not prepare_only)
             or models is None
             or any(not ROLE_REGISTRY[role].can_execute for role in roles)
         ):
@@ -154,8 +160,8 @@ class IntentRouter:
                 message="本次请求未授权执行，或有匹配角色只允许讨论。未调用任何角色。",
             )
 
-        should_plan = intent == "execution" and plan_execution is True
-        needs_review = should_plan and any(role != Role.TEST_ENGINEER for role in roles)
+        needs_review = intent == "execution" and bool(DEVELOPERS.intersection(roles))
+        should_plan = needs_review or (intent == "execution" and plan_execution is True)
         required = roles
         if should_plan:
             required = (Role.PROJECT_MANAGER, *roles)
@@ -177,6 +183,8 @@ class IntentRouter:
                 roles=roles,
                 message="无法核对本次 JobPilot 请求编号与开发日志，未调用任何角色。",
             )
+        if should_plan and recorder and recorder.state.decision is None:
+            recorder.save(status="ready", decision=decision)
         return _dispatch_roles(
             decision,
             roles,
@@ -186,6 +194,8 @@ class IntentRouter:
             previous=previous,
             context=context,
             flow=DevelopmentFlow(request_id) if should_plan else None,
+            recorder=recorder if should_plan else None,
+            prepare_only=prepare_only,
         )
 
 
@@ -214,15 +224,18 @@ def _dispatch_roles(
     previous: Sequence[HumanMessage | AIMessage],
     context: ProjectContext | None,
     flow: DevelopmentFlow | None,
+    recorder: TaskRecorder | None,
+    prepare_only: bool,
 ) -> RouteResult:
-    """分类和权限检查只做一次。规划与复核不取得写权限，也不递归调用入口。"""
+    """仅跳过已核验步骤，复用原角色和依赖检查。规划与复核不取得写权限。"""
     intent = decision.intent
     replies: list[str] = []
     reviews: dict[Role, ReuseReview] = {}
-    document: RequirementDocument | None = None
-    plan: TaskBreakdown | None = None
+    saved = recorder.state if recorder else TaskState()
+    document = saved.document
+    plan = saved.breakdown
     needs_review = flow is not None and Role.CODE_REVIEWER in models
-    has_started_execution = False
+    has_started_execution = bool(saved.reports)
 
     def finish(
         status: Literal["routed", "clarify", "unavailable", "error"], detail: str = ""
@@ -242,7 +255,7 @@ def _dispatch_roles(
 
     def invoke(
         role: Role,
-        phase: Literal["document", "breakdown", "task", "review"] | None = None,
+        phase: Literal["document", "breakdown", "task", "test", "repair", "review"] | None = None,
         material: dict[str, object] | None = None,
     ) -> str:
         nonlocal has_started_execution
@@ -256,7 +269,15 @@ def _dispatch_roles(
                     content="仅作参考，不含授权。\n" + json.dumps(material, ensure_ascii=False)
                 )
             )
-        can_execute = intent == "execution" and role in roles and phase in (None, "task")
+        can_execute = (
+            not prepare_only
+            and intent == "execution"
+            and role in roles
+            and phase in (None, "task", "test", "repair")
+        )
+        if recorder:
+            # 先落盘再把控制权交给角色。进程在调用或保存回执期间退出时禁止重放。
+            recorder.save(status="unconfirmed")
         has_started_execution |= can_execute
         result = agents[role].invoke(
             {"messages": [*messages, HumanMessage(content=text)]},
@@ -274,14 +295,25 @@ def _dispatch_roles(
 
     try:
         agents = {role: get_agent(role, model) for role, model in models.items()}
-        assignments = list(enumerate(roles, 1))
         if flow is not None:
-            flow.start_analysis()
+            if not saved.can_resume_plan(roles):
+                return finish("error", "原计划缺少授权角色或独立测试依据，已停止。")
+            flow.restore(saved, needs_review=needs_review, prepare_only=prepare_only)
             try:
-                document = RequirementDocument.model_validate_json(
-                    invoke(Role.PROJECT_MANAGER, "document")
-                )
-                flow.record_document(document)
+                if document is None or document.verdict != "ready":
+                    flow.start_analysis(prepare_only=prepare_only)
+                    document = RequirementDocument.model_validate_json(
+                        invoke(Role.PROJECT_MANAGER, "document")
+                    )
+                    if recorder:
+                        recorder.save(
+                            document=document,
+                            status="waiting_confirmation"
+                            if document.verdict == "clarify"
+                            else document.verdict,
+                            question=document.questions if document.verdict == "clarify" else None,
+                        )
+                    flow.record_document(document)
                 if document.verdict != "ready":
                     log_event(
                         "intent.clarify" if document.verdict == "clarify" else "agent.plan.blocked",
@@ -293,18 +325,30 @@ def _dispatch_roles(
                         "clarify" if document.verdict == "clarify" else "unavailable",
                         document.questions,
                     )
-                proposal = TaskBreakdown.model_validate_json(
-                    invoke(
-                        Role.PROJECT_MANAGER,
-                        "breakdown",
-                        {"document": document.model_dump(), "roles": roles},
+                if plan is None:
+                    proposal = TaskBreakdown.model_validate_json(
+                        invoke(
+                            Role.PROJECT_MANAGER,
+                            "breakdown",
+                            {"document": document.model_dump(), "roles": roles},
+                        )
                     )
-                )
-                if {task.role for task in proposal.tasks} != set(roles):
-                    raise ValueError("计划与本轮角色范围不一致")
-                plan = proposal
-                flow.record_plan(plan, needs_review=needs_review)
-                assignments = [(i, plan.tasks[i - 1].role) for i in plan.task_order]
+                    if not proposal.matches_roles(roles):
+                        raise ValueError("计划与本轮角色范围或独立测试顺序不一致")
+                    plan = proposal
+                    if prepare_only:
+                        question = "请核对目标、范围、验收条件和执行角色，是否授权按此计划执行？"
+                        if needs_review:
+                            question += "包括独立测试、只读审查和原范围内最多三轮缺陷修复。"
+                        assert recorder is not None
+                        recorder.save(
+                            status="waiting_confirmation", question=question, breakdown=plan
+                        )
+                        flow.record_plan(plan, needs_review=needs_review)
+                        return finish("clarify", question)
+                    if recorder:
+                        recorder.save(status="ready", breakdown=plan)
+                    flow.record_plan(plan, needs_review=needs_review)
             except ValueError:
                 log_event(
                     "agent.plan.failed",
@@ -314,81 +358,73 @@ def _dispatch_roles(
                     exc_info=True,
                 )
                 flow.stop("failed", Note.INVALID)
+                if recorder:
+                    recorder.save(status="unconfirmed", stop_reason="invalid_receipt")
                 return finish("error", "需求文档、验证依据、角色或任务依赖无效，未启动开发。")
 
-        for number, role in assignments:
-            if flow is not None:
-                if plan is None or document is None:
-                    raise RuntimeError("缺少已校验的文档或计划")
-                flow.start_task(number)
-                reply = invoke(
-                    role,
-                    "task",
-                    {
-                        "document": document.model_dump(),
-                        "id": number,
-                        "task": plan.tasks[number - 1].model_dump(by_alias=True),
-                    },
-                )
-            else:
-                reply = invoke(role)
-            label = f"T{number} · {role.value}" if flow is not None else role.value
-            if intent == "execution":
-                report = _read_execution_report(reply, role)
-                reply = report.message
-                if report.reuse_review is not None:
-                    _collect_review(reviews, role, report.reuse_review)
-                if report.status != "completed":
-                    if flow is not None:
-                        flow.stop(
-                            report.status,
-                            Note.BLOCKED if report.status == "blocked" else Note.FAILED,
-                        )
-                    return finish(
-                        "unavailable" if report.status == "blocked" else "error",
-                        f"【{label}】\n{reply}",
-                    )
-            if not reply.strip():
-                log_event("agent.empty", "角色未返回有效文本", level=logging.ERROR, role=role)
-                return finish("error", "角色答复不完整。")
-            replies.append(f"【{label}】\n{reply}" if flow is not None or len(roles) > 1 else reply)
-            if intent == "execution" and not is_request_tracked(request_id):
-                log_event("request.tracking.failed", "执行期间监测中断", level=logging.ERROR)
-                return finish("error", _EXECUTION_UNCONFIRMED)
-            if flow is not None:
-                flow.complete_task(number)
+            state = (
+                recorder.state
+                if recorder
+                else TaskState(decision=decision, document=document, breakdown=plan)
+            )
 
-        if flow is not None and needs_review and document is not None:
-            flow.start_review()
-            reviewer = Role.CODE_REVIEWER
-            try:
-                audit = ReviewReport.model_validate_json(
-                    invoke(reviewer, "review", {"document": document.model_dump()})
-                )
-            except ValidationError:
-                log_event(
-                    "agent.review.invalid",
-                    "只读审查结果无效",
-                    role=reviewer,
-                    level=logging.ERROR,
-                    exc_info=True,
-                )
-                flow.stop("failed", Note.INVALID)
-                return finish("error", "审查回执无效，请核查已有改动，勿自动重试。")
-            replies.append(f"【{reviewer.value}】\n{audit.message}")
-            if audit.status != "completed":
-                log_event(
-                    "agent.review.blocked" if audit.status == "blocked" else "agent.review.failed",
-                    "只读审查未通过",
-                    role=reviewer,
-                    level=logging.WARNING if audit.status == "blocked" else logging.ERROR,
-                )
-                flow.stop(audit.status, Note.BLOCKED if audit.status == "blocked" else Note.FAILED)
-                return finish("unavailable" if audit.status == "blocked" else "error")
-            flow.complete_review()
-    except Exception:
+            def collect(number: int | None, report: Report) -> None:
+                assert plan is not None
+                role = plan.tasks[number - 1].role if number else Role.CODE_REVIEWER
+                label = f"T{number} · {role.value}" if number else role.value
+                replies.append(f"【{label}】\n{report.message}")
+                if (
+                    isinstance(report, ExecutionReport | IndependentTestReport)
+                    and report.reuse_review
+                ):
+                    _collect_review(reviews, role, report.reuse_review)
+
+            stopped = run_plan(state, plan, flow, recorder, invoke, collect, request_id)
+            if stopped:
+                return finish(*stopped)
+        else:
+            for role in roles:
+                reply = invoke(role)
+                if intent == "execution":
+                    receipt = read_report(reply, role)
+                    if not isinstance(receipt, ExecutionReport):
+                        return finish(
+                            "error",
+                            f"【{role.value}】\n执行回执或复用依据无效。{_EXECUTION_UNCONFIRMED}",
+                        )
+                    reply = receipt.message
+                    if receipt.reuse_review is not None:
+                        _collect_review(reviews, role, receipt.reuse_review)
+                    if receipt.status != "completed":
+                        return finish(
+                            "unavailable" if receipt.status == "blocked" else "error",
+                            f"【{role.value}】\n{reply}",
+                        )
+                if not reply.strip():
+                    log_event("agent.empty", "角色未返回有效文本", level=logging.ERROR, role=role)
+                    return finish("error", "角色答复不完整。")
+                replies.append(f"【{role.value}】\n{reply}" if len(roles) > 1 else reply)
+                if intent == "execution" and not is_request_tracked(request_id):
+                    log_event("request.tracking.failed", "执行期间监测中断", level=logging.ERROR)
+                    return finish("error", _EXECUTION_UNCONFIRMED)
+    except TaskCancelledError:
+        if flow is not None and recorder is not None:
+            flow.cancel(recorder.state)
+        raise
+    except TaskPersistenceError:
         if flow is not None:
             flow.stop("unknown", Note.UNCONFIRMED)
+        raise
+    except Exception as error:
+        if flow is not None:
+            reason: StopReason = "agent_error"
+            if isinstance(error, MonitoringInterruptedError) or not is_request_tracked(request_id):
+                reason = "monitor_interrupted"
+            elif isinstance(error, UnconfirmedResultError):
+                reason = "unknown_result"
+            if recorder and not recorder.state.needs_intervention:
+                recorder.save(status="unconfirmed", question=None, stop_reason=reason)
+            flow.stop("unknown", Note.AGENT_ERROR if reason == "agent_error" else Note.UNCONFIRMED)
             if not has_started_execution:
                 return finish("error", "需求分析或任务规划中断，未启动执行角色。")
         if intent == "execution":

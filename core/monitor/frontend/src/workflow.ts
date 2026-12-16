@@ -36,7 +36,7 @@ export const statusLabels = {
 }
 type Result = { status: keyof typeof statusLabels; summary?: string }
 type Document = Partial<Record<keyof typeof documentFields, string>>
-type Task = Result & {
+export type PlannedTask = {
   id: number
   title: string
   role: string
@@ -48,7 +48,7 @@ export type Workflow = {
   request_id: string
   stages: (Result & { stage: StageKey })[]
   document?: Document
-  tasks?: Task[]
+  tasks?: (PlannedTask & Result)[]
 }
 export type Workflows = ReadonlyMap<string, Workflow | null>
 
@@ -57,7 +57,7 @@ export function statusTone(status: Result['status']): State {
   return status === 'pending' || status === 'skipped' ? 'unknown' : status
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
+export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
@@ -71,12 +71,14 @@ function isResult(item: unknown, fields: string[]): item is Result & Record<stri
   )
 }
 
-function isTaskId(value: unknown): value is number {
+export function isTaskId(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }
 
-function isTask(value: unknown): value is Task {
-  if (!isResult(value, ['id', 'title', 'role', 'priority', 'dependsOn', 'acceptance'])) return false
+const taskFields = ['id', 'title', 'role', 'priority', 'dependsOn', 'acceptance']
+
+export function isPlannedTask(value: unknown): value is PlannedTask {
+  if (!isObject(value)) return false
   const { id, title, role, priority, dependsOn, acceptance } = value
   return (
     isTaskId(id) &&
@@ -89,6 +91,17 @@ function isTask(value: unknown): value is Task {
     !!acceptance.trim() &&
     Array.isArray(dependsOn) &&
     dependsOn.every(isTaskId)
+  )
+}
+
+export function hasValidDependencies(tasks: PlannedTask[]) {
+  const ids = new Set(tasks.map((task) => task.id))
+  return (
+    ids.size === tasks.length &&
+    tasks.every(
+      ({ id, dependsOn }) =>
+        new Set(dependsOn).size === dependsOn.length && dependsOn.every((ref) => ref !== id && ids.has(ref)),
+    )
   )
 }
 
@@ -114,15 +127,11 @@ function isWorkflow(value: Record<string, unknown>): value is Workflow {
       ))
   )
     return false
-  if (tasks === undefined) return true
-  if (!Array.isArray(tasks) || !tasks.every(isTask)) return false
-  const ids = new Set(tasks.map((task) => task.id))
   return (
-    ids.size === tasks.length &&
-    tasks.every(
-      ({ id, dependsOn }) =>
-        new Set(dependsOn).size === dependsOn.length && dependsOn.every((ref) => ref !== id && ids.has(ref)),
-    )
+    tasks === undefined ||
+    (Array.isArray(tasks) &&
+      tasks.every((task) => isResult(task, taskFields) && isPlannedTask(task)) &&
+      hasValidDependencies(tasks))
   )
 }
 

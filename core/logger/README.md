@@ -32,6 +32,9 @@ Get-Content -LiteralPath $log -Encoding UTF8 | ConvertFrom-Json |
 | 失败原因 | 仅 `tool.failed` 记录 `failure_reason`。例如 `tool_name=uv`、`tool_action=uv run python -m pytest`、`failure_reason=权限不足`。没有匹配证据时写入「原因未识别」，旧记录缺少的字段不补写 |
 | 执行监测 | 在监测台事件日志中筛选 `execution.silent` 可查看静默告警。等级为 WARNING，`elapsed_ms` 为本段静默时长，每段只记录一次。进程仍在观察中。`stream.failed` 表示执行通道故障，`turn.failed` 表示本轮执行失败 |
 | 结果 | `execution.report` 是角色回执。`request.finished` 包含总耗时和[路由状态](../intent/README.md#结果与边界)。个别工具失败可能被后续操作解决，角色报告完成后仍需核对实际改动和测试 |
+| 原任务暂停与恢复 | `request.paused` 表示等待用户确认。`request.resumed` 使用原编号建立本次监测，不再重复 `request.started`。耗时按本次调用计算，日志不接收问题、答复或完整[任务快照](../development/README.md#原任务恢复) |
+| 原任务人工决定 | `request.supplemented`、`request.confirmed` 和 `request.cancelled` 分别记录补充、确认和取消后续步骤。确认事件的 `authorized` 区分只读规划和明确授权执行。日志不含补充正文或令牌，持久化操作顺序以任务库为准 |
+| 开发验证 | `agent.defects` 仅在校验缺陷证据字段及原开发编号后记录，`agent.repair.limit` 表示三轮后仍有缺陷。复用 WARNING、原编号和固定阶段说明，区分运行失败、回执无效和结果未知。角色生命周期无法提供这些业务结论，日志不写缺陷正文或修复指令 |
 
 ## 开发流程统计
 
@@ -43,7 +46,7 @@ LangChain 的 `with_listeners` 与 `Run.latency` 继续提供调用记录和耗�
 
 - [配置文件](../../backend/config/settings.json)中的 `development.logging` 独立控制目录、最低等级和归档数。默认写入 `~/.jobpilot/development/llm.jsonl`，等级为 INFO，按本地午夜轮转，最多保留 14 份归档。相对路径以配置文件所在目录为准。目录不可写时保留终端输出。同一文件按单进程轮转，多进程长期并行运行时应使用不同目录。
 - [日志管理](llm_log.py)使用标准库 `logging`、`TimedRotatingFileHandler` 和 `ContextVar`。同一进程重复配置同一设置不会重复添加处理器。日志事件名和说明使用代码常量，动态值仅接收已知标签、角色枚举和计数。异常只保留类型与调用位置。
-- 单独的请求编号无法反映日志是否写入。`is_current_request` 核对编号格式与请求上下文，排除占位符 `-`。`is_request_tracked` 利用文件处理器的 `emit` 和 `handleError` 确认本次 `request.started` 已写入，遇到写入失败、处理器更换或请求结束即失效。该检查不读回日志，不保证磁盘持久性或监测页面在线。执行入口依赖 INFO 及以上事件，最低等级应配置为 INFO 或 DEBUG。
+- 单独的请求编号无法反映日志是否写入。`is_current_request` 核对编号格式与请求上下文，排除占位符 `-`。`is_request_tracked` 利用文件处理器的 `emit` 和 `handleError` 确认本次 `request.started` 或 `request.resumed` 已写入，遇到写入失败、处理器更换或请求结束即失效。该检查不读回日志，不保证磁盘持久性或监测页面在线。执行入口依赖 INFO 及以上事件，最低等级应配置为 INFO 或 DEBUG。
 - [LangChain 监听器](langchain_events.py)通过 `with_listeners` 读取运行树的 `latency`。LangChain 无法直接观察 CLI 进程内部的工具，因此[事件解析器](codex_events.py)从 [Codex JSONL 事件](https://learn.chatgpt.com/docs/non-interactive-mode)中提取必要字段，同时向[执行监测](../development/README.md#执行监测)提供事件计数和本轮终态。活动检测独立于日志等级。[读取通道](../development/event_stream.py)跳过损坏或超过 1 MiB 的行，保留最终回执校验。
 - [事件标签](event_labels.py)与监测接口共用固定词表。LangChain 的意图摘要来自模型自由文本，分类前也不可用，因此请求开始时仅按本地词表组合动作和最多三个主题。按分句区分常见否定与正向要求。缺少主题且明确承接上文时，只取上一条用户消息中可识别的正向主题并标注「承接上文」，不沿用历史动作或授权。一般未知内容显示「未识别主题」。规则可能遗漏复合条件，不参与分派，不增加模型调用。
 - CLI 的程序名可能只有 `pwsh`。[命令标签](command_labels.py)复用标准库 `shlex`、`PureWindowsPath` 解析不超过 4096 字符的命令，识别常见 shell 包装、简单赋值、管道和连续命令。只在程序和子命令位置匹配固定词表，按顺序最多保留 3 个不同操作，例如「git status、rg、Get-Content」。`tool_name` 是首个可识别程序。复杂脚本可能只保留外壳名或工具类型。不会执行脚本，标签无法证明条件分支实际运行或其中哪一步出错。其他工具仅采信明确且一致的已知名称。

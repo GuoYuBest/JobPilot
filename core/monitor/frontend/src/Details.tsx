@@ -108,7 +108,7 @@ export function Metrics({ trace, onErrors }: { trace: Trace; onErrors: () => voi
           <Clock3 />
         </span>
         <div>
-          <span>总耗时</span>
+          <span>{trace.events.some((e) => e.event === 'request.resumed') ? '本次调用耗时' : '总耗时'}</span>
           <strong>
             {duration(trace.elapsedMs).split(' ')[0]} <small>{duration(trace.elapsedMs).split(' ')[1]}</small>
           </strong>
@@ -212,7 +212,7 @@ export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; se
               </dd>
               <dt>请求来源</dt>
               <dd>{entryName(trace.entry)}</dd>
-              <dt>授权执行</dt>
+              <dt>初始执行授权</dt>
               <dd>{request?.authorized == null ? '未记录' : request.authorized ? '是' : '否'}</dd>
             </>
           )}
@@ -280,7 +280,7 @@ export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; se
           )}
           {step.kind !== 'request' && (
             <>
-              <dt>{step.kind === 'result' ? '请求总耗时' : '节点耗时'}</dt>
+              <dt>{step.kind === 'result' ? '本次调用耗时' : '节点耗时'}</dt>
               <dd>{duration(step.elapsedMs)}</dd>
             </>
           )}

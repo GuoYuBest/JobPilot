@@ -1,4 +1,4 @@
-"""单次已授权对话的开发进度。文档与任务正文只随当前调用传递。"""
+"""本次调用的脱敏进度，恢复时仅从已验证的任务状态投影。"""
 
 import logging
 from typing import cast
@@ -16,6 +16,7 @@ from core.logger.workflow_progress import (
 )
 from core.roles import Role
 
+from .task_state import TaskState
 from .work_plan import RequirementDocument, TaskBreakdown
 
 
@@ -33,11 +34,37 @@ class DevelopmentFlow:
         self._tasks: dict[int, TaskProgress[Role]] = {}
         self._stage: Stage = "enhancement"
         self._active_id: int | None = None
+        self._restoring = False
+
+    def restore(self, state: TaskState, *, needs_review: bool, prepare_only: bool = False) -> None:
+        """一次发布完整视图，避免将已完成的步骤再次显示为运行中。"""
+        if state.document is None or state.document.verdict != "ready":
+            return
+        self._restoring = True
+        self._active_id = None
+        try:
+            self.start_analysis(prepare_only=prepare_only)
+            self.record_document(state.document)
+            if state.breakdown is not None:
+                self.record_plan(state.breakdown, needs_review=needs_review)
+                for number in state.completed_ids:
+                    self.start_task(number)
+                    self.complete_task(number)
+                if state.pending_fixes:
+                    self._stage = "development"
+                    self._set_stage("development", "pending", Note.REPAIR)
+                if state.review is not None:
+                    self.complete_review()
+        finally:
+            self._restoring = False
+        self._publish()
 
     def _set_stage(self, stage: Stage, status: Status, note: Note | None = None) -> None:
         self._stages[stage] = StageProgress(stage=stage, status=status, summary=note)
 
     def _publish(self) -> None:
+        if self._restoring:
+            return
         if not is_request_tracked(self._request_id):
             log_event("request.tracking.failed", "流程记录目的地不可用", level=logging.ERROR)
             raise RuntimeError("流程监测中断")
@@ -51,8 +78,8 @@ class DevelopmentFlow:
             log_event("request.tracking.failed", "流程监测中断", level=logging.ERROR)
             raise RuntimeError("流程监测中断")
 
-    def start_analysis(self) -> None:
-        self._set_stage("intent", "completed", Note.AUTHORIZED)
+    def start_analysis(self, *, prepare_only: bool = False) -> None:
+        self._set_stage("intent", "completed", None if prepare_only else Note.AUTHORIZED)
         self._set_stage("enhancement", "running", Note.ENHANCING)
         self._publish()
 
@@ -133,6 +160,20 @@ class DevelopmentFlow:
         self._set_stage("review", "completed", Note.REVIEWED)
         self._publish()
 
+    def cancel(self, state: TaskState) -> None:
+        """取消与回执同时到达时，以落盘结果为准，一次发布剩余步骤的停止状态。"""
+        self._restoring = True
+        try:
+            if self._active_id is not None and self._active_id in state.completed_ids:
+                self.complete_task(self._active_id)
+            if state.review and state.review.status == "completed":
+                self.complete_review()
+        finally:
+            self._restoring = False
+        if self._stages[self._stage].status == "completed":
+            self._stage = "delivery"
+        self.stop("blocked", Note.CANCELLED)
+
     def stop(self, status: Status, reason: Note) -> None:
         if not is_request_tracked(self._request_id):
             return
@@ -147,5 +188,5 @@ class DevelopmentFlow:
         for stage, item in self._stages.items():
             if item.status in ("running", "pending") and stage != self._stage:
                 self._set_stage(stage, "blocked", Note.STOPPED)
-        self._set_stage("delivery", "blocked", Note.STOPPED)
+        self._set_stage("delivery", "blocked", reason if reason == Note.CANCELLED else Note.STOPPED)
         self._publish()

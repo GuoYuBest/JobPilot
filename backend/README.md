@@ -12,6 +12,7 @@ AI 功能基于 LangChain 开发。模型只能生成建议或草稿，投递和
 - [logger/](logger/README.md) 管理日志等级、控制台及文件输出、请求追踪、脱敏和按天归档。通过 `get_logger` 复用模块日志器。
 - [parser/](parser/README.md) 通过 `parse_html` 将已取得的 HTML 转为纯文本、Markdown、内容块和 JSON-LD 证据，不访问来源或写入数据库。
 - [job_parser/](job_parser/README.md) 通过 `parse_jobs` 从 `ParsedPage` 提取岗位字段、原文和来源，区分详情页、列表页与无法识别的页面。
+- [jobs/](jobs/README.md) 通过 `open_job_store(settings)` 共享本地 SQLite 连接。使用 `import_job` 关联岗位、保留来源快照并标记疑似重复，使用 `compare_snapshots` 对比历史字段。`split_job` 按选定入口拆分误合并岗位并保留归属变更。事务接口保存各来源核验记录，`get_job_availability` 根据明确证据判断岗位状态。
 - [database/](database/README.md) 提供 Qdrant 向量数据读写、过滤分页、相似度检索和 LangChain 文档接口，可通过 `open_store(settings)` 打开。
 - [embedding/](embedding/README.md) 通过 `open_embeddings(settings)` 共享本机中文 BGE 模型，为文档和查询生成向量。
 - [llm/](llm/README.md) 通过 `open_llm(settings)` 共享本机 Ollama 客户端，支持文本、流式和 Pydantic 结构化输出。

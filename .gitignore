@@ -2,6 +2,8 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+/jobpilot-tests-*/
+/jobpilot-pytest-*/
 .mypy_cache/
 .ruff_cache/
 .env

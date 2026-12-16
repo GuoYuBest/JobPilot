@@ -92,6 +92,10 @@ class QdrantSettings(_Section):
         return self
 
 
+class JobsSettings(_Section):
+    path: LocalPath | None = None
+
+
 class CrawlerSettings(_Section):
     sites: tuple[WebUrl, ...] = ()
 
@@ -177,6 +181,7 @@ class Settings(_DevelopmentFile):
     model_config = ConfigDict(extra="forbid")
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     qdrant: QdrantSettings = Field(default_factory=QdrantSettings)
+    jobs: JobsSettings = Field(default_factory=JobsSettings)
     crawler: CrawlerSettings = Field(default_factory=CrawlerSettings)
     retrieval: RetrievalSettings = Field(default_factory=RetrievalSettings)
     embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)

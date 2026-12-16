@@ -2,6 +2,10 @@
 
 import logging
 import os
+import sqlite3
+from collections.abc import Callable
+from contextlib import nullcontext
+from functools import partial
 from threading import Lock
 from time import perf_counter
 
@@ -9,6 +13,7 @@ from langsmith import tracing_context
 
 from backend.config import DevelopmentSettings, get_development_settings
 from core.intent import RouteResult, get_router
+from core.intent.task_state import TaskCancelledError, TaskPersistenceError
 from core.logger import (
     configure_llm_logging,
     is_current_request,
@@ -22,8 +27,26 @@ from core.roles import ROLE_REGISTRY
 
 from .chat_request import ChatRequest
 from .codex_model import CHILD_MARKER, CodexChatModel
+from .task_decisions import TaskDecision, apply_task_decision
+from .task_store import (
+    DevelopmentTask,
+    TaskConflictError,
+    TaskSession,
+    get_development_task,
+    list_development_task_ids,
+    open_task_store,
+)
 
-__all__ = ["ChatRequest", "run_development"]
+__all__ = [
+    "ChatRequest",
+    "DevelopmentTask",
+    "TaskDecision",
+    "decide_development_task",
+    "get_development_task",
+    "list_development_task_ids",
+    "resume_development",
+    "run_development",
+]
 
 _lock = Lock()
 
@@ -49,7 +72,9 @@ def _get_service(settings: DevelopmentSettings) -> _DevelopmentService:
         return _service
 
 
-def _dispatch_request(text: str | ChatRequest, request_id: str, *, execute: bool) -> RouteResult:
+def _dispatch_request(
+    text: str | ChatRequest, request_id: str, *, execute: bool, session: TaskSession | None
+) -> RouteResult:
     try:
         settings = get_development_settings()
         configure_llm_logging(settings.logging)
@@ -63,38 +88,121 @@ def _dispatch_request(text: str | ChatRequest, request_id: str, *, execute: bool
     previous_request = next(
         (message.content for message in reversed(history) if message.role == "user"), ""
     )
-    log_event(
-        "request.started",
-        "开发请求开始",
-        authorized=execute is True,
-        entry="chat" if chat else "manual",
-        request_summary=summarize_request(current_text, previous_request=previous_request),
-    )
+    if session and session.task.revision:
+        log_event("request.resumed", "开发任务继续", authorized=execute is True)
+    else:
+        log_event(
+            "request.started",
+            "开发请求开始",
+            authorized=execute is True,
+            entry="chat" if chat else "manual",
+            request_summary=summarize_request(current_text, previous_request=previous_request),
+        )
     if CHILD_MARKER in os.environ or not settings.enabled:
         log_event("request.blocked", "开发入口未启用或拒绝递归调用", level=logging.WARNING)
         return RouteResult(status="unavailable", message="开发调用已关闭或禁止递归调用。")
     if chat and not settings.auto_route:
         log_event("request.blocked", "对话自动分派已关闭", level=logging.WARNING)
         return RouteResult(status="unavailable", message="本项目已关闭对话自动分派。")
-    if execute is True and not is_request_tracked(request_id):
+    prepare_only = bool(session and session.task.revision and execute is False)
+    if (execute is True or prepare_only) and not is_request_tracked(request_id):
         log_event("request.tracking.failed", "执行请求开始事件未写入", level=logging.ERROR)
         return RouteResult(
             status="unavailable",
             message="无法记录本次执行，未调用模型。请检查开发日志目录和 INFO 等级。",
         )
     service = _get_service(settings)
-    return service.router.route(
-        current_text,
-        history=chat.get_history() if chat else (),
-        role_models=service.models,
-        allow_execution=execute is True and settings.allow_writes,
-        plan_execution=chat is not None,
-    )
+    messages = chat.get_history() if chat else []
+    if session:
+        messages.extend(item.to_message() for item in session.task.clarifications)
+        if not current_text.strip() and session.task.clarifications:
+            current_text = messages.pop().text
+    can_execute = execute is True and settings.allow_writes
+    with open_task_store() if session and can_execute else nullcontext():
+        return service.router.route(
+            current_text,
+            history=messages,
+            role_models=service.models,
+            allow_execution=can_execute,
+            plan_execution=chat is not None,
+            prepare_only=prepare_only,
+            recorder=session,
+        )
 
 
 def run_development(text: str | ChatRequest, *, execute: bool = False) -> RouteResult:
     """仅供本机开发。对话中的执行任务通过本轮授权检查后自动编排。"""
-    with request_context() as request_id, tracing_context(enabled=False):
+    return _run_development(text, execute=execute)
+
+
+def decide_development_task(
+    task: DevelopmentTask, decision: TaskDecision
+) -> tuple[DevelopmentTask, Callable[[], RouteResult] | None]:
+    """可信监测宿主提交当前版本的操作。只有确认成功才返回本次后台继续调用。"""
+    session = apply_task_decision(task, decision)
+    if decision.action != "confirm":
+        return session.task, None
+    return session.task, partial(
+        _run_development,
+        task.request,
+        execute=decision.authorize_execution is True,
+        session=session,
+    )
+
+
+def resume_development(
+    request_id: str,
+    *,
+    expected_revision: int,
+    clarification: str | None = None,
+    execute: bool = False,
+) -> RouteResult:
+    """仅可信宿主可显式恢复原版本。编号、补充说明与之前的授权均不能授予写权限。"""
+    if execute is not True or CHILD_MARKER in os.environ:
+        return RouteResult(status="unavailable", message="恢复开发任务需要宿主本次明确授权。")
+    try:
+        settings = get_development_settings()
+        if not (settings.enabled and settings.auto_route and settings.allow_writes):
+            return RouteResult(status="unavailable", message="当前配置不允许恢复执行。")
+        task = get_development_task(request_id)
+        if task is None:
+            return RouteResult(status="unavailable", message="开发任务不存在。")
+        session = TaskSession(task)
+        session.claim(expected_revision, clarification)
+    except TaskConflictError:
+        return RouteResult(
+            status="unavailable", message="版本、答复或暂停位置不匹配，请核对原任务，勿自动重试。"
+        )
+    except (ValueError, OSError, sqlite3.Error):
+        return RouteResult(status="error", message="无法核实开发任务或恢复条件，未启动角色。")
+    return _run_development(task.request, execute=execute, session=session)
+
+
+def _record_result(session: TaskSession, result: RouteResult) -> None:
+    """先确认停止位置，避免最终状态保存失败时仍发布成功事件。"""
+    if result.status == "clarify":
+        if session.state.status != "waiting_confirmation":
+            session.save(status="waiting_confirmation", question=result.message)
+        return
+    if not session.task.revision or session.state.status in ("blocked", "failed"):
+        return
+    if not is_request_tracked(session.request_id):
+        if session.state.stop_reason != "monitor_interrupted":
+            session.save(status="unconfirmed", question=None, stop_reason="monitor_interrupted")
+    elif result.status == "error":
+        if session.state.status != "unconfirmed" or not session.state.stop_reason:
+            session.save(status="unconfirmed", question=None, stop_reason="unknown_result")
+    elif result.status == "routed" and result.intent == "execution":
+        session.save(status="completed")
+    else:
+        session.save(status="blocked")
+
+
+def _run_development(
+    text: str | ChatRequest, *, execute: bool, session: TaskSession | None = None
+) -> RouteResult:
+    original_id = session.request_id if session else None
+    with request_context(original_id) as request_id, tracing_context(enabled=False):
         if not is_current_request(request_id):
             log_event(
                 "request.tracking.failed", "开发请求编号无效，已停止分派", level=logging.ERROR
@@ -103,7 +211,25 @@ def run_development(text: str | ChatRequest, *, execute: bool = False) -> RouteR
         started = perf_counter()
         result: RouteResult | None = None
         try:
-            result = _dispatch_request(text, request_id, execute=execute)
+            if session is None and (isinstance(text, ChatRequest) or execute is True):
+                request = text if isinstance(text, ChatRequest) else ChatRequest(text=text)
+                session = TaskSession(DevelopmentTask(request_id=request_id, request=request))
+            result = _dispatch_request(text, request_id, execute=execute, session=session)
+            if session:
+                _record_result(session, result)
+        except TaskCancelledError:
+            result = RouteResult(
+                status="unavailable", message="已取消后续步骤，已执行的操作和回执保留，请核查。"
+            )
+        except TaskPersistenceError:
+            log_event("request.failed", "开发任务状态保存失败", level=logging.ERROR, exc_info=True)
+            warning = "任务状态待核实。请先核查工作区和已存回执，勿自动重试。"
+            if result is None:
+                result = RouteResult(status="error", message=warning)
+            else:
+                result = result.model_copy(
+                    update={"status": "error", "message": f"{warning}\n{result.message}"}
+                )
         except Exception:
             log_event("request.failed", "开发入口处理失败", level=logging.ERROR, exc_info=True)
             result = RouteResult(
@@ -116,9 +242,10 @@ def run_development(text: str | ChatRequest, *, execute: bool = False) -> RouteR
             )
             if has_execution_reply and not is_request_tracked(request_id):
                 status = "error"
+            is_paused = session is not None and status == "clarify"
             log_event(
-                "request.finished",
-                "开发请求结束",
+                "request.paused" if is_paused else "request.finished",
+                "等待用户确认" if is_paused else "开发请求结束",
                 status=status,
                 intent=result.intent if result else None,
                 elapsed_ms=round((perf_counter() - started) * 1000, 2),
@@ -132,6 +259,17 @@ def run_development(text: str | ChatRequest, *, execute: bool = False) -> RouteR
             if has_execution_reply:
                 warning += "执行结果待核实，勿自动重试。"
                 status = "error"
+                if session and session.state.status == "completed":
+                    try:
+                        session.save(status="unconfirmed", stop_reason="monitor_interrupted")
+                    except TaskPersistenceError:
+                        log_event(
+                            "request.failed",
+                            "监测中断后任务状态保存失败",
+                            level=logging.ERROR,
+                            exc_info=True,
+                        )
+                        warning += "无法确认任务库状态。"
             message = f"{warning}\n{message}"
         return result.model_copy(
             update={

@@ -1,12 +1,48 @@
 # 本地监控 API
 
-服务在[监测入口](../README.md)启动，仅供本机同源浏览器读取[开发日志](../../logger/README.md)和[前端构建产物](../frontend/README.md)。不会调用 Agent、模型、工具或业务日志模块，也不会新建、修改、清理日志。
+服务在[监测入口](../README.md)启动，仅供本机同源浏览器访问[开发日志](../../logger/README.md)、[前端构建产物](../frontend/README.md)和原任务。事件接口只读。人工决定交给[可信开发入口](../../development/README.md#原任务恢复)校验及调度，页面不能直接访问 CLI、模型、工具或数据库。
 
 ## 入口与边界
 
-- `monitor_api.py` 的 `create_app()` 默认使用 `development.logging.directory`，留空时读取 `~/.jobpilot/development`。静态目录默认为 `../frontend/dist`。仅宿主可在构造时替换目录，两个 API 都不接受查询参数。
+- `monitor_api.py` 的 `create_app()` 默认使用 `development.logging.directory`，留空时读取 `~/.jobpilot/development`。静态目录默认为 `../frontend/dist`。仅宿主可在构造时替换目录。API 均不接受查询参数。
 - 入口只监听 IPv4 回环地址，接受 `localhost` 或 `127.0.0.1` 的 Host。拒绝跨源浏览器请求。只开放页面、构建资源和下列接口。访问日志只记固定路由类别、状态码和响应头耗时。本机其他进程也能读取接口，请勿反向代理或共享端口。
 - `monitor_events.py` 通过 Pydantic 严格校验时间戳、级别、请求编号、角色、工具类型及指标。复用角色枚举、开发日志的条目编号规则和[标签校验](../../logger/llm_log.py)。`message` 由事件对应的固定中文说明、已验证的摘要或操作标签、失败原因重建。文件中的原始文案、命令、路径、参数、堆栈及额外字段不会返回。
+
+## 原任务人工决策
+
+[任务接口](task_api.py)与事件流同端口。所有请求须由本机页面同源发起，携带浏览器生成的 `Sec-Fetch-Site: same-origin`。POST 另需同源 `Origin`、`Content-Type: application/json` 和单个 `X-JobPilot-Decision` 请求头，值取自当前详情的 `decision_token`。不接受表单、跨站请求、查询参数或旧版本。服务仅供可信本机单用户使用，没有账号登录。能伪造浏览器请求头并读取本机接口的其他进程仍属于信任边界内，禁止共享端口。
+
+| 路由 | 成功响应 |
+| --- | --- |
+| `GET /api/tasks` | 按创建顺序从新到旧返回完整编号的 JSON 数组。空库为 `[]`。按编号与日志历史合并，日志轮转不影响定位 |
+| `GET /api/tasks/{request_id}` | 返回下表中的 `TaskView`。编号为 32 位小写十六进制字符串 |
+| `POST /api/tasks/{request_id}/decisions` | 返回 `request_id`、新 `revision`、`action` 和提交瞬间的 `status`。补充、取消返回 200。确认返回 202，仅表示已受理，后台结果须重新读取原任务 |
+
+| 详情字段 | 含义 |
+| --- | --- |
+| `request_id`、`revision`、`status`、`phase` | 原编号、整份快照的递增版本、[任务状态](../../development/README.md#原任务恢复)及阶段。阶段为 `intent`、`document`、`breakdown`、`task`、`review` 或 `delivery` |
+| `question`、`pending_clarification` | 当前问题及待确认的补充，无内容时为 `null`。展示为纯文本 |
+| `goal`、`scope`、`acceptance`、`tasks` | 用户核对的目标、范围、验收条件和原编号顺序的任务。每项含 `id`、`title`、`role`、`priority`、`dependsOn`、`acceptance`。未生成时前三项为 `null`、任务为空数组 |
+| `task_id`、`completed_ids`、`repair_rounds` | 下一项编号或 `null`、已完成编号和全任务修复计数。取消和人工确认不消耗修复次数 |
+| `stop_reason` | 正常时为 `null`。运行异常或受阻为 `agent_error`，监测中断为 `monitor_interrupted`，无效回执为 `invalid_receipt`，未取得可核实结果（含调用中）为 `unknown_result`，用尽三轮仍有缺陷为 `repair_limit`。不返回缺陷或回执正文 |
+| `timeline` | 按提交顺序保存的人工操作，每项含 `action`、`expected_revision`、`timestamp` 和 `authorized`。操作记录不授予权限 |
+| `actions`、`requires_execution_authorization`、`decision_token` | 当前状态允许的操作、确认时是否需明确授权执行、绑定当前来源及完整快照的令牌。无可用操作时为 `[]`、`false`、`null`。不得因需要授权就默认勾选 |
+
+每次 POST 只发一个对象，必须包含 `action` 和当前 `expected_revision`（正整数）。不接受额外字段、执行命令、角色或权限配置。
+
+| 操作 | 其他字段与行为 |
+| --- | --- |
+| `supplement` 补充说明 | 必填非空 `clarification`。按行追加到当前问题，合计最多 4096 字。保存后仍等待确认，不调用模型或写入工作区 |
+| `confirm` 确认并继续 | 必填严格布尔值 `authorize_execution`。尚无计划时仅允许 `false`，有问题时须提供非空 `clarification` 或使用已保存的补充，两者不可同时传入。只读规划完成后展示计划并等待授权。已有计划时仅接受用户核对本版范围、角色并明确同意后的 `true`，禁止夹带正文 |
+| `cancel` 取消任务 | 无其他字段。立即停止启动后续步骤。已占用步骤保留待核实状态，收到有效回执后保存。取消不代表回滚 |
+
+复用原任务状态、固定进度说明和决策令牌。原状态无法区分代码缺陷与运行故障，故额外返回 `stop_reason`。三轮后仍有缺陷时，`waiting_confirmation` 的问题指明验证阶段、原开发项和人工介入要求，`actions` 仅允许取消。确认返回 409。计划未覆盖独立测试或无法核实测试通过时拒绝授权，返回 403。
+
+状态码 400 表示带查询参数，403 表示来源、令牌、配置、角色或范围不允许，404 表示编号不存在或路径不合法，409 表示版本、答复、总长度或状态冲突，415 表示媒体类型不支持，422 表示请求字段不合法，503 表示存储或快照无法核实。有效任务路由的错误使用 JSON 字段 `detail`，非法路径沿用静态入口的 404。遇到冲突、连接中断、服务重启或结果未知时先重新读取，禁止自动重发。刷新详情不会调度角色。
+
+令牌复用标准库 `secrets.token_bytes`、`hmac.digest` 与 `compare_digest`，重启后旧令牌失效。版本与操作时间线通过任务库的条件更新一并提交。FastAPI 的 `BackgroundTasks.add_task` 只负责在响应后运行通过校验的继续调用，进程退出不重放。LangChain 1.7.0 的 `HumanInTheLoopMiddleware` 审批模型工具调用，无法核验本机来源、任务范围和快照版本。LangGraph 1.3.3 的 `interrupt` 会从节点开头重入。这里使用原任务的安全断点，沿用已有 LangChain 调用、回调与耗时，不新增加载、HTML 处理、切分、检索或模型集成。
+
+详情含核对所需的业务文本。禁止写入浏览器持久存储、日志或导出。原话、历史、完整文档和回执不返回。操作事件 `request.supplemented`、`request.confirmed`、`request.cancelled` 仅附固定说明及必要统计，使用同一编号。验证见[决策接口测试](../../../tests/test_task_decisions.py)与[开发入口测试](../../../tests/test_development.py)。
 
 ## 事件接口
 
@@ -29,11 +65,13 @@
 | --- | --- |
 | `request.started` | `entry` 仅接受 `chat` 和 `manual`，与文件读取状态 `source` 分开。`request_summary` 是固定词表生成的脱敏摘要。原话、历史消息及分类模型的 `summary` 不进入接口 |
 | `request.tracking.failed`、`request.failed` | 分别表示请求编号或日志核对失败、开发入口处理异常。只展示固定说明，日志文件不可写时需查看入口回执 |
+| `request.paused`、`request.resumed` | 等待用户确认和继续执行，沿用原请求编号。只读事件接口不接收答复，也不返回[任务库](../../development/README.md#原任务恢复)中的问题、文档或回执正文 |
 | `intent.matched` | `intent` 给出识别结果，每个 `role` 代表一个候选角色 |
 | `agent.started` | `role` 代表实际开始处理的角色。仅出现创建或复用事件的角色不计入调用 |
 | `request.workflow` | [自动开发流程](../../intent/README.md#自动开发流程)已有进度变化。统计字段仅用于生成独立的 `workflows`，不进入导出的事件 |
 | `agent.plan.failed`、`agent.review.invalid` | 分别表示需求、任务或审查回执校验失败，不展示答复原文 |
-| `agent.plan.blocked`、`agent.review.blocked`、`agent.review.failed` | 分别表示需求受阻、缺少审查条件或审查发现阻断问题，按返回结果停止流程 |
+| `agent.plan.blocked`、`agent.review.blocked`、`agent.review.failed` | 分别表示需求受阻、缺少审查条件或审查执行失败，按返回结果停止流程 |
+| `agent.defects`、`agent.repair.limit` | 独立测试或审查明确报告代码缺陷、三轮修复用尽后暂停。均仅给出固定说明，缺陷内容保留在原任务库 |
 | `execution.silent` | 授权执行仍在观察，`role` 标识角色，`elapsed_ms` 为本段静默时长。可在事件日志筛选 WARNING |
 | `stream.failed` | 授权执行的输入或事件通道中断。与跳过单条坏事件的 `stream.warning` 分开显示 |
 | `tool.started`、`tool.completed`、`tool.failed`、`tool.unconfirmed` | `tool` 是工具类型，`tool_name` 是可核实的程序名或工具名，例如 `git`、`read_file`。按事件区分开始、完成、失败、结果未确认，保留可用的 `item_id`、`exit_code` 和 `file_count` |

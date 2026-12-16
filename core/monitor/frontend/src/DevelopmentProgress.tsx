@@ -7,7 +7,7 @@ import type { Trace } from './trace'
 import { documentFields, statusLabels, statusTone, type StageKey, type Workflow } from './workflow'
 import './development-progress.css'
 
-function RequirementDocument({ document }: { document: NonNullable<Workflow['document']> }) {
+export function RequirementDocument({ document }: { document: NonNullable<Workflow['document']> }) {
   const keys = (Object.keys(documentFields) as (keyof typeof documentFields)[]).filter((key) =>
     document[key]?.trim(),
   )
@@ -24,10 +24,16 @@ function RequirementDocument({ document }: { document: NonNullable<Workflow['doc
   )
 }
 
-function Subtasks({ tasks }: { tasks: NonNullable<Workflow['tasks']> }) {
+export function Subtasks({
+  tasks,
+  label = '子任务执行顺序',
+}: {
+  tasks: NonNullable<Workflow['tasks']>
+  label?: string
+}) {
   if (!tasks.length) return <p>后端返回的子任务列表为空。</p>
   return (
-    <ol className="subtasks" aria-label="子任务执行顺序">
+    <ol className="subtasks" aria-label={label}>
       {tasks.map((task) => (
         <li key={task.id}>
           <strong>T{task.id}</strong>

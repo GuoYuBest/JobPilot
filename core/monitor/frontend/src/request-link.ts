@@ -21,6 +21,19 @@ export function requestHash(id?: string): string {
   return id && !id.startsWith('fragment:') ? '#request=' + encodeURIComponent(id) : ''
 }
 
-export function selectTrace(traces: Trace[], pin: RequestPin): Trace | undefined {
+export type HistoryEntry = Trace | { id: string }
+
+// 仅任务库中存在的编号不伪造事件、时间或调用状态。
+export function mergeHistory(traces: Trace[], ids: ReadonlySet<string>): HistoryEntry[] {
+  const visible = new Set(traces.map((trace) => trace.id))
+  return [
+    ...traces,
+    ...Array.from(ids)
+      .filter((id) => !visible.has(id))
+      .map((id) => ({ id })),
+  ]
+}
+
+export function selectTrace<T extends HistoryEntry>(traces: T[], pin: RequestPin): T | undefined {
   return pin === undefined ? traces[0] : traces.find((trace) => trace.id === pin)
 }

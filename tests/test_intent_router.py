@@ -150,6 +150,22 @@ def test_unmatched_or_blocked_decision_never_calls_an_agent(
     assert started.call_count == 1
 
 
+@pytest.mark.parametrize("missing", [Role.TEST_ENGINEER, Role.CODE_REVIEWER])
+def test_developer_cannot_start_without_independent_verifiers(
+    observed_model: tuple[FakeListChatModel, Mock], missing: Role
+) -> None:
+    model, started = observed_model
+    model.responses = [_decision("execution", _BACKEND)]
+    result = get_router(model).route(
+        "修改演示接口",
+        role_models={role: model for role in Role if role != missing},
+        allow_execution=True,
+    )
+    assert result.status == "unavailable" and "未配置模型" in result.message
+    assert result.roles == (Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
+    assert started.call_count == 1
+
+
 def test_native_structured_output_and_separate_role_model() -> None:
     decision = AIMessage(
         content="",

@@ -1,0 +1,212 @@
+import { hasValidDependencies, isObject, isPlannedTask, isTaskId, type PlannedTask } from './workflow.ts'
+
+export const taskStatuses = {
+  ready: '可继续',
+  waiting_confirmation: '等待用户确认',
+  unconfirmed: '当前步骤待核实',
+  cancel_requested: '已取消后续步骤，当前结果待核实',
+  cancelled: '任务已取消',
+  blocked: '任务受阻',
+  failed: '任务失败',
+  completed: '分派完成，待交付核验',
+}
+export const taskPhases = {
+  intent: '意图识别',
+  document: '需求文档',
+  breakdown: '任务拆分',
+  task: '执行子任务',
+  review: '代码审查',
+  delivery: '交付核验',
+}
+export const actionNames = { confirm: '确认并继续', supplement: '补充说明', cancel: '取消任务' }
+export type DecisionAction = keyof typeof actionNames
+type DecisionRecord = {
+  action: DecisionAction
+  expected_revision: number
+  timestamp: string
+  authorized: boolean
+}
+export type TaskView = {
+  request_id: string
+  revision: number
+  status: keyof typeof taskStatuses
+  phase: keyof typeof taskPhases
+  task_id: number | null
+  completed_ids: number[]
+  repair_rounds: number
+  timeline: DecisionRecord[]
+  question: string | null
+  pending_clarification: string | null
+  goal: string | null
+  scope: string | null
+  acceptance: string | null
+  tasks: PlannedTask[]
+  actions: DecisionAction[]
+  requires_execution_authorization: boolean
+  decision_token: string | null
+}
+
+function isTaskKey(id: unknown): id is string {
+  return typeof id === 'string' && /^[0-9a-f]{32}$/.test(id)
+}
+
+function isAction(value: unknown): value is DecisionAction {
+  return typeof value === 'string' && Object.hasOwn(actionNames, value)
+}
+
+function isDecisionRecord(value: unknown): value is DecisionRecord {
+  return (
+    isObject(value) &&
+    isAction(value.action) &&
+    isTaskId(value.expected_revision) &&
+    typeof value.timestamp === 'string' &&
+    Number.isFinite(Date.parse(value.timestamp)) &&
+    typeof value.authorized === 'boolean' &&
+    (!value.authorized || value.action === 'confirm')
+  )
+}
+
+// 决策只绑定完整编号与本次快照。日志里的角色、状态和摘要均不参与授权。
+function isTaskView(value: unknown, id: string): value is TaskView {
+  if (!isObject(value) || value.request_id !== id) return false
+  const { revision, status, phase, actions, tasks, timeline, question, completed_ids, task_id } = value
+  if (
+    !isTaskId(revision) ||
+    typeof status !== 'string' ||
+    !Object.hasOwn(taskStatuses, status) ||
+    typeof phase !== 'string' ||
+    !Object.hasOwn(taskPhases, phase) ||
+    ![question, value.pending_clarification, value.goal, value.scope, value.acceptance].every(
+      (text) => text === null || typeof text === 'string',
+    ) ||
+    (status === 'waiting_confirmation'
+      ? typeof question !== 'string' || !question.trim()
+      : question !== null) ||
+    !Array.isArray(tasks) ||
+    !tasks.every(isPlannedTask) ||
+    !hasValidDependencies(tasks) ||
+    !Array.isArray(completed_ids) ||
+    !completed_ids.every(isTaskId) ||
+    !Array.isArray(actions) ||
+    !actions.every(isAction) ||
+    !Array.isArray(timeline) ||
+    !timeline.every(isDecisionRecord) ||
+    typeof value.repair_rounds !== 'number' ||
+    !Number.isSafeInteger(value.repair_rounds) ||
+    value.repair_rounds < 0 ||
+    value.repair_rounds > 3
+  )
+    return false
+  const ids = new Set(tasks.map((task) => task.id))
+  return (
+    completed_ids.every((number) => ids.has(number)) &&
+    new Set(completed_ids).size === completed_ids.length &&
+    (task_id === null
+      ? completed_ids.length === ids.size
+      : isTaskId(task_id) && ids.has(task_id) && !completed_ids.includes(task_id)) &&
+    timeline.every(
+      (entry, i) =>
+        entry.expected_revision < revision &&
+        (!i || entry.expected_revision > timeline[i - 1].expected_revision),
+    ) &&
+    new Set(actions).size === actions.length &&
+    (!actions.includes('confirm') || status === 'waiting_confirmation' || status === 'ready') &&
+    (!actions.includes('supplement') || (status === 'waiting_confirmation' && !tasks.length)) &&
+    (!actions.includes('cancel') || ['waiting_confirmation', 'ready', 'unconfirmed'].includes(status)) &&
+    (value.pending_clarification === null || actions.includes('supplement')) &&
+    value.requires_execution_authorization === (actions.includes('confirm') && tasks.length > 0) &&
+    (!tasks.length ||
+      [value.goal, value.scope, value.acceptance].every((s) => typeof s === 'string' && s.trim())) &&
+    (actions.length
+      ? typeof value.decision_token === 'string' && !!value.decision_token.trim()
+      : value.decision_token === null)
+  )
+}
+
+const readOptions = { mode: 'same-origin', cache: 'no-store', redirect: 'error' } as const
+
+export async function readTaskIds(signal: AbortSignal) {
+  const response = await fetch('/api/tasks', { ...readOptions, signal })
+  if (response.status !== 200) throw Error()
+  const ids: unknown = await response.json()
+  if (!Array.isArray(ids) || !ids.every(isTaskKey)) throw Error()
+  return new Set(ids)
+}
+
+export async function readTask(id: string, signal: AbortSignal) {
+  if (!isTaskKey(id)) throw Error()
+  const response = await fetch('/api/tasks/' + id, { ...readOptions, signal })
+  if (response.status !== 200) throw Error()
+  const view: unknown = await response.json()
+  if (!isTaskView(view, id)) throw Error()
+  return view
+}
+
+export function clarificationLength(task: TaskView, draft: string) {
+  return Array.from([task.pending_clarification, draft.trim()].filter(Boolean).join('\n')).length
+}
+
+export function makeDecision(task: TaskView, action: DecisionAction, draft: string, authorized: boolean) {
+  if (!task.actions.includes(action) || !task.decision_token) return
+  const base = { action, expected_revision: task.revision }
+  if (action === 'cancel') return base
+  const clarification = draft.trim()
+  if (clarificationLength(task, draft) > 4096) return
+  if (action === 'supplement') return clarification ? { ...base, clarification } : undefined
+  if (task.requires_execution_authorization) {
+    return authorized && !clarification ? { ...base, authorize_execution: true } : undefined
+  }
+  // 已有补充时，新增文字须先追加保存。不能忽略草稿或把两份答复同时提交。
+  if (clarification && (task.pending_clarification || !task.question)) return
+  if (task.question && !task.pending_clarification && !clarification) return
+  return { ...base, authorize_execution: false, ...(clarification && { clarification }) }
+}
+
+const rejected: Record<number, string> = {
+  400: '请求格式错误',
+  403: '来源、版本令牌或权限不允许此次操作',
+  404: '未找到原任务',
+  409: '版本、答复或任务状态已冲突',
+  415: '请求格式不支持',
+  422: '请核对操作与必填内容',
+}
+
+export async function sendDecision(
+  task: TaskView,
+  action: DecisionAction,
+  draft: string,
+  authorized: boolean,
+) {
+  const body = makeDecision(task, action, draft, authorized)
+  if (!isTaskKey(task.request_id) || !body || !task.decision_token) throw Error()
+  const response = await fetch('/api/tasks/' + task.request_id + '/decisions', {
+    ...readOptions,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-JobPilot-Decision': task.decision_token },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15000),
+  })
+  // 不回显后端错误正文。超时、存储异常或回执不符都不能判为操作未发生。
+  if (rejected[response.status])
+    return { error: true, text: '操作失败，' + rejected[response.status] + '。请核对原任务。' }
+  if (response.status !== (action === 'confirm' ? 202 : 200)) throw Error()
+  const receipt: unknown = await response.json()
+  if (
+    !isObject(receipt) ||
+    receipt.request_id !== task.request_id ||
+    receipt.action !== action ||
+    receipt.revision !== task.revision + 1 ||
+    !(action === 'confirm'
+      ? receipt.status === 'ready'
+      : action === 'supplement'
+        ? receipt.status === 'waiting_confirmation'
+        : receipt.status === 'cancelled' || receipt.status === 'cancel_requested')
+  )
+    throw Error()
+  const text = {
+    confirm: '确认已受理，请以原任务后续进度为准。',
+    supplement: '补充已保存，仍需确认才能继续。',
+    cancel: '已取消后续步骤，已执行的操作不会回滚。',
+  }
+  return { error: false, text: text[action] }
+}

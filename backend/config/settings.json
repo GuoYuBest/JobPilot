@@ -10,6 +10,9 @@
     "url": null,
     "collection": null
   },
+  "jobs": {
+    "path": null
+  },
   "crawler": {
     "sites": []
   },

@@ -1,4 +1,4 @@
-"""本机开发 Agent 只读监测入口。"""
+"""本机开发 Agent 监测与原任务定位。"""
 
 from core.logger.llm_log import REQUEST_ID_PATTERN
 

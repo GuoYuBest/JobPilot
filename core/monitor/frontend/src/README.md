@@ -3,13 +3,26 @@
 按请求组织来自同源接口的开发事件，在浏览器中绘制流程图、显示详情和筛选日志。没有模型、数据库或文件访问权限。
 
 - `main.tsx` 挂载 `Monitor.tsx`，统一管理请求选择、节点选择和筛选条件。`History.tsx` 展示可搜索的请求历史。
-- `request-link.ts` 解析 `#request=<完整请求编号>`，按精确编号定位。收到快照前等待加载，未命中或链接无效时提示用户，点击历史项可切换请求，点击天线图标可清除定位。
+- `request-link.ts` 解析 `#request=<完整请求编号>`，按精确编号定位。`mergeHistory` 合并日志和任务库，窗口外的任务只保留后端编号及索引顺序，不构造虚拟日志。未命中或链接无效时提示用户，点击历史项可切换请求，点击天线图标可清除定位。
 - `use-events.ts` 订阅快照和增量，暂停时关闭连接。重连后整体替换窗口，避免重复计入。
 - `trace.ts` 按请求编号汇总。仅从 `request.started` 读取脱敏摘要 `request_summary` 和来源 `entry`，`chat` 表示 Codex 对话，`manual` 表示直接调用，缺失时显示未标注。`candidateRoles` 和 `calledRoles` 分别按 `intent.matched` 和 `agent.started` 首次出现的顺序去重。所有出现过的角色用于搜索。
 - `labels.ts` 复用[监测 API](../../backend/README.md)校验过的字段和固定文案。页面优先展示 `tool_action`，其次为 `tool_name` 和工具类型。用 `trace.ts` 的配对结果在同请求、角色、轮次和编号内补全名称和操作。名称、操作或类型冲突时分开显示。没有编号时仅按类型配对，同类并发可能不准确。失败原因 `failure_reason` 仅展示在失败结果上。展示和搜索不会改写接口事件或导出内容，也不从文案推断需求和命令。
 - `tool-groups.ts` 在 `trace.ts` 配对后按所属阶段分组，截断窗口中缺少上级阶段的工具按调用方分开。React Flow 负责画布，分组和预览共用于流程图和时间线，避免把数十次调用平铺到一排。
 - `trace.test.ts`、`labels.test.ts` 和 `tool-groups.test.ts` 用虚构事件覆盖多角色中断、工具配对、窗口滚动、中文文案、搜索、分组展开、日志定位与旧数据。
 - `FlowPanel.tsx` 绘制只读流程图和时间线。`Details.tsx` 展示指标和选中节点。`LogPanel.tsx` 支持日志筛选和展开。样式按基础界面、流程画布和响应式布局拆分。
+
+## 原任务与人工决定
+
+- [task-api.ts](task-api.ts) 使用浏览器 `fetch` 同源读取 [任务列表、详情与决定回执](../../backend/README.md#原任务人工决策)，禁止缓存和重定向。沿用 [workflow.ts](workflow.ts) 的角色、任务字段和依赖引用校验，额外核对任务库的 32 位十六进制编号、版本、可用操作、可空字段、授权要求和时间线。浏览器不计算执行顺序或授予角色权限。
+- [TaskPanel.tsx](TaskPanel.tsx) 复用 `RequirementDocument`、`Subtasks`、角色名称和明暗主题。事件流不含待确认正文、版本和令牌，无法单独支持决策。面板按原编号独立展示 `goal`、`scope`、`acceptance`、子任务和修复轮次。问题中的选项保留为纯文本，接口没有独立选项字段。`completed_ids` 仅表示已保存的完成回执，其他结果结合脱敏事件核对。接口不返回完整需求文档或回执正文。
+- [use-task-read.ts](use-task-read.ts) 用 `AbortController` 丢弃旧读取。定期刷新编号索引，只对当前活动任务轮询详情，终态停止轮询。切换请求按编号重建面板，换版本清空答复草稿，令牌变化后重新勾选授权。刷新或连接恢复只读原任务。暂停事件流不会暂停任务。
+- 表单只提交当前版本的允许操作。令牌仅放在同源 POST 的 `X-JobPilot-Decision` 头。提交期间禁用按钮，确认返回 202 后重新核对进度。失败时不回显原始错误，版本冲突、网络中断或回执不符时只重读，绝不重发。人工时间线来自任务库，事件日志仍由 `exportLog` 仅导出 `trace.events`。
+
+核对过 LangChain 1.7.0 的 `HumanInTheLoopMiddleware` 和 LangGraph 1.3.3 的 `interrupt`。它们分别处理模型工具审批和图节点暂停恢复，均不提供本机任务版本、同源令牌或浏览器操作界面。沿用后端已有监听器和耗时，页面只渲染 API 纯文本，无提示词编排、文档加载、HTML 解析、转换、切分、检索或模型调用。没有新增依赖。
+
+[接口测试](task-api.test.ts)和[人工决策组件测试](task-panel.test.ts)共用[虚构快照](task-fixtures.ts)。在前端目录运行 `npm test`，核对请求字段、同源令牌、错误提示、历史去重和回执隔离。组件测试从原链接进入，连续点击补充或确认，检查只发一次决定。核对只读确认与执行授权、过期版本和令牌、取消时当前步骤待核实、断线后手动重读，以及刷新前后的历史条数、依赖、修复轮次和人工时间线。
+
+Node 的类型擦除不支持 TSX，也没有浏览器 DOM。[测试页面](monitor-test-page.ts)用已锁定的 TypeScript `transpileModule` 和 Node `registerHooks` 临时加载组件，用 React `act` 和 React DOM `createRoot` 挂载 `Monitor`。测试模拟节点、空日志快照与 `fetch`，刷新通过卸载后按原链接重新挂载模拟。测试结束恢复全局对象。未连接真实服务，不验证样式、键盘焦点和浏览器刷新行为。桌面操作见[在原任务上答复](../README.md#在原任务上答复)。
 
 ## 流程数据契约
 

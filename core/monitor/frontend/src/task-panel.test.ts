@@ -1,0 +1,309 @@
+import assert from 'node:assert/strict'
+import { test, type TestContext } from 'node:test'
+import { act } from 'react'
+import { mountMonitor } from './monitor-test-page.ts'
+import type { TaskView } from './task-api.ts'
+import { id, other, plan, timestamp, waiting } from './task-fixtures.ts'
+
+const detail = '/api/tasks/' + id
+const saved: TaskView = {
+  ...waiting,
+  revision: 3,
+  decision_token: 'saved-fixture',
+  pending_clarification: '日期',
+  timeline: [{ action: 'supplement', expected_revision: 2, authorized: false, timestamp }],
+}
+const unconfirmed: TaskView = {
+  ...plan,
+  revision: 11,
+  status: 'unconfirmed',
+  question: null,
+  task_id: 1,
+  completed_ids: [2],
+  actions: ['cancel'],
+  decision_token: 'unconfirmed-fixture',
+  requires_execution_authorization: false,
+  timeline: [...plan.timeline, { action: 'confirm', expected_revision: 7, authorized: true, timestamp }],
+}
+
+function accepted(revision: number) {
+  return Response.json({ request_id: id, action: 'confirm', revision, status: 'ready' }, { status: 202 })
+}
+
+async function openTask(t: TestContext, view: TaskView) {
+  const api = {
+    view,
+    readStatus: 200,
+    reply: async (): Promise<Response> => {
+      throw Error('连接中断')
+    },
+  }
+  const posts: { path: string; token: string | null; body: unknown }[] = []
+  const reads: string[] = []
+  t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    if (options.method === 'POST') {
+      const token = new Headers(options.headers).get('X-JobPilot-Decision')
+      posts.push({ path, token, body: JSON.parse(String(options.body)) })
+      return api.reply()
+    }
+    reads.push(path)
+    if (path === '/api/tasks') return Response.json([other, id])
+    return Response.json(api.view, { status: api.readStatus })
+  })
+  const ui = await mountMonitor(t, id)
+  const panel = () => {
+    const section = ui.page.all('section').find((item) => item.attributes.get('aria-label') === '原任务进度')
+    assert.ok(section)
+    return section
+  }
+  const button = (name: string) => panel().one('button', name)
+  const timeline = () =>
+    panel()
+      .all('ol')
+      .find((list) => list.attributes.get('aria-label') === '人工操作时间线')
+      ?.all('li')
+      .map((item) => item.textContent) ?? []
+  async function authorize() {
+    const checkbox = panel().one('input')
+    assert.equal(checkbox.checked, false)
+    assert.ok(button('确认并继续').attributes.has('disabled'))
+    checkbox.checked = true
+    await ui.fire(checkbox)
+    assert.equal(button('确认并继续').attributes.has('disabled'), false)
+  }
+  function checkHistory() {
+    const history = ui.page.one('aside')
+    assert.equal(history.one('h2').one('span').textContent, '2')
+    const rows = history.all('button').filter((item) => item.attributes.has('aria-current'))
+    assert.deepEqual(
+      rows.map((row) => row.attributes.get('title')),
+      [other, id],
+    )
+    assert.equal(rows[1].attributes.get('aria-current'), 'true')
+    assert.equal(ui.browser.location.hash, '#request=' + id)
+    assert.ok(reads.every((path) => path === '/api/tasks' || path === detail))
+    assert.ok(posts.every((post) => post.path === detail + '/decisions'))
+  }
+  checkHistory()
+  return { ...ui, api, posts, reads, panel, button, timeline, authorize, checkHistory }
+}
+
+test('等待澄清时展示问题和选项，补充保存后刷新只恢复原任务', async (t) => {
+  const { api, fire, refresh, panel, button, posts, checkHistory } = await openTask(t, waiting)
+  assert.equal(panel().one('h2').textContent, '等待用户确认')
+  assert.match(panel().textContent, /选择日期还是城市？/)
+  assert.match(panel().textContent, /确认答复后仅进行只读规划/)
+  assert.ok(button('确认并继续').attributes.has('disabled'))
+  assert.ok(button('补充说明').attributes.has('disabled'))
+  const input = panel().one('textarea')
+  input.value = ' 日期 '
+  await fire(input, 'input')
+  assert.ok(!button('补充说明').attributes.has('disabled'))
+  api.view = saved
+  api.reply = async () =>
+    Response.json({ request_id: id, action: 'supplement', revision: 3, status: 'waiting_confirmation' })
+  await fire(button('补充说明'), 'click', 2)
+  assert.deepEqual(posts, [
+    {
+      path: detail + '/decisions',
+      token: waiting.decision_token,
+      body: { action: 'supplement', expected_revision: 2, clarification: '日期' },
+    },
+  ])
+  assert.match(panel().textContent, /补充已保存，仍需确认/)
+  checkHistory()
+  const draft = panel().one('textarea')
+  draft.value = '未保存的说明'
+  await fire(draft, 'input')
+  assert.match(panel().textContent, /请先保存新增说明/)
+  assert.ok(button('确认并继续').attributes.has('disabled'))
+  await refresh()
+  checkHistory()
+  assert.equal(posts.length, 1)
+  assert.match(panel().textContent, /已保存的补充\s*日期/)
+  assert.match(panel().one('ol').textContent, /第 2 版补充说明/)
+  assert.equal(panel().one('textarea').value, '')
+  assert.equal(button('确认并继续').attributes.has('disabled'), false)
+})
+
+test('已保存答复只能确认只读规划，连续点击和 202 后的同版本都不能再次确认', async (t) => {
+  const { api, fire, panel, button, posts, timeline, checkHistory } = await openTask(t, saved)
+  api.view = {
+    ...waiting,
+    revision: 4,
+    status: 'ready',
+    question: null,
+    actions: ['confirm', 'cancel'],
+    timeline: plan.timeline,
+  }
+  api.reply = async () => accepted(4)
+  assert.equal(panel().all('input').length, 0)
+  await fire(button('确认并继续'), 'click', 2)
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].token, saved.decision_token)
+  assert.deepEqual(posts[0].body, { action: 'confirm', expected_revision: 3, authorize_execution: false })
+  assert.match(panel().textContent, /确认已受理/)
+  assert.doesNotMatch(panel().textContent, /分派完成|已交付/)
+  assert.ok(button('确认并继续').attributes.has('disabled'))
+  assert.equal(timeline().length, 2)
+  assert.match(timeline()[1], /第 3 版确认并继续仅只读规划/)
+  checkHistory()
+})
+
+test('核对当前计划后明确授权，刷新清除勾选，提交期间禁止重复操作，回读仅标记已有回执', async (t) => {
+  const { api, fire, refresh, authorize, panel, button, posts, timeline, checkHistory } = await openTask(
+    t,
+    plan,
+  )
+  assert.match(panel().textContent, /展示日期.*桌面监测台.*显示日期/s)
+  assert.match(panel().one('label').textContent, /第 7 版.*授权测试工程师、前端开发/)
+  assert.equal(panel().all('details').length, 2)
+  assert.ok(
+    panel()
+      .all('details')
+      .every((item) => item.attributes.has('open')),
+  )
+  await authorize()
+  await refresh()
+  assert.equal(posts.length, 0)
+  await authorize()
+  let resolve!: (response: Response) => void
+  const receipt = new Promise<Response>((done) => {
+    resolve = done
+  })
+  api.reply = () => receipt
+  await fire(button('确认并继续'), 'click', 2)
+  assert.ok(panel().one('fieldset').attributes.has('disabled'))
+  assert.ok(button('重新读取任务').attributes.has('disabled'))
+  assert.match(panel().textContent, /正在提交决定/)
+  assert.equal(timeline().length, 2)
+  api.view = unconfirmed
+  await act(async () => resolve(accepted(8)))
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].token, plan.decision_token)
+  assert.deepEqual(posts[0].body, { action: 'confirm', expected_revision: 7, authorize_execution: true })
+  assert.equal(panel().one('h2').textContent, '当前步骤待核实')
+  assert.match(panel().textContent, /勿重复执行/)
+  assert.match(timeline()[2], /第 7 版确认并继续授权执行/)
+  await refresh()
+  checkHistory()
+  assert.equal(posts.length, 1)
+  assert.match(panel().textContent, /第 11 版 · 执行子任务 T1 · 修复轮次 2 \/ 3/)
+  assert.match(panel().textContent, /展示日期.*桌面监测台.*显示日期/s)
+  assert.match(panel().textContent, /已完成 1 \/ 2/)
+  const tasks = panel()
+    .all('ol')
+    .find((list) => list.attributes.get('aria-label')?.includes('子任务'))
+  assert.ok(tasks)
+  assert.match(tasks.all('li')[0].textContent, /T1.*前置 · T2未确认/)
+  assert.match(tasks.all('li')[1].textContent, /T2.*已保存完成回执.*已完成/)
+  assert.equal(timeline().length, 3)
+  assert.deepEqual(
+    panel()
+      .one('fieldset')
+      .all('button')
+      .map((node) => node.textContent),
+    ['取消任务'],
+  )
+})
+
+test('待核实时拒绝取消不发送，同意取消保留已完成项和未知结果，不显示任务成功', async (t) => {
+  const { api, browser, fire, panel, button, posts, timeline, checkHistory } = await openTask(t, unconfirmed)
+  browser.confirm = () => false
+  await fire(button('取消任务'))
+  assert.equal(posts.length, 0)
+  browser.confirm = () => true
+  api.view = {
+    ...unconfirmed,
+    revision: 12,
+    status: 'cancel_requested',
+    decision_token: null,
+    actions: [],
+    timeline: [
+      ...unconfirmed.timeline,
+      { action: 'cancel', expected_revision: 11, authorized: false, timestamp },
+    ],
+  }
+  api.reply = async () =>
+    Response.json({ request_id: id, action: 'cancel', revision: 12, status: 'cancel_requested' })
+  await fire(button('取消任务'))
+  checkHistory()
+  assert.equal(posts.length, 1)
+  assert.deepEqual(posts[0].body, { action: 'cancel', expected_revision: 11 })
+  assert.equal(posts[0].token, unconfirmed.decision_token)
+  assert.equal(panel().one('h2').textContent, '已取消后续步骤，当前结果待核实')
+  assert.match(panel().textContent, /已取得的结果保留，已执行的操作不会回滚/)
+  assert.doesNotMatch(panel().textContent, /分派完成|已交付/)
+  assert.match(panel().textContent, /已完成 1 \/ 2/)
+  assert.equal(panel().all('fieldset').length, 0)
+  assert.equal(timeline().length, 4)
+  assert.match(timeline()[3], /第 11 版取消任务/)
+})
+
+for (const [status, reason] of [
+  [409, /版本、答复或任务状态已冲突/],
+  [403, /来源、版本令牌或权限不允许/],
+] as const) {
+  test(`过期确认返回 ${status} 时回读原任务，清除授权，不回显正文或追加时间线`, async (t) => {
+    const { api, fire, authorize, panel, button, posts, reads, timeline, checkHistory } = await openTask(
+      t,
+      plan,
+    )
+    await authorize()
+    const previous = timeline()
+    const before = reads.length
+    api.reply = async () => Response.json({ detail: '错误正文' }, { status })
+    api.view = {
+      ...plan,
+      decision_token: 'rotated-fixture',
+      ...(status === 409 && { revision: 8, scope: '更新后的范围' }),
+    }
+    await fire(button('确认并继续'))
+    checkHistory()
+    assert.equal(posts.length, 1)
+    assert.equal(posts[0].token, plan.decision_token)
+    assert.deepEqual(reads.slice(before), [detail])
+    assert.deepEqual(timeline(), previous)
+    const alert = panel()
+      .all('div')
+      .find((node) => node.attributes.get('role') === 'alert')
+    assert.ok(alert)
+    assert.match(alert.textContent, reason)
+    assert.doesNotMatch(panel().textContent, /错误正文|fixture|确认已受理/)
+    if (status === 409) assert.match(panel().textContent, /第 8 版.*更新后的范围/s)
+    assert.equal(panel().one('input').checked, false)
+    assert.ok(button('确认并继续').attributes.has('disabled'))
+  })
+}
+
+test('取消时连接中断且回读 503，隐藏操作，手动重读仅根据新快照显示取消', async (t) => {
+  const { api, fire, panel, button, posts, reads, timeline, checkHistory } = await openTask(t, waiting)
+  api.readStatus = 503
+  const before = reads.length
+  await fire(button('取消任务'))
+  assert.match(panel().textContent, /操作结果待核实/)
+  assert.match(panel().textContent, /任务读取失败，当前状态无法核实/)
+  assert.doesNotMatch(panel().textContent, /任务已取消|已取消后续步骤/)
+  assert.equal(panel().all('fieldset').length, 0)
+  assert.equal(timeline().length, 0)
+  api.readStatus = 200
+  api.view = {
+    ...waiting,
+    revision: 3,
+    status: 'cancelled',
+    question: null,
+    actions: [],
+    decision_token: null,
+    timeline: [{ action: 'cancel', expected_revision: 2, authorized: false, timestamp }],
+  }
+  await fire(button('重新读取任务'))
+  checkHistory()
+  assert.equal(posts.length, 1)
+  assert.deepEqual(posts[0].body, { action: 'cancel', expected_revision: 2 })
+  assert.deepEqual(reads.slice(before), [detail, detail])
+  assert.equal(panel().one('h2').textContent, '任务已取消')
+  assert.equal(panel().all('fieldset').length, 0)
+  assert.equal(timeline().length, 1)
+  assert.match(timeline()[0], /第 2 版取消任务/)
+  assert.doesNotMatch(panel().textContent, /当前状态无法核实|操作结果待核实|已交付/)
+})

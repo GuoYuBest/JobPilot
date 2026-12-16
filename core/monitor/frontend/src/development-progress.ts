@@ -1,13 +1,13 @@
 import { intentName, roleName, stateText } from './labels.ts'
-import type { State, Trace } from './trace.ts'
+import type { LogEvent, State, Trace } from './trace.ts'
 import { stageNames, statusLabels, statusTone, type StageKey, type Workflow } from './workflow.ts'
 
 type Progress = { state: State; label: string; detail: string }
 const absent: Progress = { state: 'unknown', label: '未记录', detail: '当前请求没有可核对的阶段记录。' }
 
-function intentProgress(trace: Trace): Progress {
+function intentProgress(trace: Trace, invocation: LogEvent[]): Progress {
   const step = trace.steps.find((s) => s.kind === 'intent')
-  const stop = step?.events.find((e) => /^intent\.(clarify|blocked|unavailable|unsupported)$/.test(e.event))
+  const stop = invocation.find((e) => /^intent\.(clarify|blocked|unavailable|unsupported)$/.test(e.event))
   if (stop)
     return {
       state: 'blocked',
@@ -28,19 +28,22 @@ function intentProgress(trace: Trace): Progress {
 }
 
 // 旧版事件仅证明角色活动。只读答复、角色回执和交付验收分开显示。
-function roleProgress(trace: Trace, roles: string[], review = false): Progress {
+function roleProgress(trace: Trace, invocation: LogEvent[], roles: string[], review = false): Progress {
   if (review ? !['discussion', 'draft'].includes(trace.intent ?? '') : trace.intent !== 'execution')
     return absent
-  const authorized = trace.events.find((e) => e.event === 'request.started')?.authorized
+  const authorized = invocation.find(
+    (e) => e.event === 'request.started' || e.event === 'request.resumed',
+  )?.authorized
   const states: State[] = []
   const details: string[] = []
   for (const role of roles) {
     const step = trace.steps.find((s) => s.kind === 'agent' && s.role === role)
     if (!step && !trace.candidateRoles.includes(role)) continue
     let state = step?.state ?? 'unknown'
-    const reports = step?.events.filter((e) => e.event === 'execution.report') ?? []
+    const reports = invocation.filter((e) => e.role === role && e.event === 'execution.report')
+    const called = invocation.some((e) => e.role === role && e.event === 'agent.started')
     if (state !== 'failed' && state !== 'blocked') {
-      if (!step?.calledAt || (!review && authorized !== true)) state = 'unknown'
+      if (!called || (!review && authorized !== true)) state = 'unknown'
       else if (state === 'success' && review && trace.status !== 'routed') state = 'unknown'
       else if (
         state === 'success' &&
@@ -52,7 +55,7 @@ function roleProgress(trace: Trace, roles: string[], review = false): Progress {
     }
     const label = state === 'success' ? (review ? '已答复' : '回执为完成') : stateText[state]
     const reason = step?.events.find((e) => e.event.endsWith('.failed') || e.event === 'execution.invalid')
-    const info = state === 'failed' && reason ? reason.message : !step?.calledAt ? '未见调用记录' : label
+    const info = state === 'failed' && reason ? reason.message : !called ? '未见调用记录' : label
     details.push(roleName(role) + ' · ' + info)
     states.push(state)
   }
@@ -64,11 +67,14 @@ function roleProgress(trace: Trace, roles: string[], review = false): Progress {
 }
 
 export function developmentProgress(trace: Trace, workflow?: Workflow | null) {
+  // 旧授权、答复和回执只保留在历史事件中，不用于判断恢复后的这次调用。
+  const resumed = trace.events.map((e) => e.event).lastIndexOf('request.resumed')
+  const invocation = resumed < 0 ? trace.events : trace.events.slice(resumed)
   const observed: Partial<Record<StageKey, Progress>> = {
-    intent: intentProgress(trace),
-    development: roleProgress(trace, ['backend_developer', 'frontend_developer']),
-    testing: roleProgress(trace, ['test_engineer']),
-    review: roleProgress(trace, ['code_reviewer'], true),
+    intent: intentProgress(trace, invocation),
+    development: roleProgress(trace, invocation, ['backend_developer', 'frontend_developer']),
+    testing: roleProgress(trace, invocation, ['test_engineer']),
+    review: roleProgress(trace, invocation, ['code_reviewer'], true),
   }
   return (Object.keys(stageNames) as StageKey[]).map((key) => {
     const result = workflow?.request_id === trace.id && workflow.stages.find((item) => item.stage === key)

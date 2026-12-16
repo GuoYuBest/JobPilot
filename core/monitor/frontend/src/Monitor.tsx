@@ -19,10 +19,13 @@ import { CopyId, Details, Metrics, RequestOverview, StatePill } from './Details'
 import FlowPanel from './FlowPanel'
 import { LogPanel, allLogs, type LogFilter } from './LogPanel'
 import { entryName, exportLog } from './labels'
-import { readRequestPin, requestHash, selectTrace } from './request-link'
+import { mergeHistory, readRequestPin, requestHash, selectTrace } from './request-link'
+import { readTaskIds } from './task-api'
+import { TaskPanel } from './TaskPanel'
 import { revealFromLog, type GroupModes } from './tool-groups'
 import type { Trace } from './trace'
 import { useEvents } from './use-events'
+import { useTaskRead } from './use-task-read'
 import type { Workflow } from './workflow'
 import mark from '../mark.svg'
 
@@ -54,29 +57,6 @@ function RequestView({ trace, workflow }: { trace: Trace; workflow?: Workflow | 
   }, [])
   return (
     <>
-      <div className="summary">
-        <div className="row">
-          <h1>请求详情</h1>
-          <CopyId id={trace.id} />
-          <StatePill trace={trace} />
-          {trace.entry && <span className="counter secondary">{entryName(trace.entry)}</span>}
-        </div>
-        <div className="row">
-          <time title={trace.startedAt}>
-            <CalendarDays size={15} />
-            {trace.startedAt.slice(0, 19).replace('T', ' ')}
-          </time>
-          <button
-            className="outline"
-            onClick={() => exportLog(trace)}
-            aria-label="导出日志"
-            title="导出当前请求的脱敏日志"
-          >
-            <Download size={15} />
-            <span>导出日志</span>
-          </button>
-        </div>
-      </div>
       <RequestOverview trace={trace} />
       <DevelopmentProgress trace={trace} workflow={workflow} />
       <Metrics trace={trace} onErrors={() => showLogs({ level: 'errors', query: '' })} />
@@ -108,7 +88,7 @@ function RequestView({ trace, workflow }: { trace: Trace; workflow?: Workflow | 
 const connectionLabels = {
   connected: '实时连接',
   connecting: '连接中',
-  paused: '已暂停',
+  paused: '已暂停接收事件',
   retrying: '连接中断',
 }
 const emptyLabels = {
@@ -123,7 +103,12 @@ export function Monitor() {
   const [drawer, setDrawer] = useState(false)
   const [dark, setDark] = useState(() => localStorage.getItem('monitor-theme') === 'dark')
   const help = useRef<HTMLDialogElement>(null)
-  const trace = selectTrace(traces, pinned)
+  const recentPause = traces[0]?.status === 'waiting_confirmation' ? traces[0].id : ''
+  const index = useTaskRead(readTaskIds, 15000, [connection, traces.length, recentPause].join(':'))
+  const history = mergeHistory(traces, index.data ?? new Set())
+  const current = selectTrace(history, pinned)
+  const trace = current && 'events' in current ? current : undefined
+  const hasTask = current && index.data?.has(current.id)
   function selectRequest(id?: string) {
     const url = new URL(window.location.href)
     url.hash = requestHash(id)
@@ -143,10 +128,13 @@ export function Monitor() {
   const retry = connection === 'retrying'
   const action = retry ? '重新连接' : paused ? '继续接收' : '暂停接收'
   const theme = dark ? '切换浅色' : '切换深色'
-  const waiting = trace && (connection === 'connecting' || paused)
+  const waiting = paused || (trace && connection === 'connecting')
   const notice = (waiting || retry || unavailable || data.skipped > 0 || data.truncated) && (
     <div className="notice" role="status">
-      {waiting && (paused ? '已暂停接收，进度保留在上次读取时。' : '正在读取日志快照，进度可能尚未更新。')}
+      {waiting &&
+        (paused
+          ? '已暂停接收日志事件。任务执行不受影响，任务面板仍会刷新。'
+          : '正在读取日志快照，进度可能尚未更新。')}
       {retry && '实时连接已断开，显示上次读取的记录。'}
       {unavailable && '开发日志读取失败，请检查本机日志目录和读权限。'}
       {data.truncated && '仅显示最近的事件，部分请求记录可能不完整。'}
@@ -177,7 +165,7 @@ export function Monitor() {
         <button
           className="outline"
           onClick={() => (retry ? reconnect() : setPaused(!paused))}
-          title={action}
+          title={action + '日志事件，不改变任务执行状态'}
           aria-label={action}
         >
           {retry ? <RefreshCw size={15} /> : paused ? <Play size={14} /> : <Pause size={14} />}{' '}
@@ -206,21 +194,70 @@ export function Monitor() {
       </header>
       {drawer && <button className="backdrop" aria-label="收起请求历史" onClick={() => setDrawer(false)} />}
       <History
-        traces={traces}
+        traces={history}
         count={data.events.length}
-        current={trace?.id}
+        current={current?.id}
         pinned={pinned !== undefined}
         select={selectRequest}
         close={() => setDrawer(false)}
       />
-      <main key={trace?.id}>
+      <main key={current?.id}>
         {notice}
-        {trace ? (
-          <RequestView trace={trace} workflow={data.workflows.get(trace.id)} />
-        ) : pinned === null || (pinned !== undefined && connection === 'connected' && !unavailable) ? (
+        {index.failed && (
+          <div className="notice row" role="alert">
+            任务列表读取失败，当前历史可能不完整。
+            <button className="link" disabled={index.loading} onClick={index.refresh}>
+              重新读取列表
+            </button>
+          </div>
+        )}
+        {current ? (
+          <>
+            <div className="summary">
+              <div className="row">
+                <h1>请求详情</h1>
+                <CopyId id={current.id} />
+                {trace && !hasTask && <StatePill trace={trace} />}
+                {trace?.entry && <span className="counter secondary">{entryName(trace.entry)}</span>}
+              </div>
+              {trace && (
+                <div className="row">
+                  <time title={trace.startedAt}>
+                    <CalendarDays size={15} />
+                    {trace.startedAt.slice(0, 19).replace('T', ' ')}
+                  </time>
+                  <button
+                    className="outline"
+                    onClick={() => exportLog(trace)}
+                    aria-label="导出日志"
+                    title="导出当前请求的脱敏日志"
+                  >
+                    <Download size={15} />
+                    <span>导出日志</span>
+                  </button>
+                </div>
+              )}
+            </div>
+            {hasTask && (
+              <TaskPanel
+                id={current.id}
+                connection={connection}
+                pin={() => {
+                  if (pinned === undefined) selectRequest(current.id)
+                }}
+              />
+            )}
+            {trace ? (
+              <RequestView trace={trace} workflow={data.workflows.get(trace.id)} />
+            ) : (
+              <div className="notice">当前日志窗口没有此任务的事件，仅显示已保存的任务资料。</div>
+            )}
+          </>
+        ) : pinned === null ||
+          (pinned !== undefined && connection === 'connected' && !unavailable && index.data) ? (
           <div className="empty" role="status">
             <FileClock size={36} />
-            <h2>{pinned === null ? '请求链接无效' : '当前日志窗口内未找到此请求'}</h2>
+            <h2>{pinned === null ? '请求链接无效' : '任务列表和当前日志窗口内未找到此请求'}</h2>
             <p>{pinned === null ? '请检查链接中的请求编号。' : '请核对完整编号，或等待新的日志事件。'}</p>
             <button className="outline" onClick={() => selectRequest()}>
               <Radio size={15} />
@@ -230,7 +267,15 @@ export function Monitor() {
         ) : (
           <div className="empty">
             <FileClock size={36} />
-            <h2>{unavailable ? '无法读取开发日志' : emptyLabels[connection]}</h2>
+            <h2>
+              {index.loading
+                ? '正在读取任务列表'
+                : unavailable
+                  ? '无法读取开发日志'
+                  : index.failed
+                    ? '无法核实任务列表'
+                    : emptyLabels[connection]}
+            </h2>
             <p>页面只展示经 JobPilot 开发入口处理的请求，包含从 Codex 对话转入的开发需求。</p>
             <button className="outline" onClick={reconnect}>
               <RefreshCw size={15} />
@@ -255,8 +300,13 @@ export function Monitor() {
           </p>
           <h3>查看一次开发请求</h3>
           <p>
-            默认跟随最新请求。点击历史记录可固定查看，点击历史栏的天线图标恢复跟随。暂停接收只影响当前页面。
+            默认跟随最新请求。点击历史记录可固定查看，点击历史栏的天线图标恢复跟随。暂停接收只暂停日志事件，不暂停任务。
             可按脱敏摘要、角色、工具名、编号或来源搜索。摘要由固定词表生成，可能遗漏条件。仅开始处理的角色计入实际调用，创建或复用实例只表示准备就绪。
+          </p>
+          <h3>在原任务上答复</h3>
+          <p>
+            补充说明只保存答复。确认澄清后将只读规划，核对计划并勾选授权才能执行。
+            取消任务会停止后续步骤，已执行的操作不会回滚。遇到连接中断，请先重新读取任务并核对人工操作时间线。
           </p>
           <h3>定位工具失败</h3>
           <p>
@@ -269,7 +319,7 @@ export function Monitor() {
           </p>
           <h3>数据范围</h3>
           <p>
-            本机只读，最多展示最近 4000 条开发日志。时间沿用日志时区。请求连续 5
+            本机最多展示最近 4000 条只读开发日志。时间沿用日志时区。请求连续 5
             分钟没有新事件且缺少结束记录时标记为未确认。缺失的耗时和用量以 — 表示。
           </p>
           <p>

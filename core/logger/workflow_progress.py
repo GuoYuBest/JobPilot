@@ -1,4 +1,4 @@
-"""流程统计只允许固定标签、角色枚举和有界任务编号。正文始终留在当前调用。"""
+"""流程统计只允许固定标签、角色枚举和有界任务编号。正文不进入日志。"""
 
 import re
 from enum import StrEnum
@@ -43,7 +43,8 @@ class Note(StrEnum):
     ENHANCED = "已提取目标、范围与验收标准。"
     VALIDATED = "已收到反例、冲突与可行性说明，文档字段校验通过。"
     DOCUMENTED = "已生成结构化文档。此处仅显示脱敏主题，完整内容供 Codex 核对。"
-    CLARIFY = "请在 Codex 中核对待澄清事项，未开始拆分。"
+    LEGACY_CLARIFY = "请在 Codex 中核对待澄清事项，未开始拆分。"
+    CLARIFY = "等待用户确认，尚未拆分任务。"
     CONFLICT = "项目经理报告阻塞，未启动开发。请在 Codex 中核对原因。"
     INVALID = "结构化结果、验证依据、角色范围或任务依赖不合规，已停止。"
     ORDERED = "先满足前置依赖，再按 P0、P1、P2 依次处理，同级按原编号。"
@@ -52,8 +53,12 @@ class Note(StrEnum):
     BLOCKED = "角色报告受阻，已停止后续工作。"
     FAILED = "角色报告失败或回执无效，请在 Codex 中核对。"
     UNCONFIRMED = "调用中断或结果未确认，请先核查工作区，勿自动重试。"
+    AGENT_ERROR = "Agent 运行异常，结果待核实，已停止后续执行。"
     STOPPED = "前序步骤未完成，未启动此项。"
+    CANCELLED = "已取消后续步骤，保留已执行结果。"
     REVIEWED = "只读审查已返回，未报告阻断问题。"
+    REPAIR = "已确认代码缺陷，按原任务修复后重新测试和审查。"
+    REPAIR_LIMIT = "三轮修复后仍有代码缺陷，需要人工介入。"
     AWAITING = "等待入口核验实际改动、测试和提交，尚无交付记录。"
 
 

@@ -15,20 +15,33 @@ from typing import BinaryIO
 from unittest.mock import Mock, patch
 
 import pytest
+from fastapi.testclient import TestClient
 from langchain_core.caches import InMemoryCache
 from langchain_core.globals import get_llm_cache, set_llm_cache
 from pydantic import ValidationError
 
 from backend.config import DevelopmentLogSettings, DevelopmentSettings
-from core.development import ChatRequest, run_development
+from core.development import (
+    ChatRequest,
+    DevelopmentTask,
+    get_development_task,
+    list_development_task_ids,
+    resume_development,
+    run_development,
+)
 from core.development.__main__ import main
 from core.development.execution_monitor import run_execution
+from core.development.task_store import TaskSession, open_task_store
 from core.intent import ExecutionReport, RequirementDocument, TaskBreakdown
+from core.intent.development_flow import DevelopmentFlow
 from core.intent.intent_recognition import Intent, IntentDecision, Target
+from core.intent.task_state import MonitoringInterruptedError
+from core.intent.work_plan import IndependentTestReport, ReviewReport
 from core.logger import configure_llm_logging, shutdown_llm_logging
 from core.logger.codex_events import CodexEvents
 from core.logger.event_labels import is_request_summary, summarize_request
 from core.logger.llm_log import _EventFile
+from core.monitor.backend import create_app
 from core.monitor.backend.event_feed import EventFeed
 from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, Role
 from core.roles.prompts.project_manager import TASK_BREAKDOWN_RULES
@@ -66,6 +79,18 @@ def _plan(*tasks: dict[str, object]) -> str:
     return json.dumps({"tasks": tasks})
 
 
+def _development_plan(*tasks: dict[str, object]) -> str:
+    return _plan(
+        *tasks,
+        {
+            **_BACKEND_TASK,
+            "title": "独立验证全部改动",
+            "role": "test_engineer",
+            "dependsOn": list(range(1, len(tasks) + 1)),
+        },
+    )
+
+
 def _decision(intent: Intent, *roles: Role) -> str:
     return IntentDecision(
         intent=intent,
@@ -95,6 +120,23 @@ def _completed(message: str) -> str:
     )
 
 
+_PASSED = json.dumps({**json.loads(_completed("独立测试通过")), "passed": True, "defects": []})
+
+
+def _defects(*numbers: int, review: bool = False) -> str:
+    return json.dumps(
+        {
+            **({} if review else json.loads(_PASSED) | {"passed": False}),
+            "status": "defects",
+            "message": "private-finding",
+            "defects": [
+                {"task_id": n, "problem": f"private-bug-{i}", "evidence": f"private-proof-{i}"}
+                for i, n in enumerate(numbers)
+            ],
+        }
+    )
+
+
 def _read_options(cli: Mock, option: str) -> list[str]:
     return [args[args.index(option) + 1] for (args,), _ in cli.call_args_list]
 
@@ -111,6 +153,14 @@ def _assert_permissions(cli: Mock, modes: list[str]) -> None:
         assert overrides == [f'default_permissions="{profiles[mode]}"']
 
 
+@pytest.mark.parametrize("contract", [IndependentTestReport, ReviewReport])
+def test_gate_schemas_require_all_cli_fields(contract: type[ReviewReport]) -> None:
+    schema = contract.model_json_schema(mode="serialization")
+    for item in (schema, *schema["$defs"].values()):
+        assert item["additionalProperties"] is False
+        assert set(item["properties"]) == set(item["required"])
+
+
 @pytest.fixture
 def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mock]:
     settings = DevelopmentSettings(
@@ -123,6 +173,7 @@ def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mock]:
     monkeypatch.setattr("core.intent.intent_router._router", None)
     monkeypatch.setattr("core.roles.role_agents._agents", {})
     monkeypatch.setattr("core.development._service", None)
+    monkeypatch.setattr("core.development.task_store._get_task_path", lambda: tmp_path / "tasks.db")
     monkeypatch.delenv("JOBPILOT_CODEX_CHILD", raising=False)
     with (
         patch("core.development.codex_model.shutil.which", return_value=sys.executable),
@@ -167,21 +218,39 @@ def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mock]:
 )
 def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role) -> None:
     text = "请按约定实现本次改动。"
-    _set_replies(cli, _decision("execution", role), _completed("模拟执行回执"))
+    is_development = role != Role.TEST_ENGINEER
+    _set_replies(
+        cli,
+        _decision("execution", role),
+        *(
+            [json.dumps(_DOCUMENT), _development_plan({**_BACKEND_TASK, "role": role})]
+            if is_development
+            else []
+        ),
+        _completed("模拟执行回执"),
+        _PASSED,
+        _AUDIT,
+    )
     result = run_development(text, execute=True)
-    assert result.status == "routed" and result.roles == (role,)
+    assert result.status == "routed"
+    assert result.roles == ((role, Role.TEST_ENGINEER) if is_development else (role,))
     assert result.request_id and result.monitor_url == (
         f"http://127.0.0.1:8765/#request={result.request_id}"
     )
-    assert result.message == "模拟执行回执"
-    assert set(result.reuse_reviews) == {role}
+    assert "模拟执行回执" in result.message
+    assert set(result.reuse_reviews) == set(result.roles)
     assert result.reuse_reviews[role].checks[0].model_dump() == _CHECK
-    _assert_permissions(cli, ["read-only", "workspace-write"])
+    if is_development:
+        _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write"] * 2 + ["read-only"])
+        saved = get_development_task(result.request_id)
+        assert saved and saved.state.review and saved.state.phase == "delivery"
+    else:
+        _assert_permissions(cli, ["read-only", "workspace-write"])
     for (args,), options in cli.call_args_list:
         assert args[1] == "exec" and "--model" not in args and "-m" not in args
         assert options["env"]["JOBPILOT_CODEX_CHILD"] == "1"
         assert text in options["input"].decode("utf-8")
-    prompt = cli.call_args.kwargs["input"].decode("utf-8")
+    prompt = cli.call_args_list[3 if is_development else 1].kwargs["input"].decode("utf-8")
     assert ROLE_PROMPTS[role] in prompt
     assert "reuse_review.checks" in prompt and "langchain_not_applicable_reason" in prompt
 
@@ -191,7 +260,11 @@ def test_writes_do_not_persist_across_calls_to_same_agent(cli: Mock) -> None:
     _set_replies(
         cli,
         _decision("execution", role),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
         _completed("模拟执行"),
+        _PASSED,
+        _AUDIT,
         _decision("discussion", role),
         "分析",
         _decision("draft", role),
@@ -204,7 +277,7 @@ def test_writes_do_not_persist_across_calls_to_same_agent(cli: Mock) -> None:
         assert result.status == "routed" and "只读答复" in result.message
         assert not result.reuse_reviews and "--output-schema" not in cli.call_args.args[0]
     assert run_development("修改接口").status == "unavailable"
-    _assert_permissions(cli, ["read-only", "workspace-write"] + ["read-only"] * 5)
+    _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write"] * 2 + ["read-only"] * 6)
 
 
 def test_explicit_rerun_cannot_replay_cached_execution(cli: Mock) -> None:
@@ -237,10 +310,16 @@ def test_explicit_rerun_cannot_replay_cached_execution(cli: Mock) -> None:
 def test_incomplete_execution_stops_before_next_role(
     cli: Mock, reply: str, status: str, tmp_path: Path
 ) -> None:
-    _set_replies(cli, _decision("execution", Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER), reply)
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        reply,
+    )
     result = run_development("修改接口再运行测试", execute=True)
     assert result.status == status and result.intent == "execution"
-    assert cli.call_count == 2 and "--output-schema" in cli.call_args.args[0]
+    assert cli.call_count == 4 and "--output-schema" in cli.call_args.args[0]
     if status == "unavailable":
         assert "只读沙箱" in result.message
     elif "测试未通过" in reply:
@@ -256,10 +335,16 @@ def test_incomplete_execution_stops_before_next_role(
         Role.TEST_ENGINEER,
     ]
     assert [e.role for e in events if e.event == "agent.created"] == [
+        Role.PROJECT_MANAGER,
         Role.BACKEND_DEVELOPER,
         Role.TEST_ENGINEER,
+        Role.CODE_REVIEWER,
     ]
-    assert [e.role for e in events if e.event == "agent.started"] == [Role.BACKEND_DEVELOPER]
+    assert [e.role for e in events if e.event == "agent.started"] == [
+        Role.PROJECT_MANAGER,
+        Role.PROJECT_MANAGER,
+        Role.BACKEND_DEVELOPER,
+    ]
 
 
 @pytest.mark.parametrize(
@@ -319,20 +404,23 @@ def test_reuse_checks_are_isolated_by_role_and_kept_out_of_logs(
     _set_replies(
         cli,
         _decision("execution", *roles),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK, {**_BACKEND_TASK, "role": roles[1]}),
         _completed("后端回执"),
         json.dumps(frontend),
-        _completed("测试回执"),
+        _PASSED,
+        _AUDIT,
     )
     result = run_development("调整接口、页面及测试", execute=True)
     assert result.reuse_reviews[roles[0]].checks[0].model_dump() == _CHECK
-    assert _CHECK["interface"] not in cli.call_args_list[2].kwargs["input"].decode()
+    assert _CHECK["interface"] not in cli.call_args_list[4].kwargs["input"].decode()
     if is_valid:
-        assert result.status == "routed" and cli.call_count == 4
+        assert result.status == "routed" and cli.call_count == 7
         assert set(result.reuse_reviews) == set(roles)
         assert result.reuse_reviews[roles[1]].model_dump(mode="json") == frontend["reuse_review"]
         assert "private-JobList" not in cli.call_args.kwargs["input"].decode()
     else:
-        assert result.status == "error" and cli.call_count == 3
+        assert result.status == "error" and cli.call_count == 5
         assert set(result.reuse_reviews) == {roles[0]}
         assert "后端回执" in result.message and "private" not in result.message
     logs = (tmp_path / "llm.jsonl").read_text("utf-8")
@@ -434,9 +522,7 @@ def test_execution_failure_is_not_retried_or_logged_verbatim(
             schemas.append(json.loads(schema.read_text("utf-8")))
             raise subprocess.CalledProcessError(7, "private-command", stderr=b"private-error")
         reply = Path(args[args.index("--output-last-message") + 1])
-        reply.write_text(
-            _decision("execution", Role.TEST_ENGINEER, Role.BACKEND_DEVELOPER), encoding="utf-8"
-        )
+        reply.write_text(_decision("execution", Role.TEST_ENGINEER), encoding="utf-8")
         return subprocess.CompletedProcess(args, 0)
 
     cli.side_effect = respond
@@ -459,22 +545,32 @@ def test_failed_turn_overrides_successful_exit_and_receipt(
 ) -> None:
     def respond(args: list[str], *, stdout: BinaryIO, **kwargs: object) -> None:
         reply = _decision("execution", Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
-        if ("--output-schema" not in args) == is_classifier:
+        if ("--output-schema" not in args and is_classifier) or (
+            "workspace-write" in args and not is_classifier
+        ):
             stdout.write(b'{"type":"turn.failed","error":{"message":"private-error"}}\n')
-        if "--output-schema" in args:
+        if "workspace-write" in args:
             reply = _completed("private-reply")
+        elif "--output-schema" in args:
+            reply = (
+                json.dumps(_DOCUMENT) if cli.call_count == 2 else _development_plan(_BACKEND_TASK)
+            )
         Path(args[args.index("--output-last-message") + 1]).write_text(reply, encoding="utf-8")
 
     cli.side_effect = respond
     result = run_development("修改接口再运行测试", execute=True)
     assert result.status == "error"
     assert ("未调用角色" if is_classifier else "未确认") in result.message
-    _assert_permissions(cli, ["read-only"] if is_classifier else ["read-only", "workspace-write"])
+    _assert_permissions(
+        cli, ["read-only"] if is_classifier else ["read-only"] * 3 + ["workspace-write"]
+    )
     update = EventFeed(tmp_path).read()
     assert update and not update[2].skipped
     rows = update[2].events
     assert [e.role for e in rows if e.event == "agent.started"] == (
-        [] if is_classifier else [Role.BACKEND_DEVELOPER]
+        []
+        if is_classifier
+        else [Role.PROJECT_MANAGER, Role.PROJECT_MANAGER, Role.BACKEND_DEVELOPER]
     )
     assert sum(e.event == "turn.failed" for e in rows) == 1
     assert not any(e.event == "execution.report" for e in rows)
@@ -505,13 +601,26 @@ def test_cli_reads_utf8_and_emits_one_json_result(
         ],
         "langchain_not_applicable_reason": "仅调整前端列表的加载提示",
     }
-    _set_replies(cli, _decision("execution", Role.FRONTEND_DEVELOPER), json.dumps(report))
+    _set_replies(
+        cli,
+        _decision("execution", Role.FRONTEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan({**_BACKEND_TASK, "role": Role.FRONTEND_DEVELOPER}),
+        json.dumps(report),
+        _PASSED,
+        _AUDIT,
+    )
     code = main()
     result = json.loads(capsys.readouterr().out)
     assert code == (0 if execute else 1)
     assert result["status"] == ("routed" if execute else "unavailable")
     assert result["reuse_reviews"] == (
-        {"frontend_developer": report["reuse_review"]} if execute else {}
+        {
+            "frontend_developer": report["reuse_review"],
+            "test_engineer": json.loads(_PASSED)["reuse_review"],
+        }
+        if execute
+        else {}
     )
     assert "请修改页面" in cli.call_args.kwargs["input"].decode("utf-8")
 
@@ -546,8 +655,9 @@ def test_chat_binds_authorization_only_to_this_turn_and_reports_monitor_id(
         cli,
         _decision("execution", role),
         json.dumps(_DOCUMENT),
-        _plan(_BACKEND_TASK),
+        _development_plan(_BACKEND_TASK),
         _completed("已补充校验"),
+        _PASSED,
         _AUDIT,
     )
     payload = {
@@ -562,7 +672,10 @@ def test_chat_binds_authorization_only_to_this_turn_and_reports_monitor_id(
     reply = json.loads(output.out)
     assert reply["status"] == ("routed" if execute else "unavailable")
     _assert_permissions(
-        cli, ["read-only"] * 3 + ["workspace-write", "read-only"] if execute else ["read-only"]
+        cli,
+        ["read-only"] * 3 + ["workspace-write", "workspace-write", "read-only"]
+        if execute
+        else ["read-only"],
     )
     for call in cli.call_args_list:
         prompt = call.kwargs["input"].decode()
@@ -584,7 +697,9 @@ def test_chat_binds_authorization_only_to_this_turn_and_reports_monitor_id(
     assert events[0].request_summary == "调整数据校验（承接上文）"
     assert events[-1].status == reply["status"]
     assert [e.role for e in events if e.event == "agent.started"] == (
-        [Role.PROJECT_MANAGER, Role.PROJECT_MANAGER, role, Role.CODE_REVIEWER] if execute else []
+        [Role.PROJECT_MANAGER, Role.PROJECT_MANAGER, role, Role.TEST_ENGINEER, Role.CODE_REVIEWER]
+        if execute
+        else []
     )
     assert bool(update[2].workflows) is execute
 
@@ -782,14 +897,14 @@ def test_changed_log_destination_stops_remaining_work(
     cli: Mock, tmp_path: Path, lost_after: str
 ) -> None:
     def respond(args: list[str], **kwargs: object) -> None:
-        is_role = "--output-schema" in args
-        reply = (
-            _completed("第一项回执")
-            if is_role
-            else _decision("execution", Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
-        )
+        reply = [
+            _decision("execution", Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER),
+            json.dumps(_DOCUMENT),
+            _development_plan(_BACKEND_TASK),
+            _completed("第一项回执"),
+        ][cli.call_count - 1]
         Path(args[args.index("--output-last-message") + 1]).write_text(reply, encoding="utf-8")
-        if is_role == (lost_after == "first_role"):
+        if cli.call_count == (4 if lost_after == "first_role" else 1):
             configure_llm_logging(DevelopmentLogSettings(directory=tmp_path / "other"))
 
     cli.side_effect = respond
@@ -801,7 +916,7 @@ def test_changed_log_destination_stops_remaining_work(
     else:
         assert result.status == "error" and "未确认" in result.message
         assert "第一项回执" in result.message
-        _assert_permissions(cli, ["read-only", "workspace-write"])
+        _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write"])
     update = EventFeed(tmp_path / "other").read()
     assert update and not update[2].skipped
     assert update[2].events[-1].status == result.status
@@ -831,21 +946,33 @@ def test_write_failure_at_execution_boundary_never_reports_success(
 
     def fail_once(handler: _EventFile, record: logging.LogRecord) -> None:
         event = record.__dict__["llm_event"]
-        if event["event"] == failed_event and event.get("stage") != "intent":
+        if (
+            event["event"] == failed_event
+            and event.get("role") in (Role.BACKEND_DEVELOPER, None)
+            and event.get("stage") != "intent"
+        ):
             handler.handleError(record)
         else:
             emit(handler, record)
 
     monkeypatch.setattr(_EventFile, "emit", fail_once)
-    _set_replies(cli, _decision("execution", Role.BACKEND_DEVELOPER), _completed("模拟执行回执"))
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("模拟执行回执"),
+        _PASSED,
+        _AUDIT,
+    )
     result = run_development("修改接口", execute=True)
     assert result.status == "error" and "监测记录可能缺失" in result.message
     assert "勿自动重试" in result.message
     if failed_event == "request.finished":
-        _assert_permissions(cli, ["read-only", "workspace-write"])
+        _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write"] * 2 + ["read-only"])
         assert "模拟执行回执" in result.message
     else:
-        _assert_permissions(cli, ["read-only"])
+        _assert_permissions(cli, ["read-only"] * 3)
 
 
 def test_chat_can_be_disabled_independently(
@@ -898,7 +1025,7 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
         _completed("private-receipt"),
         _completed("接口完成"),
         _completed("页面完成"),
-        _completed("验证完成"),
+        _PASSED,
         _AUDIT,
     )
     text = "请给岗位列表和接口补充城市筛选、调整配置并运行测试，不要修改存储。private-original"
@@ -919,7 +1046,10 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
     assert all("private-receipt" not in p for p in prompts)
     for prompt, number in zip(prompts[3:7], (4, 2, 3, 1), strict=True):
         for i, task in enumerate(tasks, 1):
-            assert (str(task["title"]) in prompt) is (i == number)
+            # 测试只补充允许定位缺陷的开发项编号、角色和标题。
+            assert (str(task["title"]) in prompt) is (i == number or number == 1)
+    assert '"development"' not in prompts[3] and '"development"' in prompts[6]
+    assert '"development"' in prompts[7] and "private-test" not in prompts[7]
     assert "--output-schema" not in calls[0].args[0]
     assert all("--output-schema" in call.args[0] for call in calls[1:])
     assert "tasks" not in RequirementDocument.model_json_schema()["required"]
@@ -989,30 +1119,32 @@ def test_grouped_delivery_preserves_acceptance_with_fewer_developer_calls(
     grouped = [{**_BACKEND_TASK, "title": "交付岗位城市筛选", "acceptance": acceptance}]
     test = {**_BACKEND_TASK, "role": tester, "title": "独立验证筛选", "acceptance": acceptance}
     observations = []
+    saved_plans = {}
     for tasks in (separate, grouped):
         cli.reset_mock()
         ids = list(range(1, len(tasks) + 1))
         _set_replies(
             cli,
-            _decision("execution", backend, tester),
+            _decision("execution", backend),
             json.dumps(document),
             _plan(*tasks, {**test, "dependsOn": ids}),
             *(_completed("已交付") for _ in tasks),
-            _completed("验证完成"),
+            _PASSED,
             _AUDIT,
         )
         result = run_development(request, execute=True)
         assert result.status == "routed" and result.request_id
         plan = result.breakdown
-        assert plan and plan.tasks[-1].depends_on == plan.task_order[:-1] == tuple(ids)
-        assert plan.task_order[-1:] == (len(tasks) + 1,)
+        assert plan and plan.tasks[-1].depends_on == plan.developer_ids == tuple(ids)
+        assert plan.test_ids == (len(tasks) + 1,)
         assert plan.tasks[-1].acceptance == acceptance
+        saved_plans[result.request_id] = plan
         prompts = [call.kwargs["input"].decode() for call in cli.call_args_list]
         assert request.text in prompts[2] and json.dumps(document, ensure_ascii=False) in prompts[2]
         assert "同一开发角色在同一模块、同一授权范围" in prompts[2]
         assert "强依赖" in prompts[2] and "共同验收，合并为一个开发项" in prompts[2]
         assert "逐项列出交付物和对应验收条件" in prompts[2]
-        assert "测试依赖相应实现" in prompts[2]
+        assert "测试依赖全部开发项并覆盖验收条件" in prompts[2]
         # 只核对开发项自身的验收字段，避免把附带的需求文档误算为覆盖。
         delivered = []
         for number, prompt in zip(ids, prompts[3:-2], strict=True):
@@ -1032,9 +1164,13 @@ def test_grouped_delivery_preserves_acceptance_with_fewer_developer_calls(
             Role.CODE_REVIEWER,
         ]
         observations.append(
-            (len(plan.task_order[:-1]), starts.count(backend), len(delivered), cli.call_count)
+            (len(plan.developer_ids), starts.count(backend), len(delivered), cli.call_count)
         )
     assert observations == [(3, 3, 3, 8), (1, 1, 3, 6)]
+    assert len(saved_plans) == 2
+    for request_id, original in saved_plans.items():
+        saved = get_development_task(request_id)
+        assert saved and saved.state.breakdown == original and saved.state.repair_rounds == 0
 
 
 def test_breakdown_preserves_separate_deliveries_and_external_dependencies(cli: Mock) -> None:
@@ -1061,11 +1197,11 @@ def test_breakdown_preserves_separate_deliveries_and_external_dependencies(cli: 
     }
     _set_replies(
         cli,
-        _decision("execution", backend, frontend, Role.TEST_ENGINEER),
+        _decision("execution", backend, frontend),
         json.dumps({**_DOCUMENT, "goal": goal, "acceptance": goal}),
         _plan(*tasks, test),
         *(_completed("已完成") for _ in tasks),
-        _completed("验证完成"),
+        _PASSED,
         _AUDIT,
     )
     result = run_development(ChatRequest(text=goal), execute=True)
@@ -1074,6 +1210,8 @@ def test_breakdown_preserves_separate_deliveries_and_external_dependencies(cli: 
     assert "跨角色、跨模块、授权范围不同、可独立交付或必须分阶段验证" in rules
     assert "遗漏验收条件或产生循环依赖，保留拆分" in rules
     assert "更新所有 dependsOn" in rules and "去重并排除自引用和无效编号" in rules
+    saved = get_development_task(result.request_id)
+    assert saved and saved.state.breakdown == result.breakdown
     assert result.breakdown and result.breakdown.task_order == (1, 2, 3, 4, 5, 6)
     assert result.breakdown.tasks[-1].depends_on == (1, 2, 3, 4, 5)
     for task, call in zip(tasks, cli.call_args_list[3:-2], strict=True):
@@ -1100,6 +1238,559 @@ def test_chat_stops_before_breakdown_for_unresolved_document(
     row = snapshot[2].workflows[0]
     assert not row.tasks and "private-" not in snapshot[2].model_dump_json()
     assert any(s.stage == "validation" and s.status == "blocked" for s in row.stages)
+    assert result.request_id
+    saved = get_development_task(result.request_id)
+    assert saved and saved.state.document == result.document
+    assert saved.state.status == ("waiting_confirmation" if verdict == "clarify" else "blocked")
+
+
+@pytest.mark.parametrize("stage", ["intent", "document"])
+def test_resume_clarification_uses_one_request_and_fresh_authorization(
+    cli: Mock, tmp_path: Path, stage: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    question = "private-question 哪个接口？"
+    answer = "private-answer 岗位接口"
+    role = Role.BACKEND_DEVELOPER
+    decision = _decision("execution", role)
+    if stage == "intent":
+        _set_replies(cli, json.dumps({**json.loads(_decision("clarify")), "question": question}))
+    else:
+        _set_replies(
+            cli, decision, json.dumps({**_DOCUMENT, "verdict": "clarify", "questions": question})
+        )
+    chat = ChatRequest(text="请调整接口 private-original")
+    first = run_development(chat, execute=stage == "document")
+    assert first.status == "clarify" and first.request_id
+    task = get_development_task(first.request_id)
+    assert task and task.state.phase == stage and task.state.question == question
+    assert task.state.status == "waiting_confirmation" and task.request == chat
+    cli.reset_mock()
+    for revision, reply, execute in (
+        (task.revision, answer, False),
+        (task.revision, "  ", True),
+        (task.revision - 1, answer, True),
+    ):
+        refused = resume_development(
+            task.request_id, expected_revision=revision, clarification=reply, execute=execute
+        )
+        assert refused.status == "unavailable"
+    assert get_development_task(task.request_id) == task
+    cli.assert_not_called()
+    _set_replies(
+        cli,
+        *([decision] if stage == "intent" else []),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("private-receipt"),
+        _PASSED,
+        _AUDIT,
+    )
+    shutdown_llm_logging()
+    result = resume_development(
+        task.request_id, expected_revision=task.revision, clarification=answer, execute=True
+    )
+    assert result.status == "routed" and result.intent == "execution"
+    assert result.request_id == first.request_id and result.monitor_url == first.monitor_url
+    assert list_development_task_ids() == (task.request_id,)
+    saved = get_development_task(task.request_id)
+    assert saved and saved.state.status == "completed" and saved.state.phase == "delivery"
+    assert saved.state.review and saved.state.review.status == "completed"
+    assert saved.state.completed_ids == (1, 2) and saved.state.repair_rounds == 0
+    assert [message.content for message in saved.clarifications] == [question, answer]
+    _assert_permissions(
+        cli,
+        ["read-only"] * (3 if stage == "intent" else 2)
+        + ["workspace-write", "workspace-write", "read-only"],
+    )
+    for call in cli.call_args_list:
+        prompt = call.kwargs["input"].decode()
+        assert answer in prompt and chat.text in prompt
+    snapshot = EventFeed(tmp_path).read()
+    assert snapshot and not snapshot[2].skipped
+    assert {event.request_id for event in snapshot[2].events} == {task.request_id}
+    assert [
+        item.event
+        for item in snapshot[2].events
+        if item.event.startswith("request.") and item.event != "request.workflow"
+    ] == ["request.started", "request.paused", "request.resumed", "request.finished"]
+    logs = (tmp_path / "llm.jsonl").read_text("utf-8") + capsys.readouterr().err
+    assert "private-" not in logs + snapshot[2].model_dump_json()
+
+
+@pytest.mark.parametrize("stage", ["intent", "document"])
+def test_web_decisions_plan_then_authorize_the_same_task_once(
+    cli: Mock, tmp_path: Path, capsys: pytest.CaptureFixture[str], stage: str
+) -> None:
+    question = "private-question 修改哪个接口？"
+    answer = "private-answer 仅岗位筛选"
+    decision = _decision("execution", Role.BACKEND_DEVELOPER)
+    if stage == "intent":
+        _set_replies(cli, json.dumps({**json.loads(_decision("clarify")), "question": question}))
+    else:
+        _set_replies(
+            cli, decision, json.dumps({**_DOCUMENT, "verdict": "clarify", "questions": question})
+        )
+    result = run_development(
+        ChatRequest(text="private-original 修改接口"), execute=stage == "document"
+    )
+    assert result.status == "clarify" and result.request_id
+    cli.reset_mock()
+    origin = "http://127.0.0.1:8765"
+    headers = {"Origin": origin, "Sec-Fetch-Site": "same-origin"}
+    path = f"/api/tasks/{result.request_id}"
+    with TestClient(create_app(tmp_path), base_url=origin, headers=headers) as client:
+        view = client.get(path).json()
+        assert view["question"] == question and view["phase"] == stage
+        assert view["actions"] == ["confirm", "supplement", "cancel"]
+        assert "private-original" not in str(view)
+        response = client.post(
+            path + "/decisions",
+            headers={"X-JobPilot-Decision": view["decision_token"]},
+            json={
+                "action": "supplement",
+                "expected_revision": view["revision"],
+                "clarification": answer,
+            },
+        )
+        assert response.status_code == 200 and response.json()["status"] == "waiting_confirmation"
+        cli.assert_not_called()
+    shutdown_llm_logging()
+    with TestClient(create_app(tmp_path), base_url=origin, headers=headers) as client:
+        waiting = client.get(path).json()
+        assert waiting["pending_clarification"] == answer
+        assert [item["action"] for item in waiting["timeline"]] == ["supplement"]
+        assert not waiting["requires_execution_authorization"]
+        _set_replies(
+            cli,
+            *([decision] if stage == "intent" else []),
+            json.dumps(_DOCUMENT),
+            _development_plan(_BACKEND_TASK),
+        )
+        response = client.post(
+            path + "/decisions",
+            headers={"X-JobPilot-Decision": waiting["decision_token"]},
+            json={
+                "action": "confirm",
+                "expected_revision": waiting["revision"],
+                "authorize_execution": False,
+            },
+        )
+        assert response.status_code == 202
+        _assert_permissions(cli, ["read-only"] * (3 if stage == "intent" else 2))
+        assert all(answer in call.kwargs["input"].decode() for call in cli.call_args_list)
+        plan = client.get(path).json()
+        assert plan["status"] == "waiting_confirmation" and plan["requires_execution_authorization"]
+        assert plan["tasks"][1]["role"] == "test_engineer" and "三轮" in plan["question"]
+        assert (
+            plan["scope"] == _DOCUMENT["scope"] and plan["tasks"][0]["role"] == "backend_developer"
+        )
+        assert plan["actions"] == ["confirm", "cancel"]
+        cli.reset_mock()
+        _set_replies(cli, _completed("private-receipt"), _PASSED, _AUDIT)
+        barrier = Barrier(2)
+
+        def confirm() -> int:
+            barrier.wait(timeout=10)
+            return client.post(
+                path + "/decisions",
+                headers={"X-JobPilot-Decision": plan["decision_token"]},
+                json={
+                    "action": "confirm",
+                    "expected_revision": plan["revision"],
+                    "authorize_execution": True,
+                },
+            ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(confirm) for _ in range(2)]
+            assert sorted(f.result(timeout=15) for f in futures) == [202, 409]
+        _assert_permissions(cli, ["workspace-write", "workspace-write", "read-only"])
+        done = client.get(path).json()
+        assert done["status"] == "completed" and done["completed_ids"] == [1, 2]
+        assert done["actions"] == [] and done["decision_token"] is None
+        assert [(row["action"], row["authorized"]) for row in done["timeline"]] == [
+            ("supplement", False),
+            ("confirm", False),
+            ("confirm", True),
+        ]
+        assert client.get("/api/tasks").json() == [result.request_id]
+        assert "private-receipt" not in str(done)
+        snapshot = client.get("/api/events")
+        assert snapshot.json()["skipped"] == 0
+        events = snapshot.json()["events"]
+        assert {row["request_id"] for row in events} == {result.request_id}
+        names = [row["event"] for row in events]
+        assert names.count("request.started") == names.count("request.supplemented") == 1
+        assert names.count("request.confirmed") == names.count("request.resumed") == 2
+        logs = (tmp_path / "llm.jsonl").read_text("utf-8") + capsys.readouterr().err + snapshot.text
+        assert "private-" not in logs and plan["decision_token"] not in logs
+
+
+def test_web_cancellation_keeps_inflight_receipt_and_stops_later_calls(
+    cli: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin = "http://127.0.0.1:8765"
+    headers = {"Origin": origin, "Sec-Fetch-Site": "same-origin"}
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(*[{**_BACKEND_TASK, "title": f"接口{i}"} for i in range(3)]),
+        _completed("private-first"),
+        _completed("private-second"),
+    )
+    original = TaskSession.save
+    with TestClient(create_app(tmp_path), base_url=origin, headers=headers) as client:
+
+        def cancel_before_receipt(self: TaskSession, **changes: object) -> None:
+            if "reports" in changes and self.state.completed_ids == (1,):
+                path = f"/api/tasks/{self.request_id}"
+                current = client.get(path).json()
+                assert current["actions"] == ["cancel"] and current["completed_ids"] == [1]
+                response = client.post(
+                    path + "/decisions",
+                    headers={"X-JobPilot-Decision": current["decision_token"]},
+                    json={"action": "cancel", "expected_revision": current["revision"]},
+                )
+                assert response.status_code == 200
+                assert response.json()["status"] == "cancel_requested"
+            original(self, **changes)
+
+        monkeypatch.setattr(TaskSession, "save", cancel_before_receipt)
+        result = run_development(ChatRequest(text="调整三个接口"), execute=True)
+        assert result.status == "unavailable" and "取消" in result.message and result.request_id
+        task = get_development_task(result.request_id)
+        assert task and task.state.status == "cancelled"
+        assert [r.message for r in task.state.reports] == ["private-first", "private-second"]
+        assert task.state.completed_ids == (1, 2) and task.state.review is None
+        assert [e.action for e in task.timeline] == ["cancel"]
+        assert client.get(f"/api/tasks/{task.request_id}").json()["actions"] == []
+        snapshot = client.get("/api/events").json()
+        events = snapshot["events"]
+        assert [row["event"] for row in events].count("request.cancelled") == 1
+        assert [(item["id"], item["status"]) for item in snapshot["workflows"][0]["tasks"]] == [
+            (1, "completed"),
+            (2, "completed"),
+            (3, "blocked"),
+            (4, "blocked"),
+        ]
+        _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write"] * 2)
+
+
+@pytest.fixture
+def interrupted_task(cli: Mock, monkeypatch: pytest.MonkeyPatch) -> DevelopmentTask:
+    """第 2 项是第 1 项的依赖，在首份回执提交后模拟宿主退出。"""
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(
+            {**_BACKEND_TASK, "dependsOn": [2]}, {**_BACKEND_TASK, "title": "第一项"}
+        ),
+        _completed("private-first"),
+    )
+    with (
+        patch.object(DevelopmentFlow, "complete_task", side_effect=SystemExit),
+        pytest.raises(SystemExit),
+    ):
+        run_development(ChatRequest(text="请调整两个接口"), execute=True)
+    (request_id,) = list_development_task_ids()
+    saved = get_development_task(request_id)
+    assert saved and saved.state.status == "ready" and saved.state.task_id == 1
+    assert saved.state.completed_ids == (2,)
+    assert saved.state.breakdown and saved.state.breakdown.tasks[0].depends_on == (2,)
+    assert saved.state.reports[0].message == "private-first"
+    _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write"])
+    shutdown_llm_logging()
+    monkeypatch.setattr("core.intent.intent_router._router", None)
+    monkeypatch.setattr("core.roles.role_agents._agents", {})
+    monkeypatch.setattr("core.development._service", None)
+    cli.reset_mock()
+    return saved
+
+
+def test_resume_rebuilds_reports_after_restart_without_replaying_completed_tasks(
+    cli: Mock, tmp_path: Path, interrupted_task: DevelopmentTask
+) -> None:
+    saved = interrupted_task
+    request_id = saved.request_id
+    role = Role.BACKEND_DEVELOPER
+    (tmp_path / "llm.jsonl").write_text("", encoding="utf-8")
+    _set_replies(cli, _completed("第二项完成"), _PASSED, _AUDIT)
+    result = resume_development(request_id, expected_revision=saved.revision, execute=True)
+    assert result.status == "routed" and result.request_id == request_id
+    assert "private-first" in result.message and "第二项完成" in result.message
+    assert len(result.reuse_reviews[role].checks) == 2
+    assert all(b"private-first" not in call.kwargs["input"] for call in cli.call_args_list)
+    _assert_permissions(cli, ["workspace-write", "workspace-write", "read-only"])
+    snapshot = EventFeed(tmp_path).read()
+    assert snapshot and snapshot[2].workflows and not snapshot[2].skipped
+    tasks = snapshot[2].workflows[0].tasks
+    assert tasks and [(t.id, t.status) for t in tasks] == [
+        (2, "completed"),
+        (1, "completed"),
+        (3, "completed"),
+    ]
+    done = get_development_task(request_id)
+    assert done and done.state.status == "completed" and done.state.completed_ids == (2, 1, 3)
+    assert (
+        resume_development(request_id, expected_revision=done.revision, execute=True).status
+        == "unavailable"
+    )
+    assert cli.call_count == 3
+
+
+def test_web_resumes_only_pending_work_after_log_rotation(
+    cli: Mock, tmp_path: Path, interrupted_task: DevelopmentTask, capsys: pytest.CaptureFixture[str]
+) -> None:
+    session = TaskSession(interrupted_task)
+    session.save(repair_rounds=2)
+    request_id = session.request_id
+    origin = "http://127.0.0.1:8765"
+    headers = {"Origin": origin, "Sec-Fetch-Site": "same-origin"}
+    path = f"/api/tasks/{request_id}"
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    handlers = logging.getLogger("jobpilot_llm").handlers
+    (handler,) = (h for h in handlers if isinstance(h, _EventFile))
+    handler.doRollover()
+    (archive,) = tmp_path.glob("llm.jsonl.*")
+    archived = archive.read_text("utf-8")
+    assert request_id in archived and "private-" not in archived
+    archive.unlink()
+    with TestClient(create_app(tmp_path), base_url=origin, headers=headers) as client:
+        assert client.get("/api/events").json()["events"] == []
+        assert client.get("/api/tasks").json() == [request_id]
+        view = client.get(path).json()
+        assert view["status"] == "ready" and view["requires_execution_authorization"]
+        assert view["task_id"] == 1 and view["completed_ids"] == [2] and view["repair_rounds"] == 2
+        assert all(view[key] == _DOCUMENT[key] for key in ("goal", "scope", "acceptance"))
+        assert view["tasks"][0]["dependsOn"] == [2]
+        token = {"X-JobPilot-Decision": view["decision_token"]}
+        confirm = {"action": "confirm", "expected_revision": view["revision"]}
+        endpoint = path + "/decisions"
+        denied = client.post(endpoint, headers=token, json=confirm | {"authorize_execution": False})
+        assert denied.status_code == 403 and get_development_task(request_id) == session.task
+        cli.assert_not_called()
+        _set_replies(cli, _completed("private-second"), _PASSED, _AUDIT)
+        authorized = confirm | {"authorize_execution": True}
+        accepted = client.post(endpoint, headers=token, json=authorized)
+        assert accepted.status_code == 202 and accepted.json()["request_id"] == request_id
+        assert client.post(endpoint, headers=token, json=authorized).status_code == 409
+        done = client.get(path).json()
+        assert done["status"] == "completed" and done["completed_ids"] == [2, 1, 3]
+        assert done["repair_rounds"] == 2 and done["tasks"] == view["tasks"]
+        assert len(done["timeline"]) == 1 and done["timeline"][0]["authorized"]
+        assert client.get("/api/tasks").json() == [request_id]
+        saved = get_development_task(request_id)
+        assert saved and saved.state.reports[:-2] == interrupted_task.state.reports
+        assert saved.state.reports[-2].message == "private-second"
+        assert saved.state.review and saved.state.review.status == "completed"
+        _assert_permissions(cli, ["workspace-write", "workspace-write", "read-only"])
+        assert _BACKEND_TASK["title"] in cli.call_args_list[0].kwargs["input"].decode()
+        snapshot = client.get("/api/events")
+        events = snapshot.json()["events"]
+        assert {event["request_id"] for event in events} == {request_id}
+        names = [event["event"] for event in events]
+        assert names.count("request.resumed") == 1 and "request.started" not in names
+        logs = (tmp_path / "llm.jsonl").read_text("utf-8") + capsys.readouterr().err + snapshot.text
+        assert "private-" not in logs and view["decision_token"] not in logs
+
+
+def test_web_lost_receipt_after_write_stays_unconfirmed_across_restart(
+    cli: Mock, tmp_path: Path, interrupted_task: DevelopmentTask, capsys: pytest.CaptureFixture[str]
+) -> None:
+    marker = tmp_path / "effect.txt"
+
+    def write_then_disconnect(*args: object, **kwargs: object) -> None:
+        with marker.open("a", encoding="utf-8") as output:
+            output.write("private-effect\n")
+        raise subprocess.CalledProcessError(7, "private-command", stderr=b"private-error")
+
+    cli.side_effect = write_then_disconnect
+    origin = "http://127.0.0.1:8765"
+    headers = {"Origin": origin, "Sec-Fetch-Site": "same-origin"}
+    path = f"/api/tasks/{interrupted_task.request_id}"
+    endpoint = path + "/decisions"
+    confirm = {"action": "confirm", "authorize_execution": True}
+    with TestClient(create_app(tmp_path), base_url=origin, headers=headers) as client:
+        view = client.get(path).json()
+        response = client.post(
+            endpoint,
+            headers={"X-JobPilot-Decision": view["decision_token"]},
+            json=confirm | {"expected_revision": view["revision"]},
+        )
+        assert response.status_code == 202
+        assert client.get(path).json()["status"] == "unconfirmed"
+    shutdown_llm_logging()
+    with TestClient(create_app(tmp_path), base_url=origin, headers=headers) as restarted:
+        current = restarted.get(path).json()
+        assert current["status"] == "unconfirmed" and current["actions"] == ["cancel"]
+        assert current["completed_ids"] == [2] and current["task_id"] == 1
+        token = {"X-JobPilot-Decision": current["decision_token"]}
+        version = {"expected_revision": current["revision"]}
+        assert restarted.post(endpoint, headers=token, json=confirm | version).status_code == 409
+        cancel = restarted.post(endpoint, headers=token, json={"action": "cancel", **version})
+        assert cancel.status_code == 200 and cancel.json()["status"] == "cancel_requested"
+        stopped = get_development_task(interrupted_task.request_id)
+        assert stopped and stopped.state.reports == interrupted_task.state.reports
+        assert stopped.state.repair_rounds == 0 and stopped.state.review is None
+        assert [item.action for item in stopped.timeline] == ["confirm", "cancel"]
+        _assert_permissions(cli, ["workspace-write"])
+        assert marker.read_text("utf-8") == "private-effect\n"
+        snapshot = restarted.get("/api/events")
+        errors = [e for e in snapshot.json()["events"] if e["event"] == "codex.failed"]
+        assert len(errors) == 1 and errors[0]["level"] == "ERROR"
+        logs = (tmp_path / "llm.jsonl").read_text("utf-8") + capsys.readouterr().err + snapshot.text
+        assert "private-" not in logs
+        assert all(page["decision_token"] not in logs for page in (view, current))
+
+
+@pytest.mark.parametrize("interruption", ["invalid", "crash", "write_error"])
+def test_missing_task_receipt_fences_reexecution(
+    cli: Mock, interruption: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        "private-invalid" if interruption == "invalid" else _completed("private-result"),
+    )
+    original = TaskSession.save
+
+    def fail_receipt(self: TaskSession, **changes: object) -> None:
+        if "reports" in changes:
+            raise SystemExit
+        original(self, **changes)
+
+    chat = ChatRequest(text="请修改接口")
+    if interruption == "crash":
+        monkeypatch.setattr(TaskSession, "save", fail_receipt)
+        with pytest.raises(SystemExit):
+            run_development(chat, execute=True)
+    else:
+        if interruption == "write_error":
+            with open_task_store() as db:
+                db.execute(
+                    """CREATE TRIGGER fail_receipt BEFORE UPDATE ON tasks
+                    WHEN json_array_length(NEW.snapshot, '$.state.reports') > 0
+                    BEGIN SELECT RAISE(ABORT, 'private-write-error'); END"""
+                )
+        result = run_development(chat, execute=True)
+        assert result.status == "error" and "勿自动重试" in result.message
+        if interruption == "write_error":
+            events = EventFeed(tmp_path).read()
+            assert events and [
+                e.level for e in events[2].events if e.event == "request.failed"
+            ] == ["ERROR"]
+            assert "private-" not in (tmp_path / "llm.jsonl").read_text("utf-8")
+    (request_id,) = list_development_task_ids()
+    task = get_development_task(request_id)
+    assert task and task.state.status == "unconfirmed" and task.state.task_id == 1
+    assert not task.state.reports and not task.state.repair_rounds
+    stopped = resume_development(request_id, expected_revision=task.revision, execute=True)
+    assert stopped.status == "unavailable"
+    _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write"])
+
+
+def test_concurrent_confirmations_only_claim_one_revision(cli: Mock) -> None:
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps({**_DOCUMENT, "verdict": "clarify", "questions": "哪个接口？"}),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("已修改"),
+        _PASSED,
+        _AUDIT,
+    )
+    result = run_development(ChatRequest(text="修改接口"), execute=True)
+    assert result.request_id
+    task = get_development_task(result.request_id)
+    assert task is not None
+    barrier = Barrier(2)
+
+    def confirm() -> str:
+        barrier.wait(timeout=5)
+        return resume_development(
+            task.request_id, expected_revision=task.revision, clarification="岗位接口", execute=True
+        ).status
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(confirm) for _ in range(2)]
+        assert sorted(f.result() for f in futures) == ["routed", "unavailable"]
+    assert list_development_task_ids() == (task.request_id,)
+    _assert_permissions(
+        cli, ["read-only"] * 4 + ["workspace-write", "workspace-write", "read-only"]
+    )
+
+
+@pytest.mark.parametrize("failure", ["storage", "monitor"])
+def test_final_checkpoint_failure_retains_receipts_without_announcing_success(
+    cli: Mock, failure: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if failure == "storage":
+        with open_task_store() as db:
+            db.execute(
+                """CREATE TRIGGER fail_completion BEFORE UPDATE ON tasks
+                WHEN json_extract(NEW.snapshot, '$.state.status') = 'completed'
+                BEGIN SELECT RAISE(ABORT, 'private-completion-error'); END"""
+            )
+    else:
+        emit = _EventFile.emit
+
+        def fail_finish(handler: _EventFile, record: logging.LogRecord) -> None:
+            if record.__dict__["llm_event"]["event"] == "request.finished":
+                handler.handleError(record)
+            else:
+                emit(handler, record)
+
+        monkeypatch.setattr(_EventFile, "emit", fail_finish)
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("完成接口"),
+        _PASSED,
+        _AUDIT,
+    )
+    result = run_development(ChatRequest(text="请调整接口"), execute=True)
+    assert result.request_id and result.status == "error" and "勿自动重试" in result.message
+    assert "完成接口" in result.message and result.reuse_reviews
+    task = get_development_task(result.request_id)
+    assert task and task.state.completed_ids == (1, 2) and task.state.review
+    assert task.state.status == ("unconfirmed" if failure == "monitor" else "ready")
+    assert task.state.phase == "delivery"
+    events = EventFeed(tmp_path).read()
+    assert events and not any(
+        e.event == "request.finished" and e.status == "routed" for e in events[2].events
+    )
+
+
+def test_resume_checks_settings_recursion_and_the_exact_question(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_replies(cli, _decision("clarify"))
+    first = run_development(ChatRequest(text="调整这个接口"))
+    assert first.request_id
+    task = get_development_task(first.request_id)
+    assert task is not None
+    for reason in ("disabled", "child", "bad_id", "unknown", "too_long"):
+        with monkeypatch.context() as context:
+            if reason == "child":
+                context.setenv("JOBPILOT_CODEX_CHILD", "1")
+            if reason == "disabled":
+                context.setattr("backend.config._development", DevelopmentSettings())
+            request_id = {"bad_id": "../task", "unknown": "0" * 32}.get(reason, task.request_id)
+            result = resume_development(
+                request_id,
+                expected_revision=task.revision,
+                clarification="x" * 4097 if reason == "too_long" else "岗位",
+                execute=True,
+            )
+            assert result.status in ("unavailable", "error")
+    assert cli.call_count == 1 and get_development_task(task.request_id) == task
 
 
 @pytest.mark.parametrize(
@@ -1108,20 +1799,30 @@ def test_chat_stops_before_breakdown_for_unresolved_document(
         ['{"goal":"private-plan"'],
         [json.dumps({**_DOCUMENT, "feasibility": ""})],
         [json.dumps(_DOCUMENT), _plan()],
+        [json.dumps(_DOCUMENT), _plan(_BACKEND_TASK)],
+        [
+            json.dumps(_DOCUMENT),
+            _plan(
+                {**_BACKEND_TASK, "role": "test_engineer"},
+                {**_BACKEND_TASK, "dependsOn": [1]},
+            ),
+        ],
         [json.dumps(_DOCUMENT), _plan({**_BACKEND_TASK, "role": "test_engineer"})],
         [json.dumps(_DOCUMENT), _plan({**_BACKEND_TASK, "role": "project_manager"})],
         [json.dumps(_DOCUMENT), _plan(_BACKEND_TASK, {**_BACKEND_TASK, "role": "code_reviewer"})],
         [json.dumps(_DOCUMENT), _plan({**_BACKEND_TASK, "execute": True})],
         [json.dumps(_DOCUMENT), _plan({**_BACKEND_TASK, "dependsOn": [1]})],
         # 合并后留下的失效编号、重复前置和环必须在首次开发调用前拒绝。
-        [json.dumps(_DOCUMENT), _plan({**_BACKEND_TASK, "dependsOn": [3]})],
+        [json.dumps(_DOCUMENT), _development_plan({**_BACKEND_TASK, "dependsOn": [3]})],
         [
             json.dumps(_DOCUMENT),
-            _plan(_BACKEND_TASK, {**_BACKEND_TASK, "title": "配置", "dependsOn": [1, 1]}),
+            _development_plan(
+                _BACKEND_TASK, {**_BACKEND_TASK, "title": "配置", "dependsOn": [1, 1]}
+            ),
         ],
         [
             json.dumps(_DOCUMENT),
-            _plan(
+            _development_plan(
                 {**_BACKEND_TASK, "dependsOn": [2]},
                 {**_BACKEND_TASK, "title": "配置", "dependsOn": [1]},
             ),
@@ -1156,7 +1857,7 @@ def test_failed_task_keeps_prior_evidence_and_stops_later_tasks_and_review(
         cli,
         _decision("execution", Role.BACKEND_DEVELOPER),
         json.dumps(_DOCUMENT),
-        _plan(
+        _development_plan(
             _BACKEND_TASK,
             {**_BACKEND_TASK, "title": "调整配置"},
             {**_BACKEND_TASK, "title": "更新文档", "dependsOn": [2]},
@@ -1174,6 +1875,7 @@ def test_failed_task_keeps_prior_evidence_and_stops_later_tasks_and_review(
     assert row.tasks and [item.status for item in row.tasks] == [
         "completed",
         "blocked" if status == "unavailable" else "failed",
+        "blocked",
         "blocked",
     ]
     assert any(item.stage == "review" and item.status == "blocked" for item in row.stages)
@@ -1199,13 +1901,16 @@ def test_invalid_or_failed_review_cannot_confirm_delivery(
         cli,
         _decision("execution", Role.BACKEND_DEVELOPER),
         json.dumps(_DOCUMENT),
-        _plan(_BACKEND_TASK),
+        _development_plan(_BACKEND_TASK),
         _completed("已执行"),
+        _PASSED,
         review,
     )
     result = run_development(ChatRequest(text="请开发接口"), execute=True)
     assert result.status == status and "已执行" in result.message
-    _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write", "read-only"])
+    _assert_permissions(
+        cli, ["read-only"] * 3 + ["workspace-write", "workspace-write", "read-only"]
+    )
     batch = EventFeed(tmp_path).read()
     assert batch and not batch[2].skipped and batch[2].workflows
     assert [(e.role, e.level) for e in batch[2].events if e.event == event] == [
@@ -1215,6 +1920,291 @@ def test_invalid_or_failed_review_cannot_confirm_delivery(
     stages = {entry.stage: entry.status for entry in batch[2].workflows[0].stages}
     assert stages["review"] == ("blocked" if status == "unavailable" else "failed")
     assert stages["delivery"] == "blocked"
+
+
+def test_independent_test_and_review_share_rounds_and_retest_all(
+    cli: Mock, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    backend, frontend, tester = Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER, Role.TEST_ENGINEER
+    second = {**_BACKEND_TASK, "title": "校验页面", "role": frontend, "dependsOn": [1]}
+    test = {**_BACKEND_TASK, "role": tester, "dependsOn": [1, 2]}
+    _set_replies(
+        cli,
+        _decision("execution", backend, frontend),
+        json.dumps(_DOCUMENT),
+        _plan(_BACKEND_TASK, second, test, {**test, "title": "回归校验"}),
+        _completed("接口完成"),
+        _completed("页面完成"),
+        _PASSED,
+        _defects(2, 1, 1),
+        _completed("接口修复"),
+        _completed("页面修复"),
+        _PASSED,
+        _PASSED,
+        _defects(2, review=True),
+        _completed("再次修复页面"),
+        _PASSED,
+        _PASSED,
+        _AUDIT,
+    )
+    result = run_development(ChatRequest(text="调整页面和接口"), execute=True)
+    assert result.status == "routed" and result.request_id
+    assert result.roles == (backend, frontend, tester)
+    saved = get_development_task(result.request_id)
+    assert saved and saved.state.status == "completed" and saved.state.repair_rounds == 2
+    assert saved.state.completed_ids == (1, 2, 3, 4) and saved.state.review
+    assert [len(batch.fixes) for batch in saved.state.batches] == [2, 1]
+    assert [len(batch.passed_tests) for batch in saved.state.batches] == [1, 2]
+    assert {r: len(v.checks) for r, v in result.reuse_reviews.items()} == {
+        backend: 2,
+        frontend: 3,
+        tester: 6,
+    }
+    prompts = [call.kwargs["input"].decode() for call in cli.call_args_list]
+    assert "test_engineer" in prompts[2]
+    assert (
+        all(f"private-bug-{i}" in prompts[7] for i in (1, 2)) and "private-bug-0" not in prompts[7]
+    )
+    assert "private-bug-0" in prompts[8] and "private-bug-1" not in prompts[8]
+    assert all("private-bug-" not in p for i, p in enumerate(prompts) if i not in (7, 8, 12))
+    assert all("private-finding" not in p for p in prompts)
+    _assert_permissions(
+        cli,
+        ["read-only"] * 3
+        + ["workspace-write"] * 8
+        + ["read-only"]
+        + ["workspace-write"] * 3
+        + ["read-only"],
+    )
+    update = EventFeed(tmp_path).read()
+    assert update and not update[2].skipped
+    events = update[2].events
+    assert {e.request_id for e in events} == {result.request_id}
+    assert [(e.role, e.level) for e in events if e.event == "agent.defects"] == [
+        (tester, "WARNING"),
+        (Role.CODE_REVIEWER, "WARNING"),
+    ]
+    assert [e.role for e in events if e.event == "agent.started"][2:] == [
+        backend,
+        frontend,
+        tester,
+        tester,
+        backend,
+        frontend,
+        tester,
+        tester,
+        Role.CODE_REVIEWER,
+        frontend,
+        tester,
+        tester,
+        Role.CODE_REVIEWER,
+    ]
+    logs = (tmp_path / "llm.jsonl").read_text("utf-8") + capsys.readouterr().err
+    assert "private-" not in logs + update[2].model_dump_json()
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_third_repair_stops_on_same_task_and_cannot_be_reauthorized(
+    cli: Mock, tmp_path: Path, review: bool
+) -> None:
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("开发完成"),
+        _defects(1),
+        _completed("修复一"),
+        _PASSED,
+        _defects(1, review=True),
+        _completed("修复二"),
+        _defects(1),
+        _completed("修复三"),
+        *([_PASSED] if review else []),
+        _defects(1, review=review),
+    )
+    result = run_development(ChatRequest(text="调整接口"), execute=True)
+    assert result.status == "clarify" and result.request_id and "人工介入" in result.message
+    assert list_development_task_ids() == (result.request_id,)
+    task = get_development_task(result.request_id)
+    assert task and task.state.repair_rounds == 3 and task.state.needs_intervention
+    assert [len(item.fixes) for item in task.state.batches] == [1, 1, 1, 0]
+    assert len(result.reuse_reviews[Role.BACKEND_DEVELOPER].checks) == 4
+    assert cli.call_count == 12 + review
+    cli.reset_mock()
+    shutdown_llm_logging()
+    origin = "http://127.0.0.1:8765"
+    headers = {"Origin": origin, "Sec-Fetch-Site": "same-origin"}
+    with TestClient(create_app(tmp_path), base_url=origin, headers=headers) as client:
+        path = f"/api/tasks/{task.request_id}"
+        view = client.get(path).json()
+        assert view["status"] == "waiting_confirmation" and view["stop_reason"] == "repair_limit"
+        assert view["actions"] == ["cancel"] and not view["requires_execution_authorization"]
+        assert "人工介入" in view["question"] and "private-bug-" not in str(view)
+        events = client.get("/api/events").json()
+        assert sum(e["event"] == "agent.repair.limit" for e in events["events"]) == 1
+        assert events["events"][-1]["event"] == "request.paused"
+        assert events["workflows"][0]["stages"][-1]["status"] == "blocked"
+        token = {"X-JobPilot-Decision": view["decision_token"]}
+        data = {"expected_revision": task.revision}
+        assert (
+            client.post(
+                path + "/decisions",
+                headers=token,
+                json={**data, "action": "confirm", "authorize_execution": True},
+            ).status_code
+            == 409
+        )
+        assert (
+            resume_development(
+                task.request_id, expected_revision=task.revision, execute=True
+            ).status
+            == "unavailable"
+        )
+        assert (
+            client.post(
+                path + "/decisions",
+                headers=token,
+                json={**data, "action": "cancel"},
+            ).status_code
+            == 200
+        )
+        assert client.get(path).json()["status"] == "cancelled"
+    cli.assert_not_called()
+
+
+def test_restart_between_repairs_preserves_evidence_and_skips_completed_fixes(
+    cli: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK, {**_BACKEND_TASK, "title": "第二项"}),
+        _completed("初始一"),
+        _completed("初始二"),
+        _PASSED,
+        _defects(1, 2, review=True),
+        _completed("已修第一项"),
+    )
+    original = TaskSession.save
+
+    def save_then_stop(self: TaskSession, **changes: object) -> None:
+        original(self, **changes)
+        if self.state.pending_fixes == (2,):
+            raise SystemExit
+
+    with monkeypatch.context() as scope, pytest.raises(SystemExit):
+        scope.setattr(TaskSession, "save", save_then_stop)
+        run_development(ChatRequest(text="调整两个接口"), execute=True)
+    (request_id,) = list_development_task_ids()
+    saved = get_development_task(request_id)
+    assert saved and saved.state.status == "ready" and saved.state.task_id == 2
+    assert saved.state.repair_rounds == 0 and saved.state.completed_ids == (1,)
+    cli.reset_mock()
+    _set_replies(cli, _completed("已修第二项"), _PASSED, _AUDIT)
+    resumed = resume_development(request_id, expected_revision=saved.revision, execute=True)
+    assert resumed.status == "routed" and "已修第一项" in resumed.message
+    assert len(resumed.reuse_reviews[Role.BACKEND_DEVELOPER].checks) == 4
+    assert len(resumed.reuse_reviews[Role.TEST_ENGINEER].checks) == 2
+    assert "private-bug-1" in cli.call_args_list[0].kwargs["input"].decode()
+    _assert_permissions(cli, ["workspace-write", "workspace-write", "read-only"])
+    done = get_development_task(request_id)
+    assert done and done.state.repair_rounds == 1 and done.state.status == "completed"
+
+
+@pytest.mark.parametrize(
+    ("receipt", "reason"),
+    [
+        (_completed("只完成测试准备"), "invalid_receipt"),
+        (_defects(2), "invalid_receipt"),
+        (_defects(1, 3), "invalid_receipt"),
+        (_defects(), "invalid_receipt"),
+        (_defects(1).replace("private-proof-0", "  "), "invalid_receipt"),
+        (_defects(1).replace("private-proof-0", "todo"), "invalid_receipt"),
+        (json.dumps(json.loads(_PASSED) | {"passed": False}), "invalid_receipt"),
+        (json.dumps(json.loads(_defects(1)) | {"status": "failed"}), "invalid_receipt"),
+        (json.dumps(json.loads(_defects(1)) | {"defects": [], "status": "failed"}), "agent_error"),
+        (json.dumps(json.loads(_defects(1)) | {"defects": [], "status": "blocked"}), "agent_error"),
+    ],
+)
+def test_only_confirmed_test_defects_can_start_repairs(
+    cli: Mock, receipt: str, reason: str
+) -> None:
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("开发完成"),
+        receipt,
+    )
+    result = run_development(ChatRequest(text="调整接口"), execute=True)
+    assert result.status in ("error", "unavailable") and result.request_id
+    saved = get_development_task(result.request_id)
+    assert saved and saved.state.stop_reason == reason
+    assert not saved.state.batches and not saved.state.repair_rounds
+    assert saved.state.review is None and cli.call_count == 5
+
+
+@pytest.mark.parametrize("failure", ["invalid", "blocked", "timeout", "monitor", "stream", "lost"])
+def test_repair_exception_stops_without_charging_a_round(
+    cli: Mock,
+    failure: str,
+    tmp_path: Path,
+) -> None:
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("开发完成"),
+        _defects(1),
+        {"invalid": _defects(1), "blocked": '{"status":"blocked","message":"受限"}'}.get(
+            failure, _completed("修复完成")
+        ),
+    )
+    respond = cli.side_effect
+
+    def interrupt(args: list[str], **kwargs: object) -> None:
+        if cli.call_count == 6:
+            if failure == "stream":
+                raise MonitoringInterruptedError("private-stream")
+            if failure == "lost":
+                return
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired("private-command", 10)
+            if failure == "monitor":
+                configure_llm_logging(DevelopmentLogSettings(directory=tmp_path / "other"))
+        respond(args, **kwargs)
+
+    cli.side_effect = interrupt
+    result = run_development(ChatRequest(text="调整接口"), execute=True)
+    assert result.status in ("unavailable", "error") and result.request_id
+    saved = get_development_task(result.request_id)
+    assert saved and saved.state.repair_rounds == 0 and len(saved.state.batches) == 1
+    assert (
+        saved.state.stop_reason
+        == {
+            "invalid": "invalid_receipt",
+            "blocked": "agent_error",
+            "timeout": "agent_error",
+            "monitor": "monitor_interrupted",
+            "stream": "monitor_interrupted",
+            "lost": "unknown_result",
+        }[failure]
+    )
+    if failure == "monitor":
+        assert (
+            saved.state.interrupted_report and saved.state.interrupted_report.message == "修复完成"
+        )
+    assert not saved.state.batches[0].fixes or failure == "blocked"
+    assert (
+        resume_development(result.request_id, expected_revision=saved.revision, execute=True).status
+        == "unavailable"
+    )
+    assert cli.call_count == 6 and "private-command" not in result.message
 
 
 def test_chat_test_only_does_not_grant_development_or_claim_delivery(
@@ -1328,7 +2318,7 @@ def test_failed_progress_write_stops_before_next_task(
         cli,
         _decision("execution", Role.BACKEND_DEVELOPER),
         json.dumps(_DOCUMENT),
-        _plan(_BACKEND_TASK, {**_BACKEND_TASK, "title": "调整配置", "dependsOn": [1]}),
+        _development_plan(_BACKEND_TASK, {**_BACKEND_TASK, "title": "调整配置", "dependsOn": [1]}),
         _completed("已收到第一项回执"),
     )
     result = run_development(ChatRequest(text="修改接口和配置"), execute=True)
@@ -1341,7 +2331,7 @@ def test_failed_progress_write_stops_before_next_task(
 def test_cli_traces_match_agent_lifecycle_and_tool_outcome_without_content(
     cli: Mock, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    role = Role.BACKEND_DEVELOPER
+    role = Role.TEST_ENGINEER
 
     def respond(
         args: list[str], *, stdout: BinaryIO, **kwargs: object

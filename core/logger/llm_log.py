@@ -160,7 +160,10 @@ class _EventFile(TimedRotatingFileHandler):
     def emit(self, record: logging.LogRecord) -> None:
         # log_event 持锁直到同步写入结束。标准库在写入或轮转失败时调用 handleError。
         trace = _request.get()
-        if trace and record.__dict__.get("llm_event", {}).get("event") == "request.started":
+        if trace and record.__dict__.get("llm_event", {}).get("event") in (
+            "request.started",
+            "request.resumed",
+        ):
             trace.handler = self
         super().emit(record)
 

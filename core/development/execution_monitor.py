@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 from time import monotonic, sleep
 
+from core.intent.task_state import MonitoringInterruptedError
 from core.logger import log_event
 from core.logger.codex_events import CodexEvents
 
@@ -105,9 +106,9 @@ def run_execution(
     ) as child:
         try:
             _observe_execution(child, prompt, events, warning_seconds)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
             log_event("stream.failed", "执行通道中断", role=events.role, level=logging.ERROR)
-            raise
+            raise MonitoringInterruptedError("执行通道中断") from error
         finally:
             if child.poll() is None:
                 child.kill()

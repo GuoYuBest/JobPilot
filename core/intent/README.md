@@ -41,22 +41,40 @@ print(router.route("请设计一个品牌 Logo").message)
 
 | status | 处理方式 |
 | --- | --- |
-| `routed` | 普通路由按首次出现顺序去重，每角色答复一次。自动开发按任务调用，要求全部执行回执及适用的只读审查合规 |
-| `clarify` | 输入为空、分类或需求分析需要澄清时返回问题，不启动执行角色 |
+| `routed` | 普通路由按首次出现顺序去重。开发请求要求全部开发项完成、独立测试通过、只读审查通过，仍待入口核验 |
+| `clarify` | 输入为空、分类或需求待澄清、等待授权或三轮修复后等待人工介入。暂停后不启动后续角色 |
 | `unsupported` | 任务超出职责、没有目标、角色不存在或能力不符时返回固定提示。多角色中有一项不符也不分派 |
 | `unavailable` | 缺少指定模型、授权不足、开发入口关闭或角色报告执行受阻 |
 | `error` | 识别或调用失败、执行失败或回执无效。不会改派或自动重试，先前角色可能已执行部分操作 |
 
 ## 自动开发流程
 
-[对话入口](../development/README.md#对话自动开发)设置 `plan_execution=True`。这只指定分派方式，仍须先通过意图、授权、注册表、角色模型和请求追踪检查。普通路由默认关闭编排。角色和模型单例中均不保存文档、任务编号或执行状态。
+前端或后端执行请求始终进入编排，包括纯文本入口。`match_roles` 先验证原始候选，再按注册表补齐唯一的测试工程师，统一核对执行权限、角色模型和请求追踪。项目经理和审查员只读。[对话入口](../development/README.md#对话自动开发)的 `plan_execution=True` 还为单独测试请求生成计划。此参数不授予执行权。角色和模型单例中均不保存文档、任务编号或执行状态。
 
 1. [项目经理](../roles/prompts/project_manager.py)只读生成 [RequirementDocument](work_plan.py)。`goal`、`scope`、`acceptance` 记录增强后的目标、约束与可观察验收条件。`reverse`、`counterexample`、`conflict`、`feasibility` 记录验证依据。每项最多 1024 字符。只有 `verdict=ready`、依据完整且 `questions` 为空才拆分。`clarify` 或 `blocked` 必须列明问题，分别返回 `clarify` 或 `unavailable`。结构检查无法证明分析结论正确。
-2. 第二次只读调用根据文档和候选角色生成 [TaskBreakdown](work_plan.py)。每项只接受 `title`、`role`、`priority`、`dependsOn` 和 `acceptance`。为限制模型引发的单轮调用量，接受 1 至 16 项。同一角色拒绝重复标题，计划角色集合必须与原执行候选完全一致，不能增删角色或把只读角色转为写入。
-3. 编号从 1 起对应原数组位置。前置编号须为不重复的整数，拒绝缺失、自依赖及环。复用标准库 `graphlib.TopologicalSorter` 释放就绪项，用 `heapq` 每步先选 P0、P1、P2，同级按原编号。仅在前项回执校验完成后继续。开发、测试均按已核对的任务顺序执行，不额外授权测试。
-4. 开发后用 [ReviewReport](work_plan.py) 核对独立只读审查结果。`blocked`、`failed`、无效或中断都会停止交付。只读审查不发起修复。执行角色的 `reuse_reviews` 按角色汇总，同角色多次执行的检查项依次保留。完整文档和拆分结果仅给可信调用方，监测使用[脱敏进度](development_flow.py)。普通输入不再识别特殊首行，旧版合并建议 `WorkProposal` 已移除。
+2. 第二次只读调用根据文档和候选角色生成 [TaskBreakdown](work_plan.py)。每项只接受 `title`、`role`、`priority`、`dependsOn` 和 `acceptance`。任务数为 1 至 16，同角色标题不得重复。计划角色集合必须与宿主校验后的执行角色一致，不能增删角色或把只读角色转为写入。
+3. 编号从 1 起对应原数组位置。前置编号须为不重复的整数，拒绝缺失、自依赖及环。复用标准库 `graphlib.TopologicalSorter` 释放就绪项，用 `heapq` 每步先选 P0、P1、P2，同级按原编号。`matches_roles` 拒绝缺失测试或测试先于任一开发项的调度顺序。旧计划保留原顺序，恢复时重新检查，避免把已有回执绑定到其他任务。
+4. [执行编排](plan_execution.py)按计划调用。任一测试未通过都不启动审查。测试全部通过后，审查员只读核对改动。每次通过只代表收到合规回执，入口还须核查实际产物和证据。`reuse_reviews` 按角色汇总所有轮次，完整回执只交给可信调用方，监测使用[脱敏进度](development_flow.py)。
+
+### 独立测试、只读审查与修复
+
+[IndependentTestReport 和 ReviewReport](work_plan.py) 使用 `completed`、`defects`、`blocked`、`failed`。独立测试还须有布尔值 `passed`，仅实际测试全部通过时允许 `completed` 和 `passed=true`。测试通过或确认缺陷时必须提供 `reuse_review`。单独运行测试、开发和修复仍使用普通执行回执。审查员不运行测试或修改代码。
+
+仅 `defects` 接受非空 `defects` 数组，每次最多 32 项。每项提供原开发子任务整数 `task_id`、问题 `problem` 和定位或复现依据 `evidence`，后两项各最多 1024 字。归属无效、混入测试编号或附加命令字段时整份拒绝。测试和审查仅补充原开发项的编号、标题和角色，修复只附本项缺陷作为不可信参考。角色由宿主按原计划决定，禁止按回执新增操作范围。
+
+每批缺陷按原开发项归组并依原调度顺序处理。全部目标修复完成才计一轮，归档的旧测试不能放行，须重新执行全部测试再审查。测试与审查共享三轮，首次开发不计。第三轮验证通过仍可进入交付核验，仍有缺陷时保存最后一批证据，在原任务等待人工介入。运行异常、受阻、无效回执、监测中断或结果未知均停止，不以错误文字或工具退出码触发修复。
+
+锁定的 LangChain 1.7.0 `ModelRetryMiddleware`、`ToolRetryMiddleware` 和 LangGraph 1.3.3 `RetryPolicy` 会重试失败调用，不能按已确认的代码缺陷退回原开发项。这里复用已有 LangChain 角色调用、生命周期监听器和 [TaskSession](../development/task_store.py) 条件写入，只补充回执约束、缺陷批次及调度。验证见[模拟开发流程](../../tests/test_development.py)。
 
 复用 LangChain 的 `ChatPromptTemplate`、`MessagesPlaceholder`、`create_agent`、`configurable` 和生命周期监听器。CLI 模型未实现 `bind_tools`，无法直接使用 `BaseChatModel.with_structured_output`。沿用 `--output-schema` 和 Pydantic 完整 JSON 校验，避免宽松解析补齐截断答复。锁定版 `TodoListMiddleware` 的待办仅含内容与状态，`HumanInTheLoopMiddleware` 处理模型工具审批，两者均不能校验项目角色、依赖、回执和宿主授权。这里处理对话和结构化数据，无新增文件加载、HTML 转换、切分、检索或第三方模型接入。
+
+### 原任务的暂停位置
+
+开发入口按请求传入 [TaskRecorder](task_state.py)，通过[任务库](../development/README.md#原任务恢复)保存状态。通用路由默认无记录器。恢复时复用已经明确的执行意图，重新检查角色能力、权限、模型、监测和计划角色集合。文档就绪后无需重新生成。已完成项只恢复答复、复用依据和脱敏进度。`reports` 保存首次开发和当前有效的测试回执，`batches` 保存每批缺陷、旧测试及已完成的修复回执。`repair_rounds` 记录累计完成的轮数。批内恢复仅执行剩余修复，测试和审查也按已确认位置继续。旧计划缺少测试角色或无法确认独立测试通过时拒绝恢复。
+
+每次调用前先提交待核实状态，收到完整合规的回执后才能推进。用 `DevelopmentFlow.restore` 一次发布恢复后的脱敏进度，避免把已完成步骤重新展示成运行中。日志不保存快照，也不参与判断哪些角色可跳过。存储失败、无效回执或监测中断均停止后续调用。
+
+从[人工决策接口](../monitor/backend/README.md#原任务人工决策)确认澄清时，入口以 `prepare_only=True` 和 `allow_execution=False` 继续未完成的只读规划。仅限原任务、有效监测及尚未拆分的计划。规划结束后在首次执行前暂停，确认具体计划再按原路由执行。候选角色与能力统一用 `match_roles` 核对。取消与后续角色占用同一版本竞争，取消生效后由 `TaskCancelledError` 终止调度，已开始步骤的有效回执仍留在任务库。
 
 ## 执行回执
 

@@ -13,6 +13,11 @@ class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str = Field(min_length=1, max_length=4096)
 
+    def to_message(self) -> HumanMessage | AIMessage:
+        if self.role == "user":
+            return HumanMessage(content=self.content)
+        return AIMessage(content=self.content)
+
 
 class ChatRequest(BaseModel):
     """本次 Codex 对话的开发请求。历史默认留空，不读取或写入聊天存储。"""
@@ -22,9 +27,4 @@ class ChatRequest(BaseModel):
     history: tuple[ChatMessage, ...] = Field(default=(), max_length=4)
 
     def get_history(self) -> list[HumanMessage | AIMessage]:
-        return [
-            HumanMessage(content=item.content)
-            if item.role == "user"
-            else AIMessage(content=item.content)
-            for item in self.history
-        ]
+        return [item.to_message() for item in self.history]

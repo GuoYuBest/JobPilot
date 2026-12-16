@@ -1,0 +1,275 @@
+"""本机可信宿主的任务快照。只共享活动连接，不共享请求或角色状态。"""
+
+import hashlib
+import os
+import re
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from threading import RLock
+from typing import Literal
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+
+from core.intent.task_state import TaskCancelledError, TaskPersistenceError, TaskState
+
+from .chat_request import ChatMessage, ChatRequest
+
+TASK_ID_PATTERN = r"[0-9a-f]{32}"
+_lock = RLock()
+_connection: sqlite3.Connection | None = None
+_users = 0
+
+
+class TaskConflictError(RuntimeError):
+    """编号冲突、重复确认或过期版本，不能据此启动调用。"""
+
+
+type DecisionAction = Literal["confirm", "supplement", "cancel"]
+
+
+class DecisionRecord(BaseModel):
+    """记录操作所针对的版本，不持有可重用的授权或用户正文。"""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid", hide_input_in_errors=True)
+    action: DecisionAction
+    expected_revision: int = Field(ge=1)
+    timestamp: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
+    authorized: bool = False
+
+
+class DevelopmentTask(BaseModel):
+    """仅供可信宿主核对，包含原话和完整回执，禁止直接发送至日志或监测接口。"""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid", hide_input_in_errors=True)
+    request_id: str = Field(pattern=f"^{TASK_ID_PATTERN}$")
+    revision: int = Field(default=0, ge=0)
+    request: ChatRequest
+    clarifications: tuple[ChatMessage, ...] = ()
+    pending_clarification: str | None = Field(default=None, min_length=1, max_length=4096)
+    timeline: tuple[DecisionRecord, ...] = ()
+    state: TaskState = Field(default_factory=TaskState)
+
+
+def _get_task_path() -> Path:
+    root = os.path.normcase(str(Path(__file__).resolve().parents[2]))
+    workspace = hashlib.sha256(root.encode("utf-8")).hexdigest()
+    return Path.home() / ".jobpilot" / "tasks" / f"{workspace}.sqlite3"
+
+
+def _connect() -> sqlite3.Connection:
+    path = _get_task_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.parent.is_symlink() or path.parent.is_junction() or path.is_symlink():
+        raise OSError("开发任务库不能使用链接")
+    if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+        raise OSError("开发任务库需要独立文件")
+    db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    try:
+        db.execute("PRAGMA synchronous = FULL")
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS tasks (
+                request_id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+                snapshot TEXT NOT NULL, digest BLOB NOT NULL
+            ) STRICT"""
+        )
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+@contextmanager
+def open_task_store() -> Iterator[sqlite3.Connection]:
+    """仅在读写快照时加锁，角色调用期间不持有事务。"""
+    global _connection, _users
+    with _lock:
+        if _connection is None:
+            _connection = _connect()
+        db = _connection
+        _users += 1
+    try:
+        yield db
+    finally:
+        with _lock:
+            _users -= 1
+            if not _users:
+                _connection = None
+                db.close()
+
+
+def get_development_task(request_id: str) -> DevelopmentTask | None:
+    """按完整编号读取。不存在返回 None，存储或快照损坏抛错，绝不回放日志。"""
+    if not isinstance(request_id, str) or not re.fullmatch(TASK_ID_PATTERN, request_id):
+        raise ValueError("需要完整的开发任务编号")
+    with open_task_store() as db, _lock:
+        row = db.execute(
+            "SELECT revision, snapshot, digest FROM tasks WHERE request_id = ?", (request_id,)
+        ).fetchone()
+    if row is None:
+        return None
+    # 防止损坏的快照恰好仍可解析（如缺失回执列表而退回空默认值）。
+    if hashlib.sha256(row[1].encode()).digest() != row[2]:
+        raise ValueError("开发任务快照校验失败")
+    task = DevelopmentTask.model_validate_json(row[1])
+    if task.request_id != request_id or task.revision != row[0] or task.revision < 1:
+        raise ValueError("开发任务快照与索引不符")
+    return task
+
+
+def list_development_task_ids() -> tuple[str, ...]:
+    """按创建时间从新到旧枚举编号，日志过期后仍可定位原任务。"""
+    with open_task_store() as db, _lock:
+        return tuple(
+            row[0] for row in db.execute("SELECT request_id FROM tasks ORDER BY rowid DESC")
+        )
+
+
+class TaskSession:
+    """在一个请求内推进版本。每次调用前必须先提交独占该步骤的记录。"""
+
+    def __init__(self, task: DevelopmentTask) -> None:
+        self.task = task
+
+    @property
+    def request_id(self) -> str:
+        return self.task.request_id
+
+    @property
+    def state(self) -> TaskState:
+        return self.task.state
+
+    def claim(
+        self,
+        expected_revision: int,
+        clarification: str | None,
+        *,
+        record: DecisionRecord | None = None,
+    ) -> None:
+        """先核对暂停位置与版本，再原子接收仅针对该问题的补充。"""
+        if type(expected_revision) is not int or self.task.revision != expected_revision:
+            raise TaskConflictError("任务版本已变化")
+        if self.state.needs_intervention:
+            raise TaskConflictError("已达三轮修复上限，不能重新授权自动执行")
+        messages = self.task.clarifications
+        if self.state.status == "waiting_confirmation" and self.state.breakdown is None:
+            if self.task.pending_clarification is not None:
+                if clarification is not None:
+                    raise TaskConflictError("不能覆盖当前版本的补充说明")
+                clarification = self.task.pending_clarification
+            if (
+                not self.state.question
+                or not isinstance(clarification, str)
+                or not clarification.strip()
+            ):
+                raise TaskConflictError("请先答复当前问题")
+            messages += (
+                ChatMessage(role="assistant", content=self.state.question),
+                ChatMessage(role="user", content=clarification),
+            )
+        elif (
+            self.state.status not in ("ready", "waiting_confirmation") or clarification is not None
+        ):
+            raise TaskConflictError("任务不在可恢复位置")
+        self._write(
+            self.state.model_copy(update={"status": "ready", "question": None}), messages, record
+        )
+
+    def apply_decision(self, record: DecisionRecord, clarification: str | None) -> None:
+        """操作记录与状态共用一次条件写入，补充只暂存到当前问题。"""
+        if self.task.revision != record.expected_revision:
+            raise TaskConflictError("任务版本已变化")
+        if record.action == "confirm":
+            self.claim(record.expected_revision, clarification, record=record)
+            return
+        if record.action == "supplement":
+            if (
+                self.state.status != "waiting_confirmation"
+                or self.state.breakdown
+                or not clarification
+            ):
+                raise TaskConflictError("当前位置不能补充说明")
+            pending = self.task.pending_clarification
+            answer = f"{pending}\n{clarification}" if pending else clarification
+            if len(answer) > 4096:
+                raise TaskConflictError("当前问题的补充说明已超过限额")
+            self._write(self.state, self.task.clarifications, record, answer)
+            return
+        if self.state.status not in ("ready", "waiting_confirmation", "unconfirmed"):
+            raise TaskConflictError("任务已停止")
+        status = "cancel_requested" if self.state.status == "unconfirmed" else "cancelled"
+        self._write(
+            self.state.model_copy(update={"status": status, "question": None}),
+            self.task.clarifications,
+            record,
+            self.task.pending_clarification,
+        )
+
+    def save(self, **changes: object) -> None:
+        try:
+            try:
+                self._write(self.state.model_copy(update=changes), self.task.clarifications)
+            except TaskConflictError:
+                self._check_cancellation(changes)
+                raise
+        except (OSError, ValueError, sqlite3.Error, TaskConflictError) as error:
+            raise TaskPersistenceError("任务保存结果待核实") from error
+
+    def _check_cancellation(self, changes: dict[str, object]) -> None:
+        """只有紧随当前步骤的取消可接收该步骤的有效回执，绝不重放角色。"""
+        current = get_development_task(self.request_id)
+        if current is None or current.revision != self.task.revision + 1:
+            return
+        if current.state.status == "cancel_requested" and self.state.status == "unconfirmed":
+            self.task = current
+            if changes.get("status") != "unconfirmed":
+                self._write(
+                    self.state.model_copy(
+                        update={**changes, "status": "cancelled", "question": None}
+                    ),
+                    current.clarifications,
+                )
+        elif current.state.status == "cancelled":
+            self.task = current
+        else:
+            return
+        raise TaskCancelledError("任务已取消，不再启动后续步骤")
+
+    def _write(
+        self,
+        state: TaskState,
+        messages: tuple[ChatMessage, ...],
+        record: DecisionRecord | None = None,
+        pending: str | None = None,
+    ) -> None:
+        revision = self.task.revision
+        updated = DevelopmentTask(
+            request_id=self.request_id,
+            revision=revision + 1,
+            request=self.task.request,
+            clarifications=messages,
+            pending_clarification=pending,
+            timeline=(*self.task.timeline, record) if record else self.task.timeline,
+            state=state,
+        )
+        snapshot = updated.model_dump_json(by_alias=True)
+        # model_copy 不校验更新字段。写入前使用与重启读取完全相同的契约。
+        checked = DevelopmentTask.model_validate_json(snapshot)
+        digest = hashlib.sha256(snapshot.encode()).digest()
+        with open_task_store() as db, _lock:
+            if revision == 0:
+                change = db.execute(
+                    "INSERT INTO tasks VALUES (?, ?, ?, ?) ON CONFLICT(request_id) DO NOTHING",
+                    (self.request_id, checked.revision, snapshot, digest),
+                )
+            else:
+                change = db.execute(
+                    "UPDATE tasks SET revision = ?, snapshot = ?, digest = ? WHERE request_id = ? "
+                    "AND revision = ?",
+                    (checked.revision, snapshot, digest, self.request_id, revision),
+                )
+            if change.rowcount != 1:
+                raise TaskConflictError("任务版本已变化")
+        self.task = checked

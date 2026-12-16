@@ -11,10 +11,11 @@ import {
 } from 'lucide-react'
 import { StatusIcon } from './FlowPanel'
 import { duration, entryName, matchesRequest, resultTitle, stateText, title } from './labels'
+import type { HistoryEntry } from './request-link'
 import type { Trace } from './trace'
 
 type Props = {
-  traces: Trace[]
+  traces: HistoryEntry[]
   count: number
   current?: string
   pinned: boolean
@@ -30,14 +31,16 @@ export function History({ traces, count, current, pinned, select, close }: Props
     selected.current?.scrollIntoView({ block: 'nearest' })
   }, [current, pinned])
   const search = query.trim().toLowerCase().replace(/^#/, '')
-  const matches = traces.filter(
-    (t) =>
+  const matches = traces.filter((t) => {
+    if (!('events' in t)) return !status && ('已保存任务 ' + t.id).includes(search)
+    return (
       matchesRequest(t, search) &&
       (!status ||
         (status === 'errors'
           ? t.events.some((e) => ['ERROR', 'CRITICAL'].includes(e.level))
-          : t.state === status)),
-  )
+          : t.state === status))
+    )
+  })
   function clear() {
     setStatus('')
     setQuery('')
@@ -98,12 +101,33 @@ export function History({ traces, count, current, pinned, select, close }: Props
       </div>
       <div className="history-list" key={query + status}>
         {matches.map((trace, i) => {
+          const previous = matches[i - 1]
+          if (!('events' in trace)) {
+            return (
+              <div key={trace.id}>
+                {(!previous || 'events' in previous) && <div className="day">日志窗口外</div>}
+                <button
+                  className="history-item"
+                  ref={trace.id === current ? selected : undefined}
+                  aria-current={trace.id === current}
+                  onClick={() => select(trace.id)}
+                  title={trace.id}
+                >
+                  <FileText size={16} />
+                  <strong>已保存任务</strong>
+                  <small>#{trace.id.slice(0, 8)}</small>
+                </button>
+              </div>
+            )
+          }
           const day = trace.startedAt.slice(0, 10)
           const EntryIcon =
             trace.entry === 'chat' ? MessageSquare : trace.entry === 'manual' ? Terminal : null
           return (
             <div key={trace.id}>
-              {matches[i - 1]?.startedAt.slice(0, 10) !== day && <div className="day">{day}</div>}
+              {(!previous || !('events' in previous) || previous.startedAt.slice(0, 10) !== day) && (
+                <div className="day">{day}</div>
+              )}
               <button
                 className="history-item"
                 ref={trace.id === current ? selected : undefined}
@@ -116,7 +140,10 @@ export function History({ traces, count, current, pinned, select, close }: Props
                 <time>{trace.startedAt.slice(11, 19)}</time>
                 <small>
                   {EntryIcon && <EntryIcon aria-label={entryName(trace.entry)} size={14} />}#
-                  {trace.id.slice(0, 8)} <span>·</span> {duration(trace.elapsedMs)}
+                  {trace.id.slice(0, 8)} <span>·</span>{' '}
+                  {trace.status === 'waiting_confirmation' || trace.status === 'cancel_requested'
+                    ? resultTitle(trace)
+                    : duration(trace.elapsedMs)}
                 </small>
               </button>
             </div>

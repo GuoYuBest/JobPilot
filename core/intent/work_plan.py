@@ -10,6 +10,11 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from core.logger.workflow_progress import MAX_TASKS
 from core.roles import Role
 
+from .execution_report import Evidence, ReuseReview
+
+DEVELOPERS = frozenset((Role.FRONTEND_DEVELOPER, Role.BACKEND_DEVELOPER))
+MAX_REPAIR_ROUNDS = 3
+
 _CONFIG = ConfigDict(
     frozen=True,
     extra="forbid",
@@ -66,6 +71,22 @@ class TaskBreakdown(BaseModel):
     model_config = _CONFIG
     tasks: tuple[WorkTask, ...] = Field(min_length=1, max_length=MAX_TASKS)
 
+    @property
+    def developer_ids(self) -> tuple[int, ...]:
+        return tuple(i for i in self.task_order if self.tasks[i - 1].role in DEVELOPERS)
+
+    @property
+    def test_ids(self) -> tuple[int, ...]:
+        return tuple(i for i in self.task_order if self.tasks[i - 1].role == Role.TEST_ENGINEER)
+
+    def matches_roles(self, roles: tuple[Role, ...]) -> bool:
+        """不能重排已保存的计划，否则旧回执可能对应到另一项任务。"""
+        return (
+            {task.role for task in self.tasks} == set(roles)
+            and bool(self.test_ids)
+            and self.task_order == self.developer_ids + self.test_ids
+        )
+
     @model_validator(mode="after")
     def validate_tasks(self) -> Self:
         if len({(task.role, task.title.casefold()) for task in self.tasks}) != len(self.tasks):
@@ -100,9 +121,53 @@ class TaskBreakdown(BaseModel):
         return tuple(order)
 
 
-class ReviewReport(BaseModel):
-    """只读审查的结论只能阻止交付，不能授权修复或替代入口验收。"""
+class CodeDefect(BaseModel):
+    """只能引用原开发项，不能指定角色、命令或权限。"""
 
-    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
-    status: Literal["completed", "blocked", "failed"]
-    message: str = Field(min_length=1)
+    model_config = ConfigDict(**_CONFIG, str_min_length=1)
+    task_id: int = Field(ge=1, le=MAX_TASKS)
+    problem: Evidence
+    evidence: Evidence
+
+
+class ReviewReport(BaseModel):
+    """只接受明确列出证据的缺陷。失败或受阻不能触发修复。"""
+
+    model_config = ConfigDict(
+        strict=True,
+        extra="forbid",
+        str_strip_whitespace=True,
+        frozen=True,
+        hide_input_in_errors=True,
+        json_schema_serialization_defaults_required=True,
+    )
+    status: Literal["completed", "blocked", "failed", "defects"]
+    message: Evidence = Field(min_length=1)
+    defects: tuple[CodeDefect, ...] = Field(default_factory=tuple, max_length=32)
+
+    @model_validator(mode="after")
+    def validate_defects(self) -> Self:
+        if (self.status == "defects") != bool(self.defects):
+            raise ValueError("缺陷结论须与缺陷清单一致")
+        return self
+
+    def repair_ids(self, plan: TaskBreakdown) -> tuple[int, ...]:
+        targets = {defect.task_id for defect in self.defects}
+        if not targets.issubset(plan.developer_ids):
+            raise ValueError("缺陷只能指向已授权的开发任务")
+        return tuple(number for number in plan.developer_ids if number in targets)
+
+
+class IndependentTestReport(ReviewReport):
+    """完成测试工作还需明确报告通过，未运行或结果未知不能放行。"""
+
+    passed: bool
+    reuse_review: ReuseReview | None
+
+    @model_validator(mode="after")
+    def validate_result(self) -> Self:
+        if self.passed != (self.status == "completed"):
+            raise ValueError("通过标志与独立测试结论不一致")
+        if self.status in ("completed", "defects") and self.reuse_review is None:
+            raise ValueError("缺少测试入口和验证证据")
+        return self

@@ -1,0 +1,270 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { developmentProgress } from './development-progress.ts'
+import { mergeHistory, readRequestPin, requestHash, selectTrace } from './request-link.ts'
+import {
+  clarificationLength,
+  makeDecision,
+  readTask,
+  readTaskIds,
+  sendDecision,
+  type TaskView,
+} from './task-api.ts'
+import { id, other, plan, timestamp, waiting } from './task-fixtures.ts'
+import { buildTraces, type LogEvent } from './trace.ts'
+
+const signal = new AbortController().signal
+
+function log(event: string, fields: Partial<LogEvent> = {}): LogEvent {
+  return { event, timestamp, message: event, level: 'INFO', request_id: id, ...fields }
+}
+
+test('任务编号与日志取并集，同一任务补充、确认、日志轮转后都能按原链接定位', async (t) => {
+  t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    assert.equal(path, '/api/tasks')
+    assert.equal(options.mode, 'same-origin')
+    assert.equal(options.cache, 'no-store')
+    return Response.json([id, other])
+  })
+  const ids = await readTaskIds(signal)
+  for (const events of [
+    [],
+    [log('request.paused')],
+    [log('request.supplemented'), log('request.confirmed')],
+  ]) {
+    const before = JSON.stringify(events)
+    const history = mergeHistory(buildTraces(events), ids)
+    assert.equal(history.length, 2)
+    assert.equal(selectTrace(history, readRequestPin(requestHash(id)))?.id, id)
+    assert.deepEqual(selectTrace(history, other), { id: other })
+    assert.equal(selectTrace(history, id.slice(0, 8)), undefined)
+    assert.equal(JSON.stringify(events), before)
+  }
+})
+
+test('暂停不会显示为运行，恢复后不沿用原待澄清结果，取消仅说明停止后续步骤', () => {
+  const events = [log('request.started'), log('intent.clarify'), log('request.paused', { intent: 'clarify' })]
+  const now = Date.parse(timestamp)
+  assert.equal(buildTraces(events, now)[0].status, 'waiting_confirmation')
+  events.push(log('request.supplemented'))
+  assert.equal(buildTraces(events, now)[0].state, 'blocked')
+  events.push(log('request.confirmed'))
+  assert.equal(buildTraces(events, now)[0].state, 'unknown')
+  events.push(log('request.resumed', { authorized: true }), log('intent.matched', { intent: 'execution' }))
+  const [active] = buildTraces(events, now)
+  assert.equal(active.state, 'running')
+  assert.equal(developmentProgress(active)[0].label, '执行')
+  events.push(log('request.cancelled'))
+  assert.equal(buildTraces(events, now)[0].status, 'cancel_requested')
+})
+
+test('恢复后的授权只能与本次调用及本次回执配对', () => {
+  const role = 'frontend_developer'
+  const start = log('agent.started', { role })
+  const receipt = log('execution.report', { role, status: 'completed' })
+  const events = [
+    log('request.started', { authorized: false }),
+    log('intent.matched', { intent: 'execution', role }),
+    start,
+    receipt,
+    log('request.paused'),
+    log('request.resumed', { authorized: true }),
+  ]
+  function label() {
+    const [trace] = buildTraces(events, Date.parse(timestamp))
+    return developmentProgress(trace).find((stage) => stage.key === 'development')?.label
+  }
+  assert.equal(label(), '未确认')
+  events.push(start, receipt)
+  assert.equal(label(), '已回执')
+  events.push(log('request.resumed', { authorized: false }), start, receipt)
+  assert.equal(label(), '未确认')
+})
+
+test('刷新读取当前文档、依赖、已完成回执编号、时间线和修复数，不触发写入', async (t) => {
+  const snapshot: TaskView = {
+    ...plan,
+    revision: 11,
+    question: null,
+    status: 'unconfirmed',
+    task_id: 1,
+    completed_ids: [2],
+    actions: ['cancel'],
+    requires_execution_authorization: false,
+  }
+  const get = t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    assert.equal(path, '/api/tasks/' + id)
+    assert.equal(options.method, undefined)
+    assert.equal(options.headers, undefined)
+    assert.equal(options.cache, 'no-store')
+    return Response.json(snapshot)
+  })
+  assert.deepEqual(await readTask(id, signal), snapshot)
+  snapshot.status = 'cancel_requested'
+  snapshot.revision++
+  snapshot.actions = []
+  snapshot.decision_token = null
+  assert.deepEqual(await readTask(id, signal), snapshot)
+  assert.equal(get.mock.callCount(), 2)
+  assert.equal(makeDecision(snapshot, 'confirm', '', true), undefined)
+})
+
+test('拒绝跨任务、版本、角色、进度、授权、空值与依赖不符的快照', async (t) => {
+  let payload: unknown = []
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(payload))
+  assert.equal((await readTaskIds(signal)).size, 0)
+  payload = ['../tasks']
+  await assert.rejects(readTaskIds(signal))
+  await assert.rejects(readTask('../tasks', signal))
+  assert.equal(fetch.mock.callCount(), 2)
+  for (const change of [
+    { request_id: other },
+    { revision: '7' },
+    { status: 'unknown' },
+    { pending_clarification: '旧答复' },
+    { decision_token: null },
+    { actions: ['other'] },
+    { question: null },
+    { scope: '' },
+    { requires_execution_authorization: false },
+    { completed_ids: [2] },
+    { task_id: 4 },
+    { repair_rounds: 4 },
+    { timeline: [{ ...plan.timeline[0], authorized: true }] },
+    { tasks: [{ ...plan.tasks[1], dependsOn: [1] }] },
+    { tasks: [{ ...plan.tasks[1], role: 'other' }] },
+  ]) {
+    payload = { ...plan, ...change }
+    await assert.rejects(readTask(id, signal))
+  }
+})
+
+test('答复与补充的权限隔离，含已有补充、换行及 Unicode 字符计数', () => {
+  assert.equal(makeDecision(waiting, 'confirm', '  ', false), undefined)
+  assert.equal(makeDecision(waiting, 'supplement', '  ', false), undefined)
+  assert.deepEqual(makeDecision(waiting, 'supplement', ' 日期 ', true), {
+    action: 'supplement',
+    expected_revision: 2,
+    clarification: '日期',
+  })
+  assert.deepEqual(makeDecision(waiting, 'confirm', '日期', true), {
+    action: 'confirm',
+    expected_revision: 2,
+    authorize_execution: false,
+    clarification: '日期',
+  })
+  const saved = { ...waiting, pending_clarification: '字'.repeat(4094) }
+  assert.equal(clarificationLength(saved, '📅'), 4096)
+  assert.ok(makeDecision(saved, 'supplement', '📅', false))
+  assert.equal(makeDecision(saved, 'supplement', '日期', false), undefined)
+  assert.equal(makeDecision(saved, 'confirm', '新', false), undefined)
+  assert.deepEqual(makeDecision(saved, 'confirm', '', false), {
+    action: 'confirm',
+    expected_revision: 2,
+    authorize_execution: false,
+  })
+})
+
+test('保存后重读原任务才显示新时间线和待确认答复，旧授权不复用', async (t) => {
+  const stored: TaskView = {
+    ...waiting,
+    revision: 3,
+    pending_clarification: '城市',
+    decision_token: 'new-fixture',
+    timeline: [{ action: 'supplement', expected_revision: 2, timestamp, authorized: false }],
+  }
+  const calls: string[] = []
+  t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    calls.push(path)
+    if (!options.method) return Response.json(stored)
+    assert.deepEqual(JSON.parse(String(options.body)), {
+      action: 'supplement',
+      expected_revision: 2,
+      clarification: '城市',
+    })
+    return Response.json({
+      request_id: id,
+      action: 'supplement',
+      revision: 3,
+      status: 'waiting_confirmation',
+    })
+  })
+  assert.equal((await sendDecision(waiting, 'supplement', '城市', false)).error, false)
+  assert.equal(waiting.timeline.length, 0)
+  const fresh = await readTask(id, signal)
+  assert.deepEqual(calls, ['/api/tasks/' + id + '/decisions', '/api/tasks/' + id])
+  assert.deepEqual(fresh, stored)
+  assert.deepEqual(makeDecision(fresh, 'confirm', '', true), {
+    action: 'confirm',
+    expected_revision: 3,
+    authorize_execution: false,
+  })
+})
+
+test('执行需本版明确勾选，只传授权布尔值与版本，202 仅表示受理', async (t) => {
+  const post = t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    assert.equal(path, '/api/tasks/' + id + '/decisions')
+    assert.equal(options.method, 'POST')
+    assert.equal(options.mode, 'same-origin')
+    assert.equal(options.redirect, 'error')
+    assert.deepEqual(options.headers, {
+      'Content-Type': 'application/json',
+      'X-JobPilot-Decision': 'fixture',
+    })
+    assert.deepEqual(JSON.parse(String(options.body)), {
+      action: 'confirm',
+      expected_revision: 7,
+      authorize_execution: true,
+    })
+    return Response.json({ action: 'confirm', request_id: id, revision: 8, status: 'ready' }, { status: 202 })
+  })
+  await assert.rejects(sendDecision(plan, 'confirm', '', false))
+  await assert.rejects(sendDecision(plan, 'confirm', '不允许附带内容', true))
+  await assert.rejects(sendDecision(plan, 'supplement', '额外文字', true))
+  assert.equal(post.mock.callCount(), 0)
+  const result = await sendDecision(plan, 'confirm', '', true)
+  assert.match(result.text, /已受理/)
+  assert.doesNotMatch(result.text, /已完成/)
+  assert.equal(post.mock.callCount(), 1)
+})
+
+test('计划执行前取消不会夹带文字和权限，按已取消回执提示不回滚', async (t) => {
+  t.mock.method(globalThis, 'fetch', async (_: string, options: RequestInit) => {
+    assert.deepEqual(JSON.parse(String(options.body)), { action: 'cancel', expected_revision: 7 })
+    return Response.json({ action: 'cancel', request_id: id, revision: 8, status: 'cancelled' })
+  })
+  const result = await sendDecision(plan, 'cancel', '草稿', true)
+  assert.match(result.text, /不会回滚/)
+})
+
+test('状态冲突、令牌失效、无效回执和连接中断均不自动重发，不回显错误正文', async (t) => {
+  let code = 409
+  const post = t.mock.method(globalThis, 'fetch', async () => {
+    if (!code) throw Error('中断')
+    return Response.json(
+      { request_id: other, action: 'confirm', revision: 8, status: 'ready', detail: '私密' },
+      { status: code },
+    )
+  })
+  const errors = new Map([
+    [400, '请求格式错误'],
+    [403, '来源、版本令牌或权限不允许此次操作'],
+    [404, '未找到原任务'],
+    [409, '版本、答复或任务状态已冲突'],
+    [415, '请求格式不支持'],
+    [422, '请核对操作与必填内容'],
+  ])
+  for (code of [...errors.keys(), 503, 202, 0]) {
+    const previous = post.mock.callCount()
+    const submission = sendDecision(plan, 'confirm', '', true)
+    const reason = errors.get(code)
+    if (!reason) await assert.rejects(submission)
+    else {
+      const result = await submission
+      assert.ok(result.error)
+      assert.ok(result.text.includes(reason))
+      assert.doesNotMatch(result.text, /私密/)
+    }
+    assert.equal(post.mock.callCount(), previous + 1)
+  }
+})

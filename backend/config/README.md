@@ -8,6 +8,7 @@
 | `logging.level` | 最低日志等级 | 留空跟随环境，也可填 DEBUG、INFO、WARNING、ERROR 或 CRITICAL |
 | `logging.directory` | 日志目录 | 留空使用 `~/.jobpilot/logs` |
 | `logging.retention_days` | 日志保留天数 | 正整数，默认 30，含当天 |
+| `jobs.path` | [岗位管理](../jobs/README.md)的本地 SQLite 文件路径 | 旧配置缺省或留空时使用 `~/.jobpilot/jobs.sqlite3`。打开岗位库时才创建文件，与向量库分开 |
 | `qdrant.path` | 本地 Qdrant 数据目录 | 与 `qdrant.url` 二选一，建议放在源码目录外 |
 | `qdrant.url` | 独立 Qdrant 服务地址 | HTTP 或 HTTPS 地址，包含实际端口 |
 | `qdrant.collection` | 向量集合名称 | 英文字母、数字、下划线或连字符 |

@@ -35,6 +35,8 @@ const statuses: Record<string, string> = {
   unavailable: '不可用',
   error: stateText.failed,
   clarify: intents.clarify,
+  waiting_confirmation: '等待用户确认',
+  cancel_requested: '已取消后续步骤',
   unsupported: intents.unsupported,
   blocked: stateText.blocked,
   failed: stateText.failed,

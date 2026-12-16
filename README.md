@@ -2,7 +2,7 @@
 
 JobPilot 是面向个人求职者的 Web 项目。前端使用 TypeScript，后端使用 Python，AI 功能基于 LangChain 开发。目标是把分散在各个平台的职位汇成一个岗位库，让用户选定岗位和简历后，生成有项目依据的问候词，并通过支持的渠道一键投递。
 
-**当前阶段为后端开发。** [配置](backend/config/README.md)、[日志](backend/logger/README.md)、[通用 HTML 解析](backend/parser/README.md)、[招聘岗位解析](backend/job_parser/README.md)、[Qdrant 向量数据库](backend/database/README.md)、[本机嵌入](backend/embedding/README.md)和[岗位语义检索](backend/retrieval/README.md)已支持 Python 调用。[本机大语言模型](backend/llm/README.md)提供 Ollama 的 Python 调用接口。求职业务的 Web 页面和 HTTP API 尚未实现，未接入真实求职账号或招聘平台。
+**当前阶段为后端开发。** [配置](backend/config/README.md)、[日志](backend/logger/README.md)、[通用 HTML 解析](backend/parser/README.md)、[招聘岗位解析](backend/job_parser/README.md)、[岗位管理存储](backend/jobs/README.md)、[Qdrant 向量数据库](backend/database/README.md)、[本机嵌入](backend/embedding/README.md)和[岗位语义检索](backend/retrieval/README.md)已支持 Python 调用。[本机大语言模型](backend/llm/README.md)提供 Ollama 的 Python 调用接口。求职业务的 Web 页面和 HTTP API 尚未实现，未接入真实求职账号或招聘平台。
 
 ## 开发入口
 
@@ -12,7 +12,7 @@ JobPilot 是面向个人求职者的 Web 项目。前端使用 TypeScript，后�
 
 在本仓库的 Codex 对话中直接说“后端岗位查询接口如何分页？”或“请给配置模块补一条空值校验测试”。入口主 Codex 按[项目规则](AGENTS.md#开发-agent-入口)将开发请求转交一次。默认只读，明确要求本次实际改动或运行测试时才申请相应权限。仍可用“JobPilot 讨论”和“JobPilot 执行”显式调用。可在[开发配置](backend/config/README.md#开发专用-codex)中关闭自动分派。
 
-[Agent 监测台](core/monitor/README.md)提供独立的本地只读 Web 页面，能查看意图识别、角色创建与复用、Codex 工具调用及最终结果。按说明首次构建后，运行 `uv run --locked python -m core.monitor`，访问 [127.0.0.1:8765](http://127.0.0.1:8765/)。
+[Agent 监测台](core/monitor/README.md)提供本地 Web 页面，能查看意图识别、角色创建与复用、Codex 工具调用及最终结果。服务支持在[原任务下补充、确认及取消](core/monitor/backend/README.md#原任务人工决策)。按说明首次构建后，运行 `uv run --locked python -m core.monitor`，访问 [127.0.0.1:8765](http://127.0.0.1:8765/)。
 
 ## 从岗位到投递
 
