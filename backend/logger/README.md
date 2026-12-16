@@ -45,6 +45,8 @@ with request_context():
 
 [LangChain 运行监听器](langchain_listener.py)通过 [Runnable.with_listeners](https://reference.langchain.com/python/langchain-core/runnables/base/Runnable/with_listeners) 接收运行记录，直接将 `run.latency` 从秒换算为毫秒。将 `on_end`、`on_error` 绑定到 `log_run` 即可。数据库的 `store.as_retriever(embeddings)` 已绑定回调，同一次检索禁止再套用 `log_operation` 计时。
 
+[岗位检索](../retrieval/README.md)仅在已绑定该回调的同步 `invoke` 内使用 `use_error_listener()`。这段调用内嵌入成功仍记录推理耗时，异常交由检索监听器统一记录，避免输出两份调用栈。作用域通过 `ContextVar` 隔离。直接调用[本机嵌入](../embedding/README.md)仍由 `log_operation` 记录加载、推理及异常。
+
 只记录操作类型、结果、计数与耗时。异常栈保留文件名、行号、函数名和异常类型，省略异常原文、源码与局部变量。禁止传入用户正文、模型输入输出、原始请求、凭据和数据库载荷。
 
 控制台和文件先遮盖完整网址、手机号、邮箱、验证码、Cookie 及含短凭据的字段，再用 LangSmith 的 `create_secret_anonymizer()` 识别独立出现的密钥和令牌。先处理完整字段可以避免仅遮盖其中的密钥而留下查询参数。脱敏器在进程内创建一次，本地处理，不会启用远程追踪。脱敏无法识别任意业务正文，调用方仍须限制传入内容。

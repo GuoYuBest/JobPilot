@@ -28,6 +28,7 @@ _app = logging.getLogger("jobpilot")
 _app.propagate = False
 _lock = RLock()
 _request_id = ContextVar("jobpilot_request_id", default="-")
+_has_error_listener = ContextVar("jobpilot_error_listener", default=False)
 _redact_secrets = create_secret_anonymizer()
 # 先遮盖完整网址和敏感字段，避免通用规则只替换其中一段，留下查询参数或短凭据。
 _PRIVATE_LOG_DATA = re.compile(
@@ -174,6 +175,16 @@ def shutdown_logging() -> None:
 
 
 @contextmanager
+def use_error_listener() -> Iterator[None]:
+    """仅在绑定了 log_run 的调用内，交由外层监听器记录冒泡的异常。"""
+    token = _has_error_listener.set(True)
+    try:
+        yield
+    finally:
+        _has_error_listener.reset(token)
+
+
+@contextmanager
 def log_operation(
     logger: logging.Logger,
     action: str,
@@ -188,6 +199,8 @@ def log_operation(
     try:
         yield stats
     except Exception as exc:
+        if _has_error_listener.get():
+            raise
         is_expected = isinstance(exc, expected)
         logger.log(
             logging.WARNING if is_expected else error_level,

@@ -60,11 +60,11 @@ with open_store(settings, api_key=os.getenv("QDRANT_API_KEY")) as jobs:
 | `scroll(limit=20, offset=None, query_filter=None)` | 返回记录列表与下一页游标，游标为 `None` 表示结束 |
 | `search(vector, limit=None, query_filter=None, score_threshold=None)` | 以相似度降序返回带分数的记录，支持 Qdrant 的 `models.Filter` |
 
-新增与修改会回读核对。超时或核对不一致时，先按 ID 查询再决定如何处理。回读只能确认读取时的状态，无法保证跨请求事务。同一记录的并发修改由业务层协调。投递防重及回执事务另行设计。
+新增与修改会回读核对。同一实例的新增操作在进程内串行执行，避免同时写入同 ID 同内容时都报告新增成功。超时或核对不一致时，先按 ID 查询再决定如何处理。回读只能确认读取时的状态，无法保证跨进程事务。同一记录的并发修改由业务层协调。投递防重及回执事务另行设计。
 
 ## LangChain 文档
 
-业务文档检索优先使用 `store.as_retriever(embeddings).invoke(query)`。它复用 LangChain 原生检索器并绑定召回数量和[日志监听器](../logger/README.md)。检索正文、向量、元数据和过滤条件不进入日志。
+业务文档检索优先使用 `store.as_retriever(embeddings).invoke(query)`。它复用 LangChain 原生检索器并绑定召回数量和[日志监听器](../logger/README.md)。可选参数 `query_filter`、`score_threshold`、`limit` 与 `search` 共用过滤、余弦阈值和数量语义。检索正文、向量、元数据和过滤条件不进入日志。按岗位类型和城市检索见[岗位检索器](../retrieval/README.md)。
 
 调用 `store.as_langchain(embeddings)` 获得原生 [QdrantVectorStore](https://docs.langchain.com/oss/python/integrations/vectorstores/qdrant)。由调用方提供已配置的 LangChain `Embeddings`。文档集合使用 `page_content` 和 `metadata` 字段，避免与任意格式的向量记录混存。
 

@@ -7,6 +7,7 @@ from .log_manager import (
     log_operation,
     request_context,
     shutdown_logging,
+    use_error_listener,
 )
 
 __all__ = [
@@ -16,4 +17,5 @@ __all__ = [
     "log_run",
     "request_context",
     "shutdown_logging",
+    "use_error_listener",
 ]

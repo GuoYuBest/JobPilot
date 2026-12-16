@@ -12,10 +12,12 @@
 | `qdrant.url` | 独立 Qdrant 服务地址 | HTTP 或 HTTPS 地址，包含实际端口 |
 | `qdrant.collection` | 向量集合名称 | 英文字母、数字、下划线或连字符 |
 | `crawler.sites` | 计划采集的招聘网站 | HTTP 或 HTTPS 网址组成的数组 |
-| `retrieval.top_k` | 一次向量检索最多召回的记录数 | 正整数。留空时需在检索时传入 `limit` |
-| `embedding.model` | 文本向量模型名称 | 使用实际模型标识 |
-| `embedding.path`、`embedding.base_url` | 向量模型本地路径、推理服务地址 | 按实际部署方式填写 |
-| `embedding.dimension` | 向量维度 | 正整数，需与模型实际输出一致，Qdrant 使用同一值 |
+| `retrieval.top_k` | 未指定 `limit` 时的召回数量 | 仓库配置为 10。正整数，留空时需在检索时传入 `limit` |
+| `embedding.model` | 文本向量模型名称 | 本机模块使用 `BAAI/bge-small-zh-v1.5` |
+| `embedding.device` | 岗位与查询的向量推理设备 | 默认 `"cuda"`，需要可用的 NVIDIA 显卡和 CUDA 版 PyTorch。仅在明确设置 `"cpu"` 时使用 CPU |
+| `embedding.path` | Hugging Face Hub 缓存根目录 | 留空使用本机默认缓存，详见[离线准备](../embedding/README.md) |
+| `embedding.base_url` | 预留推理服务地址 | 本机嵌入要求留空，填写后拒绝加载 |
+| `embedding.dimension` | 向量维度 | 本机模型为 512。Qdrant 使用同一值，单独使用数据库时可填其他正整数 |
 | `llm.model` | 本地大语言模型名称 | 使用实际模型标识 |
 | `llm.path`、`llm.base_url` | 本地模型路径、推理服务地址 | 按实际部署方式填写 |
 
@@ -61,4 +63,4 @@ print(settings.crawler.sites)
 
 配置通过 Pydantic 的 `model_validate_json`、`HttpUrl` 和严格正整数约束校验，拒绝用布尔值或小数充当召回数量。读取时使用 `utf-8-sig` 兼容 Windows 写入的 BOM，并传入配置文件所在目录解析相对路径。首次加载由进程内的锁保护，避免并发请求重复初始化日志。
 
-读取配置不会连接数据库、创建数据目录、发起采集或加载模型。[数据库模块](../database/README.md)在调用 `open_store` 时检查所需配置。网站和模型配置预留给后续模块。
+读取配置不会连接数据库、创建数据目录、发起采集或加载模型。[数据库模块](../database/README.md)在调用 `open_store` 时检查所需配置。[本机嵌入](../embedding/README.md)在调用 `open_embeddings` 时检查所选模型、设备、维度与缓存。旧配置缺少 `embedding.device` 时使用 `"cuda"`，显式填写 `null` 或 `"auto"` 会在读取配置时被拒绝。

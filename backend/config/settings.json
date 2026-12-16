@@ -14,13 +14,14 @@
     "sites": []
   },
   "retrieval": {
-    "top_k": null
+    "top_k": 10
   },
   "embedding": {
-    "model": null,
+    "model": "BAAI/bge-small-zh-v1.5",
+    "device": "cuda",
     "path": null,
     "base_url": null,
-    "dimension": null
+    "dimension": 512
   },
   "llm": {
     "model": null,

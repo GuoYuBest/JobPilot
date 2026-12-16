@@ -36,6 +36,7 @@ def test_unset_settings_stay_empty(tmp_path: Path) -> None:
     assert settings.qdrant.collection is None
     assert settings.crawler.sites == ()
     assert settings.retrieval.top_k is None
+    assert settings.embedding.device == "cuda"
     assert settings.embedding.dimension is None
     for model in (settings.embedding, settings.llm):
         assert model.model is None
@@ -215,6 +216,9 @@ def test_read_service_urls(tmp_path: Path) -> None:
         {"embedding": {"dimension": -1}},
         {"embedding": {"dimension": True}},
         {"embedding": {"dimension": 2.5}},
+        {"embedding": {"device": "auto"}},
+        {"embedding": {"device": None}},
+        {"embedding": {"device": True}},
         {"development": {"enabled": 1}},
         {"development": {"allow_writes": "false"}},
         {"development": {"auto_route": "true"}},

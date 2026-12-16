@@ -4,6 +4,7 @@ import logging
 import math
 from collections.abc import Sequence
 from numbers import Real
+from threading import Lock
 from typing import cast
 from uuid import UUID
 
@@ -17,6 +18,7 @@ from qdrant_client.common.version_check import parse_version
 
 from backend.config.settings import Count, validate_collection_name
 from backend.logger import get_logger, log_operation, log_run
+from backend.vector_validation import measure_vector_norm
 
 _logger = get_logger("database")
 
@@ -34,7 +36,8 @@ class PointAlreadyExistsError(ValueError):
     """新增时发现点 ID 已存在。"""
 
 
-def _normalize_point_id(point_id: PointId) -> PointId:
+def normalize_point_id(point_id: PointId) -> PointId:
+    """业务文档与原始向量接口共用相同的点 ID 校验和 UUID 规范化规则。"""
     if isinstance(point_id, str):
         parsed = UUID(point_id)
         # UUID() 本身会忽略任意位置的连字符，删除时必须拒绝拼写错误的 ID。
@@ -50,6 +53,13 @@ def _validate_positive_int(value: int, name: str) -> int:
         return _COUNT.validate_python(value)
     except ValidationError:
         raise ValueError(f"{name} 必须是正整数") from None
+
+
+def _validate_score_threshold(value: float | None) -> None:
+    if value is not None and (
+        isinstance(value, bool) or not isinstance(value, Real) or not -1 <= value <= 1
+    ):
+        raise ValueError("余弦相似度阈值必须在 [-1, 1] 范围内")
 
 
 def _check_write(result: models.UpdateResult) -> None:
@@ -79,6 +89,7 @@ class QdrantStore:
     ) -> None:
         with log_operation(_logger, "Qdrant 连接检查", expected=(ValueError,)):
             self._client = client
+            self._add_lock = Lock()
             self._collection = validate_collection_name(collection)
             self._vector_size = _validate_positive_int(vector_size, "vector_size")
             self._default_limit = (
@@ -117,14 +128,8 @@ class QdrantStore:
             stats["新建集合"] = is_created
 
     def _normalize_vector(self, vector: Sequence[float]) -> list[float]:
-        if len(vector) != self._vector_size:
-            raise ValueError(f"向量维度应为 {self._vector_size}，实际为 {len(vector)}")
-        if any(isinstance(v, bool) or not isinstance(v, Real) for v in vector):
-            raise ValueError("向量元素必须是实数")
         # 在转换为 Qdrant 的 float32 前归一化，避免极端值溢出或被舍入为全零。
-        norm = math.hypot(*vector)
-        if not math.isfinite(norm) or norm == 0:
-            raise ValueError("余弦向量的范数必须是有限正数")
+        norm = measure_vector_norm(vector, self._vector_size)
         return [float(v) / norm for v in vector]
 
     def _write(
@@ -134,7 +139,7 @@ class QdrantStore:
         payload: Payload,
         mode: models.UpdateMode,
     ) -> None:
-        key = _normalize_point_id(point_id)
+        key = normalize_point_id(point_id)
         _validate_payload(payload)
         values = self._normalize_vector(vector)
         point = models.PointStruct(id=key, vector=values, payload=payload)
@@ -158,7 +163,8 @@ class QdrantStore:
         self, point_id: PointId, vector: Sequence[float], payload: Payload | None = None
     ) -> None:
         """只新增，不覆盖已有点。"""
-        with log_operation(_logger, "新增向量", expected=(ValueError,)):
+        # 同一进程并发新增完全相同的载荷时，仅靠回读无法判断由谁插入。
+        with self._add_lock, log_operation(_logger, "新增向量", expected=(ValueError,)):
             self._write(
                 point_id, vector, {} if payload is None else payload, models.UpdateMode.INSERT_ONLY
             )
@@ -174,7 +180,7 @@ class QdrantStore:
         with log_operation(
             _logger, "查询向量", level=logging.DEBUG, expected=(ValueError,)
         ) as stats:
-            point = self._retrieve(_normalize_point_id(point_id))
+            point = self._retrieve(normalize_point_id(point_id))
             stats["是否命中"] = point is not None
             return point
 
@@ -186,7 +192,7 @@ class QdrantStore:
     def delete(self, point_id: PointId) -> None:
         """按 ID 删除，重复删除不报错。"""
         with log_operation(_logger, "删除向量", expected=(ValueError,)):
-            key = _normalize_point_id(point_id)
+            key = normalize_point_id(point_id)
             _check_write(self._client.delete(self._collection, points_selector=[key], wait=True))
 
     def scroll(
@@ -204,7 +210,7 @@ class QdrantStore:
                 self._collection,
                 scroll_filter=query_filter,
                 limit=_validate_positive_int(limit, "limit"),
-                offset=None if offset is None else _normalize_point_id(offset),
+                offset=None if offset is None else normalize_point_id(offset),
                 with_payload=True,
                 with_vectors=False,
             )
@@ -231,8 +237,7 @@ class QdrantStore:
         """按余弦相似度从高到低返回命中记录，不传输原始向量。"""
         with log_operation(_logger, "向量检索", expected=(ValueError,)) as stats:
             limit = self._resolve_search_limit(limit)
-            if score_threshold is not None and not -1 <= score_threshold <= 1:
-                raise ValueError("余弦相似度阈值必须在 [-1, 1] 范围内")
+            _validate_score_threshold(score_threshold)
             points = self._client.query_points(
                 self._collection,
                 query=self._normalize_vector(vector),
@@ -257,9 +262,19 @@ class QdrantStore:
             )
 
     def as_retriever(
-        self, embeddings: Embeddings, *, limit: int | None = None
+        self,
+        embeddings: Embeddings,
+        *,
+        limit: int | None = None,
+        query_filter: models.Filter | None = None,
+        score_threshold: float | None = None,
     ) -> Runnable[str, list[Document]]:
-        """为 LangChain 原生检索器绑定项目召回数量和安全日志。"""
-        top_k = self._resolve_search_limit(limit)
-        retriever = self.as_langchain(embeddings).as_retriever(search_kwargs={"k": top_k})
+        """为原生检索器绑定召回数量、Qdrant 过滤条件、余弦阈值和安全日志。"""
+        options: dict[str, object] = {"k": self._resolve_search_limit(limit)}
+        _validate_score_threshold(score_threshold)
+        if score_threshold is not None:
+            options["score_threshold"] = score_threshold
+        if query_filter is not None:
+            options["filter"] = query_filter
+        retriever = self.as_langchain(embeddings).as_retriever(search_kwargs=options)
         return retriever.with_listeners(on_end=log_run, on_error=log_run)

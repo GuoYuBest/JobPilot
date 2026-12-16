@@ -99,6 +99,7 @@ class ModelSettings(_Section):
 
 
 class EmbeddingSettings(ModelSettings):
+    device: Literal["cuda", "cpu"] = "cuda"
     dimension: Count | None = None
 
 
