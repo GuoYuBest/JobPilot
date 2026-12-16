@@ -34,6 +34,7 @@
     "intent_model": null,
     "role_model": null,
     "timeout_seconds": 300,
+    "execution_timeout_seconds": 1800,
     "allow_writes": true,
     "logging": {
       "directory": null,

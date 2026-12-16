@@ -61,6 +61,7 @@ print(result.status, result.roles, result.message)
 - [命令行](__main__.py)只接受完整的 `--execute` 开关。Python 宿主对应 `execute=True`，不得从模型输出推断授权。还须满足 `development.enabled`、`allow_writes`、`execution` 意图，以及所有目标均为可执行角色。项目经理和审查员始终只读。
 - [调用适配](codex_model.py)复用 LangChain 的 `BaseChatModel`、`get_buffer_string` 和请求级配置。锁定依赖中的通用聊天接口不能直接使用本机 Codex 登录和 CLI 沙箱，因此只用标准库 `subprocess.run` 衔接 [codex exec](https://learn.chatgpt.com/docs/non-interactive-mode)。不额外实现 Agent 循环或工作流。
 - 本次角色标识只随 LangChain 调用传递。CLI 子进程同时指定沙箱模式和匹配的权限配置。分类、讨论和草案使用 `read-only` 和 `:read-only`，已授权的执行请求使用 `workspace-write` 和 `:workspace`。启用[受管权限配置](https://learn.chatgpt.com/docs/permissions)时，单独传入 `--sandbox` 可能仍沿用本机默认权限。程序不会修改系统策略或切换到完全访问模式。
+- 每次 `subprocess.run` 独立计时。分类和只读角色使用 `development.timeout_seconds`（默认 300 秒）。仅通过本次写入授权校验的角色使用 `development.execution_timeout_seconds`（默认 1800 秒）。工具事件不会重置时限。执行超时后停止后续角色，返回结果未确认，禁止自动重试。
 - 工作区沙箱不能替代外部工具自身的权限控制，只在可信的本机 Codex 配置下使用。子进程设置递归标记，关闭应用连接和多 Agent 功能，无权自行扩大授权。
 - 请求经标准输入传递，使用 `--ephemeral` 和临时结果文件。`--json` 事件流只提取状态和统计值。入口关闭 LangSmith 外发追踪及模型缓存，不记录原文、CLI 原始输出或凭据。模型仍会接收必要的角色指令和项目资料，禁止传入密钥或真实简历。
 

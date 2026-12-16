@@ -32,7 +32,8 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | `development.codex_executable` | `"codex"` | PATH 中的可执行文件名或绝对路径，如 `C:/Program Files/Codex/codex.exe`。Windows 使用原生程序，禁止命令脚本、额外引号或参数 |
 | `development.intent_model` | `null` | 意图识别模型，留空跟随 Codex 默认模型 |
 | `development.role_model` | `null` | 角色调用模型，留空跟随 Codex 默认模型 |
-| `development.timeout_seconds` | `300` | 单次调用超时秒数，取 1 至 86400 的整数 |
+| `development.timeout_seconds` | `300` | 单次分类或只读角色调用的总时限，取 1 至 86400 的整数秒 |
+| `development.execution_timeout_seconds` | `1800` | 每个获授权执行的角色单次调用的总时限，取 1 至 86400 的整数秒。旧配置省略此项时默认 1800 秒 |
 | `development.allow_writes` | `true` | 允许授权角色写入，仍需本次显式授权、执行意图和角色权限同时满足 |
 | `development.logging.directory` | `null` | 开发日志目录，留空时写入 `~/.jobpilot/development/llm.jsonl` |
 | `development.logging.level` | `"INFO"` | 开发日志最低等级，可选 DEBUG、INFO、WARNING、ERROR 或 CRITICAL |

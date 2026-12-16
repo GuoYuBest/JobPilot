@@ -46,6 +46,7 @@ def validate_collection_name(name: str) -> str:
 type LocalPath = Annotated[Path, BeforeValidator(_resolve_local_path)]
 type WebUrl = Annotated[HttpUrl, AfterValidator(_validate_url_without_credentials)]
 type Count = Annotated[int, Field(strict=True, gt=0)]
+type TimeoutSeconds = Annotated[Count, Field(le=86_400)]
 type CodexModel = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")]
 type LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
@@ -117,7 +118,8 @@ class DevelopmentSettings(_Section):
     codex_executable: str = "codex"
     intent_model: CodexModel | None = None
     role_model: CodexModel | None = None
-    timeout_seconds: Count = Field(default=300, le=86_400)
+    timeout_seconds: TimeoutSeconds = 300
+    execution_timeout_seconds: TimeoutSeconds = 1_800
     allow_writes: StrictBool = False
     logging: DevelopmentLogSettings = Field(default_factory=DevelopmentLogSettings)
 

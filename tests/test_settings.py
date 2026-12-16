@@ -75,6 +75,7 @@ def test_development_uses_local_codex_defaults(tmp_path: Path) -> None:
     assert development.intent_model is None
     assert development.role_model is None
     assert development.timeout_seconds == 300
+    assert development.execution_timeout_seconds == 1_800
 
 
 def test_development_startup_does_not_import_business_logging() -> None:
@@ -142,6 +143,7 @@ def test_development_models_are_independent(tmp_path: Path, executable: str) -> 
             "intent_model": "intent-1.0",
             "role_model": "role-2",
             "timeout_seconds": 45,
+            "execution_timeout_seconds": 86_400,
         },
     }
     settings = load_settings(_write_settings(tmp_path, data))
@@ -150,6 +152,7 @@ def test_development_models_are_independent(tmp_path: Path, executable: str) -> 
     assert settings.development.intent_model == "intent-1.0"
     assert settings.development.role_model == "role-2"
     assert settings.development.timeout_seconds == 45
+    assert settings.development.execution_timeout_seconds == 86_400
     assert not settings.development.allow_writes
 
 
@@ -220,6 +223,10 @@ def test_read_service_urls(tmp_path: Path) -> None:
         {"development": {"timeout_seconds": 86_401}},
         {"development": {"timeout_seconds": True}},
         {"development": {"timeout_seconds": 1.5}},
+        {"development": {"execution_timeout_seconds": 0}},
+        {"development": {"execution_timeout_seconds": 86_401}},
+        {"development": {"execution_timeout_seconds": True}},
+        {"development": {"execution_timeout_seconds": 1.5}},
         {"development": {"logging": {"directory": "  "}}},
         {"development": {"logging": {"level": "TRACE"}}},
         {"development": {"logging": {"level": None}}},

@@ -156,7 +156,11 @@ class CodexChatModel(BaseChatModel):
                         env=_build_child_environment(),
                         stdout=stream,
                         stderr=subprocess.DEVNULL,
-                        timeout=self.settings.timeout_seconds,
+                        timeout=(
+                            self.settings.execution_timeout_seconds
+                            if can_write
+                            else self.settings.timeout_seconds
+                        ),
                         check=True,
                         shell=False,
                     )
