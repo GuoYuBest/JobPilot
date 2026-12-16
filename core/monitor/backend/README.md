@@ -22,13 +22,15 @@
 | `truncated` | 已达到行数或读取字节上限，可能缺少较早事件 |
 | `source` | `ready` 有可用事件，`empty` 没有可用事件，`unavailable` 读取失败或遇到链接 |
 
-快照和增量共用同一份可选字段契约。缺少摘要或工具名的旧事件照常返回，不从旧文案推断。摘要或工具名含自由文本、放错事件或工具名与类型不匹配时，整行丢弃并计入 `skipped`。
+快照和增量共用同一份可选字段契约。缺少摘要或工具名的旧事件照常返回，不从旧文案推断。仅在读取 `request.started` 时额外兼容过渡版摘要，接受原固定词表中的 1 至 3 个不重复主题，多项用 ` · ` 分隔，例如「角色管理 · 工具调用」。摘要或工具名含自由文本、放错事件或工具名与类型不匹配时，整行丢弃并计入 `skipped`。
 
 | 事件 | 字段与含义 |
 | --- | --- |
 | `request.started` | `entry` 仅接受 `chat` 和 `manual`，与文件读取状态 `source` 分开。`request_summary` 是固定词表生成的脱敏摘要。原话、历史消息及分类模型的 `summary` 不进入接口 |
 | `intent.matched` | `intent` 给出识别结果，每个 `role` 代表一个候选角色 |
 | `agent.started` | `role` 代表实际开始处理的角色。仅出现创建或复用事件的角色不计入调用 |
+| `execution.silent` | 授权执行仍在观察，`role` 标识角色，`elapsed_ms` 为本段静默时长。可在事件日志筛选 WARNING |
+| `stream.failed` | 授权执行的输入或事件通道中断。与跳过单条坏事件的 `stream.warning` 分开显示 |
 | `tool.started`、`tool.completed`、`tool.failed`、`tool.unconfirmed` | `tool` 是工具类型，`tool_name` 是可核实的程序名或工具名，例如 `git`、`read_file`。按事件区分开始、完成、失败、结果未确认，保留可用的 `item_id`、`exit_code` 和 `file_count` |
 
 ## 文件读取

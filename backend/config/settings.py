@@ -119,7 +119,9 @@ class DevelopmentSettings(_Section):
     intent_model: CodexModel | None = None
     role_model: CodexModel | None = None
     timeout_seconds: TimeoutSeconds = 300
-    execution_timeout_seconds: TimeoutSeconds = 1_800
+    execution_silence_warning_seconds: TimeoutSeconds = 300
+    # 仅兼容旧配置，仍严格校验，运行时不使用，也不写入新配置快照。
+    execution_timeout_seconds: TimeoutSeconds = Field(default=1_800, exclude=True, repr=False)
     allow_writes: StrictBool = False
     logging: DevelopmentLogSettings = Field(default_factory=DevelopmentLogSettings)
 

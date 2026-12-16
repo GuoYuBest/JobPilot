@@ -33,11 +33,13 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | `development.intent_model` | `null` | 意图识别模型，留空跟随 Codex 默认模型 |
 | `development.role_model` | `null` | 角色调用模型，留空跟随 Codex 默认模型 |
 | `development.timeout_seconds` | `300` | 单次分类或只读角色调用的总时限，取 1 至 86400 的整数秒 |
-| `development.execution_timeout_seconds` | `1800` | 每个获授权执行的角色单次调用的总时限，取 1 至 86400 的整数秒。旧配置省略此项时默认 1800 秒 |
+| `development.execution_silence_warning_seconds` | `300` | 已授权执行连续多久未收到有效 CLI 事件时发出一次告警，取 1 至 86400 的整数秒。恢复活动后重新计时，静默不会中止执行 |
 | `development.allow_writes` | `true` | 允许授权角色写入，仍需本次显式授权、执行意图和角色权限同时满足 |
 | `development.logging.directory` | `null` | 开发日志目录，留空时写入 `~/.jobpilot/development/llm.jsonl` |
 | `development.logging.level` | `"INFO"` | 开发日志最低等级，可选 DEBUG、INFO、WARNING、ERROR 或 CRITICAL |
 | `development.logging.backup_count` | `14` | 每日轮转，最多保留的归档文件份数，须为正整数 |
+
+已授权执行没有总时限。旧配置中的 `development.execution_timeout_seconds` 仍按原范围校验，运行时忽略，导出配置时省略。可删除该项。未设置新告警阈值时使用 300 秒。即使两个字段同时存在，只有新字段决定何时告警。
 
 手动构造 `Settings()` 或加载缺少对应开关的旧配置时，三个开关分别默认关闭。开关使用 Pydantic 的 `StrictBool`，只接受 JSON 布尔值。模型标识需以英文字母或数字开头，不能夹带命令行参数。可执行文件通过标准库 `pathlib` 和格式校验区分单个路径与命令字符串，加载时不检查程序是否已安装。
 

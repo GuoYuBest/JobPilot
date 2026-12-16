@@ -20,7 +20,7 @@ _ACTIONS = {
     "调整": ("改", "调整", "更新", "重构"),
     "验证": ("验证", "核验", "测试", "pytest"),
 }
-_TOPICS = {
+_LEGACY_TOPICS = {
     "日志监测": ("日志", "监测", "监控", "monitor", "logger"),
     "需求摘要": ("需求摘要", "请求摘要", "需求概述", "脱敏摘要"),
     "隐私脱敏": ("脱敏", "隐私", "敏感信息"),
@@ -45,8 +45,14 @@ _TOPICS = {
     "测试用例": ("测试", "pytest"),
     "项目文档": ("文档", "说明书", "readme"),
 }
+_TOPICS = {
+    "执行监测": ("执行监测", "执行监控", "执行超时", "开发超时", "进程", "事件通道"),
+    "静默告警": ("静默", "只告警", "无新事件", "没有新事件"),
+    **_LEGACY_TOPICS,
+}
 _MAX_TOPICS = 3
 _PHRASES = {
+    ("执行监测", "静默告警"): "执行监测和静默告警",
     ("需求摘要", "隐私脱敏"): "脱敏后的需求摘要",
     ("日志监测", "脱敏后的需求摘要"): "日志中的脱敏需求摘要",
     ("日志监测", "意图识别", "工具调用"): "意图识别和工具调用日志",
@@ -74,6 +80,8 @@ def _select_topics(text: str) -> list[str]:
     # “由 Agent 继续”中的 Agent 是执行者，不是要修改的对象。
     text = re.sub(r"由\s*agent", "", text)
     topics = [topic for topic, words in _TOPICS.items() if any(word in text for word in words)]
+    if "执行监测" in topics and "日志监测" in topics and "日志" not in text:
+        topics.remove("日志监测")
     for parts, phrase in _PHRASES.items():
         if all(part in topics for part in parts):
             topics[topics.index(parts[0])] = phrase
@@ -83,6 +91,8 @@ def _select_topics(text: str) -> list[str]:
 
 
 def _select_action(text: str) -> str | None:
+    if text.startswith("直接改为"):
+        return "调整"
     return next(
         (name for name, words in _ACTIONS.items() if any(word in text for word in words)), None
     )
@@ -132,6 +142,16 @@ def summarize_request(text: str, *, previous_request: str = "") -> str:
     if summary == text.strip():
         return f"{verb}「{subject}」{context}{limit}"
     return summary
+
+
+def is_legacy_request_summary(value: str) -> bool:
+    """仅读取过渡版日志时接受原词表和精确分隔符。"""
+    topics = value.split(" · ", _MAX_TOPICS)
+    return (
+        len(topics) <= _MAX_TOPICS
+        and len(set(topics)) == len(topics)
+        and all(topic in _LEGACY_TOPICS for topic in topics)
+    )
 
 
 def is_request_summary(value: str) -> bool:

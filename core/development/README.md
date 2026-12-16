@@ -59,14 +59,22 @@ print(result.status, result.roles, result.message)
 
 - [入口](__init__.py)按进程复用识别模型和各角色模型，匹配成功才创建对应 Agent。每次先调用一次只读分类，再按注册表逐个独立调用必要角色。多角色请求先统一校验，不把前一个角色的输出当成后一个角色的指令。
 - [命令行](__main__.py)只接受完整的 `--execute` 开关。Python 宿主对应 `execute=True`，不得从模型输出推断授权。还须满足 `development.enabled`、`allow_writes`、`execution` 意图，以及所有目标均为可执行角色。项目经理和审查员始终只读。
-- [调用适配](codex_model.py)复用 LangChain 的 `BaseChatModel`、`get_buffer_string` 和请求级配置。锁定依赖中的通用聊天接口不能直接使用本机 Codex 登录和 CLI 沙箱，因此只用标准库 `subprocess.run` 衔接 [codex exec](https://learn.chatgpt.com/docs/non-interactive-mode)。不额外实现 Agent 循环或工作流。
+- [调用适配](codex_model.py)复用 LangChain 的 `BaseChatModel`、`get_buffer_string` 和请求级配置。锁定依赖中的通用聊天接口不能直接使用本机 Codex 登录和 CLI 沙箱，因此用标准库 `subprocess` 衔接 [codex exec](https://learn.chatgpt.com/docs/non-interactive-mode)。不额外实现 Agent 循环或工作流。
 - 本次角色标识只随 LangChain 调用传递。CLI 子进程同时指定沙箱模式和匹配的权限配置。分类、讨论和草案使用 `read-only` 和 `:read-only`，已授权的执行请求使用 `workspace-write` 和 `:workspace`。启用[受管权限配置](https://learn.chatgpt.com/docs/permissions)时，单独传入 `--sandbox` 可能仍沿用本机默认权限。程序不会修改系统策略或切换到完全访问模式。
-- 每次 `subprocess.run` 独立计时。分类和只读角色使用 `development.timeout_seconds`（默认 300 秒）。仅通过本次写入授权校验的角色使用 `development.execution_timeout_seconds`（默认 1800 秒）。工具事件不会重置时限。执行超时后停止后续角色，返回结果未确认，禁止自动重试。
+- 分类和只读角色仍由 `subprocess.run` 按 `development.timeout_seconds` 限制每次调用的总时长（默认 300 秒）。只有通过本次写入授权校验的角色使用下方的执行监测。
 - 工作区沙箱不能替代外部工具自身的权限控制，只在可信的本机 Codex 配置下使用。子进程设置递归标记，关闭应用连接和多 Agent 功能，无权自行扩大授权。
 - 请求经标准输入传递，使用 `--ephemeral` 和临时结果文件。入口在分类前按[固定词表](../logger/README.md#配置与边界)生成脱敏需求摘要，当前消息明确指代上文且缺少主题时才借用上一条用户消息的主题。摘要不参与意图路由和权限判断。`--json` 事件流只提取白名单内的工具类型、名称、条目编号、状态和统计值。入口关闭 LangSmith 外发追踪及模型缓存，不记录原文、CLI 原始输出或凭据。模型仍会接收必要的角色指令和项目资料，禁止传入密钥或真实简历。
 
+## 执行监测
+
+已授权执行没有总时限。`subprocess.run` 无法在执行期间按事件停止子进程，[执行监测](execution_monitor.py)改用标准库 `Popen` 和非阻塞管道，同时传入请求、观察进程退出和读取事件。复用[分行处理](event_stream.py)与 [Codex 事件解析](../logger/codex_events.py)，每次调用独立计数，用单调时钟计算静默时长。
+
+- `development.execution_silence_warning_seconds` 默认 300 秒。连续静默达到阈值只记录一次 `execution.silent` 并继续观察。收到有效事件后重新计时。即使一直没有事件，只要进程与通道仍正常就会继续等待。旧版执行时限字段仅供[兼容读取](../../backend/config/README.md#开发专用-codex)。
+- 单条坏事件、可恢复的 `error` 和单个工具失败不会中止执行。`turn.failed`、进程异常退出或管道故障会阻止后续角色。监测失败时结束仍存活的 CLI 子进程并等待回收。
+- 暂无数据与写端关闭分开处理。收到 `turn.completed` 后允许关闭事件流并继续等待正常退出。若提前读到 EOF 且没有完成事件，最多等 1 秒核对进程是否正在退出。仍在运行且通道已断开才按通道故障处理。进程已退出时排空管道内的剩余事件，包含没有换行的末行。
+
 ## 如何判断结果
 
-[路由状态](../intent/README.md#结果与边界)中 `routed` 说明角色已答复，执行请求还要求所有角色报告完成。CLI 退出码为零不足以证明改动已落盘。执行时通过 `--output-schema` 约束回执，权限不足时应说明具体原因和建议，返回 `unavailable`。执行失败、超时或回执不完整返回 `error`，可能已产生部分改动，先核查工作区，禁止自动重试。以上两种异常状态的项目命令退出码为 1。
+[路由状态](../intent/README.md#结果与边界)中 `routed` 说明角色已答复，执行请求还要求所有角色报告完成。CLI 退出码为零不足以证明改动已落盘。执行时通过 `--output-schema` 约束回执，权限不足时应说明具体原因和建议，返回 `unavailable`。执行失败、通道故障或回执不完整返回 `error`，可能已产生部分改动，先核查工作区，禁止自动重试。以上两种异常状态的项目命令退出码为 1。
 
 Windows 下验证写入时，使用继承项目目录访问权限的独立测试仓库，检查目标文件内容和其他文件是否变化。Python 的 `TemporaryDirectory` 可能创建仅所有者可访问的目录，即使启用了 `:workspace`，沙箱仍会收到拒绝访问的错误。

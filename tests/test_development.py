@@ -17,9 +17,11 @@ from langchain_core.globals import get_llm_cache, set_llm_cache
 from backend.config import DevelopmentLogSettings, DevelopmentSettings
 from core.development import ChatRequest, run_development
 from core.development.__main__ import main
+from core.development.execution_monitor import run_execution
 from core.intent import ExecutionReport
 from core.intent.intent_recognition import Intent, IntentDecision, Target
 from core.logger import shutdown_llm_logging
+from core.logger.codex_events import CodexEvents
 from core.logger.event_labels import is_request_summary, summarize_request
 from core.monitor.backend.event_feed import EventFeed
 from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, Role
@@ -80,7 +82,35 @@ def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mock]:
     with (
         patch("core.development.codex_model.shutil.which", return_value=sys.executable),
         patch("core.development.codex_model.subprocess.run") as run,
+        patch("core.development.codex_model.run_execution") as execute,
     ):
+
+        def simulate_execution(
+            args: list[str],
+            *,
+            prompt: bytes,
+            cwd: Path,
+            env: dict[str, str],
+            events: CodexEvents,
+            warning_seconds: int,
+        ) -> None:
+            # 沿用同一组模拟答复与参数断言。仅把虚构的事件交给本地回显进程。
+            stream = io.BytesIO()
+            run(args, input=prompt, cwd=cwd, env=env, stdout=stream)
+            run_execution(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys;sys.stdout.buffer.write(sys.stdin.buffer.read())",
+                ],
+                prompt=stream.getvalue() or b"\n",
+                cwd=cwd,
+                env=env,
+                events=events,
+                warning_seconds=warning_seconds,
+            )
+
+        execute.side_effect = simulate_execution
         try:
             yield run
         finally:
@@ -246,7 +276,7 @@ def test_missing_or_relative_executable_is_rejected(cli: Mock, path: str | None)
     cli.assert_not_called()
 
 
-def test_execution_timeout_is_not_retried_or_logged_verbatim(
+def test_execution_failure_is_not_retried_or_logged_verbatim(
     cli: Mock,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -256,9 +286,11 @@ def test_execution_timeout_is_not_retried_or_logged_verbatim(
         if "--output-schema" in args:
             schema = Path(args[args.index("--output-schema") + 1])
             schemas.append(json.loads(schema.read_text("utf-8")))
-            raise subprocess.TimeoutExpired("private-command", 300, stderr=b"private-error")
+            raise subprocess.CalledProcessError(7, "private-command", stderr=b"private-error")
         reply = Path(args[args.index("--output-last-message") + 1])
-        reply.write_text(_decision("execution", Role.TEST_ENGINEER), encoding="utf-8")
+        reply.write_text(
+            _decision("execution", Role.TEST_ENGINEER, Role.BACKEND_DEVELOPER), encoding="utf-8"
+        )
         return subprocess.CompletedProcess(args, 0)
 
     cli.side_effect = respond
@@ -269,6 +301,27 @@ def test_execution_timeout_is_not_retried_or_logged_verbatim(
     assert "ERROR" in logs and "private" not in logs + result.message
     for (args,), _ in cli.call_args_list:
         assert not Path(args[args.index("--output-last-message") + 1]).parent.exists()
+
+
+def test_failed_turn_overrides_successful_exit_and_receipt(cli: Mock, tmp_path: Path) -> None:
+    def respond(args: list[str], *, stdout: BinaryIO, **kwargs: object) -> None:
+        reply = _decision("execution", Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
+        if "--output-schema" in args:
+            stdout.write(b'{"type":"turn.failed","error":{"message":"private-error"}}\n')
+            reply = _completed("private-reply")
+        Path(args[args.index("--output-last-message") + 1]).write_text(reply, encoding="utf-8")
+
+    cli.side_effect = respond
+    result = run_development("修改接口再运行测试", execute=True)
+    assert result.status == "error" and "未确认" in result.message
+    _assert_permissions(cli, ["read-only", "workspace-write"])
+    update = EventFeed(tmp_path).read()
+    assert update and not update[2].skipped
+    rows = update[2].events
+    assert [e.role for e in rows if e.event == "agent.started"] == [Role.BACKEND_DEVELOPER]
+    assert sum(e.event == "turn.failed" for e in rows) == 1
+    assert not any(e.event == "execution.report" for e in rows)
+    assert "private" not in (tmp_path / "llm.jsonl").read_text("utf-8") + result.message
 
 
 @pytest.mark.parametrize("execute", [False, True])
@@ -386,6 +439,12 @@ def test_chat_does_not_retain_history_or_change_manual_calls(cli: Mock, tmp_path
             "继续处理脱敏后的需求摘要（承接上文）",
         ),
         ("继续优化分页", "修改日志", "继续处理分页查询"),
+        (
+            "直接改为只告警并继续观察，进程或事件通道确认异常时停止",
+            "",
+            "调整执行监测和静默告警",
+        ),
+        ("请优化执行监测和静默告警 private", "", "优化执行监测和静默告警"),
         ("上面的方案有什么风险？", "修改接口，不改配置", "讨论接口设计（承接上文）"),
         ("按这个改", "不要改日志", "调整上文方案"),
         ("不要修改日志", "", "暂不调整日志监测"),

@@ -22,6 +22,7 @@ from core.logger.codex_events import CodexEvents
 from core.roles import ROLE_REGISTRY, Role
 
 from .event_stream import read_event_stream
+from .execution_monitor import run_execution
 
 CHILD_MARKER = "JOBPILOT_CODEX_CHILD"
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -147,23 +148,33 @@ class CodexChatModel(BaseChatModel):
                 role=role,
                 sandbox=sandbox,
             )
+            command.extend(["--output-last-message", str(output), "-"])
+            events = CodexEvents(role)
+            payload = prompt.encode("utf-8")
+            env = _build_child_environment()
             try:
-                with read_event_stream(CodexEvents(role).handle_line) as stream:
-                    subprocess.run(
-                        [*command, "--output-last-message", str(output), "-"],
-                        input=prompt.encode("utf-8"),
+                if can_write:
+                    run_execution(
+                        command,
+                        prompt=payload,
                         cwd=_PROJECT_ROOT,
-                        env=_build_child_environment(),
-                        stdout=stream,
-                        stderr=subprocess.DEVNULL,
-                        timeout=(
-                            self.settings.execution_timeout_seconds
-                            if can_write
-                            else self.settings.timeout_seconds
-                        ),
-                        check=True,
-                        shell=False,
+                        env=env,
+                        events=events,
+                        warning_seconds=self.settings.execution_silence_warning_seconds,
                     )
+                else:
+                    with read_event_stream(events.handle_line) as stream:
+                        subprocess.run(
+                            command,
+                            input=payload,
+                            cwd=_PROJECT_ROOT,
+                            env=env,
+                            stdout=stream,
+                            stderr=subprocess.DEVNULL,
+                            timeout=self.settings.timeout_seconds,
+                            check=True,
+                            shell=False,
+                        )
             except subprocess.TimeoutExpired:
                 log_event("codex.timeout", "Codex CLI 调用超时", role=role, level=logging.WARNING)
                 raise
@@ -173,7 +184,7 @@ class CodexChatModel(BaseChatModel):
                     "Codex CLI 异常退出",
                     role=role,
                     exit_code=error.returncode,
-                    level=logging.WARNING,
+                    level=logging.ERROR,
                 )
                 raise
             answer = output.read_text(encoding="utf-8-sig").strip()

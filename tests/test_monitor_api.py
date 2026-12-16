@@ -14,6 +14,7 @@ from backend.config import DevelopmentLogSettings, DevelopmentSettings
 from core.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
 from core.monitor.backend import create_app
 from core.monitor.backend.event_feed import EventFeed
+from core.monitor.backend.monitor_events import MonitorEvent
 from core.roles import Role
 
 _ORIGIN = "http://127.0.0.1:8765"
@@ -148,6 +149,51 @@ def test_snapshot_validates_topic_and_tool_labels_and_keeps_legacy_events(tmp_pa
     assert "tool_name" not in old_tool and old_tool["message"] == "工具调用开始"
     assert start["request_summary"] == summary and summary in start["message"]
     assert tool["tool_name"] == "read_file" and tool["message"] == "工具调用失败 · read_file"
+
+
+@pytest.mark.parametrize(
+    "summary", ["角色管理", "日志监测 · 工具调用", "角色管理 · 意图识别 · 工具调用"]
+)
+def test_legacy_topics_survive_only_on_request_start(summary: str) -> None:
+    start = MonitorEvent.model_validate_json(_line(request_summary=summary, message="PRIVATE"))
+    assert start.request_summary == summary
+    assert start.model_dump()["message"] == "开发请求开始 · " + summary
+    with pytest.raises(ValueError):
+        MonitorEvent.model_validate_json(_line("agent.started", request_summary=summary))
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "角色管理 · PRIVATE",
+        "角色管理 · 工具调用 · 配置管理 · 权限控制",
+        "角色管理 · 角色管理",
+        "角色管理·工具调用",
+        "角色管理 · ",
+        "角色管理\n",
+        "当前方案",
+        "静默告警",
+        "检查角色管理 · 工具调用",
+    ],
+)
+def test_legacy_topics_reject_arbitrary_text_and_nonlegacy_labels(summary: str) -> None:
+    with pytest.raises(ValueError):
+        MonitorEvent.model_validate_json(_line(request_summary=summary))
+
+
+@pytest.mark.parametrize(
+    ("event", "level", "message"),
+    [
+        ("execution.silent", "WARNING", "执行暂无新事件，继续观察"),
+        ("stream.failed", "ERROR", "执行通道中断"),
+    ],
+)
+def test_monitor_rebuilds_execution_messages(event: str, level: str, message: str) -> None:
+    row = MonitorEvent.model_validate_json(
+        _line(event, level=level, role="test_engineer", message="PRIVATE", elapsed_ms=300000)
+    )
+    assert row.role == Role.TEST_ENGINEER and row.level == level and row.elapsed_ms == 300000
+    assert row.model_dump()["message"] == message and "PRIVATE" not in row.model_dump_json()
 
 
 def test_only_local_read_only_access(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

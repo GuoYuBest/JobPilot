@@ -26,10 +26,13 @@ class _ToolFields(TypedDict, total=False):
 
 
 class CodexEvents:
-    """每次 CLI 调用只保存宿主指定的角色和该流是否已告警。"""
+    """每次 CLI 调用独立统计活动与终态，不保存事件正文。"""
 
     def __init__(self, role: StrEnum | None) -> None:
         self.role = role
+        self.event_count = 0
+        self.has_completed = False
+        self.has_failed = False
         self._has_warned = False
 
     def _warn_invalid(self) -> None:
@@ -48,7 +51,8 @@ class CodexEvents:
         except (ValueError, RecursionError):
             self._warn_invalid()
             return
-        if not isinstance(event, dict) or not isinstance(kind := event.get("type"), str):
+        kind = event.get("type") if isinstance(event, dict) else None
+        if not isinstance(kind, str) or not kind:
             self._warn_invalid()
             return
         if kind == "thread.started":
@@ -56,6 +60,7 @@ class CodexEvents:
         elif kind == "turn.started":
             log_event("turn.started", "Codex 开始处理", role=self.role)
         elif kind == "turn.completed":
+            self.has_completed = True
             usage = event.get("usage", {})
             if not isinstance(usage, dict):
                 self._warn_invalid()
@@ -67,19 +72,22 @@ class CodexEvents:
             }
             log_event("turn.completed", "Codex 本轮结束", role=self.role, exc_info=False, **counts)
         elif kind == "turn.failed":
+            self.has_failed = True
             log_event("turn.failed", "Codex 本轮失败", level=logging.ERROR, role=self.role)
         elif kind == "error":
             log_event("codex.error", "Codex 报告错误", level=logging.ERROR, role=self.role)
-        elif kind in ("item.started", "item.completed"):
+        elif kind in ("item.started", "item.updated", "item.completed"):
             item = event.get("item")
             if not isinstance(item, dict) or not isinstance(item.get("type"), str):
                 self._warn_invalid()
-            elif item["type"] in TOOL_TYPES:
+                return
+            if kind != "item.updated" and item["type"] in TOOL_TYPES:
                 self._log_tool(kind, item["type"], item)
             elif item["type"] == "error":
                 log_event(
                     "codex.warning", "Codex 报告非致命错误", level=logging.WARNING, role=self.role
                 )
+        self.event_count += 1
 
     def _log_tool(self, kind: str, tool: str, item: dict[str, object]) -> None:
         fields: _ToolFields = {"tool": tool}

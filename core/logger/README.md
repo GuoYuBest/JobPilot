@@ -29,13 +29,14 @@ Get-Content -LiteralPath $log -Encoding UTF8 | ConvertFrom-Json |
 | Agent 生命周期 | 只根据 `agent.started` 的 `role` 确认实际调用。`agent.created` 和 `agent.reused` 只表示实例已准备好。多角色请求会先准备所有实例，再逐一调用 |
 | 模型 | `codex.requested` 的 `sandbox` 为请求的权限。`turn.completed` 记录 CLI 提供的 Token 用量。`model.completed` 和 `chain.completed` 分别给出模型与包含该模型的链耗时，两者有重叠 |
 | 工具 | `tool` 给出类型，`tool_name` 可选。按请求、角色和可用的 `item_id` 对照 `tool.started`、`tool.completed`、`tool.failed`、`tool.unconfirmed`。部分工具只上报结束事件，结果未确认时不能推断成功 |
+| 执行监测 | 在监测台事件日志中筛选 `execution.silent` 可查看静默告警。等级为 WARNING，`elapsed_ms` 为本段静默时长，每段只记录一次。进程仍在观察中。`stream.failed` 表示执行通道故障，`turn.failed` 表示本轮执行失败 |
 | 结果 | `execution.report` 是角色回执。`request.finished` 包含总耗时和[路由状态](../intent/README.md#结果与边界)。个别工具失败可能被后续操作解决，角色报告完成后仍需核对实际改动和测试 |
 
 ## 配置与边界
 
 - [配置文件](../../backend/config/settings.json)中的 `development.logging` 独立控制目录、最低等级和归档数。默认写入 `~/.jobpilot/development/llm.jsonl`，等级为 INFO，按本地午夜轮转，最多保留 14 份归档。相对路径以配置文件所在目录为准。目录不可写时保留终端输出。同一文件按单进程轮转，多进程长期并行运行时应使用不同目录。
 - [日志管理](llm_log.py)使用标准库 `logging`、`TimedRotatingFileHandler` 和 `ContextVar`。同一进程重复配置同一设置不会重复添加处理器。日志事件名和说明使用代码常量，动态值仅接收已知标签、角色枚举和计数。异常只保留类型与调用位置。
-- [LangChain 监听器](langchain_events.py)通过 `with_listeners` 读取运行树的 `latency`。LangChain 无法直接观察 CLI 进程内部的工具，因此[事件解析器](codex_events.py)从 [Codex JSONL 事件](https://learn.chatgpt.com/docs/non-interactive-mode)中提取必要字段。[读取通道](../development/event_stream.py)边执行边读取，跳过损坏或超过 1 MiB 的行，保留原有超时与最终回执校验。
+- [LangChain 监听器](langchain_events.py)通过 `with_listeners` 读取运行树的 `latency`。LangChain 无法直接观察 CLI 进程内部的工具，因此[事件解析器](codex_events.py)从 [Codex JSONL 事件](https://learn.chatgpt.com/docs/non-interactive-mode)中提取必要字段，同时向[执行监测](../development/README.md#执行监测)提供事件计数和本轮终态。活动检测独立于日志等级。[读取通道](../development/event_stream.py)跳过损坏或超过 1 MiB 的行，保留最终回执校验。
 - [事件标签](event_labels.py)与监测接口共用固定词表。LangChain 的意图摘要来自模型自由文本，分类前也不可用，因此请求开始时仅按本地词表组合动作和最多三个主题。按分句区分常见否定与正向要求。缺少主题且明确承接上文时，只取上一条用户消息中可识别的正向主题并标注「承接上文」，不沿用历史动作或授权。一般未知内容显示「未识别主题」。规则可能遗漏复合条件，不参与分派，不增加模型调用。
 - 工具事件只接受与类型匹配的已知名称。命令类通过标准库 `shlex` 和 `PureWindowsPath` 识别开头的程序或常见 shell 包装中的首个程序，最多处理 4096 个字符。不会执行或展开命令，也不据此推断后续程序。其他工具仅采信明确且一致的名称字段。未识别时省略名称，保留类型和可核实的结果。
 - 不记录用户原话、历史原文、提示词、模型答复、思维链、命令、参数、工具输出、变更路径、凭据和原始异常。写入端丢弃未通过校验的动态字段。诊断日志无法单独确认文件内容或判定工具失败的具体原因。

@@ -12,6 +12,7 @@ from pydantic import (
     field_validator,
 )
 
+from core.logger.event_labels import is_legacy_request_summary
 from core.logger.llm_log import ITEM_ID_PATTERN, REQUEST_ID_PATTERN, is_event_label
 from core.roles import Role
 
@@ -47,6 +48,7 @@ _MESSAGES = {
     "codex.timeout": "Codex CLI 调用超时",
     "codex.failed": "Codex CLI 异常退出",
     "stream.warning": "事件流读取或解析异常",
+    "stream.failed": "执行通道中断",
     "turn.started": "Codex 开始处理",
     "turn.completed": "Codex 本轮结束",
     "turn.failed": "Codex 本轮失败",
@@ -55,6 +57,7 @@ _MESSAGES = {
     "tool.failed": "工具调用失败",
     "tool.unconfirmed": "工具调用结束，结果未确认",
     "execution.report": "角色执行回执",
+    "execution.silent": "执行暂无新事件，继续观察",
     "execution.invalid": "角色执行回执无效",
 }
 
@@ -104,11 +107,18 @@ class MonitorEvent(BaseModel):
     )
     @classmethod
     def validate_label(cls, value: str | None, info: ValidationInfo) -> str | None:
-        if value is not None and not is_event_label(
-            info.data.get("event", ""), info.field_name or "", value, info.data.get("tool")
+        event = info.data.get("event", "")
+        if value is None or is_event_label(
+            event, info.field_name or "", value, info.data.get("tool")
         ):
-            raise ValueError("开发事件标签不在白名单中")
-        return value
+            return value
+        if (
+            event == "request.started"
+            and info.field_name == "request_summary"
+            and is_legacy_request_summary(value)
+        ):
+            return value
+        raise ValueError("开发事件标签不在白名单中")
 
     @computed_field
     def message(self) -> str:
