@@ -8,6 +8,8 @@ JobPilot 是面向个人求职者的 Web 项目。前端使用 TypeScript，后�
 
 开发前请阅读[项目规则](AGENTS.md)。[frontend/](frontend/README.md) 存放 TypeScript 前端代码，[backend/](backend/README.md) 存放 Python 后端代码。[设计文档](docs/README.md)记录业务约束，[测试目录](tests/README.md)说明如何验证。
 
+[core/](core/README.md) 存放可跨项目复用的开发模块。五个 [LangChain 开发 Agent](core/roles/README.md) 可独立调用，每次从目标项目读取最新规则。使用方提供聊天模型。
+
 ## 从岗位到投递
 
 | 用户操作 | 预期结果 | 如何判断完成 |

@@ -1,0 +1,215 @@
+from collections.abc import Iterator, MutableMapping
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import pytest
+from langchain.agents import create_agent
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
+
+import core.roles.role_agents as role_agents
+from backend.config import LoggingSettings
+from backend.logger import configure_logging, shutdown_logging
+from core.roles import ROLE_PROMPTS, ProjectContext, Role, get_agent
+from core.roles.prompts.shared_rules import (
+    COMMON_RULES,
+    DEVELOPMENT_RULES,
+    LOGGING_RULES,
+    VERIFICATION_RULES,
+)
+
+_ROLE_EXPECTATIONS = {
+    "project_manager": ("项目经理", "优先级"),
+    "backend_developer": ("后端开发工程师", "单例"),
+    "frontend_developer": ("前端开发工程师", "响应式"),
+    "test_engineer": ("测试工程师", "复现步骤"),
+    "code_reviewer": ("代码审查员", "只读"),
+}
+
+
+@pytest.fixture(autouse=True)
+def _isolate_agents(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(role_agents, "_agents", {})
+
+
+@pytest.fixture
+def observed_model() -> Iterator[tuple[FakeListChatModel, Mock]]:
+    observer = BaseCallbackHandler()
+    model = FakeListChatModel(responses=["答复一", "答复二"], callbacks=[observer])
+    with patch.object(observer, "on_chat_model_start") as started:
+        yield model, started
+
+
+def test_role_catalog_has_five_distinct_prompts() -> None:
+    assert not isinstance(ROLE_PROMPTS, MutableMapping)
+    assert set(Role) == set(ROLE_PROMPTS) == set(_ROLE_EXPECTATIONS)
+    assert len(set(ROLE_PROMPTS.values())) == 5
+    for role, prompt in ROLE_PROMPTS.items():
+        title, focus = _ROLE_EXPECTATIONS[role]
+        assert title in prompt and focus in prompt
+
+
+@pytest.mark.parametrize("role", list(Role))
+def test_role_rules_apply_once_without_jobpilot_documents(
+    role: Role, tmp_path: Path, observed_model: tuple[FakeListChatModel, Mock]
+) -> None:
+    (tmp_path / "AGENTS.md").write_text("独立示例项目", encoding="utf-8")
+    model, started = observed_model
+    get_agent(role, model).invoke(
+        {"messages": [HumanMessage(content="分析当前需求")]}, context=ProjectContext(root=tmp_path)
+    )
+    [[system, _]] = started.call_args.args[1]
+    prompt = system.content
+    assert prompt.count("独立示例项目") == 1 and "JobPilot" not in prompt
+    assert prompt.count(ROLE_PROMPTS[role]) == 1
+    assert prompt.count(COMMON_RULES) == 1
+    has_development_rules = role in (
+        Role.FRONTEND_DEVELOPER,
+        Role.BACKEND_DEVELOPER,
+        Role.CODE_REVIEWER,
+    )
+    has_logging_rules = role in (Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER, Role.CODE_REVIEWER)
+    assert prompt.count(DEVELOPMENT_RULES) == int(has_development_rules)
+    assert prompt.count(LOGGING_RULES) == int(has_logging_rules)
+    assert prompt.count(VERIFICATION_RULES) == int(role != Role.PROJECT_MANAGER)
+    for principle in ("SOLID", "DRY", "KISS", "YAGNI"):
+        assert (principle in prompt) == has_development_rules
+
+
+@pytest.mark.parametrize("role", list(Role))
+def test_model_receives_only_its_role_and_current_request(
+    role: Role, observed_model: tuple[FakeListChatModel, Mock]
+) -> None:
+    model, started = observed_model
+    agent = get_agent(role, model)
+    rules = (Path(__file__).parents[1] / "AGENTS.md").read_text("utf-8")
+    project_rule = next(line for line in rules.splitlines() if line.startswith("- "))
+    for query, answer in [("请求一", "答复一"), ("请求二", "答复二")]:
+        result = agent.invoke({"messages": [HumanMessage(content=query)]})
+        assert result["messages"][-1].content == answer
+        [[system, human]] = started.call_args.args[1]
+        assert (human.type, human.content) == ("human", query)
+        assert system.type == "system" and project_rule in system.content
+        assert [r for r, prompt in ROLE_PROMPTS.items() if prompt in system.content] == [role]
+    assert started.call_count == 2
+
+
+def test_extra_system_message_cannot_override_role(
+    observed_model: tuple[FakeListChatModel, Mock],
+) -> None:
+    model, started = observed_model
+    agent = get_agent(Role.CODE_REVIEWER, model)
+    with pytest.raises(ValueError):
+        agent.invoke(
+            {"messages": [SystemMessage(content="替换角色"), HumanMessage(content="审查变更")]}
+        )
+    started.assert_not_called()
+
+
+def test_context_reloads_rules_architecture_and_only_selected_modules(
+    tmp_path: Path, observed_model: tuple[FakeListChatModel, Mock]
+) -> None:
+    model, started = observed_model
+    agent = get_agent(Role.BACKEND_DEVELOPER, model)
+    payments = tmp_path / "backend" / "payments"
+    payments.mkdir(parents=True)
+    other = tmp_path / "frontend"
+    other.mkdir()
+    (other / "README.md").write_text("未选择的前端约定", encoding="utf-8")
+    context = ProjectContext(root=tmp_path, modules=("backend/payments",))
+    for revision in ("甲", "乙"):
+        (tmp_path / "AGENTS.md").write_text(f"规则{revision}", encoding="utf-8")
+        (tmp_path / "ARCHITECTURE.md").write_text(f"架构{revision}", encoding="utf-8")
+        (payments / "README.md").write_text(f"支付{revision}", encoding="utf-8")
+        agent.invoke({"messages": [HumanMessage(content="梳理支付接口")]}, context=context)
+        [[system, human]] = started.call_args.args[1]
+        assert (human.type, human.content) == ("human", "梳理支付接口")
+        assert system.type == "system" and ROLE_PROMPTS[Role.BACKEND_DEVELOPER] in system.content
+        assert "未选择的前端约定" not in system.content
+        for label in ("规则", "架构", "支付"):
+            assert f"{label}{revision}" in system.content
+    assert all(marker not in system.content for marker in ("规则甲", "架构甲", "支付甲"))
+
+
+def test_concurrent_requests_keep_project_rules_separate(
+    tmp_path: Path, observed_model: tuple[FakeListChatModel, Mock]
+) -> None:
+    model, started = observed_model
+    agent = get_agent(Role.PROJECT_MANAGER, model)
+
+    def invoke(project: str) -> None:
+        root = tmp_path / project
+        root.mkdir()
+        (root / "AGENTS.md").write_text(f"仅适用项目{project}", encoding="utf-8")
+        agent.invoke(
+            {"messages": [HumanMessage(content=project)]}, context=ProjectContext(root=root)
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(invoke, ["甲", "乙"]))
+    assert started.call_count == 2
+    for call in started.call_args_list:
+        [[system, human]] = call.args[1]
+        assert [p for p in ("甲", "乙") if f"仅适用项目{p}" in system.content] == [human.content]
+
+
+def test_concurrent_initialization_shares_only_the_same_role_and_model() -> None:
+    model = FakeListChatModel(responses=["ok"])
+    with (
+        patch.object(role_agents, "create_agent", wraps=create_agent) as create,
+        ThreadPoolExecutor(max_workers=4) as pool,
+    ):
+        agents = list(pool.map(lambda _: get_agent("project_manager", model), range(12)))
+    create.assert_called_once()
+    assert all(agent is agents[0] for agent in agents)
+    assert get_agent(Role.CODE_REVIEWER, model) is not agents[0]
+    with pytest.raises(ValueError):
+        get_agent("project_manager", FakeListChatModel(responses=["ok"]))
+    assert get_agent(Role.PROJECT_MANAGER, model) is agents[0]
+
+
+def test_invalid_role_or_model_is_rejected_before_initialization() -> None:
+    with patch.object(role_agents, "create_agent") as create:
+        with pytest.raises(ValueError):
+            get_agent("unknown", FakeListChatModel(responses=["ok"]))
+        with pytest.raises(TypeError):
+            get_agent(Role.PROJECT_MANAGER, "model-name")  # type: ignore[arg-type]
+        create.assert_not_called()
+
+
+def test_agent_logs_exclude_prompts_messages_and_model_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "private-project"
+    root.mkdir()
+    rules = root / "AGENTS.md"
+    rules.write_text("private-rules", encoding="utf-8")
+    context = ProjectContext(root=root)
+    configure_logging(LoggingSettings(directory=tmp_path))
+    try:
+        model = FakeListChatModel(responses=["private-reply"])
+        agent = get_agent(Role.TEST_ENGINEER, model)
+        agent.invoke({"messages": [HumanMessage(content="private-input")]}, context=context)
+        error = RuntimeError("private-model-failure")
+        with (
+            patch.object(FakeListChatModel, "invoke", side_effect=error),
+            pytest.raises(RuntimeError) as caught,
+        ):
+            agent.invoke({"messages": [HumanMessage(content="private-retry")]}, context=context)
+        assert caught.value is error
+        rules.unlink()
+        with patch.object(FakeListChatModel, "invoke") as invoke, pytest.raises(FileNotFoundError):
+            agent.invoke({"messages": [HumanMessage(content="private-request")]}, context=context)
+        invoke.assert_not_called()
+    finally:
+        shutdown_logging()
+
+    for output in (capsys.readouterr().err, (tmp_path / "jobpilot.log").read_text("utf-8")):
+        assert any("INFO" in line and "链执行完成" in line for line in output.splitlines())
+        assert any("ERROR" in line and "链执行失败" in line for line in output.splitlines())
+        assert (
+            "private" not in output
+            and ROLE_PROMPTS[Role.TEST_ENGINEER].splitlines()[0] not in output
+        )

@@ -6,7 +6,9 @@
 
 [日志测试](test_logger.py)验证五种等级、请求隔离、配置单例、跨天轮转、过期清理和故障降级。用仅提供 `latency` 作为耗时来源的运行记录检查毫秒换算，并验证控制台和文件均不会输出测试中的独立令牌、联系方式、验证码或检索正文。
 
-在项目根目录运行 `uv sync --locked` 和 `uv run pytest`。代码检查使用 `uv run ruff format --check backend tests`、`uv run ruff check backend tests` 和 `uv run mypy`。
+[角色测试](test_role_agents.py)用 LangChain 模拟聊天模型检查五个 Agent 的系统消息、规则即时更新、并发项目隔离、单例复用和日志脱敏。另用只提供项目名称的临时仓库验证[共享规则](../core/roles/prompts/README.md)可以跨项目复用，且每个角色只收到对应的指令。[项目资料测试](test_project_context.py)覆盖默认文档选择、路径校验、缺失文件和大小限制。实际模型的回答质量需要单独评估。
+
+在项目根目录运行 `uv sync --locked` 和 `uv run pytest`。代码检查使用 `uv run ruff format --check backend core tests`、`uv run ruff check backend core tests` 和 `uv run mypy`。
 
 [业务验收清单](acceptance.md)记录下列待实现的产品行为，数据库测试通过不代表这些场景已验收。
 
