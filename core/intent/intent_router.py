@@ -31,6 +31,7 @@ class RouteResult(BaseModel):
     roles: tuple[Role, ...] = ()
     intent: Intent | None = None
     summary: str = ""
+    request_id: str | None = None
 
 
 class ExecutionReport(BaseModel):

@@ -1,4 +1,4 @@
-"""开发者宿主入口。只接受需求原文和本次独立授权，不接受模型、路径或工具参数。"""
+"""本机开发入口。当前需求和指代上文与宿主的单次授权分开传递。"""
 
 import logging
 import os
@@ -12,9 +12,10 @@ from core.intent import RouteResult, get_router
 from core.logger import configure_llm_logging, log_event, request_context
 from core.roles import ROLE_REGISTRY
 
+from .chat_request import ChatRequest
 from .codex_model import CHILD_MARKER, CodexChatModel
 
-__all__ = ["run_development"]
+__all__ = ["ChatRequest", "run_development"]
 
 _lock = Lock()
 
@@ -40,9 +41,10 @@ def _get_service(settings: DevelopmentSettings) -> _DevelopmentService:
         return _service
 
 
-def run_development(text: str, *, execute: bool = False) -> RouteResult:
+def run_development(text: str | ChatRequest, *, execute: bool = False) -> RouteResult:
     """仅供本机开发调用。execute 必须由可信宿主根据本轮明确要求提供。"""
-    with request_context(), tracing_context(enabled=False):
+    chat = text if isinstance(text, ChatRequest) else None
+    with request_context() as request_id, tracing_context(enabled=False):
         started = perf_counter()
         try:
             settings = get_development_settings()
@@ -50,20 +52,29 @@ def run_development(text: str, *, execute: bool = False) -> RouteResult:
             log_event("config.failed", "开发配置加载失败", level=logging.CRITICAL, exc_info=True)
             raise
         configure_llm_logging(settings.logging)
-        log_event("request.started", "开发请求开始", authorized=execute is True)
+        log_event(
+            "request.started",
+            "开发请求开始",
+            authorized=execute is True,
+            entry="chat" if chat else "manual",
+        )
         result: RouteResult | None = None
         try:
             if CHILD_MARKER in os.environ or not settings.enabled:
                 log_event("request.blocked", "开发入口未启用或拒绝递归调用", level=logging.WARNING)
                 result = RouteResult(status="unavailable", message="开发调用已关闭或禁止递归调用。")
+            elif chat and not settings.auto_route:
+                log_event("request.blocked", "对话自动分派已关闭", level=logging.WARNING)
+                result = RouteResult(status="unavailable", message="本项目已关闭对话自动分派。")
             else:
                 service = _get_service(settings)
                 result = service.router.route(
-                    text,
+                    text if isinstance(text, str) else text.text,
+                    history=chat.get_history() if chat else (),
                     role_models=service.models,
                     allow_execution=execute is True and settings.allow_writes,
                 )
-            return result
+            return result.model_copy(update={"request_id": request_id})
         finally:
             log_event(
                 "request.finished",

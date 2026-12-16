@@ -1,7 +1,16 @@
-import { useState } from 'react'
-import { FileText, History as HistoryIcon, ListFilter, Radio, Search, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import {
+  FileText,
+  History as HistoryIcon,
+  ListFilter,
+  MessageSquare,
+  Radio,
+  Search,
+  Terminal,
+  X,
+} from 'lucide-react'
 import { StatusIcon } from './FlowPanel'
-import { duration, resultTitle, stateText, title } from './labels'
+import { duration, entryName, resultTitle, stateText, title } from './labels'
 import type { Trace } from './trace'
 
 type Props = {
@@ -16,10 +25,17 @@ type Props = {
 export function History({ traces, count, current, pinned, select, close }: Props) {
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('')
+  const selected = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    selected.current?.scrollIntoView({ block: 'nearest' })
+  }, [current, pinned])
   const search = query.trim().toLowerCase().replace(/^#/, '')
   const matches = traces.filter(
     (t) =>
-      [t.id, title(t), ...t.roles, t.intent, t.startedAt].join(' ').toLowerCase().includes(search) &&
+      [t.id, title(t), ...t.roles, t.intent, t.startedAt, t.entry, entryName(t.entry)]
+        .join(' ')
+        .toLowerCase()
+        .includes(search) &&
       (!status ||
         (status === 'errors'
           ? t.events.some((e) => ['ERROR', 'CRITICAL'].includes(e.level))
@@ -61,7 +77,7 @@ export function History({ traces, count, current, pinned, select, close }: Props
               aria-label="搜索请求"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索 ID、角色或意图"
+              placeholder="编号、角色、来源…"
             />
           </label>
           <label className={'filter' + (status ? ' active' : '')} title="按请求状态筛选">
@@ -86,20 +102,24 @@ export function History({ traces, count, current, pinned, select, close }: Props
       <div className="history-list" key={query + status}>
         {matches.map((trace, i) => {
           const day = trace.startedAt.slice(0, 10)
+          const EntryIcon =
+            trace.entry === 'chat' ? MessageSquare : trace.entry === 'manual' ? Terminal : null
           return (
             <div key={trace.id}>
               {matches[i - 1]?.startedAt.slice(0, 10) !== day && <div className="day">{day}</div>}
               <button
                 className="history-item"
+                ref={trace.id === current ? selected : undefined}
                 aria-current={trace.id === current}
                 onClick={() => select(trace.id)}
-                title={trace.id + ' · ' + resultTitle(trace)}
+                title={[trace.id, resultTitle(trace), entryName(trace.entry)].join(' · ')}
               >
                 <StatusIcon state={trace.state} />
                 <strong>{title(trace)}</strong>
                 <time>{trace.startedAt.slice(11, 19)}</time>
                 <small>
-                  #{trace.id.slice(0, 8)} <span>·</span> {duration(trace.elapsedMs)}
+                  {EntryIcon && <EntryIcon aria-label={entryName(trace.entry)} size={14} />}#
+                  {trace.id.slice(0, 8)} <span>·</span> {duration(trace.elapsedMs)}
                 </small>
               </button>
             </div>

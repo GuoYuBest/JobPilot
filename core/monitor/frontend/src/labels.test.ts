@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { cliStatus, clockTime, logFacts, tokens, title } from './labels.ts'
+import { cliStatus, clockTime, entryName, logFacts, logSource, tokens, title } from './labels.ts'
 import { buildTraces, type LogEvent } from './trace.ts'
 
 const event: LogEvent = {
@@ -33,4 +33,22 @@ test('时间不混入时区后缀，缺失指标与有效零值分开显示', ()
   const [trace] = buildTraces([event])
   assert.equal(tokens(trace), undefined)
   assert.equal(tokens({ ...trace, inputTokens: 0, outputTokens: 0 }), 0)
+})
+
+test('只使用请求开始事件标注来源，旧记录和缺少开始事件时不推测', () => {
+  const started = { ...event, event: 'request.started', role: undefined }
+  for (const [entry, expected] of [
+    ['chat', 'Codex 对话'],
+    ['manual', '直接调用'],
+    [undefined, '未标注'],
+  ] as const) {
+    const start = { ...started, entry }
+    const [trace] = buildTraces([start, event])
+    assert.equal(trace.entry, entry)
+    assert.equal(entryName(trace.entry), expected)
+    assert.equal(logSource(start), expected)
+  }
+  const [partial] = buildTraces([{ ...event, entry: 'chat' }])
+  assert.equal(partial.entry, undefined)
+  assert.equal(logSource(partial.events[0]), '后端开发')
 })

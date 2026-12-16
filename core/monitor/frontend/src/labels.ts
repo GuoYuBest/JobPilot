@@ -32,6 +32,8 @@ export const stateText: Record<State, string> = {
 export const roleName = (role?: string) => (role && roles[role]) || 'Agent'
 export const intentName = (intent?: string) => (intent && intents[intent]) || '开发请求'
 export const toolName = (tool?: string) => (tool && tools[tool]) || '工具调用'
+export const entryName = (entry: LogEvent['entry']) =>
+  entry === 'chat' ? 'Codex 对话' : entry === 'manual' ? '直接调用' : '未标注'
 export const formatCount = (v?: number) => (v == null ? '—' : v.toLocaleString('en-US'))
 export const clockTime = (timestamp: string) => timestamp.slice(11, timestamp[19] === '.' ? 23 : 19)
 export function cliStatus(step: Step) {
@@ -85,6 +87,7 @@ export function stepTitle(step: Step) {
   }
 }
 export function logSource(e: LogEvent) {
+  if (e.event === 'request.started') return entryName(e.entry)
   if (e.event.startsWith('tool.')) return '工具'
   if (e.event.startsWith('codex.') || e.event.startsWith('turn.')) return 'Codex CLI'
   if (e.event.startsWith('model.') || e.event.startsWith('chain.')) return 'LangChain'

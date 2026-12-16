@@ -37,7 +37,7 @@ print(router.route("请设计一个品牌 Logo").message)
 
 ## 结果与边界
 
-[RouteResult](intent_router.py) 的 `message` 可直接展示。`roles` 是通过核验的候选角色，不能作为实际调用或执行证明。成功时 `summary` 保存模型对需求的简述，`intent` 区分讨论 `discussion`、草案 `draft` 和执行 `execution`。
+[RouteResult](intent_router.py) 的 `message` 可直接展示。`roles` 是通过核验的候选角色，不能作为实际调用或执行证明。成功时 `summary` 保存模型对需求的简述，`intent` 区分讨论 `discussion`、草案 `draft` 和执行 `execution`。[开发入口](../development/README.md)负责附上日志关联编号 `request_id`，直接调用通用路由器时该字段为空。
 
 | status | 处理方式 |
 | --- | --- |

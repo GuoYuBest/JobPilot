@@ -29,6 +29,7 @@
   },
   "development": {
     "enabled": true,
+    "auto_route": true,
     "codex_executable": "codex",
     "intent_model": null,
     "role_model": null,

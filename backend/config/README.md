@@ -28,6 +28,7 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | 字段 | 仓库配置 | 含义 |
 | --- | --- | --- |
 | `development.enabled` | `true` | 允许调用本机 Codex |
+| `development.auto_route` | `true` | 接受本项目入口 Codex 按规则转交的自然语言开发需求。关闭后保留原纯文本调用，不改变写入授权 |
 | `development.codex_executable` | `"codex"` | PATH 中的可执行文件名或绝对路径，如 `C:/Program Files/Codex/codex.exe`。Windows 使用原生程序，禁止命令脚本、额外引号或参数 |
 | `development.intent_model` | `null` | 意图识别模型，留空跟随 Codex 默认模型 |
 | `development.role_model` | `null` | 角色调用模型，留空跟随 Codex 默认模型 |
@@ -37,7 +38,7 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | `development.logging.level` | `"INFO"` | 开发日志最低等级，可选 DEBUG、INFO、WARNING、ERROR 或 CRITICAL |
 | `development.logging.backup_count` | `14` | 每日轮转，最多保留的归档文件份数，须为正整数 |
 
-手动构造 `Settings()` 或加载缺少对应开关的旧配置时，两个开关分别默认关闭。开关使用 Pydantic 的 `StrictBool`，只接受 JSON 布尔值。模型标识需以英文字母或数字开头，不能夹带命令行参数。可执行文件通过标准库 `pathlib` 和格式校验区分单个路径与命令字符串，加载时不检查程序是否已安装。
+手动构造 `Settings()` 或加载缺少对应开关的旧配置时，三个开关分别默认关闭。开关使用 Pydantic 的 `StrictBool`，只接受 JSON 布尔值。模型标识需以英文字母或数字开头，不能夹带命令行参数。可执行文件通过标准库 `pathlib` 和格式校验区分单个路径与命令字符串，加载时不检查程序是否已安装。
 
 ## 读取方式
 

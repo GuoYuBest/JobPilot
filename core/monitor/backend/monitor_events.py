@@ -19,7 +19,7 @@ _MESSAGES = {
     "log.unavailable": "开发日志文件不可用",
     "config.failed": "开发配置加载失败",
     "request.started": "开发请求开始",
-    "request.blocked": "开发入口未启用或拒绝递归调用",
+    "request.blocked": "开发入口或自动分派未启用，或调用被递归保护拦截",
     "request.finished": "开发请求结束",
     "router.created": "意图路由已初始化",
     "router.failed": "意图路由初始化失败",
@@ -71,6 +71,7 @@ class MonitorEvent(BaseModel):
     request_id: str = Field(pattern=f"^{REQUEST_ID_PATTERN.pattern}$")
     level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
     event: str
+    entry: str | None = None
     role: Role | None = None
     stage: str | None = None
     intent: str | None = None
@@ -96,7 +97,7 @@ class MonitorEvent(BaseModel):
             raise ValueError("事件类型不在白名单中")
         return value
 
-    @field_validator("stage", "intent", "status", "sandbox", "tool")
+    @field_validator("entry", "stage", "intent", "status", "sandbox", "tool")
     @classmethod
     def validate_label(cls, value: str | None, info: ValidationInfo) -> str | None:
         if value is not None and value not in EVENT_LABELS.get(info.field_name or "", set()):

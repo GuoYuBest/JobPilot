@@ -13,7 +13,7 @@ $log = Join-Path $HOME '.jobpilot\development\llm.jsonl'
 Get-Content -LiteralPath $log -Encoding UTF8 -Tail 30 -Wait
 ```
 
-用同一个 `request_id` 串起一次请求。以下示例查看最近一条事件对应的请求，适用于默认路径。
+用同一个 `request_id` 串起一次请求。`request.started` 的 `entry` 标记对话转交 `chat` 或直接调用 `manual`，`authorized` 只表示本轮宿主授权。旧日志可能没有来源。聊天原话与相关历史都不会写入日志。以下示例查看最近一条事件对应的请求，适用于默认路径。
 
 ```powershell
 $log = Join-Path $HOME '.jobpilot\development\llm.jsonl'

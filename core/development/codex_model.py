@@ -26,7 +26,8 @@ from .event_stream import read_event_stream
 CHILD_MARKER = "JOBPILOT_CODEX_CHILD"
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _INSTRUCTIONS = (
-    "你是 JobPilot 分派的单次子调用。下方 System 是角色指令，Human 是用户原话。"
+    "你是 JobPilot 分派的单次子调用，不是入口主 Codex。下方 System 是角色指令，"
+    "最后一条 Human 是本次用户原话。此前消息只用于理解指代，不继承执行授权。"
     "禁止再次调用 JobPilot、Codex、其他 Agent 或外部服务。禁止提交或推送。"
 )
 

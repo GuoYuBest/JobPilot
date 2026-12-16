@@ -10,7 +10,7 @@ JobPilot 是面向个人求职者的 Web 项目。前端使用 TypeScript，后�
 
 [core/](core/README.md) 提供五个 [LangChain 开发 Agent](core/roles/README.md)。[开发入口](core/development/README.md)复用本机已登录的 Codex CLI，先[识别意图](core/intent/README.md)，再由匹配的角色调用 Codex。模型默认跟随本机设置，开发配置与求职业务模型分开。
 
-在本仓库的 Codex 对话里输入“JobPilot 讨论 后端岗位查询接口如何分页？”即可请求只读建议。需要实际操作时明确使用“JobPilot 执行”前缀。执行受角色权限和本机沙箱限制，受限时会说明未完成项。
+在本仓库的 Codex 对话中直接说“后端岗位查询接口如何分页？”或“请给配置模块补一条空值校验测试”。入口主 Codex 按[项目规则](AGENTS.md#开发-agent-入口)将开发请求转交一次。默认只读，明确要求本次实际改动或运行测试时才申请相应权限。仍可用“JobPilot 讨论”和“JobPilot 执行”显式调用。可在[开发配置](backend/config/README.md#开发专用-codex)中关闭自动分派。
 
 [Agent 监测台](core/monitor/README.md)提供独立的本地只读 Web 页面，能查看意图识别、角色创建与复用、Codex 工具调用及最终结果。按说明首次构建后，运行 `uv run --locked python -m core.monitor`，访问 [127.0.0.1:8765](http://127.0.0.1:8765/)。
 

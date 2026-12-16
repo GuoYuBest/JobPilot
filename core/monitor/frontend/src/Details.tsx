@@ -16,6 +16,7 @@ import {
   cliStatus,
   clockTime,
   duration,
+  entryName,
   formatCount,
   intentName,
   resultTitle,
@@ -166,6 +167,8 @@ export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; se
               <dd>
                 <CopyId id={trace.id} />
               </dd>
+              <dt>请求来源</dt>
+              <dd>{entryName(trace.entry)}</dd>
               <dt>授权执行</dt>
               <dd>{first.authorized === undefined ? '未记录' : first.authorized ? '是' : '否'}</dd>
             </>

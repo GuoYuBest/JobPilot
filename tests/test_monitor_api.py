@@ -92,6 +92,7 @@ def test_snapshot_orders_archives_and_rebuilds_safe_messages(tmp_path: Path) -> 
             + _line(stage="PRIVATE")
             + _line(sandbox="PRIVATE")
             + _line(intent="PRIVATE")
+            + _line(entry="PRIVATE")
             + _line(timestamp="PRIVATE")
             + _line(message="x" * 65536)
             + b"\x80bad-json\n"
@@ -102,7 +103,7 @@ def test_snapshot_orders_archives_and_rebuilds_safe_messages(tmp_path: Path) -> 
         assert response.status_code == 200 and "PRIVATE" not in response.text
         assert response.headers["Cache-Control"] == "no-store"
         batch = response.json()
-        assert batch["source"] == "ready" and batch["skipped"] == 12
+        assert batch["source"] == "ready" and batch["skipped"] == 13
         first, second, last = batch["events"]
         assert first["request_id"] == "-"
         assert second["role"] == "backend_developer"

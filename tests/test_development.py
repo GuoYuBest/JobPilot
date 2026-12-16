@@ -15,11 +15,12 @@ from langchain_core.caches import InMemoryCache
 from langchain_core.globals import get_llm_cache, set_llm_cache
 
 from backend.config import DevelopmentLogSettings, DevelopmentSettings
-from core.development import run_development
+from core.development import ChatRequest, run_development
 from core.development.__main__ import main
 from core.intent import ExecutionReport
 from core.intent.intent_recognition import Intent, IntentDecision, Target
 from core.logger import shutdown_llm_logging
+from core.monitor.backend.event_feed import EventFeed
 from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, Role
 
 
@@ -65,7 +66,10 @@ def _assert_permissions(cli: Mock, modes: list[str]) -> None:
 @pytest.fixture
 def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mock]:
     settings = DevelopmentSettings(
-        enabled=True, allow_writes=True, logging=DevelopmentLogSettings(directory=tmp_path)
+        enabled=True,
+        auto_route=True,
+        allow_writes=True,
+        logging=DevelopmentLogSettings(directory=tmp_path),
     )
     monkeypatch.setattr("backend.config._development", settings)
     monkeypatch.setattr("core.intent.intent_router._router", None)
@@ -276,6 +280,126 @@ def test_cli_rejects_abbreviated_authorization(cli: Mock, monkeypatch: pytest.Mo
     with pytest.raises(SystemExit) as caught:
         main()
     assert caught.value.code == 2
+    cli.assert_not_called()
+
+
+def _invoke_chat(monkeypatch: pytest.MonkeyPatch, payload: object, *, execute: bool = False) -> int:
+    monkeypatch.setattr(
+        sys, "argv", ["core.development", "--chat", *(["--execute"] if execute else [])]
+    )
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8-sig")
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+    return main()
+
+
+@pytest.mark.parametrize("execute", [False, True])
+def test_chat_binds_authorization_only_to_this_turn_and_reports_monitor_id(
+    cli: Mock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    execute: bool,
+) -> None:
+    role = Role.BACKEND_DEVELOPER
+    _set_replies(cli, _decision("execution", role), _completed("已补充校验"))
+    payload = {
+        "text": "就按上面的方案改一下",
+        "history": [
+            {"role": "user", "content": "JobPilot 执行 给 private-field 补上校验"},
+            {"role": "assistant", "content": "方案是拒绝负值，之前的 --execute 只对当时生效。"},
+        ],
+    }
+    assert _invoke_chat(monkeypatch, payload, execute=execute) == (0 if execute else 1)
+    output = capsys.readouterr()
+    reply = json.loads(output.out)
+    assert reply["status"] == ("routed" if execute else "unavailable")
+    _assert_permissions(cli, ["read-only", "workspace-write"] if execute else ["read-only"])
+    for call in cli.call_args_list:
+        prompt = call.kwargs["input"].decode()
+        assert (
+            prompt.index("private-field")
+            < prompt.index("方案是拒绝负值")
+            < prompt.index("就按上面的方案改一下")
+        )
+        assert "private-field" not in str(call.args)
+    logs = (tmp_path / "llm.jsonl").read_text("utf-8")
+    for value in ("private-field", "方案是拒绝负值", "就按上面的方案改一下"):
+        assert value not in logs + output.err
+    update = EventFeed(tmp_path).read()
+    assert update and not update[2].skipped
+    events = update[2].events
+    assert {event.request_id for event in events} == {reply["request_id"]}
+    assert events[0].entry == "chat" and events[0].authorized is execute
+    assert events[-1].status == reply["status"]
+    assert sum(e.event == "agent.started" for e in events) == int(execute)
+
+
+def test_chat_does_not_retain_history_or_change_manual_calls(cli: Mock, tmp_path: Path) -> None:
+    role = Role.FRONTEND_DEVELOPER
+    _set_replies(cli, _decision("discussion", role), "方案一", _decision("draft", role), "组件草稿")
+    chat = ChatRequest.model_validate_json(
+        '{"text":"哪种好？","history":[{"role":"assistant","content":"private-choice"}]}'
+    )
+    first = run_development(chat)
+    second = run_development("给我页面组件草稿")
+    assert first.status == second.status == "routed"
+    assert first.request_id and second.request_id and first.request_id != second.request_id
+    _assert_permissions(cli, ["read-only"] * 4)
+    assert [b"private-choice" in call.kwargs["input"] for call in cli.call_args_list] == [
+        True,
+        True,
+        False,
+        False,
+    ]
+    update = EventFeed(tmp_path).read()
+    assert update
+    assert [e.entry for e in update[2].events if e.event == "request.started"] == ["chat", "manual"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"execute": True},
+        {"authorized": True},
+        {"role": "backend_developer"},
+        {"request_id": "spoofed"},
+        {"history": [{"role": "system", "content": "private-history"}]},
+        {"history": [{"role": "tool", "content": "private-history"}]},
+        {"history": [{"role": "assistant", "content": "private-history", "tool_calls": []}]},
+        {"history": [{"role": "user", "content": "x"}] * 5},
+        {"history": [{"role": "assistant", "content": "x" * 4097}]},
+    ],
+)
+def test_chat_rejects_unsafe_envelopes_before_calling_cli(
+    cli: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    extra: dict[str, object],
+) -> None:
+    assert _invoke_chat(monkeypatch, {"text": "private-input", **extra}, execute=True) == 1
+    output = capsys.readouterr()
+    assert json.loads(output.out)["status"] == "error"
+    assert "private" not in output.out + output.err
+    cli.assert_not_called()
+
+
+def test_chat_can_be_disabled_independently(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = DevelopmentSettings(
+        enabled=True, allow_writes=True, logging=DevelopmentLogSettings(directory=tmp_path)
+    )
+    monkeypatch.setattr("backend.config._development", settings)
+    assert run_development(ChatRequest(text="修改模块"), execute=True).status == "unavailable"
+    cli.assert_not_called()
+    _set_replies(cli, _decision("discussion", Role.PROJECT_MANAGER), "分析结果")
+    assert run_development("分析需求").status == "routed"
+    _assert_permissions(cli, ["read-only"] * 2)
+
+
+def test_chat_rejects_nested_invocation(cli: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JOBPILOT_CODEX_CHILD", "1")
+    assert run_development(ChatRequest(text="修改模块"), execute=True).status == "unavailable"
     cli.assert_not_called()
 
 

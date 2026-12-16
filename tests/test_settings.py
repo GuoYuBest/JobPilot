@@ -60,6 +60,7 @@ def test_development_defaults_are_disabled_for_old_configs(tmp_path: Path) -> No
         directory=None, level="INFO", backup_count=14
     )
     assert not settings.development.enabled
+    assert not settings.development.auto_route
     assert not settings.development.allow_writes
     assert settings.development.intent_model is None
     assert settings.development.role_model is None
@@ -69,6 +70,7 @@ def test_development_uses_local_codex_defaults(tmp_path: Path) -> None:
     source = _write_settings(tmp_path, {"development": {"enabled": True, "allow_writes": True}})
     development = load_settings(source).development
     assert development.enabled and development.allow_writes
+    assert not development.auto_route
     assert development.codex_executable == "codex"
     assert development.intent_model is None
     assert development.role_model is None
@@ -204,6 +206,7 @@ def test_read_service_urls(tmp_path: Path) -> None:
         {"embedding": {"dimension": 2.5}},
         {"development": {"enabled": 1}},
         {"development": {"allow_writes": "false"}},
+        {"development": {"auto_route": "true"}},
         {"development": {"codex_executable": "--help"}},
         {"development": {"codex_executable": "codex exec"}},
         {"development": {"codex_executable": "codex;echo"}},

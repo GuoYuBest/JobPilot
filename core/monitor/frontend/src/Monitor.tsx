@@ -8,6 +8,7 @@ import {
   Moon,
   Pause,
   Play,
+  Radio,
   RefreshCw,
   Sun,
   X,
@@ -16,7 +17,8 @@ import { History } from './History'
 import { CopyId, Details, Metrics, StatePill } from './Details'
 import FlowPanel from './FlowPanel'
 import { LogPanel, allLogs, type LogFilter } from './LogPanel'
-import { exportLog } from './labels'
+import { entryName, exportLog } from './labels'
+import { readRequestPin, requestHash, selectTrace } from './request-link'
 import type { Trace } from './trace'
 import { useEvents } from './use-events'
 import mark from '../mark.svg'
@@ -52,6 +54,7 @@ function RequestView({ trace }: { trace: Trace }) {
           <h1>请求详情</h1>
           <CopyId id={trace.id} />
           <StatePill trace={trace} />
+          {trace.entry && <span className="counter secondary">{entryName(trace.entry)}</span>}
         </div>
         <div className="row">
           <time title={trace.startedAt}>
@@ -92,13 +95,34 @@ const connectionLabels = {
   paused: '已暂停',
   retrying: '连接中断',
 }
+const emptyLabels = {
+  connected: '暂无开发请求',
+  connecting: '正在连接本地日志',
+  paused: '已暂停接收',
+  retrying: '正在等待重连',
+}
 export function Monitor() {
   const { traces, connection, paused, setPaused, reconnect, data } = useEvents()
-  const [pinned, setPinned] = useState<string>()
+  const [pinned, setPinned] = useState(() => readRequestPin(window.location.hash))
   const [drawer, setDrawer] = useState(false)
   const [dark, setDark] = useState(() => localStorage.getItem('monitor-theme') === 'dark')
   const help = useRef<HTMLDialogElement>(null)
-  const trace = traces.find((t) => t.id === pinned) ?? traces[0]
+  const trace = selectTrace(traces, pinned)
+  function selectRequest(id?: string) {
+    const url = new URL(window.location.href)
+    url.hash = requestHash(id)
+    window.history.replaceState(window.history.state, '', url)
+    setPinned(id)
+    setDrawer(false)
+  }
+  useEffect(() => {
+    const syncHash = () => {
+      setPinned(readRequestPin(window.location.hash))
+      setDrawer(false)
+    }
+    window.addEventListener('hashchange', syncHash)
+    return () => window.removeEventListener('hashchange', syncHash)
+  }, [])
   const unavailable = data.source === 'unavailable'
   const retry = connection === 'retrying'
   const action = retry ? '重新连接' : paused ? '继续接收' : '暂停接收'
@@ -159,11 +183,8 @@ export function Monitor() {
         traces={traces}
         count={data.events.length}
         current={trace?.id}
-        pinned={!!pinned && trace?.id === pinned}
-        select={(id) => {
-          setPinned(id)
-          setDrawer(false)
-        }}
+        pinned={pinned !== undefined}
+        select={selectRequest}
         close={() => setDrawer(false)}
       />
       <main key={trace?.id}>
@@ -177,17 +198,21 @@ export function Monitor() {
         )}
         {trace ? (
           <RequestView trace={trace} />
+        ) : pinned === null || (pinned !== undefined && connection === 'connected' && !unavailable) ? (
+          <div className="empty" role="status">
+            <FileClock size={36} />
+            <h2>{pinned === null ? '请求链接无效' : '当前日志窗口内未找到此请求'}</h2>
+            <p>{pinned === null ? '请检查链接中的请求编号。' : '请核对完整编号，或等待新的日志事件。'}</p>
+            <button className="outline" onClick={() => selectRequest()}>
+              <Radio size={15} />
+              返回最新请求
+            </button>
+          </div>
         ) : (
           <div className="empty">
             <FileClock size={36} />
-            <h2>
-              {connection === 'connecting'
-                ? '正在连接本地日志'
-                : unavailable
-                  ? '无法读取开发日志'
-                  : '暂无开发请求'}
-            </h2>
-            <p>页面只读取开发入口生成的 LLM 日志，普通 Codex 对话不会出现在这里。</p>
+            <h2>{unavailable ? '无法读取开发日志' : emptyLabels[connection]}</h2>
+            <p>页面只展示经 JobPilot 开发入口处理的请求，包含从 Codex 对话转入的开发需求。</p>
             <button className="outline" onClick={reconnect}>
               <RefreshCw size={15} />
               重新连接
@@ -206,6 +231,7 @@ export function Monitor() {
           <h3>查看一次开发请求</h3>
           <p>
             默认跟随最新请求。点击历史记录可固定查看，点击历史栏的天线图标恢复跟随。暂停接收只影响当前页面。
+            可搜索“Codex 对话”或“直接调用”筛选来源。未记录来源的请求显示为“未标注”。
           </p>
           <h3>定位工具失败</h3>
           <p>

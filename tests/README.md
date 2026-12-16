@@ -12,6 +12,8 @@
 
 [开发入口测试](test_development.py)通过实际 LangChain 路由和 Agent，模拟 Codex CLI 子进程，验证 UTF-8 输入、模型选择、角色授权、沙箱参数、回执校验、缓存隔离、递归保护、超时和日志脱敏。单元测试不使用真实登录，也不证明当前机器允许写入工作区。
 
+对话入口测试另覆盖无前缀需求、指代上文、请求编号关联、来源白名单、独立关闭自动分派、禁止历史授权和跨请求隔离。验证入口主 Codex 是否遵守规则时，应在加载本项目规则的会话中使用虚构只读开发问题，核对返回编号与监测记录，并确认同一问题只转交一次。
+
 [开发日志测试](test_llm_logger.py)检查业务日志隔离、并发、等级、降级和轮转。[事件流测试](test_event_stream.py)以本地 Python 子进程验证实时读取和超时。[Codex 事件测试](test_codex_events.py)覆盖工具结果、用量统计、错误行与敏感内容过滤。开发入口测试还会逐条核对同一请求下的角色创建、复用、工具事件及最终状态。
 
 在项目根目录运行 `uv sync --locked` 和 `uv run pytest`。代码检查使用 `uv run ruff format --check backend core tests`、`uv run ruff check backend core tests` 和 `uv run mypy`。

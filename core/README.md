@@ -4,7 +4,7 @@
 
 - [intent/](intent/README.md) 通过 `get_router(model).route(text)` 识别意图，按注册表校验角色与能力，直接调用匹配的角色。没有合适角色时明确告知用户。
 - [roles/](roles/README.md) 提供五个独立的 LangChain Agent 和统一角色注册表。[角色提示词](roles/prompts/README.md)分别维护公共行为、工程要求和专属职责，项目规则和相关说明按当前请求读取。
-- [development/](development/README.md) 为本地开发提供命令行和 Python 入口。通过独立的开发配置调用本机 Codex CLI，识别意图、回答问题，在明确授权时请求执行工作区任务。
+- [development/](development/README.md) 接收本项目 Codex 对话中的开发需求和必要上文，也支持直接命令行和 Python 调用。通过独立的开发配置调用本机 Codex CLI，识别意图、回答问题，在明确授权时请求执行工作区任务。
 - [logger/](logger/README.md) 独立记录开发 LLM 的意图分派、角色创建与复用、模型耗时、工具调用和执行结果。
 - [monitor/](monitor/README.md) 在本机按请求展示开发日志，提供实时流程图、时间线和节点排查入口。只读日志，不触发开发任务。
 

@@ -54,6 +54,7 @@ _METRICS = {
     "reasoning_output_tokens",
 }
 EVENT_LABELS: dict[str, set[str] | frozenset[str]] = {
+    "entry": {"chat", "manual"},
     "intent": {"discussion", "draft", "execution", "clarify", "unsupported"},
     "status": {
         "routed",

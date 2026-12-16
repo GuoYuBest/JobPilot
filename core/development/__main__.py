@@ -3,9 +3,11 @@
 import argparse
 import sys
 
+from pydantic import ValidationError
+
 from core.intent import RouteResult
 
-from . import run_development
+from . import ChatRequest, run_development
 
 
 def main() -> int:
@@ -13,11 +15,15 @@ def main() -> int:
         description="将标准输入中的开发请求交给本机 Codex", allow_abbrev=False
     )
     parser.add_argument("--execute", action="store_true", help="本次明确授权执行项目改动")
+    parser.add_argument("--chat", action="store_true", help="读取 Codex 对话的 JSON 需求和相关上文")
     args = parser.parse_args()
     try:
-        text = sys.stdin.buffer.read().decode("utf-8-sig")
+        payload = sys.stdin.buffer.read().decode("utf-8-sig")
+        text = ChatRequest.model_validate_json(payload) if args.chat else payload
     except UnicodeDecodeError:
         result = RouteResult(status="error", message="请使用 UTF-8 编码输入开发需求。")
+    except ValidationError:
+        result = RouteResult(status="error", message="对话输入格式无效，仅接受本轮原文和相关上文。")
     else:
         try:
             result = run_development(text, execute=args.execute)

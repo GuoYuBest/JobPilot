@@ -113,6 +113,7 @@ class DevelopmentSettings(_Section):
     """开发工具专用配置。空模型标识由本机 Codex 决定。"""
 
     enabled: StrictBool = False
+    auto_route: StrictBool = False
     codex_executable: str = "codex"
     intent_model: CodexModel | None = None
     role_model: CodexModel | None = None

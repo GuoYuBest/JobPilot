@@ -4,6 +4,7 @@ export type LogEvent = {
   level: string
   event: string
   message: string
+  entry?: 'chat' | 'manual'
   role?: string
   stage?: string
   intent?: string
@@ -42,6 +43,7 @@ export type Step = Timeline & {
 }
 
 export type Trace = Timeline & {
+  entry?: LogEvent['entry']
   status?: string
   intent?: string
   roles: string[]
@@ -236,6 +238,7 @@ function summarize(id: string, events: LogEvent[], now: number): Trace {
     failedTools: 0,
   }
   const intent = end?.intent ?? events.find((row) => row.intent)?.intent
+  if (start?.entry) trace.entry = start.entry
   if (intent) trace.intent = intent
   if (end?.status) trace.status = end.status
   if (end?.elapsed_ms !== undefined) trace.elapsedMs = end.elapsed_ms
