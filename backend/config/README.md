@@ -1,0 +1,40 @@
+# 后端配置
+
+在 [settings.json](settings.json) 中填写配置。暂未确定的单值用 `null`，网站列表用 `[]`。可逐项填写，无需先选定所有模型和网站。
+
+| 字段 | 含义 | 填写规则 |
+| --- | --- | --- |
+| `logging.environment` | 日志环境 | `development` 默认 DEBUG，`production` 默认 INFO |
+| `logging.level` | 最低日志等级 | 留空跟随环境，也可填 DEBUG、INFO、WARNING、ERROR 或 CRITICAL |
+| `logging.directory` | 日志目录 | 留空使用 `~/.jobpilot/logs` |
+| `logging.retention_days` | 日志保留天数 | 正整数，默认 30，含当天 |
+| `qdrant.path` | 本地 Qdrant 数据目录 | 与 `qdrant.url` 二选一，建议放在源码目录外 |
+| `qdrant.url` | 独立 Qdrant 服务地址 | HTTP 或 HTTPS 地址，包含实际端口 |
+| `qdrant.collection` | 向量集合名称 | 英文字母、数字、下划线或连字符 |
+| `crawler.sites` | 计划采集的招聘网站 | HTTP 或 HTTPS 网址组成的数组 |
+| `retrieval.top_k` | 一次向量检索最多召回的记录数 | 正整数。留空时需在检索时传入 `limit` |
+| `embedding.model` | 文本向量模型名称 | 使用实际模型标识 |
+| `embedding.path`、`embedding.base_url` | 向量模型本地路径、推理服务地址 | 按实际部署方式填写 |
+| `embedding.dimension` | 向量维度 | 正整数，需与模型实际输出一致，Qdrant 使用同一值 |
+| `llm.model` | 本地大语言模型名称 | 使用实际模型标识 |
+| `llm.path`、`llm.base_url` | 本地模型路径、推理服务地址 | 按实际部署方式填写 |
+
+Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在目录为基准。账号、密钥和会话凭据不得写入配置文件或网址。
+
+## 读取方式
+
+```python
+from backend.config import get_settings
+
+settings = get_settings()
+print(settings.retrieval.top_k)
+print(settings.crawler.sites)
+```
+
+应用代码统一调用 [get_settings()](__init__.py)。首次调用读取文件并初始化[日志](../logger/README.md)，后续调用共享同一个只读实例。修改文件后重启进程生效。初始化失败后可修正文件再试。
+
+需要单独校验文件时使用 [load_settings(path)](settings.py)，它每次读取新的配置快照，默认不创建日志文件，也不会替换进程正在使用的配置。字段拼写错误、数值无效或本地与远程数据库地址冲突时会报错。
+
+配置通过 Pydantic 的 `model_validate_json`、`HttpUrl` 和严格正整数约束校验，拒绝用布尔值或小数充当召回数量。读取时使用 `utf-8-sig` 兼容 Windows 写入的 BOM，并传入配置文件所在目录解析相对路径。首次加载由进程内的锁保护，避免并发请求重复初始化日志。
+
+读取配置不会连接数据库、创建数据目录、发起采集或加载模型。[数据库模块](../database/README.md)在调用 `open_store` 时检查所需配置。网站和模型配置预留给后续模块。

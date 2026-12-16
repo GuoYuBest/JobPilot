@@ -1,0 +1,30 @@
+{
+  "logging": {
+    "environment": "development",
+    "level": null,
+    "directory": null,
+    "retention_days": 30
+  },
+  "qdrant": {
+    "path": null,
+    "url": null,
+    "collection": null
+  },
+  "crawler": {
+    "sites": []
+  },
+  "retrieval": {
+    "top_k": null
+  },
+  "embedding": {
+    "model": null,
+    "path": null,
+    "base_url": null,
+    "dimension": null
+  },
+  "llm": {
+    "model": null,
+    "path": null,
+    "base_url": null
+  }
+}
