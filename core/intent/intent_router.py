@@ -1,0 +1,159 @@
+"""校验全部候选角色后独立调用，任何角色都不作为默认接收者。"""
+
+from collections.abc import Mapping, Sequence
+from threading import Lock
+from typing import Literal
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, HumanMessage
+from pydantic import BaseModel, ConfigDict, InstanceOf, TypeAdapter
+
+from backend.logger import get_logger, log_operation
+from core.roles import ROLE_REGISTRY, ProjectContext, Role, get_agent
+
+from .intent_recognition import Intent, IntentDecision, build_recognizer
+
+_logger = get_logger("intent")
+_NO_MATCH = "暂时找不到能处理这项需求的 Agent。"
+_CLARIFY = "请说明具体需求和希望得到的结果。"
+_ROLE_MODELS = TypeAdapter(
+    dict[Role, InstanceOf[BaseChatModel]], config=ConfigDict(hide_input_in_errors=True)
+)
+
+
+class RouteResult(BaseModel):
+    """面向调用方的路由结果。只有 routed 表示所有选中角色都已答复。"""
+
+    model_config = ConfigDict(frozen=True)
+    status: Literal["routed", "clarify", "unsupported", "unavailable", "error"]
+    message: str
+    roles: tuple[Role, ...] = ()
+    intent: Intent | None = None
+    summary: str = ""
+
+
+def _match_roles(decision: IntentDecision) -> tuple[Role, ...]:
+    """先验证每一项再去重，防止错误能力或虚构角色被部分匹配掩盖。"""
+    roles: dict[Role, None] = {}
+    for target in decision.targets:
+        try:
+            role = Role(target.role)
+        except ValueError:
+            return ()
+        entry = ROLE_REGISTRY.get(role)
+        if entry is None or entry.capability != target.capability:
+            return ()
+        roles[role] = None
+    return tuple(roles)
+
+
+class IntentRouter:
+    """识别模型只建议角色。实际调用使用原始消息和宿主提供的项目上下文。"""
+
+    def __init__(self, model: BaseChatModel) -> None:
+        self._model = model
+        self._recognizer = build_recognizer(model)
+
+    def route(
+        self,
+        text: str,
+        *,
+        history: Sequence[HumanMessage | AIMessage] = (),
+        context: ProjectContext | None = None,
+        role_models: Mapping[Role, BaseChatModel] | None = None,
+    ) -> RouteResult:
+        """处理一条用户消息。历史属于当前请求，不写入单例。"""
+        if not text.strip():
+            return RouteResult(status="clarify", intent="clarify", message=_CLARIFY)
+        previous = []
+        for item in history:
+            if not isinstance(item, HumanMessage | AIMessage):
+                raise ValueError("历史只接受用户和助手消息")
+            # LangChain 可能为传入消息补充 ID，避免改变调用方保存的历史。
+            previous.append(item.model_copy())
+        if context is not None and not isinstance(context, ProjectContext):
+            raise TypeError("请通过 ProjectContext 提供项目资料")
+        models = None if role_models is None else _ROLE_MODELS.validate_python(role_models)
+
+        try:
+            decision = self._recognizer.invoke({"text": text, "history": previous})
+        except Exception:
+            # 链的错误已由 log_run 脱敏记录，不能把解析异常中的原文返回给用户。
+            return RouteResult(status="error", message="暂时无法可靠识别需求，未调用角色。")
+
+        intent = decision.intent
+        roles = _match_roles(decision)
+        can_clarify_without_role = intent == "clarify" and not decision.targets
+        if intent == "unsupported" or (not roles and not can_clarify_without_role):
+            _logger.info("未匹配到可用角色")
+            return RouteResult(status="unsupported", intent="unsupported", message=_NO_MATCH)
+        if intent == "clarify" or decision.question:
+            _logger.info("意图待澄清")
+            return RouteResult(
+                status="clarify", intent="clarify", message=decision.question or _CLARIFY
+            )
+        if intent == "execution":
+            _logger.warning("匹配角色未接入执行工具")
+            return RouteResult(
+                status="unavailable",
+                intent=intent,
+                roles=roles,
+                message="已匹配相关角色，但当前未接入执行工具，无法实际修改文件或运行命令。",
+            )
+
+        if models is not None and not all(role in models for role in roles):
+            _logger.warning("未为全部匹配角色提供模型")
+            return RouteResult(
+                status="unavailable",
+                intent=intent,
+                roles=roles,
+                message="部分匹配角色未配置模型，未调用任何角色。",
+            )
+        replies: list[str] = []
+        try:
+            agents = [
+                get_agent(role, self._model if models is None else models[role]) for role in roles
+            ]
+            for role, agent in zip(roles, agents, strict=True):
+                result = agent.invoke(
+                    {"messages": [*previous, HumanMessage(content=text)]}, context=context
+                )
+                answer = result["messages"][-1]
+                if not isinstance(answer, AIMessage) or not answer.text.strip():
+                    _logger.error("角色未返回有效文本")
+                    return RouteResult(
+                        status="error", intent=intent, roles=roles, message="角色答复不完整。"
+                    )
+                replies.append(
+                    f"【{role.value}】\n{answer.text}" if len(roles) > 1 else answer.text
+                )
+        except Exception:
+            return RouteResult(
+                status="error", intent=intent, roles=roles, message="角色调用失败，未获得完整答复。"
+            )
+        _logger.info("意图路由完成 | 角色数=%d", len(roles))
+        return RouteResult(
+            status="routed",
+            intent=intent,
+            summary=decision.summary,
+            roles=roles,
+            message="\n\n".join(replies),
+        )
+
+
+_lock = Lock()
+_router: IntentRouter | None = None
+
+
+def get_router(model: BaseChatModel) -> IntentRouter:
+    """获取进程内共享的路由服务，复用首次传入的识别模型实例。"""
+    global _router
+    if not isinstance(model, BaseChatModel):
+        raise TypeError("请传入 LangChain 聊天模型实例")
+    with _lock:
+        if _router is None:
+            with log_operation(_logger, "初始化意图路由"):
+                _router = IntentRouter(model)
+        elif _router._model is not model:
+            raise ValueError("意图路由已绑定其他模型，请复用首次传入的模型实例")
+        return _router

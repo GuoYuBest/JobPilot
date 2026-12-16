@@ -8,6 +8,8 @@
 
 [角色测试](test_role_agents.py)用 LangChain 模拟聊天模型检查五个 Agent 的系统消息、规则即时更新、并发项目隔离、单例复用和日志脱敏。另用只提供项目名称的临时仓库验证[共享规则](../core/roles/prompts/README.md)可以跨项目复用，且每个角色只收到对应的指令。[项目资料测试](test_project_context.py)覆盖默认文档选择、路径校验、缺失文件和大小限制。实际模型的回答质量需要单独评估。
 
+[意图路由测试](test_intent_router.py)使用模拟的结构化输出和 JSON 文本，验证五个角色的实际调用、历史消息和项目资料隔离、多角色去重、未知角色及错误能力拦截、澄清、执行限制、模型异常与日志脱敏。模拟结果不能衡量真实模型的意图识别准确率。
+
 在项目根目录运行 `uv sync --locked` 和 `uv run pytest`。代码检查使用 `uv run ruff format --check backend core tests`、`uv run ruff check backend core tests` 和 `uv run mypy`。
 
 [业务验收清单](acceptance.md)记录下列待实现的产品行为，数据库测试通过不代表这些场景已验收。

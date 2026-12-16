@@ -6,13 +6,19 @@
 
 [prompts/](prompts/README.md) 分别维护五份专属提示词和共享规则。[角色配置](role_prompts.py)按职责选取共享规则，例如 `ROLE_PROMPTS[Role.PROJECT_MANAGER]` 只包含项目经理的专属指令和公共规则。调用时，LangChain 的 `dynamic_prompt` 中间件将本次读取的项目资料拼入同一条系统消息。修改项目文档后，再次调用已有 Agent 即可生效。
 
-| 角色 | 调用标识 | 职责和交付内容 |
-| --- | --- | --- |
-| 项目经理 | `project_manager` | 澄清需求，明确验收标准、任务依赖和建议分工 |
-| 后端开发工程师 | `backend_developer` | 设计服务接口、业务逻辑和存储，说明错误语义、兼容性和自测情况 |
-| 前端开发工程师 | `frontend_developer` | 设计页面交互和接口对接，检查加载、空结果、异常和重试状态 |
-| 测试工程师 | `test_engineer` | 独立设计测试用例，报告执行情况和缺陷复现步骤 |
-| 代码审查员 | `code_reviewer` | 只读审查给定改动，按影响列出问题、位置、证据和修复建议 |
+| 角色 | 调用标识 | 能力标识 | 职责和交付内容 |
+| --- | --- | --- | --- |
+| 项目经理 | `project_manager` | `requirements` | 澄清需求，明确验收标准、任务依赖和建议分工 |
+| 后端开发工程师 | `backend_developer` | `backend` | 设计服务接口、业务逻辑和存储，说明错误语义、兼容性和自测情况 |
+| 前端开发工程师 | `frontend_developer` | `frontend` | 设计页面交互和接口对接，检查加载、空结果、异常和重试状态 |
+| 测试工程师 | `test_engineer` | `testing` | 独立设计测试用例，报告执行情况和缺陷复现步骤 |
+| 代码审查员 | `code_reviewer` | `review` | 只读审查给定改动，按影响列出问题、位置、证据和修复建议 |
+
+## 角色注册
+
+只读注册表 `ROLE_REGISTRY` 以 `Role` 为键。[意图路由](../intent/README.md)使用角色标识、`capability` 和 `description` 判断职责范围。完整的 `prompt` 由对应 Agent 使用，`ROLE_PROMPTS` 从注册表生成。能力标识不授予工具权限。
+
+新增角色时，在 [prompts/](prompts/README.md) 编写专属指令，在[角色配置](role_prompts.py)中增加 `Role` 成员和对应的 `RoleDefinition`，写明能力标识、适用范围和明确的职责边界。同步更新角色测试和说明，重启进程后路由即可读取新角色，无需额外维护角色清单。
 
 ## 离线调用
 

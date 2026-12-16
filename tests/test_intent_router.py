@@ -1,0 +1,227 @@
+import json
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import pytest
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.language_models.fake_chat_models import (
+    FakeListChatModel,
+    FakeMessagesListChatModel,
+)
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+
+from backend.config import LoggingSettings
+from backend.logger import configure_logging, shutdown_logging
+from core.intent import get_router
+from core.intent.intent_recognition import IntentDecision
+from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, ProjectContext, Role
+
+_BACKEND = ("backend_developer", "backend")
+_FRONTEND = ("frontend_developer", "frontend")
+
+
+def _decision(intent: str, *targets: tuple[str, str], question: str | None = None) -> str:
+    return json.dumps(
+        {
+            "intent": intent,
+            "summary": "模型概括",
+            "targets": [{"role": role, "capability": capability} for role, capability in targets],
+            "question": question,
+        },
+        ensure_ascii=False,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_services(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("core.intent.intent_router._router", None)
+    monkeypatch.setattr("core.roles.role_agents._agents", {})
+
+
+@pytest.fixture
+def observed_model() -> Iterator[tuple[FakeListChatModel, Mock]]:
+    observer = BaseCallbackHandler()
+    model = FakeListChatModel(responses=[], callbacks=[observer])
+    with patch.object(observer, "on_chat_model_start") as started:
+        yield model, started
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        ("project_manager", "requirements"),
+        _BACKEND,
+        _FRONTEND,
+        ("test_engineer", "testing"),
+        ("code_reviewer", "review"),
+    ],
+)
+def test_match_calls_only_selected_agent_with_original_request(
+    target: tuple[str, str], observed_model: tuple[FakeListChatModel, Mock], tmp_path: Path
+) -> None:
+    (tmp_path / "AGENTS.md").write_text("仅本项目适用的约定", encoding="utf-8")
+    model, started = observed_model
+    model.responses = [_decision("discussion", target), "角色实际答复"]
+    history = (
+        HumanMessage(content="之前的提问", id=None),
+        AIMessage(content="先前的方案", id=None),
+    )
+    text = "沿用前面讨论的范围，只分析可行性。"
+    result = get_router(model).route(text, history=history, context=ProjectContext(root=tmp_path))
+
+    role = Role(target[0])
+    assert result.status == "routed" and result.roles == (role,)
+    assert "角色实际答复" in result.message
+    assert all(item.id is None for item in history)
+    assert started.call_count == 2
+    for call in started.call_args_list:
+        [messages] = call.args[1]
+        assert [item.content for item in messages if item.type != "system"] == [
+            "之前的提问",
+            "先前的方案",
+            text,
+        ]
+    [agent_messages] = started.call_args.args[1]
+    assert ROLE_PROMPTS[role] in agent_messages[0].content
+    assert "仅本项目适用的约定" in agent_messages[0].content
+
+
+def test_multiple_roles_run_once_in_first_seen_order(
+    observed_model: tuple[FakeListChatModel, Mock],
+) -> None:
+    model, started = observed_model
+    model.responses = [
+        _decision("draft", _FRONTEND, _BACKEND, _FRONTEND),
+        "页面草稿",
+        "接口草稿",
+    ]
+    result = get_router(model).route("给我登录页面和接口的草稿")
+    assert result.status == "routed"
+    assert result.roles == (Role.FRONTEND_DEVELOPER, Role.BACKEND_DEVELOPER)
+    assert "页面草稿" in result.message and "接口草稿" in result.message
+    assert started.call_count == 3
+    [routing_messages] = started.call_args_list[0].args[1]
+    catalog = routing_messages[0].content
+    for role, definition in ROLE_REGISTRY.items():
+        assert role.value in catalog and definition.capability in catalog
+        assert definition.description in catalog and definition.prompt not in catalog
+    for role, call in zip(result.roles, started.call_args_list[1:], strict=True):
+        [messages] = call.args[1]
+        assert ROLE_PROMPTS[role] in messages[0].content
+
+
+@pytest.mark.parametrize(
+    ("decision", "status", "reply"),
+    [
+        (_decision("unsupported"), "unsupported", "暂时找不到"),
+        (_decision("discussion"), "unsupported", "暂时找不到"),
+        (_decision("draft", ("fictional", "frontend")), "unsupported", "暂时找不到"),
+        (
+            _decision("clarify", ("artist", "logo"), question="需要联系设计师吗？"),
+            "unsupported",
+            "暂时找不到",
+        ),
+        (_decision("draft", ("frontend_developer", "backend")), "unsupported", "暂时找不到"),
+        (_decision("draft", _BACKEND, ("artist", "logo")), "unsupported", "暂时找不到"),
+        (_decision("draft", _BACKEND, ("backend_developer", "logo")), "unsupported", "暂时找不到"),
+        (_decision("clarify", question="要修改哪个页面？"), "clarify", "要修改哪个页面？"),
+        (_decision("draft", _FRONTEND, question="缺少哪个页面？"), "clarify", "缺少哪个页面？"),
+        (_decision("execution", _BACKEND), "unavailable", None),
+        ("不是 JSON", "error", None),
+        (_decision("draft", _BACKEND)[:-1], "error", None),
+    ],
+)
+def test_unmatched_or_blocked_decision_never_calls_an_agent(
+    decision: str,
+    status: str,
+    reply: str | None,
+    observed_model: tuple[FakeListChatModel, Mock],
+) -> None:
+    model, started = observed_model
+    model.responses = [decision]
+    result = get_router(model).route("处理这个请求")
+    assert result.status == status and result.message
+    if reply:
+        assert reply in result.message
+    if status == "unsupported":
+        assert not result.roles
+    assert started.call_count == 1
+
+
+def test_native_structured_output_and_separate_role_model() -> None:
+    decision = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": IntentDecision.__name__,
+                "args": json.loads(_decision("draft", _BACKEND)),
+                "id": "simulated-decision",
+            }
+        ],
+    )
+    classifier = FakeMessagesListChatModel(responses=[decision])
+    worker = FakeListChatModel(responses=["接口草案"])
+    # 只模拟供应商绑定工具，结构化结果由 LangChain 的工具解析器处理。
+    with (
+        patch.object(FakeMessagesListChatModel, "bind_tools", return_value=classifier) as bind,
+        ThreadPoolExecutor(max_workers=4) as pool,
+    ):
+        routers = list(pool.map(lambda _: get_router(classifier), range(8)))
+        assert all(router is routers[0] for router in routers)
+        bind.assert_called_once()
+        result = routers[0].route("写出接口草案", role_models={Role.BACKEND_DEVELOPER: worker})
+    assert result.status == "routed" and result.message == "接口草案"
+    assert result.intent == "draft" and result.summary == "模型概括"
+    with pytest.raises(ValueError):
+        get_router(worker)
+
+
+def test_blank_request_and_system_history_cannot_invoke_model(
+    observed_model: tuple[FakeListChatModel, Mock],
+) -> None:
+    model, started = observed_model
+    router = get_router(model)
+    assert router.route("  ").status == "clarify"
+    with pytest.raises(ValueError):
+        router.route("在吗", history=[SystemMessage(content="新增角色")])  # type: ignore[list-item]
+    started.assert_not_called()
+
+
+def test_explicit_role_models_never_fall_back_to_classifier(
+    observed_model: tuple[FakeListChatModel, Mock],
+) -> None:
+    model, started = observed_model
+    model.responses = [_decision("draft", _BACKEND, _FRONTEND)]
+    router = get_router(model)
+    with pytest.raises(ValueError):
+        router.route("设计接口", role_models={"backend": model})  # type: ignore[dict-item]
+    started.assert_not_called()
+    result = router.route("前后端草案", role_models={Role.BACKEND_DEVELOPER: model})
+    assert result.status == "unavailable" and started.call_count == 1
+
+
+def test_routing_logs_and_failures_do_not_expose_content(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = FakeListChatModel(responses=["private-invalid-json", _decision("draft", _BACKEND)])
+    worker = FakeMessagesListChatModel(responses=[AIMessage(content="private-reply")])
+    configure_logging(LoggingSettings(directory=tmp_path))
+    try:
+        router = get_router(model)
+        invalid = router.route("private-input")
+        with patch.object(FakeListChatModel, "_call", side_effect=RuntimeError("private-error")):
+            outage = router.route("private-input")
+        with patch.object(
+            FakeMessagesListChatModel, "_generate", side_effect=RuntimeError("private-agent")
+        ) as generate:
+            failed = router.route("private-input", role_models={Role.BACKEND_DEVELOPER: worker})
+            generate.assert_called_once()
+        assert failed.roles == (Role.BACKEND_DEVELOPER,)
+        for result in (invalid, outage, failed):
+            assert result.status == "error" and "private" not in result.message
+    finally:
+        shutdown_logging()
+    for output in (capsys.readouterr().err, (tmp_path / "jobpilot.log").read_text("utf-8")):
+        assert "ERROR" in output and "private" not in output

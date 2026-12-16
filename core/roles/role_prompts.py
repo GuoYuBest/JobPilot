@@ -1,6 +1,7 @@
-"""开发角色标识及其静态提示词。项目资料在每次调用时注入。"""
+"""开发角色注册表。每个角色的路由信息和静态提示词在此统一维护。"""
 
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
 
@@ -27,25 +28,56 @@ class Role(StrEnum):
     CODE_REVIEWER = "code_reviewer"
 
 
+@dataclass(frozen=True, slots=True)
+class RoleDefinition:
+    """能力标识和职责简介供意图识别使用，完整提示词仅供对应角色使用。"""
+
+    prompt: str = field(repr=False)
+    capability: str
+    description: str
+
+
 def _compose_prompt(instructions: str, *rules: str) -> str:
     """保留角色身份作为首句，按职责追加适用的规则。"""
     return "\n\n".join((instructions, COMMON_RULES, *rules))
 
 
-ROLE_PROMPTS: Mapping[Role, str] = MappingProxyType(
+ROLE_REGISTRY: Mapping[Role, RoleDefinition] = MappingProxyType(
     {
-        Role.PROJECT_MANAGER: _compose_prompt(PROJECT_MANAGER_PROMPT),
-        Role.BACKEND_DEVELOPER: _compose_prompt(
-            BACKEND_DEVELOPER_PROMPT, DEVELOPMENT_RULES, LOGGING_RULES, VERIFICATION_RULES
+        Role.PROJECT_MANAGER: RoleDefinition(
+            prompt=_compose_prompt(PROJECT_MANAGER_PROMPT),
+            capability="requirements",
+            description="项目经理负责软件需求分析、拆分、优先级和验收标准，不接收无法归类的请求。",
         ),
-        Role.FRONTEND_DEVELOPER: _compose_prompt(
-            FRONTEND_DEVELOPER_PROMPT, DEVELOPMENT_RULES, VERIFICATION_RULES
+        Role.BACKEND_DEVELOPER: RoleDefinition(
+            prompt=_compose_prompt(
+                BACKEND_DEVELOPER_PROMPT, DEVELOPMENT_RULES, LOGGING_RULES, VERIFICATION_RULES
+            ),
+            capability="backend",
+            description="后端开发工程师负责服务接口、业务逻辑、数据库和模型集成方案及代码草案。",
         ),
-        Role.TEST_ENGINEER: _compose_prompt(
-            TEST_ENGINEER_PROMPT, LOGGING_RULES, VERIFICATION_RULES
+        Role.FRONTEND_DEVELOPER: RoleDefinition(
+            prompt=_compose_prompt(
+                FRONTEND_DEVELOPER_PROMPT, DEVELOPMENT_RULES, VERIFICATION_RULES
+            ),
+            capability="frontend",
+            description="前端开发工程师负责网页、组件、交互和接口对接，不承接 Logo 等品牌设计。",
         ),
-        Role.CODE_REVIEWER: _compose_prompt(
-            CODE_REVIEWER_PROMPT, DEVELOPMENT_RULES, LOGGING_RULES, VERIFICATION_RULES
+        Role.TEST_ENGINEER: RoleDefinition(
+            prompt=_compose_prompt(TEST_ENGINEER_PROMPT, LOGGING_RULES, VERIFICATION_RULES),
+            capability="testing",
+            description="测试工程师负责测试方案、用例和测试代码草案，根据已有记录分析缺陷。",
+        ),
+        Role.CODE_REVIEWER: RoleDefinition(
+            prompt=_compose_prompt(
+                CODE_REVIEWER_PROMPT, DEVELOPMENT_RULES, LOGGING_RULES, VERIFICATION_RULES
+            ),
+            capability="review",
+            description="代码审查员只读审查提供的代码和改动，指出质量、规范与回归风险。",
         ),
     }
+)
+
+ROLE_PROMPTS: Mapping[Role, str] = MappingProxyType(
+    {role: definition.prompt for role, definition in ROLE_REGISTRY.items()}
 )

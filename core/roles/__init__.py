@@ -2,6 +2,6 @@
 
 from .project_context import ProjectContext
 from .role_agents import get_agent
-from .role_prompts import ROLE_PROMPTS, Role
+from .role_prompts import ROLE_PROMPTS, ROLE_REGISTRY, Role, RoleDefinition
 
-__all__ = ["ROLE_PROMPTS", "ProjectContext", "Role", "get_agent"]
+__all__ = ["ROLE_PROMPTS", "ROLE_REGISTRY", "ProjectContext", "Role", "RoleDefinition", "get_agent"]

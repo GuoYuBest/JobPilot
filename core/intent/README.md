@@ -1,0 +1,53 @@
+# 意图识别与角色路由
+
+本模块根据本轮原话和调用方提供的历史消息选择开发角色。只有候选角色和能力全部符合[注册表](../roles/role_prompts.py)时才分配任务。找不到合适角色时直接回复“暂时找不到能处理这项需求的 Agent。”项目经理只处理职责范围内的需求。
+
+## 调用方式
+
+在项目根目录运行 `uv sync --locked`。下面的示例使用 LangChain 模拟模型，依次提供识别结果、角色答复和未匹配结果，用来验证分派逻辑。
+
+```python
+import json
+
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+from core.intent import get_router
+
+decision = {
+    "intent": "discussion",
+    "summary": "讨论岗位查询接口的分页设计",
+    "targets": [{"role": "backend_developer", "capability": "backend"}],
+    "question": None,
+}
+unsupported = {"intent": "unsupported", "summary": "设计品牌图标", "targets": [], "question": None}
+model = FakeListChatModel(
+    responses=[json.dumps(decision), "建议采用游标分页。", json.dumps(unsupported)]
+)
+router = get_router(model)
+print(router.route("只讨论岗位查询接口的分页设计").message)
+print(router.route("请设计一个品牌 Logo").message)
+```
+
+实际调用时，传入支持结构化输出或能按要求返回 JSON 的 LangChain 聊天模型。进程内 `get_router(model)` 复用首次绑定的模型。使用 `router.route(text, history=..., context=..., role_models=...)` 可为本次请求指定以下参数。
+
+- `history` 接受与本次请求相关的 `HumanMessage` 和 `AIMessage` 序列。调用方负责选择历史，路由器不保存会话。只有历史能明确解释“按刚才的方案做”时才应继续匹配。
+- `context` 使用 [ProjectContext](../roles/README.md#按任务选择项目资料) 指定目标项目和模块。识别只使用角色简介、原话及历史。选中的角色按自己的规则读取项目资料，收到用户原话，不把模型生成的摘要当作新的授权或任务。
+- 默认由同一模型识别并回答，因此该模型须获准接收项目资料。若识别模型只用于分类，必须显式传入 `role_models`，例如 `{Role.BACKEND_DEVELOPER: backend_model}`。所有匹配角色都须有对应模型，其中每个模型对象须与该角色已绑定的实例一致。配置不完整时不会改用识别模型。
+
+## 结果与边界
+
+[RouteResult](intent_router.py) 的 `message` 可直接展示。`roles` 是通过核验的角色标识，不能作为执行证明。成功时 `summary` 保存模型对需求的简述，`intent` 区分方案讨论 `discussion` 和代码等草案 `draft`。
+
+| status | 处理方式 |
+| --- | --- |
+| `routed` | 全部匹配角色已独立答复。按首次出现顺序去重，每个角色只调用一次，不把前一个角色的答复传给后一个 |
+| `clarify` | 输入为空或需要澄清时返回问题，不调用角色 |
+| `unsupported` | 任务超出职责、没有目标、角色不存在或能力不符时返回固定提示。多角色中有一项不符也不分派 |
+| `unavailable` | 已识别对应角色，但缺少指定模型，或意图为 `execution`、需要实际操作。目前未接入 Codex 和执行工具 |
+| `error` | 识别或角色调用失败，返回不含原始异常的提示。不会改派或自动重试，先前角色可能已被调用 |
+
+## 实现说明
+
+[意图识别](intent_recognition.py)通过 `ChatPromptTemplate` 和 `MessagesPlaceholder` 组织输入，优先使用 `with_structured_output`。模型未实现该接口时使用 `PydanticOutputParser` 生成格式说明，配合 `StrOutputParser` 和 Pydantic 的 `model_validate_json` 严格解析完整对象，避免截断数据被补全后错误分派。识别失败不会切换模型重试。
+
+[路由器](intent_router.py)在调用 [get_agent](../roles/role_agents.py) 前逐项核对角色和能力。它能拒绝虚构标识和不匹配的组合，不能保证模型对每句话的语义判断正确。增加角色时按[角色注册说明](../roles/README.md#角色注册)修改注册表即可，无需增加路由分支。
