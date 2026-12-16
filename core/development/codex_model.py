@@ -82,6 +82,10 @@ class CodexChatModel(BaseChatModel):
             and self.settings.allow_writes
             and granted is self.role
         )
+        # 启用受管权限配置时，单独设置 --sandbox 可能仍沿用默认的只读权限。
+        sandbox, profile = (
+            ("workspace-write", ":workspace") if can_write else ("read-only", ":read-only")
+        )
         command = [
             executable,
             "exec",
@@ -91,7 +95,9 @@ class CodexChatModel(BaseChatModel):
             "--cd",
             str(_PROJECT_ROOT),
             "--sandbox",
-            "workspace-write" if can_write else "read-only",
+            sandbox,
+            "-c",
+            f'default_permissions="{profile}"',
             "--disable",
             "apps",
             "--disable",

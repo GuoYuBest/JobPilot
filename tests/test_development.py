@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 from collections.abc import Iterator
+from itertools import pairwise
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -47,6 +48,18 @@ def _read_options(cli: Mock, option: str) -> list[str]:
     return [args[args.index(option) + 1] for (args,), _ in cli.call_args_list]
 
 
+def _assert_permissions(cli: Mock, modes: list[str]) -> None:
+    assert _read_options(cli, "--sandbox") == modes
+    profiles = {"read-only": ":read-only", "workspace-write": ":workspace"}
+    for call, mode in zip(cli.call_args_list, modes, strict=True):
+        overrides = [
+            value
+            for flag, value in pairwise(call.args[0])
+            if flag == "-c" and value.startswith("default_permissions=")
+        ]
+        assert overrides == [f'default_permissions="{profiles[mode]}"']
+
+
 @pytest.fixture
 def cli(monkeypatch: pytest.MonkeyPatch) -> Iterator[Mock]:
     settings = DevelopmentSettings(enabled=True, allow_writes=True)
@@ -71,7 +84,7 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role)
     result = run_development(text, execute=True)
     assert result.status == "routed" and result.roles == (role,)
     assert result.message == "模拟执行回执"
-    assert _read_options(cli, "--sandbox") == ["read-only", "workspace-write"]
+    _assert_permissions(cli, ["read-only", "workspace-write"])
     for (args,), options in cli.call_args_list:
         assert args[1] == "exec" and "--model" not in args and "-m" not in args
         assert options["env"]["JOBPILOT_CODEX_CHILD"] == "1"
@@ -94,7 +107,7 @@ def test_writes_do_not_persist_across_calls_to_same_agent(cli: Mock) -> None:
     for request in ("修改接口", "讨论接口", "给出接口草稿"):
         assert run_development(request, execute=True).status == "routed"
     assert run_development("修改接口").status == "unavailable"
-    assert _read_options(cli, "--sandbox") == ["read-only", "workspace-write"] + ["read-only"] * 5
+    _assert_permissions(cli, ["read-only", "workspace-write"] + ["read-only"] * 5)
 
 
 def test_explicit_rerun_cannot_replay_cached_execution(cli: Mock) -> None:
@@ -107,7 +120,7 @@ def test_explicit_rerun_cannot_replay_cached_execution(cli: Mock) -> None:
             assert run_development("运行单元测试", execute=True).message == expected
     finally:
         set_llm_cache(previous)
-    assert _read_options(cli, "--sandbox") == ["read-only", "workspace-write"] * 2
+    _assert_permissions(cli, ["read-only", "workspace-write"] * 2)
 
 
 @pytest.mark.parametrize(
@@ -139,7 +152,7 @@ def test_incomplete_execution_stops_before_next_role(cli: Mock, reply: str, stat
 def test_read_only_target_blocks_entire_execution(cli: Mock, roles: tuple[Role, ...]) -> None:
     _set_replies(cli, _decision("execution", *roles))
     assert run_development("执行改动", execute=True).status == "unavailable"
-    assert _read_options(cli, "--sandbox") == ["read-only"]
+    _assert_permissions(cli, ["read-only"])
 
 
 def test_model_overrides_do_not_grant_writes(cli: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -150,14 +163,14 @@ def test_model_overrides_do_not_grant_writes(cli: Mock, monkeypatch: pytest.Monk
     assert run_development("讨论接口").message == "分析"
     assert run_development("修改接口", execute=True).status == "unavailable"
     assert _read_options(cli, "--model") == ["classifier", "worker", "classifier"]
-    assert _read_options(cli, "--sandbox") == ["read-only"] * 3
+    _assert_permissions(cli, ["read-only"] * 3)
 
 
 def test_unmatched_request_never_reaches_worker(cli: Mock) -> None:
     _set_replies(cli, _decision("unsupported"))
     result = run_development("请设计品牌 Logo", execute=True)
     assert result.status == "unsupported" and "暂时找不到" in result.message
-    assert _read_options(cli, "--sandbox") == ["read-only"]
+    _assert_permissions(cli, ["read-only"])
 
 
 @pytest.mark.parametrize("is_child", [False, True])
