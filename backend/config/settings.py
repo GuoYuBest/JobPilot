@@ -36,6 +36,12 @@ def _validate_url_without_credentials(url: HttpUrl) -> HttpUrl:
     return url
 
 
+def _validate_source_url(url: HttpUrl) -> HttpUrl:
+    if url.query is not None or url.fragment is not None:
+        raise ValueError("请使用不含查询参数和片段的公开来源链接")
+    return url
+
+
 def validate_collection_name(name: str) -> str:
     """配置文件和直接构造的数据库实例共用集合名规则。"""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
@@ -45,6 +51,7 @@ def validate_collection_name(name: str) -> str:
 
 type LocalPath = Annotated[Path, BeforeValidator(_resolve_local_path)]
 type WebUrl = Annotated[HttpUrl, AfterValidator(_validate_url_without_credentials)]
+type SourceUrl = Annotated[WebUrl, AfterValidator(_validate_source_url)]
 type Count = Annotated[int, Field(strict=True, gt=0)]
 type TimeoutSeconds = Annotated[Count, Field(le=86_400)]
 type CodexModel = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")]

@@ -10,14 +10,12 @@ from pydantic import (
     AfterValidator,
     BaseModel,
     ConfigDict,
-    HttpUrl,
     StringConstraints,
     TypeAdapter,
-    field_validator,
 )
 from qdrant_client import models
 
-from backend.config.settings import WebUrl
+from backend.config.settings import SourceUrl
 from backend.database import QdrantStore
 from backend.database.qdrant_store import PointId, normalize_point_id
 from backend.embedding import BgeEmbeddings
@@ -44,14 +42,7 @@ class JobDocument(BaseModel):
     title: _Text
     description: _Text
     city: _Text | None = None
-    source_url: WebUrl | None = None
-
-    @field_validator("source_url")
-    @classmethod
-    def _validate_source_url(cls, url: HttpUrl | None) -> HttpUrl | None:
-        if url is not None and (url.query is not None or url.fragment is not None):
-            raise ValueError("请使用不含查询参数和片段的公开岗位链接")
-        return url
+    source_url: SourceUrl | None = None
 
 
 def _read_job(document: Document, scope: dict[str, str]) -> JobDocument:

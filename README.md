@@ -2,7 +2,7 @@
 
 JobPilot 是面向个人求职者的 Web 项目。前端使用 TypeScript，后端使用 Python，AI 功能基于 LangChain 开发。目标是把分散在各个平台的职位汇成一个岗位库，让用户选定岗位和简历后，生成有项目依据的问候词，并通过支持的渠道一键投递。
 
-**当前阶段为后端开发。** [配置](backend/config/README.md)、[日志](backend/logger/README.md)、[Qdrant 向量数据库](backend/database/README.md)、[本机嵌入](backend/embedding/README.md)和[岗位语义检索](backend/retrieval/README.md)已支持 Python 调用。[本机大语言模型](backend/llm/README.md)提供 Ollama 的 Python 调用接口。求职业务的 Web 页面和 HTTP API 尚未实现，未接入真实求职账号或招聘平台。
+**当前阶段为后端开发。** [配置](backend/config/README.md)、[日志](backend/logger/README.md)、[通用 HTML 解析](backend/parser/README.md)、[Qdrant 向量数据库](backend/database/README.md)、[本机嵌入](backend/embedding/README.md)和[岗位语义检索](backend/retrieval/README.md)已支持 Python 调用。[本机大语言模型](backend/llm/README.md)提供 Ollama 的 Python 调用接口。求职业务的 Web 页面和 HTTP API 尚未实现，未接入真实求职账号或招聘平台。
 
 ## 开发入口
 

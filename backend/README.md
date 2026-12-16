@@ -10,6 +10,7 @@ AI 功能基于 LangChain 开发。模型只能生成建议或草稿，投递和
 
 - [config/](config/README.md) 通过 `get_settings()` 获取进程内共享的只读配置。统一填写 [settings.json](config/settings.json)。
 - [logger/](logger/README.md) 管理日志等级、控制台及文件输出、请求追踪、脱敏和按天归档。通过 `get_logger` 复用模块日志器。
+- [parser/](parser/README.md) 通过 `parse_html` 将已取得的 HTML 转为纯文本、Markdown、内容块和 JSON-LD 证据，不访问来源或写入数据库。
 - [database/](database/README.md) 提供 Qdrant 向量数据读写、过滤分页、相似度检索和 LangChain 文档接口，可通过 `open_store(settings)` 打开。
 - [embedding/](embedding/README.md) 通过 `open_embeddings(settings)` 共享本机中文 BGE 模型，为文档和查询生成向量。
 - [llm/](llm/README.md) 通过 `open_llm(settings)` 共享本机 Ollama 客户端，支持文本、流式和 Pydantic 结构化输出。

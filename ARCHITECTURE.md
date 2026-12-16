@@ -28,6 +28,7 @@ Web 前端位于 [frontend/](frontend/README.md)，其余业务模块位于 [bac
 | [日志](backend/logger/README.md) | 分级输出、请求追踪、操作计时、异常栈脱敏和按天清理 | 不记录用户正文、凭据或模型输入输出 |
 | [本机嵌入](backend/embedding/README.md) | 通过 LangChain 官方集成加载离线 BGE，校验输入长度和输出向量 | 不下载模型，不保存岗位或查询 |
 | [本机大语言模型](backend/llm/README.md) | 通过 LangChain 调用本机 Ollama，提供文本、流式和结构化输出 | 不决定业务事实，不执行工具或投递 |
+| [通用 HTML 解析](backend/parser/README.md) | 清洗传入的页面并保留正文结构、JSON-LD 和来源证据 | 不抓取页面、不推断岗位字段、不向量化或入库 |
 | [岗位检索](backend/retrieval/README.md) | 岗位快照向量化、严格新增，按模型和城市过滤后取相似岗位 | 不判断投递资格，不联系招聘平台 |
 | 岗位库 | 搜索计划、标准化、去重、时效、匹配理由 | 只读取职位信息，不能提交申请 |
 | 简历 | 简历版本、项目事实、附件校验和字段授权 | 原始文件与可供模型使用的事实分开 |

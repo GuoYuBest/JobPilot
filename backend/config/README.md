@@ -29,6 +29,8 @@
 
 Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在目录为基准。账号、密钥和会话凭据不得写入配置文件或网址。
 
+[SourceUrl](settings.py) 供 [HTML 解析](../parser/README.md)和[岗位快照](../retrieval/README.md)共用，在 `WebUrl` 基础上拒绝查询参数和片段。此约束仅用于公开来源，现有服务配置保持原校验规则。
+
 ## 开发专用 Codex
 
 `development` 只供[开发入口](../../core/development/README.md)使用，复用本机 Codex 登录状态，独立于求职业务的 `llm` 和 `embedding`。读取配置不会启动 Codex。
