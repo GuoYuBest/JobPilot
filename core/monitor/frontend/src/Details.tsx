@@ -35,11 +35,12 @@ import {
 } from './labels'
 import type { Step, Trace } from './trace'
 
-export function CopyId({ id }: { id: string }) {
+export function CopyButton({ text, label, requestId = false }: { text: string; label: string; requestId?: boolean }) {
   const [state, setState] = useState('')
   async function copy() {
+    setState('复制中')
     try {
-      await navigator.clipboard.writeText(id)
+      await navigator.clipboard.writeText(text)
       setState('已复制')
     } catch {
       setState('请手动复制')
@@ -47,11 +48,21 @@ export function CopyId({ id }: { id: string }) {
     window.setTimeout(() => setState(''), 1500)
   }
   return (
-    <button className="id-copy" title={id} aria-label="复制请求 ID" onClick={() => void copy()}>
-      {state || '#' + id.slice(0, 8)}
+    <button
+      className={requestId ? 'id-copy' : 'outline'}
+      title={requestId ? text : label}
+      aria-label={label}
+      disabled={state === '复制中'}
+      onClick={() => void copy()}
+    >
+      <span aria-live="polite">{state || (requestId ? '#' + text.slice(0, 8) : label)}</span>
       {state === '已复制' ? <Check size={14} /> : <Copy size={14} />}
     </button>
   )
+}
+
+export function CopyId({ id }: { id: string }) {
+  return <CopyButton text={id} label="复制请求 ID" requestId />
 }
 
 export function StatePill({ trace }: { trace: Trace }) {

@@ -39,6 +39,7 @@ _MESSAGES = {
     "agent.started": "已调用 Agent，开始处理",
     "agent.conflict": "角色已绑定其他模型",
     "agent.empty": "角色未返回有效文本",
+    "agent.plan.failed": "项目经理建议格式、验证依据或任务依赖无效",
     "model.completed": "模型调用完成",
     "model.failed": "模型调用失败",
     "chain.completed": "链执行完成",

@@ -30,6 +30,7 @@
 | `request.tracking.failed`、`request.failed` | 分别表示请求编号或日志核对失败、开发入口处理异常。只展示固定说明，日志文件不可写时需查看入口回执 |
 | `intent.matched` | `intent` 给出识别结果，每个 `role` 代表一个候选角色 |
 | `agent.started` | `role` 代表实际开始处理的角色。仅出现创建或复用事件的角色不计入调用 |
+| `agent.plan.failed` | [工作台需求建议](../../intent/README.md#工作台需求建议)未通过后端校验。沿用固定事件说明和脱敏字段，不展示建议原文 |
 | `execution.silent` | 授权执行仍在观察，`role` 标识角色，`elapsed_ms` 为本段静默时长。可在事件日志筛选 WARNING |
 | `stream.failed` | 授权执行的输入或事件通道中断。与跳过单条坏事件的 `stream.warning` 分开显示 |
 | `tool.started`、`tool.completed`、`tool.failed`、`tool.unconfirmed` | `tool` 是工具类型，`tool_name` 是可核实的程序名或工具名，例如 `git`、`read_file`。按事件区分开始、完成、失败、结果未确认，保留可用的 `item_id`、`exit_code` 和 `file_count` |

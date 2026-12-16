@@ -21,7 +21,8 @@ from backend.config import DevelopmentLogSettings, DevelopmentSettings
 from core.development import ChatRequest, run_development
 from core.development.__main__ import main
 from core.development.execution_monitor import run_execution
-from core.intent import ExecutionReport
+from core.development.task_schedule import TaskSchedule
+from core.intent import ExecutionReport, WorkProposal
 from core.intent.intent_recognition import Intent, IntentDecision, Target
 from core.logger import configure_llm_logging, shutdown_llm_logging
 from core.logger.codex_events import CodexEvents
@@ -37,6 +38,11 @@ _CHECK = {
     "reason": "底层 JSON 解析会补全截断的回执",
     "verification": "模拟截断输入用例已验证，改用完整 JSON 校验",
 }
+
+_PLAN_REQUEST = (
+    "请项目经理只分析以下需求，保留限制与否定条件，不执行开发或测试。\r\n"
+    '原始需求 "private-original 列表需要按城市筛选，不要修改存储。"'
+)
 
 
 def _decision(intent: Intent, *roles: Role) -> str:
@@ -784,6 +790,22 @@ def test_read_only_reports_log_gap_without_granting_execution(
     _assert_permissions(cli, ["read-only", "read-only"])
 
 
+def test_scheduled_read_only_review_requires_tracking(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = DevelopmentSettings(
+        enabled=True,
+        auto_route=True,
+        logging=DevelopmentLogSettings(directory=tmp_path, level="WARNING"),
+    )
+    monkeypatch.setattr("backend.config._development", settings)
+    role = Role.CODE_REVIEWER
+    _set_replies(cli, _decision("discussion", role), "只读意见")
+    result = run_development(ChatRequest(text="核对改动"), expected_role=role)
+    assert result.status == "error" and "已停止调度" in result.message
+    _assert_permissions(cli, ["read-only", "read-only"])
+
+
 @pytest.mark.parametrize("failed_event", ["codex.requested", "request.finished"])
 def test_write_failure_at_execution_boundary_never_reports_success(
     cli: Mock, failed_event: str, monkeypatch: pytest.MonkeyPatch
@@ -827,6 +849,140 @@ def test_chat_rejects_nested_invocation(cli: Mock, monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("JOBPILOT_CODEX_CHILD", "1")
     assert run_development(ChatRequest(text="修改模块"), execute=True).status == "unavailable"
     cli.assert_not_called()
+
+
+def test_workbench_proposal_and_separate_task_handoffs(
+    cli: Mock, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    proposal = {
+        "goal": "按城市查看列表",
+        "scope": "private-scope 不要修改存储",
+        "acceptance": "只展示目标城市",
+        "questions": "",
+        "reverse": "现有列表需逐条查找",
+        "counterexample": "无匹配时为空",
+        "conflict": "保留原有条件",
+        "feasibility": "演示数据已有城市字段",
+        "comparison": "",
+        "ab": "",
+        "tasks": [
+            {
+                "title": "private-audit",
+                "role": "code_reviewer",
+                "priority": "P0",
+                "dependsOn": [2],
+                "acceptance": "核对范围",
+            },
+            {
+                "title": "private-filter",
+                "role": "backend_developer",
+                "priority": "P1",
+                "dependsOn": [],
+                "acceptance": "返回指定城市的记录",
+            },
+        ],
+    }
+    pm = Role.PROJECT_MANAGER
+    _set_replies(
+        cli,
+        _decision("discussion", pm),
+        json.dumps(proposal),
+        _decision("discussion", pm),
+        "普通回答",
+    )
+    result = run_development(_PLAN_REQUEST)
+    assert result.status == "routed" and result.roles == (pm,)
+    assert json.loads(result.message) == proposal and not result.reuse_reviews
+    assert "--output-schema" in cli.call_args.args[0]
+    schema = WorkProposal.model_json_schema(mode="serialization")
+    assert set(schema["required"]) == set(proposal)
+    assert "dependsOn" in schema["$defs"]["WorkTask"]["required"]
+    prompt = cli.call_args.kwargs["input"].decode()
+    assert "反向验证" in prompt and "A/B 测试" in prompt and "不要修改存储" in prompt
+    assert run_development("分析另一项需求").message == "普通回答"
+    assert "--output-schema" not in cli.call_args.args[0]
+    _assert_permissions(cli, ["read-only"] * 4)
+
+    schedule = TaskSchedule(result.message, confirmed=True)
+    assert [item.task_id for item in schedule.get_progress()] == [2, 1]
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        _completed("private-receipt"),
+        _decision("discussion", Role.CODE_REVIEWER),
+        "只读意见",
+    )
+    with pytest.raises(ValueError):
+        schedule.dispatch_task(2, "请开发")
+    with pytest.raises(ValueError):
+        schedule.dispatch_task(1, "只读核对")
+    assert cli.call_count == 4
+    implementation = schedule.dispatch_task(2, "请实现第二项筛选接口", execute=True)
+    assert implementation.request_id and implementation.status == "routed"
+    prompt = cli.call_args.kwargs["input"].decode()
+    assert "private-filter" in prompt and "private-scope" in prompt
+    assert "private-audit" not in prompt and "private-original" not in prompt
+    with pytest.raises(ValueError):
+        schedule.dispatch_task(1, "只读核对")
+    with pytest.raises(ValueError):
+        schedule.accept_task(2, "wrong")
+    schedule.accept_task(2, implementation.request_id)
+    with pytest.raises(ValueError):
+        schedule.dispatch_task(1, "请修改代码", execute=True)
+    assert cli.call_count == 6
+    review = schedule.dispatch_task(1, "请只读审查第一项")
+    assert review.status == "routed" and review.request_id
+    prompt = cli.call_args.kwargs["input"].decode()
+    assert "private-audit" in prompt and "private-receipt" not in prompt
+    schedule.accept_task(1, review.request_id)
+    assert all(item.status == "accepted" for item in schedule.get_progress())
+    assert len({result.request_id, implementation.request_id, review.request_id}) == 3
+    _assert_permissions(cli, ["read-only"] * 5 + ["workspace-write"] + ["read-only"] * 2)
+    assert "private-" not in (tmp_path / "llm.jsonl").read_text("utf-8") + capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "decision",
+    [
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        _decision("discussion", Role.PROJECT_MANAGER, Role.TEST_ENGINEER),
+        _decision("draft", Role.FRONTEND_DEVELOPER),
+    ],
+)
+def test_workbench_analysis_rejects_unexpected_targets(cli: Mock, decision: str) -> None:
+    _set_replies(cli, decision)
+    result = run_development("JobPilot 讨论 " + _PLAN_REQUEST, execute=True)
+    assert result.status == "unavailable"
+    _assert_permissions(cli, ["read-only"])
+
+
+@pytest.mark.parametrize(
+    "decision",
+    [
+        _decision("execution", Role.TEST_ENGINEER),
+        _decision("execution", Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER),
+        _decision("discussion", Role.BACKEND_DEVELOPER),
+    ],
+)
+def test_workbench_single_task_cannot_expand_or_switch_role(cli: Mock, decision: str) -> None:
+    _set_replies(cli, decision)
+    result = run_development("修改接口", expected_role=Role.BACKEND_DEVELOPER, execute=True)
+    assert result.status == "unavailable"
+    _assert_permissions(cli, ["read-only"])
+
+
+def test_invalid_workbench_answer_is_reported_without_body(
+    cli: Mock, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _set_replies(cli, _decision("discussion", Role.PROJECT_MANAGER), '{"goal":"private-plan"')
+    result = run_development(_PLAN_REQUEST)
+    assert result.status == "error" and cli.call_count == 2
+    update = EventFeed(tmp_path).read()
+    assert update and not update[2].skipped
+    event = next(item for item in update[2].events if item.event == "agent.plan.failed")
+    assert event.level == "ERROR" and event.request_id == result.request_id
+    logs = (tmp_path / "llm.jsonl").read_text("utf-8") + capsys.readouterr().err
+    assert "private-" not in result.message + logs + update[2].model_dump_json()
 
 
 def test_cli_traces_match_agent_lifecycle_and_tool_outcome_without_content(

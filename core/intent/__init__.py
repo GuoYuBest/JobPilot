@@ -2,5 +2,14 @@
 
 from .execution_report import ExecutionReport, ReuseCheck, ReuseReview
 from .intent_router import RouteResult, get_router
+from .work_plan import WorkProposal, WorkTask
 
-__all__ = ["ExecutionReport", "ReuseCheck", "ReuseReview", "RouteResult", "get_router"]
+__all__ = [
+    "ExecutionReport",
+    "ReuseCheck",
+    "ReuseReview",
+    "RouteResult",
+    "WorkProposal",
+    "WorkTask",
+    "get_router",
+]

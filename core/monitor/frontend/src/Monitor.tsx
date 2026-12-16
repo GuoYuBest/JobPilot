@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { Activity, useEffect, useRef, useState } from 'react'
 import {
   CalendarDays,
   CircleHelp,
@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react'
 import { History } from './History'
+import { Workbench } from './Workbench'
 import { CopyId, Details, Metrics, RequestOverview, StatePill } from './Details'
 import FlowPanel from './FlowPanel'
 import { LogPanel, allLogs, type LogFilter } from './LogPanel'
@@ -118,6 +119,7 @@ export function Monitor() {
   const { traces, connection, paused, setPaused, reconnect, data } = useEvents()
   const [pinned, setPinned] = useState(() => readRequestPin(window.location.hash))
   const [drawer, setDrawer] = useState(false)
+  const [planning, setPlanning] = useState(false)
   const [dark, setDark] = useState(() => localStorage.getItem('monitor-theme') === 'dark')
   const help = useRef<HTMLDialogElement>(null)
   const trace = selectTrace(traces, pinned)
@@ -126,11 +128,13 @@ export function Monitor() {
     url.hash = requestHash(id)
     window.history.replaceState(window.history.state, '', url)
     setPinned(id)
+    setPlanning(false)
     setDrawer(false)
   }
   useEffect(() => {
     const syncHash = () => {
       setPinned(readRequestPin(window.location.hash))
+      setPlanning(false)
       setDrawer(false)
     }
     window.addEventListener('hashchange', syncHash)
@@ -140,6 +144,17 @@ export function Monitor() {
   const retry = connection === 'retrying'
   const action = retry ? '重新连接' : paused ? '继续接收' : '暂停接收'
   const theme = dark ? '切换浅色' : '切换深色'
+  const waiting = planning && (connection === 'connecting' || paused)
+  const notice = (waiting || retry || unavailable || data.skipped > 0 || data.truncated) && (
+    <div className="notice" role="status">
+      {waiting &&
+        (paused ? '已暂停接收，进度保留在上次读取时。' : '正在读取日志快照，关联进度可能尚未更新。')}
+      {retry && '实时连接已断开，显示上次读取的记录。'}
+      {unavailable && '开发日志读取失败，请检查本机日志目录和读权限。'}
+      {data.truncated && '仅显示最近的事件，部分请求记录可能不完整。'}
+      {!!data.skipped && `已跳过 ${data.skipped} 条不符合格式的记录。`}
+    </div>
+  )
   useEffect(() => {
     const escape = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setDrawer(false)
@@ -150,13 +165,22 @@ export function Monitor() {
   return (
     <div className={'app' + (dark ? ' dark' : '') + (drawer ? ' drawer' : '')}>
       <header>
-        <button className="icon-button mobile" aria-label="请求历史" onClick={() => setDrawer(true)}>
-          <Menu />
-        </button>
+        {!planning && (
+          <button className="icon-button mobile" aria-label="请求历史" onClick={() => setDrawer(true)}>
+            <Menu />
+          </button>
+        )}
         <img width="34" height="34" src={mark} alt="" />
         <b>JobPilot</b>
         <span className="divider" />
-        <strong>Agent 监测台</strong>
+        <nav className="switch views" aria-label="工作台视图">
+          <button aria-pressed={!planning} onClick={() => setPlanning(false)}>
+            Agent 监测台
+          </button>
+          <button aria-pressed={planning} onClick={() => setPlanning(true)}>
+            开发工作台
+          </button>
+        </nav>
         <div className={'connection ' + connection} aria-live="polite">
           <i />
           {connectionLabels[connection]}
@@ -191,48 +215,46 @@ export function Monitor() {
           {dark ? <Sun /> : <Moon />}
         </button>
       </header>
-      {drawer && <button className="backdrop" aria-label="收起请求历史" onClick={() => setDrawer(false)} />}
-      <History
-        traces={traces}
-        count={data.events.length}
-        current={trace?.id}
-        pinned={pinned !== undefined}
-        select={selectRequest}
-        close={() => setDrawer(false)}
-      />
-      <main key={trace?.id}>
-        {(retry || unavailable || data.skipped > 0 || data.truncated) && (
-          <div className="notice" role="status">
-            {retry && '实时连接已断开，显示上次读取的记录。'}
-            {unavailable && '开发日志读取失败，请检查本机日志目录和读权限。'}
-            {data.truncated && '仅显示最近的事件，部分请求记录可能不完整。'}
-            {!!data.skipped && `已跳过 ${data.skipped} 条不符合格式的记录。`}
-          </div>
-        )}
-        {trace ? (
-          <RequestView trace={trace} />
-        ) : pinned === null || (pinned !== undefined && connection === 'connected' && !unavailable) ? (
-          <div className="empty" role="status">
-            <FileClock size={36} />
-            <h2>{pinned === null ? '请求链接无效' : '当前日志窗口内未找到此请求'}</h2>
-            <p>{pinned === null ? '请检查链接中的请求编号。' : '请核对完整编号，或等待新的日志事件。'}</p>
-            <button className="outline" onClick={() => selectRequest()}>
-              <Radio size={15} />
-              返回最新请求
-            </button>
-          </div>
-        ) : (
-          <div className="empty">
-            <FileClock size={36} />
-            <h2>{unavailable ? '无法读取开发日志' : emptyLabels[connection]}</h2>
-            <p>页面只展示经 JobPilot 开发入口处理的请求，包含从 Codex 对话转入的开发需求。</p>
-            <button className="outline" onClick={reconnect}>
-              <RefreshCw size={15} />
-              重新连接
-            </button>
-          </div>
-        )}
-      </main>
+      <Activity mode={planning ? 'visible' : 'hidden'}>
+        <Workbench traces={traces} notice={notice} openRequest={selectRequest} />
+      </Activity>
+      <Activity mode={planning ? 'hidden' : 'visible'}>
+        {drawer && <button className="backdrop" aria-label="收起请求历史" onClick={() => setDrawer(false)} />}
+        <History
+          traces={traces}
+          count={data.events.length}
+          current={trace?.id}
+          pinned={pinned !== undefined}
+          select={selectRequest}
+          close={() => setDrawer(false)}
+        />
+        <main key={trace?.id}>
+          {notice}
+          {trace ? (
+            <RequestView trace={trace} />
+          ) : pinned === null || (pinned !== undefined && connection === 'connected' && !unavailable) ? (
+            <div className="empty" role="status">
+              <FileClock size={36} />
+              <h2>{pinned === null ? '请求链接无效' : '当前日志窗口内未找到此请求'}</h2>
+              <p>{pinned === null ? '请检查链接中的请求编号。' : '请核对完整编号，或等待新的日志事件。'}</p>
+              <button className="outline" onClick={() => selectRequest()}>
+                <Radio size={15} />
+                返回最新请求
+              </button>
+            </div>
+          ) : (
+            <div className="empty">
+              <FileClock size={36} />
+              <h2>{unavailable ? '无法读取开发日志' : emptyLabels[connection]}</h2>
+              <p>页面只展示经 JobPilot 开发入口处理的请求，包含从 Codex 对话转入的开发需求。</p>
+              <button className="outline" onClick={reconnect}>
+                <RefreshCw size={15} />
+                重新连接
+              </button>
+            </div>
+          )}
+        </main>
+      </Activity>
       <dialog ref={help} aria-label="使用说明">
         <div className="panel-bar">
           <h2>监测台使用说明</h2>
@@ -241,6 +263,12 @@ export function Monitor() {
           </button>
         </div>
         <article>
+          <h3>准备开发任务</h3>
+          <p>
+            在开发工作台查看关键步骤，点“定位步骤”补充缺失内容或核对关联请求。记录验证依据后仍需人工核实。
+            确认需求后编辑任务和前置依赖。材料需手动交给项目对话，执行须另行授权。
+            工作台只在当前页面保留草稿。凭回执中的完整请求编号查看监测记录。
+          </p>
           <h3>查看一次开发请求</h3>
           <p>
             默认跟随最新请求。点击历史记录可固定查看，点击历史栏的天线图标恢复跟随。暂停接收只影响当前页面。

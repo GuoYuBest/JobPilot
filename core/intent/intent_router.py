@@ -14,6 +14,7 @@ from core.roles import ROLE_REGISTRY, ProjectContext, Role, get_agent
 
 from .execution_report import ExecutionReport, ReuseReview
 from .intent_recognition import Intent, IntentDecision, build_recognizer
+from .work_plan import WorkProposal, is_plan_request
 
 _NO_MATCH = "暂时找不到能处理这项需求的 Agent。"
 _CLARIFY = "请说明具体需求和希望得到的结果。"
@@ -94,6 +95,7 @@ class IntentRouter:
         context: ProjectContext | None = None,
         role_models: Mapping[Role, BaseChatModel] | None = None,
         allow_execution: bool = False,
+        expected_role: Role | None = None,
     ) -> RouteResult:
         """处理一条用户消息。历史属于当前请求，不写入单例。"""
         if not text.strip():
@@ -132,6 +134,22 @@ class IntentRouter:
             )
         for role in roles:
             log_event("intent.matched", "已匹配候选角色", intent=intent, role=role)
+        # 工作台约束只缩小允许范围。分类结果仍须通过角色注册表和下方的执行授权检查。
+        is_analysis = is_plan_request(text)
+        if (is_analysis and (roles != (Role.PROJECT_MANAGER,) or intent == "execution")) or (
+            expected_role is not None
+            and (
+                roles != (expected_role,)
+                or (intent == "execution") != ROLE_REGISTRY[expected_role].can_execute
+            )
+        ):
+            log_event("intent.blocked", "工作台角色或操作不匹配", level=logging.WARNING)
+            return RouteResult(
+                status="unavailable",
+                intent=intent,
+                roles=roles,
+                message="识别结果与工作台要求的角色或操作不符，未调用任何角色。",
+            )
         if intent == "execution" and (
             allow_execution is not True
             or models is None
@@ -175,11 +193,30 @@ class IntentRouter:
                         "configurable": {
                             "jobpilot_execution_role": role if intent == "execution" else None,
                             "jobpilot_request_id": request_id,
+                            "jobpilot_work_plan": is_analysis,
                         }
                     },
                 )
                 answer = result["messages"][-1]
                 reply = answer.text if isinstance(answer, AIMessage) else ""
+                if is_analysis:
+                    try:
+                        proposal = WorkProposal.model_validate_json(reply)
+                    except ValidationError:
+                        log_event(
+                            "agent.plan.failed",
+                            "需求建议格式、验证依据或任务依赖无效",
+                            role=role,
+                            level=logging.ERROR,
+                            exc_info=True,
+                        )
+                        return RouteResult(
+                            status="error",
+                            intent=intent,
+                            roles=roles,
+                            message="项目经理建议无效，请核对字段、验证依据和任务依赖。未启动开发。",
+                        )
+                    reply = proposal.model_dump_json(by_alias=True)
                 if intent == "execution":
                     report = _read_execution_report(reply, role)
                     reply = report.message

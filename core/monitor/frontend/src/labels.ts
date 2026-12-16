@@ -1,6 +1,6 @@
 import type { LogEvent, State, Step, Trace } from './trace'
 
-const roles: Record<string, string> = {
+export const roles: Record<string, string> = {
   backend_developer: '后端开发',
   frontend_developer: '前端开发',
   project_manager: '项目经理',

@@ -1,0 +1,244 @@
+.switch.views {
+  height: 35px;
+}
+.views button {
+  font-size: 14px;
+}
+.workbench {
+  grid-column: 1 / -1;
+  padding-block: 22px;
+}
+.plan-frame {
+  width: min(1060px, 100%);
+  margin: 0 auto;
+}
+.workbench small,
+.plan-stage > .summary span {
+  color: var(--sub);
+  font-size: 13px;
+}
+.plan-progress {
+  margin: 16px 0;
+}
+.plan-progress ol {
+  list-style: none;
+  margin: 0;
+  padding: 16px 8px 13px;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(90px, 1fr);
+  overflow-x: auto;
+}
+.plan-progress li {
+  display: grid;
+  position: relative;
+  justify-items: center;
+  color: var(--sub);
+  font-size: 13px;
+}
+.plan-progress li:not(:first-child)::before {
+  content: '';
+  position: absolute;
+  height: 2px;
+  width: calc(100% - 34px);
+  top: 11px;
+  right: calc(50% + 17px);
+  background: var(--line);
+}
+.plan-progress li > span {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-bottom: 5px;
+  border-radius: 50%;
+  font-weight: 650;
+  background: var(--wash, var(--hover));
+  color: var(--tone, var(--sub));
+}
+.plan-progress li[aria-current] > span {
+  background: var(--primary);
+  color: var(--card);
+  box-shadow: 0 0 0 4px var(--accent);
+}
+.plan-progress li[aria-current] strong,
+.plan-progress .row strong {
+  color: var(--primary);
+}
+.plan-progress li:is(.blocked, .failed) small {
+  color: var(--tone);
+  font-weight: 600;
+}
+.plan-progress .row {
+  border-top: 1px solid var(--line);
+  padding: 9px 16px;
+  gap: 16px;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+.plan-progress .row strong {
+  margin-right: 12px;
+}
+.plan-progress .outline {
+  flex: none;
+}
+.plan-steps {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  margin: 16px 0;
+}
+.plan-steps button {
+  background: var(--card);
+  color: var(--sub);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  font-weight: 600;
+  padding: 12px 16px;
+}
+.plan-steps button[aria-current] {
+  border-color: var(--ring);
+  color: var(--primary);
+  background: var(--selected);
+}
+.plan-steps button:enabled:hover {
+  border-color: var(--primary);
+}
+.plan-steps small {
+  margin-left: auto;
+  font-weight: 400;
+}
+.workbench button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.plan-stage,
+.plan-body,
+.draft-fields,
+.task-fields,
+.workbench label {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+.plan-stage,
+.plan-body {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+.workbench .panel-bar {
+  padding-inline: 18px;
+}
+.plan-body,
+.draft-fields {
+  margin: 0;
+  padding: 16px 18px;
+}
+.plan-body {
+  gap: 10px;
+}
+.plan-body .row {
+  flex-wrap: wrap;
+}
+.plan-body .row > :last-child {
+  margin-left: auto;
+}
+.plan-body .row > strong {
+  flex: 1;
+}
+.draft-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 20px;
+}
+.task-fields {
+  grid-template-columns: minmax(0, 1fr) 170px 115px;
+}
+.workbench label,
+.workbench summary {
+  color: var(--sub);
+  font-size: 13px;
+  font-weight: 500;
+  gap: 6px;
+}
+.workbench textarea,
+.workbench select,
+.workbench input:not([type='checkbox']) {
+  display: block;
+  padding: 8px 10px;
+  background: var(--soft);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  width: 100%;
+  min-width: 0;
+  font-family: inherit;
+  font-weight: 400;
+  font-size: 14px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.workbench textarea::placeholder,
+.workbench input::placeholder {
+  color: var(--sub);
+  opacity: 0.86;
+}
+.workbench :is(textarea, input, select, summary):focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+.workbench summary {
+  cursor: pointer;
+  color: var(--primary);
+}
+.workbench details textarea {
+  margin-block: 10px;
+}
+.workbench label.dependency,
+.workbench .tracking label {
+  display: flex;
+  align-items: center;
+}
+.dependency {
+  padding-top: 6px;
+  cursor: pointer;
+  accent-color: var(--primary);
+}
+.tracking {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.tracking label {
+  white-space: nowrap;
+  flex: 1 0 285px;
+  max-width: 420px;
+}
+.tracking small {
+  flex: 1 1 320px;
+}
+.plan-action {
+  color: var(--card);
+  background: var(--primary);
+  padding: 9px 16px;
+  border-radius: 8px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.plan-action:hover:enabled {
+  filter: brightness(1.1);
+}
+.analysis-dialog {
+  width: min(720px, 90vw);
+  max-width: none;
+}
+.analysis-dialog textarea {
+  font-family: var(--mono);
+}
+@media (max-width: 1000px) {
+  .plan-steps button {
+    padding-inline: 10px;
+  }
+  .workbench .panel-bar {
+    padding-inline: 14px;
+  }
+}

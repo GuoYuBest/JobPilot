@@ -47,6 +47,20 @@ print(router.route("请设计一个品牌 Logo").message)
 | `unavailable` | 缺少指定模型、授权不足、开发入口关闭或角色报告执行受阻 |
 | `error` | 识别或调用失败、执行失败或回执无效。不会改派或自动重试，先前角色可能已执行部分操作 |
 
+## 工作台需求建议
+
+[分析请求](../monitor/frontend/src/work-plan.ts)的固定首行是「请项目经理只分析以下需求，保留限制与否定条件，不执行开发或测试。」。可带原有的「JobPilot 讨论」前缀。只检查本轮首行，历史和正文不触发此格式。分类仍需匹配项目经理单一角色和只读意图。未匹配、要求澄清或服务异常沿用原有状态。
+
+成功时 `RouteResult.message` 为一份可导入的 [WorkProposal](work_plan.py) JSON。字段均为字符串，另有 `tasks` 数组。
+
+- `goal`、`scope`、`acceptance` 记录目标、限制与验收标准。另需 `reverse`、`counterexample`、`conflict`、`feasibility` 四项依据。方案对比 `comparison` 和 A/B 设计 `ab` 不适用时传空字符串。字段齐全无法证明分析成立或实验已经执行。
+- `questions` 为空表示没有列出的待澄清问题。存在问题时可留空未知字段，但 `tasks` 必须为空。空任务可以作为草稿，不能用于调度。
+- 每项只含 `title`、`role`、`priority`、`dependsOn` 和 `acceptance`。角色复用 `Role`，编号从 1 起对应数组位置。前置编号须为不重复的整数，拒绝缺失、自依赖及环。用标准库 `graphlib.TopologicalSorter` 验证并释放就绪项，`heapq` 每步优先选 P0、P1、P2，同级按原编号。调用 `get_task_order()` 获取顺序，不改写任务或引用。
+
+沿用 LangChain 的 `ChatPromptTemplate`、`MessagesPlaceholder`、`create_agent` 和请求级 `configurable`。当前 CLI 模型未实现 `bind_tools`，无法直接使用 `BaseChatModel.with_structured_output`。复用已有 CLI 输出模式和 Pydantic 完整 JSON 校验，避免宽松解析补齐截断答复。无效建议返回 `error`，只记录 `agent.plan.failed`，不在日志中保存原文或建议。输入为对话与 JSON，无文档加载、HTML 转换、切分或检索步骤。
+
+建议不授予执行权限。[逐项交接](../development/README.md#工作台逐项交接)传入的 `expected_role` 只能进一步限制分类结果。普通分派省略该参数，继续支持多角色。
+
 ## 执行回执
 
 执行模型按 [ExecutionReport](execution_report.py) 返回完整 JSON。`message` 说明实际改动、验证结果和未完成项。只有 `completed` 且 `reuse_review` 通过校验才能继续下一角色。下例为虚构回执。

@@ -2,6 +2,8 @@
 
 在本机查看[开发入口](../development/README.md)写入的[开发 LLM 日志](../logger/README.md)。[Python 服务](backend/README.md)在同一端口提供[TypeScript 页面](frontend/README.md)和事件接口。监测台仅观察已有调用，不创建 Agent、不发起或重试任务、不访问业务日志和 Qdrant。
 
+顶部可切换到[开发工作台](frontend/README.md#在开发工作台整理计划)，在当前页面整理需求、记录验证依据、编排任务并按请求编号查看回执。草稿刷新后清空。分析与任务材料由用户手动交接，页面确认不授予开发权限。
+
 ## 启动
 
 在项目根目录使用 Python 3.12、uv、Node.js 24 和 npm。第一次使用或更新依赖后执行以下命令。

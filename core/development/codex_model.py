@@ -16,7 +16,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import ensure_config
 
 from backend.config import DevelopmentSettings
-from core.intent import ExecutionReport
+from core.intent import ExecutionReport, WorkProposal
 from core.logger import is_current_request, is_request_tracked, log_event
 from core.logger.codex_events import CodexEvents
 from core.roles import ROLE_REGISTRY, Role
@@ -148,10 +148,16 @@ class CodexChatModel(BaseChatModel):
         prompt = _INSTRUCTIONS + instructions + "\n" + get_buffer_string(messages, format="xml")
         with TemporaryDirectory(prefix="jobpilot-codex-") as directory:
             output = Path(directory) / "reply.txt"
-            if can_write:
-                schema = Path(directory) / "execution-report.json"
+            is_analysis = (
+                self.role is Role.PROJECT_MANAGER and config.get("jobpilot_work_plan") is True
+            )
+            if can_write or is_analysis:
+                output_model = ExecutionReport if can_write else WorkProposal
+                schema = Path(directory) / (
+                    "execution-report.json" if can_write else "work-plan.json"
+                )
                 schema.write_text(
-                    json.dumps(ExecutionReport.model_json_schema(mode="serialization")),
+                    json.dumps(output_model.model_json_schema(mode="serialization")),
                     encoding="utf-8",
                 )
                 command.extend(["--output-schema", str(schema)])
