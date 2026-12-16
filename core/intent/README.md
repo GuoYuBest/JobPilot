@@ -33,11 +33,11 @@ print(router.route("请设计一个品牌 Logo").message)
 - `history` 接受与本次请求相关的 `HumanMessage` 和 `AIMessage` 序列。调用方负责选择历史，路由器不保存会话。只有历史能明确解释“按刚才的方案做”时才应继续匹配。
 - `context` 使用 [ProjectContext](../roles/README.md#按任务选择项目资料) 指定目标项目和模块。识别只使用角色简介、原话及历史。选中的角色按自己的规则读取项目资料，收到用户原话，不把模型生成的摘要当作新的授权或任务。
 - 默认由同一模型识别并回答，因此该模型须获准接收项目资料。若识别模型只用于分类，必须显式传入 `role_models`，例如 `{Role.BACKEND_DEVELOPER: backend_model}`。所有匹配角色都须有对应模型，其中每个模型对象须与该角色已绑定的实例一致。配置不完整时不会改用识别模型。
-- 实际执行使用[开发入口](../development/README.md)。通用路由默认 `allow_execution=False`。可信宿主只有在本次请求已获授权，且明确提供能处理执行回执的 `role_models` 时才可启用。所有目标角色都必须在注册表中允许执行。只有 `execution` 请求会通过 LangChain 的 `configurable` 向对应角色传递本次执行标识。
+- 实际执行使用[开发入口](../development/README.md)。通用路由默认 `allow_execution=False`。可信宿主只有在本次请求已获授权，且明确提供能处理执行回执的 `role_models` 时才可启用。所有目标角色都必须在注册表中允许执行。通过 LangChain 的 `configurable` 传递分类开始时的请求编号，只有 `execution` 请求向对应角色传递本次执行标识。分派执行前核对本轮开发日志，缺失时不调用角色。角色返回后发现监测中断则停止后续执行。
 
 ## 结果与边界
 
-[RouteResult](intent_router.py) 的 `message` 可直接展示。`roles` 是通过核验的候选角色，不能作为实际调用或执行证明。成功时 `summary` 保存模型对需求的简述，`intent` 区分讨论 `discussion`、草案 `draft` 和执行 `execution`。[开发入口](../development/README.md)负责附上日志关联编号 `request_id`，直接调用通用路由器时该字段为空。
+[RouteResult](intent_router.py) 的 `message` 可直接展示。`roles` 是通过核验的候选角色，不能作为实际调用或执行证明。成功时 `summary` 保存模型对需求的简述，`intent` 区分讨论 `discussion`、草案 `draft` 和执行 `execution`。[开发入口](../development/README.md)负责附上日志关联编号 `request_id` 和本机监测链接 `monitor_url`，直接调用通用路由器时这两个字段为空。
 
 | status | 处理方式 |
 | --- | --- |

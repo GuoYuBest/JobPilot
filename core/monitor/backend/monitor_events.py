@@ -21,6 +21,8 @@ _MESSAGES = {
     "config.failed": "开发配置加载失败",
     "request.started": "开发请求开始",
     "request.blocked": "开发入口或自动分派未启用，或调用被递归保护拦截",
+    "request.tracking.failed": "请求编号或开发日志无法核对，已停止分派",
+    "request.failed": "开发入口处理失败",
     "request.finished": "开发请求结束",
     "router.created": "意图路由已初始化",
     "router.failed": "意图路由初始化失败",

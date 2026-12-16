@@ -4,12 +4,13 @@ import argparse
 
 import uvicorn
 
+from . import DEFAULT_PORT
 from .backend import create_app
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="启动 JobPilot Agent 监测", allow_abbrev=False)
-    parser.add_argument("--port", type=int, default=8765, help="本地端口，默认 8765")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="本地端口，默认 %(default)s")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("端口需要在 1 到 65535 之间")

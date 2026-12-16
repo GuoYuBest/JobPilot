@@ -2,15 +2,29 @@
 
 import subprocess
 import sys
+from collections.abc import Iterator
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from langchain_core.messages import HumanMessage
 from langchain_core.runnables.config import set_config_context
 
-from backend.config import DevelopmentSettings
+from backend.config import DevelopmentLogSettings, DevelopmentSettings
 from core.development.codex_model import CHILD_MARKER, CodexChatModel
+from core.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
 from core.roles import Role
+
+
+@pytest.fixture
+def tracked_request(tmp_path: Path) -> Iterator[str]:
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    try:
+        with request_context() as request_id:
+            log_event("request.started", "开发请求开始", authorized=True, entry="manual")
+            yield request_id
+    finally:
+        shutdown_llm_logging()
 
 
 @pytest.mark.parametrize(
@@ -26,6 +40,7 @@ from core.roles import Role
 )
 def test_timeout_follows_current_write_permission(
     monkeypatch: pytest.MonkeyPatch,
+    tracked_request: str,
     role: Role | None,
     granted: Role | None,
     allow_writes: bool,
@@ -43,7 +58,14 @@ def test_timeout_follows_current_write_permission(
         patch("core.development.codex_model.shutil.which", return_value=sys.executable),
         patch("core.development.codex_model.subprocess.run") as run,
         patch("core.development.codex_model.run_execution") as execute,
-        set_config_context({"configurable": {"jobpilot_execution_role": granted}}) as context,
+        set_config_context(
+            {
+                "configurable": {
+                    "jobpilot_execution_role": granted,
+                    "jobpilot_request_id": tracked_request,
+                }
+            }
+        ) as context,
     ):
         monkeypatch.delenv(CHILD_MARKER, raising=False)
         if expected_seconds is None:
@@ -61,3 +83,22 @@ def test_timeout_follows_current_write_permission(
         run.assert_called_once()
         execute.assert_not_called()
         assert run.call_args.kwargs["timeout"] == expected_seconds
+
+
+@pytest.mark.parametrize("supplied_id", [None, "-", "different"])
+def test_role_grant_without_matching_request_cannot_launch_cli(
+    monkeypatch: pytest.MonkeyPatch, tracked_request: str, supplied_id: str | None
+) -> None:
+    monkeypatch.delenv(CHILD_MARKER, raising=False)
+    role = Role.BACKEND_DEVELOPER
+    model = CodexChatModel(settings=DevelopmentSettings(enabled=True, allow_writes=True), role=role)
+    config = {"jobpilot_execution_role": role, "jobpilot_request_id": supplied_id}
+    with (
+        patch("core.development.codex_model.subprocess.run") as run,
+        patch("core.development.codex_model.run_execution") as execute,
+        set_config_context({"configurable": config}) as context,
+        pytest.raises(RuntimeError, match="请求编号"),
+    ):
+        context.run(model._generate, [HumanMessage(content=tracked_request)])
+    run.assert_not_called()
+    execute.assert_not_called()

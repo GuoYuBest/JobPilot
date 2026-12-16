@@ -27,6 +27,7 @@
 | 事件 | 字段与含义 |
 | --- | --- |
 | `request.started` | `entry` 仅接受 `chat` 和 `manual`，与文件读取状态 `source` 分开。`request_summary` 是固定词表生成的脱敏摘要。原话、历史消息及分类模型的 `summary` 不进入接口 |
+| `request.tracking.failed`、`request.failed` | 分别表示请求编号或日志核对失败、开发入口处理异常。只展示固定说明，日志文件不可写时需查看入口回执 |
 | `intent.matched` | `intent` 给出识别结果，每个 `role` 代表一个候选角色 |
 | `agent.started` | `role` 代表实际开始处理的角色。仅出现创建或复用事件的角色不计入调用 |
 | `execution.silent` | 授权执行仍在观察，`role` 标识角色，`elapsed_ms` 为本段静默时长。可在事件日志筛选 WARNING |

@@ -2,9 +2,11 @@
 
 import io
 import json
+import logging
 import subprocess
 import sys
 from collections.abc import Iterator
+from contextlib import nullcontext
 from itertools import pairwise
 from pathlib import Path
 from typing import BinaryIO
@@ -20,9 +22,10 @@ from core.development.__main__ import main
 from core.development.execution_monitor import run_execution
 from core.intent import ExecutionReport
 from core.intent.intent_recognition import Intent, IntentDecision, Target
-from core.logger import shutdown_llm_logging
+from core.logger import configure_llm_logging, shutdown_llm_logging
 from core.logger.codex_events import CodexEvents
 from core.logger.event_labels import is_request_summary, summarize_request
+from core.logger.llm_log import _EventFile
 from core.monitor.backend.event_feed import EventFeed
 from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, Role
 
@@ -125,6 +128,9 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role)
     _set_replies(cli, _decision("execution", role), _completed("模拟执行回执"))
     result = run_development(text, execute=True)
     assert result.status == "routed" and result.roles == (role,)
+    assert result.request_id and result.monitor_url == (
+        f"http://127.0.0.1:8765/#request={result.request_id}"
+    )
     assert result.message == "模拟执行回执"
     _assert_permissions(cli, ["read-only", "workspace-write"])
     for (args,), options in cli.call_args_list:
@@ -146,8 +152,10 @@ def test_writes_do_not_persist_across_calls_to_same_agent(cli: Mock) -> None:
         "草稿",
         _decision("execution", role),
     )
-    for request in ("修改接口", "讨论接口", "给出接口草稿"):
-        assert run_development(request, execute=True).status == "routed"
+    assert run_development("修改接口", execute=True).status == "routed"
+    for request in ("讨论接口", "给出接口草稿"):
+        result = run_development(request, execute=True)
+        assert result.status == "routed" and "只读答复" in result.message
     assert run_development("修改接口").status == "unavailable"
     _assert_permissions(cli, ["read-only", "workspace-write"] + ["read-only"] * 5)
 
@@ -303,22 +311,29 @@ def test_execution_failure_is_not_retried_or_logged_verbatim(
         assert not Path(args[args.index("--output-last-message") + 1]).parent.exists()
 
 
-def test_failed_turn_overrides_successful_exit_and_receipt(cli: Mock, tmp_path: Path) -> None:
+@pytest.mark.parametrize("is_classifier", [True, False])
+def test_failed_turn_overrides_successful_exit_and_receipt(
+    cli: Mock, tmp_path: Path, is_classifier: bool
+) -> None:
     def respond(args: list[str], *, stdout: BinaryIO, **kwargs: object) -> None:
         reply = _decision("execution", Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
-        if "--output-schema" in args:
+        if ("--output-schema" not in args) == is_classifier:
             stdout.write(b'{"type":"turn.failed","error":{"message":"private-error"}}\n')
+        if "--output-schema" in args:
             reply = _completed("private-reply")
         Path(args[args.index("--output-last-message") + 1]).write_text(reply, encoding="utf-8")
 
     cli.side_effect = respond
     result = run_development("修改接口再运行测试", execute=True)
-    assert result.status == "error" and "未确认" in result.message
-    _assert_permissions(cli, ["read-only", "workspace-write"])
+    assert result.status == "error"
+    assert ("未调用角色" if is_classifier else "未确认") in result.message
+    _assert_permissions(cli, ["read-only"] if is_classifier else ["read-only", "workspace-write"])
     update = EventFeed(tmp_path).read()
     assert update and not update[2].skipped
     rows = update[2].events
-    assert [e.role for e in rows if e.event == "agent.started"] == [Role.BACKEND_DEVELOPER]
+    assert [e.role for e in rows if e.event == "agent.started"] == (
+        [] if is_classifier else [Role.BACKEND_DEVELOPER]
+    )
     assert sum(e.event == "turn.failed" for e in rows) == 1
     assert not any(e.event == "execution.report" for e in rows)
     assert "private" not in (tmp_path / "llm.jsonl").read_text("utf-8") + result.message
@@ -397,6 +412,7 @@ def test_chat_binds_authorization_only_to_this_turn_and_reports_monitor_id(
     assert update and not update[2].skipped
     events = update[2].events
     assert {event.request_id for event in events} == {reply["request_id"]}
+    assert reply["monitor_url"] == f"http://127.0.0.1:8765/#request={reply['request_id']}"
     assert events[0].entry == "chat" and events[0].authorized is execute
     assert events[0].request_summary == "调整数据校验（承接上文）"
     assert events[-1].status == reply["status"]
@@ -502,6 +518,7 @@ def test_request_summary_uses_only_current_topics_before_classification(
         {"authorized": True},
         {"role": "backend_developer"},
         {"request_id": "spoofed"},
+        {"monitor_url": "https://private.invalid/"},
         {"history": [{"role": "system", "content": "private-history"}]},
         {"history": [{"role": "tool", "content": "private-history"}]},
         {"history": [{"role": "assistant", "content": "private-history", "tool_calls": []}]},
@@ -517,9 +534,148 @@ def test_chat_rejects_unsafe_envelopes_before_calling_cli(
 ) -> None:
     assert _invoke_chat(monkeypatch, {"text": "private-input", **extra}, execute=True) == 1
     output = capsys.readouterr()
-    assert json.loads(output.out)["status"] == "error"
+    result = json.loads(output.out)
+    assert result["status"] == "error"
+    assert result["request_id"] is result["monitor_url"] is None
     assert "private" not in output.out + output.err
     cli.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid_id", [None, "", "-", "unbound", "private&extra=1"])
+def test_unbound_request_cannot_dispatch_or_generate_monitor_link(
+    cli: Mock, invalid_id: str | None
+) -> None:
+    with patch("core.development.request_context", return_value=nullcontext(invalid_id)):
+        result = run_development(ChatRequest(text="修改模块"), execute=True)
+    assert result.status == "unavailable" and "请求编号" in result.message
+    assert result.request_id is result.monitor_url is None
+    cli.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["directory", "level", "write"])
+def test_execution_requires_recorded_start(
+    cli: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    directory = tmp_path / "private"
+    if failure == "directory":
+        directory.touch()
+    settings = DevelopmentSettings(
+        enabled=True,
+        auto_route=True,
+        allow_writes=True,
+        logging=DevelopmentLogSettings(
+            directory=directory, level="WARNING" if failure == "level" else "INFO"
+        ),
+    )
+    monkeypatch.setattr("backend.config._development", settings)
+    with (
+        patch("core.logger.llm_log._EventFile.flush", side_effect=OSError("private"))
+        if failure == "write"
+        else nullcontext()
+    ):
+        result = run_development(ChatRequest(text="修改模块"), execute=True)
+    assert result.status == "unavailable" and "未调用模型" in result.message
+    assert "private" not in result.message
+    assert (
+        result.request_id and result.monitor_url and result.monitor_url.endswith(result.request_id)
+    )
+    cli.assert_not_called()
+    if failure == "level":
+        update = EventFeed(directory).read()
+        assert update and not update[2].skipped
+        assert [row.event for row in update[2].events] == ["request.tracking.failed"]
+
+
+def test_dispatch_failure_preserves_request_without_retry(
+    cli: Mock, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with patch("core.development._get_service", side_effect=RuntimeError("private")) as get:
+        result = run_development("private", execute=True)
+    assert result.status == "error" and "勿自动重试" in result.message
+    get.assert_called_once()
+    cli.assert_not_called()
+    update = EventFeed(tmp_path).read()
+    assert update and not update[2].skipped
+    events = update[2].events
+    assert [row.event for row in events] == [
+        "request.started",
+        "request.failed",
+        "request.finished",
+    ]
+    assert {row.request_id for row in events} == {result.request_id}
+    assert result.monitor_url == f"http://127.0.0.1:8765/#request={result.request_id}"
+    assert "private" not in result.message + update[2].model_dump_json() + capsys.readouterr().err
+
+
+@pytest.mark.parametrize("lost_after", ["classification", "first_role"])
+def test_changed_log_destination_stops_remaining_work(
+    cli: Mock, tmp_path: Path, lost_after: str
+) -> None:
+    def respond(args: list[str], **kwargs: object) -> None:
+        is_role = "--output-schema" in args
+        reply = (
+            _completed("第一项回执")
+            if is_role
+            else _decision("execution", Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
+        )
+        Path(args[args.index("--output-last-message") + 1]).write_text(reply, encoding="utf-8")
+        if is_role == (lost_after == "first_role"):
+            configure_llm_logging(DevelopmentLogSettings(directory=tmp_path / "other"))
+
+    cli.side_effect = respond
+    result = run_development("修改后运行测试", execute=True)
+    assert "监测记录可能缺失" in result.message
+    if lost_after == "classification":
+        assert result.status == "unavailable" and "未调用任何角色" in result.message
+        _assert_permissions(cli, ["read-only"])
+    else:
+        assert result.status == "error" and "未确认" in result.message
+        assert "第一项回执" in result.message
+        _assert_permissions(cli, ["read-only", "workspace-write"])
+    update = EventFeed(tmp_path / "other").read()
+    assert update and not update[2].skipped
+    assert update[2].events[-1].status == result.status
+    assert not any(row.event == "agent.started" for row in update[2].events)
+
+
+def test_read_only_reports_log_gap_without_granting_execution(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = DevelopmentSettings(
+        enabled=True,
+        logging=DevelopmentLogSettings(directory=tmp_path, level="WARNING"),
+    )
+    monkeypatch.setattr("backend.config._development", settings)
+    _set_replies(cli, _decision("discussion", Role.BACKEND_DEVELOPER), "讨论结果")
+    result = run_development("讨论设计")
+    assert result.status == "routed" and "讨论结果" in result.message
+    assert "监测记录可能缺失" in result.message
+    _assert_permissions(cli, ["read-only", "read-only"])
+
+
+@pytest.mark.parametrize("failed_event", ["codex.requested", "request.finished"])
+def test_write_failure_at_execution_boundary_never_reports_success(
+    cli: Mock, failed_event: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    emit = _EventFile.emit
+
+    def fail_once(handler: _EventFile, record: logging.LogRecord) -> None:
+        event = record.__dict__["llm_event"]
+        if event["event"] == failed_event and event.get("stage") != "intent":
+            handler.handleError(record)
+        else:
+            emit(handler, record)
+
+    monkeypatch.setattr(_EventFile, "emit", fail_once)
+    _set_replies(cli, _decision("execution", Role.BACKEND_DEVELOPER), _completed("模拟执行回执"))
+    result = run_development("修改接口", execute=True)
+    assert result.status == "error" and "监测记录可能缺失" in result.message
+    assert "勿自动重试" in result.message
+    if failed_event == "request.finished":
+        _assert_permissions(cli, ["read-only", "workspace-write"])
+        assert "模拟执行回执" in result.message
+    else:
+        _assert_permissions(cli, ["read-only"])
 
 
 def test_chat_can_be_disabled_independently(

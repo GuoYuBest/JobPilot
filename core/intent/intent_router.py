@@ -9,7 +9,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import BaseModel, ConfigDict, InstanceOf, TypeAdapter, ValidationError
 
-from core.logger import log_event
+from core.logger import get_request_id, is_request_tracked, log_event
 from core.roles import ROLE_REGISTRY, ProjectContext, Role, get_agent
 
 from .intent_recognition import Intent, IntentDecision, build_recognizer
@@ -32,6 +32,7 @@ class RouteResult(BaseModel):
     intent: Intent | None = None
     summary: str = ""
     request_id: str | None = None
+    monitor_url: str | None = None
 
 
 class ExecutionReport(BaseModel):
@@ -114,8 +115,12 @@ class IntentRouter:
             raise TypeError("请通过 ProjectContext 提供项目资料")
         models = None if role_models is None else _ROLE_MODELS.validate_python(role_models)
 
+        request_id = get_request_id()
         try:
-            decision = self._recognizer.invoke({"text": text, "history": previous})
+            decision = self._recognizer.invoke(
+                {"text": text, "history": previous},
+                config={"configurable": {"jobpilot_request_id": request_id}},
+            )
         except Exception:
             # 链的错误已由开发日志监听器记录，不能把解析异常中的原文返回给用户。
             return RouteResult(status="error", message="暂时无法可靠识别需求，未调用角色。")
@@ -154,6 +159,14 @@ class IntentRouter:
                 roles=roles,
                 message="部分匹配角色未配置模型，未调用任何角色。",
             )
+        if intent == "execution" and not is_request_tracked(request_id):
+            log_event("request.tracking.failed", "执行分派缺少本轮监测记录", level=logging.ERROR)
+            return RouteResult(
+                status="unavailable",
+                intent=intent,
+                roles=roles,
+                message="无法核对本次 JobPilot 请求编号与开发日志，未调用任何角色。",
+            )
         replies: list[str] = []
         try:
             agents = [
@@ -165,7 +178,8 @@ class IntentRouter:
                     context=context,
                     config={
                         "configurable": {
-                            "jobpilot_execution_role": role if intent == "execution" else None
+                            "jobpilot_execution_role": role if intent == "execution" else None,
+                            "jobpilot_request_id": request_id,
                         }
                     },
                 )
@@ -188,6 +202,14 @@ class IntentRouter:
                         status="error", intent=intent, roles=roles, message="角色答复不完整。"
                     )
                 replies.append(f"【{role.value}】\n{reply}" if len(roles) > 1 else reply)
+                if intent == "execution" and not is_request_tracked(request_id):
+                    log_event("request.tracking.failed", "执行期间监测中断", level=logging.ERROR)
+                    return RouteResult(
+                        status="error",
+                        intent=intent,
+                        roles=roles,
+                        message="\n\n".join([*replies, _EXECUTION_UNCONFIRMED]),
+                    )
         except Exception:
             if intent == "execution":
                 return RouteResult(

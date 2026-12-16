@@ -17,7 +17,7 @@ from langchain_core.runnables import ensure_config
 
 from backend.config import DevelopmentSettings
 from core.intent import ExecutionReport
-from core.logger import log_event
+from core.logger import is_current_request, is_request_tracked, log_event
 from core.logger.codex_events import CodexEvents
 from core.roles import ROLE_REGISTRY, Role
 
@@ -74,6 +74,11 @@ class CodexChatModel(BaseChatModel):
             raise ValueError("Codex CLI 不支持 stop 参数")
         if not self.settings.enabled or CHILD_MARKER in os.environ:
             raise RuntimeError("开发调用未启用或禁止递归调用")
+        config = ensure_config().get("configurable", {})
+        request_id = config.get("jobpilot_request_id")
+        if not is_current_request(request_id):
+            log_event("request.tracking.failed", "开发请求编号缺失或不一致", level=logging.ERROR)
+            raise RuntimeError("无法核对本次 JobPilot 请求编号")
         executable = shutil.which(self.settings.codex_executable)
         if (
             not executable
@@ -82,7 +87,7 @@ class CodexChatModel(BaseChatModel):
         ):
             raise RuntimeError("未找到可用的 Codex CLI")
 
-        granted = ensure_config().get("configurable", {}).get("jobpilot_execution_role")
+        granted = config.get("jobpilot_execution_role")
         can_write = (
             self.role is not None
             and ROLE_REGISTRY[self.role].can_execute
@@ -154,6 +159,11 @@ class CodexChatModel(BaseChatModel):
             env = _build_child_environment()
             try:
                 if can_write:
+                    if not is_request_tracked(request_id):
+                        log_event(
+                            "request.tracking.failed", "执行前开发日志不可用", level=logging.ERROR
+                        )
+                        raise RuntimeError("无法核对本次 JobPilot 执行记录")
                     run_execution(
                         command,
                         prompt=payload,
@@ -175,6 +185,8 @@ class CodexChatModel(BaseChatModel):
                             check=True,
                             shell=False,
                         )
+                    if events.has_failed:
+                        raise RuntimeError("Codex 本轮失败")
             except subprocess.TimeoutExpired:
                 log_event("codex.timeout", "Codex CLI 调用超时", role=role, level=logging.WARNING)
                 raise

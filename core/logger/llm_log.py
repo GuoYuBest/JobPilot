@@ -10,6 +10,7 @@ import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from logging.handlers import TimedRotatingFileHandler
@@ -24,11 +25,18 @@ from .event_labels import FAILURE_REASONS, TOOL_TYPES, is_request_summary, is_to
 if TYPE_CHECKING:
     from backend.config import DevelopmentLogSettings
 
+
+@dataclass(slots=True)
+class _RequestTrace:
+    request_id: str
+    handler: _EventFile | None = None
+
+
 _logger = logging.getLogger("jobpilot_llm")
 _logger.setLevel(logging.WARNING)
 _logger.propagate = False
 _lock = RLock()
-_request = ContextVar("development_request_id", default="-")
+_request: ContextVar[_RequestTrace | None] = ContextVar("development_request", default=None)
 _active: DevelopmentLogSettings | None = None
 LLM_LOG_FILE = "llm.jsonl"
 REQUEST_ID_PATTERN = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
@@ -95,7 +103,31 @@ def get_llm_log_directory(settings: DevelopmentLogSettings) -> Path:
 
 
 def get_request_id() -> str:
-    return _request.get()
+    trace = _request.get()
+    return trace.request_id if trace else "-"
+
+
+def is_current_request(request_id: object) -> bool:
+    """编号必须属于当前请求。日志中的占位符不能作为分派凭据。"""
+    return (
+        isinstance(request_id, str)
+        and request_id != "-"
+        and REQUEST_ID_PATTERN.fullmatch(request_id) is not None
+        and request_id == get_request_id()
+    )
+
+
+def is_request_tracked(request_id: object) -> bool:
+    """确认本轮开始事件已写入开发日志，且尚未发现文件写入故障。"""
+    trace = _request.get()
+    with _lock:
+        return (
+            trace is not None
+            and is_current_request(request_id)
+            and trace.handler is not None
+            and trace.handler in _logger.handlers
+            and _logger.isEnabledFor(logging.INFO)
+        )
 
 
 @contextmanager
@@ -103,10 +135,13 @@ def request_context(request_id: str | None = None) -> Iterator[str]:
     """为一次开发调用分配独立编号，允许宿主提供已有的内部编号。"""
     if not request_id or not REQUEST_ID_PATTERN.fullmatch(request_id):
         request_id = uuid4().hex
-    token = _request.set(request_id)
+    trace = _RequestTrace(request_id)
+    token = _request.set(trace)
     try:
         yield request_id
     finally:
+        # 已复制到工作线程的上下文也不能在请求结束后继续使用这次分派。
+        trace.handler = None
         _request.reset(token)
 
 
@@ -121,7 +156,18 @@ class _Console(logging.Handler):
 
 class _EventFile(TimedRotatingFileHandler):
     @override
+    def emit(self, record: logging.LogRecord) -> None:
+        # log_event 持锁直到同步写入结束。标准库在写入或轮转失败时调用 handleError。
+        trace = _request.get()
+        if trace and record.__dict__.get("llm_event", {}).get("event") == "request.started":
+            trace.handler = self
+        super().emit(record)
+
+    @override
     def handleError(self, record: logging.LogRecord) -> None:
+        trace = _request.get()
+        if trace:
+            trace.handler = None
         # logging 默认错误处理可能打印整个记录和异常原文。
         with suppress(OSError, ValueError):
             if sys.stderr is not None:

@@ -9,8 +9,15 @@ from langsmith import tracing_context
 
 from backend.config import DevelopmentSettings, get_development_settings
 from core.intent import RouteResult, get_router
-from core.logger import configure_llm_logging, log_event, request_context
+from core.logger import (
+    configure_llm_logging,
+    is_current_request,
+    is_request_tracked,
+    log_event,
+    request_context,
+)
 from core.logger.event_labels import summarize_request
+from core.monitor import DEFAULT_PORT
 from core.roles import ROLE_REGISTRY
 
 from .chat_request import ChatRequest
@@ -42,51 +49,94 @@ def _get_service(settings: DevelopmentSettings) -> _DevelopmentService:
         return _service
 
 
-def run_development(text: str | ChatRequest, *, execute: bool = False) -> RouteResult:
-    """仅供本机开发调用。execute 必须由可信宿主根据本轮明确要求提供。"""
+def _dispatch_request(text: str | ChatRequest, request_id: str, *, execute: bool) -> RouteResult:
+    try:
+        settings = get_development_settings()
+        configure_llm_logging(settings.logging)
+    except (OSError, ValueError):
+        log_event("config.failed", "开发配置加载失败", level=logging.CRITICAL, exc_info=True)
+        return RouteResult(status="error", message="开发入口初始化失败，请检查配置和日志。")
+
     chat = text if isinstance(text, ChatRequest) else None
     current_text = text if isinstance(text, str) else text.text
+    history = chat.history if chat else ()
+    previous_request = next(
+        (message.content for message in reversed(history) if message.role == "user"), ""
+    )
+    log_event(
+        "request.started",
+        "开发请求开始",
+        authorized=execute is True,
+        entry="chat" if chat else "manual",
+        request_summary=summarize_request(current_text, previous_request=previous_request),
+    )
+    if CHILD_MARKER in os.environ or not settings.enabled:
+        log_event("request.blocked", "开发入口未启用或拒绝递归调用", level=logging.WARNING)
+        return RouteResult(status="unavailable", message="开发调用已关闭或禁止递归调用。")
+    if chat and not settings.auto_route:
+        log_event("request.blocked", "对话自动分派已关闭", level=logging.WARNING)
+        return RouteResult(status="unavailable", message="本项目已关闭对话自动分派。")
+    if execute is True and not is_request_tracked(request_id):
+        log_event("request.tracking.failed", "执行请求开始事件未写入", level=logging.ERROR)
+        return RouteResult(
+            status="unavailable",
+            message="无法记录本次执行，未调用模型。请检查开发日志目录和 INFO 等级。",
+        )
+    service = _get_service(settings)
+    return service.router.route(
+        current_text,
+        history=chat.get_history() if chat else (),
+        role_models=service.models,
+        allow_execution=execute is True and settings.allow_writes,
+    )
+
+
+def run_development(text: str | ChatRequest, *, execute: bool = False) -> RouteResult:
+    """仅供本机开发调用。execute 必须由可信宿主根据本轮明确要求提供。"""
     with request_context() as request_id, tracing_context(enabled=False):
+        if not is_current_request(request_id):
+            log_event(
+                "request.tracking.failed", "开发请求编号无效，已停止分派", level=logging.ERROR
+            )
+            return RouteResult(status="unavailable", message="未取得有效的 JobPilot 请求编号。")
         started = perf_counter()
-        try:
-            settings = get_development_settings()
-        except (OSError, ValueError):
-            log_event("config.failed", "开发配置加载失败", level=logging.CRITICAL, exc_info=True)
-            raise
-        configure_llm_logging(settings.logging)
-        history = chat.history if chat else ()
-        previous_request = next(
-            (message.content for message in reversed(history) if message.role == "user"), ""
-        )
-        log_event(
-            "request.started",
-            "开发请求开始",
-            authorized=execute is True,
-            entry="chat" if chat else "manual",
-            request_summary=summarize_request(current_text, previous_request=previous_request),
-        )
         result: RouteResult | None = None
         try:
-            if CHILD_MARKER in os.environ or not settings.enabled:
-                log_event("request.blocked", "开发入口未启用或拒绝递归调用", level=logging.WARNING)
-                result = RouteResult(status="unavailable", message="开发调用已关闭或禁止递归调用。")
-            elif chat and not settings.auto_route:
-                log_event("request.blocked", "对话自动分派已关闭", level=logging.WARNING)
-                result = RouteResult(status="unavailable", message="本项目已关闭对话自动分派。")
-            else:
-                service = _get_service(settings)
-                result = service.router.route(
-                    current_text,
-                    history=chat.get_history() if chat else (),
-                    role_models=service.models,
-                    allow_execution=execute is True and settings.allow_writes,
-                )
-            return result.model_copy(update={"request_id": request_id})
+            result = _dispatch_request(text, request_id, execute=execute)
+        except Exception:
+            log_event("request.failed", "开发入口处理失败", level=logging.ERROR, exc_info=True)
+            result = RouteResult(
+                status="error", message="开发分派失败，结果未确认。请先核查工作区，勿自动重试。"
+            )
         finally:
+            status = result.status if result else "error"
+            has_execution_reply = (
+                result is not None and status == "routed" and result.intent == "execution"
+            )
+            if has_execution_reply and not is_request_tracked(request_id):
+                status = "error"
             log_event(
                 "request.finished",
                 "开发请求结束",
-                status=result.status if result else "error",
+                status=status,
                 intent=result.intent if result else None,
                 elapsed_ms=round((perf_counter() - started) * 1000, 2),
             )
+        message = result.message
+        if execute is True and status == "routed" and not has_execution_reply:
+            message = f"本次只获得了只读答复，未执行工作区操作。\n{message}"
+        # 结束事件本身也可能写入失败。
+        if not is_request_tracked(request_id):
+            warning = "本次监测记录可能缺失。"
+            if has_execution_reply:
+                warning += "执行结果待核实，勿自动重试。"
+                status = "error"
+            message = f"{warning}\n{message}"
+        return result.model_copy(
+            update={
+                "status": status,
+                "message": message,
+                "request_id": request_id,
+                "monitor_url": f"http://127.0.0.1:{DEFAULT_PORT}/#request={request_id}",
+            }
+        )
