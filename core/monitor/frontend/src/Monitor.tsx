@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react'
 import { History } from './History'
-import { CopyId, Details, Metrics, StatePill } from './Details'
+import { CopyId, Details, Metrics, RequestOverview, StatePill } from './Details'
 import FlowPanel from './FlowPanel'
 import { LogPanel, allLogs, type LogFilter } from './LogPanel'
 import { entryName, exportLog } from './labels'
@@ -30,6 +30,7 @@ function RequestView({ trace }: { trace: Trace }) {
   const selected =
     trace.steps.find((s) => s.id === active) ??
     trace.steps.find((s) => s.kind === 'agent' && s.state === 'running') ??
+    trace.steps.find((s) => s.calledAt) ??
     trace.steps.find((s) => s.kind === 'agent') ??
     trace.steps.find((s) => s.kind === 'intent') ??
     trace.steps[0]
@@ -72,6 +73,7 @@ function RequestView({ trace }: { trace: Trace }) {
           </button>
         </div>
       </div>
+      <RequestOverview trace={trace} />
       <Metrics trace={trace} onErrors={() => showLogs({ level: 'errors', query: '' })} />
       <div className="workspace">
         <FlowPanel trace={trace} selected={selected} select={select} />
@@ -231,11 +233,11 @@ export function Monitor() {
           <h3>查看一次开发请求</h3>
           <p>
             默认跟随最新请求。点击历史记录可固定查看，点击历史栏的天线图标恢复跟随。暂停接收只影响当前页面。
-            可搜索“Codex 对话”或“直接调用”筛选来源。未记录来源的请求显示为“未标注”。
+            可按脱敏摘要、角色、工具名、编号或来源搜索。摘要由固定词表生成，可能遗漏条件。仅开始处理的角色计入实际调用，创建或复用实例只表示准备就绪。
           </p>
           <h3>定位工具失败</h3>
           <p>
-            点选节点可以查看详情，点击“查看相关日志”可筛选该节点及其工具。点击日志行可展开字段并定位节点。工具失败后请求仍可能完成。
+            点选节点可以查看详情，点击“查看相关日志”可筛选该节点及其工具。点击日志行可展开字段并定位节点。未记录名称时仅显示工具类型。工具失败后请求仍可能完成。
           </p>
           <h3>数据范围</h3>
           <p>
@@ -243,7 +245,7 @@ export function Monitor() {
             分钟没有新事件且缺少结束记录时标记为未确认。缺失的耗时和用量以 — 表示。
           </p>
           <p>
-            导出仅包含当前请求在窗口内的脱敏事件，不含需求、命令和模型原文。请求完成不代表代码已经通过验收。
+            导出仅包含当前请求在窗口内的脱敏事件，不含需求原话、命令或模型原文。请求完成不代表代码已经通过验收。
           </p>
         </article>
       </dialog>

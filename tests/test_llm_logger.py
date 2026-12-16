@@ -86,6 +86,21 @@ def test_independent_of_business_logging_in_both_directions(tmp_path: Path) -> N
     assert (root.level, root.handlers) == original
 
 
+def test_log_rejects_free_text_and_misplaced_labels(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    log_event("request.started", "开发请求开始", request_summary="检查日志监测、private")
+    log_event("tool.started", "工具调用开始", tool="command_execution", tool_name="git private")
+    log_event("tool.started", "工具调用开始", tool="web_search", tool_name="git")
+    log_event("tool.started", "工具调用开始", request_summary="检查日志监测", tool_name="git")
+    log_event("request.finished", "开发请求结束", tool="command_execution", tool_name="git")
+    rows = _read_events(tmp_path)
+    assert len(rows) == 5
+    assert all({"request_summary", "tool_name"}.isdisjoint(row) for row in rows)
+    assert "private" not in str(rows) + capsys.readouterr().err
+
+
 def test_concurrent_requests_restore_context_after_failure(tmp_path: Path) -> None:
     configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
     ready = Barrier(2)

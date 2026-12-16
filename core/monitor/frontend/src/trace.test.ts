@@ -159,6 +159,8 @@ test('未结束请求只在有近期活动时显示运行，预先创建但未�
     ['success', 'running', 'unknown', 'running'],
   )
   assert.equal(active.steps[1].elapsedMs, 7)
+  assert.equal(active.steps[1].calledAt, events[3].timestamp)
+  assert.equal(active.steps[2].calledAt, undefined)
   assert.equal(active.steps[3].elapsedMs, 6)
   assert.equal(
     active.steps.some((s) => s.kind === 'result'),
@@ -182,6 +184,8 @@ test('仅命中角色但无执行权限时不生成 Agent，入口拦截时不�
   ])
   assert.equal(denied.state, 'blocked')
   assert.deepEqual(denied.roles, [backend.role])
+  assert.deepEqual(denied.candidateRoles, [backend.role])
+  assert.deepEqual(denied.calledRoles, [])
   assert.deepEqual(
     denied.steps.map((s) => s.kind),
     ['request', 'intent', 'result'],
@@ -196,6 +200,59 @@ test('仅命中角色但无执行权限时不生成 Agent，入口拦截时不�
     disabled.steps.map((s) => s.kind),
     ['request', 'result'],
   )
+})
+
+test('多角色中断时按开始处理的顺序去重，排除仅创建、复用及仅有工具记录的角色', () => {
+  const [trace] = buildTraces([
+    row('request.started', 0, { request_summary: '检查日志监测' }),
+    row('intent.matched', 1, frontend),
+    row('intent.matched', 2, backend),
+    row('intent.matched', 2, frontend),
+    row('agent.created', 3, frontend),
+    row('agent.reused', 4, backend),
+    row('agent.reused', 4, { role: 'project_manager' }),
+    row('agent.started', 5, backend),
+    row('agent.started', 5, backend),
+    row('tool.failed', 6, { ...command, role: 'code_reviewer' }),
+    row('execution.report', 7, { ...backend, status: 'blocked' }),
+    row('request.finished', 8, { status: 'unavailable' }),
+  ])
+  assert.equal(trace.requestSummary, '检查日志监测')
+  assert.deepEqual(trace.candidateRoles, [frontend.role, backend.role])
+  assert.deepEqual(trace.calledRoles, [backend.role])
+  assert.equal(trace.state, 'blocked')
+})
+
+test('摘要只取请求开始事件，截断窗口不从其他事件恢复摘要或候选角色', () => {
+  const [partial] = buildTraces([
+    row('agent.started', 0, { ...frontend, request_summary: '展示需求摘要' }),
+    row('agent.started', 1, backend),
+    row('intent.routed', 2, { role_count: 3 }),
+  ])
+  assert.equal(partial.requestSummary, undefined)
+  assert.deepEqual(partial.candidateRoles, [])
+  assert.deepEqual(partial.calledRoles, [frontend.role, backend.role])
+})
+
+test('同编号工具名称来自同一角色的开始或结束，名称冲突时保留两条证据', () => {
+  const [trace] = buildTraces([
+    row('tool.started', 0, { ...command, ...frontend, tool_name: 'npm' }),
+    row('tool.started', 1, { ...command, ...backend }),
+    row('tool.completed', 2, { ...command, ...backend, tool_name: 'git' }),
+    row('tool.failed', 3, { ...command, ...frontend }),
+    row('tool.started', 4, { ...command, ...backend, tool_name: 'rg' }),
+    row('tool.completed', 5, { ...command, ...backend, tool_name: 'python' }),
+  ])
+  assert.deepEqual(
+    trace.steps.map((step) => [step.toolName, step.state, step.elapsedMs]),
+    [
+      ['npm', 'failed', 3],
+      ['git', 'success', 1],
+      ['rg', 'unknown', undefined],
+      ['python', 'success', undefined],
+    ],
+  )
+  assert.equal(trace.events[1].tool_name, undefined)
 })
 
 test('链完成无法单独确认执行结果，失败和受限以角色回执为准', () => {

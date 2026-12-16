@@ -63,7 +63,7 @@ print(result.status, result.roles, result.message)
 - 本次角色标识只随 LangChain 调用传递。CLI 子进程同时指定沙箱模式和匹配的权限配置。分类、讨论和草案使用 `read-only` 和 `:read-only`，已授权的执行请求使用 `workspace-write` 和 `:workspace`。启用[受管权限配置](https://learn.chatgpt.com/docs/permissions)时，单独传入 `--sandbox` 可能仍沿用本机默认权限。程序不会修改系统策略或切换到完全访问模式。
 - 每次 `subprocess.run` 独立计时。分类和只读角色使用 `development.timeout_seconds`（默认 300 秒）。仅通过本次写入授权校验的角色使用 `development.execution_timeout_seconds`（默认 1800 秒）。工具事件不会重置时限。执行超时后停止后续角色，返回结果未确认，禁止自动重试。
 - 工作区沙箱不能替代外部工具自身的权限控制，只在可信的本机 Codex 配置下使用。子进程设置递归标记，关闭应用连接和多 Agent 功能，无权自行扩大授权。
-- 请求经标准输入传递，使用 `--ephemeral` 和临时结果文件。`--json` 事件流只提取状态和统计值。入口关闭 LangSmith 外发追踪及模型缓存，不记录原文、CLI 原始输出或凭据。模型仍会接收必要的角色指令和项目资料，禁止传入密钥或真实简历。
+- 请求经标准输入传递，使用 `--ephemeral` 和临时结果文件。入口在分类前按[固定词表](../logger/README.md#配置与边界)生成脱敏需求摘要，当前消息明确指代上文且缺少主题时才借用上一条用户消息的主题。摘要不参与意图路由和权限判断。`--json` 事件流只提取白名单内的工具类型、名称、条目编号、状态和统计值。入口关闭 LangSmith 外发追踪及模型缓存，不记录原文、CLI 原始输出或凭据。模型仍会接收必要的角色指令和项目资料，禁止传入密钥或真实简历。
 
 ## 如何判断结果
 

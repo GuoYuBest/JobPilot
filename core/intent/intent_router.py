@@ -132,7 +132,7 @@ class IntentRouter:
                 status="clarify", intent="clarify", message=decision.question or _CLARIFY
             )
         for role in roles:
-            log_event("intent.matched", "已匹配角色", intent=intent, role=role)
+            log_event("intent.matched", "已匹配候选角色", intent=intent, role=role)
         if intent == "execution" and (
             allow_execution is not True
             or models is None

@@ -18,6 +18,8 @@ from threading import RLock
 from typing import TYPE_CHECKING, LiteralString, override
 from uuid import uuid4
 
+from .event_labels import TOOL_TYPES, is_request_summary, is_tool_name
+
 if TYPE_CHECKING:
     from backend.config import DevelopmentLogSettings
 
@@ -30,17 +32,7 @@ _active: DevelopmentLogSettings | None = None
 LLM_LOG_FILE = "llm.jsonl"
 REQUEST_ID_PATTERN = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
 ITEM_ID_PATTERN = re.compile(r"item_[0-9]{1,10}")
-TOOL_TYPES = frozenset(
-    {
-        "command_execution",
-        "file_change",
-        "mcp_tool_call",
-        "web_search",
-        "collab_tool_call",
-        "dynamic_tool_call",
-        "tool_call",
-    }
-)
+_TOOL_EVENTS = {"tool.started", "tool.completed", "tool.failed", "tool.unconfirmed"}
 _METRICS = {
     "authorized",
     "elapsed_ms",
@@ -70,6 +62,15 @@ EVENT_LABELS: dict[str, set[str] | frozenset[str]] = {
     "stage": {"intent", "agent"},
     "tool": TOOL_TYPES,
 }
+
+
+def is_event_label(event: str, key: str, value: str, tool: object) -> bool:
+    """写入和读取都校验标签与其所属事件，防止自由文本通过新增字段进入监测台。"""
+    if key == "request_summary":
+        return event == "request.started" and is_request_summary(value)
+    if key == "tool_name":
+        return event in _TOOL_EVENTS and is_tool_name(tool, value)
+    return value in EVENT_LABELS.get(key, set())
 
 
 def get_llm_log_directory(settings: DevelopmentLogSettings) -> Path:
@@ -182,7 +183,7 @@ def log_event(
                 data[key] = value.value
             elif key == "item_id" and ITEM_ID_PATTERN.fullmatch(value):
                 data[key] = value
-            elif value in EVENT_LABELS.get(key, set()):
+            elif is_event_label(event, key, value, fields.get("tool")):
                 data[key] = value
     if exc_info and (error := sys.exception()) is not None:
         data["error_type"] = type(error).__name__

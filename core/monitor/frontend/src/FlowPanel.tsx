@@ -33,7 +33,7 @@ import {
   Workflow,
   X,
 } from 'lucide-react'
-import { clockTime, duration, stepTitle, stateText } from './labels'
+import { clockTime, duration, stepCaption, stepTitle, stateText } from './labels'
 import type { State, Step, Trace } from './trace'
 
 export function StatusIcon({ state }: { state: State }) {
@@ -63,6 +63,11 @@ type GraphNode = Node<
 function Stage({ data }: NodeProps<GraphNode>) {
   const { step, caption, index, active, select } = data
   const tool = step.kind === 'tool'
+  const time = step.kind === 'request' ? step.startedAt.slice(11, 19) : duration(step.elapsedMs)
+  const status = step.kind === 'request' || step.kind === 'intent' ? stateText[step.state] : undefined
+  const description = [stepTitle(step), step.events[0].item_id, status, caption, time]
+    .filter(Boolean)
+    .join(' · ')
   return (
     <>
       <Handle type="target" position={tool ? Position.Top : Position.Left} />
@@ -71,20 +76,23 @@ function Stage({ data }: NodeProps<GraphNode>) {
         className={`stage ${step.kind} ${step.state} ${active ? 'active' : ''}`}
         onClick={select}
         aria-pressed={active}
-        aria-label={stepTitle(step) + ' ' + (index ?? '') + ' ' + stateText[step.state]}
+        title={description}
+        aria-label={index ? '工具 ' + index + ' · ' + description : description}
       >
         {!tool && (
           <span className="stage-top">
             <StepIcon step={step} />
+            <span className="stage-time">{time}</span>
             <StatusIcon state={step.state} />
           </span>
         )}
         <strong>
-          {tool && <Terminal size={15} />} {stepTitle(step)}
-          {tool && ' ' + String(index).padStart(2, '0')}
+          {tool && <Terminal size={15} />}
+          <span>{stepTitle(step)}</span>
         </strong>
         <small>
-          {tool && <StatusIcon state={step.state} />} {caption}
+          {tool && <StatusIcon state={step.state} />}
+          <span>{caption}</span>
         </small>
       </button>
       {!tool && (
@@ -98,7 +106,7 @@ function Stage({ data }: NodeProps<GraphNode>) {
 }
 const nodeTypes = { stage: Stage }
 const fit = { padding: { x: '5%', top: '21px', bottom: '52px' }, maxZoom: 1.25 } as const
-const width = 138
+const width = 144
 const stride = 178
 
 function layout(trace: Trace, selected: Step, select: (id: string) => void) {
@@ -107,24 +115,24 @@ function layout(trace: Trace, selected: Step, select: (id: string) => void) {
   const nodes: GraphNode[] = []
   const edges: Edge[] = []
 
-  function insert(step: Step, x: number, y: number, caption: string, index?: number) {
+  function insert(step: Step, x: number, y: number, index?: number) {
     nodes.push({
       id: step.id,
       type: 'stage',
       position: { x, y },
       width,
-      height: index ? 67 : 102,
-      data: { step, caption, index, active: selected.id === step.id, select: () => select(step.id) },
+      height: index ? 82 : 116,
+      data: {
+        step,
+        caption: stepCaption(step, trace),
+        index,
+        active: selected.id === step.id,
+        select: () => select(step.id),
+      },
     })
   }
   stages.forEach((step, i) => {
-    const caption =
-      step.kind === 'request'
-        ? step.startedAt.slice(11, 19)
-        : step.kind === 'result'
-          ? stateText[step.state]
-          : duration(step.elapsedMs)
-    insert(step, (i - (stages.length - 1) / 2) * stride, 0, caption)
+    insert(step, (i - (stages.length - 1) / 2) * stride, 0)
     if (i > 0) {
       edges.push({
         id: 'edge-' + i,
@@ -138,13 +146,7 @@ function layout(trace: Trace, selected: Step, select: (id: string) => void) {
     }
   })
   tools.forEach((step, i) => {
-    insert(
-      step,
-      (i - (tools.length - 1) / 2) * (stride - 16),
-      stages.length ? 169 : 0,
-      step.state === 'failed' ? '失败 · ' + duration(step.elapsedMs) : duration(step.elapsedMs),
-      i + 1,
-    )
+    insert(step, (i - (tools.length - 1) / 2) * (stride - 16), stages.length ? 164 : 0, i + 1)
     if (step.parentId) {
       edges.push({
         id: 'child-' + step.id,
@@ -263,8 +265,10 @@ export default function FlowPanel(props: Props) {
             <button key={step.id} aria-pressed={step.id === selected.id} onClick={() => select(step.id)}>
               <time>{clockTime(step.startedAt)}</time>
               <StatusIcon state={step.state} />
-              <strong>{stepTitle(step)}</strong>
-              <small>{step.events[0]?.item_id}</small>
+              <span className="timeline-label">
+                <strong>{stepTitle(step)}</strong>
+                <small>{[stepCaption(step, trace), step.events[0].item_id].filter(Boolean).join(' · ')}</small>
+              </span>
               <span>
                 <Clock size={13} /> {duration(step.elapsedMs)}
               </span>
@@ -279,7 +283,7 @@ export default function FlowPanel(props: Props) {
       {expanded && (
         <div className="focus-caption">
           <ListTree size={15} />
-          {stepTitle(selected)} · {stateText[selected.state]} · {duration(selected.elapsedMs)}
+          {stepTitle(selected)} · {stepCaption(selected, trace)} · {duration(selected.elapsedMs)}
         </div>
       )}
     </section>

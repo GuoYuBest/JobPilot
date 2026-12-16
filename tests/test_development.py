@@ -20,6 +20,7 @@ from core.development.__main__ import main
 from core.intent import ExecutionReport
 from core.intent.intent_recognition import Intent, IntentDecision, Target
 from core.logger import shutdown_llm_logging
+from core.logger.event_labels import is_request_summary, summarize_request
 from core.monitor.backend.event_feed import EventFeed
 from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, Role
 
@@ -143,13 +144,27 @@ def test_explicit_rerun_cannot_replay_cached_execution(cli: Mock) -> None:
         ("不完整的回执", "error"),
     ],
 )
-def test_incomplete_execution_stops_before_next_role(cli: Mock, reply: str, status: str) -> None:
+def test_incomplete_execution_stops_before_next_role(
+    cli: Mock, reply: str, status: str, tmp_path: Path
+) -> None:
     _set_replies(cli, _decision("execution", Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER), reply)
     result = run_development("修改接口再运行测试", execute=True)
     assert result.status == status and result.intent == "execution"
     assert cli.call_count == 2 and "--output-schema" in cli.call_args.args[0]
     if status == "unavailable":
         assert "只读沙箱" in result.message
+    update = EventFeed(tmp_path).read()
+    assert update and not update[2].skipped
+    events = update[2].events
+    assert [e.role for e in events if e.event == "intent.matched"] == [
+        Role.BACKEND_DEVELOPER,
+        Role.TEST_ENGINEER,
+    ]
+    assert [e.role for e in events if e.event == "agent.created"] == [
+        Role.BACKEND_DEVELOPER,
+        Role.TEST_ENGINEER,
+    ]
+    assert [e.role for e in events if e.event == "agent.started"] == [Role.BACKEND_DEVELOPER]
 
 
 @pytest.mark.parametrize(
@@ -330,6 +345,7 @@ def test_chat_binds_authorization_only_to_this_turn_and_reports_monitor_id(
     events = update[2].events
     assert {event.request_id for event in events} == {reply["request_id"]}
     assert events[0].entry == "chat" and events[0].authorized is execute
+    assert events[0].request_summary == "调整数据校验（承接上文）"
     assert events[-1].status == reply["status"]
     assert sum(e.event == "agent.started" for e in events) == int(execute)
 
@@ -354,6 +370,70 @@ def test_chat_does_not_retain_history_or_change_manual_calls(cli: Mock, tmp_path
     update = EventFeed(tmp_path).read()
     assert update
     assert [e.entry for e in update[2].events if e.event == "request.started"] == ["chat", "manual"]
+
+
+@pytest.mark.parametrize(
+    ("request_text", "previous", "expected"),
+    [
+        (
+            "请展示脱敏的需求摘要，禁止记录用户原文",
+            "后端接口",
+            "展示脱敏后的需求摘要，不留存原文",
+        ),
+        (
+            "由 Agent 在已有改动上继续，入口负责核验",
+            "展示脱敏需求摘要，不保存原话",
+            "继续处理脱敏后的需求摘要（承接上文）",
+        ),
+        ("继续优化分页", "修改日志", "继续处理分页查询"),
+        ("上面的方案有什么风险？", "修改接口，不改配置", "讨论接口设计（承接上文）"),
+        ("按这个改", "不要改日志", "调整上文方案"),
+        ("不要修改日志", "", "暂不调整日志监测"),
+        ("先别改后端，只讨论前端", "", "讨论界面展示，暂不修改"),
+        ("只讨论日志不要修改代码", "", "讨论日志监测，暂不修改"),
+        ("不要改代码，只分析当前问题", "", "讨论当前方案，暂不修改"),
+        ("不改界面，修复工具调用", "", "修复工具调用"),
+        ("不保存用户原文", "", "不留存原文"),
+        ("请展示脱敏摘要不存原话", "", "展示脱敏后的需求摘要，不留存原文"),
+        ("展示脱敏摘要，不能保存请求正文", "", "展示脱敏后的需求摘要，不留存原文"),
+        ("请检查日志里的工具和意图识别", "", "检查意图识别和工具调用日志"),
+        ("优化日志界面", "", "优化「日志界面」"),
+        ("private@example.invalid", "日志监测", "未识别主题"),
+        ("", "日志监测", "未识别主题"),
+    ],
+)
+def test_summary_only_uses_fixed_phrases_and_explicit_topic_references(
+    request_text: str, previous: str, expected: str
+) -> None:
+    summary = summarize_request(request_text, previous_request=previous)
+    assert summary == expected and is_request_summary(summary)
+    assert not is_request_summary(summary + " private")
+
+
+def test_request_summary_uses_only_current_topics_before_classification(
+    cli: Mock, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _set_replies(cli, _decision("unsupported"), _decision("unsupported"), "private-invalid")
+    chat = ChatRequest.model_validate_json(
+        '{"text":"请展示脱敏需求摘要 private-input",'
+        '"history":[{"role":"user","content":"日志和意图识别 private-history"}]}'
+    )
+    assert run_development(chat).status == "unsupported"
+    assert run_development("private-other").status == "unsupported"
+    assert run_development("请检查日志里的工具和意图识别 private-error").status == "error"
+    assert cli.call_count == 3
+    raw = (tmp_path / "llm.jsonl").read_text("utf-8") + capsys.readouterr().err
+    update = EventFeed(tmp_path).read()
+    assert update and not update[2].skipped
+    events = update[2].events
+    assert [e.request_summary for e in events if e.event == "request.started"] == [
+        "展示脱敏后的需求摘要",
+        "未识别主题",
+        "检查意图识别和工具调用日志",
+    ]
+    assert all(e.request_summary is None for e in events if e.event != "request.started")
+    assert "private" not in raw and "分类摘要" not in raw
+    assert "private" not in update[2].model_dump_json()
 
 
 @pytest.mark.parametrize(
@@ -414,7 +494,7 @@ def test_cli_traces_match_agent_lifecycle_and_tool_outcome_without_content(
         answer = _decision("execution", role)
         if "--output-schema" in args:
             answer = _completed("private-result")
-            item = {"type": "command_execution", "id": "item_1", "command": "private-command"}
+            item = {"type": "command_execution", "id": "item_1", "command": "git private-command"}
             stdout.write(b"private-malformed\n")
             for kind in ("item.started", "item.completed"):
                 event = {
@@ -461,3 +541,4 @@ def test_cli_traces_match_agent_lifecycle_and_tool_outcome_without_content(
         ]
         tool = trace[events.index("tool.completed")]
         assert tool["role"] == role and tool["item_id"] == "item_1" and tool["exit_code"] == 0
+        assert tool["tool_name"] == trace[events.index("tool.started")]["tool_name"] == "git"

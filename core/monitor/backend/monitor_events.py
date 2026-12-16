@@ -12,7 +12,7 @@ from pydantic import (
     field_validator,
 )
 
-from core.logger.llm_log import EVENT_LABELS, ITEM_ID_PATTERN, REQUEST_ID_PATTERN
+from core.logger.llm_log import ITEM_ID_PATTERN, REQUEST_ID_PATTERN, is_event_label
 from core.roles import Role
 
 _MESSAGES = {
@@ -24,7 +24,7 @@ _MESSAGES = {
     "router.created": "意图路由已初始化",
     "router.failed": "意图路由初始化失败",
     "intent.started": "开始识别意图",
-    "intent.matched": "已匹配角色",
+    "intent.matched": "已匹配候选角色",
     "intent.clarify": "需求待澄清",
     "intent.unsupported": "未匹配到可用角色",
     "intent.blocked": "请求或角色没有执行权限",
@@ -33,7 +33,7 @@ _MESSAGES = {
     "agent.created": "Agent 创建成功",
     "agent.failed": "Agent 创建失败",
     "agent.reused": "复用 Agent",
-    "agent.started": "Agent 开始处理",
+    "agent.started": "已调用 Agent，开始处理",
     "agent.conflict": "角色已绑定其他模型",
     "agent.empty": "角色未返回有效文本",
     "model.completed": "模型调用完成",
@@ -72,6 +72,7 @@ class MonitorEvent(BaseModel):
     level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
     event: str
     entry: str | None = None
+    request_summary: str | None = None
     role: Role | None = None
     stage: str | None = None
     intent: str | None = None
@@ -79,6 +80,7 @@ class MonitorEvent(BaseModel):
     authorized: bool | None = None
     sandbox: str | None = None
     tool: str | None = None
+    tool_name: str | None = None
     item_id: str | None = Field(default=None, pattern=f"^{ITEM_ID_PATTERN.pattern}$")
     elapsed_ms: float | None = Field(default=None, ge=0, le=2**53 - 1)
     exit_code: int | None = Field(default=None, ge=-(2**31), lt=2**31)
@@ -97,16 +99,22 @@ class MonitorEvent(BaseModel):
             raise ValueError("事件类型不在白名单中")
         return value
 
-    @field_validator("entry", "stage", "intent", "status", "sandbox", "tool")
+    @field_validator(
+        "entry", "request_summary", "stage", "intent", "status", "sandbox", "tool", "tool_name"
+    )
     @classmethod
     def validate_label(cls, value: str | None, info: ValidationInfo) -> str | None:
-        if value is not None and value not in EVENT_LABELS.get(info.field_name or "", set()):
+        if value is not None and not is_event_label(
+            info.data.get("event", ""), info.field_name or "", value, info.data.get("tool")
+        ):
             raise ValueError("开发事件标签不在白名单中")
         return value
 
     @computed_field
     def message(self) -> str:
-        return _MESSAGES[self.event]
+        message = _MESSAGES[self.event]
+        label = self.request_summary or self.tool_name
+        return f"{message} · {label}" if label else message
 
 
 class EventBatch(BaseModel):

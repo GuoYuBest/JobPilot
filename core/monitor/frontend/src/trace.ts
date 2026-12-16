@@ -5,11 +5,13 @@ export type LogEvent = {
   event: string
   message: string
   entry?: 'chat' | 'manual'
+  request_summary?: string
   role?: string
   stage?: string
   intent?: string
   status?: string
   tool?: string
+  tool_name?: string
   item_id?: string
   sandbox?: string
   authorized?: boolean
@@ -40,13 +42,20 @@ export type Step = Timeline & {
   kind: 'request' | 'intent' | 'agent' | 'tool' | 'result'
   role?: string
   parentId?: string
+  calledAt?: string
+  toolName?: string
+  toolType?: string
 }
 
 export type Trace = Timeline & {
   entry?: LogEvent['entry']
+  requestSummary?: string
   status?: string
   intent?: string
+  // 全部出现过的角色仅用于检索，候选和调用分别以对应事件为准。
   roles: string[]
+  candidateRoles: string[]
+  calledRoles: string[]
   steps: Step[]
   toolCount: number
   failedTools: number
@@ -102,11 +111,16 @@ function updateStage(step: Step, row: LogEvent, trace: Trace) {
     row.event === 'intent.routed'
   ) {
     step.state = 'success'
+    if (row.event === 'intent.matched' && row.role && !trace.candidateRoles.includes(row.role)) {
+      trace.candidateRoles.push(row.role)
+    }
   } else if (row.event === 'agent.created' || row.event === 'agent.reused') {
     // 多角色请求先创建所有实例，再依次调用。仅有实例不代表开始执行。
     step.state = 'unknown'
-  } else if (row.event === 'agent.started' && trace.state === 'running') {
-    step.state = 'running'
+  } else if (row.event === 'agent.started') {
+    step.calledAt ??= row.timestamp
+    if (row.role && !trace.calledRoles.includes(row.role)) trace.calledRoles.push(row.role)
+    if (trace.state === 'running') step.state = 'running'
   } else if (row.event === 'execution.report') {
     step.state = outcome(row.status)
   } else if (row.event === 'chain.completed' || row.event === 'chain.failed') {
@@ -143,6 +157,15 @@ function recordTool(trace: Trace, row: LogEvent, pending: Map<string, Step>) {
   const isStart = row.event === 'tool.started'
   const previous = pending.get(key)
   let tool = isStart ? undefined : previous
+  // 编号复用或同类工具交错时，不能将另一个工具的结果归给已知名称。
+  if (
+    tool &&
+    ((tool.toolName && row.tool_name && tool.toolName !== row.tool_name) ||
+      (tool.toolType && row.tool && tool.toolType !== row.tool))
+  ) {
+    tool.state = 'unknown'
+    tool = undefined
+  }
   if (!tool) {
     tool = {
       kind: 'tool',
@@ -154,6 +177,8 @@ function recordTool(trace: Trace, row: LogEvent, pending: Map<string, Step>) {
     if (row.role) tool.role = row.role
     trace.steps.push(tool)
   }
+  tool.toolType ??= row.tool
+  tool.toolName ??= row.tool_name
   tool.events.push(row)
   if (isStart) {
     if (previous) previous.state = 'unknown'
@@ -162,7 +187,7 @@ function recordTool(trace: Trace, row: LogEvent, pending: Map<string, Step>) {
     return
   }
   pending.delete(key)
-  if (previous) tool.elapsedMs = interval(tool.startedAt, Date.parse(row.timestamp))
+  if (tool === previous) tool.elapsedMs = interval(tool.startedAt, Date.parse(row.timestamp))
   if (row.event === 'tool.failed' || (row.exit_code ?? 0) !== 0) {
     tool.state = 'failed'
     trace.failedTools++
@@ -216,8 +241,7 @@ function buildSteps(trace: Trace, now: number) {
       if (step.state === 'running' && parent && parent.state !== 'running') step.state = 'unknown'
     }
     if (step.state !== 'running') continue
-    const started = step.events.find((row) => row.event === 'agent.started')
-    step.elapsedMs ??= interval(started?.timestamp ?? step.startedAt, now)
+    step.elapsedMs ??= interval(step.calledAt ?? step.startedAt, now)
   }
 }
 
@@ -233,12 +257,15 @@ function summarize(id: string, events: LogEvent[], now: number): Trace {
     startedAt: (start ?? events[0]!).timestamp,
     state: end ? outcome(end.status) : isLive ? 'running' : 'unknown',
     roles: [...new Set(events.flatMap((row) => (row.role ? [row.role] : [])))],
+    candidateRoles: [],
+    calledRoles: [],
     steps: [],
     toolCount: 0,
     failedTools: 0,
   }
   const intent = end?.intent ?? events.find((row) => row.intent)?.intent
   if (start?.entry) trace.entry = start.entry
+  if (start?.request_summary) trace.requestSummary = start.request_summary
   if (intent) trace.intent = intent
   if (end?.status) trace.status = end.status
   if (end?.elapsed_ms !== undefined) trace.elapsedMs = end.elapsed_ms

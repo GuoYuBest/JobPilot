@@ -5,7 +5,8 @@ import logging
 from enum import StrEnum
 from typing import TypedDict
 
-from .llm_log import ITEM_ID_PATTERN, TOOL_TYPES, log_event
+from .event_labels import TOOL_TYPES, extract_tool_name
+from .llm_log import ITEM_ID_PATTERN, log_event
 
 _TOKEN_FIELDS = (
     "input_tokens",
@@ -18,6 +19,7 @@ _TOKEN_FIELDS = (
 
 class _ToolFields(TypedDict, total=False):
     tool: str
+    tool_name: str
     item_id: str
     file_count: int
     exit_code: int
@@ -81,6 +83,8 @@ class CodexEvents:
 
     def _log_tool(self, kind: str, tool: str, item: dict[str, object]) -> None:
         fields: _ToolFields = {"tool": tool}
+        if name := extract_tool_name(tool, item):
+            fields["tool_name"] = name
         item_id = item.get("id")
         if isinstance(item_id, str) and ITEM_ID_PATTERN.fullmatch(item_id):
             fields["item_id"] = item_id

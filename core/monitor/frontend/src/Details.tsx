@@ -13,17 +13,24 @@ import {
 import { useState } from 'react'
 import { StatusIcon, StepIcon } from './FlowPanel'
 import {
+  callLabel,
   cliStatus,
   clockTime,
   duration,
   entryName,
   formatCount,
+  instanceLabel,
   intentName,
   resultTitle,
+  roleList,
+  sandboxName,
   stateText,
+  statusName,
   stepTitle,
   tokens,
-  roleName,
+  toolCaller,
+  toolList,
+  toolType,
 } from './labels'
 import type { Step, Trace } from './trace'
 
@@ -52,6 +59,35 @@ export function StatePill({ trace }: { trace: Trace }) {
       <i />
       {resultTitle(trace)}
     </span>
+  )
+}
+
+export function RequestOverview({ trace }: { trace: Trace }) {
+  return (
+    <dl className="request-facts" aria-label="请求概览">
+      <div>
+        <dt>脱敏摘要</dt>
+        <dd>{trace.requestSummary ?? '未记录'}</dd>
+      </div>
+      <div>
+        <dt>意图</dt>
+        <dd>{trace.intent ? intentName(trace.intent) : '未记录'}</dd>
+      </div>
+      <div>
+        <dt>候选角色</dt>
+        <dd>{roleList(trace.candidateRoles)}</dd>
+      </div>
+      <div>
+        <dt>实际调用</dt>
+        <dd>{roleList(trace.calledRoles)}</dd>
+      </div>
+      {trace.toolCount > 0 && (
+        <div>
+          <dt>工具</dt>
+          <dd>{toolList(trace.steps)}</dd>
+        </div>
+      )}
+    </dl>
   )
 }
 
@@ -108,9 +144,9 @@ export function Metrics({ trace, onErrors }: { trace: Trace; onErrors: () => voi
 
 export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; seeLogs: () => void }) {
   const events = step.events
-  const has = (event: string) => events.some((e) => e.event === event)
   const last = events[events.length - 1]
   const first = events[0]
+  const request = events.find((e) => e.event === 'request.started')
   const cli = cliStatus(step)
   const model = events.find((e) => e.event.startsWith('model.') && e.elapsed_ms != null)
   const sandbox = events.find((e) => e.sandbox)?.sandbox
@@ -120,7 +156,7 @@ export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; se
     step.kind === 'agent'
       ? step.role
       : step.kind === 'tool'
-        ? first.tool
+        ? toolType(step.toolType)
         : step.kind === 'request'
           ? first.event
           : step.kind === 'intent'
@@ -149,20 +185,16 @@ export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; se
         <dl>
           {step.kind === 'agent' && (
             <>
+              <dt>实际调用</dt>
+              <dd>{callLabel(step)}{step.calledAt && ' · ' + clockTime(step.calledAt)}</dd>
               <dt>实例状态</dt>
-              <dd>
-                {has('agent.created')
-                  ? '已创建'
-                  : has('agent.reused')
-                    ? '已复用'
-                    : has('agent.failed')
-                      ? '创建失败'
-                      : '未记录'}
-              </dd>
+              <dd>{instanceLabel(step) ?? '未记录'}</dd>
             </>
           )}
           {step.kind === 'request' && (
             <>
+              <dt>脱敏摘要</dt>
+              <dd>{trace.requestSummary ?? '未记录'}</dd>
               <dt>请求 ID</dt>
               <dd>
                 <CopyId id={trace.id} />
@@ -170,15 +202,21 @@ export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; se
               <dt>请求来源</dt>
               <dd>{entryName(trace.entry)}</dd>
               <dt>授权执行</dt>
-              <dd>{first.authorized === undefined ? '未记录' : first.authorized ? '是' : '否'}</dd>
+              <dd>{request?.authorized == null ? '未记录' : request.authorized ? '是' : '否'}</dd>
             </>
           )}
           {step.kind === 'tool' && (
             <>
+              {!step.toolName && (
+                <>
+                  <dt>具体名称</dt>
+                  <dd>未记录</dd>
+                </>
+              )}
               <dt>调用编号</dt>
               <dd>{first.item_id ?? '—'}</dd>
-              <dt>所属角色</dt>
-              <dd>{step.role ? roleName(step.role) : '意图识别'}</dd>
+              <dt>调用方</dt>
+              <dd>{toolCaller(step)}</dd>
               {last.exit_code != null && (
                 <>
                   <dt>退出码</dt>
@@ -196,18 +234,20 @@ export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; se
           {step.kind === 'result' && (
             <>
               <dt>路由状态</dt>
-              <dd>{trace.status ?? '—'}</dd>
+              <dd>{statusName(trace.status)}</dd>
             </>
           )}
           {(step.kind === 'intent' || step.kind === 'result') && (
             <>
               <dt>识别意图</dt>
               <dd>{trace.intent ? intentName(trace.intent) : '—'}</dd>
-              <dt>匹配角色</dt>
-              <dd>{trace.roles.map(roleName).join('、') || '—'}</dd>
+              <dt>候选角色</dt>
+              <dd>{roleList(trace.candidateRoles)}</dd>
+              <dt>实际调用</dt>
+              <dd>{roleList(trace.calledRoles)}</dd>
             </>
           )}
-          <dt>发生时间</dt>
+          <dt>{step.kind === 'agent' ? '首次记录' : '发生时间'}</dt>
           <dd>{clockTime(step.startedAt)}</dd>
           {cli && (
             <>
@@ -218,7 +258,7 @@ export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; se
           {sandbox && (
             <>
               <dt>请求权限</dt>
-              <dd>{sandbox === 'workspace-write' ? '工作区读写' : '只读'}</dd>
+              <dd>{sandboxName(sandbox)}</dd>
             </>
           )}
           {step.kind !== 'request' && (
@@ -247,6 +287,8 @@ export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; se
               <dd>
                 {tools.length} 次{failed > 0 && <span className="danger-text"> · {failed} 次失败</span>}
               </dd>
+              <dt>所用工具</dt>
+              <dd>{toolList(tools)}</dd>
             </>
           )}
           {step.kind === 'tool' && step.state === 'failed' && (

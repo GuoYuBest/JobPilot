@@ -76,6 +76,59 @@ def test_tool_events_include_only_safe_identifiers_and_counts() -> None:
 
 
 @pytest.mark.parametrize(
+    ("tool", "fields", "expected"),
+    [
+        ("command_execution", {"command": "git status private-file"}, "git"),
+        (
+            "command_execution",
+            {
+                "command": (
+                    r'"C:\Program Files\PowerShell\7\pwsh.exe" '
+                    '-Command "Get-Content private"'
+                )
+            },
+            "Get-Content",
+        ),
+        ("command_execution", {"command": "/bin/bash -lc 'uv run private.py'"}, "uv"),
+        ("command_execution", {"command": "cmd.exe /d /s /c rg private"}, "rg"),
+        ("command_execution", {"command": "/bin/bash -C git private"}, "bash"),
+        ("command_execution", {"command": "pwsh /c git private"}, "pwsh"),
+        ("command_execution", {"command": 'pwsh -NoProfile -c "private git"'}, "pwsh"),
+        ("command_execution", {"command": "pwsh -c 'C:\\private\\git.exe status'"}, "git"),
+        ("command_execution", {"command": "private=/private/git rg"}, None),
+        ("command_execution", {"command": "https://private.invalid/git"}, None),
+        ("command_execution", {"command": "git \x00private"}, None),
+        ("command_execution", {"command": "private.exe git status"}, None),
+        ("command_execution", {"command": '"private'}, None),
+        ("command_execution", {"command": "git " + "x" * 4096}, None),
+        ("command_execution", {"command": ["git", "private"]}, None),
+        ("mcp_tool_call", {"tool": "read_file", "server": "private"}, "read_file"),
+        ("dynamic_tool_call", {"name": "apply_patch"}, "apply_patch"),
+        ("dynamic_tool_call", {"tool_name": "exec_command"}, "exec_command"),
+        ("mcp_tool_call", {"tool": "read_file", "name": "search_files"}, None),
+        ("collab_tool_call", {"tool": "spawn_agent"}, "spawn_agent"),
+        ("tool_call", {"tool": "private_credential"}, None),
+        ("mcp_tool_call", {"tool": "read_file\nprivate"}, None),
+        ("mcp_tool_call", {"tool": {"name": "read_file"}}, None),
+        ("file_change", {"changes": [{"path": "private"}]}, None),
+        ("web_search", {"query": "private", "name": "read_file"}, None),
+    ],
+)
+def test_tool_name_requires_an_allowlisted_program_or_explicit_tool(
+    tool: str, fields: dict[str, object], expected: str | None
+) -> None:
+    item = {"type": tool, **fields, "arguments": "private", "error": "private"}
+    with patch("core.logger.codex_events.log_event") as log:
+        stream = CodexEvents(None)
+        stream.handle_line(_line("item.started", item=item))
+        stream.handle_line(_line("item.completed", item=item))
+    start, end = log.call_args_list
+    assert start.args[0] == "tool.started" and end.args[0] == "tool.failed"
+    assert start.kwargs.get("tool_name") == end.kwargs.get("tool_name") == expected
+    assert "private" not in str(log.call_args_list)
+
+
+@pytest.mark.parametrize(
     ("item", "expected"),
     [
         ({"type": "command_execution", "status": "completed", "exit_code": 1}, "tool.failed"),

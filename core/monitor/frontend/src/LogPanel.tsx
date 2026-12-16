@@ -9,7 +9,7 @@ import {
   TerminalSquare,
   X,
 } from 'lucide-react'
-import { clockTime, logFacts, logSource, stepTitle } from './labels'
+import { clockTime, logFacts, logMessage, logSource, matchesLog, stepTitle } from './labels'
 import type { Step, Trace } from './trace'
 
 export type LogFilter = { level: string; query: string; scope?: string }
@@ -26,6 +26,7 @@ type Props = {
 
 export function LogPanel({ trace, filters, setFilters, select, expanded, setExpanded }: Props) {
   const { query, level, scope } = filters
+  const search = query.trim().toLowerCase()
   const [openRow, setOpenRow] = useState<number>()
   const selected = trace.steps.find((s) => s.id === scope)
   const owners = new Map(trace.steps.flatMap((s) => s.events.map((e) => [e, s] as const)))
@@ -33,15 +34,15 @@ export function LogPanel({ trace, filters, setFilters, select, expanded, setExpa
     return !selected || s?.id === selected.id || s?.parentId === selected.id
   }
   const rows = trace.events
-    .map((event, index) => ({ event, index, owner: owners.get(event), facts: logFacts(event) }))
+    .map((event, index) => {
+      const owner = owners.get(event)
+      return { event, index, owner, message: logMessage(event, trace, owner), facts: logFacts(event) }
+    })
     .filter(
-      ({ event: e, facts, owner }) =>
+      ({ event: e, message, facts, owner }) =>
         inScope(owner) &&
         (!level || (level === 'errors' ? ['ERROR', 'CRITICAL'].includes(e.level) : e.level === level)) &&
-        [e.event, e.message, e.level, e.timestamp, logSource(e), facts]
-          .join(' ')
-          .toLowerCase()
-          .includes(query.trim().toLowerCase()),
+        matchesLog(e, message, facts, search),
     )
   return (
     <section className={'panel logs' + (expanded ? ' expanded' : '')} id="events">
@@ -57,7 +58,8 @@ export function LogPanel({ trace, filters, setFilters, select, expanded, setExpa
               onClick={() => setFilters({ ...filters, scope: undefined })}
               title="移除节点筛选"
             >
-              {stepTitle(selected)} {selected.events[0].item_id} <X size={13} />
+              <span>{stepTitle(selected)} {selected.events[0].item_id}</span>
+              <X size={13} />
             </button>
           )}
           <label className="search">
@@ -65,7 +67,7 @@ export function LogPanel({ trace, filters, setFilters, select, expanded, setExpa
             <input
               type="search"
               aria-label="搜索日志"
-              placeholder="搜索日志"
+              placeholder="摘要、角色、工具…"
               value={query}
               onChange={(e) => setFilters({ ...filters, query: e.target.value })}
             />
@@ -116,7 +118,7 @@ export function LogPanel({ trace, filters, setFilters, select, expanded, setExpa
               </tr>
             </thead>
             <tbody>
-              {rows.reverse().map(({ event: e, facts, index, owner }) => {
+              {rows.reverse().map(({ event: e, message, facts, index, owner }) => {
                 const toggle = () => {
                   setOpenRow(openRow === index ? undefined : index)
                   if (owner) select(owner.id)
@@ -141,7 +143,7 @@ export function LogPanel({ trace, filters, setFilters, select, expanded, setExpa
                     </td>
                     <td>
                       <div className="message">
-                        {e.message}
+                        {message}
                         {facts && <span>{facts}</span>}
                       </div>
                       {openRow === index && <pre>{JSON.stringify(e, null, 2)}</pre>}

@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react'
 import { StatusIcon } from './FlowPanel'
-import { duration, entryName, resultTitle, stateText, title } from './labels'
+import { duration, entryName, matchesRequest, resultTitle, stateText, title } from './labels'
 import type { Trace } from './trace'
 
 type Props = {
@@ -32,10 +32,7 @@ export function History({ traces, count, current, pinned, select, close }: Props
   const search = query.trim().toLowerCase().replace(/^#/, '')
   const matches = traces.filter(
     (t) =>
-      [t.id, title(t), ...t.roles, t.intent, t.startedAt, t.entry, entryName(t.entry)]
-        .join(' ')
-        .toLowerCase()
-        .includes(search) &&
+      matchesRequest(t, search) &&
       (!status ||
         (status === 'errors'
           ? t.events.some((e) => ['ERROR', 'CRITICAL'].includes(e.level))
@@ -77,7 +74,7 @@ export function History({ traces, count, current, pinned, select, close }: Props
               aria-label="搜索请求"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="编号、角色、来源…"
+              placeholder="摘要、角色、工具…"
             />
           </label>
           <label className={'filter' + (status ? ' active' : '')} title="按请求状态筛选">
@@ -112,7 +109,7 @@ export function History({ traces, count, current, pinned, select, close }: Props
                 ref={trace.id === current ? selected : undefined}
                 aria-current={trace.id === current}
                 onClick={() => select(trace.id)}
-                title={[trace.id, resultTitle(trace), entryName(trace.entry)].join(' · ')}
+                title={[title(trace), trace.id, resultTitle(trace), entryName(trace.entry)].join(' · ')}
               >
                 <StatusIcon state={trace.state} />
                 <strong>{title(trace)}</strong>

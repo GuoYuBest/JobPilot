@@ -6,7 +6,7 @@
 
 - `monitor_api.py` 的 `create_app()` 默认使用 `development.logging.directory`，留空时读取 `~/.jobpilot/development`。静态目录默认为 `../frontend/dist`。仅宿主可在构造时替换目录，两个 API 都不接受查询参数。
 - 入口只监听 IPv4 回环地址，接受 `localhost` 或 `127.0.0.1` 的 Host。拒绝跨源浏览器请求。只开放页面、构建资源和下列接口。访问日志只记固定路由类别、状态码和响应头耗时。本机其他进程也能读取接口，请勿反向代理或共享端口。
-- `monitor_events.py` 通过 Pydantic 严格校验时间戳、级别、请求编号、角色、工具类型及指标。复用角色枚举和开发日志的工具类型、条目编号规则。新增事件需登记事件名和固定中文说明。输出不含原始文案、命令、路径、参数、堆栈或额外字段。
+- `monitor_events.py` 通过 Pydantic 严格校验时间戳、级别、请求编号、角色、工具类型及指标。复用角色枚举、开发日志的条目编号规则和[标签校验](../../logger/event_labels.py)。`message` 由事件对应的固定中文说明和已验证的摘要或工具名重建。文件中的原始文案、命令、路径、参数、堆栈及额外字段不会返回。
 
 ## 事件接口
 
@@ -22,7 +22,14 @@
 | `truncated` | 已达到行数或读取字节上限，可能缺少较早事件 |
 | `source` | `ready` 有可用事件，`empty` 没有可用事件，`unavailable` 读取失败或遇到链接 |
 
-请求开始事件的可选字段 `entry` 只接受开发日志的来源白名单 `chat` 和 `manual`，与上表的文件读取状态 `source` 分开。历史消息和用户文本不进入接口。
+快照和增量共用同一份可选字段契约。缺少摘要或工具名的旧事件照常返回，不从旧文案推断。摘要或工具名含自由文本、放错事件或工具名与类型不匹配时，整行丢弃并计入 `skipped`。
+
+| 事件 | 字段与含义 |
+| --- | --- |
+| `request.started` | `entry` 仅接受 `chat` 和 `manual`，与文件读取状态 `source` 分开。`request_summary` 是固定词表生成的脱敏摘要。原话、历史消息及分类模型的 `summary` 不进入接口 |
+| `intent.matched` | `intent` 给出识别结果，每个 `role` 代表一个候选角色 |
+| `agent.started` | `role` 代表实际开始处理的角色。仅出现创建或复用事件的角色不计入调用 |
+| `tool.started`、`tool.completed`、`tool.failed`、`tool.unconfirmed` | `tool` 是工具类型，`tool_name` 是可核实的程序名或工具名，例如 `git`、`read_file`。按事件区分开始、完成、失败、结果未确认，保留可用的 `item_id`、`exit_code` 和 `file_count` |
 
 ## 文件读取
 

@@ -146,6 +146,13 @@
   .summary h1 {
     font-size: 17px;
   }
+  .request-facts {
+    font-size: 12px;
+    gap: 4px 14px;
+  }
+  .request-facts > div:first-child {
+    width: 100%;
+  }
   .summary .pill,
   .id-copy {
     font-size: 11px;
@@ -201,9 +208,8 @@
     padding: 10px 7px;
     gap: 7px;
   }
-  .timeline small {
-    display: none;
-  }
+}
+@media (max-width: 780px) {
   .log-filters {
     width: 100%;
     flex-wrap: wrap;
@@ -247,9 +253,18 @@
     grid-column: 1/-1;
     min-width: 0;
   }
-  .message {
-    overflow-wrap: anywhere;
-    white-space: normal;
+}
+@media (max-width: 480px) {
+  .timeline button {
+    display: grid;
+    grid-template-columns: 16px minmax(0, 1fr) auto;
+    text-align: left;
+  }
+  .timeline .status-icon {
+    grid-area: 1/1;
+  }
+  .timeline .timeline-label {
+    grid-area: 2/2/3/4;
   }
 }
 @media (max-width: 400px) {

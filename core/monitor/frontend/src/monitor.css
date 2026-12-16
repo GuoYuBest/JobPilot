@@ -418,6 +418,28 @@ main > * {
   gap: 7px;
   margin-right: 6px;
 }
+.request-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 20px;
+  margin-top: -5px;
+  padding: 0;
+}
+.request-facts > div {
+  display: flex;
+  gap: 7px;
+  min-width: 0;
+}
+.request-facts dt {
+  color: var(--sub);
+  white-space: nowrap;
+}
+.request-facts dd {
+  text-align: left;
+}
+.request-facts > div:first-child dd {
+  font-weight: 600;
+}
 .id-copy {
   font: 13px/1.7 var(--mono);
   color: var(--sub);
@@ -591,6 +613,10 @@ main > * {
   padding: 15px 0;
   border-bottom: 1px solid var(--line);
 }
+.node-identity > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .node-identity .step-icon {
   width: 36px;
   height: 36px;
@@ -653,6 +679,14 @@ dd button {
 .log-filters .search {
   width: 180px;
 }
+.log-filters,
+.log-filters .scope {
+  min-width: 0;
+}
+.log-filters .scope span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .scope {
   background: var(--selected);
   padding: 5px 9px;
@@ -689,7 +723,7 @@ dd button {
 .event-table {
   table-layout: fixed;
   width: 100%;
-  min-width: 810px;
+  min-width: 0;
   border-spacing: 0;
   text-align: left;
   font-size: 13px;
@@ -702,17 +736,17 @@ td {
 }
 th:first-child,
 td:first-child {
-  width: 145px;
+  width: 130px;
   padding-left: 20px;
 }
 th:nth-child(2) {
-  width: 104px;
+  width: 92px;
 }
 th:nth-child(3) {
-  width: 122px;
+  width: 104px;
 }
 th:nth-child(4) {
-  width: 205px;
+  width: 175px;
 }
 th {
   position: sticky;
@@ -736,14 +770,12 @@ td time {
   overflow-wrap: anywhere;
 }
 .message {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
   color: var(--ink);
 }
 .message span {
-  margin-left: 12px;
-  color: var(--muted);
+  margin-left: 9px;
+  color: var(--sub);
   font-size: 12px;
 }
 pre {
@@ -785,10 +817,6 @@ tbody tr:hover {
 }
 tbody tr.open {
   background: var(--selected);
-}
-.open .message {
-  white-space: normal;
-  overflow-wrap: anywhere;
 }
 .empty {
   display: flex;

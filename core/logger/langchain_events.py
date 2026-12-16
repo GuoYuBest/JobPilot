@@ -16,7 +16,7 @@ def log_chain_start(run: Run, *, role: StrEnum | None = None) -> None:
     if role is None:
         log_event("intent.started", "开始识别意图")
     else:
-        log_event("agent.started", "Agent 开始处理", role=role)
+        log_event("agent.started", "已调用 Agent，开始处理", role=role)
 
 
 def log_chain_end(run: Run, *, role: StrEnum | None = None) -> None:

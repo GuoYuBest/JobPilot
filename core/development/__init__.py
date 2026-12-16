@@ -10,6 +10,7 @@ from langsmith import tracing_context
 from backend.config import DevelopmentSettings, get_development_settings
 from core.intent import RouteResult, get_router
 from core.logger import configure_llm_logging, log_event, request_context
+from core.logger.event_labels import summarize_request
 from core.roles import ROLE_REGISTRY
 
 from .chat_request import ChatRequest
@@ -44,6 +45,7 @@ def _get_service(settings: DevelopmentSettings) -> _DevelopmentService:
 def run_development(text: str | ChatRequest, *, execute: bool = False) -> RouteResult:
     """仅供本机开发调用。execute 必须由可信宿主根据本轮明确要求提供。"""
     chat = text if isinstance(text, ChatRequest) else None
+    current_text = text if isinstance(text, str) else text.text
     with request_context() as request_id, tracing_context(enabled=False):
         started = perf_counter()
         try:
@@ -52,11 +54,16 @@ def run_development(text: str | ChatRequest, *, execute: bool = False) -> RouteR
             log_event("config.failed", "开发配置加载失败", level=logging.CRITICAL, exc_info=True)
             raise
         configure_llm_logging(settings.logging)
+        history = chat.history if chat else ()
+        previous_request = next(
+            (message.content for message in reversed(history) if message.role == "user"), ""
+        )
         log_event(
             "request.started",
             "开发请求开始",
             authorized=execute is True,
             entry="chat" if chat else "manual",
+            request_summary=summarize_request(current_text, previous_request=previous_request),
         )
         result: RouteResult | None = None
         try:
@@ -69,7 +76,7 @@ def run_development(text: str | ChatRequest, *, execute: bool = False) -> RouteR
             else:
                 service = _get_service(settings)
                 result = service.router.route(
-                    text if isinstance(text, str) else text.text,
+                    current_text,
                     history=chat.get_history() if chat else (),
                     role_models=service.models,
                     allow_execution=execute is True and settings.allow_writes,

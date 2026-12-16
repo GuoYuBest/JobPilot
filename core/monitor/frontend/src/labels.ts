@@ -21,6 +21,7 @@ const tools: Record<string, string> = {
   web_search: '网页检索',
   collab_tool_call: '协作调用',
   dynamic_tool_call: '动态工具',
+  tool_call: '工具调用',
 }
 export const stateText: Record<State, string> = {
   success: '已完成',
@@ -29,9 +30,22 @@ export const stateText: Record<State, string> = {
   running: '运行中',
   unknown: '未确认',
 }
+const statuses: Record<string, string> = {
+  routed: '分派完成',
+  unavailable: '不可用',
+  error: stateText.failed,
+  clarify: intents.clarify,
+  unsupported: intents.unsupported,
+  blocked: stateText.blocked,
+  failed: stateText.failed,
+  completed: stateText.success,
+}
 export const roleName = (role?: string) => (role && roles[role]) || 'Agent'
+export const roleList = (items: string[]) => items.map(roleName).join('、') || '未见记录'
 export const intentName = (intent?: string) => (intent && intents[intent]) || '开发请求'
-export const toolName = (tool?: string) => (tool && tools[tool]) || '工具调用'
+export const statusName = (status?: string) => (status && statuses[status]) || stateText.unknown
+export const toolType = (tool?: string) => (tool && tools[tool]) || '工具调用'
+export const sandboxName = (sandbox: string) => (sandbox === 'workspace-write' ? '工作区读写' : '只读')
 export const entryName = (entry: LogEvent['entry']) =>
   entry === 'chat' ? 'Codex 对话' : entry === 'manual' ? '直接调用' : '未标注'
 export const formatCount = (v?: number) => (v == null ? '—' : v.toLocaleString('en-US'))
@@ -63,13 +77,13 @@ export function tokens(item: Step | Trace) {
     : (item.inputTokens ?? 0) + (item.outputTokens ?? 0)
 }
 export function title(t: Trace) {
-  if (!t.roles.length) return t.intent === 'unsupported' ? '未匹配角色' : intentName(t.intent)
-  const name = t.roles.length > 1 ? '多角色' : roleName(t.roles[0])
-  return name + ' · ' + intentName(t.intent)
+  if (t.requestSummary) return t.requestSummary
+  if (t.calledRoles.length) return roleList(t.calledRoles) + ' · ' + intentName(t.intent)
+  if (t.candidateRoles.length) return '候选 ' + roleList(t.candidateRoles) + ' · ' + intentName(t.intent)
+  return t.intent === 'unsupported' ? '未匹配角色' : intentName(t.intent)
 }
 export function resultTitle(t: Trace) {
-  if (t.status === 'clarify' || t.status === 'unsupported') return intentName(t.status)
-  if (t.status === 'unavailable') return '不可用'
+  if (t.state === 'blocked') return statusName(t.status)
   return stateText[t.state]
 }
 export function stepTitle(step: Step) {
@@ -81,9 +95,61 @@ export function stepTitle(step: Step) {
     case 'agent':
       return roleName(step.role)
     case 'tool':
-      return toolName(step.events[0]?.tool)
+      return step.toolName ?? toolType(step.toolType)
     case 'result':
       return '返回结果'
+  }
+}
+export function toolList(steps: Step[]) {
+  return [...new Set(steps.filter((s) => s.kind === 'tool').map(stepTitle))].join('、')
+}
+export function toolCaller(step: Step) {
+  if (step.role) return roleName(step.role)
+  return step.parentId === 'intent' ? '意图识别' : '调用方未记录'
+}
+export function matchesRequest(t: Trace, search: string) {
+  if (!search) return true
+  const fields = [
+    t.id, title(t), t.intent, intentName(t.intent), t.startedAt, t.entry, entryName(t.entry), resultTitle(t),
+    ...t.roles, ...t.roles.map(roleName),
+  ]
+  if (fields.join(' ').toLowerCase().includes(search)) return true
+  return t.steps.some((step) => {
+    if (step.kind !== 'tool') return false
+    return [step.toolName, step.toolType, toolType(step.toolType)].join(' ').toLowerCase().includes(search)
+  })
+}
+export function instanceLabel(step: Step) {
+  for (const e of step.events) {
+    if (e.event === 'agent.created') return '已创建'
+    if (e.event === 'agent.reused') return '已复用'
+    if (e.event === 'agent.failed') return '创建失败'
+  }
+}
+export function callLabel(step: Step) {
+  return step.calledAt ? '已调用' : '未见调用记录'
+}
+export function stepCaption(step: Step, trace: Trace) {
+  switch (step.kind) {
+    case 'request':
+      return trace.requestSummary ?? '未记录摘要'
+    case 'intent':
+      return (trace.intent ? intentName(trace.intent) : '意图未记录') + ' · 候选 ' + roleList(trace.candidateRoles)
+    case 'agent': {
+      const call = callLabel(step)
+      const instance = instanceLabel(step)
+      if (!step.calledAt && instance && step.state === 'unknown') return instance + ' · ' + call
+      return call + ' · ' + stateText[step.state]
+    }
+    case 'tool': {
+      const last = step.events.at(-1)!
+      const result = stateText[step.state]
+      if (last.exit_code != null) return result + ' · 退出码 ' + last.exit_code
+      if (last.file_count != null) return result + ' · ' + last.file_count + ' 个文件'
+      return result
+    }
+    case 'result':
+      return resultTitle(trace) + ' · 实际调用 ' + roleList(trace.calledRoles)
   }
 }
 export function logSource(e: LogEvent) {
@@ -95,22 +161,58 @@ export function logSource(e: LogEvent) {
   if (e.role) return roleName(e.role)
   return '系统'
 }
+export function logMessage(e: LogEvent, trace: Trace, owner?: Step) {
+  const role = e.role ? roleName(e.role) : '角色未记录'
+  const intent = e.intent ? intentName(e.intent) : '意图未记录'
+  switch (e.event) {
+    case 'request.started':
+      return '请求开始 · ' + (e.request_summary ? '脱敏摘要 ' + e.request_summary : '未记录摘要')
+    case 'intent.matched':
+      return intent + ' · 候选角色 ' + role
+    case 'intent.routed':
+      return intent + ' · 分派完成 · 实际调用 ' + roleList(trace.calledRoles)
+    case 'request.finished': {
+      const request = e.intent && e.intent !== e.status ? intent + '请求' : '请求'
+      return request + '结束 · ' + statusName(e.status) + ' · 实际调用 ' + roleList(trace.calledRoles)
+    }
+    case 'agent.created':
+      return '已创建实例 · ' + role
+    case 'agent.reused':
+      return '已复用实例 · ' + role
+    case 'agent.started':
+      return '实际调用 ' + role + ' · 开始处理'
+    case 'execution.report':
+      return role + ' · 执行回执 · ' + statusName(e.status)
+  }
+  if (owner?.kind === 'tool') {
+    const result = e.event === 'tool.started' ? '开始调用' : stateText[owner.state]
+    const name = e.tool_name ?? (e.item_id ? owner.toolName : undefined)
+    return [toolCaller(owner), toolType(owner.toolType), name, result].filter(Boolean).join(' · ')
+  }
+  const stage = e.role ? role : owner?.kind === 'intent' && !e.event.startsWith('intent.') ? '意图识别' : ''
+  return stage ? stage + ' · ' + e.message : e.message
+}
 export function logFacts(e: LogEvent) {
   return [
-    e.role,
-    e.intent,
-    e.sandbox,
-    e.item_id,
-    e.tool,
-    e.status,
-    e.exit_code != null && 'exit_code=' + e.exit_code,
+    e.authorized != null && (e.authorized ? '已授权执行' : '未授权执行'),
+    e.sandbox && sandboxName(e.sandbox),
+    e.exit_code != null && '退出码 ' + e.exit_code,
     e.file_count != null && e.file_count + ' 个文件',
+    e.item_id,
     e.elapsed_ms != null && duration(e.elapsed_ms),
     e.input_tokens != null && '输入 ' + formatCount(e.input_tokens),
     e.output_tokens != null && '输出 ' + formatCount(e.output_tokens),
   ]
     .filter(Boolean)
     .join(' · ')
+}
+export function matchesLog(e: LogEvent, message: string, facts: string, search: string) {
+  if (!search) return true
+  // 中文展示和原有结构化字段都可搜索，展开与导出仍使用接口事件。
+  return [
+    message, facts, logSource(e), e.event, e.message, e.level, e.timestamp, e.role, e.intent,
+    e.stage, e.sandbox, e.tool, e.status, e.exit_code != null ? 'exit_code=' + e.exit_code : '',
+  ].join(' ').toLowerCase().includes(search)
 }
 export function exportLog(t: Trace) {
   const href = URL.createObjectURL(

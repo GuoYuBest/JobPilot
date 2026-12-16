@@ -122,6 +122,34 @@ def test_snapshot_orders_archives_and_rebuilds_safe_messages(tmp_path: Path) -> 
         assert active.read_bytes() == original
 
 
+def test_snapshot_validates_topic_and_tool_labels_and_keeps_legacy_events(tmp_path: Path) -> None:
+    summary = "检查工具调用日志"
+    (tmp_path / "llm.jsonl").write_bytes(
+        _line()
+        + _line("tool.started", tool="command_execution")
+        + _line(request_summary=summary, message="PRIVATE", summary="PRIVATE")
+        + _line("tool.failed", tool="mcp_tool_call", tool_name="read_file", arguments="PRIVATE")
+        + _line(request_summary="检查日志监测、PRIVATE")
+        + _line(request_summary="检查日志监测、工具调用、意图识别、需求摘要")
+        + _line(request_summary="检查日志监测、日志监测")
+        + _line("agent.started", request_summary=summary)
+        + _line("tool.started", tool="command_execution", tool_name="git PRIVATE")
+        + _line("tool.completed", tool="web_search", tool_name="git")
+        + _line("tool.completed", tool_name="git")
+        + _line("request.started", tool="command_execution", tool_name="git")
+    )
+    with TestClient(create_app(tmp_path, tmp_path / "dist"), base_url=_ORIGIN) as client:
+        response = client.get("/api/events")
+    assert response.status_code == 200 and "PRIVATE" not in response.text
+    batch = response.json()
+    assert batch["skipped"] == 8
+    old_start, old_tool, start, tool = batch["events"]
+    assert "request_summary" not in old_start and old_start["message"] == "开发请求开始"
+    assert "tool_name" not in old_tool and old_tool["message"] == "工具调用开始"
+    assert start["request_summary"] == summary and summary in start["message"]
+    assert tool["tool_name"] == "read_file" and tool["message"] == "工具调用失败 · read_file"
+
+
 def test_only_local_read_only_access(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     dist = tmp_path / "dist"
     dist.mkdir()
@@ -233,7 +261,7 @@ def test_sse_snapshot_append_and_disconnect(
     shutting_down = asyncio.Event()
     app = create_app(tmp_path, tmp_path / "dist", should_stop=shutting_down.is_set)
     active = tmp_path / "llm.jsonl"
-    active.write_bytes(_line())
+    active.write_bytes(_line(request_summary="展示脱敏后的需求摘要，不留存原文", message="PRIVATE"))
     scope: Scope = {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.3"},
@@ -263,14 +291,25 @@ def test_sse_snapshot_append_and_disconnect(
                 return
             payload = json.loads(frame["data"])
             assert len(payload["events"]) == 1
+            assert "PRIVATE" not in frame["data"]
             frames.append((frame["event"], payload["events"][0]["event"]))
             if len(frames) == 1:
+                assert payload["events"][0]["request_summary"] == "展示脱敏后的需求摘要，不留存原文"
                 with active.open("ab") as file:
-                    file.write(_line("request.finished"))
-            elif stop_server:
-                shutting_down.set()
+                    file.write(
+                        _line(
+                            "tool.completed",
+                            tool="command_execution",
+                            tool_name="rg",
+                            command="PRIVATE",
+                        )
+                    )
             else:
-                stopped.set()
+                assert payload["events"][0]["tool_name"] == "rg"
+                if stop_server:
+                    shutting_down.set()
+                else:
+                    stopped.set()
 
     asyncio.run(asyncio.wait_for(app(scope, receive, send), timeout=5))
-    assert frames == [("snapshot", "request.started"), ("append", "request.finished")]
+    assert frames == [("snapshot", "request.started"), ("append", "tool.completed")]
