@@ -4,6 +4,8 @@
 
 [HTML 解析测试](test_html_parser.py)使用虚构页面验证正文清洗、章节和列表、Markdown、JSON-LD 优先级、损坏数据、空正文、来源校验、并发隔离及日志脱敏。运行 `uv run --locked pytest tests/test_html_parser.py tests/test_job_retrieval.py tests/test_settings.py tests/test_logger.py`。解析器通过不代表已完成真实网站采集或向量入库。
 
+[岗位解析测试](test_job_parser.py)验证[招聘岗位解析](../backend/job_parser/README.md)的字段证据、缺失与冲突、薪资范围、经验标签和专项要求分离、多岗位隔离、损坏数据、并发和日志脱敏。运行 `uv run --locked pytest tests/test_job_parser.py tests/test_html_parser.py tests/test_logger.py tests/test_settings.py tests/test_job_retrieval.py`。虚构页面仅验证解析阶段，J01–J05 的完整收集流程仍待验收。
+
 [嵌入测试](test_embedding.py)用模拟模型与本机构造的分词器验证查询前缀、截断边界、输出校验、并发复用、释放、异常恢复和脱敏。[岗位检索测试](test_job_retrieval.py)用模拟向量及真实本地 Qdrant 验证条件新增、复合过滤、排序、阈值、召回数量、异常与损坏快照。
 
 [本机大模型测试](test_local_llm.py)使用虚构输入与模拟响应。运行 `uv run --locked pytest tests/test_local_llm.py tests/test_settings.py tests/test_logger.py -rs`，核对普通、流式与结构化输出、取消与中断、配置限制、并发释放和日志隔离。官方集成的 HTTP 契约用例必须在装有 `langchain-ollama` 的环境中通过，跳过时该项未验证。真实模型、GPU 和 BGE 共存的检查步骤见[本机大语言模型](../backend/llm/README.md#验证)。

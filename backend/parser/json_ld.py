@@ -48,15 +48,26 @@ def read_json_ld(soup: BeautifulSoup, warnings: list[ParseWarning]) -> tuple[_No
     return tuple(records)
 
 
-def _nodes(value: JsonValue) -> Iterator[_Node]:
+def iter_schema_nodes(
+    value: JsonValue, path: str, *, include_items: bool = False
+) -> Iterator[tuple[str, _Node, set[str]]]:
+    """保留对象路径和规范化类型。列表中的条目默认不作为页面主对象。"""
     if isinstance(value, list):
-        for item in value:
-            yield from _nodes(item)
+        for index, item in enumerate(value):
+            yield from iter_schema_nodes(item, f"{path}[{index}]", include_items=include_items)
     elif isinstance(value, dict):
-        yield value
-        for key in ("@graph", "mainEntity"):
+        types = _schema_types(value)
+        yield path, value, types
+        keys = ["@graph", "mainEntity"]
+        if include_items and "ItemList" in types:
+            keys.append("itemListElement")
+        if include_items and "ListItem" in types:
+            keys.append("item")
+        for key in keys:
             if key in value:
-                yield from _nodes(value[key])
+                yield from iter_schema_nodes(
+                    value[key], f"{path}.{key}", include_items=include_items
+                )
 
 
 def _schema_types(node: _Node) -> set[str]:
@@ -73,9 +84,8 @@ def select_primary(records: tuple[_Node, ...]) -> tuple[PageType, _Node]:
     jobs: list[_Node] = []
     articles: list[_Node] = []
     pages: list[_Node] = []
-    for record in records:
-        for node in _nodes(record):
-            types = _schema_types(node)
+    for index, record in enumerate(records):
+        for _, node, types in iter_schema_nodes(record, f"json_ld[{index}]"):
             if "JobPosting" in types:
                 jobs.append(node)
             elif types & _ARTICLES:

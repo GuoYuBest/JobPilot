@@ -47,4 +47,6 @@ payload = page.model_dump(mode="json")
 
 清洗依据标签、常见导航和广告标记、hidden、aria-hidden 及行内隐藏样式。外部样式表、动态渲染和无语义标记的广告可能影响提取结果。JSON-LD 保留原始字段，可能含 HTML 或敏感信息。所有页面内容均为不可信输入，显示时需按输出环境转义，持久化前需另行筛选授权字段。此阶段不推断薪资、城市等业务信息。
 
+需要读取岗位字段时，将 `ParsedPage` 传入[招聘岗位解析器](../job_parser/README.md)。两层共用 `iter_schema_nodes` 遍历结构化对象，只有岗位层启用 ItemList 条目遍历，列表项不会覆盖页面主标题或正文。
+
 [离线测试](../../tests/test_html_parser.py)使用虚构页面。运行 `uv run --locked pytest tests/test_html_parser.py tests/test_job_retrieval.py tests/test_settings.py tests/test_logger.py`。
