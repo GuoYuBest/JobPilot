@@ -31,6 +31,7 @@ from core.logger.event_labels import is_request_summary, summarize_request
 from core.logger.llm_log import _EventFile
 from core.monitor.backend.event_feed import EventFeed
 from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, Role
+from core.roles.prompts.project_manager import TASK_BREAKDOWN_RULES
 
 _CHECK = {
     "source": "langchain",
@@ -912,6 +913,8 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
     calls = cli.call_args_list
     prompts = [call.kwargs["input"].decode() for call in calls]
     assert all(text in prompt for prompt in prompts)
+    for index, prompt in enumerate(prompts):
+        assert prompt.count(TASK_BREAKDOWN_RULES) == int(index == 2)  # 仅项目经理拆分时
     assert "private-scope" not in prompts[1] and all("private-scope" in p for p in prompts[2:])
     assert all("private-receipt" not in p for p in prompts)
     for prompt, number in zip(prompts[3:7], (4, 2, 3, 1), strict=True):
@@ -963,6 +966,121 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
     assert "演示数据已有城市字段" not in logs
 
 
+def test_grouped_delivery_preserves_acceptance_with_fewer_developer_calls(
+    cli: Mock, tmp_path: Path
+) -> None:
+    """固定需求和角色，仅预设两种拆分答复。按实际下发的任务和启动事件计数。"""
+    backend, tester = Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER
+    request = ChatRequest(text="在岗位模块一次交付城市筛选接口、配套校验和接口说明。")
+    criteria = ("接口只返回指定城市", "校验拒绝空白城市", "说明列出成功和拒绝示例")
+    acceptance = "。".join(criteria)
+    document = {**_DOCUMENT, "goal": request.text, "acceptance": acceptance}
+    separate = [
+        {
+            **_BACKEND_TASK,
+            "title": title,
+            "acceptance": condition,
+            "dependsOn": [i] if i else [],
+        }
+        for i, (title, condition) in enumerate(
+            zip(("岗位筛选接口", "岗位参数校验", "岗位接口说明"), criteria, strict=True)
+        )
+    ]
+    grouped = [{**_BACKEND_TASK, "title": "交付岗位城市筛选", "acceptance": acceptance}]
+    test = {**_BACKEND_TASK, "role": tester, "title": "独立验证筛选", "acceptance": acceptance}
+    observations = []
+    for tasks in (separate, grouped):
+        cli.reset_mock()
+        ids = list(range(1, len(tasks) + 1))
+        _set_replies(
+            cli,
+            _decision("execution", backend, tester),
+            json.dumps(document),
+            _plan(*tasks, {**test, "dependsOn": ids}),
+            *(_completed("已交付") for _ in tasks),
+            _completed("验证完成"),
+            _AUDIT,
+        )
+        result = run_development(request, execute=True)
+        assert result.status == "routed" and result.request_id
+        plan = result.breakdown
+        assert plan and plan.tasks[-1].depends_on == plan.task_order[:-1] == tuple(ids)
+        assert plan.task_order[-1:] == (len(tasks) + 1,)
+        assert plan.tasks[-1].acceptance == acceptance
+        prompts = [call.kwargs["input"].decode() for call in cli.call_args_list]
+        assert request.text in prompts[2] and json.dumps(document, ensure_ascii=False) in prompts[2]
+        assert "同一开发角色在同一模块、同一授权范围" in prompts[2]
+        assert "强依赖" in prompts[2] and "共同验收，合并为一个开发项" in prompts[2]
+        assert "逐项列出交付物和对应验收条件" in prompts[2]
+        assert "测试依赖相应实现" in prompts[2]
+        # 只核对开发项自身的验收字段，避免把附带的需求文档误算为覆盖。
+        delivered = []
+        for number, prompt in zip(ids, prompts[3:-2], strict=True):
+            task = plan.tasks[number - 1]
+            assert '"task": ' + json.dumps(task.model_dump(), ensure_ascii=False) in prompt
+            delivered.extend(task.acceptance.split("。"))
+        assert tuple(delivered) == criteria
+        snapshot = EventFeed(tmp_path).read()
+        assert snapshot and not snapshot[2].skipped
+        starts = [
+            e.role
+            for e in snapshot[2].events
+            if e.request_id == result.request_id and e.event == "agent.started"
+        ]
+        assert starts == [Role.PROJECT_MANAGER] * 2 + [backend] * len(tasks) + [
+            tester,
+            Role.CODE_REVIEWER,
+        ]
+        observations.append(
+            (len(plan.task_order[:-1]), starts.count(backend), len(delivered), cli.call_count)
+        )
+    assert observations == [(3, 3, 3, 8), (1, 1, 3, 6)]
+
+
+def test_breakdown_preserves_separate_deliveries_and_external_dependencies(cli: Mock) -> None:
+    """前端切换必须位于两次后端变更之间，合并首尾会成环。"""
+    backend, frontend = Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER
+    steps: list[tuple[Role, str, list[int]]] = [
+        (backend, "岗位接口兼容新旧字段", []),
+        (frontend, "岗位页面切换到新字段", [1]),
+        (backend, "切换验证后移除旧字段", [2]),
+        (backend, "独立交付岗位排序", []),
+        (backend, "按单独授权更新日志配置", []),
+    ]
+    tasks = [
+        {**_BACKEND_TASK, "title": title, "role": role, "dependsOn": deps, "acceptance": title}
+        for role, title, deps in steps
+    ]
+    goal = "，".join(title for _, title, _ in steps)
+    test = {
+        **_BACKEND_TASK,
+        "role": Role.TEST_ENGINEER,
+        "title": "独立验证全部交付物",
+        "acceptance": goal,
+        "dependsOn": [1, 2, 3, 4, 5],
+    }
+    _set_replies(
+        cli,
+        _decision("execution", backend, frontend, Role.TEST_ENGINEER),
+        json.dumps({**_DOCUMENT, "goal": goal, "acceptance": goal}),
+        _plan(*tasks, test),
+        *(_completed("已完成") for _ in tasks),
+        _completed("验证完成"),
+        _AUDIT,
+    )
+    result = run_development(ChatRequest(text=goal), execute=True)
+    assert result.status == "routed" and result.request_id
+    rules = cli.call_args_list[2].kwargs["input"].decode().splitlines()[0]
+    assert "跨角色、跨模块、授权范围不同、可独立交付或必须分阶段验证" in rules
+    assert "遗漏验收条件或产生循环依赖，保留拆分" in rules
+    assert "更新所有 dependsOn" in rules and "去重并排除自引用和无效编号" in rules
+    assert result.breakdown and result.breakdown.task_order == (1, 2, 3, 4, 5, 6)
+    assert result.breakdown.tasks[-1].depends_on == (1, 2, 3, 4, 5)
+    for task, call in zip(tasks, cli.call_args_list[3:-2], strict=True):
+        assert json.dumps(task, ensure_ascii=False) in call.kwargs["input"].decode()
+    _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write"] * 6 + ["read-only"])
+
+
 @pytest.mark.parametrize(
     ("verdict", "status"), [("clarify", "clarify"), ("blocked", "unavailable")]
 )
@@ -995,6 +1113,19 @@ def test_chat_stops_before_breakdown_for_unresolved_document(
         [json.dumps(_DOCUMENT), _plan(_BACKEND_TASK, {**_BACKEND_TASK, "role": "code_reviewer"})],
         [json.dumps(_DOCUMENT), _plan({**_BACKEND_TASK, "execute": True})],
         [json.dumps(_DOCUMENT), _plan({**_BACKEND_TASK, "dependsOn": [1]})],
+        # 合并后留下的失效编号、重复前置和环必须在首次开发调用前拒绝。
+        [json.dumps(_DOCUMENT), _plan({**_BACKEND_TASK, "dependsOn": [3]})],
+        [
+            json.dumps(_DOCUMENT),
+            _plan(_BACKEND_TASK, {**_BACKEND_TASK, "title": "配置", "dependsOn": [1, 1]}),
+        ],
+        [
+            json.dumps(_DOCUMENT),
+            _plan(
+                {**_BACKEND_TASK, "dependsOn": [2]},
+                {**_BACKEND_TASK, "title": "配置", "dependsOn": [1]},
+            ),
+        ],
     ],
 )
 def test_invalid_workflow_never_starts_writes(

@@ -21,6 +21,7 @@ from core.intent import ExecutionReport, RequirementDocument, ReviewReport, Task
 from core.logger import is_current_request, is_request_tracked, log_event
 from core.logger.codex_events import CodexEvents
 from core.roles import ROLE_REGISTRY, Role
+from core.roles.prompts.project_manager import TASK_BREAKDOWN_RULES
 
 from .event_stream import read_event_stream
 from .execution_monitor import run_execution
@@ -160,8 +161,9 @@ class CodexChatModel(BaseChatModel):
             output_model = TaskBreakdown
             instructions += (
                 "本次仅根据最后一条助手消息中的需求文档拆分，覆盖且仅使用其中 roles 指定的角色。"
-                "按独立交付物划分，合并可一起完成的工作，最多 16 项，每项标题和验收各不超过"
-                " 1024 字。保持同角色任务标题唯一。测试依赖相应实现，不添加复核或交付角色。"
+                f"{TASK_BREAKDOWN_RULES}"
+                "最多 16 项，每项标题和验收各不超过 1024 字。保持同角色任务标题唯一。"
+                "测试依赖相应实现，不添加复核或交付角色。"
             )
         elif self.role is Role.CODE_REVIEWER and phase == "review":
             output_model = ReviewReport
