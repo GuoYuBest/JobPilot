@@ -41,25 +41,22 @@ print(router.route("请设计一个品牌 Logo").message)
 
 | status | 处理方式 |
 | --- | --- |
-| `routed` | 全部匹配角色已独立答复。按首次出现顺序去重，每个角色只调用一次，不把前一个角色的答复传给后一个 |
-| `clarify` | 输入为空或需要澄清时返回问题，不调用角色 |
+| `routed` | 普通路由按首次出现顺序去重，每角色答复一次。自动开发按任务调用，要求全部执行回执及适用的只读审查合规 |
+| `clarify` | 输入为空、分类或需求分析需要澄清时返回问题，不启动执行角色 |
 | `unsupported` | 任务超出职责、没有目标、角色不存在或能力不符时返回固定提示。多角色中有一项不符也不分派 |
 | `unavailable` | 缺少指定模型、授权不足、开发入口关闭或角色报告执行受阻 |
 | `error` | 识别或调用失败、执行失败或回执无效。不会改派或自动重试，先前角色可能已执行部分操作 |
 
-## 工作台需求建议
+## 自动开发流程
 
-[分析请求](../monitor/frontend/src/work-plan.ts)的固定首行是「请项目经理只分析以下需求，保留限制与否定条件，不执行开发或测试。」。可带原有的「JobPilot 讨论」前缀。只检查本轮首行，历史和正文不触发此格式。分类仍需匹配项目经理单一角色和只读意图。未匹配、要求澄清或服务异常沿用原有状态。
+[对话入口](../development/README.md#对话自动开发)设置 `plan_execution=True`。这只指定分派方式，仍须先通过意图、授权、注册表、角色模型和请求追踪检查。普通路由默认关闭编排。角色和模型单例中均不保存文档、任务编号或执行状态。
 
-成功时 `RouteResult.message` 为一份可导入的 [WorkProposal](work_plan.py) JSON。字段均为字符串，另有 `tasks` 数组。
+1. [项目经理](../roles/prompts/project_manager.py)只读生成 [RequirementDocument](work_plan.py)。`goal`、`scope`、`acceptance` 记录增强后的目标、约束与可观察验收条件。`reverse`、`counterexample`、`conflict`、`feasibility` 记录验证依据。每项最多 1024 字符。只有 `verdict=ready`、依据完整且 `questions` 为空才拆分。`clarify` 或 `blocked` 必须列明问题，分别返回 `clarify` 或 `unavailable`。结构检查无法证明分析结论正确。
+2. 第二次只读调用根据文档和候选角色生成 [TaskBreakdown](work_plan.py)。每项只接受 `title`、`role`、`priority`、`dependsOn` 和 `acceptance`。为限制模型引发的单轮调用量，接受 1 至 16 项。同一角色拒绝重复标题，计划角色集合必须与原执行候选完全一致，不能增删角色或把只读角色转为写入。
+3. 编号从 1 起对应原数组位置。前置编号须为不重复的整数，拒绝缺失、自依赖及环。复用标准库 `graphlib.TopologicalSorter` 释放就绪项，用 `heapq` 每步先选 P0、P1、P2，同级按原编号。仅在前项回执校验完成后继续。开发、测试均按已核对的任务顺序执行，不额外授权测试。
+4. 开发后用 [ReviewReport](work_plan.py) 核对独立只读审查结果。`blocked`、`failed`、无效或中断都会停止交付。只读审查不发起修复。执行角色的 `reuse_reviews` 按角色汇总，同角色多次执行的检查项依次保留。完整文档和拆分结果仅给可信调用方，监测使用[脱敏进度](development_flow.py)。普通输入不再识别特殊首行，旧版合并建议 `WorkProposal` 已移除。
 
-- `goal`、`scope`、`acceptance` 记录目标、限制与验收标准。另需 `reverse`、`counterexample`、`conflict`、`feasibility` 四项依据。方案对比 `comparison` 和 A/B 设计 `ab` 不适用时传空字符串。字段齐全无法证明分析成立或实验已经执行。
-- `questions` 为空表示没有列出的待澄清问题。存在问题时可留空未知字段，但 `tasks` 必须为空。空任务可以作为草稿，不能用于调度。
-- 每项只含 `title`、`role`、`priority`、`dependsOn` 和 `acceptance`。角色复用 `Role`，编号从 1 起对应数组位置。前置编号须为不重复的整数，拒绝缺失、自依赖及环。用标准库 `graphlib.TopologicalSorter` 验证并释放就绪项，`heapq` 每步优先选 P0、P1、P2，同级按原编号。调用 `get_task_order()` 获取顺序，不改写任务或引用。
-
-沿用 LangChain 的 `ChatPromptTemplate`、`MessagesPlaceholder`、`create_agent` 和请求级 `configurable`。当前 CLI 模型未实现 `bind_tools`，无法直接使用 `BaseChatModel.with_structured_output`。复用已有 CLI 输出模式和 Pydantic 完整 JSON 校验，避免宽松解析补齐截断答复。无效建议返回 `error`，只记录 `agent.plan.failed`，不在日志中保存原文或建议。输入为对话与 JSON，无文档加载、HTML 转换、切分或检索步骤。
-
-建议不授予执行权限。[逐项交接](../development/README.md#工作台逐项交接)传入的 `expected_role` 只能进一步限制分类结果。普通分派省略该参数，继续支持多角色。
+复用 LangChain 的 `ChatPromptTemplate`、`MessagesPlaceholder`、`create_agent`、`configurable` 和生命周期监听器。CLI 模型未实现 `bind_tools`，无法直接使用 `BaseChatModel.with_structured_output`。沿用 `--output-schema` 和 Pydantic 完整 JSON 校验，避免宽松解析补齐截断答复。锁定版 `TodoListMiddleware` 的待办仅含内容与状态，`HumanInTheLoopMiddleware` 处理模型工具审批，两者均不能校验项目角色、依赖、回执和宿主授权。这里处理对话和结构化数据，无新增文件加载、HTML 转换、切分、检索或第三方模型接入。
 
 ## 执行回执
 

@@ -18,6 +18,7 @@
 | 字段 | 含义 |
 | --- | --- |
 | `events` | 通过校验的事件数组，缺失的可选字段不发送 |
+| `workflows` | 可选。按完整请求编号返回本批最新的[开发流程](#开发流程)。没有进度事件时省略 |
 | `skipped` | 快照中为窗口内丢弃的完整行数，增量中为本批丢弃行数 |
 | `truncated` | 已达到行数或读取字节上限，可能缺少较早事件 |
 | `source` | `ready` 有可用事件，`empty` 没有可用事件，`unavailable` 读取失败或遇到链接 |
@@ -30,12 +31,20 @@
 | `request.tracking.failed`、`request.failed` | 分别表示请求编号或日志核对失败、开发入口处理异常。只展示固定说明，日志文件不可写时需查看入口回执 |
 | `intent.matched` | `intent` 给出识别结果，每个 `role` 代表一个候选角色 |
 | `agent.started` | `role` 代表实际开始处理的角色。仅出现创建或复用事件的角色不计入调用 |
-| `agent.plan.failed` | [工作台需求建议](../../intent/README.md#工作台需求建议)未通过后端校验。沿用固定事件说明和脱敏字段，不展示建议原文 |
+| `request.workflow` | [自动开发流程](../../intent/README.md#自动开发流程)已有进度变化。统计字段仅用于生成独立的 `workflows`，不进入导出的事件 |
+| `agent.plan.failed`、`agent.review.invalid` | 分别表示需求、任务或审查回执校验失败，不展示答复原文 |
+| `agent.plan.blocked`、`agent.review.blocked`、`agent.review.failed` | 分别表示需求受阻、缺少审查条件或审查发现阻断问题，按返回结果停止流程 |
 | `execution.silent` | 授权执行仍在观察，`role` 标识角色，`elapsed_ms` 为本段静默时长。可在事件日志筛选 WARNING |
 | `stream.failed` | 授权执行的输入或事件通道中断。与跳过单条坏事件的 `stream.warning` 分开显示 |
 | `tool.started`、`tool.completed`、`tool.failed`、`tool.unconfirmed` | `tool` 是工具类型，`tool_name` 是可核实的程序名或工具名，例如 `git`、`read_file`。按事件区分开始、完成、失败、结果未确认，保留可用的 `item_id`、`exit_code` 和 `file_count` |
 | 上述四类工具事件中的 `command_execution` | 可选的 `tool_action` 按[操作词表](../../logger/command_labels.py)校验。接受 1 至 3 个不重复的标签，用「、」分隔。首个程序须与 `tool_name` 一致。例如 `git` 对应「git status、rg」 |
 | `tool.failed` | `failure_reason` 只接受[预设原因](../../logger/event_labels.py)。没有足够证据时为「原因未识别」。旧记录可能缺失该字段，接口不会根据退出码推断。错误原因和操作标签含自由文本或归属错误时，整行计入 `skipped` |
+
+## 开发流程
+
+[EventBatch](monitor_events.py) 对快照和增量使用同一契约。复用已有 `EventFeed`、FastAPI SSE 和请求编号，按日志顺序取每个请求的最后一份完整进度。每项包含 `request_id`、`stages`，以及可选的 `document`、`tasks`。每个阶段有 `stage`、`status` 和可选的固定说明 `summary`。任务按调度顺序排列，保留原 `id`、`dependsOn`、`role`、`priority`、`status` 和脱敏的 `title`、`acceptance`。具体字段见[前端契约](../frontend/src/README.md#流程数据契约)。
+
+读取时复用[流程统计校验](../../logger/workflow_progress.py)，拒绝自由文本、额外字段、伪造编号、重复阶段和错误的依赖顺序。仅用外层事件的有效编号关联，坏行计入 `skipped`。文档和任务文本仅展示受限词表摘要，不能据此恢复原文或核验实际改动。没有可用进度时保留原事件接口。每项执行完成只表示已核对角色回执，交付须另由入口核验。
 
 ## 文件读取
 

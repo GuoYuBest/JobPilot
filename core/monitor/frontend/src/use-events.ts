@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { buildTraces, type LogEvent } from './trace'
+import { readWorkflows, type Workflows } from './workflow'
 
 type Snapshot = {
   events: LogEvent[]
+  workflows: Workflows
   skipped: number
   truncated: boolean
   source: 'ready' | 'empty' | 'unavailable'
 }
 type Connection = 'connecting' | 'connected' | 'paused' | 'retrying'
-const initial: Snapshot = { events: [], skipped: 0, truncated: false, source: 'empty' }
+const initial: Snapshot = { events: [], workflows: new Map(), skipped: 0, truncated: false, source: 'empty' }
 const maxEvents = 4000
 
 // 首帧和重连均以快照替换旧窗口，避免重放时把同一工具记录计入两次。
@@ -32,9 +34,9 @@ export function useEvents() {
     const stream = new EventSource('/api/stream')
     function receive(event: MessageEvent<string>) {
       if (stream.readyState === EventSource.CLOSED) return
-      let batch: Snapshot
+      let batch: Omit<Snapshot, 'workflows'> & { workflows?: unknown }
       try {
-        batch = JSON.parse(event.data) as Snapshot
+        batch = JSON.parse(event.data)
         if (!Array.isArray(batch.events)) throw Error()
       } catch {
         setConnection('retrying')
@@ -42,11 +44,15 @@ export function useEvents() {
         return
       }
       setWindow((prev) => {
-        if (event.type === 'snapshot') return batch
+        if (event.type === 'snapshot') {
+          return { ...batch, workflows: readWorkflows(batch.workflows, batch.events) }
+        }
         const merged = prev.events.concat(batch.events)
+        const events = merged.slice(-maxEvents)
         return {
           source: batch.source,
-          events: merged.slice(-maxEvents),
+          events,
+          workflows: readWorkflows(batch.workflows, events, prev.workflows),
           truncated: prev.truncated || batch.truncated || merged.length > maxEvents,
           skipped: prev.skipped + batch.skipped,
         }

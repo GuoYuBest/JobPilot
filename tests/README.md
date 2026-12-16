@@ -34,7 +34,7 @@
 
 [开发入口测试](test_development.py)通过实际 LangChain 路由和 Agent，模拟 Codex CLI 子进程，验证 UTF-8 输入、模型选择、角色授权、沙箱参数、回执校验、缓存隔离、递归保护、超时和日志脱敏。单元测试不使用真实登录，也不证明当前机器允许写入工作区。
 
-[工作台后端测试](test_work_plan.py)和开发入口测试覆盖结构化建议、待澄清与验证字段、优先级与循环依赖、逐项授权、并发重复分派、角色不符、回执核对和独立验收。运行 `uv run --locked pytest tests/test_work_plan.py tests/test_development.py tests/test_intent_router.py tests/test_role_agents.py tests/test_monitor_api.py`。模拟建议与回执不代表实际完成 A/B 实验、真实模型验收或浏览器自动调度。
+[需求和任务测试](test_work_plan.py)、[开发入口测试](test_development.py)及[监测接口测试](test_monitor_api.py)覆盖文档先于拆分、待澄清与冲突、优先级与循环依赖、角色范围、同角色多任务、回执核对、只读审查、失败停机、流程摘要隔离及 SSE 增量与重连。运行 `uv run --locked pytest tests/test_work_plan.py tests/test_development.py tests/test_intent_router.py tests/test_role_agents.py tests/test_monitor_api.py`。模拟 CLI 与进程内接口测试无法验证真实模型质量、沙箱权限或浏览器呈现。
 
 运行 `uv run --locked pytest tests/test_development.py tests/test_role_agents.py tests/test_intent_router.py tests/test_project_context.py` 验证[复用要求](../core/intent/README.md#执行回执)。检查完成回执缺项、空白、占位、矛盾说明或截断时停止后续角色，受阻和失败可如实上报。有效记录按角色返回，不写入日志、不传给后续角色。角色测试另核对无模型调用的文档处理也必须检查 LangChain。模拟回执不能证明模型实际核对了候选接口。
 

@@ -14,12 +14,14 @@ from pydantic import (
 
 from core.logger.event_labels import is_legacy_request_summary
 from core.logger.llm_log import ITEM_ID_PATTERN, REQUEST_ID_PATTERN, is_event_label
+from core.logger.workflow_progress import WorkflowProgress
 from core.roles import Role
 
 _MESSAGES = {
     "log.unavailable": "开发日志文件不可用",
     "config.failed": "开发配置加载失败",
     "request.started": "开发请求开始",
+    "request.workflow": "开发流程进度更新",
     "request.blocked": "开发入口或自动分派未启用，或调用被递归保护拦截",
     "request.tracking.failed": "请求编号或开发日志无法核对，已停止分派",
     "request.failed": "开发入口处理失败",
@@ -40,6 +42,10 @@ _MESSAGES = {
     "agent.conflict": "角色已绑定其他模型",
     "agent.empty": "角色未返回有效文本",
     "agent.plan.failed": "项目经理建议格式、验证依据或任务依赖无效",
+    "agent.plan.blocked": "需求验证受阻，未启动执行角色",
+    "agent.review.invalid": "只读审查回执无效，请先核查已有改动",
+    "agent.review.blocked": "只读审查缺少核对条件",
+    "agent.review.failed": "只读审查发现阻断问题",
     "model.completed": "模型调用完成",
     "model.failed": "模型调用失败",
     "chain.completed": "链执行完成",
@@ -77,6 +83,7 @@ class MonitorEvent(BaseModel):
     request_id: str = Field(pattern=f"^{REQUEST_ID_PATTERN.pattern}$")
     level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
     event: str
+    progress: WorkflowProgress[Role] | None = Field(default=None, exclude=True)
     entry: str | None = None
     request_summary: str | None = None
     role: Role | None = None
@@ -105,6 +112,17 @@ class MonitorEvent(BaseModel):
     def validate_event(cls, value: str) -> str:
         if value not in _MESSAGES:
             raise ValueError("事件类型不在白名单中")
+        return value
+
+    @field_validator("progress")
+    @classmethod
+    def validate_progress(
+        cls, value: WorkflowProgress[Role] | None, info: ValidationInfo
+    ) -> WorkflowProgress[Role] | None:
+        if value is not None and (
+            info.data.get("event") != "request.workflow" or info.data.get("request_id") == "-"
+        ):
+            raise ValueError("流程统计必须属于本次请求的进度事件")
         return value
 
     @field_validator(
@@ -141,6 +159,12 @@ class MonitorEvent(BaseModel):
         return " · ".join(part for part in (message, label, self.failure_reason) if part)
 
 
+class WorkflowView(WorkflowProgress[Role]):
+    """编号只取自已校验的外层事件，流程字段不接收模型或浏览器提供的编号。"""
+
+    request_id: str
+
+
 class EventBatch(BaseModel):
     """快照和增量共用的传输结构。"""
 
@@ -149,3 +173,23 @@ class EventBatch(BaseModel):
     skipped: int = 0
     truncated: bool = False
     source: Literal["ready", "empty", "unavailable"] = "empty"
+
+    @computed_field  # type: ignore[prop-decorator]  # mypy 暂不支持 property 叠加装饰器
+    @property
+    def workflows(self) -> tuple[WorkflowView, ...] | None:
+        latest: dict[str, WorkflowProgress[Role]] = {}
+        for event in self.events:
+            if (progress := event.progress) is not None:
+                latest[event.request_id] = progress
+        return (
+            tuple(
+                WorkflowView(
+                    request_id=request_id,
+                    stages=progress.stages,
+                    document=progress.document,
+                    tasks=progress.tasks,
+                )
+                for request_id, progress in latest.items()
+            )
+            or None
+        )

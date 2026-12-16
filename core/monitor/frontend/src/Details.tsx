@@ -35,12 +35,12 @@ import {
 } from './labels'
 import type { Step, Trace } from './trace'
 
-export function CopyButton({ text, label, requestId = false }: { text: string; label: string; requestId?: boolean }) {
+export function CopyId({ id }: { id: string }) {
   const [state, setState] = useState('')
   async function copy() {
     setState('复制中')
     try {
-      await navigator.clipboard.writeText(text)
+      await navigator.clipboard.writeText(id)
       setState('已复制')
     } catch {
       setState('请手动复制')
@@ -49,27 +49,23 @@ export function CopyButton({ text, label, requestId = false }: { text: string; l
   }
   return (
     <button
-      className={requestId ? 'id-copy' : 'outline'}
-      title={requestId ? text : label}
-      aria-label={label}
+      className="id-copy"
+      title={id}
+      aria-label="复制请求 ID"
       disabled={state === '复制中'}
       onClick={() => void copy()}
     >
-      <span aria-live="polite">{state || (requestId ? '#' + text.slice(0, 8) : label)}</span>
+      <span aria-live="polite">{state || '#' + id.slice(0, 8)}</span>
       {state === '已复制' ? <Check size={14} /> : <Copy size={14} />}
     </button>
   )
-}
-
-export function CopyId({ id }: { id: string }) {
-  return <CopyButton text={id} label="复制请求 ID" requestId />
 }
 
 export function StatePill({ trace }: { trace: Trace }) {
   return (
     <span className={'pill ' + trace.state}>
       <i />
-      {resultTitle(trace)}
+      {trace.status === 'routed' ? statusName(trace.status) : resultTitle(trace)}
     </span>
   )
 }
@@ -198,7 +194,10 @@ export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; se
           {step.kind === 'agent' && (
             <>
               <dt>实际调用</dt>
-              <dd>{callLabel(step)}{step.calledAt && ' · ' + clockTime(step.calledAt)}</dd>
+              <dd>
+                {callLabel(step)}
+                {step.calledAt && ' · ' + clockTime(step.calledAt)}
+              </dd>
               <dt>实例状态</dt>
               <dd>{instanceLabel(step) ?? '未记录'}</dd>
             </>

@@ -32,6 +32,74 @@ def _line(event: str = "request.started", **fields: object) -> bytes:
     return json.dumps(row).encode() + b"\n"
 
 
+def _workflow_line(request_id: str, status: str, **fields: object) -> bytes:
+    return _line(
+        "request.workflow",
+        request_id=request_id,
+        progress={
+            "stages": [{"stage": "development", "status": status}],
+            "document": {"goal": "调整界面展示"},
+            "tasks": [
+                {
+                    "id": 1,
+                    "role": "frontend_developer",
+                    "title": "调整界面展示",
+                    "dependsOn": [],
+                    "priority": "P1",
+                    "acceptance": "检查界面展示",
+                    "status": status,
+                }
+            ],
+            **fields,
+        },
+    )
+
+
+def test_workflows_are_request_scoped_and_separate_from_exportable_events(tmp_path: Path) -> None:
+    active = tmp_path / "llm.jsonl"
+    active.write_bytes(
+        _workflow_line("task-1", "running")
+        + _workflow_line("task-10", "running")
+        + _workflow_line("task-1", "completed")
+        + _line("request.finished", status="routed")
+    )
+    with TestClient(create_app(tmp_path, tmp_path / "dist"), base_url=_ORIGIN) as client:
+        body = client.get("/api/events").json()
+    assert body["skipped"] == 0
+    assert all("progress" not in event for event in body["events"])
+    first, second = body["workflows"]
+    assert first == {
+        "request_id": "task-1",
+        **json.loads(_workflow_line("task-1", "completed"))["progress"],
+    }
+    assert second["request_id"] == "task-10" and second["tasks"][0]["status"] == "running"
+
+
+def test_workflow_rejects_raw_text_bad_references_and_forged_identity(tmp_path: Path) -> None:
+    progress = json.loads(_workflow_line("task-1", "running"))["progress"]
+    task = progress["tasks"][0]
+    bad = [
+        _line("request.started", progress=progress),
+        _workflow_line("-", "running"),
+        _workflow_line("task-1", "running", document={"goal": "PRIVATE"}),
+        _workflow_line("task-1", "running", document={"command": "PRIVATE"}),
+        _workflow_line("task-1", "running", stages=progress["stages"] * 2),
+        _workflow_line(
+            "task-1", "running", stages=[{**progress["stages"][0], "summary": "PRIVATE"}]
+        ),
+        _workflow_line("task-1", "running", tasks=[task, task]),
+        _workflow_line("task-1", "running", tasks=[{**task, "dependsOn": [1]}]),
+        _workflow_line("task-1", "running", tasks=[{**task, "role": "PRIVATE"}]),
+        _workflow_line("task-1", "running", tasks=[{**task, "acceptance": "PRIVATE"}]),
+        _line("request.workflow", progress={**progress, "request_id": "PRIVATE"}),
+    ]
+    (tmp_path / "llm.jsonl").write_bytes(b"".join(bad) + _line())
+    with TestClient(create_app(tmp_path, tmp_path / "dist"), base_url=_ORIGIN) as client:
+        response = client.get("/api/events")
+    assert response.json()["skipped"] == len(bad)
+    assert "PRIVATE" not in response.text and "workflows" not in response.json()
+
+
 def test_reads_configured_development_log(tmp_path: Path) -> None:
     settings = DevelopmentSettings(logging=DevelopmentLogSettings(directory=tmp_path))
     configure_llm_logging(settings.logging)
@@ -361,7 +429,10 @@ def test_sse_snapshot_append_and_disconnect(
     shutting_down = asyncio.Event()
     app = create_app(tmp_path, tmp_path / "dist", should_stop=shutting_down.is_set)
     active = tmp_path / "llm.jsonl"
-    active.write_bytes(_line(request_summary="展示脱敏后的需求摘要，不留存原文", message="PRIVATE"))
+    active.write_bytes(
+        _line(request_summary="展示脱敏后的需求摘要，不留存原文", message="PRIVATE")
+        + _workflow_line("task-1", "running")
+    )
     scope: Scope = {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.3"},
@@ -390,10 +461,15 @@ def test_sse_snapshot_append_and_disconnect(
             if "event" not in frame:
                 return
             payload = json.loads(frame["data"])
-            assert len(payload["events"]) == 1
+            assert len(payload["events"]) == 2
+            assert "progress" not in payload["events"][1]
+            (workflow,) = payload["workflows"]
+            assert workflow["request_id"] == "task-1"
+            assert workflow["tasks"][0]["dependsOn"] == []
             assert "PRIVATE" not in frame["data"]
             frames.append((frame["event"], payload["events"][0]["event"]))
             if len(frames) == 1:
+                assert workflow["tasks"][0]["status"] == "running"
                 assert payload["events"][0]["request_summary"] == "展示脱敏后的需求摘要，不留存原文"
                 with active.open("ab") as file:
                     file.write(
@@ -405,8 +481,10 @@ def test_sse_snapshot_append_and_disconnect(
                             failure_reason="权限不足",
                             command="PRIVATE",
                         )
+                        + _workflow_line("task-1", "failed")
                     )
             else:
+                assert workflow["tasks"][0]["status"] == "failed"
                 assert payload["events"][0]["tool_name"] == "rg"
                 assert payload["events"][0]["tool_action"] == "rg、git status"
                 assert payload["events"][0]["failure_reason"] == "权限不足"
@@ -417,3 +495,6 @@ def test_sse_snapshot_append_and_disconnect(
 
     asyncio.run(asyncio.wait_for(app(scope, receive, send), timeout=5))
     assert frames == [("snapshot", "request.started"), ("append", "tool.failed")]
+    reconnect = EventFeed(tmp_path).read()
+    assert reconnect and reconnect[2].workflows
+    assert reconnect[2].workflows[0].stages[0].status == "failed"

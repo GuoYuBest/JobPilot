@@ -16,11 +16,12 @@ from enum import StrEnum
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from threading import RLock
-from typing import TYPE_CHECKING, LiteralString, override
+from typing import TYPE_CHECKING, Any, LiteralString, override
 from uuid import uuid4
 
 from .command_labels import is_command_action
 from .event_labels import FAILURE_REASONS, TOOL_TYPES, is_request_summary, is_tool_name
+from .workflow_progress import WorkflowProgress
 
 if TYPE_CHECKING:
     from backend.config import DevelopmentLogSettings
@@ -230,7 +231,7 @@ def log_event(
     *,
     level: int = logging.INFO,
     exc_info: bool = False,
-    **fields: str | int | float | bool | None,
+    **fields: str | int | float | bool | WorkflowProgress[Any] | None,
 ) -> None:
     """事件名和中文说明只能使用代码常量。动态值仅允许已知标识和数值。"""
     if not _logger.isEnabledFor(level):
@@ -262,6 +263,13 @@ def log_event(
         "message": message,
         **data,
     }
+    progress = fields.get("progress")
+    if event == "request.workflow" and isinstance(progress, WorkflowProgress):
+        # 流程统计不进入终端、异常或可导出的事件字段。写入前重新核对嵌套标签。
+        checked = WorkflowProgress[StrEnum].model_validate(
+            progress.model_dump(mode="python", by_alias=True)
+        )
+        entry["progress"] = checked.model_dump(mode="json", exclude_none=True)
     details = "".join(f" | {key}={value}" for key, value in data.items() if key != "stack")
     with _lock:
         _logger.log(

@@ -18,7 +18,7 @@ from core.logger import (
 )
 from core.logger.event_labels import summarize_request
 from core.monitor import get_monitor_url
-from core.roles import ROLE_REGISTRY, Role
+from core.roles import ROLE_REGISTRY
 
 from .chat_request import ChatRequest
 from .codex_model import CHILD_MARKER, CodexChatModel
@@ -49,9 +49,7 @@ def _get_service(settings: DevelopmentSettings) -> _DevelopmentService:
         return _service
 
 
-def _dispatch_request(
-    text: str | ChatRequest, request_id: str, *, execute: bool, expected_role: Role | None
-) -> RouteResult:
+def _dispatch_request(text: str | ChatRequest, request_id: str, *, execute: bool) -> RouteResult:
     try:
         settings = get_development_settings()
         configure_llm_logging(settings.logging)
@@ -90,14 +88,12 @@ def _dispatch_request(
         history=chat.get_history() if chat else (),
         role_models=service.models,
         allow_execution=execute is True and settings.allow_writes,
-        expected_role=expected_role,
+        plan_execution=chat is not None,
     )
 
 
-def run_development(
-    text: str | ChatRequest, *, execute: bool = False, expected_role: Role | None = None
-) -> RouteResult:
-    """仅供本机开发。execute 需要本轮明确授权，expected_role 只限制单项分工。"""
+def run_development(text: str | ChatRequest, *, execute: bool = False) -> RouteResult:
+    """仅供本机开发。对话中的执行任务通过本轮授权检查后自动编排。"""
     with request_context() as request_id, tracing_context(enabled=False):
         if not is_current_request(request_id):
             log_event(
@@ -107,9 +103,7 @@ def run_development(
         started = perf_counter()
         result: RouteResult | None = None
         try:
-            result = _dispatch_request(
-                text, request_id, execute=execute, expected_role=expected_role
-            )
+            result = _dispatch_request(text, request_id, execute=execute)
         except Exception:
             log_event("request.failed", "开发入口处理失败", level=logging.ERROR, exc_info=True)
             result = RouteResult(
@@ -120,10 +114,7 @@ def run_development(
             has_execution_reply = (
                 result is not None and status == "routed" and result.intent == "execution"
             )
-            requires_tracking = has_execution_reply or (
-                expected_role is not None and status == "routed"
-            )
-            if requires_tracking and not is_request_tracked(request_id):
+            if has_execution_reply and not is_request_tracked(request_id):
                 status = "error"
             log_event(
                 "request.finished",
@@ -138,12 +129,8 @@ def run_development(
         # 结束事件本身也可能写入失败。
         if not is_request_tracked(request_id):
             warning = "本次监测记录可能缺失。"
-            if requires_tracking:
-                warning += (
-                    "执行结果待核实，勿自动重试。"
-                    if has_execution_reply
-                    else ("任务结果待核实，已停止调度。")
-                )
+            if has_execution_reply:
+                warning += "执行结果待核实，勿自动重试。"
                 status = "error"
             message = f"{warning}\n{message}"
         return result.model_copy(

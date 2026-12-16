@@ -2,7 +2,7 @@
 
 按请求组织来自同源接口的开发事件，在浏览器中绘制流程图、显示详情和筛选日志。没有模型、数据库或文件访问权限。
 
-- `main.tsx` 挂载 `Monitor.tsx`，统一管理视图切换、请求选择、节点选择和筛选条件。`History.tsx` 展示可搜索的请求历史。
+- `main.tsx` 挂载 `Monitor.tsx`，统一管理请求选择、节点选择和筛选条件。`History.tsx` 展示可搜索的请求历史。
 - `request-link.ts` 解析 `#request=<完整请求编号>`，按精确编号定位。收到快照前等待加载，未命中或链接无效时提示用户，点击历史项可切换请求，点击天线图标可清除定位。
 - `use-events.ts` 订阅快照和增量，暂停时关闭连接。重连后整体替换窗口，避免重复计入。
 - `trace.ts` 按请求编号汇总。仅从 `request.started` 读取脱敏摘要 `request_summary` 和来源 `entry`，`chat` 表示 Codex 对话，`manual` 表示直接调用，缺失时显示未标注。`candidateRoles` 和 `calledRoles` 分别按 `intent.matched` 和 `agent.started` 首次出现的顺序去重。所有出现过的角色用于搜索。
@@ -11,11 +11,25 @@
 - `trace.test.ts`、`labels.test.ts` 和 `tool-groups.test.ts` 用虚构事件覆盖多角色中断、工具配对、窗口滚动、中文文案、搜索、分组展开、日志定位与旧数据。
 - `FlowPanel.tsx` 绘制只读流程图和时间线。`Details.tsx` 展示指标和选中节点。`LogPanel.tsx` 支持日志筛选和展开。样式按基础界面、流程画布和响应式布局拆分。
 
-## 开发计划
+## 流程数据契约
 
-- `Workbench.tsx` 用 React 的 `Activity` 所保留的组件状态管理当前草稿和确认。两种视图共用 `Monitor.tsx` 的 `useEvents()`，工作台不另建连接。复制复用 `Details.tsx` 的 `CopyButton` 和 `navigator.clipboard.writeText`。复制失败可手动选择只读文本。`workbench.css` 沿用监测台的面板及明暗主题变量。
-- `work-plan.ts` 生成供人复制的分析材料，按白名单读取人工粘贴的 JSON。要求 `goal`、`scope`、`acceptance`、`questions`、`reverse`、`counterexample`、`conflict`、`feasibility`、`comparison`、`ab` 为字符串，以及数组 `tasks`。每项只包含字符串 `title`、`role`、`priority`、`acceptance` 和整数数组 `dependsOn`，编号从 1 开始按数组顺序分配。不能导入授权、状态、原话或回执。此格式仅供草稿交换，未新增 HTTP 接口。
-- [plan-progress.ts](plan-progress.ts) 用 `work-plan.ts` 的 `requirementGaps`、`requirementIssue` 和 `previewOrder` 的结果生成步骤与定位目标。`Workbench.tsx` 复用已有页面切换，用原生 `focus`、`scrollIntoView` 定位。已记录的合理性验证仍需人工核实。
-- `trackTasks` 用 `request-link.ts` 的 `isRequestId` 和 `selectTrace` 精确关联。顶部步骤与 `TaskPlan.tsx` 共用同一组结果。按[逐项交接](../../../development/README.md#工作台逐项交接)核对单一实际角色、请求起止与意图。开发和测试另核对 `request.started.authorized` 与该角色唯一的 `execution.report`。只读角色只统计讨论或草案答复。编号重复、多角色或证据冲突时保留可见记录，提示核对。`labels.ts` 和 `work-plan.ts` 的 `roleReceipt` 继续展示原请求与角色回执。
-- 监测接口不提供任务关系、分派权限或验收结论。页面只汇总可见证据，不推断前置任务已验收。锁定的 LangChain `HumanInTheLoopMiddleware` 和 LangGraph `interrupt` 用于暂停和恢复服务端执行，无法提供这些只读步骤。继续使用 [LangChain 回调事件](../../../logger/README.md)和现有耗时。这里没有提示词编排、文档加载、HTML 解析、转换、切分、检索或模型调用。
-- `work-plan.test.ts` 和 `request-link.test.ts` 用虚构输入覆盖草稿契约、澄清与可选验证、循环与失效依赖、优先级、步骤定位、授权缺失、角色回执、受阻与待验收。桌面操作与验证要点见[工作台说明](../README.md#在开发工作台整理计划)。
+[DevelopmentProgress.tsx](DevelopmentProgress.tsx) 在原请求概览下方展示开发流程，复用 `StatusIcon`、`roleName`、`stateText` 和明暗主题。点选阶段可固定查看依据，点「跟随进度」恢复自动定位。需求和任务使用原生 `details` 展开，所有正文按文本渲染。
+
+[development-progress.ts](development-progress.ts) 复用 `buildTraces` 的意图、角色节点和结束状态。仅有日志时，开发和测试按执行意图、本次授权、实际调用及各自唯一的执行回执确认「已回执」。只读审查还须见到分派成功才标记「已答复」。不从模型耗时、请求摘要、实例创建或角色顺序生成需求、任务、优先级或交付结论。
+
+[EventBatch](../../backend/monitor_events.py) 沿用 `/api/stream` 的 `snapshot` 与 `append`，在 `events` 同级提供可选的 `workflows` 数组。每项是一个请求的完整展示数据，省略不可用字段。结构见 [workflow.ts](workflow.ts) 和[后端契约](../../backend/README.md#开发流程)。
+
+| 字段 | 内容 |
+| --- | --- |
+| `request_id` | 复用 `isRequestId`，必须与窗口中的完整编号相同。独立事件不关联 |
+| `stages` | 数组。每项含唯一的 `stage`、`status` 和可选脱敏文本 `summary`，可说明进展或受阻原因 |
+| `document` | 可选对象。按需提供字符串 `goal`、`scope`、`acceptance`、`questions`、`reverse`、`counterexample`、`conflict`、`feasibility` |
+| `tasks` | 可选数组，后端按调度顺序返回。每项含唯一正整数 `id`、`title`、`role`、`priority`（P0、P1、P2）、前置编号数组 `dependsOn`、`acceptance`、`status` 和可选 `summary`。空数组代表没有子任务 |
+
+阶段按 `intent`、`enhancement`、`validation`、`document`、`breakdown`、`prioritization`、`development`、`testing`、`review`、`delivery` 展示。阶段和任务接受 `pending`、`running`、`completed`、`blocked`、`failed`、`skipped`、`unknown`。后端负责验证依赖、执行权限和实际结果。
+
+`readWorkflows` 使用请求编号精确匹配。快照替换全量，增量按请求覆盖，不沿用被替换的文档或任务。编号重复或结构错误的请求提示数据无效，保留可用日志。离开事件窗口的资料不再保留。前端不将流程资料写入日志、导出或本地存储。后端仅提供固定词表摘要和已校验的统计，不传原始输入、模型原文、命令或凭据。
+
+继续消费 [LangChain 监听器](../../../logger/langchain_events.py) 通过 `Runnable.with_listeners` 和 `Run.latency` 产生的事件和耗时。`langchain-core` 1.9.5 的 `Runnable.astream_events` 会执行链，流中可含输入和输出，无法用于浏览器只读观察。这里不涉及提示词、文档加载、HTML 解析、转换、切分、检索或模型调用。
+
+[回归测试](development-progress.test.ts) 使用虚构日志和可选流程数据检查跨请求隔离、回执、只读角色、错误、快照替换和增量更新。桌面操作见[查看开发流程](../README.md#查看开发流程)。

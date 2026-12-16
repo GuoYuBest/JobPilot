@@ -50,7 +50,7 @@ test('无效、重复或超长的编号不会误选最新请求', () => {
   }
 })
 
-test('工作台关联请求只接受完整原始编号，不接受地址片段、转义编号或独立事件', () => {
+test('请求定位只接受完整原始编号，不接受地址片段、转义编号或独立事件', () => {
   assert.equal(isRequestId('task-1'), true)
   assert.equal(isRequestId('a'.repeat(64)), true)
   for (const id of [
