@@ -35,6 +35,7 @@ class RoleDefinition:
     prompt: str = field(repr=False)
     capability: str
     description: str
+    can_execute: bool = False
 
 
 def _compose_prompt(instructions: str, *rules: str) -> str:
@@ -54,7 +55,8 @@ ROLE_REGISTRY: Mapping[Role, RoleDefinition] = MappingProxyType(
                 BACKEND_DEVELOPER_PROMPT, DEVELOPMENT_RULES, LOGGING_RULES, VERIFICATION_RULES
             ),
             capability="backend",
-            description="后端开发工程师负责服务接口、业务逻辑、数据库和模型集成方案及代码草案。",
+            description="后端开发工程师负责服务接口、业务逻辑、数据库和模型集成的设计与实现。",
+            can_execute=True,
         ),
         Role.FRONTEND_DEVELOPER: RoleDefinition(
             prompt=_compose_prompt(
@@ -62,11 +64,13 @@ ROLE_REGISTRY: Mapping[Role, RoleDefinition] = MappingProxyType(
             ),
             capability="frontend",
             description="前端开发工程师负责网页、组件、交互和接口对接，不承接 Logo 等品牌设计。",
+            can_execute=True,
         ),
         Role.TEST_ENGINEER: RoleDefinition(
             prompt=_compose_prompt(TEST_ENGINEER_PROMPT, LOGGING_RULES, VERIFICATION_RULES),
             capability="testing",
-            description="测试工程师负责测试方案、用例和测试代码草案，根据已有记录分析缺陷。",
+            description="测试工程师负责测试方案、用例、测试代码和测试执行，根据记录分析缺陷。",
+            can_execute=True,
         ),
         Role.CODE_REVIEWER: RoleDefinition(
             prompt=_compose_prompt(

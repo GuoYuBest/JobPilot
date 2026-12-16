@@ -10,6 +10,8 @@
 
 [意图路由测试](test_intent_router.py)使用模拟的结构化输出和 JSON 文本，验证五个角色的实际调用、历史消息和项目资料隔离、多角色去重、未知角色及错误能力拦截、澄清、执行限制、模型异常与日志脱敏。模拟结果不能衡量真实模型的意图识别准确率。
 
+[开发入口测试](test_development.py)通过实际 LangChain 路由和 Agent，模拟 Codex CLI 子进程，验证 UTF-8 输入、模型选择、角色授权、沙箱参数、回执校验、缓存隔离、递归保护、超时和日志脱敏。单元测试不使用真实登录，也不证明当前机器允许写入工作区。
+
 在项目根目录运行 `uv sync --locked` 和 `uv run pytest`。代码检查使用 `uv run ruff format --check backend core tests`、`uv run ruff check backend core tests` 和 `uv run mypy`。
 
 [业务验收清单](acceptance.md)记录下列待实现的产品行为，数据库测试通过不代表这些场景已验收。

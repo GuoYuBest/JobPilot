@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from backend.config import load_settings
+from backend.config import DevelopmentSettings, Settings, load_settings
 
 
 def _write_settings(directory: Path, data: dict[str, object]) -> Path:
@@ -35,6 +35,49 @@ def test_windows_utf8_bom_preserves_relative_path_base(tmp_path: Path) -> None:
     source = tmp_path / "settings.json"
     source.write_text('{"qdrant":{"path":"向量库"}}', encoding="utf-8-sig")
     assert load_settings(source).qdrant.path == tmp_path / "向量库"
+
+
+def test_development_defaults_are_disabled_for_old_configs(tmp_path: Path) -> None:
+    settings = load_settings(_write_settings(tmp_path, {"llm": {"model": "business-model"}}))
+    assert settings.development == Settings().development == DevelopmentSettings()
+    assert not settings.development.enabled
+    assert not settings.development.allow_writes
+    assert settings.development.intent_model is None
+    assert settings.development.role_model is None
+
+
+def test_development_uses_local_codex_defaults(tmp_path: Path) -> None:
+    source = _write_settings(tmp_path, {"development": {"enabled": True, "allow_writes": True}})
+    development = load_settings(source).development
+    assert development.enabled and development.allow_writes
+    assert development.codex_executable == "codex"
+    assert development.intent_model is None
+    assert development.role_model is None
+    assert development.timeout_seconds == 300
+
+
+@pytest.mark.parametrize(
+    "executable",
+    ["codex.exe", r"C:\Program Files\Codex\codex.exe", "D:/工具/My Codex.exe", "/opt/bin/codex"],
+)
+def test_development_models_are_independent(tmp_path: Path, executable: str) -> None:
+    data: dict[str, object] = {
+        "llm": {"model": "business-model"},
+        "development": {
+            "enabled": True,
+            "codex_executable": executable,
+            "intent_model": "intent-1.0",
+            "role_model": "role-2",
+            "timeout_seconds": 45,
+        },
+    }
+    settings = load_settings(_write_settings(tmp_path, data))
+    assert settings.llm.model == "business-model"
+    assert settings.development.codex_executable == executable
+    assert settings.development.intent_model == "intent-1.0"
+    assert settings.development.role_model == "role-2"
+    assert settings.development.timeout_seconds == 45
+    assert not settings.development.allow_writes
 
 
 def test_load_settings_resolves_local_paths_without_creating_them(tmp_path: Path) -> None:
@@ -88,6 +131,22 @@ def test_read_service_urls(tmp_path: Path) -> None:
         {"embedding": {"dimension": -1}},
         {"embedding": {"dimension": True}},
         {"embedding": {"dimension": 2.5}},
+        {"development": {"enabled": 1}},
+        {"development": {"allow_writes": "false"}},
+        {"development": {"codex_executable": "--help"}},
+        {"development": {"codex_executable": "codex exec"}},
+        {"development": {"codex_executable": "codex;echo"}},
+        {"development": {"codex_executable": "codex.cmd"}},
+        {"development": {"codex_executable": "D:/tools/codex.BAT"}},
+        {"development": {"codex_executable": "C:/Program Files/codex.exe --help"}},
+        {"development": {"codex_executable": "codex\x00.exe"}},
+        {"development": {"intent_model": " --help"}},
+        {"development": {"role_model": "codex --model other"}},
+        {"development": {"timeout_seconds": 0}},
+        {"development": {"timeout_seconds": 86_401}},
+        {"development": {"timeout_seconds": True}},
+        {"development": {"timeout_seconds": 1.5}},
+        {"development": {"api_key": "unsupported"}},
         {"retrieval": {"topk": 3}},
         {"unknown": {}},
     ],

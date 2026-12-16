@@ -26,5 +26,13 @@
     "model": null,
     "path": null,
     "base_url": null
+  },
+  "development": {
+    "enabled": true,
+    "codex_executable": "codex",
+    "intent_model": null,
+    "role_model": null,
+    "timeout_seconds": 300,
+    "allow_writes": true
   }
 }

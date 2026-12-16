@@ -6,7 +6,7 @@ from typing import Literal
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
-from pydantic import BaseModel, ConfigDict, InstanceOf, TypeAdapter
+from pydantic import BaseModel, ConfigDict, InstanceOf, TypeAdapter, ValidationError
 
 from backend.logger import get_logger, log_operation
 from core.roles import ROLE_REGISTRY, ProjectContext, Role, get_agent
@@ -16,6 +16,7 @@ from .intent_recognition import Intent, IntentDecision, build_recognizer
 _logger = get_logger("intent")
 _NO_MATCH = "暂时找不到能处理这项需求的 Agent。"
 _CLARIFY = "请说明具体需求和希望得到的结果。"
+_EXECUTION_UNCONFIRMED = "执行结果未确认，可能已有部分改动。请先检查工作区，勿自动重试。"
 _ROLE_MODELS = TypeAdapter(
     dict[Role, InstanceOf[BaseChatModel]], config=ConfigDict(hide_input_in_errors=True)
 )
@@ -30,6 +31,30 @@ class RouteResult(BaseModel):
     roles: tuple[Role, ...] = ()
     intent: Intent | None = None
     summary: str = ""
+
+
+class ExecutionReport(BaseModel):
+    """角色必须明确报告执行结果。CLI 正常退出只表示它完成了回答。"""
+
+    model_config = ConfigDict(
+        extra="forbid", hide_input_in_errors=True, str_strip_whitespace=True, str_min_length=1
+    )
+    status: Literal["completed", "blocked", "failed"]
+    message: str
+
+
+def _read_execution_report(reply: str, role: Role) -> ExecutionReport:
+    """识别执行受限、角色报告失败和无法确认结果三种情况。"""
+    try:
+        report = ExecutionReport.model_validate_json(reply)
+    except ValidationError:
+        _logger.error("角色执行回执无效 | 角色=%s", role.value, exc_info=True)
+        return ExecutionReport(status="failed", message=_EXECUTION_UNCONFIRMED)
+    if report.status == "blocked":
+        _logger.warning("角色执行受限 | 角色=%s", role.value)
+    elif report.status == "failed":
+        _logger.error("角色执行未完成 | 角色=%s", role.value)
+    return report
 
 
 def _match_roles(decision: IntentDecision) -> tuple[Role, ...]:
@@ -61,6 +86,7 @@ class IntentRouter:
         history: Sequence[HumanMessage | AIMessage] = (),
         context: ProjectContext | None = None,
         role_models: Mapping[Role, BaseChatModel] | None = None,
+        allow_execution: bool = False,
     ) -> RouteResult:
         """处理一条用户消息。历史属于当前请求，不写入单例。"""
         if not text.strip():
@@ -92,13 +118,17 @@ class IntentRouter:
             return RouteResult(
                 status="clarify", intent="clarify", message=decision.question or _CLARIFY
             )
-        if intent == "execution":
-            _logger.warning("匹配角色未接入执行工具")
+        if intent == "execution" and (
+            allow_execution is not True
+            or models is None
+            or any(not ROLE_REGISTRY[role].can_execute for role in roles)
+        ):
+            _logger.warning("本次请求或匹配角色没有执行权限")
             return RouteResult(
                 status="unavailable",
                 intent=intent,
                 roles=roles,
-                message="已匹配相关角色，但当前未接入执行工具，无法实际修改文件或运行命令。",
+                message="本次请求未授权执行，或有匹配角色只允许讨论。未调用任何角色。",
             )
 
         if models is not None and not all(role in models for role in roles):
@@ -116,18 +146,41 @@ class IntentRouter:
             ]
             for role, agent in zip(roles, agents, strict=True):
                 result = agent.invoke(
-                    {"messages": [*previous, HumanMessage(content=text)]}, context=context
+                    {"messages": [*previous, HumanMessage(content=text)]},
+                    context=context,
+                    config={
+                        "configurable": {
+                            "jobpilot_execution_role": role if intent == "execution" else None
+                        }
+                    },
                 )
                 answer = result["messages"][-1]
-                if not isinstance(answer, AIMessage) or not answer.text.strip():
+                reply = answer.text if isinstance(answer, AIMessage) else ""
+                if intent == "execution":
+                    report = _read_execution_report(reply, role)
+                    reply = report.message
+                    if report.status != "completed":
+                        replies.append(f"【{role.value}】\n{reply}")
+                        return RouteResult(
+                            status="unavailable" if report.status == "blocked" else "error",
+                            intent=intent,
+                            roles=roles,
+                            message="\n\n".join(replies),
+                        )
+                if not reply.strip():
                     _logger.error("角色未返回有效文本")
                     return RouteResult(
                         status="error", intent=intent, roles=roles, message="角色答复不完整。"
                     )
-                replies.append(
-                    f"【{role.value}】\n{answer.text}" if len(roles) > 1 else answer.text
-                )
+                replies.append(f"【{role.value}】\n{reply}" if len(roles) > 1 else reply)
         except Exception:
+            if intent == "execution":
+                return RouteResult(
+                    status="error",
+                    intent=intent,
+                    roles=roles,
+                    message="\n\n".join([*replies, _EXECUTION_UNCONFIRMED]),
+                )
             return RouteResult(
                 status="error", intent=intent, roles=roles, message="角色调用失败，未获得完整答复。"
             )

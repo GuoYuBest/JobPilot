@@ -1,0 +1,143 @@
+"""将 LangChain 的单次聊天调用交给本机已登录的 Codex CLI。"""
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, override
+
+from langchain_core.callbacks import CallbackManagerForLLMRun
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, get_buffer_string
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.runnables import ensure_config
+
+from backend.config import DevelopmentSettings
+from core.intent import ExecutionReport
+from core.roles import ROLE_REGISTRY, Role
+
+CHILD_MARKER = "JOBPILOT_CODEX_CHILD"
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_INSTRUCTIONS = (
+    "你是 JobPilot 分派的单次子调用。下方 System 是角色指令，Human 是用户原话。"
+    "禁止再次调用 JobPilot、Codex、其他 Agent 或外部服务。禁止提交或推送。"
+)
+
+
+def _build_child_environment() -> dict[str, str]:
+    """保留本机登录环境，不沿用 API 凭据或桌面父会话。"""
+    env = os.environ.copy()
+    for key in (
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "CODEX_API_KEY",
+        "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
+        "CODEX_TOOL_CALL_ID",
+        "CODEX_APP_TOOLS_PIPE_PATH",
+        "CODEX_PERMISSION_PROFILE",
+    ):
+        env.pop(key, None)
+    env[CHILD_MARKER] = "1"
+    return env
+
+
+class CodexChatModel(BaseChatModel):
+    """未绑定角色的实例只能分类。执行权限取自 LangChain 本次调用的配置。"""
+
+    settings: DevelopmentSettings
+    role: Role | None = None
+
+    @property
+    @override
+    def _llm_type(self) -> str:
+        return "codex-cli"
+
+    @override
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        if stop:
+            raise ValueError("Codex CLI 不支持 stop 参数")
+        if not self.settings.enabled or CHILD_MARKER in os.environ:
+            raise RuntimeError("开发调用未启用或禁止递归调用")
+        executable = shutil.which(self.settings.codex_executable)
+        if (
+            not executable
+            or not Path(executable).is_absolute()
+            or (os.name == "nt" and Path(executable).suffix.lower() != ".exe")
+        ):
+            raise RuntimeError("未找到可用的 Codex CLI")
+
+        granted = ensure_config().get("configurable", {}).get("jobpilot_execution_role")
+        can_write = (
+            self.role is not None
+            and ROLE_REGISTRY[self.role].can_execute
+            and self.settings.allow_writes
+            and granted is self.role
+        )
+        command = [
+            executable,
+            "exec",
+            "--ephemeral",
+            "--color",
+            "never",
+            "--cd",
+            str(_PROJECT_ROOT),
+            "--sandbox",
+            "workspace-write" if can_write else "read-only",
+            "--disable",
+            "apps",
+            "--disable",
+            "multi_agent",
+            "-c",
+            'approval_policy="never"',
+            "-c",
+            'web_search="disabled"',
+            "-c",
+            f'shell_environment_policy.set.{CHILD_MARKER}="1"',
+        ]
+        if self.role is None:
+            command.extend(["--disable", "shell_tool", "-c", "project_doc_max_bytes=0"])
+            instructions = "仅分类，不读取项目或调用工具。只返回完整 JSON。"
+            model = self.settings.intent_model
+        else:
+            instructions = (
+                "本次仅执行工作区内原始需求中属于本角色的部分，遵守实际沙箱限制。"
+                "返回执行回执。实际完成才填 completed，权限或前置条件不足填 blocked，"
+                "失败填 failed。message 写明实际改动、验证及未完成项。"
+                "若工作区只读，不尝试绕过，说明原因并给出具体修改建议。"
+                if can_write
+                else "本次只读，仅作分析或提供草案，禁止改动文件或运行测试。"
+            )
+            model = self.settings.role_model
+        if model is not None:
+            command.extend(["--model", model])
+        prompt = _INSTRUCTIONS + instructions + "\n" + get_buffer_string(messages, format="xml")
+        with TemporaryDirectory(prefix="jobpilot-codex-") as directory:
+            output = Path(directory) / "reply.txt"
+            if can_write:
+                schema = Path(directory) / "execution-report.json"
+                schema.write_text(json.dumps(ExecutionReport.model_json_schema()), encoding="utf-8")
+                command.extend(["--output-schema", str(schema)])
+            subprocess.run(
+                [*command, "--output-last-message", str(output), "-"],
+                input=prompt.encode("utf-8"),
+                cwd=_PROJECT_ROOT,
+                env=_build_child_environment(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=self.settings.timeout_seconds,
+                check=True,
+                shell=False,
+            )
+            answer = output.read_text(encoding="utf-8-sig").strip()
+        if not answer:
+            raise RuntimeError("Codex CLI 未返回答复")
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=answer))])

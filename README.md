@@ -8,7 +8,9 @@ JobPilot 是面向个人求职者的 Web 项目。前端使用 TypeScript，后�
 
 开发前请阅读[项目规则](AGENTS.md)。[frontend/](frontend/README.md) 存放 TypeScript 前端代码，[backend/](backend/README.md) 存放 Python 后端代码。[设计文档](docs/README.md)记录业务约束，[测试目录](tests/README.md)说明如何验证。
 
-[core/](core/README.md) 存放可跨项目复用的开发模块。使用方提供聊天模型，可直接调用五个 [LangChain 开发 Agent](core/roles/README.md)，也可通过[意图识别与角色路由](core/intent/README.md)分配需求。角色每次从目标项目读取最新规则，当前可提供分析与草案。
+[core/](core/README.md) 提供五个 [LangChain 开发 Agent](core/roles/README.md)。[开发入口](core/development/README.md)复用本机已登录的 Codex CLI，先[识别意图](core/intent/README.md)，再由匹配的角色调用 Codex。模型默认跟随本机设置，开发配置与求职业务模型分开。
+
+在本仓库的 Codex 对话里输入“JobPilot 讨论 后端岗位查询接口如何分页？”即可请求只读建议。需要实际操作时明确使用“JobPilot 执行”前缀。执行受角色权限和本机沙箱限制，受限时会说明未完成项。
 
 ## 从岗位到投递
 

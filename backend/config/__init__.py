@@ -2,9 +2,9 @@
 
 from threading import Lock
 
-from .settings import LoggingSettings, Settings, load_settings
+from .settings import DevelopmentSettings, LoggingSettings, Settings, load_settings
 
-__all__ = ["LoggingSettings", "Settings", "get_settings", "load_settings"]
+__all__ = ["DevelopmentSettings", "LoggingSettings", "Settings", "get_settings", "load_settings"]
 
 _lock = Lock()
 _active: Settings | None = None

@@ -3,7 +3,7 @@
 import logging
 import os
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Literal, Self
 
 from pydantic import (
@@ -13,7 +13,9 @@ from pydantic import (
     ConfigDict,
     Field,
     HttpUrl,
+    StrictBool,
     ValidationInfo,
+    field_validator,
     model_validator,
 )
 
@@ -47,6 +49,7 @@ def validate_collection_name(name: str) -> str:
 type LocalPath = Annotated[Path, BeforeValidator(_resolve_local_path)]
 type WebUrl = Annotated[HttpUrl, AfterValidator(_validate_url_without_credentials)]
 type Count = Annotated[int, Field(strict=True, gt=0)]
+type CodexModel = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")]
 
 
 class _Section(BaseModel):
@@ -100,6 +103,34 @@ class EmbeddingSettings(ModelSettings):
     dimension: Count | None = None
 
 
+class DevelopmentSettings(_Section):
+    """开发工具专用配置。空模型标识由本机 Codex 决定。"""
+
+    enabled: StrictBool = False
+    codex_executable: str = "codex"
+    intent_model: CodexModel | None = None
+    role_model: CodexModel | None = None
+    timeout_seconds: Count = Field(default=300, le=86_400)
+    allow_writes: StrictBool = False
+
+    @field_validator("codex_executable")
+    @classmethod
+    def _validate_executable(cls, value: str) -> str:
+        if value.lower().endswith((".cmd", ".bat", ".ps1")):
+            raise ValueError("请指定可执行文件，不允许使用 Windows 命令脚本")
+        if re.fullmatch(r"\w[\w.-]*", value):
+            return value
+        path = PurePosixPath(value) if value.startswith("/") else PureWindowsPath(value)
+        if (
+            not path.is_absolute()
+            or not value.endswith(path.name)
+            or not re.fullmatch(r"\w[\w.-]*|\w[\w. -]*\.exe", path.name, re.IGNORECASE)
+            or re.search(r'[\x00-\x1f"<>|;&]|\s[-/]|\.exe\s', value, re.IGNORECASE)
+        ):
+            raise ValueError("请填写单个可执行文件名或绝对路径，不要附加命令行参数")
+        return value
+
+
 class Settings(_Section):
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     qdrant: QdrantSettings = Field(default_factory=QdrantSettings)
@@ -107,6 +138,7 @@ class Settings(_Section):
     retrieval: RetrievalSettings = Field(default_factory=RetrievalSettings)
     embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
     llm: ModelSettings = Field(default_factory=ModelSettings)
+    development: DevelopmentSettings = Field(default_factory=DevelopmentSettings)
 
 
 def load_settings(path: str | Path = _DEFAULT_FILE, *, configure_logs: bool = False) -> Settings:

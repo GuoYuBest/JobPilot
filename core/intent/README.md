@@ -33,18 +33,21 @@ print(router.route("请设计一个品牌 Logo").message)
 - `history` 接受与本次请求相关的 `HumanMessage` 和 `AIMessage` 序列。调用方负责选择历史，路由器不保存会话。只有历史能明确解释“按刚才的方案做”时才应继续匹配。
 - `context` 使用 [ProjectContext](../roles/README.md#按任务选择项目资料) 指定目标项目和模块。识别只使用角色简介、原话及历史。选中的角色按自己的规则读取项目资料，收到用户原话，不把模型生成的摘要当作新的授权或任务。
 - 默认由同一模型识别并回答，因此该模型须获准接收项目资料。若识别模型只用于分类，必须显式传入 `role_models`，例如 `{Role.BACKEND_DEVELOPER: backend_model}`。所有匹配角色都须有对应模型，其中每个模型对象须与该角色已绑定的实例一致。配置不完整时不会改用识别模型。
+- 实际执行使用[开发入口](../development/README.md)。通用路由默认 `allow_execution=False`。可信宿主只有在本次请求已获授权，且明确提供能处理执行回执的 `role_models` 时才可启用。所有目标角色都必须在注册表中允许执行。只有 `execution` 请求会通过 LangChain 的 `configurable` 向对应角色传递本次执行标识。
 
 ## 结果与边界
 
-[RouteResult](intent_router.py) 的 `message` 可直接展示。`roles` 是通过核验的角色标识，不能作为执行证明。成功时 `summary` 保存模型对需求的简述，`intent` 区分方案讨论 `discussion` 和代码等草案 `draft`。
+[RouteResult](intent_router.py) 的 `message` 可直接展示。`roles` 是通过核验的候选角色，不能作为实际调用或执行证明。成功时 `summary` 保存模型对需求的简述，`intent` 区分讨论 `discussion`、草案 `draft` 和执行 `execution`。
 
 | status | 处理方式 |
 | --- | --- |
 | `routed` | 全部匹配角色已独立答复。按首次出现顺序去重，每个角色只调用一次，不把前一个角色的答复传给后一个 |
 | `clarify` | 输入为空或需要澄清时返回问题，不调用角色 |
 | `unsupported` | 任务超出职责、没有目标、角色不存在或能力不符时返回固定提示。多角色中有一项不符也不分派 |
-| `unavailable` | 已识别对应角色，但缺少指定模型，或意图为 `execution`、需要实际操作。目前未接入 Codex 和执行工具 |
-| `error` | 识别或角色调用失败，返回不含原始异常的提示。不会改派或自动重试，先前角色可能已被调用 |
+| `unavailable` | 缺少指定模型、授权不足、开发入口关闭或角色报告执行受阻 |
+| `error` | 识别或调用失败、执行失败或回执无效。不会改派或自动重试，先前角色可能已执行部分操作 |
+
+执行模型必须按 [ExecutionReport](intent_router.py) 返回完整 JSON，其中 `message` 说明实际结果。`completed` 表示角色报告完成，仍需入口核验。`blocked` 和 `failed` 分别返回 `unavailable` 和 `error`，并停止调用剩余角色。
 
 ## 实现说明
 
