@@ -51,10 +51,16 @@ print(router.route("请设计一个品牌 Logo").message)
 
 前端或后端执行请求始终进入编排，包括纯文本入口。`match_roles` 先验证原始候选，再按注册表补齐唯一的测试工程师，统一核对执行权限、角色模型和请求追踪。项目经理和审查员只读。[对话入口](../development/README.md#对话自动开发)的 `plan_execution=True` 还为单独测试请求生成计划。此参数不授予执行权。角色和模型单例中均不保存文档、任务编号或执行状态。
 
-1. [项目经理](../roles/prompts/project_manager.py)只读生成 [RequirementDocument](work_plan.py)。`goal`、`scope`、`acceptance` 记录增强后的目标、约束与可观察验收条件。`reverse`、`counterexample`、`conflict`、`feasibility` 记录验证依据。每项最多 1024 字符。只有 `verdict=ready`、依据完整且 `questions` 为空才拆分。`clarify` 或 `blocked` 必须列明问题，分别返回 `clarify` 或 `unavailable`。结构检查无法证明分析结论正确。
+1. [项目经理](../roles/prompts/project_manager.py)只读生成 [RequirementAnalysis](work_plan.py)。`goal` 和 `scope` 区分目标、范围、排除项及必须保留的行为。`reverse`、`counterexample`、`conflict`、`feasibility` 记录验证依据。只有 `verdict=ready`、依据完整、[验收案例](#需求验收案例)有效且 `questions` 为空才拆分。`clarify` 或 `blocked` 必须列明问题，分别返回 `clarify` 或 `unavailable`。
 2. 第二次只读调用根据文档和候选角色生成 [TaskBreakdown](work_plan.py)。每项只接受 `title`、`role`、`priority`、`dependsOn` 和 `acceptance`。任务数为 1 至 16，同角色标题不得重复。计划角色集合必须与宿主校验后的执行角色一致，不能增删角色或把只读角色转为写入。
 3. 编号从 1 起对应原数组位置。前置编号须为不重复的整数，拒绝缺失、自依赖及环。复用标准库 `graphlib.TopologicalSorter` 释放就绪项，用 `heapq` 每步先选 P0、P1、P2，同级按原编号。`matches_roles` 拒绝缺失测试或测试先于任一开发项的调度顺序。旧计划保留原顺序，恢复时重新检查，避免把已有回执绑定到其他任务。
 4. [执行编排](plan_execution.py)按计划调用。任一测试未通过都不启动审查。测试全部通过后，审查员只读核对改动。每次通过只代表收到合规回执，入口还须核查实际产物和证据。`reuse_reviews` 按角色汇总所有轮次，完整回执只交给可信调用方，监测使用[脱敏进度](development_flow.py)。
+
+### 需求验收案例
+
+新分析的 `acceptance` 是案例数组。每项给出 `kind`、触发条件 `when` 和可观察结果 `expected`。定稿至少包含正常路径 `normal`，并覆盖边界 `boundary` 或失败 `failure` 中的至少一种。相同条件合并预期，避免用重复场景充数。有待澄清的问题或阻塞时允许空数组。模型应检查等价表述、反向意图和适用的失败路径，结构校验无法证明语义覆盖。
+
+沿用 LangChain 角色和阶段配置，只在生成文档时更换 CLI 输出契约。用 Pydantic 严格解析完整 JSON，案例复用 `Evidence` 的占位符校验。`to_document()` 将案例按顺序编号并写入 `RequirementDocument.acceptance`。每个文档字段仍限 1024 字符，验收按含编号和换行的全文计，超限或格式错误时在拆分前停止，不截断或重试。任务库、人工确认和后续角色沿用同一份文本。已有就绪文档恢复时不重新分析。
 
 ### 独立测试、只读审查与修复
 

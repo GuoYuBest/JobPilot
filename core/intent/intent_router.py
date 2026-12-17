@@ -27,7 +27,13 @@ from .task_state import (
     TaskState,
     UnconfirmedResultError,
 )
-from .work_plan import DEVELOPERS, IndependentTestReport, RequirementDocument, TaskBreakdown
+from .work_plan import (
+    DEVELOPERS,
+    IndependentTestReport,
+    RequirementAnalysis,
+    RequirementDocument,
+    TaskBreakdown,
+)
 
 _NO_MATCH = "暂时找不到能处理这项需求的 Agent。"
 _CLARIFY = "请说明具体需求和希望得到的结果。"
@@ -302,9 +308,10 @@ def _dispatch_roles(
             try:
                 if document is None or document.verdict != "ready":
                     flow.start_analysis(prepare_only=prepare_only)
-                    document = RequirementDocument.model_validate_json(
+                    analysis = RequirementAnalysis.model_validate_json(
                         invoke(Role.PROJECT_MANAGER, "document")
                     )
+                    document = analysis.to_document()
                     if recorder:
                         recorder.save(
                             document=document,

@@ -44,7 +44,7 @@ from core.logger.llm_log import _EventFile
 from core.monitor.backend import create_app
 from core.monitor.backend.event_feed import EventFeed
 from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, Role
-from core.roles.prompts.project_manager import TASK_BREAKDOWN_RULES
+from core.roles.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
 
 _CHECK = {
     "source": "langchain",
@@ -54,11 +54,21 @@ _CHECK = {
     "verification": "模拟截断输入用例已验证，改用完整 JSON 校验",
 }
 
+_CASES = [
+    {"kind": "normal", "when": "指定城市", "expected": "接口返回指定城市的岗位"},
+    {"kind": "boundary", "when": "该城市无岗位", "expected": "返回空列表"},
+    {"kind": "failure", "when": "查询超时", "expected": "报告超时，不返回空列表"},
+]
+_ACCEPTANCE = (
+    "1. [正常] 指定城市 → 接口返回指定城市的岗位\n"
+    "2. [边界] 该城市无岗位 → 返回空列表\n"
+    "3. [失败] 查询超时 → 报告超时，不返回空列表"
+)
 _DOCUMENT = {
     "verdict": "ready",
     "goal": "补充岗位筛选接口",
     "scope": "private-scope 不要修改存储",
-    "acceptance": "接口返回指定城市的岗位",
+    "acceptance": _CASES,
     "questions": "",
     "reverse": "现有列表需逐条查找",
     "counterexample": "无匹配时为空",
@@ -1031,7 +1041,10 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
     text = "请给岗位列表和接口补充城市筛选、调整配置并运行测试，不要修改存储。private-original"
     result = run_development(ChatRequest(text=text), execute=True)
     assert result.status == "routed" and result.intent == "execution"
-    assert result.document and result.document.model_dump() == _DOCUMENT
+    assert result.document and result.document.model_dump() == {
+        **_DOCUMENT,
+        "acceptance": _ACCEPTANCE,
+    }
     assert result.breakdown and result.breakdown.task_order == (4, 2, 3, 1)
     assert set(result.reuse_reviews) == {backend, frontend, tester}
     assert len(result.reuse_reviews[backend].checks) == 2
@@ -1041,6 +1054,8 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
     prompts = [call.kwargs["input"].decode() for call in calls]
     assert all(text in prompt for prompt in prompts)
     for index, prompt in enumerate(prompts):
+        assert prompt.count(REQUIREMENT_RULES) == int(index == 1)
+        assert (json.dumps(_ACCEPTANCE, ensure_ascii=False) in prompt) == (index >= 2)
         assert prompt.count(TASK_BREAKDOWN_RULES) == int(index == 2)  # 仅项目经理拆分时
     assert "private-scope" not in prompts[1] and all("private-scope" in p for p in prompts[2:])
     assert all("private-receipt" not in p for p in prompts)
@@ -1104,7 +1119,12 @@ def test_grouped_delivery_preserves_acceptance_with_fewer_developer_calls(
     request = ChatRequest(text="在岗位模块一次交付城市筛选接口、配套校验和接口说明。")
     criteria = ("接口只返回指定城市", "校验拒绝空白城市", "说明列出成功和拒绝示例")
     acceptance = "。".join(criteria)
-    document = {**_DOCUMENT, "goal": request.text, "acceptance": acceptance}
+    cases = [
+        {"kind": "failure", "when": "空配置", "expected": criteria[0]},
+        {"kind": "normal", "when": "有效配置", "expected": criteria[1]},
+        {"kind": "normal", "when": "查看说明", "expected": criteria[2]},
+    ]
+    document = {**_DOCUMENT, "goal": request.text, "acceptance": cases}
     separate = [
         {
             **_BACKEND_TASK,
@@ -1140,7 +1160,9 @@ def test_grouped_delivery_preserves_acceptance_with_fewer_developer_calls(
         assert plan.tasks[-1].acceptance == acceptance
         saved_plans[result.request_id] = plan
         prompts = [call.kwargs["input"].decode() for call in cli.call_args_list]
-        assert request.text in prompts[2] and json.dumps(document, ensure_ascii=False) in prompts[2]
+        assert result.document and request.text in prompts[2]
+        assert all(criterion in result.document.acceptance for criterion in criteria)
+        assert json.dumps(result.document.model_dump(), ensure_ascii=False) in prompts[2]
         assert "同一开发角色在同一模块、同一授权范围" in prompts[2]
         assert "强依赖" in prompts[2] and "共同验收，合并为一个开发项" in prompts[2]
         assert "逐项列出交付物和对应验收条件" in prompts[2]
@@ -1198,7 +1220,16 @@ def test_breakdown_preserves_separate_deliveries_and_external_dependencies(cli: 
     _set_replies(
         cli,
         _decision("execution", backend, frontend),
-        json.dumps({**_DOCUMENT, "goal": goal, "acceptance": goal}),
+        json.dumps(
+            {
+                **_DOCUMENT,
+                "goal": goal,
+                "acceptance": [
+                    {"kind": "normal", "when": "执行计划", "expected": goal},
+                    {"kind": "boundary", "when": "切换尚未验证", "expected": "保留旧字段"},
+                ],
+            }
+        ),
         _plan(*tasks, test),
         *(_completed("已完成") for _ in tasks),
         _PASSED,
@@ -1228,7 +1259,14 @@ def test_chat_stops_before_breakdown_for_unresolved_document(
     _set_replies(
         cli,
         _decision("execution", Role.BACKEND_DEVELOPER),
-        json.dumps({**_DOCUMENT, "verdict": verdict, "questions": "private-question 哪个接口？"}),
+        json.dumps(
+            {
+                **_DOCUMENT,
+                "verdict": verdict,
+                "questions": "private-question 哪个接口？",
+                "acceptance": [],
+            }
+        ),
     )
     result = run_development(ChatRequest(text="请调整接口"), execute=True)
     _assert_permissions(cli, ["read-only"] * 2)
@@ -1563,7 +1601,8 @@ def test_web_resumes_only_pending_work_after_log_rotation(
         view = client.get(path).json()
         assert view["status"] == "ready" and view["requires_execution_authorization"]
         assert view["task_id"] == 1 and view["completed_ids"] == [2] and view["repair_rounds"] == 2
-        assert all(view[key] == _DOCUMENT[key] for key in ("goal", "scope", "acceptance"))
+        assert all(view[key] == _DOCUMENT[key] for key in ("goal", "scope"))
+        assert view["acceptance"] == _ACCEPTANCE
         assert view["tasks"][0]["dependsOn"] == [2]
         token = {"X-JobPilot-Decision": view["decision_token"]}
         confirm = {"action": "confirm", "expected_revision": view["revision"]}
@@ -1797,6 +1836,8 @@ def test_resume_checks_settings_recursion_and_the_exact_question(
     "responses",
     [
         ['{"goal":"private-plan"'],
+        [json.dumps({**_DOCUMENT, "acceptance": _CASES[:1]})],
+        [json.dumps({**_DOCUMENT, "acceptance": "private-只有一句笼统的验收描述"})],
         [json.dumps({**_DOCUMENT, "feasibility": ""})],
         [json.dumps(_DOCUMENT), _plan()],
         [json.dumps(_DOCUMENT), _plan(_BACKEND_TASK)],
@@ -2263,8 +2304,10 @@ def test_concurrent_chats_keep_documents_and_task_status_separate(
             reply = _decision("execution", Role.TEST_ENGINEER)
         else:
             schema = Path(args[args.index("--output-schema") + 1])
-            title = json.loads(schema.read_text("utf-8"))["title"]
-            if title == "RequirementDocument":
+            contract = json.loads(schema.read_text("utf-8"))
+            title = contract["title"]
+            if title == "RequirementAnalysis":
+                assert contract["properties"]["acceptance"]["type"] == "array"
                 barrier.wait(timeout=5)
                 reply = json.dumps({**_DOCUMENT, "goal": goals[key], "scope": key})
             elif title == "TaskBreakdown":

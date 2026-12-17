@@ -17,13 +17,13 @@ from langchain_core.runnables import ensure_config
 from pydantic import BaseModel
 
 from backend.config import DevelopmentSettings
-from core.intent import ExecutionReport, RequirementDocument, ReviewReport, TaskBreakdown
+from core.intent import ExecutionReport, ReviewReport, TaskBreakdown
 from core.intent.task_state import UnconfirmedResultError
-from core.intent.work_plan import DEVELOPERS, IndependentTestReport
+from core.intent.work_plan import DEVELOPERS, IndependentTestReport, RequirementAnalysis
 from core.logger import is_current_request, is_request_tracked, log_event
 from core.logger.codex_events import CodexEvents
 from core.roles import ROLE_REGISTRY, Role
-from core.roles.prompts.project_manager import TASK_BREAKDOWN_RULES
+from core.roles.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
 
 from .event_stream import read_event_stream
 from .execution_monitor import run_execution
@@ -163,17 +163,13 @@ class CodexChatModel(BaseChatModel):
             command.extend(["--model", model])
         output_model: type[BaseModel] | None = ExecutionReport if can_write else None
         if self.role is Role.PROJECT_MANAGER and phase == "document":
-            output_model = RequirementDocument
-            instructions += (
-                "本次仅生成结构化需求文档。目标、范围与否定条件、可观察验收标准和"
-                "反向验证、反例、冲突、可行性依据须明确，每项不超过 1024 字。"
-                "verdict 仅在证据齐全且没有待确认事项时填 ready，questions 留空。"
-                "缺少信息填 clarify，有阻塞填 blocked，并列明问题。"
-            )
+            output_model = RequirementAnalysis
+            instructions += REQUIREMENT_RULES
         elif self.role is Role.PROJECT_MANAGER and phase == "breakdown":
             output_model = TaskBreakdown
             instructions += (
                 "本次仅根据最后一条助手消息中的需求文档拆分，覆盖且仅使用其中 roles 指定的角色。"
+                "逐条核对文档中的验收案例，相关开发项写明预期行为，测试项覆盖全部案例。"
                 f"{TASK_BREAKDOWN_RULES}"
                 "最多 16 项，每项标题和验收各不超过 1024 字。保持同角色任务标题唯一。"
                 "涉及开发时必须安排独立测试，"

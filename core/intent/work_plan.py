@@ -25,19 +25,23 @@ _CONFIG = ConfigDict(
 )
 
 
-class RequirementDocument(BaseModel):
-    """冲突、问题与可行性须在拆分之前核对。"""
+class _RequirementFields[Acceptance](BaseModel):
+    """分析时使用结构化案例，定稿后沿用任务库和人工确认接口的文本字段。"""
 
     model_config = _CONFIG
     verdict: Literal["ready", "clarify", "blocked"]
     goal: str
     scope: str
-    acceptance: str
+    acceptance: Acceptance
     questions: str
     reverse: str
     counterexample: str
     conflict: str
     feasibility: str
+
+
+class RequirementDocument(_RequirementFields[str]):
+    """冲突、问题与可行性须在拆分之前核对。"""
 
     @model_validator(mode="after")
     def validate_evidence(self) -> Self:
@@ -52,6 +56,41 @@ class RequirementDocument(BaseModel):
         ):
             raise ValueError("待澄清或缺少验证依据，不能拆分")
         return self
+
+
+class AcceptanceCase(BaseModel):
+    """需求中的可观察行为，不包含执行指令或权限。"""
+
+    model_config = ConfigDict(**_CONFIG, str_min_length=1)
+    kind: Literal["normal", "boundary", "failure"]
+    when: Evidence
+    expected: Evidence
+
+
+_CASE_LABELS = {"normal": "正常", "boundary": "边界", "failure": "失败"}
+
+
+class RequirementAnalysis(_RequirementFields[tuple[AcceptanceCase, ...]]):
+    """只校验新生成的分析，不用新规则重新解释已保存的需求。"""
+
+    @model_validator(mode="after")
+    def validate_cases(self) -> Self:
+        if self.verdict == "ready":
+            kinds = {case.kind for case in self.acceptance}
+            if "normal" not in kinds or not kinds.intersection({"boundary", "failure"}):
+                raise ValueError("需求须覆盖正常场景及至少一种边界或失败场景")
+        if len({case.when for case in self.acceptance}) != len(self.acceptance):
+            raise ValueError("相同条件须合并预期结果，存在冲突时先澄清")
+        return self
+
+    def to_document(self) -> RequirementDocument:
+        """每个案例只保存一份。完整验收文本沿用原有长度和依据校验，禁止截断。"""
+        fields = self.model_dump(exclude={"acceptance"})
+        fields["acceptance"] = "\n".join(
+            f"{index}. [{_CASE_LABELS[case.kind]}] {case.when} → {case.expected}"
+            for index, case in enumerate(self.acceptance, 1)
+        )
+        return RequirementDocument.model_validate(fields)
 
 
 class WorkTask(BaseModel):
