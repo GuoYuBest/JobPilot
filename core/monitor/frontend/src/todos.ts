@@ -3,6 +3,14 @@ import type { PlannedTask } from './workflow.ts'
 
 export const statuses = { open: '未解决', active: '解决中', done: '已解决' }
 export const priorities = { P0: '紧急', P1: '高', P2: '常规' }
+export const todoStages = {
+  delivery: '可靠交付',
+  evaluation: '质量评测',
+  efficiency: '工具与模型',
+  learning: '持续优化',
+  unplanned: '未分阶段',
+}
+export type TodoStage = keyof typeof todoStages
 export type Todo = {
   id: string
   category: string
@@ -10,9 +18,10 @@ export type Todo = {
   note: string
   priority: PlannedTask['priority']
   status: keyof typeof statuses
+  stage?: TodoStage
 }
-export type TodoFilter = { category: string; search: string; priority: string; status: string }
-export const allTodos: TodoFilter = { category: '', search: '', priority: '', status: '' }
+export type TodoFilter = { category: string; search: string; priority: string; status: string; stage?: TodoStage | '' }
+export const allTodos: TodoFilter = { category: '', search: '', priority: '', status: '', stage: '' }
 export const todoKey = 'jobpilot-todos-v1'
 export const limits = { title: 80, category: 24, note: 300 }
 
@@ -25,6 +34,7 @@ export function isTodo(input: unknown): input is Todo {
     typeof value.title === 'string' && !!value.title.trim() && value.title.length <= limits.title &&
     typeof value.category === 'string' && !!value.category.trim() && value.category.length <= limits.category &&
     typeof value.note === 'string' && value.note.length <= limits.note &&
+    (value.stage === undefined || (typeof value.stage === 'string' && Object.hasOwn(todoStages, value.stage))) &&
     typeof value.priority === 'string' && Object.hasOwn(priorities, value.priority) &&
     typeof value.status === 'string' && Object.hasOwn(statuses, value.status)
   )
@@ -32,7 +42,7 @@ export function isTodo(input: unknown): input is Todo {
 
 // 只持久化手动修改的字段，让项目新增的问题和未改动的说明跟随版本更新。
 const baseline = new Map(projectTodos.map((item) => [item.id, item]))
-const fields = ['category', 'title', 'note', 'priority', 'status'] as const
+const fields = ['category', 'title', 'note', 'priority', 'status', 'stage'] as const
 
 export function encodeTodos(items: Todo[]): string {
   const changes = []
@@ -91,8 +101,10 @@ export function saveTodo(previous: Todo, next: Todo | null): string {
   }
 }
 
+const stageOrder = Object.keys(todoStages)
 function rank(item: Todo) {
-  return (item.status === 'done' ? 3 : 0) + Number(item.priority[1])
+  const priority = (item.status === 'done' ? 3 : 0) + Number(item.priority[1])
+  return priority * stageOrder.length + stageOrder.indexOf(item.stage ?? 'unplanned')
 }
 
 export function groupTodos(items: Todo[]) {
@@ -109,8 +121,11 @@ export function filterTodos(items: Todo[], filter: TodoFilter) {
   const query = filter.search.trim().toLowerCase()
   return items.filter((item) =>
     (!filter.category || item.category === filter.category) &&
+    (!filter.stage || (item.stage ?? 'unplanned') === filter.stage) &&
     (!filter.status || item.status === filter.status) &&
-    (!filter.priority || item.priority === filter.priority) &&
+    (filter.priority === 'urgent'
+      ? item.priority === 'P0' && item.status !== 'done'
+      : !filter.priority || item.priority === filter.priority) &&
     (!query || [item.category, item.title, item.note].some((part) => part.toLowerCase().includes(query))),
   )
 }

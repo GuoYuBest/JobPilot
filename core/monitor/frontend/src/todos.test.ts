@@ -4,7 +4,7 @@ import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
 import { projectTodos } from './todo-catalog.ts'
 import {
-  allTodos, encodeTodos, filterTodos, groupTodos, isTodo, readTodos, saveTodo, todoKey, type Todo,
+  allTodos, encodeTodos, filterTodos, groupTodos, isTodo, readTodos, saveTodo, todoKey, todoStages, type Todo,
 } from './todos.ts'
 
 const sample: Todo = {
@@ -32,10 +32,46 @@ test('项目清单可直接使用，每一项有独立编号和有效的分类�
   assert.ok(projectTodos.length)
   assert.equal(new Set(projectTodos.map((item) => item.id)).size, projectTodos.length)
   assert.ok(projectTodos.every(isTodo))
+  assert.ok(projectTodos.every((item) => item.stage && item.stage !== 'unplanned'))
+  assert.equal(isTodo({ ...sample, stage: 'invalid' }), false)
   assert.equal(encodeTodos(projectTodos), '[]')
   for (const value of [{ title: '  ' }, { category: '' }, { status: 'toString' }, { priority: 'P3' }, { note: 'a'.repeat(301) }]) {
     assert.equal(isTodo({ ...sample, ...value }), false)
   }
+})
+
+test('阶段和未完成 P0 筛选可组合，排除已解决项和其他阶段', () => {
+  const urgent: Todo = { ...sample, priority: 'P0', stage: 'delivery' }
+  const rows: Todo[] = [
+    urgent,
+    { ...urgent, id: 'closed', status: 'done' },
+    { ...urgent, id: 'started', status: 'active' },
+    { ...urgent, id: 'later', stage: 'learning' },
+    { ...sample, id: 'normal', stage: 'delivery' },
+    sample,
+  ]
+  const filter = { ...allTodos, stage: 'delivery', priority: 'urgent' } as const
+  assert.deepEqual(filterTodos(rows, filter), [rows[0], rows[2]])
+  assert.deepEqual(filterTodos(rows, { ...filter, status: 'active' }), [rows[2]])
+  assert.deepEqual(filterTodos(rows, { ...filter, priority: 'P0' }), rows.slice(0, 3))
+  assert.deepEqual(filterTodos(rows, { ...allTodos, stage: 'unplanned' }), [sample])
+})
+
+test('旧本地任务保留在未分阶段，允许安排阶段并拒绝覆盖其他页面的更新', (t) => {
+  const values = storage(t)
+  values.set(todoKey, JSON.stringify([sample, { id: 'permissions', note: '保留原备注' }]))
+  const { items, failed } = readTodos()
+  assert.equal(failed, false)
+  assert.deepEqual(filterTodos(items, { ...allTodos, stage: 'unplanned' }), [sample])
+  const original = items.find((item) => item.id === 'permissions')!
+  assert.equal(original.note, '保留原备注')
+  assert.equal(original.stage, 'delivery')
+  const planned: Todo = { ...sample, stage: 'efficiency' }
+  assert.equal(saveTodo(sample, planned), '')
+  assert.ok(saveTodo(sample, { ...sample, stage: 'evaluation' }))
+  assert.deepEqual(readTodos().items.at(-1), planned)
+  assert.equal(saveTodo(original, { ...original, stage: 'unplanned' }), '')
+  assert.equal(readTodos().items.find((item) => item.id === original.id)?.stage, 'unplanned')
 })
 
 test('各分类按待处理优先级排列，已解决放末尾，筛选交集可为空且不改变数据', () => {
@@ -127,6 +163,14 @@ test('从固定的请求切换到清单，保留返回链接，清单内搜索�
   assert.equal(monitor.attributes.get('href'), '#request=demo-request')
   assert.equal(ui.page.one('a', ' ToDo List').attributes.get('aria-current'), 'page')
   const before = reads.length
+  const phases = ui.page.all('div').find((node) => node.attributes.get('aria-label') === '按开发阶段筛选')!
+  await ui.fire(phases.all('button').find((node) => node.textContent.includes(todoStages.evaluation))!)
+  assert.equal(ui.page.all('li').length, projectTodos.filter((item) => item.stage === 'evaluation').length)
+  const urgent = ui.page.all('button').find((node) => node.attributes.get('aria-label')?.startsWith('未完成 P0'))!
+  await ui.fire(urgent)
+  assert.equal(ui.page.all('li').length, projectTodos.filter((item) => item.priority === 'P0' && item.status !== 'done').length)
+  await ui.fire(urgent)
+  assert.equal(ui.page.all('li').length, projectTodos.length)
   const group = ui.page.all('div').find((node) => node.attributes.get('aria-label') === '按状态筛选')!
   await ui.fire(group.all('button').find((node) => node.textContent.includes('解决中'))!)
   assert.equal(ui.page.all('li').length, projectTodos.filter((item) => item.status === 'active').length)

@@ -1,11 +1,12 @@
 import { memo, useEffect, useRef, useState } from 'react'
 import {
-  Activity, BrainCircuit, ChartColumn, CheckCheck, ChevronDown, ChevronRight, Circle, CircleCheck,
+  Activity, BrainCircuit, ChartColumn, CheckCheck, ChevronDown, ChevronRight, Circle, CircleAlert, CircleCheck,
   CircleDot, ClipboardList, Columns3, FileSearch, Folder, Folders, Gauge, GitBranch, HardDrive,
   Layers, LibraryBig, ListFilter, MessagesSquare, Pencil, Plug, Plus, Search, Wrench,
 } from 'lucide-react'
 import {
-  allTodos, filterTodos, groupTodos, priorities, readTodos, saveTodo, statuses, todoKey, type Todo,
+  allTodos, filterTodos, groupTodos, priorities, readTodos, saveTodo, statuses, todoKey, todoStages,
+  type Todo, type TodoFilter, type TodoStage,
 } from './todos'
 import { TodoEditor } from './TodoEditor'
 import './todo-list.css'
@@ -45,6 +46,7 @@ function TodoRow({ item, edit, update, disabled }: {
       </label>
       <div className="todo-text">
         <strong>{item.title}</strong>
+        <span className="todo-stage-label">{todoStages[item.stage ?? 'unplanned']}</span>
         {item.note && <p>{item.note}</p>}
       </div>
       <label className={'todo-choice todo-' + item.status}>
@@ -71,6 +73,8 @@ export const TodoList = memo(function TodoList() {
   const [error, setError] = useState('')
   const main = useRef<HTMLElement>(null)
   const categories = groupTodos(items)
+  const urgent = filterTodos(items, { ...allTodos, priority: 'urgent' }).length
+  const stageItems = filterTodos(items, { ...filter, stage: '' })
   const matches = filterTodos(items, { ...filter, status: '' })
   const visible = groupTodos(filterTodos(matches, filter))
   const done = items.filter((item) => item.status === 'done').length
@@ -89,17 +93,18 @@ export const TodoList = memo(function TodoList() {
     }
   }, [])
 
-  function showCategory(category: string) {
-    setFilter({ ...allTodos, category })
+  function show(next: Partial<TodoFilter>) {
+    setFilter({ ...allTodos, ...next })
     setCollapsed([])
-    main.current?.scrollTo(0, 0)
+    main.current?.scrollTo?.(0, 0)
   }
 
   function openEditor(item?: Todo, category = filter.category) {
     setError('')
     setEditor(item ?? {
       id: '', category, title: '', note: '',
-      priority: (filter.priority || 'P1') as Todo['priority'],
+      stage: filter.stage || 'unplanned',
+      priority: filter.priority === 'urgent' ? 'P0' : (filter.priority || 'P1') as Todo['priority'],
       status: 'open',
     })
   }
@@ -111,8 +116,10 @@ export const TodoList = memo(function TodoList() {
     setError(message)
     if (message) return
     setEditor(undefined)
-    if (editor && next && (!editor.id || editor.category !== next.category)) showCategory(next.category)
-    if (!next && !updated.items.some((item) => item.category === filter.category)) showCategory('')
+    if (editor && next && (!editor.id || editor.category !== next.category || editor.stage !== next.stage)) {
+      show({ category: next.category, stage: filter.stage ? next.stage : '' })
+    }
+    if (!next && !updated.items.some((item) => item.category === filter.category)) show({})
   }
 
   return (
@@ -123,7 +130,7 @@ export const TodoList = memo(function TodoList() {
           {['', ...categories.keys()].map((category) => {
             const Icon = !category ? Layers : categoryIcons.get(category) ?? Folder
             return (
-              <button key={category} aria-pressed={filter.category === category} onClick={() => showCategory(category)}>
+              <button key={category} aria-pressed={filter.category === category} onClick={() => show({ category })}>
                 <Icon size={17} />
                 <span>{category || '全部任务'}</span>
                 <span className="counter">{categories.get(category)?.length ?? items.length}</span>
@@ -145,16 +152,44 @@ export const TodoList = memo(function TodoList() {
         <div className="todo-toolbar">
           <div className="summary">
             <h1>{filter.category || '全部任务'}</h1>
+            <button
+              className="outline todo-urgent"
+              aria-label={'未完成 P0 ' + urgent}
+              aria-pressed={filter.priority === 'urgent'}
+              title="查看所有分类中未解决和解决中的 P0 任务"
+              onClick={() => show({ priority: filter.priority === 'urgent' ? '' : 'urgent' })}
+            >
+              <CircleAlert size={15} /> 未完成 P0 <strong>{urgent}</strong>
+            </button>
             <button className="todo-primary" onClick={() => openEditor()} disabled={failed}>
               <Plus size={17} /> 新增任务
             </button>
+          </div>
+          <div className="todo-stages" role="group" aria-label="按开发阶段筛选">
+            <button aria-pressed={!filter.stage} onClick={() => show({ ...filter, stage: '' })}>
+              全部阶段 <span>{stageItems.length}</span>
+            </button>
+            {(Object.keys(todoStages) as TodoStage[]).map((stage, index) => {
+              const count = stageItems.filter((item) => (item.stage ?? 'unplanned') === stage).length
+              if (stage === 'unplanned' && !count && filter.stage !== stage) return null
+              return (
+                <button
+                  key={stage} aria-pressed={filter.stage === stage}
+                  onClick={() => show({ ...filter, stage })}
+                >
+                  {stage !== 'unplanned' && <b>0{index + 1}</b>}
+                  {todoStages[stage]} <span>{count}</span>
+                </button>
+              )
+            })}
           </div>
           <div className="todo-filters">
             <div className="todo-statuses" role="group" aria-label="按状态筛选">
               {Object.entries({ '': '全部', ...statuses }).map(([key, name]) => (
                 <button
                   key={key} aria-pressed={filter.status === key}
-                  onClick={() => { setFilter({ ...filter, status: key }); setCollapsed([]) }}
+                  disabled={filter.priority === 'urgent' && key === 'done'}
+                  onClick={() => show({ ...filter, status: key })}
                 >
                   {key && <i className={'todo-' + key} />}
                   {name} <span>{key ? matches.filter((item) => item.status === key).length : matches.length}</span>
@@ -165,9 +200,10 @@ export const TodoList = memo(function TodoList() {
               <ListFilter size={15} />
               <select
                 aria-label="筛选优先级" value={filter.priority}
-                onChange={(event) => { setFilter({ ...filter, priority: event.target.value }); setCollapsed([]) }}
+                onChange={(event) => show({ ...filter, priority: event.target.value })}
               >
                 <option value="">全部优先级</option>
+                {filter.priority === 'urgent' && <option value="urgent">未完成 P0</option>}
                 {Object.entries(priorities).map(([key, name]) => <option key={key} value={key}>{key} {name}</option>)}
               </select>
             </label>
@@ -175,7 +211,7 @@ export const TodoList = memo(function TodoList() {
               <Search size={15} />
               <input
                 type="search" aria-label="搜索任务" placeholder="搜索任务、分类或说明" value={filter.search}
-                onChange={(event) => { setFilter({ ...filter, search: event.target.value }); setCollapsed([]) }}
+                onChange={(event) => show({ ...filter, search: event.target.value })}
               />
             </label>
           </div>
@@ -225,7 +261,7 @@ export const TodoList = memo(function TodoList() {
           <div className="panel todo-empty">
             <FileSearch size={30} />
             <h2>没有符合条件的任务</h2>
-            <button className="link" onClick={() => showCategory('')}>清空筛选</button>
+            <button className="link" onClick={() => show({})}>清空筛选</button>
           </div>
         )}
         {editor && (

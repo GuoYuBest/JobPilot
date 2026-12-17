@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Trash2, X } from 'lucide-react'
-import { isTodo, limits, priorities, statuses, type Todo } from './todos'
+import { isTodo, limits, priorities, statuses, todoStages, type Todo, type TodoStage } from './todos'
 import { projectTodos } from './todo-catalog'
 
 type Props = {
@@ -62,6 +62,15 @@ export function TodoEditor({ item, categories, close, save, error }: Props) {
           </datalist>
         </label>
         <div className="row">
+          <label>
+            开发阶段
+            <select
+              value={draft.stage ?? 'unplanned'}
+              onChange={(event) => setDraft({ ...draft, stage: event.target.value as TodoStage })}
+            >
+              {Object.entries(todoStages).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+            </select>
+          </label>
           <label>
             优先级
             <select value={draft.priority} onChange={(e) => setDraft({ ...draft, priority: e.target.value as Todo['priority'] })}>

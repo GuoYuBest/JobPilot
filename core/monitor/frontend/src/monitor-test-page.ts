@@ -75,9 +75,13 @@ class TestNode extends EventTarget {
     this.attributes.delete(name)
   }
   appendChild(node: TestNode) {
+    // React 调整同一列表的顺序时，DOM 会移动已有节点。
+    if (this.children.includes(node)) this.removeChild(node)
     this.children.push(node)
   }
   insertBefore(node: TestNode, sibling: TestNode) {
+    if (node === sibling) return
+    if (this.children.includes(node)) this.removeChild(node)
     this.children.splice(this.children.indexOf(sibling), 0, node)
   }
   removeChild(node: TestNode) {

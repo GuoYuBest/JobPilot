@@ -122,7 +122,7 @@
 .todo-main {
   padding: 0 clamp(18px, 2vw, 40px) 28px;
   gap: 16px;
-  scroll-padding-top: 140px;
+  scroll-padding-top: 202px;
 }
 .todo-toolbar {
   position: sticky;
@@ -134,6 +134,60 @@
 }
 .todo-toolbar h1 {
   overflow-wrap: anywhere;
+}
+.todo-urgent {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.todo-urgent svg,
+.todo-urgent strong {
+  color: var(--red);
+}
+.todo-urgent[aria-pressed='true'] {
+  border-color: var(--red);
+  background: var(--red-bg);
+  color: var(--ink);
+}
+.todo-stages {
+  display: flex;
+  gap: 4px;
+  margin-top: 16px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  padding: 5px;
+  border-radius: 10px;
+  overflow-x: auto;
+}
+.todo-stages button {
+  flex: 1 0 auto;
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-weight: 500;
+  color: var(--sub);
+}
+.todo-stages b,
+.todo-stages span {
+  font-size: 12px;
+  font-weight: 500;
+}
+.todo-stages b {
+  color: var(--primary);
+}
+.todo-stages span {
+  border-radius: 5px;
+  background: var(--hover);
+  padding: 0 6px;
+}
+.todo-stages button:hover {
+  background: var(--soft);
+}
+.todo-stages button[aria-pressed='true'] {
+  background: var(--accent);
+  color: var(--primary);
+  font-weight: 600;
+}
+.todo-stages button[aria-pressed='true'] span {
+  background: var(--card);
 }
 .todo-primary {
   border-radius: 8px;
@@ -243,6 +297,14 @@
 }
 .todo-text {
   overflow-wrap: anywhere;
+}
+.todo-stage-label {
+  display: inline-block;
+  font-size: 12px;
+  margin-left: 10px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+  color: var(--sub);
 }
 .todo-text p {
   margin: 4px 0 0;
