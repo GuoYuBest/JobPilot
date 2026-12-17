@@ -1,6 +1,8 @@
 # 开发专用 Codex CLI
 
-本目录把本机已登录的 Codex CLI 接入 [LangChain 意图路由](../intent/README.md)和[开发角色](../roles/README.md)。仅供可信开发者在本地仓库使用，不向 Web 用户、招聘平台或业务模型开放。
+本目录把本机已登录的 Codex CLI 接入 [LangChain 意图路由](../intent/README.md)和[开发角色](../roles/README.md)。开发入口仅供可信开发者在本地仓库使用，不向 Web 用户、招聘平台或业务模型开放。
+
+本机[答题评测](../monitor/README.md#codex-评审)经确认可调用[只读裁判](codex_judge.py)。复用模型适配器的配置解析、可执行文件检查、子进程环境及事件流。裁判无需开发角色、项目资料或续接会话，故在空临时目录独立运行，显式固定模型并忽略用户配置。设置只读沙箱，关闭 shell 工具、搜索、应用、MCP、钩子、多 Agent、记忆、插件、浏览器、电脑操作和图像生成。材料只走标准输入，输出受 JSON Schema 约束。出现工具事件、超时、失败或缺少完成回执均停止，不自动重发。
 
 ## 在 Codex 中使用
 

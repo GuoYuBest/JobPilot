@@ -1,4 +1,4 @@
-import type { Dataset, Question, QuizRuns, Result, Run } from './quiz-api.ts'
+import type { Dataset, JudgeGrade, Question, QuizRuns, Result, Run } from './quiz-api.ts'
 
 const comparisonSize = 24
 
@@ -37,7 +37,7 @@ export function quizTrend(runs: Run[], current: Run) {
     }))
 }
 
-export function quizStats(rows: Result[]) {
+export function quizStats(rows: Pick<Result, 'category' | 'passed' | 'score'>[]) {
   const categories = new Map<string, { category: string; passed: number; total: number }>()
   let passed = 0
   let zero = 0
@@ -61,6 +61,48 @@ export function quizStats(rows: Result[]) {
   }
 }
 
+export function disagrees(row: Result, grade?: JudgeGrade) {
+  return !!grade && row.passed !== (grade.score === 1)
+}
+
+// 按题等权。开放题要点覆盖率只供对照，不填补尚未完成的语义评审。
+export function judgeStats(runs: Run[]) {
+  let total = 0
+  let open = 0
+  let reviewed = 0
+  let passed = 0
+  let exactPoints = 0
+  let openPoints = 0
+  let differences = 0
+  const first = runs.find(run => run.judge)?.judge
+  let mismatch = false
+  for (const run of runs) {
+    const report = run.judge
+    if (report && (report.model !== first?.model || report.version !== first.version)) mismatch = true
+    const grades = new Map(report?.results.map(grade => [grade.id, grade]))
+    total += run.results.length
+    for (const row of run.results) {
+      if (!row.keywords.length) {
+        exactPoints += row.score
+        continue
+      }
+      open++
+      const grade = grades.get(row.id)
+      if (!grade) continue
+      reviewed++
+      openPoints += grade.score
+      if (grade.score === 1) passed++
+      if (disagrees(row, grade)) differences++
+    }
+  }
+  const complete = total > 0 && reviewed === open && !mismatch
+  return {
+    open, reviewed, mismatch,
+    semantic: complete && open ? { average: openPoints * 100 / open, passed, differences } : null,
+    combined: complete ? { average: (openPoints + exactPoints) * 100 / total, passed: passed + exactPoints, total } : null,
+  }
+}
+
 // API 按完成时间倒序返回。本轮未跑完时不能拿旧实验补缺，也不能把重复记录算两遍。
 export function latestComparison(banks: Dataset[], runs: Run[]) {
   const head = runs.find(run => run.comparison_id)
@@ -80,12 +122,15 @@ export function latestComparison(banks: Dataset[], runs: Run[]) {
     const answers = records.flatMap(run => run.results)
     const elapsed = records.reduce((sum, run) => sum + run.elapsed_ms, 0)
     return {
-      model, records, elapsed, all: quizStats(answers),
+      model, records, elapsed, all: quizStats(answers), judging: judgeStats(records),
       exact: quizStats(answers.filter(row => !row.keywords.length)),
       open: quizStats(answers.filter(row => row.keywords.length > 0)),
     }
   })
   const completed = rows.reduce((sum, row) => sum + row.records.length, 0)
   const total = tasks.reduce((sum, bank) => sum + bank.questions.length, 0)
-  return { head, mismatch, rows, completed, total, complete: !mismatch && completed === comparisonSize }
+  const reports = rows.flatMap(row => row.records.flatMap(run => run.judge ?? []))
+  const judgeMismatch = reports.some(report =>
+    report.model !== reports[0].model || report.version !== reports[0].version)
+  return { head, mismatch, judgeMismatch, rows, completed, total, complete: !mismatch && completed === comparisonSize }
 }

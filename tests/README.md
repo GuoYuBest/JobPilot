@@ -98,7 +98,7 @@ Windows 工作台子角色带有 `JOBPILOT_CODEX_CHILD=1`。该进程只使用�
 
 加 `--langsmith` 另记[本地实验](../core/monitor/README.md#langsmith-本地评测)。[隔离测试](test_langsmith_eval.py)用虚构输入和真实 SDK，开启追踪并拦截 DNS、TCP、HTTP，验证离线、分支缺失、状态偏差、断言失败、异常回执、只读接口和历史留存。
 
-[题库测试](test_quiz_api.py)用临时 SQLite 验证批量导入、补齐、冲突、互斥、中断恢复和历史留存，区分普通记录与同轮对比。[答题测试](test_quiz_eval.py)核对八套开发题分布、参考答案、开放题误判，用模拟模型检查评分、输入隔离与离线 SDK。保留[旧接口测试](test_question_bank.py)。见 [Q10–Q18](acceptance.md#工作台质量评测)。
+[题库测试](test_quiz_api.py)用临时 SQLite 验证导入、补齐、冲突、互斥、恢复及历史对比。[答题测试](test_quiz_eval.py)核对八套题、规则分和离线 SDK。[裁判](test_judge_eval.py)与[评审接口](test_judge_store.py)模拟调用，检查输入隔离、证据和原子写入。保留[旧接口测试](test_question_bank.py)。见 [Q10–Q18、Q20](acceptance.md#工作台质量评测)。
 
 [监测接口](test_monitor_api.py)测日志过滤、同源、轮转、推送、重连与退出。[前端](../core/monitor/frontend/README.md)用 Node.js 24，在其目录运行 `npm ci`、`npm test`、`npm run build` 核对事件分组、工具配对、状态、用量和类型。暂停接收时向临时日志追加结束记录，恢复后应无遗漏和重复。
 

@@ -74,6 +74,9 @@
 .model-comparison .task-sets-heading {
   padding: 10px 16px;
 }
+.model-comparison {
+  overflow-x: auto;
+}
 .model-comparison table {
   border-collapse: collapse;
   font-size: var(--quiz-muted);
@@ -82,7 +85,7 @@
 .model-comparison :is(th, td) {
   position: static;
   width: auto;
-  padding: 6px 16px;
+  padding: 6px clamp(6px, 1vw, 16px);
   cursor: auto;
   white-space: nowrap;
 }
@@ -137,6 +140,14 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.task-set-row button span {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+}
+.task-set-row button span svg {
+  color: var(--primary);
+}
 .task-set-row button:hover, .task-set-row button[aria-pressed=true] {
   background: var(--selected);
   border-color: var(--ring);
@@ -184,6 +195,84 @@
 .quiz-results progress::-webkit-progress-value {
   background: var(--primary);
   border-radius: 6px;
+}
+.judge-entry, .judge-heading, .judge-metrics {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 17px;
+  font-size: var(--quiz-muted);
+  color: var(--sub);
+}
+.judge-entry, .judge-summary {
+  border-color: var(--ring);
+}
+.judge-entry h2, .judge-heading h2, .judge-entry h2 svg, .judge-heading h2 svg {
+  color: var(--primary);
+}
+.judge-entry button, .judge-heading time {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.judge-entry button, .judge-metrics button {
+  color: var(--primary);
+  border-color: var(--ring);
+  white-space: nowrap;
+}
+.judge-heading {
+  background: var(--selected);
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+  row-gap: 4px;
+}
+.judge-metrics {
+  justify-content: space-between;
+}
+.judge-metrics strong {
+  display: block;
+  font-size: 21px;
+  color: var(--ink);
+}
+.judge-metrics > :first-child strong {
+  color: var(--primary);
+}
+.judge-metrics small {
+  color: var(--sub);
+  font-weight: 400;
+  font-size: 14px;
+}
+.judge-method {
+  padding: 8px 17px;
+  border-top: 1px solid var(--line);
+  font-size: var(--quiz-muted);
+  color: var(--sub);
+}
+.judge-mark {
+  color: var(--primary);
+  justify-self: start;
+  white-space: nowrap;
+}
+.judge-mark.disagreement {
+  color: var(--amber);
+  background: var(--amber-bg);
+  padding: 3px 7px;
+  border-radius: 6px;
+  font-weight: 600;
+}
+.judge-detail {
+  border-left: 3px solid var(--primary);
+  background: var(--selected);
+  border-radius: 6px;
+  margin-bottom: 14px;
+  padding: 12px 15px;
+}
+.judge-detail b {
+  display: block;
+  margin-bottom: 4px;
+}
+.judge-detail p + b {
+  margin-top: 10px;
 }
 .quiz-ring {
   width: 43px;
@@ -303,12 +392,15 @@
 .quiz-answer summary {
   display: grid;
   align-items: center;
-  grid-template-columns: 38px 1fr 14% 78px 60px 82px 16px;
+  grid-template-columns: 38px minmax(0, 1fr) 12% 92px 60px 82px 16px;
   padding: 12px 17px;
   gap: 12px;
   cursor: pointer;
   font-size: var(--quiz-muted);
   color: var(--sub);
+}
+.judged-answer summary {
+  grid-template-columns: 38px minmax(0, 1fr) 12% 92px 60px 138px 82px 16px;
 }
 .quiz-answer + .quiz-answer {
   border-top: 1px solid var(--line);

@@ -65,7 +65,33 @@ _FINDINGS = (
 )
 
 
-def _build_child_environment() -> dict[str, str]:
+def configured_codex_model() -> str:
+    """按本机 CLI 配置解析选中配置组的模型，供需要固定模型名的调用复用。"""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        with (home / "config.toml").open("rb") as source:
+            config = tomllib.load(source)
+        profile = config.get("profile")
+        selected = config["profiles"][profile] if profile else {}
+        return TypeAdapter(CodexModel).validate_python(
+            selected.get("model", config.get("model")), strict=True
+        )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError("无法核实 Codex 模型名") from None
+
+
+def resolve_codex_cli(settings: DevelopmentSettings) -> str:
+    executable = shutil.which(settings.codex_executable)
+    if (
+        not executable
+        or not Path(executable).is_absolute()
+        or (os.name == "nt" and Path(executable).suffix.lower() != ".exe")
+    ):
+        raise RuntimeError("未找到可用的 Codex CLI")
+    return executable
+
+
+def build_child_environment() -> dict[str, str]:
     """保留本机登录环境，不沿用 API 凭据或桌面父会话。"""
     env = os.environ.copy()
     for key in (
@@ -124,16 +150,9 @@ class CodexChatModel(BaseChatModel):
         """仅在需要生成新摘要时解析一次，锁定本次所有分段的 CLI 模型。"""
         if self.settings.intent_model:
             return self.settings.intent_model
-        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         try:
-            with (home / "config.toml").open("rb") as source:
-                config = tomllib.load(source)
-            profile = config.get("profile")
-            selected = config["profiles"][profile] if profile else {}
-            return TypeAdapter(CodexModel).validate_python(
-                selected.get("model", config.get("model")), strict=True
-            )
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return configured_codex_model()
+        except ValueError:
             raise ContextCompressionError(
                 "无法核实摘要模型，请设置 development.intent_model 后再生成摘要。"
             ) from None
@@ -187,13 +206,7 @@ class CodexChatModel(BaseChatModel):
         if not isinstance(request_id, str) or not is_current_request(request_id):
             log_event("request.tracking.failed", "开发请求编号缺失或不一致", level=logging.ERROR)
             raise RuntimeError("无法核对本次 JobPilot 请求编号")
-        executable = shutil.which(self.settings.codex_executable)
-        if (
-            not executable
-            or not Path(executable).is_absolute()
-            or (os.name == "nt" and Path(executable).suffix.lower() != ".exe")
-        ):
-            raise RuntimeError("未找到可用的 Codex CLI")
+        executable = resolve_codex_cli(self.settings)
 
         granted = config.get("jobpilot_execution_role")
         phase = config.get("jobpilot_phase")
@@ -392,7 +405,7 @@ class CodexChatModel(BaseChatModel):
             command.extend(["--output-last-message", str(output), "-"])
             events = CodexEvents(role)
             payload = prompt.encode("utf-8")
-            env = _build_child_environment()
+            env = build_child_environment()
             try:
                 if (phase or can_write or usage) and not is_request_tracked(request_id):
                     log_event("request.tracking.failed", "开发流程监测中断", level=logging.ERROR)

@@ -6,7 +6,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 type Identifier = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
 type Name = Annotated[str, Field(min_length=1, max_length=60)]
@@ -109,6 +116,49 @@ class Comparison(_Record):
     model: str = Field(min_length=1, max_length=160)
 
 
+class JudgeGrade(_Record):
+    """只给有要点的开放题评分。证据须能定位到原回答。"""
+
+    id: Identifier
+    score: float
+    reason: str = Field(min_length=1, max_length=400)
+    evidence: Annotated[
+        str, StringConstraints(strip_whitespace=False, min_length=1, max_length=300, pattern=r"\S")
+    ]
+
+    @field_validator("score")
+    @classmethod
+    def _check_grade(cls, value: float) -> float:
+        if value not in (0, 0.5, 1):
+            raise ValueError("裁判分数无效")
+        return value
+
+    @field_validator("reason")
+    @classmethod
+    def _check_reason(cls, value: str) -> str:
+        if not re.search(r"[\u3400-\u9fff]", value):
+            raise ValueError("裁判理由须包含中文")
+        return value
+
+
+class JudgeReport(_Record):
+    model: str = Field(min_length=1, max_length=160)
+    version: int = Field(ge=1, le=2**53 - 1)
+    started: str = Field(
+        pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)$"
+    )
+    elapsed_ms: int = Field(ge=0, le=2**53 - 1)
+    results: list[JudgeGrade] = Field(min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def _check_report(self) -> Self:
+        if datetime.fromisoformat(self.started).utcoffset() != timedelta(0):
+            raise ValueError("裁判时间必须为 UTC")
+        if len({row.id for row in self.results}) != len(self.results):
+            raise ValueError("裁判题号重复")
+        return self
+
+
 class Run(_Record):
     id: Identifier
     comparison_id: Identifier | None = None
@@ -121,6 +171,7 @@ class Run(_Record):
     prompt_version: int = Field(default=1, ge=1)
     elapsed_ms: int = Field(ge=0)
     results: list[Result] = Field(min_length=1, max_length=200)
+    judge: JudgeReport | None = None
 
     @model_validator(mode="after")
     def _check_run(self) -> Self:
@@ -128,6 +179,12 @@ class Run(_Record):
             raise ValueError("时间必须为 UTC")
         if len({row.id for row in self.results}) != len(self.results):
             raise ValueError("评测题目重复")
+        if self.judge is not None:
+            answers = {item.id: item.actual for item in self.results if item.keywords}
+            if {row.id for row in self.judge.results} != answers.keys():
+                raise ValueError("裁判结果必须覆盖且仅覆盖本次全部开放题")
+            if any(row.evidence not in answers[row.id] for row in self.judge.results):
+                raise ValueError("裁判证据与原回答不一致")
         return self
 
 

@@ -223,6 +223,7 @@ class DevelopmentSettings(_Section):
     codex_executable: str = "codex"
     intent_model: CodexModel | None = None
     role_model: CodexModel | None = None
+    judge_model: CodexModel | None = Field(default=None, max_length=160)
     timeout_seconds: TimeoutSeconds = 300
     execution_silence_warning_seconds: TimeoutSeconds = 300
     # 仅兼容旧配置，仍严格校验，运行时不使用，也不写入新配置快照。

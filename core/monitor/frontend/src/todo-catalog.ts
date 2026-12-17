@@ -200,9 +200,9 @@ export const projectTodos: Todo[] = [
       note: '已接入本地评测和同套件实验对比，使用虚构数据核对断言与状态变化。云端数据集和调用链未启用，外发范围及费用另行确认。',
     },
     {
-      id: 'eval-llm-judge', priority: 'P1', status: 'open',
+      id: 'eval-llm-judge', priority: 'P1', status: 'active',
       title: '用 LLM-as-a-Judge 评估需求、方案和交付质量',
-      note: '按明确评分标准给出分数和证据，用人工标注校准并复核分歧。代码正确性仍由独立测试和审查确认。',
+      note: '已接入 Codex 评审题库开放题，可查看语义分、原文证据和通过判定分歧。真实需求、方案及交付质量评估和人工标注校准尚未完成。代码正确性仍由独立测试和审查确认。',
     },
     {
       id: 'eval-swe-bench', priority: 'P1', status: 'open',

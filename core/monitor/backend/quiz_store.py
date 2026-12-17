@@ -2,7 +2,7 @@
 
 import logging
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from threading import Thread
@@ -11,11 +11,16 @@ from time import perf_counter
 from pydantic import BaseModel, ConfigDict, Field
 
 from .evaluation_store import get_evaluation_path, open_quiz_store
-from .quiz_models import Comparison, Dataset, Identifier, Library, Question, Run, initial_library
+from .quiz_models import Comparison, Identifier, Library, Question, Run, initial_library
 
 _logger = logging.getLogger("uvicorn.monitor")
 _INTERRUPTED = "上次评测中断，未取得完整结果。请核实后重新运行。"
 _FAILED = "评测失败，请检查本机 Ollama 服务、模型和题库后重新运行。"
+_JUDGE_INTERRUPTED = "Codex 评分中断，已发送的请求状态待核实。未保存评分，不会自动重发。"
+_JUDGE_FAILED = "Codex 评分失败或结果无法核实。未保存评分，不会自动重发，请核查后再操作。"
+
+type _Progress = Callable[[int], None]
+type _Evaluate = Callable[[_Progress], Run]
 
 
 class QuizConflictError(Exception):
@@ -28,6 +33,7 @@ class ActiveRun(BaseModel):
     bank_id: Identifier
     done: int = Field(ge=0, le=200)
     total: int = Field(ge=1, le=200)
+    judge_run_id: Identifier | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class RunHistory(BaseModel):
@@ -84,7 +90,7 @@ def _activity(directory: Path, db: sqlite3.Connection) -> tuple[ActiveRun | None
     if row is None:
         return None, None
     if row[0] is None:
-        if row[1] not in (_FAILED, _INTERRUPTED):
+        if row[1] not in (_FAILED, _INTERRUPTED, _JUDGE_FAILED, _JUDGE_INTERRUPTED):
             raise ValueError("评测状态无效")
         return None, row[1]
     active = ActiveRun.model_validate_json(row[0])
@@ -95,13 +101,17 @@ def _activity(directory: Path, db: sqlite3.Connection) -> tuple[ActiveRun | None
     if lease is None:
         return active, None
     lease.close()
-    db.execute("UPDATE activity SET progress=NULL,error=? WHERE id=1", (_INTERRUPTED,))
-    return None, _INTERRUPTED
+    cause = _JUDGE_INTERRUPTED if active.judge_run_id else _INTERRUPTED
+    db.execute("UPDATE activity SET progress=NULL,error=? WHERE id=1", (cause,))
+    return None, cause
 
 
-def _check_revision(directory: Path, db: sqlite3.Connection, revision: int) -> Library:
+def _check_available(directory: Path, db: sqlite3.Connection) -> None:
     if _activity(directory, db)[0] is not None:
         raise QuizConflictError("评测正在运行，请完成后再操作。")
+
+
+def _check_revision(db: sqlite3.Connection, revision: int) -> Library:
     current = _library(db)
     if current.revision != revision:
         raise QuizConflictError("题库已更新，请刷新并核对内容。")
@@ -110,7 +120,8 @@ def _check_revision(directory: Path, db: sqlite3.Connection, revision: int) -> L
 
 def save_library(directory: Path, library: Library) -> Library:
     with _store(directory) as db:
-        _check_revision(directory, db, library.revision)
+        _check_available(directory, db)
+        _check_revision(db, library.revision)
         updated = Library(revision=library.revision + 1, banks=library.banks)
         db.execute("UPDATE library SET snapshot=? WHERE id=1", (updated.model_dump_json(),))
         return updated
@@ -155,18 +166,31 @@ def read_runs(directory: Path) -> RunHistory:
         return RunHistory(active=active, error=error, runs=_runs(db))
 
 
+def _attach_judge(db: sqlite3.Connection, run: Run) -> None:
+    """只在原始快照未变且没有评分时附加裁判结果，不改变序号和原有字段。"""
+    current = db.execute(
+        "SELECT seq,result FROM quiz_runs WHERE json_extract(result,'$.id')=?", (run.id,)
+    ).fetchall()
+    if (
+        run.judge is None
+        or len(current) != 1
+        or Run.model_validate_json(current[0][1]) != run.model_copy(update={"judge": None})
+    ):
+        raise ValueError("原评测快照已变化")
+    db.execute(
+        "UPDATE quiz_runs SET result=json_set(result,'$.judge',json(?)) WHERE seq=?",
+        (run.judge.model_dump_json(), current[0][0]),
+    )
+
+
 def _execute(
-    directory: Path,
-    lease: sqlite3.Connection,
-    bank: Dataset,
-    revision: int,
-    active: ActiveRun,
-    comparison: Comparison | None,
+    directory: Path, lease: sqlite3.Connection, active: ActiveRun, evaluate: _Evaluate
 ) -> None:
     started = perf_counter()
+    operation = "Codex 评分" if active.judge_run_id else "题库评测"
 
     def progress(done: int) -> None:
-        if not active.done < done <= active.total:
+        if type(done) is not int or not active.done < done <= active.total:
             raise ValueError("评测进度异常")
         active.done = done
         with _store(directory) as db:
@@ -174,6 +198,73 @@ def _execute(
 
     with closing(lease):
         try:
+            run = evaluate(progress)
+            if active.done != active.total:
+                raise ValueError("评测进度不完整")
+            with _store(directory) as db:
+                if active.judge_run_id:
+                    if run.id != active.judge_run_id or run.bank_id != active.bank_id:
+                        raise ValueError("裁判结果与所选记录不一致")
+                    _attach_judge(db, run)
+                else:
+                    db.execute("INSERT INTO quiz_runs(result) VALUES(?)", (run.model_dump_json(),))
+                    _trim_runs(db)
+                db.execute("DELETE FROM activity WHERE id=1")
+        except Exception as error:
+            _logger.error(
+                "%s失败 | type=%s | elapsed_ms=%.2f",
+                operation,
+                type(error).__name__,
+                (perf_counter() - started) * 1000,
+            )
+            try:
+                with _store(directory) as db:
+                    cause = _JUDGE_FAILED if active.judge_run_id else _FAILED
+                    db.execute("UPDATE activity SET progress=NULL,error=? WHERE id=1", (cause,))
+            except (OSError, sqlite3.Error, RuntimeError) as failure:
+                _logger.error("评测状态写入失败 | type=%s", type(failure).__name__)
+            return
+    _logger.info("%s完成 | elapsed_ms=%.2f", operation, (perf_counter() - started) * 1000)
+
+
+def _launch(
+    directory: Path,
+    prepare: Callable[[sqlite3.Connection, list[Run]], tuple[ActiveRun, _Evaluate]],
+) -> RunHistory:
+    """提交启动记录后再启动唯一工作线程。请求结束、界面切换均不重启任务。"""
+    with ExitStack() as cleanup:
+        with _store(directory) as db:
+            _check_available(directory, db)
+            runs = _runs(db)
+            active, evaluate = prepare(db, runs)
+            lease = _claim_worker(directory)
+            if lease is None:
+                raise QuizConflictError("评测正在运行，请完成后再操作。")
+            cleanup.callback(lease.close)
+            db.execute(
+                "INSERT OR REPLACE INTO activity VALUES(1,?,NULL)", (active.model_dump_json(),)
+            )
+            history = RunHistory(active=active.model_copy(), error=None, runs=runs)
+        Thread(
+            target=_execute,
+            args=(directory, lease, active, evaluate),
+            daemon=True,
+            name="jobpilot-quiz",
+        ).start()
+        cleanup.pop_all()
+        return history
+
+
+def start_run(
+    directory: Path, bank_id: str, revision: int, *, comparison: Comparison | None = None
+) -> RunHistory:
+    def prepare(db: sqlite3.Connection, _: list[Run]) -> tuple[ActiveRun, _Evaluate]:
+        library = _check_revision(db, revision)
+        bank = next((item for item in library.banks if item.id == bank_id), None)
+        if not bank or not bank.questions:
+            raise QuizConflictError("所选题库不存在或没有题目，请检查题库。")
+
+        def evaluate(progress: _Progress) -> Run:
             from ..quiz_eval import evaluate_dataset
 
             run = (
@@ -182,7 +273,7 @@ def _execute(
                 else evaluate_dataset(bank, revision, progress)
             )
             if (
-                active.done != active.total
+                run.judge is not None
                 or run.comparison_id != (comparison.id if comparison else None)
                 or (comparison is not None and run.model != comparison.model)
                 or run.revision != revision
@@ -192,49 +283,34 @@ def _execute(
                 != [item.model_dump() for item in bank.questions]
             ):
                 raise ValueError("评测记录与题库不一致")
-            with _store(directory) as db:
-                db.execute("INSERT INTO quiz_runs(result) VALUES(?)", (run.model_dump_json(),))
-                _trim_runs(db)
-                db.execute("DELETE FROM activity WHERE id=1")
-        except Exception as error:
-            _logger.error(
-                "题库评测失败 | type=%s | elapsed_ms=%.2f",
-                type(error).__name__,
-                (perf_counter() - started) * 1000,
-            )
-            try:
-                with _store(directory) as db:
-                    db.execute("UPDATE activity SET progress=NULL,error=? WHERE id=1", (_FAILED,))
-            except (OSError, sqlite3.Error, RuntimeError) as failure:
-                _logger.error("评测状态写入失败 | type=%s", type(failure).__name__)
-            return
-    _logger.info("题库评测完成 | elapsed_ms=%.2f", (perf_counter() - started) * 1000)
+            return run
+
+        return ActiveRun(bank_id=bank.id, done=0, total=len(bank.questions)), evaluate
+
+    return _launch(directory, prepare)
 
 
-def start_run(
-    directory: Path, bank_id: str, revision: int, *, comparison: Comparison | None = None
-) -> RunHistory:
-    """提交启动记录后再启动唯一工作线程。请求结束、界面切换均不重启任务。"""
-    with ExitStack() as cleanup:
-        with _store(directory) as db:
-            library = _check_revision(directory, db, revision)
-            bank = next((item for item in library.banks if item.id == bank_id), None)
-            if not bank or not bank.questions:
-                raise QuizConflictError("所选题库不存在或没有题目，请检查题库。")
-            lease = _claim_worker(directory)
-            if lease is None:
-                raise QuizConflictError("评测正在运行，请完成后再操作。")
-            cleanup.callback(lease.close)
-            active = ActiveRun(bank_id=bank.id, done=0, total=len(bank.questions))
-            db.execute(
-                "INSERT OR REPLACE INTO activity VALUES(1,?,NULL)", (active.model_dump_json(),)
-            )
-            history = RunHistory(active=active.model_copy(), error=None, runs=_runs(db))
-        Thread(
-            target=_execute,
-            args=(directory, lease, bank, revision, active, comparison),
-            daemon=True,
-            name="jobpilot-quiz",
-        ).start()
-        cleanup.pop_all()
-        return history
+def start_judge(directory: Path, run_id: str) -> RunHistory:
+    """只评测已完成快照中的开放题，不重新作答或读取当前题库。"""
+
+    def prepare(_: sqlite3.Connection, runs: list[Run]) -> tuple[ActiveRun, _Evaluate]:
+        matches = [run for run in runs if run.id == run_id]
+        if len(matches) != 1:
+            raise QuizConflictError("无法唯一定位所选评测记录，请刷新核对。")
+        original = matches[0].model_copy(deep=True)
+        if original.judge is not None:
+            raise QuizConflictError("本次记录已有 Codex 评分，请刷新查看。")
+        total = sum(bool(row.keywords) for row in original.results)
+        if not total:
+            raise QuizConflictError("本次记录没有开放题，无需调用 Codex。")
+
+        def evaluate(progress: _Progress) -> Run:
+            from ..judge_eval import evaluate_judge
+
+            report = evaluate_judge(original, progress)
+            return Run.model_validate({**original.model_dump(), "judge": report.model_dump()})
+
+        active = ActiveRun(bank_id=original.bank_id, done=0, total=total, judge_run_id=run_id)
+        return active, evaluate
+
+    return _launch(directory, prepare)

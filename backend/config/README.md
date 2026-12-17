@@ -63,6 +63,7 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | `development.codex_executable` | `"codex"` | PATH 中的可执行文件名或绝对路径，如 `C:/Program Files/Codex/codex.exe`。Windows 使用原生程序，禁止命令脚本、额外引号或参数 |
 | `development.intent_model` | `null` | Codex 的最终意图分类模型，留空采用 CLI 默认值。仅在 `summary_provider` 为 `codex` 时也用于[历史摘要](../../core/development/README.md#最终输入与摘要使用记录) |
 | `development.role_model` | `null` | 角色调用模型，留空跟随 Codex 默认模型 |
+| `development.judge_model` | `null` | [开放题裁判](../../core/monitor/README.md#codex-评审)独立选择 Codex 模型。留空时读取 CLI 当前配置组或顶层的 `model`，无法核实时停止。不会改变本机答题模型 |
 | `development.timeout_seconds` | `300` | 单次分类或只读角色调用的总时限，取 1 至 86400 的整数秒 |
 | `development.execution_silence_warning_seconds` | `300` | 已授权执行连续多久未收到有效 CLI 事件时发出一次告警，取 1 至 86400 的整数秒。恢复活动后重新计时，静默不会中止执行 |
 | `development.allow_writes` | `true` | 允许授权角色写入，仍需本次显式授权、执行意图和角色权限同时满足 |

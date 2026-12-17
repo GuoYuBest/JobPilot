@@ -50,6 +50,7 @@
     "codex_executable": "codex",
     "intent_model": null,
     "role_model": null,
+    "judge_model": null,
     "timeout_seconds": 300,
     "execution_silence_warning_seconds": 300,
     "allow_writes": true,

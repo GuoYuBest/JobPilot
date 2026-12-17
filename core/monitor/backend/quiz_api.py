@@ -13,7 +13,7 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .json_body import parse_unique_json, read_json_body
 from .quiz_models import Identifier, Library, Question, normalized
@@ -23,10 +23,11 @@ from .quiz_store import (
     read_library,
     read_runs,
     save_library,
+    start_judge,
     start_run,
 )
 
-QUIZ_ROUTES = ("/api/datasets", "/api/datasets/preview", "/api/quiz-runs")
+QUIZ_ROUTES = ("/api/datasets", "/api/datasets/preview", "/api/quiz-runs", "/api/quiz-judge")
 _MAX_BODY = 8 * 1024 * 1024
 # 200 道题每题最多 4112 个字符，预留 JSONL 结构和转义开销，允许整库回导。
 _MAX_FILE = 5 * 1024 * 1024
@@ -56,6 +57,30 @@ class RunInput(BaseModel):
 
     bank_id: Identifier
     revision: int = Field(ge=1, le=2**53 - 1)
+
+
+class JudgeInput(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    run_id: Identifier
+    confirm_external: bool
+
+    @field_validator("confirm_external")
+    @classmethod
+    def _confirmed(cls, value: bool) -> bool:
+        if not value:
+            raise ValueError("未确认发送")
+        return value
+
+
+async def _judge_input(request: Request) -> JudgeInput:
+    return await read_json_body(
+        request,
+        JudgeInput,
+        max_bytes=1024,
+        too_large="裁判请求过大。",
+        invalid="请选择已完成的记录，并确认将开放题材料发送给 Codex 评分。",
+    )
 
 
 def _body[T: BaseModel](model: type[T]) -> Callable[[Request], Awaitable[T]]:
@@ -206,5 +231,10 @@ def create_quiz_router(directory: Path) -> APIRouter:
     def launch(request: Annotated[RunInput, Depends(_body(RunInput))]) -> RunHistory:
         with _storage_errors():
             return start_run(directory, request.bank_id, request.revision)
+
+    @router.post("/api/quiz-judge", status_code=202)
+    def judge(request: Annotated[JudgeInput, Depends(_judge_input)]) -> RunHistory:
+        with _storage_errors():
+            return start_judge(directory, request.run_id)
 
     return router

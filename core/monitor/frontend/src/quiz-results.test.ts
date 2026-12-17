@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
-import { isLibrary, isQuizRuns, type Dataset, type Library, type QuizRuns, type Result, type Run } from './quiz-api.ts'
-import { latestComparison, quizPollDelay, quizStats, quizTrend, sameRubric } from './quiz-results.ts'
+import { isLibrary, isQuizRuns, startJudge, type Dataset, type Library, type QuizRuns, type Result, type Run } from './quiz-api.ts'
+import { judgeStats, latestComparison, quizPollDelay, quizStats, quizTrend, sameRubric } from './quiz-results.ts'
 
 const bank: Dataset = {
   id: 'test-bank', name: '模拟题库',
@@ -23,6 +23,77 @@ const latest: Run = {
   revision: 12, model: '模拟模型', sdk_version: '0.16.12', elapsed_ms: 180, results,
 }
 const earlier = { ...latest, id: 'earlier', revision: 11, started: '2026-01-11T00:00:00Z' }
+const grade = { id: 'q1', score: 1 as const, reason: '覆盖要求 <b>原文</b>', evidence: '甲' }
+const judge = {
+  model: '测试评审员', version: 1, started: '2026-01-12T10:00:00.123456+00:00', elapsed_ms: 500, results: [grade],
+}
+const progress = { bank_id: bank.id, judge_run_id: earlier.id, done: 0, total: 1 }
+
+test('评审逐题匹配本次开放题，校验分档、中文理由、原文证据及对应的进度', () => {
+  const state = { active: null, error: null, runs: [{ ...earlier, judge }] }
+  assert.ok(isQuizRuns(state))
+  assert.ok(isQuizRuns({ ...state, runs: [{ ...earlier, judge: null }], active: progress }))
+  const more = { ...results[0], id: 'other', actual: '乙' }
+  const two = { ...earlier, results: [...results, more] }
+  const other = { ...grade, id: 'other', evidence: '乙' }
+  for (const [items, valid] of [
+    [[other, grade], true], [[grade, grade], false], [[grade], false], [[{ ...other, evidence: '甲' }, grade], false],
+  ] as const) {
+    assert.equal(isQuizRuns({ ...state, runs: [{ ...two, judge: { ...judge, results: items } }] }), valid)
+  }
+  for (const changes of [
+    { score: 0.75 }, { score: true }, { id: 'q2', evidence: '答案二' },
+    { evidence: '伪造' }, { evidence: ' ' }, { reason: 'ok' }, { reason: '中'.repeat(401) },
+  ]) {
+    const invalid = { ...judge, results: [{ ...grade, ...changes }] }
+    assert.ok(!isQuizRuns({ ...state, runs: [{ ...earlier, judge: invalid }] }))
+  }
+  for (const fields of [{ started: '2026-01-12' }, { started: '2026-02-30T00:00:00Z' },
+    { elapsed_ms: -1 }, { model: '' }, { version: 0 }]) {
+    assert.ok(!isQuizRuns({ ...state, runs: [{ ...earlier, judge: { ...judge, ...fields } }] }))
+  }
+  assert.ok(!isQuizRuns({ ...state, active: progress }))
+  for (const fields of [{ judge_run_id: 'unknown' }, { bank_id: 'other' }, { total: 2 }]) {
+    assert.ok(!isQuizRuns({ ...state, runs: [earlier], active: { ...progress, ...fields } }))
+  }
+})
+
+test('评审回执必须为对应记录的 202，丢失、错发或未受理均不重发', async t => {
+  let status = 200
+  let id = earlier.id
+  const mock = t.mock.method(globalThis, 'fetch', async () => Response.json({
+    runs: [latest, earlier], active: { ...progress, judge_run_id: id }, error: null,
+  }, { status }))
+  await assert.rejects(startJudge(earlier.id), /评审提交结果未知/)
+  status = 202
+  id = latest.id
+  await assert.rejects(startJudge(earlier.id), /评审提交结果未知/)
+  mock.mock.mockImplementationOnce(async () => { throw new Error('模拟中断') })
+  await assert.rejects(startJudge(earlier.id), /不会自动重发/)
+  mock.mock.mockImplementationOnce(async () => Response.json({ detail: '本条记录已评审' }, { status: 409 }))
+  await assert.rejects(startJudge(earlier.id), /本条记录已评审/)
+  assert.equal(mock.mock.callCount(), 4)
+})
+
+test('综合分按题等权，语义半分不通过，仅统计是否通过的分歧', () => {
+  const graded = { ...earlier, judge }
+  assert.deepEqual(judgeStats([graded]), {
+    open: 1, reviewed: 1, mismatch: false,
+    semantic: { average: 100, passed: 1, differences: 1 },
+    combined: { average: 200 / 3, passed: 2, total: 3 },
+  })
+  const half = { ...judge, results: [{ ...grade, score: 0.5 as const }] }
+  const exact = { ...latest, results: results.slice(1) }
+  assert.deepEqual(judgeStats([exact]).combined, { average: 50, passed: 1, total: 2 })
+  assert.deepEqual(judgeStats([exact, { ...earlier, judge: half }]), {
+    open: 1, reviewed: 1, mismatch: false,
+    semantic: { average: 50, passed: 0, differences: 0 },
+    combined: { average: 50, passed: 2, total: 5 },
+  })
+  assert.equal(judgeStats([graded, latest]).combined, null)
+  assert.equal(judgeStats([graded, latest]).semantic, null)
+  assert.equal(judgeStats([exact]).semantic, null)
+})
 
 test('题库和答题记录拒绝重复编号、异常进度、矛盾分数和缺少回答', () => {
   const report = { active: null, error: null, runs: [latest] }
@@ -93,6 +164,25 @@ const comparisonRuns = ['甲', '乙', '丙'].flatMap(model => tasks.map(task => 
   results: results.map(row => ({ ...row, actual: model + task.name + row.id })),
 })))
 
+test('同轮每模型独立统计评审覆盖，缺失、评审模型或版本不一致均不报综合分', () => {
+  const report = { ...judge, results: [{ ...grade, evidence: 'q1' }] }
+  const mixed = comparisonRuns.map((run, i) => ({ ...run, judge: i < 10 ? report : null }))
+  const summary = latestComparison(tasks, mixed)!
+  const byModel = (name: string) => summary.rows.find(item => item.model === name)!
+  assert.equal(byModel('甲').all.average, 50)
+  assert.deepEqual(byModel('甲').judging.combined, { average: 1600 / 24, passed: 16, total: 24 })
+  assert.equal(byModel('乙').judging.reviewed, 2)
+  assert.equal(byModel('乙').judging.combined, null)
+  assert.equal(byModel('丙').judging.reviewed, 0)
+  for (const fields of [{ model: '另一位评审员' }, { version: 2 }]) {
+    const edited = [{ ...mixed[0], judge: { ...report, ...fields } }, ...mixed.slice(1)]
+    const row = latestComparison(tasks, edited)!.rows.find(item => item.model === '甲')!
+    assert.ok(row.judging.mismatch)
+    assert.equal(row.judging.combined, null)
+    assert.equal(row.all.average, 50)
+  }
+})
+
 test('组间空闲仅短时轮询未完成的同轮对比，完整、错误或超时后停止', () => {
   const now = Date.parse(latest.started) + latest.elapsed_ms + 1000
   const idle = { active: null, error: null, runs: [latest] }
@@ -132,7 +222,7 @@ test('多模型只聚合同轮同标准记录，重复记录不双计，残缺�
 })
 
 test('对比未齐只显示进度，选择模型后切换任务集仍显示同轮该模型的明细', async t => {
-  let runs = [comparisonRuns[0]]
+  let runs: Run[] = [comparisonRuns[0]]
   const posts: string[] = []
   t.mock.method(globalThis, 'fetch', async (path: string, opts: RequestInit = {}) => {
     if (opts.method === 'POST') posts.push(path)
@@ -148,15 +238,28 @@ test('对比未齐只显示进度，选择模型后切换任务集仍显示同�
   const comparison = () => page.all('section').find(n => n.attributes.get('aria-label') === '本轮模型对比')!
   assert.match(comparison().textContent, /1 \/ 24 组/)
   assert.doesNotMatch(comparison().textContent, /%/)
-  runs = comparisonRuns
+  const report = { ...judge, results: [{ ...grade, evidence: 'q1' }] }
+  runs = comparisonRuns.map((run, i) => ({ ...run, judge: i < 10 ? report : null }))
   await fire(page.one('button', '刷新结果'))
   assert.match(comparison().textContent, /8 题 · 33.3%/)
   assert.match(comparison().textContent, /8\/16 · 50.0%/)
   assert.match(comparison().textContent, /50.0% · 8 题/)
+  assert.match(comparison().textContent, /已评 2 \/ 8 道开放题/)
+  assert.match(comparison().textContent, /100.0 · 8 题66.7 · 16 \/ 24/)
+  await fire(comparison().one('button', '甲'))
+  assert.ok(page.one('button', '查看分歧'))
+  assert.ok(page.one('button', '任务集42 / 3'))
+  assert.match(page.textContent, /综合得分分布.*通过 2 题部分正确 0 题零分 1 题/)
   await fire(comparison().one('button', '乙'))
   await fire(page.one('button', '任务集41 / 3'))
   assert.equal(comparison().one('button', '乙').attributes.get('aria-pressed'), 'true')
   assert.ok(page.one('p', '乙任务集4q1'))
+  assert.ok(page.one('button', 'Codex 评审'))
+  runs = runs.map(run => run.model === '乙' ? { ...run, judge: { ...report, version: 2 } } : run)
+  await fire(page.one('button', '刷新结果'))
+  assert.match(comparison().textContent, /评审标准版本不一致/)
+  assert.doesNotMatch(comparison().textContent, /66.7 · 16 \/ 24/)
+  assert.match(comparison().textContent, /8 题 · 33.3%/)
   assert.deepEqual(posts, [])
 })
 
@@ -249,5 +352,72 @@ test('答题页仅主动启动一次，进度、结果、筛选、历史、异�
   assert.match(panel().textContent, /仅历史/)
   assert.doesNotMatch(panel().textContent, /到题库查看当前题目/)
   assert.ok(panel().one('button', '开始评测').attributes.has('disabled'))
+  assert.equal(posts.length, 1)
+})
+
+test('只在明确确认后评审所选旧记录，刷新显示进度，按记录切换和筛选分歧', async t => {
+  let data: QuizRuns = { active: null, error: null, runs: [latest, earlier] }
+  const posts: unknown[] = []
+  t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit = {}) => {
+    if (path === '/api/tasks') return Response.json([])
+    if (path === '/api/datasets') return Response.json({ revision: 12, banks: [bank] })
+    if (options.method === 'POST') {
+      posts.push([path, options.mode, JSON.parse(String(options.body))])
+      data = { ...data, active: progress }
+      return Response.json(data, { status: 202 })
+    }
+    return Response.json(data)
+  })
+  const { page, browser, fire, refresh } = await mountMonitor(t, 'fixture')
+  let confirmed = false
+  const prompts: string[] = []
+  t.mock.method(browser, 'confirm', (prompt = '') => {
+    prompts.push(prompt)
+    return confirmed
+  })
+  await act(async () => {
+    browser.location.hash = '#quiz'
+    browser.dispatchEvent(new Event('hashchange'))
+  })
+  const panel = () => page.all('main').find(node => node.attributes.get('class') === 'quiz-results')!
+  async function choose(id: string) {
+    const record = panel().all('select')[1]
+    record.value = id
+    await fire(record, 'change')
+  }
+  await choose(earlier.id)
+  await fire(panel().one('button', 'Codex 评审'))
+  assert.equal(posts.length, 0)
+  for (const keyword of ['1 道开放题', '外部 Codex', '模拟题库', '模拟模型', 'v11', earlier.id,
+    '题面', '标准答案', '评分要点', '实际回答', '额度', '敏感资料']) assert.ok(prompts[0].includes(keyword))
+  confirmed = true
+  await fire(panel().one('button', 'Codex 评审'), 'click', 2)
+  assert.deepEqual(posts, [['/api/quiz-judge', 'same-origin', { run_id: earlier.id, confirm_external: true }]])
+  await refresh()
+  assert.match(panel().textContent, /Codex 评审中.*0 \/ 1 题/)
+  assert.ok(panel().one('button', '开始评测').attributes.has('disabled'))
+  assert.ok(panel().one('button', 'Codex 评审').attributes.has('disabled'))
+  await fire(panel().one('button', '查看评审中记录'))
+  data = { active: null, error: null, runs: [latest, { ...earlier, judge }] }
+  await fire(panel().one('button', '刷新结果'))
+  assert.match(panel().textContent, /本套综合分66.7.*开放题语义均分100.0.*通过判定分歧1 题/)
+  assert.match(panel().textContent, /规则均分50.0/)
+  assert.match(panel().textContent, /综合评分.*分类甲2 \/ 2100.*规则通过率趋势/)
+  await fire(panel().one('button', '只看综合未通过'))
+  assert.match(panel().one('details').textContent, /第三问/)
+  assert.ok(!panel().all('button').some(button => button.textContent === 'Codex 评审'))
+  await fire(panel().one('button', '查看分歧'))
+  const detail = panel().one('details')
+  assert.ok(detail.one('p', grade.reason))
+  assert.ok(detail.one('p', grade.evidence))
+  await fire(panel().one('button', '只看分歧'))
+  assert.equal(panel().all('details').length, 3)
+  await choose(latest.id)
+  assert.doesNotMatch(panel().textContent, /回答原文摘录|查看分歧|综合分66.7/)
+  assert.ok(panel().one('button', 'Codex 评审'))
+  data = { ...data, runs: [{ ...latest, results: results.slice(1) }] }
+  await fire(panel().one('button', '刷新结果'))
+  assert.match(panel().textContent, /本套均为定式题/)
+  assert.ok(!panel().all('button').some(button => button.textContent === 'Codex 评审'))
   assert.equal(posts.length, 1)
 })

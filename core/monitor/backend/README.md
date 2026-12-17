@@ -21,7 +21,7 @@
 
 ## 中文开发评测
 
-[题库接口](quiz_api.py)和[评测记录](quiz_store.py)仅供本机同源页面使用。浏览和导入不会调用模型。三个路径均要求唯一的 `Sec-Fetch-Site: same-origin`，POST 还要求同源 `Origin` 和 `application/json`，流式限制请求体不超过 8 MiB。不接受外部地址、文件路径、模型参数或工具命令。错误响应只返回固定的中文 `detail` 和必要的位置提示，不回显题目、答案或异常原文。
+[题库接口](quiz_api.py)和[评测记录](quiz_store.py)仅供本机同源页面使用。浏览和导入不会调用模型。所有路径均要求唯一的 `Sec-Fetch-Site: same-origin`，POST 还要求同源 `Origin` 和 `application/json`。流式读取时限制裁判请求体不超过 1 KiB，其他请求体不超过 8 MiB。不接受外部地址、文件路径、模型参数或工具命令。错误响应只返回固定的中文 `detail` 和必要的位置提示，不回显题目、答案或异常原文。
 
 | 方法和路径 | 内容 |
 | --- | --- |
@@ -29,7 +29,12 @@
 | POST `/api/datasets/preview` | 传入 `{format, text}`，返回 `{questions}`。只解析本次上传文本，逐题生成新编号，不写入题库。 |
 | POST `/api/datasets` | 提交读取时的版本和修改后的全部题库。后端校验通过后原子保存并返回新版本。版本冲突或已有运行返回 409，需刷新核对。 |
 | POST `/api/quiz-runs` | 传入 `{bank_id, revision}`，选择当前版本中的非空题库。202 返回启动状态，后台独立答题。 |
-| GET `/api/quiz-runs` | 返回 `{active, error, runs}`。`active` 为 `{bank_id, done, total}` 或 `null`，`error` 为最近一次故障说明或 `null`。普通评测保留最近 10 次及每个在用题库的最新一次，去重后最多 30 条。三模型对比独立保留最近 24 条。合计最多 54 条，按完成时间倒序。`prompt_version` 标识提示词版本，旧记录按 1 读取，任务格式指令使用版本 2。 |
+| POST `/api/quiz-judge` | 仅接受 `{run_id, confirm_external: true}`，用户逐次确认将所选记录的开放题材料发给 Codex。202 返回启动状态。记录不存在、无法唯一定位、已评分、没有开放题或评测忙时返回 409。 |
+| GET `/api/quiz-runs` | 返回 `{active, error, runs}`。`active` 为 `{bank_id, done, total}` 或 `null`，裁判运行时另含 `judge_run_id`，进度按开放题计数。`error` 为最近一次故障说明或 `null`。普通评测保留最近 10 次及每个在用题库的最新一次，去重后最多 30 条。三模型对比独立保留最近 24 条。合计最多 54 条，按完成时间倒序。`prompt_version` 标识提示词版本，旧记录按 1 读取，任务格式指令使用版本 2。 |
+
+[Codex 裁判](../judge_eval.py)从已完成的普通或三模型评测快照读取有评分要点的题目，分批向外部模型发送题面、标准答案、评分要点和实际回答。没有要点的题目只保留原规则分。确认前请核对材料，避免发送敏感信息。裁判复用 LangChain 调用和本地 LangSmith 实验核对，不上传到 LangSmith。模型调用期间，答题、裁判和题库修改互斥。
+
+历史记录的 `judge` 为空表示尚无裁判报告。报告包含 `model`、`version`、UTC 开始时间 `started`、耗时 `elapsed_ms` 和逐题 `results`。每题保存原题号 `id`、分数 `score`（0、0.5 或 1）、中文理由 `reason` 和原文摘录 `evidence`。Pydantic 核验每道开放题恰有一条结果，且摘录逐字来自该题回答。模型接口不管理本机快照事务，后端复用评测的跨进程锁和 SQLite 事务，复核原记录未变后一次性附加报告，保留原有作答、规则分、顺序和留存期限。失败或中断不保存部分报告，不自动重发，须核实后再手动确认。见[裁判接口测试](../../../tests/test_judge_store.py)。
 
 [三模型对比](../README.md#本机三模型对比)仅由本机程序通过 `start_run(directory, bank_id, revision, comparison=Comparison(id=group_id, model=tag))` 依次启动。每轮使用独立编号，预热后复用同一题库版本，逐组核对完成结果。网页请求不能指定模型或对比编号。`comparison_id` 为空表示普通记录，已有记录无需迁移。复用 Pydantic 配置副本、`open_llm` 和 LangSmith 离线实验，仅替换本轮模型标识，不改全局模型、连接和推理设置。SQLite 版本校验、运行互斥和历史留存沿用本机题库逻辑。
 
