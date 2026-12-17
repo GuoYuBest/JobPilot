@@ -19,21 +19,13 @@ from core.logger.codex_events import CodexEvents
 from core.roles import Role
 
 from .event_stream import READ_SIZE, EventLines
-from .swe_usage import TurnMeter
+from .swe_usage import TOOL_TYPES, TurnMeter
 
 type _Object = dict[str, Any]
 
 _PROFILES = {
     "read-only": (":read-only", "readOnly"),
     "workspace-write": (":workspace", "workspaceWrite"),
-}
-_TOOLS = {
-    "commandExecution": "command_execution",
-    "fileChange": "file_change",
-    "mcpToolCall": "mcp_tool_call",
-    "dynamicToolCall": "dynamic_tool_call",
-    "webSearch": "web_search",
-    "collabAgentToolCall": "collab_tool_call",
 }
 _FIELDS = {
     "inputTokens": "input_tokens",
@@ -210,14 +202,19 @@ class _Session:
             and item.get("phase") in ("final_answer", None)
         ):
             self.reply = item["text"]
-        if kind not in _TOOLS:
+        if kind not in TOOL_TYPES:
             return
         # 沿用现有 CLI 的事件字段及脱敏工具分类，不持久化原始工具调用。
-        index = self.items.setdefault(item["id"], len(self.items))
+        key = item.get("id")
+        index = (
+            self.items.setdefault(key, len(self.items))
+            if isinstance(key, str) and key.strip()
+            else None
+        )
         translated = dict(
             item,
-            type=_TOOLS[kind],
-            id=f"item_{index}",
+            type=TOOL_TYPES[kind],
+            id=f"item_{index}" if index is not None else None,
             exit_code=item.get("exitCode"),
             aggregated_output=item.get("aggregatedOutput"),
         )
@@ -344,7 +341,14 @@ def _exchange(
 def _finish(child: subprocess.Popen[bytes]) -> None:
     if child.stdin is not None:
         child.stdin.close()
-    if child.wait(timeout=10) != 0:
+    # 已收到 turn/completed。继续排空非阻塞管道，防止退出通知占满管道卡住子进程。
+    deadline = monotonic() + 60
+    while child.poll() is None:
+        if monotonic() >= deadline:
+            raise subprocess.TimeoutExpired("codex", 60)
+        if child.stdout is None or not child.stdout.read(READ_SIZE):
+            sleep(0.02)
+    if child.returncode != 0:
         raise subprocess.CalledProcessError(child.returncode, "codex")
 
 

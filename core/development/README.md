@@ -20,6 +20,8 @@
 
 ## SWE 响应计量
 
+两侧临时会话均在收到结束事件后关闭输入并分块排空剩余通知，最多等待 60 秒退出。复用原非阻塞管道和 `READ_SIZE`，不记录尾部内容。进程异常或退出超时仍报错，不重发题目。
+
 仅在 SWE 工作台侧，依据 [LangChain 动态系统消息](../roles/README.md) 的文件边界，把宿主固定约束和根规则组装为独立消息。其余资料、角色与阶段指令仍置于历史之前。复用 `SystemMessage` 和 `get_buffer_string(format="xml")` 分段转义，完整文本及输出契约仍计入预算。核验临时线程的工作区与权限后，使用 [thread/inject_items](https://learn.chatgpt.com/docs/app-server#inject-items-into-a-thread) 添加一条用户级消息，收到确认后才将本轮剩余内容交给 `turn/start`，不提升项目资料权限。缺少可信边界、注入回执异常时停止。直连、分类、摘要及日常 CLI 保持原路径。LangChain 结果缓存保持关闭。
 
 同一评测副本内，仅允许同一请求中相邻的项目经理需求分析和任务拆分共享只读临时线程。拆分前重新检查宿主授权、模型、进程参数、目录和公共段。首次必须已正常完成且最后一次响应的上下文用量可信，上一轮末尾的输入加输出与本次完整估算之和不超过预算。发生摘要、条件不符或用量缺测时不继承会话，按原路径独立启动下一阶段。已开始的步骤不重试。拆分沿用已注入的公共段，仍发送最新角色资料、阶段约束和经校验的需求文档，使用新的输出契约。后续开发、独立测试、审查及返修始终另开隔离会话。暂停或异常离开副本时释放保留的进程，禁止跨任务续接。
@@ -30,7 +32,7 @@ LangChain 的消息历史与模型缓存不能保留 App Server 的临时进程�
 
 仅在独立评测副本内使用 [swe_driver.py](swe_driver.py)。本机 CLI 通过标准输入输出启动临时 [App Server](https://developers.openai.com/codex/app-server/)，沿用 `codex_command` 的配置覆盖、禁用项、子进程环境和结构化输出契约。核实权限、工作目录、模型和推理强度后才提交一次。读调用沿用超时，写调用保留静默告警。异常不自动重发。复用 EventLines、CodexEvents 和开发日志白名单，原始通知仅在内存中处理。常规开发继续使用原入口。
 
-[swe_usage.py](swe_usage.py) 复用命令标签和官方工具分类，在每次 `thread/tokenUsage/updated` 通知中按累计计数差分。重复通知不重算，同一工具的开始和结束只处理一次。页面按[同题口径](../monitor/README.md#自建-swe-代码评测)显示。LangChain 的 UsageMetadataCallbackHandler、BaseChatModel 和链回调只知道整个模型调用，无法取得该调用内部多次推理的工具边界。文档加载、转换、切分和检索接口不参与进程协议和计量。
+[swe_usage.py](swe_usage.py) 复用命令标签和官方工具分类，在每次 `thread/tokenUsage/updated` 通知中按累计计数差分。重复通知不重算，同一工具的开始和结束只处理一次。直连和工作台共用同一计量器，按每次调用内部的工具事件编号去重，跨调用重新计数。复用命令解析器的完整固定词表和 CLI 的检索、读文件标记。工具分类计数独立于响应阶段，缺少工具编号时整题该侧不提供工具次数。页面按[同题口径](../monitor/README.md#自建-swe-代码评测)显示。LangChain 的 UsageMetadataCallbackHandler、BaseChatModel 和链回调只知道整个模型调用，无法取得该调用内部多次推理的工具边界。文档加载、转换、切分和检索接口不参与进程协议和计量。
 
 ## 在 Codex 中使用
 

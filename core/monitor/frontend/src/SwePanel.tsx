@@ -1,10 +1,12 @@
 import { ArrowDown, ArrowUp, ChevronDown, CodeXml, ExternalLink, History, RefreshCw } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { Fragment, useEffect, useState } from 'react'
 import { ratio } from './evaluation'
 import { duration } from './labels'
 import { type Arm, compareCases, hasResults, type Picks, readPicks, resolvePicks, savePicks } from './swe-comparison'
-import { SweCache } from './SweCache'
-import { isJudged, type Outcome, pairedCases, readSwe, stageMeans, summarize, type SweCase, type SweReport } from './swe-report'
+import { cacheStats } from './swe-cache'
+import {
+  isJudged, type Outcome, pairedCases, readSwe, stageMeans, summarize, type SweCase, type SweReport,
+} from './swe-report'
 import { useTaskRead } from './use-task-read'
 import './swe-panel.css'
 
@@ -59,8 +61,8 @@ function Results({ item, outcome, reference }: {
   </div>
 }
 
-const metrics = ['响应次数', '耗时', '输入', '其中缓存', '输出', '总 Token']
-const fields = ['responses', 'elapsed', 'input', 'cached', 'output', 'total'] as const
+const metrics = ['工具次数', '响应次数', '耗时', '输入', '其中缓存', '命中率', '未缓存输入', '输出', '总 Token']
+const fields = ['responses', 'elapsed', 'input', 'cached', 'hitRate', 'uncached', 'output', 'total'] as const
 type MeanRow = ReturnType<typeof stageMeans>['overall']
 
 function StageRow({ row }: { row: MeanRow }) {
@@ -68,32 +70,48 @@ function StageRow({ row }: { row: MeanRow }) {
     <th scope="row">{row.label}</th>
     {sides.map(side => {
       const average = row[side]
-      if (!average) return <td className="swe-empty" key={side} colSpan={metrics.length}>无此类响应</td>
-      const base = side === 'platform' ? row.direct : undefined
-      return fields.map(field => <td key={side + field}>
-        <Metric value={average[field]} base={base?.[field]} time={field === 'elapsed'} />
-      </td>)
+      const base = side === 'platform' ? row.direct : null
+      return <Fragment key={side}>
+        <td><Metric value={row.tools?.[side]} base={side === 'platform' ? row.tools?.direct : null} /></td>
+        {average ? fields.map(field => <td key={field}>
+          <Metric value={average[field]} base={base?.[field]} time={field === 'elapsed'} percent={field === 'hitRate'} />
+        </td>) : <td className="swe-empty" colSpan={fields.length}>未单列模型响应</td>}
+      </Fragment>
     })}
   </tr>
 }
 
-type Pairs = ReturnType<typeof pairedCases>
-function Stages({ paired }: { paired: Pairs }) {
-  const { count, rows, overall } = stageMeans(paired)
+function Stages({ paired }: { paired: ReturnType<typeof pairedCases> }) {
+  const { count, rows, overall, toolCount } = stageMeans(paired)
   if (!count) return <div className="swe-notes">暂无双方均已判分且阶段用量完整的同题记录。</div>
+  const measured = paired.filter(item => item.direct.cache_calls?.length && item.platform.cache_calls?.length)
   return <section className="swe-stages" aria-label="阶段对比">
     <div className="row">
       <h2>阶段对比 · 每题平均</h2>
-      <span className="counter">双方记录完整 {count} / {paired.length} 道已判题</span>
+      <span className="counter">阶段记录 {count} / {paired.length} 题</span>
+      <span className="counter">工具计数 {toolCount} / {paired.length} 题</span>
+      <span className="counter">调用明细 {measured.length} / {paired.length} 题</span>
     </div>
     <div className="swe-scroll">
-      <table aria-label="按响应发起的工具类型比较每题平均耗时与用量">
+      <table aria-label="按阶段比较每题平均工具调用、响应、耗时和 Token 用量">
         <colgroup span={1} />
         {sides.map(side => <colgroup key={side} span={metrics.length} />)}
         <thead>
           <tr>
             <th rowSpan={2} scope="col">阶段</th>
-            {sides.map(side => <th key={side} colSpan={metrics.length} scope="colgroup" className={side}>{names[side]}</th>)}
+            {sides.map(side => {
+              const calls = measured.flatMap(item => item[side].cache_calls ?? [])
+              const stats = calls.length ? cacheStats(calls) : null
+              return <th key={side} colSpan={metrics.length} scope="colgroup" className={side}>
+                {names[side]}
+                {stats && <div className="swe-call-summary">
+                  <span>累计调用 <b>{number(calls.length)} 次</b></span>
+                  <span>平均首响 <b>{duration(stats.firstMs)}</b></span>
+                  <span>首次命中率 <b>{ratio(stats.hit, stats.first)}</b></span>
+                  <span>后续命中率 <b>{ratio(stats.laterHit, stats.later)}</b></span>
+                </div>}
+              </th>
+            })}
           </tr>
           <tr>{sides.map(side => metrics.map(title => <th key={side + title} scope="col">{title}</th>))}</tr>
         </thead>
@@ -102,8 +120,10 @@ function Stages({ paired }: { paired: Pairs }) {
       </table>
     </div>
     <div className="swe-notes">
-      按每次模型响应发起的工具类型归类，多类工具计入「混合」。耗时按用量更新间隔统计，可能包含上次工具的执行时间。全程含未分配耗时。
-      「其中缓存」是输入中命中缓存的 Token 数。总 Token 为输入与输出之和。
+      仅统计同版本、双方已判且对应记录齐全的题。旧报告缺测不补零。命中率按输入 Token 加权，未缓存输入为输入减去缓存，总 Token 为输入加输出。
+      <br />一次响应可调用多个工具，涉及多类时整次响应及用量归入「混合」。工具按实际调用分项计数，每次每类最多计一次，全程去重。「混合」和「无工具」不单列工具次数。
+      <br />耗时按用量更新间隔统计，可能包含上次工具的执行时间。全程含未分配耗时。
+      {!!measured.length && <>首响计至每次调用的首次用量更新。Codex 直连在同一会话内完成任务，不经过工作台角色分派。</>}
     </div>
   </section>
 }
@@ -239,7 +259,6 @@ function Comparison({ reports, picks, setPicks }: ComparisonProps) {
       {!sameSet && <span>仅对比同题同版本记录，其他题目分列显示。</span>}
     </div>
     <Stages paired={paired} />
-    <SweCache paired={paired} />
     <section className="swe-grid" aria-label="逐题验收">
       <div className="swe-columns swe-heading">
         <h2><CodeXml size={16} />开发任务 · {cases.length} 题</h2>

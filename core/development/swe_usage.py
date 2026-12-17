@@ -1,5 +1,6 @@
 """SWE 临时会话中按响应计量，只保留数字和固定分类。"""
 
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -7,7 +8,16 @@ from os.path import commonprefix
 from time import perf_counter_ns
 from typing import Any, Literal, NamedTuple
 
-from core.logger.command_labels import parse_command
+from core.logger.command_labels import command_actions
+
+TOOL_TYPES = {
+    "commandExecution": "command_execution",
+    "fileChange": "file_change",
+    "mcpToolCall": "mcp_tool_call",
+    "dynamicToolCall": "dynamic_tool_call",
+    "webSearch": "web_search",
+    "collabAgentToolCall": "collab_tool_call",
+}
 
 type StageName = Literal["search", "read", "edit", "verify", "mixed", "other", "final"]
 
@@ -74,25 +84,21 @@ def _stages(item: dict[str, Any]) -> set[StageName]:
     kind = item.get("type")
     if kind == "fileChange":
         return {"edit"}
+    if kind == "webSearch":
+        return {"search"}
     if kind == "commandExecution":
-        _, labels = parse_command(item.get("command"))
-        if labels:
-            return {_action_stage(a) for a in labels.split("、")}
+        stages = {_action_stage(a) for a in command_actions(item.get("command"))}
         actions = item.get("commandActions")
-        if isinstance(actions, list) and actions:
-            official: dict[str, StageName] = {
-                "read": "read",
-                "listFiles": "search",
-                "search": "search",
-            }
-            return {
-                official.get(str(a.get("type")), "other") if isinstance(a, dict) else "other"
-                for a in actions
-            }
-        return {"other"}
-    if kind in ("userMessage", "agentMessage", "reasoning", "plan"):
-        return set()
-    return {"other"}
+        if isinstance(actions, list):
+            for action in actions:
+                if not isinstance(action, dict):
+                    continue
+                if action.get("type") == "read":
+                    stages.add("read")
+                elif action.get("type") in ("listFiles", "search"):
+                    stages.add("search")
+        return stages or {"other"}
+    return {"other"} if kind in TOOL_TYPES else set()
 
 
 class TurnMeter:
@@ -114,6 +120,7 @@ class TurnMeter:
         self._last_ns = perf_counter_ns()
         self._seen: set[str] = set()
         self._pending: set[StageName] = set()
+        self.tool_counts: Counter[str] | None = Counter()
         self._total = (0, 0, 0)
         self.is_valid = True
 
@@ -155,7 +162,15 @@ class TurnMeter:
                 if key in self._seen:
                     return
                 self._seen.add(key)
-            self._pending.update(_stages(item))
+            stages = _stages(item)
+            self._pending.update(stages)
+            if stages and self.tool_counts is not None:
+                if not isinstance(key, str) or not key.strip():
+                    # 缺少编号时无法在开始和结束之间去重，不发布本题工具次数。
+                    self.tool_counts = None
+                else:
+                    self.tool_counts["total"] += 1
+                    self.tool_counts.update(stages)
         if method != "thread/tokenUsage/updated":
             return
         usage = params.get("tokenUsage")

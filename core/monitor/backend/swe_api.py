@@ -43,6 +43,24 @@ class Stage(_Record):
     responses: int = Field(ge=1, le=2**53 - 1)
 
 
+class ToolCounts(_Record):
+    """按调用去重。同一次调用可以覆盖多个类别。"""
+
+    total: _Count
+    search: _Count
+    read: _Count
+    edit: _Count
+    verify: _Count
+    other: _Count
+
+    @model_validator(mode="after")
+    def _validate_counts(self) -> Self:
+        counts = (self.search, self.read, self.edit, self.verify, self.other)
+        if not max(counts) <= self.total <= sum(counts):
+            raise ValueError("工具分类计数与调用总数不符")
+        return self
+
+
 class CacheCall(_Record):
     role: str
     responses: int = Field(ge=1, le=2**53 - 1)
@@ -95,10 +113,13 @@ class Outcome(_Record):
     cache_calls: list[CacheCall] | None = Field(
         default=None, min_length=1, max_length=64, exclude_if=lambda v: v is None
     )
+    tool_counts: ToolCounts | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def _validate_stages(self) -> Self:
         rows = self.stages
+        if self.tool_counts is not None and rows is None:
+            raise ValueError("工具调用计数缺少阶段用量")
         if rows is not None and (
             len({r.stage for r in rows}) != len(rows)
             or any(r.cached_input_tokens > r.input_tokens for r in rows)

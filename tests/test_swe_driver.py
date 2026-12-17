@@ -280,7 +280,7 @@ assert not sys.stdin.read()
 """
 
 
-@pytest.mark.parametrize("mode", ["success", "broken", "timeout", "oversized"])
+@pytest.mark.parametrize("mode", ["success", "no_id", "drain", "broken", "timeout", "oversized"])
 def test_protocol_process(tmp_path: Path, mode: str) -> None:
     schema = tmp_path / "schema.json"
     schema.write_text('{"type":"object"}', encoding="utf8")
@@ -295,7 +295,13 @@ def test_protocol_process(tmp_path: Path, mode: str) -> None:
     ):
         command = codex_command("codex", True)[1]
         command.extend(["--output-last-message", str(path), "--output-schema", str(schema), "-"])
-        program = _FAKE_SERVER if mode == "success" else 'print("secret",flush=True)'
+        program = _FAKE_SERVER
+        if mode == "broken":
+            program = 'print("secret",flush=True)'
+        if mode == "drain":
+            program += 'sys.stdout.write("secret"*100000)'
+        if mode == "no_id":
+            program = program.replace('id="private",', "")
         if mode == "oversized":
             program = 'import sys;print("x"*1048577,flush=True);sys.stdin.read()'
         popen.side_effect = lambda args, **kwargs: spawn(
@@ -314,8 +320,13 @@ def test_protocol_process(tmp_path: Path, mode: str) -> None:
                 meter=meter,
             )
 
-        if mode == "success":
+        if mode in ("success", "no_id", "drain"):
             run()
+            if mode == "no_id":
+                assert meter.tool_counts is None
+                assert "item_id" not in str(log.call_args_list)
+            else:
+                assert meter.tool_counts == {"total": 1, "search": 1}
             assert events.has_completed and path.read_text(encoding="utf8") == "answer"
             assert [(s.stage, s.input_tokens) for s in meter.samples] == [
                 ("search", 30),

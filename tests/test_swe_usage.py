@@ -9,6 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from core.development.swe_usage import TurnMeter, measure_trial, start_meter
+from core.logger.command_labels import parse_command
 from core.monitor.backend.swe_api import REPORT_NAME, Outcome, SweReport, read_swe
 from core.monitor.swe_trial import TrialReceipt, _record_stages
 
@@ -372,6 +373,74 @@ def test_actions(cmd: str, stage: str) -> None:
     meter.observe("item/completed", {"item": {"type": "commandExecution", "command": cmd}})
     _report(meter, 12, 2, 5)
     assert meter.samples[0].stage == stage
+
+
+@pytest.mark.parametrize("role", ["direct", "backend_developer"])
+def test_tool_counts_include_mixed_calls_once_per_category(tmp_path: Path, role: str) -> None:
+    meter = TurnMeter(role)
+    command = "git status; git diff; Get-Content private-a; rg private-b; python -m pytest"
+    # 日志保持三项上限；同一调用内还应识别后面的检索和验证。
+    assert parse_command(command) == ("git", "git status、git diff、Get-Content")
+    items = [
+        {"type": "userMessage", "id": "u"},
+        {"type": "commandExecution", "id": "1", "command": command},
+        {"type": "commandExecution", "id": "2", "command": "Get-Content private-a"},
+        {"type": "reasoning", "id": "r"},
+    ]
+    for item in items:
+        meter.observe("item/started", {"item": item})
+    _report(meter, 10, 2, 1)
+    for item in items:
+        meter.observe("item/completed", {"item": item})
+    meter.observe("item/completed", {"item": {"type": "fileChange", "id": "3"}})
+    _report(meter, 20, 6, 3)
+    for kind in ("mcpToolCall", "webSearch", "agentMessage", "plan", "contextCompaction"):
+        meter.observe("item/completed", {"item": {"type": kind, "id": kind}})
+    _report(meter, 30, 8, 4)
+    receipt = _receipt()
+    _record_stages(receipt, [meter], tmp_path)
+    assert receipt.tool_counts and receipt.tool_counts.model_dump() == dict(
+        total=5, search=2, read=2, edit=1, verify=1, other=1
+    )
+    assert receipt.stages
+    assert [(s.stage, s.responses, s.input_tokens) for s in receipt.stages] == [
+        ("mixed", 2, 20),
+        ("edit", 1, 10),
+    ]
+    assert TrialReceipt.model_validate_json(receipt.model_dump_json()) == receipt
+    assert "private-" not in (tmp_path / "usage.json").read_text() + receipt.model_dump_json()
+
+
+def test_tool_ids_scoped_to_call_and_official_actions_counted(tmp_path: Path) -> None:
+    meters = [TurnMeter("project_manager"), TurnMeter("test_engineer")]
+    for meter in meters:
+        item = {
+            "type": "commandExecution",
+            "id": "same",
+            "commandActions": [{"type": "listFiles"}, {"type": "search"}, {"type": "read"}],
+        }
+        meter.observe("item/completed", {"item": item})
+        _report(meter, 15, 4, 2)
+    receipt = _receipt()
+    _record_stages(receipt, meters, tmp_path)
+    assert receipt.tool_counts and receipt.tool_counts.model_dump() == dict(
+        total=2, search=2, read=2, edit=0, verify=0, other=0
+    )
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_unidentified_tool_is_not_zero_and_preserves_stages(tmp_path: Path, missing: bool) -> None:
+    meter = TurnMeter()
+    if missing:
+        meter.observe("item/started", {"item": {"type": "fileChange"}})
+    _report(meter, 30, 8, 4)
+    receipt = _receipt()
+    _record_stages(receipt, [meter], tmp_path)
+    assert receipt.stages and receipt.cache_calls
+    if missing:
+        assert "tool_counts" not in receipt.model_dump()
+    else:
+        assert receipt.tool_counts and not any(receipt.tool_counts.model_dump().values())
 
 
 def test_invalid_and_partial_counts_are_not_estimated(tmp_path: Path) -> None:

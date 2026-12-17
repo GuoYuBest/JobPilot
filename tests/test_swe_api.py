@@ -14,6 +14,7 @@ from core.monitor.backend.swe_api import (
     REPORT_NAME,
     SWE_HISTORY_PATH,
     SWE_PATH,
+    Outcome,
     SweReport,
     read_swe_history,
 )
@@ -44,6 +45,65 @@ _CASE = dict(
 _REPORT = dict(
     id="swe-local-1", model="fixture", created="2026-01-01T00:00:00Z", version=1, cases=[_CASE]
 )
+_STAGE = dict(
+    stage="mixed",
+    responses=1,
+    elapsed_ms=10,
+    input_tokens=30,
+    cached_input_tokens=12,
+    output_tokens=3,
+)
+_MEASURED = dict(_RESULT, output_tokens=3, stages=[_STAGE])
+_TOOLS = dict(total=3, search=2, read=3, edit=0, verify=1, other=2)
+
+
+def test_tool_counts_distinguish_unknown_zero_and_overlapping_calls(tmp_path: Path) -> None:
+    # 旧报告的摘要用于绑定离线缓存附件，缺测不能改变序列化结果。
+    legacy = Outcome.model_validate(_MEASURED)
+    missing = Outcome.model_validate(dict(_MEASURED, tool_counts=None))
+    assert legacy.model_dump_json() == missing.model_dump_json()
+    assert "tool_counts" not in missing.model_dump()
+    assert Outcome.model_validate(dict(_RESULT, tool_counts=None)).model_dump() == _RESULT
+    direct = dict(_MEASURED, request_id=None, tool_counts=dict.fromkeys(_TOOLS, 0))
+    platform = dict(_MEASURED, tool_counts=_TOOLS)
+    report = dict(_REPORT, cases=[dict(_CASE, direct=direct, platform=platform)])
+    (tmp_path / REPORT_NAME).write_text(json.dumps(report), encoding="utf8")
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
+        assert client.get(SWE_PATH, headers=_HEADERS).json() == {"report": report}
+        assert client.get(SWE_HISTORY_PATH, headers=_HEADERS).json() == {
+            "reports": [report],
+            "skipped": 0,
+        }
+
+
+@pytest.mark.parametrize(
+    "counts",
+    [
+        {},
+        {key: value for key, value in _TOOLS.items() if key != "other"},
+        dict(_TOOLS, command="private-tool"),
+        dict(_TOOLS, total=2),
+        dict(_TOOLS, total=9),
+        dict(_TOOLS, total=2**53, read=2**53),
+        dict(_TOOLS, search=-1),
+        dict(_TOOLS, edit=False),
+        dict(_TOOLS, verify=1.0),
+        dict(_TOOLS, other="2"),
+        dict(_TOOLS, other=None),
+    ],
+)
+def test_reject_invalid_tool_counts(counts: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        Outcome.model_validate(dict(_MEASURED, tool_counts=counts))
+
+
+def test_tool_counts_require_stages_even_when_zero() -> None:
+    for result in (_RESULT, dict(_RESULT, stages=None)):
+        with pytest.raises(ValidationError):
+            Outcome.model_validate(dict(result, tool_counts=dict.fromkeys(_TOOLS, 0)))
+    maximum = 2**53 - 1
+    counts = dict(_TOOLS, total=maximum, read=maximum)
+    assert Outcome.model_validate(dict(_MEASURED, tool_counts=counts)).tool_counts is not None
 
 
 def test_same_origin_read_only_snapshot(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

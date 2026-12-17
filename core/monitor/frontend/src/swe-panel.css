@@ -129,7 +129,8 @@
   width: auto;
   text-align: right;
   cursor: auto;
-  padding: 7px 10px;
+  padding: 7px clamp(4px, 0.43vw, 8px);
+  font-size: 12px;
   background: transparent;
 }
 .swe-stages th[scope="row"], .swe-stages th[rowspan] { text-align: left; padding-left: 18px; font-size: 13px; }
@@ -139,6 +140,16 @@
 .swe-stages .direct { color: var(--blue); }
 .swe-stages .platform { color: var(--primary); }
 .swe-stages .swe-empty, .swe-stages thead tr:last-child { color: var(--sub); }
+.swe-call-summary {
+  display: flex;
+  justify-content: center;
+  gap: 16px;
+  padding-top: 6px;
+  color: var(--sub);
+  font-size: 12px;
+  font-weight: 400;
+}
+.swe-call-summary b { color: var(--ink); font-weight: 600; }
 .swe-columns { display: grid; grid-template-columns: 28% 36% 36%; }
 .swe-heading { align-items: center; padding: 14px 0; background: var(--soft); }
 .swe-heading > * { padding: 0 18px; }

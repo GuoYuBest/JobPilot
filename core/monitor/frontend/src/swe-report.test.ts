@@ -22,6 +22,61 @@ const measured = {
   ...example, direct: { ...example.direct, stages: [read] },
   platform: { ...passed, stages: [{ ...read, stage: 'verify' as const, cached_input_tokens: 15 }] },
 }
+const zero = { total: 0, search: 0, read: 0, edit: 0, verify: 0, other: 0 }
+const mixed = {
+  ...example, direct: { ...example.direct, stages: [{ ...read, stage: 'mixed' as const }],
+    tool_counts: { ...zero, total: 2, search: 2, read: 1, other: 1 } },
+  platform: { ...passed, stages: [{ ...read, stage: 'final' as const }], tool_counts: zero },
+}
+
+test('工具计数允许同次多类及零次，拒绝缺阶段、缺字段、额外字段、错误总数和非法数字', () => {
+  const valid = (tool_counts: unknown, stages: unknown = [read]) => validSnapshot({
+    report: { ...report, cases: [{ ...mixed, direct: { ...mixed.direct, stages, tool_counts } }] },
+  })
+  assert.ok(valid(null, null) && valid(undefined, null) && valid(zero) && valid(mixed.direct.tool_counts))
+  assert.ok(!valid(zero, null) && !valid(zero, []))
+  for (const bad of [false, [], {}, { ...zero, extra: 0 }, { ...zero, total: 1 },
+    { ...zero, total: 2, read: 3 }, { ...zero, total: 3, read: 1, other: 1 },
+    { ...zero, total: 2 ** 53, read: 2 ** 53 }]) assert.ok(!valid(bad))
+  for (const field of Object.keys(zero)) {
+    const missing = { ...zero }
+    Reflect.deleteProperty(missing, field)
+    assert.ok(!valid(missing))
+    for (const value of [false, null, '1', -1, 0.1]) assert.ok(!valid({ ...zero, [field]: value }))
+  }
+})
+
+test('阶段按总输入加权命中率，工具仅统计双侧计数齐全的同题，混合和无工具不拆分', async t => {
+  const historical = { ...mixed, id: 'JP-2', direct: {
+    ...mixed.direct, input_tokens: 0, tool_counts: null,
+    stages: [{ ...read, stage: 'mixed' as const, input_tokens: 0, cached_input_tokens: 0 }],
+  }, platform: { ...mixed.platform, tool_counts: mixed.direct.tool_counts } }
+  const cases = [mixed, historical, { ...mixed, id: 'JP-3', direct: { ...mixed.direct, status: 'blocked' as const } }]
+  const { count, toolCount, overall, rows } = stageMeans(pairedCases(cases))
+  assert.equal(count, 2)
+  assert.equal(toolCount, 1)
+  assert.deepEqual(overall.tools, { direct: 2, platform: 0 })
+  assert.equal(overall.direct?.hitRate, 1 / 3)
+  assert.equal(stageMeans(pairedCases([historical])).overall.direct?.hitRate, null)
+  assert.deepEqual(rows.map(row => [row.label, row.tools?.direct]), [
+    ['检索', 2], ['阅读', 1], ['修改', 0], ['验证', 0], ['混合', undefined], ['其他', 1], ['无工具', undefined],
+  ])
+  t.mock.method(globalThis, 'fetch', async (path: string) => path === '/api/tasks'
+    ? Response.json([]) : Response.json({ reports: [{ ...report, cases }], skipped: 0 }))
+  const { page, browser } = await mountMonitor(t, 'fixture')
+  await act(async () => {
+    browser.location.hash = '#swe'
+    browser.dispatchEvent(new Event('hashchange'))
+  })
+  assert.match(page.textContent, /阶段记录 2 \/ 2 题.*工具计数 1 \/ 2 题/)
+  const search = page.one('tbody').all('tr')[0]
+  assert.deepEqual(search.all('td').map(cell => cell.textContent), ['2', '未单列模型响应', '0', '未单列模型响应'])
+  assert.equal(search.one('span').attributes.get('title'), '低于左侧 2')
+  const edit = page.one('tbody').all('tr')[2]
+  assert.deepEqual(edit.all('td').map(cell => cell.textContent), ['0', '未单列模型响应', '0', '未单列模型响应'])
+  assert.equal(edit.all('span').length, 0)
+  assert.equal(page.one('tfoot').all('td')[0].textContent, '2')
+})
 
 test('阶段计数、时间和 Token 需与单题一致，旧报告仍可读取', () => {
   const valid = (stages: unknown) => validSnapshot({
@@ -53,9 +108,13 @@ test('同题均值仅计双方已判且埋点齐全的题，缓存不重复累�
   const { rows, overall, count } = stageMeans(paired)
   assert.equal(count, 2)
   assert.deepEqual(rows.map(row => row.label), ['阅读', '修改', '验证'])
-  assert.deepEqual(rows[0].direct, { responses: 1, elapsed: 40, input: 15, cached: 5, output: 10, total: 25 })
+  assert.deepEqual(rows[0].direct, {
+    responses: 1, elapsed: 40, input: 15, cached: 5, hitRate: 1 / 3, uncached: 10, output: 10, total: 25,
+  })
   assert.equal(rows[0].platform, null)
-  assert.deepEqual(overall.platform, { responses: 2, elapsed: 100, input: 30, cached: 15, output: 20, total: 50 })
+  assert.deepEqual(overall.platform, {
+    responses: 2, elapsed: 100, input: 30, cached: 15, hitRate: 0.5, uncached: 15, output: 20, total: 50,
+  })
   assert.equal(stageMeans(pairedCases([example])).count, 0)
 })
 
@@ -103,11 +162,12 @@ test('代码评测可直达、刷新只发 GET，区分无报告和失败，保�
   assert.equal(page.one('a', '查看请求 ').attributes.get('href'), '#request=' + passed.request_id)
   assert.match(page.textContent, /暂无双方均已判分且阶段用量完整/)
   await fire(page.one('button', '刷新报告'))
-  assert.match(page.textContent, /双方记录完整 1 \/ 1/)
+  assert.match(page.textContent, /阶段记录 1 \/ 1 题.*工具计数 0 \/ 1 题/)
   const table = page.one('table')
   assert.deepEqual(table.one('tbody').all('th').map(node => node.textContent), ['阅读', '验证'])
   assert.deepEqual(table.one('tfoot').all('td').map(node => node.textContent), [
-    '2', '100 ms', '30', '10', '20', '50', '2', '100 ms', '30', '15', '20', '50',
+    '—', '2', '100 ms', '30', '10', '33.3%', '20', '20', '50',
+    '—', '2', '100 ms', '30', '15', '50.0%', '15', '20', '50',
   ])
   await fire(page.one('button', '刷新报告'))
   assert.match(page.textContent, /报告读取失败.*保留上次读取的报告.*修复任务/)
@@ -146,13 +206,17 @@ test('以左侧为基准，仅右侧显示数值大小箭头，相等时隐藏',
   const arrows = () => page.one('tfoot').all('td').map(cell =>
     cell.all('span')[0]?.attributes.get('title') ?? '')
   assert.match(page.textContent, /另有 2 份记录未载入/)
-  assert.deepEqual(arrows(), ['', '', '', '', '', '', '高于左侧 2', '', '', '低于左侧 10', '', ''])
+  assert.deepEqual(arrows(), [
+    ...Array(10).fill(''), '高于左侧 2', '', '', '低于左侧 10', '低于左侧 33.3%', '高于左侧 20', '', '',
+  ])
   const direct = page.all('section').find(n => n.attributes.get('class') === 'swe-side direct')
   assert.ok(direct)
   assert.equal(direct.all('span').filter(el => el.attributes.has('title')).length, 0)
   await fire(toggle())
   await fire(page.one('button', '查看报告'))
-  assert.deepEqual(arrows(), ['', '', '', '', '', '', '低于左侧 2', '', '', '高于左侧 10', '', ''])
+  assert.deepEqual(arrows(), [
+    ...Array(10).fill(''), '低于左侧 2', '', '', '高于左侧 10', '高于左侧 33.3%', '低于左侧 20', '', '',
+  ])
   assert.match(page.textContent, /local-1/)
   assert.equal(reads, 1)
   await fire(page.one('button', '刷新报告'))
@@ -235,7 +299,7 @@ test('两侧候选按来源显示完整本地时间，独立选择后刷新与�
   assert.equal(canvas.length, 1)
   assert.equal(canvas[0].all('select').length, 2)
   assert.deepEqual(canvas[0].all('section').map(el => el.attributes.get('aria-label')), [
-    '左侧 · Codex 直连', '右侧 · JobPilot 工作台', '阶段对比', '缓存分析', '逐题验收',
+    '左侧 · Codex 直连', '右侧 · JobPilot 工作台', '阶段对比', '逐题验收',
   ])
   const links = () => grid().all('a').map(link => link.attributes.get('href'))
   assert.match(grid().textContent, /左侧 · Codex 直连old-run.*右侧 · JobPilot 工作台new-run/)

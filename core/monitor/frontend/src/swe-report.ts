@@ -5,6 +5,8 @@ import { isObject } from './workflow.ts'
 export const stageLabels = {
   search: '检索', read: '阅读', edit: '修改', verify: '验证', mixed: '混合', other: '其他', final: '无工具',
 }
+const toolKinds = ['search', 'read', 'edit', 'verify', 'other'] as const
+type ToolCounts = Record<'total' | typeof toolKinds[number], number>
 export type Stage = {
   stage: keyof typeof stageLabels
   elapsed_ms: number; responses: number
@@ -16,6 +18,7 @@ export type Outcome = {
   input_tokens: number | null; output_tokens: number | null
   reason: string; request_id: string | null
   stages?: Stage[] | null
+  tool_counts?: ToolCounts | null
   cache_calls?: CacheCall[] | null
 }
 export type SweCase = {
@@ -47,6 +50,19 @@ function validStages(raw: unknown, elapsed: number, input: number | null, output
   return ms <= elapsed && incoming === input && outgoing === output
 }
 
+function validToolCounts(raw: unknown, stages: Stage[] | null | undefined) {
+  if (raw == null) return true
+  if (!stages?.length || !isObject(raw) || Object.keys(raw).length !== toolKinds.length + 1
+    || !Object.hasOwn(raw, 'total') || !count(raw.total)) return false
+  let sum = 0
+  for (const kind of toolKinds) {
+    const calls = raw[kind]
+    if (!Object.hasOwn(raw, kind) || !count(calls) || calls > raw.total) return false
+    sum += calls
+  }
+  return sum >= raw.total
+}
+
 function validOutcome(value: unknown, red: number, green: number, side: 'direct' | 'platform') {
   if (value === null) return true
   if (!isObject(value)) return false
@@ -57,6 +73,7 @@ function validOutcome(value: unknown, red: number, green: number, side: 'direct'
     || (fixed !== null && (!count(fixed) || fixed > red))
     || (retained !== null && (!count(retained) || retained > green))) return false
   if (!validStages(value.stages, elapsed_ms, input_tokens, output_tokens)
+    || !validToolCounts(value.tool_counts, value.stages)
     || !validCacheCalls(value.cache_calls, value.stages, side)) return false
   if (status === 'blocked' || status === 'error') return true
   return (status === 'resolved' || status === 'unresolved') && fixed !== null && retained !== null
@@ -114,25 +131,38 @@ export function pairedCases(cases: SweCase[]) {
 
 export function stageMeans(paired: ReturnType<typeof pairedCases>) {
   const measured = paired.filter(item => item.direct.stages?.length && item.platform.stages?.length)
+  const tools = measured.flatMap(item => {
+    const direct = item.direct.tool_counts, platform = item.platform.tool_counts
+    return direct && platform ? [{ direct, platform }] : []
+  })
   const count = measured.length
   function mean(side: 'direct' | 'platform', stage?: string) {
     const outcomes = measured.map(item => item[side])
     const rows = outcomes.flatMap(row => row.stages ?? []).filter(row => !stage || row.stage === stage)
     if (!rows.length) return null
     const sum = (field: keyof Omit<Stage, 'stage'>) => rows.reduce((n, row) => n + row[field], 0)
-    const input = sum('input_tokens'), output = sum('output_tokens')
+    const input = sum('input_tokens'), output = sum('output_tokens'), cached = sum('cached_input_tokens')
     const elapsed = stage ? sum('elapsed_ms') : outcomes.reduce((n, row) => n + row.elapsed_ms, 0)
     return {
       responses: sum('responses') / count, elapsed: elapsed / count,
-      input: input / count, cached: sum('cached_input_tokens') / count,
-      output: output / count, total: (input + output) / count,
+      input: input / count, cached: cached / count, hitRate: input ? cached / input : null,
+      uncached: (input - cached) / count, output: output / count, total: (input + output) / count,
     }
   }
-  const rows = Object.entries(stageLabels).map(([stage, label]) =>
-    ({ label, direct: mean('direct', stage), platform: mean('platform', stage) }))
+  function toolMean(kind: keyof ToolCounts) {
+    if (!tools.length) return null
+    const average = (side: 'direct' | 'platform') =>
+      tools.reduce((sum, item) => sum + item[side][kind], 0) / tools.length
+    return { direct: average('direct'), platform: average('platform') }
+  }
+  const rows = (Object.keys(stageLabels) as Stage['stage'][]).map(stage => ({
+    label: stageLabels[stage], direct: mean('direct', stage), platform: mean('platform', stage),
+    tools: stage === 'mixed' || stage === 'final' ? null : toolMean(stage),
+  }))
   return {
-    count, rows: rows.filter(row => row.direct || row.platform),
-    overall: { label: '全程', direct: mean('direct'), platform: mean('platform') },
+    count, toolCount: tools.length,
+    rows: rows.filter(row => row.direct || row.platform || row.tools),
+    overall: { label: '全程', direct: mean('direct'), platform: mean('platform'), tools: toolMean('total') },
   }
 }
 

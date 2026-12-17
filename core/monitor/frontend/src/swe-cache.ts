@@ -1,7 +1,7 @@
 import { roles } from './labels.ts'
 import { isObject } from './workflow.ts'
 
-export const cacheRoles = {
+const cacheRoles = {
   direct: 'Codex 直连', intent: '意图识别', project_manager: roles.project_manager,
   backend_developer: roles.backend_developer, frontend_developer: roles.frontend_developer,
   test_engineer: roles.test_engineer, code_reviewer: roles.code_reviewer, unknown: '角色未知',
@@ -57,18 +57,9 @@ export function validCacheCalls(raw: unknown, stages: Usage[] | null | undefined
 export function cacheStats(calls: CacheCall[]) {
   const sum = (key: 'input_tokens' | 'cached_input_tokens' | 'first_input_tokens'
     | 'first_cached_input_tokens' | 'first_elapsed_ms') => calls.reduce((n, call) => n + call[key], 0)
-  const complete = (key: 'cache_write_input_tokens' | 'prefix_chars' | 'repeated_chars' | 'prompt_chars') =>
-    calls.reduce<number | undefined>((n, call) =>
-      n === undefined || call[key] === null ? undefined : n + call[key], 0)
-  const meanChars = (key: 'prefix_chars' | 'repeated_chars' | 'prompt_chars') => {
-    const total = complete(key)
-    return total === undefined ? undefined : Math.round(total / calls.length)
-  }
   const input = sum('input_tokens'), cached = sum('cached_input_tokens')
   const first = sum('first_input_tokens'), hit = sum('first_cached_input_tokens')
   return {
-    input, cached, first, hit, later: input - first, laterHit: cached - hit,
-    firstMs: sum('first_elapsed_ms') / calls.length, written: complete('cache_write_input_tokens'),
-    prompt: meanChars('prompt_chars'), prefix: meanChars('prefix_chars'), repeated: meanChars('repeated_chars'),
+    first, hit, later: input - first, laterHit: cached - hit, firstMs: sum('first_elapsed_ms') / calls.length,
   }
 }

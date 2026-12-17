@@ -54,17 +54,13 @@ test('调用明细兼容缺测，拒绝角色、缓存、首响、阶段和字�
   assert.ok(!validSnapshot({ report: { ...report, cases: [{ ...example, direct: example.platform }] } }))
 })
 
-test('缺失写入与字符统计不补零，首次和后续响应按 Token 汇总', () => {
+test('首次和后续响应按 Token 汇总，首响按调用次数平均', () => {
   assert.deepEqual(cacheStats([first, next]), {
-    input: 100, cached: 50, first: 40, hit: 10, later: 60, laterHit: 40, firstMs: 200,
-    written: undefined, prompt: 40, prefix: 10, repeated: 18,
+    first: 40, hit: 10, later: 60, laterHit: 40, firstMs: 200,
   })
-  const unknown = cacheStats([first, { ...next, prompt_chars: null, prefix_chars: null, repeated_chars: null }])
-  assert.equal(unknown.prefix, undefined)
-  assert.equal(unknown.repeated, undefined)
 })
 
-test('缓存分析固定左直连右工作台，仅右侧拆分角色，单侧缺明细时只展示整体命中率', async t => {
+test('缓存汇总只在阶段表展示，首响只用双方明细齐全的题，旧报告仍按阶段展示命中率', async t => {
   const oldCase = { ...example, id: 'JP-2', platform: {
     ...legacy, stages: legacy.stages?.map(stage => ({ ...stage, cached_input_tokens: 30 })),
   } }
@@ -80,18 +76,16 @@ test('缓存分析固定左直连右工作台，仅右侧拆分角色，单侧�
     browser.location.hash = '#swe'
     browser.dispatchEvent(new Event('hashchange'))
   })
-  assert.match(page.textContent, /双侧调用明细齐全 1 \/ 2/)
-  const table = page.all('table').find(node => node.textContent.includes('公共前缀'))!
-  const rows = table.one('tbody').all('tr')
-  assert.deepEqual(rows.map(row => row.one('th').textContent), [
-    '左侧 · Codex 直连', '右侧 · JobPilot 工作台', '右侧 · 意图识别', '右侧 · 测试工程师',
-  ])
-  const cells = (index: number) => rows[index].all('td').map(cell => cell.textContent)
-  assert.equal(cells(0)[1], '100 ms')
-  assert.deepEqual(cells(1), ['2', '200 ms', '25.0%', '66.7%', '50.0%', '50', '—', '40', '10', '18'])
-  assert.equal(cells(2)[3], '—')
-  assert.equal(cells(3)[6], '30')
+  assert.match(page.textContent, /阶段记录 2 \/ 2 题.*调用明细 1 \/ 2 题/)
+  const table = page.one('table')
+  const header = table.one('thead').textContent
+  assert.match(header, /左侧 · Codex 直连累计调用 1 次平均首响 100 ms首次命中率 100\.0%后续命中率 44\.4%/)
+  assert.match(header, /右侧 · JobPilot 工作台累计调用 2 次平均首响 200 ms首次命中率 25\.0%后续命中率 66\.7%/)
+  assert.match(table.one('tfoot').textContent, /50\.0%.*40\.0%/)
+  assert.doesNotMatch(page.textContent, /缓存分析|公共前缀|重复行|右侧 · 意图识别|右侧 · 测试工程师/)
+  assert.equal(table.all('details').length, 0)
   await fire(page.one('button', '刷新报告'))
-  assert.match(page.textContent, /输入缓存命中率左侧 · Codex 直连 50\.0%右侧 · JobPilot 工作台 30\.0%.*缺少双侧调用明细/)
-  assert.doesNotMatch(page.textContent, /公共前缀/)
+  assert.match(page.textContent, /调用明细 0 \/ 1 题/)
+  assert.match(page.one('tfoot').textContent, /50\.0%.*30\.0%/)
+  assert.doesNotMatch(page.textContent, /平均首响|累计调用|缓存分析|公共前缀/)
 })

@@ -212,10 +212,9 @@ def _identify_action(words: list[str]) -> str | None:
     return action
 
 
-def parse_command(command: object) -> tuple[str | None, str | None]:
-    """标签只概括可见操作，不声称复合命令中的每步都已经执行。"""
+def _parse_actions(command: object, limit: int | None) -> tuple[str | None, list[str]]:
     if not isinstance(command, str) or len(command) > 4096 or "\0" in command:
-        return None, None
+        return None, []
     shell = None
     try:
         shell, body = _unwrap_shell(command.strip().removeprefix("& ").lstrip())
@@ -233,11 +232,22 @@ def parse_command(command: object) -> tuple[str | None, str | None]:
             if (action := _identify_action(words)) and action not in actions:
                 actions.append(action)
             words.clear()
-            if len(actions) == _MAX_ACTIONS:
+            if len(actions) == limit:
                 break
         if actions:
-            return actions[0].partition(" ")[0], _ACTION_SEPARATOR.join(actions)
+            return actions[0].partition(" ")[0], actions
     except ValueError:
         # 引号不完整时不把后续片段误认成命令。
         pass
-    return shell, None
+    return shell, []
+
+
+def parse_command(command: object) -> tuple[str | None, str | None]:
+    """日志标签仅概括前三个可识别操作，不声称复合命令中的每步都已经执行。"""
+    name, actions = _parse_actions(command, _MAX_ACTIONS)
+    return name, _ACTION_SEPARATOR.join(actions) or None
+
+
+def command_actions(command: object) -> list[str]:
+    """计量只取固定词表中的去重操作，不使用日志的展示上限。"""
+    return _parse_actions(command, None)[1]

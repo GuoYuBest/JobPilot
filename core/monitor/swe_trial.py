@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from time import perf_counter
 from typing import Literal, override
@@ -31,7 +32,7 @@ from core.logger.codex_events import CodexEvents
 from core.logger.llm_log import get_llm_log_directory
 
 from .backend.event_feed import iter_history
-from .backend.swe_api import CacheCall, Outcome, Stage
+from .backend.swe_api import CacheCall, Outcome, Stage, ToolCounts
 from .swe_dataset import TASKS, Task, base_commit, extract_patch, prepare
 
 type Arm = Literal["direct", "platform"]
@@ -181,6 +182,15 @@ def _record_stages(result: TrialReceipt, meters: list[TurnMeter], dest: Path) ->
     turns = [[s._asdict() for s in m.samples] for m in meters]
     (dest / "usage.json").write_text(json.dumps(turns, indent=2), encoding="utf8")
     result.stages = stages
+    counts: Counter[str] = Counter()
+    for meter in meters:
+        if meter.tool_counts is None:
+            break
+        counts.update(meter.tool_counts)
+    else:
+        result.tool_counts = ToolCounts.model_validate(
+            {name: counts[name] for name in ToolCounts.model_fields}
+        )
     if len(meters) <= 64 and all(m.has_reliable_first for m in meters):
         result.cache_calls = [
             CacheCall(
