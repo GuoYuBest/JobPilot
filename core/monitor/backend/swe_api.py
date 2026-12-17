@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from core.development.swe_tools import (
+    SUBTYPE_STAGES,
     StageName,
     Timing,
     ToolKind,
@@ -96,6 +97,9 @@ class ToolDetail(_Record):
     kind: ToolKind
     stages: list[ToolStage] = Field(min_length=1, max_length=5)
     actions: list[str] = Field(max_length=3)
+    subtypes: list[str] | None = Field(
+        default=None, min_length=1, max_length=len(SUBTYPE_STAGES), exclude_if=lambda v: v is None
+    )
     status: ToolStatus
     elapsed_ms: _Count | None
     timing: Timing | None
@@ -107,6 +111,11 @@ class ToolDetail(_Record):
     def _validate_detail(self) -> Self:
         if len(set(self.stages)) != len(self.stages):
             raise ValueError("工具分类重复")
+        if self.subtypes is not None and (
+            len(set(self.subtypes)) != len(self.subtypes)
+            or {SUBTYPE_STAGES.get(value) for value in self.subtypes} != set(self.stages)
+        ):
+            raise ValueError("工具子类重复、未知或与分类不符")
         if self.actions and (
             self.kind != "commandExecution"
             or len(set(self.actions)) != len(self.actions)

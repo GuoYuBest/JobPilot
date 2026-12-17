@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { stageComparison } from './swe-breakdown.ts'
 import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
-import { type Outcome, pairedCases, type Stage, stageMeans, summarize, toolComparison, validHistory, validSnapshot } from './swe-report.ts'
+import { type Outcome, pairedCases, type Stage, summarize, toolComparison, validHistory, validSnapshot } from './swe-report.ts'
 
 const passed: Outcome = {
   status: 'resolved', fixed: 1, retained: 3, reason: '验收通过', request_id: 'a'.repeat(32),
@@ -17,6 +18,10 @@ const example = {
 const report = { version: 1, id: 'local-1', model: 'fixture', created: '2026-01-01T00:00:00Z', cases: [example] }
 
 type Monitor = Awaited<ReturnType<typeof mountMonitor>>
+function panel(page: Monitor['page'], name: string) {
+  return page.all('section').find(el => el.attributes.get('aria-label') === name)!
+}
+
 function recordPickers(page: Monitor['page'], fire: Monitor['fire']) {
   const fields = () => page.all('select').filter(el => el.attributes.get('aria-label')?.endsWith('评测记录'))
   return {
@@ -76,7 +81,7 @@ test('明细只对双侧有记录的已判题求均值，多分类工具全程�
   const paired = pairedCases(cases)
   const { traceCount, summary } = toolComparison(paired)
   assert.equal(traceCount, 2)
-  assert.equal(stageMeans(paired).toolCount, 3)
+  assert.equal(stageComparison(paired).toolCount, 3)
   assert.deepEqual(summary('total')?.direct, {
     calls: { value: 1, observed: 2, total: 2 },
     failures: { value: 0.5, observed: 2, total: 2 }, elapsed: { value: 19, observed: 2, total: 2 },
@@ -118,14 +123,15 @@ test('阶段按总输入加权命中率，工具仅统计双侧计数齐全的�
     stages: [{ ...read, stage: 'mixed' as const, input_tokens: 0, cached_input_tokens: 0 }],
   }, platform: { ...mixed.platform, tool_counts: mixed.direct.tool_counts } }
   const cases = [mixed, historical, { ...mixed, id: 'JP-3', direct: { ...mixed.direct, status: 'blocked' as const } }]
-  const { count, toolCount, overall, rows } = stageMeans(pairedCases(cases))
+  const { count, toolCount, overall, rows } = stageComparison(pairedCases(cases))
   assert.equal(count, 2)
   assert.equal(toolCount, 1)
   assert.deepEqual(overall.tools, { direct: 2, platform: 0 })
   assert.equal(overall.direct?.hitRate, 1 / 3)
-  assert.equal(stageMeans(pairedCases([historical])).overall.direct?.hitRate, null)
+  assert.equal(stageComparison(pairedCases([historical])).overall.direct?.hitRate, null)
   assert.deepEqual(rows.map(row => [row.label, row.tools?.direct]), [
-    ['检索', 2], ['阅读', 1], ['修改', 0], ['验证', 0], ['混合', undefined], ['其他', 1], ['无工具', undefined],
+    ['检索', 2], ['阅读', 1], ['检索与阅读', null], ['修改', 0], ['测试', null],
+    ['检查', null], ['组合验证', null], ['其他组合', null], ['无工具响应', 0], ['其他操作', 1],
   ])
   t.mock.method(globalThis, 'fetch', async (path: string) => path === '/api/tasks'
     ? Response.json([]) : Response.json({ reports: [{ ...report, cases }], skipped: 0 }))
@@ -135,13 +141,13 @@ test('阶段按总输入加权命中率，工具仅统计双侧计数齐全的�
     browser.dispatchEvent(new Event('hashchange'))
   })
   assert.match(page.textContent, /阶段记录 2 \/ 2 题.*工具计数 1 \/ 2 题/)
-  const search = page.one('tbody').all('tr')[0]
-  assert.deepEqual(search.all('td').map(cell => cell.textContent), ['2', '未单列模型响应', '0', '未单列模型响应'])
+  const search = panel(page, '阶段对比').one('tbody').all('tr')[0]
+  assert.deepEqual(search.all('td').map(cell => cell.textContent), ['2', ...Array(8).fill('—'), '0', ...Array(8).fill('—')])
   assert.equal(search.one('span').attributes.get('title'), '低于左侧 2')
-  const edit = page.one('tbody').all('tr')[2]
-  assert.deepEqual(edit.all('td').map(cell => cell.textContent), ['0', '未单列模型响应', '0', '未单列模型响应'])
+  const edit = panel(page, '阶段对比').one('tbody').all('tr')[3]
+  assert.deepEqual(edit.all('td').map(cell => cell.textContent), ['0', ...Array(8).fill('—'), '0', ...Array(8).fill('—')])
   assert.equal(edit.all('span').length, 0)
-  assert.equal(page.one('tfoot').all('td')[0].textContent, '2')
+  assert.equal(panel(page, '阶段对比').one('tfoot').all('td')[0].textContent, '2')
 })
 
 test('阶段计数、时间和 Token 需与单题一致，旧报告仍可读取', () => {
@@ -171,17 +177,18 @@ test('同题均值仅计双方已判且埋点齐全的题，缓存不重复累�
     { ...measured, id: 'JP-005', platform: { ...passed, status: 'blocked', stages: [read] } },
   ])
   assert.equal(paired.length, 3)
-  const { rows, overall, count } = stageMeans(paired)
+  const { rows, overall, count } = stageComparison(paired)
   assert.equal(count, 2)
-  assert.deepEqual(rows.map(row => row.label), ['阅读', '修改', '验证'])
-  assert.deepEqual(rows[0].direct, {
+  assert.equal(rows.length, 10)
+  assert.deepEqual(rows.filter(row => row.direct || row.platform).map(row => row.label), ['阅读', '修改'])
+  assert.deepEqual(rows[1].direct, {
     responses: 1, elapsed: 40, input: 15, cached: 5, hitRate: 1 / 3, uncached: 10, output: 10, total: 25,
   })
-  assert.equal(rows[0].platform, null)
+  assert.equal(rows[1].platform, null)
   assert.deepEqual(overall.platform, {
     responses: 2, elapsed: 100, input: 30, cached: 15, hitRate: 0.5, uncached: 15, output: 20, total: 50,
   })
-  assert.equal(stageMeans(pairedCases([example])).count, 0)
+  assert.equal(stageComparison(pairedCases([example])).count, 0)
 })
 
 test('严格校验代码评测快照与结果证据，拒绝非法链接、缺分或错误分母', () => {
@@ -229,8 +236,10 @@ test('代码评测可直达、刷新只发 GET，区分无报告和失败，保�
   assert.match(page.textContent, /暂无双方均已判分且阶段用量完整/)
   await fire(page.one('button', '刷新报告'))
   assert.match(page.textContent, /阶段记录 1 \/ 1 题.*工具计数 0 \/ 1 题/)
-  const table = page.one('table')
-  assert.deepEqual(table.one('tbody').all('th').map(node => node.textContent), ['阅读', '验证'])
+  const table = panel(page, '阶段对比').one('table')
+  assert.deepEqual(table.one('tbody').all('th').map(node => node.textContent), [
+    '检索', '阅读', '检索与阅读', '修改', '测试', '检查', '组合验证', '其他组合', '无工具响应', '其他操作',
+  ])
   assert.deepEqual(table.one('tfoot').all('td').map(node => node.textContent), [
     '—', '2', '100 ms', '30', '10', '33.3%', '20', '20', '50',
     '—', '2', '100 ms', '30', '15', '50.0%', '15', '20', '50',
@@ -269,14 +278,14 @@ test('以左侧为基准，仅右侧显示数值大小箭头，相等时隐藏',
     browser.dispatchEvent(new Event('hashchange'))
   })
   const { choose, selected } = recordPickers(page, fire)
-  const arrows = () => page.one('tfoot').all('td').map(cell =>
+  const arrows = () => panel(page, '阶段对比').one('tfoot').all('td').map(cell =>
     cell.all('span')[0]?.attributes.get('title') ?? '')
   assert.match(page.textContent, /另有 2 份记录未载入/)
   assert.deepEqual(arrows(), [
     ...Array(10).fill(''), '高于左侧 2', '', '', '低于左侧 10', '低于左侧 33.3%', '高于左侧 20', '', '',
   ])
-  const direct = page.all('section').find(n => n.attributes.get('class') === 'swe-side direct')
-  assert.ok(direct)
+  const direct = panel(page, '评测总览').one('tbody').all('tr')[0]
+  assert.match(direct.one('th').textContent, /Codex 直连/)
   assert.equal(direct.all('span').filter(el => el.attributes.has('title')).length, 0)
   await choose('右侧', before.id)
   assert.deepEqual(arrows(), [
@@ -365,8 +374,15 @@ test('两侧候选按来源显示完整本地时间，独立选择后刷新与�
   assert.equal(canvas.length, 1)
   assert.equal(canvas[0].all('select').length, 2)
   assert.deepEqual(canvas[0].all('section').map(el => el.attributes.get('aria-label')), [
-    '左侧 · Codex 直连', '右侧 · JobPilot 工作台', '阶段对比', '工具对比', '逐题验收',
+    '评测总览', '阶段对比', '工具对比', '角色对比', '逐题验收',
   ])
+  const nav = canvas[0].one('nav')
+  const targets = nav.all('button').filter(el => el.attributes.has('aria-controls'))
+  assert.deepEqual(targets.map(el => el.attributes.get('aria-controls')), [
+    'swe-overview', 'swe-stages', 'swe-tools', 'swe-roles', 'swe-cases',
+  ])
+  assert.equal(targets[0].attributes.get('aria-current'), 'location')
+  assert.ok(nav.one('button', '统计口径'))
   const links = () => grid().all('a').map(link => link.attributes.get('href'))
   assert.deepEqual(selected(), [old.id, latest.id])
   assert.doesNotMatch(canvas[0].textContent, /历史记录|查看报告|设为左侧|设为右侧|双方均已判分|开发任务/)
@@ -378,7 +394,7 @@ test('两侧候选按来源显示完整本地时间，独立选择后刷新与�
   assert.deepEqual(right.all('option').map(option => option.textContent), [label(latest), label(old), partial])
   assert.deepEqual(links(), ['#request=' + passed.request_id])
   assert.match(grid().textContent, /总 Token 100.*总 Token 50−50.0%/)
-  assert.match(page.one('tfoot').textContent, /200 ms80.*100 ms30/)
+  assert.match(panel(page, '阶段对比').one('tfoot').textContent, /200 ms80.*100 ms30/)
   await choose('右侧', old.id)
   assert.deepEqual(selected(), [old.id, old.id])
   assert.doesNotMatch(canvas[0].textContent, /返回最新/)
@@ -437,8 +453,18 @@ test('只保留左右下拉，移除历史表、已判摘要和开发任务标�
   assert.equal(grid.all('article').length, 2)
   const deltas = (node: typeof grid) => node.all('span').map(el => el.attributes.get('title'))
     .filter(title => title?.startsWith('右侧相对左侧'))
-  const right = page.all('section').find(el => el.attributes.get('aria-label') === '右侧 · JobPilot 工作台')!
-  assert.deepEqual(deltas(right), ['右侧相对左侧 −200 ms', '右侧相对左侧 −60 Token'])
+  const overview = panel(page, '评测总览')
+  assert.deepEqual(overview.one('tbody').all('th').map(el => el.textContent), [
+    'Codex 直连已解决 0 / 2', 'JobPilot 工作台已解决 2 / 2',
+  ])
+  assert.deepEqual(overview.one('thead').all('th').map(cell => cell.textContent), [
+    '评测对象', '解决率', '总耗时', '总 Token', '未缓存输入', '缓存命中率', '模型调用', '模型响应', '工具调用',
+  ])
+  assert.deepEqual(overview.one('tbody').all('tr').map(row => row.all('td').map(cell => cell.textContent)), [
+    ['0.0%', '400 ms', '160', '—', '—', '—', '—', '—'],
+    ['100.0%', '200 ms', '100', '—', '—', '—', '—', '—'],
+  ])
+  assert.deepEqual(deltas(overview.one('tfoot')), ['右侧相对左侧 −200 ms', '右侧相对左侧 −60 Token'])
   for (const item of grid.all('article')) {
     assert.deepEqual(deltas(item), ['右侧相对左侧 −100 ms', '右侧相对左侧 −30 Token'])
   }

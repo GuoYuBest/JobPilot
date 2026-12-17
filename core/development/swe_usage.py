@@ -10,7 +10,7 @@ from typing import Any, NamedTuple
 
 from .swe_tools import TOOL_TYPES as TOOL_TYPES
 from .swe_tools import StageName as StageName
-from .swe_tools import ToolReading, ToolStage, response_stage
+from .swe_tools import ToolReading, ToolStage, display_actions, response_stage
 
 
 class Sample(NamedTuple):
@@ -48,7 +48,7 @@ class TurnMeter:
         self.has_reliable_first = True
         self.samples: list[Sample] = []
         self._last_ns = perf_counter_ns()
-        self._seen: dict[str, tuple[ToolReading, int]] = {}
+        self._seen: dict[str, tuple[ToolReading, int, int]] = {}
         self._pending: set[ToolStage] = set()
         self._tools: list[ToolReading] = []
         self.response_tools: list[list[ToolReading]] = []
@@ -96,14 +96,16 @@ class TurnMeter:
         when = perf_counter_ns()
         previous = self._seen.get(key)
         if previous is not None:
-            tool, started = previous
+            tool, started, position = previous
             if kind != tool.kind:
                 self.tool_counts = None
             elif completed and tool.status == "incomplete":
+                if kind == "commandExecution":
+                    self._recover_command(tool, position, item)
                 tool.complete(item, (when - started) // 1_000_000)
             return
         tool = ToolReading.from_item(item)
-        self._seen[key] = tool, when
+        self._seen[key] = tool, when, len(self.samples)
         self._pending.update(tool.stages)
         self._tools.append(tool)
         if self.tool_counts is not None:
@@ -111,6 +113,29 @@ class TurnMeter:
             self.tool_counts.update(tool.stages)
         if completed:
             tool.complete(item, None)
+
+    def _recover_command(self, tool: ToolReading, position: int, item: dict[str, Any]) -> None:
+        # 命令和协议动作可能分两次提供。只合并同编号证据，仍归首次出现的响应。
+        if self.tool_counts is None or not self.has_reliable_trace:
+            return
+        details = ToolReading.from_item(item)
+        if not details.actions and details.subtypes == ["other_tool"]:
+            return
+        if tool.actions or tool.subtypes != ["other_tool"]:
+            details.actions = display_actions(tool.actions + details.actions)
+            details.subtypes = sorted(set(tool.subtypes).union(details.subtypes))
+            details.stages = sorted(set(tool.stages).union(details.stages))
+        tool.actions, tool.subtypes = details.actions, details.subtypes
+        if tool.stages == details.stages:
+            return
+        self.tool_counts.subtract(tool.stages)
+        self.tool_counts.update(details.stages)
+        tool.stages = details.stages
+        if position == len(self.samples):
+            self._pending = {stage for entry in self._tools for stage in entry.stages}
+        else:
+            stages = {stage for entry in self.response_tools[position] for stage in entry.stages}
+            self.samples[position] = self.samples[position]._replace(stage=response_stage(stages))
 
     def observe(self, method: str, params: dict[str, Any]) -> None:
         if method in ("item/started", "item/completed"):

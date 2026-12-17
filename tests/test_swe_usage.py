@@ -411,6 +411,88 @@ def test_tool_counts_include_mixed_calls_once_per_category(tmp_path: Path, role:
     assert "private-" not in (tmp_path / "usage.json").read_text() + receipt.model_dump_json()
 
 
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("rg --files; ls; git grep private-term", {"file_search", "directory", "text_search"}),
+        (
+            "Get-Content -Raw -LiteralPath 'private-name.py'; cat private-doc.md; "
+            "Get-Content -Encoding UTF8 private-config.toml",
+            {"source", "document", "config"},
+        ),
+        ("Get-Content $private.file.py; cat private-unknown.xyz", {"file_read"}),
+        ("Test-Path private-path; git status; git branch", {"path_check", "git_read", "git"}),
+        ("Set-Content private-file value; uv run --locked ruff format", {"file_edit", "format"}),
+        (
+            "python -m pytest; ruff format --check; npx tsc; git diff --check; npm run build",
+            {"tests", "lint", "typecheck", "diff_check", "build"},
+        ),
+        (r".venv\Scripts\python.exe -B -m pytest", {"tests"}),
+        ("uv run --offline --locked python -I -m unittest", {"tests"}),
+        ("git diff --cached --check; uv lock --check", {"diff_check", "verify_other"}),
+        ("uv run --offline ruff format private-file.py --check", {"lint"}),
+        ("ruff format -- --check", {"format"}),
+        ("python -c 'python -B -m pytest'", {"other_tool"}),
+        (
+            "npm run check; Get-Command python; python private-script.py",
+            {"verify_other", "environment", "other_tool"},
+        ),
+        ("Get-Content private-source.ts; cat 'private-incomplete", {"other_tool"}),
+    ],
+)
+def test_tool_subtypes_before_label_limit(
+    tmp_path: Path,
+    command: str,
+    expected: set[str],
+) -> None:
+    for role in ("direct", "backend_developer"):
+        meter = TurnMeter(role)
+        item = dict(type="commandExecution", id="x", command=command, exitCode=1)
+        meter.observe("item/completed", {"item": item})
+        _report(meter, 30, 8, 4)
+        receipt = _receipt()
+        _record_stages(receipt, [meter], tmp_path)
+        assert receipt.tool_trace and receipt.tool_counts and receipt.tool_counts.total == 1
+        tool = receipt.tool_trace[0].responses[0].tools[0]
+        assert tool.subtypes == sorted(expected) and len(tool.actions) <= 3
+        assert tool.status == "failed"
+        assert "private" not in receipt.model_dump_json() + (tmp_path / "usage.json").read_text()
+        assert TrialReceipt.model_validate_json(receipt.model_dump_json()) == receipt
+
+
+def test_official_read_actions_retain_only_fixed_categories(tmp_path: Path) -> None:
+    item = dict(
+        type="commandExecution",
+        id="x",
+        commandActions=[
+            dict(type="read", path="private/src/main.tsx"),
+            dict(type="read", name="private-README.md"),
+            dict(type="read", path="private/package.json"),
+            dict(type="read", path={"private": "invalid"}),
+            dict(type="listFiles"),
+            dict(type="search"),
+            dict(type="search"),
+        ],
+    )
+    meter = TurnMeter("direct")
+    meter.observe("item/completed", {"item": item})
+    _report(meter, 30, 8, 4)
+    receipt = _receipt()
+    _record_stages(receipt, [meter], tmp_path)
+    assert receipt.tool_trace
+    tool = receipt.tool_trace[0].responses[0].tools[0]
+    assert tool.stages == ["read", "search"]
+    assert tool.subtypes == [
+        "config",
+        "directory",
+        "document",
+        "file_read",
+        "source",
+        "text_search",
+    ]
+    assert "private" not in receipt.model_dump_json()
+
+
 def test_tool_ids_scoped_to_call_and_official_actions_counted(tmp_path: Path) -> None:
     meters = [TurnMeter("project_manager"), TurnMeter("test_engineer")]
     for meter in meters:
@@ -462,6 +544,7 @@ def test_response_tools_follow_start_despite_late_parallel_completion(
     assert first.input_tokens == 20 and last.input_tokens == 10
     search, change = first.tools
     assert search.actions == ["rg"] and search.stages == ["search"]
+    assert search.subtypes == ["text_search"] and change.subtypes == ["patch"]
     assert (search.status, search.elapsed_ms, search.timing) == ("failed", 7, "reported")
     assert (search.output_chars, search.output_bytes, search.estimated_tokens) == (10, 15, 3)
     assert (change.status, change.elapsed_ms, change.timing) == ("completed", 6, "observed")
@@ -606,3 +689,125 @@ def test_stage_contract(change: dict[str, Any]) -> None:
     for invalid in ([], [stage | change], [stage, stage]):
         with pytest.raises(ValidationError):
             Outcome.model_validate(raw | {"stages": invalid})
+
+
+@pytest.mark.parametrize("role", ["direct", "backend_developer"])
+@pytest.mark.parametrize("late", [True, False])
+def test_complete_only_command_labels_stay_on_original_response(
+    tmp_path: Path, role: str, late: bool
+) -> None:
+    meter = TurnMeter(role)
+    start = dict(type="commandExecution", id="1")
+    meter.observe("item/started", {"item": start})
+    if late:
+        _report(meter, 20, 6, 2)
+    finish = dict(start, command="rg private-text; cat private-name.py", exitCode=0)
+    meter.observe("item/completed", {"item": finish})
+    meter.observe("item/completed", {"item": dict(start, command="git diff")})
+    if not late:
+        _report(meter, 20, 6, 2)
+    _report(meter, 30, 8, 4)
+    receipt = _receipt()
+    _record_stages(receipt, [meter], tmp_path)
+    assert receipt.tool_trace and receipt.tool_counts
+    first, last = receipt.tool_trace[0].responses
+    assert first.stage == "mixed" and first.tools[0].subtypes == ["source", "text_search"]
+    assert receipt.tool_counts.total == 1 and receipt.tool_counts.other == 0
+    assert last.stage == "final" and not last.tools
+    assert "private" not in receipt.model_dump_json()
+
+
+def test_preserve_trace_before_subtypes_when_receipt_is_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    meter = TurnMeter("direct")
+    meter.observe("item/completed", {"item": dict(type="fileChange", id="1")})
+    _report(meter, 30, 8, 4)
+    original = _receipt()
+    _record_stages(original, [meter], tmp_path)
+    limit = len(original.model_dump_json().encode()) - 1
+    monkeypatch.setattr("core.monitor.swe_trial.RECEIPT_BYTES", limit)
+    smaller = _receipt()
+    _record_stages(smaller, [meter], tmp_path)
+    assert smaller.tool_trace and smaller.tool_trace[0].responses[0].tools[0].subtypes is None
+    assert len(smaller.model_dump_json().encode()) <= limit
+
+
+@pytest.mark.parametrize("role", ["direct", "backend_developer"])
+@pytest.mark.parametrize("git", ["git grep", "git ls-files", "git diff --check"])
+def test_git_group_survives_action_limit(tmp_path: Path, role: str, git: str) -> None:
+    meter = TurnMeter(role)
+    prefix = "Get-Content private-file.py; rg private-word; Test-Path private-dir"
+    for index, command in enumerate((f"{git}; {prefix}", f"{prefix}; {git}", prefix), 1):
+        item = dict(type="commandExecution", id=str(index), command=command)
+        meter.observe("item/started", {"item": item})
+        meter.observe("item/completed", {"item": dict(item, command=git, exitCode=0)})
+    _report(meter, 30, 8, 4)
+    receipt = _receipt()
+    _record_stages(receipt, [meter], tmp_path)
+    assert receipt.tool_trace and receipt.tool_counts and receipt.tool_counts.total == 3
+    tools = receipt.tool_trace[0].responses[0].tools
+    assert all(git in tool.actions and len(tool.actions) == 3 for tool in tools)
+    assert all(tool.subtypes == tools[0].subtypes for tool in tools)
+    assert "private-" not in receipt.model_dump_json()
+
+
+@pytest.mark.parametrize("role", ["direct", "backend_developer"])
+@pytest.mark.parametrize("late", [False, True])
+def test_partial_command_events_merge_subtypes_once(tmp_path: Path, role: str, late: bool) -> None:
+    meter = TurnMeter(role)
+    start = dict(type="commandExecution", id="x", command="git status; ls; rg private-word")
+    meter.observe("item/started", {"item": start})
+    if late:
+        _report(meter, 20, 6, 3)
+    finish = dict(start, command="uv run --offline pytest; ruff check private-path", exitCode=0)
+    meter.observe("item/completed", {"item": finish})
+    meter.observe("item/completed", {"item": dict(start, command="Set-Content x y")})
+    if not late:
+        _report(meter, 20, 6, 3)
+    _report(meter, 30, 8, 4)
+    receipt = _receipt()
+    _record_stages(receipt, [meter], tmp_path)
+    assert receipt.tool_trace and receipt.tool_counts
+    first, last = receipt.tool_trace[0].responses
+    assert first.stage == "mixed" and last.stage == "final"
+    assert len(first.tools) == 1 and not last.tools
+    tool = first.tools[0]
+    assert tool.actions == ["git status", "ls", "rg"]
+    assert tool.subtypes == ["directory", "git_read", "lint", "tests", "text_search"]
+    assert receipt.tool_counts.model_dump() == dict(
+        total=1, read=1, search=1, verify=1, other=0, edit=0
+    )
+    assert "private-" not in receipt.model_dump_json()
+
+
+@pytest.mark.parametrize("role", ["direct", "test_engineer"])
+def test_all_stage_evidence_round_trips(tmp_path: Path, role: str) -> None:
+    meter = TurnMeter(role)
+    actions = [
+        ("rg private-word", ["text_search"]),
+        ("cat private-file.py", ["source"]),
+        ("rg private-word; cat private-file.py", ["source", "text_search"]),
+        ("ruff format private-file.py", ["format"]),
+        ("python -m pytest", ["tests"]),
+        ("git diff --check", ["diff_check"]),
+        ("python -m pytest; ruff check", ["lint", "tests"]),
+        ("rg private-word; Get-Date", ["environment", "text_search"]),
+        ("", []),
+        ("Get-Date", ["environment"]),
+    ]
+    for i, (cmd, _) in enumerate(actions, 1):
+        if cmd:
+            item = dict(type="commandExecution", id=str(i), command=cmd, exitCode=0)
+            meter.observe("item/completed", {"item": item})
+        _report(meter, i * 3, min(i, 8), min(i, 4))
+    receipt = _receipt()
+    _record_stages(receipt, [meter], tmp_path)
+    checked = TrialReceipt.model_validate_json(receipt.model_dump_json())
+    assert checked.tool_trace and checked.tool_counts and checked.tool_counts.total == 9
+    responses = checked.tool_trace[0].responses
+    assert len(responses) == 10
+    for response, (_, expected) in zip(responses, actions, strict=True):
+        assert (response.tools[0].subtypes if response.tools else []) == expected
+    assert sum(r.input_tokens + r.output_tokens for r in responses) == 34
+    assert sum(r.cached_input_tokens for r in responses) == 8

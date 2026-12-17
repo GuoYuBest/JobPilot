@@ -157,6 +157,14 @@ def _resume_access(task: Task, root: Path, request_id: str, revision: int) -> Ro
     return _run_development(task.prompt, execute=True, session=session)
 
 
+def omit_tool_subtypes(result: Outcome) -> None:
+    """容量不足时先省略可选的二级标签，保留工具、响应序列和用量。"""
+    for turn in result.tool_trace or ():
+        for response in turn.responses:
+            for tool in response.tools:
+                tool.subtypes = None
+
+
 def _record_tools(result: TrialReceipt, meters: list[TurnMeter]) -> None:
     # 以既有响应下标分组。合并的用量通知、缺少编号等均不猜测对应关系。
     if not result.tool_counts or not all(m.has_reliable_trace for m in meters):
@@ -173,6 +181,9 @@ def _record_tools(result: TrialReceipt, meters: list[TurnMeter]) -> None:
     ]
     try:
         checked = TrialReceipt.model_validate({**result.model_dump(), "tool_trace": trace})
+        if len(checked.model_dump_json().encode()) > RECEIPT_BYTES:
+            omit_tool_subtypes(checked)
+            print("回执超限，已省略工具子类。", file=sys.stderr)
         if len(checked.model_dump_json().encode()) <= RECEIPT_BYTES:
             result.tool_trace = checked.tool_trace
             return

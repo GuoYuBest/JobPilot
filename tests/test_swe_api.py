@@ -120,6 +120,23 @@ def test_tool_trace_both_sides_and_redaction(
             SweReport.model_validate(dict(_REPORT, cases=[_CASE | {arm: wrong}]))
 
 
+def test_tool_subtypes_are_optional_redacted_and_match_stages() -> None:
+    assert ToolDetail.model_validate(_DETAIL).model_dump() == _DETAIL
+    assert ToolDetail.model_validate(dict(_DETAIL, subtypes=None)).model_dump() == _DETAIL
+    current = dict(_DETAIL, subtypes=["text_search", "document", "config"])
+    assert ToolDetail.model_validate(current).model_dump() == current
+    for invalid in (
+        [],
+        ["document"],
+        ["text_search", "lint"],
+        ["document", "text_search", "document"],
+        ["text_search", "document", "private-path.py"],
+        ["text_search", "document", 0],
+    ):
+        with pytest.raises(ValidationError):
+            ToolDetail.model_validate(dict(_DETAIL, subtypes=invalid))
+
+
 def test_tool_trace_unknown_and_zero_are_distinct() -> None:
     legacy = Outcome.model_validate(_MEASURED)
     missing = Outcome.model_validate(dict(_MEASURED, tool_trace=None))

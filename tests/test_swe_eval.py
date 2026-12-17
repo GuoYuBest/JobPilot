@@ -168,6 +168,14 @@ def test_both_arms_publish_the_same_tool_metrics(prepared: Path) -> None:
         assert [r.tools for r in left.responses] == [r.tools for r in right.responses]
         assert "private-" not in report.model_dump_json()
         assert read_swe_history(prepared / "logs").reports == [report]
+        assert left.responses[0].tools[0].subtypes == ["git_read"]
+        # 仅二级标签超过限额时，双方仍可按混合、位置和角色分析。
+        with patch.object(swe_eval, "_REPORT_BYTES", len(report.model_dump_json().encode()) - 256):
+            compact = swe_eval.publish(prepared, prepared / "logs").cases[0]
+        for arm_result in (compact.direct, compact.platform):
+            assert arm_result and arm_result.tool_trace
+            assert arm_result.tool_trace[0].responses[0].tools[0].subtypes is None
+            assert len(arm_result.tool_trace[0].responses) == 400
         with patch.object(swe_eval, "_REPORT_BYTES", 65536):
             small = swe_eval.publish(prepared, prepared / "logs").cases[0]
         assert small.direct and not small.direct.tool_trace and small.direct.tool_counts

@@ -26,7 +26,7 @@ from .backend.swe_api import (
     load_report,
 )
 from .swe_dataset import TASKS, Task, base_commit, checks
-from .swe_trial import RECEIPT_BYTES, Arm, TrialReceipt, attempt
+from .swe_trial import RECEIPT_BYTES, Arm, TrialReceipt, attempt, omit_tool_subtypes
 
 _OUTPUT = Path(__file__).resolve().parents[2] / "output/tests"
 _ERRORS = (ValueError, OSError, RuntimeError, subprocess.SubprocessError)
@@ -184,7 +184,18 @@ def publish(folder: Path, directory: Path) -> SweReport:
         case.platform = evaluate(task, case.base, baseline[task.id], folder, "platform")
     data.created = datetime.now(UTC).isoformat()
     report = SweReport.model_validate(data.model_dump())
+    for entry in report.cases:
+        for label, arm in (("直连", entry.direct), ("工作台", entry.platform)):
+            if arm and arm.status in ("resolved", "unresolved") and not arm.tool_trace:
+                print(f"{entry.id} {label}缺少逐响应明细，不纳入细分对比。", file=sys.stderr)
     raw = report.model_dump_json()
+    if len(raw.encode()) > _REPORT_BYTES:
+        for row in report.cases:
+            for result in (row.direct, row.platform):
+                if result is not None:
+                    omit_tool_subtypes(result)
+        raw = report.model_dump_json()
+        print("报告超限，已省略工具子类。", file=sys.stderr)
     if len(raw.encode()) > _REPORT_BYTES:
         # 不让附加诊断挤掉可读取的成绩，完整工具明细仍保存在各侧回执。
         for row in report.cases:

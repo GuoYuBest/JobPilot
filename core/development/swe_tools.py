@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from langchain_core.messages.utils import count_tokens_approximately
 
-from core.logger.command_labels import command_actions
+from core.logger.command_labels import classify_read, command_actions
 
 type ToolKind = Literal[
     "commandExecution",
@@ -37,30 +37,46 @@ def response_stage(stages: set[ToolStage]) -> StageName:
     return next(iter(stages), "final")
 
 
-def _action_stage(action: str) -> ToolStage:
-    if action in {
-        "rg",
-        "rg --files",
-        "grep",
-        "Select-String",
-        "git grep",
-        "git ls-files",
-        "ls",
-        "Get-ChildItem",
-    }:
-        return "search"
-    if action in {
-        "Get-Content",
-        "cat",
-        "git show",
-        "git status",
-        "git diff",
-        "git log",
-        "Get-Item",
-        "Test-Path",
-        "Get-Location",
-    }:
-        return "read"
+SUBTYPE_STAGES: dict[str, ToolStage] = {
+    "file_search": "search",
+    "text_search": "search",
+    "directory": "search",
+    "web_search": "search",
+    "search_other": "search",
+    "source": "read",
+    "document": "read",
+    "config": "read",
+    "file_read": "read",
+    "git_read": "read",
+    "path_check": "read",
+    "read_other": "read",
+    "patch": "edit",
+    "file_edit": "edit",
+    "format": "edit",
+    "edit_other": "edit",
+    "tests": "verify",
+    "lint": "verify",
+    "typecheck": "verify",
+    "diff_check": "verify",
+    "build": "verify",
+    "verify_other": "verify",
+    "git": "other",
+    "environment": "other",
+    "other_tool": "other",
+}
+
+
+def _action_subtype(action: str) -> str:
+    if action in {"rg --files", "git ls-files"}:
+        return "file_search"
+    if action in {"rg", "grep", "Select-String", "git grep"}:
+        return "text_search"
+    if action in {"ls", "Get-ChildItem"}:
+        return "directory"
+    if action in {"git show", "git status", "git diff", "git log"}:
+        return "git_read"
+    if action in {"Get-Item", "Test-Path", "Get-Location"}:
+        return "path_check"
     if action in {
         "Set-Content",
         "Add-Content",
@@ -68,34 +84,70 @@ def _action_stage(action: str) -> ToolStage:
         "Remove-Item",
         "Move-Item",
         "Copy-Item",
-    } or action.endswith("ruff format"):
-        return "edit"
-    if action.startswith(
-        ("npm run ", "npm test", "node --test", "tsc", "npx tsc", "git diff --check")
-    ) or (set(action.split()) & {"pytest", "mypy", "ruff"}):
-        return "verify"
-    return "other"
+    }:
+        return "file_edit"
+    if action.endswith("ruff format"):
+        return "format"
+    if action.endswith(("pytest", "-m unittest")) or action in {
+        "npm test",
+        "npm run test",
+        "node --test",
+    }:
+        return "tests"
+    if action.endswith(("ruff check", "ruff format --check")) or action == "npm run lint":
+        return "lint"
+    if action.endswith("mypy") or action in {"tsc", "npx tsc", "npm run typecheck"}:
+        return "typecheck"
+    if action == "git diff --check":
+        return "diff_check"
+    if action == "npm run build":
+        return "build"
+    if action.startswith("npm run ") or action.endswith("ruff") or action == "uv lock --check":
+        return "verify_other"
+    if action.startswith("git"):
+        return "git"
+    if action in {
+        "Get-Command",
+        "Get-Process",
+        "Get-Date",
+        "Set-Location",
+        "uv sync",
+        "npm ci",
+        "npm install",
+    }:
+        return "environment"
+    return "other_tool"
 
 
-def _stages(item: dict[str, Any], labels: list[str]) -> set[ToolStage]:
-    kind = item.get("type")
-    if kind == "fileChange":
-        return {"edit"}
-    if kind == "webSearch":
-        return {"search"}
-    if kind == "commandExecution":
-        stages = {_action_stage(a) for a in labels}
-        actions = item.get("commandActions")
-        if isinstance(actions, list):
-            for action in actions:
-                if not isinstance(action, dict):
-                    continue
-                if action.get("type") == "read":
-                    stages.add("read")
-                elif action.get("type") in ("listFiles", "search"):
-                    stages.add("search")
-        return stages or {"other"}
-    return {"other"}
+def display_actions(labels: list[str]) -> list[str]:
+    """Git 检索和检查与普通命令共用子类，摘要保留一个 Git 标签供工具分组。"""
+    unique = list(dict.fromkeys(labels))
+    visible = unique[:3]
+    git = next((label for label in unique if label.startswith("git ") or label == "git"), None)
+    if git and git not in visible:
+        visible[-1] = git
+    return visible
+
+
+def _command_labels(item: dict[str, Any]) -> tuple[list[str], set[str]]:
+    reads: set[str] = set()
+    labels = command_actions(item.get("command"), read_kinds=reads)
+    subtypes = {_action_subtype(a) for a in labels if a not in {"Get-Content", "cat"}}
+    actions = item.get("commandActions")
+    if isinstance(actions, list):
+        for action in actions:
+            if not isinstance(action, dict):
+                continue
+            kind = action.get("type")
+            if kind == "read":
+                path = action.get("path") or action.get("name")
+                if path or not reads:
+                    reads.add(classify_read(path))
+            elif kind == "listFiles":
+                subtypes.add("directory")
+            elif kind == "search" and not subtypes.intersection({"text_search", "file_search"}):
+                subtypes.add("text_search")
+    return labels, (subtypes | reads) or {"other_tool"}
 
 
 def _text_blocks(blocks: object, kind: str) -> str | None:
@@ -150,6 +202,7 @@ class ToolReading:
     kind: ToolKind
     stages: list[ToolStage]
     actions: list[str]
+    subtypes: list[str]
     status: ToolStatus = "incomplete"
     elapsed_ms: int | None = None
     timing: Timing | None = None
@@ -160,8 +213,17 @@ class ToolReading:
     @classmethod
     def from_item(cls, item: dict[str, Any]) -> "ToolReading":
         kind = item["type"]
-        labels = command_actions(item.get("command")) if kind == "commandExecution" else []
-        return cls(kind, sorted(_stages(item, labels)), labels[:3])
+        labels: list[str] = []
+        if kind == "commandExecution":
+            labels, subtypes = _command_labels(item)
+        elif kind == "fileChange":
+            subtypes = {"patch"}
+        elif kind == "webSearch":
+            subtypes = {"web_search"}
+        else:
+            subtypes = {"other_tool"}
+        stages = {SUBTYPE_STAGES[subtype] for subtype in subtypes}
+        return cls(kind, sorted(stages), display_actions(labels), sorted(subtypes))
 
     def complete(self, item: dict[str, Any], observed_ms: int | None) -> None:
         status = item.get("status")

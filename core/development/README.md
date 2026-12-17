@@ -28,13 +28,13 @@
 
 LangChain 的消息历史与模型缓存不能保留 App Server 的临时进程、会话编号和协议状态。用标准库 `ContextVar`、`ExitStack` 限制续接生命周期，用线程累计值减去上一轮终值计算拆分用量，核对轮次编号、增量及写入计数。公共前缀字符数按每轮完整逻辑输入统计，续接时包含已保留的公共段，不代表网络传输量。临时线程复用与分段都不能保证供应商缓存命中。见[协议回归](../../tests/test_swe_driver.py)与[跨轮计量](../../tests/test_swe_usage.py)。
 
-评测通过 [TurnMeter](swe_usage.py) 记录首次有效用量更新及整次调用的输入、命中、写入和角色。写入使用累计值，重复通知不增加响应数，缺失时不按零处理。若首个增量与通知的 last 不符，不拆分首次响应。仅在单题单侧的 `measure_trial` 期间用标准库 `commonprefix` 比较最终宿主文本，以完整非空行精确匹配统计重复字符。临时正文在退出时清空，不写日志、回执或摘要库。LangChain 的 `UsageMetadataCallbackHandler` 能汇总模型调用，无法观察 CLI 内部首个响应，也不能比较宿主实际发出的文本。
+同一工具的开始和首次完成通知可能分别携带命令、协议动作或仅有编号。按同一调用的同一编号合并可核实标签，更新原响应分类，跨过用量通知也不改变工具的响应位置。重复完成通知不再计数，无法对齐时不补。评测通过 [TurnMeter](swe_usage.py) 记录首次有效用量更新及整次调用的输入、命中、写入和角色。写入使用累计值，重复通知不增加响应数，缺失时不按零处理。若首个增量与通知的 last 不符，不拆分首次响应。仅在单题单侧的 `measure_trial` 期间用标准库 `commonprefix` 比较最终宿主文本，以完整非空行精确匹配统计重复字符。临时正文在退出时清空，不写日志、回执或摘要库。LangChain 的 `UsageMetadataCallbackHandler` 能汇总模型调用，无法观察 CLI 内部首个响应，也不能比较宿主实际发出的文本。
 
 仅在独立评测副本内使用 [swe_driver.py](swe_driver.py)。本机 CLI 通过标准输入输出启动临时 [App Server](https://developers.openai.com/codex/app-server/)，沿用 `codex_command` 的配置覆盖、禁用项、子进程环境和结构化输出契约。核实权限、工作目录、模型和推理强度后才提交一次。读调用沿用超时，写调用保留静默告警。异常不自动重发。复用 EventLines、CodexEvents 和开发日志白名单，原始通知仅在内存中处理。常规开发继续使用原入口。
 
 [swe_usage.py](swe_usage.py) 复用命令标签和官方工具分类，在每次 `thread/tokenUsage/updated` 通知中按累计计数差分。重复通知不重算，同一工具首次出现时归入当前响应，完成事件按同一调用内的工具编号补齐原记录，即使跨越用量通知也不另计。直连和工作台共用同一计量器，按每次调用内部的工具事件编号去重，跨调用重新计数。复用命令解析器的完整固定词表和 CLI 的检索、读文件标记。工具分类计数独立于响应阶段，缺少工具编号时整题该侧不提供工具次数。页面按[同题口径](../monitor/README.md#自建-swe-代码评测)显示。LangChain 的 UsageMetadataCallbackHandler、BaseChatModel 和链回调只知道整个模型调用，无法取得该调用内部多次推理的工具边界。文档加载、转换、切分和检索接口不参与进程协议和计量。
 
-[工具计量](swe_tools.py) 复用 `command_actions` 的固定词表，分类检查所有可识别操作，展示最多三个不同标签。协议提供的 `durationMs` 优先，缺失时仅在同时观察到开始和结束时使用 `perf_counter_ns` 的差值。重复结束通知不覆盖首次结果。模型的累计用量与 `last` 冲突时不发布无法可靠归属的工具序列。
+[工具计量](swe_tools.py) 复用 `command_actions` 的固定词表，分类检查所有可识别操作，展示最多三个不同标签。Git 检索和检查与其他命令共用操作子类，摘要为 Git 操作保留一个标签，避免命令顺序影响分组。两端共用 `ToolReading.from_item`，在展示截断前合并命令操作与协议 `commandActions`。只保存[固定子类](swe_tools.py)及其所属阶段。同一工具的多个子类可重叠，阶段和全程各自去重。仅按明确文件名、后缀区分源码、文档、配置，其余记为普通文件读取。LangChain 的 `BaseCallbackHandler.on_tool_start` 无法识别 CLI 复合命令中的独立操作。协议提供的 `durationMs` 优先，缺失时仅在同时观察到开始和结束时使用 `perf_counter_ns` 的差值。重复结束通知不覆盖首次结果。模型的累计用量与 `last` 冲突时不发布无法可靠归属的工具序列。
 
 只在内存中量取命令合并输出、MCP 文本和动态工具文本。MCP 只有结构化结果时和网络检索结果按紧凑 JSON 计量。补丁、参数、二进制内容以及未提供的返回不当作文本。复用锁定的 LangChain `count_tokens_approximately` 默认每四个字符约一个 Token，扣除空消息开销。该口径面向代码，与上下文压缩的保守预算用途不同，中文等文本可能低估。LangChain 的链级工具回调看不到 App Server 进程内的独立工具事件。
 

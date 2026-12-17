@@ -109,13 +109,37 @@ async function mountComparison(t: TestContext, cases: object[]) {
   return { tools, traces, fire, section }
 }
 
+test('阶段固定十行，切换核心和全部指标时保留组合用量与全程合计', async t => {
+  const { section, fire } = await mountComparison(t, [item])
+  const stages = section('阶段对比')
+  assert.match(stages.textContent, /响应细分 1 \/ 1 题/)
+  const stageTable = stages.one('table')
+  assert.equal(stageTable.all('button').length, 0)
+  assert.equal(stages.all('select').length, 0)
+  const rows = stageTable.one('tbody').all('tr')
+  assert.deepEqual(rows.map(row => row.one('th').textContent), [
+    '检索', '阅读', '检索与阅读', '修改', '测试', '检查', '组合验证', '其他组合', '无工具响应', '其他操作',
+  ])
+  assert.ok(rows.every(row => row.all('td').length === 18))
+  await fire(stages.one('button', '核心指标'))
+  assert.equal(stages.one('button', '核心指标').attributes.get('aria-pressed'), 'true')
+  assert.ok(rows.every(row => row.all('td').length === 12))
+  assert.doesNotMatch(stageTable.one('thead').textContent, /输入|其中缓存|输出/)
+  await fire(stages.one('button', '全部指标'))
+  assert.equal(stages.one('button', '全部指标').attributes.get('aria-pressed'), 'true')
+  assert.ok(rows.every(row => row.all('td').length === 18))
+  assert.doesNotMatch(stages.textContent, /工具明细|估算 Token/)
+  assert.deepEqual(rows[7].all('td').map(cell => cell.textContent),
+    Array(2).fill(['3', '1', '25 ms', '12', '5', '41.7%', '7', '3', '15']).flat())
+  assert.deepEqual(stageTable.one('tfoot').all('td').map(cell => cell.textContent),
+    Array(2).fill(['3', '2', '40 ms', '28', '16', '57.1%', '12', '8', '36']).flat())
+})
+
 test('工具对比独立展开两侧明细，筛选混合中的工具并保留原响应编号、实测量和逐题差值', async t => {
   const current = { ...item, platform: { ...platform, elapsed_ms: 80 } }
   const old = { ...item, id: 'JP-002', direct: { ...direct, tool_trace: null }, platform: { ...platform, tool_trace: null } }
   const { tools, traces, fire, section } = await mountComparison(t, [current, old])
-  const stages = section('阶段对比')
-  assert.equal(stages.all('button').length, 0)
-  assert.doesNotMatch(stages.textContent, /工具明细|估算 Token/)
+  assert.match(section('阶段对比').textContent, /响应细分 1 \/ 2 题/)
   const headings = tools.one('thead').all('th').map(cell => cell.textContent)
   for (const name of ['工具次数', '失败次数', '工具耗时', '返回大小', '估算 Token']) assert.ok(headings.includes(name), name)
   const grid = section('逐题验收')
@@ -136,6 +160,15 @@ test('工具对比独立展开两侧明细，筛选混合中的工具并保留�
   const commandCells = ['命令 · 完成阅读、检索 · rg --files、Get-Content', '35 ms协议返回', '12 B5 字符', '2']
   const editCells = ['文件修改 · 失败修改', '0 ms事件间隔', '0 B0 字符', '0']
   const mcpCells = ['MCP 工具 · 状态未知修改', '—', '—', '—']
+  assert.equal(tools.one('button', '按分类').attributes.get('aria-pressed'), 'true')
+  assert.deepEqual(tools.one('tbody').all('button').map(el => el.textContent), [
+    '文件查找', '文本检索', '文件读取', '文件修改', 'Git 操作', '测试工具', '代码检查', '其他工具',
+  ])
+  for (const node of await toggle('文件读取', true)) {
+    assert.deepEqual(node.all('td').map(cell => cell.textContent), commandCells)
+  }
+  await toggle('文件读取', false)
+  await fire(tools.one('button', '按阶段'))
   for (const node of await toggle('检索', true)) {
     assert.equal(node.all('tbody').length, 1)
     assert.match(node.textContent, /混合/)
@@ -177,6 +210,25 @@ test('工具对比独立展开两侧明细，筛选混合中的工具并保留�
     }
     await toggle(kind, false)
   }
+  await fire(tools.one('button', '按操作'))
+  assert.match(tools.textContent, /部分工具没有细分标签/)
+  for (const node of await toggle('文件读取', true)) {
+    assert.deepEqual(node.all('td').map(cell => cell.textContent), commandCells)
+  }
+  await toggle('文件读取', false)
+})
+
+test('角色对比仅在工作台下展开实际角色，计入组合的工具与无工具响应，未采集的字符数保持缺测', async t => {
+  const { section } = await mountComparison(t, [item])
+  const roles = section('角色对比').one('tbody').all('tr')
+  assert.deepEqual(roles.map(row => row.one('th').textContent), [
+    'Codex 直连', 'JobPilot 工作台', '项目经理', '测试工程师',
+  ])
+  const cells = roles.map(row => row.all('td').map(cell => cell.textContent))
+  assert.deepEqual(cells[0], ['1', '2', '3', '35 ms', '7', '57.1%', '—', '—', '36'])
+  assert.deepEqual(cells[1], ['2', '2', '3', '35 ms', '12', '57.1%', '—', '—', '36'])
+  assert.deepEqual(cells[2], ['1', '1', '3', '25 ms', '7', '41.7%', '—', '—', '15'])
+  assert.deepEqual(cells[3], ['1', '1', '0', '10 ms', '5', '68.8%', '—', '—', '21'])
 })
 
 test('单侧工具明细可查看，不将单侧记录纳入双侧工具均值', async t => {

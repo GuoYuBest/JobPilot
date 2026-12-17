@@ -1,6 +1,6 @@
 import { request, validText } from './json-request.ts'
 import { type CacheCall, count, validCacheCalls } from './swe-cache.ts'
-import { type Stage, stageLabels, type ToolCounts, toolMeans, type ToolTurn, type TraceStage, validTools } from './swe-tools.ts'
+import { groupLabels, isSubtype, type Stage, stageLabels, type ToolCounts, toolMeans, type ToolTurn, type TraceStage, validTools } from './swe-tools.ts'
 import { isObject } from './workflow.ts'
 
 export { type Stage, stageLabels }
@@ -109,40 +109,17 @@ export function pairedCases(cases: SweCase[]) {
     isJudged(item.direct) && isJudged(item.platform))
 }
 
-export function stageMeans(paired: ReturnType<typeof pairedCases>) {
-  const measured = paired.filter(item => item.direct.stages?.length && item.platform.stages?.length)
-  const tools = measured.flatMap(item => {
-    const direct = item.direct.tool_counts, platform = item.platform.tool_counts
-    return direct && platform ? [{ direct, platform }] : []
-  })
-  const count = measured.length
-  function mean(side: 'direct' | 'platform', stage?: string) {
-    const outcomes = measured.map(item => item[side])
-    const rows = outcomes.flatMap(row => row.stages ?? []).filter(row => !stage || row.stage === stage)
-    if (!rows.length) return null
-    const sum = (field: keyof Omit<Stage, 'stage'>) => rows.reduce((n, row) => n + row[field], 0)
-    const input = sum('input_tokens'), output = sum('output_tokens'), cached = sum('cached_input_tokens')
-    const elapsed = stage ? sum('elapsed_ms') : outcomes.reduce((n, row) => n + row.elapsed_ms, 0)
-    return {
-      responses: sum('responses') / count, elapsed: elapsed / count,
-      input: input / count, cached: cached / count, hitRate: input ? cached / input : null,
-      uncached: (input - cached) / count, output: output / count, total: (input + output) / count,
-    }
-  }
-  function toolMean(kind: keyof ToolCounts) {
-    if (!tools.length) return null
-    const average = (side: 'direct' | 'platform') =>
-      tools.reduce((sum, item) => sum + item[side][kind], 0) / tools.length
-    return { direct: average('direct'), platform: average('platform') }
-  }
-  const rows = (Object.keys(stageLabels) as Stage['stage'][]).map(stage => ({
-    label: stageLabels[stage], direct: mean('direct', stage), platform: mean('platform', stage),
-    tools: stage === 'mixed' || stage === 'final' ? null : toolMean(stage),
-  }))
+type Usage = Omit<Stage, 'responses'> & { responses?: number }
+export function usageMean(rows: Usage[], count: number, elapsedMs?: number) {
+  if (!rows.length || !count) return null
+  const sum = (field: keyof Omit<Stage, 'stage' | 'responses'>) =>
+    rows.reduce((n, row) => n + row[field], 0)
+  const responses = rows.reduce((n, row) => n + (row.responses ?? 1), 0)
+  const input = sum('input_tokens'), output = sum('output_tokens'), cached = sum('cached_input_tokens')
   return {
-    count, toolCount: tools.length,
-    rows: rows.filter(row => row.direct || row.platform || row.tools),
-    overall: { label: '全程', direct: mean('direct'), platform: mean('platform'), tools: toolMean('total') },
+    responses: responses / count, elapsed: (elapsedMs ?? sum('elapsed_ms')) / count,
+    input: input / count, cached: cached / count, hitRate: input ? cached / input : null,
+    uncached: (input - cached) / count, output: output / count, total: (input + output) / count,
   }
 }
 
@@ -150,9 +127,12 @@ export function toolComparison(paired: ReturnType<typeof pairedCases>) {
   const traced = paired.filter(item => item.direct.tool_trace && item.platform.tool_trace)
   const direct = traced.flatMap(item => item.direct.tool_trace ?? [])
   const platform = traced.flatMap(item => item.platform.tool_trace ?? [])
+  const all = [...direct, ...platform].flatMap(turn => turn.responses.flatMap(row => row.tools))
+  const mixedVersions = all.some(tool => !tool.subtypes) && all.some(tool => tool.subtypes)
   function summary(stage: TraceStage) {
     if (!traced.length || stage === 'mixed' || stage === 'final') return null
-    return { direct: toolMeans(direct, stage, traced.length), platform: toolMeans(platform, stage, traced.length) }
+    const comparable = !mixedVersions || !(isSubtype(stage) || Object.hasOwn(groupLabels, stage))
+    return { direct: toolMeans(direct, stage, traced.length), platform: toolMeans(platform, stage, traced.length), comparable }
   }
   return { traceCount: traced.length, summary }
 }
