@@ -101,6 +101,8 @@ def invoke_role(
     """按路由核准的单次权限调用角色。完整输入由模型适配器在动态提示词就绪后核算。"""
     # Agent 会给未编号的消息补 ID。保留历史来源编号，避免把临时编号带到下一角色。
     state: InputAgentState = {"messages": [item.model_copy() for item in history]}
+    # 只从本轮宿主组装的计划判断测试范围。历史、任务标题和模型自由文本不参与。
+    development = material.get("development") if phase == "test" and material else None
     if material is not None:
         context = _TaskContext(
             **(context or ProjectContext()).model_dump(), focus=_extract_task_focus(material)
@@ -116,6 +118,8 @@ def invoke_role(
                 "jobpilot_request_id": request_id,
                 "jobpilot_phase": phase,
                 "jobpilot_execution_role": execution_role,
+                "jobpilot_single_development": isinstance(development, list)
+                and len(development) == 1,
             }
         }
     ) as current:

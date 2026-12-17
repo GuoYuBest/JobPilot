@@ -102,6 +102,8 @@ print(result["messages"][-1].content)
 
 ## 使用边界
 
+独立测试调用通过 LangChain 的 `set_config_context` 传入 `jobpilot_single_development`。仅当宿主在本步提供的 `development` 列表恰有一个开发项时置真。该值每次调用重新计算，只供 [CLI 适配器](../development/codex_model.py)选择验证指引，不从用户原话、历史或项目资料推断，不影响权限或验收标准。
+
 - [get_agent](role_agents.py) 接受 `Role` 成员或上表的调用标识。首次使用时通过 LangChain 的 `create_agent` 创建角色，使用 `with_listeners` 接入[开发 LLM 日志](../logger/README.md)。Pydantic 校验请求上下文，项目代码只负责选择文档、限制读取范围和管理角色实例。
 - 模块用锁保证同一进程内每个角色只初始化一次。不同角色可以共享模型，也可以分别使用不同模型。重复获取同一角色时须传入首次绑定的模型对象，换用其他对象会抛出 `ValueError`。
 - 模块不在单例中保存项目文档或会话历史。对话只接受用户消息和助手历史消息，调用方按需提供代码片段与验证记录。项目资料会随系统消息交给所选模型，只能使用获准提供给该模型的资料。禁止从用户输入直接构造项目路径。

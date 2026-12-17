@@ -63,6 +63,18 @@ def test_verified_locations_only_requested_in_feasibility() -> None:
         assert "仓库相对路径和符号" not in other
 
 
+def test_single_test_item_preferred_only_for_compatible_checks_in_new_plans() -> None:
+    rule = "优先合为一个测试项"
+    start, end = TASK_BREAKDOWN_RULES.split(rule)
+    assert "同一授权和环境下能一并完成的独立验证" in start
+    assert "逐点覆盖全部验收条件" in end
+    assert "授权或环境不同" in end and "需隔离、分阶段或分别验收" in end
+    assert "超出字段限制或漏项，则分列" in end
+    assert "每个独立测试项都依赖全部开发项" in end
+    assert "所有测试通过后才由宿主安排只读审查" in end
+    assert all(rule not in prompt for prompt in (REQUIREMENT_RULES, *ROLE_PROMPTS.values()))
+
+
 def test_roles_share_project_prefix_and_keep_role_instructions_separate(
     tmp_path: Path, observed_model: tuple[FakeListChatModel, Mock]
 ) -> None:

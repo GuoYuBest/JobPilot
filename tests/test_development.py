@@ -319,6 +319,9 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
         assert full.count(escape(location)) == int(index >= 2)
         assert full.count("document.feasibility") == int(index >= 3)
         assert ("合并互不依赖的只读查询" in full) == (index == 1 or index >= 3)
+        assert ("直接返回一份完整 JSON" in full) == (index > 0)
+        assert ("逐项核对退出状态和结果" in full) == (index in (3, 4))
+        assert ("单个开发项先一起核对" in full) == (index == 4)
         if index == 0:
             continue
         assert c["shared"] == common
@@ -2611,6 +2614,45 @@ def test_grouped_delivery_preserves_acceptance_with_fewer_developer_calls(
         assert saved and saved.state.breakdown == original and saved.state.repair_rounds == 0
 
 
+@pytest.mark.parametrize("together", [False, True])
+def test_test_plan_preserves_coverage_and_independent_review(cli: Mock, together: bool) -> None:
+    """模拟两种合法拆分，调度器必须原样执行，不能自行跳过已计划的验证。"""
+    checks = ("正常筛选", "空结果与查询超时")
+    groups = ["、".join(checks)] if together else list(checks)
+    testing = [
+        {
+            **_BACKEND_TASK,
+            "role": Role.TEST_ENGINEER,
+            "title": title,
+            "acceptance": title,
+            "dependsOn": [1],
+        }
+        for title in groups
+    ]
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _plan(_BACKEND_TASK, *testing),
+        _completed("接口已完成"),
+        *[_PASSED for _ in testing],
+        _AUDIT,
+    )
+    result = run_development(ChatRequest(text="实现并验证筛选接口"), execute=True)
+    assert result.status == "routed" and result.request_id and result.breakdown
+    assert [item.acceptance for item in result.breakdown.tasks[1:]] == groups
+    saved = get_development_task(result.request_id)
+    assert saved and saved.state.review and saved.state.review.status == "completed"
+    assert len(saved.state.reports) == 1 + len(groups)
+    prompts = [call.kwargs["input"].decode() for call in cli.call_args_list]
+    assert len(prompts) == (6 if together else 7)
+    assert [i for i, text in enumerate(prompts) if "优先合为一个测试项" in text] == [2]
+    for title, prompt in zip(groups, prompts[4:-1], strict=True):
+        assert title in prompt and "本次为独立测试" in prompt
+        assert "单个开发项先一起核对" in prompt and "逐项核对退出状态和结果" in prompt
+    assert "只读核对本轮需求" in prompts[-1] and "逐项核对退出状态和结果" not in prompts[-1]
+
+
 def test_breakdown_preserves_separate_deliveries_and_external_dependencies(cli: Mock) -> None:
     """前端切换必须位于两次后端变更之间，合并首尾会成环。"""
     backend, frontend = Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER
@@ -3468,6 +3510,15 @@ def test_independent_test_and_review_share_rounds_and_retest_all(
     assert "private-first-change" in prompts[4] and "接口完成" not in prompts[4]
     assert '"acceptance_ref": "task.acceptance"' in prompts[5]
     assert "private-page-criterion" not in prompts[3]
+    assert [i for i, text in enumerate(prompts) if "逐开发项匹配验收点" in text] == [
+        5,
+        6,
+        9,
+        10,
+        13,
+        14,
+    ]
+    assert all("单个开发项先一起核对" not in text for text in prompts)
     for index in (5, 6, 9, 10, 11, 13, 14, 15):
         assert "private-page-criterion" in prompts[index]
         assert "private-first-change" not in prompts[index]
@@ -3767,6 +3818,9 @@ def test_chat_test_only_does_not_grant_development_or_claim_delivery(
     result = run_development(ChatRequest(text="只运行接口测试，不改存储"), execute=True)
     assert result.status == "routed" and result.roles == (Role.TEST_ENGINEER,)
     assert json.loads(result.model_dump_json())["breakdown"]["tasks"][0]["dependsOn"] == []
+    prompt = cli.call_args_list[-1].kwargs["input"].decode()
+    assert "逐项核对退出状态和结果" in prompt and "单独测试的 handoff" in prompt
+    assert "逐开发项匹配验收点" not in prompt and "单个开发项先一起核对" not in prompt
     _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write"])
     batch = EventFeed(tmp_path).read()
     assert batch and batch[2].workflows

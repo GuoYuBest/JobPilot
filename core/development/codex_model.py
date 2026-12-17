@@ -69,6 +69,10 @@ _FINDINGS = (
     "其他结论的 defects 必须为空数组。超时、缺少依赖或权限、证据不足、"
     "归属不明和结果未知均不得归为代码缺陷。不得指定角色、命令或授权。"
 )
+_VERIFY_TOGETHER = (
+    "同一轮发起环境兼容、互不依赖且无共享写入的验证，逐项核对退出状态和结果，"
+    "不得用末项成功覆盖失败。依赖、隔离或排障需要时分轮。"
+)
 
 
 @contextmanager
@@ -445,6 +449,24 @@ class CodexChatModel(BaseChatModel):
             )
         if output_model is ExecutionReport and self.role is Role.TEST_ENGINEER:
             instructions += "单独测试的 handoff 填 null。"
+        if can_write:
+            instructions += _VERIFY_TOGETHER
+            if output_model is IndependentTestReport:
+                if config.get("jobpilot_single_development") is True:
+                    instructions += (
+                        "单个开发项先一起核对差异、调用方和现有用例。"
+                        "按验收点复用现有测试，按要求补齐用例后集中运行。"
+                    )
+                else:
+                    instructions += (
+                        "逐开发项匹配验收点，仅在本次测试内合并条件相同且无需重复的共用检查，"
+                        "分别保留各项结论，返修后全部重测。"
+                    )
+        if output_model is not None:
+            instructions += (
+                "无需单独播报计划或进度。证据齐全或须停止时直接返回一份完整 JSON，"
+                "各字段简述所需事实，避免重复叙述，保留逐项依据和未完成项。"
+            )
         schema_text = (
             json.dumps(output_model.model_json_schema(mode="serialization"))
             if output_model is not None
