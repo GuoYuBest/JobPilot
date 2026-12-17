@@ -225,6 +225,9 @@ test('同一请求只展示一份原计划，流程更新时重读完整内容�
     })),
   }
   await pushWorkflow(progress, true)
+  assert.ok(!page.all('h2').some(heading => heading.textContent === '开发流程'))
+  assert.equal(page.all('h2').filter(heading => heading.textContent === '执行流程').length, 1)
+  assert.equal(page.all('button').filter(button => button.attributes.get('aria-current') === 'step').length, 1)
   const sections = page.all('summary').filter(row => /需求文档|子任务/.test(row.textContent))
   assert.equal(sections.length, 2)
   assert.deepEqual(panel().all('dt').map(item => item.textContent), ['具体目标', '范围与限制', '验收标准'])

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ClipboardList, RefreshCw } from 'lucide-react'
-import { PlanDetails } from './DevelopmentProgress'
+import { PlanDetails } from './PlanDetails'
 import { roleList } from './labels'
 import {
   actionNames,
@@ -140,7 +140,7 @@ function DecisionTimeline({ task }: { task: TaskView }) {
 }
 
 type Props = {
-  id: string; connection: string; pin: () => void; hidden: boolean
+  id: string; connection: string; pin: () => void; snapshot: ReturnType<typeof useTaskSnapshot>
   trace?: Trace; workflow?: Workflow | null
 }
 
@@ -158,11 +158,10 @@ function receiptNotice(task: TaskView, trace?: Trace) {
   return step + ' 的执行结果尚未确认。请核对原任务和工作区，勿重复执行。'
 }
 
-export function TaskPanel({ id, connection, pin, hidden, trace, workflow }: Props) {
+export function useTaskSnapshot(
+  id: string, connection: string, hidden: boolean, trace?: Trace, workflow?: Workflow | null,
+) {
   const [submitting, setSubmitting] = useState(false)
-  const [feedback, setFeedback] = useState<{ error: boolean; text: string }>()
-  const [confirmedRevision, setConfirmedRevision] = useState<number>()
-  const busy = useRef(false)
   const revision = useRef(0)
   const read = useCallback(async (signal: AbortSignal) => {
     const next = await readTask(id, signal)
@@ -171,9 +170,17 @@ export function TaskPanel({ id, connection, pin, hidden, trace, workflow }: Prop
     revision.current = next.revision
     return next
   }, [id])
-  const { data: task, failed, loading, refresh } = useTaskRead(
+  const snapshot = useTaskRead(
     read, pollDelay, connection + ':' + (trace?.status ?? ''), submitting || hidden, workflow,
   )
+  return { ...snapshot, submitting, setSubmitting }
+}
+
+export function TaskPanel({ id, connection, pin, trace, workflow, snapshot }: Props) {
+  const { data: task, failed, loading, refresh, submitting, setSubmitting } = snapshot
+  const [feedback, setFeedback] = useState<{ error: boolean; text: string }>()
+  const [confirmedRevision, setConfirmedRevision] = useState<number>()
+  const busy = useRef(false)
   const live = !failed && connection === 'connected' && trace?.id === id
     && (trace.state === 'running' || !!trace.idleSince)
   // 202 后短暂的 ready 仍可能允许 confirm，不能让连续点击再次启动规划。
@@ -208,7 +215,7 @@ export function TaskPanel({ id, connection, pin, hidden, trace, workflow }: Prop
   }
   return (
     <section
-      className="panel development-progress task-panel"
+      className="panel plan-details task-panel"
       aria-label="原任务进度"
       onFocus={pin}
       onPointerDown={pin}

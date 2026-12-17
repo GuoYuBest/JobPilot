@@ -16,14 +16,15 @@ import {
   X,
 } from 'lucide-react'
 import { History } from './History'
-import { DevelopmentProgress } from './DevelopmentProgress'
+import { PlanDetails } from './PlanDetails'
+import { executionFlow } from './execution-flow'
 import { CopyId, Details, Metrics, Quality, RequestOverview, StatePill } from './Details'
 import FlowPanel from './FlowPanel'
 import { LogPanel, allLogs, type LogFilter } from './LogPanel'
 import { entryName, exportLog } from './labels'
 import { mergeHistory, readRequestPin, requestHash, selectTrace } from './request-link'
-import { readTaskIds } from './task-api'
-import { TaskPanel } from './TaskPanel'
+import { readTaskIds, type TaskView } from './task-api'
+import { TaskPanel, useTaskSnapshot } from './TaskPanel'
 import { TodoList } from './TodoList'
 import { revealFromLog, type GroupModes } from './tool-groups'
 import type { Trace } from './trace'
@@ -36,20 +37,41 @@ const EvaluationPanel = lazy(() => import('./EvaluationPanel').catch(() => ({
   default: () => <main className="evaluation" role="alert">评测页面加载失败，请刷新浏览器。</main>,
 })))
 
-function RequestView({ trace, traces, workflow, hasTask }: {
-  trace: Trace; traces: Trace[]; workflow?: Workflow | null; hasTask: boolean
+type RequestProps = {
+  trace?: Trace; traces: Trace[]; workflow?: Workflow | null; hasTask: boolean
+}
+
+function RequestContent({ id, connection, hidden, pin, ...props }: RequestProps & {
+  id: string; connection: string; hidden: boolean; pin: () => void
+}) {
+  const { trace, hasTask, workflow } = props
+  const snapshot = useTaskSnapshot(id, connection, hidden || !hasTask, trace, workflow)
+  return <>
+    {hasTask && <TaskPanel id={id} connection={connection} trace={trace} workflow={workflow}
+      pin={pin} snapshot={snapshot} />}
+    {trace ? <RequestView {...props} trace={trace} task={hasTask ? snapshot.data : undefined}
+      connected={connection === 'connected' && (!hasTask || !snapshot.failed)} /> :
+      <div className="notice">当前日志窗口没有此任务的事件，仅显示已保存的任务资料。</div>}
+  </>
+}
+
+function RequestView({ trace, traces, workflow, hasTask, task, connected }: RequestProps & {
+  trace: Trace; task?: TaskView; connected: boolean
 }) {
   const [active, select] = useState<string>()
   const [modes, setModes] = useState<GroupModes>({})
   const [filters, setFilters] = useState(allLogs)
   const [expanded, setExpanded] = useState(false)
-  const selected =
-    trace.steps.find((s) => s.id === active) ??
-    trace.steps.find((s) => s.kind === 'agent' && s.state === 'running') ??
-    trace.steps.find((s) => s.calledAt) ??
-    trace.steps.find((s) => s.kind === 'agent') ??
-    trace.steps.find((s) => s.kind === 'intent') ??
-    trace.steps[0]
+  const flow = executionFlow(trace, workflow, task, connected)
+  const selected = flow.stages.find(s => s.id === active)
+    ?? trace.steps.find(s => s.id === active)
+    ?? flow.current
+    ?? flow.stages.find(s => s.calledAt)
+    ?? flow.stages.find(s => s.kind === 'intent')
+    ?? trace.steps[0]
+  const failure = trace.events.find(e => [
+    'agent.plan.failed', 'request.tracking.failed', 'request.failed', 'request.blocked', 'router.failed',
+  ].includes(e.event))
   function showLogs(filter: LogFilter) {
     setFilters(filter)
     const logs = document.getElementById('events')
@@ -67,18 +89,26 @@ function RequestView({ trace, traces, workflow, hasTask }: {
   return (
     <>
       <RequestOverview trace={trace} />
-      <DevelopmentProgress trace={trace} workflow={workflow} hasTask={hasTask} />
+      {failure && <div className="notice" role="status">{failure.message}</div>}
+      {workflow === null && <div className="notice" role="status">流程数据无效，当前仅显示可核对的记录。</div>}
+      {!hasTask && (workflow?.document || workflow?.tasks) && (
+        <section className="panel plan-details" aria-label="计划摘要">
+          <PlanDetails workflow={workflow} idleSince={trace.idleSince} />
+        </section>
+      )}
       <Metrics trace={trace} onErrors={() => showLogs({ level: 'errors', query: '' })} />
       <Quality key={trace.id} trace={trace} traces={traces} />
       <div className="workspace">
         <FlowPanel
+          flow={flow}
           trace={trace}
           selected={selected}
           select={select}
           modes={modes}
           change={(id, mode) => setModes((current) => ({ ...current, [id]: mode }))}
         />
-        <Details trace={trace} step={selected} seeLogs={() => showLogs({ ...allLogs, scope: selected.id })} />
+        <Details workflow={workflow} task={task} trace={trace} step={selected}
+          seeLogs={() => showLogs({ ...allLogs, scope: selected.id })} />
       </div>
       <LogPanel
         trace={trace}
@@ -291,23 +321,13 @@ export function Monitor() {
                 </div>
               )}
             </div>
-            {hasTask && (
-              <TaskPanel
-                id={current.id}
-                trace={trace}
-                workflow={workflow}
-                connection={connection}
-                hidden={!!page}
-                pin={() => {
-                  if (pinned === undefined) selectRequest(current.id)
-                }}
-              />
-            )}
-            {trace ? (
-              <RequestView trace={trace} traces={traces} workflow={workflow} hasTask={!!hasTask} />
-            ) : (
-              <div className="notice">当前日志窗口没有此任务的事件，仅显示已保存的任务资料。</div>
-            )}
+            <RequestContent
+              id={current.id} trace={trace} traces={traces} workflow={workflow}
+              hasTask={!!hasTask} connection={connection} hidden={!!page}
+              pin={() => {
+                if (pinned === undefined) selectRequest(current.id)
+              }}
+            />
           </>
         ) : pinned === null ||
           (pinned !== undefined && connection === 'connected' && !unavailable && index.data) ? (
@@ -355,10 +375,10 @@ export function Monitor() {
             在分类下新增子任务，或输入新分类。点击优先级或状态即可修改。未解决和解决中的任务按 P0 到 P2 排列，已解决的排在分类末尾。
             页面修改仅保存在本浏览器的当前端口，清除网站数据会丢失修改。清单不会触发开发或更改原任务。
           </p>
-          <h3>跟踪开发流程</h3>
+          <h3>跟踪执行流程</h3>
           <p>
             在 Codex
-            中提出需求。这里按请求编号自动显示后端返回的进度。点选阶段查看依据，展开需求文档或子任务核对内容。
+            中提出需求。这里按请求编号自动显示后端返回的进度。当前执行的节点会发光。点选角色查看阶段依据，拖动卡片调整位置，按序号和箭头核对先后。
             仅有日志时，未记录的环节保持未知。角色已回执不代表测试通过或完成交付。
           </p>
           <h3>查看一次开发请求</h3>

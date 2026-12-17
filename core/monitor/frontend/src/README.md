@@ -14,7 +14,7 @@
 - `labels.ts` 复用[监测 API](../../backend/README.md)校验过的字段和固定文案。页面优先展示 `tool_action`，其次为 `tool_name` 和工具类型。用 `trace.ts` 的配对结果在同请求、角色、轮次和编号内补全名称和操作。名称、操作或类型冲突时分开显示。没有编号时仅按类型配对，同类并发可能不准确。失败原因 `failure_reason` 仅展示在失败结果上。展示和搜索不会改写接口事件或导出内容，也不从文案推断需求和命令。
 - `tool-groups.ts` 在 `trace.ts` 配对后按所属阶段分组，截断窗口中缺少上级阶段的工具按调用方分开。React Flow 负责画布，分组和预览共用于流程图和时间线，避免把数十次调用平铺到一排。
 - `trace.test.ts`、`labels.test.ts` 和 `tool-groups.test.ts` 用虚构事件覆盖多角色中断、工具配对、窗口滚动、中文文案、搜索、分组展开、日志定位与旧数据。
-- `FlowPanel.tsx` 绘制只读流程图和时间线。`Details.tsx` 展示指标和选中节点。`LogPanel.tsx` 支持日志筛选和展开。样式按基础界面、流程画布和响应式布局拆分。
+- [FlowPanel.tsx](FlowPanel.tsx) 绘制可拖动的执行图和时间线。[Details.tsx](Details.tsx) 展示指标、选中节点和阶段依据。`LogPanel.tsx` 支持日志筛选和展开。样式按基础界面、流程画布和响应式布局拆分。
 - [quality.ts](quality.ts) 复用配对后的工具节点和脱敏事件，按角色、工具统计已确认结果，并计算首次退回后的模型用量及可见请求的首轮通过率。不会重复累计链耗时或缓存子项。[测试](quality.test.ts)覆盖未确认结果、旧记录、复测和不完整窗口。
 
 ## 问题清单
@@ -30,7 +30,7 @@
 ## 原任务与人工决定
 
 - [task-api.ts](task-api.ts) 使用浏览器 `fetch` 同源读取 [任务列表、详情与决定回执](../../backend/README.md#原任务人工决策)，禁止缓存和重定向。沿用 [workflow.ts](workflow.ts) 的角色、任务字段和依赖引用校验，额外核对任务库的 32 位十六进制编号、版本、可用操作、可空字段、授权要求和时间线。浏览器不计算执行顺序或授予角色权限。
-- [TaskPanel.tsx](TaskPanel.tsx) 与 [DevelopmentProgress.tsx](DevelopmentProgress.tsx) 共用 `PlanDetails`，每个请求只挂载一处。原任务按同版快照展示 `goal`、`scope`、`acceptance` 和原编号子任务，验收保留原文，旧圈号列表分条显示。无快照时保留脱敏流程摘要。流程阶段定位到现有明细，原任务待授权时自动展开。问题中的选项保留为纯文本，接口不返回回执正文。
+- [TaskPanel.tsx](TaskPanel.tsx) 与 [Monitor.tsx](Monitor.tsx) 共用 [PlanDetails.tsx](PlanDetails.tsx)，每个请求只挂载一处。原任务按同版快照展示 `goal`、`scope`、`acceptance` 和原编号子任务，验收保留原文，旧圈号列表分条显示。无快照时保留脱敏流程摘要。角色节点可定位到现有明细，原任务待授权时自动展开。问题中的选项保留为纯文本，接口不返回回执正文。
 - [development-progress.ts](development-progress.ts) 的 `planRows` 只用原任务 `completed_ids` 标记已保存的完成回执。实时记录中的请求、当前编号、角色、依赖和优先级一致时才显示运行提示。静默超时、已知停止原因、读取失败和连接中断时不推断运行或完成。
 - [use-task-read.ts](use-task-read.ts) 用 `AbortController` 丢弃旧读取。定期刷新编号索引，当前请求流程对象或请求状态变化时立即重读详情，拒绝版本回退。保留活动任务的定时核对，终态停止轮询。切换请求按编号重建面板，换版本清空答复草稿，令牌变化后重新勾选授权。刷新或连接恢复只读原任务。暂停事件流不会暂停任务。
 - 表单只提交当前版本的允许操作。令牌仅放在同源 POST 的 `X-JobPilot-Decision` 头。提交期间禁用按钮，确认返回 202 后重新核对进度。失败时不回显原始错误，版本冲突、网络中断或回执不符时只重读，绝不重发。人工时间线来自任务库，事件日志仍由 `exportLog` 仅导出 `trace.events`。
@@ -43,7 +43,9 @@ Node 的类型擦除不支持 TSX，也没有浏览器 DOM。[测试页面](moni
 
 ## 流程数据契约
 
-[DevelopmentProgress.tsx](DevelopmentProgress.tsx) 在原请求概览下方展示开发流程，复用 `StatusIcon`、`roleName`、`stateText` 和明暗主题。点选阶段可固定查看依据，点「跟随进度」恢复自动定位。需求和任务使用原生 `details` 展开，所有正文按文本渲染。
+[execution-flow.ts](execution-flow.ts) 将同一请求的事件、流程和原任务汇总到一组节点。请求视图与任务面板共享 `useTaskSnapshot`，不额外轮询。按首次调用和剩余任务顺序排列角色，重复调用保留回向关系。计划项不补造事件、时间或回执。流程图和时间线共用当前步骤，点选查看与执行高亮分开。需求和任务使用原生 `details` 展开，所有正文按文本渲染。
+
+画布复用 React Flow 的 `Handle`、`onNodesChange` 和 `fitView`。连线以节点编号和固定端点关联，已知卡片尺寸随受控节点一起传入，避免实时刷新丢失端点。React Flow 不约束业务列顺序，`spaceColumns` 只补充最小列距，拖动位置仅在本次查看期间有效。浏览器布局不涉及 LangChain 模型或回调，直接复用现有日志与回执。
 
 [development-progress.ts](development-progress.ts) 复用 `buildTraces` 的意图、角色节点和结束状态。仅有日志时，开发和测试按执行意图、本次授权、实际调用及各自唯一的执行回执确认「已回执」。只读审查还须见到分派成功才标记「已答复」。不从模型耗时、请求摘要、实例创建或角色顺序生成需求、任务、优先级或交付结论。
 
@@ -62,4 +64,4 @@ Node 的类型擦除不支持 TSX，也没有浏览器 DOM。[测试页面](moni
 
 继续消费 [LangChain 监听器](../../../logger/langchain_events.py) 通过 `Runnable.with_listeners` 和 `Run.latency` 产生的事件和耗时。`langchain-core` 1.9.5 的 `Runnable.astream_events` 会执行链，流中可含输入和输出，无法用于浏览器只读观察。这里不涉及提示词、文档加载、HTML 解析、转换、切分、检索或模型调用。
 
-[回归测试](development-progress.test.ts) 使用虚构日志和可选流程数据检查跨请求隔离、回执、只读角色、错误、快照替换和增量更新。桌面操作见[查看开发流程](../README.md#查看开发流程)。
+[阶段测试](development-progress.test.ts)和[执行图测试](execution-flow.test.ts)使用虚构日志和可选流程数据检查跨请求隔离、回执、只读角色、错误、快照替换、增量更新、返工顺序、当前步骤和拖动间距。桌面操作见[查看执行流程](../README.md#查看执行流程)。

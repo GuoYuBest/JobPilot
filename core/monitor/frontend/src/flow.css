@@ -27,6 +27,46 @@
 }
 .graph-wrap .react-flow__handle {
   opacity: 0;
+  pointer-events: none;
+}
+.graph-wrap .react-flow__edges svg {
+  overflow: visible;
+}
+.graph-wrap .react-flow__edge-path {
+  stroke-linecap: round;
+}
+.flow-current {
+  display: inline-flex;
+  gap: 7px;
+  align-items: center;
+  margin: 0 auto 0 12px;
+  padding: 4px 10px;
+  border-radius: 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--primary);
+  background: var(--accent);
+}
+.flow-current::before {
+  content: '';
+  background: currentColor;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.flow-current.stale {
+  color: var(--amber);
+  background: var(--amber-bg);
+}
+.node-evidence {
+  display: contents;
+}
+.plan-links {
+  display: flex;
+  gap: 14px;
+  padding: 6px 16px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
 }
 .graph-wrap .react-flow__attribution {
   background: transparent;
@@ -84,6 +124,8 @@
   background: var(--hover);
 }
 .stage {
+  position: relative;
+  cursor: grab;
   pointer-events: auto;
   width: 100%;
   height: 100%;
@@ -126,6 +168,13 @@
 .stage strong {
   font-size: 14px;
 }
+.stage strong .node-order {
+  font: 600 11px var(--mono);
+  color: var(--muted);
+}
+.stage:active {
+  cursor: grabbing;
+}
 .stage small {
   font-size: 12px;
   color: var(--sub);
@@ -150,6 +199,40 @@
 .stage.active .step-icon.agent {
   color: var(--card);
   background: var(--primary);
+}
+.stage.live, .timeline .step-row.live {
+  border-color: var(--primary);
+  background: linear-gradient(135deg, var(--accent), var(--card) 80%);
+  box-shadow: inset 0 0 0 1px var(--primary), 0 0 12px #695cf74d;
+}
+.stage.live::before {
+  content: '';
+  pointer-events: none;
+  position: absolute;
+  inset: -4px;
+  border-radius: 15px;
+  border: 2px solid color-mix(in srgb, var(--primary) 60%, transparent);
+  box-shadow: -3px 0 13px #8562ff80, 3px 0 13px #27beff70;
+}
+.stage.live small {
+  color: var(--primary);
+  font-weight: 600;
+}
+.stage.stale, .timeline .step-row.stale {
+  border-color: var(--amber);
+  background: var(--amber-bg);
+}
+.stage.stale small {
+  color: var(--amber);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .stage.live::before, .flow-current.live::before {
+    animation: progress-glow 1.9s ease-in-out infinite;
+  }
+}
+@keyframes progress-glow {
+  0%, 100% { opacity: .48; transform: scale(1); }
+  50% { opacity: 1; transform: scale(1.035); }
 }
 .timeline {
   overflow: auto;
@@ -250,11 +333,16 @@
 }
 .graph-wrap .tool-group:not(.open) .tool-toggle {
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: 16px 1fr auto;
   height: 58px;
   text-align: left;
-  gap: 0 6px;
+  gap: 0 4px;
+  white-space: nowrap;
   padding-block: 6px;
+}
+.graph-wrap .tool-group:not(.open) .tool-toggle strong {
+  grid-area: 1/2/2/4;
+  padding-right: 16px;
 }
 .graph-wrap .tool-group:not(.open) .tool-total {
   grid-area: 2/1/3/3;
@@ -265,6 +353,7 @@
   grid-area: 2/3;
 }
 .graph-wrap .tool-group:not(.open) .tool-toggle svg:last-child {
+  grid-area: 1/3;
   justify-self: end;
 }
 .graph-wrap .tool-group {

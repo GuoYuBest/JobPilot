@@ -82,14 +82,14 @@ export const projectTodos: Todo[] = [
       note: '显示服务版本与启动时间，方便识别仍在使用旧代码的实例。',
     },
     {
-      id: 'stages', priority: 'P1', status: 'open',
+      id: 'stages', priority: 'P1', status: 'done',
       title: '按阶段合并开发流程和执行流程',
-      note: '在同一条流程里查看需求、开发、测试、审查和交付，减少上下对照。',
+      note: '已合并到执行流程。角色节点显示当前进度和阶段依据，拖动保留序号、连线和工具分组。',
     },
     {
       id: 'stage-details', priority: 'P1', status: 'active',
       title: '从阶段展开 Agent、工具调用和节点详情',
-      note: '已有工具分组和节点详情，尚需把每次调用关联到对应的开发阶段。',
+      note: '角色节点已关联阶段依据和工具分组，尚需区分同一角色在不同轮次的每次调用。',
     },
     {
       id: 'todo-storage', priority: 'P1', status: 'open', stage: 'evaluation',

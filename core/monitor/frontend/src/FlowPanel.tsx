@@ -12,6 +12,7 @@ import {
   type Edge,
   type Node,
   type NodeProps,
+  type NodeChange,
 } from '@xyflow/react'
 import {
   Activity,
@@ -27,6 +28,7 @@ import {
   Minimize2,
   Minus,
   Plus,
+  RotateCcw,
   Scan,
   Send,
   ShieldMinus,
@@ -36,6 +38,7 @@ import {
   X,
 } from 'lucide-react'
 import { clockTime, duration, stepCaption, stepTitle, stateText, toolCaller } from './labels'
+import { spaceColumns, stride, type ExecutionFlow, type FlowStep, type Positions } from './execution-flow'
 import {
   groupTools,
   previewSize,
@@ -67,9 +70,18 @@ export function StepIcon({ step }: { step: Step }) {
 }
 
 type Props = { trace: Trace; selected: Step; select: (id: string) => void }
-type StageNode = Node<{ step: Step; caption: string; active: boolean; select: () => void }, 'stage'>
+type StageNode = Node<{
+  step: FlowStep; caption: string; active: boolean; order: number; select: () => void
+}, 'stage'>
 type GroupProps = Props & { group: ToolGroup; display: Display; change: (mode: Display) => void }
 type GroupNode = Node<GroupProps, 'tools'>
+
+function captionFor(step: FlowStep, trace: Trace) {
+  if (step.activity === 'stale') return '待核实 · 暂无新进展'
+  if (step.activity === 'live') return '正在执行'
+  if (!step.events.length) return '计划参与 · 未见调用'
+  return stepCaption(step, trace)
+}
 
 function Stage({ data }: NodeProps<StageNode>) {
   const { step, caption, active, select } = data
@@ -78,12 +90,15 @@ function Stage({ data }: NodeProps<StageNode>) {
   const description = [stepTitle(step), status, caption, time].filter(Boolean).join(' · ')
   return (
     <>
-      <Handle type="target" position={Position.Left} />
+      <Handle type="target" id="in" position={Position.Left} />
+      <Handle type="source" id="return" position={Position.Top} style={{ left: '38%' }} />
+      <Handle type="target" id="retry" position={Position.Top} style={{ left: '62%' }} />
       <button
         type="button"
-        className={`stage ${step.kind} ${step.state} ${active ? 'active' : ''}`}
+        className={`stage ${step.kind} ${step.state} ${active ? 'active' : ''} ${step.activity ?? ''}`}
         onClick={select}
         aria-pressed={active}
+        aria-current={step.activity === 'live' ? 'step' : undefined}
         title={description}
         aria-label={description}
       >
@@ -93,6 +108,7 @@ function Stage({ data }: NodeProps<StageNode>) {
           <StatusIcon state={step.state} />
         </span>
         <strong>
+          <span className="node-order">{String(data.order).padStart(2, '0')}</span>
           <span>{stepTitle(step)}</span>
         </strong>
         <small>
@@ -105,22 +121,23 @@ function Stage({ data }: NodeProps<StageNode>) {
   )
 }
 
-function StepRow({ step, trace, selected, select }: Props & { step: Step }) {
+function StepRow({ step, trace, selected, select }: Props & { step: FlowStep }) {
   const title = stepTitle(step)
-  const caption = stepCaption(step, trace)
-  const item = step.events[0].item_id
+  const caption = captionFor(step, trace)
+  const item = step.events[0]?.item_id
   const description = [clockTime(step.startedAt), title, caption, item, duration(step.elapsedMs)]
     .filter(Boolean)
     .join(' · ')
   return (
     <button
-      className={'step-row ' + step.state}
+      className={`step-row ${step.state} ${step.activity ?? ''}`}
+      aria-current={step.activity === 'live' ? 'step' : undefined}
       aria-pressed={step.id === selected.id}
       aria-label={description}
       title={description}
       onClick={() => select(step.id)}
     >
-      <time>{clockTime(step.startedAt)}</time>
+      <time>{clockTime(step.startedAt) || '—'}</time>
       <StatusIcon state={step.state} />
       <span className="timeline-label">
         <strong>{title}</strong>
@@ -196,65 +213,85 @@ function ToolBranch({ data }: NodeProps<GroupNode>) {
 }
 
 const nodeTypes = { stage: Stage, tools: ToolBranch }
-const fit = { padding: { x: '4%', top: '16px', bottom: '48px' }, maxZoom: 1.25 } as const
+const fit = { padding: { x: '4%', top: '44px', bottom: '48px' }, maxZoom: 1.25 } as const
 const width = 144
-const stride = 178
 
-function layout({ trace, selected, select }: Props, groups: GroupProps[]) {
-  const stages = trace.steps.filter((step) => step.kind !== 'tool')
+function layout({ trace, selected, select }: Props, groups: GroupProps[], flow: ExecutionFlow, positions: Positions) {
+  const { stages } = flow
   const nodes: (StageNode | GroupNode)[] = []
   const edges: Edge[] = []
   stages.forEach((step, i) => {
+    const position = positions[step.id]
     nodes.push({
       id: step.id,
       type: 'stage',
-      position: { x: i * stride, y: 0 },
+      position,
       width,
       height: 116,
+      // 受控节点随事件更新重建。传入卡片的已知尺寸，保留 React Flow 的连接端点。
+      measured: { width, height: 116 },
       data: {
         step,
-        caption: stepCaption(step, trace),
+        order: i + 1,
+        caption: captionFor(step, trace),
         active: selected.id === step.id,
         select: () => select(step.id),
       },
     })
     if (i > 0) {
+      const previous = nodes[i - 1]
+      const color = step.activity === 'live' ? 'var(--primary)' : 'var(--edge)'
       edges.push({
-        id: 'edge-' + i,
-        source: stages[i - 1].id,
+        id: previous.id + '->' + step.id,
+        source: previous.id,
         target: step.id,
         sourceHandle: 'next',
-        type: 'straight',
-        style: { stroke: 'var(--edge)', strokeWidth: 1.8 },
-        markerEnd: { type: MarkerType.ArrowClosed, color: 'var(--edge)', width: 14, height: 14 },
+        targetHandle: 'in',
+        type: 'smoothstep',
+        style: { stroke: color, strokeWidth: 2.2 },
+        markerEnd: { type: MarkerType.ArrowClosed, color, width: 13, height: 13 },
       })
     }
   })
+  for (const { source, target } of flow.returns) {
+    edges.push({
+      id: 'return:' + source + '->' + target, source, target,
+      sourceHandle: 'return', targetHandle: 'retry', type: 'smoothstep',
+      style: { stroke: 'var(--amber)', strokeWidth: 2, strokeDasharray: '5 4' },
+      markerEnd: { type: MarkerType.ArrowClosed, color: 'var(--amber)', width: 13, height: 13 },
+    })
+  }
   // 工具只按所属阶段占一列。限制可见行高，展开全部时在组内滚动，画布不随调用数增长。
   if (!groups.length) return { nodes, edges }
   const gap = 14
   const span = (stages.length - 1) * stride + width
   const columns = groups.map((data) => {
-    const parent = nodes.find((n) => n.id === data.group.parentId)
+    const index = nodes.findIndex((n) => n.id === data.group.parentId)
+    const parent = nodes[index]
     return {
       data,
-      center: parent ? parent.position.x + width / 2 : span / 2,
-      width: data.display === 'closed' ? 164 : 324,
+      center: parent ? index * stride + width / 2 : span / 2,
+      offsetX: parent ? parent.position.x - index * stride : 0,
+      offsetY: parent?.position.y ?? 0,
+      width: data.display === 'closed' ? 180 : 324,
     }
   }).sort((a, b) => a.center - b.center)
   const total = columns.reduce((sum, col) => sum + col.width + gap, -gap)
   const center = columns.reduce((sum, col) => sum + col.center, 0) / columns.length
   let x = total > span ? (span - total) / 2 : Math.max(0, Math.min(span - total, center - total / 2))
-  for (const { data, width: columnWidth } of columns) {
+  for (const { data, width: columnWidth, offsetX, offsetY } of columns) {
     const { group, display } = data
     const count = group.tools.length
     const rows = Math.min(count, previewSize) + (count > previewSize ? 1 : 0)
+    const height = display === 'closed' ? 60 : 42 + rows * 34
     nodes.push({
       id: group.id,
       type: 'tools',
-      position: { x, y: stages.length ? 144 : 0 },
+      position: { x: x + offsetX, y: stages.length ? 150 + offsetY : 0 },
+      draggable: false,
       width: columnWidth,
-      height: display === 'closed' ? 60 : 42 + rows * 34,
+      height,
+      measured: { width: columnWidth, height },
       data,
     })
     x += columnWidth + gap
@@ -272,7 +309,7 @@ function layout({ trace, selected, select }: Props, groups: GroupProps[]) {
   return { nodes, edges }
 }
 
-function ZoomControls({ layoutKey }: { layoutKey: string }) {
+function ZoomControls({ layoutKey, reset }: { layoutKey: string; reset: () => void }) {
   const { zoomIn, zoomOut, fitView } = useReactFlow()
   const { zoom } = useViewport()
   const size = useStore((s) => s.width + 'x' + s.height)
@@ -292,20 +329,41 @@ function ZoomControls({ layoutKey }: { layoutKey: string }) {
       <button title="适应画布" aria-label="适应画布" onClick={() => void fitView(fit)}>
         <Scan size={16} />
       </button>
+      <button title="恢复节点布局" aria-label="恢复节点布局" onClick={reset}>
+        <RotateCcw size={15} />
+      </button>
     </Panel>
   )
 }
 
-function Canvas({ groups, ...props }: Props & { groups: GroupProps[] }) {
-  const { nodes, edges } = layout(props, groups)
-  const layoutKey = nodes.map((n) => [n.id, n.width, n.height].join(':')).join('|')
+function Canvas({ groups, flow, positions, move, ...props }: Props & {
+  groups: GroupProps[]; flow: ExecutionFlow; positions: Positions; move: (positions: Positions) => void
+}) {
+  const ids = flow.stages.map(s => s.id)
+  const { nodes, edges } = layout(props, groups, flow, spaceColumns(ids, positions))
+  const origin = useRef<Positions | null>(null)
+  const [reset, setReset] = useState(0)
+  const layoutKey = reset + nodes.map((n) => [n.id, n.width, n.height].join(':')).join('|')
+  function onNodesChange(changes: NodeChange[]) {
+    for (const change of changes) {
+      if (change.type !== 'position' || !change.position || !ids.includes(change.id)) continue
+      const start = origin.current ?? positions
+      move(spaceColumns(ids, { ...start, [change.id]: change.position }, change.id))
+    }
+  }
   return (
     <ReactFlow
       nodes={nodes}
       edges={edges}
       nodeTypes={nodeTypes}
-      nodesDraggable={false}
+      onNodesChange={onNodesChange}
+      onNodeDragStart={() => { origin.current = positions }}
+      onNodeDragStop={() => { origin.current = null; setReset(n => n + 1) }}
+      nodesDraggable
+      nodeDragThreshold={4}
+      autoPanOnNodeDrag={false}
       nodesConnectable={false}
+      edgesReconnectable={false}
       elementsSelectable={false}
       nodesFocusable={false}
       edgesFocusable={false}
@@ -320,15 +378,16 @@ function Canvas({ groups, ...props }: Props & { groups: GroupProps[] }) {
       aria-label="执行流程画布"
     >
       <Background color="var(--dot)" gap={16} size={1.1} />
-      <ZoomControls layoutKey={layoutKey} />
+      <ZoomControls layoutKey={layoutKey} reset={() => { move({}); setReset(n => n + 1) }} />
     </ReactFlow>
   )
 }
 
-type FlowProps = Props & { modes: GroupModes; change: (id: string, mode: Display) => void }
+type FlowProps = Props & { flow: ExecutionFlow; modes: GroupModes; change: (id: string, mode: Display) => void }
 
-export default function FlowPanel({ modes, change, ...props }: FlowProps) {
+export default function FlowPanel({ flow, modes, change, ...props }: FlowProps) {
   const { trace, selected } = props
+  const [positions, move] = useState<Positions>({})
   const groups = useMemo(() => groupTools(trace.steps), [trace])
   const cards: GroupProps[] = groups.map((group) => ({
     ...props,
@@ -360,6 +419,12 @@ export default function FlowPanel({ modes, change, ...props }: FlowProps) {
           <Workflow />
           执行流程
         </h2>
+        {flow.current && (
+          <button className={'flow-current ' + flow.current.activity}
+            title="跟随当前步骤" onClick={() => props.select('')} aria-live="polite">
+            {flow.current.activity === 'live' ? '当前' : '待核实'} · {stepTitle(flow.current)}
+          </button>
+        )}
         <div className="row">
           <div className="switch">
             <button onClick={() => setTimeline(false)} aria-pressed={!timeline}>
@@ -381,21 +446,24 @@ export default function FlowPanel({ modes, change, ...props }: FlowProps) {
       </div>
       {timeline ? (
         <div className="timeline">
-          {trace.steps.map((step) => {
-            if (step.kind !== 'tool') return <StepRow key={step.id} step={step} {...props} />
-            const card = cards.find(({ group }) => group.tools[0] === step)
-            return card && <ToolCalls key={card.group.id} {...card} />
-          })}
+          {flow.stages.map(step => (
+            <div key={step.id}>
+              <StepRow step={step} {...props} />
+              {cards.filter(card => card.group.parentId === step.id).map(card =>
+                <ToolCalls key={card.group.id} {...card} />)}
+            </div>
+          ))}
+          {cards.filter(card => !card.group.parentId).map(card => <ToolCalls key={card.group.id} {...card} />)}
         </div>
       ) : (
         <div className="graph-wrap">
-          <Canvas groups={cards} {...props} />
+          <Canvas groups={cards} flow={flow} positions={positions} move={move} {...props} />
         </div>
       )}
       {expanded && (
         <div className="focus-caption">
           <ListTree size={15} />
-          {stepTitle(selected)} · {stepCaption(selected, trace)} · {duration(selected.elapsedMs)}
+          {stepTitle(selected)} · {captionFor(selected, trace)} · {duration(selected.elapsedMs)}
         </div>
       )}
     </section>

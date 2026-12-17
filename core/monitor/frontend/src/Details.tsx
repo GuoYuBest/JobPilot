@@ -12,6 +12,10 @@ import {
 } from 'lucide-react'
 import { useState } from 'react'
 import { StatusIcon, StepIcon } from './FlowPanel'
+import { stepEvidence, type FlowStep } from './execution-flow'
+import { planDocument, showPlan } from './PlanDetails'
+import type { TaskView } from './task-api'
+import type { Workflow } from './workflow'
 import {
   callLabel,
   cliStatus,
@@ -34,7 +38,7 @@ import {
   toolList,
   toolType,
 } from './labels'
-import type { Step, Trace } from './trace'
+import type { Trace } from './trace'
 import { firstPass, rework, toolQuality } from './quality'
 
 export function CopyId({ id }: { id: string }) {
@@ -202,7 +206,12 @@ export function Metrics({ trace, onErrors }: { trace: Trace; onErrors: () => voi
   )
 }
 
-export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; seeLogs: () => void }) {
+export function Details({ trace, step, seeLogs, workflow, task }: {
+  trace: Trace; step: FlowStep; seeLogs: () => void; workflow?: Workflow | null; task?: TaskView
+}) {
+  const evidence = stepEvidence(step, trace, workflow)
+  const doc = planDocument(task, workflow)
+  const hasSubtasks = !!(task?.tasks ?? workflow?.tasks)?.length
   const events = step.events
   const last = events[events.length - 1]
   const first = events[0]
@@ -241,7 +250,7 @@ export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; se
           </div>
           <span className={'state ' + step.state}>
             <StatusIcon state={step.state} />
-            {stateText[step.state]}
+            {step.activity === 'stale' ? '待核实' : !events.length && !step.activity ? '计划参与' : stateText[step.state]}
           </span>
         </div>
         <dl>
@@ -318,8 +327,16 @@ export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; se
               <dd>{roleList(trace.calledRoles)}</dd>
             </>
           )}
-          <dt>{step.kind === 'agent' ? '首次记录' : '发生时间'}</dt>
-          <dd>{clockTime(step.startedAt)}</dd>
+          {evidence.map(row => (
+            <div className="node-evidence" key={row.key}>
+              <dt>{row.name}</dt>
+              <dd title={task && row.key === 'document' ? undefined : row.detail}>{row.label}</dd>
+            </div>
+          ))}
+          {step.startedAt && <>
+            <dt>{step.kind === 'agent' ? '首次记录' : '发生时间'}</dt>
+            <dd>{clockTime(step.startedAt)}</dd>
+          </>}
           {cli && (
             <>
               <dt>Codex CLI</dt>
@@ -382,7 +399,13 @@ export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; se
           )}
         </dl>
       </div>
-      <button className="related" onClick={seeLogs}>
+      {step.kind === 'agent' && (doc || hasSubtasks) ? (
+        <div className="plan-links">
+          {doc && <button className="link" onClick={() => showPlan('plan-document')}>需求文档</button>}
+          {hasSubtasks && <button className="link" onClick={() => showPlan('plan-tasks')}>子任务与回执</button>}
+        </div>
+      ) : null}
+      <button className="related" onClick={seeLogs} disabled={!events.length}>
         <FileText size={15} /> 查看相关日志 <ArrowDownToLine size={14} />
       </button>
     </section>

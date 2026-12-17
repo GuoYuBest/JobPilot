@@ -1,12 +1,10 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { FileText, ListOrdered, Route } from 'lucide-react'
-import { developmentProgress, planRows, visibleResult } from './development-progress'
-import { StatusIcon } from './FlowPanel'
+import { FileText, ListOrdered } from 'lucide-react'
+import { planRows, visibleResult } from './development-progress'
 import { roleName } from './labels'
 import type { TaskView } from './task-api'
-import type { Trace } from './trace'
-import { documentFields, type StageKey, type Workflow } from './workflow'
-import './development-progress.css'
+import { documentFields, type Workflow } from './workflow'
+import './plan-details.css'
 
 // 兼容旧计划的圈号清单，新版按原文换行。保留标号和每条验收原文。
 function Acceptance({ text }: { text: string }) {
@@ -75,16 +73,21 @@ function PlanSection({ id, title, authorization, children }: {
   </details>
 }
 
-export function PlanDetails({ task, workflow, idleSince, live }: {
-  task?: TaskView; workflow?: Workflow | null; idleSince?: string; live?: boolean
-}) {
+export function planDocument(task?: TaskView, workflow?: Workflow | null) {
   const doc = task
     ? { goal: task.goal ?? '', scope: task.scope ?? '', acceptance: task.acceptance ?? '' }
     : workflow?.document
+  return doc && Object.values(doc).some(value => value?.trim()) ? doc : undefined
+}
+
+export function PlanDetails({ task, workflow, idleSince, live }: {
+  task?: TaskView; workflow?: Workflow | null; idleSince?: string; live?: boolean
+}) {
+  const doc = planDocument(task, workflow)
   const tasks = task ? planRows(task, live ? workflow : undefined) : workflow?.tasks
   const authorization = task?.requires_execution_authorization ? task.revision : undefined
   return <>
-    {doc && Object.values(doc).some(value => value?.trim()) && (
+    {doc && (
       <PlanSection id="plan-document" authorization={authorization}
         title={<><FileText size={15} />需求文档{!task && ' · 脱敏摘要'}</>}>
         <RequirementDocument document={doc} />
@@ -103,85 +106,10 @@ export function PlanDetails({ task, workflow, idleSince, live }: {
   </>
 }
 
-export function DevelopmentProgress({ trace, workflow, hasTask }: {
-  trace: Trace; workflow?: Workflow | null; hasTask: boolean
-}) {
-  const [selected, select] = useState<StageKey>()
-  function showStage(key: StageKey) {
-    select(key)
-    const target = ['document', 'validation', 'enhancement'].includes(key) ? 'plan-document'
-      : ['breakdown', 'prioritization'].includes(key) ? 'plan-tasks' : undefined
-    const panel = target && document.querySelector<HTMLDetailsElement>('details#' + target)
-    if (panel) {
-      panel.open = true
-      panel.querySelector('summary')?.focus({ preventScroll: true })
-      panel.scrollIntoView({ block: 'start' })
-    }
-  }
-  const stages = developmentProgress(trace, workflow)
-  const current =
-    stages.find((item) => item.key === selected) ??
-    stages.find((item) => item.state === 'failed' || item.state === 'blocked') ??
-    stages.find((item) => item.stale) ??
-    stages.find((item) => item.state === 'running') ??
-    stages.filter((item) => item.state === 'success').at(-1) ??
-    stages[0]
-  const failure = trace.events.find((e) =>
-    [
-      'agent.plan.failed',
-      'request.tracking.failed',
-      'request.failed',
-      'request.blocked',
-      'router.failed',
-    ].includes(e.event),
-  )
-  return (
-    <section className="panel development-progress" aria-label="开发流程">
-      <div className="progress-heading">
-        <h2>
-          <Route />
-          开发流程
-        </h2>
-        {!workflow && (
-          <span role="status" className={workflow === null ? 'danger-text' : undefined}>
-            {workflow === null ? '流程数据无效，仅显示日志记录' : '仅收到日志，缺少记录的环节无法确认'}
-          </span>
-        )}
-        {selected && (
-          <button className="link" onClick={() => select(undefined)}>
-            跟随进度
-          </button>
-        )}
-      </div>
-      <ol className="stage-list" aria-label="处理阶段">
-        {stages.map((item) => (
-          <li key={item.key}>
-            <button
-              type="button"
-              aria-pressed={current.key === item.key}
-              aria-controls="stage-detail"
-              onClick={() => showStage(item.key)}
-            >
-              <strong>{item.name}</strong>
-              <span>
-                <StatusIcon state={item.state} />
-                {item.label}
-              </span>
-            </button>
-          </li>
-        ))}
-      </ol>
-      <div className="stage-detail" id="stage-detail" aria-live="polite">
-        <strong>{current.name}</strong> · {hasTask && current.key === 'document' && current.state === 'success'
-          ? '已生成需求文档，可在原任务中核对目标、范围与限制及验收标准。'
-          : current.detail}
-      </div>
-      {failure && (
-        <div className="notice" role="status">
-          {failure.message}
-        </div>
-      )}
-      {!hasTask && <PlanDetails workflow={workflow} idleSince={trace.idleSince} />}
-    </section>
-  )
+export function showPlan(id: 'plan-document' | 'plan-tasks') {
+  const panel = document.querySelector<HTMLDetailsElement>('details#' + id)
+  if (!panel) return
+  panel.open = true
+  panel.querySelector('summary')?.focus({ preventScroll: true })
+  panel.scrollIntoView({ block: 'start' })
 }
