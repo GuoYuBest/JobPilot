@@ -1,6 +1,7 @@
 """按原计划推进开发、独立测试、只读审查和有界修复。"""
 
 import logging
+import re
 from collections.abc import Callable, Iterator
 from typing import Literal
 
@@ -9,12 +10,13 @@ from core.logger.workflow_progress import Note
 from core.roles import Role
 
 from .development_flow import DevelopmentFlow
-from .execution_report import DevelopmentHandoff, ExecutionReport
+from .execution_report import CodeLocation, DevelopmentHandoff, ExecutionReport
 from .task_state import RepairBatch, TaskRecorder, TaskState
 from .work_plan import (
     DEVELOPERS,
     MAX_REPAIR_ROUNDS,
     IndependentTestReport,
+    RequirementDocument,
     ReviewReport,
     TaskBreakdown,
 )
@@ -113,12 +115,15 @@ def _add_locations(detail: dict[str, object], note: DevelopmentHandoff | None) -
 
 
 def _add_development_context(
-    material: dict[str, object], state: TaskState, plan: TaskBreakdown, number: int
+    material: dict[str, object],
+    state: TaskState,
+    plan: TaskBreakdown,
+    number: int,
+    latest: dict[int, DevelopmentHandoff],
 ) -> None:
     """只引用同一任务已确认的直接前置结果和本项历次修复，当前缺陷单独完整传递。"""
     dependencies = plan.tasks[number - 1].depends_on
     if dependencies:
-        latest = _latest_handoffs(state, plan)
         sources = []
         for i in dependencies:
             if note := latest.get(i):
@@ -167,16 +172,61 @@ def _reference_goal(detail: dict[str, object], goal: str) -> None:
         detail["title_ref"] = "document.goal"
 
 
+def _execution_document(
+    document: RequirementDocument, latest: dict[int, DevelopmentHandoff]
+) -> dict[str, object]:
+    """只移动可核验格式的末尾定位行。正文和旧文档保持原样，位置不能授权读取。"""
+    result = document.model_dump(exclude={"verdict", "questions"})
+    lines = document.feasibility.split("\n")
+    hints: list[tuple[str, CodeLocation]] = []
+    while len(lines) > 1 and len(hints) < 3:
+        fields = lines[-1].removesuffix("\r").split("|")
+        if len(fields) not in (3, 4) or fields[0] not in ("实现", "调用", "用例"):
+            break
+        line = None
+        if len(fields) == 4:
+            if not re.fullmatch(r"[1-9][0-9]{0,9}", fields[3]):
+                break
+            line = int(fields[3])
+        try:
+            location = CodeLocation(path=fields[1], symbol=fields[2], line=line, interface=None)
+        except ValueError:
+            break
+        hints.append((fields[0], location))
+        lines.pop()
+    if not hints:
+        return result
+    # 开发后行号可能变化，只对本角色实际获准接收的交接去重。
+    seen = {(loc.path, loc.symbol) for note in latest.values() for loc in note.locations}
+    locations = []
+    for kind, loc in reversed(hints):
+        key = (loc.path, loc.symbol)
+        if key not in seen:
+            locations.append({"kind": kind, **loc.model_dump(exclude_none=True)})
+            seen.add(key)
+    result["feasibility"] = "\n".join(lines).removesuffix("\r")
+    if locations:
+        result["locations"] = locations
+    return result
+
+
 def _next_step(state: TaskState, plan: TaskBreakdown) -> tuple[Role, Step, dict[str, object]]:
     assert state.document is not None
     number = state.task_id
     # TaskState 仅允许 ready 且 questions 为空的文档进入执行。
-    material: dict[str, object] = {
-        "document": state.document.model_dump(exclude={"verdict", "questions"})
-    }
     is_independent_test = number in plan.test_ids and bool(plan.developer_ids)
+    visible = (
+        plan.developer_ids
+        if number is None or is_independent_test
+        else plan.tasks[number - 1].depends_on
+    )
+    latest = (
+        {i: note for i, note in _latest_handoffs(state, plan).items() if i in visible}
+        if visible
+        else {}
+    )
+    material: dict[str, object] = {"document": _execution_document(state.document, latest)}
     if number is None or is_independent_test:
-        latest = _latest_handoffs(state, plan)
         criteria = {state.document.acceptance: "document.acceptance"}
         if number is not None:
             criteria.setdefault(plan.tasks[number - 1].acceptance, "task.acceptance")
@@ -203,7 +253,7 @@ def _next_step(state: TaskState, plan: TaskBreakdown) -> tuple[Role, Step, dict[
         task_data["acceptance_ref"] = "document.acceptance"
     material.update(id=number, task=task_data)
     if task.role in DEVELOPERS:
-        _add_development_context(material, state, plan, number)
+        _add_development_context(material, state, plan, number, latest)
     if state.pending_fixes:
         material["round"] = state.repair_rounds + 1
         material["defects"] = [

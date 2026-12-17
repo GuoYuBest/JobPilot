@@ -82,6 +82,7 @@ print(router.route("请设计一个品牌 Logo").message)
 
 [执行编排](plan_execution.py)复用原任务快照和角色消息，不增加模型调用。按接收角色限制材料，所有交接和缺陷均为待核实数据，不能授权或下达命令。
 
+- 从[项目经理](../roles/prompts/README.md#需求分析)的 `feasibility` 末尾按行提取最多三条实现、调用方或用例线索，移入参考消息的 `document.locations`。按路径和符号去重，同一位置优先保留接收角色可见的最新开发交接。可行性正文、未识别行和旧版自由文本原样保留，不改原任务文档。复用 Pydantic [CodeLocation](execution_report.py) 校验路径、符号及可选正整数行号，不据此访问文件、扩大检索或执行命令。LangChain 的消息合并无法判定角色依赖和定位版本，故在装配 `AIMessage` 前处理。见[格式及降级测试](../../tests/test_work_plan.py)与[跨角色验证](../../tests/test_development.py)。
 - 开发、修复、测试及审查的参考消息省去已核验的 `verdict=ready` 与空 `questions`。当标题与目标逐字相同且引用更短时，`title_ref` 指向同条消息的 `document.goal`。目标、范围、全部论证与验收条件仍保留，任务快照和人工确认内容不变。复用 Pydantic 的 `model_dump(exclude=...)` 和 LangChain 的 `AIMessage`。`trim_messages` 和 `merge_message_runs` 不能按任务字段判断等值引用。见[交接测试](../../tests/test_intent_router.py)。
 - 开发只接收直接依赖项最近一次已完成交接中的变化、自检摘要和代码位置。独立测试和审查接收各开发项的编号、标题、角色及验收条件，另从交接中只选取 `locations`，不附开发者的改动总结、自检结论、根因或复用记录。重复条件通过 `acceptance_ref` 引用文档、本测试项或已有开发项的验收原文。
 - 复用原任务回执的调度顺序，按开发项编号取最后一次完成且自检通过的交接。修复后以新回执为准。缺少定位的旧回执、空数组都不转发位置，不回退到旧版本。宿主不会据此访问文件。接收角色按当前工作区和授权自行核实，线索失效时独立查找，保留全部验收。

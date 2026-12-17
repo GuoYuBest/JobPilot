@@ -476,6 +476,37 @@ def test_workbench_missing_notice_only_for_confirmed_absence(rules_root: Path) -
         references(context)
 
 
+def test_plan_locations_follow_the_current_task_without_sharing_verdicts(cli: Mock) -> None:
+    feasibility = (
+        "筛选与调用方均需核实。\r\n实现|src/private-city.py|CityFilter.match|15"
+        "\r\n调用|src/service.py|list_cities\r\n用例|tests/test_city.py|test_empty|7"
+    )
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps({**_DOCUMENT, "feasibility": feasibility}),
+        _development_plan(_BACKEND_TASK),
+        _completed("开发完成", locations=[_LOCATION], verification="private-verification"),
+        _PASSED,
+        _AUDIT,
+    )
+    result = run_development("修改筛选并验证", execute=True)
+    assert result.status == "routed" and result.document
+    assert result.document.feasibility == feasibility
+    prompts = [call.kwargs["input"].decode() for call in cli.call_args_list]
+    assert len(prompts) == 6
+    assert "src/service.py" not in prompts[0] + prompts[1]
+    assert "实现|src/private-city.py" in prompts[2]
+    for index, prompt in enumerate(prompts[3:]):
+        assert prompt.count("筛选与调用方均需核实。") == 1
+        assert prompt.count("src/private-city.py") == 1
+        assert '"kind": "调用", "path": "src/service.py", "symbol": "list_cities"' in prompt
+        assert '"kind": "用例", "path": "tests/test_city.py", "symbol": "test_empty"' in prompt
+        assert ('"line": 15' in prompt) == (index == 0)
+        assert ('"line": 42' in prompt) == (index > 0)
+        assert "private-verification" not in prompt
+
+
 def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextStore) -> None:
     location = "src/filter.py <Filter> & caller"
     _set_replies(
@@ -532,8 +563,14 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
         assert (parts.schema_chars > 0) == (index != 0)
         assert full.count(escape(location)) == int(index >= 2)
         assert full.count("document.feasibility") == int(index >= 3)
+        assert ("同符号优先核实最新开发定位" in full) == (index >= 3)
+        assert ("独立核验本项全部验收条件" in full) == (index >= 3)
+        assert ("改动接口、调用方和用例" in full) == (index == 3)
         assert ("合并互不依赖的只读查询" in full) == (index == 1 or index >= 3)
+        assert ("一并核对差异、接口、调用方、用例和相关文档" in full) == (index == 1 or index >= 3)
         assert ("直接返回一份完整 JSON" in full) == (index > 0)
+        assert ("同轮验证并核对最终差异、文件状态" in full) == (index in (3, 4))
+        assert ("无依赖、无共享写入时并行" in full) == (index in (3, 4))
         assert ("逐项核对退出状态和结果" in full) == (index in (3, 4))
         assert ("yield_time_ms=30000" in full) == (index in (3, 4))
         assert ("write_stdin 空输入" in full) == (index in (3, 4))
@@ -601,7 +638,7 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role)
                 "Test-Path -LiteralPath 路径 -PathType Leaf" in options["input"].decode()
             ) == has_tools
             assert ("git grep -n -F" in options["input"].decode()) == has_tools
-            assert ("Select-String" in options["input"].decode()) == has_tools
+            assert ("Select-String -Context" in options["input"].decode()) == has_tools
             assert ("pytest 省略 --basetemp" in options["input"].decode()) == writable
 
 
@@ -3817,6 +3854,8 @@ def test_independent_test_and_review_share_rounds_and_retest_all(
     assert "private-new-api" in prompts[8] and "private-first-change" not in prompts[8]
     assert '"repair_history"' not in prompts[8]
     assert all("document.feasibility" in prompts[i] for i in (7, 8, 12))
+    assert all("改动接口、调用方和用例" in prompts[i] for i in (7, 8, 12))
+    assert all("同符号优先核实最新开发定位" in prompts[i] for i in (7, 8, 12))
     assert '"repair_history"' in prompts[12] and "private-new-page" in prompts[12]
     assert "private-page-cause" in prompts[12] and "private-api-cause" not in prompts[12]
     assert "private-bug-1" not in prompts[12] and "private-other-change" not in prompts[12]
@@ -4115,6 +4154,7 @@ def test_chat_test_only_does_not_grant_development_or_claim_delivery(
     assert json.loads(result.model_dump_json())["breakdown"]["tasks"][0]["dependsOn"] == []
     prompt = cli.call_args_list[-1].kwargs["input"].decode()
     assert "逐项核对退出状态和结果" in prompt and "单独测试的 handoff" in prompt
+    assert "同轮验证并核对最终差异、文件状态" in prompt
     assert "遵守原超时和停止条件" in prompt and "保留各段输出" in prompt
     assert "git status --short -uall" not in prompt
     assert "逐开发项匹配验收点" not in prompt and "单个开发项先一起核对" not in prompt

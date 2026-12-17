@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from core.intent import RequirementDocument, TaskBreakdown
 from core.intent.execution_report import DevelopmentHandoff, ExecutionReport
+from core.intent.plan_execution import _execution_document
 from core.intent.work_plan import RequirementAnalysis
 
 _TASK: dict[str, object] = {
@@ -131,6 +132,35 @@ def _document(**changes: object) -> str:
             **changes,
         }
     )
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "现有文字中提到 实现|src/filter.py|Filter",
+        "实现|../escape.py|Filter",
+        "实现|src/filter.py|Filter|0",
+        "实现|src/filter.py|Filter|5|extra",
+        "用例|tests/test_filter.py|test();",
+        "执行|src/filter.py|Filter",
+        "调用|src/filter.py|Filter|+5",
+    ],
+)
+def test_invalid_location_stays_in_reference_text(suffix: str) -> None:
+    doc = RequirementDocument.model_validate_json(_document(feasibility="已查证\n" + suffix))
+    assert _execution_document(doc, {}) == doc.model_dump(exclude={"questions", "verdict"})
+
+
+def test_plan_location_deduplication_keeps_caller_and_other_paths() -> None:
+    text = "不修改存储\n实现|a.py|find|14\n实现|a.py|find|14\n调用|b.py|find"
+    doc = RequirementDocument.model_validate_json(_document(feasibility=text))
+    data = _execution_document(doc, {})
+    assert data["feasibility"] == "不修改存储"
+    assert data["locations"] == [
+        {"kind": "实现", "path": "a.py", "symbol": "find", "line": 14},
+        {"kind": "调用", "path": "b.py", "symbol": "find"},
+    ]
+    assert doc.feasibility == text
 
 
 def test_priority_evaluated_after_each_dependency_and_identity_preserved() -> None:
