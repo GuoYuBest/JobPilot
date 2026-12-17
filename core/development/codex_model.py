@@ -274,7 +274,9 @@ class CodexChatModel(BaseChatModel):
                 instructions += (
                     "验证优先用 uv run --locked --no-cache python -m pytest 指定用例，"
                     "静态检查用 uv run --locked --no-cache ruff check 指定路径。"
-                    "先核实临时目录可用性，权限不足时报告阻塞，不提权或盲目重试。"
+                    "pytest 省略 --basetemp。独立脚本用系统临时目录下的 JobPilot 子目录，"
+                    "受限时用 output/temp/，按次隔离并清理。禁止在项目根目录建临时目录或将 TEMP、"
+                    "TMP 指向项目根目录。两处都不可用时报告阻塞，不提权或盲目重试。"
                 )
             for key, value in options.items():
                 command.extend(["-c", f'shell_environment_policy.set.{key}="{value}"'])

@@ -6,7 +6,7 @@
 
 [conftest.py](conftest.py) 复用 pytest 的临时路径工厂和退出清理钩子，配合标准库 `TemporaryDirectory`。LangChain 回调仅覆盖模型链，不能管理整个测试进程。每次默认在系统临时目录的 `JobPilot/` 下独立运行，受限时改用 `output/temp/`，两处都不可写就停止。通过和失败退出均清理本次目录，清理失败报告路径。强制终止可能留下文件，禁止按名称批量删除历史目录。
 
-禁止在项目根目录创建随机测试目录。显式 `--basetemp` 由 pytest 管理，会清空目标，日常测试请省略。需要保留报告时使用 `uv run --locked pytest --junitxml=output/tests/result.xml`，并发运行使用不同文件名。
+禁止在项目根目录创建随机测试目录。请省略 `--basetemp`。旧命令指定根目录下的 `jobpilot-tests-*`、`jobpilot-pytest-*`、`pytest-of-*` 或其子目录时，未创建的目标自动改用本次隔离目录，已存在的目标会中止测试，防止 pytest 清空原文件。其他显式临时路径仍由 pytest 管理。需要保留报告时使用 `uv run --locked pytest --junitxml=output/tests/result.xml`，并发运行使用不同文件名。
 
 ## 岗位收集、HTML 解析与向量检索
 

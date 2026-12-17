@@ -196,4 +196,6 @@ print(result.status, result.roles, result.message)
 
 Windows 下[模型适配器](codex_model.py)复用 Codex CLI 的 `shell_environment_policy.set`，只对角色子命令设置 `GIT_OPTIONAL_LOCKS=0` 和 `PYTHONDONTWRITEBYTECODE=1`，降低查询时的非必要写入。可写角色另设 `UV_NO_CACHE=1`，用临时目录避开共享缓存写入。LangChain 回调只观察调用，无法设置 CLI 内部子命令环境。提示角色用 PowerShell 单条命令定向读取、检索和验证。实际权限仍取决于沙箱和目录，临时目录不可用时报告受阻，禁止提权或自动重试。
 
+可写角色的 Windows 指令沿用[项目测试临时目录](../../tests/README.md#测试临时目录)。pytest 使用默认隔离目录，独立脚本禁止把临时路径指向项目根目录。LangChain 回调无法控制脚本启动前的路径选择，pytest 内部由项目钩子核对。
+
 Windows 下验证写入时，使用继承项目目录访问权限的独立测试仓库，检查目标文件内容和其他文件是否变化。Python 的 `TemporaryDirectory` 可能创建仅所有者可访问的目录，即使启用了 `:workspace`，沙箱仍会收到拒绝访问的错误。

@@ -307,6 +307,7 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role)
             assert ('shell_environment_policy.set.UV_NO_CACHE="1"' in args) == writable
             assert ('shell_environment_policy.set.GIT_OPTIONAL_LOCKS="0"' in args) == has_tools
             assert ("Get-Content -LiteralPath" in options["input"].decode()) == has_tools
+            assert ("pytest 省略 --basetemp" in options["input"].decode()) == writable
 
 
 def test_writes_do_not_persist_across_calls_to_same_agent(cli: Mock) -> None:

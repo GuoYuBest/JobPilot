@@ -31,9 +31,11 @@ def test_isolated(tmp_path):
     return tmp_path
 
 
-def _run(root: Path, sample: str, *args: str) -> subprocess.CompletedProcess[str]:
+def _run(
+    root: Path, sample: str, *args: str, system: str = "system"
+) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTEST_ADDOPTS="", SAMPLE=sample)
-    env["TEMP" if os.name == "nt" else "TMPDIR"] = str(root / "system")
+    env["TEMP" if os.name == "nt" else "TMPDIR"] = str(root / system)
     return subprocess.run(
         [sys.executable, "-m", "pytest", "-q", f"--junitxml=output/tests/{sample}.xml", *args],
         cwd=root,
@@ -74,9 +76,31 @@ def test_temp_fallback_then_stop_without_using_project_root(project: Path) -> No
     assert not (project / "blocked").exists() and not list(project.glob("run-*"))
 
 
-def test_explicit_root_directory_is_protected_before_pytest_can_clear_it(project: Path) -> None:
-    previous = project / "jobpilot-tests-existing"
-    previous.mkdir()
+@pytest.mark.parametrize(
+    "legacy", ["jobpilot-tests-abc", "jobpilot-pytest-c08-abc/cases", "pytest-of-demo/pytest-1"]
+)
+def test_legacy_basetemp_uses_managed_directory(project: Path, legacy: str) -> None:
+    result = _run(project, "legacy", f"--basetemp={legacy}")
+    assert result.returncode == 0
+    location = Path((project / "legacy").read_text(encoding="utf-8"))
+    assert location.parent == project / "system" / "JobPilot" and not location.exists()
+    assert not (project / Path(legacy).parts[0]).exists()
+
+
+@pytest.mark.parametrize("system", [".", "jobpilot-tests-abc", "jobpilot-pytest-old/cases"])
+def test_legacy_environment_falls_back_to_output(project: Path, system: str) -> None:
+    assert _run(project, "legacy", system=system).returncode == 0
+    location = Path((project / "legacy").read_text(encoding="utf-8"))
+    assert location.parent == project / "output" / "temp" and not location.exists()
+    assert not (project / "JobPilot").exists() and not list(project.glob("jobpilot-*"))
+
+
+@pytest.mark.parametrize("legacy", ["jobpilot-tests-existing", "jobpilot-pytest-old/cases"])
+def test_explicit_root_directory_is_protected_before_pytest_can_clear_it(
+    project: Path, legacy: str
+) -> None:
+    previous = project / legacy
+    previous.mkdir(parents=True)
     marker = previous / "user.txt"
     marker.write_text("keep", encoding="utf-8")
     result = _run(project, "blocked", f"--basetemp={previous}")
