@@ -16,7 +16,7 @@ export const stageNames = {
 }
 export type StageKey = keyof typeof stageNames
 export const documentFields = {
-  goal: '目标',
+  goal: '具体目标',
   scope: '范围与限制',
   acceptance: '验收标准',
   questions: '待澄清',

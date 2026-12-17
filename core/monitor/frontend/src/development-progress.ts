@@ -1,9 +1,36 @@
 import { intentName, roleName, stateText } from './labels.ts'
+import { stopReasons, type TaskView } from './task-api.ts'
 import type { LogEvent, State, Trace } from './trace.ts'
 import { stageNames, statusLabels, statusTone, type StageKey, type Workflow } from './workflow.ts'
 
 type Progress = { state: State; label: string; detail: string }
 const absent: Progress = { state: 'unknown', label: '未记录', detail: '当前请求没有可核对的阶段记录。' }
+
+// 标题、依赖及完成回执只取自同一版原任务。日志仅用于核对当前项是否仍在运行。
+export function planRows(task: TaskView, live?: Workflow | null): NonNullable<Workflow['tasks']> {
+  const active = live?.request_id === task.request_id
+    ? live.tasks?.find(row => row.id === task.task_id && row.status === 'running')
+    : undefined
+  return task.tasks.map(item => {
+    if (task.completed_ids.includes(item.id))
+      return { ...item, status: 'completed', summary: '已保存完成回执' }
+    if (item.id === task.task_id) {
+      if (task.stop_reason && task.stop_reason !== 'unknown_result')
+        return { ...item, status: 'unknown', summary: stopReasons[task.stop_reason] }
+      if (task.status === 'unconfirmed') {
+        const running = active?.role === item.role && active.priority === item.priority &&
+          active.dependsOn.join() === item.dependsOn.join()
+        return running
+          ? { ...item, status: 'running', summary: '等待本轮完成回执' }
+          : { ...item, status: 'unknown', summary: '尚无本轮完成回执' }
+      }
+      if (task.status === 'failed' || task.status === 'blocked') return { ...item, status: task.status }
+    }
+    if (task.status === 'cancelled' || task.status === 'cancel_requested')
+      return { ...item, status: 'unknown', summary: '已取消后续步骤' }
+    return { ...item, status: 'pending' }
+  })
+}
 
 function intentProgress(trace: Trace, invocation: LogEvent[]): Progress {
   const step = trace.steps.find((s) => s.kind === 'intent')

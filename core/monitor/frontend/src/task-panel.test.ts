@@ -4,6 +4,7 @@ import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
 import type { TaskView } from './task-api.ts'
 import { id, other, plan, timestamp, waiting } from './task-fixtures.ts'
+import type { Workflow } from './workflow.ts'
 
 const detail = '/api/tasks/' + id
 const saved: TaskView = {
@@ -213,6 +214,73 @@ test('原任务记录的停止原因优先于通用提示，重读不重试执�
   await fire(button('重新读取任务'))
   assert.match(panel().textContent, /勿重复执行/)
   assert.equal(posts.length, 0)
+})
+
+test('同一请求只展示一份原计划，流程更新时重读完整内容，返工撤回旧回执', async (t) => {
+  const { page, panel, api, reads, posts, pushWorkflow } = await openTask(t, unconfirmed)
+  const progress: Workflow = {
+    request_id: id, document: { goal: '脱敏主题' }, stages: [{ stage: 'document', status: 'completed' }],
+    tasks: unconfirmed.tasks.map(item => ({
+      ...item, title: '脱敏标题', acceptance: '脱敏条件', status: item.id === 1 ? 'running' : 'completed',
+    })),
+  }
+  await pushWorkflow(progress, true)
+  const sections = page.all('summary').filter(row => /需求文档|子任务/.test(row.textContent))
+  assert.equal(sections.length, 2)
+  assert.deepEqual(panel().all('dt').map(item => item.textContent), ['具体目标', '范围与限制', '验收标准'])
+  assert.match(panel().textContent, /展示日期.*桌面监测台.*显示日期/s)
+  assert.doesNotMatch(panel().textContent, /脱敏/)
+  assert.match(panel().textContent, /T1.*运行中.*T2.*已保存完成回执/s)
+  const original = panel().all('details')
+  const readCount = () => reads.filter(path => path === detail).length
+  const before = readCount()
+  await pushWorkflow({ ...progress, request_id: other })
+  assert.equal(readCount(), before)
+  api.view = {
+    ...unconfirmed, revision: 12, completed_ids: [], task_id: 2, scope: '范围变更',
+    acceptance: '①原有条目②新条目',
+    tasks: [
+      { ...unconfirmed.tasks[1], title: '修订页面', priority: 'P1' },
+      { ...unconfirmed.tasks[0], id: 3, title: '复测更新', dependsOn: [2] },
+    ],
+  }
+  await pushWorkflow(progress)
+  assert.equal(readCount(), before + 1)
+  assert.match(panel().textContent, /范围变更.*①原有条目②新条目.*已完成 0 \/ 2.*T2P1修订页面.*T3.*复测更新/s)
+  assert.doesNotMatch(panel().textContent, /已保存完成回执|T1|运行中/)
+  assert.ok(original.every((node,i) => panel().all('details')[i] === node))
+  assert.equal(posts.length, 0)
+})
+
+test('未收到新事件时按期刷新子任务，旧版本不得覆盖新计划', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { panel, api, posts } = await openTask(t, unconfirmed)
+  api.view = { ...unconfirmed, revision: 12, completed_ids: [1,2], task_id: null, phase: 'review' }
+  await act(async () => t.mock.timers.tick(3000))
+  assert.match(panel().textContent, /第 12 版.*已完成 2 \/ 2/s)
+  api.view = unconfirmed
+  await act(async () => t.mock.timers.tick(3000))
+  assert.match(panel().textContent, /第 12 版.*当前状态无法核实.*已完成 2 \/ 2/s)
+  assert.equal(panel().all('fieldset').length, 0)
+  assert.equal(posts.length, 0)
+})
+
+test('只有日志的请求仍能看到唯一一份脱敏摘要，空快照移除旧内容', async (t) => {
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    assert.equal(path, '/api/tasks')
+    return Response.json([])
+  })
+  const { page, pushWorkflow } = await mountMonitor(t, id)
+  const summary: Workflow = {
+    request_id: id, stages: [], document: { goal: '模拟主题' },
+    tasks: [{ ...plan.tasks[1], title: '任务摘要', status: 'pending' }],
+  }
+  await pushWorkflow(summary, true)
+  assert.deepEqual(page.all('summary').filter(row => /脱敏摘要/.test(row.textContent)).map(row => row.textContent),
+    ['需求文档 · 脱敏摘要', '子任务 · 1 · 脱敏摘要'])
+  assert.match(page.textContent, /模拟主题.*任务摘要/s)
+  await pushWorkflow({ request_id: id, stages: [] })
+  assert.doesNotMatch(page.textContent, /模拟主题|任务摘要/)
 })
 
 test('待核实时拒绝取消不发送，同意取消保留已完成项和未知结果，不显示任务成功', async (t) => {

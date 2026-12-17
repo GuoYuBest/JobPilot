@@ -4,6 +4,7 @@ import { registerHooks } from 'node:module'
 import type { TestContext } from 'node:test'
 import { act, createElement } from 'react'
 import ts from 'typescript'
+import type { Workflow } from './workflow.ts'
 
 // Node 原生测试只擦除 .ts 类型。仅在导入监测台期间补齐 TSX、无扩展名引用和静态资源。
 async function loadMonitor() {
@@ -115,9 +116,12 @@ export async function mountMonitor(t: TestContext, id: string) {
     location: new URL('http://localhost/#request=' + id),
     HTMLIFrameElement: class {},
     confirm: (): boolean => true,
+    // 使用静态时间线，避免 Node 下挂载需要浏览器布局的流程画布。
+    matchMedia: () => Object.assign(new EventTarget(), { matches: true }),
     setTimeout,
     clearTimeout,
   })
+  let stream: EventTarget
   const globals = {
     IS_REACT_ACT_ENVIRONMENT: true,
     document: doc,
@@ -129,6 +133,7 @@ export async function mountMonitor(t: TestContext, id: string) {
       readyState = 1
       constructor() {
         super()
+        stream = this
         const data = JSON.stringify({ events: [], skipped: 0, truncated: false, source: 'empty' })
         queueMicrotask(() => this.dispatchEvent(new MessageEvent('snapshot', { data })))
       }
@@ -164,6 +169,19 @@ export async function mountMonitor(t: TestContext, id: string) {
   return {
     page,
     browser,
+    async pushWorkflow(workflow: Workflow, initialize = false) {
+      const event = {
+        request_id: workflow.request_id, timestamp: new Date().toISOString(),
+        event: initialize ? 'request.started' : 'request.workflow',
+        message: '模拟进度', level: 'INFO', intent: 'execution',
+      }
+      const data = JSON.stringify({
+        events: [event], workflows: [workflow], skipped: 0, truncated: false, source: 'ready',
+      })
+      await act(async () => {
+        stream.dispatchEvent(new MessageEvent(initialize ? 'snapshot' : 'append', { data }))
+      })
+    },
     async refresh() {
       await act(() => mounted.render(null))
       await act(render)

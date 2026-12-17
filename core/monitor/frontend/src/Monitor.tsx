@@ -36,7 +36,9 @@ const EvaluationPanel = lazy(() => import('./EvaluationPanel').catch(() => ({
   default: () => <main className="evaluation" role="alert">评测页面加载失败，请刷新浏览器。</main>,
 })))
 
-function RequestView({ trace, traces, workflow }: { trace: Trace; traces: Trace[]; workflow?: Workflow | null }) {
+function RequestView({ trace, traces, workflow, hasTask }: {
+  trace: Trace; traces: Trace[]; workflow?: Workflow | null; hasTask: boolean
+}) {
   const [active, select] = useState<string>()
   const [modes, setModes] = useState<GroupModes>({})
   const [filters, setFilters] = useState(allLogs)
@@ -65,7 +67,7 @@ function RequestView({ trace, traces, workflow }: { trace: Trace; traces: Trace[
   return (
     <>
       <RequestOverview trace={trace} />
-      <DevelopmentProgress trace={trace} workflow={workflow} />
+      <DevelopmentProgress trace={trace} workflow={workflow} hasTask={hasTask} />
       <Metrics trace={trace} onErrors={() => showLogs({ level: 'errors', query: '' })} />
       <Quality key={trace.id} trace={trace} traces={traces} />
       <div className="workspace">
@@ -128,11 +130,14 @@ export function Monitor() {
   const [dark, setDark] = useState(readTheme)
   const help = useRef<HTMLDialogElement>(null)
   const recentPause = traces[0]?.status === 'waiting_confirmation' ? traces[0].id : ''
-  const index = useTaskRead(readTaskIds, 15000, [connection, traces.length, recentPause].join(':'), !!page)
+  const index = useTaskRead(
+    readTaskIds, 15000, [connection, traces.length, recentPause, data.workflows.size].join(':'), !!page,
+  )
   const history = mergeHistory(traces, index.data ?? new Set())
   const current = selectTrace(history, pinned)
   const trace = current && 'events' in current ? current : undefined
   const hasTask = current && index.data?.has(current.id)
+  const workflow = trace ? data.workflows.get(trace.id) : undefined
   function selectRequest(id?: string) {
     const url = new URL(window.location.href)
     url.hash = requestHash(id)
@@ -290,6 +295,7 @@ export function Monitor() {
               <TaskPanel
                 id={current.id}
                 trace={trace}
+                workflow={workflow}
                 connection={connection}
                 hidden={!!page}
                 pin={() => {
@@ -298,7 +304,7 @@ export function Monitor() {
               />
             )}
             {trace ? (
-              <RequestView trace={trace} traces={traces} workflow={data.workflows.get(trace.id)} />
+              <RequestView trace={trace} traces={traces} workflow={workflow} hasTask={!!hasTask} />
             ) : (
               <div className="notice">当前日志窗口没有此任务的事件，仅显示已保存的任务资料。</div>
             )}

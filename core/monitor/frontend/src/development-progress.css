@@ -66,6 +66,7 @@
 .development-progress details {
   border-top: 1px solid var(--line);
   padding-top: 8px;
+  scroll-margin-top: 14px;
 }
 .development-progress summary {
   color: var(--primary);
@@ -81,11 +82,32 @@
   margin: 6px 0 0;
 }
 .requirement-document {
-  grid-template-columns: 1fr 1fr;
-  gap: 10px 20px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  line-height: 1.7;
+}
+.requirement-document > div {
+  padding: 12px 15px;
+  border-radius: 8px;
+  background: var(--soft);
+}
+.requirement-document dt {
+  color: var(--primary);
+  font-weight: 600;
+  margin-bottom: 5px;
+}
+.requirement-checks {
+  grid-column: 1 / -1;
 }
 .requirement-document dd {
   text-align: left;
+  font-weight: 400;
+}
+.acceptance-line {
+  display: block;
+}
+.acceptance-line + .acceptance-line {
+  margin-top: 3px;
 }
 .requirement-document dd,
 .stage-detail,
@@ -94,10 +116,23 @@
 }
 .subtasks li {
   display: grid;
-  grid-template-columns: minmax(32px, auto) auto minmax(0, 1fr) 6em 15% 5em;
+  grid-template-columns: minmax(32px, auto) auto minmax(0, 1fr) 6em minmax(8em, 12%) 5em;
   align-items: start;
   gap: 12px;
-  padding: 10px 0 6px;
+  padding: 13px 0;
+  line-height: 1.65;
+}
+.task-checks {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  margin-top: 5px;
+  gap: 10px;
+}
+.task-checks > span, .task-update {
+  color: var(--muted);
+}
+.task-update {
+  margin-top: 6px;
 }
 .subtasks li + li {
   border-top: 1px solid var(--line);
@@ -108,5 +143,13 @@
 @container (width < 940px) {
   .stage-list {
     grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .subtasks li {
+    grid-template-columns: auto auto 1fr 2fr auto;
+    gap: 8px;
+  }
+  .subtasks li > div {
+    grid-column: 1 / -1;
+    grid-row: 2;
   }
 }

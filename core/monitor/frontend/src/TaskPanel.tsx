@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ClipboardList, FileText, ListOrdered, RefreshCw } from 'lucide-react'
-import { RequirementDocument, Subtasks } from './DevelopmentProgress'
+import { ClipboardList, RefreshCw } from 'lucide-react'
+import { PlanDetails } from './DevelopmentProgress'
 import { roleList } from './labels'
 import {
   actionNames,
@@ -22,40 +22,6 @@ import './task-panel.css'
 function pollDelay(task: TaskView) {
   if (task.status === 'waiting_confirmation') return 10000
   return ['ready', 'unconfirmed', 'cancel_requested'].includes(task.status) ? 3000 : 0
-}
-
-function TaskPlan({ task }: { task: TaskView }) {
-  const { goal, scope, acceptance, completed_ids, requires_execution_authorization: authorize } = task
-  const tasks: Workflow['tasks'] = task.tasks.map((item) => ({
-    ...item,
-    status: completed_ids.includes(item.id) ? 'completed' : 'unknown',
-    summary: completed_ids.includes(item.id) ? '已保存完成回执' : undefined,
-  }))
-  return (
-    <>
-      {(goal || scope || acceptance) && (
-        <details open={authorize}>
-          <summary>
-            <FileText size={15} />
-            需求文档
-          </summary>
-          <RequirementDocument
-            document={{ goal: goal ?? '', scope: scope ?? '', acceptance: acceptance ?? '' }}
-          />
-        </details>
-      )}
-      {tasks.length > 0 && (
-        <details open={authorize}>
-          <summary>
-            <ListOrdered size={15} />
-            子任务与回执 · 已完成 {completed_ids.length} / {tasks.length}
-          </summary>
-          <Subtasks tasks={tasks} label="按原编号排列的子任务与回执" />
-          <p>仅标记已保存完成回执的子任务。未确认项请结合下方可用的事件核对。</p>
-        </details>
-      )}
-    </>
-  )
 }
 
 function DecisionControls({
@@ -173,7 +139,10 @@ function DecisionTimeline({ task }: { task: TaskView }) {
   )
 }
 
-type Props = { id: string; connection: string; pin: () => void; hidden: boolean; trace?: Trace }
+type Props = {
+  id: string; connection: string; pin: () => void; hidden: boolean
+  trace?: Trace; workflow?: Workflow | null
+}
 
 function receiptNotice(task: TaskView, trace?: Trace) {
   // 接口也用 unknown_result 表示执行期间尚未提交回执，不能据此断言已停止。
@@ -189,13 +158,24 @@ function receiptNotice(task: TaskView, trace?: Trace) {
   return step + ' 的执行结果尚未确认。请核对原任务和工作区，勿重复执行。'
 }
 
-export function TaskPanel({ id, connection, pin, hidden, trace }: Props) {
+export function TaskPanel({ id, connection, pin, hidden, trace, workflow }: Props) {
   const [submitting, setSubmitting] = useState(false)
   const [feedback, setFeedback] = useState<{ error: boolean; text: string }>()
   const [confirmedRevision, setConfirmedRevision] = useState<number>()
   const busy = useRef(false)
-  const read = useCallback((signal: AbortSignal) => readTask(id, signal), [id])
-  const { data: task, failed, loading, refresh } = useTaskRead(read, pollDelay, connection, submitting || hidden)
+  const revision = useRef(0)
+  const read = useCallback(async (signal: AbortSignal) => {
+    const next = await readTask(id, signal)
+    signal.throwIfAborted()
+    if (next.revision < revision.current) throw Error('任务快照已过期')
+    revision.current = next.revision
+    return next
+  }, [id])
+  const { data: task, failed, loading, refresh } = useTaskRead(
+    read, pollDelay, connection + ':' + (trace?.status ?? ''), submitting || hidden, workflow,
+  )
+  const live = !failed && connection === 'connected' && trace?.id === id
+    && (trace.state === 'running' || !!trace.idleSince)
   // 202 后短暂的 ready 仍可能允许 confirm，不能让连续点击再次启动规划。
   const confirming = task?.status === 'ready' && task.revision === confirmedRevision
   const unconfirmed = task?.status === 'unconfirmed' && !failed
@@ -278,7 +258,11 @@ export function TaskPanel({ id, connection, pin, hidden, trace }: Props) {
           {['cancelled', 'cancel_requested'].includes(task.status) && (
             <div>不再启动后续步骤。已取得的结果保留，已执行的操作不会回滚。</div>
           )}
-          <TaskPlan task={task} />
+        </>
+      )}
+      <PlanDetails task={task} workflow={workflow} live={live} idleSince={trace?.idleSince} />
+      {task && (
+        <>
           {task.actions.length > 0 && !failed && (
             <DecisionControls
               key={task.revision}

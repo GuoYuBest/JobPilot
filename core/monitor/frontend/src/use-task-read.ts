@@ -6,6 +6,8 @@ export function useTaskRead<T>(
   intervalMs: number | ((data: T) => number),
   refreshKey: string,
   suspended = false,
+  // 同一请求收到新的流程快照时立即重读，其余日志更新不打断轮询。
+  change?: object | null,
 ) {
   const [data, setData] = useState<T>()
   const [failed, setFailed] = useState(false)
@@ -39,6 +41,6 @@ export function useTaskRead<T>(
       controller.abort()
       window.clearTimeout(timer)
     }
-  }, [read, intervalMs, refreshKey, suspended, version])
+  }, [read, intervalMs, refreshKey, suspended, version, change])
   return { data, failed, loading, refresh }
 }
