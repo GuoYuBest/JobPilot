@@ -14,7 +14,7 @@ from backend.config import DevelopmentLogSettings, DevelopmentSettings
 from core.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
 from core.logger.codex_events import CodexEvents
 from core.monitor.backend import create_app
-from core.monitor.backend.event_feed import EventFeed
+from core.monitor.backend.event_feed import EventFeed, iter_history
 from core.monitor.backend.monitor_events import MonitorEvent
 from core.roles import Role
 
@@ -190,6 +190,51 @@ def test_snapshot_orders_archives_and_rebuilds_safe_messages(tmp_path: Path) -> 
             "input_tokens": 82,
         }
         assert active.read_bytes() == original
+
+
+def test_retrieval_and_summary_events_survive_live_and_history_reads(tmp_path: Path) -> None:
+    active = tmp_path / "llm.jsonl"
+    active.write_bytes(_line())
+    feed = EventFeed(tmp_path)
+    first = feed.read()
+    assert first and first[1] == "snapshot"
+    expected = [
+        *(("retrieval.extracted", "检索词提取完成", "INFO", i + 0.5) for i in range(8)),
+        ("retrieval.fallback", "本机提词失败，使用原文检索", "WARNING", None),
+        ("retrieval.lexical", "语义检索不可用，保留词项排序", "WARNING", None),
+        ("retrieval.hybrid", "精排不可用，保留联合排序", "WARNING", None),
+        ("retrieval.rules", "本地索引不可用，保留标题规则", "WARNING", None),
+        ("semantic.loaded", "语义模型已加载", "INFO", 17.5),
+        ("semantic.scored", "语义评分完成", "INFO", 0.25),
+        ("rerank.loaded", "精排模型已加载", "INFO", 31.5),
+        ("rerank.scored", "精排评分完成", "INFO", 1.25),
+        ("request.summary.failed", "请求摘要保存失败", "WARNING", None),
+    ]
+    private = {"message": "PRIVATE", "query": "PRIVATE", "error": "PRIVATE"}
+    with active.open("ab") as log:
+        for name, _, level, elapsed in expected:
+            metrics = {} if elapsed is None else {"elapsed_ms": elapsed}
+            log.write(_line(name, level=level, **private, **metrics))
+    update = feed.read(first[0])
+    assert update and update[1] == "append" and update[2].skipped == 0
+    events = update[2].events
+    assert [
+        (row.event, row.model_dump()["message"], row.level, row.elapsed_ms) for row in events
+    ] == expected
+    assert "PRIVATE" not in update[2].model_dump_json()
+
+    invalid = [
+        _line("retrieval.unknown"),
+        _line("retrieval.extracted", elapsed_ms=-1),
+        _line("semantic.scored", elapsed_ms=True),
+        _line("request.summary.failed", request_summary="PRIVATE"),
+    ]
+    with active.open("ab") as log:
+        log.writelines(invalid)
+    snapshot = feed.read()
+    assert snapshot and snapshot[2].skipped == len(invalid)
+    assert snapshot[2].events[1:] == events
+    assert list(iter_history(tmp_path)) == list(snapshot[2].events) + [None] * len(invalid)
 
 
 def test_snapshot_validates_topic_and_tool_labels_and_keeps_legacy_events(tmp_path: Path) -> None:
