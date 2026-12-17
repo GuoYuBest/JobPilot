@@ -261,6 +261,47 @@
   color: var(--sub);
   text-align: center;
 }
+.eval-experiments, .eval-experiments label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  font-size: 13px;
+  color: var(--sub);
+}
+.eval-experiments {
+  padding: 13px 17px;
+  border-top: 1px solid var(--line);
+}
+.eval-experiments label {
+  gap: 10px;
+}
+.eval-experiments select {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+}
+.eval-totals strong {
+  color: var(--ink);
+  font-size: 15px;
+}
+.eval-paths {
+  max-height: max(300px, 100vh - 455px);
+}
+.eval-paths th, .eval-paths td {
+  width: auto;
+  cursor: auto;
+  border-bottom: 0;
+}
+.eval-paths :is(td, th):nth-child(-n+3) {
+  text-align: left;
+}
+.eval-paths :is(td, th):nth-child(3) {
+  width: 34%;
+}
 .eval-run {
   display: grid;
   gap: 15px;

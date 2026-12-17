@@ -213,7 +213,7 @@ def test_offline_benchmark_keeps_failures_separate_from_requests(tmp_path: Path)
             )
     assert sum(group.passed for group in results.groups()) == 12
     # 一项参数分支失败时，其他分支通过也不能使该场景通过。
-    case = benchmark._CASES["返工与审查"][0]
+    case = next(iter(benchmark._CASES["返工与审查"]))
     results.pytest_runtest_logreport(
         Mock(spec=pytest.TestReport, nodeid=f"test_{case}[b]", passed=False, when="call")
     )

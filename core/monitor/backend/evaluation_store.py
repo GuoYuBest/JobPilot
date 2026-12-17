@@ -7,8 +7,9 @@ from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
+from typing import Literal, Self
 
-from pydantic import AwareDatetime, Field
+from pydantic import AwareDatetime, Field, StrictBool, model_validator
 
 from core.development.delivery import delivery_gap
 from core.development.task_store import (
@@ -29,12 +30,47 @@ class BenchmarkGroup(Measurements):
     total: int = Field(ge=1)
 
 
-class BenchmarkRun(Measurements):
+class RunInfo(Measurements):
     suite: str = Field(pattern=r"^workflow-v[0-9]+$")
     build_id: str | None = Field(pattern=r"^[0-9a-f]{16}$")
     started: AwareDatetime
     elapsed_ms: float = Field(ge=0)
+
+
+class BenchmarkRun(RunInfo):
     groups: list[BenchmarkGroup]
+
+
+type Branch = list[Literal["routed", "clarify", "unavailable", "error", "unknown"]]
+
+
+class WorkflowSample(Measurements):
+    group: str = Field(pattern=r"^[一-龥]{2,16}$")
+    name: str = Field(pattern=r"^[一-龥]{2,32}$")
+    expected: list[Branch] = Field(min_length=1)
+    observed: list[Branch]
+    assertions: StrictBool
+
+
+class CaseScore(WorkflowSample):
+    matched: StrictBool
+
+    @model_validator(mode="after")
+    def check_evidence(self) -> Self:
+        if not all(self.expected) or self.matched != (self.observed == self.expected):
+            raise ValueError("场景得分与状态记录不符")
+        return self
+
+
+class LangSmithRun(RunInfo):
+    sdk_version: str = Field(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$")
+    cases: list[CaseScore] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def check_cases(self) -> Self:
+        if len({case.name for case in self.cases}) != len(self.cases):
+            raise ValueError("场景重复")
+        return self
 
 
 class EvaluationReport(Measurements):
@@ -44,6 +80,7 @@ class EvaluationReport(Measurements):
     retained: int
     requests: list[RequestScore]
     benchmarks: list[BenchmarkRun]
+    langsmith_runs: list[LangSmithRun]
 
 
 @contextmanager
@@ -69,6 +106,9 @@ def _store(directory: Path) -> Iterator[sqlite3.Connection]:
         db.execute("""CREATE TABLE IF NOT EXISTS benchmarks (
             started TEXT PRIMARY KEY, result TEXT NOT NULL
         ) STRICT""")
+        db.execute("""CREATE TABLE IF NOT EXISTS langsmith_runs (
+            started TEXT PRIMARY KEY, result TEXT NOT NULL
+        ) STRICT""")
         yield db
 
 
@@ -76,6 +116,14 @@ def save_benchmark(directory: Path, result: BenchmarkRun) -> None:
     with _LOCK, _store(directory) as db:
         db.execute(
             "INSERT INTO benchmarks VALUES(?,?)",
+            (result.started.isoformat(), result.model_dump_json()),
+        )
+
+
+def save_langsmith_run(directory: Path, result: LangSmithRun) -> None:
+    with _LOCK, _store(directory) as db:
+        db.execute(
+            "INSERT INTO langsmith_runs VALUES(?,?)",
             (result.started.isoformat(), result.model_dump_json()),
         )
 
@@ -146,6 +194,12 @@ def evaluate_history(directory: Path, *, include_tasks: bool = False) -> Evaluat
                     "SELECT result FROM benchmarks ORDER BY started DESC LIMIT 12"
                 )
             ]
+            experiments = [
+                LangSmithRun.model_validate_json(data)
+                for (data,) in db.execute(
+                    "SELECT result FROM langsmith_runs ORDER BY started DESC LIMIT 12"
+                )
+            ]
         if include_tasks:
             _attach_delivery(rows)
         return EvaluationReport(
@@ -155,4 +209,5 @@ def evaluate_history(directory: Path, *, include_tasks: bool = False) -> Evaluat
             retained=len(rows) - len(scores),
             requests=rows,
             benchmarks=runs,
+            langsmith_runs=experiments,
         )

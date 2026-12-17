@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { byPeriod, isEvaluation, ratio, selectScores, summarizeScores, type Score } from './evaluation.ts'
+import {
+  byPeriod, comparableRuns, isEvaluation, passed, ratio, selectScores, summarizeScores,
+  type CaseScore, type Experiment, type Score,
+} from './evaluation.ts'
 
 function sample(fields: Partial<Score> = {}): Score {
   return {
@@ -62,6 +65,40 @@ test('拒绝异常版本、错误计数、未知结果和失真的评测记录',
     assert.equal(isEvaluation({ ...data, requests: [{ ...sample(), ...change }] }), false)
   }
   assert.equal(isEvaluation({ ...data, benchmarks: [{ ...run, groups: [{ name: '回归', passed: 2, total: 1 }] }] }), false)
+})
+
+const scenario: CaseScore = {
+  group: '需求与授权', name: '澄清后恢复', expected: [['clarify', 'routed']],
+  observed: [['clarify', 'routed']], assertions: true, matched: true,
+}
+const experiment: Experiment = {
+  suite: 'workflow-v1', started: sample().started, build_id: null,
+  elapsed_ms: 51, sdk_version: '0.16.12', cases: [scenario],
+}
+
+test('本地评测兼容旧服务，拒绝异常状态、重复场景、伪造分数和无效版本', () => {
+  const data = { refreshed: sample().started, retained: 0, skipped: 0, fragments: 0, requests: [], benchmarks: [] }
+  assert.ok(isEvaluation(data))
+  assert.ok(isEvaluation({ ...data, langsmith_runs: [experiment] }))
+  for (const fields of [
+    { cases: [] }, { cases: [scenario, scenario] }, { sdk_version: 'private' }, { suite: 'test' },
+    { cases: [{ ...scenario, observed: [['toString']], matched: false }] },
+    { cases: [{ ...scenario, observed: [] }] }, { cases: [{ ...scenario, assertions: 1 }] },
+  ]) assert.equal(isEvaluation({ ...data, langsmith_runs: [{ ...experiment, ...fields }] }), false)
+})
+
+test('状态和断言需同时通过，实验对照排除其他套件、不同预期和更晚的运行', () => {
+  const earlier = { ...experiment, build_id: 'a'.repeat(16), started: '2026-12-16T00:00:00Z' }
+  const mismatch: CaseScore = { ...scenario, observed: [['routed']], matched: false }
+  const prior = { ...earlier, cases: [mismatch] }
+  const runs = [
+    { ...experiment, started: '2026-12-18T01:00:00Z' }, experiment,
+    { ...earlier, suite: 'workflow-v2' }, { ...earlier, cases: [{ ...scenario, expected: [] }] }, prior,
+  ]
+  assert.deepEqual(comparableRuns(runs, experiment), [prior])
+  assert.ok(passed(scenario))
+  assert.ok(!passed(mismatch))
+  assert.ok(!passed({ ...scenario, assertions: false }))
 })
 
 test('已确认交付须绑定完整提交及完成回执，缺失任务不当作交付失败', () => {

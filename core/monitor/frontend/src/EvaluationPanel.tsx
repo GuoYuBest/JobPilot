@@ -4,8 +4,9 @@ import {
   History, Info, RefreshCw, Search, Users, Wrench,
 } from 'lucide-react'
 import {
-  byPeriod, evidenceLabels, outcomes, ratio, readEvaluation, scopes, selectScores, summarizeScores,
-  type Evaluation, type Scope, type Score,
+  byPeriod, comparableRuns, evidenceLabels, outcomes, passed, ratio, readEvaluation,
+  scopes, selectScores, stateNames, summarizeScores,
+  type CaseScore, type Evaluation, type Experiment, type Scope, type Score,
 } from './evaluation'
 import { duration, formatCount, intentName, roles } from './labels'
 import { requestHash } from './request-link'
@@ -178,11 +179,77 @@ function Baseline({ runs }: { runs: Evaluation['benchmarks'] }) {
   </Panel>
 }
 
+function describeStates(paths: CaseScore['observed']) {
+  return paths.map(path => path.map(state => stateNames[state]).join(' → ') || '缺记录').join(' / ') || '缺记录'
+}
+
+function experimentLabel(run: Experiment) {
+  return stamp(run.started) + ' · ' + (run.build_id ?? '版本未知')
+}
+
+function Experiments({ runs }: { runs?: Experiment[] }) {
+  const [choice, setChoice] = useState('')
+  const [reference, setReference] = useState('')
+  const run = runs?.find(item => item.started === choice) ?? runs?.[0]
+  const command = <p className="eval-caption">在项目根目录运行 <code>uv run --locked --no-cache python -m core.monitor.benchmark --langsmith</code> 后刷新。仅使用模拟数据，关闭上传。</p>
+  if (!runs || !run) return <Panel title="LangSmith 本地评测" icon={<FlaskConical />}>
+    <div className="eval-blank">{runs ? '还没有本地实验记录' : '当前监测服务未提供本地实验，请使用新版监测服务。'}</div>
+    {command}
+  </Panel>
+  const earlier = comparableRuns(runs, run)
+  const baseline = earlier.find(item => item.started === reference) ?? earlier[0]
+  const prev = new Map(baseline?.cases.map(row => [row.name, passed(row)]))
+  const cases = run.cases
+  const improved = cases.filter(row => passed(row) && prev.get(row.name) === false).length
+  const regressed = cases.filter(row => !passed(row) && prev.get(row.name)).length
+  return <Panel title="LangSmith 本地评测" icon={<FlaskConical />}
+    action={<span>{run.suite} · SDK {run.sdk_version} · 耗时 {time(run.elapsed_ms)}</span>}>
+    <div className="eval-experiments">
+      <label>查看实验<select value={run.started} onChange={event => {
+        setChoice(event.target.value)
+        setReference('')
+      }}>
+        {runs.map(item => <option key={item.started} value={item.started}>{experimentLabel(item)}</option>)}
+      </select></label>
+      {baseline ? <label>对照实验<select value={baseline.started} onChange={event => setReference(event.target.value)}>
+        {earlier.map(item => <option key={item.started} value={item.started}>{experimentLabel(item)}</option>)}
+      </select></label> : <span>暂无相同评测集的更早记录</span>}
+    </div>
+    <div className="eval-experiments eval-totals">
+      <strong>场景通过 {cases.filter(passed).length} / {cases.length}</strong>
+      <span>断言通过 {cases.filter(c => c.assertions).length}</span>
+      <span>状态符合预期 {cases.filter(c => c.matched).length}</span>
+      <span>共 {cases.reduce((n,c) => n + c.expected.length, 0)} 个预期分支</span>
+      {baseline && <span>较对照改善 {improved} 项 · 退步 {regressed} 项</span>}
+    </div>
+    <div className="eval-scroll eval-paths"><table>
+      <thead><tr><th>场景</th><th>分组</th><th>实际状态（各分支用 / 分隔）</th><th>断言</th><th>状态核对</th><th>较对照</th></tr></thead>
+      <tbody>{cases.map(row => {
+        const previous = prev.get(row.name)
+        const changed = previous !== undefined && previous !== passed(row)
+        return <tr key={row.name}>
+          <td>{row.name}</td><td>{row.group}</td>
+          <td>{describeStates(row.observed)}
+            {!row.matched && <div className="eval-failed">预期 {describeStates(row.expected)}</div>}
+          </td>
+          <td className={row.assertions ? 'eval-verified' : 'eval-failed'}>{row.assertions ? '通过' : '未通过'}</td>
+          <td className={row.matched ? 'eval-verified' : 'eval-failed'}>{row.matched ? '符合' : '不符'}</td>
+          <td className={changed ? (passed(row) ? 'eval-verified' : 'eval-failed') : ''}>
+            {previous === undefined ? '—' : changed ? (passed(row) ? '改善' : '退步') : '持平'}
+          </td>
+        </tr>
+      })}</tbody>
+    </table></div>
+    <p className="eval-caption">场景通过需满足全部断言且各分支按预期暂停或结束。模拟受阻和异常属于预设场景。结果仅反映工作流规则，不衡量模型回答质量。</p>
+    {command}
+  </Panel>
+}
+
 function Dashboard({ data }: { data: Evaluation }) {
   const [scope, setScope] = useState<Scope>('execution')
   const [version,setVersion] = useState(false)
   const [period,setPeriod] = useState('')
-  const [benchmark, setBenchmark] = useState(false)
+  const [view, setView] = useState<'requests' | 'baseline' | 'langsmith'>('requests')
   const selected = selectScores(data.requests, scope)
   const periods = byPeriod(selected, version ? 'version' : 'date')
   const rows = periods.get(period) ?? selected
@@ -194,16 +261,24 @@ function Dashboard({ data }: { data: Evaluation }) {
     <div className="eval-toolbar">
       <div className="eval-switch" role="group" aria-label="评测样本">
         {(Object.keys(scopes) as Scope[]).map(key =>
-          <button key={key} aria-pressed={!benchmark && scope === key}
-            onClick={()=>{setScope(key);setPeriod('');setBenchmark(false)}}>
+          <button key={key} aria-pressed={view === 'requests' && scope === key}
+            onClick={()=>{setScope(key);setPeriod('');setView('requests')}}>
             {scopes[key]} <span>{selectScores(data.requests,key).length}</span>
           </button>)}
       </div>
-      <button className="outline eval-benchmark" aria-pressed={benchmark} onClick={()=>setBenchmark(!benchmark)}>
-        <FlaskConical size={16} /> 离线基准 {latest && <b className={fixed === total ? 'eval-verified' : 'eval-failed'}>{fixed} / {total}</b>}
-      </button>
+      <div className="row">
+        <button className="outline eval-benchmark" aria-pressed={view === 'baseline'}
+          onClick={()=>setView(view === 'baseline' ? 'requests' : 'baseline')}>
+          <FlaskConical size={16} /> 离线基准 {latest && <b className={fixed === total ? 'eval-verified' : 'eval-failed'}>{fixed} / {total}</b>}
+        </button>
+        <button className="outline eval-benchmark" aria-pressed={view === 'langsmith'}
+          onClick={()=>setView(view === 'langsmith' ? 'requests' : 'langsmith')}>
+          <ChartColumn size={16} /> LangSmith 本地评测
+        </button>
+      </div>
     </div>
-    {benchmark ? <Baseline runs={data.benchmarks} /> : !rows.length ? <div className="panel eval-blank">这类请求暂无可用样本</div> :
+    {view === 'langsmith' ? <Experiments runs={data.langsmith_runs} /> :
+      view === 'baseline' ? <Baseline runs={data.benchmarks} /> : !rows.length ? <div className="panel eval-blank">这类请求暂无可用样本</div> :
     <>
       <div className="eval-notes">
         <span><Info size={15} />{period || '全部时段'} · {rows.length} 个请求 · 测试与审查通过 {stats.states.verified} · 失败 {stats.states.failed} · 受阻 {stats.states.blocked} · 等待确认 {stats.states.waiting} · 待核实 {stats.states.unknown}</span>

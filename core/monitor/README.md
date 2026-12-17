@@ -33,6 +33,18 @@ uv run --locked python -m core.monitor
 
 在项目根目录运行 `uv run --locked --no-cache python -m core.monitor.benchmark`，刷新后选「离线基准」核对结果。固定套件 `workflow-v1` 使用模拟角色，覆盖需求与授权、拆分与开发、中断与恢复、返工与审查。它验证流程规则，不能衡量模型回答质量或真实交付成功率。整个过程不调用外部模型或上传数据。
 
+### LangSmith 本地评测
+
+在仓库根目录运行以下命令，完成后进入「质量评测 → LangSmith 本地评测」并刷新。页面只读，不启动实验。
+
+```powershell
+uv run --locked --no-cache python -m core.monitor.benchmark --langsmith
+```
+
+[评测入口](benchmark.py)只执行一次上述 12 个模拟场景的 17 个参数分支。在每个测试的独立临时目录中，复用事件读取器提取暂停与结束状态。[本地评测器](langsmith_eval.py)用 SDK 的 `Example` 和 [Client.evaluate](https://reference.langchain.com/python/langsmith/client/Client/evaluate) 对比预设状态和实际状态，另计全部分支的断言结果。两项均满足才算场景通过。受阻或异常可能正是预期结果。缺分支、跳过、失败或状态偏差均返回非零退出码。评测结果缺项、重复或运行中断时不写入新实验。
+
+使用锁定的 Python SDK，无须密钥或 LangSmith 服务。显式设置 `upload_runs=False` 和 `disable_evaluator_tracing=True`，关闭客户端 HTTP 适配器与批量追踪。SDK 将上传开关标注为测试阶段，升级时须重跑[离线隔离测试](../../tests/test_langsmith_eval.py)。不读取真实请求作为样本，不调用外部模型，不同步云端数据集或追踪记录。LangChain 的链回调只覆盖单次模型链，跨暂停、恢复的状态顺序仍以工作台事件为准。无需新增模型、文档加载、检索或切分组件。
+
 ### 确认交付
 
 质量评测的「交付证据」列按原任务列出第一个缺口。只有「待入口核验」可进入最终确认。由可信入口实际核对每条验收条件、开发自检、复测、只读审查和本次提交的文件差异，核对通过后在仓库根目录运行下列命令。将尖括号内容替换为真实值，最后一项按实际核验的子任务逐个列出编号。

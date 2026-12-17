@@ -39,9 +39,19 @@ type Benchmark = {
   suite: string; started: string; build_id: string | null; elapsed_ms: number
   groups: { name: string; passed: number; total: number }[]
 }
+export const stateNames = {
+  routed: '分派完成', clarify: '等待确认', unavailable: '受阻', error: '异常', unknown: '未知',
+}
+type Branches = (keyof typeof stateNames)[][]
+export type CaseScore = {
+  name: string; group: string; expected: Branches; observed: Branches
+  assertions: boolean; matched: boolean
+}
+export type Experiment = Omit<Benchmark, 'groups'> & { sdk_version: string; cases: CaseScore[] }
 export type Evaluation = {
   refreshed: string; skipped: number; fragments: number; retained: number
   requests: Score[]; benchmarks: Benchmark[]
+  langsmith_runs?: Experiment[]
 }
 
 function number(value: unknown): value is number {
@@ -55,6 +65,39 @@ function date(value: unknown) {
 }
 function build(value: unknown) {
   return value === null || (typeof value === 'string' && /^[0-9a-f]{16}$/.test(value))
+}
+
+function branches(value: unknown): value is Branches {
+  return Array.isArray(value) && value.every(branch => Array.isArray(branch)
+    && branch.every(state => typeof state === 'string' && Object.hasOwn(stateNames, state)))
+}
+
+function isExperiment(run: unknown): run is Experiment {
+  if (!isObject(run) || !date(run.started) || !build(run.build_id) || !number(run.elapsed_ms)
+    || typeof run.suite !== 'string' || !/^workflow-v\d+$/.test(run.suite)
+    || typeof run.sdk_version !== 'string' || !/^\d+\.\d+\.\d+$/.test(run.sdk_version)
+    || !Array.isArray(run.cases) || !run.cases.length) return false
+  const names = new Set<string>()
+  for (const row of run.cases) {
+    if (!isObject(row) || typeof row.name !== 'string' || !/^[一-龥]{2,32}$/.test(row.name)
+      || names.has(row.name) || typeof row.group !== 'string' || !/^[一-龥]{2,16}$/.test(row.group)
+      || !branches(row.expected) || !row.expected.length || row.expected.some(b => !b.length)
+      || !branches(row.observed) || typeof row.assertions !== 'boolean'
+      || row.matched !== (JSON.stringify(row.observed) === JSON.stringify(row.expected))) return false
+    names.add(row.name)
+  }
+  return true
+}
+
+export function comparableRuns(runs: Experiment[], current: Experiment) {
+  return runs.slice(runs.indexOf(current) + 1).filter(other =>
+    other.suite === current.suite && other.cases.length === current.cases.length &&
+    current.cases.every(row => other.cases.some(old => row.name === old.name
+      && row.group === old.group && JSON.stringify(row.expected) === JSON.stringify(old.expected))))
+}
+
+export function passed(row: CaseScore) {
+  return row.assertions && row.matched
 }
 
 function validDelivery(item: Record<string, unknown>) {
@@ -88,6 +131,8 @@ export function isEvaluation(data: unknown): data is Evaluation {
         isObject(tool) && typeof tool.name === 'string' && isObject(tool.reasons)
         && [tool.success, tool.failed, tool.pending, tool.repeated, ...Object.values(tool.reasons)].every(number)
         && Object.values(tool.reasons).reduce<number>((sum, n) => sum + Number(n), 0) === tool.failed))
+    && (data.langsmith_runs === undefined ||
+      (Array.isArray(data.langsmith_runs) && data.langsmith_runs.every(isExperiment)))
     && Array.isArray(data.benchmarks) && data.benchmarks.every((run: unknown) =>
       isObject(run) && date(run.started) && build(run.build_id) && typeof run.suite === 'string'
       && number(run.elapsed_ms) && Array.isArray(run.groups) && run.groups.length > 0

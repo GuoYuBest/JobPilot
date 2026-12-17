@@ -195,9 +195,9 @@ export const projectTodos: Todo[] = [
       note: '已按日期和版本展示首轮结果、工具异常、退回、耗时与交付证据。按已核验交付计算开发 Token 成本，计入失败尝试。待用同一真实评测集对比，保留缺证据提示。',
     },
     {
-      id: 'eval-langsmith', priority: 'P1', status: 'open',
+      id: 'eval-langsmith', priority: 'P1', status: 'active',
       title: '接入 LangSmith 评测与实验对比',
-      note: '先用虚构数据在关闭上传的环境中验证本地评测和结果留存。再核对数据集、实验和调用链，单独确认外发范围及费用。',
+      note: '已接入本地评测和同套件实验对比，使用虚构数据核对断言与状态变化。云端数据集和调用链未启用，外发范围及费用另行确认。',
     },
     {
       id: 'eval-llm-judge', priority: 'P1', status: 'open',
