@@ -13,6 +13,7 @@ import core.roles.role_agents as role_agents
 from backend.config import DevelopmentLogSettings
 from core.logger import configure_llm_logging, shutdown_llm_logging
 from core.roles import ROLE_PROMPTS, ProjectContext, Role, get_agent
+from core.roles.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
 from core.roles.prompts.shared_rules import (
     COMMON_RULES,
     DEVELOPMENT_RULES,
@@ -50,6 +51,16 @@ def test_role_catalog_has_five_distinct_prompts() -> None:
         title, focus = _ROLE_EXPECTATIONS[role]
         assert title in prompt and focus in prompt
         assert prompt.startswith(COMMON_RULES)
+
+
+def test_verified_locations_only_requested_in_feasibility() -> None:
+    before, field = REQUIREMENT_RULES.split("feasibility")
+    field, after = field.split("acceptance", 1)
+    assert "可行性与缺口" in field and "本轮核实" in field
+    assert "仓库相对路径和符号" in field and "按需附调用方、测试位置或行号" in field
+    assert "定位去重，仅供核对" in field and "禁写命令、原文或猜测" in field
+    for other in (before, after, TASK_BREAKDOWN_RULES, *ROLE_PROMPTS.values()):
+        assert "仓库相对路径和符号" not in other
 
 
 def test_roles_share_project_prefix_and_keep_role_instructions_separate(

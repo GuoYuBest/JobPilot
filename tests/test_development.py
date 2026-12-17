@@ -283,10 +283,11 @@ def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mock]:
 
 
 def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextStore) -> None:
+    location = "src/filter.py <Filter> & caller"
     _set_replies(
         cli,
         _decision("execution", Role.BACKEND_DEVELOPER),
-        json.dumps(_DOCUMENT),
+        json.dumps({**_DOCUMENT, "feasibility": location}),
         _development_plan(_BACKEND_TASK),
         _completed("完成"),
         _PASSED,
@@ -313,9 +314,14 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
         None,
         None,
     ]
-    for c in calls[1:]:
-        assert c["shared"] == common
+    for index, c in enumerate(calls):
         full = c["prompt"].decode()
+        assert full.count(escape(location)) == int(index >= 2)
+        assert full.count("document.feasibility") == int(index >= 3)
+        assert ("合并互不依赖的只读查询" in full) == (index == 1 or index >= 3)
+        if index == 0:
+            continue
+        assert c["shared"] == common
         assert full.startswith(common) and full.count("唯一公共规则") == 1
         assert "执行模拟需求" in full[len(common) :]
         if c["planning"]:
@@ -371,6 +377,8 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role)
             assert ('shell_environment_policy.set.UV_NO_CACHE="1"' in args) == writable
             assert ('shell_environment_policy.set.GIT_OPTIONAL_LOCKS="0"' in args) == has_tools
             assert ("Get-Content -LiteralPath" in options["input"].decode()) == has_tools
+            assert ("git grep -n -F" in options["input"].decode()) == has_tools
+            assert ("Select-String" in options["input"].decode()) == has_tools
             assert ("pytest 省略 --basetemp" in options["input"].decode()) == writable
 
 
@@ -3466,6 +3474,7 @@ def test_independent_test_and_review_share_rounds_and_retest_all(
         assert "private-new-api" not in prompts[index]
     assert "private-new-api" in prompts[8] and "private-first-change" not in prompts[8]
     assert '"repair_history"' not in prompts[8]
+    assert all("document.feasibility" in prompts[i] for i in (7, 8, 12))
     assert '"repair_history"' in prompts[12] and "private-new-page" in prompts[12]
     assert "private-page-cause" in prompts[12] and "private-api-cause" not in prompts[12]
     assert "private-bug-1" not in prompts[12] and "private-other-change" not in prompts[12]
