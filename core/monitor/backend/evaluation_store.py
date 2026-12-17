@@ -1,5 +1,6 @@
 """本地评测库。只留统计快照和离线基准结果，不复制任务、事件或测试输出。"""
 
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -9,7 +10,14 @@ from threading import Lock
 
 from pydantic import AwareDatetime, Field
 
-from .evaluation import Measurements, RequestScore, measure
+from core.development.delivery import delivery_gap
+from core.development.task_store import (
+    TASK_ID_PATTERN,
+    get_development_task,
+    open_task_store,
+)
+
+from .evaluation import DeliveryEvidence, Measurements, RequestScore, measure
 from .event_feed import iter_history
 
 _LOCK = Lock()
@@ -72,7 +80,44 @@ def save_benchmark(directory: Path, result: BenchmarkRun) -> None:
         )
 
 
-def evaluate_history(directory: Path) -> EvaluationReport:
+def _attach_delivery(rows: list[RequestScore]) -> None:
+    """仅关联本项目原任务，评测库不复制回执或保存可能过期的交付结论。"""
+    candidates = [r for r in rows if r.intent == "execution" and r.developer]
+    if not candidates:
+        return
+    for row in candidates:
+        row.delivery = DeliveryEvidence(status="unavailable")
+    try:
+        with open_task_store():
+            for row in candidates:
+                if re.fullmatch(TASK_ID_PATTERN, row.request_id) is None:
+                    row.delivery = DeliveryEvidence(status="missing")
+                    continue
+                try:
+                    task = get_development_task(row.request_id)
+                except ValueError:
+                    continue
+                if not task:
+                    row.delivery = DeliveryEvidence(status="missing")
+                    continue
+                gap = delivery_gap(task.state)
+                if gap or row.outcome != "verified":
+                    row.delivery = DeliveryEvidence(status=gap or "log", revision=task.revision)
+                elif receipt := task.delivery:
+                    row.delivery = DeliveryEvidence(
+                        status="confirmed",
+                        revision=task.revision,
+                        commit_id=receipt.commit_id,
+                        confirmed_at=receipt.confirmed_at,
+                    )
+                else:
+                    row.delivery = DeliveryEvidence(status="pending", revision=task.revision)
+    except (OSError, sqlite3.Error):
+        # 任务库故障不应抹去可读取的历史，受影响的请求保持不可核实。
+        return
+
+
+def evaluate_history(directory: Path, *, include_tasks: bool = False) -> EvaluationReport:
     """刷新时重算仍有起点的请求。过期归档不删除历史，短片段不能回退已有进度。"""
     with _LOCK:
         scores, skipped, fragments = measure(iter_history(directory))
@@ -101,6 +146,8 @@ def evaluate_history(directory: Path) -> EvaluationReport:
                     "SELECT result FROM benchmarks ORDER BY started DESC LIMIT 12"
                 )
             ]
+        if include_tasks:
+            _attach_delivery(rows)
         return EvaluationReport(
             refreshed=datetime.now(UTC),
             skipped=skipped,

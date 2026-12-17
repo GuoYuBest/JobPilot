@@ -63,3 +63,23 @@ test('拒绝异常版本、错误计数、未知结果和失真的评测记录',
   }
   assert.equal(isEvaluation({ ...data, benchmarks: [{ ...run, groups: [{ name: '回归', passed: 2, total: 1 }] }] }), false)
 })
+
+test('已确认交付须绑定完整提交及完成回执，缺失任务不当作交付失败', () => {
+  const delivery = {
+    status: 'confirmed', revision: 8, commit_id: 'a'.repeat(40), confirmed_at: sample().started,
+  } as const
+  const row = sample({ delivery, outcome: 'verified', tokens: 100 })
+  const data = { refreshed: row.started, retained: 0, skipped: 0, fragments: 0, requests: [row], benchmarks: [] }
+  assert.ok(isEvaluation(data))
+  for (const change of [{ commit_id: 'a' }, { revision: 0 }, { confirmed_at: null }, { status: 'pending' }]) {
+    assert.equal(isEvaluation({ ...data, requests: [{ ...row, delivery: { ...delivery, ...change } }] }), false)
+  }
+  assert.equal(isEvaluation({ ...data, requests: [sample({ delivery })] }), false)
+  const failed = sample({ outcome: 'failed', tokens: 40,
+    delivery: { status: 'testing', revision: 3, commit_id: null, confirmed_at: null } })
+  const s = summarizeScores([row, failed, sample({ intent: 'discussion', tokens: 180 })])
+  assert.deepEqual([s.covered, s.delivered, s.perDelivery], [2,1,140])
+  assert.equal(summarizeScores([row, { ...failed, tokens: null }]).perDelivery, null)
+  assert.equal(summarizeScores([row, sample({ tokens: 1 })]).perDelivery, null)
+  assert.equal(summarizeScores([failed]).perDelivery, null)
+})

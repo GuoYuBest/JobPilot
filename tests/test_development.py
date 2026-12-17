@@ -46,9 +46,10 @@ from core.development.context_session import (
     save_chat_reply,
 )
 from core.development.context_store import ContextStore, get_context_session_id
+from core.development.delivery import DeliveryReceipt, delivery_gap
 from core.development.execution_monitor import run_execution
 from core.development.task_decisions import TaskDecision, apply_task_decision
-from core.development.task_store import TaskSession, open_task_store
+from core.development.task_store import TaskConflictError, TaskSession, open_task_store
 from core.intent import ExecutionReport, RequirementDocument, TaskBreakdown
 from core.intent.development_flow import DevelopmentFlow
 from core.intent.intent_recognition import Intent, IntentDecision, Target
@@ -59,7 +60,9 @@ from core.logger.codex_events import CodexEvents
 from core.logger.event_labels import is_request_summary, summarize_request
 from core.logger.llm_log import _EventFile
 from core.monitor.backend import create_app
+from core.monitor.backend.evaluation_store import evaluate_history
 from core.monitor.backend.event_feed import EventFeed
+from core.monitor.confirm_delivery import confirm_delivery
 from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, ProjectContext, Role
 from core.roles.project_context import load_project_context
 from core.roles.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
@@ -304,10 +307,77 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role)
         for (args,), options in cli.call_args_list:
             has_tools = "shell_tool" not in args
             writable = "workspace-write" in args
+            assert ("allow_login_shell=false" in args) == has_tools
             assert ('shell_environment_policy.set.UV_NO_CACHE="1"' in args) == writable
             assert ('shell_environment_policy.set.GIT_OPTIONAL_LOCKS="0"' in args) == has_tools
             assert ("Get-Content -LiteralPath" in options["input"].decode()) == has_tools
             assert ("pytest 省略 --basetemp" in options["input"].decode()) == writable
+
+
+def test_delivery_requires_complete_receipts_current_commit_and_one_confirmation(
+    cli: Mock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("private-delivery"),
+        _PASSED,
+        _AUDIT,
+    )
+    result = run_development("虚构开发需求", execute=True)
+    assert result.status == "routed" and result.request_id
+    rid = result.request_id
+    task = get_development_task(rid)
+    assert task and task.delivery is None and delivery_gap(task.state) is None
+    state = task.state
+    old = state.reports[0].model_copy(update={"handoff": None})
+    assert (
+        delivery_gap(state.model_copy(update={"reports": (old, *state.reports[1:])}))
+        == "development"
+    )
+    assert delivery_gap(state.model_copy(update={"reports": state.reports[:1]})) == "testing"
+    assert delivery_gap(state.model_copy(update={"review": None})) == "review"
+    assert delivery_gap(state.model_copy(update={"status": "unconfirmed"})) == "task"
+    receipt = DeliveryReceipt(revision=task.revision, commit_id="b" * 40, checked_ids=(1, 2))
+    with monkeypatch.context() as env:
+        env.setenv("JOBPILOT_CODEX_CHILD", "1")
+        with pytest.raises(PermissionError):
+            confirm_delivery(rid, receipt)
+    with pytest.raises(TaskConflictError):
+        confirm_delivery(rid, receipt.model_copy(update={"revision": task.revision - 1}))
+    with patch("core.monitor.confirm_delivery._check_commit", side_effect=ValueError):
+        with pytest.raises(ValueError):
+            confirm_delivery(rid, receipt)
+    with patch("core.monitor.confirm_delivery._check_commit"):
+        with pytest.raises(ValueError):
+            confirm_delivery(rid, receipt.model_copy(update={"checked_ids": (1, 1)}))
+        with TestClient(
+            create_app(),
+            base_url="http://127.0.0.1:8765",
+            headers={"sec-fetch-site": "same-origin"},
+        ) as client:
+            before = client.get("/api/evaluation").json()["requests"][0]
+            assert before["delivery"]["status"] == "pending"
+            assert not before["delivery"]["commit_id"]
+            confirm_delivery(rid, receipt)
+            with pytest.raises(TaskConflictError):
+                confirm_delivery(rid, receipt)
+            with pytest.raises(TaskConflictError):
+                TaskSession(task).confirm_delivery(receipt)
+            after = client.get("/api/evaluation")
+            assert "private-delivery" not in after.text and "checked_ids" not in after.text
+            evidence = after.json()["requests"][0]["delivery"]
+            assert evidence["status"] == "confirmed" and evidence["revision"] == task.revision + 1
+            assert evidence["commit_id"] == receipt.commit_id
+            assert client.get(f"/api/tasks/{rid}").json()["delivery_commit"] == receipt.commit_id
+    assert evaluate_history(tmp_path).requests[0].delivery is None
+    saved = get_development_task(rid)
+    assert saved and saved.delivery == receipt and saved.state == state
+    assert cli.call_count == 6
 
 
 def test_writes_do_not_persist_across_calls_to_same_agent(cli: Mock) -> None:

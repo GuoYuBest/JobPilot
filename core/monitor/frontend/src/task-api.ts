@@ -33,6 +33,7 @@ export type TaskView = {
   phase: keyof typeof taskPhases
   task_id: number | null
   completed_ids: number[]
+  delivery_commit?: string | null
   repair_rounds: number
   timeline: DecisionRecord[]
   question: string | null
@@ -76,6 +77,9 @@ function isTaskView(value: unknown, id: string): value is TaskView {
     !Object.hasOwn(taskStatuses, status) ||
     typeof phase !== 'string' ||
     !Object.hasOwn(taskPhases, phase) ||
+    (value.delivery_commit != null &&
+      (status !== 'completed' || phase !== 'delivery' || typeof value.delivery_commit !== 'string'
+       || !/^[0-9a-f]{40}$/.test(value.delivery_commit))) ||
     ![question, value.pending_clarification, value.goal, value.scope, value.acceptance].every(
       (text) => text === null || typeof text === 'string',
     ) ||

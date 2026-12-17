@@ -107,6 +107,15 @@ test('刷新读取当前文档、依赖、已完成回执编号、时间线和�
   assert.deepEqual(await readTask(id, signal), snapshot)
   assert.equal(get.mock.callCount(), 2)
   assert.equal(makeDecision(snapshot, 'confirm', '', true), undefined)
+  snapshot.delivery_commit = 'a'.repeat(40)
+  await assert.rejects(readTask(id, signal))
+  snapshot.status = 'completed'
+  snapshot.phase = 'delivery'
+  snapshot.task_id = null
+  snapshot.completed_ids = snapshot.tasks.map(item => item.id)
+  assert.deepEqual(await readTask(id, signal), snapshot)
+  snapshot.delivery_commit = 'untrusted'
+  await assert.rejects(readTask(id, signal))
 })
 
 test('拒绝跨任务、版本、角色、进度、授权、空值与依赖不符的快照', async (t) => {

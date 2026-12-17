@@ -261,10 +261,12 @@ class CodexChatModel(BaseChatModel):
             )
             model = self.settings.role_model
         if os.name == "nt" and self.role is not None:
-            # 仅给本次子命令设置环境，避免只读查询刷新 Git 索引或创建字节码。
+            # 角色启动 PowerShell 时不加载个人 Profile，避免初始化错误污染工具结果。
+            command.extend(["-c", "allow_login_shell=false"])
             options = {"GIT_OPTIONAL_LOCKS": "0", "PYTHONDONTWRITEBYTECODE": "1"}
             instructions += (
-                "Windows 用 PowerShell，避免嵌套 shell 和多层引号。按目标目录检索，"
+                "Windows 用非登录 PowerShell，省略 login 或设为 false，不加载个人配置。"
+                "避免嵌套 shell 和多层引号。按目标目录检索，"
                 "用 Get-Content -LiteralPath '文件' -Encoding utf8、rg -n -F -- '文本' 目录、"
                 "git status --short 分别读文件、查文本、查改动。排除构建产物和临时目录。"
                 "检查、检索、修改分开执行，区分无匹配、权限错误和验证失败。"
@@ -272,9 +274,11 @@ class CodexChatModel(BaseChatModel):
             if can_write:
                 options["UV_NO_CACHE"] = "1"
                 instructions += (
-                    "验证优先用 uv run --locked --no-cache python -m pytest 指定用例，"
+                    "验证优先用 uv run --locked --no-cache python -m pytest "
+                    "-p no:cacheprovider 指定用例，"
                     "静态检查用 uv run --locked --no-cache ruff check 指定路径。"
-                    "pytest 省略 --basetemp。独立脚本用系统临时目录下的 JobPilot 子目录，"
+                    "pytest 省略 --basetemp，由项目自动隔离测试目录。"
+                    "独立脚本用系统临时目录下的 JobPilot 子目录，"
                     "受限时用 output/temp/，按次隔离并清理。禁止在项目根目录建临时目录或将 TEMP、"
                     "TMP 指向项目根目录。两处都不可用时报告阻塞，不提权或盲目重试。"
                 )

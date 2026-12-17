@@ -18,6 +18,8 @@
 
 复用 LangChain `Runnable.with_listeners` 和 `Run.latency` 已生成的事件。锁定版 LangSmith 的 `evaluate(upload_runs=False)` 可运行本地实验，不能直接从已有工作台日志还原退回、配对回执或提供同源统计接口。此处用标准库 SQLite、Pydantic 和现有 pytest 场景补齐这些能力，无需重新运行模型、加载文档或新增依赖。
 
+默认监测服务读取 [原任务快照](../../development/task_store.py)，按编号为开发请求附加 `delivery`，仅含首个证据缺口或确认状态、任务版本和可选提交编号、确认时间。缺快照、损坏、记录不完整、待核验和已核验分开展示。自定义日志目录不自动关联本机任务。原任务详情仅增加可空 `delivery_commit`，没有交付写接口。任务库保留完整依据，统计库不复制任务内容。
+
 ## 原任务人工决策
 
 [任务接口](task_api.py)与事件流同端口。所有请求须由本机页面同源发起，携带浏览器生成的 `Sec-Fetch-Site: same-origin`。POST 另需同源 `Origin`、`Content-Type: application/json` 和单个 `X-JobPilot-Decision` 请求头，值取自当前详情的 `decision_token`。不接受表单、跨站请求、查询参数或旧版本。服务仅供可信本机单用户使用，没有账号登录。能伪造浏览器请求头并读取本机接口的其他进程仍属于信任边界内，禁止共享端口。

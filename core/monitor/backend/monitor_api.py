@@ -109,6 +109,7 @@ def create_app(
     should_stop: Callable[[], bool] | None = None,
 ) -> FastAPI:
     """共享只读事件窗口，人工操作由可信开发入口处理。"""
+    include_tasks = log_directory is None
     if log_directory is None:
         log_directory = get_llm_log_directory(get_development_settings().logging)
     static = static_directory or Path(__file__).resolve().parents[1] / "frontend" / "dist"
@@ -132,7 +133,7 @@ def create_app(
     @app.get("/api/evaluation")
     def get_evaluation() -> EvaluationReport:
         try:
-            return evaluate_history(directory)
+            return evaluate_history(directory, include_tasks=include_tasks)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
             _logger.error("本地评测不可用 | type=%s", type(error).__name__)
             raise HTTPException(503, "无法核实评测数据，请检查本地日志与评测库。") from None

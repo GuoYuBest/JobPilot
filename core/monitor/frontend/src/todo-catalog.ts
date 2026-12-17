@@ -10,7 +10,7 @@ export const projectTodos: Todo[] = [
     {
       id: 'permissions', priority: 'P0', status: 'active',
       title: '执行前检查环境、依赖和 Windows 工具权限',
-      note: '已减少不必要的写入。启动前核对工作区、可写路径、依赖、工具和服务版本，受阻时列出原因与处理办法。',
+      note: 'Windows 子角色已禁用登录脚本，受限 pytest 启动前检查临时目录写入能力，按次隔离并清理。后续核对依赖、工具和服务版本，按新样本复查权限失败率。',
     },
     {
       id: 'baseline', priority: 'P0', status: 'open',
@@ -104,9 +104,9 @@ export const projectTodos: Todo[] = [
   ]),
   ...group('需求分析与返工', 'delivery', [
     {
-      id: 'delivery-checks', priority: 'P0', status: 'open',
+      id: 'delivery-checks', priority: 'P0', status: 'active',
       title: '逐项自动核对交付验收条件',
-      note: '将每条需求对应到实际改动、独立测试和只读审查证据。缺少依据时标为待核实，存在失败时阻止交付，最后由入口核验。',
+      note: '已逐项核对开发自检、修复、独立测试和只读审查，入口核实全部子任务并绑定提交后可确认交付。待补需求案例与改动文件、测试用例之间的逐条映射。',
     },
     {
       id: 'repeat', priority: 'P1', status: 'open', stage: 'evaluation',
@@ -192,7 +192,7 @@ export const projectTodos: Todo[] = [
     {
       id: 'trends', priority: 'P0', status: 'active',
       title: '开发评测看板，按版本对比工具异常率与返工成本',
-      note: '已按日期和开发版本展示样本量、首轮结果、工具异常、退回批次、耗时与已报 Token。待补最终交付确认，再用同一评测集计算交付成功率与单次成功交付成本，计入失败尝试。',
+      note: '已按日期和版本展示首轮结果、工具异常、退回、耗时与交付证据。按已核验交付计算开发 Token 成本，计入失败尝试。待用同一真实评测集对比，保留缺证据提示。',
     },
     {
       id: 'eval-langsmith', priority: 'P1', status: 'open',

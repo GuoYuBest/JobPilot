@@ -46,6 +46,28 @@
 .eval-notes svg {
   color: var(--primary);
 }
+.eval-delivery, .eval-delivery strong {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 22px;
+}
+.eval-delivery {
+  padding: 13px 17px;
+  font-size: 13px;
+  color: var(--sub);
+}
+.eval-delivery strong, .eval-delivery b {
+  color: var(--ink);
+  gap: 8px;
+}
+.eval-delivery b {
+  margin-left: 5px;
+}
+.eval-delivery span:last-child {
+  margin-left: auto;
+}
 .eval-cards, .eval-pair, .eval-run > div:last-child {
   display: grid;
   grid-template-columns: repeat(4,minmax(0,1fr));

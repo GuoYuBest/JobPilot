@@ -28,6 +28,12 @@
 - 主 Codex 交付时核对编号和链接。执行还须核对 `status=routed`、`intent=execution`、各角色回执、实际改动与验证结果。仅有进程退出码或只读答复不能作为执行证明。
 - [执行回执](../intent/README.md#执行回执)要求每个完成角色提供 `reuse_review`。入口将通过校验的记录按角色放入 `reuse_reviews`，供主 Codex 对照依赖版本、接口、调用方和测试复核。旧版缺少复用依据的完成回执会中断执行。CLI 复用 Pydantic 的 `model_json_schema(mode="serialization")` 将全部字段列为必填，受阻或失败且缺少依据时明确填 `null`。
 
+### 入口确认交付
+
+入口主 Codex 在本轮完成任务后，核对原任务全部开发与测试项、修复、审查证据、实际文件范围及本次本地提交。对工作台已完成且证据齐备的任务，使用[本机确认命令](../monitor/README.md#确认交付)记录确认。只读请求、单独测试和未通过工作台分派的改动没有这一步。人类不需要重复提交开发请求。
+
+[delivery.py](delivery.py) 复用角色匹配、计划顺序、独立测试回执和缺陷归属校验。要求每个开发项自检通过，历次修复有根因和通过记录，最终独立测试全部通过，只读审查完成，原任务处于已完成的交付阶段。旧回执缺少自检时仍可查看，无法确认交付。LangChain `Runnable.with_listeners` 和 `Run.latency` 无法证明工作区已交付，`HumanInTheLoopMiddleware` 用于工具审批，不能代替本地提交和原任务版本校验。沿用任务库的事务、版本条件写入和快照摘要，确认后拒绝再写同一任务。
+
 ## 对话输入契约
 
 入口在仓库根目录运行 `uv run --locked --no-cache python -m core.development --chat`，以 UTF-8 标准输入发送一份 JSON。独立需求只需要 `text`。跟进问题可按时间顺序附带最少的相关历史。
@@ -198,6 +204,8 @@ print(result.status, result.roles, result.message)
 
 Windows 下[模型适配器](codex_model.py)复用 Codex CLI 的 `shell_environment_policy.set`，只对角色子命令设置 `GIT_OPTIONAL_LOCKS=0` 和 `PYTHONDONTWRITEBYTECODE=1`，降低查询时的非必要写入。可写角色另设 `UV_NO_CACHE=1`，用临时目录避开共享缓存写入。LangChain 回调只观察调用，无法设置 CLI 内部子命令环境。提示角色用 PowerShell 单条命令定向读取、检索和验证。实际权限仍取决于沙箱和目录，临时目录不可用时报告受阻，禁止提权或自动重试。
 
-可写角色的 Windows 指令沿用[项目测试临时目录](../../tests/README.md#测试临时目录)。pytest 使用默认隔离目录，独立脚本禁止把临时路径指向项目根目录。LangChain 回调无法控制脚本启动前的路径选择，pytest 内部由项目钩子核对。
+Windows 角色子进程单独传入 [`allow_login_shell=false`](https://learn.chatgpt.com/docs/config-file/config-reference)，让 [PowerShell 不加载个人配置](https://github.com/openai/codex/blob/main/codex-rs/core/src/shell.rs)。避免 Conda 等启动脚本的拒绝访问提示混入工具输出，原有沙箱和授权保持不变。分类和摘要调用仍禁用 shell。
+
+可写角色的 Windows 指令沿用[项目测试临时目录](../../tests/README.md#测试临时目录)。pytest 使用默认隔离目录和 `-p no:cacheprovider`，独立脚本禁止把临时路径指向项目根目录。LangChain 回调无法控制脚本启动前的路径选择，pytest 内部由项目钩子核对。
 
 Windows 下验证写入时，使用继承项目目录访问权限的独立测试仓库，检查目标文件内容和其他文件是否变化。Python 的 `TemporaryDirectory` 可能创建仅所有者可访问的目录，即使启用了 `:workspace`，沙箱仍会收到拒绝访问的错误。

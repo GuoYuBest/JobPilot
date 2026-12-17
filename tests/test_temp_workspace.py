@@ -12,6 +12,8 @@ import pytest
 
 @pytest.fixture
 def project(tmp_path: Path) -> Path:
+    # 嵌套工作区也必须以模拟项目为根，避免向外层仓库的 output 写入。
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     shutil.copyfile(Path(__file__).with_name("conftest.py"), tmp_path / "conftest.py")
     (tmp_path / "test_sample.py").write_text(
         """import os
@@ -34,7 +36,12 @@ def test_isolated(tmp_path):
 def _run(
     root: Path, sample: str, *args: str, system: str = "system"
 ) -> subprocess.CompletedProcess[str]:
-    env = dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTEST_ADDOPTS="", SAMPLE=sample)
+    env = dict(
+        os.environ,
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+        PYTEST_ADDOPTS="-p no:cacheprovider",
+        SAMPLE=sample,
+    )
     env["TEMP" if os.name == "nt" else "TMPDIR"] = str(root / system)
     return subprocess.run(
         [sys.executable, "-m", "pytest", "-q", f"--junitxml=output/tests/{sample}.xml", *args],
@@ -74,6 +81,32 @@ def test_temp_fallback_then_stop_without_using_project_root(project: Path) -> No
     location.parent.write_text("blocked", encoding="utf-8")
     assert _run(project, "blocked").returncode == pytest.ExitCode.USAGE_ERROR
     assert not (project / "blocked").exists() and not list(project.glob("run-*"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="仅验证 Windows 受限子进程")
+def test_restricted_child_checks_access_before_creating_a_workspace(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JOBPILOT_CODEX_CHILD", "1")
+    # os.access 在 Windows 上可能报告可写，但真实 mkdir 被拒绝。
+    with (project / "conftest.py").open("a", encoding="utf-8") as stream:
+        stream.write(
+            """
+original_mkdir = os.mkdir
+def deny_temp(path, mode=0o777, **kwargs):
+    folder = Path(path)
+    if folder.name.startswith("run-") and folder.parent.name == "temp":
+        raise PermissionError("simulated")
+    original_mkdir(path, mode, **kwargs)
+os.mkdir = deny_temp
+"""
+        )
+    (project / "system").write_text("blocked", encoding="utf-8")
+    result = _run(project, "restricted")
+    assert result.returncode == 0
+    location = Path((project / "restricted").read_text(encoding="utf-8"))
+    assert location.parent == project / "output" / "tests"
+    assert not location.exists() and not list((project / "output" / "temp").iterdir())
 
 
 @pytest.mark.parametrize(

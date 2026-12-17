@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
+from core.development.delivery import EvidenceGap
 from core.logger.llm_log import REQUEST_ID_PATTERN
 from core.roles import Role
 
@@ -38,6 +39,13 @@ class ToolUsage(Measurements):
     reasons: dict[str, int] = Field(default_factory=dict)
 
 
+class DeliveryEvidence(Measurements):
+    status: EvidenceGap | Literal["missing", "unavailable", "log", "pending", "confirmed"]
+    revision: int | None = None
+    commit_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+    confirmed_at: AwareDatetime | None = None
+
+
 class RequestScore(Measurements):
     request_id: str = Field(pattern=f"^{REQUEST_ID_PATTERN.pattern}$")
     started: AwareDatetime
@@ -45,6 +53,7 @@ class RequestScore(Measurements):
     intent: Literal["execution", "discussion", "draft", "other"] = "other"
     outcome: Outcome = "unknown"
     developer: bool = False
+    delivery: DeliveryEvidence | None = None
     first_pass: bool | None = None
     elapsed_ms: float | None = None
     tokens: int | None = None

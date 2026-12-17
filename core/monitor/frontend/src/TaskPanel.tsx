@@ -216,7 +216,9 @@ export function TaskPanel({ id, connection, pin, hidden }: Props) {
       <div className="progress-heading">
         <h2>
           <ClipboardList />
-          {task ? taskStatuses[task.status] : '原任务进度'}
+          {task?.delivery_commit
+            ? '已核验交付 · ' + task.delivery_commit.slice(0, 8)
+            : task ? taskStatuses[task.status] : '原任务进度'}
         </h2>
         {task && (
           <span>

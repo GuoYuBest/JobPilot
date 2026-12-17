@@ -4,7 +4,9 @@
 
 ## 测试临时目录
 
-[conftest.py](conftest.py) 复用 pytest 的临时路径工厂和退出清理钩子，配合标准库 `TemporaryDirectory`。LangChain 回调仅覆盖模型链，不能管理整个测试进程。每次默认在系统临时目录的 `JobPilot/` 下独立运行，受限时改用 `output/temp/`，两处都不可写就停止。通过和失败退出均清理本次目录，清理失败报告路径。强制终止可能留下文件，禁止按名称批量删除历史目录。
+Windows 工作台子角色带有 `JOBPILOT_CODEX_CHILD=1`。该进程只使用项目内测试目录，优先 `output/temp/`，已有目录拒绝写入时改用 `output/tests/`。使用随机名称实际创建并移除空目录，避免 Windows 把权限错误当成重名反复尝试。仅在这次 pytest 随机临时目录内，通过 `pytest.MonkeyPatch` 让 Windows 的新建目录继承父目录权限，避免 Python 的仅属主权限阻止受限进程读写自建的虚构数据。退出时还原。不会修改现有文件权限、角色权限或用户配置。使用 `-p no:cacheprovider` 避免项目缓存目录的额外写入。
+
+[conftest.py](conftest.py) 复用 pytest 的临时路径工厂和退出清理钩子，配合标准库 `TemporaryDirectory`。LangChain 回调仅覆盖模型链，不能管理整个测试进程。普通测试默认在系统临时目录的 `JobPilot/` 下独立运行，受限时改用 `output/temp/`，两处都不可写就停止。通过和失败退出均清理本次目录，清理失败报告路径。强制终止可能留下文件，禁止按名称批量删除历史目录。
 
 禁止在项目根目录创建随机测试目录。请省略 `--basetemp`。旧命令指定根目录下的 `jobpilot-tests-*`、`jobpilot-pytest-*`、`pytest-of-*` 或其子目录时，未创建的目标自动改用本次隔离目录，已存在的目标会中止测试，防止 pytest 清空原文件。其他显式临时路径仍由 pytest 管理。需要保留报告时使用 `uv run --locked pytest --junitxml=output/tests/result.xml`，并发运行使用不同文件名。
 

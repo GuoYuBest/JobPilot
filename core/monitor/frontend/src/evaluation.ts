@@ -9,6 +9,15 @@ export const outcomes = {
 export const scopes = {
   execution: '执行请求', development: '仅开发任务', discussion: '讨论', draft: '草案', all: '全部请求',
 }
+export const evidenceLabels = {
+  confirmed: '已核验交付', pending: '待入口核验', missing: '缺任务快照', unavailable: '快照读取异常',
+  plan: '缺有效计划', development: '缺开发自检', repair: '修复证据不完整', testing: '缺独立测试通过记录',
+  review: '缺审查通过记录', task: '任务未完成', log: '监测证据不完整',
+}
+type Delivery = {
+  status: keyof typeof evidenceLabels; revision: number | null
+  commit_id: string | null; confirmed_at: string | null
+}
 export type Scope = keyof typeof scopes
 export type RoleUsage = {
   role: string; calls: number; timed: number; chain_ms: number; last_ms: number | null
@@ -22,6 +31,7 @@ export type Score = {
   request_id: string; started: string; build_id: string | null
   intent: 'execution' | 'discussion' | 'draft' | 'other'; outcome: keyof typeof outcomes
   developer: boolean; first_pass: boolean | null; elapsed_ms: number | null
+  delivery?: Delivery | null
   tokens: number | null; returns: number; repairs: number; repair_tokens: number | null
   roles: RoleUsage[]; tools: Tool[]; events: number
 }
@@ -47,11 +57,25 @@ function build(value: unknown) {
   return value === null || (typeof value === 'string' && /^[0-9a-f]{16}$/.test(value))
 }
 
+function validDelivery(item: Record<string, unknown>) {
+  const data = item.delivery
+  if (data == null) return true
+  if (!isObject(data) || !item.developer || item.intent !== 'execution' ||
+    typeof data.status !== 'string' || !Object.hasOwn(evidenceLabels, data.status)) return false
+  if (data.revision !== null && (!Number.isSafeInteger(data.revision) || Number(data.revision) < 1)) return false
+  if (data.status === 'confirmed') {
+    return item.outcome === 'verified' && data.revision !== null && date(data.confirmed_at)
+      && typeof data.commit_id === 'string' && /^[0-9a-f]{40}$/.test(data.commit_id)
+  }
+  return data.commit_id === null && data.confirmed_at === null
+    && (data.status !== 'pending' || (item.outcome === 'verified' && data.revision !== null))
+}
+
 export function isEvaluation(data: unknown): data is Evaluation {
   return isObject(data) && date(data.refreshed) && [data.skipped, data.fragments, data.retained].every(number)
     && Array.isArray(data.requests) && data.requests.every((item: unknown) =>
       isObject(item) && typeof item.request_id === 'string' && isRequestId(item.request_id)
-      && date(item.started) && build(item.build_id) && typeof item.developer === 'boolean'
+      && date(item.started) && build(item.build_id) && typeof item.developer === 'boolean' && validDelivery(item)
       && typeof item.outcome === 'string' && Object.hasOwn(outcomes, item.outcome)
       && typeof item.intent === 'string' && ['execution','discussion','draft','other'].includes(item.intent)
       && (item.first_pass === null || typeof item.first_pass === 'boolean')
@@ -110,12 +134,22 @@ export function summarizeScores(rows: Score[]) {
     verified: 0, routed: 0, failed: 0, blocked: 0, waiting: 0, cancelled: 0, unknown: 0,
   }
   const times: number[] = []
+  const evidence = new Map<Delivery['status'], number>()
+  let developmentTokens = 0, missingUsage = 0
   let development = 0, pass = 0, judged = 0, returned = 0, repairs = 0, withUsage = 0
   let tokens: number | null = null, repairTokens: number | null = null
   let success = 0, failed = 0, pending = 0, repeated = 0
   for (const row of rows) {
     states[row.outcome]++
-    if (row.intent === 'execution' && row.developer) development++
+    if (row.intent === 'execution' && row.developer) {
+      development++
+      if (row.tokens == null) missingUsage++
+      else developmentTokens += row.tokens
+      if (row.delivery) {
+        const key = row.delivery.status
+        evidence.set(key, (evidence.get(key) ?? 0) + 1)
+      }
+    }
     if (row.elapsed_ms != null) times.push(row.elapsed_ms)
     if (row.first_pass != null) judged++
     if (row.first_pass) pass++
@@ -159,7 +193,13 @@ export function summarizeScores(rows: Score[]) {
   const median = !times.length ? null : times.length % 2 ? times[mid] : (times[mid-1]+times[mid])/2
   const p95 = times[Math.ceil(times.length * 0.95) - 1] ?? null
   const routed = states.verified + states.routed
+  const delivered = evidence.get('confirmed') ?? 0
+  const covered = [...evidence.values()].reduce((a,b) => a+b,0)
   return {
+    evidence, delivered, covered, missingUsage,
+    perDelivery: delivered && !missingUsage && development === covered
+      && !evidence.has('unavailable') && !evidence.has('missing')
+      ? Math.round(developmentTokens / delivered) : null,
     states, development, pass, judged, routed, returned, repairs, repairTokens, tokens, withUsage, counts,
     closed: routed + states.failed + states.blocked, success, failed, pending, repeated,
     finished: success + failed, median, p95, timed: times.length,

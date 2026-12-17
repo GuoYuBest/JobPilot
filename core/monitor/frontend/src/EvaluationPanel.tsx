@@ -4,7 +4,7 @@ import {
   History, Info, RefreshCw, Search, Users, Wrench,
 } from 'lucide-react'
 import {
-  byPeriod, outcomes, ratio, readEvaluation, scopes, selectScores, summarizeScores,
+  byPeriod, evidenceLabels, outcomes, ratio, readEvaluation, scopes, selectScores, summarizeScores,
   type Evaluation, type Scope, type Score,
 } from './evaluation'
 import { duration, formatCount, intentName, roles } from './labels'
@@ -60,7 +60,7 @@ function Comparison({ groups, version, toggle, selected, choose }: {
     <div className="eval-scroll">
       <table>
         <thead><tr>
-          <th>{version ? '开发版本' : '请求日期'}</th><th>请求数</th><th>分派完成</th><th>测试与审查通过</th>
+          <th>{version ? '开发版本' : '请求日期'}</th><th>请求数</th><th>分派完成</th><th>测试与审查通过</th><th>已核验交付</th>
           <th>首轮通过</th><th>退回批次</th><th>退回后 Token</th><th>工具异常率</th><th>耗时中位数</th><th>已报 Token</th>
         </tr></thead>
         <tbody>
@@ -69,6 +69,7 @@ function Comparison({ groups, version, toggle, selected, choose }: {
             return <tr key={key} className={key === selected ? 'eval-current' : ''}>
               <td><button className="link" aria-pressed={key === selected} onClick={() => choose(selected === key ? '' : key)}>{key}</button></td>
               <td>{rows.length}</td><td>{s.routed} / {s.closed}</td><td>{s.states.verified}</td>
+              <td>{s.covered ? s.delivered : '—'}</td>
               <td>{s.judged ? s.pass + ' / ' + s.judged : '—'}</td><td>{s.returned}</td>
               <td>{number(s.repairTokens)}</td><td>{ratio(s.counts.errors,s.finished)}</td><td>{time(s.median)}</td><td>{number(s.tokens)}</td>
             </tr>
@@ -110,7 +111,9 @@ function Failures({ stats: s }: { stats: Stats }) {
 function Details({ rows, stats: s }: { rows: Score[]; stats: Stats }) {
   const [query,setQuery] = useState('')
   const [outcome, setOutcome] = useState('')
+  const [evidence, setEvidence] = useState('')
   const matches = rows.filter(row => (!outcome || row.outcome === outcome)
+    && (!evidence || row.delivery?.status === evidence)
     && row.request_id.includes(query.trim().replace(/^#/, '')))
   return <>
     <details className="panel eval-details">
@@ -126,6 +129,10 @@ function Details({ rows, stats: s }: { rows: Score[]; stats: Stats }) {
       <p className="eval-caption">相邻失败按同一轮的角色、操作标签和失败原因匹配。日志不含工具参数，无法据此断定是相同命令。</p>
     </details>
     <Panel title={'请求明细 · ' + matches.length} icon={<History />} action={<div className="row">
+      {s.covered > 0 && <select className="outline" aria-label="筛选交付证据" value={evidence} onChange={e => setEvidence(e.target.value)}>
+        <option value="">全部交付状态</option>
+        {Array.from(s.evidence, ([key,count]) => <option key={key} value={key}>{evidenceLabels[key]} ({count})</option>)}
+      </select>}
       <select className="outline" aria-label="筛选请求结果" value={outcome} onChange={e => setOutcome(e.target.value)}>
         <option value="">全部结果</option>
         {Object.entries(outcomes).map(([key,label]) => <option key={key} value={key}>{label} ({s.states[key as Score['outcome']]})</option>)}
@@ -133,7 +140,7 @@ function Details({ rows, stats: s }: { rows: Score[]; stats: Stats }) {
       <label className="search"><Search size={15} /><input type="search" aria-label="按请求编号搜索" placeholder="搜索请求编号" value={query} onChange={e=>setQuery(e.target.value)} /></label>
     </div>}>
       {matches.length ? <div className="eval-scroll"><table>
-        <thead><tr><th>请求编号</th><th>开始时间</th><th>类型</th><th>结果</th><th>耗时</th><th>工具失败 / 已确认</th><th>退回批次</th><th>退回后 Token</th><th>已报 Token</th></tr></thead>
+        <thead><tr><th>请求编号</th><th>开始时间</th><th>类型</th><th>分派结果</th><th>交付证据</th><th>耗时</th><th>工具失败 / 已确认</th><th>退回批次</th><th>退回后 Token</th><th>已报 Token</th></tr></thead>
         <tbody>{matches.map(row => {
           const tools = row.tools.reduce((n,t) => n + t.success + t.failed, 0)
           const failed = row.tools.reduce((n,t) => n+t.failed,0)
@@ -141,6 +148,11 @@ function Details({ rows, stats: s }: { rows: Score[]; stats: Stats }) {
             <td><a title={row.request_id} href={requestHash(row.request_id)}>#{row.request_id.slice(0,8)}</a></td>
             <td>{stamp(row.started)}</td><td>{row.intent === 'other' ? '其他' : intentName(row.intent)}</td>
             <td className={'eval-' + row.outcome}>{outcomes[row.outcome]}</td>
+            <td className={row.delivery?.status === 'confirmed' ? 'eval-verified' : ''}>
+              {row.delivery ? evidenceLabels[row.delivery.status] : '—'}
+              {row.delivery?.commit_id && <span title={row.delivery.commit_id}> · {row.delivery.commit_id.slice(0,8)}</span>}
+              {row.delivery?.status === 'pending' && <span> · v{row.delivery.revision}</span>}
+            </td>
             <td>{time(row.elapsed_ms)}</td><td>{tools ? failed + ' / ' + tools : '—'}</td><td>{row.returns}</td>
             <td>{number(row.repair_tokens)}</td><td>{number(row.tokens)}</td>
           </tr>
@@ -198,11 +210,22 @@ function Dashboard({ data }: { data: Evaluation }) {
         <span>可判定任务返工率 {ratio(stats.judged-stats.pass, stats.judged)} · 退回 {stats.returned} 批 · 退回后已报 {number(stats.repairTokens)} Token</span>
       </div>
       <Cards stats={stats} />
+      {stats.development > 0 && <div className="panel eval-delivery">
+        <strong><CheckCheck size={17}/>交付证据</strong>
+        {stats.covered ? <>
+          <span>已核验交付 <b>{stats.delivered}</b></span>
+          <span>待入口核验 <b>{stats.evidence.get('pending') ?? 0}</b></span>
+          {Array.from(stats.evidence, ([key,count]) => key !== 'confirmed' && key !== 'pending'
+            && <span key={key}>{evidenceLabels[key]} <b>{count}</b></span>)}
+          <span>每次交付已报 Token <b>{number(stats.perDelivery)}</b></span>
+        </> : <span>当前服务未提供原任务证据，请检查监测服务版本。</span>}
+      </div>}
       <Comparison groups={periods} version={version} toggle={value=>{setPeriod('');setVersion(value)}} selected={period} choose={setPeriod} />
       <div className="eval-pair"><RoleTable stats={stats} /><Failures stats={stats} /></div>
       <details className="panel eval-details">
         <summary><Info size={17} />统计口径与数据覆盖<span>可读日志与本地历史</span><ChevronDown size={16} /></summary>
-        <p>分派完成率以分派完成、失败和受阻为分母。测试与审查通过另需开发、独立测试和审查依次返回完成回执。日志没有最终交付确认。</p>
+        <p>分派完成率以分派完成、失败和受阻为分母。测试与审查通过另需开发、独立测试和审查依次返回完成回执。交付证据按原任务逐项核对，只列首个缺口。缺少快照或自检记录不表示历史任务交付失败。</p>
+        <p>入口核验全部子任务、测试与审查并关联本机提交后才计入交付。每次交付已报 Token 用本组开发请求总用量除以确认数，包含失败尝试。没有确认、缺少原任务或有开发请求未报用量时不估算。</p>
         <p>开发首轮通过率只看可核实的首次退回或无退回且测试与审查通过的执行请求。当前可判定 {stats.judged} 个，其中 {stats.judged-stats.pass} 个有退回。已记录修复完成 {stats.repairs} 轮，旧日志可能缺失。取消 {stats.states.cancelled} 个。</p>
         <p>耗时取有记录的请求，恢复请求按首次开始至结束计算，包含等待。P95 使用最近秩。工具成功与异常均以已确认调用为分母。缺失用量显示为 —，计入缓存的输入和推理输出不再叠加。</p>
         <p>开发版本标识入口、角色、提示词与日志代码，未记录模型配置。归档过期后保留 {data.retained} 个历史请求，跳过 {data.skipped} 条无效事件、{data.fragments} 个缺少唯一开始事件的片段。</p>

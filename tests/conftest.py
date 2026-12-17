@@ -3,6 +3,7 @@
 import os
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -17,7 +18,49 @@ def _is_legacy_path(root: Path, path: Path) -> bool:
     )
 
 
-def _create_workspace(root: Path) -> tempfile.TemporaryDirectory[str]:
+def _sandbox_workspace(base: Path, patch: pytest.MonkeyPatch) -> tempfile.TemporaryDirectory[str]:
+    """受限 Windows 子进程只在本次虚构数据目录内继承工作区权限。"""
+    if base.parent.resolve() != base.parent or base.resolve() != base:
+        raise OSError("测试输出目录被重定向")
+    base.mkdir(parents=True, exist_ok=True)
+    prefix = f"run-{uuid4().hex}-"
+    # Windows 的 os.access 可能忽略受限令牌，mkdtemp 会把拒绝访问当成重名反复尝试。
+    probe = base / prefix
+    probe.mkdir()
+    probe.rmdir()
+    workspace: Path | None = None
+    mkdir = os.mkdir
+
+    def make_directory(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> None:
+        # Python 在 Windows 对 0700 设置仅属主可用的 ACL，受限令牌连刚创建的
+        # pytest 子目录也不能写。仅对本次绝对路径生效，不接管外部目录或链接。
+        if mode == 0o700 and dir_fd is None:
+            target = Path(os.fsdecode(path))
+            if target.is_absolute() and target.parent.resolve() == target.parent:
+                if workspace is None:
+                    if target.parent == base and target.name.startswith(prefix):
+                        mode = 0o777
+                elif target.is_relative_to(workspace) and ".." not in target.parts:
+                    mode = 0o777
+        mkdir(path, mode, dir_fd=dir_fd)
+
+    patch.setattr(os, "mkdir", make_directory)
+    try:
+        folder = tempfile.TemporaryDirectory(prefix=prefix, dir=base)
+    except BaseException:
+        patch.undo()
+        raise
+    workspace = Path(folder.name)
+    return folder
+
+
+def _create_workspace(root: Path, patch: pytest.MonkeyPatch) -> tempfile.TemporaryDirectory[str]:
+    sandbox = os.name == "nt" and os.environ.get("JOBPILOT_CODEX_CHILD") == "1"
     # Windows 无权写系统临时目录时，tempfile 的自动探测可能退到当前目录。
     system = os.environ.get("TEMP" if os.name == "nt" else "TMPDIR")
     bases = []
@@ -34,10 +77,21 @@ def _create_workspace(root: Path) -> tempfile.TemporaryDirectory[str]:
                 continue
             if base == bases[-1] and base.parent.resolve() != root / "output":
                 continue
+            if sandbox:
+                if not base.resolve().is_relative_to(root):
+                    continue
+                try:
+                    return _sandbox_workspace(base, patch)
+                except PermissionError:
+                    if base == bases[-1]:
+                        return _sandbox_workspace(root / "output" / "tests", patch)
+                    continue
             base.mkdir(mode=0o700, parents=True, exist_ok=True)
             return tempfile.TemporaryDirectory(prefix="run-", dir=base.resolve(strict=True))
         except OSError:
             continue
+    if sandbox:
+        raise pytest.UsageError("受限测试目录不可用，未启动测试。请检查 output 下的临时目录。")
     raise pytest.UsageError("系统临时目录和 output/temp 均不可用，未启动测试。")
 
 
@@ -56,9 +110,9 @@ def pytest_configure(config: pytest.Config) -> None:
             explicit = None
         elif target == root or root in (target.parent, requested.parent):
             raise pytest.UsageError("请勿在项目根目录创建测试目录，请使用默认临时目录。")
-    workspace = _create_workspace(root)
-    location = Path(workspace.name)
     patch = pytest.MonkeyPatch()
+    workspace = _create_workspace(root, patch)
+    location = Path(workspace.name)
 
     def cleanup() -> None:
         try:

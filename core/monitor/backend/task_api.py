@@ -47,6 +47,7 @@ class TaskView(BaseModel):
     phase: TaskPhase
     task_id: int | None
     completed_ids: tuple[int, ...]
+    delivery_commit: str | None
     repair_rounds: int
     stop_reason: StopReason | None
     timeline: tuple[DecisionRecord, ...]
@@ -121,6 +122,7 @@ def create_task_router() -> APIRouter:
                 phase=state.phase,
                 task_id=state.task_id,
                 completed_ids=state.completed_ids,
+                delivery_commit=task.delivery.commit_id if task.delivery else None,
                 repair_rounds=state.repair_rounds,
                 stop_reason=state.stop_reason
                 or (

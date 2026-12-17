@@ -9,13 +9,14 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from core.intent.task_state import TaskCancelledError, TaskPersistenceError, TaskState
 
 from .chat_request import ChatMessage, ChatRequest
+from .delivery import DeliveryReceipt, delivery_gap
 
 TASK_ID_PATTERN = r"[0-9a-f]{32}"
 _lock = RLock()
@@ -51,6 +52,17 @@ class DevelopmentTask(BaseModel):
     pending_clarification: str | None = Field(default=None, min_length=1, max_length=4096)
     timeline: tuple[DecisionRecord, ...] = ()
     state: TaskState = Field(default_factory=TaskState)
+    delivery: DeliveryReceipt | None = None
+
+    @model_validator(mode="after")
+    def validate_delivery(self) -> Self:
+        if self.delivery is not None and (
+            self.delivery.revision + 1 != self.revision
+            or delivery_gap(self.state) is not None
+            or tuple(sorted(self.delivery.checked_ids)) != tuple(sorted(self.state.completed_ids))
+        ):
+            raise ValueError("交付确认与任务版本、计划或回执不符")
+        return self
 
 
 def _get_task_path() -> Path:
@@ -253,13 +265,21 @@ class TaskSession:
             return
         raise TaskCancelledError("任务已取消，不再启动后续步骤")
 
+    def confirm_delivery(self, receipt: DeliveryReceipt) -> None:
+        """终态任务只允许追加一次入口确认，沿用原任务的乐观锁和快照校验。"""
+        self._write(self.state, self.task.clarifications, delivery=receipt)
+
     def _write(
         self,
         state: TaskState,
         messages: tuple[ChatMessage, ...],
         record: DecisionRecord | None = None,
         pending: str | None = None,
+        *,
+        delivery: DeliveryReceipt | None = None,
     ) -> None:
+        if self.task.delivery is not None:
+            raise TaskConflictError("原任务已确认交付")
         revision = self.task.revision
         updated = DevelopmentTask(
             request_id=self.request_id,
@@ -269,6 +289,7 @@ class TaskSession:
             pending_clarification=pending,
             timeline=(*self.task.timeline, record) if record else self.task.timeline,
             state=state,
+            delivery=delivery,
         )
         snapshot = updated.model_dump_json(by_alias=True)
         # model_copy 不校验更新字段。写入前使用与重启读取完全相同的契约。
