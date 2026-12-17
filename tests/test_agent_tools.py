@@ -65,6 +65,9 @@ def test_tools_available_only_with_their_contract() -> None:
         ("read_lines", {"path": "sample.py", "start": True, "end": 4}),
         ("search_code", {"query": "a" * 513}),
         ("search_code", {"query": ["a"] * 9}),
+        ("search_code", {"query": "a", "context_lines": True}),
+        ("git_diff", {"include_status": 1}),
+        ("run_tests", {"path": ["tests/test_demo.py"]}),
         ("read_batch", {"items": []}),
         ("read_batch", {"items": ["x" * 513]}),
     ],
@@ -76,6 +79,15 @@ def test_denied_requests_never_start_sandbox(
         error = _contents(call_tool("codex", repo, False, name, args))
         assert error["error"] in ("access_denied", "invalid_arguments")
         process.assert_not_called()
+
+
+def test_invalid_verification_batches_do_not_start_a_sandbox(repo: Path) -> None:
+    with patch.object(agent_tools, "_sandbox") as sandbox:
+        for name in ("run_tests", "type_check", "run_lint"):
+            for paths in ([], ["sample.py"] * 9, ["sample.py", 1]):
+                reply = call_tool("codex", repo, True, name, {"path": paths})
+                assert _contents(reply)["error"] == "invalid_arguments"
+        sandbox.assert_not_called()
 
 
 def test_pinned_worker_profile_and_no_leaked_arguments(
@@ -200,7 +212,11 @@ def test_lock_search_is_explicit_projected_and_never_cached(repo: Path) -> None:
         encoding="utf8",
     )
     subprocess.run(["git", "add", "--", "uv.lock"], cwd=repo, check=True)
-    args = {"query": ["visible-lib", "Visible", "private"], "path": [r".\uv.lock", "sample.py"]}
+    args = {
+        "query": ["visible-lib", "Visible", "private"],
+        "path": [r".\uv.lock", "sample.py"],
+        "context_lines": 2,
+    }
     with patch.object(agent_tools, "_sandbox", side_effect=_worker), tool_cache.tool_session():
 
         def search() -> str:

@@ -28,7 +28,7 @@ CLI 输出契约用 Pydantic 的 `GenerateJsonSchema.field_title_should_be_set` 
 
 [开发配置](../../backend/config/README.md)启用后，普通工作台和 SWE 工作台由[适配器](codex_model.py)在同一次角色调用中使用 [App Server](swe_driver.py)。在本机 codex-cli 0.178.0-alpha.5 验证了实验协议 `thread/start.dynamicTools`，用 `jobpilot` 命名空间接收 `item/tool/call`。不部署 MCP 服务，不改全局配置。普通工作台保留模型配置和默认推理强度，SWE 仍核验指定模型与 low。旧配置可回到原 CLI 方式。协议、监测或回执不匹配即停止，不自动重发。
 
-标准工具共 17 项。每个角色只注册下列子集，调用也按这份名单校验。共同的四项为 `search_files`、`search_code`、`read_batch`、`git_status`。差异检查指 `git_diff`、`check_diff`。Python 验证指 `run_tests`、`run_lint`、`type_check`，仅在有执行权限时提供，分别限 pytest 文件或节点、单个 Python 文件的 Ruff 和 mypy。
+标准工具共 17 项。每个角色只注册下列子集，调用也按这份名单校验。共同的四项为 `search_files`、`search_code`、`read_batch`、`git_status`。差异检查指 `git_diff`、`check_diff`。Python 验证指 `run_tests`、`run_lint`、`type_check`，仅在有执行权限时提供。
 
 | 角色 | 共同工具以外的能力 | 最多项数 |
 |---|---|---|
@@ -40,6 +40,10 @@ CLI 输出契约用 Pydantic 的 `GenerateJsonSchema.field_title_should_be_set` 
 
 保留单项读取和直接依赖查询的内部契约。Python 引用仅做静态定位。状态含未跟踪文件，差异与空白检查只覆盖相对 HEAD 的现存已跟踪文件，不能证明删除或排除路径无变化。保留原生补丁与已授权的必要补查。
 
+- 同时查状态和差异时，使用 `git_diff(include_status=true)`。只取得一次可见改动清单，按状态和差异分段，合计最多 4000 字符。可选 `path` 只限定差异。两段均为空时返回空。默认仍只查差异，单查状态用 `git_status`。
+- 查找实现时可用 `search_code(query="def run", path="core", context_lines=2)`。前后各取 0 至 5 行，默认 0。命中行号后用冒号，邻行用短横线，重叠行不重复。沿用扫描预算和原行号，锁文件不扩展邻行。LangChain 的 PythonCodeTextSplitter 按语法切分，不能直接给出精确的命中行窗口。
+- [验证工具](check_tools.py)的 `path` 接受单值或 1 至 8 项数组。pytest 限测试文件或节点，Ruff、mypy 限 Python 文件。逐项校验整批后按规范路径去重，同类目标用一个进程，整批沿用 90 秒与 512 KiB 输出限制。需要隔离的目标分开调用。多目标 pytest 复用锁定版的重叠选择器处理，并用 `-rfEp` 短摘要核对通过数和每个目标的通过记录。缺少证据或某一目标全部跳过均报失败。单目标沿用原摘要规则。
+- [角色指令](codex_model.py)提示同一角色避免重复查询未变的内容，截断或证据不足时补查。独立测试、审查仍各自核验。一次多目标请求只产生一次实际工具调用，仍按原工具名计量。LangChain `Runnable.batch` 默认并发执行多次调用，无法合并进程的启动和检查开销，因此把已核验的目标作为一次 `StructuredTool` 调用的参数。
 - `search_code` 的 query、path 各可传单值或最多 8 项，按单行字面量取并集。路径支持文件、目录、清单内的 glob。标准库 fnmatchcase 逐段匹配，`*` 不跨目录，`**` 匹配零层或多层目录。`search_files` 的无目录模式在各层匹配文件名。兼容反斜杠及库内绝对路径。合法未命中返回空，显式读取缺失文件或越界仍报错。
 - `read_batch` 的 items 按序接受 1 至 8 项，如 `a.py:Run`、`a.py:2-8`、`README.md#启动` 或完整文件名。单次复用同文件快照与 AST。单项出错保留其余片段并报告失败。正文最多 4000 字符，按项分配，截断时缩小范围。常见凭据行会遮盖，不能以此授权处理敏感材料。
 - 显式 `search_code(query="langchain", path="uv.lock")` 只查根目录 Git 跟踪的锁文件。快照限制 2 MiB，以标准库 tomllib 解析，用锁定的 packaging 校验包名和版本。普通文本检索不能隔离包来源、下载地址和其他字段，故只返回标明为摘要的包名和版本，不生成行号。原文不进入普通读取、通配符或差异清单，涉及锁文件的结果不跨批缓存。

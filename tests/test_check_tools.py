@@ -40,6 +40,7 @@ def project(tmp_path: Path) -> Path:
 def test_git_limits_status_and_diff_to_visible_sources(project: Path) -> None:
     _git(project, "config", "diff.external", "not-an-executable")
     assert tools.git_status(project) == tools.git_diff(project) == ""
+    assert tools.git_diff(project, include_status=True) == ""
     assert "未执行" in tools.check_diff(project)
     tracked = "tests/test_sample.py"
     (project / tracked).write_text("x = 2\n", encoding="utf8", newline="\n")
@@ -54,6 +55,11 @@ def test_git_limits_status_and_diff_to_visible_sources(project: Path) -> None:
     assert diff == tools.git_diff(project, tracked)
     assert diff == tools.git_diff(project, r".\tests\test_sample.py")
     assert "+x = 2" in diff and "PRIVATE" not in diff and "test_new" not in diff
+    with patch.object(tools, "_changes", wraps=tools._changes) as changes:
+        combined = tools.git_diff(project, include_status=True)
+        changes.assert_called_once_with(project)
+    assert combined == tools.git_diff(project, tracked, include_status=True)
+    assert "?? tests/test_new.py" in combined and diff in combined and "PRIVATE" not in combined
     assert "OK" in tools.check_diff(project, tracked)
     with pytest.raises(ToolError):
         tools.check_diff(project, "tests/test_new.py")
@@ -124,6 +130,48 @@ def test_verification_only_reports_approved_diagnostics(project: Path) -> None:
             method(project, path)
         assert label in err.value.detail and "PRIVATE" not in err.value.detail
         assert err.value.exit_code == 1
+
+
+def test_combined_diff_preserves_both_sections_and_truncation(project: Path) -> None:
+    (project / "tests/test_sample.py").write_text("x = 2\n" * 1200, encoding="utf8")
+    (project / "tests/test_new.py").touch()
+    text = tools.git_diff(project, include_status=True)
+    assert len(text) <= 4000 and "?? tests/test_new.py" in text
+    assert "+x = 2" in text and text.endswith("… [truncated]")
+
+
+def test_batch_checks_validate_before_running_and_deduplicate(project: Path) -> None:
+    first, second = "tests/test_sample.py", "tests/test_new.py"
+    (project / second).touch()
+    for check in (tools.run_tests, tools.run_lint, tools.type_check):
+        with patch.object(tools, "_python") as run:
+            for paths in ([], [first] * 9, [first, "@args.py"], [first, "../outside.py"]):
+                with pytest.raises(ToolError):
+                    check(project, paths)
+            run.assert_not_called()
+            run.return_value = (
+                0,
+                "=== short test summary info ===\n"
+                f"PASSED {first}::test_a\nPASSED {second}::test_b\n2 passed in 1s",
+            )
+            result = check(project, [first, second, first.replace("/", "\\")])
+            assert first in result and second in result
+            run.assert_called_once()
+            assert run.call_args.args[-3:] == ("--", first, second)
+
+
+def test_batch_requires_pass_evidence_for_each_pytest_target(project: Path) -> None:
+    path = "tests/test_sample.py"
+    targets = [path, f"{path}::test_one"]
+    header = "=== short test summary info ===\n"
+    with patch.object(tools, "_python") as run:
+        warning = "=== warnings summary (final) ===\nPRIVATE\n"
+        run.return_value = (0, f"{header}PASSED {path}::test_one[0]\n{warning}1 passed in 1s")
+        assert "1 passed" in tools.run_tests(project, targets)
+        for details in ("", header + f"PASSED {path}::test_one_more\n"):
+            run.return_value = (0, details + "1 passed, 1 skipped in 1s")
+            with pytest.raises(ToolError, match="check_failed"):
+                tools.run_tests(project, targets)
 
 
 def test_child_output_cap_and_deadline(tmp_path: Path) -> None:

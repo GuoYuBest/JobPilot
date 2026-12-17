@@ -65,6 +65,20 @@ def test_literal_search_and_file_glob(root: Path) -> None:
         tools.search_code(root, "")
 
 
+def test_search_context_marks_hits_and_merges_overlaps(root: Path) -> None:
+    result = tools.search_code(root, ["total", "return count"], _MODEL, context_lines=1)
+    assert result.splitlines() == [
+        f"{_MODEL}:1- raise RuntimeError('never import')",
+        f"{_MODEL}:2: def total(count):",
+        f"{_MODEL}:3:     return count + 1",
+        f"{_MODEL}:4- class Left:",
+    ]
+    assert not tools.search_code(root, "absent", _MODEL, context_lines=5)
+    for invalid in (-1, True, 6):
+        with pytest.raises(ToolError, match="invalid_arguments"):
+            tools.search_code(root, "total", _MODEL, context_lines=invalid)
+
+
 def test_numbered_lines_and_range_validation(root: Path) -> None:
     assert tools.read_file(root, _MODEL).startswith("raise RuntimeError")
     assert tools.read_lines(root, _MODEL, 2, 3) == "2: def total(count):\n3:     return count + 1"

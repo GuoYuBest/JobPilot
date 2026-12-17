@@ -89,8 +89,30 @@ def search_files(root: Path, pattern: str) -> str:
     )
 
 
-def search_code(root: Path, query: str | list[str], path: str | list[str] = "") -> str:
-    """按单行字面量取并集，路径重叠或一行命中多次均只返回一次。"""
+def _match_lines(name: str, text: str, terms: list[str], context_lines: int) -> Iterator[str]:
+    lines = _Source(name, text).lines
+    last_emitted = 0
+    context_end = 0
+    for number, line in enumerate(lines, 1):
+        if any(term in line for term in terms):
+            # 只补尚未返回的前文。后文逐行判断，避免把下一处命中标成邻行。
+            for previous in range(max(last_emitted + 1, number - context_lines), number):
+                yield f"{name}:{previous}- {lines[previous - 1]}"
+            yield f"{name}:{number}: {line}"
+            context_end = number + context_lines
+        elif number <= context_end:
+            yield f"{name}:{number}- {line}"
+        else:
+            continue
+        last_emitted = number
+
+
+def search_code(
+    root: Path, query: str | list[str], path: str | list[str] = "", context_lines: int = 0
+) -> str:
+    """按单行字面量取并集，可附前后各至多五行。重叠行只返回一次。"""
+    if type(context_lines) is not int or not 0 <= context_lines <= 5:
+        raise ToolError("invalid_arguments")
     terms = _terms(query)
     # 锁文件只开放显式版本检索。摘要没有源文件行号，不能作为源码坐标返回。
     targets = [normalize_path(root, item) for item in _terms(path)] if path != "" else []
@@ -104,10 +126,9 @@ def search_code(root: Path, query: str | list[str], path: str | list[str] = "") 
         f"uv.lock [版本摘要] {line}" for line in versions if any(term in line for term in terms)
     )
     matches = (
-        f"{name}:{number}: {line}"
+        row
         for name, text in _scan(root, paths)
-        for number, line in enumerate(text.split("\n"), 1)
-        if any(term in line for term in terms)
+        for row in _match_lines(name, text, terms, context_lines)
     )
     return _collect_matches(chain(locked, matches))
 

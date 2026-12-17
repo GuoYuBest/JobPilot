@@ -27,6 +27,7 @@ _TOOLS: dict[Callable[..., str], str] = {
     source_tools.search_files: "按相对路径子串或 glob 找文件。",
     source_tools.search_code: (
         "最多8词取并集。path 可传文件、目录、glob 或最多8项数组。"
+        "context_lines=0至5，命中行号后用冒号，上下文用短横线。"
         "查锁定版本用包名和 path=uv.lock，仅返回包名和版本。"
     ),
     source_tools.read_batch: "一次读1至8项。每项用 文件、文件:起行-末行、文件:类.方法、文件#章节。",
@@ -38,12 +39,15 @@ _TOOLS: dict[Callable[..., str], str] = {
     source_tools.find_references: "查 Python 符号的静态引用，动态绑定需补查。",
     source_tools.get_dependencies: "查 Python 符号的直接静态依赖。",
     check_path: "探测文件或目录可见性。",
-    check_tools.git_status: "现存源码改动和未跟踪文件，不含删除。",
-    check_tools.git_diff: "现存跟踪源码相对 HEAD 的差异，可限单文件。",
+    check_tools.git_status: "仅查现存源码改动和未跟踪文件，不含删除。",
+    check_tools.git_diff: (
+        "现存跟踪源码相对 HEAD 的差异，可限单文件。"
+        "include_status=true 同时列出全局可见状态（含未跟踪，不含删除）。"
+    ),
     check_tools.check_diff: "检查现存跟踪源码差异的空白问题。",
-    check_tools.run_tests: "运行指定 tests/test_*.py，可带 ::类::方法。",
-    check_tools.run_lint: "Ruff 只检查单个 Python 文件。",
-    check_tools.type_check: "mypy 检查单个 Python 文件。",
+    check_tools.run_tests: "一次运行1至8个 tests/test_*.py 目标，可带 ::类::方法。",
+    check_tools.run_lint: "一次用 Ruff 检查1至8个 Python 文件，不修改。",
+    check_tools.type_check: "一次用 mypy 检查1至8个 Python 文件。",
 }
 _VERIFY = {"run_tests", "run_lint", "type_check"}
 _SHARED = {"search_files", "search_code", "read_batch", "git_status"}

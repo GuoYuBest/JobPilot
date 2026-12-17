@@ -80,8 +80,9 @@ _WINDOWS_READ = (
 )
 _STANDARD_READ = (
     "优先用 jobpilot 标准工具。已知位置合并到一次 read_batch，例 items=['a.py:Run','b.py:2-8']。"
-    "多词、多文件用一次 search_code，query 和 path 均可传数组。"
-    "同轮批量核实，定位建议可能错漏，不足时在授权范围内自行搜查实现和调用方。无匹配不算失败。"
+    "多词、多路径用一次 search_code，query 和 path 均可传数组。需看邻行时加 context_lines=2。"
+    "同一角色内已核实且未变的内容不重复查。定位建议可能错漏，缺证据或截断时缩小范围补查。"
+    "无匹配不算失败。"
     "禁用工具不得绕过，缺口明确说明。修改仍用原生补丁。"
 )
 _FINDINGS = (
@@ -467,21 +468,31 @@ class CodexChatModel(BaseChatModel):
                 else "本次只读，仅作分析或提供草案，禁止改动文件或运行测试。"
             )
             model = self.settings.role_model
+        if standard_tools and self.role is not Role.PROJECT_MANAGER and phase != "test":
+            instructions += (
+                "同时查状态和差异用一次 git_diff(include_status=true)，无需另查 git_status。"
+            )
+        can_verify_python = standard_tools and self.role in (
+            Role.BACKEND_DEVELOPER,
+            Role.TEST_ENGINEER,
+        )
+        if can_write and can_verify_python:
+            instructions += (
+                "Python 验证优先用 jobpilot.run_tests、run_lint、type_check。"
+                "同类且能一起运行的目标合并到一次调用的 path 数组，每批最多8项。需隔离的分开。"
+            )
         if os.name == "nt" and self.role is not None:
             # 角色启动 PowerShell 时不加载个人 Profile，避免初始化错误污染工具结果。
             command.extend(["-c", "allow_login_shell=false"])
             options = {"GIT_OPTIONAL_LOCKS": "0", "PYTHONDONTWRITEBYTECODE": "1"}
             if can_write:
                 options["UV_NO_CACHE"] = "1"
-                instructions += (
-                    "Python 验证优先用 jobpilot.run_tests、run_lint、type_check。"
-                    if standard_tools and self.role is not Role.FRONTEND_DEVELOPER
-                    else (
+                if not can_verify_python:
+                    instructions += (
                         "优先用 uv run --locked --no-cache 配合 python -m pytest "
                         "-p no:cacheprovider 指定用例或 ruff check 指定路径。"
                         "pytest 省略 --basetemp。"
                     )
-                )
                 instructions += (
                     "独立脚本在系统临时目录的 JobPilot/ 下按次隔离清理，受限用 output/temp/，"
                     "均不可用则报阻塞，不提权或盲重试。"
@@ -562,7 +573,9 @@ class CodexChatModel(BaseChatModel):
             instructions += _VERIFY_TOGETHER
             if output_model is IndependentTestReport:
                 status_tool = (
-                    "jobpilot.git_status" if standard_tools else "git status --short -uall"
+                    "jobpilot.git_diff(include_status=true)"
+                    if standard_tools
+                    else "git status --short -uall"
                 )
                 instructions += (
                     f"首轮用 {status_tool} 纳入未跟踪测试。逐点复用已有用例，"

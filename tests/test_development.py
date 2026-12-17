@@ -535,7 +535,14 @@ def test_workbench_native_tools_are_scoped_to_roles(
         active = not evaluation or index > 0
         assert call.kwargs["evaluation"] is evaluation
         assert call.kwargs["standard_tools"] is active
-        assert ("jobpilot 标准工具" in call.kwargs["prompt"].decode()) is active
+        prompt = call.kwargs["prompt"].decode()
+        role = call.kwargs["events"].role
+        assert ("jobpilot 标准工具" in prompt) is active
+        assert ("context_lines=2" in prompt) is active
+        assert ("include_status=true" in prompt) == (active and role is not Role.PROJECT_MANAGER)
+        assert ("调用的 path 数组" in prompt) == (
+            role in (Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
+        )
         assert "sandbox_workspace_write.network_access=false" in call.args[0]
 
 

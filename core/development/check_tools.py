@@ -7,7 +7,14 @@ import subprocess
 from pathlib import Path
 from time import monotonic, sleep
 
-from .tool_scope import ToolError, list_sources, normalize_path, require_repository, require_source
+from .tool_scope import (
+    PRIVATE_KEY,
+    ToolError,
+    list_sources,
+    normalize_path,
+    require_repository,
+    require_source,
+)
 
 _MAX_OUTPUT = 512 * 1024
 _TEST = re.compile(r"tests/(?:[a-zA-Z_]\w*/)*test_\w+\.py(?:::[a-zA-Z_]\w*){0,2}", re.ASCII)
@@ -121,7 +128,7 @@ def git_status(root: Path) -> str:
     return "\n".join(_changes(root))
 
 
-def _diff(root: Path, path: str, *, check: bool) -> str:
+def _diff(root: Path, path: str, *, check: bool, changes: list[str] | None = None) -> str:
     if path:
         path = normalize_path(root, path)
         require_source(root, path)
@@ -129,7 +136,9 @@ def _diff(root: Path, path: str, *, check: bool) -> str:
             _git(root, "ls-files", "--error-unmatch", "--", path)
         names = [path]
     else:
-        names = [row[3:] for row in _changes(root) if not row.startswith("??")]
+        if changes is None:
+            changes = _changes(root)
+        names = [row[3:] for row in changes if not row.startswith("??")]
     if not names:
         return f"范围内无改动，未执行 git diff --check。{_SCOPE}" if check else ""
     output = _git(
@@ -149,9 +158,30 @@ def _diff(root: Path, path: str, *, check: bool) -> str:
     return f"git diff --check OK ({len(names)}). {_SCOPE}" if check else output
 
 
-def git_diff(root: Path, path: str = "") -> str:
-    """查看已跟踪源码的工作区及暂存区合并差异。"""
-    return _diff(root, path, check=False)
+def _limit_lines(text: str, budget: int) -> str:
+    if len(text) <= budget:
+        return text
+    # 保留整行供外层凭据过滤，避免在匹配标记中间截断。
+    marker = "… [truncated]"
+    end = text.rfind("\n", 0, budget - len(marker)) + 1
+    return text[:end] + marker
+
+
+def git_diff(root: Path, path: str = "", include_status: bool = False) -> str:
+    """可附全局可见状态。path 只限定已跟踪源码的差异范围。"""
+    if not include_status:
+        return _diff(root, path, check=False)
+    changes = _changes(root)
+    status = "\n".join(changes)
+    diff = _diff(root, path, check=False, changes=changes)
+    if not status and not diff:
+        return ""
+    if PRIVATE_KEY.search(status) or PRIVATE_KEY.search(diff):
+        return "[redacted]"
+    header, divider = "[git_status]\n", "\n[git_diff]\n"
+    budget = 4000 - len(header) - len(divider)
+    status = _limit_lines(status, max(budget // 2, budget - len(diff)))
+    return header + status + divider + _limit_lines(diff, budget - len(status))
 
 
 def check_diff(root: Path, path: str = "") -> str:
@@ -171,8 +201,7 @@ def _python(root: Path, *args: str) -> tuple[int, str]:
     return _execute(root, [str(python), "-I", "-B", "-X", "utf8", "-m", *args], git=False)
 
 
-def run_tests(root: Path, path: str) -> str:
-    """只运行给定测试文件或其中的类、方法，不执行目录或自选命令。"""
+def _validate_test_target(root: Path, path: str) -> str:
     file, sep, node = path.partition("::")
     try:
         path = normalize_path(root, file) + sep + node
@@ -181,6 +210,59 @@ def run_tests(root: Path, path: str) -> str:
     if not _TEST.fullmatch(path):
         raise ToolError("invalid_test")
     require_source(root, path.partition("::")[0])
+    return path
+
+
+def _resolve_targets(root: Path, path: str | list[str], *, is_test: bool) -> list[str]:
+    """先逐项验完整批，再按规范路径保序去重。"""
+    paths = [path] if isinstance(path, str) else path
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 8:
+        raise ToolError("invalid_arguments")
+    targets: list[str] = []
+    for item in paths:
+        if not isinstance(item, str) or len(item) > 512:
+            raise ToolError("invalid_arguments")
+        if is_test:
+            target = _validate_test_target(root, item)
+        else:
+            # 即使在 -- 之后，部分检查器也会把 @ 文件解释为参数清单。
+            target = normalize_path(root, item)
+            if not re.fullmatch(r"[\w][\w./-]*\.py", target):
+                raise ToolError("invalid_path")
+            require_source(root, target)
+        if target not in targets:
+            targets.append(target)
+    return targets
+
+
+def _check_passed_targets(lines: list[str], targets: list[str], summary: str) -> None:
+    # 仅核对 pytest 末尾的 -rp 摘要，单个目标全跳过时不能借其他目标通过。
+    count = re.search(r"\b([1-9]\d{0,5}) passed\b", summary)
+    end = len(lines) - 1
+    # pytest 在短摘要之后仍可能打印收尾警告，警告正文不作为通过证据。
+    for index in range(end - 1, -1, -1):
+        if re.fullmatch(r"=+ short test summary info =+", lines[index]):
+            break
+        if re.fullmatch(r"=+ warnings summary(?: \(final\))? =+", lines[index]):
+            end = index
+    start = end - int(count[1]) if count else 0
+    if (
+        start < 1
+        or not re.fullmatch(r"=+ short test summary info =+", lines[start - 1])
+        or not all(line.startswith("PASSED ") for line in lines[start:end])
+    ):
+        raise ToolError("check_failed", "无法核实各测试目标的通过记录。", 0)
+    passed = [line.removeprefix("PASSED ").replace("\\", "/") for line in lines[start:end]]
+    for target in targets:
+        prefixes = (target + "::", target + "[")
+        if not any(node == target or node.startswith(prefixes) for node in passed):
+            raise ToolError("check_failed", f"{target}: 无通过记录。{summary}", 0)
+
+
+def run_tests(root: Path, path: str | list[str]) -> str:
+    """一次运行指定测试文件或其中的类、方法，不执行目录或自选命令。"""
+    targets = _resolve_targets(root, path, is_test=True)
+    # 锁定的 pytest 以父选择器收集重叠目标。仍须逐个核实原始目标。
     code, output = _python(
         root,
         "pytest",
@@ -190,8 +272,9 @@ def run_tests(root: Path, path: str) -> str:
         "--tb=line",
         "--color=no",
         "--override-ini=addopts=",
+        *(["-rfEp"] if len(targets) > 1 else []),
         "--",
-        path,
+        *targets,
     )
     lines = output.rstrip().splitlines()
     summary = ", ".join(_SUMMARY.findall(lines[-1])) if lines else ""
@@ -200,16 +283,14 @@ def run_tests(root: Path, path: str) -> str:
             m[1] for line in lines if (m := re.match(r"^(?:FAILED|ERROR) (tests/[\w./:]+)", line))
         ]
         raise ToolError("check_failed", "\n".join([summary, *failed[:10]]).strip(), code)
-    return f"{path}: {summary}"
+    if len(targets) > 1:
+        _check_passed_targets(lines, targets, summary)
+    return f"{', '.join(targets)}: {summary}"
 
 
-def _check_source(root: Path, path: str, *args: str) -> str:
-    # 即使在 -- 之后，部分检查器也会把 @ 文件解释为参数清单。
-    path = normalize_path(root, path)
-    if not re.fullmatch(r"[\w][\w./-]*\.py", path):
-        raise ToolError("invalid_path")
-    require_source(root, path)
-    code, output = _python(root, *args, "--", path)
+def _check_source(root: Path, path: str | list[str], *args: str) -> str:
+    targets = _resolve_targets(root, path, is_test=False)
+    code, output = _python(root, *args, "--", *targets)
     if code:
         locations = []
         for line in output.splitlines():
@@ -217,16 +298,16 @@ def _check_source(root: Path, path: str, *args: str) -> str:
                 error = _CODE.search(match[2])
                 locations.append(match[1] + (" " + error[0] if error else ""))
         raise ToolError("check_failed", "\n".join(locations[:12]), code)
-    return f"{args[0]} OK: {path}"
+    return f"{args[0]} OK: {', '.join(targets)}"
 
 
-def run_lint(root: Path, path: str) -> str:
-    """执行单文件只检查的 Ruff 命令。"""
+def run_lint(root: Path, path: str | list[str]) -> str:
+    """一次对指定文件执行只检查的 Ruff 命令。"""
     return _check_source(
         root, path, "ruff", "check", "--no-cache", "--no-fix", "--output-format=concise"
     )
 
 
-def type_check(root: Path, path: str) -> str:
-    """使用当前项目的 mypy 配置检查单文件。"""
+def type_check(root: Path, path: str | list[str]) -> str:
+    """使用当前项目的 mypy 配置一次检查指定文件。"""
     return _check_source(root, path, "mypy", "--no-incremental", f"--cache-dir={os.devnull}")
