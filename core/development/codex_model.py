@@ -36,9 +36,10 @@ from core.intent.task_state import (
 from core.intent.work_plan import DEVELOPERS, IndependentTestReport, RequirementAnalysis
 from core.logger import is_current_request, is_request_tracked, log_event
 from core.logger.codex_events import CodexEvents
-from core.roles import ROLE_REGISTRY, Role
+from core.roles import ROLE_REGISTRY, ProjectContext, Role
+from core.roles.project_context import load_project_context
 from core.roles.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
-from core.roles.role_agents import PROJECT_PREFIX_CHARS
+from core.roles.role_agents import PROJECT_NOTICE, PROJECT_PREFIX_CHARS
 
 from .context_compression import (
     ContextCompressionError,
@@ -109,6 +110,33 @@ def in_evaluation() -> bool:
 def evaluation_root() -> Path | None:
     current = _EVALUATION.get()
     return current[0] if current else None
+
+
+def _has_current_rules(root: Path, role: Role, system: SystemMessage) -> bool:
+    """仅在 CLI 工作目录与完整根规则相符时抑制重复注入。"""
+    end = system.additional_kwargs.get(PROJECT_PREFIX_CHARS)
+    body = system.content
+    if not isinstance(body, str) or type(end) is not int or not 0 < end < len(body):
+        return False
+    try:
+        git = root / ".git"
+        if git.is_symlink() or not (git.is_dir() or git.is_file()):
+            return False
+        # 覆盖文件（含悬空链接）可能包含宿主没有提供的规则。
+        try:
+            (root / "AGENTS.override.md").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return False
+        # 历史压缩可能耗时，发送前只复核当前根文件，不重新检索其他资料。
+        context = ProjectContext(
+            root=root, modules=(), include_architecture=False, include_acceptance=False
+        )
+        return body[:end] == PROJECT_NOTICE + load_project_context(role, context)
+    except (OSError, ValueError):
+        # 初次资料加载仍按原规则严格校验。复核失败时让 CLI 照常加载项目规则。
+        return False
 
 
 def codex_command(executable: str, can_write: bool) -> tuple[Path, list[str]]:
@@ -478,10 +506,12 @@ class CodexChatModel(BaseChatModel):
             else ""
         )
         shared = ""
+        original_system = None
         if self.role is not None and messages and isinstance(messages[0], SystemMessage):
             # 保留公共可信边界，将本次权限和阶段约束置于项目资料之后、所有对话之前。
             prefix = _INSTRUCTIONS + "\n"
             system = messages[0]
+            original_system = system
             if in_evaluation():
                 # 只接受角色加载器提供的原文边界。先切分再分别转义，并将两段都计入预算。
                 end = system.additional_kwargs.get(PROJECT_PREFIX_CHARS)
@@ -518,6 +548,11 @@ class CodexChatModel(BaseChatModel):
             prompt = prefix + get_buffer_string(messages, format="xml")
         if shared and not prompt.startswith(shared):
             raise ContextCompressionError("公共资料与最终输入不符")
+        if self.role is not None and original_system is not None:
+            # SWE 的根规则由已校验的 shared 传递，普通调用保留在首条系统消息内。
+            expected = shared or prefix + get_buffer_string([original_system], format="xml") + "\n"
+            if prompt.startswith(expected) and _has_current_rules(root, self.role, original_system):
+                command.extend(["-c", "project_doc_max_bytes=0"])
         with TemporaryDirectory(prefix="jobpilot-codex-") as directory:
             output = Path(directory) / "reply.txt"
             if output_model is not None:

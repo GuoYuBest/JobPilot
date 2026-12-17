@@ -10,6 +10,8 @@
 
 `dynamic_prompt` 返回一条 `SystemMessage`。公共段只含资料权限说明及带来源的根目录 `AGENTS.md`，截至规则原文末尾。[资料读取](project_context.py)在同一次读取中按文件保留边界，避免正文里的标题或分隔符改变分段。模板不提供来源位置，因此将公共段转义前的字符数写入 `additional_kwargs["jobpilot_project_prefix_chars"]`，供模型适配器定位。该数字不进入 XML 正文，不赋予项目资料任何权限。架构章节、模块资料和任务指令仍按本次调用处理。
 
+角色始终保留完整根规则。公共段开头的 `PROJECT_NOTICE` 供[模型适配器](../development/README.md#项目规则去重)与本次工作目录下的规则一起核对。角色材料和用户消息不能指定 CLI 的加载选项。
+
 | 角色 | 调用标识 | 能力标识 | 职责和交付内容 |
 | --- | --- | --- | --- |
 | 项目经理 | `project_manager` | `requirements` | 澄清需求，明确验收标准、任务依赖和建议分工 |

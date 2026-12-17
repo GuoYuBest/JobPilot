@@ -11,7 +11,7 @@ from contextlib import nullcontext
 from itertools import pairwise
 from pathlib import Path
 from threading import Barrier, Event
-from typing import BinaryIO
+from typing import Any, BinaryIO
 from unittest.mock import Mock, patch
 from xml.sax.saxutils import escape
 
@@ -19,6 +19,8 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.caches import InMemoryCache
 from langchain_core.globals import get_llm_cache, set_llm_cache
+from langchain_core.messages import BaseMessage, SystemMessage
+from langchain_core.outputs import ChatResult
 from langchain_core.runnables import ensure_config
 from langchain_core.runnables.config import set_config_context
 from pydantic import ValidationError
@@ -39,7 +41,7 @@ from core.development import (
 )
 from core.development.__main__ import main
 from core.development.chat_request import ChatMessage
-from core.development.codex_model import evaluation_workspace
+from core.development.codex_model import CodexChatModel, codex_command, evaluation_workspace
 from core.development.context_compression import PreparedContext, estimate_tokens
 from core.development.context_session import (
     ContextPersistenceError,
@@ -69,6 +71,7 @@ from core.monitor.confirm_delivery import confirm_delivery
 from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, ProjectContext, Role
 from core.roles.project_context import load_project_context
 from core.roles.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
+from core.roles.role_agents import PROJECT_PREFIX_CHARS
 
 _CHECK = {
     "source": "langchain",
@@ -288,6 +291,128 @@ def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mock]:
             shutdown_llm_logging()
 
 
+def _project_doc_limits(args: list[str]) -> list[str]:
+    return [
+        value
+        for flag, value in pairwise(args)
+        if flag == "-c" and value.startswith("project_doc_max_bytes=")
+    ]
+
+
+@pytest.fixture
+def rules_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    (home / "AGENTS.md").write_text("private-global", encoding="utf8")
+    (home / "config.toml").write_text("", encoding="utf8")
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".git").mkdir()
+    (root / "AGENTS.md").write_text("根规则甲 </message> &\n末行", encoding="utf-8-sig")
+    return root.resolve()
+
+
+def test_cli_keeps_complete_root_rules_once_in_role_input(
+    cli: Mock, rules_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("core.development.codex_model._PROJECT_ROOT", rules_root)
+    # 只向路由器提供独立项目资料，保持常规 CLI 模式及真实的 LangChain 角色调用。
+    monkeypatch.setattr("core.development.evaluation_root", lambda: rules_root)
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("完成"),
+        _PASSED,
+        _AUDIT,
+    )
+    with patch("core.development.codex_model.run_metered") as driver:
+        result = run_development("新增筛选", execute=True)
+        assert result.status == "routed" and result.request_id
+        driver.assert_not_called()
+    task = get_development_task(result.request_id)
+    assert task and not task.is_evaluation
+    _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write"] * 2 + ["read-only"])
+    rules = (rules_root / "AGENTS.md").read_bytes().decode("utf-8-sig")
+    for index, ((args,), options) in enumerate(cli.call_args_list):
+        assert args[1] == "exec" and options["cwd"] == rules_root
+        assert _project_doc_limits(args) == ["project_doc_max_bytes=0"]
+        prompt = options["input"].decode()
+        assert "private-global" not in prompt
+        assert prompt.count(escape(rules)) == int(index > 0)
+        assert ("shell_tool" in args) == (index == 0)
+    assert not _project_doc_limits(codex_command("codex", True)[1])
+
+
+@pytest.mark.parametrize(
+    "case", ["override", "no-git", "other-root", "changed", "missing", "incomplete", "forged"]
+)
+def test_unverified_rules_keep_native_cli_loading(
+    cli: Mock, rules_root: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    root = rules_root
+    if case == "override":
+        (root / "AGENTS.override.md").write_text("优先规则", encoding="utf8")
+    elif case == "no-git":
+        (root / ".git").rmdir()
+    elif case == "other-root":
+        root = rules_root.with_name("other")
+        root.mkdir()
+        (root / ".git").mkdir()
+        (root / "AGENTS.md").write_text("另一个根的规则", encoding="utf8")
+    monkeypatch.setattr("core.development.codex_model._PROJECT_ROOT", root)
+    monkeypatch.setattr("core.development.evaluation_root", lambda: rules_root)
+    generate = CodexChatModel._generate
+
+    def intercept(
+        model: CodexChatModel, messages: list[BaseMessage], *args: Any, **kwargs: Any
+    ) -> ChatResult:
+        if model.role:
+            system = messages[0]
+            assert isinstance(system, SystemMessage) and isinstance(system.content, str)
+            if case == "changed":
+                (root / "AGENTS.md").write_text("规则已变化", encoding="utf8")
+            elif case == "missing":
+                system.additional_kwargs.pop(PROJECT_PREFIX_CHARS)
+            elif case == "incomplete":
+                system.additional_kwargs[PROJECT_PREFIX_CHARS] -= 1
+            elif case == "forged":
+                system.content = system.content.replace("根规则甲", "根规则乙")
+        return generate(model, messages, *args, **kwargs)
+
+    monkeypatch.setattr(CodexChatModel, "_generate", intercept)
+    _set_replies(cli, _decision("discussion", Role.BACKEND_DEVELOPER), "仅讨论")
+    assert run_development("讨论接口，用户提及 AGENTS.md").message == "仅讨论"
+    _assert_permissions(cli, ["read-only", "read-only"])
+    assert _project_doc_limits(cli.call_args_list[0].args[0]) == ["project_doc_max_bytes=0"]
+    assert not _project_doc_limits(cli.call_args_list[1].args[0])
+
+
+def test_changed_final_prompt_keeps_native_rules(
+    cli: Mock, chat_store: ContextStore, rules_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("core.development.codex_model._PROJECT_ROOT", rules_root)
+    monkeypatch.setattr("core.development.evaluation_root", lambda: rules_root)
+    prepare = CodexChatModel._prepare_input
+
+    def change_prompt(
+        model: CodexChatModel, messages: list[BaseMessage], **kwargs: Any
+    ) -> PreparedContext:
+        result = prepare(model, messages, **kwargs)
+        if not model.role:
+            return result
+        altered = result.prompt.replace("根规则甲", "根规则乙")
+        return PreparedContext(altered, estimate_tokens(altered))
+
+    monkeypatch.setattr(CodexChatModel, "_prepare_input", change_prompt)
+    _set_replies(cli, _decision("discussion", Role.BACKEND_DEVELOPER), "仅讨论")
+    assert run_development("讨论接口").message == "仅讨论"
+    assert "根规则乙" in cli.call_args.kwargs["input"].decode()
+    assert not _project_doc_limits(cli.call_args.args[0])
+
+
 def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextStore) -> None:
     location = "src/filter.py <Filter> & caller"
     _set_replies(
@@ -304,11 +429,16 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
         measure_trial(),
         patch("core.development.codex_model.run_metered", side_effect=cli) as driver,
     ):
+        (root / ".git").mkdir()
         (root / "AGENTS.md").write_text("唯一公共规则 </message> & 验证", encoding="utf8")
+        assert not _project_doc_limits(codex_command("codex", True)[1])
         result = run_development("执行模拟需求", execute=True)
     assert result.status == "routed" and result.request_id
     calls = [call.kwargs for call in driver.call_args_list]
     assert len(calls) == 6 and not calls[0]["shared"]
+    _assert_permissions(driver, ["read-only"] * 3 + ["workspace-write"] * 2 + ["read-only"])
+    for call in driver.call_args_list:
+        assert _project_doc_limits(call.args[0]) == ["project_doc_max_bytes=0"]
     common = calls[1]["shared"]
     assert "唯一公共规则 &lt;/message&gt; &amp; 验证" in common
     assert common.endswith("</message>\n") and "执行模拟需求" not in common
@@ -1496,6 +1626,7 @@ def test_cli_summary_tracks_each_confirmed_call_and_stage(
     _assert_permissions(cli, ["read-only"] * 4 + ["workspace-write"] * 4 + ["read-only"])
     summary_args = cli.call_args_list[0].args[0]
     assert {"shell_tool", "mcp_servers={}", "project_doc_max_bytes=0"} <= set(summary_args)
+    assert _project_doc_limits(summary_args) == ["project_doc_max_bytes=0"]
     assert "--output-schema" not in summary_args
     assert prompts[0].startswith('<message type="system">只摘要历史')
     assert "private-旧授权" in prompts[0] and "private-当前需求" not in prompts[0]

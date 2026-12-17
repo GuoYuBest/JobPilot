@@ -8,6 +8,14 @@
 
 本机[答题评测](../monitor/README.md#codex-评审)经确认可调用[只读裁判](codex_judge.py)。复用模型适配器的配置解析、可执行文件检查、子进程环境及事件流。裁判无需开发角色、项目资料或续接会话，故在空临时目录独立运行，显式固定模型并忽略用户配置。设置只读沙箱，关闭 shell 工具、搜索、应用、MCP、钩子、多 Agent、记忆、插件、浏览器、电脑操作和图像生成。材料只走标准输入，输出受 JSON Schema 约束。出现工具事件、超时、失败或缺少完成回执均停止，不自动重发。
 
+## 项目规则去重
+
+常规角色和 SWE 工作台角色都由 [LangChain 动态系统消息](../roles/README.md)提供完整根规则。[模型适配器](codex_model.py)在完成输入预算计算后核对最终 XML 和根规则边界，以 CLI 工作目录为准，用 `load_project_context` 仅读回 `AGENTS.md` 逐字比对。第二次本地读取用于发现准备输入期间发生的变化，不检索其他文档，也不将复核内容再发给模型。
+
+只有工作目录带 Git 根标记、没有 `AGENTS.override.md` 且原文与完整输入相符时，才对本次角色进程设置 `project_doc_max_bytes=0`，避免 CLI 自动追加同一份项目规则。无法核实时保留原来的 CLI 配置。初次加载失败或 SWE 分段无效仍停止。全局规则继续由 CLI 加载，不改用户配置、工具权限、消息预算和会话复用条件。直连评测不经过此分支，分类和摘要继续按原隔离策略执行。
+
+复用 `dynamic_prompt` 生成的 `SystemMessage`、已有字符边界及 `get_buffer_string(format="xml")`。LangChain 的加载、检索与回调接口不能控制子进程附加的项目文档。见[命令和边界测试](../../tests/test_development.py)。本机 CLI 的实际注入行为可用隔离的临时用户目录和本地模拟服务对照验证，不能从宿主提示词长度推算实际 Token 降幅。
+
 ## SWE 响应计量
 
 仅在 SWE 工作台侧，依据 [LangChain 动态系统消息](../roles/README.md) 的文件边界，把宿主固定约束和根规则组装为独立消息。其余资料、角色与阶段指令仍置于历史之前。复用 `SystemMessage` 和 `get_buffer_string(format="xml")` 分段转义，完整文本及输出契约仍计入预算。核验临时线程的工作区与权限后，使用 [thread/inject_items](https://learn.chatgpt.com/docs/app-server#inject-items-into-a-thread) 添加一条用户级消息，收到确认后才将本轮剩余内容交给 `turn/start`，不提升项目资料权限。缺少可信边界、注入回执异常时停止。直连、分类、摘要及日常 CLI 保持原路径。LangChain 结果缓存保持关闭。
