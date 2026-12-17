@@ -50,6 +50,8 @@ from .context_store import ContextStore, ContextUsage, get_context_session_id
 from .event_stream import read_event_stream
 from .execution_monitor import run_execution
 from .local_summary import open_local_summary
+from .swe_driver import run_metered
+from .swe_usage import start_meter
 from .task_store import TaskConflictError, TaskSession, get_development_task
 
 CHILD_MARKER = "JOBPILOT_CODEX_CHILD"
@@ -482,7 +484,18 @@ class CodexChatModel(BaseChatModel):
                 if (phase or can_write or usage) and not is_request_tracked(request_id):
                     log_event("request.tracking.failed", "开发流程监测中断", level=logging.ERROR)
                     raise MonitoringInterruptedError("无法核对本次开发流程记录")
-                if can_write:
+                if in_evaluation():
+                    run_metered(
+                        command,
+                        prompt=payload,
+                        cwd=root,
+                        env=env,
+                        events=events,
+                        warning_seconds=self.settings.execution_silence_warning_seconds,
+                        timeout=None if can_write else self.settings.timeout_seconds,
+                        meter=start_meter(),
+                    )
+                elif can_write:
                     run_execution(
                         command,
                         prompt=payload,

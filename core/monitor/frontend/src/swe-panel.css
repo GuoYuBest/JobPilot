@@ -25,6 +25,26 @@
 .swe-bar i:nth-child(3) { background: var(--amber); }
 .swe-bar i:last-child { background: var(--border); }
 .swe-totals { border-top: 1px solid var(--line); padding-top: 12px; }
+.swe-stages .row { padding: 13px 18px; gap: 12px; }
+.swe-stages .swe-notes { padding: 10px 18px; font-size: 12px; }
+.swe-scroll { overflow-x: auto; }
+.swe-stages table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+.swe-stages colgroup + colgroup { border-left: 1px solid var(--line); }
+.swe-stages :is(th, td) {
+  position: static;
+  width: auto;
+  text-align: right;
+  cursor: auto;
+  padding: 7px 10px;
+  background: transparent;
+}
+.swe-stages th[scope="row"], .swe-stages th[rowspan] { text-align: left; padding-left: 18px; font-size: 13px; }
+.swe-stages thead, .swe-stages tfoot { background: var(--soft); }
+.swe-stages th[scope="colgroup"], .swe-stages .swe-empty { text-align: center; }
+.swe-stages th[scope="colgroup"], .swe-stages tfoot > tr > * { font-weight: 600; font-size: 13px; }
+.swe-stages .direct { color: var(--blue); }
+.swe-stages .platform { color: var(--primary); }
+.swe-stages .swe-empty, .swe-stages thead tr:last-child { color: var(--sub); }
 .swe-columns { display: grid; grid-template-columns: 28% 36% 36%; }
 .swe-heading { align-items: center; padding: 14px 0; background: var(--soft); }
 .swe-heading > * { padding: 0 18px; }

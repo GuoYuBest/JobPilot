@@ -24,6 +24,11 @@ class EventLines:
         self._has_oversized = False
         self._has_error = False
 
+    @property
+    def has_dropped_lines(self) -> bool:
+        """需要完整双向协议的调用方可据此中止，普通日志流继续排空。"""
+        return self._has_oversized or self._has_error
+
     def feed(self, chunk: bytes) -> None:
         parts = chunk.split(b"\n")
         for index, part in enumerate(parts):

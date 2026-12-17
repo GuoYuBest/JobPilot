@@ -1,11 +1,20 @@
 import { request, validText } from './json-request.ts'
 import { isObject } from './workflow.ts'
 
+export const stageLabels = {
+  search: '检索', read: '阅读', edit: '修改', verify: '验证', mixed: '混合', other: '其他', final: '无工具',
+}
+export type Stage = {
+  stage: keyof typeof stageLabels
+  elapsed_ms: number; responses: number
+  input_tokens: number; cached_input_tokens: number; output_tokens: number
+}
 export type Outcome = {
   status: 'resolved' | 'unresolved' | 'error' | 'blocked'
   fixed: number | null; retained: number | null; elapsed_ms: number
   input_tokens: number | null; output_tokens: number | null
   reason: string; request_id: string | null
+  stages?: Stage[] | null
 }
 export type SweCase = {
   id: string; title: string; requirement: string; base: string; reference: string
@@ -18,6 +27,25 @@ const isSha = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{40}$/.
 const count = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 
+function validStages(raw: unknown, elapsed: number, input: number | null, output: number | null) {
+  if (raw == null) return true
+  if (!Array.isArray(raw) || !raw.length || raw.length > Object.keys(stageLabels).length) return false
+  const names = new Set<string>()
+  let ms = 0, incoming = 0, outgoing = 0
+  for (const row of raw) {
+    if (!isObject(row) || Object.keys(row).length !== 6
+      || typeof row.stage !== 'string' || !Object.hasOwn(stageLabels, row.stage)
+      || names.has(row.stage) || !count(row.elapsed_ms) || !count(row.responses) || !row.responses
+      || !count(row.input_tokens) || !count(row.output_tokens)
+      || !count(row.cached_input_tokens) || row.cached_input_tokens > row.input_tokens) return false
+    names.add(row.stage)
+    ms += row.elapsed_ms
+    incoming += row.input_tokens
+    outgoing += row.output_tokens
+  }
+  return ms <= elapsed && incoming === input && outgoing === output
+}
+
 function validOutcome(value: unknown, red: number, green: number) {
   if (value === null) return true
   if (!isObject(value)) return false
@@ -27,6 +55,7 @@ function validOutcome(value: unknown, red: number, green: number) {
     || (input_tokens !== null && !count(input_tokens)) || (output_tokens !== null && !count(output_tokens))
     || (fixed !== null && (!count(fixed) || fixed > red))
     || (retained !== null && (!count(retained) || retained > green))) return false
+  if (!validStages(value.stages, elapsed_ms, input_tokens, output_tokens)) return false
   if (status === 'blocked' || status === 'error') return true
   return (status === 'resolved' || status === 'unresolved') && fixed !== null && retained !== null
     && (status === 'resolved') === (fixed === red && retained === green)
@@ -49,6 +78,37 @@ export function validSnapshot(data: unknown): data is { report: SweReport | null
 }
 
 export const readSwe = (signal: AbortSignal) => request('/api/swe', validSnapshot, signal)
+
+export function pairedCases(cases: SweCase[]) {
+  const judged = (row: Outcome | null): row is Outcome =>
+    row?.status === 'resolved' || row?.status === 'unresolved'
+  return cases.filter((item): item is SweCase & { direct: Outcome; platform: Outcome } =>
+    judged(item.direct) && judged(item.platform))
+}
+
+export function stageMeans(paired: ReturnType<typeof pairedCases>) {
+  const measured = paired.filter(item => item.direct.stages?.length && item.platform.stages?.length)
+  const count = measured.length
+  function mean(side: 'direct' | 'platform', stage?: string) {
+    const outcomes = measured.map(item => item[side])
+    const rows = outcomes.flatMap(row => row.stages ?? []).filter(row => !stage || row.stage === stage)
+    if (!rows.length) return null
+    const sum = (field: keyof Omit<Stage, 'stage'>) => rows.reduce((n, row) => n + row[field], 0)
+    const input = sum('input_tokens'), output = sum('output_tokens')
+    const elapsed = stage ? sum('elapsed_ms') : outcomes.reduce((n, row) => n + row.elapsed_ms, 0)
+    return {
+      responses: sum('responses') / count, elapsed: elapsed / count,
+      input: input / count, cached: sum('cached_input_tokens') / count,
+      output: output / count, total: (input + output) / count,
+    }
+  }
+  const rows = Object.entries(stageLabels).map(([stage, label]) =>
+    ({ label, direct: mean('direct', stage), platform: mean('platform', stage) }))
+  return {
+    count, rows: rows.filter(row => row.direct || row.platform),
+    overall: { label: '全程', direct: mean('direct'), platform: mean('platform') },
+  }
+}
 
 export function summarize(items: (Outcome | null)[]) {
   const results = items.filter((row): row is Outcome => row !== null)

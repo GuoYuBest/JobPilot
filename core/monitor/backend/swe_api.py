@@ -8,6 +8,7 @@ from typing import Annotated, Literal, Self
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from core.development.swe_usage import StageName
 from core.development.task_store import TASK_ID_PATTERN
 
 from .json_body import parse_unique_json
@@ -25,6 +26,15 @@ class _Record(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
 
 
+class Stage(_Record):
+    stage: StageName
+    elapsed_ms: _Count
+    input_tokens: _Count
+    cached_input_tokens: _Count
+    output_tokens: _Count
+    responses: int = Field(ge=1, le=2**53 - 1)
+
+
 class Outcome(_Record):
     status: Literal["resolved", "unresolved", "error", "blocked"]
     elapsed_ms: _Count
@@ -34,6 +44,22 @@ class Outcome(_Record):
     retained: _Count | None
     reason: str = Field(pattern=r"\S", max_length=400)
     request_id: Annotated[str, Field(pattern=f"^{TASK_ID_PATTERN}$")] | None
+    stages: list[Stage] | None = Field(
+        default=None, min_length=1, max_length=7, exclude_if=lambda v: v is None
+    )
+
+    @model_validator(mode="after")
+    def _validate_stages(self) -> Self:
+        rows = self.stages
+        if rows is not None and (
+            len({r.stage for r in rows}) != len(rows)
+            or any(r.cached_input_tokens > r.input_tokens for r in rows)
+            or sum(r.elapsed_ms for r in rows) > self.elapsed_ms
+            or sum(r.input_tokens for r in rows) != self.input_tokens
+            or sum(r.output_tokens for r in rows) != self.output_tokens
+        ):
+            raise ValueError("分阶段用量与本题不符")
+        return self
 
 
 class SweCase(_Record):

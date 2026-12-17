@@ -8,6 +8,12 @@
 
 本机[答题评测](../monitor/README.md#codex-评审)经确认可调用[只读裁判](codex_judge.py)。复用模型适配器的配置解析、可执行文件检查、子进程环境及事件流。裁判无需开发角色、项目资料或续接会话，故在空临时目录独立运行，显式固定模型并忽略用户配置。设置只读沙箱，关闭 shell 工具、搜索、应用、MCP、钩子、多 Agent、记忆、插件、浏览器、电脑操作和图像生成。材料只走标准输入，输出受 JSON Schema 约束。出现工具事件、超时、失败或缺少完成回执均停止，不自动重发。
 
+## SWE 响应计量
+
+仅在独立评测副本内使用 [swe_driver.py](swe_driver.py)。本机 CLI 通过标准输入输出启动临时 [App Server](https://developers.openai.com/codex/app-server/)，沿用 `codex_command` 的配置覆盖、禁用项、子进程环境和结构化输出契约。核实权限、工作目录、模型和推理强度后才提交一次。读调用沿用超时，写调用保留静默告警。异常不自动重发。复用 EventLines、CodexEvents 和开发日志白名单，原始通知仅在内存中处理。常规开发继续使用原入口。
+
+[swe_usage.py](swe_usage.py) 复用命令标签和官方工具分类，在每次 `thread/tokenUsage/updated` 通知中按累计计数差分。重复通知不重算，同一工具的开始和结束只处理一次。页面按[同题口径](../monitor/README.md#自建-swe-代码评测)显示。LangChain 的 UsageMetadataCallbackHandler、BaseChatModel 和链回调只知道整个模型调用，无法取得该调用内部多次推理的工具边界。文档加载、转换、切分和检索接口不参与进程协议和计量。
+
 ## 在 Codex 中使用
 
 当前按[项目规则](../../AGENTS.md#开发-agent-入口)由 Codex 直接开发，`development.auto_route=false`。本模块保留用于工作台建设和显式验证。下文的入口示例说明启用相应开关后工作台的行为，不适用于当前日常 Codex 对话。入口不在后台监听键盘或读取会话存档。

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
-import { type Outcome, summarize, validSnapshot } from './swe-report.ts'
+import { type Outcome, pairedCases, type Stage, stageMeans, summarize, validSnapshot } from './swe-report.ts'
 
 const passed: Outcome = {
   status: 'resolved', fixed: 1, retained: 3, reason: '验收通过', request_id: 'a'.repeat(32),
@@ -15,6 +15,49 @@ const example = {
   reference: '2'.repeat(40), red: 1, green: 3, direct: { ...failed, request_id: null }, platform: passed,
 }
 const report = { version: 1, id: 'local-1', model: 'fixture', created: '2026-01-01T00:00:00Z', cases: [example] }
+const read: Stage = {
+  stage: 'read', elapsed_ms: 80, input_tokens: 30, cached_input_tokens: 10, output_tokens: 20, responses: 2,
+}
+const measured = {
+  ...example, direct: { ...example.direct, stages: [read] },
+  platform: { ...passed, stages: [{ ...read, stage: 'verify' as const, cached_input_tokens: 15 }] },
+}
+
+test('阶段计数、时间和 Token 需与单题一致，旧报告仍可读取', () => {
+  const valid = (stages: unknown) => validSnapshot({
+    report: { ...report, cases: [{ ...example, direct: { ...passed, stages } }] },
+  })
+  assert.ok(valid(null))
+  assert.ok(valid([read]))
+  assert.ok(valid([{ ...read, output_tokens: 0 }, {
+    ...read, stage: 'mixed', elapsed_ms: 20, input_tokens: 0, cached_input_tokens: 0,
+  }]))
+  for (const invalid of [[], {}, [null], [read, { ...read, elapsed_ms: 0, input_tokens: 0,
+    cached_input_tokens: 0, output_tokens: 0 }]]) {
+    assert.ok(!valid(invalid))
+  }
+  for (const change of [{ stage: 'constructor' }, { stage: 'agent' }, { command: 'x' }, { elapsed_ms: 101 },
+    { elapsed_ms: -1 }, { responses: 0 }, { responses: 1.2 }, { responses: 2 ** 53 },
+    { input_tokens: 31 }, { output_tokens: 21 }, { cached_input_tokens: 31 }, { cached_input_tokens: null }]) {
+    assert.ok(!valid([{ ...read, ...change }]))
+  }
+})
+
+test('同题均值仅计双方已判且埋点齐全的题，缓存不重复累加，未出现阶段仍用同一分母', () => {
+  const paired = pairedCases([
+    measured, { ...measured, id: 'JP-002', direct: { ...example.direct, stages: [{ ...read, stage: 'edit' }] } },
+    { ...measured, id: 'JP-003', platform: passed }, { ...measured, id: 'JP-004', direct: null },
+    { ...measured, id: 'JP-005', platform: { ...passed, status: 'blocked', stages: [read] } },
+  ])
+  assert.equal(paired.length, 3)
+  const { rows, overall, count } = stageMeans(paired)
+  assert.equal(count, 2)
+  assert.deepEqual(rows.map(row => row.label), ['阅读', '修改', '验证'])
+  assert.deepEqual(rows[0].direct, { responses: 1, elapsed: 40, input: 15, cached: 5, output: 10, total: 25 })
+  assert.equal(rows[0].platform, null)
+  assert.deepEqual(overall.platform, { responses: 2, elapsed: 100, input: 30, cached: 15, output: 20, total: 50 })
+  assert.equal(stageMeans(pairedCases([example])).count, 0)
+})
 
 test('严格校验代码评测快照与结果证据，拒绝非法链接、缺分或错误分母', () => {
   assert.ok(validSnapshot({ report }))
@@ -37,7 +80,7 @@ test('受阻、异常和待测不进入已判分母，未知用量不会补零',
 
 test('代码评测可直达、刷新只发 GET，区分无报告和失败，保留可核查的请求链接', async t => {
   const reads: string[] = []
-  const replies = [{ report: null }, { report }, {}]
+  const replies = [{ report: null }, { report }, { report: { ...report, cases: [measured] } }, {}]
   t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
     if (path === '/api/tasks') return Response.json([])
     assert.equal(options.method, 'GET')
@@ -55,7 +98,15 @@ test('代码评测可直达、刷新只发 GET，区分无报告和失败，保�
   assert.match(page.textContent, /修复任务.*<em>模拟需求<\/em>.*回归未通过.*验收通过/)
   assert.equal(page.all('em').length, 0)
   assert.equal(page.one('a', '查看请求 ').attributes.get('href'), '#request=' + passed.request_id)
+  assert.match(page.textContent, /暂无双方均已判分且阶段用量完整/)
+  await fire(page.one('button', '刷新报告'))
+  assert.match(page.textContent, /双方记录完整 1 \/ 1/)
+  const table = page.one('table')
+  assert.deepEqual(table.one('tbody').all('th').map(node => node.textContent), ['阅读', '验证'])
+  assert.deepEqual(table.one('tfoot').all('td').map(node => node.textContent), [
+    '2', '100 ms', '30', '10', '20', '50', '2', '100 ms', '30', '15', '20', '50',
+  ])
   await fire(page.one('button', '刷新报告'))
   assert.match(page.textContent, /报告读取失败.*保留上次读取的报告.*修复任务/)
-  assert.deepEqual(reads, ['/api/swe', '/api/swe', '/api/swe'])
+  assert.deepEqual(reads, ['/api/swe', '/api/swe', '/api/swe', '/api/swe'])
 })

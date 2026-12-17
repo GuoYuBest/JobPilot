@@ -1,6 +1,6 @@
 # 测试与验收
 
-[SWE 判分](test_swe_eval.py)与[只读接口](test_swe_api.py)使用模拟数据。
+[SWE 判分](test_swe_eval.py)、[只读接口](test_swe_api.py)、[临时会话](test_swe_driver.py)和[分阶段计量](test_swe_usage.py)使用模拟数据。运行 `uv run --locked pytest tests/test_swe*.py` 时请使用支持通配展开的终端，或使用 `uv run --locked pytest tests -k swe`。
 
 本目录存放自动化测试和业务验收场景。[数据库测试](test_qdrant_store.py)使用 Qdrant 内存集合和临时磁盘目录，LangChain 测试使用确定性的模拟嵌入。无需启动服务或配置模型密钥。
 

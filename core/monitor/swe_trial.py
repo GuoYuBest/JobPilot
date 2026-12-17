@@ -22,14 +22,15 @@ from core.development.codex_model import (
     resolve_codex_cli,
 )
 from core.development.delivery import delivery_gap
-from core.development.execution_monitor import run_execution
+from core.development.swe_driver import run_metered
+from core.development.swe_usage import TurnMeter, measure_trial, start_meter
 from core.development.task_store import TaskSession, get_development_task
 from core.intent import RouteResult
 from core.logger.codex_events import CodexEvents
 from core.logger.llm_log import get_llm_log_directory
 
 from .backend.event_feed import iter_history
-from .backend.swe_api import Outcome
+from .backend.swe_api import Outcome, Stage
 from .swe_dataset import TASKS, Task, base_commit, extract_patch, prepare
 
 type Arm = Literal["direct", "platform"]
@@ -83,13 +84,15 @@ def _direct(task: Task, root: Path) -> tuple[int | None, int | None]:
     events = _DirectEvents()
 
     def invoke(prompt: str) -> None:
-        run_execution(
+        run_metered(
             args + ["-"],
             prompt=prompt.encode(),
             cwd=cwd,
             env=build_child_environment(),
             events=events,
             warning_seconds=settings.execution_silence_warning_seconds,
+            timeout=None,
+            meter=start_meter(),
         )
 
     with tracing_context(enabled=False):
@@ -150,6 +153,35 @@ def _resume_access(task: Task, root: Path, request_id: str, revision: int) -> Ro
     return _run_development(task.prompt, execute=True, session=session)
 
 
+def _record_stages(result: TrialReceipt, meters: list[TurnMeter], dest: Path) -> None:
+    if not meters or not all(m.is_complete for m in meters):
+        return
+    samples = [s for m in meters for s in m.samples]
+    if (
+        sum(s.input_tokens for s in samples) != result.input_tokens
+        or sum(s.output_tokens for s in samples) != result.output_tokens
+        or sum(s.elapsed_ms for s in samples) > result.elapsed_ms
+    ):
+        return
+    stages = []
+    for name in dict.fromkeys(s.stage for s in samples):
+        group = [s for s in samples if s.stage == name]
+        stages.append(
+            Stage(
+                stage=name,
+                elapsed_ms=sum(s.elapsed_ms for s in group),
+                input_tokens=sum(s.input_tokens for s in group),
+                cached_input_tokens=sum(s.cached_input_tokens for s in group),
+                output_tokens=sum(s.output_tokens for s in group),
+                responses=len(group),
+            )
+        )
+    # 保存调用及响应的先后顺序，禁止写入命令、路径、原文及事件。
+    turns = [[s._asdict() for s in m.samples] for m in meters]
+    (dest / "usage.json").write_text(json.dumps(turns, indent=2), encoding="utf8")
+    result.stages = stages
+
+
 def attempt(
     task: Task,
     base: str,
@@ -179,7 +211,11 @@ def attempt(
     )
     started = perf_counter()
     try:
-        return _collect(task, base, model, arm, dest, resume_access, result)
+        with measure_trial() as meters:
+            outcome = _collect(task, base, model, arm, dest, resume_access, result)
+            if resume_access is None:
+                _record_stages(result, meters, dest)
+            return outcome
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
         result.patch_sha256 = None
         result.elapsed_ms = round((perf_counter() - started) * 1000)

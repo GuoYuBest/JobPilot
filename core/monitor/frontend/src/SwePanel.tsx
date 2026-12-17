@@ -2,7 +2,7 @@ import { ChevronDown, CodeXml, ExternalLink, RefreshCw } from 'lucide-react'
 import { useEffect } from 'react'
 import { ratio } from './evaluation'
 import { duration } from './labels'
-import { type Outcome, readSwe, summarize, type SweCase, type SweReport } from './swe-report'
+import { type Outcome, pairedCases, readSwe, stageMeans, summarize, type SweCase, type SweReport } from './swe-report'
 import { useTaskRead } from './use-task-read'
 import './swe-panel.css'
 
@@ -30,9 +30,53 @@ function Results({ item, outcome }: { item: SweCase; outcome: Outcome | null }) 
   </div>
 }
 
+const metrics = ['响应次数', '耗时', '输入', '其中缓存', '输出', '总 Token']
+
+function StageRow({ row }: { row: ReturnType<typeof stageMeans>['overall'] }) {
+  return <tr>
+    <th scope="row">{row.label}</th>
+    {sides.map(side => {
+      const average = row[side]
+      if (!average) return <td className="swe-empty" key={side} colSpan={metrics.length}>无此类响应</td>
+      const { responses, elapsed, input, cached, output, total } = average
+      return [number(responses), duration(elapsed), number(input), number(cached), number(output), number(total)]
+        .map((value, index) => <td key={side + index}>{value}</td>)
+    })}
+  </tr>
+}
+
+function Stages({ paired }: { paired: ReturnType<typeof pairedCases> }) {
+  const { count, rows, overall } = stageMeans(paired)
+  if (!count) return <div className="swe-notes">暂无双方均已判分且阶段用量完整的同题记录。</div>
+  return <section className="panel swe-stages" aria-label="阶段对比">
+    <div className="row">
+      <h2>阶段对比 · 每题平均</h2>
+      <span className="counter">双方记录完整 {count} / {paired.length} 道已判题</span>
+    </div>
+    <div className="swe-scroll">
+      <table aria-label="按响应发起的工具类型比较每题平均耗时与用量">
+        <colgroup span={1} />
+        {sides.map(side => <colgroup key={side} span={metrics.length} />)}
+        <thead>
+          <tr>
+            <th rowSpan={2} scope="col">阶段</th>
+            {sides.map(side => <th key={side} colSpan={metrics.length} scope="colgroup" className={side}>{labels[side]}</th>)}
+          </tr>
+          <tr>{sides.map(side => metrics.map(title => <th key={side + title} scope="col">{title}</th>))}</tr>
+        </thead>
+        <tbody>{rows.map(row => <StageRow key={row.label} row={row} />)}</tbody>
+        <tfoot><StageRow row={overall} /></tfoot>
+      </table>
+    </div>
+    <div className="swe-notes">
+      按每次模型响应发起的工具类型归类，多类工具计入「混合」。耗时按用量更新间隔统计，可能包含上次工具的执行时间。全程含未分配耗时。
+      输入已含缓存，总 Token 为输入与输出之和。
+    </div>
+  </section>
+}
+
 function Comparison({ report }: { report: SweReport }) {
-  const paired = report.cases.filter(item => sides.every(side =>
-    item[side]?.status === 'resolved' || item[side]?.status === 'unresolved'))
+  const paired = pairedCases(report.cases)
   return <>
     <div className="row swe-meta">
       <b>双方均已判分 {paired.length} / {report.cases.length} 题</b>
@@ -72,6 +116,7 @@ function Comparison({ report }: { report: SweReport }) {
         </section>
       })}
     </div>
+    <Stages paired={paired} />
     <section className="panel swe-grid" aria-label="逐题验收">
       <div className="swe-columns swe-heading">
         <h2><CodeXml size={16} />开发任务 · {report.cases.length} 题</h2>

@@ -55,6 +55,8 @@
 
 ## 代码评测报告
 
+每组结果可选 `stages`。缺失或 null 表示没有完整计量。有值时必须是非空数组，按 [响应分类](../README.md#自建-swe-代码评测)每类至多一项。每行包含 `stage`、正整数 `responses`、非负整数 `elapsed_ms`、`input_tokens`、`cached_input_tokens` 和 `output_tokens`。缓存不得超过输入，阶段输入和输出分别与题目总量相等，累计耗时不超过题目耗时。
+
 同源 `GET /api/swe` 只读取开发日志目录的 `swe-latest.json`，不接受查询参数或启动评测。未生成时返回 `{"report": null}`，成功时 `report` 为 [SweReport](swe_api.py)，损坏或不可访问时返回 503。报告含任务说明、Git 版本、验收及回归基数、双方状态、通过数、耗时、用量和简短理由。未执行的一侧为 `null`，用量缺失也为 `null`。只有两组测试全部通过才能报告已解决。仅写入可公开给本机页面的脱敏说明，不包含模型原文或测试日志。
 
 与公开题库共用[文件检查](json_snapshot.py)，报告限 4 MiB。复用 [JSON 重复字段检查](json_body.py)、Pydantic 及接口计时。LangChain 的文档加载、HTML 转换、切分、检索、模型和回调接口及 LangSmith 实验不能验证本机文件身份和两组测试计数，页面读取不调用上述服务。见[接口测试](../../../tests/test_swe_api.py)。
