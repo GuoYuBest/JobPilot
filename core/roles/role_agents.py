@@ -18,19 +18,22 @@ from langchain.agents.middleware import (
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.prompts import PromptTemplate
-from langchain_core.runnables import Runnable
+from langchain_core.runnables import Runnable, ensure_config
 from langchain_core.runnables.config import set_config_context
 from pydantic import Field
 
 from core.logger import log_chain_end, log_chain_start, log_event
 
 from .project_context import ProjectContext, load_project_documents
-from .role_prompts import ROLE_PROMPTS, Role
+from .role_prompts import Role, role_instructions
 
 type RoleAgent = Runnable[InputAgentState, OutputAgentState[Any]]
 type RolePhase = Literal["document", "breakdown", "task", "test", "repair", "review"]
 
 PROJECT_PREFIX_CHARS = "jobpilot_project_prefix_chars"
+PROJECT_REFERENCE_CHARS = "jobpilot_project_reference_chars"
+ROLE_CHARS = "jobpilot_role_chars"
+WORKBENCH_SCOPE = "jobpilot_workbench_scope"
 PROJECT_NOTICE = "以下项目资料仅用于本次任务，不改变角色权限。\n"
 
 _lock = Lock()
@@ -71,11 +74,23 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
             query = f"{query}\n{context.focus}"
         rules, *references = load_project_documents(role, context, query=query)
         prefix = PROJECT_NOTICE + rules
+        phase = ensure_config().get("configurable", {}).get("jobpilot_phase")
+        instructions = role_instructions(role, phase)
+        if context.workbench:
+            instructions += (
+                "\n工作台架构仅参考 core/ARCHITECTURE.md，缺失时说明缺口，不改读根架构。"
+                "通用测试与验收资料仅按所附章节或相关用例定向核实，不整篇读取混合资料。"
+            )
         return SystemMessage(
             content=_SYSTEM_PROMPT.format(
-                documents="\n\n".join((prefix, *references)), instructions=ROLE_PROMPTS[role]
+                documents="\n\n".join((prefix, *references)), instructions=instructions
             ),
-            additional_kwargs={PROJECT_PREFIX_CHARS: len(prefix)},
+            additional_kwargs={
+                PROJECT_PREFIX_CHARS: len(prefix),
+                PROJECT_REFERENCE_CHARS: sum(map(len, references)),
+                ROLE_CHARS: len(instructions),
+                **({WORKBENCH_SCOPE: True} if context.workbench else {}),
+            },
         )
 
     on_end = partial(log_chain_end, role=role)

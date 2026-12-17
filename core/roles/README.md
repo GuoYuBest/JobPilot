@@ -41,6 +41,12 @@ result = agent.invoke({"messages": [{"role": "user", "content": "梳理岗位按
 print(result["messages"][-1].content)
 ```
 
+## 工作台资料隔离
+
+开发入口固定传入 `ProjectContext(workbench=True)`。五个角色只接收通用根规则、可用的[工作台架构](../ARCHITECTURE.md)及职责所需的通用测试与验收章节。缺少独立架构时不回退到根架构。显式模块必须位于 `core/` 下。原话、历史、角色线索和本地排序均不能扩大资料来源。
+
+[工作台资料筛选](workbench_docs.py)复用 LangChain 的 `ExperimentalMarkdownSyntaxTextSplitter` 定位二级标题，在检索前限定来源，空查询和无命中也不返回范围外章节。分段器不判断文档用途，故以受信文件和标题清单限定范围。旧快照仅对已知表述做等效安全转换，遇到未处理的专用表述停止加载。原文件保持不变。以下通用接口仍可供独立调用方显式选择项目资料。
+
 ## 按任务选择项目资料
 
 不传 `context` 时使用 JobPilot 根目录，与启动程序时所在的工作目录无关。调用方通过 [ProjectContext](project_context.py) 为某次请求指定可信项目的绝对路径和相关模块。以下示例在 JobPilot 根目录运行。

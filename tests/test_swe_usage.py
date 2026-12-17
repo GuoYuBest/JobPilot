@@ -31,6 +31,82 @@ def _receipt() -> TrialReceipt:
     )
 
 
+_PARTS = {
+    "root_chars": 1,
+    "reference_chars": 2,
+    "role_chars": 3,
+    "instructions_chars": 4,
+    "task_chars": 5,
+    "envelope_chars": 6,
+    "schema_chars": 80,
+}
+
+
+def test_context_counts_follow_calls_without_changing_usage(tmp_path: Path) -> None:
+    prompt = "private-模拟\n甲乙".ljust(21)
+    supplied = dict(reversed(_PARTS.items()))
+    extra = dict(_PARTS, task_chars=6, schema_chars=0)
+    with measure_trial() as meters:
+        first = start_meter("intent", prompt, parts=supplied)
+        supplied.clear()
+        _report(first, 12, 5, 1)
+        _report(first, 20, 12, 2)
+        second = start_meter("project_manager", prompt + "续", parts=extra)
+        _report(second, 10, 1, 2)
+        result = _receipt()
+        _record_stages(result, meters, tmp_path)
+    counts = json.loads((tmp_path / "context.json").read_text(encoding="utf8"))
+    usage = json.loads((tmp_path / "usage.json").read_text(encoding="utf8"))
+    assert counts == [_PARTS, extra]
+    assert result.cache_calls and len(result.cache_calls) == len(usage) == len(counts)
+    for row, call, turn in zip(counts, result.cache_calls, usage, strict=True):
+        assert sum(row.values()) - row["schema_chars"] == call.prompt_chars
+        assert turn[0]["input_tokens"] == call.first_input_tokens
+        assert len(turn) == call.responses
+    assert "root_chars" not in result.model_dump_json() + json.dumps(usage)
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        None,
+        {},
+        {key: value for key, value in _PARTS.items() if key != "schema_chars"},
+        dict(_PARTS, private_command=0),
+        dict(_PARTS, root_chars=True),
+        dict(_PARTS, root_chars=1.0),
+        dict(_PARTS, role_chars=-1, task_chars=9),
+        dict(_PARTS, reference_chars=3),
+        dict(_PARTS, schema_chars="private"),
+        dict(_PARTS, schema_chars=-1),
+        dict(_PARTS, schema_chars=2**53),
+    ],
+)
+def test_invalid_context_omits_whole_file_only(tmp_path: Path, parts: Any) -> None:
+    with measure_trial() as meters:
+        first = start_meter("intent", "甲" * 21, parts=_PARTS)
+        second = start_meter("project_manager", "乙" * 21, parts=parts)
+        assert second.parts is None
+        _report(first, 20, 12, 2)
+        _report(second, 10, 1, 2)
+        result = _receipt()
+        _record_stages(result, meters, tmp_path)
+    assert result.cache_calls and len(result.cache_calls) == 2
+    assert (tmp_path / "usage.json").exists()
+    assert not (tmp_path / "context.json").exists()
+
+
+def test_context_requires_prompt_and_confirmed_first_response(tmp_path: Path) -> None:
+    with measure_trial():
+        assert start_meter(parts=_PARTS).parts is None
+        meter = start_meter("intent", "甲" * 21, parts=_PARTS)
+        _observe_counts(meter, (30, 5, 4), (12, 5, 2))
+        result = _receipt()
+        _record_stages(result, [meter], tmp_path)
+    assert result.stages and not result.cache_calls
+    assert not (tmp_path / "context.json").exists()
+
+
 def _observe_counts(
     meter: TurnMeter,
     total: tuple[int, int, int],
@@ -299,11 +375,13 @@ def test_actions(cmd: str, stage: str) -> None:
 
 
 def test_invalid_and_partial_counts_are_not_estimated(tmp_path: Path) -> None:
-    meter = TurnMeter()
+    with measure_trial():
+        meter = start_meter("intent", "甲" * 21, parts=_PARTS)
     _report(meter, 20, 12, 3)
     result = _receipt()
     _record_stages(result, [meter], tmp_path)
     assert result.stages is None
+    assert not (tmp_path / "context.json").exists()
     _report(meter, 10, 9, 2)
     _report(meter, 30, 15, 4)
     assert not meter.is_complete

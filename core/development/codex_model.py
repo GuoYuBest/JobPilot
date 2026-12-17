@@ -39,7 +39,13 @@ from core.logger.codex_events import CodexEvents
 from core.roles import ROLE_REGISTRY, ProjectContext, Role
 from core.roles.project_context import load_project_context
 from core.roles.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
-from core.roles.role_agents import PROJECT_NOTICE, PROJECT_PREFIX_CHARS
+from core.roles.role_agents import (
+    PROJECT_NOTICE,
+    PROJECT_PREFIX_CHARS,
+    PROJECT_REFERENCE_CHARS,
+    ROLE_CHARS,
+    WORKBENCH_SCOPE,
+)
 
 from .context_compression import (
     ContextCompressionError,
@@ -131,7 +137,11 @@ def _has_current_rules(root: Path, role: Role, system: SystemMessage) -> bool:
             return False
         # 历史压缩可能耗时，发送前只复核当前根文件，不重新检索其他资料。
         context = ProjectContext(
-            root=root, modules=(), include_architecture=False, include_acceptance=False
+            root=root,
+            modules=(),
+            include_architecture=False,
+            include_acceptance=False,
+            workbench=system.additional_kwargs.get(WORKBENCH_SCOPE) is True,
         )
         return body[:end] == PROJECT_NOTICE + load_project_context(role, context)
     except (OSError, ValueError):
@@ -240,6 +250,42 @@ def build_child_environment() -> dict[str, str]:
         env.pop(key, None)
     env[CHILD_MARKER] = "1"
     return env
+
+
+def _prompt_parts(
+    messages: list[BaseMessage],
+    system: SystemMessage | None,
+    instructions: str,
+    prompt: str,
+    schema: str,
+) -> dict[str, int] | None:
+    """只计可核实的逻辑正文长度，XML 转义和边界开销单列。"""
+    root = references = role = 0
+    if system is not None:
+        sizes = system.additional_kwargs
+        if PROJECT_REFERENCE_CHARS not in sizes or ROLE_CHARS not in sizes:
+            return None
+        root = sizes[PROJECT_PREFIX_CHARS] - len(PROJECT_NOTICE)
+        references = sizes[PROJECT_REFERENCE_CHARS]
+        role = sizes[ROLE_CHARS]
+        instructions += PROJECT_NOTICE
+        # 角色输入前两条为动态系统消息与本次执行约束。
+        messages = messages[2:]
+    task = sum(len(m.text) for m in messages if not isinstance(m, SystemMessage))
+    fixed = (
+        len(_INSTRUCTIONS)
+        + len(instructions)
+        + sum(len(m.text) for m in messages if isinstance(m, SystemMessage))
+    )
+    return {
+        "root_chars": root,
+        "reference_chars": references,
+        "role_chars": role,
+        "instructions_chars": fixed,
+        "task_chars": task,
+        "envelope_chars": len(prompt) - root - references - role - fixed - task,
+        "schema_chars": len(schema),
+    }
 
 
 def _check_cancellation(request_id: str) -> None:
@@ -605,6 +651,13 @@ class CodexChatModel(BaseChatModel):
                         meter=start_meter(
                             role.value if role else ("unknown" if self.is_summarizer else "intent"),
                             prompt,
+                            parts=(
+                                _prompt_parts(
+                                    messages, original_system, instructions, prompt, schema_text
+                                )
+                                if summary_id is None and not self.is_summarizer
+                                else None
+                            ),
                         ),
                     )
                 elif can_write:

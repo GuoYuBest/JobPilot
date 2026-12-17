@@ -8,7 +8,7 @@ from types import MappingProxyType
 from .prompts.backend_developer import BACKEND_DEVELOPER_PROMPT
 from .prompts.code_reviewer import CODE_REVIEWER_PROMPT
 from .prompts.frontend_developer import FRONTEND_DEVELOPER_PROMPT
-from .prompts.project_manager import PROJECT_MANAGER_PROMPT
+from .prompts.project_manager import BREAKDOWN_PROMPT, DOCUMENT_PROMPT, PROJECT_MANAGER_PROMPT
 from .prompts.shared_rules import (
     COMMON_RULES,
     DEVELOPMENT_RULES,
@@ -85,3 +85,13 @@ ROLE_REGISTRY: Mapping[Role, RoleDefinition] = MappingProxyType(
 ROLE_PROMPTS: Mapping[Role, str] = MappingProxyType(
     {role: definition.prompt for role, definition in ROLE_REGISTRY.items()}
 )
+
+
+def role_instructions(role: Role, phase: str | None) -> str:
+    """仅在宿主指定的项目经理规划阶段选用专属指令。"""
+    if role is Role.PROJECT_MANAGER:
+        if phase == "document":
+            return _compose_prompt(DOCUMENT_PROMPT)
+        if phase == "breakdown":
+            return _compose_prompt(BREAKDOWN_PROMPT)
+    return ROLE_PROMPTS[role]

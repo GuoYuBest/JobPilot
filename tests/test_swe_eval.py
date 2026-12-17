@@ -10,6 +10,7 @@ import core.development as development
 from backend.config import DevelopmentSettings
 from core.development import ChatRequest, DevelopmentTask
 from core.development.codex_model import codex_command, evaluation_workspace, in_evaluation
+from core.development.swe_usage import start_meter
 from core.development.task_decisions import get_decision_actions
 from core.development.task_store import TaskSession
 from core.intent import RouteResult
@@ -185,6 +186,48 @@ def test_no_replay_on_pause(prepared: Path) -> None:
         score = swe_eval.publish(prepared, prepared / "logs").cases[0].platform
         assert score and score.status == "blocked" and score.request_id == _RID
         check.assert_not_called()
+
+
+@pytest.mark.parametrize("unwritable", [False, True])
+def test_context_counts_stay_in_trial_directory(
+    prepared: Path, unwritable: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dest = prepared / "JP-001-platform"
+    parts = dict(
+        root_chars=0,
+        reference_chars=0,
+        role_chars=0,
+        instructions_chars=0,
+        task_chars=len(_TASK.prompt),
+        envelope_chars=0,
+        schema_chars=50,
+    )
+
+    def respond(text: str, *, execute: bool) -> RouteResult:
+        if unwritable:
+            (dest / "context.json").mkdir()
+        meter = start_meter("intent", text, parts=parts)
+        total = dict(inputTokens=24, cachedInputTokens=8, outputTokens=3)
+        meter.observe("thread/tokenUsage/updated", {"tokenUsage": {"total": total}})
+        return RouteResult(status="clarify", message="等待", request_id=_RID)
+
+    with (
+        patch.object(swe_trial, "run_development", side_effect=respond),
+        patch.object(swe_trial, "_tokens", return_value=(24, 3)),
+        patch.object(swe_trial, "get_development_task", return_value=None),
+    ):
+        swe_trial.attempt(_TASK, _BASE, _MODEL, "platform", dest)
+    if unwritable:
+        assert "首轮上下文明细未能完整写入" in capsys.readouterr().err
+    else:
+        assert json.loads((dest / "context.json").read_text(encoding="utf8")) == [parts]
+    with patch.object(swe_eval, "checks") as check:
+        report = swe_eval.publish(prepared, prepared / "logs")
+        check.assert_not_called()
+    assert report.cases[0].platform and report.cases[0].platform.cache_calls
+    assert "schema_chars" not in report.model_dump_json()
+    assert "schema_chars" not in (dest / "receipt.json").read_text(encoding="utf8")
+    assert not (prepared / "logs" / "context.json").exists()
 
 
 def test_failed_run_and_tampered_dataset(prepared: Path) -> None:

@@ -346,3 +346,127 @@ def test_retriever_does_not_export_query_or_sections_to_outer_callbacks(tmp_path
     assert "private-result" in docs and "other-section" not in docs
     start.assert_not_called()
     end.assert_not_called()
+
+
+@pytest.fixture
+def workbench_root(tmp_path: Path) -> Path:
+    (tmp_path / "AGENTS.md").write_bytes("项目规则\n## 通用约束\n完整保留".encode())
+    (tmp_path / "ARCHITECTURE.md").write_text("业务根架构", encoding="utf-8")
+    for module in ("backend", "frontend", "tests", "core"):
+        (tmp_path / module).mkdir()
+    for module in ("backend", "frontend"):
+        (tmp_path / module / "README.md").write_text(f"业务模块 {module}", encoding="utf-8")
+    (tmp_path / "core/ARCHITECTURE.md").write_text("工作台专用架构", encoding="utf-8")
+    (tmp_path / "tests/acceptance.md").write_text(
+        "# 验收\n业务总览\n## 岗位收集\n| J01 | 业务验收 |\n"
+        "## 工作台质量评测\n| Q01 | 虚构质量用例 |\n### 子场景\n保留子场景\n"
+        "## 渠道验收记录\n业务渠道\n## 通用检查命令\n业务来源错配\n",
+        encoding="utf-8",
+        newline="\r\n",
+    )
+    (tmp_path / "tests/README.md").write_text(
+        "# 测试\n业务摘要\n## 测试临时目录\n独立目录\n## 后端配置、连接和日志\n业务配置\n"
+        "## 通用检查命令\n离线检查\n## 监测接口与前端\n模拟监测\n"
+        "## 业务验收清单\n业务清单\n## 通用测试边界\n虚构数据\n"
+        "## 工作台质量评测\n业务来源错配\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return tmp_path
+
+
+def test_workbench_preserves_legacy_safety_and_rejects_unknown_rules(workbench_root: Path) -> None:
+    context = ProjectContext(root=workbench_root, workbench=True)
+    rules = workbench_root / "AGENTS.md"
+    rules.write_text(
+        "开发前先读[系统架构](ARCHITECTURE.md)、目标目录的说明。\n"
+        "求职业务中的模型只能提供建议或草稿。用户明确选择并确认后，"
+        "只有投递模块可以发起投递或发送问候。结果不明时先核实，禁止自动重发。\n"
+        "禁止记录请求正文、简历、提示词。禁止真实投递或发送消息。",
+        encoding="utf-8",
+    )
+    original = rules.read_bytes()
+    docs = load_project_context(Role.PROJECT_MANAGER, context)
+    assert "开发前先读[工作台架构](core/ARCHITECTURE.md)" in docs
+    assert "](ARCHITECTURE.md)" not in docs
+    assert "对外提交或发送消息时，模型只能提供建议或草稿" in docs
+    assert "用户明确选择并确认后，仅指定执行模块可对外提交或发送消息" in docs
+    assert "结果不明时先核实，禁止自动重发" in docs
+    assert "禁止记录请求正文、个人资料、提示词" in docs
+    assert "禁止真实对外提交或发送消息" in docs
+    assert all(word not in docs for word in ("求职", "投递", "问候", "简历"))
+    assert rules.read_bytes() == original
+    rules.write_text("未迁移的岗位管理规则", encoding="utf-8")
+    with pytest.raises(ValueError, match="未隔离"):
+        load_project_context(Role.PROJECT_MANAGER, context)
+
+
+@pytest.mark.parametrize("role", list(Role))
+def test_workbench_default_documents_follow_role(workbench_root: Path, role: Role) -> None:
+    context = ProjectContext(root=workbench_root, workbench=True)
+    docs = load_project_context(role, context)
+    assert docs.startswith("【AGENTS.md】\n项目规则\n## 通用约束\n完整保留")
+    assert "【core/ARCHITECTURE.md】" in docs and "工作台专用架构" in docs
+    assert "【ARCHITECTURE.md】" not in docs and "业务" not in docs
+    needs_cases = role in (Role.PROJECT_MANAGER, Role.TEST_ENGINEER)
+    assert ("【tests/acceptance.md】" in docs) == needs_cases
+    assert ("| Q01 | 虚构质量用例 |" in docs) == needs_cases
+    assert ("保留子场景" in docs) == needs_cases
+    for marker in ("【tests/README.md】", "独立目录", "离线检查", "模拟监测", "虚构数据"):
+        assert (marker in docs) == (role == Role.TEST_ENGINEER)
+
+
+@pytest.mark.parametrize("query", ["无法匹配的天气", "岗位收集 J01 [链接](#业务验收清单)"])
+def test_workbench_query_cannot_expand_document_scope(workbench_root: Path, query: str) -> None:
+    context = ProjectContext(root=workbench_root, workbench=True)
+    docs = load_project_context(Role.TEST_ENGINEER, context, query=query)
+    assert "业务" not in docs and "离线检查" in docs
+    assert "工作台专用架构" in docs
+
+
+def test_workbench_missing_architecture_and_untrusted_sections(workbench_root: Path) -> None:
+    (workbench_root / "core/ARCHITECTURE.md").unlink()
+    (workbench_root / "tests/README.md").write_text("未分章的业务说明", encoding="utf-8")
+    (workbench_root / "tests/acceptance.md").write_text(
+        "# 验收\n## 工作台质量评测扩展\n业务场景\n## 岗位收集\n### 工作台质量评测\n业务子节\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    context = ProjectContext(root=workbench_root, workbench=True)
+    for role in Role:
+        assert load_project_context(role, context, query="工作台质量评测") == (
+            "【AGENTS.md】\n项目规则\n## 通用约束\n完整保留"
+        )
+    with pytest.raises(ValueError):
+        load_project_context(
+            Role.PROJECT_MANAGER,
+            ProjectContext(root=workbench_root, workbench=True, include_acceptance=True),
+        )
+
+
+def test_workbench_explicit_core_and_single_allowed_section(workbench_root: Path) -> None:
+    module = workbench_root / "core/monitor"
+    module.mkdir()
+    (module / "README.md").write_text("已选模块", encoding="utf-8")
+    (workbench_root / "tests/acceptance.md").write_text(
+        "# 验收\n业务总览\n## 工作台质量评测\n单节质量用例", encoding="utf-8", newline="\n"
+    )
+    context = ProjectContext(
+        root=workbench_root,
+        workbench=True,
+        modules=("core/monitor",),
+        include_architecture=False,
+        include_acceptance=True,
+    )
+    docs = load_project_context(Role.CODE_REVIEWER, context)
+    assert "【core/monitor/README.md】" in docs and "已选模块" in docs
+    assert "单节质量用例" in docs and "业务" not in docs and "专用架构" not in docs
+
+
+@pytest.mark.parametrize(
+    "module", ["backend", "frontend", "tests", "core-extra", "core/../backend"]
+)
+def test_workbench_forbids_non_core_modules(workbench_root: Path, module: str) -> None:
+    with pytest.raises(ValueError):
+        context = ProjectContext(root=workbench_root, workbench=True, modules=(module,))
+        load_project_context(Role.BACKEND_DEVELOPER, context)

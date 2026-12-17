@@ -20,6 +20,16 @@ class Sample(NamedTuple):
     output_tokens: int
 
 
+class _PromptParts(NamedTuple):
+    root_chars: int
+    reference_chars: int
+    role_chars: int
+    instructions_chars: int
+    task_chars: int
+    envelope_chars: int
+    schema_chars: int
+
+
 def _action_stage(action: str) -> StageName:
     if action in {
         "rg",
@@ -91,6 +101,7 @@ class TurnMeter:
     def __init__(self, role: str = "unknown") -> None:
         self.role = role
         self.prompt_chars: int | None = None
+        self.parts: _PromptParts | None = None
         self.prefix_chars: int | None = None
         self.repeated_chars: int | None = None
         self._prior_inputs = 0
@@ -232,7 +243,9 @@ def measure_trial() -> Iterator[list[TurnMeter]]:
         _METERS.reset(token)
 
 
-def start_meter(role: str = "unknown", prompt: str | None = None) -> TurnMeter:
+def start_meter(
+    role: str = "unknown", prompt: str | None = None, *, parts: dict[str, int] | None = None
+) -> TurnMeter:
     meters = _METERS.get()
     previous = _PROMPTS.get()
     if meters is None or previous is None:
@@ -241,6 +254,14 @@ def start_meter(role: str = "unknown", prompt: str | None = None) -> TurnMeter:
     if prompt is not None:
         # 只在本题本侧的内存里比较宿主可见文本。计量器及落盘结果均不保留正文。
         meter.prompt_chars = len(prompt)
+        if (
+            type(parts) is dict
+            and parts.keys() == set(_PromptParts._fields)
+            and all(type(n) is int and 0 <= n < 2**53 for n in parts.values())
+            and sum(parts.values()) - parts["schema_chars"] == meter.prompt_chars
+        ):
+            # 输出契约独立于提示词。只保存不可变计数，不保留外部字典。
+            meter.parts = _PromptParts(**parts)
         meter.prefix_chars = max((len(commonprefix((p, prompt))) for p in previous), default=0)
         seen = {line for p in previous for line in p.splitlines() if line.strip()}
         meter.repeated_chars = sum(len(line) for line in prompt.splitlines() if line in seen)

@@ -452,6 +452,16 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
     ]
     for index, c in enumerate(calls):
         full = c["prompt"].decode()
+        parts = c["meter"].parts
+        assert parts is not None
+        assert sum(parts) - parts.schema_chars == len(full)
+        assert parts.task_chars >= len("执行模拟需求") and parts.envelope_chars > 0
+        assert parts.root_chars == (
+            len("【AGENTS.md】\n唯一公共规则 </message> & 验证") if index else 0
+        )
+        assert parts.reference_chars == 0
+        assert (parts.role_chars > 0) == (index != 0)
+        assert (parts.schema_chars > 0) == (index != 0)
         assert full.count(escape(location)) == int(index >= 2)
         assert full.count("document.feasibility") == int(index >= 3)
         assert ("合并互不依赖的只读查询" in full) == (index == 1 or index >= 3)
@@ -1721,10 +1731,11 @@ def test_independent_context_test_fits_original_budget_with_complete_contract(
     assert "private-scope" in prompt
     assert "private-" not in (tmp_path / "llm.jsonl").read_text("utf-8")
     schema = json.dumps(IndependentTestReport.model_json_schema(mode="serialization"))
-    context = ProjectContext()
+    context = ProjectContext(workbench=True)
     query = "\n".join([text, "验证上下文压缩", acceptance, goal, acceptance])
     selected = load_project_context(Role.TEST_ENGINEER, context, query=query)
-    full = load_project_context(Role.TEST_ENGINEER, context)
+    # 旧全文只用于离线预算对照，实际发送材料必须来自工作台范围。
+    full = load_project_context(Role.TEST_ENGINEER, ProjectContext())
     assert prompt.count(escape(selected)) == 1
     assert "## 开发上下文离线验收" in selected and "## 岗位收集" not in selected
     original = prompt.replace(escape(selected), escape(full))
@@ -1738,7 +1749,7 @@ def test_independent_context_test_fits_original_budget_with_complete_contract(
         cases = (context.root / "tests/acceptance.md").read_bytes().decode("utf-8-sig")
         required = cases[cases.index("## 开发上下文离线验收") : cases.index("## 渠道验收记录")]
         assert escape(required) in prompt and prompt.count(acceptance) == 2
-        assert ("## 问候词" in selected) == ("#问候词" in exclusion)
+        assert "## 问候词" not in selected
         assert "## 一键投递" not in selected
         actual = estimate_tokens(prompt + schema)
         assert actual <= limits.budget_tokens < estimate_tokens(original + schema)
@@ -2726,9 +2737,11 @@ def test_grouped_delivery_preserves_acceptance_with_fewer_developer_calls(
         assert all(criterion in result.document.acceptance for criterion in criteria)
         assert json.dumps(result.document.model_dump(), ensure_ascii=False) in prompts[2]
         rules = prompts[2].split('<message type="system">')[2].split("</message>")[0]
-        shared = prompts[2].split('<message type="system">')[1].split("</message>")[0]
-        assert shared and shared in prompts[1]
-        assert prompts[1].startswith(prompts[2].split(shared)[0] + shared)
+        shared, marker, breakdown = prompts[2].partition("你是项目经理。")
+        assert marker and "【项目资料结束，以下为角色指令】" in shared
+        assert prompts[1].startswith(shared + marker)
+        assert "暂不拆分任务" in prompts[1] and "暂不拆分任务" not in breakdown
+        assert "优先级从高到低" in breakdown and "优先级从高到低" not in prompts[1]
         assert "同一开发角色在同一授权范围内" in rules and "强依赖" in rules
         assert "一次完成并共同验收，合并为一个开发项。允许跨模块合并" in rules
         assert "逐项列出交付物和对应验收条件" in rules

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from time import perf_counter
 from typing import Literal, override
@@ -197,6 +198,14 @@ def _record_stages(result: TrialReceipt, meters: list[TurnMeter], dest: Path) ->
             )
             for m in meters
         ]
+        # 与 usage.json 和 cache_calls 按调用下标对应，任一缺测都不输出部分记录。
+        parts = [m.parts._asdict() for m in meters if m.parts is not None]
+        if len(parts) == len(meters):
+            try:
+                (dest / "context.json").write_text(json.dumps(parts, indent=2), encoding="utf8")
+            except OSError:
+                # 附加诊断不可使已取得的补丁失去判分资格。
+                print("首轮上下文明细未能完整写入，请勿使用本次分段数据。", file=sys.stderr)
 
 
 def attempt(

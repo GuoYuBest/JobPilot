@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 from .project_ranking import is_workbench_only
 from .role_prompts import Role
 from .section_retriever import ProjectSectionRetriever
+from .workbench_docs import scope_document
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_MODULES = {
@@ -26,6 +27,7 @@ class ProjectContext(BaseModel):
 
     root: Path = _PROJECT_ROOT
     modules: tuple[str, ...] | None = None
+    workbench: bool = False
     include_architecture: bool = True
     include_acceptance: bool | None = None
 
@@ -41,16 +43,21 @@ def _select_documents(role: Role, context: ProjectContext) -> dict[Path, bool]:
     """返回相对路径和是否必需。显式选择的文档不能默默缺失。"""
     documents = {Path("AGENTS.md"): True}
     if context.include_architecture:
-        documents[Path("ARCHITECTURE.md")] = False
+        documents[Path("core/ARCHITECTURE.md" if context.workbench else "ARCHITECTURE.md")] = False
     modules = context.modules
     if modules is None:
         modules = _DEFAULT_MODULES.get(role, ())
+        if context.workbench:
+            modules = ()
+            if role is Role.TEST_ENGINEER:
+                documents[Path("tests/README.md")] = False
         if role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER) and is_workbench_only():
             modules = ()
     for module in modules:
         directory = Path(module)
         if (
-            directory.anchor
+            (context.workbench and directory.parts[:1] != ("core",))
+            or directory.anchor
             or not directory.parts
             or any(part.startswith(".") or ":" in part or "\\" in part for part in directory.parts)
         ):
@@ -89,6 +96,8 @@ def load_project_documents(
             raise ValueError("项目文档总量超过 64 KiB，请缩小模块范围或精简文档")
         remaining -= len(data)
         text = data.decode("utf-8-sig")
+        if context.workbench:
+            text = scope_document(relative.as_posix(), text)
         if not text.strip():
             if is_required:
                 raise ValueError(f"项目文档 {relative.as_posix()} 不能为空")

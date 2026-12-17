@@ -171,7 +171,9 @@ def _dispatch_request(
         return service.router.route(
             current_text,
             history=messages,
-            context=ProjectContext(root=root) if root else None,
+            context=ProjectContext(root=root, workbench=True)
+            if root
+            else ProjectContext(workbench=True),
             role_models=service.models,
             allow_execution=can_execute,
             plan_execution=chat is not None or in_evaluation(),

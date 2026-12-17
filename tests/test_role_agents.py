@@ -20,6 +20,7 @@ from core.roles.prompts.shared_rules import (
     LOGGING_RULES,
     VERIFICATION_RULES,
 )
+from core.roles.role_prompts import role_instructions
 
 _ROLE_EXPECTATIONS = {
     "project_manager": ("项目经理", "优先级"),
@@ -51,6 +52,55 @@ def test_role_catalog_has_five_distinct_prompts() -> None:
         title, focus = _ROLE_EXPECTATIONS[role]
         assert title in prompt and focus in prompt
         assert prompt.startswith(COMMON_RULES)
+
+
+def test_only_planning_uses_phase_specific_manager_instructions() -> None:
+    manager = Role.PROJECT_MANAGER
+    for role, original in ROLE_PROMPTS.items():
+        for phase in (None, "task", "document", "breakdown"):
+            if role != manager or phase not in ("document", "breakdown"):
+                assert role_instructions(role, phase) == original
+
+    document = role_instructions(manager, "document")
+    breakdown = role_instructions(manager, "breakdown")
+    assert "暂不拆分" in document and "区分例子和穷举清单" in document
+    assert "A/B 测试" in document and "dependsOn" not in document
+    assert "P0、P1、P2" in breakdown and "从 1 开始" in breakdown
+    assert "不扩展范围或增加授权" in breakdown
+    assert "A/B 测试" not in breakdown and "questions" not in breakdown
+    for instructions in (document, breakdown):
+        assert len(instructions) < len(ROLE_PROMPTS[manager])
+        assert instructions.count(COMMON_RULES) == 1
+        assert "接口字段、错误语义和依赖顺序" in instructions
+        assert "不自行派发任务、修改代码或批准上线" in instructions
+        assert REQUIREMENT_RULES not in instructions and TASK_BREAKDOWN_RULES not in instructions
+
+
+def test_same_manager_agent_switches_phases_without_leaking_into_discussion(
+    tmp_path: Path, observed_model: tuple[FakeListChatModel, Mock]
+) -> None:
+    (tmp_path / "AGENTS.md").write_text("独立项目约束", encoding="utf-8")
+    model, started = observed_model
+    role = Role.PROJECT_MANAGER
+    agent = get_agent(role, model)
+    context = ProjectContext(root=tmp_path)
+    phases: tuple[role_agents.RolePhase | None, ...] = ("document", "breakdown", None)
+    for phase in phases:
+        role_agents.invoke_role(
+            agent,
+            text="分析示例需求",
+            history=[],
+            material={"document": {"goal": "样例"}} if phase == "breakdown" else None,
+            context=context,
+            request_id="a" * 32,
+            phase=phase,
+            execution_role=None,
+        )
+        [[system, *_]] = started.call_args.args[1]
+        assert system.content.count("独立项目约束") == 1
+        expected = role_instructions(role, phase)
+        assert system.content.endswith(expected)
+        assert system.additional_kwargs[role_agents.ROLE_CHARS] == len(expected)
 
 
 def test_verified_locations_only_requested_in_feasibility() -> None:
@@ -115,7 +165,12 @@ def test_project_boundary_comes_from_files_not_message_or_document_markers(
         assert sum(call.args[0] == root for call in opened.call_args_list) == 1
         [[system, _]] = started.call_args.args[1]
         assert isinstance(system, SystemMessage) and isinstance(system.content, str)
-        assert system.additional_kwargs == {key: len(expected)}
+        references = "【ARCHITECTURE.md】\n【AGENTS.md】\n其他资料" if with_architecture else ""
+        assert system.additional_kwargs == {
+            key: len(expected),
+            role_agents.PROJECT_REFERENCE_CHARS: len(references),
+            role_agents.ROLE_CHARS: len(ROLE_PROMPTS[role]),
+        }
         boundary = system.additional_kwargs[key]
         assert system.content[:boundary] == expected
         suffix = system.content[boundary:]
