@@ -3,9 +3,10 @@
 按请求组织来自同源接口的开发事件，在浏览器中绘制流程图、显示详情和筛选日志。没有模型、数据库或文件访问权限。
 
 - `main.tsx` 挂载 `Monitor.tsx`，统一管理请求选择、节点选择和筛选条件。`History.tsx` 展示可搜索的请求历史。
+- [Monitor.tsx](Monitor.tsx) 用原生链接和 `hashchange` 同步[两级导航](../README.md#页面导航)。只识别已开放的页面，其余片段交给 `readRequestPin` 校验。概览、实验和对比复用同一评测组件，切页回到顶部并保留已有读取。浏览器路由和视图状态由 React 管理，Python LangChain 的模型、加载、检索和回调接口不处理浏览器导航，无需新增依赖。[导航测试](navigation.test.ts)覆盖切页、对照选择、暂停与返回。
 - `evaluation.ts` 与 `task-api.ts` 校验交付状态和提交编号。质量评测及原任务面板只读展示服务端结论，浏览器不核准交付，不修改历史流程记录。
 - [EvaluationPanel.tsx](EvaluationPanel.tsx) 和 [evaluation.css](evaluation.css) 按需加载。[evaluation.ts](evaluation.ts) 校验[评测接口](../../backend/README.md#质量评测接口)返回的计数、时间、版本及结果，按日期或版本汇总。复用 `quality.ts` 的失败分类及 `useTaskRead` 的超时和旧请求丢弃逻辑，间隔为零时仅主动刷新。[测试](evaluation.test.ts)覆盖分母、缺失值、分组与无效数据。
-- LangSmith 实验沿用评测面板和同源接口。前端核对场景唯一性、状态白名单和得分一致性，筛选预期相同的早期实验。旧接口缺失 `langsmith_runs` 时单独提示版本，其他评测仍可读。
+- LangSmith 实验沿用评测面板和同源接口。前端核对场景唯一性、状态白名单和得分一致性，复用 `comparableRuns` 和 `passed` 筛选可比实验、计算改善和退步。浏览不调用 LangSmith 评测接口。旧接口缺失 `langsmith_runs` 时单独提示版本，其他评测仍可读。
 - [QuestionBank.tsx](QuestionBank.tsx) 和 [question-bank.css](question-bank.css) 在 `#questions` 按需加载。[question-bank.ts](question-bank.ts) 复用 `useTaskRead`、`isObject` 和 [同源题库接口](../../backend/README.md#公开题库)，按题目 ID 切换参考答案。React 按纯文本展示原文。已载入的短列表用字符串过滤，不调用 Python 检索器、LLM 或云端接口。[数据测试](question-bank.test.ts)和[导航测试](question-page.test.ts)覆盖契约、过滤、答案切换与原请求定位。
 - `request-link.ts` 解析 `#request=<完整请求编号>`，按精确编号定位。`mergeHistory` 合并日志和任务库，窗口外的任务只保留后端编号及索引顺序，不构造虚拟日志。未命中或链接无效时提示用户，点击历史项可切换请求，点击天线图标可清除定位。
 - `use-events.ts` 订阅快照和增量，暂停时关闭连接。重连后整体替换窗口，避免重复计入。

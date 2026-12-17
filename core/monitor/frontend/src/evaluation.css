@@ -2,14 +2,17 @@
   padding: 22px max(24px, (100% - 1550px) / 2) 32px;
   gap: 15px;
 }
-.eval-toolbar, .eval-notes, .eval-notes > span, .eval-switch, .eval-time, .eval-details summary {
+.eval-notes, .eval-notes > span, .eval-switch, .eval-time, .eval-details summary {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.eval-toolbar, .eval-notes {
+.eval-notes {
   flex-wrap: wrap;
   justify-content: space-between;
+}
+.evaluation > .eval-switch {
+  align-self: flex-start;
 }
 .eval-switch {
   gap: 3px;
@@ -30,14 +33,10 @@
 .eval-switch button:hover {
   background: var(--hover);
 }
-.eval-switch button[aria-pressed=true],
-.eval-benchmark[aria-pressed=true] {
+.eval-switch button[aria-pressed=true] {
   background: var(--accent);
   color: var(--primary);
   font-weight: 600;
-}
-.eval-benchmark {
-  height: 37px;
 }
 .eval-notes, .eval-panel .panel-bar > span, .eval-details summary span {
   color: var(--sub);
@@ -275,6 +274,11 @@
 }
 .eval-experiments label {
   gap: 10px;
+}
+.eval-experiments a {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 .eval-experiments select {
   border: 1px solid var(--line);

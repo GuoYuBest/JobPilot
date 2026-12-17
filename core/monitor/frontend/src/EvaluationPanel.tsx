@@ -1,6 +1,6 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import {
-  ChartColumn, CheckCheck, ChevronDown, Clock3, FlaskConical, Gauge,
+  ArrowRight, ChartColumn, CheckCheck, ChevronDown, Clock3, FlaskConical, Gauge,
   History, Info, RefreshCw, Search, Users, Wrench,
 } from 'lucide-react'
 import {
@@ -14,6 +14,8 @@ import { useTaskRead } from './use-task-read'
 import './evaluation.css'
 
 type Stats = ReturnType<typeof summarizeScores>
+const titles = { overview: '质量概览', experiments: '评测实验', compare: '实验对比' }
+type EvaluationView = keyof typeof titles
 const number = (n: number | null) => formatCount(n ?? undefined)
 const stamp = (s: string) => new Date(s).toLocaleString('zh-CN', { hour12: false })
 function time(ms: number | null) {
@@ -187,37 +189,12 @@ function experimentLabel(run: Experiment) {
   return stamp(run.started) + ' · ' + (run.build_id ?? '版本未知')
 }
 
-function Experiments({ runs }: { runs?: Experiment[] }) {
-  const [choice, setChoice] = useState('')
-  const [reference, setReference] = useState('')
-  const run = runs?.find(item => item.started === choice) ?? runs?.[0]
-  const command = <p className="eval-caption">
-    在项目根目录运行 <code>uv run --locked --no-cache python -m core.monitor.benchmark --langsmith</code> 后刷新。
-    本地实验仅使用模拟数据，关闭上传。公开问答请到<a href="#questions"> LangSmith 题库 </a>查看。
-  </p>
-  if (!runs || !run) return <Panel title="LangSmith 本地评测" icon={<FlaskConical />}>
-    <div className="eval-blank">{runs ? '还没有本地实验记录' : '当前监测服务未提供本地实验，请使用新版监测服务。'}</div>
-    {command}
-  </Panel>
-  const earlier = comparableRuns(runs, run)
-  const baseline = earlier.find(item => item.started === reference) ?? earlier[0]
+function ExperimentResults({ run, baseline }: { run: Experiment; baseline?: Experiment }) {
   const prev = new Map(baseline?.cases.map(row => [row.name, passed(row)]))
   const cases = run.cases
   const improved = cases.filter(row => passed(row) && prev.get(row.name) === false).length
   const regressed = cases.filter(row => !passed(row) && prev.get(row.name)).length
-  return <Panel title="LangSmith 本地评测" icon={<FlaskConical />}
-    action={<span>{run.suite} · SDK {run.sdk_version} · 耗时 {time(run.elapsed_ms)}</span>}>
-    <div className="eval-experiments">
-      <label>查看实验<select value={run.started} onChange={event => {
-        setChoice(event.target.value)
-        setReference('')
-      }}>
-        {runs.map(item => <option key={item.started} value={item.started}>{experimentLabel(item)}</option>)}
-      </select></label>
-      {baseline ? <label>对照实验<select value={baseline.started} onChange={event => setReference(event.target.value)}>
-        {earlier.map(item => <option key={item.started} value={item.started}>{experimentLabel(item)}</option>)}
-      </select></label> : <span>暂无相同评测集的更早记录</span>}
-    </div>
+  return <>
     <div className="eval-experiments eval-totals">
       <strong>场景通过 {cases.filter(passed).length} / {cases.length}</strong>
       <span>断言通过 {cases.filter(c => c.assertions).length}</span>
@@ -226,7 +203,7 @@ function Experiments({ runs }: { runs?: Experiment[] }) {
       {baseline && <span>较对照改善 {improved} 项 · 退步 {regressed} 项</span>}
     </div>
     <div className="eval-scroll eval-paths"><table>
-      <thead><tr><th>场景</th><th>分组</th><th>实际状态（各分支用 / 分隔）</th><th>断言</th><th>状态核对</th><th>较对照</th></tr></thead>
+      <thead><tr><th>场景</th><th>分组</th><th>实际状态（各分支用 / 分隔）</th><th>断言</th><th>状态核对</th>{baseline && <th>较对照</th>}</tr></thead>
       <tbody>{cases.map(row => {
         const previous = prev.get(row.name)
         const changed = previous !== undefined && previous !== passed(row)
@@ -237,51 +214,82 @@ function Experiments({ runs }: { runs?: Experiment[] }) {
           </td>
           <td className={row.assertions ? 'eval-verified' : 'eval-failed'}>{row.assertions ? '通过' : '未通过'}</td>
           <td className={row.matched ? 'eval-verified' : 'eval-failed'}>{row.matched ? '符合' : '不符'}</td>
-          <td className={changed ? (passed(row) ? 'eval-verified' : 'eval-failed') : ''}>
+          {baseline && <td className={changed ? (passed(row) ? 'eval-verified' : 'eval-failed') : ''}>
             {previous === undefined ? '—' : changed ? (passed(row) ? '改善' : '退步') : '持平'}
-          </td>
+          </td>}
         </tr>
       })}</tbody>
     </table></div>
     <p className="eval-caption">场景通过需满足全部断言且各分支按预期暂停或结束。模拟受阻和异常属于预设场景。结果仅反映工作流规则，不衡量模型回答质量。</p>
-    {command}
-  </Panel>
+  </>
 }
 
-function Dashboard({ data }: { data: Evaluation }) {
+function Experiments({ data, compare }: { data: Evaluation; compare: boolean }) {
+  const [showBaseline, setShowBaseline] = useState(false)
+  const [choice, setChoice] = useState('')
+  const [reference, setReference] = useState('')
+  const latest = data.benchmarks[0]
+  const fixed = latest?.groups.reduce((n,g) => n + g.passed,0)
+  const total = latest?.groups.reduce((n,g) => n + g.total,0)
+  const source = !compare && <div className="eval-switch" role="group" aria-label="实验类型">
+    <button aria-pressed={!showBaseline} onClick={() => setShowBaseline(false)}>
+      <ChartColumn size={16} /> LangSmith 本地评测
+    </button>
+    <button aria-pressed={showBaseline} onClick={() => setShowBaseline(true)}>
+      <FlaskConical size={16} /> 离线基准 {latest && <b className={fixed === total ? 'eval-verified' : 'eval-failed'}>{fixed} / {total}</b>}
+    </button>
+  </div>
+  if (!compare && showBaseline) return <>{source}<Baseline runs={data.benchmarks} /></>
+  const runs = data.langsmith_runs
+  const run = runs?.find(item => item.started === choice) ?? runs?.[0]
+  const earlier = runs && run ? comparableRuns(runs, run) : []
+  const baseline = compare ? earlier.find(item => item.started === reference) ?? earlier[0] : undefined
+  return <>
+    {source}
+    <Panel title={compare ? 'LangSmith 本地评测' : '场景结果'} icon={<FlaskConical />}
+      action={run && <span>{run.suite} · SDK {run.sdk_version} · 耗时 {time(run.elapsed_ms)}</span>}>
+      {runs && run ? <>
+        <div className="eval-experiments">
+          <label>查看实验<select value={run.started} onChange={event => {
+            setChoice(event.target.value)
+            setReference('')
+          }}>
+            {runs.map(item => <option key={item.started} value={item.started}>{experimentLabel(item)}</option>)}
+          </select></label>
+          {baseline && <label>对照实验<select value={baseline.started} onChange={event => setReference(event.target.value)}>
+            {earlier.map(item => <option key={item.started} value={item.started}>{experimentLabel(item)}</option>)}
+          </select></label>}
+          {!compare && earlier.length > 0 && <a href="#compare">与历史实验对比 <ArrowRight size={15} /></a>}
+        </div>
+        {compare && !baseline
+          ? <div className="eval-blank">暂无相同评测集的更早记录。仅可对比套件、场景、分组和预期都相同的实验。</div>
+          : <ExperimentResults run={run} baseline={baseline} />}
+      </> : <div className="eval-blank">{runs ? '还没有本地实验记录' : '当前监测服务未提供本地实验，请使用新版监测服务。'}</div>}
+      <p className="eval-caption">
+        在项目根目录运行 <code>uv run --locked --no-cache python -m core.monitor.benchmark --langsmith</code> 后刷新。
+        本地实验仅使用模拟数据，关闭上传。公开问答请到<a href="#questions"> LangSmith 题库 </a>查看。
+      </p>
+    </Panel>
+  </>
+}
+
+function Dashboard({ data, view }: { data: Evaluation; view: EvaluationView }) {
   const [scope, setScope] = useState<Scope>('execution')
   const [version,setVersion] = useState(false)
   const [period,setPeriod] = useState('')
-  const [view, setView] = useState<'requests' | 'baseline' | 'langsmith'>('requests')
+  if (view !== 'overview') return <Experiments data={data} compare={view === 'compare'} />
   const selected = selectScores(data.requests, scope)
   const periods = byPeriod(selected, version ? 'version' : 'date')
   const rows = periods.get(period) ?? selected
   const stats = summarizeScores(rows)
-  const latest = data.benchmarks[0]
-  const fixed = latest?.groups.reduce((n,g) => n + g.passed,0)
-  const total = latest?.groups.reduce((n,g) => n + g.total,0)
   return <>
-    <div className="eval-toolbar">
-      <div className="eval-switch" role="group" aria-label="评测样本">
-        {(Object.keys(scopes) as Scope[]).map(key =>
-          <button key={key} aria-pressed={view === 'requests' && scope === key}
-            onClick={()=>{setScope(key);setPeriod('');setView('requests')}}>
-            {scopes[key]} <span>{selectScores(data.requests,key).length}</span>
-          </button>)}
-      </div>
-      <div className="row">
-        <button className="outline eval-benchmark" aria-pressed={view === 'baseline'}
-          onClick={()=>setView(view === 'baseline' ? 'requests' : 'baseline')}>
-          <FlaskConical size={16} /> 离线基准 {latest && <b className={fixed === total ? 'eval-verified' : 'eval-failed'}>{fixed} / {total}</b>}
-        </button>
-        <button className="outline eval-benchmark" aria-pressed={view === 'langsmith'}
-          onClick={()=>setView(view === 'langsmith' ? 'requests' : 'langsmith')}>
-          <ChartColumn size={16} /> LangSmith 本地评测
-        </button>
-      </div>
+    <div className="eval-switch" role="group" aria-label="评测样本">
+      {(Object.keys(scopes) as Scope[]).map(key =>
+        <button key={key} aria-pressed={scope === key} onClick={()=>{setScope(key);setPeriod('')}}>
+          {scopes[key]} <span>{selectScores(data.requests,key).length}</span>
+        </button>)}
     </div>
-    {view === 'langsmith' ? <Experiments runs={data.langsmith_runs} /> :
-      view === 'baseline' ? <Baseline runs={data.benchmarks} /> : !rows.length ? <div className="panel eval-blank">这类请求暂无可用样本</div> :
+    {!rows.length ? <div className="panel eval-blank">这类请求暂无可用样本</div> :
     <>
       <div className="eval-notes">
         <span><Info size={15} />{period || '全部时段'} · {rows.length} 个请求 · 测试与审查通过 {stats.states.verified} · 失败 {stats.states.failed} · 受阻 {stats.states.blocked} · 等待确认 {stats.states.waiting} · 待核实 {stats.states.unknown}</span>
@@ -313,22 +321,27 @@ function Dashboard({ data }: { data: Evaluation }) {
   </>
 }
 
-export default function EvaluationPanel() {
+export default function EvaluationPanel({ view }: { view: EvaluationView }) {
   const { data, failed, loading, refresh } = useTaskRead(readEvaluation, 0, '')
+  const panel = useRef<HTMLElement>(null)
+  const title = titles[view]
+  useLayoutEffect(() => {
+    if (panel.current) panel.current.scrollTop = 0
+  }, [view])
   useEffect(() => {
     const original = document.title
-    document.title = '质量评测 · JobPilot'
+    document.title = title + ' · JobPilot'
     return () => { document.title = original }
-  }, [])
-  return <main className="evaluation" aria-label="质量评测">
+  }, [title])
+  return <main ref={panel} className="evaluation" aria-label={title}>
     <div className="summary">
-      <div className="row"><h1>质量评测</h1><span className="counter">本地评测库</span></div>
+      <div className="row"><h1>{title}</h1><span className="counter">本地评测库</span></div>
       <div className="row">{data && <time>更新于 {stamp(data.refreshed)}</time>}
         <button className="outline" disabled={loading} onClick={refresh}><RefreshCw size={15} />{loading ? '正在汇总' : '刷新评测'}</button>
       </div>
     </div>
     {failed && <div role="alert" className="notice">评测读取失败。请检查监测服务版本、本机日志和评测库。{data && '当前保留上次成功读取的数据。'}</div>}
-    {data && (data.skipped > 0 || data.fragments > 0) && <div className="notice" role="status">本次跳过 {data.skipped} 条无效事件、{data.fragments} 个不完整请求，部分统计可能不完整。</div>}
-    {data && <Dashboard data={data} />}
+    {view === 'overview' && data && (data.skipped > 0 || data.fragments > 0) && <div className="notice" role="status">本次跳过 {data.skipped} 条无效事件、{data.fragments} 个不完整请求，部分统计可能不完整。</div>}
+    {data && <Dashboard data={data} view={view} />}
   </main>
 }

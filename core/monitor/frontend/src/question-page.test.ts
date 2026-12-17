@@ -4,11 +4,11 @@ import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
 import { id } from './task-fixtures.ts'
 
-test('从工作台进入题库，按样例编号切换答案，返回时保留固定请求', async (t) => {
+test('题库直达仅加载题库，按样例编号切换答案，返回时保留固定请求', async (t) => {
   const reads: string[] = []
   t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
     reads.push(path)
-    assert.equal(options.method, 'GET')
+    assert.equal(options.method ?? 'GET', 'GET')
     if (path === '/api/tasks') return Response.json([])
     assert.equal(path, '/api/question-bank')
     return Response.json({
@@ -22,9 +22,8 @@ test('从工作台进入题库，按样例编号切换答案，返回时保留�
     })
   })
   const { page, browser, fire, refresh } = await mountMonitor(t, id)
-  const nav = () => page.one('nav').all('a')
-  const bankLink = () => nav().find(link => link.attributes.get('href') === '#questions')
-  assert.ok(bankLink()?.textContent.includes('LangSmith 题库'))
+  const primary = () => page.one('header').one('nav')
+  assert.equal(primary().one('a', '运行监测').attributes.get('aria-current'), 'page')
   reads.length = 0
   async function navigate(hash: string) {
     await act(async () => {
@@ -33,7 +32,8 @@ test('从工作台进入题库，按样例编号切换答案，返回时保留�
     })
   }
   await navigate('#questions')
-  assert.equal(bankLink()?.attributes.get('aria-current'), 'page')
+  assert.equal(primary().one('a', '质量评测').attributes.get('aria-current'), 'true')
+  assert.equal(page.one('a', '评测题库').attributes.get('aria-current'), 'page')
   const article = () => {
     const reader = page.all('article').find(node => node.attributes.get('aria-label') === '题目详情')
     assert.ok(reader)
@@ -49,9 +49,11 @@ test('从工作台进入题库，按样例编号切换答案，返回时保留�
   await fire(page.one('button', '上一题'))
   assert.match(detail(), /参考一/)
   const pin = '#request=' + id
-  assert.ok(nav().some(link => link.attributes.get('href') === pin))
+  assert.equal(primary().one('a', '运行监测').attributes.get('href'), pin)
   await navigate(pin)
-  assert.equal(bankLink()?.attributes.has('aria-current'), false)
+  assert.doesNotMatch(page.textContent, /任务列表读取失败/)
+  assert.equal(page.all('nav').length, 1)
+  assert.equal(primary().one('a', '运行监测').attributes.get('aria-current'), 'page')
   browser.location.hash = '#questions'
   reads.length = 0
   await refresh()

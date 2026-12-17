@@ -2,9 +2,9 @@
 
 在本机查看[开发入口](../development/README.md)写入的[开发 LLM 日志](../logger/README.md)。[Python 服务](backend/README.md)在同一端口提供[TypeScript 页面](frontend/README.md)、只读事件和[原任务人工决策接口](backend/README.md#原任务人工决策)。监测台不创建开发请求，不访问业务日志和 Qdrant。
 
-在顶部选择 [ToDo List](frontend/README.md#维护问题清单)，按分类和优先级跟踪日常发现的问题。也可以直接打开 [默认端口的清单](http://127.0.0.1:8765/#todos)。项目初始清单随代码更新，手动修改仅保存在当前浏览器和当前端口。
+在顶部选择「工作台」进入[项目待办](frontend/README.md#维护问题清单)，按分类和优先级跟踪日常发现的问题。也可以直接打开[默认端口的清单](http://127.0.0.1:8765/#todos)。项目初始清单随代码更新，手动修改仅保存在当前浏览器和当前端口。
 
-在 Codex 中提出需求，在[执行流程](frontend/README.md#查看执行流程)查看当前请求。后端按原编号接收补充、确认和取消，确认后由开发入口核对当前版本、范围、配置和角色权限。启动监测服务或刷新页面不会触发执行。未记录的步骤保持未确认，分派完成不代表验收通过。
+在「运行监测」中查看已分派请求的[执行流程](frontend/README.md#查看执行流程)。后端按原编号接收补充、确认和取消，确认后由开发入口核对当前版本、范围、配置和角色权限。启动监测服务或刷新页面不会触发执行。未记录的步骤保持未确认，分派完成不代表验收通过。
 
 ## 启动
 
@@ -27,7 +27,7 @@ uv run --locked python -m core.monitor
 
 ## LangSmith 题库
 
-点击工作台顶部的 [LangSmith 题库](http://127.0.0.1:8765/#questions)，或在「质量评测 → LangSmith 本地评测」打开题库链接。自定义端口使用同一服务地址加 `#questions`。页面显示本机保存的 [LangChain Docs Q&A](https://smith.langchain.com/public/452ccafc-18e1-4314-885b-edd735f17b9d/d) 英文原题和参考答案。它们是公开评测样例，可能引用较早的 LangChain 版本。
+打开「质量评测 → [评测题库](http://127.0.0.1:8765/#questions)」，或在「评测实验」中打开 LangSmith 题库链接。自定义端口使用同一服务地址加 `#questions`。页面显示本机保存的 [LangChain Docs Q&A](https://smith.langchain.com/public/452ccafc-18e1-4314-885b-edd735f17b9d/d) 英文原题和参考答案。它们是公开评测样例，可能引用较早的 LangChain 版本。
 
 首次导入或需要更新时，在项目根目录显式运行以下命令。
 
@@ -43,11 +43,11 @@ uv run --locked python -m core.monitor.import_questions
 
 先看「执行请求」的工具失败原因，再选「仅开发任务」看首轮结果和退回后用量。点击日期、版本或请求编号可缩小范围。不同日期的任务难度可能不同。比较改动效果时应保持样本、执行环境和验收条件一致。
 
-在项目根目录运行 `uv run --locked --no-cache python -m core.monitor.benchmark`，刷新后选「离线基准」核对结果。固定套件 `workflow-v1` 使用模拟角色，覆盖需求与授权、拆分与开发、中断与恢复、返工与审查。它验证流程规则，不能衡量模型回答质量或真实交付成功率。整个过程不调用外部模型或上传数据。
+在项目根目录运行 `uv run --locked --no-cache python -m core.monitor.benchmark`，在「质量评测 → 评测实验 → 离线基准」刷新并核对结果。固定套件 `workflow-v1` 使用模拟角色，覆盖需求与授权、拆分与开发、中断与恢复、返工与审查。它验证流程规则，不能衡量模型回答质量或真实交付成功率。整个过程不调用外部模型或上传数据。
 
 ### LangSmith 本地评测
 
-在仓库根目录运行以下命令，完成后进入「质量评测 → LangSmith 本地评测」并刷新。页面只读，不启动实验。
+在仓库根目录运行以下命令，完成后进入「质量评测 → [评测实验](http://127.0.0.1:8765/#experiments) → LangSmith 本地评测」并刷新。在[实验对比](http://127.0.0.1:8765/#compare)核对同一套件的场景变化。页面只读，不启动实验。
 
 ```powershell
 uv run --locked --no-cache python -m core.monitor.benchmark --langsmith

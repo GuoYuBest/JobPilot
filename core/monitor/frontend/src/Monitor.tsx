@@ -1,12 +1,12 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
-  BookOpen,
+  Activity,
   CalendarDays,
   ChartColumn,
   CircleHelp,
   Download,
   FileClock,
-  ListChecks,
+  LayoutDashboard,
   Menu,
   Moon,
   Pause,
@@ -153,12 +153,17 @@ const emptyLabels = {
   paused: '已暂停接收',
   retrying: '正在等待重连',
 }
-const todoHash = '#todos'
-const evaluationHash = '#evaluation'
-const questionsHash = '#questions'
+const qualityPages = [
+  { href: '#evaluation', view: 'overview', label: '质量概览' },
+  { href: '#questions', view: 'questions', label: '评测题库' },
+  { href: '#experiments', view: 'experiments', label: '评测实验' },
+  { href: '#compare', view: 'compare', label: '实验对比' },
+] as const
+
 function currentPage() {
   const hash = window.location.hash
-  return hash === todoHash || hash === evaluationHash || hash === questionsHash ? hash : ''
+  if (hash === '#todos') return 'todos' as const
+  return qualityPages.find(item => item.href === hash)?.view
 }
 
 function readTheme() {
@@ -172,6 +177,8 @@ function readTheme() {
 export function Monitor() {
   const { traces, connection, paused, setPaused, reconnect, data } = useEvents()
   const [page, setPage] = useState(currentPage)
+  const qualityPage = page === 'todos' ? undefined : page
+  const panel = page === 'todos' ? ' show-todos' : qualityPage ? ' show-evaluation' : ''
   const [pinned, setPinned] = useState(() => readRequestPin(page ? '' : window.location.hash))
   const [drawer, setDrawer] = useState(false)
   const [dark, setDark] = useState(readTheme)
@@ -228,7 +235,7 @@ export function Monitor() {
     return () => window.removeEventListener('keydown', escape)
   }, [])
   return (
-    <div className={'app' + (dark ? ' dark' : '') + (drawer ? ' drawer' : '') + (page ? ' show-' + page.slice(1) : '')}>
+    <div className={'app' + (dark ? ' dark' : '') + (drawer ? ' drawer' : '') + panel}>
       <header>
         <button className="icon-button mobile" aria-label="请求历史" onClick={() => setDrawer(true)}>
           <Menu />
@@ -236,18 +243,15 @@ export function Monitor() {
         <img width="34" height="34" src={mark} alt="" />
         <b>JobPilot</b>
         <span className="divider" />
-        <nav className="monitor-tabs" aria-label="工作台">
-          <a href={requestHash(pinned ?? undefined) || '#'} aria-current={page ? undefined : 'page'}>
-            Agent 监测台
+        <nav className="monitor-tabs" aria-label="主导航">
+          <a href="#todos" aria-current={page === 'todos' ? 'page' : undefined} title="项目待办">
+            <LayoutDashboard size={18} />工作台
           </a>
-          <a href={todoHash} aria-current={page === todoHash ? 'page' : undefined}>
-            <ListChecks size={18} /> ToDo List
+          <a href={requestHash(pinned ?? undefined) || '#'} aria-current={page ? undefined : 'page'} title="Agent 监测台">
+            <Activity size={18} />运行监测
           </a>
-          <a href={evaluationHash} aria-current={page === evaluationHash ? 'page' : undefined}>
-            <ChartColumn size={18} /> 质量评测
-          </a>
-          <a href={questionsHash} aria-current={page === questionsHash ? 'page' : undefined}>
-            <BookOpen size={18} /> LangSmith 题库
+          <a href={qualityPages[0].href} aria-current={qualityPage ? 'true' : undefined}>
+            <ChartColumn size={18} />质量评测
           </a>
         </nav>
         <div className={'connection ' + connection} aria-live="polite">
@@ -288,13 +292,20 @@ export function Monitor() {
           {dark ? <Sun /> : <Moon />}
         </button>
       </header>
-      {page === todoHash && <TodoList />}
-      {page === evaluationHash && (
+      {qualityPage && (
+        <nav className="quality-tabs" aria-label="质量评测导航">
+          {qualityPages.map(({ href, view, label }) => (
+            <a key={view} href={href} aria-current={qualityPage === view ? 'page' : undefined}>{label}</a>
+          ))}
+        </nav>
+      )}
+      {page === 'todos' && <TodoList />}
+      {qualityPage && qualityPage !== 'questions' && (
         <Suspense fallback={<main className="evaluation" role="status">正在加载评测页面…</main>}>
-          <EvaluationPanel />
+          <EvaluationPanel view={qualityPage} />
         </Suspense>
       )}
-      {page === questionsHash && (
+      {page === 'questions' && (
         <Suspense fallback={<main className="question-bank" role="status">正在加载题库…</main>}>
           <QuestionBank />
         </Suspense>
@@ -395,19 +406,17 @@ export function Monitor() {
           </button>
         </div>
         <article>
-          <h3>浏览 LangSmith 题库</h3>
-          <p>在顶部打开「LangSmith 题库」，搜索题目或参考答案，选中题目查看全文。页面读取本地副本，浏览时不会运行评测。</p>
           <h3>查看质量评测</h3>
-          <p>选择请求类型，按日期或开发版本对比。点击「刷新评测」重新汇总本机开发日志，不发起模型调用。分派完成只表明角色返回结果，测试与审查通过仍需入口核验交付。</p>
-          <h3>维护 ToDo List</h3>
+          <p>在「质量概览」按日期或开发版本对比请求。在「评测题库」搜索 LangSmith 题目或参考答案，选中题目查看全文。</p>
+          <p>在「评测实验」查看离线基准或 LangSmith 本地实验，打开「实验对比」核对场景变化。浏览和刷新只读取本机记录，不启动实验。</p>
+          <h3>在工作台维护项目待办</h3>
           <p>
             在分类下新增子任务，或输入新分类。点击优先级或状态即可修改。未解决和解决中的任务按 P0 到 P2 排列，已解决的排在分类末尾。
             页面修改仅保存在本浏览器的当前端口，清除网站数据会丢失修改。清单不会触发开发或更改原任务。
           </p>
-          <h3>跟踪执行流程</h3>
+          <h3>在运行监测中跟踪执行流程</h3>
           <p>
-            在 Codex
-            中提出需求。这里按请求编号自动显示后端返回的进度。当前执行的节点会发光。点选角色查看阶段依据，拖动卡片调整位置，按序号和箭头核对先后。
+            这里只显示经 JobPilot 开发入口处理的请求。当前执行的节点会发光。点选角色查看阶段依据，拖动卡片调整位置，按序号和箭头核对先后。
             在执行流程下方展开「需求文档」和「子任务与回执」，核对本次计划与进展。
             仅有日志时，未记录的环节保持未知。角色已回执不代表测试通过或完成交付。
           </p>

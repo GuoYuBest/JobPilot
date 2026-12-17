@@ -189,6 +189,59 @@ header strong {
   font-size: 16px;
   font-weight: 600;
 }
+.monitor-tabs,
+.quality-tabs {
+  display: flex;
+  align-self: stretch;
+  gap: 24px;
+}
+.monitor-tabs a,
+.quality-tabs a {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--sub);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.monitor-tabs a {
+  padding: 3px 3px 0;
+  border-bottom: 3px solid transparent;
+  font-size: 15px;
+  font-weight: 600;
+}
+.monitor-tabs a:hover,
+.monitor-tabs a[aria-current],
+.quality-tabs a[aria-current] {
+  color: var(--primary);
+}
+.monitor-tabs a[aria-current] {
+  border-color: currentColor;
+}
+.quality-tabs {
+  grid-column: 1/-1;
+  align-items: center;
+  padding-inline: max(24px, (100% - 1550px) / 2);
+  gap: 6px;
+  background: var(--card);
+  border-bottom: 1px solid var(--line);
+}
+.quality-tabs a {
+  padding: 5px 14px;
+  border-radius: 6px;
+}
+.quality-tabs a:hover {
+  background: var(--hover);
+}
+.quality-tabs a[aria-current] {
+  background: var(--accent);
+  font-weight: 600;
+}
+.monitor-tabs a:focus-visible,
+.quality-tabs a:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
 .divider {
   margin: 0 9px;
   border-left: 1px solid var(--line);
@@ -393,15 +446,15 @@ footer {
 footer span {
   margin-left: auto;
 }
-.show-questions > .history,
-.show-questions > main:not(.question-bank),
-.show-questions > header .mobile,
+.app.show-evaluation {
+  grid-template-rows: var(--header) 48px minmax(0, 1fr);
+}
 .show-evaluation > .history,
-.show-evaluation > main:not(.evaluation),
+.show-evaluation > main:not(.evaluation, .question-bank),
 .show-evaluation > header .mobile {
   display: none;
 }
-.show-questions > .question-bank,
+.show-evaluation > .question-bank,
 .show-evaluation > .evaluation {
   grid-column: 1/-1;
 }

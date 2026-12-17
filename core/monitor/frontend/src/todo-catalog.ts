@@ -93,7 +93,7 @@ export const projectTodos: Todo[] = [
     },
     {
       id: 'todo-storage', priority: 'P1', status: 'open', stage: 'evaluation',
-      title: '将 ToDo List 统一保存到项目后端',
+      title: '将项目待办统一保存到项目后端',
       note: '迁移浏览器中的新增项和修改，处理跨端口编辑冲突。按任务关联请求编号、测试结果和 Git 提交，重启后可核对交付依据。',
     },
     {

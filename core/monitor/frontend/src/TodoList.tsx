@@ -82,7 +82,7 @@ export const TodoList = memo(function TodoList() {
 
   useEffect(() => {
     const original = document.title
-    document.title = 'ToDo List · JobPilot'
+    document.title = '项目待办 · JobPilot'
     const sync = (event: StorageEvent) => {
       if (event.key === todoKey || event.key === null) setList(readTodos())
     }
@@ -148,10 +148,10 @@ export const TodoList = memo(function TodoList() {
           <span>手动维护清单<br />更改仅存于本浏览器的当前端口</span>
         </div>
       </aside>
-      <main ref={main} className="todo-main" aria-label="ToDo List">
+      <main ref={main} className="todo-main" aria-label="项目待办">
         <div className="todo-toolbar">
           <div className="summary">
-            <h1>{filter.category || '全部任务'}</h1>
+            <h1>{filter.category || '项目待办'}</h1>
             <button
               className="outline todo-urgent"
               aria-label={'未完成 P0 ' + urgent}

@@ -149,7 +149,7 @@ test('存储损坏或拒绝写入时不可把初始值作为保存结果', (t) =
 test('从固定的请求切换到清单，保留返回链接，清单内搜索与状态筛选不提交任务决定', async (t) => {
   const reads: string[] = []
   t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
-    assert.equal(options.method, 'GET')
+    assert.equal(options.method ?? 'GET', 'GET')
     reads.push(url)
     return Response.json([])
   })
@@ -159,9 +159,11 @@ test('从固定的请求切换到清单，保留返回链接，清单内搜索�
     await act(async () => { ui.browser.dispatchEvent(new Event('hashchange')) })
   }
   await navigate('#todos')
-  const monitor = ui.page.one('a', 'Agent 监测台')
+  const monitor = ui.page.one('a', '运行监测')
   assert.equal(monitor.attributes.get('href'), '#request=demo-request')
-  assert.equal(ui.page.one('a', ' ToDo List').attributes.get('aria-current'), 'page')
+  assert.equal(ui.page.one('a', '工作台').attributes.get('aria-current'), 'page')
+  assert.ok(ui.page.one('h1', '项目待办'))
+  assert.equal(ui.page.all('nav').length, 1)
   const before = reads.length
   const phases = ui.page.all('div').find((node) => node.attributes.get('aria-label') === '按开发阶段筛选')!
   await ui.fire(phases.all('button').find((node) => node.textContent.includes(todoStages.evaluation))!)
@@ -180,6 +182,7 @@ test('从固定的请求切换到清单，保留返回链接，清单内搜索�
   assert.ok(ui.page.one('h2', '没有符合条件的任务'))
   assert.equal(reads.length, before)
   await navigate('#request=demo-request')
+  assert.doesNotMatch(ui.page.textContent, /任务列表读取失败/)
   assert.equal(monitor.attributes.get('aria-current'), 'page')
   assert.equal(ui.page.all('main').length, 1)
 })
