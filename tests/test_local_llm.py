@@ -92,7 +92,7 @@ def test_default_config_and_client_options(factory: Mock, model: _ChatModel) -> 
     factory.assert_not_called()
     with open_llm(settings) as llm:
         factory.assert_called_once_with(
-            "qwen3.5:4b",
+            "gemma4:12b",
             model_provider="ollama",
             base_url=_URL,
             temperature=0.2,

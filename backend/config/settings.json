@@ -29,7 +29,7 @@
     "chunk_overlap": 48
   },
   "llm": {
-    "model": "qwen3.5:4b",
+    "model": "gemma4:12b",
     "path": null,
     "base_url": "http://127.0.0.1:11434",
     "temperature": 0.2,

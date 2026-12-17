@@ -22,7 +22,7 @@
 | `embedding.dimension` | 向量维度 | 本机模型为 512。Qdrant 使用同一值，单独使用数据库时可填其他正整数 |
 | `embedding.chunk_size` | [解析岗位分段入库](../retrieval/README.md#解析岗位分段入库)的单段正文上限 | BGE token 数，严格正整数，默认 384。标题、章节名和特殊标记另计，整段最多 512 个 token |
 | `embedding.chunk_overlap` | 同一章节相邻片段的目标重叠量 | BGE token 数，默认 48。须为整数且满足 `0 ≤ chunk_overlap < chunk_size`，设为 0 关闭重叠 |
-| `llm.model` | Ollama 模型标识 | 仓库配置为 `qwen3.5:4b`，仅使用已安装的本机模型 |
+| `llm.model` | Ollama 模型标识 | 默认使用已安装的 `gemma4:12b` 做本机辅助与答题评测。开发仍由 Codex 负责，详见[项目规则](../../AGENTS.md#开发-agent-入口) |
 | `llm.path` | 预留本地路径 | Ollama 要求为 `null` |
 | `llm.base_url` | 本机服务根地址 | 仓库配置为 `http://127.0.0.1:11434`。只接受 HTTP 回环地址 `127.0.0.1`、`localhost`、`[::1]`，不附带路径、查询参数或片段 |
 | `llm.temperature` | 采样温度 | 0 至 2 的有限数值，默认 0.2 |
