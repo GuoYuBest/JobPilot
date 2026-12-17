@@ -220,7 +220,9 @@ class DevelopmentSettings(_Section):
 
     enabled: StrictBool = False
     auto_route: StrictBool = False
-    project_retrieval: Literal["rules", "static", "gemma", "hybrid", "rerank"] = "rules"
+    project_retrieval: Literal["rules", "static", "gemma_code", "gemma", "hybrid", "rerank"] = (
+        "rules"
+    )
     standard_tools: StrictBool = False
     codex_executable: str = "codex"
     intent_model: CodexModel | None = None

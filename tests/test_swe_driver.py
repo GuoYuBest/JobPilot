@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -51,26 +51,29 @@ rpc("initialized")
 thread=rpc("thread/start")["params"]
 assert "model" not in thread and thread["permissions"]==":workspace"
 group,=thread["dynamicTools"]
-assert group["name"]=="jobpilot" and len(group["tools"])==16
+assert group["name"]=="jobpilot"
+assert {"read_batch","search_code","run_lint"} <= {t["name"] for t in group["tools"]}
 send(id=2,result=json.loads(sys.argv[1]))
 assert "effort" not in rpc("turn/start")["params"]
 send(id=3,result={"turn":{"id":"r"}})
 def notify(method,**data):
     send(method=method,params=dict(threadId="t",turnId="r",**data))
 notify("turn/started",turn={"id":"r"})
-calls=[dict(namespace="jobpilot",tool="read_file",arguments={"path":"private.py"}),
-       dict(namespace="jobpilot",tool="run_lint",arguments={"path":"private.py"})]
+search=dict(namespace="jobpilot",tool="search_code",arguments={"query":"private"})
+read=dict(namespace="jobpilot",tool="read_batch",arguments={"items":["private.py"]})
+verify=dict(namespace="jobpilot",tool="run_lint",arguments={"path":"private.py"})
+calls=[read, search, read, search, verify, search, read]
 for i,call in enumerate(calls):
     notify("item/started",item=dict(type="dynamicToolCall",id=str(i),status="inProgress",**call))
     send(id=i,method="item/tool/call",params=dict(
         callId=str(i),threadId="t",turnId="r",supportedResultFormat="structuredContent",**call))
-for i in range(2):
+for i in range(len(calls)):
     msg=json.loads(sys.stdin.readline())
-    assert msg["id"]==i and msg["result"]["success"]
+    assert msg["id"]==i and msg["result"]["success"]==(i!=3)
     assert msg["result"]["contentItems"][0]["text"]==calls[i]["tool"]*1000
-for i in (1,0):
+for i in reversed(range(len(calls))):
     notify("item/completed",item=dict(type="dynamicToolCall",id=str(i),
-        status="completed",success=True,**calls[i]))
+        status="failed" if i==3 else "completed",success=i!=3,**calls[i]))
 notify("thread/tokenUsage/updated",tokenUsage={"total":{
     "inputTokens":40,"cachedInputTokens":0,"outputTokens":3}})
 notify("turn/completed",turn={"id":"r","status":"completed"})
@@ -78,25 +81,31 @@ assert not sys.stdin.read()
 """
 
 
-def test_workbench_protocol_keeps_model_default_routes_two_tools() -> None:
+def test_workbench_protocol_batches_reads_separately_before_and_after_verification() -> None:
     root, command = codex_command("codex", True)
     handshake = _handshake(root)
     handshake["reasoningEffort"] = None
     spawn = subprocess.Popen
     role = Role.BACKEND_DEVELOPER
     meter = TurnMeter(role.value)
+    tools = Mock()
     with (
         patch("core.logger.codex_events.log_event") as log,
         patch("core.development.swe_driver.subprocess.Popen") as popen,
-        patch("core.development.swe_driver.call_tool") as call,
+        patch("core.development.agent_tools.call_tool", tools.verify),
+        patch("core.development.agent_tools.call_read_batch", tools.batch),
         patch("core.development.swe_driver.is_request_tracked", return_value=True),
     ):
         popen.side_effect = lambda argv, **kw: spawn(
             [sys.executable, "-u", "-c", _DYNAMIC_SERVER, json.dumps(handshake)], **kw
         )
-        call.side_effect = lambda *a: dict(
+        tools.verify.side_effect = lambda *a: dict(
             success=True, contentItems=[dict(type="inputText", text=a[3] * 1000)]
         )
+        tools.batch.side_effect = lambda *a: [
+            dict(success=i != 3, contentItems=[dict(type="inputText", text=name * 1000)])
+            for i, (name, _) in enumerate(a[2])
+        ]
         run_metered(
             [*command, "-"],
             prompt=b"workbench",
@@ -109,32 +118,36 @@ def test_workbench_protocol_keeps_model_default_routes_two_tools() -> None:
             standard_tools=True,
             evaluation=False,
         )
-        assert [entry.args for entry in call.call_args_list] == [
-            ("codex", root, True, name, {"path": "private.py"})
-            for name in ("read_file", "run_lint")
+        read = ("read_batch", {"items": ["private.py"]})
+        search = ("search_code", {"query": "private"})
+        assert tools.mock_calls == [
+            call.batch("codex", root, [read, search, read, search]),
+            call.verify("codex", root, True, "run_lint", {"path": "private.py"}),
+            call.batch("codex", root, [search, read]),
         ]
-        assert meter.tool_counts and meter.tool_counts["total"] == 2
+        assert meter.tool_counts and meter.tool_counts["total"] == 7
+        assert [tool.status for tool in meter.response_tools[0]].count("failed") == 1
         assert "private.py" not in str(log.call_args_list)
-        assert "read_file" * 2 not in str(log.call_args_list)
+        assert "read_batch" * 2 not in str(log.call_args_list)
 
 
-def _dynamic_call(session: _Session, **kv: object) -> None:
+def _dynamic_call(session: _Session, rpc_id: int = 0, **kv: object) -> None:
     params: dict[str, object] = dict(
         namespace="jobpilot",
-        tool="read_file",
-        arguments={"path": "private.py"},
+        tool="search_code",
+        arguments={"query": "private"},
         threadId="t",
         turnId="r",
         callId="a",
     )
     params.update(kv)
-    session.receive(json.dumps(dict(id=0, method="item/tool/call", params=params)).encode())
+    session.receive(json.dumps(dict(id=rpc_id, method="item/tool/call", params=params)).encode())
 
 
 def test_dynamic_tools_bind_item_to_call_identity_permission_and_stage() -> None:
     with (
         evaluation_workspace("gpt-test") as root,
-        patch("core.development.swe_driver.call_tool") as call,
+        patch("core.development.agent_tools.call_read_batch") as batch,
         patch("core.development.swe_driver.is_request_tracked", return_value=True) as tracked,
     ):
         command = [*codex_command("codex", False)[1], "-"]
@@ -145,7 +158,7 @@ def test_dynamic_tools_bind_item_to_call_identity_permission_and_stage() -> None
         with pytest.raises(ValueError):
             _dynamic_call(session)
         session.receive(b'{"id":1,"result":{}}')
-        assert b"read_file" in session.pending and b"run_tests" not in session.pending
+        assert b"search_code" in session.pending and b"run_tests" not in session.pending
         session.receive(json.dumps(dict(id=2, result=_handshake(root, False))).encode())
         assert json.loads(session.pending)["params"]["effort"] == "low"
         session.receive(b'{"id":3,"result":{"turn":{"id":"r"}}}')
@@ -160,8 +173,8 @@ def test_dynamic_tools_bind_item_to_call_identity_permission_and_stage() -> None
             type="dynamicToolCall",
             namespace="jobpilot",
             id="a",
-            tool="read_file",
-            arguments={"path": "private.py"},
+            tool="search_code",
+            arguments={"query": "private"},
         )
         with pytest.raises(ValueError):
             notify("item/started", item=dict(item, tool="run_tests"))
@@ -178,11 +191,14 @@ def test_dynamic_tools_bind_item_to_call_identity_permission_and_stage() -> None
                 _dynamic_call(session, **change)
         with pytest.raises(ValueError):
             session.receive(b'{"id":0,"method":"unknown","params":{}}')
-        call.assert_not_called()
-        call.return_value = dict(success=False, contentItems=[])
+        batch.assert_not_called()
+        batch.return_value = [dict(success=False, contentItems=[])]
         _dynamic_call(session)
         with pytest.raises(ValueError):
             _dynamic_call(session)
+        with pytest.raises(ValueError, match="回执不匹配"):
+            notify("item/completed", item=dict(item, status="failed", success=False))
+        session.flush_reads()
         with pytest.raises(ValueError):
             notify("turn/completed", turn=dict(id="r", status="completed"))
         notify("item/completed", item=dict(item, status="failed", success=False))
@@ -195,12 +211,85 @@ def test_dynamic_tools_bind_item_to_call_identity_permission_and_stage() -> None
             turnId="r",
             callId="b",
             namespace="jobpilot",
-            tool="read_file",
+            tool="search_code",
             arguments=item["arguments"],
         )
         with pytest.raises(MonitoringInterruptedError):
             session.receive(json.dumps(dict(id=1, method="item/tool/call", params=params)).encode())
-        call.assert_called_once_with("codex", root, False, "read_file", {"path": "private.py"})
+        batch.assert_called_once_with("codex", root, [("search_code", {"query": "private"})])
+
+
+@pytest.mark.parametrize(
+    "mode", ["limit", "truncated", "malformed", "interrupted", "lost_tracking", "timeout", "native"]
+)
+def test_read_batch_boundaries_and_no_replay(mode: str) -> None:
+    with (
+        evaluation_workspace("gpt-test") as root,
+        patch("core.development.agent_tools.call_read_batch") as batch,
+        patch("core.development.swe_driver.is_request_tracked", return_value=True) as tracked,
+    ):
+        command = [*codex_command("codex", False)[1], "-"]
+        session = _Session(
+            command,
+            root,
+            b"prompt",
+            CodexEvents(Role.CODE_REVIEWER),
+            TurnMeter(),
+            standard_tools=True,
+        )
+        session.receive(b'{"id":1,"result":{}}')
+        session.receive(json.dumps(dict(id=2, result=_handshake(root, False))).encode())
+        session.receive(b'{"id":3,"result":{"turn":{"id":"r"}}}')
+        session.pending = b""
+        count = 12 if mode == "limit" else 2
+        batch.return_value = [dict(success=True, contentItems=[])] * count
+        for i in range(count):
+            item = dict(
+                type="dynamicToolCall",
+                namespace="jobpilot",
+                id=str(i),
+                tool="search_code",
+                arguments={"query": "private"},
+            )
+            params = dict(threadId="t", turnId="r", item=item)
+            session.receive(json.dumps(dict(method="item/started", params=params)).encode())
+            _dynamic_call(session, rpc_id=i, callId=str(i))
+            if i < count - 1:
+                batch.assert_not_called()
+        if mode == "interrupted":
+            tracked.return_value = False
+            with pytest.raises(MonitoringInterruptedError):
+                session.flush_reads()
+            batch.assert_not_called()
+        elif mode == "timeout":
+            session.timeout = 0
+            with pytest.raises(subprocess.TimeoutExpired):
+                session.flush_reads()
+            batch.assert_not_called()
+        elif mode == "lost_tracking":
+            tracked.side_effect = [True, False]
+            with pytest.raises(MonitoringInterruptedError):
+                session.flush_reads()
+            session.flush_reads()
+            assert batch.call_count == 1 and not session.pending
+        elif mode in ("truncated", "malformed"):
+            if mode == "truncated":
+                batch.return_value.pop()
+            else:
+                batch.return_value[-1] = dict(success="true", contentItems=[])
+            with pytest.raises(ValueError, match="回执不完整"):
+                session.flush_reads()
+            session.flush_reads()
+            assert batch.call_count == 1 and not session.pending
+        else:
+            if mode == "native":
+                params["item"] = dict(type="fileChange", id="edit")
+                session.receive(json.dumps(dict(method="item/started", params=params)).encode())
+            assert [json.loads(line)["id"] for line in session.pending.splitlines()] == list(
+                range(count)
+            )
+            session.flush_reads()
+            assert batch.call_count == 1
 
 
 def test_tool_specs_need_opt_in_and_a_permitted_role() -> None:

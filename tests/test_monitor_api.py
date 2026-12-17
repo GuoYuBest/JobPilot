@@ -201,6 +201,11 @@ def test_retrieval_and_summary_events_survive_live_and_history_reads(tmp_path: P
     expected = [
         *(("retrieval.extracted", "检索词提取完成", "INFO", i + 0.5) for i in range(8)),
         ("retrieval.static", "已提供静态定位候选", "INFO", 2.0),
+        ("retrieval.code_selected", "本机已选择代码坐标", "INFO", 2.0),
+        ("retrieval.code_empty", "本机未选出坐标，沿用静态检索", "INFO", 1.0),
+        ("retrieval.code_failed", "本机定位不可用，沿用静态检索", "WARNING", 1.0),
+        ("retrieval.batch", "只读工具批次已执行", "INFO", 2.0),
+        ("retrieval.reused", "已核对并复用只读结果", "INFO", None),
         ("retrieval.static_failed", "静态定位不可用，按原范围核实", "WARNING", None),
         ("retrieval.fallback", "本机提词失败，使用原文检索", "WARNING", None),
         ("retrieval.lexical", "语义检索不可用，保留词项排序", "WARNING", None),

@@ -3,11 +3,13 @@
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from core.development import source_tools as tools
-from core.development.tool_scope import ToolError, source_scope
+from core.development.tool_scope import ToolError, read_text, source_scope
+from core.roles.code_index import parse_symbols
 
 _MODEL = "core/models.py"
 _API = "core/api.py"
@@ -46,7 +48,14 @@ def root(tmp_path: Path) -> Iterator[Path]:
 
 
 def test_literal_search_and_file_glob(root: Path) -> None:
+    (root / "core/sub").mkdir()
+    (root / "core/sub/models.py").touch()
     assert tools.search_files(root, "CORE/*els.py") == _MODEL
+    assert tools.search_files(root, "core/**/models.py").splitlines() == [
+        _MODEL,
+        "core/sub/models.py",
+    ]
+    assert tools.search_files(root, "*els.py").splitlines() == [_MODEL, "core/sub/models.py"]
     assert tools.search_files(root, "api") == _API
     assert tools.search_files(root, "nothing") == ""
     assert tools.search_code(root, "count + 1") == f"{_MODEL}:3:     return count + 1"
@@ -92,6 +101,9 @@ def test_exact_symbols_include_decorators_and_reject_ambiguity(root: Path) -> No
         tools.read_symbol(root, _MODEL, "process")
     with pytest.raises(ToolError, match="invalid_arguments"):
         tools.find_symbol(root, "../escape")
+    with pytest.raises(ToolError, match="unsupported_file"):
+        tools.find_symbol(root, "load", _DOC)
+    assert not tools.find_symbol(root, "load", "core/*.md")
 
 
 def test_static_dependencies_are_scoped_and_never_executed(root: Path) -> None:
@@ -125,3 +137,95 @@ def test_wide_search_is_marked_and_untracked_tests_are_visible(
     assert tools.find_symbol(root, "test_total") == f"{path}:test_total L1-2"
     monkeypatch.setattr(tools, "_MAX_MATCH_CHARS", 16)
     assert tools.search_code(root, "def").endswith("[truncated]")
+
+
+def test_multiple_literals_files_and_scope_deduplication(root: Path) -> None:
+    with patch.object(tools, "read_text", wraps=read_text) as read:
+        found = tools.search_code(
+            root, ["return", "compute(", "return"], [r".\core\api.py", _MODEL, "core/*.py"]
+        )
+        assert read.call_count == 2
+    assert found.count(f"{_API}:6:") == 1 and found.count(f"{_MODEL}:3:") == 1
+    assert found == tools.search_code(root, ["return", "compute("], "core/")
+    assert not tools.search_code(root, "return", ["core/*.md", "core/missing/*.py"])
+    assert tools.search_code(root, "工具", [_DOC, "core/missing/*.py"]) == f"{_DOC}:2: ## 工具"
+    assert tools.find_symbol(root, "Api.load", [r".\core", "core/*.py"]) == f"{_API}:Api.load L4-6"
+    assert tools.find_symbol(root, "Api.load", "core") == f"{_API}:Api.load L4-6"
+    assert tools.find_references(root, r".\core\models.py", "total") == f"{_API}:Api.load L4-6"
+    assert tools.get_dependencies(root, r".\core\api.py", "Api.load") == f"{_MODEL}:total L2-3"
+
+
+def test_batch_query_rejects_invalid_items_before_any_read(root: Path) -> None:
+    with patch.object(tools, "read_text", side_effect=AssertionError):
+        for bad in ([], ["one", ""], ["two\nlines"], ["x" * 513], ["x"] * 9):
+            with pytest.raises(ToolError, match="invalid_arguments"):
+                tools.search_code(root, bad)
+            with pytest.raises(ToolError, match="invalid_arguments"):
+                tools.search_code(root, "a", bad)
+        with pytest.raises(ToolError, match="invalid_path"):
+            tools.search_code(root, "return", ["core", "../outside"])
+        for bad in ([], ["one"] * 9):
+            with pytest.raises(ToolError, match="invalid_arguments"):
+                tools.read_batch(root, bad)
+
+
+def test_mixed_read_uses_one_snapshot_and_parse_per_file(root: Path) -> None:
+    with (
+        patch.object(tools, "read_text", wraps=read_text) as read,
+        patch.object(tools, "parse_symbols", wraps=parse_symbols) as parse,
+    ):
+        results = tools.read_batch(
+            root,
+            [
+                _MODEL + ":2-3",
+                r".\core\models.py:Left.process",
+                _MODEL + ":Right.process",
+                _DOC + "#参数",
+                _API,
+                _MODEL + ":missing",
+                _MODEL + ":4-4",
+            ],
+        )
+        assert read.call_count == 3 and parse.call_count == 1
+    assert results == "\n".join(
+        [
+            "[1 ok]\n" + tools.read_lines(root, _MODEL, 2, 3),
+            "[2 ok]\n" + tools.read_symbol(root, _MODEL, "Left.process"),
+            "[3 ok]\n" + tools.read_symbol(root, _MODEL, "Right.process"),
+            "[4 ok]\n" + tools.read_docs(root, _DOC, "参数"),
+            "[5 ok]\n" + tools.read_file(root, _API),
+            "[6 empty]",
+            "[7 ok]\n" + tools.read_lines(root, _MODEL, 4, 4),
+        ]
+    )
+    assert not tools.read_batch(root, [_MODEL + ":missing", _DOC + "#missing"])
+    (root / _MODEL).write_text("class Updated: pass\n", encoding="utf8")
+    assert "Updated" in tools.read_batch(root, [_MODEL + ":Updated"])
+
+
+def test_batch_preserves_errors_and_successes_without_echoing_unsafe_inputs(root: Path) -> None:
+    with pytest.raises(ToolError, match="invalid_path") as error:
+        tools.read_batch(
+            root, ["../private.txt", _MODEL + ":process", _DOC + "#用法", _MODEL + ":0-1"]
+        )
+    assert "private" not in error.value.detail
+    assert error.value.detail.splitlines() == [
+        "[1 error=invalid_path]",
+        "[2 error=ambiguous_symbol]",
+        "[3 ok]",
+        "11: ## 用法 ###",
+        "12: 更多",
+        "[4 error=invalid_arguments]",
+    ]
+    (root / _DOC).write_bytes(b"\xff")
+    with pytest.raises(ToolError, match="read_failed") as error:
+        tools.read_batch(root, [_DOC, _MODEL + ":2-2"])
+    assert "[2 ok]" in error.value.detail
+
+
+def test_batch_truncates_only_between_lines_and_reports_every_part(root: Path) -> None:
+    (root / _DOC).write_text("start\n" + "x" * 5000 + "secret=value\n", encoding="utf8")
+    results = tools.read_batch(root, [_DOC] * 7 + [_MODEL + ":2-3"])
+    assert len(results) <= 4000 and "xxx" not in results
+    assert all(f"[{n} truncated]\nstart" in results for n in range(1, 8))
+    assert "[8 ok]\n2: def total" in results

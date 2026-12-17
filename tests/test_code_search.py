@@ -71,6 +71,62 @@ def test_static_refresh_and_isolation(workspace: Path) -> None:
     assert code_guidance(workspace, "test") is None
 
 
+def test_code_selection_runs_once_and_rechecks_snapshots(workspace: Path) -> None:
+    path = workspace / _PATH
+    path.write_text(_SOURCE.replace("return", "'private-doc'\n        return"), encoding="utf8")
+    with (
+        retrieval_session(_QUERY, "gemma_code"),
+        patch.object(code_search, "select_candidates", return_value=(1,)) as select,
+        patch.object(code_search, "log_event") as event,
+        patch("core.roles.project_ranking.extract_features", side_effect=AssertionError),
+        patch("core.roles.semantic_rank.open_ranker", side_effect=AssertionError),
+    ):
+        assert select_sections({"invoice", "amount"}, ["Invoice amount", "Other"]) == {0}
+        assert code_guidance(workspace, "breakdown") is None
+        select.assert_not_called()
+        for phase in ("document", "task", "test", "review"):
+            hint = code_guidance(workspace, phase)
+            assert hint and "本机定位建议" in hint and "Invoice.amount L2-4" in hint
+            assert "private" not in hint and "自行补查" in hint
+        select.assert_called_once()
+        assert "private" not in str(select.call_args)
+        assert event.call_args.args[0] == "retrieval.code_selected"
+        assert _PATH not in str(event.mock_calls)
+        path.write_text("\n" + _SOURCE, encoding="utf8")
+        refreshed = code_guidance(workspace, "repair")
+        assert refreshed and "静态定位" in refreshed and "Invoice.amount L3-4" in refreshed
+        path.unlink()
+        assert code_guidance(workspace, "test") is None
+        select.assert_called_once()
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_code_fallback_preserves_static_lookup(workspace: Path, failed: bool) -> None:
+    with (
+        patch.object(code_search, "select_candidates", return_value=()) as select,
+        patch.object(code_search, "log_event") as event,
+    ):
+        if failed:
+            select.side_effect = RuntimeError("private-error")
+        for expected in (1, 2):
+            with retrieval_session(_QUERY, "gemma_code"):
+                for phase in ("document", "task"):
+                    hint = code_guidance(workspace, phase)
+                    assert hint and "静态定位" in hint and "Invoice.amount L2-3" in hint
+                assert select.call_count == expected
+        assert event.call_args_list[0].args[0] == (
+            "retrieval.code_failed" if failed else "retrieval.code_empty"
+        )
+        assert "private" not in str(event.mock_calls)
+
+
+def test_no_model_on_excluded_or_unmatched_targets(workspace: Path) -> None:
+    with patch.object(code_search, "select_candidates", side_effect=AssertionError):
+        for query in (f"禁止修改 {_PATH}", "修改缺失主题", f"修改 {_PATH}，定位 unrelated_topic"):
+            with retrieval_session(query, "gemma_code"):
+                assert code_guidance(workspace, "task") is None
+
+
 def test_scope_and_untracked_files(workspace: Path) -> None:
     untracked = _PATH.replace("invoices", "draft")
     (workspace / untracked).write_text(_SOURCE, encoding="utf-8")

@@ -76,6 +76,7 @@ class _Ranking:
         self.features: tuple[str, ...] | None = None
         self.ranker: SemanticRanker | None = None
         self.source_cache: dict[str, tuple[bytes, list[Symbol]]] = {}
+        self.code_selection: tuple[bytes, tuple[str, ...]] | None = None
         self.cache: dict[bytes, frozenset[int]] = {}
 
     def _features(self) -> tuple[str, ...]:
@@ -95,7 +96,7 @@ class _Ranking:
         return self.features
 
     def _refine(self, query: str, texts: list[str], scores: dict[int, float]) -> None:
-        if self.mode in ("gemma", "static"):
+        if self.mode in ("gemma", "static", "gemma_code"):
             return
         try:
             if self.ranker is None:
@@ -130,7 +131,7 @@ class _Ranking:
         query = terms - _NOISE
         if not query:
             return frozenset()
-        features = () if self.mode == "static" else self._features()
+        features = () if self.mode in ("static", "gemma_code") else self._features()
         focus = _words(" ".join(features)) & query
         identifiers = _words(" ".join(_FILENAME.findall(self.text.casefold()))) & query
         key = sha256(repr((sorted(query), sections)).encode()).digest()

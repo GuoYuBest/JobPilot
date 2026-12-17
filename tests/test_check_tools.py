@@ -52,6 +52,7 @@ def test_git_limits_status_and_diff_to_visible_sources(project: Path) -> None:
     }
     diff = tools.git_diff(project)
     assert diff == tools.git_diff(project, tracked)
+    assert diff == tools.git_diff(project, r".\tests\test_sample.py")
     assert "+x = 2" in diff and "PRIVATE" not in diff and "test_new" not in diff
     assert "OK" in tools.check_diff(project, tracked)
     with pytest.raises(ToolError):
@@ -97,6 +98,7 @@ def test_verification_only_reports_approved_diagnostics(project: Path) -> None:
     node = "tests/test_sample.py::Suite::test_case"
     with patch.object(tools, "_python", return_value=(0, "PRIVATE\n1 passed in 0.3s")) as run:
         assert tools.run_tests(project, node) == f"{node}: 1 passed"
+        assert tools.run_tests(project, node.replace("/", "\\")) == f"{node}: 1 passed"
         assert run.call_args.args[-2:] == ("--", node)
     for code, report in (
         (1, "FAILED tests/test_sample.py::test_bad - PRIVATE\n1 failed in 0.1s"),
@@ -113,6 +115,7 @@ def test_verification_only_reports_approved_diagnostics(project: Path) -> None:
         path = "tests/test_sample.py"
         with patch.object(tools, "_python", return_value=(0, "PRIVATE")):
             assert method(project, path).endswith("OK: " + path)
+            assert method(project, path.replace("/", "\\")).endswith("OK: " + path)
         output = f"{path}:2:2: F401 PRIVATE\n{path}:3: error: PRIVATE [arg-type]"
         with (
             patch.object(tools, "_python", return_value=(1, output)),

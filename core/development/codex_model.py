@@ -79,9 +79,9 @@ _WINDOWS_READ = (
     "缺失说明影响，区分无匹配、读写权限、读取错误和验证失败。"
 )
 _STANDARD_READ = (
-    "优先调用 jobpilot 标准工具，已知定位直接 read_symbol 或 read_lines，"
-    "按需 search_code、read_docs、git_status、git_diff、check_diff。"
-    "同轮可批量核实独立位置，避免重复读取。无匹配不算失败。"
+    "优先用 jobpilot 标准工具。已知位置合并到一次 read_batch，例 items=['a.py:Run','b.py:2-8']。"
+    "多词、多文件用一次 search_code，query 和 path 均可传数组。"
+    "同轮批量核实，定位建议可能错漏，不足时在授权范围内自行搜查实现和调用方。无匹配不算失败。"
     "禁用工具不得绕过，缺口明确说明。修改仍用原生补丁。"
 )
 _FINDINGS = (
@@ -475,7 +475,7 @@ class CodexChatModel(BaseChatModel):
                 options["UV_NO_CACHE"] = "1"
                 instructions += (
                     "Python 验证优先用 jobpilot.run_tests、run_lint、type_check。"
-                    if standard_tools
+                    if standard_tools and self.role is not Role.FRONTEND_DEVELOPER
                     else (
                         "优先用 uv run --locked --no-cache 配合 python -m pytest "
                         "-p no:cacheprovider 指定用例或 ruff check 指定路径。"

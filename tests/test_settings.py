@@ -77,9 +77,10 @@ def test_development_defaults_are_disabled_for_old_configs(tmp_path: Path) -> No
     assert settings.development.role_model is None
 
 
-def test_static_project_retrieval(tmp_path: Path) -> None:
-    path = _write_settings(tmp_path, {"development": {"project_retrieval": "static"}})
-    assert load_settings(path).development.project_retrieval == "static"
+@pytest.mark.parametrize("mode", ["static", "gemma_code"])
+def test_static_project_retrieval(tmp_path: Path, mode: str) -> None:
+    path = _write_settings(tmp_path, {"development": {"project_retrieval": mode}})
+    assert load_settings(path).development.project_retrieval == mode
 
 
 def test_development_uses_local_codex_defaults(tmp_path: Path) -> None:

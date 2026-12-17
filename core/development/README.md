@@ -28,19 +28,27 @@ CLI 输出契约用 Pydantic 的 `GenerateJsonSchema.field_title_should_be_set` 
 
 [开发配置](../../backend/config/README.md)启用后，普通工作台和 SWE 工作台由[适配器](codex_model.py)在同一次角色调用中使用 [App Server](swe_driver.py)。在本机 codex-cli 0.178.0-alpha.5 验证了实验协议 `thread/start.dynamicTools`，用 `jobpilot` 命名空间接收 `item/tool/call`。不部署 MCP 服务，不改全局配置。普通工作台保留模型配置和默认推理强度，SWE 仍核验指定模型与 low。旧配置可回到原 CLI 方式。协议、监测或回执不匹配即停止，不自动重发。
 
-| 角色权限 | 工具 | 范围 |
-|---|---|---|
-| 只读及执行 | `search_files`、`search_code`、`find_symbol` | 路径子串或 glob、单行字面量、Python 定义 |
-| 只读及执行 | `read_file`、`read_lines`、`read_symbol`、`read_docs` | 小文件、从 1 起的闭区间、限定符号、Markdown 标题和子节 |
-| 只读及执行 | `find_references`、`get_dependencies`、`check_path` | Python 静态引用和直接依赖、现存文件可读性。动态绑定须另核 |
-| 只读及执行 | `git_status`、`git_diff`、`check_diff` | 仅现存允许文件。状态含未跟踪，差异与空白检查只覆盖相对 HEAD 的已跟踪文件，不能证明删除或排除路径无变化 |
-| 仅执行 | `run_tests`、`run_lint`、`type_check` | 副本 .venv 中指定 pytest 文件或节点、单个 Python 文件的 Ruff 检查和 mypy |
+标准工具共 17 项。每个角色只注册下列子集，调用也按这份名单校验。共同的四项为 `search_files`、`search_code`、`read_batch`、`git_status`。差异检查指 `git_diff`、`check_diff`。Python 验证指 `run_tests`、`run_lint`、`type_check`，仅在有执行权限时提供，分别限 pytest 文件或节点、单个 Python 文件的 Ruff 和 mypy。
 
-[工具契约](agent_tools.py)复用 Pydantic 严格参数、LangChain StructuredTool 和关闭追踪的本地调用。用 LangChain 外层 Agent 的工具绑定无法处理 CLI 内部事件，因此按线程、轮次、调用编号和实参核对后才调用。多次调用按编号分别响应。每项工具用独立 Codex 沙箱，宿主指定根目录和权限。验证以外只读，验证使用工作区写权限，关闭网络。保留原生补丁与已授权的必要补查。只把固定工具名、状态、错误类与计量写入原有事件体系。输出状态 `ok`、`empty`、`error` 分别表示命中、无匹配、失败。正文最多 4000 字符，截断需缩小范围。常见凭据行会遮盖，不能以此授权处理敏感材料。
+| 角色 | 共同工具以外的能力 | 最多项数 |
+|---|---|---|
+| 项目经理 | `find_symbol` | 5 |
+| 后端开发 | 差异检查、Python 验证、`find_references` | 10 |
+| 前端开发 | 差异检查、`check_path` | 7 |
+| 测试工程师 | 差异检查、Python 验证 | 9 |
+| 代码审查 | 差异检查、`find_references` | 7 |
+
+保留单项读取和直接依赖查询的内部契约。Python 引用仅做静态定位。状态含未跟踪文件，差异与空白检查只覆盖相对 HEAD 的现存已跟踪文件，不能证明删除或排除路径无变化。保留原生补丁与已授权的必要补查。
+
+- `search_code` 的 query、path 各可传单值或最多 8 项，按单行字面量取并集。路径支持文件、目录、清单内的 glob。标准库 fnmatchcase 逐段匹配，`*` 不跨目录，`**` 匹配零层或多层目录。`search_files` 的无目录模式在各层匹配文件名。兼容反斜杠及库内绝对路径。合法未命中返回空，显式读取缺失文件或越界仍报错。
+- `read_batch` 的 items 按序接受 1 至 8 项，如 `a.py:Run`、`a.py:2-8`、`README.md#启动` 或完整文件名。单次复用同文件快照与 AST。单项出错保留其余片段并报告失败。正文最多 4000 字符，按项分配，截断时缩小范围。常见凭据行会遮盖，不能以此授权处理敏感材料。
+- 显式 `search_code(query="langchain", path="uv.lock")` 只查根目录 Git 跟踪的锁文件。快照限制 2 MiB，以标准库 tomllib 解析，用锁定的 packaging 校验包名和版本。普通文本检索不能隔离包来源、下载地址和其他字段，故只返回标明为摘要的包名和版本，不生成行号。原文不进入普通读取、通配符或差异清单，涉及锁文件的结果不跨批缓存。
+- [工具契约](agent_tools.py)复用 Pydantic 严格参数和关闭追踪的 LangChain StructuredTool。Runnable.batch 默认并发调用，不能管理 CLI 内部的 RPC 身份和合用沙箱。按线程、轮次、调用编号和实参核对，同角色 40 毫秒内最多 12 个只读调用合用一次只读沙箱，相同参数去重，逐项响应和计量。验证先清空读队列，单次独立使用工作区写权限。宿主固定根目录、权限和禁网设置。输出状态 `ok`、`empty`、`error` 分别表示命中、无匹配、失败。批次异常不拆分重发。
+- [请求内复用](tool_cache.py)用 ContextVar 隔离，至多暂存 64 项脱敏检索和读取结果。按根目录、工具和参数匹配，下一只读沙箱用当前可读清单、实际读过的内容重新计算 SHA-256，匹配后才复用。清单或相关内容变化时重新查询。不共享错误、验证、Git 状态或判断。请求结束清空。命中仍需沙箱核对，也会向调用角色返回文本，不等于省下一轮模型调用。
 
 [清单](tool_scope.py)只允许普通 Git 仓库当前工作区，按跟踪和未忽略文件清单选择常用源码文档，限制项目目录并排除链接、敏感配置和隐藏判分文件。复用[文件快照](../file_snapshot.py)，单文件上限 512 KiB。[检索](source_tools.py)复用[静态索引](../roles/code_index.py)，扫描上限 1024 个文件和 16 Mi 字符。LangChain MarkdownHeaderTextSplitter 和 PythonCodeTextSplitter 无法同时保留原行号、标题范围及符号绑定。[验证工具](check_tools.py)固定命令参数和超时，限量读取输出，测试失败只提供摘要及位置。现有 SWE 校准命令没有同样的输出限制，不能直接处理工具输入。
 
-离线回归见[工具边界](../../tests/test_agent_tools.py)、[检索](../../tests/test_source_tools.py)、[验证](../../tests/test_check_tools.py)、[会话](../../tests/test_swe_driver.py)。
+离线回归见[路径范围](../../tests/test_tool_scope.py)、[工具边界](../../tests/test_agent_tools.py)、[检索](../../tests/test_source_tools.py)、[验证](../../tests/test_check_tools.py)、[会话](../../tests/test_swe_driver.py)。
 
 ## 验证命令的等待
 

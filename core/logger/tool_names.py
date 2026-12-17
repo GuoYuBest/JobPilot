@@ -7,6 +7,7 @@ TOOL_SUBTYPES: dict[str, str] = {
     "search_code": "text_search",
     "find_symbol": "text_search",
     "read_file": "file_read",
+    "read_batch": "file_read",
     "read_lines": "file_read",
     "read_symbol": "source",
     "read_docs": "document",

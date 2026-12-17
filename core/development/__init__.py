@@ -42,6 +42,7 @@ from .task_store import (
     list_development_task_ids,
     open_task_store,
 )
+from .tool_cache import tool_session
 
 __all__ = [
     "ChatRequest",
@@ -164,6 +165,7 @@ def _dispatch_request(
     root = evaluation_root()
     with (
         open_task_store() if session and can_execute else nullcontext(),
+        tool_session() if settings.standard_tools else nullcontext(),
         retrieval_session(
             current_text, settings.project_retrieval if is_request_tracked(request_id) else "rules"
         ),

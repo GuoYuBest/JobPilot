@@ -2,22 +2,54 @@
 
 import re
 from collections.abc import Iterator
-from fnmatch import fnmatchcase
+from dataclasses import dataclass
+from functools import cached_property
+from itertools import chain
 from pathlib import Path
 
 from ..roles.code_index import Symbol, parse_symbols
-from .tool_scope import ToolError, list_sources, read_text
+from .tool_scope import (
+    ToolError,
+    list_sources,
+    matches_glob,
+    normalize_path,
+    read_locked_versions,
+    read_text,
+    resolve_paths,
+)
 
 _MAX_FILES = 1024
 _MAX_CHARS = 16 * 1024 * 1024
 _MAX_MATCH_CHARS = 128 * 1024
+_MAX_ITEMS = 8
+_BATCH_LIMIT = 4000
 _FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)")
 _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
 
 
 def _validate_term(term: str) -> None:
-    if not term.strip() or any(ch in term for ch in "\r\n\0"):
+    if (
+        not isinstance(term, str)
+        or len(term) > 512
+        or not term.strip()
+        or any(ch in term for ch in "\r\n\0")
+    ):
         raise ToolError("invalid_arguments")
+
+
+def _terms(value: str | list[str]) -> list[str]:
+    terms = [value] if isinstance(value, str) else value
+    if not isinstance(terms, list) or not 1 <= len(terms) <= _MAX_ITEMS:
+        raise ToolError("invalid_arguments")
+    for term in terms:
+        _validate_term(term)
+    return list(dict.fromkeys(terms))
+
+
+def search_paths(root: Path, path: str | list[str]) -> list[str]:
+    if path == "":
+        return list_sources(root)
+    return sorted({name for item in _terms(path) for name in resolve_paths(root, item)})
 
 
 def _scan(root: Path, paths: list[str]) -> Iterator[tuple[str, str]]:
@@ -38,7 +70,7 @@ def _collect_matches(entries: Iterator[str]) -> str:
     remaining = _MAX_MATCH_CHARS
     for entry in entries:
         if len(entry) > remaining:
-            rows.append(entry[: max(0, remaining)] + "\n… [truncated]")
+            rows.append("… [truncated]")
             break
         rows.append(entry)
         remaining -= len(entry) + 1
@@ -49,27 +81,60 @@ def search_files(root: Path, pattern: str) -> str:
     """按仓库相对路径子串或通配符匹配，绝不将 pattern 用作文件系统路径。"""
     _validate_term(pattern)
     pattern = pattern.replace("\\", "/").casefold()
+    glob = pattern if "/" in pattern else "**/" + pattern
     return _collect_matches(
         name
         for name in list_sources(root)
-        if pattern in name.casefold() or fnmatchcase(name.casefold(), pattern)
+        if pattern in name.casefold() or matches_glob(name.casefold(), glob)
     )
 
 
-def search_code(root: Path, query: str, path: str = "") -> str:
-    """区分大小写的单行字面搜索。"""
-    _validate_term(query)
-    paths = [path] if path else list_sources(root)
-    return _collect_matches(
+def search_code(root: Path, query: str | list[str], path: str | list[str] = "") -> str:
+    """按单行字面量取并集，路径重叠或一行命中多次均只返回一次。"""
+    terms = _terms(query)
+    # 锁文件只开放显式版本检索。摘要没有源文件行号，不能作为源码坐标返回。
+    targets = [normalize_path(root, item) for item in _terms(path)] if path != "" else []
+    if path == "":
+        paths = list_sources(root)
+    else:
+        sources = [p for p in targets if p != "uv.lock"]
+        paths = search_paths(root, sources) if sources else []
+    versions = read_locked_versions(root).splitlines() if "uv.lock" in targets else []
+    locked = (
+        f"uv.lock [版本摘要] {line}" for line in versions if any(term in line for term in terms)
+    )
+    matches = (
         f"{name}:{number}: {line}"
         for name, text in _scan(root, paths)
         for number, line in enumerate(text.split("\n"), 1)
-        if query in line
+        if any(term in line for term in terms)
     )
+    return _collect_matches(chain(locked, matches))
 
 
 def read_file(root: Path, path: str) -> str:
     return read_text(root, path)
+
+
+@dataclass
+class _Source:
+    """一次批量读取内，同一文件的行号、章节和各个符号基于同一份快照。"""
+
+    path: str
+    text: str
+
+    @cached_property
+    def lines(self) -> list[str]:
+        return self.text.removesuffix("\n").split("\n") if self.text else []
+
+    @cached_property
+    def definitions(self) -> list[Symbol]:
+        if not self.path.endswith(".py"):
+            raise ToolError("unsupported_file")
+        try:
+            return list(parse_symbols(self.path, self.text).values())
+        except (SyntaxError, ValueError, RecursionError, OverflowError):
+            raise ToolError("parse_failed") from None
 
 
 def _number(lines: list[str], start: int) -> str:
@@ -78,13 +143,15 @@ def _number(lines: list[str], start: int) -> str:
 
 def read_lines(root: Path, path: str, start: int, end: int) -> str:
     """行号从 1 起，两端均包含在内。末行超出文件时停在文件尾。"""
+    return _range_text(_Source(path, read_text(root, path)), start, end)
+
+
+def _range_text(source: _Source, start: int, end: int) -> str:
     if type(start) is not int or type(end) is not int or not 1 <= start <= end:
         raise ToolError("invalid_arguments")
-    text = read_text(root, path)
-    lines = text.removesuffix("\n").split("\n") if text else []
-    if start > len(lines):
+    if start > len(source.lines):
         raise ToolError("out_of_range")
-    return _number(lines[start - 1 : end], start)
+    return _number(source.lines[start - 1 : end], start)
 
 
 def _headings(lines: list[str]) -> Iterator[tuple[int, int, str]]:
@@ -104,11 +171,15 @@ def _headings(lines: list[str]) -> Iterator[tuple[int, int, str]]:
 
 def read_docs(root: Path, path: str, heading: str) -> str:
     """按完整标题选取 Markdown 章节，包含下级内容。"""
-    if not path.casefold().endswith(".md"):
+    return _section_text(_Source(path, read_text(root, path)), heading)
+
+
+def _section_text(source: _Source, heading: str) -> str:
+    if not source.path.casefold().endswith(".md"):
         raise ToolError("unsupported_file")
     heading = re.sub(r"^#{1,6}\s+", "", heading.strip())
     _validate_term(heading)
-    lines = read_text(root, path).removesuffix("\n").split("\n")
+    lines = source.lines
     titles = list(_headings(lines))
     matches = [(i, depth) for i, depth, text in titles if text.casefold() == heading.casefold()]
     if not matches:
@@ -122,18 +193,13 @@ def read_docs(root: Path, path: str, heading: str) -> str:
 
 def _definitions(root: Path, paths: list[str]) -> Iterator[Symbol]:
     for path, text in _scan(root, paths):
-        if not path.endswith(".py"):
-            raise ToolError("unsupported_file")
-        try:
-            yield from parse_symbols(path, text).values()
-        except (SyntaxError, ValueError, RecursionError, OverflowError):
-            raise ToolError("parse_failed") from None
+        yield from _Source(path, text).definitions
 
 
-def _match(root: Path, symbol: str, paths: list[str]) -> Iterator[Symbol]:
+def _match(symbol: str, definitions: Iterator[Symbol]) -> Iterator[Symbol]:
     if not all(part.isidentifier() for part in symbol.split(".")):
         raise ToolError("invalid_arguments")
-    for item in _definitions(root, paths):
+    for item in definitions:
         name = item.name.partition(":")[2]
         if name == symbol or ("." not in symbol and name.endswith("." + symbol)):
             yield item
@@ -147,26 +213,95 @@ def _python_paths(root: Path) -> list[str]:
     return [p for p in list_sources(root) if p.endswith(".py")]
 
 
-def find_symbol(root: Path, symbol: str, path: str = "") -> str:
-    paths = [path] if path else _python_paths(root)
-    return _collect_matches(_location(s) for s in _match(root, symbol, paths))
+def find_symbol(root: Path, symbol: str, path: str | list[str] = "") -> str:
+    names = search_paths(root, path)
+    # 直接指定文件仍按原接口报告不支持的类型，目录和通配符则只查 Python。
+    if isinstance(path, str) and path and names == [normalize_path(root, path)]:
+        paths = names
+    else:
+        paths = [name for name in names if name.endswith(".py")]
+    return _collect_matches(_location(s) for s in _match(symbol, _definitions(root, paths)))
 
 
-def _resolve(root: Path, path: str, symbol: str) -> Symbol | None:
-    entries = list(_match(root, symbol, [path]))
+def _load(root: Path, path: str) -> _Source:
+    path = normalize_path(root, path)
+    return _Source(path, read_text(root, path))
+
+
+def _resolve(source: _Source, symbol: str) -> Symbol | None:
+    entries = list(_match(symbol, iter(source.definitions)))
     if len(entries) > 1:
         raise ToolError("ambiguous_symbol")
     return entries[0] if entries else None
 
 
 def read_symbol(root: Path, path: str, symbol: str) -> str:
-    target = _resolve(root, path, symbol)
+    return _symbol_text(_load(root, path), symbol)
+
+
+def _symbol_text(source: _Source, symbol: str) -> str:
+    target = _resolve(source, symbol)
     return _number(target.code.split("\n"), target.start) if target else ""
+
+
+def _read_item(root: Path, item: str, sources: dict[str, _Source]) -> str:
+    _validate_term(item)
+    path, marker, selector = item.partition("#")
+    if not marker and path.rfind(":") > 1:
+        path, marker, selector = path.rpartition(":")
+    path = normalize_path(root, path)
+    if path not in sources:
+        sources[path] = _Source(path, read_text(root, path))
+    source = sources[path]
+    if not marker:
+        return source.text
+    if marker == "#":
+        return _section_text(source, selector)
+    if match := re.fullmatch(r"([0-9]+)-([0-9]+)", selector):
+        return _range_text(source, int(match[1]), int(match[2]))
+    return _symbol_text(source, selector)
+
+
+def read_batch(root: Path, items: list[str]) -> str:
+    """同批按序读取文件、起止行、Python 符号或 Markdown 章节。保留失败项及成功片段。"""
+    if not isinstance(items, list) or not 1 <= len(items) <= _MAX_ITEMS:
+        raise ToolError("invalid_arguments")
+    sources: dict[str, _Source] = {}
+    rows: list[str] = []
+    first_error = None
+    has_match = False
+    budget = _BATCH_LIMIT // len(items) - 1
+    for i, item in enumerate(items, 1):
+        try:
+            text = _read_item(root, item, sources)
+        except (ToolError, OSError, UnicodeError) as exc:
+            if isinstance(exc, ToolError):
+                code = exc.code
+            else:
+                code = "access_denied" if isinstance(exc, PermissionError) else "read_failed"
+            first_error = first_error or code
+            rows.append(f"[{i} error={code}]")
+            continue
+        if not text:
+            rows.append(f"[{i} empty]")
+            continue
+        has_match = True
+        label = f"[{i} ok]\n"
+        if len(label) + len(text) > budget:
+            # 只截整行，不能把凭据行截成外层遮盖器无法识别的半行。
+            label = f"[{i} truncated]\n"
+            end = text.rfind("\n", 0, budget - len(label) + 1)
+            text = text[: max(end, 0)]
+        rows.append(label + text)
+    result = "\n".join(rows)
+    if first_error:
+        raise ToolError(first_error, result)
+    return result if has_match else ""
 
 
 def find_references(root: Path, path: str, symbol: str) -> str:
     """返回静态引用目标的定义，类聚合引用与内部方法同时命中时只列方法。"""
-    target = _resolve(root, path, symbol)
+    target = _resolve(_load(root, path), symbol)
     if not target:
         return ""
     callers = [item for item in _definitions(root, _python_paths(root)) if target.name in item.refs]
@@ -176,7 +311,7 @@ def find_references(root: Path, path: str, symbol: str) -> str:
 
 def get_dependencies(root: Path, path: str, symbol: str) -> str:
     """只在授权清单内解析一跳引用。导入声明不能增加可读文件。"""
-    target = _resolve(root, path, symbol)
+    target = _resolve(_load(root, path), symbol)
     if not target or not target.refs:
         return ""
     wanted = {ref.partition(":")[0] for ref in target.refs}

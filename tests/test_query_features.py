@@ -12,7 +12,7 @@ from langsmith import get_tracing_context, tracing_context
 
 from backend.config.settings import LlmSettings
 from core.roles import query_features
-from core.roles.query_features import extract_features
+from core.roles.query_features import extract_features, select_candidates
 
 _LOCAL = LlmSettings.model_validate(
     {"model": "gemma4:12b", "base_url": "http://127.0.0.1:11434", "num_ctx": 2048}
@@ -102,6 +102,8 @@ def test_no_unsafe_client(
     monkeypatch.setattr("backend.llm.ollama_client.create_ollama", create)
     with pytest.raises(RuntimeError):
         extract_features(_TEXT)
+    with pytest.raises(RuntimeError):
+        select_candidates(_TEXT, ["Run"])
     create.assert_not_called()
     send.assert_not_called()
 
@@ -121,6 +123,8 @@ def test_no_request_when_langchain_prints_inputs(
     monkeypatch.setattr(query_features, flag, lambda: True)
     with pytest.raises(RuntimeError):
         extract_features(_TEXT)
+    with pytest.raises(RuntimeError):
+        select_candidates(_TEXT, ["Run"])
     send.assert_not_called()
 
 
@@ -202,3 +206,85 @@ def test_concurrent_extractions_share_only_live_client(send: Mock) -> None:
     first, second = send.call_args_list
     assert first.args[0] is second.args[0] and first.args[0].is_closed
     assert first.args[1].content != second.args[1].content
+
+
+def test_select_numbered_symbols_in_isolated_request(
+    send: Mock, caplog: pytest.LogCaptureFixture
+) -> None:
+    candidates = ["Run.validate_version", "Run.export", "Run.load {private}"]
+    send.return_value = _response("[3,1]")
+    with collect_runs() as runs, tracing_context(enabled="local"):
+        assert select_candidates(_TEXT, candidates) == (3, 1)
+        assert not runs.traced_runs
+        assert get_tracing_context()["enabled"] == "local"
+    send.assert_called_once()
+    client, request = send.call_args.args
+    assert client.is_closed and client.timeout.read == 15
+    assert str(request.url) == "http://127.0.0.1:11434/api/chat"
+    body = json.loads(request.content)
+    assert body["format"]["type"] == "array"
+    assert body["format"]["items"] == {"type": "integer", "minimum": 1, "maximum": 3}
+    assert body["format"]["maxItems"] == 3 and body["format"]["uniqueItems"] is True
+    instructions, data = body["messages"]
+    assert instructions["role"] == "system" and "private" not in instructions["content"]
+    assert data["role"] == "user"
+    assert json.loads(data["content"]) == {
+        "task": _TEXT,
+        "candidates": [{"id": i, "symbol": item} for i, item in enumerate(candidates, 1)],
+    }
+    assert "private" not in caplog.text and "Run.validate_version" not in caplog.text
+
+
+def test_select_accepts_empty_and_boundary_indices(send: Mock) -> None:
+    send.return_value = _response("[]")
+    assert select_candidates(_TEXT, ["Run"]) == ()
+    send.return_value = _response("[8,1,5]")
+    assert select_candidates(_TEXT, [f"Run{i}" for i in range(8)]) == (8, 1, 5)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "[true]",
+        "[1.0]",
+        '["1"]',
+        "[0]",
+        "[-1]",
+        "[5]",
+        "[2,1,2]",
+        "[1,2,3,4]",
+        "[1",
+        "[1] private",
+        '{"picks":[1]}',
+        "null",
+    ],
+)
+def test_reject_invalid_candidate_array(send: Mock, content: str) -> None:
+    send.return_value = _response(content)
+    with pytest.raises(RuntimeError, match="^本机候选选择失败$") as error:
+        select_candidates(_TEXT, ["Run", "Item", "Score", "Query"])
+    assert error.value.__context__ is None
+    send.assert_called_once()
+
+
+def test_invalid_candidate_input_never_sent(send: Mock) -> None:
+    for candidates in ([], ["Run"] * 9, ["Run", " "]):
+        with pytest.raises(ValueError):
+            select_candidates(_TEXT, candidates)
+    with pytest.raises(ValueError):
+        select_candidates(" ", ["Run"])
+    with pytest.raises(RuntimeError):
+        select_candidates(_TEXT, ["符号" * 400])
+    send.assert_not_called()
+
+
+def test_selection_rejects_incomplete_reply_and_timeout_without_retry(
+    send: Mock, caplog: pytest.LogCaptureFixture
+) -> None:
+    send.side_effect = [_response("[1]", done=False), httpx.ReadTimeout("private-timeout")]
+    for count in (1, 2):
+        with pytest.raises(RuntimeError, match="^本机候选选择失败$") as error:
+            select_candidates(_TEXT, ["Run"])
+        assert error.value.__context__ is None
+        assert send.call_count == count and send.call_args.args[0].is_closed
+    assert "private" not in caplog.text

@@ -12,7 +12,8 @@ from core.file_snapshot import read_snapshot
 from core.logger import log_event
 
 from .code_index import Symbol, parse_symbols
-from .project_ranking import _NEGATIVE, _TARGET, _bm25, _scope, _words
+from .project_ranking import _NEGATIVE, _TARGET, _bm25, _Ranking, _scope, _words
+from .query_features import select_candidates
 
 _IDENTIFIER = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", re.ASCII)
 _EXCLUDE = re.compile(r"(?:不看|不查|不找|不选|不追踪|不涉及|排除|无需|忽略以下|禁止)[^。；;\n]*")
@@ -51,7 +52,9 @@ def _overlap(a: Symbol, b: Symbol) -> bool:
     )
 
 
-def rank_symbols(query: str, symbols: list[Symbol], *, limit: int = 3) -> list[Symbol]:
+def rank_symbols(
+    query: str, symbols: list[Symbol], *, limit: int = 3, candidate_pool: bool = False
+) -> list[Symbol]:
     """关键词命中提供起点，直接依赖和调用者仅在同批候选中加权。"""
     if not symbols or limit < 1:
         return []
@@ -84,7 +87,7 @@ def rank_symbols(query: str, symbols: list[Symbol], *, limit: int = 3) -> list[S
                     boosted[symbol.name], base[symbol.name] + 0.5 * base[target]
                 )
     selected: list[Symbol] = []
-    cutoff = 0.4 * max(boosted.values())
+    cutoff = 0.0 if candidate_pool else 0.4 * max(boosted.values())
     for symbol in sorted(symbols, key=lambda s: (-boosted[s.name], s.name)):
         if boosted[symbol.name] <= 0 or boosted[symbol.name] < cutoff:
             break
@@ -127,12 +130,62 @@ def _target_paths(root: Path, text: str) -> list[str]:
     return matches if len(matches) == len({p.casefold() for p in matches}) else []
 
 
+def _choose_symbols(ranking: _Ranking, symbols: list[Symbol], fingerprint: bytes) -> list[Symbol]:
+    """只在首个有效快照上问一次。候选变更后退回当前快照的静态排序。"""
+    if ranking.code_selection is not None:
+        previous, names = ranking.code_selection
+        if previous != fingerprint:
+            return []
+        catalog = {s.name: s for s in symbols}
+        return [catalog[name] for name in names if name in catalog]
+    pool = [
+        s
+        for s in rank_symbols(ranking.text, symbols, limit=8, candidate_pool=True)
+        if len(s.name) <= 150
+    ]
+    if not pool:
+        return []
+    # 只发送限定名、类型或形参和候选内的引用编号，不发送函数体、注释或文档字符串。
+    cards = []
+    for s in pool:
+        signature = s.card.removeprefix(s.name).strip().partition(" ")[0]
+        refs = [i for i, other in enumerate(pool, 1) if other.name in s.refs]
+        cards.append(f"{s.name} {signature}" + (f" 引用{refs}" if refs else ""))
+    start = perf_counter()
+    try:
+        ids = select_candidates(ranking.text, cards)
+    except (ValueError, RuntimeError):
+        ids = ()
+        log_event(
+            "retrieval.code_failed",
+            "本机定位不可用，沿用静态检索",
+            level=logging.WARNING,
+            elapsed_ms=(perf_counter() - start) * 1000,
+        )
+    else:
+        if ids:
+            log_event(
+                "retrieval.code_selected",
+                "本机已选择代码坐标",
+                elapsed_ms=(perf_counter() - start) * 1000,
+            )
+        else:
+            log_event(
+                "retrieval.code_empty",
+                "本机未选出坐标，沿用静态检索",
+                elapsed_ms=(perf_counter() - start) * 1000,
+            )
+    selected = [pool[i - 1] for i in ids]
+    ranking.code_selection = fingerprint, tuple(s.name for s in selected)
+    return selected
+
+
 def code_guidance(root: Path, phase: str | None) -> str | None:
     """只返回候选坐标。每轮角色调用都重新核实文件身份与内容。"""
     ranking = _scope.get()
     if (
         ranking is None
-        or ranking.mode != "static"
+        or ranking.mode not in ("static", "gemma_code")
         or phase not in ("document", "task", "repair", "test", "review")
     ):
         return None
@@ -140,15 +193,24 @@ def code_guidance(root: Path, phase: str | None) -> str | None:
         start = perf_counter()
         try:
             symbols: list[Symbol] = []
-            for name in _target_paths(root, ranking.text):
+            stamp = sha256(str(root).encode())
+            for name in sorted(_target_paths(root, ranking.text)):
                 raw = read_snapshot(root / name, 256 * 1024)
                 digest = sha256(raw).digest()
+                stamp.update(name.encode() + b"\0" + digest)
                 cached = ranking.source_cache.get(name)
                 if cached is None or cached[0] != digest:
                     index = parse_symbols(name, raw.decode("utf-8-sig"))
                     cached = digest, list(index.values())
                     ranking.source_cache[name] = cached
                 symbols.extend(cached[1])
+            if ranking.mode == "gemma_code" and symbols:
+                picks = _choose_symbols(ranking, symbols, stamp.digest())
+                if picks:
+                    return (
+                        "【本机定位建议】仅作线索，核实实现和调用方，错漏时自行补查。\n"
+                        + "\n".join(f"{s.name} L{s.start}-{s.end}" for s in picks)
+                    )
             picks = rank_symbols(ranking.text, symbols)
         except (
             OSError,

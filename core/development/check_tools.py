@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from time import monotonic, sleep
 
-from .tool_scope import ToolError, list_sources, require_repository, require_source
+from .tool_scope import ToolError, list_sources, normalize_path, require_repository, require_source
 
 _MAX_OUTPUT = 512 * 1024
 _TEST = re.compile(r"tests/(?:[a-zA-Z_]\w*/)*test_\w+\.py(?:::[a-zA-Z_]\w*){0,2}", re.ASCII)
@@ -123,6 +123,7 @@ def git_status(root: Path) -> str:
 
 def _diff(root: Path, path: str, *, check: bool) -> str:
     if path:
+        path = normalize_path(root, path)
         require_source(root, path)
         if check:
             _git(root, "ls-files", "--error-unmatch", "--", path)
@@ -172,6 +173,11 @@ def _python(root: Path, *args: str) -> tuple[int, str]:
 
 def run_tests(root: Path, path: str) -> str:
     """只运行给定测试文件或其中的类、方法，不执行目录或自选命令。"""
+    file, sep, node = path.partition("::")
+    try:
+        path = normalize_path(root, file) + sep + node
+    except ToolError as exc:
+        raise ToolError("invalid_test", exc.detail) from exc
     if not _TEST.fullmatch(path):
         raise ToolError("invalid_test")
     require_source(root, path.partition("::")[0])
@@ -199,6 +205,7 @@ def run_tests(root: Path, path: str) -> str:
 
 def _check_source(root: Path, path: str, *args: str) -> str:
     # 即使在 -- 之后，部分检查器也会把 @ 文件解释为参数清单。
+    path = normalize_path(root, path)
     if not re.fullmatch(r"[\w][\w./-]*\.py", path):
         raise ToolError("invalid_path")
     require_source(root, path)

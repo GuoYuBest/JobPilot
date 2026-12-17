@@ -8,9 +8,11 @@ from unittest.mock import patch
 
 import pytest
 
+from core.development import agent_tools, tool_cache
 from core.development.agent_tools import _execute, _result, call_tool, tool_specs
 from core.development.tool_scope import ToolError, list_sources, source_scope
 from core.logger.tool_names import TOOL_SUBTYPES
+from core.roles import Role
 
 
 def _contents(result: dict[str, Any]) -> dict[str, Any]:
@@ -62,6 +64,9 @@ def test_tools_available_only_with_their_contract() -> None:
         ("read_file", {"path": "sample.py", "root": "outside"}),
         ("read_lines", {"path": "sample.py", "start": True, "end": 4}),
         ("search_code", {"query": "a" * 513}),
+        ("search_code", {"query": ["a"] * 9}),
+        ("read_batch", {"items": []}),
+        ("read_batch", {"items": ["x" * 513]}),
     ],
 )
 def test_denied_requests_never_start_sandbox(
@@ -78,12 +83,12 @@ def test_pinned_worker_profile_and_no_leaked_arguments(
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "fake")
     with patch("subprocess.run") as run:
-        run.return_value.stdout = json.dumps(_execute(repo, True, "shell", {})).encode()
+        run.return_value.stdout = json.dumps([{"reply": _result("safe")}]).encode()
         for tool, path, profile in (
             ("read_file", "sample.py", ":read-only"),
             ("run_tests", "tests/test_private.py", ":workspace"),
         ):
-            call_tool("codex", repo, True, tool, {"path": path})
+            assert _contents(call_tool("codex", repo, True, tool, {"path": path}))["text"] == "safe"
             cmd = run.call_args.args[0]
             assert cmd[1] == "sandbox" and cmd[cmd.index("-P") + 1] == profile
             assert "sandbox_workspace_write.network_access=false" in cmd
@@ -91,6 +96,148 @@ def test_pinned_worker_profile_and_no_leaked_arguments(
             assert "OPENAI_API_KEY" not in run.call_args.kwargs["env"]
         run.side_effect = subprocess.TimeoutExpired("private", 1)
         assert _contents(call_tool("codex", repo, True, "git_status", {}))["error"] == "timeout"
+
+
+def test_reduced_role_contracts() -> None:
+    for role, count in (
+        (Role.PROJECT_MANAGER, 5),
+        (Role.BACKEND_DEVELOPER, 10),
+        (Role.FRONTEND_DEVELOPER, 7),
+        (Role.TEST_ENGINEER, 9),
+        (Role.CODE_REVIEWER, 7),
+    ):
+        for execute in (False, True):
+            namespace: dict[str, Any] = tool_specs(execute, role)[0]
+            names = {spec["name"] for spec in namespace["tools"]}
+            python = role in (Role.TEST_ENGINEER, Role.BACKEND_DEVELOPER)
+            assert len(names) == count - (3 if python and not execute else 0)
+            assert {"search_code", "read_batch", "git_status", "search_files"} <= names
+            assert ("run_tests" in names) == (python and execute)
+
+
+def _worker(
+    executable: str, root: Path, verify: bool, jobs: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    assert not verify
+    return agent_tools._run_jobs(root, verify, jobs)
+
+
+def test_batch_deduplicates_but_preserves_errors_and_order(repo: Path) -> None:
+    read = ("read_batch", {"items": [r".\sample.py:Visible", "sample.py:1-1"]})
+    with (
+        patch.object(agent_tools, "_sandbox", side_effect=_worker) as worker,
+        tool_cache.tool_session(),
+    ):
+        results = agent_tools.call_read_batch(
+            "codex",
+            repo,
+            [
+                read,
+                ("run_tests", {}),
+                ("read_batch", {"items": ["sample.py", "missing.py"]}),
+                ("search_code", {"query": ["Visible", "pass"], "path": [".", "*.py"]}),
+                read,
+            ],
+        )
+        worker.assert_called_once()
+        assert len(worker.call_args.args[-1]) == 3
+        first, denied, partial, search, last = map(_contents, results)
+        assert first == last and first["text"].count("class Visible") == 2
+        assert denied["error"] == "access_denied"
+        assert partial["error"] == "not_found" and "class Visible" in partial["text"]
+        assert search["text"].count("class Visible") == 1
+        assert len(tool_cache.current_cache() or {}) == 2
+
+
+def test_reuse_rechecks_content_manifest_and_session(repo: Path) -> None:
+    def read() -> str:
+        reply = call_tool("codex", repo, False, "read_batch", {"items": ["sample.py"]})
+        return str(_contents(reply)["text"])
+
+    with (
+        patch.object(agent_tools, "_sandbox", side_effect=_worker) as worker,
+        patch.object(agent_tools, "log_event") as log,
+        tool_cache.tool_session(),
+    ):
+        assert "Visible" in read() and "Visible" in read()
+        assert "stamp" in worker.call_args.args[-1][0]
+        assert "Visible" not in str(worker.call_args)
+        (repo / "sample.py").write_text("class Changed:\n    pass\n", encoding="utf8")
+        assert "Changed" in read()
+        (repo / "new.py").touch()
+        assert "Changed" in read()
+        with tool_cache.tool_session():
+            assert "Changed" in read()
+            assert "stamp" not in worker.call_args.args[-1][0]
+        assert "Changed" in read()
+        assert sum(c.args[0] == "retrieval.reused" for c in log.call_args_list) == 2
+        assert "Visible" not in str(log.call_args_list)
+        (repo / "alias.py").hardlink_to(repo / "sample.py")
+        assert "Changed" not in read()
+        assert not tool_cache.current_cache()
+    assert tool_cache.current_cache() is None
+
+
+@pytest.mark.parametrize(("name", "field"), [("search_code", "query"), ("find_symbol", "symbol")])
+def test_cached_search_rechecks_previously_empty_glob(repo: Path, name: str, field: str) -> None:
+    args = {field: "Visible", "path": ["sample.py", "backup*.py"]}
+    hidden = repo / ".hidden"
+    hidden.write_text("not visible", encoding="utf8")
+    with patch.object(agent_tools, "_sandbox", side_effect=_worker), tool_cache.tool_session():
+        assert _contents(call_tool("codex", repo, False, name, args))["status"] == "ok"
+        assert tool_cache.current_cache()
+        (repo / "backup-copy.py").hardlink_to(hidden)
+        assert list_sources(repo) == ["sample.py"]
+        assert _contents(call_tool("codex", repo, False, name, args))["error"] == "access_denied"
+        assert not tool_cache.current_cache()
+
+
+def test_lock_search_is_explicit_projected_and_never_cached(repo: Path) -> None:
+    lock = repo / "uv.lock"
+    lock.write_text(
+        '[[package]]\nname = "visible-lib"\nversion = "1.2.3"\n'
+        'source = { registry = "https://private.invalid/" }\n',
+        encoding="utf8",
+    )
+    subprocess.run(["git", "add", "--", "uv.lock"], cwd=repo, check=True)
+    args = {"query": ["visible-lib", "Visible", "private"], "path": [r".\uv.lock", "sample.py"]}
+    with patch.object(agent_tools, "_sandbox", side_effect=_worker), tool_cache.tool_session():
+
+        def search() -> str:
+            reply = call_tool("codex", repo, False, "search_code", args)
+            assert reply["success"]
+            return str(_contents(reply)["text"])
+
+        result = search()
+        assert "1.2.3" in result and "private" not in result and "class Visible" in result
+        assert not tool_cache.current_cache()
+        lock.write_text('[[package]]\nname = "visible-lib"\nversion = "1.2.4"\n', encoding="utf8")
+        assert "1.2.4" in search()
+        assert "uv.lock" not in list_sources(repo)
+        assert not _execute(repo, False, "read_file", {"path": "uv.lock"})["success"]
+        assert not _execute(repo, False, "read_batch", {"items": ["uv.lock"]})["success"]
+        assert (
+            _contents(_execute(repo, False, "search_code", {"query": "visible-lib"}))["status"]
+            == "empty"
+        )
+
+
+def test_worker_short_response_is_not_retried(repo: Path) -> None:
+    with patch("subprocess.run") as run:
+        run.return_value.stdout = b"[]"
+        replies = agent_tools.call_read_batch("codex", repo, [("git_status", {}), ("git_diff", {})])
+        assert [_contents(r)["error"] for r in replies] == ["internal_error"] * 2
+        run.assert_called_once()
+
+
+def test_worker_cannot_claim_reuse_without_a_matching_stamp(repo: Path) -> None:
+    with patch("subprocess.run") as run:
+        run.return_value.stdout = json.dumps([{"reused": True, "reply": _result("bad")}]).encode()
+        assert (
+            _contents(call_tool("codex", repo, False, "git_status", {}))["error"]
+            == "internal_error"
+        )
+        run.assert_called_once()
 
 
 def test_tool_scope_redaction_no_match_and_change(

@@ -18,11 +18,13 @@ from core.logger import get_request_id, is_request_tracked, log_event
 from core.logger.codex_events import CodexEvents
 from core.roles import ROLE_REGISTRY, Role
 
-from .agent_tools import call_tool, tool_specs
+from . import agent_tools
 from .event_stream import READ_SIZE, EventLines
 from .swe_usage import TOOL_TYPES, TurnMeter
 
 type _Object = dict[str, Any]
+
+_READ_WINDOW_SECONDS = 0.040
 
 _PROFILES = {
     "read-only": (":read-only", "readOnly"),
@@ -85,7 +87,7 @@ class _Session:
         if standard_tools is True and isinstance(events.role, Role):
             if self.can_write and not ROLE_REGISTRY[events.role].can_execute:
                 raise ValueError("角色与工具权限不符")
-            self.tools = tool_specs(self.can_write)
+            self.tools = agent_tools.tool_specs(self.can_write, role=events.role)
         self.tool_names = {
             tool["name"]
             for group in self.tools
@@ -95,6 +97,10 @@ class _Session:
         self.active_calls: dict[str, tuple[str, object]] = {}
         self.call_ids: set[str] = set()
         self.requests: set[int | str] = set()
+        self.queued_reads: dict[str, int | str] = {}
+        self.flush_at = 0.0
+        self.started = 0.0
+        self.timeout: int | None = None
         self.output = (
             Path(options["--output-last-message"]) if "--output-last-message" in options else None
         )
@@ -279,6 +285,11 @@ class _Session:
         ):
             self._check_turn(params.get("turnId", ""))
         if method in ("thread/tokenUsage/updated", "item/started", "item/completed"):
+            if method.startswith("item/") and params["item"].get("type") in (
+                "fileChange",
+                "commandExecution",
+            ):
+                self.flush_reads()
             if (
                 method.startswith("item/")
                 and params["item"].get("type") == "dynamicToolCall"
@@ -350,7 +361,11 @@ class _Session:
         ):
             raise ValueError("动态工具事件不匹配")
         if completed:
-            if call_id not in self.call_ids or self.active_calls.get(call_id) != signature:
+            if (
+                call_id not in self.call_ids
+                or call_id in self.queued_reads
+                or self.active_calls.get(call_id) != signature
+            ):
                 raise ValueError("动态工具回执不匹配")
             del self.active_calls[call_id]
         elif call_id in self.active_calls or call_id in self.call_ids or call_id in self.items:
@@ -392,11 +407,56 @@ class _Session:
             raise ValueError("工具未授权或调用编号重复")
         self.requests.add(request_id)
         self.call_ids.add(call_id)
-        if not is_request_tracked(self.request_id):
-            raise MonitoringInterruptedError("动态工具调用前监测已中断")
-        result = call_tool(self.args[0], self.cwd, self.can_write, name, params["arguments"])
-        # 一块通知可包含多个调用，已有应答也可能仅写出一部分。
+        if not agent_tools.is_verification(name):
+            self._guard_tools()
+            if not self.queued_reads:
+                self.flush_at = monotonic() + _READ_WINDOW_SECONDS
+            self.queued_reads[call_id] = request_id
+            if len(self.queued_reads) >= agent_tools.MAX_READ_BATCH_SIZE:
+                self.flush_reads()
+            return
+        # 验证可能改变文件，先完成此前的只读批次，再独立核验授权和监测。
+        self.flush_reads()
+        self._guard_tools()
+        result = agent_tools.call_tool(
+            self.args[0], self.cwd, self.can_write, name, params["arguments"]
+        )
+        self._guard_tools()
         self.pending += _encode(id=request_id, result=result)
+
+    def check_timeout(self) -> None:
+        if self.timeout is not None and monotonic() - self.started >= self.timeout:
+            raise subprocess.TimeoutExpired("codex", self.timeout)
+
+    def _guard_tools(self) -> None:
+        self.check_timeout()
+        if not is_request_tracked(self.request_id):
+            raise MonitoringInterruptedError("动态工具调用监测已中断")
+
+    def flush_reads(self) -> None:
+        if not self.queued_reads:
+            return
+        self._guard_tools()
+        batch, self.queued_reads = self.queued_reads, {}
+        calls = [self.active_calls[key] for key in batch]
+        results = agent_tools.call_read_batch(self.args[0], self.cwd, calls)
+        self._guard_tools()
+        if (
+            not isinstance(results, list)
+            or len(results) != len(batch)
+            or any(
+                not isinstance(result, dict)
+                or type(result.get("success")) is not bool
+                or not isinstance(result.get("contentItems"), list)
+                for result in results
+            )
+        ):
+            raise ValueError("只读批次回执不完整")
+        # 仅合并沙箱开销。协议应答、完成事件和计量仍按原始调用独立关联。
+        self.pending += b"".join(
+            _encode(id=rpc_id, result=result)
+            for rpc_id, result in zip(batch.values(), results, strict=True)
+        )
 
 
 def _exchange(
@@ -408,11 +468,11 @@ def _exchange(
     os.set_blocking(source.fileno(), False)
     os.set_blocking(target.fileno(), False)
     entries, lines = session.entries, session.lines
-    started = last = monotonic()
+    session.started = last = monotonic()
+    session.timeout = timeout
     has_warned = False
     while not session.events.has_completed:
-        if timeout is not None and monotonic() - started >= timeout:
-            raise subprocess.TimeoutExpired("codex", timeout)
+        session.check_timeout()
         chunk = source.read(READ_SIZE)
         if chunk:
             lines.feed(chunk)
@@ -435,6 +495,9 @@ def _exchange(
                 elapsed_ms=round(silent * 1000, 2),
             )
             has_warned = True
+        # 以首条请求定时，后续通知不断到达也不能延后本批的处理。
+        if session.queued_reads and monotonic() >= session.flush_at:
+            session.flush_reads()
         if session.pending:
             written = target.write(session.pending)
             if written:
