@@ -29,12 +29,12 @@ Get-Content -LiteralPath $log -Encoding UTF8 | ConvertFrom-Json |
 | Agent 生命周期 | 只根据 `agent.started` 的 `role` 确认实际调用。`agent.created` 和 `agent.reused` 只表示实例已准备好。多角色请求会先准备所有实例，再逐一调用 |
 | 模型 | `codex.requested` 的 `sandbox` 为请求的权限。`turn.completed` 记录 CLI 提供的 Token 用量。`model.completed` 和 `chain.completed` 分别给出模型与包含该模型的链耗时，两者有重叠 |
 | 工具 | `tool` 给出类型，`tool_name` 是可识别的工具名，`tool_action` 是可识别的命令操作。按请求、角色和可用的 `item_id` 对照 `tool.started`、`tool.completed`、`tool.failed`、`tool.unconfirmed`。部分工具只上报结束事件，结果未确认时不能推断成功 |
-| 失败原因 | 仅 `tool.failed` 记录 `failure_reason`。例如 `tool_name=uv`、`tool_action=uv run python -m pytest`、`failure_reason=权限不足`。没有匹配证据时写入「原因未识别」，旧记录缺少的字段不补写 |
+| 失败原因 | 仅 `tool.failed` 记录 `failure_reason`。例如 `tool_name=uv`、`tool_action=uv run python -m pytest`、`failure_reason=权限不足`。按 [rg 退出码约定](https://github.com/BurntSushi/ripgrep/blob/master/crates/core/flags/doc/template.rg.1)，仅对明确的单条 `rg`、退出码 1、汇总输出确认为空且无错误信息的事件标记「检索无匹配」。沿用 CLI 事件解析和命令词表，LangChain 回调无法获知子命令退出原因。保留原始失败事件，证据不足时写入「原因未识别」，旧记录不补写 |
 | 执行监测 | 在监测台事件日志中筛选 `execution.silent` 可查看静默告警。等级为 WARNING，`elapsed_ms` 为本段静默时长，每段只记录一次。进程仍在观察中。`stream.failed` 表示执行通道故障，`turn.failed` 表示本轮执行失败 |
 | 结果 | `execution.report` 是角色回执。`request.finished` 包含总耗时和[路由状态](../intent/README.md#结果与边界)。个别工具失败可能被后续操作解决，角色报告完成后仍需核对实际改动和测试 |
 | 原任务暂停与恢复 | `request.paused` 表示等待用户确认。`request.resumed` 使用原编号建立本次监测，不再重复 `request.started`。耗时按本次调用计算，日志不接收问题、答复或完整[任务快照](../development/README.md#原任务恢复) |
 | 原任务人工决定 | `request.supplemented`、`request.confirmed` 和 `request.cancelled` 分别记录补充、确认和取消后续步骤。确认事件的 `authorized` 区分只读规划和明确授权执行。日志不含补充正文或令牌，持久化操作顺序以任务库为准 |
-| 开发验证 | `agent.defects` 仅在校验缺陷证据字段及原开发编号后记录，`agent.repair.limit` 表示三轮后仍有缺陷。复用 WARNING、原编号和固定阶段说明，区分运行失败、回执无效和结果未知。角色生命周期无法提供这些业务结论，日志不写缺陷正文或修复指令 |
+| 开发验证 | `agent.defects` 仅在校验缺陷证据字段及原开发编号后记录。`agent.defects.repeated` 表示本批至少一项与本请求历史中的开发项编号和问题描述完全相同，每批最多记一次。`agent.repair.completed` 表示本轮全部修复回执收齐，仍待复测。`agent.repair.limit` 表示三轮后仍有缺陷。角色生命周期无法提供这些业务结论，日志只写固定说明，不记录交接、缺陷正文或修复指令 |
 
 ## 开发流程统计
 

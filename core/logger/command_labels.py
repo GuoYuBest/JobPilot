@@ -158,6 +158,24 @@ def _unwrap_shell(command: str) -> tuple[str | None, str]:
     return program, body
 
 
+def is_simple_search(command: object) -> bool:
+    """只认单独的 rg，不从管道、重定向、脚本或多个命令推断退出码归属。"""
+    if not isinstance(command, str) or len(command) > 4096:
+        return False
+    try:
+        shell, body = _unwrap_shell(command.strip())
+    except ValueError:
+        return False
+    if shell not in (None, "pwsh", "powershell"):
+        return False
+    return bool(
+        re.fullmatch(
+            r"""(?i)rg(?:\.exe)?(?:[ \t]+(?:[\w./:\\-]+|'[^'\r\n\x00]+'|"[\w ./:\\-]+"))+""",
+            body,
+        )
+    )
+
+
 def _identify_action(words: list[str]) -> str | None:
     if len(words) >= 3 and words[1] == "=" and re.fullmatch(r"\$[\w:]+", words[0]):
         if words[2].startswith(("'", '"')):

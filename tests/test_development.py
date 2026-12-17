@@ -120,17 +120,34 @@ def _set_replies(cli: Mock, *replies: str) -> None:
     cli.side_effect = respond
 
 
-def _completed(message: str) -> str:
+_HANDOFF = {
+    "change": "按城市筛选并保持接口兼容",
+    "verification": "模拟城市和无匹配用例通过",
+    "passed": True,
+    "root_cause": "未处理空集合",
+}
+
+
+def _completed(message: str, **handoff: object) -> str:
     return json.dumps(
         {
             "status": "completed",
             "message": message,
+            "handoff": {**_HANDOFF, **handoff},
             "reuse_review": {"checks": [_CHECK], "langchain_not_applicable_reason": None},
         }
     )
 
 
-_PASSED = json.dumps({**json.loads(_completed("独立测试通过")), "passed": True, "defects": []})
+_PASSED = json.dumps(
+    {
+        "status": "completed",
+        "message": "独立测试通过",
+        "passed": True,
+        "defects": [],
+        "reuse_review": {"checks": [_CHECK], "langchain_not_applicable_reason": None},
+    }
+)
 
 
 def _defects(*numbers: int, review: bool = False) -> str:
@@ -163,8 +180,10 @@ def _assert_permissions(cli: Mock, modes: list[str]) -> None:
         assert overrides == [f'default_permissions="{profiles[mode]}"']
 
 
-@pytest.mark.parametrize("contract", [IndependentTestReport, ReviewReport])
-def test_gate_schemas_require_all_cli_fields(contract: type[ReviewReport]) -> None:
+@pytest.mark.parametrize("contract", [IndependentTestReport, ReviewReport, ExecutionReport])
+def test_gate_schemas_require_all_cli_fields(
+    contract: type[ReviewReport | ExecutionReport],
+) -> None:
     schema = contract.model_json_schema(mode="serialization")
     for item in (schema, *schema["$defs"].values()):
         assert item["additionalProperties"] is False
@@ -263,6 +282,13 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role)
     prompt = cli.call_args_list[3 if is_development else 1].kwargs["input"].decode("utf-8")
     assert ROLE_PROMPTS[role] in prompt
     assert "reuse_review.checks" in prompt and "langchain_not_applicable_reason" in prompt
+    if sys.platform == "win32":
+        for (args,), options in cli.call_args_list:
+            has_tools = "shell_tool" not in args
+            writable = "workspace-write" in args
+            assert ('shell_environment_policy.set.UV_NO_CACHE="1"' in args) == writable
+            assert ('shell_environment_policy.set.GIT_OPTIONAL_LOCKS="0"' in args) == has_tools
+            assert ("Get-Content -LiteralPath" in options["input"].decode()) == has_tools
 
 
 def test_writes_do_not_persist_across_calls_to_same_agent(cli: Mock) -> None:
@@ -312,6 +338,12 @@ def test_explicit_rerun_cannot_replay_cached_execution(cli: Mock) -> None:
         ('{"status":"failed","message":"测试未通过","reuse_review":null}', "error"),
         ('{"status":"completed","message":"已完成并检查复用"}', "error"),
         ('{"status":"completed","message":"已完成","reuse_review":null}', "error"),
+        (json.dumps({**json.loads(_completed("完成")), "handoff": None}), "error"),
+        (_completed("完成", passed=False), "error"),
+        (_completed("完成", passed="true"), "error"),
+        (_completed("完成", verification="待补充"), "error"),
+        (_completed("完成", change="甲" * 513), "error"),
+        (_completed("完成", execute=True), "error"),
         (_completed(" "), "error"),
         (_completed("已完成")[:-1], "error"),
         ("不完整的回执", "error"),
@@ -1061,7 +1093,7 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
     assert all("private-receipt" not in p for p in prompts)
     for prompt, number in zip(prompts[3:7], (4, 2, 3, 1), strict=True):
         for i, task in enumerate(tasks, 1):
-            # 测试只补充允许定位缺陷的开发项编号、角色和标题。
+            # 前置交接不转发前置任务原文，测试按每个开发项核对。
             assert (str(task["title"]) in prompt) is (i == number or number == 1)
     assert '"development"' not in prompts[3] and '"development"' in prompts[6]
     assert '"development"' in prompts[7] and "private-test" not in prompts[7]
@@ -1547,6 +1579,16 @@ def interrupted_task(cli: Mock, monkeypatch: pytest.MonkeyPatch) -> DevelopmentT
     return saved
 
 
+def test_legacy_state_without_handoff_remains_readable(interrupted_task: DevelopmentTask) -> None:
+    saved = interrupted_task.state
+    data = json.loads(saved.model_dump_json())
+    del data["reports"][0]["handoff"]
+    restored = type(saved).model_validate_json(json.dumps(data))
+    assert restored.task_id == 1 and restored.completed_ids == (2,)
+    report = restored.reports[0]
+    assert isinstance(report, ExecutionReport) and report.handoff is None
+
+
 def test_resume_rebuilds_reports_after_restart_without_replaying_completed_tasks(
     cli: Mock, tmp_path: Path, interrupted_task: DevelopmentTask
 ) -> None:
@@ -1967,19 +2009,25 @@ def test_independent_test_and_review_share_rounds_and_retest_all(
     cli: Mock, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     backend, frontend, tester = Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER, Role.TEST_ENGINEER
-    second = {**_BACKEND_TASK, "title": "校验页面", "role": frontend, "dependsOn": [1]}
+    second = {
+        **_BACKEND_TASK,
+        "title": "校验页面",
+        "role": frontend,
+        "dependsOn": [1],
+        "acceptance": "private-page-criterion",
+    }
     test = {**_BACKEND_TASK, "role": tester, "dependsOn": [1, 2]}
     _set_replies(
         cli,
         _decision("execution", backend, frontend),
         json.dumps(_DOCUMENT),
         _plan(_BACKEND_TASK, second, test, {**test, "title": "回归校验"}),
-        _completed("接口完成"),
-        _completed("页面完成"),
+        _completed("接口完成", change="private-first-change", root_cause=None),
+        _completed("页面完成", change="private-other-change", root_cause=None),
         _PASSED,
         _defects(2, 1, 1),
-        _completed("接口修复"),
-        _completed("页面修复"),
+        _completed("接口修复", change="private-new-api", root_cause="private-api-cause"),
+        _completed("页面修复", change="private-new-page", root_cause="private-page-cause"),
         _PASSED,
         _PASSED,
         _defects(2, review=True),
@@ -2007,6 +2055,19 @@ def test_independent_test_and_review_share_rounds_and_retest_all(
         all(f"private-bug-{i}" in prompts[7] for i in (1, 2)) and "private-bug-0" not in prompts[7]
     )
     assert "private-bug-0" in prompts[8] and "private-bug-1" not in prompts[8]
+    assert "private-first-change" in prompts[4] and "接口完成" not in prompts[4]
+    assert '"acceptance_ref": "task.acceptance"' in prompts[5]
+    assert "private-page-criterion" not in prompts[3]
+    for index in (5, 6, 9, 10, 11, 13, 14, 15):
+        assert "private-page-criterion" in prompts[index]
+        assert "private-first-change" not in prompts[index]
+        assert "private-new-api" not in prompts[index]
+    assert "private-new-api" in prompts[8] and "private-first-change" not in prompts[8]
+    assert '"repair_history"' not in prompts[8]
+    assert '"repair_history"' in prompts[12] and "private-new-page" in prompts[12]
+    assert "private-page-cause" in prompts[12] and "private-api-cause" not in prompts[12]
+    assert "private-bug-1" not in prompts[12] and "private-other-change" not in prompts[12]
+    assert "private-new-api" in prompts[12]
     assert all("private-bug-" not in p for i, p in enumerate(prompts) if i not in (7, 8, 12))
     assert all("private-finding" not in p for p in prompts)
     _assert_permissions(
@@ -2025,6 +2086,8 @@ def test_independent_test_and_review_share_rounds_and_retest_all(
         (tester, "WARNING"),
         (Role.CODE_REVIEWER, "WARNING"),
     ]
+    assert sum(e.event == "agent.repair.completed" for e in events) == 2
+    assert sum(e.event == "agent.defects.repeated" for e in events) == 1
     assert [e.role for e in events if e.event == "agent.started"][2:] == [
         backend,
         frontend,
@@ -2114,6 +2177,33 @@ def test_third_repair_stops_on_same_task_and_cannot_be_reauthorized(
     cli.assert_not_called()
 
 
+def test_limit_past_descriptions_but_keep_current_defects_complete(cli: Mock) -> None:
+    previous = json.loads(_defects(1, 1))
+    previous["defects"][0]["problem"] = "A" * 1024
+    current = json.loads(_defects(1, 1))
+    current["defects"][0]["problem"] = "B" * 1024
+    current["defects"][1]["problem"] = "C" * 1024
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("初次开发", root_cause=None),
+        json.dumps(previous),
+        _completed("修复一次"),
+        json.dumps(current),
+        _completed("修复两次"),
+        _PASSED,
+        _AUDIT,
+    )
+    result = run_development(ChatRequest(text="修正筛选逻辑"), execute=True)
+    assert result.status == "routed"
+    prompt = cli.call_args_list[7].kwargs["input"].decode()
+    assert '"omitted": 1' in prompt and "private-bug-1" not in prompt
+    assert all(letter * 1024 in prompt for letter in "ABC")
+    assert "private-proof-1" in prompt
+
+
 def test_restart_between_repairs_preserves_evidence_and_skips_completed_fixes(
     cli: Mock,
     monkeypatch: pytest.MonkeyPatch,
@@ -2189,7 +2279,9 @@ def test_only_confirmed_test_defects_can_start_repairs(
     assert saved.state.review is None and cli.call_count == 5
 
 
-@pytest.mark.parametrize("failure", ["invalid", "blocked", "timeout", "monitor", "stream", "lost"])
+@pytest.mark.parametrize(
+    "failure", ["invalid", "no_cause", "blocked", "timeout", "monitor", "stream", "lost"]
+)
 def test_repair_exception_stops_without_charging_a_round(
     cli: Mock,
     failure: str,
@@ -2202,9 +2294,11 @@ def test_repair_exception_stops_without_charging_a_round(
         _development_plan(_BACKEND_TASK),
         _completed("开发完成"),
         _defects(1),
-        {"invalid": _defects(1), "blocked": '{"status":"blocked","message":"受限"}'}.get(
-            failure, _completed("修复完成")
-        ),
+        {
+            "invalid": _defects(1),
+            "no_cause": _completed("修复完成", root_cause=None),
+            "blocked": '{"status":"blocked","message":"受限"}',
+        }.get(failure, _completed("修复完成")),
     )
     respond = cli.side_effect
 
@@ -2229,6 +2323,7 @@ def test_repair_exception_stops_without_charging_a_round(
         saved.state.stop_reason
         == {
             "invalid": "invalid_receipt",
+            "no_cause": "invalid_receipt",
             "blocked": "agent_error",
             "timeout": "agent_error",
             "monitor": "monitor_interrupted",

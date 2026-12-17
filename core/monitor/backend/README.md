@@ -72,6 +72,7 @@
 | `agent.plan.failed`、`agent.review.invalid` | 分别表示需求、任务或审查回执校验失败，不展示答复原文 |
 | `agent.plan.blocked`、`agent.review.blocked`、`agent.review.failed` | 分别表示需求受阻、缺少审查条件或审查执行失败，按返回结果停止流程 |
 | `agent.defects`、`agent.repair.limit` | 独立测试或审查明确报告代码缺陷、三轮修复用尽后暂停。均仅给出固定说明，缺陷内容保留在原任务库 |
+| `agent.defects.repeated`、`agent.repair.completed` | 本批存在同一开发项的问题描述重复、本轮修复回执收齐。均只返回固定说明，不表示已经复测通过 |
 | `execution.silent` | 授权执行仍在观察，`role` 标识角色，`elapsed_ms` 为本段静默时长。可在事件日志筛选 WARNING |
 | `stream.failed` | 授权执行的输入或事件通道中断。与跳过单条坏事件的 `stream.warning` 分开显示 |
 | `tool.started`、`tool.completed`、`tool.failed`、`tool.unconfirmed` | `tool` 是工具类型，`tool_name` 是可核实的程序名或工具名，例如 `git`、`read_file`。按事件区分开始、完成、失败、结果未确认，保留可用的 `item_id`、`exit_code` 和 `file_count` |

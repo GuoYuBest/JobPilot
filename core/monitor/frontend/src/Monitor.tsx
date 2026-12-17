@@ -15,7 +15,7 @@ import {
 } from 'lucide-react'
 import { History } from './History'
 import { DevelopmentProgress } from './DevelopmentProgress'
-import { CopyId, Details, Metrics, RequestOverview, StatePill } from './Details'
+import { CopyId, Details, Metrics, Quality, RequestOverview, StatePill } from './Details'
 import FlowPanel from './FlowPanel'
 import { LogPanel, allLogs, type LogFilter } from './LogPanel'
 import { entryName, exportLog } from './labels'
@@ -29,7 +29,7 @@ import { useTaskRead } from './use-task-read'
 import type { Workflow } from './workflow'
 import mark from '../mark.svg'
 
-function RequestView({ trace, workflow }: { trace: Trace; workflow?: Workflow | null }) {
+function RequestView({ trace, traces, workflow }: { trace: Trace; traces: Trace[]; workflow?: Workflow | null }) {
   const [active, select] = useState<string>()
   const [modes, setModes] = useState<GroupModes>({})
   const [filters, setFilters] = useState(allLogs)
@@ -60,6 +60,7 @@ function RequestView({ trace, workflow }: { trace: Trace; workflow?: Workflow | 
       <RequestOverview trace={trace} />
       <DevelopmentProgress trace={trace} workflow={workflow} />
       <Metrics trace={trace} onErrors={() => showLogs({ level: 'errors', query: '' })} />
+      <Quality key={trace.id} trace={trace} traces={traces} />
       <div className="workspace">
         <FlowPanel
           trace={trace}
@@ -248,7 +249,7 @@ export function Monitor() {
               />
             )}
             {trace ? (
-              <RequestView trace={trace} workflow={data.workflows.get(trace.id)} />
+              <RequestView trace={trace} traces={traces} workflow={data.workflows.get(trace.id)} />
             ) : (
               <div className="notice">当前日志窗口没有此任务的事件，仅显示已保存的任务资料。</div>
             )}

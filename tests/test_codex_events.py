@@ -217,6 +217,29 @@ def test_command_actions_keep_only_known_operations(command: str, action: str | 
         ({"aggregated_output": "private", "command": "rg 'permission denied'"}, "原因未识别"),
         ({"error": {"message": ["private"]}, "stderr": False}, "原因未识别"),
         ({"exit_code": 1, "status": "completed"}, "原因未识别"),
+        (
+            {"command": "rg -n -F -- 'private' core", "exit_code": 1, "aggregated_output": ""},
+            "检索无匹配",
+        ),
+        (
+            {
+                "command": "pwsh -Command 'rg private tests'",
+                "exit_code": 1,
+                "aggregated_output": "",
+            },
+            "检索无匹配",
+        ),
+        ({"command": "rg private", "exit_code": 1}, "原因未识别"),
+        ({"command": "rg private", "exit_code": 2, "aggregated_output": ""}, "原因未识别"),
+        (
+            {"command": "rg private; git status", "exit_code": 1, "aggregated_output": ""},
+            "原因未识别",
+        ),
+        ({"command": "rg private | python", "exit_code": 1, "aggregated_output": ""}, "原因未识别"),
+        (
+            {"command": "rg private", "exit_code": 1, "aggregated_output": "", "stderr": "EACCES"},
+            "权限不足",
+        ),
     ],
 )
 def test_failure_reasons_are_classified_without_forwarding_tool_text(

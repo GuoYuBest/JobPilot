@@ -511,6 +511,45 @@ main > * {
   background: var(--wash);
   color: var(--tone);
 }
+.quality {
+  padding: 11px 16px;
+  font-size: 13px;
+  overflow-x: auto;
+}
+.quality summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.quality summary span,
+.quality summary b {
+  margin-left: 18px;
+}
+.quality summary b {
+  color: var(--primary);
+}
+.quality summary span,
+.quality p {
+  font-weight: 400;
+  color: var(--sub);
+}
+.quality p {
+  margin: 10px 0 0;
+}
+.quality table {
+  width: 100%;
+  margin-top: 10px;
+  border-collapse: collapse;
+}
+.quality th,
+.quality td {
+  text-align: right;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+  padding: 6px 8px;
+}
+.quality :is(th, td):nth-child(-n+2) {
+  text-align: left;
+}
 .metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

@@ -11,7 +11,13 @@ from core.roles import Role
 from .development_flow import DevelopmentFlow
 from .execution_report import ExecutionReport
 from .task_state import RepairBatch, TaskRecorder, TaskState
-from .work_plan import MAX_REPAIR_ROUNDS, IndependentTestReport, ReviewReport, TaskBreakdown
+from .work_plan import (
+    DEVELOPERS,
+    MAX_REPAIR_ROUNDS,
+    IndependentTestReport,
+    ReviewReport,
+    TaskBreakdown,
+)
 
 type Step = Literal["task", "test", "repair", "review"]
 type Report = ExecutionReport | ReviewReport
@@ -32,6 +38,11 @@ def read_report(
             report.repair_ids(plan)
         else:
             report = ExecutionReport.model_validate_json(reply)
+            if role in DEVELOPERS and report.status == "completed":
+                if not report.handoff or not report.handoff.passed:
+                    raise ValueError("开发完成须提交已通过的针对性自检依据")
+                if step == "repair" and not report.handoff.root_cause:
+                    raise ValueError("修复完成须说明缺陷根因")
     except ValueError:
         log_event(
             "agent.review.invalid" if step == "review" else "execution.invalid",
@@ -81,20 +92,77 @@ def _saved_reports(state: TaskState, plan: TaskBreakdown) -> Iterator[tuple[int 
         yield None, state.review
 
 
+def _add_development_context(
+    material: dict[str, object], state: TaskState, plan: TaskBreakdown, number: int
+) -> None:
+    """只引用同一任务已确认的直接前置结果和本项历次修复，当前缺陷单独完整传递。"""
+    dependencies = plan.tasks[number - 1].depends_on
+    latest: dict[int, ExecutionReport] = {
+        i: report
+        for i, report in zip(plan.developer_ids, state.reports, strict=False)
+        if isinstance(report, ExecutionReport) and report.status == "completed"
+    }
+    history = []
+    for index, batch in enumerate(state.batches, 1):
+        targets = batch.finding.repair_ids(plan)
+        for target, fix in zip(targets, batch.fixes, strict=False):
+            if fix.status != "completed":
+                continue
+            latest[target] = fix
+            if target == number:
+                problems = [d.problem for d in batch.finding.defects if d.task_id == number]
+                # 历史只供比对。保留完整问题，不把 32 条长描述再次全部塞进当前输入。
+                shown: list[str] = []
+                remaining = 1024
+                for problem in problems:
+                    if len(problem) > remaining:
+                        break
+                    shown.append(problem)
+                    remaining -= len(problem)
+                history.append(
+                    {
+                        "round": index,
+                        "problems": shown,
+                        "omitted": len(problems) - len(shown),
+                        "fix": fix.handoff.model_dump() if fix.handoff else None,
+                    }
+                )
+    if dependencies:
+        material["dependencies"] = [
+            {"id": i, "change": note.change, "verification": note.verification}
+            for i in dependencies
+            if i in latest and (note := latest[i].handoff) and note.passed
+        ]
+    if history:
+        material["repair_history"] = history
+
+
 def _next_step(state: TaskState, plan: TaskBreakdown) -> tuple[Role, Step, dict[str, object]]:
     assert state.document is not None
     number = state.task_id
     material: dict[str, object] = {"document": state.document.model_dump()}
     is_independent_test = number in plan.test_ids and bool(plan.developer_ids)
     if number is None or is_independent_test:
-        material["development"] = [
-            {"id": i, "title": plan.tasks[i - 1].title, "role": plan.tasks[i - 1].role}
-            for i in plan.developer_ids
-        ]
+        criteria = {state.document.acceptance: "document.acceptance"}
+        if number is not None:
+            criteria[plan.tasks[number - 1].acceptance] = "task.acceptance"
+        development = []
+        for i in plan.developer_ids:
+            item = plan.tasks[i - 1]
+            detail: dict[str, object] = {"id": i, "title": item.title, "role": item.role}
+            if item.acceptance in criteria:
+                detail["acceptance_ref"] = criteria[item.acceptance]
+            else:
+                detail["acceptance"] = item.acceptance
+                criteria[item.acceptance] = f"T{i}.acceptance"
+            development.append(detail)
+        material["development"] = development
     if number is None:
         return Role.CODE_REVIEWER, "review", material
     task = plan.tasks[number - 1]
     material.update(id=number, task=task.model_dump(by_alias=True))
+    if task.role in DEVELOPERS:
+        _add_development_context(material, state, plan, number)
     if state.pending_fixes:
         material["round"] = state.repair_rounds + 1
         material["defects"] = [
@@ -169,7 +237,7 @@ def run_plan(
             if recorder:
                 recorder.save(status="unconfirmed", stop_reason="invalid_receipt")
             flow.stop("failed", Note.INVALID)
-            return "error", "缺陷归属、执行回执或复用依据无效。请核查已有改动，勿自动重试。"
+            return "error", "缺陷归属、执行回执、自检或复用依据无效。请核查已有改动，勿自动重试。"
         collect(number, report)
         changes = _changes(state, plan, step, report)
         if not is_request_tracked(request_id):
@@ -186,6 +254,20 @@ def run_plan(
             state = recorder.state
         else:
             state = state.model_copy(update=changes)
+        if "repair_rounds" in changes:
+            log_event("agent.repair.completed", "本轮修复回执已收齐，待重新验证", role=role)
+        if (
+            isinstance(report, ReviewReport)
+            and report.status == "defects"
+            and len(state.batches) > 1
+        ):
+            previous = {
+                (item.task_id, item.problem)
+                for batch in state.batches[:-1]
+                for item in batch.finding.defects
+            }
+            if any((item.task_id, item.problem) in previous for item in report.defects):
+                log_event("agent.defects.repeated", "同一开发项再次报告相同问题描述", role=role)
         if state.needs_intervention:
             log_event(
                 "agent.repair.limit", "三轮修复后仍有缺陷，等待人工介入", level=logging.WARNING

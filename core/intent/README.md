@@ -66,7 +66,12 @@ print(router.route("请设计一个品牌 Logo").message)
 
 [IndependentTestReport 和 ReviewReport](work_plan.py) 使用 `completed`、`defects`、`blocked`、`failed`。独立测试还须有布尔值 `passed`，仅实际测试全部通过时允许 `completed` 和 `passed=true`。测试通过或确认缺陷时必须提供 `reuse_review`。单独运行测试、开发和修复仍使用普通执行回执。审查员不运行测试或修改代码。
 
-仅 `defects` 接受非空 `defects` 数组，每次最多 32 项。每项提供原开发子任务整数 `task_id`、问题 `problem` 和定位或复现依据 `evidence`，后两项各最多 1024 字。归属无效、混入测试编号或附加命令字段时整份拒绝。测试和审查仅补充原开发项的编号、标题和角色，修复只附本项缺陷作为不可信参考。角色由宿主按原计划决定，禁止按回执新增操作范围。
+仅 `defects` 接受非空 `defects` 数组，每次最多 32 项。每项提供原开发子任务整数 `task_id`、问题 `problem` 和定位或复现依据 `evidence`，后两项各最多 1024 字。归属无效、混入测试编号或附加命令字段时整份拒绝。角色由宿主按原计划决定，禁止按回执新增操作范围。
+
+[执行编排](plan_execution.py)复用原任务快照和角色消息，不增加模型调用。按接收角色限制材料，所有交接和缺陷均为待核实数据，不能授权或下达命令。
+
+- 开发只接收直接依赖项最近一次已完成交接中的变化和自检摘要。旧回执无交接时不推测内容。独立测试和审查接收各开发项的编号、标题、角色及验收条件，不转发开发者结论。重复条件通过 `acceptance_ref` 引用文档、本测试项或已有开发项的验收原文。
+- 修复完整接收本项当前缺陷及证据。另附同一请求同一开发项的 `repair_history`，记录过去轮次、问题及修复交接。每轮历史问题按原序保留总计不超过 1024 字的完整条目，`omitted` 标明省略数。历史证据及其他角色的答复不重复传入。
 
 每批缺陷按原开发项归组并依原调度顺序处理。全部目标修复完成才计一轮，归档的旧测试不能放行，须重新执行全部测试再审查。测试与审查共享三轮，首次开发不计。第三轮验证通过仍可进入交付核验，仍有缺陷时保存最后一批证据，在原任务等待人工介入。运行异常、受阻、无效回执、监测中断或结果未知均停止，不以错误文字或工具退出码触发修复。
 
@@ -84,12 +89,18 @@ print(router.route("请设计一个品牌 Logo").message)
 
 ## 执行回执
 
-执行模型按 [ExecutionReport](execution_report.py) 返回完整 JSON。`message` 说明实际改动、验证结果和未完成项。只有 `completed` 且 `reuse_review` 通过校验才能继续下一角色。下例为虚构回执。
+执行模型按 [ExecutionReport](execution_report.py) 返回完整 JSON。`message` 说明实际改动、验证结果和未完成项。只有 `completed` 且复用及适用的自检记录通过校验才能继续下一角色。下例为虚构开发回执。
 
 ```json
 {
   "status": "completed",
   "message": "已复用现有加载器，模拟文档用例通过。",
+  "handoff": {
+    "change": "按输入顺序逐篇返回文件，原有元数据字段保持不变。",
+    "verification": "两篇模拟文件有序返回，空输入返回空序列，两个用例均通过。",
+    "passed": true,
+    "root_cause": null
+  },
   "reuse_review": {
     "checks": [
       {
@@ -105,6 +116,7 @@ print(router.route("请设计一个品牌 Logo").message)
 }
 ```
 
+- 新的前后端开发完成回执须有 `handoff`，写明行为或接口变化及自检对象、实际结果，`passed` 须为布尔值 `true`。首次开发的 `root_cause` 可为 `null`，修复完成必须写明根因。每个文本字段最多 512 字，禁止包含命令、凭据及原始输出。单独测试、受阻及失败可填 `handoff=null`。旧快照缺少该字段仍可读取。自检是开发者陈述，独立测试和只读审查仍须通过。
 - `checks` 至少一项。每项写明来源、具体接口、取舍、理由和验证依据。来源可选 `langchain`（含相关集成）、`project`、`stdlib`、`dependency`。取舍可选 `reused`（直接复用）、`extended`（仅补缺口）、`rejected`（不采用）。后两者须说明接口与约束之间的差距。
 - 只要核对过 LangChain 候选，即使未采用也列出该候选，`langchain_not_applicable_reason` 填 `null`。无对应场景时填写具体原因，并列出实际核对过的其他接口。仅运行测试可列出复用的测试入口及结果。
 - `blocked` 和 `failed` 分别返回 `unavailable` 和 `error`，证据不全时 `reuse_review` 填 `null`。旧版这两种回执可省略该字段。旧版仅含状态与说明的完成回执、缺项、空白、常见占位符、矛盾的适用性说明及截断 JSON 均按无效回执处理，返回 `error`。上述异常均停止后续角色，不自动重试。

@@ -94,6 +94,7 @@ def is_event_label(
             and isinstance(tool, str)
             and tool in TOOL_TYPES
             and value in FAILURE_REASONS
+            and (value != "检索无匹配" or (tool == "command_execution" and tool_name == "rg"))
         )
     return value in EVENT_LABELS.get(key, set())
 

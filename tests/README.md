@@ -44,6 +44,8 @@
 
 [开发入口测试](test_development.py)通过实际 LangChain 路由和 Agent，模拟 Codex CLI 子进程，验证 UTF-8 输入、模型选择、角色授权、沙箱参数、回执校验、缓存隔离、递归保护、超时和日志脱敏。单元测试不使用真实登录，也不证明当前机器允许写入工作区。
 
+交接和返工场景覆盖新开发自检、旧快照兼容、修复根因、直接依赖、历史长度上限、重复问题与本轮证据完整性。用[事件测试](test_codex_events.py)和[监测接口测试](test_monitor_api.py)核对无匹配、命令组合、权限错误和标签归属。在 [监测前端](../core/monitor/frontend/README.md) 执行 `npm test` 验证分类及首轮通过率。
+
 [需求和任务测试](test_work_plan.py)覆盖[验收案例](../core/intent/README.md#需求验收案例)的正常、边界、失败、等价表述和相反意图，检查缺项、重复条件、占位符、越权字段、编号后长度和旧文档兼容性。[开发入口测试](test_development.py)核对新契约只在分析时启用，案例随文档传至拆分、开发、测试和审查，文档无效时不启动开发。
 
 以上测试及[监测接口测试](test_monitor_api.py)还覆盖待澄清与冲突、优先级与循环依赖、角色范围、同角色多任务、回执核对、只读审查、失败停机、流程摘要隔离及 SSE 增量与重连。运行 `uv run --locked pytest tests/test_work_plan.py tests/test_development.py tests/test_intent_router.py tests/test_role_agents.py tests/test_monitor_api.py`。模拟 CLI 与进程内接口测试无法验证真实模型质量、沙箱权限或浏览器呈现。

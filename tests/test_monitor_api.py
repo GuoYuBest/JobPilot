@@ -252,6 +252,16 @@ def test_monitor_replays_only_safe_diagnostics_from_codex(
     assert failed["level"] == "ERROR" and failed["exit_code"] == 1
 
 
+def test_no_match_is_only_valid_for_rg_failures() -> None:
+    labels = {"tool": "command_execution", "failure_reason": "检索无匹配"}
+    row = MonitorEvent.model_validate_json(_line("tool.failed", **labels, tool_name="rg"))
+    assert row.failure_reason == "检索无匹配"
+    with pytest.raises(ValueError):
+        MonitorEvent.model_validate_json(_line("tool.failed", **labels, tool_name="git"))
+    with pytest.raises(ValueError):
+        MonitorEvent.model_validate_json(_line("tool.completed", **labels, tool_name="rg"))
+
+
 def test_monitor_rejects_modified_diagnostics_and_preserves_legacy_failures(tmp_path: Path) -> None:
     labels = {"tool": "command_execution", "tool_name": "git"}
     (tmp_path / "llm.jsonl").write_bytes(

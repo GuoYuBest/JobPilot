@@ -2,7 +2,7 @@
 
 import re
 
-from .command_labels import COMMAND_NAMES, parse_command
+from .command_labels import COMMAND_NAMES, is_simple_search, parse_command
 
 # 只概括诉求，不能用于判断授权、角色或执行结果。
 _ACTIONS = {
@@ -258,8 +258,9 @@ _FAILURE_PATTERNS = {
     "补丁应用失败": r"failed to apply patch|apply_patch verification failed|patch does not apply",
 }
 _INTERRUPTED = "调用已中断"
+_NO_MATCH = "检索无匹配"
 _UNKNOWN_FAILURE = "原因未识别"
-FAILURE_REASONS = frozenset((*_FAILURE_PATTERNS, _INTERRUPTED, _UNKNOWN_FAILURE))
+FAILURE_REASONS = frozenset((*_FAILURE_PATTERNS, _INTERRUPTED, _NO_MATCH, _UNKNOWN_FAILURE))
 
 
 def classify_tool_failure(item: dict[str, object]) -> str:
@@ -272,6 +273,17 @@ def classify_tool_failure(item: dict[str, object]) -> str:
     )
     if item.get("type") == "command_execution":
         diagnostics += (item.get("stderr"), item.get("aggregated_output"))
+        if (
+            type(item.get("exit_code")) is int
+            and item["exit_code"] == 1
+            and error is None
+            and item.get("status") in ("completed", "failed")
+            and item.get("aggregated_output") == ""
+            and item.get("stderr") in (None, "")
+            and item.get("stdout") in (None, "")
+            and is_simple_search(item.get("command"))
+        ):
+            return _NO_MATCH
     for value in diagnostics:
         if isinstance(value, str):
             tail = value[-4096:].casefold()

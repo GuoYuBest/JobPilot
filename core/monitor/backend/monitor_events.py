@@ -52,6 +52,8 @@ _MESSAGES = {
     "agent.review.blocked": "只读审查缺少核对条件",
     "agent.review.failed": "只读审查执行失败，已停止",
     "agent.defects": "确认代码缺陷，已记录对应开发子任务",
+    "agent.defects.repeated": "同一开发项再次报告相同问题描述",
+    "agent.repair.completed": "本轮修复回执已收齐，待重新验证",
     "agent.repair.limit": "三轮修复后仍有代码缺陷，等待人工介入",
     "model.completed": "模型调用完成",
     "model.failed": "模型调用失败",

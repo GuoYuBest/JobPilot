@@ -24,6 +24,7 @@ import {
   intentName,
   resultTitle,
   roleList,
+  roleName,
   sandboxName,
   stateText,
   statusName,
@@ -34,6 +35,7 @@ import {
   toolType,
 } from './labels'
 import type { Step, Trace } from './trace'
+import { firstPass, rework, toolQuality } from './quality'
 
 export function CopyId({ id }: { id: string }) {
   const [state, setState] = useState('')
@@ -96,6 +98,56 @@ export function RequestOverview({ trace }: { trace: Trace }) {
         </div>
       )}
     </dl>
+  )
+}
+
+function rate(count: number, total: number) {
+  return total ? ((count / total) * 100).toFixed(1) + '%' : '—'
+}
+
+export function Quality({ trace, traces }: { trace: Trace; traces: Trace[] }) {
+  const { total, groups } = toolQuality(trace)
+  const repair = rework(trace)
+  if (!groups.length && !repair.returned) return null
+  const first = firstPass(traces)
+  return (
+    <details className="quality panel">
+      <summary>
+        工具与返工分析
+        <span>已确认 {total.finished} 次 · 已识别异常 {total.errors} 次 · 校验未通过 {total.checks} 次</span>
+        {repair.returned > 0 && <b>缺陷退回 {repair.returned} 次</b>}
+      </summary>
+      {groups.length > 0 && (
+        <table aria-label="当前请求工具结果">
+          <thead>
+            <tr>
+              {['调用角色', '工具', '已确认', '已识别异常', '异常占比', '校验未通过', '检索无匹配', '原因未知', '待确认'].map(
+                label => <th key={label}>{label}</th>
+              )}
+            </tr>
+          </thead>
+          <tbody>
+            {groups.map(row => (
+              <tr key={[row.role, row.name].join('/')}>
+                <td>{roleName(row.role)}</td><td>{row.name}</td><td>{row.finished}</td>
+                <td>{row.errors}</td><td>{rate(row.errors, row.finished)}</td><td>{row.checks}</td>
+                <td>{row.empty}</td><td>{row.unknown}</td><td>{row.pending}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      <p>异常占比按已确认调用计算，单列校验失败、无匹配和原因未知。进行中或未确认的调用不计入分母。原始日志保持不变。</p>
+      {(repair.returned > 0 || repair.rounds > 0) && (
+        <p>
+          本请求可见记录 · 修复完成 {repair.rounds || '—'} 轮 · 同项问题描述重复 {repair.repeated || '—'} 批
+          {repair.returned > 0 && <> · 首次退回后模型累计 {duration(repair.elapsedMs)} · {formatCount(repair.tokens)} Token（含复测及审查）</>}
+        </p>
+      )}
+      {first.total > 0 && (
+        <p>当前日志窗口 · 开发首轮通过 {first.passed}/{first.total}（{rate(first.passed, first.total)}）。仅统计有开始记录且已退回或审查通过的开发请求。</p>
+      )}
+    </details>
   )
 }
 

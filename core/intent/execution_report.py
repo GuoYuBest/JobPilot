@@ -57,6 +57,16 @@ class ReuseReview(BaseModel):
         return self
 
 
+class DevelopmentHandoff(BaseModel):
+    """供依赖项核对的行为变化及自检结果，不传递整份开发答复。"""
+
+    model_config = ConfigDict(**_REPORT_CONFIG, strict=True, frozen=True, str_max_length=512)
+    change: Evidence
+    verification: Evidence
+    passed: bool
+    root_cause: Evidence | None
+
+
 class ExecutionReport(BaseModel):
     """角色必须明确报告执行结果。CLI 正常退出只表示它完成了回答。"""
 
@@ -65,6 +75,8 @@ class ExecutionReport(BaseModel):
     status: Literal["completed", "blocked", "failed"]
     message: str
     reuse_review: ReuseReview | None = Field(default_factory=lambda: None)
+    # 已保存的旧回执没有交接记录。只在接收新开发回执时核对本轮要求。
+    handoff: DevelopmentHandoff | None = Field(default_factory=lambda: None)
 
     @model_validator(mode="after")
     def validate_completion(self) -> Self:
