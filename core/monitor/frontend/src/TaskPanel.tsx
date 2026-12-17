@@ -8,12 +8,14 @@ import {
   makeDecision,
   readTask,
   sendDecision,
+  stopReasons,
   taskPhases,
   taskStatuses,
   type DecisionAction,
   type TaskView,
 } from './task-api'
 import { useTaskRead } from './use-task-read'
+import type { Trace } from './trace'
 import type { Workflow } from './workflow'
 import './task-panel.css'
 
@@ -171,9 +173,23 @@ function DecisionTimeline({ task }: { task: TaskView }) {
   )
 }
 
-type Props = { id: string; connection: string; pin: () => void; hidden: boolean }
+type Props = { id: string; connection: string; pin: () => void; hidden: boolean; trace?: Trace }
 
-export function TaskPanel({ id, connection, pin, hidden }: Props) {
+function receiptNotice(task: TaskView, trace?: Trace) {
+  // 接口也用 unknown_result 表示执行期间尚未提交回执，不能据此断言已停止。
+  if (task.stop_reason && task.stop_reason !== 'unknown_result')
+    return stopReasons[task.stop_reason] + '。请核对已有回执和工作区，勿重复执行。'
+  const step = task.task_id ? 'T' + task.task_id : taskPhases[task.phase]
+  if (trace?.idleSince) {
+    const time = trace.idleSince.slice(0, 19).replace('T', ' ')
+    return step + ' 尚无本轮完成回执。最后活动于 ' + time +
+      '，已超过 5 分钟没有新进展。请核对原进程和工作区，勿重复执行。'
+  }
+  if (trace?.state === 'running') return null
+  return step + ' 的执行结果尚未确认。请核对原任务和工作区，勿重复执行。'
+}
+
+export function TaskPanel({ id, connection, pin, hidden, trace }: Props) {
   const [submitting, setSubmitting] = useState(false)
   const [feedback, setFeedback] = useState<{ error: boolean; text: string }>()
   const [confirmedRevision, setConfirmedRevision] = useState<number>()
@@ -182,6 +198,10 @@ export function TaskPanel({ id, connection, pin, hidden }: Props) {
   const { data: task, failed, loading, refresh } = useTaskRead(read, pollDelay, connection, submitting || hidden)
   // 202 后短暂的 ready 仍可能允许 confirm，不能让连续点击再次启动规划。
   const confirming = task?.status === 'ready' && task.revision === confirmedRevision
+  const unconfirmed = task?.status === 'unconfirmed' && !failed
+  const notice = unconfirmed
+    ? receiptNotice(task, connection === 'connected' && trace?.id === id ? trace : undefined)
+    : undefined
   function reload() {
     setFeedback(undefined)
     setConfirmedRevision(undefined)
@@ -218,12 +238,12 @@ export function TaskPanel({ id, connection, pin, hidden }: Props) {
           <ClipboardList />
           {task?.delivery_commit
             ? '已核验交付 · ' + task.delivery_commit.slice(0, 8)
-            : task ? taskStatuses[task.status] : '原任务进度'}
+            : notice === null ? '等待当前步骤回执' : task ? taskStatuses[task.status] : '原任务进度'}
         </h2>
         {task && (
           <span>
             第 {task.revision} 版 · {taskPhases[task.phase]}
-            {task.task_id && ' T' + task.task_id} · 修复轮次 {task.repair_rounds} / 3
+            {task.task_id && ' T' + task.task_id} · 已完成修复 {task.repair_rounds} / 3 轮
           </span>
         )}
         <button className="link" disabled={loading || submitting} onClick={reload}>
@@ -254,9 +274,7 @@ export function TaskPanel({ id, connection, pin, hidden }: Props) {
               {task.question}
             </div>
           )}
-          {task.status === 'unconfirmed' && (
-            <div className="notice">当前步骤可能正在执行或缺少有效回执。请核实结果，勿重复执行。</div>
-          )}
+          {notice && <div className="notice" role="status">{notice}</div>}
           {['cancelled', 'cancel_requested'].includes(task.status) && (
             <div>不再启动后续步骤。已取得的结果保留，已执行的操作不会回滚。</div>
           )}

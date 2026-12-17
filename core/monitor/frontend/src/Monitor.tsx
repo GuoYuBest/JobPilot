@@ -155,7 +155,8 @@ export function Monitor() {
   const action = retry ? '重新连接' : paused ? '继续接收' : '暂停接收'
   const theme = dark ? '切换浅色' : '切换深色'
   const waiting = paused || (trace && connection === 'connecting')
-  const notice = (waiting || retry || unavailable || data.skipped > 0 || data.truncated) && (
+  const partial = data.truncated && trace && !trace.events.some(row => row.event === 'request.started')
+  const notice = (waiting || retry || unavailable || data.skipped > 0 || partial) && (
     <div className="notice" role="status">
       {waiting &&
         (paused
@@ -163,7 +164,7 @@ export function Monitor() {
           : '正在读取日志快照，进度可能尚未更新。')}
       {retry && '实时连接已断开，显示上次读取的记录。'}
       {unavailable && '开发日志读取失败，请检查本机日志目录和读权限。'}
-      {data.truncated && '仅显示最近的事件，部分请求记录可能不完整。'}
+      {partial && '当前窗口缺少本次请求的开始事件，较早的步骤和用量可能不完整。'}
       {!!data.skipped && `已跳过 ${data.skipped} 条不符合格式的记录。`}
     </div>
   )
@@ -242,6 +243,7 @@ export function Monitor() {
       <History
         traces={history}
         count={data.events.length}
+        truncated={data.truncated}
         current={current?.id}
         pinned={pinned !== undefined}
         select={selectRequest}
@@ -287,6 +289,7 @@ export function Monitor() {
             {hasTask && (
               <TaskPanel
                 id={current.id}
+                trace={trace}
                 connection={connection}
                 hidden={!!page}
                 pin={() => {

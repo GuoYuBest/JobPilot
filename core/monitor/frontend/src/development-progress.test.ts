@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { developmentProgress } from './development-progress.ts'
+import { developmentProgress, visibleResult } from './development-progress.ts'
 import { buildTraces, type LogEvent } from './trace.ts'
 import { readWorkflows, type Workflow } from './workflow.ts'
 
@@ -139,6 +139,27 @@ const workflow: Workflow = {
     },
   ],
 }
+
+test('修复长时间无新事件，旧回执和静默告警都不能让阶段及子任务继续显示运行', () => {
+  const rows = [start, matched, called, report, called,
+    event('execution.silent', { ...frontend, timestamp: new Date(now + 300_000).toISOString() })]
+  const [trace] = buildTraces(rows, now + 300_000)
+  assert.equal(trace.idleSince, called.timestamp)
+  assert.equal(trace.steps.find(s => s.role === frontend.role)?.state, 'unknown')
+  const result = developmentProgress(trace, workflow)
+  assert.equal(result.find(s => s.key === 'development')?.label, '待核实')
+  assert.equal(result.find(s => s.key === 'testing')?.label, '待处理')
+  assert.equal(result.find(s => s.key === 'document')?.label, '已完成')
+  assert.equal(visibleResult('running', '正在处理', trace.idleSince).label, '待核实')
+  assert.equal(visibleResult('completed', '已收到', trace.idleSince).label, '已完成')
+  assert.equal(workflow.stages.find(s => s.stage === 'development')?.status, 'running')
+  const [updated] = buildTraces([...rows, event('tool.started', {
+    ...frontend, timestamp: new Date(now + 320_000).toISOString(),
+  })], now + 320_000)
+  assert.equal(updated.idleSince, undefined)
+  assert.equal(developmentProgress(updated, workflow).find(s => s.key === 'development')?.state, 'running')
+  assert.equal(buildTraces([start, finish], now + 600_000)[0].idleSince, undefined)
+})
 
 test('流程按完整编号隔离，展示后端顺序和阶段结果，不污染导出日志', () => {
   const other = { ...start, request_id: 'demo-10' }

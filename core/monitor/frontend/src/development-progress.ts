@@ -66,6 +66,15 @@ function roleProgress(trace: Trace, invocation: LogEvent[], roles: string[], rev
   return { state, label, detail: details.join('，') }
 }
 
+// 阶段与子任务共用同一展示规则，不改写后端快照。
+export function visibleResult(status: keyof typeof statusLabels, summary?: string, idleSince?: string) {
+  if (idleSince && status === 'running') return {
+    state: 'unknown' as const, label: '待核实', stale: true,
+    detail: '超过 5 分钟未收到新进展，当前结果待核实。',
+  }
+  return { state: statusTone(status), label: statusLabels[status], stale: false, detail: summary ?? '' }
+}
+
 export function developmentProgress(trace: Trace, workflow?: Workflow | null) {
   // 旧授权、答复和回执只保留在历史事件中，不用于判断恢复后的这次调用。
   const resumed = trace.events.map((e) => e.event).lastIndexOf('request.resumed')
@@ -79,12 +88,8 @@ export function developmentProgress(trace: Trace, workflow?: Workflow | null) {
   return (Object.keys(stageNames) as StageKey[]).map((key) => {
     const result = workflow?.request_id === trace.id && workflow.stages.find((item) => item.stage === key)
     const progress = result
-      ? {
-          state: statusTone(result.status),
-          label: statusLabels[result.status],
-          detail: result.summary || statusLabels[result.status],
-        }
-      : (observed[key] ?? absent)
+      ? visibleResult(result.status, result.summary || statusLabels[result.status], trace.idleSince)
+      : { stale: false, ...(observed[key] ?? absent) }
     return { key, name: stageNames[key], ...progress }
   })
 }

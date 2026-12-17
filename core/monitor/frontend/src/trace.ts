@@ -52,6 +52,7 @@ export type Step = Timeline & {
 
 export type Trace = Timeline & {
   entry?: LogEvent['entry']
+  idleSince?: string
   requestSummary?: string
   status?: string
   intent?: string
@@ -125,7 +126,8 @@ function updateStage(step: Step, row: LogEvent, trace: Trace) {
   } else if (row.event === 'agent.started') {
     step.calledAt ??= row.timestamp
     if (row.role && !trace.calledRoles.includes(row.role)) trace.calledRoles.push(row.role)
-    if (trace.state === 'running') step.state = 'running'
+    // 新一轮必须等自己的回执。不能沿用该角色先前的完成状态。
+    step.state = trace.state === 'running' ? 'running' : 'unknown'
   } else if (row.event === 'execution.report') {
     step.state = outcome(row.status)
   } else if (row.event === 'chain.completed' || row.event === 'chain.failed') {
@@ -265,7 +267,10 @@ function summarize(id: string, events: LogEvent[], now: number): Trace {
   let end: LogEvent | undefined
   let status: string | undefined
   let intent: string | undefined
+  // 静默告警是监测记录，不会让没有新进展的角色重新变成运行中。
+  let last = events[0]!
   for (const row of events) {
+    if (row.event !== 'execution.silent') last = row
     if (row.intent) intent = row.intent
     switch (row.event) {
       case 'request.paused':
@@ -288,9 +293,8 @@ function summarize(id: string, events: LogEvent[], now: number): Trace {
         break
     }
   }
-  const last = events[events.length - 1]!
   const age = now - Date.parse(last.timestamp)
-  const isLive = active && !status && age >= 0 && age <= IDLE_MS
+  const isLive = active && !status && age >= 0 && age < IDLE_MS
   const trace: Trace = {
     id,
     events,
@@ -303,6 +307,7 @@ function summarize(id: string, events: LogEvent[], now: number): Trace {
     toolCount: 0,
     failedTools: 0,
   }
+  if (!status && !end && age >= IDLE_MS) trace.idleSince = last.timestamp
   if (start?.entry) trace.entry = start.entry
   if (start?.request_summary) trace.requestSummary = start.request_summary
   if (intent) trace.intent = intent

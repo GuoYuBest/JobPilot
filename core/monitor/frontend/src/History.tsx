@@ -17,13 +17,14 @@ import type { Trace } from './trace'
 type Props = {
   traces: HistoryEntry[]
   count: number
+  truncated: boolean
   current?: string
   pinned: boolean
   select: (id?: string) => void
   close: () => void
 }
 
-export function History({ traces, count, current, pinned, select, close }: Props) {
+export function History({ traces, count, truncated, current, pinned, select, close }: Props) {
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('')
   const selected = useRef<HTMLButtonElement>(null)
@@ -161,7 +162,10 @@ export function History({ traces, count, current, pinned, select, close }: Props
         )}
       </div>
       <footer>
-        <FileText size={15} /> llm.jsonl <span>{count} 条事件</span>
+        <FileText size={15} /> llm.jsonl
+        <span title={truncated ? '实时列表仅含最近事件，较早的统计可在质量评测中查看。' : undefined}>
+          {truncated && '最近 '}{count} 条事件
+        </span>
       </footer>
     </aside>
   )

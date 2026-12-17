@@ -19,6 +19,13 @@ export const taskPhases = {
   delivery: '交付核验',
 }
 export const actionNames = { confirm: '确认并继续', supplement: '补充说明', cancel: '取消任务' }
+export const stopReasons = {
+  agent_error: '角色调用异常',
+  monitor_interrupted: '执行监测中断',
+  invalid_receipt: '未收到合规的执行回执',
+  unknown_result: '角色执行结果未确认',
+  repair_limit: '已达到三轮修复上限',
+}
 export type DecisionAction = keyof typeof actionNames
 type DecisionRecord = {
   action: DecisionAction
@@ -35,6 +42,7 @@ export type TaskView = {
   completed_ids: number[]
   delivery_commit?: string | null
   repair_rounds: number
+  stop_reason?: keyof typeof stopReasons | null
   timeline: DecisionRecord[]
   question: string | null
   pending_clarification: string | null
@@ -75,6 +83,8 @@ function isTaskView(value: unknown, id: string): value is TaskView {
     !isTaskId(revision) ||
     typeof status !== 'string' ||
     !Object.hasOwn(taskStatuses, status) ||
+    (value.stop_reason != null &&
+      (typeof value.stop_reason !== 'string' || !Object.hasOwn(stopReasons, value.stop_reason))) ||
     typeof phase !== 'string' ||
     !Object.hasOwn(taskPhases, phase) ||
     (value.delivery_commit != null &&

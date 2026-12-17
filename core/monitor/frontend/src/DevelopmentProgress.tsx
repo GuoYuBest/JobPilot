@@ -1,10 +1,10 @@
 import { useRef, useState } from 'react'
 import { FileText, ListOrdered, Route } from 'lucide-react'
-import { developmentProgress } from './development-progress'
+import { developmentProgress, visibleResult } from './development-progress'
 import { StatusIcon } from './FlowPanel'
 import { roleName } from './labels'
 import type { Trace } from './trace'
-import { documentFields, statusLabels, statusTone, type StageKey, type Workflow } from './workflow'
+import { documentFields, type StageKey, type Workflow } from './workflow'
 import './development-progress.css'
 
 export function RequirementDocument({ document }: { document: NonNullable<Workflow['document']> }) {
@@ -26,28 +26,31 @@ export function RequirementDocument({ document }: { document: NonNullable<Workfl
 
 export function Subtasks({
   tasks,
+  idleSince,
   label = '子任务执行顺序',
 }: {
   tasks: NonNullable<Workflow['tasks']>
+  idleSince?: string
   label?: string
 }) {
   if (!tasks.length) return <p>后端返回的子任务列表为空。</p>
   return (
     <ol className="subtasks" aria-label={label}>
-      {tasks.map((task) => (
-        <li key={task.id}>
+      {tasks.map((task) => {
+        const progress = visibleResult(task.status, task.summary, idleSince)
+        return <li key={task.id}>
           <strong>T{task.id}</strong>
           <span className="counter">{task.priority}</span>
           <div>
             <strong>{task.title}</strong>
             <div>验收标准 · {task.acceptance}</div>
-            {task.summary && <div>进展 · {task.summary}</div>}
+            {progress.detail && <div>进展 · {progress.detail}</div>}
           </div>
           <span>{roleName(task.role)}</span>
           <span>前置 · {task.dependsOn.map((id) => 'T' + id).join('、') || '无'}</span>
-          <span className={'pill ' + statusTone(task.status)}>{statusLabels[task.status]}</span>
+          <span className={'pill ' + progress.state}>{progress.label}</span>
         </li>
-      ))}
+      })}
     </ol>
   )
 }
@@ -69,6 +72,7 @@ export function DevelopmentProgress({ trace, workflow }: { trace: Trace; workflo
   const current =
     stages.find((item) => item.key === selected) ??
     stages.find((item) => item.state === 'failed' || item.state === 'blocked') ??
+    stages.find((item) => item.stale) ??
     stages.find((item) => item.state === 'running') ??
     stages.filter((item) => item.state === 'success').at(-1) ??
     stages[0]
@@ -142,7 +146,7 @@ export function DevelopmentProgress({ trace, workflow }: { trace: Trace; workflo
             <ListOrdered size={15} />
             子任务 · {tasks.length}
           </summary>
-          <Subtasks tasks={tasks} />
+            <Subtasks tasks={tasks} idleSince={trace.idleSince} />
         </details>
       )}
     </section>

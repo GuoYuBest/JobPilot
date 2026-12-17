@@ -188,7 +188,7 @@ test('核对当前计划后明确授权，刷新清除勾选，提交期间禁�
   await refresh()
   checkHistory()
   assert.equal(posts.length, 1)
-  assert.match(panel().textContent, /第 11 版 · 执行子任务 T1 · 修复轮次 2 \/ 3/)
+  assert.match(panel().textContent, /第 11 版 · 执行子任务 T1 · 已完成修复 2 \/ 3 轮/)
   assert.match(panel().textContent, /展示日期.*桌面监测台.*显示日期/s)
   assert.match(panel().textContent, /已完成 1 \/ 2/)
   const tasks = panel()
@@ -205,6 +205,14 @@ test('核对当前计划后明确授权，刷新清除勾选，提交期间禁�
       .map((node) => node.textContent),
     ['取消任务'],
   )
+})
+
+test('原任务记录的停止原因优先于通用提示，重读不重试执行', async (t) => {
+  const { panel, button, fire, posts } = await openTask(t, { ...unconfirmed, stop_reason: 'monitor_interrupted' })
+  assert.match(panel().textContent, /执行监测中断/)
+  await fire(button('重新读取任务'))
+  assert.match(panel().textContent, /勿重复执行/)
+  assert.equal(posts.length, 0)
 })
 
 test('待核实时拒绝取消不发送，同意取消保留已完成项和未知结果，不显示任务成功', async (t) => {
