@@ -69,6 +69,22 @@ test('编辑只保存变化字段，重新读取合并原清单，不能覆盖�
   assert.deepEqual([...values.keys()], [todoKey])
 })
 
+test('更新项目清单时保留旧评测任务的手动修改，同时展示新增的评测和 MCP 任务', (t) => {
+  const values = storage(t)
+  values.set(todoKey, JSON.stringify([
+    { id: 'benchmark', status: 'active' },
+    { id: 'trends', note: '本地备注' },
+  ]))
+  const { items, failed } = readTodos()
+  assert.equal(failed, false)
+  const benchmark = items.find((item) => item.id === 'benchmark')
+  assert.equal(benchmark?.status, 'active')
+  assert.equal(benchmark?.priority, projectTodos.find((item) => item.id === 'benchmark')?.priority)
+  assert.equal(items.find((item) => item.id === 'trends')?.note, '本地备注')
+  const results = filterTodos(items, { ...allTodos, search: 'langsmith' })
+  assert.deepEqual(new Set(results.map((item) => item.category)), new Set(['质量评估', 'MCP 工具接入']))
+})
+
 test('新增自定义分类、修改状态和删除本地任务可跨刷新保留', (t) => {
   storage(t)
   assert.equal(saveTodo({ ...sample, id: '' }, sample), '')

@@ -140,19 +140,76 @@ export const projectTodos: Todo[] = [
   ]),
   ...group('质量评估', [
     {
-      id: 'benchmark', priority: 'P2', status: 'open',
-      title: '建立可重复运行的工作台评测集',
-      note: '用固定需求比较交付成功率、首轮通过率、返工轮次、耗时和 Token 成本。',
+      id: 'eval-accounting', priority: 'P0', status: 'open',
+      title: '修正分阶段耗时、Token 和调用次数统计',
+      note: '逐次核对同一角色的多次调用。分别展示累计耗时与端到端耗时，避免重复计算链和模型用量，缺失记录标为未知。',
     },
     {
-      id: 'trends', priority: 'P2', status: 'open',
-      title: '按版本对比工具异常率与返工成本',
-      note: '区分日志不完整的请求，用相同口径比较优化前后的实际效果。',
+      id: 'eval-store', priority: 'P0', status: 'open',
+      title: '建立本地评测数据库',
+      note: '按版本、样本和运行编号保存脱敏指标。重复导入不增加记录，重启后能查到历史结果。',
+    },
+    {
+      id: 'benchmark', priority: 'P0', status: 'open',
+      title: '建立可重复运行的 JobPilot 工作台评测集',
+      note: '用脱敏或虚构的需求覆盖需求分析、开发、测试和交付。固定代码起点与验收条件，记录基线，每次只改变一个变量。',
+    },
+    {
+      id: 'trends', priority: 'P0', status: 'open',
+      title: '开发评测看板，按版本对比工具异常率与返工成本',
+      note: '同一评测集对比样本量、交付成功率、首轮通过率、返工轮次、耗时和每次成功交付的 Token 成本。计入失败尝试，单列不完整记录。',
+    },
+    {
+      id: 'eval-langsmith', priority: 'P1', status: 'open',
+      title: '接入 LangSmith 评测与实验对比',
+      note: '先用虚构数据在关闭上传的环境中验证本地评测和结果留存。再核对数据集、实验和调用链，单独确认外发范围及费用。',
+    },
+    {
+      id: 'eval-llm-judge', priority: 'P1', status: 'open',
+      title: '用 LLM-as-a-Judge 评估需求、方案和交付质量',
+      note: '按明确评分标准给出分数和证据，用人工标注校准并复核分歧。代码正确性仍由独立测试和审查确认。',
+    },
+    {
+      id: 'eval-swe-bench', priority: 'P1', status: 'open',
+      title: '接入 SWE-bench 代码修复评测',
+      note: '在隔离环境用固定题集验证补丁，记录解决率、耗时与 Token。环境故障单独统计，结果与 JobPilot 全流程评测分开展示。',
+    },
+    {
+      id: 'eval-regression', priority: 'P2', status: 'open',
+      title: '自动运行回归评测并对比历史基线',
+      note: '在模型、工具或流程调整后复跑固定样本，列出新增失败、质量下降和成本上升的案例，保留可复查的版本与结果。',
     },
     {
       id: 'metrics', priority: 'P1', status: 'done',
       title: '展示首轮通过率和退回后的模型用量',
       note: '监测台已基于当前可见请求统计，缺少必要记录时标注未知。',
+    },
+  ]),
+  ...group('MCP 工具接入', [
+    {
+      id: 'mcp-langchain-docs', priority: 'P1', status: 'open',
+      title: '接入 LangChain Docs MCP',
+      note: '按项目锁定版本查询官方文档，核对接口参数和返回值，附上可复查的来源。无法确认版本时明确标注。',
+    },
+    {
+      id: 'mcp-playwright', priority: 'P1', status: 'open',
+      title: '接入 Playwright MCP 验证桌面页面',
+      note: '用同一组桌面场景对比 MCP 和现有 CLI 的通过率、耗时、操作步数及人工介入次数。',
+    },
+    {
+      id: 'mcp-jobpilot', priority: 'P1', status: 'open',
+      title: '接入 JobPilot 监测 MCP',
+      note: '只读查询任务进度、失败原因和待核实状态，逐项与监测台核对。禁止通过该工具重试、取消或授权。',
+    },
+    {
+      id: 'mcp-langsmith', priority: 'P2', status: 'open',
+      title: '接入 LangSmith MCP 查询评测记录',
+      note: '在评测数据可用后，只读核对同一实验的调用顺序、各步结果和费用明细。费用缺失时显示未知。',
+    },
+    {
+      id: 'mcp-knowledge', priority: 'P2', status: 'open',
+      title: '接入开发知识库 MCP',
+      note: '让不同模型检索已验证的解决方案，核对来源、适用版本和复用效果，隔离求职数据和保留评测样本。',
     },
   ]),
 ]

@@ -2,7 +2,7 @@ import { memo, useEffect, useRef, useState } from 'react'
 import {
   Activity, ChartColumn, CheckCheck, ChevronDown, ChevronRight, Circle, CircleCheck,
   CircleDot, ClipboardList, Columns3, FileSearch, Folder, Folders, GitBranch, HardDrive,
-  Layers, ListFilter, MessagesSquare, Pencil, Plus, Search, Wrench,
+  Layers, ListFilter, MessagesSquare, Pencil, Plug, Plus, Search, Wrench,
 } from 'lucide-react'
 import {
   allTodos, filterTodos, groupTodos, priorities, readTodos, saveTodo, statuses, todoKey, type Todo,
@@ -18,6 +18,7 @@ const categoryIcons = new Map([
   ['上下文与 Token', MessagesSquare],
   ['并行开发', GitBranch],
   ['质量评估', ChartColumn],
+  ['MCP 工具接入', Plug],
 ])
 const statusIcons = { open: Circle, active: CircleDot, done: CircleCheck }
 
