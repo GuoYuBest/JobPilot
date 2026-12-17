@@ -132,5 +132,6 @@ export function latestComparison(banks: Dataset[], runs: Run[]) {
   const reports = rows.flatMap(row => row.records.flatMap(run => run.judge ?? []))
   const judgeMismatch = reports.some(report =>
     report.model !== reports[0].model || report.version !== reports[0].version)
-  return { head, mismatch, judgeMismatch, rows, completed, total, complete: !mismatch && completed === comparisonSize }
+  return { head, id: head.comparison_id, batch, mismatch, judgeMismatch, rows, completed, total,
+    complete: !mismatch && completed === comparisonSize }
 }

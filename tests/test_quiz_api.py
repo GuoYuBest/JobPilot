@@ -17,7 +17,16 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from core.monitor.backend import create_app, quiz_store
-from core.monitor.backend.quiz_models import Comparison, Dataset, Library, Question, Result, Run
+from core.monitor.backend.quiz_models import (
+    Comparison,
+    Dataset,
+    JudgeGrade,
+    JudgeReport,
+    Library,
+    Question,
+    Result,
+    Run,
+)
 from core.monitor.backend.quiz_store import ActiveRun, RunHistory
 from core.monitor.install_datasets import install_datasets
 
@@ -26,6 +35,7 @@ _HEADERS = {"Sec-Fetch-Site": "same-origin", "Origin": _ORIGIN}
 _BANK = "/api/datasets"
 _PREVIEW = "/api/datasets/preview"
 _RUNS = "/api/quiz-runs"
+_DELETE = "/api/quiz-comparisons/delete"
 _REQUEST = {"bank_id": "test", "revision": 1}
 _RUNNER = "core.monitor.quiz_eval.evaluate_dataset"
 
@@ -42,7 +52,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClie
         yield browser
 
 
-@pytest.mark.parametrize("path", [_BANK, _PREVIEW, _RUNS])
+@pytest.mark.parametrize("path", [_BANK, _PREVIEW, _RUNS, _DELETE])
 def test_require_same_origin_and_json(path: str, tmp_path: Path) -> None:
     with TestClient(create_app(tmp_path), base_url=_ORIGIN) as browser:
         assert browser.get(path).status_code == 403
@@ -379,3 +389,101 @@ def test_comparison_keeps_ordinary_history_and_rejects_web_model_selection(
         quiz_store.start_run(tmp_path, "test", 1, comparison=target)
         failed = _finished(client)
         assert failed.error and failed.runs == state.runs
+
+
+@pytest.fixture
+def deletion(client: TestClient, tmp_path: Path) -> dict[str, object]:
+    run = _evaluate(_library().banks[0], 1, lambda _: None)
+    run.results[0].keywords = ["提示失败"]
+    run.results[0].missing = ["提示失败"]
+    report = JudgeReport(
+        model="mock",
+        version=1,
+        started=run.started,
+        elapsed_ms=10,
+        results=[JudgeGrade(id="one", score=0, reason="答错", evidence="未答对")],
+    )
+    assert client.get(_BANK).status_code == 200
+    with closing(sqlite3.connect(tmp_path / "quiz.sqlite3")) as db, db:
+        for key, group in (("a", "older"), ("b", "current"), ("c", "current"), ("d", None)):
+            item = run.model_copy(
+                update={"id": key, "comparison_id": group, "judge": report if key == "c" else None}
+            )
+            db.execute("INSERT INTO quiz_runs(result) VALUES(?)", (item.model_dump_json(),))
+    return {
+        "comparison_id": "current",
+        "run_ids": ["b", "c"],
+        "judged_run_ids": ["c"],
+        "confirm_delete": True,
+    }
+
+
+def test_delete_only_confirmed_comparison_once(
+    client: TestClient, deletion: dict[str, object], tmp_path: Path
+) -> None:
+    before = _finished(client)
+    assert before.runs[1].judge
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replies = list(pool.map(lambda _: client.post(_DELETE, json=deletion), range(2)))
+    success, conflict = sorted(replies, key=lambda response: response.status_code)
+    assert success.status_code == 200 and success.json() == {
+        "comparison_id": "current",
+        "deleted": 2,
+    }
+    assert conflict.status_code == 409
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN, headers=_HEADERS) as restarted:
+        assert _finished(restarted).runs == [before.runs[0], before.runs[-1]]
+        assert restarted.get(_BANK).json() == _library().model_dump()
+
+
+def test_delete_requires_current_snapshot_and_confirmation(
+    client: TestClient, deletion: dict[str, object]
+) -> None:
+    before = _finished(client)
+    invalid: list[dict[str, object]] = [
+        {"confirm_delete": 1},
+        {"confirm_delete": False},
+        {"run_ids": []},
+        {"run_ids": ["b", "b", "c"]},
+        {"run_ids": [str(i) for i in range(25)]},
+        {"judged_run_ids": ["c", "c"]},
+        {"model": "forbidden"},
+    ]
+    for change in invalid:
+        assert client.post(_DELETE, json=deletion | change).status_code == 422
+    for key in deletion:
+        incomplete = {k: v for k, v in deletion.items() if key != k}
+        assert client.post(_DELETE, json=incomplete).status_code == 422
+    assert client.post(_DELETE, json={"extra": "x" * 4096}).status_code == 413
+    stale: list[dict[str, object]] = [
+        {"comparison_id": "older", "run_ids": ["a"], "judged_run_ids": []},
+        {"judged_run_ids": []},
+        {"judged_run_ids": ["b"]},
+        {"run_ids": ["c"]},
+        {"run_ids": ["d", "c"]},
+    ]
+    for change in stale:
+        assert client.post(_DELETE, json=deletion | change).status_code == 409
+    assert _finished(client) == before
+
+
+def test_delete_rejects_busy_and_rolls_back_partial_write(
+    client: TestClient, deletion: dict[str, object], tmp_path: Path
+) -> None:
+    before = _finished(client)
+    active = ActiveRun(bank_id="test", done=0, total=1, judge_run_id="b")
+    with closing(sqlite3.connect(tmp_path / "quiz.sqlite3")) as db:
+        with closing(sqlite3.connect(tmp_path / "quiz-worker.sqlite3")) as lease:
+            lease.execute("BEGIN IMMEDIATE")
+            with db:
+                db.execute(
+                    "INSERT INTO activity(id, progress) VALUES(1,?)", (active.model_dump_json(),)
+                )
+            assert client.post(_DELETE, json=deletion).status_code == 409
+            assert client.get(_RUNS).json()["active"] == active.model_dump()
+        with db:
+            db.execute("DELETE FROM activity")
+            db.execute("""CREATE TRIGGER skip_one BEFORE DELETE ON quiz_runs
+                          WHEN OLD.seq=3 BEGIN SELECT RAISE(IGNORE); END""")
+        assert client.post(_DELETE, json=deletion).status_code == 503
+    assert _finished(client) == before

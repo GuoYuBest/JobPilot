@@ -101,12 +101,21 @@
 .model-comparison .is-selected {
   background: var(--selected);
 }
-.model-comparison button {
+.model-comparison .delete-comparison {
+  height: 28px;
+  color: var(--red);
+  box-shadow: none;
+}
+.model-comparison .delete-comparison:hover:not(:disabled) {
+  border-color: currentColor;
+  background: color-mix(in srgb, var(--red) 7%, var(--card));
+}
+.model-comparison th button {
   font-size: 13px;
   font-weight: 600;
   color: var(--primary);
 }
-.model-comparison button:hover {
+.model-comparison th button:hover {
   text-decoration: underline;
 }
 .task-set-row {

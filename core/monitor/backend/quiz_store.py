@@ -166,6 +166,31 @@ def read_runs(directory: Path) -> RunHistory:
         return RunHistory(active=active, error=error, runs=_runs(db))
 
 
+def delete_comparison(
+    directory: Path, comparison_id: str, run_ids: list[str], judged_run_ids: list[str]
+) -> int:
+    """仅删除用户确认的最新一轮对比，核对记录和附带评审后在同一事务内删除。"""
+    with _store(directory) as db:
+        _check_available(directory, db)
+        runs = [run for run in _runs(db) if run.comparison_id is not None]
+        if not runs or runs[0].comparison_id != comparison_id:
+            raise QuizConflictError("该轮对比已删除或已有新一轮对比，请刷新核对。")
+        current = [run for run in runs if run.comparison_id == comparison_id]
+        if (
+            len(current) != len(run_ids)
+            or {run.id for run in current} != set(run_ids)
+            or {run.id for run in current if run.judge is not None} != set(judged_run_ids)
+        ):
+            raise QuizConflictError("对比记录或评审已变化，请刷新核对后再删除。")
+        deleted = db.execute(
+            "DELETE FROM quiz_runs WHERE json_extract(result,'$.comparison_id')=?",
+            (comparison_id,),
+        ).rowcount
+        if deleted != len(current):
+            raise ValueError("对比记录数量异常")
+        return deleted
+
+
 def _attach_judge(db: sqlite3.Connection, run: Run) -> None:
     """只在原始快照未变且没有评分时附加裁判结果，不改变序号和原有字段。"""
     current = db.execute(

@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   ArrowUpRight, BookOpen, ChartNoAxesColumn, CheckCircle2, ChevronDown, CircleX, Clock3,
-  Gauge, Info, ListChecks, Play, RefreshCw, Scale, TrendingUp,
+  Gauge, Info, ListChecks, Play, RefreshCw, Scale, Trash2, TrendingUp,
 } from 'lucide-react'
 import { ratio } from './evaluation'
 import { duration } from './labels'
 import {
-  readLibrary, readRuns, selectBank, selectedBank, startJudge, startRun,
+  deleteComparison, readLibrary, readRuns, selectBank, selectedBank, startJudge, startRun,
   type Dataset, type JudgeGrade, type Result, type Run,
 } from './quiz-api'
 import {
@@ -19,20 +19,39 @@ const stamp = (iso: string) => new Date(iso).toLocaleString('zh-CN', { hour12: f
 type Stats = ReturnType<typeof quizStats>
 type Comparison = NonNullable<ReturnType<typeof latestComparison>>
 
-function ModelComparison({ data, selected, choose, posting }: {
+function confirmDeletion({ id, batch }: Comparison) {
+  const models = [...new Set(batch.map(run => run.model))]
+  const answers = batch.reduce((sum, run) => sum + run.results.length, 0)
+  const grades = batch.reduce((sum, run) => sum + (run.judge?.results.length ?? 0), 0)
+  return window.confirm([
+    '确定删除本轮所有模型的对比记录吗？此操作无法撤销。',
+    '本轮共 ' + batch.length + ' 组记录，包含 ' + answers + ' 份回答及成绩、' + grades + ' 条 Codex 评分。',
+    '保留题库、本机模型和其他评测记录。',
+    '',
+    '对比编号 ' + id,
+    '涉及模型 ' + models.join('、'),
+  ].join('\n'))
+}
+
+function ModelComparison({ data, selected, choose, posting, remove, deleting }: {
   data: Comparison; selected?: string; choose: (runs: Run[]) => void; posting: boolean
+  remove?: () => void; deleting: boolean
 }) {
   const { rows, completed, complete, total, head } = data
-  if (data.mismatch) return <div className="notice" role="status">
-    最近一轮对比的题库、评分标准或运行版本不一致。请在评测记录中核对各次快照。
-  </div>
   return <section className="panel model-comparison" aria-label="本轮模型对比">
     <div className="task-sets-heading">
       <h2><ChartNoAxesColumn size={16} />本轮模型对比</h2>
       <span>题库 v{head.revision} · 提示词 v{head.prompt_version ?? 1} · 本机离线作答 · 关闭思考</span>
-      <span>{complete ? '已完成 · 点击模型查看各套结果' : `已完成 ${completed} / 24 组 · 全部完成后显示评分`}</span>
+      <span className="row">
+        {!data.mismatch && (complete ? '已完成 · 点击模型查看各套结果' : `已完成 ${completed} / 24 组 · 全部完成后显示评分`)}
+        <button className="outline delete-comparison" onClick={remove} disabled={!remove}>
+          <Trash2 size={14} />{deleting ? '删除中…' : '删除本轮对比'}
+        </button>
+      </span>
     </div>
-    <table>
+    {data.mismatch ? <div className="notice" role="status">
+      最近一轮对比的题库、评分标准或运行版本不一致。请在评测记录中核对各次快照。
+    </div> : <table>
       <thead><tr>
         <th scope="col">模型</th><th scope="col">已测题数</th><th scope="col">规则通过</th>
         <th scope="col">规则均分</th><th scope="col">定式题准确率</th><th scope="col">开放题要点覆盖率</th>
@@ -59,7 +78,7 @@ function ModelComparison({ data, selected, choose, posting }: {
               </>}
           </> : <td colSpan={8}><progress value={all.total} max={total} aria-label={model + '覆盖题数'} /></td>}
         </tr>)}</tbody>
-    </table>
+    </table>}
     {complete && <div className="judge-method">{data.judgeMismatch
       ? '本轮的评审模型或评审标准版本不一致，暂停汇总语义分和综合分。可点击模型查看各套成绩。'
       : '综合分按题等权计算，定式题取规则分，开放题取 Codex 语义分。同一模型的开放题全部评审后显示，耗时列仅含本机评测。'}
@@ -307,7 +326,7 @@ function Report({ run, runs, bank, choose, disabled, judge }: {
 export default function QuizResults() {
   const [chosen, setChosen] = useState('')
   const [runId, setRunId] = useState('')
-  const [pending, setPending] = useState<'local' | 'judge'>()
+  const [pending, setPending] = useState<'local' | 'judge' | 'delete'>()
   const posting = pending !== undefined
   const [error, setError] = useState('')
   const submitting = useRef(false)
@@ -338,9 +357,11 @@ export default function QuizResults() {
     document.title = '答题评测 · JobPilot'
     return () => { document.title = original }
   }, [])
-  async function start(kind: 'local' | 'judge') {
+  async function submit(kind: 'local' | 'judge' | 'delete') {
     if (submitting.current || posting || active || loading || failed) return
-    if (kind === 'judge') {
+    if (kind === 'delete') {
+      if (!comparison || !confirmDeletion(comparison)) return
+    } else if (kind === 'judge') {
       const open = run?.results.filter(item => item.keywords.length).length
       if (!run || run.judge || !open || !window.confirm([
         '是否将这份记录中的 ' + open + ' 道开放题发给外部 Codex 服务评审？',
@@ -355,10 +376,13 @@ export default function QuizResults() {
     setPending(kind)
     setError('')
     try {
-      if (kind === 'judge') {
+      if (kind === 'delete' && comparison) {
+        await deleteComparison(comparison.id, comparison.batch)
+        if (run?.comparison_id === comparison.id) setRunId('')
+      } else if (kind === 'judge') {
         await startJudge(run.id)
         setRunId(run.id)
-      } else if (library.data && bank) {
+      } else if (kind === 'local' && library.data && bank) {
         await startRun(library.data.revision, bank.id)
         setRunId('')
       }
@@ -383,12 +407,14 @@ export default function QuizResults() {
           library.refresh()
           history.refresh()
         }}><RefreshCw size={15} />刷新结果</button>
-        <button className="quiz-start" onClick={() => start('local')} disabled={!bank?.questions.length || !!active || posting || loading || failed}>
+        <button className="quiz-start" onClick={() => submit('local')} disabled={!bank?.questions.length || !!active || posting || loading || failed}>
           <Play size={15} />{pending === 'local' ? '提交中…' : active && !judging ? '评测中…' : '开始评测'}
         </button>
       </div>
     </div>
+    {error && <div className="notice" role="alert">{error}</div>}
     {comparison && <ModelComparison data={comparison} selected={focused?.model} posting={posting}
+      deleting={pending === 'delete'} remove={active || posting || loading || failed ? undefined : () => submit('delete')}
       choose={items => chooseBank((items.find(item => item.bank_id === bankId) ?? items[0]).bank_id, items)} />}
     {history.data && <TaskSets banks={banks} runs={focused?.records ?? runs} model={focused?.model}
       combined={!!(comparison?.complete && !comparison.judgeMismatch && focused?.judging.semantic)}
@@ -407,7 +433,6 @@ export default function QuizResults() {
       {run && <span>题库 v{run.revision} · 提示词 v{run.prompt_version ?? 1} · LangSmith SDK {run.sdk_version}</span>}
     </div>
     {failed && <div className="notice" role="alert">读取{library.failed ? '题库' : '评测记录'}失败，请刷新核实。{run && '以下显示上次读取的结果。'}</div>}
-    {error && <div className="notice" role="alert">{error}</div>}
     {history.data?.error && <div className="notice" role="alert">{history.data.error}</div>}
     {active && <div className="panel quiz-progress" role="status">
       <strong>{judging ? judging.bank_name + ' · ' + judging.model : banks.find(item => item.id === active.bank_id)?.name ?? '本机题库'}
@@ -422,7 +447,7 @@ export default function QuizResults() {
     {run && bank && !sameRubric(bank.questions, run.results) &&
       <div className="notice" role="status">当前题库与所选记录的题目或评分标准不同。下方展示评测时的快照，开始评测将使用当前题库。</div>}
     {run ? <Report key={run.id} run={run} runs={records} bank={bank} choose={setRunId}
-      disabled={!!active || posting || loading || failed} judge={() => start('judge')} />
+      disabled={!!active || posting || loading || failed} judge={() => submit('judge')} />
       : !failed && !active && <section className="panel quiz-blank" role="status">
         {loading ? '正在读取题库和评测记录…' : bank?.questions.length ? '暂无评测记录。点击「开始评测」让本机模型作答。'
           : '当前没有可评测的题目，请到「管理题库」添加或导入中文题目和标准答案。'}

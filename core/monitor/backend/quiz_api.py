@@ -20,6 +20,7 @@ from .quiz_models import Identifier, Library, Question, normalized
 from .quiz_store import (
     QuizConflictError,
     RunHistory,
+    delete_comparison,
     read_library,
     read_runs,
     save_library,
@@ -27,7 +28,14 @@ from .quiz_store import (
     start_run,
 )
 
-QUIZ_ROUTES = ("/api/datasets", "/api/datasets/preview", "/api/quiz-runs", "/api/quiz-judge")
+_DELETE_COMPARISON = "/api/quiz-comparisons/delete"
+QUIZ_ROUTES = (
+    "/api/datasets",
+    "/api/datasets/preview",
+    "/api/quiz-runs",
+    "/api/quiz-judge",
+    _DELETE_COMPARISON,
+)
 _MAX_BODY = 8 * 1024 * 1024
 # 200 道题每题最多 4112 个字符，预留 JSONL 结构和转义开销，允许整库回导。
 _MAX_FILE = 5 * 1024 * 1024
@@ -57,6 +65,44 @@ class RunInput(BaseModel):
 
     bank_id: Identifier
     revision: int = Field(ge=1, le=2**53 - 1)
+
+
+class DeleteComparisonInput(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    comparison_id: Identifier
+    run_ids: list[Identifier] = Field(min_length=1, max_length=24)
+    judged_run_ids: list[Identifier] = Field(max_length=24)
+    confirm_delete: bool
+
+    @field_validator("confirm_delete")
+    @classmethod
+    def _confirmed(cls, value: bool) -> bool:
+        if not value:
+            raise ValueError("未确认删除")
+        return value
+
+    @field_validator("run_ids", "judged_run_ids")
+    @classmethod
+    def _unique(cls, values: list[str]) -> list[str]:
+        if len(set(values)) != len(values):
+            raise ValueError("记录编号重复")
+        return values
+
+
+class DeletedComparison(BaseModel):
+    comparison_id: Identifier
+    deleted: int = Field(ge=1, le=24)
+
+
+async def _delete_input(request: Request) -> DeleteComparisonInput:
+    return await read_json_body(
+        request,
+        DeleteComparisonInput,
+        max_bytes=4096,
+        too_large="删除请求过大。",
+        invalid="请核对本轮对比记录、评审记录并确认删除。",
+    )
 
 
 class JudgeInput(BaseModel):
@@ -236,5 +282,15 @@ def create_quiz_router(directory: Path) -> APIRouter:
     def judge(request: Annotated[JudgeInput, Depends(_judge_input)]) -> RunHistory:
         with _storage_errors():
             return start_judge(directory, request.run_id)
+
+    @router.post(_DELETE_COMPARISON)
+    def remove_comparison(
+        request: Annotated[DeleteComparisonInput, Depends(_delete_input)],
+    ) -> DeletedComparison:
+        with _storage_errors():
+            deleted = delete_comparison(
+                directory, request.comparison_id, request.run_ids, request.judged_run_ids
+            )
+            return DeletedComparison(comparison_id=request.comparison_id, deleted=deleted)
 
     return router

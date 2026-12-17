@@ -109,6 +109,14 @@ export const startJudge = (runId: string) =>
     status === 202 && isQuizRuns(v) && v.active?.judge_run_id === runId && v.active.done === 0,
   AbortSignal.timeout(15000), { run_id: runId, confirm_external: true }, '评审提交结果未知，请刷新核对。系统不会自动重发。')
 
+export const deleteComparison = (id: string, batch: Run[]) =>
+  request('/api/quiz-comparisons/delete', (v, status): v is { comparison_id: string; deleted: number } =>
+    status === 200 && isObject(v) && v.comparison_id === id && v.deleted === batch.length,
+  AbortSignal.timeout(15000), {
+    comparison_id: id, run_ids: batch.map(run => run.id),
+    judged_run_ids: batch.filter(run => run.judge).map(run => run.id), confirm_delete: true,
+  }, '删除结果未知，请刷新核对。系统不会自动重发。')
+
 export async function previewQuestions(format: 'json' | 'jsonl' | 'csv', text: string) {
   const data = await request('/api/datasets/preview',
     (v): v is { questions: Question[] } => isObject(v) && isQuestions(v.questions) && v.questions.length > 0,
