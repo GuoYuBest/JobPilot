@@ -7,6 +7,7 @@ from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from threading import Thread
 from time import perf_counter
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -14,6 +15,8 @@ from .evaluation_store import get_evaluation_path, open_quiz_store
 from .quiz_models import Comparison, Identifier, Library, Question, Run, initial_library
 
 _logger = logging.getLogger("uvicorn.monitor")
+COMPARISON_BANKS = 8
+_FULL_COMPARISON = COMPARISON_BANKS * 3
 _INTERRUPTED = "上次评测中断，未取得完整结果。请核实后重新运行。"
 _FAILED = "评测失败，请检查本机 Ollama 服务、模型和题库后重新运行。"
 _JUDGE_INTERRUPTED = "Codex 评分中断，已发送的请求状态待核实。未保存评分，不会自动重发。"
@@ -40,6 +43,9 @@ class RunHistory(BaseModel):
     active: ActiveRun | None
     error: str | None
     runs: list[Run]
+    comparison_size: Literal[8, 16] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 @contextmanager
@@ -53,6 +59,10 @@ def _store(directory: Path) -> Iterator[sqlite3.Connection]:
         ) STRICT""")
         db.execute("""CREATE TABLE IF NOT EXISTS quiz_runs (
             seq INTEGER PRIMARY KEY, result TEXT NOT NULL
+        ) STRICT""")
+        db.execute("""CREATE TABLE IF NOT EXISTS comparison_remainder (
+            id INTEGER PRIMARY KEY CHECK(id=1), comparison_id TEXT NOT NULL,
+            size INTEGER NOT NULL CHECK(size IN (8,16))
         ) STRICT""")
         yield db
 
@@ -160,34 +170,71 @@ def _trim_runs(db: sqlite3.Connection) -> None:
     """)
 
 
+def _comparison_size(db: sqlite3.Connection, runs: list[Run]) -> Literal[8, 16] | None:
+    # 只有用户从已完成的最新轮次删除过模型，才允许按缩减后的规模展示成绩。
+    marker = db.execute("SELECT comparison_id,size FROM comparison_remainder WHERE id=1").fetchone()
+    if not marker or marker[0] != next(
+        (run.comparison_id for run in runs if run.comparison_id), None
+    ):
+        return None
+    size: Literal[8, 16] = marker[1]
+    batch = [run for run in runs if run.comparison_id == marker[0]]
+    if len(batch) != size or len({run.model for run in batch}) * COMPARISON_BANKS != size:
+        raise ValueError("缩减后的对比记录与已保存规模不一致")
+    return size
+
+
 def read_runs(directory: Path) -> RunHistory:
     with _store(directory) as db:
         active, error = _activity(directory, db)
-        return RunHistory(active=active, error=error, runs=_runs(db))
+        runs = _runs(db)
+        return RunHistory(
+            active=active, error=error, runs=runs, comparison_size=_comparison_size(db, runs)
+        )
 
 
-def delete_comparison(
-    directory: Path, comparison_id: str, run_ids: list[str], judged_run_ids: list[str]
+def delete_comparison_model(
+    directory: Path, comparison_id: str, model: str, run_ids: list[str], judged_run_ids: list[str]
 ) -> int:
-    """仅删除用户确认的最新一轮对比，核对记录和附带评审后在同一事务内删除。"""
+    """核对已完成轮次，仅删除指定模型的八套答卷及附带评审。"""
     with _store(directory) as db:
         _check_available(directory, db)
         runs = [run for run in _runs(db) if run.comparison_id is not None]
         if not runs or runs[0].comparison_id != comparison_id:
             raise QuizConflictError("该轮对比已删除或已有新一轮对比，请刷新核对。")
-        current = [run for run in runs if run.comparison_id == comparison_id]
+        batch = [run for run in runs if run.comparison_id == comparison_id]
+        expected = _comparison_size(db, runs) or _FULL_COMPARISON
         if (
-            len(current) != len(run_ids)
+            len(batch) != expected
+            or len({run.id for run in batch}) != expected
+            or len({run.bank_id for run in batch}) != COMPARISON_BANKS
+            or len({run.model for run in batch}) != expected // COMPARISON_BANKS
+            or len({(run.model, run.bank_id) for run in batch}) != expected
+            or len({(run.revision, run.prompt_version, run.sdk_version) for run in batch}) != 1
+        ):
+            raise QuizConflictError("本轮对比未完成或记录不一致，请刷新核对。")
+        current = [run for run in batch if run.model == model]
+        if (
+            len(current) != COMPARISON_BANKS
+            or len(current) != len(run_ids)
             or {run.id for run in current} != set(run_ids)
             or {run.id for run in current if run.judge is not None} != set(judged_run_ids)
         ):
             raise QuizConflictError("对比记录或评审已变化，请刷新核对后再删除。")
         deleted = db.execute(
-            "DELETE FROM quiz_runs WHERE json_extract(result,'$.comparison_id')=?",
-            (comparison_id,),
+            "DELETE FROM quiz_runs WHERE json_extract(result,'$.comparison_id')=? "
+            "AND json_extract(result,'$.model')=?",
+            (comparison_id, model),
         ).rowcount
         if deleted != len(current):
             raise ValueError("对比记录数量异常")
+        if expected > deleted:
+            db.execute(
+                "INSERT OR REPLACE INTO comparison_remainder VALUES(1,?,?)",
+                (comparison_id, expected - deleted),
+            )
+        else:
+            db.execute("DELETE FROM comparison_remainder")
         return deleted
 
 
@@ -233,6 +280,8 @@ def _execute(
                     _attach_judge(db, run)
                 else:
                     db.execute("INSERT INTO quiz_runs(result) VALUES(?)", (run.model_dump_json(),))
+                    if run.comparison_id:
+                        db.execute("DELETE FROM comparison_remainder")
                     _trim_runs(db)
                 db.execute("DELETE FROM activity WHERE id=1")
         except Exception as error:
@@ -269,7 +318,12 @@ def _launch(
             db.execute(
                 "INSERT OR REPLACE INTO activity VALUES(1,?,NULL)", (active.model_dump_json(),)
             )
-            history = RunHistory(active=active.model_copy(), error=None, runs=runs)
+            history = RunHistory(
+                active=active.model_copy(),
+                error=None,
+                runs=runs,
+                comparison_size=_comparison_size(db, runs),
+            )
         Thread(
             target=_execute,
             args=(directory, lease, active, evaluate),

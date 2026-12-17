@@ -21,7 +21,7 @@
 
 ## 中文开发评测
 
-[题库接口](quiz_api.py)和[评测记录](quiz_store.py)仅供本机同源页面使用。浏览和导入不会调用模型。所有路径均要求唯一的 `Sec-Fetch-Site: same-origin`，POST 还要求同源 `Origin` 和 `application/json`。流式读取时限制裁判请求体不超过 1 KiB，删除本轮对比不超过 4 KiB，其他请求体不超过 8 MiB。不接受外部地址、文件路径、模型参数或工具命令。错误响应只返回固定的中文 `detail` 和必要的位置提示，不回显题目、答案或异常原文。
+[题库接口](quiz_api.py)和[评测记录](quiz_store.py)仅供本机同源页面使用。浏览和导入不会调用模型。所有路径均要求唯一的 `Sec-Fetch-Site: same-origin`，POST 还要求同源 `Origin` 和 `application/json`。流式读取时限制裁判请求体不超过 1 KiB，删除单个模型的本轮记录不超过 4 KiB，其他请求体不超过 8 MiB。不接受外部地址、文件路径、模型参数或工具命令。错误响应只返回固定的中文 `detail` 和必要的位置提示，不回显题目、答案或异常原文。
 
 | 方法和路径 | 内容 |
 | --- | --- |
@@ -29,7 +29,7 @@
 | POST `/api/datasets/preview` | 传入 `{format, text}`，返回 `{questions}`。只解析本次上传文本，逐题生成新编号，不写入题库。 |
 | POST `/api/datasets` | 提交读取时的版本和修改后的全部题库。后端校验通过后原子保存并返回新版本。版本冲突或已有运行返回 409，需刷新核对。 |
 | POST `/api/quiz-runs` | 传入 `{bank_id, revision}`，选择当前版本中的非空题库。202 返回启动状态，后台独立答题。 |
-| POST `/api/quiz-comparisons/delete` | 提交 `{comparison_id, run_ids, judged_run_ids, confirm_delete: true}`，仅可删除最新一轮对比。传入本轮全部记录编号（1 至 24 条），另列其中已评审的记录编号，可为空数组。成功返回 200 和 `{comparison_id, deleted}`。 |
+| POST `/api/quiz-comparisons/delete` | 提交 `{comparison_id, model, run_ids, judged_run_ids, confirm_delete: true}`，仅删除最新一轮对比中指定模型的 8 条记录。传入该模型全部记录编号，另列其中已评审的记录编号，可为空数组。成功返回 200 和 `{comparison_id, model, deleted: 8}`。缺少模型名的旧请求返回 422。 |
 | POST `/api/quiz-judge` | 仅接受 `{run_id, confirm_external: true}`，用户逐次确认将所选记录的开放题材料发给 Codex。202 返回启动状态。记录不存在、无法唯一定位、已评分、没有开放题或评测忙时返回 409。 |
 | GET `/api/quiz-runs` | 返回 `{active, error, runs}`。`active` 为 `{bank_id, done, total}` 或 `null`，裁判运行时另含 `judge_run_id`，进度按开放题计数。`error` 为最近一次故障说明或 `null`。普通评测保留最近 10 次及每个在用题库的最新一次，去重后最多 30 条。三模型对比独立保留最近 24 条。合计最多 54 条，按完成时间倒序。`prompt_version` 标识提示词版本，旧记录按 1 读取，任务格式指令使用版本 2。 |
 
@@ -39,7 +39,9 @@
 
 [三模型对比](../README.md#本机三模型对比)仅由本机程序通过 `start_run(directory, bank_id, revision, comparison=Comparison(id=group_id, model=tag))` 依次启动。每轮使用独立编号，预热后复用同一题库版本，逐组核对完成结果。网页启动答题时不能指定模型或对比编号。`comparison_id` 为空表示普通记录，已有记录无需迁移。复用 Pydantic 配置副本、`open_llm` 和 LangSmith 离线实验，仅替换本轮模型标识，不改全局模型、连接和推理设置。SQLite 版本校验、运行互斥和历史留存沿用本机题库逻辑。
 
-删除对比复用同源校验、`read_json_body`、Pydantic 和现有 SQLite 事务，按保存顺序核对最新一轮、全部记录和附带的 Codex 评审。快照变化、重复提交或答题及评审进行中返回 409。删除成功后，该轮作答、评分和评审无法在页面恢复，其他轮次、普通评测和题库保持不变。只处理本机记录，LangChain 和 LangSmith 无法管理本机 SQLite 事务，不调用模型或云端删除接口。见[接口测试](../../../tests/test_quiz_api.py)。
+删除单个模型的本轮记录复用同源校验、`read_json_body`、Pydantic 和现有 SQLite 事务。核对最新一轮完整性、模型、该模型的全部记录及附带的 Codex 评审。对比未完成、快照变化、重复提交或答题及评审进行中返回 409。删除成功后，该模型本轮作答、评分和评审无法在页面恢复，其他模型、轮次、普通评测和题库保持不变。只处理本机记录，LangChain 和 LangSmith 无法管理本机 SQLite 事务，不调用模型或云端删除接口，不卸载本机模型。见[接口测试](../../../tests/test_quiz_api.py)。
+
+删除前须收齐同版三模型各八套题。删除后在 `comparison_remainder` 中单独保存本轮编号和剩余规模。历史响应增加 `comparison_size`（16 或 8），重启后仍可展示保留模型的成绩。删除最后一行或新一轮写入首条记录时清除标记。没有标记时省略该字段，仍按 24 组核对，避免把运行中途的 8 或 16 条记录误当作完整对比。
 
 [补齐命令](../install_datasets.py)复用 `Library`、`read_library` 和 `save_library`，不直接改 SQLite。LangSmith 的托管数据集接口不负责本机版本竞争和重名保护，LangChain 的检索与提示词接口也不负责安装题库。
 

@@ -18,9 +18,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from .json_body import parse_unique_json, read_json_body
 from .quiz_models import Identifier, Library, Question, normalized
 from .quiz_store import (
+    COMPARISON_BANKS,
     QuizConflictError,
     RunHistory,
-    delete_comparison,
+    delete_comparison_model,
     read_library,
     read_runs,
     save_library,
@@ -67,12 +68,13 @@ class RunInput(BaseModel):
     revision: int = Field(ge=1, le=2**53 - 1)
 
 
-class DeleteComparisonInput(BaseModel):
+class DeleteComparisonModelInput(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
 
     comparison_id: Identifier
-    run_ids: list[Identifier] = Field(min_length=1, max_length=24)
-    judged_run_ids: list[Identifier] = Field(max_length=24)
+    model: str = Field(min_length=1, max_length=160, pattern=r"\S")
+    run_ids: list[Identifier] = Field(min_length=COMPARISON_BANKS, max_length=COMPARISON_BANKS)
+    judged_run_ids: list[Identifier] = Field(max_length=COMPARISON_BANKS)
     confirm_delete: bool
 
     @field_validator("confirm_delete")
@@ -90,18 +92,19 @@ class DeleteComparisonInput(BaseModel):
         return values
 
 
-class DeletedComparison(BaseModel):
+class DeletedComparisonModel(BaseModel):
     comparison_id: Identifier
-    deleted: int = Field(ge=1, le=24)
+    model: str
+    deleted: int = Field(ge=COMPARISON_BANKS, le=COMPARISON_BANKS)
 
 
-async def _delete_input(request: Request) -> DeleteComparisonInput:
+async def _delete_input(request: Request) -> DeleteComparisonModelInput:
     return await read_json_body(
         request,
-        DeleteComparisonInput,
+        DeleteComparisonModelInput,
         max_bytes=4096,
         too_large="删除请求过大。",
-        invalid="请核对本轮对比记录、评审记录并确认删除。",
+        invalid="请核对本轮所选模型的对比记录、评审记录并确认删除。",
     )
 
 
@@ -284,13 +287,19 @@ def create_quiz_router(directory: Path) -> APIRouter:
             return start_judge(directory, request.run_id)
 
     @router.post(_DELETE_COMPARISON)
-    def remove_comparison(
-        request: Annotated[DeleteComparisonInput, Depends(_delete_input)],
-    ) -> DeletedComparison:
+    def remove_comparison_model(
+        request: Annotated[DeleteComparisonModelInput, Depends(_delete_input)],
+    ) -> DeletedComparisonModel:
         with _storage_errors():
-            deleted = delete_comparison(
-                directory, request.comparison_id, request.run_ids, request.judged_run_ids
+            deleted = delete_comparison_model(
+                directory,
+                request.comparison_id,
+                request.model,
+                request.run_ids,
+                request.judged_run_ids,
             )
-            return DeletedComparison(comparison_id=request.comparison_id, deleted=deleted)
+            return DeletedComparisonModel(
+                comparison_id=request.comparison_id, model=request.model, deleted=deleted
+            )
 
     return router

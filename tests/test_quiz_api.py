@@ -357,6 +357,15 @@ def test_mismatched_question_cannot_replace_completed_run(client: TestClient) ->
     assert latest.error and latest.runs == original.runs
 
 
+def _compare(
+    bank: Dataset, revision: int, progress: Callable[[int], None], *, comparison: Comparison
+) -> Run:
+    run = _evaluate(bank, revision, progress)
+    run.comparison_id = comparison.id
+    run.model = comparison.model
+    return run
+
+
 def test_comparison_keeps_ordinary_history_and_rejects_web_model_selection(
     client: TestClient, tmp_path: Path
 ) -> None:
@@ -367,15 +376,7 @@ def test_comparison_keeps_ordinary_history_and_rejects_web_model_selection(
         original = _finished(client).runs[0]
     assert original.comparison_id is None
 
-    def compare(
-        bank: Dataset, revision: int, progress: Callable[[int], None], *, comparison: Comparison
-    ) -> Run:
-        run = _evaluate(bank, revision, progress)
-        run.comparison_id = comparison.id
-        run.model = comparison.model
-        return run
-
-    with patch(_RUNNER, side_effect=compare):
+    with patch(_RUNNER, side_effect=_compare):
         for n in range(25):
             target = Comparison(id=f"round{n}", model=f"model:{n}")
             quiz_store.start_run(tmp_path, "test", 1, comparison=target)
@@ -405,15 +406,31 @@ def deletion(client: TestClient, tmp_path: Path) -> dict[str, object]:
     )
     assert client.get(_BANK).status_code == 200
     with closing(sqlite3.connect(tmp_path / "quiz.sqlite3")) as db, db:
-        for key, group in (("a", "older"), ("b", "current"), ("c", "current"), ("d", None)):
-            item = run.model_copy(
-                update={"id": key, "comparison_id": group, "judge": report if key == "c" else None}
-            )
+        for key, group in (("older", "older"), ("ordinary", None)):
+            item = run.model_copy(update={"id": key, "comparison_id": group, "model": "qwen:4b"})
             db.execute("INSERT INTO quiz_runs(result) VALUES(?)", (item.model_dump_json(),))
+        for i, model in enumerate(("qwen:4b", "qwen:9b", "gemma:12b")):
+            for j in range(8):
+                item = run.model_copy(
+                    update={
+                        "id": f"answer-{i}-{j}",
+                        "comparison_id": "current",
+                        "model": model,
+                        "bank_id": f"p0-bank{j}",
+                        "judge": report if i == 2 or j == 0 else None,
+                    }
+                )
+                db.execute("INSERT INTO quiz_runs(result) VALUES(?)", (item.model_dump_json(),))
+    return _delete_request(_finished(client), "qwen:4b")
+
+
+def _delete_request(history: RunHistory, model: str) -> dict[str, object]:
+    runs = [run for run in history.runs if run.comparison_id == "current" and run.model == model]
     return {
         "comparison_id": "current",
-        "run_ids": ["b", "c"],
-        "judged_run_ids": ["c"],
+        "model": model,
+        "run_ids": [run.id for run in runs],
+        "judged_run_ids": [run.id for run in runs if run.judge],
         "confirm_delete": True,
     }
 
@@ -422,17 +439,29 @@ def test_delete_only_confirmed_comparison_once(
     client: TestClient, deletion: dict[str, object], tmp_path: Path
 ) -> None:
     before = _finished(client)
-    assert before.runs[1].judge
+    assert before.comparison_size is None
     with ThreadPoolExecutor(max_workers=2) as pool:
         replies = list(pool.map(lambda _: client.post(_DELETE, json=deletion), range(2)))
     success, conflict = sorted(replies, key=lambda response: response.status_code)
     assert success.status_code == 200 and success.json() == {
         "comparison_id": "current",
-        "deleted": 2,
+        "model": "qwen:4b",
+        "deleted": 8,
     }
     assert conflict.status_code == 409
     with TestClient(create_app(tmp_path), base_url=_ORIGIN, headers=_HEADERS) as restarted:
-        assert _finished(restarted).runs == [before.runs[0], before.runs[-1]]
+        first = _finished(restarted)
+        untouched = [run for run in before.runs if run.comparison_id != "current"]
+        assert first.comparison_size == 16
+        assert first.runs == [run for run in before.runs if run.model != "qwen:4b"] + untouched
+        assert restarted.post(_DELETE, json=_delete_request(first, "qwen:9b")).status_code == 200
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN, headers=_HEADERS) as restarted:
+        last = _finished(restarted)
+        assert last.comparison_size == 8
+        assert last.runs == [run for run in before.runs if run.model == "gemma:12b"] + untouched
+        assert all(run.judge for run in last.runs[:8])
+        assert restarted.post(_DELETE, json=_delete_request(last, "gemma:12b")).status_code == 200
+        assert _finished(restarted) == RunHistory(active=None, error=None, runs=untouched)
         assert restarted.get(_BANK).json() == _library().model_dump()
 
 
@@ -444,10 +473,11 @@ def test_delete_requires_current_snapshot_and_confirmation(
         {"confirm_delete": 1},
         {"confirm_delete": False},
         {"run_ids": []},
-        {"run_ids": ["b", "b", "c"]},
-        {"run_ids": [str(i) for i in range(25)]},
+        {"run_ids": ["b"] * 8},
+        {"run_ids": [f"answer-{i}-{j}" for i in range(3) for j in range(8)]},
         {"judged_run_ids": ["c", "c"]},
-        {"model": "forbidden"},
+        {"model": " "},
+        {"extra": "forbidden"},
     ]
     for change in invalid:
         assert client.post(_DELETE, json=deletion | change).status_code == 422
@@ -456,22 +486,53 @@ def test_delete_requires_current_snapshot_and_confirmation(
         assert client.post(_DELETE, json=incomplete).status_code == 422
     assert client.post(_DELETE, json={"extra": "x" * 4096}).status_code == 413
     stale: list[dict[str, object]] = [
-        {"comparison_id": "older", "run_ids": ["a"], "judged_run_ids": []},
+        {"comparison_id": "older"},
+        {"model": "qwen:9b"},
+        {"model": "unknown"},
         {"judged_run_ids": []},
-        {"judged_run_ids": ["b"]},
-        {"run_ids": ["c"]},
-        {"run_ids": ["d", "c"]},
+        {"judged_run_ids": ["answer-1-0"]},
+        {"run_ids": ["ordinary", *(f"answer-0-{i}" for i in range(1, 8))]},
     ]
     for change in stale:
         assert client.post(_DELETE, json=deletion | change).status_code == 409
     assert _finished(client) == before
 
 
+@pytest.mark.parametrize("remaining", [8, 16])
+def test_incomplete_comparison_cannot_be_deleted(
+    client: TestClient, deletion: dict[str, object], tmp_path: Path, remaining: int
+) -> None:
+    with closing(sqlite3.connect(tmp_path / "quiz.sqlite3")) as db, db:
+        db.execute("DELETE FROM quiz_runs WHERE seq > ?", (remaining + 2,))
+    before = _finished(client)
+    assert before.comparison_size is None
+    assert client.post(_DELETE, json=deletion).status_code == 409
+    assert _finished(client) == before
+
+
+def test_reduced_size_survives_ordinary_runs_but_not_new_comparison(
+    client: TestClient, deletion: dict[str, object], tmp_path: Path
+) -> None:
+    assert client.post(_DELETE, json=deletion).status_code == 200
+    with patch(_RUNNER, side_effect=_evaluate):
+        assert client.post(_RUNS, json=_REQUEST).json()["comparison_size"] == 16
+        retained = _finished(client)
+    assert retained.comparison_size == 16
+    comparison = Comparison(id="next", model="qwen:4b")
+    with patch(_RUNNER, side_effect=_compare):
+        quiz_store.start_run(tmp_path, "test", 1, comparison=comparison)
+        current = _finished(client)
+    assert current.runs[0].comparison_id == comparison.id and current.comparison_size is None
+    assert client.post(_DELETE, json=_delete_request(retained, "qwen:9b")).status_code == 409
+    with closing(sqlite3.connect(tmp_path / "quiz.sqlite3")) as db:
+        assert not db.execute("SELECT * FROM comparison_remainder").fetchall()
+
+
 def test_delete_rejects_busy_and_rolls_back_partial_write(
     client: TestClient, deletion: dict[str, object], tmp_path: Path
 ) -> None:
     before = _finished(client)
-    active = ActiveRun(bank_id="test", done=0, total=1, judge_run_id="b")
+    active = ActiveRun(bank_id="p0-bank1", done=0, total=1, judge_run_id="answer-0-1")
     with closing(sqlite3.connect(tmp_path / "quiz.sqlite3")) as db:
         with closing(sqlite3.connect(tmp_path / "quiz-worker.sqlite3")) as lease:
             lease.execute("BEGIN IMMEDIATE")

@@ -102,13 +102,16 @@
   background: var(--selected);
 }
 .model-comparison .delete-comparison {
-  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  font-size: var(--quiz-muted);
   color: var(--red);
-  box-shadow: none;
 }
 .model-comparison .delete-comparison:hover:not(:disabled) {
-  border-color: currentColor;
-  background: color-mix(in srgb, var(--red) 7%, var(--card));
+  background: color-mix(in srgb, var(--red) 10%, var(--card));
 }
 .model-comparison th button {
   font-size: 13px;

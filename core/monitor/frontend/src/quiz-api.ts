@@ -20,6 +20,7 @@ export type Run = {
   judge?: JudgeReport | null
 }
 export type QuizRuns = {
+  comparison_size?: 8 | 16 | null
   active: { bank_id: string; done: number; total: number; judge_run_id?: string | null } | null
   error: string | null
   runs: Run[]
@@ -88,6 +89,12 @@ export function isQuizRuns(v: unknown): v is QuizRuns {
   if (!isObject(v)) return false
   const { active, error, runs } = v
   if (!Array.isArray(runs) || runs.length > 54 || !runs.every(isRun) || !unique(runs)) return false
+  if (v.comparison_size != null) {
+    const id = runs.find(run => run.comparison_id)?.comparison_id
+    const batch = runs.filter(run => run.comparison_id === id)
+    if (!id || (v.comparison_size !== 8 && v.comparison_size !== 16)
+      || batch.length !== v.comparison_size || new Set(batch.map(run => run.model)).size * 8 !== batch.length) return false
+  }
   if (active === null) return error === null || text(error, 256)
   if (!isObject(active) || !isId(active.bank_id) || error !== null || !count(active.done)
     || !count(active.total, 1) || active.done > active.total || active.total > 200) return false
@@ -109,12 +116,14 @@ export const startJudge = (runId: string) =>
     status === 202 && isQuizRuns(v) && v.active?.judge_run_id === runId && v.active.done === 0,
   AbortSignal.timeout(15000), { run_id: runId, confirm_external: true }, '评审提交结果未知，请刷新核对。系统不会自动重发。')
 
-export const deleteComparison = (id: string, batch: Run[]) =>
-  request('/api/quiz-comparisons/delete', (v, status): v is { comparison_id: string; deleted: number } =>
-    status === 200 && isObject(v) && v.comparison_id === id && v.deleted === batch.length,
+export type ComparisonRow = { id: string; model: string; records: Run[] }
+
+export const deleteComparisonModel = ({ id, model, records }: ComparisonRow) =>
+  request('/api/quiz-comparisons/delete', (v, status): v is { comparison_id: string; model: string; deleted: number } =>
+    status === 200 && isObject(v) && v.comparison_id === id && v.model === model && v.deleted === records.length,
   AbortSignal.timeout(15000), {
-    comparison_id: id, run_ids: batch.map(run => run.id),
-    judged_run_ids: batch.filter(run => run.judge).map(run => run.id), confirm_delete: true,
+    comparison_id: id, model, run_ids: records.map(run => run.id),
+    judged_run_ids: records.filter(run => run.judge).map(run => run.id), confirm_delete: true,
   }, '删除结果未知，请刷新核对。系统不会自动重发。')
 
 export async function previewQuestions(format: 'json' | 'jsonl' | 'csv', text: string) {

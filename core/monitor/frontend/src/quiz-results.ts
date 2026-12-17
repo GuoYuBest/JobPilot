@@ -3,7 +3,7 @@ import type { Dataset, JudgeGrade, Question, QuizRuns, Result, Run } from './qui
 const comparisonSize = 24
 
 // 串行运行时组间会短暂无活动。只为近期未完成的对比继续读取，避免中断后无限轮询。
-export function quizPollDelay({ active, error, runs }: QuizRuns, now = Date.now()) {
+export function quizPollDelay({ active, error, runs, comparison_size }: QuizRuns, now = Date.now()) {
   if (active) return 1500
   const head = runs.find(run => run.comparison_id)
   if (error || !head) return 0
@@ -11,7 +11,7 @@ export function quizPollDelay({ active, error, runs }: QuizRuns, now = Date.now(
   if (Math.abs(age) > 120000) return 0
   const completed = new Set(runs.filter(run => run.comparison_id === head.comparison_id)
     .map(run => [run.model, run.bank_id].join('/')))
-  return completed.size < comparisonSize ? 3000 : 0
+  return completed.size < (comparison_size ?? comparisonSize) ? 3000 : 0
 }
 
 // 题库总版本也会随其他题库的修改变化。用每次保存的题目快照判断是否可比。
@@ -104,7 +104,7 @@ export function judgeStats(runs: Run[]) {
 }
 
 // API 按完成时间倒序返回。本轮未跑完时不能拿旧实验补缺，也不能把重复记录算两遍。
-export function latestComparison(banks: Dataset[], runs: Run[]) {
+export function latestComparison(banks: Dataset[], runs: Run[], retained?: QuizRuns['comparison_size']) {
   const head = runs.find(run => run.comparison_id)
   if (!head?.comparison_id) return null
   const tasks = banks.filter(bank => /^p[01]-/.test(bank.id))
@@ -132,6 +132,8 @@ export function latestComparison(banks: Dataset[], runs: Run[]) {
   const reports = rows.flatMap(row => row.records.flatMap(run => run.judge ?? []))
   const judgeMismatch = reports.some(report =>
     report.model !== reports[0].model || report.version !== reports[0].version)
-  return { head, id: head.comparison_id, batch, mismatch, judgeMismatch, rows, completed, total,
-    complete: !mismatch && completed === comparisonSize }
+  // 仅服务端已确认的逐行删除能缩小本轮规模，不能从残缺记录推断已完成。
+  const expected = retained ?? comparisonSize
+  return { head, id: head.comparison_id, mismatch, judgeMismatch, rows, completed, total, expected,
+    complete: !mismatch && completed === expected && rows.length * tasks.length === expected }
 }

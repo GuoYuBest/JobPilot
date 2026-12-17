@@ -6,8 +6,8 @@ import {
 import { ratio } from './evaluation'
 import { duration } from './labels'
 import {
-  deleteComparison, readLibrary, readRuns, selectBank, selectedBank, startJudge, startRun,
-  type Dataset, type JudgeGrade, type Result, type Run,
+  deleteComparisonModel, readLibrary, readRuns, selectBank, selectedBank, startJudge, startRun,
+  type ComparisonRow, type Dataset, type JudgeGrade, type Result, type Run,
 } from './quiz-api'
 import {
   disagrees, judgeStats, latestComparison, quizPollDelay, quizStats, quizTrend, sameRubric,
@@ -19,23 +19,23 @@ const stamp = (iso: string) => new Date(iso).toLocaleString('zh-CN', { hour12: f
 type Stats = ReturnType<typeof quizStats>
 type Comparison = NonNullable<ReturnType<typeof latestComparison>>
 
-function confirmDeletion({ id, batch }: Comparison) {
-  const models = [...new Set(batch.map(run => run.model))]
-  const answers = batch.reduce((sum, run) => sum + run.results.length, 0)
-  const grades = batch.reduce((sum, run) => sum + (run.judge?.results.length ?? 0), 0)
+type Action = 'local' | 'judge' | ComparisonRow
+
+function confirmDeletion({ id, model, records }: ComparisonRow) {
+  const answers = records.reduce((sum, run) => sum + run.results.length, 0)
+  const grades = records.reduce((sum, run) => sum + (run.judge?.results.length ?? 0), 0)
   return window.confirm([
-    '确定删除本轮所有模型的对比记录吗？此操作无法撤销。',
-    '本轮共 ' + batch.length + ' 组记录，包含 ' + answers + ' 份回答及成绩、' + grades + ' 条 Codex 评分。',
-    '保留题库、本机模型和其他评测记录。',
+    '确定删除「' + model + '」在本轮的评测记录吗？此操作无法撤销。',
+    '仅删除该模型的 ' + records.length + ' 组记录，包含 ' + answers + ' 份回答及成绩、' + grades + ' 条 Codex 评分。',
+    '保留其他模型的成绩、其他轮次和题库，不卸载本机模型。',
     '',
     '对比编号 ' + id,
-    '涉及模型 ' + models.join('、'),
   ].join('\n'))
 }
 
 function ModelComparison({ data, selected, choose, posting, remove, deleting }: {
   data: Comparison; selected?: string; choose: (runs: Run[]) => void; posting: boolean
-  remove?: () => void; deleting: boolean
+  remove?: (target: ComparisonRow) => void; deleting?: string
 }) {
   const { rows, completed, complete, total, head } = data
   return <section className="panel model-comparison" aria-label="本轮模型对比">
@@ -43,10 +43,7 @@ function ModelComparison({ data, selected, choose, posting, remove, deleting }: 
       <h2><ChartNoAxesColumn size={16} />本轮模型对比</h2>
       <span>题库 v{head.revision} · 提示词 v{head.prompt_version ?? 1} · 本机离线作答 · 关闭思考</span>
       <span className="row">
-        {!data.mismatch && (complete ? '已完成 · 点击模型查看各套结果' : `已完成 ${completed} / 24 组 · 全部完成后显示评分`)}
-        <button className="outline delete-comparison" onClick={remove} disabled={!remove}>
-          <Trash2 size={14} />{deleting ? '删除中…' : '删除本轮对比'}
-        </button>
+        {!data.mismatch && (complete ? '已完成 · 点击模型查看各套结果' : `已完成 ${completed} / ${data.expected} 组 · 全部完成后显示评分`)}
       </span>
     </div>
     {data.mismatch ? <div className="notice" role="status">
@@ -57,6 +54,7 @@ function ModelComparison({ data, selected, choose, posting, remove, deleting }: 
         <th scope="col">规则均分</th><th scope="col">定式题准确率</th><th scope="col">开放题要点覆盖率</th>
         <th scope="col">本地总耗时</th><th scope="col">平均每题</th>
         <th scope="col">开放题语义均分 · 分歧</th><th scope="col">综合分 · 满分题数</th>
+        <th scope="col">操作</th>
       </tr></thead>
       <tbody>{rows.map(({ model, records, all, exact, open, elapsed, judging }) =>
         <tr key={model} className={selected === model ? 'is-selected' : undefined}>
@@ -77,6 +75,11 @@ function ModelComparison({ data, selected, choose, posting, remove, deleting }: 
                 <td><strong>{judging.combined.average.toFixed(1)}</strong> · {judging.combined.passed} / {total}</td>
               </>}
           </> : <td colSpan={8}><progress value={all.total} max={total} aria-label={model + '覆盖题数'} /></td>}
+          <td><button className="delete-comparison" disabled={!complete || !remove}
+            aria-label={`删除 ${model} 的本轮评测记录`}
+            onClick={() => remove?.({ id: data.id, model, records })}>
+            <Trash2 size={14} />{deleting === model ? '删除中…' : '删除'}
+          </button></td>
         </tr>)}</tbody>
     </table>}
     {complete && <div className="judge-method">{data.judgeMismatch
@@ -326,7 +329,7 @@ function Report({ run, runs, bank, choose, disabled, judge }: {
 export default function QuizResults() {
   const [chosen, setChosen] = useState('')
   const [runId, setRunId] = useState('')
-  const [pending, setPending] = useState<'local' | 'judge' | 'delete'>()
+  const [pending, setPending] = useState<Action>()
   const posting = pending !== undefined
   const [error, setError] = useState('')
   const submitting = useRef(false)
@@ -343,7 +346,7 @@ export default function QuizResults() {
   const bank = banks.find(item => item.id === bankId)
   const records = runs.filter(item => item.bank_id === bankId)
   const run = records.find(item => item.id === runId) ?? records[0]
-  const comparison = latestComparison(banks, runs)
+  const comparison = latestComparison(banks, runs, history.data?.comparison_size)
   const focused = comparison?.rows.find(row => row.records.some(item => item.id === run?.id))
   const loading = library.loading || history.loading
   const failed = library.failed || history.failed
@@ -357,10 +360,10 @@ export default function QuizResults() {
     document.title = '答题评测 · JobPilot'
     return () => { document.title = original }
   }, [])
-  async function submit(kind: 'local' | 'judge' | 'delete') {
+  async function submit(kind: Action) {
     if (submitting.current || posting || active || loading || failed) return
-    if (kind === 'delete') {
-      if (!comparison || !confirmDeletion(comparison)) return
+    if (typeof kind === 'object') {
+      if (!comparison?.complete || !confirmDeletion(kind)) return
     } else if (kind === 'judge') {
       const open = run?.results.filter(item => item.keywords.length).length
       if (!run || run.judge || !open || !window.confirm([
@@ -376,9 +379,12 @@ export default function QuizResults() {
     setPending(kind)
     setError('')
     try {
-      if (kind === 'delete' && comparison) {
-        await deleteComparison(comparison.id, comparison.batch)
-        if (run?.comparison_id === comparison.id) setRunId('')
+      if (typeof kind === 'object') {
+        await deleteComparisonModel(kind)
+        if (run?.comparison_id === kind.id && run.model === kind.model) {
+          const next = records.find(item => item.comparison_id === kind.id && item.model !== kind.model)
+          setRunId(next?.id ?? '')
+        }
       } else if (kind === 'judge') {
         await startJudge(run.id)
         setRunId(run.id)
@@ -414,7 +420,8 @@ export default function QuizResults() {
     </div>
     {error && <div className="notice" role="alert">{error}</div>}
     {comparison && <ModelComparison data={comparison} selected={focused?.model} posting={posting}
-      deleting={pending === 'delete'} remove={active || posting || loading || failed ? undefined : () => submit('delete')}
+      deleting={typeof pending === 'object' ? pending.model : undefined}
+      remove={active || posting || loading || failed ? undefined : submit}
       choose={items => chooseBank((items.find(item => item.bank_id === bankId) ?? items[0]).bank_id, items)} />}
     {history.data && <TaskSets banks={banks} runs={focused?.records ?? runs} model={focused?.model}
       combined={!!(comparison?.complete && !comparison.judgeMismatch && focused?.judging.semantic)}

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
-import { deleteComparison, isLibrary, isQuizRuns, startJudge, type Dataset, type Library, type QuizRuns, type Result, type Run } from './quiz-api.ts'
+import { deleteComparisonModel, isLibrary, isQuizRuns, startJudge, type Dataset, type Library, type QuizRuns, type Result, type Run } from './quiz-api.ts'
 import { judgeStats, latestComparison, quizPollDelay, quizStats, quizTrend, sameRubric } from './quiz-results.ts'
 
 const bank: Dataset = {
@@ -263,21 +263,35 @@ test('对比未齐只显示进度，选择模型后切换任务集仍显示同�
   assert.deepEqual(posts, [])
 })
 
-test('删除对比必须收到本轮完整删除回执，状态不明不自动重发', async t => {
-  const ok = { comparison_id: 'abc', deleted: 24 }
-  const replies = [Response.json({ ...ok, deleted: 23 }), Response.json({ ...ok, comparison_id: 'old' }),
-    Response.json(ok, { status: 202 })]
+test('删除回执须核对指定模型、轮次和数量，状态不明不自动重发', async t => {
+  const ok = { comparison_id: 'abc', model: '甲', deleted: 8 }
+  const replies = [Response.json({ ...ok, deleted: 24 }), Response.json({ ...ok, comparison_id: 'old' }),
+    Response.json({ ...ok, model: '乙' }), Response.json(ok, { status: 202 })]
   const mock = t.mock.method(globalThis, 'fetch', async () => replies.shift()!)
-  for (let i = 1; i <= 3; i++) {
-    await assert.rejects(deleteComparison('abc', comparisonRuns), /删除结果未知/)
+  for (let i = 1; i <= 4; i++) {
+    await assert.rejects(deleteComparisonModel({ id: 'abc', model: '甲', records: comparisonRuns.slice(0, 8) }), /删除结果未知/)
     assert.equal(mock.mock.callCount(), i)
   }
 })
 
-test('删除本轮对比需确认整轮，忙时禁止，冲突刷新，成功后仅保留其他记录', async t => {
+test('只有服务端确认删除后才缩减轮次，原始残缺轮次仍不汇总', () => {
+  const runs = comparisonRuns.slice(8)
+  const data = { active: null, error: null, runs }
+  const now = Date.parse(latest.started) + latest.elapsed_ms + 10
+  assert.ok(!latestComparison(tasks, runs)?.complete)
+  assert.equal(quizPollDelay(data, now), 3000)
+  assert.ok(isQuizRuns({ ...data, comparison_size: 16 }))
+  assert.ok(!isQuizRuns({ ...data, comparison_size: 8 }))
+  assert.ok(!isQuizRuns({ ...data, comparison_size: '16' }))
+  assert.equal(quizPollDelay({ ...data, comparison_size: 16 }, now), 0)
+  assert.ok(latestComparison(tasks, runs, 16)?.complete)
+  assert.ok(!latestComparison(tasks, runs.slice(1), 16)?.complete)
+})
+
+test('逐行删除只提交目标模型，保护当前选择、其他模型的评审及普通记录', async t => {
   const ordinary = { ...latest, bank_id: tasks[0].id, model: '单独评测' }
   const report = { ...judge, results: [{ ...grade, evidence: 'q1' }] }
-  const batch = comparisonRuns.map((run, i) => i === 0 ? { ...run, judge: report } : run)
+  const batch = comparisonRuns.map((run, i) => i === 0 || run.model === '丙' ? { ...run, judge: report } : run)
   let data: QuizRuns = { active: { bank_id: ordinary.bank_id, done: 1, total: 3 },
     error: null, runs: [...batch, ordinary] }
   const posts: unknown[] = []
@@ -285,10 +299,12 @@ test('删除本轮对比需确认整轮，忙时禁止，冲突刷新，成功�
     if (path === '/api/tasks') return Response.json([])
     if (path === '/api/datasets') return Response.json({ revision: 12, banks: tasks })
     if (options.method !== 'POST') return Response.json(data)
-    posts.push([path, options.mode, JSON.parse(String(options.body))])
+    const body = JSON.parse(String(options.body))
+    posts.push([path, options.mode, body])
     if (posts.length === 1) return Response.json({ detail: '对比已变化' }, { status: 409 })
-    data = { ...data, runs: [ordinary] }
-    return Response.json({ comparison_id: 'abc', deleted: batch.length })
+    data = { ...data, runs: data.runs.filter(run => run.model !== body.model),
+      comparison_size: posts.length === 2 ? 16 : posts.length === 3 ? 8 : undefined }
+    return Response.json({ comparison_id: 'abc', model: body.model, deleted: 8 })
   })
   const { page, browser, fire, refresh } = await mountMonitor(t, 'fixture')
   const prompts: string[] = []
@@ -300,28 +316,37 @@ test('删除本轮对比需确认整轮，忙时禁止，冲突刷新，成功�
     browser.location.hash = '#quiz'
     browser.dispatchEvent(new Event('hashchange'))
   })
-  const remove = () => page.one('button', '删除本轮对比')
-  assert.ok(remove().attributes.has('disabled'))
+  const remove = (model: string) => page.all('button').find(node =>
+    node.attributes.get('aria-label') === '删除 ' + model + ' 的本轮评测记录')!
+  assert.doesNotMatch(page.textContent, /删除本轮对比/)
+  assert.ok(remove('甲').attributes.has('disabled'))
   data = { ...data, active: null }
   await fire(page.one('button', '刷新结果'))
   await fire(page.one('button', '乙'))
   await fire(page.one('button', '任务集01 / 3'))
-  await fire(remove())
+  await fire(remove('甲'))
   assert.equal(posts.length, 0)
-  for (const keyword of ['无法撤销', '24 组', '72 份回答', '1 条 Codex 评分', 'abc', '甲、乙、丙', '保留题库']) {
+  for (const keyword of ['无法撤销', '8 组', '24 份回答', '1 条 Codex 评分', 'abc', '「甲」', '不卸载本机模型']) {
     assert.ok(prompts[0].includes(keyword))
   }
-  await fire(remove())
+  await fire(remove('甲'))
   assert.match(page.textContent, /对比已变化/)
   assert.deepEqual(posts, [['/api/quiz-comparisons/delete', 'same-origin', {
-    comparison_id: 'abc', run_ids: batch.map(run => run.id),
+    comparison_id: 'abc', model: '甲', run_ids: batch.slice(0, 8).map(run => run.id),
     judged_run_ids: [batch[0].id], confirm_delete: true,
   }]])
-  await fire(remove(), 'click', 2)
-  assert.doesNotMatch(page.textContent, /本轮模型对比|删除本轮对比|对比已变化/)
-  assert.match(page.textContent, /单独评测/)
-  await refresh()
+  await fire(remove('甲'), 'click', 2)
   assert.equal(posts.length, 2)
+  assert.ok(!remove('甲'))
+  assert.equal(page.one('button', '乙').attributes.get('aria-pressed'), 'true')
+  await fire(remove('乙'))
+  assert.ok(!remove('乙'))
+  assert.equal(page.one('button', '丙').attributes.get('aria-pressed'), 'true')
+  await refresh()
+  assert.match(page.textContent, /66.7 · 16 \/ 24/)
+  assert.ok(page.one('button', '查看分歧'))
+  await fire(remove('丙'))
+  assert.equal(posts.length, 4)
   assert.doesNotMatch(page.textContent, /本轮模型对比|删除本轮对比|对比已变化/)
   assert.match(page.textContent, /单独评测/)
 })
