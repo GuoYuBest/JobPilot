@@ -16,7 +16,9 @@
 .swe .swe-meta { gap: 16px; margin-top: -9px; }
 .swe-meta, .swe-notes, .swe-cost, .swe-wait, .swe-blank, .swe-side { color: var(--sub); }
 .swe-blank { text-align: center; padding: 60px 24px; }
-.swe .swe-canvas { overflow: visible; isolation: isolate; }
+.swe-comparison { min-width: 0; isolation: isolate; }
+.swe .swe-overview { border-top: 0; border-radius: 0 0 12px 12px; }
+.swe-canvas + .swe-canvas { margin-top: 16px; }
 .swe-canvas > * { min-width: 0; }
 .swe-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .swe-summary > * + * { border-left: 1px solid var(--line); }
@@ -25,10 +27,8 @@
   top: 0;
   z-index: 1;
   background: var(--card);
-  border-radius: inherit;
-  border-bottom-left-radius: 0;
-  border-bottom-right-radius: 0;
-  border-bottom: 1px solid var(--line);
+  border: 1px solid var(--line);
+  border-radius: 12px 12px 0 0;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: center;
@@ -40,7 +40,7 @@
   .swe .swe-picker { gap: 6px; }
 }
 .swe-side { display: flex; flex-direction: column; padding: 12px 18px 15px; gap: 10px; }
-.swe-canvas > :is(.swe-stages, .swe-grid, .swe-notes) { border-top: 1px solid var(--border); }
+.swe-canvas > :is(.swe-stages, .swe-notes) { border-top: 1px solid var(--border); }
 .swe-canvas > .swe-notes { padding: 11px 18px; font-size: 12px; }
 .swe h2 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; color: var(--ink); }
 .swe-picker h2::before { content: ''; width: 4px; height: 15px; border-radius: 4px; background: var(--primary); }
@@ -144,9 +144,50 @@
 .swe-result { padding: 3px 8px; border-radius: 5px; color: var(--amber); background: var(--amber-bg); }
 .swe-result.resolved { color: var(--green); background: var(--green-bg); }
 .swe-result.unresolved { color: var(--red); background: var(--red-bg); }
-.swe-trace { max-height: 380px; overflow: auto; isolation: isolate; }
-.swe-trace table { width: 100%; border-spacing: 0; table-layout: fixed; font-size: 12px; line-height: 1.6; }
-.swe-trace :is(th, td) { width: auto; padding: 5px 6px; text-align: right; cursor: auto; }
+.swe-stages .swe-stage-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  color: var(--primary);
+  font: inherit;
+}
+.swe-stage-toggle:hover { text-decoration: underline; }
+.swe-stage-toggle[aria-expanded="false"] svg { transform: rotate(-90deg); }
+.swe-grouping { margin-left: auto; display: flex; padding: 3px; background: var(--soft); border-radius: 8px; }
+.swe-grouping button { padding: 5px 12px; color: var(--sub); font-size: 12px; border-radius: 6px; }
+.swe-grouping button[aria-pressed="true"] {
+  background: var(--card);
+  color: var(--primary);
+  font-weight: 600;
+  box-shadow: var(--shadow);
+}
+.swe-tools .swe-scroll > table > :is(thead, tbody, tfoot) > tr > :is(th, td) { padding-block: 9px; }
+.swe-tools .swe-scroll > table > :is(thead, tbody, tfoot) > tr > :last-child { padding-right: 18px; }
+.swe-tools small { font-size: 11px; color: var(--sub); cursor: help; }
+.swe-stages .swe-detail > td {
+  padding: 0 12px 12px;
+  white-space: normal;
+  text-align: left;
+  background: var(--soft);
+  font-weight: 400;
+  font-size: 12px;
+}
+.swe-detail-scroll { max-height: 460px; overflow: auto; }
+.swe-detail-heading { padding: 10px 6px; overflow-wrap: anywhere; }
+.swe-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  overflow-wrap: anywhere;
+}
+.swe-detail-grid > div { min-width: 0; padding: 10px; }
+.swe-detail-grid > div + div { border-left: 1px solid var(--border); }
+.swe-detail-grid > div > b { display: block; margin: 0 6px 8px; font-size: 13px; }
+.swe-detail-grid .swe-wait { padding: 12px 6px; }
+.swe-trace table { table-layout: fixed; white-space: normal; line-height: 1.6; }
+.swe-trace :is(th, td) { padding: 5px 6px; }
 .swe-trace :is(th, td):first-child { width: 40%; text-align: left; }
-.swe-trace tbody th { position: static; background: transparent; }
 .swe-trace span { display: block; color: var(--sub); }

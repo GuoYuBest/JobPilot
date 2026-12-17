@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
-import { type Outcome, pairedCases, type Stage, stageMeans, summarize, validHistory, validSnapshot } from './swe-report.ts'
+import { type Outcome, pairedCases, type Stage, stageMeans, summarize, toolComparison, validHistory, validSnapshot } from './swe-report.ts'
 
 const passed: Outcome = {
   status: 'resolved', fixed: 1, retained: 3, reason: '验收通过', request_id: 'a'.repeat(32),
@@ -43,6 +43,57 @@ const mixed = {
     tool_counts: { ...zero, total: 2, search: 2, read: 1, other: 1 } },
   platform: { ...passed, stages: [{ ...read, stage: 'final' as const }], tool_counts: zero },
 }
+
+test('明细只对双侧有记录的已判题求均值，多分类工具全程只算一次，返回缺测保留覆盖数', () => {
+  const command = {
+    kind: 'commandExecution', stages: ['read', 'search'], actions: [], status: 'completed',
+    elapsed_ms: 38, timing: 'reported', output_bytes: 12, output_chars: 5, estimated_tokens: 3,
+  } as const
+  const response = {
+    stage: 'mixed', elapsed_ms: 80, input_tokens: 30, cached_input_tokens: 10, output_tokens: 20,
+    tools: [{ ...command, stages: [...command.stages], actions: [] }, {
+      kind: 'fileChange', stages: ['edit'], actions: [], status: 'failed',
+      elapsed_ms: 0, timing: 'observed', output_bytes: null, output_chars: null, estimated_tokens: null,
+    }],
+  } satisfies NonNullable<Outcome['tool_trace']>[number]['responses'][number]
+  const result: Outcome = {
+    ...passed, stages: [{ ...read, stage: 'mixed', responses: 1 }],
+    tool_counts: { ...zero, total: 2, search: 1, read: 1, edit: 1 },
+    tool_trace: [{ role: 'direct', responses: [response] }],
+  }
+  const empty: Outcome = {
+    ...passed, stages: [{ ...read, stage: 'final', responses: 1 }], tool_counts: zero,
+    tool_trace: [{ role: 'project_manager', responses: [{ ...response, stage: 'final', tools: [] }] }],
+  }
+  const cases = [
+    { ...example, direct: result, platform: empty },
+    { ...example, id: 'JP-2', direct: { ...empty, tool_trace: [{ role: 'direct' as const,
+      responses: [{ ...response, stage: 'final' as const, tools: [] }] }] }, platform: empty },
+    { ...example, id: 'JP-3', direct: result, platform: { ...empty, tool_trace: null } },
+    { ...example, id: 'JP-4', direct: result, platform: { ...empty, status: 'blocked' as const } },
+  ]
+  assert.ok(validSnapshot({ report: { ...report, cases } }))
+  const paired = pairedCases(cases)
+  const { traceCount, summary } = toolComparison(paired)
+  assert.equal(traceCount, 2)
+  assert.equal(stageMeans(paired).toolCount, 3)
+  assert.deepEqual(summary('total')?.direct, {
+    calls: { value: 1, observed: 2, total: 2 },
+    failures: { value: 0.5, observed: 2, total: 2 }, elapsed: { value: 19, observed: 2, total: 2 },
+    bytes: { value: 6, observed: 1, total: 2 }, estimate: { value: 1.5, observed: 1, total: 2 },
+  })
+  assert.equal(summary('total')?.platform.elapsed.value, null)
+  assert.equal(summary('total')?.platform.calls.value, 0)
+  assert.deepEqual(summary('commandExecution'), summary('read'))
+  assert.deepEqual(summary('fileChange'), summary('edit'))
+  assert.equal(toolComparison([paired[2]]).summary('total'), null)
+  assert.deepEqual(summary('search'), summary('read'))
+  assert.equal(summary('read')?.direct.elapsed.value, 19)
+  assert.equal(summary('edit')?.direct.elapsed.value, 0)
+  assert.equal(summary('edit')?.direct.bytes.value, null)
+  assert.equal(summary('mixed'), null)
+  assert.equal(summary('final'), null)
+})
 
 test('工具计数允许同次多类及零次，拒绝缺阶段、缺字段、额外字段、错误总数和非法数字', () => {
   const valid = (tool_counts: unknown, stages: unknown = [read]) => validSnapshot({
@@ -314,7 +365,7 @@ test('两侧候选按来源显示完整本地时间，独立选择后刷新与�
   assert.equal(canvas.length, 1)
   assert.equal(canvas[0].all('select').length, 2)
   assert.deepEqual(canvas[0].all('section').map(el => el.attributes.get('aria-label')), [
-    '左侧 · Codex 直连', '右侧 · JobPilot 工作台', '阶段对比', '逐题验收',
+    '左侧 · Codex 直连', '右侧 · JobPilot 工作台', '阶段对比', '工具对比', '逐题验收',
   ])
   const links = () => grid().all('a').map(link => link.attributes.get('href'))
   assert.deepEqual(selected(), [old.id, latest.id])

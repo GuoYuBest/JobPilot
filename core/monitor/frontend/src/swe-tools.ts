@@ -26,6 +26,46 @@ type ToolDetail = {
 }
 type ToolResponse = Omit<Stage, 'responses'> & { tools: ToolDetail[] }
 export type ToolTurn = { role: CacheCall['role']; responses: ToolResponse[] }
+export const traceLabels = { ...stageLabels, ...toolLabels, total: '全程' }
+export type TraceStage = keyof typeof traceLabels
+export const toolStages = [...categories, 'mixed', 'final'] as const
+export const toolKinds = Object.keys(toolLabels) as (keyof typeof toolLabels)[]
+
+// 分类按工具筛选，混合及无工具按整次响应筛选。编号始终来自原始调用。
+export function traceRows(turns: ToolTurn[], stage: TraceStage) {
+  return turns.flatMap((turn, i) => turn.responses.flatMap((response, j) => {
+    const { tools } = response
+    const row = { role: turn.role, call: i + 1, index: j + 1, response, tools }
+    if (stage === 'total' || response.stage === stage) return [row]
+    if (stage === 'mixed' || stage === 'final') return []
+    const matching = tools.filter(tool => tool.kind === stage || tool.stages.some(value => value === stage))
+    return matching.length ? [{ ...row, tools: matching }] : []
+  }))
+}
+
+// 直接遍历每次调用中的工具，避免把多分类命令的耗时和返回量累加多次。
+export function toolMeans(turns: ToolTurn[], stage: TraceStage, cases: number) {
+  const tools = traceRows(turns, stage).flatMap(row => row.tools)
+  const metric = (read: (tool: ToolDetail) => number | null) => {
+    let sum = 0, observed = 0
+    for (const tool of tools) {
+      const value = read(tool)
+      if (value == null) continue
+      sum += value
+      observed++
+    }
+    return { value: observed ? sum / cases : null, observed, total: tools.length }
+  }
+  return {
+    calls: { value: tools.length / cases, observed: tools.length, total: tools.length },
+    failures: metric(t => t.status === 'unknown' || t.status === 'incomplete' ? null : Number(t.status === 'failed')),
+    elapsed: metric(t => t.elapsed_ms),
+    bytes: metric(t => t.output_bytes),
+    estimate: metric(t => t.estimated_tokens),
+  }
+}
+
+export type ToolMeans = ReturnType<typeof toolMeans>
 
 function validCounts(raw: unknown): raw is ToolCounts {
   if (!isObject(raw) || Object.keys(raw).length !== categories.length + 1

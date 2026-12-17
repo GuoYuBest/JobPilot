@@ -1,6 +1,6 @@
 import { request, validText } from './json-request.ts'
 import { type CacheCall, count, validCacheCalls } from './swe-cache.ts'
-import { type Stage, stageLabels, type ToolCounts, type ToolTurn, validTools } from './swe-tools.ts'
+import { type Stage, stageLabels, type ToolCounts, toolMeans, type ToolTurn, type TraceStage, validTools } from './swe-tools.ts'
 import { isObject } from './workflow.ts'
 
 export { type Stage, stageLabels }
@@ -144,6 +144,17 @@ export function stageMeans(paired: ReturnType<typeof pairedCases>) {
     rows: rows.filter(row => row.direct || row.platform || row.tools),
     overall: { label: '全程', direct: mean('direct'), platform: mean('platform'), tools: toolMean('total') },
   }
+}
+
+export function toolComparison(paired: ReturnType<typeof pairedCases>) {
+  const traced = paired.filter(item => item.direct.tool_trace && item.platform.tool_trace)
+  const direct = traced.flatMap(item => item.direct.tool_trace ?? [])
+  const platform = traced.flatMap(item => item.platform.tool_trace ?? [])
+  function summary(stage: TraceStage) {
+    if (!traced.length || stage === 'mixed' || stage === 'final') return null
+    return { direct: toolMeans(direct, stage, traced.length), platform: toolMeans(platform, stage, traced.length) }
+  }
+  return { traceCount: traced.length, summary }
 }
 
 export function summarize(items: (Outcome | null)[]) {

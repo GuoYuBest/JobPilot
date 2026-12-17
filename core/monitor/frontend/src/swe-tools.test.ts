@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
 import { validHistory, validSnapshot } from './swe-report.ts'
@@ -94,33 +94,98 @@ test('限定每次调用、响应与整题的工具及响应数量，零工具�
   assert.ok(!check(3, 683, 0) && !check(1, 9, 256))
 })
 
-test('逐题左右分别展开，混合响应只列一次实测值，独立耗时和估算区分零值与缺测', async t => {
-  const old = { ...item, id: 'JP-002', direct: { ...direct, tool_trace: null }, platform: null }
+async function mountComparison(t: TestContext, cases: object[]) {
   t.mock.method(globalThis, 'fetch', async (path: string) => path === '/api/tasks'
-    ? Response.json([]) : Response.json({ reports: [{ ...report, cases: [item, old] }], skipped: 0 }))
-  const { page, browser } = await mountMonitor(t, 'fixture')
+    ? Response.json([]) : Response.json({ reports: [{ ...report, cases }], skipped: 0 }))
+  const { page, browser, fire } = await mountMonitor(t, 'fixture')
   await act(async () => {
     browser.location.hash = '#swe'
     browser.dispatchEvent(new Event('hashchange'))
   })
-  const [first, second] = page.all('section').find(el => el.attributes.get('aria-label') === '逐题验收')!.all('article')
-  assert.match(second.textContent, /报告未提供工具明细.*待测/)
-  const [, left, right] = first.all('details')
-  assert.match(left.textContent, /2 次响应 · 3 次工具调用/)
-  assert.equal(first.all('table').length, 0)
-  for (const node of [left, right]) {
-    Object.assign(node, { open: true })
-    await act(async () => { node.dispatchEvent(new Event('toggle')) })
-    assert.equal(node.all('tbody').length, 2)
-    assert.match(node.textContent, /混合 · 25 ms实际 Token.*输入 12 · 其中缓存 5 · 输出 3/)
-    assert.match(node.textContent, /无工具 · 10 ms/)
-    assert.deepEqual(node.all('td').map(cell => cell.textContent), [
-      '命令 · 完成阅读、检索 · rg --files、Get-Content', '35 ms协议返回', '12 B5 字符', '2',
-      '文件修改 · 失败修改', '0 ms事件间隔', '0 B0 字符', '0',
-      'MCP 工具 · 状态未知修改', '—', '—', '—',
-    ])
+  const section = (name: string) => page.all('section').find(el => el.attributes.get('aria-label') === name)!
+  const tools = section('工具对比')
+  const traces = () => tools.all('div').filter(el => el.attributes.get('class') === 'swe-trace')
+    .map(el => el.one('table'))
+  return { tools, traces, fire, section }
+}
+
+test('工具对比独立展开两侧明细，筛选混合中的工具并保留原响应编号、实测量和逐题差值', async t => {
+  const current = { ...item, platform: { ...platform, elapsed_ms: 80 } }
+  const old = { ...item, id: 'JP-002', direct: { ...direct, tool_trace: null }, platform: { ...platform, tool_trace: null } }
+  const { tools, traces, fire, section } = await mountComparison(t, [current, old])
+  const stages = section('阶段对比')
+  assert.equal(stages.all('button').length, 0)
+  assert.doesNotMatch(stages.textContent, /工具明细|估算 Token/)
+  const headings = tools.one('thead').all('th').map(cell => cell.textContent)
+  for (const name of ['工具次数', '失败次数', '工具耗时', '返回大小', '估算 Token']) assert.ok(headings.includes(name), name)
+  const grid = section('逐题验收')
+  const results = grid.textContent
+  assert.doesNotMatch(results, /工具明细|rg --files/)
+  assert.match(results, /40 ms.*总 Token 36.*80 ms\+100\.0%.*总 Token 36持平/)
+  async function toggle(label: string, open: boolean, tables = open ? 2 : 0) {
+    const button = () => tools.one('button', label)
+    assert.equal(button().attributes.get('aria-expanded'), String(!open))
+    await fire(button())
+    assert.equal(button().attributes.get('aria-expanded'), String(open))
+    assert.equal(traces().length, tables)
+    assert.equal(grid.textContent, results)
+    return traces()
   }
+  assert.equal(traces().length, 0)
+  assert.doesNotMatch(tools.textContent, /rg --files/)
+  const commandCells = ['命令 · 完成阅读、检索 · rg --files、Get-Content', '35 ms协议返回', '12 B5 字符', '2']
+  const editCells = ['文件修改 · 失败修改', '0 ms事件间隔', '0 B0 字符', '0']
+  const mcpCells = ['MCP 工具 · 状态未知修改', '—', '—', '—']
+  for (const node of await toggle('检索', true)) {
+    assert.equal(node.all('tbody').length, 1)
+    assert.match(node.textContent, /混合/)
+    assert.deepEqual(node.all('td').map(cell => cell.textContent), commandCells)
+  }
+  assert.match(tools.textContent, /JP-001.*Codex 直连 · 调用 1 · 响应 1.*项目经理 · 调用 1 · 响应 1.*JP-002.*未提供工具明细/)
+  await toggle('检索', false)
+  await toggle('验证', true, 0)
+  assert.match(tools.textContent, /JP-001.*本阶段无匹配记录.*JP-002.*报告未提供工具明细/)
+  await toggle('验证', false)
+  for (const node of await toggle('混合', true)) {
+    assert.equal(node.all('tbody').length, 1)
+    assert.match(node.textContent, /混合 · 25 ms实际 Token.*输入 12 · 其中缓存 5 · 输出 3/)
+    assert.deepEqual(node.all('td').map(cell => cell.textContent), [...commandCells, ...editCells, ...mcpCells])
+  }
+  await toggle('混合', false)
+  const [left, right] = await toggle('无工具', true)
   assert.match(left.textContent, /Codex 直连 · 调用 1 · 响应 2/)
-  assert.match(right.textContent, /项目经理 · 调用 1 · 响应 1.*测试工程师 · 调用 2 · 响应 1/)
-  assert.match(first.textContent, /总 Token 36.*总 Token 36/)
+  assert.match(right.textContent, /测试工程师 · 调用 2 · 响应 1/)
+  for (const node of [left, right]) {
+    assert.equal(node.all('tbody').length, 1)
+    assert.match(node.textContent, /无工具 · 10 ms/)
+    assert.doesNotMatch(node.textContent, /rg --files|文件修改|MCP 工具/)
+  }
+  await toggle('无工具', false)
+  for (const node of await toggle('全程', true)) {
+    assert.equal(node.all('tbody').length, 2)
+    assert.match(node.textContent, /混合.*rg --files.*文件修改.*MCP 工具.*无工具 · 10 ms/)
+  }
+  await toggle('全程', false)
+  assert.doesNotMatch(tools.textContent, /rg --files/)
+  await fire(tools.one('button', '按工具类型'))
+  assert.equal(tools.one('button', '按工具类型').attributes.get('aria-pressed'), 'true')
+  assert.equal(tools.one('button', '按阶段').attributes.get('aria-pressed'), 'false')
+  for (const [kind, cells] of Object.entries({ 命令: commandCells, 文件修改: editCells, 'MCP 工具': mcpCells })) {
+    for (const node of await toggle(kind, true)) {
+      assert.equal(node.all('tbody').length, 1)
+      assert.deepEqual(node.all('td').map(cell => cell.textContent), cells)
+    }
+    await toggle(kind, false)
+  }
+})
+
+test('单侧工具明细可查看，不将单侧记录纳入双侧工具均值', async t => {
+  const { tools, traces, fire } = await mountComparison(t, [{ ...item, platform: null }])
+  assert.equal(traces().length, 0)
+  assert.match(tools.one('tfoot').textContent, /暂无双侧可比明细/)
+  assert.doesNotMatch(tools.textContent, /35 ms|12 B|rg --files/)
+  await fire(tools.one('button', '全程'))
+  assert.equal(traces().length, 1)
+  assert.match(traces()[0].textContent, /Codex 直连 · 调用 1 · 响应 1.*rg --files.*35 ms.*12 B/)
+  assert.match(tools.textContent, /此轮无同版本题目/)
 })
