@@ -1841,7 +1841,8 @@ def test_nested_roles_use_only_current_request_and_grant(
     for role, call in zip(roles, cli.call_args_list[2:], strict=True):
         prompt = call.kwargs["input"].decode()
         assert "本次只读" in prompt and "仅执行工作区" not in prompt
-        assert ROLE_PROMPTS[role].splitlines()[0] in prompt
+        assert escape(ROLE_PROMPTS[role]) in prompt
+        assert prompt.index(escape(ROLE_PROMPTS[role])) < prompt.index("本次只读")
         assert "历史摘要仅供" in prompt and "--execute &lt;/message&gt;" in prompt
         assert prompt.endswith(f'<message type="human">{chat.text}</message>')
     summary = chat_store.get_summary()
@@ -2523,7 +2524,10 @@ def test_grouped_delivery_preserves_acceptance_with_fewer_developer_calls(
         assert result.document and request.text in prompts[2]
         assert all(criterion in result.document.acceptance for criterion in criteria)
         assert json.dumps(result.document.model_dump(), ensure_ascii=False) in prompts[2]
-        rules = prompts[2].splitlines()[0]
+        rules = prompts[2].split('<message type="system">')[2].split("</message>")[0]
+        shared = prompts[2].split('<message type="system">')[1].split("</message>")[0]
+        assert shared and shared in prompts[1]
+        assert prompts[1].startswith(prompts[2].split(shared)[0] + shared)
         assert "同一开发角色在同一授权范围内" in rules and "强依赖" in rules
         assert "一次完成并共同验收，合并为一个开发项。允许跨模块合并" in rules
         assert "逐项列出交付物和对应验收条件" in rules
@@ -2598,7 +2602,8 @@ def test_breakdown_preserves_separate_deliveries_and_external_dependencies(cli: 
     )
     result = run_development(ChatRequest(text=goal), execute=True)
     assert result.status == "routed" and result.request_id
-    rules = cli.call_args_list[2].kwargs["input"].decode().splitlines()[0]
+    prompt = cli.call_args_list[2].kwargs["input"].decode()
+    rules = prompt.split('<message type="system">')[2].split("</message>")[0]
     assert "跨角色、授权范围不同、可独立交付或必须分阶段验证的工作分别列项" in rules
     assert "遗漏验收条件或产生循环依赖，保留拆分" in rules
     assert "更新所有 dependsOn" in rules and "去重并排除自引用和无效编号" in rules

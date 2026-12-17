@@ -1,5 +1,6 @@
 """按响应归类、重复通知、缺失数据及脱敏。"""
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -8,7 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from core.development.swe_usage import TurnMeter, measure_trial, start_meter
-from core.monitor.backend.swe_api import Outcome
+from core.monitor.backend.swe_api import REPORT_NAME, Outcome, SweReport, read_swe
 from core.monitor.swe_trial import TrialReceipt, _record_stages
 
 
@@ -56,6 +57,104 @@ def test_cumulative_usage_isolated_and_redacted(tmp_path: Path) -> None:
     data = (tmp_path / "usage.json").read_text(encoding="utf8")
     assert "private-test" not in data and len(json.loads(data)) == 2
     assert TrialReceipt.model_validate_json(result.model_dump_json()) == result
+
+
+def test_role_cache_is_scoped_and_contains_no_text(tmp_path: Path) -> None:
+    with measure_trial() as meters:
+        first = start_meter("project_manager", "private-test\n甲\n通用")
+        _report(first, 12, 5, 1)
+        _report(first, 20, 12, 2)
+        with measure_trial():
+            nested = start_meter("direct", "private-test\n甲\n通用")
+            assert nested.prefix_chars == nested.repeated_chars == 0
+        second = start_meter("test_engineer", "private-test\n乙\n通用\n  ")
+        total = dict(inputTokens=10, cachedInputTokens=1, outputTokens=2, cacheWriteInputTokens=4)
+        second.observe("thread/tokenUsage/updated", {"tokenUsage": {"total": total}})
+        result = _receipt()
+        _record_stages(result, meters, tmp_path)
+    assert result.cache_calls
+    a, b = result.cache_calls
+    assert (a.first_input_tokens, a.first_cached_input_tokens, a.responses) == (12, 5, 2)
+    assert (a.cached_input_tokens, a.input_tokens, a.cache_write_input_tokens) == (12, 20, None)
+    assert (b.role, b.prefix_chars, b.repeated_chars) == ("test_engineer", 13, 14)
+    assert b.cache_write_input_tokens == 4
+    assert "private-test" not in result.model_dump_json()
+    assert "private-test" not in (tmp_path / "usage.json").read_text()
+    assert TrialReceipt.model_validate_json(result.model_dump_json()) == result
+    for change in (
+        dict(role="secret"),
+        dict(first_cached_input_tokens=13),
+        dict(first_input_tokens=1),
+        dict(responses=1),
+        dict(first_elapsed_ms=99999),
+        dict(prefix_chars=1),
+        dict(repeated_chars=3),
+        dict(cache_write_input_tokens=True),
+        dict(prompt_chars=None),
+        dict(cache_write_input_tokens=21),
+        dict(cached_input_tokens=11),
+        dict(extra=1),
+    ):
+        data = result.model_dump()
+        data["cache_calls"][0].update(change)
+        with pytest.raises(ValidationError):
+            TrialReceipt.model_validate(data)
+
+
+def test_old_cache_baseline_cannot_change_report(tmp_path: Path) -> None:
+    with measure_trial() as meters:
+        meter = start_meter("direct")
+        _report(meter, 30, 5, 4)
+        result = _receipt()
+        _record_stages(result, meters, tmp_path)
+    case = dict(
+        id="t",
+        title="题",
+        requirement="验收",
+        base="a" * 40,
+        reference="b" * 40,
+        direct=result.model_dump(exclude={"patch_sha256", "cache_calls"}),
+        platform=None,
+        red=1,
+        green=1,
+    )
+    report = SweReport.model_validate(
+        dict(id="swe-test", created="2026-01-01T00:00:00Z", version=1, model="demo", cases=[case])
+    )
+    raw = report.model_dump_json().encode()
+    (tmp_path / REPORT_NAME).write_bytes(raw)
+    path = tmp_path / f"swe-cache-{hashlib.sha256(raw).hexdigest()}.json"
+    assert result.cache_calls
+    call = result.cache_calls[0].model_dump()
+    path.write_text(json.dumps([[call]]))
+    view = read_swe(tmp_path).report
+    assert view and view.cases[0].direct and view.cases[0].direct.cache_calls == result.cache_calls
+    for invalid in ([], [None], [[call | {"role": "intent"}]], [[call | {"input_tokens": 31}]]):
+        path.write_text(json.dumps(invalid))
+        assert read_swe(tmp_path).report == report
+    assert (tmp_path / REPORT_NAME).read_bytes() == raw
+
+
+def test_incomplete_first_response_and_invalid_writes(tmp_path: Path) -> None:
+    meter = TurnMeter()
+    total = dict(inputTokens=30, cachedInputTokens=5, outputTokens=4)
+    meter.observe("thread/tokenUsage/updated", {"tokenUsage": {"total": total, "last": {}}})
+    result = _receipt()
+    _record_stages(result, [meter], tmp_path)
+    assert result.stages and result.cache_calls is None
+    updates = TurnMeter()
+    for written in (2, 8, 8):
+        total["cacheWriteInputTokens"] = written
+        updates.observe("thread/tokenUsage/updated", {"tokenUsage": {"total": total}})
+    assert updates.cache_write_input_tokens == 8 and len(updates.samples) == 1
+    total["cacheWriteInputTokens"] = 7
+    updates.observe("thread/tokenUsage/updated", {"tokenUsage": {"total": total}})
+    assert not updates.is_complete
+    for invalid in (-1, True, 31):
+        meter = TurnMeter()
+        total["cacheWriteInputTokens"] = invalid
+        meter.observe("thread/tokenUsage/updated", {"tokenUsage": {"total": total}})
+        assert not meter.is_complete
 
 
 @pytest.mark.parametrize(

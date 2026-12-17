@@ -10,6 +10,10 @@
 
 ## SWE 响应计量
 
+角色调用先保留固定的宿主边界，再用 [LangChain 动态系统消息](../roles/README.md) 放入共同项目资料和角色指令，紧接着用 `SystemMessage` 传递本次权限与阶段要求。两条系统消息均在历史之前，复用 `get_buffer_string(format="xml")` 和原预算复核。分类和摘要入口独立，沙箱、工具、身份与输出契约不共用。仍关闭 LangChain 结果缓存，避免复用历史执行结果。
+
+评测通过 [TurnMeter](swe_usage.py) 记录首次有效用量更新及整次调用的输入、命中、写入和角色。写入使用累计值，重复通知不增加响应数，缺失时不按零处理。若首个增量与通知的 last 不符，不拆分首次响应。仅在单题单侧的 `measure_trial` 期间用标准库 `commonprefix` 比较最终宿主文本，以完整非空行精确匹配统计重复字符。临时正文在退出时清空，不写日志、回执或摘要库。LangChain 的 `UsageMetadataCallbackHandler` 能汇总模型调用，无法观察 CLI 内部首个响应，也不能比较宿主实际发出的文本。
+
 仅在独立评测副本内使用 [swe_driver.py](swe_driver.py)。本机 CLI 通过标准输入输出启动临时 [App Server](https://developers.openai.com/codex/app-server/)，沿用 `codex_command` 的配置覆盖、禁用项、子进程环境和结构化输出契约。核实权限、工作目录、模型和推理强度后才提交一次。读调用沿用超时，写调用保留静默告警。异常不自动重发。复用 EventLines、CodexEvents 和开发日志白名单，原始通知仅在内存中处理。常规开发继续使用原入口。
 
 [swe_usage.py](swe_usage.py) 复用命令标签和官方工具分类，在每次 `thread/tokenUsage/updated` 通知中按累计计数差分。重复通知不重算，同一工具的开始和结束只处理一次。页面按[同题口径](../monitor/README.md#自建-swe-代码评测)显示。LangChain 的 UsageMetadataCallbackHandler、BaseChatModel 和链回调只知道整个模型调用，无法取得该调用内部多次推理的工具边界。文档加载、转换、切分和检索接口不参与进程协议和计量。

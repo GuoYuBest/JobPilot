@@ -30,7 +30,7 @@ from core.logger.codex_events import CodexEvents
 from core.logger.llm_log import get_llm_log_directory
 
 from .backend.event_feed import iter_history
-from .backend.swe_api import Outcome, Stage
+from .backend.swe_api import CacheCall, Outcome, Stage
 from .swe_dataset import TASKS, Task, base_commit, extract_patch, prepare
 
 type Arm = Literal["direct", "platform"]
@@ -92,7 +92,7 @@ def _direct(task: Task, root: Path) -> tuple[int | None, int | None]:
             events=events,
             warning_seconds=settings.execution_silence_warning_seconds,
             timeout=None,
-            meter=start_meter(),
+            meter=start_meter("direct", prompt),
         )
 
     with tracing_context(enabled=False):
@@ -180,6 +180,23 @@ def _record_stages(result: TrialReceipt, meters: list[TurnMeter], dest: Path) ->
     turns = [[s._asdict() for s in m.samples] for m in meters]
     (dest / "usage.json").write_text(json.dumps(turns, indent=2), encoding="utf8")
     result.stages = stages
+    if len(meters) <= 64 and all(m.has_reliable_first for m in meters):
+        result.cache_calls = [
+            CacheCall(
+                role=m.role,
+                responses=len(m.samples),
+                first_elapsed_ms=m.samples[0].elapsed_ms,
+                first_input_tokens=m.samples[0].input_tokens,
+                first_cached_input_tokens=m.samples[0].cached_input_tokens,
+                input_tokens=sum(s.input_tokens for s in m.samples),
+                cached_input_tokens=sum(s.cached_input_tokens for s in m.samples),
+                cache_write_input_tokens=m.cache_write_input_tokens,
+                prompt_chars=m.prompt_chars,
+                prefix_chars=m.prefix_chars,
+                repeated_chars=m.repeated_chars,
+            )
+            for m in meters
+        ]
 
 
 def attempt(

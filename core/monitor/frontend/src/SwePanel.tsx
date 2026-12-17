@@ -2,6 +2,7 @@ import { ArrowDown, ArrowUp, ChevronDown, CodeXml, ExternalLink, History, Refres
 import { useEffect, useState } from 'react'
 import { ratio } from './evaluation'
 import { duration } from './labels'
+import { SweCache } from './SweCache'
 import { isJudged, type Outcome, pairedCases, readSwe, stageMeans, summarize, type SweCase, type SweReport } from './swe-report'
 import { useTaskRead } from './use-task-read'
 import './swe-panel.css'
@@ -151,6 +152,7 @@ function Comparison({ report }: { report: SweReport }) {
       })}
     </div>
     <Stages paired={paired} />
+    <SweCache paired={paired} />
     <section className="panel swe-grid" aria-label="逐题验收">
       <div className="swe-columns swe-heading">
         <h2><CodeXml size={16} />开发任务 · {report.cases.length} 题</h2>

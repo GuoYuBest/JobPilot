@@ -1,5 +1,6 @@
 """只读本机已发布的 SWE 评测，页面不能指定文件或启动执行。"""
 
+import hashlib
 import logging
 import re
 from datetime import datetime
@@ -11,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from core.development.swe_usage import StageName
 from core.development.task_store import TASK_ID_PATTERN
+from core.roles import Role
 
 from .json_body import parse_unique_json
 from .json_snapshot import read_snapshot
@@ -41,6 +43,43 @@ class Stage(_Record):
     responses: int = Field(ge=1, le=2**53 - 1)
 
 
+class CacheCall(_Record):
+    role: str
+    responses: int = Field(ge=1, le=2**53 - 1)
+    first_elapsed_ms: _Count
+    first_input_tokens: _Count
+    first_cached_input_tokens: _Count
+    input_tokens: _Count
+    cached_input_tokens: _Count
+    cache_write_input_tokens: _Count | None
+    prompt_chars: _Count | None
+    prefix_chars: _Count | None
+    repeated_chars: _Count | None
+
+    @model_validator(mode="after")
+    def _validate_call(self) -> Self:
+        later = self.input_tokens - self.first_input_tokens
+        if (
+            self.role not in (*Role, "direct", "intent", "unknown")
+            or not 0 <= self.cached_input_tokens - self.first_cached_input_tokens <= later
+            or self.first_cached_input_tokens > self.first_input_tokens
+            or (self.responses == 1 and later)
+            or (self.cache_write_input_tokens or 0) > self.input_tokens
+        ):
+            raise ValueError("角色缓存用量不符")
+        if self.prompt_chars is None:
+            if self.prefix_chars is not None or self.repeated_chars is not None:
+                raise ValueError("缺少提示词长度")
+        elif (
+            self.prefix_chars is None
+            or self.prefix_chars > self.prompt_chars
+            or self.repeated_chars is None
+            or self.repeated_chars > self.prompt_chars
+        ):
+            raise ValueError("提示词长度不符")
+        return self
+
+
 class Outcome(_Record):
     status: Literal["resolved", "unresolved", "error", "blocked"]
     elapsed_ms: _Count
@@ -52,6 +91,9 @@ class Outcome(_Record):
     request_id: Annotated[str, Field(pattern=f"^{TASK_ID_PATTERN}$")] | None
     stages: list[Stage] | None = Field(
         default=None, min_length=1, max_length=7, exclude_if=lambda v: v is None
+    )
+    cache_calls: list[CacheCall] | None = Field(
+        default=None, min_length=1, max_length=64, exclude_if=lambda v: v is None
     )
 
     @model_validator(mode="after")
@@ -65,6 +107,26 @@ class Outcome(_Record):
             or sum(r.output_tokens for r in rows) != self.output_tokens
         ):
             raise ValueError("分阶段用量与本题不符")
+        calls = self.cache_calls
+        if calls:
+            if (
+                not rows
+                or sum(c.input_tokens for c in calls) != self.input_tokens
+                or sum(c.responses for c in calls) != sum(r.responses for r in rows)
+                or sum(c.first_elapsed_ms for c in calls) > sum(r.elapsed_ms for r in rows)
+                or sum(c.cached_input_tokens for c in calls)
+                != sum(r.cached_input_tokens for r in rows)
+            ):
+                raise ValueError("缓存用量与阶段不符")
+            longest = 0
+            for call in calls:
+                if (
+                    (call.prompt_chars is None) != (calls[0].prompt_chars is None)
+                    or (call.prefix_chars or 0) > longest
+                    or (not longest and call.repeated_chars)
+                ):
+                    raise ValueError("跨调用字符计量不符")
+                longest = max(longest, call.prompt_chars or 0)
         return self
 
 
@@ -81,9 +143,11 @@ class SweCase(_Record):
 
     @model_validator(mode="after")
     def _validate_results(self) -> Self:
-        for result in (self.direct, self.platform):
+        for is_direct, result in ((True, self.direct), (False, self.platform)):
             if result is None:
                 continue
+            if any((c.role == "direct") != is_direct for c in result.cache_calls or ()):
+                raise ValueError("缓存角色与作答入口不符")
             if (result.fixed is not None and result.fixed > self.red) or (
                 result.retained is not None and result.retained > self.green
             ):
@@ -131,9 +195,46 @@ def load_report(path: Path, max_bytes: int = _REPORT_BYTES) -> SweReport:
     return SweReport.model_validate(parse_unique_json(raw.decode("utf-8-sig")))
 
 
+def _with_cache_baseline(
+    directory: Path, report: SweReport, budget: int = 128 * 1024
+) -> tuple[SweReport, int]:
+    """旧轮次可选的离线计量补充。只接收绑定原报告的数字，不能替换原成绩。"""
+    outcomes = [
+        result
+        for case in report.cases
+        for result in (case.direct, case.platform)
+        if result and result.stages
+    ]
+    if not outcomes or any(result.cache_calls for result in outcomes) or budget <= 0:
+        return report, 0
+    key = hashlib.sha256(report.model_dump_json().encode()).hexdigest()
+    size = 0
+    try:
+        path = directory / f"swe-cache-{key}.json"
+        expected = path.lstat().st_size
+        if expected > min(budget, 128 * 1024):
+            raise ValueError("缓存基线超过读取额度")
+        size = expected
+        raw = read_snapshot(path, size)
+        groups = parse_unique_json(raw.decode("utf-8-sig"))
+        if not isinstance(groups, list) or len(groups) != len(outcomes) or not all(groups):
+            raise ValueError("缓存基线不匹配")
+        data = report.model_dump()
+        rows = [case[arm] for case in data["cases"] for arm in ("direct", "platform")]
+        for row, calls in zip((r for r in rows if r and r.get("stages")), groups, strict=True):
+            row["cache_calls"] = calls
+        return SweReport.model_validate(data), size
+    except FileNotFoundError:
+        return report, size
+    except (OSError, ValueError, RuntimeError) as error:
+        _logger.warning("旧轮次缓存基线未载入 | type=%s", type(error).__name__)
+        return report, size
+
+
 def read_swe(directory: Path) -> SweSnapshot:
     try:
-        return SweSnapshot(report=load_report(directory / REPORT_NAME))
+        report, _ = _with_cache_baseline(directory, load_report(directory / REPORT_NAME))
+        return SweSnapshot(report=report)
     except FileNotFoundError:
         return SweSnapshot(report=None)
     except (OSError, ValueError, RuntimeError) as error:
@@ -189,4 +290,7 @@ def read_swe_history(directory: Path) -> SweHistory:
     reports = sorted(
         by_id.values(), key=lambda r: (datetime.fromisoformat(r.created), r.id), reverse=True
     )
+    for i, report in enumerate(reports):
+        reports[i], used = _with_cache_baseline(directory, report, remaining)
+        remaining -= used
     return SweHistory(reports=reports, skipped=skipped)

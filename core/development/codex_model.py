@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, get_buffer_string
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, get_buffer_string
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import ensure_config
 from pydantic import BaseModel, TypeAdapter
@@ -439,7 +439,12 @@ class CodexChatModel(BaseChatModel):
             if output_model is not None
             else ""
         )
-        prefix = _INSTRUCTIONS + instructions + "\n"
+        if self.role is not None and messages and isinstance(messages[0], SystemMessage):
+            # 保留公共可信边界，将本次权限和阶段约束置于项目资料之后、所有对话之前。
+            prefix = _INSTRUCTIONS + "\n"
+            messages = [messages[0], SystemMessage(content=instructions), *messages[1:]]
+        else:
+            prefix = _INSTRUCTIONS + instructions + "\n"
         metadata: dict[str, object] = {}
         if self.is_summarizer:
             metadata["model_name"] = model
@@ -493,7 +498,10 @@ class CodexChatModel(BaseChatModel):
                         events=events,
                         warning_seconds=self.settings.execution_silence_warning_seconds,
                         timeout=None if can_write else self.settings.timeout_seconds,
-                        meter=start_meter(),
+                        meter=start_meter(
+                            role.value if role else ("unknown" if self.is_summarizer else "intent"),
+                            prompt,
+                        ),
                     )
                 elif can_write:
                     run_execution(

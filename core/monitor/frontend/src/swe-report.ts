@@ -1,4 +1,5 @@
 import { request, validText } from './json-request.ts'
+import { type CacheCall, count, validCacheCalls } from './swe-cache.ts'
 import { isObject } from './workflow.ts'
 
 export const stageLabels = {
@@ -15,6 +16,7 @@ export type Outcome = {
   input_tokens: number | null; output_tokens: number | null
   reason: string; request_id: string | null
   stages?: Stage[] | null
+  cache_calls?: CacheCall[] | null
 }
 export type SweCase = {
   id: string; title: string; requirement: string; base: string; reference: string
@@ -24,10 +26,9 @@ export type SweReport = { version: 1; id: string; created: string; model: string
 
 const isId = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9-]{1,80}$/.test(value)
 const isSha = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value)
-const count = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 
-function validStages(raw: unknown, elapsed: number, input: number | null, output: number | null) {
+function validStages(raw: unknown, elapsed: number, input: number | null, output: number | null):
+  raw is Stage[] | null | undefined {
   if (raw == null) return true
   if (!Array.isArray(raw) || !raw.length || raw.length > Object.keys(stageLabels).length) return false
   const names = new Set<string>()
@@ -46,7 +47,7 @@ function validStages(raw: unknown, elapsed: number, input: number | null, output
   return ms <= elapsed && incoming === input && outgoing === output
 }
 
-function validOutcome(value: unknown, red: number, green: number) {
+function validOutcome(value: unknown, red: number, green: number, side: 'direct' | 'platform') {
   if (value === null) return true
   if (!isObject(value)) return false
   const { status, request_id, elapsed_ms, input_tokens, output_tokens, fixed, retained, reason } = value
@@ -55,7 +56,8 @@ function validOutcome(value: unknown, red: number, green: number) {
     || (input_tokens !== null && !count(input_tokens)) || (output_tokens !== null && !count(output_tokens))
     || (fixed !== null && (!count(fixed) || fixed > red))
     || (retained !== null && (!count(retained) || retained > green))) return false
-  if (!validStages(value.stages, elapsed_ms, input_tokens, output_tokens)) return false
+  if (!validStages(value.stages, elapsed_ms, input_tokens, output_tokens)
+    || !validCacheCalls(value.cache_calls, value.stages, side)) return false
   if (status === 'blocked' || status === 'error') return true
   return (status === 'resolved' || status === 'unresolved') && fixed !== null && retained !== null
     && (status === 'resolved') === (fixed === red && retained === green)
@@ -73,8 +75,8 @@ export function validSnapshot(data: unknown): data is { report: SweReport | null
   return Array.isArray(rows) && rows.length > 0 && rows.length <= 100 && rows.every(row =>
     isObject(row) && isId(row.id) && validText(row.title, 120) && validText(row.requirement, 4000)
     && isSha(row.base) && isSha(row.reference) && count(row.red) && row.red > 0
-    && count(row.green) && row.green > 0 && validOutcome(row.direct, row.red, row.green)
-    && validOutcome(row.platform, row.red, row.green)) && new Set(rows.map(row => row.id)).size === rows.length
+    && count(row.green) && row.green > 0 && validOutcome(row.direct, row.red, row.green, 'direct')
+    && validOutcome(row.platform, row.red, row.green, 'platform')) && new Set(rows.map(row => row.id)).size === rows.length
 }
 
 type History = { reports: SweReport[]; skipped: number }

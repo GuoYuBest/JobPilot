@@ -39,8 +39,8 @@ class RoleDefinition:
 
 
 def _compose_prompt(instructions: str, *rules: str) -> str:
-    """保留角色身份作为首句，按职责追加适用的规则。"""
-    return "\n\n".join((instructions, COMMON_RULES, *rules))
+    """公共约束在前，再按职责加入角色身份和适用规则。"""
+    return "\n\n".join((COMMON_RULES, instructions, *rules))
 
 
 ROLE_REGISTRY: Mapping[Role, RoleDefinition] = MappingProxyType(

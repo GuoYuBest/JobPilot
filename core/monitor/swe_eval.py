@@ -27,6 +27,7 @@ from .swe_dataset import TASKS, Task, base_commit, checks
 from .swe_trial import Arm, TrialReceipt, attempt
 
 _OUTPUT = Path(__file__).resolve().parents[2] / "output/tests"
+_RECEIPT_BYTES = 64 * 1024
 _ERRORS = (ValueError, OSError, RuntimeError, subprocess.SubprocessError)
 
 
@@ -98,11 +99,13 @@ def evaluate(task: Task, base: str, old: dict[str, bool], folder: Path, arm: Arm
     dest = folder / (task.id + "-" + arm)
     if not dest.exists():
         return None
-    receipt = TrialReceipt.model_validate_json(read_snapshot(dest / "receipt.json", 16384))
+    receipt = TrialReceipt.model_validate_json(read_snapshot(dest / "receipt.json", _RECEIPT_BYTES))
     if (dest / "continuation").exists():
         dest = dest / "continuation"
         first = receipt
-        receipt = TrialReceipt.model_validate_json(read_snapshot(dest / "receipt.json", 16384))
+        receipt = TrialReceipt.model_validate_json(
+            read_snapshot(dest / "receipt.json", _RECEIPT_BYTES)
+        )
         if (
             arm != "platform"
             or first.status != "blocked"
@@ -221,7 +224,9 @@ def main() -> None:
         resume = None
         if args.resume_access:
             rid, rev = args.resume_access
-            last = TrialReceipt.model_validate_json(read_snapshot(dest / "receipt.json", 16384))
+            last = TrialReceipt.model_validate_json(
+                read_snapshot(dest / "receipt.json", _RECEIPT_BYTES)
+            )
             if args.arm != "platform" or last.status != "blocked" or last.request_id != rid:
                 parser.error("不匹配原受阻请求")
             resume = (rid, int(rev))

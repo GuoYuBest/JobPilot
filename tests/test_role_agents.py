@@ -49,6 +49,28 @@ def test_role_catalog_has_five_distinct_prompts() -> None:
     for role, prompt in ROLE_PROMPTS.items():
         title, focus = _ROLE_EXPECTATIONS[role]
         assert title in prompt and focus in prompt
+        assert prompt.startswith(COMMON_RULES)
+
+
+def test_roles_share_project_prefix_and_keep_role_instructions_separate(
+    tmp_path: Path, observed_model: tuple[FakeListChatModel, Mock]
+) -> None:
+    rules = '规则原文 {"placeholder": "{instructions}"}'
+    (tmp_path / "AGENTS.md").write_text(rules, encoding="utf-8")
+    (tmp_path / "ARCHITECTURE.md").write_text("共同架构", encoding="utf-8")
+    model, started = observed_model
+    context = ProjectContext(root=tmp_path)
+    prefixes = set()
+    for role in Role:
+        query = f"检查本次变更 {role.value}"
+        get_agent(role, model).invoke({"messages": [HumanMessage(content=query)]}, context=context)
+        [[system, human]] = started.call_args.args[1]
+        prefix, marker, role_text = system.content.partition(COMMON_RULES)
+        assert marker + role_text == ROLE_PROMPTS[role]
+        assert prefix.index("不改变角色权限") < prefix.index(rules) < prefix.index("共同架构")
+        assert query not in system.content and human.content == query
+        prefixes.add(prefix)
+    assert len(prefixes) == 1
 
 
 @pytest.mark.parametrize("role", list(Role))
