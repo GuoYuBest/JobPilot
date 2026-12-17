@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
 import { isLibrary, isQuizRuns, type Dataset, type Library, type QuizRuns, type Result, type Run } from './quiz-api.ts'
-import { quizStats, quizTrend, sameRubric } from './quiz-results.ts'
+import { latestComparison, quizPollDelay, quizStats, quizTrend, sameRubric } from './quiz-results.ts'
 
 const bank: Dataset = {
   id: 'test-bank', name: '模拟题库',
@@ -28,7 +28,10 @@ test('题库和答题记录拒绝重复编号、异常进度、矛盾分数和�
   const report = { active: null, error: null, runs: [latest] }
   assert.ok(isLibrary({ revision: 1, banks: [bank] }))
   assert.ok(isQuizRuns(report))
-  assert.ok(isQuizRuns({ ...report, runs: Array.from({ length: 12 }, (_, i) => ({ ...latest, id: String(i) })) }))
+  const history = Array.from({ length: 54 }, (_, i) => ({ ...latest, id: String(i), comparison_id: i ? 'ab-1' : null }))
+  assert.ok(isQuizRuns({ ...report, runs: history }))
+  assert.ok(!isQuizRuns({ ...report, runs: [...history, latest] }))
+  assert.ok(!isQuizRuns({ ...report, runs: [{ ...latest, comparison_id: 'bad id' }] }))
   assert.ok(!isQuizRuns({ ...report, runs: [{ ...latest, prompt_version: 0 }] }))
   assert.ok(!isLibrary({ revision: 1, banks: [bank, bank] }))
   assert.ok(!isQuizRuns({ ...report, active: { bank_id: bank.id, done: 4, total: 3 } }))
@@ -80,6 +83,81 @@ test('同模型趋势按编号核对每题快照，排除题面、分类、答�
   ]
   assert.deepEqual(quizTrend(runs, latest).map(item => item.id), ['earlier', 'latest'])
   assert.equal(runs[0], latest)
+})
+
+const tasks = Array.from({ length: 8 }, (_, i) => ({
+  ...bank, id: `p${i < 4 ? 0 : 1}-task${i}`, name: '任务集' + i,
+}))
+const comparisonRuns = ['甲', '乙', '丙'].flatMap(model => tasks.map(task => ({
+  ...latest, model, id: task.id + model.charCodeAt(0), comparison_id: 'abc', bank_id: task.id,
+  results: results.map(row => ({ ...row, actual: model + task.name + row.id })),
+})))
+
+test('组间空闲仅短时轮询未完成的同轮对比，完整、错误或超时后停止', () => {
+  const now = Date.parse(latest.started) + latest.elapsed_ms + 1000
+  const idle = { active: null, error: null, runs: [latest] }
+  const gap = { ...idle, runs: [latest, ...comparisonRuns.slice(1), comparisonRuns[1]] }
+  assert.equal(quizPollDelay(idle, now), 0)
+  assert.equal(quizPollDelay({ ...idle, active: { bank_id: bank.id, done: 0, total: 3 } }, now), 1500)
+  assert.equal(quizPollDelay(gap, now), 3000)
+  assert.equal(quizPollDelay(gap, now + 120000), 0)
+  assert.equal(quizPollDelay({ ...gap, error: '中断' }, now), 0)
+  assert.equal(quizPollDelay({ ...idle, runs: comparisonRuns }, now), 0)
+})
+
+test('多模型只聚合同轮同标准记录，重复记录不双计，残缺轮次不用其他历史补齐', () => {
+  assert.equal(latestComparison(tasks, [latest]), null)
+  const full = latestComparison(tasks, [latest, ...comparisonRuns, comparisonRuns[0]])!
+  assert.ok(full.complete)
+  assert.equal(full.completed, 24)
+  assert.equal(full.total, 24)
+  for (const row of full.rows) {
+    assert.equal(row.all.average, 50)
+    assert.equal(row.all.passed, 8)
+    assert.equal(row.exact.passed, 8)
+    assert.equal(row.exact.total, 16)
+    assert.equal(row.open.average, 50)
+    assert.equal(row.elapsed, 8 * latest.elapsed_ms)
+  }
+  const newer = { ...comparisonRuns[1], comparison_id: 'newer' }
+  const partial = latestComparison(tasks, [newer, ...comparisonRuns])!
+  assert.equal(partial.completed, 1)
+  assert.equal(partial.complete, false)
+  for (const fields of [{ sdk_version: '0.99' }, { revision: 99 }, { prompt_version: 3 },
+    { results: [{ ...results[0], answer: '改动标准答案' }, ...results.slice(1)] }]) {
+    const edited = [{ ...comparisonRuns[0], ...fields }, ...comparisonRuns.slice(1)]
+    assert.ok(latestComparison(tasks, edited)?.mismatch)
+  }
+  assert.ok(latestComparison(tasks.slice(1), comparisonRuns)?.mismatch)
+})
+
+test('对比未齐只显示进度，选择模型后切换任务集仍显示同轮该模型的明细', async t => {
+  let runs = [comparisonRuns[0]]
+  const posts: string[] = []
+  t.mock.method(globalThis, 'fetch', async (path: string, opts: RequestInit = {}) => {
+    if (opts.method === 'POST') posts.push(path)
+    if (path === '/api/tasks') return Response.json([])
+    if (path === '/api/datasets') return Response.json({ revision: 12, banks: tasks })
+    return Response.json({ active: null, error: null, runs })
+  })
+  const { page, browser, fire } = await mountMonitor(t, 'fixture')
+  await act(async () => {
+    browser.location.hash = '#quiz'
+    browser.dispatchEvent(new Event('hashchange'))
+  })
+  const comparison = () => page.all('section').find(n => n.attributes.get('aria-label') === '本轮模型对比')!
+  assert.match(comparison().textContent, /1 \/ 24 组/)
+  assert.doesNotMatch(comparison().textContent, /%/)
+  runs = comparisonRuns
+  await fire(page.one('button', '刷新结果'))
+  assert.match(comparison().textContent, /8 题 · 33.3%/)
+  assert.match(comparison().textContent, /8\/16 · 50.0%/)
+  assert.match(comparison().textContent, /50.0% · 8 题/)
+  await fire(comparison().one('button', '乙'))
+  await fire(page.one('button', '任务集41 / 3'))
+  assert.equal(comparison().one('button', '乙').attributes.get('aria-pressed'), 'true')
+  assert.ok(page.one('p', '乙任务集4q1'))
+  assert.deepEqual(posts, [])
 })
 
 test('任务评测集按最新快照分别显示结果、待测和题目更新，切换不启动评测', async t => {

@@ -18,7 +18,9 @@
 | POST `/api/datasets/preview` | 传入 `{format, text}`，返回 `{questions}`。只解析本次上传文本，逐题生成新编号，不写入题库。 |
 | POST `/api/datasets` | 提交读取时的版本和修改后的全部题库。后端校验通过后原子保存并返回新版本。版本冲突或已有运行返回 409，需刷新核对。 |
 | POST `/api/quiz-runs` | 传入 `{bank_id, revision}`，选择当前版本中的非空题库。202 返回启动状态，后台独立答题。 |
-| GET `/api/quiz-runs` | 返回 `{active, error, runs}`。`active` 为 `{bank_id, done, total}` 或 `null`，`error` 为最近一次故障说明或 `null`。每次完成后保留最近 10 次及每个在用题库的最新一次，去重后最多 30 条，按完成时间倒序。记录中的 `prompt_version` 标识系统提示词版本，旧记录按 1 读取，任务格式指令使用版本 2。 |
+| GET `/api/quiz-runs` | 返回 `{active, error, runs}`。`active` 为 `{bank_id, done, total}` 或 `null`，`error` 为最近一次故障说明或 `null`。普通评测保留最近 10 次及每个在用题库的最新一次，去重后最多 30 条。三模型对比独立保留最近 24 条。合计最多 54 条，按完成时间倒序。`prompt_version` 标识提示词版本，旧记录按 1 读取，任务格式指令使用版本 2。 |
+
+[三模型对比](../README.md#本机三模型对比)仅由本机程序通过 `start_run(directory, bank_id, revision, comparison=Comparison(id=group_id, model=tag))` 依次启动。每轮使用独立编号，预热后复用同一题库版本，逐组核对完成结果。网页请求不能指定模型或对比编号。`comparison_id` 为空表示普通记录，已有记录无需迁移。复用 Pydantic 配置副本、`open_llm` 和 LangSmith 离线实验，仅替换本轮模型标识，不改全局模型、连接和推理设置。SQLite 版本校验、运行互斥和历史留存沿用本机题库逻辑。
 
 [补齐命令](../install_datasets.py)复用 `Library`、`read_library` 和 `save_library`，不直接改 SQLite。LangSmith 的托管数据集接口不负责本机版本竞争和重名保护，LangChain 的检索与提示词接口也不负责安装题库。
 

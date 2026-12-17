@@ -54,7 +54,7 @@ function Reader({ bank, selected, select, edit, remove, disabled }: {
             <option value="">全部分类</option>
             {categories.map(value => <option key={value} value={value}>{value} · {questions.filter(q => q.category === value).length}</option>)}
           </select>
-          {domains.length > 0 && <select className="outline" aria-label="按场景筛选" value={scope}
+          {domains.length > 1 && <select className="outline" aria-label="按场景筛选" value={scope}
             onChange={event => setDomain(event.target.value)}>
             <option value="">全部场景</option>
             {domains.map(value => <option key={value} value={value}>{value} · {questions.filter(q => scenario(q) === value).length}</option>)}

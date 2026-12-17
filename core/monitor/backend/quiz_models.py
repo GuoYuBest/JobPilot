@@ -102,8 +102,16 @@ class Result(Question):
         return self
 
 
+class Comparison(_Record):
+    """仅由本地对比程序指定，不接受网页参数。"""
+
+    id: Identifier
+    model: str = Field(min_length=1, max_length=160)
+
+
 class Run(_Record):
     id: Identifier
+    comparison_id: Identifier | None = None
     bank_id: Identifier
     bank_name: Name
     revision: int = Field(ge=1)

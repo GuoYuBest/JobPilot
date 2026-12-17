@@ -12,7 +12,7 @@ from langsmith.schemas import Example
 from backend.config import get_settings
 from backend.llm import open_llm
 
-from .backend.quiz_models import Dataset, Result, Run, score_answer
+from .backend.quiz_models import Comparison, Dataset, Result, Run, score_answer
 from .langsmith_eval import local_client
 
 _PROMPT_VERSION = 2
@@ -24,11 +24,21 @@ _SYSTEM = (
 )
 
 
-def evaluate_dataset(bank: Dataset, revision: int, progress: Callable[[int], None]) -> Run:
+def evaluate_dataset(
+    bank: Dataset,
+    revision: int,
+    progress: Callable[[int], None],
+    *,
+    comparison: Comparison | None = None,
+) -> Run:
     """每题独立推理一次。仅在所有分数都可核实后返回不可变的历史快照。"""
     if not bank.questions:
         raise ValueError("空题库不能运行评测")
     settings = get_settings()
+    if comparison is not None:
+        # 覆盖仅限这次推理。连接地址、上下文、温度及云端隔离沿用工作台配置。
+        llm_config = settings.llm.model_copy(update={"model": comparison.model})
+        settings = settings.model_copy(update={"llm": llm_config})
     if not settings.llm.model:
         raise ValueError("本机模型未配置")
     started = datetime.now(UTC)
@@ -108,6 +118,7 @@ def evaluate_dataset(bank: Dataset, revision: int, progress: Callable[[int], Non
             raise ValueError("答题评测缺少结果")
     return Run(
         id=uuid4().hex,
+        comparison_id=comparison.id if comparison else None,
         bank_id=bank.id,
         bank_name=bank.name,
         revision=revision,

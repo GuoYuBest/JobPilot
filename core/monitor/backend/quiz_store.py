@@ -11,7 +11,7 @@ from time import perf_counter
 from pydantic import BaseModel, ConfigDict, Field
 
 from .evaluation_store import get_evaluation_path, open_quiz_store
-from .quiz_models import Dataset, Identifier, Library, Question, Run, initial_library
+from .quiz_models import Comparison, Dataset, Identifier, Library, Question, Run, initial_library
 
 _logger = logging.getLogger("uvicorn.monitor")
 _INTERRUPTED = "上次评测中断，未取得完整结果。请核实后重新运行。"
@@ -119,23 +119,32 @@ def save_library(directory: Path, library: Library) -> Library:
 def _runs(db: sqlite3.Connection) -> list[Run]:
     return [
         Run.model_validate_json(data)
-        for (data,) in db.execute("SELECT result FROM quiz_runs ORDER BY seq DESC LIMIT 30")
+        for (data,) in db.execute("SELECT result FROM quiz_runs ORDER BY seq DESC LIMIT 54")
     ]
 
 
 def _trim_runs(db: sqlite3.Connection) -> None:
     # 轮流评测多个任务集时，复测一个题库不应挤掉其他题库的最后一份基线。
-    # 额外记录只属于仍在使用的题库，最多 20 个。删除题库后的历史仍按最近 10 次保留。
+    # 普通记录保留最近 10 次及各在用题库的最近一次。三模型对比单独保留 3 × 8 份。
     db.execute("""
+        WITH ordinary AS (
+            SELECT seq, json_extract(result, '$.bank_id') AS bank_id
+            FROM quiz_runs WHERE json_extract(result, '$.comparison_id') IS NULL
+        )
         DELETE FROM quiz_runs WHERE seq NOT IN (
-            SELECT seq FROM (SELECT seq FROM quiz_runs ORDER BY seq DESC LIMIT 10)
+            SELECT seq FROM (SELECT seq FROM ordinary ORDER BY seq DESC LIMIT 10)
             UNION
-            SELECT max(seq) FROM quiz_runs
-            WHERE json_extract(result, '$.bank_id') IN (
+            SELECT max(seq) FROM ordinary
+            WHERE bank_id IN (
                 SELECT json_extract(item.value, '$.id')
                 FROM library, json_each(library.snapshot, '$.banks') AS item
             )
-            GROUP BY json_extract(result, '$.bank_id')
+            GROUP BY bank_id
+            UNION
+            SELECT seq FROM (
+                SELECT seq FROM quiz_runs WHERE json_extract(result, '$.comparison_id') IS NOT NULL
+                ORDER BY seq DESC LIMIT 24
+            )
         )
     """)
 
@@ -147,7 +156,12 @@ def read_runs(directory: Path) -> RunHistory:
 
 
 def _execute(
-    directory: Path, lease: sqlite3.Connection, bank: Dataset, revision: int, active: ActiveRun
+    directory: Path,
+    lease: sqlite3.Connection,
+    bank: Dataset,
+    revision: int,
+    active: ActiveRun,
+    comparison: Comparison | None,
 ) -> None:
     started = perf_counter()
 
@@ -162,9 +176,15 @@ def _execute(
         try:
             from ..quiz_eval import evaluate_dataset
 
-            run = evaluate_dataset(bank, revision, progress)
+            run = (
+                evaluate_dataset(bank, revision, progress, comparison=comparison)
+                if comparison
+                else evaluate_dataset(bank, revision, progress)
+            )
             if (
                 active.done != active.total
+                or run.comparison_id != (comparison.id if comparison else None)
+                or (comparison is not None and run.model != comparison.model)
                 or run.revision != revision
                 or run.bank_id != bank.id
                 or run.bank_name != bank.name
@@ -191,7 +211,9 @@ def _execute(
     _logger.info("题库评测完成 | elapsed_ms=%.2f", (perf_counter() - started) * 1000)
 
 
-def start_run(directory: Path, bank_id: str, revision: int) -> RunHistory:
+def start_run(
+    directory: Path, bank_id: str, revision: int, *, comparison: Comparison | None = None
+) -> RunHistory:
     """提交启动记录后再启动唯一工作线程。请求结束、界面切换均不重启任务。"""
     with ExitStack() as cleanup:
         with _store(directory) as db:
@@ -210,7 +232,7 @@ def start_run(directory: Path, bank_id: str, revision: int) -> RunHistory:
             history = RunHistory(active=active.model_copy(), error=None, runs=_runs(db))
         Thread(
             target=_execute,
-            args=(directory, lease, bank, revision, active),
+            args=(directory, lease, bank, revision, active, comparison),
             daemon=True,
             name="jobpilot-quiz",
         ).start()

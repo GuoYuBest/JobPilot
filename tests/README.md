@@ -90,15 +90,15 @@ Windows 工作台子角色带有 `JOBPILOT_CODEX_CHILD=1`。该进程只使用�
 
 ## 监测接口与前端
 
-[本地评测测试](test_evaluation.py)用虚构事件和独立临时目录核对按请求去重、轮转留存、用量、回执顺序、缺失证据、参数化基准分支、同源访问和失败提示。前端执行 [evaluation.test.ts](../core/monitor/frontend/src/evaluation.test.ts) 和 [quality.test.ts](../core/monitor/frontend/src/quality.test.ts) 核对分类、分组与口径。
+[本地评测](test_evaluation.py)用虚构事件核对去重、轮转、用量、回执顺序、证据缺失、分支、同源及异常。[前端分类](../core/monitor/frontend/src/evaluation.test.ts)和[质量统计](../core/monitor/frontend/src/quality.test.ts)核对分组与口径。
 
-如需单独记录工作流基线，在根目录运行 `uv run --locked --no-cache python -m core.monitor.benchmark`。命令复用 [test_development.py](test_development.py) 的模拟场景，按组统计并写入本机评测库。每个场景只计一次，所有参数分支都通过才算通过。失败、跳过或预期失败均不能计入通过数。收集错误或中断时不写成功记录。改变样本或验收标准时同步升级 [benchmark.py](../core/monitor/benchmark.py) 中的套件版本。普通全量测试不写本机评测库。
+`uv run --locked --no-cache python -m core.monitor.benchmark` 将[模拟场景](test_development.py)按组写入本机评测库。每场景计一次，全部分支通过才通过。收集错误、中断或普通测试不写成功记录。样本或标准变动须升级[套件版本](../core/monitor/benchmark.py)。
 
-增加 `--langsmith` 后单独记录[本地实验](../core/monitor/README.md#langsmith-本地评测)。[隔离测试](test_langsmith_eval.py)使用虚构样本和真实 SDK，在追踪环境变量开启时拦截 DNS、TCP 和 HTTP，验证不联网、分支缺失、状态偏差、断言失败、SDK 异常回执、只读接口和历史留存。运行 `uv run --locked --no-cache python -m pytest tests/test_langsmith_eval.py tests/test_evaluation.py` 即可，不需要真实模型、密钥或上传权限。
+加 `--langsmith` 另记[本地实验](../core/monitor/README.md#langsmith-本地评测)。[隔离测试](test_langsmith_eval.py)用虚构输入和真实 SDK，开启追踪并拦截 DNS、TCP、HTTP，验证离线、分支缺失、状态偏差、断言失败、异常回执、只读接口和历史留存。
 
-[开发题库测试](test_quiz_api.py)使用虚构题目与临时 SQLite，核对批量导入、补齐内置题库、写入冲突、任务互斥、中断恢复及按库保留最近结果。[答题评测测试](test_quiz_eval.py)检查八套任务集的场景分布、标准答案和开放题交叉误判，模拟模型回答以验证评分、输入隔离和离线 SDK。[旧公开题库测试](test_question_bank.py)保留历史接口覆盖。运行 `uv run --locked python -m pytest tests/test_quiz_api.py tests/test_quiz_eval.py tests/test_question_bank.py` 和 `npm --prefix core/monitor/frontend test`。无需下载模型或公开题库。桌面验收见 [Q10–Q17](acceptance.md#工作台质量评测)。
+[题库测试](test_quiz_api.py)用临时 SQLite 验证批量导入、补齐、冲突、互斥、中断恢复和历史留存，区分普通记录与同轮对比。[答题测试](test_quiz_eval.py)核对八套开发题分布、参考答案、开放题误判，用模拟模型检查评分、输入隔离与离线 SDK。保留[旧接口测试](test_question_bank.py)。见 [Q10–Q18](acceptance.md#工作台质量评测)。
 
-[监测接口测试](test_monitor_api.py)验证开发日志读取、字段过滤、本机同源约束、归档轮转、增量推送、重连、断开及服务退出。[监测前端](../core/monitor/frontend/README.md)使用 Node.js 24。在根目录运行 `npm --prefix core/monitor/frontend ci`、`npm --prefix core/monitor/frontend test` 和 `npm --prefix core/monitor/frontend run build`，验证事件归组、跨角色工具配对、结果状态、用量和严格类型。浏览器检查可使用临时日志目录模拟追加，在暂停接收期间写入结束记录，恢复时应补齐事件且无重复。
+[监测接口](test_monitor_api.py)测日志过滤、同源、轮转、推送、重连与退出。[前端](../core/monitor/frontend/README.md)用 Node.js 24，在其目录运行 `npm ci`、`npm test`、`npm run build` 核对事件分组、工具配对、状态、用量和类型。暂停接收时向临时日志追加结束记录，恢复后应无遗漏和重复。
 
 ## 开发上下文压缩、追溯与原任务人工决策
 

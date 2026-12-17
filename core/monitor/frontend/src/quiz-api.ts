@@ -10,6 +10,7 @@ export type Result = Question & {
 }
 export type Run = {
   id: string; bank_id: string; bank_name: string; revision: number; started: string
+  comparison_id?: string | null
   model: string; sdk_version: string; prompt_version?: number; elapsed_ms: number; results: Result[]
 }
 export type QuizRuns = {
@@ -52,6 +53,7 @@ function isResult(v: unknown): v is Result {
 
 function isRun(v: unknown): v is Run {
   return isObject(v) && isId(v.id) && isId(v.bank_id) && text(v.bank_name, 60)
+    && (v.comparison_id == null || isId(v.comparison_id))
     && count(v.revision, 1) && typeof v.started === 'string' && Number.isFinite(Date.parse(v.started))
     && text(v.model, 160) && text(v.sdk_version, 40) && count(v.elapsed_ms)
     && (v.prompt_version === undefined || count(v.prompt_version, 1))
@@ -65,7 +67,7 @@ export function isQuizRuns(v: unknown): v is QuizRuns {
   return (active === null || (isObject(active) && isId(active.bank_id)
     && count(active.done) && count(active.total, 1) && active.done <= active.total && active.total <= 200))
     && (error === null || text(error, 256))
-    && Array.isArray(runs) && runs.length <= 30 && runs.every(isRun) && unique(runs)
+    && Array.isArray(runs) && runs.length <= 54 && runs.every(isRun) && unique(runs)
 }
 
 async function request<T>(

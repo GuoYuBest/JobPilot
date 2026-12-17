@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from core.monitor.backend import create_app, quiz_store
-from core.monitor.backend.quiz_models import Dataset, Library, Question, Result, Run
+from core.monitor.backend.quiz_models import Comparison, Dataset, Library, Question, Result, Run
 from core.monitor.backend.quiz_store import ActiveRun, RunHistory
 from core.monitor.install_datasets import install_datasets
 
@@ -345,3 +345,37 @@ def test_mismatched_question_cannot_replace_completed_run(client: TestClient) ->
         assert client.post(_RUNS, json=_REQUEST).status_code == 202
         latest = _finished(client)
     assert latest.error and latest.runs == original.runs
+
+
+def test_comparison_keeps_ordinary_history_and_rejects_web_model_selection(
+    client: TestClient, tmp_path: Path
+) -> None:
+    for key in ("model", "comparison_id", "comparison"):
+        assert client.post(_RUNS, json=_REQUEST | {key: "demo"}).status_code == 422
+    with patch(_RUNNER, side_effect=_evaluate):
+        assert client.post(_RUNS, json=_REQUEST).status_code == 202
+        original = _finished(client).runs[0]
+    assert original.comparison_id is None
+
+    def compare(
+        bank: Dataset, revision: int, progress: Callable[[int], None], *, comparison: Comparison
+    ) -> Run:
+        run = _evaluate(bank, revision, progress)
+        run.comparison_id = comparison.id
+        run.model = comparison.model
+        return run
+
+    with patch(_RUNNER, side_effect=compare):
+        for n in range(25):
+            target = Comparison(id=f"round{n}", model=f"model:{n}")
+            quiz_store.start_run(tmp_path, "test", 1, comparison=target)
+            state = _finished(client)
+            assert not state.error
+            assert state.runs[0].comparison_id == target.id
+            assert state.runs[0].model == target.model
+    assert state.runs[-1] == original
+    assert [run.comparison_id for run in state.runs[:-1]] == [f"round{n}" for n in range(24, 0, -1)]
+    with patch(_RUNNER, side_effect=lambda *args, **kwargs: _evaluate(*args)):
+        quiz_store.start_run(tmp_path, "test", 1, comparison=target)
+        failed = _finished(client)
+        assert failed.error and failed.runs == state.runs

@@ -1,4 +1,18 @@
-import type { Question, Result, Run } from './quiz-api.ts'
+import type { Dataset, Question, QuizRuns, Result, Run } from './quiz-api.ts'
+
+const comparisonSize = 24
+
+// 串行运行时组间会短暂无活动。只为近期未完成的对比继续读取，避免中断后无限轮询。
+export function quizPollDelay({ active, error, runs }: QuizRuns, now = Date.now()) {
+  if (active) return 1500
+  const head = runs.find(run => run.comparison_id)
+  if (error || !head) return 0
+  const age = now - Date.parse(head.started) - head.elapsed_ms
+  if (Math.abs(age) > 120000) return 0
+  const completed = new Set(runs.filter(run => run.comparison_id === head.comparison_id)
+    .map(run => [run.model, run.bank_id].join('/')))
+  return completed.size < comparisonSize ? 3000 : 0
+}
 
 // 题库总版本也会随其他题库的修改变化。用每次保存的题目快照判断是否可比。
 export function sameRubric(questions: Question[], results: Result[]): boolean {
@@ -45,4 +59,33 @@ export function quizStats(rows: Result[]) {
     average: rows.length ? 100 * points / rows.length : null,
     groups: [...categories.values()].sort((a, b) => a.passed / a.total - b.passed / b.total),
   }
+}
+
+// API 按完成时间倒序返回。本轮未跑完时不能拿旧实验补缺，也不能把重复记录算两遍。
+export function latestComparison(banks: Dataset[], runs: Run[]) {
+  const head = runs.find(run => run.comparison_id)
+  if (!head?.comparison_id) return null
+  const tasks = banks.filter(bank => /^p[01]-/.test(bank.id))
+  const batch = runs.filter(run => run.comparison_id === head.comparison_id)
+  const models = [...new Set(batch.map(run => run.model).reverse())]
+  const mismatch = tasks.length !== 8 || tasks.some(bank => !bank.questions.length)
+    || models.length > 3 || batch.some(run => {
+      const bank = tasks.find(item => item.id === run.bank_id)
+      return !bank || !sameRubric(bank.questions, run.results) || run.revision !== head.revision
+        || (run.prompt_version ?? 1) !== (head.prompt_version ?? 1) || run.sdk_version !== head.sdk_version
+    })
+  const rows = mismatch ? [] : models.map(model => {
+    const records = tasks.flatMap(bank =>
+      batch.find(run => run.model === model && run.bank_id === bank.id) ?? [])
+    const answers = records.flatMap(run => run.results)
+    const elapsed = records.reduce((sum, run) => sum + run.elapsed_ms, 0)
+    return {
+      model, records, elapsed, all: quizStats(answers),
+      exact: quizStats(answers.filter(row => !row.keywords.length)),
+      open: quizStats(answers.filter(row => row.keywords.length > 0)),
+    }
+  })
+  const completed = rows.reduce((sum, row) => sum + row.records.length, 0)
+  const total = tasks.reduce((sum, bank) => sum + bank.questions.length, 0)
+  return { head, mismatch, rows, completed, total, complete: !mismatch && completed === comparisonSize }
 }

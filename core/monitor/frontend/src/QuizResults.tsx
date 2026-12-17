@@ -7,18 +7,55 @@ import { ratio } from './evaluation'
 import { duration } from './labels'
 import {
   readLibrary, readRuns, selectBank, selectedBank, startRun,
-  type Dataset, type QuizRuns, type Result, type Run,
+  type Dataset, type Result, type Run,
 } from './quiz-api'
-import { quizStats, quizTrend, sameRubric } from './quiz-results'
+import { latestComparison, quizPollDelay, quizStats, quizTrend, sameRubric } from './quiz-results'
 import { useTaskRead } from './use-task-read'
 import './quiz-results.css'
 
 const stamp = (iso: string) => new Date(iso).toLocaleString('zh-CN', { hour12: false })
-const pollDelay = (data: QuizRuns) => data.active ? 1500 : 0
 type Stats = ReturnType<typeof quizStats>
+type Comparison = NonNullable<ReturnType<typeof latestComparison>>
 
-function TaskSets({ banks, runs, selected, choose, posting }: {
+function ModelComparison({ data, selected, choose, posting }: {
+  data: Comparison; selected?: string; choose: (runs: Run[]) => void; posting: boolean
+}) {
+  const { rows, completed, complete, total, head } = data
+  if (data.mismatch) return <div className="notice" role="status">
+    最近一轮对比的题库、评分标准或运行版本不一致。请在评测记录中核对各次快照。
+  </div>
+  return <section className="panel model-comparison" aria-label="本轮模型对比">
+    <div className="task-sets-heading">
+      <h2><ChartNoAxesColumn size={16} />本轮模型对比</h2>
+      <span>题库 v{head.revision} · 提示词 v{head.prompt_version ?? 1} · 本机离线 · 关闭思考</span>
+      <span>{complete ? '已完成 · 点击模型查看各套结果' : `已完成 ${completed} / 24 组 · 全部完成后显示评分`}</span>
+    </div>
+    <table>
+      <thead><tr>
+        <th scope="col">模型</th><th scope="col">已测题数</th><th scope="col">规则通过</th>
+        <th scope="col">平均得分</th><th scope="col">定式题准确率</th><th scope="col">开放题要点覆盖率</th>
+        <th scope="col">总耗时</th><th scope="col">平均每题</th>
+      </tr></thead>
+      <tbody>{rows.map(({ model, records, all, exact, open, elapsed }) =>
+        <tr key={model} className={selected === model ? 'is-selected' : undefined}>
+          <th scope="row"><button aria-pressed={selected === model} disabled={posting}
+            onClick={() => choose(records)}>{model}</button></th>
+          <td>{all.total} / {total}</td>
+          {complete ? <>
+            <td>{all.passed} 题 · <strong>{ratio(all.passed, all.total)}</strong></td>
+            <td>{all.average?.toFixed(1)}</td>
+            <td>{exact.total ? `${exact.passed}/${exact.total} · ${ratio(exact.passed, exact.total)}` : '—'}</td>
+            <td>{open.total ? `${open.average?.toFixed(1)}% · ${open.total} 题` : '—'}</td>
+            <td>{duration(elapsed)}</td><td>{duration(elapsed / all.total)}</td>
+          </> : <td colSpan={6}><progress value={all.total} max={total} aria-label={model + '覆盖题数'} /></td>}
+        </tr>)}</tbody>
+    </table>
+  </section>
+}
+
+function TaskSets({ banks, runs, selected, choose, posting, model }: {
   banks: Dataset[]; runs: Run[]; selected?: string; choose: (id: string) => void; posting: boolean
+  model?: string
 }) {
   const tasks = banks.filter(bank => /^p[01]-/.test(bank.id))
   if (!tasks.length) return null
@@ -26,7 +63,7 @@ function TaskSets({ banks, runs, selected, choose, posting }: {
     <div className="task-sets-heading">
       <h2><BookOpen size={16} />中文任务评测集</h2>
       <span>{tasks.length} 套 · {tasks.reduce((total, bank) => total + bank.questions.length, 0)} 题</span>
-      <span>各题库最新记录 · 规则通过数 / 题数</span>
+      <span>{model ? '本轮 · ' + model : '各题库最新记录'} · 规则通过数 / 题数</span>
     </div>
     {['p0', 'p1'].map(level => {
       const group = tasks.filter(bank => bank.id.startsWith(level + '-'))
@@ -38,7 +75,7 @@ function TaskSets({ banks, runs, selected, choose, posting }: {
           const count = last?.results.filter(item => item.passed).length ?? 0
           const total = bank.questions.length
           const label = current ? count + ' / ' + total : last ? '题目已更新' : total ? '待测 · ' + total + ' 题' : '空题库'
-          return <button key={bank.id} disabled={posting} aria-pressed={selected === bank.id}
+          return <button key={bank.id} disabled={posting || (!!model && !last)} aria-pressed={selected === bank.id}
             title={bank.name + (last ? ' · ' + last.model + ' · ' + stamp(last.started) : '')}
             onClick={() => choose(bank.id)}>
             <strong>{bank.name.replace(/^P[01] · /, '') || bank.name}</strong>
@@ -194,7 +231,7 @@ export default function QuizResults() {
   const [error, setError] = useState('')
   const submitting = useRef(false)
   const library = useTaskRead(readLibrary, 0, '')
-  const history = useTaskRead(readRuns, pollDelay, '', posting)
+  const history = useTaskRead(readRuns, quizPollDelay, '', posting)
   const { active, runs = [] } = history.data ?? {}
   const banks = library.data?.banks ?? []
   const options = new Map(banks.map(bank => [bank.id, bank.name + ' · ' + bank.questions.length + ' 题']))
@@ -205,12 +242,14 @@ export default function QuizResults() {
   const bank = banks.find(item => item.id === bankId)
   const records = runs.filter(item => item.bank_id === bankId)
   const run = records.find(item => item.id === runId) ?? records[0]
+  const comparison = latestComparison(banks, runs)
+  const focused = comparison?.rows.find(row => row.records.some(item => item.id === run?.id))
   const loading = library.loading || history.loading
   const failed = library.failed || history.failed
-  function chooseBank(id: string) {
+  function chooseBank(id: string, selection = focused?.records) {
     setChosen(id)
     if (banks.some(item => item.id === id)) selectBank(id)
-    setRunId('')
+    setRunId(selection?.find(item => item.bank_id === id)?.id ?? '')
   }
   useEffect(() => {
     const original = document.title
@@ -239,6 +278,7 @@ export default function QuizResults() {
     <div className="summary">
       <div className="row"><h1>答题评测</h1><span className="counter">LangSmith 本地评测</span></div>
       <div className="row">
+        {comparison && <span className="quiz-explain">开始评测使用工作台默认模型</span>}
         <a href="#questions" className="outline"><BookOpen size={15} />管理题库</a>
         <button className="outline" disabled={loading || posting} onClick={() => {
           setError('')
@@ -250,7 +290,10 @@ export default function QuizResults() {
         </button>
       </div>
     </div>
-    {history.data && <TaskSets banks={banks} runs={runs} selected={bankId} choose={chooseBank} posting={posting} />}
+    {comparison && <ModelComparison data={comparison} selected={focused?.model} posting={posting}
+      choose={items => chooseBank((items.find(item => item.bank_id === bankId) ?? items[0]).bank_id, items)} />}
+    {history.data && <TaskSets banks={banks} runs={focused?.records ?? runs} model={focused?.model}
+      selected={bankId} choose={chooseBank} posting={posting} />}
     <div className="quiz-pickers">
       <label>题库<select value={bankId ?? ''} disabled={!options.size || posting}
         onChange={event => chooseBank(event.target.value)}>

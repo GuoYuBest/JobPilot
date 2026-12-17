@@ -1,5 +1,6 @@
 """中文题库、离线判分及回答与评分标准的隔离。"""
 
+import re
 import socket
 from collections import Counter
 from contextlib import nullcontext
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 
 from backend.llm import LocalLlm
 from core.monitor.backend.quiz_models import (
+    Comparison,
     Dataset,
     Question,
     Result,
@@ -48,7 +50,7 @@ def test_initial_development_set_has_sources_and_consistent_rules() -> None:
         assert score_answer(item, item.answer) == (1.0, [])
 
 
-def test_task_sets_balance_domains_and_check_all_reference_answers() -> None:
+def test_development_only_task_sets_and_reference_answers() -> None:
     tasks = initial_library().banks[:-1]
     assert [bank.id for bank in tasks] == [
         "p0-intent",
@@ -70,7 +72,10 @@ def test_task_sets_balance_domains_and_check_all_reference_answers() -> None:
             "边界与歧义案例": 4,
             "对抗性案例": 2,
         }
-        assert Counter(q.source[:6] for q in bank.questions) == {"模拟·开发·": 12, "模拟·业务·": 8}
+        assert all(q.source.startswith("模拟·开发·") for q in bank.questions)
+        assert not re.search(
+            "求职|投递|面试|问候|简历|岗位|招聘|应聘|履历|职位", bank.model_dump_json()
+        )
         for question in bank.questions:
             assert score_answer(question, question.answer) == (1.0, []), question.id
             assert score_answer(question, "无关内容")[0] == 0, question.id
@@ -130,6 +135,24 @@ def test_only_questions_reach_model_and_no_telemetry(monkeypatch: pytest.MonkeyP
     ]
     assert record.results[0].actual == "核对编号和时间。"
     assert record.results[0].answer == bank.questions[0].answer
+
+
+def test_local_comparison_overrides_only_model_and_keeps_defaults() -> None:
+    from backend.config import get_settings
+
+    settings = get_settings()
+    original_model = settings.llm.model
+    profile = Comparison(id="batch1", model="test:9b")
+    with patch(
+        "core.monitor.quiz_eval.open_llm",
+        return_value=nullcontext(Mock(invoke=Mock(side_effect=["编号 时间", "开发 A 组"]))),
+    ) as client:
+        result = evaluate_dataset(_sample(), 2, Mock(), comparison=profile)
+    used = client.call_args.args[0].llm
+    assert used.model == result.model == profile.model
+    assert result.comparison_id == profile.id
+    assert used.model_copy(update={"model": original_model}) == settings.llm
+    assert get_settings().llm.model == original_model
 
 
 def test_no_retry_or_false_failure_on_inference_error() -> None:

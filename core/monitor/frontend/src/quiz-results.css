@@ -71,6 +71,41 @@
 .task-sets-heading span:last-child {
   margin-left: auto;
 }
+.model-comparison .task-sets-heading {
+  padding: 10px 16px;
+}
+.model-comparison table {
+  border-collapse: collapse;
+  font-size: var(--quiz-muted);
+  text-align: right;
+}
+.model-comparison :is(th, td) {
+  position: static;
+  width: auto;
+  padding: 6px 16px;
+  cursor: auto;
+  white-space: nowrap;
+}
+.model-comparison th:first-child {
+  text-align: left;
+}
+.model-comparison tbody th {
+  background: transparent;
+}
+.model-comparison tbody tr:last-child > * {
+  border: 0;
+}
+.model-comparison .is-selected {
+  background: var(--selected);
+}
+.model-comparison button {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--primary);
+}
+.model-comparison button:hover {
+  text-decoration: underline;
+}
 .task-set-row {
   display: grid;
   grid-template-columns: 26px repeat(4, minmax(0, 1fr));
