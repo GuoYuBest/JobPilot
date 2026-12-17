@@ -25,6 +25,7 @@ from .event_feed import EventFeed
 from .monitor_events import EventBatch
 from .question_bank import QuestionBank, read_question_bank
 from .quiz_api import QUIZ_ROUTES, create_quiz_router
+from .swe_api import SWE_PATH, SweSnapshot, read_swe
 from .task_api import TASK_PATH, create_task_router
 
 _HOST = re.compile(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", re.IGNORECASE)
@@ -40,7 +41,7 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
     fetch_site = request.headers.get("sec-fetch-site", "none")
     path = request.scope["path"]
     route = path.rstrip("/")
-    is_json_api = path in QUIZ_ROUTES or path == ASSIST_PATH
+    is_json_api = path in QUIZ_ROUTES or path in (ASSIST_PATH, SWE_PATH)
     if not is_json_api and route not in (
         "/api/events",
         "/api/stream",
@@ -148,6 +149,10 @@ def create_app(
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
             _logger.error("本地评测不可用 | type=%s", type(error).__name__)
             raise HTTPException(503, "无法核实评测数据，请检查本地日志与评测库。") from None
+
+    @app.get(SWE_PATH)
+    def get_swe() -> SweSnapshot:
+        return read_swe(directory)
 
     @app.get("/api/question-bank")
     def get_question_bank() -> QuestionBank:

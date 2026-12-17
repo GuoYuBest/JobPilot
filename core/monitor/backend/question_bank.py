@@ -1,13 +1,13 @@
 """只读本地题库快照。浏览器不能指定路径、来源或导入操作。"""
 
-import os
-import stat
 from datetime import timedelta
 from pathlib import Path
 from typing import Self
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+
+from .json_snapshot import read_snapshot
 
 SHARE_ID = "452ccafc-18e1-4314-885b-edd735f17b9d"
 DATASET_NAME = "LangChain Docs Q&A"
@@ -50,15 +50,6 @@ def get_question_path(directory: Path) -> Path:
 
 
 def read_question_bank(directory: Path) -> QuestionBank:
-    path = get_question_path(directory)
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_BANK_BYTES:
-        raise OSError("题库文件不可用")
-    with path.open("rb") as stream:
-        opened = os.fstat(stream.fileno())
-        if not os.path.samestat(info, opened) or opened.st_nlink != 1:
-            raise OSError("题库文件已更换")
-        raw = stream.read(info.st_size + 1)
-        if len(raw) != info.st_size:
-            raise OSError("读取期间题库文件已更改")
-    return QuestionBank.model_validate_json(raw)
+    return QuestionBank.model_validate_json(
+        read_snapshot(get_question_path(directory), MAX_BANK_BYTES)
+    )

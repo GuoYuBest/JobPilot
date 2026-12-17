@@ -25,10 +25,10 @@ from core.logger import (
 )
 from core.logger.event_labels import summarize_request
 from core.monitor import get_monitor_url
-from core.roles import ROLE_REGISTRY
+from core.roles import ROLE_REGISTRY, ProjectContext
 
 from .chat_request import ChatRequest
-from .codex_model import CHILD_MARKER, CodexChatModel
+from .codex_model import CHILD_MARKER, CodexChatModel, evaluation_root, in_evaluation
 from .context_session import ContextPersistenceError, load_chat_history, save_chat_reply
 from .context_store import ContextStore
 from .task_decisions import TaskDecision, apply_task_decision
@@ -138,6 +138,8 @@ def _dispatch_request(
     if chat and not settings.auto_route:
         log_event("request.blocked", "对话自动分派已关闭", level=logging.WARNING)
         return RouteResult(status="unavailable", message="本项目已关闭对话自动分派。")
+    if session and session.task.is_evaluation != in_evaluation():
+        return RouteResult(status="unavailable", message="评测任务只能在独立副本中运行。")
     prepare_only = bool(session and session.task.revision and execute is False)
     if (execute is True or prepare_only) and not is_request_tracked(request_id):
         log_event("request.tracking.failed", "执行请求开始事件未写入", level=logging.ERROR)
@@ -157,13 +159,15 @@ def _dispatch_request(
         if not current_text.strip() and session.task.clarifications:
             current_text = messages.pop().text
     can_execute = execute is True and settings.allow_writes
+    root = evaluation_root()
     with open_task_store() if session and can_execute else nullcontext():
         return service.router.route(
             current_text,
             history=messages,
+            context=ProjectContext(root=root) if root else None,
             role_models=service.models,
             allow_execution=can_execute,
-            plan_execution=chat is not None,
+            plan_execution=chat is not None or in_evaluation(),
             prepare_only=prepare_only,
             recorder=session,
         )
@@ -204,7 +208,7 @@ def resume_development(
         if not (settings.enabled and settings.auto_route and settings.allow_writes):
             return RouteResult(status="unavailable", message="当前配置不允许恢复执行。")
         task = get_development_task(request_id)
-        if task is None:
+        if task is None or task.is_evaluation:
             return RouteResult(status="unavailable", message="开发任务不存在。")
         session = TaskSession(task)
         session.claim(expected_revision, clarification)
@@ -282,7 +286,11 @@ def _run_development(
                         text = text.model_copy(update={"session_id": None})
                 if session is None and (isinstance(text, ChatRequest) or execute is True):
                     request = text if isinstance(text, ChatRequest) else ChatRequest(text=text)
-                    session = TaskSession(DevelopmentTask(request_id=request_id, request=request))
+                    session = TaskSession(
+                        DevelopmentTask(
+                            request_id=request_id, request=request, is_evaluation=in_evaluation()
+                        )
+                    )
                 result = _dispatch_request(
                     text,
                     request_id,

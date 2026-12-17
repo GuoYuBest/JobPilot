@@ -1,0 +1,165 @@
+"""只模拟开发入口和评测结果，不调用真实模型或宿主项目。"""
+
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+import core.development as development
+from backend.config import DevelopmentSettings
+from core.development import ChatRequest, DevelopmentTask
+from core.development.codex_model import codex_command, evaluation_workspace, in_evaluation
+from core.development.task_decisions import get_decision_actions
+from core.development.task_store import TaskSession
+from core.intent import RouteResult
+from core.monitor import swe_eval, swe_trial
+from core.monitor.backend.swe_api import read_swe
+from core.monitor.swe_dataset import TASKS, extract_patch
+
+_TASK = TASKS[0]
+_BASE = "1" * 40
+_MODEL = "gpt-test"
+_RID = "1" * 32
+
+
+def test_manual_evaluation_rechecks_original_plan() -> None:
+    current = DevelopmentTask(
+        request_id=_RID, request=ChatRequest(text=_TASK.prompt), revision=4, is_evaluation=True
+    )
+    settings = DevelopmentSettings(enabled=True, auto_route=False, allow_writes=True)
+    with (
+        patch.object(development, "_get_service") as service,
+        patch.object(development, "is_request_tracked", return_value=True),
+        patch.object(development, "open_task_store"),
+        patch.object(development, "log_event"),
+    ):
+
+        def invoke() -> RouteResult:
+            return development._dispatch_request(
+                _TASK.prompt,
+                _RID,
+                execute=True,
+                session=TaskSession(current),
+                settings=settings,
+                store=None,
+            )
+
+        assert invoke().status == "unavailable"
+        service.assert_not_called()
+        with evaluation_workspace(_MODEL) as root:
+            invoke()
+        options = service.return_value.router.route.call_args.kwargs
+        assert options["context"].root == root
+        assert options["plan_execution"] and options["recorder"].task == current
+
+
+def test_sandbox_scoped_to_independent_copy() -> None:
+    normal = codex_command("codex", True)
+    with evaluation_workspace(_MODEL) as root:
+        for writable, profile in [(False, "read-only"), (True, "workspace-write")]:
+            path, command = codex_command("codex", writable)
+            assert path == root and path != normal[0] and root.is_dir()
+            assert profile in command and _MODEL in command
+        with pytest.raises(RuntimeError), evaluation_workspace(_MODEL):
+            pytest.fail("不应启动递归评测")
+    assert not root.exists() and not in_evaluation()
+    assert codex_command("codex", True) == normal
+
+
+def test_new_test_allowed_existing_test_rejected(tmp_path: Path) -> None:
+    with (
+        patch(
+            "core.monitor.swe_dataset.command", side_effect=[b"", b"tests/test_case.py", b"exists"]
+        ),
+        pytest.raises(ValueError),
+    ):
+        extract_patch(tmp_path, _TASK)
+    with patch(
+        "core.monitor.swe_dataset.command", side_effect=[b"", b"tests/test_case.py", b"", b"diff"]
+    ):
+        assert extract_patch(tmp_path, _TASK) == b"diff"
+
+
+@pytest.fixture
+def prepared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(swe_eval, "TASKS", (_TASK,))
+    monkeypatch.setattr(swe_eval, "base_commit", lambda t: _BASE)
+    monkeypatch.setattr(swe_trial, "base_commit", lambda t: _BASE)
+    monkeypatch.setattr(swe_trial, "prepare", lambda root, base: None)
+    with patch.object(
+        swe_eval, "checks", side_effect=[{"fix": False, "keep": True}, {"fix": True, "keep": True}]
+    ):
+        folder = tmp_path / "swe-test"
+        folder.mkdir()
+        swe_eval.calibrate(folder, _MODEL)
+    return folder
+
+
+@pytest.mark.parametrize(
+    ("fix", "keep", "expected"),
+    [(True, True, "resolved"), (True, False, "unresolved"), (False, True, "unresolved")],
+)
+def test_grade_requires_both_groups(prepared: Path, fix: bool, keep: bool, expected: str) -> None:
+    dest = prepared / "JP-001-direct"
+    with (
+        patch.object(swe_trial, "_direct", return_value=(24, 3)),
+        patch.object(swe_trial, "extract_patch", return_value=b"patch"),
+    ):
+        swe_trial.attempt(_TASK, _BASE, _MODEL, "direct", dest)
+        with pytest.raises(FileExistsError):
+            swe_trial.attempt(_TASK, _BASE, _MODEL, "direct", dest)
+    with patch.object(swe_eval, "checks", return_value={"fix": fix, "keep": keep}):
+        report = swe_eval.publish(prepared, prepared / "logs")
+    assert read_swe(prepared / "logs").report == report
+    row = report.cases[0]
+    assert row.platform is None and row.direct and row.direct.status == expected
+    assert row.direct.fixed == int(fix) and row.direct.retained == int(keep)
+    (dest / "candidate.patch").write_bytes(b"changed")
+    with patch.object(swe_eval, "checks") as check:
+        result = swe_eval.publish(prepared, prepared / "logs").cases[0].direct
+        assert result and result.status == "error"
+        check.assert_not_called()
+
+
+def test_no_replay_on_pause(prepared: Path) -> None:
+    current = DevelopmentTask(
+        request_id=_RID, request=ChatRequest(text=_TASK.prompt), is_evaluation=True
+    )
+    assert "confirm" not in get_decision_actions(current)
+    with (
+        patch.object(
+            swe_trial,
+            "run_development",
+            return_value=RouteResult(status="clarify", message="等待", request_id=_RID),
+        ) as run,
+        patch.object(swe_trial, "_tokens", return_value=(None, None)),
+        patch.object(swe_trial, "get_development_task", return_value=current),
+    ):
+        outcome = swe_trial.attempt(_TASK, _BASE, _MODEL, "platform", prepared / "JP-001-platform")
+        run.assert_called_once_with(_TASK.prompt, execute=True)
+        assert outcome.status == "blocked"
+        with evaluation_workspace(_MODEL) as root, pytest.raises(ValueError):
+            swe_trial._resume_access(_TASK, root, _RID, 1)
+    with patch.object(swe_eval, "checks") as check:
+        score = swe_eval.publish(prepared, prepared / "logs").cases[0].platform
+        assert score and score.status == "blocked" and score.request_id == _RID
+        check.assert_not_called()
+
+
+def test_failed_run_and_tampered_dataset(prepared: Path) -> None:
+    with (
+        patch.object(swe_trial, "_direct", side_effect=RuntimeError("sensitive")),
+        pytest.raises(RuntimeError),
+    ):
+        swe_trial.attempt(_TASK, _BASE, _MODEL, "direct", prepared / "JP-001-direct")
+    report = swe_eval.publish(prepared, prepared / "logs")
+    score = report.cases[0].direct
+    assert score and score.status == "error" and "sensitive" not in score.reason
+    path = prepared / "dataset.json"
+    raw = json.loads(path.read_text(encoding="utf8"))
+    raw["cases"][0]["base"] = "2" * 40
+    path.write_text(json.dumps(raw), encoding="utf8")
+    with pytest.raises(ValueError):
+        swe_eval.publish(prepared, prepared / "logs")
+    assert read_swe(prepared / "logs").report == report

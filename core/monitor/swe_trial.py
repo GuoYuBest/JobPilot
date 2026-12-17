@@ -1,0 +1,251 @@
+"""本机自建代码评测的两个答题入口。只向独立题目快照交付补丁。"""
+
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+from time import perf_counter
+from typing import Literal, override
+
+from langchain_core.prompts import PromptTemplate
+from langchain_core.runnables import RunnableLambda
+from langsmith import tracing_context
+from pydantic import Field
+
+from backend.config import get_development_settings
+from core.development import ChatRequest, _run_development, run_development
+from core.development.codex_model import (
+    build_child_environment,
+    codex_command,
+    evaluation_workspace,
+    resolve_codex_cli,
+)
+from core.development.delivery import delivery_gap
+from core.development.execution_monitor import run_execution
+from core.development.task_store import TaskSession, get_development_task
+from core.intent import RouteResult
+from core.logger.codex_events import CodexEvents
+from core.logger.llm_log import get_llm_log_directory
+
+from .backend.event_feed import iter_history
+from .backend.swe_api import Outcome
+from .swe_dataset import TASKS, Task, base_commit, extract_patch, prepare
+
+type Arm = Literal["direct", "platform"]
+
+
+class TrialReceipt(Outcome):
+    patch_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+
+
+_DIRECT = PromptTemplate.from_template(
+    "你是独立编程助手 Codex。本次只做这道题，自行实现并验证，勿分派。\n{task}"
+)
+
+
+class _DirectEvents(CodexEvents):
+    def __init__(self) -> None:
+        super().__init__(None)
+        self.usage: list[tuple[int | None, int | None]] = []
+
+    @override
+    def handle_line(self, line: bytes) -> None:
+        super().handle_line(line)
+        try:
+            event = json.loads(line)
+            if event.get("type") == "turn.completed":
+                usage = event["usage"]
+                self.usage.append((usage.get("input_tokens"), usage.get("output_tokens")))
+        except (ValueError, KeyError, AttributeError, RecursionError):
+            self.usage.append((None, None))
+
+
+def _total(values: list[int | None]) -> int | None:
+    if not values or any(type(n) is not int or n < 0 for n in values):
+        return None
+    return sum(n for n in values if n is not None)
+
+
+def _direct(task: Task, root: Path) -> tuple[int | None, int | None]:
+    settings = get_development_settings()
+    cwd, args = codex_command(resolve_codex_cli(settings), True)
+    if cwd != root or not settings.enabled or not settings.allow_writes:
+        raise RuntimeError("评测工作区或授权无效")
+    if os.name == "nt":
+        args.extend(["-c", "allow_login_shell=false"])
+        for name, value in (
+            ("GIT_OPTIONAL_LOCKS", "0"),
+            ("PYTHONDONTWRITEBYTECODE", "1"),
+            ("UV_NO_CACHE", "1"),
+        ):
+            args.extend(["-c", f'shell_environment_policy.set.{name}="{value}"'])
+    events = _DirectEvents()
+
+    def invoke(prompt: str) -> None:
+        run_execution(
+            args + ["-"],
+            prompt=prompt.encode(),
+            cwd=cwd,
+            env=build_child_environment(),
+            events=events,
+            warning_seconds=settings.execution_silence_warning_seconds,
+        )
+
+    with tracing_context(enabled=False):
+        RunnableLambda(invoke).invoke(_DIRECT.format(task=task.prompt))
+    if not events.has_completed or events.has_failed:
+        raise RuntimeError("直接调用未确认")
+    return _total([a for a, _ in events.usage]), _total([b for _, b in events.usage])
+
+
+def _tokens(request_id: str) -> tuple[int | None, int | None]:
+    directory = get_llm_log_directory(get_development_settings().logging)
+    events = [e for e in iter_history(directory) if e and e.request_id == request_id]
+    turns = [e for e in events if e.event == "turn.completed"]
+    if len(turns) != sum(e.event == "codex.requested" for e in events):
+        return None, None
+    return _total([e.input_tokens for e in turns]), _total([e.output_tokens for e in turns])
+
+
+def _access_session(task: Task, request_id: str, revision: int) -> TaskSession:
+    """仅限已核实的副本读取问题，沿用手动入口、原任务及版本。"""
+    current = get_development_task(request_id)
+    settings = get_development_settings()
+    if (
+        current is None
+        or current.revision != revision
+        or current.state.needs_intervention
+        or not current.is_evaluation
+        or current.request != ChatRequest(text=task.prompt)
+        or current.state.status != "waiting_confirmation"
+        or current.state.breakdown
+        or current.pending_clarification
+        or current.clarifications
+        or not current.state.question
+        or "拒绝" not in current.state.question
+        or "读取" not in current.state.question
+        or "独立副本" not in current.state.question
+        or not current.state.decision
+        or current.state.decision.intent != "execution"
+        or not settings.enabled
+        or not settings.allow_writes
+    ):
+        raise ValueError("无法核实原评测的只读澄清位置")
+    return TaskSession(current)
+
+
+def _resume_access(task: Task, root: Path, request_id: str, revision: int) -> RouteResult:
+    session = _access_session(task, request_id, revision)
+    if (
+        codex_command("", False)[0] != root
+        or not (root / "core/monitor/backend/README.md").read_bytes()
+    ):
+        raise ValueError("未核实当前评测副本")
+    session.claim(
+        revision,
+        "Codex 代核实：已在同一代码起点重建独立副本，宿主已读到后端说明。"
+        "请用相对路径读取当前目录内的后端 README、相关源码、调用方及测试。原任务范围和限制不变。",
+    )
+    return _run_development(task.prompt, execute=True, session=session)
+
+
+def attempt(
+    task: Task,
+    base: str,
+    model: str,
+    arm: Arm,
+    dest: Path,
+    *,
+    resume_access: tuple[str, int] | None = None,
+) -> Outcome:
+    """一次有明确授权的调用。拒绝复用旧目录，也不根据模型消息决定是否重发。"""
+    if task not in TASKS or base != base_commit(task) or arm not in ("platform", "direct"):
+        raise ValueError("未知评测输入")
+    if resume_access:
+        if arm != "platform":
+            raise ValueError("仅工作台支持澄清")
+        _access_session(task, *resume_access)
+    dest.mkdir()
+    result = TrialReceipt(
+        status="error",
+        elapsed_ms=0,
+        input_tokens=None,
+        output_tokens=None,
+        fixed=None,
+        retained=None,
+        reason="尚未完成准备",
+        request_id=resume_access[0] if resume_access else None,
+    )
+    started = perf_counter()
+    try:
+        return _collect(task, base, model, arm, dest, resume_access, result)
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        result.patch_sha256 = None
+        result.elapsed_ms = round((perf_counter() - started) * 1000)
+        result.reason = f"评测执行或清理异常（{type(error).__name__}），请核查原记录。"
+        raise
+    finally:
+        (dest / "receipt.json").write_text(result.model_dump_json(), encoding="utf8")
+
+
+def _collect(
+    task: Task,
+    base: str,
+    model: str,
+    arm: Arm,
+    dest: Path,
+    resume_access: tuple[str, int] | None,
+    result: TrialReceipt,
+) -> Outcome:
+    with evaluation_workspace(model) as root:
+        prepare(root, base)
+        print(task.id, arm, "ready", flush=True)
+        started = perf_counter()
+        if arm == "platform":
+            reply = (
+                _resume_access(task, root, *resume_access)
+                if resume_access
+                else run_development(task.prompt, execute=True)
+            )
+            result.elapsed_ms = round((perf_counter() - started) * 1000)
+            if resume_access and reply.request_id != resume_access[0]:
+                raise ValueError("原任务编号异常")
+            result.request_id = reply.request_id
+            print(
+                task.id,
+                reply.request_id,
+                reply.status,
+                reply.intent,
+                [r.value for r in reply.roles],
+                flush=True,
+            )
+            if reply.request_id:
+                result.input_tokens, result.output_tokens = _tokens(reply.request_id)
+            current = get_development_task(reply.request_id) if reply.request_id else None
+            if (
+                not current
+                or not current.is_evaluation
+                or current.request != ChatRequest(text=task.prompt)
+                or delivery_gap(current.state) is not None
+                or reply.status != "routed"
+                or reply.intent != "execution"
+                or not reply.reuse_reviews
+                or not reply.breakdown
+            ):
+                result.status = "error" if reply.status == "error" else "blocked"
+                result.reason = f"工作台未完成执行，状态 {reply.status}，未自动重试。"
+                return result
+        else:
+            result.input_tokens, result.output_tokens = _direct(task, root)
+            result.elapsed_ms = round((perf_counter() - started) * 1000)
+        try:
+            patch = extract_patch(root, task)
+        except ValueError:
+            result.status = "blocked"
+            result.reason = "发现超出约定文件范围的改动，补丁未进入评分。"
+            return result
+        (dest / "candidate.patch").write_bytes(patch)
+        result.patch_sha256 = hashlib.sha256(patch).hexdigest()
+        result.reason = "已提取补丁，等待独立测试。"
+        return result

@@ -205,9 +205,9 @@ export const projectTodos: Todo[] = [
       note: '已接入 Codex 评审题库开放题，可查看语义分、原文证据和通过判定分歧。真实需求、方案及交付质量评估和人工标注校准尚未完成。代码正确性仍由独立测试和审查确认。',
     },
     {
-      id: 'eval-swe-bench', priority: 'P1', status: 'open',
+      id: 'eval-swe-bench', priority: 'P1', status: 'active',
       title: '接入 SWE-bench 代码修复评测',
-      note: '在隔离环境用固定题集验证补丁，记录解决率、耗时与 Token。环境故障单独统计，结果与 JobPilot 全流程评测分开展示。',
+      note: '已接入 JobPilot 自建中文代码评测，分别记录 Codex 与工作台的验收、回归、耗时与 Token。官方 SWE-bench 题集和执行环境尚未接入。',
     },
     {
       id: 'eval-regression', priority: 'P2', status: 'open',

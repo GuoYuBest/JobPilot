@@ -59,6 +59,12 @@ class TaskDecision(BaseModel):
 
 def get_decision_actions(task: DevelopmentTask) -> tuple[DecisionAction, ...]:
     """仅描述当前位置，实际操作仍须独立核验宿主配置与版本。"""
+    if task.is_evaluation:
+        return (
+            ("cancel",)
+            if task.state.status in ("waiting_confirmation", "ready", "unconfirmed")
+            else ()
+        )
     if task.state.needs_intervention and task.state.status == "waiting_confirmation":
         return ("cancel",)
     if task.state.status == "waiting_confirmation" and task.state.breakdown is None:

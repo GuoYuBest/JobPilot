@@ -48,6 +48,7 @@ class DevelopmentTask(BaseModel):
     request_id: str = Field(pattern=f"^{TASK_ID_PATTERN}$")
     revision: int = Field(default=0, ge=0)
     request: ChatRequest
+    is_evaluation: bool = False
     clarifications: tuple[ChatMessage, ...] = ()
     pending_clarification: str | None = Field(default=None, min_length=1, max_length=4096)
     timeline: tuple[DecisionRecord, ...] = ()
@@ -57,7 +58,8 @@ class DevelopmentTask(BaseModel):
     @model_validator(mode="after")
     def validate_delivery(self) -> Self:
         if self.delivery is not None and (
-            self.delivery.revision + 1 != self.revision
+            self.is_evaluation
+            or self.delivery.revision + 1 != self.revision
             or delivery_gap(self.state) is not None
             or tuple(sorted(self.delivery.checked_ids)) != tuple(sorted(self.state.completed_ids))
         ):
@@ -285,6 +287,7 @@ class TaskSession:
             request_id=self.request_id,
             revision=revision + 1,
             request=self.task.request,
+            is_evaluation=self.task.is_evaluation,
             clarifications=messages,
             pending_clarification=pending,
             timeline=(*self.task.timeline, record) if record else self.task.timeline,

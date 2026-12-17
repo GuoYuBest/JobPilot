@@ -6,6 +6,23 @@
 
 在「运行监测」中查看已分派请求的[执行流程](frontend/README.md#查看执行流程)。后端按原编号接收补充、确认和取消，确认后由开发入口核对当前版本、范围、配置和角色权限。启动监测服务或刷新页面不会触发执行。未记录的步骤保持未确认，分派完成不代表验收通过。
 
+## 自建 SWE 代码评测
+
+[质量评测 → 代码评测](http://127.0.0.1:8765/#swe) 读取本机最近报告。采用 SWE-bench 的补丁测试思路，题目来自 JobPilot 历史提交，不能作为官方榜单成绩。没有 Docker、上传或提交钩子。每个提交不会自动变为题目。
+
+[题目定义](swe_dataset.py)固定中文需求、参考提交、允许修改的文件和[隐藏测试](swe_checks.py)。在完整 Git 仓库、已同步的锁定环境和离线 uv 缓存下，用新的轮次编号操作。首条命令自动提取各提交的第一父版本，在旧版和参考版分别回放，生成题集及逐项基线。旧版必须有失败项和通过项，参考版必须全过。
+
+```powershell
+uv run --locked python -m core.monitor.swe_eval prepare swe-demo
+uv run --locked python -m core.monitor.swe_eval run swe-demo --case JP-001 --arm direct --execute
+uv run --locked python -m core.monitor.swe_eval run swe-demo --case JP-001 --arm platform --execute
+uv run --locked python -m core.monitor.swe_eval grade swe-demo --execute
+```
+
+两条 run 各调用真实 Codex 一次作答，平台内部按角色调用多次。仅在明确授权后执行，按需选择题号，每个题号和组别只运行一次。直连复用 LangChain PromptTemplate、RunnableLambda 和开发入口的 CLI 监测，工作台复用手动分派、独立测试、审查及交付证据检查。两组统一指定模型与低推理强度，作答目录只含起点快照和本地依赖。宿主按目录隔离，无法提供虚拟机级隔离。
+
+验收前由 Codex 核对 `output/tests/swe-demo/` 下的 candidate.patch。grade 会在本机执行补丁代码，仅适用于受信项目与已检查的补丁。校验摘要和文件范围后，把生产改动应用到新副本，加入隐藏测试并运行 pytest。旧失败项须全部修复、旧通过项须全部保持。未作答、受阻和异常分别展示。report.json 同步发布到开发日志目录的 swe-latest.json。正常耗时统计调用阶段，Token 包含缓存输入。复用 Git、pytest、JUnit XML 和 Pydantic，文档加载、HTML 解析、转换、切分、检索及 LangSmith 在线实验接口不提供历史快照或补丁验收。
+
 ## 启动
 
 在项目根目录使用 Python 3.12、uv、Node.js 24 和 npm。第一次使用或更新依赖后执行以下命令。

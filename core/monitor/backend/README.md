@@ -53,6 +53,12 @@
 
 [本机答题器](../quiz_eval.py)使用 LangChain 的本机模型接口及 LangSmith 的 `Example`、`Client.evaluate`，只向本机模型提供题面。LangSmith 的 `upload_csv` 和 `create_examples` 要求服务端写入，LangChain 的 `BaseLoader`、`BaseDocumentTransformer`、`TextSplitter` 和 `BaseRetriever` 不负责样例与答案的一一对应和数据库版本事务。导入用标准库 `csv`、`json` 与 Pydantic 完成，接口耗时沿用监测中间件。见[离线接口测试](../../../tests/test_quiz_api.py)。
 
+## 代码评测报告
+
+同源 `GET /api/swe` 只读取开发日志目录的 `swe-latest.json`，不接受查询参数或启动评测。未生成时返回 `{"report": null}`，成功时 `report` 为 [SweReport](swe_api.py)，损坏或不可访问时返回 503。报告含任务说明、Git 版本、验收及回归基数、双方状态、通过数、耗时、用量和简短理由。未执行的一侧为 `null`，用量缺失也为 `null`。只有两组测试全部通过才能报告已解决。仅写入可公开给本机页面的脱敏说明，不包含模型原文或测试日志。
+
+与公开题库共用[文件检查](json_snapshot.py)，报告限 4 MiB。复用 [JSON 重复字段检查](json_body.py)、Pydantic 及接口计时。LangChain 的文档加载、HTML 转换、切分、检索、模型和回调接口及 LangSmith 实验不能验证本机文件身份和两组测试计数，页面读取不调用上述服务。见[接口测试](../../../tests/test_swe_api.py)。
+
 ## 公开题库
 
 同源 `GET /api/question-bank` 要求唯一的 `Sec-Fetch-Site: same-origin`，不接受查询参数。它单独读取开发日志目录中的 `langchain-docs-qa.json`，不读评测数据库、不调用模型或外部服务。返回 `name`、`source_url`、UTC 导入时间 `imported_at` 和 `questions`。每题保留 `id`、题面 `question` 和参考答案 `answer`，缺少答案时为 `null`。相同题面按 UUID 区分。所有内容均按不可信文本处理。

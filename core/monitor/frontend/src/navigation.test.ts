@@ -125,7 +125,7 @@ test('质量评测分组切页复用记录，保留实验选择、暂停状态�
   await navigate('#evaluation')
   checkPage('质量概览')
   assert.deepEqual(secondary('质量评测').all('a').map(a => [a.textContent, a.attributes.get('href')]), [
-    ['质量概览', '#evaluation'], ['评测题库', '#questions'], ['答题评测', '#quiz'], ['评分规则', '#scoring'],
+    ['质量概览', '#evaluation'], ['评测题库', '#questions'], ['答题评测', '#quiz'], ['代码评测', '#swe'], ['评分规则', '#scoring'],
     ['评测实验', '#experiments'], ['实验对比', '#compare'],
   ])
   assert.ok(page.all('div').some(div => div.attributes.get('aria-label') === '评测样本'))

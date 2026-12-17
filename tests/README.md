@@ -1,5 +1,7 @@
 # 测试与验收
 
+[SWE 判分](test_swe_eval.py)与[只读接口](test_swe_api.py)使用模拟数据。
+
 本目录存放自动化测试和业务验收场景。[数据库测试](test_qdrant_store.py)使用 Qdrant 内存集合和临时磁盘目录，LangChain 测试使用确定性的模拟嵌入。无需启动服务或配置模型密钥。
 
 ## 测试临时目录
@@ -120,9 +122,9 @@ Windows 工作台子角色带有 `JOBPILOT_CODEX_CHILD=1`。该进程只使用�
 
 [开发入口测试](test_development.py)用临时配置核对摘要模型、取消和超时差异。SQLite 触发器模拟执行、独立测试、修复及只读审查答复后的追溯写入失败。使用 `-s -k independent_context_test` 可对照 32000 兼容预算下的排除表达和链接选择。仓库配置另按 100000 测试阈值。
 
-[开发入口测试](test_development.py)复用 LangChain 的 `create_agent`、`with_listeners` 和现有模拟 CLI，核对澄清、只读规划、并发确认、取消与原编号恢复。`FakeListChatModel` 只能提供预设回复，无法核对 CLI 的沙箱参数和写入后中断的结果。测试让模拟角色在临时文件追加标记后中断，按文件内容和调用次数检查有无重跑。另用开发日志处理器的 `doRollover()` 轮转并移除临时归档，核对无事件时的断点恢复与日志脱敏。修复次数由测试预设，仅验证保留。未覆盖真实模型、实际沙箱授权或桌面浏览器。
+[D07–D10](acceptance.md#原任务人工决策) 联测[意图路由](test_intent_router.py)、[人工决策](test_task_decisions.py)和[执行监测](test_execution_monitor.py)。对话和纯文本均验证澄清、只读规划、并发确认、取消、原编号恢复、依赖排序、独立测试、跨角色修复及三轮上限。预设计数验证旧快照保留。
 
-[开发入口测试](test_development.py)使用模拟角色验证 [D07–D10](acceptance.md#原任务人工决策)，覆盖对话和显式纯文本请求、依赖排序、独立测试、只读沙箱、跨角色分批修复、三轮上限、原编号恢复、异常停机及脱敏。与 [意图路由](test_intent_router.py)、[人工决策](test_task_decisions.py) 和 [执行监测](test_execution_monitor.py) 一起运行。另有预设计数用例验证旧快照兼容性。通过这些测试不能证明真实模型判断正确或具备实际写权限。
+复用 LangChain `create_agent`、`with_listeners` 和模拟 CLI。预设回复无法核对沙箱参数及写入中断，故以临时文件标记和调用次数排查重跑。用 `doRollover()` 移除临时归档后验证断点恢复和脱敏。不覆盖真实模型、沙箱授权或浏览器。
 
 ## 业务验收清单
 

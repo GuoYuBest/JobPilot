@@ -1,0 +1,196 @@
+"""本机 SWE 题集校准、单次作答、受信补丁验收与只读报告发布。"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import uuid4
+
+from backend.config import get_development_settings
+from core.development.codex_model import configured_codex_model
+from core.logger.llm_log import get_llm_log_directory
+
+from .backend.json_snapshot import read_snapshot
+from .backend.swe_api import REPORT_NAME, Outcome, SweCase, SweReport
+from .swe_dataset import TASKS, Task, base_commit, checks
+from .swe_trial import Arm, TrialReceipt, attempt
+
+_OUTPUT = Path(__file__).resolve().parents[2] / "output/tests"
+_ERRORS = (ValueError, OSError, RuntimeError, subprocess.SubprocessError)
+
+
+def _digest(model: str) -> str:
+    digest = hashlib.sha256(Path(__file__).with_name("swe_checks.py").read_bytes())
+    digest.update(model.encode())
+    for task in TASKS:
+        digest.update((task.prompt + task.reference + task.suite).encode())
+    return digest.hexdigest()
+
+
+def calibrate(folder: Path, model: str) -> SweReport:
+    cases = []
+    baseline = {}
+    for task in TASKS:
+        base = base_commit(task)
+        old = checks(task, base)
+        new = checks(task, task.reference)
+        if old.keys() != new.keys() or not all(new.values()):
+            raise ValueError("参考提交未完整通过验收")
+        baseline[task.id] = old
+        cases.append(
+            SweCase(
+                id=task.id,
+                title=task.title,
+                requirement=task.requirement,
+                base=base,
+                reference=task.reference,
+                red=len(old) - sum(old.values()),
+                green=sum(old.values()),
+                direct=None,
+                platform=None,
+            )
+        )
+    data = SweReport(
+        version=1, id=folder.name, created=datetime.now(UTC).isoformat(), model=model, cases=cases
+    )
+    with (folder / "calibration.json").open("x", encoding="utf8") as fp:
+        json.dump({"digest": _digest(model), "baseline": baseline}, fp, indent=2)
+    with (folder / "dataset.json").open("x", encoding="utf8") as fp:
+        fp.write(data.model_dump_json(indent=2))
+    return data
+
+
+def _read(folder: Path) -> tuple[SweReport, dict[str, dict[str, bool]]]:
+    data = SweReport.model_validate_json(read_snapshot(folder / "dataset.json", 1024**2))
+    calibration = json.loads(read_snapshot(folder / "calibration.json", 1024**2))
+    if data.id != folder.name or calibration["digest"] != _digest(data.model):
+        raise ValueError("评测版本已变化")
+    for case, task in zip(data.cases, TASKS, strict=True):
+        old = calibration["baseline"][task.id]
+        if (
+            case.id != task.id
+            or case.base != base_commit(task)
+            or case.reference != task.reference
+            or case.requirement != task.requirement
+            or case.title != task.title
+            or any(type(v) is not bool for v in old.values())
+            or sum(old.values()) != case.green
+            or len(old) != case.red + case.green
+            or case.direct
+            or case.platform
+        ):
+            raise ValueError("题目与校准不符")
+    return data, calibration["baseline"]
+
+
+def evaluate(task: Task, base: str, old: dict[str, bool], folder: Path, arm: Arm) -> Outcome | None:
+    dest = folder / (task.id + "-" + arm)
+    if not dest.exists():
+        return None
+    receipt = TrialReceipt.model_validate_json(read_snapshot(dest / "receipt.json", 16384))
+    if (dest / "continuation").exists():
+        dest = dest / "continuation"
+        first = receipt
+        receipt = TrialReceipt.model_validate_json(read_snapshot(dest / "receipt.json", 16384))
+        if (
+            arm != "platform"
+            or first.status != "blocked"
+            or not first.request_id
+            or first.request_id != receipt.request_id
+        ):
+            raise ValueError("继续回执与原请求不符")
+        # 平台用量按原请求编号汇总，耗时则按各次实际执行累加。
+        receipt.elapsed_ms += first.elapsed_ms
+    if receipt.status == "blocked":
+        return receipt
+    if receipt.status == "error" and not receipt.patch_sha256:
+        return receipt
+    if receipt.status != "error" or (arm == "platform") != bool(receipt.request_id):
+        raise ValueError("原始回执无效")
+    try:
+        patch = read_snapshot(dest / "candidate.patch", 1024**2)
+        if receipt.patch_sha256 != hashlib.sha256(patch).hexdigest():
+            raise ValueError("候选补丁已改变")
+        results = checks(task, base, patch)
+        if old.keys() != results.keys():
+            raise ValueError("验收集合变化")
+        (dest / "checks.json").write_text(json.dumps(results, indent=2), encoding="utf8")
+    except _ERRORS as error:
+        receipt.reason = f"验收未完成（{type(error).__name__}），请核查补丁及环境。"
+        return receipt
+    receipt.fixed = sum(results[k] for k in old if not old[k])
+    receipt.retained = sum(results[k] for k in old if old[k])
+    receipt.status = "resolved" if all(results.values()) else "unresolved"
+    receipt.reason = (
+        "全部隐藏测试通过。"
+        if all(results.values())
+        else "未通过 " + "、".join(k for k in results if not results[k])[:360]
+    )
+    return receipt
+
+
+def publish(folder: Path, directory: Path) -> SweReport:
+    data, baseline = _read(folder)
+    for case, task in zip(data.cases, TASKS, strict=True):
+        case.direct = evaluate(task, case.base, baseline[task.id], folder, "direct")
+        case.platform = evaluate(task, case.base, baseline[task.id], folder, "platform")
+    data.created = datetime.now(UTC).isoformat()
+    report = SweReport.model_validate(data.model_dump())
+    raw = report.model_dump_json(indent=2)
+    (folder / "report.json").write_text(raw, encoding="utf8")
+    directory.mkdir(parents=True, exist_ok=True)
+    temp = directory / f".{uuid4().hex}.tmp"
+    try:
+        temp.write_text(raw, encoding="utf8")
+        os.replace(temp, directory / REPORT_NAME)
+    finally:
+        temp.unlink(missing_ok=True)
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["prepare", "run", "grade"])
+    parser.add_argument("round_id")
+    parser.add_argument("--case", choices=[t.id for t in TASKS])
+    parser.add_argument("--arm", choices=["direct", "platform"])
+    parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--resume-access", metavar=("REQUEST_ID", "REVISION"), nargs=2)
+    args = parser.parse_args()
+    if not re.fullmatch(r"swe-[a-z0-9-]{1,70}", args.round_id):
+        parser.error("使用 swe- 开头的英文小写轮次编号")
+    folder = _OUTPUT / args.round_id
+    if folder.resolve() != folder:
+        parser.error("目录不能经过重定向")
+    if args.action == "prepare":
+        folder.mkdir(parents=True)
+        calibrate(folder, configured_codex_model())
+    elif args.action == "grade":
+        if not args.execute:
+            parser.error("仅在核实本地补丁可信后使用 --execute 验收")
+        publish(folder, get_llm_log_directory(get_development_settings().logging))
+    else:
+        if not args.execute or not args.case or not args.arm:
+            parser.error("单次执行需要 --execute --case --arm")
+        data, _ = _read(folder)
+        task = next(t for t in TASKS if t.id == args.case)
+        dest = folder / (task.id + "-" + args.arm)
+        resume = None
+        if args.resume_access:
+            rid, rev = args.resume_access
+            last = TrialReceipt.model_validate_json(read_snapshot(dest / "receipt.json", 16384))
+            if args.arm != "platform" or last.status != "blocked" or last.request_id != rid:
+                parser.error("不匹配原受阻请求")
+            resume = (rid, int(rev))
+            dest = dest / "continuation"
+        result = attempt(task, base_commit(task), data.model, args.arm, dest, resume_access=resume)
+        print(result.reason)
+    print(folder)
+
+
+if __name__ == "__main__":
+    main()

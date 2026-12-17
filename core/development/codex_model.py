@@ -7,10 +7,12 @@ import shutil
 import sqlite3
 import subprocess
 import tomllib
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from functools import cached_property
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 from typing import Any, override
 from uuid import uuid4
 
@@ -52,6 +54,7 @@ from .task_store import TaskConflictError, TaskSession, get_development_task
 
 CHILD_MARKER = "JOBPILOT_CODEX_CHILD"
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_EVALUATION: ContextVar[tuple[Path, str] | None] = ContextVar("swe_workspace", default=None)
 _INSTRUCTIONS = (
     "你是 JobPilot 分派的单次子调用，不是入口主 Codex。下方 System 是角色指令，"
     "最后一条 Human 是本次用户原话。此前消息只用于理解指代，不继承执行授权。"
@@ -63,6 +66,100 @@ _FINDINGS = (
     "其他结论的 defects 必须为空数组。超时、缺少依赖或权限、证据不足、"
     "归属不明和结果未知均不得归为代码缺陷。不得指定角色、命令或授权。"
 )
+
+
+@contextmanager
+def evaluation_workspace(model: str) -> Iterator[Path]:
+    """仅供本机代码评测。宿主创建新目录，调用方不能指定已有项目路径。"""
+    if CHILD_MARKER in os.environ or _EVALUATION.get() is not None:
+        raise RuntimeError("禁止嵌套代码评测")
+    # Windows 的 mkdtemp 会创建仅所有者可访问的目录，受限角色无法读取。
+    # 使用系统临时区的继承权限，只创建和清理本次独立副本，不改已有目录 ACL。
+    base = Path(gettempdir()).resolve()
+    root = base / f"JobPilot-swe-{uuid4().hex}"
+    root.mkdir(mode=0o777 if os.name == "nt" else 0o700)
+    try:
+        token = _EVALUATION.set((root, TypeAdapter(CodexModel).validate_python(model, strict=True)))
+        try:
+            yield root
+        finally:
+            _EVALUATION.reset(token)
+    finally:
+        if root.resolve() != root or root.parent != base or root.is_symlink() or root.is_junction():
+            raise OSError("代码评测目录被重定向")
+        if os.name == "nt":
+            for item in (root / ".git" / "objects").rglob("*"):
+                if item.is_file() and item.resolve() == item and not item.is_symlink():
+                    item.chmod(0o600)
+        shutil.rmtree(root)
+
+
+def in_evaluation() -> bool:
+    return _EVALUATION.get() is not None
+
+
+def evaluation_root() -> Path | None:
+    current = _EVALUATION.get()
+    return current[0] if current else None
+
+
+def codex_command(executable: str, can_write: bool) -> tuple[Path, list[str]]:
+    """共用 CLI 沙箱和工具限制。评测两组附加相同的隔离选项。"""
+    evaluation = _EVALUATION.get()
+    root = evaluation[0] if evaluation else _PROJECT_ROOT
+    sandbox, profile = (
+        ("workspace-write", ":workspace") if can_write else ("read-only", ":read-only")
+    )
+    command = [
+        executable,
+        "exec",
+        "--ephemeral",
+        "--json",
+        "--color",
+        "never",
+        "--cd",
+        str(root),
+        "--sandbox",
+        sandbox,
+        "-c",
+        f'default_permissions="{profile}"',
+        "--disable",
+        "apps",
+        "--disable",
+        "multi_agent",
+        "-c",
+        'approval_policy="never"',
+        "-c",
+        'web_search="disabled"',
+        "-c",
+        f'shell_environment_policy.set.{CHILD_MARKER}="1"',
+    ]
+    if evaluation:
+        command.extend(
+            [
+                "--model",
+                evaluation[1],
+                "-c",
+                'model_reasoning_effort="low"',
+                "-c",
+                "mcp_servers={}",
+                "--disable",
+                "plugins",
+                "--disable",
+                "memories",
+                "--disable",
+                "hooks",
+                "--disable",
+                "browser_use",
+                "--disable",
+                "computer_use",
+                "--disable",
+                "image_generation",
+                "-c",
+                "sandbox_workspace_write.network_access=false",
+            ]
+        )
+    return root, command
 
 
 def configured_codex_model() -> str:
@@ -232,33 +329,8 @@ class CodexChatModel(BaseChatModel):
             )
         )
         # 启用受管权限配置时，单独设置 --sandbox 可能仍沿用默认的只读权限。
-        sandbox, profile = (
-            ("workspace-write", ":workspace") if can_write else ("read-only", ":read-only")
-        )
-        command = [
-            executable,
-            "exec",
-            "--ephemeral",
-            "--json",
-            "--color",
-            "never",
-            "--cd",
-            str(_PROJECT_ROOT),
-            "--sandbox",
-            sandbox,
-            "-c",
-            f'default_permissions="{profile}"',
-            "--disable",
-            "apps",
-            "--disable",
-            "multi_agent",
-            "-c",
-            'approval_policy="never"',
-            "-c",
-            'web_search="disabled"',
-            "-c",
-            f'shell_environment_policy.set.{CHILD_MARKER}="1"',
-        ]
+        root, command = codex_command(executable, can_write)
+        sandbox = "workspace-write" if can_write else "read-only"
         if self.role is None:
             command.extend(["--disable", "shell_tool", "-c", "project_doc_max_bytes=0"])
             if self.is_summarizer:
@@ -306,7 +378,7 @@ class CodexChatModel(BaseChatModel):
                 )
             for key, value in options.items():
                 command.extend(["-c", f'shell_environment_policy.set.{key}="{value}"'])
-        if model is not None:
+        if model is not None and _EVALUATION.get() is None:
             command.extend(["--model", model])
         output_model: type[BaseModel] | None = ExecutionReport if can_write else None
         if self.role is Role.PROJECT_MANAGER and phase == "document":
@@ -414,7 +486,7 @@ class CodexChatModel(BaseChatModel):
                     run_execution(
                         command,
                         prompt=payload,
-                        cwd=_PROJECT_ROOT,
+                        cwd=root,
                         env=env,
                         events=events,
                         warning_seconds=self.settings.execution_silence_warning_seconds,
@@ -424,7 +496,7 @@ class CodexChatModel(BaseChatModel):
                         subprocess.run(
                             command,
                             input=payload,
-                            cwd=_PROJECT_ROOT,
+                            cwd=root,
                             env=env,
                             stdout=stream,
                             stderr=subprocess.DEVNULL,
