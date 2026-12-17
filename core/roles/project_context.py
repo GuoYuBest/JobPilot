@@ -111,7 +111,11 @@ def load_project_documents(
             if is_required:
                 raise ValueError(f"项目文档 {relative.as_posix()} 不能为空")
             continue
-        documents.append(Document(page_content=text, metadata={"source": relative.as_posix()}))
+        metadata: dict[str, object] = {"source": relative.as_posix()}
+        if context.workbench and not is_required and relative.parts[0] == "tests":
+            # 仅默认带入的测试资料已按二级标题白名单筛过。显式要求的文件保留原回退语义。
+            metadata["is_test_reference"] = True
+        documents.append(Document(page_content=text, metadata=metadata))
 
     # 规则不进入检索器。查询和检索结果不能转交外层回调或远程追踪。
     rules, *references = documents

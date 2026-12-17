@@ -20,7 +20,9 @@ Windows 角色共用的只读工具说明置于根规则前。写入、独立测
 
 本机 codex-cli 0.178.0-alpha.5 在隔离目录、模拟 Responses 服务和虚构输入下为不同临时线程发送不同的 `prompt_cache_key`，各自等于本线程编号。`app-server generate-json-schema --experimental` 的线程及轮次启动参数未提供此字段，严格配置也不接受同名顶层选项。此现象不能证明服务端一定不会跨线程命中。不改写请求、不共用角色线程，也不把提示字符相同当作缓存证据。
 
-CLI 输出契约用 Pydantic 的 `GenerateJsonSchema.field_title_should_be_set` 跳过自动字段标题，并以紧凑 UTF-8 JSON 写入。预算、分段计量与 CLI 共用同一份文本。LangChain 的 `convert_to_openai_function` 会展开引用并转换为工具定义，无法原样保留此处的 `$defs` 和模型描述。五种契约均由[开发入口测试](../../tests/test_development.py)逐字段核对，保留真正的 `title` 字段、别名、必填项及校验规则。
+CLI 和意图识别复用[紧凑契约](../intent/output_schema.py)，以 Pydantic 的 `GenerateJsonSchema.field_title_should_be_set` 跳过自动字段标题，省略与 `$defs` 键重复的定义标题，保留根契约标识。预算、分段计量与 CLI 共用同一份紧凑 UTF-8 JSON。LangChain 的 `convert_to_openai_function` 会展开引用并转换为工具定义，无法原样保留此处的 `$defs` 和模型描述。六种契约均由[开发入口测试](../../tests/test_development.py)逐字段核对，保留真正的 `title` 字段、别名、必填项及校验规则。
+
+工作台子进程通过 `--enable compress_skill_paths` 缩短技能清单的重复目录。保留技能、全局指令、原生工具和角色隔离，直连评测不变。[App Server 适配器](swe_driver.py)仅转发这一项启用参数。LangChain 消息层无法调整 CLI 附加的清单。该选项在本机 codex-cli 0.178.0-alpha.5 仍为开发中功能，升级前需核对。可在空目录以虚构输入对照 `codex debug prompt-input` 的技能段长度，不保存原文。该命令不包含实际角色调用的所有动态内容，字符变化不能直接换算 Token。标准工具的首轮独立只读调用共同发出，等待结果后再判断缺口，工具返回仅压缩 JSON 分隔空白。见[参数边界](../../tests/test_swe_driver.py)。
 
 复用 `dynamic_prompt` 生成的 `SystemMessage`、已有字符边界及 `get_buffer_string(format="xml")`。LangChain 的加载、检索与回调接口不能控制子进程附加的项目文档。见[命令和边界测试](../../tests/test_development.py)。本机 CLI 的实际注入行为可用隔离的临时用户目录和本地模拟服务对照验证，不能从宿主提示词长度推算实际 Token 降幅。
 

@@ -37,6 +37,8 @@
 ## 维护方式
 
 - 所有角色都使用 `COMMON_RULES`，约束授权范围、已有改动保护、最小修改和交付证据。
+- 工作台规划、执行、返修、验证及审查阶段通过 [角色指令](../role_prompts.py) 核对[角色版根规则](../workbench_docs.py)和通用指令。以首个二级标题后的全部章节（含标题内容，CRLF 转 LF）和 `WORKBENCH_RULES` 的各键原文依次用空字符分隔，核对 UTF-8 内容的 SHA-256。只有覆盖关系已确认时，才将角色中完整匹配的共享段换为补充要求。前言、根规则、专属职责及自检边界不变。缺章、改章或通用指令更新时保留完整指令，重新逐项比对覆盖关系后才可更新摘要值。普通讨论和非工作台项目不启用。
+- [角色调用](../role_agents.py)沿用 LangChain `dynamic_prompt`、`PromptTemplate` 和原始消息分段。模板不能判定哪些规则语义已覆盖。工作台参考材料使用标准库 `json.dumps` 的紧凑分隔符，保留字段、值内空格、换行、顺序和不授权提示。见[角色版回归](../../../tests/test_role_efficiency.py)与[材料回归](../../../tests/test_role_agents.py)。
 - 核实路径和符号后集中查看实现、调用方和用例。摘要仅述结论和必要依据，验收、定位、复用取舍和验证明细保留在各自字段。角色输入沿用 LangChain 的 `dynamic_prompt` 与 `PromptTemplate`，宿主仍负责授权及完整回执校验。
 - 仅前后端开发使用 `SELF_CHECK_RULES`。同次自检中，若仅个别检查用错参数且代码、环境、依赖和检查范围均未变，纠正后只补跑失败和未执行项。结果未知时不得重试。独立测试仍实际执行，返修后全部重测。LangChain 的 `ToolRetryMiddleware` 无法判定项目自检结果是否仍有效，这里只提供角色指令，不增加自动重试。[角色指令回归](../../../tests/test_role_efficiency.py)核对适用范围和证据要求。
 - `DEVELOPMENT_RULES` 规定设计、复用、命名、接口和性能要求。`LOGGING_RULES` 规定等级、异常和脱敏要求。`VERIFICATION_RULES` 规定测试与交付检查。

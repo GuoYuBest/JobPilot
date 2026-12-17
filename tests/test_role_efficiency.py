@@ -1,5 +1,6 @@
 """检查角色提示中的自检边界与交接证据要求。"""
 
+from core.roles.project_context import ProjectContext, load_project_documents
 from core.roles.prompts.project_manager import REQUIREMENT_RULES
 from core.roles.prompts.shared_rules import SELF_CHECK_RULES
 from core.roles.role_prompts import Role, role_instructions
@@ -27,3 +28,35 @@ def test_concise_reports_preserve_independent_evidence() -> None:
         assert "无执行证据不得声称已操作" in prompt
     assert "实际运行并全部通过" in role_instructions(Role.TEST_ENGINEER, "test")
     assert "不得执行修复、运行测试" in role_instructions(Role.CODE_REVIEWER, "review")
+
+
+def test_verified_workbench_rules_only_reduce_repeated_shared_instructions() -> None:
+    context = ProjectContext(
+        workbench=True, modules=(), include_architecture=False, include_acceptance=False
+    )
+    rules = load_project_documents(Role.PROJECT_MANAGER, context)[0].replace("\r\n", "\n")
+    for role, phase in (
+        (Role.PROJECT_MANAGER, "document"),
+        (Role.PROJECT_MANAGER, "breakdown"),
+        (Role.BACKEND_DEVELOPER, "task"),
+        (Role.FRONTEND_DEVELOPER, "repair"),
+        (Role.TEST_ENGINEER, "test"),
+        (Role.CODE_REVIEWER, "review"),
+    ):
+        original = role_instructions(role, phase)
+        concise = role_instructions(role, phase, workbench_rules=rules)
+        assert len(concise) < len(original)
+        assert original.split("\n\n")[1] in concise
+        assert "修改或测试须宿主本次明确授权" in concise
+        assert "无执行证据不得声称已操作" in concise
+        assert ("CRITICAL" in original) == ("CRITICAL" in concise)
+        assert (
+            role_instructions(role, phase, workbench_rules=rules.replace("\n", "\r\n")) == concise
+        )
+        for other in (
+            rules.replace("禁止重复或改名转发", "规则变更"),
+            rules.partition("## 日志规则")[0],
+            rules + "\n## 未核实的新增章节\n",
+        ):
+            assert role_instructions(role, phase, workbench_rules=other) == original
+        assert role_instructions(role, None, workbench_rules=rules) == role_instructions(role, None)

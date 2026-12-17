@@ -145,7 +145,7 @@ print(router.route("请设计一个品牌 Logo").message)
 
 ## 实现说明
 
-[意图识别](intent_recognition.py)通过 `ChatPromptTemplate` 和 `MessagesPlaceholder` 组织输入，优先使用 `with_structured_output`。模型未实现该接口时使用 `PydanticOutputParser` 生成格式说明，配合 `StrOutputParser` 和 Pydantic 的 `model_validate_json` 严格解析完整对象，避免截断数据被补全后错误分派。识别失败不会切换模型重试。
+[意图识别](intent_recognition.py)通过 `ChatPromptTemplate` 和 `MessagesPlaceholder` 组织输入，优先使用 `with_structured_output`。锁定版 LangChain 的 `PydanticOutputParser.get_format_instructions` 固定附加通用示例和冗余标题。模型未实现原生接口时，直接用 [Pydantic 紧凑契约](output_schema.py) 的校验模式生成同一模型的约束，配合 `StrOutputParser` 和 `model_validate_json` 严格解析完整对象，避免截断数据被补全后错误分派。识别失败不会切换模型重试。
 
 执行回执沿用 LangChain 角色调用和 Pydantic 校验。锁定版 `langchain-core` 的 `PydanticOutputParser.parse_result` 会经过允许补齐截断内容的 `parse_json_markdown`，执行结果必须以完整 JSON 为准，因此继续使用 `ExecutionReport.model_validate_json`。用同一模型生成 CLI 所需的序列化模式，额外校验完成状态与复用记录、候选来源与不适用理由的关系，无需额外模型调用。
 

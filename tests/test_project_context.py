@@ -420,8 +420,30 @@ def test_workbench_default_documents_follow_role(workbench_root: Path, role: Rol
 def test_workbench_query_cannot_expand_document_scope(workbench_root: Path, query: str) -> None:
     context = ProjectContext(root=workbench_root, workbench=True)
     docs = load_project_context(Role.TEST_ENGINEER, context, query=query)
-    assert "业务" not in docs and "离线检查" in docs
-    assert "工作台专用架构" in docs
+    assert all(x in docs for x in ("工作台专用架构", "独立目录", "离线检查", "虚构数据"))
+    assert all(x not in docs for x in ("业务", "模拟监测", "【tests/acceptance.md】"))
+
+
+@pytest.mark.parametrize("query", ["请查 Q01", "查看[用例](#工作台质量评测)", "工作台质量评测"])
+def test_workbench_keeps_single_section_when_selected(workbench_root: Path, query: str) -> None:
+    context = ProjectContext(root=workbench_root, workbench=True)
+    docs = load_project_context(Role.TEST_ENGINEER, context, query=query)
+    assert "虚构质量用例" in docs and "保留子场景" in docs
+    assert "模拟监测" not in docs and "独立目录" in docs
+
+
+def test_workbench_keeps_references_from_required_sections(workbench_root: Path) -> None:
+    readme = workbench_root / "tests/README.md"
+    readme.write_text(
+        readme.read_text(encoding="utf-8").replace("虚构数据", "虚构数据须核对 Q01"),
+        encoding="utf-8",
+    )
+    context = ProjectContext(root=workbench_root, workbench=True)
+    docs = load_project_context(Role.TEST_ENGINEER, context, query="核实天气预报")
+    assert "虚构质量用例" in docs and "模拟监测" not in docs
+    explicit = context.model_copy(update={"include_acceptance": True})
+    docs = load_project_context(Role.PROJECT_MANAGER, explicit, query="核实天气预报")
+    assert "虚构质量用例" in docs
 
 
 def test_workbench_missing_architecture_and_untrusted_sections(workbench_root: Path) -> None:

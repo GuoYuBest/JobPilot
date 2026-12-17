@@ -105,7 +105,7 @@ class MarkdownSection:
     text: str
 
 
-def split_sections(text: str) -> list[MarkdownSection]:
+def split_sections(text: str, *, keep_first_level: bool = False) -> list[MarkdownSection]:
     """文档标题和前言单独保留。以其下首层章节为单位，连同子标题、表格和代码选取。"""
     chunks = ExperimentalMarkdownSyntaxTextSplitter(strip_headers=False).split_text(text)
     if "".join(chunk.page_content for chunk in chunks) != text or any(
@@ -124,7 +124,7 @@ def split_sections(text: str) -> list[MarkdownSection]:
     ]
     # 跳过唯一的文档标题或共同父标题，在第一个有并列章节的层级选取。
     depth = 0
-    while len({path[depth] for path in paths if len(path) > depth}) == 1:
+    while not keep_first_level and len({path[depth] for path in paths if len(path) > depth}) == 1:
         depth += 1
     sections = []
     for _, indexes in groupby(range(len(chunks)), key=lambda i: paths[i][depth : depth + 1]):
@@ -135,7 +135,7 @@ def split_sections(text: str) -> list[MarkdownSection]:
 
 
 class ProjectSectionRetriever(BaseRetriever):
-    """仅持有本次已核验的文档快照。无匹配的文件原样返回。"""
+    """仅持有本次已核验的文档快照。工作台默认测试资料只附相关章节与共用约束。"""
 
     documents: list[Document] = Field(repr=False)
 
@@ -145,16 +145,24 @@ class ProjectSectionRetriever(BaseRetriever):
     ) -> list[Document]:
         # 排除项只影响匹配词，不改写需求、必保材料或任何授权。
         terms, exclusions = _extract_query_terms(query)
-        chapters = [split_sections(doc.page_content) for doc in self.documents]
+        # 范围筛选已移除混合测试文档的标题，剩余单章也应能按编号、锚点命中。
+        chapters = [
+            split_sections(
+                doc.page_content, keep_first_level=doc.metadata.get("is_test_reference", False)
+            )
+            for doc in self.documents
+        ]
         selected: set[MarkdownSection] = set()
         excluded: set[MarkdownSection] = set()
         shared: set[MarkdownSection] = set()
         targets: dict[str, set[MarkdownSection]] = defaultdict(set)
-        for sections in chapters:
+        for doc, sections in zip(self.documents, chapters, strict=True):
             for section in sections:
                 if not section.titles:
                     continue
-                if any(_SHARED.search(title) for title in section.titles):
+                if any(_SHARED.search(title) for title in section.titles) or (
+                    doc.metadata.get("is_test_reference") and "测试临时目录" in section.titles
+                ):
                     shared.add(section)
                 for title in section.titles:
                     targets[title.casefold().replace(" ", "-")].add(section)
@@ -189,7 +197,11 @@ class ProjectSectionRetriever(BaseRetriever):
         query = query.casefold()
         for key in (*_CASE.findall(query), *_ANCHOR.findall(query)):
             selected.update(targets.get(key, ()))
-        if not selected and not excluded:
+        if (
+            not selected
+            and not excluded
+            and not any(doc.metadata.get("is_test_reference") for doc in self.documents)
+        ):
             return self.documents
 
         # 只在本次候选集内展开编号和标题锚点。循环引用只处理一次。
@@ -205,14 +217,18 @@ class ProjectSectionRetriever(BaseRetriever):
 
         results = []
         for doc, sections in zip(self.documents, chapters, strict=True):
-            if not selected.isdisjoint(sections) or (
-                ranked and is_workbench_only() and not shared.isdisjoint(sections)
+            if (
+                doc.metadata.get("is_test_reference")
+                or not selected.isdisjoint(sections)
+                or (ranked and is_workbench_only() and not shared.isdisjoint(sections))
             ):
                 kept = [
                     section
                     for section in sections
                     if not section.titles or section in selected or section in shared
                 ]
+                if not kept:
+                    continue
             elif not excluded.isdisjoint(sections):
                 kept = [section for section in sections if section not in excluded]
             else:

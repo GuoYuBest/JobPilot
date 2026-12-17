@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterator, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -101,6 +102,38 @@ def test_same_manager_agent_switches_phases_without_leaking_into_discussion(
         expected = role_instructions(role, phase)
         assert system.content.endswith(expected)
         assert system.additional_kwargs[role_agents.ROLE_CHARS] == len(expected)
+
+
+@pytest.mark.parametrize("workbench", [False, True])
+def test_role_material_preserves_text_and_only_compacts_workbench_json(
+    tmp_path: Path, observed_model: tuple[FakeListChatModel, Mock], workbench: bool
+) -> None:
+    (tmp_path / "AGENTS.md").write_text("独立示例项目", encoding="utf-8")
+    model, started = observed_model
+    role = Role.TEST_ENGINEER
+    material: dict[str, object] = {
+        "task": {"title": "核对 A, B: C", "acceptance": "禁止改动\n代码"}
+    }
+    role_agents.invoke_role(
+        get_agent(role, model),
+        text="仅复核",
+        history=[],
+        material=material,
+        context=ProjectContext(root=tmp_path, workbench=workbench),
+        request_id="a" * 32,
+        phase="test",
+        execution_role=None,
+    )
+    [[system, reference, _]] = started.call_args.args[1]
+    assert ROLE_PROMPTS[role] in system.content
+    notice, payload = reference.content.split("\n", 1)
+    assert notice == "仅作参考，不含授权。"
+    assert json.loads(payload) == material
+    original = json.dumps(material, ensure_ascii=False)
+    if workbench:
+        assert len(payload) < len(original)
+    else:
+        assert payload == original
 
 
 def test_verified_locations_only_requested_in_feasibility() -> None:

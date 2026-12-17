@@ -30,6 +30,20 @@ def _handshake(root: Path, write: bool = True) -> dict[str, object]:
     }
 
 
+def test_only_skill_path_compression_can_be_enabled() -> None:
+    with evaluation_workspace("gpt-test") as root:
+        cmd = codex_command("codex", False)[1]
+        assert "--enable" not in cmd
+        for feature in ("compress_skill_paths", "plugins"):
+            args = [*cmd, "--enable", feature, "-"]
+            if feature == "plugins":
+                with pytest.raises(ValueError, match="不支持的 SWE 参数"):
+                    _Session(args, root, b"prompt", CodexEvents(None), TurnMeter())
+            else:
+                session = _Session(args, root, b"prompt", CodexEvents(None), TurnMeter())
+                assert session.args[-2:] == ["--enable", feature]
+
+
 def _session(root: Path, write: bool = False) -> _Session:
     cmd = codex_command("codex", write)[1]
     session = _Session([*cmd, "-"], root, b"prompt", CodexEvents(None), TurnMeter())

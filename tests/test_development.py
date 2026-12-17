@@ -44,7 +44,6 @@ from core.development.__main__ import main
 from core.development.chat_request import ChatMessage
 from core.development.codex_model import (
     CodexChatModel,
-    _render_schema,
     codex_command,
     evaluation_workspace,
 )
@@ -64,6 +63,7 @@ from core.development.task_store import TaskConflictError, TaskSession, open_tas
 from core.intent import ExecutionReport, RequirementDocument, TaskBreakdown
 from core.intent.development_flow import DevelopmentFlow
 from core.intent.intent_recognition import Intent, IntentDecision, Target
+from core.intent.output_schema import render_output_schema
 from core.intent.task_state import MonitoringInterruptedError
 from core.intent.work_plan import IndependentTestReport, RequirementAnalysis, ReviewReport
 from core.logger import configure_llm_logging, shutdown_llm_logging
@@ -78,6 +78,7 @@ from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, ProjectContext, Role
 from core.roles.project_context import load_project_context, load_project_documents
 from core.roles.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
 from core.roles.role_agents import PROJECT_PREFIX_CHARS
+from core.roles.role_prompts import role_instructions
 
 _CHECK = {
     "source": "langchain",
@@ -237,13 +238,23 @@ def _assert_permissions(cli: Mock, modes: list[str]) -> None:
 
 @pytest.mark.parametrize(
     "contract",
-    [RequirementAnalysis, TaskBreakdown, IndependentTestReport, ReviewReport, ExecutionReport],
+    [
+        IntentDecision,
+        RequirementAnalysis,
+        TaskBreakdown,
+        IndependentTestReport,
+        ReviewReport,
+        ExecutionReport,
+    ],
 )
 def test_cli_schema_preserves_contract_and_field_named_title(contract: type[BaseModel]) -> None:
     expected = contract.model_json_schema(mode="serialization")
-    compact = _render_schema(contract)
+    compact = render_output_schema(contract)
     assert len(compact) < len(json.dumps(expected, ensure_ascii=False, separators=(",", ":")))
-    # 只允许去掉自动生成的字段标题。WorkTask.title 是真实字段，不能按键名全局删除。
+    # 保留根契约标识及真实的 WorkTask.title 字段。
+    for name, definition in expected["$defs"].items():
+        if "title" in definition:
+            assert definition.pop("title") == name
     for model in (expected, *expected["$defs"].values()):
         for field in model.get("properties", {}).values():
             field.pop("title", None)
@@ -500,10 +511,10 @@ def test_plan_locations_follow_the_current_task_without_sharing_verdicts(cli: Mo
     for index, prompt in enumerate(prompts[3:]):
         assert prompt.count("筛选与调用方均需核实。") == 1
         assert prompt.count("src/private-city.py") == 1
-        assert '"kind": "调用", "path": "src/service.py", "symbol": "list_cities"' in prompt
-        assert '"kind": "用例", "path": "tests/test_city.py", "symbol": "test_empty"' in prompt
-        assert ('"line": 15' in prompt) == (index == 0)
-        assert ('"line": 42' in prompt) == (index > 0)
+        assert '"kind":"调用","path":"src/service.py","symbol":"list_cities"' in prompt
+        assert '"kind":"用例","path":"tests/test_city.py","symbol":"test_empty"' in prompt
+        assert ('"line":15' in prompt) == (index == 0)
+        assert ('"line":42' in prompt) == (index > 0)
         assert "private-verification" not in prompt
 
 
@@ -535,10 +546,14 @@ def test_workbench_native_tools_are_scoped_to_roles(
         active = not evaluation or index > 0
         assert call.kwargs["evaluation"] is evaluation
         assert call.kwargs["standard_tools"] is active
+        assert ("--enable", "compress_skill_paths") in pairwise(call.args[0])
         prompt = call.kwargs["prompt"].decode()
         role = call.kwargs["events"].role
         assert ("jobpilot 标准工具" in prompt) is active
         assert ("context_lines=2" in prompt) is active
+        assert ("等齐结果" in prompt) is active
+        if not active:
+            assert render_output_schema(IntentDecision, mode="validation") in prompt
         assert ("include_status=true" in prompt) == (active and role is not Role.PROJECT_MANAGER)
         assert ("调用的 path 数组" in prompt) == (
             role in (Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
@@ -663,7 +678,9 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role)
         assert options["env"]["JOBPILOT_CODEX_CHILD"] == "1"
         assert text in options["input"].decode("utf-8")
     prompt = cli.call_args_list[3 if is_development else 1].kwargs["input"].decode("utf-8")
-    assert ROLE_PROMPTS[role] in prompt
+    rules = load_project_documents(role, ProjectContext(workbench=True))[0]
+    phase = "task" if is_development else None
+    assert role_instructions(role, phase, workbench_rules=rules) in prompt
     assert "reuse_review.checks" in prompt and "langchain_not_applicable_reason" in prompt
     if sys.platform == "win32":
         for (args,), options in cli.call_args_list:
@@ -1025,7 +1042,7 @@ def test_execution_failure_is_not_retried_or_logged_verbatim(
 
     cli.side_effect = respond
     result = run_development("private-input", execute=True)
-    assert schemas == [json.loads(_render_schema(ExecutionReport))]
+    assert schemas == [json.loads(render_output_schema(ExecutionReport))]
     assert "reuse_review" in schemas[0]["required"]
     for schema in (schemas[0], *schemas[0]["$defs"].values()):
         assert schema["additionalProperties"] is False
@@ -1880,7 +1897,7 @@ def test_independent_context_test_fits_original_budget_with_complete_contract(
     assert "本次为独立测试" in prompt and escape(text) in prompt and acceptance in prompt
     assert "private-scope" in prompt
     assert "private-" not in (tmp_path / "llm.jsonl").read_text("utf-8")
-    schema = _render_schema(IndependentTestReport)
+    schema = render_output_schema(IndependentTestReport)
     context = ProjectContext(workbench=True)
     query = "\n".join([text, "验证上下文压缩", acceptance, goal, acceptance])
     selected = load_project_context(Role.TEST_ENGINEER, context, query=query)
@@ -1932,7 +1949,7 @@ def test_cli_counts_contract_before_granting_task_input(
     _set_replies(cli, *replies, _completed("完成"))
     with patch("core.roles.role_agents.load_project_documents", return_value=("规则",)):
         assert run_development(chat, execute=True).status == "routed"
-    contract = _render_schema(ExecutionReport)
+    contract = render_output_schema(ExecutionReport)
     original = cli.call_args.kwargs["input"].decode()
     budget = get_development_settings().context.budget_tokens
     padding = budget - estimate_tokens(original + contract) + extra
@@ -2765,7 +2782,9 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
     assert all(text in prompt for prompt in prompts)
     for index, prompt in enumerate(prompts):
         assert prompt.count(REQUIREMENT_RULES) == int(index == 1)
-        assert (json.dumps(_ACCEPTANCE, ensure_ascii=False) in prompt) == (index >= 2)
+        assert (json.dumps(_ACCEPTANCE, ensure_ascii=False, separators=(",", ":")) in prompt) == (
+            index >= 2
+        )
         assert prompt.count(TASK_BREAKDOWN_RULES) == int(index == 2)  # 仅项目经理拆分时
     assert "private-scope" not in prompts[1] and all("private-scope" in p for p in prompts[2:])
     assert all("private-receipt" not in p for p in prompts)
@@ -2781,7 +2800,7 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
         assert prompt.count("src/private-city.py") == int(index in (5, 6, 7))
         assert ("private-self-check" in prompt) == (index == 5)
         if index in (5, 6, 7):
-            assert "CityFilter.match" in prompt and '"line": 42' in prompt
+            assert "CityFilter.match" in prompt and '"line":42' in prompt
             assert "list&lt;City&gt; &amp; &lt;/message&gt;" in prompt
             assert "locations 仅作定位线索" in prompt
     assert "src/private-city.py" not in result.model_dump_json()
@@ -2881,8 +2900,8 @@ def test_single_delivery_requires_matching_roles_and_keeps_independent_checks(
         for prompt in prompts[-3:]:
             assert prompt.count("只输出标题") == 1
             assert prompt.count(goal) == 2  # 仅需求文档和用户原话
-            assert '"title_ref": "document.goal"' in prompt
-            assert '"acceptance_ref": "document.acceptance"' in prompt
+            assert '"title_ref":"document.goal"' in prompt
+            assert '"acceptance_ref":"document.acceptance"' in prompt
     else:
         assert "不得把可选新增用例改为必须另建测试" in prompts[2]
         assert developer.acceptance == "校验导出数量"
@@ -2942,7 +2961,10 @@ def test_grouped_delivery_preserves_acceptance_with_fewer_developer_calls(
         prompts = [call.kwargs["input"].decode() for call in cli.call_args_list]
         assert result.document and request.text in prompts[2]
         assert all(criterion in result.document.acceptance for criterion in criteria)
-        assert json.dumps(result.document.model_dump(), ensure_ascii=False) in prompts[2]
+        assert (
+            json.dumps(result.document.model_dump(), ensure_ascii=False, separators=(",", ":"))
+            in prompts[2]
+        )
         rules = prompts[2].split('<message type="system">')[2].split("</message>")[0]
         shared, marker, breakdown = prompts[2].partition("你是项目经理。")
         assert marker and "【项目资料结束，以下为角色指令】" in shared
@@ -2957,7 +2979,10 @@ def test_grouped_delivery_preserves_acceptance_with_fewer_developer_calls(
         delivered = []
         for number, prompt in zip(ids, prompts[3:-2], strict=True):
             task = plan.tasks[number - 1]
-            assert '"task": ' + json.dumps(task.model_dump(), ensure_ascii=False) in prompt
+            assert (
+                '"task":' + json.dumps(task.model_dump(), ensure_ascii=False, separators=(",", ":"))
+                in prompt
+            )
             delivered.extend(task.acceptance.split("。"))
         assert tuple(delivered) == criteria
         snapshot = EventFeed(tmp_path).read()
@@ -3072,7 +3097,10 @@ def test_breakdown_preserves_separate_deliveries_and_external_dependencies(cli: 
     assert result.breakdown and result.breakdown.task_order == (1, 2, 3, 4, 5, 6)
     assert result.breakdown.tasks[-1].depends_on == (1, 2, 3, 4, 5)
     for task, call in zip(tasks, cli.call_args_list[3:-2], strict=True):
-        assert json.dumps(task, ensure_ascii=False) in call.kwargs["input"].decode()
+        assert (
+            json.dumps(task, ensure_ascii=False, separators=(",", ":"))
+            in call.kwargs["input"].decode()
+        )
     _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write"] * 6 + ["read-only"])
 
 
@@ -3875,7 +3903,7 @@ def test_independent_test_and_review_share_rounds_and_retest_all(
     )
     assert "private-bug-0" in prompts[8] and "private-bug-1" not in prompts[8]
     assert "private-first-change" in prompts[4] and "接口完成" not in prompts[4]
-    assert '"acceptance_ref": "task.acceptance"' in prompts[5]
+    assert '"acceptance_ref":"task.acceptance"' in prompts[5]
     assert "private-page-criterion" not in prompts[3]
     assert [i for i, text in enumerate(prompts) if "逐开发项匹配验收点" in text] == [
         5,
@@ -4030,7 +4058,7 @@ def test_limit_past_descriptions_but_keep_current_defects_complete(cli: Mock) ->
     result = run_development(ChatRequest(text="修正筛选逻辑"), execute=True)
     assert result.status == "routed"
     prompt = cli.call_args_list[7].kwargs["input"].decode()
-    assert '"omitted": 1' in prompt and "private-bug-1" not in prompt
+    assert '"omitted":1' in prompt and "private-bug-1" not in prompt
     assert all(letter * 1024 in prompt for letter in "ABC")
     assert "private-proof-1" in prompt
 

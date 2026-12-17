@@ -4,7 +4,7 @@ from typing import Any, Literal
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
-from langchain_core.output_parsers import PydanticOutputParser, StrOutputParser
+from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import Runnable, RunnableLambda
 from langchain_core.runnables.config import set_config_context
@@ -12,6 +12,8 @@ from pydantic import BaseModel, ConfigDict
 
 from core.logger import log_chain_end, log_chain_start
 from core.roles import ROLE_REGISTRY
+
+from .output_schema import render_output_schema
 
 type Intent = Literal["discussion", "draft", "execution", "clarify", "unsupported"]
 
@@ -64,9 +66,9 @@ def build_recognizer(model: BaseChatModel) -> Runnable[dict[str, Any], IntentDec
     try:
         structured = model.with_structured_output(IntentDecision)
     except NotImplementedError:
-        parser = PydanticOutputParser(pydantic_object=IntentDecision)
         instructions = (
-            parser.get_format_instructions() + "\n只输出一个完整的 JSON 对象，不加代码围栏。"
+            "仅返回一个符合下列契约的完整 JSON 对象，不复述契约，不加代码围栏。\n"
+            + render_output_schema(IntentDecision, mode="validation")
         )
         # 拒绝截断的 JSON，避免自动补齐后遗漏多角色请求中的后续目标。
         output = model | StrOutputParser() | RunnableLambda(IntentDecision.model_validate_json)

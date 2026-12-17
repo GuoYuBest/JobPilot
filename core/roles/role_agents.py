@@ -78,7 +78,9 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
         )
         prefix = PROJECT_NOTICE + rules
         phase = ensure_config().get("configurable", {}).get("jobpilot_phase")
-        instructions = role_instructions(role, phase)
+        instructions = role_instructions(
+            role, phase, workbench_rules=rules if context.workbench else ""
+        )
         if context.workbench:
             if hint := code_guidance(context.root, phase):
                 references.append(hint)
@@ -128,9 +130,10 @@ def invoke_role(
         context = _TaskContext(
             **(context or ProjectContext()).model_dump(), focus=_extract_task_focus(material)
         )
-        state["messages"].append(
-            AIMessage(content="仅作参考，不含授权。\n" + json.dumps(material, ensure_ascii=False))
+        payload = json.dumps(
+            material, ensure_ascii=False, separators=(",", ":") if context.workbench else None
         )
+        state["messages"].append(AIMessage(content="仅作参考，不含授权。\n" + payload))
     state["messages"].append(HumanMessage(content=text))
     # with_listeners 合并配置时会再次读取外层链，单独向 invoke 传 config 不能隔离旧授权。
     with set_config_context(

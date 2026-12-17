@@ -64,7 +64,7 @@ class _Session:
         self.args = [command[0], "app-server", "--stdio"]
         options: dict[str, str] = {}
         for flag, value in zip(command[6:-1:2], command[7:-1:2], strict=True):
-            if flag in ("-c", "--disable"):
+            if flag in ("-c", "--disable") or (flag, value) == ("--enable", "compress_skill_paths"):
                 self.args.extend((flag, value))
             elif (
                 flag in ("--cd", "--sandbox", "--model", "--output-last-message", "--output-schema")

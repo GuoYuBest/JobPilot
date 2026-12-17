@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
+from hashlib import sha256
 from types import MappingProxyType
 
 from .prompts.backend_developer import BACKEND_DEVELOPER_PROMPT
@@ -14,6 +15,7 @@ from .prompts.shared_rules import (
     DEVELOPMENT_RULES,
     LOGGING_RULES,
     VERIFICATION_RULES,
+    WORKBENCH_RULES,
 )
 from .prompts.test_engineer import TEST_ENGINEER_PROMPT
 
@@ -87,11 +89,25 @@ ROLE_PROMPTS: Mapping[Role, str] = MappingProxyType(
 )
 
 
-def role_instructions(role: Role, phase: str | None) -> str:
-    """仅在宿主指定的项目经理规划阶段选用专属指令。"""
+# 前言原样保留。核对所有精简章节和通用指令原文，防止将新要求误判为已有内容。
+_RULE_COVERAGE_SHA256 = "6e3626540e4cc8590f44495c9a797a809f93faf10ec229d2dede7c3cd104592b"
+
+
+def role_instructions(role: Role, phase: str | None, *, workbench_rules: str = "") -> str:
+    """按宿主阶段选用指令，仅在根规则已完整覆盖时缩短重复的共享段。"""
+    prompt = ROLE_PROMPTS[role]
     if role is Role.PROJECT_MANAGER:
         if phase == "document":
-            return _compose_prompt(DOCUMENT_PROMPT)
-        if phase == "breakdown":
-            return _compose_prompt(BREAKDOWN_PROMPT)
-    return ROLE_PROMPTS[role]
+            prompt = _compose_prompt(DOCUMENT_PROMPT)
+        elif phase == "breakdown":
+            prompt = _compose_prompt(BREAKDOWN_PROMPT)
+    if phase not in ("document", "breakdown", "task", "repair", "test", "review"):
+        return prompt
+    rules = workbench_rules.replace("\r\n", "\n")
+    if not rules.startswith("【AGENTS.md】\n# JobPilot 项目规则\n"):
+        return prompt
+    sections = rules.partition("\n## ")[2]
+    coverage = "\0".join((sections, *WORKBENCH_RULES))
+    if sha256(coverage.encode()).hexdigest() != _RULE_COVERAGE_SHA256:
+        return prompt
+    return "\n\n".join(WORKBENCH_RULES.get(part, part) for part in prompt.split("\n\n"))

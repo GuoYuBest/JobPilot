@@ -1,6 +1,5 @@
 """将 LangChain 的单次聊天调用交给本机已登录的 Codex CLI。"""
 
-import json
 import logging
 import os
 import shutil
@@ -22,11 +21,11 @@ from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, get_b
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import ensure_config
 from pydantic import BaseModel, TypeAdapter
-from pydantic.json_schema import GenerateJsonSchema
 
 from backend.config import DevelopmentSettings
 from backend.config.settings import CodexModel
 from core.intent import ExecutionReport, ReviewReport, TaskBreakdown
+from core.intent.output_schema import render_output_schema
 from core.intent.task_state import (
     MonitoringInterruptedError,
     ReceiptTrackingError,
@@ -79,11 +78,10 @@ _WINDOWS_READ = (
     "缺失说明影响，区分无匹配、读写权限、读取错误和验证失败。"
 )
 _STANDARD_READ = (
-    "优先用 jobpilot 标准工具。已知位置合并到一次 read_batch，例 items=['a.py:Run','b.py:2-8']。"
-    "多词、多路径用一次 search_code，query 和 path 均可传数组。需看邻行时加 context_lines=2。"
-    "同一角色内已核实且未变的内容不重复查。定位建议可能错漏，缺证据或截断时缩小范围补查。"
-    "无匹配不算失败。"
-    "禁用工具不得绕过，缺口明确说明。修改仍用原生补丁。"
+    "优先用 jobpilot 标准工具。已知位置一次 read_batch 按符号或行段读。"
+    "未知位置一次 search_code 传多词、多路径，需邻行加 context_lines=2。"
+    "首轮并发发出独立只读调用，等齐结果。只补查缺口，不重复读已核实且未变的内容。"
+    "无匹配不算失败。禁绕过限制，说明缺口。修改用原生补丁。"
 )
 _FINDINGS = (
     "defects 仅列已确认的本次开发代码缺陷，逐条填 development 中原开发 task_id、"
@@ -97,19 +95,6 @@ _VERIFY_TOGETHER = (
     '// @exec: {"yield_time_ms": 120000}，同单元对运行中的 session_id 用 write_stdin 空输入等候，'
     "保留各段输出，勿短轮询或重启。遵守原超时和停止条件。"
 )
-
-
-class _CliSchema(GenerateJsonSchema):
-    """省略自动生成的字段标题，保留字段名、描述、引用和校验约束。"""
-
-    @override
-    def field_title_should_be_set(self, schema: object) -> bool:
-        return False
-
-
-def _render_schema(contract: type[BaseModel]) -> str:
-    schema = contract.model_json_schema(mode="serialization", schema_generator=_CliSchema)
-    return json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
 
 
 @contextmanager
@@ -438,6 +423,8 @@ class CodexChatModel(BaseChatModel):
         )
         # 启用受管权限配置时，单独设置 --sandbox 可能仍沿用默认的只读权限。
         root, command = codex_command(executable, can_write)
+        # 只压缩子进程技能清单的公共路径，不更改技能、全局规则或直连评测。
+        command.extend(["--enable", "compress_skill_paths"])
         standard_tools = bool(
             self.settings.standard_tools
             and self.role is not None
@@ -479,7 +466,7 @@ class CodexChatModel(BaseChatModel):
         if can_write and can_verify_python:
             instructions += (
                 "Python 验证优先用 jobpilot.run_tests、run_lint、type_check。"
-                "同类且能一起运行的目标合并到一次调用的 path 数组，每批最多8项。需隔离的分开。"
+                "同类目标合并到一次调用的 path 数组，最多8项。需隔离的分开。"
             )
         if os.name == "nt" and self.role is not None:
             # 角色启动 PowerShell 时不加载个人 Profile，避免初始化错误污染工具结果。
@@ -565,7 +552,7 @@ class CodexChatModel(BaseChatModel):
                 )
             instructions += (
                 "首轮合并互不依赖的只读查询，按已知路径和符号一并核对差异、接口、调用方、用例和相关文档，"
-                "不先列目录再逐文件读。仅补查缺失、矛盾或变更处。修改、验证分开。"
+                "避免先列目录再逐文件读。修改、验证分开。"
             )
         if output_model is ExecutionReport and self.role is Role.TEST_ENGINEER:
             instructions += "单独测试的 handoff 填 null。"
@@ -593,7 +580,7 @@ class CodexChatModel(BaseChatModel):
                 "不单独播报计划或进度。证据齐全或须停止时直接返回一份完整 JSON，"
                 "不再重复查询，简述逐项依据和未完成项。"
             )
-        schema_text = _render_schema(output_model) if output_model is not None else ""
+        schema_text = render_output_schema(output_model) if output_model is not None else ""
         # 共同的只读工具用法放在角色资料之前，写入权限与执行约束仍随本次调用下发。
         common = _INSTRUCTIONS
         if standard_tools:

@@ -151,7 +151,12 @@ def _result(
     if exit_code is not None:
         data["exit_code"] = exit_code
     return {
-        "contentItems": [{"type": "inputText", "text": json.dumps(data, ensure_ascii=False)}],
+        "contentItems": [
+            {
+                "type": "inputText",
+                "text": json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+            }
+        ],
         "success": error is None,
     }
 
