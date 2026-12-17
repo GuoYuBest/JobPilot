@@ -15,6 +15,21 @@ const example = {
   reference: '2'.repeat(40), red: 1, green: 3, direct: { ...failed, request_id: null }, platform: passed,
 }
 const report = { version: 1, id: 'local-1', model: 'fixture', created: '2026-01-01T00:00:00Z', cases: [example] }
+
+type Monitor = Awaited<ReturnType<typeof mountMonitor>>
+function recordPickers(page: Monitor['page'], fire: Monitor['fire']) {
+  const fields = () => page.all('select').filter(el => el.attributes.get('aria-label')?.endsWith('评测记录'))
+  return {
+    selected: () => fields().map(field => field.attributes.get('title')?.split(' · ').at(-1) ?? ''),
+    async choose(side: '左侧' | '右侧', id: string) {
+      const field = fields().find(el => el.attributes.get('aria-label') === side + '评测记录')!
+      assert.ok(field.all('option').some(option => option.attributes.get('value') === id))
+      field.value = id
+      await fire(field, 'change')
+    },
+  }
+}
+
 const read: Stage = {
   stage: 'read', elapsed_ms: 80, input_tokens: 30, cached_input_tokens: 10, output_tokens: 20, responses: 2,
 }
@@ -202,7 +217,7 @@ test('以左侧为基准，仅右侧显示数值大小箭头，相等时隐藏',
     browser.location.hash = '#swe'
     browser.dispatchEvent(new Event('hashchange'))
   })
-  const toggle = () => page.one('button', '历史记录 2')
+  const { choose, selected } = recordPickers(page, fire)
   const arrows = () => page.one('tfoot').all('td').map(cell =>
     cell.all('span')[0]?.attributes.get('title') ?? '')
   assert.match(page.textContent, /另有 2 份记录未载入/)
@@ -212,21 +227,20 @@ test('以左侧为基准，仅右侧显示数值大小箭头，相等时隐藏',
   const direct = page.all('section').find(n => n.attributes.get('class') === 'swe-side direct')
   assert.ok(direct)
   assert.equal(direct.all('span').filter(el => el.attributes.has('title')).length, 0)
-  await fire(toggle())
-  await fire(page.one('button', '查看报告'))
+  await choose('右侧', before.id)
   assert.deepEqual(arrows(), [
     ...Array(10).fill(''), '低于左侧 2', '', '', '高于左侧 10', '高于左侧 33.3%', '低于左侧 20', '', '',
   ])
-  assert.match(page.textContent, /local-1/)
+  assert.deepEqual(selected(), [current.id, before.id])
   assert.equal(reads, 1)
   await fire(page.one('button', '刷新报告'))
-  assert.match(page.textContent, /local-1/)
-  await fire(page.one('button', '返回最新'))
-  assert.match(page.textContent, /local-2/)
+  assert.deepEqual(selected(), [current.id, before.id])
+  await choose('右侧', current.id)
+  assert.deepEqual(selected(), [current.id, current.id])
   assert.equal(reads, 2)
 })
 
-test('受阻或异常带部分计数时，逐题结果与该记录不标比较箭头', async t => {
+test('存储不可写时仍可切换轮次，受阻或异常带部分计数时逐题结果不标比较箭头', async t => {
   const incomplete = { ...blocked, fixed: 0, retained: 0, elapsed_ms: 40, input_tokens: 4 }
   const current = { ...report, id: 'local-2', cases: [{ ...example, platform: incomplete }] }
   const before = { ...report, cases: [{ ...example, direct: { ...incomplete, status: 'error' } }] }
@@ -237,11 +251,16 @@ test('受阻或异常带部分计数时，逐题结果与该记录不标比较�
     browser.location.hash = '#swe'
     browser.dispatchEvent(new Event('hashchange'))
   })
-  const markers = () => page.all('article').find(node => node.textContent.includes('JP-001'))!
-    .all('span').filter(el => el.attributes.has('title'))
+  const result = () => page.all('article').find(node => node.textContent.includes('JP-001'))!
+  const markers = () => result().all('span').filter(el => el.attributes.has('title'))
   assert.equal(markers().length, 0)
-  await fire(page.one('button', '历史记录 2'))
-  await fire(page.one('button', '查看报告'))
+  Object.assign(localStorage, { setItem() { throw new Error('禁止写入') } })
+  const { choose, selected } = recordPickers(page, fire)
+  await choose('左侧', before.id)
+  await choose('右侧', before.id)
+  assert.deepEqual(selected(), [before.id, before.id])
+  assert.match(result().textContent, /执行异常.*已解决/)
+  assert.match(page.textContent, /浏览器无法保存选择/)
   assert.equal(markers().length, 0)
 })
 
@@ -289,11 +308,7 @@ test('两侧候选按来源显示完整本地时间，独立选择后刷新与�
     browser.location.hash = '#swe'
     browser.dispatchEvent(new Event('hashchange'))
   })
-  async function choose(name: string, value: string) {
-    const field = page.all('select').find(el => el.attributes.get('aria-label') === name)!
-    field.value = value
-    await fire(field, 'change')
-  }
+  const { choose, selected } = recordPickers(page, fire)
   const grid = () => page.all('section').find(el => el.attributes.get('aria-label') === '逐题验收')!
   const canvas = page.all('section').filter(el => el.attributes.get('aria-label') === '评测对比')
   assert.equal(canvas.length, 1)
@@ -302,7 +317,8 @@ test('两侧候选按来源显示完整本地时间，独立选择后刷新与�
     '左侧 · Codex 直连', '右侧 · JobPilot 工作台', '阶段对比', '逐题验收',
   ])
   const links = () => grid().all('a').map(link => link.attributes.get('href'))
-  assert.match(grid().textContent, /左侧 · Codex 直连old-run.*右侧 · JobPilot 工作台new-run/)
+  assert.deepEqual(selected(), [old.id, latest.id])
+  assert.doesNotMatch(canvas[0].textContent, /历史记录|查看报告|设为左侧|设为右侧|双方均已判分|开发任务/)
   const [left, right] = canvas[0].all('select')
   const label = (item: (typeof all)[number]) =>
     new Date(item.created).toLocaleString('zh-CN', { hour12: false }) + ' · ' + item.id
@@ -312,39 +328,44 @@ test('两侧候选按来源显示完整本地时间，独立选择后刷新与�
   assert.deepEqual(links(), ['#request=' + passed.request_id])
   assert.match(grid().textContent, /总 Token 100.*总 Token 50−50.0%/)
   assert.match(page.one('tfoot').textContent, /200 ms80.*100 ms30/)
-  await choose('右侧评测记录', 'old-run')
-  assert.match(grid().textContent, /左侧 · Codex 直连old-run.*右侧 · JobPilot 工作台old-run/)
-  await choose('左侧评测记录', 'both')
-  assert.match(grid().textContent, /左侧 · Codex 直连both.*右侧 · JobPilot 工作台old-run/)
+  await choose('右侧', old.id)
+  assert.deepEqual(selected(), [old.id, old.id])
+  assert.doesNotMatch(canvas[0].textContent, /返回最新/)
+  await choose('左侧', other.id)
+  assert.deepEqual(selected(), [other.id, old.id])
+  assert.match(grid().textContent, /JP-002.*此轮无同版本题目/)
   assert.doesNotMatch(page.textContent, /交换左右/)
   assert.deepEqual(links(), ['#request=' + 'b'.repeat(32)])
-  await choose('左侧评测记录', 'old-run')
-  await choose('右侧评测记录', 'both')
+  await choose('左侧', old.id)
+  await choose('右侧', other.id)
   assert.equal(reads, 1)
   const saved = grid().textContent
-  assert.match(saved, /左侧 · Codex 直连old-run.*右侧 · JobPilot 工作台both.*−50.0%/)
+  assert.deepEqual(selected(), [old.id, other.id])
+  assert.match(saved, /总 Token 100.*总 Token 50−50.0%/)
   assert.deepEqual(links(), ['#request=' + passed.request_id])
   history = [{ ...latest, id: 'newer' }, ...all]
   await fire(page.one('button', '刷新报告'))
+  assert.deepEqual(selected(), [old.id, other.id])
   assert.equal(grid().textContent, saved)
   await refresh()
+  assert.deepEqual(selected(), [old.id, other.id])
   assert.equal(grid().textContent, saved)
   history = [latest]
   await fire(page.one('button', '刷新报告'))
   assert.match(page.textContent, /已选记录暂不可用.*暂无Codex 直连评测记录/)
+  assert.deepEqual(selected(), ['', latest.id])
   assert.doesNotMatch(page.textContent, /交换左右/)
   history = all
   await fire(page.one('button', '刷新报告'))
   assert.equal(grid().textContent, saved)
-  await fire(page.one('button', '历史记录 4'))
-  await fire(page.one('button', '设为右侧'))
-  assert.match(grid().textContent, /左侧 · Codex 直连old-run.*右侧 · JobPilot 工作台new-run/)
-  await fire(page.one('button', '历史记录 4'))
-  await fire(page.one('button', '设为左侧'))
-  assert.match(grid().textContent, /左侧 · Codex 直连direct-only.*右侧 · JobPilot 工作台new-run/)
+  assert.deepEqual(selected(), [old.id, other.id])
+  await choose('右侧', latest.id)
+  assert.deepEqual(selected(), [old.id, latest.id])
+  await choose('左侧', directOnly.id)
+  assert.deepEqual(selected(), [directOnly.id, latest.id])
 })
 
-test('同题均值差额按配对题数折算，选择栏只保留历史按钮和两侧选择器', async t => {
+test('只保留左右下拉，移除历史表、已判摘要和开发任务标题栏，保留汇总与逐题差值', async t => {
   const testCase = { ...example, direct: { ...example.direct, elapsed_ms: 200, input_tokens: 60 } }
   const both = { ...report, cases: [testCase, { ...testCase, id: 'JP-2' }] }
   t.mock.method(globalThis, 'fetch', async (path: string) => path === '/api/tasks'
@@ -354,10 +375,20 @@ test('同题均值差额按配对题数折算，选择栏只保留历史按钮�
     browser.location.hash = '#swe'
     browser.dispatchEvent(new Event('hashchange'))
   })
-  const strip = page.all('div').find(el => el.attributes.get('class') === 'row swe-paired')!
-  assert.deepEqual(strip.all('span').map(el => el.attributes.get('title')).filter(Boolean),
-    ['右侧相对左侧 −100 ms', '右侧相对左侧 −30 Token'])
   const toolbar = page.all('div').find(el => el.attributes.get('class') === 'swe-toolbar')!
   assert.equal(toolbar.all('select').length, 2)
-  assert.deepEqual(toolbar.all('button').map(button => button.textContent), ['历史记录 1'])
+  assert.equal(toolbar.all('button').length, 0)
+  assert.ok(page.one('button', '刷新报告'))
+  assert.ok(!page.all('section').some(el => el.attributes.get('aria-label') === '历史记录'))
+  assert.ok(!page.all('div').some(el => /swe-paired|swe-heading/.test(el.attributes.get('class') ?? '')))
+  const grid = page.all('section').find(el => el.attributes.get('aria-label') === '逐题验收')!
+  assert.equal(grid.all('h2').length, 0)
+  assert.equal(grid.all('article').length, 2)
+  const deltas = (node: typeof grid) => node.all('span').map(el => el.attributes.get('title'))
+    .filter(title => title?.startsWith('右侧相对左侧'))
+  const right = page.all('section').find(el => el.attributes.get('aria-label') === '右侧 · JobPilot 工作台')!
+  assert.deepEqual(deltas(right), ['右侧相对左侧 −200 ms', '右侧相对左侧 −60 Token'])
+  for (const item of grid.all('article')) {
+    assert.deepEqual(deltas(item), ['右侧相对左侧 −100 ms', '右侧相对左侧 −30 Token'])
+  }
 })

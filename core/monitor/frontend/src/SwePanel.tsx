@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, ChevronDown, CodeXml, ExternalLink, History, RefreshCw } from 'lucide-react'
+import { ArrowDown, ArrowUp, ChevronDown, ExternalLink, RefreshCw } from 'lucide-react'
 import { Fragment, useEffect, useState } from 'react'
 import { ratio } from './evaluation'
 import { duration } from './labels'
@@ -168,21 +168,11 @@ function Delta({ before, after, time = false }: { before: Value; after: Value; t
 }
 
 function Comparison({ reports, picks, setPicks }: ComparisonProps) {
-  const [expanded, setExpanded] = useState(false)
-  const current = picks.left === picks.right ? picks.left : null
-  function view(report: SweReport) {
-    setPicks({
-      ...(hasResults(report, 'direct') && { left: report.id }),
-      ...(hasResults(report, 'platform') && { right: report.id }),
-    })
-    setExpanded(false)
-  }
   const left = reports.find(item => item.id === picks.left)
   const right = reports.find(item => item.id === picks.right)
   const cases = compareCases(left, right)
   const paired = pairedCases(cases)
-  const matching = cases.filter(item => !item.absent).length
-  const sameSet = matching === cases.length
+  const sameSet = cases.every(item => !item.absent)
   const columns = {
     direct: { report: left, key: 'left' },
     platform: { report: right, key: 'right' },
@@ -191,21 +181,10 @@ function Comparison({ reports, picks, setPicks }: ComparisonProps) {
     direct: summarize(left?.cases.map(row => row.direct) ?? []),
     platform: summarize(right?.cases.map(row => row.platform) ?? []),
   }
-  const baseline = summarize(paired.map(item => item.direct))
-  const target = summarize(paired.map(item => item.platform))
-  const mean = (value: Value) => value == null || !paired.length ? undefined : value / paired.length
-  const leftTime = mean(baseline.elapsed), rightTime = mean(target.elapsed)
-  const leftTokens = mean(baseline.tokens), rightTokens = mean(target.tokens)
   return <section className="panel swe-canvas" aria-label="评测对比">
-    <div className="swe-controls">
-      <div className="swe-toolbar">
-        <Picker side="direct" selected={picks.left} reports={reports} onChange={left => setPicks({ left })} />
-        <Picker side="platform" selected={picks.right} reports={reports} onChange={right => setPicks({ right })} />
-        <button className="outline swe-toggle" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-          <History size={15} />历史记录 <span>{reports.length}</span><ChevronDown size={14} />
-        </button>
-      </div>
-      {expanded && <ReportHistory reports={reports} current={current} onView={view} />}
+    <div className="swe-toolbar">
+      <Picker side="direct" selected={picks.left} reports={reports} onChange={left => setPicks({ left })} />
+      <Picker side="platform" selected={picks.right} reports={reports} onChange={right => setPicks({ right })} />
     </div>
     <div className="swe-summary">
       {sides.map(side => {
@@ -246,26 +225,8 @@ function Comparison({ reports, picks, setPicks }: ComparisonProps) {
         </section>
       })}
     </div>
-    <div className="row swe-paired" role="status">
-      {current && current !== reports[0].id && <button className="swe-latest" onClick={() => view(reports[0])}>返回最新</button>}
-      <b>双方均已判分 {paired.length} / {matching} 题</b>
-      {paired.length > 0 && <>
-        <span>解决数　{baseline.resolved} → {target.resolved}</span>
-        <span>平均耗时　{duration(leftTime)} → {duration(rightTime)}
-          <Delta before={leftTime} after={rightTime} time /></span>
-        <span>平均 Token　{number(leftTokens)} → {number(rightTokens)}
-          <Delta before={leftTokens} after={rightTokens} /></span>
-      </>}
-      {!sameSet && <span>仅对比同题同版本记录，其他题目分列显示。</span>}
-    </div>
     <Stages paired={paired} />
     <section className="swe-grid" aria-label="逐题验收">
-      <div className="swe-columns swe-heading">
-        <h2><CodeXml size={16} />开发任务 · {cases.length} 题</h2>
-        {sides.map(side => <div key={side} className={side}>
-          <b>{names[side]}</b><small>{columns[side].report?.id ?? '暂无记录'}</small>
-        </div>)}
-      </div>
       {cases.map(item => <article key={item.id + ':' + (item.absent ?? 'both')} className="swe-columns">
         <div>
           <div className="row"><span className="counter">{item.id}</span><b>{item.title}</b></div>
@@ -285,45 +246,6 @@ function Comparison({ reports, picks, setPicks }: ComparisonProps) {
       修复用例需从失败转为通过，回归用例需保持通过。两组全部通过才算解决。
       已判解决率仅统计已解决和未解决的任务。受阻、异常及待测单列，覆盖不全时请逐题核对。
       累计耗时与 Token 统计各侧已返回的记录，缺少数据用「—」表示。
-    </div>
-  </section>
-}
-
-function ReportHistory({ reports, current, onView }: {
-  reports: SweReport[]; current: string | null
-  onView: (report: SweReport) => void
-}) {
-  return <section className="swe-history" aria-label="历史记录">
-    <div className="swe-scroll">
-      <table>
-        <thead><tr>
-          <th>评测轮次</th><th>模型</th>
-          {sides.map(side => <th key={side}>{labels[side]} · 解决数 / 总题数</th>)}
-          <th>操作</th>
-        </tr></thead>
-        <tbody>{reports.map((report, index) => {
-          const selected = current === report.id
-          const direct = hasResults(report, 'direct'), platform = hasResults(report, 'platform')
-          return <tr key={report.id} aria-current={selected}>
-            <td><b>{report.id}</b>{index === 0 && <span className="counter">最新</span>}
-              <time dateTime={report.created}>{dateLabel(report)}</time>
-            </td>
-            <td>{report.model}</td>
-            {sides.map(side => {
-              if (!hasResults(report, side)) return <td key={side}>暂无记录</td>
-              const totals = summarize(report.cases.map(item => item[side]))
-              return <td key={side}><b>{totals.resolved} / {totals.total}</b>
-                <div>{duration(totals.elapsed)} · {number(totals.tokens)} Token</div>
-              </td>
-            })}
-            <td><div className="row">
-              {selected ? <span>正在查看</span> : (direct || platform) && <button onClick={() => onView(report)}>
-                {direct && platform ? '查看报告' : direct ? '设为左侧' : '设为右侧'}
-              </button>}
-            </div></td>
-          </tr>
-        })}</tbody>
-      </table>
     </div>
   </section>
 }
