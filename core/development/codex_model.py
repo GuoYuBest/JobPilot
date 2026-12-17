@@ -4,29 +4,49 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import subprocess
+import tomllib
+from functools import cached_property
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, override
+from uuid import uuid4
 
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, get_buffer_string
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import ensure_config
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 from backend.config import DevelopmentSettings
+from backend.config.settings import CodexModel
 from core.intent import ExecutionReport, ReviewReport, TaskBreakdown
-from core.intent.task_state import UnconfirmedResultError
+from core.intent.task_state import (
+    MonitoringInterruptedError,
+    ReceiptTrackingError,
+    TaskCancelledError,
+    TaskPersistenceError,
+    UnconfirmedResultError,
+)
 from core.intent.work_plan import DEVELOPERS, IndependentTestReport, RequirementAnalysis
 from core.logger import is_current_request, is_request_tracked, log_event
 from core.logger.codex_events import CodexEvents
 from core.roles import ROLE_REGISTRY, Role
 from core.roles.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
 
+from .context_compression import (
+    ContextCompressionError,
+    PreparedContext,
+    estimate_tokens,
+    prepare_context,
+)
+from .context_session import ContextPersistenceError
+from .context_store import ContextStore, ContextUsage, get_context_session_id
 from .event_stream import read_event_stream
 from .execution_monitor import run_execution
+from .task_store import TaskConflictError, TaskSession, get_development_task
 
 CHILD_MARKER = "JOBPILOT_CODEX_CHILD"
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -61,16 +81,85 @@ def _build_child_environment() -> dict[str, str]:
     return env
 
 
+def _check_cancellation(request_id: str) -> None:
+    """压缩期间可能收到取消。发下一批摘要或目标输入前核对原任务。"""
+    try:
+        task = get_development_task(request_id)
+    except (OSError, ValueError, sqlite3.Error):
+        raise TaskPersistenceError("无法核实原任务是否已取消") from None
+    if task and task.state.status in ("cancel_requested", "cancelled"):
+        if task.state.status == "cancel_requested" and task.state.stop_reason is None:
+            # 仅在两次已知调用之间执行。上一批已返回，目标尚未发送，按当前版本收尾。
+            TaskSession(task).save(status="cancelled")
+        raise TaskCancelledError("任务已取消，不再发送模型输入")
+
+
+def _record_summary_usage(usage: ContextUsage, summary_id: str) -> None:
+    """只关联本次已确认调用选用的版本。不能以此时的最新版本代替。"""
+    try:
+        session_id = get_context_session_id(usage.request_id)
+        if session_id is None:
+            raise ContextPersistenceError("无法核对本次调用的会话")
+        ContextStore(session_id=session_id).record_usage(usage, summary_ids=[summary_id])
+    except (ValueError, TaskConflictError, TaskPersistenceError):
+        raise ContextPersistenceError("摘要使用记录待核实，勿自动重试。") from None
+
+
 class CodexChatModel(BaseChatModel):
-    """未绑定角色的实例只能分类。执行权限取自 LangChain 本次调用的配置。"""
+    """无角色的实例仅可分类或专用于只读摘要。权限取自本次 LangChain 配置。"""
 
     settings: DevelopmentSettings
     role: Role | None = None
+    is_summarizer: bool = False
 
     @property
     @override
     def _llm_type(self) -> str:
         return "codex-cli"
+
+    @cached_property
+    def summary_model(self) -> str:
+        """仅在需要生成新摘要时解析一次，锁定本次所有分段的 CLI 模型。"""
+        if self.settings.intent_model:
+            return self.settings.intent_model
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        try:
+            with (home / "config.toml").open("rb") as source:
+                config = tomllib.load(source)
+            profile = config.get("profile")
+            selected = config["profiles"][profile] if profile else {}
+            return TypeAdapter(CodexModel).validate_python(
+                selected.get("model", config.get("model")), strict=True
+            )
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            raise ContextCompressionError(
+                "无法核实摘要模型，请设置 development.intent_model 后再生成摘要。"
+            ) from None
+
+    def _prepare_input(
+        self, messages: list[BaseMessage], *, prefix: str, schema_text: str, request_id: str
+    ) -> PreparedContext:
+        """启用预算时，按实际标准输入和同一份输出契约复核，不信任准备阶段的计数。"""
+        context = self.settings.context
+        if self.is_summarizer:
+            # 摘要链已经给出完整指令。不能附加分类前缀，也不能再次进入压缩。
+            prompt = get_buffer_string(messages, format="xml")
+            summary_id = None
+        else:
+            prepared = prepare_context(
+                messages,
+                instructions=prefix,
+                output_schema=schema_text,
+                settings=context,
+                request_id=request_id,
+                model=CodexChatModel(settings=self.settings, cache=False, is_summarizer=True),
+                model_name=self.settings.intent_model,
+            )
+            prompt, summary_id = prepared.prompt, prepared.summary_id
+        estimated_tokens = estimate_tokens(prompt + schema_text)
+        if context.should_summarize(estimated_tokens):
+            raise ContextCompressionError("最终输入估算值仍超预算，已停止发送。")
+        return PreparedContext(prompt, estimated_tokens, summary_id)
 
     @override
     def _generate(
@@ -86,7 +175,7 @@ class CodexChatModel(BaseChatModel):
             raise RuntimeError("开发调用未启用或禁止递归调用")
         config = ensure_config().get("configurable", {})
         request_id = config.get("jobpilot_request_id")
-        if not is_current_request(request_id):
+        if not isinstance(request_id, str) or not is_current_request(request_id):
             log_event("request.tracking.failed", "开发请求编号缺失或不一致", level=logging.ERROR)
             raise RuntimeError("无法核对本次 JobPilot 请求编号")
         executable = shutil.which(self.settings.codex_executable)
@@ -99,6 +188,16 @@ class CodexChatModel(BaseChatModel):
 
         granted = config.get("jobpilot_execution_role")
         phase = config.get("jobpilot_phase")
+        if self.is_summarizer != (phase == "summary") or (
+            self.is_summarizer
+            and (
+                self.role is not None
+                or granted is not None
+                or not self.settings.context.enabled
+                or self.cache is not False
+            )
+        ):
+            raise ContextCompressionError("无法核对只读摘要调用条件，已停止。")
         can_write = (
             self.role is not None
             and ROLE_REGISTRY[self.role].can_execute
@@ -140,8 +239,10 @@ class CodexChatModel(BaseChatModel):
         ]
         if self.role is None:
             command.extend(["--disable", "shell_tool", "-c", "project_doc_max_bytes=0"])
+            if self.is_summarizer:
+                command.extend(["-c", "mcp_servers={}"])
             instructions = "仅分类，不读取项目或调用工具。只返回完整 JSON。"
-            model = self.settings.intent_model
+            model = self.summary_model if self.is_summarizer else self.settings.intent_model
         else:
             instructions = (
                 "本次仅执行工作区内原始需求中属于本角色的部分，遵守实际沙箱限制。"
@@ -231,21 +332,45 @@ class CodexChatModel(BaseChatModel):
                 )
         if output_model is ExecutionReport and self.role is Role.TEST_ENGINEER:
             instructions += "单独测试的 handoff 填 null。"
-        prompt = _INSTRUCTIONS + instructions + "\n" + get_buffer_string(messages, format="xml")
+        schema_text = (
+            json.dumps(output_model.model_json_schema(mode="serialization"))
+            if output_model is not None
+            else ""
+        )
+        prefix = _INSTRUCTIONS + instructions + "\n"
+        metadata: dict[str, object] = {}
+        if self.is_summarizer:
+            metadata["model_name"] = model
+        summary_id = None
+        usage = None
+        if self.settings.context.enabled:
+            prepared = self._prepare_input(
+                messages, prefix=prefix, schema_text=schema_text, request_id=request_id
+            )
+            prompt, summary_id = prepared.prompt, prepared.summary_id
+            metadata["estimated_input_tokens"] = prepared.tokens
+            if summary_id is not None:
+                usage = ContextUsage(
+                    request_id=request_id,
+                    call_id=run_manager.run_id.hex if run_manager else uuid4().hex,
+                    role=self.role or "classifier",
+                    phase=(phase or "role") if self.role else "intent",
+                )
+        else:
+            prompt = prefix + get_buffer_string(messages, format="xml")
         with TemporaryDirectory(prefix="jobpilot-codex-") as directory:
             output = Path(directory) / "reply.txt"
             if output_model is not None:
                 schema = Path(directory) / "output-schema.json"
-                schema.write_text(
-                    json.dumps(output_model.model_json_schema(mode="serialization")),
-                    encoding="utf-8",
-                )
+                schema.write_text(schema_text, encoding="utf-8")
                 command.extend(["--output-schema", str(schema)])
             role = self.role
+            if self.is_summarizer or usage:
+                _check_cancellation(request_id)
             log_event(
                 "codex.requested",
                 "请求调用 Codex CLI",
-                stage="agent" if role else "intent",
+                stage=None if self.is_summarizer else ("agent" if role else "intent"),
                 role=role,
                 sandbox=sandbox,
             )
@@ -254,9 +379,9 @@ class CodexChatModel(BaseChatModel):
             payload = prompt.encode("utf-8")
             env = _build_child_environment()
             try:
-                if (phase or can_write) and not is_request_tracked(request_id):
+                if (phase or can_write or usage) and not is_request_tracked(request_id):
                     log_event("request.tracking.failed", "开发流程监测中断", level=logging.ERROR)
-                    raise RuntimeError("无法核对本次开发流程记录")
+                    raise MonitoringInterruptedError("无法核对本次开发流程记录")
                 if can_write:
                     run_execution(
                         command,
@@ -279,10 +404,12 @@ class CodexChatModel(BaseChatModel):
                             check=True,
                             shell=False,
                         )
-                    if events.has_failed:
-                        raise RuntimeError("Codex 本轮失败")
+                if events.has_failed:
+                    raise RuntimeError("Codex 本轮失败")
             except subprocess.TimeoutExpired:
                 log_event("codex.timeout", "Codex CLI 调用超时", role=role, level=logging.WARNING)
+                if self.is_summarizer or usage:
+                    raise UnconfirmedResultError("涉及摘要的模型调用超时，结果待核实") from None
                 raise
             except subprocess.CalledProcessError as error:
                 log_event(
@@ -299,4 +426,12 @@ class CodexChatModel(BaseChatModel):
                 raise UnconfirmedResultError("无法核实角色答复") from error
         if not answer:
             raise UnconfirmedResultError("Codex CLI 未返回答复")
-        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=answer))])
+        if usage is not None and summary_id is not None:
+            try:
+                _record_summary_usage(usage, summary_id)
+            except ContextPersistenceError:
+                if can_write or phase == "review":
+                    raise ReceiptTrackingError(answer) from None
+                raise
+        message = AIMessage(content=answer, response_metadata=metadata)
+        return ChatResult(generations=[ChatGeneration(message=message)])

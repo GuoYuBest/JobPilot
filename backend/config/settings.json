@@ -45,6 +45,12 @@
     "timeout_seconds": 300,
     "execution_silence_warning_seconds": 300,
     "allow_writes": true,
+    "context": {
+      "enabled": true,
+      "budget_tokens": 100000,
+      "target_tokens": 20000,
+      "summary_max_tokens": 3000
+    },
     "logging": {
       "directory": null,
       "level": "INFO",

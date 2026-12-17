@@ -45,6 +45,21 @@
 - `development.auto_route` 只控制对话入口。关闭后 `--chat` 返回 `unavailable`，不调用模型。原纯文本入口仍受 `development.enabled` 等约束。实际发起的分类和角色调用会消耗本机 Codex 账号的模型额度。
 - `--no-cache` 使用临时目录，避免依赖全局 uv 缓存的写权限。入口进程需要能创建临时文件和运行本机 Codex CLI，监测还要求能写入开发日志目录。将入口本身限制在连临时目录也不可写的沙箱时，调用无法启动。角色的只读沙箱单独控制，禁止为排错扩大权限。
 
+### 可信会话与续接
+
+[开发配置](../../backend/config/README.md#开发专用-codex)的 `development.context.enabled` 开启后，`--chat` 从可信本机宿主提供的环境变量 `CODEX_THREAD_ID` 取得会话编号。标准输入 JSON 仍只接受 `text` 和 `history`，不得携带 `session_id`、请求编号或授权。纯文本入口不自动关联会话。开关关闭时忽略宿主环境中的编号，沿用原有请求行为。
+
+Python 宿主直接构造 `ChatRequest(text="继续讨论游标", session_id=thread_id)` 并交给 `run_development`。处理外部 JSON 时使用 `ChatRequest.from_host(payload, session_id=thread_id)`，避免把外部字段当成可信元数据。编号格式见[上下文存储与追溯](#上下文存储与追溯)。宿主须确保编号稳定且每个会话独立，只在允许本机留存问答时提供。无法核实来源时移除该环境变量或传 `None`。缺少编号时仅使用本次附带的上文，不按正文、主题、进程或请求编号匹配，不读取聊天存档。无效编号会被拒绝。编号不会交给子进程或写入监测日志。
+
+- [会话处理](context_session.py)在入口校验通过后，把非空请求的显式上文和本轮原话整批写入当前工作区的开发任务库。每个新请求有独立的 `request_id`。已确认的 `routed` 答复只追加最终 `message`。模型内部消息、工具事件、规划和人工补充不另作会话历史，原任务仍按[原任务恢复](#原任务恢复)保存所需资料。
+- 执行请求要等 `request.finished` 写入后，由[入口](__init__.py)用 `is_request_tracked` 确认本轮监测仍有效，才调用 `save_chat_reply`。单条链结束时尚无法确认这一步。监测中断时保留输入和任务回执供核查，会话中不追加执行答复，后续请求不会自动续接这一轮。见 [C08](../../tests/acceptance.md#开发上下文离线验收)。
+- 分类和角色只接收本轮输入入库前已有完整答复的各轮问答，按请求开始顺序排列。宿主附带的上文与历史末尾角色和正文完全重合的部分只传一次。最近的本轮原话保持独立。并发中未答复、暂停、失败或结果不明的请求不进入下一轮。恢复原任务时使用原会话和原输入的时间边界，再加入该任务的已确认澄清。历史不能设置 `execute`、角色或权限。
+- 输入留存或回读失败时返回 `error`，停止模型调用。答复写入失败也返回 `error`，保留已取得的回复并提示核查原编号，不重试。若执行结束事件已写入但保存答复失败，入口记录 `request.failed` 并在同一编号下追加 `request.finished` 更正状态为 `error`。监测台按最后一条结束状态展示。数据库在本机明文留存，日志轮转不会清理这些记录。禁止传入凭据、完整简历或未获准留存的内容。
+
+复用 langchain-core 1.9.5 的 `convert_to_messages` 将白名单中的角色、正文和原文编号转换为 `HumanMessage` 或 `AIMessage`，用 `messages_equal_ignoring_ids` 核对重合的显式上文。沿用路由器的 `MessagesPlaceholder`、角色消息序列与原生命周期回调。消息 ID 对应数据库的 `message_id`，不放入提示词正文。入口按请求和消息位置生成稳定的原文编号，重复写入由数据库唯一约束拒绝。
+
+该版本的 `RunnableWithMessageHistory` 在单条链结束时追加输入和输出，无法判断整个开发请求的多角色结果及恢复边界。`InMemoryChatMessageHistory` 不能跨进程保留原文。使用已有 `ContextStore` 保存问答，不新增检查点依赖或模型调用。
+
 ## 直接调用
 
 在项目根目录运行 `uv sync --locked`，使用 `codex login status` 确认本机已登录。[开发配置](../../backend/config/README.md#开发专用-codex)中的两个模型均为 `null` 时，不向 CLI 传入 `--model`。无需在仓库填写 API Key。使用本机登录仍会消耗相应账号的模型额度。
@@ -117,6 +132,55 @@ print(result.status, result.roles, result.message)
 锁定的 LangGraph 1.3.3 的 `interrupt` 和 `Command(resume=...)` 会从节点开头重新执行，不能单独保护外部写入。随锁安装的 `langgraph-checkpoint` 4.4.0 提供 `InMemorySaver`，重启后数据丢失，未安装或锁定 SQLite 检查点扩展。现有[岗位库](../../backend/jobs/README.md)绑定业务表和业务日志。开发入口仅用标准库 `sqlite3` 补充独立的版本检查和持久化，沿用[编排与回执校验](../intent/README.md#自动开发流程)，不新增模型调用或依赖。
 
 用 `uv run --locked pytest tests/test_task_store.py tests/test_development.py tests/test_monitor_api.py tests/test_task_decisions.py` 验证独立进程退出、模拟角色恢复、并发确认、取消、回执保存失败、监测隔离和权限限制。测试不访问真实模型或招聘平台。
+
+## 上下文存储与追溯
+
+可信 Python 宿主从 [context_store.py](context_store.py) 导入 `ContextStore(session_id=...)`。宿主负责核实会话标识、筛选允许留存的消息、判断预算和确认调用结果。没有可信标识时不关联历史。会话编号及调用编号为 1–128 位英文或数字开头的标识，可含 `_`、`.`、`:` 和 `-`。请求编号沿用任务库的 32 位小写十六进制格式。仅凭历史或摘要不授予任何权限。
+
+| 接口 | 写入或查询语义 |
+| --- | --- |
+| `save_messages(messages)`、`list_messages()` | 按顺序整批追加 `ContextMessage(request_id=..., role=..., content=...)`，只允许 user 和 assistant。保留空白和长原文，不改变对话输入中四条历史、每条 4096 字的限制。消息和摘要默认在构造时生成独立编号 |
+| `save_summary(summary, message_ids=...)` | `ContextSummary` 包含生成请求、`summary_id`、连续递增的 `version`、`content`、`model`、输入估算 `tokens_before` 和 `tokens_after`。首次从 1 开始。直接来源和正文一起提交。再次压缩时用 `parent_summary_id` 指明实际使用的一个父摘要，可同时引用新原文 |
+| `get_summary(summary_id)`、`messages_for_summary(summary_id)` | 前者省略编号时取本会话最新版本。后者沿父级回查去重原文，按写入顺序返回。传入 `include_parents=False` 可只查本版直接原文 |
+| `summaries_for_message(message_id)` | 按版本返回直接引用这条消息的摘要及其后继版本 |
+| `record_usage(usage, summary_ids=...)` | 仅在确认调用确实使用这些摘要时整批写入。每次调用由宿主分配唯一 `call_id`，`ContextUsage` 另含 `request_id`、`role`、`phase`。分类使用 `classifier/intent`，摘要调用可用 `summarizer/summary`，开发角色沿用 `Role` 和本次调用阶段，无阶段时填 `role`。生成摘要、建立父级关系、准备调用和结果未知均不会自动写入使用记录 |
+| `get_context_session_id(request_id)`、`usages_for_request(request_id)` | 模块函数仅查已绑定的会话编号，实例方法在该会话中列出请求内各次已记录的调用。普通讨论允许没有任务快照 |
+| `summaries_for_call(call_id)`、`usages_for_summary(summary_id)` | 分别查本次调用直接使用的摘要和指定摘要的全部实际调用。查到子摘要不会把父摘要算作本次直接使用 |
+
+除会话编号查询外，查询均限定当前会话。单项未找到返回 `None`，集合无匹配返回空元组。无效数据抛 `ValueError`，版本竞争、重复编号、跨会话或缺失引用抛 `TaskConflictError`。数据库故障或无法确认提交时抛 `TaskPersistenceError`，调用方应停止并按原编号核实，禁止自动重发。存储层不调用模型、不写日志，异常由开发入口统一脱敏记录。
+
+复用 [任务库](task_store.py)的工作区路径、共享连接和互斥锁。首次访问上下文时用[建表脚本](context-schema.sql)将原库 `user_version` 从 0 升至 1，不改 `tasks` 表、快照和任务版本。SQLite 复合外键限制同一会话内的来源与调用，写事务用 `BEGIN IMMEDIATE` 串行核对版本。原文和摘要以明文保留在同一个受控开发库，不进入业务库、普通监测接口或共享服务实例。
+
+锁定的 LangChain 1.7.0 `SummarizationMiddleware.before_model` 返回消息更新，无法证明后续调用采用了摘要。langchain-core 1.9.5 的 `BaseChatMessageHistory.add_messages` 和 `BaseStore.mset` 未提供来源关系、按调用回查和事务版本检查。`message_to_dict` 还会序列化额外模型元数据。沿用 Pydantic 严格白名单和标准库 SQLite 补齐这些约束。未安装或锁定 `langchain-community`、`langgraph-checkpoint-sqlite`。存储契约和中断场景见[离线测试](../../tests/test_context_store.py)。
+
+## 调用前上下文压缩
+
+[context_compression.py](context_compression.py) 的 `prepare_context(messages, *, instructions, settings, request_id, model, model_name, output_schema="")` 供开发模型适配器组装单次输入。传入动态系统消息、项目资料、历史、任务材料和本轮原话，`instructions` 包括实际的 CLI 前缀和换行，`output_schema` 为另行发送的序列化回执契约。传入统一[开发配置](../../backend/config/README.md#开发专用-codex)的 `context` 快照和宿主核实的请求编号。
+
+- `PreparedContext.prompt` 是可直接发送的 XML 消息和前缀，`tokens` 还计入回执契约。`estimate_tokens` 复用 langchain-core 1.9.5 的 `count_tokens_approximately`，以中文为主的输入按每字符约一个 Token 估算，包括 XML 转义和单条输入开销。估算不包含供应商隐式提示，不能代替实际用量。关闭时或估算值不超过预算时保持原输入，不查库、不调用摘要模型。
+- 超预算时按本次请求已绑定的可信会话核对原文。仅压缩系统消息后、首条无来源材料前的连续历史，核对消息编号、角色和内容。当前原话、澄清、规则、任务和验收材料、权限前缀及回执契约均保留。历史摘要放入标明仅作参考的助手消息，沿用 `get_buffer_string(format="xml")` 转义。权限仍由宿主独立判定。
+- 仅当最新版本全部来源与本轮历史前缀一致且正文仍符合上限时复用。`messages_for_summary` 按写入顺序返回来源，压缩模块按请求开始顺序聚合问答，再逐条核对原文编号，避免并发答复逆序导致重复生成。原输入超预算后，复用结果达到或低于目标才直接返回，仍高于目标时连同父摘要继续压缩，优先保留最近原文。若必保内容和摘要标识已占满目标，则以预算为限。缺少可信会话、无可压缩原文或空间不足时明确停止。
+- `model` 须为宿主允许的只读、无工具、无重试、`cache=False` 的专用聊天模型，`model_name` 为宿主提供的生成模型标识。摘要模型接收 `ChatPromptTemplate` 与 `MessagesPlaceholder` 生成的消息，按这些消息直接序列化的 XML 计算其预算。适配器不能额外拼入分类或角色指令，也不能递归压缩。沿用外层开发请求的本地追踪和 LangChain 回调，摘要链显式清除执行角色，阶段为 `summary`。摘要仅接受非空纯文本，拒绝工具调用和超出上限的输出。
+- 每版正文和直接来源由 `ContextStore.save_summary` 一起提交，再次压缩标记实际输入的父摘要。仅携带父摘要的首段收到非空纯文本答复后，先用 `ContextStore.record_usage` 登记 `summarizer/summary` 调用，再校验子摘要长度。超限时保留这次使用记录并停止，不保存子版本。空答复或结果未知不登记。`PreparedContext.summary_id` 仅标识待发送的摘要，分类或角色的使用记录仍应由适配器在实际调用得到确认后写入。禁止把准备结果计为已使用。只记录固定的 `context.summarized` 保存事件，不记录正文。
+- `ContextCompressionError` 表示预算、原文核对或模型结果不满足要求。`ContextPersistenceError` 表示存储失败或版本冲突。两者都要求停止后续调用，按原编号核对已保存的版本和使用记录。禁止丢弃原文、改发未压缩输入或自动重跑。
+
+复用 LangChain 1.7.0 的 `SummarizationMiddleware.before_model` 选择历史前缀。中间件默认按大于等于触发，默认模型调用带重试和溢出裁剪。原输入由 `DevelopmentContextSettings.should_summarize` 判断是否超预算。中间件使用当前阈值加一，初次为预算，复用后目标可达时改为目标。沿用完整输入计数器和自定义函数 `summarizer`，关闭 `trim_tokens_to_summarize`。中间件只接触已核实的历史及末条用户消息副本，必保材料单独计入。项目按助手参考消息组装结果，避免把默认的用户摘要消息当作本轮原话。
+
+长历史通过 `trim_messages(strategy="first")` 分批，每批保留后续未处理的原文。中间版本的压缩后估算值可能仍超预算，只作为下一批的来源。单条过长时用 langchain-text-splitters 1.2.0 的 `RecursiveCharacterTextSplitter` 按转义长度切分，不重叠、不去空白，回拼核对原文。分段共享一份摘要上限，全部通过后才保存该原文的合并摘要。这里处理已有消息，不加载 HTML、不检索文档、不接入其他供应商。未安装或锁定 `langchain-community`。验证见[压缩测试](../../tests/test_context_compression.py)。
+
+### 最终输入与摘要使用记录
+
+[CodexChatModel](codex_model.py) 在分类和每个角色的动态系统消息、项目资料和阶段指令都就绪后调用 `prepare_context`。启用时，用实际发往标准输入的文本加上写入 `--output-schema` 的同一份 JSON 再估算一次。摘要调用也复核完整 XML。超出预算即停止，不截断或改发原文。等于预算时允许调用。返回消息的 `response_metadata["estimated_input_tokens"]` 只表示宿主可见输入的估算值，不含 CLI 或供应商隐式附加的内容。实际用量仍取自 `turn.completed`。关闭时保持原有提示、契约和调用次数。
+
+摘要使用独立的无缓存、无角色实例。只接受 `summary` 阶段且无执行授权的调用，沿用只读沙箱和超时，禁用 shell、应用、多 Agent、网页搜索，传入空 MCP 配置及 `project_doc_max_bytes=0`。摘要输入只含摘要模板和已核实的来源。发送各批及使用摘要的目标调用前重新核对取消和监测状态。
+
+- 生成新摘要时优先采用 `development.intent_model`。为空时使用标准库 `tomllib` 读取 `CODEX_HOME`（默认 `~/.codex`）下的 `config.toml`，优先取选中配置组的 `model`，其次取顶层 `model`。按既有 Pydantic 模型名约束校验，同次生成各段显式传入同一个 `--model`。无法核实时停止生成，不影响预算内调用或已有合格摘要的复用。分类和业务角色的选型不变。
+- LangChain 的模型回调无法获知 CLI 默认选择。适配器用 `AIMessage.response_metadata["model_name"]` 返回传入 CLI 的标识，压缩模块核对各段的一致性后入库。该标识只证明请求的模型名，无法证明服务端内部版本。旧版 `codex-cli:default` 记录保留原值，不按现在的配置推测过去的模型。
+- 收到执行或审查答复后，如果使用记录写入失败，[路由器](../intent/intent_router.py)仍按该阶段契约验证回执。有效回执保存在原任务的 `interrupted_report`，仅供核查，任务不推进，不自动重试。无效回执不保存正文。摘要已返回、目标尚未发送时发现取消，按原任务版本结束取消。调用超时等结果未知时保留待核实状态。
+
+- 仅在 CLI 正常退出、未报告 `turn.failed` 且读到本次独立结果文件中的非空答复后，才用 `ContextStore.record_usage` 关联本次选用的 `summary_id`。直接复用 langchain-core 1.9.5 的 `CallbackManagerForLLMRun.run_id` 作为调用编号，无回调管理器时才生成 UUID。多次调用同一版本各记一次，可用[双向查询](#上下文存储与追溯)核对。调用有答复不代表结构化回执合格、执行成功或任务已交付。
+- LangChain 生命周期回调继续统计运行耗时。回调无法独立确认 CLI 失败事件、答复文件和所用版本，因此在适配器确认答复后登记。未发送、调用失败、超时、丢失答复或空答复均不登记。写入无法确认时停止，可能已有工作区改动，须按原编号核实，禁止自动重试。开发日志及监测事件只展示固定的摘要保存提示，不提供摘要正文或来源。
+- 预算或来源不满足要求时，[路由器](../intent/README.md#结果与边界)返回 `error` 和固定原因。验证见[模拟 CLI 测试](../../tests/test_development.py)，包含契约使输入恰好达到预算及超出 1 个估算 Token、只读摘要、取消、异常停机及多阶段追溯。
 
 ## 执行监测
 

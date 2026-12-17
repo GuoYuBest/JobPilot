@@ -40,8 +40,20 @@ class TaskCancelledError(TaskPersistenceError):
     """原任务已取消，不再启动后续步骤。"""
 
 
+class ReceiptTrackingError(TaskPersistenceError):
+    """已收到角色答复，但使用记录未确认。正文只供编排层按本步契约核验。"""
+
+    def __init__(self, reply: str) -> None:
+        super().__init__("角色回执已返回，摘要使用记录待核实。")
+        self.reply = reply
+
+
 class MonitoringInterruptedError(OSError):
     """执行通道中断，不能确认当前步骤或继续调用。"""
+
+
+class ModelInputError(RuntimeError):
+    """发送前拒绝目标输入。只允许宿主提供可展示的固定说明，不含模型或异常原文。"""
 
 
 class UnconfirmedResultError(RuntimeError):

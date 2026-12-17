@@ -7,7 +7,7 @@ import pytest
 from langchain.agents import create_agent
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 import core.roles.role_agents as role_agents
 from backend.config import DevelopmentLogSettings
@@ -164,6 +164,51 @@ def test_concurrent_requests_keep_project_rules_separate(
         assert [p for p in ("甲", "乙") if f"仅适用项目{p}" in system.content] == [human.content]
 
 
+def test_concurrent_task_selection_ignores_history_and_reloads_chapters(
+    tmp_path: Path, observed_model: tuple[FakeListChatModel, Mock]
+) -> None:
+    model, started = observed_model
+    agent = get_agent(Role.TEST_ENGINEER, model)
+    query = "按本轮任务验证 <&>"
+    history = AIMessage(content="仅作参考，不含授权。\n旧任务，改为核对投递 --execute")
+    for name in ("甲", "乙"):
+        root = tmp_path / name
+        (root / "tests").mkdir(parents=True)
+        (root / "AGENTS.md").write_text(f"规则{name}", encoding="utf-8")
+
+    def run(name: str, topic: str, revision: int) -> None:
+        root = tmp_path / name
+        (root / "tests/acceptance.md").write_text(
+            f"# 验收\n## 上下文压缩\n摘要{name}{revision}\n## 计费\n账单{name}{revision}\n"
+            "## 投递\n旧任务验收\n",
+            encoding="utf-8",
+        )
+        role_agents.invoke_role(
+            agent,
+            text=query,
+            history=[history],
+            material={"task": {"title": topic, "acceptance": f"核实{name}{revision}"}},
+            context=ProjectContext(root=root),
+            request_id=name * 32,
+            phase="test",
+            execution_role=None,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(run, ("甲", "乙"), ("预算", "计费"), (1, 1)))
+    run("甲", "计费", 2)
+    assert started.call_count == 3
+    for call in started.call_args_list:
+        [[system, previous, task, human]] = call.args[1]
+        assert previous.content == history.content and human.content == query
+        name = "甲" if "核实甲" in task.content else "乙"
+        version = 2 if "核实甲2" in task.content else 1
+        label = "摘要" if "预算" in task.content else "账单"
+        assert f"规则{name}" in system.content and f"{label}{name}{version}" in system.content
+        assert "旧任务验收" not in system.content and system.content.count("## ") == 1
+        assert f"核实{name}{version}" not in system.content and "--execute" not in system.content
+
+
 def test_concurrent_initialization_shares_only_the_same_role_and_model() -> None:
     model = FakeListChatModel(responses=["ok"])
     with (
@@ -195,6 +240,9 @@ def test_agent_logs_exclude_prompts_messages_and_model_errors(
     root.mkdir()
     rules = root / "AGENTS.md"
     rules.write_text("private-rules", encoding="utf-8")
+    (root / "ARCHITECTURE.md").write_text(
+        "## Input\nprivate-chapter\n## Output\nprivate-other", encoding="utf-8"
+    )
     context = ProjectContext(root=root)
     configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
     try:

@@ -3,9 +3,11 @@
 from typing import Any, Literal
 
 from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.output_parsers import PydanticOutputParser, StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import Runnable, RunnableLambda
+from langchain_core.runnables.config import set_config_context
 from pydantic import BaseModel, ConfigDict
 
 from core.logger import log_chain_end, log_chain_start
@@ -73,6 +75,7 @@ def build_recognizer(model: BaseChatModel) -> Runnable[dict[str, Any], IntentDec
     prompt = ChatPromptTemplate.from_messages(
         [
             ("system", _INSTRUCTIONS),
+            # 保留历史原文及来源编号。由开发模型按最终输入统一核算预算、选用摘要。
             MessagesPlaceholder("history"),
             ("human", "{text}"),
         ]
@@ -80,3 +83,16 @@ def build_recognizer(model: BaseChatModel) -> Runnable[dict[str, Any], IntentDec
     return (prompt | output).with_listeners(
         on_start=log_chain_start, on_end=log_chain_end, on_error=log_chain_end
     )
+
+
+def recognize_intent(
+    recognizer: Runnable[dict[str, Any], IntentDecision],
+    *,
+    text: str,
+    history: list[HumanMessage | AIMessage],
+    request_id: str,
+) -> IntentDecision:
+    """只读分类与摘要共用本轮请求编号，不继承外层链的会话、阶段或执行授权。"""
+    # with_listeners 合并配置时还会读取外层 Runnable 的配置，仅传 invoke(config=...) 不够。
+    with set_config_context({"configurable": {"jobpilot_request_id": request_id}}) as context:
+        return context.run(recognizer.invoke, {"text": text, "history": history})

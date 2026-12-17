@@ -46,7 +46,7 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | `development.enabled` | `true` | 允许调用本机 Codex |
 | `development.auto_route` | `true` | 接受本项目入口 Codex 按规则转交的自然语言开发需求。关闭后保留原纯文本调用，不改变写入授权 |
 | `development.codex_executable` | `"codex"` | PATH 中的可执行文件名或绝对路径，如 `C:/Program Files/Codex/codex.exe`。Windows 使用原生程序，禁止命令脚本、额外引号或参数 |
-| `development.intent_model` | `null` | 意图识别模型，留空跟随 Codex 默认模型 |
+| `development.intent_model` | `null` | 意图识别和历史摘要模型。留空时分类沿用 CLI 默认值，生成新摘要时显式指定[本机配置中的模型名](../../core/development/README.md#最终输入与摘要使用记录)，无法确定时停止生成 |
 | `development.role_model` | `null` | 角色调用模型，留空跟随 Codex 默认模型 |
 | `development.timeout_seconds` | `300` | 单次分类或只读角色调用的总时限，取 1 至 86400 的整数秒 |
 | `development.execution_silence_warning_seconds` | `300` | 已授权执行连续多久未收到有效 CLI 事件时发出一次告警，取 1 至 86400 的整数秒。恢复活动后重新计时，静默不会中止执行 |
@@ -57,7 +57,22 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 
 已授权执行没有总时限。旧配置中的 `development.execution_timeout_seconds` 仍按原范围校验，运行时忽略，导出配置时省略。可删除该项。未设置新告警阈值时使用 300 秒。即使两个字段同时存在，只有新字段决定何时告警。
 
-手动构造 `Settings()` 或加载缺少对应开关的旧配置时，三个开关分别默认关闭。开关使用 Pydantic 的 `StrictBool`，只接受 JSON 布尔值。模型标识需以英文字母或数字开头，不能夹带命令行参数。可执行文件通过标准库 `pathlib` 和格式校验区分单个路径与命令字符串，加载时不检查程序是否已安装。
+手动构造 `Settings()` 或加载缺少对应开关的旧配置时，各开关默认关闭。开关使用 Pydantic 的 `StrictBool`，只接受 JSON 布尔值。模型标识需以英文字母或数字开头，不能夹带命令行参数。可执行文件通过标准库 `pathlib` 和格式校验区分单个路径与命令字符串，加载时不检查程序是否已安装。
+
+### 开发上下文预算
+
+| 字段 | 仓库配置 | 含义 |
+| --- | --- | --- |
+| `development.context.enabled` | `true` | 启用自动摘要。设为 `false` 或旧配置缺少该开关时，沿用原调用流程，不触发压缩。此项不授予模型调用或写入权限 |
+| `development.context.budget_tokens` | `100000` | 每次意图识别或角色调用前的完整输入预算。估算值超过预算才触发，等于预算不触发 |
+| `development.context.target_tokens` | `20000` | 压缩后完整输入的目标上限，包含保留的原文和摘要 |
+| `development.context.summary_max_tokens` | `3000` | 单份摘要正文的估算 Token 上限 |
+
+完整输入按本次模型将收到的系统指令、项目资料、历史消息、已有摘要和当前需求等合计估算，实际用量以模型计数为准。调用方将估算值传给 [`DevelopmentContextSettings.should_summarize`](settings.py) 判断是否触发。配置模块本身不计数、不调用模型、不保存会话。
+
+仓库显式设置的预算为 `100000`。为兼容旧配置，省略 `budget_tokens` 时仍使用 `32000`，`target_tokens` 和 `summary_max_tokens` 缺省时分别使用 `20000` 和 `3000`。开发配置按进程复用，修改文件后需重启开发进程才能加载新值。
+
+即使关闭压缩，配置仍复用 `Count` 校验严格正整数，并通过 Pydantic 的 `model_validator` 要求 `summary_max_tokens < target_tokens < budget_tokens`。LangChain 的 `SummarizationMiddleware` 在估算值等于阈值时也可触发，且 `keep` 控制保留的历史量，无法校验这三个配置值的关系，因此在配置中单独校验并提供严格超预算判断。
 
 ## 读取方式
 

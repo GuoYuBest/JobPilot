@@ -1,0 +1,100 @@
+"""在小型独立测试项目中验证 pytest 生命周期，不接触真实的历史目录。"""
+
+import os
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    shutil.copyfile(Path(__file__).with_name("conftest.py"), tmp_path / "conftest.py")
+    (tmp_path / "test_sample.py").write_text(
+        """import os
+import tempfile
+from pathlib import Path
+
+def test_isolated(tmp_path):
+    folder = Path(tempfile.gettempdir())
+    name = os.environ["SAMPLE"]
+    Path(name).write_text(str(folder), encoding="utf-8")
+    assert folder in tmp_path.parents
+    assert Path(os.environ["TEMP"]) == folder
+    assert name != "failed"
+""",
+        encoding="utf-8",
+    )
+    return tmp_path
+
+
+def _run(root: Path, sample: str, *args: str) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTEST_ADDOPTS="", SAMPLE=sample)
+    env["TEMP" if os.name == "nt" else "TMPDIR"] = str(root / "system")
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", f"--junitxml=output/tests/{sample}.xml", *args],
+        cwd=root,
+        capture_output=True,
+        env=env,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+
+
+def test_simultaneous_runs_keep_reports_and_clean_only_their_directory(project: Path) -> None:
+    base = project / "system" / "JobPilot"
+    existing = base / "run-existing"
+    existing.mkdir(parents=True)
+    marker = existing / "user.txt"
+    marker.write_text("keep", encoding="utf-8")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        success, failure = pool.map(lambda name: _run(project, name), ["passed", "failed"])
+    assert success.returncode == 0 and failure.returncode == 1
+    paths = [(project / name).read_text(encoding="utf-8") for name in ("passed", "failed")]
+    assert paths[0] != paths[1]
+    for name, location in zip(("passed", "failed"), paths, strict=True):
+        assert Path(location).parent == base and not Path(location).exists()
+        assert (project / "output" / "tests" / f"{name}.xml").is_file()
+    assert marker.read_text(encoding="utf-8") == "keep"
+
+
+def test_temp_fallback_then_stop_without_using_project_root(project: Path) -> None:
+    (project / "system").write_text("blocked", encoding="utf-8")
+    assert _run(project, "fallback").returncode == 0
+    location = Path((project / "fallback").read_text(encoding="utf-8"))
+    assert location.parent == project / "output" / "temp" and not location.exists()
+    assert not list(project.glob("run-*"))
+    location.parent.rmdir()
+    location.parent.write_text("blocked", encoding="utf-8")
+    assert _run(project, "blocked").returncode == pytest.ExitCode.USAGE_ERROR
+    assert not (project / "blocked").exists() and not list(project.glob("run-*"))
+
+
+def test_explicit_root_directory_is_protected_before_pytest_can_clear_it(project: Path) -> None:
+    previous = project / "jobpilot-tests-existing"
+    previous.mkdir()
+    marker = previous / "user.txt"
+    marker.write_text("keep", encoding="utf-8")
+    result = _run(project, "blocked", f"--basetemp={previous}")
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR
+    assert marker.read_text(encoding="utf-8") == "keep"
+
+
+def test_cleanup_failure_is_reported_and_preserves_report(project: Path) -> None:
+    with (project / "test_sample.py").open("a", encoding="utf-8") as sample:
+        sample.write(
+            """
+def test_cleanup_error():
+    def denied(self):
+        raise PermissionError("simulated")
+    tempfile.TemporaryDirectory.cleanup = denied
+"""
+        )
+    result = _run(project, "cleanup")
+    assert result.returncode != 0
+    assert "清理失败" in result.stderr + result.stdout
+    assert (project / "output" / "tests" / "cleanup.xml").is_file()

@@ -59,6 +59,7 @@ _MESSAGES = {
     "model.failed": "模型调用失败",
     "chain.completed": "链执行完成",
     "chain.failed": "链执行失败",
+    "context.summarized": "开发上下文摘要已保存",
     "codex.requested": "请求调用 Codex CLI",
     "codex.started": "Codex 会话已启动",
     "codex.warning": "Codex 报告非致命错误",

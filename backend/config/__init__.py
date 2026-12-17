@@ -3,6 +3,7 @@
 from threading import Lock
 
 from .settings import (
+    DevelopmentContextSettings,
     DevelopmentLogSettings,
     DevelopmentSettings,
     LoggingSettings,
@@ -12,6 +13,7 @@ from .settings import (
 )
 
 __all__ = [
+    "DevelopmentContextSettings",
     "DevelopmentLogSettings",
     "DevelopmentSettings",
     "LoggingSettings",

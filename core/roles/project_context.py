@@ -2,9 +2,12 @@
 
 from pathlib import Path
 
+from langchain_core.documents import Document
+from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from .role_prompts import Role
+from .section_retriever import ProjectSectionRetriever
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_MODULES = {
@@ -57,10 +60,10 @@ def _select_documents(role: Role, context: ProjectContext) -> dict[Path, bool]:
     return documents
 
 
-def load_project_context(role: Role, context: ProjectContext) -> str:
-    """读取最新的 UTF-8 文档，不缓存正文，不跟随文档链接或截断规则。"""
+def load_project_context(role: Role, context: ProjectContext, *, query: str = "") -> str:
+    """先核验并限量读取全部选定文件，再用本轮任务筛选章节。空查询保留全文。"""
     root = context.root.resolve(strict=True)
-    sections = []
+    documents: list[Document] = []
     remaining = _MAX_DOCUMENT_BYTES
     for relative, is_required in _select_documents(role, context).items():
         path = root / relative
@@ -75,9 +78,20 @@ def load_project_context(role: Role, context: ProjectContext) -> str:
         if len(data) > remaining:
             raise ValueError("项目文档总量超过 64 KiB，请缩小模块范围或精简文档")
         remaining -= len(data)
-        text = data.decode("utf-8-sig").strip()
-        if is_required and not text:
-            raise ValueError(f"项目文档 {relative.as_posix()} 不能为空")
-        if text:
-            sections.append(f"【{relative.as_posix()}】\n{text}")
-    return "\n\n".join(sections)
+        text = data.decode("utf-8-sig")
+        if not text.strip():
+            if is_required:
+                raise ValueError(f"项目文档 {relative.as_posix()} 不能为空")
+            continue
+        documents.append(Document(page_content=text, metadata={"source": relative.as_posix()}))
+
+    # 规则不进入检索器。查询和检索结果不能转交外层回调或远程追踪。
+    rules, *references = documents
+    if query.strip() and references:
+        with tracing_context(enabled=False):
+            references = ProjectSectionRetriever(documents=references).invoke(
+                query, config={"callbacks": []}
+            )
+    return "\n\n".join(
+        f"【{doc.metadata['source']}】\n{doc.page_content}" for doc in (rules, *references)
+    )

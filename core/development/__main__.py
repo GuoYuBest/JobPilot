@@ -1,13 +1,26 @@
 """从标准输入接收一条 UTF-8 开发请求，标准输出只写一份 JSON 结果。"""
 
 import argparse
+import os
 import sys
 
 from pydantic import ValidationError
 
+from backend.config import get_development_settings
 from core.intent import RouteResult
 
 from . import ChatRequest, run_development
+
+
+def _read_chat(payload: str) -> ChatRequest:
+    session_id = os.environ.get("CODEX_THREAD_ID")
+    if session_id is not None:
+        try:
+            if not get_development_settings().context.enabled:
+                session_id = None
+        except (OSError, ValueError) as error:
+            raise OSError("开发配置加载失败") from error
+    return ChatRequest.from_host(payload, session_id=session_id)
 
 
 def main() -> int:
@@ -19,11 +32,13 @@ def main() -> int:
     args = parser.parse_args()
     try:
         payload = sys.stdin.buffer.read().decode("utf-8-sig")
-        text = ChatRequest.model_validate_json(payload) if args.chat else payload
+        text = _read_chat(payload) if args.chat else payload
     except UnicodeDecodeError:
         result = RouteResult(status="error", message="请使用 UTF-8 编码输入开发需求。")
     except ValidationError:
-        result = RouteResult(status="error", message="对话输入格式无效，仅接受本轮原文和相关上文。")
+        result = RouteResult(status="error", message="对话输入或宿主会话标识格式无效。")
+    except OSError:
+        result = RouteResult(status="error", message="开发入口初始化失败，请检查配置和输入。")
     else:
         try:
             result = run_development(text, execute=args.execute)

@@ -9,6 +9,7 @@ import pytest
 
 import backend.config as config
 from backend.config import (
+    DevelopmentContextSettings,
     DevelopmentLogSettings,
     DevelopmentSettings,
     Settings,
@@ -85,6 +86,66 @@ def test_development_uses_local_codex_defaults(tmp_path: Path) -> None:
     assert development.role_model is None
     assert development.timeout_seconds == 300
     assert development.execution_silence_warning_seconds == 300
+    assert not development.context.enabled
+    assert not development.context.should_summarize(32_001)
+
+
+def test_repository_development_context_budget() -> None:
+    context = load_development_settings().context
+    assert context == DevelopmentContextSettings(
+        enabled=True, budget_tokens=100_000, target_tokens=20_000, summary_max_tokens=3_000
+    )
+    assert not context.should_summarize(99_999)
+    assert not context.should_summarize(100_000)
+    assert context.should_summarize(100_001)
+
+
+def test_development_context_budget_threshold(tmp_path: Path) -> None:
+    source = _write_settings(tmp_path, {"development": {"context": {"enabled": True}}})
+    development = load_settings(source).development
+    context = development.context
+    assert context == DevelopmentContextSettings(
+        enabled=True, budget_tokens=32_000, target_tokens=20_000, summary_max_tokens=3_000
+    )
+    assert not context.should_summarize(31_999)
+    assert not context.should_summarize(32_000)
+    assert context.should_summarize(32_001)
+    assert not development.enabled and not development.allow_writes
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_development_context_custom_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    limits = {"enabled": enabled, "budget_tokens": 3, "target_tokens": 2, "summary_max_tokens": 1}
+    source = _write_settings(tmp_path, {"development": {"context": limits}})
+    monkeypatch.setattr("backend.config.settings._DEFAULT_FILE", source)
+    context = load_development_settings().context
+    assert context == load_settings(source).development.context
+    assert context.model_dump() == limits
+    assert not context.should_summarize(3)
+    assert context.should_summarize(4) is enabled
+
+
+@pytest.mark.parametrize("field", ["budget_tokens", "target_tokens", "summary_max_tokens"])
+@pytest.mark.parametrize("value", [0, -1, True, 1.0, "1", None])
+def test_development_context_requires_positive_integers(field: str, value: object) -> None:
+    with pytest.raises(ValueError, match=rf"development\.context\.{field}"):
+        Settings.model_validate({"development": {"context": {field: value}}})
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"summary_max_tokens": 20_000},
+        {"summary_max_tokens": 20_001},
+        {"budget_tokens": 20_000},
+        {"budget_tokens": 19_999},
+    ],
+)
+def test_development_context_rejects_unordered_limits(limits: dict[str, int]) -> None:
+    with pytest.raises(ValueError, match="summary_max_tokens < target_tokens < budget_tokens"):
+        DevelopmentContextSettings.model_validate(limits)
 
 
 def test_execution_timeout_is_accepted_only_for_compatibility() -> None:
@@ -243,6 +304,10 @@ def test_read_service_urls(tmp_path: Path) -> None:
         {"development": {"enabled": 1}},
         {"development": {"allow_writes": "false"}},
         {"development": {"auto_route": "true"}},
+        {"development": {"context": None}},
+        {"development": {"context": {"enabled": 1}}},
+        {"development": {"context": {"enabled": "false"}}},
+        {"development": {"context": {"unknown": 1}}},
         {"development": {"codex_executable": "--help"}},
         {"development": {"codex_executable": "codex exec"}},
         {"development": {"codex_executable": "codex;echo"}},

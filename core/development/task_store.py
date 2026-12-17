@@ -69,6 +69,9 @@ def _connect() -> sqlite3.Connection:
     db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
     try:
         db.execute("PRAGMA synchronous = FULL")
+        db.execute("PRAGMA foreign_keys = ON")
+        if db.execute("PRAGMA foreign_keys").fetchone() != (1,):
+            raise sqlite3.DatabaseError("开发任务库需要外键支持")
         db.execute(
             """CREATE TABLE IF NOT EXISTS tasks (
                 request_id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
@@ -100,11 +103,18 @@ def open_task_store() -> Iterator[sqlite3.Connection]:
                 db.close()
 
 
+@contextmanager
+def lock_task_store() -> Iterator[sqlite3.Connection]:
+    """串行访问共享连接。锁只覆盖数据库操作，不跨越任何模型调用。"""
+    with open_task_store() as db, _lock:
+        yield db
+
+
 def get_development_task(request_id: str) -> DevelopmentTask | None:
     """按完整编号读取。不存在返回 None，存储或快照损坏抛错，绝不回放日志。"""
     if not isinstance(request_id, str) or not re.fullmatch(TASK_ID_PATTERN, request_id):
         raise ValueError("需要完整的开发任务编号")
-    with open_task_store() as db, _lock:
+    with lock_task_store() as db:
         row = db.execute(
             "SELECT revision, snapshot, digest FROM tasks WHERE request_id = ?", (request_id,)
         ).fetchone()
@@ -121,7 +131,7 @@ def get_development_task(request_id: str) -> DevelopmentTask | None:
 
 def list_development_task_ids() -> tuple[str, ...]:
     """按创建时间从新到旧枚举编号，日志过期后仍可定位原任务。"""
-    with open_task_store() as db, _lock:
+    with lock_task_store() as db:
         return tuple(
             row[0] for row in db.execute("SELECT request_id FROM tasks ORDER BY rowid DESC")
         )
@@ -224,7 +234,13 @@ class TaskSession:
             return
         if current.state.status == "cancel_requested" and self.state.status == "unconfirmed":
             self.task = current
-            if changes.get("status") != "unconfirmed":
+            if changes.get("interrupted_report") is not None:
+                # 取消与追溯中断同时发生，不得遗失已返回的证据或确认未知结果。
+                self._write(
+                    self.state.model_copy(update={**changes, "status": "cancel_requested"}),
+                    current.clarifications,
+                )
+            elif changes.get("status") != "unconfirmed":
                 self._write(
                     self.state.model_copy(
                         update={**changes, "status": "cancelled", "question": None}
@@ -258,7 +274,7 @@ class TaskSession:
         # model_copy 不校验更新字段。写入前使用与重启读取完全相同的契约。
         checked = DevelopmentTask.model_validate_json(snapshot)
         digest = hashlib.sha256(snapshot.encode()).digest()
-        with open_task_store() as db, _lock:
+        with lock_task_store() as db:
             if revision == 0:
                 change = db.execute(
                     "INSERT INTO tasks VALUES (?, ?, ?, ?) ON CONFLICT(request_id) DO NOTHING",

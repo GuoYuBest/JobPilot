@@ -137,6 +137,25 @@ class DevelopmentLogSettings(_Section):
     backup_count: Count = 14
 
 
+class DevelopmentContextSettings(_Section):
+    """开发模型单次调用的完整输入预算及摘要上限。"""
+
+    enabled: StrictBool = False
+    budget_tokens: Count = 32_000
+    target_tokens: Count = 20_000
+    summary_max_tokens: Count = 3_000
+
+    @model_validator(mode="after")
+    def check_token_limits(self) -> Self:
+        if not self.summary_max_tokens < self.target_tokens < self.budget_tokens:
+            raise ValueError("必须满足 summary_max_tokens < target_tokens < budget_tokens")
+        return self
+
+    def should_summarize(self, estimated_input_tokens: int) -> bool:
+        """仅在开启压缩且完整输入估算值严格超过预算时触发。"""
+        return self.enabled and estimated_input_tokens > self.budget_tokens
+
+
 class DevelopmentSettings(_Section):
     """开发工具专用配置。空模型标识由本机 Codex 决定。"""
 
@@ -151,6 +170,7 @@ class DevelopmentSettings(_Section):
     execution_timeout_seconds: TimeoutSeconds = Field(default=1_800, exclude=True, repr=False)
     allow_writes: StrictBool = False
     logging: DevelopmentLogSettings = Field(default_factory=DevelopmentLogSettings)
+    context: DevelopmentContextSettings = Field(default_factory=DevelopmentContextSettings)
 
     @field_validator("codex_executable")
     @classmethod

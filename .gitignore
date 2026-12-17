@@ -12,4 +12,8 @@ __pycache__/
 node_modules/
 core/monitor/frontend/dist/
 output/playwright/
+/output/temp/*
+!/output/temp/README.md
+/output/tests/*
+!/output/tests/README.md
 .playwright-cli/

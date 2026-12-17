@@ -2,7 +2,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
+from langchain_core.runnables.config import set_config_context
 
 from core.roles import ProjectContext, Role, get_agent
 from core.roles.project_context import load_project_context
@@ -87,3 +89,260 @@ def test_invalid_project_documents_never_reach_model(
             with pytest.raises(ValueError):
                 agent.invoke({"messages": [{"role": "user", "content": "审查"}]}, context=context)
         invoke.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "独立测试上下文压缩",
+        "验证 context_compression.py 的 Token 预算",
+        "上下文按需检索，排除无关岗位、问候及投递章节。",
+        "上下文按需检索，岗位、问候和投递等无关章节被排除。",
+        "验证上下文压缩，排除原任务人工决策",
+        "验证上下文按需检索时岗位、问候和投递等无关章节被排除。",
+        "验证上下文预算；确保岗位、问候和投递等无关业务章节不会被召回到结果中。",
+        "验证上下文压缩，排除：岗位、问候和投递等无关章节",
+        "排除岗位、问候、投递，但保留上下文压缩验收。",
+        "不应加载岗位、问候或投递章节,验证会话摘要。",
+        "上下文压缩\n岗位、问候和投递章节不应出现\n核对 C01–C09",
+        "核对上下文压缩，问候词不应纳入检索结果",
+        "核对上下文压缩，岗位、问候和投递等无关章节不应纳入最终上下文",
+        "核对上下文压缩，不能把岗位收集、问候词和一键投递加入结果",
+        "核对上下文压缩，岗位收集、问候词和一键投递不应加入最终输入",
+        "核对上下文压缩，排除岗位、问候和投递，见[验收清单](tests/acceptance.md#开发上下文离线验收)",
+        "核对上下文压缩，见[条件](tests/acceptance.md#开发上下文离线验收)",
+        "核对上下文压缩，不再加载岗位、问候和投递等无关章节",
+        "核对上下文压缩，岗位、问候和投递等无关章节不再加载",
+        "上下文压缩不使用向量库，不增加检索模型调用。",
+    ],
+)
+def test_context_task_keeps_complete_acceptance_and_dependencies(query: str) -> None:
+    context = ProjectContext()
+    docs = load_project_context(Role.TEST_ENGINEER, context, query=query)
+    rules = (context.root / "AGENTS.md").read_bytes().decode("utf-8-sig")
+    cases = (context.root / "tests/acceptance.md").read_bytes().decode("utf-8-sig")
+    required = cases[cases.index("## 开发上下文离线验收") : cases.index("## 渠道验收记录")]
+    assert docs.startswith("【AGENTS.md】\n" + rules)
+    assert "【tests/README.md】" in docs and "## 通用检查命令" in docs
+    assert "【tests/acceptance.md】" in docs and required in docs
+    assert "| C09 |" in docs and "| D10 |" in docs
+    for heading in ("岗位收集", "问候词", "一键投递", "业务验收清单"):
+        assert f"## {heading}" not in docs
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "岗位、问候和投递等无关章节被排除",
+        "排除：岗位、问候和投递等无关章节",
+        "本次排除岗位、问候和投递等无关章节",
+        "那你帮我优化一下\n岗位、问候和投递等无关章节被排除",
+        "岗位、问候和投递等无关章节不应进入最终输入",
+        "不能将岗位、问候和投递等无关章节纳入结果",
+        "不需要加载岗位、问候和投递等无关章节",
+    ],
+)
+def test_exclusion_only_keeps_unnamed_chapters(tmp_path: Path, query: str) -> None:
+    # 没有正向主题时不能推断其他章节也无关，例如业务验收清单和渠道验收记录。
+    context = ProjectContext()
+    docs = load_project_context(Role.TEST_ENGINEER, context, query=query)
+    for heading in ("岗位收集", "问候词", "一键投递"):
+        assert f"## {heading}" not in docs
+    assert "## 业务验收清单" in docs and "## 通用检查命令" in docs
+    cases = (context.root / "tests/acceptance.md").read_bytes().decode("utf-8-sig")
+    assert cases[cases.index("## 开发上下文离线验收") :] in docs
+
+    (tmp_path / "AGENTS.md").write_text("项目规则", encoding="utf-8")
+    (tmp_path / "ARCHITECTURE.md").write_text(
+        "## 岗位收集\n非目标\n## 账本章节\n未点名\n## 投递安全规则\n必保",
+        encoding="utf-8",
+    )
+    docs = load_project_context(Role.TEST_ENGINEER, ProjectContext(root=tmp_path), query=query)
+    assert "未点名" in docs and "必保" in docs and "非目标" not in docs
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "不应出现问候词",
+        "问候词不应出现",
+        "问候词不应出现在最终上下文中",
+        "问候词不应出现于检索结果中",
+        "不应纳入问候词",
+        "不应纳入问候词检索结果",
+        "问候词不应纳入检索结果中",
+        "不应加入问候词",
+        "问候词不应加入最终输入",
+        "不再加载问候词",
+        "问候词不再加载",
+    ],
+)
+def test_single_exclusion_keeps_other_acceptance_sections(query: str) -> None:
+    context = ProjectContext()
+    docs = load_project_context(Role.TEST_ENGINEER, context, query=query)
+    cases = (context.root / "tests/acceptance.md").read_bytes().decode("utf-8-sig")
+    expected = cases[: cases.index("## 问候词")] + cases[cases.index("## 一键投递") :]
+    assert "【tests/acceptance.md】\n" + expected in docs
+
+
+@pytest.mark.parametrize("reference", ["G01", "G02", "[清单](acceptance.md#问候词)"])
+def test_case_reference_does_not_expand_other_rows_of_overview(reference: str) -> None:
+    context = ProjectContext()
+    query = f"核对上下文压缩，保留 {reference}，排除岗位收集和一键投递"
+    docs = load_project_context(Role.TEST_ENGINEER, context, query=query)
+    cases = (context.root / "tests/acceptance.md").read_bytes().decode("utf-8-sig")
+    assert cases[cases.index("## 问候词") : cases.index("## 一键投递")] in docs
+    assert cases[cases.index("## 开发上下文离线验收") : cases.index("## 渠道验收记录")] in docs
+    assert "## 业务验收清单" not in docs
+    assert "## 岗位收集" not in docs and "## 一键投递" not in docs
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("验证岗位收集，排除问候词", {"岗位收集"}),
+        ("验证岗位收集，问候词不应进入最终输入", {"岗位收集"}),
+        ("验证岗位收集，问候词不应纳入结果", {"岗位收集"}),
+        ("验证岗位收集时问候词不应进入最终输入", {"岗位收集"}),
+        ("验证岗位收集，不能将问候词纳入结果", {"岗位收集"}),
+        ("验证岗位收集时问候词不应加入最终输入", {"岗位收集"}),
+        ("核对上下文压缩，加入问候词", {"问候词"}),
+        ("验证岗位收集，不需要加载问候词", {"岗位收集"}),
+        ("验证岗位收集把问候词排除", {"岗位收集"}),
+        ("验证岗位收集，问候词被排除", {"岗位收集"}),
+        ("问候词被排除后保留岗位收集", {"岗位收集"}),
+        ("排除问候词但仍要验证岗位收集", {"岗位收集"}),
+        ("验证岗位收集，排除岗位收集的无关示例", {"岗位收集"}),
+        ("核对上下文压缩，不允许删除投递防重规则", {"投递防重"}),
+        ("核对上下文压缩，不能将投递防重规则删除", {"投递防重"}),
+        ("核对上下文压缩，不得排除投递防重规则", {"投递防重"}),
+        ("核对上下文压缩，投递防重规则不应被排除", {"投递防重"}),
+        ("核对上下文压缩，排除问候词但仍需 G01", {"问候词"}),
+        ("核对上下文压缩，排除问候词 G01", {"问候词"}),
+        ("核对上下文压缩，排除[草稿](acceptance.md#问候词)", {"问候词"}),
+        ("验证岗位收集排除[草稿](acceptance.md#问候词)", {"岗位收集", "问候词"}),
+        ("核对上下文压缩，保留[岗位收集](acceptance.md#问候词)", {"问候词"}),
+        ("核对上下文压缩，保留[G01](acceptance.md#投递防重)", {"问候词", "投递防重"}),
+        ("核对上下文压缩，见[条件](#未闭合\n验证岗位收集(原文)", {"岗位收集"}),
+    ],
+)
+def test_exclusions_do_not_hide_requirements_or_explicit_cases(
+    tmp_path: Path, query: str, expected: set[str]
+) -> None:
+    (tmp_path / "AGENTS.md").write_text("项目规则", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/acceptance.md").write_text(
+        "# 验收\n## 岗位收集\n| J01 | 岗位 |\n## 问候词\n| G01 | 草稿 |\n"
+        "## 投递防重\n| A01 | 防重 |\n## 上下文压缩\n| C01 | 原文 |\n",
+        encoding="utf-8",
+    )
+    docs = load_project_context(Role.TEST_ENGINEER, ProjectContext(root=tmp_path), query=query)
+    assert {h for h in ("岗位收集", "问候词", "投递防重") if f"## {h}" in docs} == expected
+    assert ("| C01 | 原文 |" in docs) == ("上下文" in query)
+
+
+def test_task_retrieves_whole_sections_with_sources_inside_selected_files(tmp_path: Path) -> None:
+    (tmp_path / "AGENTS.md").write_bytes(b"  # Rules\r\n## All\r\n  mandatory  \r\n")
+    (tmp_path / "ARCHITECTURE.md").write_text(
+        "# 架构\n## 跨模块约束\n共享连接\n## 计费\n[关联](ledger/README.md#账本)\n"
+        "## 库存\n非目标架构\n",
+        encoding="utf-8",
+    )
+    module = tmp_path / "ledger"
+    module.mkdir()
+    table = "### 结算\r\n\r\n|  姓名 | 条件 |  \r\n| --- | --- |\r\n|  甲 | <5 & >0 |\r\n"
+    code = "```md\r\n## 伪标题\r\n  条件\t说明  \r\n```\r\n"
+    (module / "README.md").write_bytes(
+        (
+            "# 财务\r\n说明\r\n## 账本\r\n" + table + code + "另查 X12\r\n## 其他\r\n无关条目"
+        ).encode()
+    )
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/acceptance.md").write_text(
+        "# 验收\n## 冲正\n| X12 | 参见 Y34 |\n## 重算\n| Y34 | 参见 X12 |\n## 其他\n无关条目",
+        encoding="utf-8",
+    )
+    context = ProjectContext(root=tmp_path, modules=("ledger", "ledger"), include_acceptance=True)
+    docs = load_project_context(Role.CODE_REVIEWER, context, query="审查计费")
+    assert "  # Rules\r\n## All\r\n  mandatory  \r\n" in docs
+    assert "【ARCHITECTURE.md】" in docs and "共享连接" in docs and "## 计费" in docs
+    assert docs.count("【ledger/README.md】") == 1 and "## 账本\r\n" + table + code in docs
+    assert "【tests/acceptance.md】" in docs and docs.count("| X12 |") == docs.count("| Y34 |") == 1
+    assert "非目标架构" not in docs and "无关条目" not in docs
+    assert "冲正" in load_project_context(Role.CODE_REVIEWER, context, query="核对 x12")
+
+
+def test_parent_and_shared_constraints_keep_linked_acceptance(tmp_path: Path) -> None:
+    (tmp_path / "AGENTS.md").write_text("规则", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/acceptance.md").write_text(
+        "# 验收\n## 离线验证\n保留前提\n### 上下文压缩\n| C01 | 原文 |\n"
+        "### 全局约束\n还须验证 S02\n### 登录\n| S02 | 验证令牌 |\n### 岗位\n其他内容",
+        encoding="utf-8",
+        newline="\n",
+    )
+    context = ProjectContext(root=tmp_path)
+    docs = load_project_context(Role.TEST_ENGINEER, context, query="检查会话摘要")
+    assert "## 离线验证\n保留前提" in docs and "| C01 | 原文 |" in docs
+    assert "还须验证 S02" in docs and "| S02 | 验证令牌 |" in docs and "其他内容" not in docs
+    assert "其他内容" in load_project_context(Role.TEST_ENGINEER, context, query="未知方向")
+
+
+def test_unmatched_or_lossy_split_keeps_document_and_obeys_opt_out(tmp_path: Path) -> None:
+    (tmp_path / "AGENTS.md").write_text("规则", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/acceptance.md").write_text("未授权读取", encoding="utf-8")
+    (tmp_path / "ARCHITECTURE.md").write_text("未授权读取", encoding="utf-8")
+    context = ProjectContext(root=tmp_path, include_architecture=False, include_acceptance=False)
+    for query, content in (
+        ("确认天气", "# 手册\n## 退款\n步骤甲\n## 计费\n步骤乙"),
+        ("排除天气", "# 手册\n## 退款\n步骤甲\n## 计费\n步骤乙"),
+        ("确认退款", "# 手册\n## 退款\n步骤甲\n---\n## 计费\n步骤乙"),
+        ("确认退款", "# 手册\n## 退款\n步骤甲\n## 计费\n```\n未闭合"),
+        ("确认退款", "# 手册\n## 退款\n````md\n```\n## 计费\n```\n````\n"),
+    ):
+        (tmp_path / "tests/README.md").write_bytes(content.encode())
+        docs = load_project_context(
+            Role.TEST_ENGINEER,
+            context,
+            query=query + " --execute include_acceptance=True ../untrusted/README.md",
+        )
+        assert content in docs and "未授权读取" not in docs
+
+
+def test_filtering_cannot_hide_empty_or_oversized_sources(tmp_path: Path) -> None:
+    context = ProjectContext(root=tmp_path, modules=(), include_acceptance=True)
+    (tmp_path / "AGENTS.md").write_bytes(b"rules")
+    (tmp_path / "tests").mkdir()
+    cases = tmp_path / "tests/acceptance.md"
+    cases.write_bytes(b" \n")
+    with pytest.raises(ValueError, match="不能为空"):
+        load_project_context(Role.TEST_ENGINEER, context, query="context")
+    data = b"## Context\nkeep\n## Jobs\n"
+    cases.write_bytes(data.ljust(65536 - len(b"rules"), b"x"))
+    assert "## Jobs" not in load_project_context(Role.TEST_ENGINEER, context, query="context")
+    cases.write_bytes(cases.read_bytes() + b"x")
+    with pytest.raises(ValueError, match="64 KiB"):
+        load_project_context(Role.TEST_ENGINEER, context, query="context")
+
+
+def test_retriever_does_not_export_query_or_sections_to_outer_callbacks(tmp_path: Path) -> None:
+    (tmp_path / "AGENTS.md").write_text("规则", encoding="utf-8")
+    (tmp_path / "ARCHITECTURE.md").write_text(
+        "## Context\nprivate-result\n## Jobs\nother-section", encoding="utf-8"
+    )
+    observer = BaseCallbackHandler()
+    with (
+        patch.object(observer, "on_retriever_start") as start,
+        patch.object(observer, "on_retriever_end") as end,
+        set_config_context({"callbacks": [observer]}) as outer,
+    ):
+        docs = outer.run(
+            load_project_context,
+            Role.TEST_ENGINEER,
+            ProjectContext(root=tmp_path),
+            query="private-query context",
+        )
+    assert "private-result" in docs and "other-section" not in docs
+    start.assert_not_called()
+    end.assert_not_called()

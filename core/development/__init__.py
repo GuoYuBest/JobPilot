@@ -13,7 +13,7 @@ from langsmith import tracing_context
 
 from backend.config import DevelopmentSettings, get_development_settings
 from core.intent import RouteResult, get_router
-from core.intent.task_state import TaskCancelledError, TaskPersistenceError
+from core.intent.task_state import ReceiptTrackingError, TaskCancelledError, TaskPersistenceError
 from core.logger import (
     configure_llm_logging,
     is_current_request,
@@ -27,6 +27,8 @@ from core.roles import ROLE_REGISTRY
 
 from .chat_request import ChatRequest
 from .codex_model import CHILD_MARKER, CodexChatModel
+from .context_session import ContextPersistenceError, load_chat_history, save_chat_reply
+from .context_store import ContextStore
 from .task_decisions import TaskDecision, apply_task_decision
 from .task_store import (
     DevelopmentTask,
@@ -72,16 +74,25 @@ def _get_service(settings: DevelopmentSettings) -> _DevelopmentService:
         return _service
 
 
-def _dispatch_request(
-    text: str | ChatRequest, request_id: str, *, execute: bool, session: TaskSession | None
-) -> RouteResult:
+def _load_settings() -> DevelopmentSettings | None:
     try:
         settings = get_development_settings()
         configure_llm_logging(settings.logging)
+        return settings
     except (OSError, ValueError):
         log_event("config.failed", "开发配置加载失败", level=logging.CRITICAL, exc_info=True)
-        return RouteResult(status="error", message="开发入口初始化失败，请检查配置和日志。")
+        return None
 
+
+def _dispatch_request(
+    text: str | ChatRequest,
+    request_id: str,
+    *,
+    execute: bool,
+    session: TaskSession | None,
+    settings: DevelopmentSettings,
+    store: ContextStore | None,
+) -> RouteResult:
     chat = text if isinstance(text, ChatRequest) else None
     current_text = text if isinstance(text, str) else text.text
     history = chat.history if chat else ()
@@ -112,7 +123,12 @@ def _dispatch_request(
             message="无法记录本次执行，未调用模型。请检查开发日志目录和 INFO 等级。",
         )
     service = _get_service(settings)
-    messages = chat.get_history() if chat else []
+    if chat and store:
+        messages = load_chat_history(
+            store, chat, request_id, is_resume=bool(session and session.task.revision)
+        )
+    else:
+        messages = chat.get_history() if chat else []
     if session:
         messages.extend(item.to_message() for item in session.task.clarifications)
         if not current_text.strip() and session.task.clarifications:
@@ -198,6 +214,23 @@ def _record_result(session: TaskSession, result: RouteResult) -> None:
         session.save(status="blocked")
 
 
+def _report_context_failure() -> str:
+    log_event("request.failed", "开发会话读写失败", level=logging.ERROR, exc_info=True)
+    return "会话上下文读写失败。请核查原文、工作区和已存回执，勿自动重试。"
+
+
+def _log_request_end(
+    result: RouteResult | None, status: str, started: float, *, is_paused: bool = False
+) -> None:
+    log_event(
+        "request.paused" if is_paused else "request.finished",
+        "等待用户确认" if is_paused else "开发请求结束",
+        status=status,
+        intent=result.intent if result else None,
+        elapsed_ms=round((perf_counter() - started) * 1000, 2),
+    )
+
+
 def _run_development(
     text: str | ChatRequest, *, execute: bool, session: TaskSession | None = None
 ) -> RouteResult:
@@ -210,20 +243,50 @@ def _run_development(
             return RouteResult(status="unavailable", message="未取得有效的 JobPilot 请求编号。")
         started = perf_counter()
         result: RouteResult | None = None
+        store: ContextStore | None = None
         try:
-            if session is None and (isinstance(text, ChatRequest) or execute is True):
-                request = text if isinstance(text, ChatRequest) else ChatRequest(text=text)
-                session = TaskSession(DevelopmentTask(request_id=request_id, request=request))
-            result = _dispatch_request(text, request_id, execute=execute, session=session)
-            if session:
-                _record_result(session, result)
+            settings = _load_settings()
+            if settings is None:
+                result = RouteResult(
+                    status="error", message="开发入口初始化失败，请检查配置和日志。"
+                )
+            else:
+                if isinstance(text, ChatRequest) and text.session_id is not None:
+                    if settings.context.enabled and text.text.strip():
+                        store = ContextStore(session_id=text.session_id)
+                    elif session is None:
+                        # 关闭时不在任务快照留下会话关联，日后开启也不追溯绑定。
+                        text = text.model_copy(update={"session_id": None})
+                if session is None and (isinstance(text, ChatRequest) or execute is True):
+                    request = text if isinstance(text, ChatRequest) else ChatRequest(text=text)
+                    session = TaskSession(DevelopmentTask(request_id=request_id, request=request))
+                result = _dispatch_request(
+                    text,
+                    request_id,
+                    execute=execute,
+                    session=session,
+                    settings=settings,
+                    store=store,
+                )
+                if session:
+                    _record_result(session, result)
+                if store and result.status == "routed" and result.intent != "execution":
+                    save_chat_reply(store, request_id, result.message)
         except TaskCancelledError:
             result = RouteResult(
                 status="unavailable", message="已取消后续步骤，已执行的操作和回执保留，请核查。"
             )
-        except TaskPersistenceError:
-            log_event("request.failed", "开发任务状态保存失败", level=logging.ERROR, exc_info=True)
-            warning = "任务状态待核实。请先核查工作区和已存回执，勿自动重试。"
+        except TaskPersistenceError as error:
+            if isinstance(error, ReceiptTrackingError):
+                log_event("request.failed", "角色答复的摘要使用记录未确认", level=logging.ERROR)
+                warning = "答复已返回，摘要使用记录未确认。请核查原任务回执和工作区，勿自动重试。"
+            elif isinstance(error, ContextPersistenceError):
+                warning = _report_context_failure()
+            else:
+                log_event(
+                    "request.failed", "开发任务状态保存失败", level=logging.ERROR, exc_info=True
+                )
+                warning = "任务状态待核实。请先核查工作区和已存回执，勿自动重试。"
             if result is None:
                 result = RouteResult(status="error", message=warning)
             else:
@@ -242,13 +305,8 @@ def _run_development(
             )
             if has_execution_reply and not is_request_tracked(request_id):
                 status = "error"
-            is_paused = session is not None and status == "clarify"
-            log_event(
-                "request.paused" if is_paused else "request.finished",
-                "等待用户确认" if is_paused else "开发请求结束",
-                status=status,
-                intent=result.intent if result else None,
-                elapsed_ms=round((perf_counter() - started) * 1000, 2),
+            _log_request_end(
+                result, status, started, is_paused=session is not None and status == "clarify"
             )
         message = result.message
         if execute is True and status == "routed" and not has_execution_reply:
@@ -271,6 +329,15 @@ def _run_development(
                         )
                         warning += "无法确认任务库状态。"
             message = f"{warning}\n{message}"
+        elif store and has_execution_reply and status == "routed":
+            # 结束事件确认前只保留任务回执，避免并发会话提前读到待核实的执行答复。
+            try:
+                save_chat_reply(store, request_id, result.message)
+            except ContextPersistenceError:
+                status = "error"
+                message = f"{_report_context_failure()}\n{message}"
+                # 监测台取最后一条结束状态。仅更正结果，不重试答复写入或执行。
+                _log_request_end(result, status, started)
         return result.model_copy(
             update={
                 "status": status,

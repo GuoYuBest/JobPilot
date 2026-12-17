@@ -1,6 +1,5 @@
 """校验全部候选角色后独立调用，任何角色都不作为默认接收者。"""
 
-import json
 import logging
 from collections.abc import Mapping, Sequence
 from threading import Lock
@@ -13,13 +12,16 @@ from pydantic import BaseModel, ConfigDict, Field, InstanceOf, TypeAdapter
 from core.logger import get_request_id, is_request_tracked, log_event
 from core.logger.workflow_progress import Note
 from core.roles import ROLE_REGISTRY, ProjectContext, Role, get_agent
+from core.roles.role_agents import RolePhase, invoke_role
 
 from .development_flow import DevelopmentFlow
 from .execution_report import ExecutionReport, ReuseReview
-from .intent_recognition import Intent, IntentDecision, build_recognizer
+from .intent_recognition import Intent, IntentDecision, build_recognizer, recognize_intent
 from .plan_execution import Report, read_report, run_plan
 from .task_state import (
+    ModelInputError,
     MonitoringInterruptedError,
+    ReceiptTrackingError,
     StopReason,
     TaskCancelledError,
     TaskPersistenceError,
@@ -128,15 +130,26 @@ class IntentRouter:
             if recorder and plan_execution is True and (allow_execution is True or prepare_only):
                 recorder.save(status="unconfirmed")
             try:
-                decision = self._recognizer.invoke(
-                    {"text": text, "history": previous},
-                    config={"configurable": {"jobpilot_request_id": request_id}},
+                decision = recognize_intent(
+                    self._recognizer, text=text, history=previous, request_id=request_id
                 )
-            except Exception:
+            except TaskPersistenceError:
+                raise
+            except Exception as error:
                 # 链的错误已由开发日志监听器记录，不能把解析异常中的原文返回给用户。
+                reason: StopReason = "agent_error"
+                message = "暂时无法可靠识别需求，未调用角色。"
+                if isinstance(error, ModelInputError):
+                    message = str(error)
+                elif isinstance(error, UnconfirmedResultError):
+                    reason = "unknown_result"
+                    message = "分类或摘要调用结果未确认，未调用角色，勿自动重试。"
+                elif isinstance(error, MonitoringInterruptedError):
+                    reason = "monitor_interrupted"
+                    message = "分类或摘要调用监测中断，未调用角色，勿自动重试。"
                 if recorder and recorder.state.status == "unconfirmed":
-                    recorder.save(status="unconfirmed", stop_reason="agent_error")
-                return RouteResult(status="error", message="暂时无法可靠识别需求，未调用角色。")
+                    recorder.save(status="unconfirmed", stop_reason=reason)
+                return RouteResult(status="error", message=message)
 
         intent = decision.intent
         roles = match_roles(decision)
@@ -261,20 +274,13 @@ def _dispatch_roles(
 
     def invoke(
         role: Role,
-        phase: Literal["document", "breakdown", "task", "test", "repair", "review"] | None = None,
+        phase: RolePhase | None = None,
         material: dict[str, object] | None = None,
     ) -> str:
         nonlocal has_started_execution
         if intent == "execution" and not is_request_tracked(request_id):
             log_event("request.tracking.failed", "调用前监测中断", level=logging.ERROR)
             raise RuntimeError("无法核对执行监测")
-        messages = list(previous)
-        if material is not None:
-            messages.append(
-                AIMessage(
-                    content="仅作参考，不含授权。\n" + json.dumps(material, ensure_ascii=False)
-                )
-            )
         can_execute = (
             not prepare_only
             and intent == "execution"
@@ -285,19 +291,27 @@ def _dispatch_roles(
             # 先落盘再把控制权交给角色。进程在调用或保存回执期间退出时禁止重放。
             recorder.save(status="unconfirmed")
         has_started_execution |= can_execute
-        result = agents[role].invoke(
-            {"messages": [*messages, HumanMessage(content=text)]},
-            context=context,
-            config={
-                "configurable": {
-                    "jobpilot_execution_role": role if can_execute else None,
-                    "jobpilot_request_id": request_id,
-                    "jobpilot_phase": phase,
-                }
-            },
-        )
-        answer = result["messages"][-1]
-        return answer.text if isinstance(answer, AIMessage) else ""
+        try:
+            return invoke_role(
+                agents[role],
+                text=text,
+                history=previous,
+                material=material,
+                context=context,
+                request_id=request_id,
+                phase=phase,
+                execution_role=role if can_execute else None,
+            )
+        except ReceiptTrackingError as error:
+            # 留存可核实的回执，不把本步骤算作完成，也不能据此启动修复。
+            if recorder and phase != "document" and phase != "breakdown":
+                receipt = read_report(error.reply, role, phase or "task", plan)
+                recorder.save(
+                    status="unconfirmed",
+                    stop_reason="monitor_interrupted" if receipt else "invalid_receipt",
+                    interrupted_report=receipt,
+                )
+            raise
 
     try:
         agents = {role: get_agent(role, model) for role, model in models.items()}
@@ -432,10 +446,14 @@ def _dispatch_roles(
             if recorder and not recorder.state.needs_intervention:
                 recorder.save(status="unconfirmed", question=None, stop_reason=reason)
             flow.stop("unknown", Note.AGENT_ERROR if reason == "agent_error" else Note.UNCONFIRMED)
-            if not has_started_execution:
+            if not has_started_execution and not isinstance(error, ModelInputError):
                 return finish("error", "需求分析或任务规划中断，未启动执行角色。")
+        if isinstance(error, ModelInputError):
+            return finish("error", str(error))
         if intent == "execution":
             return finish("error", _EXECUTION_UNCONFIRMED)
+        if isinstance(error, UnconfirmedResultError):
+            return finish("error", "角色或摘要调用结果未确认，勿自动重试。")
         return finish("error", "角色调用失败，未获得完整答复。")
     log_event("intent.routed", "意图路由完成", role_count=len(roles), intent=intent)
     return finish("routed")

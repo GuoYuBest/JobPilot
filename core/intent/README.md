@@ -35,6 +35,16 @@ print(router.route("请设计一个品牌 Logo").message)
 - 默认由同一模型识别并回答，因此该模型须获准接收项目资料。若识别模型只用于分类，必须显式传入 `role_models`，例如 `{Role.BACKEND_DEVELOPER: backend_model}`。所有匹配角色都须有对应模型，其中每个模型对象须与该角色已绑定的实例一致。配置不完整时不会改用识别模型。
 - 实际执行使用[开发入口](../development/README.md)。通用路由默认 `allow_execution=False`。可信宿主只有在本次请求已获授权，且明确提供能处理执行回执的 `role_models` 时才可启用。所有目标角色都必须在注册表中允许执行。通过 LangChain 的 `configurable` 传递分类开始时的请求编号，只有 `execution` 请求向对应角色传递本次执行标识。分派执行前核对本轮开发日志，缺失时不调用角色。角色返回后发现监测中断则停止后续执行。
 
+## 分类上下文与预算
+
+[开发入口](../development/README.md#可信会话与续接)启用 `development.context.enabled` 后，按宿主核实的会话提供已完成问答和本次显式上文。缺少可信标识时只用本次附带的上文。恢复时保留原请求的历史边界和已确认的澄清。已有分类决定的任务按原规则恢复，不重新分类。
+
+[识别链](intent_recognition.py)用 `MessagesPlaceholder` 保留历史顺序和消息编号，不按条数截断。本轮原话始终单独放在末条用户消息。langchain-core 1.9.5 的 `with_listeners` 合并配置时会再读取外层链的配置，因此 `recognize_intent` 通过 `set_config_context` 只传本轮请求编号，保留识别链自身的日志监听器。历史、摘要和外层执行标识都不能授予权限。即使分类返回 `execution`，仍须通过本轮宿主授权和角色校验。
+
+[开发模型适配器](../development/README.md#调用前上下文压缩)在发送前估算完整输入，包括 CLI 前缀、分类指令、角色清单、输出格式说明、历史及 XML 转义。未超预算时保留原文。严格超过预算才核对历史来源，复用符合条件的摘要或生成新版本。摘要仅作助手参考消息。超预算又没有可信会话、必保原文超预算、摘要生成或存储失败时返回 `error`，停止后续调用，不改发超预算原文。关闭配置时仍沿用本次显式上文和原有分类提示。直接传入其他 LangChain 模型的通用路由不自动接入开发库或 CLI 预算。
+
+确认分类模型已用摘要返回非空答复后，[会话库](../development/README.md#上下文存储与追溯)才登记使用。按 `usages_for_request(request_id)` 查找 `classifier/intent`，再由 `summaries_for_call(call_id)` 和 `messages_for_summary(summary_id)` 回查版本与来源。反向使用 `usages_for_summary(summary_id)`。分类结果未通过解析或执行授权校验时，已确认的调用记录仍保留。仅生成摘要、未发出分类或结果未知时不登记分类使用。
+
 ## 结果与边界
 
 [RouteResult](intent_router.py) 的 `message` 可直接展示。`roles` 是通过核验的候选角色，不能作为实际调用或执行证明。成功时 `summary` 保存模型对需求的简述，`intent` 区分讨论 `discussion`、草案 `draft` 和执行 `execution`。[开发入口](../development/README.md)负责附上日志关联编号 `request_id` 和本机监测链接 `monitor_url`，直接调用通用路由器时这两个字段为空。
@@ -46,6 +56,8 @@ print(router.route("请设计一个品牌 Logo").message)
 | `unsupported` | 任务超出职责、没有目标、角色不存在或能力不符时返回固定提示。多角色中有一项不符也不分派 |
 | `unavailable` | 缺少指定模型、授权不足、开发入口关闭或角色报告执行受阻 |
 | `error` | 识别或调用失败、执行失败或回执无效。不会改派或自动重试，先前角色可能已执行部分操作 |
+
+[开发模型适配器](../development/README.md#最终输入与摘要使用记录)在发送前拒绝输入时，`ModelInputError` 只传递宿主的固定说明，例如强制保留原文已超预算。未确认的调用与已知调用失败分开处理。任务已进入待核实时分别保留 `unknown_result` 或 `agent_error`，监测中断单独标记。会话存储故障交给开发入口处理。所有这些情况都停止后续调用，模型原文和外部错误不作为错误说明返回。
 
 ## 自动开发流程
 
@@ -84,6 +96,8 @@ print(router.route("请设计一个品牌 Logo").message)
 开发入口按请求传入 [TaskRecorder](task_state.py)，通过[任务库](../development/README.md#原任务恢复)保存状态。通用路由默认无记录器。恢复时复用已经明确的执行意图，重新检查角色能力、权限、模型、监测和计划角色集合。文档就绪后无需重新生成。已完成项只恢复答复、复用依据和脱敏进度。`reports` 保存首次开发和当前有效的测试回执，`batches` 保存每批缺陷、旧测试及已完成的修复回执。`repair_rounds` 记录累计完成的轮数。批内恢复仅执行剩余修复，测试和审查也按已确认位置继续。旧计划缺少测试角色或无法确认独立测试通过时拒绝恢复。
 
 每次调用前先提交待核实状态，收到完整合规的回执后才能推进。用 `DevelopmentFlow.restore` 一次发布恢复后的脱敏进度，避免把已完成步骤重新展示成运行中。日志不保存快照，也不参与判断哪些角色可跳过。存储失败、无效回执或监测中断均停止后续调用。
+
+已收到答复但摘要使用记录写入失败时，按本步角色、阶段和计划复用 `read_report` 核验。合格回执与监测中断时一样保留在 `interrupted_report`，不计入完成项或修复轮次。无效回执只记录停止原因。此处沿用任务快照及版本检查，LangChain 的调用完成事件无法确认 SQLite 使用记录是否提交。
 
 从[人工决策接口](../monitor/backend/README.md#原任务人工决策)确认澄清时，入口以 `prepare_only=True` 和 `allow_execution=False` 继续未完成的只读规划。仅限原任务、有效监测及尚未拆分的计划。规划结束后在首次执行前暂停，确认具体计划再按原路由执行。候选角色与能力统一用 `match_roles` 核对。取消与后续角色占用同一版本竞争，取消生效后由 `TaskCancelledError` 终止调度，已开始步骤的有效回执仍留在任务库。
 

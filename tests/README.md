@@ -2,6 +2,14 @@
 
 本目录存放自动化测试和业务验收场景。[数据库测试](test_qdrant_store.py)使用 Qdrant 内存集合和临时磁盘目录，LangChain 测试使用确定性的模拟嵌入。无需启动服务或配置模型密钥。
 
+## 测试临时目录
+
+[conftest.py](conftest.py) 复用 pytest 的临时路径工厂和退出清理钩子，配合标准库 `TemporaryDirectory`。LangChain 回调仅覆盖模型链，不能管理整个测试进程。每次默认在系统临时目录的 `JobPilot/` 下独立运行，受限时改用 `output/temp/`，两处都不可写就停止。通过和失败退出均清理本次目录，清理失败报告路径。强制终止可能留下文件，禁止按名称批量删除历史目录。
+
+禁止在项目根目录创建随机测试目录。显式 `--basetemp` 由 pytest 管理，会清空目标，日常测试请省略。需要保留报告时使用 `uv run --locked pytest --junitxml=output/tests/result.xml`，并发运行使用不同文件名。
+
+## 岗位收集、HTML 解析与向量检索
+
 [HTML 解析测试](test_html_parser.py)使用虚构页面验证正文清洗、章节和列表、Markdown、JSON-LD 优先级、损坏数据、空正文、来源校验、并发隔离及日志脱敏。运行 `uv run --locked pytest tests/test_html_parser.py tests/test_job_retrieval.py tests/test_settings.py tests/test_logger.py`。解析器通过不代表已完成真实网站采集或向量入库。
 
 [岗位解析测试](test_job_parser.py)验证[招聘岗位解析](../backend/job_parser/README.md)的字段证据、缺失与冲突、薪资范围、经验标签和专项要求分离、多岗位隔离、损坏数据、并发和日志脱敏。运行 `uv run --locked pytest tests/test_job_parser.py tests/test_html_parser.py tests/test_logger.py tests/test_settings.py tests/test_job_retrieval.py`。虚构页面仅验证解析阶段，J01–J05 的完整收集流程仍待验收。
@@ -34,11 +42,19 @@
 
 准备[本机缓存](../backend/embedding/README.md)后，可在项目根目录运行 `uv run --locked python -m tests.check_job_retrieval`。验收 GPU 时须确认脚本报告已核对设备类型 `cuda`，并完成实际入库和检索。该[独立脚本](check_job_retrieval.py)使用本机实际模型、内存集合和 12 个虚构岗位，检查空集合与三座城市过滤，并对 8 个预设查询分别报告首位和前三命中数。排序未命中会逐条列出，退出码不代表全部首位命中。样本不代表真实招聘数据的效果，也未覆盖完整的 J01 岗位收集流程。
 
+## 后端配置、连接和日志
+
 [配置读取测试](test_settings.py)验证空值、带 BOM 的 UTF-8 配置、相对路径、网址和数值约束。[连接测试](test_qdrant_connection.py)验证本地持久化、召回数量、单例复用、冲突隔离和异常恢复。服务端连接和版本信息使用模拟数据，数据库测试覆盖条件写入的最低版本及写入、删除未获确认的情况。
 
 [日志测试](test_logger.py)验证五种等级、请求隔离、配置单例、跨天轮转、过期清理和故障降级。用仅提供 `latency` 作为耗时来源的运行记录检查毫秒换算，并验证控制台和文件均不会输出测试中的独立令牌、联系方式、验证码或检索正文。
 
+## 开发角色、路由与上下文预算
+
+[项目资料检索](../core/roles/README.md#按章节检索)运行 `uv run --locked pytest tests/test_project_context.py tests/test_role_agents.py tests/test_development.py::test_independent_context_test_fits_original_budget_with_complete_contract -s`。用同一份模拟独立测试输入比较整份资料与章节原文，核对来源、跨章引用、文件限制、并发隔离和更新。输出为包含 XML 转义与回执契约的估算值。历史压缩和摘要追溯另见下方专项测试。
+
 [角色测试](test_role_agents.py)用 LangChain 模拟聊天模型检查五个 Agent 的系统消息、规则即时更新、并发项目隔离、单例复用和日志脱敏。另用只提供项目名称的临时仓库验证[共享规则](../core/roles/prompts/README.md)可以跨项目复用，且每个角色只收到对应的指令。[项目资料测试](test_project_context.py)覆盖默认文档选择、路径校验、缺失文件和大小限制。实际模型的回答质量需要单独评估。
+
+[角色上下文与授权](../core/roles/README.md#开发角色的上下文与授权)和[分类预算](../core/intent/README.md#分类上下文与预算)运行 `uv run --locked pytest tests/test_development.py tests/test_role_agents.py tests/test_intent_router.py tests/test_context_compression.py tests/test_codex_timeout.py`。覆盖输入预算边界、开关、缺少会话、嵌套授权隔离、摘要复用、来源回滚和调用追溯。恢复时保留澄清和验收原文，超限后保留回执并停止。
 
 [意图路由测试](test_intent_router.py)使用模拟的结构化输出和 JSON 文本，验证五个角色的实际调用、历史消息和项目资料隔离、多角色去重、未知角色及错误能力拦截、澄清、执行限制、模型异常与日志脱敏。模拟结果不能衡量真实模型的意图识别准确率。
 
@@ -60,19 +76,43 @@
 
 对话入口测试另覆盖无前缀需求、指代上文、请求编号关联、来源白名单、独立关闭自动分派、禁止历史授权和跨请求隔离。脱敏摘要测试核对固定动作、主题、否定条件、上文引用和分类失败。多角色中断测试区分已匹配、已创建和实际开始处理的角色。验证入口主 Codex 是否遵守规则时，应在加载本项目规则的会话中使用虚构只读开发问题，核对返回编号与监测记录，并确认同一问题只转交一次。
 
+## 开发日志与工具监测
+
 [开发日志测试](test_llm_logger.py)检查业务日志隔离、并发、等级、降级和轮转。[事件流测试](test_event_stream.py)以本地 Python 子进程验证实时读取和超时。[Codex 事件测试](test_codex_events.py)覆盖命令包装、显式工具名、未知名称降级、工具结果、用量统计、错误行与敏感内容过滤。开发日志和监测接口分别检查摘要与工具名的白名单及事件归属，接口还覆盖过渡版主题、静默告警、通道故障、快照和增量。
 
 工具诊断测试以虚构 CLI 事件验证 PowerShell 包装、组合操作、失败分类、旧记录和敏感字段隔离，检查终端、日志、快照和增量。前端[分组测试](../core/monitor/frontend/src/tool-groups.test.ts)覆盖多阶段、部分展开、全部展开和日志重新定位。浏览器验收时，用临时日志分别检查 41 次和 95 次调用，核对收起后计数不变、预览最多 5 条、各组独立展开、末项可选，按失败原因筛选后能查看对应调用。
 
+## 通用检查命令
+
 在项目根目录运行 `uv sync --locked` 和 `uv run pytest`。代码检查使用 `uv run ruff format --check backend core tests`、`uv run ruff check backend core tests` 和 `uv run mypy`。
+
+## 监测接口与前端
 
 [监测接口测试](test_monitor_api.py)验证开发日志读取、字段过滤、本机同源约束、归档轮转、增量推送、重连、断开及服务退出。[监测前端](../core/monitor/frontend/README.md)使用 Node.js 24。在根目录运行 `npm --prefix core/monitor/frontend ci`、`npm --prefix core/monitor/frontend test` 和 `npm --prefix core/monitor/frontend run build`，验证事件归组、跨角色工具配对、结果状态、用量和严格类型。浏览器检查可使用临时日志目录模拟追加，在暂停接收期间写入结束记录，恢复时应补齐事件且无重复。
 
+## 开发上下文压缩、追溯与原任务人工决策
+
 [原任务人工决策](acceptance.md#原任务人工决策)运行 `uv run --locked pytest tests/test_task_store.py tests/test_task_decisions.py tests/test_development.py tests/test_monitor_api.py tests/test_intent_router.py tests/test_work_plan.py tests/test_llm_logger.py`。[任务库测试](test_task_store.py)另起 Python 进程读取临时 SQLite 快照。[决策测试](test_task_decisions.py)用 FastAPI `TestClient` 检查同源、版本、角色和需求范围变更后的令牌失效。
+
+[上下文存储测试](test_context_store.py)运行 `uv run --locked pytest tests/test_context_store.py tests/test_task_store.py tests/test_task_decisions.py tests/test_monitor_api.py tests/test_llm_logger.py`。使用临时任务库验证[原文、摘要和调用双向查询](../core/development/README.md#上下文存储与追溯)、多次压缩、会话和工作区隔离、版本竞争、进程中断回滚、任务兼容及脱敏。调用证据由测试提供，未调用实际模型或验证摘要质量。
+
+[压缩测试](test_context_compression.py)运行 `uv run --locked pytest tests/test_context_compression.py tests/test_context_store.py tests/test_settings.py`。用 LangChain 模拟模型和临时 SQLite 库验证[完整输入预算与自动摘要](../core/development/README.md#调用前上下文压缩)、原文保护、分批和分段、父级与使用记录、并发隔离、授权清除、日志脱敏和失败停机。验证范围限于开发上下文模块，真实模型的摘要质量、实际 Token 消耗及下游调用记录须分别核对。
+
+[最终输入及使用记录](../core/development/README.md#最终输入与摘要使用记录)运行 `uv run --locked pytest tests/test_development.py tests/test_codex_timeout.py tests/test_context_compression.py tests/test_context_store.py tests/test_monitor_api.py`。模拟 CLI 核对动态项目资料、XML、输出契约、严格预算边界、摘要调用的只读限制、跨请求复用、多阶段调用编号及反向查询。另覆盖取消、超时、失败事件、无答复、写入回滚和日志脱敏。未验证实际 CLI 的工具限制、模型版本或供应商计费。
+
+[可信会话与续接](../core/development/README.md#可信会话与续接)运行 `uv run --locked pytest tests/test_development.py tests/test_context_store.py tests/test_task_store.py tests/test_task_decisions.py tests/test_monitor_api.py tests/test_llm_logger.py`。用模拟 CLI 和临时 SQLite 库核对宿主标识、禁用与缺失标识、分类及角色输入、并发隔离、原任务恢复、写入失败和日志脱敏。另起本地 Python 进程回读长答复与消息编号。未验证真实宿主是否提供稳定的线程编号或模型的摘要质量。
+
+[C08](acceptance.md#开发上下文离线验收) 对应 `test_chat_history_requires_confirmed_execution`。两组各使用独立临时库，核对结束事件写入正常或中断后的任务状态、已存回执、调用次数，以及下一轮分类和角色输入中上轮问答的出现次数。
+
+[C09](acceptance.md#开发上下文离线验收) 运行 `uv run --locked pytest tests/test_development.py::test_classifier_usage_keeps_version_sent_before_concurrent_compression`。用线程事件控制同一会话的两个模拟分类逆序返回，核对实际发送的版本、未完成问答隔离及超时后的调用总数。首版保留的近期答复和第二个请求附带的材料都是子版的直接来源，首版原文可沿父级找回。
+
+[开发入口测试](test_development.py)用临时配置核对摘要模型、取消和超时差异。SQLite 触发器模拟执行、独立测试、修复及只读审查答复后的追溯写入失败。使用 `-s -k independent_context_test` 可对照 32000 兼容预算下的排除表达和链接选择。仓库配置另按 100000 测试阈值。
 
 [开发入口测试](test_development.py)复用 LangChain 的 `create_agent`、`with_listeners` 和现有模拟 CLI，核对澄清、只读规划、并发确认、取消与原编号恢复。`FakeListChatModel` 只能提供预设回复，无法核对 CLI 的沙箱参数和写入后中断的结果。测试让模拟角色在临时文件追加标记后中断，按文件内容和调用次数检查有无重跑。另用开发日志处理器的 `doRollover()` 轮转并移除临时归档，核对无事件时的断点恢复与日志脱敏。修复次数由测试预设，仅验证保留。未覆盖真实模型、实际沙箱授权或桌面浏览器。
 
 [开发入口测试](test_development.py)使用模拟角色验证 [D07–D10](acceptance.md#原任务人工决策)，覆盖对话和显式纯文本请求、依赖排序、独立测试、只读沙箱、跨角色分批修复、三轮上限、原编号恢复、异常停机及脱敏。与 [意图路由](test_intent_router.py)、[人工决策](test_task_decisions.py) 和 [执行监测](test_execution_monitor.py) 一起运行。另有预设计数用例验证旧快照兼容性。通过这些测试不能证明真实模型判断正确或具备实际写权限。
+
+## 业务验收清单
 
 [业务验收清单](acceptance.md)记录产品行为和岗位管理后端的离线验收范围。完整业务场景仍需单独验证。
 
@@ -81,5 +121,7 @@
 | J01–J05 岗位收集 | 检索、去重、冲突与来源异常 |
 | G01–G04 问候词生成 | 事实依据、草稿隔离、版本变化与模型故障 |
 | A01–A09 一键投递 | 清单确认、并发防重、回执核对与中断恢复 |
+
+## 通用测试边界
 
 测试使用虚构岗位、测试简历、可控的模型响应和模拟渠道。验证投递流程时检查模拟渠道实际收到的请求及次数，禁止联系真实招聘方。测试结果须区分已通过、失败与未执行。
