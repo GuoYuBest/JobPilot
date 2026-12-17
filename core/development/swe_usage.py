@@ -86,15 +86,18 @@ def _stages(item: dict[str, Any]) -> set[StageName]:
 
 
 class TurnMeter:
-    """一个临时线程只执行一轮。相同累计值的状态通知不切断区间。"""
+    """按轮差分线程累计用量。相同累计值的状态通知不切断区间。"""
 
     def __init__(self, role: str = "unknown") -> None:
         self.role = role
         self.prompt_chars: int | None = None
         self.prefix_chars: int | None = None
         self.repeated_chars: int | None = None
-        self.cache_write_input_tokens: int | None = None
+        self._prior_inputs = 0
+        self._prior_writes: int | None = 0
+        self._reported_writes: int | None = None
         self._last_writes = 0
+        self._context_tokens: int | None = None
         self.has_reliable_first = True
         self.samples: list[Sample] = []
         self._last_ns = perf_counter_ns()
@@ -102,6 +105,33 @@ class TurnMeter:
         self._pending: set[StageName] = set()
         self._total = (0, 0, 0)
         self.is_valid = True
+
+    @property
+    def context_tokens(self) -> int | None:
+        """只在本轮完整且最后一次响应可核实时提供预算依据。"""
+        return self._context_tokens if self.is_complete and self.has_reliable_first else None
+
+    @property
+    def cache_write_input_tokens(self) -> int | None:
+        if not self.samples or self._prior_writes is None or self._reported_writes is None:
+            return None
+        return self._reported_writes - self._prior_writes
+
+    def resume_from(self, previous: "TurnMeter") -> None:
+        """只复制同角色上一轮的数值基线，不继承工具、内容或响应计时。"""
+        if (
+            self.role != previous.role
+            or previous.context_tokens is None
+            or not self.is_valid
+            or self._total != (0, 0, 0)
+            or self._seen
+            or self._pending
+        ):
+            raise ValueError("无法核实同角色上一轮用量或本轮已开始")
+        self._total = previous._total
+        self._prior_inputs = previous._total[0]
+        self._prior_writes = previous._reported_writes
+        self._last_writes = previous._last_writes
 
     def observe(self, method: str, params: dict[str, Any]) -> None:
         if method in ("item/started", "item/completed"):
@@ -126,17 +156,25 @@ class TurnMeter:
             self.is_valid = False
             return
         current = (total[fields[0]], total[fields[1]], total[fields[2]])
-        if total.get("totalTokens", current[0] + current[2]) != current[0] + current[2]:
+        count = total.get("totalTokens", current[0] + current[2])
+        if type(count) is not int or count != current[0] + current[2]:
             self.is_valid = False
             return
         writes = total.get("cacheWriteInputTokens")
         if writes is not None:
-            if type(writes) is not int or not self._last_writes <= writes <= current[0]:
+            if (
+                type(writes) is not int
+                or not self._last_writes <= writes <= current[0]
+                or (
+                    self._prior_writes is not None
+                    and writes - self._prior_writes > current[0] - self._prior_inputs
+                )
+            ):
                 self.is_valid = False
                 return
             self._last_writes = writes
         if writes is not None or current != self._total:
-            self.cache_write_input_tokens = writes
+            self._reported_writes = writes
         if current == self._total:
             return
         inputs, cached, outputs = (x - y for x, y in zip(current, self._total, strict=True))
@@ -146,14 +184,24 @@ class TurnMeter:
         now = perf_counter_ns()
         stage: StageName = "mixed" if len(self._pending) > 1 else next(iter(self._pending), "final")
         last = usage.get("last") if isinstance(usage, dict) else None
-        if isinstance(last, dict) and tuple(last.get(k) for k in fields) != (
-            inputs,
-            cached,
-            outputs,
+        self._context_tokens = None
+        if (
+            isinstance(last, dict)
+            and all(type(last.get(k)) is int for k in fields)
+            and tuple(last[k] for k in fields) == (inputs, cached, outputs)
+            and type(last.get("totalTokens", 0)) is int
+            and last.get("totalTokens", inputs + outputs) == inputs + outputs
         ):
+            if inputs:
+                self._context_tokens = inputs + outputs
+        elif last is not None or (self._prior_inputs and not self.samples):
             stage = "other"
             if not self.samples:
                 self.has_reliable_first = False
+                if self._prior_inputs:
+                    # 线程可能在上轮之后产生了未计量的响应，不能把增量归给本轮。
+                    self.is_valid = False
+                    return
         self.samples.append(
             Sample(stage, (now - self._last_ns) // 1_000_000, inputs, cached, outputs)
         )

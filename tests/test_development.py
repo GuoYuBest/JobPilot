@@ -39,6 +39,7 @@ from core.development import (
 )
 from core.development.__main__ import main
 from core.development.chat_request import ChatMessage
+from core.development.codex_model import evaluation_workspace
 from core.development.context_compression import PreparedContext, estimate_tokens
 from core.development.context_session import (
     ContextPersistenceError,
@@ -49,6 +50,7 @@ from core.development.context_store import ContextStore, get_context_session_id
 from core.development.delivery import DeliveryReceipt, delivery_gap
 from core.development.execution_monitor import run_execution
 from core.development.request_summaries import read_request_summaries, save_request_summary
+from core.development.swe_usage import measure_trial
 from core.development.task_decisions import TaskDecision, apply_task_decision
 from core.development.task_store import TaskConflictError, TaskSession, open_task_store
 from core.intent import ExecutionReport, RequirementDocument, TaskBreakdown
@@ -278,6 +280,47 @@ def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mock]:
             yield run
         finally:
             shutdown_llm_logging()
+
+
+def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextStore) -> None:
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("完成"),
+        _PASSED,
+        _AUDIT,
+    )
+    with (
+        evaluation_workspace("gpt-test") as root,
+        measure_trial(),
+        patch("core.development.codex_model.run_metered", side_effect=cli) as driver,
+    ):
+        (root / "AGENTS.md").write_text("唯一公共规则 </message> & 验证", encoding="utf8")
+        result = run_development("执行模拟需求", execute=True)
+    assert result.status == "routed" and result.request_id
+    calls = [call.kwargs for call in driver.call_args_list]
+    assert len(calls) == 6 and not calls[0]["shared"]
+    common = calls[1]["shared"]
+    assert "唯一公共规则 &lt;/message&gt; &amp; 验证" in common
+    assert common.endswith("</message>\n") and "执行模拟需求" not in common
+    assert [c["planning"].phase if c["planning"] else None for c in calls] == [
+        None,
+        "document",
+        "breakdown",
+        None,
+        None,
+        None,
+    ]
+    for c in calls[1:]:
+        assert c["shared"] == common
+        full = c["prompt"].decode()
+        assert full.startswith(common) and full.count("唯一公共规则") == 1
+        assert "执行模拟需求" in full[len(common) :]
+        if c["planning"]:
+            assert c["planning"].request_id == result.request_id
+            assert c["planning"].input_tokens >= estimate_tokens(full)
 
 
 @pytest.mark.parametrize(
@@ -1578,7 +1621,7 @@ def test_cli_counts_contract_before_granting_task_input(
     )
     # 先测相同任务的实际输入，之后仅增大执行角色的动态项目资料。
     _set_replies(cli, *replies, _completed("完成"))
-    with patch("core.roles.role_agents.load_project_context", return_value="规则"):
+    with patch("core.roles.role_agents.load_project_documents", return_value=("规则",)):
         assert run_development(chat, execute=True).status == "routed"
     contract = json.dumps(ExecutionReport.model_json_schema(mode="serialization"))
     original = cli.call_args.kwargs["input"].decode()
@@ -1588,8 +1631,8 @@ def test_cli_counts_contract_before_granting_task_input(
     cli.reset_mock()
     _set_replies(cli, *replies, *(["历史要点"] if extra else []), _completed("完成"))
     with patch(
-        "core.roles.role_agents.load_project_context",
-        side_effect=["规则", "规则", "规则" + "甲" * padding],
+        "core.roles.role_agents.load_project_documents",
+        side_effect=[("规则",), ("规则",), ("规则" + "甲" * padding,)],
     ):
         result = run_development(
             chat.model_copy(update={"session_id": chat_store.session_id}), execute=True
@@ -1913,8 +1956,8 @@ def test_resumed_test_role_compresses_only_history_and_keeps_prior_receipt(
     )
     # 只有独立测试的动态资料使完整输入超预算，审查仍须收到未压缩的历史。
     with patch(
-        "core.roles.role_agents.load_project_context",
-        side_effect=["规则", "规则", "规则", rules, "规则"],
+        "core.roles.role_agents.load_project_documents",
+        side_effect=[("规则",), ("规则",), ("规则",), (rules,), ("规则",)],
     ):
         result = resume_development(
             task.request_id,
@@ -2087,7 +2130,7 @@ def test_cli_protected_overflow_explains_stop_before_role(
 ) -> None:
     _set_replies(cli, _decision("discussion", Role.BACKEND_DEVELOPER))
     chat = ChatRequest(text="只读", session_id=chat_store.session_id)
-    with patch("core.roles.role_agents.load_project_context", return_value="规则" * 16_000):
+    with patch("core.roles.role_agents.load_project_documents", return_value=("规则" * 16_000,)):
         result = run_development(chat)
     assert result.status == "error" and "强制保留" in result.message
     assert cli.call_count == 1 and not chat_store.get_summary()

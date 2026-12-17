@@ -5,6 +5,10 @@ import logging
 import os
 import subprocess
 from collections import deque
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
@@ -12,6 +16,7 @@ from typing import Any
 from core.intent.task_state import MonitoringInterruptedError
 from core.logger import log_event
 from core.logger.codex_events import CodexEvents
+from core.roles import Role
 
 from .event_stream import READ_SIZE, EventLines
 from .swe_usage import TurnMeter
@@ -34,7 +39,6 @@ _FIELDS = {
     "inputTokens": "input_tokens",
     "outputTokens": "output_tokens",
     "cachedInputTokens": "cached_input_tokens",
-    "cacheWriteInputTokens": "cache_write_input_tokens",
     "reasoningOutputTokens": "reasoning_output_tokens",
 }
 
@@ -45,7 +49,13 @@ def _encode(**message: object) -> bytes:
 
 class _Session:
     def __init__(
-        self, command: list[str], cwd: Path, prompt: bytes, events: CodexEvents, meter: TurnMeter
+        self,
+        command: list[str],
+        cwd: Path,
+        prompt: bytes,
+        events: CodexEvents,
+        meter: TurnMeter,
+        shared: str = "",
     ) -> None:
         # 只消费宿主 codex_command 生成的参数，拒绝不认识的新开关。
         if (
@@ -73,8 +83,12 @@ class _Session:
         self.output = (
             Path(options["--output-last-message"]) if "--output-last-message" in options else None
         )
+        text = prompt.decode()
+        if not text.startswith(shared) or len(text) <= len(shared):
+            raise ValueError("评测输入分段不匹配")
+        self.shared = shared
         self.turn: _Object = {
-            "input": [{"type": "text", "text": prompt.decode(), "text_elements": []}],
+            "input": [{"type": "text", "text": text[len(shared) :], "text_elements": []}],
             "effort": "low",
         }
         if "--output-schema" in options:
@@ -85,6 +99,10 @@ class _Session:
         self.turn_id = ""
         self.reply = ""
         self.usage: _Object = {}
+        self.previous_turn = ""
+        self.previous_usage: _Object = {}
+        self.entries: deque[bytes] = deque()
+        self.lines = EventLines(self.entries.append)
         self.items: dict[str, int] = {}
         self.pending_id = 1
         self.pending = _encode(
@@ -96,9 +114,25 @@ class _Session:
             },
         )
 
+    def _start_turn(self, number: int) -> None:
+        self.pending = _encode(
+            id=number, method="turn/start", params=dict(self.turn, threadId=self.thread_id)
+        )
+        self.pending_id = number
+
+    def continue_planning(self, previous: "_Session") -> None:
+        self.meter.resume_from(previous.meter)
+        self.thread_id = previous.thread_id
+        self.previous_turn = previous.turn_id
+        self.previous_usage = previous.usage
+        self.entries, self.lines = previous.entries, previous.lines
+        self._start_turn(5)
+
     def _respond(self, message: _Object) -> None:
         if (
-            message.get("id") != self.pending_id
+            type(message.get("id")) is not int
+            or message.get("id") != self.pending_id
+            or "error" in message
             or self.pending_id == 0
             or "method" in message
             or not isinstance(message.get("result"), dict)
@@ -134,19 +168,37 @@ class _Session:
             ):
                 raise ValueError("无法确认副本、模型或权限隔离")
             self.thread_id = result["thread"]["id"]
-            if not self.thread_id:
+            if not isinstance(self.thread_id, str) or not self.thread_id:
                 raise ValueError("缺少评测会话编号")
             self.events.handle_line(_encode(type="thread.started"))
-            self.pending = _encode(
-                id=3, method="turn/start", params=dict(self.turn, threadId=self.thread_id)
-            )
-            self.pending_id = 3
+            if self.shared:
+                # 以独立用户消息传递资料，不提升为 developer 权限，不发起额外推理。
+                item = dict(
+                    type="message", role="user", content=[dict(type="input_text", text=self.shared)]
+                )
+                self.pending = _encode(
+                    id=4,
+                    method="thread/inject_items",
+                    params=dict(threadId=self.thread_id, items=[item]),
+                )
+                self.pending_id = 4
+            else:
+                self._start_turn(3)
+        elif self.pending_id == 4:
+            if result:
+                raise ValueError("公共资料注入回执异常")
+            self._start_turn(3)
         else:
             self._check_turn(result["turn"]["id"])
             self.pending_id = 0
 
     def _check_turn(self, turn_id: str) -> None:
-        if not turn_id or (self.turn_id and self.turn_id != turn_id):
+        if (
+            not isinstance(turn_id, str)
+            or not turn_id.strip()
+            or turn_id == self.previous_turn
+            or (self.turn_id and self.turn_id != turn_id)
+        ):
             raise ValueError("评测轮次不匹配")
         self.turn_id = turn_id
 
@@ -182,10 +234,21 @@ class _Session:
             return
         if method == "model/rerouted":
             raise ValueError("评测模型发生改派")
+        if self.pending_id == 4 and method in (
+            "turn/started",
+            "turn/completed",
+            "item/started",
+            "item/completed",
+            "thread/tokenUsage/updated",
+        ):
+            raise ValueError("公共资料确认前收到意外事件")
         if method in ("turn/started", "turn/completed"):
             self._check_turn(params["turn"]["id"])
-        elif params.get("turnId"):
-            self._check_turn(params["turnId"])
+        elif params.get("turnId") or (
+            self.previous_turn
+            and method in ("thread/tokenUsage/updated", "item/started", "item/completed")
+        ):
+            self._check_turn(params.get("turnId", ""))
         if method in ("thread/tokenUsage/updated", "item/started", "item/completed"):
             self.meter.observe(method, params)
         if method == "turn/started":
@@ -205,13 +268,26 @@ class _Session:
                 and total["inputTokens"] > 0
                 and total["cachedInputTokens"] <= total["inputTokens"]
             ):
-                self.usage = {snake: total[key] for key, snake in _FIELDS.items() if key in total}
+                self.usage = {
+                    snake: total[key] - self.previous_usage.get(snake, 0)
+                    for key, snake in _FIELDS.items()
+                    if type(total.get(key)) is int
+                    and (not self.previous_turn or snake in self.previous_usage)
+                }
         elif method == "turn/completed":
             if self.pending_id or params["turn"]["status"] != "completed":
                 self.events.handle_line(_encode(type="turn.failed"))
                 raise RuntimeError("Codex 本轮失败")
+            if self.previous_turn and (
+                not self.meter.is_complete
+                or not self.usage
+                or any(v < 0 for v in self.usage.values())
+            ):
+                raise ValueError("续接轮次用量无法核实")
             if not self.meter.is_complete:
                 self.usage = {}
+            elif self.meter.cache_write_input_tokens is not None:
+                self.usage["cache_write_input_tokens"] = self.meter.cache_write_input_tokens
             self.events.handle_line(_encode(type="turn.completed", usage=self.usage))
         elif method == "error":
             if params.get("willRetry") is False:
@@ -228,8 +304,7 @@ def _exchange(
         raise OSError("缺少执行管道")
     os.set_blocking(source.fileno(), False)
     os.set_blocking(target.fileno(), False)
-    entries: deque[bytes] = deque()
-    lines = EventLines(entries.append)
+    entries, lines = session.entries, session.lines
     started = last = monotonic()
     has_warned = False
     while not session.events.has_completed:
@@ -264,9 +339,66 @@ def _exchange(
                 continue
         if not chunk:
             sleep(0.02)
-    target.close()
+
+
+def _finish(child: subprocess.Popen[bytes]) -> None:
+    if child.stdin is not None:
+        child.stdin.close()
     if child.wait(timeout=10) != 0:
         raise subprocess.CalledProcessError(child.returncode, "codex")
+
+
+@dataclass(frozen=True)
+class PlanningStep:
+    request_id: str
+    phase: str
+    input_tokens: int
+    budget_tokens: int
+
+
+@dataclass(repr=False)
+class _PendingPlan:
+    step: PlanningStep
+    session: _Session
+    child: subprocess.Popen[bytes]
+    resources: ExitStack
+
+    def can_continue(self, session: _Session, step: PlanningStep) -> bool:
+        previous = self.session
+        used = previous.meter.context_tokens
+        return (
+            step.phase == "breakdown"
+            and self.step.request_id == step.request_id
+            and session.cwd == previous.cwd
+            and session.model == previous.model
+            and session.args == previous.args
+            and session.shared == previous.shared
+            and used is not None
+            and used + step.input_tokens <= min(step.budget_tokens, self.step.budget_tokens)
+        )
+
+
+_PLANS: ContextVar[list[_PendingPlan] | None] = ContextVar("swe_plans", default=None)
+
+
+@contextmanager
+def planning_session() -> Iterator[None]:
+    """同一评测副本仅允许相邻两次只读规划接续，不持久化会话。"""
+    plans: list[_PendingPlan] = []
+    token = _PLANS.set(plans)
+    try:
+        yield
+    finally:
+        _PLANS.reset(token)
+        if plans:
+            pending = plans.pop()
+            with pending.resources:
+                _finish(pending.child)
+
+
+def _kill_if_running(child: subprocess.Popen[bytes]) -> None:
+    if child.poll() is None:
+        child.kill()
 
 
 def run_metered(
@@ -279,25 +411,62 @@ def run_metered(
     warning_seconds: int,
     timeout: int | None,
     meter: TurnMeter,
+    shared: str = "",
+    planning: PlanningStep | None = None,
 ) -> None:
-    """单次发送，按原执行权限监测，在临时会话完成且正常退出后才交付回复。"""
+    """单次发送。仅只读需求分析可将已完成的临时线程交给同请求的计划拆分。"""
     try:
-        session = _Session(command, cwd, prompt, events, meter)
-        with subprocess.Popen(
-            session.args,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=0,
-            shell=False,
-        ) as child:
-            try:
-                _exchange(child, session, warning_seconds, timeout)
-            finally:
-                if child.poll() is None:
-                    child.kill()
+        session = _Session(command, cwd, prompt, events, meter, shared)
+        plans = _PLANS.get()
+        if planning and (
+            events.role is not Role.PROJECT_MANAGER
+            or meter.role != Role.PROJECT_MANAGER.value
+            or session.profile != ":read-only"
+            or not shared
+            or not planning.request_id
+            or timeout is None
+        ):
+            raise ValueError("只读规划身份或权限不符")
+        previous = plans.pop() if plans else None
+        with ExitStack() as stack:
+            if previous:
+                stack.enter_context(previous.resources)
+            if previous and planning and previous.can_continue(session, planning):
+                child = previous.child
+                session.continue_planning(previous.session)
+            else:
+                if previous:
+                    _finish(previous.child)
+                    stack.close()
+                child = stack.enter_context(
+                    subprocess.Popen(
+                        session.args,
+                        cwd=cwd,
+                        env=env,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        bufsize=0,
+                        shell=False,
+                    )
+                )
+                stack.callback(_kill_if_running, child)
+            _exchange(child, session, warning_seconds, timeout)
+            if (
+                plans is not None
+                and planning
+                and planning.phase == "document"
+                and meter.context_tokens is not None
+                and session.reply.strip()
+                and session.usage
+                and session.turn_id
+                and not events.has_failed
+            ):
+                if child.poll() is not None:
+                    raise OSError("规划通道提前关闭")
+                plans.append(_PendingPlan(planning, session, child, stack.pop_all()))
+            else:
+                _finish(child)
         if session.output is not None:
             with session.output.open("x", encoding="utf8") as fp:
                 fp.write(session.reply)

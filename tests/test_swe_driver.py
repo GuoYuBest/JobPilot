@@ -4,15 +4,17 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 
 from core.development.codex_model import codex_command, evaluation_workspace
-from core.development.swe_driver import _Session, run_metered
+from core.development.swe_driver import PlanningStep, _Session, run_metered
 from core.development.swe_usage import TurnMeter
 from core.intent.task_state import MonitoringInterruptedError
 from core.logger.codex_events import CodexEvents
+from core.roles import Role
 
 
 def _handshake(root: Path, write: bool = True) -> dict[str, object]:
@@ -33,6 +35,142 @@ def _session(root: Path, write: bool = False) -> _Session:
     session = _Session([*cmd, "-"], root, b"prompt", CodexEvents(None), TurnMeter())
     session.receive(b'{"id":1,"result":{}}')
     return session
+
+
+def test_inject_requires_acknowledgement_before_turn() -> None:
+    with evaluation_workspace("gpt-test") as root:
+        cmd = codex_command("codex", False)[1]
+        session = _Session(
+            [*cmd, "-"], root, b"rules-task", CodexEvents(None), TurnMeter(), "rules"
+        )
+        session.receive(b'{"id":1,"result":{}}')
+        session.receive(json.dumps(dict(id=2, result=_handshake(root, False))).encode())
+        assert json.loads(session.pending)["method"] == "thread/inject_items"
+        assert b"task" not in session.pending
+        with pytest.raises(ValueError):
+            session.receive(b'{"id":4,"error":{"message":"bad"}}')
+        assert b"turn/start" not in session.pending
+
+
+@pytest.mark.parametrize("method", ["item/started", "item/completed", "thread/tokenUsage/updated"])
+@pytest.mark.parametrize("turn", [{}, {"turnId": ""}, {"turnId": "previous"}])
+def test_continuation_rejects_unattributed_events(method: str, turn: dict[str, str]) -> None:
+    with evaluation_workspace("gpt-test") as root:
+        session = _session(root)
+        session.receive(json.dumps(dict(id=2, result=_handshake(root, False))).encode())
+        session.receive(b'{"id":3,"result":{"turn":{"id":"current"}}}')
+        session.previous_turn = "previous"
+        params = dict(threadId="t", item=dict(type="agentMessage", text="unattributed"), **turn)
+        with pytest.raises(ValueError, match="轮次不匹配"):
+            session.receive(json.dumps(dict(method=method, params=params)).encode())
+        assert not session.reply and not session.meter.samples
+
+
+_PLANNING_SERVER = """
+import json,sys
+def rpc(method):
+    msg=json.loads(sys.stdin.readline())
+    assert msg["method"]==method
+    return msg
+def send(**data):
+    print(json.dumps(data),flush=True)
+rpc("initialize")
+send(id=1,result={})
+rpc("initialized")
+assert rpc("thread/start")["params"]["permissions"]==":read-only"
+send(id=2,result=json.loads(sys.argv[1]))
+inject=rpc("thread/inject_items")
+assert inject["params"]=={"threadId":"t","items":[{"type":"message","role":"user",
+    "content":[{"type":"input_text","text":sys.argv[2]}]}]}
+send(id=inject["id"],result={})
+for index, phase in enumerate(sys.argv[3:]):
+    turn=rpc("turn/start")
+    params=turn["params"]
+    assert params["threadId"]=="t" and params["input"][0]["text"]==phase
+    assert params["outputSchema"]=={"title":phase}
+    tid="r"+str(index)
+    send(id=turn["id"],result={"turn":{"id":tid}})
+    def notify(method,**kw):
+        send(method=method,params=dict(threadId="t",turnId=tid,**kw))
+    notify("turn/started",turn={"id":tid})
+    delta=dict(inputTokens=100,cachedInputTokens=10,cacheWriteInputTokens=3,outputTokens=4)
+    total={k:v*(index+1) for k,v in delta.items()}
+    notify("thread/tokenUsage/updated",tokenUsage=dict(total=total,last=delta))
+    notify("item/completed",item=dict(type="agentMessage",text=phase+" done"))
+    notify("turn/completed",turn={"id":tid,"status":"completed"})
+assert not sys.stdin.read()
+"""
+
+
+@pytest.mark.parametrize("change", ["none", "budget", "request", "rules", "role", "pause"])
+def test_planning_reuses_only_matching_read_only_session(tmp_path: Path, change: str) -> None:
+    spawn = subprocess.Popen
+    children: list[subprocess.Popen[bytes]] = []
+    manager = Role.PROJECT_MANAGER
+    commands = [["document", "breakdown"]] if change == "none" else [["document"], ["breakdown"]]
+    shared = "private rules"
+    with (
+        patch("core.logger.codex_events.log_event") as log,
+        patch("core.development.swe_driver.subprocess.Popen") as popen,
+        evaluation_workspace("gpt-test") as root,
+    ):
+        for i, phase in enumerate(["document", "breakdown"]):
+            if i and change == "pause":
+                break
+            if i and change == "rules":
+                shared = "changed rules"
+            role = Role.CODE_REVIEWER if i and change == "role" else manager
+            data = [
+                sys.executable,
+                "-u",
+                "-c",
+                _PLANNING_SERVER,
+                json.dumps(_handshake(root, False)),
+                shared,
+            ]
+
+            def launch(
+                args: list[str], *, program: list[str] = data, **kw: Any
+            ) -> subprocess.Popen[bytes]:
+                child = spawn([*program, *commands[len(children)]], **kw)
+                children.append(child)
+                return child
+
+            popen.side_effect = launch
+            path = tmp_path / phase
+            schema = tmp_path / (phase + ".json")
+            schema.write_text(json.dumps(dict(title=phase)))
+            command = codex_command("codex", False)[1]
+            command.extend(
+                ["--output-last-message", str(path), "--output-schema", str(schema), "-"]
+            )
+            step = PlanningStep(
+                "other" if change == "request" and i else "test",
+                phase,
+                100,
+                203 if change == "budget" else 204,
+            )
+            meter = TurnMeter(role.value)
+            run_metered(
+                command,
+                cwd=root,
+                env={},
+                events=CodexEvents(role),
+                prompt=(shared + phase).encode(),
+                shared=shared,
+                warning_seconds=8,
+                timeout=10,
+                meter=meter,
+                planning=step if role is manager else None,
+            )
+            assert path.read_text() == phase + " done"
+            assert meter.is_complete and len(meter.samples) == 1
+            assert meter.samples[0].input_tokens == 100 and meter.cache_write_input_tokens == 3
+            assert log.call_args.kwargs["input_tokens"] == 100
+            assert log.call_args.kwargs["cache_write_input_tokens"] == 3
+        assert popen.call_count == (1 if change in ("none", "pause") else 2)
+        assert "private rules" not in str(log.call_args_list)
+    assert all(child.returncode == 0 for child in children)
 
 
 @pytest.mark.parametrize(

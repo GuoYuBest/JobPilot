@@ -31,6 +31,126 @@ def _receipt() -> TrialReceipt:
     )
 
 
+def _observe_counts(
+    meter: TurnMeter,
+    total: tuple[int, int, int],
+    last: tuple[int, int, int],
+    writes: int | None = None,
+) -> None:
+    fields = ("inputTokens", "cachedInputTokens", "outputTokens")
+    counts = dict(zip(fields, total, strict=True))
+    if writes is not None:
+        counts["cacheWriteInputTokens"] = writes
+    usage = {"total": counts, "last": dict(zip(fields, last, strict=True))}
+    meter.observe("thread/tokenUsage/updated", {"tokenUsage": usage})
+
+
+def test_thread_usage_deltas_across_three_turns(tmp_path: Path) -> None:
+    with measure_trial() as meters:
+        first = start_meter("project_manager", "private-first")
+        _observe_counts(first, (10, 5, 1), (10, 5, 1), 3)
+        _observe_counts(first, (14, 7, 2), (4, 2, 1), 4)
+        assert first.context_tokens == 5
+        second = start_meter("project_manager", "private-second")
+        second.resume_from(first)
+        second.observe("item/started", {"item": {"type": "fileChange", "id": "f"}})
+        _observe_counts(second, (14, 7, 2), (4, 2, 1), 4)
+        assert not second.samples and second.context_tokens is None
+        assert second.cache_write_input_tokens is None
+        _observe_counts(second, (22, 8, 3), (8, 1, 1), 6)
+        _observe_counts(second, (22, 8, 3), (8, 1, 1), 7)
+        assert second.context_tokens == 9 and second.cache_write_input_tokens == 3
+        assert len(second.samples) == 1 and second.samples[0].stage == "edit"
+        third = start_meter("project_manager", "private-third")
+        third.resume_from(second)
+        _observe_counts(third, (30, 16, 4), (8, 8, 1), 7)
+        assert third.context_tokens == 9 and third.cache_write_input_tokens == 0
+        result = _receipt()
+        _record_stages(result, meters, tmp_path)
+    assert result.cache_calls
+    assert [
+        (c.input_tokens, c.cached_input_tokens, c.cache_write_input_tokens)
+        for c in result.cache_calls
+    ] == [(14, 7, 4), (8, 1, 3), (8, 8, 0)]
+    assert result.cache_calls[1].first_input_tokens == 8
+    assert result.cache_calls[2].first_cached_input_tokens == 8
+    assert "private-" not in (tmp_path / "usage.json").read_text()
+    assert TrialReceipt.model_validate_json(result.model_dump_json()) == result
+
+
+def test_missing_write_boundary_only_affects_adjacent_turns() -> None:
+    first, second, third = TurnMeter(), TurnMeter(), TurnMeter()
+    _observe_counts(first, (10, 3, 1), (10, 3, 1), 2)
+    _observe_counts(first, (14, 5, 3), (4, 2, 2))
+    assert first.context_tokens == 6 and first.cache_write_input_tokens is None
+    second.resume_from(first)
+    _observe_counts(second, (20, 7, 4), (6, 2, 1), 6)
+    assert second.cache_write_input_tokens is None
+    third.resume_from(second)
+    _observe_counts(third, (25, 10, 5), (5, 3, 1), 7)
+    assert third.cache_write_input_tokens == 1
+
+
+def test_resume_requires_complete_budget_and_unused_meter() -> None:
+    first = TurnMeter("project_manager")
+    second = TurnMeter("project_manager")
+    with pytest.raises(ValueError):
+        second.resume_from(first)
+    _report(first, 10, 0, 1)
+    assert first.context_tokens is None
+    with pytest.raises(ValueError):
+        second.resume_from(first)
+    _observe_counts(first, (20, 6, 2), (10, 6, 1))
+    first.observe("item/started", {"item": {"type": "fileChange", "id": "1"}})
+    assert first.context_tokens is None
+    with pytest.raises(ValueError):
+        second.resume_from(first)
+    _observe_counts(first, (30, 7, 4), (10, 1, 2))
+    assert first.context_tokens == 12
+    with pytest.raises(ValueError):
+        TurnMeter("test_engineer").resume_from(first)
+    second.resume_from(first)
+    with pytest.raises(ValueError):
+        second.resume_from(first)
+    _observe_counts(second, (38, 9, 6), (8, 2, 2))
+    assert second.context_tokens == 10
+    _report(second, 40, 9, 7)
+    assert second.context_tokens is None
+
+
+@pytest.mark.parametrize(
+    ("total", "last", "writes"),
+    [
+        ((9, 5, 2), (1, 1, 1), 2),
+        ((16, 3, 2), (6, 0, 1), 2),
+        ((16, 7, 0), (6, 3, 1), 2),
+        ((16, 7, 2), (6, 3, 1), 1),
+        ((16, 7, 2), (6, 3, 1), 9),
+        ((16, 7, 2), (5, 3, 1), 3),
+        ((16, 7, 2), (6, 3, True), 3),
+    ],
+)
+def test_resumed_turn_rejects_unverifiable_delta(
+    total: tuple[int, int, int], last: tuple[int, int, int], writes: int
+) -> None:
+    first, second = TurnMeter(), TurnMeter()
+    _observe_counts(first, (10, 4, 1), (10, 4, 1), 2)
+    second.resume_from(first)
+    _observe_counts(second, total, last, writes)
+    assert not second.is_complete and not second.is_valid and second.context_tokens is None
+    assert first.context_tokens == 11 and first.cache_write_input_tokens == 2
+
+
+def test_resumed_first_delta_needs_last_even_after_duplicate() -> None:
+    first, second = TurnMeter(), TurnMeter()
+    _observe_counts(first, (10, 1, 2), (10, 1, 2))
+    second.resume_from(first)
+    _report(second, 10, 1, 2)
+    assert second.is_valid and not second.samples
+    _report(second, 60, 30, 5)
+    assert not second.is_complete and not second.has_reliable_first and not second.samples
+
+
 def test_cumulative_usage_isolated_and_redacted(tmp_path: Path) -> None:
     with measure_trial() as meters:
         first = start_meter()

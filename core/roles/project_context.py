@@ -61,7 +61,14 @@ def _select_documents(role: Role, context: ProjectContext) -> dict[Path, bool]:
 
 
 def load_project_context(role: Role, context: ProjectContext, *, query: str = "") -> str:
-    """先核验并限量读取全部选定文件，再用本轮任务筛选章节。空查询保留全文。"""
+    """按来源顺序拼接选定资料，空查询保留全文。"""
+    return "\n\n".join(load_project_documents(role, context, query=query))
+
+
+def load_project_documents(
+    role: Role, context: ProjectContext, *, query: str = ""
+) -> tuple[str, ...]:
+    """按文件保留边界。首项固定为完整根规则，其余文件核验并限量读取后按任务筛选章节。"""
     root = context.root.resolve(strict=True)
     documents: list[Document] = []
     remaining = _MAX_DOCUMENT_BYTES
@@ -92,6 +99,6 @@ def load_project_context(role: Role, context: ProjectContext, *, query: str = ""
             references = ProjectSectionRetriever(documents=references).invoke(
                 query, config={"callbacks": []}
             )
-    return "\n\n".join(
+    return tuple(
         f"【{doc.metadata['source']}】\n{doc.page_content}" for doc in (rules, *references)
     )

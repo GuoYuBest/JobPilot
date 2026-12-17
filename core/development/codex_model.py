@@ -38,6 +38,7 @@ from core.logger import is_current_request, is_request_tracked, log_event
 from core.logger.codex_events import CodexEvents
 from core.roles import ROLE_REGISTRY, Role
 from core.roles.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
+from core.roles.role_agents import PROJECT_PREFIX_CHARS
 
 from .context_compression import (
     ContextCompressionError,
@@ -50,7 +51,7 @@ from .context_store import ContextStore, ContextUsage, get_context_session_id
 from .event_stream import read_event_stream
 from .execution_monitor import run_execution
 from .local_summary import open_local_summary
-from .swe_driver import run_metered
+from .swe_driver import PlanningStep, planning_session, run_metered
 from .swe_usage import start_meter
 from .task_store import TaskConflictError, TaskSession, get_development_task
 
@@ -83,7 +84,8 @@ def evaluation_workspace(model: str) -> Iterator[Path]:
     try:
         token = _EVALUATION.set((root, TypeAdapter(CodexModel).validate_python(model, strict=True)))
         try:
-            yield root
+            with planning_session():
+                yield root
         finally:
             _EVALUATION.reset(token)
     finally:
@@ -439,10 +441,23 @@ class CodexChatModel(BaseChatModel):
             if output_model is not None
             else ""
         )
+        shared = ""
         if self.role is not None and messages and isinstance(messages[0], SystemMessage):
             # 保留公共可信边界，将本次权限和阶段约束置于项目资料之后、所有对话之前。
             prefix = _INSTRUCTIONS + "\n"
-            messages = [messages[0], SystemMessage(content=instructions), *messages[1:]]
+            system = messages[0]
+            if in_evaluation():
+                # 只接受角色加载器提供的原文边界。先切分再分别转义，并将两段都计入预算。
+                end = system.additional_kwargs.get(PROJECT_PREFIX_CHARS)
+                body = system.content
+                if not isinstance(body, str) or type(end) is not int or not 0 < end < len(body):
+                    raise ContextCompressionError("缺少可信项目资料边界")
+                prefix += (
+                    get_buffer_string([SystemMessage(content=body[:end])], format="xml") + "\n"
+                )
+                shared = prefix
+                system = SystemMessage(content=body[end:])
+            messages = [system, SystemMessage(content=instructions), *messages[1:]]
         else:
             prefix = _INSTRUCTIONS + instructions + "\n"
         metadata: dict[str, object] = {}
@@ -465,6 +480,8 @@ class CodexChatModel(BaseChatModel):
                 )
         else:
             prompt = prefix + get_buffer_string(messages, format="xml")
+        if shared and not prompt.startswith(shared):
+            raise ContextCompressionError("公共资料与最终输入不符")
         with TemporaryDirectory(prefix="jobpilot-codex-") as directory:
             output = Path(directory) / "reply.txt"
             if output_model is not None:
@@ -490,9 +507,25 @@ class CodexChatModel(BaseChatModel):
                     log_event("request.tracking.failed", "开发流程监测中断", level=logging.ERROR)
                     raise MonitoringInterruptedError("无法核对本次开发流程记录")
                 if in_evaluation():
+                    planning = None
+                    if (
+                        role is Role.PROJECT_MANAGER
+                        and phase in ("document", "breakdown")
+                        and summary_id is None
+                        and shared
+                        and not can_write
+                    ):
+                        planning = PlanningStep(
+                            request_id,
+                            phase,
+                            estimate_tokens(prompt + schema_text),
+                            self.settings.context.budget_tokens,
+                        )
                     run_metered(
                         command,
                         prompt=payload,
+                        shared=shared,
+                        planning=planning,
                         cwd=root,
                         env=env,
                         events=events,
