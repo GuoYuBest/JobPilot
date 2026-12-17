@@ -195,6 +195,21 @@ def test_analysis_schema_requires_every_field_and_rejects_unknown_keys() -> None
     assert RequirementDocument.model_json_schema()["properties"]["acceptance"]["type"] == "string"
 
 
+@pytest.mark.parametrize(
+    "suggestion",
+    [
+        {"role": "test_engineer", "priority": "P1"},
+        {"role": "backend_developer", "priority": "P3"},
+        {"role": "frontend_developer", "priority": "P0", "execute": True},
+    ],
+)
+def test_single_delivery_rejects_invalid_scope(suggestion: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        RequirementAnalysis.model_validate_json(
+            _document(acceptance=[_NORMAL, _BOUNDARY], single_delivery=suggestion)
+        )
+
+
 def test_new_analysis_retains_equivalent_cases_and_opposite_intent() -> None:
     cases = [_NORMAL, {**_NORMAL, "when": "乙不应被加入"}, _BOUNDARY]
     request = _document(

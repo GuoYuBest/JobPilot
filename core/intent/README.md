@@ -64,7 +64,7 @@ print(router.route("请设计一个品牌 Logo").message)
 前端或后端执行请求始终进入编排，包括纯文本入口。`match_roles` 先验证原始候选，再按注册表补齐唯一的测试工程师，统一核对执行权限、角色模型和请求追踪。项目经理和审查员只读。[对话入口](../development/README.md#对话自动开发)的 `plan_execution=True` 还为单独测试请求生成计划。此参数不授予执行权。角色和模型单例中均不保存文档、任务编号或执行状态。
 
 1. [项目经理](../roles/prompts/project_manager.py)只读生成 [RequirementAnalysis](work_plan.py)。`goal` 和 `scope` 区分目标、范围、排除项及必须保留的行为。`reverse`、`counterexample`、`conflict`、`feasibility` 记录验证依据。只有 `verdict=ready`、依据完整、[验收案例](#需求验收案例)有效且 `questions` 为空才拆分。`clarify` 或 `blocked` 必须列明问题，分别返回 `clarify` 或 `unavailable`。
-2. 第二次只读调用根据文档和候选角色生成 [TaskBreakdown](work_plan.py)。每项只接受 `title`、`role`、`priority`、`dependsOn` 和 `acceptance`。任务数为 1 至 16，同角色标题不得重复。计划角色集合必须与宿主校验后的执行角色一致，不能增删角色或把只读角色转为写入。
+2. 新请求只含一个不可分交付物，且能在同一授权、环境下一次独立验收时，项目经理可用 `single_delivery` 建议开发角色与优先级。文档定稿后，宿主仅在核准角色恰为该开发角色与测试工程师时，用完整目标和验收条件建立开发项及依赖它的独立测试项。提示中重复的验收全文以 `acceptance_ref` 指向 `document.acceptance`。建议不写入文档，不授予权限。其余情况（包括旧格式、分阶段任务和澄清后的只读规划）仍由项目经理第二次只读调用拆分。两条路径均复用 [TaskBreakdown](work_plan.py) 的校验和调度。LangChain 继续负责角色调用，授权角色匹配与生成依赖由宿主执行。每项只接受 `title`、`role`、`priority`、`dependsOn` 和 `acceptance`。任务数为 1 至 16，同角色标题不得重复。计划角色集合必须与宿主校验后的执行角色一致，不能增删角色或把只读角色转为写入。
 3. 编号从 1 起对应原数组位置。前置编号须为不重复的整数，拒绝缺失、自依赖及环。复用标准库 `graphlib.TopologicalSorter` 释放就绪项，用 `heapq` 每步先选 P0、P1、P2，同级按原编号。`matches_roles` 拒绝缺失测试或测试先于任一开发项的调度顺序。旧计划保留原顺序，恢复时重新检查，避免把已有回执绑定到其他任务。
 4. [执行编排](plan_execution.py)按计划调用。任一测试未通过都不启动审查。测试全部通过后，审查员只读核对改动。每次通过只代表收到合规回执，入口还须核查实际产物和证据。`reuse_reviews` 按角色汇总所有轮次，完整回执只交给可信调用方，监测使用[脱敏进度](development_flow.py)。
 

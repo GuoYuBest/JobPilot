@@ -70,8 +70,22 @@ class AcceptanceCase(BaseModel):
 _CASE_LABELS = {"normal": "正常", "boundary": "边界", "failure": "失败"}
 
 
+Priority = Literal["P0", "P1", "P2"]
+
+
+class SingleDelivery(BaseModel):
+    """单一交付物的建议，不决定授权或执行角色。"""
+
+    model_config = _CONFIG
+    role: Literal[Role.FRONTEND_DEVELOPER, Role.BACKEND_DEVELOPER]
+    priority: Priority
+
+
 class RequirementAnalysis(_RequirementFields[tuple[AcceptanceCase, ...]]):
     """只校验新生成的分析，不用新规则重新解释已保存的需求。"""
+
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+    single_delivery: SingleDelivery | None = Field(default_factory=lambda: None)
 
     @model_validator(mode="after")
     def validate_cases(self) -> Self:
@@ -85,7 +99,7 @@ class RequirementAnalysis(_RequirementFields[tuple[AcceptanceCase, ...]]):
 
     def to_document(self) -> RequirementDocument:
         """每个案例只保存一份。完整验收文本沿用原有长度和依据校验，禁止截断。"""
-        fields = self.model_dump(exclude={"acceptance"})
+        fields = self.model_dump(exclude={"acceptance", "single_delivery"})
         fields["acceptance"] = "\n".join(
             f"{index}. [{_CASE_LABELS[case.kind]}] {case.when} → {case.expected}"
             for index, case in enumerate(self.acceptance, 1)
@@ -99,7 +113,7 @@ class WorkTask(BaseModel):
     model_config = ConfigDict(**_CONFIG, str_min_length=1, serialize_by_alias=True)
     title: str
     role: Role
-    priority: Literal["P0", "P1", "P2"]
+    priority: Priority
     depends_on: tuple[int, ...] = Field(alias="dependsOn")
     acceptance: str
 
@@ -109,6 +123,32 @@ class TaskBreakdown(BaseModel):
 
     model_config = _CONFIG
     tasks: tuple[WorkTask, ...] = Field(min_length=1, max_length=MAX_TASKS)
+
+    @classmethod
+    def from_single_delivery(
+        cls, document: RequirementDocument, suggestion: SingleDelivery, roles: tuple[Role, ...]
+    ) -> Self | None:
+        """只在单项开发与独立测试恰好匹配已核准角色时沿用完整验收条件。"""
+        if document.verdict != "ready" or set(roles) != {suggestion.role, Role.TEST_ENGINEER}:
+            return None
+        return cls(
+            tasks=(
+                WorkTask(
+                    title=document.goal,
+                    role=suggestion.role,
+                    priority=suggestion.priority,
+                    dependsOn=(),
+                    acceptance=document.acceptance,
+                ),
+                WorkTask(
+                    title="独立验证全部验收条件并检查回归",
+                    role=Role.TEST_ENGINEER,
+                    priority=suggestion.priority,
+                    dependsOn=(1,),
+                    acceptance=document.acceptance,
+                ),
+            )
+        )
 
     @property
     def developer_ids(self) -> tuple[int, ...]:

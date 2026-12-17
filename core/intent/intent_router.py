@@ -320,12 +320,15 @@ def _dispatch_roles(
                 return finish("error", "原计划缺少授权角色或独立测试依据，已停止。")
             flow.restore(saved, needs_review=needs_review, prepare_only=prepare_only)
             try:
+                suggestion = None
                 if document is None or document.verdict != "ready":
                     flow.start_analysis(prepare_only=prepare_only)
                     analysis = RequirementAnalysis.model_validate_json(
                         invoke(Role.PROJECT_MANAGER, "document")
                     )
                     document = analysis.to_document()
+                    if not prepare_only and saved.document is None:
+                        suggestion = analysis.single_delivery
                     if recorder:
                         recorder.save(
                             document=document,
@@ -347,13 +350,19 @@ def _dispatch_roles(
                         document.questions,
                     )
                 if plan is None:
-                    proposal = TaskBreakdown.model_validate_json(
-                        invoke(
-                            Role.PROJECT_MANAGER,
-                            "breakdown",
-                            {"document": document.model_dump(), "roles": roles},
-                        )
+                    proposal = (
+                        TaskBreakdown.from_single_delivery(document, suggestion, roles)
+                        if suggestion
+                        else None
                     )
+                    if proposal is None:
+                        proposal = TaskBreakdown.model_validate_json(
+                            invoke(
+                                Role.PROJECT_MANAGER,
+                                "breakdown",
+                                {"document": document.model_dump(), "roles": roles},
+                            )
+                        )
                     if not proposal.matches_roles(roles):
                         raise ValueError("计划与本轮角色范围或独立测试顺序不一致")
                     plan = proposal

@@ -2681,6 +2681,61 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
     assert "演示数据已有城市字段" not in logs
 
 
+@pytest.mark.parametrize("matches", [True, False])
+def test_single_delivery_requires_matching_roles_and_keeps_independent_checks(
+    cli: Mock, matches: bool
+) -> None:
+    role = Role.BACKEND_DEVELOPER
+    suggestion = {"role": role if matches else Role.FRONTEND_DEVELOPER, "priority": "P0"}
+    goal = "导出模块校验记录数量"
+    document = {
+        "verdict": "ready",
+        "goal": goal,
+        "scope": "可补充测试，保留现有接口",
+        "acceptance": [
+            {"kind": "normal", "when": "两条记录", "expected": "导出两条"},
+            {"kind": "boundary", "when": "没有记录", "expected": "只输出标题"},
+        ],
+        "questions": "",
+        "reverse": "未校验数量可能遗漏记录",
+        "counterexample": "空列表也需标题",
+        "conflict": "不改变返回类型",
+        "feasibility": "导出模块已有数量检查入口",
+        "single_delivery": suggestion,
+    }
+    fallback = _development_plan({**_BACKEND_TASK, "title": goal, "acceptance": "校验导出数量"})
+    _set_replies(
+        cli,
+        _decision("execution", role),
+        json.dumps(document),
+        *([] if matches else [fallback]),
+        _completed("完成"),
+        _PASSED,
+        _AUDIT,
+    )
+    result = run_development(ChatRequest(text=goal), execute=True)
+    assert result.status == "routed" and result.request_id and result.document and result.breakdown
+    assert "single_delivery" not in result.document.model_dump()
+    developer, tester = result.breakdown.tasks
+    assert developer.role == role and tester.role == Role.TEST_ENGINEER
+    assert tester.depends_on == (1,) and not developer.depends_on
+    _assert_permissions(
+        cli, ["read-only"] * (2 if matches else 3) + ["workspace-write"] * 2 + ["read-only"]
+    )
+    prompts = [call.kwargs["input"].decode() for call in cli.call_args_list]
+    assert "single_delivery" in prompts[1]
+    assert "未跟踪测试" in prompts[-2] and "未跟踪测试" not in prompts[-1]
+    if matches:
+        assert developer.priority == tester.priority == "P0"
+        assert developer.acceptance == tester.acceptance == result.document.acceptance
+        for prompt in prompts[-3:]:
+            assert prompt.count("只输出标题") == 1
+            assert '"acceptance_ref": "document.acceptance"' in prompt
+    else:
+        assert "不得把可选新增用例改为必须另建测试" in prompts[2]
+        assert developer.acceptance == "校验导出数量"
+
+
 def test_grouped_delivery_preserves_acceptance_with_fewer_developer_calls(
     cli: Mock, tmp_path: Path
 ) -> None:

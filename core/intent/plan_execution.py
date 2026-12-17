@@ -169,7 +169,7 @@ def _next_step(state: TaskState, plan: TaskBreakdown) -> tuple[Role, Step, dict[
         latest = _latest_handoffs(state, plan)
         criteria = {state.document.acceptance: "document.acceptance"}
         if number is not None:
-            criteria[plan.tasks[number - 1].acceptance] = "task.acceptance"
+            criteria.setdefault(plan.tasks[number - 1].acceptance, "task.acceptance")
         development = []
         for i in plan.developer_ids:
             item = plan.tasks[i - 1]
@@ -185,7 +185,11 @@ def _next_step(state: TaskState, plan: TaskBreakdown) -> tuple[Role, Step, dict[
     if number is None:
         return Role.CODE_REVIEWER, "review", material
     task = plan.tasks[number - 1]
-    material.update(id=number, task=task.model_dump(by_alias=True))
+    task_data = task.model_dump(by_alias=True)
+    if task.acceptance == state.document.acceptance:
+        del task_data["acceptance"]
+        task_data["acceptance_ref"] = "document.acceptance"
+    material.update(id=number, task=task_data)
     if task.role in DEVELOPERS:
         _add_development_context(material, state, plan, number)
     if state.pending_fixes:
