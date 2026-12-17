@@ -3,7 +3,8 @@ import { Fragment, useEffect, useState } from 'react'
 import { ratio } from './evaluation'
 import { duration } from './labels'
 import { type Arm, compareCases, hasResults, type Picks, readPicks, resolvePicks, savePicks } from './swe-comparison'
-import { cacheStats } from './swe-cache'
+import { cacheRoles, cacheStats } from './swe-cache'
+import { stageLabels, statusLabels, timingLabels, toolLabels } from './swe-tools'
 import {
   isJudged, type Outcome, pairedCases, readSwe, stageMeans, summarize, type SweCase, type SweReport,
 } from './swe-report'
@@ -33,6 +34,44 @@ function Metric({ value, base, time = false, percent = false }: {
   </span>
 }
 
+function ToolTrace({ outcome }: { outcome: Outcome }) {
+  const [open, setOpen] = useState(false)
+  const turns = outcome.tool_trace
+  if (!turns) return <div className="swe-cost">报告未提供工具明细</div>
+  const responses = turns.reduce((sum, turn) => sum + turn.responses.length, 0)
+  return <details onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>工具明细 · {responses} 次响应 · {outcome.tool_counts?.total} 次工具调用 <ChevronDown size={14} /></summary>
+    {open && <>
+      <p className="swe-cost">响应耗时按用量更新间隔统计。工具可能并行，耗时不累加。返回文本按 UTF-8 计字节，估算值不另加到实际 Token。— 表示缺测。</p>
+      <div className="swe-trace" tabIndex={0}>
+        <table aria-label="逐响应工具明细">
+          <thead><tr><th>工具与操作</th><th>独立耗时</th><th>返回大小</th><th>估算 Token</th></tr></thead>
+          {turns.map((turn, i) => turn.responses.map((response, j) => <tbody key={i + ':' + j}>
+            <tr><th scope="rowgroup" colSpan={4}>
+              <b>{cacheRoles[turn.role]} · 调用 {i + 1} · 响应 {j + 1}</b>
+              {' · '}{stageLabels[response.stage]} · {duration(response.elapsed_ms)}
+              <span>实际 Token　输入 {number(response.input_tokens)} · 其中缓存 {number(response.cached_input_tokens)}
+                {' · '}输出 {number(response.output_tokens)}</span>
+            </th></tr>
+            {response.tools.map((tool, k) => <tr key={k}>
+              <td>{toolLabels[tool.kind]} · {statusLabels[tool.status]}
+                <span>{tool.stages.map(stage => stageLabels[stage]).join('、')}{tool.actions.length > 0
+                  && ' · ' + tool.actions.join('、')}</span>
+              </td>
+              <td title={tool.elapsed_ms == null ? undefined : tool.elapsed_ms + ' ms'}>
+                {duration(tool.elapsed_ms ?? undefined)}{tool.timing && <span>{timingLabels[tool.timing]}</span>}
+              </td>
+              <td>{tool.output_bytes == null ? '—' : <>{number(tool.output_bytes)} B
+                <span>{number(tool.output_chars)} 字符</span></>}</td>
+              <td>{number(tool.estimated_tokens)}</td>
+            </tr>)}
+          </tbody>))}
+        </table>
+      </div>
+    </>}
+  </details>
+}
+
 function Results({ item, outcome, reference }: {
   item: SweCase; outcome: Outcome | null; reference?: Outcome | null
 }) {
@@ -58,6 +97,7 @@ function Results({ item, outcome, reference }: {
         查看请求 <ExternalLink size={12} />
       </a>}
     </div>
+    <ToolTrace outcome={outcome} />
   </div>
 }
 
@@ -238,7 +278,7 @@ function Comparison({ reports, picks, setPicks }: ComparisonProps) {
         </div>
         {sides.map(side => item.absent === columns[side].key
           ? <div className="swe-wait" key={side}>此轮无同版本题目</div>
-          : <Results key={side} item={item} outcome={item[side]}
+          : <Results key={side + ':' + columns[side].report?.id} item={item} outcome={item[side]}
             reference={side === 'platform' ? item.direct : null} />)}
       </article>)}
     </section>

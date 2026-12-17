@@ -1,7 +1,7 @@
 import { roles } from './labels.ts'
 import { isObject } from './workflow.ts'
 
-const cacheRoles = {
+export const cacheRoles = {
   direct: 'Codex 直连', intent: '意图识别', project_manager: roles.project_manager,
   backend_developer: roles.backend_developer, frontend_developer: roles.frontend_developer,
   test_engineer: roles.test_engineer, code_reviewer: roles.code_reviewer, unknown: '角色未知',
@@ -18,16 +18,18 @@ export type CacheCall = {
 export const count = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 
+export const validRole = (role: unknown, side: 'direct' | 'platform'): role is CacheCall['role'] =>
+  typeof role === 'string' && Object.hasOwn(cacheRoles, role) && (role === 'direct') === (side === 'direct')
+
 type Usage = Pick<CacheCall, 'responses' | 'input_tokens' | 'cached_input_tokens'> & { elapsed_ms: number }
 
-export function validCacheCalls(raw: unknown, stages: Usage[] | null | undefined, side: 'direct' | 'platform') {
+export function validCacheCalls(raw: unknown, stages: Usage[] | null | undefined, side: 'direct' | 'platform'):
+  raw is CacheCall[] | null | undefined {
   if (raw == null) return true
   if (!stages || !Array.isArray(raw) || !raw.length || raw.length > 64) return false
   let ms = 0, responses = 0, input = 0, cached = 0, longest = 0
   for (const call of raw) {
-    if (!isObject(call) || Object.keys(call).length !== 11
-      || typeof call.role !== 'string' || !Object.hasOwn(cacheRoles, call.role)
-      || (call.role === 'direct') !== (side === 'direct')) return false
+    if (!isObject(call) || Object.keys(call).length !== 11 || !validRole(call.role, side)) return false
     const { first_input_tokens: first, first_cached_input_tokens: hit, input_tokens: total,
       cached_input_tokens: read, cache_write_input_tokens: written, prompt_chars: chars,
       prefix_chars: prefix, repeated_chars: repeated } = call

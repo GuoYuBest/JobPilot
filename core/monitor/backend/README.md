@@ -60,6 +60,14 @@
 
 每侧可选 `tool_counts`。缺失或 `null` 表示工具计数未知，序列化时省略，保留旧报告摘要。提供计数时必须有完整 `stages`。复用 Pydantic 的严格记录和非负安全整数校验，六个字段均必填，不接受额外字段。`total` 是去重后的实际工具调用次数，`search`、`read`、`edit`、`verify`、`other` 分别统计涉及检索、阅读、修改、验证、其他操作的调用次数。同一次调用在每类最多计一次，可以同时计入多类，包括 `other`。任一分类计数不得超过总数，各类之和不得小于总数。全部为零代表已确认没有工具调用。LangChain 回调和模型响应次数不能推算 CLI 工具次数，两者没有固定大小关系。
 
+直连和工作台采用相同的 `tool_trace` 结构。每题每侧可选，缺失或 `null` 表示没有完整明细，序列化时省略。提供明细时须有 `stages` 和 `tool_counts`。以下各层字段均必填，拒绝额外字段。次数、耗时、大小和用量均为非负安全整数，允许为空的字段用 `null` 表示未知。
+
+- 每组明细按模型调用顺序包含 1 至 64 个 [ToolTurn](swe_api.py)。`role` 与缓存调用角色相同，直连仅允许 `direct`，工作台只允许开发角色、`intent` 或 `unknown`。每次调用的 `responses` 按响应顺序包含 1 至 1024 项，每题每侧最多 2048 次响应和 2048 次工具调用。
+- 每次响应记录 `stage`、`elapsed_ms`、`input_tokens`、`cached_input_tokens`、`output_tokens` 和 `tools`。缓存不得超过输入。各阶段的响应次数、耗时和三项 Token 分别与阶段汇总相符。有 `cache_calls` 时逐次核对角色、响应次数、输入与缓存合计，以及首次响应的耗时、输入和缓存。
+- `tools` 每次响应含 0 至 256 项。`kind` 限 `commandExecution`、`fileChange`、`mcpToolCall`、`dynamicToolCall`、`webSearch`、`collabAgentToolCall`。`stages` 是上述五类工具中不重复的非空子集。复用[计量分类](../../development/swe_tools.py)核对响应，空工具列表对应 `final`，涉及多类对应 `mixed`，单类对应本类。按每个工具计一次总数和一次所属各类，核对 `tool_counts`。
+- 仅命令的 `actions` 可包含最多三个互异的[固定操作标签](../../logger/command_labels.py)，其他工具必须传空数组。`status` 限 `completed`、`failed`、`declined`、`unknown`、`incomplete`。工具的 `elapsed_ms` 与 `timing` 一起提供或一起为空，`reported` 表示协议耗时，`observed` 表示观察到的起止间隔。工具耗时可能重叠，不能累加到响应耗时。
+- `output_bytes`、`output_chars` 和 `estimated_tokens` 一起为空或一起提供。UTF-8 字节数为字符数的一至四倍，空文本三项为零，非空文本估算值为正。估算沿用采集端的 LangChain `count_tokens_approximately`，扣除空消息开销，只表示可见返回文本的估算量，不计入模型实际 Token。接口不接收命令原文、参数或工具返回正文。
+
 同源 `GET /api/swe` 读取开发日志目录的 `swe-latest.json`，不接受查询参数或启动评测。未生成时返回 `{"report": null}`，成功时 `report` 为 [SweReport](swe_api.py)，损坏或不可访问时返回 503。报告含任务说明、Git 版本、验收及回归基数、双方状态、通过数、耗时、用量和简短理由。未执行的一侧为 `null`，用量缺失也为 `null`。只有两组测试全部通过才能报告已解决。仅写入可公开给本机页面的脱敏说明，不包含模型原文或测试日志。
 
 每侧可选 `cache_calls` 按调用顺序包含 1 至 64 项 [CacheCall](swe_api.py)。复用 Pydantic 严格校验角色、首响、后续缓存与阶段合计。缺少写入量或字符计数用 `null`，不暴露正文。旧报告可附加同目录 `swe-cache-<摘要>.json`。摘要为原报告 `model_dump_json()` 的 UTF-8 SHA-256。仅在全部缺失时，按题目顺序、直连后工作台、跳过无阶段侧读取调用数组。离线补充须先对齐逐响应记录和各角色事件，禁止按顺序猜测角色。附件限 128 KiB，历史读取优先原报告并共用 16 MiB 上限。损坏附件只记录警告，原报告与成绩不变。

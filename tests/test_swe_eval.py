@@ -126,6 +126,54 @@ def test_grade_requires_both_groups(prepared: Path, fix: bool, keep: bool, expec
     assert read_swe_history(prepared / "logs").reports[0].cases[0].direct == result
 
 
+def test_both_arms_publish_the_same_tool_metrics(prepared: Path) -> None:
+    def collect(role: str) -> tuple[int, int]:
+        meter = start_meter(role)
+        for index in range(400):
+            item = dict(
+                id=str(index),
+                type="commandExecution",
+                command="git diff private-path",
+                durationMs=5,
+                aggregatedOutput="private-output",
+                exitCode=0,
+            )
+            meter.observe("item/completed", {"item": item})
+            n = index + 1
+            total = dict(inputTokens=10 * n, cachedInputTokens=3 * n, outputTokens=n)
+            meter.observe("thread/tokenUsage/updated", {"tokenUsage": {"total": total}})
+        return 4000, 400
+
+    def respond(text: str, *, execute: bool) -> RouteResult:
+        collect("backend_developer")
+        return RouteResult(status="clarify", message="等待", request_id=_RID)
+
+    with (
+        patch.object(swe_trial, "_direct", side_effect=lambda *_: collect("direct")),
+        patch.object(swe_trial, "extract_patch", return_value=b"patch"),
+        patch.object(swe_trial, "run_development", side_effect=respond),
+        patch.object(swe_trial, "_tokens", return_value=(4000, 400)),
+        patch.object(swe_trial, "get_development_task", return_value=None),
+        patch.object(swe_eval, "checks", return_value={"fix": True, "keep": True}),
+    ):
+        for arm in ("direct", "platform"):
+            dest = prepared / ("JP-001-" + arm)
+            swe_trial.attempt(_TASK, _BASE, _MODEL, arm, dest)
+            assert (dest / "receipt.json").stat().st_size > 65536
+        report = swe_eval.publish(prepared, prepared / "logs")
+        row = report.cases[0]
+        assert row.direct and row.direct.tool_trace and row.platform and row.platform.tool_trace
+        left, right = row.direct.tool_trace[0], row.platform.tool_trace[0]
+        assert left.role == "direct" and right.role == "backend_developer"
+        assert [r.tools for r in left.responses] == [r.tools for r in right.responses]
+        assert "private-" not in report.model_dump_json()
+        assert read_swe_history(prepared / "logs").reports == [report]
+        with patch.object(swe_eval, "_REPORT_BYTES", 65536):
+            small = swe_eval.publish(prepared, prepared / "logs").cases[0]
+        assert small.direct and not small.direct.tool_trace and small.direct.tool_counts
+        assert small.platform and not small.platform.tool_trace and small.platform.tool_counts
+
+
 def test_import_only_trusted_legacy_report(prepared: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     logs = prepared / "logs"
     report = prepared / "report.json"

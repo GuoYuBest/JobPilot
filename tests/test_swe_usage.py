@@ -426,6 +426,123 @@ def test_tool_ids_scoped_to_call_and_official_actions_counted(tmp_path: Path) ->
     assert receipt.tool_counts and receipt.tool_counts.model_dump() == dict(
         total=2, search=2, read=2, edit=0, verify=0, other=0
     )
+    assert receipt.tool_trace
+    assert [turn.role for turn in receipt.tool_trace] == [m.role for m in meters]
+    assert all(len(turn.responses[0].tools) == 1 for turn in receipt.tool_trace)
+
+
+@pytest.mark.parametrize("role", ["direct", "backend_developer"])
+def test_response_tools_follow_start_despite_late_parallel_completion(
+    tmp_path: Path, role: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 0
+    monkeypatch.setattr("core.development.swe_usage.perf_counter_ns", lambda: now)
+    meter = TurnMeter(role)
+    command = dict(id="private-id", type="commandExecution", command="rg private-arg")
+    edit = dict(id="private-edit", type="fileChange", changes=[{"diff": "private-diff"}])
+    meter.observe("item/started", {"item": command})
+    now = 3_000_000
+    meter.observe("item/started", {"item": edit})
+    _report(meter, 20, 4, 2)
+    _report(meter, 20, 4, 2)
+    now = 9_000_000
+    meter.observe("item/completed", {"item": dict(edit, status="completed")})
+    now = 12_000_000
+    text = "private-中😊"
+    meter.observe(
+        "item/completed", {"item": dict(command, durationMs=7, exitCode=1, aggregatedOutput=text)}
+    )
+    meter.observe("item/completed", {"item": dict(command, durationMs=1, aggregatedOutput="")})
+    _report(meter, 30, 8, 4)
+    result = _receipt()
+    _record_stages(result, [meter], tmp_path)
+    assert result.tool_trace and result.tool_counts and result.tool_counts.total == 2
+    first, last = result.tool_trace[0].responses
+    assert first.stage == "mixed" and last.stage == "final" and not last.tools
+    assert first.input_tokens == 20 and last.input_tokens == 10
+    search, change = first.tools
+    assert search.actions == ["rg"] and search.stages == ["search"]
+    assert (search.status, search.elapsed_ms, search.timing) == ("failed", 7, "reported")
+    assert (search.output_chars, search.output_bytes, search.estimated_tokens) == (10, 15, 3)
+    assert (change.status, change.elapsed_ms, change.timing) == ("completed", 6, "observed")
+    assert change.output_chars is change.output_bytes is change.estimated_tokens is None
+    assert "private-" not in result.model_dump_json() + (tmp_path / "usage.json").read_text()
+    assert TrialReceipt.model_validate_json(result.model_dump_json()) == result
+
+
+def test_unobserved_empty_and_structured_tool_output(tmp_path: Path) -> None:
+    meter = TurnMeter("direct")
+    items: list[dict[str, Any]] = [
+        dict(type="commandExecution", durationMs=0, aggregatedOutput="", exitCode=0),
+        dict(type="commandExecution", durationMs=True, status="declined"),
+        dict(type="mcpToolCall", result={"content": [{"type": "text", "text": "中文"}]}),
+        dict(type="dynamicToolCall", contentItems=[{"type": "inputText", "text": "demo"}]),
+        dict(type="dynamicToolCall", contentItems=[{"type": "inputImage", "imageUrl": "private"}]),
+        dict(type="webSearch", results=[1, 2]),
+        dict(type="collabAgentToolCall", agentsStates={"private": "private"}),
+    ]
+    for index, item in enumerate(items):
+        meter.observe("item/completed", {"item": dict(item, id=str(index))})
+    meter.observe("item/started", {"item": dict(type="fileChange", id="x")})
+    _report(meter, 30, 8, 4)
+    result = _receipt()
+    _record_stages(result, [meter], tmp_path)
+    assert result.tool_trace
+    tools = result.tool_trace[0].responses[0].tools
+    assert [tool.output_bytes for tool in tools] == [0, None, 6, 4, None, 5, None, None]
+    assert tools[0].estimated_tokens == tools[0].elapsed_ms == 0
+    assert tools[1].status == "declined" and tools[1].timing is None and tools[1].elapsed_ms is None
+    assert tools[-1].status == "incomplete" and "private" not in result.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    ("kind", "payload"),
+    [
+        (
+            "mcpToolCall",
+            {
+                "result": {
+                    "content": [
+                        {"type": "image", "data": "private"},
+                        {"type": "text", "text": "abc"},
+                    ]
+                }
+            },
+        ),
+        (
+            "dynamicToolCall",
+            {
+                "contentItems": [
+                    {"type": "inputText", "text": "abc"},
+                    {"type": "inputAudio", "audioUrl": "private"},
+                ]
+            },
+        ),
+    ],
+)
+def test_count_only_visible_text_and_prioritize_error(
+    tmp_path: Path, kind: str, payload: dict[str, Any]
+) -> None:
+    meter = TurnMeter("direct")
+    item = dict(payload, id="x", type=kind, status="completed", error={"message": "private"})
+    meter.observe("item/completed", {"item": item})
+    _report(meter, 30, 8, 4)
+    result = _receipt()
+    _record_stages(result, [meter], tmp_path)
+    assert result.tool_trace
+    tool = result.tool_trace[0].responses[0].tools[0]
+    assert (tool.output_bytes, tool.output_chars, tool.estimated_tokens) == (3, 3, 1)
+    assert tool.status == "failed" and "private" not in result.model_dump_json()
+
+
+def test_unreliable_usage_does_not_invent_tool_association(tmp_path: Path) -> None:
+    meter = TurnMeter("direct")
+    _report(meter, 10, 2, 1)
+    meter.observe("item/completed", {"item": dict(type="fileChange", id="x")})
+    _observe_counts(meter, (30, 8, 4), (12, 5, 2))
+    result = _receipt()
+    _record_stages(result, [meter], tmp_path)
+    assert result.tool_trace is None and result.tool_counts and result.tool_counts.edit == 1
 
 
 @pytest.mark.parametrize("missing", [True, False])
@@ -439,6 +556,7 @@ def test_unidentified_tool_is_not_zero_and_preserves_stages(tmp_path: Path, miss
     assert receipt.stages and receipt.cache_calls
     if missing:
         assert "tool_counts" not in receipt.model_dump()
+        assert "tool_trace" not in receipt.model_dump()
     else:
         assert receipt.tool_counts and not any(receipt.tool_counts.model_dump().values())
 

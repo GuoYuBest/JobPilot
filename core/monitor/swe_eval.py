@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -15,6 +16,7 @@ from core.logger.llm_log import get_llm_log_directory
 
 from .backend.json_snapshot import read_snapshot
 from .backend.swe_api import (
+    _REPORT_BYTES,
     ARCHIVE_PREFIX,
     REPORT_NAME,
     ROUND_ID,
@@ -24,10 +26,9 @@ from .backend.swe_api import (
     load_report,
 )
 from .swe_dataset import TASKS, Task, base_commit, checks
-from .swe_trial import Arm, TrialReceipt, attempt
+from .swe_trial import RECEIPT_BYTES, Arm, TrialReceipt, attempt
 
 _OUTPUT = Path(__file__).resolve().parents[2] / "output/tests"
-_RECEIPT_BYTES = 64 * 1024
 _ERRORS = (ValueError, OSError, RuntimeError, subprocess.SubprocessError)
 
 
@@ -99,12 +100,12 @@ def evaluate(task: Task, base: str, old: dict[str, bool], folder: Path, arm: Arm
     dest = folder / (task.id + "-" + arm)
     if not dest.exists():
         return None
-    receipt = TrialReceipt.model_validate_json(read_snapshot(dest / "receipt.json", _RECEIPT_BYTES))
+    receipt = TrialReceipt.model_validate_json(read_snapshot(dest / "receipt.json", RECEIPT_BYTES))
     if (dest / "continuation").exists():
         dest = dest / "continuation"
         first = receipt
         receipt = TrialReceipt.model_validate_json(
-            read_snapshot(dest / "receipt.json", _RECEIPT_BYTES)
+            read_snapshot(dest / "receipt.json", RECEIPT_BYTES)
         )
         if (
             arm != "platform"
@@ -183,7 +184,17 @@ def publish(folder: Path, directory: Path) -> SweReport:
         case.platform = evaluate(task, case.base, baseline[task.id], folder, "platform")
     data.created = datetime.now(UTC).isoformat()
     report = SweReport.model_validate(data.model_dump())
-    raw = report.model_dump_json(indent=2)
+    raw = report.model_dump_json()
+    if len(raw.encode()) > _REPORT_BYTES:
+        # 不让附加诊断挤掉可读取的成绩，完整工具明细仍保存在各侧回执。
+        for row in report.cases:
+            for result in (row.direct, row.platform):
+                if result is not None:
+                    result.tool_trace = None
+        raw = report.model_dump_json()
+        if len(raw.encode()) > _REPORT_BYTES:
+            raise ValueError("评测报告超过读取上限")
+        print("报告超限，工具明细仅保留在各题回执中。", file=sys.stderr)
     _write_report(folder / "report.json", raw)
     _write_report(_archive_path(directory, report), raw)
     _write_report(directory / REPORT_NAME, raw)
@@ -225,7 +236,7 @@ def main() -> None:
         if args.resume_access:
             rid, rev = args.resume_access
             last = TrialReceipt.model_validate_json(
-                read_snapshot(dest / "receipt.json", _RECEIPT_BYTES)
+                read_snapshot(dest / "receipt.json", RECEIPT_BYTES)
             )
             if args.arm != "platform" or last.status != "blocked" or last.request_id != rid:
                 parser.error("不匹配原受阻请求")

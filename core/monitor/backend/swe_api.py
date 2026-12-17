@@ -3,6 +3,7 @@
 import hashlib
 import logging
 import re
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal, Self
@@ -10,8 +11,16 @@ from typing import Annotated, Literal, Self
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from core.development.swe_usage import StageName
+from core.development.swe_tools import (
+    StageName,
+    Timing,
+    ToolKind,
+    ToolStage,
+    ToolStatus,
+    response_stage,
+)
 from core.development.task_store import TASK_ID_PATTERN
+from core.logger.command_labels import is_command_action
 from core.roles import Role
 
 from .json_body import parse_unique_json
@@ -34,12 +43,21 @@ class _Record(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
 
 
-class Stage(_Record):
+class _Usage(_Record):
     stage: StageName
     elapsed_ms: _Count
     input_tokens: _Count
     cached_input_tokens: _Count
     output_tokens: _Count
+
+    @model_validator(mode="after")
+    def _validate_input(self) -> Self:
+        if self.cached_input_tokens > self.input_tokens:
+            raise ValueError("缓存输入超过总输入")
+        return self
+
+
+class Stage(_Usage):
     responses: int = Field(ge=1, le=2**53 - 1)
 
 
@@ -61,8 +79,71 @@ class ToolCounts(_Record):
         return self
 
 
-class CacheCall(_Record):
+class _Call(_Record):
     role: str
+
+    @field_validator("role")
+    @classmethod
+    def _validate_role(cls, value: str) -> str:
+        if value not in (*Role, "direct", "intent", "unknown"):
+            raise ValueError("调用角色无效")
+        return value
+
+
+class ToolDetail(_Record):
+    """单个工具的固定标签和计量，不接收原始命令、参数或返回内容。"""
+
+    kind: ToolKind
+    stages: list[ToolStage] = Field(min_length=1, max_length=5)
+    actions: list[str] = Field(max_length=3)
+    status: ToolStatus
+    elapsed_ms: _Count | None
+    timing: Timing | None
+    output_bytes: _Count | None
+    output_chars: _Count | None
+    estimated_tokens: _Count | None
+
+    @model_validator(mode="after")
+    def _validate_detail(self) -> Self:
+        if len(set(self.stages)) != len(self.stages):
+            raise ValueError("工具分类重复")
+        if self.actions and (
+            self.kind != "commandExecution"
+            or len(set(self.actions)) != len(self.actions)
+            or any(
+                "、" in action or not is_command_action(action.partition(" ")[0], action)
+                for action in self.actions
+            )
+        ):
+            raise ValueError("工具操作标签无效")
+        if (self.elapsed_ms is None) != (self.timing is None):
+            raise ValueError("工具耗时和计时来源不符")
+        size, chars, tokens = self.output_bytes, self.output_chars, self.estimated_tokens
+        if size is None and chars is None and tokens is None:
+            return self
+        if size is None or chars is None or tokens is None:
+            raise ValueError("工具输出计量不完整")
+        if not chars <= size <= 4 * chars or (chars == 0) != (tokens == 0):
+            raise ValueError("工具输出大小与估算用量不符")
+        return self
+
+
+class ToolResponse(_Usage):
+    tools: list[ToolDetail] = Field(max_length=256)
+
+    @model_validator(mode="after")
+    def _validate_stage(self) -> Self:
+        stages = {stage for tool in self.tools for stage in tool.stages}
+        if self.stage != response_stage(stages):
+            raise ValueError("响应阶段与工具分类不符")
+        return self
+
+
+class ToolTurn(_Call):
+    responses: list[ToolResponse] = Field(min_length=1, max_length=1024)
+
+
+class CacheCall(_Call):
     responses: int = Field(ge=1, le=2**53 - 1)
     first_elapsed_ms: _Count
     first_input_tokens: _Count
@@ -74,12 +155,23 @@ class CacheCall(_Record):
     prefix_chars: _Count | None
     repeated_chars: _Count | None
 
+    def matches_turn(self, turn: ToolTurn) -> bool:
+        first = turn.responses[0]
+        return (
+            self.role == turn.role
+            and self.responses == len(turn.responses)
+            and self.first_elapsed_ms == first.elapsed_ms
+            and self.first_input_tokens == first.input_tokens
+            and self.first_cached_input_tokens == first.cached_input_tokens
+            and self.input_tokens == sum(row.input_tokens for row in turn.responses)
+            and self.cached_input_tokens == sum(row.cached_input_tokens for row in turn.responses)
+        )
+
     @model_validator(mode="after")
     def _validate_call(self) -> Self:
         later = self.input_tokens - self.first_input_tokens
         if (
-            self.role not in (*Role, "direct", "intent", "unknown")
-            or not 0 <= self.cached_input_tokens - self.first_cached_input_tokens <= later
+            not 0 <= self.cached_input_tokens - self.first_cached_input_tokens <= later
             or self.first_cached_input_tokens > self.first_input_tokens
             or (self.responses == 1 and later)
             or (self.cache_write_input_tokens or 0) > self.input_tokens
@@ -114,6 +206,9 @@ class Outcome(_Record):
         default=None, min_length=1, max_length=64, exclude_if=lambda v: v is None
     )
     tool_counts: ToolCounts | None = Field(default=None, exclude_if=lambda v: v is None)
+    tool_trace: list[ToolTurn] | None = Field(
+        default=None, min_length=1, max_length=64, exclude_if=lambda v: v is None
+    )
 
     @model_validator(mode="after")
     def _validate_stages(self) -> Self:
@@ -122,7 +217,6 @@ class Outcome(_Record):
             raise ValueError("工具调用计数缺少阶段用量")
         if rows is not None and (
             len({r.stage for r in rows}) != len(rows)
-            or any(r.cached_input_tokens > r.input_tokens for r in rows)
             or sum(r.elapsed_ms for r in rows) > self.elapsed_ms
             or sum(r.input_tokens for r in rows) != self.input_tokens
             or sum(r.output_tokens for r in rows) != self.output_tokens
@@ -150,6 +244,47 @@ class Outcome(_Record):
                 longest = max(longest, call.prompt_chars or 0)
         return self
 
+    @model_validator(mode="after")
+    def _validate_trace(self) -> Self:
+        trace = self.tool_trace
+        if trace is None:
+            return self
+        if not self.stages or not self.tool_counts:
+            raise ValueError("工具明细缺少阶段或工具计数")
+        if self.cache_calls and (
+            len(trace) != len(self.cache_calls)
+            or any(
+                not call.matches_turn(turn)
+                for call, turn in zip(self.cache_calls, trace, strict=True)
+            )
+        ):
+            raise ValueError("工具明细与缓存调用顺序或用量不符")
+        responses = [response for turn in trace for response in turn.responses]
+        if len(responses) > 2048 or sum(len(r.tools) for r in responses) > 2048:
+            raise ValueError("工具或响应明细过多")
+        grouped: defaultdict[StageName, list[ToolResponse]] = defaultdict(list)
+        counts: Counter[str] = Counter()
+        for response in responses:
+            grouped[response.stage].append(response)
+            counts["total"] += len(response.tools)
+            for tool in response.tools:
+                counts.update(tool.stages)
+        if set(grouped) != {s.stage for s in self.stages}:
+            raise ValueError("工具明细与阶段不符")
+        for stage in self.stages:
+            rows = grouped[stage.stage]
+            if (
+                len(rows) != stage.responses
+                or sum(r.elapsed_ms for r in rows) != stage.elapsed_ms
+                or sum(r.input_tokens for r in rows) != stage.input_tokens
+                or sum(r.cached_input_tokens for r in rows) != stage.cached_input_tokens
+                or sum(r.output_tokens for r in rows) != stage.output_tokens
+            ):
+                raise ValueError("工具明细与阶段用量不符")
+        if counts != Counter(self.tool_counts.model_dump()):
+            raise ValueError("工具明细与工具分类计数不符")
+        return self
+
 
 class SweCase(_Record):
     id: _Id
@@ -167,8 +302,9 @@ class SweCase(_Record):
         for is_direct, result in ((True, self.direct), (False, self.platform)):
             if result is None:
                 continue
-            if any((c.role == "direct") != is_direct for c in result.cache_calls or ()):
-                raise ValueError("缓存角色与作答入口不符")
+            for calls in (result.cache_calls, result.tool_trace):
+                if any((call.role == "direct") != is_direct for call in calls or ()):
+                    raise ValueError("调用角色与作答入口不符")
             if (result.fixed is not None and result.fixed > self.red) or (
                 result.retained is not None and result.retained > self.green
             ):

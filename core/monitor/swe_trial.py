@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from collections import Counter
+from dataclasses import asdict
 from pathlib import Path
 from time import perf_counter
 from typing import Literal, override
@@ -13,7 +14,7 @@ from typing import Literal, override
 from langchain_core.prompts import PromptTemplate
 from langchain_core.runnables import RunnableLambda
 from langsmith import tracing_context
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from backend.config import get_development_settings
 from core.development import ChatRequest, _run_development, run_development
@@ -36,6 +37,7 @@ from .backend.swe_api import CacheCall, Outcome, Stage, ToolCounts
 from .swe_dataset import TASKS, Task, base_commit, extract_patch, prepare
 
 type Arm = Literal["direct", "platform"]
+RECEIPT_BYTES = 1024 * 1024
 
 
 class TrialReceipt(Outcome):
@@ -155,6 +157,31 @@ def _resume_access(task: Task, root: Path, request_id: str, revision: int) -> Ro
     return _run_development(task.prompt, execute=True, session=session)
 
 
+def _record_tools(result: TrialReceipt, meters: list[TurnMeter]) -> None:
+    # 以既有响应下标分组。合并的用量通知、缺少编号等均不猜测对应关系。
+    if not result.tool_counts or not all(m.has_reliable_trace for m in meters):
+        return
+    trace = [
+        {
+            "role": meter.role,
+            "responses": [
+                {**sample._asdict(), "tools": [asdict(tool) for tool in tools]}
+                for sample, tools in zip(meter.samples, meter.response_tools, strict=True)
+            ],
+        }
+        for meter in meters
+    ]
+    try:
+        checked = TrialReceipt.model_validate({**result.model_dump(), "tool_trace": trace})
+        if len(checked.model_dump_json().encode()) <= RECEIPT_BYTES:
+            result.tool_trace = checked.tool_trace
+            return
+    except ValidationError:
+        print("工具明细未通过一致性检查，已保留原有成绩与计量。", file=sys.stderr)
+        return
+    print("工具明细超过回执大小限制，已保留原有成绩与计量。", file=sys.stderr)
+
+
 def _record_stages(result: TrialReceipt, meters: list[TurnMeter], dest: Path) -> None:
     if not meters or not all(m.is_complete for m in meters):
         return
@@ -208,6 +235,7 @@ def _record_stages(result: TrialReceipt, meters: list[TurnMeter], dest: Path) ->
             )
             for m in meters
         ]
+        _record_tools(result, meters)
         # 与 usage.json 和 cache_calls 按调用下标对应，任一缺测都不输出部分记录。
         parts = [m.parts._asdict() for m in meters if m.parts is not None]
         if len(parts) == len(meters):

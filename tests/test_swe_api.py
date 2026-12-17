@@ -16,6 +16,8 @@ from core.monitor.backend.swe_api import (
     SWE_PATH,
     Outcome,
     SweReport,
+    ToolDetail,
+    ToolResponse,
     read_swe_history,
 )
 
@@ -55,6 +57,218 @@ _STAGE = dict(
 )
 _MEASURED = dict(_RESULT, output_tokens=3, stages=[_STAGE])
 _TOOLS = dict(total=3, search=2, read=3, edit=0, verify=1, other=2)
+_DETAIL = dict(
+    kind="commandExecution",
+    stages=["search", "read"],
+    actions=["git grep", "Get-Content"],
+    status="completed",
+    elapsed_ms=6,
+    timing="reported",
+    output_bytes=10,
+    output_chars=4,
+    estimated_tokens=2,
+)
+_RESPONSE = {k: v for k, v in _STAGE.items() if k != "responses"} | {"tools": [_DETAIL]}
+_TURN = dict(role="backend_developer", responses=[_RESPONSE])
+_TRACED = dict(
+    _MEASURED,
+    tool_counts=dict(total=1, search=1, read=1, edit=0, verify=0, other=0),
+    tool_trace=[_TURN],
+)
+_CALL = dict(
+    role="backend_developer",
+    responses=1,
+    first_elapsed_ms=10,
+    first_input_tokens=30,
+    first_cached_input_tokens=12,
+    input_tokens=30,
+    cached_input_tokens=12,
+    cache_write_input_tokens=None,
+    prompt_chars=None,
+    prefix_chars=None,
+    repeated_chars=None,
+)
+
+
+def test_tool_trace_both_sides_and_redaction(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    direct = dict(_TRACED, request_id=None, tool_trace=[dict(_TURN, role="direct")])
+    platform = dict(_TRACED, cache_calls=[_CALL])
+    report = dict(_REPORT, cases=[dict(_CASE, direct=direct, platform=platform)])
+    file = tmp_path / REPORT_NAME
+    file.write_text(json.dumps(report), encoding="utf8")
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
+        assert client.get(SWE_PATH, headers=_HEADERS).json() == {"report": report}
+        assert client.get(SWE_HISTORY_PATH, headers=_HEADERS).json() == {
+            "reports": [report],
+            "skipped": 0,
+        }
+        file.write_text(
+            json.dumps(report).replace('"git grep"', '"git grep private-command"'),
+            encoding="utf8",
+        )
+        reply = client.get(SWE_PATH, headers=_HEADERS)
+        assert reply.status_code == 503 and "private-command" not in reply.text
+        assert client.get(SWE_HISTORY_PATH, headers=_HEADERS).json() == {
+            "reports": [],
+            "skipped": 1,
+        }
+    assert "private-command" not in caplog.text
+    for arm, wrong in (("direct", _TRACED), ("platform", direct)):
+        with pytest.raises(ValidationError):
+            SweReport.model_validate(dict(_REPORT, cases=[_CASE | {arm: wrong}]))
+
+
+def test_tool_trace_unknown_and_zero_are_distinct() -> None:
+    legacy = Outcome.model_validate(_MEASURED)
+    missing = Outcome.model_validate(dict(_MEASURED, tool_trace=None))
+    assert legacy.model_dump_json() == missing.model_dump_json()
+    assert "tool_trace" not in missing.model_dump()
+    zero = dict(
+        _MEASURED,
+        stages=[dict(_STAGE, stage="final")],
+        tool_counts=dict.fromkeys(_TOOLS, 0),
+        tool_trace=[dict(_TURN, responses=[dict(_RESPONSE, stage="final", tools=[])])],
+    )
+    assert Outcome.model_validate(zero).model_dump() == zero
+    for output in (None, 0):
+        detail = dict(
+            _DETAIL,
+            kind="fileChange",
+            stages=["edit"],
+            actions=[],
+            elapsed_ms=None,
+            timing=None,
+            output_bytes=output,
+            output_chars=output,
+            estimated_tokens=output,
+        )
+        assert ToolDetail.model_validate(detail).model_dump() == detail
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(kind="private-tool"),
+        dict(kind="fileChange"),
+        dict(stages=[]),
+        dict(stages=["read", "read"]),
+        dict(stages=["mixed"]),
+        dict(actions=["git show", "git show"]),
+        dict(actions=["git grep、Get-Content"]),
+        dict(actions=["git grep private-command"]),
+        dict(actions=["git show", "cat", "rg", "Get-Content"]),
+        dict(status="private-status"),
+        dict(timing="estimated"),
+        dict(timing=None),
+        dict(elapsed_ms=None),
+        dict(elapsed_ms=True),
+        dict(output_chars=None),
+        dict(output_bytes=3),
+        dict(output_bytes=17),
+        dict(estimated_tokens=0),
+        dict(estimated_tokens=2**53),
+        dict(output_chars=0, output_bytes=0),
+        dict(output="private-output"),
+    ],
+)
+def test_tool_detail_rejects_untrusted_or_inconsistent_fields(change: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        ToolDetail.model_validate(_DETAIL | change)
+
+
+def test_tool_trace_fields_required_and_aggregates_consistent() -> None:
+    for key in _DETAIL:
+        with pytest.raises(ValidationError):
+            ToolDetail.model_validate({k: v for k, v in _DETAIL.items() if k != key})
+    for key in _RESPONSE:
+        with pytest.raises(ValidationError):
+            ToolResponse.model_validate({k: v for k, v in _RESPONSE.items() if k != key})
+    bad_responses: list[dict[str, object]] = [
+        dict(stage="read"),
+        dict(tools=[]),
+        dict(input_tokens=29),
+        dict(cached_input_tokens=13),
+        dict(output_tokens=1),
+        dict(elapsed_ms=9),
+        dict(command="private-command"),
+    ]
+    for change in bad_responses:
+        turn = dict(_TURN, responses=[_RESPONSE | change])
+        with pytest.raises(ValidationError):
+            Outcome.model_validate(dict(_TRACED, tool_trace=[turn]))
+    bad_records: list[dict[str, object]] = [
+        dict(tool_counts=None),
+        dict(tool_counts=_TOOLS),
+        dict(stages=None),
+        dict(stages=[dict(_STAGE, stage="edit")]),
+        dict(stages=[dict(_STAGE, responses=2)]),
+        dict(tool_trace=[]),
+        dict(tool_trace=[dict(_TURN, responses=[])]),
+        dict(tool_trace=[dict(_TURN, role="assistant")]),
+        dict(cache_calls=[dict(_CALL, role="project_manager")]),
+        dict(cache_calls=[dict(_CALL, first_elapsed_ms=1)]),
+    ]
+    for change in bad_records:
+        with pytest.raises(ValidationError):
+            Outcome.model_validate(_TRACED | change)
+
+
+def test_tool_trace_matches_each_turn_and_first_response() -> None:
+    first = dict(_RESPONSE, elapsed_ms=7, input_tokens=20, cached_input_tokens=8, output_tokens=2)
+    last = dict(_RESPONSE, elapsed_ms=3, input_tokens=10, cached_input_tokens=4, output_tokens=1)
+    turn = dict(_TURN, responses=[first, last])
+    call = dict(
+        _CALL, responses=2, first_elapsed_ms=7, first_input_tokens=20, first_cached_input_tokens=8
+    )
+    record = dict(
+        _MEASURED,
+        stages=[dict(_STAGE, responses=2)],
+        tool_counts=dict(total=2, search=2, read=2, edit=0, verify=0, other=0),
+        tool_trace=[turn],
+        cache_calls=[call],
+    )
+    assert Outcome.model_validate(record).model_dump() == record
+    for change in (dict(first_input_tokens=19), dict(first_cached_input_tokens=7)):
+        with pytest.raises(ValidationError):
+            Outcome.model_validate(dict(record, cache_calls=[call | change]))
+    with pytest.raises(ValidationError):
+        Outcome.model_validate(dict(record, tool_trace=[dict(turn, responses=[last, first])]))
+
+
+@pytest.mark.parametrize(
+    ("turns", "responses", "tools", "valid"),
+    [
+        (64, 1, 1, True),
+        (65, 1, 1, False),
+        (1, 1025, 1, False),
+        (2, 1024, 1, True),
+        (3, 683, 0, False),
+        (1, 8, 256, True),
+        (1, 1, 257, False),
+        (1, 9, 228, False),
+    ],
+)
+def test_tool_trace_limits(turns: int, responses: int, tools: int, valid: bool) -> None:
+    # 总量保持一致，单独验证每层的数量限制。
+    total = turns * responses * tools
+    stage = "mixed" if tools else "final"
+    usage = dict(stage=stage, elapsed_ms=0, input_tokens=0, cached_input_tokens=0, output_tokens=0)
+    row = dict(usage, tools=[_DETAIL] * tools)
+    record = dict(
+        _MEASURED,
+        input_tokens=0,
+        output_tokens=0,
+        stages=[dict(usage, responses=turns * responses)],
+        tool_counts=dict(total=total, search=total, read=total, edit=0, verify=0, other=0),
+        tool_trace=[dict(_TURN, responses=[row] * responses)] * turns,
+    )
+    if valid:
+        assert Outcome.model_validate(record).tool_trace
+    else:
+        with pytest.raises(ValidationError):
+            Outcome.model_validate(record)
 
 
 def test_tool_counts_distinguish_unknown_zero_and_overlapping_calls(tmp_path: Path) -> None:

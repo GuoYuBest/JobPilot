@@ -6,20 +6,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from os.path import commonprefix
 from time import perf_counter_ns
-from typing import Any, Literal, NamedTuple
+from typing import Any, NamedTuple
 
-from core.logger.command_labels import command_actions
-
-TOOL_TYPES = {
-    "commandExecution": "command_execution",
-    "fileChange": "file_change",
-    "mcpToolCall": "mcp_tool_call",
-    "dynamicToolCall": "dynamic_tool_call",
-    "webSearch": "web_search",
-    "collabAgentToolCall": "collab_tool_call",
-}
-
-type StageName = Literal["search", "read", "edit", "verify", "mixed", "other", "final"]
+from .swe_tools import TOOL_TYPES as TOOL_TYPES
+from .swe_tools import StageName as StageName
+from .swe_tools import ToolReading, ToolStage, response_stage
 
 
 class Sample(NamedTuple):
@@ -40,67 +31,6 @@ class _PromptParts(NamedTuple):
     schema_chars: int
 
 
-def _action_stage(action: str) -> StageName:
-    if action in {
-        "rg",
-        "rg --files",
-        "grep",
-        "Select-String",
-        "git grep",
-        "git ls-files",
-        "ls",
-        "Get-ChildItem",
-    }:
-        return "search"
-    if action in {
-        "Get-Content",
-        "cat",
-        "git show",
-        "git status",
-        "git diff",
-        "git log",
-        "Get-Item",
-        "Test-Path",
-        "Get-Location",
-    }:
-        return "read"
-    if action in {
-        "Set-Content",
-        "Add-Content",
-        "New-Item",
-        "Remove-Item",
-        "Move-Item",
-        "Copy-Item",
-    } or action.endswith("ruff format"):
-        return "edit"
-    if action.startswith(
-        ("npm run ", "npm test", "node --test", "tsc", "npx tsc", "git diff --check")
-    ) or (set(action.split()) & {"pytest", "mypy", "ruff"}):
-        return "verify"
-    return "other"
-
-
-def _stages(item: dict[str, Any]) -> set[StageName]:
-    kind = item.get("type")
-    if kind == "fileChange":
-        return {"edit"}
-    if kind == "webSearch":
-        return {"search"}
-    if kind == "commandExecution":
-        stages = {_action_stage(a) for a in command_actions(item.get("command"))}
-        actions = item.get("commandActions")
-        if isinstance(actions, list):
-            for action in actions:
-                if not isinstance(action, dict):
-                    continue
-                if action.get("type") == "read":
-                    stages.add("read")
-                elif action.get("type") in ("listFiles", "search"):
-                    stages.add("search")
-        return stages or {"other"}
-    return {"other"} if kind in TOOL_TYPES else set()
-
-
 class TurnMeter:
     """按轮差分线程累计用量。相同累计值的状态通知不切断区间。"""
 
@@ -118,8 +48,11 @@ class TurnMeter:
         self.has_reliable_first = True
         self.samples: list[Sample] = []
         self._last_ns = perf_counter_ns()
-        self._seen: set[str] = set()
-        self._pending: set[StageName] = set()
+        self._seen: dict[str, tuple[ToolReading, int]] = {}
+        self._pending: set[ToolStage] = set()
+        self._tools: list[ToolReading] = []
+        self.response_tools: list[list[ToolReading]] = []
+        self.has_reliable_trace = True
         self.tool_counts: Counter[str] | None = Counter()
         self._total = (0, 0, 0)
         self.is_valid = True
@@ -151,26 +84,42 @@ class TurnMeter:
         self._prior_writes = previous._reported_writes
         self._last_writes = previous._last_writes
 
+    def _observe_tool(self, item: dict[str, Any], completed: bool) -> None:
+        kind = item.get("type")
+        if not isinstance(kind, str) or kind not in TOOL_TYPES:
+            return
+        key = item.get("id")
+        if not isinstance(key, str) or not key.strip():
+            self._pending.update(ToolReading.from_item(item).stages)
+            self.tool_counts = None
+            return
+        when = perf_counter_ns()
+        previous = self._seen.get(key)
+        if previous is not None:
+            tool, started = previous
+            if kind != tool.kind:
+                self.tool_counts = None
+            elif completed and tool.status == "incomplete":
+                tool.complete(item, (when - started) // 1_000_000)
+            return
+        tool = ToolReading.from_item(item)
+        self._seen[key] = tool, when
+        self._pending.update(tool.stages)
+        self._tools.append(tool)
+        if self.tool_counts is not None:
+            self.tool_counts["total"] += 1
+            self.tool_counts.update(tool.stages)
+        if completed:
+            tool.complete(item, None)
+
     def observe(self, method: str, params: dict[str, Any]) -> None:
         if method in ("item/started", "item/completed"):
             item = params.get("item")
             if not isinstance(item, dict):
                 self.is_valid = False
                 return
-            key = item.get("id")
-            if isinstance(key, str):
-                if key in self._seen:
-                    return
-                self._seen.add(key)
-            stages = _stages(item)
-            self._pending.update(stages)
-            if stages and self.tool_counts is not None:
-                if not isinstance(key, str) or not key.strip():
-                    # 缺少编号时无法在开始和结束之间去重，不发布本题工具次数。
-                    self.tool_counts = None
-                else:
-                    self.tool_counts["total"] += 1
-                    self.tool_counts.update(stages)
+            self._observe_tool(item, method == "item/completed")
+            return
         if method != "thread/tokenUsage/updated":
             return
         usage = params.get("tokenUsage")
@@ -208,7 +157,7 @@ class TurnMeter:
             self.is_valid = False
             return
         now = perf_counter_ns()
-        stage: StageName = "mixed" if len(self._pending) > 1 else next(iter(self._pending), "final")
+        stage = response_stage(self._pending)
         last = usage.get("last") if isinstance(usage, dict) else None
         self._context_tokens = None
         if (
@@ -222,6 +171,7 @@ class TurnMeter:
                 self._context_tokens = inputs + outputs
         elif last is not None or (self._prior_inputs and not self.samples):
             stage = "other"
+            self.has_reliable_trace = False
             if not self.samples:
                 self.has_reliable_first = False
                 if self._prior_inputs:
@@ -231,6 +181,8 @@ class TurnMeter:
         self.samples.append(
             Sample(stage, (now - self._last_ns) // 1_000_000, inputs, cached, outputs)
         )
+        self.response_tools.append(self._tools)
+        self._tools = []
         self._pending.clear()
         self._total = current
         self._last_ns = now
