@@ -1,6 +1,7 @@
 """用 LangSmith 本地评测已执行的模拟工作流。只接收固定场景和白名单状态。"""
 
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from uuid import NAMESPACE_URL, uuid5
 
 from langsmith import Client, tracing_context
@@ -8,6 +9,23 @@ from langsmith.evaluation.evaluator import EvaluationResult, EvaluationResults
 from langsmith.schemas import Example, LangSmithInfo
 
 from .backend.evaluation_store import CaseScore, WorkflowSample
+
+
+@contextmanager
+def local_client() -> Iterator[Client]:
+    """覆盖环境中的远程端点、鉴权和追踪配置，禁用批处理、服务发现与 HTTP。"""
+    client = Client(
+        api_url="http://127.0.0.1:1",
+        api_key="local-only",
+        info=LangSmithInfo(),
+        tracing_mode="langsmith",
+        auto_batch_tracing=False,
+        omit_traced_runtime_info=True,
+        disable_prompt_cache=True,
+    )
+    with closing(client), tracing_context(enabled=False, client=client):
+        client.session.adapters.clear()
+        yield client
 
 
 def _score_workflow(
@@ -43,18 +61,7 @@ def evaluate_cases(suite: str, samples: list[WorkflowSample]) -> list[CaseScore]
         sample = cases[inputs["case"]]
         return {"assertions": sample.assertions, "states": sample.observed}
 
-    # 显式覆盖环境中的远程端点、鉴权和追踪配置，禁用批处理、服务发现与 HTTP。
-    client = Client(
-        api_url="http://127.0.0.1:1",
-        api_key="local-only",
-        info=LangSmithInfo(),
-        tracing_mode="langsmith",
-        auto_batch_tracing=False,
-        omit_traced_runtime_info=True,
-        disable_prompt_cache=True,
-    )
-    with closing(client), tracing_context(enabled=False, client=client):
-        client.session.adapters.clear()
+    with local_client() as client:
         results = client.evaluate(
             replay,
             data=examples,

@@ -5,7 +5,7 @@ import {
 } from 'lucide-react'
 
 type LivePage = {
-  view: 'todos' | 'monitor' | 'overview' | 'questions' | 'experiments' | 'compare'
+  view: 'todos' | 'monitor' | 'overview' | 'questions' | 'quiz' | 'experiments' | 'compare'
   href: string
   label: string
 }
@@ -48,7 +48,7 @@ const sections: Section[] = [
   },
   {
     label: '质量评测', icon: ChartColumn, pages: [
-      overview, questions,
+      overview, questions, { href: '#quiz', view: 'quiz', label: '答题评测' },
       planned('#scoring', '评分规则', '管理评测指标、判分条件和通过标准。已有实验的判定结果可在评测实验中查看。', experiments),
       experiments,
       { href: '#compare', view: 'compare', label: '实验对比' },

@@ -83,12 +83,15 @@ class EvaluationReport(Measurements):
     langsmith_runs: list[LangSmithRun]
 
 
-@contextmanager
-def _store(directory: Path) -> Iterator[sqlite3.Connection]:
+def get_evaluation_path(
+    directory: Path,
+    filename: Literal["evaluation.sqlite3", "quiz.sqlite3", "quiz-worker.sqlite3"],
+) -> Path:
+    """只使用宿主指定的评测目录，数据库及 SQLite 边文件均不可重定向。"""
     if directory.resolve() != directory.absolute():
         raise OSError("评测库不允许重定向")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = directory / "evaluation.sqlite3"
+    path = directory / filename
     for suffix in ("", "-journal", "-wal", "-shm"):
         target = path.with_name(path.name + suffix)
         if (
@@ -97,7 +100,21 @@ def _store(directory: Path) -> Iterator[sqlite3.Connection]:
             or (target.exists() and (not target.is_file() or target.stat().st_nlink != 1))
         ):
             raise OSError("评测数据库需要独立文件")
-    with closing(sqlite3.connect(path)) as db, db:
+    return path
+
+
+@contextmanager
+def open_quiz_store(directory: Path) -> Iterator[sqlite3.Connection]:
+    """题库含用户输入及模型回答，与仅保存统计的评测库分开。"""
+    with _LOCK, closing(sqlite3.connect(get_evaluation_path(directory, "quiz.sqlite3"))) as db, db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN IMMEDIATE")
+        yield db
+
+
+@contextmanager
+def _store(directory: Path) -> Iterator[sqlite3.Connection]:
+    with closing(sqlite3.connect(get_evaluation_path(directory, "evaluation.sqlite3"))) as db, db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("""CREATE TABLE IF NOT EXISTS measurements (
             request_id TEXT PRIMARY KEY, started TEXT NOT NULL, events INTEGER NOT NULL,

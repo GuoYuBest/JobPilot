@@ -267,7 +267,7 @@ function Experiments({ data, compare }: { data: Evaluation; compare: boolean }) 
       </> : <div className="eval-blank">{runs ? '还没有本地实验记录' : '当前监测服务未提供本地实验，请使用新版监测服务。'}</div>}
       <p className="eval-caption">
         在项目根目录运行 <code>uv run --locked --no-cache python -m core.monitor.benchmark --langsmith</code> 后刷新。
-        本地实验仅使用模拟数据，关闭上传。公开问答请到<a href="#questions"> LangSmith 题库 </a>查看。
+        本地工作流实验只使用模拟数据，关闭上传。中文开发题的模型回答和得分见<a href="#quiz">答题评测</a>。
       </p>
     </Panel>
   </>

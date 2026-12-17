@@ -23,6 +23,7 @@ from .evaluation_store import EvaluationReport, evaluate_history
 from .event_feed import EventFeed
 from .monitor_events import EventBatch
 from .question_bank import QuestionBank, read_question_bank
+from .quiz_api import QUIZ_ROUTES, create_quiz_router
 from .task_api import TASK_PATH, create_task_router
 
 _HOST = re.compile(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", re.IGNORECASE)
@@ -38,9 +39,16 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
     fetch_site = request.headers.get("sec-fetch-site", "none")
     path = request.scope["path"]
     route = path.rstrip("/")
-    if route not in ("/api/events", "/api/stream", "/api/evaluation", "/api/question-bank"):
+    is_quiz = path in QUIZ_ROUTES
+    if not is_quiz and route not in (
+        "/api/events",
+        "/api/stream",
+        "/api/evaluation",
+        "/api/question-bank",
+    ):
         route = "static"
     is_task = TASK_PATH.fullmatch(path) is not None
+    accepts_json = is_task or is_quiz
     if is_task:
         route = "/api/tasks/decisions" if path.endswith("/decisions") else "/api/tasks"
     # 允许从聊天链接打开首页，跨站请求不能直接读取日志或静态资源。
@@ -57,24 +65,24 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
         or (origin is not None and origin.lower() != f"{request.scope['scheme']}://{host.lower()}")
         or (fetch_site not in ("none", "same-origin") and not is_navigation)
         or (
-            (is_task or route in ("/api/evaluation", "/api/question-bank"))
+            (accepts_json or route in ("/api/evaluation", "/api/question-bank"))
             and request.headers.getlist("sec-fetch-site") != ["same-origin"]
         )
-        or (is_task and request.method == "POST" and origin is None)
+        or (accepts_json and request.method == "POST" and origin is None)
     ):
         response: Response = (
             JSONResponse({"detail": "仅支持本机同源访问"}, status_code=403)
-            if is_task
+            if accepts_json
             else PlainTextResponse("仅支持本机同源访问", status_code=403)
         )
     elif route != "static" and request.scope["query_string"]:
         response = (
             JSONResponse({"detail": "接口不接收查询参数"}, status_code=400)
-            if is_task
+            if accepts_json
             else PlainTextResponse("接口不接收查询参数", status_code=400)
         )
     elif (
-        is_task
+        accepts_json
         and request.method == "POST"
         and (
             len(request.headers.getlist("content-type")) != 1
@@ -82,7 +90,8 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
             != "application/json"
         )
     ):
-        response = JSONResponse({"detail": "仅接收 JSON 决策"}, status_code=415)
+        detail = "仅接收 JSON 决策" if is_task else "仅接收 JSON 请求。"
+        response = JSONResponse({"detail": detail}, status_code=415)
     elif route == "static" and not _STATIC_PATH.fullmatch(path):
         # 即使日志误写到前端构建目录，也不经静态文件服务暴露原文。
         response = PlainTextResponse("资源不存在", status_code=404)
@@ -117,6 +126,7 @@ def create_app(
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     app.middleware("http")(_check_access)
     app.include_router(create_task_router())
+    app.include_router(create_quiz_router(directory))
 
     @app.exception_handler(RequestValidationError)
     async def invalid_input(request: Request, error: RequestValidationError) -> Response:

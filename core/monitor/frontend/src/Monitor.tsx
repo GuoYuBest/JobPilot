@@ -38,6 +38,9 @@ const EvaluationPanel = lazy(() => import('./EvaluationPanel').catch(() => ({
 const QuestionBank = lazy(() => import('./QuestionBank').catch(() => ({
   default: () => <main className="question-bank" role="alert">题库页面加载失败，请刷新浏览器。</main>,
 })))
+const QuizResults = lazy(() => import('./QuizResults').catch(() => ({
+  default: () => <main className="quiz-results" role="alert">答题评测页面加载失败，请刷新浏览器。</main>,
+})))
 
 type RequestProps = {
   trace?: Trace; traces: Trace[]; workflow?: Workflow | null; hasTask: boolean
@@ -284,6 +287,11 @@ export function Monitor() {
           <QuestionBank />
         </Suspense>
       )}
+      {view === 'quiz' && (
+        <Suspense fallback={<main className="quiz-results" role="status">正在加载答题评测…</main>}>
+          <QuizResults />
+        </Suspense>
+      )}
       {drawer && <button className="backdrop" aria-label="收起请求历史" onClick={() => setDrawer(false)} />}
       <History
         traces={history}
@@ -383,7 +391,8 @@ export function Monitor() {
           <h3>识别规划中的功能</h3>
           <p>二级导航中的时钟表示该页面还在规划中。打开后可以查看功能说明，不会启动任务、运行实验或修改设置。</p>
           <h3>查看质量评测</h3>
-          <p>在「质量概览」按日期或开发版本对比请求。在「评测题库」搜索 LangSmith 题目或参考答案，选中题目查看全文。</p>
+          <p>在「质量概览」按日期或开发版本对比请求。进入「评测题库」维护中文题目、标准答案和评分要点，也可以批量导入或导出。</p>
+          <p>在「答题评测」选择题库后手动运行。本机模型只读取题面，LangSmith 在本地对照要点或标准答案评分。结果用于排查漏答，仍需人工核对语义和事实。</p>
           <p>在「评测实验」查看离线基准或 LangSmith 本地实验，打开「实验对比」核对场景变化。浏览和刷新只读取本机记录，不启动实验。</p>
           <h3>在工作台维护项目待办</h3>
           <p>

@@ -4,21 +4,50 @@
 .question-bank .summary {
   flex-wrap: wrap;
 }
-.bank-source {
+.bank-primary {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 7px;
+  color: white;
+  background: #6453e7;
+  border-radius: 7px;
+  padding: 0 14px;
+  height: 34px;
   text-decoration: none;
 }
-.bank-source:hover {
-  text-decoration: underline;
+.bank-primary:hover {
+  background: #5544d4;
 }
-.question-bank .outline:disabled {
-  cursor: default;
-  background: var(--soft);
-  color: var(--muted);
-  opacity: .7;
-  box-shadow: none;
+.question-bank button:disabled {
+  cursor: not-allowed;
+  opacity: .55;
+}
+.bank-status {
+  color: var(--green);
+  font-size: 13px;
+}
+.bank-toolbar.panel {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 16px;
+}
+.bank-toolbar select {
+  width: clamp(240px, 25vw, 390px);
+  text-overflow: ellipsis;
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--ink);
+}
+.bank-toolbar .bank-position {
+  margin-left: auto;
+}
+.bank-layout article {
+  padding: 0;
+}
+.question-bank .icon-button[aria-label^="删除"]:hover {
+  color: var(--red);
+  background: var(--red-bg);
 }
 .bank-layout {
   display: grid;
@@ -30,7 +59,8 @@
 }
 .bank-search {
   display: grid;
-  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
   padding: 16px;
   border-bottom: 1px solid var(--line);
 }
@@ -111,6 +141,28 @@
   padding-bottom: 24px;
   border-bottom: 1px solid var(--line);
 }
+.bank-meta, .bank-keywords {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  color: var(--sub);
+  font-size: 13px;
+  margin-bottom: 12px;
+}
+.bank-meta .counter {
+  background: var(--accent);
+  color: var(--primary);
+}
+.bank-keywords span {
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  border-radius: 6px;
+}
+.bank-reading p {
+  font-size: 13px;
+}
 .bank-reading h4 {
   color: var(--primary);
   font-size: 14px;
@@ -128,8 +180,77 @@
   color: var(--ink);
   font-size: 16px;
 }
-.bank-empty code {
-  padding: 6px 10px;
+.bank-editor {
+  width: 620px;
+  max-width: 95vw;
+  max-height: 92dvh;
+  box-shadow: 0 20px 70px #0a102926;
+}
+.bank-editor form,
+.bank-editor fieldset,
+.bank-editor label {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+.bank-editor form {
+  padding: 20px 22px;
+}
+.bank-editor fieldset {
+  border: none;
+  padding: 0;
+  margin: 0;
+}
+.bank-editor label {
+  gap: 6px;
+  flex: 1;
+  font-weight: 500;
+}
+.bank-editor :is(input, textarea, select) {
+  width: 100%;
+  font: inherit;
+  font-weight: 400;
+  border-radius: 7px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--ink);
+  resize: vertical;
+}
+.bank-editor :is(input, textarea, select):focus {
+  outline: 2px solid var(--accent);
+  border-color: var(--primary);
+}
+.bank-editor small {
+  color: var(--sub);
+  line-height: 1.6;
+  font-size: 13px;
+}
+.bank-actions {
+  justify-content: flex-end;
+}
+.bank-import-file label:last-child {
+  flex: 2;
+}
+.bank-preview {
+  font-size: 13px;
+  padding: 12px;
+  border: 1px solid var(--line);
   background: var(--soft);
-  border-radius: 6px;
+  border-radius: 8px;
+}
+.bank-preview > div {
+  overflow: auto;
+  max-height: 150px;
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+}
+.bank-preview summary {
+  cursor: pointer;
+  padding: 4px 0;
+}
+.bank-preview p {
+  color: var(--sub);
+  margin: 4px 18px;
+  white-space: pre-wrap;
 }

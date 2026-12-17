@@ -1,6 +1,6 @@
 # 监测页面源码
 
-按请求组织来自同源接口的开发事件，在浏览器中绘制流程图、显示详情和筛选日志。没有模型、数据库或文件访问权限。
+按请求组织来自同源接口的开发事件，在浏览器中绘制流程图、显示详情和筛选日志。题库页面只解析用户主动选择的文件或输入文本，前端不直连模型和数据库。
 
 - `main.tsx` 挂载 `Monitor.tsx`，统一管理请求选择、节点选择和筛选条件。`History.tsx` 展示可搜索的请求历史。
 - [Navigation.tsx](Navigation.tsx) 集中维护[两级导航](../README.md#页面导航)的名称、地址和开放状态。预留页只展示静态说明和相关入口，不挂载业务组件。启用页面时保留原地址，将对应项改为实际视图并在 [Monitor.tsx](Monitor.tsx) 接入组件。原生链接和 `hashchange` 同步当前页面，其余地址片段交给 `readRequestPin` 校验。
@@ -8,7 +8,8 @@
 - `evaluation.ts` 与 `task-api.ts` 校验交付状态和提交编号。质量评测及原任务面板只读展示服务端结论，浏览器不核准交付，不修改历史流程记录。
 - [EvaluationPanel.tsx](EvaluationPanel.tsx) 和 [evaluation.css](evaluation.css) 按需加载。[evaluation.ts](evaluation.ts) 校验[评测接口](../../backend/README.md#质量评测接口)返回的计数、时间、版本及结果，按日期或版本汇总。复用 `quality.ts` 的失败分类及 `useTaskRead` 的超时和旧请求丢弃逻辑，间隔为零时仅主动刷新。[测试](evaluation.test.ts)覆盖分母、缺失值、分组与无效数据。
 - LangSmith 实验沿用评测面板和同源接口。前端核对场景唯一性、状态白名单和得分一致性，复用 `comparableRuns` 和 `passed` 筛选可比实验、计算改善和退步。浏览不调用 LangSmith 评测接口。旧接口缺失 `langsmith_runs` 时单独提示版本，其他评测仍可读。
-- [QuestionBank.tsx](QuestionBank.tsx) 和 [question-bank.css](question-bank.css) 在 `#questions` 按需加载。[question-bank.ts](question-bank.ts) 复用 `useTaskRead`、`isObject` 和 [同源题库接口](../../backend/README.md#公开题库)，按题目 ID 切换参考答案。React 按纯文本展示原文。已载入的短列表用字符串过滤，不调用 Python 检索器、LLM 或云端接口。[数据测试](question-bank.test.ts)和[导航测试](question-page.test.ts)覆盖契约、过滤、答案切换与原请求定位。
+- [QuestionBank.tsx](QuestionBank.tsx)、[BankEditor.tsx](BankEditor.tsx) 和 [question-bank.css](question-bank.css) 在 `#questions` 按需加载。[question-bank.ts](question-bank.ts) 按编号搜索和切题，使用浏览器文件接口和 Blob 导入导出，确认后按版本整批保存。React 按纯文本展示原文。[数据测试](question-bank.test.ts)和[页面测试](question-page.test.ts)覆盖过滤、编辑、预检和保存。
+- [quiz-api.ts](quiz-api.ts) 复用 `isObject` 和原生 fetch 校验[同源题库及评测接口](../../backend/README.md#中文开发评测)，只在标签页保存选中的题库编号。[QuizResults.tsx](QuizResults.tsx) 与 [quiz-results.css](quiz-results.css) 在 `#quiz` 复用 `useTaskRead`、`duration` 和 `ratio` 读取进度，用原生进度条和 CSS 显示统计。[quiz-results.ts](quiz-results.ts) 核对可比记录，浏览器不执行模型调用或判分。LangSmith SDK 在服务端处理，前端无需 Python 的加载和检索接口。[结果测试](quiz-results.test.ts)覆盖历史、分类、重复提交和失败。
 - `request-link.ts` 解析 `#request=<完整请求编号>`，按精确编号定位。`mergeHistory` 合并日志和任务库，窗口外的任务只保留后端编号及索引顺序，不构造虚拟日志。未命中或链接无效时提示用户，点击历史项可切换请求，点击天线图标可清除定位。
 - `use-events.ts` 订阅快照和增量，暂停时关闭连接。重连后整体替换窗口，避免重复计入。
 - `History.tsx` 在侧栏标记实时窗口范围。`Monitor.tsx` 只在当前请求缺少开始事件且窗口截断时提示早期记录可能缺失。沿用 [LangChain 监听器](../../../logger/langchain_events.py) 生成的活动事件和[任务状态](../../backend/README.md#原任务人工决策)，不额外调用模型或重放工具。

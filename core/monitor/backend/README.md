@@ -8,6 +8,26 @@
 - 入口只监听 IPv4 回环地址，接受 `localhost` 或 `127.0.0.1` 的 Host。拒绝跨源浏览器请求。只开放页面、构建资源和下列接口。访问日志只记固定路由类别、状态码和响应头耗时。本机其他进程也能读取接口，请勿反向代理或共享端口。
 - `monitor_events.py` 通过 Pydantic 严格校验时间戳、级别、请求编号、角色、工具类型及指标。复用角色枚举、开发日志的条目编号规则和[标签校验](../../logger/llm_log.py)。`message` 由事件对应的固定中文说明、已验证的摘要或操作标签、失败原因重建。文件中的原始文案、命令、路径、参数、堆栈及额外字段不会返回。
 
+## 中文开发评测
+
+[题库接口](quiz_api.py)和[评测记录](quiz_store.py)仅供本机同源页面使用。浏览和导入不会调用模型。三个路径均要求唯一的 `Sec-Fetch-Site: same-origin`，POST 还要求同源 `Origin` 和 `application/json`，流式限制请求体不超过 8 MiB。不接受外部地址、文件路径、模型参数或工具命令。错误响应只返回固定的中文 `detail` 和必要的位置提示，不回显题目、答案或异常原文。
+
+| 方法和路径 | 内容 |
+| --- | --- |
+| GET `/api/datasets` | 返回 `{revision, banks}`。首次创建时载入[中文开发复盘集](development-questions.json)。主动清空后保持为空。 |
+| POST `/api/datasets/preview` | 传入 `{format, text}`，返回 `{questions}`。只解析本次上传文本，逐题生成新编号，不写入题库。 |
+| POST `/api/datasets` | 提交读取时的版本和修改后的全部题库。后端校验通过后原子保存并返回新版本。版本冲突或已有运行返回 409，需刷新核对。 |
+| POST `/api/quiz-runs` | 传入 `{bank_id, revision}`，选择当前版本中的非空题库。202 返回启动状态，后台独立答题。 |
+| GET `/api/quiz-runs` | 返回 `{active, error, runs}`。`active` 为 `{bank_id, done, total}` 或 `null`，`error` 为最近一次故障说明或 `null`。成功记录按完成时间倒序，跨题库共保留最近 10 次。 |
+
+导入文本上限 5 MiB，支持 UTF-8 CSV、JSON 数组、含 `questions` 的 JSON 对象和每行一道题的 JSONL。使用 `question`、`answer`、`category`、`keywords`、`source` 或「题目、标准答案、分类、评分要点、来源」。也可导入 LangSmith 的 `inputs.question`、`outputs.answer` 和 `metadata` 中的分类、要点、来源。题目和标准答案均须包含中文，省略分类时为「自定义」。要点可用中英文分号或换行分隔。使用数组时每项只能有一组，不能包含分号或换行。组内用 `|` 表示可替代的写法。任一条不合规整批拒绝，JSON 数组按题序提示，CSV 和 JSONL 按行提示。
+
+[后端契约](quiz_models.py)限制最多 20 个题库、每库 200 题、合计 500 题。库名和库内题面分别核对重复，忽略全半角、大小写和空白差异。预检或保存格式无效返回 422，超过字节限制返回 413，数据库不可核实返回 503。
+
+在开发日志目录独立维护 `quiz.sqlite3`。本机明文保存题库和已完成实验的题目、标准答案、模型回答、缺失要点、得分及耗时，编辑题库不会改写已有实验。请勿导入包含密钥、凭据或个人敏感信息的内容。沿用[评测库](evaluation_store.py)的文件检查及进程锁，写入通过 SQLite `BEGIN IMMEDIATE` 串行核验版本。独立的 `quiz-worker.sqlite3` 仅用于进程间互斥，模型调用期间不占用数据事务。服务中断后释放锁，下次读取将未完成记录标为中断，不自动重跑。进度到达题目总数后还需核对全部得分，失败或中断不写入结果。
+
+[本机答题器](../quiz_eval.py)使用 LangChain 的本机模型接口及 LangSmith 的 `Example`、`Client.evaluate`，只向本机模型提供题面。LangSmith 的 `upload_csv` 和 `create_examples` 要求服务端写入，LangChain 的 `BaseLoader`、`BaseDocumentTransformer`、`TextSplitter` 和 `BaseRetriever` 不负责样例与答案的一一对应和数据库版本事务。导入用标准库 `csv`、`json` 与 Pydantic 完成，接口耗时沿用监测中间件。见[离线接口测试](../../../tests/test_quiz_api.py)。
+
 ## 公开题库
 
 同源 `GET /api/question-bank` 要求唯一的 `Sec-Fetch-Site: same-origin`，不接受查询参数。它单独读取开发日志目录中的 `langchain-docs-qa.json`，不读评测数据库、不调用模型或外部服务。返回 `name`、`source_url`、UTC 导入时间 `imported_at` 和 `questions`。每题保留 `id`、题面 `question` 和参考答案 `answer`，缺少答案时为 `null`。相同题面按 UUID 区分。所有内容均按不可信文本处理。

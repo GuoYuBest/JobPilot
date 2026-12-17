@@ -27,15 +27,13 @@ uv run --locked python -m core.monitor
 
 ## LangSmith 题库
 
-打开「质量评测 → [评测题库](http://127.0.0.1:8765/#questions)」，或在「评测实验」中打开 LangSmith 题库链接。自定义端口使用同一服务地址加 `#questions`。页面显示本机保存的 [LangChain Docs Q&A](https://smith.langchain.com/public/452ccafc-18e1-4314-885b-edd735f17b9d/d) 英文原题和参考答案。它们是公开评测样例，可能引用较早的 LangChain 版本。
+打开「质量评测 → [评测题库](http://127.0.0.1:8765/#questions)」。首次使用载入 [JobPilot 开发问题复盘](backend/development-questions.json)，包含 16 道中文题、标准答案、评分要点和来源提交。原英文文档问答已从页面和评测集中移出，旧副本仅供[历史接口](backend/README.md#公开题库)回查。
 
-首次导入或需要更新时，在项目根目录显式运行以下命令。
+在页面[维护、批量导入或导出题目](frontend/README.md#浏览题库)，选择「[答题评测](http://127.0.0.1:8765/#quiz) → 开始评测」。运行前按[本机模型说明](../../backend/llm/README.md#本机准备)启动已禁用云功能的 Ollama，确认已安装配置中的模型。使用自定义端口时保留页面地址中的 `#questions` 或 `#quiz`。
 
-```powershell
-uv run --locked python -m core.monitor.import_questions
-```
+[答题器](quiz_eval.py)复用 LangChain 的 `open_llm().invoke` 和 `ChatPromptTemplate`。每道题独立作答，模型只收到固定答题说明和题面，不接收标准答案、评分要点、历史答案或工具。在内存中构造 LangSmith `Example`，复用[本地客户端](langsmith_eval.py)的网络隔离，通过 `Client.evaluate` 对已生成的回答逐题评分。关闭追踪及上传，不写入 LangSmith 云端，不调用开发分派。
 
-命令通过 LangSmith SDK 匿名读取固定公开题库，校验成功后替换本地副本，失败保留已有数据。副本保存在开发日志目录的 `langchain-docs-qa.json`，不提交到仓库。点击「刷新题库」只会重读本机文件。浏览题目无需实验、账号或模型，详情见[接口和导入说明](backend/README.md#公开题库)。
+「答题评测」显示当前模型对该题库的规则通过率和逐题得分。关键词可能误判否定、同义表达和事实错误，需要展开原文复核。此结果无法证明实际开发任务通过，模拟工作流的状态验证仍见「评测实验」。[题库和最近十次实验](backend/README.md#中文开发评测)保存在本机，删除题目不会清除历史回答，请勿录入真实凭据或其他敏感信息。
 
 ## 本地质量评测
 
