@@ -212,4 +212,85 @@ export const projectTodos: Todo[] = [
       note: '让不同模型检索已验证的解决方案，核对来源、适用版本和复用效果，隔离求职数据和保留评测样本。',
     },
   ]),
+  ...group('Agent 推理强度分配', [
+    {
+      id: 'routing-difficulty', priority: 'P0', status: 'open',
+      title: '按子任务评估难度和风险',
+      note: '根据需求歧义、涉及模块、依赖关系和验证难度分级，单独标注操作风险。用人工标注的简单、复杂和高风险案例检查误判。',
+    },
+    {
+      id: 'routing-effort', priority: 'P1', status: 'open',
+      title: '按任务难度为 Agent 分配推理强度',
+      note: '简单整理、常规开发和复杂排错分别匹配模型支持的推理档位。记录分配理由、请求档位和实际生效情况，无法核实时标为未知。',
+    },
+    {
+      id: 'routing-escalation', priority: 'P1', status: 'open',
+      title: '为低置信度和高风险任务设置升级规则',
+      note: '遇到需求冲突、跨模块依赖或证据不足时交给更强的 Agent 复核。保留原授权、独立测试和审查，结果未知的调用不得重跑。',
+    },
+    {
+      id: 'routing-eval', priority: 'P2', status: 'open',
+      title: '对比动态分配与固定推理强度的效果',
+      note: '用同一批任务分难度对比首轮通过率、返工率、总耗时和 Token 成本。计入升级开销，质量下降时可恢复原配置。',
+    },
+  ]),
+  ...group('本地模型与训练数据', [
+    {
+      id: 'local-codex-feedback', priority: 'P0', status: 'open',
+      title: '由 Codex 在任务结束后整理正反例',
+      note: '记录脱敏任务、处理方法、验证证据和适用条件。对已确认的错误补充失败原因、正确做法和复测结果，证据不足的案例留待核实。',
+    },
+    {
+      id: 'local-dataset', priority: 'P0', status: 'open',
+      title: '建立可追溯的本地模型训练集与独立评测集',
+      note: '核对 Codex 标注与测试、审查结果，分歧交人工复核。脱敏、去重后按原任务分组切分，隔离同源样本和保留评测题，支持按版本撤回。',
+    },
+    {
+      id: 'local-shadow', priority: 'P1', status: 'open',
+      title: '用本地模型试做意图识别、摘要和简单需求整理',
+      note: '先让本地 Qwen 在不改变实际分派的情况下生成候选结果。对照已核验样本检查误判、遗漏、虚构要求和耗时，重点核对否定条件与权限。',
+    },
+    {
+      id: 'local-delegate', priority: 'P1', status: 'open',
+      title: '将验证通过的低难度、低风险任务交给本地模型',
+      note: '按任务类型逐步启用。输出格式错误或关键约束遗漏时交给 Codex 复核，统计实际完成率、升级比例和总成本。模型判断不得代替执行授权。',
+    },
+    {
+      id: 'local-corrections', priority: 'P1', status: 'open',
+      title: '把本地模型的错误和 Codex 纠正结果持续补入数据集',
+      note: '关联原答案、纠正方案与验收结果。错误答案只作反例，验证通过的纠正答案才作示范。按错误类型追踪后续版本是否重复犯错。',
+    },
+    {
+      id: 'local-fine-tuning', priority: 'P2', status: 'open',
+      title: '按数据集版本试验本地模型微调与回退',
+      note: '用审核后的样本离线微调，在未参与训练的评测集上对比原模型。检查正确率、重复错误率和延迟，达标后再切换并保留旧版。日常收集样本不自动更新权重。',
+    },
+  ]),
+  ...group('开发知识库 RAG', [
+    {
+      id: 'rag-sources', priority: 'P1', status: 'open',
+      title: '整理项目文档和已验证的纠错案例',
+      note: '按章节或问题切分项目规则、接口文档和已确认的解决方案。每条保留来源、适用版本与验证依据，排除敏感信息、求职数据和保留评测题。',
+    },
+    {
+      id: 'rag-index', priority: 'P1', status: 'open',
+      title: '建立独立的开发知识向量索引',
+      note: '复用已有的本地向量模型与 Qdrant 接口，使用独立集合。按内容和版本增量更新，验证重复导入、文档变更和过期案例撤回。',
+    },
+    {
+      id: 'rag-retrieval', priority: 'P1', status: 'open',
+      title: '结合关键词和向量检索，重排候选资料',
+      note: '以现有章节检索为基线，用接口名、错误现象和同义提问检查召回。过滤不适用版本，去重后按相关度和上下文预算选取片段。',
+    },
+    {
+      id: 'rag-agent', priority: 'P1', status: 'open',
+      title: '让 Codex 和本地模型引用检索到的项目证据',
+      note: '按当前子任务提供必要片段和来源链接。资料不足或互相冲突时标明不确定，检索内容不得改变用户要求、工具权限或执行范围。',
+    },
+    {
+      id: 'rag-evaluation', priority: 'P2', status: 'open',
+      title: '验证 RAG 能否减少重复排错和返工',
+      note: '用未入库的相似任务对比启用前后的检索命中率、引用准确率、重复错误率、返工轮次、耗时和 Token 用量。',
+    },
+  ]),
 ]
