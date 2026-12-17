@@ -393,6 +393,14 @@ footer {
 footer span {
   margin-left: auto;
 }
+.show-evaluation > .history,
+.show-evaluation > main:not(.evaluation),
+.show-evaluation > header .mobile {
+  display: none;
+}
+.show-evaluation > .evaluation {
+  grid-column: 1/-1;
+}
 main {
   display: flex;
   flex-direction: column;

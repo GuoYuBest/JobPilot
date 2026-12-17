@@ -1,11 +1,13 @@
 """本机开发入口。当前需求和指代上文与宿主的单次授权分开传递。"""
 
+import hashlib
 import logging
 import os
 import sqlite3
 from collections.abc import Callable
 from contextlib import nullcontext
-from functools import partial
+from functools import cache, partial
+from pathlib import Path
 from threading import Lock
 from time import perf_counter
 
@@ -84,6 +86,26 @@ def _load_settings() -> DevelopmentSettings | None:
         return None
 
 
+@cache
+def development_build_id() -> str | None:
+    """只标识宿主开发代码和角色提示词，不读取凭据、项目资料或用户配置。"""
+    root = Path(__file__).resolve().parents[1]
+    digest = hashlib.sha256()
+    try:
+        for folder in ("development", "intent", "roles", "roles/prompts", "logger"):
+            sources = sorted((root / folder).glob("*.py"))
+            if not sources:
+                return None
+            for path in sources:
+                if path.is_symlink() or not path.resolve().is_relative_to(root):
+                    return None
+                digest.update(path.relative_to(root).as_posix().encode())
+                digest.update(hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).digest())
+    except OSError:
+        return None
+    return digest.hexdigest()[:16]
+
+
 def _dispatch_request(
     text: str | ChatRequest,
     request_id: str,
@@ -107,6 +129,7 @@ def _dispatch_request(
             "开发请求开始",
             authorized=execute is True,
             entry="chat" if chat else "manual",
+            build_id=development_build_id(),
             request_summary=summarize_request(current_text, previous_request=previous_request),
         )
     if CHILD_MARKER in os.environ or not settings.enabled:

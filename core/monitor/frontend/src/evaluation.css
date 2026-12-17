@@ -1,0 +1,265 @@
+.evaluation {
+  padding: 22px max(24px, (100% - 1550px) / 2) 32px;
+  gap: 15px;
+}
+.eval-toolbar, .eval-notes, .eval-notes > span, .eval-switch, .eval-time, .eval-details summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.eval-toolbar, .eval-notes {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+.eval-switch {
+  gap: 3px;
+  border-radius: 9px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  padding: 4px;
+}
+.eval-switch button {
+  padding: 6px 14px;
+  border-radius: 6px;
+  color: var(--sub);
+  font-weight: 500;
+}
+.eval-switch button span {
+  font-size: 12px;
+}
+.eval-switch button:hover {
+  background: var(--hover);
+}
+.eval-switch button[aria-pressed=true],
+.eval-benchmark[aria-pressed=true] {
+  background: var(--accent);
+  color: var(--primary);
+  font-weight: 600;
+}
+.eval-benchmark {
+  height: 37px;
+}
+.eval-notes, .eval-panel .panel-bar > span, .eval-details summary span {
+  color: var(--sub);
+  font-size: 13px;
+}
+.eval-notes svg {
+  color: var(--primary);
+}
+.eval-cards, .eval-pair, .eval-run > div:last-child {
+  display: grid;
+  grid-template-columns: repeat(4,minmax(0,1fr));
+  gap: 15px;
+}
+.eval-cards > .panel {
+  flex-direction: row;
+  align-items: center;
+  gap: 14px;
+  padding: 16px 18px;
+  color: var(--sub);
+  font-size: 13px;
+}
+.eval-cards strong, .eval-cards small {
+  display: block;
+}
+.eval-cards strong {
+  font-size: 25px;
+  color: var(--ink);
+  margin: 2px 0;
+  letter-spacing: -0.4px;
+  line-height: 1.25;
+}
+.eval-cards small {
+  font-size: 12px;
+}
+.eval-icon {
+  width: 42px;
+  height: 42px;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  background: var(--accent);
+  color: var(--primary);
+  flex-shrink: 0;
+}
+.eval-cards .panel:nth-child(2) .eval-icon {
+  color: var(--green);
+  background: var(--green-bg);
+}
+.eval-cards .panel:nth-child(3) .eval-icon {
+  color: var(--blue);
+  background: var(--blue-bg);
+}
+.eval-cards .panel:nth-child(4) .eval-icon {
+  color: var(--amber);
+  background: var(--amber-bg);
+}
+.eval-pair {
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+}
+.eval-panel .panel-bar {
+  height: 49px;
+  padding: 0 17px;
+}
+.eval-panel .eval-switch {
+  background: var(--soft);
+  padding: 2px;
+  border: 0;
+}
+.eval-panel .eval-switch button {
+  font-size: 12px;
+  padding: 4px 12px;
+}
+.eval-scroll {
+  max-height: 385px;
+  overflow: auto;
+}
+.evaluation table {
+  width: 100%;
+  border-spacing: 0;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.evaluation th, .evaluation td {
+  text-align: right;
+  padding: 9px 16px;
+}
+.evaluation th {
+  position: sticky;
+  top: 0;
+  background: var(--soft);
+  font-size: 12px;
+  color: var(--sub);
+  font-weight: 500;
+}
+.evaluation td {
+  border-top: 1px solid var(--line);
+}
+.evaluation th:first-child, .evaluation td:first-child {
+  text-align: left;
+}
+.evaluation tr:hover {
+  background: var(--soft);
+}
+.eval-current {
+  background: var(--selected);
+}
+.evaluation a {
+  color: var(--primary);
+  text-decoration: none;
+}
+.evaluation a:hover, .evaluation .link:hover {
+  text-decoration: underline;
+}
+.eval-time {
+  justify-content: flex-end;
+}
+.evaluation progress {
+  height: 7px;
+  width: 100%;
+  border: 0;
+  appearance: none;
+  accent-color: var(--primary);
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--hover);
+}
+.evaluation progress::-webkit-progress-bar {
+  background: var(--hover);
+}
+.evaluation progress::-webkit-progress-value {
+  background: var(--primary);
+  border-radius: 5px;
+}
+.eval-time progress {
+  width: 78px;
+  margin-right: auto;
+}
+.eval-reasons {
+  display: grid;
+  align-content: start;
+  gap: 11px;
+  max-height: 302px;
+  padding: 16px 20px;
+  overflow: auto;
+}
+.eval-reasons > div {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 125px 1fr 43px;
+  gap: 12px;
+  font-size: 13px;
+}
+.eval-reasons progress::-webkit-progress-value {
+  background: var(--amber);
+}
+.eval-reasons b {
+  text-align: right;
+}
+.eval-caption, .eval-details p {
+  margin: 0;
+  padding: 11px 17px;
+  font-size: 12px;
+  color: var(--sub);
+}
+.eval-caption {
+  margin-top: auto;
+  border-top: 1px solid var(--line);
+}
+.eval-details {
+  display: block;
+}
+.eval-details summary {
+  cursor: pointer;
+  padding: 14px 18px;
+  font-weight: 600;
+}
+.eval-details summary span {
+  margin-left: auto;
+  font-weight: 400;
+}
+.eval-details[open] summary svg:last-child {
+  transform: rotate(180deg);
+}
+.eval-details p {
+  font-size: 13px;
+  padding-top: 0;
+}
+.eval-failed {
+  color: var(--red);
+}
+.eval-blocked, .eval-waiting, .eval-unknown {
+  color: var(--amber);
+}
+.eval-verified {
+  color: var(--green);
+}
+.eval-blank {
+  padding: 35px;
+  color: var(--sub);
+  text-align: center;
+}
+.eval-run {
+  display: grid;
+  gap: 15px;
+  border-top: 1px solid var(--line);
+  padding: 20px;
+}
+.eval-run .row span {
+  color: var(--sub);
+  font-size: 13px;
+}
+.eval-run > div:last-child > div {
+  display: flex;
+  justify-content: space-between;
+  padding: 14px;
+  background: var(--soft);
+  border-radius: 8px;
+}
+@media (max-width: 1200px) {
+  .evaluation { padding: 16px; }
+  .eval-time progress { display: none; }
+  .eval-cards > .panel { padding: 12px; gap: 8px; }
+  .eval-cards strong { font-size: 21px; }
+  .evaluation th, .evaluation td { padding: 9px 10px; }
+}

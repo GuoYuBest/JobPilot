@@ -4,8 +4,8 @@ import type { PlannedTask } from './workflow.ts'
 export const statuses = { open: '未解决', active: '解决中', done: '已解决' }
 export const priorities = { P0: '紧急', P1: '高', P2: '常规' }
 export const todoStages = {
-  delivery: '可靠交付',
   evaluation: '质量评测',
+  delivery: '可靠交付',
   efficiency: '工具与模型',
   learning: '持续优化',
   unplanned: '未分阶段',

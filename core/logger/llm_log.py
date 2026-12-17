@@ -78,6 +78,8 @@ def is_event_label(
     event: str, key: str, value: str, tool: object, tool_name: object = None
 ) -> bool:
     """写入和读取都校验标签与其所属事件，防止自由文本通过新增字段进入监测台。"""
+    if key == "build_id":
+        return event == "request.started" and re.fullmatch(r"[0-9a-f]{16}", value) is not None
     if key == "request_summary":
         return event == "request.started" and is_request_summary(value)
     if key == "tool_name":

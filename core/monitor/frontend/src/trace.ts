@@ -130,7 +130,7 @@ function updateStage(step: Step, row: LogEvent, trace: Trace) {
     step.state = outcome(row.status)
   } else if (row.event === 'chain.completed' || row.event === 'chain.failed') {
     // 链耗时已包含模型调用。执行请求要等到实际回执才能确认角色结果。
-    if (row.elapsed_ms !== undefined) step.elapsedMs = row.elapsed_ms
+    if (row.elapsed_ms !== undefined) step.elapsedMs = (step.elapsedMs ?? 0) + row.elapsed_ms
     if (row.event === 'chain.failed') step.state = 'failed'
     else if (step.kind !== 'agent' || trace.intent !== 'execution') step.state = 'success'
   } else if (

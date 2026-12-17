@@ -95,6 +95,7 @@ class MonitorEvent(BaseModel):
     event: str
     progress: WorkflowProgress[Role] | None = Field(default=None, exclude=True)
     entry: str | None = None
+    build_id: str | None = None
     request_summary: str | None = None
     role: Role | None = None
     stage: str | None = None
@@ -137,6 +138,7 @@ class MonitorEvent(BaseModel):
 
     @field_validator(
         "entry",
+        "build_id",
         "request_summary",
         "stage",
         "intent",

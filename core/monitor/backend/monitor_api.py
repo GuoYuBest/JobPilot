@@ -3,11 +3,12 @@
 import asyncio
 import logging
 import re
+import sqlite3
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from time import perf_counter
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.sse import EventSourceResponse, ServerSentEvent
@@ -18,6 +19,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 from backend.config import get_development_settings
 from core.logger.llm_log import get_llm_log_directory
 
+from .evaluation_store import EvaluationReport, evaluate_history
 from .event_feed import EventFeed
 from .monitor_events import EventBatch
 from .task_api import TASK_PATH, create_task_router
@@ -34,7 +36,11 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
     origin = request.headers.get("origin")
     fetch_site = request.headers.get("sec-fetch-site", "none")
     path = request.scope["path"]
-    route = path.rstrip("/") if path.rstrip("/") in ("/api/events", "/api/stream") else "static"
+    route = (
+        path.rstrip("/")
+        if path.rstrip("/") in ("/api/events", "/api/stream", "/api/evaluation")
+        else "static"
+    )
     is_task = TASK_PATH.fullmatch(path) is not None
     if is_task:
         route = "/api/tasks/decisions" if path.endswith("/decisions") else "/api/tasks"
@@ -51,7 +57,10 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
         or len(request.headers.getlist("origin")) > 1
         or (origin is not None and origin.lower() != f"{request.scope['scheme']}://{host.lower()}")
         or (fetch_site not in ("none", "same-origin") and not is_navigation)
-        or (is_task and request.headers.getlist("sec-fetch-site") != ["same-origin"])
+        or (
+            (is_task or route == "/api/evaluation")
+            and request.headers.getlist("sec-fetch-site") != ["same-origin"]
+        )
         or (is_task and request.method == "POST" and origin is None)
     ):
         response: Response = (
@@ -103,7 +112,8 @@ def create_app(
     if log_directory is None:
         log_directory = get_llm_log_directory(get_development_settings().logging)
     static = static_directory or Path(__file__).resolve().parents[1] / "frontend" / "dist"
-    feed = EventFeed(log_directory)
+    directory = log_directory.absolute()
+    feed = EventFeed(directory)
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     app.middleware("http")(_check_access)
     app.include_router(create_task_router())
@@ -118,6 +128,14 @@ def create_app(
         update = feed.read()
         assert update is not None
         return update[2]
+
+    @app.get("/api/evaluation")
+    def get_evaluation() -> EvaluationReport:
+        try:
+            return evaluate_history(directory)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            _logger.error("本地评测不可用 | type=%s", type(error).__name__)
+            raise HTTPException(503, "无法核实评测数据，请检查本地日志与评测库。") from None
 
     @app.get("/api/stream", response_class=EventSourceResponse)
     async def stream_events() -> AsyncIterator[ServerSentEvent]:

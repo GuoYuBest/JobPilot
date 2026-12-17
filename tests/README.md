@@ -88,6 +88,10 @@
 
 ## 监测接口与前端
 
+[本地评测测试](test_evaluation.py)用虚构事件和独立临时目录核对按请求去重、轮转留存、用量、回执顺序、缺失证据、参数化基准分支、同源访问和失败提示。前端执行 [evaluation.test.ts](../core/monitor/frontend/src/evaluation.test.ts) 和 [quality.test.ts](../core/monitor/frontend/src/quality.test.ts) 核对分类、分组与口径。
+
+如需单独记录工作流基线，在根目录运行 `uv run --locked --no-cache python -m core.monitor.benchmark`。命令复用 [test_development.py](test_development.py) 的模拟场景，按组统计并写入本机评测库。每个场景只计一次，所有参数分支都通过才算通过。失败、跳过或预期失败均不能计入通过数。收集错误或中断时不写成功记录。改变样本或验收标准时同步升级 [benchmark.py](../core/monitor/benchmark.py) 中的套件版本。普通全量测试不写本机评测库。
+
 [监测接口测试](test_monitor_api.py)验证开发日志读取、字段过滤、本机同源约束、归档轮转、增量推送、重连、断开及服务退出。[监测前端](../core/monitor/frontend/README.md)使用 Node.js 24。在根目录运行 `npm --prefix core/monitor/frontend ci`、`npm --prefix core/monitor/frontend test` 和 `npm --prefix core/monitor/frontend run build`，验证事件归组、跨角色工具配对、结果状态、用量和严格类型。浏览器检查可使用临时日志目录模拟追加，在暂停接收期间写入结束记录，恢复时应补齐事件且无重复。
 
 ## 开发上下文压缩、追溯与原任务人工决策

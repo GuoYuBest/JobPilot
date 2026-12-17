@@ -50,10 +50,13 @@ test('退回后用量包含复测和审查，排除首次开发、链重复计�
 })
 
 test('首轮结果不把重测通过当首轮通过，排除窗口片段、讨论和执行中请求', () => {
-  const start = [event('request.started'), event('agent.started'), event('agent.started', { role: tester })]
-  const end = [event('agent.started', { role: 'code_reviewer' }), event('request.finished', { intent: 'execution', status: 'routed' })]
+  const report = (role: string) => event('execution.report', { role, status: 'completed' })
+  const start = [event('request.started', { intent: 'execution' }), event('agent.started'), report(dev), event('agent.started', { role: tester })]
+  const end = [report(tester), event('agent.started', { role: 'code_reviewer' }), report('code_reviewer'), event('request.finished', { intent: 'execution', status: 'routed' })]
   const traces = [
     [...start, ...end],
+    [...start, ...end.filter(e => e.event !== 'execution.report')],
+    [...start, ...end.filter(e => e.event !== 'agent.started')],
     [...start, event('agent.defects'), ...end],
     [...start, event('agent.defects')],
     [...start.slice(1), ...end],
@@ -61,4 +64,12 @@ test('首轮结果不把重测通过当首轮通过，排除窗口片段、讨�
     start,
   ].map(rows => buildTraces(rows)[0])
   assert.deepEqual(firstPass(traces), { passed: 1, total: 3 })
+})
+
+test('同一角色重试累计链耗时，模型耗时不再叠加', () => {
+  const [trace] = buildTraces([600000, 600000, 636000, 828000].flatMap(elapsed_ms => [
+    event('agent.started'), event('model.completed', { elapsed_ms: elapsed_ms - 1 }),
+    event('chain.completed', { elapsed_ms }),
+  ]))
+  assert.equal(trace.steps.find(step => step.role === dev)?.elapsedMs, 2_664_000)
 })

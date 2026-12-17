@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import {
   CalendarDays,
+  ChartColumn,
   CircleHelp,
   Download,
   FileClock,
@@ -30,6 +31,10 @@ import { useEvents } from './use-events'
 import { useTaskRead } from './use-task-read'
 import type { Workflow } from './workflow'
 import mark from '../mark.svg'
+
+const EvaluationPanel = lazy(() => import('./EvaluationPanel').catch(() => ({
+  default: () => <main className="evaluation" role="alert">评测页面加载失败，请刷新浏览器。</main>,
+})))
 
 function RequestView({ trace, traces, workflow }: { trace: Trace; traces: Trace[]; workflow?: Workflow | null }) {
   const [active, select] = useState<string>()
@@ -101,6 +106,11 @@ const emptyLabels = {
   retrying: '正在等待重连',
 }
 const todoHash = '#todos'
+const evaluationHash = '#evaluation'
+function currentPage() {
+  const hash = window.location.hash
+  return hash === todoHash || hash === evaluationHash ? hash : ''
+}
 
 function readTheme() {
   try {
@@ -112,13 +122,13 @@ function readTheme() {
 
 export function Monitor() {
   const { traces, connection, paused, setPaused, reconnect, data } = useEvents()
-  const [todos, setTodos] = useState(() => window.location.hash === todoHash)
-  const [pinned, setPinned] = useState(() => readRequestPin(todos ? '' : window.location.hash))
+  const [page, setPage] = useState(currentPage)
+  const [pinned, setPinned] = useState(() => readRequestPin(page ? '' : window.location.hash))
   const [drawer, setDrawer] = useState(false)
   const [dark, setDark] = useState(readTheme)
   const help = useRef<HTMLDialogElement>(null)
   const recentPause = traces[0]?.status === 'waiting_confirmation' ? traces[0].id : ''
-  const index = useTaskRead(readTaskIds, 15000, [connection, traces.length, recentPause].join(':'), todos)
+  const index = useTaskRead(readTaskIds, 15000, [connection, traces.length, recentPause].join(':'), !!page)
   const history = mergeHistory(traces, index.data ?? new Set())
   const current = selectTrace(history, pinned)
   const trace = current && 'events' in current ? current : undefined
@@ -132,9 +142,9 @@ export function Monitor() {
   }
   useEffect(() => {
     const syncHash = () => {
-      const hash = window.location.hash
-      setTodos(hash === todoHash)
-      if (hash !== todoHash) setPinned(readRequestPin(hash))
+      const next = currentPage()
+      setPage(next)
+      if (!next) setPinned(readRequestPin(window.location.hash))
       setDrawer(false)
     }
     window.addEventListener('hashchange', syncHash)
@@ -165,7 +175,7 @@ export function Monitor() {
     return () => window.removeEventListener('keydown', escape)
   }, [])
   return (
-    <div className={'app' + (dark ? ' dark' : '') + (drawer ? ' drawer' : '') + (todos ? ' show-todos' : '')}>
+    <div className={'app' + (dark ? ' dark' : '') + (drawer ? ' drawer' : '') + (page ? ' show-' + page.slice(1) : '')}>
       <header>
         <button className="icon-button mobile" aria-label="请求历史" onClick={() => setDrawer(true)}>
           <Menu />
@@ -174,11 +184,14 @@ export function Monitor() {
         <b>JobPilot</b>
         <span className="divider" />
         <nav className="monitor-tabs" aria-label="工作台">
-          <a href={requestHash(pinned ?? undefined) || '#'} aria-current={todos ? undefined : 'page'}>
+          <a href={requestHash(pinned ?? undefined) || '#'} aria-current={page ? undefined : 'page'}>
             Agent 监测台
           </a>
-          <a href={todoHash} aria-current={todos ? 'page' : undefined}>
+          <a href={todoHash} aria-current={page === todoHash ? 'page' : undefined}>
             <ListChecks size={18} /> ToDo List
+          </a>
+          <a href={evaluationHash} aria-current={page === evaluationHash ? 'page' : undefined}>
+            <ChartColumn size={18} /> 质量评测
           </a>
         </nav>
         <div className={'connection ' + connection} aria-live="polite">
@@ -219,7 +232,12 @@ export function Monitor() {
           {dark ? <Sun /> : <Moon />}
         </button>
       </header>
-      {todos && <TodoList />}
+      {page === todoHash && <TodoList />}
+      {page === evaluationHash && (
+        <Suspense fallback={<main className="evaluation" role="status">正在加载评测页面…</main>}>
+          <EvaluationPanel />
+        </Suspense>
+      )}
       {drawer && <button className="backdrop" aria-label="收起请求历史" onClick={() => setDrawer(false)} />}
       <History
         traces={history}
@@ -270,7 +288,7 @@ export function Monitor() {
               <TaskPanel
                 id={current.id}
                 connection={connection}
-                hidden={todos}
+                hidden={!!page}
                 pin={() => {
                   if (pinned === undefined) selectRequest(current.id)
                 }}
@@ -321,6 +339,8 @@ export function Monitor() {
           </button>
         </div>
         <article>
+          <h3>查看质量评测</h3>
+          <p>选择请求类型，按日期或开发版本对比。点击「刷新评测」重新汇总本机开发日志，不发起模型调用。分派完成只表明角色返回结果，测试与审查通过仍需入口核验交付。</p>
           <h3>维护 ToDo List</h3>
           <p>
             在分类下新增子任务，或输入新分类。点击优先级或状态即可修改。未解决和解决中的任务按 P0 到 P2 排列，已解决的排在分类末尾。

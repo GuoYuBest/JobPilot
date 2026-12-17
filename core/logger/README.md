@@ -38,6 +38,8 @@ Get-Content -LiteralPath $log -Encoding UTF8 | ConvertFrom-Json |
 
 ## 开发流程统计
 
+仅 `request.started` 接受 `build_id`。写入和读取时均只允许 16 位小写十六进制字符，来源见[开发入口](../development/README.md#请求追踪与交付)。[本地评测](../monitor/backend/README.md#质量评测接口)沿用现有链、角色、工具和轮次事件，旧请求缺少标识时保持未知。日志轮转不删除已汇总的本地统计。
+
 [自动开发流程](../intent/README.md#自动开发流程)沿用当前请求和 `log_event`。仅 `request.workflow` 可附带[受限统计](workflow_progress.py)。写入与读取分别校验固定阶段、状态、说明、角色、优先级、编号和依赖。需求字段、任务标题和验收条件逐项复用 `summarize_request` 生成主题标签，无法识别时显示「未识别主题」。原文、完整文档、计划、审查意见和执行答复不写入日志。
 
 LangChain 的 `with_listeners` 与 `Run.latency` 继续提供调用记录和耗时，无法确认业务层是否已经验收结构化回执。仅在这些判断点补充统计，复用同一文件的隔离、轮转和监测故障处理。锁定版 `PIIMiddleware` 针对邮箱等已知模式，不能保证拒绝任意命令或项目正文，因此仍使用固定词表。统计不写入终端，监测接口将其与可导出的事件分开返回。

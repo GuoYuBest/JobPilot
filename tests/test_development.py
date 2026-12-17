@@ -785,6 +785,9 @@ def test_chat_does_not_retain_history_or_change_manual_calls(cli: Mock, tmp_path
     update = EventFeed(tmp_path).read()
     assert update
     assert [e.entry for e in update[2].events if e.event == "request.started"] == ["chat", "manual"]
+    builds = [e.build_id for e in update[2].events if e.event == "request.started"]
+    assert builds[0] and len(builds[0]) == 16 and builds[0] == builds[1]
+    assert all(e.build_id is None for e in update[2].events if e.event != "request.started")
 
 
 @pytest.fixture

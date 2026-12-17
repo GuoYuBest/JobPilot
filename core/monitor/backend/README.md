@@ -8,6 +8,16 @@
 - 入口只监听 IPv4 回环地址，接受 `localhost` 或 `127.0.0.1` 的 Host。拒绝跨源浏览器请求。只开放页面、构建资源和下列接口。访问日志只记固定路由类别、状态码和响应头耗时。本机其他进程也能读取接口，请勿反向代理或共享端口。
 - `monitor_events.py` 通过 Pydantic 严格校验时间戳、级别、请求编号、角色、工具类型及指标。复用角色枚举、开发日志的条目编号规则和[标签校验](../../logger/llm_log.py)。`message` 由事件对应的固定中文说明、已验证的摘要或操作标签、失败原因重建。文件中的原始文案、命令、路径、参数、堆栈及额外字段不会返回。
 
+## 质量评测接口
+
+同源 `GET /api/evaluation` 要求唯一的 `Sec-Fetch-Site: same-origin`，不接受参数。由 [evaluation_store.py](evaluation_store.py) 串行汇总，使用短期 SQLite 连接，在开发日志目录维护 `evaluation.sqlite3`。只更新派生统计，日志、原任务和授权保持不变。日志或数据库不可安全读取时返回 503。浏览器不能指定文件、执行基准或调用模型。
+
+- `requests` 是按请求编号去重的统计快照，包括开始时间、可选开发版本、意图、分派结果、开发首轮结果、退回、耗时、角色及工具计数。每次读取复用 [event_feed.py](event_feed.py) 的文件检查、单行上限和事件白名单，按归档先后读到当前文件的完整行。缺少唯一开始事件的请求不导入，较短片段不能覆盖较长快照。接口返回刷新时间 `refreshed`、跳过的事件数 `skipped`、不完整请求数 `fragments`、仅保留在库中的请求数 `retained`。
+- [evaluation.py](evaluation.py) 只累计链计时和轮次用量。恢复任务按首次开始到结束计时，包含等待。分派完成后，须依次有开发、测试、审查的启动和完成回执，才能记为 `verified`。开发、测试都启动且明确收到缺陷时首轮记为未通过。无法判断时 `first_pass` 为空。最终交付仍由入口核验。相邻同类工具失败只是排查线索。
+- `benchmarks` 返回[离线命令](../benchmark.py)写入的最近 12 次运行，含套件、版本、开始时间、耗时和分组通过数。数据库独立于日志轮转，本地历史持续保留。库中不保存请求正文、事件明细、工具参数、测试输出或角色答复。
+
+复用 LangChain `Runnable.with_listeners` 和 `Run.latency` 已生成的事件。锁定版 LangSmith 的 `evaluate(upload_runs=False)` 可运行本地实验，不能直接从已有工作台日志还原退回、配对回执或提供同源统计接口。此处用标准库 SQLite、Pydantic 和现有 pytest 场景补齐这些能力，无需重新运行模型、加载文档或新增依赖。
+
 ## 原任务人工决策
 
 [任务接口](task_api.py)与事件流同端口。所有请求须由本机页面同源发起，携带浏览器生成的 `Sec-Fetch-Site: same-origin`。POST 另需同源 `Origin`、`Content-Type: application/json` 和单个 `X-JobPilot-Decision` 请求头，值取自当前详情的 `decision_token`。不接受表单、跨站请求、查询参数或旧版本。服务仅供可信本机单用户使用，没有账号登录。能伪造浏览器请求头并读取本机接口的其他进程仍属于信任边界内，禁止共享端口。

@@ -175,24 +175,24 @@ export const projectTodos: Todo[] = [
   ]),
   ...group('质量评估', 'evaluation', [
     {
-      id: 'eval-accounting', priority: 'P1', status: 'open',
+      id: 'eval-accounting', priority: 'P0', status: 'done',
       title: '修正分阶段耗时、Token 和调用次数统计',
       note: '逐次核对同一角色的多次调用。分别展示累计耗时与端到端耗时，避免重复计算链和模型用量，缺失记录标为未知。',
     },
     {
-      id: 'eval-store', priority: 'P1', status: 'open',
+      id: 'eval-store', priority: 'P0', status: 'done',
       title: '建立本地评测数据库',
       note: '按版本、样本和运行编号保存脱敏指标。重复导入不增加记录，重启后能查到历史结果。',
     },
     {
-      id: 'benchmark', priority: 'P1', status: 'open',
+      id: 'benchmark', priority: 'P0', status: 'active',
       title: '建立可重复运行的 JobPilot 工作台评测集',
-      note: '用脱敏或虚构的需求覆盖需求分析、开发、测试和交付。固定代码起点与验收条件，记录基线，每次只改变一个变量。',
+      note: '已建立 workflow-v1，离线覆盖 12 个模拟工作流场景。下一步固定代码起点和验收条件，验证真实需求、开发、测试和交付，每次只改变一个变量。',
     },
     {
-      id: 'trends', priority: 'P1', status: 'open',
+      id: 'trends', priority: 'P0', status: 'active',
       title: '开发评测看板，按版本对比工具异常率与返工成本',
-      note: '同一评测集对比样本量、交付成功率、首轮通过率、返工轮次、耗时和每次成功交付的 Token 成本。计入失败尝试，单列不完整记录。',
+      note: '已按日期和开发版本展示样本量、首轮结果、工具异常、退回批次、耗时与已报 Token。待补最终交付确认，再用同一评测集计算交付成功率与单次成功交付成本，计入失败尝试。',
     },
     {
       id: 'eval-langsmith', priority: 'P1', status: 'open',

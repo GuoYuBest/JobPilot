@@ -20,7 +20,7 @@ export function useTaskRead<T>(
     const controller = new AbortController()
     let timer: number | undefined
     async function update() {
-      let delay = 10000
+      let delay = intervalMs === 0 ? 0 : 10000
       try {
         const next = await read(AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]))
         if (controller.signal.aborted) return

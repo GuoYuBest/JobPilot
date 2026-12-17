@@ -3,6 +3,7 @@
 import os
 import re
 import stat
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -76,6 +77,32 @@ def _parse_line(line: bytes) -> MonitorEvent | None:
         except ValidationError:
             pass
     return None
+
+
+def iter_history(directory: Path) -> Iterator[MonitorEvent | None]:
+    """评测按时间顺序读完整归档。复用事件窗口的文件校验、单行上限和字段白名单。"""
+    for source in reversed(_list_files(directory.absolute())):
+        with source.path.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (info.st_dev, info.st_ino) != source.identity or info.st_nlink != 1:
+                raise OSError("日志轮转，请重新读取")
+            remaining = source.size
+            while remaining:
+                line = stream.readline(min(remaining, _MAX_LINE + 2))
+                if not line:
+                    raise OSError("日志已截断")
+                remaining -= len(line)
+                oversized = len(line.rstrip(b"\r\n")) > _MAX_LINE
+                while not line.endswith(b"\n") and remaining:
+                    line = stream.readline(min(remaining, _MAX_LINE + 2))
+                    if not line:
+                        raise OSError("日志已截断")
+                    remaining -= len(line)
+                    oversized = True
+                if line.endswith(b"\n"):
+                    yield None if oversized else _parse_line(line.rstrip(b"\r\n"))
+                elif source.path.name != LLM_LOG_FILE:
+                    yield None
 
 
 class EventFeed:

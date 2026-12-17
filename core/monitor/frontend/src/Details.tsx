@@ -208,7 +208,9 @@ export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; se
   const first = events[0]
   const request = events.find((e) => e.event === 'request.started')
   const cli = cliStatus(step)
-  const model = events.find((e) => e.event.startsWith('model.') && e.elapsed_ms != null)
+  const chains = events.filter((e) => e.event === 'chain.completed' || e.event === 'chain.failed')
+  const models = events.flatMap((e) => e.event.startsWith('model.') && e.elapsed_ms != null ? [e.elapsed_ms] : [])
+  const modelMs = models.reduce((total, value) => total + value, 0)
   const sandbox = events.find((e) => e.sandbox)?.sandbox
   const tools = trace.steps.filter((s) => s.parentId === step.id)
   const failed = tools.filter((s) => s.state === 'failed').length
@@ -332,14 +334,20 @@ export function Details({ trace, step, seeLogs }: { trace: Trace; step: Step; se
           )}
           {step.kind !== 'request' && (
             <>
-              <dt>{step.kind === 'result' ? '本次调用耗时' : '节点耗时'}</dt>
+              <dt>{step.kind === 'result' ? '本次调用耗时' : chains.length > 1 ? '已记录累计耗时' : '节点耗时'}</dt>
               <dd>{duration(step.elapsedMs)}</dd>
             </>
           )}
-          {model && duration(model.elapsed_ms) !== duration(step.elapsedMs) && (
+          {chains.length > 1 && (
             <>
-              <dt>模型耗时</dt>
-              <dd>{duration(model.elapsed_ms)}</dd>
+              <dt>末次链耗时</dt>
+              <dd>{duration(chains.at(-1)?.elapsed_ms)} · 共 {chains.length} 次结束记录</dd>
+            </>
+          )}
+          {models.length > 0 && duration(modelMs) !== duration(step.elapsedMs) && (
+            <>
+              <dt>模型累计耗时</dt>
+              <dd>{duration(modelMs)}</dd>
             </>
           )}
           {tokens(step) != null && (
