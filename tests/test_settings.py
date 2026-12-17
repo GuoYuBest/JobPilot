@@ -90,6 +90,10 @@ def test_development_uses_local_codex_defaults(tmp_path: Path) -> None:
     assert not development.context.should_summarize(32_001)
 
 
+def test_repository_keeps_workbench_auto_route_off_during_development() -> None:
+    assert not load_development_settings().auto_route
+
+
 def test_repository_development_context_budget() -> None:
     context = load_development_settings().context
     assert context == DevelopmentContextSettings(

@@ -44,7 +44,7 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | 字段 | 仓库配置 | 含义 |
 | --- | --- | --- |
 | `development.enabled` | `true` | 允许调用本机 Codex |
-| `development.auto_route` | `true` | 接受本项目入口 Codex 按规则转交的自然语言开发需求。关闭后保留原纯文本调用，不改变写入授权 |
+| `development.auto_route` | `false` | 工作台建设期间由 Codex 直接开发。关闭对话自动分派及依赖此开关的任务恢复，保留纯文本入口的独立校验 |
 | `development.codex_executable` | `"codex"` | PATH 中的可执行文件名或绝对路径，如 `C:/Program Files/Codex/codex.exe`。Windows 使用原生程序，禁止命令脚本、额外引号或参数 |
 | `development.intent_model` | `null` | 意图识别和历史摘要模型。留空时分类沿用 CLI 默认值，生成新摘要时显式指定[本机配置中的模型名](../../core/development/README.md#最终输入与摘要使用记录)，无法确定时停止生成 |
 | `development.role_model` | `null` | 角色调用模型，留空跟随 Codex 默认模型 |
