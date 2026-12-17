@@ -507,6 +507,38 @@ def test_plan_locations_follow_the_current_task_without_sharing_verdicts(cli: Mo
         assert "private-verification" not in prompt
 
 
+@pytest.mark.parametrize("evaluation", [True, False])
+def test_workbench_native_tools_are_scoped_to_roles(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, evaluation: bool
+) -> None:
+    settings = get_development_settings().model_copy(update={"standard_tools": True})
+    monkeypatch.setattr("backend.config._development", settings)
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("完成"),
+        _PASSED,
+        _AUDIT,
+    )
+    with patch("core.development.codex_model.run_metered", side_effect=cli) as driver:
+        if evaluation:
+            with evaluation_workspace("gpt-test") as root, measure_trial():
+                (root / "AGENTS.md").write_text("模拟规则", encoding="utf8")
+                result = run_development("修改筛选并验证", execute=True)
+        else:
+            result = run_development("修改筛选并验证", execute=True)
+    assert result.status == "routed"
+    assert driver.call_count == (6 if evaluation else 5)
+    for index, call in enumerate(driver.call_args_list):
+        active = not evaluation or index > 0
+        assert call.kwargs["evaluation"] is evaluation
+        assert call.kwargs["standard_tools"] is active
+        assert ("jobpilot 标准工具" in call.kwargs["prompt"].decode()) is active
+        assert "sandbox_workspace_write.network_access=false" in call.args[0]
+
+
 def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextStore) -> None:
     location = "src/filter.py <Filter> & caller"
     _set_replies(

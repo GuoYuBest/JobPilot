@@ -6,6 +6,8 @@
 
 ## 查看一次调用
 
+工作台[标准工具词表](tool_names.py)仅按 `jobpilot` 命名空间与明确的动态工具名归类。监测日志记录固定工具名，SWE 复用检索、阅读和验证子类，命令动作留空。协议完成时核对 动态工具成功标志及标准工具单个文本块的 JSON 状态。空匹配是正常返回，业务失败保留为失败事件，仅输出固定原因。命名空间、参数、错误详情和原文均不写入日志。复用 CLI 的 `CodexEvents`、SWE 的 `ToolReading` 和 LangChain `count_tokens_approximately`。LangChain 的工具回调不能直接观察 CLI 内部动态工具结果。见[事件校验](../../tests/test_codex_events.py)与[计量测试](../../tests/test_swe_usage.py)。
+
 打开[本地 Agent 监测台](../monitor/README.md)可以按请求查看角色创建、复用和工具结果。写入端和监测端共用 `get_llm_log_directory`、文件名、请求编号和事件标签约束。只有写入端会创建目录并轮转文件。
 
 通过[开发入口](../development/README.md)发起请求后，终端在标准错误中实时显示进度，标准输出仍只有一份结果 JSON。首次运行后，可在 PowerShell 查看最近 30 条事件并持续跟踪。

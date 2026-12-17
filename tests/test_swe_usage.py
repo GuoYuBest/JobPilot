@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from core.development.swe_usage import TurnMeter, measure_trial, start_meter
 from core.logger.command_labels import parse_command
+from core.logger.tool_names import TOOL_SUBTYPES
 from core.monitor.backend.swe_api import REPORT_NAME, Outcome, SweReport, read_swe
 from core.monitor.swe_trial import TrialReceipt, _record_stages
 
@@ -640,6 +641,48 @@ def test_unobserved_empty_and_structured_tool_output(tmp_path: Path) -> None:
     assert tools[0].estimated_tokens == tools[0].elapsed_ms == 0
     assert tools[1].status == "declined" and tools[1].timing is None and tools[1].elapsed_ms is None
     assert tools[-1].status == "incomplete" and "private" not in result.model_dump_json()
+
+
+def test_standard_dynamic_stages_and_failures(tmp_path: Path) -> None:
+    meter = TurnMeter("test_engineer")
+    for name in TOOL_SUBTYPES:
+        item = dict(
+            type="dynamicToolCall", namespace="jobpilot", tool=name, arguments="private", id=name
+        )
+        meter.observe("item/started", {"item": item})
+        status = "error" if name == "check_path" else "empty" if name == "search_code" else "ok"
+        text = json.dumps(dict(status=status, detail="private"))
+        blocks = [{"type": "inputText", "text": text}]
+        done = dict(
+            item,
+            contentItems=blocks,
+            success=name != "run_tests",
+            status="failed" if name == "type_check" else "completed",
+        )
+        meter.observe("item/completed", {"item": done})
+        meter.observe("item/completed", {"item": done})
+    _report(meter, 30, 8, 4)
+    receipt = _receipt()
+    _record_stages(receipt, [meter], tmp_path)
+    assert receipt.tool_trace and receipt.tool_counts
+    counts = receipt.tool_counts
+    assert (counts.total, counts.search, counts.read, counts.verify) == (16, 4, 8, 4)
+    response = receipt.tool_trace[0].responses[0]
+    assert response.stage == "mixed"
+    for name, reading in zip(TOOL_SUBTYPES, response.tools, strict=True):
+        assert reading.subtypes == [TOOL_SUBTYPES[name]] and not reading.actions
+        failed = name in {"check_path", "run_tests", "type_check"}
+        assert reading.status == ("failed" if failed else "completed")
+        assert reading.estimated_tokens and reading.output_bytes
+    assert "private" not in receipt.model_dump_json()
+    assert TrialReceipt.model_validate_json(receipt.model_dump_json()) == receipt
+
+
+def test_third_party_dynamic_tool_does_not_inherit_standard_labels() -> None:
+    meter = TurnMeter("direct")
+    item = dict(type="dynamicToolCall", id="x", tool="find_symbol", namespace="private")
+    meter.observe("item/completed", {"item": item})
+    assert meter.tool_counts and meter.tool_counts["other"] == 1
 
 
 @pytest.mark.parametrize(

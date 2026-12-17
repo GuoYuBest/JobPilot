@@ -24,6 +24,24 @@ CLI 输出契约用 Pydantic 的 `GenerateJsonSchema.field_title_should_be_set` 
 
 复用 `dynamic_prompt` 生成的 `SystemMessage`、已有字符边界及 `get_buffer_string(format="xml")`。LangChain 的加载、检索与回调接口不能控制子进程附加的项目文档。见[命令和边界测试](../../tests/test_development.py)。本机 CLI 的实际注入行为可用隔离的临时用户目录和本地模拟服务对照验证，不能从宿主提示词长度推算实际 Token 降幅。
 
+## 标准工具
+
+[开发配置](../../backend/config/README.md)启用后，普通工作台和 SWE 工作台由[适配器](codex_model.py)在同一次角色调用中使用 [App Server](swe_driver.py)。在本机 codex-cli 0.178.0-alpha.5 验证了实验协议 `thread/start.dynamicTools`，用 `jobpilot` 命名空间接收 `item/tool/call`。不部署 MCP 服务，不改全局配置。普通工作台保留模型配置和默认推理强度，SWE 仍核验指定模型与 low。旧配置可回到原 CLI 方式。协议、监测或回执不匹配即停止，不自动重发。
+
+| 角色权限 | 工具 | 范围 |
+|---|---|---|
+| 只读及执行 | `search_files`、`search_code`、`find_symbol` | 路径子串或 glob、单行字面量、Python 定义 |
+| 只读及执行 | `read_file`、`read_lines`、`read_symbol`、`read_docs` | 小文件、从 1 起的闭区间、限定符号、Markdown 标题和子节 |
+| 只读及执行 | `find_references`、`get_dependencies`、`check_path` | Python 静态引用和直接依赖、现存文件可读性。动态绑定须另核 |
+| 只读及执行 | `git_status`、`git_diff`、`check_diff` | 仅现存允许文件。状态含未跟踪，差异与空白检查只覆盖相对 HEAD 的已跟踪文件，不能证明删除或排除路径无变化 |
+| 仅执行 | `run_tests`、`run_lint`、`type_check` | 副本 .venv 中指定 pytest 文件或节点、单个 Python 文件的 Ruff 检查和 mypy |
+
+[工具契约](agent_tools.py)复用 Pydantic 严格参数、LangChain StructuredTool 和关闭追踪的本地调用。用 LangChain 外层 Agent 的工具绑定无法处理 CLI 内部事件，因此按线程、轮次、调用编号和实参核对后才调用。多次调用按编号分别响应。每项工具用独立 Codex 沙箱，宿主指定根目录和权限。验证以外只读，验证使用工作区写权限，关闭网络。保留原生补丁与已授权的必要补查。只把固定工具名、状态、错误类与计量写入原有事件体系。输出状态 `ok`、`empty`、`error` 分别表示命中、无匹配、失败。正文最多 4000 字符，截断需缩小范围。常见凭据行会遮盖，不能以此授权处理敏感材料。
+
+[清单](tool_scope.py)只允许普通 Git 仓库当前工作区，按跟踪和未忽略文件清单选择常用源码文档，限制项目目录并排除链接、敏感配置和隐藏判分文件。复用[文件快照](../file_snapshot.py)，单文件上限 512 KiB。[检索](source_tools.py)复用[静态索引](../roles/code_index.py)，扫描上限 1024 个文件和 16 Mi 字符。LangChain MarkdownHeaderTextSplitter 和 PythonCodeTextSplitter 无法同时保留原行号、标题范围及符号绑定。[验证工具](check_tools.py)固定命令参数和超时，限量读取输出，测试失败只提供摘要及位置。现有 SWE 校准命令没有同样的输出限制，不能直接处理工具输入。
+
+离线回归见[工具边界](../../tests/test_agent_tools.py)、[检索](../../tests/test_source_tools.py)、[验证](../../tests/test_check_tools.py)、[会话](../../tests/test_swe_driver.py)。
+
 ## 验证命令的等待
 
 Windows 角色用 `Test-Path -LiteralPath ... -PathType Leaf` 核实未知文件后再读取。已确认缺失的工作台架构由[资料加载器](../roles/README.md#工作台资料隔离)提前说明。可能没有匹配项时优先在已核实文件中用 `Select-String`。这些提示不替代执行结果，权限、读取或检查失败仍按原有事件记录。

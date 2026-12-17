@@ -21,6 +21,7 @@ from uuid import uuid4
 
 from .command_labels import is_command_action
 from .event_labels import FAILURE_REASONS, TOOL_TYPES, is_request_summary, is_tool_name
+from .tool_names import DYNAMIC_FAILURE_REASONS, TOOL_SUBTYPES
 from .workflow_progress import WorkflowProgress
 
 if TYPE_CHECKING:
@@ -95,7 +96,15 @@ def is_event_label(
             event == "tool.failed"
             and isinstance(tool, str)
             and tool in TOOL_TYPES
-            and value in FAILURE_REASONS
+            and (
+                value in FAILURE_REASONS
+                or (
+                    tool == "dynamic_tool_call"
+                    and isinstance(tool_name, str)
+                    and tool_name in TOOL_SUBTYPES
+                    and value in DYNAMIC_FAILURE_REASONS
+                )
+            )
             and (value != "检索无匹配" or (tool == "command_execution" and tool_name == "rg"))
         )
     return value in EVENT_LABELS.get(key, set())

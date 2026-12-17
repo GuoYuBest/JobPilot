@@ -1,0 +1,134 @@
+"""标准验证命令只用临时 Git 副本或假执行器，不接收任意选项。"""
+
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from core.development import check_tools as tools
+from core.development.tool_scope import ToolError
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "config", "core.autocrlf", "false")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_sample.py").write_text("x = 1\n", encoding="utf8", newline="\n")
+    (tmp_path / "secrets.txt").write_text("PRIVATE\n", encoding="utf8")
+    _git(tmp_path, "add", ".")
+    _git(
+        tmp_path,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "base",
+        "--no-gpg-sign",
+    )
+    return tmp_path
+
+
+def test_git_limits_status_and_diff_to_visible_sources(project: Path) -> None:
+    _git(project, "config", "diff.external", "not-an-executable")
+    assert tools.git_status(project) == tools.git_diff(project) == ""
+    assert "未执行" in tools.check_diff(project)
+    tracked = "tests/test_sample.py"
+    (project / tracked).write_text("x = 2\n", encoding="utf8", newline="\n")
+    _git(project, "add", tracked)
+    (project / "tests/test_new.py").write_text("y = 3\n", encoding="utf8")
+    (project / "secrets.txt").write_text("PRIVATE new\n", encoding="utf8")
+    assert set(tools.git_status(project).splitlines()) == {
+        "M  tests/test_sample.py",
+        "?? tests/test_new.py",
+    }
+    diff = tools.git_diff(project)
+    assert diff == tools.git_diff(project, tracked)
+    assert "+x = 2" in diff and "PRIVATE" not in diff and "test_new" not in diff
+    assert "OK" in tools.check_diff(project, tracked)
+    with pytest.raises(ToolError):
+        tools.check_diff(project, "tests/test_new.py")
+    for unsafe in ("secrets.txt", "../README.md", ":(glob)*", "--stat"):
+        with pytest.raises(ToolError):
+            tools.git_diff(project, unsafe)
+
+
+def test_check_preserves_whitespace_policy_and_redacts_source(project: Path) -> None:
+    _git(project, "config", "core.whitespace", "cr-at-eol")
+    path = project / "tests/test_sample.py"
+    path.write_bytes(b"x = 2\r\n")
+    assert "OK" in tools.check_diff(project)
+    path.write_bytes(b"x = 3  # PRIVATE  \r\n")
+    with pytest.raises(ToolError, match="check_failed") as error:
+        tools.check_diff(project)
+    assert error.value.exit_code
+    assert "tests/test_sample.py:1" in error.value.detail
+    assert "PRIVATE" not in error.value.detail
+
+
+def test_only_explicit_python_targets_and_no_argument_files(project: Path) -> None:
+    with patch.object(tools, "_python", side_effect=AssertionError):
+        for target in (
+            "tests",
+            "",
+            "tests/test_sample.py::-q",
+            "tests/test_sample.py::Bad[1]",
+            "tests/test_sample.py::test_x -q",
+            "tests/../tests/test_sample.py",
+        ):
+            with pytest.raises(ToolError, match="invalid_test"):
+                tools.run_tests(project, target)
+        for target in ("@args.py", "--fix.py", "README.md", "tests/test_missing.py"):
+            with pytest.raises(ToolError):
+                tools.run_lint(project, target)
+    with pytest.raises(ToolError, match="unavailable"):
+        tools.type_check(project, "tests/test_sample.py")
+
+
+def test_verification_only_reports_approved_diagnostics(project: Path) -> None:
+    node = "tests/test_sample.py::Suite::test_case"
+    with patch.object(tools, "_python", return_value=(0, "PRIVATE\n1 passed in 0.3s")) as run:
+        assert tools.run_tests(project, node) == f"{node}: 1 passed"
+        assert run.call_args.args[-2:] == ("--", node)
+    for code, report in (
+        (1, "FAILED tests/test_sample.py::test_bad - PRIVATE\n1 failed in 0.1s"),
+        (0, "1 skipped in 0.1s"),
+        (5, "no tests ran in 0.2s"),
+    ):
+        with (
+            patch.object(tools, "_python", return_value=(code, report)),
+            pytest.raises(ToolError) as err,
+        ):
+            tools.run_tests(project, node)
+        assert err.value.exit_code == code and "PRIVATE" not in err.value.detail
+    for method, label in ((tools.run_lint, "F401"), (tools.type_check, "[arg-type]")):
+        path = "tests/test_sample.py"
+        with patch.object(tools, "_python", return_value=(0, "PRIVATE")):
+            assert method(project, path).endswith("OK: " + path)
+        output = f"{path}:2:2: F401 PRIVATE\n{path}:3: error: PRIVATE [arg-type]"
+        with (
+            patch.object(tools, "_python", return_value=(1, output)),
+            pytest.raises(ToolError) as err,
+        ):
+            method(project, path)
+        assert label in err.value.detail and "PRIVATE" not in err.value.detail
+        assert err.value.exit_code == 1
+
+
+def test_child_output_cap_and_deadline(tmp_path: Path) -> None:
+    command = [sys.executable, "-I", "-B", "-c", "print('x' * 200)"]
+    with patch.object(tools, "_MAX_OUTPUT", 64), pytest.raises(ToolError, match="output_limit"):
+        tools._execute(tmp_path, command, git=False)
+    with (
+        patch.object(tools, "monotonic", side_effect=[0, 91]),
+        pytest.raises(ToolError, match="timeout"),
+    ):
+        tools._execute(tmp_path, command, git=False)

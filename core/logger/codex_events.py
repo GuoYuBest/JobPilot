@@ -8,6 +8,7 @@ from typing import TypedDict
 from .command_labels import parse_command
 from .event_labels import TOOL_TYPES, classify_tool_failure, extract_tool_name
 from .llm_log import ITEM_ID_PATTERN, log_event
+from .tool_names import dynamic_failure_reason
 
 _TOKEN_FIELDS = (
     "input_tokens",
@@ -118,12 +119,18 @@ class CodexEvents:
 
         # item.completed 仅表示工具已结束，非零退出码或失败状态优先。
         status = item.get("status")
+        dynamic_failure = dynamic_failure_reason(item)
         if (
             status in ("failed", "interrupted")
             or fields.get("exit_code", 0) != 0
             or item.get("error") is not None
+            or dynamic_failure is not None
         ):
-            fields["failure_reason"] = classify_tool_failure(item)
+            fields["failure_reason"] = (
+                classify_tool_failure(item)
+                if status == "interrupted" or dynamic_failure in (None, "原因未识别")
+                else dynamic_failure
+            )
             log_event("tool.failed", "工具调用失败", level=logging.ERROR, role=self.role, **fields)
         elif status == "completed" and (code is None or "exit_code" in fields):
             log_event("tool.completed", "工具调用完成", role=self.role, **fields)

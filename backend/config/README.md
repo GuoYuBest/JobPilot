@@ -60,6 +60,7 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | --- | --- | --- |
 | `development.enabled` | `true` | 允许调用本机 Codex |
 | `development.auto_route` | `false` | 工作台建设期间由 Codex 直接开发。关闭对话自动分派及依赖此开关的任务恢复，保留纯文本入口的独立校验 |
+| `development.standard_tools` | 仓库为 `true`，旧配置缺省为 `false` | 为已监测的工作台角色开启[标准工具](../../core/development/README.md#标准工具)。只读 13 项，获执行权限的开发和测试可用全部 16 项。分类、摘要和直连不注册 |
 | `development.project_retrieval` | 仓库用 `static`，缺省为 `rules` | 只控制[开发角色的资料排序](../../core/roles/README.md#工作台本地排序)。`rules` 用标题规则，`static` 用原文 BM25 和限定范围的 Python 静态定位，不调用模型。可选的 `gemma` 加本机提词及 BM25，`hybrid` 再加 BGE，`rerank` 再加交叉编码器。后三种模式沿用 `assistance.retrieval` 的本机模型映射，仅接受 Gemma |
 | `development.codex_executable` | `"codex"` | PATH 中的可执行文件名或绝对路径，如 `C:/Program Files/Codex/codex.exe`。Windows 使用原生程序，禁止命令脚本、额外引号或参数 |
 | `development.intent_model` | `null` | Codex 的最终意图分类模型，留空采用 CLI 默认值。仅在 `summary_provider` 为 `codex` 时也用于[历史摘要](../../core/development/README.md#最终输入与摘要使用记录) |

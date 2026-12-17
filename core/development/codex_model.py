@@ -60,7 +60,7 @@ from .event_stream import read_event_stream
 from .execution_monitor import run_execution
 from .local_summary import open_local_summary
 from .swe_driver import PlanningStep, planning_session, run_metered
-from .swe_usage import start_meter
+from .swe_usage import TurnMeter, start_meter
 from .task_store import TaskConflictError, TaskSession, get_development_task
 
 CHILD_MARKER = "JOBPILOT_CODEX_CHILD"
@@ -77,6 +77,12 @@ _WINDOWS_READ = (
     "-Encoding utf8。限目标目录，按符号用 Select-String -Context 3,6 取相关段，"
     "可能无匹配时优先用它。已跟踪文件可用 git grep -n -F。避开 rg、构建产物和临时目录。"
     "缺失说明影响，区分无匹配、读写权限、读取错误和验证失败。"
+)
+_STANDARD_READ = (
+    "优先调用 jobpilot 标准工具，已知定位直接 read_symbol 或 read_lines，"
+    "按需 search_code、read_docs、git_status、git_diff、check_diff。"
+    "同轮可批量核实独立位置，避免重复读取。无匹配不算失败。"
+    "禁用工具不得绕过，缺口明确说明。修改仍用原生补丁。"
 )
 _FINDINGS = (
     "defects 仅列已确认的本次开发代码缺陷，逐条填 development 中原开发 task_id、"
@@ -431,6 +437,16 @@ class CodexChatModel(BaseChatModel):
         )
         # 启用受管权限配置时，单独设置 --sandbox 可能仍沿用默认的只读权限。
         root, command = codex_command(executable, can_write)
+        standard_tools = bool(
+            self.settings.standard_tools
+            and self.role is not None
+            and messages
+            and isinstance(messages[0], SystemMessage)
+            and messages[0].additional_kwargs.get(WORKBENCH_SCOPE) is True
+            and is_request_tracked(request_id)
+        )
+        if standard_tools and not in_evaluation():
+            command.extend(["-c", "sandbox_workspace_write.network_access=false"])
         sandbox = "workspace-write" if can_write else "read-only"
         if self.role is None:
             command.extend(["--disable", "shell_tool", "-c", "project_doc_max_bytes=0"])
@@ -458,8 +474,15 @@ class CodexChatModel(BaseChatModel):
             if can_write:
                 options["UV_NO_CACHE"] = "1"
                 instructions += (
-                    "优先用 uv run --locked --no-cache 配合 python -m pytest -p no:cacheprovider "
-                    "指定用例或 ruff check 指定路径。pytest 省略 --basetemp。"
+                    "Python 验证优先用 jobpilot.run_tests、run_lint、type_check。"
+                    if standard_tools
+                    else (
+                        "优先用 uv run --locked --no-cache 配合 python -m pytest "
+                        "-p no:cacheprovider 指定用例或 ruff check 指定路径。"
+                        "pytest 省略 --basetemp。"
+                    )
+                )
+                instructions += (
                     "独立脚本在系统临时目录的 JobPilot/ 下按次隔离清理，受限用 output/temp/，"
                     "均不可用则报阻塞，不提权或盲重试。"
                     "禁止在项目根建临时目录或将 TEMP、TMP 指向项目根。"
@@ -538,8 +561,11 @@ class CodexChatModel(BaseChatModel):
         if can_write:
             instructions += _VERIFY_TOGETHER
             if output_model is IndependentTestReport:
+                status_tool = (
+                    "jobpilot.git_status" if standard_tools else "git status --short -uall"
+                )
                 instructions += (
-                    "首轮用 git status --short -uall 纳入未跟踪测试。逐点复用已有用例，"
+                    f"首轮用 {status_tool} 纳入未跟踪测试。逐点复用已有用例，"
                     "仅明确要求或覆盖不足时按授权补齐。"
                 )
                 if config.get("jobpilot_single_development") is True:
@@ -557,7 +583,9 @@ class CodexChatModel(BaseChatModel):
         schema_text = _render_schema(output_model) if output_model is not None else ""
         # 共同的只读工具用法放在角色资料之前，写入权限与执行约束仍随本次调用下发。
         common = _INSTRUCTIONS
-        if os.name == "nt" and self.role is not None:
+        if standard_tools:
+            common += _STANDARD_READ
+        elif os.name == "nt" and self.role is not None:
             common += _WINDOWS_READ
         shared = ""
         original_system = None
@@ -628,10 +656,12 @@ class CodexChatModel(BaseChatModel):
             payload = prompt.encode("utf-8")
             env = build_child_environment()
             try:
-                if (phase or can_write or usage) and not is_request_tracked(request_id):
+                if (phase or can_write or usage or standard_tools) and not is_request_tracked(
+                    request_id
+                ):
                     log_event("request.tracking.failed", "开发流程监测中断", level=logging.ERROR)
                     raise MonitoringInterruptedError("无法核对本次开发流程记录")
-                if in_evaluation():
+                if in_evaluation() or standard_tools:
                     planning = None
                     if (
                         role is Role.PROJECT_MANAGER
@@ -648,6 +678,8 @@ class CodexChatModel(BaseChatModel):
                         )
                     run_metered(
                         command,
+                        standard_tools=standard_tools,
+                        evaluation=in_evaluation(),
                         prompt=payload,
                         shared=shared,
                         planning=planning,
@@ -670,7 +702,9 @@ class CodexChatModel(BaseChatModel):
                                 if summary_id is None and not self.is_summarizer
                                 else None
                             ),
-                        ),
+                        )
+                        if in_evaluation()
+                        else TurnMeter(role.value if role else "unknown"),
                     )
                 elif can_write:
                     run_execution(

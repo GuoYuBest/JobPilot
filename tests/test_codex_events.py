@@ -7,11 +7,90 @@ from unittest.mock import patch
 import pytest
 
 from core.logger.codex_events import CodexEvents
+from core.logger.llm_log import is_event_label
+from core.logger.tool_names import TOOL_SUBTYPES
 from core.roles import Role
 
 
 def _line(kind: str, **fields: object) -> bytes:
     return json.dumps({"type": kind, **fields}).encode()
+
+
+def test_standard_tool_names_are_limited_to_the_host() -> None:
+    stream = CodexEvents(None)
+    with patch("core.logger.codex_events.log_event") as log:
+        for tool in TOOL_SUBTYPES:
+            item = dict(
+                type="dynamic_tool_call", tool=tool, namespace="jobpilot", arguments="private"
+            )
+            stream.handle_line(_line("item.started", item=item))
+            assert log.call_args.kwargs["tool_name"] == tool
+            assert is_event_label("tool.started", "tool_name", tool, "dynamic_tool_call")
+        for fields in (
+            {"tool": "run_tests", "namespace": "private"},
+            {"tool": "run_tests", "namespace": "jobpilot", "name": "check_diff"},
+            {"tool": "private", "namespace": "jobpilot"},
+        ):
+            stream.handle_line(_line("item.started", item=dict(type="dynamic_tool_call", **fields)))
+            assert "tool_name" not in log.call_args.kwargs
+        assert "private" not in str(log.call_args_list)
+
+
+@pytest.mark.parametrize(
+    ("name", "status", "result", "failed", "reason"),
+    [
+        ("search_code", "completed", {"status": "empty"}, False, None),
+        ("read_symbol", "completed", {"status": "ok", "data": "access denied"}, False, None),
+        (
+            "check_path",
+            "failed",
+            {"status": "error", "error": "invalid_path"},
+            True,
+            "工具路径无效",
+        ),
+        (
+            "run_tests",
+            "completed",
+            {"status": "error", "error": "check_failed"},
+            True,
+            "测试未通过",
+        ),
+        (
+            "run_lint",
+            "completed",
+            {"status": "error", "error": "check_failed"},
+            False,
+            "代码检查未通过",
+        ),
+        ("type_check", "failed", {"status": "error", "error": "timeout"}, False, "执行超时"),
+        ("check_diff", "completed", {"status": "error", "error": "private"}, True, "原因未识别"),
+        ("read_lines", "completed", {"status": "ok"}, True, "原因未识别"),
+        ("read_file", "failed", {"status": "empty"}, False, "原因未识别"),
+    ],
+)
+def test_dynamic_terminal_status_and_redaction(
+    name: str, status: str, result: dict[str, str], failed: bool, reason: str | None
+) -> None:
+    block = {"type": "inputText", "text": json.dumps(dict(result, detail="private"))}
+    item = dict(
+        type="dynamic_tool_call",
+        tool=name,
+        namespace="jobpilot",
+        arguments="private",
+        status=status,
+        contentItems=[block],
+        success=not failed,
+    )
+    with patch("core.logger.codex_events.log_event") as log:
+        CodexEvents(None).handle_line(_line("item.completed", item=item))
+        event = "tool.failed" if reason else "tool.completed"
+        assert log.call_args.args[0] == event
+        assert log.call_args.kwargs["tool_name"] == name
+        assert log.call_args.kwargs.get("failure_reason") == reason
+        if reason:
+            assert is_event_label(event, "failure_reason", reason, "dynamic_tool_call", name)
+        assert "private" not in str(log.call_args_list)
+    assert not is_event_label("tool.failed", "failure_reason", "工具路径无效", "command_execution")
 
 
 def test_turn_usage_is_limited_to_known_non_negative_integers() -> None:

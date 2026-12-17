@@ -3,6 +3,7 @@
 import re
 
 from .command_labels import COMMAND_NAMES, command_actions, is_simple_search, parse_command
+from .tool_names import TOOL_SUBTYPES, standard_tool_name
 
 # 只概括诉求，不能用于判断授权、角色或执行结果。
 _ACTIONS = {
@@ -217,7 +218,7 @@ _TOOL_NAMES: dict[str, set[str] | frozenset[str]] = {
     "web_search": {"web_search"},
     "collab_tool_call": {"spawn_agent", "send_input", "wait", "close_agent", "resume_agent"},
     "mcp_tool_call": _NAMED_TOOLS,
-    "dynamic_tool_call": _NAMED_TOOLS,
+    "dynamic_tool_call": _NAMED_TOOLS.union(TOOL_SUBTYPES),
     "tool_call": _NAMED_TOOLS,
 }
 TOOL_TYPES = frozenset(_TOOL_NAMES)
@@ -234,6 +235,8 @@ def extract_tool_name(tool: str, item: dict[str, object]) -> str | None:
     names = [item[key] for key in ("tool", "name", "tool_name") if key in item]
     if not names or not isinstance(names[0], str) or not is_tool_name(tool, names[0]):
         return None
+    if tool == "dynamic_tool_call" and names[0] not in _NAMED_TOOLS:
+        return standard_tool_name(item)
     return names[0] if all(name == names[0] for name in names) else None
 
 

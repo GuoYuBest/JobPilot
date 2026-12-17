@@ -37,6 +37,202 @@ def _session(root: Path, write: bool = False) -> _Session:
     return session
 
 
+_DYNAMIC_SERVER = """
+import json,sys
+def rpc(method):
+    msg=json.loads(sys.stdin.readline())
+    assert msg["method"]==method
+    return msg
+def send(**data):
+    print(json.dumps(data),flush=True)
+rpc("initialize")
+send(id=1,result={})
+rpc("initialized")
+thread=rpc("thread/start")["params"]
+assert "model" not in thread and thread["permissions"]==":workspace"
+group,=thread["dynamicTools"]
+assert group["name"]=="jobpilot" and len(group["tools"])==16
+send(id=2,result=json.loads(sys.argv[1]))
+assert "effort" not in rpc("turn/start")["params"]
+send(id=3,result={"turn":{"id":"r"}})
+def notify(method,**data):
+    send(method=method,params=dict(threadId="t",turnId="r",**data))
+notify("turn/started",turn={"id":"r"})
+calls=[dict(namespace="jobpilot",tool="read_file",arguments={"path":"private.py"}),
+       dict(namespace="jobpilot",tool="run_lint",arguments={"path":"private.py"})]
+for i,call in enumerate(calls):
+    notify("item/started",item=dict(type="dynamicToolCall",id=str(i),status="inProgress",**call))
+    send(id=i,method="item/tool/call",params=dict(
+        callId=str(i),threadId="t",turnId="r",supportedResultFormat="structuredContent",**call))
+for i in range(2):
+    msg=json.loads(sys.stdin.readline())
+    assert msg["id"]==i and msg["result"]["success"]
+    assert msg["result"]["contentItems"][0]["text"]==calls[i]["tool"]*1000
+for i in (1,0):
+    notify("item/completed",item=dict(type="dynamicToolCall",id=str(i),
+        status="completed",success=True,**calls[i]))
+notify("thread/tokenUsage/updated",tokenUsage={"total":{
+    "inputTokens":40,"cachedInputTokens":0,"outputTokens":3}})
+notify("turn/completed",turn={"id":"r","status":"completed"})
+assert not sys.stdin.read()
+"""
+
+
+def test_workbench_protocol_keeps_model_default_routes_two_tools() -> None:
+    root, command = codex_command("codex", True)
+    handshake = _handshake(root)
+    handshake["reasoningEffort"] = None
+    spawn = subprocess.Popen
+    role = Role.BACKEND_DEVELOPER
+    meter = TurnMeter(role.value)
+    with (
+        patch("core.logger.codex_events.log_event") as log,
+        patch("core.development.swe_driver.subprocess.Popen") as popen,
+        patch("core.development.swe_driver.call_tool") as call,
+        patch("core.development.swe_driver.is_request_tracked", return_value=True),
+    ):
+        popen.side_effect = lambda argv, **kw: spawn(
+            [sys.executable, "-u", "-c", _DYNAMIC_SERVER, json.dumps(handshake)], **kw
+        )
+        call.side_effect = lambda *a: dict(
+            success=True, contentItems=[dict(type="inputText", text=a[3] * 1000)]
+        )
+        run_metered(
+            [*command, "-"],
+            prompt=b"workbench",
+            cwd=root,
+            env={},
+            events=CodexEvents(role),
+            warning_seconds=8,
+            timeout=10,
+            meter=meter,
+            standard_tools=True,
+            evaluation=False,
+        )
+        assert [entry.args for entry in call.call_args_list] == [
+            ("codex", root, True, name, {"path": "private.py"})
+            for name in ("read_file", "run_lint")
+        ]
+        assert meter.tool_counts and meter.tool_counts["total"] == 2
+        assert "private.py" not in str(log.call_args_list)
+        assert "read_file" * 2 not in str(log.call_args_list)
+
+
+def _dynamic_call(session: _Session, **kv: object) -> None:
+    params: dict[str, object] = dict(
+        namespace="jobpilot",
+        tool="read_file",
+        arguments={"path": "private.py"},
+        threadId="t",
+        turnId="r",
+        callId="a",
+    )
+    params.update(kv)
+    session.receive(json.dumps(dict(id=0, method="item/tool/call", params=params)).encode())
+
+
+def test_dynamic_tools_bind_item_to_call_identity_permission_and_stage() -> None:
+    with (
+        evaluation_workspace("gpt-test") as root,
+        patch("core.development.swe_driver.call_tool") as call,
+        patch("core.development.swe_driver.is_request_tracked", return_value=True) as tracked,
+    ):
+        command = [*codex_command("codex", False)[1], "-"]
+        role = Role.CODE_REVIEWER
+        session = _Session(
+            command, root, b"prompt", CodexEvents(role), TurnMeter(role.value), standard_tools=True
+        )
+        with pytest.raises(ValueError):
+            _dynamic_call(session)
+        session.receive(b'{"id":1,"result":{}}')
+        assert b"read_file" in session.pending and b"run_tests" not in session.pending
+        session.receive(json.dumps(dict(id=2, result=_handshake(root, False))).encode())
+        assert json.loads(session.pending)["params"]["effort"] == "low"
+        session.receive(b'{"id":3,"result":{"turn":{"id":"r"}}}')
+
+        def notify(method: str, **data: object) -> None:
+            params = dict(threadId="t", turnId="r", **data)
+            session.receive(json.dumps(dict(method=method, params=params)).encode())
+
+        with pytest.raises(ValueError):
+            _dynamic_call(session)
+        item = dict(
+            type="dynamicToolCall",
+            namespace="jobpilot",
+            id="a",
+            tool="read_file",
+            arguments={"path": "private.py"},
+        )
+        with pytest.raises(ValueError):
+            notify("item/started", item=dict(item, tool="run_tests"))
+        notify("item/started", item=item)
+        for change in (
+            {"threadId": "other"},
+            {"turnId": "other"},
+            {"callId": "unknown"},
+            {"tool": "run_tests"},
+            {"namespace": "other"},
+            {"arguments": {"path": "other.py"}},
+        ):
+            with pytest.raises(ValueError):
+                _dynamic_call(session, **change)
+        with pytest.raises(ValueError):
+            session.receive(b'{"id":0,"method":"unknown","params":{}}')
+        call.assert_not_called()
+        call.return_value = dict(success=False, contentItems=[])
+        _dynamic_call(session)
+        with pytest.raises(ValueError):
+            _dynamic_call(session)
+        with pytest.raises(ValueError):
+            notify("turn/completed", turn=dict(id="r", status="completed"))
+        notify("item/completed", item=dict(item, status="failed", success=False))
+        with pytest.raises(ValueError):
+            notify("item/started", item=item)
+        tracked.return_value = False
+        notify("item/started", item=dict(item, id="b"))
+        params = dict(
+            threadId="t",
+            turnId="r",
+            callId="b",
+            namespace="jobpilot",
+            tool="read_file",
+            arguments=item["arguments"],
+        )
+        with pytest.raises(MonitoringInterruptedError):
+            session.receive(json.dumps(dict(id=1, method="item/tool/call", params=params)).encode())
+        call.assert_called_once_with("codex", root, False, "read_file", {"path": "private.py"})
+
+
+def test_tool_specs_need_opt_in_and_a_permitted_role() -> None:
+    root, command = codex_command("codex", True)
+    role = Role.BACKEND_DEVELOPER
+    for granted, enabled in ((None, True), (role, False)):
+        session = _Session(
+            [*command, "-"],
+            root,
+            b"p",
+            CodexEvents(granted),
+            TurnMeter(),
+            standard_tools=enabled,
+            evaluation=False,
+        )
+        session.receive(b'{"id":1,"result":{}}')
+        assert b"dynamicTools" not in session.pending
+        with pytest.raises(ValueError):
+            result = dict(_handshake(root), model="")
+            session.receive(json.dumps(dict(id=2, result=result)).encode())
+    with pytest.raises(ValueError):
+        _Session(
+            [*command, "-"],
+            root,
+            b"p",
+            CodexEvents(Role.PROJECT_MANAGER),
+            TurnMeter(),
+            standard_tools=True,
+            evaluation=False,
+        )
+
+
 def test_inject_requires_acknowledgement_before_turn() -> None:
     with evaluation_workspace("gpt-test") as root:
         cmd = codex_command("codex", False)[1]

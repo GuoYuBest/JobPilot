@@ -48,6 +48,7 @@
     "enabled": true,
     "auto_route": false,
     "project_retrieval": "static",
+    "standard_tools": true,
     "codex_executable": "codex",
     "intent_model": null,
     "role_model": null,

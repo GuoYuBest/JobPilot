@@ -1,4 +1,4 @@
-"""SWE 专用的临时 App Server 会话。单次提交，通知只在内存中转换。"""
+"""工作台角色与 SWE 的临时 App Server 会话。单次提交，通知只在内存中转换。"""
 
 import json
 import logging
@@ -14,10 +14,11 @@ from time import monotonic, sleep
 from typing import Any
 
 from core.intent.task_state import MonitoringInterruptedError
-from core.logger import log_event
+from core.logger import get_request_id, is_request_tracked, log_event
 from core.logger.codex_events import CodexEvents
-from core.roles import Role
+from core.roles import ROLE_REGISTRY, Role
 
+from .agent_tools import call_tool, tool_specs
 from .event_stream import READ_SIZE, EventLines
 from .swe_usage import TOOL_TYPES, TurnMeter
 
@@ -48,6 +49,9 @@ class _Session:
         events: CodexEvents,
         meter: TurnMeter,
         shared: str = "",
+        *,
+        standard_tools: bool = False,
+        evaluation: bool = True,
     ) -> None:
         # 只消费宿主 codex_command 生成的参数，拒绝不认识的新开关。
         if (
@@ -68,10 +72,29 @@ class _Session:
             else:
                 raise ValueError("不支持的 SWE 参数")
         self.cwd = cwd
-        self.model = options["--model"]
+        self.evaluation = evaluation
+        self.model = options.get("--model")
+        if evaluation and not self.model:
+            raise ValueError("评测必须指定模型")
         self.profile, self.sandbox = _PROFILES[options["--sandbox"]]
         if Path(options["--cd"]) != cwd or f'default_permissions="{self.profile}"' not in self.args:
             raise ValueError("评测副本或权限不一致")
+        self.can_write = self.profile == ":workspace"
+        self.request_id = get_request_id()
+        self.tools: list[dict[str, object]] = []
+        if standard_tools is True and isinstance(events.role, Role):
+            if self.can_write and not ROLE_REGISTRY[events.role].can_execute:
+                raise ValueError("角色与工具权限不符")
+            self.tools = tool_specs(self.can_write)
+        self.tool_names = {
+            tool["name"]
+            for group in self.tools
+            if group.get("name") == "jobpilot" and isinstance(entries := group.get("tools"), list)
+            for tool in entries
+        }
+        self.active_calls: dict[str, tuple[str, object]] = {}
+        self.call_ids: set[str] = set()
+        self.requests: set[int | str] = set()
         self.output = (
             Path(options["--output-last-message"]) if "--output-last-message" in options else None
         )
@@ -81,8 +104,9 @@ class _Session:
         self.shared = shared
         self.turn: _Object = {
             "input": [{"type": "text", "text": text[len(shared) :], "text_elements": []}],
-            "effort": "low",
         }
+        if evaluation:
+            self.turn["effort"] = "low"
         if "--output-schema" in options:
             self.turn["outputSchema"] = json.loads(Path(options["--output-schema"]).read_bytes())
         self.events = events
@@ -117,6 +141,8 @@ class _Session:
         self.thread_id = previous.thread_id
         self.previous_turn = previous.turn_id
         self.previous_usage = previous.usage
+        self.call_ids = previous.call_ids
+        self.requests = previous.requests
         self.entries, self.lines = previous.entries, previous.lines
         self._start_turn(5)
 
@@ -136,7 +162,8 @@ class _Session:
                 id=2,
                 method="thread/start",
                 params={
-                    "model": self.model,
+                    **({"model": self.model} if self.model else {}),
+                    **({"dynamicTools": self.tools} if self.tools else {}),
                     "cwd": str(self.cwd),
                     "ephemeral": True,
                     "approvalPolicy": "never",
@@ -152,8 +179,10 @@ class _Session:
                 or result["thread"]["ephemeral"] is not True
                 or Path(result["cwd"]) != self.cwd
                 or [Path(p) for p in result["runtimeWorkspaceRoots"]] != [self.cwd]
-                or result["model"] != self.model
-                or result["reasoningEffort"] != "low"
+                or not isinstance(result["model"], str)
+                or not result["model"].strip()
+                or (self.model is not None and result["model"] != self.model)
+                or (self.evaluation and result["reasoningEffort"] != "low")
                 or sandbox["type"] != self.sandbox
                 or sandbox.get("networkAccess", False) is not False
                 or sandbox.get("writableRoots")
@@ -222,6 +251,9 @@ class _Session:
 
     def receive(self, line: bytes) -> None:
         message = json.loads(line)
+        if message.get("method") == "item/tool/call":
+            self._call_tool(message)
+            return
         if "id" in message:
             self._respond(message)
             return
@@ -247,6 +279,12 @@ class _Session:
         ):
             self._check_turn(params.get("turnId", ""))
         if method in ("thread/tokenUsage/updated", "item/started", "item/completed"):
+            if (
+                method.startswith("item/")
+                and params["item"].get("type") == "dynamicToolCall"
+                and params["item"].get("namespace") == "jobpilot"
+            ):
+                self._track_call(params, method == "item/completed")
             self.meter.observe(method, params)
         elif method == "item/commandExecution/terminalInteraction" and params.get("turnId"):
             # 已核实线程与轮次。只转交通知类型，终端输入和进程标识不进入计量或日志。
@@ -275,6 +313,8 @@ class _Session:
                     and (not self.previous_turn or snake in self.previous_usage)
                 }
         elif method == "turn/completed":
+            if self.active_calls:
+                raise ValueError("动态工具缺少完成事件")
             if self.pending_id or params["turn"]["status"] != "completed":
                 self.events.handle_line(_encode(type="turn.failed"))
                 raise RuntimeError("Codex 本轮失败")
@@ -294,6 +334,69 @@ class _Session:
                 self.events.handle_line(_encode(type="turn.failed"))
                 raise RuntimeError("Codex 本轮失败")
             self.events.handle_line(_encode(type="error"))
+
+    def _track_call(self, params: _Object, completed: bool) -> None:
+        item = params["item"]
+        call_id = item["id"]
+        signature = (item["tool"], item["arguments"])
+        if (
+            self.pending_id
+            or not self.turn_id
+            or params.get("turnId") != self.turn_id
+            or self.events.has_completed
+            or not isinstance(call_id, str)
+            or not call_id.strip()
+            or item["tool"] not in self.tool_names
+        ):
+            raise ValueError("动态工具事件不匹配")
+        if completed:
+            if call_id not in self.call_ids or self.active_calls.get(call_id) != signature:
+                raise ValueError("动态工具回执不匹配")
+            del self.active_calls[call_id]
+        elif call_id in self.active_calls or call_id in self.call_ids or call_id in self.items:
+            raise ValueError("动态工具编号重复")
+        else:
+            self.active_calls[call_id] = signature
+
+    def _call_tool(self, message: _Object) -> None:
+        params = message.get("params")
+        request_id = message.get("id")
+        if (
+            not self.tools
+            or self.pending_id
+            or not self.thread_id
+            or not self.turn_id
+            or self.events.has_completed
+            or self.events.has_failed
+            or "result" in message
+            or "error" in message
+            or not isinstance(request_id, int | str)
+            or isinstance(request_id, bool)
+            or (isinstance(request_id, str) and not request_id.strip())
+            or request_id in self.requests
+            or not isinstance(params, dict)
+            or params.get("threadId") != self.thread_id
+            or params.get("turnId") != self.turn_id
+            or params.get("namespace") != "jobpilot"
+            or "arguments" not in params
+        ):
+            raise ValueError("工具调用身份或阶段不符")
+        call_id = params.get("callId")
+        name = params.get("tool")
+        if (
+            not isinstance(call_id, str)
+            or call_id in self.call_ids
+            or not isinstance(name, str)
+            or self.active_calls.get(call_id) != (name, params["arguments"])
+        ):
+            raise ValueError("工具未授权或调用编号重复")
+        self.requests.add(request_id)
+        self.call_ids.add(call_id)
+        if not is_request_tracked(self.request_id):
+            raise MonitoringInterruptedError("动态工具调用前监测已中断")
+        result = call_tool(self.args[0], self.cwd, self.can_write, name, params["arguments"])
+        # 一块通知可包含多个调用，已有应答也可能仅写出一部分。
+        self.pending += _encode(id=request_id, result=result)
 
 
 def _exchange(
@@ -379,6 +482,7 @@ class _PendingPlan:
             and session.cwd == previous.cwd
             and session.model == previous.model
             and session.args == previous.args
+            and session.tools == previous.tools
             and session.shared == previous.shared
             and used is not None
             and used + step.input_tokens <= min(step.budget_tokens, self.step.budget_tokens)
@@ -420,13 +524,25 @@ def run_metered(
     meter: TurnMeter,
     shared: str = "",
     planning: PlanningStep | None = None,
+    standard_tools: bool = False,
+    evaluation: bool = True,
 ) -> None:
     """单次发送。仅只读需求分析可将已完成的临时线程交给同请求的计划拆分。"""
     try:
-        session = _Session(command, cwd, prompt, events, meter, shared)
-        plans = _PLANS.get()
+        session = _Session(
+            command,
+            cwd,
+            prompt,
+            events,
+            meter,
+            shared,
+            standard_tools=standard_tools,
+            evaluation=evaluation,
+        )
+        plans = _PLANS.get() if evaluation else None
         if planning and (
-            events.role is not Role.PROJECT_MANAGER
+            not evaluation
+            or events.role is not Role.PROJECT_MANAGER
             or meter.role != Role.PROJECT_MANAGER.value
             or session.profile != ":read-only"
             or not shared

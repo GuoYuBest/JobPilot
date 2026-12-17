@@ -54,6 +54,8 @@ LangChain 消息和回调不提供 CLI 实际首响的分段 Token。可对照�
 
 `grade` 发布时按轮次编号自动归档。同一轮重新判分会更新该轮成绩，独立复测请使用新编号。要将可信、已脱敏的旧轮次加入[历史列表](backend/README.md#代码评测报告)，例如 `output/tests/swe-demo/report.json`，执行 `uv run --locked python -m core.monitor.swe_eval archive swe-demo`。仅校验并归档指定报告，不调用模型、不执行补丁、不改最新快照。已有同编号且内容不同的归档会拒绝导入。
 
+工作台角色可用[标准工具](../development/README.md#标准工具)。原生动态调用按固定工具名记入原阶段与操作子类，空匹配计完成，执行错误计失败。直连不注册工作台工具。角色可按授权使用原生工具，按实际事件计量，不按注册数量推算节省。
+
 ## 启动
 
 在项目根目录使用 Python 3.12、uv、Node.js 24 和 npm。第一次使用或更新依赖后执行以下命令。

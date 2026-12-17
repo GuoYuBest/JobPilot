@@ -7,6 +7,7 @@ from typing import Any, Literal
 from langchain_core.messages.utils import count_tokens_approximately
 
 from core.logger.command_labels import classify_read, command_actions
+from core.logger.tool_names import TOOL_SUBTYPES, dynamic_failure_reason, standard_tool_name
 
 type ToolKind = Literal[
     "commandExecution",
@@ -220,6 +221,8 @@ class ToolReading:
             subtypes = {"patch"}
         elif kind == "webSearch":
             subtypes = {"web_search"}
+        elif name := standard_tool_name(item):
+            subtypes = {TOOL_SUBTYPES[name]}
         else:
             subtypes = {"other_tool"}
         stages = {SUBTYPE_STAGES[subtype] for subtype in subtypes}
@@ -233,6 +236,7 @@ class ToolReading:
         elif (
             status in ("failed", "interrupted")
             or item.get("error") is not None
+            or dynamic_failure_reason(item) is not None
             or item.get("success") is False
             or (type(code) is int and code != 0)
         ):
