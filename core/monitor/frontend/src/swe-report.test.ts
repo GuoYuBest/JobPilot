@@ -122,7 +122,7 @@ test('历史报告拒绝重复轮次、错误计数和无效报告', () => {
   assert.ok(!validHistory({ reports: [], skipped: -1 }))
 })
 
-test('各轮以同轮 Codex 为基准，仅工作台显示数值大小箭头，相等时隐藏', async t => {
+test('以左侧为基准，仅右侧显示数值大小箭头，相等时隐藏', async t => {
   const current = { ...report, id: 'local-2', cases: [{ ...measured, platform: {
     ...passed, stages: [{ ...read, responses: 3, cached_input_tokens: 8 }],
   } }] }
@@ -146,13 +146,13 @@ test('各轮以同轮 Codex 为基准，仅工作台显示数值大小箭头，�
   const arrows = () => page.one('tfoot').all('td').map(cell =>
     cell.all('span')[0]?.attributes.get('title') ?? '')
   assert.match(page.textContent, /另有 2 份记录未载入/)
-  assert.deepEqual(arrows(), ['', '', '', '', '', '', '高于Codex 2', '', '', '低于Codex 10', '', ''])
-  const direct = page.all('section').find(n => n.attributes.get('class') === 'panel swe-side direct')
+  assert.deepEqual(arrows(), ['', '', '', '', '', '', '高于左侧 2', '', '', '低于左侧 10', '', ''])
+  const direct = page.all('section').find(n => n.attributes.get('class') === 'swe-side direct')
   assert.ok(direct)
   assert.equal(direct.all('span').filter(el => el.attributes.has('title')).length, 0)
   await fire(toggle())
   await fire(page.one('button', '查看报告'))
-  assert.deepEqual(arrows(), ['', '', '', '', '', '', '低于Codex 2', '', '', '高于Codex 10', '', ''])
+  assert.deepEqual(arrows(), ['', '', '', '', '', '', '低于左侧 2', '', '', '高于左侧 10', '', ''])
   assert.match(page.textContent, /local-1/)
   assert.equal(reads, 1)
   await fire(page.one('button', '刷新报告'))
@@ -194,4 +194,98 @@ test('历史接口不可用时显示最新报告和明确提示', async t => {
   })
   assert.match(page.textContent, /历史记录读取失败，当前仅显示最新报告/)
   assert.match(page.textContent, /local-1/)
+})
+
+test('左右选择共用于汇总、阶段和逐题结果，刷新与重新挂载后保留，交换轮次时固定来源', async t => {
+  const latest = { ...report, id: 'new-run', cases: [{ ...measured, direct: null }] }
+  const old = { ...report, id: 'old-run', cases: [{ ...measured, direct: {
+    ...passed, request_id: null, elapsed_ms: 200, input_tokens: 80, stages: [{ ...read, input_tokens: 80 }],
+  }, platform: { ...measured.platform, request_id: 'b'.repeat(32) } }] }
+  const other = { ...report, id: 'both', cases: [measured] }
+  const directOnly = { ...report, id: 'direct-only', cases: [{ ...measured, platform: null }] }
+  const all = [latest, old, other, directOnly]
+  let history: (typeof all)[number][] = all
+  let reads = 0
+  t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    if (path === '/api/tasks') return Response.json([])
+    assert.equal(options.method, 'GET')
+    assert.equal(path, '/api/swe/history')
+    reads++
+    return Response.json({ reports: history, skipped: 0 })
+  })
+  const { page, browser, fire, refresh } = await mountMonitor(t, 'fixture')
+  const records = new Map<string, string>()
+  Object.assign(localStorage, {
+    getItem: (key: string) => records.get(key) ?? null,
+    setItem: (key: string, value: string) => records.set(key, value),
+  })
+  await act(async () => {
+    browser.location.hash = '#swe'
+    browser.dispatchEvent(new Event('hashchange'))
+  })
+  async function choose(name: string, value: string) {
+    const field = page.all('select').find(el => el.attributes.get('aria-label') === name)!
+    field.value = value
+    await fire(field, 'change')
+  }
+  const grid = () => page.all('section').find(el => el.attributes.get('aria-label') === '逐题验收')!
+  const canvas = page.all('section').filter(el => el.attributes.get('aria-label') === '评测对比')
+  assert.equal(canvas.length, 1)
+  assert.equal(canvas[0].all('select').length, 2)
+  assert.deepEqual(canvas[0].all('section').map(el => el.attributes.get('aria-label')), [
+    '左侧 · Codex 直连', '右侧 · JobPilot 工作台', '阶段对比', '缓存分析', '逐题验收',
+  ])
+  const links = () => grid().all('a').map(link => link.attributes.get('href'))
+  assert.match(grid().textContent, /左侧 · Codex 直连old-run.*右侧 · JobPilot 工作台new-run/)
+  const [left, right] = canvas[0].all('select')
+  assert.equal(left.textContent, 'old-runbothdirect-only')
+  assert.equal(right.textContent, 'new-runold-runboth')
+  assert.deepEqual(links(), ['#request=' + passed.request_id])
+  assert.match(grid().textContent, /总 Token 100.*总 Token 50−50.0%/)
+  assert.match(page.one('tfoot').textContent, /200 ms80.*100 ms30/)
+  assert.ok(page.one('button', '交换左右').attributes.has('disabled'))
+  await choose('右侧评测记录', 'old-run')
+  await choose('左侧评测记录', 'both')
+  assert.deepEqual(links(), ['#request=' + 'b'.repeat(32)])
+  assert.equal(reads, 1)
+  await fire(page.one('button', '交换左右'))
+  const saved = grid().textContent
+  assert.match(saved, /左侧 · Codex 直连old-run.*右侧 · JobPilot 工作台both.*−50.0%/)
+  assert.deepEqual(links(), ['#request=' + passed.request_id])
+  history = [{ ...latest, id: 'newer' }, ...all]
+  await fire(page.one('button', '刷新报告'))
+  assert.equal(grid().textContent, saved)
+  await refresh()
+  assert.equal(grid().textContent, saved)
+  history = [latest]
+  await fire(page.one('button', '刷新报告'))
+  assert.match(page.textContent, /已选记录暂不可用.*暂无Codex 直连评测记录/)
+  assert.ok(page.one('button', '交换左右').attributes.has('disabled'))
+  history = all
+  await fire(page.one('button', '刷新报告'))
+  assert.equal(grid().textContent, saved)
+  await fire(page.one('button', '历史记录 4'))
+  await fire(page.one('button', '设为右侧'))
+  assert.match(grid().textContent, /左侧 · Codex 直连old-run.*右侧 · JobPilot 工作台new-run/)
+  await fire(page.one('button', '历史记录 4'))
+  await fire(page.one('button', '设为左侧'))
+  assert.match(grid().textContent, /左侧 · Codex 直连direct-only.*右侧 · JobPilot 工作台new-run/)
+})
+
+test('同题均值差额按配对题数折算，交换与历史按钮同属画布内的选择栏', async t => {
+  const testCase = { ...example, direct: { ...example.direct, elapsed_ms: 200, input_tokens: 60 } }
+  const both = { ...report, cases: [testCase, { ...testCase, id: 'JP-2' }] }
+  t.mock.method(globalThis, 'fetch', async (path: string) => path === '/api/tasks'
+    ? Response.json([]) : Response.json({ reports: [both], skipped: 0 }))
+  const { page, browser } = await mountMonitor(t, 'fixture')
+  await act(async () => {
+    browser.location.hash = '#swe'
+    browser.dispatchEvent(new Event('hashchange'))
+  })
+  const strip = page.all('div').find(el => el.attributes.get('class') === 'row swe-paired')!
+  assert.deepEqual(strip.all('span').map(el => el.attributes.get('title')).filter(Boolean),
+    ['右侧相对左侧 −100 ms', '右侧相对左侧 −30 Token'])
+  const toolbar = page.all('div').find(el => el.attributes.get('class') === 'swe-toolbar')!
+  assert.equal(toolbar.all('select').length, 2)
+  assert.deepEqual(toolbar.all('button').map(button => button.textContent), ['交换左右', '历史记录 1'])
 })

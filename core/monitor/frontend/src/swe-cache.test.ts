@@ -64,8 +64,10 @@ test('缺失写入与字符统计不补零，首次和后续响应按 Token 汇�
   assert.equal(unknown.repeated, undefined)
 })
 
-test('缓存分析按双方完整题汇总角色，旧报告只展示整体命中率', async t => {
-  const oldCase = { ...example, id: 'JP-2', platform: legacy }
+test('缓存分析固定左直连右工作台，仅右侧拆分角色，单侧缺明细时只展示整体命中率', async t => {
+  const oldCase = { ...example, id: 'JP-2', platform: {
+    ...legacy, stages: legacy.stages?.map(stage => ({ ...stage, cached_input_tokens: 30 })),
+  } }
   const replies = [[example, oldCase], [oldCase]]
   t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
     if (path === '/api/tasks') return Response.json([])
@@ -81,12 +83,15 @@ test('缓存分析按双方完整题汇总角色，旧报告只展示整体命�
   assert.match(page.textContent, /双侧调用明细齐全 1 \/ 2/)
   const table = page.all('table').find(node => node.textContent.includes('公共前缀'))!
   const rows = table.one('tbody').all('tr')
-  assert.deepEqual(rows.map(row => row.one('th').textContent), ['Codex 直连', 'JobPilot 工作台', '意图识别', '测试工程师'])
+  assert.deepEqual(rows.map(row => row.one('th').textContent), [
+    '左侧 · Codex 直连', '右侧 · JobPilot 工作台', '右侧 · 意图识别', '右侧 · 测试工程师',
+  ])
   const cells = (index: number) => rows[index].all('td').map(cell => cell.textContent)
+  assert.equal(cells(0)[1], '100 ms')
   assert.deepEqual(cells(1), ['2', '200 ms', '25.0%', '66.7%', '50.0%', '50', '—', '40', '10', '18'])
   assert.equal(cells(2)[3], '—')
   assert.equal(cells(3)[6], '30')
   await fire(page.one('button', '刷新报告'))
-  assert.match(page.textContent, /输入缓存命中率.*50.0%.*缺少双侧调用明细/)
+  assert.match(page.textContent, /输入缓存命中率左侧 · Codex 直连 50\.0%右侧 · JobPilot 工作台 30\.0%.*缺少双侧调用明细/)
   assert.doesNotMatch(page.textContent, /公共前缀/)
 })

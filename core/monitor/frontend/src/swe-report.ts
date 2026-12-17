@@ -24,7 +24,7 @@ export type SweCase = {
 }
 export type SweReport = { version: 1; id: string; created: string; model: string; cases: SweCase[] }
 
-const isId = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9-]{1,80}$/.test(value)
+export const isId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9-]{1,80}$/.test(value)
 const isSha = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value)
 
 function validStages(raw: unknown, elapsed: number, input: number | null, output: number | null):
