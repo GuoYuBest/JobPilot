@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   CalendarDays,
   ChartColumn,
@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react'
 import { History } from './History'
-import { PlanDetails } from './PlanDetails'
+import { usePlanDetails } from './PlanDetails'
 import { executionFlow } from './execution-flow'
 import { CopyId, Details, Metrics, Quality, RequestOverview, StatePill } from './Details'
 import FlowPanel from './FlowPanel'
@@ -46,17 +46,25 @@ function RequestContent({ id, connection, hidden, pin, ...props }: RequestProps 
 }) {
   const { trace, hasTask, workflow } = props
   const snapshot = useTaskSnapshot(id, connection, hidden || !hasTask, trace, workflow)
+  const task = hasTask ? snapshot.data : undefined
+  const connected = connection === 'connected' && (!hasTask || !snapshot.failed)
+  const plan = usePlanDetails({
+    task, workflow, idleSince: trace?.idleSince,
+    live: connected && (trace?.state === 'running' || !!trace?.idleSince),
+  })
   return <>
-    {hasTask && <TaskPanel id={id} connection={connection} trace={trace} workflow={workflow}
-      pin={pin} snapshot={snapshot} />}
-    {trace ? <RequestView {...props} trace={trace} task={hasTask ? snapshot.data : undefined}
-      connected={connection === 'connected' && (!hasTask || !snapshot.failed)} /> :
+    {hasTask && <TaskPanel id={id} connection={connection} trace={trace} pin={pin} snapshot={snapshot}>
+      {!trace && plan}
+    </TaskPanel>}
+    {trace ? <RequestView {...props} trace={trace} pin={pin} task={task} connected={connected}>
+      {plan}
+    </RequestView> :
       <div className="notice">当前日志窗口没有此任务的事件，仅显示已保存的任务资料。</div>}
   </>
 }
 
-function RequestView({ trace, traces, workflow, hasTask, task, connected }: RequestProps & {
-  trace: Trace; task?: TaskView; connected: boolean
+function RequestView({ trace, traces, workflow, task, connected, pin, children }: RequestProps & {
+  trace: Trace; task?: TaskView; connected: boolean; pin: () => void; children: ReactNode
 }) {
   const [active, select] = useState<string>()
   const [modes, setModes] = useState<GroupModes>({})
@@ -91,11 +99,6 @@ function RequestView({ trace, traces, workflow, hasTask, task, connected }: Requ
       <RequestOverview trace={trace} />
       {failure && <div className="notice" role="status">{failure.message}</div>}
       {workflow === null && <div className="notice" role="status">流程数据无效，当前仅显示可核对的记录。</div>}
-      {!hasTask && (workflow?.document || workflow?.tasks) && (
-        <section className="panel plan-details" aria-label="计划摘要">
-          <PlanDetails workflow={workflow} idleSince={trace.idleSince} />
-        </section>
-      )}
       <Metrics trace={trace} onErrors={() => showLogs({ level: 'errors', query: '' })} />
       <Quality key={trace.id} trace={trace} traces={traces} />
       <div className="workspace">
@@ -110,6 +113,12 @@ function RequestView({ trace, traces, workflow, hasTask, task, connected }: Requ
         <Details workflow={workflow} task={task} trace={trace} step={selected}
           seeLogs={() => showLogs({ ...allLogs, scope: selected.id })} />
       </div>
+      {children && (
+        <section className="panel plan-details" aria-label={task ? '任务明细' : '计划摘要'}
+          onFocus={pin} onPointerDown={pin}>
+          {children}
+        </section>
+      )}
       <LogPanel
         trace={trace}
         filters={filters}
@@ -379,6 +388,7 @@ export function Monitor() {
           <p>
             在 Codex
             中提出需求。这里按请求编号自动显示后端返回的进度。当前执行的节点会发光。点选角色查看阶段依据，拖动卡片调整位置，按序号和箭头核对先后。
+            在执行流程下方展开「需求文档」和「子任务与回执」，核对本次计划与进展。
             仅有日志时，未记录的环节保持未知。角色已回执不代表测试通过或完成交付。
           </p>
           <h3>查看一次开发请求</h3>

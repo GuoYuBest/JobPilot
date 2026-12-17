@@ -28,9 +28,11 @@
   list-style: none;
 }
 .plan-details details {
+  scroll-margin-top: 14px;
+}
+.plan-details details:not(:first-child) {
   border-top: 1px solid var(--line);
   padding-top: 8px;
-  scroll-margin-top: 14px;
 }
 .plan-details summary {
   color: var(--primary);

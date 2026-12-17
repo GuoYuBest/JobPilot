@@ -216,7 +216,17 @@ test('原任务记录的停止原因优先于通用提示，重读不重试执�
   assert.equal(posts.length, 0)
 })
 
-test('同一请求只展示一份原计划，流程更新时重读完整内容，返工撤回旧回执', async (t) => {
+function planAfterFlow(page: Awaited<ReturnType<typeof mountMonitor>>['page']) {
+  const blocks = page.one('main').children
+  const index = blocks.findIndex(block => block.all('h2').some(title => title.textContent === '执行流程'))
+  assert.ok(index >= 0)
+  const details = blocks[index + 1]
+  assert.deepEqual(details.all('details').map(section => section.attributes.get('id')), ['plan-document', 'plan-tasks'])
+  assert.equal(blocks[index + 2].attributes.get('id'), 'events')
+  return details
+}
+
+test('执行流程下只展示一份原计划，流程更新时重读完整内容，返工撤回旧回执', async (t) => {
   const { page, panel, api, reads, posts, pushWorkflow } = await openTask(t, unconfirmed)
   const progress: Workflow = {
     request_id: id, document: { goal: '脱敏主题' }, stages: [{ stage: 'document', status: 'completed' }],
@@ -230,11 +240,14 @@ test('同一请求只展示一份原计划，流程更新时重读完整内容�
   assert.equal(page.all('button').filter(button => button.attributes.get('aria-current') === 'step').length, 1)
   const sections = page.all('summary').filter(row => /需求文档|子任务/.test(row.textContent))
   assert.equal(sections.length, 2)
-  assert.deepEqual(panel().all('dt').map(item => item.textContent), ['具体目标', '范围与限制', '验收标准'])
-  assert.match(panel().textContent, /展示日期.*桌面监测台.*显示日期/s)
-  assert.doesNotMatch(panel().textContent, /脱敏/)
-  assert.match(panel().textContent, /T1.*运行中.*T2.*已保存完成回执/s)
-  const original = panel().all('details')
+  assert.equal(panel().all('details').length, 0)
+  assert.ok(panel().one('button', '取消任务'))
+  const details = planAfterFlow(page)
+  assert.deepEqual(details.all('dt').map(item => item.textContent), ['具体目标', '范围与限制', '验收标准'])
+  assert.match(details.textContent, /展示日期.*桌面监测台.*显示日期/s)
+  assert.doesNotMatch(details.textContent, /脱敏/)
+  assert.match(details.textContent, /T1.*运行中.*T2.*已保存完成回执/s)
+  const original = details.all('details')
   const readCount = () => reads.filter(path => path === detail).length
   const before = readCount()
   await pushWorkflow({ ...progress, request_id: other })
@@ -249,9 +262,33 @@ test('同一请求只展示一份原计划，流程更新时重读完整内容�
   }
   await pushWorkflow(progress)
   assert.equal(readCount(), before + 1)
-  assert.match(panel().textContent, /范围变更.*①原有条目②新条目.*已完成 0 \/ 2.*T2P1修订页面.*T3.*复测更新/s)
-  assert.doesNotMatch(panel().textContent, /已保存完成回执|T1|运行中/)
-  assert.ok(original.every((node,i) => panel().all('details')[i] === node))
+  const updated = planAfterFlow(page)
+  assert.match(updated.textContent, /范围变更.*①原有条目②新条目.*已完成 0 \/ 2.*T2P1修订页面.*T3.*复测更新/s)
+  assert.doesNotMatch(updated.textContent, /已保存完成回执|T1|运行中/)
+  assert.ok(original.every((node,i) => updated.all('details')[i] === node))
+  assert.equal(posts.length, 0)
+})
+
+test('同一任务退出和重返日志窗口时保留各自的展开状态', async (t) => {
+  const { page, panel, pushWorkflow } = await openTask(t, unconfirmed)
+  await pushWorkflow({ request_id: id, stages: [] }, true)
+  const doc = planAfterFlow(page).all('details')[0]
+  Object.assign(doc, { open: true })
+  await act(async () => { doc.dispatchEvent(new Event('toggle')) })
+  await pushWorkflow({ request_id: other, stages: [] }, true)
+  assert.deepEqual(panel().all('details').map(item => item.attributes.has('open')), [true, false])
+  await pushWorkflow({ request_id: id, stages: [] }, true)
+  assert.deepEqual(planAfterFlow(page).all('details').map(item => item.attributes.has('open')), [true, false])
+})
+
+test('待授权时图下明细自动展开，授权仍在原任务面板，空计划不留空卡片', async (t) => {
+  const { page, panel, api, posts, pushWorkflow } = await openTask(t, plan)
+  await pushWorkflow({ request_id: id, stages: [] }, true)
+  assert.ok(planAfterFlow(page).all('details').every(section => section.attributes.has('open')))
+  assert.equal(panel().one('input').checked, false)
+  api.view = { ...waiting, revision: plan.revision + 1 }
+  await pushWorkflow({ request_id: id, stages: [] })
+  assert.ok(!page.all('section').some(section => section.attributes.get('aria-label') === '任务明细'))
   assert.equal(posts.length, 0)
 })
 
@@ -281,7 +318,7 @@ test('只有日志的请求仍能看到唯一一份脱敏摘要，空快照移�
   await pushWorkflow(summary, true)
   assert.deepEqual(page.all('summary').filter(row => /脱敏摘要/.test(row.textContent)).map(row => row.textContent),
     ['需求文档 · 脱敏摘要', '子任务 · 1 · 脱敏摘要'])
-  assert.match(page.textContent, /模拟主题.*任务摘要/s)
+  assert.match(planAfterFlow(page).textContent, /模拟主题.*任务摘要/s)
   await pushWorkflow({ request_id: id, stages: [] })
   assert.doesNotMatch(page.textContent, /模拟主题|任务摘要/)
 })

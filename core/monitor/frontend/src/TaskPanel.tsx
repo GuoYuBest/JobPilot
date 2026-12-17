@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ClipboardList, RefreshCw } from 'lucide-react'
-import { PlanDetails } from './PlanDetails'
 import { roleList } from './labels'
 import {
   actionNames,
@@ -141,7 +140,7 @@ function DecisionTimeline({ task }: { task: TaskView }) {
 
 type Props = {
   id: string; connection: string; pin: () => void; snapshot: ReturnType<typeof useTaskSnapshot>
-  trace?: Trace; workflow?: Workflow | null
+  trace?: Trace; children?: ReactNode
 }
 
 function receiptNotice(task: TaskView, trace?: Trace) {
@@ -176,13 +175,11 @@ export function useTaskSnapshot(
   return { ...snapshot, submitting, setSubmitting }
 }
 
-export function TaskPanel({ id, connection, pin, trace, workflow, snapshot }: Props) {
+export function TaskPanel({ id, connection, pin, trace, children, snapshot }: Props) {
   const { data: task, failed, loading, refresh, submitting, setSubmitting } = snapshot
   const [feedback, setFeedback] = useState<{ error: boolean; text: string }>()
   const [confirmedRevision, setConfirmedRevision] = useState<number>()
   const busy = useRef(false)
-  const live = !failed && connection === 'connected' && trace?.id === id
-    && (trace.state === 'running' || !!trace.idleSince)
   // 202 后短暂的 ready 仍可能允许 confirm，不能让连续点击再次启动规划。
   const confirming = task?.status === 'ready' && task.revision === confirmedRevision
   const unconfirmed = task?.status === 'unconfirmed' && !failed
@@ -267,7 +264,8 @@ export function TaskPanel({ id, connection, pin, trace, workflow, snapshot }: Pr
           )}
         </>
       )}
-      <PlanDetails task={task} workflow={workflow} live={live} idleSince={trace?.idleSince} />
+      {/* 日志窗口外的任务没有执行图，仍在原任务内提供核对依据。 */}
+      {children}
       {task && (
         <>
           {task.actions.length > 0 && !failed && (
