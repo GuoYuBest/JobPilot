@@ -51,18 +51,17 @@
 }
 .swe-toolbar {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto;
+  grid-template-columns: 50% minmax(0, 1fr) auto;
   align-items: center;
   gap: 16px;
   padding: 12px 18px;
 }
 .swe-toolbar button { white-space: nowrap; }
-.swe-toolbar .swe-swap { color: var(--primary); }
 .swe-latest { color: var(--primary); }
 .swe-latest:hover { text-decoration: underline; }
 .swe-history { border-top: 1px solid var(--line); }
-@media (max-width: 1280px) {
-  .swe-toolbar { gap: 10px; padding-inline: 12px; }
+@media (max-width: 1480px) {
+  .swe-toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; gap: 10px; padding-inline: 12px; }
   .swe-toolbar .outline { padding-inline: 8px; }
   .swe .swe-picker { gap: 6px; }
 }
@@ -93,7 +92,6 @@
   padding: 0 8px;
   text-overflow: ellipsis;
 }
-.swe-toolbar .swe-swap:disabled { color: var(--sub); opacity: 0.65; cursor: not-allowed; }
 .swe-picker select:hover { border-color: var(--primary); }
 .swe-side .swe-info { font-size: 12px; justify-content: space-between; gap: 6px; }
 .swe .swe-paired { gap: 8px 24px; color: var(--sub); }

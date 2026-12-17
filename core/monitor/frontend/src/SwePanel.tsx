@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowLeftRight, ArrowUp, ChevronDown, CodeXml, ExternalLink, History, RefreshCw } from 'lucide-react'
+import { ArrowDown, ArrowUp, ChevronDown, CodeXml, ExternalLink, History, RefreshCw } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { ratio } from './evaluation'
 import { duration } from './labels'
@@ -112,23 +112,24 @@ type ComparisonProps = {
   reports: SweReport[]
   picks: Picks
   setPicks: (value: Partial<Picks>) => void
-  missing: boolean
 }
 
 function Picker({ side, selected, reports, onChange }: {
   side: Arm; selected: string; reports: SweReport[]; onChange: (id: string) => void
 }) {
   const available = reports.filter(report => hasResults(report, side))
+  const current = available.find(item => item.id === selected)
+  const label = (item: SweReport) => dateLabel(item) + ' · ' + item.id
   return <div className="swe-picker">
     <h2>{names[side]}</h2>
     <select aria-label={side === 'direct' ? '左侧评测记录' : '右侧评测记录'}
-      value={selected} title={selected} disabled={!available.length}
+      value={selected} title={current && label(current)} disabled={!available.length}
       onChange={event => onChange(event.target.value)}>
       {!available.length && <option value="">暂无记录</option>}
       {available.map(item => {
         const tested = item.cases.filter(row => row[side]).length
         const coverage = tested === item.cases.length ? '' : ' · 已测 ' + tested + '/' + item.cases.length
-        return <option key={item.id} value={item.id}>{item.id}{coverage}</option>
+        return <option key={item.id} value={item.id}>{label(item)}{coverage}</option>
       })}
     </select>
   </div>
@@ -146,7 +147,7 @@ function Delta({ before, after, time = false }: { before: Value; after: Value; t
     title={'右侧相对左侧 ' + amount + (time ? '' : ' Token')}>{change}</span>
 }
 
-function Comparison({ reports, picks, setPicks, missing }: ComparisonProps) {
+function Comparison({ reports, picks, setPicks }: ComparisonProps) {
   const [expanded, setExpanded] = useState(false)
   const current = picks.left === picks.right ? picks.left : null
   function view(report: SweReport) {
@@ -158,8 +159,6 @@ function Comparison({ reports, picks, setPicks, missing }: ComparisonProps) {
   }
   const left = reports.find(item => item.id === picks.left)
   const right = reports.find(item => item.id === picks.right)
-  const canSwap = !missing && left && right && left !== right
-    && hasResults(right, 'direct') && hasResults(left, 'platform')
   const cases = compareCases(left, right)
   const paired = pairedCases(cases)
   const matching = cases.filter(item => !item.absent).length
@@ -181,11 +180,6 @@ function Comparison({ reports, picks, setPicks, missing }: ComparisonProps) {
     <div className="swe-controls">
       <div className="swe-toolbar">
         <Picker side="direct" selected={picks.left} reports={reports} onChange={left => setPicks({ left })} />
-        <button className="outline swe-swap" disabled={!canSwap}
-          title={canSwap ? '仅交换轮次，左侧仍为 Codex，右侧仍为工作台' : '需选择两个均有直连和工作台结果的不同轮次'}
-          onClick={() => setPicks({ left: picks.right, right: picks.left })}>
-          <ArrowLeftRight size={15} />交换左右
-        </button>
         <Picker side="platform" selected={picks.right} reports={reports} onChange={right => setPicks({ right })} />
         <button className="outline swe-toggle" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           <History size={15} />历史记录 <span>{reports.length}</span><ChevronDown size={14} />
@@ -358,7 +352,7 @@ export default function SwePanel() {
     {missing && <div className="notice" role="status">已选记录暂不可用，缺失的一侧暂时显示可用轮次。</div>}
     {storageFailed && <div className="notice" role="alert">浏览器无法保存选择，刷新网页后可能无法恢复。</div>}
     {failed && <div className="notice" role="alert">报告读取失败，请检查本机评测文件。{picks && '下方保留上次读取的报告。'}</div>}
-    {picks ? <Comparison reports={reports} picks={picks} setPicks={select} missing={missing} /> : !failed && <section className="panel swe-blank" role="status">
+    {picks ? <Comparison reports={reports} picks={picks} setPicks={select} /> : !failed && <section className="panel swe-blank" role="status">
       {loading ? '正在读取代码评测报告…' : data?.skipped ? '没有可读取的报告，请检查本机评测文件。' : '暂无代码评测报告。此页面只读取本机结果，刷新不会启动评测。'}
     </section>}
   </main>

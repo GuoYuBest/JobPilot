@@ -196,12 +196,14 @@ test('历史接口不可用时显示最新报告和明确提示', async t => {
   assert.match(page.textContent, /local-1/)
 })
 
-test('左右选择共用于汇总、阶段和逐题结果，刷新与重新挂载后保留，交换轮次时固定来源', async t => {
-  const latest = { ...report, id: 'new-run', cases: [{ ...measured, direct: null }] }
-  const old = { ...report, id: 'old-run', cases: [{ ...measured, direct: {
+test('两侧候选按来源显示完整本地时间，独立选择后刷新与重新挂载均保留', async t => {
+  const latest = { ...report, id: 'new-run', created: '2026-01-02T16:50:48Z', cases: [{ ...measured, direct: null }] }
+  const old = { ...report, id: 'old-run', created: '2026-01-02T16:50:47Z', cases: [{ ...measured, direct: {
     ...passed, request_id: null, elapsed_ms: 200, input_tokens: 80, stages: [{ ...read, input_tokens: 80 }],
   }, platform: { ...measured.platform, request_id: 'b'.repeat(32) } }] }
-  const other = { ...report, id: 'both', cases: [measured] }
+  const other = { ...report, id: 'both', created: '2026-01-01T19:24:03Z', cases: [
+    measured, { ...measured, id: 'JP-002', direct: null, platform: null },
+  ] }
   const directOnly = { ...report, id: 'direct-only', cases: [{ ...measured, platform: null }] }
   const all = [latest, old, other, directOnly]
   let history: (typeof all)[number][] = all
@@ -238,17 +240,23 @@ test('左右选择共用于汇总、阶段和逐题结果，刷新与重新挂�
   const links = () => grid().all('a').map(link => link.attributes.get('href'))
   assert.match(grid().textContent, /左侧 · Codex 直连old-run.*右侧 · JobPilot 工作台new-run/)
   const [left, right] = canvas[0].all('select')
-  assert.equal(left.textContent, 'old-runbothdirect-only')
-  assert.equal(right.textContent, 'new-runold-runboth')
+  const label = (item: (typeof all)[number]) =>
+    new Date(item.created).toLocaleString('zh-CN', { hour12: false }) + ' · ' + item.id
+  const partial = label(other) + ' · 已测 1/2'
+  assert.deepEqual(left.all('option').map(option => option.textContent), [label(old), partial, label(directOnly)])
+  assert.deepEqual(right.all('option').map(option => option.textContent), [label(latest), label(old), partial])
   assert.deepEqual(links(), ['#request=' + passed.request_id])
   assert.match(grid().textContent, /总 Token 100.*总 Token 50−50.0%/)
   assert.match(page.one('tfoot').textContent, /200 ms80.*100 ms30/)
-  assert.ok(page.one('button', '交换左右').attributes.has('disabled'))
   await choose('右侧评测记录', 'old-run')
+  assert.match(grid().textContent, /左侧 · Codex 直连old-run.*右侧 · JobPilot 工作台old-run/)
   await choose('左侧评测记录', 'both')
+  assert.match(grid().textContent, /左侧 · Codex 直连both.*右侧 · JobPilot 工作台old-run/)
+  assert.doesNotMatch(page.textContent, /交换左右/)
   assert.deepEqual(links(), ['#request=' + 'b'.repeat(32)])
+  await choose('左侧评测记录', 'old-run')
+  await choose('右侧评测记录', 'both')
   assert.equal(reads, 1)
-  await fire(page.one('button', '交换左右'))
   const saved = grid().textContent
   assert.match(saved, /左侧 · Codex 直连old-run.*右侧 · JobPilot 工作台both.*−50.0%/)
   assert.deepEqual(links(), ['#request=' + passed.request_id])
@@ -260,7 +268,7 @@ test('左右选择共用于汇总、阶段和逐题结果，刷新与重新挂�
   history = [latest]
   await fire(page.one('button', '刷新报告'))
   assert.match(page.textContent, /已选记录暂不可用.*暂无Codex 直连评测记录/)
-  assert.ok(page.one('button', '交换左右').attributes.has('disabled'))
+  assert.doesNotMatch(page.textContent, /交换左右/)
   history = all
   await fire(page.one('button', '刷新报告'))
   assert.equal(grid().textContent, saved)
@@ -272,7 +280,7 @@ test('左右选择共用于汇总、阶段和逐题结果，刷新与重新挂�
   assert.match(grid().textContent, /左侧 · Codex 直连direct-only.*右侧 · JobPilot 工作台new-run/)
 })
 
-test('同题均值差额按配对题数折算，交换与历史按钮同属画布内的选择栏', async t => {
+test('同题均值差额按配对题数折算，选择栏只保留历史按钮和两侧选择器', async t => {
   const testCase = { ...example, direct: { ...example.direct, elapsed_ms: 200, input_tokens: 60 } }
   const both = { ...report, cases: [testCase, { ...testCase, id: 'JP-2' }] }
   t.mock.method(globalThis, 'fetch', async (path: string) => path === '/api/tasks'
@@ -287,5 +295,5 @@ test('同题均值差额按配对题数折算，交换与历史按钮同属画�
     ['右侧相对左侧 −100 ms', '右侧相对左侧 −30 Token'])
   const toolbar = page.all('div').find(el => el.attributes.get('class') === 'swe-toolbar')!
   assert.equal(toolbar.all('select').length, 2)
-  assert.deepEqual(toolbar.all('button').map(button => button.textContent), ['交换左右', '历史记录 1'])
+  assert.deepEqual(toolbar.all('button').map(button => button.textContent), ['历史记录 1'])
 })
