@@ -6,8 +6,8 @@ import { act, createElement } from 'react'
 import ts from 'typescript'
 import type { Workflow } from './workflow.ts'
 
-// Node 原生测试只擦除 .ts 类型。仅在导入监测台期间补齐 TSX、无扩展名引用和静态资源。
-async function loadMonitor() {
+// 组件可能在切换页签后才加载。仅在本次测试期间补齐 TSX、无扩展名引用和静态资源。
+async function loadMonitor(t: TestContext) {
   const source = new URL('.', import.meta.url).href
   const hooks = registerHooks({
     resolve(name, context, next) {
@@ -33,11 +33,8 @@ async function loadMonitor() {
       return { shortCircuit: true, format: 'module', source: outputText }
     },
   })
-  try {
-    return await import('./Monitor.tsx')
-  } finally {
-    hooks.deregister()
-  }
+  t.after(() => hooks.deregister())
+  return import('./Monitor.tsx')
 }
 
 // 只模拟 React DOM 所需的节点、属性及事件目标。状态、事件处理、请求与重渲染使用真实组件。
@@ -160,7 +157,7 @@ export async function mountMonitor(t: TestContext, id: string) {
     Object.defineProperty(globalThis, key, { configurable: true, value })
   }
   const { createRoot } = await import('react-dom/client')
-  const { Monitor } = await loadMonitor()
+  const { Monitor } = await loadMonitor(t)
   const page = new TestNode('div')
   const mounted = createRoot(page as unknown as HTMLElement)
   root = mounted

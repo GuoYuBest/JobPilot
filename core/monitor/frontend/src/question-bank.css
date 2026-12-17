@@ -1,0 +1,135 @@
+.question-bank {
+  padding: 20px max(22px, (100% - 1550px) / 2) 22px;
+}
+.question-bank .summary {
+  flex-wrap: wrap;
+}
+.bank-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  text-decoration: none;
+}
+.bank-source:hover {
+  text-decoration: underline;
+}
+.question-bank .outline:disabled {
+  cursor: default;
+  background: var(--soft);
+  color: var(--muted);
+  opacity: .7;
+  box-shadow: none;
+}
+.bank-layout {
+  display: grid;
+  grid-template-columns: clamp(310px, 33%, 490px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 16px;
+  flex: 1 1 0;
+  min-height: 320px;
+}
+.bank-search {
+  display: grid;
+  gap: 14px;
+  padding: 16px;
+  border-bottom: 1px solid var(--line);
+}
+.bank-search .row {
+  justify-content: space-between;
+}
+.bank-position,
+.bank-search .row span {
+  font-size: 13px;
+  color: var(--sub);
+}
+.bank-list {
+  padding: 9px;
+  overflow-y: auto;
+  scroll-padding: 9px;
+}
+.bank-list button {
+  display: grid;
+  grid-template-columns: minmax(28px, auto) 1fr;
+  width: 100%;
+  gap: 11px;
+  align-items: start;
+  padding: 12px 10px;
+  text-align: left;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--sub);
+}
+.bank-list button + button {
+  margin-top: 2px;
+}
+.bank-list button:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.bank-list button[aria-current=true] {
+  background: var(--selected);
+  border-color: var(--ring);
+  color: var(--ink);
+  font-weight: 600;
+}
+.bank-list button span:first-child {
+  font: 600 12px/22px var(--mono);
+  border-radius: 5px;
+  padding-inline: 5px;
+  color: var(--sub);
+  background: var(--hover);
+  text-align: center;
+}
+.bank-list button[aria-current=true] span:first-child {
+  color: var(--card);
+  background: var(--primary);
+}
+.bank-list button span:last-child {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.bank-reading {
+  flex: 1;
+  overflow: auto;
+  padding: clamp(22px, 2.4vw, 42px);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: 16px;
+  line-height: 1.8;
+  tab-size: 4;
+}
+.bank-reading:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.bank-reading h3 {
+  font-size: clamp(20px, 1.55vw, 25px);
+  line-height: 1.45;
+  padding-bottom: 24px;
+  border-bottom: 1px solid var(--line);
+}
+.bank-reading h4 {
+  color: var(--primary);
+  font-size: 14px;
+  margin: 22px 0 10px;
+}
+.bank-empty {
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  color: var(--sub);
+}
+.bank-empty strong {
+  color: var(--ink);
+  font-size: 16px;
+}
+.bank-empty code {
+  padding: 6px 10px;
+  background: var(--soft);
+  border-radius: 6px;
+}

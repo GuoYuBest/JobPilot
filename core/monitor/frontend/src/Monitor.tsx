@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
+  BookOpen,
   CalendarDays,
   ChartColumn,
   CircleHelp,
@@ -35,6 +36,9 @@ import mark from '../mark.svg'
 
 const EvaluationPanel = lazy(() => import('./EvaluationPanel').catch(() => ({
   default: () => <main className="evaluation" role="alert">评测页面加载失败，请刷新浏览器。</main>,
+})))
+const QuestionBank = lazy(() => import('./QuestionBank').catch(() => ({
+  default: () => <main className="question-bank" role="alert">题库页面加载失败，请刷新浏览器。</main>,
 })))
 
 type RequestProps = {
@@ -148,9 +152,10 @@ const emptyLabels = {
 }
 const todoHash = '#todos'
 const evaluationHash = '#evaluation'
+const questionsHash = '#questions'
 function currentPage() {
   const hash = window.location.hash
-  return hash === todoHash || hash === evaluationHash ? hash : ''
+  return hash === todoHash || hash === evaluationHash || hash === questionsHash ? hash : ''
 }
 
 function readTheme() {
@@ -238,6 +243,9 @@ export function Monitor() {
           <a href={evaluationHash} aria-current={page === evaluationHash ? 'page' : undefined}>
             <ChartColumn size={18} /> 质量评测
           </a>
+          <a href={questionsHash} aria-current={page === questionsHash ? 'page' : undefined}>
+            <BookOpen size={18} /> LangSmith 题库
+          </a>
         </nav>
         <div className={'connection ' + connection} aria-live="polite">
           <i />
@@ -281,6 +289,11 @@ export function Monitor() {
       {page === evaluationHash && (
         <Suspense fallback={<main className="evaluation" role="status">正在加载评测页面…</main>}>
           <EvaluationPanel />
+        </Suspense>
+      )}
+      {page === questionsHash && (
+        <Suspense fallback={<main className="question-bank" role="status">正在加载题库…</main>}>
+          <QuestionBank />
         </Suspense>
       )}
       {drawer && <button className="backdrop" aria-label="收起请求历史" onClick={() => setDrawer(false)} />}
@@ -377,6 +390,8 @@ export function Monitor() {
           </button>
         </div>
         <article>
+          <h3>浏览 LangSmith 题库</h3>
+          <p>在顶部打开「LangSmith 题库」，搜索题目或参考答案，选中题目查看全文。页面读取本地副本，浏览时不会运行评测。</p>
           <h3>查看质量评测</h3>
           <p>选择请求类型，按日期或开发版本对比。点击「刷新评测」重新汇总本机开发日志，不发起模型调用。分派完成只表明角色返回结果，测试与审查通过仍需入口核验交付。</p>
           <h3>维护 ToDo List</h3>

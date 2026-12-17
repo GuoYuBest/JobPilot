@@ -96,6 +96,8 @@ Windows 工作台子角色带有 `JOBPILOT_CODEX_CHILD=1`。该进程只使用�
 
 增加 `--langsmith` 后单独记录[本地实验](../core/monitor/README.md#langsmith-本地评测)。[隔离测试](test_langsmith_eval.py)使用虚构样本和真实 SDK，在追踪环境变量开启时拦截 DNS、TCP 和 HTTP，验证不联网、分支缺失、状态偏差、断言失败、SDK 异常回执、只读接口和历史留存。运行 `uv run --locked --no-cache python -m pytest tests/test_langsmith_eval.py tests/test_evaluation.py` 即可，不需要真实模型、密钥或上传权限。
 
+[公开题库测试](test_question_bank.py)模拟 LangSmith SDK 的分页响应，校验匿名导入、失败保留旧文件和同源读取。运行 `uv run --locked python -m pytest tests/test_question_bank.py` 和 `npm --prefix core/monitor/frontend test`。使用虚构样例，不需要下载公开题库。桌面浏览验收见 [Q10 和 Q11](acceptance.md#工作台质量评测)。
+
 [监测接口测试](test_monitor_api.py)验证开发日志读取、字段过滤、本机同源约束、归档轮转、增量推送、重连、断开及服务退出。[监测前端](../core/monitor/frontend/README.md)使用 Node.js 24。在根目录运行 `npm --prefix core/monitor/frontend ci`、`npm --prefix core/monitor/frontend test` 和 `npm --prefix core/monitor/frontend run build`，验证事件归组、跨角色工具配对、结果状态、用量和严格类型。浏览器检查可使用临时日志目录模拟追加，在暂停接收期间写入结束记录，恢复时应补齐事件且无重复。
 
 ## 开发上下文压缩、追溯与原任务人工决策

@@ -25,6 +25,18 @@ uv run --locked python -m core.monitor
 
 开发入口在取得有效编号后随回执返回 `monitor_url`，包括受限和失败的请求。使用自定义端口时替换链接中的默认端口，保留完整编号。遇到“监测记录可能缺失”的提示，按回执核对日志与工作区，不能据此推断任务未执行。
 
+## LangSmith 题库
+
+点击工作台顶部的 [LangSmith 题库](http://127.0.0.1:8765/#questions)，或在「质量评测 → LangSmith 本地评测」打开题库链接。自定义端口使用同一服务地址加 `#questions`。页面显示本机保存的 [LangChain Docs Q&A](https://smith.langchain.com/public/452ccafc-18e1-4314-885b-edd735f17b9d/d) 英文原题和参考答案。它们是公开评测样例，可能引用较早的 LangChain 版本。
+
+首次导入或需要更新时，在项目根目录显式运行以下命令。
+
+```powershell
+uv run --locked python -m core.monitor.import_questions
+```
+
+命令通过 LangSmith SDK 匿名读取固定公开题库，校验成功后替换本地副本，失败保留已有数据。副本保存在开发日志目录的 `langchain-docs-qa.json`，不提交到仓库。点击「刷新题库」只会重读本机文件。浏览题目无需实验、账号或模型，详情见[接口和导入说明](backend/README.md#公开题库)。
+
 ## 本地质量评测
 
 在顶部打开[质量评测](http://127.0.0.1:8765/#evaluation)。使用其他端口时在监测台地址后加 `#evaluation`。首次打开和点击「刷新评测」时，[评测接口](backend/README.md#质量评测接口)汇总仍可读取的日志及归档，合并本机历史记录。这个页面独立于实时事件窗口。日志在首次汇总前已经过期的请求无法恢复。

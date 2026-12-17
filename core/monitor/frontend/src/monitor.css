@@ -393,11 +393,15 @@ footer {
 footer span {
   margin-left: auto;
 }
+.show-questions > .history,
+.show-questions > main:not(.question-bank),
+.show-questions > header .mobile,
 .show-evaluation > .history,
 .show-evaluation > main:not(.evaluation),
 .show-evaluation > header .mobile {
   display: none;
 }
+.show-questions > .question-bank,
 .show-evaluation > .evaluation {
   grid-column: 1/-1;
 }

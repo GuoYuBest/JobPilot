@@ -6,6 +6,7 @@
 - `evaluation.ts` 与 `task-api.ts` 校验交付状态和提交编号。质量评测及原任务面板只读展示服务端结论，浏览器不核准交付，不修改历史流程记录。
 - [EvaluationPanel.tsx](EvaluationPanel.tsx) 和 [evaluation.css](evaluation.css) 按需加载。[evaluation.ts](evaluation.ts) 校验[评测接口](../../backend/README.md#质量评测接口)返回的计数、时间、版本及结果，按日期或版本汇总。复用 `quality.ts` 的失败分类及 `useTaskRead` 的超时和旧请求丢弃逻辑，间隔为零时仅主动刷新。[测试](evaluation.test.ts)覆盖分母、缺失值、分组与无效数据。
 - LangSmith 实验沿用评测面板和同源接口。前端核对场景唯一性、状态白名单和得分一致性，筛选预期相同的早期实验。旧接口缺失 `langsmith_runs` 时单独提示版本，其他评测仍可读。
+- [QuestionBank.tsx](QuestionBank.tsx) 和 [question-bank.css](question-bank.css) 在 `#questions` 按需加载。[question-bank.ts](question-bank.ts) 复用 `useTaskRead`、`isObject` 和 [同源题库接口](../../backend/README.md#公开题库)，按题目 ID 切换参考答案。React 按纯文本展示原文。已载入的短列表用字符串过滤，不调用 Python 检索器、LLM 或云端接口。[数据测试](question-bank.test.ts)和[导航测试](question-page.test.ts)覆盖契约、过滤、答案切换与原请求定位。
 - `request-link.ts` 解析 `#request=<完整请求编号>`，按精确编号定位。`mergeHistory` 合并日志和任务库，窗口外的任务只保留后端编号及索引顺序，不构造虚拟日志。未命中或链接无效时提示用户，点击历史项可切换请求，点击天线图标可清除定位。
 - `use-events.ts` 订阅快照和增量，暂停时关闭连接。重连后整体替换窗口，避免重复计入。
 - `History.tsx` 在侧栏标记实时窗口范围。`Monitor.tsx` 只在当前请求缺少开始事件且窗口截断时提示早期记录可能缺失。沿用 [LangChain 监听器](../../../logger/langchain_events.py) 生成的活动事件和[任务状态](../../backend/README.md#原任务人工决策)，不额外调用模型或重放工具。

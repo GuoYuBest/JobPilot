@@ -22,6 +22,7 @@ from core.logger.llm_log import get_llm_log_directory
 from .evaluation_store import EvaluationReport, evaluate_history
 from .event_feed import EventFeed
 from .monitor_events import EventBatch
+from .question_bank import QuestionBank, read_question_bank
 from .task_api import TASK_PATH, create_task_router
 
 _HOST = re.compile(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", re.IGNORECASE)
@@ -36,11 +37,9 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
     origin = request.headers.get("origin")
     fetch_site = request.headers.get("sec-fetch-site", "none")
     path = request.scope["path"]
-    route = (
-        path.rstrip("/")
-        if path.rstrip("/") in ("/api/events", "/api/stream", "/api/evaluation")
-        else "static"
-    )
+    route = path.rstrip("/")
+    if route not in ("/api/events", "/api/stream", "/api/evaluation", "/api/question-bank"):
+        route = "static"
     is_task = TASK_PATH.fullmatch(path) is not None
     if is_task:
         route = "/api/tasks/decisions" if path.endswith("/decisions") else "/api/tasks"
@@ -58,7 +57,7 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
         or (origin is not None and origin.lower() != f"{request.scope['scheme']}://{host.lower()}")
         or (fetch_site not in ("none", "same-origin") and not is_navigation)
         or (
-            (is_task or route == "/api/evaluation")
+            (is_task or route in ("/api/evaluation", "/api/question-bank"))
             and request.headers.getlist("sec-fetch-site") != ["same-origin"]
         )
         or (is_task and request.method == "POST" and origin is None)
@@ -137,6 +136,16 @@ def create_app(
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
             _logger.error("本地评测不可用 | type=%s", type(error).__name__)
             raise HTTPException(503, "无法核实评测数据，请检查本地日志与评测库。") from None
+
+    @app.get("/api/question-bank")
+    def get_question_bank() -> QuestionBank:
+        try:
+            return read_question_bank(directory)
+        except FileNotFoundError:
+            raise HTTPException(404, "尚未导入本地题库。") from None
+        except (OSError, ValueError, RuntimeError) as error:
+            _logger.error("本地题库不可用 | type=%s", type(error).__name__)
+            raise HTTPException(503, "无法核实本地题库，请重新导入。") from None
 
     @app.get("/api/stream", response_class=EventSourceResponse)
     async def stream_events() -> AsyncIterator[ServerSentEvent]:

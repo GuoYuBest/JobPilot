@@ -8,6 +8,16 @@
 - 入口只监听 IPv4 回环地址，接受 `localhost` 或 `127.0.0.1` 的 Host。拒绝跨源浏览器请求。只开放页面、构建资源和下列接口。访问日志只记固定路由类别、状态码和响应头耗时。本机其他进程也能读取接口，请勿反向代理或共享端口。
 - `monitor_events.py` 通过 Pydantic 严格校验时间戳、级别、请求编号、角色、工具类型及指标。复用角色枚举、开发日志的条目编号规则和[标签校验](../../logger/llm_log.py)。`message` 由事件对应的固定中文说明、已验证的摘要或操作标签、失败原因重建。文件中的原始文案、命令、路径、参数、堆栈及额外字段不会返回。
 
+## 公开题库
+
+同源 `GET /api/question-bank` 要求唯一的 `Sec-Fetch-Site: same-origin`，不接受查询参数。它单独读取开发日志目录中的 `langchain-docs-qa.json`，不读评测数据库、不调用模型或外部服务。返回 `name`、`source_url`、UTC 导入时间 `imported_at` 和 `questions`。每题保留 `id`、题面 `question` 和参考答案 `answer`，缺少答案时为 `null`。相同题面按 UUID 区分。所有内容均按不可信文本处理。
+
+[读取器](question_bank.py)只读不超过 8 MiB 的普通单链接文件，校验文件身份、来源、时间、编号唯一性和字段类型。空列表返回 200，未导入返回 404，读失败或校验不通过返回 503。接口不返回原始错误、额外元数据或本机路径。
+
+在仓库根目录运行 `uv run --locked python -m core.monitor.import_questions` 可首次导入或更新 [LangChain Docs Q&A](https://smith.langchain.com/public/452ccafc-18e1-4314-885b-edd735f17b9d/d)。[导入命令](../import_questions.py)只向固定的 LangSmith 公开端点发起匿名读取，禁用追踪、重定向、环境认证及 Cookie，单次连接和读取超时分别为 5 秒和 15 秒。复用 LangSmith 0.16.12 的 `Client.read_shared_dataset` 和 `Client.list_shared_examples` 分页，核对数据集编号、名称、正数总量和每题归属，校验成功后同目录原子替换快照。失败保留旧版。
+
+LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向文档处理，不能保持公开样例与参考答案的身份约束。这里按原样保留题面，无需 HTML 解析、检索、提示词、模型或链回调。导入耗时用标准库 `perf_counter`，HTTP 日志沿用监测中间件。见[离线验证](../../../tests/test_question_bank.py)。
+
 ## 质量评测接口
 
 同源 `GET /api/evaluation` 要求唯一的 `Sec-Fetch-Site: same-origin`，不接受参数。由 [evaluation_store.py](evaluation_store.py) 串行汇总，使用短期 SQLite 连接，在开发日志目录维护 `evaluation.sqlite3`。只更新派生统计，日志、原任务和授权保持不变。日志或数据库不可安全读取时返回 503。浏览器不能指定文件、执行基准或调用模型。

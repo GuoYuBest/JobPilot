@@ -191,7 +191,10 @@ function Experiments({ runs }: { runs?: Experiment[] }) {
   const [choice, setChoice] = useState('')
   const [reference, setReference] = useState('')
   const run = runs?.find(item => item.started === choice) ?? runs?.[0]
-  const command = <p className="eval-caption">在项目根目录运行 <code>uv run --locked --no-cache python -m core.monitor.benchmark --langsmith</code> 后刷新。仅使用模拟数据，关闭上传。</p>
+  const command = <p className="eval-caption">
+    在项目根目录运行 <code>uv run --locked --no-cache python -m core.monitor.benchmark --langsmith</code> 后刷新。
+    本地实验仅使用模拟数据，关闭上传。公开问答请到<a href="#questions"> LangSmith 题库 </a>查看。
+  </p>
   if (!runs || !run) return <Panel title="LangSmith 本地评测" icon={<FlaskConical />}>
     <div className="eval-blank">{runs ? '还没有本地实验记录' : '当前监测服务未提供本地实验，请使用新版监测服务。'}</div>
     {command}
