@@ -1,0 +1,182 @@
+{
+  "symbols": [
+    "backend/jobs/job_availability.py:JobAvailability.status",
+    "backend/jobs/job_availability.py:SourceAvailability.result_count",
+    "backend/jobs/job_availability.py:_assess_source",
+    "backend/jobs/job_availability.py:get_job_availability",
+    "backend/jobs/job_history.py:_collect_values",
+    "backend/jobs/job_history.py:compare_snapshots",
+    "backend/jobs/job_split.py:split_job",
+    "backend/jobs/job_split.py:_rebuild_jobs",
+    "backend/jobs/job_store.py:_commit",
+    "backend/jobs/job_transaction.py:JobTransaction.get_latest_snapshot",
+    "backend/jobs/job_transaction.py:JobTransaction.list_job_snapshots",
+    "backend/jobs/job_transaction.py:JobTransaction.list_source_moves",
+    "backend/jobs/job_transaction.py:JobTransaction.reassign_source",
+    "backend/parser/json_ld.py:iter_schema_nodes",
+    "backend/parser/json_ld.py:read_json_ld",
+    "backend/parser/json_ld.py:select_primary",
+    "backend/parser/html_parser.py:parse_html",
+    "backend/job_parser/job_parser.py:_parse_page",
+    "backend/job_parser/job_sections.py:read_sections",
+    "backend/retrieval/job_retriever.py:JobRetriever.search",
+    "backend/retrieval/job_retriever.py:_select_job",
+    "backend/retrieval/job_retriever.py:_prepare_snapshot",
+    "backend/retrieval/job_retriever.py:JobRetriever.add_parsed",
+    "backend/embedding/bge_embeddings.py:BgeEmbeddings.split_document_with_offsets",
+    "backend/database/qdrant_store.py:QdrantStore.as_retriever",
+    "backend/database/qdrant_store.py:QdrantStore.search",
+    "backend/database/qdrant_store.py:normalize_point_id"
+  ],
+  "cases": [
+    {
+      "id": "B01",
+      "question": "拆分误合并岗位时，追踪把指定来源入口移给新岗位的那次方法调用和实际更新归属、追加迁移记录的实现。只看这两处，不查事后查询。",
+      "expected": [
+        "backend/jobs/job_split.py:split_job",
+        "backend/jobs/job_transaction.py:JobTransaction.reassign_source"
+      ],
+      "reason": "split_job 遍历选中的入口并传入原岗位、新岗位及记录时间。JobTransaction.reassign_source 核对原归属后更新，并在归属改变时写入迁移表。"
+    },
+    {
+      "id": "B02",
+      "question": "排查 compare_snapshots 为什么忽略同一字段证据位置的变化。定位对比入口和直接为每个字段构造比较值序列的辅助函数，不涉及数据库查询实现。",
+      "expected": [
+        "backend/jobs/job_history.py:compare_snapshots",
+        "backend/jobs/job_history.py:_collect_values"
+      ],
+      "reason": "入口按字段比较新旧值序列。_collect_values 跳过空值、按首次出现顺序去重，不纳入证据路径。"
+    },
+    {
+      "id": "B03",
+      "question": "页面同时声明多个职位时，检查通用解析层怎样决定是否选出唯一主对象，以及在可见正文不足时怎样使用该对象的描述。只找做这两个决策的函数。",
+      "expected": [
+        "backend/parser/json_ld.py:select_primary",
+        "backend/parser/html_parser.py:parse_html"
+      ],
+      "reason": "select_primary 遇多个职位时返回列表类型与空对象。parse_html 在已有块全为标题或没有块时，才尝试用主对象描述补齐正文。"
+    },
+    {
+      "id": "B04",
+      "question": "网页的结构化数据把职位包在列表项内部。定位能按开关展开列表项的遍历器，以及显式打开开关并通过条目路径判断列表页的岗位解析逻辑。",
+      "expected": [
+        "backend/parser/json_ld.py:iter_schema_nodes",
+        "backend/job_parser/job_parser.py:_parse_page"
+      ],
+      "reason": "iter_schema_nodes 根据 include_items 和类型递归进入列表元素。_parse_page 传入 True，并检查路径是否含 .itemListElement。"
+    },
+    {
+      "id": "B05",
+      "question": "某职位的官网入口曾明确关闭，随后访问失败，另一个渠道却显示开放。只定位从单入口历史保留关闭证据、再据此判定整岗状态的两处规则，不查读库和结果计数。",
+      "expected": [
+        "backend/jobs/job_availability.py:_assess_source",
+        "backend/jobs/job_availability.py:JobAvailability.status"
+      ],
+      "reason": "_assess_source 分别留下最近一次核验和最近一次明确开关的结论。JobAvailability.status 优先检查官方入口尚未解除的关闭证据。"
+    },
+    {
+      "id": "B06",
+      "question": "将列表页中的一条职位送去建索引，漏传 job_index 必须报错，还要拒绝把布尔值当成序号。只定位直接执行这两项判断的函数。",
+      "expected": [
+        "backend/retrieval/job_retriever.py:_select_job"
+      ],
+      "reason": "_select_job 仅为详情页补零，要求索引的实际类型为 int 且在有效范围内。"
+    },
+    {
+      "id": "B07",
+      "question": "岗位的职责和要求分段后需要追溯原文。定位把各段起止位置写入快照元数据的函数，以及它直接调用的、按标题前缀扣减正文预算并返回字符起点的嵌入方法。",
+      "expected": [
+        "backend/retrieval/job_retriever.py:_prepare_snapshot",
+        "backend/embedding/bge_embeddings.py:BgeEmbeddings.split_document_with_offsets"
+      ],
+      "reason": "_prepare_snapshot 根据起点和片段长度写入起止区间。BgeEmbeddings.split_document_with_offsets 扣除前缀占用并返回原文切片和偏移。"
+    },
+    {
+      "id": "B08",
+      "question": "JobRetriever.search 传城市时要做精确匹配。定位组装岗位过滤条件的入口，以及将条件、相似度阈值和数量绑定到单向量或多向量检索器的工厂方法，不追踪原始向量查询。",
+      "expected": [
+        "backend/retrieval/job_retriever.py:JobRetriever.search",
+        "backend/database/qdrant_store.py:QdrantStore.as_retriever"
+      ],
+      "reason": "JobRetriever.search 将城市加入范围并生成元数据过滤器，QdrantStore.as_retriever 按集合模式分别绑定检索参数。"
+    },
+    {
+      "id": "B09",
+      "question": "本地岗位库提交发生数据库异常后，要区分回滚已成功和提交结果无法确认。只找直接检查事务是否仍活跃、尝试回滚并决定抛出哪类异常的函数。",
+      "expected": [
+        "backend/jobs/job_store.py:_commit"
+      ],
+      "reason": "_commit 检查事务状态，事务已消失或回滚失败会转成提交结果未知，成功回滚后重新抛出原异常。"
+    },
+    {
+      "id": "B10",
+      "question": "检查简历上传时如何从扫描版 PDF 识别文字并自动遮蔽邮箱。只选实际执行这项操作的候选。",
+      "expected": [],
+      "reason": "候选包含网页和职位解析、存储及向量检索，没有扫描文件的文字识别或邮箱脱敏实现。"
+    }
+  ],
+  "reading": [
+    {
+      "id": "BR1",
+      "symbols": [
+        "backend/jobs/job_availability.py:_assess_source",
+        "backend/jobs/job_availability.py:JobAvailability.status"
+      ],
+      "question": "某岗位只有两个入口。官方入口按时间顺序先为 closed、再为 not_found，非官方入口最新为 open。分别求官方入口的 latest.status、closed_by.status 和整岗状态。",
+      "options": [
+        "not_found、空、open",
+        "closed、closed、closed",
+        "not_found、closed、closed",
+        "not_found、closed、open"
+      ],
+      "answer": "C",
+      "reason": "最近一条核验记为 not_found，反查最近一次明确结论仍为 closed。官方入口保留关闭证据时，先于其他入口的开放判断返回 closed。"
+    },
+    {
+      "id": "BR2",
+      "symbols": [
+        "backend/jobs/job_split.py:_rebuild_jobs"
+      ],
+      "question": "版本匹配，原岗位恰有两个入口，选中其中一个。只有保留的入口有可正常应用的快照，选中的入口没有任何快照。重建逻辑将如何处理？",
+      "options": [
+        "抛出 JobConflictError，指出两侧均需要快照",
+        "沿用原岗位字段补全新岗位",
+        "返回原岗位和一个空的新岗位",
+        "抛出 JobConflictError，指出必须保留至少一个入口"
+      ],
+      "answer": "A",
+      "reason": "真子集检查通过，但选中一侧的 created 仍为 None，触发两侧均需快照的冲突检查。"
+    },
+    {
+      "id": "BR3",
+      "symbols": [
+        "backend/retrieval/job_retriever.py:_select_job"
+      ],
+      "question": "对于有效且仅含一个岗位的列表页，依次独立传入 None、False、0、1 作为索引，哪些调用会成功？",
+      "options": [
+        "None 和 0",
+        "False 和 0",
+        "仅 1",
+        "仅 0"
+      ],
+      "answer": "D",
+      "reason": "列表必须显式给出索引，False 的实际类型是 bool，1 已越界，只有整数 0 合法。"
+    },
+    {
+      "id": "BR4",
+      "symbols": [
+        "backend/parser/json_ld.py:iter_schema_nodes",
+        "backend/parser/json_ld.py:select_primary"
+      ],
+      "question": "只给出一个顶层对象，其 @type 是 ItemList，唯一的 itemListElement 为 ListItem，item 内嵌一个 JobPosting。没有其他字段。主对象选择函数的实际返回值是什么？",
+      "options": [
+        "job_posting 和内嵌职位对象",
+        "generic 和空字典",
+        "job_list 和空字典",
+        "generic 和顶层列表对象"
+      ],
+      "answer": "B",
+      "reason": "选择主对象时没有开启 include_items，遍历器不会进入 itemListElement。顶层也不是 WebPage，故返回 generic 和空字典。"
+    }
+  ]
+}
