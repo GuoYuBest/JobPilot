@@ -78,7 +78,7 @@ def load_project_context(role: Role, context: ProjectContext, *, query: str = ""
 def load_project_documents(
     role: Role, context: ProjectContext, *, query: str = ""
 ) -> tuple[str, ...]:
-    """按文件保留边界。首项固定为完整根规则，其余文件核验并限量读取后按任务筛选章节。"""
+    """首项固定为根规则，工作台按已核实的原文精简。只有其余文件按任务筛选章节。"""
     root = context.root.resolve(strict=True)
     documents: list[Document] = []
     remaining = _MAX_DOCUMENT_BYTES

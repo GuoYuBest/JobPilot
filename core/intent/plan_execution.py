@@ -160,10 +160,20 @@ def _add_development_context(
         material["repair_history"] = history
 
 
+def _reference_goal(detail: dict[str, object], goal: str) -> None:
+    """单项交付常将完整目标作为标题。仅在引用更短时替换完全相同的原文。"""
+    if detail["title"] == goal and len(goal) > len("document.goal") + len("_ref"):
+        del detail["title"]
+        detail["title_ref"] = "document.goal"
+
+
 def _next_step(state: TaskState, plan: TaskBreakdown) -> tuple[Role, Step, dict[str, object]]:
     assert state.document is not None
     number = state.task_id
-    material: dict[str, object] = {"document": state.document.model_dump()}
+    # TaskState 仅允许 ready 且 questions 为空的文档进入执行。
+    material: dict[str, object] = {
+        "document": state.document.model_dump(exclude={"verdict", "questions"})
+    }
     is_independent_test = number in plan.test_ids and bool(plan.developer_ids)
     if number is None or is_independent_test:
         latest = _latest_handoffs(state, plan)
@@ -174,6 +184,7 @@ def _next_step(state: TaskState, plan: TaskBreakdown) -> tuple[Role, Step, dict[
         for i in plan.developer_ids:
             item = plan.tasks[i - 1]
             detail: dict[str, object] = {"id": i, "title": item.title, "role": item.role}
+            _reference_goal(detail, state.document.goal)
             _add_locations(detail, latest.get(i))
             if item.acceptance in criteria:
                 detail["acceptance_ref"] = criteria[item.acceptance]
@@ -186,6 +197,7 @@ def _next_step(state: TaskState, plan: TaskBreakdown) -> tuple[Role, Step, dict[
         return Role.CODE_REVIEWER, "review", material
     task = plan.tasks[number - 1]
     task_data = task.model_dump(by_alias=True)
+    _reference_goal(task_data, state.document.goal)
     if task.acceptance == state.document.acceptance:
         del task_data["acceptance"]
         task_data["acceptance_ref"] = "document.acceptance"

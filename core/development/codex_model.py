@@ -22,6 +22,7 @@ from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, get_b
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import ensure_config
 from pydantic import BaseModel, TypeAdapter
+from pydantic.json_schema import GenerateJsonSchema
 
 from backend.config import DevelopmentSettings
 from backend.config.settings import CodexModel
@@ -70,16 +71,33 @@ _INSTRUCTIONS = (
     "最后一条 Human 是本次用户原话。此前消息只用于理解指代，不继承执行授权。"
     "禁止再次调用 JobPilot、Codex、其他 Agent 或外部服务。禁止提交或推送。"
 )
+_WINDOWS_READ = (
+    "用非登录 PowerShell，不嵌套。git status --short 查改动，Get-Content -LiteralPath 文件 "
+    "-Encoding utf8 读文件。限目标目录，已跟踪文件用 git grep -n -F，其他用 Select-String，"
+    "避开 rg、构建产物和临时目录。区分无匹配、权限错误和验证失败。"
+)
 _FINDINGS = (
-    "只有确认本次开发范围内的代码缺陷才填 defects，逐条提供 development 中的原开发"
-    "子任务 task_id、问题 problem、可复核的定位或复现证据 evidence，最多 32 条。"
-    "其他结论的 defects 必须为空数组。超时、缺少依赖或权限、证据不足、"
-    "归属不明和结果未知均不得归为代码缺陷。不得指定角色、命令或授权。"
+    "defects 仅列已确认的本次开发代码缺陷，逐条填 development 中原开发 task_id、"
+    "问题和可复核的定位或复现证据，最多32条，不指定角色、命令或授权。其余填空数组。"
+    "超时、缺依赖或权限、证据不足、归属或结果不明均非代码缺陷。"
 )
 _VERIFY_TOGETHER = (
     "同一轮发起环境兼容、互不依赖且无共享写入的验证，无冲突的只读收尾检查同轮进行。"
     "逐项核对退出状态和结果，不得用末项成功覆盖失败。依赖、隔离或排障需要时分轮。"
 )
+
+
+class _CliSchema(GenerateJsonSchema):
+    """省略自动生成的字段标题，保留字段名、描述、引用和校验约束。"""
+
+    @override
+    def field_title_should_be_set(self, schema: object) -> bool:
+        return False
+
+
+def _render_schema(contract: type[BaseModel]) -> str:
+    schema = contract.model_json_schema(mode="serialization", schema_generator=_CliSchema)
+    return json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
 
 
 @contextmanager
@@ -119,7 +137,7 @@ def evaluation_root() -> Path | None:
 
 
 def _has_current_rules(root: Path, role: Role, system: SystemMessage) -> bool:
-    """仅在 CLI 工作目录与完整根规则相符时抑制重复注入。"""
+    """仅在 CLI 工作目录按相同资料范围重建的根规则与输入相符时抑制重复注入。"""
     end = system.additional_kwargs.get(PROJECT_PREFIX_CHARS)
     body = system.content
     if not isinstance(body, str) or type(end) is not int or not 0 < end < len(body):
@@ -272,11 +290,7 @@ def _prompt_parts(
         # 角色输入前两条为动态系统消息与本次执行约束。
         messages = messages[2:]
     task = sum(len(m.text) for m in messages if not isinstance(m, SystemMessage))
-    fixed = (
-        len(_INSTRUCTIONS)
-        + len(instructions)
-        + sum(len(m.text) for m in messages if isinstance(m, SystemMessage))
-    )
+    fixed = len(instructions) + sum(len(m.text) for m in messages if isinstance(m, SystemMessage))
     return {
         "root_chars": root,
         "reference_chars": references,
@@ -421,17 +435,13 @@ class CodexChatModel(BaseChatModel):
             model = self.summary_model if self.is_summarizer else self.settings.intent_model
         else:
             instructions = (
-                "本次仅执行工作区内原始需求中属于本角色的部分，遵守实际沙箱限制。"
-                "返回执行回执。实际完成才填 completed，权限或前置条件不足填 blocked，"
-                "失败填 failed。message 写明实际改动、验证及未完成项。"
-                "completed 必须在 reuse_review.checks 逐项列出来源 source、具体接口 interface、"
-                "取舍 decision（reused 直接复用、extended 仅补缺口、rejected 不采用）、"
-                "理由或缺口 reason、实际验证依据 verification（代码位置、测试及结果等）。"
-                "LangChain 及其集成用 source=langchain，langchain_not_applicable_reason 填 null。"
-                "确无适用场景时该字段写明原因，仍须列出核对过的项目、标准库或依赖接口。"
-                "只运行测试可列出复用的测试入口和结果。禁止虚构依据。"
+                "仅执行工作区内原始需求中本角色的部分。遵守沙箱，遇只读限制说明原因和修改建议，不绕过。"
+                "实际完成才填 completed，缺权限或前置条件填 blocked，失败填 failed。"
+                "message 简述改动、验证和未完成项。completed 须在 reuse_review.checks 逐项填来源、"
+                "具体接口、取舍（直接复用/仅补缺口/不采用）、理由和真实验证依据（位置或测试结果等）。"
+                "LangChain 及集成用 source=langchain，langchain_not_applicable_reason 填 null。"
+                "确不适用则说明原因，仍列核对过的项目、标准库或依赖接口。仅测试可列测试入口及结果。"
                 "受阻或失败且依据不全时 reuse_review 填 null。"
-                "若工作区只读，不尝试绕过，说明原因并给出具体修改建议。"
                 if can_write
                 else "本次只读，仅作分析或提供草案，禁止改动文件或运行测试。"
             )
@@ -440,22 +450,14 @@ class CodexChatModel(BaseChatModel):
             # 角色启动 PowerShell 时不加载个人 Profile，避免初始化错误污染工具结果。
             command.extend(["-c", "allow_login_shell=false"])
             options = {"GIT_OPTIONAL_LOCKS": "0", "PYTHONDONTWRITEBYTECODE": "1"}
-            instructions += (
-                "Windows 用非登录 PowerShell，不嵌套。git status --short 查改动，"
-                "Get-Content -LiteralPath 文件 -Encoding utf8 读文件。"
-                "限目标目录，已跟踪文件用 git grep -n -F，其他用 Select-String，"
-                "避开 rg、构建产物和临时目录。区分无匹配、权限错误和验证失败。"
-            )
             if can_write:
                 options["UV_NO_CACHE"] = "1"
                 instructions += (
-                    "验证优先用 uv run --locked --no-cache python -m pytest "
-                    "-p no:cacheprovider 指定用例，"
-                    "静态检查用 uv run --locked --no-cache ruff check 指定路径。"
-                    "pytest 省略 --basetemp，由项目自动隔离测试目录。"
-                    "独立脚本用系统临时目录下的 JobPilot 子目录，"
-                    "受限时用 output/temp/，按次隔离并清理。禁止在项目根目录建临时目录或将 TEMP、"
-                    "TMP 指向项目根目录。两处都不可用时报告阻塞，不提权或盲目重试。"
+                    "优先用 uv run --locked --no-cache 配合 python -m pytest -p no:cacheprovider "
+                    "指定用例或 ruff check 指定路径。pytest 省略 --basetemp。"
+                    "独立脚本在系统临时目录的 JobPilot/ 下按次隔离清理，受限用 output/temp/，"
+                    "均不可用则报阻塞，不提权或盲重试。"
+                    "禁止在项目根建临时目录或将 TEMP、TMP 指向项目根。"
                 )
             for key, value in options.items():
                 command.extend(["-c", f'shell_environment_policy.set.{key}="{value}"'])
@@ -549,16 +551,16 @@ class CodexChatModel(BaseChatModel):
                 "无需单独播报计划或进度。证据齐全或须停止时直接返回一份完整 JSON，"
                 "各字段简述所需事实，避免重复叙述，保留逐项依据和未完成项。"
             )
-        schema_text = (
-            json.dumps(output_model.model_json_schema(mode="serialization"))
-            if output_model is not None
-            else ""
-        )
+        schema_text = _render_schema(output_model) if output_model is not None else ""
+        # 共同的只读工具用法放在角色资料之前，写入权限与执行约束仍随本次调用下发。
+        common = _INSTRUCTIONS
+        if os.name == "nt" and self.role is not None:
+            common += _WINDOWS_READ
         shared = ""
         original_system = None
         if self.role is not None and messages and isinstance(messages[0], SystemMessage):
             # 保留公共可信边界，将本次权限和阶段约束置于项目资料之后、所有对话之前。
-            prefix = _INSTRUCTIONS + "\n"
+            prefix = common + "\n"
             system = messages[0]
             original_system = system
             if in_evaluation():
@@ -574,7 +576,7 @@ class CodexChatModel(BaseChatModel):
                 system = SystemMessage(content=body[end:])
             messages = [system, SystemMessage(content=instructions), *messages[1:]]
         else:
-            prefix = _INSTRUCTIONS + instructions + "\n"
+            prefix = common + instructions + "\n"
         metadata: dict[str, object] = {}
         if self.is_summarizer:
             metadata["model_name"] = model
@@ -656,7 +658,11 @@ class CodexChatModel(BaseChatModel):
                             prompt,
                             parts=(
                                 _prompt_parts(
-                                    messages, original_system, instructions, prompt, schema_text
+                                    messages,
+                                    original_system,
+                                    common + instructions,
+                                    prompt,
+                                    schema_text,
                                 )
                                 if summary_id is None and not self.is_summarizer
                                 else None

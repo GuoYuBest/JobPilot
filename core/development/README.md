@@ -12,9 +12,13 @@
 
 开发入口固定使用[工作台资料范围](../roles/README.md#工作台资料隔离)。历史快照中的通用安全表述由同一规则在加载和发送前复核时转换，保留权限、隐私和对外操作限制。首轮分段沿用 LangChain 系统消息元数据和阶段配置，按加载时边界计数，不从文本标题猜测来源。见[离线计量](../monitor/README.md#自建-swe-代码评测)。
 
-常规角色和 SWE 工作台角色都由 [LangChain 动态系统消息](../roles/README.md)提供完整根规则。[模型适配器](codex_model.py)在完成输入预算计算后核对最终 XML 和根规则边界，以 CLI 工作目录为准，用 `load_project_context` 仅读回 `AGENTS.md` 逐字比对。第二次本地读取用于发现准备输入期间发生的变化，不检索其他文档，也不将复核内容再发给模型。
+常规角色和 SWE 工作台角色都由 [LangChain 动态系统消息](../roles/README.md)提供根规则。[模型适配器](codex_model.py)在完成输入预算计算后核对最终 XML 和根规则边界，以 CLI 工作目录为准，用 `load_project_context` 仅读回 `AGENTS.md`，按原资料范围重建后逐字比对。只有已核对的完整章节可以使用工作台角色版。第二次本地读取用于发现准备输入期间发生的变化，不检索其他文档，也不将复核内容再发给模型。
 
-只有工作目录带 Git 根标记、没有 `AGENTS.override.md` 且原文与完整输入相符时，才对本次角色进程设置 `project_doc_max_bytes=0`，避免 CLI 自动追加同一份项目规则。无法核实时保留原来的 CLI 配置。初次加载失败或 SWE 分段无效仍停止。全局规则继续由 CLI 加载，不改用户配置、工具权限、消息预算和会话复用条件。直连评测不经过此分支，分类和摘要继续按原隔离策略执行。
+只有工作目录带 Git 根标记、没有 `AGENTS.override.md` 且重建的根规则与输入相符时，才对本次角色进程设置 `project_doc_max_bytes=0`，避免 CLI 自动追加同一份项目规则。无法核实时保留原来的 CLI 配置。初次加载失败或 SWE 分段无效仍停止。全局规则继续由 CLI 加载，不改用户配置、工具权限、消息预算和会话复用条件。直连评测不经过此分支，分类和摘要继续按原隔离策略执行。
+
+Windows 角色共用的只读工具说明置于根规则前。写入、独立测试、修复和审查约束仍随各自阶段下发。公共前缀不含任务、权限授予或回执，跨角色不共享线程。不同的沙箱、结构化输出和 CLI 隐式输入可能影响实际缓存，首响命中只看各次调用的实测计数。
+
+CLI 输出契约用 Pydantic 的 `GenerateJsonSchema.field_title_should_be_set` 跳过自动字段标题，并以紧凑 UTF-8 JSON 写入。预算、分段计量与 CLI 共用同一份文本。LangChain 的 `convert_to_openai_function` 会展开引用并转换为工具定义，无法原样保留此处的 `$defs` 和模型描述。五种契约均由[开发入口测试](../../tests/test_development.py)逐字段核对，保留真正的 `title` 字段、别名、必填项及校验规则。
 
 复用 `dynamic_prompt` 生成的 `SystemMessage`、已有字符边界及 `get_buffer_string(format="xml")`。LangChain 的加载、检索与回调接口不能控制子进程附加的项目文档。见[命令和边界测试](../../tests/test_development.py)。本机 CLI 的实际注入行为可用隔离的临时用户目录和本地模拟服务对照验证，不能从宿主提示词长度推算实际 Token 降幅。
 

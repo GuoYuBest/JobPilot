@@ -15,6 +15,8 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from backend.config import DevelopmentLogSettings
 from core.intent import get_router
 from core.intent.intent_recognition import IntentDecision
+from core.intent.plan_execution import _next_step
+from core.intent.task_state import TaskState
 from core.logger import configure_llm_logging, shutdown_llm_logging
 from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, ProjectContext, Role
 
@@ -164,6 +166,57 @@ def test_developer_cannot_start_without_independent_verifiers(
     assert result.status == "unavailable" and "未配置模型" in result.message
     assert result.roles == (Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
     assert started.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("goal", "suffix", "should_reference"),
+    [
+        ("在列表接口增加城市筛选，清空条件时恢复全部演示记录", "", True),
+        ("在列表接口增加城市筛选，清空条件时恢复全部演示记录", "，排除已归档项", False),
+        ("增加城市筛选", "", False),
+    ],
+)
+def test_execution_material_references_only_exact_goals(
+    goal: str, suffix: str, should_reference: bool
+) -> None:
+    document = {
+        "goal": goal,
+        "scope": "不改底层存储",
+        "acceptance": "恢复后顺序一致",
+        "reverse": "保留原字段",
+        "counterexample": "城市名称为空",
+        "conflict": "不改旧契约",
+        "feasibility": "src/query.py Query.list",
+    }
+    task = {
+        "title": goal + suffix,
+        "role": "backend_developer",
+        "priority": "P1",
+        "acceptance": document["acceptance"],
+        "dependsOn": [],
+    }
+    test = {**task, "title": "验证筛选", "role": "test_engineer", "dependsOn": [1]}
+    state = TaskState.model_validate_json(
+        json.dumps(
+            {
+                "decision": json.loads(_decision("execution", _BACKEND)),
+                "document": {**document, "verdict": "ready", "questions": ""},
+                "breakdown": {"tasks": [task, test]},
+            }
+        )
+    )
+    assert state.breakdown
+    before = state.model_dump_json()
+    _, _, material = _next_step(state, state.breakdown)
+    assert material["document"] == document
+    detail = material["task"]
+    assert isinstance(detail, dict) and detail["acceptance_ref"] == "document.acceptance"
+    if should_reference:
+        assert detail["title_ref"] == "document.goal" and "title" not in detail
+        assert json.dumps(material, ensure_ascii=False).count(goal) == 1
+    else:
+        assert detail["title"] == task["title"] and "title_ref" not in detail
+    assert state.model_dump_json() == before
 
 
 def test_native_structured_output_and_separate_role_model() -> None:

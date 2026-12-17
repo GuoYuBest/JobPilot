@@ -100,12 +100,12 @@ def _extract_query_terms(query: str) -> tuple[set[str], set[str]]:
 
 
 @dataclass(frozen=True, slots=True, eq=False)
-class _Section:
+class MarkdownSection:
     titles: tuple[str, ...]
     text: str
 
 
-def _split_sections(text: str) -> list[_Section]:
+def split_sections(text: str) -> list[MarkdownSection]:
     """文档标题和前言单独保留。以其下首层章节为单位，连同子标题、表格和代码选取。"""
     chunks = ExperimentalMarkdownSyntaxTextSplitter(strip_headers=False).split_text(text)
     if "".join(chunk.page_content for chunk in chunks) != text or any(
@@ -117,7 +117,7 @@ def _split_sections(text: str) -> list[_Section]:
         for chunk in chunks
     ):
         # 分隔线、嵌套或未闭合的围栏可能丢失或过早分段，无法无损分组时保留全文。
-        return [_Section((), text)]
+        return [MarkdownSection((), text)]
     paths = [
         tuple(value.strip() for key, value in chunk.metadata.items() if key != "Code")
         for chunk in chunks
@@ -130,7 +130,7 @@ def _split_sections(text: str) -> list[_Section]:
     for _, indexes in groupby(range(len(chunks)), key=lambda i: paths[i][depth : depth + 1]):
         group = list(indexes)
         titles = tuple(dict.fromkeys(title for i in group for title in paths[i][depth:]))
-        sections.append(_Section(titles, "".join(chunks[i].page_content for i in group)))
+        sections.append(MarkdownSection(titles, "".join(chunks[i].page_content for i in group)))
     return sections
 
 
@@ -145,11 +145,11 @@ class ProjectSectionRetriever(BaseRetriever):
     ) -> list[Document]:
         # 排除项只影响匹配词，不改写需求、必保材料或任何授权。
         terms, exclusions = _extract_query_terms(query)
-        chapters = [_split_sections(doc.page_content) for doc in self.documents]
-        selected: set[_Section] = set()
-        excluded: set[_Section] = set()
-        shared: set[_Section] = set()
-        targets: dict[str, set[_Section]] = defaultdict(set)
+        chapters = [split_sections(doc.page_content) for doc in self.documents]
+        selected: set[MarkdownSection] = set()
+        excluded: set[MarkdownSection] = set()
+        shared: set[MarkdownSection] = set()
+        targets: dict[str, set[MarkdownSection]] = defaultdict(set)
         for sections in chapters:
             for section in sections:
                 if not section.titles:

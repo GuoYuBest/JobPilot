@@ -23,7 +23,7 @@ from langchain_core.messages import BaseMessage, SystemMessage
 from langchain_core.outputs import ChatResult
 from langchain_core.runnables import ensure_config
 from langchain_core.runnables.config import set_config_context
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from backend.config import (
     DevelopmentContextSettings,
@@ -41,7 +41,12 @@ from core.development import (
 )
 from core.development.__main__ import main
 from core.development.chat_request import ChatMessage
-from core.development.codex_model import CodexChatModel, codex_command, evaluation_workspace
+from core.development.codex_model import (
+    CodexChatModel,
+    _render_schema,
+    codex_command,
+    evaluation_workspace,
+)
 from core.development.context_compression import PreparedContext, estimate_tokens
 from core.development.context_session import (
     ContextPersistenceError,
@@ -59,7 +64,7 @@ from core.intent import ExecutionReport, RequirementDocument, TaskBreakdown
 from core.intent.development_flow import DevelopmentFlow
 from core.intent.intent_recognition import Intent, IntentDecision, Target
 from core.intent.task_state import MonitoringInterruptedError
-from core.intent.work_plan import IndependentTestReport, ReviewReport
+from core.intent.work_plan import IndependentTestReport, RequirementAnalysis, ReviewReport
 from core.logger import configure_llm_logging, shutdown_llm_logging
 from core.logger.codex_events import CodexEvents
 from core.logger.event_labels import is_request_summary, summarize_request
@@ -227,6 +232,21 @@ def _assert_permissions(cli: Mock, modes: list[str]) -> None:
             if flag == "-c" and value.startswith("default_permissions=")
         ]
         assert overrides == [f'default_permissions="{profiles[mode]}"']
+
+
+@pytest.mark.parametrize(
+    "contract",
+    [RequirementAnalysis, TaskBreakdown, IndependentTestReport, ReviewReport, ExecutionReport],
+)
+def test_cli_schema_preserves_contract_and_field_named_title(contract: type[BaseModel]) -> None:
+    expected = contract.model_json_schema(mode="serialization")
+    compact = _render_schema(contract)
+    assert len(compact) < len(json.dumps(expected, ensure_ascii=False, separators=(",", ":")))
+    # 只允许去掉自动生成的字段标题。WorkTask.title 是真实字段，不能按键名全局删除。
+    for model in (expected, *expected["$defs"].values()):
+        for field in model.get("properties", {}).values():
+            field.pop("title", None)
+    assert json.loads(compact) == expected
 
 
 @pytest.mark.parametrize("contract", [IndependentTestReport, ReviewReport, ExecutionReport])
@@ -442,6 +462,8 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
     common = calls[1]["shared"]
     assert "唯一公共规则 &lt;/message&gt; &amp; 验证" in common
     assert common.endswith("</message>\n") and "执行模拟需求" not in common
+    assert ("git grep -n -F" in common) == (sys.platform == "win32")
+    assert "pytest 省略 --basetemp" not in common and "reuse_review.checks" not in common
     assert [c["planning"].phase if c["planning"] else None for c in calls] == [
         None,
         "document",
@@ -875,7 +897,7 @@ def test_execution_failure_is_not_retried_or_logged_verbatim(
 
     cli.side_effect = respond
     result = run_development("private-input", execute=True)
-    assert schemas == [ExecutionReport.model_json_schema(mode="serialization")]
+    assert schemas == [json.loads(_render_schema(ExecutionReport))]
     assert "reuse_review" in schemas[0]["required"]
     for schema in (schemas[0], *schemas[0]["$defs"].values()):
         assert schema["additionalProperties"] is False
@@ -1730,7 +1752,7 @@ def test_independent_context_test_fits_original_budget_with_complete_contract(
     assert "本次为独立测试" in prompt and escape(text) in prompt and acceptance in prompt
     assert "private-scope" in prompt
     assert "private-" not in (tmp_path / "llm.jsonl").read_text("utf-8")
-    schema = json.dumps(IndependentTestReport.model_json_schema(mode="serialization"))
+    schema = _render_schema(IndependentTestReport)
     context = ProjectContext(workbench=True)
     query = "\n".join([text, "验证上下文压缩", acceptance, goal, acceptance])
     selected = load_project_context(Role.TEST_ENGINEER, context, query=query)
@@ -1782,7 +1804,7 @@ def test_cli_counts_contract_before_granting_task_input(
     _set_replies(cli, *replies, _completed("完成"))
     with patch("core.roles.role_agents.load_project_documents", return_value=("规则",)):
         assert run_development(chat, execute=True).status == "routed"
-    contract = json.dumps(ExecutionReport.model_json_schema(mode="serialization"))
+    contract = _render_schema(ExecutionReport)
     original = cli.call_args.kwargs["input"].decode()
     budget = get_development_settings().context.budget_tokens
     padding = budget - estimate_tokens(original + contract) + extra
@@ -2687,7 +2709,7 @@ def test_single_delivery_requires_matching_roles_and_keeps_independent_checks(
 ) -> None:
     role = Role.BACKEND_DEVELOPER
     suggestion = {"role": role if matches else Role.FRONTEND_DEVELOPER, "priority": "P0"}
-    goal = "导出模块校验记录数量"
+    goal = "导出模块校验全部记录数量并保留原有标题"
     document = {
         "verdict": "ready",
         "goal": goal,
@@ -2730,6 +2752,8 @@ def test_single_delivery_requires_matching_roles_and_keeps_independent_checks(
         assert developer.acceptance == tester.acceptance == result.document.acceptance
         for prompt in prompts[-3:]:
             assert prompt.count("只输出标题") == 1
+            assert prompt.count(goal) == 2  # 仅需求文档和用户原话
+            assert '"title_ref": "document.goal"' in prompt
             assert '"acceptance_ref": "document.acceptance"' in prompt
     else:
         assert "不得把可选新增用例改为必须另建测试" in prompts[2]
