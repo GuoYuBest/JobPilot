@@ -1,12 +1,9 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
-  Activity,
   CalendarDays,
-  ChartColumn,
   CircleHelp,
   Download,
   FileClock,
-  LayoutDashboard,
   Menu,
   Moon,
   Pause,
@@ -17,6 +14,7 @@ import {
   X,
 } from 'lucide-react'
 import { History } from './History'
+import { currentPage, MainNavigation, PlannedPanel, SectionNavigation, SettingsLink } from './Navigation'
 import { usePlanDetails } from './PlanDetails'
 import { executionFlow } from './execution-flow'
 import { CopyId, Details, Metrics, Quality, RequestOverview, StatePill } from './Details'
@@ -153,18 +151,6 @@ const emptyLabels = {
   paused: '已暂停接收',
   retrying: '正在等待重连',
 }
-const qualityPages = [
-  { href: '#evaluation', view: 'overview', label: '质量概览' },
-  { href: '#questions', view: 'questions', label: '评测题库' },
-  { href: '#experiments', view: 'experiments', label: '评测实验' },
-  { href: '#compare', view: 'compare', label: '实验对比' },
-] as const
-
-function currentPage() {
-  const hash = window.location.hash
-  if (hash === '#todos') return 'todos' as const
-  return qualityPages.find(item => item.href === hash)?.view
-}
 
 function readTheme() {
   try {
@@ -177,15 +163,17 @@ function readTheme() {
 export function Monitor() {
   const { traces, connection, paused, setPaused, reconnect, data } = useEvents()
   const [page, setPage] = useState(currentPage)
-  const qualityPage = page === 'todos' ? undefined : page
-  const panel = page === 'todos' ? ' show-todos' : qualityPage ? ' show-evaluation' : ''
-  const [pinned, setPinned] = useState(() => readRequestPin(page ? '' : window.location.hash))
+  const { view } = page
+  const monitoring = view === 'monitor'
+  const panel = monitoring ? '' : view === 'todos' ? ' show-todos' : ' show-page'
+  const [pinned, setPinned] = useState(() => readRequestPin(monitoring ? window.location.hash : ''))
+  const monitorHref = requestHash(pinned ?? undefined) || '#'
   const [drawer, setDrawer] = useState(false)
   const [dark, setDark] = useState(readTheme)
   const help = useRef<HTMLDialogElement>(null)
   const recentPause = traces[0]?.status === 'waiting_confirmation' ? traces[0].id : ''
   const index = useTaskRead(
-    readTaskIds, 15000, [connection, traces.length, recentPause, data.workflows.size].join(':'), !!page,
+    readTaskIds, 15000, [connection, traces.length, recentPause, data.workflows.size].join(':'), !monitoring,
   )
   const history = mergeHistory(traces, index.data ?? new Set())
   const current = selectTrace(history, pinned)
@@ -203,7 +191,7 @@ export function Monitor() {
     const syncHash = () => {
       const next = currentPage()
       setPage(next)
-      if (!next) setPinned(readRequestPin(window.location.hash))
+      if (next.view === 'monitor') setPinned(readRequestPin(window.location.hash))
       setDrawer(false)
     }
     window.addEventListener('hashchange', syncHash)
@@ -243,17 +231,7 @@ export function Monitor() {
         <img width="34" height="34" src={mark} alt="" />
         <b>JobPilot</b>
         <span className="divider" />
-        <nav className="monitor-tabs" aria-label="主导航">
-          <a href="#todos" aria-current={page === 'todos' ? 'page' : undefined} title="项目待办">
-            <LayoutDashboard size={18} />工作台
-          </a>
-          <a href={requestHash(pinned ?? undefined) || '#'} aria-current={page ? undefined : 'page'} title="Agent 监测台">
-            <Activity size={18} />运行监测
-          </a>
-          <a href={qualityPages[0].href} aria-current={qualityPage ? 'true' : undefined}>
-            <ChartColumn size={18} />质量评测
-          </a>
-        </nav>
+        <MainNavigation page={page} monitorHref={monitorHref} />
         <div className={'connection ' + connection} aria-live="polite">
           <i />
           {connectionLabels[connection]}
@@ -268,6 +246,7 @@ export function Monitor() {
           <span>{action}</span>
         </button>
         <span className="divider secondary" />
+        <SettingsLink page={page} />
         <button
           className="icon-button secondary"
           aria-label="使用说明"
@@ -292,20 +271,15 @@ export function Monitor() {
           {dark ? <Sun /> : <Moon />}
         </button>
       </header>
-      {qualityPage && (
-        <nav className="quality-tabs" aria-label="质量评测导航">
-          {qualityPages.map(({ href, view, label }) => (
-            <a key={view} href={href} aria-current={qualityPage === view ? 'page' : undefined}>{label}</a>
-          ))}
-        </nav>
-      )}
-      {page === 'todos' && <TodoList />}
-      {qualityPage && qualityPage !== 'questions' && (
+      <SectionNavigation page={page} monitorHref={monitorHref} />
+      {view === 'planned' && <PlannedPanel page={page} monitorHref={monitorHref} />}
+      {view === 'todos' && <TodoList />}
+      {(view === 'overview' || view === 'experiments' || view === 'compare') && (
         <Suspense fallback={<main className="evaluation" role="status">正在加载评测页面…</main>}>
-          <EvaluationPanel view={qualityPage} />
+          <EvaluationPanel view={view} />
         </Suspense>
       )}
-      {page === 'questions' && (
+      {view === 'questions' && (
         <Suspense fallback={<main className="question-bank" role="status">正在加载题库…</main>}>
           <QuestionBank />
         </Suspense>
@@ -320,7 +294,7 @@ export function Monitor() {
         select={selectRequest}
         close={() => setDrawer(false)}
       />
-      <main key={current?.id}>
+      <main className="request-main" key={current?.id}>
         {notice}
         {index.failed && (
           <div className="notice row" role="alert">
@@ -359,7 +333,7 @@ export function Monitor() {
             </div>
             <RequestContent
               id={current.id} trace={trace} traces={traces} workflow={workflow}
-              hasTask={!!hasTask} connection={connection} hidden={!!page}
+              hasTask={!!hasTask} connection={connection} hidden={!monitoring}
               indexNotice={index.failed ? '任务列表读取失败，当前内容可能不完整。'
                 : !index.data && index.loading ? '正在读取任务列表…' : undefined}
               pin={() => {
@@ -406,6 +380,8 @@ export function Monitor() {
           </button>
         </div>
         <article>
+          <h3>识别规划中的功能</h3>
+          <p>二级导航中的时钟表示该页面还在规划中。打开后可以查看功能说明，不会启动任务、运行实验或修改设置。</p>
           <h3>查看质量评测</h3>
           <p>在「质量概览」按日期或开发版本对比请求。在「评测题库」搜索 LangSmith 题目或参考答案，选中题目查看全文。</p>
           <p>在「评测实验」查看离线基准或 LangSmith 本地实验，打开「实验对比」核对场景变化。浏览和刷新只读取本机记录，不启动实验。</p>

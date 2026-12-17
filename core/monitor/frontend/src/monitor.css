@@ -112,7 +112,7 @@ time {
   --header: 62px;
   height: 100dvh;
   display: grid;
-  grid-template: var(--header) minmax(0, 1fr) / clamp(246px, 18.9vw, 300px) minmax(0, 1fr);
+  grid-template: var(--header) auto minmax(0, 1fr) / clamp(246px, 18.9vw, 300px) minmax(0, 1fr);
   color: var(--ink);
   background: var(--bg);
   overflow: hidden;
@@ -177,6 +177,7 @@ header {
   border-bottom: 1px solid var(--line);
   padding: 0 24px;
   gap: 10px;
+  white-space: nowrap;
 }
 header b {
   font:
@@ -190,13 +191,13 @@ header strong {
   font-weight: 600;
 }
 .monitor-tabs,
-.quality-tabs {
+.section-tabs {
   display: flex;
   align-self: stretch;
   gap: 24px;
 }
 .monitor-tabs a,
-.quality-tabs a {
+.section-tabs a {
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -212,35 +213,78 @@ header strong {
 }
 .monitor-tabs a:hover,
 .monitor-tabs a[aria-current],
-.quality-tabs a[aria-current] {
+.section-tabs a[aria-current],
+.settings-link[aria-current] {
   color: var(--primary);
 }
 .monitor-tabs a[aria-current] {
   border-color: currentColor;
 }
-.quality-tabs {
+.section-tabs {
   grid-column: 1/-1;
   align-items: center;
+  height: 48px;
   padding-inline: max(24px, (100% - 1550px) / 2);
   gap: 6px;
   background: var(--card);
   border-bottom: 1px solid var(--line);
 }
-.quality-tabs a {
+.section-tabs a {
   padding: 5px 14px;
   border-radius: 6px;
 }
-.quality-tabs a:hover {
+.section-tabs a:hover {
   background: var(--hover);
 }
-.quality-tabs a[aria-current] {
+.section-tabs a[aria-current],
+.settings-link[aria-current] {
   background: var(--accent);
   font-weight: 600;
 }
 .monitor-tabs a:focus-visible,
-.quality-tabs a:focus-visible {
+.section-tabs a:focus-visible,
+.settings-link:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: -2px;
+}
+.settings-link,
+.planned-key {
+  display: inline-flex;
+  align-items: center;
+}
+.planned-key {
+  margin-left: auto;
+  gap: 5px;
+  color: var(--sub);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.section-tabs a:not([aria-current]) svg {
+  color: var(--muted);
+}
+@media (max-width: 1200px) {
+  .monitor-tabs {
+    gap: 12px;
+  }
+  .monitor-tabs a {
+    font-size: 14px;
+  }
+  header {
+    gap: 6px;
+  }
+}
+@media (max-width: 1110px) {
+  .monitor-tabs a svg {
+    display: none;
+  }
+}
+@media (max-width: 960px) {
+  header .outline span {
+    display: none;
+  }
+  .monitor-tabs {
+    overflow-x: auto;
+  }
 }
 .divider {
   margin: 0 9px;
@@ -446,17 +490,51 @@ footer {
 footer span {
   margin-left: auto;
 }
-.app.show-evaluation {
-  grid-template-rows: var(--header) 48px minmax(0, 1fr);
-}
-.show-evaluation > .history,
-.show-evaluation > main:not(.evaluation, .question-bank),
-.show-evaluation > header .mobile {
+.show-page > .history,
+.show-page > .request-main,
+.show-page > header .mobile {
   display: none;
 }
-.show-evaluation > .question-bank,
-.show-evaluation > .evaluation {
+.show-page > main {
   grid-column: 1/-1;
+}
+.planned {
+  grid-row: 3;
+  align-items: center;
+  padding-top: clamp(48px, 15vh, 160px);
+}
+.planned .panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: min(100%, 630px);
+  padding: 42px 36px;
+  gap: 16px;
+  text-align: center;
+}
+.planned-icon {
+  display: grid;
+  place-items: center;
+  width: 60px;
+  height: 60px;
+  border-radius: 18px;
+  color: var(--primary);
+  background: var(--accent);
+}
+.planned p {
+  color: var(--sub);
+  line-height: 1.8;
+  margin: 0;
+}
+.planned a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--primary);
+  text-decoration: none;
+}
+.planned a:hover {
+  text-decoration: underline;
 }
 main {
   display: flex;

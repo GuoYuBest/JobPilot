@@ -3,7 +3,8 @@
 按请求组织来自同源接口的开发事件，在浏览器中绘制流程图、显示详情和筛选日志。没有模型、数据库或文件访问权限。
 
 - `main.tsx` 挂载 `Monitor.tsx`，统一管理请求选择、节点选择和筛选条件。`History.tsx` 展示可搜索的请求历史。
-- [Monitor.tsx](Monitor.tsx) 用原生链接和 `hashchange` 同步[两级导航](../README.md#页面导航)。只识别已开放的页面，其余片段交给 `readRequestPin` 校验。概览、实验和对比复用同一评测组件，切页回到顶部并保留已有读取。浏览器路由和视图状态由 React 管理，Python LangChain 的模型、加载、检索和回调接口不处理浏览器导航，无需新增依赖。[导航测试](navigation.test.ts)覆盖切页、对照选择、暂停与返回。
+- [Navigation.tsx](Navigation.tsx) 集中维护[两级导航](../README.md#页面导航)的名称、地址和开放状态。预留页只展示静态说明和相关入口，不挂载业务组件。启用页面时保留原地址，将对应项改为实际视图并在 [Monitor.tsx](Monitor.tsx) 接入组件。原生链接和 `hashchange` 同步当前页面，其余地址片段交给 `readRequestPin` 校验。
+- 概览、实验和对比复用同一评测组件，切页回到顶部并保留已有读取。浏览器路由和视图状态由 React 管理，Python LangChain 的模型、加载、检索和回调接口不处理浏览器导航，无需新增依赖。[导航测试](navigation.test.ts)覆盖预留入口、页面直达、对照选择、暂停与返回。
 - `evaluation.ts` 与 `task-api.ts` 校验交付状态和提交编号。质量评测及原任务面板只读展示服务端结论，浏览器不核准交付，不修改历史流程记录。
 - [EvaluationPanel.tsx](EvaluationPanel.tsx) 和 [evaluation.css](evaluation.css) 按需加载。[evaluation.ts](evaluation.ts) 校验[评测接口](../../backend/README.md#质量评测接口)返回的计数、时间、版本及结果，按日期或版本汇总。复用 `quality.ts` 的失败分类及 `useTaskRead` 的超时和旧请求丢弃逻辑，间隔为零时仅主动刷新。[测试](evaluation.test.ts)覆盖分母、缺失值、分组与无效数据。
 - LangSmith 实验沿用评测面板和同源接口。前端核对场景唯一性、状态白名单和得分一致性，复用 `comparableRuns` 和 `passed` 筛选可比实验、计算改善和退步。浏览不调用 LangSmith 评测接口。旧接口缺失 `langsmith_runs` 时单独提示版本，其他评测仍可读。

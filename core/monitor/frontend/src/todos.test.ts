@@ -163,7 +163,9 @@ test('从固定的请求切换到清单，保留返回链接，清单内搜索�
   assert.equal(monitor.attributes.get('href'), '#request=demo-request')
   assert.equal(ui.page.one('a', '工作台').attributes.get('aria-current'), 'page')
   assert.ok(ui.page.one('h1', '项目待办'))
-  assert.equal(ui.page.all('nav').length, 1)
+  const workbench = ui.page.all('nav').find(nav => nav.attributes.get('aria-label') === '工作台导航')
+  assert.equal(workbench?.one('a', '项目待办').attributes.get('aria-current'), 'page')
+  assert.equal(workbench?.one('a', '项目待办').attributes.get('href'), '#todos')
   const before = reads.length
   const phases = ui.page.all('div').find((node) => node.attributes.get('aria-label') === '按开发阶段筛选')!
   await ui.fire(phases.all('button').find((node) => node.textContent.includes(todoStages.evaluation))!)
