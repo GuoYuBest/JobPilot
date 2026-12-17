@@ -166,6 +166,12 @@ _HANDOFF = {
     "passed": True,
     "root_cause": "未处理空集合",
 }
+_LOCATION = {
+    "path": "src/private-city.py",
+    "symbol": "CityFilter.match",
+    "line": 42,
+    "interface": "match(city) -> list<City> & </message>",
+}
 
 
 def _completed(message: str, **handoff: object) -> str:
@@ -2444,8 +2450,8 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
         _decision("execution", tester, frontend, backend),
         json.dumps(_DOCUMENT),
         _plan(*tasks),
-        _completed("private-receipt"),
-        _completed("接口完成"),
+        _completed("private-receipt", locations=[{**_LOCATION, "path": "src/private-config.py"}]),
+        _completed("接口完成", locations=[_LOCATION], verification="private-self-check"),
         _completed("页面完成"),
         _PASSED,
         _AUDIT,
@@ -2477,6 +2483,16 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
             assert (str(task["title"]) in prompt) is (i == number or number == 1)
     assert '"development"' not in prompts[3] and '"development"' in prompts[6]
     assert '"development"' in prompts[7] and "private-test" not in prompts[7]
+    for index, prompt in enumerate(prompts):
+        # 4 号与 2 号互不依赖，3 号仅依赖 2 号。独立验证拿到定位，不拿自检。
+        assert prompt.count("src/private-config.py") == int(index in (6, 7))
+        assert prompt.count("src/private-city.py") == int(index in (5, 6, 7))
+        assert ("private-self-check" in prompt) == (index == 5)
+        if index in (5, 6, 7):
+            assert "CityFilter.match" in prompt and '"line": 42' in prompt
+            assert "list&lt;City&gt; &amp; &lt;/message&gt;" in prompt
+            assert "locations 仅作定位线索" in prompt
+    assert "src/private-city.py" not in result.model_dump_json()
     assert "--output-schema" not in calls[0].args[0]
     assert all("--output-schema" in call.args[0] for call in calls[1:])
     assert "tasks" not in RequirementDocument.model_json_schema()["required"]
@@ -3675,11 +3691,11 @@ def test_restart_between_repairs_preserves_evidence_and_skips_completed_fixes(
         _decision("execution", Role.BACKEND_DEVELOPER),
         json.dumps(_DOCUMENT),
         _development_plan(_BACKEND_TASK, {**_BACKEND_TASK, "title": "第二项"}),
-        _completed("初始一"),
-        _completed("初始二"),
+        _completed("初始一", locations=[_LOCATION]),
+        _completed("初始二", locations=[{**_LOCATION, "path": "src/removed.py"}]),
         _PASSED,
         _defects(1, 2, review=True),
-        _completed("已修第一项"),
+        _completed("已修第一项", locations=[{**_LOCATION, "path": "src/current.py", "line": None}]),
     )
     original = TaskSession.save
 
@@ -3699,6 +3715,10 @@ def test_restart_between_repairs_preserves_evidence_and_skips_completed_fixes(
     _set_replies(cli, _completed("已修第二项"), _PASSED, _AUDIT)
     resumed = resume_development(request_id, expected_revision=saved.revision, execute=True)
     assert resumed.status == "routed" and "已修第一项" in resumed.message
+    for index, call in enumerate(cli.call_args_list):
+        prompt = call.kwargs["input"].decode()
+        assert "src/removed.py" not in prompt and "src/private-city.py" not in prompt
+        assert prompt.count("src/current.py") == int(index > 0)
     assert len(resumed.reuse_reviews[Role.BACKEND_DEVELOPER].checks) == 4
     assert len(resumed.reuse_reviews[Role.TEST_ENGINEER].checks) == 2
     assert "private-bug-1" in cli.call_args_list[0].kwargs["input"].decode()

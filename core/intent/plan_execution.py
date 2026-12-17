@@ -9,7 +9,7 @@ from core.logger.workflow_progress import Note
 from core.roles import Role
 
 from .development_flow import DevelopmentFlow
-from .execution_report import ExecutionReport
+from .execution_report import DevelopmentHandoff, ExecutionReport
 from .task_state import RepairBatch, TaskRecorder, TaskState
 from .work_plan import (
     DEVELOPERS,
@@ -92,23 +92,50 @@ def _saved_reports(state: TaskState, plan: TaskBreakdown) -> Iterator[tuple[int 
         yield None, state.review
 
 
+def _latest_handoffs(state: TaskState, plan: TaskBreakdown) -> dict[int, DevelopmentHandoff]:
+    """按原调度顺序覆盖同一开发项，修复未给定位时也不沿用旧位置。"""
+    developers = set(plan.developer_ids)
+    latest: dict[int, DevelopmentHandoff] = {}
+    for number, report in _saved_reports(state, plan):
+        if number is None or number not in developers or not isinstance(report, ExecutionReport):
+            continue
+        if report.status == "completed" and report.handoff and report.handoff.passed:
+            latest[number] = report.handoff
+        else:
+            latest.pop(number, None)
+    return latest
+
+
+def _add_locations(detail: dict[str, object], note: DevelopmentHandoff | None) -> None:
+    """仅投递结构化定位线索，禁止混入结论、自检结果或复用记录。"""
+    if note and note.locations:
+        detail["locations"] = [item.model_dump(exclude_none=True) for item in note.locations]
+
+
 def _add_development_context(
     material: dict[str, object], state: TaskState, plan: TaskBreakdown, number: int
 ) -> None:
     """只引用同一任务已确认的直接前置结果和本项历次修复，当前缺陷单独完整传递。"""
     dependencies = plan.tasks[number - 1].depends_on
-    latest: dict[int, ExecutionReport] = {
-        i: report
-        for i, report in zip(plan.developer_ids, state.reports, strict=False)
-        if isinstance(report, ExecutionReport) and report.status == "completed"
-    }
+    if dependencies:
+        latest = _latest_handoffs(state, plan)
+        sources = []
+        for i in dependencies:
+            if note := latest.get(i):
+                source: dict[str, object] = {
+                    "id": i,
+                    "change": note.change,
+                    "verification": note.verification,
+                }
+                _add_locations(source, note)
+                sources.append(source)
+        material["dependencies"] = sources
     history = []
     for index, batch in enumerate(state.batches, 1):
         targets = batch.finding.repair_ids(plan)
         for target, fix in zip(targets, batch.fixes, strict=False):
             if fix.status != "completed":
                 continue
-            latest[target] = fix
             if target == number:
                 problems = [d.problem for d in batch.finding.defects if d.task_id == number]
                 # 历史只供比对。保留完整问题，不把 32 条长描述再次全部塞进当前输入。
@@ -124,15 +151,11 @@ def _add_development_context(
                         "round": index,
                         "problems": shown,
                         "omitted": len(problems) - len(shown),
-                        "fix": fix.handoff.model_dump() if fix.handoff else None,
+                        "fix": fix.handoff.model_dump(exclude={"locations"})
+                        if fix.handoff
+                        else None,
                     }
                 )
-    if dependencies:
-        material["dependencies"] = [
-            {"id": i, "change": note.change, "verification": note.verification}
-            for i in dependencies
-            if i in latest and (note := latest[i].handoff) and note.passed
-        ]
     if history:
         material["repair_history"] = history
 
@@ -143,6 +166,7 @@ def _next_step(state: TaskState, plan: TaskBreakdown) -> tuple[Role, Step, dict[
     material: dict[str, object] = {"document": state.document.model_dump()}
     is_independent_test = number in plan.test_ids and bool(plan.developer_ids)
     if number is None or is_independent_test:
+        latest = _latest_handoffs(state, plan)
         criteria = {state.document.acceptance: "document.acceptance"}
         if number is not None:
             criteria[plan.tasks[number - 1].acceptance] = "task.acceptance"
@@ -150,6 +174,7 @@ def _next_step(state: TaskState, plan: TaskBreakdown) -> tuple[Role, Step, dict[
         for i in plan.developer_ids:
             item = plan.tasks[i - 1]
             detail: dict[str, object] = {"id": i, "title": item.title, "role": item.role}
+            _add_locations(detail, latest.get(i))
             if item.acceptance in criteria:
                 detail["acceptance_ref"] = criteria[item.acceptance]
             else:

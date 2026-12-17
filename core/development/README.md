@@ -236,6 +236,8 @@ print(result.status, result.roles, result.message)
 
 ### 减少重复检索
 
+开发与修复通过[交接回执](../intent/README.md#执行回执)提交代码位置和接口信息。复用 Pydantic 序列化契约、同一任务的回执及 LangChain `AIMessage`，仅把本步骤需要的线索作为不可信参考材料，原有上下文预算包含这些内容。输入中的位置不会扩大文档检索范围，不进入公共前缀、工具参数或日志。LangChain 消息历史无法按开发项区分返修版本与独立验证可见范围，因此由编排层选择本轮信息，无需额外文件加载、模型调用或共享会话。见[回执校验](../../tests/test_work_plan.py)和[交接与中断恢复测试](../../tests/test_development.py)。
+
 [模型适配器](codex_model.py)提示需求分析、开发、修复、独立测试和只读审查在首轮合并互不依赖的只读查询。后四类调用从本次需求文档的 `feasibility` 取得定位线索，独立核对现有代码和调用方。每个角色只复用自己在本轮核实的信息，缺失、冲突或变更处仍需补查。修改、验证分开执行。分类、摘要和任务拆分不接收这条检索指令。
 
 沿用 [任务材料](../intent/plan_execution.py) 和 LangChain 的 `AIMessage` 传递一份需求文档，使用 `SystemMessage` 和 `get_buffer_string(format="xml")` 分隔指令与参考数据。定位不授予权限，宿主不据此打开文件或执行命令。CLI 内部自行发起工具调用，LangChain 的检索器和回调不能合并这些调用。此处不新增文档加载、切分、工具缓存或跨角色会话。[模拟验证](../../tests/test_development.py)检查投递范围、转义和隔离。实际节省量须对照同题的响应和工具记录，工具同名不能证明查了相同内容。

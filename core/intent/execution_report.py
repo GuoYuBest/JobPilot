@@ -1,5 +1,7 @@
 """开发角色的执行回执和可供入口逐项核实的复用依据。"""
 
+import re
+from pathlib import PureWindowsPath
 from typing import Annotated, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
@@ -57,14 +59,51 @@ class ReuseReview(BaseModel):
         return self
 
 
+class CodeLocation(BaseModel):
+    """待核实的代码位置。"""
+
+    # 不预先 strip，避免换行、制表符等被静默修正为有效位置。
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, strict=True, frozen=True)
+    path: str = Field(max_length=160)
+    symbol: str = Field(max_length=96)
+    line: Annotated[int, Field(ge=1)] | None
+    interface: Annotated[Evidence, Field(max_length=160)] | None
+
+    @model_validator(mode="after")
+    def _validate_location(self) -> Self:
+        if any(
+            not re.fullmatch(r"\w[\w.-]*", part)
+            or part.endswith(".")
+            or PureWindowsPath(part).is_reserved()
+            for part in self.path.split("/")
+        ):
+            raise ValueError("代码位置须使用仓库相对路径")
+        if not all(part.isidentifier() for part in self.symbol.split(".")):
+            raise ValueError("代码符号须为标识符或点分限定名")
+        if self.interface is not None and (
+            not self.interface.isprintable()
+            or not self.interface
+            or self.interface.strip() != self.interface
+        ):
+            raise ValueError("接口说明须为非空单行文本")
+        return self
+
+
 class DevelopmentHandoff(BaseModel):
     """供依赖项核对的行为变化及自检结果，不传递整份开发答复。"""
 
-    model_config = ConfigDict(**_REPORT_CONFIG, strict=True, frozen=True, str_max_length=512)
+    model_config = ConfigDict(
+        **_REPORT_CONFIG,
+        strict=True,
+        frozen=True,
+        str_max_length=512,
+        json_schema_serialization_defaults_required=True,
+    )
     change: Evidence
     verification: Evidence
     passed: bool
     root_cause: Evidence | None
+    locations: tuple[CodeLocation, ...] = Field(default_factory=tuple, max_length=3)
 
 
 class ExecutionReport(BaseModel):

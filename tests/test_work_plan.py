@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from core.intent import RequirementDocument, TaskBreakdown
+from core.intent.execution_report import DevelopmentHandoff, ExecutionReport
 from core.intent.work_plan import RequirementAnalysis
 
 _TASK: dict[str, object] = {
@@ -15,6 +16,104 @@ _TASK: dict[str, object] = {
     "dependsOn": [],
     "acceptance": "列出越界修改",
 }
+
+_HANDOFF = {
+    "change": "增加筛选",
+    "verification": "边界检查通过",
+    "passed": True,
+    "root_cause": None,
+}
+_LOCATION = {"path": "src/query/list.py", "symbol": "Query.find", "line": 1, "interface": None}
+
+
+def test_handoff_locations_are_required_in_cli_schema_and_optional_in_old_snapshots() -> None:
+    schema = ExecutionReport.model_json_schema(mode="serialization")
+    for item in (schema, *schema["$defs"].values()):
+        assert item["additionalProperties"] is False
+        assert set(item["required"]) == set(item["properties"])
+    locations = schema["$defs"]["DevelopmentHandoff"]["properties"]["locations"]
+    assert locations["maxItems"] == 3 and "default" not in locations
+    assert locations["items"] == {"$ref": "#/$defs/CodeLocation"}
+    assert set(schema["$defs"]["CodeLocation"]["required"]) == {
+        "path",
+        "symbol",
+        "line",
+        "interface",
+    }
+    previous = DevelopmentHandoff.model_validate_json(json.dumps(_HANDOFF))
+    assert previous.locations == ()
+    hints = [
+        _LOCATION,
+        dict(path="ui/list-view.tsx", symbol="ListView", line=None, interface="筛选值可为空"),
+        dict(path="a" * 160, symbol="_" * 96, line=100, interface="甲" * 160),
+    ]
+    current = DevelopmentHandoff.model_validate_json(json.dumps({**_HANDOFF, "locations": hints}))
+    assert current.model_dump(mode="json")["locations"] == hints
+    assert current.model_dump(exclude={"locations"}) == previous.model_dump(exclude={"locations"})
+    assert DevelopmentHandoff.model_validate_json(current.model_dump_json()) == current
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        *(
+            {"path": path}
+            for path in (
+                "",
+                "/src/a",
+                "C:/a",
+                "C:a",
+                r"src\a",
+                "//host/a",
+                "src/../a",
+                "./a",
+                ".env",
+                "src/.git/a",
+                "src//a",
+                "src/",
+                "src/a.",
+                "src/nul.txt",
+                "a:stream",
+                "a\n",
+                "-flag",
+                "a;run",
+                "a" * 161,
+            )
+        ),
+        *({"symbol": symbol} for symbol in ("", "A..b", "A()", "a\tb", "a" * 97)),
+        *({"line": line} for line in (0, -1, True, 1.0, "1")),
+        *(
+            {"interface": text}
+            for text in (
+                "",
+                " ",
+                "todo",
+                "a\nb",
+                "\ta",
+                "a\x00",
+                "a\u2028b",
+                "a\u202e",
+                "甲" * 161,
+            )
+        ),
+        {"execute": True},
+    ],
+)
+def test_handoff_rejects_unsafe_or_invalid_locations(change: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        DevelopmentHandoff.model_validate_json(
+            json.dumps({**_HANDOFF, "locations": [{**_LOCATION, **change}]})
+        )
+
+
+def test_handoff_rejects_missing_location_fields_and_excess_entries() -> None:
+    for invalid in (
+        None,
+        [_LOCATION] * 4,
+        *([{k: v for k, v in _LOCATION.items() if k != name}] for name in _LOCATION),
+    ):
+        with pytest.raises(ValidationError):
+            DevelopmentHandoff.model_validate_json(json.dumps({**_HANDOFF, "locations": invalid}))
 
 
 def _document(**changes: object) -> str:
