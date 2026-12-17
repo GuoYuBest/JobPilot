@@ -45,15 +45,20 @@ type RequestProps = {
   trace?: Trace; traces: Trace[]; workflow?: Workflow | null; hasTask: boolean
 }
 
-function RequestContent({ id, connection, hidden, pin, ...props }: RequestProps & {
-  id: string; connection: string; hidden: boolean; pin: () => void
+function RequestContent({ id, connection, hidden, pin, indexNotice, ...props }: RequestProps & {
+  id: string; connection: string; hidden: boolean; pin: () => void; indexNotice?: string
 }) {
   const { trace, hasTask, workflow } = props
   const snapshot = useTaskSnapshot(id, connection, hidden || !hasTask, trace, workflow)
   const task = hasTask ? snapshot.data : undefined
   const connected = connection === 'connected' && (!hasTask || !snapshot.failed)
+  let readNotice = indexNotice
+  if (hasTask) {
+    readNotice = snapshot.failed ? '任务读取失败，当前内容可能不完整。'
+      : !task && snapshot.loading ? '正在读取原任务…' : undefined
+  }
   const plan = usePlanDetails({
-    task, workflow, idleSince: trace?.idleSince,
+    task, workflow, readNotice, idleSince: trace?.idleSince,
     live: connected && (trace?.state === 'running' || !!trace?.idleSince),
   })
   return <>
@@ -117,12 +122,10 @@ function RequestView({ trace, traces, workflow, task, connected, pin, children }
         <Details workflow={workflow} task={task} trace={trace} step={selected}
           seeLogs={() => showLogs({ ...allLogs, scope: selected.id })} />
       </div>
-      {children && (
-        <section className="panel plan-details" aria-label={task ? '任务明细' : '计划摘要'}
-          onFocus={pin} onPointerDown={pin}>
-          {children}
-        </section>
-      )}
+      <section className="panel plan-details" aria-label={task ? '任务明细' : '计划摘要'}
+        onFocus={pin} onPointerDown={pin}>
+        {children}
+      </section>
       <LogPanel
         trace={trace}
         filters={filters}
@@ -346,6 +349,8 @@ export function Monitor() {
             <RequestContent
               id={current.id} trace={trace} traces={traces} workflow={workflow}
               hasTask={!!hasTask} connection={connection} hidden={!!page}
+              indexNotice={index.failed ? '任务列表读取失败，当前内容可能不完整。'
+                : !index.data && index.loading ? '正在读取任务列表…' : undefined}
               pin={() => {
                 if (pinned === undefined) selectRequest(current.id)
               }}

@@ -31,7 +31,7 @@
 ## 原任务与人工决定
 
 - [task-api.ts](task-api.ts) 使用浏览器 `fetch` 同源读取 [任务列表、详情与决定回执](../../backend/README.md#原任务人工决策)，禁止缓存和重定向。沿用 [workflow.ts](workflow.ts) 的角色、任务字段和依赖引用校验，额外核对任务库的 32 位十六进制编号、版本、可用操作、可空字段、授权要求和时间线。浏览器不计算执行顺序或授予角色权限。
-- [Monitor.tsx](Monitor.tsx) 在执行流程及节点详情之后、事件日志之前挂载 [PlanDetails.tsx](PlanDetails.tsx)。没有流程图的历史任务由 [TaskPanel.tsx](TaskPanel.tsx) 在原任务内展示，每个请求只挂载一处。原任务按同版快照展示 `goal`、`scope`、`acceptance` 和原编号子任务，验收保留原文，旧圈号列表分条显示。无快照时保留脱敏流程摘要。角色节点可定位到现有明细，原任务待授权时自动展开。问题中的选项保留为纯文本，接口不返回回执正文。
+- [Monitor.tsx](Monitor.tsx) 在执行流程及节点详情之后、事件日志之前挂载 [PlanDetails.tsx](PlanDetails.tsx)。没有流程图的历史任务由 [TaskPanel.tsx](TaskPanel.tsx) 在原任务内展示，每个请求只挂载一处。原任务按同版快照展示 `goal`、`scope`、`acceptance` 和原编号子任务，验收保留原文，旧圈号列表分条显示。没有原任务时保留脱敏流程摘要。两项折叠标签与角色节点入口常驻，缺项各自展示空态，空列表不计算完成比例。复用 `useTaskRead` 的读取状态区分加载、失败和空结果。原任务待授权时自动展开。问题中的选项保留为纯文本，接口不返回回执正文。
 - [development-progress.ts](development-progress.ts) 的 `planRows` 只用原任务 `completed_ids` 标记已保存的完成回执。实时记录中的请求、当前编号、角色、依赖和优先级一致时才显示运行提示。静默超时、已知停止原因、读取失败和连接中断时不推断运行或完成。
 - [use-task-read.ts](use-task-read.ts) 用 `AbortController` 丢弃旧读取。定期刷新编号索引，当前请求流程对象或请求状态变化时立即重读详情，拒绝版本回退。保留活动任务的定时核对，终态停止轮询。切换请求按编号重建面板，换版本清空答复草稿，令牌变化后重新勾选授权。刷新或连接恢复只读原任务。暂停事件流不会暂停任务。
 - 表单只提交当前版本的允许操作。令牌仅放在同源 POST 的 `X-JobPilot-Decision` 头。提交期间禁用按钮，确认返回 202 后重新核对进度。失败时不回显原始错误，版本冲突、网络中断或回执不符时只重读，绝不重发。人工时间线来自任务库，事件日志仍由 `exportLog` 仅导出 `trace.events`。

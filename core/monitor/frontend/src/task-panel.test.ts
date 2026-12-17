@@ -31,10 +31,10 @@ function accepted(revision: number) {
   return Response.json({ request_id: id, action: 'confirm', revision, status: 'ready' }, { status: 202 })
 }
 
-async function openTask(t: TestContext, view: TaskView) {
+async function openTask(t: TestContext, view: TaskView, readStatus = 200) {
   const api = {
     view,
-    readStatus: 200,
+    readStatus,
     reply: async (): Promise<Response> => {
       throw Error('连接中断')
     },
@@ -216,7 +216,9 @@ test('原任务记录的停止原因优先于通用提示，重读不重试执�
   assert.equal(posts.length, 0)
 })
 
-function planAfterFlow(page: Awaited<ReturnType<typeof mountMonitor>>['page']) {
+type PageNode = Awaited<ReturnType<typeof mountMonitor>>['page']
+
+function planAfterFlow(page: PageNode) {
   const blocks = page.one('main').children
   const index = blocks.findIndex(block => block.all('h2').some(title => title.textContent === '执行流程'))
   assert.ok(index >= 0)
@@ -225,6 +227,48 @@ function planAfterFlow(page: Awaited<ReturnType<typeof mountMonitor>>['page']) {
   assert.equal(blocks[index + 2].attributes.get('id'), 'events')
   return details
 }
+
+function checkEmptyPlan(container: PageNode) {
+  const sections = container.all('details')
+  assert.deepEqual(sections.map(item => item.attributes.get('id')), ['plan-document', 'plan-tasks'])
+  assert.deepEqual(sections.map(item => item.one('summary').textContent), ['需求文档', '子任务与回执'])
+  assert.match(sections[0].textContent, /暂无需求文档/)
+  assert.match(sections[1].textContent, /暂无子任务/)
+  for (const item of sections) assert.doesNotMatch(item.textContent, /已完成|0\s*\/\s*0|脱敏摘要|读取失败/)
+  return sections
+}
+
+async function expandSection(section: PageNode) {
+  assert.ok(!section.attributes.has('open'))
+  Object.assign(section, { open: true })
+  await act(async () => { section.dispatchEvent(new Event('toggle')) })
+  assert.ok(section.attributes.has('open'))
+}
+
+test('无日志的待澄清任务保留两个独立可展开的空标签', async (t) => {
+  const { panel, posts } = await openTask(t, waiting)
+  const [doc, tasks] = checkEmptyPlan(panel())
+  await expandSection(doc)
+  await expandSection(tasks)
+  assert.ok(doc.attributes.has('open'))
+  assert.equal(posts.length, 0)
+})
+
+test('初次读取原任务失败时两个标签均提示失败，重读成功才显示空计划', async (t) => {
+  const { panel, api, fire, button, posts } = await openTask(t, waiting, 503)
+  const sections = panel().all('details')
+  assert.deepEqual(sections.map(item => item.one('summary').textContent), ['需求文档', '子任务与回执'])
+  for (const item of sections) {
+    await expandSection(item)
+    assert.match(item.textContent, /读取失败/)
+    assert.doesNotMatch(item.textContent, /暂无需求文档|暂无子任务|已完成|脱敏摘要/)
+  }
+  assert.equal(panel().all('fieldset').length, 0)
+  api.readStatus = 200
+  await fire(button('重新读取任务'))
+  checkEmptyPlan(panel())
+  assert.equal(posts.length, 0)
+})
 
 test('执行流程下只展示一份原计划，流程更新时重读完整内容，返工撤回旧回执', async (t) => {
   const { page, panel, api, reads, posts, pushWorkflow } = await openTask(t, unconfirmed)
@@ -273,22 +317,25 @@ test('同一任务退出和重返日志窗口时保留各自的展开状态', as
   const { page, panel, pushWorkflow } = await openTask(t, unconfirmed)
   await pushWorkflow({ request_id: id, stages: [] }, true)
   const doc = planAfterFlow(page).all('details')[0]
-  Object.assign(doc, { open: true })
-  await act(async () => { doc.dispatchEvent(new Event('toggle')) })
+  await expandSection(doc)
   await pushWorkflow({ request_id: other, stages: [] }, true)
   assert.deepEqual(panel().all('details').map(item => item.attributes.has('open')), [true, false])
   await pushWorkflow({ request_id: id, stages: [] }, true)
   assert.deepEqual(planAfterFlow(page).all('details').map(item => item.attributes.has('open')), [true, false])
 })
 
-test('待授权时图下明细自动展开，授权仍在原任务面板，空计划不留空卡片', async (t) => {
+test('待授权时图下明细自动展开，授权仍在原任务面板，计划清空后仅保留空标签', async (t) => {
   const { page, panel, api, posts, pushWorkflow } = await openTask(t, plan)
   await pushWorkflow({ request_id: id, stages: [] }, true)
   assert.ok(planAfterFlow(page).all('details').every(section => section.attributes.has('open')))
+  assert.deepEqual(planAfterFlow(page).all('summary').map(row => row.textContent),
+    ['需求文档', '子任务与回执 · 已完成 0 / 2'])
   assert.equal(panel().one('input').checked, false)
   api.view = { ...waiting, revision: plan.revision + 1 }
   await pushWorkflow({ request_id: id, stages: [] })
-  assert.ok(!page.all('section').some(section => section.attributes.get('aria-label') === '任务明细'))
+  checkEmptyPlan(planAfterFlow(page))
+  assert.doesNotMatch(page.textContent, /展示日期|检查格式/)
+  assert.equal(panel().all('details').length, 0)
   assert.equal(posts.length, 0)
 })
 
@@ -305,21 +352,38 @@ test('未收到新事件时按期刷新子任务，旧版本不得覆盖新计�
   assert.equal(posts.length, 0)
 })
 
-test('只有日志的请求仍能看到唯一一份脱敏摘要，空快照移除旧内容', async (t) => {
+test('只有日志的请求从空计划更新为唯一一份脱敏摘要，再清空时移除旧内容', async (t) => {
   t.mock.method(globalThis, 'fetch', async (path: string) => {
     assert.equal(path, '/api/tasks')
     return Response.json([])
   })
   const { page, pushWorkflow } = await mountMonitor(t, id)
+  const empty: Workflow = { request_id: id, stages: [] }
+  await pushWorkflow(empty, true)
+  const [doc, tasks] = checkEmptyPlan(planAfterFlow(page))
+  await expandSection(tasks)
   const summary: Workflow = {
-    request_id: id, stages: [], document: { goal: '模拟主题' },
+    ...empty, document: { goal: '模拟主题' },
     tasks: [{ ...plan.tasks[1], title: '任务摘要', status: 'pending' }],
   }
-  await pushWorkflow(summary, true)
+  await pushWorkflow({ ...summary, tasks: [] })
+  assert.equal(doc.one('summary').textContent, '需求文档 · 脱敏摘要')
+  assert.match(doc.textContent, /模拟主题/)
+  assert.equal(tasks.one('summary').textContent, '子任务与回执')
+  assert.match(tasks.textContent, /暂无子任务/)
+  await pushWorkflow({ ...summary, document: { goal: '   ' } })
+  assert.equal(doc.one('summary').textContent, '需求文档')
+  assert.match(doc.textContent, /暂无需求文档/)
+  assert.doesNotMatch(doc.textContent, /模拟主题/)
+  assert.equal(tasks.one('summary').textContent, '子任务与回执 · 1 · 脱敏摘要')
+  assert.match(tasks.textContent, /任务摘要/)
+  await pushWorkflow(summary)
   assert.deepEqual(page.all('summary').filter(row => /脱敏摘要/.test(row.textContent)).map(row => row.textContent),
-    ['需求文档 · 脱敏摘要', '子任务 · 1 · 脱敏摘要'])
+    ['需求文档 · 脱敏摘要', '子任务与回执 · 1 · 脱敏摘要'])
   assert.match(planAfterFlow(page).textContent, /模拟主题.*任务摘要/s)
-  await pushWorkflow({ request_id: id, stages: [] })
+  assert.doesNotMatch(planAfterFlow(page).textContent, /暂无需求文档|暂无子任务/)
+  await pushWorkflow(empty)
+  assert.deepEqual(checkEmptyPlan(planAfterFlow(page)).map(item => item.attributes.has('open')), [false, true])
   assert.doesNotMatch(page.textContent, /模拟主题|任务摘要/)
 })
 

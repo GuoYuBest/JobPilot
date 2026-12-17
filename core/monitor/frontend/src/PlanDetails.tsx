@@ -16,7 +16,6 @@ function RequirementDocument({ document }: { document: NonNullable<Workflow['doc
   const keys = (Object.keys(documentFields) as (keyof typeof documentFields)[]).filter((key) =>
     document[key]?.trim(),
   )
-  if (!keys.length) return <p>暂无需求文档内容。</p>
   return (
     <dl className="requirement-document">
       {keys.map((key) => (
@@ -38,7 +37,6 @@ function Subtasks({
   idleSince?: string
   label?: string
 }) {
-  if (!tasks.length) return <p>后端返回的子任务列表为空。</p>
   return (
     <ol className="subtasks" aria-label={label}>
       {tasks.map((task) => {
@@ -68,7 +66,7 @@ function useSectionState(authorization?: number) {
   return { open, onToggle: (event: SyntheticEvent<HTMLDetailsElement>) => setOpen(event.currentTarget.open) }
 }
 
-export function planDocument(task?: TaskView, workflow?: Workflow | null) {
+function planDocument(task?: TaskView, workflow?: Workflow | null) {
   const doc = task
     ? { goal: task.goal ?? '', scope: task.scope ?? '', acceptance: task.acceptance ?? '' }
     : workflow?.document
@@ -76,33 +74,32 @@ export function planDocument(task?: TaskView, workflow?: Workflow | null) {
 }
 
 // 明细可能随日志窗口在任务面板和执行流程下方切换，开合状态由同一请求持有。
-export function usePlanDetails({ task, workflow, idleSince, live }: {
-  task?: TaskView; workflow?: Workflow | null; idleSince?: string; live?: boolean
+export function usePlanDetails({ task, workflow, idleSince, live, readNotice }: {
+  task?: TaskView; workflow?: Workflow | null; idleSince?: string; live?: boolean; readNotice?: string
 }) {
   const doc = planDocument(task, workflow)
-  const tasks = task ? planRows(task, live ? workflow : undefined) : workflow?.tasks
+  const rows = task ? planRows(task, live ? workflow : undefined) : workflow?.tasks ?? []
   const authorization = task?.requires_execution_authorization ? task.revision : undefined
   const documentSection = useSectionState(authorization)
   const taskSection = useSectionState(authorization)
-  const rows = tasks && (tasks.length > 0 || !task) ? tasks : undefined
-  if (!doc && !rows) return null
+  const notice = readNotice ?? (!task && workflow === null ? '流程数据无效，暂时无法核实。' : undefined)
   return <>
-    {doc && (
-      <details id="plan-document" {...documentSection}>
-        <summary><FileText size={15} />需求文档{!task && ' · 脱敏摘要'}</summary>
-        <RequirementDocument document={doc} />
-      </details>
-    )}
-    {rows && (
-      <details id="plan-tasks" {...taskSection}>
-        <summary><ListOrdered size={15} />{task
-          ? '子任务与回执 · 已完成 ' + task.completed_ids.length + ' / ' + rows.length
-          : '子任务 · ' + rows.length + ' · 脱敏摘要'}</summary>
+    <details id="plan-document" {...documentSection}>
+      <summary><FileText size={15} />需求文档{doc && !task && ' · 脱敏摘要'}</summary>
+      {notice && <p role="status">{notice}</p>}
+      {doc ? <RequirementDocument document={doc} /> : !notice && <p>暂无需求文档。</p>}
+    </details>
+    <details id="plan-tasks" {...taskSection}>
+      <summary><ListOrdered size={15} />子任务与回执{rows.length > 0 && (task
+        ? ' · 已完成 ' + task.completed_ids.length + ' / ' + rows.length
+        : ' · ' + rows.length + ' · 脱敏摘要')}</summary>
+      {notice && <p role="status">{notice}</p>}
+      {rows.length > 0 ? <>
         <Subtasks tasks={rows} idleSince={idleSince}
           label={task ? '按原编号排列的子任务与回执' : undefined} />
         {task && <p>完成数以当前版本保存的回执为准。任务变化时自动更新。</p>}
-      </details>
-    )}
+      </> : !notice && <p>暂无子任务。</p>}
+    </details>
   </>
 }
 

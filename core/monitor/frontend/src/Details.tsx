@@ -13,7 +13,7 @@ import {
 import { useState } from 'react'
 import { StatusIcon, StepIcon } from './FlowPanel'
 import { stepEvidence, type FlowStep } from './execution-flow'
-import { planDocument, showPlan } from './PlanDetails'
+import { showPlan } from './PlanDetails'
 import type { TaskView } from './task-api'
 import type { Workflow } from './workflow'
 import {
@@ -210,8 +210,6 @@ export function Details({ trace, step, seeLogs, workflow, task }: {
   trace: Trace; step: FlowStep; seeLogs: () => void; workflow?: Workflow | null; task?: TaskView
 }) {
   const evidence = stepEvidence(step, trace, workflow)
-  const doc = planDocument(task, workflow)
-  const hasSubtasks = !!(task?.tasks ?? workflow?.tasks)?.length
   const events = step.events
   const last = events[events.length - 1]
   const first = events[0]
@@ -399,12 +397,12 @@ export function Details({ trace, step, seeLogs, workflow, task }: {
           )}
         </dl>
       </div>
-      {step.kind === 'agent' && (doc || hasSubtasks) ? (
+      {step.kind === 'agent' && (
         <div className="plan-links">
-          {doc && <button className="link" onClick={() => showPlan('plan-document')}>需求文档</button>}
-          {hasSubtasks && <button className="link" onClick={() => showPlan('plan-tasks')}>子任务与回执</button>}
+          <button className="link" onClick={() => showPlan('plan-document')}>需求文档</button>
+          <button className="link" onClick={() => showPlan('plan-tasks')}>子任务与回执</button>
         </div>
-      ) : null}
+      )}
       <button className="related" onClick={seeLogs} disabled={!events.length}>
         <FileText size={15} /> 查看相关日志 <ArrowDownToLine size={14} />
       </button>
