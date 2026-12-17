@@ -464,6 +464,7 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
     assert common.endswith("</message>\n") and "执行模拟需求" not in common
     assert ("git grep -n -F" in common) == (sys.platform == "win32")
     assert "pytest 省略 --basetemp" not in common and "reuse_review.checks" not in common
+    assert "yield_time_ms" not in common and "write_stdin" not in common
     assert [c["planning"].phase if c["planning"] else None for c in calls] == [
         None,
         "document",
@@ -489,6 +490,9 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
         assert ("合并互不依赖的只读查询" in full) == (index == 1 or index >= 3)
         assert ("直接返回一份完整 JSON" in full) == (index > 0)
         assert ("逐项核对退出状态和结果" in full) == (index in (3, 4))
+        assert ("yield_time_ms=30000" in full) == (index in (3, 4))
+        assert ("write_stdin 空输入" in full) == (index in (3, 4))
+        assert ("git status --short -uall" in full) == (index == 4)
         assert ("单个开发项先一起核对" in full) == (index == 4)
         if index == 0:
             continue
@@ -4063,6 +4067,8 @@ def test_chat_test_only_does_not_grant_development_or_claim_delivery(
     assert json.loads(result.model_dump_json())["breakdown"]["tasks"][0]["dependsOn"] == []
     prompt = cli.call_args_list[-1].kwargs["input"].decode()
     assert "逐项核对退出状态和结果" in prompt and "单独测试的 handoff" in prompt
+    assert "遵守原超时和停止条件" in prompt and "保留各段输出" in prompt
+    assert "git status --short -uall" not in prompt
     assert "逐开发项匹配验收点" not in prompt and "单个开发项先一起核对" not in prompt
     _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write"])
     batch = EventFeed(tmp_path).read()

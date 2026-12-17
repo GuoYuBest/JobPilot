@@ -18,9 +18,17 @@
 
 Windows 角色共用的只读工具说明置于根规则前。写入、独立测试、修复和审查约束仍随各自阶段下发。公共前缀不含任务、权限授予或回执，跨角色不共享线程。不同的沙箱、结构化输出和 CLI 隐式输入可能影响实际缓存，首响命中只看各次调用的实测计数。
 
+本机 codex-cli 0.178.0-alpha.5 在隔离目录、模拟 Responses 服务和虚构输入下为不同临时线程发送不同的 `prompt_cache_key`，各自等于本线程编号。`app-server generate-json-schema --experimental` 的线程及轮次启动参数未提供此字段，严格配置也不接受同名顶层选项。此现象不能证明服务端一定不会跨线程命中。不改写请求、不共用角色线程，也不把提示字符相同当作缓存证据。
+
 CLI 输出契约用 Pydantic 的 `GenerateJsonSchema.field_title_should_be_set` 跳过自动字段标题，并以紧凑 UTF-8 JSON 写入。预算、分段计量与 CLI 共用同一份文本。LangChain 的 `convert_to_openai_function` 会展开引用并转换为工具定义，无法原样保留此处的 `$defs` 和模型描述。五种契约均由[开发入口测试](../../tests/test_development.py)逐字段核对，保留真正的 `title` 字段、别名、必填项及校验规则。
 
 复用 `dynamic_prompt` 生成的 `SystemMessage`、已有字符边界及 `get_buffer_string(format="xml")`。LangChain 的加载、检索与回调接口不能控制子进程附加的项目文档。见[命令和边界测试](../../tests/test_development.py)。本机 CLI 的实际注入行为可用隔离的临时用户目录和本地模拟服务对照验证，不能从宿主提示词长度推算实际 Token 降幅。
+
+## 验证命令的等待
+
+独立测试在首次核查时一并查看改动、未跟踪测试和相关用例。开发自检、独立测试和单独测试沿用授权判断，仅在获准执行时提供长检查的等待提示。支持对应工具时，建议 `exec_command` 首次等候 30 秒，外层 `functions.exec` 以 120 秒为首次返回间隔。在同一工具单元内用空输入等待仍在运行的原进程，保留各段输出并逐项核对退出状态。这些参数只影响中途返回时机，不能延长既有时限、绕过取消或重跑未知结果。实际使用由角色和可用工具决定。
+
+复用 LangChain 的请求级阶段配置和现有 CLI 工具。LangChain 的 Runnable 超时和重试无法控制工具内部返回间隔，重发也可能导致重复执行。见[分阶段指令测试](../../tests/test_development.py)。
 
 ## SWE 响应计量
 

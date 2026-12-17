@@ -32,6 +32,70 @@ def _receipt() -> TrialReceipt:
     )
 
 
+def test_activity_tracks_commands_across_usage_boundaries(tmp_path: Path) -> None:
+    meter = TurnMeter("test_engineer")
+    command = {"item": dict(type="commandExecution", id="private-id", command="python -m mypy")}
+    progress = {
+        "item": dict(type="agentMessage", id="private-1", phase="commentary", text="secret")
+    }
+    meter.observe("item/started", command)
+    meter.observe("item/started", command)
+    meter.observe("item/started", progress)
+    _report(meter, 10, 2, 1)
+    for _ in range(2):
+        meter.observe("item/commandExecution/terminalInteraction", {"stdin": "secret"})
+        meter.observe("item/completed", progress)
+        _report(meter, 10, 2, 1)
+    _report(meter, 20, 5, 2)
+    meter.observe("item/completed", command)
+    meter.observe("item/completed", command)
+    meter.observe("item/completed", progress)
+    meter.observe("item/completed", {"item": dict(type="agentMessage", id="private-2")})
+    answer = {"item": dict(type="agentMessage", id="private-3", phase="final_answer")}
+    meter.observe("item/completed", answer)
+    _report(meter, 30, 10, 4)
+    meter.observe("item/commandExecution/terminalInteraction", {"stdin": "secret"})
+    result = _receipt()
+    _record_stages(result, [meter], tmp_path)
+    assert [s.stage for s in meter.samples] == ["verify", "final", "final"]
+    assert result.tool_counts and result.tool_counts.total == 1
+    empty = dict(
+        pending_commands=0,
+        completed_commands=0,
+        commentary=0,
+        final_answer=0,
+        other_messages=0,
+        terminal_interactions=0,
+    )
+    assert json.loads((tmp_path / "activity.json").read_text()) == [
+        [
+            dict(empty, pending_commands=1),
+            dict(empty, pending_commands=1, commentary=1, terminal_interactions=2),
+            dict(empty, completed_commands=1, final_answer=1, other_messages=1),
+        ]
+    ]
+
+
+@pytest.mark.parametrize("key", [None, " ", "a"])
+def test_activity_omitted_for_missing_or_conflicting_message_id(
+    tmp_path: Path, key: str | None
+) -> None:
+    first = TurnMeter("intent")
+    second = TurnMeter("project_manager")
+    _report(first, 10, 1, 1)
+    second.observe(
+        "item/completed", {"item": dict(type="agentMessage", id="a", phase="commentary")}
+    )
+    second.observe(
+        "item/completed", {"item": dict(type="agentMessage", id=key, phase="final_answer")}
+    )
+    _report(second, 20, 4, 3)
+    receipt = _receipt()
+    _record_stages(receipt, [first, second], tmp_path)
+    assert receipt.tool_trace and (tmp_path / "usage.json").exists()
+    assert not (tmp_path / "activity.json").exists()
+
+
 _PARTS = {
     "root_chars": 1,
     "reference_chars": 2,

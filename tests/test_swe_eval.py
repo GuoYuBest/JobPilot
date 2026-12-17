@@ -262,7 +262,9 @@ def test_context_counts_stay_in_trial_directory(
     def respond(text: str, *, execute: bool) -> RouteResult:
         if unwritable:
             (dest / "context.json").mkdir()
+            (dest / "activity.json").mkdir()
         meter = start_meter("intent", text, parts=parts)
+        meter.observe("item/completed", {"item": dict(type="commandExecution", id="private-id")})
         total = dict(inputTokens=24, cachedInputTokens=8, outputTokens=3)
         meter.observe("thread/tokenUsage/updated", {"tokenUsage": {"total": total}})
         return RouteResult(status="clarify", message="等待", request_id=_RID)
@@ -274,9 +276,14 @@ def test_context_counts_stay_in_trial_directory(
     ):
         swe_trial.attempt(_TASK, _BASE, _MODEL, "platform", dest)
     if unwritable:
-        assert "首轮上下文明细未能完整写入" in capsys.readouterr().err
+        errors = capsys.readouterr().err
+        assert "首轮上下文明细未能完整写入" in errors
+        assert "响应活动明细未能完整写入" in errors
     else:
         assert json.loads((dest / "context.json").read_text(encoding="utf8")) == [parts]
+        activity = json.loads((dest / "activity.json").read_text(encoding="utf8"))
+        assert activity[0][0]["completed_commands"] == 1
+        assert activity[0][0]["pending_commands"] == 0
     with patch.object(swe_eval, "checks") as check:
         report = swe_eval.publish(prepared, prepared / "logs")
         check.assert_not_called()
@@ -284,6 +291,9 @@ def test_context_counts_stay_in_trial_directory(
     assert "schema_chars" not in report.model_dump_json()
     assert "schema_chars" not in (dest / "receipt.json").read_text(encoding="utf8")
     assert not (prepared / "logs" / "context.json").exists()
+    assert "pending_commands" not in report.model_dump_json()
+    assert "pending_commands" not in (dest / "receipt.json").read_text(encoding="utf8")
+    assert not (prepared / "logs" / "activity.json").exists()
 
 
 def test_failed_run_and_tampered_dataset(prepared: Path) -> None:

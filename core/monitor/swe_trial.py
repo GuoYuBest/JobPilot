@@ -247,6 +247,17 @@ def _record_stages(result: TrialReceipt, meters: list[TurnMeter], dest: Path) ->
             for m in meters
         ]
         _record_tools(result, meters)
+        if result.tool_trace:
+            activity = [
+                [asdict(row) for row in m.activity] for m in meters if m.activity is not None
+            ]
+            if len(activity) == len(meters):
+                try:
+                    (dest / "activity.json").write_text(
+                        json.dumps(activity, indent=2), encoding="utf8"
+                    )
+                except OSError:
+                    print("响应活动明细未能完整写入，请勿使用本次活动数据。", file=sys.stderr)
         # 与 usage.json 和 cache_calls 按调用下标对应，任一缺测都不输出部分记录。
         parts = [m.parts._asdict() for m in meters if m.parts is not None]
         if len(parts) == len(meters):

@@ -82,8 +82,12 @@ _FINDINGS = (
     "超时、缺依赖或权限、证据不足、归属或结果不明均非代码缺陷。"
 )
 _VERIFY_TOGETHER = (
-    "同一轮发起环境兼容、互不依赖且无共享写入的验证，无冲突的只读收尾检查同轮进行。"
+    "环境兼容、互不依赖且无共享写入的验证和只读收尾检查同轮发起。"
     "逐项核对退出状态和结果，不得用末项成功覆盖失败。依赖、隔离或排障需要时分轮。"
+    "长检查如 pytest、mypy 优先用 exec_command 的 yield_time_ms=30000。"
+    '支持 functions.exec 时首行用 // @exec: {"yield_time_ms": 120000}，'
+    "在同一单元内对仍在运行的 session_id 用 write_stdin 空输入等候，"
+    "保留各段输出，避免短轮询或重启命令。遵守原超时和停止条件。"
 )
 
 
@@ -536,8 +540,9 @@ class CodexChatModel(BaseChatModel):
             instructions += _VERIFY_TOGETHER
             if output_model is IndependentTestReport:
                 instructions += (
-                    "逐点核对并复用已有用例，含本轮新增的未跟踪测试，不能只看 git diff。"
-                    "仅在明确要求或覆盖不足时补齐，遵守授权范围。"
+                    "首轮一起查 git status --short -uall、差异和相关用例，"
+                    "含未跟踪测试，按实际路径核查，不重复列目录。"
+                    "逐点复用已有用例，仅在明确要求或覆盖不足时按授权补齐。"
                 )
                 if config.get("jobpilot_single_development") is True:
                     instructions += "单个开发项先一起核对全部验收点，再集中运行。"

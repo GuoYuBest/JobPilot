@@ -248,6 +248,9 @@ class _Session:
             self._check_turn(params.get("turnId", ""))
         if method in ("thread/tokenUsage/updated", "item/started", "item/completed"):
             self.meter.observe(method, params)
+        elif method == "item/commandExecution/terminalInteraction" and params.get("turnId"):
+            # 已核实线程与轮次。只转交通知类型，终端输入和进程标识不进入计量或日志。
+            self.meter.observe(method, {})
         if method == "turn/started":
             self.events.handle_line(_encode(type="turn.started"))
         elif method in ("item/started", "item/completed"):

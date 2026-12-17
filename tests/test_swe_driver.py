@@ -221,6 +221,31 @@ def test_unknown_usage_and_mismatched_turn(terminal: bytes) -> None:
         assert session.events.has_failed and not session.events.has_completed
 
 
+def test_terminal_activity_only_for_current_turn_without_stdin() -> None:
+    with evaluation_workspace("gpt-test") as root:
+        session = _session(root)
+        session.receive(json.dumps(dict(id=2, result=_handshake(root, False))).encode())
+        session.receive(b'{"id":3,"result":{"turn":{"id":"ok"}}}')
+        method = "item/commandExecution/terminalInteraction"
+
+        def notify(thread: str, turn: str) -> None:
+            params = dict(threadId=thread, turnId=turn, itemId="i", processId="p", stdin="private")
+            session.receive(json.dumps(dict(method=method, params=params)).encode())
+
+        with (
+            patch.object(session.meter, "observe", wraps=session.meter.observe) as observe,
+            patch.object(session.events, "handle_line") as log,
+        ):
+            notify("unrelated", "ok")
+            notify("t", "")
+            with pytest.raises(ValueError, match="轮次不匹配"):
+                notify("t", "old")
+            notify("t", "ok")
+            observe.assert_called_once_with(method, {})
+            log.assert_not_called()
+        assert not session.meter.samples and not session.items and not session.reply
+
+
 @pytest.mark.parametrize("fault", ["rollback", "inconsistent", "unfinished"])
 def test_incomplete_turn_cannot_publish_totals(fault: str) -> None:
     with evaluation_workspace("gpt-test") as root:

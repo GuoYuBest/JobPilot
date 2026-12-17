@@ -4,6 +4,7 @@ from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from os.path import commonprefix
 from time import perf_counter_ns
 from typing import Any, NamedTuple
@@ -19,6 +20,18 @@ class Sample(NamedTuple):
     input_tokens: int
     cached_input_tokens: int
     output_tokens: int
+
+
+@dataclass(slots=True)
+class _Activity:
+    """用量边界时待完成的命令数，其余为该段观测到的事件数。"""
+
+    pending_commands: int = 0
+    completed_commands: int = 0
+    commentary: int = 0
+    final_answer: int = 0
+    other_messages: int = 0
+    terminal_interactions: int = 0
 
 
 class _PromptParts(NamedTuple):
@@ -47,6 +60,9 @@ class TurnMeter:
         self._context_tokens: int | None = None
         self.has_reliable_first = True
         self.samples: list[Sample] = []
+        self.activity: list[_Activity] | None = []
+        self._activity = _Activity()
+        self._message_phases: dict[str, str] = {}
         self._last_ns = perf_counter_ns()
         self._seen: dict[str, tuple[ToolReading, int, int]] = {}
         self._pending: set[ToolStage] = set()
@@ -93,6 +109,8 @@ class TurnMeter:
             self._pending.update(ToolReading.from_item(item).stages)
             self.tool_counts = None
             return
+        if key in self._message_phases:
+            self.activity = None
         when = perf_counter_ns()
         previous = self._seen.get(key)
         if previous is not None:
@@ -101,10 +119,17 @@ class TurnMeter:
                 self.tool_counts = None
             elif completed and tool.status == "incomplete":
                 if kind == "commandExecution":
+                    self._activity.pending_commands -= 1
+                    self._activity.completed_commands += 1
                     self._recover_command(tool, position, item)
                 tool.complete(item, (when - started) // 1_000_000)
             return
         tool = ToolReading.from_item(item)
+        if kind == "commandExecution":
+            if completed:
+                self._activity.completed_commands += 1
+            else:
+                self._activity.pending_commands += 1
         self._seen[key] = tool, when, len(self.samples)
         self._pending.update(tool.stages)
         self._tools.append(tool)
@@ -137,13 +162,40 @@ class TurnMeter:
             stages = {stage for entry in self.response_tools[position] for stage in entry.stages}
             self.samples[position] = self.samples[position]._replace(stage=response_stage(stages))
 
+    def _observe_message(self, item: dict[str, Any]) -> None:
+        key = item.get("id")
+        if not isinstance(key, str) or not key.strip() or key in self._seen:
+            self.activity = None
+            return
+        phase = item.get("phase")
+        if phase not in ("commentary", "final_answer"):
+            phase = "other"
+        if key in self._message_phases:
+            if self._message_phases[key] != phase:
+                self.activity = None
+            return
+        self._message_phases[key] = phase
+        if phase == "commentary":
+            self._activity.commentary += 1
+        elif phase == "final_answer":
+            self._activity.final_answer += 1
+        else:
+            self._activity.other_messages += 1
+
     def observe(self, method: str, params: dict[str, Any]) -> None:
+        if method == "item/commandExecution/terminalInteraction":
+            # 仅统计通知，不能据此推断轮询或读取终端输入。
+            self._activity.terminal_interactions += 1
+            return
         if method in ("item/started", "item/completed"):
             item = params.get("item")
             if not isinstance(item, dict):
                 self.is_valid = False
                 return
-            self._observe_tool(item, method == "item/completed")
+            if method == "item/completed" and item.get("type") == "agentMessage":
+                self._observe_message(item)
+            else:
+                self._observe_tool(item, method == "item/completed")
             return
         if method != "thread/tokenUsage/updated":
             return
@@ -207,6 +259,9 @@ class TurnMeter:
             Sample(stage, (now - self._last_ns) // 1_000_000, inputs, cached, outputs)
         )
         self.response_tools.append(self._tools)
+        if self.activity is not None:
+            self.activity.append(self._activity)
+            self._activity = _Activity(pending_commands=self._activity.pending_commands)
         self._tools = []
         self._pending.clear()
         self._total = current
