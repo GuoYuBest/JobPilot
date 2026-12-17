@@ -1,3 +1,4 @@
+import { request, validText as text } from './json-request.ts'
 import { isObject } from './workflow.ts'
 
 export type Question = {
@@ -20,7 +21,6 @@ export type QuizRuns = {
 }
 
 const isId = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(value)
-const text = (s: unknown, max: number) => typeof s === 'string' && !!s.trim() && [...s].length <= max
 const count = (n: unknown, min = 0): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= min
 const groups = (v: unknown): v is string[] =>
   Array.isArray(v) && v.length <= 12 && v.every(s => text(s, 80) && !/[;；\r\n]/.test(s))
@@ -68,30 +68,6 @@ export function isQuizRuns(v: unknown): v is QuizRuns {
     && count(active.done) && count(active.total, 1) && active.done <= active.total && active.total <= 200))
     && (error === null || text(error, 256))
     && Array.isArray(runs) && runs.length <= 54 && runs.every(isRun) && unique(runs)
-}
-
-async function request<T>(
-  path: string, validate: (data: unknown) => data is T, signal: AbortSignal, body?: unknown,
-): Promise<T> {
-  const write = body !== undefined
-  const unavailable = write ? '操作结果未知，请刷新核对后再操作。' : '读取失败，请检查本机服务。'
-  let response: Response
-  let data: unknown
-  try {
-    response = await fetch(path, {
-      signal, mode: 'same-origin', cache: 'no-store', redirect: 'error', method: write ? 'POST' : 'GET',
-      ...write && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
-    })
-    data = await response.json()
-  } catch {
-    throw new Error(unavailable)
-  }
-  if (!response.ok) {
-    if (isObject(data) && typeof data.detail === 'string' && text(data.detail, 256)) throw new Error(data.detail)
-    throw new Error(unavailable)
-  }
-  if (!validate(data)) throw new Error(unavailable)
-  return data
 }
 
 export const readLibrary = (signal: AbortSignal) => request('/api/datasets', isLibrary, signal)

@@ -90,6 +90,8 @@ Windows 工作台子角色带有 `JOBPILOT_CODEX_CHILD=1`。该进程只使用�
 
 ## 监测接口与前端
 
+[辅助任务](test_assistance.py)、[同源接口](test_assist_api.py)与[历史压缩](test_local_summary.py)使用模拟响应。桌面验收见 [Q19](acceptance.md#工作台质量评测)。
+
 [本地评测](test_evaluation.py)用虚构事件核对去重、轮转、用量、回执顺序、证据缺失、分支、同源及异常。[前端分类](../core/monitor/frontend/src/evaluation.test.ts)和[质量统计](../core/monitor/frontend/src/quality.test.ts)核对分组与口径。
 
 `uv run --locked --no-cache python -m core.monitor.benchmark` 将[模拟场景](test_development.py)按组写入本机评测库。每场景计一次，全部分支通过才通过。收集错误、中断或普通测试不写成功记录。样本或标准变动须升级[套件版本](../core/monitor/benchmark.py)。

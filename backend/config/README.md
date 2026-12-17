@@ -37,6 +37,21 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 
 [SourceUrl](settings.py) 供 [HTML 解析](../parser/README.md)和[岗位快照](../retrieval/README.md)共用，在 `WebUrl` 基础上拒绝查询参数和片段。此约束仅用于公开来源，现有服务配置保持原校验规则。
 
+## 本地辅助任务
+
+在 [settings.json](settings.json) 的 `llm.model` 统一指定本机模型。当前为 `gemma4:12b`。`assistance` 下的六项省略或填 `null` 时都跟随它。某一项填其他已安装的本机模型标识即可单独覆盖，例如将 `assistance.summary` 设为 `qwen3.5:9b` 只改变摘要。更新后按[服务说明](../../core/monitor/README.md#启动)重启。页面只读型号，不能更换模型、地址或权限。
+
+| 配置项 | 用途 |
+| --- | --- |
+| `intent` | 用户意图初筛，结果不参与授权或角色分派 |
+| `requirements` | 提取目标、范围、限制及待确认项 |
+| `summary` | 网页会话摘要及启用本机压缩时的历史摘要 |
+| `logs` | 摘录已脱敏的日志事实 |
+| `retrieval` | 整理检索词及范围，不连接知识库 |
+| `examples` | 整理题面、参考答案和评分要点草稿 |
+
+[get_assist_llm](./__init__.py) 按进程复用已加载的设置，独立使用时只校验本地模型配置，不启动业务日志。Pydantic 校验任务名、模型和回环地址。复用原有 LangChain Ollama 客户端配置，不新增供应商或回退模型。六项均不能改变 Codex 的开发角色或执行权限。
+
 ## 开发专用 Codex
 
 `development` 只供[开发入口](../../core/development/README.md)使用，复用本机 Codex 登录状态，独立于求职业务的 `llm` 和 `embedding`。读取配置不会启动 Codex。
@@ -46,7 +61,7 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | `development.enabled` | `true` | 允许调用本机 Codex |
 | `development.auto_route` | `false` | 工作台建设期间由 Codex 直接开发。关闭对话自动分派及依赖此开关的任务恢复，保留纯文本入口的独立校验 |
 | `development.codex_executable` | `"codex"` | PATH 中的可执行文件名或绝对路径，如 `C:/Program Files/Codex/codex.exe`。Windows 使用原生程序，禁止命令脚本、额外引号或参数 |
-| `development.intent_model` | `null` | 意图识别和历史摘要模型。留空时分类沿用 CLI 默认值，生成新摘要时显式指定[本机配置中的模型名](../../core/development/README.md#最终输入与摘要使用记录)，无法确定时停止生成 |
+| `development.intent_model` | `null` | Codex 的最终意图分类模型，留空采用 CLI 默认值。仅在 `summary_provider` 为 `codex` 时也用于[历史摘要](../../core/development/README.md#最终输入与摘要使用记录) |
 | `development.role_model` | `null` | 角色调用模型，留空跟随 Codex 默认模型 |
 | `development.timeout_seconds` | `300` | 单次分类或只读角色调用的总时限，取 1 至 86400 的整数秒 |
 | `development.execution_silence_warning_seconds` | `300` | 已授权执行连续多久未收到有效 CLI 事件时发出一次告警，取 1 至 86400 的整数秒。恢复活动后重新计时，静默不会中止执行 |
@@ -64,6 +79,7 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | 字段 | 仓库配置 | 含义 |
 | --- | --- | --- |
 | `development.context.enabled` | `true` | 启用自动摘要。设为 `false` 或旧配置缺少该开关时，沿用原调用流程，不触发压缩。此项不授予模型调用或写入权限 |
+| `development.context.summary_provider` | `"local"` | 按 `assistance.summary` 生成超预算历史摘要。设为 `"codex"` 或未配置时保留 Codex 摘要。已保存的合格摘要仍可复用，失败不会换模型重试 |
 | `development.context.budget_tokens` | `100000` | 每次意图识别或角色调用前的完整输入预算。估算值超过预算才触发，等于预算不触发 |
 | `development.context.target_tokens` | `20000` | 压缩后完整输入的目标上限，包含保留的原文和摘要 |
 | `development.context.summary_max_tokens` | `3000` | 单份摘要正文的估算 Token 上限 |

@@ -36,6 +36,14 @@
     "num_ctx": 8192,
     "timeout_seconds": 120
   },
+  "assistance": {
+    "intent": null,
+    "requirements": null,
+    "summary": null,
+    "logs": null,
+    "retrieval": null,
+    "examples": null
+  },
   "development": {
     "enabled": true,
     "auto_route": false,
@@ -47,6 +55,7 @@
     "allow_writes": true,
     "context": {
       "enabled": true,
+      "summary_provider": "local",
       "budget_tokens": 100000,
       "target_tokens": 20000,
       "summary_max_tokens": 3000

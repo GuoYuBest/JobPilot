@@ -32,6 +32,9 @@ import { useTaskRead } from './use-task-read'
 import type { Workflow } from './workflow'
 import mark from '../mark.svg'
 
+const AssistPanel = lazy(() => import('./AssistPanel').catch(() => ({
+  default: () => <main className="assist" role="alert">辅助任务页面加载失败，请刷新浏览器。</main>,
+})))
 const EvaluationPanel = lazy(() => import('./EvaluationPanel').catch(() => ({
   default: () => <main className="evaluation" role="alert">评测页面加载失败，请刷新浏览器。</main>,
 })))
@@ -277,6 +280,11 @@ export function Monitor() {
       <SectionNavigation page={page} monitorHref={monitorHref} />
       {view === 'planned' && <PlannedPanel page={page} monitorHref={monitorHref} />}
       {view === 'todos' && <TodoList />}
+      {view === 'assist' && (
+        <Suspense fallback={<main className="assist" role="status">正在加载辅助任务…</main>}>
+          <AssistPanel />
+        </Suspense>
+      )}
       {(view === 'overview' || view === 'experiments' || view === 'compare') && (
         <Suspense fallback={<main className="evaluation" role="status">正在加载评测页面…</main>}>
           <EvaluationPanel view={view} />

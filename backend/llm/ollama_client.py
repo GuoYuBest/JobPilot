@@ -1,7 +1,6 @@
 """通过 LangChain 的 Ollama 集成构建只连接本机的同步聊天客户端。"""
 
 import asyncio
-import re
 from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -30,32 +29,13 @@ def _close_async_client(close: Callable[[], Coroutine[Any, Any, None]]) -> None:
 
 def create_ollama(settings: LlmSettings, resources: ExitStack) -> BaseChatModel:
     """校验部署边界。由持有资源栈的调用方负责初始化失败及正常退出时的清理。"""
-    url = settings.base_url
-    if (
-        url is None
-        or url.scheme != "http"
-        or url.host not in {"127.0.0.1", "localhost", "[::1]"}
-        or url.path != "/"
-        or url.query is not None
-        or url.fragment is not None
-        or url.port == 0
-    ):
-        raise ValueError("llm.base_url 需要本机 Ollama 的 HTTP 根地址")
-    if settings.path is not None:
-        raise ValueError("Ollama 不使用 llm.path，请留空")
-    name = settings.model
-    if (
-        not name
-        or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*(?::[\w.-]+)?", name, re.ASCII)
-        or "cloud" in re.split(r"[./:_-]", name.lower())
-    ):
-        raise ValueError("请配置本机已安装的 Ollama 模型标识")
+    name = settings.require_ollama()
 
     try:
         model = init_chat_model(
             name,
             model_provider="ollama",
-            base_url=str(url).rstrip("/"),
+            base_url=str(settings.base_url).rstrip("/"),
             temperature=settings.temperature,
             num_ctx=settings.num_ctx,
             reasoning=False,

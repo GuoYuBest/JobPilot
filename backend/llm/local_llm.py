@@ -89,13 +89,15 @@ def _read_text(messages: Iterator[AIMessage]) -> Iterator[str]:
 
 
 def _structured_chain[T: BaseModel](
-    model: BaseChatModel, template: ChatPromptTemplate, schema: type[T]
+    model: BaseChatModel, template: ChatPromptTemplate, schema: type[T], expected_model: str | None
 ) -> Runnable[dict[str, str], T]:
     def validate_response(response: dict[str, Any] | BaseModel) -> T:
         if not isinstance(response, dict) or not isinstance(raw := response.get("raw"), AIMessage):
             raise LlmOutputError("缺少结构化输出的原始响应")
         if not _check_completion(raw):
             raise LlmUnavailableError("未收到 Ollama 结束标记，结果不完整")
+        if expected_model is not None and raw.response_metadata.get("model") != expected_model:
+            raise LlmOutputError("无法核实本机模型标识")
         parsed = response.get("parsed")
         if response.get("parsing_error") is not None or not isinstance(parsed, schema):
             raise LlmOutputError("模型输出不符合指定的结构")
@@ -186,7 +188,12 @@ class LocalLlm:
                     chunks.close()
 
     def invoke_structured[T: BaseModel](
-        self, prompt: str, schema: type[T], *, system: str | None = None
+        self,
+        prompt: str,
+        schema: type[T],
+        *,
+        system: str | None = None,
+        verify_model: bool = False,
     ) -> T:
         """按后端给定的 Pydantic 模型校验，失败时不重试、不返回原文。"""
         template, values = _prepare_prompt(prompt, system)
@@ -194,7 +201,8 @@ class LocalLlm:
             _logger.warning("结构化输出类型无效")
             raise ValueError("schema 必须是 Pydantic 模型类")
         with self._lock, _inference():
-            chain = _structured_chain(self._require_model(), template, schema)
+            expected = self._settings.require_ollama() if verify_model else None
+            chain = _structured_chain(self._require_model(), template, schema, expected)
             return chain.invoke(values)
 
 

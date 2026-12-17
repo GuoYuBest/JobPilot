@@ -3,21 +3,27 @@
 from threading import Lock
 
 from .settings import (
+    AssistTask,
     DevelopmentContextSettings,
     DevelopmentLogSettings,
     DevelopmentSettings,
+    LlmSettings,
+    LocalModels,
     LoggingSettings,
     Settings,
     load_development_settings,
+    load_local_models,
     load_settings,
 )
 
 __all__ = [
+    "AssistTask",
     "DevelopmentContextSettings",
     "DevelopmentLogSettings",
     "DevelopmentSettings",
     "LoggingSettings",
     "Settings",
+    "get_assist_llm",
     "get_development_settings",
     "get_settings",
     "load_settings",
@@ -26,6 +32,16 @@ __all__ = [
 _lock = Lock()
 _active: Settings | None = None
 _development: DevelopmentSettings | None = None
+_local_models: LocalModels | None = None
+
+
+def get_assist_llm(task: AssistTask) -> LlmSettings:
+    """Web 辅助与只读历史摘要共享任务映射，首次使用时才加载。"""
+    global _local_models
+    with _lock:
+        if _local_models is None:
+            _local_models = _active if _active is not None else load_local_models()
+        return _local_models.for_task(task)
 
 
 def get_development_settings() -> DevelopmentSettings:

@@ -16,7 +16,7 @@ from backend.config import (
     get_development_settings,
     load_settings,
 )
-from backend.config.settings import load_development_settings
+from backend.config.settings import load_development_settings, load_local_models
 
 
 def _write_settings(directory: Path, data: dict[str, object]) -> Path:
@@ -94,10 +94,68 @@ def test_repository_keeps_workbench_auto_route_off_during_development() -> None:
     assert not load_development_settings().auto_route
 
 
+def test_assistance_uses_an_isolated_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source = _write_settings(
+        tmp_path,
+        {
+            "llm": {"model": "base:1b", "base_url": "http://127.0.0.1:11434"},
+            "assistance": {"intent": None, "summary": "other:4b"},
+            "logging": {"level": "invalid"},
+        },
+    )
+    monkeypatch.setattr(config, "_active", None)
+    monkeypatch.setattr(config, "_local_models", None)
+    monkeypatch.setattr("backend.config.settings._DEFAULT_FILE", source)
+    with patch.object(config, "load_local_models", wraps=load_local_models) as read:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: config.get_assist_llm("intent"), range(8)))
+        assert read.call_count == 1
+    assert all(result is results[0] and result.model == "base:1b" for result in results)
+    assert config.get_assist_llm("summary").model == "other:4b"
+    assert config.get_assist_llm("logs") is results[0]
+    assert config._active is None
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"role": "worker"},
+        {"logs": "demo:cloud"},
+        {"intent": "http://remote"},
+        {"summary": "  "},
+        {"examples": 1},
+        {"retrieval": "a" * 161},
+    ],
+)
+def test_invalid_assistant_model_is_rejected(override: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="assistance"):
+        Settings.model_validate({"assistance": override})
+
+
+def test_assistance_cannot_retarget_development_or_select_a_remote_host() -> None:
+    settings = Settings.model_validate(
+        {
+            "llm": {"model": "base", "base_url": "http://example.invalid"},
+            "assistance": {"intent": "gemma4:12b"},
+        }
+    )
+    with pytest.raises(ValueError, match="llm.base_url"):
+        settings.for_task("intent")
+    with pytest.raises(ValueError):
+        DevelopmentContextSettings.model_validate({"summary_provider": "unknown"})
+    assert not settings.development.auto_route and settings.development.intent_model is None
+
+
 def test_repository_development_context_budget() -> None:
     context = load_development_settings().context
     assert context == DevelopmentContextSettings(
-        enabled=True, budget_tokens=100_000, target_tokens=20_000, summary_max_tokens=3_000
+        enabled=True,
+        summary_provider="local",
+        budget_tokens=100_000,
+        target_tokens=20_000,
+        summary_max_tokens=3_000,
     )
     assert not context.should_summarize(99_999)
     assert not context.should_summarize(100_000)
@@ -126,7 +184,7 @@ def test_development_context_custom_limits(
     monkeypatch.setattr("backend.config.settings._DEFAULT_FILE", source)
     context = load_development_settings().context
     assert context == load_settings(source).development.context
-    assert context.model_dump() == limits
+    assert context.model_dump() == {**limits, "summary_provider": "codex"}
     assert not context.should_summarize(3)
     assert context.should_summarize(4) is enabled
 

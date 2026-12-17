@@ -180,9 +180,13 @@ print(result.status, result.roles, result.message)
 
 [CodexChatModel](codex_model.py) 在分类和每个角色的动态系统消息、项目资料和阶段指令都就绪后调用 `prepare_context`。启用时，用实际发往标准输入的文本加上写入 `--output-schema` 的同一份 JSON 再估算一次。摘要调用也复核完整 XML。超出预算即停止，不截断或改发原文。等于预算时允许调用。返回消息的 `response_metadata["estimated_input_tokens"]` 只表示宿主可见输入的估算值，不含 CLI 或供应商隐式附加的内容。实际用量仍取自 `turn.completed`。关闭时保持原有提示、契约和调用次数。
 
-摘要使用独立的无缓存、无角色实例。只接受 `summary` 阶段且无执行授权的调用，沿用只读沙箱和超时，禁用 shell、应用、多 Agent、网页搜索，传入空 MCP 配置及 `project_doc_max_bytes=0`。摘要输入只含摘要模板和已核实的来源。发送各批及使用摘要的目标调用前重新核对取消和监测状态。
+摘要使用独立的无缓存、无角色实例。只接受 `summary` 阶段且无执行授权的调用。摘要输入只含摘要模板和已核实的来源。发送各批及使用摘要的目标调用前重新核对取消和监测状态。
 
-- 生成新摘要时优先采用 `development.intent_model`。为空时使用标准库 `tomllib` 读取 `CODEX_HOME`（默认 `~/.codex`）下的 `config.toml`，优先取选中配置组的 `model`，其次取顶层 `model`。按既有 Pydantic 模型名约束校验，同次生成各段显式传入同一个 `--model`。无法核实时停止生成，不影响预算内调用或已有合格摘要的复用。分类和业务角色的选型不变。
+仓库设置 `development.context.summary_provider=local`，仅将工作台超预算时**新生成的历史摘要**交给[本机摘要模型](local_summary.py)。分类、规划、开发、测试和审查仍走 Codex。预算内或复用合格摘要时不会初始化本机客户端。不会改变桌面 Codex 自身的对话压缩机制。
+
+- [配置入口](../../backend/config/README.md)的 `get_assist_llm("summary")` 与网页摘要共用本机选型。开发流程独立复用 [create_ollama](../../backend/llm/ollama_client.py) 创建的 LangChain 客户端，关闭思考、云追踪、代理和缓存，最后一次使用后释放。业务 `open_llm` 会写业务日志，开发侧因此直接调用官方聊天模型，模型耗时沿用开发链回调。历史以转义后的 XML 作为一条用户消息，禁止工具和执行。
+- 生成前按本机窗口的六分之一限制输出和单版摘要，另留 256 个 Token 给聊天模板。输入按剩余窗口和开发预算的较小值限制 XML 的 UTF-8 字节数，使用同一套分批、拆分和原文回拼校验。该保守估算无法证明服务端实际容量。窗口不足、回执模型不符、结束原因不为 `stop` 或调用状态未知时停止，不自动改用 Codex 或重发。见[本机摘要模拟测试](../../tests/test_local_summary.py)。
+- 旧配置未指定或显式选择 `codex` 时，沿用 CLI 只读沙箱和超时，禁用 shell、应用、多 Agent、网页搜索，传入空 MCP 配置及 `project_doc_max_bytes=0`。生成新摘要时优先采用 `development.intent_model`。为空时使用标准库 `tomllib` 读取 `CODEX_HOME`（默认 `~/.codex`）下的 `config.toml`，优先取选中配置组的 `model`，其次取顶层 `model`。按既有 Pydantic 模型名约束校验，同次生成各段显式传入同一个 `--model`。无法核实时停止生成，不影响预算内调用或已有合格摘要的复用。
 - LangChain 的模型回调无法获知 CLI 默认选择。适配器用 `AIMessage.response_metadata["model_name"]` 返回传入 CLI 的标识，压缩模块核对各段的一致性后入库。该标识只证明请求的模型名，无法证明服务端内部版本。旧版 `codex-cli:default` 记录保留原值，不按现在的配置推测过去的模型。
 - 收到执行或审查答复后，如果使用记录写入失败，[路由器](../intent/intent_router.py)仍按该阶段契约验证回执。有效回执保存在原任务的 `interrupted_report`，仅供核查，任务不推进，不自动重试。无效回执不保存正文。摘要已返回、目标尚未发送时发现取消，按原任务版本结束取消。调用超时等结果未知时保留待核实状态。
 

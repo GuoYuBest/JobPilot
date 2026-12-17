@@ -55,6 +55,7 @@ type SourceUrl = Annotated[WebUrl, AfterValidator(_validate_source_url)]
 type Count = Annotated[int, Field(strict=True, gt=0)]
 type TimeoutSeconds = Annotated[Count, Field(le=86_400)]
 type CodexModel = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")]
+AssistTask = Literal["intent", "requirements", "summary", "logs", "retrieval", "examples"]
 type LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 
@@ -123,10 +124,67 @@ class EmbeddingSettings(ModelSettings):
         return self
 
 
+def _local_model(name: str) -> str:
+    if (
+        len(name) > 160
+        or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*(?::[\w.-]+)?", name, re.ASCII)
+        or "cloud" in re.split(r"[./:_-]", name.lower())
+    ):
+        raise ValueError("请配置本机已安装的 Ollama 模型标识")
+    return name
+
+
 class LlmSettings(ModelSettings):
     temperature: Annotated[float, Field(strict=True, ge=0, le=2, allow_inf_nan=False)] = 0.2
     num_ctx: Count = 8192
     timeout_seconds: TimeoutSeconds = 120
+
+    def require_ollama(self) -> str:
+        """仅校验本机部署边界，模型是否就绪由实际调用确认。"""
+        url = self.base_url
+        if (
+            url is None
+            or url.scheme != "http"
+            or url.host not in {"127.0.0.1", "localhost", "[::1]"}
+            or url.path != "/"
+            or url.query is not None
+            or url.fragment is not None
+            or url.port == 0
+        ):
+            raise ValueError("llm.base_url 需要本机 Ollama 的 HTTP 根地址")
+        if self.path is not None:
+            raise ValueError("Ollama 不使用 llm.path，请留空")
+        return _local_model(self.model or "")
+
+
+type LocalModel = Annotated[str, AfterValidator(_local_model)]
+
+
+class AssistanceSettings(_Section):
+    """按任务覆盖本机模型。未单独设置时跟随 llm.model。"""
+
+    intent: LocalModel | None = None
+    requirements: LocalModel | None = None
+    summary: LocalModel | None = None
+    logs: LocalModel | None = None
+    retrieval: LocalModel | None = None
+    examples: LocalModel | None = None
+
+
+class LocalModels(_Section):
+    """仅包括本机模型和辅助任务，独立于业务启动和开发角色。"""
+
+    model_config = ConfigDict(extra="ignore")
+    llm: LlmSettings = Field(default_factory=LlmSettings)
+    assistance: AssistanceSettings = Field(default_factory=AssistanceSettings)
+
+    def for_task(self, task: AssistTask) -> LlmSettings:
+        if task not in AssistanceSettings.model_fields:
+            raise ValueError("未知辅助任务")
+        model = getattr(self.assistance, task)
+        llm = self.llm.model_copy(update={"model": model}) if model else self.llm
+        llm.require_ollama()
+        return llm
 
 
 class DevelopmentLogSettings(_Section):
@@ -141,6 +199,7 @@ class DevelopmentContextSettings(_Section):
     """开发模型单次调用的完整输入预算及摘要上限。"""
 
     enabled: StrictBool = False
+    summary_provider: Literal["codex", "local"] = "codex"
     budget_tokens: Count = 32_000
     target_tokens: Count = 20_000
     summary_max_tokens: Count = 3_000
@@ -197,7 +256,7 @@ class _DevelopmentFile(_Section):
     development: DevelopmentSettings = Field(default_factory=DevelopmentSettings)
 
 
-class Settings(_DevelopmentFile):
+class Settings(_DevelopmentFile, LocalModels):
     model_config = ConfigDict(extra="forbid")
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     qdrant: QdrantSettings = Field(default_factory=QdrantSettings)
@@ -205,7 +264,13 @@ class Settings(_DevelopmentFile):
     crawler: CrawlerSettings = Field(default_factory=CrawlerSettings)
     retrieval: RetrievalSettings = Field(default_factory=RetrievalSettings)
     embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
-    llm: LlmSettings = Field(default_factory=LlmSettings)
+
+
+def load_local_models() -> LocalModels:
+    """按需读取辅助模型配置，开发摘要不启动业务日志。"""
+    return LocalModels.model_validate_json(
+        _DEFAULT_FILE.read_text(encoding="utf-8-sig"), context=_DEFAULT_FILE.parent
+    )
 
 
 def load_development_settings() -> DevelopmentSettings:

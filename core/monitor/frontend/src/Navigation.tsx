@@ -5,7 +5,7 @@ import {
 } from 'lucide-react'
 
 type LivePage = {
-  view: 'todos' | 'monitor' | 'overview' | 'questions' | 'quiz' | 'experiments' | 'compare'
+  view: 'todos' | 'assist' | 'monitor' | 'overview' | 'questions' | 'quiz' | 'experiments' | 'compare'
   href: string
   label: string
 }
@@ -33,6 +33,7 @@ const sections: Section[] = [
   {
     label: '工作台', icon: LayoutDashboard, pages: [
       todos,
+      { href: '#assist', view: 'assist', label: '辅助任务' },
       planned('#tasks', '开发任务', '集中查看开发需求、子任务分工、依赖关系和执行进度。', monitor),
       planned('#approvals', '人工确认', '集中查看等待答复的请求，分别处理需求澄清和执行授权。', monitor),
       planned('#deliveries', '交付记录', '按任务查看交付结果、验收证据和关联的代码提交。', overview),

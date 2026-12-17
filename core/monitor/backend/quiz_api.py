@@ -15,6 +15,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from .json_body import parse_unique_json, read_json_body
 from .quiz_models import Identifier, Library, Question, normalized
 from .quiz_store import (
     QuizConflictError,
@@ -57,33 +58,22 @@ class RunInput(BaseModel):
     revision: int = Field(ge=1, le=2**53 - 1)
 
 
-def _unique(fields: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(fields)
-    if len(result) != len(fields):
-        raise ValueError("重复字段")
-    return result
-
-
 def _body[T: BaseModel](model: type[T]) -> Callable[[Request], Awaitable[T]]:
     async def validate(request: Request) -> T:
-        raw = bytearray()
-        async for block in request.stream():
-            if len(raw) + len(block) > _MAX_BODY:
-                raise HTTPException(413, "请求超过 8 MiB，请减少题目数量。")
-            raw.extend(block)
-        try:
-            return model.model_validate(
-                json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique)
-            )
-        except (ValueError, RecursionError):
-            raise HTTPException(422, "请核对提交格式、中文题目、标准答案及重复项。") from None
+        return await read_json_body(
+            request,
+            model,
+            max_bytes=_MAX_BODY,
+            too_large="请求超过 8 MiB，请减少题目数量。",
+            invalid="请核对提交格式、中文题目、标准答案及重复项。",
+        )
 
     return validate
 
 
 def _parse_json(text: str, row: int | None = None) -> object:
     try:
-        return json.loads(text, object_pairs_hook=_unique)
+        return parse_unique_json(text)
     except json.JSONDecodeError as error:
         raise HTTPException(422, f"第 {row or error.lineno} 行 JSON 格式错误。") from None
     except (ValueError, RecursionError):

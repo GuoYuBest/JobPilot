@@ -19,6 +19,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 from backend.config import get_development_settings
 from core.logger.llm_log import get_llm_log_directory
 
+from .assist_api import ASSIST_PATH, create_assist_router
 from .evaluation_store import EvaluationReport, evaluate_history
 from .event_feed import EventFeed
 from .monitor_events import EventBatch
@@ -39,8 +40,8 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
     fetch_site = request.headers.get("sec-fetch-site", "none")
     path = request.scope["path"]
     route = path.rstrip("/")
-    is_quiz = path in QUIZ_ROUTES
-    if not is_quiz and route not in (
+    is_json_api = path in QUIZ_ROUTES or path == ASSIST_PATH
+    if not is_json_api and route not in (
         "/api/events",
         "/api/stream",
         "/api/evaluation",
@@ -48,7 +49,7 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
     ):
         route = "static"
     is_task = TASK_PATH.fullmatch(path) is not None
-    accepts_json = is_task or is_quiz
+    accepts_json = is_task or is_json_api
     if is_task:
         route = "/api/tasks/decisions" if path.endswith("/decisions") else "/api/tasks"
     # 允许从聊天链接打开首页，跨站请求不能直接读取日志或静态资源。
@@ -126,6 +127,7 @@ def create_app(
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     app.middleware("http")(_check_access)
     app.include_router(create_task_router())
+    app.include_router(create_assist_router())
     app.include_router(create_quiz_router(directory))
 
     @app.exception_handler(RequestValidationError)

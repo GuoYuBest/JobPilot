@@ -8,6 +8,17 @@
 - 入口只监听 IPv4 回环地址，接受 `localhost` 或 `127.0.0.1` 的 Host。拒绝跨源浏览器请求。只开放页面、构建资源和下列接口。访问日志只记固定路由类别、状态码和响应头耗时。本机其他进程也能读取接口，请勿反向代理或共享端口。
 - `monitor_events.py` 通过 Pydantic 严格校验时间戳、级别、请求编号、角色、工具类型及指标。复用角色枚举、开发日志的条目编号规则和[标签校验](../../logger/llm_log.py)。`message` 由事件对应的固定中文说明、已验证的摘要或操作标签、失败原因重建。文件中的原始文案、命令、路径、参数、堆栈及额外字段不会返回。
 
+## 本机辅助任务
+
+[辅助接口](assist_api.py)只接收本机同源页面的请求。GET 和 POST 都需要唯一的 `Sec-Fetch-Site: same-origin`，不接受查询参数。POST 还需要同源 `Origin` 和 `Content-Type: application/json`。
+
+- `GET /api/assist` 仅返回 `{models}`，按任务列出配置生效的本机模型标识。读取配置不探测 Ollama，也不启动推理。
+- `POST /api/assist` 仅接收 `{task, text}`。支持 `intent` 意图初筛、`requirements` 需求整理、`summary` 上下文摘要、`logs` 日志摘录、`retrieval` 检索词提取和 `examples` 评测数据草稿。每次只整理用户提交的原文，不读取路径、不联网检索、不写题库、不授予执行权限或分派开发。
+- 正文限制为 1 至 4000 个 Unicode 字符，拒绝纯空白、空字符和无效编码。请求体上限为 64 KiB。成功返回 `{task, model, elapsed_ms, fields}`，其中 `fields` 是包含 `label` 与 `value` 的对象列表。结果仅供核对，接口不保存正文和结果，不自动重试。
+- 错误仅返回固定的 `detail`。400 表示带查询参数，403 表示非同源，413 表示请求过大，415 表示非 JSON，422 表示请求无效，409 表示辅助任务忙碌，502 表示模型输出无效，503 表示配置或服务不可用。
+
+[请求解析](json_body.py)复用题库的流式限长与重复字段检查。模型名由 [LocalModel](../../../backend/config/settings.py) 校验。推理复用[本机辅助服务](../assistance.py)与 [LangChain 结构化输出和链回调](../../../backend/llm/README.md#复用和边界)。LangChain 的文档加载、HTML 解析、转换、切分与检索接口不负责 HTTP 同源校验或请求限长。路由耗时沿用监测中间件。见[模拟接口测试](../../../tests/test_assist_api.py)。
+
 ## 中文开发评测
 
 [题库接口](quiz_api.py)和[评测记录](quiz_store.py)仅供本机同源页面使用。浏览和导入不会调用模型。三个路径均要求唯一的 `Sec-Fetch-Site: same-origin`，POST 还要求同源 `Origin` 和 `application/json`，流式限制请求体不超过 8 MiB。不接受外部地址、文件路径、模型参数或工具命令。错误响应只返回固定的中文 `detail` 和必要的位置提示，不回显题目、答案或异常原文。

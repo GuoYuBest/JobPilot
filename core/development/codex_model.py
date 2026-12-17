@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import subprocess
 import tomllib
+from contextlib import ExitStack
 from functools import cached_property
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -46,6 +47,7 @@ from .context_session import ContextPersistenceError
 from .context_store import ContextStore, ContextUsage, get_context_session_id
 from .event_stream import read_event_stream
 from .execution_monitor import run_execution
+from .local_summary import open_local_summary
 from .task_store import TaskConflictError, TaskSession, get_development_task
 
 CHILD_MARKER = "JOBPILOT_CODEX_CHILD"
@@ -146,15 +148,22 @@ class CodexChatModel(BaseChatModel):
             prompt = get_buffer_string(messages, format="xml")
             summary_id = None
         else:
-            prepared = prepare_context(
-                messages,
-                instructions=prefix,
-                output_schema=schema_text,
-                settings=context,
-                request_id=request_id,
-                model=CodexChatModel(settings=self.settings, cache=False, is_summarizer=True),
-                model_name=self.settings.intent_model,
-            )
+            with ExitStack() as resources:
+                local = context.summary_provider == "local"
+                summarizer = (
+                    resources.enter_context(open_local_summary(_check_cancellation))
+                    if local
+                    else CodexChatModel(settings=self.settings, cache=False, is_summarizer=True)
+                )
+                prepared = prepare_context(
+                    messages,
+                    instructions=prefix,
+                    output_schema=schema_text,
+                    settings=context,
+                    request_id=request_id,
+                    model=summarizer,
+                    model_name=None if local else self.settings.intent_model,
+                )
             prompt, summary_id = prepared.prompt, prepared.summary_id
         estimated_tokens = estimate_tokens(prompt + schema_text)
         if context.should_summarize(estimated_tokens):
