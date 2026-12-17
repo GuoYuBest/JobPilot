@@ -67,6 +67,15 @@
 .bank-search .row {
   justify-content: space-between;
 }
+.bank-filters {
+  display: flex;
+  gap: 8px;
+}
+.bank-filters select {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
 .bank-position,
 .bank-search .row span {
   font-size: 13px;

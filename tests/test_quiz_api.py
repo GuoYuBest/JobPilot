@@ -14,10 +14,12 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from core.monitor.backend import create_app, quiz_store
 from core.monitor.backend.quiz_models import Dataset, Library, Question, Result, Run
 from core.monitor.backend.quiz_store import ActiveRun, RunHistory
+from core.monitor.install_datasets import install_datasets
 
 _ORIGIN = "http://127.0.0.1:8765"
 _HEADERS = {"Sec-Fetch-Site": "same-origin", "Origin": _ORIGIN}
@@ -276,15 +278,57 @@ def test_run_failure_and_interrupted_worker(
     assert interrupted.error and "中断" in interrupted.error and not interrupted.runs
 
 
-def test_only_ten_latest_completed_runs_are_kept(client: TestClient) -> None:
+def test_install_is_explicit_idempotent_and_preserves_custom_banks(
+    client: TestClient, tmp_path: Path
+) -> None:
+    before = client.get(_BANK).json()
+    assert len(before["banks"]) == 1
+    assert install_datasets(tmp_path) == 8
+    updated = client.get(_BANK).json()
+    assert updated["revision"] == 2 and updated["banks"][-1] == before["banks"][0]
+    updated["banks"][0]["name"] = "用户已改名"
+    updated["banks"][1]["id"] = "same-name"
+    updated["banks"][2]["questions"][0]["answer"] = "手动修订的答案"
+    custom = client.post(_BANK, json=updated).json()
+    assert install_datasets(tmp_path) == 0
+    assert client.get(_BANK).json() == custom
+
+
+def test_install_cannot_partially_replace_a_full_library(
+    client: TestClient, tmp_path: Path
+) -> None:
+    full = {
+        "revision": 1,
+        "banks": [{"id": str(i), "name": f"用户题库{i}", "questions": []} for i in range(20)],
+    }
+    original = client.post(_BANK, json=full).json()
+    with pytest.raises(ValidationError):
+        install_datasets(tmp_path)
+    assert client.get(_BANK).json() == original
+
+
+def test_ten_latest_runs_and_last_baseline_for_other_banks(client: TestClient) -> None:
+    library = client.get(_BANK).json()
+    library["banks"].append({**library["banks"][0], "id": "other", "name": "其他任务"})
+    revision = client.post(_BANK, json=library).json()["revision"]
     ids: list[str] = []
     with patch(_RUNNER, side_effect=_evaluate):
+        assert (
+            client.post(_RUNS, json={"bank_id": "other", "revision": revision}).status_code == 202
+        )
+        baseline = _finished(client).runs[0]
         for _ in range(11):
-            assert client.post(_RUNS, json=_REQUEST).status_code == 202
+            assert client.post(_RUNS, json=_REQUEST | {"revision": revision}).status_code == 202
             history = _finished(client)
             assert history.error is None
             ids.insert(0, history.runs[0].id)
-    assert [run.id for run in history.runs] == ids[:10]
+        assert [run.id for run in history.runs] == [*ids[:10], baseline.id]
+        single = client.post(_BANK, json=_library().model_dump() | {"revision": revision}).json()
+        assert (
+            client.post(_RUNS, json=_REQUEST | {"revision": single["revision"]}).status_code == 202
+        )
+        remaining = _finished(client).runs
+        assert len(remaining) == 10 and all(run.bank_id == "test" for run in remaining)
 
 
 def test_mismatched_question_cannot_replace_completed_run(client: TestClient) -> None:

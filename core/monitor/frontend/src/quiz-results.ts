@@ -14,6 +14,7 @@ export function sameRubric(questions: Question[], results: Result[]): boolean {
 
 export function quizTrend(runs: Run[], current: Run) {
   return runs.filter(run => run.bank_id === current.bank_id && run.model === current.model
+    && (run.prompt_version ?? 1) === (current.prompt_version ?? 1)
     && sameRubric(current.results, run.results))
     .sort((a, b) => Date.parse(a.started) - Date.parse(b.started))
     .map(run => ({

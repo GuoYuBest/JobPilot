@@ -17,6 +17,40 @@ const stamp = (iso: string) => new Date(iso).toLocaleString('zh-CN', { hour12: f
 const pollDelay = (data: QuizRuns) => data.active ? 1500 : 0
 type Stats = ReturnType<typeof quizStats>
 
+function TaskSets({ banks, runs, selected, choose, posting }: {
+  banks: Dataset[]; runs: Run[]; selected?: string; choose: (id: string) => void; posting: boolean
+}) {
+  const tasks = banks.filter(bank => /^p[01]-/.test(bank.id))
+  if (!tasks.length) return null
+  return <section className="panel task-sets" aria-label="中文任务评测集">
+    <div className="task-sets-heading">
+      <h2><BookOpen size={16} />中文任务评测集</h2>
+      <span>{tasks.length} 套 · {tasks.reduce((total, bank) => total + bank.questions.length, 0)} 题</span>
+      <span>各题库最新记录 · 规则通过数 / 题数</span>
+    </div>
+    {['p0', 'p1'].map(level => {
+      const group = tasks.filter(bank => bank.id.startsWith(level + '-'))
+      return group.length > 0 && <div className="task-set-row" key={level}>
+        <b>{level.toUpperCase()}</b>
+        {group.map(bank => {
+          const last = runs.find(item => item.bank_id === bank.id)
+          const current = last && sameRubric(bank.questions, last.results)
+          const count = last?.results.filter(item => item.passed).length ?? 0
+          const total = bank.questions.length
+          const label = current ? count + ' / ' + total : last ? '题目已更新' : total ? '待测 · ' + total + ' 题' : '空题库'
+          return <button key={bank.id} disabled={posting} aria-pressed={selected === bank.id}
+            title={bank.name + (last ? ' · ' + last.model + ' · ' + stamp(last.started) : '')}
+            onClick={() => choose(bank.id)}>
+            <strong>{bank.name.replace(/^P[01] · /, '') || bank.name}</strong>
+            <span>{label}</span>
+            {current && <progress aria-label={bank.name + '最新规则通过数'} value={count} max={total} />}
+          </button>
+        })}
+      </div>
+    })}
+  </section>
+}
+
 function Metrics({ stats, elapsed }: { stats: Stats; elapsed: number }) {
   return <div className="metrics" aria-label="答题统计">
     <div>
@@ -56,13 +90,13 @@ function HistoryChart({ run, runs, stats, choose }: {
           <span key={band.label} style={{ flex: band.count, background: band.color }} />)}</div>
         <div>{bands.map(band =>
           <span key={band.label}><i style={{ color: band.color }} />{band.label} <b>{band.count} 题</b></span>)}</div>
-        <span>暂无可比记录。同一模型按相同题目和标准再次作答后显示通过率趋势。</span>
+        <span>暂无可比记录。模型、提示词版本、题目及评分标准相同时可比较趋势。</span>
       </div>
     </section>
   }
   return <section className="panel" aria-label="通过率趋势">
     <div className="panel-bar">
-      <h2><TrendingUp />通过率趋势</h2><span>同模型、同题、同标准 · 从早到晚</span>
+      <h2><TrendingUp />通过率趋势</h2><span>同模型、同提示词版本、同题同标准 · 从早到晚</span>
     </div>
     <div className="quiz-trend">
       {trend.map((item, index) => <button key={item.id} aria-pressed={item.id === run.id}
@@ -102,6 +136,7 @@ function Answer({ row, number, bank }: { row: Result; number: number; bank?: Dat
         <div className="row">
           <b>评分要点</b>
           <span>{row.missing.length ? '未命中 ' + row.missing.length + ' 项' : '全部命中'}</span>
+          <span>开放题需人工复核 · 请检查照抄、否定词、过期结论及新增事实</span>
         </div>
         <div className="quiz-keywords">
           {row.keywords.map(item => row.missing.includes(item)
@@ -172,6 +207,11 @@ export default function QuizResults() {
   const run = records.find(item => item.id === runId) ?? records[0]
   const loading = library.loading || history.loading
   const failed = library.failed || history.failed
+  function chooseBank(id: string) {
+    setChosen(id)
+    if (banks.some(item => item.id === id)) selectBank(id)
+    setRunId('')
+  }
   useEffect(() => {
     const original = document.title
     document.title = '答题评测 · JobPilot'
@@ -210,14 +250,10 @@ export default function QuizResults() {
         </button>
       </div>
     </div>
+    {history.data && <TaskSets banks={banks} runs={runs} selected={bankId} choose={chooseBank} posting={posting} />}
     <div className="quiz-pickers">
       <label>题库<select value={bankId ?? ''} disabled={!options.size || posting}
-        onChange={event => {
-          const id = event.target.value
-          setChosen(id)
-          if (banks.some(item => item.id === id)) selectBank(id)
-          setRunId('')
-        }}>
+        onChange={event => chooseBank(event.target.value)}>
         {!options.size && <option value="">暂无题库</option>}
         {Array.from(options, ([id, name]) => <option key={id} value={id}>{name}</option>)}
       </select></label>
@@ -226,10 +262,10 @@ export default function QuizResults() {
           {i === 0 ? '最新 · ' : ''}{stamp(item.started)} · {item.model}
         </option>)}
       </select></label>}
-      {run && <span>记录版本 {run.revision} · LangSmith SDK {run.sdk_version}</span>}
+      {run && <span>题库 v{run.revision} · 提示词 v{run.prompt_version ?? 1} · LangSmith SDK {run.sdk_version}</span>}
     </div>
     <div className="row quiz-explain">
-      <Info size={15} />本机模型只接收题面。按要点命中比例计分，全部命中才通过。无要点时按归一化全文匹配。关键词无法判断语义和否定，请展开原文复核。
+      <Info size={15} />无要点时按归一化全文匹配。开放题只统计要点覆盖率，全部命中算规则通过，照抄或结论相反也可能得分，需人工复核。
     </div>
     {failed && <div className="notice" role="alert">读取{library.failed ? '题库' : '评测记录'}失败，请刷新核实。{run && '以下显示上次读取的结果。'}</div>}
     {error && <div className="notice" role="alert">{error}</div>}

@@ -14,11 +14,13 @@
 
 | 方法和路径 | 内容 |
 | --- | --- |
-| GET `/api/datasets` | 返回 `{revision, banks}`。首次创建时载入[中文开发复盘集](development-questions.json)。主动清空后保持为空。 |
+| GET `/api/datasets` | 返回 `{revision, banks}`。首次创建时载入 [P0](p0-questions.json)、[P1](p1-questions.json) 和[中文开发复盘集](development-questions.json)。后续读取不自动补题。 |
 | POST `/api/datasets/preview` | 传入 `{format, text}`，返回 `{questions}`。只解析本次上传文本，逐题生成新编号，不写入题库。 |
 | POST `/api/datasets` | 提交读取时的版本和修改后的全部题库。后端校验通过后原子保存并返回新版本。版本冲突或已有运行返回 409，需刷新核对。 |
 | POST `/api/quiz-runs` | 传入 `{bank_id, revision}`，选择当前版本中的非空题库。202 返回启动状态，后台独立答题。 |
-| GET `/api/quiz-runs` | 返回 `{active, error, runs}`。`active` 为 `{bank_id, done, total}` 或 `null`，`error` 为最近一次故障说明或 `null`。成功记录按完成时间倒序，跨题库共保留最近 10 次。 |
+| GET `/api/quiz-runs` | 返回 `{active, error, runs}`。`active` 为 `{bank_id, done, total}` 或 `null`，`error` 为最近一次故障说明或 `null`。每次完成后保留最近 10 次及每个在用题库的最新一次，去重后最多 30 条，按完成时间倒序。记录中的 `prompt_version` 标识系统提示词版本，旧记录按 1 读取，任务格式指令使用版本 2。 |
+
+[补齐命令](../install_datasets.py)复用 `Library`、`read_library` 和 `save_library`，不直接改 SQLite。LangSmith 的托管数据集接口不负责本机版本竞争和重名保护，LangChain 的检索与提示词接口也不负责安装题库。
 
 导入文本上限 5 MiB，支持 UTF-8 CSV、JSON 数组、含 `questions` 的 JSON 对象和每行一道题的 JSONL。使用 `question`、`answer`、`category`、`keywords`、`source` 或「题目、标准答案、分类、评分要点、来源」。也可导入 LangSmith 的 `inputs.question`、`outputs.answer` 和 `metadata` 中的分类、要点、来源。题目和标准答案均须包含中文，省略分类时为「自定义」。要点可用中英文分号或换行分隔。使用数组时每项只能有一组，不能包含分号或换行。组内用 `|` 表示可替代的写法。任一条不合规整批拒绝，JSON 数组按题序提示，CSV 和 JSONL 按行提示。
 

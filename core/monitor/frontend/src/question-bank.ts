@@ -4,12 +4,17 @@ export const fileLimitMiB = 5
 export const fileLimit = fileLimitMiB * 1024 * 1024
 export const csvTemplate = '分类,题目,标准答案,评分要点,来源\r\n回归验证,切换页面后如何确认请求定位正确？,核对完整请求编号并检查暂停状态。,请求编号|请求ID；暂停状态,示例\r\n'
 
+export function scenario(item: Question) {
+  return /^模拟·(开发|业务)·/.exec(item.source)?.[1] ?? ''
+}
+
 // 题号跟随原始顺序，筛选与切换时以样例 ID 维持题目和答案的对应关系。
-export function findQuestions(questions: Question[], query: string, selectedId?: string, category = '') {
+export function findQuestions(questions: Question[], query: string, selectedId?: string, category = '', domain = '') {
   const term = query.trim().toLowerCase()
   const number = /^#\d+$/.test(term) ? Number(term.slice(1)) : null
   const matches = questions.map((item, index) => ({ ...item, number: index + 1 }))
     .filter(item => !category || item.category === category)
+    .filter(item => !domain || scenario(item) === domain)
     .filter(item => number !== null ? item.number === number
       : !term || item.question.toLowerCase().includes(term) || item.answer.toLowerCase().includes(term))
   const index = Math.max(0, matches.findIndex(item => item.id === selectedId))

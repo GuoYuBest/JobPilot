@@ -119,8 +119,25 @@ def save_library(directory: Path, library: Library) -> Library:
 def _runs(db: sqlite3.Connection) -> list[Run]:
     return [
         Run.model_validate_json(data)
-        for (data,) in db.execute("SELECT result FROM quiz_runs ORDER BY seq DESC LIMIT 10")
+        for (data,) in db.execute("SELECT result FROM quiz_runs ORDER BY seq DESC LIMIT 30")
     ]
+
+
+def _trim_runs(db: sqlite3.Connection) -> None:
+    # 轮流评测多个任务集时，复测一个题库不应挤掉其他题库的最后一份基线。
+    # 额外记录只属于仍在使用的题库，最多 20 个。删除题库后的历史仍按最近 10 次保留。
+    db.execute("""
+        DELETE FROM quiz_runs WHERE seq NOT IN (
+            SELECT seq FROM (SELECT seq FROM quiz_runs ORDER BY seq DESC LIMIT 10)
+            UNION
+            SELECT max(seq) FROM quiz_runs
+            WHERE json_extract(result, '$.bank_id') IN (
+                SELECT json_extract(item.value, '$.id')
+                FROM library, json_each(library.snapshot, '$.banks') AS item
+            )
+            GROUP BY json_extract(result, '$.bank_id')
+        )
+    """)
 
 
 def read_runs(directory: Path) -> RunHistory:
@@ -157,10 +174,7 @@ def _execute(
                 raise ValueError("评测记录与题库不一致")
             with _store(directory) as db:
                 db.execute("INSERT INTO quiz_runs(result) VALUES(?)", (run.model_dump_json(),))
-                db.execute(
-                    "DELETE FROM quiz_runs WHERE seq NOT IN "
-                    "(SELECT seq FROM quiz_runs ORDER BY seq DESC LIMIT 10)"
-                )
+                _trim_runs(db)
                 db.execute("DELETE FROM activity WHERE id=1")
         except Exception as error:
             _logger.error(

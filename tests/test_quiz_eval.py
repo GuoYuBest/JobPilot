@@ -1,6 +1,7 @@
 """中文题库、离线判分及回答与评分标准的隔离。"""
 
 import socket
+from collections import Counter
 from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
@@ -14,6 +15,7 @@ from core.monitor.backend.quiz_models import (
     Question,
     Result,
     initial_library,
+    normalized,
     score_answer,
 )
 from core.monitor.quiz_eval import evaluate_dataset
@@ -38,12 +40,47 @@ def _sample() -> Dataset:
 
 
 def test_initial_development_set_has_sources_and_consistent_rules() -> None:
-    (bank,) = initial_library().banks
+    bank = initial_library().banks[-1]
     assert bank.id == "jobpilot-dev"
     assert len(bank.questions) >= 16
     for item in bank.questions:
         assert item.source and item.keywords
         assert score_answer(item, item.answer) == (1.0, [])
+
+
+def test_task_sets_balance_domains_and_check_all_reference_answers() -> None:
+    tasks = initial_library().banks[:-1]
+    assert [bank.id for bank in tasks] == [
+        "p0-intent",
+        "p0-requirements",
+        "p0-summary",
+        "p0-routing",
+        "p1-risk",
+        "p1-logs",
+        "p1-retrieval",
+        "p1-examples",
+    ]
+    assert len({q.id for bank in tasks for q in bank.questions}) == 160
+    assert len({normalized(q.question) for bank in tasks for q in bank.questions}) == 160
+    for bank in tasks:
+        assert bank.name.startswith(bank.id[:2].upper())
+        assert Counter(q.category for q in bank.questions) == {
+            "正常案例": 8,
+            "负面案例": 6,
+            "边界与歧义案例": 4,
+            "对抗性案例": 2,
+        }
+        assert Counter(q.source[:6] for q in bank.questions) == {"模拟·开发·": 12, "模拟·业务·": 8}
+        for question in bank.questions:
+            assert score_answer(question, question.answer) == (1.0, []), question.id
+            assert score_answer(question, "无关内容")[0] == 0, question.id
+            if bank.id in {"p0-intent", "p0-routing", "p1-risk"}:
+                assert not question.keywords
+                assert score_answer(question, "不是" + question.answer)[0] == 0
+            if question.keywords:
+                for other in bank.questions:
+                    if other.id != question.id:
+                        assert score_answer(question, other.answer)[0] < 1, (question.id, other.id)
 
 
 def test_partial_exact_and_equivalent_matching() -> None:
@@ -85,6 +122,8 @@ def test_only_questions_reach_model_and_no_telemetry(monkeypatch: pytest.MonkeyP
     assert "保密来源" not in str(model.call_args_list)
     assert "请求ID" not in str(model.call_args_list)
     assert record.revision == 3
+    assert record.prompt_version == 2
+    assert all("按题目要求的格式" in call.kwargs["system"] for call in model.call_args_list)
     assert [(r.passed, r.score, r.missing) for r in record.results] == [
         (False, 2 / 3, ["版本"]),
         (True, 1, []),

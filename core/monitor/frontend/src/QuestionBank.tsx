@@ -7,7 +7,7 @@ import {
   focusedQuestion, readLibrary, saveLibrary, selectedBank, selectBank,
   type Dataset, type Library, type Question,
 } from './quiz-api'
-import { bankIssue, downloadText, exportExamples, findQuestions, upsert } from './question-bank'
+import { bankIssue, downloadText, exportExamples, findQuestions, scenario, upsert } from './question-bank'
 import { BankEditor, type Editor } from './BankEditor'
 import { useTaskRead } from './use-task-read'
 import './question-bank.css'
@@ -22,14 +22,17 @@ function Reader({ bank, selected, select, edit, remove, disabled }: {
 }) {
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState('')
+  const [domain, setDomain] = useState('')
   const active = useRef<HTMLButtonElement>(null)
   const questions = bank.questions
   const categories = useMemo(() => [...new Set(questions.map(q => q.category))], [questions])
   const filter = categories.includes(category) ? category : ''
+  const domains = [...new Set(questions.map(scenario).filter(Boolean))]
+  const scope = domains.includes(domain) ? domain : ''
   const { matches, index, current } = useMemo(
-    () => findQuestions(questions, query, selected, filter), [questions, query, selected, filter],
+    () => findQuestions(questions, query, selected, filter, scope), [questions, query, selected, filter, scope],
   )
-  const filtered = !!(query.trim() || filter)
+  const filtered = !!(query.trim() || filter || scope)
   useEffect(() => {
     active.current?.scrollIntoView({ block: 'nearest' })
   }, [current?.id, query, filter, questions])
@@ -46,10 +49,17 @@ function Reader({ bank, selected, select, edit, remove, disabled }: {
           <input type="search" aria-label="搜索题目、标准答案或编号" placeholder="搜索题目、标准答案或 #编号"
             value={query} onChange={event => setQuery(event.target.value)} />
         </label>
-        <select className="outline" aria-label="按分类筛选" value={filter} onChange={event => setCategory(event.target.value)}>
-          <option value="">全部分类</option>
-          {categories.map(value => <option key={value}>{value}</option>)}
-        </select>
+        <div className="bank-filters">
+          <select className="outline" aria-label="按分类筛选" value={filter} onChange={event => setCategory(event.target.value)}>
+            <option value="">全部分类</option>
+            {categories.map(value => <option key={value} value={value}>{value} · {questions.filter(q => q.category === value).length}</option>)}
+          </select>
+          {domains.length > 0 && <select className="outline" aria-label="按场景筛选" value={scope}
+            onChange={event => setDomain(event.target.value)}>
+            <option value="">全部场景</option>
+            {domains.map(value => <option key={value} value={value}>{value} · {questions.filter(q => scenario(q) === value).length}</option>)}
+          </select>}
+        </div>
       </div>
       <div className="bank-list">
         {matches.map((item, position) => {
@@ -106,13 +116,13 @@ function Reader({ bank, selected, select, edit, remove, disabled }: {
           {current.keywords.map((word, index) => <span key={index}>{word}</span>)}
         </div>}
         <p>{current.keywords.length
-          ? '每组命中一个词即可，全部命中为通过。组内同义词用 | 分隔，关键词匹配不判断语义或否定。'
+          ? '开放题仅统计要点覆盖率。每组命中一个词即可，组内同义词用 | 分隔。需人工核对原意、否定条件和是否照抄。'
           : '没有设置要点，按标准答案全文匹配。'}匹配时忽略空白、大小写和全半角差异。</p>
       </div>
     </article> : <div className="panel bank-empty" role="status">
       <SearchX size={28} />
       <strong>没有匹配的题目或标准答案</strong>
-      <button className="link" onClick={() => { setQuery(''); setCategory('') }}>清空筛选</button>
+      <button className="link" onClick={() => { setQuery(''); setCategory(''); setDomain('') }}>清空筛选</button>
     </div>}
   </div>
 }

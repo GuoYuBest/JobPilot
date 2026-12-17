@@ -35,6 +35,17 @@ test('搜索题面、标准答案和原始题号，分类筛选无结果不沿�
   assert.equal(findQuestions([], '').current, undefined)
 })
 
+test('按开发和业务场景叠加案例类型筛选，保留题号，普通来源不冒充场景', () => {
+  const items = [
+    { ...first, source: '模拟·业务·岗位采集', category: '正常案例' },
+    { ...second, source: '模拟·开发·岗位列表', category: '正常案例' },
+    { ...first, id: 'other', source: '业务案例', category: '正常案例' },
+  ]
+  assert.equal(findQuestions(items, '', first.id, '正常案例', '业务').matches.length, 1)
+  assert.equal(findQuestions(items, 'API', first.id, '', '开发').current.number, 2)
+  assert.equal(findQuestions(items, '', first.id, '负面案例', '业务').current, undefined)
+})
+
 test('编辑保留编号和原始顺序，导入提示重复题面、重复库名及容量上限', () => {
   const changed = { ...first, answer: '新答案' }
   assert.deepEqual(upsert(bank.questions, changed), [changed, second])

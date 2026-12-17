@@ -28,6 +28,8 @@ test('题库和答题记录拒绝重复编号、异常进度、矛盾分数和�
   const report = { active: null, error: null, runs: [latest] }
   assert.ok(isLibrary({ revision: 1, banks: [bank] }))
   assert.ok(isQuizRuns(report))
+  assert.ok(isQuizRuns({ ...report, runs: Array.from({ length: 12 }, (_, i) => ({ ...latest, id: String(i) })) }))
+  assert.ok(!isQuizRuns({ ...report, runs: [{ ...latest, prompt_version: 0 }] }))
   assert.ok(!isLibrary({ revision: 1, banks: [bank, bank] }))
   assert.ok(!isQuizRuns({ ...report, active: { bank_id: bank.id, done: 4, total: 3 } }))
   for (const fields of [{ actual: '' }, { score: 1 }, { passed: true }, { missing: ['未知要点'] }]) {
@@ -73,10 +75,43 @@ test('同模型趋势按编号核对每题快照，排除题面、分类、答�
   const changed = [{ answer: '新答案' }, { category: '分类丙' }, { keywords: ['甲'] }, { question: '新题目' }, { id: 'new' }]
   const runs = [
     latest, { ...latest, bank_id: 'other' }, earlier, { ...latest, model: '另一模型' },
+    { ...latest, id: 'other-prompt', prompt_version: 2 },
     ...changed.map(fields => ({ ...earlier, results: [{ ...results[0], ...fields }, ...results.slice(1)] })),
   ]
   assert.deepEqual(quizTrend(runs, latest).map(item => item.id), ['earlier', 'latest'])
   assert.equal(runs[0], latest)
+})
+
+test('任务评测集按最新快照分别显示结果、待测和题目更新，切换不启动评测', async t => {
+  const banks = [
+    { ...bank, id: 'p0-test', name: 'P0 · 意图识别' },
+    { ...bank, id: 'p1-logs', name: 'P1 · 日志分析' },
+    { ...bank, id: 'p1-risk', name: 'P1 · 风险判断', questions: bank.questions.slice(0, 1) },
+    bank,
+  ]
+  const runs = [{ ...latest, bank_id: 'p0-test' }, { ...earlier, bank_id: 'p1-risk' }]
+  const posts: string[] = []
+  t.mock.method(globalThis, 'fetch', async (path: string, opts: RequestInit = {}) => {
+    if (opts.method === 'POST') posts.push(path)
+    if (path === '/api/tasks') return Response.json([])
+    if (path === '/api/datasets') return Response.json({ revision: 12, banks })
+    return Response.json({ active: null, error: null, runs })
+  })
+  const { page, browser, fire } = await mountMonitor(t, 'fixture')
+  await act(async () => {
+    browser.location.hash = '#quiz'
+    browser.dispatchEvent(new Event('hashchange'))
+  })
+  const board = page.all('section').find(n => n.attributes.get('aria-label') === '中文任务评测集')!
+  assert.match(board.textContent, /3 套 · 7 题/)
+  assert.match(board.textContent, /意图识别1 \/ 3/)
+  assert.match(board.textContent, /风险判断题目已更新/)
+  assert.doesNotMatch(board.textContent, /模拟题库/)
+  await fire(board.one('button', '日志分析待测 · 3 题'))
+  assert.match(page.textContent, /暂无评测记录/)
+  await fire(board.one('button', '意图识别1 \/ 3'))
+  assert.match(page.textContent, /通过率33.3%/)
+  assert.deepEqual(posts, [])
 })
 
 test('答题页仅主动启动一次，进度、结果、筛选、历史、异常和归档题库可区分', async t => {

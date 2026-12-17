@@ -110,6 +110,7 @@ class Run(_Record):
     started: str
     model: str = Field(min_length=1, max_length=160)
     sdk_version: str = Field(min_length=1, max_length=40)
+    prompt_version: int = Field(default=1, ge=1)
     elapsed_ms: int = Field(ge=0)
     results: list[Result] = Field(min_length=1, max_length=200)
 
@@ -135,8 +136,15 @@ def score_answer(item: Question, actual: str) -> tuple[float, list[str]]:
     return (len(item.keywords) - len(missing)) / len(item.keywords), missing
 
 
+def _load_banks(filename: str) -> list[Dataset]:
+    return Library.model_validate_json(Path(__file__).with_name(filename).read_bytes()).banks
+
+
+def task_datasets() -> list[Dataset]:
+    """按试用优先级加载中文任务集。"""
+    return _load_banks("p0-questions.json") + _load_banks("p1-questions.json")
+
+
 def initial_library() -> Library:
-    """仅首次创建时采用仓库内的中文开发复盘集，不读取公开文档题库。"""
-    return Library.model_validate_json(
-        Path(__file__).with_name("development-questions.json").read_bytes()
-    )
+    """仅在首次创建时初始化。保留开发复盘题作为单独的知识问答库。"""
+    return Library(revision=1, banks=task_datasets() + _load_banks("development-questions.json"))
