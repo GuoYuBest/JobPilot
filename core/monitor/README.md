@@ -1,6 +1,8 @@
 # 开发 Agent 监测
 
-在本机查看[开发入口](../development/README.md)写入的[开发 LLM 日志](../logger/README.md)。[Python 服务](backend/README.md)在同一端口提供[TypeScript 页面](frontend/README.md)、只读事件和[原任务人工决策接口](backend/README.md#原任务人工决策)。监测台不创建新任务，不访问业务日志和 Qdrant。
+在本机查看[开发入口](../development/README.md)写入的[开发 LLM 日志](../logger/README.md)。[Python 服务](backend/README.md)在同一端口提供[TypeScript 页面](frontend/README.md)、只读事件和[原任务人工决策接口](backend/README.md#原任务人工决策)。监测台不创建开发请求，不访问业务日志和 Qdrant。
+
+在顶部选择 [ToDo List](frontend/README.md#维护问题清单)，按分类和优先级跟踪日常发现的问题。也可以直接打开 [默认端口的清单](http://127.0.0.1:8765/#todos)。项目初始清单随代码更新，手动修改仅保存在当前浏览器和当前端口。
 
 在 Codex 中提出需求，在[开发流程](frontend/README.md#查看开发流程)查看当前请求。后端按原编号接收补充、确认和取消，确认后由开发入口核对当前版本、范围、配置和角色权限。启动监测服务或刷新页面不会触发执行。未记录的步骤保持未确认，分派完成不代表验收通过。
 

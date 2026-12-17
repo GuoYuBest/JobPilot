@@ -4,6 +4,7 @@ import {
   CircleHelp,
   Download,
   FileClock,
+  ListChecks,
   Menu,
   Moon,
   Pause,
@@ -22,6 +23,7 @@ import { entryName, exportLog } from './labels'
 import { mergeHistory, readRequestPin, requestHash, selectTrace } from './request-link'
 import { readTaskIds } from './task-api'
 import { TaskPanel } from './TaskPanel'
+import { TodoList } from './TodoList'
 import { revealFromLog, type GroupModes } from './tool-groups'
 import type { Trace } from './trace'
 import { useEvents } from './use-events'
@@ -98,14 +100,25 @@ const emptyLabels = {
   paused: '已暂停接收',
   retrying: '正在等待重连',
 }
+const todoHash = '#todos'
+
+function readTheme() {
+  try {
+    return localStorage.getItem('monitor-theme') === 'dark'
+  } catch {
+    return false
+  }
+}
+
 export function Monitor() {
   const { traces, connection, paused, setPaused, reconnect, data } = useEvents()
-  const [pinned, setPinned] = useState(() => readRequestPin(window.location.hash))
+  const [todos, setTodos] = useState(() => window.location.hash === todoHash)
+  const [pinned, setPinned] = useState(() => readRequestPin(todos ? '' : window.location.hash))
   const [drawer, setDrawer] = useState(false)
-  const [dark, setDark] = useState(() => localStorage.getItem('monitor-theme') === 'dark')
+  const [dark, setDark] = useState(readTheme)
   const help = useRef<HTMLDialogElement>(null)
   const recentPause = traces[0]?.status === 'waiting_confirmation' ? traces[0].id : ''
-  const index = useTaskRead(readTaskIds, 15000, [connection, traces.length, recentPause].join(':'))
+  const index = useTaskRead(readTaskIds, 15000, [connection, traces.length, recentPause].join(':'), todos)
   const history = mergeHistory(traces, index.data ?? new Set())
   const current = selectTrace(history, pinned)
   const trace = current && 'events' in current ? current : undefined
@@ -119,7 +132,9 @@ export function Monitor() {
   }
   useEffect(() => {
     const syncHash = () => {
-      setPinned(readRequestPin(window.location.hash))
+      const hash = window.location.hash
+      setTodos(hash === todoHash)
+      if (hash !== todoHash) setPinned(readRequestPin(hash))
       setDrawer(false)
     }
     window.addEventListener('hashchange', syncHash)
@@ -150,7 +165,7 @@ export function Monitor() {
     return () => window.removeEventListener('keydown', escape)
   }, [])
   return (
-    <div className={'app' + (dark ? ' dark' : '') + (drawer ? ' drawer' : '')}>
+    <div className={'app' + (dark ? ' dark' : '') + (drawer ? ' drawer' : '') + (todos ? ' show-todos' : '')}>
       <header>
         <button className="icon-button mobile" aria-label="请求历史" onClick={() => setDrawer(true)}>
           <Menu />
@@ -158,7 +173,14 @@ export function Monitor() {
         <img width="34" height="34" src={mark} alt="" />
         <b>JobPilot</b>
         <span className="divider" />
-        <strong>Agent 监测台</strong>
+        <nav className="monitor-tabs" aria-label="工作台">
+          <a href={requestHash(pinned ?? undefined) || '#'} aria-current={todos ? undefined : 'page'}>
+            Agent 监测台
+          </a>
+          <a href={todoHash} aria-current={todos ? 'page' : undefined}>
+            <ListChecks size={18} /> ToDo List
+          </a>
+        </nav>
         <div className={'connection ' + connection} aria-live="polite">
           <i />
           {connectionLabels[connection]}
@@ -186,13 +208,18 @@ export function Monitor() {
           title={theme}
           aria-label={theme}
           onClick={() => {
-            localStorage.setItem('monitor-theme', dark ? 'light' : 'dark')
+            try {
+              localStorage.setItem('monitor-theme', dark ? 'light' : 'dark')
+            } catch {
+              // 浏览器禁用存储时，主题仅在本页生效。
+            }
             setDark(!dark)
           }}
         >
           {dark ? <Sun /> : <Moon />}
         </button>
       </header>
+      {todos && <TodoList />}
       {drawer && <button className="backdrop" aria-label="收起请求历史" onClick={() => setDrawer(false)} />}
       <History
         traces={history}
@@ -243,6 +270,7 @@ export function Monitor() {
               <TaskPanel
                 id={current.id}
                 connection={connection}
+                hidden={todos}
                 pin={() => {
                   if (pinned === undefined) selectRequest(current.id)
                 }}
@@ -293,6 +321,11 @@ export function Monitor() {
           </button>
         </div>
         <article>
+          <h3>维护 ToDo List</h3>
+          <p>
+            在分类下新增子任务，或输入新分类。点击优先级或状态即可修改。未解决和解决中的任务按 P0 到 P2 排列，已解决的排在分类末尾。
+            页面修改仅保存在本浏览器的当前端口，清除网站数据会丢失修改。清单不会触发开发或更改原任务。
+          </p>
           <h3>跟踪开发流程</h3>
           <p>
             在 Codex

@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
 
-// 仅轮询同源 GET。切换任务、重连或提交决定时丢弃在途旧快照，避免覆盖新版本。
+// 仅轮询同源 GET。切换页面或任务、重连、提交决定时丢弃在途旧快照，避免覆盖新版本。
 export function useTaskRead<T>(
   read: (signal: AbortSignal) => Promise<T>,
   intervalMs: number | ((data: T) => number),
   refreshKey: string,
-  submitting = false,
+  suspended = false,
 ) {
   const [data, setData] = useState<T>()
   const [failed, setFailed] = useState(false)
@@ -16,7 +16,7 @@ export function useTaskRead<T>(
     setVersion((current) => current + 1)
   }
   useEffect(() => {
-    if (submitting) return
+    if (suspended) return
     const controller = new AbortController()
     let timer: number | undefined
     async function update() {
@@ -39,6 +39,6 @@ export function useTaskRead<T>(
       controller.abort()
       window.clearTimeout(timer)
     }
-  }, [read, intervalMs, refreshKey, submitting, version])
+  }, [read, intervalMs, refreshKey, suspended, version])
   return { data, failed, loading, refresh }
 }

@@ -171,15 +171,15 @@ function DecisionTimeline({ task }: { task: TaskView }) {
   )
 }
 
-type Props = { id: string; connection: string; pin: () => void }
+type Props = { id: string; connection: string; pin: () => void; hidden: boolean }
 
-export function TaskPanel({ id, connection, pin }: Props) {
+export function TaskPanel({ id, connection, pin, hidden }: Props) {
   const [submitting, setSubmitting] = useState(false)
   const [feedback, setFeedback] = useState<{ error: boolean; text: string }>()
   const [confirmedRevision, setConfirmedRevision] = useState<number>()
   const busy = useRef(false)
   const read = useCallback((signal: AbortSignal) => readTask(id, signal), [id])
-  const { data: task, failed, loading, refresh } = useTaskRead(read, pollDelay, connection, submitting)
+  const { data: task, failed, loading, refresh } = useTaskRead(read, pollDelay, connection, submitting || hidden)
   // 202 后短暂的 ready 仍可能允许 confirm，不能让连续点击再次启动规划。
   const confirming = task?.status === 'ready' && task.revision === confirmedRevision
   function reload() {
