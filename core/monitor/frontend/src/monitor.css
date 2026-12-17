@@ -582,6 +582,8 @@ main > * {
 }
 .request-facts > div:first-child dd {
   font-weight: 600;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .id-copy {
   font: 13px/1.7 var(--mono);

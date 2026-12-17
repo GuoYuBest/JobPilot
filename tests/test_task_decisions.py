@@ -392,3 +392,33 @@ def test_damaged_task_cannot_issue_decisions_or_disclose_error(client: TestClien
         ),
     ):
         assert response.status_code == 503 and "private" not in response.text
+
+
+def test_summary_list_is_private_and_tolerates_one_bad_task(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = "/api/tasks/summaries"
+    assert client.get(path).status_code == 403
+    assert client.get(path, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert client.get(path + "?all=1", headers=_SITE).status_code == 400
+    assert client.get(path, headers=_SITE).json() == {}
+    waiting = _waiting_session().task
+    planned = _prepare_plan().task
+    broken = _waiting_session().task
+    other = uuid4().hex
+    monkeypatch.setattr(
+        "core.monitor.backend.task_api.read_request_summaries",
+        lambda: {planned.request_id: "先前摘要", other: "讨论方案"},
+    )
+    with open_task_store() as db:
+        db.execute(
+            "UPDATE tasks SET snapshot='private-bad' WHERE request_id=?", (broken.request_id,)
+        )
+    response = client.get(path, headers=_SITE)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert response.json() == {
+        planned.request_id: "演示",
+        other: "讨论方案",
+    }
+    assert "跳过无法核实的任务摘要" in caplog.text and "private-" not in caplog.text
+    assert waiting.request_id not in response.json() and waiting.request.text not in response.text

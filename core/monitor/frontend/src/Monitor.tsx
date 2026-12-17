@@ -22,7 +22,7 @@ import FlowPanel from './FlowPanel'
 import { LogPanel, allLogs, type LogFilter } from './LogPanel'
 import { entryName, exportLog } from './labels'
 import { mergeHistory, readRequestPin, requestHash, selectTrace } from './request-link'
-import { readTaskIds, type TaskView } from './task-api'
+import { readTaskIds, readTaskSummaries, type TaskView } from './task-api'
 import { TaskPanel, useTaskSnapshot } from './TaskPanel'
 import { TodoList } from './TodoList'
 import { revealFromLog, type GroupModes } from './tool-groups'
@@ -72,7 +72,9 @@ function RequestContent({ id, connection, hidden, pin, indexNotice, ...props }: 
     {hasTask && <TaskPanel id={id} connection={connection} trace={trace} pin={pin} snapshot={snapshot}>
       {!trace && plan}
     </TaskPanel>}
-    {trace ? <RequestView {...props} trace={trace} pin={pin} task={task} connected={connected}>
+    {trace ? <RequestView {...props}
+      trace={task?.summary ? { ...trace, originalSummary: task.summary } : trace}
+      pin={pin} task={task} connected={connected}>
       {plan}
     </RequestView> :
       <div className="notice">当前日志窗口没有此任务的事件，仅显示已保存的任务资料。</div>}
@@ -181,10 +183,10 @@ export function Monitor() {
   const [dark, setDark] = useState(readTheme)
   const help = useRef<HTMLDialogElement>(null)
   const recentPause = traces[0]?.status === 'waiting_confirmation' ? traces[0].id : ''
-  const index = useTaskRead(
-    readTaskIds, 15000, [connection, traces.length, recentPause, data.workflows.size].join(':'), !monitoring,
-  )
-  const history = mergeHistory(traces, index.data ?? new Set())
+  const refreshKey = [connection, traces.length, recentPause, data.workflows.size].join(':')
+  const index = useTaskRead(readTaskIds, 15000, refreshKey, !monitoring)
+  const summaries = useTaskRead(readTaskSummaries, 15000, refreshKey, !monitoring)
+  const history = mergeHistory(traces, index.data ?? new Set(), summaries.data)
   const current = selectTrace(history, pinned)
   const trace = current && 'events' in current ? current : undefined
   const hasTask = current && index.data?.has(current.id)
@@ -320,6 +322,9 @@ export function Monitor() {
       />
       <main className="request-main" key={current?.id}>
         {notice}
+        {summaries.failed && <div className="notice" role="status">
+          暂时无法更新历史摘要，已保存的任务仍可单独查看。
+        </div>}
         {index.failed && (
           <div className="notice row" role="alert">
             任务列表读取失败，当前历史可能不完整。
@@ -424,7 +429,8 @@ export function Monitor() {
           <h3>查看一次开发请求</h3>
           <p>
             默认跟随最新请求。点击历史记录可固定查看，点击历史栏的天线图标恢复跟随。暂停接收只暂停日志事件，不暂停任务。
-            可按脱敏摘要、角色、工具名、编号或来源搜索。摘要由固定词表生成，可能遗漏条件。仅开始处理的角色计入实际调用，创建或复用实例只表示准备就绪。
+            可按原摘要、角色、工具名、编号或来源搜索。旧请求没有保存原摘要时显示日志摘要。
+            仅开始处理的角色计入实际调用，创建或复用实例只表示准备就绪。
           </p>
           <h3>在原任务上答复</h3>
           <p>

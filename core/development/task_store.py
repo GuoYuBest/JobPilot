@@ -55,6 +55,13 @@ class DevelopmentTask(BaseModel):
     state: TaskState = Field(default_factory=TaskState)
     delivery: DeliveryReceipt | None = None
 
+    @property
+    def summary(self) -> str | None:
+        """只返回已保存的意图摘要。缺失时不使用整条输入替代。"""
+        if self.state.decision and self.state.decision.summary.strip():
+            return self.state.decision.summary
+        return None
+
     @model_validator(mode="after")
     def validate_delivery(self) -> Self:
         if self.delivery is not None and (
@@ -134,13 +141,37 @@ def get_development_task(request_id: str) -> DevelopmentTask | None:
         ).fetchone()
     if row is None:
         return None
+    return _decode_task(request_id, *row)
+
+
+def _decode_task(request_id: str, revision: int, snapshot: str, digest: bytes) -> DevelopmentTask:
     # 防止损坏的快照恰好仍可解析（如缺失回执列表而退回空默认值）。
-    if hashlib.sha256(row[1].encode()).digest() != row[2]:
+    if hashlib.sha256(snapshot.encode()).digest() != digest:
         raise ValueError("开发任务快照校验失败")
-    task = DevelopmentTask.model_validate_json(row[1])
-    if task.request_id != request_id or task.revision != row[0] or task.revision < 1:
+    task = DevelopmentTask.model_validate_json(snapshot)
+    if task.request_id != request_id or task.revision != revision or task.revision < 1:
         raise ValueError("开发任务快照与索引不符")
     return task
+
+
+def read_task_summaries() -> tuple[dict[str, str], int]:
+    """批量核对近期快照。个别损坏不影响其余摘要，存储故障仍向调用方报告。"""
+    with lock_task_store() as db:
+        rows = db.execute(
+            "SELECT request_id, revision, snapshot, digest FROM tasks "
+            "ORDER BY rowid DESC LIMIT 4000"
+        ).fetchall()
+    summaries = {}
+    skipped = 0
+    for request_id, revision, snapshot, digest in rows:
+        try:
+            summary = _decode_task(request_id, revision, snapshot, digest).summary
+        except ValueError:
+            skipped += 1
+            continue
+        if summary:
+            summaries[request_id] = summary
+    return summaries, skipped
 
 
 def list_development_task_ids() -> tuple[str, ...]:

@@ -2,7 +2,7 @@ import { useEffect, useState, type SyntheticEvent } from 'react'
 import { FileText, ListOrdered } from 'lucide-react'
 import { planRows, visibleResult } from './development-progress'
 import { roleName } from './labels'
-import type { TaskView } from './task-api'
+import { receiptKinds, type TaskView } from './task-api'
 import { documentFields, type Workflow } from './workflow'
 import './plan-details.css'
 
@@ -30,10 +30,12 @@ function RequirementDocument({ document }: { document: NonNullable<Workflow['doc
 
 function Subtasks({
   tasks,
+  receipts,
   idleSince,
   label = '子任务执行顺序',
 }: {
   tasks: NonNullable<Workflow['tasks']>
+  receipts?: TaskView['receipts']
   idleSince?: string
   label?: string
 }) {
@@ -41,13 +43,21 @@ function Subtasks({
     <ol className="subtasks" aria-label={label}>
       {tasks.map((task) => {
         const progress = visibleResult(task.status, task.summary, idleSince)
+        const reports = receipts?.filter(row => row.task_id === task.id) ?? []
         return <li key={task.id}>
           <strong>T{task.id}</strong>
           <span className="counter">{task.priority}</span>
           <div>
             <strong>{task.title}</strong>
             <div className="task-checks"><span>验收标准</span><div><Acceptance text={task.acceptance} /></div></div>
-            {progress.detail && <div className="task-update">进展 · {progress.detail}</div>}
+            {reports.map((report, index) => (
+              <div className="task-receipt" key={index}>
+                <strong>{receiptKinds[report.kind]}{report.round > 0 && ' · 第 ' + report.round + ' 轮'}</strong>
+                <div>{report.message}</div>
+              </div>
+            ))}
+            {progress.detail && (!reports.length || task.status !== 'completed') &&
+              <div className="task-update">进展 · {progress.detail}</div>}
           </div>
           <span>{roleName(task.role)}</span>
           <span>前置 · {task.dependsOn.map((id) => 'T' + id).join('、') || '无'}</span>
@@ -95,7 +105,7 @@ export function usePlanDetails({ task, workflow, idleSince, live, readNotice }: 
         : ' · ' + rows.length + ' · 脱敏摘要')}</summary>
       {notice && <p role="status">{notice}</p>}
       {rows.length > 0 ? <>
-        <Subtasks tasks={rows} idleSince={idleSince}
+        <Subtasks tasks={rows} receipts={task?.receipts} idleSince={idleSince}
           label={task ? '按原编号排列的子任务与回执' : undefined} />
         {task && <p>完成数以当前版本保存的回执为准。任务变化时自动更新。</p>}
       </> : !notice && <p>暂无子任务。</p>}

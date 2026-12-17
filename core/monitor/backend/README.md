@@ -89,6 +89,7 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 | 路由 | 成功响应 |
 | --- | --- |
 | `GET /api/tasks` | 按创建顺序从新到旧返回完整编号的 JSON 数组。空库为 `[]`。按编号与日志历史合并，日志轮转不影响定位 |
+| `GET /api/tasks/summaries` | 返回按请求编号索引的原摘要。各读取最近 4000 条请求摘要和任务快照，同编号优先任务摘要。个别损坏快照跳过并记录数量，存储不可用返回 503 |
 | `GET /api/tasks/{request_id}` | 返回下表中的 `TaskView`。编号为 32 位小写十六进制字符串 |
 | `POST /api/tasks/{request_id}/decisions` | 返回 `request_id`、新 `revision`、`action` 和提交瞬间的 `status`。补充、取消返回 200。确认返回 202，仅表示已受理，后台结果须重新读取原任务 |
 
@@ -97,8 +98,10 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 | `request_id`、`revision`、`status`、`phase` | 原编号、整份快照的递增版本、[任务状态](../../development/README.md#原任务恢复)及阶段。阶段为 `intent`、`document`、`breakdown`、`task`、`review` 或 `delivery` |
 | `question`、`pending_clarification` | 当前问题及待确认的补充，无内容时为 `null`。展示为纯文本 |
 | `goal`、`scope`、`acceptance`、`tasks` | 用户核对的目标、范围、验收条件和原编号顺序的任务。每项含 `id`、`title`、`role`、`priority`、`dependsOn`、`acceptance`。未生成时前三项为 `null`、任务为空数组 |
+| `summary` | 原意图摘要，缺失时返回 `null`。不以用户输入替代摘要 |
+| `receipts` | 按调度顺序列出子任务编号 `task_id`、阶段 `kind`、轮次 `round` 和已保存的回执正文 `message`。首次开发、测试为第 0 轮，修复与重测为第 1 至 3 轮。阶段为 `development`、`test`、`repair` 或 `review`，总审查只关联明确指出缺陷的子任务。监测中断待核实的回执不作为已确认的进度 |
 | `task_id`、`completed_ids`、`repair_rounds` | 下一项编号或 `null`、已完成编号和全任务修复计数。取消和人工确认不消耗修复次数 |
-| `stop_reason` | 正常时为 `null`。运行异常或受阻为 `agent_error`，监测中断为 `monitor_interrupted`，无效回执为 `invalid_receipt`，未取得可核实结果（含调用中）为 `unknown_result`，用尽三轮仍有缺陷为 `repair_limit`。不返回缺陷或回执正文 |
+| `stop_reason` | 正常时为 `null`。运行异常或受阻为 `agent_error`，监测中断为 `monitor_interrupted`，无效回执为 `invalid_receipt`，未取得可核实结果（含调用中）为 `unknown_result`，用尽三轮仍有缺陷为 `repair_limit` |
 | `timeline` | 按提交顺序保存的人工操作，每项含 `action`、`expected_revision`、`timestamp` 和 `authorized`。操作记录不授予权限 |
 | `actions`、`requires_execution_authorization`、`decision_token` | 当前状态允许的操作、确认时是否需明确授权执行、绑定当前来源及完整快照的令牌。无可用操作时为 `[]`、`false`、`null`。不得因需要授权就默认勾选 |
 
@@ -116,7 +119,7 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 
 令牌复用标准库 `secrets.token_bytes`、`hmac.digest` 与 `compare_digest`，重启后旧令牌失效。版本与操作时间线通过任务库的条件更新一并提交。FastAPI 的 `BackgroundTasks.add_task` 只负责在响应后运行通过校验的继续调用，进程退出不重放。LangChain 1.7.0 的 `HumanInTheLoopMiddleware` 审批模型工具调用，无法核验本机来源、任务范围和快照版本。LangGraph 1.3.3 的 `interrupt` 会从节点开头重入。这里使用原任务的安全断点，沿用已有 LangChain 调用、回调与耗时，不新增加载、HTML 处理、切分、检索或模型集成。
 
-详情含核对所需的业务文本。禁止写入浏览器持久存储、日志或导出。原话、历史、完整文档和回执不返回。操作事件 `request.supplemented`、`request.confirmed`、`request.cancelled` 仅附固定说明及必要统计，使用同一编号。验证见[决策接口测试](../../../tests/test_task_decisions.py)与[开发入口测试](../../../tests/test_development.py)。
+摘要与子任务回执仅供本机同源页面阅读，禁止写入浏览器持久存储、日志或导出。不返回历史对话、整份快照、内部交接字段或复用审查记录。复用任务库的摘要校验、Pydantic 快照和[调度回执顺序](../../intent/plan_execution.py)，按原编号和轮次显示，无需用模型重新生成。操作事件 `request.supplemented`、`request.confirmed`、`request.cancelled` 仅附固定说明及必要统计，使用同一编号。验证见[决策接口测试](../../../tests/test_task_decisions.py)与[开发入口测试](../../../tests/test_development.py)。
 
 ## 事件接口
 

@@ -99,6 +99,15 @@
 .task-update {
   margin-top: 6px;
 }
+.task-receipt {
+  margin-top: 9px;
+  padding: 9px 12px;
+  background: var(--soft);
+  border-radius: 8px;
+}
+.task-receipt strong {
+  color: var(--primary);
+}
 .subtasks li + li {
   border-top: 1px solid var(--line);
 }

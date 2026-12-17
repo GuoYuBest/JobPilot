@@ -19,7 +19,7 @@
 - `use-events.ts` 订阅快照和增量，暂停时关闭连接。重连后整体替换窗口，避免重复计入。
 - `History.tsx` 在侧栏标记实时窗口范围。`Monitor.tsx` 只在当前请求缺少开始事件且窗口截断时提示早期记录可能缺失。沿用 [LangChain 监听器](../../../logger/langchain_events.py) 生成的活动事件和[任务状态](../../backend/README.md#原任务人工决策)，不额外调用模型或重放工具。
 - `trace.ts` 排除静默告警后计算最后活动时间，同一角色再次启动即等待新回执。`development-progress.ts` 的 `visibleResult` 统一阶段与子任务的静默展示，不修改快照或导出内容。`TaskPanel.tsx` 区分已知停止原因、近期活动和结果待核实，`unknown_result` 本身不能确认进程已停止。
-- `trace.ts` 按请求编号汇总。仅从 `request.started` 读取脱敏摘要 `request_summary` 和来源 `entry`，`chat` 表示 Codex 对话，`manual` 表示直接调用，缺失时显示未标注。`candidateRoles` 和 `calledRoles` 分别按 `intent.matched` 和 `agent.started` 首次出现的顺序去重。所有出现过的角色用于搜索。
+- `trace.ts` 按请求编号汇总，从 `request.started` 读取日志摘要和来源。`request-link.ts` 按完整编号关联同源摘要，历史搜索和展示优先使用原文，保留原事件用于导出。`chat` 表示 Codex 对话，`manual` 表示直接调用，缺失时显示未标注。`candidateRoles` 和 `calledRoles` 按首次出现的顺序去重。所有出现过的角色用于搜索。
 - `labels.ts` 复用[监测 API](../../backend/README.md)校验过的字段和固定文案。页面优先展示 `tool_action`，其次为 `tool_name` 和工具类型。用 `trace.ts` 的配对结果在同请求、角色、轮次和编号内补全名称和操作。名称、操作或类型冲突时分开显示。没有编号时仅按类型配对，同类并发可能不准确。失败原因 `failure_reason` 仅展示在失败结果上。展示和搜索不会改写接口事件或导出内容，也不从文案推断需求和命令。
 - `tool-groups.ts` 在 `trace.ts` 配对后按所属阶段分组，截断窗口中缺少上级阶段的工具按调用方分开。React Flow 负责画布，分组和预览共用于流程图和时间线，避免把数十次调用平铺到一排。
 - `trace.test.ts`、`labels.test.ts` 和 `tool-groups.test.ts` 用虚构事件覆盖多角色中断、工具配对、窗口滚动、中文文案、搜索、分组展开、日志定位与旧数据。
@@ -39,7 +39,7 @@
 ## 原任务与人工决定
 
 - [task-api.ts](task-api.ts) 使用浏览器 `fetch` 同源读取 [任务列表、详情与决定回执](../../backend/README.md#原任务人工决策)，禁止缓存和重定向。沿用 [workflow.ts](workflow.ts) 的角色、任务字段和依赖引用校验，额外核对任务库的 32 位十六进制编号、版本、可用操作、可空字段、授权要求和时间线。浏览器不计算执行顺序或授予角色权限。
-- [Monitor.tsx](Monitor.tsx) 在执行流程及节点详情之后、事件日志之前挂载 [PlanDetails.tsx](PlanDetails.tsx)。没有流程图的历史任务由 [TaskPanel.tsx](TaskPanel.tsx) 在原任务内展示，每个请求只挂载一处。原任务按同版快照展示 `goal`、`scope`、`acceptance` 和原编号子任务，验收保留原文，旧圈号列表分条显示。没有原任务时保留脱敏流程摘要。两项折叠标签与角色节点入口常驻，缺项各自展示空态，空列表不计算完成比例。复用 `useTaskRead` 的读取状态区分加载、失败和空结果。原任务待授权时自动展开。问题中的选项保留为纯文本，接口不返回回执正文。
+- [Monitor.tsx](Monitor.tsx) 在执行流程及节点详情之后、事件日志之前挂载 [PlanDetails.tsx](PlanDetails.tsx)。没有流程图的历史任务由 [TaskPanel.tsx](TaskPanel.tsx) 在原任务内展示。展示同版快照的目标、范围、验收和原编号子任务。按编号关联 `receipts`，分轮次以纯文本呈现角色回执。没有原任务时保留日志摘要。两项标签常驻，空列表不计算完成比例。复用 `useTaskRead` 区分加载、失败和空结果。原任务待授权时自动展开。
 - [development-progress.ts](development-progress.ts) 的 `planRows` 只用原任务 `completed_ids` 标记已保存的完成回执。实时记录中的请求、当前编号、角色、依赖和优先级一致时才显示运行提示。静默超时、已知停止原因、读取失败和连接中断时不推断运行或完成。
 - [use-task-read.ts](use-task-read.ts) 用 `AbortController` 丢弃旧读取。定期刷新编号索引，当前请求流程对象或请求状态变化时立即重读详情，拒绝版本回退。保留活动任务的定时核对，终态停止轮询。切换请求按编号重建面板，换版本清空答复草稿，令牌变化后重新勾选授权。刷新或连接恢复只读原任务。暂停事件流不会暂停任务。
 - 表单只提交当前版本的允许操作。令牌仅放在同源 POST 的 `X-JobPilot-Decision` 头。提交期间禁用按钮，确认返回 202 后重新核对进度。失败时不回显原始错误，版本冲突、网络中断或回执不符时只重读，绝不重发。人工时间线来自任务库，事件日志仍由 `exportLog` 仅导出 `trace.events`。

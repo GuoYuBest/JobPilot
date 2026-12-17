@@ -47,6 +47,7 @@ async function openTask(t: TestContext, view: TaskView, readStatus = 200) {
       posts.push({ path, token, body: JSON.parse(String(options.body)) })
       return api.reply()
     }
+    if (path === '/api/tasks/summaries') return Response.json(api.view.summary ? { [id]: api.view.summary } : {})
     reads.push(path)
     if (path === '/api/tasks') return Response.json([other, id])
     return Response.json(api.view, { status: api.readStatus })
@@ -78,7 +79,7 @@ async function openTask(t: TestContext, view: TaskView, readStatus = 200) {
     const rows = history.all('button').filter((item) => item.attributes.has('aria-current'))
     assert.deepEqual(
       rows.map((row) => row.attributes.get('title')),
-      [other, id],
+      [other, view.summary ? view.summary + ' · ' + id : id],
     )
     assert.equal(rows[1].attributes.get('aria-current'), 'true')
     assert.equal(ui.browser.location.hash, '#request=' + id)
@@ -313,6 +314,35 @@ test('执行流程下只展示一份原计划，流程更新时重读完整内�
   assert.equal(posts.length, 0)
 })
 
+test('已分派评测按原编号展示各轮回执正文，换版后不残留，不执行正文中的标签', async (t) => {
+  const completed: TaskView = {
+    ...unconfirmed, phase: 'delivery', revision: 13, status: 'completed',
+    summary: '仅在独立副本实现对比规模读取',
+    completed_ids: [2, 1], task_id: null, repair_rounds: 1, actions: [], decision_token: null,
+    receipts: [
+      { task_id: 2, kind: 'development', round: 0, message: '原始开发信息\n<b>换行</b>' },
+      { task_id: 1, kind: 'test', round: 0, message: '首次独立测试' },
+      { task_id: 2, kind: 'review', round: 0, message: '不应误收卦符' },
+      { task_id: 2, kind: 'repair', round: 1, message: '排除卦符' },
+      { task_id: 1, kind: 'test', round: 1, message: '复测通过' },
+    ],
+  }
+  const { page, api, pushWorkflow, posts } = await openTask(t, completed)
+  await pushWorkflow({ request_id: id, stages: [] }, true)
+  const rows = planAfterFlow(page).all('li')
+  assert.equal(rows.length, 2)
+  assert.match(rows[0].textContent, /测试回执.*首次独立测试.*测试回执 · 第 1 轮.*复测通过/s)
+  assert.doesNotMatch(rows[0].textContent, /开发信息|卦符/)
+  assert.ok(rows[1].textContent.includes('原始开发信息\n<b>换行</b>'))
+  assert.equal(rows[1].all('b').length, 0)
+  assert.match(rows[1].textContent, /审查回执.*不应误收卦符.*修复回执 · 第 1 轮.*排除卦符/s)
+  assert.doesNotMatch(rows[1].textContent, /复测通过|已保存完成回执/)
+  api.view = { ...completed, revision: 14, receipts: [] }
+  await pushWorkflow({ request_id: id, stages: [] })
+  assert.doesNotMatch(planAfterFlow(page).textContent, /开发信息|卦符|复测通过/)
+  assert.equal(posts.length, 0)
+})
+
 test('同一任务退出和重返日志窗口时保留各自的展开状态', async (t) => {
   const { page, panel, pushWorkflow } = await openTask(t, unconfirmed)
   await pushWorkflow({ request_id: id, stages: [] }, true)
@@ -354,6 +384,7 @@ test('未收到新事件时按期刷新子任务，旧版本不得覆盖新计�
 
 test('只有日志的请求从空计划更新为唯一一份脱敏摘要，再清空时移除旧内容', async (t) => {
   t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path === '/api/tasks/summaries') return Response.json({})
     assert.equal(path, '/api/tasks')
     return Response.json([])
   })

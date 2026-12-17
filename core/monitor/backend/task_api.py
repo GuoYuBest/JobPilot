@@ -7,6 +7,7 @@ import secrets
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
+from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
 from pydantic import BaseModel
@@ -18,18 +19,22 @@ from core.development import (
     get_development_task,
     list_development_task_ids,
 )
+from core.development.request_summaries import read_request_summaries
 from core.development.task_decisions import DecisionDeniedError, get_decision_actions
 from core.development.task_store import (
     TASK_ID_PATTERN,
     DecisionAction,
     DecisionRecord,
     TaskConflictError,
+    read_task_summaries,
 )
 from core.intent import WorkTask
-from core.intent.task_state import StopReason, TaskPhase, TaskStatus
+from core.intent.plan_execution import _saved_reports
+from core.intent.task_state import StopReason, TaskPhase, TaskState, TaskStatus
 from core.logger import log_event, request_context
 
-TASK_PATH = re.compile(rf"/api/tasks(?:/{TASK_ID_PATTERN}(?:/decisions)?)?")
+TASK_PATH = re.compile(rf"/api/tasks(?:/summaries|/{TASK_ID_PATTERN}(?:/decisions)?)?")
+_logger = logging.getLogger("uvicorn.monitor")
 
 
 class PlannedTask(WorkTask):
@@ -38,8 +43,50 @@ class PlannedTask(WorkTask):
     id: int
 
 
+class TaskReceipt(BaseModel):
+    """保留角色答复原文，按真实调度顺序关联计划编号。"""
+
+    task_id: int
+    kind: Literal["development", "test", "repair", "review"]
+    round: int
+    message: str
+
+
+def _iter_receipts(state: TaskState) -> Iterator[TaskReceipt]:
+    plan = state.breakdown
+    if not plan:
+        return
+    # 旧计划可能交错安排测试和开发。此时按原始调度顺序读，禁止移位。
+    if plan.task_order != plan.developer_ids + plan.test_ids and not state.batches:
+        for original_id, reply in zip(plan.task_order, state.reports, strict=False):
+            yield TaskReceipt(
+                task_id=original_id,
+                kind="test" if original_id in plan.test_ids else "development",
+                round=0,
+                message=reply.message,
+            )
+        return
+    cycle = 0
+    for number, report in _saved_reports(state, plan):
+        if number is not None:
+            yield TaskReceipt(
+                task_id=number,
+                kind="test" if number in plan.test_ids else "repair" if cycle else "development",
+                round=cycle,
+                message=report.message,
+            )
+        elif report.status == "defects":
+            # 总审查无单独任务编号，仅把明确引用开发项的缺陷回执归到对应项。
+            for target in report.repair_ids(plan):
+                yield TaskReceipt(
+                    task_id=target, kind="review", round=cycle, message=report.message
+                )
+        if report.status == "defects":
+            cycle += 1
+
+
 class TaskView(BaseModel):
-    """仅公开核对进度与本次操作所需的字段。不返回对话、回执或完整快照。"""
+    """本机页面可核对任务摘要与子任务回执，不返回对话历史或完整快照。"""
 
     request_id: str
     revision: int
@@ -57,6 +104,8 @@ class TaskView(BaseModel):
     scope: str | None
     acceptance: str | None
     tasks: tuple[PlannedTask, ...]
+    summary: str | None
+    receipts: tuple[TaskReceipt, ...]
     actions: tuple[DecisionAction, ...]
     requires_execution_authorization: bool
     decision_token: str | None
@@ -108,6 +157,15 @@ def create_task_router() -> APIRouter:
                 raise ValueError("任务索引无效")
             return ids
 
+    @router.get("/summaries")
+    def list_summaries() -> dict[str, str]:
+        with _handle_errors():
+            summaries = read_request_summaries()
+            saved, skipped = read_task_summaries()
+            if skipped:
+                _logger.warning("跳过无法核实的任务摘要 | count=%d", skipped)
+            return summaries | saved
+
     @router.get("/{request_id}")
     def read_task(request: Request, request_id: str) -> TaskView:
         with _handle_errors(request_id):
@@ -138,6 +196,8 @@ def create_task_router() -> APIRouter:
                 goal=document.goal if document else None,
                 scope=document.scope if document else None,
                 acceptance=document.acceptance if document else None,
+                summary=task.summary,
+                receipts=tuple(_iter_receipts(state)),
                 tasks=tuple(
                     PlannedTask(id=number, **item.model_dump(by_alias=True))
                     for number, item in enumerate(state.breakdown.tasks, 1)

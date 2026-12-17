@@ -7,13 +7,43 @@ import {
   makeDecision,
   readTask,
   readTaskIds,
+  readTaskSummaries,
   sendDecision,
+  TaskReadError,
   type TaskView,
 } from './task-api.ts'
 import { id, other, plan, timestamp, waiting } from './task-fixtures.ts'
 import { buildTraces, type LogEvent } from './trace.ts'
 
 const signal = new AbortController().signal
+
+test('任务暂时不可用时仅传递 HTTP 状态，不回显错误正文或发送决定', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    assert.equal(path, '/api/tasks/' + id)
+    assert.equal(options.method, undefined)
+    return Response.json({ detail: '禁止显示的错误正文' }, { status: 503 })
+  })
+  await assert.rejects(readTask(id, signal), (error) =>
+    error instanceof TaskReadError && error.status === 503 && !error.message)
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
+test('摘要索引仅同源只读，保留原文并拒绝无效编号和正文', async (t) => {
+  const summary = '修复测试集\n保留格式  '
+  let payload: unknown = { [id]: summary }
+  t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    assert.equal(path, '/api/tasks/summaries')
+    assert.equal(options.signal, signal)
+    assert.equal(options.mode, 'same-origin')
+    assert.equal(options.cache, 'no-store')
+    assert.equal(options.redirect, 'error')
+    assert.equal(options.method, undefined)
+    return Response.json(payload)
+  })
+  assert.deepEqual(await readTaskSummaries(signal), new Map([[id, summary]]))
+  for (payload of [[], null, { short: '标题' }, { [id]: 1 }, { [id]: ' ' }])
+    await assert.rejects(readTaskSummaries(signal))
+})
 
 function log(event: string, fields: Partial<LogEvent> = {}): LogEvent {
   return { event, timestamp, message: event, level: 'INFO', request_id: id, ...fields }
@@ -139,6 +169,12 @@ test('拒绝跨任务、版本、角色、进度、授权、空值与依赖不�
     { completed_ids: [2] },
     { task_id: 4 },
     { repair_rounds: 4 },
+    { summary: {} },
+    { receipts: null },
+    { receipts: [{ task_id: 3, kind: 'development', round: 0, message: '错配' }] },
+    { receipts: [{ task_id: 2, kind: 'unknown', round: 0, message: '种类错误' }] },
+    { receipts: [{ task_id: 2, kind: 'repair', round: 4, message: '轮数错误' }] },
+    { receipts: [{ task_id: 2, kind: 'repair', round: 1, message: ' ' }] },
     { timeline: [{ ...plan.timeline[0], authorized: true }] },
     { tasks: [{ ...plan.tasks[1], dependsOn: [1] }] },
     { tasks: [{ ...plan.tasks[1], role: 'other' }] },

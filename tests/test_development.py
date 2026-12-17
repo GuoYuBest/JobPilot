@@ -48,6 +48,7 @@ from core.development.context_session import (
 from core.development.context_store import ContextStore, get_context_session_id
 from core.development.delivery import DeliveryReceipt, delivery_gap
 from core.development.execution_monitor import run_execution
+from core.development.request_summaries import read_request_summaries, save_request_summary
 from core.development.task_decisions import TaskDecision, apply_task_decision
 from core.development.task_store import TaskConflictError, TaskSession, open_task_store
 from core.intent import ExecutionReport, RequirementDocument, TaskBreakdown
@@ -139,6 +140,22 @@ def _set_replies(cli: Mock, *replies: str) -> None:
         return subprocess.CompletedProcess(args, 0)
 
     cli.side_effect = respond
+
+
+def test_readonly_summary_is_separate_from_tasks_and_logs(
+    cli: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("core.development.request_summaries._LIMIT", 1)
+    assert read_request_summaries() == {}
+    _set_replies(cli, _decision("discussion", Role.BACKEND_DEVELOPER), "仅供讨论")
+    reply = run_development("讨论接口参数")
+    assert reply.request_id and get_development_task(reply.request_id) is None
+    assert read_request_summaries() == {reply.request_id: "分类摘要"}
+    assert "分类摘要" not in (tmp_path / "llm.jsonl").read_text(encoding="utf8")
+    save_request_summary("f" * 32, "最近一条")
+    assert read_request_summaries() == {"f" * 32: "最近一条"}
+    with pytest.raises(ValueError):
+        save_request_summary("bad", "无效编号")
 
 
 _HANDOFF = {
@@ -1014,7 +1031,8 @@ def test_chat_context_resume_keeps_original_boundary_and_request(
         page = client.get(
             f"/api/tasks/{paused.request_id}", headers={"Sec-Fetch-Site": "same-origin"}
         )
-        assert page.status_code == 200 and "private-" not in page.text
+        assert page.status_code == 200 and page.json()["summary"] is None
+        assert "private-" not in page.text and "session_id" not in page.json()
     assert run_development(chat("newer")).status == "routed"
     assert b"private-paused" not in cli.call_args.kwargs["input"]
     cli.reset_mock()
@@ -2723,7 +2741,9 @@ def test_web_decisions_plan_then_authorize_the_same_task_once(
         view = client.get(path).json()
         assert view["question"] == question and view["phase"] == stage
         assert view["actions"] == ["confirm", "supplement", "cancel"]
+        assert view["summary"] == (None if stage == "intent" else "分类摘要")
         assert "private-original" not in str(view)
+        assert not view["receipts"] and "history" not in view
         response = client.post(
             path + "/decisions",
             headers={"X-JobPilot-Decision": view["decision_token"]},
@@ -2795,7 +2815,11 @@ def test_web_decisions_plan_then_authorize_the_same_task_once(
             ("confirm", True),
         ]
         assert client.get("/api/tasks").json() == [result.request_id]
-        assert "private-receipt" not in str(done)
+        assert done["summary"] == "分类摘要"
+        assert done["receipts"] == [
+            {"task_id": 1, "kind": "development", "round": 0, "message": "private-receipt"},
+            {"task_id": 2, "kind": "test", "round": 0, "message": "独立测试通过"},
+        ]
         snapshot = client.get("/api/events")
         assert snapshot.json()["skipped"] == 0
         events = snapshot.json()["events"]
@@ -3355,6 +3379,25 @@ def test_independent_test_and_review_share_rounds_and_retest_all(
     assert saved.state.completed_ids == (1, 2, 3, 4) and saved.state.review
     assert [len(batch.fixes) for batch in saved.state.batches] == [2, 1]
     assert [len(batch.passed_tests) for batch in saved.state.batches] == [1, 2]
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8765") as client:
+        view = client.get(
+            f"/api/tasks/{result.request_id}", headers={"Sec-Fetch-Site": "same-origin"}
+        ).json()
+    assert [(r["task_id"], r["kind"], r["round"], r["message"]) for r in view["receipts"]] == [
+        (1, "development", 0, "接口完成"),
+        (2, "development", 0, "页面完成"),
+        (3, "test", 0, "独立测试通过"),
+        (4, "test", 0, "private-finding"),
+        (1, "repair", 1, "接口修复"),
+        (2, "repair", 1, "页面修复"),
+        (3, "test", 1, "独立测试通过"),
+        (4, "test", 1, "独立测试通过"),
+        (2, "review", 1, "private-finding"),
+        (2, "repair", 2, "再次修复页面"),
+        (3, "test", 2, "独立测试通过"),
+        (4, "test", 2, "独立测试通过"),
+    ]
+    assert "private-bug-" not in str(view) and "private-first-change" not in str(view)
     assert {r: len(v.checks) for r, v in result.reuse_reviews.items()} == {
         backend: 2,
         frontend: 3,

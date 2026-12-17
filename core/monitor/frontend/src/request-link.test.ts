@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { isRequestId, readRequestPin, requestHash, selectTrace } from './request-link.ts'
+import { isRequestId, mergeHistory, readRequestPin, requestHash, selectTrace } from './request-link.ts'
+import { matchesRequest, title } from './labels.ts'
 import { buildTraces } from './trace.ts'
 
 const traces = buildTraces(
@@ -31,6 +32,21 @@ test('切换历史请求重建链接，取消定位后恢复跟随，独立事�
   assert.equal(requestHash(), '')
   assert.equal(readRequestPin(''), undefined)
   assert.equal(selectTrace(traces, readRequestPin(''))?.id, 'task-10')
+})
+
+test('按完整编号展示与检索任务原摘要，无事件时保留摘要，导出事件不变', () => {
+  const trace = traces[0]
+  const text = '恢复 comparison_size 的实际读取'
+  const existing = JSON.stringify(trace)
+  const result = mergeHistory(traces, new Set(['saved']), new Map([[trace.id, text], ['saved', '无日志原文']]))
+  const first = result[0]
+  assert.ok('events' in first)
+  assert.equal(title(first), text)
+  assert.ok(matchesRequest(first, 'comparison_size'))
+  assert.equal(result[1].originalSummary, undefined)
+  assert.equal(result[2].originalSummary, '无日志原文')
+  assert.equal(JSON.stringify(trace), existing)
+  assert.equal(first.events, trace.events)
 })
 
 test('无效、重复或超长的编号不会误选最新请求', () => {

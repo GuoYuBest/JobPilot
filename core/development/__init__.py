@@ -31,6 +31,7 @@ from .chat_request import ChatRequest
 from .codex_model import CHILD_MARKER, CodexChatModel, evaluation_root, in_evaluation
 from .context_session import ContextPersistenceError, load_chat_history, save_chat_reply
 from .context_store import ContextStore
+from .request_summaries import save_request_summary
 from .task_decisions import TaskDecision, apply_task_decision
 from .task_store import (
     DevelopmentTask,
@@ -301,6 +302,13 @@ def _run_development(
                 )
                 if session:
                     _record_result(session, result)
+                if (not session or not session.task.revision) and result.summary.strip():
+                    try:
+                        save_request_summary(request_id, result.summary)
+                    except (OSError, sqlite3.Error, ValueError):
+                        log_event(
+                            "request.summary.failed", "请求摘要保存失败", level=logging.WARNING
+                        )
                 if store and result.status == "routed" and result.intent != "execution":
                     save_chat_reply(store, request_id, result.message)
         except TaskCancelledError:

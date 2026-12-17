@@ -33,7 +33,8 @@ export function History({ traces, count, truncated, current, pinned, select, clo
   }, [current, pinned])
   const search = query.trim().toLowerCase().replace(/^#/, '')
   const matches = traces.filter((t) => {
-    if (!('events' in t)) return !status && ('已保存任务 ' + t.id).includes(search)
+    if (!('events' in t)) return !status &&
+      ('已保存任务 ' + t.id + ' ' + (t.originalSummary ?? '')).toLowerCase().includes(search)
     return (
       matchesRequest(t, search) &&
       (!status ||
@@ -112,10 +113,10 @@ export function History({ traces, count, truncated, current, pinned, select, clo
                   ref={trace.id === current ? selected : undefined}
                   aria-current={trace.id === current}
                   onClick={() => select(trace.id)}
-                  title={trace.id}
+                  title={[trace.originalSummary, trace.id].filter(Boolean).join(' · ')}
                 >
                   <FileText size={16} />
-                  <strong>已保存任务</strong>
+                  <strong>{trace.originalSummary ?? '已保存任务'}</strong>
                   <small>#{trace.id.slice(0, 8)}</small>
                 </button>
               </div>

@@ -10,7 +10,7 @@ export function useTaskRead<T>(
   change?: object | null,
 ) {
   const [data, setData] = useState<T>()
-  const [failed, setFailed] = useState(false)
+  const [failure, setFailure] = useState<{ cause: unknown }>()
   const [loading, setLoading] = useState(true)
   const [version, setVersion] = useState(0)
   function refresh() {
@@ -27,11 +27,11 @@ export function useTaskRead<T>(
         const next = await read(AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]))
         if (controller.signal.aborted) return
         setData(next)
-        setFailed(false)
+        setFailure(undefined)
         delay = typeof intervalMs === 'number' ? intervalMs : intervalMs(next)
-      } catch {
+      } catch (cause) {
         if (controller.signal.aborted) return
-        setFailed(true)
+        setFailure({ cause })
       }
       setLoading(false)
       if (delay) timer = window.setTimeout(update, delay)
@@ -42,5 +42,5 @@ export function useTaskRead<T>(
       window.clearTimeout(timer)
     }
   }, [read, intervalMs, refreshKey, suspended, version, change])
-  return { data, failed, loading, refresh }
+  return { data, failed: !!failure, error: failure?.cause, loading, refresh }
 }

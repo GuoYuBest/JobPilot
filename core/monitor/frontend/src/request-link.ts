@@ -21,17 +21,24 @@ export function requestHash(id?: string): string {
   return id && !id.startsWith('fragment:') ? '#request=' + encodeURIComponent(id) : ''
 }
 
-export type HistoryEntry = Trace | { id: string }
+export type HistoryEntry = Trace | { id: string; originalSummary?: string }
 
 // 仅任务库中存在的编号不伪造事件、时间或调用状态。
-export function mergeHistory(traces: Trace[], ids: ReadonlySet<string>): HistoryEntry[] {
+export function mergeHistory(
+  traces: Trace[], ids: ReadonlySet<string>, summaries?: ReadonlyMap<string, string>,
+): HistoryEntry[] {
   const visible = new Set(traces.map((trace) => trace.id))
-  return [
+  const entries = [
     ...traces,
     ...Array.from(ids)
       .filter((id) => !visible.has(id))
       .map((id) => ({ id })),
   ]
+  // 展示内容独立于事件，不能回写日志或污染导出。
+  return entries.map(entry => {
+    const originalSummary = summaries?.get(entry.id)
+    return originalSummary ? { ...entry, originalSummary } : entry
+  })
 }
 
 export function selectTrace<T extends HistoryEntry>(traces: T[], pin: RequestPin): T | undefined {

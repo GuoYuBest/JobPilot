@@ -27,6 +27,18 @@ export const stopReasons = {
   repair_limit: '已达到三轮修复上限',
 }
 export type DecisionAction = keyof typeof actionNames
+export const receiptKinds = {
+  development: '开发回执',
+  test: '测试回执',
+  repair: '修复回执',
+  review: '审查回执',
+}
+export type TaskReceipt = {
+  task_id: number
+  kind: keyof typeof receiptKinds
+  round: number
+  message: string
+}
 type DecisionRecord = {
   action: DecisionAction
   expected_revision: number
@@ -35,6 +47,8 @@ type DecisionRecord = {
 }
 export type TaskView = {
   request_id: string
+  summary?: string | null
+  receipts?: TaskReceipt[]
   revision: number
   status: keyof typeof taskStatuses
   phase: keyof typeof taskPhases
@@ -61,6 +75,17 @@ function isTaskKey(id: unknown): id is string {
 
 function isAction(value: unknown): value is DecisionAction {
   return typeof value === 'string' && Object.hasOwn(actionNames, value)
+}
+
+function isReceipt(value: unknown, ids: Set<number>): value is TaskReceipt {
+  return (
+    isObject(value) &&
+    isTaskId(value.task_id) && ids.has(value.task_id) &&
+    typeof value.kind === 'string' && Object.hasOwn(receiptKinds, value.kind) &&
+    typeof value.round === 'number' && Number.isSafeInteger(value.round) &&
+    value.round >= 0 && value.round <= 3 &&
+    typeof value.message === 'string' && !!value.message.trim()
+  )
 }
 
 function isDecisionRecord(value: unknown): value is DecisionRecord {
@@ -113,6 +138,9 @@ function isTaskView(value: unknown, id: string): value is TaskView {
     return false
   const ids = new Set(tasks.map((task) => task.id))
   return (
+    (value.summary == null || typeof value.summary === 'string') &&
+    (value.receipts === undefined ||
+      (Array.isArray(value.receipts) && value.receipts.every(row => isReceipt(row, ids)))) &&
     completed_ids.every((number) => ids.has(number)) &&
     new Set(completed_ids).size === completed_ids.length &&
     (task_id === null
@@ -147,10 +175,32 @@ export async function readTaskIds(signal: AbortSignal) {
   return new Set(ids)
 }
 
+export async function readTaskSummaries(signal: AbortSignal): Promise<Map<string, string>> {
+  const response = await fetch('/api/tasks/summaries', { ...readOptions, signal })
+  if (response.status !== 200) throw Error()
+  const data: unknown = await response.json()
+  if (!isObject(data)) throw Error()
+  const summaries = new Map<string, string>()
+  for (const [id, text] of Object.entries(data)) {
+    if (!isTaskKey(id) || typeof text !== 'string' || !text.trim()) throw Error()
+    summaries.set(id, text)
+  }
+  return summaries
+}
+
+export class TaskReadError extends Error {
+  readonly status: number
+
+  constructor(status: number) {
+    super()
+    this.status = status
+  }
+}
+
 export async function readTask(id: string, signal: AbortSignal) {
   if (!isTaskKey(id)) throw Error()
   const response = await fetch('/api/tasks/' + id, { ...readOptions, signal })
-  if (response.status !== 200) throw Error()
+  if (response.status !== 200) throw new TaskReadError(response.status)
   const view: unknown = await response.json()
   if (!isTaskView(view, id)) throw Error()
   return view

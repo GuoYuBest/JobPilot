@@ -10,6 +10,7 @@ import {
   stopReasons,
   taskPhases,
   taskStatuses,
+  TaskReadError,
   type DecisionAction,
   type TaskView,
 } from './task-api'
@@ -246,11 +247,17 @@ export function TaskPanel({ id, connection, pin, trace, children, snapshot }: Pr
       {(loading || submitting) && <div role="status">{submitting ? '正在提交决定…' : '正在核对原任务…'}</div>}
       {failed && (
         <div role="alert" className="notice">
-          任务读取失败，当前状态无法核实。请重新读取后再操作。
+          任务读取失败，当前状态无法核实。
+          {snapshot.error instanceof TaskReadError && snapshot.error.status === 503
+            ? '服务暂时无法读取任务记录（503）。请检查服务版本和任务库，页面会自动重读。'
+            : '请重新读取后再操作。'}
         </div>
       )}
       {task && (
         <>
+          {!trace && task.summary && (
+            <div className="task-text"><strong>请求摘要</strong>{'\n'}{task.summary}</div>
+          )}
           {task.question && (
             <div className="task-text question">
               <strong>待确认问题与方案</strong>

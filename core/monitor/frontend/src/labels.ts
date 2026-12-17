@@ -79,6 +79,7 @@ export function tokens(item: Step | Trace) {
     : (item.inputTokens ?? 0) + (item.outputTokens ?? 0)
 }
 export function title(t: Trace) {
+  if (t.originalSummary) return t.originalSummary
   if (t.requestSummary) return t.requestSummary
   if (t.calledRoles.length) return roleList(t.calledRoles) + ' · ' + intentName(t.intent)
   if (t.candidateRoles.length) return '候选 ' + roleList(t.candidateRoles) + ' · ' + intentName(t.intent)
@@ -146,7 +147,7 @@ export function callLabel(step: Step) {
 export function stepCaption(step: Step, trace: Trace) {
   switch (step.kind) {
     case 'request':
-      return trace.requestSummary ?? '未记录摘要'
+      return trace.originalSummary ?? trace.requestSummary ?? '未记录摘要'
     case 'intent':
       return (trace.intent ? intentName(trace.intent) : '意图未记录') + ' · 候选 ' + roleList(trace.candidateRoles)
     case 'agent': {
@@ -180,6 +181,7 @@ export function logMessage(e: LogEvent, trace: Trace, owner?: Step) {
   const intent = e.intent ? intentName(e.intent) : '意图未记录'
   switch (e.event) {
     case 'request.started':
+      if (trace.originalSummary) return '请求开始 · 请求摘要 ' + trace.originalSummary
       return '请求开始 · ' + (e.request_summary ? '脱敏摘要 ' + e.request_summary : '未记录摘要')
     case 'intent.matched':
       return intent + ' · 候选角色 ' + role

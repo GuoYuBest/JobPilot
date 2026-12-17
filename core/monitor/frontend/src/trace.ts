@@ -54,6 +54,7 @@ export type Trace = Timeline & {
   entry?: LogEvent['entry']
   idleSince?: string
   requestSummary?: string
+  originalSummary?: string
   status?: string
   intent?: string
   // 全部出现过的角色仅用于检索，候选和调用分别以对应事件为准。

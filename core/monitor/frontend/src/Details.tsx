@@ -80,8 +80,8 @@ export function RequestOverview({ trace }: { trace: Trace }) {
   return (
     <dl className="request-facts" aria-label="请求概览">
       <div>
-        <dt>脱敏摘要</dt>
-        <dd>{trace.requestSummary ?? '未记录'}</dd>
+        <dt>{trace.originalSummary ? '请求摘要' : '日志摘要'}</dt>
+        <dd>{trace.originalSummary ?? trace.requestSummary ?? '未记录'}</dd>
       </div>
       <div>
         <dt>意图</dt>
@@ -265,8 +265,8 @@ export function Details({ trace, step, seeLogs, workflow, task }: {
           )}
           {step.kind === 'request' && (
             <>
-              <dt>脱敏摘要</dt>
-              <dd>{trace.requestSummary ?? '未记录'}</dd>
+              <dt>{trace.originalSummary ? '请求摘要' : '日志摘要'}</dt>
+              <dd>{trace.originalSummary ?? trace.requestSummary ?? '未记录'}</dd>
               <dt>请求 ID</dt>
               <dd>
                 <CopyId id={trace.id} />
