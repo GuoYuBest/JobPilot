@@ -1,17 +1,16 @@
 """从项目内固定题库提取真实 Python 定义，标准答案只由评分端使用。"""
 
-import ast
 import re
-from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from core.file_snapshot import read_snapshot
+from core.roles.code_index import Symbol as Symbol
+from core.roles.code_index import parse_symbols
 from core.roles.project_ranking import _bm25, _words
-
-from .backend.json_snapshot import read_snapshot
 
 _ROOT = Path(__file__).resolve().parents[2]
 BANKS = ("monitor", "workflow", "backend")
@@ -57,53 +56,11 @@ class Bank(BaseModel):
         return self
 
 
-@dataclass(frozen=True)
-class Symbol:
-    name: str
-    start: int
-    end: int
-    code: str
-    card: str
-
-
 def _source_index(path: str) -> dict[str, Symbol]:
     if not re.fullmatch(r"(?:core|backend)/(?:\w+/)*\w+\.py", path, re.ASCII):
         raise ValueError("仅限仓库内指定的 Python 源码")
-    source = read_snapshot(_ROOT / path, 1024**2).decode("utf-8-sig").replace("\r\n", "\n")
-    lines = source.split("\n")
-    result: dict[str, Symbol] = {}
-    repeated: set[str] = set()
-
-    def visit(nodes: list[ast.stmt], prefix: str) -> None:
-        for node in nodes:
-            if not isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
-                continue
-            key = prefix + node.name
-            if key in result:
-                repeated.add(key)
-            start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
-            end = node.end_lineno
-            if end is None:
-                raise ValueError("未取得符号范围")
-            doc = " ".join((ast.get_docstring(node) or "").split())[:55]
-            if isinstance(node, ast.ClassDef):
-                signature = "class"
-                visit(node.body, key + ".")
-            else:
-                args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
-                signature = (
-                    "(" + ",".join(a.arg for a in args if a.arg not in {"self", "cls"})[:65] + ")"
-                )
-            result[key] = Symbol(
-                key,
-                start,
-                end,
-                "\n".join(lines[start - 1 : end]),
-                f"{key} {signature} {doc}".strip(),
-            )
-
-    visit(ast.parse(source).body, path + ":")
-    return {k: v for k, v in result.items() if k not in repeated}
+    source = read_snapshot(_ROOT / path, 1024**2).decode("utf-8-sig")
+    return parse_symbols(path, source)
 
 
 def load_bank(name: str) -> tuple[Bank, list[Symbol]]:

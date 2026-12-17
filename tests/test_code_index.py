@@ -1,0 +1,122 @@
+"""离线验证源码索引的范围、静态引用和歧义处理。"""
+
+import pytest
+
+from core.roles.code_index import Symbol, parse_symbols
+
+
+def test_source_ranges_and_cards_never_require_imports() -> None:
+    source = (
+        "raise RuntimeError('do not execute')\r\n"
+        "class Worker:\r\n"
+        "    @unknown\r\n"
+        "    async def read(self, a, /, *, b):\r\n"
+        '        """读取   结果"""\r\n'
+        "        return a + b\r\n"
+        "# end\r\n"
+    )
+    rows = parse_symbols("pkg/x.py", source)
+    key = "pkg/x.py:Worker.read"
+    assert rows[key] == Symbol(
+        key, 3, 6, "\n".join(source.splitlines()[2:6]), f"{key} (a,b) 读取 结果"
+    )
+    assert rows["pkg/x.py:Worker"].card == "pkg/x.py:Worker class"
+    assert parse_symbols("pkg/x.py", "a = 0") == {}
+    with pytest.raises(SyntaxError):
+        parse_symbols("pkg/x.py", "def broken(")
+
+
+def test_imports_owners_and_direct_references() -> None:
+    rows = parse_symbols(
+        "pkg/tasks/job.py",
+        """
+import pkg.store
+import extra.api as api
+from ..base import Base
+from . import checks as verify
+from .events import Event as E
+from pkg.auth import allow as guard
+
+def local(): pass
+
+class Job(Base):
+    @guard
+    async def run(self, event: E):
+        self.check()
+        await api.push(event.read())
+        pkg.store.save(local())
+
+    @classmethod
+    def start(cls):
+        cls.check()
+        Job.stop()
+
+    def check(self):
+        verify.check()
+
+    def stop(self): pass
+""",
+    )
+    job = "pkg/tasks/job.py:Job"
+    assert rows[job + ".run"].refs == {
+        job + ".check",
+        "pkg/auth.py:allow",
+        "pkg/tasks/events.py:Event",
+        "pkg/tasks/events.py:Event.read",
+        "extra/api.py:push",
+        "pkg/store.py:save",
+        "pkg/tasks/job.py:local",
+    }
+    assert rows[job + ".start"].refs == {job + ".check", job + ".stop", job}
+    assert rows[job + ".check"].refs == {"pkg/tasks/checks.py:check"}
+    assert {"pkg/base.py:Base", "pkg/tasks/checks.py:check"} <= rows[job].refs
+    assert job not in rows[job].refs
+
+
+def test_ambiguous_definitions_shadowing_and_dynamic_calls() -> None:
+    rows = parse_symbols(
+        "pkg/x.py",
+        """
+from .a import read
+from .a import save
+from .b import save
+from .a import load
+load = other
+
+def twice(): pass
+def twice(): pass
+class Dup:
+    def one(self): pass
+class Dup:
+    def two(self): pass
+
+def run(read):
+    twice()
+    read()
+    save()
+    load()
+
+class Worker:
+    def check(self): pass
+    @staticmethod
+    def static(self):
+        self.check()
+    def dynamic(self, other):
+        other.check()
+        getattr(self, 'check')()
+        read = other
+        read()
+    def rebound(self, other):
+        self = other
+        self.check()
+""",
+    )
+    assert set(rows) == {
+        "pkg/x.py:run",
+        "pkg/x.py:Worker",
+        "pkg/x.py:Worker.check",
+        "pkg/x.py:Worker.static",
+        "pkg/x.py:Worker.dynamic",
+        "pkg/x.py:Worker.rebound",
+    }
+    assert all(not row.refs for row in rows.values())

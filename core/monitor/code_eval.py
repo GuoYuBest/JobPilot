@@ -1,7 +1,8 @@
-"""用 LangSmith 离线评测本机模型的代码定位和源码阅读能力。"""
+"""用 LangSmith 离线比较静态代码定位，或评测本机模型的代码定位和阅读能力。"""
 
 import argparse
 import json
+from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -19,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from backend.config import get_assist_llm, get_settings
 from backend.config.settings import LlmSettings
 from backend.llm import LocalLlm, open_llm
+from core.roles import code_search
 
 from .backend.quiz_models import Question
 from .code_cases import BANKS, Bank, Reading, Search, Symbol, lexical_search, load_bank
@@ -35,6 +37,7 @@ _SEARCH = (
     "别加入仅主题相似或明确排除的项。每行给出编号、路径、符号、参数名或类标记及可用文档摘要。"
 )
 _LETTERS = "ABCD"
+_OUTPUT = Path(__file__).resolve().parents[2] / "output/tests"
 
 
 class Selection(BaseModel):
@@ -102,10 +105,52 @@ def _predict(
     return Prediction([order[i - 1].name for i in ids], elapsed)
 
 
-def _baseline(item: Search, symbols: list[Symbol], cards: bool) -> Prediction:
+def _locate(query: str, symbols: list[Symbol], strategy: str) -> Prediction:
     start = perf_counter()
-    ids = lexical_search(item.question, symbols, cards=cards)
-    return Prediction([symbols[i - 1].name for i in ids], round((perf_counter() - start) * 1000))
+    if strategy == "static":
+        selected = [s.name for s in code_search.rank_symbols(query, symbols, limit=3)]
+    else:
+        ids = lexical_search(query, symbols, cards=strategy == "ast")
+        if any(i < 1 or i > len(symbols) for i in ids):
+            raise ValueError("检索返回越界的位置编号")
+        selected = [symbols[i - 1].name for i in ids]
+    if (
+        len(selected) > 3
+        or len(set(selected)) != len(selected)
+        or not set(selected) <= {s.name for s in symbols}
+    ):
+        raise ValueError("检索返回超出限制、重复或未知的位置")
+    return Prediction(selected, round((perf_counter() - start) * 1000))
+
+
+def _search_counts(
+    cases: list[Search], predictions: dict[str, Prediction], symbols: list[Symbol]
+) -> Counter[str]:
+    lengths = {s.name: len(s.code) for s in symbols}
+    counts: Counter[str] = Counter()
+    for item in cases:
+        required = set(item.expected)
+        selected = set(predictions[item.id].selected)
+        counts.update(
+            cases=1,
+            hits=len(required & selected),
+            required=len(required),
+            selected=len(selected),
+            selected_chars=sum(lengths[key] for key in selected),
+            positives=int(bool(required)),
+            complete=int(bool(required) and required <= selected),
+            exact=int(required == selected),
+            correct_empty=int(not required and not selected),
+        )
+    return counts
+
+
+def _summary(counts: Counter[str]) -> dict[str, int | float | None]:
+    return {
+        **counts,
+        "recall": counts["hits"] / counts["required"] if counts["required"] else None,
+        "precision": counts["hits"] / counts["selected"] if counts["selected"] else None,
+    }
 
 
 def _expected(item: Search | Reading) -> list[str]:
@@ -163,11 +208,15 @@ def score_batch(
     return rows
 
 
-def export_examples(name: str, bank: Bank, symbols: list[Symbol]) -> list[str]:
+def export_examples(
+    name: str, bank: Bank, symbols: list[Symbol], *, static_only: bool = False
+) -> list[str]:
     """本机复盘题集。按代码引用绑定源码，不把标准答案混进输入。"""
     index = {s.name: s for s in symbols}
     rows = []
-    items: list[Search | Reading] = [*bank.cases, *bank.reading]
+    items: list[Search | Reading] = list(bank.cases)
+    if not static_only:
+        items.extend(bank.reading)
     for item in items:
         inputs: dict[str, object] = {"question": item.question}
         if isinstance(item, Reading):
@@ -188,19 +237,32 @@ def export_examples(name: str, bank: Bank, symbols: list[Symbol]) -> list[str]:
 
 
 def _evaluate(
-    client: Client, llm: LocalLlm, name: str, budget: int, bank: Bank, symbols: list[Symbol]
+    client: Client,
+    llm: LocalLlm | None,
+    name: str,
+    budget: int,
+    bank: Bank,
+    symbols: list[Symbol],
+    *,
+    totals: dict[str, Counter[str]] | None = None,
 ) -> dict[str, object]:
-    items: list[Search | Reading] = [*bank.cases, *bank.reading]
     outputs: dict[str, list[dict[str, object]]] = {}
-    for key, cards in (("source", False), ("ast", True)):
-        ranked = {q.id: _baseline(q, symbols, cards) for q in bank.cases}
+    summary = {}
+    for key in ("source", "ast", "static") if llm is None else ("source", "ast"):
+        ranked = {q.id: _locate(q.question, symbols, key) for q in bank.cases}
         outputs[key] = score_batch(client, f"{name}-{key}", list(bank.cases), ranked)
-    for key, reverse in (("gemma", False), ("reverse", True)):
-        answers = {}
-        for item in items:
-            answers[item.id] = _predict(llm, item, symbols, reverse, budget)
-            print(name, key, item.id, answers[item.id].elapsed_ms, "ms", flush=True)
-        outputs[key] = score_batch(client, f"{name}-{key}", items, answers)
+        if totals is not None:
+            counts = _search_counts(bank.cases, ranked, symbols)
+            totals.setdefault(key, Counter()).update(counts)
+            summary[key] = _summary(counts)
+    if llm is not None:
+        items: list[Search | Reading] = [*bank.cases, *bank.reading]
+        for key, reverse in (("gemma", False), ("reverse", True)):
+            answers = {}
+            for item in items:
+                answers[item.id] = _predict(llm, item, symbols, reverse, budget)
+                print(name, key, item.id, answers[item.id].elapsed_ms, "ms", flush=True)
+            outputs[key] = score_batch(client, f"{name}-{key}", items, answers)
     return {
         "bank": bank.model_dump(),
         "catalog": [
@@ -214,28 +276,19 @@ def _evaluate(
             for s in symbols
         ],
         "results": outputs,
+        **({"summary": summary, "skipped_reading": len(bank.reading)} if llm is None else {}),
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int)
-    args = parser.parse_args()
-    if args.port is not None and not 1 <= args.port <= 65535:
-        parser.error("端口须在 1 到 65535 之间")
-    if get_debug() or get_verbose():
-        raise RuntimeError("请关闭 LangChain 调试及详细输出")
+def _model_run(port: int | None, banks: dict[str, tuple[Bank, list[Symbol]]]) -> dict[str, object]:
     settings = get_settings()
     config = get_assist_llm("retrieval")
     updates: dict[str, object] = {"temperature": 0.0}
-    if args.port is not None:
-        updates["base_url"] = f"http://127.0.0.1:{args.port}/"
+    if port is not None:
+        updates["base_url"] = f"http://127.0.0.1:{port}/"
     config = LlmSettings.model_validate({**config.model_dump(), **updates})
     model = config.require_ollama()
     digest = _local_digest(config)
-    start = datetime.now(UTC)
-    banks = {name: load_bank(name) for name in BANKS}
-    examples = [row for name, data in banks.items() for row in export_examples(name, *data)]
     with local_client() as client, open_llm(settings.model_copy(update={"llm": config})) as llm:
         results = {
             name: _evaluate(client, llm, name, config.num_ctx, *data)
@@ -243,20 +296,51 @@ def main() -> None:
         }
     if _local_digest(config) != digest:
         raise RuntimeError("模型已更换，无法完成评测")
-    report = {
+    return {
         "model": model,
         "digest": digest,
-        "started": start.isoformat(),
-        "langsmith": version("langsmith"),
         "temperature": config.temperature,
         "num_ctx": config.num_ctx,
         "banks": results,
     }
-    folder = (
-        Path(__file__).resolve().parents[2]
-        / "output/tests"
-        / f"code-{start:%Y%m%d}-{uuid4().hex[:8]}"
-    )
+
+
+def _static_run(banks: dict[str, tuple[Bank, list[Symbol]]]) -> dict[str, object]:
+    totals: dict[str, Counter[str]] = {}
+    with local_client() as client:
+        results = {
+            name: _evaluate(client, None, name, 0, *data, totals=totals)
+            for name, data in banks.items()
+        }
+    return {
+        "mode": "static",
+        "model": None,
+        "skipped_reading": sum(len(bank.reading) for bank, _ in banks.values()),
+        "summary": {key: _summary(counts) for key, counts in totals.items()},
+        "banks": results,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--port", type=int)
+    mode.add_argument("--static-only", action="store_true", help="仅评测静态定位，不调用模型")
+    args = parser.parse_args()
+    if args.port is not None and not 1 <= args.port <= 65535:
+        parser.error("端口须在 1 到 65535 之间")
+    if get_debug() or get_verbose():
+        raise RuntimeError("请关闭 LangChain 调试及详细输出")
+    start = datetime.now(UTC)
+    banks = {name: load_bank(name) for name in BANKS}
+    examples = [
+        row
+        for name, data in banks.items()
+        for row in export_examples(name, *data, static_only=args.static_only)
+    ]
+    report = _static_run(banks) if args.static_only else _model_run(args.port, banks)
+    report.update(started=start.isoformat(), langsmith=version("langsmith"))
+    folder = _OUTPUT / f"code-{start:%Y%m%d}-{uuid4().hex[:8]}"
     folder.mkdir(parents=True)
     (folder / "dataset.jsonl").write_text("\n".join(examples) + "\n", encoding="utf8")
     (folder / "report.json").write_text(

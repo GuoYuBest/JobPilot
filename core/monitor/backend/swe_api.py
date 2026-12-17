@@ -21,11 +21,11 @@ from core.development.swe_tools import (
     response_stage,
 )
 from core.development.task_store import TASK_ID_PATTERN
+from core.file_snapshot import read_snapshot
 from core.logger.command_labels import is_command_action
 from core.roles import Role
 
 from .json_body import parse_unique_json
-from .json_snapshot import read_snapshot
 
 SWE_PATH = "/api/swe"
 SWE_HISTORY_PATH = "/api/swe/history"

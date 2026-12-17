@@ -24,6 +24,7 @@ from pydantic import Field
 
 from core.logger import log_chain_end, log_chain_start, log_event
 
+from .code_search import code_guidance
 from .project_context import ProjectContext, load_project_documents
 from .role_prompts import Role, role_instructions
 
@@ -79,6 +80,8 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
         phase = ensure_config().get("configurable", {}).get("jobpilot_phase")
         instructions = role_instructions(role, phase)
         if context.workbench:
+            if hint := code_guidance(context.root, phase):
+                references.append(hint)
             instructions += (
                 "\n工作台架构仅参考 core/ARCHITECTURE.md，缺失时说明缺口，不改读根架构。"
                 "通用测试与验收资料仅按所附章节或相关用例定向核实，不整篇读取混合资料。"

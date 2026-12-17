@@ -62,6 +62,8 @@ _MESSAGES = {
     "chain.failed": "链执行失败",
     "context.summarized": "开发上下文摘要已保存",
     "retrieval.extracted": "检索词提取完成",
+    "retrieval.static": "已提供静态定位候选",
+    "retrieval.static_failed": "静态定位不可用，按原范围核实",
     "retrieval.fallback": "本机提词失败，使用原文检索",
     "retrieval.lexical": "语义检索不可用，保留词项排序",
     "retrieval.hybrid": "精排不可用，保留联合排序",

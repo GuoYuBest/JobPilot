@@ -120,6 +120,10 @@ uv run --locked python -m core.monitor
 
 ## 本地代码理解与定位评测
 
+只比较**静态代码定位**时，在仓库根目录运行 `uv run --locked python -m core.monitor.code_eval --static-only`。该模式只执行 30 道检索题，不读取模型配置、不探测 Ollama、不推理，不能与 `--port` 同用。使用同批固定候选与题面分别运行源码 BM25（`source`）、目录 BM25（`ast`）及[静态依赖与关键词排序](../roles/code_search.py)（`static`）。每题可留空，最多三项。LangSmith 在本地核对 90 份逐题结果。未执行的阅读题按 `skipped_reading` 单列，JSONL 仅导出检索题。
+
+静态报告的 `summary` 按全体题目合计，各题库的同名字段单独汇总。召回率为命中的必需位置数除以必需位置总数，精确率以选中位置总数为分母，分母为零时记为 `null`。`complete` 只统计非空正例中找全必需位置的题数，允许多选。`exact` 包含无匹配题，要求集合完全一致。`selected_chars` 逐题累计入选定义的源码字符数，同一位置跨题重复计。复用原有题集加载、BM25、`score_batch` 与 `verify_quiz_scores`。LangSmith 的逐题分数不含位置与源码长度，因此用 `Counter` 汇总已核验的结果。任务中断或候选越界时不发布成绩。
+
 这套专项评测与 SWE 开发判分、网页答卷分开存放。在仓库根目录运行 `uv run --locked python -m core.monitor.code_eval`，可用 `--port` 指向另一台本机回环实例。须先按[本机准备](../../backend/llm/README.md#本机准备)关闭 Ollama 云功能并安装已配置的检索模型。运行前后核对服务状态和模型摘要。仅本次设温度为零，不改变工作台配置。完整运行包含 84 次本机推理，无 Codex 或开发角色调用。
 
 | 题库 | 检索 | 阅读 | 主题 |

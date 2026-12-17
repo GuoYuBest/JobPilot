@@ -12,9 +12,9 @@ from uuid import uuid4
 
 from backend.config import get_development_settings
 from core.development.codex_model import configured_codex_model
+from core.file_snapshot import read_snapshot
 from core.logger.llm_log import get_llm_log_directory
 
-from .backend.json_snapshot import read_snapshot
 from .backend.swe_api import (
     _REPORT_BYTES,
     ARCHIVE_PREFIX,

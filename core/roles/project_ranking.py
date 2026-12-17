@@ -18,6 +18,7 @@ from core.logger import log_event
 from .query_features import extract_features
 
 if TYPE_CHECKING:
+    from .code_index import Symbol
     from .semantic_rank import SemanticRanker
 
 # 高频环境、交付和格式词不能单独决定主题。
@@ -74,6 +75,7 @@ class _Ranking:
         self.lock = Lock()
         self.features: tuple[str, ...] | None = None
         self.ranker: SemanticRanker | None = None
+        self.source_cache: dict[str, tuple[bytes, list[Symbol]]] = {}
         self.cache: dict[bytes, frozenset[int]] = {}
 
     def _features(self) -> tuple[str, ...]:
@@ -93,7 +95,7 @@ class _Ranking:
         return self.features
 
     def _refine(self, query: str, texts: list[str], scores: dict[int, float]) -> None:
-        if self.mode == "gemma":
+        if self.mode in ("gemma", "static"):
             return
         try:
             if self.ranker is None:
@@ -128,7 +130,7 @@ class _Ranking:
         query = terms - _NOISE
         if not query:
             return frozenset()
-        features = self._features()
+        features = () if self.mode == "static" else self._features()
         focus = _words(" ".join(features)) & query
         identifiers = _words(" ".join(_FILENAME.findall(self.text.casefold()))) & query
         key = sha256(repr((sorted(query), sections)).encode()).digest()

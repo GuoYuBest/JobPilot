@@ -1,12 +1,14 @@
 # 测试与验收
 
-[SWE 判分](test_swe_eval.py)、[只读接口](test_swe_api.py)、[临时会话](test_swe_driver.py)和[分阶段计量](test_swe_usage.py)使用模拟数据。运行 `uv run --locked pytest tests/test_swe*.py` 时请使用支持通配展开的终端，或使用 `uv run --locked pytest tests -k swe`。
+[静态定位](test_code_search.py)、[索引](test_code_index.py)、[核分](test_code_eval.py)离线验证。
 
-本目录存放自动化测试和业务验收场景。[数据库测试](test_qdrant_store.py)使用 Qdrant 内存集合和临时磁盘目录，LangChain 测试使用确定性的模拟嵌入。无需启动服务或配置模型密钥。
+[SWE 判分](test_swe_eval.py)、[只读接口](test_swe_api.py)、[临时会话](test_swe_driver.py)和[分阶段计量](test_swe_usage.py)使用模拟数据。运行 `uv run --locked pytest tests -k swe`。
+
+[数据库测试](test_qdrant_store.py)使用 Qdrant 内存集合、临时磁盘及 LangChain 模拟嵌入，无需服务或密钥。
 
 ## 测试临时目录
 
-Windows 工作台子角色带有 `JOBPILOT_CODEX_CHILD=1`。该进程只使用项目内测试目录，优先 `output/temp/`，已有目录拒绝写入时改用 `output/tests/`。使用随机名称实际创建并移除空目录，避免 Windows 把权限错误当成重名反复尝试。仅在这次 pytest 随机临时目录内，通过 `pytest.MonkeyPatch` 让 Windows 的新建目录继承父目录权限，避免 Python 的仅属主权限阻止受限进程读写自建的虚构数据。退出时还原。不会修改现有文件权限、角色权限或用户配置。使用 `-p no:cacheprovider` 避免项目缓存目录的额外写入。
+Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。优先 `output/temp/`，拒写时用 `output/tests/`。随机创建并移除空目录探测权限，避免将拒写当作重名反复尝试。用 `pytest.MonkeyPatch` 让本次 pytest 随机目录内的新目录继承父权限，避免 Python 仅属主权限阻止受限进程读写自建数据。退出还原，不改既有文件、角色权限或用户配置。用 `-p no:cacheprovider` 避免缓存写入。
 
 [conftest.py](conftest.py) 复用 pytest 的临时路径工厂和退出清理钩子，配合标准库 `TemporaryDirectory`。LangChain 回调仅覆盖模型链，不能管理整个测试进程。普通测试默认在系统临时目录的 `JobPilot/` 下独立运行，受限时改用 `output/temp/`，两处都不可写就停止。通过和失败退出均清理本次目录，清理失败报告路径。强制终止可能留下文件，禁止按名称批量删除历史目录。
 

@@ -2,7 +2,7 @@
   "symbols": [
     "core/monitor/backend/json_body.py:parse_unique_json",
     "core/monitor/backend/json_body.py:read_json_body",
-    "core/monitor/backend/json_snapshot.py:read_snapshot",
+    "core/file_snapshot.py:read_snapshot",
     "core/monitor/backend/quiz_api.py:DeleteComparisonModelInput",
     "core/monitor/backend/quiz_api.py:JudgeInput",
     "core/monitor/backend/quiz_api.py:_delete_input",
@@ -103,7 +103,7 @@
       "expected": [
         "core/monitor/backend/swe_api.py:read_swe_history",
         "core/monitor/backend/swe_api.py:load_report",
-        "core/monitor/backend/json_snapshot.py:read_snapshot"
+        "core/file_snapshot.py:read_snapshot"
       ],
       "reason": "历史枚举逐文件处理异常，单份报告加载器解码并校验报告模型，底层快照读取函数核对路径、文件身份、链接数和实际读取大小。"
     },

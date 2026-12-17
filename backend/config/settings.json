@@ -47,7 +47,7 @@
   "development": {
     "enabled": true,
     "auto_route": false,
-    "project_retrieval": "gemma",
+    "project_retrieval": "static",
     "codex_executable": "codex",
     "intent_model": null,
     "role_model": null,

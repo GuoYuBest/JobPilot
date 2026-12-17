@@ -1,0 +1,171 @@
+"""在已授权的候选定义中按原文、符号名和直接引用定位，不解析模型给出的路径。"""
+
+import logging
+import re
+import sqlite3
+import subprocess
+from hashlib import sha256
+from pathlib import Path
+from time import perf_counter
+
+from core.file_snapshot import read_snapshot
+from core.logger import log_event
+
+from .code_index import Symbol, parse_symbols
+from .project_ranking import _NEGATIVE, _TARGET, _bm25, _scope, _words
+
+_IDENTIFIER = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", re.ASCII)
+_EXCLUDE = re.compile(r"(?:不看|不查|不找|不选|不追踪|不涉及|排除|无需|忽略以下|禁止)[^。；;\n]*")
+_GENERIC = set("定位 实现 逻辑 找出 需要 候选 直接 函数 只找 只看 只选 相关 处理 负责 哪里".split())
+_RESTRICTED = re.compile(
+    r"禁|未授权|未经授权|未获授权|无权|示例|举例|假设|例如|\b(?:don['’]t|never|avoid|forbid|without)\b"
+)
+_READ_LIMIT = re.compile(
+    r"(?:禁|不|勿|别|无权|避免|无需|未授权)(?:止|得|要|能|可|允许|可以|直接|再|\s)*"
+    r"(?:读|查阅|查看|打开|访问|扫描|检索|分析)|"
+    r"\b(?:don['’]t|never|avoid|no|not|without)\s+(?:read|open|access|inspect|scan)"
+)
+_LIST_HEADER = re.compile(
+    r"(?:禁止|严禁|请勿|不得|不要|示例|例如|举例|\b(?:exclude|skip|example|never)\b)"
+    r"[^，,。；;！？!?\n:：]{0,24}[:：]"
+)
+_MODULES = (
+    "core/monitor/backend",
+    "core/monitor",
+    "core/roles",
+    "core/intent",
+    "core/development",
+    "core/logger",
+)
+_SOURCE = re.compile(
+    r"(?<![\w./:\-])(?:" + "|".join(map(re.escape, _MODULES)) + r")/[A-Za-z_]\w*\.py(?![\w./:\-])",
+    re.ASCII | re.IGNORECASE,
+)
+
+
+def _overlap(a: Symbol, b: Symbol) -> bool:
+    return (
+        a.name.partition(":")[0] == b.name.partition(":")[0]
+        and a.start <= b.end
+        and b.start <= a.end
+    )
+
+
+def rank_symbols(query: str, symbols: list[Symbol], *, limit: int = 3) -> list[Symbol]:
+    """关键词命中提供起点，直接依赖和调用者仅在同批候选中加权。"""
+    if not symbols or limit < 1:
+        return []
+    # 保留模块名之外的限定符号和下划线，不将文件名误当成符号。
+    query = _SOURCE.sub("", _EXCLUDE.sub("", query.replace("\\", "/")))
+    names = {
+        word for word in _IDENTIFIER.findall(query) if not word.endswith(".py") and len(word) > 1
+    }
+    rows = [_words(s.name.partition(":")[2] + "\n" + s.code) for s in symbols]
+    terms = {w for w in (_words(query) - _GENERIC) & set().union(*rows) if "的" not in w}
+    scores = _bm25(terms, rows) if 0 < len(terms) <= 256 else {}
+    peak = max(scores.values(), default=1.0)
+    base: dict[str, float] = {}
+    base_names = {s.name.partition(":")[2].rsplit(".", 1)[-1] for s in symbols}
+    for i, symbol in enumerate(symbols):
+        _, _, qualified = symbol.name.partition(":")
+        leaf = qualified.rsplit(".", 1)[-1]
+        exact = 2.0 if qualified in names else 1.5 if leaf in names else 0.0
+        identifiers = set(_IDENTIFIER.findall(symbol.code.replace(".", " ")))
+        match = any("_" in word and word in identifiers for word in names - base_names)
+        lexical = scores.get(i, 0.0) / peak if len(terms) >= 2 else 0.0
+        base[symbol.name] = lexical + (exact or float(match))
+    # 只扩展一跳，关联奖励不累加，避免通用工具因引用多而淹没目标。
+    boosted = base.copy()
+    for symbol in symbols:
+        for target in symbol.refs & base.keys():
+            boosted[target] = max(boosted[target], base[target] + 0.6 * base[symbol.name])
+            if base[symbol.name]:
+                boosted[symbol.name] = max(
+                    boosted[symbol.name], base[symbol.name] + 0.5 * base[target]
+                )
+    selected: list[Symbol] = []
+    cutoff = 0.4 * max(boosted.values())
+    for symbol in sorted(symbols, key=lambda s: (-boosted[s.name], s.name)):
+        if boosted[symbol.name] <= 0 or boosted[symbol.name] < cutoff:
+            break
+        if not any(_overlap(symbol, other) for other in selected):
+            selected.append(symbol)
+        if len(selected) == limit:
+            break
+    return selected
+
+
+def _target_paths(root: Path, text: str) -> list[str]:
+    text = text.replace("\\", "/").casefold()
+    # 否定清单或限制读取的指代可能跨句，无法证明目标时放弃整个提示。
+    if _READ_LIMIT.search(text) or _LIST_HEADER.search(text):
+        return []
+    positive: set[str] = set()
+    excluded: set[str] = set()
+    for clause in re.split(r"[，,。；;！？!?\r\n]", text):
+        paths = _SOURCE.findall(clause)
+        if _NEGATIVE.search(clause) or _RESTRICTED.search(clause):
+            excluded.update(paths)
+        elif _TARGET.search(clause):
+            positive.update(paths)
+    wanted = positive - excluded
+    if not 1 <= len(wanted) <= 4 or not (root / ".git").exists():
+        return []
+    # 路径仅来自宿主项目的 Git 清单，用户和角色不能构造打开路径。
+    tracked = (
+        subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "ls-files", "-z", "--", *_MODULES],
+            cwd=root,
+            capture_output=True,
+            timeout=4,
+            check=True,
+        )
+        .stdout.decode()
+        .split("\0")
+    )
+    matches = [name for name in tracked if name.casefold() in wanted]
+    return matches if len(matches) == len({p.casefold() for p in matches}) else []
+
+
+def code_guidance(root: Path, phase: str | None) -> str | None:
+    """只返回候选坐标。每轮角色调用都重新核实文件身份与内容。"""
+    ranking = _scope.get()
+    if (
+        ranking is None
+        or ranking.mode != "static"
+        or phase not in ("document", "task", "repair", "test", "review")
+    ):
+        return None
+    with ranking.lock:
+        start = perf_counter()
+        try:
+            symbols: list[Symbol] = []
+            for name in _target_paths(root, ranking.text):
+                raw = read_snapshot(root / name, 256 * 1024)
+                digest = sha256(raw).digest()
+                cached = ranking.source_cache.get(name)
+                if cached is None or cached[0] != digest:
+                    index = parse_symbols(name, raw.decode("utf-8-sig"))
+                    cached = digest, list(index.values())
+                    ranking.source_cache[name] = cached
+                symbols.extend(cached[1])
+            picks = rank_symbols(ranking.text, symbols)
+        except (
+            OSError,
+            ValueError,
+            SyntaxError,
+            RuntimeError,
+            subprocess.SubprocessError,
+            sqlite3.Error,
+        ):
+            log_event(
+                "retrieval.static_failed", "静态定位不可用，按原范围核实", level=logging.WARNING
+            )
+            return None
+    locations = [f"{s.name} L{s.start}-{s.end}" for s in picks if len(s.name) <= 150]
+    if not locations:
+        return None
+    log_event("retrieval.static", "已提供静态定位候选", elapsed_ms=(perf_counter() - start) * 1000)
+    return "【静态定位候选】先按行核实，动态依赖或缺口自行补查，保留全部验收。\n" + "\n".join(
+        locations
+    )

@@ -1,0 +1,180 @@
+"""仅从调用方提供的 Python 源码提取定义和静态引用，不导入或打开被分析的模块。"""
+
+import ast
+from collections import Counter
+from dataclasses import dataclass, replace
+from importlib.util import resolve_name
+
+
+@dataclass(frozen=True)
+class Symbol:
+    name: str
+    start: int
+    end: int
+    code: str
+    card: str
+    # 仅为逻辑键。调用方须与授权的实际定义取交集，不能据此读取文件。
+    refs: frozenset[str] = frozenset()
+
+
+type Definition = ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef
+_DEFINITIONS = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _bindings(path: str, module: ast.Module) -> dict[str, str]:
+    """仅解析模块顶层的显式导入和定义。相对导入按逻辑包名计算。"""
+    package = path.rpartition("/")[0].replace("/", ".")
+    names: dict[str, str] = {}
+    ambiguous: set[str] = set()
+
+    def bind(name: str, target: str) -> None:
+        if name in names and names[name] != target:
+            ambiguous.add(name)
+        names[name] = target
+
+    for stmt in module.body:
+        if isinstance(stmt, _DEFINITIONS):
+            bind(stmt.name, path + ":" + stmt.name)
+        elif isinstance(stmt, ast.Import):
+            for item in stmt.names:
+                bind(item.asname or item.name, item.name.replace(".", "/") + ".py:")
+        elif isinstance(stmt, ast.ImportFrom):
+            try:
+                origin = resolve_name("." * stmt.level + (stmt.module or ""), package)
+            except ImportError:
+                continue
+            prefix = origin.replace(".", "/")
+            for item in stmt.names:
+                if item.name != "*":
+                    target = (
+                        prefix + ".py:" + item.name
+                        if stmt.module
+                        else prefix + "/" + item.name + ".py:"
+                    )
+                    bind(item.asname or item.name, target)
+        else:
+            ambiguous.update(
+                n.id
+                for n in ast.walk(stmt)
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store | ast.Del)
+            )
+    return {k: v for k, v in names.items() if k.partition(".")[0] not in ambiguous}
+
+
+def _local_names(nodes: list[ast.AST]) -> Counter[str]:
+    """保守排除所有局部绑定，包括推导式和内层作用域的同名变量。"""
+    names: Counter[str] = Counter()
+    for n in nodes:
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store | ast.Del):
+            names[n.id] += 1
+        elif isinstance(n, ast.arg):
+            names[n.arg] += 1
+        elif isinstance(n, _DEFINITIONS):
+            names[n.name] += 1
+        elif isinstance(n, ast.alias):
+            names[n.asname or n.name.partition(".")[0]] += 1
+        elif isinstance(n, ast.ExceptHandler | ast.MatchAs | ast.MatchStar) and n.name:
+            names[n.name] += 1
+        elif isinstance(n, ast.MatchMapping) and n.rest:
+            names[n.rest] += 1
+    return names
+
+
+def _references(node: Definition, key: str, bindings: dict[str, str]) -> set[str]:
+    # 类的方法另行分析，避免一个方法的局部变量遮蔽其他方法引用的全局名称。
+    roots = [
+        child
+        for child in ast.iter_child_nodes(node)
+        if not isinstance(node, ast.ClassDef) or not isinstance(child, _DEFINITIONS)
+    ]
+    nodes = [n for child in roots for n in ast.walk(child)]
+    local = _local_names(nodes)
+    owners = {}
+    if not isinstance(node, ast.ClassDef):
+        args = [*node.args.posonlyargs, *node.args.args]
+        owner, _, _ = key.rpartition(".")
+        is_static = any(
+            isinstance(d, ast.Name) and d.id == "staticmethod" for d in node.decorator_list
+        )
+        if not is_static and args and ":" in owner and args[0].arg in ("self", "cls"):
+            owners[args[0].arg] = owner
+        for arg in (*args, *node.args.kwonlyargs):
+            if isinstance(arg.annotation, ast.Name) and arg.annotation.id in bindings:
+                owners[arg.arg] = bindings[arg.annotation.id]
+
+    refs: set[str] = set()
+    for n in nodes:
+        if not isinstance(n, ast.Name | ast.Attribute) or not isinstance(n.ctx, ast.Load):
+            continue
+        attrs = []
+        obj: ast.expr = n
+        while isinstance(obj, ast.Attribute):
+            attrs.append(obj.attr)
+            obj = obj.value
+        if not isinstance(obj, ast.Name):
+            continue
+        if obj.id in local:
+            if local[obj.id] == 1 and obj.id in owners and len(attrs) == 1:
+                refs.add(owners[obj.id] + "." + attrs[0])
+            continue
+        name = obj.id
+        while name not in bindings and attrs:
+            name += "." + attrs.pop()
+        target = bindings.get(name)
+        if target:
+            if attrs:
+                target += ("" if target.endswith(":") else ".") + ".".join(reversed(attrs))
+            if not target.endswith(":"):
+                refs.add(target)
+    return refs
+
+
+def parse_symbols(path: str, source: str) -> dict[str, Symbol]:
+    """按相对路径和限定名建索引。保留装饰器，排除重复定义及其成员。"""
+    source = source.replace("\r\n", "\n").replace("\r", "\n")
+    lines = source.split("\n")
+    tree = ast.parse(source)
+    bindings = _bindings(path, tree)
+    result: dict[str, Symbol] = {}
+
+    def visit(nodes: list[ast.stmt], prefix: str) -> set[str]:
+        unique = Counter(n.name for n in nodes if isinstance(n, _DEFINITIONS))
+        used: set[str] = set()
+        for node in nodes:
+            if not isinstance(node, _DEFINITIONS) or unique[node.name] != 1:
+                continue
+            key = prefix + node.name
+            start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+            end = node.end_lineno
+            if end is None:
+                raise ValueError("未取得符号范围")
+            doc = " ".join((ast.get_docstring(node) or "").split())[:55]
+            refs = _references(node, key, bindings)
+            if isinstance(node, ast.ClassDef):
+                signature = "class"
+                refs.update(visit(node.body, key + "."))
+            else:
+                args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+                signature = (
+                    "(" + ",".join(a.arg for a in args if a.arg not in {"self", "cls"})[:65] + ")"
+                )
+            refs.discard(key)
+            used.update(refs)
+            result[key] = Symbol(
+                key,
+                start,
+                end,
+                "\n".join(lines[start - 1 : end]),
+                f"{key} {signature} {doc}".strip(),
+                frozenset(refs),
+            )
+        return used
+
+    visit(tree.body, path + ":")
+    for key, entry in result.items():
+        refs = frozenset(
+            ref for ref in entry.refs if not ref.startswith(path + ":") or ref in result
+        )
+        if refs != entry.refs:
+            result[key] = replace(entry, refs=refs)
+    return result

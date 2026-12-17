@@ -2,6 +2,7 @@
 
 import json
 import socket
+import sys
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -128,3 +129,91 @@ def test_local_model_requires_cloud_disabled(status: dict[str, object]) -> None:
         with pytest.raises(RuntimeError):
             code_eval._local_digest(get_assist_llm("retrieval"))
         get.assert_called_once_with("/api/status")
+
+
+def test_static_counts_include_extra_and_empty_results() -> None:
+    cases = [
+        Search(id="S01", question="接口", expected=["a"], reason="接口"),
+        Search(id="S02", question="调用", expected=["a", "b"], reason="调用"),
+        Search(id="S03", question="超出范围", expected=[], reason="无匹配"),
+    ]
+    symbols = [Symbol(name, 1, 1, name * 2, name) for name in "ab"]
+    predictions = {q.id: Prediction([], 0) for q in cases}
+    counts = code_eval._search_counts(cases, predictions, symbols)
+    assert code_eval._summary(counts)["precision"] is None
+    predictions["S01"] = Prediction(["a", "b"], 1)
+    predictions["S02"] = Prediction(["b"], 1)
+    counts = code_eval._search_counts(cases, predictions, symbols)
+    assert code_eval._summary(counts) == {
+        "cases": 3,
+        "hits": 2,
+        "required": 3,
+        "selected": 3,
+        "selected_chars": 6,
+        "positives": 2,
+        "complete": 1,
+        "correct_empty": 1,
+        "exact": 1,
+        "recall": 2 / 3,
+        "precision": 2 / 3,
+    }
+
+
+def test_static_cli_scores_search_only_without_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(code_eval, "_OUTPUT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["code_eval", "--static-only"])
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    with (
+        patch.object(code_eval, "_model_run", side_effect=AssertionError("模型")) as model,
+        patch.object(code_eval, "_predict", side_effect=AssertionError("推理")) as predict,
+        patch.object(socket.socket, "connect", side_effect=AssertionError("TCP")) as tcp,
+        patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS")) as dns,
+    ):
+        code_eval.main()
+        for call in (model, predict, tcp, dns):
+            call.assert_not_called()
+    (folder,) = tmp_path.iterdir()
+    report = json.loads((folder / "report.json").read_text(encoding="utf8"))
+    examples = (folder / "dataset.jsonl").read_text(encoding="utf8").splitlines()
+    assert len(examples) == 30 and all(
+        json.loads(s)["metadata"]["task"] == "search" for s in examples
+    )
+    assert report["mode"] == "static" and report["model"] is None
+    assert report["skipped_reading"] == 12
+    assert set(report["banks"]) == set(BANKS)
+    assert set(report["summary"]) == {"source", "ast", "static"}
+    for key, total in report["summary"].items():
+        assert total["cases"] == 30 and total["positives"] == 27
+        assert total["selected_chars"] == sum(
+            row["summary"][key]["selected_chars"] for row in report["banks"].values()
+        )
+        for row in report["banks"].values():
+            assert row["skipped_reading"] == 4 and set(row["results"]) == set(report["summary"])
+            scored = row["results"][key]
+            assert [r["id"] for r in scored] == [q["id"] for q in row["bank"]["cases"]]
+            assert all(len(r["selected"]) <= 3 for r in scored)
+            assert sum(r["exact"] for r in scored) == row["summary"][key]["exact"]
+
+
+def test_static_cli_rejects_invalid_selection_without_publishing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(code_eval, "_OUTPUT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["code_eval", "--static-only"])
+    with (
+        patch.object(code_eval, "lexical_search", return_value=[0]),
+        pytest.raises(ValueError, match="越界"),
+    ):
+        code_eval.main()
+    with (
+        patch("core.roles.code_search.rank_symbols", return_value=[Symbol("other", 1, 1, "", "")]),
+        pytest.raises(ValueError, match="未知的位置"),
+    ):
+        code_eval.main()
+    assert not list(tmp_path.iterdir())
+    monkeypatch.setattr(sys, "argv", ["code_eval", "--static-only", "--port", "1234"])
+    with pytest.raises(SystemExit) as error:
+        code_eval.main()
+    assert error.value.code == 2

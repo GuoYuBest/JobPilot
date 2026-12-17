@@ -75,7 +75,7 @@
 
 同源只读 `GET /api/swe/history` 返回 `{reports, skipped}`，仅枚举同一日志目录中的最新快照和[已归档](../README.md#自建-swe-代码评测)的 `swe-history-<轮次编号>.json`。按编号去重，同编号优先最新快照，最后按报告创建时间倒序显示。每次最多读取 16 MiB，先读最新快照，其余按归档文件修改时间从新到旧读取。文件损坏、编号不符、超限和不可读取时计入 `skipped`，不删除文件。无记录返回空数组，目录访问失败返回 503。
 
-与公开题库共用[文件检查](json_snapshot.py)，报告限 4 MiB。复用 [JSON 重复字段检查](json_body.py)、Pydantic 及接口计时。LangChain 的文档加载、HTML 转换、切分、检索、模型和回调接口及 LangSmith 实验不能验证本机文件身份和两组测试计数，页面读取不调用上述服务。见[接口测试](../../../tests/test_swe_api.py)。
+与公开题库共用[文件检查](../../file_snapshot.py)，报告限 4 MiB。复用 [JSON 重复字段检查](json_body.py)、Pydantic 及接口计时。LangChain 的文档加载、HTML 转换、切分、检索、模型和回调接口及 LangSmith 实验不能验证本机文件身份和两组测试计数，页面读取不调用上述服务。见[接口测试](../../../tests/test_swe_api.py)。
 
 ## 公开题库
 

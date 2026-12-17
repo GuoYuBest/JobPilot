@@ -7,7 +7,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-from .json_snapshot import read_snapshot
+from core.file_snapshot import read_snapshot
 
 SHARE_ID = "452ccafc-18e1-4314-885b-edd735f17b9d"
 DATASET_NAME = "LangChain Docs Q&A"
