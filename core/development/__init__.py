@@ -26,6 +26,7 @@ from core.logger import (
 from core.logger.event_labels import summarize_request
 from core.monitor import get_monitor_url
 from core.roles import ROLE_REGISTRY, ProjectContext
+from core.roles.project_ranking import retrieval_session
 
 from .chat_request import ChatRequest
 from .codex_model import CHILD_MARKER, CodexChatModel, evaluation_root, in_evaluation
@@ -161,7 +162,12 @@ def _dispatch_request(
             current_text = messages.pop().text
     can_execute = execute is True and settings.allow_writes
     root = evaluation_root()
-    with open_task_store() if session and can_execute else nullcontext():
+    with (
+        open_task_store() if session and can_execute else nullcontext(),
+        retrieval_session(
+            current_text, settings.project_retrieval if is_request_tracked(request_id) else "rules"
+        ),
+    ):
         return service.router.route(
             current_text,
             history=messages,

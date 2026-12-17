@@ -12,6 +12,8 @@ from langchain_core.retrievers import BaseRetriever
 from langchain_text_splitters import ExperimentalMarkdownSyntaxTextSplitter
 from pydantic import Field
 
+from .project_ranking import is_workbench_only, select_sections
+
 _SHARED = re.compile(
     r"通用|全局|公共|共用|共同|跨模块|必读|总则|前置|依赖|规则|约束|规范|权限|安全|边界|"
     r"设计选择|模块职责|运行与恢复|general|shared|global|security|constraints",
@@ -168,6 +170,21 @@ class ProjectSectionRetriever(BaseRetriever):
                 elif section not in shared and exclusions & headings:
                     excluded.add(section)
 
+        candidates = [
+            section
+            for group in chapters
+            for section in group
+            if section.titles and section not in excluded and section not in shared
+        ]
+        ranked = select_sections(terms, [section.text for section in candidates])
+        if ranked:
+            selected = {candidates[i] for i in ranked} | {
+                section
+                for section in selected
+                if any(title.casefold() in query.casefold() for title in section.titles)
+            }
+            shared.update(section for section in candidates if "测试临时目录" in section.titles)
+
         # 显式编号与跨章引用走同一个定义索引，正文提及编号不构成反向依赖。
         query = query.casefold()
         for key in (*_CASE.findall(query), *_ANCHOR.findall(query)):
@@ -188,7 +205,9 @@ class ProjectSectionRetriever(BaseRetriever):
 
         results = []
         for doc, sections in zip(self.documents, chapters, strict=True):
-            if not selected.isdisjoint(sections):
+            if not selected.isdisjoint(sections) or (
+                ranked and is_workbench_only() and not shared.isdisjoint(sections)
+            ):
                 kept = [
                     section
                     for section in sections

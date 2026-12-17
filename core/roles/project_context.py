@@ -6,6 +6,7 @@ from langchain_core.documents import Document
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from .project_ranking import is_workbench_only
 from .role_prompts import Role
 from .section_retriever import ProjectSectionRetriever
 
@@ -44,6 +45,8 @@ def _select_documents(role: Role, context: ProjectContext) -> dict[Path, bool]:
     modules = context.modules
     if modules is None:
         modules = _DEFAULT_MODULES.get(role, ())
+        if role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER) and is_workbench_only():
+            modules = ()
     for module in modules:
         directory = Path(module)
         if (

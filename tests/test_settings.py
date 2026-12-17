@@ -71,6 +71,7 @@ def test_development_defaults_are_disabled_for_old_configs(tmp_path: Path) -> No
     )
     assert not settings.development.enabled
     assert not settings.development.auto_route
+    assert settings.development.project_retrieval == "rules"
     assert not settings.development.allow_writes
     assert settings.development.intent_model is None
     assert settings.development.role_model is None
@@ -366,6 +367,7 @@ def test_read_service_urls(tmp_path: Path) -> None:
         {"development": {"enabled": 1}},
         {"development": {"allow_writes": "false"}},
         {"development": {"auto_route": "true"}},
+        {"development": {"project_retrieval": "remote"}},
         {"development": {"context": None}},
         {"development": {"context": {"enabled": 1}}},
         {"development": {"context": {"enabled": "false"}}},
