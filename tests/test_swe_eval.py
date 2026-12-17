@@ -14,7 +14,7 @@ from core.development.task_decisions import get_decision_actions
 from core.development.task_store import TaskSession
 from core.intent import RouteResult
 from core.monitor import swe_eval, swe_trial
-from core.monitor.backend.swe_api import read_swe
+from core.monitor.backend.swe_api import read_swe, read_swe_history
 from core.monitor.swe_dataset import TASKS, extract_patch
 
 _TASK = TASKS[0]
@@ -112,6 +112,7 @@ def test_grade_requires_both_groups(prepared: Path, fix: bool, keep: bool, expec
     with patch.object(swe_eval, "checks", return_value={"fix": fix, "keep": keep}):
         report = swe_eval.publish(prepared, prepared / "logs")
     assert read_swe(prepared / "logs").report == report
+    assert read_swe_history(prepared / "logs").reports == [report]
     row = report.cases[0]
     assert row.platform is None and row.direct and row.direct.status == expected
     assert row.direct.fixed == int(fix) and row.direct.retained == int(keep)
@@ -120,6 +121,45 @@ def test_grade_requires_both_groups(prepared: Path, fix: bool, keep: bool, expec
         result = swe_eval.publish(prepared, prepared / "logs").cases[0].direct
         assert result and result.status == "error"
         check.assert_not_called()
+    (prepared / "logs" / "swe-latest.json").unlink()
+    assert read_swe_history(prepared / "logs").reports[0].cases[0].direct == result
+
+
+def test_import_only_trusted_legacy_report(prepared: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    logs = prepared / "logs"
+    report = prepared / "report.json"
+    raw = json.loads((prepared / "dataset.json").read_bytes())
+    report.write_text(json.dumps(raw), encoding="utf8")
+    monkeypatch.setattr(swe_eval, "_OUTPUT", prepared.parent)
+    monkeypatch.setattr(swe_eval, "get_llm_log_directory", lambda settings: logs)
+    monkeypatch.setattr(swe_eval, "get_development_settings", DevelopmentSettings)
+    with (
+        patch.object(swe_eval, "checks") as check,
+        patch.object(swe_eval, "attempt") as attempt,
+        patch("sys.argv", ["swe_eval", "archive", prepared.name]),
+    ):
+        swe_eval.main()
+        swe_eval.archive(prepared, logs)
+        check.assert_not_called()
+        attempt.assert_not_called()
+    assert read_swe(logs).report is None
+    assert read_swe_history(logs).reports[0].model_dump() == raw
+    for changes in ({"id": "swe-wrong"}, {"model": "conflict"}, {"command": "private"}):
+        report.write_text(json.dumps(raw | changes), encoding="utf8")
+        with pytest.raises(ValueError):
+            swe_eval.archive(prepared, logs)
+    assert read_swe_history(logs).reports[0].model_dump() == raw
+
+
+@pytest.mark.parametrize("args", [["../swe-other"], ["swe-test", "--execute"]])
+def test_archive_rejects_invalid_arguments(args: list[str]) -> None:
+    with (
+        patch.object(swe_eval, "archive") as archive,
+        patch("sys.argv", ["swe_eval", "archive", *args]),
+        pytest.raises(SystemExit),
+    ):
+        swe_eval.main()
+    archive.assert_not_called()
 
 
 def test_no_replay_on_pause(prepared: Path) -> None:

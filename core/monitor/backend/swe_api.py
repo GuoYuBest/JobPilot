@@ -1,6 +1,7 @@
-"""只读最近一次 JobPilot 自建代码评测，页面不能指定文件或启动执行。"""
+"""只读本机已发布的 SWE 评测，页面不能指定文件或启动执行。"""
 
 import logging
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal, Self
@@ -15,7 +16,12 @@ from .json_body import parse_unique_json
 from .json_snapshot import read_snapshot
 
 SWE_PATH = "/api/swe"
+SWE_HISTORY_PATH = "/api/swe/history"
 REPORT_NAME = "swe-latest.json"
+ROUND_ID = re.compile(r"swe-[a-z0-9-]{1,70}")
+ARCHIVE_PREFIX = "swe-history-"
+_REPORT_BYTES = 4 * 1024 * 1024
+_HISTORY_BYTES = 16 * 1024 * 1024
 _logger = logging.getLogger("uvicorn.monitor")
 _Id = Annotated[str, Field(pattern="^[A-Za-z0-9-]{1,80}$")]
 _Commit = Annotated[str, Field(pattern="^[0-9a-f]{40}$")]
@@ -115,14 +121,72 @@ class SweSnapshot(_Record):
     report: SweReport | None
 
 
+class SweHistory(_Record):
+    reports: list[SweReport]
+    skipped: _Count
+
+
+def load_report(path: Path, max_bytes: int = _REPORT_BYTES) -> SweReport:
+    raw = read_snapshot(path, min(_REPORT_BYTES, max_bytes))
+    return SweReport.model_validate(parse_unique_json(raw.decode("utf-8-sig")))
+
+
 def read_swe(directory: Path) -> SweSnapshot:
     try:
-        raw = read_snapshot(directory / REPORT_NAME, 4 * 1024 * 1024)
-        return SweSnapshot(
-            report=SweReport.model_validate(parse_unique_json(raw.decode("utf-8-sig")))
-        )
+        return SweSnapshot(report=load_report(directory / REPORT_NAME))
     except FileNotFoundError:
         return SweSnapshot(report=None)
     except (OSError, ValueError, RuntimeError) as error:
         _logger.error("代码评测报告不可用 | type=%s", type(error).__name__)
         raise HTTPException(503, "无法核实本机代码评测报告，请检查后刷新。") from None
+
+
+def read_swe_history(directory: Path) -> SweHistory:
+    """只枚举宿主指定的日志目录。优先读取最新快照，单个坏文件不影响其余轮次。"""
+    skipped = 0
+    files: list[tuple[bool, int, Path, int]] = []
+    try:
+        if directory.resolve() != directory.absolute():
+            raise OSError("历史记录目录不能经过链接")
+        for path in directory.iterdir():
+            is_latest = path.name == REPORT_NAME
+            if not is_latest and not (
+                path.name.startswith(ARCHIVE_PREFIX)
+                and path.suffix == ".json"
+                and ROUND_ID.fullmatch(path.stem.removeprefix(ARCHIVE_PREFIX))
+            ):
+                continue
+            try:
+                info = path.lstat()
+                files.append((is_latest, info.st_mtime_ns, path, info.st_size))
+            except OSError:
+                skipped += 1
+    except FileNotFoundError:
+        return SweHistory(reports=[], skipped=0)
+    except (OSError, RuntimeError) as error:
+        _logger.error("代码评测历史目录不可用 | type=%s", type(error).__name__)
+        raise HTTPException(503, "无法读取本机代码评测历史。") from None
+
+    by_id: dict[str, SweReport] = {}
+    remaining = _HISTORY_BYTES
+    for is_latest, _, path, size in sorted(files, reverse=True):
+        round_id = path.stem.removeprefix(ARCHIVE_PREFIX)
+        if not is_latest and round_id in by_id:
+            continue
+        if size > min(remaining, _REPORT_BYTES):
+            skipped += 1
+            continue
+        remaining -= size
+        try:
+            report = load_report(path, size)
+            if not is_latest and report.id != round_id:
+                raise ValueError("历史记录编号不符")
+            by_id[report.id] = report
+        except (OSError, ValueError, RuntimeError):
+            skipped += 1
+    if skipped:
+        _logger.warning("代码评测历史未载入 | count=%d", skipped)
+    reports = sorted(
+        by_id.values(), key=lambda r: (datetime.fromisoformat(r.created), r.id), reverse=True
+    )
+    return SweHistory(reports=reports, skipped=skipped)

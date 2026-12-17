@@ -8,7 +8,7 @@
 
 ## 自建 SWE 代码评测
 
-[质量评测 → 代码评测](http://127.0.0.1:8765/#swe) 读取本机最近报告。采用 SWE-bench 的补丁测试思路，题目来自 JobPilot 历史提交，不能作为官方榜单成绩。没有 Docker、上传或提交钩子。每个提交不会自动变为题目。
+[质量评测 → 代码评测](http://127.0.0.1:8765/#swe) 读取本机最新报告及历史轮次。采用 SWE-bench 的补丁测试思路，题目来自 JobPilot 历史提交，不能作为官方榜单成绩。没有 Docker、上传或提交钩子。每个提交不会自动变为题目。
 
 [题目定义](swe_dataset.py)固定中文需求、参考提交、允许修改的文件和[隐藏测试](swe_checks.py)。在完整 Git 仓库、已同步的锁定环境和离线 uv 缓存下，用新的轮次编号操作。首条命令自动提取各提交的第一父版本，在旧版和参考版分别回放，生成题集及逐项基线。旧版必须有失败项和通过项，参考版必须全过。
 
@@ -26,6 +26,8 @@ uv run --locked python -m core.monitor.swe_eval grade swe-demo --execute
 阶段表只比较双方均已判且用量完整的同题。旧报告、断续恢复后缺少完整响应序列、通知缺失或累计值冲突时不估算分阶段用量。原始回执仍保留。模型计量在应用补丁和外部判分之前结束。
 
 验收前由 Codex 核对 `output/tests/swe-demo/` 下的 candidate.patch。grade 会在本机执行补丁代码，仅适用于受信项目与已检查的补丁。校验摘要和文件范围后，把生产改动应用到新副本，加入隐藏测试并运行 pytest。旧失败项须全部修复、旧通过项须全部保持。未作答、受阻和异常分别展示。report.json 同步发布到开发日志目录的 swe-latest.json。正常耗时统计调用阶段，Token 包含缓存输入。复用 Git、pytest、JUnit XML 和 Pydantic，文档加载、HTML 解析、转换、切分、检索及 LangSmith 在线实验接口不提供历史快照或补丁验收。
+
+`grade` 发布时按轮次编号自动归档。同一轮重新判分会更新该轮成绩，独立复测请使用新编号。要将可信、已脱敏的旧轮次加入[历史列表](backend/README.md#代码评测报告)，例如 `output/tests/swe-demo/report.json`，执行 `uv run --locked python -m core.monitor.swe_eval archive swe-demo`。仅校验并归档指定报告，不调用模型、不执行补丁、不改最新快照。已有同编号且内容不同的归档会拒绝导入。
 
 ## 启动
 

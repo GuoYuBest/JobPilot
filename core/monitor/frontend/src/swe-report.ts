@@ -77,13 +77,37 @@ export function validSnapshot(data: unknown): data is { report: SweReport | null
     && validOutcome(row.platform, row.red, row.green)) && new Set(rows.map(row => row.id)).size === rows.length
 }
 
-export const readSwe = (signal: AbortSignal) => request('/api/swe', validSnapshot, signal)
+type History = { reports: SweReport[]; skipped: number }
+
+export function validHistory(data: unknown): data is History {
+  if (!isObject(data) || !count(data.skipped) || !Array.isArray(data.reports)) return false
+  const seen = new Set<string>()
+  for (const report of data.reports) {
+    if (!report || !validSnapshot({ report }) || seen.has(report.id)) return false
+    seen.add(report.id)
+  }
+  return true
+}
+
+export async function readSwe(signal: AbortSignal) {
+  try {
+    const history = await request('/api/swe/history', validHistory, signal)
+    return { ...history, latestOnly: false }
+  } catch (error) {
+    if (signal.aborted) throw error
+    const { report } = await request('/api/swe', validSnapshot, signal)
+    if (!report) throw error
+    return { reports: [report], skipped: 0, latestOnly: true }
+  }
+}
+
+export function isJudged(row: Outcome | null | undefined): row is Outcome {
+  return row?.status === 'resolved' || row?.status === 'unresolved'
+}
 
 export function pairedCases(cases: SweCase[]) {
-  const judged = (row: Outcome | null): row is Outcome =>
-    row?.status === 'resolved' || row?.status === 'unresolved'
   return cases.filter((item): item is SweCase & { direct: Outcome; platform: Outcome } =>
-    judged(item.direct) && judged(item.platform))
+    isJudged(item.direct) && isJudged(item.platform))
 }
 
 export function stageMeans(paired: ReturnType<typeof pairedCases>) {

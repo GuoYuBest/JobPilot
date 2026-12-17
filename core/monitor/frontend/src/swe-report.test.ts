@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
-import { type Outcome, pairedCases, type Stage, stageMeans, summarize, validSnapshot } from './swe-report.ts'
+import { type Outcome, pairedCases, type Stage, stageMeans, summarize, validHistory, validSnapshot } from './swe-report.ts'
 
 const passed: Outcome = {
   status: 'resolved', fixed: 1, retained: 3, reason: '验收通过', request_id: 'a'.repeat(32),
@@ -80,7 +80,10 @@ test('受阻、异常和待测不进入已判分母，未知用量不会补零',
 
 test('代码评测可直达、刷新只发 GET，区分无报告和失败，保留可核查的请求链接', async t => {
   const reads: string[] = []
-  const replies = [{ report: null }, { report }, { report: { ...report, cases: [measured] } }, {}]
+  const replies = [
+    { reports: [], skipped: 0 }, { reports: [report], skipped: 0 },
+    { reports: [{ ...report, cases: [measured] }], skipped: 0 }, {}, {},
+  ]
   t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
     if (path === '/api/tasks') return Response.json([])
     assert.equal(options.method, 'GET')
@@ -108,5 +111,87 @@ test('代码评测可直达、刷新只发 GET，区分无报告和失败，保�
   ])
   await fire(page.one('button', '刷新报告'))
   assert.match(page.textContent, /报告读取失败.*保留上次读取的报告.*修复任务/)
-  assert.deepEqual(reads, ['/api/swe', '/api/swe', '/api/swe', '/api/swe'])
+  assert.deepEqual(reads, [...Array(4).fill('/api/swe/history'), '/api/swe'])
+})
+
+test('历史报告拒绝重复轮次、错误计数和无效报告', () => {
+  assert.ok(validHistory({ reports: [report], skipped: 2 }))
+  for (const reports of [[report, report], [null], [23], [{ ...report, cases: [] }]]) {
+    assert.ok(!validHistory({ reports, skipped: 0 }))
+  }
+  assert.ok(!validHistory({ reports: [], skipped: -1 }))
+})
+
+test('各轮以同轮 Codex 为基准，仅工作台显示数值大小箭头，相等时隐藏', async t => {
+  const current = { ...report, id: 'local-2', cases: [{ ...measured, platform: {
+    ...passed, stages: [{ ...read, responses: 3, cached_input_tokens: 8 }],
+  } }] }
+  const before = { ...report, cases: [{ ...current.cases[0], platform: {
+    ...passed, stages: [{ ...read, responses: 1, cached_input_tokens: 15 }],
+  } }] }
+  let reads = 0
+  t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    if (path === '/api/tasks') return Response.json([])
+    assert.equal(options.method, 'GET')
+    assert.equal(path, '/api/swe/history')
+    reads++
+    return Response.json({ reports: [current, before], skipped: 2 })
+  })
+  const { page, browser, fire } = await mountMonitor(t, 'fixture')
+  await act(async () => {
+    browser.location.hash = '#swe'
+    browser.dispatchEvent(new Event('hashchange'))
+  })
+  const toggle = () => page.one('button', '历史记录 2')
+  const arrows = () => page.one('tfoot').all('td').map(cell =>
+    cell.all('span')[0]?.attributes.get('title') ?? '')
+  assert.match(page.textContent, /另有 2 份记录未载入/)
+  assert.deepEqual(arrows(), ['', '', '', '', '', '', '高于Codex 2', '', '', '低于Codex 10', '', ''])
+  const direct = page.all('section').find(n => n.attributes.get('class') === 'panel swe-side direct')
+  assert.ok(direct)
+  assert.equal(direct.all('span').filter(el => el.attributes.has('title')).length, 0)
+  await fire(toggle())
+  await fire(page.one('button', '查看报告'))
+  assert.deepEqual(arrows(), ['', '', '', '', '', '', '低于Codex 2', '', '', '高于Codex 10', '', ''])
+  assert.match(page.textContent, /local-1/)
+  assert.equal(reads, 1)
+  await fire(page.one('button', '刷新报告'))
+  assert.match(page.textContent, /local-1/)
+  await fire(page.one('button', '返回最新'))
+  assert.match(page.textContent, /local-2/)
+  assert.equal(reads, 2)
+})
+
+test('受阻或异常带部分计数时，逐题结果与该记录不标比较箭头', async t => {
+  const incomplete = { ...blocked, fixed: 0, retained: 0, elapsed_ms: 40, input_tokens: 4 }
+  const current = { ...report, id: 'local-2', cases: [{ ...example, platform: incomplete }] }
+  const before = { ...report, cases: [{ ...example, direct: { ...incomplete, status: 'error' } }] }
+  t.mock.method(globalThis, 'fetch', async (path: string) => path === '/api/tasks'
+    ? Response.json([]) : Response.json({ reports: [current, before], skipped: 0 }))
+  const { page, browser, fire } = await mountMonitor(t, 'fixture')
+  await act(async () => {
+    browser.location.hash = '#swe'
+    browser.dispatchEvent(new Event('hashchange'))
+  })
+  const markers = () => page.all('article').find(node => node.textContent.includes('JP-001'))!
+    .all('span').filter(el => el.attributes.has('title'))
+  assert.equal(markers().length, 0)
+  await fire(page.one('button', '历史记录 2'))
+  await fire(page.one('button', '查看报告'))
+  assert.equal(markers().length, 0)
+})
+
+test('历史接口不可用时显示最新报告和明确提示', async t => {
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path === '/api/tasks') return Response.json([])
+    if (path === '/api/swe/history') return Response.json({}, { status: 503 })
+    return Response.json({ report })
+  })
+  const { page, browser } = await mountMonitor(t, 'fixture')
+  await act(async () => {
+    browser.location.hash = '#swe'
+    browser.dispatchEvent(new Event('hashchange'))
+  })
+  assert.match(page.textContent, /历史记录读取失败，当前仅显示最新报告/)
+  assert.match(page.textContent, /local-1/)
 })

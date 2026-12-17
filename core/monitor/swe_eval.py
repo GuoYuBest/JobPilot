@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,7 +14,15 @@ from core.development.codex_model import configured_codex_model
 from core.logger.llm_log import get_llm_log_directory
 
 from .backend.json_snapshot import read_snapshot
-from .backend.swe_api import REPORT_NAME, Outcome, SweCase, SweReport
+from .backend.swe_api import (
+    ARCHIVE_PREFIX,
+    REPORT_NAME,
+    ROUND_ID,
+    Outcome,
+    SweCase,
+    SweReport,
+    load_report,
+)
 from .swe_dataset import TASKS, Task, base_commit, checks
 from .swe_trial import Arm, TrialReceipt, attempt
 
@@ -133,6 +140,39 @@ def evaluate(task: Task, base: str, old: dict[str, bool], folder: Path, arm: Arm
     return receipt
 
 
+def _write_report(path: Path, raw: str) -> None:
+    if path.parent.resolve() != path.parent.absolute():
+        raise OSError("评测报告目录不能经过重定向")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{uuid4().hex}.tmp")
+    stream = temp.open("x", encoding="utf8", newline="\n")
+    try:
+        with stream:
+            stream.write(raw)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _archive_path(directory: Path, report: SweReport) -> Path:
+    if not ROUND_ID.fullmatch(report.id):
+        raise ValueError("历史记录编号无效")
+    return directory / f"{ARCHIVE_PREFIX}{report.id}.json"
+
+
+def archive(folder: Path, directory: Path) -> None:
+    """仅导入可信轮次已发布的脱敏报告，不读补丁或重新判分。"""
+    report = load_report(folder / "report.json")
+    if report.id != folder.name:
+        raise ValueError("历史记录与轮次编号不符")
+    path = _archive_path(directory, report)
+    if path.exists():
+        if load_report(path) != report:
+            raise ValueError("该编号已归档其他内容")
+        return
+    _write_report(path, report.model_dump_json())
+
+
 def publish(folder: Path, directory: Path) -> SweReport:
     data, baseline = _read(folder)
     for case, task in zip(data.cases, TASKS, strict=True):
@@ -141,27 +181,22 @@ def publish(folder: Path, directory: Path) -> SweReport:
     data.created = datetime.now(UTC).isoformat()
     report = SweReport.model_validate(data.model_dump())
     raw = report.model_dump_json(indent=2)
-    (folder / "report.json").write_text(raw, encoding="utf8")
-    directory.mkdir(parents=True, exist_ok=True)
-    temp = directory / f".{uuid4().hex}.tmp"
-    try:
-        temp.write_text(raw, encoding="utf8")
-        os.replace(temp, directory / REPORT_NAME)
-    finally:
-        temp.unlink(missing_ok=True)
+    _write_report(folder / "report.json", raw)
+    _write_report(_archive_path(directory, report), raw)
+    _write_report(directory / REPORT_NAME, raw)
     return report
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["prepare", "run", "grade"])
+    parser.add_argument("action", choices=["prepare", "run", "grade", "archive"])
     parser.add_argument("round_id")
     parser.add_argument("--case", choices=[t.id for t in TASKS])
     parser.add_argument("--arm", choices=["direct", "platform"])
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--resume-access", metavar=("REQUEST_ID", "REVISION"), nargs=2)
     args = parser.parse_args()
-    if not re.fullmatch(r"swe-[a-z0-9-]{1,70}", args.round_id):
+    if not ROUND_ID.fullmatch(args.round_id):
         parser.error("使用 swe- 开头的英文小写轮次编号")
     folder = _OUTPUT / args.round_id
     if folder.resolve() != folder:
@@ -169,6 +204,10 @@ def main() -> None:
     if args.action == "prepare":
         folder.mkdir(parents=True)
         calibrate(folder, configured_codex_model())
+    elif args.action == "archive":
+        if args.execute or args.case or args.arm or args.resume_access:
+            parser.error("归档只接收已核实的轮次编号")
+        archive(folder, get_llm_log_directory(get_development_settings().logging))
     elif args.action == "grade":
         if not args.execute:
             parser.error("仅在核实本地补丁可信后使用 --execute 验收")
