@@ -148,6 +148,10 @@ test('阶段按总输入加权命中率，工具仅统计双侧计数齐全的�
   assert.deepEqual(edit.all('td').map(cell => cell.textContent), ['0', ...Array(8).fill('—'), '0', ...Array(8).fill('—')])
   assert.equal(edit.all('span').length, 0)
   assert.equal(panel(page, '阶段对比').one('tfoot').all('td')[0].textContent, '2')
+  const totals = panel(page, '阶段对比').one('tfoot').all('td')
+  assert.match(totals[5].attributes.get('title')!, /共 4 次响应\n缓存输入 10 ÷ 输入 30 ≈ 33.33%/)
+  assert.match(totals[14].attributes.get('title')!, /缓存输入 20 ÷ 输入 60 ≈ 33.33%\n直连 33.33%，两侧持平/)
+  assert.equal(search.all('td')[14].attributes.has('aria-label'), false)
 })
 
 test('阶段计数、时间和 Token 需与单题一致，旧报告仍可读取', () => {
@@ -257,6 +261,33 @@ test('历史报告拒绝重复轮次、错误计数和无效报告', () => {
   assert.ok(!validHistory({ reports: [], skipped: -1 }))
 })
 
+test('阶段命中率显示缓存占输入比，悬停核对响应数、两侧原始计数及百分点差', async t => {
+  function outcome(input: number, cached: number): Outcome {
+    return { ...passed, input_tokens: input, stages: [
+      { ...read, stage: 'other', input_tokens: input, cached_input_tokens: cached, responses: 1 },
+    ] }
+  }
+  const cases = [{ ...example, direct: outcome(18683, 18008), platform: outcome(26460, 26338) }]
+  t.mock.method(globalThis, 'fetch', async (path: string) => path === '/api/tasks'
+    ? Response.json([]) : Response.json({ reports: [{ ...report, cases }], skipped: 0 }))
+  const { page, browser, fire } = await mountMonitor(t, 'fixture')
+  await act(async () => {
+    browser.location.hash = '#swe'
+    browser.dispatchEvent(new Event('hashchange'))
+  })
+  const table = panel(page, '阶段对比')
+  const cells = () => table.one('tbody').all('tr').at(-1)!.all('td')
+  assert.equal(cells()[5].textContent, '96.4%')
+  assert.match(cells()[5].attributes.get('title')!, /18,008 ÷ 输入 18,683 ≈ 96.39%/)
+  const hint = '其他操作 · JobPilot 工作台 · 共 1 次响应\n缓存输入 26,338 ÷ 输入 26,460 ≈ 99.54%\n直连 96.39%，工作台高 3.15 个百分点'
+  assert.equal(cells()[14].textContent, '99.5%')
+  assert.equal(cells()[14].attributes.get('title'), hint)
+  assert.equal(cells()[14].attributes.get('aria-label'), hint)
+  assert.equal(cells()[14].one('span').attributes.has('title'), false)
+  await fire(table.one('button', '核心指标'))
+  assert.equal(cells()[9].attributes.get('title'), hint)
+})
+
 test('以左侧为基准，仅右侧显示数值大小箭头，相等时隐藏', async t => {
   const current = { ...report, id: 'local-2', cases: [{ ...measured, platform: {
     ...passed, stages: [{ ...read, responses: 3, cached_input_tokens: 8 }],
@@ -279,7 +310,7 @@ test('以左侧为基准，仅右侧显示数值大小箭头，相等时隐藏',
   })
   const { choose, selected } = recordPickers(page, fire)
   const arrows = () => panel(page, '阶段对比').one('tfoot').all('td').map(cell =>
-    cell.all('span')[0]?.attributes.get('title') ?? '')
+    cell.all('svg')[0]?.attributes.get('aria-label') ?? '')
   assert.match(page.textContent, /另有 2 份记录未载入/)
   assert.deepEqual(arrows(), [
     ...Array(10).fill(''), '高于左侧 2', '', '', '低于左侧 10', '低于左侧 33.3%', '高于左侧 20', '', '',

@@ -3,6 +3,7 @@
 import io
 import json
 import logging
+import os
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -74,7 +75,7 @@ from core.monitor.backend.evaluation_store import evaluate_history
 from core.monitor.backend.event_feed import EventFeed
 from core.monitor.confirm_delivery import confirm_delivery
 from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, ProjectContext, Role
-from core.roles.project_context import load_project_context
+from core.roles.project_context import load_project_context, load_project_documents
 from core.roles.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
 from core.roles.role_agents import PROJECT_PREFIX_CHARS
 
@@ -433,6 +434,48 @@ def test_changed_final_prompt_keeps_native_rules(
     assert not _project_doc_limits(cli.call_args.args[0])
 
 
+def test_workbench_missing_notice_only_for_confirmed_absence(rules_root: Path) -> None:
+    context = ProjectContext(root=rules_root, workbench=True)
+    arch = rules_root / "core" / "ARCHITECTURE.md"
+    arch.parent.mkdir()
+
+    def references(selected: ProjectContext) -> tuple[str, ...]:
+        return load_project_documents(Role.PROJECT_MANAGER, selected, include_missing_notice=True)[
+            1:
+        ]
+
+    assert not references(context.model_copy(update={"include_architecture": False}))
+    assert not references(context.model_copy(update={"workbench": False}))
+    assert "当前工作区缺少 core/ARCHITECTURE.md" in references(context)[0]
+    assert len(load_project_documents(Role.PROJECT_MANAGER, context)) == 1
+    arch.write_text(" ", encoding="utf8")
+    assert not references(context)
+    arch.write_text("核对实际资料", encoding="utf8")
+    assert references(context) == ("【core/ARCHITECTURE.md】\n核对实际资料",)
+    with patch("core.roles.project_context.ProjectSectionRetriever.invoke", return_value=[]):
+        assert (
+            len(
+                load_project_documents(
+                    Role.PROJECT_MANAGER, context, query="示例", include_missing_notice=True
+                )
+            )
+            == 1
+        )
+    arch.unlink()
+    arch.mkdir()
+    with pytest.raises(FileNotFoundError):
+        references(context)
+    stat = Path.stat
+
+    def deny(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path == arch:
+            raise PermissionError
+        return stat(path, follow_symlinks=follow_symlinks)
+
+    with patch.object(Path, "stat", deny), pytest.raises(PermissionError):
+        references(context)
+
+
 def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextStore) -> None:
     location = "src/filter.py <Filter> & caller"
     _set_replies(
@@ -482,7 +525,9 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
         assert parts.root_chars == (
             len("【AGENTS.md】\n唯一公共规则 </message> & 验证") if index else 0
         )
-        assert parts.reference_chars == 0
+        notice = "【资料核查】当前工作区缺少 core/ARCHITECTURE.md，请说明影响，勿再读取。"
+        assert parts.reference_chars == (len(notice) if index else 0)
+        assert notice not in common and full.count(notice) == int(index != 0)
         assert (parts.role_chars > 0) == (index != 0)
         assert (parts.schema_chars > 0) == (index != 0)
         assert full.count(escape(location)) == int(index >= 2)
@@ -552,6 +597,9 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role)
             assert ('shell_environment_policy.set.UV_NO_CACHE="1"' in args) == writable
             assert ('shell_environment_policy.set.GIT_OPTIONAL_LOCKS="0"' in args) == has_tools
             assert ("Get-Content -LiteralPath" in options["input"].decode()) == has_tools
+            assert (
+                "Test-Path -LiteralPath 路径 -PathType Leaf" in options["input"].decode()
+            ) == has_tools
             assert ("git grep -n -F" in options["input"].decode()) == has_tools
             assert ("Select-String" in options["input"].decode()) == has_tools
             assert ("pytest 省略 --basetemp" in options["input"].decode()) == writable

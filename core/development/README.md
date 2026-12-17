@@ -26,6 +26,8 @@ CLI 输出契约用 Pydantic 的 `GenerateJsonSchema.field_title_should_be_set` 
 
 ## 验证命令的等待
 
+Windows 角色用 `Test-Path -LiteralPath ... -PathType Leaf` 核实未知文件后再读取。已确认缺失的工作台架构由[资料加载器](../roles/README.md#工作台资料隔离)提前说明。可能没有匹配项时优先在已核实文件中用 `Select-String`。这些提示不替代执行结果，权限、读取或检查失败仍按原有事件记录。
+
 独立测试在首次核查时一并查看改动、未跟踪测试和相关用例。开发自检、独立测试和单独测试沿用授权判断，仅在获准执行时提供长检查的等待提示。支持对应工具时，建议 `exec_command` 首次等候 30 秒，外层 `functions.exec` 以 120 秒为首次返回间隔。在同一工具单元内用空输入等待仍在运行的原进程，保留各段输出并逐项核对退出状态。这些参数只影响中途返回时机，不能延长既有时限、绕过取消或重跑未知结果。实际使用由角色和可用工具决定。
 
 复用 LangChain 的请求级阶段配置和现有 CLI 工具。LangChain 的 Runnable 超时和重试无法控制工具内部返回间隔，重发也可能导致重复执行。见[分阶段指令测试](../../tests/test_development.py)。

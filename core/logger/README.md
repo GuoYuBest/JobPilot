@@ -55,6 +55,7 @@ LangChain 的 `with_listeners` 与 `Run.latency` 继续提供调用记录和耗�
 - [事件标签](event_labels.py)与监测接口共用固定词表。LangChain 的意图摘要来自模型自由文本，分类前也不可用，因此请求开始时仅按本地词表组合动作和最多三个主题。按分句区分常见否定与正向要求。缺少主题且明确承接上文时，只取上一条用户消息中可识别的正向主题并标注「承接上文」，不沿用历史动作或授权。一般未知内容显示「未识别主题」。规则可能遗漏复合条件，不参与分派，不增加模型调用。
 - CLI 的程序名可能只有 `pwsh`。[命令标签](command_labels.py)复用标准库 `shlex`、`PureWindowsPath` 解析不超过 4096 字符的命令，识别常见 shell 包装、简单赋值、管道和连续命令。只在程序和子命令位置匹配固定词表，按顺序最多保留 3 个不同操作，例如「git status、rg、Get-Content」。`tool_name` 是首个可识别程序。复杂脚本可能只保留外壳名或工具类型。不会执行脚本，标签无法证明条件分支实际运行或其中哪一步出错。其他工具仅采信明确且一致的已知名称。
 - [失败分类](event_labels.py)在内存中先看明确的中断状态，再检查错误码和错误消息，命令类还检查标准错误和合并输出。每段最多查看末尾 4096 字符。按中英文特征归为权限、命令、路径、超时、依赖、语法、连接、测试、代码检查、补丁等类别。输出中出现相似文字可能导致误判。仅有退出码时不猜原因，分类也不影响执行、权限或重试规则。
+- Git 空白检查复用 `command_actions` 和「代码检查未通过」类别。仅在识别到 `git diff --check` 和带文件、行号的标准英文空白诊断时归类，仍保留失败事件。文件、行号和原文均不写入日志。LangChain 的 `on_tool_error` 拿不到 CLI 内部 Git 诊断，沿用本地正则白名单。见[失败原因测试](../../tests/test_codex_events.py)。
 - 不记录用户原话、历史原文、提示词、模型答复、思维链、原始命令、参数值、工具输出、变更路径、凭据和原始异常。写入端丢弃未通过校验的动态字段。
 
 使用 `run_development` 会自动初始化。直接调用 `get_router` 或 `get_agent` 的 Python 宿主可在启动时调用 `configure_llm_logging(get_development_settings().logging)`，在任务外层使用 `with request_context():`，退出时调用 `shutdown_llm_logging()`。日志函数从 `core.logger` 导入，配置入口从 `backend.config` 导入。

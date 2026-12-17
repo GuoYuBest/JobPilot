@@ -43,6 +43,8 @@ print(result["messages"][-1].content)
 
 ## 工作台资料隔离
 
+工作台角色组装时由 `dynamic_prompt` 启用 `include_missing_notice`。仅当本轮需要读取工作台架构、且 `Path.stat` 确认文件不存在时，才在检索后的参考资料段说明缺失及处理要求。此提示计入 `reference_chars`，不改变根规则。未选中、空文件或检索未命中不能证明文件缺失。非文件、权限或读取异常仍报错。LangChain 的 `Document` 和 `BaseRetriever` 只处理已加载的内容，无法区分这些文件状态。见[开发入口测试](../../tests/test_development.py)。
+
 开发入口固定传入 `ProjectContext(workbench=True)`。五个角色只接收通用根规则、可用的[工作台架构](../ARCHITECTURE.md)及职责所需的通用测试与验收章节。缺少独立架构时不回退到根架构。显式模块必须位于 `core/` 下。原话、历史、角色线索和本地排序均不能扩大资料来源。
 
 [工作台资料筛选](workbench_docs.py)复用 LangChain 的 `ExperimentalMarkdownSyntaxTextSplitter` 定位二级标题，在检索前限定来源，空查询和无命中也不返回范围外章节。分段器不判断文档用途，故以受信文件和标题清单限定范围。旧快照仅对已知表述做等效安全转换，遇到未处理的专用表述停止加载。原文件保持不变。

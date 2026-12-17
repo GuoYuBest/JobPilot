@@ -33,7 +33,7 @@ function Metric({ value, base, time = false, percent = false }: {
   const up = value > base
   const Arrow = up ? ArrowUp : ArrowDown
   const hint = (up ? '高于' : '低于') + '左侧 ' + format(base)
-  return <span className={'swe-change ' + (up !== percent ? 'swe-up' : 'swe-down')} title={hint}>
+  return <span className={'swe-change ' + (up !== percent ? 'swe-up' : 'swe-down')} title={percent ? undefined : hint}>
     {text}<Arrow size={13} strokeWidth={2.6} aria-label={hint} />
   </span>
 }
@@ -124,12 +124,29 @@ function Results({ item, outcome, reference }: {
 const metrics = ['工具', '响应', '耗时', '输入', '其中缓存', '命中率', '未缓存', '输出', '总 Token']
 const fields = ['tools', 'responses', 'elapsed', 'input', 'cached', 'hitRate', 'uncached', 'output', 'total'] as const
 type Pairs = ReturnType<typeof pairedCases>
+type StageRow = ReturnType<typeof stageComparison>['overall']
+
+function cacheHint(row: StageRow, side: Arm, count: number) {
+  const usage = row[side]
+  if (usage?.hitRate == null) return undefined
+  // 表格是每题均值。先还原同一批题的整数总量，避免用已格式化的均值相除。
+  const sum = (mean: number) => number(Math.round(mean * count))
+  const rate = (value: number) => (value * 100).toFixed(2) + '%'
+  const hint = `${row.label} · ${labels[side]} · 共 ${sum(usage.responses)} 次响应\n`
+    + `缓存输入 ${sum(usage.cached)} ÷ 输入 ${sum(usage.input)} ≈ ${rate(usage.hitRate)}`
+  const base = row.direct?.hitRate
+  if (side === 'direct' || !row.comparable || base == null) return hint
+  const diff = (usage.hitRate - base) * 100
+  const points = Math.abs(diff) < 0.005 ? '不足 0.01' : Math.abs(diff).toFixed(2)
+  return hint + `\n直连 ${rate(base)}，` + (diff === 0 ? '两侧持平'
+    : `工作台${diff > 0 ? '高' : '低'} ${points} 个百分点`)
+}
 
 function Stages({ paired }: { paired: Pairs }) {
   const [full, setFull] = useState(true)
   const { count, traceCount, toolCount, rows, overall } = stageComparison(paired)
   const columns = fields.filter(field => full || (field !== 'input' && field !== 'cached' && field !== 'output'))
-  function line(row: typeof overall | typeof rows[number]) {
+  function line(row: StageRow) {
     return <tr key={row.label}>
       <th scope="row">{row.label}</th>
       {sides.map(side => columns.map(field => {
@@ -140,7 +157,9 @@ function Stages({ paired }: { paired: Pairs }) {
           : row[side] ? '无输入，无法计算命中率'
           : traceCount < count ? '无单独响应或缺少明细'
           : row.tools[side] ? '工具出现在组合响应中，未单独报告本项用量' : '本阶段无单独响应'
-        return <td key={side + field} className={missing ? 'swe-missing' : undefined} title={missing}>
+        const hint = field === 'hitRate' ? cacheHint(row, side, count) : undefined
+        return <td key={side + field} className={missing ? 'swe-missing' : undefined}
+          title={missing ?? hint} aria-label={hint}>
           <Metric value={value} base={side === 'platform' && row.comparable ? read('direct') : null}
             time={field === 'elapsed'} percent={field === 'hitRate'} />
         </td>
@@ -151,6 +170,7 @@ function Stages({ paired }: { paired: Pairs }) {
     <div className="row">
       <h2><Layers size={17} />阶段对比</h2>
       <span className="counter">每题平均</span><span className="counter">{rows.length} 个阶段</span>
+      <span className="swe-caption">缓存命中率 = 缓存输入 ÷ 输入 · 绿色 ↑ 表示命中率高于直连，悬停查看计算明细</span>
       <div className="swe-grouping" role="group" aria-label="阶段指标">
         <button type="button" aria-pressed={!full} onClick={() => setFull(false)}>核心指标</button>
         <button type="button" aria-pressed={full} onClick={() => setFull(true)}>全部指标</button>

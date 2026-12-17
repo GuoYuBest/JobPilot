@@ -72,7 +72,9 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
         query = current.text if isinstance(current, HumanMessage) else ""
         if isinstance(context, _TaskContext):
             query = f"{query}\n{context.focus}"
-        rules, *references = load_project_documents(role, context, query=query)
+        rules, *references = load_project_documents(
+            role, context, query=query, include_missing_notice=context.workbench
+        )
         prefix = PROJECT_NOTICE + rules
         phase = ensure_config().get("configurable", {}).get("jobpilot_phase")
         instructions = role_instructions(role, phase)

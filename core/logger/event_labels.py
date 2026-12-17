@@ -2,7 +2,7 @@
 
 import re
 
-from .command_labels import COMMAND_NAMES, is_simple_search, parse_command
+from .command_labels import COMMAND_NAMES, command_actions, is_simple_search, parse_command
 
 # 只概括诉求，不能用于判断授权、角色或执行结果。
 _ACTIONS = {
@@ -262,6 +262,13 @@ _NO_MATCH = "检索无匹配"
 _UNKNOWN_FAILURE = "原因未识别"
 FAILURE_REASONS = frozenset((*_FAILURE_PATTERNS, _INTERRUPTED, _NO_MATCH, _UNKNOWN_FAILURE))
 
+# git diff --check 可在同一行列出多项诊断。只认完整的文件、行号和固定诊断格式。
+_GIT_SPACE = (
+    r"(?:trailing whitespace|space before tab in indent|new blank line at eof|"
+    r"indent with spaces|tab in indent)"
+)
+_GIT_CHECK = re.compile(rf"^[^\r\n]+:[1-9][0-9]*: {_GIT_SPACE}(?:, {_GIT_SPACE})*\.\r?$", re.M)
+
 
 def classify_tool_failure(item: dict[str, object]) -> str:
     """工具已判失败时才归类。优先看错误字段，缺少证据时不从退出码猜原因。"""
@@ -290,4 +297,10 @@ def classify_tool_failure(item: dict[str, object]) -> str:
             for reason, pattern in _FAILURE_PATTERNS.items():
                 if re.search(pattern, tail, re.MULTILINE):
                     return reason
+            if (
+                item.get("type") == "command_execution"
+                and _GIT_CHECK.search(tail)
+                and "git diff --check" in command_actions(item.get("command"))
+            ):
+                return "代码检查未通过"
     return _UNKNOWN_FAILURE

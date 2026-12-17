@@ -72,8 +72,10 @@ _INSTRUCTIONS = (
     "禁止再次调用 JobPilot、Codex、其他 Agent 或外部服务。禁止提交或推送。"
 )
 _WINDOWS_READ = (
-    "用非登录 PowerShell，不嵌套。git status --short 查改动，Get-Content -LiteralPath 文件 "
-    "-Encoding utf8 读文件。限目标目录，已跟踪文件用 git grep -n -F，其他用 Select-String，"
+    "用非登录 PowerShell，不嵌套。git status --short 查改动。未核实的路径先用 "
+    "Test-Path -LiteralPath 路径 -PathType Leaf，只有文件才用 Get-Content -LiteralPath 路径 "
+    "-Encoding utf8。缺失时说明影响，权限及读取错误如实报告。限目标目录，"
+    "可能无匹配时对已确认文件用 Select-String，已跟踪文件可用 git grep -n -F。"
     "避开 rg、构建产物和临时目录。区分无匹配、权限错误和验证失败。"
 )
 _FINDINGS = (

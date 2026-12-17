@@ -211,6 +211,37 @@ def test_command_actions_keep_only_known_operations(command: str, action: str | 
         ),
         ({"aggregated_output": "test_permission_denied test_filenotfounderror"}, "原因未识别"),
         ({"aggregated_output": "private\nFound 1 error."}, "代码检查未通过"),
+        (
+            {
+                "command": "pwsh -Command 'git diff --check'",
+                "aggregated_output": "private.py:88: trailing whitespace.\r\n+private\r\n",
+                "exit_code": 1,
+            },
+            "代码检查未通过",
+        ),
+        (
+            {
+                "command": "git diff --cached --check",
+                "stderr": "private file:2: trailing whitespace, space before tab in indent.",
+            },
+            "代码检查未通过",
+        ),
+        (
+            {
+                "command": "git diff --check",
+                "aggregated_output": "private:3: new blank line at EOF.",
+            },
+            "代码检查未通过",
+        ),
+        (
+            {"command": "git diff --check", "aggregated_output": "private trailing whitespace."},
+            "原因未识别",
+        ),
+        (
+            {"command": "git diff", "aggregated_output": "private.py:88: trailing whitespace."},
+            "原因未识别",
+        ),
+        ({"command": "git diff --check", "exit_code": 1}, "原因未识别"),
         ({"type": "file_change", "error": "Failed to apply patch to private"}, "补丁应用失败"),
         ({"type": "mcp_tool_call", "error": {"code": "ETIMEDOUT"}}, "执行超时"),
         ({"status": "interrupted", "error": "permission denied"}, "调用已中断"),

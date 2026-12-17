@@ -114,12 +114,28 @@ def export_snapshot(root: Path, commit: str) -> None:
         files.extractall(root)
 
 
+def _configure_snapshot_whitespace(root: Path) -> None:
+    """保留历史副本的换行字节，仅在索引和工作区均为纯 CRLF 时按行尾解释 CR。"""
+    entries = command(root, "git", "ls-files", "--eol", "-z")
+    endings = {tuple(row.split(None, 2)[:2]) for row in entries.split(b"\0") if row}
+    endings.discard((b"i/-text", b"w/-text"))
+    endings.discard((b"i/none", b"w/none"))
+    if endings != {(b"i/crlf", b"w/crlf")}:
+        return
+    # 保留继承的额外检查。cr-at-eol 不会放过 CR 之前的空格、制表符和空行。
+    current = command(root, "git", "config", "--get", "--default", "", "core.whitespace")
+    rules = current.decode("utf8").strip()
+    updated = f"{rules},cr-at-eol" if rules else "cr-at-eol"
+    command(root, "git", "config", "--local", "core.whitespace", updated)
+
+
 def prepare(root: Path, base: str) -> None:
     """只提供单一代码快照，没有远程、修复提交或评分文件。"""
     export_snapshot(root, base)
     command(root, "git", "init", "-q")
     command(root, "git", "config", "core.autocrlf", "false")
     command(root, "git", "add", ".")
+    _configure_snapshot_whitespace(root)
     command(
         root,
         "git",

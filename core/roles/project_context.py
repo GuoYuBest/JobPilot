@@ -1,6 +1,7 @@
 """按本次调用的项目和模块读取开发规则。"""
 
 from pathlib import Path
+from stat import S_ISREG
 
 from langchain_core.documents import Document
 from langsmith import tracing_context
@@ -12,6 +13,7 @@ from .section_retriever import ProjectSectionRetriever
 from .workbench_docs import scope_document
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_WORKBENCH_ARCHITECTURE = Path("core/ARCHITECTURE.md")
 _DEFAULT_MODULES = {
     Role.BACKEND_DEVELOPER: ("backend",),
     Role.FRONTEND_DEVELOPER: ("frontend",),
@@ -43,7 +45,7 @@ def _select_documents(role: Role, context: ProjectContext) -> dict[Path, bool]:
     """返回相对路径和是否必需。显式选择的文档不能默默缺失。"""
     documents = {Path("AGENTS.md"): True}
     if context.include_architecture:
-        documents[Path("core/ARCHITECTURE.md" if context.workbench else "ARCHITECTURE.md")] = False
+        documents[_WORKBENCH_ARCHITECTURE if context.workbench else Path("ARCHITECTURE.md")] = False
     modules = context.modules
     if modules is None:
         modules = _DEFAULT_MODULES.get(role, ())
@@ -76,19 +78,26 @@ def load_project_context(role: Role, context: ProjectContext, *, query: str = ""
 
 
 def load_project_documents(
-    role: Role, context: ProjectContext, *, query: str = ""
+    role: Role, context: ProjectContext, *, query: str = "", include_missing_notice: bool = False
 ) -> tuple[str, ...]:
     """首项固定为根规则，工作台按已核实的原文精简。只有其余文件按任务筛选章节。"""
     root = context.root.resolve(strict=True)
     documents: list[Document] = []
+    is_architecture_missing = False
     remaining = _MAX_DOCUMENT_BYTES
     for relative, is_required in _select_documents(role, context).items():
         path = root / relative
         if path.resolve() != path:
             raise ValueError("项目文档不能通过链接重定向")
-        if not is_required and not path.exists():
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError:
+            if is_required:
+                raise FileNotFoundError(f"缺少项目文档 {relative.as_posix()}") from None
+            if context.workbench and relative == _WORKBENCH_ARCHITECTURE:
+                is_architecture_missing = True
             continue
-        if not path.is_file():
+        if not S_ISREG(mode):
             raise FileNotFoundError(f"缺少项目文档 {relative.as_posix()}")
         with path.open("rb") as source:
             data = source.read(remaining + 1)
@@ -111,6 +120,10 @@ def load_project_documents(
             references = ProjectSectionRetriever(documents=references).invoke(
                 query, config={"callbacks": []}
             )
-    return tuple(
+    result = tuple(
         f"【{doc.metadata['source']}】\n{doc.page_content}" for doc in (rules, *references)
     )
+    # 仅传递宿主已核实的缺口，不把未选中、内容为空或检索未命中当成文件缺失。
+    if include_missing_notice and is_architecture_missing:
+        return (*result, "【资料核查】当前工作区缺少 core/ARCHITECTURE.md，请说明影响，勿再读取。")
+    return result
