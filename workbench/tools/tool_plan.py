@@ -79,7 +79,9 @@ def plan_reads(
         hint = f"非Python无行号{_numbers(searches, _MAX_ITEMS)}用search_code按符号搜。"
         if len(searches) > _MAX_ITEMS:
             hint += "每批≤8。"
-    elif any(key not in seen and _parse_location(key) for key in symbols):
+    elif (phase == "document" or not locations) and any(
+        key not in seen and _parse_location(key) for key in symbols
+    ):
         hint = "候选按坐标用read_batch，兼搜用inspect_code，仅搜用search_code。"
     else:
         return ""

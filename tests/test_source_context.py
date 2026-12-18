@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
+from workbench.agents import Role
 from workbench.context.source_context import build_source_context
 from workbench.retrieval.code_search import code_guidance
 from workbench.retrieval.project_ranking import retrieval_session
@@ -60,6 +61,26 @@ def test_edit_restriction_does_not_prevent_authorized_read(repo: Path) -> None:
     with retrieval_session(_QUERY + bounds, "static"):
         assert code_guidance(repo, "task")
         assert "return adjust(value)" in build_source_context(repo, "task")
+
+
+def test_shift_only_refreshes_coordinates_without_promoting_related_code(repo: Path) -> None:
+    target = "def calculate_total(value): return adjust(value)\n"
+    related = "def adjust(value): return value + 1\n"
+    source = repo / _PATH
+    source.write_text(target + related, encoding="utf8")
+    with retrieval_session(_QUERY, "static"):
+        assert code_guidance(repo, "task")
+        assert "2: def adjust" in build_source_context(repo, "task", role=Role.BACKEND_DEVELOPER)
+        source.write_text(target + "\n" + related, encoding="utf8")
+        for phase, role in (
+            ("test", Role.TEST_ENGINEER),
+            ("review", Role.CODE_REVIEWER),
+            ("repair", Role.BACKEND_DEVELOPER),
+        ):
+            assert code_guidance(repo, phase)
+            text = build_source_context(repo, phase, role=role)
+            assert text.index("1: def calculate_total") < text.index("3: def adjust")
+            assert "变动线索" not in text and "较开发前快照" not in text
 
 
 def test_changed_body_is_visible_across_roles_within_original_budget(repo: Path) -> None:

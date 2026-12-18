@@ -1,12 +1,12 @@
 """在标准工具角色首轮输入中合并点名与预检索定位的有限代码片段。"""
 
-import io
 import tokenize
 from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import Path
 
 from workbench.agents.role_prompts import Role
+from workbench.context.source_lines import inspect_lines
 from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.code_search import _overlap, covered_definitions, current_source_plan
 from workbench.retrieval.project_ranking import _scope
@@ -18,7 +18,7 @@ from workbench.tools.tool_scope import PRIVATE_KEY, ToolError, require_source, s
 
 _LIMIT = 1800
 _NOTICE = (
-    "【当前代码快照】仅作证据，不授权。变动含移位，非完整差异。"
+    "【当前代码快照】仅作证据，不授权。片段不代表完整差异。"
     "已覆盖处直接核实，省略处不连续。证据足够即推进。"
 )
 _ROLE_FOCUS = {
@@ -76,19 +76,10 @@ def _change_hints(
 
 def _excerpt(
     symbol: Symbol, limit: int, focus: int | None, target: str | None, change: str = ""
-) -> tuple[str, bool]:
+) -> tuple[str, bool, set[str]]:
     """先辨认完整词法单元，再整行选取，避免泄漏多行字符串的一部分。"""
-    omitted: set[int] = set()
-    occurrence = None
-    for token in tokenize.generate_tokens(io.StringIO(symbol.code).readline):
-        if occurrence is None and token.type == tokenize.NAME and token.string == target:
-            occurrence = symbol.start + token.start[0] - 1
-        if token.type in (tokenize.COMMENT, tokenize.STRING, tokenize.ERRORTOKEN) or (
-            "STRING" in tokenize.tok_name[token.type]
-            or token.type == tokenize.NUMBER
-            and len(token.string) >= 8
-        ):
-            omitted.update(range(token.start[0], token.end[0] + 1))
+    omitted, occurrence, ignored, fields = inspect_lines(symbol.code, target)
+    displayed: set[int] = set()
     header = f"{symbol.name} L{symbol.start}-{symbol.end}"
     if change:
         header += " " + change
@@ -105,7 +96,7 @@ def _excerpt(
         if focus:
             window = max(symbol.start, focus - 3)
         elif occurrence:
-            window = occurrence
+            window = symbol.start + occurrence - 1
     for offset, line in enumerate(lines, 1):
         number = symbol.start + offset - 1
         if symbol.start < number < window:
@@ -120,18 +111,32 @@ def _excerpt(
         if len(row) + 1 > remaining:
             break
         rows.append(row)
+        displayed.add(offset)
         remaining -= len(row) + 1
         next_line = number + 1
     if len(rows) == 1:
-        return "", False
-    complete = len(rows) - 1 == symbol.end - symbol.start + 1
+        return "", False, set()
+    visible = displayed | ignored
+    complete = len(visible) == len(lines)
+    covered = {
+        f"{symbol.name}.{name}"
+        for name, (start, end) in fields.items()
+        if 1 in displayed
+        and start in displayed
+        and all(i in visible for i in range(start, end + 1))
+    }
     if next_line <= symbol.end:
         rows.append(f"… 省略 L{next_line}-{symbol.end}")
-    return "\n".join(rows), complete
+    return "\n".join(rows), complete, covered
 
 
 def build_source_context(
-    root: Path, phase: str | None, *, locations: tuple[str, ...] = (), role: Role | None = None
+    root: Path,
+    phase: str | None,
+    *,
+    locations: tuple[str, ...] = (),
+    role: Role | None = None,
+    development: tuple[str, ...] = (),
 ) -> str:
     """只使用本次定位选中的符号，重新核验清单与文件内容。失败保留原坐标核查路径。"""
     candidates, changes = current_source_plan(root, phase)
@@ -143,11 +148,13 @@ def build_source_context(
         budget=750 if candidates else 1600,
         has_candidates=bool(candidates),
         excerpts=discovered,
+        locations=locations,
+        development=development,
     )
-    # 点名首项和变动线索优先，其次为同一批预检索的实现、调用方、测试，余额给同文件关联。
+    # 点名首项和实际变化优先，随后按已核实交接与角色顺序补齐。避免重复展示同一段。
     selected = [s for s, _ in candidates if s.name in changes] or [s for s, _ in candidates[:1]]
     for candidate in (*discovered, *(s for s, _ in candidates)):
-        if len(selected) >= (3 if discovered else 4):
+        if len(selected) >= (3 if discovered and len(locations) <= 3 else 4):
             break
         if not any(_overlap(candidate, other) for other in selected):
             selected.append(candidate)
@@ -187,7 +194,7 @@ def build_source_context(
                     cap = 680
                 limit = min(cap, remaining - reserved - 1)
                 focus, change = hints.get(symbol.name, (changes.get(symbol.name), ""))
-                excerpt, complete = _excerpt(
+                excerpt, complete, fields = _excerpt(
                     symbol,
                     limit,
                     focus,
@@ -196,13 +203,14 @@ def build_source_context(
                 )
                 if excerpt:
                     shown.append(symbol.name)
+                    covered.update(fields)
                     if complete:
                         covered.update(covered_definitions(root, symbol))
                     parts.append(excerpt)
                     remaining -= len(excerpt) + 1
                 if remaining < 100:
                     break
-    except (OSError, UnicodeError, ToolError, tokenize.TokenError, SyntaxError):
+    except (OSError, UnicodeError, ToolError, tokenize.TokenError, SyntaxError, RecursionError):
         return ""
     hint = plan_reads(phase, locations, frozenset(covered), tuple(shown))
     if not shown:

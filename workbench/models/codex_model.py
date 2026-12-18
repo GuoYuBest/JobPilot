@@ -706,7 +706,11 @@ class CodexChatModel(BaseChatModel):
         if standard_tools and summary_id is None and original_system is not None:
             # 资料只进入本次 CLI 的非共享区。不持久化、不送摘要，也不以片段触发压缩。
             excerpt = build_source_context(
-                root, phase, locations=config.get("jobpilot_location_items", ()), role=self.role
+                root,
+                phase,
+                locations=config.get("jobpilot_location_items", ()),
+                role=self.role,
+                development=config.get("jobpilot_development_items", ()),
             )
             if excerpt and prompt == prefix + get_buffer_string(messages, format="xml"):
                 augmented = [*messages[:2], AIMessage(content=excerpt), *messages[2:]]

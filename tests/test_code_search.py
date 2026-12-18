@@ -253,14 +253,16 @@ def test_new_matching_definition_precedes_moved_candidates_within_limits(workspa
     path.write_bytes(source.encode())
     with retrieval_session(f"修改 {_PATH}，检查 alpha beta gamma zeta", "static"):
         assert code_guidance(workspace, "task")
-        path.write_bytes(("\n" + source + "def zeta(): return 2\ndef private(): return 3").encode())
+        shifted = source.replace("def gamma", "\ndef gamma")
+        path.write_bytes((shifted + "def zeta(): return 2\ndef private(): return 3").encode())
         hint = code_guidance(workspace, "test")
         assert hint and len(hint.splitlines()) == 4
         assert hint.splitlines()[1] == f"{_PATH}:zeta L5-5"
         candidates, changed = current_source_plan(workspace, "test")
-        assert len(candidates) == len(changed) == 3
-        assert all(changed[s.name] == s.start for s, _ in candidates)
-        assert _PATH + ":private" not in changed
+        assert changed == {_PATH + ":zeta": 5}
+        assert [s.name for s, _ in candidates] == [
+            f"{_PATH}:{name}" for name in ("zeta", "alpha", "beta")
+        ]
         assert code_guidance(workspace, "task")
         assert current_source_plan(workspace, "task")[1] == {}
 
@@ -303,7 +305,7 @@ def test_source_plan_isolated_by_root_request_and_phase(workspace: Path) -> None
         assert code_guidance(workspace, "task")
         assert code_guidance(other, "test")
         assert current_source_plan(other, "test")[1] == {}
-        (workspace / _PATH).write_bytes(("\n" + _SOURCE).encode())
+        (workspace / _PATH).write_bytes(_SOURCE.replace("'private-source'", "2").encode())
         assert code_guidance(workspace, "test")
         assert current_source_plan(workspace, "test")[1] == {_PATH + ":Invoice.amount": 3}
         with retrieval_session(_QUERY, "static"):

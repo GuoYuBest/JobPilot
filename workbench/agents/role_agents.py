@@ -142,7 +142,7 @@ def invoke_role(
     # Agent 会给未编号的消息补 ID。保留历史来源编号，避免把临时编号带到下一角色。
     state: InputAgentState = {"messages": [item.model_copy() for item in history]}
     # 只从本轮宿主组装的计划判断测试范围。历史、任务标题和模型自由文本不参与。
-    development = material.get("development") if phase == "test" and material else None
+    development = material.get("development") if material and phase in ("test", "review") else None
     if material is not None:
         context = _TaskContext(
             **(context or ProjectContext()).model_dump(), focus=_extract_task_focus(material)
@@ -164,8 +164,12 @@ def invoke_role(
                 and material
                 and phase in ("task", "test", "repair", "review")
                 else (),
+                "jobpilot_development_items": _location_items({"development": development})
+                if context and context.workbench and phase in ("test", "review")
+                else (),
                 "jobpilot_execution_role": execution_role,
-                "jobpilot_single_development": isinstance(development, list)
+                "jobpilot_single_development": phase == "test"
+                and isinstance(development, list)
                 and len(development) == 1,
             }
         }

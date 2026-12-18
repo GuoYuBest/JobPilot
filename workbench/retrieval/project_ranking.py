@@ -8,6 +8,7 @@ from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from hashlib import sha256
+from pathlib import Path
 from threading import Lock
 from time import perf_counter
 from typing import TYPE_CHECKING
@@ -75,7 +76,6 @@ class _SourceSnapshot:
     digest: bytes
     symbols: dict[str, "Symbol"]
     updated: dict[str, int] = field(default_factory=dict)
-    moved: frozenset[str] = frozenset()
     selected: tuple[str, ...] = ()
 
 
@@ -90,6 +90,7 @@ class _Ranking:
         self.source_cache: dict[tuple[str, str], _SourceSnapshot] = {}
         # 仅本次调度内首个开发快照的起行与逐行摘要，按副本和限定名隔离。
         self.initial_lines: dict[tuple[str, str], tuple[int, tuple[bytes, ...]]] = {}
+        self.initial_tests: dict[Path, frozenset[str] | None] = {}
         self.source_picks: tuple[str, str, tuple[Symbol, ...]] | None = None
         self.code_selection: tuple[bytes, tuple[str, ...]] | None = None
         self.discovery: tuple[bytes, RetrievalResult] | None = None

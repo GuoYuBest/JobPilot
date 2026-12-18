@@ -48,6 +48,7 @@ from workbench.context.project_context import (
     load_project_context,
     load_project_documents,
 )
+from workbench.context.source_context import build_source_context
 from workbench.evaluation.evaluation_store import evaluate_history
 from workbench.logger import configure_llm_logging, shutdown_llm_logging
 from workbench.logger.codex_events import CodexEvents
@@ -579,11 +580,22 @@ def test_first_read_plan_uses_only_current_visible_handoffs(
         _PASSED,
         _AUDIT,
     )
-    with patch("workbench.models.codex_model.run_metered", side_effect=cli) as driver:
+    with (
+        patch("workbench.models.codex_model.run_metered", side_effect=cli) as driver,
+        patch(
+            "workbench.models.codex_model.build_source_context", wraps=build_source_context
+        ) as preview,
+    ):
         result = run_development("修改筛选并验证", execute=True)
     assert result.status == "routed"
     prompts = [call.kwargs["prompt"].decode() for call in driver.call_args_list]
     assert len(prompts) == 5
+    for call in preview.call_args_list:
+        assert call.kwargs["development"] == (
+            ("workbench/agents/cart.py:Cart.total@42",)
+            if call.args[1] in ("test", "review")
+            else ()
+        )
     assert ["仅缺证据时按需补查：" in prompt for prompt in prompts] == [False] * 2 + [True] * 3
     assert "inspect_code读1,3，非Python无行号2" in prompts[2]
     for prompt in prompts[3:]:

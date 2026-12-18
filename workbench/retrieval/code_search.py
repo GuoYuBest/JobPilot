@@ -230,7 +230,6 @@ def _refresh(
 
     # 仅记本次调度中观察到的变化。首见文件没有比较依据，消失或歧义的定义不沿用。
     updated: dict[str, int] = {}
-    moved = set(previous.moved.intersection(symbols))
     for key, item in symbols.items():
         before = previous.symbols.get(key)
         if before is None:
@@ -243,14 +242,12 @@ def _refresh(
                 line += 1
             updated[key] = min(line, item.end)
         elif key in previous.updated:
+            # 起行变化只平移已有变动线索，不能把未改的定义提到首位。
             updated[key] = previous.updated[key] + item.start - before.start
-        elif item.start != before.start:
-            moved.add(key)
     return _SourceSnapshot(
         digest,
         symbols,
         updated,
-        frozenset(moved - updated.keys()),
         tuple(key for key in previous.selected if key in symbols),
     )
 
@@ -258,16 +255,13 @@ def _refresh(
 def _prioritize_changes(picks: list[Symbol], snapshots: list[_SourceSnapshot]) -> list[Symbol]:
     # 复用已选限定名时只取当前定义。变更本身不使未命中的任意定义进入候选。
     updated = {key for snapshot in snapshots for key in snapshot.updated}
-    moved = {key for snapshot in snapshots for key in snapshot.moved}
     previous = [
         snapshot.symbols[key]
         for snapshot in snapshots
         for key in snapshot.selected
-        if key in updated or key in moved
+        if key in updated
     ]
-    candidates = sorted(
-        [*previous, *picks], key=lambda s: (s.name not in updated, s.name not in moved)
-    )
+    candidates = sorted([*previous, *picks], key=lambda s: s.name not in updated)
     result: list[Symbol] = []
     for item in candidates:
         if not any(_overlap(item, other) for other in result):
@@ -307,7 +301,7 @@ def code_guidance(root: Path, phase: str | None) -> str | None:
                 if ranking.mode == "gemma_code" and symbols
                 else []
             )
-            has_changes = phase in _FOLLOW_UP and any(s.updated or s.moved for s in snapshots)
+            has_changes = phase in _FOLLOW_UP and any(s.updated for s in snapshots)
             picks = selected or rank_symbols(ranking.text, symbols, limit=8 if has_changes else 3)
             if has_changes:
                 picks = _prioritize_changes(picks, snapshots)
@@ -362,9 +356,8 @@ def current_source_plan(
         def snapshot(item: Symbol) -> _SourceSnapshot:
             return ranking.source_cache[str(root), item.name.partition(":")[0]]
 
-        def priority(item: Symbol) -> tuple[bool, bool]:
-            source = snapshot(item)
-            return item.name not in source.updated, item.name not in source.moved
+        def is_unchanged(item: Symbol) -> bool:
+            return item.name not in snapshot(item).updated
 
         picks = list(current[2])
         related = [
@@ -374,24 +367,21 @@ def current_source_plan(
             if (other.name in item.refs or item.name in other.refs) and len(other.name) <= 150
         ]
         if phase in _FOLLOW_UP:
-            related.sort(key=priority)
+            related.sort(key=is_unchanged)
         for other in related:
             if len(picks) >= 4:
                 break
             if not any(_overlap(other, item) for item in picks):
                 picks.append(other)
         if phase in _FOLLOW_UP:
-            picks.sort(key=priority)
+            picks.sort(key=is_unchanged)
         changed: dict[str, int] = {}
         candidates = []
         for item in picks:
             source = snapshot(item)
             candidates.append((item, source.digest))
-            if phase in _FOLLOW_UP:
-                if item.name in source.updated:
-                    changed[item.name] = source.updated[item.name]
-                elif item.name in source.moved:
-                    changed[item.name] = item.start
+            if phase in _FOLLOW_UP and item.name in source.updated:
+                changed[item.name] = source.updated[item.name]
         return candidates, changed
 
 

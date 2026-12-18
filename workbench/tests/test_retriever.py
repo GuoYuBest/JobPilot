@@ -15,6 +15,7 @@ from workbench.retrieval import CodeRetriever, RetrievalRequest
 from workbench.retrieval.project_ranking import retrieval_session
 from workbench.retrieval.query import can_discover
 from workbench.tools import retrieval_scope
+from workbench.tools.file_snapshot import read_snapshot
 
 _SOURCE = {
     "core/cards.py": 'def charge():\n    """扣款登记"""\n    return "private-source"',
@@ -180,6 +181,142 @@ def test_long_caller_focuses_on_match_and_refreshes_between_roles(tmp_path: Path
         assert "143:     return charge()" in review and "143:     charge()" not in review
         assert "-143,2 +143,1" in review and "api_key" not in review
         assert "private-source" not in review
+
+
+def test_handoffs_select_authorized_sources_and_new_tests(tmp_path: Path) -> None:
+    path = "core/cards.py"
+    model = tmp_path / path
+    model.parent.mkdir()
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    model.write_text(
+        "class Rules:\n"
+        "    options = ConfigDict(strict=True, extra='forbid')\n"
+        "class Ticket(Rules):\n"
+        "    count: int = 2\n",
+        encoding="utf8",
+    )
+    (model.parent / "billing.py").write_text(
+        "from .cards import Ticket\n"
+        "def sell(): return Ticket()\n"
+        "def restore(data):\n"
+        "    # internal note\n"
+        "    return Ticket.validate(data)\n",
+        encoding="utf8",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "core"], cwd=tmp_path, check=True)
+    (tests / "test_old.py").write_text("def test_old(): assert 13", encoding="utf8")
+    locations = (f"{path}:Rules@99", f"{path}:Ticket", "core/billing.py:restore@40")
+    test = "tests/test_new.py:test_ticket"
+    other = ("tests/test_old.py:test_old", "tests/test_hidden.py:test_hidden")
+    with (
+        retrieval_session("修改 Ticket 类", "static"),
+        patch.object(retrieval_scope, "log_event"),
+    ):
+        developer = build_source_context(tmp_path, "task", role=_ROLE, locations=locations)
+        assert "strict=True, extra='forbid'" in developer
+        assert "def restore(data)" in developer and "def sell()" not in developer
+        assert "internal note" not in developer and "read_batch" not in developer
+        model.write_text(model.read_text(encoding="utf8") + "    cost: int = 1\n", encoding="utf8")
+        added = tests / "test_new.py"
+        added.write_text(
+            "def test_ticket(): assert Ticket().cost == 1\ndef test_other(): assert 7",
+            encoding="utf8",
+        )
+        (tests / "test_hidden.py").write_text("def test_hidden(): assert 9", encoding="utf8")
+        all_items = (
+            *locations,
+            f"{path}:Ticket.cost@5",
+            test,
+            *other,
+            "tests/test_new.py:test_other",
+        )
+        for phase, role in (("test", Role.TEST_ENGINEER), ("review", Role.CODE_REVIEWER)):
+            without = build_source_context(tmp_path, phase, role=role, locations=all_items)
+            assert "def test_ticket" not in without
+            text = build_source_context(
+                tmp_path, phase, role=role, locations=all_items, development=(test, *other)
+            )
+            assert "def test_ticket()" in text and "cost: int = 1" in text
+            assert "test_old" not in text and "test_hidden" not in text and "test_other" not in text
+            assert "read_batch读6,7,8" in text and len(text) <= 1800
+            if phase == "test":
+                added.write_text("def test_ticket(): assert Ticket().cost > 0", encoding="utf8")
+            else:
+                assert "cost > 0" in text
+        added.write_text("class test_ticket:\n    def helper(self): return 7", encoding="utf8")
+        as_class = build_source_context(
+            tmp_path, "review", role=Role.CODE_REVIEWER, locations=(test,), development=(test,)
+        )
+        assert "class test_ticket" not in as_class and "helper" not in as_class
+        assert "read_batch读1" in as_class
+        added.write_text("def test_ticket(): pass\n# -----BEGIN PRIVATE KEY-----", encoding="utf8")
+        blocked = build_source_context(
+            tmp_path, "review", role=Role.CODE_REVIEWER, locations=(test,), development=(test,)
+        )
+        assert "def test_ticket" not in blocked and "read_batch读1" in blocked
+    added.write_text("def test_ticket(): pass", encoding="utf8")
+    with retrieval_session("修改 Ticket 类", "static"), patch.object(retrieval_scope, "log_event"):
+        fresh = build_source_context(
+            tmp_path, "test", role=Role.TEST_ENGINEER, locations=(test,), development=(test,)
+        )
+        assert "def test_ticket" not in fresh
+
+
+def test_unignoring_an_existing_test_does_not_authorize_preloading(tmp_path: Path) -> None:
+    for path, text in _SOURCE.items():
+        source = tmp_path / path
+        source.parent.mkdir(exist_ok=True)
+        source.write_text(text, encoding="utf8")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    old = tmp_path / "tests/test_extra.py"
+    old.write_text("def test_extra(): assert 29", encoding="utf8")
+    ignore = tmp_path / ".gitignore"
+    ignore.write_text("tests/test_extra.py\n", encoding="utf8")
+    items = ("tests/test_extra.py:test_extra",)
+    with (
+        retrieval_session("修改 charge 函数", "static"),
+        patch.object(retrieval_scope, "log_event"),
+        patch.object(retrieval_scope, "read_snapshot", wraps=read_snapshot) as read,
+    ):
+        build_source_context(tmp_path, "task", role=_ROLE)
+        ignore.write_text("", encoding="utf8")
+        text = build_source_context(
+            tmp_path, "test", role=Role.TEST_ENGINEER, locations=items, development=items
+        )
+        assert all(call.args[0] != old for call in read.call_args_list)
+        assert "def test_extra" not in text and "read_batch读1" in text
+
+
+def test_filtered_new_tests_count_towards_read_limit(tmp_path: Path) -> None:
+    paths = [f"tests/test_note{i}.py" for i in range(5)]
+    items = tuple(f"{p}:test_note" for p in paths)
+    with (
+        patch.object(retrieval_scope, "require_source", side_effect=lambda root, name: root / name),
+        patch.object(
+            retrieval_scope, "read_snapshot", return_value=b"# -----BEGIN PRIVATE KEY-----"
+        ) as read,
+    ):
+        assert retrieval_scope._new_tests(tmp_path, set(paths), (items[0], *items)) == {}
+        assert [call.args[0] for call in read.call_args_list] == [tmp_path / p for p in paths[:3]]
+
+
+def test_only_displayed_fields_can_suppress_followup(tmp_path: Path) -> None:
+    sources = {"core/cards.py": "class Ticket:\n    count: int = 2\n    note: str = 'private'\n"}
+    items = tuple(
+        "core/cards.py:" + name
+        for name in ("Ticket.count", "Ticket.note", "Ticket", "Ticket.missing")
+    )
+    with (
+        retrieval_session("修改 Ticket 类", "static"),
+        patch.object(retrieval_scope, "load_sources", return_value=sources),
+        patch.object(retrieval_scope, "log_event"),
+    ):
+        text = build_source_context(tmp_path, "task", role=_ROLE, locations=items)
+        assert "count: int = 2" in text and "private" not in text
+        assert "read_batch读2,3,4" in text
 
 
 def test_ambiguous_definitions_are_coordinates_only(tmp_path: Path) -> None:
