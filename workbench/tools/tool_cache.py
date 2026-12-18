@@ -26,10 +26,43 @@ class Part:
     text: str
 
 
-class FileReuse(BaseModel):
+class _Counters(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    def delta(self, before: Self | None) -> Self | None:
+        if before is None or before == self:
+            return None
+        return type(self).model_validate(
+            {key: value - getattr(before, key) for key, value in self.model_dump().items()}
+        )
+
+
+class ToolTimings(_Counters):
+    """实际启动的只读批次、验证步骤次数及宿主等待时间，包含失败。"""
+
+    read_batches: NonNegativeInt = 0
+    read_ms: NonNegativeInt = 0
+    preflight_calls: NonNegativeInt = 0
+    preflight_ms: NonNegativeInt = 0
+    lint_calls: NonNegativeInt = 0
+    lint_ms: NonNegativeInt = 0
+    typecheck_calls: NonNegativeInt = 0
+    typecheck_ms: NonNegativeInt = 0
+    tests_calls: NonNegativeInt = 0
+    tests_ms: NonNegativeInt = 0
+
+    @model_validator(mode="after")
+    def check_counts(self) -> Self:
+        for step in ("read", "preflight", "lint", "typecheck", "tests"):
+            calls = "read_batches" if step == "read" else f"{step}_calls"
+            if getattr(self, f"{step}_ms") and not getattr(self, calls):
+                raise ValueError("未执行步骤不得记录耗时")
+        return self
+
+
+class FileReuse(_Counters):
     """单个沙箱请求按路径计数。文件对象、选择段、检索和解析可以重叠。"""
 
-    model_config = ConfigDict(strict=True, extra="forbid", frozen=True, hide_input_in_errors=True)
     file_reuses: NonNegativeInt = 0
     section_reuses: NonNegativeInt = 0
     search_reuses: NonNegativeInt = 0
@@ -46,13 +79,6 @@ class ReadStats(FileReuse):
     changed: NonNegativeInt = 0
     uncovered: NonNegativeInt = 0
     failed: NonNegativeInt = 0
-
-    def delta(self, before: Self | None) -> Self | None:
-        if before is None or before == self:
-            return None
-        return type(self).model_validate(
-            {key: value - getattr(before, key) for key, value in self.model_dump().items()}
-        )
 
 
 class ReadObservation(FileReuse):
@@ -98,6 +124,18 @@ class Cache(dict[bytes, Entry]):
         self.hits = 0
         self.total = 0
         self.stats: Counter[str] = Counter()
+        self.timings: Counter[str] = Counter()
+
+    def remember(self, key: bytes, stamp: dict[str, Any], reply: dict[str, object]) -> None:
+        """持锁保存最新核准结果。达到容量后按写入顺序逐出旧结果及对应的片段。"""
+        if key in self:
+            del self[key]
+            self.batches.pop(key, None)
+        elif len(self) >= 64:
+            oldest = next(iter(self))
+            del self[oldest]
+            self.batches.pop(oldest, None)
+        self[key] = (stamp, reply)
 
     def record(self, item: dict[str, Any], count: int, had_candidate: bool) -> None:
         """持锁写入。合并批次中只有首次真正执行，重复项沿用完整结果。"""
@@ -143,6 +181,30 @@ def tool_session() -> Iterator[None]:
 
 def current_cache() -> Cache | None:
     return _cache.get()
+
+
+def tool_timings() -> ToolTimings | None:
+    entries = current_cache()
+    if entries is None:
+        return None
+    with entries.lock:
+        return ToolTimings.model_validate(dict(entries.timings))
+
+
+def record_timing(name: str, elapsed_ms: float) -> None:
+    entries = current_cache()
+    if entries is None:
+        return
+    step = {
+        "verify_python": "preflight",
+        "run_lint": "lint",
+        "type_check": "typecheck",
+        "run_tests": "tests",
+        "read": "read",
+    }[name]
+    with entries.lock:
+        entries.timings["read_batches" if step == "read" else f"{step}_calls"] += 1
+        entries.timings[f"{step}_ms"] += round(elapsed_ms)
 
 
 def read_stats() -> ReadStats | None:

@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Self
 
-from pydantic import BaseModel, ConfigDict, NonNegativeInt, model_validator
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, model_validator
 
 from workbench.agents import Role
 from workbench.logger import get_request_id, is_current_request
@@ -21,6 +21,7 @@ from .tool_scope import SECRET_LINE, ToolError, _allowed, normalize_path
 _TESTS = {"run_tests", "verify_python"}
 _CHECKS = _TESTS | {"check_diff", "type_check", "run_lint"}
 _GIT = {"git_diff", "git_status"}
+_MAX_HUNKS = 3
 
 
 def _is_safe_path(name: str) -> bool:
@@ -29,6 +30,29 @@ def _is_safe_path(name: str) -> bool:
         and not SECRET_LINE.search(name)
         and _allowed(name)
     )
+
+
+def _head_hunks(diff: str, paths: set[str]) -> tuple[str, ...]:
+    """仅提取已签收文件相对 HEAD 的新侧区间（含上下文），不归因到单次补丁。"""
+    if not paths or "[redacted]" in diff or "… [truncated]" in diff:
+        return ()
+    hints: list[str] = []
+    path = ""
+    # Git 的正文行带空格或 +/- 前缀。只按 LF 分隔，源码里的其他换行符不能伪造头部。
+    for row in diff.split("\n"):
+        if row.startswith("diff --git "):
+            header = re.fullmatch(r"diff --git a/(\S+) b/\1", row)
+            path = header[1] if header and header[1] in paths else ""
+        elif path and (match := re.match(r"@@ -\d+(?:,\d+)? \+(\d{1,7})(?:,(\d{1,7}))? @@", row)):
+            start, count = int(match[1]), int(match[2] or 1)
+            end = start + count - 1
+            if 0 < start <= end < 10_000_000:
+                hint = f"{path}:{start}-{end}"
+                if hint not in hints:
+                    hints.append(hint)
+                if len(hints) == _MAX_HUNKS:
+                    break
+    return tuple(hints)
 
 
 class VerificationEvidence(BaseModel):
@@ -42,9 +66,22 @@ class VerificationEvidence(BaseModel):
     diff_read: bool = False
     verified_targets: tuple[str, ...] = ()
     changed_paths: tuple[str, ...] = ()
+    head_hunks: tuple[str, ...] = Field(
+        default=(), max_length=_MAX_HUNKS, exclude_if=lambda value: not value
+    )
 
     @model_validator(mode="after")
     def _check_evidence(self) -> Self:
+        for hint in self.head_hunks:
+            match = re.fullmatch(r"(.+):([1-9][0-9]{0,6})-([1-9][0-9]{0,6})", hint)
+            if (
+                not self.is_confirmed
+                or not self.diff_read
+                or not match
+                or match[1] not in self.changed_paths
+                or int(match[2]) > int(match[3])
+            ):
+                raise ValueError("差异定位必须属于本轮已核实文件")
         if (
             bool(self.tests_passed) != bool(self.verified_targets)
             or self.tests_passed < len(self.verified_targets)
@@ -56,7 +93,7 @@ class VerificationEvidence(BaseModel):
             or any(not _is_safe_path(p) for p in self.verified_targets + self.changed_paths)
             or any(
                 len(set(paths)) != len(paths)
-                for paths in (self.verified_targets, self.changed_paths)
+                for paths in (self.verified_targets, self.changed_paths, self.head_hunks)
             )
         ):
             raise ValueError("验证证据不完整或路径无效")
@@ -133,6 +170,7 @@ class _Turn:
         self.active: dict[str, str] = {}
         self.edited: set[str] = set()
         self.visible: set[str] = set()
+        self.head_hunks: tuple[str, ...] = ()
         self.verified: set[str] = set()
         self.passed = self.failed = self.changes = 0
         self.diff_read = self.finished = False
@@ -149,6 +187,7 @@ class _Turn:
         self.has_test_failure = False
         self.verified.clear()
         self.visible.clear()
+        self.head_hunks = ()
         self.diff_read = False
         key, kind = item.get("id"), item["type"]
         if not isinstance(key, str) or not key.strip():
@@ -205,13 +244,15 @@ class _Turn:
             self.failed += int(name in _CHECKS)
         elif name in _GIT:
             status = body.text
+            diff = ""
+            self.head_hunks = ()
             if name == "git_diff":
                 self.diff_read = True
                 if arguments.get("include_status") is not True or not status.startswith(
                     "[git_status]\n"
                 ):
                     return
-                status, separator, _ = status.removeprefix("[git_status]\n").partition(
+                status, separator, diff = status.removeprefix("[git_status]\n").partition(
                     "\n[git_diff]\n"
                 )
                 if not separator or "… [truncated]" in status:
@@ -224,6 +265,7 @@ class _Turn:
                 for row in status.splitlines()
                 if re.fullmatch(r"(?:[ MADTCU]{2}|\?\?) .+", row)
             } & self.edited
+            self.head_hunks = () if body.truncated else _head_hunks(diff, self.visible)
 
     def confirm(self, item: dict[str, Any]) -> None:
         pending = self.pending.pop(item["id"], None)
@@ -259,6 +301,7 @@ class _Turn:
             failed=self.failed,
             changes=self.changes,
             changed_paths=tuple(sorted(self.visible)),
+            head_hunks=self.head_hunks,
             diff_read=self.diff_read,
         )
 

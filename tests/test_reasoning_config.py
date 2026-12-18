@@ -12,9 +12,30 @@ from pydantic import ValidationError
 
 from backend.config import DevelopmentLogSettings, DevelopmentSettings, ReasoningSettings
 from workbench.agents import Role
+from workbench.agents.prompts.shared_rules import CODE_QUALITY_RULES, COMMON_RULES, WORKBENCH_RULES
 from workbench.agents.role_agents import WORKBENCH_SCOPE
+from workbench.agents.role_prompts import role_instructions
 from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
-from workbench.models.codex_model import CHILD_MARKER, CodexChatModel
+from workbench.models.codex_model import CHILD_MARKER, CodexChatModel, _split_warm_rules
+
+
+@pytest.mark.parametrize("common", [COMMON_RULES, WORKBENCH_RULES[COMMON_RULES]])
+def test_warm_rules_match_only_fixed_role_prefix(common: str) -> None:
+    expected = f"{common}\n\n{CODE_QUALITY_RULES}\n\n"
+    # 资料中的相同文本不可充当角色边界。
+    document = expected + "虚构项目文档，角色材料。"
+    for role in Role:
+        instructions = role_instructions(role, "task")
+        assert instructions.startswith(COMMON_RULES)
+        instructions = common + instructions[len(COMMON_RULES) :]
+        body = document + instructions
+        shared, child = _split_warm_rules(body, len(instructions))
+        assert shared == expected and child == document + instructions[len(expected) :]
+        assert child.startswith(document) and len(shared) + len(child) == len(body)
+        for invalid in (None, True, 0, -1, len(body) + 1, len(instructions) - 1):
+            assert _split_warm_rules(body, invalid) == ("", body)
+        changed = document + instructions.replace(CODE_QUALITY_RULES, "已更新")
+        assert _split_warm_rules(changed, len(changed) - len(document)) == ("", changed)
 
 
 def test_reasoning_defaults_and_local_limits() -> None:

@@ -9,7 +9,7 @@ from workbench.agents import Role
 from workbench.agents.role_agents import RolePhase
 from workbench.logger.workflow_progress import MAX_TASKS
 from workbench.tools.execution_evidence import VerificationEvidence
-from workbench.tools.tool_cache import ReadStats
+from workbench.tools.tool_cache import ReadStats, ToolTimings
 
 from .execution_report import Evidence
 
@@ -65,6 +65,7 @@ class DispatchRun(BaseModel):
     reused_reads: int | None
     eligible_reads: int | None
     read_stats: ReadStats | None = Field(default=None, exclude_if=lambda value: value is None)
+    tool_timings: ToolTimings | None = Field(default=None, exclude_if=lambda value: value is None)
     standard_tools: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     proof: VerificationEvidence | None = Field(default=None, exclude_if=lambda value: value is None)
 
@@ -98,6 +99,7 @@ class DispatchRun(BaseModel):
         previous: str | None,
         proof: VerificationEvidence | None = None,
         read_stats: ReadStats | None = None,
+        tool_timings: ToolTimings | None = None,
     ) -> Self:
         model, effort, chars = (metrics.get(key) for key in ("model", "effort", "context_chars"))
         return cls(
@@ -105,6 +107,7 @@ class DispatchRun(BaseModel):
             standard_tools=proof is not None,
             proof=proof,
             read_stats=read_stats,
+            tool_timings=tool_timings,
             phase=phase,
             task_id=number,
             model=model if isinstance(model, str) else None,

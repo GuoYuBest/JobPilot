@@ -24,6 +24,10 @@ test('拒绝错位的调度建议和不可信的读取计数，建议不参与�
   const run = { role: 'test_engineer', phase: 'test', task_id: 1, model: null, effort: null,
     escalated: false, context_chars: 0, reused_reads: 1, eligible_reads: 1 }
   const review = { ...run, phase: 'review', role: 'code_reviewer', task_id: null }
+  const stats = { full: 1, cold: 0, partial: 0, failed: 0, changed: 0, uncovered: 0, manifest_changes: 0,
+    file_reuses: 1, ast_reuses: 0, search_reuses: 0, section_reuses: 0 }
+  const timings = { read_batches: 1, read_ms: 0, preflight_calls: 0, preflight_ms: 0,
+    lint_calls: 0, lint_ms: 0, typecheck_calls: 0, typecheck_ms: 0, tests_calls: 0, tests_ms: 0 }
   let extra: Record<string, unknown> = { dispatch_runs: [run, review] }
   t.mock.method(globalThis, 'fetch', async () => Response.json({ ...plan, ...extra }))
   const task = await readTask(id, signal)
@@ -41,6 +45,12 @@ test('拒绝错位的调度建议和不可信的读取计数，建议不参与�
     { dispatch: { ...dispatch, assignments: [...assignments.slice(1), assignment, assignment] } },
     { dispatch: { ...dispatch, assignments: [...assignments.slice(1), { ...assignment, locations: [4] }] } },
     { dispatch_runs: [{ ...run, reused_reads: 2 }] },
+    { dispatch_runs: [{ ...run, read_stats: { ...stats, cold: 1 } }] },
+    { dispatch_runs: [{ ...run, read_stats: { ...stats, full: 0, partial: 1 } }] },
+    { dispatch_runs: [{ ...run, read_stats: { ...stats, file_reuses: -1 } }] },
+    { dispatch_runs: [{ ...run, tool_timings: { ...timings, tests_ms: 1 } }] },
+    { dispatch_runs: [{ ...run, tool_timings: { ...timings, read_ms: null } }] },
+    { dispatch_runs: [{ ...run, tool_timings: { ...timings, raw: 'private' } }] },
     { dispatch_runs: [{ ...run, context_chars: -1 }] },
     { dispatch_runs: [{ ...run, task_id: 3 }] },
     { dispatch_runs: [{ ...run, task_id: null }] },

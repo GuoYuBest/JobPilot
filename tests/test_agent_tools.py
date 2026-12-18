@@ -10,7 +10,7 @@ import pytest
 
 from workbench.agents import Role
 from workbench.logger.tool_names import TOOL_SUBTYPES
-from workbench.tools import agent_tools, check_tools, tool_cache
+from workbench.tools import agent_tools, check_tools, tool_cache, tool_scope
 from workbench.tools.agent_tools import (
     _execute,
     _result,
@@ -514,6 +514,97 @@ def test_batch_shares_one_visible_change_list_and_resets(repo: Path) -> None:
         (repo / "added.py").touch()
         assert "added.py" in _contents(call_tool("codex", repo, False, "git_status", {}))["text"]
         assert git.call_count == 2
+
+
+def test_point_batches_filter_only_requested_paths_without_narrowing_preflight(repo: Path) -> None:
+    (repo / "tests").mkdir()
+    (repo / "tests/test_sample.py").touch()
+    for i in range(12):
+        (repo / f"other{i}.py").touch()
+    test = "tests/test_sample.py::test_single"
+    jobs: list[dict[str, Any]] = [
+        {"name": "read_batch", "arguments": {"items": ["sample.py:Visible"]}},
+        {"name": "read_batch", "arguments": {"items": ["./sample.py:1-2"]}},
+    ]
+    with (
+        patch.object(tool_scope, "_is_file", wraps=tool_scope._is_file) as checked,
+        patch.object(check_tools, "_python", return_value=(0, "1 passed")) as python,
+    ):
+        result = agent_tools._run_jobs(repo, False, jobs)
+        assert all(item["reply"]["success"] for item in result)
+        assert {call.args[0].name for call in checked.call_args_list} == {"sample.py"}
+        for name in ("run_tests", "run_lint", "type_check"):
+            checked.reset_mock()
+            path = test if name == "run_tests" else "sample.py"
+            job = {"name": name, "arguments": {"path": [path, path]}}
+            assert agent_tools._run_jobs(repo, True, [job])[0]["reply"]["success"]
+            assert {call.args[0].name for call in checked.call_args_list} == {
+                Path(path.partition("::")[0]).name
+            }
+        assert python.call_count == 3
+        checked.reset_mock()
+        plan = dict(
+            name="verify_python",
+            preflight=True,
+            arguments={"path": "sample.py", "tests": test},
+        )
+        assert agent_tools._run_jobs(repo, False, [plan])[0]["reply"]["success"]
+        assert len({call.args[0] for call in checked.call_args_list}) == 14
+        (repo / "copy.py").hardlink_to(repo / "sample.py")
+        assert not agent_tools._run_jobs(repo, True, [job])[0]["reply"]["success"]
+        assert python.call_count == 3
+
+
+def test_interrupted_batch_counts_wait_without_caching_a_reply(repo: Path) -> None:
+    with (
+        tool_cache.tool_session(),
+        patch.object(agent_tools, "_sandbox", side_effect=TimeoutError) as sandbox,
+        patch.object(agent_tools, "perf_counter", side_effect=[0.0, 0.125]),
+    ):
+        with pytest.raises(TimeoutError):
+            agent_tools.call_read_batch("codex", repo, [("read_batch", {"items": ["sample.py"]})])
+        assert tool_cache.tool_timings() == tool_cache.ToolTimings(read_batches=1, read_ms=125)
+        assert sandbox.call_count == 1 and not tool_cache.current_cache()
+
+
+def test_tool_timings_count_batches_and_only_started_verification_steps(repo: Path) -> None:
+    args = {"path": "sample.py", "tests": "tests/test_sample.py"}
+    ok = {"reply": _result("OK")}
+    fail = {"reply": _result("error", "check_failed", 1)}
+    assert tool_cache.tool_timings() is None
+    with (
+        tool_cache.tool_session(),
+        patch.object(agent_tools, "_sandbox", side_effect=[[ok], [ok], [ok], [fail], [ok]]),
+        patch.object(agent_tools, "perf_counter", side_effect=range(10)),
+    ):
+        call = ("read_batch", {"items": ["sample.py"]})
+        agent_tools.call_read_batch("codex", repo, [call, call])
+        before = tool_cache.tool_timings()
+        assert before == tool_cache.ToolTimings(read_batches=1, read_ms=1000)
+        assert not call_tool("codex", repo, True, "verify_python", args)["success"]
+        assert not call_tool("codex", repo, True, "verify_python", args, guard=lambda: None)[
+            "success"
+        ]
+        after = tool_cache.tool_timings()
+        assert after and after.delta(before) == tool_cache.ToolTimings(
+            preflight_calls=1,
+            preflight_ms=1000,
+            lint_calls=1,
+            lint_ms=1000,
+            typecheck_calls=1,
+            typecheck_ms=1000,
+        )
+        with tool_cache.tool_session():
+            assert tool_cache.tool_timings() == tool_cache.ToolTimings()
+        assert call_tool("codex", repo, True, "run_tests", {"path": args["tests"]})["success"]
+        current = tool_cache.tool_timings()
+        assert current and current.delta(after) == tool_cache.ToolTimings(
+            tests_calls=1, tests_ms=1000
+        )
+        assert current.delta(current) is None
+    assert tool_cache.tool_timings() is None
+    with pytest.raises(ValueError):
+        tool_cache.ToolTimings(read_ms=1)
 
 
 def test_python_plan_guards_separate_sandboxes_and_checks_all_targets(repo: Path) -> None:

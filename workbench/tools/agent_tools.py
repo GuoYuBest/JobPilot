@@ -64,9 +64,11 @@ _LITERAL_SEARCH = (
 _TOOLS: dict[Callable[..., str], str] = {
     source_tools.search_files: "1至8个路径子串或 glob 取并集。",
     search_code: _LITERAL_SEARCH + "或用 symbol=true 仅传单个 Python 标识符及可选范围。",
-    source_tools.inspect_code: "字面检索并读1至7项。path 仅限检索，items 同 read_batch。"
+    source_tools.inspect_code: "查调用方并读1至7项。path 仅限字面检索，items 同 read_batch。"
     + _LITERAL_SEARCH,
-    source_tools.read_batch: "1至8项：文件、文件:起行-末行、文件:符号[@行号]、文件#章节。",
+    source_tools.read_batch: (
+        "已知实现、依赖、用例合并读1至8项。支持文件、文件:起行-末行、文件:符号[@行号]、文件#章节。"
+    ),
     check_tools.git_status: "现存源码状态含未跟踪。",
     check_tools.git_diff: "对 HEAD。path 仅单文件字符串，可省。include_status=true 含全局状态。",
     check_tools.check_diff: "现存跟踪源码空白检查。",
@@ -298,9 +300,11 @@ def _result(
     }
 
 
-def repeated_read_reply() -> dict[str, object]:
+def repeated_read_reply(
+    *, text: str = "本轮同参结果已核对未变，请沿用前次正文。确需重看可再次同参调用。"
+) -> dict[str, object]:
     """同轮完整回执已核实且内容未变时，保留显式重读入口。"""
-    return _result("本轮同参结果已核对未变，请沿用前次正文。确需重看可再次同参调用。")
+    return _result(text)
 
 
 def _execute(root: Path, can_write: bool, name: str, arguments: object) -> dict[str, object]:
@@ -439,10 +443,31 @@ def _run_reads(root: Path, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [ordered[i] for i in range(len(jobs))]
 
 
+def _point_targets(root: Path, jobs: list[dict[str, Any]]) -> frozenset[str] | None:
+    """只看本批实参，不信任缓存中的清单。全局差异、预检或搜索必须使用完整清单。"""
+    targets: set[str] = set()
+    for job in jobs:
+        name = job["name"]
+        if name not in ("read_batch", "run_tests", "run_lint", "type_check"):
+            return None
+        try:
+            args = _validate(name, job["arguments"], True)
+            if name == "read_batch":
+                targets.update(_read_scope(root, name, args)[0])
+            else:
+                paths = args["path"]
+                for path in [paths] if isinstance(paths, str) else paths:
+                    targets.add(normalize_path(root, path.partition("::")[0]))
+        except ToolError:
+            # 参数错误交由原流程逐项报告，不丢弃其他合法读取。
+            return None
+    return frozenset(targets)
+
+
 def _run_jobs(root: Path, verify: bool, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not 1 <= len(jobs) <= MAX_READ_BATCH_SIZE:
         raise ValueError("工具批次大小不符")
-    with source_scope():
+    with source_scope(selected=_point_targets(root, jobs)):
         if any(job["name"] == "verify_python" for job in jobs):
             if verify or len(jobs) != 1 or jobs[0].get("preflight") is not True:
                 raise ValueError("组合验证只能在独立只读沙箱预检")
@@ -575,11 +600,15 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
         job: dict[str, Any] = {"name": name, "arguments": values}
         if cache is not None and name == "read_batch" and isinstance(identity["items"][0], tuple):
             selectors[key] = identity["items"]
-        if cache is not None and (entry := cache.get(key)):
-            job["stamp"], prior[key] = entry
-        elif cache is not None and key in selectors:
+        if cache is not None:
+            with cache.lock:
+                if entry := cache.get(key):
+                    job["stamp"], prior[key] = entry
+        if cache is not None and key in selectors:
+            # 其他批次可能已读取了更新后的同一文件。优先按最新可用版本合成，
+            # 同一指纹保留原回执对象；两种路径都要由当前沙箱重新授权和验签。
             candidate = tool_cache.batch_candidate(cache, root, selectors[key])
-            if candidate:
+            if candidate and candidate[0] != job.get("stamp"):
                 stamp, parts = candidate
                 text = source_tools.replay_batch(selectors[key], parts)
                 if text is not None:
@@ -587,10 +616,12 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
         jobs[key] = job
     if jobs:
         start = perf_counter()
-        outcomes = _sandbox(executable, root, False, list(jobs.values()))
-        log_event(
-            "retrieval.batch", "只读工具批次已执行", elapsed_ms=(perf_counter() - start) * 1000
-        )
+        try:
+            outcomes = _sandbox(executable, root, False, list(jobs.values()))
+        finally:
+            elapsed_ms = (perf_counter() - start) * 1000
+            tool_cache.record_timing("read", elapsed_ms)
+        log_event("retrieval.batch", "只读工具批次已执行", elapsed_ms=elapsed_ms)
         counts = Counter(order)
         for key, item in zip(jobs, outcomes, strict=True):
             if item.get("reused") is True:
@@ -602,18 +633,19 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
                 with cache.lock:
                     cache.record(item, counts[key], key in prior)
                     if item.get("reused") is True:
-                        if key not in cache and len(cache) < 64:
-                            cache[key] = (jobs[key]["stamp"], answers[key])
+                        if key not in cache or cache[key][0] != jobs[key]["stamp"]:
+                            cache.remember(key, jobs[key]["stamp"], answers[key])
                         continue
-                    cache.pop(key, None)
-                    cache.batches.pop(key, None)
-                    if item.get("stamp") and item["reply"]["success"] and len(cache) < 64:
-                        cache[key] = (item["stamp"], answers[key])
+                    if item.get("stamp") and item["reply"]["success"]:
+                        cache.remember(key, item["stamp"], answers[key])
                         if key in selectors and (info := item.get("parts")):
                             body = decode_reply("read_batch", answers[key])
                             texts = batch_texts(body, info["lengths"])
                             indexed = tool_cache.index_batch(selectors[key], texts, info["digests"])
                             cache.batches[key] = root, indexed
+                    else:
+                        cache.pop(key, None)
+                        cache.batches.pop(key, None)
     return [answers[key] for key in order]
 
 
@@ -636,10 +668,19 @@ def call_tool(
         if guard is None:
             return _result(error="access_denied")
         return _verify_python(executable, root, values, guard)
-    reply: _Reply = _sandbox(executable, root, True, [{"name": name, "arguments": values}])[0][
-        "reply"
-    ]
-    return reply
+    return _run_check(executable, root, name, values)
+
+
+def _run_check(executable: str, root: Path, name: str, args: dict[str, Any]) -> _Reply:
+    job: dict[str, Any] = {"name": name, "arguments": args}
+    if name == "verify_python":
+        job["preflight"] = True
+    start = perf_counter()
+    try:
+        reply: _Reply = _sandbox(executable, root, name != "verify_python", [job])[0]["reply"]
+        return reply
+    finally:
+        tool_cache.record_timing(name, (perf_counter() - start) * 1000)
 
 
 def _verify_python(
@@ -649,12 +690,9 @@ def _verify_python(
     failure = None
     for name, args in check_tools.split_python_checks(**values):
         guard()
-        job: dict[str, Any] = {"name": name, "arguments": args}
-        if name == "verify_python":
-            job["preflight"] = True
-        outcome = _sandbox(executable, root, name != "verify_python", [job])[0]
+        reply = _run_check(executable, root, name, args)
         guard()
-        body = decode_reply(name, outcome["reply"])
+        body = decode_reply(name, reply)
         if body.status == "error":
             failure = ToolError(body.error or "internal_error", body.text, body.exit_code)
             break

@@ -35,6 +35,7 @@ from backend.config import (
 )
 from workbench.agents import ROLE_PROMPTS, ROLE_REGISTRY, Role
 from workbench.agents.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
+from workbench.agents.prompts.shared_rules import CODE_QUALITY_RULES, COMMON_RULES, WORKBENCH_RULES
 from workbench.agents.role_agents import PROJECT_PREFIX_CHARS
 from workbench.agents.role_prompts import role_instructions
 from workbench.context.context_compression import PreparedContext, estimate_tokens
@@ -790,16 +791,18 @@ def test_code_map_rechecks_before_public_warmup(
     assert result.status != "routed" and cli.call_count == 1
 
 
+@pytest.mark.parametrize("is_compact", [False, True])
 def test_swe_warmup_precedes_planning_and_excludes_private_messages(
-    cli: Mock, monkeypatch: pytest.MonkeyPatch
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, is_compact: bool
 ) -> None:
     settings = get_development_settings().model_copy(update={"standard_tools": True})
     monkeypatch.setattr("backend.config._development", settings)
     _set_replies(
         cli,
-        _decision("execution", Role.BACKEND_DEVELOPER),
+        _decision("execution", Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER),
         json.dumps(_DOCUMENT),
-        _development_plan(_BACKEND_TASK),
+        _development_plan(_BACKEND_TASK, {**_BACKEND_TASK, "role": Role.FRONTEND_DEVELOPER}),
+        _completed("完成后端"),
         _completed("完成"),
         _PASSED,
         _AUDIT,
@@ -813,17 +816,28 @@ def test_swe_warmup_precedes_planning_and_excludes_private_messages(
         patch("workbench.models.codex_model.needs_warmup", side_effect=lambda: not parent.called),
     ):
         (root / ".git").mkdir()
-        (root / "AGENTS.md").write_text("公共根规则", encoding="utf8")
+        rules = (
+            (Path(__file__).parents[1] / "AGENTS.md").read_text(encoding="utf8")
+            if is_compact
+            else "公共根规则"
+        )
+        (root / "AGENTS.md").write_text(rules, encoding="utf8")
         result = run_development("私有开发需求", execute=True)
     assert result.status == "routed"
     parent.assert_called_once()
     command, _, _, shared, meter = parent.call_args.args
     assert "shell_tool" in command and "--output-schema" not in command
-    assert "公共根规则" in shared and "私有开发需求" not in shared and "role_action" not in shared
+    assert ("JobPilot 项目规则" if is_compact else "公共根规则") in shared
+    assert "私有开发需求" not in shared and "role_action" not in shared
     assert "无通用 shell" in shared and "locations[].item" not in shared
     assert "paired=true" in shared and "whole_word=true" in shared
+    common = WORKBENCH_RULES[COMMON_RULES] if is_compact else COMMON_RULES
+    assert common in shared and CODE_QUALITY_RULES in shared
+    assert {c.kwargs["events"].role for c in cli.call_args_list[1:]} == set(Role)
     for call in cli.call_args_list[1:]:
         text = call.kwargs["prompt"].decode()
+        assert call.kwargs["shared"] == shared and text.startswith(shared)
+        assert text.count(common) == text.count(CODE_QUALITY_RULES) == 1
         assert "无通用 shell" in text and "write_stdin" not in text and "独立脚本" not in text
         assert ("须自行实际运行" in text) == (call.kwargs["events"].role is Role.TEST_ENGINEER)
     assert [m.role for m in meters[:3]] == ["intent", "warmup", "project_manager"]
@@ -3209,10 +3223,14 @@ def test_host_proofs_are_scoped_to_latest_repair_and_current_tests(
         verified_targets=("tests/test_private_self.py",),
         changes=1,
         changed_paths=("backend/old.py",),
+        diff_read=True,
+        head_hunks=("backend/old.py:3-7",),
     )
     test = VerificationEvidence(tests_passed=3, verified_targets=("tests/test_private_old.py",))
     review = VerificationEvidence(diff_read=True)
-    fixed = dev.model_copy(update={"changed_paths": ("backend/new.py",)})
+    fixed = dev.model_copy(
+        update={"changed_paths": ("backend/new.py",), "head_hunks": ("backend/new.py:9-12",)}
+    )
     retest = VerificationEvidence(tests_passed=4, verified_targets=("tests/test_private_new.py",))
     with patch(
         "workbench.tools.execution_evidence._Stage.snapshot",
@@ -3230,6 +3248,9 @@ def test_host_proofs_are_scoped_to_latest_repair_and_current_tests(
     assert all("test_private_self" not in prompt for prompt in prompts)
     assert "backend/old.py" in prompts[3] and "backend/old.py" not in prompts[6]
     assert "backend/new.py" in prompts[6] and "test_private_old" not in prompts[6]
+    assert all("backend/old.py:3-7" in prompts[i] for i in (3, 4))
+    assert all("backend/new.py:9-12" in prompts[i] for i in (6, 7))
+    assert all("backend/old.py:3-7" not in prompts[i] for i in (6, 7))
     assert "test_private_old" in prompts[4] and "test_private_old" not in prompts[7]
     assert "test_private_new" in prompts[7] and '"tests_passed":4' in prompts[7]
     assert '"case_ids":[2]' in prompts[5] and "private-bug-0" in prompts[5]
@@ -3238,7 +3259,10 @@ def test_host_proofs_are_scoped_to_latest_repair_and_current_tests(
             f"/api/tasks/{result.request_id}", headers={"Sec-Fetch-Site": "same-origin"}
         )
     assert response.status_code == 200
-    assert all(key not in response.text for key in ("test_private_", "case_ids", "changed_paths"))
+    assert all(
+        key not in response.text
+        for key in ("test_private_", "case_ids", "changed_paths", "head_hunks")
+    )
     snapshot = state.model_dump(mode="json", by_alias=True)
     snapshot["dispatch_runs"][-2]["proof"] = {}
     with pytest.raises(ValidationError, match="测试证据"):

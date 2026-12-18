@@ -125,15 +125,16 @@ test('缓存汇总移至角色对比，首响只用双方明细齐全的题，�
     'Codex 直连', 'JobPilot 工作台', '意图识别', '测试工程师',
   ])
   assert.deepEqual(roleRows()[1].all('td').map(cell => cell.textContent), [
-    '2', '3', '—', '500 ms', '30', '50.0%', '10', '18', '105',
+    '2', '3', '—', '—', '500 ms', '30', '50.0%', '10', '18', '105',
   ])
   assert.deepEqual(roleRows()[3].all('td').map(cell => cell.textContent), [
-    '1', '2', '—', '—', '30', '44.4%', '20', '35', '—',
+    '1', '2', '—', '—', '—', '30', '44.4%', '20', '35', '—',
   ])
   await fire(page.one('button', '刷新报告'))
   assert.deepEqual(roleRows().slice(1).map(row => {
     const cells = row.all('td')
-    return [row.one('th').textContent, ...[0, 1, 2, 4, 5, 8].map(i => cells[i].textContent)]
+    assert.equal(cells[3].textContent, '0')
+    return [row.one('th').textContent, ...[0, 1, 2, 5, 6, 9].map(i => cells[i].textContent)]
   }), [
     ['JobPilot 工作台', '3', '3', '0', '50', '50.0%', '103'],
     ['意图识别', '1', '1', '0', '0', '100.0%', '11'],
@@ -141,6 +142,7 @@ test('缓存汇总移至角色对比，首响只用双方明细齐全的题，�
     ['项目经理', '1', '1', '0', '10', '80.0%', '51'],
   ])
   assert.match(panel('角色对比').textContent, /右侧 · JobPilot 工作台累计调用 3 次平均首响 100 ms首次命中率 50\.0%/)
+  assert.match(panel('角色对比').textContent, /预热未缓存 40 \/ 50 Token/)
   await fire(page.one('button', '刷新报告'))
   assert.match(page.textContent, /调用明细 0 \/ 1 题/)
   assert.match(panel('阶段对比').one('tfoot').textContent, /50\.0%.*30\.0%/)

@@ -119,12 +119,27 @@ export function stageComparison(paired: Paired) {
 }
 
 type RoleRow = {
+  readStreak: number | null
   side: Side; label: string; summary: boolean; calls: number | null; responses: number | null
   tools: number | null; elapsed: number | null; firstUncached: number | null; hitRate: number | null
   prefix: number | null; repeated: number | null; total: number | null; share: number | null
 }
 
 type Call = { cache?: CacheCall; turn?: ToolTurn }
+function longestReadStreak(records: Call[]) {
+  let longest = 0
+  for (const { turn } of records) {
+    if (!turn) return null
+    let streak = 0
+    for (const response of turn.responses) {
+      const phase = classify(response)
+      streak = phase === 'read' || phase === 'search' || phase === 'both' ? streak + 1 : 0
+      longest = Math.max(streak, longest)
+    }
+  }
+  return longest
+}
+
 function roleRows(side: Side, outcomes: Outcome[]): RoleRow[] {
   const calls: Call[] = []
   const grouped = new Map<CacheCall['role'], Call[]>()
@@ -175,6 +190,7 @@ function roleRows(side: Side, outcomes: Outcome[]): RoleRow[] {
       : full ? responses.reduce((n, response) => n + response.tools.length, 0) : null
     return {
       side, label, summary, calls: complete ? records.length : null,
+      readStreak: complete ? longestReadStreak(records) : null,
       responses: usage?.responses ?? responseCount, tools, elapsed: usage?.elapsed ?? null,
       firstUncached: complete ? firstUncached : null, hitRate: usage ? usage.hitRate : input ? cached / input : null,
       prefix: average('prefix_chars'), repeated: average('repeated_chars'), total: usage?.total ?? null,

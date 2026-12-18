@@ -418,6 +418,59 @@ def _invoke_once(
     return result
 
 
+def test_batch_delta_uses_only_confirmed_same_version_parts_and_can_be_reopened() -> None:
+    with (
+        evaluation_workspace("gpt-test") as root,
+        tool_cache.tool_session(),
+        patch("workbench.models.swe_driver.is_request_tracked", return_value=True),
+        patch.object(agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)),
+    ):
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        (root / "a.py").write_text("unchanged = 1\n" * 30, encoding="utf8")
+        second = root / "b.py"
+        second.write_text("version_one = 1\n" * 20, encoding="utf8")
+        args: dict[str, object] = {"items": ["a.py", "b.py"]}
+        reader = _reader(root, Role.CODE_REVIEWER)
+        first = _invoke_once(reader, "read_batch", args)
+        assert "unchanged" in str(first) and "version_one" in str(first)
+        second.write_text("version_two = 2\n" * 20, encoding="utf8")
+        delta = _invoke_once(reader, "read_batch", args)
+        assert "沿用" in str(delta) and "unchanged" not in str(delta)
+        assert "version_two" in str(delta) and "version_one" not in str(delta)
+        full = _invoke_once(reader, "read_batch", args)
+        assert "unchanged" in str(full) and "version_two" in str(full)
+        assert len(str(delta)) < len(str(full))
+        another = _reader(root, Role.TEST_ENGINEER)
+        assert _invoke_once(another, "read_batch", args) == full
+
+
+@pytest.mark.parametrize("barrier", ["missing_confirmation", "edit", "different_file_version"])
+def test_batch_delta_needs_exact_version_and_no_barrier(barrier: str) -> None:
+    with (
+        evaluation_workspace("gpt-test") as root,
+        tool_cache.tool_session(),
+        patch("workbench.models.swe_driver.is_request_tracked", return_value=True),
+        patch.object(agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)),
+    ):
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        source = root / "a.py"
+        old = "unchanged = 1\n" * 30
+        source.write_text(old, encoding="utf8")
+        (root / "b.py").write_text("extra = 2\n", encoding="utf8")
+        reader = _reader(root, Role.BACKEND_DEVELOPER, can_write=True)
+        if barrier == "missing_confirmation":
+            _read_once(reader, "a.py:1-20", contentItems=[])
+        else:
+            _read_once(reader, "a.py:1-20")
+            if barrier == "edit":
+                params = dict(threadId="t", turnId="r", item=dict(type="fileChange", id="edit"))
+                reader.receive(json.dumps(dict(method="item/started", params=params)).encode())
+            else:
+                source.write_text(old + "new_tail = 1\n", encoding="utf8")
+        result = _invoke_once(reader, "read_batch", {"items": ["b.py", "a.py:1-20"]})
+        assert "unchanged" in str(result) and "extra" in str(result)
+
+
 def test_nonadjacent_confirmed_reads_shorten_once_and_reset_on_edit_or_check() -> None:
     with (
         evaluation_workspace("gpt-test") as root,

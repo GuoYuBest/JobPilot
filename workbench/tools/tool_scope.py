@@ -9,7 +9,7 @@ import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path, PureWindowsPath
 
@@ -55,7 +55,13 @@ class _SourceCatalog:
     tracked: frozenset[str]
 
 
-_catalog: ContextVar[dict[Path, _SourceCatalog] | None] = ContextVar("tool_catalog", default=None)
+@dataclass
+class _CatalogScope:
+    selected: frozenset[str] | None
+    catalogs: dict[Path, _SourceCatalog] = field(default_factory=dict)
+
+
+_catalog: ContextVar[_CatalogScope | None] = ContextVar("tool_catalog", default=None)
 
 
 class ToolError(Exception):
@@ -67,8 +73,9 @@ class ToolError(Exception):
 
 
 @contextmanager
-def source_scope() -> Iterator[None]:
-    token = _catalog.set({})
+def source_scope(*, selected: frozenset[str] | None = None) -> Iterator[None]:
+    """仅点名读取和单项验证可收窄清单。Git 清单、数量和字节上限仍按全库核实。"""
+    token = _catalog.set(_CatalogScope(selected))
     try:
         yield
     finally:
@@ -171,9 +178,9 @@ def _is_file(path: Path) -> bool:
 
 
 def _sources(root: Path) -> _SourceCatalog:
-    cache = _catalog.get()
-    if cache is not None and root in cache:
-        return cache[root]
+    scope = _catalog.get()
+    if scope is not None and root in scope.catalogs:
+        return scope.catalogs[root]
     require_repository(root)
     executable = shutil.which("git")
     if not executable or Path(executable).resolve().is_relative_to(root):
@@ -213,11 +220,13 @@ def _sources(root: Path) -> _SourceCatalog:
     # -t 为每项增加两个字节。仅 H 表示普通已跟踪项，排除未跟踪、冲突及稀疏项。
     entries = set(raw.decode("utf-8").split("\0")) - {""}
     names = {entry[2:] for entry in entries}
+    if scope is not None and scope.selected is not None:
+        names.intersection_update(scope.selected)
     files = {name: root / name for name in names if _allowed(name) and _is_file(root / name)}
     tracked = frozenset(name for name in files if f"H {name}" in entries)
     sources = _SourceCatalog(files, names - files.keys(), "H uv.lock" in entries, tracked)
-    if cache is not None:
-        cache[root] = sources
+    if scope is not None:
+        scope.catalogs[root] = sources
     return sources
 
 

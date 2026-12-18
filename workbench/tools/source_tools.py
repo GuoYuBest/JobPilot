@@ -505,7 +505,16 @@ def query_identity(root: Path, name: str, arguments: dict[str, Any]) -> dict[str
             else:
                 identity["path"] = normalize_path(root, path)
         query = arguments.get("query")
-        if isinstance(query, list) and not paired and not arguments.get("symbol"):
+        if paired and isinstance(query, list) and isinstance(path, list):
+            # 同一范围查多词、同一词查多范围均等价于并集。先验证原配对，
+            # 再保序去重路径，不能把不同范围的不同词做笛卡尔积。
+            _terms(path)
+            terms = _terms(query)
+            paths = list(dict.fromkeys(identity["path"]))
+            if len(paths) == 1 or len(terms) == 1:
+                identity["paired"] = False
+                identity["path"] = paths[0] if len(paths) == 1 else paths
+        if isinstance(query, list) and not identity.get("paired") and not arguments.get("symbol"):
             # 字面量并集不依赖顺序。配对检索必须保留词与路径的位置。
             terms = sorted(_terms(query))
             identity["query"] = terms[0] if len(terms) == 1 else terms

@@ -105,6 +105,7 @@ test('角色按调用计合计，首响按每个调用重置，缺少缓存字�
     ['意图识别', 2, 2, 0, 8], ['项目经理', 2, 4, 3, 15],
   ])
   assert.equal(rows[2].prefix, null)
+  assert.deepEqual(rows.map(row => row.readStreak), [2, 1, 0, 1])
   assert.equal(rows[3].repeated, null)
   assert.equal(rows[3].elapsed, 20)
   assert.equal(rows[3].total, 47)
@@ -160,6 +161,7 @@ test('历史角色只有缓存调用记录时保留已知计数与字符数，�
   assert.equal(intent.label, '意图识别')
   assert.equal(intent.total, null)
   assert.equal(intent.tools, null)
+  assert.equal(intent.readStreak, null)
   assert.equal(intent.elapsed, null)
   assert.equal(intent.prefix, 0)
   assert.equal(intent.hitRate, null)

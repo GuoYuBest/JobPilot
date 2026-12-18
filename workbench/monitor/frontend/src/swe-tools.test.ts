@@ -225,10 +225,10 @@ test('角色对比仅在工作台下展开实际角色，计入组合的工具�
     'Codex 直连', 'JobPilot 工作台', '项目经理', '测试工程师',
   ])
   const cells = roles.map(row => row.all('td').map(cell => cell.textContent))
-  assert.deepEqual(cells[0], ['1', '2', '3', '35 ms', '7', '57.1%', '—', '—', '36'])
-  assert.deepEqual(cells[1], ['2', '2', '3', '35 ms', '12', '57.1%', '—', '—', '36'])
-  assert.deepEqual(cells[2], ['1', '1', '3', '25 ms', '7', '41.7%', '—', '—', '15'])
-  assert.deepEqual(cells[3], ['1', '1', '0', '10 ms', '5', '68.8%', '—', '—', '21'])
+  assert.deepEqual(cells[0], ['1', '2', '3', '0', '35 ms', '7', '57.1%', '—', '—', '36'])
+  assert.deepEqual(cells[1], ['2', '2', '3', '0', '35 ms', '12', '57.1%', '—', '—', '36'])
+  assert.deepEqual(cells[2], ['1', '1', '3', '0', '25 ms', '7', '41.7%', '—', '—', '15'])
+  assert.deepEqual(cells[3], ['1', '1', '0', '0', '10 ms', '5', '68.8%', '—', '—', '21'])
 })
 
 test('单侧工具明细可查看，不将单侧记录纳入双侧工具均值', async t => {

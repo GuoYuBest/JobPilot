@@ -113,6 +113,12 @@
   margin: 12px 0 6px;
   text-align: left;
 }
+.dispatch-tools {
+  padding: 0 8px;
+  border-left: 2px solid var(--primary);
+  line-height: 1.65;
+  white-space: normal;
+}
 .dispatch-runs :is(th, td) {
   position: static;
   padding: 7px 8px;

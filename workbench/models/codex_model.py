@@ -24,6 +24,7 @@ from pydantic import TypeAdapter
 from backend.config import DevelopmentSettings
 from backend.config.settings import CodexModel
 from workbench.agents import ROLE_REGISTRY, Role
+from workbench.agents.prompts.shared_rules import CODE_QUALITY_RULES, COMMON_RULES, WORKBENCH_RULES
 from workbench.agents.role_agents import (
     PROJECT_NOTICE,
     PROJECT_PREFIX_CHARS,
@@ -89,15 +90,36 @@ _WINDOWS_READ = (
 _STANDARD_READ = (
     "先按职责独立核对已有资料。证据充分就直接推进，无需再查代码，仍须完成规定检查。"
     "仅当必要证据缺失、截断、过期或矛盾时，才用 jobpilot 标准工具合并补查相关代码。"
-    "已知路径免搜文件。多词检索和已知位置合用一次 "
-    "inspect_code(query,items)，仅取正文用 read_batch。检索限源码和测试。"
+    "已知路径免搜文件。检索限源码和测试。"
+)
+_READ_USAGE = (
+    "多词检索和已知位置合用一次 inspect_code(query,items)，仅取正文用 read_batch。"
     "仅搜用 search_code，单个 Python 标识符优先 symbol=true 同取定义、引用和测试线索。"
     "字面检索需完整词时用 whole_word=true，分范围用 paired=true 逐对搜。"
     "需要邻行才加 context_lines=2。"
+)
+# 预热父会话已注册公共工具及参数说明。只提示选择与合并，不重复列出字段用法。
+_WARM_READ_USAGE = (
+    "无通用 shell，仅用已授权工具。搜读合用 inspect_code，仅读取用 read_batch，"
+    "仅搜用 search_code。按需选 symbol=true、whole_word=true 或 paired=true。"
+)
+_READ_GUARD = (
     "本轮已核实且未变的内容和状态勿重复查。"
     "同次 functions.exec 等齐结果，勿换序重发整组。"
+    "无匹配不算失败。禁绕过限制，说明缺口。修改用原生补丁。"
 )
 _DEFERRED_TOOLS = "按需同次从 ALL_TOOLS 查 jobpilot__ 前缀。"
+
+
+def _split_warm_rules(body: str, role_chars: object) -> tuple[str, str]:
+    """只移动宿主生成的固定公共指令。文档内的相同文本和角色专属段均留在子轮。"""
+    if type(role_chars) is int and 0 < role_chars <= len(body):
+        start = len(body) - role_chars
+        for rules in (WORKBENCH_RULES[COMMON_RULES], COMMON_RULES):
+            shared = f"{rules}\n\n{CODE_QUALITY_RULES}\n\n"
+            if body.startswith(shared, start):
+                return shared, body[:start] + body[start + len(shared) :]
+    return "", body
 
 
 @contextmanager
@@ -492,15 +514,12 @@ class CodexChatModel(BaseChatModel):
         # 共同的只读工具用法放在角色资料之前，写入权限与执行约束仍随本次调用下发。
         common = _INSTRUCTIONS
         if standard_tools:
-            common += _STANDARD_READ
-            if warm:
-                common += "无通用 shell，仅用已授权工具。"
+            common += _STANDARD_READ + (_WARM_READ_USAGE if warm else _READ_USAGE) + _READ_GUARD
             if not fork:
                 common += _DEFERRED_TOOLS
-            common += "无匹配不算失败。禁绕过限制，说明缺口。修改用原生补丁。"
         elif os.name == "nt" and role is not None:
             common += _WINDOWS_READ
-        shared = ""
+        shared = warm_rules = ""
         if original_system is not None:
             # 保留公共可信边界，将本次权限和阶段约束置于项目资料之后、所有对话之前。
             prefix = common + "\n"
@@ -511,11 +530,18 @@ class CodexChatModel(BaseChatModel):
                 body = system.content
                 if not isinstance(body, str) or type(end) is not int or not 0 < end < len(body):
                     raise ContextCompressionError("缺少可信项目资料边界")
+                remainder = body[end:]
+                if warm:
+                    warm_rules, remainder = _split_warm_rules(
+                        remainder, system.additional_kwargs.get(ROLE_CHARS)
+                    )
+                    # 子轮逻辑计量仍按原 ROLE_CHARS 计算，避免把已移入公共历史的规则算两遍。
+                    prefix += warm_rules
                 prefix += (
                     get_buffer_string([SystemMessage(content=body[:end])], format="xml") + "\n"
                 )
                 shared = prefix
-                system = SystemMessage(content=body[end:])
+                system = SystemMessage(content=remainder)
             messages = [system, SystemMessage(content=instructions), *messages[1:]]
         else:
             prefix = common + instructions + "\n"
@@ -614,7 +640,7 @@ class CodexChatModel(BaseChatModel):
                 shared,
                 root_chars=original_system.additional_kwargs[PROJECT_PREFIX_CHARS]
                 - len(PROJECT_NOTICE),
-                instruction_chars=len(common) + len(PROJECT_NOTICE),
+                instruction_chars=len(common) + len(warm_rules) + len(PROJECT_NOTICE),
                 timeout=self.settings.timeout_seconds,
             )
             _check_cancellation(request_id)

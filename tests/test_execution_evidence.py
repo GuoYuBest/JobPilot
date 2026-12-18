@@ -135,6 +135,7 @@ def test_verify_and_intersect_current_edits_with_visible_status() -> None:
 
     result = _run(execute)
     assert result and result.has_verified and result.diff_read
+    assert not result.head_hunks
     assert result.verified_targets == result.changed_paths == (_FILE,)
     assert result.changes == 1 and result.tests_passed == 3
     raw = result.model_dump_json()
@@ -142,6 +143,50 @@ def test_verify_and_intersect_current_edits_with_visible_status() -> None:
     assert VerificationEvidence.model_validate_json(raw) == result
     with pytest.raises(ValidationError):
         result.tests_passed = 0
+
+
+@pytest.mark.parametrize("scenario", ["complete", "truncated", "new_command", "unconfirmed"])
+def test_diff_locations_need_current_signed_edits_and_complete_git_reply(scenario: str) -> None:
+    def execute(session: _Session) -> None:
+        _edit(session)
+        output = (
+            f"[git_status]\n M {_FILE}\n M unrelated.py\n[git_diff]\n"
+            f"diff --git a/{_FILE} b/{_FILE}\n--- a/{_FILE}\n+++ b/{_FILE}\n"
+            "@@ -1,2 +1,3 @@\n context\n+private-value\u2028@@ -9 +989 @@\n next\n"
+            "@@ -12 +13 @@\n-private\n+other\n@@ -15 +16,0 @@\n-removed\n"
+            "diff --git a/unrelated.py b/unrelated.py\n@@ -0,0 +9 @@\n+unrelated"
+        )
+        if scenario == "truncated":
+            output += "\n… [truncated]"
+        reply = agent_tools._result(output)
+        with patch.object(agent_tools, "call_read_batch", return_value=[reply]):
+            extra: dict[str, object] = {"contentItems": []} if scenario == "unconfirmed" else {}
+            _invoke_once(session, "git_diff", {"include_status": True}, **extra)
+        if scenario == "new_command":
+            command = dict(type="commandExecution", id="shell", status="inProgress")
+            _event(session, "item/started", item=command)
+            _event(session, "item/completed", item=dict(command, status="completed"))
+
+    result = _run(execute)
+    assert result
+    expected = (f"{_FILE}:1-3", f"{_FILE}:13-13") if scenario == "complete" else ()
+    assert result.head_hunks == expected
+    assert "private" not in result.model_dump_json()
+    assert VerificationEvidence.model_validate_json(result.model_dump_json()) == result
+
+
+@pytest.mark.parametrize(
+    "hints",
+    [
+        ("unrelated.py:1-2",),
+        (f"{_FILE}:6-2",),
+        (f"{_FILE}:1-2",) * 2,
+        (f"{_FILE}:1-2\n+private",),
+    ],
+)
+def test_diff_locations_reject_invalid_snapshot(hints: tuple[str, ...]) -> None:
+    with pytest.raises(ValidationError):
+        VerificationEvidence(changes=1, changed_paths=(_FILE,), diff_read=True, head_hunks=hints)
 
 
 @pytest.mark.parametrize("kind", ["fileChange", "commandExecution"])

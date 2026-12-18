@@ -221,11 +221,12 @@ function RoleCanvas({ paired }: { paired: Pairs }) {
     </div>
     {rows.length ? <div className="swe-scroll">
       <table aria-label="按角色比较响应和上下文用量">
-        <thead><tr>{['调用方', '调用', '响应', '工具', '响应耗时', '首响未缓存', '命中率', '平均公共前缀', '平均重复字符', '总 Token']
+        <thead><tr>{['调用方', '调用', '响应', '工具', '最长连续搜读', '响应耗时', '首响未缓存', '命中率', '平均公共前缀', '平均重复字符', '总 Token']
           .map(label => <th key={label} scope="col">{label}</th>)}</tr></thead>
         <tbody>{rows.map(row => <tr key={row.side + row.label} className={row.side + (row.summary ? ' swe-role-total' : '')}>
           <th scope="row">{row.summary ? labels[row.side] : row.label}</th>
           <td>{number(row.calls)}</td><td>{number(row.responses)}</td><td>{number(row.tools)}</td>
+          <td>{number(row.readStreak)}</td>
           <td>{duration(row.elapsed ?? undefined)}</td><td>{number(row.firstUncached)}</td>
           <td>{row.hitRate == null ? '—' : ratio(row.hitRate, 1)}</td>
           <td>{number(row.prefix == null ? null : Math.round(row.prefix))}</td><td>{number(row.repeated == null ? null : Math.round(row.repeated))}</td>
@@ -237,12 +238,15 @@ function RoleCanvas({ paired }: { paired: Pairs }) {
       {!!measured.length && sides.map(side => {
         const calls = measured.flatMap(item => item[side].cache_calls ?? [])
         const stats = cacheStats(calls)
+        const warmup = calls.filter(call => call.role === 'warmup')
+        const cost = warmup.reduce((sum, call) => sum + call.input_tokens - call.cached_input_tokens, 0)
         return <div key={side} className="swe-call-summary">
           <b>{names[side]}</b><span>累计调用 {number(calls.length)} 次</span><span>平均首响 {duration(stats.firstMs)}</span>
           <span>首次命中率 {ratio(stats.hit, stats.first)}</span><span>后续命中率 {ratio(stats.laterHit, stats.later)}</span>
+          {warmup.length > 0 && <span>预热未缓存 {number(cost)} / {number(stats.first + stats.later - stats.hit - stats.laterHit)} Token</span>}
         </div>
       })}
-      Codex 直连在一个会话内完成任务。色条表示该角色占本侧总 Token 的比例。首响未缓存为各次调用首次响应的未缓存输入之和。公共前缀与重复行按字符计，两者可能重叠。
+      最长连续搜读按单次调用内连续只做检索或阅读的响应数计算。色条表示该角色占本侧总 Token 的比例。首响未缓存为各次调用首次响应的未缓存输入之和。预热分母为本侧未缓存输入。公共前缀与重复行按字符计，两者可能重叠。
     </div>
   </section>
 }

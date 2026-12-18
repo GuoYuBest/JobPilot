@@ -63,6 +63,33 @@ def _is_full_read(name: str, result: _Object) -> bool:
     return body.status == "ok" and not body.truncated and len(body.text) >= 128
 
 
+@dataclass(frozen=True)
+class _Read:
+    reply: _Object
+    parts: tuple[tool_cache.Part, ...]
+
+
+def _batch_delta(
+    parts: tuple[tool_cache.Part, ...], seen: dict[tool_cache.Selector, tool_cache.Part]
+) -> _Object | None:
+    """只折叠同轮已签收且路径、选择项、文件摘要和完整正文全部一致的长段。"""
+    if not parts or not seen:
+        return None
+    sections = []
+    shortened = False
+    for index, part in enumerate(parts, 1):
+        text = part.text
+        if len(text) >= 128 and seen.get(part.selector) == part:
+            text = "本轮同文件同选项已复核未变，请沿用此前正文。再查可取回全文。"
+            shortened = True
+        sections.append(f"[{index} ok]\n{text}")
+    if not shortened:
+        return None
+    text = "\n".join(sections)
+    reply = agent_tools.repeated_read_reply(text=text)
+    return reply if decode_reply("read_batch", reply).text == text else None
+
+
 class _Session:
     def __init__(
         self,
@@ -128,8 +155,8 @@ class _Session:
         self.call_ids: set[str] = set()
         self.requests: set[int | str] = set()
         self.queued_reads: dict[str, int | str] = {}
-        self._sent_reads: dict[str, _Object] = {}
-        self._confirmed_reads: deque[_Object] = deque(maxlen=16)
+        self._sent_reads: dict[str, _Read] = {}
+        self._confirmed_reads: deque[_Read] = deque(maxlen=16)
         self.flush_at = 0.0
         self.started = 0.0
         self.timeout: int | None = None
@@ -485,8 +512,8 @@ class _Session:
                 and item.get("status") == "completed"
                 and item.get("success") is True
                 and item.get("error") is None
-                and item.get("contentItems") == sent["contentItems"]
-                and not any(sent is reply for reply in self._confirmed_reads)
+                and item.get("contentItems") == sent.reply["contentItems"]
+                and not any(sent.reply is old.reply for old in self._confirmed_reads)
             ):
                 self._confirmed_reads.append(sent)
             del self.active_calls[call_id]
@@ -601,16 +628,33 @@ class _Session:
         self._forget_reads()
         cache = tool_cache.current_cache()
         if cache:
-            self._confirmed_reads.extend(
-                reply for reply in previous if not any(reply is result for result in results)
-            )
+            seen = {part.selector: part for old in previous for part in old.parts}
+            consumed: set[tool_cache.Selector] = set()
+            returned = {id(result) for result in results}
+            with cache.lock:
+                indexed = {
+                    id(reply): tuple(cache.batches[key][1]) if key in cache.batches else ()
+                    for key, (_, reply) in cache.items()
+                }
             for i, (call_id, result) in enumerate(zip(batch, results, strict=True)):
-                if not any(result is reply for _, reply in cache.values()):
+                parts = indexed.get(id(result))
+                if parts is None:
                     continue
-                if any(result is reply for reply in previous):
+                consumed.update(part.selector for part in parts)
+                if any(result is old.reply for old in previous):
                     results[i] = agent_tools.repeated_read_reply()
                 elif _is_full_read(calls[i][0], result):
-                    self._sent_reads[call_id] = result
+                    if delta := _batch_delta(parts, seen):
+                        results[i] = delta
+                    else:
+                        self._sent_reads[call_id] = _Read(result, parts)
+            # 简写本身永不成为基线。已引用或已更新的选项随原整批出窗，重查即可取得全文。
+            self._confirmed_reads.extend(
+                old
+                for old in previous
+                if id(old.reply) not in returned
+                and not any(part.selector in consumed for part in old.parts)
+            )
         # 仅合并沙箱开销。协议应答、完成事件和计量仍按原始调用独立关联。
         self.pending += b"".join(
             _encode(id=rpc_id, result=result)

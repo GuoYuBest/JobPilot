@@ -171,12 +171,16 @@ class TaskState(BaseModel):
         if self.review:
             yield None, self.review
 
-    def changed_paths(self, number: int) -> tuple[str, ...]:
+    def development_evidence(self, number: int) -> VerificationEvidence | None:
         """只读最近一次对应开发或返修的结果，不能拿旧轮次填补未知。"""
         for run in reversed(self.dispatch_runs):
             if run.task_id == number and run.phase in ("task", "repair"):
-                return run.proof.changed_paths if run.proof else ()
-        return ()
+                return run.proof
+        return None
+
+    def changed_paths(self, number: int) -> tuple[str, ...]:
+        proof = self.development_evidence(number)
+        return proof.changed_paths if proof else ()
 
     def test_evidence(self) -> list[dict[str, object]]:
         """只给审查提供本轮独立测试的实际入口与通过数，不传模型判断。"""

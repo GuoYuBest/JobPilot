@@ -194,6 +194,7 @@ class SourceEvidence:
     summary: str = ""
     rows: dict[Match, str] = field(default_factory=dict)
     excerpts: tuple[Symbol, ...] = ()
+    extra_case: Symbol | None = None
 
     def render(self) -> str:
         return "\n".join((self.summary, *self.rows.values()))
@@ -303,17 +304,24 @@ def _prepare_evidence(
                 snippets.insert(2, helper)
                 break
     # 开发只从当前定义所在文件已解析的绑定补一跳依赖，绝不沿导入读取其他文件。
-    if role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER):
+    is_development = role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER)
+    if is_development:
         prefix = primary.name.partition(":")[0] + ":"
-        for item in symbols.values():
-            if (
-                item.name in primary.refs
-                and item.name.startswith(prefix)
-                and len(item.name) <= 150
-                and not any(_overlap(item, other) for other in snippets)
-            ):
-                snippets.insert(1, item)
-                break
+        # 直接调用优先于类型标注等引用，同类按源码顺序。点名项仍由组装器优先。
+        dependency = min(
+            (
+                symbols[name]
+                for name in primary.refs
+                if name.startswith(prefix)
+                and len(name) <= 150
+                and name in symbols
+                and not any(_overlap(symbols[name], other) for other in snippets)
+            ),
+            key=lambda item: (item.name not in primary.calls, item.start, item.name),
+            default=None,
+        )
+        if dependency:
+            snippets.insert(1, dependency)
     public = _public_task.get()
     cached = [
         symbols[key]
@@ -331,6 +339,22 @@ def _prepare_evidence(
     limit = 700 if role is Role.PROJECT_MANAGER else 400
     evidence = _describe(result, min(limit, budget), role, tuple(snippets[:3]))
     evidence.excerpts = tuple(_with_source(item, lines, sources) for item in snippets[:3])
+    # 三个主位置已占满时，只补充能看到断言的直接调用用例。仅调用不增加行为线索。
+    if (
+        is_development
+        and len(evidence.excerpts) == 3
+        and not any(is_test_case(item) for item in evidence.excerpts)
+    ):
+        for match in matches:
+            if match.relation != "test" or len(match.name) > 150:
+                continue
+            case = symbols.get(match.name)
+            if not case or not is_test_case(case) or primary.name not in case.calls:
+                continue
+            candidate = _with_source(case, lines, sources)
+            if re.search(r"\bassert\b|\.assert[A-Z]\w*\(|\bpytest\.raises\(", candidate.code):
+                evidence.extra_case = candidate
+                break
     if public and public.priorities:
         hits = {item.name.partition(":")[0] for item in snippets[:3] if item in cached}
         log_event("retrieval.static", "核对角色代码参考", role=role, file_count=len(hits))

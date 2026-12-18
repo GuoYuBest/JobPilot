@@ -164,7 +164,9 @@ def _evidence_rules(role: Role, phase: str | None, standard_tools: bool) -> str:
     )
     if standard_tools:
         instructions += "locations[].item 按本轮材料顺序从1编号，核准范围再用。"
-        instructions += "changed_paths 仅作定位。"
+        instructions += (
+            "changed_paths 仅作定位。head_hunks 为该项相对 HEAD 的部分差异区间，须复核。"
+        )
         if role == Role.BACKEND_DEVELOPER or phase == "test":
             instructions += "后端须在补丁和 shell 结束后用 verify_python 或 run_tests 验证。"
         if phase == "review":

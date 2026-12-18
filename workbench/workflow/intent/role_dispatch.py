@@ -12,7 +12,7 @@ from workbench.agents.role_agents import RoleAgent, RolePhase, get_agent, invoke
 from workbench.context.project_context import ProjectContext
 from workbench.logger import is_request_tracked, log_event
 from workbench.tools.execution_evidence import VerificationEvidence, collect_evidence
-from workbench.tools.tool_cache import read_counts, read_stats
+from workbench.tools.tool_cache import read_counts, read_stats, tool_timings
 
 from .dispatch import DispatchRun
 from .execution_report import ExecutionReport
@@ -165,6 +165,7 @@ class RoleDispatch:
         metrics: dict[str, object] = {}
         before = read_counts() if phase else None
         stats_before = read_stats() if phase else None
+        timings_before = tool_timings() if phase else None
         interrupted = None
         try:
             with collect_evidence(role) as stage:
@@ -189,6 +190,7 @@ class RoleDispatch:
             reply = error.reply
         if phase:
             stats_after = read_stats()
+            timings_after = tool_timings()
             self._pending = DispatchRun.from_metrics(
                 role,
                 phase,
@@ -199,6 +201,9 @@ class RoleDispatch:
                 prior,
                 stage.snapshot() if plan else None,
                 read_stats=stats_after.delta(stats_before) if stats_after is not None else None,
+                tool_timings=timings_after.delta(timings_before)
+                if timings_after is not None
+                else None,
             )
         if interrupted:
             if self.recorder and phase in ("task", "test", "repair", "review"):

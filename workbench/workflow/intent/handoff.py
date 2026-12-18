@@ -36,8 +36,11 @@ def _add_locations(
     detail: dict[str, object], note: DevelopmentHandoff | None, state: TaskState, number: int
 ) -> None:
     """仅投递结构化定位线索，禁止混入结论、自检结果或复用记录。"""
-    if paths := state.changed_paths(number):
-        detail["changed_paths"] = paths
+    proof = state.development_evidence(number)
+    if proof and proof.changed_paths:
+        detail["changed_paths"] = proof.changed_paths
+        if proof.head_hunks:
+            detail["head_hunks"] = proof.head_hunks
     if note and note.locations:
         detail["locations"] = [_location_hint(item) for item in note.locations]
 

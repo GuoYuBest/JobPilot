@@ -12,6 +12,42 @@ from workbench.retrieval.project_ranking import _scope, retrieval_session
 from workbench.tools import agent_tools, retrieval_scope, tool_cache
 
 
+def test_developer_fits_dependency_caller_and_complete_case_in_first_read(tmp_path: Path) -> None:
+    path = "workbench/context/cards.py"
+    test_path = "tests/test_cards.py"
+    sources = {
+        path: (
+            "class Fee: pass\n"
+            "def other(): return 0\n"
+            "def adjust(): return 2\n"
+            "def charge(item: Fee, fallback=other): return adjust() or fallback()\n"
+        ),
+        "workbench/context/shop.py": ("from .cards import charge\ndef sell(): return charge(None)"),
+        test_path: (
+            "from workbench.context.cards import charge\n"
+            "def test_card():\n    assert charge(None) == 2"
+        ),
+    }
+    with (
+        retrieval_session("定位 charge 函数", "static"),
+        patch.object(retrieval_scope, "load_sources", return_value=sources) as load,
+        patch.object(retrieval_scope, "log_event"),
+    ):
+        text = build_source_context(tmp_path, "task", role=Role.BACKEND_DEVELOPER)
+        assert "def charge(" in text and "def adjust(" in text and "def other(" not in text
+        assert "def sell()" in text and "def test_card()" in text
+        assert text.count(f"{test_path}:test_card") == 1
+        assert len(text) <= 1800 and load.call_count == 2
+        sources[test_path] += '\n    message = "private fixture"'
+        masked = build_source_context(tmp_path, "task", role=Role.BACKEND_DEVELOPER)
+        assert "private fixture" not in masked and "def test_card" not in masked
+        assert f"{test_path}:test_card" in masked
+        sources[test_path] = sources[test_path].split("    message")[0] + "    pass\n" * 60
+        long_case = build_source_context(tmp_path, "task", role=Role.BACKEND_DEVELOPER)
+        assert "def test_card" not in long_case and "def sell" in long_case
+        assert len(long_case) <= 1800
+
+
 def test_handoff_reuses_coordinates_and_keeps_short_target_intact(tmp_path: Path) -> None:
     path = "workbench/context/cards.py"
     sources = {

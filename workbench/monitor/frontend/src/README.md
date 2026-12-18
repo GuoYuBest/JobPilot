@@ -1,5 +1,9 @@
 # 监测页面源码
 
+[实际分派](DispatchDetails.tsx)按角色展开[工具明细](../../backend/README.md#原任务人工决策)，沿用同一任务查询和纯文本渲染。计数、耗时及明细总和由 [dispatch.ts](dispatch.ts) 校验，缺测不展示，零毫秒且确实执行的步骤保留。前端仅使用聚合值，明细不参与授权。见[任务详情测试](task-panel.test.ts)。
+
+[角色对比](swe-breakdown.ts)复用已有响应分类计算单次调用内最长连续搜读，不合并不同调用，缺失轨迹时留空。[评测面板](SwePanel.tsx)按同一批可比调用统计公共预热占未缓存输入的份额。复用已有配对及缓存计数，LangChain 链级回调不提供 CLI 响应序列或预热分母。见[阶段测试](swe-breakdown.test.ts)与[缓存测试](swe-cache.test.ts)。
+
 [模型标识](ModelBadge.tsx)复用事件流和 [readAssistConfig](assist-api.ts)。[型号提取](labels.ts)按请求与节点反向读取最近的模型请求，遇到恢复或新请求边界即停止。通用轮次事件不推断供应商。只有旧的 Gemma 或来源缺失的轮次需要补读同源配置；配置始终单独标注。前端不访问模型，LangChain 回调和型号过滤由后端负责。见[组件测试](model-badge.test.ts)。
 
 按请求组织来自同源接口的开发事件，在浏览器中绘制流程图、显示详情和筛选日志。题库页面只解析用户主动选择的文件或输入文本，前端不直连模型和数据库。

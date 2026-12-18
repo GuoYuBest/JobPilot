@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from workbench.agents import Role
 from workbench.monitor.backend import task_api
-from workbench.tools.tool_cache import ReadStats
+from workbench.tools.tool_cache import ReadStats, ToolTimings
 from workbench.workflow.entry import ChatRequest, DevelopmentTask
 from workbench.workflow.intent import RequirementDocument, TaskBreakdown, WorkTask, role_dispatch
 from workbench.workflow.intent.dispatch import Assignment, DispatchPlan, DispatchRun
@@ -60,11 +60,19 @@ def test_role_read_stats_are_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         role_dispatch, "read_counts", Mock(side_effect=[(2, 3), (3, 9), (3, 9), (3, 9), None, None])
     )
+    initial = ToolTimings(read_batches=1, read_ms=42)
+    measured = ToolTimings(read_batches=3, read_ms=58, lint_calls=1, lint_ms=100)
+    monkeypatch.setattr(
+        role_dispatch,
+        "tool_timings",
+        Mock(side_effect=[initial, measured, measured, measured, None, None]),
+    )
     for _ in range(3):
         dispatch.invoke(pm, "document")
         dispatch.save()
     run, idle, unmeasured = dispatch.state.dispatch_runs
     assert (run.reused_reads, run.eligible_reads) == (1, 6)
+    assert run.tool_timings == ToolTimings(read_batches=2, read_ms=16, lint_calls=1, lint_ms=100)
     assert run.read_stats == ReadStats(
         full=1,
         partial=1,
@@ -82,7 +90,8 @@ def test_role_read_stats_are_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (unmeasured.reused_reads, unmeasured.eligible_reads) == (None, None)
     for item in (idle, unmeasured):
         assert "read_stats" not in item.model_dump()
-    legacy = run.model_dump_json(exclude={"read_stats"})
+        assert "tool_timings" not in item.model_dump()
+    legacy = run.model_dump_json(exclude={"read_stats", "tool_timings"})
     assert DispatchRun.model_validate_json(legacy).model_dump_json() == legacy
     for change in ({"reused_reads": 2}, {"eligible_reads": 5}, {"eligible_reads": None}):
         with pytest.raises(ValueError, match="缓存明细"):
@@ -118,6 +127,7 @@ def test_dispatch_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
         (0, 1),
         None,
         read_stats=ReadStats(cold=1),
+        tool_timings=ToolTimings(read_batches=1, read_ms=37),
     )
     with TestClient(app) as client:
         unplanned = client.get(path).json()
@@ -162,7 +172,7 @@ def test_dispatch_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
         view = response.json()
         assert view["dispatch"] == dispatch.model_dump(mode="json")
         assert view["dispatch_runs"] == [
-            run.model_dump(mode="json", exclude={"standard_tools", "proof", "read_stats"})
+            run.model_dump(mode="json", exclude={"standard_tools", "proof"})
         ]
         assert view["dispatch_runs"][0]["context_chars"] is None
         assert view["dispatch_runs"][0]["reused_reads"] == 0

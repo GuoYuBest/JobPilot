@@ -221,6 +221,45 @@ def test_reordered_reads_rebuild_full_replies_and_recheck_only_requested_paths(r
         assert actual[0] is not actual[1] and _batch(repo, *calls[1]) is actual[1]
 
 
+def test_newer_batch_refreshes_prior_exact_selector_and_rechecks_content(repo: Path) -> None:
+    source = repo / "backend/sample.py"
+    item = "backend/sample.py:2-2"
+    original = source.stat()
+    with (
+        tool_cache.tool_session(),
+        patch.object(agent_tools, "_sandbox", side_effect=_worker) as sandbox,
+        patch.object(agent_tools, "_execute", wraps=agent_tools._execute) as execute,
+    ):
+        first = _batch(repo, item)
+        assert "count = 1" in str(first)
+        source.write_text("class Item:\n    count = 2\n", encoding="utf8")
+        os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+        _batch(repo, "backend/sample.py:Item", "README.md")
+        second = _batch(repo, item)
+        assert "count = 2" in str(second) and _batch(repo, item) is second
+        assert execute.call_count == 2 and sandbox.call_count == 4
+        assert tool_cache.read_counts() == (2, 4)
+        source.write_text("class Item:\n    count = 3\n", encoding="utf8")
+        assert "count = 3" in str(_batch(repo, item))
+        assert execute.call_count == 3 and sandbox.call_count == 5
+        source.unlink()
+        assert not _batch(repo, item)["success"]
+
+
+def test_full_cache_replaces_oldest_entry_and_its_batch(repo: Path) -> None:
+    with tool_cache.tool_session(), patch.object(agent_tools, "_sandbox", side_effect=_worker):
+        _batch(repo, "backend/sample.py:Item")
+        cache = tool_cache.current_cache()
+        assert cache and len(cache.batches) == 1
+        oldest = next(iter(cache))
+        for i in range(63):
+            cache.remember(bytes([i]), {}, {})
+        latest = _batch(repo, "README.md")
+        assert _batch(repo, "README.md") is latest
+        assert oldest not in cache and oldest not in cache.batches
+        assert len(cache) == 64 and len(cache.batches) == 1
+
+
 def test_join_only_fully_covered_intervals_of_the_same_snapshot(repo: Path) -> None:
     path = repo / "README.md"
     path.write_text("one\ntwo\nthree\nfour\nfive\nsix\n", encoding="utf8")
@@ -330,6 +369,25 @@ def test_equivalent_batch_preserves_requests_and_reply_order(repo: Path) -> None
         assert jobs[0]["arguments"]["path"] == [r"backend\sample.py", "backend/sample.py"]
         assert first["success"] and first is reordered and first != swapped
         assert files is folded and "backend/sample.py" in str(files) and "README.md" in str(files)
+
+
+def test_same_term_or_same_path_pairs_collapse_into_one_union_each(repo: Path) -> None:
+    paths = ["backend", "README.md"]
+    calls: list[tuple[str, object]] = [
+        ("search_code", dict(query=["Item", "count"], path=["backend", "./backend"], paired=True)),
+        ("search_code", dict(query=["count", "Item"], path="backend")),
+        ("search_code", dict(query=["sample", "sample"], path=paths, paired=True)),
+        ("search_code", dict(query="sample", path=paths)),
+        ("search_code", dict(query=["sample", "Item"], path=paths, paired=True)),
+    ]
+    expected = [agent_tools._execute(repo, False, name, args) for name, args in calls]
+    with (
+        tool_cache.tool_session(),
+        patch.object(agent_tools, "_sandbox", side_effect=_worker) as run,
+    ):
+        results = agent_tools.call_read_batch("codex", repo, calls)
+        assert results == expected and results[0] is results[1] and results[2] is results[3]
+        assert len(run.call_args.args[-1]) == 3 and tool_cache.read_counts() == (2, 5)
 
 
 def test_scope_pairing_and_word_boundaries_are_part_of_cache_identity(repo: Path) -> None:

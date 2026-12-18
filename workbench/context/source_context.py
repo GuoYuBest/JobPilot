@@ -226,13 +226,24 @@ def build_source_context(
             if hints:
                 selected.sort(key=lambda item: item.name not in hints)
             target = discovered[0].name if discovered else None
+            primary_count = len(selected)
+            case = discovery.extra_case
+            if (
+                case
+                and any(item.name == target for item in selected)
+                and not any(_overlap(case, item) for item in selected)
+            ):
+                selected.append(case)
             for index, symbol in enumerate(selected):
                 # 避免首个长定义挤掉调用方或其他已定位的目标，短片段的余额留给后项。
-                reserved = (200 if evidence else 260) * (len(selected) - index - 1)
-                if target and any(target in other.calls for other in selected[index + 1 :]):
+                pending = selected[index + 1 : primary_count]
+                reserved = (200 if evidence else 260) * len(pending)
+                if target and any(target in other.calls for other in pending):
                     reserved += 160
                 cap = 1200
-                if role is Role.PROJECT_MANAGER:
+                if index == primary_count:
+                    cap = 360
+                elif role is Role.PROJECT_MANAGER:
                     cap = 300
                 elif role is Role.TEST_ENGINEER and not symbol.name.startswith("tests/"):
                     cap = 470
@@ -256,7 +267,8 @@ def build_source_context(
                     heading,
                     complete_limit=min(full_cap + extra, available),
                 )
-                if excerpt:
+                # 附加用例只占用剩余额度，残缺或经脱敏省略的用例仍只提供坐标。
+                if excerpt and (index < primary_count or complete):
                     if match:
                         del discovery.rows[match]
                     shown.append(symbol.name)

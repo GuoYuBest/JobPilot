@@ -72,6 +72,7 @@ class _ChangeSet(_Input):
     id: PositiveInt
     locations: list[_Hint] = Field(default_factory=list, max_length=3)
     changed_paths: tuple[str, ...] = ()
+    head_hunks: tuple[str, ...] = ()
 
 
 class _Development(_Criteria, _ChangeSet):
