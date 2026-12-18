@@ -89,7 +89,13 @@ def plan_reads(
         if len(searches) > _MAX_ITEMS:
             hint += "每批≤8。"
     elif any(key not in seen and _parse_location(key) for key in symbols):
-        hint = "候选按坐标用read_batch，兼搜用inspect_code，仅搜用search_code。"
+        if phase == "document":
+            hint = (
+                "候选有省略不等于影响不明。范围不清时一次inspect_code合查目标和调用方，"
+                "仅缺原文用read_batch。"
+            )
+        else:
+            hint = "候选按坐标用read_batch，兼搜用inspect_code，仅搜用search_code。"
     else:
         return ""
     plan = _PREFIX + hint

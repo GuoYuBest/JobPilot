@@ -4,6 +4,11 @@
 
 在授权范围内定位实现、接口、直接调用方和相关测试，标出同名定义和缺失证据。
 
+[文档检索](section_retriever.py)沿用 LangChain 的 `BaseRetriever`、Markdown 分段及
+`Document.metadata["source"]`。分段器不解析链接归属，故以 `posixpath` 在已加载的项目相对路径内
+匹配文档链接的目标文件和标题。页内链接只关联同一来源。不会打开链接或扩大可读范围。
+用户点名的标题与用例编号、正文引用的用例编号仍按原规则匹配。见[来源与跨章回归](../../tests/test_project_context.py)。
+
 ## 调用
 
 在仓库根目录运行。示例只做静态查询，改用 `use_gemma=True` 可启用本机辅助。使用者须先按角色和任务核准输入快照。

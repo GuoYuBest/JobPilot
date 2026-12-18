@@ -4,6 +4,11 @@
 
 ## 开发模型与会话
 
+项目经理在需求分析时按目标和调用关系核对范围、分工、可行性及验收。仅合并补查会影响这些判断的缺口。
+使用标准工具时，[补查建议](../tools/tool_plan.py)在需要同时核实实现与调用方时优先提示一次组合查询。
+沿用 LangChain 的动态角色指令和阶段配置，通用消息裁剪无法判断省略的实现细节是否影响规划。
+开发、独立测试和只读审查保留各自的验证要求。见[阶段测试](../../tests/test_development.py)。
+
 [CodexChatModel](codex_model.py) 实现 LangChain 的 `BaseChatModel`，在调用前核对[输入预算](../context/README.md#调用前上下文压缩)。[会话驱动](swe_driver.py)负责 App Server 协议，由[工具宿主](../tools/README.md)校验工具请求。命令行通道使用[事件读取](event_stream.py)和[执行监测](execution_monitor.py)，按[工作流规则](../workflow/README.md#执行监测)处理异常与未知结果。
 
 [角色契约](role_contract.py)依据适配器核准的权限与阶段选取工具说明、核验要求和回执结构。复用工作流的 `render_output_schema` 生成 CLI 所需的 Pydantic 契约。LangChain 的 `with_structured_output` 不负责 CLI 的输出文件和沙箱参数。未开启输入压缩时，适配器直接使用刚由 `get_buffer_string` 序列化的原始输入，开启时仍核对压缩结果和完整消息，再决定能否附加源码片段。见[角色调用回归](../../tests/test_reasoning_config.py)。

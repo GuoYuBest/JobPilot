@@ -281,15 +281,16 @@ def test_scoped_inspection_covers_two_searches_and_a_read_in_one_call(repo: Path
     assert "cases.py:251: check()" in combined["text"] and "class Visible:" in combined["text"]
 
 
-def test_long_search_keeps_line_numbers_and_redacts_before_return(repo: Path) -> None:
+@pytest.mark.parametrize("lines", [3, 120])
+def test_search_keeps_line_numbers_and_redacts_before_return(repo: Path, lines: int) -> None:
     name = "long_source_name_for_callers.py"
-    (repo / name).write_text("Run()\n" * 120 + "api_key = 'Run'\nend: Run()\n", encoding="utf8")
+    (repo / name).write_text("Run()\n" * lines + "api_key = 'Run'\nend: Run()\n", encoding="utf8")
     for tool, extra in (("search_code", {}), ("inspect_code", {"items": ["sample.py"]})):
         data = _contents(_execute(repo, False, tool, dict(query="Run", path=name, **extra)))
         assert not data["truncated"] and data["text"].count(name) == 1
-        assert "120: Run()\n[redacted]\n122: end: Run()" in data["text"]
+        assert f"{lines}: Run()\n[redacted]\n{lines + 2}: end: Run()" in data["text"]
     hidden = "bearer example.py"
-    (repo / hidden).write_text("Run()\n" * 250, encoding="utf8")
+    (repo / hidden).write_text("Run()\n" * (lines * 2), encoding="utf8")
     data = _contents(_execute(repo, False, "search_code", dict(query="Run", path=hidden)))
     assert set(data["text"].splitlines()) == {"[redacted]"}
 
@@ -326,6 +327,14 @@ def test_inspect_code_keeps_read_when_search_cannot_decode(repo: Path) -> None:
     assert "private" not in str(result)
 
 
+def test_batch_never_references_redacted_lines_and_keeps_partial_failure(repo: Path) -> None:
+    (repo / "private_example.py").write_text("api_key = 'fictional'\n", encoding="utf8")
+    items = ["private_example.py:1-1"] * 2 + ["missing.py"]
+    data = _contents(_execute(repo, False, "read_batch", {"items": items}))
+    assert data["error"] == "not_found" and not data["truncated"]
+    assert data["text"] == "[1 ok]\n[redacted]\n[2 ok]\n[redacted]\n[3 error=not_found]"
+
+
 def test_batch_deduplicates_but_preserves_errors_and_order(repo: Path) -> None:
     read = ("read_batch", {"items": [r".\sample.py:Visible", "sample.py:1-1"]})
     with (
@@ -346,7 +355,8 @@ def test_batch_deduplicates_but_preserves_errors_and_order(repo: Path) -> None:
         worker.assert_called_once()
         assert len(worker.call_args.args[-1]) == 3
         first, denied, partial, search, last = map(_contents, results)
-        assert first == last and first["text"].count("class Visible") == 2
+        assert first == last and first["text"].count("class Visible") == 1
+        assert first["text"].endswith("[2 ok]\nL1-1 见[1]")
         assert denied["error"] == "access_denied"
         assert partial["error"] == "not_found" and "class Visible" in partial["text"]
         assert search["text"].count("class Visible") == 1

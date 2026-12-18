@@ -424,6 +424,30 @@ def test_workbench_keeps_single_section_when_selected(workbench_root: Path, quer
     assert "模拟监测" not in docs and "独立目录" in docs
 
 
+@pytest.mark.parametrize(
+    ("target", "includes_cases"),
+    [
+        ("monitor/backend/README.md", False),
+        ("https://example.org/tests/acceptance.md", False),
+        ("", False),
+        ("../tests/acceptance.md", True),
+    ],
+)
+def test_document_links_resolve_within_loaded_sources(
+    workbench_root: Path, target: str, includes_cases: bool
+) -> None:
+    (workbench_root / "workbench/ARCHITECTURE.md").write_text(
+        f"# 架构\n## 模块职责\n[流程]({target}#工作台质量评测)\n## 页面\n列表",
+        encoding="utf-8",
+    )
+    context = ProjectContext(root=workbench_root, workbench=True)
+    docs = load_project_context(Role.PROJECT_MANAGER, context, query="调整列表")
+    assert "模块职责" in docs
+    assert ("虚构质量用例" in docs) is includes_cases
+    explicit = load_project_context(Role.PROJECT_MANAGER, context, query="调整列表，核对 Q01")
+    assert explicit.count("虚构质量用例") == 1
+
+
 def test_workbench_keeps_references_from_required_sections(workbench_root: Path) -> None:
     readme = workbench_root / "tests/README.md"
     readme.write_text(

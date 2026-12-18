@@ -81,7 +81,14 @@ def _change_hints(
 
 
 def _excerpt(
-    symbol: Symbol, limit: int, focus: int | None, target: str | None, change: str = ""
+    symbol: Symbol,
+    limit: int,
+    focus: int | None,
+    target: str | None,
+    change: str,
+    header: str,
+    *,
+    complete_limit: int,
 ) -> tuple[str, bool]:
     """先辨认完整词法单元，再整行选取，避免泄漏多行字符串的一部分。"""
     omitted: set[int] = set()
@@ -95,16 +102,23 @@ def _excerpt(
             and len(token.string) >= 8
         ):
             omitted.update(range(token.start[0], token.end[0] + 1))
-    header = f"{symbol.name} L{symbol.start}-{symbol.end}"
     if change:
         header += " " + change
     elif focus is not None:
         header += f" 变动线索 L{focus}"
+    lines = symbol.code.split("\n")
+    # 规划只给能完整展示的短目标额外空间。保留长定义的上限和调用方的额度。
+    if not omitted and len(symbol.code) < complete_limit and all(line.strip() for line in lines):
+        body = "\n".join(f"{i}: {line}" for i, line in enumerate(lines, symbol.start))
+        if (
+            len(header) + len(body) + 1 <= complete_limit
+            and redact_source(symbol.code) == symbol.code
+        ):
+            return f"{header}\n{body}", True
     rows = [header]
     # 预留尾部省略标记。不能让不相邻的上下文看起来可以直接用于补丁。
     remaining = limit - len(rows[0]) - len(f"\n… 省略 L{symbol.end}-{symbol.end}")
     next_line = symbol.start
-    lines = symbol.code.split("\n")
     # 长定义保留签名和变化前的少量邻行，避免前缀耗尽额度。
     window = symbol.start
     if len(symbol.code) + len(lines) * (len(str(symbol.end)) + 3) > remaining:
@@ -146,16 +160,16 @@ def build_source_context(
         if phase in ("task", "repair", "test", "review")
         else frozenset()
     )
-    discovered: list[Symbol] = []
-    evidence = discover_code(
+    discovery = discover_code(
         root,
         phase,
         role,
         budget=750 if candidates else 1600,
         has_candidates=bool(candidates),
-        excerpts=discovered,
         preferred=preferred,
     )
+    discovered = discovery.excerpts
+    evidence = discovery.render()
     # 保留直接点名和变动线索。分派位置只在已核准的候选中优先，不据此打开新文件。
     selected = [s for s, _ in candidates if s.name in changes] or [s for s, _ in candidates[:1]]
     pool = [*discovered, *(s for s, _ in candidates)]
@@ -200,21 +214,32 @@ def build_source_context(
                     cap = 470
                 elif role is Role.CODE_REVIEWER and index == 0:
                     cap = 680
-                limit = min(cap, remaining - reserved - 1)
+                match = discovery.find_match(symbol)
+                coordinate = f"{symbol.name} L{symbol.start}-{symbol.end}"
+                heading = discovery.rows[match] if match else coordinate
+                # 片段成功展示时将坐标移到片段前，仅扣除新增字符。
+                credit = len(heading) + 1 if match else 0
+                available = remaining - reserved - 1 + credit
+                extra = len(heading) - len(coordinate)
+                full_cap = 560 if role is Role.PROJECT_MANAGER and index == 0 else cap
                 focus, change = hints.get(symbol.name, (changes.get(symbol.name), ""))
                 excerpt, complete = _excerpt(
                     symbol,
-                    limit,
+                    min(cap + extra, available),
                     focus,
                     target if symbol in discovered[1:] else None,
                     change,
+                    heading,
+                    complete_limit=min(full_cap + extra, available),
                 )
                 if excerpt:
+                    if match:
+                        del discovery.rows[match]
                     shown.append(symbol.name)
                     if complete:
                         covered.update(covered_definitions(root, symbol))
                     parts.append(excerpt)
-                    remaining -= len(excerpt) + 1
+                    remaining -= len(excerpt) + 1 - credit
                 if remaining < 100:
                     break
     except (OSError, UnicodeError, ToolError, tokenize.TokenError, SyntaxError):
@@ -222,6 +247,8 @@ def build_source_context(
     hint = plan_reads(phase, locations, frozenset(covered), tuple(shown))
     if not shown:
         return "\n".join(filter(None, (evidence, hint)))
+    if evidence:
+        parts[0] = discovery.render()
     if hint:
         parts.append(hint)
     return "\n".join(parts)

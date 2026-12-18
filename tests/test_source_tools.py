@@ -68,10 +68,11 @@ def test_literal_search_and_file_glob(root: Path) -> None:
 def test_search_context_marks_hits_and_merges_overlaps(root: Path) -> None:
     result = tools.search_code(root, ["total", "return count"], _MODEL, context_lines=1)
     assert result.splitlines() == [
-        f"{_MODEL}:1- raise RuntimeError('never import')",
-        f"{_MODEL}:2: def total(count):",
-        f"{_MODEL}:3:     return count + 1",
-        f"{_MODEL}:4- class Left:",
+        f"{_MODEL}:",
+        "1- raise RuntimeError('never import')",
+        "2: def total(count):",
+        "3:     return count + 1",
+        "4- class Left:",
     ]
     assert not tools.search_code(root, "absent", _MODEL, context_lines=5)
     for invalid in (-1, True, 6):
@@ -85,8 +86,11 @@ def test_inspect_code_shares_one_snapshot_and_returns_ordered_evidence(root: Pat
             root, ["total", "compute"], [f"{_MODEL}:total", f"{_DOC}#参数"], [_API, _MODEL], 1
         )
     assert read.call_count == 3
-    assert text.startswith(f"[1 ok]\n{_API}:1: ")
-    assert f"{_MODEL}:3- " in text and "[2 ok]\n2: def total(count):" in text
+    assert text.startswith(f"[1 ok]\n{_API}:\n1: ")
+    assert (
+        f"{_MODEL}:\n1- " in text
+        and "\n3-     return count + 1\n[2 ok]\n2: def total(count):" in text
+    )
     assert "[3 ok]\n9: ### 参数" in text
     assert tools.inspect_code(root, "absent", [f"{_MODEL}:absent"]) == ""
 
@@ -102,8 +106,10 @@ def test_paired_queries_share_snapshots_and_deduplicate_overlaps(root: Path) -> 
             whole_word=True,
         )
         assert read.call_count == 2
-    assert result.count(f"{_API}:1:") == 1
-    assert f"{_API}:6:" in result and f"{_MODEL}:3:" in result
+    assert result.count(f"{_API}:\n1:") == 1
+    assert (
+        "\n6:         return compute" in result and f"{_MODEL}:\n2: def total(count):\n3:" in result
+    )
     assert not tools.search_code(root, ["total", "return"], [_DOC, _DOC], paired=True)
     with pytest.raises(ToolError, match="invalid_path") as failure:
         tools.inspect_code(root, ["total", "x"], [_DOC], [_API, "../hidden.py"], paired=True)
@@ -114,12 +120,19 @@ def test_paired_queries_share_snapshots_and_deduplicate_overlaps(root: Path) -> 
 def test_whole_word_matches_escaped_literals_and_preserves_context(root: Path) -> None:
     (root / _API).write_text("RuntimeError\nRun_1\n预Run\nRun()\na.b\naxb\n", encoding="utf8")
     assert tools.search_code(root, ["Run", "a.b"], _API, 1, whole_word=True).splitlines() == [
-        f"{_API}:3- 预Run",
-        f"{_API}:4: Run()",
-        f"{_API}:5: a.b",
-        f"{_API}:6- axb",
+        f"{_API}:",
+        "3- 预Run",
+        "4: Run()",
+        "5: a.b",
+        "6- axb",
     ]
-    assert len(tools.search_code(root, "Run", _API).splitlines()) == 4
+    assert tools.search_code(root, "Run", _API).splitlines() == [
+        f"{_API}:",
+        "1: RuntimeError",
+        "2: Run_1",
+        "3: 预Run",
+        "4: Run()",
+    ]
 
 
 def test_inspect_code_rechecks_handoff_on_current_snapshot(root: Path) -> None:
@@ -128,7 +141,7 @@ def test_inspect_code_rechecks_handoff_on_current_snapshot(root: Path) -> None:
             root, "compute", [f"{_MODEL}:total@99", f"{_API}:compute@6", f"{_API}:moved@1"], _API
         )
     assert read.call_count == 2
-    assert f"[1 ok]\n{_API}:1:" in text
+    assert f"[1 ok]\n{_API}:\n1:" in text
     assert f"[2 ok]\n{_MODEL}:total L2-3\n2: def total" in text
     assert "[3 ok]\n仅同名文本" in text and "6:         return compute" in text
     assert text.endswith("[4 empty]")
@@ -243,7 +256,7 @@ def test_multiple_literals_files_and_scope_deduplication(root: Path) -> None:
             root, ["return", "compute(", "return"], [r".\backend\api.py", _MODEL, "backend/*.py"]
         )
         assert read.call_count == 2
-    assert found.count(f"{_API}:6:") == 1 and found.count(f"{_MODEL}:3:") == 1
+    assert found.count(f"{_API}:\n6:") == 1 and found.count(f"{_MODEL}:\n3:") == 1
     assert found == tools.search_code(root, ["return", "compute("], "backend/")
     assert not tools.search_code(root, "return", ["backend/*.md", "backend/missing/*.py"])
     assert tools.search_code(root, "工具", [_DOC, "backend/missing/*.py"]) == f"{_DOC}:2: ## 工具"
@@ -322,6 +335,26 @@ def test_batch_preserves_errors_and_successes_without_echoing_unsafe_inputs(root
     with pytest.raises(ToolError, match="read_failed") as error:
         tools.read_batch(root, [_DOC, _MODEL + ":2-2"])
     assert "[2 ok]" in error.value.detail
+
+
+def test_read_reference_requires_complete_matching_numbered_lines(root: Path) -> None:
+    (root / _API).write_text((root / _MODEL).read_text(encoding="utf8"), encoding="utf8")
+    text = tools.inspect_code(
+        root, "absent", [_MODEL + ":2-5", _MODEL + ":total", _MODEL + ":3-6", _API + ":total"], _API
+    )
+    assert text.startswith("[1 empty]\n[2 ok]\n2: def total")
+    assert "[3 ok]\nL2-3 见[2]\n[4 ok]\n3:     return count + 1" in text
+    assert "[5 ok]\n2: def total" in text
+    assert text.count("def total") == 2
+
+
+def test_batch_never_points_to_missing_lines_or_forged_numbers(root: Path) -> None:
+    (root / _DOC).write_text(
+        "2: example content\nexample content\n" + "x" * 4200 + "\nlast line", encoding="utf8"
+    )
+    text = tools.read_batch(root, [_DOC, _DOC + ":2-2", _DOC + ":1-4", _DOC + ":4-4"])
+    assert "[1 truncated]" in text and "[2 ok]\n2: example content" in text
+    assert "[3 truncated]" in text and text.endswith("[4 ok]\n4: last line")
 
 
 def test_batch_truncates_only_between_lines_and_reports_every_part(root: Path) -> None:

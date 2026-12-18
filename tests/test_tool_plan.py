@@ -45,6 +45,8 @@ def test_document_ignores_handoffs_and_uses_only_uncovered_candidates() -> None:
     ):
         hint = plan_reads("document", (_UI,), frozenset({_SEEN}), (_SEEN, _TARGET))
     assert "候选" in hint and "read_batch" in hint and "inspect_code" in hint
+    assert "范围不清时一次inspect_code合查目标和调用方" in hint
+    assert hint.index("inspect_code") < hint.index("read_batch")
     assert "非Python" not in hint and "cost" not in hint and "total" not in hint
 
 

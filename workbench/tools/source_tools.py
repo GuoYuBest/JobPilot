@@ -130,8 +130,7 @@ def search_code(
     whole_word: bool = False,
 ) -> str:
     """按单行字面量取并集，可附前后各至多五行。重叠行只返回一次。"""
-    text = _search_text(root, query, path, context_lines, {}, paired, whole_word)
-    return _compact_matches(text) if len(text) > _BATCH_LIMIT else text
+    return _search_text(root, query, path, context_lines, {}, paired, whole_word)
 
 
 def _compact_matches(text: str) -> str:
@@ -207,7 +206,7 @@ def _search_text(
         for name, text in _scan(root, sorted(scoped), snapshots)
         for row in _match_lines(name, text, _matcher(scoped[name], whole_word), context_lines)
     )
-    return _collect_matches(chain(locked, matches))
+    return _compact_matches(_collect_matches(chain(locked, matches)))
 
 
 def read_file(root: Path, path: str) -> str:
@@ -361,7 +360,13 @@ def _location_text(source: _Source, symbol: str, line: str) -> str:
     return "仅同名文本，须核实作用域\n" + _range_text(source, max(1, number - 3), number + 5)
 
 
-def _read_item(root: Path, item: str, sources: dict[str, _Source]) -> str:
+@dataclass(frozen=True)
+class _Numbered:
+    path: str
+    text: str
+
+
+def _read_item(root: Path, item: str, sources: dict[str, _Source]) -> str | _Numbered:
     _validate_term(item)
     path, marker, selector = item.partition("#")
     if not marker and path.rfind(":") > 1:
@@ -371,15 +376,18 @@ def _read_item(root: Path, item: str, sources: dict[str, _Source]) -> str:
         sources[path] = _Source(path, read_text(root, path))
     source = sources[path]
     if not marker:
-        return source.text
-    if marker == "#":
-        return _section_text(source, selector)
-    if match := re.fullmatch(r"([0-9]+)-([0-9]+)", selector):
-        return _range_text(source, int(match[1]), int(match[2]))
-    if "@" in selector:
+        return source.text[:_BATCH_LIMIT]
+    if marker == ":" and "@" in selector:
         symbol, _, line = selector.partition("@")
-        return _location_text(source, symbol, line)
-    return _symbol_text(source, selector)
+        return _location_text(source, symbol, line)[:_BATCH_LIMIT]
+    # 仅这些分支由宿主逐行编号，整文件和带定位说明的回执不能推断行区间。
+    if marker == "#":
+        text = _section_text(source, selector)
+    elif match := re.fullmatch(r"([0-9]+)-([0-9]+)", selector):
+        text = _range_text(source, int(match[1]), int(match[2]))
+    else:
+        text = _symbol_text(source, selector)
+    return _Numbered(path, text[:_BATCH_LIMIT])
 
 
 def _section_error(exc: ToolError | OSError | UnicodeError) -> ToolError:
@@ -390,14 +398,14 @@ def _section_error(exc: ToolError | OSError | UnicodeError) -> ToolError:
 
 def _read_sections(
     root: Path, items: list[str], sources: dict[str, _Source]
-) -> list[str | ToolError]:
+) -> list[str | ToolError | _Numbered]:
     if not isinstance(items, list) or not 1 <= len(items) <= _MAX_ITEMS:
         raise ToolError("invalid_arguments")
-    sections: list[str | ToolError] = []
+    sections: list[str | ToolError | _Numbered] = []
     for item in items:
         try:
             # 超过总预算的项必然整行截断，仅暂存可能返回的前缀。
-            sections.append(_read_item(root, item, sources)[:_BATCH_LIMIT])
+            sections.append(_read_item(root, item, sources))
         except (ToolError, OSError, UnicodeError) as exc:
             sections.append(_section_error(exc))
     return sections
@@ -427,20 +435,41 @@ def inspect_code(
     except (ToolError, OSError, UnicodeError) as exc:
         sections.insert(0, _section_error(exc))
     else:
-        if len(matches) + sum(len(s) for s in sections if isinstance(s, str)) > _BATCH_LIMIT:
-            matches = _compact_matches(matches)
         sections.insert(0, matches)
     return format_sections(sections)
 
 
-def format_sections(sections: Sequence[str | ToolError]) -> str:
+def _compact_numbered(rows: list[str], numbered: dict[int, str]) -> None:
+    """预算分配后，仅引用同文件前段中完整出现的连续行，保留每项的状态和原行号。"""
+    for i, path in numbered.items():
+        label, _, text = rows[i - 1].partition("\n")
+        if label != f"[{i} ok]" or SECRET_LINE.search(text):
+            continue
+        start = text.partition(":")[0]
+        end = text.rpartition("\n")[2].partition(":")[0]
+        reference = f"L{start}-{end} 见"
+        for previous, other in numbered.items():
+            if previous >= i:
+                break
+            if path == other and f"\n{text}\n" in rows[previous - 1] + "\n":
+                summary = f"{reference}[{previous}]"
+                if len(summary) < len(text):
+                    rows[i - 1] = f"{label}\n{summary}"
+                break
+
+
+def format_sections(sections: Sequence[str | ToolError | _Numbered]) -> str:
     """按原序编号。短段的剩余额度由长段均分，整批只上报首个错误码。"""
     if isinstance(sections, str) or not 1 <= len(sections) <= _MAX_ITEMS:
         raise ToolError("invalid_arguments")
     rows = [""] * len(sections)
     matches: list[tuple[int, str]] = []
+    numbered: dict[int, str] = {}
     first_error = None
     for i, section in enumerate(sections, 1):
+        if isinstance(section, _Numbered):
+            numbered[i] = section.path
+            section = section.text
         if isinstance(section, ToolError):
             first_error = first_error or section.code
             rows[i - 1] = f"[{i} error={section.code}]"
@@ -464,6 +493,8 @@ def format_sections(sections: Sequence[str | ToolError]) -> str:
             text = text[: max(end, 0)]
         rows[i - 1] = label + text
         remaining -= len(rows[i - 1])
+    if numbered:
+        _compact_numbered(rows, numbered)
     result = "\n".join(rows)
     if first_error:
         raise ToolError(first_error, result)

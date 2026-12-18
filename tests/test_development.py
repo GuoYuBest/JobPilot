@@ -675,6 +675,9 @@ def test_workbench_native_tools_are_scoped_to_roles(
         assert ("按目标定义和调用关系评估影响" in prompt) == (
             role is Role.PROJECT_MANAGER and not planning_only
         )
+        assert ("仅合并补查可能改变范围" in prompt) == (
+            role is Role.PROJECT_MANAGER and not planning_only
+        )
         assert ("补丁前核实改动处原文" in prompt) == (role is Role.BACKEND_DEVELOPER)
         assert ("须独立核对 Git 差异及未跟踪测试" in prompt) == (
             role in (Role.TEST_ENGINEER, Role.CODE_REVIEWER)
@@ -854,10 +857,9 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
         assert ("同符号优先核实最新开发定位" in full) == (index >= 3)
         assert ("独立核验本项全部验收条件" in full) == (index >= 3)
         assert ("改动接口、调用方和用例" in full) == (index == 3)
-        assert ("合并互不依赖的只读查询" in full) == (index == 1 or index >= 3)
-        assert ("先用已提供的资料核对差异、接口、调用方、用例和相关文档" in full) == (
-            index == 1 or index >= 3
-        )
+        assert ("仅合并补查可能改变范围" in full) == (index == 1)
+        assert ("合并互不依赖的只读查询" in full) == (index >= 3)
+        assert ("先用已提供的资料核对差异、接口、调用方、用例和相关文档" in full) == (index >= 3)
         assert ("直接返回一份完整 JSON" in full) == (index > 0)
         assert ("同轮验证并核对最终差异、文件状态" in full) == (index in (3, 4))
         assert ("无依赖、无共享写入时并行" in full) == (index in (3, 4))

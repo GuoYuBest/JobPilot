@@ -154,6 +154,25 @@ _MONITOR_WEB = (
 
 _TEST_GUIDES = {
     "2610244bae3f47184426f9d9ec516e94862b0cef8dae74c025ca9fdc9887d708": (_TEMP_GUIDE,),
+    "a57a17058091ae0106f34d722036b2103a0676f69a4f339381b453a0ed8952d9": (
+        "角色、调度与回执回归用 `uv run --locked pytest tests/test_development.py "
+        "tests/test_role_agents.py tests/test_intent_router.py tests/test_context_compression.py "
+        "tests/test_codex_timeout.py tests/test_project_context.py tests/test_work_plan.py "
+        'tests/test_monitor_api.py -k "not swe and not evaluation"`。\n'
+        "资料检索用 `uv run --locked pytest tests/test_project_context.py "
+        "tests/test_role_agents.py tests/test_development.py::"
+        "test_independent_context_test_fits_original_budget_with_complete_contract -s`。"
+        "按含 XML 和回执契约的估算量比较整份与章节输入。核对来源、跨章引用、文件限制、"
+        "角色指令、即时更新、并发隔离和单例。\n"
+        "用 LangChain 模拟模型、模拟 CLI 和进程内接口验证意图与能力、需求案例、任务合并、"
+        "依赖与权限、复用依据、交接、自检、返修、独立验证和异常停止。核对预算边界、"
+        "授权隔离、摘要追溯与恢复，保留澄清与验收原文，超限保留回执并停止。"
+        "test_codex_events.py 和 test_monitor_api.py 核对事件归属、回执、SSE 与重连。"
+        "在 workbench/monitor/frontend/ 执行 `npm test` 查分类和首轮通过率。"
+        "test_codex_timeout.py 用模拟时钟和本地子进程核验超时、活动与回收。"
+        "检查脱敏、请求号与监测链接，监测未确认不执行，已返回回执保留。"
+        "自动分派默认关闭，仅用隔离配置模拟开启。模拟不能证明实际模型、沙箱、浏览器或耗时结果。",
+    ),
     "ea3b4b204d1bb78d3a6aa340715e34b53a040616d4a72f794c3b08e53611e366": (
         "test_assistance.py、test_assist_api.py、test_local_summary.py 用模拟响应，桌面验收 Q19。",
         _MONITOR_GUIDE,

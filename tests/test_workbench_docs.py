@@ -133,6 +133,22 @@ def test_workbench_compacts_only_default_test_guide_after_retrieval(
     )
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_role_test_guide_preserves_commands_and_unknown_versions(newline: str) -> None:
+    raw = Path(__file__).with_name("README.md").read_text("utf-8")
+    title = "开发角色、路由与上下文预算"
+    section = raw[raw.index(f"## {title}") : raw.index("## 开发日志与工具监测")]
+    original = section.replace("\n", newline)
+    brief = compact_test_guide(original, "检查调用轮数")
+    assert len(brief) < len(original) / 2
+    for command in section.split("`")[1::2]:
+        if command.startswith(("uv run ", "npm test")):
+            assert f"`{command}`" in brief
+    assert compact_test_guide(original, title) == original
+    changed = original.replace("回归用", "更新后回归用")
+    assert compact_test_guide(changed, "检查调用轮数") == changed
+
+
 def test_guide_preserves_named_or_changed_sections() -> None:
     raw = Path(__file__).with_name("README.md").read_text("utf-8")
     scoped = scope_document("tests/README.md", raw)

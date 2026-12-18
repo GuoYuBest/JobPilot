@@ -1,5 +1,6 @@
 """在已核准的项目资料内检索完整 Markdown 章节，不打开链接或其他文件。"""
 
+import posixpath
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ _SHARED = re.compile(
 )
 _CASE = re.compile(r"(?<![a-z0-9])([a-z]\d{2,})(?![a-z0-9])", re.IGNORECASE)
 _CASE_ROW = re.compile(r"^[ \t]*[|*-]?[ \t]*([a-z]\d{2,})(?=[ \t|:：])", re.MULTILINE)
-_ANCHOR = re.compile(r"\]\([^)\r\n]*#([^)\r\n]+)\)")
+_ANCHOR = re.compile(r"\]\(([^)#\r\n]*)#([^)\r\n]+)\)")
 _ANCHOR_LINK = re.compile(r"\[[^\[\]\r\n]*" + _ANCHOR.pattern)
 # 顿号和“和、或”仍属于同一组对象。换行隔开原话、标题和各自的验收条件。
 _CLAUSE = re.compile(
@@ -156,10 +157,12 @@ class ProjectSectionRetriever(BaseRetriever):
         excluded: set[MarkdownSection] = set()
         shared: set[MarkdownSection] = set()
         targets: dict[str, set[MarkdownSection]] = defaultdict(set)
+        sources: dict[MarkdownSection, str] = {}
         for doc, sections in zip(self.documents, chapters, strict=True):
             for section in sections:
                 if not section.titles:
                     continue
+                sources[section] = doc.metadata["source"].casefold()
                 if any(_SHARED.search(title) for title in section.titles) or (
                     doc.metadata.get("is_test_reference") and "测试临时目录" in section.titles
                 ):
@@ -195,7 +198,7 @@ class ProjectSectionRetriever(BaseRetriever):
 
         # 显式编号与跨章引用走同一个定义索引，正文提及编号不构成反向依赖。
         query = query.casefold()
-        for key in (*_CASE.findall(query), *_ANCHOR.findall(query)):
+        for key in (*_CASE.findall(query), *(title for _, title in _ANCHOR.findall(query))):
             selected.update(targets.get(key, ()))
         if (
             not selected
@@ -209,11 +212,21 @@ class ProjectSectionRetriever(BaseRetriever):
         while pending:
             current = pending.pop()
             body = current.text.casefold()
-            for key in (*_CASE.findall(body), *_ANCHOR.findall(body)):
-                for related in targets.pop(key, ()):
-                    if related not in selected and related not in shared:
-                        selected.add(related)
-                        pending.append(related)
+            related = set[MarkdownSection]()
+            for key in _CASE.findall(body):
+                related.update(targets.get(key, ()))
+            # 只匹配已加载来源。文档里的相对链接不能召回其他文件的同名章节。
+            source = sources[current]
+            for path, title in _ANCHOR.findall(body):
+                target = (
+                    posixpath.normpath(posixpath.join(posixpath.dirname(source), path))
+                    if path
+                    else source
+                )
+                related.update(item for item in targets.get(title, ()) if sources[item] == target)
+            for item in related - selected - shared:
+                selected.add(item)
+                pending.append(item)
 
         results = []
         for doc, sections in zip(self.documents, chapters, strict=True):

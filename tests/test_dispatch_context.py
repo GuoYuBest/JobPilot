@@ -12,6 +12,44 @@ from workbench.retrieval.project_ranking import _scope, retrieval_session
 from workbench.tools import agent_tools, retrieval_scope, tool_cache
 
 
+def test_handoff_reuses_coordinates_and_keeps_short_target_intact(tmp_path: Path) -> None:
+    path = "workbench/context/cards.py"
+    sources = {
+        path: "def charge():\n    n = 0\n" + "    n += 1\n" * 18 + "    return n\n",
+        "workbench/context/shop.py": "from .cards import charge\ndef sell(): charge()",
+        "tests/test_cards.py": (
+            "from workbench.context.cards import charge\ndef test_card(): charge()"
+        ),
+    }
+    with (
+        retrieval_session("定位 charge 函数", "static"),
+        patch.object(retrieval_scope, "load_sources", return_value=sources) as load,
+        patch.object(retrieval_scope, "log_event"),
+    ):
+        for phase, role in (
+            ("document", Role.PROJECT_MANAGER),
+            ("task", Role.BACKEND_DEVELOPER),
+            ("test", Role.TEST_ENGINEER),
+            ("review", Role.CODE_REVIEWER),
+        ):
+            text = build_source_context(
+                tmp_path, phase, role=role, locations=(f"{path}:charge@99",)
+            )
+            assert text.count(f"{path}:charge") == 1
+            assert f"definition {path}:charge L1-21\n1: def charge()" in text
+            assert "21:     return n" in text and "… 省略 L" not in text
+            assert "caller workbench/context/shop.py:sell L2-2\n2: def sell()" in text
+            assert "test tests/test_cards.py:test_card L2-2\n2: def test_card()" in text
+            assert "read_batch" not in text and len(text) < 700
+        assert load.call_count == 5
+        sources[path] = 'def charge(): return "masked"'
+        changed = build_source_context(
+            tmp_path, "review", role=Role.CODE_REVIEWER, locations=(f"{path}:charge",)
+        )
+        assert f"definition {path}:charge L1-1" in changed and "read_batch读1" in changed
+        assert "masked" not in changed and "return n" not in changed
+
+
 def test_verified_locations_are_reused_without_caching_bodies(tmp_path: Path) -> None:
     path = "workbench/context/cards.py"
     sources = {

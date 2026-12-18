@@ -5,14 +5,14 @@ import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
 
 from workbench.agents.role_prompts import Role
 from workbench.logger import log_event
-from workbench.retrieval import CodeRetriever, RetrievalRequest, RetrievalResult
+from workbench.retrieval import CodeRetriever, Match, RetrievalRequest, RetrievalResult
 from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.code_search import _SOURCE as _ROLE_SOURCE
 from workbench.retrieval.code_search import _overlap
@@ -122,9 +122,27 @@ def _fingerprint(root: Path, sources: dict[str, str]) -> bytes:
     return digest.digest()
 
 
+@dataclass
+class SourceEvidence:
+    """单次调用内的已核准坐标和片段，坐标可移作同一片段的标题。"""
+
+    summary: str = ""
+    rows: dict[Match, str] = field(default_factory=dict)
+    excerpts: tuple[Symbol, ...] = ()
+
+    def render(self) -> str:
+        return "\n".join((self.summary, *self.rows.values()))
+
+    def find_match(self, symbol: Symbol) -> Match | None:
+        for match in self.rows:
+            if (match.name, match.line, match.end) == (symbol.name, symbol.start, symbol.end):
+                return match
+        return None
+
+
 def _describe(
     result: RetrievalResult, budget: int, role: Role, selected: tuple[Symbol, ...] = ()
-) -> str:
+) -> SourceEvidence:
     frontend = sum(p.endswith((".ts", ".tsx")) for p in result.searched)
     summary = (
         f"【预检索线索】工作台与公开测试，Python {len(result.searched) - frontend} 份，"
@@ -136,7 +154,7 @@ def _describe(
             "未确认：" + "、".join(_GAPS[k] for k in result.missing) + "。仅影响当前判断时补查。"
         )
     notice = "部分坐标或接口已省略。"
-    rows = [summary]
+    rows: dict[Match, str] = {}
     remaining = budget - len(summary) - len(notice) - 1
     omitted = False
     priorities = {symbol.name: i for i, symbol in enumerate(selected)}
@@ -152,16 +170,16 @@ def _describe(
             omitted = True
             continue
         remaining -= len(row) + 1
-        rows.append(row)
         for endpoint in match.endpoints:
             if len(endpoint) + 1 <= remaining:
-                rows[-1] += " " + endpoint
+                row += " " + endpoint
                 remaining -= len(endpoint) + 1
             else:
                 omitted = True
+        rows[match] = row
     if omitted:
-        rows.append(notice)
-    return "\n".join(rows)
+        summary += notice
+    return SourceEvidence(summary, rows)
 
 
 def _prepare_evidence(
@@ -169,11 +187,10 @@ def _prepare_evidence(
     symbols: dict[str, Symbol],
     sources: dict[str, str],
     budget: int,
-    excerpts: list[Symbol] | None,
     role: Role,
     preferred: frozenset[str],
-) -> str:
-    if excerpts is None or result.status not in ("found", "partial"):
+) -> SourceEvidence:
+    if result.status not in ("found", "partial"):
         return _describe(result, budget, role)
     order = _ROLE_ORDER[role]
     priorities = {relation: index for index, relation in enumerate(order)}
@@ -213,6 +230,7 @@ def _prepare_evidence(
                 break
     # 只从本轮复核后的内容按 Python 行号截取，不重跑 AST 或使用前一角色的正文。
     lines: dict[str, list[str]] = {}
+    excerpts = []
     for item in snippets[:3]:
         path = item.name.partition(":")[0]
         if path not in lines:
@@ -220,7 +238,9 @@ def _prepare_evidence(
         code = "\n".join(lines[path][item.start - 1 : item.end])
         excerpts.append(replace(item, code=code))
     limit = 700 if role is Role.PROJECT_MANAGER else 400
-    return _describe(result, min(limit, budget), role, tuple(selected.values()))
+    evidence = _describe(result, min(limit, budget), role, tuple(selected.values()))
+    evidence.excerpts = tuple(excerpts)
+    return evidence
 
 
 def discover_code(
@@ -230,9 +250,8 @@ def discover_code(
     *,
     budget: int = 1600,
     has_candidates: bool = False,
-    excerpts: list[Symbol] | None = None,
     preferred: frozenset[str] = frozenset(),
-) -> str:
+) -> SourceEvidence:
     """仅由已受监测的标准工具角色调用。复用定位和定义前重新核对可读清单与内容。"""
     ranking = _scope.get()
     if (
@@ -241,10 +260,10 @@ def discover_code(
         or not isinstance(role, Role)
         or phase not in ("document", "task", "test", "review", "repair")
     ):
-        return ""
+        return SourceEvidence()
     public = _public_task.get()
     if public and public[:2] != (root, ranking.text):
-        return ""
+        return SourceEvidence()
     task = public[2] if public else ranking.text
     probe = _VALUE_RULE.sub(" ", task) if public else task
     paths = SOURCE_PATH.findall(task.replace("\\", "/"))
@@ -252,11 +271,11 @@ def discover_code(
         if not has_candidates and not all(
             _ROLE_SOURCE.fullmatch(p) or p.endswith((".ts", ".tsx")) for p in paths
         ):
-            return ""
+            return SourceEvidence()
         if not can_discover(probe.replace("\\", "/"), with_paths=True):
-            return ""
+            return SourceEvidence()
     elif not can_discover(task):
-        return ""
+        return SourceEvidence()
     start = perf_counter()
     with ranking.lock:
         try:
@@ -265,18 +284,18 @@ def discover_code(
                     approved = set(_catalog(root, True))
                     filenames = {p.rpartition("/")[2] for p in approved}
                     if any(path not in approved and path not in filenames for path in paths):
-                        return "点名文件未通过工作台预检索范围核验，请按原权限核实。"
+                        return SourceEvidence(
+                            "点名文件未通过工作台预检索范围核验，请按原权限核实。"
+                        )
                 sources = load_sources(root)
                 if paths and any(
                     not any(name == p or name.endswith("/" + p) for name in sources) for p in paths
                 ):
-                    return "点名文件无法取得可读快照，请按原权限核实。"
+                    return SourceEvidence("点名文件无法取得可读快照，请按原权限核实。")
             stamp = _fingerprint(root, sources)
             previous = ranking.discovery
             if previous and previous[0] == stamp:
-                return _prepare_evidence(
-                    previous[1], previous[2], sources, budget, excerpts, role, preferred
-                )
+                return _prepare_evidence(previous[1], previous[2], sources, budget, role, preferred)
             request = RetrievalRequest(
                 role=role.value,
                 task=task,
@@ -293,9 +312,7 @@ def discover_code(
             symbols = retriever.python_locations(result)
             if _fingerprint(root, load_sources(root)) != stamp:
                 raise ToolError("snapshot_changed")
-            evidence = _prepare_evidence(
-                result, symbols, sources, budget, excerpts, role, preferred
-            )
+            evidence = _prepare_evidence(result, symbols, sources, budget, role, preferred)
             ranking.discovery = stamp, result, symbols
         except (OSError, ToolError, ValueError, RuntimeError, SyntaxError, OverflowError):
             log_event(
@@ -304,7 +321,7 @@ def discover_code(
                 level=logging.WARNING,
                 elapsed_ms=(perf_counter() - start) * 1000,
             )
-            return "预检索未能核实当前代码，请在原权限内自行补查。"
+            return SourceEvidence("预检索未能核实当前代码，请在原权限内自行补查。")
         if result.model_failures:
             log_event(
                 "retrieval.code_failed",
