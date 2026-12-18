@@ -28,7 +28,7 @@ from workbench.workflow.entry import (
 )
 
 from .gp_case import GP_LIMIT_TASK, GP_TASK, calibrate_gp, gp_checks, gp_materials
-from .gp_scope import gp_root, gp_trial
+from .gp_scope import gp_root, gp_trial, limit_scope
 from .swe_dataset import DOCUMENT_REVISION, Task, base_commit, command, extract_patch, prepare
 from .swe_trial import TrialReceipt, _direct, _record_stages
 
@@ -149,7 +149,7 @@ def _time_call(result: dict[str, Any]) -> Iterator[None]:
         result["elapsed_ms"] = round((perf_counter() - started) * 1000)
 
 
-def _attempt(folder: Path, provider: Side, case: Task) -> None:
+def _attempt(folder: Path, provider: Side, case: Task, *, assist_padding: bool = False) -> None:
     dest = folder / provider
     model = get_local_llm().require_ollama() if provider == "gemma" else configured_codex_model()
     dest.mkdir()
@@ -166,6 +166,8 @@ def _attempt(folder: Path, provider: Side, case: Task) -> None:
         output_tokens=None,
         build=development_build_id(),
     )
+    if assist_padding:
+        result["assist_padding"] = True
     try:
         with evaluation_workspace(model) as root:
             prepare(root, base_commit(case), case)
@@ -206,12 +208,17 @@ def _attempt(folder: Path, provider: Side, case: Task) -> None:
                 result.update(input_tokens=inputs, output_tokens=outputs, stages=[row])
             else:
                 result["reason"] = "未取得完整工作台回执"
-                with measure_trial() as meters, gp_trial(root, provider, case):
+                with (
+                    measure_trial() as meters,
+                    gp_trial(root, provider, case, assist_padding=assist_padding),
+                ):
                     with _time_call(result):
                         reply = run_development(case.prompt, agent=provider, execute=True)
                     rid = reply.request_id
                     if not rid or gp_root(rid, provider) != root:
                         return
+                    if case == GP_LIMIT_TASK and provider == "gemma":
+                        result["diagnostics"] = limit_scope(rid).diagnostics.model_dump()
                 result["request_id"] = rid
                 print(rid, reply.status, reply.intent, flush=True)
                 task = get_development_task(rid)
@@ -291,12 +298,17 @@ def main() -> None:
     parser.add_argument("name")
     parser.add_argument("--agent", choices=("direct", "codex", "gemma"))
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--assist-padding", action="store_true", help="启用 GP-002 空白断言辅助")
     args = parser.parse_args()
     if not re.fullmatch(r"gp-00[12]-[a-z0-9-]{1,48}", args.name):
         parser.error("轮次必须以 gp-001- 或 gp-002- 开头")
     case = GP_LIMIT_TASK if args.name.startswith("gp-002-") else GP_TASK
     if case == GP_LIMIT_TASK and args.agent == "codex":
         parser.error("GP-002 使用 direct 直连或 gemma 工作台")
+    if args.assist_padding and (
+        case != GP_LIMIT_TASK or args.action != "run" or args.agent != "gemma" or not args.execute
+    ):
+        parser.error("--assist-padding 仅允许 GP-002 run --agent gemma --execute")
     if (args.action in ("run", "grade")) != bool(args.agent) or args.execute != (
         args.action == "run"
     ):
@@ -325,7 +337,7 @@ def main() -> None:
     ):
         raise ValueError("轮次与校准材料不符")
     if args.action == "run":
-        Context().run(_attempt, folder, args.agent, case)
+        Context().run(_attempt, folder, args.agent, case, assist_padding=args.assist_padding)
     elif args.action == "grade":
         _grade(folder, args.agent, json.loads(raw), case)
     else:

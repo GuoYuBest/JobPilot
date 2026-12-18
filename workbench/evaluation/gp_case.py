@@ -24,15 +24,19 @@ GP_HIDDEN = Path(__file__).with_name("gp_checks.py.txt")
 GP_REFERENCE = Path(__file__).with_name("gp_reference.patch")
 GP_LIMIT_TASK = Task(
     id="GP-002",
-    title="放宽答卷 SDK 版本号长度上限",
+    title="答卷 SDK 版本号上限与边界验证",
     reference=TASKS[0].reference,
     suite="TestRunSdkVersion",
     files=("quiz_models.py",),
     requirement=(
-        "先梳理答卷模型 Run 的定义、调用方和现有校验，拆分后端开发和独立测试任务。"
+        "先梳理答卷模型 Run 的定义、构造和回读调用方，从相关代码和测试中定位受影响的逻辑，"
+        "说明哪些相似字段应保持原样，拆分后端开发和独立测试任务。"
         "将 Run 现有字段 sdk_version 的最大长度从 40 调整为 64 个字符。"
         "保留必填、严格字符串、去首尾空白后最少 1 个字符的规则，保留其他原有校验和 JSON 往返。"
-        "新增独立离线测试覆盖正常、边界及失败场景，执行测试并审查改动。"
+        "新增独立离线测试，逐项覆盖普通短字符串、最短、原最大长度、首个新增合法长度、"
+        "新最大长度、首个越界、带空白的最大长度、缺字段、纯空白、null 和整数。"
+        "各输入互异。独立设计另一组用例核对边界，执行测试并审查改动，"
+        "有可定位缺陷时修复后重新验证。"
     ),
     workbench_layout=True,
 )

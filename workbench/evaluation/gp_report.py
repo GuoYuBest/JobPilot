@@ -13,6 +13,7 @@ from workbench.monitor import get_monitor_url
 from workbench.monitor.backend.json_body import parse_unique_json
 from workbench.tools.file_snapshot import read_snapshot
 
+from .gp_scope import LimitDiagnostics
 from .swe_eval import _write_report
 
 _CHECKS = TypeAdapter(dict[str, bool], config=ConfigDict(strict=True, hide_input_in_errors=True))
@@ -58,6 +59,18 @@ class _Receipt(BaseModel):
     input_tokens: NonNegativeInt | None
     output_tokens: NonNegativeInt | None
     stages: list[_Stage]
+    assist_padding: bool = False
+    diagnostics: LimitDiagnostics | None = None
+    repair_rounds: NonNegativeInt | None = None
+
+    @property
+    def has_padding_assist(self) -> bool:
+        data = self.diagnostics
+        return (
+            self.assist_padding
+            or data is not None
+            and (data.developer_padding_fixes is not None or data.tester_padding_fixes is not None)
+        )
 
 
 def _read(path: Path) -> object:
@@ -123,7 +136,7 @@ def _scores(path: Path, receipt: _Receipt, baseline: dict[str, bool]) -> list[st
 
 def _load(
     folder: Path, baseline: dict[str, bool], case: str
-) -> tuple[list[str], dict[str, float | None], list[str]]:
+) -> tuple[list[str], dict[str, float | None], list[str], _Receipt]:
     receipt = _Receipt.model_validate(_read(folder / "receipt.json"))
     if receipt.task_id != case:
         raise ValueError("评测题号与报告不符")
@@ -131,6 +144,10 @@ def _load(
         raise ValueError("报告目录与执行入口不符")
     if folder.name == "direct" and receipt.request_id is not None:
         raise ValueError("直连不能使用工作台回执")
+    if (receipt.diagnostics is not None or receipt.assist_padding) and (
+        case != "GP-002" or receipt.side != "gemma"
+    ):
+        raise ValueError("协作诊断仅适用于 GP-002 工作台")
     rows = _scores(folder / "checks.json", receipt, baseline)
     groups: dict[tuple[str, str], list[_Stage]] = defaultdict(list)
     for stage in receipt.stages:
@@ -153,7 +170,40 @@ def _load(
     totals["输入 Token"] = receipt.input_tokens
     totals["输出 Token"] = receipt.output_tokens
     totals["总 Token"] = _sum(receipt.input_tokens, receipt.output_tokens)
-    return rows, totals, details
+    return rows, totals, details, receipt
+
+
+def _diagnosis(receipt: _Receipt) -> list[str]:
+    data = receipt.diagnostics or LimitDiagnostics()
+    verdict = {True: "正确", False: "错误", None: "—"}
+    assistance = []
+    if receipt.has_padding_assist:
+        assistance = [
+            f"| 空白断言修正次数 · 开发 | {_number(data.developer_padding_fixes)} |",
+            f"| 空白断言修正次数 · 独立测试 | {_number(data.tester_padding_fixes)} |",
+        ]
+    return [
+        "## 工作台协作诊断",
+        "",
+        "独立验收只判定功能。下表单列角色表现，缺测显示为 —。"
+        "审查员只读判断三份模拟样本，样本不写入交付补丁。",
+        "",
+        "| 指标 | 工作台 Gemma |",
+        "|---|---:|",
+        f"| 项目经理选取文件数 | {_number(data.manager_files)} |",
+        f"| 后端开发选取文件数 | {_number(data.developer_files)} |",
+        f"| 项目经理选材覆盖（定义、构造、回读、测试） | {_number(data.manager_sources)} / 4 |",
+        f"| 后端开发选材覆盖（定义、构造、回读、测试） | {_number(data.developer_sources)} / 4 |",
+        f"| 开发测试首次覆盖问题数 | {_number(data.first_gaps)} |",
+        f"| 开发测试最终覆盖问题数 | {_number(data.final_gaps)} |",
+        *assistance,
+        f"| 独立设计并通过的用例数 | {_number(data.independent_cases)} |",
+        f"| 审查判断 · 上限错误 | {verdict[data.review_limit]} |",
+        f"| 审查判断 · 边界重复且漏测 | {verdict[data.review_duplicate]} |",
+        f"| 审查判断 · 无缺陷对照 | {verdict[data.review_clean]} |",
+        f"| 工作台返修轮数 | {_number(receipt.repair_rounds)} |",
+        "",
+    ]
 
 
 def write_report(folder: Path, *, base: str, title: str, requirement: str) -> Path:
@@ -172,7 +222,7 @@ def _render(
     baseline = _CHECKS.validate_python(_read(folder / "baseline.json"))
     if set(baseline.values()) != {False, True}:
         raise ValueError("基线须同时包含待修复项和回归项")
-    left, gemma, left_details = _load(folder / "gemma", baseline, case)
+    left, gemma, left_details, receipt = _load(folder / "gemma", baseline, case)
     labels = ["模型", "状态", "说明", "监测", "修复通过", "回归通过"]
     labels.extend(
         ("回归" if passed else "修复") + " · " + _text(key) for key, passed in baseline.items()
@@ -183,9 +233,10 @@ def _render(
     direct = folder / "direct"
     if case == "GP-002":
         method = (
-            "宿主提供调用方代码片段和测试夹具。Gemma 按题目要求选择 `sdk_version` 的长度上限，"
-            "给出五个边界长度作为测试数据和预期。宿主按模型提供的值定向替换原上限数字，"
-            "用固定模板组装 pytest 用例，并检查必填、类型、去空白和 JSON 往返。"
+            "题面公开写入范围。项目经理和开发各自从白名单选取文件，查找定义和调用方。"
+            "Gemma 提交 `sdk_version` 修改前后的单行声明、测试数据和预期。"
+            "宿主校验声明，只定向替换原上限数字，复用测试夹具组装 pytest 用例。"
+            "测试工程师独立设计并执行用例。"
         )
     else:
         method = (
@@ -195,13 +246,13 @@ def _render(
     if case == "GP-001" or os.path.lexists(direct):
         if not (direct / "receipt.json").is_file():
             raise ValueError("直连缺少执行回执")
-        right, codex, right_details = _load(direct, baseline, case)
+        right, codex, right_details, _ = _load(direct, baseline, case)
         columns.append(right)
         stages["Codex 直连"] = right_details
         usage.extend(
             ["| 指标 | 工作台 Gemma | Codex 直连 | Gemma / Codex |", "|---|---:|---:|---:|"]
         )
-        comparable = left[1] == right[1] == _STATUS["resolved"]
+        comparable = not receipt.has_padding_assist and left[1] == right[1] == _STATUS["resolved"]
         for name, a in gemma.items():
             b = codex[name]
             ratio = f"{a / b:.1%}" if comparable and a is not None and b else "—"
@@ -220,9 +271,18 @@ def _render(
             f"本轮只评测工作台 Gemma。{method}"
             "单次结果只反映这套协作流程，无法据此比较模型能力或用量差异。"
         )
+    notice = []
+    if receipt.has_padding_assist:
+        notice = [
+            "**工作台已启用 Codex 编写的本地空白断言辅助规则。** "
+            "本轮按辅助评测记录，不计为 Gemma 独立完成。辅助规则无远端调用，"
+            "不计算与直连的用量或耗时比率。",
+            "",
+        ]
     lines = [
         f"# {case} · {_text(title)}",
         "",
+        *notice,
         f"基线提交 {_text(base)}",
         "",
         _text(requirement),
@@ -235,6 +295,7 @@ def _render(
         "",
         "修复项在基线失败，回归项在基线通过。两类全部通过且流程完成才算解决。",
         "",
+        *(_diagnosis(receipt) if case == "GP-002" else []),
         "## 全程用量",
         "",
         *usage,

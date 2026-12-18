@@ -12,17 +12,22 @@
 
 [GPWorkspace](gp_workspace.py) 仅供宿主在当前 [evaluation_workspace](../models/codex_model.py)
 创建的临时 Git 副本中使用。按请求复用同一实例，每步前后检查授权与文件快照。资料限于答卷模型、
-业务调用位置、公开构造样例和公开用例位置。宿主按题目选定一种 `Run(_Record)` 编辑方式，
-同一实例不能混用。两题各在自己的副本创建 `tests/test_gp_run.py`。模型不能指定路径、命令或测试目标。
+业务调用位置、公开构造样例和公开用例。宿主按题目选定一种 `Run(_Record)` 编辑方式，
+同一实例不能混用。两题各在自己的副本创建 `tests/test_gp_run.py`。模型不能扩大路径范围、指定命令或测试目标。
 拒绝占用已有测试、链接、额外顶层操作
 及未允许的调用。修复时先核对上轮文件，再从初版重新生成源码，审查展示相对初版的两份差异。
 
 GP-001 的 `apply_additions(field, tests)` 仅接受一行新增字段声明与逐行的独立 pytest 函数。
 字段声明只允许简单内建类型、常量和直接使用常量参数的 `Field`。宿主按初版 AST 在最后一个字段后插入声明，原有校验原样保留。
 
-GP-002 的 `apply_limit(max_length, tests)` 接收模型给出的 1 到 256 之间的整数和测试。
-宿主核对初版 `Run.sdk_version` 的唯一字段、类型、构造和原有上下限，按 AST 的 UTF-8 字节位置
-只替换 `max_length` 数字。输入范围是工具限制，是否满足题面由独立评测判断。
+GP-002 的 `limit_catalog()` 复用 [parse_symbols](../retrieval/code_index.py)，核对六个公开文件的真实符号后返回目录。
+模型每次从中选择一到四个不同路径，`read_limit(paths)` 按所选顺序提供初版源码片段和原行号，每批至多 14 KiB。
+资料包含模型、API、存储、评测入口和两份公开测试。返修时另读当前差异。LangChain 的 BaseRetriever
+和 PythonCodeTextSplitter 不能校验授权快照或保证原始符号边界。
+
+模型通过 `apply_limit_patch(path, before, after, tests)` 指定相对路径、初版及修改后的完整单行声明和测试。
+宿主核对初版 `Run.sdk_version` 的唯一字段、类型、构造和原有上下限，复用 `apply_limit` 按 AST 的 UTF-8 字节位置
+只替换 `max_length` 数字。输入限制为 1 到 256 之间且有变化的整数，是否满足题面由独立评测判断。
 
 宿主复用公开构造样例，预置 pytest、ValidationError 和 `_payload(**changes)`。
 夹具只取已设置的数据，固定示例编号为 `current` 后再按传入参数更新。片段不合规时仅反馈
@@ -33,6 +38,9 @@ GP-002 的 `apply_limit(max_length, tests)` 接收模型给出的 1 到 256 之�
 的新测试。静态检查只约束提交形态，宿主不执行作答代码。验证通过 [call_tool](agent_tools.py) 复用
 LangChain StructuredTool、关闭网络的验证沙箱和 [run_tests](check_tools.py) 双目标通过记录。
 固定执行新测试及 `tests/test_quiz_eval.py::test_only_questions_reach_model_and_no_telemetry`。
+GP-002 独立验证 `verify_limit(tests)` 同时增加第三个目标 `tests/test_gp_verify.py`，独占创建，
+结束或取消时核对文件身份及内容后清理，保留开发补丁原样。GP-002 每条方案对应一个独立测试函数，
+完整通过数须等于开发测试函数数、一个既有回归和本次独立验证函数数之和。
 仅接受完整通过计数。明确的 pytest 用例失败可反馈，超时、跳过、截断、缺证和副本变更均停止。
 见[隔离与回执测试](../../tests/test_gp_workspace.py)。
 

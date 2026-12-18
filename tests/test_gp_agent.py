@@ -1,4 +1,4 @@
-"""用模拟模型走实际角色编排，验证 GP-001 的权限、交接和独立验证。"""
+"""用模拟模型走实际角色编排，验证 GP 的权限、交接和独立验证。"""
 
 import json
 import sys
@@ -12,8 +12,9 @@ from backend.config import DevelopmentLogSettings, DevelopmentSettings
 from backend.config.settings import LlmSettings
 from workbench.agents import ROLE_REGISTRY, Role
 from workbench.evaluation import gp_agent
+from workbench.evaluation.gp_boundaries import LimitSuite
 from workbench.evaluation.gp_case import GP_LIMIT_TASK, GP_TASK
-from workbench.evaluation.gp_scope import gp_trial
+from workbench.evaluation.gp_scope import gp_trial, limit_scope
 from workbench.evaluation.swe_dataset import Task
 from workbench.logger import shutdown_llm_logging
 from workbench.models.codex_model import CodexChatModel, evaluation_workspace
@@ -41,11 +42,45 @@ def _reply(**fields: object) -> AIMessage:
     )
 
 
-_LIMITS = gp_agent._LimitTests(minimum=1, old_max=40, first_new=41, new_max=52, first_invalid=53)
+_LIMITS = LimitSuite.model_validate(
+    {
+        "cases": [
+            dict(kind=k, value=n, expect=e)
+            for k, n, e in [
+                *(("text", n, "keep") for n in (1, 8, 40, 41, 64)),
+                ("text", 65, "reject"),
+                ("padded", 64, "trim"),
+                ("blank", 3, "reject"),
+                ("missing", 0, "reject"),
+                ("null", 0, "reject"),
+                ("number", 9, "reject"),
+            ]
+        ]
+    }
+)
+_PATH = GP_LIMIT_TASK.production_paths[0]
+_BEFORE = "sdk_version: str = Field(min_length=1, max_length=40)"
+_AFTER = _BEFORE.replace("40", "64")
 
 
-@pytest.mark.parametrize("case", [GP_TASK, GP_LIMIT_TASK], ids=["note", "limit"])
-def test_gp_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: Task) -> None:
+@pytest.mark.parametrize(
+    ("case", "repair", "blocked", "assist"),
+    [
+        (GP_TASK, False, False, False),
+        (GP_LIMIT_TASK, False, False, False),
+        (GP_LIMIT_TASK, True, False, False),
+        (GP_LIMIT_TASK, False, True, False),
+        (GP_LIMIT_TASK, False, False, True),
+    ],
+)
+def test_gp_workflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: Task,
+    repair: bool,
+    blocked: bool,
+    assist: bool,
+) -> None:
     settings = DevelopmentSettings(
         enabled=True,
         allow_writes=True,
@@ -68,6 +103,11 @@ def test_gp_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: Task
     work = Mock()
     work.read_source.return_value = "模拟模型"
     work.read_tests.return_value = "模拟样例"
+    work.limit_catalog.return_value = "\n".join(
+        [_PATH + "  Run", "b.py  B", "c.py  C", "d.py  D", "e.py  E", "f.py  F"]
+    )
+    work.read_limit.return_value = _BEFORE
+    work.verify_limit.return_value = "23 passed"
     work.diff.return_value = "模拟补丁"
     work.verify.return_value = "2 passed"
     monkeypatch.setattr("workbench.evaluation.gp_scope.GPWorkspace", Mock(return_value=work))
@@ -75,7 +115,7 @@ def test_gp_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: Task
         "workbench.agents.role_agents.load_project_documents", lambda *a, **k: ["模拟规则"]
     )
     review = _reply(status="completed", message="核对模型和测试", defects=[])
-    client.invoke.side_effect = [
+    answers = [
         _reply(
             intent="execution",
             summary="修改模型并测试",
@@ -108,16 +148,60 @@ def test_gp_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: Task
             reason="仅改模型",
             effort="low",
         ),
-        _reply(
-            **({"field": "字段"} if case == GP_TASK else {"max_length": 52}),
-            change="新增校验",
-            reuse_reason="复用 Run",
-            root_cause=None,
-        ),
-        _reply(**(_CASES if case == GP_TASK else _LIMITS).model_dump()),
-        review,
-        review,
     ]
+    details = dict(change="新增校验", reuse_reason="复用 Run", root_cause=None)
+    if case == GP_TASK:
+        answers.extend(
+            [_reply(field="字段", **details), _reply(**_CASES.model_dump()), review, review]
+        )
+    else:
+        select = _reply(group="ABEF")
+        answers.insert(1, select)
+        proposal = dict(path=_PATH, before=_BEFORE, after=_AFTER, **details)
+        good = _reply(**_LIMITS.model_dump())
+        if repair:
+            duplicate = _LIMITS.model_dump()
+            duplicate["cases"][3]["value"] = 64
+            answers.extend(
+                [
+                    select,
+                    _reply(**proposal),
+                    _reply(**duplicate),
+                    good,
+                    _reply(
+                        status="defects",
+                        message="用例漏测",
+                        defects=[
+                            dict(
+                                task_id=1, problem="边界遗漏", evidence="第4项与第5项都是64，遗漏41"
+                            )
+                        ],
+                    ),
+                ]
+            )
+            proposal["root_cause"] = "首个新增值误选为最大值"
+        answers.extend(
+            [
+                select,
+                _reply(**proposal),
+                good,
+                good,
+                review,
+                review,
+                _reply(a="coverage", b="ok", c="limit"),
+            ]
+        )
+    if assist:
+        wrong = _LIMITS.model_dump()
+        wrong["cases"][6]["expect"] = "reject"
+        answers[-5] = answers[-4] = _reply(**wrong)
+        work.verify.side_effect = [
+            GPTestFailure("1 failed, 11 passed\ntests/test_gp_run.py::test_sdk_7_padded_64"),
+            "12 passed",
+        ]
+    if blocked:
+        answers[-2:] = [_reply(status="blocked", message="没有核实复测结果", defects=[])]
+    client.invoke.side_effect = answers
     try:
         with (
             patch("backend.llm.ollama_client.create_ollama", return_value=client),
@@ -125,9 +209,14 @@ def test_gp_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: Task
                 CodexChatModel, "_generate", side_effect=AssertionError("禁止回退")
             ) as remote,
             evaluation_workspace(model.require_ollama()) as root,
-            gp_trial(root, "gemma", case),
+            gp_trial(root, "gemma", case, assist_padding=assist),
         ):
             reply = run_development(case.prompt, agent="gemma", execute=True)
+            if blocked:
+                assert reply.request_id and reply.status != "routed"
+                assert client.invoke.call_count == len(answers)
+                assert limit_scope(reply.request_id).diagnostics.review_clean is None
+                return
             assert reply.status == "routed", reply.message
             assert reply.request_id
             task = get_development_task(reply.request_id)
@@ -137,6 +226,7 @@ def test_gp_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: Task
                 "breakdown",
                 "task",
                 "test",
+                *(["repair", "test"] if repair else []),
                 "review",
             ]
             targets = client.invoke.call_args_list[0].kwargs["format"]["properties"]["targets"]
@@ -144,12 +234,31 @@ def test_gp_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: Task
                 "backend_developer",
                 "test_engineer",
             }
-            assert work.verify.call_count == 2
+            assert work.verify.call_count == (2 if case == GP_TASK or repair or assist else 1)
             if case == GP_TASK:
                 work.apply_additions.assert_called_once_with("字段", _CASES.lines())
-                work.apply_limit.assert_not_called()
+                work.apply_limit_patch.assert_not_called()
             else:
-                work.apply_limit.assert_called_once_with(52, _LIMITS.lines())
+                work.apply_limit_patch.assert_called_with(_PATH, _BEFORE, _AFTER, _LIMITS.lines())
+                work.verify_limit.assert_called_with(_LIMITS.lines())
+                assert work.verify_limit.call_count == 1 + int(repair)
+                assert task.state.repair_rounds == int(repair)
+                stats = limit_scope(reply.request_id).diagnostics
+                assert stats.first_gaps == (2 if repair or assist else 0)
+                assert stats.developer_padding_fixes == (1 if assist else None)
+                assert stats.tester_padding_fixes == (1 if assist else None)
+                if assist:
+                    assert work.apply_limit_patch.call_count == 2
+                    assert (
+                        work.apply_limit_patch.call_args_list[0].args[-1]
+                        == LimitSuite.model_validate(wrong).lines()
+                    )
+                assert stats.final_gaps == 0 and stats.independent_cases == 11
+                assert stats.review_duplicate and stats.review_limit and stats.review_clean
+                assert stats.manager_files == stats.developer_files == 4
+                assert stats.manager_sources == stats.developer_sources == 1
+                work.read_limit.assert_called_with([_PATH, "b.py", "e.py", "f.py"])
+                work.read_source.assert_not_called()
                 work.apply_additions.assert_not_called()
             remote.assert_not_called()
     finally:
@@ -220,3 +329,48 @@ def test_cases_treat_values_as_literals_and_keep_expected_boundaries() -> None:
     ]
     assert "'a' * 10" in code and "'a' * 11" in code
     assert repr(data.normal) in code
+
+
+def test_selection_has_only_distinct_combinations() -> None:
+    values = gp_agent._Selection.model_json_schema()["properties"]["group"]["enum"]
+    assert len(set(values)) == 15
+    assert all(len(set(item)) == 4 and len(item) == 4 for item in values)
+    for invalid in ("AABC", "ABCG", "ABC", "../x"):
+        with pytest.raises(ModelInputError):
+            gp_agent._Selection(group=invalid).select_paths({})
+
+
+@pytest.mark.parametrize("wrong", ["reject", "keep"])
+def test_padded_failure_feedback_keeps_actual_assertion(
+    wrong: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from workbench.evaluation.gp_scope import LimitDiagnostics
+
+    scope = Mock(diagnostics=LimitDiagnostics())
+    monkeypatch.setattr(gp_agent, "limit_scope", lambda _: scope)
+    work = Mock()
+    work.verify.side_effect = [
+        GPTestFailure("1 failed, 11 passed\ntest_sdk_7_padded_64"),
+        "12 passed",
+    ]
+    change = gp_agent._LimitChange(
+        path=_PATH,
+        before=_BEFORE,
+        after=_AFTER,
+        change="调整长度",
+        reuse_reason="保留校验",
+        root_cause=None,
+    )
+    raw = _LIMITS.model_dump()
+    raw["cases"][6]["expect"] = wrong
+    failed = LimitSuite.model_validate(raw)
+    propose = Mock(side_effect=[(change, failed), (change, _LIMITS)])
+    result = gp_agent._develop(work, "初版", False, propose, GP_LIMIT_TASK, "a" * 32)
+    assert result.status == "completed"
+    assert work.apply_limit_patch.call_args_list[0].args[-1] == failed.lines()
+    assert work.apply_limit_patch.call_args_list[1].args[-1] == _LIMITS.lines()
+    assert (
+        f"第7项 padded(64) 预期 {wrong} 与题面不符（原长 66，去空白后 64）"
+        in propose.call_args.args[0]
+    )
+    assert scope.diagnostics.first_gaps == 2 and scope.diagnostics.final_gaps == 0

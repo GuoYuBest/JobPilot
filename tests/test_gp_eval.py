@@ -454,6 +454,69 @@ def test_limit_task_scope_and_providers(tmp_path: Path) -> None:
     assert gp_eval._identity(GP_TASK) != gp_eval._identity(GP_LIMIT_TASK)
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("prepare",),
+        ("report",),
+        ("grade", "--agent", "gemma"),
+        ("run", "--agent", "gemma"),
+        ("run", "--agent", "direct", "--execute"),
+    ],
+)
+def test_assist_requires_explicit_gemma_run(args: tuple[str, ...], tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        _main(*args, "--assist-padding", name="gp-002-assist")
+    assert not (tmp_path / "gp-002-assist").exists()
+
+
+def test_padding_assist_is_scoped_to_gp002_gemma(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        _main("run", "--agent", "gemma", "--execute", "--assist-padding")
+    for task, provider in ((GP_TASK, "gemma"), (GP_LIMIT_TASK, "codex")):
+        with (
+            pytest.raises(ValueError, match="空白断言辅助"),
+            gp_scope.gp_trial(tmp_path / "copy", provider, task, assist_padding=True),
+        ):
+            pytest.fail("不允许其他题目或模型开启辅助")
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_assist_initializes_separate_counters_and_preserves_receipt(
+    trial: SimpleNamespace, enabled: bool
+) -> None:
+    name = "gp-002-assist"
+    _main("prepare", name=name)
+    trial.task.request = ChatRequest(text=GP_LIMIT_TASK.prompt)
+    result: SimpleNamespace = trial.result
+
+    def respond(text: str, *, agent: str, execute: bool) -> SimpleNamespace:
+        assert gp_scope.bind_gp_request(text, _RID, agent, execute=execute)
+        stats = gp_scope.limit_scope(_RID).diagnostics
+        assert (
+            stats.developer_padding_fixes == stats.tester_padding_fixes == (0 if enabled else None)
+        )
+        if enabled:
+            stats.developer_padding_fixes = 2
+        return result
+
+    with patch.object(gp_eval, "run_development", side_effect=respond):
+        _main(
+            "run",
+            "--agent",
+            "gemma",
+            "--execute",
+            *(["--assist-padding"] if enabled else []),
+            name=name,
+        )
+    path = trial.folder.parent / name / "gemma/receipt.json"
+    stats = json.loads(path.read_bytes())["diagnostics"]
+    assert stats["developer_padding_fixes"] == (2 if enabled else None)
+    assert stats["tester_padding_fixes"] == (0 if enabled else None)
+    with pytest.raises(ValueError):
+        gp_scope.limit_scope(_RID)
+
+
 def test_other_case_cannot_be_graded(trial: SimpleNamespace) -> None:
     _main("run", "--agent", "gemma", "--execute")
     path = trial.folder / "gemma/receipt.json"
@@ -490,3 +553,16 @@ def test_limit_direct_with_jp_meter(trial: SimpleNamespace) -> None:
     with patch.object(gp_eval, "gp_checks", return_value={"original": True, "new": True}) as check:
         _main("grade", "--agent", "direct", name=name)
     check.assert_called_once_with(b"candidate", task=GP_LIMIT_TASK)
+
+
+def test_unconfirmed_assist_is_labelled_without_inventing_counts(trial: SimpleNamespace) -> None:
+    name = "gp-002-unconfirmed"
+    _main("prepare", name=name)
+    with patch.object(gp_eval, "run_development", return_value=SimpleNamespace(request_id=None)):
+        _main("run", "--agent", "gemma", "--execute", "--assist-padding", name=name)
+    folder = trial.folder.parent / name
+    data = json.loads((folder / "gemma/receipt.json").read_bytes())
+    assert data["status"] == "error" and data["assist_padding"] and "diagnostics" not in data
+    _main("report", name=name)
+    report = (folder / "report.md").read_text(encoding="utf8")
+    assert "不计为 Gemma 独立完成" in report and "空白断言修正次数 · 开发 | —" in report

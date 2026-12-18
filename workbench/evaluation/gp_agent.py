@@ -4,6 +4,7 @@ import json
 import os
 from collections.abc import Callable
 from functools import partial
+from itertools import combinations
 from time import perf_counter
 from typing import Literal, NotRequired, TypedDict
 
@@ -41,8 +42,9 @@ from workbench.workflow.intent.work_plan import (
     WorkTask,
 )
 
+from .gp_boundaries import SUITE_INSTRUCTION, LimitSuite
 from .gp_case import GP_LIMIT_TASK, GP_TASK
-from .gp_scope import gp_task, gp_workspace
+from .gp_scope import gp_task, gp_workspace, limit_scope
 from .swe_dataset import Task
 
 _PHASES = {
@@ -109,56 +111,44 @@ class _Change(_Proposal):
     field: str
 
 
-class _LimitChange(_Proposal):
-    max_length: int = Field(ge=1, le=256)
+_LETTERS = "ABCDEF"
+_GROUPS = ["".join(group) for group in combinations(_LETTERS, 4)]
 
 
-class _LimitTests(BaseModel):
+class _Selection(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
-    old_max: int = Field(ge=1, le=256)
-    first_new: int = Field(ge=1, le=256)
-    new_max: int = Field(ge=1, le=256)
-    first_invalid: int = Field(ge=1, le=257)
-    minimum: int = Field(ge=1, le=256)
+    group: str = Field(json_schema_extra={"enum": [*_GROUPS]})
 
-    def lines(self) -> list[str]:
-        """把每个长度假设变成独立断言，失败时返回准确用例名。"""
-        cases = [
-            f"""def test_{name}() -> None:
-    text = 'v' * {length}
-    run = Run.model_validate(_payload(sdk_version=text))
-    assert run.sdk_version == text"""
-            for name, length in (
-                ("minimum", self.minimum),
-                ("old_max", self.old_max),
-                ("first_new", self.first_new),
-                ("new_max", self.new_max),
-            )
-        ]
-        cases.append(f"""def test_over_limit() -> None:
-    with pytest.raises(ValidationError):
-        Run.model_validate(_payload(sdk_version='v' * {self.first_invalid}))
+    def select_paths(self, rows: dict[str, str]) -> list[str]:
+        if self.group not in _GROUPS:
+            raise ModelInputError("选材组合无效")
+        return [rows[letter].split()[0] for letter in self.group]
 
 
-def test_required() -> None:
-    data = _payload()
-    data.pop('sdk_version')
-    with pytest.raises(ValidationError):
-        Run.model_validate(data)
+class _LimitChange(_Proposal):
+    path: str = Field(max_length=120)
+    before: str = Field(max_length=160)
+    after: str = Field(max_length=160)
 
 
-def test_invalid_values() -> None:
-    for value in ('', '   ', None, 1):
-        with pytest.raises(ValidationError):
-            Run.model_validate(_payload(sdk_version=value))
+_Verdict = Literal["limit", "coverage", "ok"]
 
 
-def test_normalize_and_round_trip() -> None:
-    value = 'v' * {self.new_max}
-    run = Run.model_validate(_payload(sdk_version=' ' + value + ' '))
-    assert run.sdk_version == value
-    assert Run.model_validate_json(run.model_dump_json()) == run""")
-        return "\n\n\n".join(cases).splitlines()
+class _Audit(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+    a: _Verdict
+    b: _Verdict
+    c: _Verdict
+
+
+_AUDIT = (
+    "以下三份独立模拟样本与本次实际补丁无关，仅核对声明上限和五个边界断言。"
+    "按题面分别标注 limit（上限错误）、coverage（重复或遗漏边界）或 ok（均正确）。"
+    "其他测试和声明假定不变。不要将这些样本作为实际返修依据。"
+)
+_SAMPLES = """a: max_length=64；接受 1、40、64、64，拒绝 65
+b: max_length=64；接受 1、40、41、64，拒绝 65
+c: max_length=65；接受 1、40、41、64，拒绝 65"""
 
 
 class _Tests(BaseModel):
@@ -253,7 +243,7 @@ def _tool[T](role: Role, name: str, call: Callable[[], T]) -> T:
     return value
 
 
-type Solution = tuple[_Change, _Tests] | tuple[_LimitChange, _LimitTests]
+type Solution = tuple[_Change, _Tests] | tuple[_LimitChange, LimitSuite]
 
 
 def _develop(
@@ -262,23 +252,36 @@ def _develop(
     repair: bool,
     propose: Callable[[str], Solution],
     case: Task = GP_TASK,
+    request_id: str = "",
 ) -> ExecutionReport:
     role = Role.BACKEND_DEVELOPER
     feedback = ""
     seen = set()
     failure = "开发自检未通过"
-    for _ in range(3):
-        candidate, tests = propose(source + feedback)
+    assisted: Solution | None = None
+    for attempt in range(3):
+        candidate, tests = assisted if assisted is not None else propose(source + feedback)
+        assisted = None
         if (
             case == GP_LIMIT_TASK
             and isinstance(candidate, _LimitChange)
-            and isinstance(tests, _LimitTests)
+            and isinstance(tests, LimitSuite)
         ):
-            apply_change = partial(work.apply_limit, candidate.max_length, tests.lines())
-            value: int | str = candidate.max_length
+            scope = limit_scope(request_id)
+            gaps = tests.gaps()
+            if scope.diagnostics.first_gaps is None:
+                scope.diagnostics.first_gaps = len(gaps)
+            apply_change = partial(
+                work.apply_limit_patch,
+                candidate.path,
+                candidate.before,
+                candidate.after,
+                tests.lines(),
+            )
+            value = (candidate.path, candidate.before, candidate.after)
         elif case == GP_TASK and isinstance(candidate, _Change) and isinstance(tests, _Tests):
             apply_change = partial(work.apply_additions, candidate.field, tests.lines())
-            value = candidate.field
+            value = (candidate.field, "", "")
         else:
             raise ModelInputError("评测题目与变更不匹配")
         key = (value, tests.model_dump_json())
@@ -298,7 +301,21 @@ def _develop(
                 result = _tool(role, "run_tests", work.verify)
             except GPTestFailure as exc:
                 failure = str(exc)
+                if (
+                    attempt < 2
+                    and isinstance(candidate, _LimitChange)
+                    and isinstance(tests, LimitSuite)
+                    and scope.diagnostics.developer_padding_fixes is not None
+                ):
+                    fixed, count = tests.correct_padding(failed_nodes=set(failure.splitlines()[1:]))
+                    if count and (value, fixed.model_dump_json()) not in seen:
+                        scope.diagnostics.developer_padding_fixes += count
+                        assisted = (candidate, fixed)
             else:
+                if isinstance(tests, LimitSuite):
+                    scope.coverage = gaps
+                    scope.diagnostics.final_gaps = len(gaps)
+                    scope.diagnostics.independent_cases = None
                 return ExecutionReport(
                     status="completed",
                     message=candidate.change,
@@ -319,6 +336,8 @@ def _develop(
                     ),
                 )
         feedback = f"\n上一版未通过，请修正相关代码。\n{failure}\n{key}"
+        if isinstance(tests, LimitSuite) and gaps:
+            feedback += "\n逐项修正以下测试预期或输入，保留其余正确断言：" + "、".join(gaps)
     return ExecutionReport(
         status="failed", message=f"开发自检未通过。{failure}", reuse_review=None, handoff=None
     )
@@ -378,6 +397,9 @@ def run_gp_role(
                         for actor in (Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
                     ]
                 }
+            if contract is LimitSuite:
+                # 本题有十一类必要输入，具体数据和预期仍由模型决定。
+                schema["properties"]["cases"]["minItems"] = 11
             if contract is RequirementAnalysis:
                 schema["properties"]["single_delivery"] = {"type": "null"}
                 schema["properties"]["acceptance"].update(maxItems=4)
@@ -402,7 +424,7 @@ def run_gp_role(
                 request_id,
                 history,
                 schema,
-                output_limit=4096 if contract in (_Tests, _LimitTests) else None,
+                output_limit=4096 if contract in (_Tests, LimitSuite) else None,
             )
             return contract.model_validate_json(answer.text)
 
@@ -426,9 +448,36 @@ def run_gp_role(
                 request_id, resolve_codex_cli(settings), partial(_guard, request_id)
             )
             if phase in ("document", "task", "repair"):
-                data = _tool(
-                    role, "read_batch", lambda: work.read_source() + "\n" + work.read_tests()
-                )
+                if case == GP_LIMIT_TASK:
+                    catalog = _tool(role, "inspect_code", work.limit_catalog)
+                    rows = dict(zip(_LETTERS, catalog.splitlines(), strict=True))
+                    selection = ask(
+                        _Selection,
+                        "选取四个不同文件核实 Run 定义、实际构造、持久化回读和公开测试。"
+                        "group 填所选文件前的四个字母，按字母顺序组成一组。",
+                        "\n".join(f"{key} {row}" for key, row in rows.items()),
+                    )
+                    paths = selection.select_paths(rows)
+                    data = _tool(role, "read_batch", partial(work.read_limit, paths))
+                    stats = limit_scope(request_id).diagnostics
+                    sources = sum(
+                        (
+                            case.production_paths[0] in paths,
+                            "workbench/monitor/quiz_eval.py" in paths,
+                            "workbench/monitor/backend/quiz_store.py" in paths,
+                            any(path.startswith("tests/") for path in paths),
+                        )
+                    )
+                    if phase == "document":
+                        stats.manager_files = len(paths)
+                        stats.manager_sources = sources
+                    else:
+                        stats.developer_files = len(paths)
+                        stats.developer_sources = sources
+                else:
+                    data = _tool(
+                        role, "read_batch", lambda: work.read_source() + "\n" + work.read_tests()
+                    )
                 if phase == "document":
                     result = ask(
                         RequirementAnalysis,
@@ -446,21 +495,13 @@ def run_gp_role(
                         if case == GP_LIMIT_TASK:
                             update = ask(
                                 _LimitChange,
-                                "本轮只改 Run.sdk_version 现有声明的 max_length 整数。"
-                                "从题面确定修改后的值，宿主按语法树落盘。"
-                                "change 简述修改，reuse_reason 说明沿用的校验及理由。"
-                                "首次开发 root_cause 为 null，修复时填写根因。",
+                                "相对路径 path，before 逐字复制初版 Run.sdk_version "
+                                "的完整字段声明，after 仅替换上限整数，其他字符不变。"
+                                "不要行号、差异标记、注释或围栏。change 简述修改，reuse_reason "
+                                "说明沿用的校验及依据。首次开发 root_cause 为 null，返修填写根因。",
                                 material,
                             )
-                            samples = ask(
-                                _LimitTests,
-                                "独立根据题面和初版代码设计长度测试，每项仅填整数。"
-                                "old_max 为原上限，first_new 为扩大后第一种新允许长度，"
-                                "new_max 为新上限，first_invalid 为刚超过新上限的长度，"
-                                "minimum 为去空白后的最小有效长度。宿主按这些预期执行"
-                                " pytest 并另外检验必填、类型、去空白和 JSON 往返。",
-                                material,
-                            )
+                            samples = ask(LimitSuite, SUITE_INSTRUCTION, material)
                             return update, samples
                         change = ask(
                             _Change,
@@ -482,17 +523,52 @@ def run_gp_role(
                         )
                         return change, tests
 
-                    result = _develop(work, data, phase == "repair", propose, case)
+                    result = _develop(work, data, phase == "repair", propose, case, request_id)
             else:
+                independent = None
+                gaps: tuple[str, ...] = ()
+                if case == GP_LIMIT_TASK and phase == "test":
+                    # 先独立设计，再展示开发差异。未覆盖的独立方案不能作为开发缺陷。
+                    scope = limit_scope(request_id)
+                    if scope.coverage is None:
+                        raise ModelInputError("缺少已自检的测试方案")
+                    gaps = scope.coverage
+                    instruction = SUITE_INSTRUCTION
+                    feedback = ""
+                    for _ in range(2):
+                        independent = ask(LimitSuite, instruction, feedback)
+                        if scope.diagnostics.tester_padding_fixes is not None:
+                            independent, count = independent.correct_padding(failed_nodes=None)
+                            scope.diagnostics.tester_padding_fixes += count
+                        problems = independent.gaps()
+                        if not problems:
+                            break
+                        instruction += "只修正本角色方案，重新提交完整用例。"
+                        feedback = independent.model_dump_json() + "\n" + "、".join(problems)
+                    else:
+                        raise ModelInputError("独立测试方案仍有覆盖缺口")
                 diff = _tool(role, "git_diff", work.diff)
                 passed = True
                 evidence = ""
                 if phase == "test":
                     try:
-                        evidence = _tool(role, "run_tests", work.verify)
+                        verify = (
+                            work.verify
+                            if independent is None
+                            else partial(work.verify_limit, independent.lines())
+                        )
+                        evidence = _tool(role, "run_tests", verify)
                     except GPTestFailure as exc:
                         passed = False
                         evidence = str(exc)
+                    else:
+                        if independent is not None:
+                            scope.diagnostics.independent_cases = len(independent.cases)
+                    if gaps:
+                        evidence += (
+                            "\n开发新增 tests/test_gp_run.py 覆盖缺陷，须退回第1项："
+                            + "、".join(gaps)
+                        )
                 finding = ask(
                     ReviewReport,
                     "按题面核对实际补丁和已有验证依据。message 写具体判断，包含复用接口。"
@@ -501,8 +577,17 @@ def run_gp_role(
                     "无法判断请报 blocked。",
                     diff + "\n" + evidence,
                 )
+                if case == GP_LIMIT_TASK and phase == "review" and finding.status == "completed":
+                    stats = limit_scope(request_id).diagnostics
+                    if stats.review_clean is None:
+                        audit = ask(_Audit, _AUDIT, _SAMPLES)
+                        stats.review_duplicate = audit.a == "coverage"
+                        stats.review_clean = audit.b == "ok"
+                        stats.review_limit = audit.c == "limit"
                 result = finding
                 if phase == "test":
+                    if finding.status == "completed" and (gaps or not passed):
+                        raise ModelInputError("测试结论与实际验证证据不符")
                     result = IndependentTestReport(
                         status=finding.status,
                         message=f"{finding.message} {evidence}",

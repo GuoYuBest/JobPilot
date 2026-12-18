@@ -12,6 +12,8 @@
 
 [工具](../workbench/workflow/README.md#固定组合与复用边界)离线回归用 `uv run --locked pytest tests -k tool`。
 
+[GP-002](../workbench/evaluation/README.md#gp-002-工作台评测) 用 `uv run --locked pytest tests -k "test_gp_"` 离线验证[选材和补丁](test_gp_workspace.py)、[边界预期](test_gp_boundaries.py)、[独立测试与返修](test_gp_agent.py)和[报告](test_gp_report.py)。模拟回执不代表真实模型通过。
+
 ## 测试临时目录
 
 Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。优先 `output/temp/`，拒写时用 `output/tests/`。随机创建并移除空目录探测权限，避免将拒写当作重名反复尝试。用 `pytest.MonkeyPatch` 让本次 pytest 随机目录内的新目录继承父权限，避免 Python 仅属主权限阻止受限进程读写自建数据。退出还原，不改既有文件、角色权限或用户配置。用 `-p no:cacheprovider` 避免缓存写入。

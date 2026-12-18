@@ -113,6 +113,7 @@ def test_report_compares_by_check_name_and_combines_role_phases(folder: Path) ->
         assert row in report
     assert "http://127.0.0.1:8765/#request=" + "a" * 32 in report
     assert report.count("#request=") == 1
+    assert "工作台协作诊断" not in report
 
 
 def test_missing_checks_and_unknown_usage_are_not_success_or_zero(folder: Path) -> None:
@@ -195,13 +196,92 @@ def test_workbench_report_needs_only_gemma(workbench_folder: Path) -> None:
         "后端开发 | 执行 | 2 | 20.5 | 4 | 2 | 200 | 150 | 40",
         "调用方",
         "测试夹具",
-        "Gemma 按题目要求选择 `sdk_version`",
+        "`sdk_version` 修改前后的单行声明",
         "测试数据和预期",
         "定向替换",
         "组装 pytest",
+        "开发测试首次覆盖问题数 | —",
+        "工作台返修轮数 | —",
     ):
         assert row in report
     assert "Codex" not in report and "直连" not in report and "%" not in report
+    assert "空白断言修正次数" not in report
+
+
+@pytest.mark.parametrize("fixes", [0, 2])
+def test_padding_assistance_is_disclosed_and_disables_ratios(
+    workbench_folder: Path, fixes: int
+) -> None:
+    diagnostics = dict(developer_padding_fixes=fixes, tester_padding_fixes=0)
+    _save(
+        workbench_folder / "gemma/receipt.json",
+        dict(_RECEIPT, task_id="GP-002", diagnostics=diagnostics),
+    )
+    report = _workbench_report(workbench_folder)
+    assert "Codex 编写的本地空白断言辅助规则" in report
+    assert "不计为 Gemma 独立完成" in report and "无远端调用" in report
+    assert f"空白断言修正次数 · 开发 | {fixes}" in report
+    assert "空白断言修正次数 · 独立测试 | 0" in report
+    direct = workbench_folder / "direct"
+    direct.mkdir()
+    _save(direct / "receipt.json", dict(_DIRECT, task_id="GP-002"))
+    _save(direct / "checks.json", {"old": True, "new": True})
+    report = _workbench_report(workbench_folder)
+    assert "总 Token | 240 | 120 | —" in report and "%" not in report
+
+
+def test_collaboration_diagnostics_are_separate_from_hidden_checks(workbench_folder: Path) -> None:
+    diagnostics = dict(
+        manager_files=1,
+        developer_files=4,
+        first_gaps=2,
+        final_gaps=0,
+        independent_cases=11,
+        review_limit=True,
+        review_duplicate=False,
+        review_clean=None,
+    )
+    _save(
+        workbench_folder / "gemma/receipt.json",
+        dict(_RECEIPT, task_id="GP-002", diagnostics=diagnostics, repair_rounds=1),
+    )
+    report = _workbench_report(workbench_folder)
+    for row in (
+        "状态 | 已解决",
+        "## 工作台协作诊断",
+        "项目经理选取文件数 | 1",
+        "后端开发选取文件数 | 4",
+        "开发测试首次覆盖问题数 | 2",
+        "开发测试最终覆盖问题数 | 0",
+        "独立设计并通过的用例数 | 11",
+        "审查判断 · 上限错误 | 正确",
+        "审查判断 · 边界重复且漏测 | 错误",
+        "审查判断 · 无缺陷对照 | —",
+        "工作台返修轮数 | 1",
+    ):
+        assert row in report
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"manager_files": 0},
+        {"developer_files": 5},
+        {"first_gaps": -1},
+        {"independent_cases": True},
+        {"review_limit": 1},
+        {"review_duplicate": "false"},
+        {"raw": "不得记录原文"},
+    ],
+)
+def test_invalid_diagnostics_rejected(workbench_folder: Path, data: dict[str, object]) -> None:
+    _save(
+        workbench_folder / "gemma/receipt.json",
+        dict(_RECEIPT, task_id="GP-002", diagnostics=data),
+    )
+    with pytest.raises(ValueError):
+        _workbench_report(workbench_folder)
+    assert not (workbench_folder / "report.md").exists()
 
 
 def test_workbench_report_blocked_without_usage(workbench_folder: Path) -> None:
@@ -260,9 +340,9 @@ def test_gp002_adds_direct_comparison_to_workbench_report(workbench_folder: Path
         "回归通过 | 1/1 | 1/1",
         "总 Token | 240 | 120 | 200.0%",
         "## Codex 直连 角色阶段明细",
-        "五个边界长度",
+        "从白名单选取文件",
         "定向替换原上限数字",
-        "固定模板组装 pytest",
+        "独立设计并执行用例",
         "sdk_version",
     ):
         assert text in report
@@ -275,7 +355,8 @@ def test_gp002_adds_direct_comparison_to_workbench_report(workbench_folder: Path
 
 
 @pytest.mark.parametrize(
-    "fault", ["empty", "pending", "wrong_task", "missing_id", "no_checks", "wrong_side"]
+    "fault",
+    ["empty", "pending", "wrong_task", "missing_id", "no_checks", "wrong_side", "diagnostics"],
 )
 def test_gp002_rejects_incomplete_or_mismatched_direct(workbench_folder: Path, fault: str) -> None:
     previous = _workbench_report(workbench_folder)
@@ -290,9 +371,11 @@ def test_gp002_rejects_incomplete_or_mismatched_direct(workbench_folder: Path, f
         data["side"] = "gemma"
     elif fault == "pending":
         data["status"] = "pending"
+    elif fault == "diagnostics":
+        data["diagnostics"] = {"manager_files": 2}
     if fault != "empty":
         _save(direct / "receipt.json", data)
-    if fault in ("wrong_task", "missing_id", "wrong_side"):
+    if fault in ("wrong_task", "missing_id", "wrong_side", "diagnostics"):
         _save(direct / "checks.json", {"old": True, "new": True})
     with pytest.raises(ValueError):
         _workbench_report(workbench_folder)

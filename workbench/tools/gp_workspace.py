@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, gettempdir
 
 from workbench.models.codex_model import evaluation_root
+from workbench.retrieval.code_index import parse_symbols
 
 from . import agent_tools
 from .file_snapshot import read_snapshot
@@ -22,6 +23,20 @@ _PUBLIC = "tests/test_quiz_eval.py"
 _CASE = "test_only_questions_reach_model_and_no_telemetry"
 _TARGETS = (_NEW, f"{_PUBLIC}::{_CASE}")
 _SAMPLE = "tests/test_quiz_api.py"
+_PROBE = "tests/test_gp_verify.py"
+_LIMIT_SYMBOLS = {
+    _SAMPLE: (
+        "_library",
+        "_evaluate",
+        "test_run_is_exclusive_across_services_and_history_survives_edits",
+    ),
+    _PUBLIC: ("_sample", _CASE, "test_no_retry_or_false_failure_on_inference_error"),
+    "workbench/monitor/backend/quiz_api.py": ("PreviewInput", "RunInput", "create_quiz_router"),
+    _SOURCE: ("_Record", "Question", "Result", "Run"),
+    "workbench/monitor/backend/quiz_store.py": ("ActiveRun", "RunHistory", "_runs", "_execute"),
+    "workbench/monitor/quiz_eval.py": ("evaluate_dataset",),
+}
+_SDK_DECLARATION = "sdk_version: str = Field(min_length=1, max_length=40)"
 _LIMIT = 64 * 1024
 _PAYLOAD = """
 def _payload(**changes: object) -> dict[str, object]:
@@ -212,6 +227,14 @@ def _test_functions(lines: list[str]) -> str:
     return code
 
 
+def _count_tests(module: str) -> int:
+    """GP-002 中每条断言方案对应一个独立测试函数。"""
+    return sum(
+        isinstance(stmt, ast.FunctionDef) and stmt.name.startswith("test_")
+        for stmt in ast.parse(module).body
+    )
+
+
 def _read(root: Path, name: str) -> str:
     return read_snapshot(root / name, _LIMIT).decode("utf-8")
 
@@ -259,6 +282,7 @@ class GPWorkspace:
         self._public = _read(root, _PUBLIC)
         self._test: str | None = None
         self._task: str | None = None
+        self._references: dict[str, str] = {}
         self._check()
 
     def _check_root(self) -> None:
@@ -280,6 +304,7 @@ class GPWorkspace:
         if (
             _read(self._root, _SOURCE) != self._current
             or _read(self._root, _PUBLIC) != self._public
+            or any(_read(self._root, name) != text for name, text in self._references.items())
             or path.parent.resolve(strict=True) != path.parent
             or (
                 os.path.lexists(path)
@@ -288,6 +313,47 @@ class GPWorkspace:
             )
         ):
             raise RuntimeError("评测文件已变更或测试目标已占用")
+
+    def _limit_material(self, paths: list[str], *, catalog: bool) -> str:
+        self._original_run("GP-002")
+        if not self._references:
+            self._references = {
+                path: _read(self._root, path)
+                for path in _LIMIT_SYMBOLS
+                if path not in (_SOURCE, _PUBLIC)
+            }
+        sources = {_SOURCE: self._original, _PUBLIC: self._public, **self._references}
+        parts = []
+        for path in paths:
+            symbols = parse_symbols(path, sources[path])
+            try:
+                items = [symbols[f"{path}:{name}"] for name in _LIMIT_SYMBOLS[path]]
+            except KeyError:
+                raise RuntimeError("初版公开符号缺失") from None
+            if catalog:
+                parts.append(path + "  " + ", ".join(_LIMIT_SYMBOLS[path]))
+            else:
+                parts.extend(f"# {path}:{item.start}\n{item.code}" for item in items)
+        self._check()
+        result = "\n".join(parts)
+        if len(result.encode()) > 14 * 1024:
+            raise RuntimeError("公开资料超出单批字节限制")
+        return result
+
+    def limit_catalog(self) -> str:
+        """只列出经初版源码核验的候选文件与公开符号。"""
+        return self._limit_material(list(_LIMIT_SYMBOLS), catalog=True)
+
+    def read_limit(self, paths: list[str]) -> str:
+        """始终按选定文件返回初版符号，返修差异由 diff 单独提供。"""
+        if (
+            not isinstance(paths, list)
+            or not 1 <= len(paths) <= 4
+            or not all(isinstance(path, str) and path in _LIMIT_SYMBOLS for path in paths)
+            or len(set(paths)) != len(paths)
+        ):
+            raise ValueError("请选择一到四个不同的候选相对路径")
+        return self._limit_material(paths, catalog=False)
 
     def read_source(self) -> str:
         self._check()
@@ -360,12 +426,27 @@ class GPWorkspace:
         lines.insert(pos, " " * last.col_offset + field + newline)
         self._apply("".join(lines), tests)
 
+    def apply_limit_patch(self, path: str, before: str, after: str, tests: list[str]) -> None:
+        """接收完整的初版与新版声明，模型不能改动其他内容。"""
+        if (
+            path != _SOURCE
+            or not isinstance(before, str)
+            or not isinstance(after, str)
+            or before.strip(" \t") != _SDK_DECLARATION
+        ):
+            raise ValueError("路径或初版声明不符")
+        pattern = re.escape(_SDK_DECLARATION).replace("40", r"([1-9][0-9]{0,2})")
+        match = re.fullmatch(pattern, after.strip(" \t"))
+        if not match or match[1] == "40":
+            raise ValueError("仅允许修改原声明的 max_length 整数")
+        self.apply_limit(int(match[1]), tests)
+
     def apply_limit(self, max_length: int, tests: list[str]) -> None:
         """仅替换初版 Run.sdk_version 中已核实的上限整数。"""
         run = self._original_run("GP-002")
         if type(max_length) is not int or not 1 <= max_length <= 256:
             raise ValueError("max_length 仅限 1 到 256 的整数")
-        expected = ast.parse("sdk_version: str = Field(min_length=1, max_length=40)").body[0]
+        expected = ast.parse(_SDK_DECLARATION).body[0]
         targets = [
             node
             for node in ast.walk(run)
@@ -381,7 +462,12 @@ class GPWorkspace:
             ),
             None,
         )
-        if len(targets) != 1 or declaration is None or not isinstance(declaration.value, ast.Call):
+        if (
+            len(targets) != 1
+            or declaration is None
+            or not isinstance(declaration.value, ast.Call)
+            or ast.get_source_segment(self._original, declaration) != _SDK_DECLARATION
+        ):
             raise RuntimeError("原始 sdk_version 声明不符")
         limit = declaration.value.keywords[1].value
         if ast.get_source_segment(self._original, limit) != "40":
@@ -394,11 +480,15 @@ class GPWorkspace:
         )
         self._apply(b"".join(lines).decode(), tests)
 
-    def _apply(self, source: str, tests: list[str]) -> None:
+    def _test_module(self, tests: list[str]) -> str:
         cases = _test_functions(tests)
         fixture = "import pytest\nfrom pydantic import ValidationError\n" + self.read_tests()
         test_module = f"{fixture}\n{_PAYLOAD}\n{cases}\n"
         _check_module(_parse(test_module))
+        return test_module
+
+    def _apply(self, source: str, tests: list[str]) -> None:
+        test_module = self._test_module(tests)
         _parse(source)
         self._check()
         _write(self._root / _NEW, test_module, self._test)
@@ -409,15 +499,38 @@ class GPWorkspace:
         self._check()
 
     def verify(self) -> str:
+        return self._verify()
+
+    def verify_limit(self, tests: list[str]) -> str:
+        """同一沙箱同时核实开发用例、原回归与独立用例，不覆盖交付文件。"""
+        self._check()
+        if self._task != "GP-002" or self._test is None:
+            raise RuntimeError("缺少 GP-002 开发补丁")
+        probe = self._test_module(tests)
+        path = self._root / _PROBE
+        _write(path, probe, None)
+        created = path.lstat()
+        try:
+            if _read(self._root, _PROBE) != probe:
+                raise RuntimeError("独立测试文件已变更")
+            return self._verify(probe)
+        finally:
+            # 取消时仍清理本轮独占创建的文件，不能删除外部改动。
+            if _read(self._root, _PROBE) != probe or not os.path.samestat(created, path.lstat()):
+                raise RuntimeError("独立测试文件已变更")
+            path.unlink()
+
+    def _verify(self, probe: str | None = None) -> str:
         self._check()
         if self._test is None:
             raise RuntimeError("尚无测试")
+        targets = (*_TARGETS, _PROBE) if probe is not None else _TARGETS
         reply = agent_tools.call_tool(
             self._executable,
             self._root,
             True,
             "run_tests",
-            {"path": list(_TARGETS)},
+            {"path": list(targets)},
             guard=self._guard,
         )
         self._check()
@@ -426,16 +539,24 @@ class GPWorkspace:
         except ValueError:
             raise RuntimeError("测试回执无效") from None
         if not body.truncated:
-            prefix = ", ".join(_TARGETS) + ": "
+            prefix = ", ".join(targets) + ": "
             if body.status == "ok" and body.text.startswith(prefix):
                 passed = re.fullmatch(r"([1-9]\d{0,5}) passed", body.text[len(prefix) :])
-                if passed and int(passed[1]) >= 2:
+                if passed and int(passed[1]) >= len(targets):
+                    if self._task == "GP-002":
+                        expected = _count_tests(self._test) + 1 + _count_tests(probe or "")
+                        if int(passed[1]) != expected:
+                            raise RuntimeError("沙箱通过用例数与独立函数计数不符")
                     return body.text
             if (
                 body.error == "check_failed"
                 and body.exit_code == 1
                 and re.search(r"\b[1-9]\d* failed\b", body.text.partition("\n")[0])
             ):
+                if self._task == "GP-002" and not re.fullmatch(
+                    r"[1-9]\d* failed(?:, [1-9]\d* passed)?", body.text.partition("\n")[0]
+                ):
+                    raise RuntimeError("沙箱未能确认完整测试结果")
                 raise GPTestFailure(body.text)
         raise RuntimeError("沙箱未能确认完整测试结果")
 

@@ -12,6 +12,7 @@ from workbench.tools.gp_workspace import GPTestFailure, GPWorkspace
 
 _FILE = "workbench/monitor/backend/quiz_models.py"
 _NEW = "tests/test_gp_run.py"
+_PROBE = "tests/test_gp_verify.py"
 _CASE = "test_only_questions_reach_model_and_no_telemetry"
 _PUBLIC = "tests/test_quiz_eval.py"
 _TARGETS = [_NEW, f"{_PUBLIC}::{_CASE}"]
@@ -80,6 +81,128 @@ def _sdk_workspace(root: Path, declaration: str = _SDK) -> GPWorkspace:
     text += f"\nclass Other:\n    {_SDK}\n"
     path.write_bytes(text.replace("\n", "\r\n").encode())
     return GPWorkspace(root, "mock", Mock())
+
+
+def test_limit_catalog_and_selection_use_the_initial_snapshot(root: Path) -> None:
+    folder = (root / _FILE).parent
+    (folder / "quiz_api.py").write_text(
+        "class PreviewInput: pass\nclass RunInput: pass\ndef create_quiz_router(): pass"
+    )
+    (folder / "quiz_store.py").write_text(
+        "class ActiveRun: pass\nclass RunHistory: pass\ndef _runs(): pass\n"
+        "def _execute(): pass\ndef unrelated(): pass"
+    )
+    caller = folder.parent / "quiz_eval.py"
+    caller.write_text("def evaluate_dataset(): return Run()")
+    (root / _PUBLIC).write_text(
+        f"def _sample(): pass\ndef {_CASE}(): pass\n"
+        "def test_no_retry_or_false_failure_on_inference_error(): pass"
+    )
+    sample = root / "tests/test_quiz_api.py"
+    sample.write_text(
+        sample.read_text()
+        + "def test_run_is_exclusive_across_services_and_history_survives_edits(): pass"
+    )
+    workspace = _sdk_workspace(root)
+    catalog = workspace.limit_catalog()
+    assert len(catalog.splitlines()) == 6 and _FILE in catalog and "evaluate_dataset" in catalog
+    assert _SDK not in catalog and "unrelated" not in catalog
+    paths = ["workbench/monitor/quiz_eval.py", _FILE]
+    source = workspace.read_limit(paths)
+    assert source.index("return Run()") < source.index(_SDK)
+    assert "_library" not in source and "unrelated" not in source
+    workspace.apply_limit_patch(_FILE, _SDK, _SDK.replace("40", "30"), _SDK_TEST)
+    assert workspace.read_limit(paths) == source
+    caller.write_text("def evaluate_dataset(): pass")
+    with pytest.raises(RuntimeError, match="变更"):
+        workspace.read_limit([_FILE])
+    with pytest.raises(RuntimeError, match="变更"):
+        workspace.diff()
+
+
+@pytest.mark.parametrize(
+    "paths",
+    [[], [_FILE, _FILE], ["../" + _FILE], ["tests/test_swe_hidden.py"], [_FILE] * 5],
+)
+def test_limit_selection_rejects_invalid_paths(root: Path, paths: list[str]) -> None:
+    with pytest.raises(ValueError, match="路径"):
+        _sdk_workspace(root).read_limit(paths)
+
+
+@pytest.mark.parametrize(
+    ("path", "before", "after"),
+    [
+        (_FILE, _SDK, _SDK),
+        (_PUBLIC, _SDK, _SDK.replace("40", "64")),
+        (_FILE, _SDK + "\n", _SDK.replace("40", "64")),
+        (_FILE, _SDK.replace("40", "41"), _SDK.replace("40", "64")),
+        (_FILE, _SDK, _SDK.replace("40", "64").replace("=1,", "=0,")),
+        (_FILE, _SDK, _SDK.replace("40", "64") + "; open('private')"),
+        (_FILE, _SDK, _SDK.replace("40", "257")),
+    ],
+)
+def test_limit_patch_requires_single_verified_declaration(
+    root: Path, path: str, before: str, after: str
+) -> None:
+    workspace = _sdk_workspace(root)
+    original = (root / _FILE).read_bytes()
+    with pytest.raises(ValueError):
+        workspace.apply_limit_patch(path, before, after, _SDK_TEST)
+    assert (root / _FILE).read_bytes() == original and not (root / _NEW).exists()
+
+
+def test_limit_probe_keeps_original_patch_and_checks_all_cases(root: Path) -> None:
+    workspace = _sdk_workspace(root)
+    workspace.apply_limit_patch(_FILE, "    " + _SDK, _SDK.replace("40", "64"), _SDK_TEST)
+    original = workspace.diff()
+    probe = ["def test_first_new(): pass", "def test_maximum(): pass"]
+    targets = [*_TARGETS, _PROBE]
+    prefix = ", ".join(targets) + ": "
+    with patch.object(agent_tools, "call_tool") as call:
+        call.return_value = agent_tools._result(prefix + "4 passed")
+        assert workspace.verify_limit(probe) == prefix + "4 passed"
+        assert call.call_args.args[4] == {"path": targets}
+        for count in (3, 5):
+            call.return_value = agent_tools._result(prefix + f"{count} passed")
+            with pytest.raises(RuntimeError, match="计数不符"):
+                workspace.verify_limit(probe)
+        for other in ("1 error", "2 errors", "1 skipped", "1 xfailed", "1 deselected"):
+            call.return_value = agent_tools._result(
+                f"1 failed, 2 passed, {other}\ntests/test_gp_run.py::test_sdk_7_padded_64",
+                "check_failed",
+                1,
+            )
+            with pytest.raises(RuntimeError, match="未能确认完整测试结果"):
+                workspace.verify_limit(probe)
+        call.return_value = agent_tools._result("1 failed, 3 passed", "check_failed", 1)
+        with pytest.raises(GPTestFailure):
+            workspace.verify_limit(probe)
+        call.side_effect = RuntimeError("cancel")
+        with pytest.raises(RuntimeError, match="cancel"):
+            workspace.verify_limit(probe)
+    assert workspace.diff() == original and not (root / _PROBE).exists()
+
+
+def test_limit_probe_refuses_foreign_files_and_invalid_input(root: Path) -> None:
+    workspace = _sdk_workspace(root)
+    with pytest.raises(RuntimeError, match="开发补丁"):
+        workspace.verify_limit(_SDK_TEST)
+    workspace.apply_limit(64, _SDK_TEST)
+    probe = root / _PROBE
+    with patch.object(agent_tools, "call_tool") as call:
+        with pytest.raises(ValueError, match="tests 第2行"):
+            workspace.verify_limit(["def test_probe():", "    open('private')"])
+        assert not probe.exists()
+        probe.write_text("existing")
+        with pytest.raises(FileExistsError):
+            workspace.verify_limit(_SDK_TEST)
+        call.assert_not_called()
+        assert probe.read_text() == "existing"
+        probe.unlink()
+        call.side_effect = lambda *args, **kwargs: probe.write_text("foreign")
+        with pytest.raises(RuntimeError, match="独立测试文件已变更"):
+            workspace.verify_limit(_SDK_TEST)
+        assert probe.read_text() == "foreign"
 
 
 def test_limit_replaces_only_original_number_on_every_apply(root: Path) -> None:
