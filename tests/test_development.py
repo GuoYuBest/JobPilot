@@ -556,7 +556,7 @@ def test_pathless_retrieval_reaches_original_roles_without_extra_turns(
     for index, call in enumerate(driver.call_args_list):
         prompt = call.kwargs["prompt"].decode()
         assert ("core/price.py:subtotal L1" in prompt) == (index != 1)
-        assert ("请按本角色权限补查" in prompt) == (index != 1)
+        assert ("仅影响当前判断时补查" in prompt) == (index != 1)
         assert "private-code" not in prompt
 
 
@@ -584,7 +584,7 @@ def test_first_read_plan_uses_only_current_visible_handoffs(
     assert result.status == "routed"
     prompts = [call.kwargs["prompt"].decode() for call in driver.call_args_list]
     assert len(prompts) == 5
-    assert "首轮按授权补缺" not in prompts[0] + prompts[1]
+    assert ["仅缺证据时按需补查：" in prompt for prompt in prompts] == [False] * 2 + [True] * 3
     assert "inspect_code读1,3，非Python无行号2" in prompts[2]
     for prompt in prompts[3:]:
         assert "inspect_code读2,3，非Python无行号1" in prompt
@@ -632,6 +632,8 @@ def test_workbench_native_tools_are_scoped_to_roles(
         )
         assert ("check_diff()" in prompt) == (active and role is not Role.PROJECT_MANAGER)
         for hint in (
+            "证据充分就直接推进",
+            "仅当必要证据缺失、截断、过期或矛盾时",
             "已知路径免搜文件",
             "合用一次 inspect_code(query,items)",
             "仅取正文用 read_batch",
@@ -647,7 +649,21 @@ def test_workbench_native_tools_are_scoped_to_roles(
         assert ("等齐结果" in prompt) is active
         assert "无通用 shell" not in prompt
         planning_only = role is Role.PROJECT_MANAGER and index > int(evaluation)
-        assert ("第二轮集中补缺" in prompt) == (active and not planning_only)
+        assert "首轮合并互不依赖" not in prompt and "第二轮集中补缺" not in prompt
+        if active:
+            assert prompt.index("证据充分就直接推进") < prompt.index("inspect_code(query,items)")
+        assert ("按目标定义和调用关系评估影响" in prompt) == (
+            role is Role.PROJECT_MANAGER and not planning_only
+        )
+        assert ("补丁前核实改动处原文" in prompt) == (role is Role.BACKEND_DEVELOPER)
+        assert ("须独立核对 Git 差异及未跟踪测试" in prompt) == (
+            role in (Role.TEST_ENGINEER, Role.CODE_REVIEWER)
+        )
+        assert ("须自行实际运行" in prompt) == (role is Role.TEST_ENGINEER)
+        assert ("只读核对本轮需求" in prompt) == (role is Role.CODE_REVIEWER)
+        assert ("同轮验证并核对最终差异、文件状态" in prompt) == (
+            role in (Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
+        )
         assert ("locations[].item" in prompt) == (active and role is not Role.PROJECT_MANAGER)
         if not active:
             assert render_output_schema(IntentDecision, mode="validation") in prompt

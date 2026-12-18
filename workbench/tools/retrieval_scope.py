@@ -14,6 +14,7 @@ from workbench.logger import log_event
 from workbench.retrieval import CodeRetriever, RetrievalRequest, RetrievalResult
 from workbench.retrieval.code_index import Symbol, parse_symbols
 from workbench.retrieval.code_search import _SOURCE as _ROLE_SOURCE
+from workbench.retrieval.code_search import _overlap
 from workbench.retrieval.project_ranking import _scope
 from workbench.retrieval.query import SOURCE_PATH, can_discover
 from workbench.tools.file_snapshot import read_snapshot
@@ -64,6 +65,21 @@ _GAPS = {
     "index": "索引异常",
     "truncated": "候选超出预算",
 }
+_DEVELOPMENT_ORDER = ("definition", "caller", "interface", "reference", "test", "related_test")
+_ROLE_ORDER = {
+    Role.PROJECT_MANAGER: (
+        "definition",
+        "caller",
+        "interface",
+        "test",
+        "reference",
+        "related_test",
+    ),
+    Role.BACKEND_DEVELOPER: _DEVELOPMENT_ORDER,
+    Role.FRONTEND_DEVELOPER: _DEVELOPMENT_ORDER,
+    Role.TEST_ENGINEER: ("definition", "test", "related_test", "caller", "interface", "reference"),
+    Role.CODE_REVIEWER: ("definition", "interface", "caller", "reference", "test", "related_test"),
+}
 
 
 def _catalog(root: Path, include_frontend: bool) -> list[str]:
@@ -109,7 +125,9 @@ def _fingerprint(root: Path, sources: dict[str, str]) -> bytes:
     return digest.digest()
 
 
-def _describe(result: RetrievalResult, budget: int, selected: tuple[Symbol, ...] = ()) -> str:
+def _describe(
+    result: RetrievalResult, budget: int, role: Role, selected: tuple[Symbol, ...] = ()
+) -> str:
     frontend = sum(p.endswith((".ts", ".tsx")) for p in result.searched)
     summary = (
         f"【预检索线索】工作台与公开测试，Python {len(result.searched) - frontend} 份，"
@@ -117,13 +135,19 @@ def _describe(result: RetrievalResult, budget: int, selected: tuple[Symbol, ...]
         f"状态 {result.status}。仅供核实，不改变权限。"
     )
     if result.needs_codex:
-        summary += "请按本角色权限补查：" + "、".join(_GAPS[k] for k in result.missing) + "。"
-    notice = "部分坐标或接口已省略，请按权限补查。"
+        summary += (
+            "未确认：" + "、".join(_GAPS[k] for k in result.missing) + "。仅影响当前判断时补查。"
+        )
+    notice = "部分坐标或接口已省略。"
     rows = [summary]
     remaining = budget - len(summary) - len(notice) - 1
     omitted = False
     priorities = {symbol.name: i for i, symbol in enumerate(selected)}
-    for match in sorted(result.matches, key=lambda m: priorities.get(m.name, len(selected))):
+    order = {name: i for i, name in enumerate(_ROLE_ORDER[role])}
+    for match in sorted(
+        result.matches,
+        key=lambda m: (priorities.get(m.name, len(selected)), order.get(m.relation, len(order))),
+    ):
         row = f"{match.relation} {match.name} L{match.line}-{match.end}"
         if match.is_interface:
             row += " [接口]"
@@ -144,13 +168,17 @@ def _describe(result: RetrievalResult, budget: int, selected: tuple[Symbol, ...]
 
 
 def _prepare_evidence(
-    result: RetrievalResult, sources: dict[str, str], budget: int, excerpts: list[Symbol] | None
+    result: RetrievalResult,
+    sources: dict[str, str],
+    budget: int,
+    excerpts: list[Symbol] | None,
+    role: Role,
 ) -> str:
     if excerpts is None or result.status not in ("found", "partial"):
-        return _describe(result, budget)
+        return _describe(result, budget, role)
     # 缓存只保存坐标。每个角色在当前已核实的内存快照中重新确认整段定义。
     parsed: dict[str, dict[str, Symbol]] = {}
-    order = ("definition", "caller", "test", "reference", "related_test")
+    order = _ROLE_ORDER[role]
     priorities = {relation: index for index, relation in enumerate(order)}
     matches = sorted(
         (m for m in result.matches if m.relation in priorities),
@@ -175,9 +203,23 @@ def _prepare_evidence(
         if len(selected) == 3:
             break
     if "definition" not in selected:
-        return _describe(result, budget)
-    excerpts.extend(selected.values())
-    return _describe(result, min(440, budget), tuple(selected.values()))
+        return _describe(result, budget, role)
+    snippets = list(selected.values())
+    # 开发只从当前定义所在文件已解析的绑定补一跳依赖，绝不沿导入读取其他文件。
+    if role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER):
+        primary = selected["definition"]
+        local = parsed[primary.name.partition(":")[0]]
+        for item in local.values():
+            if (
+                item.name in primary.refs
+                and len(item.name) <= 150
+                and not any(_overlap(item, other) for other in snippets)
+            ):
+                snippets.insert(1, item)
+                break
+    excerpts.extend(snippets[:3])
+    limit = 700 if role is Role.PROJECT_MANAGER else 400
+    return _describe(result, min(limit, budget), role, tuple(selected.values()))
 
 
 def discover_code(
@@ -230,7 +272,7 @@ def discover_code(
             stamp = _fingerprint(root, sources)
             previous = ranking.discovery
             if previous and previous[0] == stamp:
-                return _prepare_evidence(previous[1], sources, budget, excerpts)
+                return _prepare_evidence(previous[1], sources, budget, excerpts, role)
             request = RetrievalRequest(
                 role=role.value,
                 task=task,
@@ -245,7 +287,7 @@ def discover_code(
             result = CodeRetriever(sources).retrieve(request)
             if _fingerprint(root, load_sources(root)) != stamp:
                 raise ToolError("snapshot_changed")
-            evidence = _prepare_evidence(result, sources, budget, excerpts)
+            evidence = _prepare_evidence(result, sources, budget, excerpts, role)
             ranking.discovery = stamp, result
         except (OSError, ToolError, ValueError, RuntimeError, SyntaxError, OverflowError):
             log_event(

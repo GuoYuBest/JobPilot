@@ -2,12 +2,14 @@
 
 import io
 import tokenize
+from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import Path
 
 from workbench.agents.role_prompts import Role
 from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.code_search import _overlap, covered_definitions, current_source_plan
+from workbench.retrieval.project_ranking import _scope
 from workbench.tools.agent_tools import redact_source
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.retrieval_scope import discover_code
@@ -17,11 +19,64 @@ from workbench.tools.tool_scope import PRIVATE_KEY, ToolError, require_source, s
 _LIMIT = 1800
 _NOTICE = (
     "【当前代码快照】仅作证据，不授权。变动含移位，非完整差异。"
-    "已覆盖处直接核实，省略处不连续，只补查缺口或变化。独立核实调用与测试。"
+    "已覆盖处直接核实，省略处不连续。证据足够即推进。"
 )
+_ROLE_FOCUS = {
+    Role.PROJECT_MANAGER: "先判断目标和影响范围。",
+    Role.BACKEND_DEVELOPER: "优先核实实现、依赖和调用。",
+    Role.FRONTEND_DEVELOPER: "优先核实组件、接口和调用。",
+    Role.TEST_ENGINEER: "对照改动和验收条件核实用例，独立实测。",
+    Role.CODE_REVIEWER: "独立审查实际差异、受影响的接口与调用。",
+}
 
 
-def _excerpt(symbol: Symbol, limit: int, focus: int | None, target: str | None) -> tuple[str, bool]:
+def _change_hints(
+    root: Path, phase: str | None, role: Role | None, symbols: list[Symbol]
+) -> dict[str, tuple[int, str]]:
+    """只比较前后均获准且已定位的定义。不保存旧正文，不根据交接位置打开文件。"""
+    ranking = _scope.get()
+    if ranking is None:
+        return {}
+    is_baseline = phase == "task" and role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER)
+    if not is_baseline and (phase, role) not in (
+        ("test", Role.TEST_ENGINEER),
+        ("review", Role.CODE_REVIEWER),
+    ):
+        return {}
+    hints = {}
+    with ranking.lock:
+        for symbol in symbols:
+            if symbol.end - symbol.start >= 1024:
+                continue
+            key = (str(root), symbol.name)
+            lines = tuple(sha256(line.encode()).digest() for line in symbol.code.split("\n"))
+            if is_baseline:
+                if len(ranking.initial_lines) < 16:
+                    ranking.initial_lines.setdefault(key, (symbol.start, lines))
+                continue
+            previous = ranking.initial_lines.get(key)
+            if not previous or previous[1] == lines:
+                continue
+            edits = [
+                (i, j, a, b)
+                for tag, i, j, a, b in SequenceMatcher(
+                    None, previous[1], lines, autojunk=False
+                ).get_opcodes()
+                if tag != "equal"
+            ]
+            first = min(symbol.start + edits[0][2], symbol.end)
+            ranges = [
+                f"-{previous[0] + i},{j - i} +{symbol.start + a},{b - a}"
+                for i, j, a, b in edits[:2]
+            ]
+            label = "较开发前快照（起行,行数）" + "、".join(ranges)
+            hints[symbol.name] = (first, label + (" 等" if len(edits) > 2 else ""))
+    return hints
+
+
+def _excerpt(
+    symbol: Symbol, limit: int, focus: int | None, target: str | None, change: str = ""
+) -> tuple[str, bool]:
     """先辨认完整词法单元，再整行选取，避免泄漏多行字符串的一部分。"""
     omitted: set[int] = set()
     occurrence = None
@@ -35,7 +90,9 @@ def _excerpt(symbol: Symbol, limit: int, focus: int | None, target: str | None) 
         ):
             omitted.update(range(token.start[0], token.end[0] + 1))
     header = f"{symbol.name} L{symbol.start}-{symbol.end}"
-    if focus is not None:
+    if change:
+        header += " " + change
+    elif focus is not None:
         header += f" 变动线索 L{focus}"
     rows = [header]
     # 预留尾部省略标记。不能让不相邻的上下文看起来可以直接用于补丁。
@@ -97,7 +154,8 @@ def build_source_context(
     if not selected:
         plan = plan_reads(phase, locations, frozenset(), ())
         return "\n".join(filter(None, (evidence, plan)))[:_LIMIT]
-    parts = [evidence, _NOTICE] if evidence else [_NOTICE]
+    notice = _NOTICE + (_ROLE_FOCUS.get(role, "") if role else "")
+    parts = [evidence, notice] if evidence else [notice]
     remaining = _LIMIT - len("\n".join(parts)) - PLAN_LIMIT - 1
     verified: set[str] = set()
     covered: set[str] = set()
@@ -113,16 +171,28 @@ def build_source_context(
                     ):
                         return ""
                     verified.add(path)
+            hints = _change_hints(root, phase, role, selected)
+            if hints:
+                selected.sort(key=lambda item: item.name not in hints)
             target = discovered[0].name.partition(":")[2].split(".")[-1] if discovered else None
             for index, symbol in enumerate(selected):
                 # 避免首个长定义挤掉调用方或其他已定位的目标，短片段的余额留给后项。
                 reserved = (200 if evidence else 260) * (len(selected) - index - 1)
-                limit = min(1200, remaining - reserved - 1)
+                cap = 1200
+                if role is Role.PROJECT_MANAGER:
+                    cap = 300
+                elif role is Role.TEST_ENGINEER and not symbol.name.startswith("tests/"):
+                    cap = 470
+                elif role is Role.CODE_REVIEWER and index == 0:
+                    cap = 680
+                limit = min(cap, remaining - reserved - 1)
+                focus, change = hints.get(symbol.name, (changes.get(symbol.name), ""))
                 excerpt, complete = _excerpt(
                     symbol,
                     limit,
-                    changes.get(symbol.name),
+                    focus,
                     target if symbol in discovered[1:] else None,
+                    change,
                 )
                 if excerpt:
                     shown.append(symbol.name)

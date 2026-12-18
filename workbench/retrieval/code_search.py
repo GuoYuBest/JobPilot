@@ -333,11 +333,12 @@ def code_guidance(root: Path, phase: str | None) -> str | None:
     if not locations:
         return None
     if selected:
-        return "【本机定位建议】仅作线索，核实实现和调用方，错漏时自行补查。\n" + "\n".join(
-            locations
+        return (
+            "【本机定位建议】仅作线索，先用已有资料核实实现和调用方，必要证据有错漏时自行补查。\n"
+            + "\n".join(locations)
         )
     log_event("retrieval.static", "已提供静态定位候选", elapsed_ms=(perf_counter() - start) * 1000)
-    return "【静态定位候选】先按行核实，动态依赖或缺口自行补查，保留全部验收。\n" + "\n".join(
+    return "【静态定位候选】先核实已有资料，必要证据缺失时自行补查，保留全部验收。\n" + "\n".join(
         locations
     )
 

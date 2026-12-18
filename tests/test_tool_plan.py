@@ -15,7 +15,7 @@ _UI = "frontend/table.ts:render"
 def test_positions_are_original_ordinals_excluding_covered_and_repeated(phase: str) -> None:
     locations = (_SEEN + "@12", "../bad.py:run", _TARGET, _TARGET + "@9", _UI + "@16")
     hint = plan_reads(phase, locations, frozenset({_SEEN}), (_SEEN, _TARGET))
-    assert "首轮按授权补缺，勿重读" in hint
+    assert hint.startswith("仅缺证据时按需补查：")
     assert "read_batch读3,5" in hint and "兼搜改用inspect_code" in hint
     assert "search_code" not in hint and "@" not in hint
     assert plan_reads(phase, (_SEEN + "@32",), frozenset({_SEEN}), (_SEEN,)) == ""

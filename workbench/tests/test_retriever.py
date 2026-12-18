@@ -115,7 +115,9 @@ def test_first_turn_rechecks_tracked_sources(tmp_path: Path) -> None:
         assert "1: def charge()" in text and "… 省略 L2-3" in text
         assert "2: def sell(): charge()" in text and "2: def test_card(): charge()" in text
         assert "private-source" not in text and "hidden" not in text
-        assert text == build_source_context(tmp_path, "task", role=_ROLE)
+        development = build_source_context(tmp_path, "task", role=_ROLE)
+        assert "先判断目标和影响范围" in text and "优先核实实现" in development
+        assert "2: def sell(): charge()" in development and "private-source" not in development
         planned = build_source_context(
             tmp_path, "task", role=_ROLE, locations=("core/shop.py:sell", "core/cards.py:charge")
         )
@@ -124,6 +126,41 @@ def test_first_turn_rechecks_tracked_sources(tmp_path: Path) -> None:
         assert "charge L2" in build_source_context(tmp_path, "review", role=Role.CODE_REVIEWER)
         keywords.assert_called_once()
         assert _TASK not in str(log.call_args_list) and "cards.py" not in str(log.call_args_list)
+
+
+def test_role_evidence_and_change_hints_are_request_local(tmp_path: Path) -> None:
+    sources = dict(_SOURCE)
+    path = "core/cards.py"
+    sources[path] = (
+        "def normalize(n): return abs(n)\n"
+        "def charge():\n"
+        "    n = 0\n" + "    n += 1\n" * 36 + "    return normalize(n)\n"
+    )
+    with (
+        patch.object(retrieval_scope, "load_sources", return_value=sources),
+        patch.object(retrieval_scope, "log_event") as log,
+    ):
+        with retrieval_session("定位 charge 方法", "static"):
+            manager = build_source_context(tmp_path, "document", role=Role.PROJECT_MANAGER)
+            developer = build_source_context(tmp_path, "task", role=_ROLE)
+            assert "def sell()" in manager and "return normalize(n)" not in manager
+            assert "return normalize(n)" in developer and "def normalize(n)" in developer
+            assert "def sell()" in developer and "def test_card()" not in developer
+            sources[path] = sources[path].replace("normalize(n)\n", "normalize(n + 1)\n")
+            test = build_source_context(tmp_path, "test", role=Role.TEST_ENGINEER)
+            review = build_source_context(tmp_path, "review", role=Role.CODE_REVIEWER)
+            assert "def test_card()" in test and "def sell()" in review
+            assert test.index("def test_card()") < test.index("def sell()")
+            assert review.index("def sell()") < review.index("def test_card()")
+            for text in (test, review):
+                assert "-40,1 +40,1" in text and "40:     return normalize(n + 1)" in text
+            assert max(map(len, (manager, developer, test, review))) <= 1800
+            other = build_source_context(tmp_path / "other", "review", role=Role.CODE_REVIEWER)
+            assert "较开发前快照" not in other
+        with retrieval_session("定位 charge 方法", "static"):
+            fresh = build_source_context(tmp_path, "review", role=Role.CODE_REVIEWER)
+            assert "较开发前快照" not in fresh
+        assert "normalize" not in str(log.call_args_list)
 
 
 def test_long_caller_focuses_on_match_and_refreshes_between_roles(tmp_path: Path) -> None:
@@ -141,6 +178,7 @@ def test_long_caller_focuses_on_match_and_refreshes_between_roles(tmp_path: Path
         sources["core/shop.py"] = prefix + "    return charge()\n"
         review = build_source_context(tmp_path, "review", role=Role.CODE_REVIEWER)
         assert "143:     return charge()" in review and "143:     charge()" not in review
+        assert "-143,2 +143,1" in review and "api_key" not in review
         assert "private-source" not in review
 
 

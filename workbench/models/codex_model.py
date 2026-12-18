@@ -92,7 +92,9 @@ _WINDOWS_READ = (
     "缺失说明影响，区分无匹配、读写权限、读取错误和验证失败。"
 )
 _STANDARD_READ = (
-    "用 jobpilot 标准工具。已知路径免搜文件。多词检索和已知位置合用一次 "
+    "先按职责独立核对已有资料。证据充分就直接推进，无需再查代码，仍须完成规定检查。"
+    "仅当必要证据缺失、截断、过期或矛盾时，才用 jobpilot 标准工具合并补查相关代码。"
+    "已知路径免搜文件。多词检索和已知位置合用一次 "
     "inspect_code(query,items)，仅取正文用 read_batch。检索限源码和测试。"
     "仅搜用 search_code，单个 Python 标识符优先 symbol=true 同取定义、引用和测试线索。"
     "字面检索需完整词时用 whole_word=true，分范围用 paired=true 逐对搜。"
@@ -499,12 +501,12 @@ class CodexChatModel(BaseChatModel):
                 instructions += "可用 find_symbol(symbol,path) 定位定义。"
             else:
                 if phase != "test":
-                    instructions += "同时查状态和差异用一次 git_diff(include_status=true)。"
+                    instructions += "需同时查状态和差异时用一次 git_diff(include_status=true)。"
                 instructions += "check_diff() 只查已跟踪源码空白，未跟踪文件另核。"
                 if self.role is Role.FRONTEND_DEVELOPER:
                     instructions += "可用 check_path(path) 核实可见性。"
                 elif self.role in (Role.BACKEND_DEVELOPER, Role.CODE_REVIEWER):
-                    instructions += "静态引用用 find_references(path,symbol)。"
+                    instructions += "可用 find_references(path,symbol) 查静态引用。"
         can_verify_python = standard_tools and self.role in (
             Role.BACKEND_DEVELOPER,
             Role.TEST_ENGINEER,
@@ -597,14 +599,26 @@ class CodexChatModel(BaseChatModel):
                     "核对授权与路径后，同符号优先核实最新开发定位。缺失或过期自行定位，"
                     "独立核验本项全部验收条件。"
                 )
-            instructions += (
-                "首轮合并互不依赖的只读查询，按已知位置一并核对差异、接口、调用方、用例和相关文档。"
-                "修改、验证分开。"
-            )
-            if standard_tools:
-                if phase != "document":
+                if standard_tools:
                     instructions += "locations[].item 按本轮材料顺序从1编号，核准范围再用。"
-                instructions += "证据够即推进，第二轮集中补缺。截断、过期或矛盾处须核实。"
+            if standard_tools:
+                if phase == "document":
+                    instructions += "按目标定义和调用关系评估影响，不为填满定位追加查询。"
+                elif self.role in DEVELOPERS:
+                    instructions += "补丁前核实改动处原文、接口和依赖，勿拼接省略片段。"
+                elif phase in ("test", "review"):
+                    instructions += "若有快照变动摘要，仅供定位。须独立核对 Git 差异及未跟踪测试。"
+                    instructions += (
+                        "按验收条件核对用例覆盖。"
+                        if phase == "test"
+                        else "按实际改动审查关联接口和回归风险。"
+                    )
+            else:
+                instructions += (
+                    "首轮合并互不依赖的只读查询，按已知位置一并核对差异、接口、调用方、"
+                    "用例和相关文档。"
+                )
+            instructions += "修改、验证分开。"
         if output_model is ExecutionReport and self.role is Role.TEST_ENGINEER:
             instructions += "单独测试的 handoff 填 null。"
         if can_write:
@@ -612,15 +626,15 @@ class CodexChatModel(BaseChatModel):
             if not warm:
                 instructions += _SHELL_WAIT
             if output_model is IndependentTestReport:
-                status_tool = (
-                    "git_diff 动作（include_status=true）"
+                status_instruction = (
+                    "用 git_diff 动作（include_status=true）"
                     if fork
-                    else "jobpilot.git_diff(include_status=true)"
+                    else "用 jobpilot.git_diff(include_status=true)"
                     if standard_tools
-                    else "git status --short -uall"
+                    else "首轮用 git status --short -uall"
                 )
                 instructions += (
-                    f"首轮用 {status_tool} 纳入未跟踪测试。逐点复用已有用例，"
+                    f"{status_instruction} 纳入未跟踪测试。逐点复用已有用例，"
                     "仅明确要求或覆盖不足时按授权补齐。"
                 )
                 if config.get("jobpilot_single_development") is True:

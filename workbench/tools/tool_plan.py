@@ -9,7 +9,7 @@ from workbench.workflow.intent.execution_report import CodeLocation
 from .source_tools import _MAX_ITEMS
 from .tool_scope import _allowed
 
-_PREFIX = "首轮按授权补缺，勿重读。"
+_PREFIX = "仅缺证据时按需补查："
 PLAN_LIMIT = 95
 
 

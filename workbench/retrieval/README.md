@@ -58,4 +58,6 @@ print(result.status, result.matches, result.missing)
 
 已监测的标准工具角色在需求分析、开发、修复、独立测试和审查阶段可使用预检索。模式为 `static` 或 `gemma_code`，宿主沿用输入预算，摘要调用、任务拆分、[未通过预检的请求](query.py)均跳过。普通请求使用原话，[隔离评测](../evaluation/README.md#检索与阅读优化对照)可绑定公开题面。点名文件须匹配既有清单，遇到读取限制时跳过扩展。检索结果仅含坐标和关联，宿主再从本轮快照提取[过滤后的 Python 片段](../context/README.md)，共用 1800 字符预算。每个角色重新核对清单和内容指纹。文件变化后静态重查，扫描期间变化就放弃该批坐标。
 
+[请求内排序状态](project_ranking.py)为[首轮代码快照](../context/source_context.py)保留首次开发时已定位定义的起行及逐行 SHA-256 摘要，最多 16 个定义，每个最多 1024 行，超过行数的定义跳过。按副本路径和限定名隔离，调度结束即释放。LangChain 检索结果不维护跨阶段的行号对应关系。定位提示只引导角色补查必要缺口。
+
 见[模拟集成测试](../tests/test_retriever.py)、[角色提示验证](../../tests/test_development.py)和[真实仓库评测](../evaluation/README.md)。

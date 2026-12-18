@@ -88,6 +88,8 @@ class _Ranking:
         self.features: tuple[str, ...] | None = None
         self.ranker: SemanticRanker | None = None
         self.source_cache: dict[tuple[str, str], _SourceSnapshot] = {}
+        # 仅本次调度内首个开发快照的起行与逐行摘要，按副本和限定名隔离。
+        self.initial_lines: dict[tuple[str, str], tuple[int, tuple[bytes, ...]]] = {}
         self.source_picks: tuple[str, str, tuple[Symbol, ...]] | None = None
         self.code_selection: tuple[bytes, tuple[str, ...]] | None = None
         self.discovery: tuple[bytes, RetrievalResult] | None = None
