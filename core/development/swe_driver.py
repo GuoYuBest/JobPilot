@@ -18,7 +18,7 @@ from core.logger import get_request_id, is_request_tracked, log_event
 from core.logger.codex_events import CodexEvents
 from core.roles import ROLE_REGISTRY, Role
 
-from . import agent_tools
+from . import agent_tools, tool_cache
 from .event_stream import READ_SIZE, EventLines
 from .swe_usage import TOOL_TYPES, TurnMeter
 
@@ -40,6 +40,31 @@ _FIELDS = {
 
 def _encode(**message: object) -> bytes:
     return json.dumps(message, ensure_ascii=False).encode() + b"\n"
+
+
+def _is_full_read(result: _Object) -> bool:
+    """只为较长的完整正文保留复用提示，空、截断及未知返回原样传递。"""
+    blocks = result.get("contentItems")
+    if result.get("success") is not True or not isinstance(blocks, list) or len(blocks) != 1:
+        return False
+    block = blocks[0]
+    if not isinstance(block, dict) or block.get("type") != "inputText":
+        return False
+    text = block.get("text")
+    if not isinstance(text, str):
+        return False
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return (
+        isinstance(data, dict)
+        and data.keys() == {"status", "text", "truncated"}
+        and data["status"] == "ok"
+        and data["truncated"] is False
+        and isinstance(data["text"], str)
+        and len(data["text"]) >= 128
+    )
 
 
 class _Session:
@@ -98,6 +123,8 @@ class _Session:
         self.call_ids: set[str] = set()
         self.requests: set[int | str] = set()
         self.queued_reads: dict[str, int | str] = {}
+        self._sent_reads: dict[str, _Object] = {}
+        self._confirmed_reads: list[_Object] = []
         self.flush_at = 0.0
         self.started = 0.0
         self.timeout: int | None = None
@@ -290,6 +317,7 @@ class _Session:
                 "commandExecution",
             ):
                 self.flush_reads()
+                self._forget_reads()
             if (
                 method.startswith("item/")
                 and params["item"].get("type") == "dynamicToolCall"
@@ -367,6 +395,15 @@ class _Session:
                 or self.active_calls.get(call_id) != signature
             ):
                 raise ValueError("动态工具回执不匹配")
+            sent = self._sent_reads.pop(call_id, None)
+            if (
+                sent is not None
+                and item.get("status") == "completed"
+                and item.get("success") is True
+                and item.get("error") is None
+                and item.get("contentItems") == sent["contentItems"]
+            ):
+                self._confirmed_reads.append(sent)
             del self.active_calls[call_id]
         elif call_id in self.active_calls or call_id in self.call_ids or call_id in self.items:
             raise ValueError("动态工具编号重复")
@@ -417,6 +454,7 @@ class _Session:
             return
         # 验证可能改变文件，先完成此前的只读批次，再独立核验授权和监测。
         self.flush_reads()
+        self._forget_reads()
         self._guard_tools()
         result = agent_tools.call_tool(
             self.args[0], self.cwd, self.can_write, name, params["arguments"]
@@ -432,6 +470,10 @@ class _Session:
         self.check_timeout()
         if not is_request_tracked(self.request_id):
             raise MonitoringInterruptedError("动态工具调用监测已中断")
+
+    def _forget_reads(self) -> None:
+        self._sent_reads.clear()
+        self._confirmed_reads.clear()
 
     def flush_reads(self) -> None:
         if not self.queued_reads:
@@ -452,6 +494,19 @@ class _Session:
             )
         ):
             raise ValueError("只读批次回执不完整")
+        # 只有只读沙箱重新核实命中时，call_read_batch 才返回上批的同一缓存对象。
+        # 保留强引用而不比较 id 或文本。提示不登记为正文，下一批同参可主动重读。
+        previous = tuple(self._confirmed_reads)
+        self._forget_reads()
+        cache = tool_cache.current_cache()
+        if cache:
+            for i, (call_id, result) in enumerate(zip(batch, results, strict=True)):
+                if not any(result is reply for _, reply in cache.values()):
+                    continue
+                if any(result is reply for reply in previous):
+                    results[i] = agent_tools.repeated_read_reply()
+                elif _is_full_read(result):
+                    self._sent_reads[call_id] = result
         # 仅合并沙箱开销。协议应答、完成事件和计量仍按原始调用独立关联。
         self.pending += b"".join(
             _encode(id=rpc_id, result=result)

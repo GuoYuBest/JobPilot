@@ -12,6 +12,12 @@ def test_only_developers_receive_limited_self_check_guidance() -> None:
         for phase in (None, "document", "breakdown", "task", "repair", "test", "review"):
             prompt = role_instructions(role, phase)
             assert prompt.count(SELF_CHECK_RULES) == int(is_developer)
+    assert "首个补丁前对照验收与反例" in SELF_CHECK_RULES
+    assert "核实目标原文、已有约束和调用方类型" in SELF_CHECK_RULES
+    assert "摘录不全只补查缺口，不猜省略行" in SELF_CHECK_RULES
+    assert "相关实现和必要用例合为最小完整补丁" in SELF_CHECK_RULES
+    assert "按诊断和实际差异区分代码、参数及环境问题" in SELF_CHECK_RULES
+    assert "只修已定位的本项缺陷，不放宽断言或类型检查" in SELF_CHECK_RULES
     assert "同次自检已确认个别检查用错参数" in SELF_CHECK_RULES
     assert "代码、环境、依赖和范围未变" in SELF_CHECK_RULES
     assert "只补失败和未执行项" in SELF_CHECK_RULES

@@ -666,11 +666,14 @@ def test_standard_dynamic_stages_and_failures(tmp_path: Path) -> None:
     _record_stages(receipt, [meter], tmp_path)
     assert receipt.tool_trace and receipt.tool_counts
     counts = receipt.tool_counts
-    assert (counts.total, counts.search, counts.read, counts.verify) == (17, 4, 9, 4)
+    assert (counts.total, counts.search, counts.read, counts.verify) == (18, 5, 10, 4)
     response = receipt.tool_trace[0].responses[0]
     assert response.stage == "mixed"
     for name, reading in zip(TOOL_SUBTYPES, response.tools, strict=True):
-        assert reading.subtypes == [TOOL_SUBTYPES[name]] and not reading.actions
+        assert reading.subtypes == sorted(TOOL_SUBTYPES[name]) and not reading.actions
+        if name == "inspect_code":
+            assert reading.stages == ["read", "search"]
+            assert reading.subtypes == ["file_read", "text_search"]
         failed = name in {"check_path", "run_tests", "type_check"}
         assert reading.status == ("failed" if failed else "completed")
         assert reading.estimated_tokens and reading.output_bytes

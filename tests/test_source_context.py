@@ -41,6 +41,7 @@ def test_snapshot_is_scoped_sanitized_and_refreshed(repo: Path) -> None:
         assert "return adjust" not in (code_guidance(repo, "task") or "")
         text = build_source_context(repo, "task")
         assert "10:     return adjust(value)" in text and "def adjust(value)" in text
+        assert "… 省略 L5-9\n10:     return adjust(value)" in text
         assert "private" not in text and "api_key" not in text
         assert not build_source_context(repo, "task")
         assert code_guidance(repo, "test")
@@ -110,6 +111,7 @@ def test_excerpts_obey_tool_scope_and_total_limit(repo: Path) -> None:
         text = build_source_context(repo, "task")
         assert 0 < len(text) <= 1800
         assert "value += 3" in text
+        assert "… 省略 L" in text and "-210" in text.split("… 省略 L")[-1]
         (repo / _PATH).write_text(_CODE + "# -----BEGIN PRIVATE KEY-----\n", encoding="utf8")
         assert code_guidance(repo, "task")
         assert not build_source_context(repo, "task")

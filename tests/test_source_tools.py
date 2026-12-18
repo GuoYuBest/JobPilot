@@ -79,6 +79,32 @@ def test_search_context_marks_hits_and_merges_overlaps(root: Path) -> None:
             tools.search_code(root, "total", _MODEL, context_lines=invalid)
 
 
+def test_inspect_code_shares_one_snapshot_and_returns_ordered_evidence(root: Path) -> None:
+    with patch.object(tools, "read_text", wraps=read_text) as read:
+        text = tools.inspect_code(
+            root, ["total", "compute"], [f"{_MODEL}:total", f"{_DOC}#参数"], [_API, _MODEL], 1
+        )
+    assert read.call_count == 3
+    assert text.startswith(f"[1 ok]\n{_API}:1: ")
+    assert f"{_MODEL}:3- " in text and "[2 ok]\n2: def total(count):" in text
+    assert "[3 ok]\n9: ### 参数" in text
+    assert tools.inspect_code(root, "absent", [f"{_MODEL}:absent"]) == ""
+
+
+def test_inspect_code_limits_and_partial_failures(root: Path) -> None:
+    items = [f"{_MODEL}:total", "../forbidden.py"]
+    with pytest.raises(ToolError) as failure:
+        tools.inspect_code(root, "total", items, _API)
+    assert failure.value.detail.startswith(f"[1 ok]\n{_API}:1:")
+    assert "[3 error=" in failure.value.detail
+    with pytest.raises(ToolError) as failure:
+        tools.inspect_code(root, "total", items[:1], "../forbidden.py")
+    assert "[1 error=" in failure.value.detail and "[2 ok]" in failure.value.detail
+    (root / _API).write_text("total()\n" * 1500, encoding="utf8")
+    text = tools.inspect_code(root, "total", [f"{_MODEL}:2-3"] * 7, _API)
+    assert text.startswith("[1 truncated]") and "[8 ok]" in text and len(text) <= 4000
+
+
 def test_numbered_lines_and_range_validation(root: Path) -> None:
     assert tools.read_file(root, _MODEL).startswith("raise RuntimeError")
     assert tools.read_lines(root, _MODEL, 2, 3) == "2: def total(count):\n3:     return count + 1"

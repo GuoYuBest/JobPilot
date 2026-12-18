@@ -47,6 +47,10 @@ _TOOLS: dict[Callable[..., str], str] = {
         "context_lines=0至5，命中行号后用冒号，上下文用短横线。"
         "查锁定版本用包名和 path=uv.lock，仅返回包名和版本。"
     ),
+    source_tools.inspect_code: (
+        "同时检索和读已知位置时首选。第1段为字面搜索（query、path、context_lines 同普通 "
+        "search_code），其余按 items 读1至7项（语法同 read_batch）。path 仅限搜索。"
+    ),
     source_tools.read_batch: "一次读1至8项。每项用 文件、文件:起行-末行、文件:类.方法、文件#章节。",
     source_tools.find_symbol: "定位 Python 定义和行号。可限文件或目录。",
     source_tools.read_file: "读取小文本文件。",
@@ -61,13 +65,13 @@ _TOOLS: dict[Callable[..., str], str] = {
         "现存跟踪源码相对 HEAD 的差异，可限单文件。"
         "include_status=true 同时列出全局可见状态（含未跟踪，不含删除）。"
     ),
-    check_tools.check_diff: "检查现存跟踪源码差异的空白问题。",
+    check_tools.check_diff: "只查现存已跟踪源码的空白问题。未跟踪文件请另行核对，不传作目标。",
     check_tools.run_tests: "一次运行1至8个 tests/test_*.py 目标，可带 ::类::方法。",
     check_tools.run_lint: "一次用 Ruff 检查1至8个 Python 文件，不修改。",
     check_tools.type_check: "一次用 mypy 检查1至8个 Python 文件。",
 }
 _VERIFY = {"run_tests", "run_lint", "type_check"}
-_SHARED = {"search_files", "search_code", "read_batch", "git_status"}
+_SHARED = {"search_files", "search_code", "inspect_code", "read_batch", "git_status"}
 _DIFF = {"git_diff", "check_diff"}
 _ROLES = {
     Role.PROJECT_MANAGER: _SHARED | {"find_symbol"},
@@ -148,6 +152,8 @@ def _validate(name: str, arguments: object, can_write: bool) -> dict[str, Any]:
         values = _contracts()[name].model_validate(arguments).model_dump()
         if any(isinstance(v, list) and not 1 <= len(v) <= 8 for v in values.values()):
             raise ToolError("invalid_arguments")
+        if name == "inspect_code" and len(values["items"]) > 7:
+            raise ToolError("invalid_arguments")
         return values
     except ValidationError as exc:
         raise ToolError("invalid_arguments") from exc
@@ -185,6 +191,11 @@ def _result(
     }
 
 
+def repeated_read_reply() -> dict[str, object]:
+    """同轮完整回执已核实且内容未变时，保留显式重读入口。"""
+    return _result("本轮同参结果已核对未变，请沿用前次正文。确需重看可再次同参调用。")
+
+
 def _execute(root: Path, can_write: bool, name: str, arguments: object) -> dict[str, object]:
     try:
         values = _validate(name, arguments, can_write)
@@ -218,7 +229,7 @@ def _run_read(root: Path, job: dict[str, Any]) -> dict[str, Any]:
     try:
         files = list_sources(root)
         stamp = job.get("stamp")
-        if stamp and name in ("search_code", "find_symbol"):
+        if stamp and name in ("search_code", "inspect_code", "find_symbol"):
             # 原来无匹配的路径可能出现了链接等拒绝项，可读文件清单未必发生变化。
             source_tools.search_paths(root, arguments["path"])
         if stamp and tool_cache.unchanged(stamp, files, partial(read_text, root)):

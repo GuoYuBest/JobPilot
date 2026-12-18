@@ -2,24 +2,25 @@
 
 import json
 
-TOOL_SUBTYPES: dict[str, str] = {
-    "search_files": "file_search",
-    "search_code": "text_search",
-    "find_symbol": "text_search",
-    "read_file": "file_read",
-    "read_batch": "file_read",
-    "read_lines": "file_read",
-    "read_symbol": "source",
-    "read_docs": "document",
-    "find_references": "text_search",
-    "get_dependencies": "source",
-    "check_path": "path_check",
-    "git_status": "git_read",
-    "git_diff": "git_read",
-    "check_diff": "diff_check",
-    "run_tests": "tests",
-    "run_lint": "lint",
-    "type_check": "typecheck",
+TOOL_SUBTYPES: dict[str, tuple[str, ...]] = {
+    "search_files": ("file_search",),
+    "search_code": ("text_search",),
+    "find_symbol": ("text_search",),
+    "inspect_code": ("file_read", "text_search"),
+    "read_file": ("file_read",),
+    "read_batch": ("file_read",),
+    "read_lines": ("file_read",),
+    "read_symbol": ("source",),
+    "read_docs": ("document",),
+    "find_references": ("text_search",),
+    "get_dependencies": ("source",),
+    "check_path": ("path_check",),
+    "git_status": ("git_read",),
+    "git_diff": ("git_read",),
+    "check_diff": ("diff_check",),
+    "run_tests": ("tests",),
+    "run_lint": ("lint",),
+    "type_check": ("typecheck",),
 }
 
 _ERROR_LABELS = {

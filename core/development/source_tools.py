@@ -52,12 +52,14 @@ def search_paths(root: Path, path: str | list[str]) -> list[str]:
     return sorted({name for item in _terms(path) for name in resolve_paths(root, item)})
 
 
-def _scan(root: Path, paths: list[str]) -> Iterator[tuple[str, str]]:
+def _scan(
+    root: Path, paths: list[str], sources: dict[str, "_Source"] | None = None
+) -> Iterator[tuple[str, str]]:
     if len(paths) > _MAX_FILES:
         raise ToolError("scan_limit")
     remaining = _MAX_CHARS
     for path in paths:
-        source = read_text(root, path)
+        source = sources[path].text if sources and path in sources else read_text(root, path)
         remaining -= len(source)
         if remaining < 0:
             raise ToolError("scan_limit")
@@ -111,6 +113,16 @@ def search_code(
     root: Path, query: str | list[str], path: str | list[str] = "", context_lines: int = 0
 ) -> str:
     """按单行字面量取并集，可附前后各至多五行。重叠行只返回一次。"""
+    return _search_text(root, query, path, context_lines, {})
+
+
+def _search_text(
+    root: Path,
+    query: str | list[str],
+    path: str | list[str],
+    context_lines: int,
+    snapshots: dict[str, "_Source"],
+) -> str:
     if type(context_lines) is not int or not 0 <= context_lines <= 5:
         raise ToolError("invalid_arguments")
     terms = _terms(query)
@@ -127,7 +139,7 @@ def search_code(
     )
     matches = (
         row
-        for name, text in _scan(root, paths)
+        for name, text in _scan(root, paths, snapshots)
         for row in _match_lines(name, text, terms, context_lines)
     )
     return _collect_matches(chain(locked, matches))
@@ -283,21 +295,50 @@ def _read_item(root: Path, item: str, sources: dict[str, _Source]) -> str:
     return _symbol_text(source, selector)
 
 
-def read_batch(root: Path, items: list[str]) -> str:
-    """同批按序读取文件、起止行、Python 符号或 Markdown 章节。保留失败项及成功片段。"""
+def _section_error(exc: ToolError | OSError | UnicodeError) -> ToolError:
+    if isinstance(exc, ToolError):
+        return exc
+    return ToolError("access_denied" if isinstance(exc, PermissionError) else "read_failed")
+
+
+def _read_sections(
+    root: Path, items: list[str], sources: dict[str, _Source]
+) -> list[str | ToolError]:
     if not isinstance(items, list) or not 1 <= len(items) <= _MAX_ITEMS:
         raise ToolError("invalid_arguments")
-    sources: dict[str, _Source] = {}
     sections: list[str | ToolError] = []
     for item in items:
         try:
             # 超过总预算的项必然整行截断，仅暂存可能返回的前缀。
             sections.append(_read_item(root, item, sources)[:_BATCH_LIMIT])
-        except ToolError as exc:
-            sections.append(exc)
-        except (OSError, UnicodeError) as exc:
-            code = "access_denied" if isinstance(exc, PermissionError) else "read_failed"
-            sections.append(ToolError(code))
+        except (ToolError, OSError, UnicodeError) as exc:
+            sections.append(_section_error(exc))
+    return sections
+
+
+def read_batch(root: Path, items: list[str]) -> str:
+    """同批按序读取文件、起止行、Python 符号或 Markdown 章节。保留失败项及成功片段。"""
+    return format_sections(_read_sections(root, items, {}))
+
+
+def inspect_code(
+    root: Path,
+    query: str | list[str],
+    items: list[str],
+    path: str | list[str] = "",
+    context_lines: int = 0,
+) -> str:
+    """第一个分段留给检索，共用同文件快照。任一分段失败仍返回已核实的其他段。"""
+    if not isinstance(items, list) or len(items) >= _MAX_ITEMS:
+        raise ToolError("invalid_arguments")
+    sources: dict[str, _Source] = {}
+    sections = _read_sections(root, items, sources)
+    try:
+        matches = _search_text(root, query, path, context_lines, sources)
+    except (ToolError, OSError, UnicodeError) as exc:
+        sections.insert(0, _section_error(exc))
+    else:
+        sections.insert(0, matches)
     return format_sections(sections)
 
 

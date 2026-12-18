@@ -551,6 +551,8 @@ def test_workbench_native_tools_are_scoped_to_roles(
         role = call.kwargs["events"].role
         assert ("jobpilot 标准工具" in prompt) is active
         assert ("context_lines=2" in prompt) is active
+        assert ("inspect_code(" in prompt) is active
+        assert ("勿换序重发整组" in prompt) is active
         assert ("等齐结果" in prompt) is active
         if not active:
             assert render_output_schema(IntentDecision, mode="validation") in prompt

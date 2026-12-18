@@ -9,6 +9,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
+from core.development import agent_tools, tool_cache
 from core.development.codex_model import codex_command, evaluation_workspace
 from core.development.swe_driver import PlanningStep, _Session, run_metered
 from core.development.swe_usage import TurnMeter
@@ -304,6 +305,100 @@ def test_read_batch_boundaries_and_no_replay(mode: str) -> None:
             )
             session.flush_reads()
             assert batch.call_count == 1
+
+
+def _reader(root: Path, role: Role) -> _Session:
+    command = [*codex_command("codex", False)[1], "-"]
+    session = _Session(
+        command, root, b"prompt", CodexEvents(role), TurnMeter(role.value), standard_tools=True
+    )
+    session.receive(b'{"id":1,"result":{}}')
+    session.receive(json.dumps(dict(id=2, result=_handshake(root, False))).encode())
+    session.receive(b'{"id":3,"result":{"turn":{"id":"r"}}}')
+    session.pending = b""
+    return session
+
+
+def _read_once(session: _Session, **overrides: object) -> dict[str, Any]:
+    index = len(session.requests)
+    args = dict(tool="read_batch", arguments={"items": ["sample.py"]})
+    item: dict[str, Any] = dict(type="dynamicToolCall", namespace="jobpilot", id=str(index), **args)
+    params = dict(threadId="t", turnId="r", item=item)
+    session.receive(json.dumps(dict(method="item/started", params=params)).encode())
+    _dynamic_call(session, rpc_id=index, callId=str(index), **args)
+    session.flush_reads()
+    response = json.loads(session.pending)
+    assert response["id"] == index
+    session.pending = b""
+    result: dict[str, Any] = response["result"]
+    item.update(result, status="completed")
+    item.update(overrides)
+    session.receive(json.dumps(dict(method="item/completed", params=params)).encode())
+    return result
+
+
+def test_repeat_notice_needs_confirmed_full_result_and_a_fresh_sandbox_check() -> None:
+    with (
+        evaluation_workspace("gpt-test") as root,
+        tool_cache.tool_session(),
+        patch("core.development.swe_driver.is_request_tracked", return_value=True),
+        patch.object(
+            agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)
+        ) as sandbox,
+        patch.object(agent_tools, "log_event") as log,
+    ):
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        source = root / "sample.py"
+        source.write_text("original_value = 100\n" * 20, encoding="utf8")
+        reader = _reader(root, Role.PROJECT_MANAGER)
+        first = _read_once(reader)
+        assert "original_value" in str(first)
+        notice = _read_once(reader)
+        assert notice == agent_tools.repeated_read_reply()
+        assert _read_once(reader) == first
+        assert sandbox.call_count == 3
+        total = dict(inputTokens=1000, cachedInputTokens=0, outputTokens=10)
+        reader.meter.observe("thread/tokenUsage/updated", {"tokenUsage": {"total": total}})
+        assert reader.meter.tool_counts == {"total": 3, "read": 3}
+        assert [t.output_chars for t in reader.meter.response_tools[0]] == [
+            len(reply["contentItems"][0]["text"]) for reply in (first, notice, first)
+        ]
+        assert sum(c.args[0] == "retrieval.reused" for c in log.call_args_list) == 2
+        assert "original_value" not in str(log.call_args_list)
+        reviewer = _reader(root, Role.CODE_REVIEWER)
+        assert _read_once(reviewer) == first
+        (root / "new.py").touch()
+        assert _read_once(reviewer) == first  # 清单变化后即使正文相同也须重新提供。
+        source.write_text("modified_value = 100\n" * 20, encoding="utf8")
+        assert "modified_value" in str(_read_once(reviewer))
+        source.unlink()
+        assert not _read_once(reviewer)["success"]
+
+
+def test_unconfirmed_or_incomplete_reads_are_not_shortened() -> None:
+    with (
+        evaluation_workspace("gpt-test") as root,
+        tool_cache.tool_session(),
+        patch("core.development.swe_driver.is_request_tracked", return_value=True),
+        patch.object(agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)),
+    ):
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        source = root / "sample.py"
+        reader = _reader(root, Role.CODE_REVIEWER)
+        source.write_text("example = 1\n" * 20, encoding="utf8")
+        first = _read_once(reader, contentItems=None)
+        assert _read_once(reader, status="failed", success=False) == first
+        assert _read_once(reader, contentItems=[{"type": "inputText", "text": "other"}]) == first
+        assert _read_once(reader) == first
+        params = dict(threadId="t", turnId="r", item=dict(type="commandExecution", id="shell"))
+        reader.receive(json.dumps(dict(method="item/started", params=params)).encode())
+        assert _read_once(reader) == first
+        source.write_text("long_value = 1\n" * 500, encoding="utf8")
+        long_read = _read_once(reader)
+        assert json.loads(long_read["contentItems"][0]["text"])["truncated"]
+        assert _read_once(reader) == long_read
+        source.write_text("x = 1\n", encoding="utf8")
+        assert _read_once(reader) == _read_once(reader)
 
 
 def test_tool_specs_need_opt_in_and_a_permitted_role() -> None:

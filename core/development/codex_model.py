@@ -82,8 +82,9 @@ _STANDARD_READ = (
     "优先用 jobpilot 标准工具。若附当前代码快照，先核对，缺口集中在首轮查完。"
     "查 Python 定义、调用与测试用一次 search_code(query=单个标识符,symbol=true)，"
     "path 覆盖获准的相关源码目录和 tests。"
-    "多词文本用普通搜索，需邻行加 context_lines=2。已知位置一次 read_batch 按符号或行段读。"
-    "同轮并发发出独立只读调用，等齐结果。已核实且未变不再查，证据足够直接进入下一步。"
+    "既查文本又读已知位置，用一次 inspect_code(query=词组数组,items=待读符号或行段数组)，"
+    "需邻行加 context_lines=2。只读已知位置用 read_batch。"
+    "独立只读调用同轮发出并等齐结果。按缺口补查，勿换序重发整组。结果未变沿用前文。"
     "无匹配不算失败。禁绕过限制，说明缺口。修改用原生补丁。"
 )
 _FINDINGS = (

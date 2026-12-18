@@ -222,7 +222,7 @@ class ToolReading:
         elif kind == "webSearch":
             subtypes = {"web_search"}
         elif name := standard_tool_name(item):
-            subtypes = {TOOL_SUBTYPES[name]}
+            subtypes = set(TOOL_SUBTYPES[name])
         else:
             subtypes = {"other_tool"}
         stages = {SUBTYPE_STAGES[subtype] for subtype in subtypes}

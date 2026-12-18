@@ -69,6 +69,9 @@ def test_tools_available_only_with_their_contract() -> None:
         ("git_diff", {"include_status": 1}),
         ("run_tests", {"path": ["tests/test_demo.py"]}),
         ("read_batch", {"items": []}),
+        ("inspect_code", {"query": "x", "items": []}),
+        ("inspect_code", {"query": "x", "items": ["sample.py"] * 8}),
+        ("inspect_code", {"query": "x", "items": ["sample.py"], "snapshots": {}}),
         ("read_batch", {"items": ["x" * 513]}),
     ],
 )
@@ -125,11 +128,11 @@ def test_pinned_worker_profile_and_no_leaked_arguments(
 
 def test_reduced_role_contracts() -> None:
     for role, count in (
-        (Role.PROJECT_MANAGER, 5),
-        (Role.BACKEND_DEVELOPER, 10),
-        (Role.FRONTEND_DEVELOPER, 7),
-        (Role.TEST_ENGINEER, 9),
-        (Role.CODE_REVIEWER, 7),
+        (Role.PROJECT_MANAGER, 6),
+        (Role.BACKEND_DEVELOPER, 11),
+        (Role.FRONTEND_DEVELOPER, 8),
+        (Role.TEST_ENGINEER, 10),
+        (Role.CODE_REVIEWER, 8),
     ):
         for execute in (False, True):
             namespace: dict[str, Any] = tool_specs(execute, role)[0]
@@ -137,6 +140,7 @@ def test_reduced_role_contracts() -> None:
             python = role in (Role.TEST_ENGINEER, Role.BACKEND_DEVELOPER)
             assert len(names) == count - (3 if python and not execute else 0)
             assert {"search_code", "read_batch", "git_status", "search_files"} <= names
+            assert "inspect_code" in names
             assert ("run_tests" in names) == (python and execute)
 
 
@@ -145,6 +149,38 @@ def _worker(
 ) -> list[dict[str, Any]]:
     assert not verify
     return agent_tools._run_jobs(root, verify, jobs)
+
+
+def test_inspect_code_checks_both_inputs_and_redacts_before_reuse(repo: Path) -> None:
+    other = repo / "other.py"
+    other.write_text("demo = 1\napi_key='FAKE_VALUE'\n", encoding="utf8")
+    args = {"query": "Visible", "path": "sample.py", "items": ["other.py"]}
+    with (
+        patch.object(agent_tools, "_sandbox", side_effect=_worker) as sandbox,
+        tool_cache.tool_session(),
+    ):
+        first = call_tool("codex", repo, False, "inspect_code", args)
+        sandbox.assert_called_once()
+        assert len(sandbox.call_args.args[-1]) == 1
+        text = _contents(first)["text"]
+        assert "Visible" in text and "demo = 1" in text and "FAKE_VALUE" not in text
+        assert call_tool("codex", repo, False, "inspect_code", args) is first
+        other.write_text("demo = 2", encoding="utf8")
+        second = call_tool("codex", repo, False, "inspect_code", args)
+        assert "demo = 2" in _contents(second)["text"]
+        (repo / "sample.py").write_text("other = 3", encoding="utf8")
+        third = call_tool("codex", repo, False, "inspect_code", args)
+        assert _contents(third)["text"].startswith("[1 empty]")
+        assert "Visible" not in str(third)
+
+
+def test_inspect_code_keeps_read_when_search_cannot_decode(repo: Path) -> None:
+    (repo / "bad.txt").write_bytes(b"private\xff")
+    args = {"query": "missing", "path": "bad.txt", "items": ["sample.py:Visible"]}
+    result = _contents(_execute(repo, False, "inspect_code", args))
+    assert result["error"] == "read_failed"
+    assert result["text"].startswith("[1 error=read_failed]\n[2 ok]\n1: class Visible:")
+    assert "private" not in str(result)
 
 
 def test_batch_deduplicates_but_preserves_errors_and_order(repo: Path) -> None:
