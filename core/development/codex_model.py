@@ -61,7 +61,14 @@ from .execution_monitor import run_execution
 from .fork_warmup import warm_workbench
 from .local_summary import open_local_summary
 from .source_context import build_source_context
-from .swe_driver import PlanningStep, fork_enabled, needs_warmup, planning_session, run_metered
+from .swe_driver import (
+    PlanningStep,
+    fork_enabled,
+    needs_warmup,
+    planning_session,
+    run_metered,
+    warm_fork_enabled,
+)
 from .swe_usage import TurnMeter, start_meter
 from .task_store import TaskConflictError, TaskSession, get_development_task
 
@@ -81,10 +88,10 @@ _WINDOWS_READ = (
     "缺失说明影响，区分无匹配、读写权限、读取错误和验证失败。"
 )
 _STANDARD_READ = (
-    "优先用 jobpilot 标准工具。先核对快照，首轮集中补查。"
-    "Python 定义、引用和测试用 search_code(query=标识符,symbol=true)，path 限相关源码和 tests。"
-    "检索兼读用 inspect_code(query=词组数组,items=位置数组)，邻行用 context_lines=2。"
-    "仅读用 read_batch。独立只读同轮发出等齐结果，勿换序重发整组。未变沿用前文。"
+    "优先用 jobpilot 标准工具。按快照确定缺口。未知定义用 search_code(query=标识符,symbol=true)"
+    "同时查 Python 定义、引用和测试。已知位置用 inspect_code(query=词组数组,items=位置数组)"
+    "同查调用和用例，path 限相关源码和 tests，邻行用 context_lines=2。仅读用 read_batch。"
+    "独立只读在一次 functions.exec 内一起发出等齐结果，勿换序重发整组。"
 )
 _DEFERRED_TOOLS = (
     "专属工具按需加载，支持 functions.exec 时可在同次调用从 ALL_TOOLS 查 jobpilot__ 前缀。"
@@ -97,6 +104,8 @@ _FINDINGS = (
 _VERIFY_TOGETHER = (
     "同轮验证并核对最终差异、文件状态。仅环境兼容、无依赖、无共享写入时并行，"
     "有依赖先等前项，需隔离或排障时分轮。逐项核对退出状态和结果，不以末项覆盖失败。"
+)
+_SHELL_WAIT = (
     "长检查优先用 exec_command 的 yield_time_ms=30000。支持 functions.exec 时首行用 "
     '// @exec: {"yield_time_ms": 120000}，同单元对运行中的 session_id 用 write_stdin 空输入等候，'
     "保留各段输出，勿短轮询或重启。遵守原超时和停止条件。"
@@ -475,6 +484,7 @@ class CodexChatModel(BaseChatModel):
             )
             model = self.settings.role_model
         fork = in_evaluation() and fork_enabled() and self.role is not None
+        warm = fork and warm_fork_enabled()
         if fork and not standard_tools:
             raise ValueError("工作台分叉需要角色标准工具")
         if fork and self.role is not None:
@@ -507,6 +517,7 @@ class CodexChatModel(BaseChatModel):
             options = {"GIT_OPTIONAL_LOCKS": "0", "PYTHONDONTWRITEBYTECODE": "1"}
             if can_write:
                 options["UV_NO_CACHE"] = "1"
+            if can_write and not warm:
                 if not can_verify_python:
                     instructions += (
                         "优先用 uv run --locked --no-cache 配合 python -m pytest "
@@ -587,10 +598,21 @@ class CodexChatModel(BaseChatModel):
                 "首轮合并互不依赖的只读查询，按已知路径和符号一并核对差异、接口、调用方、用例和相关文档，"
                 "避免先列目录再逐文件读。修改、验证分开。"
             )
+            if standard_tools:
+                if phase != "document":
+                    instructions += (
+                        "先核准范围，将 locations[].item 合并到 items。非 Python 无行号时按符号搜。"
+                    )
+                instructions += (
+                    "简单任务争取首轮读齐，第二轮集中补缺。已有证据直接进入下一步，"
+                    "遇截断、变更、矛盾或验收缺口继续按需查证。"
+                )
         if output_model is ExecutionReport and self.role is Role.TEST_ENGINEER:
             instructions += "单独测试的 handoff 填 null。"
         if can_write:
             instructions += _VERIFY_TOGETHER
+            if not warm:
+                instructions += _SHELL_WAIT
             if output_model is IndependentTestReport:
                 status_tool = (
                     "git_diff 动作（include_status=true）"
@@ -620,6 +642,8 @@ class CodexChatModel(BaseChatModel):
         common = _INSTRUCTIONS
         if standard_tools:
             common += _STANDARD_READ
+            if warm:
+                common += "无通用 shell，仅用已授权工具。"
             if not fork:
                 common += _DEFERRED_TOOLS
             common += "无匹配不算失败。禁绕过限制，说明缺口。修改用原生补丁。"

@@ -53,11 +53,14 @@ _TOOLS: dict[Callable[..., str], str] = {
         "同时检索和读已知位置时首选。第1段为字面搜索（query、path、context_lines 同普通 "
         "search_code），其余按 items 读1至7项（语法同 read_batch）。path 仅限搜索。"
     ),
-    source_tools.read_batch: "一次读1至8项。每项用 文件、文件:起行-末行、文件:类.方法、文件#章节。",
+    source_tools.read_batch: (
+        "一次读1至8项。文件、文件:起行-末行、文件:符号、文件:符号@行号、文件#章节。"
+        "可直接用交接的 item。"
+    ),
     check_tools.git_status: "仅查现存源码改动和未跟踪文件，不含删除。",
     check_tools.git_diff: (
-        "现存跟踪源码相对 HEAD 的差异，可限单文件。"
-        "include_status=true 同时列出全局可见状态（含未跟踪，不含删除）。"
+        "现存跟踪源码相对 HEAD 的差异，path 仅单文件字符串，查全部时省略。"
+        "include_status=true 同查状态（含未跟踪，不含删除），未变勿重查。"
     ),
     check_tools.check_diff: "只查现存已跟踪源码的空白问题。未跟踪文件请另行核对，不传作目标。",
     check_tools.run_tests: "一次运行1至8个 tests/test_*.py 目标，可带 ::类::方法。",

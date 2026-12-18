@@ -28,6 +28,7 @@ from .swe_usage import TOOL_TYPES, TurnMeter
 type _Object = dict[str, Any]
 
 _READ_WINDOW_SECONDS = 0.040
+_WARM_TOOL_FLAGS = ("--disable", "shell_tool")
 
 _PROFILES = {
     "read-only": (":read-only", "readOnly"),
@@ -739,6 +740,12 @@ def fork_enabled() -> bool:
     return _SOURCE.get() is not None
 
 
+def warm_fork_enabled() -> bool:
+    """整个预热评测期间均为真，包括已完成父轮的子角色。"""
+    source = _SOURCE.get()
+    return source is not None and source.warm
+
+
 def needs_warmup() -> bool:
     source = _SOURCE.get()
     return source is not None and source.warm and source.baseline is None
@@ -879,6 +886,10 @@ def run_metered(
         if source is not None:
             if source.warm and source.baseline is None:
                 raise ValueError("公共预热尚未完成")
+            if source.warm:
+                # 沿用只读父轮的原生工具声明，避免 CLI 追加整段 Code Mode 定义。
+                # 子角色仍保留原生补丁、标准验证、各自的沙箱和工具白名单。
+                session.args.extend(_WARM_TOOL_FLAGS)
             prepare_fork(session, warning_seconds, timeout)
         if planning and (
             not evaluation

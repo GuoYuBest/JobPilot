@@ -277,6 +277,25 @@ def _symbol_text(source: _Source, symbol: str) -> str:
     return _number(target.code.split("\n"), target.start) if target else ""
 
 
+def _location_text(source: _Source, symbol: str, line: str) -> str:
+    """行号仅是提示。定义移动后按当前 AST 核实，非定义处仅展示同名文本邻行。"""
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", line) or not all(
+        part.isidentifier() for part in symbol.split(".")
+    ):
+        raise ToolError("invalid_arguments")
+    if source.path.endswith(".py"):
+        target = _resolve(source, symbol)
+        if target:
+            return _location(target) + "\n" + _number(target.code.split("\n"), target.start)
+    number = int(line)
+    name = symbol.rpartition(".")[2]
+    if number > len(source.lines) or not re.search(
+        rf"\b{re.escape(name)}\b", source.lines[number - 1]
+    ):
+        return ""
+    return "仅同名文本，须核实作用域\n" + _range_text(source, max(1, number - 3), number + 5)
+
+
 def _read_item(root: Path, item: str, sources: dict[str, _Source]) -> str:
     _validate_term(item)
     path, marker, selector = item.partition("#")
@@ -292,6 +311,9 @@ def _read_item(root: Path, item: str, sources: dict[str, _Source]) -> str:
         return _section_text(source, selector)
     if match := re.fullmatch(r"([0-9]+)-([0-9]+)", selector):
         return _range_text(source, int(match[1]), int(match[2]))
+    if "@" in selector:
+        symbol, _, line = selector.partition("@")
+        return _location_text(source, symbol, line)
     return _symbol_text(source, selector)
 
 

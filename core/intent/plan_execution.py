@@ -108,10 +108,21 @@ def _latest_handoffs(state: TaskState, plan: TaskBreakdown) -> dict[int, Develop
     return latest
 
 
+def _location_hint(location: CodeLocation) -> dict[str, str]:
+    """只交接定位凭据。由接收角色决定是否在本轮工具权限内核对。"""
+    item = f"{location.path}:{location.symbol}"
+    if location.line is not None:
+        item += f"@{location.line}"
+    hint = {"item": item}
+    if location.interface is not None:
+        hint["interface"] = location.interface
+    return hint
+
+
 def _add_locations(detail: dict[str, object], note: DevelopmentHandoff | None) -> None:
     """仅投递结构化定位线索，禁止混入结论、自检结果或复用记录。"""
     if note and note.locations:
-        detail["locations"] = [item.model_dump(exclude_none=True) for item in note.locations]
+        detail["locations"] = [_location_hint(item) for item in note.locations]
 
 
 def _add_development_context(
@@ -202,7 +213,7 @@ def _execution_document(
     for kind, loc in reversed(hints):
         key = (loc.path, loc.symbol)
         if key not in seen:
-            locations.append({"kind": kind, **loc.model_dump(exclude_none=True)})
+            locations.append({"kind": kind, **_location_hint(loc)})
             seen.add(key)
     result["feasibility"] = "\n".join(lines).removesuffix("\r")
     if locations:

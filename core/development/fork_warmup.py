@@ -13,7 +13,15 @@ from core.intent.task_state import MonitoringInterruptedError
 from core.logger import is_request_tracked, log_event
 from core.logger.codex_events import CodexEvents
 
-from .swe_driver import _SOURCE, _exchange, _finish, _open_child, _Session, prepare_fork
+from .swe_driver import (
+    _SOURCE,
+    _WARM_TOOL_FLAGS,
+    _exchange,
+    _finish,
+    _open_child,
+    _Session,
+    prepare_fork,
+)
 from .swe_usage import Sample, TurnMeter, start_meter
 
 
@@ -61,8 +69,7 @@ def isolated_command(command: list[str], home: Path) -> list[str]:
         f"sqlite_home={local}",
         "-c",
         f"log_dir={local}",
-        "--disable",
-        "shell_tool",
+        *_WARM_TOOL_FLAGS,
         "-",
     ]
 

@@ -91,6 +91,33 @@ def test_inspect_code_shares_one_snapshot_and_returns_ordered_evidence(root: Pat
     assert tools.inspect_code(root, "absent", [f"{_MODEL}:absent"]) == ""
 
 
+def test_inspect_code_rechecks_handoff_on_current_snapshot(root: Path) -> None:
+    with patch.object(tools, "read_text", wraps=read_text) as read:
+        text = tools.inspect_code(
+            root, "compute", [f"{_MODEL}:total@99", f"{_API}:compute@6", f"{_API}:moved@1"], _API
+        )
+    assert read.call_count == 2
+    assert f"[1 ok]\n{_API}:1:" in text
+    assert f"[2 ok]\n{_MODEL}:total L2-3\n2: def total" in text
+    assert "[3 ok]\n仅同名文本" in text and "6:         return compute" in text
+    assert text.endswith("[4 empty]")
+    assert not tools.read_batch(root, [f"{_API}:comp@6", f"{_API}:unknown@99"])
+
+
+@pytest.mark.parametrize(
+    "item", ["total@0", "total@1@2", "total@-1", "total()@1", "total@99999999999"]
+)
+def test_invalid_handoff_is_not_a_line_read(root: Path, item: str) -> None:
+    with pytest.raises(ToolError, match="invalid_arguments"):
+        tools.read_batch(root, [f"{_MODEL}:{item}"])
+
+
+@pytest.mark.parametrize("item", ["../other.py:total@1", "backend/config/settings.json:key@1"])
+def test_handoff_cannot_grant_new_paths(root: Path, item: str) -> None:
+    with pytest.raises(ToolError, match="invalid_path"):
+        tools.read_batch(root, [item])
+
+
 def test_inspect_code_limits_and_partial_failures(root: Path) -> None:
     items = [f"{_MODEL}:total", "../forbidden.py"]
     with pytest.raises(ToolError) as failure:

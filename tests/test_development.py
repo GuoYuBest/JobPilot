@@ -512,10 +512,10 @@ def test_plan_locations_follow_the_current_task_without_sharing_verdicts(cli: Mo
     for index, prompt in enumerate(prompts[3:]):
         assert prompt.count("筛选与调用方均需核实。") == 1
         assert prompt.count("src/private-city.py") == 1
-        assert '"kind":"调用","path":"src/service.py","symbol":"list_cities"' in prompt
-        assert '"kind":"用例","path":"tests/test_city.py","symbol":"test_empty"' in prompt
-        assert ('"line":15' in prompt) == (index == 0)
-        assert ('"line":42' in prompt) == (index > 0)
+        assert '"kind":"调用","item":"src/service.py:list_cities"' in prompt
+        assert '"kind":"用例","item":"tests/test_city.py:test_empty@7"' in prompt
+        assert ("CityFilter.match@15" in prompt) == (index == 0)
+        assert ("CityFilter.match@42" in prompt) == (index > 0)
         assert "private-verification" not in prompt
 
 
@@ -563,6 +563,10 @@ def test_workbench_native_tools_are_scoped_to_roles(
         assert ("inspect_code(" in prompt) is active
         assert ("勿换序重发整组" in prompt) is active
         assert ("等齐结果" in prompt) is active
+        assert "无通用 shell" not in prompt
+        planning_only = role is Role.PROJECT_MANAGER and index > int(evaluation)
+        assert ("第二轮集中补缺" in prompt) == (active and not planning_only)
+        assert ("locations[].item" in prompt) == (active and role is not Role.PROJECT_MANAGER)
         if not active:
             assert render_output_schema(IntentDecision, mode="validation") in prompt
         assert ("include_status=true" in prompt) == (active and role is not Role.PROJECT_MANAGER)
@@ -650,6 +654,11 @@ def test_swe_warmup_precedes_planning_and_excludes_private_messages(
     command, _, _, shared, meter = parent.call_args.args
     assert "shell_tool" in command and "--output-schema" not in command
     assert "公共根规则" in shared and "私有开发需求" not in shared and "role_action" not in shared
+    assert "无通用 shell" in shared and "locations[].item" not in shared
+    for call in cli.call_args_list[1:]:
+        text = call.kwargs["prompt"].decode()
+        assert "无通用 shell" in text and "write_stdin" not in text and "独立脚本" not in text
+        assert ("须自行实际运行" in text) == (call.kwargs["events"].role is Role.TEST_ENGINEER)
     assert [m.role for m in meters[:3]] == ["intent", "warmup", "project_manager"]
     assert meter is meters[1] and meter.parts and meter.parts.root_chars > 0
     assert meter.parts.task_chars == meter.parts.role_chars == 0
@@ -2907,7 +2916,7 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
         assert prompt.count("src/private-city.py") == int(index in (5, 6, 7))
         assert ("private-self-check" in prompt) == (index == 5)
         if index in (5, 6, 7):
-            assert "CityFilter.match" in prompt and '"line":42' in prompt
+            assert "src/private-city.py:CityFilter.match@42" in prompt
             assert "list&lt;City&gt; &amp; &lt;/message&gt;" in prompt
             assert "locations 仅作定位线索" in prompt
     assert "src/private-city.py" not in result.model_dump_json()

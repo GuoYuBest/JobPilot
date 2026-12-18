@@ -53,6 +53,7 @@ CLI 和意图识别复用[紧凑契约](../intent/output_schema.py)，以 Pydant
 - [首轮代码片段](source_context.py)只用于已监测、开启标准工具且有[本轮定位](../roles/README.md#工作台本地排序)的工作台角色。复核相同根目录、阶段、可读清单、文件身份和 SHA-256 后，按优先级附带候选和同文件一跳定义。每个符号最多 1200 字符，整段最多 1800 字符。用标准库 `tokenize` 按行省略字符串、注释和长数字，复用工具凭据遮盖。已知私钥标记、不可读、快照变化、解析失败或检测到禁止摘录的表达时不附片段。裁剪片段仅供核查，不能作为授权、完整源码或测试结论。
 - 在原始消息完成预算检查后，复用 LangChain `AIMessage`、`get_buffer_string` 的 XML 转义，将片段置于执行指令之后、历史和任务材料之前。保留原始输入和契约，若已使用历史摘要或附加后超出预算则跳过。片段不写入共享前缀、摘要、持久历史或监测日志。评测中同一项目经理接续拆分任务时可沿用该临时线程的上下文。片段计入 `reference_chars`，无需额外模型请求。见[快照边界](../../tests/test_source_context.py)和[输入预算](../../tests/test_development.py)。
 - 使用 `search_code(query="Invoice", symbol=true, path=["core/models", "tests"])` 一次查询 Python 定义、同名引用行和测试线索。限一个非关键字标识符，`context_lines` 须为 0。仅在指定范围内扫描 Python 文件，不跟随导入或搜索锁文件。同名文本可能来自注释或其他作用域，需独立核实。复用 [AST 索引](../roles/code_index.py)、扫描限制和分段预算。LangChain 的 PythonCodeTextSplitter 无法同时提取限定名、原始行号和同一快照中的同名文本。见[组合检索](symbol_context.py)和[回归用例](../../tests/test_symbol_context.py)。
+- 核对授权后，可把交接的 `locations[].item` 合并给 `inspect_code` 或 `read_batch`。例如 `core/models.py:Invoice.total@42` 优先按当前 Python 定义读取，行号已变仍能定位。无定义时仅在指定行命中末级标识符才返回标为同名文本的邻行，须核实作用域。符号有歧义、解析失败或路径受限时保留错误。复用同一 StructuredTool、快照和整批预算，不自动读取交接中的文件。见[批量核实](../../tests/test_source_tools.py)。
 - 同时查状态和差异时，使用 `git_diff(include_status=true)`。只取得一次可见改动清单，按状态和差异分段，合计最多 4000 字符。可选 `path` 只限定差异。两段均为空时返回空。默认仍只查差异，单查状态用 `git_status`。
 - 查找实现时可用 `search_code(query="def run", path="core", context_lines=2)`。前后各取 0 至 5 行，默认 0。命中行号后用冒号，邻行用短横线，重叠行不重复。沿用扫描预算和原行号，锁文件不扩展邻行。LangChain 的 PythonCodeTextSplitter 按语法切分，不能直接给出精确的命中行窗口。
 - [验证工具](check_tools.py)的 `path` 接受单值或 1 至 8 项数组。pytest 限测试文件或节点，Ruff、mypy 限 Python 文件。逐项校验整批后按规范路径去重，同类目标用一个进程，整批沿用 90 秒与 512 KiB 输出限制。需要隔离的目标分开调用。多目标 pytest 复用锁定版的重叠选择器处理，并用 `-rfEp` 短摘要核对通过数和每个目标的通过记录。缺少证据或某一目标全部跳过均报失败。单目标沿用原摘要规则。
@@ -85,6 +86,8 @@ Windows 角色用 `Test-Path -LiteralPath ... -PathType Leaf` 核实未知文件
 复用 LangChain `HumanMessage`、`get_buffer_string`、现有 Pydantic 输出契约生成和只读会话驱动。LangChain 结果缓存无法区分 CLI 子会话的累计用量，故沿用 `TurnMeter` 以父轮为基线，分别与两个分支的末次用量交叉核对。比较子轮缓存输入和父轮输入时单列预热成本，单次命中不能证明多角色整体节省。模拟步骤见[回环测试](../../tests/test_swe_cache.py)。
 
 ### 工作台分叉
+
+仅 `--warm-fork` 的子角色与父会话统一关闭 CLI 通用 shell，避免分叉时在历史尾部重复注入原生工具声明。保留原生补丁、按角色授权的标准读查、测试和检查动作。不能执行任意脚本，现有动作无法验证时如实报告缺口。普通工作台、冷分叉及直连配置不变。LangChain 消息和工具回调无法设置 CLI 内建工具，故由[会话驱动](swe_driver.py)统一传递参数，[离线回环](../../tests/test_swe_cache.py)同时检查父轮声明与子轮追加段。
 
 新工作台评测可选 `--warm-fork`。意图识别完成后，首次只读规划仅将已核验的公共前缀交给[公共预热](fork_warmup.py)，用禁用 shell 的只读会话完成一轮固定的布尔确认。不传题目、角色资料、工作计划或角色回执，不接受工具调用。核实父轮完成事件后，重新绑定历史摘要，才允许各角色从同一份已完成历史独立分叉。预热失败、监测中断或历史变化时停止，不回退到冷分叉。显式开关只影响本次评测，原独立探针也复用这条确认路径。
 
@@ -327,6 +330,8 @@ print(result.status, result.roles, result.message)
 [路由状态](../intent/README.md#结果与边界)中 `routed` 说明角色已答复，执行请求还要求所有角色报告完成。CLI 退出码为零不足以证明改动已落盘。执行时通过 `--output-schema` 约束回执，权限不足时应说明具体原因和建议，返回 `unavailable`。执行失败、通道故障或回执不完整返回 `error`，可能已产生部分改动，先核查工作区，禁止自动重试。以上两种异常状态的项目命令退出码为 1。
 
 ### 减少重复检索
+
+简单任务建议首轮一次发出独立查询，第二轮集中核对缺口。优先用已知位置合查实现、调用和测试。截断、版本变化、冲突或验收缺口可继续补查。此目标不设硬上限，修改、自检、独立测试和只读审查各自保留。
 
 开发与修复通过[交接回执](../intent/README.md#执行回执)提交代码位置和接口信息。复用 Pydantic 序列化契约、同一任务的回执及 LangChain `AIMessage`，仅把本步骤需要的线索作为不可信参考材料，原有上下文预算包含这些内容。输入中的位置不会扩大文档检索范围，不进入公共前缀、工具参数或日志。LangChain 消息历史无法按开发项区分返修版本与独立验证可见范围，因此由编排层选择本轮信息，无需额外文件加载、模型调用或共享会话。见[回执校验](../../tests/test_work_plan.py)和[交接与中断恢复测试](../../tests/test_development.py)。
 

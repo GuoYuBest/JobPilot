@@ -5,6 +5,7 @@ import re
 
 from langchain_text_splitters import ExperimentalMarkdownSyntaxTextSplitter
 
+from .project_ranking import select_test_guide
 from .section_retriever import split_sections
 
 _TEST_SECTIONS = {
@@ -186,24 +187,42 @@ _MONITOR_WEB = (
     "核对事件分组、跨角色工具配对、状态、用量与类型。暂停接收时向临时日志追加结束记录，"
     "恢复后应无遗漏和重复。"
 )
-_TEST_GUIDES = {
-    "b6947ccc4153097e9a554e007fc96b146ca86028167c70a4b9ffbdf695ab36c4": _TEMP_GUIDE,
-    "7525bf7270de175518ad2e91c7fcadbea5c94bfc9796585930de73972eceb145": _TEMP_GUIDE,
-    "83a56c43a076dd6abf5e078e374e2ecfe91496ba4557ddaec696320e780e987d": (
-        "test_assistance.py、test_assist_api.py、test_local_summary.py 用模拟响应，桌面验收 Q19。"
-        + _MONITOR_GUIDE
-        + "test_quiz_api.py 用临时 SQLite 验证导入、补齐、冲突、互斥、恢复、历史对比。"
-        "test_quiz_eval.py 查八套题、规则分及离线 SDK。test_judge_eval.py、test_judge_store.py "
-        "模拟评审核对输入隔离、证据和原子写入。保留 test_question_bank.py，验收 Q10–Q18、Q20。\n"
-        + _MONITOR_WEB
-    ),
-    "a65a05f3cc25a29d257fcb09c8c568e3075000e9283c89657204f5b67f348e0f": (
+
+
+def _legacy_monitor_topics(*, has_task_sets: bool) -> tuple[str, ...]:
+    extra = (
+        "检查内置题库补齐、按库保留最近结果、八套任务集场景分布及标准答案和开放题交叉误判。"
+        if has_task_sets
+        else ""
+    )
+    last_case = "Q17" if has_task_sets else "Q16"
+    return (
         _MONITOR_GUIDE + "用独立临时目录。uv run --locked --no-cache python -m pytest "
-        "tests/test_langsmith_eval.py tests/test_evaluation.py，无需真实模型、密钥或上传。\n"
-        "用虚构题目、临时 SQLite 和模拟答复验导入、冲突、互斥、中断恢复、评分、输入隔离、"
+        "tests/test_langsmith_eval.py tests/test_evaluation.py，无需真实模型、密钥或上传。\n",
+        f"{extra}用虚构题目、临时 SQLite 和模拟答复验导入、冲突、互斥、中断恢复、评分、输入隔离、"
         "离线 SDK 和旧题库接口，无需下载模型或题库。uv run --locked python -m pytest "
         "tests/test_quiz_api.py tests/test_quiz_eval.py tests/test_question_bank.py 和 "
-        "npm --prefix core/monitor/frontend test，桌面验收 Q10–Q16。\n" + _MONITOR_WEB
+        f"npm --prefix core/monitor/frontend test，桌面验收 Q10–{last_case}。\n",
+        _MONITOR_WEB,
+    )
+
+
+_TEST_GUIDES = {
+    "b6947ccc4153097e9a554e007fc96b146ca86028167c70a4b9ffbdf695ab36c4": (_TEMP_GUIDE,),
+    "7525bf7270de175518ad2e91c7fcadbea5c94bfc9796585930de73972eceb145": (_TEMP_GUIDE,),
+    "83a56c43a076dd6abf5e078e374e2ecfe91496ba4557ddaec696320e780e987d": (
+        "test_assistance.py、test_assist_api.py、test_local_summary.py 用模拟响应，桌面验收 Q19。",
+        _MONITOR_GUIDE,
+        "test_quiz_api.py 用临时 SQLite 验证导入、补齐、冲突、互斥、恢复、历史对比。"
+        "test_quiz_eval.py 查八套题、规则分及离线 SDK。test_judge_eval.py、test_judge_store.py "
+        "模拟评审核对输入隔离、证据和原子写入。保留 test_question_bank.py，验收 Q10–Q18、Q20。\n",
+        _MONITOR_WEB,
+    ),
+    "a65a05f3cc25a29d257fcb09c8c568e3075000e9283c89657204f5b67f348e0f": (
+        _legacy_monitor_topics(has_task_sets=False)
+    ),
+    "b2725e4b90151ed087893e2df637f199ecfa1d8a04bd55bcd3c2ce0330562259": (
+        _legacy_monitor_topics(has_task_sets=True)
     ),
 }
 
@@ -234,8 +253,9 @@ def compact_test_guide(text: str, query: str) -> str:
     parts = []
     for section in split_sections(text, keep_first_level=True):
         title = section.titles[0] if section.titles else ""
-        brief = _TEST_GUIDES.get(_section_digest(section.text))
-        if brief and title and title not in query:
+        topics = _TEST_GUIDES.get(_section_digest(section.text))
+        if topics and title and title not in query:
+            brief = topics[0] if len(topics) == 1 else select_test_guide(query, topics)
             parts.append(f"## {title}\n\n{brief}\n\n")
         else:
             parts.append(section.text)

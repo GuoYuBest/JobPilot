@@ -76,12 +76,15 @@ def _summarize(body: dict[str, Any]) -> dict[str, bytes]:
     schema = body["text"]["format"].get("schema", {})
     if schema.get("title") == "RoleReply":
         _check_branches(schema)
+    declarations = json.dumps(items[0]["tools"])
     groups = {
         "key": body["prompt_cache_key"],
         "format": body["text"]["format"],
         "tools": items[0]["tools"],
         "settings": [body["model"], body["reasoning"], body["parallel_tool_calls"]],
-        "has_action": "jobpilot__role_action" in json.dumps(items[0]["tools"]),
+        "has_action": "jobpilot__role_action" in declarations,
+        "has_shell": "write_stdin" in declarations,
+        "has_patch": "apply_patch" in declarations,
     }
     for index, item in enumerate(items[1:], 1):
         if item.get("type") == "additional_tools":
@@ -421,6 +424,7 @@ def test_workbench_warm_fork_preserves_parent_and_counts_only_new_tokens(tmp_pat
     ):
         root, command = _probe_command(server, False)
         assert swe_driver.needs_warmup()
+        assert swe_driver.warm_fork_enabled()
         fork_warmup.warm_workbench(
             command,
             root,
@@ -431,9 +435,12 @@ def test_workbench_warm_fork_preserves_parent_and_counts_only_new_tokens(tmp_pat
             timeout=15,
         )
         assert not swe_driver.needs_warmup()
+        assert swe_driver.warm_fork_enabled()
         requested.assert_called_once()
         assert meters[0].parts and meters[0].parts.root_chars == 4
         parent = incoming.get_nowait()
+        assert parent["has_shell"] == _digest(False)
+        assert parent["has_patch"] == parent["has_action"] == _digest(True)
         for role, contract, write, phase in profiles:
             root, command = _probe_command(server, write)
             schema = tmp_path / "schema.json"
@@ -455,6 +462,8 @@ def test_workbench_warm_fork_preserves_parent_and_counts_only_new_tokens(tmp_pat
             )
             data = incoming.get_nowait()
             assert all(data.get(k) == v for k, v in parent.items() if k != "format")
+            # 只比较首段无法发现 CLI 在父轮回复之后再附加一次工具定义。
+            assert not any(k.startswith("tools_") for k in data)
             assert any(k.startswith("assistant_") for k in data)
             marker = _digest([{"type": "input_text", "text": private}])
             assert marker in data.values()
@@ -469,6 +478,7 @@ def test_workbench_warm_fork_preserves_parent_and_counts_only_new_tokens(tmp_pat
             if event.args[0] == "turn.completed"
         ]
         assert counts == [5000] + [5100] * 5
+    assert not swe_driver.warm_fork_enabled()
     assert not list((tmp_path / "JobPilot").iterdir())
 
 
@@ -547,6 +557,7 @@ def test_forked_roles_share_prefix_but_not_turns(
             )
             children.add(result["child"])
             keys.add(result["key"])
+            assert result["has_shell"] == _digest(True)
             # 按真实传输顺序核对到公共消息为止的前缀，后续允许沙箱变更通知。
             items = [(k, v) for k, v in result.items() if k.startswith(("user_", "developer_"))]
             marker = _digest([{"type": "input_text", "text": "shared "}])

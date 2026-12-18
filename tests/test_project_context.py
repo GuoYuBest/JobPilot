@@ -8,6 +8,7 @@ from langchain_core.runnables.config import set_config_context
 
 from core.roles import ProjectContext, Role, get_agent
 from core.roles.project_context import load_project_context
+from core.roles.project_ranking import retrieval_session
 
 
 def test_role_defaults_and_explicit_document_selection(tmp_path: Path) -> None:
@@ -444,6 +445,59 @@ def test_workbench_keeps_references_from_required_sections(workbench_root: Path)
     explicit = context.model_copy(update={"include_acceptance": True})
     docs = load_project_context(Role.PROJECT_MANAGER, explicit, query="核实天气预报")
     assert "虚构质量用例" in docs
+
+
+@pytest.mark.parametrize(
+    ("module", "expected", "unrelated"),
+    (
+        ("quiz_service", "test_quiz_eval.py", "test_assist_api.py"),
+        ("assist_models", "test_assist_api.py", "test_quiz_eval.py"),
+    ),
+)
+def test_workbench_loads_only_verified_test_topic(
+    workbench_root: Path, module: str, expected: str, unrelated: str
+) -> None:
+    context = ProjectContext(root=workbench_root, workbench=True)
+    guide = workbench_root / "tests/README.md"
+    source = Path(__file__).with_name("README.md").read_text("utf-8")
+    guide.write_text(source, encoding="utf-8", newline="\r\n")
+    role = Role.TEST_ENGINEER
+    query = f"修改 core/monitor/backend/{module}.py，核对版本校验"
+    with retrieval_session(query, "static"):
+        focused = load_project_context(role, context, query=query)
+        for marker in (
+            expected,
+            "通用检查命令",
+            "测试临时目录",
+            "禁止真实外发",
+            "虚构质量用例",
+            "保留子场景",
+        ):
+            assert marker in focused
+        assert unrelated not in focused
+        criteria = query + "\n全部用例通过，重复输入应失败"
+        assert unrelated not in load_project_context(role, context, query=criteria)
+        for extra in (
+            "，并运行前端验证",
+            "，检查 Q01",
+            "，关联 test_evaluation.py",
+            "，记录基线",
+            "，运行全部测试",
+        ):
+            complete = load_project_context(role, context, query=query + extra)
+            assert unrelated in complete and expected in complete
+        assert len(focused) + 500 < len(complete)
+        assert "真实 SDK" in load_project_context(role, context, query=query + " tests/README.md")
+        changed = source.replace("## 监测接口与前端", "## 监测接口与前端\n\n新增强制条件。")
+        guide.write_text(changed, encoding="utf-8")
+        assert "新增强制条件" in load_project_context(role, context, query=query)
+    guide.write_text(source, encoding="utf-8")
+    for mode, other in (
+        ("rules", "，检查监测"),
+        ("static", "，修改 core/monitor/backend/evaluation.py"),
+    ):
+        with retrieval_session(query + other, mode):
+            assert unrelated in load_project_context(role, context, query=query + other)
 
 
 def test_workbench_missing_architecture_and_untrusted_sections(workbench_root: Path) -> None:

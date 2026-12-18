@@ -157,8 +157,8 @@ def test_plan_location_deduplication_keeps_caller_and_other_paths() -> None:
     data = _execution_document(doc, {})
     assert data["feasibility"] == "不修改存储"
     assert data["locations"] == [
-        {"kind": "实现", "path": "a.py", "symbol": "find", "line": 14},
-        {"kind": "调用", "path": "b.py", "symbol": "find"},
+        {"kind": "实现", "item": "a.py:find@14"},
+        {"kind": "调用", "item": "b.py:find"},
     ]
     assert doc.feasibility == text
 

@@ -222,3 +222,34 @@ def is_workbench_only() -> bool:
         if _WORKBENCH.search(clause) and (_NEGATIVE.search(clause) or not _TARGET.search(clause)):
             return False
     return True
+
+
+def select_test_guide(query: str, topics: tuple[str, ...]) -> str:
+    """仅在本轮明确指定单个监测后端文件、对应唯一测试主题时精简默认说明。"""
+    ranking = _scope.get()
+    complete = "".join(topics)
+    if ranking is None or ranking.mode not in ("static", "gemma_code") or not is_workbench_only():
+        return complete
+    source = ranking.text.replace("\\", "/").casefold()
+    paths = re.findall(r"\bcore/monitor/backend/([a-z][a-z0-9_]*)\.py\b", source, re.ASCII)
+    if (
+        len(paths) != 1
+        or set(_FILENAME.findall(query.casefold())) != set(paths)
+        or re.search(
+            r"\b[a-z]\d{2,}|#|前端|全量|全部测试|完整测试|所有测试|监测接口|工作流",
+            query,
+            re.I | re.A,
+        )
+    ):
+        return complete
+    # 复用排序器的文件词项。任务材料只能阻止缩写，不能指定新的主题或读取来源。
+    words = _words(paths[0])
+    matched = [topic for topic in topics if words & _words(" ".join(_FILENAME.findall(topic)))]
+    if len(matched) != 1:
+        return complete
+    other = "".join(topic for topic in topics if topic != matched[0])
+    # 通用变更与检查用语只在此处忽略，仍参与原始章节排序。
+    general = {"版本", "核对", "类型", "状态", "通过", "失败", "重复", "全部"}
+    if (_words(query) - general) & (_words(other) - _words(matched[0])):
+        return complete
+    return matched[0]
