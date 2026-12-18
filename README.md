@@ -37,6 +37,7 @@ JobPilot 是面向个人求职者的 Web 项目。前端使用 TypeScript，后�
 | 文档 | 解决的问题 |
 | --- | --- |
 | [系统架构](ARCHITECTURE.md) | 前后端如何分工，哪些模块能调用模型或访问平台 |
+| [工作台新目录](workbench/README.md) | 新增工作台模块放在哪里，各自负责什么。当前运行入口仍在 [core/](core/README.md) |
 | [岗位收集](docs/01-job-collection.md) | 如何找全、去重、更新和识别不确定信息 |
 | [问候词生成](docs/02-greeting-generation.md) | 如何选择项目证据、生成多份草稿并控制发送 |
 | [一键投递](docs/03-one-click-apply.md) | 一次点击做哪些事，失败或卡住时如何恢复 |

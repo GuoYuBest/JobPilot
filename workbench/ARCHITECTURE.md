@@ -1,0 +1,19 @@
+# 工作台目录架构
+
+[目录导航](README.md) · [现行架构](../core/ARCHITECTURE.md) · [项目规则](../AGENTS.md)
+
+## 目标分工
+
+[工作流](workflow/README.md)按宿主核准的任务范围安排[角色](agents/README.md)。角色启动前，[代码检索](retrieval/README.md)提供候选位置和缺口，[任务上下文](context/README.md)按权限、版本和预算选择可用资料。角色需要补查时，通过[工具](tools/README.md)核验当前源码。
+
+[模型接入](models/README.md)统一对接供应商。[配置](config/README.md)提供经校验的运行参数，[开发日志](logger/README.md)按请求记录脱敏事件。[监测台](monitor/README.md)展示执行过程和[评测](evaluation/README.md)结果。人工决策由后端在原任务上核验。
+
+## 与现有实现的关系
+
+- 新增工作台能力优先放入本目录。求职业务继续使用根目录的 `backend/` 和 `frontend/`。
+- 迁移时按模块核对现有调用方、权限范围、测试和启动入口，复用已有实现，避免新旧两套逻辑同时维护。
+- 当前运行入口、配置和工具的文件访问范围保持不变。新增目录本身不授予工作台读取或修改其中内容的权限。
+
+## 首次接入代码时
+
+当前 [pytest 与 mypy 配置](../pyproject.toml)、[Ruff 检查命令](../tests/README.md)、[工具路径清单](../core/development/tool_scope.py)和[代码定位范围](../core/roles/code_search.py)均未覆盖 `workbench/`。加入源码和测试时同步核对检查范围。涉及工作台自主检索时，按角色和任务授权核对可读文件，保留隐藏测试与敏感配置的隔离。
