@@ -18,7 +18,6 @@ class Symbol:
     refs: frozenset[str] = frozenset()
     # 只标明调用表达式的目标，不将类型注解、赋值、回调传参当作调用。
     calls: frozenset[str] = frozenset()
-    is_python_class: bool = False
 
 
 type Definition = ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef
@@ -187,7 +186,6 @@ def parse_symbols(
                 f"{key} {signature} {doc}".strip(),
                 frozenset(refs),
                 frozenset(calls & refs),
-                is_python_class=isinstance(node, ast.ClassDef),
             )
         return used
 

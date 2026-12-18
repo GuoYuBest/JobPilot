@@ -10,8 +10,6 @@
 
 [工具](../workbench/workflow/README.md#固定组合与复用边界)离线回归用 `uv run --locked pytest tests -k tool`。
 
-[源码行测试](test_source_lines.py)验证配置、枚举、字段覆盖及未知字面量边界。[快照测试](test_source_context.py)验证变动定位、权限和字符预算。
-
 ## 测试临时目录
 
 Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。优先 `output/temp/`，拒写时用 `output/tests/`。随机创建并移除空目录探测权限，避免将拒写当作重名反复尝试。用 `pytest.MonkeyPatch` 让本次 pytest 随机目录内的新目录继承父权限，避免 Python 仅属主权限阻止受限进程读写自建数据。退出还原，不改既有文件、角色权限或用户配置。用 `-p no:cacheprovider` 避免缓存写入。

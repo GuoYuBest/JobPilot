@@ -57,7 +57,6 @@ class _SourceCatalog:
     excluded: set[str]
     has_tracked_lock: bool
     tracked: frozenset[str]
-    untracked: frozenset[str]
 
 
 _catalog: ContextVar[dict[Path, _SourceCatalog] | None] = ContextVar("tool_catalog", default=None)
@@ -220,10 +219,7 @@ def _sources(root: Path) -> _SourceCatalog:
     names = {entry[2:] for entry in entries}
     files = {name: root / name for name in names if _allowed(name) and _is_file(root / name)}
     tracked = frozenset(name for name in files if f"H {name}" in entries)
-    untracked = frozenset(name for name in files if f"? {name}" in entries)
-    sources = _SourceCatalog(
-        files, names - files.keys(), "H uv.lock" in entries, tracked, untracked
-    )
+    sources = _SourceCatalog(files, names - files.keys(), "H uv.lock" in entries, tracked)
     if cache is not None:
         cache[root] = sources
     return sources
@@ -232,45 +228,6 @@ def _sources(root: Path) -> _SourceCatalog:
 def list_sources(root: Path, *, tracked_only: bool = False) -> list[str]:
     catalog = _sources(root)
     return sorted(catalog.tracked if tracked_only else catalog.files)
-
-
-def initial_test_paths(root: Path) -> frozenset[str] | None:
-    """开发前仅登记名称。忽略规则可能变化，已有文件一律排除，清单不可靠时禁用新增预读。"""
-    catalog = (_catalog.get() or {}).get(root)
-    if catalog is None:
-        return None
-    existing = {
-        name.casefold()
-        for name in catalog.files.keys() | catalog.excluded
-        if name.casefold().startswith("tests/")
-    }
-    directory = root / "tests"
-    try:
-        try:
-            info = directory.lstat()
-        except FileNotFoundError:
-            return frozenset(existing)
-        if (
-            not stat.S_ISDIR(info.st_mode)
-            or directory.is_junction()
-            or directory.resolve() != directory
-        ):
-            return None
-        with os.scandir(directory) as entries:
-            for index, entry in enumerate(entries):
-                if index >= 10000:
-                    return None
-                existing.add("tests/" + entry.name.casefold())
-        if not os.path.samestat(info, directory.lstat()):
-            return None
-    except OSError:
-        return None
-    return frozenset(existing)
-
-
-def untracked_sources(root: Path) -> frozenset[str]:
-    """仅返回 Git 明确标记为未跟踪且已通过工具清单检查的文件。"""
-    return _sources(root).untracked
 
 
 def _summarize_versions(raw: bytes) -> str:

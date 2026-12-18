@@ -15,21 +15,11 @@ from workbench.retrieval import CodeRetriever, RetrievalRequest, RetrievalResult
 from workbench.retrieval.code_index import Symbol, parse_symbols
 from workbench.retrieval.code_search import _SOURCE as _ROLE_SOURCE
 from workbench.retrieval.code_search import _overlap
-from workbench.retrieval.index import is_test_case
 from workbench.retrieval.project_ranking import _scope
 from workbench.retrieval.query import SOURCE_PATH, can_discover
 from workbench.tools.file_snapshot import read_snapshot
 
-from .tool_plan import _parse_location
-from .tool_scope import (
-    PRIVATE_KEY,
-    ToolError,
-    initial_test_paths,
-    list_sources,
-    require_source,
-    source_scope,
-    untracked_sources,
-)
+from .tool_scope import PRIVATE_KEY, ToolError, list_sources, source_scope
 
 _public_task: ContextVar[tuple[Path, str, str] | None] = ContextVar("public_task", default=None)
 # 固定题面中的字段类型约束，只匹配到类型名。并列的限制仍交给范围检查。
@@ -92,53 +82,25 @@ _ROLE_ORDER = {
 }
 
 
-def _eligible(name: str, include_frontend: bool) -> bool:
-    stem = Path(name).stem.lower()
-    if (
-        "hidden" in name.lower()
-        or "code_cases" in stem
-        or re.search(r"(?:^|[._-])swe(?:[._-]|$)", stem)
-    ):
-        return False
-    if include_frontend and _FRONTEND.fullmatch(name):
-        return True
-    return bool(_SOURCE.fullmatch(name)) and (
-        name.startswith("workbench/evaluation/")
-        or not re.search(r"(?:^|_)eval", stem)
-        or stem in {"quiz_eval", "test_quiz_eval"}
-    )
-
-
 def _catalog(root: Path, include_frontend: bool) -> list[str]:
-    return [
-        name for name in list_sources(root, tracked_only=True) if _eligible(name, include_frontend)
-    ]
-
-
-def _new_tests(root: Path, paths: set[str], development: tuple[str, ...]) -> dict[str, str]:
-    """仅从本次新增的公开测试中核对开发交接。结果不进通用索引和排序缓存。"""
-    tests: dict[str, str] = {}
-    attempted: set[str] = set()
-    for item in development:
-        if len(attempted) == 3:
-            break
-        location = _parse_location(item)
-        if not location or not location.symbol.rsplit(".", 1)[-1].startswith("test_"):
-            continue
-        name = location.path
+    approved = []
+    for name in list_sources(root, tracked_only=True):
+        stem = Path(name).stem.lower()
         if (
-            name not in paths
-            or name in attempted
-            or not name.startswith("tests/test_")
-            or not _eligible(name, False)
+            "hidden" in name.lower()
+            or "code_cases" in stem
+            or re.search(r"(?:^|[._-])swe(?:[._-]|$)", stem)
         ):
             continue
-        attempted.add(name)
-        raw = read_snapshot(require_source(root, name), 256 * 1024)
-        text = raw.decode("utf-8-sig")
-        if not PRIVATE_KEY.search(text) and "\0" not in text:
-            tests[name] = text
-    return tests
+        if include_frontend and _FRONTEND.fullmatch(name):
+            approved.append(name)
+        elif _SOURCE.fullmatch(name) and (
+            name.startswith("workbench/evaluation/")
+            or not re.search(r"(?:^|_)eval", stem)
+            or stem in {"quiz_eval", "test_quiz_eval"}
+        ):
+            approved.append(name)
+    return approved
 
 
 def load_sources(root: Path, *, include_frontend: bool = True) -> dict[str, str]:
@@ -211,8 +173,6 @@ def _prepare_evidence(
     budget: int,
     excerpts: list[Symbol] | None,
     role: Role,
-    locations: tuple[str, ...],
-    new_tests: dict[str, str],
 ) -> str:
     if excerpts is None or result.status not in ("found", "partial"):
         return _describe(result, budget, role)
@@ -245,49 +205,19 @@ def _prepare_evidence(
     if "definition" not in selected:
         return _describe(result, budget, role)
     snippets = list(selected.values())
-    # 只在授权内存快照中解析交接符号。位置只参与排序，行号不能替代唯一的限定名。
-    handed: dict[str, Symbol] = {}
-    for item in locations:
-        loc = _parse_location(item)
-        if not loc or not loc.path.endswith(".py"):
-            continue
-        path = loc.path
-        key = f"{path}:{loc.symbol}"
-        if len(key) > 150 or key in handed:
-            continue
-        if path not in parsed:
-            if path in new_tests:
-                text = new_tests[path]
-            elif path in sources and path in result.searched:
-                text = sources[path]
-            else:
-                continue
-            try:
-                parsed[path] = parse_symbols(path, text)
-            except (SyntaxError, ValueError, RecursionError):
-                parsed[path] = {}
-        symbol = parsed[path].get(key)
-        if symbol and (
-            path not in new_tests or (not symbol.is_python_class and is_test_case(symbol))
-        ):
-            handed[key] = symbol
     # 开发只从当前定义所在文件已解析的绑定补一跳依赖，绝不沿导入读取其他文件。
     if role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER):
         primary = selected["definition"]
         local = parsed[primary.name.partition(":")[0]]
-        for dependency in local.values():
+        for item in local.values():
             if (
-                dependency.name in primary.refs
-                and len(dependency.name) <= 150
-                and not any(_overlap(dependency, other) for other in snippets)
+                item.name in primary.refs
+                and len(item.name) <= 150
+                and not any(_overlap(item, other) for other in snippets)
             ):
-                snippets.insert(1, dependency)
+                snippets.insert(1, item)
                 break
-    # 新用例没有通用索引坐标。优先保留实际目标和交接，再按角色补充普通候选。
-    ordered = sorted(handed.values(), key=lambda s: s.name.partition(":")[0] not in new_tests)
-    excerpts.extend([snippets[0], *ordered, *snippets[1:3]])
-    if ordered:
-        return _describe(result, min(260, budget), role, tuple(ordered))
+    excerpts.extend(snippets[:3])
     limit = 700 if role is Role.PROJECT_MANAGER else 400
     return _describe(result, min(limit, budget), role, tuple(selected.values()))
 
@@ -300,8 +230,6 @@ def discover_code(
     budget: int = 1600,
     has_candidates: bool = False,
     excerpts: list[Symbol] | None = None,
-    locations: tuple[str, ...] = (),
-    development: tuple[str, ...] = (),
 ) -> str:
     """仅由已受监测的标准工具角色调用。按调度复用坐标，重新核对可读清单与内容。"""
     ranking = _scope.get()
@@ -328,10 +256,6 @@ def discover_code(
     elif not can_discover(task):
         return ""
     start = perf_counter()
-    if phase == "document":
-        locations = ()
-    locations = tuple(item for item in locations[:24] if isinstance(item, str))
-    development = tuple(item for item in development[:24] if item in locations)
     with ranking.lock:
         try:
             with source_scope():
@@ -345,62 +269,25 @@ def discover_code(
                     not any(name == p or name.endswith("/" + p) for name in sources) for p in paths
                 ):
                     return "点名文件无法取得可读快照，请按原权限核实。"
-                new_tests: dict[str, str] = {}
-                if (
-                    root not in ranking.initial_tests
-                    and phase == "task"
-                    and role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER)
-                ):
-                    ranking.initial_tests[root] = initial_test_paths(root)
-                existing = ranking.initial_tests.get(root)
-                if (
-                    existing is not None
-                    and development
-                    and (phase, role)
-                    in (("test", Role.TEST_ENGINEER), ("review", Role.CODE_REVIEWER))
-                ):
-                    paths_added = {
-                        p
-                        for p in untracked_sources(root)
-                        if p.startswith("tests/test_") and p.casefold() not in existing
-                    }
-                    new_tests = _new_tests(root, paths_added, development)
             stamp = _fingerprint(root, sources)
             previous = ranking.discovery
-            cached = previous is not None and previous[0] == stamp
-            if previous and cached:
-                result = previous[1]
-            else:
-                request = RetrievalRequest(
-                    role=role.value,
-                    task=task,
-                    scope=tuple(sources),
-                    use_gemma=(
-                        ranking.mode == "gemma_code"
-                        and public is None
-                        and previous is None
-                        and ranking.code_selection is None
-                    ),
-                )
-                result = CodeRetriever(sources).retrieve(request)
-            with source_scope():
-                if not cached and _fingerprint(root, load_sources(root)) != stamp:
-                    raise ToolError("snapshot_changed")
-                if new_tests:
-                    current = untracked_sources(root).intersection(new_tests)
-                    if _new_tests(root, set(current), development) != new_tests:
-                        raise ToolError("snapshot_changed")
-            if new_tests:
-                locations = tuple(
-                    item
-                    for item in locations
-                    if item in development or item.partition(":")[0] not in new_tests
-                )
-            evidence = _prepare_evidence(
-                result, sources, budget, excerpts, role, locations, new_tests
+            if previous and previous[0] == stamp:
+                return _prepare_evidence(previous[1], sources, budget, excerpts, role)
+            request = RetrievalRequest(
+                role=role.value,
+                task=task,
+                scope=tuple(sources),
+                use_gemma=(
+                    ranking.mode == "gemma_code"
+                    and public is None
+                    and previous is None
+                    and ranking.code_selection is None
+                ),
             )
-            if cached:
-                return evidence
+            result = CodeRetriever(sources).retrieve(request)
+            if _fingerprint(root, load_sources(root)) != stamp:
+                raise ToolError("snapshot_changed")
+            evidence = _prepare_evidence(result, sources, budget, excerpts, role)
             ranking.discovery = stamp, result
         except (OSError, ToolError, ValueError, RuntimeError, SyntaxError, OverflowError):
             log_event(
