@@ -16,7 +16,7 @@ from backend.config import DevelopmentSettings
 from workbench.agents import Role
 from workbench.logger import is_current_request
 
-from .codex_model import CodexChatModel
+from .codex_model import CodexChatModel, in_evaluation
 from .gemma_agent import run_gemma
 
 type AgentProvider = Literal["codex", "gemma"]
@@ -68,4 +68,8 @@ class AgentModel(BaseChatModel):
             return self.codex._generate(messages, stop, run_manager, **kwargs)
         if stop or kwargs or self.cache is not False:
             raise ValueError("不支持的本机 Agent 参数")
+        if in_evaluation():
+            from workbench.evaluation.gp_agent import run_gp_role
+
+            return run_gp_role(self.settings, self.role, request_id, messages)
         return run_gemma(self.settings, self.role, request_id, messages, test_targets)

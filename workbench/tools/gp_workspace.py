@@ -1,0 +1,417 @@
+"""GP-001 一次作答的固定源码、测试、受限替换和沙箱验证。"""
+
+import ast
+import os
+import re
+from collections.abc import Callable
+from difflib import unified_diff
+from pathlib import Path
+from tempfile import NamedTemporaryFile, gettempdir
+
+from workbench.models.codex_model import evaluation_root
+
+from . import agent_tools
+from .file_snapshot import read_snapshot
+from .tool_reply import decode_reply
+from .tool_scope import require_repository
+
+_MODULE = "workbench.monitor.backend.quiz_models"
+_SOURCE = _MODULE.replace(".", "/") + ".py"
+_NEW = "tests/test_gp_run.py"
+_PUBLIC = "tests/test_quiz_eval.py"
+_CASE = "test_only_questions_reach_model_and_no_telemetry"
+_TARGETS = (_NEW, f"{_PUBLIC}::{_CASE}")
+_SAMPLE = "tests/test_quiz_api.py"
+_LIMIT = 64 * 1024
+_PAYLOAD = """
+def _payload(**changes: object) -> dict[str, object]:
+    data = _evaluate(_library().banks[0], 1, [].append).model_dump(exclude_unset=True)
+    data.update(id="current")
+    data.update(changes)
+    return data
+"""
+_IMPORTS = {
+    _MODULE: {"Dataset", "Library", "Question", "Result", "Run", "Identifier", "score_answer"},
+    "pydantic": {"ValidationError"},
+    "pytest": {"raises", "mark", "fixture"},
+    "typing": {"Any", "Callable"},
+    "collections.abc": {"Callable"},
+    "datetime": {"datetime", "timedelta", "timezone", "UTC"},
+    "uuid": {"uuid4"},
+    "json": {"loads", "dumps"},
+    "copy": {"deepcopy"},
+    "__future__": {"annotations"},
+}
+_CALLS = set(
+    "Field model_validator field_validator datetime timedelta fromisoformat utcoffset ValueError "
+    "TypeError len all any isinstance issubclass type int str bool float list tuple dict set range "
+    "enumerate zip min max sum sorted strip lower upper casefold fullmatch match search "
+    "replace split startswith endswith".split()
+)
+_TEST_CALLS = set(
+    "Run Result Question Library Dataset score_answer raises parametrize fixture uuid4 loads dumps "
+    "deepcopy copy update pop get items values keys errors append extend model_dump progress "
+    "model_dump_json model_validate model_validate_json model_copy isoformat now".split()
+)
+_BLOCKED = set(
+    "Path open exec eval compile globals locals getattr setattr delattr vars input help "
+    "breakpoint exit quit initial_library".split()
+)
+
+
+class GPTestFailure(RuntimeError):  # noqa: N818
+    """只有沙箱中已确认的用例失败可以交回开发角色。"""
+
+
+def _parse(code: str) -> ast.Module:
+    if not code or len(code) > 16000 or re.search(r"(?m)^[ \t]*#.*coding[:=]", code):
+        raise ValueError("第1行 代码为空、超长或指定了编码")
+    try:
+        tree = ast.parse(code)
+        compile(tree, "<gp>", "exec")
+        return tree
+    except SyntaxError as exc:
+        category = "缩进" if isinstance(exc, IndentationError) else "语法"
+        raise ValueError(f"第{exc.lineno or 1}行 {category}错误") from None
+    except (RecursionError, ValueError, OverflowError):
+        raise ValueError("第1行 代码语法无效") from None
+
+
+def _run_node(tree: ast.Module) -> ast.ClassDef:
+    runs = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Run"]
+    if len(runs) != 1:
+        raise ValueError("需要唯一的 Run 类")
+    node = runs[0]
+    match node:
+        case ast.ClassDef(
+            bases=[ast.Name(id="_Record")], keywords=[], decorator_list=[], type_params=[]
+        ):
+            return node
+        case _:
+            raise ValueError("Run 必须直接继承 _Record")
+
+
+def _check_calls(tree: ast.Module, *, tests: bool, helpers: tuple[str, ...] = ()) -> None:
+    allowed = _CALLS | _TEST_CALLS if tests else _CALLS
+    functions = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)} | set(
+        helpers
+    )
+    decorators = (
+        {"pytest.fixture", "fixture", "mark.parametrize", "pytest.mark.parametrize"}
+        if tests
+        else {"model_validator", "field_validator", "classmethod", "staticmethod"}
+    )
+    for node in ast.walk(tree):
+        match node:
+            case ast.Import() | ast.ImportFrom() if not tests or node not in tree.body:
+                raise ValueError(f"第{node.lineno}行 禁止导入")
+            case ast.Name(id=name) if name in _BLOCKED:
+                raise ValueError(f"第{node.lineno}行 禁止调用无关接口")
+            case ast.Name(id=name) | ast.Attribute(attr=name) | ast.FunctionDef(name=name) if (
+                name.startswith("__")
+            ):
+                raise ValueError(f"第{node.lineno}行 不允许访问特殊名称")
+            case ast.FunctionDef():
+                for item in node.decorator_list:
+                    target = item.func if isinstance(item, ast.Call) else item
+                    if ast.unparse(target) not in decorators:
+                        raise ValueError(f"第{item.lineno}行 不支持该装饰器")
+            case ast.Call(func=ast.Name(id=name)) if tests and name in functions:
+                continue
+            case ast.Call(func=ast.Name(id=name) | ast.Attribute(attr=name)) if name in allowed:
+                continue
+            case ast.Call() | ast.Global() | ast.Nonlocal() | ast.Lambda():
+                raise ValueError(f"第{node.lineno}行 超出允许的调用范围")
+
+
+def _check_module(tree: ast.Module) -> None:
+    has_case = False
+    for node in tree.body:
+        match node:
+            case ast.Import(names=names) if all(
+                n.name in {"pytest", "datetime", "json", "uuid", "copy"} and not n.asname
+                for n in names
+            ):
+                continue
+            case ast.ImportFrom(module=str(module), names=names, level=0) if all(
+                n.name in _IMPORTS.get(module, set()) and not n.asname for n in names
+            ):
+                continue
+            case ast.FunctionDef(name=name) if not name.startswith("pytest_"):
+                has_case |= name.startswith("test_")
+            case ast.Expr(value=ast.Constant(value=str())) if node is tree.body[0]:
+                continue
+            case _:
+                raise ValueError("测试模块只允许必要导入和测试函数、辅助函数")
+    if not has_case:
+        raise ValueError("缺少 test_ 测试函数")
+    _check_calls(tree, tests=True)
+
+
+def _check_field(field: str, existing: set[str]) -> None:
+    if not isinstance(field, str) or not field or field.splitlines() != [field]:
+        raise ValueError("field 第1行 仅限一行字段声明")
+    try:
+        tree = _parse(field)
+        match tree.body:
+            case [
+                ast.AnnAssign(
+                    target=ast.Name(id=name), annotation=annotation, value=value, simple=1
+                )
+            ] if name not in existing and not name.startswith(("_", "model_")):
+                pass
+            case _:
+                raise ValueError("第1行 仅限一个新增字段")
+        if not isinstance(annotation, ast.Name) or annotation.id not in {
+            "str",
+            "int",
+            "bool",
+            "float",
+        }:
+            raise ValueError("第1行 类型仅限 str、int、bool 或 float")
+        match value:
+            case ast.Constant():
+                pass
+            case ast.Call(func=ast.Name(id="Field"), args=args, keywords=keywords):
+                if not all(isinstance(arg, ast.Constant) for arg in args) or not all(
+                    item.arg not in (None, "default_factory")
+                    and isinstance(item.value, ast.Constant)
+                    for item in keywords
+                ):
+                    raise ValueError("第1行 Field 仅限字面量参数，不允许默认工厂")
+            case _:
+                raise ValueError("第1行 请直接使用常量或 Field")
+        _check_calls(tree, tests=False)
+    except ValueError as exc:
+        raise ValueError(f"field {exc}") from None
+
+
+def _test_functions(lines: list[str]) -> str:
+    if not isinstance(lines, list) or not lines:
+        raise ValueError("tests 第1行 缺少代码")
+    for number, line in enumerate(lines, 1):
+        if not isinstance(line, str) or line.splitlines() not in ([], [line]):
+            raise ValueError(f"tests 第{number}行 每项仅限一行")
+    code = "\n".join(lines)
+    try:
+        tree = _parse(code)
+        if not tree.body:
+            raise ValueError("第1行 缺少代码")
+        seen: set[str] = set()
+        for stmt in tree.body:
+            if (
+                not isinstance(stmt, ast.FunctionDef)
+                or not stmt.name.startswith("test_")
+                or stmt.name in seen
+            ):
+                raise ValueError(f"第{stmt.lineno}行 仅限独立 test_ 函数")
+            seen.add(stmt.name)
+        _check_calls(tree, tests=True, helpers=("_payload", "_library", "_evaluate"))
+    except ValueError as exc:
+        raise ValueError(f"tests {exc}") from None
+    return code
+
+
+def _read(root: Path, name: str) -> str:
+    return read_snapshot(root / name, _LIMIT).decode("utf-8")
+
+
+def _section(text: str, start: ast.stmt | ast.expr, end: ast.stmt | ast.expr) -> str:
+    return "\n".join(text.splitlines()[start.lineno - 1 : end.end_lineno])
+
+
+def _definition(text: str, name: str) -> ast.FunctionDef:
+    for node in ast.parse(text).body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return node
+    raise RuntimeError("公开用例或构造样例缺失")
+
+
+def _write(path: Path, text: str, expected: str | None) -> None:
+    raw = text.encode("utf-8")
+    if path.parent.resolve(strict=True) != path.parent or len(raw) > _LIMIT:
+        raise RuntimeError("写入目标无效")
+    if expected is None:
+        with path.open("xb") as created:
+            created.write(raw)
+        return
+    file = NamedTemporaryFile(dir=path.parent, delete=False)
+    tmp = Path(file.name)
+    try:
+        with file:
+            file.write(raw)
+        if read_snapshot(path, _LIMIT) != expected.encode("utf-8"):
+            raise RuntimeError("文件已变更")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+class GPWorkspace:
+    """一轮评测仅持有同一临时副本，复测和审查始终核对上次写入。"""
+
+    def __init__(self, root: Path, executable: str, guard: Callable[[], None]) -> None:
+        self._root = root
+        self._guard = guard
+        self._executable = executable
+        self._check_root()
+        self._original = self._current = _read(root, _SOURCE)
+        self._public = _read(root, _PUBLIC)
+        self._test: str | None = None
+        self._check()
+
+    def _check_root(self) -> None:
+        self._guard()
+        root = self._root
+        if (
+            evaluation_root() != root
+            or root.parent != Path(gettempdir()).resolve()
+            or not re.fullmatch(r"JobPilot-swe-[a-f0-9]{32}", root.name)
+            or root.is_symlink()
+            or root.is_junction()
+        ):
+            raise RuntimeError("仅允许本次临时评测副本")
+        require_repository(root)
+
+    def _check(self) -> None:
+        self._check_root()
+        path = self._root / _NEW
+        if (
+            _read(self._root, _SOURCE) != self._current
+            or _read(self._root, _PUBLIC) != self._public
+            or path.parent.resolve(strict=True) != path.parent
+            or (
+                os.path.lexists(path)
+                if self._test is None
+                else _read(self._root, _NEW) != self._test
+            )
+        ):
+            raise RuntimeError("评测文件已变更或测试目标已占用")
+
+    def read_source(self) -> str:
+        self._check()
+        source = self._current
+        body = ast.parse(source).body
+        question = next(n for n in body if isinstance(n, ast.ClassDef) and n.name == "Question")
+        chinese = next(
+            n for n in question.body if isinstance(n, ast.FunctionDef) and n.name == "_chinese"
+        )
+        result = next(n for n in body if isinstance(n, ast.ClassDef) and n.name == "Result")
+        parts = [
+            f"# {_SOURCE}:{body[1].lineno}",
+            _section(source, body[1], chinese),
+            "# 略去关键词分组校验和 Dataset、Library",
+            f"# {_SOURCE}:{result.lineno}",
+            _section(source, result, _definition(source, "score_answer")),
+        ]
+        for file, target in (
+            ("workbench/monitor/quiz_eval.py", "Run"),
+            ("workbench/monitor/backend/quiz_store.py", "Run.model_validate_json"),
+        ):
+            text = _read(self._root, file)
+            call = next(
+                n
+                for n in ast.walk(ast.parse(text))
+                if isinstance(n, ast.Call) and ast.unparse(n.func) == target
+            )
+            parts.extend((f"# {file}:{call.lineno}", _section(text, call, call)))
+        self._check()
+        return "\n".join(parts)
+
+    def read_tests(self) -> str:
+        self._check()
+        sample = _read(self._root, _SAMPLE)
+        public = _definition(self._public, _CASE)
+        parts = [
+            f"# pytest {', '.join(_TARGETS)} (公开用例行 {public.lineno})",
+            "from collections.abc import Callable",
+            "from uuid import uuid4",
+            f"from {_MODULE} import Dataset, Library, Question, Result, Run",
+        ]
+        for name in ("_library", "_evaluate"):
+            node = _definition(sample, name)
+            parts.extend((f"# {_SAMPLE}:{node.lineno}", _section(sample, node, node)))
+        parts.append(
+            "# 示例调用（放在测试函数内）: run = _evaluate(_library().banks[0], 1, [].append)"
+        )
+        self._check()
+        return "\n".join(parts)
+
+    def apply_additions(self, field: str, tests: list[str]) -> None:
+        """按初版 AST 在原字段后插入一行，重交时替换上次的增量。"""
+        self._check()
+        run = _run_node(ast.parse(self._original))
+        declarations = [node for node in run.body if isinstance(node, ast.AnnAssign)]
+        if not declarations:
+            raise RuntimeError("原始字段位置无效")
+        names = {node.target.id for node in declarations if isinstance(node.target, ast.Name)}
+        _check_field(field, names)
+        cases = _test_functions(tests)
+        fixture = "import pytest\nfrom pydantic import ValidationError\n" + self.read_tests()
+        test_module = f"{fixture}\n{_PAYLOAD}\n{cases}\n"
+        _check_module(_parse(test_module))
+        last = declarations[-1]
+        lines = self._original.splitlines(keepends=True)
+        pos = last.end_lineno or last.lineno
+        newline = "\r\n" if lines[pos - 1].endswith("\r\n") else "\n"
+        lines.insert(pos, " " * last.col_offset + field + newline)
+        source = "".join(lines)
+        _parse(source)
+        self._check()
+        _write(self._root / _NEW, test_module, self._test)
+        self._test = test_module
+        self._check()
+        _write(self._root / _SOURCE, source, self._current)
+        self._current = source
+        self._check()
+
+    def verify(self) -> str:
+        self._check()
+        if self._test is None:
+            raise RuntimeError("尚无测试")
+        reply = agent_tools.call_tool(
+            self._executable,
+            self._root,
+            True,
+            "run_tests",
+            {"path": list(_TARGETS)},
+            guard=self._guard,
+        )
+        self._check()
+        try:
+            body = decode_reply("run_tests", reply)
+        except ValueError:
+            raise RuntimeError("测试回执无效") from None
+        if not body.truncated:
+            prefix = ", ".join(_TARGETS) + ": "
+            if body.status == "ok" and body.text.startswith(prefix):
+                passed = re.fullmatch(r"([1-9]\d{0,5}) passed", body.text[len(prefix) :])
+                if passed and int(passed[1]) >= 2:
+                    return body.text
+            if (
+                body.error == "check_failed"
+                and body.exit_code == 1
+                and re.search(r"\b[1-9]\d* failed\b", body.text.partition("\n")[0])
+            ):
+                raise GPTestFailure(body.text)
+        raise RuntimeError("沙箱未能确认完整测试结果")
+
+    def diff(self) -> str:
+        self._check()
+        if self._test is None:
+            raise RuntimeError("尚无改动")
+        diff = "".join(
+            line
+            for path, before, after in (
+                (_SOURCE, self._original, self._current),
+                (_NEW, "", self._test),
+            )
+            for line in unified_diff(
+                before.splitlines(keepends=True),
+                after.splitlines(keepends=True),
+                f"a/{path}" if before else "/dev/null",
+                f"b/{path}",
+            )
+        )
+        self._check()
+        return diff

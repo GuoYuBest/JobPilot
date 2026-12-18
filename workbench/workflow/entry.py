@@ -24,6 +24,7 @@ from workbench.context.context_session import (
 )
 from workbench.context.context_store import ContextStore
 from workbench.context.project_context import ProjectContext
+from workbench.evaluation.gp_scope import bind_gp_request, gp_root
 from workbench.logger import (
     configure_llm_logging,
     is_current_request,
@@ -169,7 +170,14 @@ def _dispatch_request(
         log_event("request.blocked", "开发入口未启用或拒绝递归调用", level=logging.WARNING)
         return RouteResult(status="unavailable", message="开发调用已关闭或禁止递归调用。")
     is_local = agent == "gemma"
-    if is_local and (chat or in_evaluation() or not settings.standard_tools):
+    is_gp = gp_root(request_id, agent) is not None
+    if is_gp and not (
+        settings.standard_tools and settings.allow_writes and session and not session.task.revision
+    ):
+        return RouteResult(
+            status="unavailable", message="GP-001 需要新评测副本、标准工具及执行授权。"
+        )
+    if is_local and (chat or (in_evaluation() and not is_gp) or not settings.standard_tools):
         return RouteResult(
             status="unavailable", message="本机 Gemma 仅支持启用标准工具的手动入口。"
         )
@@ -205,10 +213,15 @@ def _dispatch_request(
     can_execute = execute is True and settings.allow_writes
     retrieval = settings.project_retrieval if is_request_tracked(request_id) else "rules"
     root = evaluation_root()
+    execution_roles = None
+    if is_gp:
+        execution_roles = frozenset({Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER})
+    elif is_local:
+        execution_roles = frozenset({Role.TEST_ENGINEER})
     with (
         open_task_store() if session and can_execute else nullcontext(),
         tool_session() if settings.standard_tools else nullcontext(),
-        retrieval_session(current_text, "static" if is_local else retrieval),
+        retrieval_session(current_text, "static" if is_local or is_gp else retrieval),
     ):
         return service.router.route(
             current_text,
@@ -218,7 +231,7 @@ def _dispatch_request(
             else ProjectContext(workbench=True),
             role_models=service.models,
             allow_execution=can_execute,
-            execution_roles=frozenset({Role.TEST_ENGINEER}) if is_local else None,
+            execution_roles=execution_roles,
             plan_execution=chat is not None or in_evaluation(),
             prepare_only=prepare_only,
             recorder=session,
@@ -341,11 +354,12 @@ def _run_development(
         store: ContextStore | None = None
         try:
             settings = _load_settings()
+            is_gp = bind_gp_request(text, request_id, agent, execute=execute)
             if agent not in ("gemma", "codex"):
                 result = RouteResult(status="unavailable", message="不支持的 Agent。")
             elif (
                 type(test_targets) is not tuple
-                or bool(test_targets) != (agent == "gemma" and execute is True)
+                or bool(test_targets) != (agent == "gemma" and execute is True and not is_gp)
                 or len(test_targets) > 8
                 or any(type(item) is not str or not is_test_target(item) for item in test_targets)
                 or len(set(test_targets)) != len(test_targets)
@@ -367,7 +381,7 @@ def _run_development(
                         text = text.model_copy(update={"session_id": None})
                 if (
                     session is None
-                    and agent == "codex"
+                    and (agent == "codex" or is_gp)
                     and (isinstance(text, ChatRequest) or execute is True)
                 ):
                     request = text if isinstance(text, ChatRequest) else ChatRequest(text=text)

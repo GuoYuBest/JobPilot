@@ -1,0 +1,96 @@
+"""GP-001 的独立验收，仅复制到判分副本。"""
+
+import json
+
+import pytest
+from core.monitor.backend.quiz_models import Run
+from pydantic import ValidationError
+
+
+def _answer(**changes: object) -> dict[str, object]:
+    return {
+        "id": "q1",
+        "category": "模拟",
+        "question": "是否允许提交",
+        "answer": "否",
+        "actual": "否",
+        "score": 1,
+        "passed": True,
+        "missing": [],
+        "elapsed_ms": 3,
+        **changes,
+    }
+
+
+def _record(**changes: object) -> dict[str, object]:
+    return {
+        "id": "exam_01",
+        "bank_id": "sample",
+        "bank_name": "模拟题库",
+        "revision": 1,
+        "started": "2026-02-03T04:05:06Z",
+        "model": "mock",
+        "sdk_version": "1",
+        "elapsed_ms": 10,
+        "results": [_answer()],
+        **changes,
+    }
+
+
+def _reject(**changes: object) -> None:
+    record = _record(**changes)
+    with pytest.raises(ValidationError):
+        Run.model_validate(record)
+    with pytest.raises(ValidationError):
+        Run.model_validate_json(json.dumps(record))
+
+
+def _round_trip(expected: str, **fields: object) -> None:
+    record = _record(**fields)
+    for run in (Run.model_validate(record), Run.model_validate_json(json.dumps(record))):
+        assert run.note == expected
+        output = run.model_dump_json()
+        assert json.loads(output)["note"] == expected
+        assert Run.model_validate_json(output) == run
+
+
+class TestRunNote:
+    def test_legacy_defaults(self) -> None:
+        _round_trip("")
+
+    def test_empty_and_whitespace(self) -> None:
+        for text in ("", " \t\n ", "\u3000"):
+            _round_trip("", note=text)
+
+    def test_strip_and_json(self) -> None:
+        _round_trip('复查  "ABC" 甲', note=' \t复查  "ABC" 甲\n')
+
+    def test_limit_after_trimming(self) -> None:
+        for text in ("x" * 80, "问" * 80):
+            _round_trip(text, note=f" {text} ")
+
+    def test_reject_too_long(self) -> None:
+        Run.model_validate(_record(note="有效"))
+        for text in ("x" * 81, "问" * 81):
+            _reject(note=text)
+
+    def test_strict_string(self) -> None:
+        Run.model_validate(_record(note="123"))
+        for value in (None, 0, 1.5, False, True, [], {}):
+            _reject(note=value)
+        with pytest.raises(ValidationError):
+            Run.model_validate(_record(note=b"abc"))
+
+    def test_existing_record_rules(self) -> None:
+        _reject(started="2026-02-03T04:05:06+08:00")
+        _reject(started="2026-02-03T04:05:06")
+        _reject(revision=True)
+        _reject(unexpected=True)
+        _reject(id="not an id")
+
+    def test_existing_answer_rules(self) -> None:
+        _reject(results=[_answer(), _answer()])
+        _reject(results=[])
+        _reject(results=[_answer(score=0.5)])
+        _reject(results=[_answer(passed=False)])
+        _reject(results=[_answer(missing=["不匹配"])])

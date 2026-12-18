@@ -83,7 +83,7 @@ def _instructions(tools: GemmaTools, can_verify: bool) -> str:
     )
 
 
-def _invoke(
+def invoke_turn(
     client: BaseChatModel,
     model: LlmSettings,
     settings: DevelopmentSettings,
@@ -91,8 +91,10 @@ def _invoke(
     request_id: str,
     messages: list[BaseMessage],
     schema: dict[str, Any],
+    *,
+    output_limit: int | None = None,
 ) -> AIMessage:
-    limit = 1536 if role else 768
+    limit = output_limit or (1536 if role else 768)
     text = "".join(message.text for message in messages)
     # 预留聊天模板及输出，按 UTF-8 字节保守估计，不允许 Ollama 静默裁掉开头的规则。
     if len(text.encode()) + 512 + limit > model.num_ctx or settings.context.should_summarize(
@@ -189,7 +191,7 @@ def run_gemma(
     seen: set[str] = set()
     with open_gemma_client(model) as client:
         while True:
-            reply = _invoke(client, model, settings, role, request_id, history, schema)
+            reply = invoke_turn(client, model, settings, role, request_id, history, schema)
             if tools is None:
                 answer: str = reply.text
                 break

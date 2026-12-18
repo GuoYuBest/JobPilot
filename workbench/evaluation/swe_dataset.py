@@ -236,7 +236,9 @@ def extract_patch(root: Path, task: Task) -> bytes:
     )
 
 
-def checks(task: Task, commit: str, patch: bytes = b"") -> dict[str, bool]:
+def checks(
+    task: Task, commit: str, patch: bytes = b"", *, hidden_checks: Path = HIDDEN_CHECKS
+) -> dict[str, bool]:
     parent = Path(gettempdir()) / "JobPilot"
     parent.mkdir(exist_ok=True)
     with TemporaryDirectory(dir=parent, prefix="grade-") as folder:
@@ -269,7 +271,7 @@ def checks(task: Task, commit: str, patch: bytes = b"") -> dict[str, bool]:
                 check=True,
             )
         hidden = root / "tests/test_swe_hidden.py"
-        shutil.copyfile(HIDDEN_CHECKS, hidden)
+        shutil.copyfile(hidden_checks, hidden)
         report = root / "results.xml"
         result = subprocess.run(
             [

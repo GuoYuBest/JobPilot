@@ -171,3 +171,29 @@ LangChain 消息和回调不提供 CLI 实际首响的分段 Token。可对照�
 [评测入口](code_eval.py)复用 `open_llm().invoke_structured`、LangChain 模板及耗时回调。首轮按符号名称的 SHA-256 排序。模型只根据路径、符号、参数名和文档摘要选择至多三个编号，可留空。阅读题单独给定源码和四个选项。复测反转候选或选项后还原原编号。两轮均不发送理由和答案。超预算或调用异常停止，重复、越界编号按无效作答计错。所选代码量只能说明候选片段字符数，不可当成 Codex Token 节省。
 
 复用 [LangSmith 本地客户端](langsmith_eval.py)和[答卷核分](quiz_eval.py)的 `Client.evaluate`。以候选集合严格相等或正确选项计 `exact`，漏选、多选、无效都不通过。SDK 仅在内存核对作答和分数，关闭追踪与上传。结果写到独立的 `output/tests/code-*/`。其中 `report.json` 记录模型摘要、源码位置与哈希、逐题选择、漏选、多选和模型调用耗时。按必需位置合计计算召回率，按选中位置合计计算精确率。无匹配题单独看能否留空。另导出 `dataset.jsonl`，含离线复核所需的候选、阅读源码、选项与答案依据，仅留本机，不写入工作台题库。测试见[专项验证](../../tests/test_code_eval.py)。
+
+## GP-001 双模型评测
+
+[题面](gp_case.py)与 JP-001 共用历史起点和公开文档。为答卷模型 Run 增加一个有长度限制、可缺省的字符串备注 note，需保留旧数据兼容、评分和时间校验，同时新增独立测试。GP-001 单独报告，不改变原五题和直连对比的统计口径。
+
+在项目根目录选一个新的轮次名。模型调用须有本次评测授权，且开发配置已启用写入、标准工具与监测。本机需要已配置的 Ollama Gemma 和可用的 Codex CLI 沙箱。每侧只允许新建一次目录，异常或结果未知时停止，保留回执，禁止自动补跑。
+
+```powershell
+uv run --locked python -m workbench.evaluation.gp_eval prepare gp-001-example
+uv run --locked python -m workbench.evaluation.gp_eval run gp-001-example --agent direct --execute
+uv run --locked python -m workbench.evaluation.gp_eval run gp-001-example --agent gemma --execute
+```
+
+先核对 `output/tests/gp-001-example/` 各侧回执、生产补丁和测试补丁，确认生产代码可安全执行。仅对已交付且待验收的一侧运行 grade。grade 会在独立环境执行候选生产补丁，禁止直接对未核查的外来补丁运行。阻塞或失败的一侧保留缺测。两侧都有最终回执后运行 report。
+
+```powershell
+uv run --locked python -m workbench.evaluation.gp_eval grade gp-001-example --agent direct
+uv run --locked python -m workbench.evaluation.gp_eval grade gp-001-example --agent gemma
+uv run --locked python -m workbench.evaluation.gp_eval report gp-001-example
+```
+
+- [入口](gp_eval.py)复用 SWE 的独立快照、补丁提取与 pytest 判分。原版和[参考补丁](gp_reference.patch)先校准[隐藏用例](gp_checks.py.txt)，清单固定起点、文档、题面及判分材料。隐藏用例和参考解不进入作答副本。验收只执行生产补丁，提交的测试另存供核查。
+- [请求范围](gp_scope.py)绑定完整题面、临时副本、提供方及单个请求。主对照使用 `direct` 的 [JP 直连执行器](swe_trial.py)和 `gemma` 的工作台执行器。直连只使用独立 Codex 与 SWE 计量，无工作台请求编号。额外的 `codex` 选项属于工作台 Codex，不参与本对照。工作台使用静态检索、角色回执和交付检查。分类器候选仅允许本题有执行权限的后端和测试角色。项目经理、审查员仍由编排器按阶段只读调用。Gemma 分两轮产出需求与拆分，宿主固定一项后端开发、一项依赖开发的独立测试和审查位。
+- [Gemma 适配](gp_agent.py)复用 LangChain 的角色图、消息、模型调用、回调和 Pydantic 结构化输出。模型接口无法限制文件写入，宿主用[定向工具](../tools/gp_workspace.py)提供实际定义、调用方和测试样例，先接收模型编写的字段声明，再让模型设计正常、边界、失败数据与预期。宿主将它们作为字面量写入固定 pytest 函数，分别定位旧值、去空白、字段写出、JSON 回读、边界和失败场景，不纠正模型的数值或预期。工作台按原版语法树插入代码并复用公开样例构造合法答卷。拒绝时提供片段和行号。开发自检最多三份不同方案，只有明确的代码拒绝或测试失败可以继续。独立测试角色重新运行新增测试及已有回归，审查角色只读核对差异。编排层返修仍须有可归因的缺陷。Codex 沿用原生工具，双方工具可用范围不同。
+- [报告](gp_report.py)从回执、计量和判分生成 report.md。直连耗时只计 `_direct`，工作台耗时只计 `run_development`，准备环境、校准和外部验收不计入。两种分词器、缓存统计和辅助工具不同，不能把单次用量之差等同于模型能力或费用差异。
+- 离线回归见[校准](../../tests/test_gp_case.py)、[入口](../../tests/test_gp_eval.py)、[角色](../../tests/test_gp_agent.py)、[副本](../../tests/test_gp_workspace.py)和[报告](../../tests/test_gp_report.py)。

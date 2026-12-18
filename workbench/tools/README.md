@@ -8,6 +8,28 @@
 
 工具只在宿主授权范围内操作。角色建议和检索结果不能扩大读写范围。
 
+## GP-001 评测副本
+
+[GPWorkspace](gp_workspace.py) 仅供宿主在当前 [evaluation_workspace](../models/codex_model.py)
+创建的临时 Git 副本中使用。按请求复用同一实例，每步前后检查授权与文件快照。资料限于答卷模型、
+业务调用位置、公开构造样例和公开用例位置。仅允许在 `Run(_Record)` 新增一个字段与创建单独的
+`tests/test_gp_run.py` 模块，模型不能指定路径、命令或测试目标。拒绝占用已有测试、链接、额外顶层操作
+及未允许的调用。修复时先核对上轮文件，再从初版重新生成源码，审查展示相对初版的两份差异。
+
+`apply_additions(field, tests)` 仅接受一行新增字段声明与逐行的独立 pytest 函数。
+字段声明只允许简单内建类型、常量和直接使用常量参数的 `Field`。宿主按初版 AST 在最后一个字段后插入声明，原有校验原样保留。
+宿主复用公开构造样例，预置 pytest、ValidationError 和 `_payload(**changes)`。
+夹具只取已设置的数据，固定示例编号为 `current` 后再按传入参数更新。片段不合规时仅反馈
+类别和片段内行号。宿主校验两份完整文件后再写入。
+
+复用 [read_snapshot](file_snapshot.py) 和 [仓库检查](tool_scope.py)。LangChain 的文本切分器
+不能确认 Python 类边界或校验可执行语法，故用标准库 AST 和编译检查限定改动，用 difflib 包含未跟踪
+的新测试。静态检查只约束提交形态，宿主不执行作答代码。验证通过 [call_tool](agent_tools.py) 复用
+LangChain StructuredTool、关闭网络的验证沙箱和 [run_tests](check_tools.py) 双目标通过记录。
+固定执行新测试及 `tests/test_quiz_eval.py::test_only_questions_reach_model_and_no_telemetry`。
+仅接受完整通过计数。明确的 pytest 用例失败可反馈，超时、跳过、截断、缺证和副本变更均停止。
+见[隔离与回执测试](../../tests/test_gp_workspace.py)。
+
 ## Gemma 角色工具
 
 [GemmaTools](gemma_tools.py) 每次角色调用单独创建。目录由 [tool_specs](agent_tools.py) 的当前角色权限、参数契约和固定子集生成。可用的只读动作包括 `read_batch`、`inspect_code`、`search_code`、`git_status`、`git_diff` 和 `check_diff`。项目经理没有后两项。手动 Gemma 只给已授权的单独测试角色开放 `run_tests`。宿主用 `--test-target` 确定本轮可用的文件或节点，工具拒绝扩大范围、重复运行和额外参数。不提供通用命令或写入入口。
