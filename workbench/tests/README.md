@@ -4,4 +4,10 @@
 
 存放新增工作台模块的单元测试、接口契约测试和离线回归测试。
 
-当前 pytest 默认只收集根目录下的 `tests/`。添加首批测试时同步更新发现范围，核对临时目录隔离和清理机制。测试使用虚构数据与模拟渠道。
+从仓库根目录运行 `uv run --locked pytest workbench/tests`。默认 pytest 同时收集此处和根目录的 `tests/`，共用[隔离与清理钩子](../../conftest.py)。测试使用虚构数据与模拟渠道。
+
+- [静态分析](test_search.py)核对同名、导入别名、直接调用、普通引用与测试预算。
+- [检索与接入](test_retriever.py)覆盖授权清单、范围限制、失败降级、快照变化和原角色补查。
+- [本机调用](test_gemma.py)核对结构化响应、隔离与用量统计。[评测判分](test_retrieval_eval.py)验证标注、空题和坐标。
+
+真实仓库的[检索对照](../evaluation/README.md)单独运行，pytest 不启动真实模型。

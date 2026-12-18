@@ -519,6 +519,37 @@ def test_plan_locations_follow_the_current_task_without_sharing_verdicts(cli: Mo
         assert "private-verification" not in prompt
 
 
+def test_pathless_retrieval_reaches_original_roles_without_extra_turns(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_development_settings().model_copy(
+        update={"standard_tools": True, "project_retrieval": "gemma_code"}
+    )
+    monkeypatch.setattr("backend.config._development", settings)
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("完成"),
+        _PASSED,
+        _AUDIT,
+    )
+    sources = {"core/price.py": "def subtotal(): return 'private-code'"}
+    with (
+        patch("core.development.retrieval_scope.load_sources", return_value=sources),
+        patch("workbench.models.gemma.extract_features", side_effect=AssertionError),
+        patch("core.development.codex_model.run_metered", side_effect=cli) as driver,
+    ):
+        result = run_development("修改 subtotal 函数并验证", execute=True)
+    assert result.status == "routed" and driver.call_count == 5
+    for index, call in enumerate(driver.call_args_list):
+        prompt = call.kwargs["prompt"].decode()
+        assert ("core/price.py:subtotal L1" in prompt) == (index != 1)
+        assert ("请按本角色权限补查" in prompt) == (index != 1)
+        assert "private-code" not in prompt
+
+
 def test_first_read_plan_uses_only_current_visible_handoffs(
     cli: Mock, monkeypatch: pytest.MonkeyPatch
 ) -> None:

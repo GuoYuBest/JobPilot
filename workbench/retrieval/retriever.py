@@ -1,0 +1,112 @@
+"""对调用方给定的一份快照建立索引，模型只影响检索词与候选编号。"""
+
+import sqlite3
+from time import perf_counter
+
+from core.roles.code_index import Symbol
+from core.roles.code_search import _IDENTIFIER
+from workbench.models.gemma import GemmaSession
+
+from .index import SourceIndex, is_test_case
+from .models import Match, RetrievalRequest, RetrievalResult, Status
+from .query import named_targets
+from .search import search
+from .selector import select_definitions
+
+
+class CodeRetriever:
+    """每个实例仅服务同一份已授权文件集合。批量评测可在该集合内复用。"""
+
+    def __init__(self, sources: dict[str, str]) -> None:
+        self._scope = frozenset(sources)
+        self._index = SourceIndex(sources)
+        self._searched = tuple(sorted(self._scope.difference(self._index.errors)))
+
+    def retrieve(self, request: RetrievalRequest) -> RetrievalResult:
+        if frozenset(request.scope) != self._scope:
+            raise ValueError("检索范围与已授权快照不一致")
+        start = perf_counter()
+        session = GemmaSession()
+        status: Status
+        missing: list[str] = []
+        items: list[tuple[Symbol, str]] = []
+        if self._index.errors:
+            missing.append("unparsed")
+        if not self._searched:
+            status = "failed" if self._index.errors else "not_found"
+            missing.append("definition")
+        else:
+            try:
+                selected, ambiguous = self._locate(request, session)
+            except sqlite3.Error:
+                status = "failed"
+                missing.append("index")
+            else:
+                limit = request.max_results
+                if len(selected) > min(3, limit):
+                    missing.append("truncated")
+                selected = selected[: min(3, limit)]
+                items = [(s, "definition") for s in selected]
+                items += self._index.related(selected, limit - len(items), request.task)
+                if ambiguous:
+                    status = "ambiguous"
+                    missing.append("unique_definition")
+                elif not selected:
+                    status = "not_found"
+                    missing.append("definition")
+                else:
+                    if any(
+                        not any(_named(s, {target}) for s in selected)
+                        for target in named_targets(request.task)
+                    ):
+                        missing.append("definition")
+                    targets = {s.name for s in selected}
+                    called = {k for s, rel in items if rel == "caller" for k in s.calls}
+                    tested = {
+                        k for s, rel in items if rel == "test" and is_test_case(s) for k in s.refs
+                    }
+                    if targets - called:
+                        missing.append("caller")
+                    if targets - tested:
+                        missing.append("test")
+                    status = "partial" if missing else "found"
+        return RetrievalResult(
+            status,
+            tuple(Match(s.name, s.start, s.end, rel) for s, rel in items),
+            tuple(missing),
+            self._searched,
+            (perf_counter() - start) * 1000,
+            session.calls,
+            session.failures,
+            session.tokens,
+            session.usage_reports,
+        )
+
+    def _locate(
+        self, request: RetrievalRequest, session: GemmaSession
+    ) -> tuple[list[Symbol], bool]:
+        task = request.task
+        if not request.use_gemma:
+            return search(self._index, task, ())
+        # 唯一精确符号无须推理；同名目标由当前角色核对，不让模型消除歧义。
+        names = set(_IDENTIFIER.findall(task))
+        if names:
+            pool, ambiguous = search(self._index, task, ())
+            if ambiguous or (len(pool) == 1 and _named(pool[0], names)):
+                return pool, ambiguous
+        try:
+            terms = session.keywords(task)
+        except (ValueError, RuntimeError):
+            return search(self._index, task, ())
+        pool, ambiguous = search(self._index, task, terms)
+        if not pool or ambiguous:
+            return pool, ambiguous
+        try:
+            return select_definitions(session, task, pool), False
+        except (ValueError, RuntimeError):
+            return search(self._index, task, ())
+
+
+def _named(symbol: Symbol, names: set[str]) -> bool:
+    qualified = symbol.name.partition(":")[2]
+    return qualified in names or qualified.rsplit(".", 1)[-1] in names

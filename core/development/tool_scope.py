@@ -50,6 +50,7 @@ class _SourceCatalog:
     files: dict[str, Path]
     excluded: set[str]
     has_tracked_lock: bool
+    tracked: frozenset[str]
 
 
 _catalog: ContextVar[dict[Path, _SourceCatalog] | None] = ContextVar("tool_catalog", default=None)
@@ -189,14 +190,16 @@ def _sources(root: Path) -> _SourceCatalog:
     entries = set(raw.decode("utf-8").split("\0")) - {""}
     names = {entry[2:] for entry in entries}
     files = {name: root / name for name in names if _allowed(name) and _is_file(root / name)}
-    sources = _SourceCatalog(files, names - files.keys(), "H uv.lock" in entries)
+    tracked = frozenset(name for name in files if f"H {name}" in entries)
+    sources = _SourceCatalog(files, names - files.keys(), "H uv.lock" in entries, tracked)
     if cache is not None:
         cache[root] = sources
     return sources
 
 
-def list_sources(root: Path) -> list[str]:
-    return sorted(_sources(root).files)
+def list_sources(root: Path, *, tracked_only: bool = False) -> list[str]:
+    catalog = _sources(root)
+    return sorted(catalog.tracked if tracked_only else catalog.files)
 
 
 def _summarize_versions(raw: bytes) -> str:

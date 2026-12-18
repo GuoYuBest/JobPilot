@@ -1,6 +1,6 @@
 # AI 开发工作台
 
-这里是工作台新模块的开发目录。目前只包含目录说明与[架构设计](ARCHITECTURE.md)。现有实现仍在 [core/](../core/README.md)，启动方式见[监测台说明](../core/monitor/README.md#启动)。
+工作台已接入[代码检索](retrieval/README.md)和[本机模型](models/README.md)，提供[仓库检索评测集](evaluation/README.md)与[离线测试](tests/README.md)。其他目录先记录[职责划分](ARCHITECTURE.md)。现有入口仍在 [core/](../core/README.md)，启动方式见[监测台说明](../core/monitor/README.md#启动)。
 
 | 目录 | 规划职责 |
 | --- | --- |

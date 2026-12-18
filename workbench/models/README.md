@@ -2,6 +2,10 @@
 
 [工作台目录](../README.md) · [本机辅助模型调用](../../core/roles/query_features.py)和 [Codex 适配器](../../core/development/codex_model.py)
 
-集中管理工作台的模型客户端、调用和结构化输出，区分模型不可用、响应无效和有效空结果。
+每次代码检索新建一个 [GemmaSession](gemma.py)。它只保存本次计数。模型客户端沿用现有的本机连接管理、上下文预算、最长 15 秒超时与追踪隔离。
 
-调用方核实输出与任务的关联。模型不能决定权限、启动工具或修改任务状态。
+- `keywords(task)` 复用 `extract_features`，将文档提词切换为代码检索提示词。允许返回 0 至 8 个中英文词或代码标识符，可补充英文词根。按大小写不敏感去重。包含路径、命令或格式非法的词时拒绝该次结果。
+- `select(task, cards)` 复用 `select_candidates`，从 1 至 8 份已授权的符号描述中选择最多 3 个互异编号，编号从 1 开始。空元组表示模型未选中。两种调用均用 LangChain `ChatPromptTemplate`、`BaseChatModel.invoke` 和 Pydantic 严格校验完整数组，失败抛出 `ValueError` 或 `RuntimeError`，不自动重试。
+- `calls` 统计方法调用尝试，含校验失败。`failures` 统计抛出异常的次数。`tokens` 只累计已报告的输入和输出之和，包含无效答复。优先用 LangChain `AIMessage.usage_metadata`，缺少有效计数对时才读 Ollama `response_metadata`，不重复计量。未收到任何完整计数对时为 `None`，部分上报时只代表已知用量。沿用禁用外层回调的边界，只传出计数。
+
+调用方核实输出与任务的关联。检索词仅用于已授权范围内的匹配，模型不能决定权限、启动工具或修改任务状态。见[模拟测试](../tests/test_gemma.py)和[客户端隔离测试](../../tests/test_query_features.py)。

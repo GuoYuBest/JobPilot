@@ -19,6 +19,8 @@ from core.logger import log_event
 from .query_features import extract_features
 
 if TYPE_CHECKING:
+    from workbench.retrieval.models import RetrievalResult
+
     from .code_index import Symbol
     from .semantic_rank import SemanticRanker
 
@@ -88,6 +90,7 @@ class _Ranking:
         self.source_cache: dict[tuple[str, str], _SourceSnapshot] = {}
         self.source_picks: tuple[str, str, tuple[Symbol, ...]] | None = None
         self.code_selection: tuple[bytes, tuple[str, ...]] | None = None
+        self.discovery: tuple[bytes, RetrievalResult] | None = None
         self.cache: dict[bytes, frozenset[int]] = {}
 
     def _features(self) -> tuple[str, ...]:

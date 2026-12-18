@@ -1,0 +1,84 @@
+"""用模拟 LangChain 消息验证代码检索的本机模型边界与计量。"""
+
+from contextlib import nullcontext
+from unittest.mock import Mock
+
+import pytest
+from langchain_core.messages import AIMessage
+
+from backend.config.settings import LlmSettings
+from core.roles import query_features
+from workbench.models.gemma import GemmaSession
+
+_TASK = "找出旧答卷 Run 的保存位置"
+_LOCAL = LlmSettings.model_validate(
+    {"model": "gemma4:12b", "base_url": "http://127.0.0.1:11434", "num_ctx": 2048}
+)
+
+
+def _reply(content: str, **metadata: object) -> AIMessage:
+    return AIMessage(
+        content=content,
+        response_metadata={"model": _LOCAL.model, "done": True, "done_reason": "stop", **metadata},
+    )
+
+
+@pytest.fixture
+def client(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    model = Mock()
+    monkeypatch.setattr(query_features, "get_assist_llm", Mock(return_value=_LOCAL))
+    monkeypatch.setattr(query_features, "_open_client", lambda settings: nullcontext(model))
+    return model
+
+
+def test_session_tracks_usage_once_and_isolates_requests(client: Mock) -> None:
+    first = _reply('["答卷", "Run", "run", "quiz_store"]', prompt_eval_count=50, eval_count=60)
+    first.usage_metadata = {"input_tokens": 10, "output_tokens": 3, "total_tokens": 13}
+    client.invoke.side_effect = [first, _reply("[2,1]", prompt_eval_count=70, eval_count=5)]
+    session = GemmaSession()
+    assert session.keywords(_TASK) == ("答卷", "Run", "quiz_store")
+    assert session.tokens == 13
+    assert session.select(_TASK, ["Run", "save"]) == (2, 1)
+    assert (session.calls, session.failures, session.tokens) == (2, 0, 88)
+    assert session.usage_reports == 2
+    other = GemmaSession()
+    assert (other.calls, other.failures, other.tokens) == (0, 0, None)
+
+
+def test_empty_results_and_missing_usage(client: Mock) -> None:
+    client.invoke.side_effect = [
+        _reply("[]", prompt_eval_count=1),
+        _reply("[]", prompt_eval_count=True, eval_count=4),
+        _reply('["version"]', prompt_eval_count=0, eval_count=0),
+    ]
+    session = GemmaSession()
+    assert session.keywords("Find legacy records") == ()
+    assert session.select(_TASK, ["Run"]) == ()
+    assert (session.calls, session.failures, session.tokens) == (2, 0, None)
+    assert session.keywords("Handle previous versions") == ("version",)
+    assert session.tokens == 0
+
+
+@pytest.mark.parametrize("content", ['["Run","../tmp"]', '["执行"]', '["git"]', '["Run"'])
+def test_invalid_expansion_still_counts_reported_tokens(client: Mock, content: str) -> None:
+    client.invoke.return_value = _reply(content, prompt_eval_count=5, eval_count=7)
+    session = GemmaSession()
+    with pytest.raises(RuntimeError):
+        session.keywords(_TASK)
+    assert (session.calls, session.failures, session.tokens) == (1, 1, 12)
+    client.invoke.assert_called_once()
+
+
+def test_invalid_cards_unavailable_client_and_out_of_range_choice(client: Mock) -> None:
+    session = GemmaSession()
+    with pytest.raises(ValueError):
+        session.select(_TASK, [])
+    client.invoke.assert_not_called()
+    client.invoke.side_effect = [TimeoutError("模拟原始错误"), _reply("[2]")]
+    with pytest.raises(RuntimeError) as exc:
+        session.keywords(_TASK)
+    assert exc.value.__context__ is None and "模拟原始错误" not in str(exc.value)
+    with pytest.raises(RuntimeError):
+        session.select(_TASK, ["Run"])
+    assert (session.calls, session.failures, session.tokens) == (3, 3, None)
+    assert client.invoke.call_count == 2

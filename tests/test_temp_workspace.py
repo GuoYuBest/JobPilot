@@ -14,7 +14,7 @@ import pytest
 def project(tmp_path: Path) -> Path:
     # 嵌套工作区也必须以模拟项目为根，避免向外层仓库的 output 写入。
     (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
-    shutil.copyfile(Path(__file__).with_name("conftest.py"), tmp_path / "conftest.py")
+    shutil.copyfile(Path(__file__).parents[1] / "conftest.py", tmp_path / "conftest.py")
     (tmp_path / "test_sample.py").write_text(
         """import os
 import tempfile
@@ -39,6 +39,7 @@ def _run(
     env = dict(
         os.environ,
         PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+        PYTHONIOENCODING="utf-8",
         PYTEST_ADDOPTS="-p no:cacheprovider",
         SAMPLE=sample,
     )

@@ -30,6 +30,8 @@ CLI 和意图识别复用[紧凑契约](../intent/output_schema.py)，以 Pydant
 
 ## 标准工具
 
+对未指定路径且没有范围限制的代码任务，[首轮资料](source_context.py)在已监测、已启用标准工具、未使用摘要的工作台角色调用中尝试[预检索](retrieval_scope.py)。各角色原本均可使用受限搜读工具。宿主在可读清单中只取普通已跟踪的工作台 Python 文件和公开测试，收窄范围后向[检索模块](../../workbench/retrieval/README.md)提供快照。只把坐标和缺口放入已有的 1800 字符预算，失败时由本角色按权限补查。显式路径仍按原流程处理。LangChain 的消息组装不核验 Git 文件身份，因此沿用工具清单和文件快照。见[集成测试](../../workbench/tests/test_retriever.py)。
+
 [开发配置](../../backend/config/README.md)启用后，普通工作台和 SWE 工作台由[适配器](codex_model.py)在同一次角色调用中使用 [App Server](swe_driver.py)。在本机 codex-cli 0.178.0-alpha.5 验证了实验协议 `thread/start.dynamicTools`，用 `jobpilot` 命名空间接收 `item/tool/call`。不部署 MCP 服务，不改全局配置。普通工作台保留模型配置和默认推理强度，SWE 仍核验指定模型与 low。旧配置可回到原 CLI 方式。协议、监测或回执不匹配即停止，不自动重发。
 
 标准工具共 19 项。每个角色只注册下列子集，调用也按这份名单校验。共同的五项为 `search_files`、`search_code`、`inspect_code`、`read_batch`、`git_status`。差异检查指 `git_diff`、`check_diff`。Python 验证指 `run_tests`、`run_lint`、`type_check`、`verify_python`，仅在有执行权限时提供。

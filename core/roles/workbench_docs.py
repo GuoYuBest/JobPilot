@@ -208,6 +208,7 @@ def _legacy_monitor_topics(*, has_task_sets: bool) -> tuple[str, ...]:
 
 
 _TEST_GUIDES = {
+    "2610244bae3f47184426f9d9ec516e94862b0cef8dae74c025ca9fdc9887d708": (_TEMP_GUIDE,),
     "b6947ccc4153097e9a554e007fc96b146ca86028167c70a4b9ffbdf695ab36c4": (_TEMP_GUIDE,),
     "7525bf7270de175518ad2e91c7fcadbea5c94bfc9796585930de73972eceb145": (_TEMP_GUIDE,),
     "83a56c43a076dd6abf5e078e374e2ecfe91496ba4557ddaec696320e780e987d": (

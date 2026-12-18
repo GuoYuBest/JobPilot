@@ -15,6 +15,8 @@ class Symbol:
     card: str
     # 仅为逻辑键。调用方须与授权的实际定义取交集，不能据此读取文件。
     refs: frozenset[str] = frozenset()
+    # 只标明调用表达式的目标，不将类型注解、赋值、回调传参当作调用。
+    calls: frozenset[str] = frozenset()
 
 
 type Definition = ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef
@@ -80,7 +82,7 @@ def _local_names(nodes: list[ast.AST]) -> Counter[str]:
     return names
 
 
-def _references(node: Definition, key: str, bindings: dict[str, str]) -> set[str]:
+def _references(node: Definition, key: str, bindings: dict[str, str]) -> tuple[set[str], set[str]]:
     # 类的方法另行分析，避免一个方法的局部变量遮蔽其他方法引用的全局名称。
     roots = [
         child
@@ -102,7 +104,9 @@ def _references(node: Definition, key: str, bindings: dict[str, str]) -> set[str
             if isinstance(arg.annotation, ast.Name) and arg.annotation.id in bindings:
                 owners[arg.arg] = bindings[arg.annotation.id]
 
+    callees = {n.func for n in nodes if isinstance(n, ast.Call)}
     refs: set[str] = set()
+    calls: set[str] = set()
     for n in nodes:
         if not isinstance(n, ast.Name | ast.Attribute) or not isinstance(n.ctx, ast.Load):
             continue
@@ -115,7 +119,10 @@ def _references(node: Definition, key: str, bindings: dict[str, str]) -> set[str
             continue
         if obj.id in local:
             if local[obj.id] == 1 and obj.id in owners and len(attrs) == 1:
-                refs.add(owners[obj.id] + "." + attrs[0])
+                member = owners[obj.id] + "." + attrs[0]
+                refs.add(member)
+                if n in callees:
+                    calls.add(member)
             continue
         name = obj.id
         while name not in bindings and attrs:
@@ -126,10 +133,14 @@ def _references(node: Definition, key: str, bindings: dict[str, str]) -> set[str
                 target += ("" if target.endswith(":") else ".") + ".".join(reversed(attrs))
             if not target.endswith(":"):
                 refs.add(target)
-    return refs
+                if n in callees:
+                    calls.add(target)
+    return refs, calls
 
 
-def parse_symbols(path: str, source: str) -> dict[str, Symbol]:
+def parse_symbols(
+    path: str, source: str, *, duplicates: set[str] | None = None
+) -> dict[str, Symbol]:
     """按相对路径和限定名建索引。保留装饰器，排除重复定义及其成员。"""
     source = source.replace("\r\n", "\n").replace("\r", "\n")
     lines = source.split("\n")
@@ -139,6 +150,8 @@ def parse_symbols(path: str, source: str) -> dict[str, Symbol]:
 
     def visit(nodes: list[ast.stmt], prefix: str) -> set[str]:
         unique = Counter(n.name for n in nodes if isinstance(n, _DEFINITIONS))
+        if duplicates is not None:
+            duplicates.update(prefix + name for name, count in unique.items() if count > 1)
         used: set[str] = set()
         for node in nodes:
             if not isinstance(node, _DEFINITIONS) or unique[node.name] != 1:
@@ -149,7 +162,7 @@ def parse_symbols(path: str, source: str) -> dict[str, Symbol]:
             if end is None:
                 raise ValueError("未取得符号范围")
             doc = " ".join((ast.get_docstring(node) or "").split())[:55]
-            refs = _references(node, key, bindings)
+            refs, calls = _references(node, key, bindings)
             if isinstance(node, ast.ClassDef):
                 signature = "class"
                 refs.update(visit(node.body, key + "."))
@@ -167,6 +180,7 @@ def parse_symbols(path: str, source: str) -> dict[str, Symbol]:
                 "\n".join(lines[start - 1 : end]),
                 f"{key} {signature} {doc}".strip(),
                 frozenset(refs),
+                frozenset(calls & refs),
             )
         return used
 
@@ -176,5 +190,5 @@ def parse_symbols(path: str, source: str) -> dict[str, Symbol]:
             ref for ref in entry.refs if not ref.startswith(path + ":") or ref in result
         )
         if refs != entry.refs:
-            result[key] = replace(entry, refs=refs)
+            result[key] = replace(entry, refs=refs, calls=entry.calls & refs)
     return result

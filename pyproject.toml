@@ -40,7 +40,7 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "workbench/tests"]
 pythonpath = ["."]
 
 [tool.ruff]
@@ -51,4 +51,4 @@ select = ["E", "F", "I", "UP", "B", "N"]
 
 [tool.mypy]
 strict = true
-files = ["backend", "core", "tests"]
+files = ["backend", "core", "tests", "workbench", "conftest.py"]

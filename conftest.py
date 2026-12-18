@@ -1,4 +1,4 @@
-"""为每次 pytest 运行分配独立临时目录，保留报告及历史产物。"""
+"""为业务与工作台的每次 pytest 运行分配独立临时目录，保留历史产物。"""
 
 import os
 import tempfile

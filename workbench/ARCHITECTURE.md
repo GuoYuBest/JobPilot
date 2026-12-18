@@ -14,6 +14,8 @@
 - 迁移时按模块核对现有调用方、权限范围、测试和启动入口，复用已有实现，避免新旧两套逻辑同时维护。
 - 当前运行入口、配置和工具的文件访问范围保持不变。新增目录本身不授予工作台读取或修改其中内容的权限。
 
-## 首次接入代码时
+## 已接入的代码检索
 
-当前 [pytest 与 mypy 配置](../pyproject.toml)、[Ruff 检查命令](../tests/README.md)、[工具路径清单](../core/development/tool_scope.py)和[代码定位范围](../core/roles/code_search.py)均未覆盖 `workbench/`。加入源码和测试时同步核对检查范围。涉及工作台自主检索时，按角色和任务授权核对可读文件，保留隐藏测试与敏感配置的隔离。
+[标准工具宿主](../core/development/retrieval_scope.py)负责文件授权、快照核对与调度内复用。[检索模块](retrieval/README.md)仅处理传入的源码快照。它复用现有工作台的静态索引、排序和本机模型客户端。角色只收到位置、范围说明和补查提示。显式源码路径沿用[原定位流程](../core/roles/code_search.py)。
+
+[pytest 与 mypy 配置](../pyproject.toml)和 [Ruff 检查命令](../tests/README.md)覆盖新目录。[标准工具](../core/development/tool_scope.py)仍按原清单读取项目，未向角色开放 `workbench/` 中的实现、题库或答案。

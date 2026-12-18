@@ -63,6 +63,7 @@ _MESSAGES = {
     "context.summarized": "开发上下文摘要已保存",
     "retrieval.extracted": "检索词提取完成",
     "retrieval.static": "已提供静态定位候选",
+    "retrieval.no_match": "预检索未定位，需角色补查",
     "retrieval.code_selected": "本机已选择代码坐标",
     "retrieval.code_empty": "本机未选出坐标，沿用静态检索",
     "retrieval.code_failed": "本机定位不可用，沿用静态检索",

@@ -1,0 +1,167 @@
+"""虚构源码覆盖检索契约、模型降级及工作台首轮补查。"""
+
+import sqlite3
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from pydantic import ValidationError
+
+from core.development import retrieval_scope
+from core.development.source_context import build_source_context
+from core.roles import Role
+from core.roles.project_ranking import retrieval_session
+from workbench.models.gemma import GemmaSession
+from workbench.retrieval import CodeRetriever, RetrievalRequest
+from workbench.retrieval.query import can_discover
+
+_SOURCE = {
+    "core/cards.py": 'def charge():\n    """扣款登记"""\n    return "private-source"',
+    "core/shop.py": "from .cards import charge\ndef sell(): charge()",
+    "tests/test_cards.py": "from core.cards import charge\ndef test_card(): charge()",
+}
+_TASK = "定位扣款登记的实现"
+_ROLE = Role.BACKEND_DEVELOPER
+
+
+def _request(task: str = _TASK, limit: int = 10) -> RetrievalRequest:
+    return RetrievalRequest(
+        task=task,
+        role="backend_developer",
+        scope=tuple(_SOURCE),
+        use_gemma=True,
+        max_results=limit,
+    )
+
+
+def test_scope_budget_and_exact_symbol() -> None:
+    retriever = CodeRetriever(_SOURCE)
+    with pytest.raises(ValueError):
+        retriever.retrieve(_request().model_copy(update={"scope": ("core/cards.py",)}))
+    with pytest.raises(ValidationError):
+        _request(limit=0)
+    with patch.object(GemmaSession, "keywords", side_effect=AssertionError):
+        result = retriever.retrieve(_request("定位 charge 函数"))
+        assert result.status == "found" and not result.needs_codex
+        assert {m.relation for m in result.matches} == {"definition", "caller", "test"}
+        assert result.model_calls == 0 and "private-source" not in repr(result)
+        partial = retriever.retrieve(_request("定位 charge 函数", limit=1))
+        assert partial.needs_codex and partial.missing == ("caller", "test")
+        incomplete = retriever.retrieve(_request("定位 charge 和 nonexistent_method 两个函数"))
+        assert incomplete.status == "partial" and "definition" in incomplete.missing
+
+
+def test_selection_and_fallback() -> None:
+    retriever = CodeRetriever(_SOURCE)
+    with (
+        patch("workbench.models.gemma.extract_features", return_value=("charge",)),
+        patch("workbench.models.gemma.select_candidates", return_value=()) as select,
+    ):
+        empty = retriever.retrieve(_request())
+        assert empty.status == "not_found" and empty.needs_codex
+        assert empty.model_calls == 2 and not empty.model_failures
+        assert "private-source" not in str(select.call_args)
+        select.side_effect = RuntimeError("private-error")
+        fallback = retriever.retrieve(_request())
+        assert fallback.status == "found" and fallback.model_failures == 1
+        assert fallback.model_calls == 2 and "private-error" not in repr(fallback)
+    with patch("workbench.models.gemma.extract_features", side_effect=RuntimeError):
+        fallback = retriever.retrieve(_request())
+        assert fallback.model_calls == fallback.model_failures == 1
+        assert fallback.matches[0].name == "core/cards.py:charge"
+
+
+def test_test_helper_and_missing_third_target_are_gaps() -> None:
+    sources = dict(_SOURCE)
+    sources["tests/test_cards.py"] = "from core.cards import charge\ndef helper(): charge()"
+    result = CodeRetriever(sources).retrieve(_request("定位 charge 函数"))
+    assert result.status == "partial" and "test" in result.missing
+    query = _request("定位 charge、sell、missing_method").model_copy(update={"use_gemma": False})
+    assert "definition" in CodeRetriever(_SOURCE).retrieve(query).missing
+
+
+def test_bad_index_is_not_empty() -> None:
+    invalid = CodeRetriever(dict.fromkeys(_SOURCE, "def bad("))
+    assert invalid.retrieve(_request()).status == "failed"
+    with patch("workbench.retrieval.search._bm25", side_effect=sqlite3.Error):
+        result = CodeRetriever(_SOURCE).retrieve(_request().model_copy(update={"use_gemma": False}))
+        assert result.status == "failed" and result.needs_codex
+
+
+def test_first_turn_rechecks_tracked_sources(tmp_path: Path) -> None:
+    for path, code in {
+        **_SOURCE,
+        "core/secrets.py": "def charge(): pass",
+        "tests/test_swe_hidden.py": "def test_hidden(): pass",
+        "backend/cards.py": "def charge(): pass",
+        "core/model.py": "# -----BEGIN PRIVATE KEY-----",
+    }.items():
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(code, encoding="utf-8", newline="\n")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    (tmp_path / "core/new.py").write_text("def charge(): pass", encoding="utf-8")
+    assert retrieval_scope.load_sources(tmp_path) == _SOURCE
+    with (
+        retrieval_session(_TASK, "gemma_code"),
+        patch("workbench.models.gemma.extract_features", return_value=("charge",)) as keywords,
+        patch("workbench.models.gemma.select_candidates", return_value=(1,)),
+        patch.object(retrieval_scope, "log_event") as log,
+    ):
+        text = build_source_context(tmp_path, "document", role=Role.PROJECT_MANAGER)
+        assert "core/cards.py:charge L1" in text and "test_card" in text
+        assert "private-source" not in text and "hidden" not in text
+        assert text == build_source_context(tmp_path, "task", role=_ROLE)
+        (tmp_path / "core/cards.py").write_text("\n" + _SOURCE["core/cards.py"], encoding="utf-8")
+        assert "charge L2" in build_source_context(tmp_path, "review", role=Role.CODE_REVIEWER)
+        keywords.assert_called_once()
+        assert _TASK not in str(log.call_args_list) and "cards.py" not in str(log.call_args_list)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "不要读取源码，定位扣款",
+        "只看模块，定位扣款",
+        "检查 core/cards.py",
+        "排除 tests 后检查扣款",
+        "今天天气怎么样",
+        "do not read files, find charge",
+        "定位 charge, no tests",
+        "定位发票实现，测试目录不在授权内",
+        "定位 charge，除 tests 外都可读",
+        "定位 charge，限于 core",
+        "修改扣款逻辑，跳过测试文件",
+    ],
+)
+def test_no_scope_expansion(text: str, tmp_path: Path) -> None:
+    with (
+        retrieval_session(text, "gemma_code"),
+        patch.object(retrieval_scope, "load_sources", side_effect=AssertionError),
+    ):
+        assert not build_source_context(tmp_path, "task", role=_ROLE)
+
+
+def test_method_is_not_a_file() -> None:
+    assert can_discover("检查 Card.pay 方法")
+    assert not can_discover("检查 card.py 的 pay 方法")
+
+
+def test_unknown_and_stale_ask_same_role(tmp_path: Path) -> None:
+    with (
+        retrieval_session("查找 absent_method 方法", "static"),
+        patch.object(retrieval_scope, "load_sources", return_value=_SOURCE),
+        patch.object(retrieval_scope, "log_event") as log,
+    ):
+        result = build_source_context(tmp_path, "test", role=Role.TEST_ENGINEER)
+        assert "not_found" in result and "补查" in result
+        assert log.call_args.args[0] == "retrieval.no_match"
+    with (
+        retrieval_session(_TASK, "static"),
+        patch.object(retrieval_scope, "load_sources", side_effect=[_SOURCE, {}]),
+        patch.object(retrieval_scope, "log_event"),
+    ):
+        result = build_source_context(tmp_path, "task", role=_ROLE)
+        assert "补查" in result and "charge" not in result

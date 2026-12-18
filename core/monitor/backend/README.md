@@ -171,6 +171,7 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 | `execution.silent` | 授权执行仍在观察，`role` 标识角色，`elapsed_ms` 为本段静默时长。可在事件日志筛选 WARNING |
 | `stream.failed` | 授权执行的输入或事件通道中断。与跳过单条坏事件的 `stream.warning` 分开显示 |
 | `retrieval.code_selected`、`retrieval.code_empty`、`retrieval.code_failed` | 本机代码定位选中、空选或失败，保留耗时，不显示候选与任务正文 |
+| `retrieval.no_match` | 工作台预检索未给出位置，提示角色补查，沿用固定文案和耗时 |
 | `retrieval.batch`、`retrieval.reused` | 分别显示只读批次及复用命中的固定消息，不增加工具调用数 |
 | `tool.started`、`tool.completed`、`tool.failed`、`tool.unconfirmed` | `tool` 是工具类型，`tool_name` 是可核实的程序名或工具名，例如 `git`、`read_file`。按事件区分开始、完成、失败、结果未确认，保留可用的 `item_id`、`exit_code` 和 `file_count` |
 | 上述四类工具事件中的 `command_execution` | 可选的 `tool_action` 按[操作词表](../../logger/command_labels.py)校验。接受 1 至 3 个不重复的标签，用「、」分隔。首个程序须与 `tool_name` 一致。例如 `git` 对应「git status、rg」 |

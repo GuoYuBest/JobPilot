@@ -150,6 +150,16 @@ def _target_paths(root: Path, text: str) -> list[str]:
     return matches if len(matches) == len({p.casefold() for p in matches}) else []
 
 
+def build_candidate_cards(pool: list[Symbol]) -> list[str]:
+    """仅发送限定名、类型或形参和候选内的引用编号。"""
+    cards = []
+    for s in pool:
+        signature = s.card.removeprefix(s.name).strip().partition(" ")[0]
+        refs = [i for i, other in enumerate(pool, 1) if other.name in s.refs]
+        cards.append(f"{s.name} {signature}" + (f" 引用{refs}" if refs else ""))
+    return cards
+
+
 def _choose_symbols(ranking: _Ranking, symbols: list[Symbol], fingerprint: bytes) -> list[Symbol]:
     """只在首个有效快照上问一次。候选变更后退回当前快照的静态排序。"""
     if ranking.code_selection is not None:
@@ -165,12 +175,7 @@ def _choose_symbols(ranking: _Ranking, symbols: list[Symbol], fingerprint: bytes
     ]
     if not pool:
         return []
-    # 只发送限定名、类型或形参和候选内的引用编号，不发送函数体、注释或文档字符串。
-    cards = []
-    for s in pool:
-        signature = s.card.removeprefix(s.name).strip().partition(" ")[0]
-        refs = [i for i, other in enumerate(pool, 1) if other.name in s.refs]
-        cards.append(f"{s.name} {signature}" + (f" 引用{refs}" if refs else ""))
+    cards = build_candidate_cards(pool)
     start = perf_counter()
     try:
         ids = select_candidates(ranking.text, cards)

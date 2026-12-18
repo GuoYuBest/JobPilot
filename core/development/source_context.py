@@ -8,8 +8,10 @@ from pathlib import Path
 from core.file_snapshot import read_snapshot
 from core.roles.code_index import Symbol
 from core.roles.code_search import covered_definitions, current_source_plan
+from core.roles.role_prompts import Role
 
 from .agent_tools import redact_source
+from .retrieval_scope import discover_code
 from .tool_plan import PLAN_LIMIT, plan_reads
 from .tool_scope import PRIVATE_KEY, ToolError, require_source, source_scope
 
@@ -66,11 +68,15 @@ def _excerpt(symbol: Symbol, limit: int, focus: int | None) -> tuple[str, bool]:
     return "\n".join(rows), complete
 
 
-def build_source_context(root: Path, phase: str | None, *, locations: tuple[str, ...] = ()) -> str:
+def build_source_context(
+    root: Path, phase: str | None, *, locations: tuple[str, ...] = (), role: Role | None = None
+) -> str:
     """只使用本次定位选中的符号，重新核验清单与文件内容。失败保留原坐标核查路径。"""
     candidates, changes = current_source_plan(root, phase)
     if not candidates:
-        return plan_reads(phase, locations, frozenset(), ())
+        evidence = discover_code(root, phase, role)
+        plan = plan_reads(phase, locations, frozenset(), ())
+        return "\n".join(filter(None, (evidence, plan)))[:_LIMIT]
     parts = [_NOTICE]
     remaining = _LIMIT - len(_NOTICE) - PLAN_LIMIT - 1
     verified: set[str] = set()
