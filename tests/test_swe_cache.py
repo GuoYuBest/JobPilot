@@ -1,7 +1,7 @@
 """显式启用的本机 Codex 请求对照。仅比较字段，不推算服务端命中率。
 
 JOBPILOT_CACHE_PROBE=1 时运行 uv run --locked pytest tests/test_swe_cache.py -s。
-使用临时配置与合成文本，模拟端拒绝首个请求，不下发工具调用。分别验证独立启动
+使用临时配置与合成文本，模拟端拒绝首个请求或返回虚构用量，不下发工具调用。分别验证独立启动
 和同源分叉，后者按请求比较公共消息、角色隔离、缓存键与 Session-Id，不记录原文。
 """
 
@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 from collections.abc import Iterator
+from contextlib import contextmanager
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -23,13 +24,15 @@ from pydantic import BaseModel, ConfigDict, GetJsonSchemaHandler
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
 
-from core.development import swe_driver
+from core.development import cache_probe, swe_driver
 from core.development.agent_tools import resolve_fork_tool, tool_specs
 from core.development.codex_model import codex_command, evaluation_workspace
 from core.development.swe_driver import _Session
 from core.development.swe_usage import TurnMeter
+from core.file_snapshot import read_snapshot
 from core.intent import ExecutionReport, ReviewReport, TaskBreakdown
 from core.intent.output_schema import render_output_schema
+from core.intent.task_state import MonitoringInterruptedError
 from core.intent.work_plan import IndependentTestReport, RequirementAnalysis
 from core.logger.codex_events import CodexEvents
 from core.roles import Role
@@ -81,7 +84,7 @@ def _summarize(body: dict[str, Any]) -> dict[str, bytes]:
         "has_action": "jobpilot__role_action" in json.dumps(items[0]["tools"]),
     }
     for index, item in enumerate(items[1:], 1):
-        if item["role"] not in ("user", "developer"):
+        if item["role"] not in ("user", "developer", "assistant"):
             raise ValueError("未识别的消息角色")
         groups[f"{item['role']}_{index}"] = item["content"]
     return {k: _digest(v) for k, v in groups.items()}
@@ -232,11 +235,37 @@ def _capture(
             child.kill()
 
 
-@pytest.fixture
-def probe_server() -> Iterator[tuple[HTTPServer, Queue[dict[str, bytes]]]]:
+def _stream_reply(index: int) -> bytes:
+    """回放固定用量，验证分叉后读取的是本轮用量。"""
+    inputs, cached, field = ((5000, 0, "ack"), (5100, 4900, "ack"), (5100, 0, "accepted"))[index]
+    usage = dict(
+        input_tokens=inputs,
+        input_tokens_details=dict(cached_tokens=cached),
+        output_tokens=5,
+        total_tokens=inputs + 5,
+    )
+    item = dict(
+        type="message",
+        id=f"msg_{index}",
+        role="assistant",
+        phase="final_answer",
+        content=[dict(type="output_text", text=json.dumps({field: True}, separators=(",", ":")))],
+    )
+    response = dict(id=f"resp_{index}")
+    events = (
+        dict(type="response.created", response=response),
+        dict(type="response.output_item.done", output_index=0, item=item),
+        dict(type="response.completed", response=dict(response, status="completed", usage=usage)),
+    )
+    return b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)
+
+
+@contextmanager
+def _serve_probe(*, complete: bool = False) -> Iterator[tuple[HTTPServer, Queue[dict[str, bytes]]]]:
     if os.getenv("JOBPILOT_CACHE_PROBE") != "1":
         pytest.skip("需显式开启本机 CLI 对照")
     incoming: Queue[dict[str, bytes]] = Queue()
+    replies = iter(map(_stream_reply, range(3))) if complete else iter(())
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 5
@@ -251,6 +280,13 @@ def probe_server() -> Iterator[tuple[HTTPServer, Queue[dict[str, bytes]]]]:
                 snapshot = _summarize(json.loads(self.rfile.read(size)))
                 snapshot["header"] = _digest(self.headers.get("Session-Id"))
                 incoming.put(snapshot)
+                if (reply := next(replies, None)) is not None:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(reply)))
+                    self.end_headers()
+                    self.wfile.write(reply)
+                    return
             self.send_error(400)
 
     with (
@@ -266,6 +302,94 @@ def probe_server() -> Iterator[tuple[HTTPServer, Queue[dict[str, bytes]]]]:
             server.shutdown()
             thread.join()
     assert server.fileno() == -1
+
+
+@pytest.fixture
+def probe_server() -> Iterator[tuple[HTTPServer, Queue[dict[str, bytes]]]]:
+    with _serve_probe() as probe:
+        yield probe
+
+
+def test_warm_probe_requires_explicit_execution() -> None:
+    with patch("sys.argv", ["cache_probe"]), patch.object(cache_probe, "_probe") as run:
+        with pytest.raises(SystemExit) as caught:
+            cache_probe.main()
+        assert caught.value.code == 2
+        run.assert_not_called()
+
+
+def test_warm_probe_rejects_missing_final_log(capsys: pytest.CaptureFixture[str]) -> None:
+    with (
+        patch("sys.argv", ["cache_probe", "--execute"]),
+        patch.object(cache_probe, "get_development_settings"),
+        patch.object(cache_probe, "configure_llm_logging"),
+        patch.object(cache_probe, "configured_codex_model", return_value="gpt-test"),
+        patch.object(cache_probe, "resolve_codex_cli", return_value="codex"),
+        patch.object(cache_probe, "log_event"),
+        patch.object(cache_probe, "is_request_tracked", return_value=False),
+        patch.object(cache_probe, "_probe") as run,
+        pytest.raises(SystemExit, match="监测收尾失败"),
+    ):
+        cache_probe.main()
+    run.assert_called_once()
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fault", ["none", "parent_reply", "changed_history", "monitor"])
+def test_warm_probe_forks_only_after_verified_parent(tmp_path: Path, fault: str) -> None:
+    reply = _stream_reply
+
+    def snapshot(path: Path, limit: int) -> bytes:
+        data = read_snapshot(path, limit)
+        if fault == "changed_history" and fetch.call_count == 2:
+            return data + b" "
+        return data
+
+    def respond(index: int) -> bytes:
+        data = reply(index)
+        return data.replace(b"true", b"false") if fault == "parent_reply" else data
+
+    with (
+        patch(__name__ + "._stream_reply", respond),
+        _serve_probe(complete=True) as (server, incoming),
+        patch.object(swe_driver, "gettempdir", return_value=str(tmp_path)),
+        patch.object(swe_driver, "is_request_tracked", return_value=True) as tracked,
+        patch.object(cache_probe, "is_request_tracked", return_value=True),
+        patch.object(swe_driver, "get_request_id", return_value="1" * 32),
+        patch.object(cache_probe, "read_snapshot", side_effect=snapshot) as fetch,
+    ):
+        root, command = _probe_command(server, False)
+        args = (command, root, _probe_env(tmp_path))
+        if fault == "monitor":
+            with patch("core.logger.codex_events.log_event") as log:
+                log.side_effect = lambda *a, **kw: setattr(tracked, "return_value", False)
+                with pytest.raises(MonitoringInterruptedError, match="握手后"):
+                    cache_probe._probe(*args)
+                assert incoming.empty()
+        elif fault != "none":
+            with pytest.raises(ValueError, match="无法确认单次|父历史发生变化"):
+                cache_probe._probe(*args)
+            assert incoming.qsize() == 1
+        else:
+            rows = cache_probe._probe(*args)
+            assert [(r.input_tokens, r.cached_input_tokens, r.output_tokens) for r in rows] == [
+                (5000, 0, 5),
+                (5100, 4900, 5),
+                (5100, 0, 5),
+            ]
+            first, same, changed = (incoming.get_nowait() for _ in range(3))
+            assert incoming.empty()
+            assert first["header"] == first["key"]
+            assert first.items() <= same.items()
+            assert len(same) == len(first) + 2
+            assert any(key.startswith("assistant_") for key in same.keys() - first.keys())
+            assert same.keys() == changed.keys()
+            differences = {key for key in same if same[key] != changed[key]}
+            assert "format" in differences
+            assert len(differences) == 2
+            assert any(k.startswith("user_") and k not in first for k in differences)
+    assert not list((tmp_path / "JobPilot").iterdir())
+    assert not list(tmp_path.rglob("*.jsonl"))
 
 
 def test_cli_cache_fields(

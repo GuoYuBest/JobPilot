@@ -78,6 +78,14 @@ Windows 角色用 `Test-Path -LiteralPath ... -PathType Leaf` 核实未知文件
 
 ## SWE 响应计量
 
+### 父会话预热对照
+
+仅在明确授权真实调用后运行 `uv run --locked python -m core.development.cache_probe --execute`。[独立探针](cache_probe.py)用临时空目录、固定合成确认任务和当前登录的只读 CLI。先恢复本轮新建的临时父历史，完成一次推理，再各自从已完成的父轮分叉一次。第一个分支沿用父输出格式，第二个更换字段。三轮都禁用 shell，不接受工具调用。父轮失败、历史变动、回执或计量不完整时停止，不重发。只输出本轮标识、模型和各轮计量，不执行题目，不改变工作台默认行为。
+
+复用 LangChain `HumanMessage`、`get_buffer_string`、现有 Pydantic 输出契约生成和只读会话驱动。LangChain 结果缓存无法区分 CLI 子会话的累计用量，故沿用 `TurnMeter` 以父轮为基线，分别与两个分支的末次用量交叉核对。比较子轮缓存输入和父轮输入时单列预热成本，单次命中不能证明多角色整体节省。模拟步骤见[回环测试](../../tests/test_swe_cache.py)。
+
+### 工作台分叉
+
 工作台新评测可选 `--fork`，要求启用标准工具。意图识别独立。进入只读规划时，[会话驱动](swe_driver.py)在临时目录启动未登录的只读父线程，以用户消息注入经核验的公共资料，确认落盘后退出，不启动推理。各角色从同一历史创建独立临时线程，只追加本角色指令、资料和任务，沿用各自输出契约和沙箱。项目经理拆解仍可续接自己的分析。父历史绑定请求、模型、副本、公共文本和文件摘要，核验来源或权限失败时停止，结束后清理临时目录。不同请求间不共享。
 
 CLI 分叉会继承工具定义。[工具适配](agent_tools.py)只注册公共读取和 `role_action`，沿用 LangChain 的 `convert_to_openai_function` 和 Pydantic 生成契约。宿主根据原角色白名单解析动作，再走原参数校验、执行和计量。提示词仍由 `get_buffer_string` 序列化。LangChain 消息历史与回调无法设置 CLI 父线程或验证分叉来源，故复用现有 App Server 通道和 `read_snapshot` 检查本轮历史。[本地回环对照](../../tests/test_swe_cache.py)仅核对请求前缀和键，实际命中以服务返回的缓存输入为准。

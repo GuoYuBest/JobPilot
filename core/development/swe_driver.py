@@ -95,6 +95,7 @@ class _Session:
         self.is_parent = is_parent
         self.parent_ready = False
         self.parent_id = ""
+        self.resume_source = False
         self.history_path: Path | None = None
         options: dict[str, str] = {}
         for flag, value in zip(command[6:-1:2], command[7:-1:2], strict=True):
@@ -175,16 +176,22 @@ class _Session:
         )
 
     def _start_turn(self, number: int) -> None:
+        if self.parent_id and not is_request_tracked(self.request_id):
+            raise MonitoringInterruptedError("分叉会话握手后监测已中断")
         self.pending = _encode(
             id=number, method="turn/start", params=dict(self.turn, threadId=self.thread_id)
         )
         self.pending_id = number
 
-    def continue_planning(self, previous: "_Session") -> None:
+    def inherit_usage(self, previous: "_Session") -> None:
+        """续接和已完成轮次的分叉都从上一轮累计值开始计量。"""
         self.meter.resume_from(previous.meter)
-        self.thread_id = previous.thread_id
         self.previous_turn = previous.turn_id
         self.previous_usage = previous.usage
+
+    def continue_planning(self, previous: "_Session") -> None:
+        self.inherit_usage(previous)
+        self.thread_id = previous.thread_id
         self.call_ids = previous.call_ids
         self.requests = previous.requests
         self.entries, self.lines = previous.entries, previous.lines
@@ -203,7 +210,9 @@ class _Session:
         result = message["result"]
         if self.pending_id == 1:
             options: _Object = {}
+            method = "thread/start"
             if self.parent_id:
+                method = "thread/fork"
                 options.update(
                     threadId=self.parent_id, path=str(self.history_path), excludeTurns=True
                 )
@@ -211,14 +220,30 @@ class _Session:
                 options.update(historyMode="legacy", dynamicTools=agent_tools.fork_tool_specs())
             elif self.tools:
                 options["dynamicTools"] = self.tools
+            if self.resume_source:
+                source = _SOURCE.get()
+                if (
+                    source is None
+                    or not self.parent_id
+                    or self.is_parent
+                    or self.can_write
+                    or self.tools
+                    or not self.evaluation
+                    or not source.matches(self)
+                    or source.thread_id != self.parent_id
+                    or source.history != self.history_path
+                ):
+                    raise ValueError("预热来源未核实")
+                method = "thread/resume"
+            else:
+                options["ephemeral"] = not self.is_parent
             self.pending = _encode(method="initialized") + _encode(
                 id=2,
-                method="thread/fork" if self.parent_id else "thread/start",
+                method=method,
                 params={
                     **({"model": self.model} if self.model else {}),
                     **options,
                     "cwd": str(self.cwd),
-                    "ephemeral": not self.is_parent,
                     "approvalPolicy": "never",
                     "permissions": self.profile,
                 },
@@ -226,7 +251,7 @@ class _Session:
             self.pending_id = 2
         elif self.pending_id == 2:
             sandbox = result["sandbox"]
-            expected_ephemeral = not self.is_parent
+            expected_ephemeral = not (self.is_parent or self.resume_source)
             if (
                 result["activePermissionProfile"]["id"] != self.profile
                 or result["approvalPolicy"] != "never"
@@ -250,7 +275,15 @@ class _Session:
                     raise ValueError("无效的公共父会话")
                 self.history_path = Path(result["thread"]["path"])
             else:
-                if self.parent_id and (
+                if self.resume_source:
+                    if (
+                        self.thread_id != self.parent_id
+                        or result["thread"]["historyMode"] != "legacy"
+                        or not self.history_path
+                        or not self.history_path.samefile(result["thread"]["path"])
+                    ):
+                        raise ValueError("预热回执与公共历史不符")
+                elif self.parent_id and (
                     self.thread_id == self.parent_id
                     or result["thread"]["forkedFromId"] != self.parent_id
                     or result["thread"]["path"] is not None
@@ -683,6 +716,15 @@ class _ForkSource:
     digest: bytes = b""
     identity: tuple[str, Path, str | None, str] | None = None
 
+    def matches(self, session: _Session) -> bool:
+        return (
+            self.identity == (session.request_id, session.cwd, session.model, session.shared)
+            and self.history is not None
+            and bool(self.thread_id)
+            and sha256(read_snapshot(self.history, 4 * 1024**2)).digest() == self.digest
+            and is_request_tracked(session.request_id)
+        )
+
 
 _SOURCE: ContextVar[_ForkSource | None] = ContextVar("swe_fork", default=None)
 
@@ -692,7 +734,7 @@ def fork_enabled() -> bool:
 
 
 @contextmanager
-def fork_session() -> Iterator[None]:
+def fork_session() -> Iterator[Path]:
     """一个评测请求只创建一个只读父线程。目录和模型登录环境分开。"""
     if fork_enabled():
         raise ValueError("禁止嵌套分叉试验")
@@ -703,7 +745,7 @@ def fork_session() -> Iterator[None]:
     with TemporaryDirectory(dir=base, prefix="fork-") as home:
         token = _SOURCE.set(_ForkSource(Path(home)))
         try:
-            yield
+            yield Path(home)
         finally:
             _SOURCE.reset(token)
 
@@ -786,13 +828,7 @@ def prepare_fork(session: _Session, warning_seconds: int, timeout: int | None) -
             raise ValueError("公共历史与已核验资料不符")
         source.thread_id, source.history = parent.thread_id, history
         source.digest = sha256(raw).digest()
-    if (
-        source.identity != identity
-        or not source.history
-        or not source.thread_id
-        or sha256(read_snapshot(source.history, 4 * 1024**2)).digest() != source.digest
-        or not is_request_tracked(session.request_id)
-    ):
+    if not source.matches(session):
         raise ValueError("分叉请求或公共历史已变化")
     session.parent_id, session.history_path = source.thread_id, source.history
 
