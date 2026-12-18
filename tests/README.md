@@ -6,6 +6,8 @@
 
 [数据库测试](test_qdrant_store.py)使用 Qdrant 内存集合、临时磁盘及 LangChain 模拟嵌入，无需服务或密钥。
 
+[首轮对照](test_swe_cache.py)设 `JOBPILOT_CACHE_PROBE=1` 启用。复用 SWE 会话与 Pydantic。LangChain 回调看不到 CLI 最终请求，故用本机回环模拟，只比字段，不测命中。
+
 ## 测试临时目录
 
 Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。优先 `output/temp/`，拒写时用 `output/tests/`。随机创建并移除空目录探测权限，避免将拒写当作重名反复尝试。用 `pytest.MonkeyPatch` 让本次 pytest 随机目录内的新目录继承父权限，避免 Python 仅属主权限阻止受限进程读写自建数据。退出还原，不改既有文件、角色权限或用户配置。用 `-p no:cacheprovider` 避免缓存写入。

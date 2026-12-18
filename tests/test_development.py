@@ -653,6 +653,17 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
         None,
         None,
     ]
+    # 共享的是输入前缀。各阶段只发送当前契约，防止将其他回执分支重复计入首响。
+    contracts: list[type[BaseModel]] = [
+        RequirementAnalysis,
+        TaskBreakdown,
+        ExecutionReport,
+        IndependentTestReport,
+        ReviewReport,
+    ]
+    assert [c["meter"].parts.schema_chars for c in calls[1:]] == [
+        len(render_output_schema(contract)) for contract in contracts
+    ]
     for index, c in enumerate(calls):
         full = c["prompt"].decode()
         parts = c["meter"].parts
