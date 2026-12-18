@@ -219,22 +219,73 @@ def test_archive_rejects_invalid_arguments(args: list[str]) -> None:
     archive.assert_not_called()
 
 
+@pytest.mark.parametrize("mode", ["--fork", "--warm-fork"])
 @pytest.mark.parametrize(
     "args",
     [
         ["prepare"],
-        ["grade"],
-        ["run", "--arm", "direct"],
-        ["run", "--arm", "platform", "--resume-access", _RID, "1"],
+        ["grade", "--execute"],
+        ["archive"],
+        ["run", "--case", _TASK.id, "--arm", "direct", "--execute"],
+        ["run", "--case", _TASK.id, "--arm", "platform"],
+        ["run", "--arm", "platform", "--execute", "--resume-access", _RID, "1"],
+        ["run", "--arm", "platform", "--execute", "--fork", "--warm-fork"],
     ],
 )
-def test_fork_only_for_new_workbench_trial(args: list[str]) -> None:
+def test_fork_only_for_new_workbench_trial(args: list[str], mode: str) -> None:
     with (
-        patch("sys.argv", ["swe_eval", args[0], "swe-test", *args[1:], "--fork"]),
+        patch("sys.argv", ["swe_eval", args[0], "swe-test", *args[1:], mode]),
         pytest.raises(SystemExit) as caught,
     ):
         swe_eval.main()
     assert caught.value.code == 2
+
+
+@pytest.mark.parametrize("mode", ["", "--fork", "--warm-fork"])
+def test_workbench_fork_modes_and_warmup_usage(prepared: Path, mode: str) -> None:
+    roles = ["intent", "project_manager"]
+    if mode == "--warm-fork":
+        roles.insert(1, "warmup")
+    args = ["swe_eval", "run", prepared.name, "--case", _TASK.id, "--arm", "platform", "--execute"]
+    if mode:
+        args.append(mode)
+
+    def respond(text: str, *, execute: bool) -> RouteResult:
+        for i, role in enumerate(roles):
+            meter = start_meter(role, text)
+            total = dict(inputTokens=24, cachedInputTokens=i * 10, outputTokens=3)
+            meter.observe("thread/tokenUsage/updated", {"tokenUsage": {"total": total}})
+        return RouteResult(status="clarify", message="等待", request_id=_RID)
+
+    dest = prepared / f"{_TASK.id}-platform"
+    with (
+        patch("sys.argv", args),
+        patch.object(swe_eval, "_OUTPUT", prepared.parent),
+        patch.object(swe_trial, "fork_session") as scope,
+        patch.object(swe_trial, "run_development", side_effect=respond),
+        patch.object(swe_trial, "_tokens", return_value=(24 * len(roles), 3 * len(roles))),
+        patch.object(swe_trial, "get_development_task", return_value=None),
+    ):
+        swe_eval.main()
+        if mode:
+            scope.assert_called_once_with(warm=mode == "--warm-fork")
+        else:
+            scope.assert_not_called()
+    report = swe_eval.publish(prepared, prepared / "logs")
+    side = report.cases[0].platform
+    assert side and side.cache_calls and side.tool_trace and side.stages
+    assert [row.role for row in side.cache_calls] == [row.role for row in side.tool_trace] == roles
+    assert [row.first_cached_input_tokens for row in side.cache_calls] == [
+        i * 10 for i in range(len(roles))
+    ]
+    assert side.input_tokens == 24 * len(roles)
+    assert side.output_tokens == 3 * len(roles)
+    assert side.stages[0].responses == len(roles)
+    assert side.stages[0].cached_input_tokens == sum(i * 10 for i in range(len(roles)))
+    assert json.loads((dest / "usage.json").read_bytes()) == [
+        [row.responses[0].model_dump(exclude={"tools"})] for row in side.tool_trace
+    ]
+    assert read_swe_history(prepared / "logs").reports == [report]
 
 
 def test_no_replay_on_pause(prepared: Path) -> None:

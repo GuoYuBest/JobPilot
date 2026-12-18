@@ -24,11 +24,11 @@ from pydantic import BaseModel, ConfigDict, GetJsonSchemaHandler
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
 
-from core.development import cache_probe, swe_driver
+from core.development import cache_probe, fork_warmup, swe_driver
 from core.development.agent_tools import resolve_fork_tool, tool_specs
 from core.development.codex_model import codex_command, evaluation_workspace
 from core.development.swe_driver import _Session
-from core.development.swe_usage import TurnMeter
+from core.development.swe_usage import TurnMeter, measure_trial, start_meter
 from core.file_snapshot import read_snapshot
 from core.intent import ExecutionReport, ReviewReport, TaskBreakdown
 from core.intent.output_schema import render_output_schema
@@ -84,6 +84,9 @@ def _summarize(body: dict[str, Any]) -> dict[str, bytes]:
         "has_action": "jobpilot__role_action" in json.dumps(items[0]["tools"]),
     }
     for index, item in enumerate(items[1:], 1):
+        if item.get("type") == "additional_tools":
+            groups[f"tools_{index}"] = item["tools"]
+            continue
         if item["role"] not in ("user", "developer", "assistant"):
             raise ValueError("未识别的消息角色")
         groups[f"{item['role']}_{index}"] = item["content"]
@@ -237,7 +240,9 @@ def _capture(
 
 def _stream_reply(index: int) -> bytes:
     """回放固定用量，验证分叉后读取的是本轮用量。"""
-    inputs, cached, field = ((5000, 0, "ack"), (5100, 4900, "ack"), (5100, 0, "accepted"))[index]
+    inputs, cached, field = ((5000, 0, "ack"), (5100, 4900, "ack"), (5100, 0, "accepted"))[
+        min(index, 2)
+    ]
     usage = dict(
         input_tokens=inputs,
         input_tokens_details=dict(cached_tokens=cached),
@@ -261,11 +266,11 @@ def _stream_reply(index: int) -> bytes:
 
 
 @contextmanager
-def _serve_probe(*, complete: bool = False) -> Iterator[tuple[HTTPServer, Queue[dict[str, bytes]]]]:
+def _serve_probe(*, replies_count: int = 0) -> Iterator[tuple[HTTPServer, Queue[dict[str, bytes]]]]:
     if os.getenv("JOBPILOT_CACHE_PROBE") != "1":
         pytest.skip("需显式开启本机 CLI 对照")
     incoming: Queue[dict[str, bytes]] = Queue()
-    replies = iter(map(_stream_reply, range(3))) if complete else iter(())
+    replies = map(_stream_reply, range(replies_count))
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 5
@@ -351,10 +356,10 @@ def test_warm_probe_forks_only_after_verified_parent(tmp_path: Path, fault: str)
 
     with (
         patch(__name__ + "._stream_reply", respond),
-        _serve_probe(complete=True) as (server, incoming),
+        _serve_probe(replies_count=3) as (server, incoming),
         patch.object(swe_driver, "gettempdir", return_value=str(tmp_path)),
         patch.object(swe_driver, "is_request_tracked", return_value=True) as tracked,
-        patch.object(cache_probe, "is_request_tracked", return_value=True),
+        patch.object(fork_warmup, "is_request_tracked", return_value=True),
         patch.object(swe_driver, "get_request_id", return_value="1" * 32),
         patch.object(cache_probe, "read_snapshot", side_effect=snapshot) as fetch,
     ):
@@ -390,6 +395,81 @@ def test_warm_probe_forks_only_after_verified_parent(tmp_path: Path, fault: str)
             assert any(k.startswith("user_") and k not in first for k in differences)
     assert not list((tmp_path / "JobPilot").iterdir())
     assert not list(tmp_path.rglob("*.jsonl"))
+
+
+def test_workbench_warm_fork_preserves_parent_and_counts_only_new_tokens(tmp_path: Path) -> None:
+    request = "a" * 32
+    shared = "shared instructions"
+    env = _probe_env(tmp_path)
+    profiles = (
+        (Role.PROJECT_MANAGER, RequirementAnalysis, False, "document"),
+        (Role.PROJECT_MANAGER, TaskBreakdown, False, "breakdown"),
+        (Role.BACKEND_DEVELOPER, ExecutionReport, True, None),
+        (Role.TEST_ENGINEER, IndependentTestReport, True, None),
+        (Role.CODE_REVIEWER, ReviewReport, False, None),
+    )
+    with (
+        _serve_probe(replies_count=6) as (server, incoming),
+        patch.object(swe_driver, "gettempdir", return_value=str(tmp_path)),
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(fork_warmup, "is_request_tracked", return_value=True),
+        patch.object(swe_driver, "get_request_id", return_value=request),
+        patch.object(fork_warmup, "log_event") as requested,
+        patch("core.logger.codex_events.log_event") as log,
+        measure_trial() as meters,
+        swe_driver.fork_session(warm=True),
+    ):
+        root, command = _probe_command(server, False)
+        assert swe_driver.needs_warmup()
+        fork_warmup.warm_workbench(
+            command,
+            root,
+            env,
+            shared,
+            root_chars=4,
+            instruction_chars=5,
+            timeout=15,
+        )
+        assert not swe_driver.needs_warmup()
+        requested.assert_called_once()
+        assert meters[0].parts and meters[0].parts.root_chars == 4
+        parent = incoming.get_nowait()
+        for role, contract, write, phase in profiles:
+            root, command = _probe_command(server, write)
+            schema = tmp_path / "schema.json"
+            schema.write_text(render_output_schema(contract), encoding="utf8")
+            private = phase or role.value
+            prompt = shared + private
+            swe_driver.run_metered(
+                [*command[:-1], "--output-schema", str(schema), "-"],
+                cwd=root,
+                env=env,
+                events=CodexEvents(role),
+                prompt=prompt.encode(),
+                shared=shared,
+                standard_tools=True,
+                warning_seconds=10,
+                timeout=20,
+                meter=start_meter(role.value, prompt),
+                planning=swe_driver.PlanningStep(request, phase, 100, 50000) if phase else None,
+            )
+            data = incoming.get_nowait()
+            assert all(data.get(k) == v for k, v in parent.items() if k != "format")
+            assert any(k.startswith("assistant_") for k in data)
+            marker = _digest([{"type": "input_text", "text": private}])
+            assert marker in data.values()
+            if phase is None:
+                assert _digest([{"type": "input_text", "text": "document"}]) not in data.values()
+        assert incoming.empty()
+        assert [m.role for m in meters] == ["warmup", *[r.value for r, *_ in profiles]]
+        assert [m.samples[0].input_tokens for m in meters] == [5000] + [5100] * 5
+        counts = [
+            event.kwargs["input_tokens"]
+            for event in log.call_args_list
+            if event.args[0] == "turn.completed"
+        ]
+        assert counts == [5000] + [5100] * 5
+    assert not list((tmp_path / "JobPilot").iterdir())
 
 
 def test_cli_cache_fields(

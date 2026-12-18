@@ -187,7 +187,11 @@ class _Session:
         """续接和已完成轮次的分叉都从上一轮累计值开始计量。"""
         self.meter.resume_from(previous.meter)
         self.previous_turn = previous.turn_id
-        self.previous_usage = previous.usage
+        # 规划拆解可能是预热后的第三轮，上一轮报告只含本轮增量。
+        self.previous_usage = {
+            key: value + previous.previous_usage.get(key, 0)
+            for key, value in previous.usage.items()
+        }
 
     def continue_planning(self, previous: "_Session") -> None:
         self.inherit_usage(previous)
@@ -711,6 +715,8 @@ def _kill_if_running(child: subprocess.Popen[bytes]) -> None:
 @dataclass(repr=False)
 class _ForkSource:
     home: Path
+    warm: bool = False
+    baseline: _Session | None = None
     thread_id: str = ""
     history: Path | None = None
     digest: bytes = b""
@@ -733,8 +739,13 @@ def fork_enabled() -> bool:
     return _SOURCE.get() is not None
 
 
+def needs_warmup() -> bool:
+    source = _SOURCE.get()
+    return source is not None and source.warm and source.baseline is None
+
+
 @contextmanager
-def fork_session() -> Iterator[Path]:
+def fork_session(*, warm: bool = False) -> Iterator[Path]:
     """一个评测请求只创建一个只读父线程。目录和模型登录环境分开。"""
     if fork_enabled():
         raise ValueError("禁止嵌套分叉试验")
@@ -743,7 +754,7 @@ def fork_session() -> Iterator[Path]:
     if base.resolve() != base:
         raise OSError("临时目录被重定向")
     with TemporaryDirectory(dir=base, prefix="fork-") as home:
-        token = _SOURCE.set(_ForkSource(Path(home)))
+        token = _SOURCE.set(_ForkSource(Path(home), warm=warm))
         try:
             yield Path(home)
         finally:
@@ -776,14 +787,17 @@ def prepare_fork(session: _Session, warning_seconds: int, timeout: int | None) -
         source is None
         or not session.evaluation
         or not session.shared
-        or not session.tools
+        or (not session.tools and not session.resume_source)
         or not session.request_id
         or not is_request_tracked(session.request_id)
     ):
         raise ValueError("分叉缺少评测请求、公共资料或授权工具")
     identity = (session.request_id, session.cwd, session.model, session.shared)
     if source.identity is None:
-        if session.can_write or session.events.role is not Role.PROJECT_MANAGER:
+        if session.can_write or (
+            session.events.role is not Role.PROJECT_MANAGER
+            and not (session.resume_source and session.events.role is None)
+        ):
             raise ValueError("分叉必须从只读规划开始")
         source.identity = identity
         parent = _Session(
@@ -861,7 +875,10 @@ def run_metered(
             evaluation=evaluation,
         )
         plans = _PLANS.get() if evaluation else None
-        if fork_enabled() and evaluation and events.role is not None:
+        source = _SOURCE.get() if evaluation and events.role is not None else None
+        if source is not None:
+            if source.warm and source.baseline is None:
+                raise ValueError("公共预热尚未完成")
             prepare_fork(session, warning_seconds, timeout)
         if planning and (
             not evaluation
@@ -884,6 +901,8 @@ def run_metered(
                 if previous:
                     _finish(previous.child)
                     stack.close()
+                if source is not None and source.baseline is not None:
+                    session.inherit_usage(source.baseline)
                 child = _open_child(stack, session, env)
             _exchange(child, session, warning_seconds, timeout)
             if (

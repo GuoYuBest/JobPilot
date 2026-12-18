@@ -90,6 +90,12 @@ _CALL = dict(
 )
 
 
+def test_direct_rejects_workbench_warmup_call() -> None:
+    direct = dict(_MEASURED, request_id=None, cache_calls=[dict(_CALL, role="warmup")])
+    with pytest.raises(ValidationError, match="调用角色与作答入口不符"):
+        SweReport.model_validate(dict(_REPORT, cases=[dict(_CASE, direct=direct)]))
+
+
 def test_tool_trace_both_sides_and_redaction(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

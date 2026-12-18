@@ -58,9 +58,10 @@ from .context_session import ContextPersistenceError
 from .context_store import ContextStore, ContextUsage, get_context_session_id
 from .event_stream import read_event_stream
 from .execution_monitor import run_execution
+from .fork_warmup import warm_workbench
 from .local_summary import open_local_summary
 from .source_context import build_source_context
-from .swe_driver import PlanningStep, fork_enabled, planning_session, run_metered
+from .swe_driver import PlanningStep, fork_enabled, needs_warmup, planning_session, run_metered
 from .swe_usage import TurnMeter, start_meter
 from .task_store import TaskConflictError, TaskSession, get_development_task
 
@@ -687,6 +688,27 @@ class CodexChatModel(BaseChatModel):
                 command.extend(["-c", "project_doc_max_bytes=0"])
             elif fork:
                 raise ContextCompressionError("分叉前无法核验当前根规则")
+        if fork and needs_warmup():
+            if (
+                self.role is not Role.PROJECT_MANAGER
+                or can_write
+                or not shared
+                or original_system is None
+                or summary_id is not None
+            ):
+                raise ContextCompressionError("只允许从完整的只读需求分析开始预热")
+            _check_cancellation(request_id)
+            warm_workbench(
+                [*command, "-"],
+                root,
+                build_child_environment(),
+                shared,
+                root_chars=original_system.additional_kwargs[PROJECT_PREFIX_CHARS]
+                - len(PROJECT_NOTICE),
+                instruction_chars=len(common) + len(PROJECT_NOTICE),
+                timeout=self.settings.timeout_seconds,
+            )
+            _check_cancellation(request_id)
         with TemporaryDirectory(prefix="jobpilot-codex-") as directory:
             output = Path(directory) / "reply.txt"
             if output_model is not None:

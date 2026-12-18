@@ -85,9 +85,9 @@ class TurnMeter:
         return self._reported_writes - self._prior_writes
 
     def resume_from(self, previous: "TurnMeter") -> None:
-        """只复制同角色上一轮的数值基线，不继承工具、内容或响应计时。"""
+        """只复制同角色上一轮或公共预热的数值基线，不继承工具、内容或响应计时。"""
         if (
-            self.role != previous.role
+            (self.role != previous.role and previous.role != "warmup")
             or previous.context_tokens is None
             or not self.is_valid
             or self._total != (0, 0, 0)

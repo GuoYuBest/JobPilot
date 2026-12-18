@@ -21,7 +21,12 @@ uv run --locked python -m core.monitor.swe_eval run swe-demo --case JP-001 --arm
 uv run --locked python -m core.monitor.swe_eval grade swe-demo --execute
 ```
 
-试验跨角色缓存时，只在新一轮 `run ... --arm platform --execute` 末尾加 `--fork`。该选项使用[只读公共父线程](../development/README.md#swe-响应计量)，不增加模型预热轮次，不支持直连或恢复。比较时单列各角色首次响应的缓存输入，项目经理后续拆解不算首次。默认行为不变。
+试验跨角色缓存时，仅在新一轮 `run ... --arm platform --execute` 末尾选择一种[工作台分叉](../development/README.md#工作台分叉)模式。默认不分叉，直连或恢复均不支持这两个选项。
+
+- `--fork` 只注入公共资料，不增加模型预热轮次。
+- `--warm-fork` 在分叉前增加一次只读父会话推理。报告单列公共预热（`warmup`），其响应、耗时与用量计入全程。各角色沿用同一父轮的累计用量基线，分别核算增量。
+
+比较时单列各角色首次响应的缓存输入，项目经理后续拆解不算首次。核对全程未缓存输入时应包含父轮成本。
 
 两条 run 各调用真实 Codex 一次作答，平台内部按角色调用多次。仅在明确授权后执行，按需选择题号，每个题号和组别只运行一次。直连复用 LangChain PromptTemplate 和 RunnableLambda，工作台复用手动分派、独立测试、审查及交付证据检查。两组都通过本机 CLI 的 [App Server 临时会话](../development/README.md#swe-响应计量)作答，统一指定模型与低推理强度，作答目录只含起点快照和本地依赖。宿主按目录隔离，无法提供虚拟机级隔离。
 

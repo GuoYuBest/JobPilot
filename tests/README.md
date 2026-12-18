@@ -6,7 +6,7 @@
 
 [数据库测试](test_qdrant_store.py)使用 Qdrant 内存集合、临时磁盘及 LangChain 模拟嵌入，无需服务或密钥。
 
-[首轮与分叉](test_swe_cache.py)设 `JOBPILOT_CACHE_PROBE=1` 启用。回环核对前缀、键和预热用量差值，不测真实命中。
+[首轮与分叉](test_swe_cache.py)设 `JOBPILOT_CACHE_PROBE=1` 启用。回环核对前缀、键、四角色预热及续接用量，不测真实命中。
 
 ## 测试临时目录
 

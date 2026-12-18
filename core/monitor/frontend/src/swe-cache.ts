@@ -2,7 +2,7 @@ import { roles } from './labels.ts'
 import { isObject } from './workflow.ts'
 
 export const cacheRoles = {
-  direct: 'Codex 直连', intent: '意图识别', project_manager: roles.project_manager,
+  direct: 'Codex 直连', intent: '意图识别', warmup: '公共预热', project_manager: roles.project_manager,
   backend_developer: roles.backend_developer, frontend_developer: roles.frontend_developer,
   test_engineer: roles.test_engineer, code_reviewer: roles.code_reviewer, unknown: '角色未知',
 }

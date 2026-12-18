@@ -620,6 +620,41 @@ def test_excerpts_stay_out_of_shared_context_and_do_not_trigger_summary(
             assert prompt.index("test-excerpt") < prompt.rindex("修改筛选并验证")
 
 
+def test_swe_warmup_precedes_planning_and_excludes_private_messages(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_development_settings().model_copy(update={"standard_tools": True})
+    monkeypatch.setattr("backend.config._development", settings)
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("完成"),
+        _PASSED,
+        _AUDIT,
+    )
+    with (
+        evaluation_workspace("gpt-test") as root,
+        measure_trial() as meters,
+        fork_session(warm=True),
+        patch("core.development.codex_model.run_metered", side_effect=cli),
+        patch("core.development.fork_warmup.confirm_parent") as parent,
+        patch("core.development.codex_model.needs_warmup", side_effect=lambda: not parent.called),
+    ):
+        (root / ".git").mkdir()
+        (root / "AGENTS.md").write_text("公共根规则", encoding="utf8")
+        result = run_development("私有开发需求", execute=True)
+    assert result.status == "routed"
+    parent.assert_called_once()
+    command, _, _, shared, meter = parent.call_args.args
+    assert "shell_tool" in command and "--output-schema" not in command
+    assert "公共根规则" in shared and "私有开发需求" not in shared and "role_action" not in shared
+    assert [m.role for m in meters[:3]] == ["intent", "warmup", "project_manager"]
+    assert meter is meters[1] and meter.parts and meter.parts.root_chars > 0
+    assert meter.parts.task_chars == meter.parts.role_chars == 0
+
+
 def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextStore) -> None:
     location = "src/filter.py <Filter> & caller"
     _set_replies(

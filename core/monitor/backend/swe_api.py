@@ -86,7 +86,7 @@ class _Call(_Record):
     @field_validator("role")
     @classmethod
     def _validate_role(cls, value: str) -> str:
-        if value not in (*Role, "direct", "intent", "unknown"):
+        if value not in (*Role, "direct", "intent", "warmup", "unknown"):
             raise ValueError("调用角色无效")
         return value
 

@@ -213,16 +213,20 @@ def publish(folder: Path, directory: Path) -> SweReport:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=["prepare", "run", "grade", "archive"])
     parser.add_argument("round_id")
     parser.add_argument("--case", choices=[t.id for t in TASKS])
     parser.add_argument("--arm", choices=["direct", "platform"])
     parser.add_argument("--execute", action="store_true")
-    parser.add_argument("--fork", action="store_true", help="工作台从本轮公共资料派生独立临时会话")
+    forks = parser.add_mutually_exclusive_group()
+    forks.add_argument("--fork", action="store_true", help="工作台从本轮公共资料派生独立临时会话")
+    forks.add_argument("--warm-fork", action="store_true", help="工作台先额外推理一次，再分叉")
     parser.add_argument("--resume-access", metavar=("REQUEST_ID", "REVISION"), nargs=2)
     args = parser.parse_args()
-    if args.fork and (args.action != "run" or args.arm != "platform" or args.resume_access):
+    if (args.fork or args.warm_fork) and (
+        args.action != "run" or args.arm != "platform" or args.resume_access
+    ):
         parser.error("分叉仅用于新工作台作答")
     if not ROUND_ID.fullmatch(args.round_id):
         parser.error("使用 swe- 开头的英文小写轮次编号")
@@ -264,6 +268,7 @@ def main() -> None:
             dest,
             resume_access=resume,
             fork=args.fork,
+            warm_fork=args.warm_fork,
         )
         print(result.reason)
     print(folder)

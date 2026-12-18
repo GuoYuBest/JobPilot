@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { act } from 'react'
+import { roles } from './labels.ts'
 import { mountMonitor } from './monitor-test-page.ts'
 import { type CacheCall, cacheStats } from './swe-cache.ts'
 import { type Outcome, validSnapshot } from './swe-report.ts'
@@ -28,6 +29,38 @@ const example = {
   reference: '2'.repeat(40), red: 1, green: 1, direct, platform: { ...legacy, cache_calls: [first, next] },
 }
 const report = { version: 1, id: 'local-1', model: 'fixture', created: '2026-01-01T00:00:00Z' }
+
+const calls: CacheCall[] = [
+  first,
+  { ...first, role: 'warmup', input_tokens: 40, first_input_tokens: 40,
+    cached_input_tokens: 0, first_cached_input_tokens: 0 },
+  { ...first, role: 'project_manager', input_tokens: 50, first_input_tokens: 50,
+    cached_input_tokens: 40, first_cached_input_tokens: 40 },
+]
+const warmed: Outcome = {
+  ...legacy, output_tokens: 3, cache_calls: calls,
+  stages: [{ stage: 'final', elapsed_ms: 300, input_tokens: 100, output_tokens: 3,
+    cached_input_tokens: 50, responses: 3 }],
+  tool_counts: { total: 0, search: 0, read: 0, edit: 0, verify: 0, other: 0 },
+  tool_trace: calls.map(({ role, input_tokens, cached_input_tokens }) => ({
+    role, responses: [{ stage: 'final', elapsed_ms: 100, input_tokens, cached_input_tokens, output_tokens: 1, tools: [] }],
+  })),
+}
+
+test('公共预热只允许出现在工作台的评测调用和逐响应记录中', () => {
+  const valid = (side: 'direct' | 'platform', result: Outcome) =>
+    validSnapshot({ report: { ...report, cases: [{ ...example, [side]: result }] } })
+  assert.ok(!Object.hasOwn(roles, 'warmup'))
+  assert.ok(valid('platform', warmed))
+  assert.ok(valid('platform', { ...warmed, cache_calls: null }))
+  assert.ok(valid('platform', { ...warmed, tool_trace: null }))
+  assert.ok(!valid('platform', { ...warmed, cache_calls: [first, { ...calls[1], role: 'intent' }, calls[2]] }))
+  const asDirect = (role: CacheCall['role']) => role === 'warmup' ? role : 'direct'
+  assert.ok(!valid('direct', { ...warmed, tool_trace: null,
+    cache_calls: calls.map(call => ({ ...call, role: asDirect(call.role) })) }))
+  assert.ok(!valid('direct', { ...warmed, cache_calls: null,
+    tool_trace: warmed.tool_trace?.map(turn => ({ ...turn, role: asDirect(turn.role) })) }))
+})
 
 test('调用明细兼容缺测，拒绝角色、缓存、首响、阶段和字符计量冲突', () => {
   const valid = (cache_calls: unknown, stages: unknown = legacy.stages) => validSnapshot({
@@ -64,7 +97,7 @@ test('缓存汇总移至角色对比，首响只用双方明细齐全的题，�
   const oldCase = { ...example, id: 'JP-2', platform: {
     ...legacy, stages: legacy.stages?.map(stage => ({ ...stage, cached_input_tokens: 30 })),
   } }
-  const replies = [[example, oldCase], [example], [oldCase]]
+  const replies = [[example, oldCase], [example], [{ ...example, platform: warmed }], [oldCase]]
   t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
     if (path === '/api/tasks') return Response.json([])
     assert.equal(options.method, 'GET')
@@ -97,6 +130,17 @@ test('缓存汇总移至角色对比，首响只用双方明细齐全的题，�
   assert.deepEqual(roleRows()[3].all('td').map(cell => cell.textContent), [
     '1', '2', '—', '—', '30', '44.4%', '20', '35', '—',
   ])
+  await fire(page.one('button', '刷新报告'))
+  assert.deepEqual(roleRows().slice(1).map(row => {
+    const cells = row.all('td')
+    return [row.one('th').textContent, ...[0, 1, 2, 4, 5, 8].map(i => cells[i].textContent)]
+  }), [
+    ['JobPilot 工作台', '3', '3', '0', '50', '50.0%', '103'],
+    ['意图识别', '1', '1', '0', '0', '100.0%', '11'],
+    ['公共预热', '1', '1', '0', '40', '0.0%', '41'],
+    ['项目经理', '1', '1', '0', '10', '80.0%', '51'],
+  ])
+  assert.match(panel('角色对比').textContent, /右侧 · JobPilot 工作台累计调用 3 次平均首响 100 ms首次命中率 50\.0%/)
   await fire(page.one('button', '刷新报告'))
   assert.match(page.textContent, /调用明细 0 \/ 1 题/)
   assert.match(panel('阶段对比').one('tfoot').textContent, /50\.0%.*30\.0%/)
