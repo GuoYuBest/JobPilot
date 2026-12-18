@@ -2,7 +2,7 @@ import { memo, useEffect, useRef, useState } from 'react'
 import {
   Activity, BrainCircuit, ChartColumn, CheckCheck, ChevronDown, ChevronRight, Circle, CircleAlert, CircleCheck,
   CircleDot, ClipboardList, Columns3, FileSearch, Folder, Folders, Gauge, GitBranch, HardDrive,
-  Layers, LibraryBig, ListFilter, MessagesSquare, Pencil, Plug, Plus, Search, Wrench,
+  Layers, LibraryBig, ListFilter, MessagesSquare, Pencil, Plug, Plus, Search, Workflow, Wrench,
 } from 'lucide-react'
 import {
   allTodos, filterTodos, groupTodos, priorities, readTodos, saveTodo, statuses, todoKey, todoStages,
@@ -12,6 +12,7 @@ import { TodoEditor } from './TodoEditor'
 import './todo-list.css'
 
 const categoryIcons = new Map([
+  ['迭代一优化', Workflow],
   ['任务执行与恢复', Activity],
   ['工具与环境', Wrench],
   ['监测台与交互', Columns3],
@@ -73,6 +74,7 @@ export const TodoList = memo(function TodoList() {
   const [error, setError] = useState('')
   const main = useRef<HTMLElement>(null)
   const categories = groupTodos(items)
+  const categoryStages = new Set(categories.get(filter.category)?.map((item) => item.stage ?? 'unplanned'))
   const urgent = filterTodos(items, { ...allTodos, priority: 'urgent' }).length
   const stageItems = filterTodos(items, { ...filter, stage: '' })
   const matches = filterTodos(items, { ...filter, status: '' })
@@ -170,6 +172,7 @@ export const TodoList = memo(function TodoList() {
               全部阶段 <span>{stageItems.length}</span>
             </button>
             {(Object.keys(todoStages) as TodoStage[]).map((stage, index) => {
+              if (filter.category && !categoryStages.has(stage) && filter.stage !== stage) return null
               const count = stageItems.filter((item) => (item.stage ?? 'unplanned') === stage).length
               if (stage === 'unplanned' && !count && filter.stage !== stage) return null
               return (

@@ -8,6 +8,9 @@ export const todoStages = {
   delivery: '可靠交付',
   efficiency: '工具与模型',
   learning: '持续优化',
+  collection: '信息收集',
+  scheduling: '工具调度',
+  simplification: '流程简化',
   unplanned: '未分阶段',
 }
 export type TodoStage = keyof typeof todoStages

@@ -6,6 +6,42 @@ function group(category: string, stage: TodoStage, tasks: Omit<Todo, 'category'>
 
 // 仅收录人工核对过的项目问题。浏览器按 id 合并修改，改标题或调整分组时保留原 id。
 export const projectTodos: Todo[] = [
+  ...group('迭代一优化', 'collection', [
+    {
+      id: 'iteration-one-code-search', priority: 'P0', status: 'open',
+      title: '自动检索任务相关代码',
+      note: '在 Agent 启动前，由程序定位授权范围内的源码、接口、直接调用方和相关测试。遇到同名定义或缺失信息时标明待核实项。',
+    },
+    {
+      id: 'iteration-one-context', priority: 'P0', status: 'open',
+      title: '建立任务级共享上下文',
+      note: '同一任务的各角色按权限复用已核实的代码和定位。文件修改后刷新受影响的定义、引用和测试，避免复用旧版本。',
+    },
+  ]),
+  ...group('迭代一优化', 'scheduling', [
+    {
+      id: 'iteration-one-tool-plan', priority: 'P1', status: 'open',
+      title: '自动规划并执行工具调用',
+      note: '由程序选择工具、校验参数和结果，按依赖安排顺序，合并或并行独立查询。简单任务目标为最多 9 次工具调用，同时核对底层操作和 Token 消耗。',
+    },
+    {
+      id: 'iteration-one-agent', priority: 'P1', status: 'open',
+      title: '让 Agent 按信息缺口申请补查',
+      note: '由程序提供已有资料，Agent 负责方案、实现和判断。资料不足时说明缺什么，由程序补查。保留开发自检、独立测试和只读审查。',
+    },
+  ]),
+  ...group('迭代一优化', 'simplification', [
+    {
+      id: 'iteration-one-routing', priority: 'P2', status: 'open',
+      title: '分流简单任务和复杂任务',
+      note: '目标唯一、验收明确时减少重复规划和探索。跨模块、依赖不明或存在歧义时保留完整核查，比较两类任务的耗时与验收结果。',
+    },
+    {
+      id: 'iteration-one-local-model', priority: 'P2', status: 'open',
+      title: '按需使用本地大模型辅助判断',
+      note: '仅在确定性规则难以判断相关性时，用本地模型辅助语义匹配和排序。对比静态规则的命中率、耗时和 Token 消耗，再决定是否启用。',
+    },
+  ]),
   ...group('工具与环境', 'delivery', [
     {
       id: 'permissions', priority: 'P0', status: 'active',

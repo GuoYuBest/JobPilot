@@ -10,6 +10,12 @@ import {
 const sample: Todo = {
   id: 'sample', category: '搜索', title: '支持空结果', note: '校验 API', priority: 'P1', status: 'open',
 }
+const iteration = '迭代一优化'
+const iterationStages = [
+  ['collection', '信息收集', 'P0'],
+  ['scheduling', '工具调度', 'P1'],
+  ['simplification', '流程简化', 'P2'],
+] as const
 
 function storage(t: TestContext) {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
@@ -121,6 +127,27 @@ test('更新项目清单时保留旧评测任务的手动修改，同时展示�
   assert.deepEqual(new Set(results.map((item) => item.category)), new Set(['质量评估', 'MCP 工具接入']))
 })
 
+test('迭代一每阶段两条未解决任务，合并本地清单时保留已有修改和自建任务', (t) => {
+  const values = storage(t)
+  const local = JSON.stringify([{ id: 'permissions', note: '本地记录', status: 'done' }, sample])
+  values.set(todoKey, local)
+  const { items, failed } = readTodos()
+  assert.equal(failed, false)
+  const filter = { ...allTodos, category: iteration }
+  assert.equal(filterTodos(items, filter).length, 6)
+  for (const [stage, label, priority] of iterationStages) {
+    assert.equal(todoStages[stage], label)
+    const rows = filterTodos(items, { ...filter, stage })
+    assert.equal(rows.length, 2)
+    assert.ok(rows.every(item => item.priority === priority && item.status === 'open'))
+  }
+  const original = items.find(item => item.id === 'permissions')!
+  assert.equal(original.note, '本地记录')
+  assert.equal(original.status, 'done')
+  assert.deepEqual(items.at(-1), sample)
+  assert.equal(values.get(todoKey), local)
+})
+
 test('新增自定义分类、修改状态和删除本地任务可跨刷新保留', (t) => {
   storage(t)
   assert.equal(saveTodo({ ...sample, id: '' }, sample), '')
@@ -146,7 +173,7 @@ test('存储损坏或拒绝写入时不可把初始值作为保存结果', (t) =
   assert.deepEqual(readTodos().items, projectTodos)
 })
 
-test('从固定的请求切换到清单，保留返回链接，清单内搜索与状态筛选不提交任务决定', async (t) => {
+test('从固定请求切换到清单，按分类、阶段和状态筛选及搜索均保留返回链接且不提交决定', async (t) => {
   const reads: string[] = []
   t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
     assert.equal(options.method ?? 'GET', 'GET')
@@ -168,6 +195,30 @@ test('从固定的请求切换到清单，保留返回链接，清单内搜索�
   assert.equal(workbench?.one('a', '项目待办').attributes.get('href'), '#todos')
   const before = reads.length
   const phases = ui.page.all('div').find((node) => node.attributes.get('aria-label') === '按开发阶段筛选')!
+  const categories = ui.page.all('aside').find(node => node.attributes.get('aria-label') === '任务分类')!
+  const category = (name: string) => categories.all('button').find(node => node.textContent.includes(name))!
+  const stageButtons = () => phases.all('button')
+  await ui.fire(category(iteration))
+  assert.equal(ui.page.all('li').length, 6)
+  assert.equal(stageButtons().length, 4)
+  for (const [stage, label] of iterationStages) {
+    const button = stageButtons().find(node => node.textContent.includes(label))!
+    assert.equal(button.one('span').textContent, '2')
+    await ui.fire(button)
+    assert.equal(category(iteration).attributes.get('aria-pressed'), 'true')
+    assert.deepEqual(
+      ui.page.all('li').map(row => row.one('strong').textContent),
+      projectTodos.filter(item => item.category === iteration && item.stage === stage).map(item => item.title),
+    )
+  }
+  await ui.fire(category('工具与环境'))
+  assert.equal(ui.page.all('li').length, projectTodos.filter(item => item.category === '工具与环境').length)
+  assert.ok(stageButtons().every(node => !iterationStages.some(([, label]) => node.textContent.includes(label))))
+  await ui.fire(category('全部任务'))
+  assert.equal(ui.page.all('li').length, projectTodos.length)
+  for (const [stage, label] of Object.entries(todoStages)) {
+    if (stage !== 'unplanned') assert.ok(stageButtons().some(node => node.textContent.includes(label)))
+  }
   await ui.fire(phases.all('button').find((node) => node.textContent.includes(todoStages.evaluation))!)
   assert.equal(ui.page.all('li').length, projectTodos.filter((item) => item.stage === 'evaluation').length)
   const urgent = ui.page.all('button').find((node) => node.attributes.get('aria-label')?.startsWith('未完成 P0'))!
