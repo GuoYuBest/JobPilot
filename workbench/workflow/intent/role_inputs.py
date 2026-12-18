@@ -71,7 +71,7 @@ class _Task(_Criteria):
 
 class _ChangeSet(_Input):
     id: PositiveInt
-    locations: list[_Hint] = Field(default_factory=list, max_length=3)
+    locations: list[_Hint | _PlanHint] = Field(default_factory=list, max_length=3)
     changed_paths: tuple[str, ...] = ()
     head_hunks: tuple[str, ...] = ()
     calls: tuple[CallSite, ...] = Field(default_factory=tuple, max_length=3)

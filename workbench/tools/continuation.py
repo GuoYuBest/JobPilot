@@ -127,7 +127,10 @@ class Continuations:
             chain, ticket = entry
             start, end = (int(first), int(last)) if first else (ticket.start, ticket.end)
             if not ticket.start <= start <= end <= ticket.end:
-                raise ToolError("invalid_arguments", "只能续读该编号尚未展示的行。")
+                raise ToolError(
+                    "invalid_arguments",
+                    f"行号须在 {ticket.start}-{ticket.end} 内。需要整段时只传原编号。",
+                )
             if self._requests >= _MAX_REQUESTS or chain.is_exhausted:
                 raise ToolError("invalid_arguments", "续读已达上限，请缩小查询范围。")
             self._requests += 1

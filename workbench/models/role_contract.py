@@ -180,7 +180,11 @@ def _evidence_rules(role: Role, phase: str | None, standard_tools: bool) -> str:
         if role == Role.BACKEND_DEVELOPER or phase == "test":
             instructions += "后端须在补丁和 shell 结束后用 verify_python 或 run_tests 验证。"
         if phase == "review":
-            instructions += "须调用 git_diff，verification 仅是本轮测试记录，独立核查覆盖。"
+            instructions += (
+                "须调用 git_diff，verification 仅是本轮测试记录，独立核查覆盖。"
+                "同轮核对差异和已知独立缺口，多词合搜，兼读用 inspect_code。"
+                "依赖新结果或超限时再分批。"
+            )
         if role in DEVELOPERS:
             instructions += "补丁前核实改动处原文、接口和依赖，勿拼接省略片段。"
         elif phase in ("test", "review"):

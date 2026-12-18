@@ -4,6 +4,8 @@ from .execution_report import CodeLocation, DevelopmentHandoff, ExecutionReport
 from .task_state import TaskState
 from .work_plan import DEVELOPERS, RequirementDocument, TaskBreakdown
 
+type _Kinds = dict[tuple[str, str], str]
+
 
 def _latest_handoffs(state: TaskState, plan: TaskBreakdown) -> dict[int, DevelopmentHandoff]:
     """按原调度顺序覆盖同一开发项，修复未给定位时也不沿用旧位置。"""
@@ -33,7 +35,11 @@ def _location_hint(location: CodeLocation) -> dict[str, object]:
 
 
 def _add_locations(
-    detail: dict[str, object], note: DevelopmentHandoff | None, state: TaskState, number: int
+    detail: dict[str, object],
+    note: DevelopmentHandoff | None,
+    state: TaskState,
+    number: int,
+    kinds: _Kinds | None = None,
 ) -> None:
     """仅投递结构化定位线索，禁止混入结论、自检结果或复用记录。"""
     proof = state.development_evidence(number)
@@ -41,10 +47,25 @@ def _add_locations(
         detail["changed_paths"] = proof.changed_paths
         if proof.head_hunks:
             detail["head_hunks"] = proof.head_hunks
-    if note and note.locations:
-        detail["locations"] = [_location_hint(item) for item in note.locations]
-        if note.calls:
-            detail["calls"] = tuple(call.model_dump() for call in note.calls)
+    if not note or not note.locations:
+        return
+    # 同一开发项内仅合并完全相同的记录。不同坐标和接口仍可分别作为调用端点。
+    unique = list(dict.fromkeys(note.locations))
+    hints = []
+    for location in unique:
+        hint = _location_hint(location)
+        if kinds and (kind := kinds.get((location.path, location.symbol))):
+            hint["kind"] = kind
+        hints.append(hint)
+    detail["locations"] = hints
+    if note.calls:
+        indices = [unique.index(location) + 1 for location in note.locations]
+        calls = dict.fromkeys(
+            (indices[c.caller - 1], indices[c.callee - 1], c.line) for c in note.calls
+        )
+        detail["calls"] = tuple(
+            {"caller": caller, "callee": callee, "line": line} for caller, callee, line in calls
+        )
 
 
 def _add_development_context(
@@ -114,26 +135,30 @@ def _execution_document(
     document: RequirementDocument,
     latest: dict[int, DevelopmentHandoff],
     selected: tuple[int, ...] = (),
-) -> dict[str, object]:
+) -> tuple[dict[str, object], _Kinds]:
     """按计划原编号选取，再按接收者实际可见的最新交接去重。"""
     result = document.model_dump(exclude={"verdict", "questions", "cases", "locations"})
     prose, hints = document.location_hints()
     if not hints:
-        return result
+        return result, {}
     # 开发后行号可能变化，只对本角色实际获准接收的交接去重。
-    seen = {(loc.path, loc.symbol) for note in latest.values() for loc in note.locations}
-    locations = []
+    developed = {(loc.path, loc.symbol) for note in latest.values() for loc in note.locations}
+    locations: dict[tuple[str, str], dict[str, object]] = {}
+    categories: dict[tuple[str, str], set[str]] = {}
     for index, loc in enumerate(hints, 1):
         if selected and index not in selected:
             continue
         key = (loc.path, loc.symbol)
-        if key not in seen:
-            locations.append({"kind": loc.kind, **_location_hint(loc)})
-            seen.add(key)
+        if key in developed:
+            categories.setdefault(key, set()).add(loc.kind)
+        elif key not in locations:
+            locations[key] = {"kind": loc.kind, **_location_hint(loc)}
     result["feasibility"] = prose
     if locations:
-        result["locations"] = locations
-    return result
+        result["locations"] = list(locations.values())
+    # 只补本角色选中、类别唯一的线索，不用旧坐标或旧接口覆盖最新交接。
+    kinds = {key: next(iter(values)) for key, values in categories.items() if len(values) == 1}
+    return result, kinds
 
 
 def project_material(state: TaskState) -> dict[str, object]:
@@ -154,9 +179,8 @@ def project_material(state: TaskState) -> dict[str, object]:
         else {}
     )
     selected = plan.dispatch.assignment(number).locations
-    material: dict[str, object] = {
-        "document": _execution_document(state.document, latest, selected)
-    }
+    document, kinds = _execution_document(state.document, latest, selected)
+    material: dict[str, object] = {"document": document}
     if number is None or is_independent_test:
         criteria = {state.document.acceptance: "document.acceptance"}
         if number is not None:
@@ -166,7 +190,7 @@ def project_material(state: TaskState) -> dict[str, object]:
             item = plan.tasks[i - 1]
             detail: dict[str, object] = {"id": i, "title": item.title, "role": item.role}
             _reference_goal(detail, state.document.goal)
-            _add_locations(detail, latest.get(i), state, i)
+            _add_locations(detail, latest.get(i), state, i, kinds)
             if item.case_ids:
                 detail["case_ids"] = item.case_ids
             if item.acceptance in criteria:

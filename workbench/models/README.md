@@ -15,7 +15,7 @@
 项目经理在需求分析时按目标和调用关系核对范围、分工、可行性及验收。仅合并补查会影响这些判断的缺口。
 使用标准工具时，[补查建议](../tools/tool_plan.py)在需要同时核实实现与调用方时优先提示一次组合查询。
 沿用 LangChain 的动态角色指令和阶段配置，通用消息裁剪无法判断省略的实现细节是否影响规划。
-开发、独立测试和只读审查保留各自的验证要求。见[阶段测试](../../tests/test_development.py)。
+审查仅把已知且互不依赖的补查和 Git 差异安排在同轮。多词合搜，兼读使用 inspect_code，依赖新结果或超限时再分批。开发、独立测试和只读审查保留各自的验证要求。见[阶段测试](../../tests/test_development.py)。
 
 [CodexChatModel](codex_model.py) 实现 LangChain 的 `BaseChatModel`，在调用前核对[输入预算](../context/README.md#调用前上下文压缩)。[会话驱动](swe_driver.py)负责 App Server 协议，由[工具宿主](../tools/README.md)校验工具请求。命令行通道使用[事件读取](event_stream.py)和[执行监测](execution_monitor.py)，按[工作流规则](../workflow/README.md#执行监测)处理异常与未知结果。
 

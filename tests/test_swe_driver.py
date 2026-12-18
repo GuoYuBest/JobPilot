@@ -120,7 +120,9 @@ def test_workbench_protocol_batches_reads_separately_before_and_after_verificati
         patch("workbench.models.swe_driver.is_request_tracked", return_value=True),
     ):
         popen.side_effect = lambda argv, **kw: spawn(
-            [sys.executable, "-u", "-c", _DYNAMIC_SERVER, json.dumps(handshake)], **kw
+            # 与实际 CLI 一样按 UTF-8 解码工具契约，不能依赖 Windows 默认代码页。
+            [sys.executable, "-X", "utf8", "-u", "-c", _DYNAMIC_SERVER, json.dumps(handshake)],
+            **kw,
         )
         tools.verify.side_effect = lambda *a, **kw: dict(
             success=True, contentItems=[dict(type="inputText", text=a[3] * 1000)]

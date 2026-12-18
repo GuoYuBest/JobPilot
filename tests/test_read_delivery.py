@@ -47,7 +47,9 @@ def test_read_missing_lines_exactly_once_across_pages(repo: Path) -> None:
         ticket = body.next_reads[0]
         seen = re.findall(r"value_(\d+)", body.text)
         assert seen[0] == "0001" and seen[-1] == "1000"
-        assert _read(repo, ticket.id + ":1-2").status == "error"
+        invalid = _read(repo, ticket.id + ":1-2")
+        assert invalid.status == "error"
+        assert f"{ticket.start}-{ticket.end}" in invalid.text and ticket.id not in invalid.text
         body = _read(repo, ticket.id + ":500-501")
         assert body.next_reads and len(body.next_reads) == 2
         assert not body.truncated and _read(repo, ticket.id).status == "error"

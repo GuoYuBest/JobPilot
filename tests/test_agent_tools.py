@@ -170,6 +170,10 @@ def test_fork_parent_only_registers_common_reads_and_role_action() -> None:
     namespace: dict[str, Any] = fork_tool_specs()[0]
     assert namespace["name"] == "jobpilot"
     *common, action = namespace["tools"]
+    descriptions = {spec["name"]: spec["description"] for spec in common}
+    assert "禁用续读编号" in descriptions["inspect_code"]
+    assert 'items=["编号"]' in descriptions["read_batch"]
+    assert "next_reads[].id" in descriptions["read_batch"]
     assert action["name"] == "role_action" and not action.get("deferLoading")
     schema = action["inputSchema"]
     assert set(schema["required"]) == {"action", "args"}

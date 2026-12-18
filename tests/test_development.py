@@ -840,6 +840,10 @@ def test_swe_warmup_precedes_planning_and_excludes_private_messages(
         assert call.kwargs["shared"] == shared and text.startswith(shared)
         assert text.count(common) == text.count(CODE_QUALITY_RULES) == 1
         assert text.count("直接返回一份完整 JSON") == text.count("传 next_reads 编号") == 1
+        assert "只补必要缺口" in shared and "单传 next_reads 编号" in shared
+        assert ("多词合搜，兼读用 inspect_code" in text) == (
+            call.kwargs["events"].role is Role.CODE_REVIEWER
+        )
         assert "无通用 shell" in text and "write_stdin" not in text and "独立脚本" not in text
         assert ("须自行实际运行" in text) == (call.kwargs["events"].role is Role.TEST_ENGINEER)
     assert [m.role for m in meters[:3]] == ["intent", "warmup", "project_manager"]

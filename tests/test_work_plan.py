@@ -7,9 +7,15 @@ from dispatch_cases import make_dispatch
 from pydantic import ValidationError
 
 from workbench.agents import Role
+from workbench.agents.role_agents import _location_items
 from workbench.workflow.intent import RequirementDocument, TaskBreakdown
 from workbench.workflow.intent.execution_report import DevelopmentHandoff, ExecutionReport
-from workbench.workflow.intent.handoff import _add_development_context, _execution_document
+from workbench.workflow.intent.handoff import (
+    _add_development_context,
+    _add_locations,
+    _execution_document,
+)
+from workbench.workflow.intent.role_inputs import IndependentTestInput, ReviewInput
 from workbench.workflow.intent.task_state import TaskState
 from workbench.workflow.intent.work_plan import RequirementAnalysis, ReviewReport
 
@@ -197,19 +203,94 @@ def _document(**changes: object) -> str:
 )
 def test_invalid_location_stays_in_reference_text(suffix: str) -> None:
     doc = RequirementDocument.model_validate_json(_document(feasibility="已查证\n" + suffix))
-    assert _execution_document(doc, {}) == doc.model_dump(exclude={"questions", "verdict"})
+    data, kinds = _execution_document(doc, {})
+    assert data == doc.model_dump(exclude={"questions", "verdict"}) and not kinds
 
 
 def test_plan_location_deduplication_keeps_caller_and_other_paths() -> None:
     text = "不修改存储\n实现|a.py|find|14\n实现|a.py|find|14\n调用|b.py|find"
     doc = RequirementDocument.model_validate_json(_document(feasibility=text))
-    data = _execution_document(doc, {})
+    data, kinds = _execution_document(doc, {})
+    assert not kinds
     assert data["feasibility"] == "不修改存储"
     assert data["locations"] == [
         {"kind": "实现", "item": "a.py:find@14"},
         {"kind": "调用", "item": "b.py:find"},
     ]
     assert doc.feasibility == text
+
+
+def test_independent_checks_keep_complementary_hints_and_remap_only_local_calls() -> None:
+    impl = {**_LOCATION, "line": 22, "interface": "最新接口"}
+    caller = {**_LOCATION, "path": "src/api.py", "symbol": "search", "line": 5}
+    doc = RequirementDocument.model_validate_json(
+        _document(
+            locations=[
+                {**_LOCATION, "kind": "实现", "interface": "旧接口"},
+                {**caller, "kind": "调用"},
+                {**_LOCATION, "kind": "用例", "path": "tests/cart.py", "symbol": "test_search"},
+            ]
+        )
+    )
+    note = DevelopmentHandoff.model_validate_json(
+        json.dumps(
+            {
+                **_HANDOFF,
+                "locations": [impl, impl, caller],
+                "calls": [
+                    {"caller": 3, "callee": 1, "line": 9},
+                    {"caller": 3, "callee": 2, "line": 9},
+                    {"caller": 3, "callee": 2, "line": 10},
+                ],
+            }
+        )
+    )
+    document, kinds = _execution_document(doc, {1: note})
+    dev: dict[str, object] = {
+        "id": 1,
+        "title": "筛选",
+        "role": Role.BACKEND_DEVELOPER,
+        "acceptance": "返回匹配项",
+    }
+    _add_locations(dev, note, TaskState(dispatch_runs=()), 1, kinds)
+    material: dict[str, object] = {"document": document, "development": [dev]}
+    ReviewInput.model_validate(material)
+    IndependentTestInput.model_validate(
+        {
+            **material,
+            "id": 2,
+            "task": {**_TASK, "role": Role.TEST_ENGINEER, "dependsOn": (1,)},
+        }
+    )
+    assert _location_items(material) == (
+        "tests/cart.py:test_search@1",
+        "src/query/list.py:Query.find@22",
+        "src/api.py:search@5",
+    )
+    assert dev["locations"] == [
+        {"kind": "实现", "item": "src/query/list.py:Query.find@22", "interface": "最新接口"},
+        {"kind": "调用", "item": "src/api.py:search@5"},
+    ]
+    assert dev["calls"] == tuple({"caller": 2, "callee": 1, "line": n} for n in (9, 10))
+    assert len(note.locations) == len(note.calls) == 3 and note.calls[0].caller == 3
+    assert not _execution_document(doc, {1: note}, (3,))[1]
+
+
+def test_ambiguous_plan_kind_does_not_merge_different_callers() -> None:
+    doc = RequirementDocument.model_validate_json(
+        _document(locations=[{**_LOCATION, "kind": kind} for kind in ("实现", "调用")])
+    )
+    note = DevelopmentHandoff.model_validate_json(
+        json.dumps({**_HANDOFF, "locations": [_LOCATION, {**_LOCATION, "line": 12}]})
+    )
+    _, kinds = _execution_document(doc, {1: note})
+    assert not kinds
+    detail: dict[str, object] = {}
+    _add_locations(detail, note, TaskState(dispatch_runs=()), 1, kinds)
+    assert detail["locations"] == [
+        {"item": "src/query/list.py:Query.find@1"},
+        {"item": "src/query/list.py:Query.find@12"},
+    ]
 
 
 def test_dependency_references_only_reuse_visible_identical_long_fields() -> None:

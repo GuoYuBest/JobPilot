@@ -104,7 +104,7 @@ _WARM_READ_USAGE = (
     "仅搜用 search_code。按需选 symbol=true、whole_word=true 或 paired=true。"
 )
 _READ_GUARD = (
-    "截断只补必要缺口，用 read_batch 传 next_reads 编号，失效先重定位。"
+    "只补必要缺口，用 read_batch 单传 next_reads 编号，失效先重定位。"
     "本轮已核实且未变的内容和状态勿重复查。"
     "同次 functions.exec 等齐结果，勿换序重发整组。"
     "无匹配不算失败。禁绕过限制，说明缺口。修改用原生补丁。"
