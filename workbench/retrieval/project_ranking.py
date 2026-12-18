@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 # 高频环境、交付和格式词不能单独决定主题。
 _NOISE = set(
-    "jobpilot core workbench monitor backend frontend py ts md readme tests test uv venv "
+    "jobpilot workbench monitor backend frontend py ts md readme tests test uv venv "
     "api json http "
     "utf fastapi pydantic run code model models store body file 实际 完成 以下 后端 前端 代码 "
     "修改 独立 副本 操作 允许 文件 仅限 新增 更新 目录 依赖 配置 其他 源码 执行 本地 离线 "
@@ -35,7 +35,7 @@ _NOISE = set(
 _WORD = re.compile(r"[a-z][a-z0-9]+|(?=([\u3400-\u9fff]{2}))")
 _FILENAME = re.compile(r"\b([a-z][a-z0-9_]*)\.(?:py|ts|tsx|js)\b", re.ASCII)
 _TEST_LINK = re.compile(r"\[([^\]\r\n]+?)测试\]\([^)]*\)")
-_WORKBENCH = re.compile(r"(?<![a-z0-9_./])(?:core|workbench)/monitor/(?:backend|frontend)/")
+_WORKBENCH = re.compile(r"(?<![a-z0-9_./])workbench/monitor/(?:backend|frontend)/")
 _MIXED = re.compile(
     r"(?<![a-z0-9_])(?:backend|frontend)(?![a-z0-9_])|"
     r"业务|简历|求职|招聘|职位|岗位|投递|问候|根目录.{0,6}(?:后端|前端)"
@@ -172,7 +172,6 @@ class _Ranking:
                 i: value
                 for i, value in scores.items()
                 if "workbench/monitor/" in parts[i][1]
-                or "core/monitor/" in parts[i][1]
                 or re.search(r"工作台|监测", sections[parts[i][0]].splitlines()[0])
                 or rows[i] & identifiers
             }
@@ -247,9 +246,7 @@ def select_test_guide(query: str, topics: tuple[str, ...]) -> str:
     if ranking is None or ranking.mode not in ("static", "gemma_code") or not is_workbench_only():
         return complete
     source = ranking.text.replace("\\", "/").casefold()
-    paths = re.findall(
-        r"\b(?:core|workbench)/monitor/backend/([a-z][a-z0-9_]*)\.py\b", source, re.ASCII
-    )
+    paths = re.findall(r"\bworkbench/monitor/backend/([a-z][a-z0-9_]*)\.py\b", source, re.ASCII)
     if (
         len(paths) != 1
         or set(_FILENAME.findall(query.casefold())) != set(paths)

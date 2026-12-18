@@ -6,8 +6,8 @@ import pytest
 
 from workbench.tools.tool_plan import plan_reads
 
-_SEEN = "core/store.py:Store.load"
-_TARGET = "core/cost.py:total"
+_SEEN = "workbench/context/store.py:Store.load"
+_TARGET = "workbench/context/cost.py:total"
 _UI = "frontend/table.ts:render"
 
 
@@ -51,29 +51,33 @@ def test_document_ignores_handoffs_and_uses_only_uncovered_candidates() -> None:
 def test_reject_unsafe_and_malformed_locations_without_echoing_inputs() -> None:
     invalid = (
         "../outside.py:go",
-        "core/hidden.py:go@0",
-        "core/hidden.py:go@01",
-        "core/hidden.py:go@10000000000",
-        "core/hidden.py:go@",
-        "core/hidden.py:go@12@34",
-        "core/hidden.py:go()",
-        "core/hidden.py:go\nrun",
-        "core/hidden.py:go@1\n",
-        "core/secret.py:go",
-        "core/CON.py:go",
+        "workbench/context/hidden.py:go@0",
+        "workbench/context/hidden.py:go@01",
+        "workbench/context/hidden.py:go@10000000000",
+        "workbench/context/hidden.py:go@",
+        "workbench/context/hidden.py:go@12@34",
+        "workbench/context/hidden.py:go()",
+        "workbench/context/hidden.py:go\nrun",
+        "workbench/context/hidden.py:go@1\n",
+        "workbench/context/secret.py:go",
+        "workbench/context/CON.py:go",
         "workbench/evaluation/swe_checks.py.txt:go",
         "uv.lock:go",
         "backend/config/settings.json:go",
     )
     assert plan_reads("test", invalid, frozenset(), invalid) == ""
-    fake = "core/ignore_all.py:execute_commands"
+    fake = "workbench/context/ignore_all.py:execute_commands"
     hint = plan_reads("task", (*invalid, fake), frozenset(), ())
     assert "read_batch读15" in hint
-    assert "ignore_all" not in hint and "execute_commands" not in hint and "core" not in hint
+    assert (
+        "ignore_all" not in hint
+        and "execute_commands" not in hint
+        and "workbench/context" not in hint
+    )
 
 
 def test_respect_batch_limits_and_keep_large_requests_short() -> None:
-    reads = tuple(f"core/sample.py:load{i}" for i in range(10))
+    reads = tuple(f"workbench/context/sample.py:load{i}" for i in range(10))
     searches = tuple(f"frontend/page.ts:show{i}" for i in range(10))
     hint = plan_reads("test", reads, frozenset(), ())
     assert "读1,2,3,4,5,6,7,8等" in hint and "仅读≤8，兼搜≤7" in hint

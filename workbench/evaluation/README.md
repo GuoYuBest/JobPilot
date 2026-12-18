@@ -88,6 +88,8 @@ LangChain 的消息历史与模型缓存不能保留 App Server 的临时进程�
 
 ## 自建 SWE 代码评测
 
+当前工作台的[源码范围](../config/source_paths.py)只识别 `workbench/` 布局。[冻结题目](swe_dataset.py)中的 JP-001 等仍使用 `core/monitor/backend/`，当前工作台无法按这些路径检索和阅读源码。保留原题、历史成绩和判分依据。下方工作台命令仅适用于目录与规则匹配的样本。
+
 两侧共用[临时副本准备](swe_dataset.py)。副本首次暂存后用 Git 的 `ls-files --eol -z` 核实索引和工作区行尾。仅当有换行的文本全部为 CRLF 时，在副本本地沿用已有空白检查并追加 `cr-at-eol`，让 `git diff --check` 按原格式检查。纯 LF、混合或不确定的副本不调整。保留原文件、补丁字节和用户配置，实际行尾空格、制表符及末尾空行仍报错。LangChain 文档加载和切分无法设置临时 Git 的行尾判定。见[行尾回归测试](../../tests/test_swe_whitespace.py)。
 
 [质量评测 → 代码评测](http://127.0.0.1:8765/#swe) 读取本机最新报告及历史轮次。采用 SWE-bench 的补丁测试思路，题目来自 JobPilot 历史提交，不能作为官方榜单成绩。没有 Docker、上传或提交钩子。每个提交不会自动变为题目。

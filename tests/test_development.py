@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 from xml.sax.saxutils import escape
 
 import pytest
+from dispatch_cases import make_dispatch
 from fastapi.testclient import TestClient
 from langchain_core.caches import InMemoryCache
 from langchain_core.globals import get_llm_cache, set_llm_cache
@@ -112,6 +113,7 @@ _DOCUMENT = {
     "goal": "补充岗位筛选接口",
     "scope": "private-scope 不要修改存储",
     "acceptance": _CASES,
+    "single_delivery": None,
     "questions": "",
     "reverse": "现有列表需逐条查找",
     "counterexample": "无匹配时为空",
@@ -125,11 +127,14 @@ _BACKEND_TASK: dict[str, object] = {
     "dependsOn": [],
     "acceptance": "接口返回指定城市的岗位",
 }
-_AUDIT = json.dumps({"status": "completed", "message": "只读审查无阻断问题"})
+_AUDIT = json.dumps({"status": "completed", "message": "只读审查无阻断问题", "defects": []})
 
 
 def _plan(*tasks: dict[str, object]) -> str:
-    return json.dumps({"tasks": tasks})
+    developers = sum(t["role"] in ("backend_developer", "frontend_developer") for t in tasks)
+    ids = range(0 if developers else 1, len(tasks) + 1)
+    strategy = "single" if (developers or len(tasks)) == 1 else "serial"
+    return json.dumps({"tasks": tasks, "dispatch": make_dispatch(*ids, strategy=strategy)})
 
 
 def _development_plan(*tasks: dict[str, object]) -> str:
@@ -148,7 +153,10 @@ def _decision(intent: Intent, *roles: Role) -> str:
     return IntentDecision(
         intent=intent,
         summary="分类摘要",
-        targets=[Target(role=role, capability=ROLE_REGISTRY[role].capability) for role in roles],
+        targets=[
+            Target(role=role, capability=ROLE_REGISTRY[role].capability, optional=False)
+            for role in roles
+        ],
     ).model_dump_json()
 
 
@@ -184,6 +192,7 @@ _HANDOFF = {
     "verification": "模拟城市和无匹配用例通过",
     "passed": True,
     "root_cause": "未处理空集合",
+    "locations": [],
 }
 _LOCATION = {
     "path": "src/private-city.py",
@@ -277,7 +286,7 @@ def test_output_schema_reuses_fixed_contract_only_in_the_same_mode() -> None:
         render_output_schema.cache_clear()
         compact = render_output_schema(RequirementAnalysis)
         assert compact == render_output_schema(RequirementAnalysis)
-        assert compact != render_output_schema(RequirementAnalysis, mode="validation")
+        assert compact == render_output_schema(RequirementAnalysis, mode="validation")
         assert generate.call_count == 2
 
 
@@ -556,7 +565,7 @@ def test_pathless_retrieval_reaches_original_roles_without_extra_turns(
         _PASSED,
         _AUDIT,
     )
-    sources = {"core/price.py": "def subtotal(): return 'private-code'"}
+    sources = {"workbench/context/price.py": "def subtotal(): return 'private-code'"}
     with (
         patch("workbench.tools.retrieval_scope.load_sources", return_value=sources),
         patch("workbench.models.gemma.extract_features", side_effect=AssertionError),
@@ -566,7 +575,7 @@ def test_pathless_retrieval_reaches_original_roles_without_extra_turns(
     assert result.status == "routed" and driver.call_count == 5
     for index, call in enumerate(driver.call_args_list):
         prompt = call.kwargs["prompt"].decode()
-        assert ("core/price.py:subtotal L1" in prompt) == (index != 1)
+        assert ("workbench/context/price.py:subtotal L1" in prompt) == (index != 1)
         assert ("仅影响当前判断时补查" in prompt) == (index != 1)
         assert "private-code" not in prompt
 
@@ -1030,12 +1039,15 @@ def test_explicit_rerun_cannot_replay_cached_execution(cli: Mock) -> None:
 @pytest.mark.parametrize(
     ("reply", "status"),
     [
-        ('{"status":"blocked","message":"只读沙箱，无法写入"}', "unavailable"),
-        ('{"status":"blocked","message":"只读沙箱","reuse_review":null}', "unavailable"),
-        ('{"status":"failed","message":"测试未通过"}', "error"),
-        ('{"status":"failed","message":"测试未通过","reuse_review":null}', "error"),
+        ('{"status":"blocked","message":"只读沙箱，无法写入"}', "error"),
+        (
+            '{"status":"blocked","message":"只读沙箱","reuse_review":null,"handoff":null}',
+            "unavailable",
+        ),
+        ('{"status":"failed","message":"缺少失败证据"}', "error"),
+        ('{"status":"failed","message":"测试未通过","reuse_review":null,"handoff":null}', "error"),
         ('{"status":"completed","message":"已完成并检查复用"}', "error"),
-        ('{"status":"completed","message":"已完成","reuse_review":null}', "error"),
+        ('{"status":"completed","message":"已完成","reuse_review":null,"handoff":null}', "error"),
         (json.dumps({**json.loads(_completed("完成")), "handoff": None}), "error"),
         (_completed("完成", passed=False), "error"),
         (_completed("完成", passed="true"), "error"),
@@ -1104,7 +1116,9 @@ def test_incomplete_execution_stops_before_next_role(
     ],
 )
 def test_completed_requires_consistent_reuse_review(review: dict[str, object]) -> None:
-    reply = json.dumps({"status": "completed", "message": "已完成", "reuse_review": review})
+    reply = json.dumps(
+        {"status": "completed", "message": "已完成", "reuse_review": review, "handoff": _HANDOFF}
+    )
     with pytest.raises(ValidationError):
         ExecutionReport.model_validate_json(reply)
 
@@ -2980,7 +2994,7 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
             "title": "验证页面 private-test",
             "priority": "P0",
             "role": tester,
-            "dependsOn": [3],
+            "dependsOn": [2, 3, 4],
         },
         {**_BACKEND_TASK, "priority": "P2"},
         {
@@ -3007,7 +3021,7 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
     result = run_development(ChatRequest(text=text), execute=True)
     assert result.status == "routed" and result.intent == "execution"
     assert result.document and result.document.model_dump() == {
-        **_DOCUMENT,
+        **{k: v for k, v in _DOCUMENT.items() if k != "single_delivery"},
         "acceptance": _ACCEPTANCE,
     }
     assert result.breakdown and result.breakdown.task_order == (4, 2, 3, 1)
@@ -3088,19 +3102,6 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
     assert "演示数据已有城市字段" not in logs
 
 
-def _dispatch(*ids: int, strategy: str = "single", risk: str = "low") -> dict[str, Any]:
-    return {
-        "difficulty": "L2",
-        "risk": risk,
-        "reason": "private-plan 现有前端可直接使用筛选结果",
-        "strategy": strategy,
-        "assignments": [
-            {"task_id": i, "effort": "low" if i else "xhigh", "locations": [1 if i == 1 else 2]}
-            for i in ids
-        ],
-    }
-
-
 def test_dispatch_selects_optional_roles_locations_and_repair_effort(
     cli: Mock, tmp_path: Path
 ) -> None:
@@ -3112,7 +3113,11 @@ def test_dispatch_selects_optional_roles_locations_and_repair_effort(
     document = {
         **_DOCUMENT,
         "feasibility": "可行\n实现|src/filter.py|filter_city\n用例|tests/example.py|test_filter",
-        "single_delivery": {"role": backend, "priority": "P1", "dispatch": _dispatch(1, 2, 0)},
+        "single_delivery": {
+            "role": backend,
+            "priority": "P1",
+            "dispatch": make_dispatch(1, 2, 0, select_locations=True),
+        },
     }
     _set_replies(
         cli,
@@ -3167,7 +3172,7 @@ def test_dispatch_binds_selected_optional_agents_before_any_write(
     plan = json.loads(
         _development_plan(_BACKEND_TASK, {**_BACKEND_TASK, "role": frontend, "title": "筛选列表"})
     )
-    plan["dispatch"] = _dispatch(1, 2, 3, 0, strategy="serial")
+    plan["dispatch"] = make_dispatch(1, 2, 3, 0, strategy="serial")
     if conflict:
         get_agent(frontend, CodexChatModel(settings=get_development_settings(), role=frontend))
     _set_replies(
@@ -3195,7 +3200,7 @@ def test_dispatch_binds_selected_optional_agents_before_any_write(
 
 def test_dispatch_enforces_dependencies_scope_and_risk() -> None:
     tasks = json.loads(_development_plan(_BACKEND_TASK, {**_BACKEND_TASK, "title": "导入城市"}))
-    proposal = {**tasks, "dispatch": _dispatch(1, 2, 3, 0, strategy="parallel", risk="high")}
+    proposal = {**tasks, "dispatch": make_dispatch(1, 2, 3, 0, strategy="parallel", risk="high")}
     plan = TaskBreakdown.model_validate_json(json.dumps(proposal))
     assert plan.dispatch and plan.dispatch.requested_effort(1) == "high"
     assert plan.dispatch.requested_effort(1, 3) == "xhigh"
@@ -3206,7 +3211,7 @@ def test_dispatch_enforces_dependencies_scope_and_risk() -> None:
     for ids in [(1, 2, 3), (0, 1, 1, 3), (0, 1, 2, 4)]:
         with pytest.raises(ValidationError):
             TaskBreakdown.model_validate_json(
-                json.dumps({**tasks, "dispatch": _dispatch(*ids, strategy="serial")})
+                json.dumps({**tasks, "dispatch": make_dispatch(*ids, strategy="serial")})
             )
     for field, invalid in (
         ("locations", [0]),
@@ -3214,7 +3219,7 @@ def test_dispatch_enforces_dependencies_scope_and_risk() -> None:
         ("model", "fake"),
         ("effort", "fake"),
     ):
-        dispatch = _dispatch(1, 2, 3, 0, strategy="serial")
+        dispatch = make_dispatch(1, 2, 3, 0, strategy="serial")
         dispatch["assignments"][0][field] = invalid
         with pytest.raises(ValidationError):
             TaskBreakdown.model_validate_json(json.dumps({**tasks, "dispatch": dispatch}))
@@ -3231,7 +3236,11 @@ def test_single_delivery_requires_matching_roles_and_keeps_independent_checks(
     cli: Mock, matches: bool
 ) -> None:
     role = Role.BACKEND_DEVELOPER
-    suggestion = {"role": role if matches else Role.FRONTEND_DEVELOPER, "priority": "P0"}
+    suggestion = {
+        "role": role if matches else Role.FRONTEND_DEVELOPER,
+        "priority": "P0",
+        "dispatch": make_dispatch(1, 2, 0),
+    }
     goal = "导出模块校验全部记录数量并保留原有标题"
     document = {
         "verdict": "ready",
@@ -3783,14 +3792,32 @@ def interrupted_task(cli: Mock, monkeypatch: pytest.MonkeyPatch) -> DevelopmentT
     return saved
 
 
-def test_legacy_state_without_handoff_remains_readable(interrupted_task: DevelopmentTask) -> None:
+@pytest.mark.parametrize(
+    "field", ["dispatch", "dispatch_runs", "handoff", "reuse_review", "locations", "optional"]
+)
+def test_rejects_incomplete_snapshot(interrupted_task: DevelopmentTask, field: str) -> None:
     saved = interrupted_task.state
     data = json.loads(saved.model_dump_json())
-    del data["reports"][0]["handoff"]
-    restored = type(saved).model_validate_json(json.dumps(data))
-    assert restored.task_id == 1 and restored.completed_ids == (2,)
-    report = restored.reports[0]
-    assert isinstance(report, ExecutionReport) and report.handoff is None
+    report = data["reports"][0]
+    parent = {
+        "dispatch": data["breakdown"],
+        "dispatch_runs": data,
+        "locations": report["handoff"],
+        "optional": data["decision"]["targets"][0],
+    }.get(field, report)
+    del parent[field]
+    with pytest.raises(ValidationError, match=field):
+        type(saved).model_validate_json(json.dumps(data))
+
+
+@pytest.mark.parametrize("field", ["dispatch", "handoff"])
+def test_rejects_null_development_evidence(interrupted_task: DevelopmentTask, field: str) -> None:
+    saved = interrupted_task.state
+    data = json.loads(saved.model_dump_json())
+    parent = data["breakdown"] if field == "dispatch" else data["reports"][0]
+    parent[field] = None
+    with pytest.raises(ValidationError, match="dispatch|自检"):
+        type(saved).model_validate_json(json.dumps(data))
 
 
 def test_resume_rebuilds_reports_after_restart_without_replaying_completed_tasks(
@@ -3828,7 +3855,6 @@ def test_web_resumes_only_pending_work_after_log_rotation(
     cli: Mock, tmp_path: Path, interrupted_task: DevelopmentTask, capsys: pytest.CaptureFixture[str]
 ) -> None:
     session = TaskSession(interrupted_task)
-    session.save(repair_rounds=2)
     request_id = session.request_id
     origin = "http://127.0.0.1:8765"
     headers = {"Origin": origin, "Sec-Fetch-Site": "same-origin"}
@@ -3846,7 +3872,7 @@ def test_web_resumes_only_pending_work_after_log_rotation(
         assert client.get("/api/tasks").json() == [request_id]
         view = client.get(path).json()
         assert view["status"] == "ready" and view["requires_execution_authorization"]
-        assert view["task_id"] == 1 and view["completed_ids"] == [2] and view["repair_rounds"] == 2
+        assert view["task_id"] == 1 and view["completed_ids"] == [2] and view["repair_rounds"] == 0
         assert all(view[key] == _DOCUMENT[key] for key in ("goal", "scope"))
         assert view["acceptance"] == _ACCEPTANCE
         assert view["tasks"][0]["dependsOn"] == [2]
@@ -3863,7 +3889,7 @@ def test_web_resumes_only_pending_work_after_log_rotation(
         assert client.post(endpoint, headers=token, json=authorized).status_code == 409
         done = client.get(path).json()
         assert done["status"] == "completed" and done["completed_ids"] == [2, 1, 3]
-        assert done["repair_rounds"] == 2 and done["tasks"] == view["tasks"]
+        assert done["repair_rounds"] == 0 and done["tasks"] == view["tasks"]
         assert len(done["timeline"]) == 1 and done["timeline"][0]["authorized"]
         assert client.get("/api/tasks").json() == [request_id]
         saved = get_development_task(request_id)
@@ -4132,7 +4158,7 @@ def test_invalid_workflow_never_starts_writes(
 @pytest.mark.parametrize(
     ("reply", "status"),
     [
-        ('{"status":"blocked","message":"受阻"}', "unavailable"),
+        ('{"status":"blocked","message":"受阻","reuse_review":null,"handoff":null}', "unavailable"),
         ('{"status":"failed","message":"失败"}', "error"),
         (_completed("已处理")[:-1], "error"),
     ],
@@ -4171,9 +4197,14 @@ def test_failed_task_keeps_prior_evidence_and_stops_later_tasks_and_review(
 @pytest.mark.parametrize(
     ("review", "status", "event", "level"),
     [
-        ('{"status":"failed","message":"越权"}', "error", "agent.review.failed", "ERROR"),
         (
-            '{"status":"blocked","message":"缺少依据"}',
+            '{"status":"failed","message":"越权","defects":[]}',
+            "error",
+            "agent.review.failed",
+            "ERROR",
+        ),
+        (
+            '{"status":"blocked","message":"缺少依据","defects":[]}',
             "unavailable",
             "agent.review.blocked",
             "WARNING",
@@ -4247,6 +4278,15 @@ def test_independent_test_and_review_share_rounds_and_retest_all(
     assert saved and saved.state.status == "completed" and saved.state.repair_rounds == 2
     assert saved.state.completed_ids == (1, 2, 3, 4) and saved.state.review
     assert [len(batch.fixes) for batch in saved.state.batches] == [2, 1]
+    for missing in (True, False):
+        data = saved.state.model_dump(mode="json", by_alias=True)
+        batch = data["batches"][-1]
+        if missing:
+            del batch["fixes"]
+        else:
+            batch["fixes"] = []
+        with pytest.raises(ValidationError, match="fixes|累计修复次数"):
+            type(saved.state).model_validate_json(json.dumps(data))
     assert [len(batch.passed_tests) for batch in saved.state.batches] == [1, 2]
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8765") as client:
         view = client.get(
@@ -4536,7 +4576,7 @@ def test_repair_exception_stops_without_charging_a_round(
         {
             "invalid": _defects(1),
             "no_cause": _completed("修复完成", root_cause=None),
-            "blocked": '{"status":"blocked","message":"受限"}',
+            "blocked": '{"status":"blocked","message":"受限","handoff":null,"reuse_review":null}',
         }.get(failure, _completed("修复完成")),
     )
     respond = cli.side_effect
@@ -4657,7 +4697,9 @@ def test_concurrent_chats_keep_documents_and_task_status_separate(
                 reply = (
                     _completed(key)
                     if key == "private-a"
-                    else json.dumps({"status": "blocked", "message": key})
+                    else json.dumps(
+                        {"status": "blocked", "message": key, "handoff": None, "reuse_review": None}
+                    )
                 )
         Path(args[args.index("--output-last-message") + 1]).write_text(reply, encoding="utf-8")
 

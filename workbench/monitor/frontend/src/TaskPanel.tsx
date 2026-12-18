@@ -249,7 +249,7 @@ export function TaskPanel({ id, connection, pin, trace, children, snapshot }: Pr
         <div role="alert" className="notice">
           任务读取失败，当前状态无法核实。
           {snapshot.error instanceof TaskReadError && snapshot.error.status === 503
-            ? '服务暂时无法读取任务记录（503）。请检查服务版本和任务库，页面会自动重读。'
+            ? '服务暂时无法读取任务记录（503）。请检查任务库和快照格式，页面会自动重读。'
             : '请重新读取后再操作。'}
         </div>
       )}

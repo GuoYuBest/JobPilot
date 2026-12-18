@@ -58,12 +58,12 @@ def _usage() -> ContextUsage:
     )
 
 
-def test_reopen_legacy_task_and_trace_repeated_compression(store: ContextStore) -> None:
+def test_initialize_context_after_task_and_trace_repeated_compression(store: ContextStore) -> None:
     original = _message()
     session = TaskSession(
         DevelopmentTask(request_id=original.request_id, request=ChatRequest(text="演示请求"))
     )
-    session.save(status="waiting_confirmation", question="哪个字段？", repair_rounds=2)
+    session.save(status="waiting_confirmation", question="哪个字段？")
     with open_task_store() as db:
         assert db.execute("PRAGMA user_version").fetchone() == (0,)
         assert not db.execute(
@@ -101,7 +101,7 @@ def test_reopen_legacy_task_and_trace_repeated_compression(store: ContextStore) 
     assert get_context_session_id(third.request_id) == store.session_id
     assert get_development_task(original.request_id) == session.task
     session.claim(session.task.revision, "城市")
-    assert session.task.revision == 2 and session.state.repair_rounds == 2
+    assert session.task.revision == 2 and session.state.repair_rounds == 0
 
 
 def test_usage_is_explicit_many_to_many_and_scoped_to_exact_call(store: ContextStore) -> None:

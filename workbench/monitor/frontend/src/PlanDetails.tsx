@@ -7,12 +7,6 @@ import { receiptKinds, type TaskView } from './task-api'
 import { documentFields, type Workflow } from './workflow'
 import './plan-details.css'
 
-// 兼容旧计划的圈号清单，新版按原文换行。保留标号和每条验收原文。
-function Acceptance({ text }: { text: string }) {
-  if (!text.trimStart().startsWith('①')) return text
-  return text.split(/(?=[②-⑳])/u).map((line, i) => <span className="acceptance-line" key={i}>{line}</span>)
-}
-
 function RequirementDocument({ document }: { document: NonNullable<Workflow['document']> }) {
   const keys = (Object.keys(documentFields) as (keyof typeof documentFields)[]).filter((key) =>
     document[key]?.trim(),
@@ -22,7 +16,7 @@ function RequirementDocument({ document }: { document: NonNullable<Workflow['doc
       {keys.map((key) => (
         <div key={key} className={key === 'acceptance' ? 'requirement-checks' : undefined}>
           <dt>{documentFields[key]}</dt>
-          <dd>{key === 'acceptance' ? <Acceptance text={document[key] ?? ''} /> : document[key]}</dd>
+          <dd>{document[key]}</dd>
         </div>
       ))}
     </dl>
@@ -53,7 +47,7 @@ function Subtasks({
           <div>
             <strong>{task.title}</strong>
             {dispatch && <div><ProposedEffort plan={dispatch} id={task.id} /></div>}
-            <div className="task-checks"><span>验收标准</span><div><Acceptance text={task.acceptance} /></div></div>
+            <div className="task-checks"><span>验收标准</span><div>{task.acceptance}</div></div>
             {reports.map((report, index) => (
               <div className="task-receipt" key={index}>
                 <strong>{receiptKinds[report.kind]}{report.round > 0 && ' · 第 ' + report.round + ' 轮'}</strong>

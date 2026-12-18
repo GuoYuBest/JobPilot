@@ -6,7 +6,6 @@ from heapq import heappop, heappush
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from pydantic.json_schema import SkipJsonSchema
 
 from workbench.agents import Role
 from workbench.logger.workflow_progress import MAX_TASKS
@@ -78,17 +77,16 @@ Priority = Literal["P0", "P1", "P2"]
 class SingleDelivery(BaseModel):
     """单一交付物的建议，不决定授权或执行角色。"""
 
-    model_config = ConfigDict(**_CONFIG, json_schema_serialization_defaults_required=True)
-    dispatch: DispatchPlan | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    model_config = _CONFIG
+    dispatch: DispatchPlan
     role: Literal[Role.FRONTEND_DEVELOPER, Role.BACKEND_DEVELOPER]
     priority: Priority
 
 
 class RequirementAnalysis(_RequirementFields[tuple[AcceptanceCase, ...]]):
-    """只校验新生成的分析，不用新规则重新解释已保存的需求。"""
+    """校验结构化验收案例和项目经理的单项交付建议。"""
 
-    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
-    single_delivery: SingleDelivery | None = Field(default_factory=lambda: None)
+    single_delivery: SingleDelivery | None
 
     @model_validator(mode="after")
     def validate_cases(self) -> Self:
@@ -124,8 +122,8 @@ class WorkTask(BaseModel):
 class TaskBreakdown(BaseModel):
     """每个任务对应一次独立调用，限制单次建议的规模，拒绝重复分派。"""
 
-    model_config = ConfigDict(**_CONFIG, json_schema_serialization_defaults_required=True)
-    dispatch: DispatchPlan | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    model_config = _CONFIG
+    dispatch: DispatchPlan
     tasks: tuple[WorkTask, ...] = Field(min_length=1, max_length=MAX_TASKS)
 
     @classmethod
@@ -173,36 +171,31 @@ class TaskBreakdown(BaseModel):
     ) -> bool:
         """不能重排已保存的计划，否则旧回执可能对应到另一项任务。"""
         chosen = {task.role for task in self.tasks}
-        removable = optional & DEVELOPERS if self.dispatch and self.developer_ids else frozenset()
-        return (
-            set(roles) - removable <= chosen <= set(roles)
-            and bool(self.test_ids)
-            and self.task_order == self.developer_ids + self.test_ids
-        )
+        removable = optional & DEVELOPERS if self.developer_ids else frozenset()
+        return set(roles) - removable <= chosen <= set(roles)
 
     @model_validator(mode="after")
     def validate_tasks(self) -> Self:
         if len({(task.role, task.title.casefold()) for task in self.tasks}) != len(self.tasks):
             raise ValueError("同一角色的任务不能重名")
-        if not self.task_order:
-            raise ValueError("没有可调度的任务")
-        if self.dispatch:
-            if any(
-                not set(self.developer_ids).issubset(self.tasks[test - 1].depends_on)
-                for test in self.test_ids
-            ):
-                raise ValueError("独立测试必须依赖全部开发项")
-            ids = sorted(item.task_id for item in self.dispatch.assignments)
-            if ids != list(range(0 if self.developer_ids else 1, len(self.tasks) + 1)):
-                raise ValueError("各任务和必要的审查须各指派一次")
-            workers = self.developer_ids or self.test_ids
-            if (self.dispatch.strategy == "single") != (len(workers) == 1):
-                raise ValueError("单项策略与任务数量不符")
-            if self.dispatch.strategy == "parallel" and not any(
-                first not in self.tasks[second - 1].depends_on
-                for first, second in zip(workers, workers[1:], strict=False)
-            ):
-                raise ValueError("没有可独立调度的工作")
+        if not self.test_ids:
+            raise ValueError("计划缺少测试项")
+        developers = set(self.developer_ids)
+        if any(not developers.issubset(self.tasks[test - 1].depends_on) for test in self.test_ids):
+            raise ValueError("独立测试必须依赖全部开发项")
+        if self.task_order != self.developer_ids + self.test_ids:
+            raise ValueError("任务只允许开发和测试角色")
+        ids = sorted(item.task_id for item in self.dispatch.assignments)
+        if ids != list(range(0 if self.developer_ids else 1, len(self.tasks) + 1)):
+            raise ValueError("各任务和必要的审查须各指派一次")
+        workers = self.developer_ids or self.test_ids
+        if (self.dispatch.strategy == "single") != (len(workers) == 1):
+            raise ValueError("单项策略与任务数量不符")
+        if self.dispatch.strategy == "parallel" and not any(
+            first not in self.tasks[second - 1].depends_on
+            for first, second in zip(workers, workers[1:], strict=False)
+        ):
+            raise ValueError("没有可独立调度的工作")
         return self
 
     @cached_property
@@ -249,11 +242,10 @@ class ReviewReport(BaseModel):
         str_strip_whitespace=True,
         frozen=True,
         hide_input_in_errors=True,
-        json_schema_serialization_defaults_required=True,
     )
     status: Literal["completed", "blocked", "failed", "defects"]
     message: Evidence = Field(min_length=1)
-    defects: tuple[CodeDefect, ...] = Field(default_factory=tuple, max_length=32)
+    defects: tuple[CodeDefect, ...] = Field(max_length=32)
 
     @model_validator(mode="after")
     def validate_defects(self) -> Self:

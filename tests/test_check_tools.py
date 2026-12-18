@@ -217,7 +217,7 @@ def test_verify_python_first_step_is_read_only_and_checks_all_changes(project: P
 
 
 def test_python_checks_have_fixed_order_and_separate_targets() -> None:
-    paths = ["core/first.py", "core/second.py"]
+    paths = ["backend/first.py", "backend/second.py"]
     test = "tests/test_sample.py::test_case"
     assert tools.split_python_checks(paths, test) == [
         ("verify_python", {"path": paths, "tests": test}),
@@ -230,13 +230,13 @@ def test_python_checks_have_fixed_order_and_separate_targets() -> None:
 def test_python_checks_require_complete_receipts_and_retain_summary() -> None:
     completed = [
         "范围内无改动，未执行 git diff --check。",
-        "ruff OK: core/first.py",
-        "mypy OK: core/first.py",
+        "ruff OK: backend/first.py",
+        "mypy OK: backend/first.py",
         "tests/test_sample.py::test_case: 2 passed, 1 skipped",
     ]
     text = tools.format_python_checks(completed)
     assert all(line in text for line in (completed[0], "ruff OK", "mypy OK", "2 passed, 1 skipped"))
-    assert "core/first.py" not in text and "test_sample.py" not in text
+    assert "backend/first.py" not in text and "test_sample.py" not in text
     for invalid in ([], completed[:-1], [*completed, "extra"], [*completed[:-1], " "]):
         with pytest.raises(ToolError, match="internal_error"):
             tools.format_python_checks(invalid)
@@ -249,7 +249,7 @@ def test_python_checks_require_complete_receipts_and_retain_summary() -> None:
 def test_python_checks_retain_first_failure_and_remaining_steps(
     count: int, code: int | None
 ) -> None:
-    failure = ToolError("check_failed", "core/first.py:1 F401\n" * 300, code)
+    failure = ToolError("check_failed", "backend/first.py:1 F401\n" * 300, code)
     with pytest.raises(ToolError, match="check_failed") as error:
         tools.format_python_checks(["OK"] * count, failure)
     detail = error.value.detail
@@ -257,4 +257,4 @@ def test_python_checks_retain_first_failure_and_remaining_steps(
     assert len(detail) <= 4000 and detail.endswith("… [truncated]")
     assert detail.count("完成") == count
     assert detail.count("失败") == 1 and detail.count("未执行") == 3 - count
-    assert "core/first.py:1 F401" in detail
+    assert "backend/first.py:1 F401" in detail

@@ -66,7 +66,7 @@ function currentId(trace: Trace, workflow?: Workflow, task?: TaskView) {
   if (running?.stage === 'review') return 'agent-code_reviewer'
   if (running?.stage === 'intent') return 'intent'
   if (task?.status === 'unconfirmed' && next && trace.idleSince) return 'agent-' + next.role
-  // 旧日志可能没有流程快照。只跟随本轮最近的启动，不沿用前一轮角色状态。
+  // 没有流程快照时只跟随本轮最近的启动，不沿用前一轮角色状态。
   for (let i = trace.events.length - 1; i >= 0; i--) {
     const row = trace.events[i]
     if (row.event === 'agent.started' && row.role) return 'agent-' + row.role

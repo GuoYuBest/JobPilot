@@ -14,8 +14,8 @@ from workbench.tools import agent_tools, tool_cache
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    (tmp_path / "core").mkdir()
-    (tmp_path / "core/sample.py").write_text("class Item:\n    count = 1\n", encoding="utf8")
+    (tmp_path / "backend").mkdir()
+    (tmp_path / "backend/sample.py").write_text("class Item:\n    count = 1\n", encoding="utf8")
     (tmp_path / "README.md").write_text("sample\n", encoding="utf8")
     return tmp_path
 
@@ -28,14 +28,17 @@ def _worker(
 
 
 def test_equivalent_batch_preserves_requests_and_reply_order(repo: Path) -> None:
-    query = {"query": ["count", "Item", "count"], "path": [r"core\sample.py", "core/sample.py"]}
-    read = {"items": ["README.md", "core/sample.py:Item"]}
-    other = {"query": ["Item", "count"], "path": "core/sample.py"}
+    query = {
+        "query": ["count", "Item", "count"],
+        "path": [r"backend\sample.py", "backend/sample.py"],
+    }
+    read = {"items": ["README.md", "backend/sample.py:Item"]}
+    other = {"query": ["Item", "count"], "path": "backend/sample.py"}
     calls = [
         ("inspect_code", {**query, **read}),
-        ("search_files", {"pattern": [r"CORE\*.py", "README.md"]}),
+        ("search_files", {"pattern": [r"BACKEND\*.py", "README.md"]}),
         ("inspect_code", {**other, **read}),
-        ("search_files", {"pattern": ["readme.md", "README.md", "core/*.py"]}),
+        ("search_files", {"pattern": ["readme.md", "README.md", "backend/*.py"]}),
         ("inspect_code", {**other, "items": read["items"][::-1]}),
     ]
     with patch.object(agent_tools, "_sandbox", side_effect=_worker) as sandbox:
@@ -43,19 +46,19 @@ def test_equivalent_batch_preserves_requests_and_reply_order(repo: Path) -> None
         jobs = sandbox.call_args.args[-1]
         assert len(jobs) == 3
         assert jobs[0]["arguments"]["query"] == ["count", "Item", "count"]
-        assert jobs[0]["arguments"]["path"] == [r"core\sample.py", "core/sample.py"]
+        assert jobs[0]["arguments"]["path"] == [r"backend\sample.py", "backend/sample.py"]
         assert first["success"] and first is reordered and first != swapped
-        assert files is folded and "core/sample.py" in str(files) and "README.md" in str(files)
+        assert files is folded and "backend/sample.py" in str(files) and "README.md" in str(files)
 
 
 def test_scope_pairing_and_word_boundaries_are_part_of_cache_identity(repo: Path) -> None:
-    args = dict(query=["Item", "sample"], path=["core", "README.md"], paired=True)
+    args = dict(query=["Item", "sample"], path=["backend", "README.md"], paired=True)
     calls: list[tuple[str, object]] = [
         ("search_code", args),
         ("search_code", dict(args, query=["sample", "Item"])),
         ("search_code", dict(args, query=["sample", "Item"], paired=False)),
-        ("search_code", dict(query="Ite", path="core")),
-        ("search_code", dict(query="Ite", path="core", whole_word=True)),
+        ("search_code", dict(query="Ite", path="backend")),
+        ("search_code", dict(query="Ite", path="backend", whole_word=True)),
     ]
     with patch.object(agent_tools, "_sandbox", side_effect=_worker), tool_cache.tool_session():
         hit, swapped, union, partial, word = agent_tools.call_read_batch("codex", repo, calls)
@@ -88,7 +91,7 @@ def test_role_change_reuses_only_current_authorized_evidence(repo: Path) -> None
         namespace: dict[str, Any] = agent_tools.tool_specs(False, role)[0]
         allowed = {tool["name"] for tool in namespace["tools"]}
         name, args = agent_tools.resolve_fork_tool(
-            "search_code", {"query": query, "path": "core"}, allowed
+            "search_code", {"query": query, "path": "backend"}, allowed
         )
         return agent_tools.call_tool("codex", repo, False, name, args)
 
@@ -102,7 +105,7 @@ def test_role_change_reuses_only_current_authorized_evidence(repo: Path) -> None
         assert search(Role.CODE_REVIEWER, "count") is first
         assert sandbox.call_count == 2 and execute.call_count == 1
         assert "stamp" in sandbox.call_args.args[-1][0]
-        (repo / "core/sample.py").write_text("count = 2\n", encoding="utf8")
+        (repo / "backend/sample.py").write_text("count = 2\n", encoding="utf8")
         assert "count = 2" in str(search(Role.TEST_ENGINEER, ["count"]))
         assert execute.call_count == 2
         with tool_cache.tool_session():

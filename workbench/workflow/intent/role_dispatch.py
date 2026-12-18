@@ -38,11 +38,8 @@ def read_report(
             report.repair_ids(plan)
         else:
             report = ExecutionReport.model_validate_json(reply)
-            if role in DEVELOPERS and report.status == "completed":
-                if not report.handoff or not report.handoff.passed:
-                    raise ValueError("开发完成须提交已通过的针对性自检依据")
-                if step == "repair" and not report.handoff.root_cause:
-                    raise ValueError("修复完成须说明缺陷根因")
+            if role in DEVELOPERS:
+                report.check_development(is_repair=step == "repair")
     except ValueError:
         log_event(
             "agent.review.invalid" if step == "review" else "execution.invalid",
@@ -96,7 +93,9 @@ class RoleDispatch:
     def __post_init__(self) -> None:
         decision = self.decision if self.decision.intent == "execution" else None
         self.optional = self.decision.optional_developers
-        self.state = self.recorder.state if self.recorder else TaskState(decision=decision)
+        self.state = (
+            self.recorder.state if self.recorder else TaskState(decision=decision, dispatch_runs=())
+        )
         self.has_started_execution = bool(self.state.reports)
 
     def bind(self, roles: Iterable[Role]) -> None:
@@ -135,7 +134,7 @@ class RoleDispatch:
         number = self.state.task_id
         plan = self.state.breakdown
         effort = prior = None
-        if plan and plan.dispatch:
+        if plan:
             repairs = 0
             if phase == "repair":
                 repairs = sum(number in b.finding.repair_ids(plan) for b in self.state.batches)

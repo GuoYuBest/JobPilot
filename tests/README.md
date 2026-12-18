@@ -74,9 +74,9 @@ Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。
 
 [开发入口测试](test_development.py)通过实际 LangChain 路由和 Agent，模拟 Codex CLI 子进程，验证 UTF-8 输入、模型选择、角色授权、沙箱参数、回执校验、缓存隔离、递归保护、超时和日志脱敏。单元测试不使用真实登录，也不证明当前机器允许写入工作区。
 
-交接和返工场景覆盖新开发自检、旧快照兼容、修复根因、直接依赖、历史长度上限、重复问题与本轮证据完整性。用[事件测试](test_codex_events.py)和[监测接口测试](test_monitor_api.py)核对无匹配、命令组合、权限错误和标签归属。在 [监测前端](../workbench/monitor/frontend/README.md) 执行 `npm test` 验证分类及首轮通过率。
+交接和返工场景覆盖新开发自检、拒绝缺项快照、修复根因、直接依赖、历史长度上限、重复问题与本轮证据完整性。用[事件测试](test_codex_events.py)和[监测接口测试](test_monitor_api.py)核对无匹配、命令组合、权限错误和标签归属。在 [监测前端](../workbench/monitor/frontend/README.md) 执行 `npm test` 验证分类及首轮通过率。
 
-[需求和任务测试](test_work_plan.py)覆盖[验收案例](../workbench/workflow/intent/README.md#需求验收案例)的正常、边界、失败、等价表述和相反意图，检查缺项、重复条件、占位符、越权字段、编号后长度和旧文档兼容性。[开发入口测试](test_development.py)核对新契约只在分析时启用，案例随文档传至拆分、开发、测试和审查，文档无效时不启动开发。
+[需求和任务测试](test_work_plan.py)覆盖[验收案例](../workbench/workflow/intent/README.md#需求验收案例)的正常、边界、失败、等价表述和相反意图，检查缺项、重复条件、占位符、越权字段、编号后长度和文档定稿。[开发入口测试](test_development.py)核对新契约只在分析时启用，案例随文档传至拆分、开发、测试和审查，文档无效时不启动开发。
 
 以上测试及[监测接口测试](test_monitor_api.py)还覆盖待澄清与冲突、优先级与循环依赖、角色范围、同角色多任务、回执核对、只读审查、失败停机、流程摘要隔离及 SSE 增量与重连。模拟 CLI 与进程内接口测试无法验证真实模型质量、沙箱权限或浏览器呈现。
 
@@ -92,7 +92,7 @@ Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。
 
 ## 开发日志与工具监测
 
-[开发日志测试](test_llm_logger.py)检查业务日志隔离、并发、等级、降级和轮转。[事件流测试](test_event_stream.py)以本地 Python 子进程验证实时读取和超时。[Codex 事件测试](test_codex_events.py)覆盖命令包装、显式工具名、未知名称降级、工具结果、用量统计、错误行与敏感内容过滤。开发日志和监测接口分别检查摘要与工具名的白名单及事件归属，接口还覆盖过渡版主题、静默告警、通道故障、快照和增量。
+[开发日志测试](test_llm_logger.py)检查业务日志隔离、并发、等级、降级和轮转。[事件流测试](test_event_stream.py)以本地 Python 子进程验证实时读取和超时。[Codex 事件测试](test_codex_events.py)覆盖命令包装、显式工具名、未知名称降级、工具结果、用量统计、错误行与敏感内容过滤。开发日志和监测接口分别检查摘要与工具名的白名单及事件归属，接口还覆盖静默告警、通道故障、快照和增量。
 
 [路径测试](test_tool_scope.py)覆盖目录、通配符和越界。工具诊断测试以虚构 CLI 事件验证 PowerShell 包装、组合操作、失败分类、旧记录和敏感字段隔离，检查终端、日志、快照和增量。前端[分组测试](../workbench/monitor/frontend/src/tool-groups.test.ts)覆盖多阶段、部分展开、全部展开和日志重新定位。浏览器验收时，用临时日志分别检查 41 次和 95 次调用，核对收起后计数不变、预览最多 5 条、各组独立展开、末项可选，按失败原因筛选后能查看对应调用。
 
@@ -130,9 +130,9 @@ Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。
 
 [C09](acceptance.md#开发上下文离线验收) 运行 `uv run --locked pytest tests/test_development.py::test_classifier_usage_keeps_version_sent_before_concurrent_compression`。用线程事件控制同一会话的两个模拟分类逆序返回，核对实际发送的版本、未完成问答隔离及超时后的调用总数。首版保留的近期答复和第二个请求附带的材料都是子版的直接来源，首版原文可沿父级找回。
 
-[开发入口测试](test_development.py)用临时配置核对摘要模型、取消和超时差异。SQLite 触发器模拟执行、独立测试、修复及只读审查答复后的追溯写入失败。使用 `-s -k independent_context_test` 可对照 32000 兼容预算下的排除表达和链接选择。仓库配置另按 100000 测试阈值。
+[开发入口测试](test_development.py)用临时配置核对摘要模型、取消和超时差异。SQLite 触发器模拟执行、独立测试、修复及只读审查答复后的追溯写入失败。使用 `-s -k independent_context_test` 可对照 32000 默认预算下的排除表达和链接选择。仓库配置另按 100000 测试阈值。
 
-[D07–D10](acceptance.md#原任务人工决策) 联测[意图路由](test_intent_router.py)、[人工决策](test_task_decisions.py)和[执行监测](test_execution_monitor.py)。对话和纯文本均验证澄清、只读规划、并发确认、取消、原编号恢复、依赖排序、独立测试、跨角色修复及三轮上限。预设计数验证旧快照保留。
+[D07–D10](acceptance.md#原任务人工决策) 联测[意图路由](test_intent_router.py)、[人工决策](test_task_decisions.py)和[执行监测](test_execution_monitor.py)。对话和纯文本均验证澄清、只读规划、并发确认、取消、原编号恢复、依赖排序、独立测试、跨角色修复及三轮上限。核对修复计数持久化。
 
 复用 LangChain `create_agent`、`with_listeners` 和模拟 CLI。预设回复无法核对沙箱参数及写入中断，故以临时文件标记和调用次数排查重跑。用 `doRollover()` 移除临时归档后验证断点恢复和脱敏。不覆盖真实模型、沙箱授权或浏览器。
 

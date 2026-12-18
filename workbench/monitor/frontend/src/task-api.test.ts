@@ -18,16 +18,24 @@ import { buildTraces, type LogEvent } from './trace.ts'
 const signal = new AbortController().signal
 
 test('拒绝错位的调度建议和不可信的读取计数，建议不参与授权', async (t) => {
-  const assignment = { task_id: 1, effort: 'medium', locations: [1] }
-  const assignments = [assignment, { ...assignment, task_id: 2 }, { ...assignment, task_id: 0 }]
-  const dispatch = { difficulty: 'L2', risk: 'medium', strategy: 'single', reason: '演示', assignments }
+  const dispatch = plan.dispatch!
+  const { assignments } = dispatch
+  const [assignment] = assignments
   const run = { role: 'test_engineer', phase: 'test', task_id: 1, model: null, effort: null,
     escalated: false, context_chars: 0, reused_reads: 1, eligible_reads: 1 }
-  let extra: Record<string, unknown> = { dispatch, dispatch_runs: [run] }
+  const review = { ...run, phase: 'review', role: 'code_reviewer', task_id: null }
+  let extra: Record<string, unknown> = { dispatch_runs: [run, review] }
   t.mock.method(globalThis, 'fetch', async () => Response.json({ ...plan, ...extra }))
   const task = await readTask(id, signal)
   assert.deepEqual(makeDecision(task, 'confirm', '', true), makeDecision(plan, 'confirm', '', true))
   for (extra of [
+    { dispatch: null },
+    { dispatch: undefined },
+    { dispatch_runs: undefined },
+    { receipts: undefined },
+    { summary: undefined },
+    { delivery_commit: undefined },
+    { stop_reason: undefined },
     { dispatch: { ...dispatch, strategy: 'invalid' } },
     { dispatch: { ...dispatch, assignments: assignments.slice(1) } },
     { dispatch: { ...dispatch, assignments: [...assignments.slice(1), assignment, assignment] } },
@@ -35,6 +43,8 @@ test('拒绝错位的调度建议和不可信的读取计数，建议不参与�
     { dispatch_runs: [{ ...run, reused_reads: 2 }] },
     { dispatch_runs: [{ ...run, context_chars: -1 }] },
     { dispatch_runs: [{ ...run, task_id: 3 }] },
+    { dispatch_runs: [{ ...run, task_id: null }] },
+    { dispatch_runs: [{ ...review, task_id: 0 }] },
   ]) await assert.rejects(readTask(id, signal))
 })
 

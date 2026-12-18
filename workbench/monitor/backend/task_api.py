@@ -57,16 +57,6 @@ def _iter_receipts(state: TaskState) -> Iterator[TaskReceipt]:
     plan = state.breakdown
     if not plan:
         return
-    # 旧计划可能交错安排测试和开发。此时按原始调度顺序读，禁止移位。
-    if plan.task_order != plan.developer_ids + plan.test_ids and not state.batches:
-        for original_id, reply in zip(plan.task_order, state.reports, strict=False):
-            yield TaskReceipt(
-                task_id=original_id,
-                kind="test" if original_id in plan.test_ids else "development",
-                round=0,
-                message=reply.message,
-            )
-        return
     cycle = 0
     for number, report in _saved_reports(state, plan):
         if number is not None:
@@ -132,7 +122,7 @@ def _handle_errors(request_id: str | None = None) -> Iterator[None]:
     except (ValueError, OSError, sqlite3.Error):
         with request_context(request_id) if request_id else nullcontext():
             log_event("request.failed", "任务数据核对失败", level=logging.ERROR, exc_info=True)
-        raise HTTPException(503, "任务数据无法核实，请先核查当前状态，勿自动重试") from None
+        raise HTTPException(503, "任务数据无法核实，请检查存储和快照格式，勿自动重试") from None
 
 
 def _load_task(request_id: str) -> DevelopmentTask:

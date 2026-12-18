@@ -52,7 +52,7 @@ class DevelopmentTask(BaseModel):
     clarifications: tuple[ChatMessage, ...] = ()
     pending_clarification: str | None = Field(default=None, min_length=1, max_length=4096)
     timeline: tuple[DecisionRecord, ...] = ()
-    state: TaskState = Field(default_factory=TaskState)
+    state: TaskState = Field(default_factory=lambda: TaskState(dispatch_runs=()))
     delivery: DeliveryReceipt | None = None
 
     @property
@@ -149,6 +149,13 @@ def _decode_task(request_id: str, revision: int, snapshot: str, digest: bytes) -
     if hashlib.sha256(snapshot.encode()).digest() != digest:
         raise ValueError("开发任务快照校验失败")
     task = DevelopmentTask.model_validate_json(snapshot)
+    # 新建任务可以使用默认值，持久化必须包含写入时的完整任务及进度。
+    records = (task, task.state, task.state.decision, *task.timeline, task.delivery)
+    for record in records:
+        if record is not None and record.model_fields_set != type(record).model_fields.keys():
+            raise ValueError("开发任务快照字段不完整")
+    if "history" not in task.request.model_fields_set:
+        raise ValueError("开发任务快照缺少请求上下文")
     if task.request_id != request_id or task.revision != revision or task.revision < 1:
         raise ValueError("开发任务快照与索引不符")
     return task

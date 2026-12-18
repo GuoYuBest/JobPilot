@@ -137,7 +137,7 @@ def _execution_document(
     latest: dict[int, DevelopmentHandoff],
     selected: tuple[int, ...] = (),
 ) -> dict[str, object]:
-    """只移动可核验格式的末尾定位行。正文和旧文档保持原样，位置不能授权读取。"""
+    """只移动可核验格式的末尾定位行。文档正文保持原样，位置不能授权读取。"""
     result = document.model_dump(exclude={"verdict", "questions"})
     lines = document.feasibility.split("\n")
     hints: list[tuple[str, CodeLocation]] = []
@@ -189,7 +189,7 @@ def _next_step(state: TaskState, plan: TaskBreakdown) -> tuple[Role, Step, dict[
         if visible
         else {}
     )
-    selected = plan.dispatch.assignment(number).locations if plan.dispatch else ()
+    selected = plan.dispatch.assignment(number).locations
     material: dict[str, object] = {
         "document": _execution_document(state.document, latest, selected)
     }
@@ -239,7 +239,7 @@ def _changes(
     if isinstance(report, ReviewReport) and report.status == "defects":
         count = len(plan.developer_ids)
         tests = tuple(r for r in state.reports[count:] if isinstance(r, IndependentTestReport))
-        batch = RepairBatch(passed_tests=tests, finding=report)
+        batch = RepairBatch(passed_tests=tests, finding=report, fixes=())
         changes: dict[str, object] = {
             "reports": state.reports[:count],
             "batches": (*state.batches, batch),

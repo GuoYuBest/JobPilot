@@ -97,25 +97,30 @@ class DevelopmentHandoff(BaseModel):
         strict=True,
         frozen=True,
         str_max_length=512,
-        json_schema_serialization_defaults_required=True,
     )
     change: Evidence
     verification: Evidence
     passed: bool
     root_cause: Evidence | None
-    locations: tuple[CodeLocation, ...] = Field(default_factory=tuple, max_length=3)
+    locations: tuple[CodeLocation, ...] = Field(max_length=3)
 
 
 class ExecutionReport(BaseModel):
     """角色必须明确报告执行结果。CLI 正常退出只表示它完成了回答。"""
 
-    # CLI 的严格输出要求每个属性必填。读取旧版受阻和失败回执时允许缺少复用记录。
-    model_config = ConfigDict(**_REPORT_CONFIG, json_schema_serialization_defaults_required=True)
+    model_config = _REPORT_CONFIG
     status: Literal["completed", "blocked", "failed"]
     message: str
-    reuse_review: ReuseReview | None = Field(default_factory=lambda: None)
-    # 已保存的旧回执没有交接记录。只在接收新开发回执时核对本轮要求。
-    handoff: DevelopmentHandoff | None = Field(default_factory=lambda: None)
+    reuse_review: ReuseReview | None
+    handoff: DevelopmentHandoff | None
+
+    def check_development(self, *, is_repair: bool) -> None:
+        if self.status != "completed":
+            return
+        if not self.handoff or not self.handoff.passed:
+            raise ValueError("开发完成须提交已通过的针对性自检依据")
+        if is_repair and not self.handoff.root_cause:
+            raise ValueError("修复完成须说明缺陷根因")
 
     @model_validator(mode="after")
     def validate_completion(self) -> Self:

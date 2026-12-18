@@ -8,7 +8,6 @@ from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from workbench.agents.role_prompts import Role
-from workbench.config.source_paths import workbench_directory
 from workbench.retrieval.project_ranking import is_workbench_only
 from workbench.retrieval.section_retriever import ProjectSectionRetriever
 
@@ -37,10 +36,10 @@ class ProjectContext(BaseModel):
 
     @property
     def architecture(self) -> Path:
-        """旧版独立评测快照仅有 core，当前项目始终优先工作台目录。"""
+        """工作台只使用独立架构，其他调用使用根架构。"""
         if not self.workbench:
             return Path("ARCHITECTURE.md")
-        return workbench_directory(self.root) / "ARCHITECTURE.md"
+        return Path("workbench/ARCHITECTURE.md")
 
     @field_validator("root")
     @classmethod
@@ -93,7 +92,6 @@ def load_project_documents(
     root = context.root.resolve(strict=True)
     documents: list[Document] = []
     is_architecture_missing = False
-    legacy = context.workbench and context.architecture.parts[0] == "core"
     remaining = _MAX_DOCUMENT_BYTES
     for relative, is_required in _select_documents(role, context).items():
         path = root / relative
@@ -116,7 +114,7 @@ def load_project_documents(
         remaining -= len(data)
         text = data.decode("utf-8-sig")
         if context.workbench:
-            text = scope_document(relative.as_posix(), text, legacy=legacy)
+            text = scope_document(relative.as_posix(), text)
         if not text.strip():
             if is_required:
                 raise ValueError(f"项目文档 {relative.as_posix()} 不能为空")
@@ -139,7 +137,7 @@ def load_project_documents(
         source = doc.metadata["source"]
         body = doc.page_content
         if source == "tests/README.md" and doc.metadata.get("is_test_reference"):
-            body = compact_test_guide(body, query, legacy=legacy)
+            body = compact_test_guide(body, query)
         parts.append(f"【{source}】\n{body}")
     result = tuple(parts)
     # 仅传递宿主已核实的缺口，不把未选中、内容为空或检索未命中当成文件缺失。

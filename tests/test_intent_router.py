@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+from dispatch_cases import make_dispatch
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import (
     FakeListChatModel,
@@ -30,7 +31,10 @@ def _decision(intent: str, *targets: tuple[str, str], question: str | None = Non
         {
             "intent": intent,
             "summary": "模型概括",
-            "targets": [{"role": role, "capability": capability} for role, capability in targets],
+            "targets": [
+                {"role": role, "capability": capability, "optional": False}
+                for role, capability in targets
+            ],
             "question": question,
         },
         ensure_ascii=False,
@@ -202,7 +206,8 @@ def test_execution_material_references_only_exact_goals(
             {
                 "decision": json.loads(_decision("execution", _BACKEND)),
                 "document": {**document, "verdict": "ready", "questions": ""},
-                "breakdown": {"tasks": [task, test]},
+                "breakdown": {"tasks": [task, test], "dispatch": make_dispatch(1, 2, 0)},
+                "dispatch_runs": [],
             }
         )
     )

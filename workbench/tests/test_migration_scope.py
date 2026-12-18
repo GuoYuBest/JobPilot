@@ -1,4 +1,4 @@
-"""工具与自动检索仅向角色提供工作台源码，兼容早期评测的独立副本。"""
+"""工具与自动检索拒绝旧目录和未授权的工作台源码。"""
 
 import subprocess
 from pathlib import Path
@@ -15,10 +15,8 @@ from workbench.tools.tool_scope import (
 )
 
 
-def test_workbench_sources_and_legacy_snapshots(tmp_path: Path) -> None:
+def test_workbench_sources_exclude_previous_layout(tmp_path: Path) -> None:
     allowed = {
-        "core/monitor/backend/quiz_models.py",
-        "core/monitor/frontend/src/Legacy.tsx",
         "workbench/agents/role_prompts.py",
         "workbench/context/context_store.py",
         "workbench/evaluation/evaluation.py",
@@ -31,6 +29,9 @@ def test_workbench_sources_and_legacy_snapshots(tmp_path: Path) -> None:
         "workbench/workflow/task_store.py",
     }
     denied = {
+        "core/monitor/backend/quiz_models.py",
+        "core/monitor/frontend/src/Legacy.tsx",
+        "core/roles/role_prompts.py",
         "core/monitor/backend/p1-questions.json",
         "core/monitor/code-workflow.json",
         "core/monitor/swe_checks.py",

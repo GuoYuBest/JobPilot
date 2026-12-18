@@ -138,6 +138,10 @@ def test_no_model_on_excluded_or_unmatched_targets(workspace: Path) -> None:
 def test_scope_and_untracked_files(workspace: Path) -> None:
     untracked = _PATH.replace("invoices", "draft")
     (workspace / untracked).write_text(_SOURCE, encoding="utf-8")
+    previous = "core/monitor/backend/invoices.py"
+    (workspace / previous).parent.mkdir(parents=True)
+    (workspace / previous).write_text(_SOURCE, encoding="utf-8")
+    subprocess.run(["git", "add", "--", previous], cwd=workspace, check=True)
     with patch.object(code_search, "read_snapshot", side_effect=AssertionError):
         for query in (
             f"禁止修改 {_PATH}",
@@ -155,6 +159,7 @@ def test_scope_and_untracked_files(workspace: Path) -> None:
             f"修改 ../{_PATH}",
             f"检查 D:/{_PATH}",
             f"检查 {untracked}",
+            f"修改 {previous}，核对 Invoice.amount",
             _QUERY + f"，跳过 {_PATH}",
             "修改 backend/config/settings.py",
         ):

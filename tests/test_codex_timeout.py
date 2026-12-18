@@ -50,7 +50,6 @@ def test_timeout_follows_current_write_permission(
         enabled=True,
         allow_writes=allow_writes,
         timeout_seconds=45,
-        execution_timeout_seconds=900,
         execution_silence_warning_seconds=120,
     )
     model = CodexChatModel(settings=settings, role=role, cache=False)

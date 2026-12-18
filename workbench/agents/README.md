@@ -48,9 +48,9 @@ print(result["messages"][-1].content)
 
 工作台角色组装时由 `dynamic_prompt` 启用 `include_missing_notice`。仅当本轮需要读取工作台架构、且 `Path.stat` 确认文件不存在时，才在检索后的参考资料段说明缺失及处理要求。此提示计入 `reference_chars`，不改变根规则。未选中、空文件或检索未命中不能证明文件缺失。非文件、权限或读取异常仍报错。LangChain 的 `Document` 和 `BaseRetriever` 只处理已加载的内容，无法区分这些文件状态。见[开发入口测试](../../tests/test_development.py)。
 
-开发入口固定传入 `ProjectContext(workbench=True)`。五个角色只接收通用根规则、可用的[工作台架构](../ARCHITECTURE.md)及职责所需的通用测试与验收章节。缺少独立架构时不回退到根架构。当前项目显式模块须经宿主核准并位于 `workbench/` 下。旧版隔离副本使用历史目录。原话、历史、角色线索和本地排序均不能扩大资料来源。
+开发入口固定传入 `ProjectContext(workbench=True)`。五个角色只接收通用根规则、可用的[工作台架构](../ARCHITECTURE.md)及职责所需的通用测试与验收章节。缺少独立架构时不回退到根架构。当前项目显式模块须经宿主核准并位于 `workbench/` 下。原话、历史、角色线索和本地排序均不能扩大资料来源。
 
-[工作台资料筛选](../context/workbench_docs.py)复用 LangChain 的 `ExperimentalMarkdownSyntaxTextSplitter` 定位二级标题，在检索前限定来源，空查询和无命中也不返回范围外章节。分段器不判断文档用途，故以受信文件和标题清单限定范围。旧快照仅对已知表述做等效安全转换，遇到未处理的专用表述停止加载。原文件保持不变。
+[工作台资料筛选](../context/workbench_docs.py)复用 LangChain 的 `ExperimentalMarkdownSyntaxTextSplitter` 定位二级标题，在检索前限定来源，空查询和无命中也不返回范围外章节。分段器不判断文档用途，故以受信文件和标题清单限定范围。通用测试章节只替换已核对的专用表述，发现未隔离的专用内容就停止加载。原文件保持不变。
 
 工作台读取完整根文件并计入原始字节上限。五个角色共用同一份角色版规则，用户查询和阶段不影响此选择。保留前言和必读资料路径。对已核验的技术栈、职责、服务、复用、开发、日志和交付章节，合并重复说明并保留操作条件、权限、禁止项和检查要求。命名表去掉示例。入口分派与本地提交由入口主 Agent 负责，子角色保留再分派、提交和推送禁令、授权、独立测试和只读审查、返修上限等约束。任务验收原文不参与根规则精简。
 
@@ -94,7 +94,7 @@ print(result["messages"][-1].content)
 
 ## 按章节检索
 
-以下文档筛选和显式路径定位沿用原有边界。标准工具宿主可在提交给 Codex 前追加[工作台检索结果](../retrieval/README.md)。两条路径共用 [AST 解析](../retrieval/code_index.py)、[候选描述](../retrieval/code_search.py)与[本机调用](../models/query_features.py)。静态索引通过可选的 `on_tree` 回调将同一次解析结果交给路由和类型关联模块，避免重复解析。静态索引区分调用表达式与普通引用，可按需收集同一作用域的重复定义。调用方单独判断文件授权。测试指南链接调整后已将核对过的临时目录章节加入缩写清单，保留旧快照，未知文本仍完整展示。
+以下文档筛选和显式路径定位沿用原有边界。标准工具宿主可在提交给 Codex 前追加[工作台检索结果](../retrieval/README.md)。两条路径共用 [AST 解析](../retrieval/code_index.py)、[候选描述](../retrieval/code_search.py)与[本机调用](../models/query_features.py)。静态索引通过可选的 `on_tree` 回调将同一次解析结果交给路由和类型关联模块，避免重复解析。静态索引区分调用表达式与普通引用，可按需收集同一作用域的重复定义。调用方单独判断文件授权。测试指南仅精简已核对的当前章节。
 
 [角色提示词](role_agents.py)使用末条用户消息和本轮任务标题、需求目标及两者的验收条件检索。历史和摘要不参与匹配。完整任务材料仍以原来的参考消息传给模型。查询文字只能在上表已核准的文件内选择章节，不能指定读取路径、工具或权限。每次调用重新核验文件并计入原始字节总量，之后才执行[章节检索](../retrieval/section_retriever.py)。直接调用 `load_project_context(role, context)` 可查看全文，传入 `query` 可对照选取结果。
 
@@ -118,7 +118,7 @@ print(result["messages"][-1].content)
 
 ### 工作台本地排序
 
-仅已记录的开发请求按[开发配置](../../backend/config/README.md)启用[本地排序](../retrieval/project_ranking.py)。直接加载资料和旧配置沿用标题规则。排序不能删减根规则。用户明确给出 `workbench/monitor/backend/` 或 `workbench/monitor/frontend/` 路径且未同时提及业务目录或业务主题时，跳过同名的默认业务模块说明。显式指定的模块始终核验，不按用户文本补开文件。
+仅已记录的开发请求按[开发配置](../../backend/config/README.md)启用[本地排序](../retrieval/project_ranking.py)。直接加载资料或未启用本地排序时按标题筛选。排序不能删减根规则。用户明确给出 `workbench/monitor/backend/` 或 `workbench/monitor/frontend/` 路径且未同时提及业务目录或业务主题时，跳过同名的默认业务模块说明。显式指定的模块始终核验，不按用户文本补开文件。
 
 仓库启用 `gemma_code`。与 `static` 相同，文档使用第 2 步原话排序，跳过提词与语义模型。[静态定位](../retrieval/code_search.py)只在工作台需求分析、执行、修复、测试和审查时提供最多三个不重叠的候选坐标。当前原话须在正向操作分句点名 Git 跟踪的相对路径。范围限 `workbench/monitor`、`workbench/monitor/backend`、`workbench/agents`、`workbench/workflow/intent`、`workbench/logger`、`workbench/workflow` 各目录直属 Python 文件，排除否定目标。最多四份，每份 256 KiB。历史、交接、模型输出及 import 均不能指定读取文件。每次复核[快照](../tools/file_snapshot.py)，仅在同一次调度内按路径和内容摘要复用解析结果。
 

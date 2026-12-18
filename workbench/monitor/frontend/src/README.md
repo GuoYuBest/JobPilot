@@ -54,7 +54,7 @@ Node 的类型擦除不支持 TSX，也没有浏览器 DOM。[测试页面](moni
 
 ## 流程数据契约
 
-[dispatch.ts](dispatch.ts) 复用任务编号、角色表和对象校验，核对调度建议与实际记录。[DispatchDetails.tsx](DispatchDetails.tsx) 在子任务区域展示原任务快照的建议与调用指标，独立于事件日志。缺少两个字段的旧任务仍可查看。调度字段不参与页面决策请求，验证见[接口测试](task-api.test.ts)和[组件测试](task-panel.test.ts)。
+[dispatch.ts](dispatch.ts) 复用任务编号、角色表和对象校验，核对调度建议与实际记录。[DispatchDetails.tsx](DispatchDetails.tsx) 在子任务区域展示原任务快照的建议与调用指标，独立于事件日志。未生成计划时调度建议为 `null`，已生成计划须有建议。实际调用列表可为空，两项字段都须提供。页面直接按原文换行显示验收条件。调度字段不参与页面决策请求，验证见[接口测试](task-api.test.ts)和[组件测试](task-panel.test.ts)。
 
 [execution-flow.ts](execution-flow.ts) 将同一请求的事件、流程和原任务汇总到一组节点。请求视图与任务面板共享 `useTaskSnapshot`，不额外轮询。按首次调用和剩余任务顺序排列角色，重复调用保留回向关系。计划项不补造事件、时间或回执。流程图和时间线共用当前步骤，点选查看与执行高亮分开。需求和任务使用原生 `details` 展开，所有正文按文本渲染。
 

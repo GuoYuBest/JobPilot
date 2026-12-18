@@ -40,12 +40,8 @@ SECRET_LINE = re.compile(
 _BLOCKED = {
     "tests/test_swe_hidden.py",
     "backend/config/settings.json",
-    # 历史 SWE 副本仍保留重构前的目录。
-    "core/monitor/swe_checks.py",
-    "core/monitor/swe_dataset.py",
-    "core/monitor/swe_eval.py",
 }
-_MODULES = {"backend", "core", "frontend", "tests", "docs", "workbench"}
+_MODULES = {"backend", "frontend", "tests", "docs", "workbench"}
 _PATH_HINT = "请用仓库相对路径，不含上级跳转、隐藏目录、受限文件或设备名。"
 _FILE_HINT = "此处须指定单个源码或文档文件，目录或通配符请使用搜索工具。"
 _GLOB = re.compile(r"[*?[]")
@@ -106,7 +102,7 @@ def require_repository(root: Path) -> None:
 def _allowed_module(parts: list[str], pattern: bool) -> bool:
     if len(parts) == 1 or (pattern and _GLOB.search(parts[0])):
         return True
-    if parts[0] in {"core", "workbench"} and parts[1] == "monitor":
+    if parts[0] == "workbench" and parts[1] == "monitor":
         return not (
             parts[-1].endswith(".json")
             and (parts[-1].startswith("code-") or parts[-1].endswith("-questions.json"))

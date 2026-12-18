@@ -245,7 +245,7 @@ def test_retrieval_and_summary_events_survive_live_and_history_reads(tmp_path: P
     assert list(iter_history(tmp_path)) == list(snapshot[2].events) + [None] * len(invalid)
 
 
-def test_snapshot_validates_topic_and_tool_labels_and_keeps_legacy_events(tmp_path: Path) -> None:
+def test_snapshot_validates_topic_and_tool_labels_and_keeps_missing_fields(tmp_path: Path) -> None:
     summary = "检查工具调用日志"
     (tmp_path / "llm.jsonl").write_bytes(
         _line()
@@ -266,9 +266,9 @@ def test_snapshot_validates_topic_and_tool_labels_and_keeps_legacy_events(tmp_pa
     assert response.status_code == 200 and "PRIVATE" not in response.text
     batch = response.json()
     assert batch["skipped"] == 8
-    old_start, old_tool, start, tool = batch["events"]
-    assert "request_summary" not in old_start and old_start["message"] == "开发请求开始"
-    assert "tool_name" not in old_tool and old_tool["message"] == "工具调用开始"
+    bare_start, bare_tool, start, tool = batch["events"]
+    assert "request_summary" not in bare_start and bare_start["message"] == "开发请求开始"
+    assert "tool_name" not in bare_tool and bare_tool["message"] == "工具调用开始"
     assert start["request_summary"] == summary and summary in start["message"]
     assert tool["tool_name"] == "read_file" and tool["message"] == "工具调用失败 · read_file"
 
@@ -315,7 +315,7 @@ def test_no_match_is_only_valid_for_rg_failures() -> None:
         MonitorEvent.model_validate_json(_line("tool.completed", **labels, tool_name="rg"))
 
 
-def test_monitor_rejects_modified_diagnostics_and_preserves_legacy_failures(tmp_path: Path) -> None:
+def test_monitor_rejects_modified_diagnostics_and_keeps_partial_failures(tmp_path: Path) -> None:
     labels = {"tool": "command_execution", "tool_name": "git"}
     (tmp_path / "llm.jsonl").write_bytes(
         _line("tool.failed", **labels, exit_code=1)
@@ -331,25 +331,17 @@ def test_monitor_rejects_modified_diagnostics_and_preserves_legacy_failures(tmp_
     with TestClient(create_app(tmp_path, tmp_path / "dist"), base_url=_ORIGIN) as client:
         response = client.get("/api/events")
     assert "PRIVATE" not in response.text and response.json()["skipped"] == 8
-    (legacy,) = response.json()["events"]
-    assert "tool_action" not in legacy and "failure_reason" not in legacy
-    assert legacy["message"] == "工具调用失败 · git"
-
-
-@pytest.mark.parametrize(
-    "summary", ["角色管理", "日志监测 · 工具调用", "角色管理 · 意图识别 · 工具调用"]
-)
-def test_legacy_topics_survive_only_on_request_start(summary: str) -> None:
-    start = MonitorEvent.model_validate_json(_line(request_summary=summary, message="PRIVATE"))
-    assert start.request_summary == summary
-    assert start.model_dump()["message"] == "开发请求开始 · " + summary
-    with pytest.raises(ValueError):
-        MonitorEvent.model_validate_json(_line("agent.started", request_summary=summary))
+    (failure,) = response.json()["events"]
+    assert "tool_action" not in failure and "failure_reason" not in failure
+    assert failure["message"] == "工具调用失败 · git"
 
 
 @pytest.mark.parametrize(
     "summary",
     [
+        "角色管理",
+        "日志监测 · 工具调用",
+        "角色管理 · 意图识别 · 工具调用",
         "角色管理 · PRIVATE",
         "角色管理 · 工具调用 · 配置管理 · 权限控制",
         "角色管理 · 角色管理",
@@ -361,7 +353,7 @@ def test_legacy_topics_survive_only_on_request_start(summary: str) -> None:
         "检查角色管理 · 工具调用",
     ],
 )
-def test_legacy_topics_reject_arbitrary_text_and_nonlegacy_labels(summary: str) -> None:
+def test_monitor_rejects_old_topic_lists_and_invalid_summaries(summary: str) -> None:
     with pytest.raises(ValueError):
         MonitorEvent.model_validate_json(_line(request_summary=summary))
 

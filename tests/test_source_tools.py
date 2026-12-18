@@ -11,14 +11,14 @@ from workbench.retrieval.code_index import parse_symbols
 from workbench.tools import source_tools as tools
 from workbench.tools.tool_scope import ToolError, read_text, source_scope
 
-_MODEL = "core/models.py"
-_API = "core/api.py"
-_DOC = "core/README.md"
+_MODEL = "backend/models.py"
+_API = "backend/api.py"
+_DOC = "backend/README.md"
 
 
 @pytest.fixture
 def root(tmp_path: Path) -> Iterator[Path]:
-    (tmp_path / "core").mkdir()
+    (tmp_path / "backend").mkdir()
     (tmp_path / _MODEL).write_text(
         "raise RuntimeError('never import')\n"
         "def total(count):\n    return count + 1\n"
@@ -41,21 +41,21 @@ def root(tmp_path: Path) -> Iterator[Path]:
         "### 参数\n说明\n## 用法 ###\n更多\n",
         encoding="utf-8",
     )
-    for args in (("init", "-q"), ("add", "core")):
+    for args in (("init", "-q"), ("add", "backend")):
         subprocess.run(["git", *args], cwd=tmp_path, check=True)
     with source_scope():
         yield tmp_path
 
 
 def test_literal_search_and_file_glob(root: Path) -> None:
-    (root / "core/sub").mkdir()
-    (root / "core/sub/models.py").touch()
-    assert tools.search_files(root, "CORE/*els.py") == _MODEL
-    assert tools.search_files(root, "core/**/models.py").splitlines() == [
+    (root / "backend/sub").mkdir()
+    (root / "backend/sub/models.py").touch()
+    assert tools.search_files(root, "BACKEND/*els.py") == _MODEL
+    assert tools.search_files(root, "backend/**/models.py").splitlines() == [
         _MODEL,
-        "core/sub/models.py",
+        "backend/sub/models.py",
     ]
-    assert tools.search_files(root, "*els.py").splitlines() == [_MODEL, "core/sub/models.py"]
+    assert tools.search_files(root, "*els.py").splitlines() == [_MODEL, "backend/sub/models.py"]
     assert tools.search_files(root, "api") == _API
     assert tools.search_files(root, "nothing") == ""
     assert tools.search_code(root, "count + 1") == f"{_MODEL}:3:     return count + 1"
@@ -97,7 +97,7 @@ def test_paired_queries_share_snapshots_and_deduplicate_overlaps(root: Path) -> 
             root,
             ["total", "compute", "total", "return"],
             [_MODEL + ":total"],
-            ["core/*.py", _API, _API, _MODEL],
+            ["backend/*.py", _API, _API, _MODEL],
             paired=True,
             whole_word=True,
         )
@@ -201,7 +201,7 @@ def test_exact_symbols_include_decorators_and_reject_ambiguity(root: Path) -> No
         tools.find_symbol(root, "../escape")
     with pytest.raises(ToolError, match="unsupported_file"):
         tools.find_symbol(root, "load", _DOC)
-    assert not tools.find_symbol(root, "load", "core/*.md")
+    assert not tools.find_symbol(root, "load", "backend/*.md")
 
 
 def test_static_dependencies_are_scoped_and_never_executed(root: Path) -> None:
@@ -240,17 +240,20 @@ def test_wide_search_is_marked_and_untracked_tests_are_visible(
 def test_multiple_literals_files_and_scope_deduplication(root: Path) -> None:
     with patch.object(tools, "read_text", wraps=read_text) as read:
         found = tools.search_code(
-            root, ["return", "compute(", "return"], [r".\core\api.py", _MODEL, "core/*.py"]
+            root, ["return", "compute(", "return"], [r".\backend\api.py", _MODEL, "backend/*.py"]
         )
         assert read.call_count == 2
     assert found.count(f"{_API}:6:") == 1 and found.count(f"{_MODEL}:3:") == 1
-    assert found == tools.search_code(root, ["return", "compute("], "core/")
-    assert not tools.search_code(root, "return", ["core/*.md", "core/missing/*.py"])
-    assert tools.search_code(root, "工具", [_DOC, "core/missing/*.py"]) == f"{_DOC}:2: ## 工具"
-    assert tools.find_symbol(root, "Api.load", [r".\core", "core/*.py"]) == f"{_API}:Api.load L4-6"
-    assert tools.find_symbol(root, "Api.load", "core") == f"{_API}:Api.load L4-6"
-    assert tools.find_references(root, r".\core\models.py", "total") == f"{_API}:Api.load L4-6"
-    assert tools.get_dependencies(root, r".\core\api.py", "Api.load") == f"{_MODEL}:total L2-3"
+    assert found == tools.search_code(root, ["return", "compute("], "backend/")
+    assert not tools.search_code(root, "return", ["backend/*.md", "backend/missing/*.py"])
+    assert tools.search_code(root, "工具", [_DOC, "backend/missing/*.py"]) == f"{_DOC}:2: ## 工具"
+    assert (
+        tools.find_symbol(root, "Api.load", [r".\backend", "backend/*.py"])
+        == f"{_API}:Api.load L4-6"
+    )
+    assert tools.find_symbol(root, "Api.load", "backend") == f"{_API}:Api.load L4-6"
+    assert tools.find_references(root, r".\backend\models.py", "total") == f"{_API}:Api.load L4-6"
+    assert tools.get_dependencies(root, r".\backend\api.py", "Api.load") == f"{_MODEL}:total L2-3"
 
 
 def test_batch_query_rejects_invalid_items_before_any_read(root: Path) -> None:
@@ -261,7 +264,7 @@ def test_batch_query_rejects_invalid_items_before_any_read(root: Path) -> None:
             with pytest.raises(ToolError, match="invalid_arguments"):
                 tools.search_code(root, "a", bad)
         with pytest.raises(ToolError, match="invalid_path"):
-            tools.search_code(root, "return", ["core", "../outside"])
+            tools.search_code(root, "return", ["backend", "../outside"])
         for bad in ([], ["one"] * 9):
             with pytest.raises(ToolError, match="invalid_arguments"):
                 tools.read_batch(root, bad)
@@ -276,7 +279,7 @@ def test_mixed_read_uses_one_snapshot_and_parse_per_file(root: Path) -> None:
             root,
             [
                 _MODEL + ":2-3",
-                r".\core\models.py:Left.process",
+                r".\backend\models.py:Left.process",
                 _MODEL + ":Right.process",
                 _DOC + "#参数",
                 _API,

@@ -54,7 +54,7 @@ function intentProgress(trace: Trace, invocation: LogEvent[]): Progress {
   return { state: 'unknown', label: '未确认', detail: '暂未收到有效的意图识别结果。' }
 }
 
-// 旧版事件仅证明角色活动。只读答复、角色回执和交付验收分开显示。
+// 没有流程快照时，角色事件仅证明角色活动。只读答复、角色回执和交付验收分开显示。
 function roleProgress(trace: Trace, invocation: LogEvent[], roles: string[], review = false): Progress {
   if (review ? !['discussion', 'draft'].includes(trace.intent ?? '') : trace.intent !== 'execution')
     return absent

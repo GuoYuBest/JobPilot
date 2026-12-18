@@ -25,7 +25,7 @@ class Target(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     role: str
     capability: str
-    optional: StrictBool = False
+    optional: StrictBool
 
 
 class IntentDecision(BaseModel):

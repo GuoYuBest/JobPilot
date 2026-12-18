@@ -48,6 +48,6 @@ export function DispatchDetails({ task }: { task: TaskView }) {
           <div>只读审查 · <ProposedEffort plan={dispatch} id={0} /></div>}
       </div>
     )}
-    {!!dispatch_runs?.length && <RunTable runs={dispatch_runs} />}
+    {dispatch_runs.length > 0 && <RunTable runs={dispatch_runs} />}
   </>
 }

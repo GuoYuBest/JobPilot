@@ -377,7 +377,7 @@ def workbench_root(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def test_workbench_preserves_legacy_safety_and_rejects_unknown_rules(workbench_root: Path) -> None:
+def test_workbench_rejects_domain_rules_without_rewriting(workbench_root: Path) -> None:
     context = ProjectContext(root=workbench_root, workbench=True)
     rules = workbench_root / "AGENTS.md"
     rules.write_text(
@@ -388,19 +388,9 @@ def test_workbench_preserves_legacy_safety_and_rejects_unknown_rules(workbench_r
         encoding="utf-8",
     )
     original = rules.read_bytes()
-    docs = load_project_context(Role.PROJECT_MANAGER, context)
-    assert "开发前先读[工作台架构](workbench/ARCHITECTURE.md)" in docs
-    assert "](ARCHITECTURE.md)" not in docs
-    assert "对外提交或发送消息时，模型只能提供建议或草稿" in docs
-    assert "用户明确选择并确认后，仅指定执行模块可对外提交或发送消息" in docs
-    assert "结果不明时先核实，禁止自动重发" in docs
-    assert "禁止记录请求正文、个人资料、提示词" in docs
-    assert "禁止真实对外提交或发送消息" in docs
-    assert all(word not in docs for word in ("求职", "投递", "问候", "简历"))
-    assert rules.read_bytes() == original
-    rules.write_text("未迁移的岗位管理规则", encoding="utf-8")
     with pytest.raises(ValueError, match="未隔离"):
         load_project_context(Role.PROJECT_MANAGER, context)
+    assert rules.read_bytes() == original
 
 
 @pytest.mark.parametrize("role", list(Role))

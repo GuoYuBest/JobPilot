@@ -5,6 +5,12 @@ export const other = 'b'.repeat(32)
 export const timestamp = '2026-01-01T00:00:00Z'
 export const waiting: TaskView = {
   request_id: id,
+  summary: null,
+  receipts: [],
+  dispatch: null,
+  dispatch_runs: [],
+  delivery_commit: null,
+  stop_reason: null,
   revision: 2,
   phase: 'intent',
   status: 'waiting_confirmation',
@@ -25,6 +31,10 @@ export const waiting: TaskView = {
 export const plan: TaskView = {
   ...waiting,
   revision: 7,
+  dispatch: {
+    difficulty: 'L2', risk: 'medium', strategy: 'single', reason: '展示日期',
+    assignments: [1, 2, 0].map(task_id => ({ task_id, effort: 'medium', locations: [1] })),
+  },
   phase: 'task',
   question: '请确认执行范围',
   goal: '展示日期',

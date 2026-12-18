@@ -10,7 +10,7 @@ SOURCE_PATH = re.compile(
     r"(?<![\w./:\\-])(?:[\w-]+/)*[\w.-]+\.(?:py|tsx?)(?![\w./\\-])", re.ASCII | re.I
 )
 _WORKBENCH_PATH = re.compile(
-    r"(?:(?:core|workbench)/monitor/frontend/src/(?:[\w-]+/)*)?[\w.-]+\.tsx?|(?:core|workbench)/(?:\w+/)*\w+\.py",
+    r"(?:workbench/monitor/frontend/src/(?:[\w-]+/)*)?[\w.-]+\.tsx?|workbench/(?:\w+/)*\w+\.py",
     re.ASCII,
 )
 

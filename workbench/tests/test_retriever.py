@@ -18,9 +18,9 @@ from workbench.retrieval.search import search
 from workbench.tools import retrieval_scope
 
 _SOURCE = {
-    "core/cards.py": 'def charge():\n    """扣款登记"""\n    return "private-source"',
-    "core/shop.py": "from .cards import charge\ndef sell(): charge()",
-    "tests/test_cards.py": "from core.cards import charge\ndef test_card(): charge()",
+    "workbench/context/cards.py": 'def charge():\n    """扣款登记"""\n    return "private-source"',
+    "workbench/context/shop.py": "from .cards import charge\ndef sell(): charge()",
+    "tests/test_cards.py": "from workbench.context.cards import charge\ndef test_card(): charge()",
 }
 _TASK = "定位扣款登记的实现"
 _ROLE = Role.BACKEND_DEVELOPER
@@ -39,7 +39,7 @@ def _request(task: str = _TASK, limit: int = 10) -> RetrievalRequest:
 def test_scope_budget_and_exact_symbol() -> None:
     retriever = CodeRetriever(_SOURCE)
     with pytest.raises(ValueError):
-        retriever.retrieve(_request().model_copy(update={"scope": ("core/cards.py",)}))
+        retriever.retrieve(_request().model_copy(update={"scope": ("workbench/context/cards.py",)}))
     with pytest.raises(ValidationError):
         _request(limit=0)
     with patch.object(GemmaSession, "keywords", side_effect=AssertionError):
@@ -88,12 +88,14 @@ def test_selection_and_fallback() -> None:
     with patch("workbench.models.gemma.extract_features", side_effect=RuntimeError):
         fallback = retriever.retrieve(_request())
         assert fallback.model_calls == fallback.model_failures == 1
-        assert fallback.matches[0].name == "core/cards.py:charge"
+        assert fallback.matches[0].name == "workbench/context/cards.py:charge"
 
 
 def test_test_helper_and_missing_third_target_are_gaps() -> None:
     sources = dict(_SOURCE)
-    sources["tests/test_cards.py"] = "from core.cards import charge\ndef helper(): charge()"
+    sources["tests/test_cards.py"] = (
+        "from workbench.context.cards import charge\ndef helper(): charge()"
+    )
     result = CodeRetriever(sources).retrieve(_request("定位 charge 函数"))
     assert result.status == "partial" and "test" in result.missing
     query = _request("定位 charge、sell、missing_method").model_copy(update={"use_gemma": False})
@@ -111,17 +113,17 @@ def test_bad_index_is_not_empty() -> None:
 def test_first_turn_rechecks_tracked_sources(tmp_path: Path) -> None:
     for path, code in {
         **_SOURCE,
-        "core/secrets.py": "def charge(): pass",
+        "workbench/context/secrets.py": "def charge(): pass",
         "tests/test_swe_hidden.py": "def test_hidden(): pass",
         "backend/cards.py": "def charge(): pass",
-        "core/model.py": "# -----BEGIN PRIVATE KEY-----",
+        "workbench/context/model.py": "# -----BEGIN PRIVATE KEY-----",
     }.items():
         file = tmp_path / path
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(code, encoding="utf-8", newline="\n")
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
-    (tmp_path / "core/new.py").write_text("def charge(): pass", encoding="utf-8")
+    (tmp_path / "workbench/context/new.py").write_text("def charge(): pass", encoding="utf-8")
     assert retrieval_scope.load_sources(tmp_path) == _SOURCE
     with (
         retrieval_session(_TASK, "gemma_code"),
@@ -130,7 +132,7 @@ def test_first_turn_rechecks_tracked_sources(tmp_path: Path) -> None:
         patch.object(retrieval_scope, "log_event") as log,
     ):
         text = build_source_context(tmp_path, "document", role=Role.PROJECT_MANAGER)
-        assert "core/cards.py:charge L1" in text and "test_card" in text
+        assert "workbench/context/cards.py:charge L1" in text and "test_card" in text
         assert "1: def charge()" in text and "… 省略 L2-3" in text
         assert "2: def sell(): charge()" in text and "2: def test_card(): charge()" in text
         assert "private-source" not in text and "hidden" not in text
@@ -138,10 +140,15 @@ def test_first_turn_rechecks_tracked_sources(tmp_path: Path) -> None:
         assert "先判断目标和影响范围" in text and "优先核实实现" in development
         assert "2: def sell(): charge()" in development and "private-source" not in development
         planned = build_source_context(
-            tmp_path, "task", role=_ROLE, locations=("core/shop.py:sell", "core/cards.py:charge")
+            tmp_path,
+            "task",
+            role=_ROLE,
+            locations=("workbench/context/shop.py:sell", "workbench/context/cards.py:charge"),
         )
         assert "read_batch读2" in planned and "read_batch读1" not in planned
-        (tmp_path / "core/cards.py").write_text("\n" + _SOURCE["core/cards.py"], encoding="utf-8")
+        (tmp_path / "workbench/context/cards.py").write_text(
+            "\n" + _SOURCE["workbench/context/cards.py"], encoding="utf-8"
+        )
         assert "charge L2" in build_source_context(tmp_path, "review", role=Role.CODE_REVIEWER)
         keywords.assert_called_once()
         assert _TASK not in str(log.call_args_list) and "cards.py" not in str(log.call_args_list)
@@ -149,7 +156,7 @@ def test_first_turn_rechecks_tracked_sources(tmp_path: Path) -> None:
 
 def test_role_evidence_and_change_hints_are_request_local(tmp_path: Path) -> None:
     sources = dict(_SOURCE)
-    path = "core/cards.py"
+    path = "workbench/context/cards.py"
     sources[path] = (
         "def normalize(n): return abs(n)\n"
         "def charge():\n"
@@ -188,7 +195,7 @@ def test_role_evidence_and_change_hints_are_request_local(tmp_path: Path) -> Non
 def test_long_caller_focuses_on_match_and_refreshes_between_roles(tmp_path: Path) -> None:
     sources = dict(_SOURCE)
     prefix = "from .cards import charge\ndef sell():\n" + "    wait()\n" * 140
-    sources["core/shop.py"] = prefix + "    charge()\n    api_key = 123\n"
+    sources["workbench/context/shop.py"] = prefix + "    charge()\n    api_key = 123\n"
     with (
         retrieval_session("定位 charge 方法", "static"),
         patch.object(retrieval_scope, "load_sources", return_value=sources),
@@ -197,7 +204,7 @@ def test_long_caller_focuses_on_match_and_refreshes_between_roles(tmp_path: Path
         text = build_source_context(tmp_path, "task", role=_ROLE)
         assert len(text) <= 1800 and "143:     charge()" in text
         assert "省略 L3-142" in text and "api_key" not in text
-        sources["core/shop.py"] = prefix + "    return charge()\n"
+        sources["workbench/context/shop.py"] = prefix + "    return charge()\n"
         review = build_source_context(tmp_path, "review", role=Role.CODE_REVIEWER)
         assert "143:     return charge()" in review and "143:     charge()" not in review
         assert "-143,2 +143,1" in review and "api_key" not in review
@@ -205,7 +212,7 @@ def test_long_caller_focuses_on_match_and_refreshes_between_roles(tmp_path: Path
 
 
 def test_ambiguous_definitions_are_coordinates_only(tmp_path: Path) -> None:
-    sources = {**_SOURCE, "core/other.py": "def charge(): return 100"}
+    sources = {**_SOURCE, "workbench/context/other.py": "def charge(): return 100"}
     with (
         retrieval_session("定位 charge 函数", "static"),
         patch.object(retrieval_scope, "load_sources", return_value=sources),
@@ -217,7 +224,7 @@ def test_ambiguous_definitions_are_coordinates_only(tmp_path: Path) -> None:
 
 
 def test_public_scope_is_tied_to_the_exact_task_and_workspace(tmp_path: Path) -> None:
-    path = "core/cards.py"
+    path = "workbench/context/cards.py"
     requirement = "定位 charge，参数只接受整数，禁止读取测试。"
     prompt = f"修改 {path}。{requirement}仅在副本内。"
     with (
@@ -231,7 +238,9 @@ def test_public_scope_is_tied_to_the_exact_task_and_workspace(tmp_path: Path) ->
             assert not build_source_context(tmp_path, "task", role=_ROLE)
         with (
             pytest.raises(ValueError),
-            retrieval_scope.public_task_scope(tmp_path, prompt, requirement, ("core/unlisted.py",)),
+            retrieval_scope.public_task_scope(
+                tmp_path, prompt, requirement, ("workbench/context/unlisted.py",)
+            ),
         ):
             pytest.fail("不应接受未列入公开题面的路径")
 
@@ -241,6 +250,7 @@ def test_public_scope_is_tied_to_the_exact_task_and_workspace(tmp_path: Path) ->
     [
         "不要读取源码，定位扣款",
         "只看模块，定位扣款",
+        "检查 core/roles/cards.py",
         "检查 core/cards.py",
         "排除 tests 后检查扣款",
         "今天天气怎么样",
@@ -248,7 +258,7 @@ def test_public_scope_is_tied_to_the_exact_task_and_workspace(tmp_path: Path) ->
         "定位 charge, no tests",
         "定位发票实现，测试目录不在授权内",
         "定位 charge，除 tests 外都可读",
-        "定位 charge，限于 core",
+        "定位 charge，限于 workbench",
         "修改扣款逻辑，跳过测试文件",
     ],
 )

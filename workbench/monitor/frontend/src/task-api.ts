@@ -48,18 +48,18 @@ type DecisionRecord = {
 }
 export type TaskView = {
   request_id: string
-  summary?: string | null
-  receipts?: TaskReceipt[]
-  dispatch?: DispatchPlan | null
-  dispatch_runs?: DispatchRun[]
+  summary: string | null
+  receipts: TaskReceipt[]
+  dispatch: DispatchPlan | null
+  dispatch_runs: DispatchRun[]
   revision: number
   status: keyof typeof taskStatuses
   phase: keyof typeof taskPhases
   task_id: number | null
   completed_ids: number[]
-  delivery_commit?: string | null
+  delivery_commit: string | null
   repair_rounds: number
-  stop_reason?: keyof typeof stopReasons | null
+  stop_reason: keyof typeof stopReasons | null
   timeline: DecisionRecord[]
   question: string | null
   pending_clarification: string | null
@@ -111,11 +111,11 @@ function isTaskView(value: unknown, id: string): value is TaskView {
     !isTaskId(revision) ||
     typeof status !== 'string' ||
     !Object.hasOwn(taskStatuses, status) ||
-    (value.stop_reason != null &&
+    (value.stop_reason !== null &&
       (typeof value.stop_reason !== 'string' || !Object.hasOwn(stopReasons, value.stop_reason))) ||
     typeof phase !== 'string' ||
     !Object.hasOwn(taskPhases, phase) ||
-    (value.delivery_commit != null &&
+    (value.delivery_commit !== null &&
       (status !== 'completed' || phase !== 'delivery' || typeof value.delivery_commit !== 'string'
        || !/^[0-9a-f]{40}$/.test(value.delivery_commit))) ||
     ![question, value.pending_clarification, value.goal, value.scope, value.acceptance].every(
@@ -141,13 +141,13 @@ function isTaskView(value: unknown, id: string): value is TaskView {
     return false
   const ids = new Set(tasks.map((task) => task.id))
   return (
-    (value.summary == null || typeof value.summary === 'string') &&
-    (value.dispatch == null || isDispatchPlan(value.dispatch, ids, tasks.some(task =>
-      task.role === 'frontend_developer' || task.role === 'backend_developer'))) &&
-    (value.dispatch_runs === undefined ||
-      (Array.isArray(value.dispatch_runs) && value.dispatch_runs.every(run => isDispatchRun(run, ids)))) &&
-    (value.receipts === undefined ||
-      (Array.isArray(value.receipts) && value.receipts.every(row => isReceipt(row, ids)))) &&
+    (value.summary === null || typeof value.summary === 'string') &&
+    (tasks.length === 0
+      ? value.dispatch === null
+      : isDispatchPlan(value.dispatch, ids, tasks.some(task =>
+          task.role === 'frontend_developer' || task.role === 'backend_developer'))) &&
+    Array.isArray(value.dispatch_runs) && value.dispatch_runs.every(run => isDispatchRun(run, ids)) &&
+    Array.isArray(value.receipts) && value.receipts.every(row => isReceipt(row, ids)) &&
     completed_ids.every((number) => ids.has(number)) &&
     new Set(completed_ids).size === completed_ids.length &&
     (task_id === null

@@ -14,7 +14,7 @@
 
 [首轮代码快照](source_context.py)把点名位置与本轮预检索的 Python 实现、调用方和测试合并。变动线索优先，按同一文件的行区间去重。长调用方和测试尽量保留目标标识符所在行，省略区间显式标记。仅完整展示的定义可免于重复提示。复用现有 Python 词法过滤、凭据遮盖和 LangChain 消息预算。通用切分器无法判断完整定义是否已覆盖。片段和坐标共用 1800 字符，不进入日志、交接、共享前缀或历史摘要。见[首轮回归](../tests/test_retriever.py)。
 
-历史 SWE 独立副本若只有 `core/`，宿主生成的规则摘要、测试命令和缺失提醒沿用该副本的路径。两套目录并存时优先选用 `workbench/`。仅转换宿主生成的文字，保留未核实章节的原文。
+工作台架构固定为 [workbench/ARCHITECTURE.md](../ARCHITECTURE.md)。缺失时按该路径提示。规则和测试说明只精简与当前核对值完全匹配的章节。其余章节保留原文，含未隔离的专用内容时拒绝加载。
 
 ## 上下文存储与追溯
 
@@ -61,8 +61,8 @@
 
 - [配置入口](../../backend/config/README.md)的 `get_assist_llm("summary")` 与网页摘要共用本机选型。开发流程独立复用 [create_ollama](../../backend/llm/ollama_client.py) 创建的 LangChain 客户端，关闭思考、云追踪、代理和缓存，最后一次使用后释放。业务 `open_llm` 会写业务日志，开发侧因此直接调用官方聊天模型，模型耗时沿用开发链回调。历史以转义后的 XML 作为一条用户消息，禁止工具和执行。
 - 生成前按本机窗口的六分之一限制输出和单版摘要，另留 256 个 Token 给聊天模板。输入按剩余窗口和开发预算的较小值限制 XML 的 UTF-8 字节数，使用同一套分批、拆分和原文回拼校验。该保守估算无法证明服务端实际容量。窗口不足、回执模型不符、结束原因不为 `stop` 或调用状态未知时停止，不自动改用 Codex 或重发。见[本机摘要模拟测试](../../tests/test_local_summary.py)。
-- 旧配置未指定或显式选择 `codex` 时，沿用 CLI 只读沙箱和超时，禁用 shell、应用、多 Agent、网页搜索，传入空 MCP 配置及 `project_doc_max_bytes=0`。生成新摘要时优先采用 `development.intent_model`。为空时使用标准库 `tomllib` 读取 `CODEX_HOME`（默认 `~/.codex`）下的 `config.toml`，优先取选中配置组的 `model`，其次取顶层 `model`。按既有 Pydantic 模型名约束校验，同次生成各段显式传入同一个 `--model`。无法核实时停止生成，不影响预算内调用或已有合格摘要的复用。
-- LangChain 的模型回调无法获知 CLI 默认选择。适配器用 `AIMessage.response_metadata["model_name"]` 返回传入 CLI 的标识，压缩模块核对各段的一致性后入库。该标识只证明请求的模型名，无法证明服务端内部版本。旧版 `codex-cli:default` 记录保留原值，不按现在的配置推测过去的模型。
+- 选择 `codex` 时，沿用 CLI 只读沙箱和超时，禁用 shell、应用、多 Agent、网页搜索，传入空 MCP 配置及 `project_doc_max_bytes=0`。生成新摘要时优先采用 `development.intent_model`。为空时使用标准库 `tomllib` 读取 `CODEX_HOME`（默认 `~/.codex`）下的 `config.toml`，优先取选中配置组的 `model`，其次取顶层 `model`。按既有 Pydantic 模型名约束校验，同次生成各段显式传入同一个 `--model`。无法核实时停止生成，不影响预算内调用或已有合格摘要的复用。
+- LangChain 的模型回调无法获知 CLI 默认选择。适配器用 `AIMessage.response_metadata["model_name"]` 返回传入 CLI 的标识，压缩模块核对各段的一致性后入库。该标识只证明请求的模型名，无法证明服务端内部版本。
 - 收到执行或审查答复后，如果使用记录写入失败，[路由器](../workflow/intent/intent_router.py)仍按该阶段契约验证回执。有效回执保存在原任务的 `interrupted_report`，仅供核查，任务不推进，不自动重试。无效回执不保存正文。摘要已返回、目标尚未发送时发现取消，按原任务版本结束取消。调用超时等结果未知时保留待核实状态。
 
 - 仅在 CLI 正常退出、未报告 `turn.failed` 且读到本次独立结果文件中的非空答复后，才用 `ContextStore.record_usage` 关联本次选用的 `summary_id`。直接复用 langchain-core 1.9.5 的 `CallbackManagerForLLMRun.run_id` 作为调用编号，无回调管理器时才生成 UUID。多次调用同一版本各记一次，可用[双向查询](#上下文存储与追溯)核对。调用有答复不代表结构化回执合格、执行成功或任务已交付。

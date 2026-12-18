@@ -68,6 +68,7 @@ def test_confirmed_workbench_path_only_skips_unrelated_default(context: ProjectC
         required = context.model_copy(update={"modules": ("backend",)})
         assert "另一个" in load_project_context(role, required)
     for mixed in (
+        "修改 core/monitor/backend/rules.py",
         "核对 workbench/monitor/backend/ 和 backend/config/",
         "排除 workbench/monitor/backend/，只改日志",
         "勿改 workbench/monitor/backend/，只看接口",

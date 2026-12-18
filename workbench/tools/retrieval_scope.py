@@ -48,12 +48,8 @@ def public_task_scope(
         _public_task.reset(token)
 
 
-_SOURCE = re.compile(
-    r"(?:(?:core|workbench)/(?:[A-Za-z_]\w*/)*|tests/test_)[A-Za-z_]\w*\.py", re.ASCII
-)
-_FRONTEND = re.compile(
-    r"(?:core|workbench)/monitor/frontend/src/(?:[\w-]+/)*[\w.-]+\.tsx?", re.ASCII
-)
+_SOURCE = re.compile(r"(?:workbench/(?:[A-Za-z_]\w*/)*|tests/test_)[A-Za-z_]\w*\.py", re.ASCII)
+_FRONTEND = re.compile(r"workbench/monitor/frontend/src/(?:[\w-]+/)*[\w.-]+\.tsx?", re.ASCII)
 _GAPS = {
     "caller": "直接调用方",
     "definition": "目标定义",

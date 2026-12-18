@@ -6,7 +6,7 @@
 
 从仓库根目录运行 `uv run --locked pytest workbench/tests`。默认 pytest 同时收集此处和根目录的 `tests/`，共用[隔离与清理钩子](../../conftest.py)。测试使用虚构数据与模拟渠道。
 
-- [迁移回归](test_migration_scope.py)核对新目录的工具、检索授权和历史独立快照隔离。
+- [迁移回归](test_migration_scope.py)核对工具和检索允许的路径，拒绝旧目录和未授权文件。
 - [静态分析](test_search.py)核对同名、导入别名、直接调用、普通引用与测试预算。
 - [检索与接入](test_retriever.py)覆盖授权清单、范围限制、失败降级、快照变化和原角色补查。
 - [本机调用](test_gemma.py)核对结构化响应、隔离与用量统计。[评测判分](test_retrieval_eval.py)验证标注、空题和坐标。

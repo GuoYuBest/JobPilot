@@ -57,7 +57,9 @@ export function isDispatchRun(value: unknown, ids: Set<number>): value is Dispat
   return (
     typeof phase === 'string' && Object.hasOwn(phaseNames, phase) &&
     typeof role === 'string' && Object.hasOwn(roles, role) &&
-    (task_id === null || (phase === 'review' && task_id === 0) || (isTaskId(task_id) && ids.has(task_id))) &&
+    (phase === 'document' || phase === 'breakdown' || phase === 'review'
+      ? task_id === null
+      : isTaskId(task_id) && ids.has(task_id)) &&
     [value.model, value.effort].every(text => text === null || (typeof text === 'string' && !!text.trim())) &&
     typeof value.escalated === 'boolean' && isCount(context_chars) &&
     isCount(reused_reads) && isCount(eligible_reads) &&

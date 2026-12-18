@@ -60,7 +60,7 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | --- | --- | --- |
 | `development.enabled` | `true` | 允许调用本机 Codex |
 | `development.auto_route` | `false` | 工作台建设期间由 Codex 直接开发。关闭对话自动分派及依赖此开关的任务恢复，保留纯文本入口的独立校验 |
-| `development.standard_tools` | 仓库为 `true`，旧配置缺省为 `false` | 为已监测的工作台角色开启[标准工具](../../workbench/workflow/README.md#标准工具)。按角色注册 5 至 10 项，Python 验证仅对获执行权限的后端开发和测试开放。分类、摘要和直连不注册 |
+| `development.standard_tools` | 仓库为 `true`，缺省为 `false` | 为已监测的工作台角色开启[标准工具](../../workbench/workflow/README.md#标准工具)。按角色注册 5 至 10 项，Python 验证仅对获执行权限的后端开发和测试开放。分类、摘要和直连不注册 |
 | `development.project_retrieval` | 仓库用 `gemma_code`，缺省为 `rules` | 只控制[开发角色的资料排序](../../workbench/agents/README.md#工作台本地排序)。`rules` 用标题规则，`static` 用原文 BM25 和限定范围的 Python 静态定位，不调用模型。`gemma_code` 在静态候选上由本机 Gemma 推荐代码坐标，每次调度最多一次，失败保留静态定位。可选的 `gemma` 加本机提词及 BM25，`hybrid` 再加 BGE，`rerank` 再加交叉编码器。四种模型模式沿用 `assistance.retrieval` 的本机模型映射，仅接受 Gemma |
 | `development.codex_executable` | `"codex"` | PATH 中的可执行文件名或绝对路径，如 `C:/Program Files/Codex/codex.exe`。Windows 使用原生程序，禁止命令脚本、额外引号或参数 |
 | `development.intent_model` | `null` | Codex 的最终意图分类模型，留空采用 CLI 默认值。仅在 `summary_provider` 为 `codex` 时也用于[历史摘要](../../workbench/workflow/README.md#最终输入与摘要使用记录) |
@@ -76,15 +76,15 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | `development.logging.level` | `"INFO"` | 开发日志最低等级，可选 DEBUG、INFO、WARNING、ERROR 或 CRITICAL |
 | `development.logging.backup_count` | `14` | 每日轮转，最多保留的归档文件份数，须为正整数 |
 
-已授权执行没有总时限。旧配置中的 `development.execution_timeout_seconds` 仍按原范围校验，运行时忽略，导出配置时省略。可删除该项。未设置新告警阈值时使用 300 秒。即使两个字段同时存在，只有新字段决定何时告警。
+已授权执行没有总时限，只按 `execution_silence_warning_seconds` 监测静默。开发入口与应用配置共用 Pydantic 的 `extra="forbid"` 校验。配置中如有 `development.execution_timeout_seconds`，须删除后才能加载。
 
-手动构造 `Settings()` 或加载缺少对应开关的旧配置时，各开关默认关闭。开关使用 Pydantic 的 `StrictBool`，只接受 JSON 布尔值。模型标识需以英文字母或数字开头，不能夹带命令行参数。可执行文件通过标准库 `pathlib` 和格式校验区分单个路径与命令字符串，加载时不检查程序是否已安装。
+开发开关默认关闭。开关使用 Pydantic 的 `StrictBool`，只接受 JSON 布尔值。模型标识需以英文字母或数字开头，不能夹带命令行参数。可执行文件通过标准库 `pathlib` 和格式校验区分单个路径与命令字符串，加载时不检查程序是否已安装。
 
 ### 开发上下文预算
 
 | 字段 | 仓库配置 | 含义 |
 | --- | --- | --- |
-| `development.context.enabled` | `true` | 启用自动摘要。设为 `false` 或旧配置缺少该开关时，沿用原调用流程，不触发压缩。此项不授予模型调用或写入权限 |
+| `development.context.enabled` | `true` | 启用自动摘要。设为 `false` 或省略时不触发压缩。此项不授予模型调用或写入权限 |
 | `development.context.summary_provider` | `"local"` | 按 `assistance.summary` 生成超预算历史摘要。设为 `"codex"` 或未配置时保留 Codex 摘要。已保存的合格摘要仍可复用，失败不会换模型重试 |
 | `development.context.budget_tokens` | `100000` | 每次意图识别或角色调用前的完整输入预算。估算值超过预算才触发，等于预算不触发 |
 | `development.context.target_tokens` | `20000` | 压缩后完整输入的目标上限，包含保留的原文和摘要 |
@@ -92,7 +92,7 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 
 完整输入按本次模型将收到的系统指令、项目资料、历史消息、已有摘要和当前需求等合计估算，实际用量以模型计数为准。调用方将估算值传给 [`DevelopmentContextSettings.should_summarize`](settings.py) 判断是否触发。配置模块本身不计数、不调用模型、不保存会话。
 
-仓库显式设置的预算为 `100000`。为兼容旧配置，省略 `budget_tokens` 时仍使用 `32000`，`target_tokens` 和 `summary_max_tokens` 缺省时分别使用 `20000` 和 `3000`。开发配置按进程复用，修改文件后需重启开发进程才能加载新值。
+仓库显式设置的预算为 `100000`。省略 `budget_tokens` 时使用默认上限 `32000`，`target_tokens` 和 `summary_max_tokens` 缺省时分别使用 `20000` 和 `3000`。开发配置按进程复用，修改文件后需重启开发进程才能加载新值。
 
 即使关闭压缩，配置仍复用 `Count` 校验严格正整数，并通过 Pydantic 的 `model_validator` 要求 `summary_max_tokens < target_tokens < budget_tokens`。LangChain 的 `SummarizationMiddleware` 在估算值等于阈值时也可触发，且 `keep` 控制保留的历史量，无法校验这三个配置值的关系，因此在配置中单独校验并提供严格超预算判断。
 

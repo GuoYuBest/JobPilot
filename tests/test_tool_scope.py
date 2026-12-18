@@ -24,48 +24,59 @@ from workbench.tools.tool_scope import (
 @pytest.fixture
 def root(tmp_path: Path) -> Path:
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    (tmp_path / "core/lib").mkdir(parents=True)
-    (tmp_path / "core/empty").mkdir()
-    (tmp_path / "core/a.py").write_bytes(b"class A:\r\n    pass\r")
-    (tmp_path / "core/lib/b.py").write_text("x = 1\n", encoding="utf8")
-    (tmp_path / "core/lib/secret.py").write_text("private", encoding="utf8")
+    (tmp_path / "backend/lib").mkdir(parents=True)
+    (tmp_path / "backend/empty").mkdir()
+    (tmp_path / "backend/a.py").write_bytes(b"class A:\r\n    pass\r")
+    (tmp_path / "backend/lib/b.py").write_text("x = 1\n", encoding="utf8")
+    (tmp_path / "backend/lib/secret.py").write_text("private", encoding="utf8")
     (tmp_path / "README.md").write_text("demo", encoding="utf8")
     return tmp_path
 
 
 def test_relative_absolute_and_directory_selections(root: Path) -> None:
-    paths = ["core/a.py", "core/lib/b.py"]
+    paths = ["backend/a.py", "backend/lib/b.py"]
     with source_scope(), patch("subprocess.run", wraps=subprocess.run) as git:
-        for name in ("core/a.py", r".\core\a.py", "core/./a.py", str(root / "core/a.py")):
-            assert normalize_path(root, name) == "core/a.py"
-            assert check_path(root, name).startswith("core/a.py readable")
-            assert require_source(root, name) == root / "core/a.py"
+        for name in (
+            "backend/a.py",
+            r".\backend\a.py",
+            "backend/./a.py",
+            str(root / "backend/a.py"),
+        ):
+            assert normalize_path(root, name) == "backend/a.py"
+            assert check_path(root, name).startswith("backend/a.py readable")
+            assert require_source(root, name) == root / "backend/a.py"
             assert resolve_paths(root, name) == paths[:1]
         assert resolve_paths(root, ".") == ["README.md", *paths]
-        for directory in (r".\core", "core/", "./core", str(root / "core")):
-            assert check_path(root, directory) == "core directory files=2"
+        for directory in (r".\backend", "backend/", "./backend", str(root / "backend")):
+            assert check_path(root, directory) == "backend directory files=2"
             assert resolve_paths(root, directory) == paths
-        assert resolve_paths(root, "core/**/*.py") == paths
-        assert resolve_paths(root, "core/*.py") == paths[:1]
-        assert resolve_paths(root, "core/?*.py") == paths[:1]
-        assert resolve_paths(root, "core/*/*.py") == paths[1:]
+        assert resolve_paths(root, "backend/**/*.py") == paths
+        assert resolve_paths(root, "backend/*.py") == paths[:1]
+        assert resolve_paths(root, "backend/?*.py") == paths[:1]
+        assert resolve_paths(root, "backend/*/*.py") == paths[1:]
         assert resolve_paths(root, "**/lib/**/b.py") == paths[1:]
-        assert resolve_paths(root, r"core\lib\?.py") == paths[1:]
+        assert resolve_paths(root, r"backend\lib\?.py") == paths[1:]
         assert check_path(root, "**/b.py") == "matched files=1"
-        assert check_path(root, "core/empty") == "core/empty directory files=0"
+        assert check_path(root, "backend/empty") == "backend/empty directory files=0"
         assert git.call_count == 1
 
 
 def test_missing_probe_is_normal_but_explicit_read_fails(root: Path) -> None:
     with source_scope():
-        for missing in ("tests", "tests/example.py", "core/none", "core/none/*.py", "core/no*.py"):
+        for missing in (
+            "tests",
+            "tests/example.py",
+            "backend/none",
+            "backend/none/*.py",
+            "backend/no*.py",
+        ):
             assert check_path(root, missing) == ""
             assert resolve_paths(root, missing) == []
         with pytest.raises(ToolError, match="not_found") as absent:
-            read_text(root, "core/none.py")
-        assert absent.value.detail and "core/none" not in absent.value.detail
+            read_text(root, "backend/none.py")
+        assert absent.value.detail and "backend/none" not in absent.value.detail
         with pytest.raises(ToolError, match="invalid_path"):
-            require_source(root, "core")
+            require_source(root, "backend")
 
 
 def test_lexical_scope_and_private_paths(root: Path) -> None:
@@ -77,29 +88,29 @@ def test_lexical_scope_and_private_paths(root: Path) -> None:
         for path in (
             "",
             " ",
-            "../core/a.py",
-            r"core\..\core\a.py",
+            "../backend/a.py",
+            r"backend\..\backend\a.py",
             str(root / ".." / "x.py"),
             outside,
             "C:relative.py",
             r"\\host\share\file.py",
             r"\\?\C:\foo.py",
             r"\\.\NUL",
-            "core/nul.txt",
-            "core/COM2.py",
-            "core/a.py:data",
-            "core/a.py.",
-            "core/a.py ",
-            "core/\0x",
+            "backend/nul.txt",
+            "backend/COM2.py",
+            "backend/a.py:data",
+            "backend/a.py.",
+            "backend/a.py ",
+            "backend/\0x",
             ".env",
             ".git/HEAD",
-            "core/.private/*",
-            "core/lib/secret.py",
+            "backend/.private/*",
+            "backend/lib/secret.py",
             "workbench/evaluation/swe_checks.py.txt",
             "tests/test_swe_hidden.py",
             "backend/config/settings.json",
             "output/tests/log.txt",
-            "core/venv/lib",
+            "backend/venv/lib",
         ):
             with pytest.raises(ToolError, match="invalid_path") as caught:
                 check_path(root, path)
@@ -107,10 +118,10 @@ def test_lexical_scope_and_private_paths(root: Path) -> None:
 
 
 def test_link_and_exclusion_cannot_become_a_search_miss(root: Path) -> None:
-    (root / "core/alias.py").hardlink_to(root / "core/a.py")
+    (root / "backend/alias.py").hardlink_to(root / "backend/a.py")
     with source_scope():
-        assert list_sources(root) == ["README.md", "core/lib/b.py"]
-        for path in ("core/a.py", "core/alias.py", "core/ali*.py", "core/lib/sec*.py"):
+        assert list_sources(root) == ["README.md", "backend/lib/b.py"]
+        for path in ("backend/a.py", "backend/alias.py", "backend/ali*.py", "backend/lib/sec*.py"):
             for probe in (check_path, resolve_paths):
                 with pytest.raises(ToolError, match="access_denied"):
                     probe(root, path)
@@ -118,21 +129,21 @@ def test_link_and_exclusion_cannot_become_a_search_miss(root: Path) -> None:
 
 def test_manifest_is_per_batch_and_content_is_refreshed(root: Path) -> None:
     with source_scope():
-        assert "core/a.py" in list_sources(root)
+        assert "backend/a.py" in list_sources(root)
         with record_reads() as reads:
-            text = read_text(root, r".\core\a.py")
+            text = read_text(root, r".\backend\a.py")
             assert text == "class A:\n    pass\n"
-            assert reads == {"core/a.py": sha256(text.encode()).hexdigest()}
-            (root / "core/a.py").write_text("changed", encoding="utf8")
-            assert read_text(root, "core/a.py") == "changed"
-            assert reads == {"core/a.py": ""}
-        (root / "core/new.py").write_text("new", encoding="utf8")
-        (root / "core/alias.py").hardlink_to(root / "core/a.py")
+            assert reads == {"backend/a.py": sha256(text.encode()).hexdigest()}
+            (root / "backend/a.py").write_text("changed", encoding="utf8")
+            assert read_text(root, "backend/a.py") == "changed"
+            assert reads == {"backend/a.py": ""}
+        (root / "backend/new.py").write_text("new", encoding="utf8")
+        (root / "backend/alias.py").hardlink_to(root / "backend/a.py")
         with pytest.raises(ToolError, match="access_denied"):
-            resolve_paths(root, "core/a.py")
+            resolve_paths(root, "backend/a.py")
     with source_scope():
-        assert "core/new.py" in list_sources(root)
-        assert "core/a.py" not in list_sources(root)
+        assert "backend/new.py" in list_sources(root)
+        assert "backend/a.py" not in list_sources(root)
 
 
 def _track_lock(root: Path, content: str) -> Path:
@@ -182,7 +193,7 @@ extra = "private-value"
 
 def test_only_tracked_regular_root_lock_accepted(root: Path) -> None:
     content = '[[package]]\nname = "demo"\nversion = "1"'
-    (root / "core/uv.lock").write_text(content, encoding="utf-8")
+    (root / "backend/uv.lock").write_text(content, encoding="utf-8")
     with pytest.raises(ToolError, match="not_found"):
         read_locked_versions(root)
     (root / "uv.lock").write_text(content, encoding="utf-8")

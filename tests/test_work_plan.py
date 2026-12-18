@@ -3,12 +3,13 @@
 import json
 
 import pytest
+from dispatch_cases import make_dispatch
 from pydantic import ValidationError
 
 from workbench.workflow.intent import RequirementDocument, TaskBreakdown
 from workbench.workflow.intent.execution_report import DevelopmentHandoff, ExecutionReport
 from workbench.workflow.intent.plan_execution import _execution_document
-from workbench.workflow.intent.work_plan import RequirementAnalysis
+from workbench.workflow.intent.work_plan import RequirementAnalysis, ReviewReport
 
 _TASK: dict[str, object] = {
     "title": "检查演示页面",
@@ -23,11 +24,12 @@ _HANDOFF = {
     "verification": "边界检查通过",
     "passed": True,
     "root_cause": None,
+    "locations": [],
 }
 _LOCATION = {"path": "src/query/list.py", "symbol": "Query.find", "line": 1, "interface": None}
 
 
-def test_handoff_locations_are_required_in_cli_schema_and_optional_in_old_snapshots() -> None:
+def test_handoff_locations_are_required_and_may_be_empty() -> None:
     schema = ExecutionReport.model_json_schema(mode="serialization")
     for item in (schema, *schema["$defs"].values()):
         assert item["additionalProperties"] is False
@@ -41,8 +43,10 @@ def test_handoff_locations_are_required_in_cli_schema_and_optional_in_old_snapsh
         "line",
         "interface",
     }
-    previous = DevelopmentHandoff.model_validate_json(json.dumps(_HANDOFF))
-    assert previous.locations == ()
+    empty = DevelopmentHandoff.model_validate_json(json.dumps(_HANDOFF))
+    assert empty.locations == ()
+    with pytest.raises(ValidationError, match="locations"):
+        DevelopmentHandoff.model_validate_json(empty.model_dump_json(exclude={"locations"}))
     hints = [
         _LOCATION,
         dict(path="ui/list-view.tsx", symbol="ListView", line=None, interface="筛选值可为空"),
@@ -50,8 +54,25 @@ def test_handoff_locations_are_required_in_cli_schema_and_optional_in_old_snapsh
     ]
     current = DevelopmentHandoff.model_validate_json(json.dumps({**_HANDOFF, "locations": hints}))
     assert current.model_dump(mode="json")["locations"] == hints
-    assert current.model_dump(exclude={"locations"}) == previous.model_dump(exclude={"locations"})
+    assert current.model_dump(exclude={"locations"}) == empty.model_dump(exclude={"locations"})
     assert DevelopmentHandoff.model_validate_json(current.model_dump_json()) == current
+
+
+@pytest.mark.parametrize("field", ["reuse_review", "handoff"])
+def test_blocked_report_requires_explicit_null_fields(field: str) -> None:
+    data = {"status": "blocked", "message": "缺少页面", "reuse_review": None, "handoff": None}
+    report = ExecutionReport.model_validate_json(json.dumps(data))
+    assert report.reuse_review is None and report.handoff is None
+    with pytest.raises(ValidationError, match=field):
+        ExecutionReport.model_validate_json(report.model_dump_json(exclude={field}))
+
+
+def test_completed_review_requires_explicit_defect_list() -> None:
+    data = {"status": "completed", "message": "审查通过", "defects": []}
+    report = ReviewReport.model_validate_json(json.dumps(data))
+    assert report.defects == ()
+    with pytest.raises(ValidationError, match="defects"):
+        ReviewReport.model_validate_json(report.model_dump_json(exclude={"defects"}))
 
 
 @pytest.mark.parametrize(
@@ -163,6 +184,12 @@ def test_plan_location_deduplication_keeps_caller_and_other_paths() -> None:
     assert doc.feasibility == text
 
 
+def _test_plan(tasks: list[dict[str, object]]) -> str:
+    count = len(tasks)
+    dispatch = make_dispatch(*range(1, count + 1), strategy="single" if count == 1 else "serial")
+    return json.dumps({"tasks": tasks, "dispatch": dispatch})
+
+
 def test_priority_evaluated_after_each_dependency_and_identity_preserved() -> None:
     tasks: list[dict[str, object]] = [
         {**_TASK, "priority": "P0", "dependsOn": [2, 3]},
@@ -172,7 +199,7 @@ def test_priority_evaluated_after_each_dependency_and_identity_preserved() -> No
         {**_TASK, "priority": "P2"},
     ]
     tasks = [{**row, "title": f"检查第{i}个页面"} for i, row in enumerate(tasks, 1)]
-    plan = TaskBreakdown.model_validate_json(json.dumps({"tasks": tasks}))
+    plan = TaskBreakdown.model_validate_json(_test_plan(tasks))
     assert plan.task_order == (3, 4, 2, 1, 5)
     assert plan.model_dump(mode="json", by_alias=True)["tasks"] == tasks
 
@@ -186,7 +213,7 @@ def test_document_precedes_plan_and_retains_constraints() -> None:
     with pytest.raises(ValidationError):
         RequirementDocument.model_validate_json(_document()[:-1])
     with pytest.raises(ValidationError):
-        TaskBreakdown.model_validate_json(json.dumps({"tasks": [_TASK]})[:-1])
+        TaskBreakdown.model_validate_json(_test_plan([_TASK])[:-1])
 
 
 @pytest.mark.parametrize(
@@ -216,6 +243,10 @@ _NORMAL = {"kind": "normal", "when": "排除乙", "expected": "只保留甲"}
 _BOUNDARY = {"kind": "boundary", "when": "不得排除乙", "expected": "甲乙均保留"}
 
 
+def _analysis(*, acceptance: object, single_delivery: object = None, **fields: object) -> str:
+    return _document(acceptance=acceptance, single_delivery=single_delivery, **fields)
+
+
 def test_analysis_schema_requires_every_field_and_rejects_unknown_keys() -> None:
     schema = RequirementAnalysis.model_json_schema(mode="serialization")
     for item in (schema, *schema["$defs"].values()):
@@ -223,26 +254,56 @@ def test_analysis_schema_requires_every_field_and_rejects_unknown_keys() -> None
         assert set(item["properties"]) == set(item["required"])
     assert schema["properties"]["acceptance"]["type"] == "array"
     assert RequirementDocument.model_json_schema()["properties"]["acceptance"]["type"] == "string"
+    with pytest.raises(ValidationError, match="single_delivery"):
+        RequirementAnalysis.model_validate_json(_document(acceptance=[_NORMAL, _BOUNDARY]))
 
 
-@pytest.mark.parametrize(
-    "suggestion",
-    [
-        {"role": "test_engineer", "priority": "P1"},
-        {"role": "backend_developer", "priority": "P3"},
-        {"role": "frontend_developer", "priority": "P0", "execute": True},
-    ],
-)
-def test_single_delivery_rejects_invalid_scope(suggestion: dict[str, object]) -> None:
-    with pytest.raises(ValidationError):
+@pytest.mark.parametrize("fields", [{}, {"dispatch": None}, {"dispatch": {}}])
+def test_dispatch_is_mandatory_for_full_and_single_plans(fields: dict[str, object]) -> None:
+    with pytest.raises(ValidationError, match="dispatch"):
+        TaskBreakdown.model_validate_json(json.dumps({"tasks": [_TASK], **fields}))
+    suggestion = {"role": "backend_developer", "priority": "P1", **fields}
+    with pytest.raises(ValidationError, match=r"single_delivery\.dispatch"):
         RequirementAnalysis.model_validate_json(
-            _document(acceptance=[_NORMAL, _BOUNDARY], single_delivery=suggestion)
+            _analysis(acceptance=[_NORMAL, _BOUNDARY], single_delivery=suggestion)
         )
 
 
-def test_new_analysis_retains_equivalent_cases_and_opposite_intent() -> None:
+def test_independent_test_must_depend_on_every_development_task() -> None:
+    tasks = [
+        {**_TASK, "role": "backend_developer", "title": "增加筛选接口"},
+        {**_TASK, "role": "frontend_developer", "title": "接入筛选接口"},
+        {**_TASK, "dependsOn": [1]},
+    ]
+    plan = {"tasks": tasks, "dispatch": make_dispatch(1, 2, 3, 0, strategy="serial")}
+    with pytest.raises(ValidationError, match="依赖全部开发项"):
+        TaskBreakdown.model_validate_json(json.dumps(plan))
+    tasks[2]["dependsOn"] = [1, 2]
+    assert TaskBreakdown.model_validate_json(json.dumps(plan)).test_ids == (3,)
+
+
+@pytest.mark.parametrize(
+    ("suggestion", "field"),
+    [
+        ({"role": "test_engineer", "priority": "P1"}, "role"),
+        ({"role": "backend_developer", "priority": "P3"}, "priority"),
+        ({"role": "frontend_developer", "priority": "P0", "execute": True}, "execute"),
+    ],
+)
+def test_single_delivery_rejects_invalid_scope(suggestion: dict[str, object], field: str) -> None:
+    with pytest.raises(ValidationError) as exc:
+        RequirementAnalysis.model_validate_json(
+            _analysis(
+                acceptance=[_NORMAL, _BOUNDARY],
+                single_delivery={**suggestion, "dispatch": make_dispatch(1, 2, 0)},
+            )
+        )
+    assert [error["loc"] for error in exc.value.errors()] == [("single_delivery", field)]
+
+
+def test_analysis_retains_equivalent_cases_and_opposite_intent() -> None:
     cases = [_NORMAL, {**_NORMAL, "when": "乙不应被加入"}, _BOUNDARY]
-    request = _document(
+    request = _analysis(
         goal="按需选取章节",
         scope="保留明确要求的章节",
         acceptance=cases,
@@ -256,10 +317,8 @@ def test_new_analysis_retains_equivalent_cases_and_opposite_intent() -> None:
     )
     assert document.counterexample == "不得排除乙与排除乙的预期相反"
     assert RequirementDocument.model_validate_json(document.model_dump_json()) == document
-    # 旧任务仍可恢复，但新分析不能绕过案例校验。
-    assert RequirementDocument.model_validate_json(_document()).acceptance == "清空条件还原"
-    with pytest.raises(ValidationError):
-        RequirementAnalysis.model_validate_json(_document())
+    with pytest.raises(ValidationError, match="acceptance"):
+        RequirementAnalysis.model_validate_json(_analysis(acceptance=document.acceptance))
 
 
 @pytest.mark.parametrize(
@@ -278,14 +337,14 @@ def test_new_analysis_retains_equivalent_cases_and_opposite_intent() -> None:
 )
 def test_rejects_incomplete_or_unsafe_cases(cases: object) -> None:
     with pytest.raises(ValidationError) as exc:
-        RequirementAnalysis.model_validate_json(_document(acceptance=cases))
+        RequirementAnalysis.model_validate_json(_analysis(acceptance=cases))
     assert "private-case" not in str(exc.value)
 
 
 def test_analysis_limits_include_labels_and_do_not_truncate() -> None:
     def build_document(padding: int) -> RequirementDocument:
         failure = {"kind": "failure", "when": "不可读", "expected": "报告失败" + "甲" * padding}
-        data = _document(acceptance=[_NORMAL, failure])
+        data = _analysis(acceptance=[_NORMAL, failure])
         return RequirementAnalysis.model_validate_json(data).to_document()
 
     remaining = 1024 - len(build_document(0).acceptance)
@@ -296,13 +355,13 @@ def test_analysis_limits_include_labels_and_do_not_truncate() -> None:
 
 @pytest.mark.parametrize("verdict", ["clarify", "blocked"])
 def test_incomplete_analysis_can_ask_before_defining_cases(verdict: str) -> None:
-    data = _document(verdict=verdict, questions="哪个页面？", acceptance=[], goal="")
+    data = _analysis(verdict=verdict, questions="哪个页面？", acceptance=[], goal="")
     document = RequirementAnalysis.model_validate_json(data).to_document()
     assert document.verdict == verdict and document.questions == "哪个页面？"
     assert not document.acceptance
     with pytest.raises(ValidationError):
         RequirementAnalysis.model_validate_json(
-            _document(verdict=verdict, acceptance=[])
+            _analysis(verdict=verdict, acceptance=[])
         ).to_document()
 
 
@@ -326,21 +385,28 @@ def test_incomplete_analysis_can_ask_before_defining_cases(verdict: str) -> None
     ],
 )
 def test_rejects_invalid_task(changes: dict[str, object]) -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError) as exc:
         TaskBreakdown.model_validate_json(
-            json.dumps({"tasks": [{**_TASK, **changes}, {**_TASK, "title": "另一项"}]})
+            _test_plan([{**_TASK, **changes}, {**_TASK, "title": "另一项"}])
         )
+    assert all(not error["loc"] or error["loc"][:2] == ("tasks", 0) for error in exc.value.errors())
 
 
 @pytest.mark.parametrize(
-    "tasks",
+    ("tasks", "error"),
     [
-        [],
-        [_TASK, _TASK],
-        [{**_TASK, "title": str(i)} for i in range(17)],
-        [{**_TASK, "dependsOn": [2]}, {**_TASK, "title": "另一项", "dependsOn": [1]}],
+        ([], "too_short"),
+        ([_TASK, _TASK], "不能重名"),
+        ([{**_TASK, "title": str(i)} for i in range(17)], "too_long"),
+        (
+            [{**_TASK, "dependsOn": [2]}, {**_TASK, "title": "另一项", "dependsOn": [1]}],
+            "循环依赖",
+        ),
     ],
 )
-def test_rejects_empty_duplicate_oversized_or_cyclic_plan(tasks: object) -> None:
-    with pytest.raises(ValidationError):
-        TaskBreakdown.model_validate_json(json.dumps({"tasks": tasks}))
+def test_rejects_empty_duplicate_oversized_or_cyclic_plan(
+    tasks: list[dict[str, object]], error: str
+) -> None:
+    with pytest.raises(ValidationError, match=error) as exc:
+        TaskBreakdown.model_validate_json(_test_plan(tasks))
+    assert any(issue["loc"] in ((), ("tasks",)) for issue in exc.value.errors())

@@ -549,7 +549,7 @@ def test_python_plan_guards_separate_sandboxes_and_checks_all_targets(repo: Path
 
 @pytest.mark.parametrize("error", ["check_failed", "timeout", "internal_error"])
 def test_python_plan_stops_after_first_failure(repo: Path, error: str) -> None:
-    failure = _result("core/sample.py:3", error, 1 if error == "check_failed" else None)
+    failure = _result("backend/sample.py:3", error, 1 if error == "check_failed" else None)
     with patch.object(
         agent_tools, "_sandbox", side_effect=[[{"reply": _result("OK")}], [{"reply": failure}]]
     ) as sandbox:
@@ -565,7 +565,7 @@ def test_python_plan_stops_after_first_failure(repo: Path, error: str) -> None:
         )
         assert sandbox.call_count == 2
         assert data["error"] == error and data["text"].count("未执行") == 2
-        assert "[run_lint] 失败" in data["text"] and "core/sample.py:3" in data["text"]
+        assert "[run_lint] 失败" in data["text"] and "backend/sample.py:3" in data["text"]
 
 
 def test_python_plan_respects_monitor_interruption(repo: Path) -> None:

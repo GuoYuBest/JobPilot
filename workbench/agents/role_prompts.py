@@ -90,10 +90,7 @@ ROLE_PROMPTS: Mapping[Role, str] = MappingProxyType(
 
 
 # 前言原样保留。核对所有精简章节和通用指令原文，防止将新要求误判为已有内容。
-_RULE_COVERAGE_SHA256 = {
-    "d57616c973ece529d8e637b5397cdcb094fd3015bc508db6d41079f911b1582f",
-    "6e3626540e4cc8590f44495c9a797a809f93faf10ec229d2dede7c3cd104592b",
-}
+_RULE_COVERAGE_SHA256 = "d57616c973ece529d8e637b5397cdcb094fd3015bc508db6d41079f911b1582f"
 
 
 def role_instructions(role: Role, phase: str | None, *, workbench_rules: str = "") -> str:
@@ -111,6 +108,6 @@ def role_instructions(role: Role, phase: str | None, *, workbench_rules: str = "
         return prompt
     sections = rules.partition("\n## ")[2]
     coverage = "\0".join((sections, *WORKBENCH_RULES))
-    if sha256(coverage.encode()).hexdigest() not in _RULE_COVERAGE_SHA256:
+    if sha256(coverage.encode()).hexdigest() != _RULE_COVERAGE_SHA256:
         return prompt
     return "\n\n".join(WORKBENCH_RULES.get(part, part) for part in prompt.split("\n\n"))

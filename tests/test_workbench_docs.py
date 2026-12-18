@@ -146,24 +146,32 @@ def test_guide_preserves_named_or_changed_sections() -> None:
     assert len(result) < len(changed)
 
 
-def test_legacy_snapshot_uses_its_own_paths(tmp_path: Path, project_rules: str) -> None:
+def test_workbench_paths_exclude_previous_layout(tmp_path: Path, project_rules: str) -> None:
     (tmp_path / "core").mkdir()
     (tmp_path / "core/ARCHITECTURE.md").write_text("旧工作台", "utf8")
-    rules = project_rules + "\n## 历史文档\n开发前先读[系统架构](ARCHITECTURE.md)\n招聘平台凭据\n"
-    rules += "原始引用 workbench/logger 不变\n"
-    (tmp_path / "AGENTS.md").write_text(rules, "utf8")
+    (tmp_path / "AGENTS.md").write_text(project_rules, "utf8")
     context = ProjectContext(root=tmp_path, workbench=True, include_acceptance=False)
-    prefix, arch = load_project_documents(Role.PROJECT_MANAGER, context)
-    assert "开发前先读[工作台架构](core/ARCHITECTURE.md)" in prefix
-    assert "core/roles/prompts/README.md" in prefix and "仅用 core/logger" in prefix
-    assert "原始引用 workbench/logger 不变" in prefix
-    assert arch == "【core/ARCHITECTURE.md】\n旧工作台"
+    prefix, notice = load_project_documents(
+        Role.PROJECT_MANAGER, context, include_missing_notice=True
+    )
+    assert "workbench/agents/prompts/README.md" in prefix and "仅用 workbench/logger" in prefix
+    assert "缺少 workbench/ARCHITECTURE.md" in notice
+    with pytest.raises(ValueError, match="相对目录"):
+        load_project_documents(
+            Role.PROJECT_MANAGER, context.model_copy(update={"modules": ("core",)})
+        )
+    with pytest.raises(ValueError, match="未隔离"):
+        scope_document("AGENTS.md", project_rules + "\n招聘平台凭据\n")
+
+    (tmp_path / "workbench").mkdir()
+    (tmp_path / "workbench/ARCHITECTURE.md").write_text("当前工作台", "utf8")
+    assert load_project_documents(Role.PROJECT_MANAGER, context) == (
+        prefix,
+        "【workbench/ARCHITECTURE.md】\n当前工作台",
+    )
     guide = scope_document(
         "tests/README.md", Path(__file__).with_name("README.md").read_text("utf8")
     )
-    brief = compact_test_guide(guide, "核对基线", legacy=True)
-    assert "python -m core.monitor.benchmark" in brief
-    assert "core/monitor/frontend/src/" in brief
-    assert "npm --prefix workbench/monitor/frontend" not in brief
-    (tmp_path / "workbench").mkdir()
-    assert context.architecture == Path("workbench/ARCHITECTURE.md")
+    brief = compact_test_guide(guide, "核对基线")
+    assert "python -m workbench.evaluation.benchmark" in brief
+    assert "workbench/monitor/frontend/src/" in brief

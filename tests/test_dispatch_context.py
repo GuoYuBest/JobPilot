@@ -13,11 +13,15 @@ from workbench.tools import agent_tools, retrieval_scope, tool_cache
 
 
 def test_verified_locations_are_reused_without_caching_bodies(tmp_path: Path) -> None:
-    path = "core/cards.py"
+    path = "workbench/context/cards.py"
     sources = {
         path: "def charge():\r\n    '''hidden text'''\r\n    return 1\r\n",
-        "core/shop.py": "from .cards import charge\ndef sell(): charge()\ndef buy(): charge()",
-        "tests/test_cards.py": "from core.cards import charge\ndef test_card(): charge()",
+        "workbench/context/shop.py": (
+            "from .cards import charge\ndef sell(): charge()\ndef buy(): charge()"
+        ),
+        "tests/test_cards.py": (
+            "from workbench.context.cards import charge\ndef test_card(): charge()"
+        ),
     }
     with (
         retrieval_session("定位 charge 函数", "static"),
@@ -35,7 +39,7 @@ def test_verified_locations_are_reused_without_caching_bodies(tmp_path: Path) ->
         developer = build_source_context(
             tmp_path,
             "task",
-            locations=("core/shop.py:buy@42", "../other.py:unknown"),
+            locations=("workbench/context/shop.py:buy@42", "../other.py:unknown"),
             role=Role.BACKEND_DEVELOPER,
         )
         assert developer.index("def buy()") < developer.index("def charge()")

@@ -1,5 +1,7 @@
 """虚构快照与进程内 HTTP 请求，拒绝路径不得启动任何模型。"""
 
+import hashlib
+import json
 import logging
 from collections.abc import Iterator
 from pathlib import Path
@@ -7,6 +9,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from dispatch_cases import make_dispatch
 from fastapi.testclient import TestClient
 
 from backend.config import DevelopmentLogSettings, DevelopmentSettings
@@ -21,6 +24,7 @@ from workbench.workflow.entry import (
     get_development_task,
 )
 from workbench.workflow.intent import RequirementDocument, TaskBreakdown, WorkTask
+from workbench.workflow.intent.dispatch import DispatchPlan
 from workbench.workflow.intent.intent_recognition import IntentDecision, Target
 from workbench.workflow.intent.task_state import TaskCancelledError
 from workbench.workflow.task_store import TaskConflictError, TaskSession, open_task_store
@@ -58,7 +62,7 @@ def _waiting_session() -> TaskSession:
             request_id=uuid4().hex, request=ChatRequest(text="private-original 修改演示字段")
         )
     )
-    session.save(status="waiting_confirmation", question="选择日期还是城市？", repair_rounds=2)
+    session.save(status="waiting_confirmation", question="选择日期还是城市？")
     return session
 
 
@@ -181,7 +185,7 @@ def test_supplement_stales_old_confirm_and_cancel_is_terminal(client: TestClient
     assert client.post(endpoint, headers=fresh, json=cancel).status_code == 200
     assert client.post(endpoint, headers=fresh, json=cancel).status_code == 409
     done = client.get(path, headers=_SITE).json()
-    assert done["status"] == "cancelled" and done["repair_rounds"] == 2 and not done["actions"]
+    assert done["status"] == "cancelled" and done["repair_rounds"] == 0 and not done["actions"]
     assert [item["action"] for item in done["timeline"]] == ["supplement", "cancel"]
     assert client.get("/api/tasks", headers=_SITE).json() == [task.request_id]
 
@@ -194,7 +198,9 @@ def _prepare_plan(
     session = _waiting_session()
     session.save(
         decision=IntentDecision(
-            intent="execution", summary="演示", targets=[Target(role=role, capability=capability)]
+            intent="execution",
+            summary="演示",
+            targets=[Target(role=role, capability=capability, optional=False)],
         ),
         document=RequirementDocument(
             verdict="ready",
@@ -208,6 +214,7 @@ def _prepare_plan(
             feasibility="模拟",
         ),
         breakdown=TaskBreakdown(
+            dispatch=DispatchPlan.model_validate_json(json.dumps(make_dispatch(1, 2, 0))),
             tasks=(
                 WorkTask(
                     title="演示",
@@ -216,7 +223,14 @@ def _prepare_plan(
                     dependsOn=(),
                     acceptance="非空",
                 ),
-            )
+                WorkTask(
+                    title="独立验证",
+                    role=Role.TEST_ENGINEER,
+                    priority="P0",
+                    dependsOn=(1,),
+                    acceptance="非空",
+                ),
+            ),
         ),
         question="确认执行？",
     )
@@ -244,19 +258,34 @@ def test_changed_scope_rejects_old_token_even_with_current_revision(client: Test
     assert not session.task.timeline
 
 
-def test_old_development_plan_without_test_role_cannot_gain_authority(client: TestClient) -> None:
+def test_development_plan_without_test_role_cannot_gain_authority(client: TestClient) -> None:
     saved = _prepare_plan().task
     path = f"/api/tasks/{saved.request_id}"
+    headers = _headers(client, path)
+    data = saved.model_dump(mode="json", by_alias=True)
+    plan = data["state"]["breakdown"]
+    plan["tasks"].pop()
+    plan["dispatch"] = make_dispatch(1, 0)
+    snapshot = json.dumps(data)
+    with open_task_store() as db:
+        db.execute(
+            "UPDATE tasks SET snapshot=?, digest=? WHERE request_id=?",
+            (snapshot, hashlib.sha256(snapshot.encode()).digest(), saved.request_id),
+        )
     response = client.post(
         path + "/decisions",
-        headers=_headers(client, path),
+        headers=headers,
         json={
             "action": "confirm",
             "expected_revision": saved.revision,
             "authorize_execution": True,
         },
     )
-    assert response.status_code == 403 and get_development_task(saved.request_id) == saved
+    assert response.status_code == 503
+    with open_task_store() as db:
+        assert db.execute(
+            "SELECT revision, snapshot FROM tasks WHERE request_id=?", (saved.request_id,)
+        ).fetchone() == (saved.revision, snapshot)
 
 
 @pytest.mark.parametrize(
@@ -278,7 +307,7 @@ def test_rechecks_host_scope_and_roles(
 ) -> None:
     role = Role.CODE_REVIEWER if reason == "role" else Role.BACKEND_DEVELOPER
     capability = "review" if reason in ("role", "capability") else "backend"
-    planned_role = Role.FRONTEND_DEVELOPER if reason == "plan" else role
+    planned_role = Role.FRONTEND_DEVELOPER if reason == "plan" else Role.BACKEND_DEVELOPER
     task = _prepare_plan(role, capability, planned_role).task
     path = f"/api/tasks/{task.request_id}"
     headers = _headers(client, path)
@@ -349,7 +378,7 @@ def test_unknown_outcome_never_becomes_cancelled_or_resumable(client: TestClient
     assert response.json()["status"] == "cancel_requested"
     current = client.get(path, headers=_SITE).json()
     assert current["status"] == "cancel_requested" and not current["actions"]
-    assert current["repair_rounds"] == 2 and current["decision_token"] is None
+    assert current["repair_rounds"] == 0 and current["decision_token"] is None
     assert not current["completed_ids"]
 
 
@@ -378,7 +407,7 @@ def test_untracked_continuation_stops_before_model(
     assert response.status_code == 202
     current = client.get(path, headers=_SITE).json()
     assert current["status"] == "unconfirmed" and current["actions"] == ["cancel"]
-    assert current["repair_rounds"] == 2 and current["timeline"][0]["authorized"] is False
+    assert current["repair_rounds"] == 0 and current["timeline"][0]["authorized"] is False
 
 
 def test_damaged_task_cannot_issue_decisions_or_disclose_error(client: TestClient) -> None:

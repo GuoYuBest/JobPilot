@@ -67,7 +67,7 @@ class RepairBatch(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid", hide_input_in_errors=True)
     passed_tests: tuple[IndependentTestReport, ...]
     finding: IndependentTestReport | ReviewReport
-    fixes: tuple[ExecutionReport, ...] = ()
+    fixes: tuple[ExecutionReport, ...]
 
     def pending_ids(self, plan: TaskBreakdown) -> tuple[int, ...]:
         targets = self.finding.repair_ids(plan)
@@ -86,6 +86,8 @@ class RepairBatch(BaseModel):
             or any(report.status != "completed" for report in self.fixes[:-1])
         ):
             raise ValueError("缺陷来源、测试或修复回执与计划不一致")
+        for fix in self.fixes:
+            fix.check_development(is_repair=True)
 
 
 class TaskState(BaseModel):
@@ -97,7 +99,7 @@ class TaskState(BaseModel):
     decision: IntentDecision | None = None
     document: RequirementDocument | None = None
     breakdown: TaskBreakdown | None = None
-    dispatch_runs: tuple[DispatchRun, ...] = ()
+    dispatch_runs: tuple[DispatchRun, ...]
     reports: tuple[ExecutionReport | IndependentTestReport, ...] = ()
     review: ReviewReport | None = None
     repair_rounds: int = Field(default=0, ge=0, le=MAX_REPAIR_ROUNDS)
@@ -116,18 +118,12 @@ class TaskState(BaseModel):
         return self.repair_rounds >= MAX_REPAIR_ROUNDS and bool(self.pending_fixes)
 
     def can_resume_plan(self, roles: tuple[Role, ...]) -> bool:
-        """旧计划可读，但缺测试角色或明确通过证据时不得继续。"""
+        """恢复时重新核对当前授权角色和人工介入条件。"""
         plan = self.breakdown
         if not plan:
             return True
         optional = self.decision.optional_developers if self.decision else frozenset()
-        if not plan.matches_roles(roles, optional) or self.needs_intervention:
-            return False
-        return all(
-            isinstance(report, IndependentTestReport)
-            == (bool(plan.developer_ids) and number in plan.test_ids)
-            for number, report in zip(plan.task_order, self.reports, strict=False)
-        )
+        return plan.matches_roles(roles, optional) and not self.needs_intervention
 
     @property
     def completed_ids(self) -> tuple[int, ...]:
@@ -183,8 +179,26 @@ class TaskState(BaseModel):
             or any(report.status != "completed" for report in self.reports[:-1])
         ):
             raise ValueError("任务回执与调度顺序不一致")
+        plan = self.breakdown
+        for run in self.dispatch_runs:
+            if run.phase in ("document", "breakdown", "review"):
+                if run.task_id is not None:
+                    raise ValueError("规划与审查调用不绑定子任务编号")
+            elif not plan or run.task_id not in plan.task_order:
+                raise ValueError("调用记录缺少有效的子任务编号")
+        if plan:
+            for number, report in zip(plan.task_order, self.reports, strict=False):
+                if isinstance(report, ExecutionReport):
+                    if number in plan.developer_ids:
+                        report.check_development(is_repair=False)
+                    elif plan.developer_ids:
+                        raise ValueError("开发后的测试须提交独立测试回执")
+                elif not plan.developer_ids or number not in plan.test_ids:
+                    raise ValueError("独立测试回执与任务不符")
         if self.batches:
             self._check_repairs()
+        elif self.repair_rounds:
+            raise ValueError("累计修复次数缺少批次记录")
         if self.stop_reason == "repair_limit" and not self.needs_intervention:
             raise ValueError("未达到人工介入条件")
         if self.interrupted_report is not None and (
@@ -221,7 +235,7 @@ class TaskState(BaseModel):
             batch.check_plan(plan)
         if any(batch.pending_ids(plan) for batch in self.batches[:-1]):
             raise ValueError("前一批修复未完成")
-        if len(self.batches) - bool(self.pending_fixes) > self.repair_rounds:
+        if len(self.batches) - bool(self.pending_fixes) != self.repair_rounds:
             raise ValueError("累计修复次数不符")
         if self.pending_fixes:
             if len(self.reports) != len(plan.developer_ids) or any(

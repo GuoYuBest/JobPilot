@@ -306,6 +306,10 @@ test('独立提出的测试请求由测试角色执行，task 阶段显示为测
   const { panel } = await openTask(t, {
     ...unconfirmed,
     tasks: plan.tasks.map(row => ({ ...row, role: 'test_engineer' })),
+    dispatch: {
+      difficulty: 'L1', risk: 'low', strategy: 'serial', reason: '按依赖顺序测试',
+      assignments: [1, 2].map(task_id => ({ task_id, effort: 'low', locations: [] })),
+    },
     dispatch_runs: [
       { role: 'test_engineer', phase: 'task', task_id: 2, model: 'fixture', effort: 'low',
         escalated: false, context_chars: 40, reused_reads: 1, eligible_reads: 2 },
@@ -317,6 +321,7 @@ test('独立提出的测试请求由测试角色执行，task 阶段显示为测
 
 test('初次读取原任务失败时两个标签均提示失败，重读成功才显示空计划', async (t) => {
   const { panel, api, fire, button, posts } = await openTask(t, waiting, 503)
+  assert.match(panel().textContent, /503.*快照格式/)
   const sections = panel().all('details')
   assert.deepEqual(sections.map(item => item.one('summary').textContent), ['需求文档', '子任务与回执'])
   for (const item of sections) {
@@ -359,7 +364,11 @@ test('执行流程下只展示一份原计划，流程更新时重读完整内�
   assert.equal(readCount(), before)
   api.view = {
     ...unconfirmed, revision: 12, completed_ids: [], task_id: 2, scope: '范围变更',
-    acceptance: '①原有条目②新条目',
+    dispatch: {
+      ...plan.dispatch!,
+      assignments: [2, 3, 0].map(task_id => ({ task_id, effort: 'medium', locations: [1] })),
+    },
+    acceptance: '1. 原有条目\n2. 新条目',
     tasks: [
       { ...unconfirmed.tasks[1], title: '修订页面', priority: 'P1' },
       { ...unconfirmed.tasks[0], id: 3, title: '复测更新', dependsOn: [2] },
@@ -368,7 +377,7 @@ test('执行流程下只展示一份原计划，流程更新时重读完整内�
   await pushWorkflow(progress)
   assert.equal(readCount(), before + 1)
   const updated = planAfterFlow(page)
-  assert.match(updated.textContent, /范围变更.*①原有条目②新条目.*已完成 0 \/ 2.*T2P1修订页面.*T3.*复测更新/s)
+  assert.match(updated.textContent, /范围变更.*1\. 原有条目\n2\. 新条目.*已完成 0 \/ 2.*T2P1修订页面.*T3.*复测更新/s)
   assert.doesNotMatch(updated.textContent, /已保存完成回执|T1|运行中/)
   assert.ok(original.every((node,i) => updated.all('details')[i] === node))
   assert.equal(posts.length, 0)

@@ -217,12 +217,18 @@ def test_development_context_rejects_unordered_limits(limits: dict[str, int]) ->
         DevelopmentContextSettings.model_validate(limits)
 
 
-def test_execution_timeout_is_accepted_only_for_compatibility() -> None:
-    old = DevelopmentSettings(execution_timeout_seconds=7)
-    assert old.execution_silence_warning_seconds == 300
-    assert "execution_timeout_seconds" not in old.model_dump()
-    both = DevelopmentSettings(execution_timeout_seconds=1, execution_silence_warning_seconds=20)
-    assert both.execution_silence_warning_seconds == 20
+@pytest.mark.parametrize("current", [{}, {"execution_silence_warning_seconds": 20}])
+def test_execution_timeout_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current: dict[str, int]
+) -> None:
+    source = _write_settings(
+        tmp_path, {"development": {**current, "execution_timeout_seconds": 900}}
+    )
+    monkeypatch.setattr("backend.config.settings._DEFAULT_FILE", source)
+    with pytest.raises(ValueError, match=r"development\.execution_timeout_seconds"):
+        load_development_settings()
+    with pytest.raises(ValueError, match=r"development\.execution_timeout_seconds"):
+        load_settings(source)
 
 
 def test_development_startup_does_not_import_business_logging() -> None:
@@ -391,10 +397,6 @@ def test_read_service_urls(tmp_path: Path) -> None:
         {"development": {"timeout_seconds": 86_401}},
         {"development": {"timeout_seconds": True}},
         {"development": {"timeout_seconds": 1.5}},
-        {"development": {"execution_timeout_seconds": 0}},
-        {"development": {"execution_timeout_seconds": 86_401}},
-        {"development": {"execution_timeout_seconds": True}},
-        {"development": {"execution_timeout_seconds": 1.5}},
         {"development": {"execution_silence_warning_seconds": 0}},
         {"development": {"execution_silence_warning_seconds": 86_401}},
         {"development": {"execution_silence_warning_seconds": True}},

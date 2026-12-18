@@ -118,12 +118,14 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 | `goal`、`scope`、`acceptance`、`tasks` | 用户核对的目标、范围、验收条件和原编号顺序的任务。每项含 `id`、`title`、`role`、`priority`、`dependsOn`、`acceptance`。未生成时前三项为 `null`、任务为空数组 |
 | `summary` | 原意图摘要，缺失时返回 `null`。不以用户输入替代摘要 |
 | `receipts` | 按调度顺序列出子任务编号 `task_id`、阶段 `kind`、轮次 `round` 和已保存的回执正文 `message`。首次开发、测试为第 0 轮，修复与重测为第 1 至 3 轮。阶段为 `development`、`test`、`repair` 或 `review`，总审查只关联明确指出缺陷的子任务。监测中断待核实的回执不作为已确认的进度 |
-| `dispatch` | 项目经理建议。含难度 `difficulty`、风险 `risk`、分工依据 `reason`、建议策略 `strategy` 和分配项 `assignments`。每项按 `task_id` 提供建议推理档位 `effort` 和上下文定位编号 `locations`，0 号任务指只读审查。旧计划或尚无建议时为 `null` |
-| `dispatch_runs` | 按保存顺序返回角色 `role`、阶段 `phase`、原编号 `task_id`、实际调用模型 `model`、档位 `effort`、修复时是否升级 `escalated`、输入上下文字符数 `context_chars`、复用命中数 `reused_reads` 和有效搜读数 `eligible_reads`。可空指标未知时为 `null`，没有记录时为 `[]` |
+| `dispatch` | 项目经理建议。含难度 `difficulty`、风险 `risk`、分工依据 `reason`、建议策略 `strategy` 和分配项 `assignments`。每项按 `task_id` 提供建议推理档位 `effort` 和上下文定位编号 `locations`，0 号任务指只读审查。仅未生成计划时为 `null`，纯测试计划同样须有建议 |
+| `dispatch_runs` | 按保存顺序返回角色 `role`、阶段 `phase`、原编号 `task_id`、实际调用模型 `model`、档位 `effort`、修复时是否升级 `escalated`、输入上下文字符数 `context_chars`、复用命中数 `reused_reads` 和有效搜读数 `eligible_reads`。需求文档、拆分和审查的任务编号为 `null`。可空指标未知时为 `null`，没有记录时为 `[]` |
 | `task_id`、`completed_ids`、`repair_rounds` | 下一项编号或 `null`、已完成编号和全任务修复计数。取消和人工确认不消耗修复次数 |
 | `stop_reason` | 正常时为 `null`。运行异常或受阻为 `agent_error`，监测中断为 `monitor_interrupted`，无效回执为 `invalid_receipt`，未取得可核实结果（含调用中）为 `unknown_result`，用尽三轮仍有缺陷为 `repair_limit` |
 | `timeline` | 按提交顺序保存的人工操作，每项含 `action`、`expected_revision`、`timestamp` 和 `authorized`。操作记录不授予权限 |
 | `actions`、`requires_execution_authorization`、`decision_token` | 当前状态允许的操作、确认时是否需明确授权执行、绑定当前来源及完整快照的令牌。无可用操作时为 `[]`、`false`、`null`。不得因需要授权就默认勾选 |
+
+所有任务详情字段均须返回。任务详情和决策接口只读取当前格式。快照缺少调度记录字段、计划缺少调度建议或回执不合规时返回 503，保留原数据，不转换格式、补写记录或重放角色。
 
 调度详情直接复用任务快照中的 [DispatchPlan 和 DispatchRun](../../workflow/intent/dispatch.py)。LangChain 的 `BaseCallbackHandler` 只观察调用生命周期，无法还原已保存的角色分配与工具命中计数。接口仅读取，不额外调用模型、记录日志或增加授权字段。验证见[虚构快照测试](../../../tests/test_dispatch_monitor.py)。
 
@@ -158,7 +160,7 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 | `truncated` | 已达到行数或读取字节上限，可能缺少较早事件 |
 | `source` | `ready` 有可用事件，`empty` 没有可用事件，`unavailable` 读取失败或遇到链接 |
 
-快照和增量共用同一份可选字段契约。缺少摘要或工具名的旧事件照常返回，不从旧文案推断。仅在读取 `request.started` 时额外兼容过渡版摘要，接受原固定词表中的 1 至 3 个不重复主题，多项用 ` · ` 分隔，例如「角色管理 · 工具调用」。摘要或工具名含自由文本、放错事件或工具名与类型不匹配时，整行丢弃并计入 `skipped`。
+快照和增量共用同一份可选字段契约。缺少摘要或工具名时不从文案推断。请求摘要复用日志写入端的[固定词表与句式](../../logger/event_labels.py)。仅含主题列表的摘要、自由文本、放错事件的标签或与类型不匹配的工具名均使整行计入 `skipped`。
 
 | 事件 | 字段与含义 |
 | --- | --- |

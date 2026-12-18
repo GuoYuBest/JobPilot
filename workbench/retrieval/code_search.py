@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
 
-from workbench.config.source_paths import EVALUATION_SOURCES, LEGACY_MODULES, WORKBENCH_MODULES
+from workbench.config.source_paths import EVALUATION_SOURCES, WORKBENCH_MODULES
 from workbench.logger import log_event
 from workbench.models.query_features import select_candidates
 from workbench.tools.file_snapshot import read_snapshot
@@ -55,7 +55,6 @@ _MODULES = (
     "workbench/monitor/backend",
     "workbench/workflow/intent",
     *(f"workbench/{name}" for name in sorted(WORKBENCH_MODULES)),
-    *LEGACY_MODULES,
 )
 _BUSINESS_FILES = tuple(f"workbench/evaluation/{name}" for name in sorted(EVALUATION_SOURCES))
 _SOURCE = re.compile(

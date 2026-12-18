@@ -25,7 +25,7 @@ type EvidenceGap = Literal["plan", "development", "repair", "testing", "review",
 
 
 def delivery_gap(state: TaskState) -> EvidenceGap | None:
-    """复用调度顺序及缺陷归属规则。旧数据缺少必要字段时仍可查看，但不能放行。"""
+    """按调度顺序及缺陷归属规则核对交付证据。"""
     plan = state.breakdown
     if (
         not plan

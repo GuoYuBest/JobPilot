@@ -13,7 +13,6 @@ from pydantic import (
 )
 
 from workbench.agents import Role
-from workbench.logger.event_labels import is_legacy_request_summary
 from workbench.logger.llm_log import ITEM_ID_PATTERN, REQUEST_ID_PATTERN, is_event_label
 from workbench.logger.workflow_progress import WorkflowProgress
 
@@ -172,12 +171,6 @@ class MonitorEvent(BaseModel):
         event = info.data.get("event", "")
         if value is None or is_event_label(
             event, info.field_name or "", value, info.data.get("tool"), info.data.get("tool_name")
-        ):
-            return value
-        if (
-            event == "request.started"
-            and info.field_name == "request_summary"
-            and is_legacy_request_summary(value)
         ):
             return value
         raise ValueError("开发事件标签不在白名单中")
