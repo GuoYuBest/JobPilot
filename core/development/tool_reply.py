@@ -1,0 +1,138 @@
+"""沙箱输出边界。校验两层 JSON，不改写已交给 CLI 核对的正文。"""
+
+import json
+import re
+from collections.abc import Collection
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from core.logger.tool_names import TOOL_ERROR_CODES
+
+TEXT_LIMIT = 4000
+TRUNCATION_MARKER = re.compile(r"(?m)^(?:\[\d+ truncated\]|… \[truncated\])")
+_CHECKS = {"check_diff", "run_tests", "run_lint", "type_check", "verify_python"}
+
+
+class _Record(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+
+class ToolBody(_Record):
+    status: Literal["ok", "empty", "error"]
+    text: str = Field(max_length=TEXT_LIMIT)
+    truncated: bool
+    error: str | None = None
+    exit_code: int | None = Field(default=None, ge=-(2**31), lt=2**32)
+
+
+class _Block(_Record):
+    type: Literal["inputText"]
+    text: str = Field(max_length=64 * 1024)
+
+
+class _Reply(_Record):
+    success: bool
+    blocks: list[_Block] = Field(alias="contentItems", min_length=1, max_length=1)
+
+
+type _Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class _Stamp(_Record):
+    manifest: _Digest
+    content: _Digest
+    # tool_scope 最多接受一万条 Git 记录。复用时仍在沙箱内核对实际清单长度。
+    positions: list[Annotated[int, Field(ge=0, lt=10000)]] = Field(max_length=1024)
+
+
+def _parse_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError
+    return fields
+
+
+def _validate_body(name: str, reply: _Reply, body: ToolBody) -> None:
+    # 达到返回上限时，即使没有段内标记，也可能在最外层发生了截断。
+    has_marker = bool(TRUNCATION_MARKER.search(body.text))
+    if body.truncated != has_marker and not (body.truncated and len(body.text) == TEXT_LIMIT):
+        raise ValueError
+    if reply.success:
+        if (
+            body.status != ("ok" if body.text else "empty")
+            or (name in _CHECKS and not body.text.strip())
+            or body.model_fields_set & {"error", "exit_code"}
+        ):
+            raise ValueError
+        return
+    if body.status != "error" or body.error not in TOOL_ERROR_CODES:
+        raise ValueError
+    # pytest 退出 0 也可能没有逐项通过证据。其余检查只在非零时提供退出码。
+    if body.error == "check_failed":
+        if (
+            name not in _CHECKS
+            or body.exit_code is None
+            or (not body.exit_code and name not in {"run_tests", "verify_python"})
+        ):
+            raise ValueError
+    elif "exit_code" in body.model_fields_set:
+        if (
+            body.error != "git_failed"
+            or not body.exit_code
+            or name not in {"git_status", "git_diff", "check_diff", "verify_python"}
+        ):
+            raise ValueError
+
+
+def decode_reply(name: str, reply: dict[str, Any]) -> ToolBody:
+    """取出已核对工具状态的正文，不让底层反序列化错误泄漏正文。"""
+    try:
+        envelope = _Reply.model_validate(reply)
+        data = json.loads(envelope.blocks[0].text, object_pairs_hook=_parse_fields)
+        body = ToolBody.model_validate(data)
+        _validate_body(name, envelope, body)
+        return body
+    except (ValueError, RecursionError):
+        raise ValueError("工具回执无效") from None
+
+
+def _validate_item(job: dict[str, Any], item: dict[str, Any], cacheable: Collection[str]) -> None:
+    name = job["name"]
+    if "reused" in item:
+        if item.keys() != {"reused"} or item["reused"] is not True or "stamp" not in job:
+            raise ValueError
+        stamp = _Stamp.model_validate(job["stamp"])
+    else:
+        if item.keys() not in ({"reply"}, {"reply", "stamp"}):
+            raise ValueError
+        # 只读预检只执行 check_diff。汇总回执才可能包含 pytest 零退出码失败。
+        body = decode_reply("check_diff" if name == "verify_python" else name, item["reply"])
+        if item.get("stamp") is None:
+            return
+        if body.status == "error":
+            raise ValueError
+        stamp = _Stamp.model_validate(item["stamp"])
+    if (
+        name not in cacheable
+        or (name == "search_files") != (not stamp.positions)
+        or stamp.positions != sorted(set(stamp.positions))
+    ):
+        raise ValueError
+
+
+def parse_replies(
+    raw: bytes, jobs: list[dict[str, Any]], *, cacheable: Collection[str]
+) -> list[dict[str, Any]]:
+    """严格校验整批回执。任一项不可确认时丢弃整批，异常不携带原文。"""
+    try:
+        items = json.loads(raw.decode("utf-8"), object_pairs_hook=_parse_fields)
+        if not isinstance(items, list) or not jobs or len(items) != len(jobs):
+            raise ValueError
+        for job, item in zip(jobs, items, strict=True):
+            if not isinstance(item, dict):
+                raise ValueError
+            _validate_item(job, item, cacheable)
+        return items
+    except (ValueError, RecursionError):
+        raise ValueError("工具回执无效") from None

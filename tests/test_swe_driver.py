@@ -6,7 +6,7 @@ import sys
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 import pytest
 
@@ -70,7 +70,7 @@ group,=thread["dynamicTools"]
 assert group["name"]=="jobpilot"
 assert {"read_batch","search_code","run_lint"} <= {t["name"] for t in group["tools"]}
 assert {t["name"] for t in group["tools"] if t.get("deferLoading")} == {
-    "git_diff","check_diff","run_tests","run_lint","type_check","find_references"}
+    "git_diff","check_diff","run_tests","run_lint","type_check","verify_python","find_references"}
 send(id=2,result=json.loads(sys.argv[1]))
 assert "effort" not in rpc("turn/start")["params"]
 send(id=3,result={"turn":{"id":"r"}})
@@ -117,7 +117,7 @@ def test_workbench_protocol_batches_reads_separately_before_and_after_verificati
         popen.side_effect = lambda argv, **kw: spawn(
             [sys.executable, "-u", "-c", _DYNAMIC_SERVER, json.dumps(handshake)], **kw
         )
-        tools.verify.side_effect = lambda *a: dict(
+        tools.verify.side_effect = lambda *a, **kw: dict(
             success=True, contentItems=[dict(type="inputText", text=a[3] * 1000)]
         )
         tools.batch.side_effect = lambda *a: [
@@ -140,7 +140,7 @@ def test_workbench_protocol_batches_reads_separately_before_and_after_verificati
         search = ("search_code", {"query": "private"})
         assert tools.mock_calls == [
             call.batch("codex", root, [read, search, read, search]),
-            call.verify("codex", root, True, "run_lint", {"path": "private.py"}),
+            call.verify("codex", root, True, "run_lint", {"path": "private.py"}, guard=ANY),
             call.batch("codex", root, [search, read]),
         ]
         assert meter.tool_counts and meter.tool_counts["total"] == 7

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from core.development import agent_tools, tool_cache
+from core.development import agent_tools, check_tools, tool_cache
 from core.development.agent_tools import (
     _execute,
     _result,
@@ -54,7 +54,7 @@ def test_tools_available_only_with_their_contract() -> None:
         assert namespace["name"] == "jobpilot" and namespace["type"] == "namespace"
         expected = set(TOOL_SUBTYPES)
         if not can_write:
-            expected -= {"run_tests", "run_lint", "type_check"}
+            expected -= {"run_tests", "run_lint", "type_check", "verify_python"}
         assert {t["name"] for t in namespace["tools"]} == expected
         for tool in namespace["tools"]:
             schema = tool["inputSchema"]
@@ -138,7 +138,7 @@ def test_pinned_worker_profile_and_no_leaked_arguments(
 def test_role_contracts_share_ordered_prefix_without_widening_access(can_write: bool) -> None:
     shared = ["search_files", "search_code", "inspect_code", "read_batch", "git_status"]
     diff = [*shared, "git_diff", "check_diff"]
-    python = [*diff, "run_tests", "run_lint", "type_check"] if can_write else diff
+    python = [*diff, "run_tests", "run_lint", "type_check", "verify_python"] if can_write else diff
     expected = {
         Role.PROJECT_MANAGER: [*shared, "find_symbol"],
         Role.BACKEND_DEVELOPER: [*python, "find_references"],
@@ -170,7 +170,7 @@ def test_fork_parent_only_registers_common_reads_and_role_action() -> None:
     assert not schema["additionalProperties"] and "$defs" not in schema
     args = schema["properties"]["args"]
     assert not args["additionalProperties"]
-    assert set(args["properties"]) == {"path", "symbol", "include_status"}
+    assert set(args["properties"]) == {"path", "symbol", "include_status", "tests"}
     for role in Role:
         original: dict[str, Any] = tool_specs(False, role)[0]
         assert common == [tool for tool in original["tools"] if not tool.get("deferLoading")]
@@ -192,6 +192,7 @@ def test_fork_routes_only_current_role_actions(role: Role, can_write: bool) -> N
         "check_path": {"path": "sample.py"},
         "run_tests": {"path": ["tests/test_sample.py"]},
         "run_lint": {"path": "sample.py"},
+        "verify_python": {"path": "sample.py", "tests": ["tests/test_sample.py"]},
         "type_check": {"path": ["sample.py"]},
     }
     for name, args in samples.items():
@@ -443,3 +444,102 @@ def test_tool_scope_redaction_no_match_and_change(
     monkeypatch.setenv("GIT_DIR", str(repo))
     with pytest.raises(ToolError):
         list_sources(repo)
+
+
+def test_batch_shares_one_visible_change_list_and_resets(repo: Path) -> None:
+    calls: list[tuple[str, object]] = [
+        ("git_status", {}),
+        ("git_diff", {"include_status": True}),
+        ("check_diff", {}),
+    ]
+    checks = check_tools
+    with (
+        patch.object(agent_tools, "_sandbox", side_effect=_worker),
+        patch.object(checks, "_git", wraps=checks._git) as git,
+    ):
+        status, diff, check = agent_tools.call_read_batch("codex", repo, calls)
+        assert "sample.py" in _contents(status)["text"] and "sample.py" in _contents(diff)["text"]
+        assert check["success"] and git.call_count == 1
+        (repo / "added.py").touch()
+        assert "added.py" in _contents(call_tool("codex", repo, False, "git_status", {}))["text"]
+        assert git.call_count == 2
+
+
+def test_python_plan_guards_separate_sandboxes_and_checks_all_targets(repo: Path) -> None:
+    (repo / "tests").mkdir()
+    (repo / "tests/test_sample.py").touch()
+    calls = []
+    args = {"path": ["sample.py"], "tests": ["tests/test_sample.py"]}
+
+    def sandbox(
+        exe: str, root: Path, verify: bool, jobs: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        calls.append((verify, jobs[0]["name"]))
+        return agent_tools._run_jobs(root, verify, jobs)
+
+    def guard() -> None:
+        calls.append((False, "guard"))
+
+    with (
+        patch.object(agent_tools, "_sandbox", side_effect=sandbox),
+        patch.object(
+            check_tools, "_python", side_effect=[(0, ""), (0, ""), (0, "3 passed")]
+        ) as run,
+    ):
+        for write, permission in ((False, guard), (True, None)):
+            assert not call_tool("codex", repo, write, "verify_python", args, guard=permission)[
+                "success"
+            ]
+        assert not calls
+        bad = call_tool(
+            "codex", repo, True, "verify_python", dict(args, tests="tests/missing.py"), guard=guard
+        )
+        assert _contents(bad)["error"] == "invalid_test"
+        run.assert_not_called()
+        calls.clear()
+        result = _contents(call_tool("codex", repo, True, "verify_python", args, guard=guard))
+        assert result["status"] == "ok" and "3 passed" in result["text"]
+        assert calls == [
+            item
+            for i, step in enumerate(("verify_python", "run_lint", "type_check", "run_tests"))
+            for item in ((False, "guard"), (i > 0, step), (False, "guard"))
+        ]
+        assert run.call_count == 3
+
+
+@pytest.mark.parametrize("error", ["check_failed", "timeout", "internal_error"])
+def test_python_plan_stops_after_first_failure(repo: Path, error: str) -> None:
+    failure = _result("core/sample.py:3", error, 1 if error == "check_failed" else None)
+    with patch.object(
+        agent_tools, "_sandbox", side_effect=[[{"reply": _result("OK")}], [{"reply": failure}]]
+    ) as sandbox:
+        data = _contents(
+            call_tool(
+                "codex",
+                repo,
+                True,
+                "verify_python",
+                dict(path="sample.py", tests="tests/test_sample.py"),
+                guard=lambda: None,
+            )
+        )
+        assert sandbox.call_count == 2
+        assert data["error"] == error and data["text"].count("未执行") == 2
+        assert "[run_lint] 失败" in data["text"] and "core/sample.py:3" in data["text"]
+
+
+def test_python_plan_respects_monitor_interruption(repo: Path) -> None:
+    from unittest.mock import Mock
+
+    guard = Mock(side_effect=[None, None, RuntimeError("lost")])
+    with patch.object(agent_tools, "_sandbox", return_value=[{"reply": _result("OK")}]) as sandbox:
+        with pytest.raises(RuntimeError, match="lost"):
+            call_tool(
+                "codex",
+                repo,
+                True,
+                "verify_python",
+                dict(path="sample.py", tests="tests/test_sample.py"),
+                guard=guard,
+            )
+        sandbox.assert_called_once()

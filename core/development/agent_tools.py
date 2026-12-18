@@ -22,6 +22,7 @@ from core.logger.tool_names import TOOL_SUBTYPES
 from core.roles import ROLE_REGISTRY, Role
 
 from . import check_tools, source_tools, symbol_context, tool_cache
+from .tool_reply import TEXT_LIMIT, TRUNCATION_MARKER, decode_reply, parse_replies
 from .tool_scope import PRIVATE_KEY, ToolError, check_path, list_sources, read_text, source_scope
 
 
@@ -42,30 +43,20 @@ def search_code(
 
 # 宿主先按权限过滤。CLI 可能按工具名重新排序，首屏工具由 _SHARED 决定。
 _TOOLS: dict[Callable[..., str], str] = {
-    source_tools.search_files: "按相对路径子串或 glob 找文件。",
+    source_tools.search_files: "1至8个路径子串或 glob 取并集。",
     search_code: (
-        "查单个 Python 标识符用 symbol=true，返回定义、引用和测试线索，不加 context_lines。"
-        "最多8词取并集。path 可传文件、目录、glob 或最多8项数组。"
-        "context_lines=0至5，命中行号后用冒号，上下文用短横线。"
-        "查锁定版本用包名和 path=uv.lock，仅返回包名和版本。"
+        "最多8词并集，path 最多8个文件/目录/glob。邻行0至5，命中:邻行-。"
+        "symbol=true 只传单个 Python 标识符，不加邻行。uv.lock 仅查包版本。"
     ),
-    source_tools.inspect_code: (
-        "同时检索和读已知位置时首选。第1段为字面搜索（query、path、context_lines 同普通 "
-        "search_code），其余按 items 读1至7项（语法同 read_batch）。path 仅限搜索。"
-    ),
-    source_tools.read_batch: (
-        "一次读1至8项。文件、文件:起行-末行、文件:符号、文件:符号@行号、文件#章节。"
-        "可直接用交接的 item。"
-    ),
-    check_tools.git_status: "仅查现存源码改动和未跟踪文件，不含删除。",
-    check_tools.git_diff: (
-        "现存跟踪源码相对 HEAD 的差异，path 仅单文件字符串，查全部时省略。"
-        "include_status=true 同查状态（含未跟踪，不含删除），未变勿重查。"
-    ),
-    check_tools.check_diff: "只查现存已跟踪源码的空白问题。未跟踪文件请另行核对，不传作目标。",
-    check_tools.run_tests: "一次运行1至8个 tests/test_*.py 目标，可带 ::类::方法。",
-    check_tools.run_lint: "一次用 Ruff 检查1至8个 Python 文件，不修改。",
-    check_tools.type_check: "一次用 mypy 检查1至8个 Python 文件。",
+    source_tools.inspect_code: "字面检索并读1至7项。path 仅限检索，items 同 read_batch。",
+    source_tools.read_batch: "1至8项：文件、文件:起行-末行、文件:符号[@行号]、文件#章节。",
+    check_tools.git_status: "现存源码状态含未跟踪。",
+    check_tools.git_diff: "对 HEAD。path 仅单文件字符串，可省。include_status=true 含全局状态。",
+    check_tools.check_diff: "现存跟踪源码空白检查。",
+    check_tools.run_tests: "1至8个 tests/test_*.py，可带 ::类::方法。",
+    check_tools.run_lint: "Ruff 只查1至8个 Python 文件。",
+    check_tools.type_check: "mypy 查1至8个 Python 文件。",
+    check_tools.verify_python: "全局空白、path 的 Ruff+mypy、tests 的 pytest，失败即停。",
     source_tools.find_symbol: "定位 Python 定义和行号。可限文件或目录。",
     source_tools.find_references: "查 Python 符号的静态引用，动态绑定需补查。",
     check_path: "探测文件或目录可见性。",
@@ -75,7 +66,7 @@ _TOOLS: dict[Callable[..., str], str] = {
     source_tools.read_docs: "按 Markdown 标题读取章节。",
     source_tools.get_dependencies: "查 Python 符号的直接静态依赖。",
 }
-_VERIFY = {"run_tests", "run_lint", "type_check"}
+_VERIFY = {"run_tests", "run_lint", "type_check", "verify_python"}
 _SHARED = {"search_files", "search_code", "inspect_code", "read_batch", "git_status"}
 _DIFF = {"git_diff", "check_diff"}
 _ROLES = {
@@ -89,7 +80,6 @@ _FORK_ACTIONS = set().union(*_ROLES.values()) - _SHARED
 _CACHEABLE = {fn.__name__ for fn in _TOOLS if fn.__module__ == source_tools.__name__} | {
     search_code.__name__
 }
-_LIMIT = 4000
 MAX_READ_BATCH_SIZE = 12
 _SECRET = re.compile(
     r"(?i)(?:\b[\w-]*?(?:password|passwd|access_token|refresh_token|api[_-]?key|authorization|secret)"
@@ -171,6 +161,7 @@ class _ForkArguments(TypedDict, total=False):
     path: str | list[str]
     symbol: str
     include_status: bool
+    tests: str | list[str]
 
 
 class _ForkAction(BaseModel):
@@ -238,6 +229,12 @@ def _validate(name: str, arguments: object, can_write: bool) -> dict[str, Any]:
         values = _contracts()[name].model_validate(arguments).model_dump()
         if any(isinstance(v, list) and not 1 <= len(v) <= 8 for v in values.values()):
             raise ToolError("invalid_arguments")
+        if (
+            name == "search_code"
+            and values["symbol"]
+            and (not isinstance(values["query"], str) or values["context_lines"] != 0)
+        ):
+            raise ToolError("invalid_arguments")
         if name == "inspect_code" and len(values["items"]) > 7:
             raise ToolError("invalid_arguments")
         return values
@@ -258,9 +255,8 @@ def _result(
     safe = redact_source(text)
     data: dict[str, object] = {
         "status": "error" if error else "ok" if safe else "empty",
-        "text": safe[:_LIMIT],
-        "truncated": len(safe) > _LIMIT
-        or bool(re.search(r"(?m)^(?:\[\d+ truncated\]|… \[truncated\])", safe)),
+        "text": safe[:TEXT_LIMIT],
+        "truncated": len(safe) > TEXT_LIMIT or bool(TRUNCATION_MARKER.search(safe)),
     }
     if error:
         data["error"] = error
@@ -337,11 +333,17 @@ def _run_jobs(root: Path, verify: bool, jobs: list[dict[str, Any]]) -> list[dict
     if not 1 <= len(jobs) <= MAX_READ_BATCH_SIZE:
         raise ValueError("工具批次大小不符")
     with source_scope():
+        if any(job["name"] == "verify_python" for job in jobs):
+            if verify or len(jobs) != 1 or jobs[0].get("preflight") is not True:
+                raise ValueError("组合验证只能在独立只读沙箱预检")
+            # 此分支只跑目标校验和 check_diff，后续步骤由宿主逐个放行。
+            return [{"reply": _execute(root, True, "verify_python", jobs[0]["arguments"])}]
         if verify:
             if len(jobs) != 1 or not is_verification(jobs[0]["name"]):
                 raise ValueError("验证必须独立执行")
             return [{"reply": _execute(root, True, jobs[0]["name"], jobs[0]["arguments"])}]
-        return [_run_read(root, job) for job in jobs]
+        with check_tools.share_changes():
+            return [_run_read(root, job) for job in jobs]
 
 
 def run_worker() -> None:
@@ -419,21 +421,7 @@ def _sandbox(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
-        replies = json.loads(proc.stdout)
-        if not isinstance(replies, list) or len(replies) != len(jobs):
-            raise ValueError("工具回执数量不匹配")
-        for job, item in zip(jobs, replies, strict=True):
-            if isinstance(item, dict) and "reused" in item:
-                if item.get("reused") is not True or len(item) != 1 or "stamp" not in job:
-                    raise ValueError("工具复用回执无效")
-                continue
-            if (
-                not isinstance(item, dict)
-                or not isinstance(item.get("reply"), dict)
-                or type(item["reply"].get("success")) is not bool
-            ):
-                raise ValueError("工具回执无效")
-        return replies
+        return parse_replies(proc.stdout, jobs, cacheable=_CACHEABLE)
     except subprocess.TimeoutExpired:
         error = "timeout"
     except (OSError, subprocess.CalledProcessError):
@@ -487,14 +475,52 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
     return [answers[key] for key in order]
 
 
-def call_tool(executable: str, root: Path, can_write: bool, name: str, arguments: object) -> _Reply:
+def call_tool(
+    executable: str,
+    root: Path,
+    can_write: bool,
+    name: str,
+    arguments: object,
+    *,
+    guard: Callable[[], None] | None = None,
+) -> _Reply:
     if not is_verification(name):
         return call_read_batch(executable, root, [(name, arguments)])[0]
     try:
         values = _validate(name, arguments, can_write)
     except ToolError as exc:
         return _result(exc.detail, exc.code)
+    if name == "verify_python":
+        if guard is None:
+            return _result(error="access_denied")
+        return _verify_python(executable, root, values, guard)
     reply: _Reply = _sandbox(executable, root, True, [{"name": name, "arguments": values}])[0][
         "reply"
     ]
     return reply
+
+
+def _verify_python(
+    executable: str, root: Path, values: dict[str, Any], guard: Callable[[], None]
+) -> _Reply:
+    completed: list[str] = []
+    failure = None
+    for name, args in check_tools.split_python_checks(**values):
+        guard()
+        job: dict[str, Any] = {"name": name, "arguments": args}
+        if name == "verify_python":
+            job["preflight"] = True
+        outcome = _sandbox(executable, root, name != "verify_python", [job])[0]
+        guard()
+        body = decode_reply(name, outcome["reply"])
+        if body.status == "error":
+            failure = ToolError(body.error or "internal_error", body.text, body.exit_code)
+            break
+        if not body.text.strip() or body.truncated:
+            failure = ToolError("internal_error")
+            break
+        completed.append(body.text)
+    try:
+        return _result(check_tools.format_python_checks(completed, failure))
+    except ToolError as exc:
+        return _result(exc.detail, exc.code, exc.exit_code)

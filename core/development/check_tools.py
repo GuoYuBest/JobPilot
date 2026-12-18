@@ -4,6 +4,9 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -109,7 +112,25 @@ def _git(root: Path, *args: str, check: bool = False) -> str:
     return output
 
 
+_change_sets: ContextVar[dict[Path, list[str]] | None] = ContextVar(
+    "jobpilot_git_changes", default=None
+)
+
+
+@contextmanager
+def share_changes() -> Iterator[None]:
+    """同一只读批次内共享已核实的改动清单，离开批次即失效。"""
+    token = _change_sets.set({})
+    try:
+        yield
+    finally:
+        _change_sets.reset(token)
+
+
 def _changes(root: Path) -> list[str]:
+    changes = _change_sets.get()
+    if changes is not None and root in changes:
+        return changes[root]
     output = _git(
         root,
         "status",
@@ -120,7 +141,10 @@ def _changes(root: Path) -> list[str]:
         "--ignore-submodules=all",
     )
     allowed = set(list_sources(root))
-    return [row for row in output.split("\0") if row and row[3:] in allowed]
+    rows = [row for row in output.split("\0") if row and row[3:] in allowed]
+    if changes is not None:
+        changes[root] = rows
+    return rows
 
 
 def git_status(root: Path) -> str:
@@ -311,3 +335,55 @@ def run_lint(root: Path, path: str | list[str]) -> str:
 def type_check(root: Path, path: str | list[str]) -> str:
     """使用当前项目的 mypy 配置一次检查指定文件。"""
     return _check_source(root, path, "mypy", "--no-incremental", f"--cache-dir={os.devnull}")
+
+
+def verify_python(root: Path, path: str | list[str], tests: str | list[str]) -> str:
+    """组合验证的只读首步。所有目标均须合法，后续检查由宿主逐项隔离执行。"""
+    _resolve_targets(root, path, is_test=False)
+    _resolve_targets(root, tests, is_test=True)
+    return check_diff(root)
+
+
+def split_python_checks(
+    path: str | list[str], tests: str | list[str]
+) -> list[tuple[str, dict[str, str | list[str]]]]:
+    """仅生成固定计划。每步在自己的沙箱内重新核实所用路径。"""
+    return [
+        (verify_python.__name__, {"path": path, "tests": tests}),
+        (run_lint.__name__, {"path": path}),
+        (type_check.__name__, {"path": path}),
+        (run_tests.__name__, {"path": tests}),
+    ]
+
+
+def format_python_checks(completed: list[str], failure: ToolError | None = None) -> str:
+    """合并按序核实的脱敏回执。先列状态，再为首个错误保留诊断空间。"""
+    labels = ("预检及 check_diff", "run_lint", "type_check", "run_tests")
+    count = len(completed)
+    if (
+        count > len(labels)
+        or (count == len(labels)) != (failure is None)
+        or any(not text.strip() for text in completed)
+    ):
+        raise ToolError("internal_error")
+    lines = []
+    for index, name in enumerate(labels):
+        if index < count:
+            text = completed[index]
+            # 目标已在请求中给出，去除重复的路径清单，保留检查范围及 pytest 摘要。
+            if index in (1, 2):
+                text = text.partition(": ")[0]
+            elif index == 3:
+                text = text.rpartition(": ")[2]
+            status = "完成 " + _limit_lines(text, 200)
+        elif index == count:
+            status = "失败"
+        else:
+            status = "未执行"
+        lines.append(f"[{name}] {status}")
+    summary = "\n".join(lines)
+    if failure is not None:
+        if failure.detail:
+            summary += "\n" + _limit_lines(failure.detail, 4000 - len(summary) - 1)
+        raise ToolError(failure.code, summary, failure.exit_code) from failure
+    return summary

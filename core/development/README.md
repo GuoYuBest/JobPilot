@@ -32,19 +32,27 @@ CLI 和意图识别复用[紧凑契约](../intent/output_schema.py)，以 Pydant
 
 [开发配置](../../backend/config/README.md)启用后，普通工作台和 SWE 工作台由[适配器](codex_model.py)在同一次角色调用中使用 [App Server](swe_driver.py)。在本机 codex-cli 0.178.0-alpha.5 验证了实验协议 `thread/start.dynamicTools`，用 `jobpilot` 命名空间接收 `item/tool/call`。不部署 MCP 服务，不改全局配置。普通工作台保留模型配置和默认推理强度，SWE 仍核验指定模型与 low。旧配置可回到原 CLI 方式。协议、监测或回执不匹配即停止，不自动重发。
 
-标准工具共 18 项。每个角色只注册下列子集，调用也按这份名单校验。共同的五项为 `search_files`、`search_code`、`inspect_code`、`read_batch`、`git_status`。差异检查指 `git_diff`、`check_diff`。Python 验证指 `run_tests`、`run_lint`、`type_check`，仅在有执行权限时提供。
+标准工具共 19 项。每个角色只注册下列子集，调用也按这份名单校验。共同的五项为 `search_files`、`search_code`、`inspect_code`、`read_batch`、`git_status`。差异检查指 `git_diff`、`check_diff`。Python 验证指 `run_tests`、`run_lint`、`type_check`、`verify_python`，仅在有执行权限时提供。
 
 | 角色 | 共同工具以外的能力 | 最多项数 |
 |---|---|---|
 | 项目经理 | `find_symbol` | 6 |
-| 后端开发 | 差异检查、Python 验证、`find_references` | 11 |
+| 后端开发 | 差异检查、Python 验证、`find_references` | 12 |
 | 前端开发 | 差异检查、`check_path` | 8 |
-| 测试工程师 | 差异检查、Python 验证 | 10 |
+| 测试工程师 | 差异检查、Python 验证 | 11 |
 | 代码审查 | 差异检查、`find_references` | 8 |
 
 [工具注册](agent_tools.py)先过滤角色及写权限，再把共同五项放在前面。其余已授权工具使用 `deferLoading=true`，模型可以通过 Code Mode 的 `ALL_TOOLS` 发现并在同次调用中使用。保留工具定义、参数校验、监测和独立验证。LangChain 的 StructuredTool 负责执行，无法指定 CLI 如何呈现动态工具。[注册测试](../../tests/test_agent_tools.py)核对五个角色的共同定义与专属名单，[协议测试](../../tests/test_swe_driver.py)核对延后呈现的验证工具仍须经过原授权与回执检查。
 
 本机 codex-cli 0.178.0-alpha.5 的离线对照使用空临时配置、虚构输入和本机模拟 Responses 服务。仅调整注册顺序时，CLI 在工具说明中按名称重新排序。延后呈现专属定义后，五个角色请求的首项工具定义相同。逐角色模拟一次专属调用并核对返回、工具名单及原协议编号。升级后可用 `app-server generate-json-schema --experimental` 检查 `DynamicToolNamespaceTool` 是否仍支持此字段，并复测。只比较内存中的工具及消息内容，不持久化原始请求。输入长度和公共前缀均不代表实际缓存命中，复测看同题 `cache_calls` 的首响输入与命中、后续轮数和最终判分。
+
+### 固定组合与复用边界
+
+- `search_files(pattern=["*.py","README.md"])` 一次遍历清单，按原清单顺序给出并集。最多 8 项。多词正文检索、已知位置的组合读取及状态与差异的查询方式见下文。同一批只读调用内，程序识别需要工作区状态的 Git 操作，只复用一次成功的可见改动清单，状态和差异仍分别出具回执。切换批次即重新获取。
+- 已授权且需要全部四项时选 `verify_python(path=["core/example.py"],tests=["tests/test_example.py"])`。两组各限 1 至 8 项。首步在只读沙箱核准两组目标并做全局 `check_diff`，随后宿主固定按 `run_lint`、`type_check`、`run_tests` 逐项使用独立验证沙箱。每步前后检查监测与时限。返回已完成、首项失败和未执行项，监测中断立即停止。只需部分时使用单项。每个角色须独立验证，禁止由其他角色的结果代替。组合验证是一个工具请求，子检查仍有各自的成本。
+- 同一调度内，授权后的字面量并集查询按词去重，兼容单值与单项数组。文件名查询按原匹配规则统一大小写和斜杠。保留参数校验、读取项顺序、首错顺序、符号检索限制和路径复核。跨角色只复用经当前只读沙箱重新核实的脱敏结果，接收方仍得到完整回执。不同角色的决策、状态与验证结论不共享。详见[跨角色复验](../../tests/test_tool_cache.py)。
+- [回执契约](tool_reply.py)按原始字节和嵌套正文分层校验，禁止重复键、多余字段、矛盾状态、无效退出码或错误复用。任一项失效整批标记内部错误，不写缓存，不拆分重发。复用标准库 JSON、Pydantic 严格校验和已有工具错误码。LangChain StructuredTool 校验调用参数，JsonOutputParser 容忍不完整 JSON，无法直接校验两层沙箱回执。见[回执边界](../../tests/test_tool_reply.py)及[固定检查](../../tests/test_check_tools.py)。
+- 复用已有工具注册和 LangChain StructuredTool.invoke。Runnable.batch 的默认并发不满足分步隔离及失败即停。BaseCache 的提示词和模型键无法替代可读清单、文件摘要和请求作用域。组合规则无需另调模型，不增加依赖。
 
 保留单项读取和直接依赖查询的内部契约。Python 引用仅做静态定位。状态含未跟踪文件，差异与空白检查只覆盖相对 HEAD 的现存已跟踪文件，不能证明删除或排除路径无变化。保留原生补丁与已授权的必要补查。
 

@@ -8,6 +8,8 @@
 
 [首轮与分叉](test_swe_cache.py)设 `JOBPILOT_CACHE_PROBE=1` 启用。回环核对前缀、键、四角色预热及续接用量，不测真实命中。
 
+[标准工具](../core/development/README.md#固定组合与复用边界)离线验证使用 `uv run --locked pytest tests/test_agent_tools.py tests/test_check_tools.py tests/test_tool_reply.py tests/test_tool_cache.py tests/test_source_tools.py tests/test_swe_driver.py tests/test_swe_usage.py`。覆盖角色权限、跨角色重新核实、联合查询、验证分步停止、严格回执和逐项计量。模拟宿主及虚构 Git 工作区中的调用次数不能替代真实任务的模型轮数、Token 和耗时。
+
 ## 测试临时目录
 
 Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。优先 `output/temp/`，拒写时用 `output/tests/`。随机创建并移除空目录探测权限，避免将拒写当作重名反复尝试。用 `pytest.MonkeyPatch` 让本次 pytest 随机目录内的新目录继承父权限，避免 Python 仅属主权限阻止受限进程读写自建数据。退出还原，不改既有文件、角色权限或用户配置。用 `-p no:cacheprovider` 避免缓存写入。

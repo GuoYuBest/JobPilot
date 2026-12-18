@@ -21,6 +21,7 @@ TOOL_SUBTYPES: dict[str, tuple[str, ...]] = {
     "run_tests": ("tests",),
     "run_lint": ("lint",),
     "type_check": ("typecheck",),
+    "verify_python": ("diff_check", "lint", "typecheck", "tests"),
 }
 
 _ERROR_LABELS = {
@@ -43,6 +44,7 @@ _ERROR_LABELS = {
     "internal_error": "工具内部错误",
 }
 DYNAMIC_FAILURE_REASONS = frozenset(_ERROR_LABELS.values())
+TOOL_ERROR_CODES = frozenset(_ERROR_LABELS) | {"check_failed"}
 
 
 def standard_tool_name(item: dict[str, object]) -> str | None:
@@ -86,6 +88,6 @@ def dynamic_failure_reason(item: dict[str, object]) -> str | None:
     if code == "check_failed":
         if tool == "run_tests":
             return "测试未通过"
-        if tool in ("check_diff", "run_lint", "type_check"):
+        if tool in ("check_diff", "run_lint", "type_check", "verify_python"):
             return "代码检查未通过"
     return _ERROR_LABELS.get(code, unknown) if isinstance(code, str) else unknown

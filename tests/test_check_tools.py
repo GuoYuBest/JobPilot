@@ -183,3 +183,78 @@ def test_child_output_cap_and_deadline(tmp_path: Path) -> None:
         pytest.raises(ToolError, match="timeout"),
     ):
         tools._execute(tmp_path, command, git=False)
+
+
+def test_verify_python_validates_all_targets_before_any_check(project: Path) -> None:
+    path = "tests/test_sample.py"
+    with patch.object(tools, "_execute", side_effect=AssertionError):
+        for invalid in (
+            [],
+            [path] * 9,
+            [path, "../outside.py"],
+            [path, "tests/test_missing.py"],
+            [path, "tests/test_swe_hidden.py"],
+            [path, "@args.py"],
+        ):
+            with pytest.raises(ToolError):
+                tools.verify_python(project, invalid, path)
+            with pytest.raises(ToolError):
+                tools.verify_python(project, path, invalid)
+        with pytest.raises(ToolError, match="invalid_test"):
+            tools.verify_python(project, path, [path, path + "::--collect-only"])
+
+
+def test_verify_python_first_step_is_read_only_and_checks_all_changes(project: Path) -> None:
+    path = "tests/test_sample.py"
+    other = "tests/test_other.py"
+    (project / other).touch()
+    with patch.object(tools, "_python", side_effect=AssertionError):
+        assert "未执行" in tools.verify_python(project, other, [other + "::test_case"])
+        (project / path).write_bytes(b"x = 2  # PRIVATE   \n")
+        with pytest.raises(ToolError, match="check_failed") as error:
+            tools.verify_python(project, [other], other)
+        assert path in error.value.detail and "PRIVATE" not in error.value.detail
+
+
+def test_python_checks_have_fixed_order_and_separate_targets() -> None:
+    paths = ["core/first.py", "core/second.py"]
+    test = "tests/test_sample.py::test_case"
+    assert tools.split_python_checks(paths, test) == [
+        ("verify_python", {"path": paths, "tests": test}),
+        ("run_lint", {"path": paths}),
+        ("type_check", {"path": paths}),
+        ("run_tests", {"path": test}),
+    ]
+
+
+def test_python_checks_require_complete_receipts_and_retain_summary() -> None:
+    completed = [
+        "范围内无改动，未执行 git diff --check。",
+        "ruff OK: core/first.py",
+        "mypy OK: core/first.py",
+        "tests/test_sample.py::test_case: 2 passed, 1 skipped",
+    ]
+    text = tools.format_python_checks(completed)
+    assert all(line in text for line in (completed[0], "ruff OK", "mypy OK", "2 passed, 1 skipped"))
+    assert "core/first.py" not in text and "test_sample.py" not in text
+    for invalid in ([], completed[:-1], [*completed, "extra"], [*completed[:-1], " "]):
+        with pytest.raises(ToolError, match="internal_error"):
+            tools.format_python_checks(invalid)
+    with pytest.raises(ToolError, match="internal_error"):
+        tools.format_python_checks(completed, ToolError("timeout"))
+
+
+@pytest.mark.parametrize("count", range(4))
+@pytest.mark.parametrize("code", [None, 0, 1])
+def test_python_checks_retain_first_failure_and_remaining_steps(
+    count: int, code: int | None
+) -> None:
+    failure = ToolError("check_failed", "core/first.py:1 F401\n" * 300, code)
+    with pytest.raises(ToolError, match="check_failed") as error:
+        tools.format_python_checks(["OK"] * count, failure)
+    detail = error.value.detail
+    assert error.value.exit_code == code
+    assert len(detail) <= 4000 and detail.endswith("… [truncated]")
+    assert detail.count("完成") == count
+    assert detail.count("失败") == 1 and detail.count("未执行") == 3 - count
+    assert "core/first.py:1 F401" in detail

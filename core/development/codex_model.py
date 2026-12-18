@@ -88,10 +88,9 @@ _WINDOWS_READ = (
     "缺失说明影响，区分无匹配、读写权限、读取错误和验证失败。"
 )
 _STANDARD_READ = (
-    "优先用 jobpilot 标准工具。按快照确定缺口。未知定义用 search_code(query=标识符,symbol=true)"
-    "同时查 Python 定义、引用和测试。已知位置用 inspect_code(query=词组数组,items=位置数组)"
-    "同查调用和用例，path 限相关源码和 tests，邻行用 context_lines=2。仅读用 read_batch。"
-    "独立只读在一次 functions.exec 内一起发出等齐结果，勿换序重发整组。"
+    "优先用 jobpilot 标准工具。缺定义用 search_code(query=标识符,symbol=true)查定义、引用、测试。"
+    "已定位用 inspect_code(query=词组,items=位置数组)，path 限源码和 tests，邻行 context_lines=2。"
+    "仅读用 read_batch。独立读取同次 functions.exec 发出并等齐结果，勿换序重发整组。"
 )
 _DEFERRED_TOOLS = (
     "专属工具按需加载，支持 functions.exec 时可在同次调用从 ALL_TOOLS 查 jobpilot__ 前缀。"
@@ -506,11 +505,9 @@ class CodexChatModel(BaseChatModel):
         )
         if can_write and can_verify_python:
             instructions += (
-                "Python 验证优先用 run_tests、run_lint、type_check 动作。"
-                if fork
-                else "Python 验证优先用 jobpilot.run_tests、run_lint、type_check。"
+                "需全部四项时用 verify_python(path,tests)，仅需部分时用单项。"
+                "同类目标合并到一次调用的 path 数组，最多8项。需隔离的分开。"
             )
-            instructions += "同类目标合并到一次调用的 path 数组，最多8项。需隔离的分开。"
         if os.name == "nt" and self.role is not None:
             # 角色启动 PowerShell 时不加载个人 Profile，避免初始化错误污染工具结果。
             command.extend(["-c", "allow_login_shell=false"])

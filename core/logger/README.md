@@ -6,7 +6,7 @@
 
 ## 查看一次调用
 
-[工具分类](tool_names.py)允许一个固定名称对应多个已知子类。`inspect_code` 同时计入文本检索和文件读取，全程按编号只计一次。复用 [SWE 计量器](../development/swe_tools.py)处理组合，LangChain 生命周期回调无法观察 CLI 内部的工具编号。参数与正文不进入日志，见[计量测试](../../tests/test_swe_usage.py)。
+[工具分类](tool_names.py)允许一个固定名称对应多个已知子类。`inspect_code` 同时计入文本检索和文件读取，全程按编号只计一次。`verify_python` 按请求的四种检查标记工具子类，计为一次验证请求，子类不代表每项都已执行或通过。复用 [SWE 计量器](../development/swe_tools.py)处理组合，LangChain 生命周期回调无法观察 CLI 内部的工具编号。参数与正文不进入日志，见[计量测试](../../tests/test_swe_usage.py)。
 
 本机代码定位只记录选中、空选或失败和耗时，不记录候选、输入或模型答复。只读沙箱以 `retrieval.batch` 记录批次及耗时，核对命中用 `retrieval.reused`。这两项不计入工具次数，不记录路径、指纹或文本。
 

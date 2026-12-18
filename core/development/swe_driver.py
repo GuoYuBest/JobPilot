@@ -540,7 +540,12 @@ class _Session:
         self._forget_reads()
         self._guard_tools()
         result = agent_tools.call_tool(
-            self.args[0], self.cwd, self.can_write, name, params["arguments"]
+            self.args[0],
+            self.cwd,
+            self.can_write,
+            name,
+            params["arguments"],
+            guard=self._guard_tools,
         )
         self._guard_tools()
         self.pending += _encode(id=request_id, result=result)

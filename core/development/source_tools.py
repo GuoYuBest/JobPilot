@@ -79,15 +79,16 @@ def _collect_matches(entries: Iterator[str]) -> str:
     return "\n".join(rows)
 
 
-def search_files(root: Path, pattern: str) -> str:
-    """按仓库相对路径子串或通配符匹配，绝不将 pattern 用作文件系统路径。"""
-    _validate_term(pattern)
-    pattern = pattern.replace("\\", "/").casefold()
-    glob = pattern if "/" in pattern else "**/" + pattern
+def search_files(root: Path, pattern: str | list[str]) -> str:
+    """多个文件模式只遍历一次受信清单，同一路径最多返回一次。"""
+    patterns = {term.replace("\\", "/").casefold() for term in _terms(pattern)}
+    choices = [(term, term if "/" in term else "**/" + term) for term in patterns]
     return _collect_matches(
         name
         for name in list_sources(root)
-        if pattern in name.casefold() or matches_glob(name.casefold(), glob)
+        if any(
+            term in name.casefold() or matches_glob(name.casefold(), glob) for term, glob in choices
+        )
     )
 
 
