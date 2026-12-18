@@ -4,16 +4,76 @@ import asyncio
 from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from time import monotonic
 from typing import Any
 
+import httpx
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from backend.config.settings import LlmSettings
+from backend.config import get_local_llm
+from backend.config.settings import LlmSettings, LocalModel
 
 
 class LlmUnavailableError(RuntimeError):
     """客户端、服务或模型不可用，未得到完整的模型响应。"""
+
+
+class _ModelInfo(BaseModel):
+    remote_host: str | None = None
+    remote_model: str | None = None
+
+    @property
+    def is_local(self) -> bool:
+        return not self.remote_host and not self.remote_model
+
+
+class _Tag(_ModelInfo):
+    name: str
+    size: int
+
+
+class _Tags(BaseModel):
+    models: list[_Tag]
+
+
+class _Details(_ModelInfo):
+    capabilities: list[str]
+
+
+def list_chat_models() -> list[str]:
+    """只读取本机清单和能力，不加载模型、不发送提示词。"""
+    names: list[str] = []
+    validator = TypeAdapter(LocalModel)
+    deadline = monotonic() + 6
+    try:
+        url = get_local_llm().require_ollama_url()
+        with httpx.Client(
+            base_url=url, trust_env=False, follow_redirects=False, timeout=3
+        ) as client:
+            tags = client.get("/api/tags").raise_for_status()
+            for tag in _Tags.model_validate_json(tags.content, strict=True).models:
+                if not tag.is_local or tag.size <= 0 or tag.name in names:
+                    continue
+                try:
+                    name = validator.validate_python(tag.name)
+                except ValidationError:
+                    continue
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise LlmUnavailableError("读取本机模型清单超时")
+                response = client.post(
+                    "/api/show", json={"model": name}, timeout=min(3, remaining)
+                ).raise_for_status()
+                details = _Details.model_validate_json(response.content, strict=True)
+                if details.is_local and "completion" in details.capabilities:
+                    names.append(name)
+    except (ValueError, OSError, httpx.HTTPError):
+        raise LlmUnavailableError("无法读取本机 Ollama 对话模型清单") from None
+    if monotonic() >= deadline:
+        raise LlmUnavailableError("读取本机模型清单超时")
+    return names
 
 
 def _close_async_client(close: Callable[[], Coroutine[Any, Any, None]]) -> None:

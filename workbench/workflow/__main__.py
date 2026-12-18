@@ -27,7 +27,7 @@ def main() -> int:
         description="将标准输入中的开发请求交给工作台 Agent", allow_abbrev=False
     )
     parser.add_argument(
-        "--agent", choices=("codex", "gemma"), default="codex", help="手动选择运行后端"
+        "--agent", choices=("codex", "gemma"), help="本次覆盖 development.agent_provider"
     )
     parser.add_argument(
         "--test-target",

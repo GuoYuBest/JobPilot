@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cached_property
-from typing import Any, Literal, override
+from typing import Any, override
 
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import BaseChatModel
@@ -12,6 +12,7 @@ from langchain_core.messages import BaseMessage
 from langchain_core.outputs import ChatResult
 from langchain_core.runnables import ensure_config
 
+from backend.config import AgentProvider as AgentProvider
 from backend.config import DevelopmentSettings
 from workbench.agents import Role
 from workbench.logger import is_current_request
@@ -19,7 +20,6 @@ from workbench.logger import is_current_request
 from .codex_model import CodexChatModel, in_evaluation
 from .gemma_agent import run_gemma
 
-type AgentProvider = Literal["codex", "gemma"]
 _active: ContextVar[tuple[AgentProvider, str, tuple[str, ...]]] = ContextVar("jobpilot_agent")
 
 

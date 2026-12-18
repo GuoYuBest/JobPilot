@@ -23,6 +23,7 @@ from workbench.logger.llm_log import get_llm_log_directory
 
 from .assist_api import ASSIST_PATH, create_assist_router
 from .event_feed import EventFeed
+from .model_settings_api import MODEL_SETTINGS_PATH, create_model_settings_router
 from .monitor_events import EventBatch
 from .quiz_api import QUIZ_ROUTES, create_quiz_router
 from .swe_api import (
@@ -48,7 +49,12 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
     fetch_site = request.headers.get("sec-fetch-site", "none")
     path = request.scope["path"]
     route = path.rstrip("/")
-    is_json_api = path in QUIZ_ROUTES or path in (ASSIST_PATH, SWE_PATH, SWE_HISTORY_PATH)
+    is_json_api = path in QUIZ_ROUTES or path in (
+        ASSIST_PATH,
+        MODEL_SETTINGS_PATH,
+        SWE_PATH,
+        SWE_HISTORY_PATH,
+    )
     if not is_json_api and route not in (
         "/api/events",
         "/api/stream",
@@ -136,6 +142,7 @@ def create_app(
     app.middleware("http")(_check_access)
     app.include_router(create_task_router())
     app.include_router(create_assist_router())
+    app.include_router(create_model_settings_router())
     app.include_router(create_quiz_router(directory))
 
     @app.exception_handler(RequestValidationError)

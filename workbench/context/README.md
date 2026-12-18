@@ -71,7 +71,7 @@ LangChain 的提示缓存不管理角色权限和源码变化。[工具宿主](.
 
 摘要使用独立的无缓存、无角色实例。只接受 `summary` 阶段且无执行授权的调用。摘要输入只含摘要模板和已核实的来源。发送各批及使用摘要的目标调用前重新核对取消和监测状态。
 
-仓库设置 `development.context.summary_provider=local`，仅将工作台超预算时**新生成的历史摘要**交给[本机摘要模型](../models/local_summary.py)。分类、规划、开发、测试和审查仍走 Codex。预算内或复用合格摘要时不会初始化本机客户端。不会改变桌面 Codex 自身的对话压缩机制。
+仓库设置 `development.context.summary_provider=codex`，工作台超预算时由 Codex CLI 生成新历史摘要。显式改为 `local` 后可选用[本机摘要模型](../models/local_summary.py)。预算内或复用合格摘要时不会初始化本机客户端。不会改变桌面 Codex 自身的对话压缩机制。
 
 - [配置入口](../../backend/config/README.md)的 `get_assist_llm("summary")` 与网页摘要共用本机选型。开发流程独立复用 [create_ollama](../../backend/llm/ollama_client.py) 创建的 LangChain 客户端，关闭思考、云追踪、代理和缓存，最后一次使用后释放。业务 `open_llm` 会写业务日志，开发侧因此直接调用官方聊天模型，模型耗时沿用开发链回调。历史以转义后的 XML 作为一条用户消息，禁止工具和执行。
 - 生成前按本机窗口的六分之一限制输出和单版摘要，另留 256 个 Token 给聊天模板。输入按剩余窗口和开发预算的较小值限制 XML 的 UTF-8 字节数，使用同一套分批、拆分和原文回拼校验。该保守估算无法证明服务端实际容量。窗口不足、回执模型不符、结束原因不为 `stop` 或调用状态未知时停止，不自动改用 Codex 或重发。见[本机摘要模拟测试](../../tests/test_local_summary.py)。

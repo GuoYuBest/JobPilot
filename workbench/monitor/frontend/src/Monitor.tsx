@@ -33,6 +33,9 @@ import { useTaskRead } from './use-task-read'
 import type { Workflow } from './workflow'
 import mark from '../mark.svg'
 
+const ModelSettings = lazy(() => import('./ModelSettings').catch(() => ({
+  default: () => <main role="alert">系统设置加载失败，请刷新浏览器。</main>,
+})))
 const AssistPanel = lazy(() => import('./AssistPanel').catch(() => ({
   default: () => <main className="assist" role="alert">辅助任务页面加载失败，请刷新浏览器。</main>,
 })))
@@ -182,6 +185,7 @@ export function Monitor() {
   const monitorHref = requestHash(pinned ?? undefined) || '#'
   const [drawer, setDrawer] = useState(false)
   const [dark, setDark] = useState(readTheme)
+  const [modelVersion, setModelVersion] = useState('')
   const help = useRef<HTMLDialogElement>(null)
   const recentPause = traces[0]?.status === 'waiting_confirmation' ? traces[0].id : ''
   const refreshKey = [connection, traces.length, recentPause, data.workflows.size].join(':')
@@ -244,7 +248,7 @@ export function Monitor() {
         <b>JobPilot</b>
         <span className="divider" />
         <MainNavigation page={page} monitorHref={monitorHref} />
-        <ModelBadge trace={monitoring ? trace : traces[0]} connection={connection} />
+        <ModelBadge key={modelVersion} trace={monitoring ? trace : traces[0]} latest={!monitoring} connection={connection} />
         <div className={'connection ' + connection} aria-live="polite" title="监测台与日志服务的连接状态">
           <i />
           {connectionLabels[connection]}
@@ -287,6 +291,11 @@ export function Monitor() {
       <SectionNavigation page={page} monitorHref={monitorHref} />
       {view === 'planned' && <PlannedPanel page={page} monitorHref={monitorHref} />}
       {view === 'todos' && <TodoList />}
+      {view === 'settings' && (
+        <Suspense fallback={<main className="model-settings" role="status">正在加载系统设置…</main>}>
+          <ModelSettings onSaved={setModelVersion} />
+        </Suspense>
+      )}
       {view === 'assist' && (
         <Suspense fallback={<main className="assist" role="status">正在加载辅助任务…</main>}>
           <AssistPanel />

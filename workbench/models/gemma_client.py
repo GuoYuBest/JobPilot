@@ -1,6 +1,5 @@
 """工作台本机 Gemma 客户端与独立角色的单次调用。"""
 
-import re
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import Context
@@ -28,13 +27,8 @@ _clients: dict[LlmSettings, _Client] = {}
 
 
 def _require_gemma(settings: LlmSettings) -> str:
-    name = settings.require_ollama()
-    if (
-        not re.fullmatch(r"gemma\d*(?:\.\d+)?(?::[\w.-]+)?", name, re.ASCII | re.I)
-        or "cloud" in name.casefold()
-        or get_debug()
-        or get_verbose()
-    ):
+    name = settings.require_gemma()
+    if get_debug() or get_verbose():
         raise ValueError("仅允许关闭调试的本机 Gemma")
     return name
 

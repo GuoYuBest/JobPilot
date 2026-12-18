@@ -11,6 +11,16 @@
 - `monitor_events.py` 通过 Pydantic 严格校验时间戳、级别、请求编号、角色、工具类型及指标。复用角色枚举、开发日志的条目编号规则和[标签校验](../../logger/llm_log.py)。`message` 由事件对应的固定中文说明、已验证的摘要或操作标签、失败原因重建。文件中的原始文案、命令、路径、参数、堆栈及额外字段不会返回。
 - 运行监测与质量概览共用 [MonitorEvent](monitor_events.py) 的事件白名单。检索词提取、检索降级、语义与精排模型加载及评分、请求摘要保存失败只展示固定文案和已校验的事件字段。新增日志类型时须同步登记并验证实时窗口和历史读取。未知事件仍计入跳过数。
 
+## 模型设置
+
+[设置接口](model_settings_api.py)沿用[监测入口](monitor_api.py)的同源校验、耗时和错误响应。GET 和 POST 都要求唯一的 `Sec-Fetch-Site: same-origin`，POST 还要求同源 `Origin` 和 JSON。禁止查询参数。
+
+- `GET /api/model-settings` 返回 `{agent_provider, assistant_model, gemma_model, models, ollama_available, revision}`。主模型入口为 `codex` 或 `gemma`。辅助默认型号和本机 Gemma 型号可为 `null`。清单仅含本机对话模型。清单不可用时返回空数组和 `ollama_available=false`，保留原配置。
+- `POST /api/model-settings` 仅接收 `{agent_provider, assistant_model, revision}`。复用 [read_json_body](json_body.py) 限制 4 KiB 并拒绝重复字段。保存前重新核实清单，新选辅助型号或启用 Gemma 须在清单中。保留辅助型号时即使清单不可用也可切回 Codex。成功返回同结构和保存后的版本。不会更改授权、启动角色或自动切换模型。
+- 错误仅返回 `{detail}`。版本过期或写入冲突返回 409，输入或新选型号无效返回 422，无法读取配置、核实所需清单或保存时返回 503。
+
+复用[配置版本校验与原子保存](../../../backend/config/model_preferences.py)、Pydantic 和 [list_chat_models](../../../backend/llm/ollama_client.py)。LangChain 的提示、文档处理、检索、聊天模型和回调接口不负责本机清单或配置事务，此处不发起推理。见[隔离接口测试](../../../tests/test_model_settings_api.py)。
+
 ## 本机辅助任务
 
 [辅助接口](assist_api.py)只接收本机同源页面的请求。GET 和 POST 都需要唯一的 `Sec-Fetch-Site: same-origin`，不接受查询参数。POST 还需要同源 `Origin` 和 `Content-Type: application/json`。

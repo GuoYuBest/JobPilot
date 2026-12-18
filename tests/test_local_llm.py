@@ -23,7 +23,7 @@ from langchain_core.runnables import RunnableParallel, RunnablePassthrough
 from pydantic import BaseModel, ConfigDict, PrivateAttr
 
 from backend.config import LoggingSettings, Settings, load_settings
-from backend.llm import LlmOutputError, LlmUnavailableError, open_llm
+from backend.llm import LlmOutputError, LlmUnavailableError, list_chat_models, open_llm
 from backend.logger import configure_logging, request_context, shutdown_logging
 
 _URL = "http://127.0.0.1:11434"
@@ -34,6 +34,70 @@ _DONE = {
     "eval_duration": 3_000_000,
 }
 _USAGE: UsageMetadata = {"input_tokens": 15, "output_tokens": 8, "total_tokens": 23}
+
+
+def test_list_only_local_chat_models_without_inference() -> None:
+    llm = Settings.model_validate({"llm": {"base_url": _URL}}).llm
+    tags = [
+        {"name": "demo:3b", "size": 100},
+        {"name": "demo:3b", "size": 100},
+        {"name": "demo:cloud", "size": 101},
+        {"name": "remote", "size": 101, "remote_host": "https://example.invalid"},
+        {"name": "vector", "size": 102},
+        {"name": "alias", "size": 103},
+    ]
+    with (
+        patch("backend.llm.ollama_client.get_local_llm", return_value=llm),
+        patch("httpx.Client") as factory,
+    ):
+        client = factory.return_value.__enter__.return_value
+        client.get.return_value.raise_for_status.return_value.content = json.dumps({"models": tags})
+        client.post.side_effect = [
+            httpx.Response(200, request=httpx.Request("POST", _URL), json=data)
+            for data in [
+                {"capabilities": ["completion", "tools"]},
+                {"capabilities": ["embedding"]},
+                {"capabilities": ["completion"], "remote_model": "remote"},
+            ]
+        ]
+        assert list_chat_models() == ["demo:3b"]
+        assert factory.call_args.kwargs["trust_env"] is False
+        assert factory.call_args.kwargs["follow_redirects"] is False
+        client.get.assert_called_once_with("/api/tags")
+        assert [call.args for call in client.post.call_args_list] == [("/api/show",)] * 3
+        assert [call.kwargs["json"]["model"] for call in client.post.call_args_list] == [
+            "demo:3b",
+            "vector",
+            "alias",
+        ]
+
+
+def test_ollama_catalog_distinguishes_empty_from_unavailable() -> None:
+    llm = Settings.model_validate({"llm": {"base_url": _URL}}).llm
+    with (
+        patch("backend.llm.ollama_client.get_local_llm", return_value=llm) as get_local,
+        patch("httpx.Client") as factory,
+    ):
+        client = factory.return_value.__enter__.return_value
+        client.get.return_value.raise_for_status.return_value.content = b'{"models":[]}'
+        assert list_chat_models() == []
+        with (
+            patch("backend.llm.ollama_client.monotonic", side_effect=[0, 7]),
+            pytest.raises(LlmUnavailableError, match="超时"),
+        ):
+            list_chat_models()
+        client.get.return_value.raise_for_status.return_value.content = b"{}"
+        with pytest.raises(LlmUnavailableError):
+            list_chat_models()
+        client.get.side_effect = httpx.ConnectError("private")
+        with pytest.raises(LlmUnavailableError, match="Ollama"):
+            list_chat_models()
+        get_local.return_value = Settings.model_validate(
+            {"llm": {"base_url": "https://example.invalid"}}
+        ).llm
+        with pytest.raises(LlmUnavailableError):
+            list_chat_models()
+        assert factory.call_count == 4
 
 
 class _Answer(BaseModel):

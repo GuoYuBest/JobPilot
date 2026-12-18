@@ -96,16 +96,6 @@ def _get_service(settings: DevelopmentSettings) -> _DevelopmentService:
         return _service
 
 
-def _load_settings() -> DevelopmentSettings | None:
-    try:
-        settings = get_development_settings()
-        configure_llm_logging(settings.logging)
-        return settings
-    except (OSError, ValueError):
-        log_event("config.failed", "开发配置加载失败", level=logging.CRITICAL, exc_info=True)
-        return None
-
-
 @cache
 def development_build_id() -> str | None:
     """只标识宿主开发代码和角色提示词，不读取凭据、项目资料或用户配置。"""
@@ -240,15 +230,10 @@ def run_development(
     text: str | ChatRequest,
     *,
     execute: bool = False,
-    agent: AgentProvider = "codex",
+    agent: AgentProvider | None = None,
     test_targets: tuple[str, ...] = (),
 ) -> RouteResult:
     """仅供本机开发。对话中的执行任务通过本轮授权检查后自动编排。"""
-    if agent == "gemma" and isinstance(text, str) and not in_evaluation():
-        # 仅一次性本机请求脱离宿主的 LangChain 跟踪器。评测上下文必须保留并拒绝。
-        return Context().run(
-            _run_development, text, execute=execute, agent=agent, test_targets=test_targets
-        )
     return _run_development(text, execute=execute, agent=agent, test_targets=test_targets)
 
 
@@ -337,8 +322,51 @@ def _run_development(
     *,
     execute: bool,
     session: TaskSession | None = None,
-    agent: AgentProvider = "codex",
+    agent: AgentProvider | None = None,
     test_targets: tuple[str, ...] = (),
+) -> RouteResult:
+    started = perf_counter()
+    try:
+        settings = get_development_settings()
+        configure_llm_logging(settings.logging)
+    except (OSError, ValueError):
+        with request_context(session.request_id if session else None) as request_id:
+            log_event("config.failed", "开发配置加载失败", level=logging.CRITICAL, exc_info=True)
+            _log_request_end(None, "error", started)
+            return RouteResult(
+                status="error",
+                message="本次监测记录可能缺失。\n开发入口初始化失败，请检查配置和日志。",
+                request_id=request_id,
+                monitor_url=get_monitor_url(request_id),
+            )
+    if agent is None:
+        # 已保存的普通任务和 SWE 固定使用 Codex。GP 评测显式指定本轮后端。
+        agent = "codex" if session or in_evaluation() else settings.agent_provider
+    request = partial(
+        _run_request,
+        text,
+        started=started,
+        settings=settings,
+        execute=execute,
+        session=session,
+        agent=agent,
+        test_targets=test_targets,
+    )
+    if agent == "gemma" and isinstance(text, str) and not in_evaluation():
+        # 仅一次性本机请求脱离宿主的 LangChain 跟踪器。评测必须保留原上下文。
+        return Context().run(request)
+    return request()
+
+
+def _run_request(
+    text: str | ChatRequest,
+    *,
+    started: float,
+    settings: DevelopmentSettings,
+    execute: bool,
+    session: TaskSession | None,
+    agent: AgentProvider,
+    test_targets: tuple[str, ...],
 ) -> RouteResult:
     original_id = session.request_id if session else None
     with request_context(original_id) as request_id, tracing_context(enabled=False):
@@ -347,11 +375,9 @@ def _run_development(
                 "request.tracking.failed", "开发请求编号无效，已停止分派", level=logging.ERROR
             )
             return RouteResult(status="unavailable", message="未取得有效的 JobPilot 请求编号。")
-        started = perf_counter()
         result: RouteResult | None = None
         store: ContextStore | None = None
         try:
-            settings = _load_settings()
             is_gp = bind_gp_request(text, request_id, agent, execute=execute)
             if agent not in ("gemma", "codex"):
                 result = RouteResult(status="unavailable", message="不支持的 Agent。")
@@ -365,10 +391,6 @@ def _run_development(
                 result = RouteResult(
                     status="unavailable",
                     message="Gemma 测试需 1 至 8 个不同的 --test-target。",
-                )
-            elif settings is None:
-                result = RouteResult(
-                    status="error", message="开发入口初始化失败，请检查配置和日志。"
                 )
             else:
                 if isinstance(text, ChatRequest) and text.session_id is not None:

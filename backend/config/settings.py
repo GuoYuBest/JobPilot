@@ -58,6 +58,7 @@ type CodexModel = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
 ReasoningEffort = Literal["low", "medium", "high", "xhigh"]
 REASONING_EFFORTS: tuple[str, ...] = get_args(ReasoningEffort)
 AssistTask = Literal["intent", "requirements", "summary", "logs", "retrieval", "examples"]
+AgentProvider = Literal["codex", "gemma"]
 type LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 
@@ -141,8 +142,8 @@ class LlmSettings(ModelSettings):
     num_ctx: Count = 8192
     timeout_seconds: TimeoutSeconds = 120
 
-    def require_ollama(self) -> str:
-        """仅校验本机部署边界，模型是否就绪由实际调用确认。"""
+    def require_ollama_url(self) -> str:
+        """清单查询与推理共用本机部署边界。"""
         url = self.base_url
         if (
             url is None
@@ -156,15 +157,29 @@ class LlmSettings(ModelSettings):
             raise ValueError("llm.base_url 需要本机 Ollama 的 HTTP 根地址")
         if self.path is not None:
             raise ValueError("Ollama 不使用 llm.path，请留空")
+        return str(url)
+
+    def require_ollama(self) -> str:
+        """仅校验本机部署边界，模型是否就绪由实际调用确认。"""
+        self.require_ollama_url()
         return _local_model(self.model or "")
+
+    def require_gemma(self) -> str:
+        name = self.require_ollama()
+        if "cloud" in name.casefold() or not re.fullmatch(
+            r"gemma\d*(?:\.\d+)?(?::[\w.-]+)?", name, re.ASCII | re.I
+        ):
+            raise ValueError("请配置本机 Gemma")
+        return name
 
 
 type LocalModel = Annotated[str, AfterValidator(_local_model)]
 
 
 class AssistanceSettings(_Section):
-    """按任务覆盖本机模型。未单独设置时跟随 llm.model。"""
+    """按任务覆盖辅助模型。未设置辅助默认值时跟随 llm.model。"""
 
+    default_model: LocalModel | None = None
     intent: LocalModel | None = None
     requirements: LocalModel | None = None
     summary: LocalModel | None = None
@@ -181,9 +196,9 @@ class LocalModels(_Section):
     assistance: AssistanceSettings = Field(default_factory=AssistanceSettings)
 
     def for_task(self, task: AssistTask) -> LlmSettings:
-        if task not in AssistanceSettings.model_fields:
+        if task not in get_args(AssistTask):
             raise ValueError("未知辅助任务")
-        model = getattr(self.assistance, task)
+        model = getattr(self.assistance, task) or self.assistance.default_model
         llm = self.llm.model_copy(update={"model": model}) if model else self.llm
         llm.require_ollama()
         return llm
@@ -233,6 +248,7 @@ class DevelopmentSettings(_Section):
 
     enabled: StrictBool = False
     auto_route: StrictBool = False
+    agent_provider: AgentProvider = "codex"
     gemma_num_ctx: Annotated[Count, Field(ge=4096, le=131072)] = 32768
     project_retrieval: Literal["rules", "static", "gemma_code", "gemma", "hybrid", "rerank"] = (
         "rules"

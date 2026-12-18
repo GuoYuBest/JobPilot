@@ -1,0 +1,164 @@
+.model-settings {
+  grid-row: 3;
+  padding: clamp(24px, 5vh, 56px) max(28px, (100% - 930px) / 2) 36px;
+  gap: 22px;
+}
+.model-settings h1 {
+  font-size: 24px;
+}
+.model-settings h2 {
+  font-size: 16px;
+}
+.model-settings p {
+  margin: 5px 0 0;
+  color: var(--sub);
+  font-size: 13px;
+}
+.model-settings section {
+  padding: 26px 30px 28px;
+}
+.model-settings section + section,
+.settings-actions {
+  border-top: 1px solid var(--line);
+}
+.agent-choices {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 17px;
+}
+.agent-choices button {
+  padding: 19px 18px;
+  gap: 14px;
+  justify-content: flex-start;
+  align-items: flex-start;
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.agent-choices button:hover:enabled {
+  border-color: var(--ring);
+  background: var(--soft);
+}
+.agent-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  color: var(--sub);
+  background: var(--hover);
+  border-radius: 10px;
+}
+.agent-choices strong {
+  font-size: 15px;
+}
+.agent-choices code {
+  margin-left: 9px;
+  color: var(--sub);
+  font: 12px var(--mono);
+  overflow-wrap: anywhere;
+}
+.agent-choices small {
+  display: block;
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--sub);
+}
+.agent-selection {
+  margin: 2px 0 0 auto;
+  color: var(--border);
+}
+.agent-choices button[aria-pressed=true],
+.agent-choices button[aria-pressed=true]:hover {
+  border-color: var(--primary);
+  box-shadow: inset 0 0 0 .5px var(--primary);
+  background: var(--selected);
+}
+.agent-choices [aria-pressed=true] .agent-icon {
+  color: var(--primary);
+  background: var(--accent);
+}
+.agent-choices [aria-pressed=true] .agent-selection {
+  fill: var(--primary);
+  color: var(--card);
+}
+.model-availability,
+.settings-actions,
+.settings-actions span,
+.settings-message {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 13px;
+}
+.model-availability {
+  color: var(--sub);
+}
+.model-availability i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--green);
+  box-shadow: 0 0 0 3px var(--green-bg);
+}
+.model-settings select {
+  display: block;
+  margin-top: 17px;
+  width: calc(50% - 8px);
+  height: 42px;
+  padding: 0 11px;
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+.model-settings .model-warning {
+  color: var(--amber);
+}
+.model-warning i {
+  background: var(--amber);
+  box-shadow: 0 0 0 3px var(--amber-bg);
+}
+.model-settings select + p {
+  margin-top: 11px;
+}
+.settings-actions {
+  padding: 16px 30px;
+  background: var(--soft);
+  color: var(--sub);
+}
+.settings-actions span {
+  margin-right: auto;
+  overflow-wrap: anywhere;
+}
+.settings-actions span svg {
+  color: var(--green);
+}
+.settings-actions .danger-text svg {
+  color: inherit;
+}
+.settings-actions button {
+  height: 36px;
+  padding-inline: 16px;
+  flex: none;
+}
+.settings-save {
+  color: var(--card);
+  background: var(--primary);
+  border-radius: 7px;
+}
+.settings-save:enabled:hover {
+  filter: brightness(.93);
+}
+.model-settings :disabled {
+  cursor: not-allowed;
+}
+.model-settings button:disabled,
+.model-settings select:disabled {
+  opacity: .62;
+}
+.settings-message {
+  justify-content: center;
+  min-height: 180px;
+}

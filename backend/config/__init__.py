@@ -2,8 +2,15 @@
 
 from threading import Lock
 
+from .model_preferences import (
+    ModelPreferences,
+    ModelPreferencesConflictError,
+    read_model_preferences,
+    write_model_preferences,
+)
 from .settings import (
     REASONING_EFFORTS,
+    AgentProvider,
     AssistTask,
     DevelopmentContextSettings,
     DevelopmentLogSettings,
@@ -21,11 +28,14 @@ from .settings import (
 
 __all__ = [
     "REASONING_EFFORTS",
+    "AgentProvider",
     "AssistTask",
     "DevelopmentContextSettings",
     "DevelopmentLogSettings",
     "DevelopmentSettings",
     "LoggingSettings",
+    "ModelPreferences",
+    "ModelPreferencesConflictError",
     "ReasoningEffort",
     "ReasoningSettings",
     "Settings",
@@ -34,12 +44,41 @@ __all__ = [
     "get_local_llm",
     "get_settings",
     "load_settings",
+    "read_model_preferences",
+    "save_model_preferences",
 ]
 
 _lock = Lock()
 _active: Settings | None = None
 _development: DevelopmentSettings | None = None
 _local_models: LocalModels | None = None
+
+
+def save_model_preferences(
+    *, agent_provider: AgentProvider, assistant_model: str | None, revision: str
+) -> ModelPreferences:
+    """只替换模型偏好快照，已开始的调用继续持有原配置。"""
+    global _active, _development, _local_models
+    with _lock:
+        saved, default_model = write_model_preferences(
+            agent_provider=agent_provider, assistant_model=assistant_model, revision=revision
+        )
+        provider = {"agent_provider": saved.agent_provider}
+        default = {"default_model": default_model}
+        if _development is not None:
+            _development = _development.model_copy(update=provider)
+        if _active is not None:
+            _active = _active.model_copy(
+                update={
+                    "development": _active.development.model_copy(update=provider),
+                    "assistance": _active.assistance.model_copy(update=default),
+                }
+            )
+        if _local_models is not None:
+            _local_models = _local_models.model_copy(
+                update={"assistance": _local_models.assistance.model_copy(update=default)}
+            )
+        return saved
 
 
 def _get_local_models() -> LocalModels:

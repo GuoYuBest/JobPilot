@@ -14,7 +14,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tracers.context import collect_runs
 
-from backend.config import DevelopmentLogSettings, DevelopmentSettings
+from backend.config import DevelopmentLogSettings, DevelopmentSettings, get_development_settings
 from backend.config.settings import LlmSettings
 from workbench.agents import ROLE_REGISTRY, Role
 from workbench.logger import shutdown_llm_logging
@@ -86,15 +86,23 @@ def local(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Mock]:
             shutdown_llm_logging()
 
 
+def _use_gemma(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = get_development_settings().model_copy(update={"agent_provider": "gemma"})
+    monkeypatch.setattr("backend.config._development", settings)
+
+
 @pytest.mark.parametrize("role", list(Role))
-def test_read_only_loop_and_metrics(local: Mock, role: Role, tmp_path: Path) -> None:
+def test_read_only_loop_and_metrics(
+    local: Mock, role: Role, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_gemma(monkeypatch)
     local.invoke.side_effect = [
         _reply(_decision(role)),
         _reply(dict(action="read_batch", args={"items": ["sample.py"]})),
         _answer("模拟答复"),
     ]
     with collect_runs() as runs:
-        result = run_development("只读分析", agent="gemma")
+        result = run_development("只读分析")
     assert not runs.traced_runs
     assert (result.status, result.roles, result.message) == ("routed", (role,), "模拟答复")
     assert local.tool.call_args.args[2:] == (False, "read_batch", {"items": ["sample.py"]})
@@ -211,7 +219,49 @@ def test_budget_chat_and_bad_provider_stop_before_model(local: Mock) -> None:
     local.invoke.assert_not_called()
 
 
-def test_parallel_backends_share_role_without_crossing_requests(local: Mock) -> None:
+def test_gemma_default_does_not_grant_chat_or_execution(
+    local: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _use_gemma(monkeypatch)
+    assert run_development(ChatRequest(text="模拟")).status == "unavailable"
+    assert run_development("执行", execute=True).status == "unavailable"
+    assert run_development("只读", agent="").status == "unavailable"  # type: ignore[arg-type]
+    local.invoke.assert_not_called()
+
+
+def test_unreadable_defaults_do_not_start_an_agent(local: Mock) -> None:
+    with patch("workbench.workflow.entry.get_development_settings", side_effect=ValueError):
+        result = run_development("只读")
+    assert result.status == "error" and result.request_id and result.monitor_url
+    local.invoke.assert_not_called()
+
+
+def test_changed_preference_applies_only_to_next_request(
+    local: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    decision = _reply(_decision(Role.CODE_REVIEWER))
+    replies = iter([decision, AIMessage(content="原请求")])
+
+    def generate(*args: object, **kwargs: object) -> ChatResult:
+        message = next(replies)
+        if message is decision:
+            _use_gemma(monkeypatch)
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+    local.invoke.side_effect = [decision, _answer("新请求")]
+    with patch.object(CodexChatModel, "_generate", side_effect=generate):
+        assert run_development("首次审查").message == "原请求"
+        local.invoke.assert_not_called()
+        assert run_development("再次审查").message == "新请求"
+    assert local.invoke.call_count == 2
+
+
+@pytest.mark.parametrize("gemma_default", [False, True])
+def test_parallel_backends_share_role_without_crossing_requests(
+    local: Mock, monkeypatch: pytest.MonkeyPatch, gemma_default: bool
+) -> None:
+    if gemma_default:
+        _use_gemma(monkeypatch)
     barrier = Barrier(2, timeout=10)
     decision = _decision(Role.BACKEND_DEVELOPER)
 
@@ -230,16 +280,23 @@ def test_parallel_backends_share_role_without_crossing_requests(local: Mock) -> 
         patch.object(CodexChatModel, "_generate", side_effect=generate),
         ThreadPoolExecutor(2) as workers,
     ):
-        first = workers.submit(run_development, "默认请求")
-        second = workers.submit(run_development, "本机请求", agent="gemma")
+        first = workers.submit(
+            run_development, "远端请求", agent="codex" if gemma_default else None
+        )
+        second = workers.submit(
+            run_development, "本机请求", agent=None if gemma_default else "gemma"
+        )
         assert first.result().message == "模拟默认"
         assert second.result().message == "模拟本机"
         assert first.result().request_id != second.result().request_id
 
 
-def test_cli_selection(local: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("arguments", [[], ["--agent", "gemma"]])
+def test_cli_selection(local: Mock, monkeypatch: pytest.MonkeyPatch, arguments: list[str]) -> None:
+    if not arguments:
+        _use_gemma(monkeypatch)
     local.invoke.side_effect = [_reply(_decision(Role.CODE_REVIEWER)), _answer("只读结论")]
-    monkeypatch.setattr(sys, "argv", ["workflow", "--agent", "gemma"])
+    monkeypatch.setattr(sys, "argv", ["workflow", *arguments])
     output = io.BytesIO()
     monkeypatch.setattr(sys, "stdin", Mock(buffer=io.BytesIO(b"review")))
     monkeypatch.setattr(sys, "stdout", Mock(buffer=output))

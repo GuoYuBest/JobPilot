@@ -71,6 +71,7 @@ def test_development_defaults_are_disabled_for_old_configs(tmp_path: Path) -> No
     )
     assert not settings.development.enabled
     assert not settings.development.auto_route
+    assert settings.development.agent_provider == "codex"
     assert settings.development.project_retrieval == "rules"
     assert not settings.development.allow_writes
     assert settings.development.intent_model is None
@@ -159,7 +160,7 @@ def test_repository_development_context_budget() -> None:
     context = load_development_settings().context
     assert context == DevelopmentContextSettings(
         enabled=True,
-        summary_provider="local",
+        summary_provider="codex",
         budget_tokens=100_000,
         target_tokens=20_000,
         summary_max_tokens=3_000,
@@ -167,6 +168,66 @@ def test_repository_development_context_budget() -> None:
     assert not context.should_summarize(99_999)
     assert not context.should_summarize(100_000)
     assert context.should_summarize(100_001)
+
+
+def test_model_preferences_persist_and_update_new_calls_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _write_settings(
+        tmp_path,
+        {
+            "development": {"enabled": True},
+            "llm": {"model": "gemma4:12b", "base_url": "http://127.0.0.1:11434"},
+            "assistance": {"summary": "custom:1b"},
+            "jobs": {"path": "相对路径"},
+        },
+    )
+    monkeypatch.setattr("backend.config.settings._DEFAULT_FILE", source)
+    monkeypatch.setattr(config, "_active", None)
+    monkeypatch.setattr(config, "_development", None)
+    monkeypatch.setattr(config, "_local_models", None)
+    before = config.read_model_preferences()
+    original = config.get_development_settings()
+    local = config.get_assist_llm("intent")
+    monkeypatch.setattr(config, "_active", load_settings(source))
+    assert before.agent_provider == "codex" and before.assistant_model == before.gemma_model
+    switched = config.save_model_preferences(
+        agent_provider="gemma", assistant_model=before.assistant_model, revision=before.revision
+    )
+    assert config.get_settings() == load_settings(source)
+    assert config.get_settings().assistance.default_model is None
+    assert config.get_assist_llm("intent") is local
+    saved = config.save_model_preferences(
+        agent_provider="gemma", assistant_model="demo:3b", revision=switched.revision
+    )
+    assert saved == config.read_model_preferences()
+    assert saved.revision != before.revision
+    assert original.agent_provider == "codex" and local.model == "gemma4:12b"
+    assert get_development_settings().agent_provider == "gemma"
+    assert get_development_settings() == load_development_settings()
+    assert config.get_local_llm().model == "gemma4:12b"
+    assert config.get_assist_llm("intent").model == "demo:3b"
+    assert config.get_assist_llm("summary").model == "custom:1b"
+    assert config.get_settings() == load_settings(source)
+    assert json.loads(source.read_bytes())["jobs"]["path"] == "相对路径"
+    with pytest.raises(config.ModelPreferencesConflictError):
+        config.save_model_preferences(
+            agent_provider="codex", assistant_model="demo:3b", revision=before.revision
+        )
+    with patch.object(Path, "replace", side_effect=PermissionError), pytest.raises(PermissionError):
+        config.save_model_preferences(
+            agent_provider="codex", assistant_model="demo:3b", revision=saved.revision
+        )
+    assert list(tmp_path.iterdir()) == [source]
+    assert config.read_model_preferences() == saved
+    assert get_development_settings().agent_provider == "gemma"
+
+
+def test_model_preferences_reject_unknown_provider_and_cloud() -> None:
+    with pytest.raises(ValueError):
+        DevelopmentSettings.model_validate({"agent_provider": "unknown"})
+    with pytest.raises(ValueError):
+        Settings.model_validate({"assistance": {"default_model": "demo:cloud"}})
 
 
 def test_development_context_budget_threshold(tmp_path: Path) -> None:

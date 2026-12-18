@@ -4,7 +4,7 @@ import { modelName, modelRequest } from './labels'
 import type { Trace } from './trace'
 import { useTaskRead } from './use-task-read'
 
-export function ModelBadge({ trace, connection }: { trace?: Trace; connection: string }) {
+export function ModelBadge({ trace, connection, latest }: { trace?: Trace; connection: string; latest: boolean }) {
   const event = trace && modelRequest(trace.events)
   const model = modelName(event)
   const codex = event?.event.startsWith('codex.')
@@ -16,7 +16,8 @@ export function ModelBadge({ trace, connection }: { trace?: Trace; connection: s
   const helpers = local && !gemma ? new Set(Object.values(local.models)) : undefined
   const helper = helpers?.size === 1 ? local?.models.intent : undefined
   const name = model ?? local?.agent_model ?? helper
-  const source = model ? event?.model_source === 'configured' ? 'Codex 配置' : '请求模型'
+  const source = model ? event?.model_source === 'configured' ? (latest ? '最近请求配置' : 'Codex 配置')
+    : latest ? '最近请求' : '请求模型'
     : local?.agent_model ? '本机配置' : helper ? '辅助配置' : ''
   const missing = codex ? 'Codex · 型号未记录' : gemma ? 'Gemma · 型号未记录'
     : trace ? '模型未记录' : '暂无模型记录'

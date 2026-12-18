@@ -8,6 +8,8 @@
 
 Gemma 4 12B 用于[辅助任务](../../workbench/monitor/README.md#辅助任务)和[答题评测](../../workbench/monitor/README.md#本机三模型对比)。各类辅助任务可以[单独指定模型](../config/README.md#本地辅助任务)。网页使用 `open_llm` 的结构化调用。超预算历史摘要复用 `create_ollama` 与原有开发日志、摘要版本和分段机制。配置预览和客户端共用 `LlmSettings.require_ollama` 校验。代码编写、修改、测试和审查由 Codex 完成，模型建议不构成执行授权。
 
+[系统设置](../../workbench/monitor/README.md#系统设置)通过 `list_chat_models()` 读取本机 Ollama 的 `/api/tags` 和 `/api/show`，仅展示支持 `completion` 的本地模型。LangChain 的聊天接口不提供本机清单，锁定的 Ollama SDK 清单类型未保留远端来源字段，因此沿用项目的 HTTPX 客户端方案，关闭环境代理和重定向，核对来源及能力。空清单和服务故障分别返回空列表和 `LlmUnavailableError`。这个操作不发起推理。
+
 配置读取和客户端创建均不探测模型。首次调用才向 Ollama 请求推理，服务可能在此时加载权重。网页辅助使用 `invoke_structured(..., verify_model=True)` 核对 Ollama 回执中的模型名，缺失或不一致时丢弃结果。这只能核实名称，无法验证权重内容。应用可保持外层上下文，重叠使用相同 `settings.llm` 时共享客户端。不同配置同时使用会抛出 `RuntimeError`。最后一个使用者退出时等待当前推理或流读取结束，关闭连接池并使旧句柄失效。权重在显存中保留多久由 Ollama 服务管理。
 
 ## 调用示例

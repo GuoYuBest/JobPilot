@@ -121,7 +121,9 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 '请后端工程师只读分析 workbench/context/context_compression.py 的 estimate_tokens，先用 read_batch 读取该函数。' | uv run --locked python -m workbench.workflow --agent gemma
 ```
 
-Python 使用 `run_development(text, agent="gemma")`，返回同一份 `RouteResult`。宿主未指定或显式选 `--agent codex` 时沿用 Codex。模型选择与授权独立。Gemma 使用本机 Ollama 推理、静态检索和已有的 Codex CLI 沙箱工具，需要本机可用的沙箱、开发监测、`development.enabled` 及 `standard_tools`。模型或工具不可用时停止，不自动改用其他模型。
+普通新请求在入口读取一次 [`development.agent_provider`](../../backend/config/README.md)，默认值为 `codex`。命令行 `--agent codex`、`--agent gemma` 或 Python `run_development(text, agent="gemma")` 的显式选择只覆盖本次请求。分类和角色共用已有的 `agent_session` 与 LangChain `AgentModel`，切换偏好不改变进行中的请求。原有 Codex 任务恢复时仍核验原任务和本次授权。SWE 独立副本使用 Codex，GP 按评测指定的后端运行。
+
+模型选择与授权独立。Gemma 使用本机 Ollama 推理、静态检索和已有的 Codex CLI 沙箱工具，需要本机可用的沙箱、开发监测、`development.enabled` 及 `standard_tools`。默认选中 Gemma 后，`--chat` 或 Python `ChatRequest` 仍会被拒绝。范围不支持、模型或工具不可用时停止，不自动切换后端。Python 入口仍返回 `RouteResult`。
 
 五个角色都可以在职责内讨论和起草。仅在明确授权单独测试时，宿主追加 `--execute --test-target tests/test_example.py::test_one`，以本次实际授权的文件或节点替换示例。可重复指定 1 至 8 个不同目标，Python 使用 `execute=True, test_targets=("tests/test_example.py::test_one",)`。工具只接受清单内尚未运行的目标，全部通过才能报完成。仍须 `allow_writes`、执行意图和测试角色同时成立。拒绝开发写入和混合执行。按 `request_id` 核对监测事件、实际测试范围和回执。手动 Gemma 请求只保留监测记录和非空摘要，不产生可恢复的开发计划。暂不接入 `--chat`、任务恢复和 SWE 评测，不改变 `auto_route`。
 

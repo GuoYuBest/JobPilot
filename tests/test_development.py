@@ -615,7 +615,10 @@ def test_first_read_plan_uses_only_current_visible_handoffs(
 def test_workbench_native_tools_are_scoped_to_roles(
     cli: Mock, monkeypatch: pytest.MonkeyPatch, evaluation: bool
 ) -> None:
-    settings = get_development_settings().model_copy(update={"standard_tools": True})
+    # 普通工作台偏好不改变 SWE 独立副本中绑定的 Codex。
+    settings = get_development_settings().model_copy(
+        update={"standard_tools": True, "agent_provider": "gemma" if evaluation else "codex"}
+    )
     monkeypatch.setattr("backend.config._development", settings)
     _set_replies(
         cli,
@@ -3594,7 +3597,11 @@ def test_chat_stops_before_breakdown_for_unresolved_document(
 
 @pytest.mark.parametrize("stage", ["intent", "document"])
 def test_resume_clarification_uses_one_request_and_fresh_authorization(
-    cli: Mock, tmp_path: Path, stage: str, capsys: pytest.CaptureFixture[str]
+    cli: Mock,
+    tmp_path: Path,
+    stage: str,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     question = "private-question 哪个接口？"
     answer = "private-answer 岗位接口"
@@ -3612,6 +3619,9 @@ def test_resume_clarification_uses_one_request_and_fresh_authorization(
     task = get_development_task(first.request_id)
     assert task and task.state.phase == stage and task.state.question == question
     assert task.state.status == "waiting_confirmation" and task.request == chat
+    # 新请求的默认后端切换后，原任务仍按原授权链和 Codex 继续。
+    settings = get_development_settings().model_copy(update={"agent_provider": "gemma"})
+    monkeypatch.setattr("backend.config._development", settings)
     cli.reset_mock()
     for revision, reply, execute in (
         (task.revision, answer, False),

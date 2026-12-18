@@ -664,6 +664,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "huggingface-hub" },
     { name = "langchain" },
     { name = "langchain-core" },
@@ -684,7 +685,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "mypy" },
     { name = "pytest" },
     { name = "ruff" },
@@ -694,6 +694,7 @@ dev = [
 requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.15,<5" },
     { name = "fastapi", specifier = ">=0.135,<1" },
+    { name = "httpx", specifier = ">=0.28,<1" },
     { name = "huggingface-hub", specifier = ">=1.0,<3" },
     { name = "langchain", specifier = ">=1.7,<2" },
     { name = "langchain-core", specifier = ">=1.0,<2" },
@@ -714,7 +715,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx", specifier = ">=0.28,<1" },
     { name = "mypy", specifier = ">=1.18,<3" },
     { name = "pytest", specifier = ">=8,<10" },
     { name = "ruff", specifier = ">=0.14,<1" },

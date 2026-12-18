@@ -5,7 +5,7 @@ import {
 } from 'lucide-react'
 
 type LivePage = {
-  view: 'todos' | 'assist' | 'monitor' | 'overview' | 'questions' | 'quiz' | 'swe' | 'experiments' | 'compare'
+  view: 'todos' | 'assist' | 'monitor' | 'overview' | 'questions' | 'quiz' | 'swe' | 'experiments' | 'compare' | 'settings'
   href: string
   label: string
 }
@@ -76,7 +76,7 @@ const sections: Section[] = [
     ],
   },
 ]
-const settings = planned('#settings', '系统设置', '管理工作台的本地服务和运行偏好。当前可在右上角切换浅色和深色主题。')
+const settings: LivePage = { href: '#settings', view: 'settings', label: '系统设置' }
 const pages = [...sections.flatMap(section => section.pages), settings]
 
 export function currentPage(): Page {
@@ -103,7 +103,7 @@ export function MainNavigation({ page, monitorHref }: NavProps) {
 
 export function SettingsLink({ page }: { page: Page }) {
   return <a className="icon-button settings-link" href={settings.href}
-    aria-current={page === settings ? 'page' : undefined} aria-label="设置" title="系统设置（规划中）">
+    aria-current={page === settings ? 'page' : undefined} aria-label="设置" title={settings.label}>
     <Settings />
   </a>
 }

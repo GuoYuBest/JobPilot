@@ -37,6 +37,7 @@
     "timeout_seconds": 120
   },
   "assistance": {
+    "default_model": "gemma4:12b",
     "intent": null,
     "requirements": null,
     "summary": null,
@@ -47,7 +48,8 @@
   "development": {
     "enabled": true,
     "auto_route": false,
-    "project_retrieval": "gemma_code",
+    "agent_provider": "codex",
+    "project_retrieval": "static",
     "standard_tools": true,
     "codex_executable": "codex",
     "intent_model": null,
@@ -58,7 +60,7 @@
     "allow_writes": true,
     "context": {
       "enabled": true,
-      "summary_provider": "local",
+      "summary_provider": "codex",
       "budget_tokens": 100000,
       "target_tokens": 20000,
       "summary_max_tokens": 3000
