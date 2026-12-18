@@ -1,8 +1,18 @@
-"""没有指定文件时，只有明确的代码任务才启用宿主预检索。"""
+"""识别代码查询及明确的范围限制。路径仍须由宿主按清单核准。"""
 
 import re
 
 from core.roles.code_search import _LIST_HEADER, _NO_EXCERPTS, _READ_LIMIT, _RESTRICTED
+
+from .routes import route_mentions, strip_routes
+
+SOURCE_PATH = re.compile(
+    r"(?<![\w./:\\-])(?:[\w-]+/)*[\w.-]+\.(?:py|tsx?)(?![\w./\\-])", re.ASCII | re.I
+)
+_WORKBENCH_PATH = re.compile(
+    r"(?:core/monitor/frontend/src/(?:[\w-]+/)*)?[\w.-]+\.tsx?|core/(?:\w+/)*\w+\.py",
+    re.ASCII,
+)
 
 _CODE_TASK = re.compile(
     r"定位|查找|找出|实现|新增|增加|修复|修改|优化|重构|调试|校验|接口|调用方|定义|"
@@ -32,9 +42,15 @@ def named_targets(task: str) -> set[str]:
     }
 
 
-def can_discover(task: str) -> bool:
+def can_discover(task: str, *, with_paths: bool = False) -> bool:
     """只能收窄已有读取权限，不能用任务里的路径扩大范围。"""
-    return bool(_CODE_TASK.search(task)) and not any(
-        pattern.search(task)
+    remainder = strip_routes(task)
+    if with_paths:
+        paths = SOURCE_PATH.findall(remainder)
+        if not 1 <= len(paths) <= 4 or not all(_WORKBENCH_PATH.fullmatch(p) for p in paths):
+            return False
+        remainder = SOURCE_PATH.sub(" ", remainder)
+    return bool(_CODE_TASK.search(task) or route_mentions(task)) and not any(
+        pattern.search(remainder)
         for pattern in (_NARROW, _READ_LIMIT, _LIST_HEADER, _RESTRICTED, _NO_EXCERPTS)
     )

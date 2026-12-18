@@ -1,0 +1,11 @@
+{
+  "extends": "../../core/monitor/frontend/tsconfig.json",
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "verbatimModuleSyntax": true,
+    "typeRoots": ["../../core/monitor/frontend/node_modules/@types"],
+    "types": ["node"]
+  },
+  "include": ["typescript-index.ts"]
+}

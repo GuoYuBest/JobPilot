@@ -38,6 +38,8 @@ class Match:
     line: int
     end: int
     relation: str
+    is_interface: bool = False
+    endpoints: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

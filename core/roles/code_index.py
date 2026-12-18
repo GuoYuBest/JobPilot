@@ -2,6 +2,7 @@
 
 import ast
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from importlib.util import resolve_name
 
@@ -139,7 +140,11 @@ def _references(node: Definition, key: str, bindings: dict[str, str]) -> tuple[s
 
 
 def parse_symbols(
-    path: str, source: str, *, duplicates: set[str] | None = None
+    path: str,
+    source: str,
+    *,
+    duplicates: set[str] | None = None,
+    on_tree: Callable[[str, ast.Module], None] | None = None,
 ) -> dict[str, Symbol]:
     """按相对路径和限定名建索引。保留装饰器，排除重复定义及其成员。"""
     source = source.replace("\r\n", "\n").replace("\r", "\n")
@@ -191,4 +196,6 @@ def parse_symbols(
         )
         if refs != entry.refs:
             result[key] = replace(entry, refs=refs, calls=entry.calls & refs)
+    if on_tree is not None:
+        on_tree(path, tree)
     return result

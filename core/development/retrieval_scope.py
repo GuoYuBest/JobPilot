@@ -1,4 +1,4 @@
-"""受监测角色与离线评测共用的只读 Python 快照范围。"""
+"""从标准工具的已跟踪源码清单提取工作台前后端快照。"""
 
 import logging
 import re
@@ -8,30 +8,54 @@ from time import perf_counter
 
 from core.file_snapshot import read_snapshot
 from core.logger import log_event
+from core.roles.code_search import _SOURCE as _ROLE_SOURCE
 from core.roles.project_ranking import _scope
 from core.roles.role_prompts import Role
 from workbench.retrieval import CodeRetriever, RetrievalRequest, RetrievalResult
-from workbench.retrieval.query import can_discover
+from workbench.retrieval.query import SOURCE_PATH, can_discover
 
-from .tool_scope import PRIVATE_KEY, ToolError, list_sources
+from .tool_scope import PRIVATE_KEY, ToolError, list_sources, source_scope
 
 _SOURCE = re.compile(r"(?:core/(?:[A-Za-z_]\w*/)*|tests/test_)[A-Za-z_]\w*\.py", re.ASCII)
+_FRONTEND = re.compile(r"core/monitor/frontend/src/(?:[\w-]+/)*[\w.-]+\.tsx?", re.ASCII)
+_GAPS = {
+    "caller": "直接调用方",
+    "definition": "目标定义",
+    "test": "相关测试用例",
+    "interface": "接口或参数类型",
+    "unique_definition": "同名或多处定义",
+    "http_method": "HTTP 方法或路径歧义",
+    "typescript": "前端索引不可用或文件解析失败",
+    "unparsed": "未解析文件",
+    "index": "索引异常",
+    "truncated": "候选超出预算",
+}
 
 
-def load_sources(root: Path) -> dict[str, str]:
-    """从宿主清单取工作台和公开测试，任务文本、导入和模型均不能指定路径。"""
-    sources: dict[str, str] = {}
-    size = 0
+def _catalog(root: Path, include_frontend: bool) -> list[str]:
+    approved = []
     for name in list_sources(root, tracked_only=True):
         stem = Path(name).stem.lower()
         if (
-            not _SOURCE.fullmatch(name)
-            or "swe" in stem.split("_")
+            "hidden" in name.lower()
             or "code_cases" in stem
-            or "hidden" in stem
-            or (re.search(r"(?:^|_)eval", stem) and stem not in {"quiz_eval", "test_quiz_eval"})
+            or re.search(r"(?:^|[._-])swe(?:[._-]|$)", stem)
         ):
             continue
+        if include_frontend and _FRONTEND.fullmatch(name):
+            approved.append(name)
+        elif _SOURCE.fullmatch(name) and (
+            not re.search(r"(?:^|_)eval", stem) or stem in {"quiz_eval", "test_quiz_eval"}
+        ):
+            approved.append(name)
+    return approved
+
+
+def load_sources(root: Path, *, include_frontend: bool = True) -> dict[str, str]:
+    """文件只来自经工具范围、Git 状态与文件身份核实后的清单。"""
+    sources: dict[str, str] = {}
+    size = 0
+    for name in _catalog(root, include_frontend):
         raw = read_snapshot(root / name, 256 * 1024)
         size += len(raw)
         if size > 8 * 1024 * 1024 or len(sources) >= 512:
@@ -49,20 +73,43 @@ def _fingerprint(root: Path, sources: dict[str, str]) -> bytes:
     return digest.digest()
 
 
-def _describe(result: RetrievalResult) -> str:
+def _describe(result: RetrievalResult, budget: int) -> str:
+    frontend = sum(p.endswith((".ts", ".tsx")) for p in result.searched)
     summary = (
-        f"【预检索线索】core 与公开测试中 {len(result.searched)} 份 Python 文件，"
+        f"【预检索线索】工作台与公开测试，Python {len(result.searched) - frontend} 份，"
+        f"TS/TSX {frontend} 份，"
         f"状态 {result.status}。仅供核实，不改变权限。"
     )
     if result.needs_codex:
-        summary += "请按本角色权限补查：" + "、".join(result.missing) + "。"
-    rows = [
-        f"{m.relation} {m.name} L{m.line}-{m.end}" for m in result.matches if len(m.name) <= 150
-    ]
-    return "\n".join([summary, *rows])
+        summary += "请按本角色权限补查：" + "、".join(_GAPS[k] for k in result.missing) + "。"
+    notice = "部分坐标或接口已省略，请按权限补查。"
+    rows = [summary]
+    remaining = budget - len(summary) - len(notice) - 1
+    omitted = False
+    for match in result.matches:
+        row = f"{match.relation} {match.name} L{match.line}-{match.end}"
+        if match.is_interface:
+            row += " [接口]"
+        if len(row) + 1 > remaining:
+            omitted = True
+            continue
+        remaining -= len(row) + 1
+        rows.append(row)
+        for endpoint in match.endpoints:
+            if len(endpoint) + 1 <= remaining:
+                rows[-1] += " " + endpoint
+                remaining -= len(endpoint) + 1
+            else:
+                omitted = True
+    if omitted:
+        rows.append(notice)
+    return "\n".join(rows)
 
 
-def discover_code(root: Path, phase: str | None, role: Role | None) -> str:
+def discover_code(
+    root: Path, phase: str | None, role: Role | None, *, budget: int = 1600,
+    has_candidates: bool = False,
+) -> str:
     """仅由已受监测的标准工具角色调用。按调度复用坐标，重新核对可读清单与内容。"""
     ranking = _scope.get()
     if (
@@ -70,22 +117,46 @@ def discover_code(root: Path, phase: str | None, role: Role | None) -> str:
         or ranking.mode not in ("static", "gemma_code")
         or not isinstance(role, Role)
         or phase not in ("document", "task", "test", "review", "repair")
-        or not can_discover(ranking.text)
     ):
+        return ""
+    paths = SOURCE_PATH.findall(ranking.text.replace("\\", "/"))
+    if paths:
+        if not has_candidates and not all(
+            _ROLE_SOURCE.fullmatch(p) or p.endswith((".ts", ".tsx")) for p in paths
+        ):
+            return ""
+        if not can_discover(ranking.text.replace("\\", "/"), with_paths=True):
+            return ""
+    elif not can_discover(ranking.text):
         return ""
     start = perf_counter()
     with ranking.lock:
         try:
-            sources = load_sources(root)
+            with source_scope():
+                if paths:
+                    approved = set(_catalog(root, True))
+                    filenames = {p.rpartition("/")[2] for p in approved}
+                    if any(path not in approved and path not in filenames for path in paths):
+                        return "点名文件未通过工作台预检索范围核验，请按原权限核实。"
+                sources = load_sources(root)
+                if paths and any(
+                    not any(name == p or name.endswith("/" + p) for name in sources)
+                    for p in paths
+                ):
+                    return "点名文件无法取得可读快照，请按原权限核实。"
             stamp = _fingerprint(root, sources)
             previous = ranking.discovery
             if previous and previous[0] == stamp:
-                return _describe(previous[1])
+                return _describe(previous[1], budget)
             request = RetrievalRequest(
                 role=role.value,
                 task=ranking.text,
                 scope=tuple(sources),
-                use_gemma=ranking.mode == "gemma_code" and previous is None,
+                use_gemma=(
+                    ranking.mode == "gemma_code"
+                    and previous is None
+                    and ranking.code_selection is None
+                ),
             )
             result = CodeRetriever(sources).retrieve(request)
             if _fingerprint(root, load_sources(root)) != stamp:
@@ -123,4 +194,4 @@ def discover_code(root: Path, phase: str | None, role: Role | None) -> str:
                 "已提供代码坐标",
                 elapsed_ms=elapsed,
             )
-        return _describe(result)
+        return _describe(result, budget)

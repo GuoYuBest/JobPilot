@@ -73,12 +73,14 @@ def build_source_context(
 ) -> str:
     """只使用本次定位选中的符号，重新核验清单与文件内容。失败保留原坐标核查路径。"""
     candidates, changes = current_source_plan(root, phase)
+    evidence = discover_code(
+        root, phase, role, budget=750 if candidates else 1600, has_candidates=bool(candidates)
+    )
     if not candidates:
-        evidence = discover_code(root, phase, role)
         plan = plan_reads(phase, locations, frozenset(), ())
         return "\n".join(filter(None, (evidence, plan)))[:_LIMIT]
-    parts = [_NOTICE]
-    remaining = _LIMIT - len(_NOTICE) - PLAN_LIMIT - 1
+    parts = [evidence, _NOTICE] if evidence else [_NOTICE]
+    remaining = _LIMIT - len("\n".join(parts)) - PLAN_LIMIT - 1
     verified: set[str] = set()
     covered: set[str] = set()
     shown: list[str] = []
@@ -109,7 +111,7 @@ def build_source_context(
         return ""
     hint = plan_reads(phase, locations, frozenset(covered), tuple(shown))
     if not shown:
-        return hint
+        return "\n".join(filter(None, (evidence, hint)))
     if hint:
         parts.append(hint)
     return "\n".join(parts)

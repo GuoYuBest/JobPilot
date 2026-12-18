@@ -16,6 +16,6 @@
 
 ## 已接入的代码检索
 
-[标准工具宿主](../core/development/retrieval_scope.py)负责文件授权、快照核对与调度内复用。[检索模块](retrieval/README.md)仅处理传入的源码快照。它复用现有工作台的静态索引、排序和本机模型客户端。角色只收到位置、范围说明和补查提示。显式源码路径沿用[原定位流程](../core/roles/code_search.py)。
+[标准工具宿主](../core/development/retrieval_scope.py)负责文件授权、快照核对与调度内复用。[检索模块](retrieval/README.md)仅处理传入的源码快照。它复用 Python 静态索引、排序和本机模型客户端，用宿主 TypeScript 编译器解析前端快照，按 HTTP 方法与路径关联处理器、调用方和相关测试。角色收到坐标、接口与待核实项，点名 Python 文件时保留[原定位流程](../core/roles/code_search.py)的有限片段。
 
 [pytest 与 mypy 配置](../pyproject.toml)和 [Ruff 检查命令](../tests/README.md)覆盖新目录。[标准工具](../core/development/tool_scope.py)仍按原清单读取项目，未向角色开放 `workbench/` 中的实现、题库或答案。

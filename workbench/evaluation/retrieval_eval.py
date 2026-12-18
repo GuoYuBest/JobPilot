@@ -16,8 +16,9 @@ from core.development.retrieval_scope import load_sources
 from core.file_snapshot import read_snapshot
 from core.monitor.code_cases import Search
 from core.monitor.code_eval import _summary
-from core.roles.code_index import Symbol, parse_symbols
+from core.roles.code_index import Symbol
 from workbench.retrieval import CodeRetriever, RetrievalRequest, RetrievalResult
+from workbench.retrieval.index import SourceIndex
 from workbench.retrieval.query import can_discover
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -141,8 +142,11 @@ def main() -> None:
     parser.add_argument("--gemma", action="store_true", help="静态组后再运行本机模型辅助组")
     args = parser.parse_args()
     raw = read_snapshot(_BANK, 128 * 1024)
-    sources = load_sources(_ROOT)
-    symbols = {k: v for p, text in sources.items() for k, v in parse_symbols(p, text).items()}
+    sources = load_sources(_ROOT, include_frontend=False)
+    index = SourceIndex(sources)
+    if index.errors:
+        raise ValueError("题库源码快照存在未解析文件")
+    symbols = index.symbols
     cases = validate_cases(raw, symbols)
     report = {
         "head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=_ROOT).decode().strip(),

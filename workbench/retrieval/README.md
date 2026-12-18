@@ -29,10 +29,18 @@ print(result.status, result.matches, result.missing)
 
 ## 数据和权限
 
-1. [宿主](../../core/development/retrieval_scope.py)复用 [Git 工具清单](../../core/development/tool_scope.py)和[快照校验](../../core/file_snapshot.py)，只取普通已跟踪的 `core/` Python 模块和根目录 `tests/test_*.py`。排除敏感文件、隐藏测试、SWE、题库代码和评测模块，保留答卷执行模块及其测试。单文件上限 256 KiB，共计至多 512 份、8 MiB。新评测题库与答案不在候选范围内。
+1. [宿主](../../core/development/retrieval_scope.py)复用 [Git 工具清单](../../core/development/tool_scope.py)和[快照校验](../../core/file_snapshot.py)，读取普通已跟踪的 `core/` Python 模块、根目录 `tests/test_*.py` 和 `core/monitor/frontend/src/` 下的 TypeScript、TSX 与相关测试。保留敏感文件、隐藏测试、SWE 判分及检索题库隔离。单文件上限 256 KiB，共计至多 512 份、8 MiB。配置、模型、用户给出的路径均不能自行增加可读文件。
 2. [请求](models.py)的范围须与索引快照一致。角色标识不授予权限。模型只接触本轮任务和候选的限定名、形参或类型及引用编号。模型生成的词不能指定文件、触发工具或排除宿主限制。
 3. [检索入口](retriever.py)按快照建立[索引](index.py)，[静态搜索](search.py)复用现有 Python AST、标识符匹配、SQLite FTS5 BM25 和源码行号。唯一精确命中和同名歧义跳过推理。其他任务可由 [Gemma](../models/README.md)先扩展检索词，再从最多 8 个候选中[选择](selector.py)至多 3 个主定义。模型有效空选保留为空，异常时按原文静态检索，不自动重试。LangChain 的通用检索器和 Python 文本切分器无法核实作用域、直接调用和原始行号。
-4. 为主定义扩展直接调用、测试及普通引用。总上限 1 至 20 项。返回 `name`（相对路径与限定名）、`line`、`end` 和 `relation`。测试文件内的辅助函数也可作为线索，仅 `test_` 用例计入完整性。静态引用不能证明测试执行通过，动态调用、跨层转发和运行时绑定可能漏检。
+4. 为主定义扩展直接调用、接口、测试及普通引用。总上限 1 至 20 项。返回 `name`（相对路径与限定名）、`line`、`end`、`relation`、`is_interface` 和 `endpoints`。辅助函数和间接关联的 `related_test` 只提供线索。静态引用不能证明测试执行通过。
+
+## 接口和调用关系
+
+- [Python 关联](python_links.py)复用已有 AST、导入绑定和局部变量分析，跟踪显式包导出、直接构造实例的方法调用、参数及返回类型。识别 Pydantic、Protocol、TypedDict 等接口类型。运行时分派、字符串前向注解和多次赋值的对象仍需人工核实。
+- [FastAPI 路由](routes.py)收集装饰器、工厂内处理函数及可确定的路由挂载前缀，用 Starlette 的 `compile_path` 和 `PARAM_REGEX` 匹配方法和路径。点名 `GET /api/tasks/{request_id}` 时，优先返回对应处理函数，再列出同一快照内的请求方和测试位置。动态前缀、运行时注册和范围外常量可能无法关联。
+- [前端索引](typescript-index.ts)需要宿主的 Node.js 24 和[监测台已锁定的 TypeScript](../../core/monitor/frontend/package.json)。使用[独立严格配置](tsconfig.json)，沿用监测台编译器依赖。LangChain 文本切分无法解析导入别名、类型绑定和 JSX 调用，故使用 TypeScript Compiler API 的虚拟文件系统与类型检查器，识别函数、组件、方法、类型、接口、`test` 和 `it` 用例。测试用行号命名，不输出标题。
+- [Python 适配器](typescript.py)将授权快照通过标准输入交给固定脚本。脚本仅解析文本，不执行目标源码，不加载目标依赖。只接收快照内可核对的结构化坐标和关联。缺少 Node、编译器不可用、超时或解析失败时保留可用部分，报告前端缺口。
+- `fetch`、`EventSource` 和项目的 `json-request.ts` 可关联同源 `/api/` 请求。Python 测试客户端和前端请求仅在方法和路由唯一时提供直接调用证据。调用方、接口或测试辅助函数关联到的二级测试单列。缺失服务端定义时保留能定位的前端请求。
 
 ## 结果与补查
 
@@ -40,7 +48,7 @@ print(result.status, result.matches, result.missing)
 | --- | --- |
 | `found` | 已返回的主定义均有直接调用和测试线索，仍须核实语义 |
 | `partial` | 命中部分定义、缺少调用或测试、存在解析缺口或主候选截断 |
-| `ambiguous` | 存在同名定义，保留歧义 |
+| `ambiguous` | 存在同名定义、多个可能处理器或请求方法不确定 |
 | `not_found` | 在当前快照中未选出定义，无法据此判定项目中不存在 |
 | `failed` | 索引失败或输入文件全部解析失败 |
 
@@ -48,6 +56,6 @@ print(result.status, result.matches, result.missing)
 
 ## 工作台接入
 
-已监测的标准工具角色在需求分析、开发、修复、独立测试和审查阶段可使用预检索。模式为 `static` 或 `gemma_code`，宿主沿用输入预算，摘要调用、任务拆分、[未通过预检的原话](query.py)均跳过。显式路径继续走原定位流程。检索结果只供当前调度使用，每个角色重新核对清单和内容指纹。文件变化后静态重查，扫描期间变化就放弃该批坐标。
+已监测的标准工具角色在需求分析、开发、修复、独立测试和审查阶段可使用预检索。模式为 `static` 或 `gemma_code`，宿主沿用输入预算，摘要调用、任务拆分、[未通过预检的原话](query.py)均跳过。点名文件时只从既有清单匹配，遇到读取范围限制时跳过扩展。原有 Python 点名片段和新增坐标共用 1800 字符预算。检索结果只供当前调度使用，每个角色重新核对清单和内容指纹。文件变化后静态重查，扫描期间变化就放弃该批坐标。
 
 见[模拟集成测试](../tests/test_retriever.py)、[角色提示验证](../../tests/test_development.py)和[真实仓库评测](../evaluation/README.md)。

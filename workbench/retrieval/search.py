@@ -8,13 +8,19 @@ from core.roles.code_search import _EXCLUDE, _GENERIC, _IDENTIFIER, _overlap
 from core.roles.project_ranking import _bm25, _words
 
 from .index import SourceIndex
+from .query import SOURCE_PATH
+from .routes import matches_request, route_mentions
 
-_PATH = re.compile(r"[\w./-]+\.py\b", re.ASCII)
 _NAMED = re.compile(
     r"(?:\b[A-Za-z_]\w*\.\w+|\b[A-Za-z]\w*_\w+)\s*(?:的?定义|的?实现|函数|方法|类|\()",
     re.ASCII,
 )
 _LIMIT = 8
+
+
+def _in_files(key: str, paths: set[str]) -> bool:
+    name = key.partition(":")[0]
+    return not paths or any(name == p or name.endswith("/" + p) for p in paths)
 
 
 def _exact(index: SourceIndex, names: set[str], paths: set[str]) -> tuple[list[Symbol], bool]:
@@ -23,8 +29,8 @@ def _exact(index: SourceIndex, names: set[str], paths: set[str]) -> tuple[list[S
     matches = []
     has_duplicates = False
     for key in [s.name for s in index.definitions] + sorted(index.duplicates):
-        path, _, qualified = key.partition(":")
-        if paths and not any(path == p or path.endswith("/" + p) for p in paths):
+        qualified = key.partition(":")[2]
+        if not _in_files(key, paths):
             continue
         leaf = qualified.rsplit(".", 1)[-1]
         if qualified not in names and leaf not in names:
@@ -44,8 +50,28 @@ def search(index: SourceIndex, task: str, keywords: tuple[str, ...]) -> tuple[li
         # 模型可能再次推荐已排除的目标，限制为原话中的正向线索。
         keywords = ()
         text = _EXCLUDE.sub("", text)
-    paths = set(_PATH.findall(text))
-    text = _PATH.sub(" ", text)
+    paths = set(SOURCE_PATH.findall(text))
+    text = SOURCE_PATH.sub(" ", text)
+    keys, explicit = index.routes.from_task(text)
+    if explicit:
+        # 路径可以同时限定客户端文件。只沿该文件已有的请求边查找。
+        targets = set(keys)
+        if paths:
+            keys = [
+                s.name
+                for s in index.definitions
+                if _in_files(s.name, paths)
+                and (s.name in targets or (s.name in index.contracts and s.refs & targets))
+            ]
+        if not keys:
+            keys = [
+                s.name
+                for s in index.definitions
+                if s.name in index.requests and _in_files(s.name, paths)
+                and matches_request(text, index.requests[s.name])
+            ]
+        ambiguous = any(len(index.routes.resolve(*probe)) > 1 for probe in route_mentions(text))
+        return [index.symbols[k] for k in keys[:_LIMIT]], ambiguous
     names = {word for word in _IDENTIFIER.findall(text) if len(word) > 1}
     if names:
         exact, ambiguous = _exact(index, names, paths)
@@ -59,15 +85,12 @@ def search(index: SourceIndex, task: str, keywords: tuple[str, ...]) -> tuple[li
     selected, ambiguous = _exact(index, set(keywords), paths) if keywords else ([], False)
     query = text + " " + " ".join(keywords)
     terms = {word for word in _words(query) - _GENERIC if "的" not in word}
-    if not terms or len(terms) > 256:
-        return selected, ambiguous
     # 用调用方预分词的快照计算 BM25。符号、签名与文档证据优先于正文中偶然提及。
-    scores = _bm25(terms, index.terms)
+    scores = _bm25(terms, index.terms) if 0 < len(terms) <= 256 else {}
     ranking: list[tuple[float, Symbol]] = []
     for i, score in scores.items():
         item = index.definitions[i]
-        path = item.name.partition(":")[0]
-        if paths and not any(path == p or path.endswith("/" + p) for p in paths):
+        if not _in_files(item.name, paths):
             continue
         hits = terms & index.terms[i]
         if len(hits) < min(2, len(terms)):
@@ -81,4 +104,8 @@ def search(index: SourceIndex, task: str, keywords: tuple[str, ...]) -> tuple[li
             break
         if not any(_overlap(item, prev) for prev in selected):
             selected.append(item)
+    if not selected and paths:
+        # 文件存在但没有唯一符号线索时，只给候选，不推断用户指定了其中任意一项。
+        candidates = [s for s in index.definitions if _in_files(s.name, paths)]
+        return candidates[:_LIMIT], len(candidates) > 1
     return selected, ambiguous

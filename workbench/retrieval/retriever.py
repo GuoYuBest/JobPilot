@@ -1,5 +1,6 @@
 """对调用方给定的一份快照建立索引，模型只影响检索词与候选编号。"""
 
+import re
 import sqlite3
 from time import perf_counter
 
@@ -10,8 +11,11 @@ from workbench.models.gemma import GemmaSession
 from .index import SourceIndex, is_test_case
 from .models import Match, RetrievalRequest, RetrievalResult, Status
 from .query import named_targets
+from .routes import route_mentions
 from .search import search
 from .selector import select_definitions
+
+_INTERFACE = re.compile(r"接口|契约|请求体|响应体|\b(?:api|interface|schema)\b", re.I | re.ASCII)
 
 
 class CodeRetriever:
@@ -32,6 +36,8 @@ class CodeRetriever:
         items: list[tuple[Symbol, str]] = []
         if self._index.errors:
             missing.append("unparsed")
+            if any(path.endswith((".ts", ".tsx")) for path in self._index.errors):
+                missing.append("typescript")
         if not self._searched:
             status = "failed" if self._index.errors else "not_found"
             missing.append("definition")
@@ -48,31 +54,30 @@ class CodeRetriever:
                 selected = selected[: min(3, limit)]
                 items = [(s, "definition") for s in selected]
                 items += self._index.related(selected, limit - len(items), request.task)
-                if ambiguous:
+                keys = {s.name for s, _ in items}
+                if selected:
+                    missing.extend(self._gaps(request.task, selected, items, keys))
+                if ambiguous or keys & self._index.uncertain:
                     status = "ambiguous"
-                    missing.append("unique_definition")
+                    missing.append("unique_definition" if ambiguous else "http_method")
                 elif not selected:
                     status = "not_found"
-                    missing.append("definition")
+                    missing.append("interface" if route_mentions(request.task) else "definition")
                 else:
-                    if any(
-                        not any(_named(s, {target}) for s in selected)
-                        for target in named_targets(request.task)
-                    ):
-                        missing.append("definition")
-                    targets = {s.name for s in selected}
-                    called = {k for s, rel in items if rel == "caller" for k in s.calls}
-                    tested = {
-                        k for s, rel in items if rel == "test" and is_test_case(s) for k in s.refs
-                    }
-                    if targets - called:
-                        missing.append("caller")
-                    if targets - tested:
-                        missing.append("test")
                     status = "partial" if missing else "found"
         return RetrievalResult(
             status,
-            tuple(Match(s.name, s.start, s.end, rel) for s, rel in items),
+            tuple(
+                Match(
+                    s.name,
+                    s.start,
+                    s.end,
+                    rel,
+                    s.name in self._index.interfaces,
+                    self._index.routes.endpoints.get(s.name, ()),
+                )
+                for s, rel in items
+            ),
             tuple(missing),
             self._searched,
             (perf_counter() - start) * 1000,
@@ -82,11 +87,43 @@ class CodeRetriever:
             session.usage_reports,
         )
 
+    def _gaps(
+        self, task: str, selected: list[Symbol], items: list[tuple[Symbol, str]], keys: set[str]
+    ) -> list[str]:
+        gaps: list[str] = []
+        if any(not any(_named(s, {name}) for s in selected) for name in named_targets(task)):
+            gaps.append("definition")
+        required = {k for s in selected for k in self._index.interfaces_for(s)}
+        if (
+            keys & self._index.unresolved
+            or required - keys
+            or (_INTERFACE.search(task) and not keys & self._index.interfaces)
+            or any(
+                not keys.intersection(self._index.routes.resolve(*probe))
+                for probe in route_mentions(task)
+            )
+        ):
+            gaps.append("interface")
+        targets = {s.name for s in selected}
+        called = {k for s, rel in items if rel == "caller" for k in s.calls}
+        tested = {
+            k
+            for s, rel in items
+            if rel == "test" and is_test_case(s)
+            for k in s.refs
+            if k not in self._index.routes.endpoints or k in s.calls
+        }
+        if targets - called:
+            gaps.append("caller")
+        if targets - tested:
+            gaps.append("test")
+        return gaps
+
     def _locate(
         self, request: RetrievalRequest, session: GemmaSession
     ) -> tuple[list[Symbol], bool]:
         task = request.task
-        if not request.use_gemma:
+        if not request.use_gemma or route_mentions(task):
             return search(self._index, task, ())
         # 唯一精确符号无须推理；同名目标由当前角色核对，不让模型消除歧义。
         names = set(_IDENTIFIER.findall(task))
