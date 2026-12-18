@@ -8,6 +8,8 @@
 
 工具只在宿主授权范围内操作。角色建议和检索结果不能扩大读写范围。
 
+两个合并读取工具的 `items` 均优先使用 `目录/README.md#完整标题`、`文件:符号` 或 `文件:起行-末行`。标题重名时核实当前行段，标题改名时重新定位。裸路径仍请求整文件，仍受批次上限约束。沿用 LangChain StructuredTool 和[现有选段及续读](source_tools.py)，没有隐式改写参数或额外调用。见[公共工具说明回归](../../tests/test_agent_tools.py)。
+
 ## GP-001 和 GP-002 评测副本
 
 [GPWorkspace](gp_workspace.py) 仅供宿主在当前 [evaluation_workspace](../models/codex_model.py)

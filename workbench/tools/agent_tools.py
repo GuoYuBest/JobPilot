@@ -73,10 +73,12 @@ _LITERAL_SEARCH = (
 _TOOLS: dict[Callable[..., str], str] = {
     source_tools.search_files: "1至8个路径子串或 glob 取并集。",
     search_code: _LITERAL_SEARCH + "或用 symbol=true 仅传单个 Python 标识符及可选范围。",
-    source_tools.inspect_code: "搜读1至7项。path 仅限检索，items 限文件选段，禁用续读编号。"
-    + _LITERAL_SEARCH,
+    source_tools.inspect_code: (
+        "搜读1至7项。path 仅限检索，items 优先文件#完整标题、文件:符号或文件:起行-末行，"
+        "禁用续读编号。" + _LITERAL_SEARCH
+    ),
     source_tools.read_batch: (
-        "已知实现、依赖、用例合并读1至8项。支持文件、文件:起行-末行、文件:符号[@行号]、文件#章节。"
+        "合并读1至8项。优先文件#完整标题、文件:符号[@行号]、文件:起行-末行，必要时读整文件。"
         '目标行在缺口内才续读，items=["编号"] 或 ["编号:起行-末行"]，'
         "原样用 next_reads[].id，一次一个，限 start 至 end。"
     ),

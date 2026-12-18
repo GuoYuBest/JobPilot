@@ -172,6 +172,8 @@ def test_fork_parent_only_registers_common_reads_and_role_action() -> None:
     *common, action = namespace["tools"]
     descriptions = {spec["name"]: spec["description"] for spec in common}
     assert "禁用续读编号" in descriptions["inspect_code"]
+    for name in ("inspect_code", "read_batch"):
+        assert "文件#完整标题" in descriptions[name] and "文件:符号" in descriptions[name]
     assert 'items=["编号"]' in descriptions["read_batch"]
     assert "next_reads[].id" in descriptions["read_batch"]
     assert action["name"] == "role_action" and not action.get("deferLoading")

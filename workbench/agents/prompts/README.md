@@ -20,6 +20,8 @@
 
 项目经理在 [RequirementAnalysis](../../workflow/intent/work_plan.py) 的 `feasibility` 中简述可行性及缺口。`locations` 按原序列出最多三处核实的位置，`kind` 为实现、调用或用例，复用 [CodeLocation](../../workflow/intent/execution_report.py) 校验相对路径、符号、起止行和接口。单行的 `end_line` 用 `null`，未核实位置用空数组，不为凑数增加查询。旧文档末尾的 `实现|src/filter.py|Filter.match|42-48` 等记录按原编号提取，格式有误时整组保留原文。[交接](../../workflow/intent/README.md#独立测试只读审查与修复)只提供核对线索，后续角色仍须独立验证。
 
+各角色都需要的模块规范，可在可行性说明中附已核实的 `相对路径#完整标题`，不复制正文。沿用 LangChain 动态提示和原有交接字段。章节线索不能替代各角色验证或绕过代码位置分派。见[指令边界回归](../../../tests/test_role_agents.py)。
+
 例如用户要求排除指定章节，先确认示例是否代表一类表达。若要求涵盖同义说法，“排除乙”和“乙不应被加入”都应排除乙，反例“不得排除乙”则应保留乙。若用户限定只识别固定指令，按原清单验收，不扩大范围。
 
 ## 新计划的开发项划分

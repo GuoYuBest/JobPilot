@@ -144,6 +144,7 @@ def test_verified_locations_only_requested_in_feasibility() -> None:
     before, field = REQUIREMENT_RULES.split("feasibility")
     field, after = field.split("acceptance", 1)
     assert "可行性与缺口" in field and "本轮核实" in field
+    assert "相对路径#完整标题" in field and "不为交接另查" in field
     assert "仓库相对路径和符号" in field and "按需附调用方、测试位置或行号" in field
     assert "定位去重，仅供核对" in field and "禁写命令、原文或猜测" in field
     for other in (before, after, TASK_BREAKDOWN_RULES, *ROLE_PROMPTS.values()):

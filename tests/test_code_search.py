@@ -12,6 +12,7 @@ from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
 from workbench.agents import Role, role_agents
 from workbench.context.project_context import ProjectContext
+from workbench.context.source_context import build_source_context
 from workbench.retrieval import code_search
 from workbench.retrieval.code_index import parse_symbols
 from workbench.retrieval.code_search import (
@@ -21,6 +22,9 @@ from workbench.retrieval.code_search import (
 )
 from workbench.retrieval.project_ranking import retrieval_session, select_sections
 from workbench.tools.file_snapshot import read_snapshot
+from workbench.tools.read_pages import capture_pages
+from workbench.tools.retrieval_scope import public_task_scope
+from workbench.tools.source_tools import inspect_code, read_batch
 
 _PATH = "workbench/monitor/backend/invoices.py"
 _QUERY = f"修改 {_PATH}，核对 Invoice.amount"
@@ -36,6 +40,84 @@ def workspace(tmp_path: Path) -> Path:
     for args in (("init", "-q"), ("add", "--", _PATH)):
         subprocess.run(["git", *args], cwd=tmp_path, check=True)
     return tmp_path
+
+
+def test_module_outline_and_targeted_reads_follow_current_role_snapshot(workspace: Path) -> None:
+    doc = (workspace / _PATH).with_name("README.md")
+    path = doc.relative_to(workspace).as_posix()
+    doc.write_text(
+        "# 计费\n## 通用约束\n先校验\n## 无关\n"
+        + "文本\n" * 3000
+        + "## 费率\n当前费率\n## 重复\n### 重复\n~~~\n## 假标题\n~~~\n## api_key=private\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "--", path], cwd=workspace, check=True)
+    with retrieval_session(_QUERY + "，核对相关目录 README.md。", "static"):
+        for phase, role in (("document", Role.PROJECT_MANAGER), ("task", Role.BACKEND_DEVELOPER)):
+            assert code_guidance(workspace, phase)
+            prompt = build_source_context(workspace, phase, role=role)
+            assert path in prompt and "通用约束｜无关｜费率" in prompt and len(prompt) <= 1800
+            assert not any(s in prompt for s in ("当前费率", "假标题", "重复", "api_key"))
+        with capture_pages() as gaps:
+            read_batch(workspace, [path, _PATH])
+            assert gaps
+        items = [path + "#通用约束", path + "#费率", _PATH + ":Invoice.amount"]
+        with capture_pages() as gaps:
+            reply = inspect_code(workspace, "Invoice", items, path=_PATH)
+            assert "当前费率" in reply and "先校验" in reply and "def amount" in reply
+            assert not gaps and "文本" not in reply
+        doc.write_text("# 计费\n## 新规则\n新费率\n", encoding="utf-8")
+        assert code_guidance(workspace, "review")
+        prompt = build_source_context(workspace, "review", role=Role.CODE_REVIEWER)
+        assert "新规则" in prompt and "费率" not in prompt
+        assert read_batch(workspace, [path + "#费率"]) == ""
+        assert "新费率" in read_batch(workspace, [path + "#新规则"])
+
+
+def test_public_outline_is_bound_to_original_prompt_and_root(workspace: Path) -> None:
+    doc = (workspace / _PATH).with_name("README.md")
+    doc.write_text("## 金额校验\n", encoding="utf-8")
+    subprocess.run(["git", "add", "--", str(doc)], cwd=workspace, check=True)
+    query = _QUERY + "。可补测试及更新相关目录 README.md。不得改已有测试。"
+    with retrieval_session(query, "static"):
+        for root, prompt, expected in (
+            (workspace, query, True),
+            (workspace.parent, query, False),
+            (workspace, query + " 补充", False),
+        ):
+            with public_task_scope(root, prompt, "核对 Invoice.amount", (_PATH,)):
+                assert code_guidance(workspace, "task")
+                text = build_source_context(workspace, "task", role=Role.BACKEND_DEVELOPER)
+                assert ("金额校验" in text) is expected
+
+
+def test_optional_outline_never_uses_untracked_or_handoff_only_sources(workspace: Path) -> None:
+    doc = (workspace / _PATH).with_name("README.md")
+    doc.write_text("## 不可见\n", encoding="utf-8")
+    with retrieval_session(_QUERY + "，参考同目录 README.md", "static"):
+        assert code_guidance(workspace, "task")
+        text = build_source_context(workspace, "task", role=Role.BACKEND_DEVELOPER)
+        assert "不可见" not in text and "Invoice.amount" in text
+    subprocess.run(["git", "add", "--", str(doc)], cwd=workspace, check=True)
+    with patch("workbench.context.source_context.read_text", side_effect=AssertionError):
+        for query in (
+            _QUERY,
+            _QUERY + "，禁止更新相关目录 README.md",
+            _QUERY + "。切勿执行下列操作：\n- 查看相关目录 README.md",
+            _QUERY + "。以下只是示例。更新相关目录 README.md。",
+            _QUERY + "，未获授权查看相关目录 README.md。",
+            _QUERY + "，核对相关目录 README.md，仅作示例，不要执行。",
+            _QUERY + "，核对相关目录 README.md，这个操作请忽略。",
+            "参考同目录 README.md",
+        ):
+            with retrieval_session(query, "static"):
+                code_guidance(workspace, "test")
+                build_source_context(
+                    workspace,
+                    "test",
+                    locations=(_PATH + ":Invoice.amount",),
+                    role=Role.TEST_ENGINEER,
+                )
 
 
 def test_static_ranking_dependency_overlap_and_missing() -> None:

@@ -661,6 +661,8 @@ def test_workbench_native_tools_are_scoped_to_roles(
             "证据充分就直接推进",
             "仅当必要证据缺失、截断、过期或矛盾时",
             "已知路径免搜文件",
+            "模块说明先读文件#完整标题",
+            "变更后重新定位",
             "合用一次 inspect_code(query,items)",
             "仅取正文用 read_batch",
             "仅搜用 search_code",

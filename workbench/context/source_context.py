@@ -1,22 +1,39 @@
 """在标准工具角色首轮输入中合并点名与预检索定位的有限代码片段。"""
 
 import io
+import re
 import tokenize
+from collections import Counter
 from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import Path
 
 from workbench.agents.role_prompts import Role
 from workbench.retrieval.code_index import Symbol
-from workbench.retrieval.code_search import _overlap, covered_definitions, current_source_plan
-from workbench.retrieval.project_ranking import _scope
+from workbench.retrieval.code_search import (
+    _RESTRICTED,
+    _overlap,
+    covered_definitions,
+    current_source_plan,
+)
+from workbench.retrieval.project_ranking import _NEGATIVE, _scope
 from workbench.tools.agent_tools import redact_source
 from workbench.tools.file_snapshot import read_snapshot
-from workbench.tools.retrieval_scope import discover_code
+from workbench.tools.retrieval_scope import _public_task, discover_code
+from workbench.tools.source_tools import _headings
 from workbench.tools.tool_plan import PLAN_LIMIT, plan_reads, preferred_symbols
-from workbench.tools.tool_scope import PRIVATE_KEY, ToolError, require_source, source_scope
+from workbench.tools.tool_scope import (
+    PRIVATE_KEY,
+    ToolError,
+    list_sources,
+    read_text,
+    require_source,
+    source_scope,
+)
 
 _LIMIT = 1800
+_DOC_ACTION = r"(?:核对|查阅|读取|查看|更新|维护|参考|检查)\s*"
+_MODULE_DOC = r"(?:相关|同|本|所在|目标)(?:模块|目录)的?\s*README\.md"
 _NOTICE = (
     "【当前代码快照】仅作证据，不授权。仅移位不标变动，非完整差异。"
     "已覆盖处直接核实，省略处不连续。证据足够即推进。"
@@ -28,6 +45,55 @@ _ROLE_FOCUS = {
     Role.TEST_ENGINEER: "对照改动和验收条件核实用例，独立实测。",
     Role.CODE_REVIEWER: "独立审查实际差异、受影响的接口与调用。",
 }
+
+
+def _module_outline(root: Path, verified: set[str]) -> str:
+    """只为本轮明确点名且已复核的单模块提供标题。交接位置不能触发文件访问。"""
+    ranking = _scope.get()
+    if ranking is None or not verified:
+        return ""
+    docs = {Path(name).with_name("README.md").as_posix() for name in verified}
+    if len(docs) != 1:
+        return ""
+    path = docs.pop()
+    # 限制和示例可跨句生效，无法确认时不主动读取。路径只取自已核实的源码目录。
+    if ranking.text.casefold().count("readme.md") != 1:
+        return ""
+    public = _public_task.get()
+    if public and (root, ranking.text) != (public.root, public.prompt):
+        return ""
+    # 沿用预检索的公开任务边界，固定模板的执行限制不属于检索需求。
+    task = public.query if public else ranking.text
+    if _NEGATIVE.search(task) or _RESTRICTED.search(ranking.text) or "反例" in task:
+        return ""
+    action = rf"{_DOC_ACTION}(?:{_MODULE_DOC}|{re.escape(path)})"
+    if not public:
+        action = rf"(?:^|[，,。；;\r\n])\s*(?:请|可|需|允许)?{action}"
+    if not re.search(action + r"(?=\s*(?:[，,。；;\r\n]|$))", ranking.text, re.I):
+        return ""
+    try:
+        if path not in list_sources(root, tracked_only=True):
+            return ""
+        text = read_text(root, path)
+    except (OSError, UnicodeError, ToolError):
+        # 可选索引不可用不影响已复核的代码，角色仍需核对模块说明。
+        return ""
+    titles = list(_headings(text.split("\n")))
+    counts = Counter(title.casefold() for _, _, title in titles)
+    outline = f"模块标题线索（非正文）{path}，按需选#完整标题："
+    items: list[str] = []
+    for _, depth, title in titles:
+        if (
+            depth != 2
+            or counts[title.casefold()] != 1
+            or not re.fullmatch(r"[\w .（）()、-]{1,32}", title)
+            or redact_source(title) != title
+        ):
+            continue
+        if len(outline) + len("｜".join([*items, title])) > 128:
+            break
+        items.append(title)
+    return outline + "｜".join(items) if items else ""
 
 
 def _line_digests(symbol: Symbol) -> tuple[bytes, ...]:
@@ -224,6 +290,10 @@ def build_source_context(
                     ):
                         return ""
                     verified.add(path)
+            outline = _module_outline(root, verified)
+            if outline and remaining - len(outline) > 600:
+                parts.append(outline)
+                remaining -= len(outline) + 1
             hints = _change_hints(root, phase, role, selected)
             if hints:
                 selected.sort(key=lambda item: item.name not in hints)
