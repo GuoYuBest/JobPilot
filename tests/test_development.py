@@ -855,7 +855,9 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
         assert ("独立核验本项全部验收条件" in full) == (index >= 3)
         assert ("改动接口、调用方和用例" in full) == (index == 3)
         assert ("合并互不依赖的只读查询" in full) == (index == 1 or index >= 3)
-        assert ("一并核对差异、接口、调用方、用例和相关文档" in full) == (index == 1 or index >= 3)
+        assert ("先用已提供的资料核对差异、接口、调用方、用例和相关文档" in full) == (
+            index == 1 or index >= 3
+        )
         assert ("直接返回一份完整 JSON" in full) == (index > 0)
         assert ("同轮验证并核对最终差异、文件状态" in full) == (index in (3, 4))
         assert ("无依赖、无共享写入时并行" in full) == (index in (3, 4))

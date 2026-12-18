@@ -25,7 +25,7 @@ from workbench.monitor.backend.swe_api import (
 )
 from workbench.tools.file_snapshot import read_snapshot
 
-from .swe_dataset import HIDDEN_CHECKS, TASKS, Task, base_commit, checks
+from .swe_dataset import DOCUMENT_REVISION, HIDDEN_CHECKS, TASKS, Task, base_commit, checks
 from .swe_trial import RECEIPT_BYTES, Arm, TrialReceipt, attempt, omit_tool_subtypes
 
 _OUTPUT = Path(__file__).resolve().parents[2] / "output/tests"
@@ -37,6 +37,8 @@ def _digest(model: str) -> str:
     digest.update(model.encode())
     for task in TASKS:
         digest.update((task.prompt + task.reference + task.suite).encode())
+        if task.workbench_layout:
+            digest.update(DOCUMENT_REVISION.encode())
     return digest.hexdigest()
 
 

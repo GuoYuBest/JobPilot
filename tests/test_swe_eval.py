@@ -1,6 +1,7 @@
 """只模拟开发入口和评测结果，不调用真实模型或宿主项目。"""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -33,14 +34,24 @@ _MODEL = "gpt-test"
 _RID = "1" * 32
 
 
-def test_historical_calibration_survives_host_reorganization(tmp_path: Path) -> None:
-    # 7510fef 版五道题与隐藏测试的校准摘要，不涉及真实模型。
+def test_workspace_layout_requires_new_calibration(tmp_path: Path) -> None:
+    # 原题和隐藏测试不变。作答目录及文档版本变化后，不能沿用旧轮次。
+    original = replace(_TASK, workbench_layout=False)
+    with patch.object(swe_eval, "TASKS", (original, *TASKS[1:])):
+        assert swe_eval._digest(_MODEL) == (
+            "5c90ac190ba61fbc8ee01c7e3d55f0c3ca4d49d6981be744a484976de5a095d0"
+        )
     assert swe_eval._digest(_MODEL) == (
-        "5c90ac190ba61fbc8ee01c7e3d55f0c3ca4d49d6981be744a484976de5a095d0"
+        "8c16ce77b15c884c70218779b69e2a9bd09042da3e5f8a63d043d265dd4fcfdf"
     )
     historical = b"core/monitor/backend/quiz_models.py\0core/monitor/backend/README.md"
     with patch("workbench.evaluation.swe_dataset.command", side_effect=[b"", historical, b"diff"]):
-        assert extract_patch(tmp_path, _TASK) == b"diff"
+        assert extract_patch(tmp_path, original) == b"diff"
+    with (
+        patch("workbench.evaluation.swe_dataset.command", side_effect=[b"", historical]),
+        pytest.raises(ValueError, match="补丁超出范围"),
+    ):
+        extract_patch(tmp_path, _TASK)
     with (
         patch(
             "workbench.evaluation.swe_dataset.command",
@@ -116,7 +127,7 @@ def prepared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(swe_eval, "TASKS", (_TASK,))
     monkeypatch.setattr(swe_eval, "base_commit", lambda t: _BASE)
     monkeypatch.setattr(swe_trial, "base_commit", lambda t: _BASE)
-    monkeypatch.setattr(swe_trial, "prepare", lambda root, base: None)
+    monkeypatch.setattr(swe_trial, "prepare", lambda root, base, task: None)
     with patch.object(
         swe_eval, "checks", side_effect=[{"fix": False, "keep": True}, {"fix": True, "keep": True}]
     ):
@@ -129,9 +140,11 @@ def prepared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_platform_search_uses_public_fields_only_in_the_current_copy(prepared: Path) -> None:
     sources = {
         _TASK.production_paths[0]: "class Run:\n    version = 1\n",
-        "core/monitor/backend/store.py": "from .quiz_models import Run\ndef save(): return Run()",
+        "workbench/monitor/backend/store.py": (
+            "from .quiz_models import Run\ndef save(): return Run()"
+        ),
         "tests/test_model.py": (
-            "from core.monitor.backend.quiz_models import Run\ndef test_run(): Run()"
+            "from workbench.monitor.backend.quiz_models import Run\ndef test_run(): Run()"
         ),
     }
 

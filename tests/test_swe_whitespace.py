@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from workbench.evaluation import swe_dataset
-from workbench.evaluation.swe_dataset import command
+from workbench.evaluation.swe_dataset import TASKS, Task, command, extract_patch
 
 
 @pytest.fixture
@@ -20,14 +20,82 @@ def snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
-def _prepare_snapshot(root: Path) -> None:
+def _prepare_snapshot(root: Path, task: Task = TASKS[1]) -> None:
     def run(path: Path, *args: str, timeout: int = 60) -> bytes:
         if args[0] == "uv":
             return b""
         return command(path, *args, timeout=timeout)
 
     with patch.object(swe_dataset, "export_snapshot"), patch.object(swe_dataset, "command", run):
-        swe_dataset.prepare(root, "base")
+        swe_dataset.prepare(root, "base", task)
+
+
+def test_reject_mixed_rule_endings_before_replacing_workspace_documents(snapshot: Path) -> None:
+    rules = snapshot / "AGENTS.md"
+    rules.write_bytes(b"old\r\nmixed\n")
+    (snapshot / "core").mkdir()
+    with pytest.raises(ValueError, match="题目规则的行尾不一致"):
+        _prepare_snapshot(snapshot, TASKS[0])
+    assert rules.read_bytes() == b"old\r\nmixed\n"
+    assert not (snapshot / ".git").exists()
+
+
+@pytest.mark.parametrize(("ending", "host_ending"), [(b"\r\n", b"\n"), (b"\n", b"\r\n")])
+def test_workspace_documents_follow_snapshot_and_patch_applies_to_original(
+    snapshot: Path, ending: bytes, host_ending: bytes
+) -> None:
+    task = TASKS[0]
+    original = Path("core/monitor/backend/quiz_models.py")
+    model = snapshot / original
+    model.parent.mkdir(parents=True)
+    before = b"class Run:" + ending + b'    value = "core.monitor"' + ending
+    model.write_bytes(before)
+    (snapshot / "AGENTS.md").write_bytes(b"old" + ending)
+    caller = snapshot / "tests/test_model.py"
+    caller.parent.mkdir()
+    caller.write_bytes(b"from core.monitor.backend.quiz_models import Run" + ending)
+    docs = {
+        "AGENTS.md": b"rules" + host_ending,
+        "workbench/ARCHITECTURE.md": b"architecture" + host_ending,
+    }
+    with patch.object(swe_dataset, "_workspace_documents", return_value=docs):
+        _prepare_snapshot(snapshot, task)
+
+    assert not (snapshot / "core").exists()
+    assert task.production_paths == ("workbench/monitor/backend/quiz_models.py",)
+    source = snapshot / task.production_paths[0]
+    assert source.read_bytes() == before
+    assert caller.read_bytes() == b"from workbench.monitor.backend.quiz_models import Run" + ending
+    for name, data in docs.items():
+        assert (snapshot / name).read_bytes() == data.replace(host_ending, ending)
+    assert command(snapshot, "git", "status", "--porcelain") == b""
+
+    # 同样的新增行只有在实际包含尾空格时才能报错。
+    changed = before + b'    path = "workbench/monitor/backend/quiz_models.py"'
+    source.write_bytes(changed + b" " + ending)
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        command(snapshot, "git", "diff", "--check")
+    assert error.value.returncode == 2 and b"quiz_models.py:3:" in error.value.stdout
+    source.write_bytes(changed + ending)
+    assert command(snapshot, "git", "diff", "--check") == b""
+
+    # 仅补丁头使用原路径，新增的源码正文即使含相同路径也必须逐字保留。
+    grading = snapshot.parent / "grading"
+    frozen = grading / original
+    frozen.parent.mkdir(parents=True)
+    frozen.write_bytes(before)
+    subprocess.run(
+        ["git", "apply", "--whitespace=nowarn", "-"],
+        input=extract_patch(snapshot, task),
+        cwd=grading,
+        capture_output=True,
+        check=True,
+        timeout=15,
+    )
+    assert frozen.read_bytes() == source.read_bytes()
+    caller.write_bytes(b"changed" + ending)
+    with pytest.raises(ValueError, match="补丁超出范围"):
+        extract_patch(snapshot, task)
 
 
 @pytest.mark.parametrize("extra_rule", ["", "tab-in-indent"])

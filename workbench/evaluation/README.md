@@ -88,7 +88,9 @@ LangChain 的消息历史与模型缓存不能保留 App Server 的临时进程�
 
 ## 自建 SWE 代码评测
 
-当前工作台的[源码范围](../config/source_paths.py)只识别 `workbench/` 布局。[冻结题目](swe_dataset.py)中的 JP-001 等仍使用 `core/monitor/backend/`，当前工作台无法按这些路径检索和阅读源码。保留原题、历史成绩和判分依据。下方工作台命令仅适用于目录与规则匹配的样本。
+JP-001 在直连和工作台作答时均使用 `workbench/monitor/backend/quiz_models.py`。仅在隔离副本调整包目录和 Python、Markdown 中的包引用，目标源码保持原始字节。两份项目文档从 `a9d34cc` 的 Git 归档读取，匹配起点 `AGENTS.md` 的行尾。遇到该文件混用行尾时停止准备。作答路径和文档版本计入校准摘要，须新建轮次。其他题目保持原布局，尚未适配当前工作台的[源码范围](../config/source_paths.py)。
+
+提取前核对全部更改的路径。复用 Git `diff --relative` 和路径前缀生成指向原始 `core/monitor/backend/` 的生产补丁，判分仍在未改写的历史副本上运行。LangChain 的提示词和文档加载接口不管理 Git 归档、补丁及行尾，沿用 [Git 与标准库归档处理](swe_dataset.py)。涉及工作台路径的历史成绩仅供参考。
 
 两侧共用[临时副本准备](swe_dataset.py)。副本首次暂存后用 Git 的 `ls-files --eol -z` 核实索引和工作区行尾。仅当有换行的文本全部为 CRLF 时，在副本本地沿用已有空白检查并追加 `cr-at-eol`，让 `git diff --check` 按原格式检查。纯 LF、混合或不确定的副本不调整。保留原文件、补丁字节和用户配置，实际行尾空格、制表符及末尾空行仍报错。LangChain 文档加载和切分无法设置临时 Git 的行尾判定。见[行尾回归测试](../../tests/test_swe_whitespace.py)。
 

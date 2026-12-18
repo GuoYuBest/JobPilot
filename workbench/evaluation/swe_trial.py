@@ -36,7 +36,7 @@ from workbench.workflow.entry import ChatRequest, _run_development, run_developm
 from workbench.workflow.intent import RouteResult
 from workbench.workflow.task_store import TaskSession, get_development_task
 
-from .swe_dataset import BACKEND_GUIDE, TASKS, Task, base_commit, extract_patch, prepare
+from .swe_dataset import TASKS, Task, base_commit, extract_patch, prepare
 
 type Arm = Literal["direct", "platform"]
 RECEIPT_BYTES = 1024 * 1024
@@ -146,7 +146,7 @@ def _access_session(task: Task, request_id: str, revision: int) -> TaskSession:
 
 def _resume_access(task: Task, root: Path, request_id: str, revision: int) -> RouteResult:
     session = _access_session(task, request_id, revision)
-    if codex_command("", False)[0] != root or not (root / BACKEND_GUIDE).read_bytes():
+    if codex_command("", False)[0] != root or not (root / task.backend_guide).read_bytes():
         raise ValueError("未核实当前评测副本")
     session.claim(
         revision,
@@ -327,7 +327,7 @@ def _collect(
     result: TrialReceipt,
 ) -> Outcome:
     with evaluation_workspace(model) as root:
-        prepare(root, base)
+        prepare(root, base, task)
         print(task.id, arm, "ready", flush=True)
         started = perf_counter()
         if arm == "platform":

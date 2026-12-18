@@ -115,8 +115,10 @@ def test_distinct_schema_branches() -> None:
     separate = sum(len(render_output_schema(model)) for model in contracts)
     print("schema_chars", {"per_role": separate, "shared": len(shared) * len(contracts)})
     assert separate < len(shared) * len(contracts)
-    legacy = RoleReply.model_json_schema(mode="validation")
-    assert "handoff" not in legacy["$defs"]["ExecutionReport"]["required"]
+    validation = RoleReply.model_json_schema(mode="validation")
+    required = validation["$defs"]["ExecutionReport"]["required"]
+    assert "handoff" in required
+    assert set(required) == set(json.loads(shared)["$defs"]["ExecutionReport"]["required"])
 
 
 def test_summarize_ignores_metadata_and_preserves_tool_order() -> None:

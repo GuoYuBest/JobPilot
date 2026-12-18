@@ -2,6 +2,7 @@
 
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,9 +13,13 @@ from tempfile import TemporaryDirectory, gettempdir
 from xml.etree import ElementTree
 
 _ROOT = Path(__file__).resolve().parents[2]
-# 题目固定在历史提交中，授权与判题路径均相对独立副本，不能随宿主重构。
+# 判分始终使用冻结提交的路径。作答所用的工作台文档也固定版本。
 _BACKEND = "core/monitor/backend/"
-BACKEND_GUIDE = _BACKEND + "README.md"
+DOCUMENT_REVISION = "a9d34cc7ee1e4f8b31cd6bb5258f1efc5070e64c"
+_DOCUMENTS = ("AGENTS.md", "workbench/ARCHITECTURE.md")
+_PACKAGE_REFERENCE = re.compile(
+    rb"(?<![.\w])core(?=[./](?:monitor|roles|intent|development|logger)\b)"
+)
 HIDDEN_CHECKS = Path(__file__).with_name("swe_checks.py.txt")
 
 
@@ -26,10 +31,19 @@ class Task:
     suite: str
     files: tuple[str, ...]
     requirement: str
+    workbench_layout: bool = False
+
+    @property
+    def package(self) -> str:
+        return "workbench" if self.workbench_layout else "core"
+
+    @property
+    def backend_guide(self) -> str:
+        return f"{self.package}/monitor/backend/README.md"
 
     @property
     def production_paths(self) -> tuple[str, ...]:
-        return tuple(_BACKEND + name for name in self.files)
+        return tuple(f"{self.package}/monitor/backend/{name}" for name in self.files)
 
     @property
     def prompt(self) -> str:
@@ -55,6 +69,7 @@ TASKS = (
         "在答卷模型 Run 增加 prompt_version。历史记录缺字段时按 1 读取并写回；"
         "显式版本只接受正整数并能 JSON 往返。拒绝布尔、浮点、字符串、空值及非正数。"
         "保留 UTC 时间、答案唯一性等已有校验。",
+        workbench_layout=True,
     ),
     Task(
         "JP-002",
@@ -136,9 +151,40 @@ def _configure_snapshot_whitespace(root: Path) -> None:
     command(root, "git", "config", "--local", "core.whitespace", updated)
 
 
-def prepare(root: Path, base: str) -> None:
+def _workspace_documents() -> dict[str, bytes]:
+    archive = command(_ROOT, "git", "archive", "--format=zip", DOCUMENT_REVISION, "--", *_DOCUMENTS)
+    with zipfile.ZipFile(io.BytesIO(archive)) as files:
+        return {name: files.read(name) for name in _DOCUMENTS}
+
+
+def _prepare_workbench_layout(root: Path, task: Task) -> None:
+    """仅在作答副本调整包名。冻结生产文件、依赖及判分副本不做文本转换。"""
+    rules = (root / "AGENTS.md").read_bytes()
+    newline = b"\r\n" if b"\r\n" in rules else b"\n"
+    remainder = rules.replace(newline, b"")
+    if b"\n" in remainder or b"\r" in remainder:
+        raise ValueError("题目规则的行尾不一致")
+    (root / "core").rename(root / "workbench")
+    for path in root.rglob("*"):
+        if path.suffix not in (".py", ".md") or not path.is_file():
+            continue
+        if path.relative_to(root).as_posix() in task.production_paths:
+            continue
+        original = path.read_bytes()
+        updated = _PACKAGE_REFERENCE.sub(b"workbench", original)
+        if updated != original:
+            path.write_bytes(updated)
+
+    # Git 归档行尾受宿主配置影响。只匹配样本的纯行尾，不改仓库或放宽空白检查。
+    for name, content in _workspace_documents().items():
+        (root / name).write_bytes(content.replace(b"\r\n", b"\n").replace(b"\n", newline))
+
+
+def prepare(root: Path, base: str, task: Task) -> None:
     """只提供单一代码快照，没有远程、修复提交或评分文件。"""
     export_snapshot(root, base)
+    if task.workbench_layout:
+        _prepare_workbench_layout(root, task)
     command(root, "git", "init", "-q")
     command(root, "git", "config", "core.autocrlf", "false")
     command(root, "git", "add", ".")
@@ -159,7 +205,7 @@ def prepare(root: Path, base: str) -> None:
 
 
 def extract_patch(root: Path, task: Task) -> bytes:
-    paths = [_BACKEND + name for name in task.files]
+    paths = task.production_paths
     command(root, "git", "add", "-A")
     changed = command(root, "git", "diff", "--cached", "--name-only", "-z", "--no-renames", "HEAD")
     for name in changed.decode().strip("\0").split("\0"):
@@ -168,13 +214,26 @@ def extract_patch(root: Path, task: Task) -> bytes:
             continue
         if (root / name).is_symlink() or (root / name).resolve().parent != root / path.parent:
             raise ValueError("补丁包含重定向")
-        if name in paths or name in (BACKEND_GUIDE, "tests/README.md"):
+        if name in paths or name in (task.backend_guide, "tests/README.md"):
             continue
         if path.parent == Path("tests") and path.match("test_*.py"):
             if not command(root, "git", "ls-tree", "HEAD", "--", name):
                 continue
         raise ValueError("补丁超出范围")
-    return command(root, "git", "diff", "--cached", "--no-ext-diff", "HEAD", "--", *paths)
+    # 由 Git 生成原题路径，避免文本替换误改补丁正文。
+    return command(
+        root,
+        "git",
+        "diff",
+        "--cached",
+        "--no-ext-diff",
+        f"--relative={task.package}/",
+        "--src-prefix=a/core/",
+        "--dst-prefix=b/core/",
+        "HEAD",
+        "--",
+        *paths,
+    )
 
 
 def checks(task: Task, commit: str, patch: bytes = b"") -> dict[str, bool]:
