@@ -4,6 +4,7 @@ import hashlib
 import logging
 import re
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal, Self
@@ -12,6 +13,8 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from workbench.agents import Role
+from workbench.evaluation.gp_actions import GP_ACTION_NAMES
+from workbench.evaluation.gp_diagnostics import LimitDiagnostics
 from workbench.logger.command_labels import is_command_action
 from workbench.logger.swe_tools import (
     SUBTYPE_STAGES,
@@ -37,7 +40,17 @@ _HISTORY_BYTES = 16 * 1024 * 1024
 _logger = logging.getLogger("uvicorn.monitor")
 _Id = Annotated[str, Field(pattern="^[A-Za-z0-9-]{1,80}$")]
 _Commit = Annotated[str, Field(pattern="^[0-9a-f]{40}$")]
+_Digest = Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
 _Count = Annotated[int, Field(ge=0, le=2**53 - 1)]
+_Milliseconds = Annotated[float, Field(ge=0, le=2**53 - 1, allow_inf_nan=False)]
+_GP_PHASES = {
+    "direct": ("direct",),
+    "intent": ("intent",),
+    "project_manager": ("document", "breakdown"),
+    "backend_developer": ("task", "repair"),
+    "test_engineer": ("test",),
+    "code_reviewer": ("review",),
+}
 
 
 class _Record(BaseModel):
@@ -199,6 +212,85 @@ class CacheCall(_Call):
         return self
 
 
+def _sum_known(values: Iterable[int | None]) -> int | None:
+    total = None
+    for value in values:
+        if value is None:
+            return None
+        total = (total or 0) + value
+    return total
+
+
+class GpPhase(_Record):
+    role: str
+    phase: str | None
+    responses: _Count | None
+    tools: _Count | None
+    elapsed_ms: _Milliseconds | None
+    input_tokens: _Count | None
+    output_tokens: _Count | None
+    cached_input_tokens: _Count | None
+
+    @model_validator(mode="after")
+    def _validate_phase(self) -> Self:
+        allowed = _GP_PHASES.get(self.role)
+        if not allowed or (self.phase is not None and self.phase not in allowed):
+            raise ValueError("GP 角色与阶段不符")
+        if self.cached_input_tokens is not None and (
+            self.input_tokens is None or self.cached_input_tokens > self.input_tokens
+        ):
+            raise ValueError("GP 缓存输入与阶段用量不符")
+        return self
+
+
+class GpAction(_Record):
+    name: str
+    calls: int = Field(ge=1, le=2**53 - 1)
+    failed: _Count
+    elapsed_ms: _Milliseconds
+
+    @model_validator(mode="after")
+    def _validate_action(self) -> Self:
+        if self.name not in GP_ACTION_NAMES or self.failed > self.calls:
+            raise ValueError("GP 工具名称或失败次数无效")
+        return self
+
+
+class GpDetails(_Record):
+    model: str = Field(pattern=r"\S", max_length=160)
+    assisted: bool
+    phases: list[GpPhase] = Field(max_length=64)
+    diagnostics: LimitDiagnostics | None = None
+    repair_rounds: _Count | None = None
+    actions: list[GpAction] | None = Field(default=None, max_length=len(GP_ACTION_NAMES))
+
+    @model_validator(mode="after")
+    def _validate_details(self) -> Self:
+        data = self.diagnostics
+        if (
+            data
+            and not self.assisted
+            and (data.developer_padding_fixes is not None or data.tester_padding_fixes is not None)
+        ):
+            raise ValueError("GP 辅助标记与修正记录不符")
+        if self.actions is not None and (
+            len({a.name for a in self.actions}) != len(self.actions)
+            or sum(a.calls for a in self.actions) != _sum_known(p.tools for p in self.phases)
+        ):
+            raise ValueError("GP 工具操作重复或与阶段计数不符")
+        return self
+
+    def check_side(self, case_id: str, is_direct: bool) -> None:
+        if any((p.role == "direct") != is_direct for p in self.phases):
+            raise ValueError("GP 阶段与作答入口不符")
+        if is_direct and (
+            len(self.phases) > 1 or self.actions is not None or self.repair_rounds is not None
+        ):
+            raise ValueError("GP 直连只允许一次调用且无工作台记录")
+        if (is_direct or case_id != "GP-002") and (self.assisted or self.diagnostics is not None):
+            raise ValueError("协作诊断和辅助仅适用于 GP-002 工作台")
+
+
 class Outcome(_Record):
     status: Literal["resolved", "unresolved", "error", "blocked"]
     elapsed_ms: _Count
@@ -218,6 +310,33 @@ class Outcome(_Record):
     tool_trace: list[ToolTurn] | None = Field(
         default=None, min_length=1, max_length=64, exclude_if=lambda v: v is None
     )
+    gp: GpDetails | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def _validate_gp(self) -> Self:
+        if not self.gp or not self.gp.phases:
+            return self
+        phases = self.gp.phases
+        # 单个阶段带小数，全程按整毫秒取整。响应分类与角色阶段各自对账。
+        if (
+            sum(p.elapsed_ms or 0 for p in phases) > self.elapsed_ms + 1
+            or _sum_known(p.input_tokens for p in phases) != self.input_tokens
+            or _sum_known(p.output_tokens for p in phases) != self.output_tokens
+        ):
+            raise ValueError("GP 阶段与整题用量不符")
+        if self.stages:
+            responses = _sum_known(p.responses for p in phases)
+            cached = _sum_known(p.cached_input_tokens for p in phases)
+            tools = _sum_known(p.tools for p in phases)
+            if (
+                (responses is not None and responses != sum(s.responses for s in self.stages))
+                or (
+                    cached is not None and cached != sum(s.cached_input_tokens for s in self.stages)
+                )
+                or (tools is not None and self.tool_counts and tools != self.tool_counts.total)
+            ):
+                raise ValueError("GP 角色阶段与响应分类不符")
+        return self
 
     @model_validator(mode="after")
     def _validate_stages(self) -> Self:
@@ -300,7 +419,8 @@ class SweCase(_Record):
     title: str = Field(pattern=r"\S", max_length=120)
     requirement: str = Field(pattern=r"\S", max_length=4000)
     base: _Commit
-    reference: _Commit
+    reference: _Commit | _Digest
+    materials: _Digest | None = Field(default=None, exclude_if=lambda v: v is None)
     red: int = Field(ge=1, le=2**53 - 1)
     green: int = Field(ge=1, le=2**53 - 1)
     direct: Outcome | None
@@ -308,9 +428,26 @@ class SweCase(_Record):
 
     @model_validator(mode="after")
     def _validate_results(self) -> Self:
+        is_gp = self.id in ("GP-001", "GP-002")
+        if self.id.upper().startswith("GP-") and not is_gp:
+            raise ValueError("GP 题号无效")
+        if is_gp and self.direct is None and self.platform is None:
+            raise ValueError("GP 缺少作答记录")
+        if is_gp != (self.materials is not None) or is_gp != (len(self.reference) == 64):
+            raise ValueError("评测材料和参考版本与题号不符")
         for is_direct, result in ((True, self.direct), (False, self.platform)):
             if result is None:
                 continue
+            if is_gp != (result.gp is not None):
+                raise ValueError("GP 题号与作答明细不符")
+            if result.gp:
+                result.gp.check_side(self.id, is_direct)
+                if (is_direct and result.request_id is not None) or (
+                    not is_direct
+                    and result.status in ("resolved", "unresolved")
+                    and not result.request_id
+                ):
+                    raise ValueError("GP 请求编号与作答入口不符")
             for calls in (result.cache_calls, result.tool_trace):
                 if any((call.role == "direct") != is_direct for call in calls or ()):
                     raise ValueError("调用角色与作答入口不符")
@@ -344,6 +481,10 @@ class SweReport(_Record):
     def _unique_cases(self) -> Self:
         if len({case.id for case in self.cases}) != len(self.cases):
             raise ValueError("评测题号重复")
+        if self.id.lower().startswith("swe-gp-") or any(c.materials for c in self.cases):
+            match = re.fullmatch(r"swe-(gp-00[12])-[a-z0-9-]{1,48}", self.id)
+            if not match or len(self.cases) != 1 or self.cases[0].id != match[1].upper():
+                raise ValueError("GP 轮次必须只包含同编号的一题")
         return self
 
 

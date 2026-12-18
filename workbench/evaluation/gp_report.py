@@ -13,7 +13,7 @@ from workbench.monitor import get_monitor_url
 from workbench.monitor.backend.json_body import parse_unique_json
 from workbench.tools.file_snapshot import read_snapshot
 
-from .gp_scope import LimitDiagnostics
+from .gp_diagnostics import LimitDiagnostics
 from .swe_eval import _write_report
 
 _CHECKS = TypeAdapter(dict[str, bool], config=ConfigDict(strict=True, hide_input_in_errors=True))
@@ -104,9 +104,9 @@ def _metrics(stages: list[_Stage]) -> dict[str, float | None]:
     }
 
 
-def _scores(path: Path, receipt: _Receipt, baseline: dict[str, bool]) -> list[str]:
-    status = _STATUS[receipt.status]
-    reason = _text(receipt.reason)
+def _read_checks(
+    path: Path, receipt: _Receipt, baseline: dict[str, bool]
+) -> dict[str, bool] | None:
     has_verdict = receipt.status in ("resolved", "unresolved")
     if has_verdict and receipt.side == "gemma" and not get_monitor_url(receipt.request_id):
         raise ValueError("已判分的工作台回执需要有效编号")
@@ -118,6 +118,16 @@ def _scores(path: Path, receipt: _Receipt, baseline: dict[str, bool]) -> list[st
             raise ValueError("隐藏检查项与基线不符")
         if has_verdict and all(checks.values()) != (receipt.status == "resolved"):
             raise ValueError("回执状态与验收结果不符")
+        return checks
+    return None
+
+
+def _scores(path: Path, receipt: _Receipt, baseline: dict[str, bool]) -> list[str]:
+    status = _STATUS[receipt.status]
+    reason = _text(receipt.reason)
+    has_verdict = receipt.status in ("resolved", "unresolved")
+    checks = _read_checks(path, receipt, baseline)
+    if checks is not None:
         scores = []
         for passed in (False, True):
             results = [checks[key] for key, ok in baseline.items() if ok == passed]
@@ -134,10 +144,8 @@ def _scores(path: Path, receipt: _Receipt, baseline: dict[str, bool]) -> list[st
     return [_text(receipt.model), status, reason, monitor, *scores]
 
 
-def _load(
-    folder: Path, baseline: dict[str, bool], case: str
-) -> tuple[list[str], dict[str, float | None], list[str], _Receipt]:
-    receipt = _Receipt.model_validate(_read(folder / "receipt.json"))
+def _validate_receipt(folder: Path, case: str, raw: object) -> _Receipt:
+    receipt = _Receipt.model_validate(raw)
     if receipt.task_id != case:
         raise ValueError("评测题号与报告不符")
     if receipt.side != folder.name:
@@ -148,6 +156,13 @@ def _load(
         case != "GP-002" or receipt.side != "gemma"
     ):
         raise ValueError("协作诊断仅适用于 GP-002 工作台")
+    return receipt
+
+
+def _load(
+    folder: Path, baseline: dict[str, bool], case: str
+) -> tuple[list[str], dict[str, float | None], list[str], _Receipt]:
+    receipt = _validate_receipt(folder, case, _read(folder / "receipt.json"))
     rows = _scores(folder / "checks.json", receipt, baseline)
     groups: dict[tuple[str, str], list[_Stage]] = defaultdict(list)
     for stage in receipt.stages:

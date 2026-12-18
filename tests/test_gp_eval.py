@@ -30,6 +30,7 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "copy"
     root.mkdir()
     monkeypatch.setattr(gp_eval, "_OUTPUT", tmp_path)
+    monkeypatch.setattr(gp_eval, "_publish", Mock())
     monkeypatch.setattr(gp_scope, "evaluation_root", lambda: root)
     monkeypatch.setattr(gp_eval, "evaluation_workspace", lambda _: nullcontext(root))
     monkeypatch.setattr(gp_eval, "base_commit", lambda _: "frozen")
@@ -164,7 +165,9 @@ def test_once_per_side_then_separate_grade(
     trial: SimpleNamespace, provider: str, model: str, passed: bool
 ) -> None:
     dest = trial.folder / provider
-    _main("run", "--agent", provider, "--execute")
+    with patch.object(gp_eval, "_publish") as publish:
+        _main("run", "--agent", provider, "--execute")
+        publish.assert_not_called()
     with pytest.raises(FileExistsError):
         _main("run", "--agent", provider, "--execute")
     assert not (dest / "checks.json").exists()
@@ -175,8 +178,15 @@ def test_once_per_side_then_separate_grade(
     assert data["status"] == "pending"
     assert (dest / "public-tests.patch").read_bytes() == b"test"
     scores = {"original": passed, "new": True}
-    with patch.object(gp_eval, "gp_checks", return_value=scores) as checks:
+    with (
+        patch.object(gp_eval, "gp_checks", return_value=scores) as checks,
+        patch.object(gp_eval, "_publish") as publish,
+    ):
         _main("grade", "--agent", provider)
+        if provider == "gemma":
+            publish.assert_called_once_with(trial.folder, GP_TASK)
+        else:
+            publish.assert_not_called()
     checks.assert_called_once_with(b"candidate", task=GP_TASK)
     assert json.loads((dest / "checks.json").read_bytes()) == scores
     assert json.loads(receipt.read_bytes())["status"] == ("resolved" if passed else "unresolved")
@@ -558,9 +568,13 @@ def test_limit_direct_with_jp_meter(trial: SimpleNamespace) -> None:
 def test_unconfirmed_assist_is_labelled_without_inventing_counts(trial: SimpleNamespace) -> None:
     name = "gp-002-unconfirmed"
     _main("prepare", name=name)
-    with patch.object(gp_eval, "run_development", return_value=SimpleNamespace(request_id=None)):
+    with (
+        patch.object(gp_eval, "run_development", return_value=SimpleNamespace(request_id=None)),
+        patch.object(gp_eval, "_publish") as publish,
+    ):
         _main("run", "--agent", "gemma", "--execute", "--assist-padding", name=name)
     folder = trial.folder.parent / name
+    publish.assert_called_once_with(folder, GP_LIMIT_TASK)
     data = json.loads((folder / "gemma/receipt.json").read_bytes())
     assert data["status"] == "error" and data["assist_padding"] and "diagnostics" not in data
     _main("report", name=name)

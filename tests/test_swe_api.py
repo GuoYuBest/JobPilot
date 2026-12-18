@@ -89,6 +89,162 @@ _CALL = dict(
     prefix_chars=None,
     repeated_chars=None,
 )
+_PHASE = dict(
+    role="backend_developer",
+    phase="task",
+    responses=1,
+    tools=1,
+    elapsed_ms=10.4,
+    input_tokens=30,
+    output_tokens=3,
+    cached_input_tokens=None,
+)
+_ACTION = dict(name="run_tests", calls=1, failed=0, elapsed_ms=6.52)
+_GP = dict(
+    model="gemma4:12b",
+    assisted=True,
+    phases=[_PHASE],
+    actions=[_ACTION],
+    diagnostics={"developer_padding_fixes": 0, "review_clean": True},
+    repair_rounds=0,
+)
+_GP_RESULT = dict(_RESULT, output_tokens=3, gp=_GP)
+_DIRECT_PHASE = dict(_PHASE, role="direct", phase="direct", cached_input_tokens=12)
+_GP_DIRECT = dict(
+    _TRACED,
+    request_id=None,
+    tool_trace=[dict(_TURN, role="direct")],
+    gp=dict(model="gpt-test", assisted=False, phases=[_DIRECT_PHASE]),
+)
+_GP_CASE = dict(
+    _CASE,
+    id="GP-002",
+    reference="b" * 64,
+    materials="c" * 64,
+    platform=_GP_RESULT,
+    direct=_GP_DIRECT,
+)
+_GP_REPORT = dict(_REPORT, id="swe-gp-002-sample", cases=[_GP_CASE])
+
+
+def test_gp_history_keeps_real_fractional_times_and_original_jp_shape(tmp_path: Path) -> None:
+    archive = tmp_path / f"{ARCHIVE_PREFIX}{_GP_REPORT['id']}.json"
+    archive.write_text(json.dumps(_GP_REPORT), encoding="utf8")
+    (tmp_path / REPORT_NAME).write_text(json.dumps(_REPORT), encoding="utf8")
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
+        assert client.get(SWE_PATH, headers=_HEADERS).json() == {"report": _REPORT}
+        history = client.get(SWE_HISTORY_PATH, headers=_HEADERS).json()
+        assert history["skipped"] == 0 and history["reports"][0] == _REPORT
+        case = history["reports"][1]["cases"][0]
+        assert case["reference"] == "b" * 64 and case["materials"] == "c" * 64
+        details = case["platform"]["gp"]
+        assert details["assisted"] and details["diagnostics"]["developer_padding_fixes"] == 0
+        assert details["phases"] == [_PHASE] and details["actions"] == [_ACTION]
+        assert case["direct"]["tool_trace"] == _GP_DIRECT["tool_trace"]
+        archive.write_text(json.dumps(_GP_REPORT).replace("run_tests", "private"), encoding="utf8")
+        assert client.get(SWE_HISTORY_PATH, headers=_HEADERS).json() == {
+            "reports": [_REPORT],
+            "skipped": 1,
+        }
+
+
+def test_gp_legacy_missing_and_partial_measurements() -> None:
+    partial = dict(_PHASE, phase=None, input_tokens=None, responses=None, tools=0)
+    for phases, actions in (([], None), ([partial], [])):
+        details = dict(model="fixture", assisted=False, phases=phases, actions=actions)
+        result = dict(
+            _GP_RESULT,
+            gp=details,
+            status="error",
+            request_id=None,
+            fixed=None,
+            retained=None,
+            input_tokens=None,
+        )
+        case = dict(_GP_CASE, id="GP-001", platform=result, direct=None)
+        report = SweReport.model_validate(dict(_GP_REPORT, id="swe-gp-001-note", cases=[case]))
+        platform = report.cases[0].platform
+        assert platform and platform.gp and platform.gp.actions == actions
+        assert platform.input_tokens is None
+    SweReport.model_validate(dict(_GP_REPORT, cases=[dict(_GP_CASE, platform=None)]))
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        dict(_GP_REPORT, id="swe-local-1"),
+        dict(_GP_REPORT, id="swe-gp-001-sample"),
+        dict(_GP_REPORT, cases=[_GP_CASE, _CASE]),
+        dict(_GP_REPORT, cases=[_CASE]),
+        dict(_REPORT, cases=[dict(_CASE, materials="c" * 64)]),
+        dict(_REPORT, cases=[dict(_CASE, reference="d" * 64)]),
+        dict(_REPORT, cases=[dict(_CASE, platform=_GP_RESULT)]),
+        dict(_REPORT, cases=[dict(_CASE, id="GP-003")]),
+        dict(_GP_REPORT, cases=[dict(_GP_CASE, materials=None)]),
+        dict(_GP_REPORT, cases=[dict(_GP_CASE, materials="f" * 40)]),
+        dict(_GP_REPORT, cases=[dict(_GP_CASE, reference="d" * 40)]),
+        dict(_GP_REPORT, cases=[dict(_GP_CASE, base="c" * 64)]),
+        dict(_GP_REPORT, cases=[dict(_GP_CASE, direct=None, platform=None)]),
+        dict(_GP_REPORT, cases=[dict(_GP_CASE, platform=_RESULT)]),
+        dict(_GP_REPORT, cases=[dict(_GP_CASE, platform=dict(_GP_RESULT, request_id=None))]),
+        dict(_GP_REPORT, cases=[dict(_GP_CASE, direct=dict(_GP_DIRECT, request_id="a" * 32))]),
+        dict(_GP_REPORT, id="swe-gp-001-test", cases=[dict(_GP_CASE, id="GP-001")]),
+    ],
+)
+def test_gp_requires_separate_round_materials_and_outcomes(report: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        SweReport.model_validate(report)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(assisted=False),
+        dict(diagnostics={"review_clean": 1}),
+        dict(diagnostics={"command": "private"}),
+        dict(repair_rounds=-1),
+        dict(phases=[dict(_PHASE, role="direct", phase="direct")]),
+        dict(phases=[dict(_PHASE, phase="review")]),
+        dict(phases=[dict(_PHASE, role="unknown", phase=None)]),
+        dict(phases=[dict(_PHASE, input_tokens=None)]),
+        dict(phases=[dict(_PHASE, input_tokens=31)]),
+        dict(phases=[dict(_PHASE, output_tokens=4)]),
+        dict(phases=[dict(_PHASE, cached_input_tokens=31)]),
+        dict(phases=[dict(_PHASE, elapsed_ms=11.1)]),
+        dict(phases=[dict(_PHASE, elapsed_ms=float("nan"))]),
+        dict(phases=[dict(_PHASE, tools=None)]),
+        dict(phases=[dict(_PHASE, tools=2)]),
+        dict(phases=[dict(_PHASE, tools=2)], actions=[_ACTION, _ACTION]),
+        dict(actions=[dict(_ACTION, failed=2)]),
+        dict(actions=[dict(_ACTION, calls=0)], phases=[dict(_PHASE, tools=0)]),
+        dict(actions=[dict(_ACTION, elapsed_ms=-1)]),
+        dict(actions=[dict(_ACTION, name="private")]),
+    ],
+)
+def test_gp_verified_stage_and_action_metrics(change: dict[str, object]) -> None:
+    result = dict(_GP_RESULT, gp=_GP | change)
+    with pytest.raises(ValidationError):
+        SweReport.model_validate(dict(_GP_REPORT, cases=[dict(_GP_CASE, platform=result)]))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(assisted=True),
+        dict(diagnostics={}),
+        dict(repair_rounds=0),
+        dict(actions=[_ACTION]),
+        dict(phases=[_PHASE]),
+        dict(phases=[dict(_DIRECT_PHASE, responses=2)]),
+        dict(phases=[dict(_DIRECT_PHASE, cached_input_tokens=11)]),
+        dict(phases=[dict(_DIRECT_PHASE, tools=2)]),
+    ],
+)
+def test_gp_direct_reconciles_with_available_swe_metrics(change: dict[str, object]) -> None:
+    details = dict(model="fixture", assisted=False, phases=[_DIRECT_PHASE])
+    result = dict(_GP_DIRECT, gp=details | change)
+    with pytest.raises(ValidationError):
+        SweReport.model_validate(dict(_GP_REPORT, cases=[dict(_GP_CASE, direct=result)]))
 
 
 def test_direct_rejects_workbench_warmup_call() -> None:

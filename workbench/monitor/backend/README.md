@@ -58,6 +58,24 @@
 
 ## 代码评测报告
 
+GP 归档沿用 `/api/swe/history`。轮次号为 `swe-` 加原 `gp-001-*` 或 `gp-002-*` 目录名，
+每轮只有同编号的一题，至少有一侧作答。`base` 是 40 位 Git 提交号，`reference` 是参考补丁的
+64 位 SHA-256，`materials` 是冻结评测材料清单的 SHA-256。普通 SWE 报告沿用 40 位参考提交，
+不附带 `materials` 或 `gp`，保留历史摘要。
+
+GP 每个非空结果均含 `gp`。其中 `model` 表示该侧模型，`assisted` 标记 GP-002 工作台是否启用
+空白断言辅助。即使修正条数为零，辅助轮次也单独展示。`phases` 按角色调用顺序记录最多 64 项，
+缺测时可为空数组。每行包含角色 `role`、阶段 `phase`、响应数 `responses`、工具数 `tools`、
+`elapsed_ms`、`input_tokens`、`output_tokens` 和 `cached_input_tokens`。角色以外的缺测字段为
+`null`。直连至多一行，工作台按意图、需求、拆分、开发、返修、测试及审查核验角色。阶段耗时允许小数，
+合计与整毫秒全程耗时核对时保留 1 毫秒舍入余量。阶段输入与输出分别核对整题值，缺项不补零。
+若同时存在响应分类 `stages`，已知的响应、缓存和工具总数必须一致，两种明细不能相加。
+
+工作台可附 `repair_rounds`、`actions` 和 GP-002 的 [diagnostics](../../evaluation/gp_diagnostics.py)。
+工具操作按[白名单](../../evaluation/gp_actions.py)每种至多一行，只接收操作名 `name`、调用数 `calls`、
+失败数 `failed` 和耗时 `elapsed_ms`。失败数不超过调用数，调用合计须等于阶段工具总数。
+缺少完整记录时省略或传 `null`，空数组表示已确认没有调用。
+
 每组结果可选 `stages`。缺失或 null 表示没有完整计量。有值时必须是非空数组，按 [响应分类](../../evaluation/README.md#自建-swe-代码评测)每类至多一项。每行包含 `stage`、正整数 `responses`、非负整数 `elapsed_ms`、`input_tokens`、`cached_input_tokens` 和 `output_tokens`。缓存不得超过输入，阶段输入和输出分别与题目总量相等，累计耗时不超过题目耗时。
 
 每侧可选 `tool_counts`。缺失或 `null` 表示工具计数未知，序列化时省略，保留旧报告摘要。提供计数时必须有完整 `stages`。复用 Pydantic 的严格记录和非负安全整数校验，六个字段均必填，不接受额外字段。`total` 是去重后的实际工具调用次数，`search`、`read`、`edit`、`verify`、`other` 分别统计涉及检索、阅读、修改、验证、其他操作的调用次数。同一次调用在每类最多计一次，可以同时计入多类，包括 `other`。任一分类计数不得超过总数，各类之和不得小于总数。全部为零代表已确认没有工具调用。LangChain 回调和模型响应次数不能推算 CLI 工具次数，两者没有固定大小关系。

@@ -344,7 +344,7 @@ def test_selection_has_only_distinct_combinations() -> None:
 def test_padded_failure_feedback_keeps_actual_assertion(
     wrong: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from workbench.evaluation.gp_scope import LimitDiagnostics
+    from workbench.evaluation.gp_diagnostics import LimitDiagnostics
 
     scope = Mock(diagnostics=LimitDiagnostics())
     monkeypatch.setattr(gp_agent, "limit_scope", lambda _: scope)

@@ -1,3 +1,4 @@
+import { type GpData, validGp } from './swe-gp.ts'
 import { request, validText } from './json-request.ts'
 import { type CacheCall, count, validCacheCalls } from './swe-cache.ts'
 import { groupLabels, isSubtype, type Stage, stageLabels, type ToolCounts, toolMeans, type ToolTurn, type TraceStage, validTools } from './swe-tools.ts'
@@ -9,6 +10,7 @@ export type Outcome = {
   fixed: number | null; retained: number | null; elapsed_ms: number
   input_tokens: number | null; output_tokens: number | null
   reason: string; request_id: string | null
+  gp?: GpData
   stages?: Stage[] | null
   tool_counts?: ToolCounts | null
   tool_trace?: ToolTurn[] | null
@@ -16,6 +18,7 @@ export type Outcome = {
 }
 export type SweCase = {
   id: string; title: string; requirement: string; base: string; reference: string
+  materials?: string
   red: number; green: number; direct: Outcome | null; platform: Outcome | null
 }
 export type SweReport = { version: 1; id: string; created: string; model: string; cases: SweCase[] }
@@ -43,7 +46,7 @@ function validStages(raw: unknown, elapsed: number, input: number | null, output
   return ms <= elapsed && incoming === input && outgoing === output
 }
 
-function validOutcome(value: unknown, red: number, green: number, side: 'direct' | 'platform') {
+function validOutcome(value: unknown, gp: string | null, red: number, green: number, side: 'direct' | 'platform') {
   if (value === null) return true
   if (!isObject(value)) return false
   const { status, request_id, elapsed_ms, input_tokens, output_tokens, fixed, retained, reason } = value
@@ -55,6 +58,11 @@ function validOutcome(value: unknown, red: number, green: number, side: 'direct'
   if (!validStages(value.stages, elapsed_ms, input_tokens, output_tokens)
     || !validCacheCalls(value.cache_calls, value.stages, side)
     || !validTools(value.tool_counts, value.tool_trace, value.stages, value.cache_calls, side)) return false
+  if (gp) {
+    if (!validGp(value.gp, side, gp, input_tokens, output_tokens, elapsed_ms, value.stages, value.tool_counts)
+      || (side === 'direct' && request_id !== null)
+      || (side === 'platform' && (status === 'resolved' || status === 'unresolved') && !request_id)) return false
+  } else if (value.gp != null) return false
   if (status === 'blocked' || status === 'error') return true
   return (status === 'resolved' || status === 'unresolved') && fixed !== null && retained !== null
     && (status === 'resolved') === (fixed === red && retained === green)
@@ -69,11 +77,16 @@ export function validSnapshot(data: unknown): data is { report: SweReport | null
   const date = new Date(v.created)
   if (!(date.getUTCFullYear() > 0) || date.toISOString().slice(0, 19) !== v.created.slice(0, 19)) return false
   const rows = v.cases
+  const gp = /^swe-(gp-00[12])-[a-z0-9-]{1,48}$/.exec(v.id)?.[1].toUpperCase() ?? null
+  if (!gp && /^swe-gp-/i.test(v.id)) return false
+  const digest = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
   return Array.isArray(rows) && rows.length > 0 && rows.length <= 100 && rows.every(row =>
     isObject(row) && isId(row.id) && validText(row.title, 120) && validText(row.requirement, 4000)
-    && isSha(row.base) && isSha(row.reference) && count(row.red) && row.red > 0
-    && count(row.green) && row.green > 0 && validOutcome(row.direct, row.red, row.green, 'direct')
-    && validOutcome(row.platform, row.red, row.green, 'platform')) && new Set(rows.map(row => row.id)).size === rows.length
+    && isSha(row.base) && (gp ? rows.length === 1 && row.id === gp && digest(row.reference) && digest(row.materials)
+      && (row.platform != null || row.direct != null) : isSha(row.reference) && row.materials == null && !/^GP-/i.test(row.id))
+    && count(row.red) && row.red > 0
+    && count(row.green) && row.green > 0 && validOutcome(row.direct, gp, row.red, row.green, 'direct')
+    && validOutcome(row.platform, gp, row.red, row.green, 'platform')) && new Set(rows.map(row => row.id)).size === rows.length
 }
 
 type History = { reports: SweReport[]; skipped: number }
@@ -106,7 +119,7 @@ export function isJudged(row: Outcome | null | undefined): row is Outcome {
 
 export function pairedCases(cases: SweCase[]) {
   return cases.filter((item): item is SweCase & { direct: Outcome; platform: Outcome } =>
-    isJudged(item.direct) && isJudged(item.platform))
+    isJudged(item.direct) && isJudged(item.platform) && !item.platform.gp?.assisted)
 }
 
 type Usage = Omit<Stage, 'responses'> & { responses?: number }

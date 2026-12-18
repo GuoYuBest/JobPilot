@@ -2,7 +2,7 @@ import { Layers, Users, ChartColumn, LayoutGrid, Wrench, CircleCheck, Info, X, A
 import { useRef, useEffect, useState } from 'react'
 import { ratio } from './evaluation'
 import { duration } from './labels'
-import { type Arm, compareCases, hasResults, type Picks, readPicks, resolvePicks, savePicks } from './swe-comparison'
+import { type Arm, compareCases, gpBaseline, hasResults, type Picks, readPicks, resolvePicks, savePicks } from './swe-comparison'
 import { cacheRoles, cacheStats } from './swe-cache'
 import { stageComparison, roleComparison, responsePhase } from './swe-breakdown'
 import {
@@ -13,6 +13,8 @@ import {
   isJudged, type Outcome, pairedCases, readSwe, summarize, type SweCase, type SweReport, toolComparison,
 } from './swe-report'
 import { useTaskRead } from './use-task-read'
+import { gpTotals } from './swe-gp'
+import { GpUsage, GpDiagnosis, GpTools, type GpEntry } from './GpUsage'
 import './swe-panel.css'
 
 const labels = { direct: 'Codex 直连', platform: 'JobPilot 工作台' }
@@ -97,11 +99,12 @@ function Results({ item, outcome, reference }: {
   item: SweCase; outcome: Outcome | null; reference?: Outcome | null
 }) {
   if (!outcome) return <div className="swe-wait">待测</div>
-  const base = isJudged(outcome) && isJudged(reference) ? reference : null
+  const base = !outcome.gp?.assisted && isJudged(outcome) && isJudged(reference) ? reference : null
   const tokens = (row: Outcome | null) => row?.input_tokens == null || row.output_tokens == null
     ? null : row.input_tokens + row.output_tokens
   return <div>
     <div className="row">
+      {outcome.gp && <b>{outcome.gp.model}{outcome.gp.assisted && ' · 辅助'}</b>}
       <b className={'swe-result ' + outcome.status}>{states[outcome.status]}</b>
       <span>修复 <Metric value={outcome.fixed} base={base?.fixed} /> / {item.red}</span>
       <span>回归 <Metric value={outcome.retained} base={base?.retained} /> / {item.green}</span>
@@ -278,7 +281,7 @@ function ToolRow({ stage, cases, stats }: {
   </>
 }
 
-function ToolCanvas({ paired, cases }: { paired: ReturnType<typeof pairedCases>; cases: ComparedCases }) {
+function ToolCanvas({ paired, cases, entries }: { entries: GpEntry[]; paired: ReturnType<typeof pairedCases>; cases: ComparedCases }) {
   const [group, setGroup] = useState<'group' | 'stage' | 'kind' | 'action'>('group')
   const { traceCount, summary } = toolComparison(paired)
   const turns = cases.flatMap(item => sides.flatMap(side => item[side]?.tool_trace ?? []))
@@ -289,8 +292,10 @@ function ToolCanvas({ paired, cases }: { paired: ReturnType<typeof pairedCases>;
     : group === 'kind' ? toolKinds.filter(kind => tools.some(tool => tool.kind === kind)) : toolStages
   return <section id="swe-tools" className="panel swe-canvas swe-stages swe-tools" aria-label="工具对比">
     <div className="row">
-      <h2><Wrench size={17} />工具对比</h2><span className="counter">每题平均</span>
-      <span className="counter">双侧明细 {traceCount} / {paired.length} 题</span>
+      <h2><Wrench size={17} />工具对比</h2>
+      {entries.length ? <span className="counter">GP · 实际调用</span> : <>
+        <span className="counter">每题平均</span><span className="counter">双侧明细 {traceCount} / {paired.length} 题</span>
+      </>}
       {hasTrace && <>
         <span className="swe-cost">点击行名展开工具明细</span>
         <div className="swe-grouping" role="group" aria-label="工具分组">
@@ -301,6 +306,10 @@ function ToolCanvas({ paired, cases }: { paired: ReturnType<typeof pairedCases>;
         </div>
       </>}
     </div>
+    {!!entries.length && <>
+      <GpTools entries={entries} />
+      <div className="swe-notes">缺少工具操作明细时按阶段列出调用数，独立耗时与失败数不推算。</div>
+    </>}
     {hasTrace ? <>
       {group === 'action' && tools.some(tool => !tool.subtypes) && <div className="swe-coverage">
         部分工具没有细分标签，仅按已有操作识别，无法确认的标为未细分。
@@ -327,7 +336,7 @@ function ToolCanvas({ paired, cases }: { paired: ReturnType<typeof pairedCases>;
         均值只统计同版本、双方已判且工具明细齐全的题。一次工具调用可涉及多个阶段或操作，全程只计一次。展开后只列匹配工具，实测 Token 属于整次响应。
         <br />工具耗时为各次独立耗时之和，可能并行。返回大小按 UTF-8 字节计，估算 Token 不计入实测。括号为已记录次数 / 工具次数，部分缺测只汇总已知值，不标升降。文件修改未返回文本时，大小与估算值显示“—”。
       </div>
-    </> : <div className="swe-notes">所选报告未提供工具明细，无法比较独立耗时和返回量。</div>}
+    </> : entries.length ? null : <div className="swe-notes">所选报告未提供工具明细，无法比较独立耗时和返回量。</div>}
   </section>
 }
 
@@ -337,18 +346,26 @@ type ComparisonProps = {
   setPicks: (value: Partial<Picks>) => void
 }
 
-function Picker({ side, selected, reports, onChange }: {
+function gpData(report: SweReport | undefined, side: Arm) {
+  return report?.cases[0][side]?.gp
+}
+
+function Picker({ side, selected, reports, onChange, single }: {
+  single?: boolean
   side: Arm; selected: string; reports: SweReport[]; onChange: (id: string) => void
 }) {
   const available = reports.filter(report => hasResults(report, side))
   const current = available.find(item => item.id === selected)
-  const label = (item: SweReport) => dateLabel(item) + ' · ' + item.id
+  const label = (item: SweReport) => {
+    const data = gpData(item, side)
+    return dateLabel(item) + ' · ' + (data ? data.model + (data.assisted ? ' · 规则辅助' : '') + ' · ' + item.id.slice(4) : item.id)
+  }
   return <div className="swe-picker">
     <h2>{labels[side]}</h2>
     <select aria-label={side === 'direct' ? '左侧评测记录' : '右侧评测记录'}
       value={selected} title={current && label(current)} disabled={!available.length}
       onChange={event => onChange(event.target.value)}>
-      {!available.length && <option value="">暂无记录</option>}
+      {single ? <option value="">仅查看工作台</option> : !available.length && <option value="">暂无记录</option>}
       {available.map(item => {
         const tested = item.cases.filter(row => row[side]).length
         const coverage = tested === item.cases.length ? '' : ' · 已测 ' + tested + '/' + item.cases.length
@@ -410,6 +427,7 @@ function CanvasNav() {
       <p>总览汇总各侧所选轮次，解决率只计已判任务。同题同版本且均已判分才比较差异。缓存属于输入，总 Token 为输入与输出之和。</p>
       <p>阶段均值按双方记录齐全的同题计算。一次响应仅归一行。仅含检索和阅读的归入检索与阅读，多类操作中含测试或检查的归入组合验证，其余多类操作归入其他组合。</p>
       <p>耗时按连续用量更新的间隔统计，可能包含上次工具执行时间。全程含未分配耗时。工具独立计时，返回 Token 为估算值，不加入实际用量。</p>
+      <p>GP 按角色阶段统计，每条阶段记录代表一次调用。辅助轮次及评测材料不同的题不计算差异。</p>
     </dialog>
   </nav>
 }
@@ -417,19 +435,21 @@ function CanvasNav() {
 function overviewStats(items: (Outcome | null)[]) {
   const summary = summarize(items)
   const results = items.filter((row): row is Outcome => row !== null)
+  const gp = results[0]?.gp
+  const stats = gp?.phases.length ? gpTotals(gp.phases) : null
   const complete = results.length && results.every(row => row.stages?.length)
   const stages = results.flatMap(row => row.stages ?? [])
-  const input = stages.reduce((v, s) => v + s.input_tokens, 0)
-  const cached = stages.reduce((v, s) => v + s.cached_input_tokens, 0)
+  const input = stats ? stats.input : stages.reduce((v, s) => v + s.input_tokens, 0)
+  const cached = stats?.cached ?? (complete ? stages.reduce((v, s) => v + s.cached_input_tokens, 0) : null)
   return {
     ...summary,
     rate: summary.judged ? summary.resolved / summary.judged : null,
-    uncached: complete ? input - cached : null,
-    hit: complete && input ? cached / input : null,
-    calls: results.length && results.every(row => row.cache_calls || row.tool_trace)
+    uncached: cached != null && input != null ? input - cached : null,
+    hit: cached != null && input ? cached / input : null,
+    calls: stats ? stats.calls : results.length && results.every(row => row.cache_calls || row.tool_trace)
       ? results.reduce((v, r) => v + (r.cache_calls?.length ?? r.tool_trace?.length ?? 0), 0) : null,
-    responses: complete ? stages.reduce((v, r) => v + r.responses, 0) : null,
-    tools: results.length && results.every(row => row.tool_counts)
+    responses: stats ? stats.responses : complete ? stages.reduce((v, r) => v + r.responses, 0) : null,
+    tools: stats ? stats.tools : results.length && results.every(row => row.tool_counts)
       ? results.reduce((v, r) => v + (r.tool_counts?.total ?? 0), 0) : null,
   }
 }
@@ -447,6 +467,9 @@ function Overview({ left, right, comparable }: { left?: SweReport; right?: SweRe
     direct: overviewStats(left?.cases.map(c => c.direct) ?? []),
     platform: overviewStats(right?.cases.map(c => c.platform) ?? []),
   }
+  const platform = gpData(right, 'platform')
+  const models = [gpData(left, 'direct')?.model ?? left?.model, platform?.model ?? right?.model]
+  const single = !left && !!platform
   function delta(field: OverviewKey) {
     const a = data.direct[field], b = data.platform[field]
     if (!comparable || a == null || b == null) return '—'
@@ -462,12 +485,14 @@ function Overview({ left, right, comparable }: { left?: SweReport; right?: SweRe
     <div className="row">
       <h2><ChartColumn size={17} />评测总览</h2>
       <span className="counter">{comparable ? '同版本 ' + data.direct.total + ' 题' : '仅展示各侧结果'}</span>
-      <span className="swe-cost">{left?.model === right?.model ? left?.model : [left?.model, right?.model].join(' / ')}</span>
-      <span className="swe-caption">工作台相对 Codex 直连 · 比率差异按百分点计算</span>
+      <span className="swe-cost">{[...new Set(models.filter(Boolean))].join(' / ')}</span>
+      {platform?.assisted && <span className="swe-result">辅助评测</span>}
+      <span className="swe-caption">{single ? '仅查看工作台' : comparable
+        ? '工作台相对 Codex 直连 · 比率差异按百分点计算' : '同题同版且均已判分的非辅助轮次才计算差异'}</span>
     </div>
     <div className="swe-scroll"><table aria-label="评测结果与用量">
       <thead><tr><th>评测对象</th>{overviewKeys.map(k => <th key={k}>{overviewLabels[k]}</th>)}</tr></thead>
-      <tbody>{sides.map(side => <tr key={side} className={side}>
+      <tbody>{sides.map(side => single && side === 'direct' ? null : <tr key={side} className={side}>
         <th scope="row">{labels[side]}<small>已解决 {data[side].resolved} / {data[side].total}</small></th>
         {overviewKeys.map(k => {
           const value = data[side][k], a = data.direct[k], b = data.platform[k]
@@ -478,9 +503,11 @@ function Overview({ left, right, comparable }: { left?: SweReport; right?: SweRe
           </td>
         })}
       </tr>)}</tbody>
-      <tfoot><tr><th scope="row">工作台差异</th>{overviewKeys.map(k => <td key={k}>{delta(k)}</td>)}</tr></tfoot>
+      {!single && <tfoot><tr><th scope="row">工作台差异</th>{overviewKeys.map(k => <td key={k}>{delta(k)}</td>)}</tr></tfoot>}
     </table></div>
+    {platform && <GpDiagnosis data={platform} />}
     {sides.map(side => {
+      if (single && side === 'direct') return null
       const t = data[side]
       return t.resolved === t.total && t.total > 0 ? null : <div key={side} className="swe-notes">
         {t.total ? labels[side] + '　未解决 ' + (t.judged - t.resolved) + '　受阻 ' + t.blocked + '　执行异常 ' + t.errors + '　待测 ' + t.pending
@@ -494,6 +521,11 @@ function Overview({ left, right, comparable }: { left?: SweReport; right?: SweRe
 function Comparison({ reports, picks, setPicks }: ComparisonProps) {
   const left = reports.find(item => item.id === picks.left)
   const right = reports.find(item => item.id === picks.right)
+  const entries: GpEntry[] = sides.flatMap(side => {
+    const report = side === 'direct' ? left : right
+    const data = gpData(report, side)
+    return data && report ? [{ data, side, label: report.cases[0].id + ' · ' + data.model }] : []
+  })
   const cases = compareCases(left, right)
   const paired = pairedCases(cases)
   const sameSet = cases.every(item => !item.absent)
@@ -501,32 +533,37 @@ function Comparison({ reports, picks, setPicks }: ComparisonProps) {
     direct: { report: left, key: 'left' },
     platform: { report: right, key: 'right' },
   } as const
+  const single = !left && !!gpData(right, 'platform')
   const comparable = sameSet && paired.length === cases.length && paired.length > 0
   return <section className="swe-comparison" aria-label="评测对比">
     <div className="swe-sticky">
       <div className="swe-toolbar">
-        <Picker side="direct" selected={picks.left} reports={reports} onChange={left => setPicks({ left })} />
+        <Picker side="direct" single={!!gpData(right, 'platform')} selected={picks.left} reports={reports} onChange={left => setPicks({ left })} />
         <Picker side="platform" selected={picks.right} reports={reports} onChange={right => setPicks({ right })} />
       </div>
       <CanvasNav />
     </div>
     <Overview left={left} right={right} comparable={comparable} />
-    <Stages paired={paired} />
-    <ToolCanvas key={picks.left + ':' + picks.right} paired={paired} cases={cases} />
-    <RoleCanvas paired={paired} />
+    {entries.length === 1 && left && right && <div className="swe-notes gp-mixed">
+      GP 与 JP 使用不同的计量口径。下方阶段与角色仅列 GP 记录，两侧结果可在逐题验收核对。
+    </div>}
+    {entries.length ? <GpUsage entries={entries} /> : <Stages paired={paired} />}
+    <ToolCanvas key={picks.left + ':' + picks.right} paired={paired} cases={cases} entries={entries} />
+    {entries.length ? <GpUsage entries={entries} byRole /> : <RoleCanvas paired={paired} />}
     <div className="panel swe-canvas" id="swe-cases">
       <div className="row"><h2><CircleCheck size={17} />逐题验收</h2><span className="counter">{cases.length} 题</span></div>
       <section className="swe-grid" aria-label="逐题验收">
-        {cases.map(item => <article key={item.id + ':' + (item.absent ?? 'both')} className="swe-columns">
+        {cases.map(item => <article key={item.id + ':' + (item.absent ?? 'both')} className={single ? 'swe-columns gp-single' : 'swe-columns'}>
           <div>
             <div className="row"><span className="counter">{item.id}</span><b>{item.title}</b></div>
             <details>
               <summary>查看需求与版本 <ChevronDown size={14} /></summary>
               <p>{item.requirement}</p>
-              <p>起点 <code>{item.base}</code><br />参考 <code>{item.reference}</code></p>
+              <p>起点 <code>{item.base}</code><br />{item.materials ? '参考补丁' : '参考'} <code>{item.reference}</code>
+                {item.materials && <><br />评测材料 <code>{item.materials}</code></>}</p>
             </details>
           </div>
-          {sides.map(side => item.absent === columns[side].key
+          {sides.map(side => single && side === 'direct' ? null : item.absent === columns[side].key
             ? <div className="swe-wait" key={side}>此轮无同版本题目</div>
             : <Results key={side + ':' + columns[side].report?.id} item={item} outcome={item[side]}
               reference={side === 'platform' ? item.direct : null} />)}
@@ -547,13 +584,14 @@ export default function SwePanel() {
   const [storageFailed, setStorageFailed] = useState(false)
   const reports = data?.reports ?? []
   const picks = resolvePicks(reports, selection)
+  const latest = reports.find(report => /^gemma/i.test(gpData(report, 'platform')?.model ?? ''))
   const missing = !!(picks && selection && (
     (selection.left && selection.left !== picks.left) || (selection.right && selection.right !== picks.right)
   ))
   function select(next: Partial<Picks>) {
     if (!picks) return
     const value = {
-      left: next.left ?? (selection?.left || picks.left),
+      left: next.left ?? (selection?.left ?? picks.left),
       right: next.right ?? (selection?.right || picks.right),
     }
     setSelection(value)
@@ -568,6 +606,8 @@ export default function SwePanel() {
     <div className="summary">
       <div className="row"><h1>代码评测</h1><span className="counter">自建 SWE</span></div>
       <div className="row">
+        {latest && <button type="button" className="outline" disabled={loading}
+          onClick={() => select({ left: gpBaseline(reports, latest), right: latest.id })}>最新 Gemma</button>}
         <button className="outline" disabled={loading} onClick={refresh}><RefreshCw size={14} />刷新报告</button>
       </div>
     </div>

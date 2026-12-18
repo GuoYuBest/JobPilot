@@ -6,34 +6,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt
-
 from workbench.models.codex_model import evaluation_root
 from workbench.tools.gp_workspace import GPWorkspace
 from workbench.tools.retrieval_scope import public_task_scope
 
 from .gp_case import GP_LIMIT_TASK, GP_TASK
+from .gp_diagnostics import LimitDiagnostics
 from .swe_dataset import Task
-
-
-class LimitDiagnostics(BaseModel):
-    """GP-002 本次工作台请求的协作计量，未观测字段保留为空。"""
-
-    model_config = ConfigDict(
-        strict=True, extra="forbid", validate_assignment=True, hide_input_in_errors=True
-    )
-    manager_files: int | None = Field(default=None, ge=1, le=4)
-    developer_files: int | None = Field(default=None, ge=1, le=4)
-    manager_sources: int | None = Field(default=None, ge=0, le=4)
-    developer_sources: int | None = Field(default=None, ge=0, le=4)
-    first_gaps: NonNegativeInt | None = None
-    final_gaps: NonNegativeInt | None = None
-    independent_cases: NonNegativeInt | None = None
-    developer_padding_fixes: NonNegativeInt | None = None
-    tester_padding_fixes: NonNegativeInt | None = None
-    review_limit: bool | None = None
-    review_duplicate: bool | None = None
-    review_clean: bool | None = None
 
 
 @dataclass

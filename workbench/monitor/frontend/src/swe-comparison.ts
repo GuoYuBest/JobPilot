@@ -53,7 +53,10 @@ export function resolvePicks(reports: SweReport[], saved: Picks | null): Picks |
   }
   const right = resolve(saved?.right, 'platform')
   let left = resolve(saved?.left, 'direct')
-  if (left && saved?.left !== left && right === reports[0].id && left !== right) {
+  const selected = reports.find(report => report.id === right)
+  if (selected?.cases[0].platform?.gp && (!saved || !saved.left)) {
+    left = saved ? '' : gpBaseline(reports, selected)
+  } else if (left && saved?.left !== left && right === reports[0].id && left !== right) {
     // 最新工作台轮次可能只跑了工作台。优先配齐同一套题，避免单题复测占用整套基准。
     const latest = reports[0]
     const complete = reports.find(report => report.cases.length === latest.cases.length
@@ -64,12 +67,18 @@ export function resolvePicks(reports: SweReport[], saved: Picks | null): Picks |
   return { left, right }
 }
 
+export function gpBaseline(reports: SweReport[], platform: SweReport) {
+  if (platform.cases[0].platform?.gp?.assisted) return ''
+  return reports.find(report => hasResults(report, 'direct')
+    && compareCases(report, platform).every(row => !row.absent))?.id ?? ''
+}
+
 export function compareCases(left: SweReport | undefined, right: SweReport | undefined): Compared[] {
   // 每轮题号已校验唯一。题号相同但验收条件改变时保留两行，避免跨版本配对。
   const remaining = new Map(right?.cases.map(row => [row.id, row]))
   const rows = (left?.cases ?? []).map<Compared>(row => {
     const other = remaining.get(row.id)
-    if (other && row.base === other.base && row.reference === other.reference
+    if (other && row.materials === other.materials && row.base === other.base && row.reference === other.reference
       && row.requirement === other.requirement && row.red === other.red && row.green === other.green) {
       remaining.delete(row.id)
       return { ...row, platform: other.platform }

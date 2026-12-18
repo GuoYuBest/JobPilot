@@ -12,7 +12,7 @@
 
 [工具](../workbench/workflow/README.md#固定组合与复用边界)离线回归用 `uv run --locked pytest tests -k tool`。
 
-[GP-002](../workbench/evaluation/README.md#gp-002-工作台评测) 用 `uv run --locked pytest tests -k "test_gp_"` 离线验证[选材和补丁](test_gp_workspace.py)、[边界预期](test_gp_boundaries.py)、[独立测试与返修](test_gp_agent.py)和[报告](test_gp_report.py)。模拟回执不代表真实模型通过。
+[GP-002](../workbench/evaluation/README.md#gp-002-工作台评测) 用 `uv run --locked pytest tests -k "test_gp_"` 离线验证[选材和补丁](test_gp_workspace.py)、[边界预期](test_gp_boundaries.py)、[独立测试与返修](test_gp_agent.py)、[报告](test_gp_report.py)、[工具统计](test_gp_actions.py)和[历史归档](test_gp_archive.py)。模拟回执不代表真实模型通过。
 
 ## 测试临时目录
 

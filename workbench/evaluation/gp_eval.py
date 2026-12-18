@@ -294,7 +294,7 @@ def _grade(folder: Path, provider: Side, baseline: dict[str, bool], case: Task) 
 
 def main() -> None:
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("action", choices=("prepare", "run", "grade", "report"))
+    parser.add_argument("action", choices=("prepare", "run", "grade", "report", "archive"))
     parser.add_argument("name")
     parser.add_argument("--agent", choices=("direct", "codex", "gemma"))
     parser.add_argument("--execute", action="store_true")
@@ -318,6 +318,9 @@ def main() -> None:
         args.agent and (folder / args.agent).resolve() != folder / args.agent
     ):
         raise ValueError("评测路径不能重定向")
+    if args.action == "archive":
+        _publish(folder, case, historical=True)
+        return
     if args.action == "prepare":
         folder.mkdir(parents=True)
         baseline = calibrate_gp(task=case)
@@ -338,8 +341,14 @@ def main() -> None:
         raise ValueError("轮次与校准材料不符")
     if args.action == "run":
         Context().run(_attempt, folder, args.agent, case, assist_padding=args.assist_padding)
+        if args.agent != "codex":
+            receipt = json.loads(read_snapshot(folder / args.agent / "receipt.json", 1024**2))
+            if receipt["status"] in ("blocked", "error"):
+                _publish(folder, case)
     elif args.action == "grade":
         _grade(folder, args.agent, json.loads(raw), case)
+        if args.agent != "codex":
+            _publish(folder, case)
     else:
         from .gp_report import write_report, write_workbench_report
 
@@ -353,6 +362,19 @@ def main() -> None:
                 requirement=case.requirement,
             )
         )
+        _publish(folder, case)
+
+
+def _publish(folder: Path, case: Task, *, historical: bool = False) -> None:
+    from .gp_archive import archive_gp
+
+    archive_gp(
+        folder,
+        get_llm_log_directory(get_development_settings().logging),
+        case,
+        _identity(case),
+        historical=historical,
+    )
 
 
 if __name__ == "__main__":
