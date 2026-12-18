@@ -11,6 +11,7 @@ from .prompts.code_reviewer import CODE_REVIEWER_PROMPT
 from .prompts.frontend_developer import FRONTEND_DEVELOPER_PROMPT
 from .prompts.project_manager import BREAKDOWN_PROMPT, DOCUMENT_PROMPT, PROJECT_MANAGER_PROMPT
 from .prompts.shared_rules import (
+    CODE_QUALITY_RULES,
     COMMON_RULES,
     DEVELOPMENT_RULES,
     LOGGING_RULES,
@@ -42,7 +43,7 @@ class RoleDefinition:
 
 def _compose_prompt(instructions: str, *rules: str) -> str:
     """公共约束在前，再按职责加入角色身份和适用规则。"""
-    return "\n\n".join((COMMON_RULES, instructions, *rules))
+    return "\n\n".join((COMMON_RULES, CODE_QUALITY_RULES, instructions, *rules))
 
 
 ROLE_REGISTRY: Mapping[Role, RoleDefinition] = MappingProxyType(
@@ -90,7 +91,7 @@ ROLE_PROMPTS: Mapping[Role, str] = MappingProxyType(
 
 
 # 前言原样保留。核对所有精简章节和通用指令原文，防止将新要求误判为已有内容。
-_RULE_COVERAGE_SHA256 = "d57616c973ece529d8e637b5397cdcb094fd3015bc508db6d41079f911b1582f"
+_RULE_COVERAGE_SHA256 = "a2338a0442f329ef1d3d3d3b71b12ca42222c54624c2f17f71fa90db8c7e1baf"
 
 
 def role_instructions(role: Role, phase: str | None, *, workbench_rules: str = "") -> str:

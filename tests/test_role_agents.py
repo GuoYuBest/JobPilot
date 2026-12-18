@@ -15,10 +15,12 @@ from backend.config import DevelopmentLogSettings
 from workbench.agents import ROLE_PROMPTS, Role
 from workbench.agents.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
 from workbench.agents.prompts.shared_rules import (
+    CODE_QUALITY_RULES,
     COMMON_RULES,
     DEVELOPMENT_RULES,
     LOGGING_RULES,
     VERIFICATION_RULES,
+    WORKBENCH_RULES,
 )
 from workbench.agents.role_agents import get_agent
 from workbench.agents.role_prompts import role_instructions
@@ -230,6 +232,7 @@ def test_role_rules_apply_once_without_jobpilot_documents(
     assert prompt.count("独立示例项目") == 1 and "JobPilot" not in prompt
     assert prompt.count(ROLE_PROMPTS[role]) == 1
     assert prompt.count(COMMON_RULES) == 1
+    assert prompt.count(CODE_QUALITY_RULES) == 1
     has_development_rules = role in (
         Role.FRONTEND_DEVELOPER,
         Role.BACKEND_DEVELOPER,
@@ -252,6 +255,43 @@ def test_role_rules_apply_once_without_jobpilot_documents(
         assert (principle in prompt) == has_development_rules
 
 
+@pytest.mark.parametrize(
+    ("role", "phase"),
+    [
+        (Role.PROJECT_MANAGER, "document"),
+        (Role.PROJECT_MANAGER, "breakdown"),
+        (Role.FRONTEND_DEVELOPER, "task"),
+        (Role.FRONTEND_DEVELOPER, "repair"),
+        (Role.BACKEND_DEVELOPER, "task"),
+        (Role.BACKEND_DEVELOPER, "repair"),
+        (Role.TEST_ENGINEER, "test"),
+        (Role.CODE_REVIEWER, "review"),
+    ],
+)
+def test_compact_workbench_message_keeps_quality_rules_once(
+    role: Role, phase: role_agents.RolePhase, observed_model: tuple[FakeListChatModel, Mock]
+) -> None:
+    model, started = observed_model
+    role_agents.invoke_role(
+        get_agent(role, model),
+        text="核对筛选功能",
+        history=[],
+        material=None,
+        context=ProjectContext(
+            workbench=True, modules=(), include_architecture=False, include_acceptance=False
+        ),
+        request_id="a" * 32,
+        phase=phase,
+        execution_role=None,
+    )
+    started.assert_called_once()
+    [[system, _]] = started.call_args.args[1]
+    instructions = system.content[-system.additional_kwargs[role_agents.ROLE_CHARS] :]
+    assert WORKBENCH_RULES[COMMON_RULES] in instructions
+    assert CODE_QUALITY_RULES in instructions
+    assert system.content.count(CODE_QUALITY_RULES) == 1
+
+
 @pytest.mark.parametrize("role", list(Role))
 def test_model_receives_only_its_role_and_current_request(
     role: Role, observed_model: tuple[FakeListChatModel, Mock]
@@ -266,6 +306,7 @@ def test_model_receives_only_its_role_and_current_request(
         [[system, human]] = started.call_args.args[1]
         assert (human.type, human.content) == ("human", query)
         assert system.type == "system" and project_rule in system.content
+        assert system.content.count(CODE_QUALITY_RULES) == 1
         assert [r for r, prompt in ROLE_PROMPTS.items() if prompt in system.content] == [role]
     assert started.call_count == 2
 
