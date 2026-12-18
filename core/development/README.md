@@ -20,6 +20,8 @@ Windows 角色共用的只读工具说明置于根规则前。写入、独立测
 
 本机 codex-cli 0.178.0-alpha.5 在隔离目录、模拟 Responses 服务和虚构输入下为不同临时线程发送不同的 `prompt_cache_key`，各自等于本线程编号。`app-server generate-json-schema --experimental` 的线程及轮次启动参数未提供此字段，严格配置也不接受同名顶层选项。此现象不能证明服务端一定不会跨线程命中。不改写请求、不共用角色线程，也不把提示字符相同当作缓存证据。
 
+工作台分类与摘要只收文本，不加载看图和独立休眠工具。SWE 工作台角色也不加载独立休眠工具，保留运行中命令的等待与回收。常规开发角色和 SWE 直连保留原生工具。以上调整只在[角色适配器](codex_model.py)的子进程参数中生效，不改全局设置、默认指令或项目权限。见[入口测试](../../tests/test_development.py)。
+
 CLI 和意图识别复用[紧凑契约](../intent/output_schema.py)，以 Pydantic 的 `GenerateJsonSchema.field_title_should_be_set` 跳过自动字段标题，省略与 `$defs` 键重复的定义标题，保留根契约标识。预算、分段计量与 CLI 共用同一份紧凑 UTF-8 JSON。LangChain 的 `convert_to_openai_function` 会展开引用并转换为工具定义，无法原样保留此处的 `$defs` 和模型描述。六种契约均由[开发入口测试](../../tests/test_development.py)逐字段核对，保留真正的 `title` 字段、别名、必填项及校验规则。
 
 工作台子进程通过 `--enable compress_skill_paths` 缩短技能清单的重复目录。保留技能、全局指令、原生工具和角色隔离，直连评测不变。[App Server 适配器](swe_driver.py)仅转发这一项启用参数。LangChain 消息层无法调整 CLI 附加的清单。该选项在本机 codex-cli 0.178.0-alpha.5 仍为开发中功能，升级前需核对。可在空目录以虚构输入对照 `codex debug prompt-input` 的技能段长度，不保存原文。该命令不包含实际角色调用的所有动态内容，字符变化不能直接换算 Token。标准工具的首轮独立只读调用共同发出，等待结果后再判断缺口，工具返回仅压缩 JSON 分隔空白。见[参数边界](../../tests/test_swe_driver.py)。
@@ -39,6 +41,10 @@ CLI 和意图识别复用[紧凑契约](../intent/output_schema.py)，以 Pydant
 | 前端开发 | 差异检查、`check_path` | 8 |
 | 测试工程师 | 差异检查、Python 验证 | 10 |
 | 代码审查 | 差异检查、`find_references` | 8 |
+
+[工具注册](agent_tools.py)先过滤角色及写权限，再把共同五项放在前面。其余已授权工具使用 `deferLoading=true`，模型可以通过 Code Mode 的 `ALL_TOOLS` 发现并在同次调用中使用。保留工具定义、参数校验、监测和独立验证。LangChain 的 StructuredTool 负责执行，无法指定 CLI 如何呈现动态工具。[注册测试](../../tests/test_agent_tools.py)核对五个角色的共同定义与专属名单，[协议测试](../../tests/test_swe_driver.py)核对延后呈现的验证工具仍须经过原授权与回执检查。
+
+本机 codex-cli 0.178.0-alpha.5 的离线对照使用空临时配置、虚构输入和本机模拟 Responses 服务。仅调整注册顺序时，CLI 在工具说明中按名称重新排序。延后呈现专属定义后，五个角色请求的首项工具定义相同。逐角色模拟一次专属调用并核对返回、工具名单及原协议编号。升级后可用 `app-server generate-json-schema --experimental` 检查 `DynamicToolNamespaceTool` 是否仍支持此字段，并复测。只比较内存中的工具及消息内容，不持久化原始请求。输入长度和公共前缀均不代表实际缓存命中，复测看同题 `cache_calls` 的首响输入与命中、后续轮数和最终判分。
 
 保留单项读取和直接依赖查询的内部契约。Python 引用仅做静态定位。状态含未跟踪文件，差异与空白检查只覆盖相对 HEAD 的现存已跟踪文件，不能证明删除或排除路径无变化。保留原生补丁与已授权的必要补查。
 

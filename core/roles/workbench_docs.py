@@ -157,6 +157,61 @@ _LEGACY_RULES = {
 }
 
 
+# 先按原文检索和展开关联验收。仅对已核对的测试说明减少重复解释，按版本保留命令与编号。
+_TEMP_GUIDE = (
+    "Windows 子角色 JOBPILOT_CODEX_CHILD=1 仅在项目内测试。优先 output/temp/，"
+    "拒写改用 output/tests/。随机建删空目录探权。conftest.py 用 pytest.MonkeyPatch 仅让本次"
+    "临时目录内新目录继承父权限，退出还原，不改已有文件权限、角色权限或配置。"
+    "用 -p no:cacheprovider。"
+    "普通测试默认 %TEMP%/JobPilot/，受限用 output/temp/，均不可写则停止。"
+    "禁在根目录建测试目录，省略 --basetemp。旧命令指定根下历史测试目录时，"
+    "未建则改用本次隔离目录，已存在则中止。通过或失败只清本次目录，清理失败报告路径，"
+    "中断后禁批删历史目录。需要报告时用 uv run --locked pytest --junitxml=output/tests/result.xml，"
+    "并发用不同文件名。"
+)
+_MONITOR_GUIDE = (
+    "test_evaluation.py 用虚构事件核对去重、轮转、用量、回执顺序、缺证据、分支、同源和异常。"
+    "core/monitor/frontend/src/ 下 evaluation.test.ts、quality.test.ts 核对分组与口径。\n"
+    "单独记录基线用 uv run --locked --no-cache python -m core.monitor.benchmark，"
+    "按组记录 test_development.py 模拟场景到本机评测库。每场景计一次，全部分支通过才算通过。"
+    "收集错误、中断和普通测试不写成功记录。"
+    "样本或标准改变须升级 core/monitor/benchmark.py 套件版本。"
+    "加 --langsmith 另记本地实验。test_langsmith_eval.py 用虚构输入和真实 SDK，"
+    "开启追踪并拦截 DNS、TCP、HTTP，核对离线、缺分支、状态偏差、断言失败、异常回执、"
+    "只读接口和历史留存。\n"
+)
+_MONITOR_WEB = (
+    "test_monitor_api.py 核对日志过滤、同源、轮转、增量推送、重连、断开与退出。"
+    "前端用 Node.js 24，在 core/monitor/frontend/ 执行 npm ci、npm test、npm run build，"
+    "核对事件分组、跨角色工具配对、状态、用量与类型。暂停接收时向临时日志追加结束记录，"
+    "恢复后应无遗漏和重复。"
+)
+_TEST_GUIDES = {
+    "b6947ccc4153097e9a554e007fc96b146ca86028167c70a4b9ffbdf695ab36c4": _TEMP_GUIDE,
+    "7525bf7270de175518ad2e91c7fcadbea5c94bfc9796585930de73972eceb145": _TEMP_GUIDE,
+    "83a56c43a076dd6abf5e078e374e2ecfe91496ba4557ddaec696320e780e987d": (
+        "test_assistance.py、test_assist_api.py、test_local_summary.py 用模拟响应，桌面验收 Q19。"
+        + _MONITOR_GUIDE
+        + "test_quiz_api.py 用临时 SQLite 验证导入、补齐、冲突、互斥、恢复、历史对比。"
+        "test_quiz_eval.py 查八套题、规则分及离线 SDK。test_judge_eval.py、test_judge_store.py "
+        "模拟评审核对输入隔离、证据和原子写入。保留 test_question_bank.py，验收 Q10–Q18、Q20。\n"
+        + _MONITOR_WEB
+    ),
+    "a65a05f3cc25a29d257fcb09c8c568e3075000e9283c89657204f5b67f348e0f": (
+        _MONITOR_GUIDE + "用独立临时目录。uv run --locked --no-cache python -m pytest "
+        "tests/test_langsmith_eval.py tests/test_evaluation.py，无需真实模型、密钥或上传。\n"
+        "用虚构题目、临时 SQLite 和模拟答复验导入、冲突、互斥、中断恢复、评分、输入隔离、"
+        "离线 SDK 和旧题库接口，无需下载模型或题库。uv run --locked python -m pytest "
+        "tests/test_quiz_api.py tests/test_quiz_eval.py tests/test_question_bank.py 和 "
+        "npm --prefix core/monitor/frontend test，桌面验收 Q10–Q16。\n" + _MONITOR_WEB
+    ),
+}
+
+
+def _section_digest(body: str) -> str:
+    return hashlib.sha256(body.replace("\r\n", "\n").encode()).hexdigest()
+
+
 def _compact_role_rules(text: str) -> str:
     if not text.startswith(("# JobPilot 项目规则\n", "# JobPilot 项目规则\r\n")):
         return text
@@ -166,9 +221,24 @@ def _compact_role_rules(text: str) -> str:
         title = section.titles[0] if section.titles else ""
         if title in _ROLE_RULES:
             digests, instructions = _ROLE_RULES[title]
-            if hashlib.sha256(body.replace("\r\n", "\n").encode()).hexdigest() in digests:
+            if _section_digest(body) in digests:
                 body = f"## {title}\n\n{instructions}\n\n"
         parts.append(body)
+    return "".join(parts)
+
+
+def compact_test_guide(text: str, query: str) -> str:
+    """查询直接针对测试说明时保留原文，非检索调用也不缩写。"""
+    if not query.strip() or re.search(r"tests[/\\]readme\.md|conftest\.py|--basetemp", query, re.I):
+        return text
+    parts = []
+    for section in split_sections(text, keep_first_level=True):
+        title = section.titles[0] if section.titles else ""
+        brief = _TEST_GUIDES.get(_section_digest(section.text))
+        if brief and title and title not in query:
+            parts.append(f"## {title}\n\n{brief}\n\n")
+        else:
+            parts.append(section.text)
     return "".join(parts)
 
 

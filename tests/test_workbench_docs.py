@@ -6,7 +6,7 @@ import pytest
 
 from core.roles import ProjectContext, Role
 from core.roles.project_context import load_project_documents
-from core.roles.workbench_docs import scope_document
+from core.roles.workbench_docs import compact_test_guide, scope_document
 
 
 @pytest.fixture
@@ -86,3 +86,61 @@ def test_unverified_rule_boundaries_preserve_original(project_rules: str) -> Non
     assert scope_document("AGENTS.md", malformed) == malformed
     with pytest.raises(ValueError, match="未隔离"):
         scope_document("AGENTS.md", project_rules + "\n未知岗位约束")
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_workbench_compacts_only_default_test_guide_after_retrieval(
+    tmp_path: Path, newline: str
+) -> None:
+    guide = Path(__file__).with_name("README.md").read_text("utf-8").replace("\n", newline)
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tmp_path / "AGENTS.md").write_text("通用规则", encoding="utf-8")
+    (tests / "README.md").write_bytes(guide.encode())
+    cases = "## 工作台质量评测\n| Q01 | 首轮验证 |\n| Q20 | 仅虚构数据 |\n"
+    (tests / "acceptance.md").write_bytes(cases.encode())
+    context = ProjectContext(root=tmp_path, workbench=True)
+    role = Role.TEST_ENGINEER
+    query = "核对监测接口"
+    _, compact, selected = load_project_documents(role, context, query=query)
+    _, original, original_cases = load_project_documents(
+        role, context, query=query + " tests/README.md"
+    )
+    assert selected == original_cases == "【tests/acceptance.md】\n" + cases
+    assert len(compact) < len(original) - 500
+    for required in (
+        "JOBPILOT_CODEX_CHILD=1",
+        "output/temp/",
+        "output/tests/",
+        "-p no:cacheprovider",
+        "省略 --basetemp",
+        "禁批删历史目录",
+        "通用检查命令",
+        "禁止真实外发",
+        "test_quiz_api.py",
+        "test_assist_api.py",
+        "Q10–Q18、Q20",
+        "拦截 DNS、TCP、HTTP",
+        "全部分支通过才算通过",
+        "npm run build",
+    ):
+        assert required in compact
+    assert "pytest 的临时路径工厂" in original
+    assert "pytest 的临时路径工厂" in load_project_documents(role, context)[1]
+    assert "pytest 的临时路径工厂" in load_project_documents(role, ProjectContext(root=tmp_path))[1]
+    assert (
+        "## 工作台质量评测" in load_project_documents(Role.PROJECT_MANAGER, context, query="Q20")[1]
+    )
+
+
+def test_guide_preserves_named_or_changed_sections() -> None:
+    raw = Path(__file__).with_name("README.md").read_text("utf-8")
+    scoped = scope_document("tests/README.md", raw)
+    for query in ("", "查 conftest.py", "tests\\README.md", "修改 --basetemp"):
+        assert compact_test_guide(scoped, query) == scoped
+    assert "pytest 的临时路径工厂" in compact_test_guide(scoped, "修改测试临时目录")
+    changed = scoped.replace("## 测试临时目录", "## 测试临时目录\n\n不得写入缓存。")
+    result = compact_test_guide(changed, "核对监测接口")
+    assert result.startswith(changed.partition("## 开发角色")[0])
+    assert "不得写入缓存" in result and "pytest 的临时路径工厂" in result
+    assert len(result) < len(changed)

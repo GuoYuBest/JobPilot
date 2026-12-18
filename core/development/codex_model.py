@@ -79,12 +79,11 @@ _WINDOWS_READ = (
     "缺失说明影响，区分无匹配、读写权限、读取错误和验证失败。"
 )
 _STANDARD_READ = (
-    "优先用 jobpilot 标准工具。若附当前代码快照，先核对，缺口集中在首轮查完。"
-    "查 Python 定义、调用与测试用一次 search_code(query=单个标识符,symbol=true)，"
-    "path 覆盖获准的相关源码目录和 tests。"
-    "既查文本又读已知位置，用一次 inspect_code(query=词组数组,items=待读符号或行段数组)，"
-    "需邻行加 context_lines=2。只读已知位置用 read_batch。"
-    "独立只读调用同轮发出并等齐结果。按缺口补查，勿换序重发整组。结果未变沿用前文。"
+    "优先用 jobpilot 标准工具。先核对快照，首轮集中补查。"
+    "Python 定义、引用和测试用 search_code(query=标识符,symbol=true)，path 限相关源码和 tests。"
+    "检索兼读用 inspect_code(query=词组数组,items=位置数组)，邻行用 context_lines=2。"
+    "仅读用 read_batch。独立只读同轮发出等齐结果，勿换序重发整组。未变沿用前文。"
+    "专属工具按需加载，支持 functions.exec 时可在同次调用从 ALL_TOOLS 查 jobpilot__ 前缀。"
     "无匹配不算失败。禁绕过限制，说明缺口。修改用原生补丁。"
 )
 _FINDINGS = (
@@ -430,6 +429,9 @@ class CodexChatModel(BaseChatModel):
         root, command = codex_command(executable, can_write)
         # 只压缩子进程技能清单的公共路径，不更改技能、全局规则或直连评测。
         command.extend(["--enable", "compress_skill_paths"])
+        # 纯文本分类和摘要无需看图或休眠。SWE 工作台只需等待正在进行的命令。
+        if self.role is None or in_evaluation():
+            command.extend(["--disable", "sleep_tool"])
         standard_tools = bool(
             self.settings.standard_tools
             and self.role is not None
@@ -442,7 +444,16 @@ class CodexChatModel(BaseChatModel):
             command.extend(["-c", "sandbox_workspace_write.network_access=false"])
         sandbox = "workspace-write" if can_write else "read-only"
         if self.role is None:
-            command.extend(["--disable", "shell_tool", "-c", "project_doc_max_bytes=0"])
+            command.extend(
+                [
+                    "--disable",
+                    "shell_tool",
+                    "--disable",
+                    "view_image",
+                    "-c",
+                    "project_doc_max_bytes=0",
+                ]
+            )
             if self.is_summarizer:
                 command.extend(["-c", "mcp_servers={}"])
             instructions = "仅分类，不读取项目或调用工具。只返回完整 JSON。"
@@ -460,10 +471,17 @@ class CodexChatModel(BaseChatModel):
                 else "本次只读，仅作分析或提供草案，禁止改动文件或运行测试。"
             )
             model = self.settings.role_model
-        if standard_tools and self.role is not Role.PROJECT_MANAGER and phase != "test":
-            instructions += (
-                "同时查状态和差异用一次 git_diff(include_status=true)，无需另查 git_status。"
-            )
+        if standard_tools:
+            if self.role is Role.PROJECT_MANAGER:
+                instructions += "可用 find_symbol(symbol,path) 定位定义。"
+            else:
+                if phase != "test":
+                    instructions += "同时查状态和差异用一次 git_diff(include_status=true)。"
+                instructions += "check_diff() 只查已跟踪源码空白，未跟踪文件另核。"
+                if self.role is Role.FRONTEND_DEVELOPER:
+                    instructions += "可用 check_path(path) 核实可见性。"
+                elif self.role in (Role.BACKEND_DEVELOPER, Role.CODE_REVIEWER):
+                    instructions += "静态引用用 find_references(path,symbol)。"
         can_verify_python = standard_tools and self.role in (
             Role.BACKEND_DEVELOPER,
             Role.TEST_ENGINEER,

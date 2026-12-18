@@ -39,6 +39,7 @@ def search_code(
     return source_tools.search_code(root, query, path, context_lines)
 
 
+# 宿主先按权限过滤。CLI 可能按工具名重新排序，首屏工具由 _SHARED 决定。
 _TOOLS: dict[Callable[..., str], str] = {
     source_tools.search_files: "按相对路径子串或 glob 找文件。",
     search_code: (
@@ -52,14 +53,6 @@ _TOOLS: dict[Callable[..., str], str] = {
         "search_code），其余按 items 读1至7项（语法同 read_batch）。path 仅限搜索。"
     ),
     source_tools.read_batch: "一次读1至8项。每项用 文件、文件:起行-末行、文件:类.方法、文件#章节。",
-    source_tools.find_symbol: "定位 Python 定义和行号。可限文件或目录。",
-    source_tools.read_file: "读取小文本文件。",
-    source_tools.read_lines: "读取带行号的闭区间，从 1 起。",
-    source_tools.read_symbol: "读取 Python 定义，方法用类名.方法。",
-    source_tools.read_docs: "按 Markdown 标题读取章节。",
-    source_tools.find_references: "查 Python 符号的静态引用，动态绑定需补查。",
-    source_tools.get_dependencies: "查 Python 符号的直接静态依赖。",
-    check_path: "探测文件或目录可见性。",
     check_tools.git_status: "仅查现存源码改动和未跟踪文件，不含删除。",
     check_tools.git_diff: (
         "现存跟踪源码相对 HEAD 的差异，可限单文件。"
@@ -69,6 +62,14 @@ _TOOLS: dict[Callable[..., str], str] = {
     check_tools.run_tests: "一次运行1至8个 tests/test_*.py 目标，可带 ::类::方法。",
     check_tools.run_lint: "一次用 Ruff 检查1至8个 Python 文件，不修改。",
     check_tools.type_check: "一次用 mypy 检查1至8个 Python 文件。",
+    source_tools.find_symbol: "定位 Python 定义和行号。可限文件或目录。",
+    source_tools.find_references: "查 Python 符号的静态引用，动态绑定需补查。",
+    check_path: "探测文件或目录可见性。",
+    source_tools.read_file: "读取小文本文件。",
+    source_tools.read_lines: "读取带行号的闭区间，从 1 起。",
+    source_tools.read_symbol: "读取 Python 定义，方法用类名.方法。",
+    source_tools.read_docs: "按 Markdown 标题读取章节。",
+    source_tools.get_dependencies: "查 Python 符号的直接静态依赖。",
 }
 _VERIFY = {"run_tests", "run_lint", "type_check"}
 _SHARED = {"search_files", "search_code", "inspect_code", "read_batch", "git_status"}
@@ -134,7 +135,13 @@ def tool_specs(can_write: bool, role: Role | None = None) -> list[dict[str, obje
         schema.pop("title", None)
         for field in schema["properties"].values():
             field.pop("title", None)
-        tools.append(dict(type="function", name=name, description=desc, inputSchema=schema))
+        spec: dict[str, object] = dict(
+            type="function", name=name, description=desc, inputSchema=schema
+        )
+        if role is not None and name not in _SHARED:
+            # 保留完整注册契约和单次 RPC。仅延后呈现角色专属定义，不共享权限或回执。
+            spec["deferLoading"] = True
+        tools.append(spec)
     return [
         dict(
             type="namespace",

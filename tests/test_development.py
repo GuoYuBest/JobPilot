@@ -549,7 +549,15 @@ def test_workbench_native_tools_are_scoped_to_roles(
         assert ("--enable", "compress_skill_paths") in pairwise(call.args[0])
         prompt = call.kwargs["prompt"].decode()
         role = call.kwargs["events"].role
+        assert (("--disable", "sleep_tool") in pairwise(call.args[0])) is evaluation
+        assert (("--disable", "view_image") in pairwise(call.args[0])) is (not active)
         assert ("jobpilot 标准工具" in prompt) is active
+        assert ("ALL_TOOLS" in prompt) is active
+        assert ("find_symbol(" in prompt) == (role is Role.PROJECT_MANAGER)
+        assert ("find_references(" in prompt) == (
+            role in (Role.BACKEND_DEVELOPER, Role.CODE_REVIEWER)
+        )
+        assert ("check_diff()" in prompt) == (active and role is not Role.PROJECT_MANAGER)
         assert ("context_lines=2" in prompt) is active
         assert ("inspect_code(" in prompt) is active
         assert ("勿换序重发整组" in prompt) is active
@@ -623,6 +631,7 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
         (root / ".git").mkdir()
         (root / "AGENTS.md").write_text("唯一公共规则 </message> & 验证", encoding="utf8")
         assert not _project_doc_limits(codex_command("codex", True)[1])
+        assert "sleep_tool" not in codex_command("codex", True)[1]
         result = run_development("执行模拟需求", execute=True)
     assert result.status == "routed" and result.request_id
     calls = [call.kwargs for call in driver.call_args_list]
@@ -1846,6 +1855,7 @@ def test_cli_summary_tracks_each_confirmed_call_and_stage(
     _assert_permissions(cli, ["read-only"] * 4 + ["workspace-write"] * 4 + ["read-only"])
     summary_args = cli.call_args_list[0].args[0]
     assert {"shell_tool", "mcp_servers={}", "project_doc_max_bytes=0"} <= set(summary_args)
+    assert {"view_image", "sleep_tool"} <= set(summary_args)
     assert _project_doc_limits(summary_args) == ["project_doc_max_bytes=0"]
     assert "--output-schema" not in summary_args
     assert prompts[0].startswith('<message type="system">只摘要历史')

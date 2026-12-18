@@ -68,6 +68,8 @@ assert "model" not in thread and thread["permissions"]==":workspace"
 group,=thread["dynamicTools"]
 assert group["name"]=="jobpilot"
 assert {"read_batch","search_code","run_lint"} <= {t["name"] for t in group["tools"]}
+assert {t["name"] for t in group["tools"] if t.get("deferLoading")} == {
+    "git_diff","check_diff","run_tests","run_lint","type_check","find_references"}
 send(id=2,result=json.loads(sys.argv[1]))
 assert "effort" not in rpc("turn/start")["params"]
 send(id=3,result={"turn":{"id":"r"}})

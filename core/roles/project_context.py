@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 from .project_ranking import is_workbench_only
 from .role_prompts import Role
 from .section_retriever import ProjectSectionRetriever
-from .workbench_docs import scope_document
+from .workbench_docs import compact_test_guide, scope_document
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _WORKBENCH_ARCHITECTURE = Path("core/ARCHITECTURE.md")
@@ -124,9 +124,14 @@ def load_project_documents(
             references = ProjectSectionRetriever(documents=references).invoke(
                 query, config={"callbacks": []}
             )
-    result = tuple(
-        f"【{doc.metadata['source']}】\n{doc.page_content}" for doc in (rules, *references)
-    )
+    parts = []
+    for doc in (rules, *references):
+        source = doc.metadata["source"]
+        body = doc.page_content
+        if source == "tests/README.md" and doc.metadata.get("is_test_reference"):
+            body = compact_test_guide(body, query)
+        parts.append(f"【{source}】\n{body}")
+    result = tuple(parts)
     # 仅传递宿主已核实的缺口，不把未选中、内容为空或检索未命中当成文件缺失。
     if include_missing_notice and is_architecture_missing:
         return (*result, "【资料核查】当前工作区缺少 core/ARCHITECTURE.md，请说明影响，勿再读取。")

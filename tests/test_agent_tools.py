@@ -126,22 +126,30 @@ def test_pinned_worker_profile_and_no_leaked_arguments(
         assert _contents(call_tool("codex", repo, True, "git_status", {}))["error"] == "timeout"
 
 
-def test_reduced_role_contracts() -> None:
-    for role, count in (
-        (Role.PROJECT_MANAGER, 6),
-        (Role.BACKEND_DEVELOPER, 11),
-        (Role.FRONTEND_DEVELOPER, 8),
-        (Role.TEST_ENGINEER, 10),
-        (Role.CODE_REVIEWER, 8),
-    ):
-        for execute in (False, True):
-            namespace: dict[str, Any] = tool_specs(execute, role)[0]
-            names = {spec["name"] for spec in namespace["tools"]}
-            python = role in (Role.TEST_ENGINEER, Role.BACKEND_DEVELOPER)
-            assert len(names) == count - (3 if python and not execute else 0)
-            assert {"search_code", "read_batch", "git_status", "search_files"} <= names
-            assert "inspect_code" in names
-            assert ("run_tests" in names) == (python and execute)
+@pytest.mark.parametrize("can_write", [False, True])
+def test_role_contracts_share_ordered_prefix_without_widening_access(can_write: bool) -> None:
+    shared = ["search_files", "search_code", "inspect_code", "read_batch", "git_status"]
+    diff = [*shared, "git_diff", "check_diff"]
+    python = [*diff, "run_tests", "run_lint", "type_check"] if can_write else diff
+    expected = {
+        Role.PROJECT_MANAGER: [*shared, "find_symbol"],
+        Role.BACKEND_DEVELOPER: [*python, "find_references"],
+        Role.FRONTEND_DEVELOPER: [*diff, "check_path"],
+        Role.TEST_ENGINEER: python,
+        Role.CODE_REVIEWER: [*diff, "find_references"],
+    }
+    # 同名工具的说明、参数、字段顺序都必须一致，仅比较字典相等无法发现顺序漂移。
+    definitions: dict[str, str] = {}
+    for role in Role:
+        namespace: dict[str, Any] = tool_specs(can_write, role)[0]
+        assert [spec["name"] for spec in namespace["tools"]] == expected[role]
+        assert [
+            spec["name"] for spec in namespace["tools"] if not spec.get("deferLoading")
+        ] == shared
+        for spec in namespace["tools"]:
+            assert spec.get("deferLoading", False) is (spec["name"] not in shared)
+            serialized = json.dumps(spec, ensure_ascii=False, separators=(",", ":"))
+            assert definitions.setdefault(spec["name"], serialized) == serialized
 
 
 def _worker(
