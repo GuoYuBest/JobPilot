@@ -219,8 +219,11 @@ def main() -> None:
     parser.add_argument("--case", choices=[t.id for t in TASKS])
     parser.add_argument("--arm", choices=["direct", "platform"])
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--fork", action="store_true", help="工作台从本轮公共资料派生独立临时会话")
     parser.add_argument("--resume-access", metavar=("REQUEST_ID", "REVISION"), nargs=2)
     args = parser.parse_args()
+    if args.fork and (args.action != "run" or args.arm != "platform" or args.resume_access):
+        parser.error("分叉仅用于新工作台作答")
     if not ROUND_ID.fullmatch(args.round_id):
         parser.error("使用 swe- 开头的英文小写轮次编号")
     folder = _OUTPUT / args.round_id
@@ -253,7 +256,15 @@ def main() -> None:
                 parser.error("不匹配原受阻请求")
             resume = (rid, int(rev))
             dest = dest / "continuation"
-        result = attempt(task, base_commit(task), data.model, args.arm, dest, resume_access=resume)
+        result = attempt(
+            task,
+            base_commit(task),
+            data.model,
+            args.arm,
+            dest,
+            resume_access=resume,
+            fork=args.fork,
+        )
         print(result.reason)
     print(folder)
 

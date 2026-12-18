@@ -3,13 +3,14 @@
 import json
 import subprocess
 import sys
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, call, patch
 
 import pytest
 
-from core.development import agent_tools, tool_cache
+from core.development import agent_tools, swe_driver, tool_cache
 from core.development.codex_model import codex_command, evaluation_workspace
 from core.development.swe_driver import PlanningStep, _Session, run_metered
 from core.development.swe_usage import TurnMeter
@@ -159,6 +160,73 @@ def _dynamic_call(session: _Session, rpc_id: int = 0, **kv: object) -> None:
     )
     params.update(kv)
     session.receive(json.dumps(dict(id=rpc_id, method="item/tool/call", params=params)).encode())
+
+
+def test_fork_binds_source_and_role_before_tool_dispatch(tmp_path: Path) -> None:
+    role = Role.CODE_REVIEWER
+    with (
+        evaluation_workspace("gpt-test") as root,
+        patch.object(agent_tools, "call_read_batch") as batch,
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        swe_driver.fork_session(),
+    ):
+        command = [*codex_command("codex", False)[1], "-"]
+        session = _Session(
+            command,
+            root,
+            b"commonprivate",
+            CodexEvents(role),
+            TurnMeter(role.value),
+            "common",
+            standard_tools=True,
+        )
+        session.request_id = "1" * 32
+        with pytest.raises(ValueError, match="只读规划"):
+            swe_driver.prepare_fork(session, 1, 2)
+        source = swe_driver._SOURCE.get()
+        assert source is not None
+        source.identity = (session.request_id, root, "gpt-test", "common")
+        source.history = source.home / "sample.jsonl"
+        source.history.write_bytes(b"sample")
+        source.thread_id = "parent"
+        with pytest.raises(ValueError, match="公共历史已变化"):
+            swe_driver.prepare_fork(session, 1, 2)
+        source.digest = sha256(b"sample").digest()
+        session.request_id = "2" * 32
+        with pytest.raises(ValueError, match="分叉请求"):
+            swe_driver.prepare_fork(session, 1, 2)
+        session.request_id = "1" * 32
+        swe_driver.prepare_fork(session, 1, 2)
+        session.receive(b'{"id":1,"result":{}}')
+        assert json.loads(session.pending.splitlines()[-1])["method"] == "thread/fork"
+        assert b"dynamicTools" not in session.pending
+        handshake = _handshake(root, False)
+        thread = dict(ephemeral=True, id="t", forkedFromId="parent", path=None)
+        for change in (dict(id="parent"), dict(forkedFromId="other"), dict(path=str(tmp_path))):
+            handshake["thread"] = thread | change
+            with pytest.raises(ValueError, match="分叉来源"):
+                session.receive(json.dumps(dict(id=2, result=handshake)).encode())
+        handshake["thread"] = thread
+        session.receive(json.dumps(dict(id=2, result=handshake)).encode())
+        assert json.loads(session.pending)["params"]["input"][0]["text"] == "private"
+        session.receive(b'{"id":3,"result":{"turn":{"id":"r"}}}')
+        args = dict(action="git_diff", args=dict(include_status=True))
+        item: dict[str, object] = dict(
+            type="dynamicToolCall", namespace="jobpilot", id="a", tool="role_action", arguments=args
+        )
+        params = dict(threadId="t", turnId="r", item=item)
+        session.receive(json.dumps(dict(method="item/started", params=params)).encode())
+        with pytest.raises(ValueError, match="未授权"):
+            _dynamic_call(session, tool="role_action", arguments=dict(action="run_tests", args={}))
+        batch.assert_not_called()
+        _dynamic_call(session, tool="role_action", arguments=args)
+        batch.return_value = [dict(success=True, contentItems=[])]
+        session.flush_reads()
+        batch.assert_called_once_with("codex", root, [("git_diff", args["args"])])
+        item.update(status="completed", success=True)
+        session.receive(json.dumps(dict(method="item/completed", params=params)).encode())
+        assert not session.active_calls
+    assert not swe_driver.fork_enabled()
 
 
 def test_dynamic_tools_bind_item_to_call_identity_permission_and_stage() -> None:

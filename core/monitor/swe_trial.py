@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from time import perf_counter
@@ -25,7 +26,7 @@ from core.development.codex_model import (
     resolve_codex_cli,
 )
 from core.development.delivery import delivery_gap
-from core.development.swe_driver import run_metered
+from core.development.swe_driver import fork_session, run_metered
 from core.development.swe_usage import TurnMeter, measure_trial, start_meter
 from core.development.task_store import TaskSession, get_development_task
 from core.intent import RouteResult
@@ -276,10 +277,13 @@ def attempt(
     dest: Path,
     *,
     resume_access: tuple[str, int] | None = None,
+    fork: bool = False,
 ) -> Outcome:
     """一次有明确授权的调用。拒绝复用旧目录，也不根据模型消息决定是否重发。"""
     if task not in TASKS or base != base_commit(task) or arm not in ("platform", "direct"):
         raise ValueError("未知评测输入")
+    if fork and (arm != "platform" or resume_access):
+        raise ValueError("分叉仅用于新工作台作答")
     if resume_access:
         if arm != "platform":
             raise ValueError("仅工作台支持澄清")
@@ -298,7 +302,8 @@ def attempt(
     started = perf_counter()
     try:
         with measure_trial() as meters:
-            outcome = _collect(task, base, model, arm, dest, resume_access, result)
+            with fork_session() if fork else nullcontext():
+                outcome = _collect(task, base, model, arm, dest, resume_access, result)
             if resume_access is None:
                 _record_stages(result, meters, dest)
             return outcome

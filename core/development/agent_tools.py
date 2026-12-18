@@ -10,9 +10,10 @@ from collections.abc import Callable
 from functools import cache, partial
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import Any, TypedDict
 
 from langchain_core.tools import StructuredTool
+from langchain_core.utils.function_calling import convert_to_openai_function
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, ValidationError, create_model
 
@@ -81,6 +82,7 @@ _ROLES = {
     Role.TEST_ENGINEER: _SHARED | _DIFF | _VERIFY,
     Role.CODE_REVIEWER: _SHARED | _DIFF | {"find_references"},
 }
+_FORK_ACTIONS = set().union(*_ROLES.values()) - _SHARED
 _CACHEABLE = {fn.__name__ for fn in _TOOLS if fn.__module__ == source_tools.__name__} | {
     search_code.__name__
 }
@@ -121,27 +123,15 @@ def is_verification(name: str) -> bool:
     return name in _VERIFY
 
 
-def tool_specs(can_write: bool, role: Role | None = None) -> list[dict[str, object]]:
-    tools = []
-    for fn, desc in _TOOLS.items():
-        name = fn.__name__
-        if role is not None and name not in _ROLES[role]:
-            continue
-        if is_verification(name) and (
-            not can_write or role is not None and not ROLE_REGISTRY[role].can_execute
-        ):
-            continue
-        schema = _contracts()[name].model_json_schema()
-        schema.pop("title", None)
-        for field in schema["properties"].values():
-            field.pop("title", None)
-        spec: dict[str, object] = dict(
-            type="function", name=name, description=desc, inputSchema=schema
-        )
-        if role is not None and name not in _SHARED:
-            # 保留完整注册契约和单次 RPC。仅延后呈现角色专属定义，不共享权限或回执。
-            spec["deferLoading"] = True
-        tools.append(spec)
+def _can_register(name: str, can_write: bool, role: Role | None) -> bool:
+    if role is not None and name not in _ROLES[role]:
+        return False
+    return not is_verification(name) or (
+        can_write and (role is None or ROLE_REGISTRY[role].can_execute)
+    )
+
+
+def _namespace(tools: list[dict[str, object]]) -> list[dict[str, object]]:
     return [
         dict(
             type="namespace",
@@ -150,6 +140,92 @@ def tool_specs(can_write: bool, role: Role | None = None) -> list[dict[str, obje
             tools=tools,
         )
     ]
+
+
+def _spec(name: str, description: str) -> dict[str, object]:
+    schema = _contracts()[name].model_json_schema()
+    schema.pop("title", None)
+    for field in schema["properties"].values():
+        field.pop("title", None)
+    return dict(type="function", name=name, description=description, inputSchema=schema)
+
+
+def tool_specs(can_write: bool, role: Role | None = None) -> list[dict[str, object]]:
+    tools = []
+    for fn, desc in _TOOLS.items():
+        name = fn.__name__
+        if not _can_register(name, can_write, role):
+            continue
+        spec = _spec(name, desc)
+        if role is not None and name not in _SHARED:
+            # 保留完整注册契约和单次 RPC。仅延后呈现角色专属定义，不共享权限或回执。
+            spec["deferLoading"] = True
+        tools.append(spec)
+    return _namespace(tools)
+
+
+class _ForkArguments(TypedDict, total=False):
+    path: str | list[str]
+    symbol: str
+    include_status: bool
+
+
+class _ForkAction(BaseModel):
+    model_config = ConfigDict(
+        strict=True, extra="forbid", str_max_length=512, hide_input_in_errors=True
+    )
+    action: str
+    args: _ForkArguments
+
+
+def fork_tool_specs() -> list[dict[str, object]]:
+    """父线程无法为不同分支重设动态工具，只注册公共读取和受控动作入口。"""
+    tools = [_spec(fn.__name__, desc) for fn, desc in _TOOLS.items() if fn.__name__ in _SHARED]
+    tools.append(
+        dict(
+            type="function",
+            name="role_action",
+            description="仅限当前角色列明的专属动作。args 使用该动作的参数，无参数时传 {}。",
+            inputSchema=convert_to_openai_function(_ForkAction)["parameters"],
+        )
+    )
+    return _namespace(tools)
+
+
+def resolve_fork_tool(name: object, arguments: object, allowed: set[str]) -> tuple[str, object]:
+    """只解包分支授权的动作，不补默认值。实际调用仍走原工具契约及沙箱。"""
+    if isinstance(name, str) and name in _SHARED and name in allowed:
+        return name, arguments
+    if name == "role_action":
+        request = _ForkAction.model_validate(arguments)
+        if request.action in allowed and request.action in _FORK_ACTIONS:
+            return request.action, request.args
+    raise ValueError("分支工具未授权")
+
+
+def fork_tool_hint(role: Role, can_write: bool) -> str:
+    """授权来自工具注册表，动作参数按原契约展示。"""
+    actions = []
+    for fn, desc in _TOOLS.items():
+        name = fn.__name__
+        if name not in _FORK_ACTIONS or not _can_register(name, can_write, role):
+            continue
+        fields = _contracts()[name].model_fields
+        params = ",".join(
+            key if field.is_required() else key + "?" for key, field in fields.items()
+        )
+        description = desc if name in _VERIFY | _DIFF else ""
+        actions.append(f"{name}({params}){description}")
+    example = (
+        'action:"find_symbol",args:{symbol:"Run"}'
+        if role is Role.PROJECT_MANAGER
+        else 'action:"git_diff",args:{include_status:true}'
+    )
+    return (
+        "专属动作只能经 jobpilot 的 role_action 调用，不能直接调用动作名。"
+        f"本次允许（? 可省略）{'、'.join(actions)}。"
+        f"例如在 functions.exec 中用 await tools.jobpilot__role_action({{{example}}})。"
+    )
 
 
 def _validate(name: str, arguments: object, can_write: bool) -> dict[str, Any]:

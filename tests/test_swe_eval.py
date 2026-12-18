@@ -219,6 +219,24 @@ def test_archive_rejects_invalid_arguments(args: list[str]) -> None:
     archive.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["prepare"],
+        ["grade"],
+        ["run", "--arm", "direct"],
+        ["run", "--arm", "platform", "--resume-access", _RID, "1"],
+    ],
+)
+def test_fork_only_for_new_workbench_trial(args: list[str]) -> None:
+    with (
+        patch("sys.argv", ["swe_eval", args[0], "swe-test", *args[1:], "--fork"]),
+        pytest.raises(SystemExit) as caught,
+    ):
+        swe_eval.main()
+    assert caught.value.code == 2
+
+
 def test_no_replay_on_pause(prepared: Path) -> None:
     current = DevelopmentTask(
         request_id=_RID, request=ChatRequest(text=_TASK.prompt), is_evaluation=True

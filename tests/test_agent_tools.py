@@ -9,7 +9,15 @@ from unittest.mock import patch
 import pytest
 
 from core.development import agent_tools, tool_cache
-from core.development.agent_tools import _execute, _result, call_tool, tool_specs
+from core.development.agent_tools import (
+    _execute,
+    _result,
+    call_tool,
+    fork_tool_hint,
+    fork_tool_specs,
+    resolve_fork_tool,
+    tool_specs,
+)
 from core.development.tool_scope import ToolError, list_sources, source_scope
 from core.logger.tool_names import TOOL_SUBTYPES
 from core.roles import Role
@@ -150,6 +158,95 @@ def test_role_contracts_share_ordered_prefix_without_widening_access(can_write: 
             assert spec.get("deferLoading", False) is (spec["name"] not in shared)
             serialized = json.dumps(spec, ensure_ascii=False, separators=(",", ":"))
             assert definitions.setdefault(spec["name"], serialized) == serialized
+
+
+def test_fork_parent_only_registers_common_reads_and_role_action() -> None:
+    namespace: dict[str, Any] = fork_tool_specs()[0]
+    assert namespace["name"] == "jobpilot"
+    *common, action = namespace["tools"]
+    assert action["name"] == "role_action" and not action.get("deferLoading")
+    schema = action["inputSchema"]
+    assert set(schema["required"]) == {"action", "args"}
+    assert not schema["additionalProperties"] and "$defs" not in schema
+    args = schema["properties"]["args"]
+    assert not args["additionalProperties"]
+    assert set(args["properties"]) == {"path", "symbol", "include_status"}
+    for role in Role:
+        original: dict[str, Any] = tool_specs(False, role)[0]
+        assert common == [tool for tool in original["tools"] if not tool.get("deferLoading")]
+
+
+@pytest.mark.parametrize("can_write", [False, True])
+@pytest.mark.parametrize("role", list(Role))
+def test_fork_routes_only_current_role_actions(role: Role, can_write: bool) -> None:
+    namespace: dict[str, Any] = tool_specs(can_write, role)[0]
+    allowed = {tool["name"] for tool in namespace["tools"]}
+    hint = fork_tool_hint(role, can_write)
+    assert "role_action(" in hint
+    samples: dict[str, dict[str, object]] = {
+        "find_symbol": {"symbol": "Visible", "path": ["src", "tests"]},
+        "find_references": {"symbol": "Visible", "path": "sample.py"},
+        "git_diff": {"include_status": True},
+        "check_diff": {},
+        "check_path": {"path": "sample.py"},
+        "run_tests": {"path": ["tests/test_sample.py"]},
+        "run_lint": {"path": "sample.py"},
+        "type_check": {"path": ["sample.py"]},
+    }
+    for name, args in samples.items():
+        request = {"action": name, "args": args}
+        assert (name in hint) == (name in allowed)
+        with pytest.raises(ValueError):
+            resolve_fork_tool(name, args, allowed)
+        if name in allowed:
+            assert resolve_fork_tool("role_action", request, allowed) == (name, args)
+            agent_tools._validate(name, args, can_write)
+        else:
+            with pytest.raises(ValueError):
+                resolve_fork_tool("role_action", request, allowed)
+    for name in allowed - samples.keys():
+        assert resolve_fork_tool(name, {}, allowed) == (name, {})
+        with pytest.raises(ValueError):
+            resolve_fork_tool("role_action", {"action": name, "args": {}}, allowed)
+
+
+def test_fork_rejects_malformed_or_unregistered_action() -> None:
+    allowed = {"git_diff", "role_action", "read_file", "unknown"}
+    for invalid in (
+        {},
+        {"action": "git_diff"},
+        {"action": "git_diff", "args": None},
+        {"action": "git_diff", "args": {"include_status": 1}},
+        {"action": "git_diff", "args": {"path": [1]}},
+        {"action": "git_diff", "args": {"path": "x" * 513}},
+        {"action": "git_diff", "args": {"root": "other"}},
+        {"action": "git_diff", "args": {}, "role": "backend_developer"},
+        {"action": "role_action", "args": {}},
+        {"action": "read_file", "args": {}},
+        {"action": "unknown", "args": {}},
+    ):
+        with pytest.raises(ValueError):
+            resolve_fork_tool("role_action", invalid, allowed)
+    with pytest.raises(ValueError):
+        resolve_fork_tool("git_status", {}, allowed)
+
+
+def test_fork_keeps_underlying_argument_and_write_gates(repo: Path) -> None:
+    with patch.object(agent_tools, "_sandbox") as sandbox:
+        for action, args, writable in [
+            ("git_diff", {"path": ["sample.py"]}, True),
+            ("run_tests", {"path": "tests/test_sample.py"}, False),
+            ("run_lint", {"path": ["sample.py"] * 9}, True),
+            ("find_references", {"symbol": "Visible"}, True),
+        ]:
+            name, values = resolve_fork_tool(
+                "role_action", {"action": action, "args": args}, {action}
+            )
+            reply = call_tool("codex", repo, writable, name, values)
+            assert _contents(reply)["error"] == (
+                "invalid_arguments" if writable else "access_denied"
+            )
+        sandbox.assert_not_called()
 
 
 def _worker(

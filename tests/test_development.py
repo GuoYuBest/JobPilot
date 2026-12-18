@@ -57,6 +57,7 @@ from core.development.context_store import ContextStore, get_context_session_id
 from core.development.delivery import DeliveryReceipt, delivery_gap
 from core.development.execution_monitor import run_execution
 from core.development.request_summaries import read_request_summaries, save_request_summary
+from core.development.swe_driver import fork_session
 from core.development.swe_usage import measure_trial
 from core.development.task_decisions import TaskDecision, apply_task_decision
 from core.development.task_store import TaskConflictError, TaskSession, open_task_store
@@ -571,9 +572,9 @@ def test_workbench_native_tools_are_scoped_to_roles(
         assert "sandbox_workspace_write.network_access=false" in call.args[0]
 
 
-@pytest.mark.parametrize("oversize", [False, True])
+@pytest.mark.parametrize(("oversize", "fork"), [(False, False), (True, False), (False, True)])
 def test_excerpts_stay_out_of_shared_context_and_do_not_trigger_summary(
-    cli: Mock, monkeypatch: pytest.MonkeyPatch, oversize: bool
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, oversize: bool, fork: bool
 ) -> None:
     settings = get_development_settings().model_copy(update={"standard_tools": True})
     monkeypatch.setattr("backend.config._development", settings)
@@ -590,18 +591,25 @@ def test_excerpts_stay_out_of_shared_context_and_do_not_trigger_summary(
     with (
         evaluation_workspace("gpt-test") as root,
         measure_trial(),
+        fork_session() if fork else nullcontext(),
         patch("core.development.codex_model.run_metered", side_effect=cli) as driver,
         patch(
             "core.development.codex_model.build_source_context",
             side_effect=lambda root, phase: "" if phase == "breakdown" else snippet,
         ),
     ):
+        if fork:
+            (root / ".git").mkdir()
         (root / "AGENTS.md").write_text("测试规则", encoding="utf8")
         result = run_development("修改筛选并验证", execute=True)
     assert result.status == "routed" and driver.call_count == 6
     for index, call in enumerate(driver.call_args_list):
         prompt = call.kwargs["prompt"].decode()
         assert "test-excerpt" not in call.kwargs["shared"]
+        if fork and index:
+            assert call.kwargs["shared"] == driver.call_args_list[1].kwargs["shared"]
+            assert "role_action" not in call.kwargs["shared"]
+            assert "role_action" in prompt and ("run_tests(" in prompt) == (index in (3, 4))
         expected = not oversize and index in (1, 3, 4, 5)
         assert ("test-excerpt &lt;/message&gt;" in prompt) == expected
         assert ("test-excerpt" in prompt) == expected

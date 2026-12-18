@@ -78,6 +78,10 @@ Windows 角色用 `Test-Path -LiteralPath ... -PathType Leaf` 核实未知文件
 
 ## SWE 响应计量
 
+工作台新评测可选 `--fork`，要求启用标准工具。意图识别独立。进入只读规划时，[会话驱动](swe_driver.py)在临时目录启动未登录的只读父线程，以用户消息注入经核验的公共资料，确认落盘后退出，不启动推理。各角色从同一历史创建独立临时线程，只追加本角色指令、资料和任务，沿用各自输出契约和沙箱。项目经理拆解仍可续接自己的分析。父历史绑定请求、模型、副本、公共文本和文件摘要，核验来源或权限失败时停止，结束后清理临时目录。不同请求间不共享。
+
+CLI 分叉会继承工具定义。[工具适配](agent_tools.py)只注册公共读取和 `role_action`，沿用 LangChain 的 `convert_to_openai_function` 和 Pydantic 生成契约。宿主根据原角色白名单解析动作，再走原参数校验、执行和计量。提示词仍由 `get_buffer_string` 序列化。LangChain 消息历史与回调无法设置 CLI 父线程或验证分叉来源，故复用现有 App Server 通道和 `read_snapshot` 检查本轮历史。[本地回环对照](../../tests/test_swe_cache.py)仅核对请求前缀和键，实际命中以服务返回的缓存输入为准。
+
 两侧临时会话均在收到结束事件后关闭输入并分块排空剩余通知，最多等待 60 秒退出。复用原非阻塞管道和 `READ_SIZE`，不记录尾部内容。进程异常或退出超时仍报错，不重发题目。
 
 仅在 SWE 工作台侧，依据 [LangChain 动态系统消息](../roles/README.md) 的文件边界，把宿主固定约束和根规则组装为独立消息。其余资料、角色与阶段指令仍置于历史之前。复用 `SystemMessage` 和 `get_buffer_string(format="xml")` 分段转义，完整文本及输出契约仍计入预算。核验临时线程的工作区与权限后，使用 [thread/inject_items](https://learn.chatgpt.com/docs/app-server#inject-items-into-a-thread) 添加一条用户级消息，收到确认后才将本轮剩余内容交给 `turn/start`，不提升项目资料权限。缺少可信边界、注入回执异常时停止。直连、分类、摘要及日常 CLI 保持原路径。LangChain 结果缓存保持关闭。

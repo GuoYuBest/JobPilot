@@ -9,10 +9,13 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory, gettempdir
 from time import monotonic, sleep
 from typing import Any
 
+from core.file_snapshot import read_snapshot
 from core.intent.task_state import MonitoringInterruptedError
 from core.logger import get_request_id, is_request_tracked, log_event
 from core.logger.codex_events import CodexEvents
@@ -79,6 +82,7 @@ class _Session:
         *,
         standard_tools: bool = False,
         evaluation: bool = True,
+        is_parent: bool = False,
     ) -> None:
         # 只消费宿主 codex_command 生成的参数，拒绝不认识的新开关。
         if (
@@ -86,7 +90,12 @@ class _Session:
             or command[-1] != "-"
         ):
             raise ValueError("不支持的 SWE 入口")
+        self.command = command
         self.args = [command[0], "app-server", "--stdio"]
+        self.is_parent = is_parent
+        self.parent_ready = False
+        self.parent_id = ""
+        self.history_path: Path | None = None
         options: dict[str, str] = {}
         for flag, value in zip(command[6:-1:2], command[7:-1:2], strict=True):
             if flag in ("-c", "--disable") or (flag, value) == ("--enable", "compress_skill_paths"):
@@ -132,7 +141,9 @@ class _Session:
             Path(options["--output-last-message"]) if "--output-last-message" in options else None
         )
         text = prompt.decode()
-        if not text.startswith(shared) or len(text) <= len(shared):
+        if is_parent and (not evaluation or self.can_write or self.tools or not shared):
+            raise ValueError("无效的公共父会话")
+        if not text.startswith(shared) or (text == shared) != is_parent:
             raise ValueError("评测输入分段不匹配")
         self.shared = shared
         self.turn: _Object = {
@@ -140,7 +151,7 @@ class _Session:
         }
         if evaluation:
             self.turn["effort"] = "low"
-        if "--output-schema" in options:
+        if not is_parent and "--output-schema" in options:
             self.turn["outputSchema"] = json.loads(Path(options["--output-schema"]).read_bytes())
         self.events = events
         self.meter = meter
@@ -191,14 +202,23 @@ class _Session:
             raise ValueError("评测协议请求或应答异常")
         result = message["result"]
         if self.pending_id == 1:
+            options: _Object = {}
+            if self.parent_id:
+                options.update(
+                    threadId=self.parent_id, path=str(self.history_path), excludeTurns=True
+                )
+            elif self.is_parent:
+                options.update(historyMode="legacy", dynamicTools=agent_tools.fork_tool_specs())
+            elif self.tools:
+                options["dynamicTools"] = self.tools
             self.pending = _encode(method="initialized") + _encode(
                 id=2,
-                method="thread/start",
+                method="thread/fork" if self.parent_id else "thread/start",
                 params={
                     **({"model": self.model} if self.model else {}),
-                    **({"dynamicTools": self.tools} if self.tools else {}),
+                    **options,
                     "cwd": str(self.cwd),
-                    "ephemeral": True,
+                    "ephemeral": not self.is_parent,
                     "approvalPolicy": "never",
                     "permissions": self.profile,
                 },
@@ -206,10 +226,11 @@ class _Session:
             self.pending_id = 2
         elif self.pending_id == 2:
             sandbox = result["sandbox"]
+            expected_ephemeral = not self.is_parent
             if (
                 result["activePermissionProfile"]["id"] != self.profile
                 or result["approvalPolicy"] != "never"
-                or result["thread"]["ephemeral"] is not True
+                or result["thread"]["ephemeral"] is not expected_ephemeral
                 or Path(result["cwd"]) != self.cwd
                 or [Path(p) for p in result["runtimeWorkspaceRoots"]] != [self.cwd]
                 or not isinstance(result["model"], str)
@@ -224,8 +245,19 @@ class _Session:
             self.thread_id = result["thread"]["id"]
             if not isinstance(self.thread_id, str) or not self.thread_id:
                 raise ValueError("缺少评测会话编号")
-            self.events.handle_line(_encode(type="thread.started"))
-            if self.shared:
+            if self.is_parent:
+                if result["thread"]["historyMode"] != "legacy":
+                    raise ValueError("无效的公共父会话")
+                self.history_path = Path(result["thread"]["path"])
+            else:
+                if self.parent_id and (
+                    self.thread_id == self.parent_id
+                    or result["thread"]["forkedFromId"] != self.parent_id
+                    or result["thread"]["path"] is not None
+                ):
+                    raise ValueError("分叉来源或临时状态不匹配")
+                self.events.handle_line(_encode(type="thread.started"))
+            if self.shared and not self.parent_id:
                 # 以独立用户消息传递资料，不提升为 developer 权限，不发起额外推理。
                 item = dict(
                     type="message", role="user", content=[dict(type="input_text", text=self.shared)]
@@ -241,7 +273,11 @@ class _Session:
         elif self.pending_id == 4:
             if result:
                 raise ValueError("公共资料注入回执异常")
-            self._start_turn(3)
+            if self.is_parent:
+                self.pending_id = 0
+                self.parent_ready = True
+            else:
+                self._start_turn(3)
         else:
             self._check_turn(result["turn"]["id"])
             self.pending_id = 0
@@ -296,7 +332,7 @@ class _Session:
             return
         if method == "model/rerouted":
             raise ValueError("评测模型发生改派")
-        if self.pending_id == 4 and method in (
+        if (self.pending_id == 4 or self.is_parent) and method in (
             "turn/started",
             "turn/completed",
             "item/started",
@@ -323,6 +359,11 @@ class _Session:
                 and params["item"].get("type") == "dynamicToolCall"
                 and params["item"].get("namespace") == "jobpilot"
             ):
+                if self.parent_id:
+                    item = params["item"]
+                    item["tool"], item["arguments"] = agent_tools.resolve_fork_tool(
+                        item["tool"], item["arguments"], self.tool_names
+                    )
                 self._track_call(params, method == "item/completed")
             self.meter.observe(method, params)
         elif method == "item/commandExecution/terminalInteraction" and params.get("turnId"):
@@ -435,6 +476,10 @@ class _Session:
             raise ValueError("工具调用身份或阶段不符")
         call_id = params.get("callId")
         name = params.get("tool")
+        if self.parent_id:
+            name, params["arguments"] = agent_tools.resolve_fork_tool(
+                name, params["arguments"], self.tool_names
+            )
         if (
             not isinstance(call_id, str)
             or call_id in self.call_ids
@@ -526,7 +571,7 @@ def _exchange(
     session.started = last = monotonic()
     session.timeout = timeout
     has_warned = False
-    while not session.events.has_completed:
+    while not session.events.has_completed and not session.parent_ready:
         session.check_timeout()
         chunk = source.read(READ_SIZE)
         if chunk:
@@ -630,6 +675,128 @@ def _kill_if_running(child: subprocess.Popen[bytes]) -> None:
         child.kill()
 
 
+@dataclass(repr=False)
+class _ForkSource:
+    home: Path
+    thread_id: str = ""
+    history: Path | None = None
+    digest: bytes = b""
+    identity: tuple[str, Path, str | None, str] | None = None
+
+
+_SOURCE: ContextVar[_ForkSource | None] = ContextVar("swe_fork", default=None)
+
+
+def fork_enabled() -> bool:
+    return _SOURCE.get() is not None
+
+
+@contextmanager
+def fork_session() -> Iterator[None]:
+    """一个评测请求只创建一个只读父线程。目录和模型登录环境分开。"""
+    if fork_enabled():
+        raise ValueError("禁止嵌套分叉试验")
+    base = Path(gettempdir()).resolve() / "JobPilot"
+    base.mkdir(exist_ok=True)
+    if base.resolve() != base:
+        raise OSError("临时目录被重定向")
+    with TemporaryDirectory(dir=base, prefix="fork-") as home:
+        token = _SOURCE.set(_ForkSource(Path(home)))
+        try:
+            yield
+        finally:
+            _SOURCE.reset(token)
+
+
+def _open_child(
+    stack: ExitStack, session: _Session, env: dict[str, str]
+) -> subprocess.Popen[bytes]:
+    child = stack.enter_context(
+        subprocess.Popen(
+            session.args,
+            cwd=session.cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+            shell=False,
+        )
+    )
+    stack.callback(_kill_if_running, child)
+    return child
+
+
+def prepare_fork(session: _Session, warning_seconds: int, timeout: int | None) -> None:
+    """父进程只接受初始化和公共消息注入。退出后按固定路径、摘要和请求绑定子线程。"""
+    source = _SOURCE.get()
+    if (
+        source is None
+        or not session.evaluation
+        or not session.shared
+        or not session.tools
+        or not session.request_id
+        or not is_request_tracked(session.request_id)
+    ):
+        raise ValueError("分叉缺少评测请求、公共资料或授权工具")
+    identity = (session.request_id, session.cwd, session.model, session.shared)
+    if source.identity is None:
+        if session.can_write or session.events.role is not Role.PROJECT_MANAGER:
+            raise ValueError("分叉必须从只读规划开始")
+        source.identity = identity
+        parent = _Session(
+            session.command,
+            session.cwd,
+            session.shared.encode(),
+            CodexEvents(None),
+            TurnMeter(),
+            session.shared,
+            is_parent=True,
+        )
+        # 父线程不登录、不发起模型轮次，不继承用户配置、凭据或桌面会话。
+        env = {
+            key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR") if key in os.environ
+        }
+        home = str(source.home)
+        env.update(CODEX_HOME=home, USERPROFILE=home, HOME=home)
+        for option in (
+            'cli_auth_credentials_store="file"',
+            "analytics.enabled=false",
+            "check_for_update_on_startup=false",
+        ):
+            parent.args.extend(["-c", option])
+        with ExitStack() as stack:
+            child = _open_child(stack, parent, env)
+            _exchange(child, parent, warning_seconds, timeout)
+            _finish(child)
+        history = parent.history_path
+        if not parent.parent_ready or not history or not history.is_relative_to(source.home):
+            raise ValueError("公共父会话没有有效历史")
+        raw = read_snapshot(history, 4 * 1024**2)
+        first, *_, last = raw.splitlines()
+        header, tail = json.loads(first), json.loads(last)
+        if (
+            header["type"] != "session_meta"
+            or header["payload"]["id"] != parent.thread_id
+            or tail["type"] != "response_item"
+            or tail["payload"]["type"] != "message"
+            or tail["payload"]["role"] != "user"
+            or tail["payload"]["content"] != [{"type": "input_text", "text": session.shared}]
+        ):
+            raise ValueError("公共历史与已核验资料不符")
+        source.thread_id, source.history = parent.thread_id, history
+        source.digest = sha256(raw).digest()
+    if (
+        source.identity != identity
+        or not source.history
+        or not source.thread_id
+        or sha256(read_snapshot(source.history, 4 * 1024**2)).digest() != source.digest
+        or not is_request_tracked(session.request_id)
+    ):
+        raise ValueError("分叉请求或公共历史已变化")
+    session.parent_id, session.history_path = source.thread_id, source.history
+
+
 def run_metered(
     command: list[str],
     *,
@@ -658,6 +825,8 @@ def run_metered(
             evaluation=evaluation,
         )
         plans = _PLANS.get() if evaluation else None
+        if fork_enabled() and evaluation and events.role is not None:
+            prepare_fork(session, warning_seconds, timeout)
         if planning and (
             not evaluation
             or events.role is not Role.PROJECT_MANAGER
@@ -679,19 +848,7 @@ def run_metered(
                 if previous:
                     _finish(previous.child)
                     stack.close()
-                child = stack.enter_context(
-                    subprocess.Popen(
-                        session.args,
-                        cwd=cwd,
-                        env=env,
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        bufsize=0,
-                        shell=False,
-                    )
-                )
-                stack.callback(_kill_if_running, child)
+                child = _open_child(stack, session, env)
             _exchange(child, session, warning_seconds, timeout)
             if (
                 plans is not None

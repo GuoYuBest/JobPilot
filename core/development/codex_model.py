@@ -47,6 +47,7 @@ from core.roles.role_agents import (
     WORKBENCH_SCOPE,
 )
 
+from .agent_tools import fork_tool_hint
 from .context_compression import (
     ContextCompressionError,
     PreparedContext,
@@ -59,7 +60,7 @@ from .event_stream import read_event_stream
 from .execution_monitor import run_execution
 from .local_summary import open_local_summary
 from .source_context import build_source_context
-from .swe_driver import PlanningStep, planning_session, run_metered
+from .swe_driver import PlanningStep, fork_enabled, planning_session, run_metered
 from .swe_usage import TurnMeter, start_meter
 from .task_store import TaskConflictError, TaskSession, get_development_task
 
@@ -83,8 +84,9 @@ _STANDARD_READ = (
     "Python 定义、引用和测试用 search_code(query=标识符,symbol=true)，path 限相关源码和 tests。"
     "检索兼读用 inspect_code(query=词组数组,items=位置数组)，邻行用 context_lines=2。"
     "仅读用 read_batch。独立只读同轮发出等齐结果，勿换序重发整组。未变沿用前文。"
+)
+_DEFERRED_TOOLS = (
     "专属工具按需加载，支持 functions.exec 时可在同次调用从 ALL_TOOLS 查 jobpilot__ 前缀。"
-    "无匹配不算失败。禁绕过限制，说明缺口。修改用原生补丁。"
 )
 _FINDINGS = (
     "defects 仅列已确认的本次开发代码缺陷，逐条填 development 中原开发 task_id、"
@@ -471,7 +473,12 @@ class CodexChatModel(BaseChatModel):
                 else "本次只读，仅作分析或提供草案，禁止改动文件或运行测试。"
             )
             model = self.settings.role_model
-        if standard_tools:
+        fork = in_evaluation() and fork_enabled() and self.role is not None
+        if fork and not standard_tools:
+            raise ValueError("工作台分叉需要角色标准工具")
+        if fork and self.role is not None:
+            instructions += fork_tool_hint(self.role, can_write)
+        elif standard_tools:
             if self.role is Role.PROJECT_MANAGER:
                 instructions += "可用 find_symbol(symbol,path) 定位定义。"
             else:
@@ -488,9 +495,11 @@ class CodexChatModel(BaseChatModel):
         )
         if can_write and can_verify_python:
             instructions += (
-                "Python 验证优先用 jobpilot.run_tests、run_lint、type_check。"
-                "同类目标合并到一次调用的 path 数组，最多8项。需隔离的分开。"
+                "Python 验证优先用 run_tests、run_lint、type_check 动作。"
+                if fork
+                else "Python 验证优先用 jobpilot.run_tests、run_lint、type_check。"
             )
+            instructions += "同类目标合并到一次调用的 path 数组，最多8项。需隔离的分开。"
         if os.name == "nt" and self.role is not None:
             # 角色启动 PowerShell 时不加载个人 Profile，避免初始化错误污染工具结果。
             command.extend(["-c", "allow_login_shell=false"])
@@ -583,7 +592,9 @@ class CodexChatModel(BaseChatModel):
             instructions += _VERIFY_TOGETHER
             if output_model is IndependentTestReport:
                 status_tool = (
-                    "jobpilot.git_diff(include_status=true)"
+                    "git_diff 动作（include_status=true）"
+                    if fork
+                    else "jobpilot.git_diff(include_status=true)"
                     if standard_tools
                     else "git status --short -uall"
                 )
@@ -608,6 +619,9 @@ class CodexChatModel(BaseChatModel):
         common = _INSTRUCTIONS
         if standard_tools:
             common += _STANDARD_READ
+            if not fork:
+                common += _DEFERRED_TOOLS
+            common += "无匹配不算失败。禁绕过限制，说明缺口。修改用原生补丁。"
         elif os.name == "nt" and self.role is not None:
             common += _WINDOWS_READ
         shared = ""
@@ -671,6 +685,8 @@ class CodexChatModel(BaseChatModel):
             expected = shared or prefix + get_buffer_string([original_system], format="xml") + "\n"
             if prompt.startswith(expected) and _has_current_rules(root, self.role, original_system):
                 command.extend(["-c", "project_doc_max_bytes=0"])
+            elif fork:
+                raise ContextCompressionError("分叉前无法核验当前根规则")
         with TemporaryDirectory(prefix="jobpilot-codex-") as directory:
             output = Path(directory) / "reply.txt"
             if output_model is not None:
