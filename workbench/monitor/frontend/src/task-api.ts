@@ -1,3 +1,4 @@
+import { isDispatchPlan, isDispatchRun, type DispatchPlan, type DispatchRun } from './dispatch.ts'
 import { hasValidDependencies, isObject, isPlannedTask, isTaskId, type PlannedTask } from './workflow.ts'
 
 export const taskStatuses = {
@@ -49,6 +50,8 @@ export type TaskView = {
   request_id: string
   summary?: string | null
   receipts?: TaskReceipt[]
+  dispatch?: DispatchPlan | null
+  dispatch_runs?: DispatchRun[]
   revision: number
   status: keyof typeof taskStatuses
   phase: keyof typeof taskPhases
@@ -139,6 +142,10 @@ function isTaskView(value: unknown, id: string): value is TaskView {
   const ids = new Set(tasks.map((task) => task.id))
   return (
     (value.summary == null || typeof value.summary === 'string') &&
+    (value.dispatch == null || isDispatchPlan(value.dispatch, ids, tasks.some(task =>
+      task.role === 'frontend_developer' || task.role === 'backend_developer'))) &&
+    (value.dispatch_runs === undefined ||
+      (Array.isArray(value.dispatch_runs) && value.dispatch_runs.every(run => isDispatchRun(run, ids)))) &&
     (value.receipts === undefined ||
       (Array.isArray(value.receipts) && value.receipts.every(row => isReceipt(row, ids)))) &&
     completed_ids.every((number) => ids.has(number)) &&

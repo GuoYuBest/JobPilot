@@ -108,6 +108,23 @@
 .task-receipt strong {
   color: var(--primary);
 }
+.dispatch-runs {
+  border-spacing: 0;
+  width: 100%;
+  table-layout: fixed;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+.dispatch-runs caption {
+  margin: 12px 0 6px;
+  text-align: left;
+}
+.dispatch-runs :is(th, td) {
+  position: static;
+  padding: 7px 8px;
+  width: auto;
+  cursor: auto;
+}
 .subtasks li + li {
   border-top: 1px solid var(--line);
 }

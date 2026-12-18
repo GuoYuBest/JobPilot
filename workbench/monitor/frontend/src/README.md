@@ -54,6 +54,8 @@ Node 的类型擦除不支持 TSX，也没有浏览器 DOM。[测试页面](moni
 
 ## 流程数据契约
 
+[dispatch.ts](dispatch.ts) 复用任务编号、角色表和对象校验，核对调度建议与实际记录。[DispatchDetails.tsx](DispatchDetails.tsx) 在子任务区域展示原任务快照的建议与调用指标，独立于事件日志。缺少两个字段的旧任务仍可查看。调度字段不参与页面决策请求，验证见[接口测试](task-api.test.ts)和[组件测试](task-panel.test.ts)。
+
 [execution-flow.ts](execution-flow.ts) 将同一请求的事件、流程和原任务汇总到一组节点。请求视图与任务面板共享 `useTaskSnapshot`，不额外轮询。按首次调用和剩余任务顺序排列角色，重复调用保留回向关系。计划项不补造事件、时间或回执。流程图和时间线共用当前步骤，点选查看与执行高亮分开。需求和任务使用原生 `details` 展开，所有正文按文本渲染。
 
 画布复用 React Flow 的 `Handle`、`onNodesChange` 和 `fitView`。连线以节点编号和固定端点关联，已知卡片尺寸随受控节点一起传入，避免实时刷新丢失端点。React Flow 不约束业务列顺序，`spaceColumns` 只补充最小列距，拖动位置仅在本次查看期间有效。浏览器布局不涉及 LangChain 模型或回调，直接复用现有日志与回执。

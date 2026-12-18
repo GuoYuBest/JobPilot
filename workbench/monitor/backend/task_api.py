@@ -21,6 +21,7 @@ from workbench.workflow.entry import (
     list_development_task_ids,
 )
 from workbench.workflow.intent import WorkTask
+from workbench.workflow.intent.dispatch import DispatchPlan, DispatchRun
 from workbench.workflow.intent.plan_execution import _saved_reports
 from workbench.workflow.intent.task_state import StopReason, TaskPhase, TaskState, TaskStatus
 from workbench.workflow.request_summaries import read_request_summaries
@@ -104,6 +105,8 @@ class TaskView(BaseModel):
     scope: str | None
     acceptance: str | None
     tasks: tuple[PlannedTask, ...]
+    dispatch: DispatchPlan | None
+    dispatch_runs: tuple[DispatchRun, ...]
     summary: str | None
     receipts: tuple[TaskReceipt, ...]
     actions: tuple[DecisionAction, ...]
@@ -198,6 +201,8 @@ def create_task_router() -> APIRouter:
                 acceptance=document.acceptance if document else None,
                 summary=task.summary,
                 receipts=tuple(_iter_receipts(state)),
+                dispatch=state.breakdown.dispatch if state.breakdown else None,
+                dispatch_runs=state.dispatch_runs,
                 tasks=tuple(
                     PlannedTask(id=number, **item.model_dump(by_alias=True))
                     for number, item in enumerate(state.breakdown.tasks, 1)

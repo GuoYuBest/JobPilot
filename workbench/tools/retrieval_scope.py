@@ -5,6 +5,7 @@ import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
@@ -12,7 +13,7 @@ from time import perf_counter
 from workbench.agents.role_prompts import Role
 from workbench.logger import log_event
 from workbench.retrieval import CodeRetriever, RetrievalRequest, RetrievalResult
-from workbench.retrieval.code_index import Symbol, parse_symbols
+from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.code_search import _SOURCE as _ROLE_SOURCE
 from workbench.retrieval.code_search import _overlap
 from workbench.retrieval.project_ranking import _scope
@@ -169,36 +170,32 @@ def _describe(
 
 def _prepare_evidence(
     result: RetrievalResult,
+    symbols: dict[str, Symbol],
     sources: dict[str, str],
     budget: int,
     excerpts: list[Symbol] | None,
     role: Role,
+    preferred: frozenset[str],
 ) -> str:
     if excerpts is None or result.status not in ("found", "partial"):
         return _describe(result, budget, role)
-    # 缓存只保存坐标。每个角色在当前已核实的内存快照中重新确认整段定义。
-    parsed: dict[str, dict[str, Symbol]] = {}
     order = _ROLE_ORDER[role]
     priorities = {relation: index for index, relation in enumerate(order)}
     matches = sorted(
         (m for m in result.matches if m.relation in priorities),
-        key=lambda m: (priorities[m.relation], m.relation == "reference" and m.is_interface),
+        key=lambda m: (
+            m.relation != "definition",
+            m.name not in preferred,
+            priorities[m.relation],
+            m.relation == "reference" and m.is_interface,
+        ),
     )
     selected: dict[str, Symbol] = {}
     for match in matches:
-        path = match.name.partition(":")[0]
-        if (
-            match.relation in selected
-            or not path.endswith(".py")
-            or len(match.name) > 150
-            or path not in sources
-            or path not in result.searched
-        ):
+        if match.relation in selected or len(match.name) > 150:
             continue
-        if path not in parsed:
-            parsed[path] = parse_symbols(path, sources[path])
-        symbol = parsed[path].get(match.name)
-        if symbol and (symbol.start, symbol.end) == (match.line, match.end):
+        symbol = symbols.get(match.name)
+        if symbol:
             selected[match.relation] = symbol
         if len(selected) == 3:
             break
@@ -208,16 +205,24 @@ def _prepare_evidence(
     # 开发只从当前定义所在文件已解析的绑定补一跳依赖，绝不沿导入读取其他文件。
     if role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER):
         primary = selected["definition"]
-        local = parsed[primary.name.partition(":")[0]]
-        for item in local.values():
+        prefix = primary.name.partition(":")[0] + ":"
+        for item in symbols.values():
             if (
                 item.name in primary.refs
+                and item.name.startswith(prefix)
                 and len(item.name) <= 150
                 and not any(_overlap(item, other) for other in snippets)
             ):
                 snippets.insert(1, item)
                 break
-    excerpts.extend(snippets[:3])
+    # 只从本轮复核后的内容按 Python 行号截取，不重跑 AST 或使用前一角色的正文。
+    lines: dict[str, list[str]] = {}
+    for item in snippets[:3]:
+        path = item.name.partition(":")[0]
+        if path not in lines:
+            lines[path] = sources[path].replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        code = "\n".join(lines[path][item.start - 1 : item.end])
+        excerpts.append(replace(item, code=code))
     limit = 700 if role is Role.PROJECT_MANAGER else 400
     return _describe(result, min(limit, budget), role, tuple(selected.values()))
 
@@ -230,8 +235,9 @@ def discover_code(
     budget: int = 1600,
     has_candidates: bool = False,
     excerpts: list[Symbol] | None = None,
+    preferred: frozenset[str] = frozenset(),
 ) -> str:
-    """仅由已受监测的标准工具角色调用。按调度复用坐标，重新核对可读清单与内容。"""
+    """仅由已受监测的标准工具角色调用。复用定位和定义前重新核对可读清单与内容。"""
     ranking = _scope.get()
     if (
         ranking is None
@@ -272,7 +278,9 @@ def discover_code(
             stamp = _fingerprint(root, sources)
             previous = ranking.discovery
             if previous and previous[0] == stamp:
-                return _prepare_evidence(previous[1], sources, budget, excerpts, role)
+                return _prepare_evidence(
+                    previous[1], previous[2], sources, budget, excerpts, role, preferred
+                )
             request = RetrievalRequest(
                 role=role.value,
                 task=task,
@@ -284,11 +292,15 @@ def discover_code(
                     and ranking.code_selection is None
                 ),
             )
-            result = CodeRetriever(sources).retrieve(request)
+            retriever = CodeRetriever(sources)
+            result = retriever.retrieve(request)
+            symbols = retriever.python_locations(result)
             if _fingerprint(root, load_sources(root)) != stamp:
                 raise ToolError("snapshot_changed")
-            evidence = _prepare_evidence(result, sources, budget, excerpts, role)
-            ranking.discovery = stamp, result
+            evidence = _prepare_evidence(
+                result, symbols, sources, budget, excerpts, role, preferred
+            )
+            ranking.discovery = stamp, result, symbols
         except (OSError, ToolError, ValueError, RuntimeError, SyntaxError, OverflowError):
             log_event(
                 "retrieval.static_failed",

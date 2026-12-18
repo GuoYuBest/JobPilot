@@ -137,6 +137,8 @@ def invoke_role(
     request_id: str,
     phase: RolePhase | None,
     execution_role: Role | None,
+    effort: str | None = None,
+    metrics: dict[str, object] | None = None,
 ) -> str:
     """按路由核准的单次权限调用角色。完整输入由模型适配器在动态提示词就绪后核算。"""
     # Agent 会给未编号的消息补 ID。保留历史来源编号，避免把临时编号带到下一角色。
@@ -158,6 +160,8 @@ def invoke_role(
             "configurable": {
                 "jobpilot_request_id": request_id,
                 "jobpilot_phase": phase,
+                "jobpilot_effort": effort,
+                "jobpilot_metrics": metrics,
                 "jobpilot_location_items": _location_items(material)
                 if context
                 and context.workbench

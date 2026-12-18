@@ -13,7 +13,7 @@ from workbench.retrieval.project_ranking import _scope
 from workbench.tools.agent_tools import redact_source
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.retrieval_scope import discover_code
-from workbench.tools.tool_plan import PLAN_LIMIT, plan_reads
+from workbench.tools.tool_plan import PLAN_LIMIT, plan_reads, preferred_symbols
 from workbench.tools.tool_scope import PRIVATE_KEY, ToolError, require_source, source_scope
 
 _LIMIT = 1800
@@ -135,6 +135,11 @@ def build_source_context(
 ) -> str:
     """只使用本次定位选中的符号，重新核验清单与文件内容。失败保留原坐标核查路径。"""
     candidates, changes = current_source_plan(root, phase)
+    preferred = (
+        preferred_symbols(locations)
+        if phase in ("task", "repair", "test", "review")
+        else frozenset()
+    )
     discovered: list[Symbol] = []
     evidence = discover_code(
         root,
@@ -143,10 +148,14 @@ def build_source_context(
         budget=750 if candidates else 1600,
         has_candidates=bool(candidates),
         excerpts=discovered,
+        preferred=preferred,
     )
-    # 点名首项和变动线索优先，其次为同一批预检索的实现、调用方、测试，余额给同文件关联。
+    # 保留直接点名和变动线索。分派位置只在已核准的候选中优先，不据此打开新文件。
     selected = [s for s, _ in candidates if s.name in changes] or [s for s, _ in candidates[:1]]
-    for candidate in (*discovered, *(s for s, _ in candidates)):
+    pool = [*discovered, *(s for s, _ in candidates)]
+    if preferred:
+        pool.sort(key=lambda item: item.name not in preferred)
+    for candidate in pool:
         if len(selected) >= (3 if discovered else 4):
             break
         if not any(_overlap(candidate, other) for other in selected):

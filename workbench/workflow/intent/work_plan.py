@@ -6,10 +6,12 @@ from heapq import heappop, heappush
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from workbench.agents import Role
 from workbench.logger.workflow_progress import MAX_TASKS
 
+from .dispatch import DispatchPlan
 from .execution_report import Evidence, ReuseReview
 
 DEVELOPERS = frozenset((Role.FRONTEND_DEVELOPER, Role.BACKEND_DEVELOPER))
@@ -76,7 +78,8 @@ Priority = Literal["P0", "P1", "P2"]
 class SingleDelivery(BaseModel):
     """单一交付物的建议，不决定授权或执行角色。"""
 
-    model_config = _CONFIG
+    model_config = ConfigDict(**_CONFIG, json_schema_serialization_defaults_required=True)
+    dispatch: DispatchPlan | SkipJsonSchema[None] = Field(default_factory=lambda: None)
     role: Literal[Role.FRONTEND_DEVELOPER, Role.BACKEND_DEVELOPER]
     priority: Priority
 
@@ -121,17 +124,23 @@ class WorkTask(BaseModel):
 class TaskBreakdown(BaseModel):
     """每个任务对应一次独立调用，限制单次建议的规模，拒绝重复分派。"""
 
-    model_config = _CONFIG
+    model_config = ConfigDict(**_CONFIG, json_schema_serialization_defaults_required=True)
+    dispatch: DispatchPlan | SkipJsonSchema[None] = Field(default_factory=lambda: None)
     tasks: tuple[WorkTask, ...] = Field(min_length=1, max_length=MAX_TASKS)
 
     @classmethod
     def from_single_delivery(
-        cls, document: RequirementDocument, suggestion: SingleDelivery, roles: tuple[Role, ...]
+        cls,
+        document: RequirementDocument,
+        suggestion: SingleDelivery,
+        roles: tuple[Role, ...],
+        optional: frozenset[Role] = frozenset(),
     ) -> Self | None:
-        """只在单项开发与独立测试恰好匹配已核准角色时沿用完整验收条件。"""
-        if document.verdict != "ready" or set(roles) != {suggestion.role, Role.TEST_ENGINEER}:
+        """单项建议和完整计划共用角色范围校验，保留全部验收条件。"""
+        if document.verdict != "ready":
             return None
-        return cls(
+        proposal = cls(
+            dispatch=suggestion.dispatch,
             tasks=(
                 WorkTask(
                     title=document.goal,
@@ -147,8 +156,9 @@ class TaskBreakdown(BaseModel):
                     dependsOn=(1,),
                     acceptance=document.acceptance,
                 ),
-            )
+            ),
         )
+        return proposal if proposal.matches_roles(roles, optional) else None
 
     @property
     def developer_ids(self) -> tuple[int, ...]:
@@ -158,10 +168,14 @@ class TaskBreakdown(BaseModel):
     def test_ids(self) -> tuple[int, ...]:
         return tuple(i for i in self.task_order if self.tasks[i - 1].role == Role.TEST_ENGINEER)
 
-    def matches_roles(self, roles: tuple[Role, ...]) -> bool:
+    def matches_roles(
+        self, roles: tuple[Role, ...], optional: frozenset[Role] = frozenset()
+    ) -> bool:
         """不能重排已保存的计划，否则旧回执可能对应到另一项任务。"""
+        chosen = {task.role for task in self.tasks}
+        removable = optional & DEVELOPERS if self.dispatch and self.developer_ids else frozenset()
         return (
-            {task.role for task in self.tasks} == set(roles)
+            set(roles) - removable <= chosen <= set(roles)
             and bool(self.test_ids)
             and self.task_order == self.developer_ids + self.test_ids
         )
@@ -172,6 +186,23 @@ class TaskBreakdown(BaseModel):
             raise ValueError("同一角色的任务不能重名")
         if not self.task_order:
             raise ValueError("没有可调度的任务")
+        if self.dispatch:
+            if any(
+                not set(self.developer_ids).issubset(self.tasks[test - 1].depends_on)
+                for test in self.test_ids
+            ):
+                raise ValueError("独立测试必须依赖全部开发项")
+            ids = sorted(item.task_id for item in self.dispatch.assignments)
+            if ids != list(range(0 if self.developer_ids else 1, len(self.tasks) + 1)):
+                raise ValueError("各任务和必要的审查须各指派一次")
+            workers = self.developer_ids or self.test_ids
+            if (self.dispatch.strategy == "single") != (len(workers) == 1):
+                raise ValueError("单项策略与任务数量不符")
+            if self.dispatch.strategy == "parallel" and not any(
+                first not in self.tasks[second - 1].depends_on
+                for first, second in zip(workers, workers[1:], strict=False)
+            ):
+                raise ValueError("没有可独立调度的工作")
         return self
 
     @cached_property

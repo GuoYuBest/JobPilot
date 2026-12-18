@@ -1,0 +1,129 @@
+"""只检查本地配置和模拟传输层收到的参数，不启动模型。"""
+
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.runnables.config import set_config_context
+from pydantic import ValidationError
+
+from backend.config import DevelopmentLogSettings, DevelopmentSettings, ReasoningSettings
+from workbench.agents import Role
+from workbench.agents.role_agents import WORKBENCH_SCOPE
+from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
+from workbench.models.codex_model import CHILD_MARKER, CodexChatModel
+
+
+def test_reasoning_defaults_and_local_limits() -> None:
+    settings = DevelopmentSettings.model_validate({"role_model": "original"})
+    assert settings.resolve_role() == ("original", None)
+    assert settings.resolve_role("low") == ("original", "low")
+    assert settings.resolve_role("xhigh") == ("original", "high")
+    assert settings.resolve_role("low", planning=True) == ("original", "medium")
+    assert DevelopmentSettings().resolve_role("medium") == (None, "medium")
+    custom = DevelopmentSettings(
+        reasoning=ReasoningSettings(planning=None, maximum="xhigh", xhigh="custom")
+    )
+    assert custom.resolve_role("xhigh") == ("custom", "xhigh")
+    assert custom.resolve_role(planning=True) == (None, None)
+    with pytest.raises(ValueError, match="推理档位"):
+        settings.resolve_role("arbitrary-model")
+
+
+@pytest.mark.parametrize(
+    "config",
+    [{"low": "bad --model"}, {"maximum": "free"}, {"planning": "unknown"}, {"turbo": "any"}],
+)
+def test_reject_invalid_reasoning_config(config: dict[str, str]) -> None:
+    with pytest.raises(ValidationError):
+        DevelopmentSettings.model_validate({"reasoning": config})
+
+
+@pytest.mark.parametrize(
+    ("role", "phase", "granted", "requested", "expected_model", "expected_effort"),
+    [
+        (Role.PROJECT_MANAGER, "document", False, "high", "planner", "medium"),
+        (Role.PROJECT_MANAGER, "breakdown", False, None, "planner", "medium"),
+        (Role.BACKEND_DEVELOPER, "task", True, "xhigh", "expert", "high"),
+        (Role.BACKEND_DEVELOPER, "repair", True, "medium", "planner", "medium"),
+        (Role.TEST_ENGINEER, "test", True, "low", "base", "low"),
+        (Role.CODE_REVIEWER, "review", False, "high", "expert", "high"),
+        (Role.BACKEND_DEVELOPER, "task", True, None, "base", None),
+        (Role.BACKEND_DEVELOPER, "task", False, "high", "base", None),
+        (None, None, False, "high", "classifier", None),
+    ],
+)
+def test_role_command_and_metrics(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    role: Role | None,
+    phase: str | None,
+    granted: bool,
+    requested: str | None,
+    expected_model: str,
+    expected_effort: str | None,
+) -> None:
+    monkeypatch.delenv(CHILD_MARKER, raising=False)
+    settings = DevelopmentSettings(
+        enabled=True,
+        allow_writes=True,
+        standard_tools=phase == "review",
+        intent_model="classifier",
+        role_model="base",
+        reasoning=ReasoningSettings(medium="planner", high="expert", xhigh="unavailable"),
+    )
+    model = CodexChatModel(settings=settings, role=role, cache=False)
+    metrics: dict[str, object] = {}
+    messages = [
+        SystemMessage(content="虚构规则", additional_kwargs={WORKBENCH_SCOPE: True}),
+        HumanMessage(content="虚构请求"),
+    ]
+
+    def simulate_reply(command: list[str], **kwargs: object) -> None:
+        output = Path(command[command.index("--output-last-message") + 1])
+        output.write_text("模拟答复", encoding="utf-8")
+
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    try:
+        with (
+            request_context() as request_id,
+            patch("workbench.models.codex_model.resolve_codex_cli", return_value=sys.executable),
+            patch("workbench.models.codex_model.build_source_context", return_value="虚构片段"),
+            patch("workbench.models.codex_model.subprocess.run") as run,
+            patch("workbench.models.codex_model.run_execution") as execute,
+            patch("workbench.models.codex_model.run_metered") as standard,
+            set_config_context(
+                {
+                    "configurable": {
+                        "jobpilot_request_id": request_id,
+                        "jobpilot_execution_role": role if granted else None,
+                        "jobpilot_phase": phase,
+                        "jobpilot_effort": requested,
+                        "jobpilot_model": "untrusted",
+                        "jobpilot_metrics": metrics,
+                    }
+                }
+            ) as context,
+        ):
+            log_event("request.started", "开发请求开始", authorized=True, entry="manual")
+            transport = standard if settings.standard_tools else execute if granted else run
+            transport.side_effect = simulate_reply
+            assert context.run(model.invoke, messages).text == "模拟答复"
+            transport.assert_called_once()
+            command = transport.call_args.args[0]
+            prompt = transport.call_args.kwargs["input" if transport is run else "prompt"].decode()
+    finally:
+        shutdown_llm_logging()
+    assert command[command.index("--model") + 1] == expected_model
+    assert "untrusted" not in command
+    flags = [item for item in command if item.startswith("model_reasoning_effort=")]
+    assert flags == ([f'model_reasoning_effort="{expected_effort}"'] if expected_effort else [])
+    if settings.standard_tools:
+        assert "虚构片段" in prompt
+    assert metrics == {
+        "model": expected_model,
+        "effort": expected_effort,
+        "context_chars": len(prompt),
+    }

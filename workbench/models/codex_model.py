@@ -462,6 +462,7 @@ class CodexChatModel(BaseChatModel):
         if standard_tools and not in_evaluation():
             command.extend(["-c", "sandbox_workspace_write.network_access=false"])
         sandbox = "workspace-write" if can_write else "read-only"
+        effort: str | None = None
         if self.role is None:
             command.extend(
                 [
@@ -489,7 +490,15 @@ class CodexChatModel(BaseChatModel):
                 if can_write
                 else "本次只读，仅作分析或提供草案，禁止改动文件或运行测试。"
             )
-            model = self.settings.role_model
+            can_assign_effort = (can_write and phase in ("task", "repair", "test")) or (
+                self.role is Role.CODE_REVIEWER and phase == "review"
+            )
+            model, effort = self.settings.resolve_role(
+                config.get("jobpilot_effort")
+                if can_assign_effort and not in_evaluation()
+                else None,
+                planning=self.role is Role.PROJECT_MANAGER and phase in ("document", "breakdown"),
+            )
         fork = in_evaluation() and fork_enabled() and self.role is not None
         warm = fork and warm_fork_enabled()
         if fork and not standard_tools:
@@ -536,8 +545,14 @@ class CodexChatModel(BaseChatModel):
                 )
             for key, value in options.items():
                 command.extend(["-c", f'shell_environment_policy.set.{key}="{value}"'])
-        if model is not None and _EVALUATION.get() is None:
-            command.extend(["--model", model])
+        if (evaluation := _EVALUATION.get()) is not None:
+            # 评测命令已由 codex_command 固定模型和档位，监测沿用实际值。
+            model, effort = evaluation[1], "low"
+        else:
+            if model is not None:
+                command.extend(["--model", model])
+            if effort is not None:
+                command.extend(["-c", f'model_reasoning_effort="{effort}"'])
         output_model: type[BaseModel] | None = ExecutionReport if can_write else None
         if self.role is Role.PROJECT_MANAGER and phase == "document":
             output_model = RequirementAnalysis
@@ -545,7 +560,8 @@ class CodexChatModel(BaseChatModel):
         elif self.role is Role.PROJECT_MANAGER and phase == "breakdown":
             output_model = TaskBreakdown
             instructions += (
-                "本次仅根据最后一条助手消息中的需求文档拆分，覆盖且仅使用其中 roles 指定的角色。"
+                "本次仅根据最后一条助手消息中的需求文档拆分，"
+                "仅用 roles 中的角色并覆盖所有必需角色。"
                 "逐条核对文档中的验收案例，相关开发项写明预期行为，测试项覆盖全部案例。"
                 f"{TASK_BREAKDOWN_RULES}"
                 "最多 16 项，每项标题和验收各不超过 1024 字。保持同角色任务标题唯一。"
@@ -615,8 +631,8 @@ class CodexChatModel(BaseChatModel):
                     )
             else:
                 instructions += (
-                    "首轮合并互不依赖的只读查询，按已知位置一并核对差异、接口、调用方、"
-                    "用例和相关文档。"
+                    "先用已提供的资料核对差异、接口、调用方、用例和相关文档。"
+                    "仅对必要缺口按已知位置合并互不依赖的只读查询。"
                 )
             instructions += "修改、验证分开。"
         if output_model is ExecutionReport and self.role is Role.TEST_ENGINEER:
@@ -766,6 +782,9 @@ class CodexChatModel(BaseChatModel):
             command.extend(["--output-last-message", str(output), "-"])
             events = CodexEvents(role)
             payload = prompt.encode("utf-8")
+            metrics = config.get("jobpilot_metrics")
+            if isinstance(metrics, dict):
+                metrics.update(model=model, effort=effort, context_chars=len(prompt))
             env = build_child_environment()
             try:
                 if (phase or can_write or usage or standard_tools) and not is_request_tracked(

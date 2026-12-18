@@ -33,7 +33,7 @@ def delivery_gap(state: TaskState) -> EvidenceGap | None:
         or not state.decision
         or not state.document
         or state.document.verdict != "ready"
-        or not plan.matches_roles(match_roles(state.decision))
+        or not plan.matches_roles(match_roles(state.decision), state.decision.optional_developers)
     ):
         return "plan"
     count = len(plan.developer_ids)

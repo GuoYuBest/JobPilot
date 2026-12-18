@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable
 from functools import cache, partial
 from pathlib import Path
@@ -528,8 +529,8 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
         if key in jobs:
             continue
         job: dict[str, Any] = {"name": name, "arguments": values}
-        if cache is not None and key in cache:
-            job["stamp"], prior[key] = cache[key]
+        if cache is not None and (entry := cache.get(key)):
+            job["stamp"], prior[key] = entry
         jobs[key] = job
     if jobs:
         start = perf_counter()
@@ -537,13 +538,21 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
         log_event(
             "retrieval.batch", "只读工具批次已执行", elapsed_ms=(perf_counter() - start) * 1000
         )
+        counts = Counter(order)
         for key, item in zip(jobs, outcomes, strict=True):
             if item.get("reused") is True:
                 answers[key] = prior[key]
                 log_event("retrieval.reused", "已核对并复用只读结果")
             else:
                 answers[key] = item["reply"]
-                if cache is not None:
+            if cache is not None and jobs[key]["name"] in _CACHEABLE:
+                with cache.lock:
+                    cache.total += counts[key]
+                    if item.get("reused") is True:
+                        cache.hits += counts[key]
+                        continue
+                    if answers[key]["success"]:
+                        cache.hits += counts[key] - 1
                     cache.pop(key, None)
                     if item.get("stamp") and item["reply"]["success"] and len(cache) < 64:
                         cache[key] = (item["stamp"], answers[key])

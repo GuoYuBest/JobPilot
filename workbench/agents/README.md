@@ -1,5 +1,7 @@
 # 开发角色
 
+[角色调用](role_agents.py)复用 LangChain 的 `set_config_context` 传入本次推理档位、定位及计量容器。角色实例不保存请求状态。由[工作流](../workflow/intent/README.md#项目经理分派)核准分派和恢复范围。
+
 本目录定义可跨项目复用的开发 Agent 角色。具体技术栈、目录范围和检查命令由目标项目规定。在 JobPilot 中遵循[项目规则](../../AGENTS.md)。
 
 ## 角色与提示词

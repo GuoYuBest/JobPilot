@@ -1,5 +1,6 @@
 import { useEffect, useState, type SyntheticEvent } from 'react'
 import { FileText, ListOrdered } from 'lucide-react'
+import { DispatchDetails, ProposedEffort } from './DispatchDetails'
 import { planRows, visibleResult } from './development-progress'
 import { roleName } from './labels'
 import { receiptKinds, type TaskView } from './task-api'
@@ -31,11 +32,13 @@ function RequirementDocument({ document }: { document: NonNullable<Workflow['doc
 function Subtasks({
   tasks,
   receipts,
+  dispatch,
   idleSince,
   label = '子任务执行顺序',
 }: {
   tasks: NonNullable<Workflow['tasks']>
   receipts?: TaskView['receipts']
+  dispatch?: TaskView['dispatch']
   idleSince?: string
   label?: string
 }) {
@@ -49,6 +52,7 @@ function Subtasks({
           <span className="counter">{task.priority}</span>
           <div>
             <strong>{task.title}</strong>
+            {dispatch && <div><ProposedEffort plan={dispatch} id={task.id} /></div>}
             <div className="task-checks"><span>验收标准</span><div><Acceptance text={task.acceptance} /></div></div>
             {reports.map((report, index) => (
               <div className="task-receipt" key={index}>
@@ -104,8 +108,9 @@ export function usePlanDetails({ task, workflow, idleSince, live, readNotice }: 
         ? ' · 已完成 ' + task.completed_ids.length + ' / ' + rows.length
         : ' · ' + rows.length + ' · 脱敏摘要')}</summary>
       {notice && <p role="status">{notice}</p>}
+      {task && <DispatchDetails task={task} />}
       {rows.length > 0 ? <>
-        <Subtasks tasks={rows} receipts={task?.receipts} idleSince={idleSince}
+        <Subtasks tasks={rows} receipts={task?.receipts} dispatch={task?.dispatch} idleSince={idleSince}
           label={task ? '按原编号排列的子任务与回执' : undefined} />
         {task && <p>完成数以当前版本保存的回执为准。任务变化时自动更新。</p>}
       </> : !notice && <p>暂无子任务。</p>}

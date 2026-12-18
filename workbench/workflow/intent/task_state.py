@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from workbench.agents import Role
 
+from .dispatch import DispatchRun
 from .execution_report import ExecutionReport
 from .intent_recognition import IntentDecision
 from .work_plan import (
@@ -96,6 +97,7 @@ class TaskState(BaseModel):
     decision: IntentDecision | None = None
     document: RequirementDocument | None = None
     breakdown: TaskBreakdown | None = None
+    dispatch_runs: tuple[DispatchRun, ...] = ()
     reports: tuple[ExecutionReport | IndependentTestReport, ...] = ()
     review: ReviewReport | None = None
     repair_rounds: int = Field(default=0, ge=0, le=MAX_REPAIR_ROUNDS)
@@ -118,7 +120,8 @@ class TaskState(BaseModel):
         plan = self.breakdown
         if not plan:
             return True
-        if not plan.matches_roles(roles) or self.needs_intervention:
+        optional = self.decision.optional_developers if self.decision else frozenset()
+        if not plan.matches_roles(roles, optional) or self.needs_intervention:
             return False
         return all(
             isinstance(report, IndependentTestReport)

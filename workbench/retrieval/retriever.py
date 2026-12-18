@@ -2,6 +2,7 @@
 
 import re
 import sqlite3
+from dataclasses import replace
 from time import perf_counter
 
 from workbench.models.gemma import GemmaSession
@@ -25,6 +26,23 @@ class CodeRetriever:
         self._scope = frozenset(sources)
         self._index = SourceIndex(sources)
         self._searched = tuple(sorted(self._scope.difference(self._index.errors)))
+
+    def python_locations(self, result: RetrievalResult) -> dict[str, Symbol]:
+        """只保留原始 Python 定义及同文件直接依赖的位置与绑定，不保留正文和文档。"""
+        if result.status not in ("found", "partial") or result.searched != self._searched:
+            return {}
+        local = self._index.local_python
+        keys: set[str] = set()
+        for match in result.matches:
+            item = local.get(match.name)
+            if not item or (item.start, item.end) != (match.line, match.end):
+                continue
+            keys.add(item.name)
+            if match.relation == "definition":
+                prefix = item.name.partition(":")[0] + ":"
+                keys.update(ref for ref in item.refs if ref.startswith(prefix))
+        # 依赖按源文件内定义次序选择，避免集合的迭代顺序影响角色输入。
+        return {key: replace(item, code="", card="") for key, item in local.items() if key in keys}
 
     def retrieve(self, request: RetrievalRequest) -> RetrievalResult:
         if frozenset(request.scope) != self._scope:

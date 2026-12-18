@@ -4,7 +4,7 @@ import logging
 import os
 import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, Self, get_args
 
 from pydantic import (
     AfterValidator,
@@ -55,6 +55,8 @@ type SourceUrl = Annotated[WebUrl, AfterValidator(_validate_source_url)]
 type Count = Annotated[int, Field(strict=True, gt=0)]
 type TimeoutSeconds = Annotated[Count, Field(le=86_400)]
 type CodexModel = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")]
+ReasoningEffort = Literal["low", "medium", "high", "xhigh"]
+REASONING_EFFORTS: tuple[str, ...] = get_args(ReasoningEffort)
 AssistTask = Literal["intent", "requirements", "summary", "logs", "retrieval", "examples"]
 type LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
@@ -215,6 +217,17 @@ class DevelopmentContextSettings(_Section):
         return self.enabled and estimated_input_tokens > self.budget_tokens
 
 
+class ReasoningSettings(_Section):
+    """可信宿主指定的规划档位、上限和可选模型。"""
+
+    planning: ReasoningEffort | None = "medium"
+    maximum: ReasoningEffort = "high"
+    low: CodexModel | None = None
+    medium: CodexModel | None = None
+    high: CodexModel | None = None
+    xhigh: CodexModel | None = None
+
+
 class DevelopmentSettings(_Section):
     """开发工具专用配置。空模型标识由本机 Codex 决定。"""
 
@@ -227,6 +240,7 @@ class DevelopmentSettings(_Section):
     codex_executable: str = "codex"
     intent_model: CodexModel | None = None
     role_model: CodexModel | None = None
+    reasoning: ReasoningSettings = Field(default_factory=ReasoningSettings)
     judge_model: CodexModel | None = Field(default=None, max_length=160)
     timeout_seconds: TimeoutSeconds = 300
     execution_silence_warning_seconds: TimeoutSeconds = 300
@@ -235,6 +249,19 @@ class DevelopmentSettings(_Section):
     allow_writes: StrictBool = False
     logging: DevelopmentLogSettings = Field(default_factory=DevelopmentLogSettings)
     context: DevelopmentContextSettings = Field(default_factory=DevelopmentContextSettings)
+
+    def resolve_role(
+        self, effort: str | None = None, *, planning: bool = False
+    ) -> tuple[str | None, str | None]:
+        """只接受档位建议，先限制推理强度，再按生效档位选择本机配置的模型。"""
+        requested = self.reasoning.planning if planning else effort
+        if requested is None:
+            return self.role_model, None
+        if not isinstance(requested, str) or requested not in REASONING_EFFORTS:
+            raise ValueError("未知的角色推理档位")
+        maximum = REASONING_EFFORTS.index(self.reasoning.maximum)
+        effective = REASONING_EFFORTS[min(REASONING_EFFORTS.index(requested), maximum)]
+        return getattr(self.reasoning, effective) or self.role_model, effective
 
     @field_validator("codex_executable")
     @classmethod

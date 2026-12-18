@@ -2595,6 +2595,11 @@ def test_missing_usage_preserves_only_verified_receipt_and_stops(
     saved = get_development_task(result.request_id)
     assert saved and saved.state.status == "unconfirmed" and not saved.state.repair_rounds
     assert saved.state.review is None
+    last = saved.state.dispatch_runs[-1]
+    assert last.phase == reject and last.context_chars == len(
+        cli.call_args.kwargs["input"].decode()
+    )
+    assert len(saved.state.dispatch_runs) == len(replies) - 2
     receipt = saved.state.interrupted_report
     if phase == "invalid":
         assert receipt is None and saved.state.stop_reason == "invalid_receipt"
@@ -3070,6 +3075,103 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
     logs = (tmp_path / "llm.jsonl").read_text("utf-8") + capsys.readouterr().err
     assert "private-" not in logs + batch.model_dump_json()
     assert "演示数据已有城市字段" not in logs
+
+
+def _dispatch(*ids: int, strategy: str = "single", risk: str = "low") -> dict[str, Any]:
+    return {
+        "difficulty": "L2",
+        "risk": risk,
+        "reason": "private-plan 现有前端可直接使用筛选结果",
+        "strategy": strategy,
+        "assignments": [
+            {"task_id": i, "effort": "low" if i else "xhigh", "locations": [1 if i == 1 else 2]}
+            for i in ids
+        ],
+    }
+
+
+def test_dispatch_selects_optional_roles_locations_and_repair_effort(
+    cli: Mock, tmp_path: Path
+) -> None:
+    from workbench.workflow.delivery import delivery_gap
+
+    backend, frontend = Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER
+    decision = json.loads(_decision("execution", backend, frontend))
+    decision["targets"][1]["optional"] = True
+    document = {
+        **_DOCUMENT,
+        "feasibility": "可行\n实现|src/filter.py|filter_city\n用例|tests/example.py|test_filter",
+        "single_delivery": {"role": backend, "priority": "P1", "dispatch": _dispatch(1, 2, 0)},
+    }
+    _set_replies(
+        cli,
+        json.dumps(decision),
+        json.dumps(document),
+        _completed("原实现"),
+        _defects(1),
+        _completed("修复"),
+        _PASSED,
+        _AUDIT,
+    )
+    result = run_development(ChatRequest(text="按城市筛选岗位"), execute=True)
+    assert result.status == "routed" and result.request_id
+    task = get_development_task(result.request_id)
+    assert task and delivery_gap(task.state) is None
+    assert task.state.can_resume_plan((backend, frontend, Role.TEST_ENGINEER))
+    runs = task.state.dispatch_runs
+    assert [(r.phase, r.effort, r.escalated) for r in runs] == [
+        ("document", "medium", False),
+        ("task", "low", False),
+        ("test", "low", False),
+        ("repair", "medium", True),
+        ("test", "low", False),
+        ("review", "high", False),
+    ]
+    assert all(run.role != frontend for run in runs)
+    for run, call in zip(runs, cli.call_args_list[1:], strict=True):
+        prompt = call.kwargs["input"].decode()
+        assert run.context_chars == len(prompt)
+        assert f'model_reasoning_effort="{run.effort}"' in call.args[0]
+        if run.phase == "document":
+            assert "optional" in prompt
+            continue
+        assert "private-plan" not in prompt
+        assert ("src/filter.py" in prompt) == (run.role == backend)
+        assert ("tests/example.py" in prompt) == (run.role != backend)
+    assert "private-plan" not in (tmp_path / "llm.jsonl").read_text("utf8")
+
+
+def test_dispatch_enforces_dependencies_scope_and_risk() -> None:
+    tasks = json.loads(_development_plan(_BACKEND_TASK, {**_BACKEND_TASK, "title": "导入城市"}))
+    proposal = {**tasks, "dispatch": _dispatch(1, 2, 3, 0, strategy="parallel", risk="high")}
+    plan = TaskBreakdown.model_validate_json(json.dumps(proposal))
+    assert plan.dispatch and plan.dispatch.requested_effort(1) == "high"
+    assert plan.dispatch.requested_effort(1, 3) == "xhigh"
+    roles = (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER, Role.TEST_ENGINEER)
+    assert not plan.matches_roles(roles)
+    assert not plan.matches_roles((Role.TEST_ENGINEER,))
+    assert plan.matches_roles(roles, frozenset({Role.FRONTEND_DEVELOPER}))
+    for ids in [(1, 2, 3), (0, 1, 1, 3), (0, 1, 2, 4)]:
+        with pytest.raises(ValidationError):
+            TaskBreakdown.model_validate_json(
+                json.dumps({**tasks, "dispatch": _dispatch(*ids, strategy="serial")})
+            )
+    for field, invalid in (
+        ("locations", [0]),
+        ("locations", [1, 1]),
+        ("model", "fake"),
+        ("effort", "fake"),
+    ):
+        dispatch = _dispatch(1, 2, 3, 0, strategy="serial")
+        dispatch["assignments"][0][field] = invalid
+        with pytest.raises(ValidationError):
+            TaskBreakdown.model_validate_json(json.dumps({**tasks, "dispatch": dispatch}))
+    tasks["tasks"][1]["dependsOn"] = [1]
+    with pytest.raises(ValidationError, match="独立调度"):
+        TaskBreakdown.model_validate_json(json.dumps(proposal))
+    tasks["tasks"][2]["dependsOn"] = [2]
+    with pytest.raises(ValidationError, match="依赖全部"):
+        TaskBreakdown.model_validate_json(json.dumps(proposal))
 
 
 @pytest.mark.parametrize("matches", [True, False])

@@ -92,7 +92,7 @@ class _Ranking:
         self.initial_lines: dict[tuple[str, str], tuple[int, tuple[bytes, ...]]] = {}
         self.source_picks: tuple[str, str, tuple[Symbol, ...]] | None = None
         self.code_selection: tuple[bytes, tuple[str, ...]] | None = None
-        self.discovery: tuple[bytes, RetrievalResult] | None = None
+        self.discovery: tuple[bytes, RetrievalResult, dict[str, Symbol]] | None = None
         self.cache: dict[bytes, frozenset[int]] = {}
 
     def _features(self) -> tuple[str, ...]:

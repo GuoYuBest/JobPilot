@@ -1,5 +1,7 @@
 # 测试与验收
 
+[调度集成](test_development.py)、[档位映射](test_reasoning_config.py)、[定位复用](test_dispatch_context.py)和[监测快照](test_dispatch_monitor.py)使用虚构数据。运行 `uv run --locked pytest tests/test_development.py tests/test_dispatch_context.py tests/test_dispatch_monitor.py tests/test_reasoning_config.py -k "dispatch or reasoning"`。
+
 [静态定位](test_code_search.py)、[索引](test_code_index.py)、[核分](test_code_eval.py)离线验证。
 
 [SWE 判分](test_swe_eval.py)、[只读接口](test_swe_api.py)、[临时会话](test_swe_driver.py)和[分阶段计量](test_swe_usage.py)使用模拟数据。运行 `uv run --locked pytest tests -k swe`。

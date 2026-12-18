@@ -1,0 +1,86 @@
+"""虚构调度的首轮证据、位置优先级和重复搜读计量。"""
+
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
+
+from workbench.agents import Role
+from workbench.context.source_context import build_source_context
+from workbench.retrieval import index
+from workbench.retrieval.code_index import parse_symbols
+from workbench.retrieval.project_ranking import _scope, retrieval_session
+from workbench.tools import agent_tools, retrieval_scope, tool_cache
+
+
+def test_verified_locations_are_reused_without_caching_bodies(tmp_path: Path) -> None:
+    path = "core/cards.py"
+    sources = {
+        path: "def charge():\r\n    '''hidden text'''\r\n    return 1\r\n",
+        "core/shop.py": "from .cards import charge\ndef sell(): charge()\ndef buy(): charge()",
+        "tests/test_cards.py": "from core.cards import charge\ndef test_card(): charge()",
+    }
+    with (
+        retrieval_session("定位 charge 函数", "static"),
+        patch.object(retrieval_scope, "load_sources", return_value=sources) as load,
+        patch.object(index, "parse_symbols", wraps=parse_symbols) as parse,
+        patch.object(retrieval_scope, "log_event") as log,
+    ):
+        manager = build_source_context(tmp_path, "document", role=Role.PROJECT_MANAGER)
+        assert "3:     return 1" in manager and "hidden text" not in manager
+        assert "def sell()" in manager and "def buy()" not in manager
+        ranking = _scope.get()
+        assert ranking and ranking.discovery
+        assert "hidden text" not in repr(ranking.discovery)
+        assert "return 1" not in repr(ranking.discovery)
+        developer = build_source_context(
+            tmp_path,
+            "task",
+            locations=("core/shop.py:buy@42", "../other.py:unknown"),
+            role=Role.BACKEND_DEVELOPER,
+        )
+        assert developer.index("def buy()") < developer.index("def charge()")
+        assert "def sell()" not in developer
+        assert "other.py" not in developer and "read_batch读1" not in developer
+        assert parse.call_count == len(sources) and load.call_count == 3
+        sources[path] = sources[path].replace("return 1", "return 2")
+        test = build_source_context(tmp_path, "test", role=Role.TEST_ENGINEER)
+        assert "return 2" in test and "return 1" not in test
+        assert test.index("def test_card()") < test.index("def sell()")
+        assert parse.call_count == 2 * len(sources)
+        del sources[path]
+        review = build_source_context(tmp_path, "review", role=Role.CODE_REVIEWER)
+        assert "def charge()" not in review and "return 2" not in review
+        assert "hidden text" not in str(log.call_args_list)
+
+
+def test_read_counts_require_valid_requests_and_confirmed_reuse(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    file = tmp_path / "README.md"
+    file.write_text("before", encoding="utf8")
+    read = ("read_file", {"path": "README.md"})
+    assert tool_cache.read_counts() is None
+    with (
+        tool_cache.tool_session(),
+        patch.object(
+            agent_tools,
+            "_sandbox",
+            side_effect=lambda _, root, verify, jobs: agent_tools._run_jobs(root, verify, jobs),
+        ),
+    ):
+        assert tool_cache.read_counts() == (0, 0)
+        first = agent_tools.call_read_batch(
+            "mock", tmp_path, [read, read, ("git_status", {}), ("read_file", {})]
+        )
+        assert first[0]["success"] and first[0] is first[1] and not first[3]["success"]
+        assert tool_cache.read_counts() == (1, 2)
+        agent_tools.call_read_batch("mock", tmp_path, [read, read])
+        assert tool_cache.read_counts() == (3, 4)
+        file.write_text("after", encoding="utf8")
+        refreshed = agent_tools.call_read_batch("mock", tmp_path, [read])
+        assert "after" in str(refreshed) and tool_cache.read_counts() == (3, 5)
+        with tool_cache.tool_session():
+            assert tool_cache.read_counts() == (0, 0)
+        missing = ("read_file", {"path": "missing.py"})
+        failed = agent_tools.call_read_batch("mock", tmp_path, [missing, missing])
+        assert not failed[0]["success"] and tool_cache.read_counts() == (3, 7)
+    assert tool_cache.read_counts() is None

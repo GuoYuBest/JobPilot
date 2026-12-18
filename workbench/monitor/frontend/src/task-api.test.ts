@@ -17,6 +17,27 @@ import { buildTraces, type LogEvent } from './trace.ts'
 
 const signal = new AbortController().signal
 
+test('拒绝错位的调度建议和不可信的读取计数，建议不参与授权', async (t) => {
+  const assignment = { task_id: 1, effort: 'medium', locations: [1] }
+  const assignments = [assignment, { ...assignment, task_id: 2 }, { ...assignment, task_id: 0 }]
+  const dispatch = { difficulty: 'L2', risk: 'medium', strategy: 'single', reason: '演示', assignments }
+  const run = { role: 'test_engineer', phase: 'test', task_id: 1, model: null, effort: null,
+    escalated: false, context_chars: 0, reused_reads: 1, eligible_reads: 1 }
+  let extra: Record<string, unknown> = { dispatch, dispatch_runs: [run] }
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ ...plan, ...extra }))
+  const task = await readTask(id, signal)
+  assert.deepEqual(makeDecision(task, 'confirm', '', true), makeDecision(plan, 'confirm', '', true))
+  for (extra of [
+    { dispatch: { ...dispatch, strategy: 'invalid' } },
+    { dispatch: { ...dispatch, assignments: assignments.slice(1) } },
+    { dispatch: { ...dispatch, assignments: [...assignments.slice(1), assignment, assignment] } },
+    { dispatch: { ...dispatch, assignments: [...assignments.slice(1), { ...assignment, locations: [4] }] } },
+    { dispatch_runs: [{ ...run, reused_reads: 2 }] },
+    { dispatch_runs: [{ ...run, context_chars: -1 }] },
+    { dispatch_runs: [{ ...run, task_id: 3 }] },
+  ]) await assert.rejects(readTask(id, signal))
+})
+
 test('任务暂时不可用时仅传递 HTTP 状态，不回显错误正文或发送决定', async (t) => {
   const fetch = t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
     assert.equal(path, '/api/tasks/' + id)

@@ -6,6 +6,10 @@
 
 [CodexChatModel](codex_model.py) 实现 LangChain 的 `BaseChatModel`，在调用前核对[输入预算](../context/README.md#调用前上下文压缩)。[会话驱动](swe_driver.py)负责 App Server 协议，由[工具宿主](../tools/README.md)校验工具请求。命令行通道使用[事件读取](event_stream.py)和[执行监测](execution_monitor.py)，按[工作流规则](../workflow/README.md#执行监测)处理异常与未知结果。
 
+角色实例复用 LangChain 的 `ensure_config()` 读取本次调用的 `configurable`，不把分派状态写入共享模型。项目经理规划采用[本机配置](../../backend/config/README.md#开发专用-codex)的规划档位。获授权的开发、返修、测试和只读审查可接收 `jobpilot_effort`，缺失时沿用原角色模型与 CLI 推理设置。LangChain 的 `ConfigurableField` 可切换参数，档位上限与可信模型映射由 `DevelopmentSettings.resolve_role` 统一校验，CLI 与 App Server 共用同一组模型和推理参数。评测继续使用评测指定模型与固定低档。
+
+最终输入拼装后，仅向调用方本次提供的 `jobpilot_metrics` 字典回填模型、实际下发的档位和提示词字符数（不含单独传递的输出结构）。模型或档位为 `None` 表示沿用 CLI 默认值。该字典不保存输入正文。
+
 开启标准工具时，角色先独立核对已有资料。证据充分就直接推进，只有必要证据缺失、截断、过期或矛盾时才合并补查。项目经理评估影响，开发者在修改前核实原文和依赖。测试和审查只把快照变动摘要用于定位，仍须独立核对 Git 差异及未跟踪测试。测试工程师实际运行用例，审查员保持只读。写入角色仍需核对最终差异和文件状态。
 
 已知实现并需要查调用方时，优先一次 `inspect_code`。只需查单个 Python 标识符时，先用 `search_code(symbol=true)` 获取定义、引用和测试线索。字面检索可按完整标识符匹配，或逐对指定检索词与范围，按需取邻行。复用 LangChain 的 `SystemMessage` 和 `get_buffer_string` 组装输入。`Runnable.batch` 无法合并模型已发出的多个工具请求，因此在发出前提示角色选择[组合工具](../tools/README.md#标准工具)。[离线回归](../../tests/test_development.py)核对指令与角色范围，实际调用次数以评测为准。

@@ -30,6 +30,15 @@ def _parse_location(item: str) -> CodeLocation | None:
     return location if _allowed(location.path) else None
 
 
+def preferred_symbols(locations: tuple[str, ...]) -> frozenset[str]:
+    """材料只能调整已有候选的优先级。行号可能已过期，按限定名匹配。"""
+    return frozenset(
+        f"{location.path}:{location.symbol}"
+        for item in locations
+        if (location := _parse_location(item)) is not None
+    )
+
+
 def _numbers(positions: list[int], limit: int) -> str:
     numbers = ",".join(map(str, positions[:limit]))
     # 当前材料中序号最多两位。意外的长序号也不能撑大首轮指令。

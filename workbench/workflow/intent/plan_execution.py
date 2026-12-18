@@ -10,6 +10,7 @@ from workbench.logger import is_request_tracked, log_event
 from workbench.logger.workflow_progress import Note
 
 from .development_flow import DevelopmentFlow
+from .dispatch import DispatchRun
 from .execution_report import CodeLocation, DevelopmentHandoff, ExecutionReport
 from .task_state import RepairBatch, TaskRecorder, TaskState
 from .work_plan import (
@@ -184,7 +185,9 @@ def _reference_goal(detail: dict[str, object], goal: str) -> None:
 
 
 def _execution_document(
-    document: RequirementDocument, latest: dict[int, DevelopmentHandoff]
+    document: RequirementDocument,
+    latest: dict[int, DevelopmentHandoff],
+    selected: tuple[int, ...] = (),
 ) -> dict[str, object]:
     """只移动可核验格式的末尾定位行。正文和旧文档保持原样，位置不能授权读取。"""
     result = document.model_dump(exclude={"verdict", "questions"})
@@ -210,7 +213,9 @@ def _execution_document(
     # 开发后行号可能变化，只对本角色实际获准接收的交接去重。
     seen = {(loc.path, loc.symbol) for note in latest.values() for loc in note.locations}
     locations = []
-    for kind, loc in reversed(hints):
+    for index, (kind, loc) in enumerate(reversed(hints), 1):
+        if selected and index not in selected:
+            continue
         key = (loc.path, loc.symbol)
         if key not in seen:
             locations.append({"kind": kind, **_location_hint(loc)})
@@ -236,7 +241,10 @@ def _next_step(state: TaskState, plan: TaskBreakdown) -> tuple[Role, Step, dict[
         if visible
         else {}
     )
-    material: dict[str, object] = {"document": _execution_document(state.document, latest)}
+    selected = plan.dispatch.assignment(number).locations if plan.dispatch else ()
+    material: dict[str, object] = {
+        "document": _execution_document(state.document, latest, selected)
+    }
     if number is None or is_independent_test:
         criteria = {state.document.acceptance: "document.acceptance"}
         if number is not None:
@@ -320,9 +328,10 @@ def run_plan(
     plan: TaskBreakdown,
     flow: DevelopmentFlow,
     recorder: TaskRecorder | None,
-    invoke: Callable[[Role, Step, dict[str, object]], str],
+    invoke: Callable[[Role, Step, dict[str, object], TaskState], str],
     collect: Callable[[int | None, Report], None],
     request_id: str,
+    runs: list[DispatchRun],
 ) -> Stop | None:
     for number, prior in _saved_reports(state, plan):
         collect(number, prior)
@@ -333,15 +342,18 @@ def run_plan(
             flow.start_review()
         else:
             flow.start_task(number)
-        reply = invoke(role, step, material)
+        reply = invoke(role, step, material, state)
         report = read_report(reply, role, step, plan)
         if report is None:
             if recorder:
-                recorder.save(status="unconfirmed", stop_reason="invalid_receipt")
+                recorder.save(
+                    status="unconfirmed", stop_reason="invalid_receipt", dispatch_runs=tuple(runs)
+                )
             flow.stop("failed", Note.INVALID)
             return "error", "缺陷归属、执行回执、自检或复用依据无效。请核查已有改动，勿自动重试。"
         collect(number, report)
         changes = _changes(state, plan, step, report)
+        changes["dispatch_runs"] = tuple(runs)
         if not is_request_tracked(request_id):
             log_event("request.tracking.failed", "执行期间监测中断", level=logging.ERROR)
             if recorder:
@@ -349,6 +361,7 @@ def run_plan(
                     status="unconfirmed",
                     stop_reason="monitor_interrupted",
                     interrupted_report=report,
+                    dispatch_runs=tuple(runs),
                 )
             return "error", "监测中断，执行结果未确认，勿自动重试。"
         if recorder:

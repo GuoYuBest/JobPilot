@@ -255,6 +255,66 @@ test('无日志的待澄清任务保留两个独立可展开的空标签', async
   assert.equal(posts.length, 0)
 })
 
+test('同一计划区分项目经理建议与实际调用，缺失、零值和推理升级分别展示', async (t) => {
+  const { panel, posts } = await openTask(t, {
+    ...plan,
+    dispatch: {
+      difficulty: 'L2', risk: 'medium', strategy: 'single', reason: '只需前端展示',
+      assignments: [
+        { task_id: 2, effort: 'low', locations: [3, 1] },
+        { task_id: 1, effort: 'medium', locations: [] },
+        { task_id: 0, effort: 'high', locations: [] },
+      ],
+    },
+    dispatch_runs: [
+      { role: 'project_manager', phase: 'breakdown', task_id: null, model: null, effort: null,
+        escalated: false, context_chars: null, reused_reads: null, eligible_reads: null },
+      { role: 'frontend_developer', phase: 'repair', task_id: 2, model: 'fixture', effort: 'high',
+        escalated: true, context_chars: 123, reused_reads: 0, eligible_reads: 2 },
+    ],
+  })
+  const tasks = panel().all('details')[1]
+  assert.match(tasks.textContent, /项目经理建议 · 难度 L2 · 中风险 · 单项.*只需前端展示/)
+  assert.match(tasks.textContent, /只读审查 · 建议推理 high/)
+  assert.match(tasks.textContent, /T1.*建议推理 medium.*前置 · T2.*T2.*建议推理 low · 上下文位置 #3、#1/)
+  const rows = tasks.one('table').all('tr').slice(1)
+  assert.deepEqual(rows.map(row => row.all('td').map(cell => cell.textContent)), [
+    ['任务拆分', '项目经理', '—', '—', '—', '— / —'],
+    ['T2 · 修复', '前端开发', 'fixture', 'high · 已升级', '123', '0 / 2'],
+  ])
+  assert.equal(posts.length, 0)
+})
+
+test('仅测试计划可以建议并行，不补审查、调用或执行授权', async (t) => {
+  const { panel, posts } = await openTask(t, {
+    ...plan,
+    tasks: plan.tasks.map(row => ({ ...row, role: 'test_engineer', dependsOn: [] })),
+    dispatch: {
+      difficulty: 'L1', risk: 'low', strategy: 'parallel', reason: '两个独立检查',
+      assignments: [1, 2].map(task_id => ({ task_id, effort: 'low', locations: [] })),
+    },
+    dispatch_runs: [],
+  })
+  const tasks = panel().all('details')[1]
+  assert.match(tasks.textContent, /低风险 · 并行.*两个独立检查.*并行仅为建议，当前按依赖顺序调用/)
+  assert.doesNotMatch(tasks.textContent, /只读审查|实际调用记录|已并行/)
+  assert.equal(panel().one('input').checked, false)
+  assert.equal(posts.length, 0)
+})
+
+test('独立提出的测试请求由测试角色执行，task 阶段显示为测试', async (t) => {
+  const { panel } = await openTask(t, {
+    ...unconfirmed,
+    tasks: plan.tasks.map(row => ({ ...row, role: 'test_engineer' })),
+    dispatch_runs: [
+      { role: 'test_engineer', phase: 'task', task_id: 2, model: 'fixture', effort: 'low',
+        escalated: false, context_chars: 40, reused_reads: 1, eligible_reads: 2 },
+    ],
+  })
+  const record = panel().all('details')[1].one('table').all('tr')[1]
+  assert.deepEqual(record.all('td').map(cell => cell.textContent), ['T2 · 测试', '测试工程师', 'fixture', 'low', '40', '1 / 2'])
+})
+
 test('初次读取原任务失败时两个标签均提示失败，重读成功才显示空计划', async (t) => {
   const { panel, api, fire, button, posts } = await openTask(t, waiting, 503)
   const sections = panel().all('details')

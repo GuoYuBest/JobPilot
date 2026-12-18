@@ -3,6 +3,7 @@
 from threading import Lock
 
 from .settings import (
+    REASONING_EFFORTS,
     AssistTask,
     DevelopmentContextSettings,
     DevelopmentLogSettings,
@@ -10,6 +11,8 @@ from .settings import (
     LlmSettings,
     LocalModels,
     LoggingSettings,
+    ReasoningEffort,
+    ReasoningSettings,
     Settings,
     load_development_settings,
     load_local_models,
@@ -17,11 +20,14 @@ from .settings import (
 )
 
 __all__ = [
+    "REASONING_EFFORTS",
     "AssistTask",
     "DevelopmentContextSettings",
     "DevelopmentLogSettings",
     "DevelopmentSettings",
     "LoggingSettings",
+    "ReasoningEffort",
+    "ReasoningSettings",
     "Settings",
     "get_assist_llm",
     "get_development_settings",

@@ -14,8 +14,10 @@ from workbench.agents.role_agents import RolePhase, get_agent, invoke_role
 from workbench.context.project_context import ProjectContext
 from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.logger.workflow_progress import Note
+from workbench.tools.tool_cache import read_counts
 
 from .development_flow import DevelopmentFlow
+from .dispatch import DispatchRun
 from .execution_report import ExecutionReport, ReuseReview
 from .intent_recognition import Intent, IntentDecision, build_recognizer, recognize_intent
 from .plan_execution import Report, read_report, run_plan
@@ -252,6 +254,11 @@ def _dispatch_roles(
     replies: list[str] = []
     reviews: dict[Role, ReuseReview] = {}
     saved = recorder.state if recorder else TaskState()
+    optional = decision.optional_developers
+    candidates: dict[str, object] = (
+        {"roles": roles, "optional": tuple(r for r in roles if r in optional)} if optional else {}
+    )
+    runs = list(saved.dispatch_runs)
     document = saved.document
     plan = saved.breakdown
     needs_review = flow is not None and Role.CODE_REVIEWER in models
@@ -277,6 +284,7 @@ def _dispatch_roles(
         role: Role,
         phase: RolePhase | None = None,
         material: dict[str, object] | None = None,
+        current: TaskState | None = None,
     ) -> str:
         nonlocal has_started_execution
         if intent == "execution" and not is_request_tracked(request_id):
@@ -288,12 +296,31 @@ def _dispatch_roles(
             and role in roles
             and phase in (None, "task", "test", "repair")
         )
+        number = current.task_id if current else None
+        effort = None
+        prior = None
+        if current and plan and plan.dispatch:
+            repairs = sum(number in batch.finding.repair_ids(plan) for batch in current.batches)
+            effort = plan.dispatch.requested_effort(number, repairs)
+            if phase == "repair":
+                prior = next((r.effort for r in reversed(runs) if r.task_id == number), None)
+        metrics: dict[str, object] = {}
+        before = read_counts()
+
+        def record_run() -> None:
+            if phase:
+                runs.append(
+                    DispatchRun.from_metrics(
+                        role, phase, number, metrics, before, read_counts(), prior
+                    )
+                )
+
         if recorder:
             # 先落盘再把控制权交给角色。进程在调用或保存回执期间退出时禁止重放。
             recorder.save(status="unconfirmed")
         has_started_execution |= can_execute
         try:
-            return invoke_role(
+            reply = invoke_role(
                 agents[role],
                 text=text,
                 history=previous,
@@ -302,17 +329,23 @@ def _dispatch_roles(
                 request_id=request_id,
                 phase=phase,
                 execution_role=role if can_execute else None,
+                effort=effort,
+                metrics=metrics,
             )
         except ReceiptTrackingError as error:
             # 留存可核实的回执，不把本步骤算作完成，也不能据此启动修复。
             if recorder and phase != "document" and phase != "breakdown":
+                record_run()
                 receipt = read_report(error.reply, role, phase or "task", plan)
                 recorder.save(
                     status="unconfirmed",
                     stop_reason="monitor_interrupted" if receipt else "invalid_receipt",
                     interrupted_report=receipt,
+                    dispatch_runs=tuple(runs),
                 )
             raise
+        record_run()
+        return reply
 
     try:
         agents = {role: get_agent(role, model) for role, model in models.items()}
@@ -325,7 +358,7 @@ def _dispatch_roles(
                 if document is None or document.verdict != "ready":
                     flow.start_analysis(prepare_only=prepare_only)
                     analysis = RequirementAnalysis.model_validate_json(
-                        invoke(Role.PROJECT_MANAGER, "document")
+                        invoke(Role.PROJECT_MANAGER, "document", candidates or None)
                     )
                     document = analysis.to_document()
                     if not prepare_only and saved.document is None:
@@ -333,6 +366,7 @@ def _dispatch_roles(
                     if recorder:
                         recorder.save(
                             document=document,
+                            dispatch_runs=tuple(runs),
                             status="waiting_confirmation"
                             if document.verdict == "clarify"
                             else document.verdict,
@@ -352,7 +386,7 @@ def _dispatch_roles(
                     )
                 if plan is None:
                     proposal = (
-                        TaskBreakdown.from_single_delivery(document, suggestion, roles)
+                        TaskBreakdown.from_single_delivery(document, suggestion, roles, optional)
                         if suggestion
                         else None
                     )
@@ -361,10 +395,10 @@ def _dispatch_roles(
                             invoke(
                                 Role.PROJECT_MANAGER,
                                 "breakdown",
-                                {"document": document.model_dump(), "roles": roles},
+                                {"document": document.model_dump(), "roles": roles, **candidates},
                             )
                         )
-                    if not proposal.matches_roles(roles):
+                    if not proposal.matches_roles(roles, optional):
                         raise ValueError("计划与本轮角色范围或独立测试顺序不一致")
                     plan = proposal
                     if prepare_only:
@@ -373,12 +407,15 @@ def _dispatch_roles(
                             question += "包括独立测试、只读审查和原范围内最多三轮缺陷修复。"
                         assert recorder is not None
                         recorder.save(
-                            status="waiting_confirmation", question=question, breakdown=plan
+                            status="waiting_confirmation",
+                            question=question,
+                            breakdown=plan,
+                            dispatch_runs=tuple(runs),
                         )
                         flow.record_plan(plan, needs_review=needs_review)
                         return finish("clarify", question)
                     if recorder:
-                        recorder.save(status="ready", breakdown=plan)
+                        recorder.save(status="ready", breakdown=plan, dispatch_runs=tuple(runs))
                     flow.record_plan(plan, needs_review=needs_review)
             except ValueError:
                 log_event(
@@ -390,7 +427,11 @@ def _dispatch_roles(
                 )
                 flow.stop("failed", Note.INVALID)
                 if recorder:
-                    recorder.save(status="unconfirmed", stop_reason="invalid_receipt")
+                    recorder.save(
+                        status="unconfirmed",
+                        stop_reason="invalid_receipt",
+                        dispatch_runs=tuple(runs),
+                    )
                 return finish("error", "需求文档、验证依据、角色或任务依赖无效，未启动开发。")
 
             state = (
@@ -410,7 +451,7 @@ def _dispatch_roles(
                 ):
                     _collect_review(reviews, role, report.reuse_review)
 
-            stopped = run_plan(state, plan, flow, recorder, invoke, collect, request_id)
+            stopped = run_plan(state, plan, flow, recorder, invoke, collect, request_id, runs)
             if stopped:
                 return finish(*stopped)
         else:

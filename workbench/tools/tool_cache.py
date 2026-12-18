@@ -6,10 +6,20 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from hashlib import sha256
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 type Entry = tuple[dict[str, Any], dict[str, object]]
-type Cache = dict[bytes, Entry]
+
+
+class Cache(dict[bytes, Entry]):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lock = Lock()
+        self.hits = 0
+        self.total = 0
+
+
 _cache: ContextVar[Cache | None] = ContextVar("jobpilot_read_results", default=None)
 _reads: ContextVar[dict[str, str] | None] = ContextVar("jobpilot_file_hashes", default=None)
 
@@ -17,7 +27,7 @@ _reads: ContextVar[dict[str, str] | None] = ContextVar("jobpilot_file_hashes", d
 @contextmanager
 def tool_session() -> Iterator[None]:
     """外层持有脱敏结果。只向下一次只读沙箱发指纹，绝不传上个角色的原文。"""
-    entries: Cache = {}
+    entries = Cache()
     token = _cache.set(entries)
     try:
         yield
@@ -28,6 +38,15 @@ def tool_session() -> Iterator[None]:
 
 def current_cache() -> Cache | None:
     return _cache.get()
+
+
+def read_counts() -> tuple[int, int] | None:
+    """本次调度累计的成功复用数及有效只读搜读请求数，未启用计量时返回 None。"""
+    entries = current_cache()
+    if entries is None:
+        return None
+    with entries.lock:
+        return entries.hits, entries.total
 
 
 def _query_identity(name: str, arguments: dict[str, Any]) -> dict[str, Any]:

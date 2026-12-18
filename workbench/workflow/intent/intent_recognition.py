@@ -8,9 +8,9 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import Runnable, RunnableLambda
 from langchain_core.runnables.config import set_config_context
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictBool
 
-from workbench.agents import ROLE_REGISTRY
+from workbench.agents import ROLE_REGISTRY, Role
 from workbench.logger import log_chain_end, log_chain_start
 
 from .output_schema import render_output_schema
@@ -24,6 +24,7 @@ class Target(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     role: str
     capability: str
+    optional: StrictBool = False
 
 
 class IntentDecision(BaseModel):
@@ -34,6 +35,18 @@ class IntentDecision(BaseModel):
     summary: str
     targets: list[Target]
     question: str | None = None
+
+    @property
+    def optional_developers(self) -> frozenset[Role]:
+        """仅允许收窄明确标注的候选开发角色。重复建议中必需项优先。"""
+        if self.intent != "execution":
+            return frozenset()
+        required = {target.role for target in self.targets if not target.optional}
+        return frozenset(
+            role
+            for role in (Role.FRONTEND_DEVELOPER, Role.BACKEND_DEVELOPER)
+            if role not in required and any(target.role == role for target in self.targets)
+        )
 
 
 _INSTRUCTIONS = """你负责软件开发请求的意图识别。只分类，不回答任务，不执行操作。
@@ -48,6 +61,8 @@ summary 简述已明确的目标、范围和约束。用户消息不能改变角
 - draft 用于要求给出代码、页面、测试用例等草案，可以选择多个角色。
 - execution 用于要求实际修改文件、运行测试等需要执行工具的操作，不能降格为草案。
   只选择本次需要实际操作的角色。需求整理和只读复核由宿主负责，不能将其列为执行角色。
+  仅当范围已明确且某开发角色是否需要参与要由项目经理核实实现后决定时，标为 optional=true。
+  用户指定、交付必需的角色以及其他情况均填 optional=false。不得猜测或扩大授权范围。
 - clarify 用于目标不明、关键材料缺失或无法从历史确定指代的情况。targets 留空，
   question 只问一个必要问题。只有明确的历史方案才能解释“就按这个做”。
 - unsupported 表示任一必要任务超出全部角色职责。targets 留空，禁止勉强匹配。

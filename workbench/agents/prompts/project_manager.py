@@ -38,6 +38,16 @@ BREAKDOWN_PROMPT = (
     f"{_PRIORITY}{_ORDER}\n{_INTERFACE}{_LIMITS}"
 )
 
+_DISPATCH = (
+    "如有候选 roles，只可省略 optional 中核实无需参与的开发角色，并在 reason 写明依据。"
+    "必须给出 dispatch，按最少必要开发项安排人手。difficulty 从 L1 局部明确、L2 常规改动、"
+    "L3 跨模块到 L4 复杂架构，risk 独立评估错误后果，reason 简述依据、分工和取舍。"
+    "一个开发项用 single，多个按依赖用 serial，可独立的建议 parallel，实际并发由宿主核准。"
+    "仅测试时按测试项数判断。assignments 每个任务各一条，有开发还须给只读审查一条(task_id=0)。"
+    "各项 effort 按本项难度依次建议 low、medium、high、xhigh。locations 仅选本项需要的"
+    "可行性正文后的定位行序号，从1起，[] 沿用全部可用定位，不为此额外搜读。"
+)
+
 REQUIREMENT_RULES = (
     "本次仅生成结构化需求文档。各字段简短互补，保留全部限制与验收。"
     "goal 写现状、目标和可观察变化。scope 写明本次范围、"
@@ -58,6 +68,7 @@ REQUIREMENT_RULES = (
     "仅 ready 且只有一个不可再分的交付物、一个开发角色可一次完成、同一授权和环境下"
     "可一次独立验收时，single_delivery 填该角色与优先级，goal 写明模块与目标。"
     "需分阶段、存在独立交付项或不确定时填 null。不得将可选操作写成必做。"
+    f"仅当 single_delivery 非空时在其中按开发1、独立测试2、审查0安排。{_DISPATCH}"
 )
 
 TASK_BREAKDOWN_RULES = (
@@ -73,4 +84,5 @@ TASK_BREAKDOWN_RULES = (
     "若授权或环境不同，需隔离、分阶段或分别验收，或合并会超出字段限制或漏项，则分列。"
     "独立测试须自行核验并实际运行，不得把可选新增用例改为必须另建测试。"
     "有开发项时，每个独立测试项都依赖全部开发项，所有测试通过后才由宿主安排只读审查。"
+    f"{_DISPATCH}"
 )

@@ -65,6 +65,8 @@ class SourceIndex:
             if not _is_test(path):
                 self.duplicates.update(duplicates)
 
+        # 留住原始定义的引用。跨文件绑定和路由补出的符号只能用于定位。
+        self.local_python = self.symbols.copy()
         self.routes.finish(self.symbols)
         python.finish(self.symbols)
         ts = read_typescript(frontend)
