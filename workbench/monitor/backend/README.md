@@ -1,5 +1,7 @@
 # 本地监控 API
 
+模型来源由 `codex.requested` 或 `gemma.requested` 事件标明。两者共用 `turn.started`、`turn.completed` 和 `turn.failed`，监测接口仅提供固定标签和已核实的计量。
+
 服务在[监测入口](../README.md)启动，仅供本机同源浏览器访问[开发日志](../../logger/README.md)、[前端构建产物](../frontend/README.md)和原任务。事件接口只读。人工决定交给[可信开发入口](../../workflow/README.md#原任务恢复)校验及调度，页面不能直接访问 CLI、模型、工具或数据库。
 
 ## 入口与边界

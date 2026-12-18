@@ -8,6 +8,14 @@
 
 工具只在宿主授权范围内操作。角色建议和检索结果不能扩大读写范围。
 
+## Gemma 角色工具
+
+[GemmaTools](gemma_tools.py) 每次角色调用单独创建。目录由 [tool_specs](agent_tools.py) 的当前角色权限、参数契约和固定子集生成。可用的只读动作包括 `read_batch`、`inspect_code`、`search_code`、`git_status`、`git_diff` 和 `check_diff`。项目经理没有后两项。手动 Gemma 只给已授权的单独测试角色开放 `run_tests`。宿主用 `--test-target` 确定本轮可用的文件或节点，工具拒绝扩大范围、重复运行和额外参数。不提供通用命令或写入入口。
+
+沿用 `call_tool`、LangChain `StructuredTool.invoke`、原沙箱及[回执校验](tool_reply.py)。模型收到 `ok`、`empty` 或 `error` 的 JSON，正文按原规则遮盖并限制在 4000 字符以内。参数错误或确定的测试失败保留错误码。结果未知、验证回执截断或监测中断时停止。本次授权的全部目标逐项通过时，`has_verified` 才成立。失败后其他验证成功也不能恢复通过状态，空白检查不能替代测试。
+
+LangChain 的 `render_text_description_and_args` 接收完整工具实例，无法直接展示已核准的沙箱契约子集。工具回调只覆盖沙箱内的函数执行，宿主在调用前后检查授权和监测，复用[白名单日志](../logger/README.md)和固定错误标签，记录耗时，不记录参数与结果正文。见[模拟回归](../../tests/test_gemma_tools.py)。
+
 ## 标准工具
 
 宿主将预检索命中的 Python 定义与本次内存快照中的 AST 名称、首尾行逐项核对。项目经理优先看调用关系，开发可从已解析的同文件引用补一个直接依赖，测试优先看用例，审查优先看接口和调用方。只对明确命中或部分命中准备片段，歧义检索仅提供坐标。TypeScript 保留坐标和接口提示。沿用 [parse_symbols](../retrieval/code_index.py) 和[首轮片段过滤](../context/source_context.py)。LangChain 的 BaseRetriever 不能核实当前可读清单及原始行号。只复用检索坐标，每个角色从本轮已核验快照选取内容，不发起额外模型或动态工具调用。

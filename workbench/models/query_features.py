@@ -2,21 +2,19 @@
 
 import json
 import re
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable
 from contextvars import Context
-from threading import Lock
 from typing import Annotated
 
 from langchain_core.globals import get_debug, get_verbose
-from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.prompts import ChatPromptTemplate
-from langsmith import tracing_context
 from pydantic import Field, TypeAdapter
 
 from backend.config import get_assist_llm
-from backend.config.settings import LlmSettings
+
+from .gemma_client import _read_gemma_text, _request_gemma
+from .gemma_client import open_gemma_client as _open_client
 
 _PROMPT = ChatPromptTemplate.from_messages(
     [
@@ -68,33 +66,6 @@ _FORBIDDEN = re.compile(
     re.IGNORECASE,
 )
 _OUTPUT_TOKENS = 128
-_lock = Lock()
-_active: tuple[LlmSettings, BaseChatModel, ExitStack] | None = None
-_users = 0
-
-
-@contextmanager
-def _open_client(settings: LlmSettings) -> Iterator[BaseChatModel]:
-    from backend.llm.ollama_client import create_ollama
-
-    global _active, _users
-    with _lock:
-        if _active is None:
-            with ExitStack() as resources:
-                client = create_ollama(settings, resources)
-                _active = settings, client, resources.pop_all()
-        elif _active[0] != settings:
-            raise RuntimeError("本机检索配置冲突")
-        _, client, resources = _active
-        _users += 1
-    try:
-        yield client
-    finally:
-        with _lock:
-            _users -= 1
-            if not _users:
-                _active = None
-                resources.close()
 
 
 def _invoke_gemma(
@@ -105,26 +76,15 @@ def _invoke_gemma(
 ) -> str:
     settings = get_assist_llm("retrieval")
     name = settings.require_ollama()
-    if (
-        not re.fullmatch(r"gemma\d*(?:\.\d+)?(?::[\w.-]+)?", name, re.ASCII | re.I)
-        or "cloud" in name.casefold()
-        or get_debug()
-        or get_verbose()
-    ):
+    if get_debug() or get_verbose():
         raise ValueError
     messages = prompt.format_messages(text=text)
     # 保守预留聊天模板和生成空间，不截断后半段条件。
     if sum(len(m.text.encode()) for m in messages) + 256 + _OUTPUT_TOKENS > settings.num_ctx:
         raise ValueError
     bounded = settings.model_copy(update={"timeout_seconds": min(15, settings.timeout_seconds)})
-    with tracing_context(enabled=False), _open_client(bounded) as client:
-        result = client.invoke(
-            messages,
-            config={"callbacks": []},
-            stream=False,
-            format=schema,
-            options={"num_ctx": settings.num_ctx, "num_predict": _OUTPUT_TOKENS, "temperature": 0},
-        )
+    with _open_client(bounded) as client:
+        result = _request_gemma(client, messages, settings.num_ctx, schema, _OUTPUT_TOKENS)
     if not isinstance(result, AIMessage):
         raise ValueError
     if record_tokens is not None:
@@ -138,16 +98,7 @@ def _invoke_gemma(
             if type(inputs) is int and type(outputs) is int and min(inputs, outputs) >= 0:
                 record_tokens(inputs + outputs)
                 break
-    if (
-        result.response_metadata.get("done") is not True
-        or result.response_metadata.get("done_reason") != "stop"
-        or result.response_metadata.get("model") != name
-        or result.tool_calls
-        or result.invalid_tool_calls
-        or not isinstance(result.content, str)
-    ):
-        raise ValueError
-    return result.content
+    return _read_gemma_text(result, name)
 
 
 def _extract(

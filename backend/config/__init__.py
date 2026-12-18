@@ -31,6 +31,7 @@ __all__ = [
     "Settings",
     "get_assist_llm",
     "get_development_settings",
+    "get_local_llm",
     "get_settings",
     "load_settings",
 ]
@@ -41,13 +42,22 @@ _development: DevelopmentSettings | None = None
 _local_models: LocalModels | None = None
 
 
-def get_assist_llm(task: AssistTask) -> LlmSettings:
+def _get_local_models() -> LocalModels:
     """Web 辅助与只读历史摘要共享任务映射，首次使用时才加载。"""
     global _local_models
     with _lock:
         if _local_models is None:
             _local_models = _active if _active is not None else load_local_models()
-        return _local_models.for_task(task)
+        return _local_models
+
+
+def get_local_llm() -> LlmSettings:
+    """工作台本机 Agent 直接使用 llm，不应用辅助任务的模型覆盖。"""
+    return _get_local_models().llm
+
+
+def get_assist_llm(task: AssistTask) -> LlmSettings:
+    return _get_local_models().for_task(task)
 
 
 def get_development_settings() -> DevelopmentSettings:

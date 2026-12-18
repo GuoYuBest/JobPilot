@@ -8,7 +8,7 @@
 
 自建 [SWE 评测](../evaluation/README.md#自建-swe-代码评测)复用本机 CLI、LangChain 角色和执行监测。仅在上下文内将工作目录绑定到宿主新建的临时副本。评测标记随任务保存，常规恢复、Web 确认及正式交付均不可使用该任务。仅当 Codex 已核实副本读取受限，且原任务仍在拆分前等待澄清时，才可对同一题、同组的 run 命令附加 `--resume-access 请求编号 版本`。按原记录核验、重建副本、补充只读信息，继续时仍须显式授权。不改变日常自动分派配置。
 
-本目录把本机已登录的 Codex CLI 接入 [LangChain 意图路由](intent/README.md)和[开发角色](../agents/README.md)。开发入口仅供可信开发者在本地仓库使用，不向 Web 用户、外部平台或业务模型开放。
+本目录通过[统一 Agent 接口](../models/agent_runtime.py)将 Codex CLI 和本机 Gemma 接入 [LangChain 意图路由](intent/README.md)和[开发角色](../agents/README.md)。开发入口仅供可信开发者在本地仓库使用，不向 Web 用户、外部平台或业务模型开放。
 
 本机[答题评测](../monitor/README.md#codex-评审)经确认可调用[只读裁判](../models/codex_judge.py)。复用模型适配器的配置解析、可执行文件检查、子进程环境及事件流。裁判无需开发角色、项目资料或续接会话，故在空临时目录独立运行，显式固定模型并忽略用户配置。设置只读沙箱，关闭 shell 工具、搜索、应用、MCP、钩子、多 Agent、记忆、插件、浏览器、电脑操作和图像生成。材料只走标准输入，输出受 JSON Schema 约束。出现工具事件、超时、失败或缺少完成回执均停止，不自动重发。
 
@@ -109,6 +109,21 @@ Python 宿主直接构造 `ChatRequest(text="继续讨论游标", session_id=thr
 复用 langchain-core 1.9.5 的 `convert_to_messages` 将白名单中的角色、正文和原文编号转换为 `HumanMessage` 或 `AIMessage`，用 `messages_equal_ignoring_ids` 核对重合的显式上文。沿用路由器的 `MessagesPlaceholder`、角色消息序列与原生命周期回调。消息 ID 对应数据库的 `message_id`，不放入提示词正文。入口按请求和消息位置生成稳定的原文编号，重复写入由数据库唯一约束拒绝。
 
 该版本的 `RunnableWithMessageHistory` 在单条链结束时追加输入和输出，无法判断整个开发请求的多角色结果及恢复边界。`InMemoryChatMessageHistory` 不能跨进程保留原文。使用已有 `ContextStore` 保存问答，不新增检查点依赖或模型调用。
+
+## 本机 Gemma
+
+在仓库根目录用 PowerShell 7 运行只读示例。首次使用前确认 `ollama list` 中已有配置的模型，当前为 `gemma4:12b`。
+
+```powershell
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+'请后端工程师只读分析 workbench/context/context_compression.py 的 estimate_tokens，先用 read_batch 读取该函数。' | uv run --locked python -m workbench.workflow --agent gemma
+```
+
+Python 使用 `run_development(text, agent="gemma")`，返回同一份 `RouteResult`。宿主未指定或显式选 `--agent codex` 时沿用 Codex。模型选择与授权独立。Gemma 使用本机 Ollama 推理、静态检索和已有的 Codex CLI 沙箱工具，需要本机可用的沙箱、开发监测、`development.enabled` 及 `standard_tools`。模型或工具不可用时停止，不自动改用其他模型。
+
+五个角色都可以在职责内讨论和起草。仅在明确授权单独测试时，宿主追加 `--execute --test-target tests/test_example.py::test_one`，以本次实际授权的文件或节点替换示例。可重复指定 1 至 8 个不同目标，Python 使用 `execute=True, test_targets=("tests/test_example.py::test_one",)`。工具只接受清单内尚未运行的目标，全部通过才能报完成。仍须 `allow_writes`、执行意图和测试角色同时成立。拒绝开发写入和混合执行。按 `request_id` 核对监测事件、实际测试范围和回执。手动 Gemma 请求只保留监测记录和非空摘要，不产生可恢复的开发计划。暂不接入 `--chat`、任务恢复和 SWE 评测，不改变 `auto_route`。
+
+离线回归运行 `uv run --locked pytest tests/test_agent_runtime.py tests/test_gemma_client.py tests/test_gemma_tools.py tests/test_development.py`。模型和沙箱使用模拟数据。
 
 ## 直接调用
 

@@ -225,13 +225,18 @@ def _python(root: Path, *args: str) -> tuple[int, str]:
     return _execute(root, [str(python), "-I", "-B", "-X", "utf8", "-m", *args], git=False)
 
 
+def is_test_target(path: str) -> bool:
+    """只检查宿主指定的相对路径和节点语法，文件范围在沙箱内另行校验。"""
+    return len(path) <= 512 and _TEST.fullmatch(path) is not None
+
+
 def _validate_test_target(root: Path, path: str) -> str:
     file, sep, node = path.partition("::")
     try:
         path = normalize_path(root, file) + sep + node
     except ToolError as exc:
         raise ToolError("invalid_test", exc.detail) from exc
-    if not _TEST.fullmatch(path):
+    if not is_test_target(path):
         raise ToolError("invalid_test")
     require_source(root, path.partition("::")[0])
     return path

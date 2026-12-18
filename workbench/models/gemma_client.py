@@ -1,0 +1,162 @@
+"""工作台本机 Gemma 客户端与独立角色的单次调用。"""
+
+import re
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from contextvars import Context
+from dataclasses import dataclass
+from threading import Lock
+from typing import Any
+
+from langchain_core.globals import get_debug, get_verbose
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage
+from langsmith import tracing_context
+
+from backend.config.settings import LlmSettings
+
+
+@dataclass
+class _Client:
+    model: BaseChatModel
+    resources: ExitStack
+    users: int = 0
+
+
+_lock = Lock()
+_clients: dict[LlmSettings, _Client] = {}
+
+
+def _require_gemma(settings: LlmSettings) -> str:
+    name = settings.require_ollama()
+    if (
+        not re.fullmatch(r"gemma\d*(?:\.\d+)?(?::[\w.-]+)?", name, re.ASCII | re.I)
+        or "cloud" in name.casefold()
+        or get_debug()
+        or get_verbose()
+    ):
+        raise ValueError("仅允许关闭调试的本机 Gemma")
+    return name
+
+
+def _acquire_client(settings: LlmSettings) -> _Client:
+    from backend.llm.ollama_client import create_ollama
+
+    _require_gemma(settings)
+    with _lock:
+        active = _clients.get(settings)
+        if active is None:
+            with ExitStack() as resources:
+                client = create_ollama(settings, resources)
+                active = _Client(client, resources.pop_all())
+                _clients[settings] = active
+        active.users += 1
+        return active
+
+
+@contextmanager
+def open_gemma_client(settings: LlmSettings) -> Iterator[BaseChatModel]:
+    """同一配置只共享存活的客户端。调用方异常原样传出，初始化或关闭错误不含原文。"""
+    try:
+        active = _acquire_client(settings)
+    except Exception:
+        active = None
+    if active is None:
+        raise RuntimeError("本机 Gemma 客户端初始化失败")
+    try:
+        yield active.model
+    finally:
+        with _lock:
+            active.users -= 1
+            if not active.users:
+                del _clients[settings]
+                try:
+                    active.resources.close()
+                except Exception:
+                    raise RuntimeError("本机 Gemma 客户端关闭失败") from None
+
+
+def _request_gemma(
+    client: BaseChatModel,
+    messages: list[BaseMessage],
+    num_ctx: int,
+    schema: dict[str, Any] | None,
+    output_limit: int,
+) -> AIMessage:
+    with tracing_context(enabled=False):
+        return client.invoke(
+            messages,
+            config={"callbacks": []},
+            stream=False,
+            reasoning=False,
+            format=schema,
+            options={"num_ctx": num_ctx, "num_predict": output_limit, "temperature": 0},
+        )
+
+
+def _read_gemma_text(result: AIMessage, name: str) -> str:
+    meta = result.response_metadata
+    if (
+        type(result) is not AIMessage
+        or meta.get("model") != name
+        or meta.get("model_name", name) != name
+        or meta.get("done") is not True
+        or meta.get("done_reason") != "stop"
+        or result.tool_calls
+        or result.invalid_tool_calls
+        or result.additional_kwargs.get("tool_calls")
+        or result.additional_kwargs.get("reasoning_content")
+        or not isinstance(result.content, str)
+        or not result.content.strip()
+    ):
+        raise ValueError
+    return result.content
+
+
+def _check_usage(result: AIMessage, num_ctx: int, output_limit: int) -> None:
+    meta = result.response_metadata
+    usage = result.usage_metadata
+    if not usage:
+        raise ValueError
+    inputs, outputs, total = usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]
+    if (
+        any(type(value) is not int or value <= 0 for value in (inputs, outputs, total))
+        or total != inputs + outputs
+        or outputs > output_limit
+        or total > num_ctx
+    ):
+        raise ValueError
+    for key, count in (("prompt_eval_count", inputs), ("eval_count", outputs)):
+        if key in meta and (type(meta[key]) is not int or meta[key] != count):
+            raise ValueError
+
+
+def invoke_gemma(
+    client: BaseChatModel,
+    settings: LlmSettings,
+    messages: list[BaseMessage],
+    *,
+    schema: dict[str, Any] | None,
+    output_limit: int,
+) -> AIMessage:
+    """仅使用当前配置打开的客户端推理一次。角色层核实输入预算及返回结构。"""
+
+    try:
+        name = _require_gemma(settings)
+        with _lock:
+            if _clients[settings].model is not client:
+                raise ValueError
+        # config.callbacks 不会覆盖实例上的回调。
+        if client.callbacks or client.verbose:
+            raise ValueError
+        if type(output_limit) is not int or not 0 < output_limit < settings.num_ctx:
+            raise ValueError
+        result = Context().run(
+            _request_gemma, client, messages, settings.num_ctx, schema, output_limit
+        )
+        _read_gemma_text(result, name)
+        _check_usage(result, settings.num_ctx, output_limit)
+        return result
+    except Exception:
+        pass
+    raise RuntimeError("本机 Gemma 调用失败或响应不完整")

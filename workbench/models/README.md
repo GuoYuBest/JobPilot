@@ -1,5 +1,11 @@
 # 模型接入
 
+[AgentModel](agent_runtime.py) 复用 LangChain 的 `BaseChatModel`、`ensure_config`、现有意图链与 `create_agent` 角色图。宿主用 `agent_session` 把后端绑定到当前请求编号，跨线程或请求不匹配时停止。分类和各角色分别复用实例。外层统一执行回调，Codex 复用原生成逻辑，不额外启动一层链。
+
+[Gemma 运行循环](gemma_agent.py)用 `ChatOllama` 的 `format` 限定每轮只能答复或选择一个已注册工具，复用现有角色工具的 JSON Schema、`IntentDecision` 和 `ExecutionReport`。原生 `bind_tools` 允许返回多次调用，无法替代逐次授权、预算及验证证据检查。分类禁用工具。每个角色最多四次工具调用，重复动作、预算不足、监测中断或未知结果立即停止。宿主独立指定测试文件或节点，全部验证通过才允许测试完成回执。工具结果只作资料，模型不能补授权。上下文按 UTF-8 字节保守估计，预留模板与生成空间，沿用工作台输入预算，不做隐式截断或远端摘要。
+
+每次推理使用独立的 `turn.completed` 记录实际输入和输出，缺少缓存指标时留空。监测台的 `gemma.requested` 标记模型来源。参见[入口及并发测试](../../tests/test_agent_runtime.py)。
+
 [工作台目录](../README.md) · [本机辅助模型调用](query_features.py)和 [Codex 适配器](codex_model.py)
 
 ## 开发模型与会话
@@ -28,6 +34,12 @@
 仅显式启用 `--code-map` 时，[单次定位](fork_warmup.py)在公共预热前使用独立、临时、只读的 Codex 会话。沿用评测入口的 MCP 空配置和工具限制，禁用 shell、看图和外部浏览器，不注册工作台工具。只接受消息和推理，出现工具事件、监测中断、错误或无法核实单次用量时停止。评测临时目录中独占创建的子目录阻止重复提交，随本题清理。
 
 复用 [App Server 会话](swe_driver.py)、`run_confirmation` 和 Pydantic 输出契约。LangChain 的 `with_structured_output` 无法核实临时线程、工具事件和 CLI 用量。输入只计入本次 `warmup` 的参考资料字符，契约单独计数，全程计入本次消耗。定位输入和答复不传给公共父线程。见[隔离及本机回环测试](../../tests/test_swe_cache.py)。
+
+## 本机 Gemma 客户端
+
+[Gemma 客户端](gemma_client.py)和[检索辅助](query_features.py)共用 `open_gemma_client`。它在进程内按冻结的 `LlmSettings` 加锁复用连接，最后一个使用者退出后释放。检索的 15 秒超时上限不改变角色的配置。复用 `LlmSettings.require_ollama` 及 [create_ollama](../../backend/llm/ollama_client.py) 的回环地址校验、无代理、禁重定向与连接池清理。只接受本机 Gemma，拒绝云模型和调试输出。
+
+角色使用 `invoke_gemma`。在独立上下文内关闭跟踪和外层回调，复用 LangChain 的 `BaseChatModel.invoke` 和 ChatOllama 的 `format` 参数，关闭流式输出与思考，不绑定原生工具，不重试。通用结构化输出解析器可能补齐截断的 JSON，无法核实实际模型、停止原因和用量。角色检查 `AIMessage` 的完整文本、工具调用、`usage_metadata` 与 Ollama 上报值的一致性和限额，再由调用方按角色契约解析。检索仍先统计已知用量，缺测时保留未知。见[本机客户端测试](../../tests/test_gemma_client.py)和[提词回归](../../tests/test_query_features.py)。
 
 ## 检索辅助
 

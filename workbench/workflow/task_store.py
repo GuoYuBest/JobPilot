@@ -351,3 +351,16 @@ class TaskSession:
             if change.rowcount != 1:
                 raise TaskConflictError("任务版本已变化")
         self.task = checked
+
+
+def check_cancellation(request_id: str) -> None:
+    """每次模型或工具调用前核对原任务是否已取消。"""
+    try:
+        task = get_development_task(request_id)
+    except (OSError, ValueError, sqlite3.Error):
+        raise TaskPersistenceError("无法核实原任务是否已取消") from None
+    if task and task.state.status in ("cancel_requested", "cancelled"):
+        if task.state.status == "cancel_requested" and task.state.stop_reason is None:
+            # 仅在两次已知调用之间执行。上一批已返回，目标尚未发送，按当前版本收尾。
+            TaskSession(task).save(status="cancelled")
+        raise TaskCancelledError("任务已取消，不再发送模型输入")

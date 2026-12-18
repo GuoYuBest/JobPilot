@@ -97,6 +97,7 @@ class IntentRouter:
         context: ProjectContext | None = None,
         role_models: Mapping[Role, BaseChatModel] | None = None,
         allow_execution: bool = False,
+        execution_roles: frozenset[Role] | None = None,
         plan_execution: bool = False,
         prepare_only: bool = False,
         recorder: TaskRecorder | None = None,
@@ -176,6 +177,19 @@ class IntentRouter:
                 intent=intent,
                 roles=roles,
                 message="本次请求未授权执行，或有匹配角色只允许讨论。未调用任何角色。",
+            )
+
+        if (
+            intent == "execution"
+            and execution_roles is not None
+            and not execution_roles.issuperset(roles)
+        ):
+            log_event("intent.blocked", "当前 Agent 不支持所选执行角色", level=logging.WARNING)
+            return RouteResult(
+                status="unavailable",
+                intent=intent,
+                roles=roles,
+                message="当前 Agent 仅支持单独执行测试，未调用任何角色。",
             )
 
         needs_review = intent == "execution" and bool(DEVELOPERS.intersection(roles))

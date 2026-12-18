@@ -233,6 +233,7 @@ class DevelopmentSettings(_Section):
 
     enabled: StrictBool = False
     auto_route: StrictBool = False
+    gemma_num_ctx: Annotated[Count, Field(ge=4096, le=131072)] = 32768
     project_retrieval: Literal["rules", "static", "gemma_code", "gemma", "hybrid", "rerank"] = (
         "rules"
     )

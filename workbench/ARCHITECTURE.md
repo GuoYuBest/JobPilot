@@ -6,6 +6,8 @@
 
 ## 模块职责
 
+[统一 Agent 接口](models/agent_runtime.py)按宿主请求绑定 Codex 或本机 Gemma。分类和角色共用同一选择，工具权限和执行范围仍由宿主核验。Gemma 首版接入[手动入口](workflow/README.md#本机-gemma)，无法修改项目或接管自动分派。
+
 [工作流](workflow/README.md)管理请求、计划、执行和恢复。[意图路由](workflow/intent/README.md)按[角色注册表](agents/README.md#角色注册)选择职责，模型只能建议分工。角色通过 LangChain 组装项目规则、相关资料和本轮任务。宿主核验单次授权，历史消息、项目资料和模型输出均不能扩大权限。
 
 [监测台](monitor/README.md)在桌面浏览器中通过同源接口读取任务、事件和评测报告，以请求编号关联流程、角色和工具记录。刷新页面不会触发角色执行。人工答复、确认和取消通过[决策接口](monitor/backend/README.md#原任务人工决策)提交，后端核验原任务编号、版本和状态。[评测模块](evaluation/README.md)负责题库、执行与判分，隐藏检查和参考答案不进入开发角色的输入。

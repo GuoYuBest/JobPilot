@@ -1,5 +1,7 @@
 # 后端配置
 
+[工作台本机 Agent](../../workbench/workflow/README.md#本机-gemma) 通过 `get_local_llm()` 复用进程里的模型配置快照，直接读取 `llm.model`、`llm.base_url` 和 `llm.timeout_seconds`，不读取辅助任务覆盖值，也不初始化业务日志。角色和分类的窗口由 `development.gemma_num_ctx` 指定，默认 32768，允许 4096 至 131072 的整数。它只覆盖本次 Agent 调用，不更改检索或业务的 `llm.num_ctx`。
+
 在 [settings.json](settings.json) 中填写配置。暂未确定的单值用 `null`，网站列表用 `[]`。可逐项填写，无需先选定所有模型和网站。
 
 | 字段 | 含义 | 填写规则 |

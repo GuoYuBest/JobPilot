@@ -3,7 +3,6 @@
 import logging
 import os
 import shutil
-import sqlite3
 import subprocess
 import tomllib
 from collections.abc import Iterator
@@ -50,12 +49,12 @@ from workbench.tools.tool_scope import ToolError
 from workbench.workflow.intent.task_state import (
     MonitoringInterruptedError,
     ReceiptTrackingError,
-    TaskCancelledError,
     TaskPersistenceError,
     UnconfirmedResultError,
 )
 from workbench.workflow.intent.work_plan import DEVELOPERS
-from workbench.workflow.task_store import TaskConflictError, TaskSession, get_development_task
+from workbench.workflow.task_store import TaskConflictError
+from workbench.workflow.task_store import check_cancellation as _check_cancellation
 
 from .event_stream import read_event_stream
 from .execution_monitor import run_execution
@@ -302,19 +301,6 @@ def _prompt_parts(
         "envelope_chars": len(prompt) - root - references - role - fixed - task,
         "schema_chars": len(schema),
     }
-
-
-def _check_cancellation(request_id: str) -> None:
-    """压缩期间可能收到取消。发下一批摘要或目标输入前核对原任务。"""
-    try:
-        task = get_development_task(request_id)
-    except (OSError, ValueError, sqlite3.Error):
-        raise TaskPersistenceError("无法核实原任务是否已取消") from None
-    if task and task.state.status in ("cancel_requested", "cancelled"):
-        if task.state.status == "cancel_requested" and task.state.stop_reason is None:
-            # 仅在两次已知调用之间执行。上一批已返回，目标尚未发送，按当前版本收尾。
-            TaskSession(task).save(status="cancelled")
-        raise TaskCancelledError("任务已取消，不再发送模型输入")
 
 
 def _record_summary_usage(usage: ContextUsage, summary_id: str) -> None:

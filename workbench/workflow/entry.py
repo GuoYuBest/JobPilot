@@ -6,15 +6,17 @@ import os
 import sqlite3
 from collections.abc import Callable
 from contextlib import nullcontext
+from contextvars import Context
 from functools import cache, partial
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
 
+from langchain_core.globals import get_debug, get_verbose
 from langsmith import tracing_context
 
 from backend.config import DevelopmentSettings, get_development_settings
-from workbench.agents import ROLE_REGISTRY
+from workbench.agents import ROLE_REGISTRY, Role
 from workbench.context.context_session import (
     ContextPersistenceError,
     load_chat_history,
@@ -30,14 +32,15 @@ from workbench.logger import (
     request_context,
 )
 from workbench.logger.event_labels import summarize_request
+from workbench.models.agent_runtime import AgentModel, AgentProvider, agent_session
 from workbench.models.codex_model import (
     CHILD_MARKER,
-    CodexChatModel,
     evaluation_root,
     in_evaluation,
 )
 from workbench.monitor import get_monitor_url
 from workbench.retrieval.project_ranking import retrieval_session
+from workbench.tools.check_tools import is_test_target
 from workbench.tools.tool_cache import tool_session
 from workbench.workflow.intent import RouteResult, get_router
 from workbench.workflow.intent.task_state import (
@@ -75,10 +78,9 @@ _lock = Lock()
 class _DevelopmentService:
     def __init__(self, settings: DevelopmentSettings) -> None:
         # 执行可能有副作用，不能使用进程中其他模块配置的全局推理缓存。
-        self.router = get_router(CodexChatModel(settings=settings, cache=False))
+        self.router = get_router(AgentModel(settings=settings, cache=False))
         self.models = {
-            role: CodexChatModel(settings=settings, role=role, cache=False)
-            for role in ROLE_REGISTRY
+            role: AgentModel(settings=settings, role=role, cache=False) for role in ROLE_REGISTRY
         }
 
 
@@ -144,6 +146,7 @@ def _dispatch_request(
     session: TaskSession | None,
     settings: DevelopmentSettings,
     store: ContextStore | None,
+    agent: AgentProvider = "codex",
 ) -> RouteResult:
     chat = text if isinstance(text, ChatRequest) else None
     current_text = text if isinstance(text, str) else text.text
@@ -165,6 +168,17 @@ def _dispatch_request(
     if CHILD_MARKER in os.environ or not settings.enabled:
         log_event("request.blocked", "开发入口未启用或拒绝递归调用", level=logging.WARNING)
         return RouteResult(status="unavailable", message="开发调用已关闭或禁止递归调用。")
+    is_local = agent == "gemma"
+    if is_local and (chat or in_evaluation() or not settings.standard_tools):
+        return RouteResult(
+            status="unavailable", message="本机 Gemma 仅支持启用标准工具的手动入口。"
+        )
+    if is_local and (get_debug() or get_verbose()):
+        return RouteResult(
+            status="unavailable", message="请关闭 LangChain 调试输出后使用本机 Gemma。"
+        )
+    if is_local and not is_request_tracked(request_id):
+        return RouteResult(status="unavailable", message="本机 Gemma 需启用开发监测，未调用模型。")
     if chat and not settings.auto_route:
         log_event("request.blocked", "对话自动分派已关闭", level=logging.WARNING)
         return RouteResult(status="unavailable", message="本项目已关闭对话自动分派。")
@@ -189,13 +203,12 @@ def _dispatch_request(
         if not current_text.strip() and session.task.clarifications:
             current_text = messages.pop().text
     can_execute = execute is True and settings.allow_writes
+    retrieval = settings.project_retrieval if is_request_tracked(request_id) else "rules"
     root = evaluation_root()
     with (
         open_task_store() if session and can_execute else nullcontext(),
         tool_session() if settings.standard_tools else nullcontext(),
-        retrieval_session(
-            current_text, settings.project_retrieval if is_request_tracked(request_id) else "rules"
-        ),
+        retrieval_session(current_text, "static" if is_local else retrieval),
     ):
         return service.router.route(
             current_text,
@@ -205,15 +218,27 @@ def _dispatch_request(
             else ProjectContext(workbench=True),
             role_models=service.models,
             allow_execution=can_execute,
+            execution_roles=frozenset({Role.TEST_ENGINEER}) if is_local else None,
             plan_execution=chat is not None or in_evaluation(),
             prepare_only=prepare_only,
             recorder=session,
         )
 
 
-def run_development(text: str | ChatRequest, *, execute: bool = False) -> RouteResult:
+def run_development(
+    text: str | ChatRequest,
+    *,
+    execute: bool = False,
+    agent: AgentProvider = "codex",
+    test_targets: tuple[str, ...] = (),
+) -> RouteResult:
     """仅供本机开发。对话中的执行任务通过本轮授权检查后自动编排。"""
-    return _run_development(text, execute=execute)
+    if agent == "gemma" and isinstance(text, str) and not in_evaluation():
+        # 仅一次性本机请求脱离宿主的 LangChain 跟踪器。评测上下文必须保留并拒绝。
+        return Context().run(
+            _run_development, text, execute=execute, agent=agent, test_targets=test_targets
+        )
+    return _run_development(text, execute=execute, agent=agent, test_targets=test_targets)
 
 
 def decide_development_task(
@@ -297,7 +322,12 @@ def _log_request_end(
 
 
 def _run_development(
-    text: str | ChatRequest, *, execute: bool, session: TaskSession | None = None
+    text: str | ChatRequest,
+    *,
+    execute: bool,
+    session: TaskSession | None = None,
+    agent: AgentProvider = "codex",
+    test_targets: tuple[str, ...] = (),
 ) -> RouteResult:
     original_id = session.request_id if session else None
     with request_context(original_id) as request_id, tracing_context(enabled=False):
@@ -311,7 +341,20 @@ def _run_development(
         store: ContextStore | None = None
         try:
             settings = _load_settings()
-            if settings is None:
+            if agent not in ("gemma", "codex"):
+                result = RouteResult(status="unavailable", message="不支持的 Agent。")
+            elif (
+                type(test_targets) is not tuple
+                or bool(test_targets) != (agent == "gemma" and execute is True)
+                or len(test_targets) > 8
+                or any(type(item) is not str or not is_test_target(item) for item in test_targets)
+                or len(set(test_targets)) != len(test_targets)
+            ):
+                result = RouteResult(
+                    status="unavailable",
+                    message="Gemma 测试需 1 至 8 个不同的 --test-target。",
+                )
+            elif settings is None:
                 result = RouteResult(
                     status="error", message="开发入口初始化失败，请检查配置和日志。"
                 )
@@ -322,21 +365,27 @@ def _run_development(
                     elif session is None:
                         # 关闭时不在任务快照留下会话关联，日后开启也不追溯绑定。
                         text = text.model_copy(update={"session_id": None})
-                if session is None and (isinstance(text, ChatRequest) or execute is True):
+                if (
+                    session is None
+                    and agent == "codex"
+                    and (isinstance(text, ChatRequest) or execute is True)
+                ):
                     request = text if isinstance(text, ChatRequest) else ChatRequest(text=text)
                     session = TaskSession(
                         DevelopmentTask(
                             request_id=request_id, request=request, is_evaluation=in_evaluation()
                         )
                     )
-                result = _dispatch_request(
-                    text,
-                    request_id,
-                    execute=execute,
-                    session=session,
-                    settings=settings,
-                    store=store,
-                )
+                with agent_session(agent, request_id, test_targets):
+                    result = _dispatch_request(
+                        text,
+                        request_id,
+                        execute=execute,
+                        session=session,
+                        settings=settings,
+                        store=store,
+                        agent=agent,
+                    )
                 if session:
                     _record_result(session, result)
                 if (not session or not session.task.revision) and result.summary.strip():

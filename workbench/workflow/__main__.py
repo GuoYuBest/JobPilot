@@ -24,7 +24,16 @@ def _read_chat(payload: str) -> ChatRequest:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="将标准输入中的开发请求交给本机 Codex", allow_abbrev=False
+        description="将标准输入中的开发请求交给工作台 Agent", allow_abbrev=False
+    )
+    parser.add_argument(
+        "--agent", choices=("codex", "gemma"), default="codex", help="手动选择运行后端"
+    )
+    parser.add_argument(
+        "--test-target",
+        action="append",
+        default=[],
+        help="Gemma 本轮授权的测试文件或节点，可重复指定",
     )
     parser.add_argument("--execute", action="store_true", help="本次明确授权执行项目改动")
     parser.add_argument("--chat", action="store_true", help="读取 Codex 对话的 JSON 需求和相关上文")
@@ -40,7 +49,9 @@ def main() -> int:
         result = RouteResult(status="error", message="开发入口初始化失败，请检查配置和输入。")
     else:
         try:
-            result = run_development(text, execute=args.execute)
+            result = run_development(
+                text, execute=args.execute, agent=args.agent, test_targets=tuple(args.test_target)
+            )
         except (OSError, ValueError):
             result = RouteResult(status="error", message="开发入口初始化失败，请检查配置和日志。")
     sys.stdout.buffer.write((result.model_dump_json() + "\n").encode("utf-8"))
