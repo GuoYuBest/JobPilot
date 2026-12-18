@@ -16,6 +16,7 @@ from workbench.retrieval import CodeRetriever, Match, RetrievalRequest, Retrieva
 from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.code_search import _SOURCE as _ROLE_SOURCE
 from workbench.retrieval.code_search import _overlap
+from workbench.retrieval.index import is_test_case
 from workbench.retrieval.project_ranking import _scope
 from workbench.retrieval.query import SOURCE_PATH, can_discover
 from workbench.tools.file_snapshot import read_snapshot
@@ -215,9 +216,30 @@ def _prepare_evidence(
     if "definition" not in selected:
         return _describe(result, budget, role)
     snippets = list(selected.values())
+    primary = selected["definition"]
+    # 保留用例，优先补上实际构造目标的测试辅助函数。分派点名的第三项不被替换。
+    if (
+        role is Role.TEST_ENGINEER
+        and (test := selected.get("test"))
+        and is_test_case(test)
+        and primary.name not in test.calls
+        and snippets.index(test) == 1
+        and (len(snippets) < 3 or snippets[2].name not in preferred)
+    ):
+        for match in matches:
+            if match.relation != "test" or len(match.name) > 150:
+                continue
+            helper = symbols.get(match.name)
+            if (
+                helper
+                and not is_test_case(helper)
+                and primary.name in helper.calls
+                and not any(_overlap(helper, other) for other in snippets)
+            ):
+                snippets.insert(2, helper)
+                break
     # 开发只从当前定义所在文件已解析的绑定补一跳依赖，绝不沿导入读取其他文件。
     if role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER):
-        primary = selected["definition"]
         prefix = primary.name.partition(":")[0] + ":"
         for item in symbols.values():
             if (
@@ -238,7 +260,7 @@ def _prepare_evidence(
         code = "\n".join(lines[path][item.start - 1 : item.end])
         excerpts.append(replace(item, code=code))
     limit = 700 if role is Role.PROJECT_MANAGER else 400
-    evidence = _describe(result, min(limit, budget), role, tuple(selected.values()))
+    evidence = _describe(result, min(limit, budget), role, tuple(snippets[:3]))
     evidence.excerpts = tuple(excerpts)
     return evidence
 

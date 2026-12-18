@@ -18,6 +18,8 @@ class Symbol:
     refs: frozenset[str] = frozenset()
     # 只标明调用表达式的目标，不将类型注解、赋值、回调传参当作调用。
     calls: frozenset[str] = frozenset()
+    # 原始绑定的首次直接调用行。跨文件推断的关系没有可靠行号。
+    call_lines: tuple[tuple[str, int], ...] = ()
 
 
 type Definition = ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef
@@ -83,7 +85,9 @@ def _local_names(nodes: list[ast.AST]) -> Counter[str]:
     return names
 
 
-def _references(node: Definition, key: str, bindings: dict[str, str]) -> tuple[set[str], set[str]]:
+def _references(
+    node: Definition, key: str, bindings: dict[str, str]
+) -> tuple[set[str], dict[str, int]]:
     # 类的方法另行分析，避免一个方法的局部变量遮蔽其他方法引用的全局名称。
     roots = [
         child
@@ -107,7 +111,7 @@ def _references(node: Definition, key: str, bindings: dict[str, str]) -> tuple[s
 
     callees = {n.func for n in nodes if isinstance(n, ast.Call)}
     refs: set[str] = set()
-    calls: set[str] = set()
+    calls: dict[str, int] = {}
     for n in nodes:
         if not isinstance(n, ast.Name | ast.Attribute) or not isinstance(n.ctx, ast.Load):
             continue
@@ -120,22 +124,23 @@ def _references(node: Definition, key: str, bindings: dict[str, str]) -> tuple[s
             continue
         if obj.id in local:
             if local[obj.id] == 1 and obj.id in owners and len(attrs) == 1:
-                member = owners[obj.id] + "." + attrs[0]
-                refs.add(member)
-                if n in callees:
-                    calls.add(member)
-            continue
-        name = obj.id
-        while name not in bindings and attrs:
-            name += "." + attrs.pop()
-        target = bindings.get(name)
-        if target:
+                target = owners[obj.id] + "." + attrs[0]
+            else:
+                continue
+        else:
+            name = obj.id
+            while name not in bindings and attrs:
+                name += "." + attrs.pop()
+            if name not in bindings:
+                continue
+            target = bindings[name]
             if attrs:
                 target += ("" if target.endswith(":") else ".") + ".".join(reversed(attrs))
-            if not target.endswith(":"):
-                refs.add(target)
-                if n in callees:
-                    calls.add(target)
+            if target.endswith(":"):
+                continue
+        refs.add(target)
+        if n in callees:
+            calls[target] = min(n.lineno, calls.get(target, n.lineno))
     return refs, calls
 
 
@@ -185,7 +190,8 @@ def parse_symbols(
                 "\n".join(lines[start - 1 : end]),
                 f"{key} {signature} {doc}".strip(),
                 frozenset(refs),
-                frozenset(calls & refs),
+                frozenset(calls.keys() & refs),
+                tuple((name, line) for name, line in calls.items() if name in refs),
             )
         return used
 
@@ -195,7 +201,12 @@ def parse_symbols(
             ref for ref in entry.refs if not ref.startswith(path + ":") or ref in result
         )
         if refs != entry.refs:
-            result[key] = replace(entry, refs=refs, calls=entry.calls & refs)
+            result[key] = replace(
+                entry,
+                refs=refs,
+                calls=entry.calls & refs,
+                call_lines=tuple(pair for pair in entry.call_lines if pair[0] in refs),
+            )
     if on_tree is not None:
         on_tree(path, tree)
     return result

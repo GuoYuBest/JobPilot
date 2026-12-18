@@ -50,6 +50,76 @@ def test_handoff_reuses_coordinates_and_keeps_short_target_intact(tmp_path: Path
         assert "masked" not in changed and "return n" not in changed
 
 
+def test_long_caller_shows_bound_call_instead_of_return_annotation(tmp_path: Path) -> None:
+    path = "workbench/context/shop.py"
+    sources = {
+        "workbench/context/cards.py": "class Invoice: pass",
+        path: (
+            "from .cards import Invoice, Invoice as Build\n"
+            "def checkout(amount: int, discount: int, is_member: bool, currency: str) -> Invoice:\n"
+            + "    amount += 1\n" * 100
+            + "    result = Build(amount)\n    api_key = currency\n    return result\n"
+        ),
+    }
+    with (
+        retrieval_session("定位 Invoice 类", "static"),
+        patch.object(retrieval_scope, "load_sources", return_value=sources),
+        patch.object(retrieval_scope, "log_event"),
+    ):
+        text = build_source_context(tmp_path, "document", role=Role.PROJECT_MANAGER)
+        assert "2: def checkout(" in text and "103:     result = Build(amount)" in text
+        assert "省略 L" in text and "api_key" not in text and len(text) <= 1800
+        # 变更后签名超过单项预算，仍须依据当前快照定位已移行的调用。
+        sources[path] = (
+            sources[path]
+            .replace("is_member:", "x" * 300 + ":")
+            .replace(
+                "    result = Build(amount)",
+                "    amount -= discount\n    result = Build(amount + 1)",
+            )
+        )
+        updated = build_source_context(tmp_path, "document", role=Role.PROJECT_MANAGER)
+        assert "104:     result = Build(amount + 1)" in updated and "Build(amount)" not in updated
+        assert "api_key" not in updated and len(updated) <= 1800
+        sources[path] = (
+            "from .cards import Invoice\ndef checkout() -> Invoice:\n"
+            + "    prepare()\n" * 40
+            + "    return Invoice("
+            + "x" * 300
+            + ")\n"
+        )
+        fallback = build_source_context(tmp_path, "document", role=Role.PROJECT_MANAGER)
+        assert "2: def checkout() -> Invoice:" in fallback and "省略 L" in fallback
+
+
+def test_tester_pairs_annotated_case_with_direct_helper(tmp_path: Path) -> None:
+    path = "tests/test_cards.py"
+    sources = {
+        "workbench/context/cards.py": "class Invoice: pass",
+        path: (
+            "from workbench.context.cards import Invoice as Bill\n"
+            "def _make(): return Bill()\n"
+            "def test_invoice(item: Bill): assert item == _make()\n"
+            "def test_indirect(): assert _make()\n"
+        ),
+    }
+    with (
+        retrieval_session("定位 Invoice 类", "static"),
+        patch.object(retrieval_scope, "load_sources", return_value=sources),
+        patch.object(retrieval_scope, "log_event"),
+    ):
+        text = build_source_context(tmp_path, "test", role=Role.TEST_ENGINEER)
+        assert "def test_invoice(item: Bill)" in text and "def _make(): return Bill()" in text
+        assert f"related_test {path}:test_indirect" in text and "def test_indirect" not in text
+        assigned = build_source_context(
+            tmp_path, "test", role=Role.TEST_ENGINEER, locations=(f"{path}:test_indirect",)
+        )
+        assert "def test_indirect" in assigned and "def test_invoice" in assigned
+        sources[path] = sources[path].replace("item == _make()", "item == Bill()")
+        direct = build_source_context(tmp_path, "test", role=Role.TEST_ENGINEER)
+        assert "assert item == Bill()" in direct and "def test_indirect" in direct
+
+
 def test_verified_locations_are_reused_without_caching_bodies(tmp_path: Path) -> None:
     path = "workbench/context/cards.py"
     sources = {
