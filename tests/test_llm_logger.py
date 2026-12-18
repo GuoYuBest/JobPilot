@@ -14,7 +14,7 @@ import pytest
 
 from backend import logger as business
 from backend.config import DevelopmentLogSettings, LoggingSettings
-from core.logger import (
+from workbench.logger import (
     configure_llm_logging,
     get_request_id,
     log_event,

@@ -4,8 +4,8 @@ import ast
 from collections import Counter, defaultdict
 from dataclasses import replace
 
-from core.roles.code_index import Symbol, parse_symbols
-from core.roles.project_ranking import _words
+from workbench.retrieval.code_index import Symbol, parse_symbols
+from workbench.retrieval.project_ranking import _words
 
 from .python_links import PythonLinks
 from .routes import RouteIndex
@@ -115,9 +115,7 @@ class SourceIndex:
         """包括声明引用的契约，以及直接使用目标的已注册端点。"""
         keys = set(self.contracts.get(target.name, ()))
         keys.update(
-            s.name
-            for s in self._incoming.get(target.name, ())
-            if s.name in self.routes.endpoints
+            s.name for s in self._incoming.get(target.name, ()) if s.name in self.routes.endpoints
         )
         return keys & self.symbols.keys()
 

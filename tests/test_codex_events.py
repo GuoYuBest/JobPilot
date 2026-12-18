@@ -6,10 +6,10 @@ from unittest.mock import patch
 
 import pytest
 
-from core.logger.codex_events import CodexEvents
-from core.logger.llm_log import is_event_label
-from core.logger.tool_names import TOOL_SUBTYPES
-from core.roles import Role
+from workbench.agents import Role
+from workbench.logger.codex_events import CodexEvents
+from workbench.logger.llm_log import is_event_label
+from workbench.logger.tool_names import TOOL_SUBTYPES
 
 
 def _line(kind: str, **fields: object) -> bytes:
@@ -18,7 +18,7 @@ def _line(kind: str, **fields: object) -> bytes:
 
 def test_standard_tool_names_are_limited_to_the_host() -> None:
     stream = CodexEvents(None)
-    with patch("core.logger.codex_events.log_event") as log:
+    with patch("workbench.logger.codex_events.log_event") as log:
         for tool in TOOL_SUBTYPES:
             item = dict(
                 type="dynamic_tool_call", tool=tool, namespace="jobpilot", arguments="private"
@@ -81,7 +81,7 @@ def test_dynamic_terminal_status_and_redaction(
         contentItems=[block],
         success=not failed,
     )
-    with patch("core.logger.codex_events.log_event") as log:
+    with patch("workbench.logger.codex_events.log_event") as log:
         CodexEvents(None).handle_line(_line("item.completed", item=item))
         event = "tool.failed" if reason else "tool.completed"
         assert log.call_args.args[0] == event
@@ -95,7 +95,7 @@ def test_dynamic_terminal_status_and_redaction(
 
 def test_turn_usage_is_limited_to_known_non_negative_integers() -> None:
     stream = CodexEvents(None)
-    with patch("core.logger.codex_events.log_event") as log:
+    with patch("workbench.logger.codex_events.log_event") as log:
         stream.handle_line(_line("thread.started", thread_id="private-session"))
         stream.handle_line(_line("turn.started"))
         for kind in ("agent_message", "reasoning", "unknown"):
@@ -129,7 +129,7 @@ def test_turn_usage_is_limited_to_known_non_negative_integers() -> None:
 def test_tool_events_include_only_safe_identifiers_and_counts() -> None:
     stream = CodexEvents(Role.BACKEND_DEVELOPER)
     command = {"id": "item_7", "type": "command_execution", "command": "private"}
-    with patch("core.logger.codex_events.log_event") as log:
+    with patch("workbench.logger.codex_events.log_event") as log:
         stream.handle_line(_line("item.started", item=command))
         stream.handle_line(
             _line("item.completed", item={**command, "status": "completed", "exit_code": 0})
@@ -197,7 +197,7 @@ def test_tool_name_requires_an_allowlisted_program_or_explicit_tool(
     tool: str, fields: dict[str, object], expected: str | None
 ) -> None:
     item = {"type": tool, **fields, "arguments": "private", "error": "private"}
-    with patch("core.logger.codex_events.log_event") as log:
+    with patch("workbench.logger.codex_events.log_event") as log:
         stream = CodexEvents(None)
         stream.handle_line(_line("item.started", item=item))
         stream.handle_line(_line("item.completed", item=item))
@@ -244,7 +244,7 @@ def test_tool_name_requires_an_allowlisted_program_or_explicit_tool(
 )
 def test_command_actions_keep_only_known_operations(command: str, action: str | None) -> None:
     item = {"type": "command_execution", "id": "item_8", "command": command}
-    with patch("core.logger.codex_events.log_event") as log:
+    with patch("workbench.logger.codex_events.log_event") as log:
         stream = CodexEvents(None)
         stream.handle_line(_line("item.started", item=item))
         stream.handle_line(_line("item.completed", item={**item, "status": "completed"}))
@@ -356,7 +356,7 @@ def test_failure_reasons_are_classified_without_forwarding_tool_text(
     details: dict[str, object], reason: str
 ) -> None:
     item = {"type": "command_execution", "id": "item_5", "status": "failed", **details}
-    with patch("core.logger.codex_events.log_event") as log:
+    with patch("workbench.logger.codex_events.log_event") as log:
         stream = CodexEvents(None)
         stream.handle_line(_line("item.started", item=item))
         stream.handle_line(_line("item.completed", item=item))
@@ -385,7 +385,7 @@ def test_failure_reasons_are_classified_without_forwarding_tool_text(
 def test_terminal_event_alone_cannot_confirm_tool_success(
     item: dict[str, object], expected: str
 ) -> None:
-    with patch("core.logger.codex_events.log_event") as log:
+    with patch("workbench.logger.codex_events.log_event") as log:
         CodexEvents(None).handle_line(_line("item.completed", item=item))
     log.assert_called_once()
     assert log.call_args.args[0] == expected
@@ -396,7 +396,7 @@ def test_terminal_event_alone_cannot_confirm_tool_success(
 
 def test_bad_lines_warn_once_then_continue_without_leaking_error_messages() -> None:
     stream = CodexEvents(None)
-    with patch("core.logger.codex_events.log_event") as log:
+    with patch("workbench.logger.codex_events.log_event") as log:
         for line in (b"\xffprivate", b"[]", b"[" * 2000, _line("item.started", item={"type": []})):
             stream.handle_line(line)
         stream.handle_line(_line("turn.failed", error={"message": "private"}))

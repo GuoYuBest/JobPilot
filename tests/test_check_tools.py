@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
-from core.development import check_tools as tools
-from core.development.tool_scope import ToolError
+from workbench.tools import check_tools as tools
+from workbench.tools.tool_scope import ToolError
 
 
 def _git(root: Path, *args: str) -> None:

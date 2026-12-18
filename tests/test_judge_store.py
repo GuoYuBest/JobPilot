@@ -13,10 +13,11 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from core.monitor.backend import create_app, quiz_store
-from core.monitor.backend.evaluation_store import open_quiz_store
-from core.monitor.backend.quiz_models import JudgeGrade, JudgeReport, Result, Run
-from core.monitor.backend.quiz_store import ActiveRun, RunHistory
+from workbench.evaluation import quiz_store
+from workbench.evaluation.evaluation_store import open_quiz_store
+from workbench.evaluation.quiz_models import JudgeGrade, JudgeReport, Result, Run
+from workbench.evaluation.quiz_store import ActiveRun, RunHistory
+from workbench.monitor.backend.monitor_api import create_app
 
 _ORIGIN = "http://127.0.0.1:8765"
 _HEADERS = {"Sec-Fetch-Site": "same-origin", "Origin": _ORIGIN}
@@ -92,7 +93,7 @@ def _report() -> JudgeReport:
 
 @pytest.fixture
 def runner() -> Iterator[Mock]:
-    with patch("core.monitor.judge_eval.evaluate_judge") as mock:
+    with patch("workbench.evaluation.judge_eval.evaluate_judge") as mock:
         yield mock
 
 
@@ -197,7 +198,7 @@ def test_judge_updates_only_the_selected_snapshot_once(
     before = _finished(client)
     with (
         TestClient(create_app(tmp_path), base_url=_ORIGIN, headers=_HEADERS) as other,
-        patch("core.monitor.quiz_eval.evaluate_dataset") as answer,
+        patch("workbench.evaluation.quiz_eval.evaluate_dataset") as answer,
     ):
         try:
             accepted = client.post(_JUDGE, json=_POST)

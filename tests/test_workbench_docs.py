@@ -4,9 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from core.roles import ProjectContext, Role
-from core.roles.project_context import load_project_documents
-from core.roles.workbench_docs import compact_test_guide, scope_document
+from workbench.agents import Role
+from workbench.context.project_context import ProjectContext, load_project_documents
+from workbench.context.workbench_docs import compact_test_guide, scope_document
 
 
 @pytest.fixture
@@ -49,7 +49,7 @@ def test_role_rules_are_shared_only_in_workbench(
         "执行回执 reuse_reviews",
         "禁止共享实例保存项目文档、会话或请求状态",
         "禁止吞掉异常或伪造成功",
-        "仅用 core/logger 和 development.logging",
+        "仅用 workbench/logger 和 development.logging",
         "禁记原始命令、工具参数和输出、完整 CLI 事件",
         "提示、模型输入输出、向量、认证信息及外部原始错误",
         "kebab-case",
@@ -76,7 +76,7 @@ def test_role_rules_keep_changed_and_unknown_sections(project_rules: str) -> Non
         assert len(compact) < len(project_rules)
     extra = "\n## 新约束\n\n  未知规则  \n"
     assert scope_document("AGENTS.md", project_rules + extra).endswith(extra)
-    assert scope_document("core/README.md", project_rules) == project_rules
+    assert scope_document("workbench/README.md", project_rules) == project_rules
     foreign = project_rules.replace("# JobPilot 项目规则", "# 示例项目")
     assert scope_document("AGENTS.md", foreign) == foreign
 
@@ -144,3 +144,26 @@ def test_guide_preserves_named_or_changed_sections() -> None:
     assert result.startswith(changed.partition("## 开发角色")[0])
     assert "不得写入缓存" in result and "pytest 的临时路径工厂" in result
     assert len(result) < len(changed)
+
+
+def test_legacy_snapshot_uses_its_own_paths(tmp_path: Path, project_rules: str) -> None:
+    (tmp_path / "core").mkdir()
+    (tmp_path / "core/ARCHITECTURE.md").write_text("旧工作台", "utf8")
+    rules = project_rules + "\n## 历史文档\n开发前先读[系统架构](ARCHITECTURE.md)\n招聘平台凭据\n"
+    rules += "原始引用 workbench/logger 不变\n"
+    (tmp_path / "AGENTS.md").write_text(rules, "utf8")
+    context = ProjectContext(root=tmp_path, workbench=True, include_acceptance=False)
+    prefix, arch = load_project_documents(Role.PROJECT_MANAGER, context)
+    assert "开发前先读[工作台架构](core/ARCHITECTURE.md)" in prefix
+    assert "core/roles/prompts/README.md" in prefix and "仅用 core/logger" in prefix
+    assert "原始引用 workbench/logger 不变" in prefix
+    assert arch == "【core/ARCHITECTURE.md】\n旧工作台"
+    guide = scope_document(
+        "tests/README.md", Path(__file__).with_name("README.md").read_text("utf8")
+    )
+    brief = compact_test_guide(guide, "核对基线", legacy=True)
+    assert "python -m core.monitor.benchmark" in brief
+    assert "core/monitor/frontend/src/" in brief
+    assert "npm --prefix workbench/monitor/frontend" not in brief
+    (tmp_path / "workbench").mkdir()
+    assert context.architecture == Path("workbench/ARCHITECTURE.md")

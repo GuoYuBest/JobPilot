@@ -3,9 +3,9 @@
 import re
 from collections import Counter
 
-from core.roles.code_index import Symbol
-from core.roles.code_search import _EXCLUDE, _GENERIC, _IDENTIFIER, _overlap
-from core.roles.project_ranking import _bm25, _words
+from workbench.retrieval.code_index import Symbol
+from workbench.retrieval.code_search import _EXCLUDE, _GENERIC, _IDENTIFIER, _overlap
+from workbench.retrieval.project_ranking import _bm25, _words
 
 from .index import SourceIndex
 from .query import SOURCE_PATH
@@ -67,7 +67,8 @@ def search(index: SourceIndex, task: str, keywords: tuple[str, ...]) -> tuple[li
             keys = [
                 s.name
                 for s in index.definitions
-                if s.name in index.requests and _in_files(s.name, paths)
+                if s.name in index.requests
+                and _in_files(s.name, paths)
                 and matches_request(text, index.requests[s.name])
             ]
         ambiguous = any(len(index.routes.resolve(*probe)) > 1 for probe in route_mentions(text))

@@ -7,7 +7,7 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from backend.config.settings import LlmSettings
-from core.roles import query_features
+from workbench.models import query_features
 from workbench.models.gemma import GemmaSession
 
 _TASK = "找出旧答卷 Run 的保存位置"

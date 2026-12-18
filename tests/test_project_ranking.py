@@ -7,9 +7,9 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from core.roles import ProjectContext, Role
-from core.roles.project_context import load_project_context
-from core.roles.project_ranking import retrieval_session, select_sections
+from workbench.agents import Role
+from workbench.context.project_context import ProjectContext, load_project_context
+from workbench.retrieval.project_ranking import retrieval_session, select_sections
 
 
 @pytest.fixture
@@ -31,10 +31,13 @@ def context(tmp_path: Path) -> ProjectContext:
 
 
 def test_rank_body_keep_explicit_links_rules_and_exclusions(context: ProjectContext) -> None:
-    text = "修改 core/monitor/backend/invoice_models.py，核对账单，离线验证，排除邮箱，另查 A11"
+    text = (
+        "修改 workbench/monitor/backend/invoice_models.py，核对账单，离线验证，排除邮箱，另查 A11"
+    )
     with (
         patch(
-            "core.roles.project_ranking.extract_features", return_value=("邮箱", "联系", "账单")
+            "workbench.retrieval.project_ranking.extract_features",
+            return_value=("邮箱", "联系", "账单"),
         ) as gemma,
         retrieval_session(text, "gemma"),
     ):
@@ -57,7 +60,7 @@ def test_confirmed_workbench_path_only_skips_unrelated_default(context: ProjectC
     directory.mkdir()
     (directory / "README.md").write_text("另一个同名目录", encoding="utf-8")
     role = Role.BACKEND_DEVELOPER
-    with retrieval_session("修改 core/monitor/backend/rules.py", "gemma"):
+    with retrieval_session("修改 workbench/monitor/backend/rules.py", "gemma"):
         assert "另一个" not in load_project_context(role, context)
         with retrieval_session("内层规则请求", "rules"):
             assert "另一个" in load_project_context(role, context)
@@ -65,16 +68,16 @@ def test_confirmed_workbench_path_only_skips_unrelated_default(context: ProjectC
         required = context.model_copy(update={"modules": ("backend",)})
         assert "另一个" in load_project_context(role, required)
     for mixed in (
-        "核对 core/monitor/backend/ 和 backend/config/",
-        "排除 core/monitor/backend/，只改日志",
-        "勿改 core/monitor/backend/，只看接口",
-        "别改 core/monitor/frontend/，只查版本",
-        "仅检查以下目录之外的实现：core/monitor/backend/",
-        "核对 core/monitor/frontend/，同步招聘平台服务",
-        "举例 core/monitor/backend/，模块待定",
-        "请勿修改 core/monitor/frontend/，只看接口",
-        "调整 core/monitor/backend/ 和业务后端日志",
-        "调整 core/monitor/frontend/，同时修改根目录 backend 模块",
+        "核对 workbench/monitor/backend/ 和 backend/config/",
+        "排除 workbench/monitor/backend/，只改日志",
+        "勿改 workbench/monitor/backend/，只看接口",
+        "别改 workbench/monitor/frontend/，只查版本",
+        "仅检查以下目录之外的实现：workbench/monitor/backend/",
+        "核对 workbench/monitor/frontend/，同步招聘平台服务",
+        "举例 workbench/monitor/backend/，模块待定",
+        "请勿修改 workbench/monitor/frontend/，只看接口",
+        "调整 workbench/monitor/backend/ 和业务后端日志",
+        "调整 workbench/monitor/frontend/，同时修改根目录 backend 模块",
     ):
         with retrieval_session(mixed, "gemma"):
             assert "另一个" in load_project_context(role, context)
@@ -85,7 +88,8 @@ def test_refresh_after_change_and_clear_between_requests(context: ProjectContext
     path = context.root / "tests/README.md"
     text = "修改账单，核对金额"
     with patch(
-        "core.roles.project_ranking.extract_features", return_value=("账单", "金额", "无效")
+        "workbench.retrieval.project_ranking.extract_features",
+        return_value=("账单", "金额", "无效"),
     ) as gemma:
         with retrieval_session(text, "gemma"):
             for i in range(2):
@@ -109,9 +113,10 @@ def test_reuse_same_scores_and_degrade_once(mode: str) -> None:
     ranker.scores.return_value = [0.95, 0.1]
     ranker.rerank.side_effect = RuntimeError("模拟不可用")
     with (
-        patch("core.roles.semantic_rank.open_ranker", return_value=nullcontext(ranker)),
+        patch("workbench.retrieval.semantic_rank.open_ranker", return_value=nullcontext(ranker)),
         patch(
-            "core.roles.project_ranking.extract_features", side_effect=RuntimeError("模拟失败")
+            "workbench.retrieval.project_ranking.extract_features",
+            side_effect=RuntimeError("模拟失败"),
         ) as gemma,
         retrieval_session("检查票据归档", mode),
     ):
@@ -131,8 +136,8 @@ def test_index_unavailable_preserves_title_selection(context: ProjectContext) ->
     text = "核对邮箱"
     old = load_project_context(Role.TEST_ENGINEER, context, query=text)
     with (
-        patch("core.roles.project_ranking.extract_features", return_value=("邮箱",)),
-        patch("core.roles.project_ranking._bm25", side_effect=sqlite3.OperationalError),
+        patch("workbench.retrieval.project_ranking.extract_features", return_value=("邮箱",)),
+        patch("workbench.retrieval.project_ranking._bm25", side_effect=sqlite3.OperationalError),
         retrieval_session(text, "gemma"),
     ):
         assert load_project_context(Role.TEST_ENGINEER, context, query=text) == old

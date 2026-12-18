@@ -11,10 +11,10 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
-from core.monitor import benchmark
-from core.monitor.backend import create_app
-from core.monitor.backend.evaluation_store import BenchmarkRun, evaluate_history, save_benchmark
-from core.monitor.backend.monitor_events import MonitorEvent
+from workbench.evaluation import benchmark
+from workbench.evaluation.evaluation_store import BenchmarkRun, evaluate_history, save_benchmark
+from workbench.monitor.backend.monitor_api import create_app
+from workbench.monitor.backend.monitor_events import MonitorEvent
 
 _ORIGIN = "http://127.0.0.1:8765"
 _HEADERS = {"sec-fetch-site": "same-origin"}

@@ -4,9 +4,9 @@ import re
 import sqlite3
 from time import perf_counter
 
-from core.roles.code_index import Symbol
-from core.roles.code_search import _IDENTIFIER
 from workbench.models.gemma import GemmaSession
+from workbench.retrieval.code_index import Symbol
+from workbench.retrieval.code_search import _IDENTIFIER
 
 from .index import SourceIndex, is_test_case
 from .models import Match, RetrievalRequest, RetrievalResult, Status

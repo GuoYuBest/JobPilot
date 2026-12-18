@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
-from core.development.tool_cache import make_stamp, record_reads
-from core.development.tool_scope import (
+from workbench.tools.tool_cache import make_stamp, record_reads
+from workbench.tools.tool_scope import (
     ToolError,
     check_path,
     list_sources,
@@ -95,7 +95,7 @@ def test_lexical_scope_and_private_paths(root: Path) -> None:
             ".git/HEAD",
             "core/.private/*",
             "core/lib/secret.py",
-            "core/monitor/swe_checks.py",
+            "workbench/evaluation/swe_checks.py.txt",
             "tests/test_swe_hidden.py",
             "backend/config/settings.json",
             "output/tests/log.txt",

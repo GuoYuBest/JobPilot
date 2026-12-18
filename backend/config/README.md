@@ -39,7 +39,7 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 
 ## 本地辅助任务
 
-在 [settings.json](settings.json) 的 `llm.model` 统一指定本机模型。当前为 `gemma4:12b`。`assistance` 下的六项省略或填 `null` 时都跟随它。某一项填其他已安装的本机模型标识即可单独覆盖，例如将 `assistance.summary` 设为 `qwen3.5:9b` 只改变摘要。更新后按[服务说明](../../core/monitor/README.md#启动)重启。页面只读型号，不能更换模型、地址或权限。
+在 [settings.json](settings.json) 的 `llm.model` 统一指定本机模型。当前为 `gemma4:12b`。`assistance` 下的六项省略或填 `null` 时都跟随它。某一项填其他已安装的本机模型标识即可单独覆盖，例如将 `assistance.summary` 设为 `qwen3.5:9b` 只改变摘要。更新后按[服务说明](../../workbench/monitor/README.md#启动)重启。页面只读型号，不能更换模型、地址或权限。
 
 | 配置项 | 用途 |
 | --- | --- |
@@ -54,18 +54,18 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 
 ## 开发专用 Codex
 
-`development` 只供[开发入口](../../core/development/README.md)使用，复用本机 Codex 登录状态，独立于求职业务的 `llm` 和 `embedding`。读取配置不会启动 Codex。
+`development` 只供[开发入口](../../workbench/workflow/README.md)使用，复用本机 Codex 登录状态，独立于求职业务的 `llm` 和 `embedding`。读取配置不会启动 Codex。
 
 | 字段 | 仓库配置 | 含义 |
 | --- | --- | --- |
 | `development.enabled` | `true` | 允许调用本机 Codex |
 | `development.auto_route` | `false` | 工作台建设期间由 Codex 直接开发。关闭对话自动分派及依赖此开关的任务恢复，保留纯文本入口的独立校验 |
-| `development.standard_tools` | 仓库为 `true`，旧配置缺省为 `false` | 为已监测的工作台角色开启[标准工具](../../core/development/README.md#标准工具)。按角色注册 5 至 10 项，Python 验证仅对获执行权限的后端开发和测试开放。分类、摘要和直连不注册 |
-| `development.project_retrieval` | 仓库用 `gemma_code`，缺省为 `rules` | 只控制[开发角色的资料排序](../../core/roles/README.md#工作台本地排序)。`rules` 用标题规则，`static` 用原文 BM25 和限定范围的 Python 静态定位，不调用模型。`gemma_code` 在静态候选上由本机 Gemma 推荐代码坐标，每次调度最多一次，失败保留静态定位。可选的 `gemma` 加本机提词及 BM25，`hybrid` 再加 BGE，`rerank` 再加交叉编码器。四种模型模式沿用 `assistance.retrieval` 的本机模型映射，仅接受 Gemma |
+| `development.standard_tools` | 仓库为 `true`，旧配置缺省为 `false` | 为已监测的工作台角色开启[标准工具](../../workbench/workflow/README.md#标准工具)。按角色注册 5 至 10 项，Python 验证仅对获执行权限的后端开发和测试开放。分类、摘要和直连不注册 |
+| `development.project_retrieval` | 仓库用 `gemma_code`，缺省为 `rules` | 只控制[开发角色的资料排序](../../workbench/agents/README.md#工作台本地排序)。`rules` 用标题规则，`static` 用原文 BM25 和限定范围的 Python 静态定位，不调用模型。`gemma_code` 在静态候选上由本机 Gemma 推荐代码坐标，每次调度最多一次，失败保留静态定位。可选的 `gemma` 加本机提词及 BM25，`hybrid` 再加 BGE，`rerank` 再加交叉编码器。四种模型模式沿用 `assistance.retrieval` 的本机模型映射，仅接受 Gemma |
 | `development.codex_executable` | `"codex"` | PATH 中的可执行文件名或绝对路径，如 `C:/Program Files/Codex/codex.exe`。Windows 使用原生程序，禁止命令脚本、额外引号或参数 |
-| `development.intent_model` | `null` | Codex 的最终意图分类模型，留空采用 CLI 默认值。仅在 `summary_provider` 为 `codex` 时也用于[历史摘要](../../core/development/README.md#最终输入与摘要使用记录) |
+| `development.intent_model` | `null` | Codex 的最终意图分类模型，留空采用 CLI 默认值。仅在 `summary_provider` 为 `codex` 时也用于[历史摘要](../../workbench/workflow/README.md#最终输入与摘要使用记录) |
 | `development.role_model` | `null` | 角色调用模型，留空跟随 Codex 默认模型 |
-| `development.judge_model` | `null` | [开放题裁判](../../core/monitor/README.md#codex-评审)独立选择 Codex 模型。留空时读取 CLI 当前配置组或顶层的 `model`，无法核实时停止。不会改变本机答题模型 |
+| `development.judge_model` | `null` | [开放题裁判](../../workbench/monitor/README.md#codex-评审)独立选择 Codex 模型。留空时读取 CLI 当前配置组或顶层的 `model`，无法核实时停止。不会改变本机答题模型 |
 | `development.timeout_seconds` | `300` | 单次分类或只读角色调用的总时限，取 1 至 86400 的整数秒 |
 | `development.execution_silence_warning_seconds` | `300` | 已授权执行连续多久未收到有效 CLI 事件时发出一次告警，取 1 至 86400 的整数秒。恢复活动后重新计时，静默不会中止执行 |
 | `development.allow_writes` | `true` | 允许授权角色写入，仍需本次显式授权、执行意图和角色权限同时满足 |
@@ -105,7 +105,7 @@ print(settings.crawler.sites)
 
 业务代码统一调用 [get_settings()](__init__.py)。首次调用读取完整配置并初始化[业务日志](../logger/README.md)，后续调用共享同一个只读实例。修改文件后重启进程生效。初始化失败后可修正文件再试。
 
-开发工具调用 [get_development_settings()](__init__.py) 获取进程内共享的开发配置。首次调用时如已有完整配置，直接复用其中的 `development`。单独启动时通过 Pydantic 只校验 `development` 节，忽略其他顶层模块，仍严格拒绝开发配置中的未知字段。读取开发配置不会导入或初始化业务日志，也不会创建文件。[开发 LLM 日志](../../core/logger/README.md)使用独立的 `development.logging`，不继承顶层 `logging` 的等级、目录或保留策略。
+开发工具调用 [get_development_settings()](__init__.py) 获取进程内共享的开发配置。首次调用时如已有完整配置，直接复用其中的 `development`。单独启动时通过 Pydantic 只校验 `development` 节，忽略其他顶层模块，仍严格拒绝开发配置中的未知字段。读取开发配置不会导入或初始化业务日志，也不会创建文件。[开发 LLM 日志](../../workbench/logger/README.md)使用独立的 `development.logging`，不继承顶层 `logging` 的等级、目录或保留策略。
 
 需要单独校验文件时使用 [load_settings(path)](settings.py)，它每次读取新的配置快照，默认不创建日志文件，也不会替换进程正在使用的配置。字段拼写错误、数值无效或本地与远程数据库地址冲突时会报错。
 

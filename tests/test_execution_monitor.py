@@ -12,10 +12,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from core.development.execution_monitor import run_execution
-from core.logger import log_event, request_context
-from core.logger.codex_events import CodexEvents
-from core.roles import Role
+from workbench.agents import Role
+from workbench.logger import log_event, request_context
+from workbench.logger.codex_events import CodexEvents
+from workbench.models.execution_monitor import run_execution
 
 _ROLE = Role.BACKEND_DEVELOPER
 
@@ -41,11 +41,11 @@ def _simulate_stream(chunks: Sequence[tuple[int, bytes | None]]) -> MagicMock:
 
     child.stdout.read.side_effect = read
     with (
-        patch("core.development.execution_monitor.subprocess.Popen", return_value=child) as start,
-        patch("core.development.execution_monitor.os.set_blocking"),
-        patch("core.development.execution_monitor.monotonic", side_effect=lambda: clock),
-        patch("core.development.execution_monitor.sleep"),
-        patch("core.development.execution_monitor.log_event", wraps=log_event) as log,
+        patch("workbench.models.execution_monitor.subprocess.Popen", return_value=child) as start,
+        patch("workbench.models.execution_monitor.os.set_blocking"),
+        patch("workbench.models.execution_monitor.monotonic", side_effect=lambda: clock),
+        patch("workbench.models.execution_monitor.sleep"),
+        patch("workbench.models.execution_monitor.log_event", wraps=log_event) as log,
         request_context("mock-execution"),
     ):
         run_execution(
@@ -157,7 +157,7 @@ def test_stops_and_reaps_failed_process_even_with_blocked_input(
 
     before = monotonic()
     with (
-        patch("core.development.execution_monitor.subprocess.Popen", side_effect=record_child),
+        patch("workbench.models.execution_monitor.subprocess.Popen", side_effect=record_child),
         pytest.raises(error),
     ):
         _run_script(script, b"x" * 200_000)
@@ -184,8 +184,8 @@ def test_read_failure_is_fatal_and_does_not_log_original_error(
     child.poll.return_value = None
     child.stdout.read.side_effect = OSError("private-error")
     with (
-        patch("core.development.execution_monitor.subprocess.Popen", return_value=child) as start,
-        patch("core.development.execution_monitor.os.set_blocking"),
+        patch("workbench.models.execution_monitor.subprocess.Popen", return_value=child) as start,
+        patch("workbench.models.execution_monitor.os.set_blocking"),
         request_context("mock-failure"),
         pytest.raises(OSError),
     ):

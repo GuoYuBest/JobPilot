@@ -5,9 +5,9 @@ from dataclasses import replace
 
 import pytest
 
-from core.roles.code_index import parse_symbols
 from workbench.evaluation.retrieval_eval import evaluate, score_case, validate_cases
 from workbench.retrieval import Match, RetrievalResult
+from workbench.retrieval.code_index import parse_symbols
 
 _SOURCES = {
     "core/prices.py": "def subtotal(): return 6\ndef total(): return subtotal()",

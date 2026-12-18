@@ -1,7 +1,7 @@
 // 编译器来自宿主。目标项目只有 stdin 中的虚拟源码，禁止解析宿主文件系统或执行目标代码。
 import { readFileSync } from 'node:fs'
 import { posix } from 'node:path'
-import ts from '../../core/monitor/frontend/node_modules/typescript/lib/typescript.js'
+import ts from '../monitor/frontend/node_modules/typescript/lib/typescript.js'
 
 type Http = { method: string; path: string }
 type Definition = { name: string; kind: string; start: number; end: number }

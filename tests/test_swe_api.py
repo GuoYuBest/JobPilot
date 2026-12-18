@@ -8,8 +8,9 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from core.monitor.backend import create_app, swe_api
-from core.monitor.backend.swe_api import (
+from workbench.monitor.backend import swe_api
+from workbench.monitor.backend.monitor_api import create_app
+from workbench.monitor.backend.swe_api import (
     ARCHIVE_PREFIX,
     REPORT_NAME,
     SWE_HISTORY_PATH,

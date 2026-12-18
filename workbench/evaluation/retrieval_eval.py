@@ -12,14 +12,14 @@ from uuid import uuid4
 from pydantic import TypeAdapter
 
 from backend.config import get_assist_llm
-from core.development.retrieval_scope import load_sources
-from core.file_snapshot import read_snapshot
-from core.monitor.code_cases import Search
-from core.monitor.code_eval import _summary
-from core.roles.code_index import Symbol
+from workbench.evaluation.code_cases import Search
+from workbench.evaluation.code_eval import _summary
 from workbench.retrieval import CodeRetriever, RetrievalRequest, RetrievalResult
+from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.index import SourceIndex
 from workbench.retrieval.query import can_discover
+from workbench.tools.file_snapshot import read_snapshot
+from workbench.tools.retrieval_scope import load_sources
 
 _ROOT = Path(__file__).resolve().parents[2]
 _BANK = Path(__file__).with_name("retrieval-cases.json")

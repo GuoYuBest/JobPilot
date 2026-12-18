@@ -10,16 +10,16 @@ import pytest
 from langsmith import Client
 
 from backend.config import DevelopmentSettings
-from core.development.codex_model import CHILD_MARKER
-from core.monitor.backend.quiz_models import Question, Result, Run, score_answer
-from core.monitor.judge_eval import evaluate_judge
+from workbench.evaluation.judge_eval import evaluate_judge
+from workbench.evaluation.quiz_models import Question, Result, Run, score_answer
+from workbench.models.codex_model import CHILD_MARKER
 
 
 @pytest.fixture(autouse=True)
 def settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(CHILD_MARKER, raising=False)
     monkeypatch.setattr(
-        "core.monitor.judge_eval.get_development_settings",
+        "workbench.evaluation.judge_eval.get_development_settings",
         lambda: DevelopmentSettings(
             enabled=True, judge_model="review-only", role_model="not-judge", timeout_seconds=23
         ),
@@ -72,8 +72,8 @@ def test_isolated_codex_batch_and_local_sdk(
     monkeypatch.setenv("LANGSMITH_TRACING", "true")
     monkeypatch.setenv("OPENAI_API_KEY", "private-test")
     monkeypatch.setenv("CODEX_THREAD_ID", "private-thread")
-    monkeypatch.setattr("core.development.codex_judge.gettempdir", lambda: str(tmp_path))
-    monkeypatch.setattr("core.development.codex_judge.resolve_codex_cli", lambda _: "codex.exe")
+    monkeypatch.setattr("workbench.models.codex_judge.gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr("workbench.models.codex_judge.resolve_codex_cli", lambda _: "codex.exe")
     run = _run(_row(0, exact=True), *[_row(i) for i in range(1, 12)])
     original = run.model_dump()
     calls = []
@@ -161,7 +161,8 @@ def test_missing_wrong_or_ambiguous_marks_are_rejected(grades: list[dict[str, ob
     progress = Mock()
     with (
         patch(
-            "core.monitor.judge_eval.request_judgment", return_value=json.dumps({"grades": grades})
+            "workbench.evaluation.judge_eval.request_judgment",
+            return_value=json.dumps({"grades": grades}),
         ) as cli,
         patch.object(Client, "evaluate") as sdk,
         pytest.raises(ValueError),
@@ -174,7 +175,7 @@ def test_missing_wrong_or_ambiguous_marks_are_rejected(grades: list[dict[str, ob
 
 @pytest.mark.parametrize("event", ["turn.failed", "error", "tool", "incomplete", "timeout"])
 def test_abnormal_exit_never_reuses_reply(event: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("core.development.codex_judge.resolve_codex_cli", lambda _: "codex.exe")
+    monkeypatch.setattr("workbench.models.codex_judge.resolve_codex_cli", lambda _: "codex.exe")
 
     def simulate(command: list[str], **options: Any) -> None:
         Path(command[-2]).write_text(json.dumps({"grades": [_mark()]}), encoding="utf-8")
@@ -199,10 +200,11 @@ def test_abnormal_exit_never_reuses_reply(event: str, monkeypatch: pytest.Monkey
 def test_no_open_rows_or_existing_grades_never_send() -> None:
     run = _run(_row(1))
     with patch(
-        "core.monitor.judge_eval.request_judgment", return_value=json.dumps({"grades": [_mark()]})
+        "workbench.evaluation.judge_eval.request_judgment",
+        return_value=json.dumps({"grades": [_mark()]}),
     ):
         report = evaluate_judge(run, Mock())
-    with patch("core.monitor.judge_eval.request_judgment") as cli:
+    with patch("workbench.evaluation.judge_eval.request_judgment") as cli:
         for item in (_run(_row(0, exact=True)), run.model_copy(update={"judge": report})):
             with pytest.raises(ValueError):
                 evaluate_judge(item, Mock())
@@ -212,7 +214,7 @@ def test_no_open_rows_or_existing_grades_never_send() -> None:
 def test_bounded_batches_and_excerpt_provenance() -> None:
     rows = [_row(1, length=11000), _row(2, length=11000)]
     payload = json.dumps({"grades": [_mark(citation=2, score=0.5)]})
-    with patch("core.monitor.judge_eval.request_judgment", return_value=payload) as cli:
+    with patch("workbench.evaluation.judge_eval.request_judgment", return_value=payload) as cli:
         report = evaluate_judge(_run(*rows), Mock())
     assert cli.call_count == 2
     assert all(
@@ -224,7 +226,7 @@ def test_bounded_batches_and_excerpt_provenance() -> None:
 def test_missing_sdk_receipt_stops_without_another_codex_call() -> None:
     with (
         patch(
-            "core.monitor.judge_eval.request_judgment",
+            "workbench.evaluation.judge_eval.request_judgment",
             return_value=json.dumps({"grades": [_mark()]}),
         ) as cli,
         patch.object(Client, "evaluate", return_value=[]) as sdk,

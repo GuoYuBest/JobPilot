@@ -10,8 +10,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.llm import LlmOutputError, LlmUnavailableError
-from core.monitor.assistance import Assistance, AssistanceBusyError
-from core.monitor.backend import assist_api, create_app
+from workbench.monitor.assistance import Assistance, AssistanceBusyError
+from workbench.monitor.backend import assist_api
+from workbench.monitor.backend.monitor_api import create_app
 
 _ORIGIN = "http://127.0.0.1:8765"
 _HEADERS = {"Origin": _ORIGIN, "Sec-Fetch-Site": "same-origin"}

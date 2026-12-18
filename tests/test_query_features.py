@@ -11,8 +11,8 @@ from langchain_core.tracers.context import collect_runs
 from langsmith import get_tracing_context, tracing_context
 
 from backend.config.settings import LlmSettings
-from core.roles import query_features
-from core.roles.query_features import extract_features, select_candidates
+from workbench.models import query_features
+from workbench.models.query_features import extract_features, select_candidates
 
 _LOCAL = LlmSettings.model_validate(
     {"model": "gemma4:12b", "base_url": "http://127.0.0.1:11434", "num_ctx": 2048}

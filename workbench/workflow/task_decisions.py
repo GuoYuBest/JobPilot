@@ -1,0 +1,138 @@
+"""本机宿主校验人工操作。编号、版本、角色和范围都以任务库为准。"""
+
+import os
+from time import perf_counter
+from typing import Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from backend.config import get_development_settings
+from workbench.agents import ROLE_REGISTRY
+from workbench.logger import configure_llm_logging, log_event, request_context
+from workbench.models.codex_model import CHILD_MARKER
+from workbench.workflow.intent.intent_router import match_roles
+
+from .task_store import (
+    DecisionAction,
+    DecisionRecord,
+    DevelopmentTask,
+    TaskConflictError,
+    TaskSession,
+    get_development_task,
+)
+
+
+class DecisionDeniedError(RuntimeError):
+    """当前宿主、角色权限或已确认范围不允许该操作。"""
+
+
+class TaskDecision(BaseModel):
+    """只有确认可以明确授权，只有未拆分的问题可以接收正文。"""
+
+    model_config = ConfigDict(
+        strict=True,
+        frozen=True,
+        extra="forbid",
+        hide_input_in_errors=True,
+        str_strip_whitespace=True,
+    )
+    action: DecisionAction
+    expected_revision: int = Field(ge=1, le=2**53 - 1)
+    authorize_execution: bool | None = None
+    clarification: str | None = Field(default=None, min_length=1, max_length=4096)
+
+    @model_validator(mode="after")
+    def validate_action(self) -> Self:
+        if self.action == "confirm":
+            if self.authorize_execution is None:
+                raise ValueError("确认须明确是否授权执行")
+            if self.authorize_execution and "clarification" in self.model_fields_set:
+                raise ValueError("执行授权不能同时修改计划")
+        elif "authorize_execution" in self.model_fields_set:
+            raise ValueError("补充或取消不能授权")
+        elif self.action == "supplement" and not self.clarification:
+            raise ValueError("需要补充说明")
+        elif self.action == "cancel" and "clarification" in self.model_fields_set:
+            raise ValueError("取消不接收正文")
+        return self
+
+
+def get_decision_actions(task: DevelopmentTask) -> tuple[DecisionAction, ...]:
+    """仅描述当前位置，实际操作仍须独立核验宿主配置与版本。"""
+    if task.is_evaluation:
+        return (
+            ("cancel",)
+            if task.state.status in ("waiting_confirmation", "ready", "unconfirmed")
+            else ()
+        )
+    if task.state.needs_intervention and task.state.status == "waiting_confirmation":
+        return ("cancel",)
+    if task.state.status == "waiting_confirmation" and task.state.breakdown is None:
+        return ("confirm", "supplement", "cancel")
+    if task.state.status in ("waiting_confirmation", "ready"):
+        return ("confirm", "cancel")
+    if task.state.status == "unconfirmed":
+        return ("cancel",)
+    return ()
+
+
+def _check_scope(task: DevelopmentTask, *, execute: bool) -> None:
+    state = task.state
+    plan = state.breakdown
+    if execute != (plan is not None):
+        raise DecisionDeniedError("授权须与当前已核实的计划一致")
+    if state.decision is not None:
+        roles = match_roles(state.decision)
+        if not roles or any(not ROLE_REGISTRY[role].can_execute for role in roles):
+            raise DecisionDeniedError("任务角色或能力不允许执行")
+        if not state.can_resume_plan(roles):
+            raise DecisionDeniedError("计划超出原任务角色范围或缺少独立测试依据")
+    if execute and (
+        not state.decision
+        or not state.document
+        or state.document.verdict != "ready"
+        or not state.document.scope
+        or task.pending_clarification is not None
+        or (not task.request.text.strip() and not task.clarifications)
+    ):
+        raise DecisionDeniedError("无法核实当前任务范围")
+
+
+def apply_task_decision(task: DevelopmentTask, decision: TaskDecision) -> TaskSession:
+    """可信入口只接收本机读出的快照。条件写入成功前不调度任何角色。"""
+    started = perf_counter()
+    if CHILD_MARKER in os.environ:
+        raise DecisionDeniedError("禁止递归调用")
+    if (
+        task.revision != decision.expected_revision
+        or decision.action not in get_decision_actions(task)
+        or get_development_task(task.request_id) != task
+    ):
+        raise TaskConflictError("任务版本或暂停位置已变化")
+    settings = get_development_settings()
+    execute = decision.authorize_execution is True
+    if decision.action == "confirm":
+        if (
+            not settings.enabled
+            or not settings.auto_route
+            or (execute and not settings.allow_writes)
+        ):
+            raise DecisionDeniedError("当前配置不允许继续")
+        _check_scope(task, execute=execute)
+    session = TaskSession(task)
+    with request_context(task.request_id):
+        configure_llm_logging(settings.logging)
+        record = DecisionRecord(
+            action=decision.action, expected_revision=decision.expected_revision, authorized=execute
+        )
+        session.apply_decision(record, decision.clarification)
+        elapsed_ms = round((perf_counter() - started) * 1000, 2)
+        if decision.action == "confirm":
+            log_event(
+                "request.confirmed", "已确认当前任务", authorized=execute, elapsed_ms=elapsed_ms
+            )
+        elif decision.action == "supplement":
+            log_event("request.supplemented", "已保存补充说明", elapsed_ms=elapsed_ms)
+        else:
+            log_event("request.cancelled", "已取消后续步骤", elapsed_ms=elapsed_ms)
+    return session

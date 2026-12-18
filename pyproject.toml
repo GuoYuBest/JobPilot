@@ -51,4 +51,4 @@ select = ["E", "F", "I", "UP", "B", "N"]
 
 [tool.mypy]
 strict = true
-files = ["backend", "core", "tests", "workbench", "conftest.py"]
+files = ["backend", "tests", "workbench", "conftest.py"]

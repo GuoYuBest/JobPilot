@@ -10,16 +10,16 @@ from fastapi.testclient import TestClient
 from langsmith import Client
 from langsmith.schemas import Example
 
-from core.monitor import benchmark
-from core.monitor.backend import create_app
-from core.monitor.backend.evaluation_store import (
+from workbench.evaluation import benchmark
+from workbench.evaluation.evaluation_store import (
     CaseScore,
     LangSmithRun,
     WorkflowSample,
     evaluate_history,
     save_langsmith_run,
 )
-from core.monitor.langsmith_eval import evaluate_cases
+from workbench.evaluation.langsmith_eval import evaluate_cases
+from workbench.monitor.backend.monitor_api import create_app
 
 
 def _sample(**fields: object) -> WorkflowSample:

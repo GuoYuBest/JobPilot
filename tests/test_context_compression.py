@@ -22,22 +22,22 @@ from pydantic import Field
 
 from backend.config import DevelopmentContextSettings, DevelopmentLogSettings
 from backend.config.settings import load_development_settings
-from core.development import ChatRequest
-from core.development.context_compression import (
+from workbench.agents import Role
+from workbench.context.context_compression import (
     ContextCompressionError,
     PreparedContext,
     estimate_tokens,
     prepare_context,
 )
-from core.development.context_session import (
+from workbench.context.context_session import (
     ContextPersistenceError,
     load_chat_history,
     save_chat_reply,
 )
-from core.development.context_store import ContextStore
-from core.development.task_store import TaskConflictError
-from core.logger import configure_llm_logging, request_context, shutdown_llm_logging
-from core.roles import Role
+from workbench.context.context_store import ContextStore
+from workbench.logger import configure_llm_logging, request_context, shutdown_llm_logging
+from workbench.workflow.entry import ChatRequest
+from workbench.workflow.task_store import TaskConflictError
 
 _PREFIX = "只处理本次需求，禁止继承历史授权。\n"
 _SCHEMA = '{"acceptance":"必须保留"}'
@@ -69,7 +69,9 @@ class _SummaryModel(FakeListChatModel):
 
 @pytest.fixture
 def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ContextStore:
-    monkeypatch.setattr("core.development.task_store._get_task_path", lambda: tmp_path / "tasks.db")
+    monkeypatch.setattr(
+        "workbench.workflow.task_store._get_task_path", lambda: tmp_path / "tasks.db"
+    )
     return ContextStore(session_id="demo")
 
 

@@ -7,9 +7,9 @@ from unittest.mock import patch
 
 import pytest
 
-from core.development import source_tools as tools
-from core.development.tool_scope import ToolError, read_text, source_scope
-from core.roles.code_index import parse_symbols
+from workbench.retrieval.code_index import parse_symbols
+from workbench.tools import source_tools as tools
+from workbench.tools.tool_scope import ToolError, read_text, source_scope
 
 _MODEL = "core/models.py"
 _API = "core/api.py"

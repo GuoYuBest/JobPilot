@@ -13,7 +13,7 @@ import backend.config as config
 from backend.config import AssistTask, LoggingSettings, Settings
 from backend.llm import LlmOutputError, LlmUnavailableError
 from backend.logger import configure_logging, shutdown_logging
-from core.monitor.assistance import AssistanceBusyError, assist, get_assist_models
+from workbench.monitor.assistance import AssistanceBusyError, assist, get_assist_models
 
 
 @pytest.fixture
@@ -30,7 +30,7 @@ def models(monkeypatch: pytest.MonkeyPatch) -> Settings:
 
 
 def test_repository_assistance_is_local() -> None:
-    with patch("core.monitor.assistance.open_llm") as open_model:
+    with patch("workbench.monitor.assistance.open_llm") as open_model:
         assert get_assist_models() == dict.fromkeys(get_args(AssistTask), "gemma4:12b")
         open_model.assert_not_called()
 
@@ -112,7 +112,7 @@ def test_assistant_rejects_unconfirmed_model(models: Settings, model: str | None
 
 
 def test_failure_releases_assistant_without_fallback(models: Settings) -> None:
-    with patch("core.monitor.assistance.open_llm") as factory:
+    with patch("workbench.monitor.assistance.open_llm") as factory:
         invoke = factory.return_value.__enter__.return_value.invoke_structured
         invoke.side_effect = [LlmUnavailableError(), object()]
         with pytest.raises(LlmUnavailableError):

@@ -24,18 +24,19 @@ from pydantic import BaseModel, ConfigDict, GetJsonSchemaHandler
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
 
-from core.development import cache_probe, fork_warmup, swe_driver
-from core.development.agent_tools import resolve_fork_tool, tool_specs
-from core.development.codex_model import codex_command, evaluation_workspace
-from core.development.swe_driver import _Session
-from core.development.swe_usage import TurnMeter, measure_trial, start_meter
-from core.file_snapshot import read_snapshot
-from core.intent import ExecutionReport, ReviewReport, TaskBreakdown
-from core.intent.output_schema import render_output_schema
-from core.intent.task_state import MonitoringInterruptedError
-from core.intent.work_plan import IndependentTestReport, RequirementAnalysis
-from core.logger.codex_events import CodexEvents
-from core.roles import Role
+from workbench.agents import Role
+from workbench.evaluation import cache_probe
+from workbench.logger.codex_events import CodexEvents
+from workbench.logger.swe_usage import TurnMeter, measure_trial, start_meter
+from workbench.models import fork_warmup, swe_driver
+from workbench.models.codex_model import codex_command, evaluation_workspace
+from workbench.models.swe_driver import _Session
+from workbench.tools.agent_tools import resolve_fork_tool, tool_specs
+from workbench.tools.file_snapshot import read_snapshot
+from workbench.workflow.intent import ExecutionReport, ReviewReport, TaskBreakdown
+from workbench.workflow.intent.output_schema import render_output_schema
+from workbench.workflow.intent.task_state import MonitoringInterruptedError
+from workbench.workflow.intent.work_plan import IndependentTestReport, RequirementAnalysis
 
 
 class RoleReply(BaseModel):
@@ -300,7 +301,7 @@ def _serve_probe(*, replies_count: int = 0) -> Iterator[tuple[HTTPServer, Queue[
     with (
         evaluation_workspace("gpt-6.3-astra"),
         HTTPServer(("127.0.0.1", 0), Handler) as server,
-        patch("core.logger.codex_events.log_event"),
+        patch("workbench.logger.codex_events.log_event"),
     ):
         thread = Thread(target=server.serve_forever)
         thread.start()
@@ -369,7 +370,7 @@ def test_warm_probe_forks_only_after_verified_parent(tmp_path: Path, fault: str)
         root, command = _probe_command(server, False)
         args = (command, root, _probe_env(tmp_path))
         if fault == "monitor":
-            with patch("core.logger.codex_events.log_event") as log:
+            with patch("workbench.logger.codex_events.log_event") as log:
                 log.side_effect = lambda *a, **kw: setattr(tracked, "return_value", False)
                 with pytest.raises(MonitoringInterruptedError, match="握手后"):
                     cache_probe._probe(*args)
@@ -418,7 +419,7 @@ def test_workbench_warm_fork_preserves_parent_and_counts_only_new_tokens(tmp_pat
         patch.object(fork_warmup, "is_request_tracked", return_value=True),
         patch.object(swe_driver, "get_request_id", return_value=request),
         patch.object(fork_warmup, "log_event") as requested,
-        patch("core.logger.codex_events.log_event") as log,
+        patch("workbench.logger.codex_events.log_event") as log,
         measure_trial() as meters,
         swe_driver.fork_session(warm=True),
     ):

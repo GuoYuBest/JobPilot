@@ -1,6 +1,14 @@
 # 模型接入
 
-[工作台目录](../README.md) · [本机辅助模型调用](../../core/roles/query_features.py)和 [Codex 适配器](../../core/development/codex_model.py)
+[工作台目录](../README.md) · [本机辅助模型调用](query_features.py)和 [Codex 适配器](codex_model.py)
+
+## 开发模型与会话
+
+[CodexChatModel](codex_model.py) 实现 LangChain 的 `BaseChatModel`，在调用前核对[输入预算](../context/README.md#调用前上下文压缩)。[会话驱动](swe_driver.py)负责 App Server 协议，由[工具宿主](../tools/README.md)校验工具请求。命令行通道使用[事件读取](event_stream.py)和[执行监测](execution_monitor.py)，按[工作流规则](../workflow/README.md#执行监测)处理异常与未知结果。
+
+[本机摘要](local_summary.py)只用于上下文压缩。[只读裁判](codex_judge.py)用于经确认的[答题评审](../monitor/README.md#codex-评审)，不取得开发角色的权限。
+
+## 检索辅助
 
 每次代码检索新建一个 [GemmaSession](gemma.py)。它只保存本次计数。模型客户端沿用现有的本机连接管理、上下文预算、最长 15 秒超时与追踪隔离。
 

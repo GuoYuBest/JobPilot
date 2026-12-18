@@ -8,20 +8,20 @@ from uuid import uuid4
 
 import pytest
 
-from core.development import (
+from workbench.workflow.entry import (
     ChatRequest,
     DevelopmentTask,
     get_development_task,
     list_development_task_ids,
 )
-from core.development.task_store import TaskConflictError, TaskSession, open_task_store
-from core.intent.task_state import TaskPersistenceError
+from workbench.workflow.intent.task_state import TaskPersistenceError
+from workbench.workflow.task_store import TaskConflictError, TaskSession, open_task_store
 
 
 @pytest.fixture
 def task_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "development.sqlite3"
-    monkeypatch.setattr("core.development.task_store._get_task_path", lambda: path)
+    monkeypatch.setattr("workbench.workflow.task_store._get_task_path", lambda: path)
     return path
 
 
@@ -40,7 +40,8 @@ def test_restart_keeps_original_id_pause_and_repair_count(task_path: Path) -> No
             """import os, sys
 from pathlib import Path
 from unittest.mock import patch
-from core.development import get_development_task, task_store
+from workbench.workflow.entry import get_development_task
+from workbench.workflow import task_store
 with patch.object(task_store, '_get_task_path', return_value=Path(sys.argv[1])):
     with task_store.open_task_store():
         task = get_development_task(sys.argv[2])

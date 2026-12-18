@@ -1,9 +1,9 @@
 """检查角色提示中的自检边界与交接证据要求。"""
 
-from core.roles.project_context import ProjectContext, load_project_documents
-from core.roles.prompts.project_manager import REQUIREMENT_RULES
-from core.roles.prompts.shared_rules import SELF_CHECK_RULES
-from core.roles.role_prompts import Role, role_instructions
+from workbench.agents.prompts.project_manager import REQUIREMENT_RULES
+from workbench.agents.prompts.shared_rules import SELF_CHECK_RULES
+from workbench.agents.role_prompts import Role, role_instructions
+from workbench.context.project_context import ProjectContext, load_project_documents
 
 
 def test_only_developers_receive_limited_self_check_guidance() -> None:

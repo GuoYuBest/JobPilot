@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from core.development.tool_plan import plan_reads
+from workbench.tools.tool_plan import plan_reads
 
 _SEEN = "core/store.py:Store.load"
 _TARGET = "core/cost.py:total"
@@ -61,7 +61,7 @@ def test_reject_unsafe_and_malformed_locations_without_echoing_inputs() -> None:
         "core/hidden.py:go@1\n",
         "core/secret.py:go",
         "core/CON.py:go",
-        "core/monitor/swe_checks.py:go",
+        "workbench/evaluation/swe_checks.py.txt:go",
         "uv.lock:go",
         "backend/config/settings.json:go",
     )

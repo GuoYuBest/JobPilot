@@ -10,18 +10,20 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, get_buffer_string
 
-import core.roles.role_agents as role_agents
+import workbench.agents.role_agents as role_agents
 from backend.config import DevelopmentLogSettings
-from core.logger import configure_llm_logging, shutdown_llm_logging
-from core.roles import ROLE_PROMPTS, ProjectContext, Role, get_agent
-from core.roles.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
-from core.roles.prompts.shared_rules import (
+from workbench.agents import ROLE_PROMPTS, Role
+from workbench.agents.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
+from workbench.agents.prompts.shared_rules import (
     COMMON_RULES,
     DEVELOPMENT_RULES,
     LOGGING_RULES,
     VERIFICATION_RULES,
 )
-from core.roles.role_prompts import role_instructions
+from workbench.agents.role_agents import get_agent
+from workbench.agents.role_prompts import role_instructions
+from workbench.context.project_context import ProjectContext
+from workbench.logger import configure_llm_logging, shutdown_llm_logging
 
 _ROLE_EXPECTATIONS = {
     "project_manager": ("项目经理", "优先级"),

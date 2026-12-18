@@ -8,8 +8,10 @@ from unittest.mock import patch
 
 import pytest
 
-from core.development import agent_tools, check_tools, tool_cache
-from core.development.agent_tools import (
+from workbench.agents import Role
+from workbench.logger.tool_names import TOOL_SUBTYPES
+from workbench.tools import agent_tools, check_tools, tool_cache
+from workbench.tools.agent_tools import (
     _execute,
     _result,
     call_tool,
@@ -18,9 +20,7 @@ from core.development.agent_tools import (
     resolve_fork_tool,
     tool_specs,
 )
-from core.development.tool_scope import ToolError, list_sources, source_scope
-from core.logger.tool_names import TOOL_SUBTYPES
-from core.roles import Role
+from workbench.tools.tool_scope import ToolError, list_sources, source_scope
 
 
 def _contents(result: dict[str, Any]) -> dict[str, Any]:
@@ -429,7 +429,7 @@ def test_tool_scope_redaction_no_match_and_change(
         "C:/outside.py",
         ".env",
         "output/x.txt",
-        "core/monitor/swe_checks.py",
+        "workbench/evaluation/swe_checks.py.txt",
         "backend/config/settings.json",
         ".git/HEAD",
     ):

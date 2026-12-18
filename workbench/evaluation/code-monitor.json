@@ -1,0 +1,188 @@
+{
+  "symbols": [
+    "workbench/monitor/backend/json_body.py:parse_unique_json",
+    "workbench/monitor/backend/json_body.py:read_json_body",
+    "workbench/tools/file_snapshot.py:read_snapshot",
+    "workbench/monitor/backend/quiz_api.py:DeleteComparisonModelInput",
+    "workbench/monitor/backend/quiz_api.py:JudgeInput",
+    "workbench/monitor/backend/quiz_api.py:_delete_input",
+    "workbench/evaluation/quiz_models.py:JudgeGrade",
+    "workbench/evaluation/quiz_models.py:Result",
+    "workbench/evaluation/quiz_models.py:Run",
+    "workbench/evaluation/quiz_models.py:normalized",
+    "workbench/evaluation/quiz_models.py:score_answer",
+    "workbench/evaluation/quiz_store.py:_attach_judge",
+    "workbench/evaluation/quiz_store.py:_runs",
+    "workbench/evaluation/quiz_store.py:_trim_runs",
+    "workbench/evaluation/quiz_store.py:delete_comparison_model",
+    "workbench/evaluation/quiz_store.py:start_judge",
+    "workbench/monitor/backend/swe_api.py:ToolCounts",
+    "workbench/monitor/backend/swe_api.py:load_report",
+    "workbench/monitor/backend/swe_api.py:read_swe",
+    "workbench/monitor/backend/swe_api.py:read_swe_history",
+    "workbench/evaluation/judge_eval.py:evaluate_judge",
+    "workbench/evaluation/langsmith_eval.py:evaluate_cases",
+    "workbench/evaluation/quiz_eval.py:evaluate_dataset",
+    "workbench/evaluation/quiz_eval.py:verify_quiz_scores",
+    "workbench/evaluation/swe_dataset.py:checks",
+    "workbench/evaluation/swe_dataset.py:extract_patch",
+    "workbench/evaluation/swe_eval.py:calibrate",
+    "workbench/evaluation/swe_eval.py:evaluate",
+    "workbench/evaluation/swe_eval.py:publish",
+    "workbench/evaluation/swe_trial.py:_collect"
+  ],
+  "cases": [
+    {
+      "id": "M01",
+      "question": "追踪 score_answer 遇到全角字母、空白和同组替代词时如何计算答题覆盖率。定位计分逻辑及其直接使用的文本规范化函数，不看答卷校验。",
+      "expected": [
+        "workbench/evaluation/quiz_models.py:score_answer",
+        "workbench/evaluation/quiz_models.py:normalized"
+      ],
+      "reason": "计分函数逐组匹配替代词，规范化函数统一全半角、大小写并消除空白。两者共同决定同一个答案能否命中。"
+    },
+    {
+      "id": "M02",
+      "question": "追踪普通答题结束时 prompt_version 的写入和旧答卷缺少该字段时的默认值。只找构造整份答卷的函数和声明该字段的模型。",
+      "expected": [
+        "workbench/evaluation/quiz_eval.py:evaluate_dataset",
+        "workbench/evaluation/quiz_models.py:Run"
+      ],
+      "reason": "答题器构造答卷时显式传入当前提示词版本，整份答卷的数据模型为缺字段的记录提供默认值 1。单题得分模型没有该字段。"
+    },
+    {
+      "id": "M03",
+      "question": "已完成的答卷要追加一次开放题评审。分别定位按答卷编号启动评审、按批组织评分并汇总报告、核对原始快照后把报告附回数据库的实现。",
+      "expected": [
+        "workbench/evaluation/quiz_store.py:start_judge",
+        "workbench/evaluation/judge_eval.py:evaluate_judge",
+        "workbench/evaluation/quiz_store.py:_attach_judge"
+      ],
+      "reason": "启动入口按编号定位唯一快照，评审器逐批处理有要点的题并生成报告，写入函数比较未附评审前的快照后仅更新评审字段。"
+    },
+    {
+      "id": "M04",
+      "question": "删除对比轮次中某个模型的全部答卷时，哪里校验必须明确确认和请求内编号不得重复，哪里检查数据库记录及已评审编号是否仍与用户看到的一致并执行删除？只找这两层，不查请求体解码。",
+      "expected": [
+        "workbench/monitor/backend/quiz_api.py:DeleteComparisonModelInput",
+        "workbench/evaluation/quiz_store.py:delete_comparison_model"
+      ],
+      "reason": "删除请求模型拒绝未确认和重复编号。存储函数分别核对本轮数据、所选模型的答卷集合及评审集合，确认无变化才删除。"
+    },
+    {
+      "id": "M05",
+      "question": "历史答卷可能被提前清理，也可能因为读取条数限制而没有展示。定位普通答卷与模型对比答卷的分组保留规则，以及按序号倒序读取答卷并设置条数上限的查询。",
+      "expected": [
+        "workbench/evaluation/quiz_store.py:_trim_runs",
+        "workbench/evaluation/quiz_store.py:_runs"
+      ],
+      "reason": "清理语句保留最近十份普通答卷、各在用题库最近一份普通答卷及最近二十四份对比答卷的并集，读取语句另设五十四份上限。"
+    },
+    {
+      "id": "M06",
+      "question": "自建代码评测的准备阶段需要分别验证原始版本和参考版本。找到生成逐题基线并检查参考版全通过的函数，以及它调用的实际运行隐藏测试并读取逐项结果的函数。排除候选补丁判分。",
+      "expected": [
+        "workbench/evaluation/swe_eval.py:calibrate",
+        "workbench/evaluation/swe_dataset.py:checks"
+      ],
+      "reason": "校准函数分别传入两个版本并检查结果集合及参考版成绩。隐藏测试执行器在独立目录中生成测试报告并解析逐项通过状态。"
+    },
+    {
+      "id": "M07",
+      "question": "检查候选补丁在生成后是否被调换。只定位限制改动文件并提取生产差异的函数、把补丁写到磁盘并记录摘要的函数、判分前重新计算摘要并核对的函数。",
+      "expected": [
+        "workbench/evaluation/swe_dataset.py:extract_patch",
+        "workbench/evaluation/swe_trial.py:_collect",
+        "workbench/evaluation/swe_eval.py:evaluate"
+      ],
+      "reason": "提取阶段检查路径范围并仅输出生产差异，收集阶段保存补丁字节及其摘要，验收阶段用回执中的摘要核实重新读取的字节。"
+    },
+    {
+      "id": "M08",
+      "question": "排查代码评测历史列表为何只跳过一份损坏文件。定位批量枚举并统计跳过次数、将单个本地报告解码校验为模型，以及拒绝链接和读取中被替换文件的实现。无需进入通用文本解析逻辑。",
+      "expected": [
+        "workbench/monitor/backend/swe_api.py:read_swe_history",
+        "workbench/monitor/backend/swe_api.py:load_report",
+        "workbench/tools/file_snapshot.py:read_snapshot"
+      ],
+      "reason": "历史枚举逐文件处理异常，单份报告加载器解码并校验报告模型，底层快照读取函数核对路径、文件身份、链接数和实际读取大小。"
+    },
+    {
+      "id": "M09",
+      "question": "一条工具调用同时完成检索和阅读。只找代码评测报告中直接对各类别计数的最大值、总和与去重调用数施加约束的数据模型。",
+      "expected": [
+        "workbench/monitor/backend/swe_api.py:ToolCounts"
+      ],
+      "reason": "工具计数模型要求总数不小于任一分类且不超过分类之和，允许同一次调用计入多个类别。"
+    },
+    {
+      "id": "M10",
+      "question": "定位负责将岗位正文切分为重叠片段并写入向量数据库的代码。只考虑岗位入库逻辑，不选质量评测或答卷持久化功能。",
+      "expected": [],
+      "reason": "候选仅包含监测台的答题、评审、代码评测和文件读取等逻辑，没有岗位切分或向量写入实现。"
+    }
+  ],
+  "reading": [
+    {
+      "id": "MR1",
+      "symbols": [
+        "workbench/evaluation/quiz_models.py:normalized",
+        "workbench/evaluation/quiz_models.py:score_answer"
+      ],
+      "question": "某道题的要点组依次为「ＡＢ|甲」「存储|保存」「回滚」，实际回答是「a B 已保存」。按给出的实现，覆盖率和缺失组是什么？",
+      "options": [
+        "覆盖率为 1/3，缺失「ＡＢ|甲」和「回滚」",
+        "覆盖率为 2/3，缺失「回滚」",
+        "覆盖率为 2/5，缺失「甲」「存储」和「回滚」",
+        "覆盖率为 0，缺失所有要点组"
+      ],
+      "answer": "B",
+      "reason": "规范化使前两个字符与全角字母匹配，第二组命中保存。每个组只需一个词命中，三组中只缺回滚。"
+    },
+    {
+      "id": "MR2",
+      "symbols": [
+        "workbench/monitor/backend/swe_api.py:ToolCounts"
+      ],
+      "question": "假定所有字段都已通过基本类型检查。检索计数为 4，阅读计数为 3，另外三个类别都为 0。哪些整数总调用数能通过此模型的最终校验？",
+      "options": [
+        "仅 7",
+        "仅 4",
+        "3 到 7，含两端",
+        "4 到 7，含两端"
+      ],
+      "answer": "D",
+      "reason": "最大分类数为 4，分类之和为 7，两个不等号都允许等号。"
+    },
+    {
+      "id": "MR3",
+      "symbols": [
+        "workbench/monitor/backend/json_body.py:read_json_body"
+      ],
+      "question": "请求体上限为 8 字节。前两个数据块各有 4 字节，合起来已是无效的 JSON，后面还有一个 1 字节的数据块。假定读取没有异常，调用会如何结束？",
+      "options": [
+        "读到第三块时抛出 413，未开始解码",
+        "读到第二块时抛出 413，因为恰好达到上限",
+        "读到第二块时抛出 422，因为前八字节不是合法文本",
+        "先解码全部九字节，再由模型校验抛出 422"
+      ],
+      "answer": "A",
+      "reason": "循环在追加每块前以严格大于判断长度，达到八字节仍可继续。第三块导致超限，解析步骤尚未运行。"
+    },
+    {
+      "id": "MR4",
+      "symbols": [
+        "workbench/evaluation/quiz_models.py:Run"
+      ],
+      "question": "某份答卷有一道带要点的开放题和一道无要点题。开放题原回答为「保存 成功」，评审只覆盖这道题，引用证据为「保存成功」。若题号、时间和所有其余字段均有效，最终校验会怎样？",
+      "options": [
+        "通过，证据会先消除全部空白",
+        "拒绝，因为评审还必须覆盖无要点题",
+        "拒绝，因为证据并非原回答的连续子串",
+        "通过，因为只要评审题号集合正确就不再比较证据"
+      ],
+      "answer": "C",
+      "reason": "评审题号只需覆盖有要点的题，但证据检查直接在原回答中查找子串，不移除空格。"
+    }
+  ]
+}

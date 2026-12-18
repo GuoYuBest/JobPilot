@@ -7,8 +7,8 @@ from threading import Event
 
 import pytest
 
-from core.development.event_stream import _MAX_EVENT_BYTES, read_event_stream
-from core.logger import get_request_id, request_context
+from workbench.logger import get_request_id, request_context
+from workbench.models.event_stream import _MAX_EVENT_BYTES, read_event_stream
 
 
 def test_stream_delivers_before_child_exit_and_keeps_request_id() -> None:

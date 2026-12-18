@@ -1,0 +1,942 @@
+"""工作台角色与 SWE 的临时 App Server 会话。单次提交，通知只在内存中转换。"""
+
+import json
+import logging
+import os
+import subprocess
+from collections import deque
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory, gettempdir
+from time import monotonic, sleep
+from typing import Any
+
+from workbench.agents import ROLE_REGISTRY, Role
+from workbench.logger import get_request_id, is_request_tracked, log_event
+from workbench.logger.codex_events import CodexEvents
+from workbench.logger.swe_usage import TOOL_TYPES, TurnMeter
+from workbench.tools import agent_tools, tool_cache
+from workbench.tools.file_snapshot import read_snapshot
+from workbench.tools.tool_reply import decode_reply
+from workbench.workflow.intent.task_state import MonitoringInterruptedError
+
+from .event_stream import READ_SIZE, EventLines
+
+type _Object = dict[str, Any]
+
+_READ_WINDOW_SECONDS = 0.040
+_WARM_TOOL_FLAGS = ("--disable", "shell_tool")
+
+_PROFILES = {
+    "read-only": (":read-only", "readOnly"),
+    "workspace-write": (":workspace", "workspaceWrite"),
+}
+_FIELDS = {
+    "inputTokens": "input_tokens",
+    "outputTokens": "output_tokens",
+    "cachedInputTokens": "cached_input_tokens",
+    "reasoningOutputTokens": "reasoning_output_tokens",
+}
+
+
+def _check_tool_outcome(name: str, reply: _Object) -> None:
+    """确定的工具错误可交还角色处置。异常或未知回执不再交给模型猜测或重发。"""
+    if agent_tools.must_stop(name, reply):
+        raise MonitoringInterruptedError("工具异常或回执无法核实，已停止调度")
+
+
+def _encode(**message: object) -> bytes:
+    return json.dumps(message, ensure_ascii=False).encode() + b"\n"
+
+
+def _is_full_read(name: str, result: _Object) -> bool:
+    """只为较长的完整正文保留复用提示，空、截断及未知返回原样传递。"""
+    try:
+        body = decode_reply(name, result)
+    except ValueError:
+        return False
+    return body.status == "ok" and not body.truncated and len(body.text) >= 128
+
+
+class _Session:
+    def __init__(
+        self,
+        command: list[str],
+        cwd: Path,
+        prompt: bytes,
+        events: CodexEvents,
+        meter: TurnMeter,
+        shared: str = "",
+        *,
+        standard_tools: bool = False,
+        evaluation: bool = True,
+        is_parent: bool = False,
+    ) -> None:
+        # 只消费宿主 codex_command 生成的参数，拒绝不认识的新开关。
+        if (
+            command[1:6] != ["exec", "--ephemeral", "--json", "--color", "never"]
+            or command[-1] != "-"
+        ):
+            raise ValueError("不支持的 SWE 入口")
+        self.command = command
+        self.args = [command[0], "app-server", "--stdio"]
+        self.is_parent = is_parent
+        self.parent_ready = False
+        self.parent_id = ""
+        self.resume_source = False
+        self.history_path: Path | None = None
+        options: dict[str, str] = {}
+        for flag, value in zip(command[6:-1:2], command[7:-1:2], strict=True):
+            if flag in ("-c", "--disable") or (flag, value) == ("--enable", "compress_skill_paths"):
+                self.args.extend((flag, value))
+            elif (
+                flag in ("--cd", "--sandbox", "--model", "--output-last-message", "--output-schema")
+                and flag not in options
+            ):
+                options[flag] = value
+            else:
+                raise ValueError("不支持的 SWE 参数")
+        self.cwd = cwd
+        self.evaluation = evaluation
+        self.model = options.get("--model")
+        if evaluation and not self.model:
+            raise ValueError("评测必须指定模型")
+        self.profile, self.sandbox = _PROFILES[options["--sandbox"]]
+        if Path(options["--cd"]) != cwd or f'default_permissions="{self.profile}"' not in self.args:
+            raise ValueError("评测副本或权限不一致")
+        self.can_write = self.profile == ":workspace"
+        self.request_id = get_request_id()
+        self.tools: list[dict[str, object]] = []
+        if standard_tools is True and isinstance(events.role, Role):
+            if self.can_write and not ROLE_REGISTRY[events.role].can_execute:
+                raise ValueError("角色与工具权限不符")
+            self.tools = agent_tools.tool_specs(self.can_write, role=events.role)
+        self.tool_names = {
+            tool["name"]
+            for group in self.tools
+            if group.get("name") == "jobpilot" and isinstance(entries := group.get("tools"), list)
+            for tool in entries
+        }
+        self.active_calls: dict[str, tuple[str, object]] = {}
+        self.call_ids: set[str] = set()
+        self.requests: set[int | str] = set()
+        self.queued_reads: dict[str, int | str] = {}
+        self._sent_reads: dict[str, _Object] = {}
+        self._confirmed_reads: deque[_Object] = deque(maxlen=16)
+        self.flush_at = 0.0
+        self.started = 0.0
+        self.timeout: int | None = None
+        self.output = (
+            Path(options["--output-last-message"]) if "--output-last-message" in options else None
+        )
+        text = prompt.decode()
+        if is_parent and (not evaluation or self.can_write or self.tools or not shared):
+            raise ValueError("无效的公共父会话")
+        if not text.startswith(shared) or (text == shared) != is_parent:
+            raise ValueError("评测输入分段不匹配")
+        self.shared = shared
+        self.turn: _Object = {
+            "input": [{"type": "text", "text": text[len(shared) :], "text_elements": []}],
+        }
+        if evaluation:
+            self.turn["effort"] = "low"
+        if not is_parent and "--output-schema" in options:
+            self.turn["outputSchema"] = json.loads(Path(options["--output-schema"]).read_bytes())
+        self.events = events
+        self.meter = meter
+        self.thread_id = ""
+        self.turn_id = ""
+        self.reply = ""
+        self.usage: _Object = {}
+        self.previous_turn = ""
+        self.previous_usage: _Object = {}
+        self.entries: deque[bytes] = deque()
+        self.lines = EventLines(self.entries.append)
+        self.items: dict[str, int] = {}
+        self.pending_id = 1
+        self.pending = _encode(
+            id=1,
+            method="initialize",
+            params={
+                "clientInfo": {"name": "jobpilot", "version": "1"},
+                "capabilities": {"experimentalApi": True},
+            },
+        )
+
+    def _start_turn(self, number: int) -> None:
+        if self.parent_id and not is_request_tracked(self.request_id):
+            raise MonitoringInterruptedError("分叉会话握手后监测已中断")
+        self.pending = _encode(
+            id=number, method="turn/start", params=dict(self.turn, threadId=self.thread_id)
+        )
+        self.pending_id = number
+
+    def inherit_usage(self, previous: "_Session") -> None:
+        """续接和已完成轮次的分叉都从上一轮累计值开始计量。"""
+        self.meter.resume_from(previous.meter)
+        self.previous_turn = previous.turn_id
+        # 规划拆解可能是预热后的第三轮，上一轮报告只含本轮增量。
+        self.previous_usage = {
+            key: value + previous.previous_usage.get(key, 0)
+            for key, value in previous.usage.items()
+        }
+
+    def continue_planning(self, previous: "_Session") -> None:
+        self.inherit_usage(previous)
+        self.thread_id = previous.thread_id
+        self.call_ids = previous.call_ids
+        self.requests = previous.requests
+        self.entries, self.lines = previous.entries, previous.lines
+        self._start_turn(5)
+
+    def _respond(self, message: _Object) -> None:
+        if (
+            type(message.get("id")) is not int
+            or message.get("id") != self.pending_id
+            or "error" in message
+            or self.pending_id == 0
+            or "method" in message
+            or not isinstance(message.get("result"), dict)
+        ):
+            raise ValueError("评测协议请求或应答异常")
+        result = message["result"]
+        if self.pending_id == 1:
+            options: _Object = {}
+            method = "thread/start"
+            if self.parent_id:
+                method = "thread/fork"
+                options.update(
+                    threadId=self.parent_id, path=str(self.history_path), excludeTurns=True
+                )
+            elif self.is_parent:
+                options.update(historyMode="legacy", dynamicTools=agent_tools.fork_tool_specs())
+            elif self.tools:
+                options["dynamicTools"] = self.tools
+            if self.resume_source:
+                source = _SOURCE.get()
+                if (
+                    source is None
+                    or not self.parent_id
+                    or self.is_parent
+                    or self.can_write
+                    or self.tools
+                    or not self.evaluation
+                    or not source.matches(self)
+                    or source.thread_id != self.parent_id
+                    or source.history != self.history_path
+                ):
+                    raise ValueError("预热来源未核实")
+                method = "thread/resume"
+            else:
+                options["ephemeral"] = not self.is_parent
+            self.pending = _encode(method="initialized") + _encode(
+                id=2,
+                method=method,
+                params={
+                    **({"model": self.model} if self.model else {}),
+                    **options,
+                    "cwd": str(self.cwd),
+                    "approvalPolicy": "never",
+                    "permissions": self.profile,
+                },
+            )
+            self.pending_id = 2
+        elif self.pending_id == 2:
+            sandbox = result["sandbox"]
+            expected_ephemeral = not (self.is_parent or self.resume_source)
+            if (
+                result["activePermissionProfile"]["id"] != self.profile
+                or result["approvalPolicy"] != "never"
+                or result["thread"]["ephemeral"] is not expected_ephemeral
+                or Path(result["cwd"]) != self.cwd
+                or [Path(p) for p in result["runtimeWorkspaceRoots"]] != [self.cwd]
+                or not isinstance(result["model"], str)
+                or not result["model"].strip()
+                or (self.model is not None and result["model"] != self.model)
+                or (self.evaluation and result["reasoningEffort"] != "low")
+                or sandbox["type"] != self.sandbox
+                or sandbox.get("networkAccess", False) is not False
+                or sandbox.get("writableRoots")
+            ):
+                raise ValueError("无法确认副本、模型或权限隔离")
+            self.thread_id = result["thread"]["id"]
+            if not isinstance(self.thread_id, str) or not self.thread_id:
+                raise ValueError("缺少评测会话编号")
+            if self.is_parent:
+                if result["thread"]["historyMode"] != "legacy":
+                    raise ValueError("无效的公共父会话")
+                self.history_path = Path(result["thread"]["path"])
+            else:
+                if self.resume_source:
+                    if (
+                        self.thread_id != self.parent_id
+                        or result["thread"]["historyMode"] != "legacy"
+                        or not self.history_path
+                        or not self.history_path.samefile(result["thread"]["path"])
+                    ):
+                        raise ValueError("预热回执与公共历史不符")
+                elif self.parent_id and (
+                    self.thread_id == self.parent_id
+                    or result["thread"]["forkedFromId"] != self.parent_id
+                    or result["thread"]["path"] is not None
+                ):
+                    raise ValueError("分叉来源或临时状态不匹配")
+                self.events.handle_line(_encode(type="thread.started"))
+            if self.shared and not self.parent_id:
+                # 以独立用户消息传递资料，不提升为 developer 权限，不发起额外推理。
+                item = dict(
+                    type="message", role="user", content=[dict(type="input_text", text=self.shared)]
+                )
+                self.pending = _encode(
+                    id=4,
+                    method="thread/inject_items",
+                    params=dict(threadId=self.thread_id, items=[item]),
+                )
+                self.pending_id = 4
+            else:
+                self._start_turn(3)
+        elif self.pending_id == 4:
+            if result:
+                raise ValueError("公共资料注入回执异常")
+            if self.is_parent:
+                self.pending_id = 0
+                self.parent_ready = True
+            else:
+                self._start_turn(3)
+        else:
+            self._check_turn(result["turn"]["id"])
+            self.pending_id = 0
+
+    def _check_turn(self, turn_id: str) -> None:
+        if (
+            not isinstance(turn_id, str)
+            or not turn_id.strip()
+            or turn_id == self.previous_turn
+            or (self.turn_id and self.turn_id != turn_id)
+        ):
+            raise ValueError("评测轮次不匹配")
+        self.turn_id = turn_id
+
+    def _item(self, method: str, item: _Object) -> None:
+        kind = item["type"]
+        if (
+            method == "item/completed"
+            and kind == "agentMessage"
+            and item.get("phase") in ("final_answer", None)
+        ):
+            self.reply = item["text"]
+        if kind not in TOOL_TYPES:
+            return
+        # 沿用现有 CLI 的事件字段及脱敏工具分类，不持久化原始工具调用。
+        key = item.get("id")
+        index = (
+            self.items.setdefault(key, len(self.items))
+            if isinstance(key, str) and key.strip()
+            else None
+        )
+        translated = dict(
+            item,
+            type=TOOL_TYPES[kind],
+            id=f"item_{index}" if index is not None else None,
+            exit_code=item.get("exitCode"),
+            aggregated_output=item.get("aggregatedOutput"),
+        )
+        self.events.handle_line(_encode(type=method.replace("/", "."), item=translated))
+
+    def receive(self, line: bytes) -> None:
+        message = json.loads(line)
+        if message.get("method") == "item/tool/call":
+            self._call_tool(message)
+            return
+        if "id" in message:
+            self._respond(message)
+            return
+        method = message["method"]
+        params = message.get("params", {})
+        if not self.thread_id or params.get("threadId") != self.thread_id:
+            return
+        if method == "model/rerouted":
+            raise ValueError("评测模型发生改派")
+        if (self.pending_id == 4 or self.is_parent) and method in (
+            "turn/started",
+            "turn/completed",
+            "item/started",
+            "item/completed",
+            "thread/tokenUsage/updated",
+        ):
+            raise ValueError("公共资料确认前收到意外事件")
+        if method in ("turn/started", "turn/completed"):
+            self._check_turn(params["turn"]["id"])
+        elif params.get("turnId") or (
+            self.previous_turn
+            and method in ("thread/tokenUsage/updated", "item/started", "item/completed")
+        ):
+            self._check_turn(params.get("turnId", ""))
+        if method in ("thread/tokenUsage/updated", "item/started", "item/completed"):
+            if method.startswith("item/") and params["item"].get("type") in (
+                "fileChange",
+                "commandExecution",
+            ):
+                self.flush_reads()
+                self._forget_reads()
+            if (
+                method.startswith("item/")
+                and params["item"].get("type") == "dynamicToolCall"
+                and params["item"].get("namespace") == "jobpilot"
+            ):
+                if self.parent_id:
+                    item = params["item"]
+                    item["tool"], item["arguments"] = agent_tools.resolve_fork_tool(
+                        item["tool"], item["arguments"], self.tool_names
+                    )
+                self._track_call(params, method == "item/completed")
+            self.meter.observe(method, params)
+        elif method == "item/commandExecution/terminalInteraction" and params.get("turnId"):
+            # 已核实线程与轮次。只转交通知类型，终端输入和进程标识不进入计量或日志。
+            self.meter.observe(method, {})
+        if method == "turn/started":
+            self.events.handle_line(_encode(type="turn.started"))
+        elif method in ("item/started", "item/completed"):
+            self._item(method, params["item"])
+        elif method == "thread/tokenUsage/updated":
+            usage = params.get("tokenUsage")
+            total = usage.get("total") if isinstance(usage, dict) else None
+            self.usage = {}
+            if (
+                isinstance(total, dict)
+                and all(
+                    type(total.get(k)) is int and 0 <= total[k] < 2**63
+                    for k in ("inputTokens", "cachedInputTokens", "outputTokens")
+                )
+                and total["inputTokens"] > 0
+                and total["cachedInputTokens"] <= total["inputTokens"]
+            ):
+                self.usage = {
+                    snake: total[key] - self.previous_usage.get(snake, 0)
+                    for key, snake in _FIELDS.items()
+                    if type(total.get(key)) is int
+                    and (not self.previous_turn or snake in self.previous_usage)
+                }
+        elif method == "turn/completed":
+            if self.active_calls:
+                raise ValueError("动态工具缺少完成事件")
+            if self.pending_id or params["turn"]["status"] != "completed":
+                self.events.handle_line(_encode(type="turn.failed"))
+                raise RuntimeError("Codex 本轮失败")
+            if self.previous_turn and (
+                not self.meter.is_complete
+                or not self.usage
+                or any(v < 0 for v in self.usage.values())
+            ):
+                raise ValueError("续接轮次用量无法核实")
+            if not self.meter.is_complete:
+                self.usage = {}
+            elif self.meter.cache_write_input_tokens is not None:
+                self.usage["cache_write_input_tokens"] = self.meter.cache_write_input_tokens
+            self.events.handle_line(_encode(type="turn.completed", usage=self.usage))
+        elif method == "error":
+            if params.get("willRetry") is False:
+                self.events.handle_line(_encode(type="turn.failed"))
+                raise RuntimeError("Codex 本轮失败")
+            self.events.handle_line(_encode(type="error"))
+
+    def _track_call(self, params: _Object, completed: bool) -> None:
+        item = params["item"]
+        call_id = item["id"]
+        signature = (item["tool"], item["arguments"])
+        if (
+            self.pending_id
+            or not self.turn_id
+            or params.get("turnId") != self.turn_id
+            or self.events.has_completed
+            or not isinstance(call_id, str)
+            or not call_id.strip()
+            or item["tool"] not in self.tool_names
+        ):
+            raise ValueError("动态工具事件不匹配")
+        if completed:
+            if (
+                call_id not in self.call_ids
+                or call_id in self.queued_reads
+                or self.active_calls.get(call_id) != signature
+            ):
+                raise ValueError("动态工具回执不匹配")
+            sent = self._sent_reads.pop(call_id, None)
+            if (
+                sent is not None
+                and item.get("status") == "completed"
+                and item.get("success") is True
+                and item.get("error") is None
+                and item.get("contentItems") == sent["contentItems"]
+                and not any(sent is reply for reply in self._confirmed_reads)
+            ):
+                self._confirmed_reads.append(sent)
+            del self.active_calls[call_id]
+        elif call_id in self.active_calls or call_id in self.call_ids or call_id in self.items:
+            raise ValueError("动态工具编号重复")
+        else:
+            self.active_calls[call_id] = signature
+
+    def _call_tool(self, message: _Object) -> None:
+        params = message.get("params")
+        request_id = message.get("id")
+        if (
+            not self.tools
+            or self.pending_id
+            or not self.thread_id
+            or not self.turn_id
+            or self.events.has_completed
+            or self.events.has_failed
+            or "result" in message
+            or "error" in message
+            or not isinstance(request_id, int | str)
+            or isinstance(request_id, bool)
+            or (isinstance(request_id, str) and not request_id.strip())
+            or request_id in self.requests
+            or not isinstance(params, dict)
+            or params.get("threadId") != self.thread_id
+            or params.get("turnId") != self.turn_id
+            or params.get("namespace") != "jobpilot"
+            or "arguments" not in params
+        ):
+            raise ValueError("工具调用身份或阶段不符")
+        call_id = params.get("callId")
+        name = params.get("tool")
+        if self.parent_id:
+            name, params["arguments"] = agent_tools.resolve_fork_tool(
+                name, params["arguments"], self.tool_names
+            )
+        if (
+            not isinstance(call_id, str)
+            or call_id in self.call_ids
+            or not isinstance(name, str)
+            or self.active_calls.get(call_id) != (name, params["arguments"])
+        ):
+            raise ValueError("工具未授权或调用编号重复")
+        self.requests.add(request_id)
+        self.call_ids.add(call_id)
+        if not agent_tools.is_verification(name):
+            self._guard_tools()
+            if not self.queued_reads:
+                self.flush_at = monotonic() + _READ_WINDOW_SECONDS
+            self.queued_reads[call_id] = request_id
+            if len(self.queued_reads) >= agent_tools.MAX_READ_BATCH_SIZE:
+                self.flush_reads()
+            return
+        # 验证可能改变文件，先完成此前的只读批次，再独立核验授权和监测。
+        self.flush_reads()
+        self._forget_reads()
+        self._guard_tools()
+        result = agent_tools.call_tool(
+            self.args[0],
+            self.cwd,
+            self.can_write,
+            name,
+            params["arguments"],
+            guard=self._guard_tools,
+        )
+        self._guard_tools()
+        _check_tool_outcome(name, result)
+        self.pending += _encode(id=request_id, result=result)
+
+    def check_timeout(self) -> None:
+        if self.timeout is not None and monotonic() - self.started >= self.timeout:
+            raise subprocess.TimeoutExpired("codex", self.timeout)
+
+    def _guard_tools(self) -> None:
+        self.check_timeout()
+        if not is_request_tracked(self.request_id):
+            raise MonitoringInterruptedError("动态工具调用监测已中断")
+
+    def _forget_reads(self) -> None:
+        self._sent_reads.clear()
+        self._confirmed_reads.clear()
+
+    def flush_reads(self) -> None:
+        if not self.queued_reads:
+            return
+        self._guard_tools()
+        batch, self.queued_reads = self.queued_reads, {}
+        calls = [self.active_calls[key] for key in batch]
+        results = agent_tools.call_read_batch(self.args[0], self.cwd, calls)
+        self._guard_tools()
+        if (
+            not isinstance(results, list)
+            or len(results) != len(batch)
+            or any(
+                not isinstance(result, dict)
+                or type(result.get("success")) is not bool
+                or not isinstance(result.get("contentItems"), list)
+                for result in results
+            )
+        ):
+            raise ValueError("只读批次回执不完整")
+        for (name, _), reply in zip(calls, results, strict=True):
+            _check_tool_outcome(name, reply)
+        # 只有只读沙箱重新核实命中时，call_read_batch 才返回同一缓存对象。
+        # 保留未命中的已确认正文，丢弃未确认记录。命中即消费，下一次可取回全文。
+        previous = tuple(self._confirmed_reads)
+        self._forget_reads()
+        cache = tool_cache.current_cache()
+        if cache:
+            self._confirmed_reads.extend(
+                reply for reply in previous if not any(reply is result for result in results)
+            )
+            for i, (call_id, result) in enumerate(zip(batch, results, strict=True)):
+                if not any(result is reply for _, reply in cache.values()):
+                    continue
+                if any(result is reply for reply in previous):
+                    results[i] = agent_tools.repeated_read_reply()
+                elif _is_full_read(calls[i][0], result):
+                    self._sent_reads[call_id] = result
+        # 仅合并沙箱开销。协议应答、完成事件和计量仍按原始调用独立关联。
+        self.pending += b"".join(
+            _encode(id=rpc_id, result=result)
+            for rpc_id, result in zip(batch.values(), results, strict=True)
+        )
+
+
+def _exchange(
+    child: subprocess.Popen[bytes], session: _Session, warning_seconds: int, timeout: int | None
+) -> None:
+    source, target = child.stdout, child.stdin
+    if source is None or target is None:
+        raise OSError("缺少执行管道")
+    os.set_blocking(source.fileno(), False)
+    os.set_blocking(target.fileno(), False)
+    entries, lines = session.entries, session.lines
+    session.started = last = monotonic()
+    session.timeout = timeout
+    has_warned = False
+    while not session.events.has_completed and not session.parent_ready:
+        session.check_timeout()
+        chunk = source.read(READ_SIZE)
+        if chunk:
+            lines.feed(chunk)
+            if lines.has_dropped_lines:
+                raise OSError("评测协议存在缺失事件")
+            while entries:
+                session.receive(entries.popleft())
+                if session.events.has_failed:
+                    raise RuntimeError("Codex 本轮失败")
+            last = monotonic()
+            has_warned = False
+        elif chunk == b"" or child.poll() is not None:
+            raise OSError("执行通道提前关闭")
+        elif not has_warned and (silent := monotonic() - last) >= warning_seconds:
+            log_event(
+                "execution.silent",
+                "执行暂无新事件，继续观察",
+                role=session.events.role,
+                level=logging.WARNING,
+                elapsed_ms=round(silent * 1000, 2),
+            )
+            has_warned = True
+        # 以首条请求定时，后续通知不断到达也不能延后本批的处理。
+        if session.queued_reads and monotonic() >= session.flush_at:
+            session.flush_reads()
+        if session.pending:
+            written = target.write(session.pending)
+            if written:
+                session.pending = session.pending[written:]
+                continue
+        if not chunk:
+            sleep(0.02)
+
+
+def _finish(child: subprocess.Popen[bytes]) -> None:
+    if child.stdin is not None:
+        child.stdin.close()
+    # 已收到 turn/completed。继续排空非阻塞管道，防止退出通知占满管道卡住子进程。
+    deadline = monotonic() + 60
+    while child.poll() is None:
+        if monotonic() >= deadline:
+            raise subprocess.TimeoutExpired("codex", 60)
+        if child.stdout is None or not child.stdout.read(READ_SIZE):
+            sleep(0.02)
+    if child.returncode != 0:
+        raise subprocess.CalledProcessError(child.returncode, "codex")
+
+
+@dataclass(frozen=True)
+class PlanningStep:
+    request_id: str
+    phase: str
+    input_tokens: int
+    budget_tokens: int
+
+
+@dataclass(repr=False)
+class _PendingPlan:
+    step: PlanningStep
+    session: _Session
+    child: subprocess.Popen[bytes]
+    resources: ExitStack
+
+    def can_continue(self, session: _Session, step: PlanningStep) -> bool:
+        previous = self.session
+        used = previous.meter.context_tokens
+        return (
+            step.phase == "breakdown"
+            and self.step.request_id == step.request_id
+            and session.cwd == previous.cwd
+            and session.model == previous.model
+            and session.args == previous.args
+            and session.tools == previous.tools
+            and session.shared == previous.shared
+            and used is not None
+            and used + step.input_tokens <= min(step.budget_tokens, self.step.budget_tokens)
+        )
+
+
+_PLANS: ContextVar[list[_PendingPlan] | None] = ContextVar("swe_plans", default=None)
+
+
+@contextmanager
+def planning_session() -> Iterator[None]:
+    """同一评测副本仅允许相邻两次只读规划接续，不持久化会话。"""
+    plans: list[_PendingPlan] = []
+    token = _PLANS.set(plans)
+    try:
+        yield
+    finally:
+        _PLANS.reset(token)
+        if plans:
+            pending = plans.pop()
+            with pending.resources:
+                _finish(pending.child)
+
+
+def _kill_if_running(child: subprocess.Popen[bytes]) -> None:
+    if child.poll() is None:
+        child.kill()
+
+
+@dataclass(repr=False)
+class _ForkSource:
+    home: Path
+    warm: bool = False
+    baseline: _Session | None = None
+    thread_id: str = ""
+    history: Path | None = None
+    digest: bytes = b""
+    identity: tuple[str, Path, str | None, str] | None = None
+
+    def matches(self, session: _Session) -> bool:
+        return (
+            self.identity == (session.request_id, session.cwd, session.model, session.shared)
+            and self.history is not None
+            and bool(self.thread_id)
+            and sha256(read_snapshot(self.history, 4 * 1024**2)).digest() == self.digest
+            and is_request_tracked(session.request_id)
+        )
+
+
+_SOURCE: ContextVar[_ForkSource | None] = ContextVar("swe_fork", default=None)
+
+
+def fork_enabled() -> bool:
+    return _SOURCE.get() is not None
+
+
+def warm_fork_enabled() -> bool:
+    """整个预热评测期间均为真，包括已完成父轮的子角色。"""
+    source = _SOURCE.get()
+    return source is not None and source.warm
+
+
+def needs_warmup() -> bool:
+    source = _SOURCE.get()
+    return source is not None and source.warm and source.baseline is None
+
+
+@contextmanager
+def fork_session(*, warm: bool = False) -> Iterator[Path]:
+    """一个评测请求只创建一个只读父线程。目录和模型登录环境分开。"""
+    if fork_enabled():
+        raise ValueError("禁止嵌套分叉试验")
+    base = Path(gettempdir()).resolve() / "JobPilot"
+    base.mkdir(exist_ok=True)
+    if base.resolve() != base:
+        raise OSError("临时目录被重定向")
+    with TemporaryDirectory(dir=base, prefix="fork-") as home:
+        token = _SOURCE.set(_ForkSource(Path(home), warm=warm))
+        try:
+            yield Path(home)
+        finally:
+            _SOURCE.reset(token)
+
+
+def _open_child(
+    stack: ExitStack, session: _Session, env: dict[str, str]
+) -> subprocess.Popen[bytes]:
+    child = stack.enter_context(
+        subprocess.Popen(
+            session.args,
+            cwd=session.cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+            shell=False,
+        )
+    )
+    stack.callback(_kill_if_running, child)
+    return child
+
+
+def prepare_fork(session: _Session, warning_seconds: int, timeout: int | None) -> None:
+    """父进程只接受初始化和公共消息注入。退出后按固定路径、摘要和请求绑定子线程。"""
+    source = _SOURCE.get()
+    if (
+        source is None
+        or not session.evaluation
+        or not session.shared
+        or (not session.tools and not session.resume_source)
+        or not session.request_id
+        or not is_request_tracked(session.request_id)
+    ):
+        raise ValueError("分叉缺少评测请求、公共资料或授权工具")
+    identity = (session.request_id, session.cwd, session.model, session.shared)
+    if source.identity is None:
+        if session.can_write or (
+            session.events.role is not Role.PROJECT_MANAGER
+            and not (session.resume_source and session.events.role is None)
+        ):
+            raise ValueError("分叉必须从只读规划开始")
+        source.identity = identity
+        parent = _Session(
+            session.command,
+            session.cwd,
+            session.shared.encode(),
+            CodexEvents(None),
+            TurnMeter(),
+            session.shared,
+            is_parent=True,
+        )
+        # 父线程不登录、不发起模型轮次，不继承用户配置、凭据或桌面会话。
+        env = {
+            key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR") if key in os.environ
+        }
+        home = str(source.home)
+        env.update(CODEX_HOME=home, USERPROFILE=home, HOME=home)
+        for option in (
+            'cli_auth_credentials_store="file"',
+            "analytics.enabled=false",
+            "check_for_update_on_startup=false",
+        ):
+            parent.args.extend(["-c", option])
+        with ExitStack() as stack:
+            child = _open_child(stack, parent, env)
+            _exchange(child, parent, warning_seconds, timeout)
+            _finish(child)
+        history = parent.history_path
+        if not parent.parent_ready or not history or not history.is_relative_to(source.home):
+            raise ValueError("公共父会话没有有效历史")
+        raw = read_snapshot(history, 4 * 1024**2)
+        first, *_, last = raw.splitlines()
+        header, tail = json.loads(first), json.loads(last)
+        if (
+            header["type"] != "session_meta"
+            or header["payload"]["id"] != parent.thread_id
+            or tail["type"] != "response_item"
+            or tail["payload"]["type"] != "message"
+            or tail["payload"]["role"] != "user"
+            or tail["payload"]["content"] != [{"type": "input_text", "text": session.shared}]
+        ):
+            raise ValueError("公共历史与已核验资料不符")
+        source.thread_id, source.history = parent.thread_id, history
+        source.digest = sha256(raw).digest()
+    if not source.matches(session):
+        raise ValueError("分叉请求或公共历史已变化")
+    session.parent_id, session.history_path = source.thread_id, source.history
+
+
+def run_metered(
+    command: list[str],
+    *,
+    prompt: bytes,
+    cwd: Path,
+    env: dict[str, str],
+    events: CodexEvents,
+    warning_seconds: int,
+    timeout: int | None,
+    meter: TurnMeter,
+    shared: str = "",
+    planning: PlanningStep | None = None,
+    standard_tools: bool = False,
+    evaluation: bool = True,
+) -> None:
+    """单次发送。仅只读需求分析可将已完成的临时线程交给同请求的计划拆分。"""
+    try:
+        session = _Session(
+            command,
+            cwd,
+            prompt,
+            events,
+            meter,
+            shared,
+            standard_tools=standard_tools,
+            evaluation=evaluation,
+        )
+        plans = _PLANS.get() if evaluation else None
+        source = _SOURCE.get() if evaluation and events.role is not None else None
+        if source is not None:
+            if source.warm and source.baseline is None:
+                raise ValueError("公共预热尚未完成")
+            if source.warm:
+                # 沿用只读父轮的原生工具声明，避免 CLI 追加整段 Code Mode 定义。
+                # 子角色仍保留原生补丁、标准验证、各自的沙箱和工具白名单。
+                session.args.extend(_WARM_TOOL_FLAGS)
+            prepare_fork(session, warning_seconds, timeout)
+        if planning and (
+            not evaluation
+            or events.role is not Role.PROJECT_MANAGER
+            or meter.role != Role.PROJECT_MANAGER.value
+            or session.profile != ":read-only"
+            or not shared
+            or not planning.request_id
+            or timeout is None
+        ):
+            raise ValueError("只读规划身份或权限不符")
+        previous = plans.pop() if plans else None
+        with ExitStack() as stack:
+            if previous:
+                stack.enter_context(previous.resources)
+            if previous and planning and previous.can_continue(session, planning):
+                child = previous.child
+                session.continue_planning(previous.session)
+            else:
+                if previous:
+                    _finish(previous.child)
+                    stack.close()
+                if source is not None and source.baseline is not None:
+                    session.inherit_usage(source.baseline)
+                child = _open_child(stack, session, env)
+            _exchange(child, session, warning_seconds, timeout)
+            if (
+                plans is not None
+                and planning
+                and planning.phase == "document"
+                and meter.context_tokens is not None
+                and session.reply.strip()
+                and session.usage
+                and session.turn_id
+                and not events.has_failed
+            ):
+                if child.poll() is not None:
+                    raise OSError("规划通道提前关闭")
+                plans.append(_PendingPlan(planning, session, child, stack.pop_all()))
+            else:
+                _finish(child)
+        if session.output is not None:
+            with session.output.open("x", encoding="utf8") as fp:
+                fp.write(session.reply)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, RecursionError):
+        log_event("stream.failed", "执行通道中断", role=events.role, level=logging.ERROR)
+        raise MonitoringInterruptedError("执行通道中断") from None

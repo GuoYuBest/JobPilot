@@ -6,9 +6,10 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.runnables.config import set_config_context
 
-from core.roles import ProjectContext, Role, get_agent
-from core.roles.project_context import load_project_context
-from core.roles.project_ranking import retrieval_session
+from workbench.agents import Role
+from workbench.agents.role_agents import get_agent
+from workbench.context.project_context import ProjectContext, load_project_context
+from workbench.retrieval.project_ranking import retrieval_session
 
 
 def test_role_defaults_and_explicit_document_selection(tmp_path: Path) -> None:
@@ -73,7 +74,7 @@ def test_redirected_module_document_is_rejected(tmp_path: Path) -> None:
 def test_invalid_project_documents_never_reach_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("core.roles.role_agents._agents", {})
+    monkeypatch.setattr("workbench.agents.role_agents._agents", {})
     model = FakeListChatModel(responses=["无调用预期"])
     agent = get_agent(Role.CODE_REVIEWER, model)
     rules = tmp_path / "AGENTS.md"
@@ -353,11 +354,11 @@ def test_retriever_does_not_export_query_or_sections_to_outer_callbacks(tmp_path
 def workbench_root(tmp_path: Path) -> Path:
     (tmp_path / "AGENTS.md").write_bytes("项目规则\n## 通用约束\n完整保留".encode())
     (tmp_path / "ARCHITECTURE.md").write_text("业务根架构", encoding="utf-8")
-    for module in ("backend", "frontend", "tests", "core"):
+    for module in ("backend", "frontend", "tests", "workbench"):
         (tmp_path / module).mkdir()
     for module in ("backend", "frontend"):
         (tmp_path / module / "README.md").write_text(f"业务模块 {module}", encoding="utf-8")
-    (tmp_path / "core/ARCHITECTURE.md").write_text("工作台专用架构", encoding="utf-8")
+    (tmp_path / "workbench/ARCHITECTURE.md").write_text("工作台专用架构", encoding="utf-8")
     (tmp_path / "tests/acceptance.md").write_text(
         "# 验收\n业务总览\n## 岗位收集\n| J01 | 业务验收 |\n"
         "## 工作台质量评测\n| Q01 | 虚构质量用例 |\n### 子场景\n保留子场景\n"
@@ -388,7 +389,7 @@ def test_workbench_preserves_legacy_safety_and_rejects_unknown_rules(workbench_r
     )
     original = rules.read_bytes()
     docs = load_project_context(Role.PROJECT_MANAGER, context)
-    assert "开发前先读[工作台架构](core/ARCHITECTURE.md)" in docs
+    assert "开发前先读[工作台架构](workbench/ARCHITECTURE.md)" in docs
     assert "](ARCHITECTURE.md)" not in docs
     assert "对外提交或发送消息时，模型只能提供建议或草稿" in docs
     assert "用户明确选择并确认后，仅指定执行模块可对外提交或发送消息" in docs
@@ -407,7 +408,7 @@ def test_workbench_default_documents_follow_role(workbench_root: Path, role: Rol
     context = ProjectContext(root=workbench_root, workbench=True)
     docs = load_project_context(role, context)
     assert docs.startswith("【AGENTS.md】\n项目规则\n## 通用约束\n完整保留")
-    assert "【core/ARCHITECTURE.md】" in docs and "工作台专用架构" in docs
+    assert "【workbench/ARCHITECTURE.md】" in docs and "工作台专用架构" in docs
     assert "【ARCHITECTURE.md】" not in docs and "业务" not in docs
     needs_cases = role in (Role.PROJECT_MANAGER, Role.TEST_ENGINEER)
     assert ("【tests/acceptance.md】" in docs) == needs_cases
@@ -462,7 +463,7 @@ def test_workbench_loads_only_verified_test_topic(
     source = Path(__file__).with_name("README.md").read_text("utf-8")
     guide.write_text(source, encoding="utf-8", newline="\r\n")
     role = Role.TEST_ENGINEER
-    query = f"修改 core/monitor/backend/{module}.py，核对版本校验"
+    query = f"修改 workbench/monitor/backend/{module}.py，核对版本校验"
     with retrieval_session(query, "static"):
         focused = load_project_context(role, context, query=query)
         for marker in (
@@ -494,14 +495,14 @@ def test_workbench_loads_only_verified_test_topic(
     guide.write_text(source, encoding="utf-8")
     for mode, other in (
         ("rules", "，检查监测"),
-        ("static", "，修改 core/monitor/backend/evaluation.py"),
+        ("static", "，修改 workbench/evaluation/evaluation.py"),
     ):
         with retrieval_session(query + other, mode):
             assert unrelated in load_project_context(role, context, query=query + other)
 
 
 def test_workbench_missing_architecture_and_untrusted_sections(workbench_root: Path) -> None:
-    (workbench_root / "core/ARCHITECTURE.md").unlink()
+    (workbench_root / "workbench/ARCHITECTURE.md").unlink()
     (workbench_root / "tests/README.md").write_text("未分章的业务说明", encoding="utf-8")
     (workbench_root / "tests/acceptance.md").write_text(
         "# 验收\n## 工作台质量评测扩展\n业务场景\n## 岗位收集\n### 工作台质量评测\n业务子节\n",
@@ -521,7 +522,7 @@ def test_workbench_missing_architecture_and_untrusted_sections(workbench_root: P
 
 
 def test_workbench_explicit_core_and_single_allowed_section(workbench_root: Path) -> None:
-    module = workbench_root / "core/monitor"
+    module = workbench_root / "workbench/monitor"
     module.mkdir()
     (module / "README.md").write_text("已选模块", encoding="utf-8")
     (workbench_root / "tests/acceptance.md").write_text(
@@ -530,17 +531,17 @@ def test_workbench_explicit_core_and_single_allowed_section(workbench_root: Path
     context = ProjectContext(
         root=workbench_root,
         workbench=True,
-        modules=("core/monitor",),
+        modules=("workbench/monitor",),
         include_architecture=False,
         include_acceptance=True,
     )
     docs = load_project_context(Role.CODE_REVIEWER, context)
-    assert "【core/monitor/README.md】" in docs and "已选模块" in docs
+    assert "【workbench/monitor/README.md】" in docs and "已选模块" in docs
     assert "单节质量用例" in docs and "业务" not in docs and "专用架构" not in docs
 
 
 @pytest.mark.parametrize(
-    "module", ["backend", "frontend", "tests", "core-extra", "core/../backend"]
+    "module", ["backend", "frontend", "tests", "workbench-extra", "workbench/../backend"]
 )
 def test_workbench_forbids_non_core_modules(workbench_root: Path, module: str) -> None:
     with pytest.raises(ValueError):

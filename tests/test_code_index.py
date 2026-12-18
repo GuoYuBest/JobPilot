@@ -2,7 +2,7 @@
 
 import pytest
 
-from core.roles.code_index import Symbol, parse_symbols
+from workbench.retrieval.code_index import Symbol, parse_symbols
 
 
 def test_source_ranges_and_cards_never_require_imports() -> None:

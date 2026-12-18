@@ -6,11 +6,11 @@ from unittest.mock import patch
 
 import pytest
 
-from core.development.source_context import build_source_context
-from core.roles.code_search import code_guidance
-from core.roles.project_ranking import retrieval_session
+from workbench.context.source_context import build_source_context
+from workbench.retrieval.code_search import code_guidance
+from workbench.retrieval.project_ranking import retrieval_session
 
-_PATH = "core/monitor/backend/invoice.py"
+_PATH = "workbench/monitor/backend/invoice.py"
 _QUERY = f"修改 {_PATH} 中的 calculate_total，保留原有校验。"
 _CODE = (
     "def adjust(value):\n    return value + 1\n\n"
@@ -36,7 +36,7 @@ def repo(tmp_path: Path) -> Path:
 def test_snapshot_is_scoped_sanitized_and_refreshed(repo: Path) -> None:
     with (
         retrieval_session(_QUERY, "gemma_code"),
-        patch("core.roles.code_search.select_candidates", return_value=(1,)) as select,
+        patch("workbench.retrieval.code_search.select_candidates", return_value=(1,)) as select,
     ):
         assert "return adjust" not in (code_guidance(repo, "task") or "")
         text = build_source_context(repo, "task")
@@ -91,7 +91,7 @@ def test_plan_uses_coverage_and_never_opens_handoff_paths(repo: Path) -> None:
         assert code_guidance(repo, "task")
         text = build_source_context(repo, "task", locations=locations)
         assert "inspect_code读2，非Python无行号3" in text and "frontend" not in text
-    with patch("core.development.source_context.require_source", side_effect=AssertionError):
+    with patch("workbench.context.source_context.require_source", side_effect=AssertionError):
         hint = build_source_context(repo, "review", locations=locations)
         assert "inspect_code读1,2" in hint and _PATH not in hint
 
@@ -170,7 +170,8 @@ def test_no_cross_phase_or_disallowed_excerpts(repo: Path) -> None:
 
 
 def test_excerpts_obey_tool_scope_and_total_limit(repo: Path) -> None:
-    hidden = "core/monitor/swe_checks.py"
+    hidden = "workbench/evaluation/swe_checks.py.txt"
+    (repo / hidden).parent.mkdir(parents=True)
     (repo / hidden).write_text(_CODE, encoding="utf8")
     subprocess.run(["git", "add", hidden], cwd=repo, check=True)
     with retrieval_session(_QUERY.replace(_PATH, hidden), "static"):

@@ -9,7 +9,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
-from core.roles import semantic_rank as ranking
+from workbench.retrieval import semantic_rank as ranking
 
 _QUERY = "private-query"
 _DOC = "src/private-doc.py"

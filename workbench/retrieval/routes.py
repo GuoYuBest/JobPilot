@@ -7,7 +7,7 @@ from dataclasses import replace
 
 from starlette.routing import PARAM_REGEX, compile_path
 
-from core.roles.code_index import Symbol, _bindings, _references
+from workbench.retrieval.code_index import Symbol, _bindings, _references
 
 _METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "TRACE")
 _PATH = r"[a-zA-Z0-9_~./{}:-]+"
@@ -88,11 +88,7 @@ def _methods(call: ast.Call, method: str) -> list[str]:
         return ["GET"]
     if not isinstance(methods, ast.List | ast.Tuple | ast.Set):
         return []
-    return [
-        v.upper()
-        for item in methods.elts
-        if (v := _value(item, {})) and v.upper() in _METHODS
-    ]
+    return [v.upper() for item in methods.elts if (v := _value(item, {})) and v.upper() in _METHODS]
 
 
 class RouteIndex:
@@ -300,7 +296,9 @@ class RouteIndex:
                     direct.update(matches)
             if links:
                 symbol = symbols[key]
-                symbols[key] = replace(symbol, refs=symbol.refs | links, calls=symbol.calls | direct)
+                symbols[key] = replace(
+                    symbol, refs=symbol.refs | links, calls=symbol.calls | direct
+                )
         self._nested.clear()
 
     def resolve(self, method: str, path: str) -> list[str]:

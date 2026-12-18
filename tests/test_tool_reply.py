@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
-from core.development import agent_tools, tool_cache
-from core.development.tool_reply import TEXT_LIMIT, decode_reply, parse_replies
+from workbench.tools import agent_tools, tool_cache
+from workbench.tools.tool_reply import TEXT_LIMIT, decode_reply, parse_replies
 
 
 def _parse(raw: bytes, *jobs: dict[str, Any]) -> list[dict[str, Any]]:

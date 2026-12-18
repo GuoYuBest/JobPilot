@@ -8,11 +8,11 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from core.development.swe_usage import TurnMeter, measure_trial, start_meter
-from core.logger.command_labels import parse_command
-from core.logger.tool_names import TOOL_SUBTYPES
-from core.monitor.backend.swe_api import REPORT_NAME, Outcome, SweReport, read_swe
-from core.monitor.swe_trial import TrialReceipt, _record_stages
+from workbench.evaluation.swe_trial import TrialReceipt, _record_stages
+from workbench.logger.command_labels import parse_command
+from workbench.logger.swe_usage import TurnMeter, measure_trial, start_meter
+from workbench.logger.tool_names import TOOL_SUBTYPES
+from workbench.monitor.backend.swe_api import REPORT_NAME, Outcome, SweReport, read_swe
 
 
 def _report(meter: TurnMeter, inputs: int, cached: int, outputs: int) -> None:
@@ -583,7 +583,7 @@ def test_response_tools_follow_start_despite_late_parallel_completion(
     tmp_path: Path, role: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now = 0
-    monkeypatch.setattr("core.development.swe_usage.perf_counter_ns", lambda: now)
+    monkeypatch.setattr("workbench.logger.swe_usage.perf_counter_ns", lambda: now)
     meter = TurnMeter(role)
     command = dict(id="private-id", type="commandExecution", command="rg private-arg")
     edit = dict(id="private-edit", type="fileChange", changes=[{"diff": "private-diff"}])
@@ -836,7 +836,7 @@ def test_preserve_trace_before_subtypes_when_receipt_is_full(
     original = _receipt()
     _record_stages(original, [meter], tmp_path)
     limit = len(original.model_dump_json().encode()) - 1
-    monkeypatch.setattr("core.monitor.swe_trial.RECEIPT_BYTES", limit)
+    monkeypatch.setattr("workbench.evaluation.swe_trial.RECEIPT_BYTES", limit)
     smaller = _receipt()
     _record_stages(smaller, [meter], tmp_path)
     assert smaller.tool_trace and smaller.tool_trace[0].responses[0].tools[0].subtypes is None

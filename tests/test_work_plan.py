@@ -5,10 +5,10 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from core.intent import RequirementDocument, TaskBreakdown
-from core.intent.execution_report import DevelopmentHandoff, ExecutionReport
-from core.intent.plan_execution import _execution_document
-from core.intent.work_plan import RequirementAnalysis
+from workbench.workflow.intent import RequirementDocument, TaskBreakdown
+from workbench.workflow.intent.execution_report import DevelopmentHandoff, ExecutionReport
+from workbench.workflow.intent.plan_execution import _execution_document
+from workbench.workflow.intent.work_plan import RequirementAnalysis
 
 _TASK: dict[str, object] = {
     "title": "检查演示页面",

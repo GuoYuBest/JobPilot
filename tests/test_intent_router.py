@@ -13,12 +13,13 @@ from langchain_core.language_models.fake_chat_models import (
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from backend.config import DevelopmentLogSettings
-from core.intent import get_router
-from core.intent.intent_recognition import IntentDecision
-from core.intent.plan_execution import _next_step
-from core.intent.task_state import TaskState
-from core.logger import configure_llm_logging, shutdown_llm_logging
-from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, ProjectContext, Role
+from workbench.agents import ROLE_PROMPTS, ROLE_REGISTRY, Role
+from workbench.context.project_context import ProjectContext
+from workbench.logger import configure_llm_logging, shutdown_llm_logging
+from workbench.workflow.intent import get_router
+from workbench.workflow.intent.intent_recognition import IntentDecision
+from workbench.workflow.intent.plan_execution import _next_step
+from workbench.workflow.intent.task_state import TaskState
 
 _BACKEND = ("backend_developer", "backend")
 _FRONTEND = ("frontend_developer", "frontend")
@@ -38,8 +39,8 @@ def _decision(intent: str, *targets: tuple[str, str], question: str | None = Non
 
 @pytest.fixture(autouse=True)
 def _isolate_services(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("core.intent.intent_router._router", None)
-    monkeypatch.setattr("core.roles.role_agents._agents", {})
+    monkeypatch.setattr("workbench.workflow.intent.intent_router._router", None)
+    monkeypatch.setattr("workbench.agents.role_agents._agents", {})
 
 
 @pytest.fixture

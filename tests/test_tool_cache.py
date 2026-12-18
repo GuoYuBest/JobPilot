@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
-from core.development import agent_tools, tool_cache
-from core.roles import Role
+from workbench.agents import Role
+from workbench.tools import agent_tools, tool_cache
 
 
 @pytest.fixture

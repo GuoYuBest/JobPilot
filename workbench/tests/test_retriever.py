@@ -8,13 +8,13 @@ from unittest.mock import patch
 import pytest
 from pydantic import ValidationError
 
-from core.development import retrieval_scope
-from core.development.source_context import build_source_context
-from core.roles import Role
-from core.roles.project_ranking import retrieval_session
+from workbench.agents import Role
+from workbench.context.source_context import build_source_context
 from workbench.models.gemma import GemmaSession
 from workbench.retrieval import CodeRetriever, RetrievalRequest
+from workbench.retrieval.project_ranking import retrieval_session
 from workbench.retrieval.query import can_discover
+from workbench.tools import retrieval_scope
 
 _SOURCE = {
     "core/cards.py": 'def charge():\n    """扣款登记"""\n    return "private-source"',

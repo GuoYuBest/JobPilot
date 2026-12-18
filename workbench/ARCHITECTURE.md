@@ -1,21 +1,20 @@
-# 工作台目录架构
+# 工作台架构
 
-[目录导航](README.md) · [现行架构](../core/ARCHITECTURE.md) · [项目规则](../AGENTS.md)
+[工作台目录](README.md) · [项目规则](../AGENTS.md) · [验收清单](../tests/acceptance.md)
 
-## 目标分工
+## 模块职责
 
-[工作流](workflow/README.md)按宿主核准的任务范围安排[角色](agents/README.md)。角色启动前，[代码检索](retrieval/README.md)提供候选位置和缺口，[任务上下文](context/README.md)按权限、版本和预算选择可用资料。角色需要补查时，通过[工具](tools/README.md)核验当前源码。
+[工作流](workflow/README.md)管理请求、计划、执行和恢复。[意图路由](workflow/intent/README.md)按[角色注册表](agents/README.md#角色注册)选择职责，模型只能建议分工。角色通过 LangChain 组装项目规则、相关资料和本轮任务。宿主核验单次授权，历史消息、项目资料和模型输出均不能扩大权限。
 
-[模型接入](models/README.md)统一对接供应商。[配置](config/README.md)提供经校验的运行参数，[开发日志](logger/README.md)按请求记录脱敏事件。[监测台](monitor/README.md)展示执行过程和[评测](evaluation/README.md)结果。人工决策由后端在原任务上核验。
+[监测台](monitor/README.md)在桌面浏览器中通过同源接口读取任务、事件和评测报告，以请求编号关联流程、角色和工具记录。刷新页面不会触发角色执行。人工答复、确认和取消通过[决策接口](monitor/backend/README.md#原任务人工决策)提交，后端核验原任务编号、版本和状态。[评测模块](evaluation/README.md)负责题库、执行与判分，隐藏检查和参考答案不进入开发角色的输入。
 
-## 与现有实现的关系
+## 开发流程与权限
 
-- 新增工作台能力优先放入本目录。求职业务继续使用根目录的 `backend/` 和 `frontend/`。
-- 迁移时按模块核对现有调用方、权限范围、测试和启动入口，复用已有实现，避免新旧两套逻辑同时维护。
-- 当前运行入口、配置和工具的文件访问范围保持不变。新增目录本身不授予工作台读取或修改其中内容的权限。
+1. 开发入口接收本轮原话和必要上文，默认只读。开发请求由项目经理先只读核实需求，再按验收条件拆分任务。
+2. [工具宿主](tools/README.md)在授权清单内准备源码快照。[代码检索](retrieval/README.md)定位实现、接口、直接调用方和相关测试。结果带有范围和信息缺口，角色须按权限核实。文件内容变更后重新定位。
+3. [任务上下文](context/README.md)按会话与角色隔离项目资料和交接记录，在调用[模型](models/README.md)前核对预算。模型可以在授权范围内请求工具，宿主负责校验参数、执行和核对回执。
+4. 开发角色按依赖执行并自检。全部开发项完成后，测试工程师独立验证，通过后由审查员只读复核。返修后重新测试和审查。回执和修复上限见[自动开发流程](workflow/intent/README.md#自动开发流程)。
 
-## 已接入的代码检索
+## 运行与恢复
 
-[标准工具宿主](../core/development/retrieval_scope.py)负责文件授权、快照核对与调度内复用。[检索模块](retrieval/README.md)仅处理传入的源码快照。它复用 Python 静态索引、排序和本机模型客户端，用宿主 TypeScript 编译器解析前端快照，按 HTTP 方法与路径关联处理器、调用方和相关测试。角色收到坐标、接口与待核实项，点名 Python 文件时保留[原定位流程](../core/roles/code_search.py)的有限片段。
-
-[pytest 与 mypy 配置](../pyproject.toml)和 [Ruff 检查命令](../tests/README.md)覆盖新目录。[标准工具](../core/development/tool_scope.py)仍按原清单读取项目，未向角色开放 `workbench/` 中的实现、题库或答案。
+各模块共用[开发配置](config/README.md)。[任务库](workflow/README.md#原任务恢复)保存计划、进度和回执。[开发日志](logger/README.md)独立记录阶段、耗时和结果，不记录原始输入输出。监测中断或执行结果无法确认时停止调度，保留已有证据，禁止自动重跑。恢复时核对原任务、当前版本和授权。

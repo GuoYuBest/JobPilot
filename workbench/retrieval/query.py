@@ -2,7 +2,7 @@
 
 import re
 
-from core.roles.code_search import _LIST_HEADER, _NO_EXCERPTS, _READ_LIMIT, _RESTRICTED
+from workbench.retrieval.code_search import _LIST_HEADER, _NO_EXCERPTS, _READ_LIMIT, _RESTRICTED
 
 from .routes import route_mentions, strip_routes
 
@@ -10,7 +10,7 @@ SOURCE_PATH = re.compile(
     r"(?<![\w./:\\-])(?:[\w-]+/)*[\w.-]+\.(?:py|tsx?)(?![\w./\\-])", re.ASCII | re.I
 )
 _WORKBENCH_PATH = re.compile(
-    r"(?:core/monitor/frontend/src/(?:[\w-]+/)*)?[\w.-]+\.tsx?|core/(?:\w+/)*\w+\.py",
+    r"(?:(?:core|workbench)/monitor/frontend/src/(?:[\w-]+/)*)?[\w.-]+\.tsx?|(?:core|workbench)/(?:\w+/)*\w+\.py",
     re.ASCII,
 )
 
@@ -23,7 +23,7 @@ _CODE_TASK = re.compile(
 _NARROW = re.compile(
     r"[/\\]|\.(?:pyi?|tsx?|jsx?|md|json|css|html|toml|ya?ml|txt|sql|vue)(?![a-z0-9_])|"
     r"只|仅|限|范围|排除|忽略|除[^。\n]*外|以外|之外|授权|无权|不(?!兼容)|无需|别|勿|避免|"
-    r"跳过[^，。；\n]*(?:测试|目录|文件|模块|源码|代码|路径|tests?|core)|"
+    r"跳过[^，。；\n]*(?:测试|目录|文件|模块|源码|代码|路径|tests?|core|workbench)|"
     r"\b(?:only|exclude|except|skip|never|no|not|without|avoid|limit|restricted|omit)\b",
     re.I,
 )

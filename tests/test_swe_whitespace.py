@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 import pytest
 
-from core.monitor import swe_dataset
-from core.monitor.swe_dataset import command
+from workbench.evaluation import swe_dataset
+from workbench.evaluation.swe_dataset import command
 
 
 @pytest.fixture

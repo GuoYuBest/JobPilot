@@ -10,20 +10,20 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.config import DevelopmentLogSettings, DevelopmentSettings
-from core.development import (
+from workbench.agents import Role
+from workbench.logger import shutdown_llm_logging
+from workbench.monitor.backend.monitor_api import create_app
+from workbench.workflow.entry import (
     ChatRequest,
     DevelopmentTask,
     TaskDecision,
     decide_development_task,
     get_development_task,
 )
-from core.development.task_store import TaskConflictError, TaskSession, open_task_store
-from core.intent import RequirementDocument, TaskBreakdown, WorkTask
-from core.intent.intent_recognition import IntentDecision, Target
-from core.intent.task_state import TaskCancelledError
-from core.logger import shutdown_llm_logging
-from core.monitor.backend import create_app
-from core.roles import Role
+from workbench.workflow.intent import RequirementDocument, TaskBreakdown, WorkTask
+from workbench.workflow.intent.intent_recognition import IntentDecision, Target
+from workbench.workflow.intent.task_state import TaskCancelledError
+from workbench.workflow.task_store import TaskConflictError, TaskSession, open_task_store
 
 _ORIGIN = "http://127.0.0.1:8765"
 _SITE = {"Sec-Fetch-Site": "same-origin"}
@@ -39,8 +39,10 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClie
     )
     service = Mock(side_effect=AssertionError("不应启动模型"))
     monkeypatch.setattr("backend.config._development", settings)
-    monkeypatch.setattr("core.development._get_service", service)
-    monkeypatch.setattr("core.development.task_store._get_task_path", lambda: tmp_path / "test.db")
+    monkeypatch.setattr("workbench.workflow.entry._get_service", service)
+    monkeypatch.setattr(
+        "workbench.workflow.task_store._get_task_path", lambda: tmp_path / "test.db"
+    )
     monkeypatch.delenv("JOBPILOT_CODEX_CHILD", raising=False)
     try:
         with TestClient(create_app(tmp_path), base_url=_ORIGIN) as monitor:
@@ -407,7 +409,7 @@ def test_summary_list_is_private_and_tolerates_one_bad_task(
     broken = _waiting_session().task
     other = uuid4().hex
     monkeypatch.setattr(
-        "core.monitor.backend.task_api.read_request_summaries",
+        "workbench.monitor.backend.task_api.read_request_summaries",
         lambda: {planned.request_id: "先前摘要", other: "讨论方案"},
     )
     with open_task_store() as db:

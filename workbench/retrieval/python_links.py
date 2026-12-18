@@ -4,7 +4,7 @@ import ast
 from collections import defaultdict
 from dataclasses import replace
 
-from core.roles.code_index import Symbol, _bindings, _local_names
+from workbench.retrieval.code_index import Symbol, _bindings, _local_names
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _BASES = {

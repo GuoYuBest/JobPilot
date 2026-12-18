@@ -11,12 +11,12 @@ from fastapi.testclient import TestClient
 from starlette.types import Message, Scope
 
 from backend.config import DevelopmentLogSettings, DevelopmentSettings
-from core.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
-from core.logger.codex_events import CodexEvents
-from core.monitor.backend import create_app
-from core.monitor.backend.event_feed import EventFeed, iter_history
-from core.monitor.backend.monitor_events import MonitorEvent
-from core.roles import Role
+from workbench.agents import Role
+from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
+from workbench.logger.codex_events import CodexEvents
+from workbench.monitor.backend.event_feed import EventFeed, iter_history
+from workbench.monitor.backend.monitor_api import create_app
+from workbench.monitor.backend.monitor_events import MonitorEvent
 
 _ORIGIN = "http://127.0.0.1:8765"
 
@@ -107,7 +107,7 @@ def test_reads_configured_development_log(tmp_path: Path) -> None:
         with request_context("task-5"):
             log_event("agent.created", "PRIVATE", role=Role.TEST_ENGINEER, stage="agent")
         with patch(
-            "core.monitor.backend.monitor_api.get_development_settings", return_value=settings
+            "workbench.monitor.backend.monitor_api.get_development_settings", return_value=settings
         ):
             app = create_app(static_directory=tmp_path / "dist")
         with TestClient(app, base_url=_ORIGIN) as client:
@@ -436,7 +436,9 @@ def test_feed_handles_partial_lines_reconnection_and_rotation(tmp_path: Path) ->
     feed = EventFeed(tmp_path)
     first = feed.read()
     assert first and first[1] == "snapshot"
-    with patch("core.monitor.backend.event_feed._LogFile.read_from", side_effect=AssertionError):
+    with patch(
+        "workbench.monitor.backend.event_feed._LogFile.read_from", side_effect=AssertionError
+    ):
         assert feed.read(first[0]) is None
     with active.open("ab") as file:
         file.write(_line("request.finished")[:-1])
@@ -488,7 +490,7 @@ def test_sse_snapshot_append_and_disconnect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_server: bool
 ) -> None:
     # 直接驱动 ASGI，避免普通测试客户端等到无限事件流结束才交付数据。
-    monkeypatch.setattr("core.monitor.backend.monitor_api._POLL_SECONDS", 0.01)
+    monkeypatch.setattr("workbench.monitor.backend.monitor_api._POLL_SECONDS", 0.01)
     shutting_down = asyncio.Event()
     app = create_app(tmp_path, tmp_path / "dist", should_stop=shutting_down.is_set)
     active = tmp_path / "llm.jsonl"

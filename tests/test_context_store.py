@@ -13,24 +13,26 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.config import DevelopmentLogSettings
-from core.development import ChatRequest, DevelopmentTask, get_development_task
-from core.development.context_store import (
+from workbench.agents import Role
+from workbench.context.context_store import (
     ContextMessage,
     ContextStore,
     ContextSummary,
     ContextUsage,
     get_context_session_id,
 )
-from core.development.task_store import TaskConflictError, TaskSession, open_task_store
-from core.intent.task_state import TaskPersistenceError
-from core.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
-from core.monitor.backend import create_app
-from core.roles import Role
+from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
+from workbench.monitor.backend.monitor_api import create_app
+from workbench.workflow.entry import ChatRequest, DevelopmentTask, get_development_task
+from workbench.workflow.intent.task_state import TaskPersistenceError
+from workbench.workflow.task_store import TaskConflictError, TaskSession, open_task_store
 
 
 @pytest.fixture
 def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ContextStore:
-    monkeypatch.setattr("core.development.task_store._get_task_path", lambda: tmp_path / "tasks.db")
+    monkeypatch.setattr(
+        "workbench.workflow.task_store._get_task_path", lambda: tmp_path / "tasks.db"
+    )
     return ContextStore(session_id="demo-session")
 
 
@@ -156,7 +158,9 @@ def test_reject_cross_session_links_and_workspace_reuse(
     with pytest.raises(TaskConflictError):
         other.record_usage(_usage(), summary_ids=[first.summary_id])
     assert other.list_messages() == (same_text,) and other.get_summary() is None
-    monkeypatch.setattr("core.development.task_store._get_task_path", lambda: tmp_path / "other.db")
+    monkeypatch.setattr(
+        "workbench.workflow.task_store._get_task_path", lambda: tmp_path / "other.db"
+    )
     assert store.list_messages() == () and store.get_summary() is None
     assert get_context_session_id(message.request_id) is None
     assert store.summaries_for_call(usage.call_id) == ()
@@ -197,8 +201,8 @@ def test_process_exit_during_source_insert_keeps_last_version(
             """import os, sys
 from pathlib import Path
 from unittest.mock import patch
-from core.development import task_store
-from core.development.context_store import ContextStore
+from workbench.workflow import task_store
+from workbench.context.context_store import ContextStore
 with patch.object(task_store, '_get_task_path', return_value=Path(sys.argv[1])):
     store = ContextStore(session_id=sys.argv[2])
     first = store.get_summary()

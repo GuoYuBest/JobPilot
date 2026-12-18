@@ -8,11 +8,11 @@ JobPilot 是面向个人求职者的 Web 项目。前端使用 TypeScript，后�
 
 开发前请阅读[项目规则](AGENTS.md)。[frontend/](frontend/README.md) 存放 TypeScript 前端代码，[backend/](backend/README.md) 存放 Python 后端代码。[设计文档](docs/README.md)记录业务约束，[测试目录](tests/README.md)说明如何验证。
 
-[core/](core/README.md) 提供五个 [LangChain 开发 Agent](core/roles/README.md)。[开发入口](core/development/README.md)复用本机已登录的 Codex CLI，先[识别意图](core/intent/README.md)，再由匹配的角色调用 Codex。模型默认跟随本机设置，开发配置与求职业务模型分开。
+[workbench/](workbench/README.md) 提供五个 [LangChain 开发 Agent](workbench/agents/README.md)。[开发入口](workbench/workflow/README.md)复用本机已登录的 Codex CLI，先[识别意图](workbench/workflow/intent/README.md)，再由匹配的角色调用 Codex。模型默认跟随本机设置，开发配置与求职业务模型分开。
 
 工作台建设期间，所有项目开发由 Codex 直接完成，原生子 Agent 按需协作。[自动分派](backend/config/README.md#开发专用-codex)已关闭。工作台完成后按用户指示切换，详见[项目规则](AGENTS.md#开发-agent-入口)。
 
-[Agent 监测台](core/monitor/README.md)提供本地 Web 页面，能查看意图识别、角色创建与复用、Codex 工具调用及最终结果。服务支持在[原任务下补充、确认及取消](core/monitor/backend/README.md#原任务人工决策)。按说明首次构建后，运行 `uv run --locked python -m core.monitor`，访问 [127.0.0.1:8765](http://127.0.0.1:8765/)。
+[Agent 监测台](workbench/monitor/README.md)提供本地 Web 页面，能查看意图识别、角色创建与复用、Codex 工具调用及最终结果。服务支持在[原任务下补充、确认及取消](workbench/monitor/backend/README.md#原任务人工决策)。按说明首次构建后，运行 `uv run --locked python -m workbench.monitor`，访问 [127.0.0.1:8765](http://127.0.0.1:8765/)。
 
 ## 从岗位到投递
 
@@ -37,7 +37,7 @@ JobPilot 是面向个人求职者的 Web 项目。前端使用 TypeScript，后�
 | 文档 | 解决的问题 |
 | --- | --- |
 | [系统架构](ARCHITECTURE.md) | 前后端如何分工，哪些模块能调用模型或访问平台 |
-| [工作台模块](workbench/README.md) | [代码检索](workbench/retrieval/README.md)如何定位实现和关联测试，如何运行[仓库评测集](workbench/evaluation/README.md)。运行入口仍在 [core/](core/README.md) |
+| [工作台模块](workbench/README.md) | [代码检索](workbench/retrieval/README.md)如何定位实现和关联测试，如何运行[仓库评测集](workbench/evaluation/README.md)。启动方式见[工作流](workbench/workflow/README.md) |
 | [岗位收集](docs/01-job-collection.md) | 如何找全、去重、更新和识别不确定信息 |
 | [问候词生成](docs/02-greeting-generation.md) | 如何选择项目证据、生成多份草稿并控制发送 |
 | [一键投递](docs/03-one-click-apply.md) | 一次点击做哪些事，失败或卡住时如何恢复 |

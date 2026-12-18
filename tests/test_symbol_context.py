@@ -7,12 +7,12 @@ from unittest.mock import patch
 
 import pytest
 
-from core.development import source_tools
-from core.development.agent_tools import _execute, _result
-from core.development.symbol_context import search_symbol_context
-from core.development.tool_reply import decode_reply
-from core.development.tool_scope import ToolError, read_text, source_scope
-from core.roles.code_index import parse_symbols
+from workbench.retrieval.code_index import parse_symbols
+from workbench.tools import source_tools
+from workbench.tools.agent_tools import _execute, _result
+from workbench.tools.symbol_context import search_symbol_context
+from workbench.tools.tool_reply import decode_reply
+from workbench.tools.tool_scope import ToolError, read_text, source_scope
 
 
 @pytest.fixture
@@ -25,8 +25,8 @@ def repo(tmp_path: Path) -> Path:
         ),
         "core/client.py": "from .ledger import Ledger\ncharge = Ledger.debit(2)\n",
         "tests/test_ledger.py": "def test_debit():\n    assert Ledger.debit(3) == -3\n",
-        "core/monitor/swe_checks.py": "debit = 'hidden'\n",
-        "core/README.md": "debit = 'doc'\n",
+        "workbench/evaluation/swe_checks.py.txt": "debit = 'hidden'\n",
+        "workbench/README.md": "debit = 'doc'\n",
         "core/credentials.py": "debit = 'blocked'\n",
         "uv.lock": "debit = 'locked'\n",
     }
@@ -63,7 +63,12 @@ def test_lookup_does_not_extend_scope_from_imports_or_unrelated_files(repo: Path
         assert "core/ledger.py" not in result and "tests/test_ledger.py" in result
         assert search_symbol_context(repo, "unused") == ""
         assert search_symbol_context(repo, "debit", "missing.py") == ""
-        for path in ("../outside", "uv.lock", r".\uv.lock", "core/monitor/swe_checks.py"):
+        for path in (
+            "../outside",
+            "uv.lock",
+            r".\uv.lock",
+            "workbench/evaluation/swe_checks.py.txt",
+        ):
             with pytest.raises(ToolError):
                 search_symbol_context(repo, "debit", ["core", path])
         for term in ("", "debit(", "debit\n", "Ledger.debit", "class", "x" * 513):

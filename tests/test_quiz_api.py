@@ -16,8 +16,9 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from core.monitor.backend import create_app, quiz_store
-from core.monitor.backend.quiz_models import (
+from workbench.evaluation import quiz_store
+from workbench.evaluation.install_datasets import install_datasets
+from workbench.evaluation.quiz_models import (
     Comparison,
     Dataset,
     JudgeGrade,
@@ -27,8 +28,8 @@ from core.monitor.backend.quiz_models import (
     Result,
     Run,
 )
-from core.monitor.backend.quiz_store import ActiveRun, RunHistory
-from core.monitor.install_datasets import install_datasets
+from workbench.evaluation.quiz_store import ActiveRun, RunHistory
+from workbench.monitor.backend.monitor_api import create_app
 
 _ORIGIN = "http://127.0.0.1:8765"
 _HEADERS = {"Sec-Fetch-Site": "same-origin", "Origin": _ORIGIN}
@@ -37,7 +38,7 @@ _PREVIEW = "/api/datasets/preview"
 _RUNS = "/api/quiz-runs"
 _DELETE = "/api/quiz-comparisons/delete"
 _REQUEST = {"bank_id": "test", "revision": 1}
-_RUNNER = "core.monitor.quiz_eval.evaluate_dataset"
+_RUNNER = "workbench.evaluation.quiz_eval.evaluate_dataset"
 
 
 def _library() -> Library:
@@ -185,9 +186,9 @@ def test_size_invalid_update_and_corrupt_storage(
     bad["banks"][0]["questions"] *= 2
     assert client.post(_BANK, json=bad).status_code == 422
     assert client.get(_BANK).json() == before
-    monkeypatch.setattr("core.monitor.backend.quiz_api._MAX_FILE", 10)
+    monkeypatch.setattr("workbench.monitor.backend.quiz_api._MAX_FILE", 10)
     assert client.post(_PREVIEW, json={"format": "json", "text": "中" * 4}).status_code == 413
-    monkeypatch.setattr("core.monitor.backend.quiz_api._MAX_BODY", 4)
+    monkeypatch.setattr("workbench.monitor.backend.quiz_api._MAX_BODY", 4)
     assert client.post(_RUNS, json=_REQUEST).status_code == 413
     (tmp_path / "quiz.sqlite3").write_bytes(b"invalid-db-data-and-private-material")
     reply = client.get(_BANK)

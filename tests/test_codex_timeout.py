@@ -11,9 +11,9 @@ from langchain_core.messages import HumanMessage
 from langchain_core.runnables.config import set_config_context
 
 from backend.config import DevelopmentLogSettings, DevelopmentSettings
-from core.development.codex_model import CHILD_MARKER, CodexChatModel
-from core.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
-from core.roles import Role
+from workbench.agents import Role
+from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
+from workbench.models.codex_model import CHILD_MARKER, CodexChatModel
 
 
 @pytest.fixture
@@ -55,9 +55,9 @@ def test_timeout_follows_current_write_permission(
     )
     model = CodexChatModel(settings=settings, role=role, cache=False)
     with (
-        patch("core.development.codex_model.shutil.which", return_value=sys.executable),
-        patch("core.development.codex_model.subprocess.run") as run,
-        patch("core.development.codex_model.run_execution") as execute,
+        patch("workbench.models.codex_model.shutil.which", return_value=sys.executable),
+        patch("workbench.models.codex_model.subprocess.run") as run,
+        patch("workbench.models.codex_model.run_execution") as execute,
         set_config_context(
             {
                 "configurable": {
@@ -94,8 +94,8 @@ def test_role_grant_without_matching_request_cannot_launch_cli(
     model = CodexChatModel(settings=DevelopmentSettings(enabled=True, allow_writes=True), role=role)
     config = {"jobpilot_execution_role": role, "jobpilot_request_id": supplied_id}
     with (
-        patch("core.development.codex_model.subprocess.run") as run,
-        patch("core.development.codex_model.run_execution") as execute,
+        patch("workbench.models.codex_model.subprocess.run") as run,
+        patch("workbench.models.codex_model.run_execution") as execute,
         set_config_context({"configurable": config}) as context,
         pytest.raises(RuntimeError, match="请求编号"),
     ):

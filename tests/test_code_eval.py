@@ -12,10 +12,18 @@ from pydantic import ValidationError
 
 from backend.config import get_assist_llm
 from backend.llm import LocalLlm
-from core.monitor import code_cases, code_eval
-from core.monitor.code_cases import BANKS, Bank, Reading, Search, Symbol, lexical_search, load_bank
-from core.monitor.code_eval import Choice, Prediction, Selection, _predict, score_batch
-from core.monitor.langsmith_eval import local_client
+from workbench.evaluation import code_cases, code_eval
+from workbench.evaluation.code_cases import (
+    BANKS,
+    Bank,
+    Reading,
+    Search,
+    Symbol,
+    lexical_search,
+    load_bank,
+)
+from workbench.evaluation.code_eval import Choice, Prediction, Selection, _predict, score_batch
+from workbench.evaluation.langsmith_eval import local_client
 
 
 @pytest.mark.parametrize("name", BANKS)
@@ -43,18 +51,23 @@ def test_ast_source_boundary_and_decorators(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(code_cases, "_ROOT", tmp_path)
-    (tmp_path / "core").mkdir()
-    (tmp_path / "core/example.py").write_text(
+    (tmp_path / "workbench").mkdir()
+    (tmp_path / "workbench/example.py").write_text(
         "class Record:\n    @property\n    def key(self):\n        return 1\n"
         "def duplicate(): pass\ndef duplicate(): pass\n",
         encoding="utf8",
     )
-    rows = code_cases._source_index("core/example.py")
-    assert set(rows) == {"core/example.py:Record.key", "core/example.py:Record"}
-    prop = rows["core/example.py:Record.key"]
+    rows = code_cases._source_index("workbench/example.py")
+    assert set(rows) == {"workbench/example.py:Record.key", "workbench/example.py:Record"}
+    prop = rows["workbench/example.py:Record.key"]
     assert (prop.start, prop.end) == (2, 4)
     assert "@property" in prop.code and "duplicate" not in prop.code
-    for invalid in ("../core/x.py", "core/../x.py", "core/example.txt", "D:/core/x.py"):
+    for invalid in (
+        "../workbench/x.py",
+        "workbench/../x.py",
+        "workbench/example.txt",
+        "D:/workbench/x.py",
+    ):
         with pytest.raises(ValueError):
             code_cases._source_index(invalid)
     with pytest.raises(ValueError):
@@ -64,7 +77,7 @@ def test_ast_source_boundary_and_decorators(
 def test_bank_rejects_unknown_answer_and_duplicate_ids() -> None:
     bank, _ = load_bank("monitor")
     for bad in (
-        bank.cases[0].model_copy(update={"expected": ["core/other.py:find"]}),
+        bank.cases[0].model_copy(update={"expected": ["workbench/other.py:find"]}),
         bank.cases[0].model_copy(update={"id": bank.reading[0].id}),
     ):
         with pytest.raises(ValidationError):
@@ -208,7 +221,10 @@ def test_static_cli_rejects_invalid_selection_without_publishing(
     ):
         code_eval.main()
     with (
-        patch("core.roles.code_search.rank_symbols", return_value=[Symbol("other", 1, 1, "", "")]),
+        patch(
+            "workbench.retrieval.code_search.rank_symbols",
+            return_value=[Symbol("other", 1, 1, "", "")],
+        ),
         pytest.raises(ValueError, match="未知的位置"),
     ):
         code_eval.main()

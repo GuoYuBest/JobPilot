@@ -11,7 +11,8 @@ from langsmith import Client
 from pydantic import ValidationError
 
 from backend.llm import LocalLlm
-from core.monitor.backend.quiz_models import (
+from workbench.evaluation.quiz_eval import evaluate_dataset
+from workbench.evaluation.quiz_models import (
     Comparison,
     Dataset,
     Question,
@@ -20,7 +21,6 @@ from core.monitor.backend.quiz_models import (
     normalized,
     score_answer,
 )
-from core.monitor.quiz_eval import evaluate_dataset
 
 
 def _sample() -> Dataset:
@@ -112,7 +112,9 @@ def test_only_questions_reach_model_and_no_telemetry(monkeypatch: pytest.MonkeyP
     bank = _sample()
     model = Mock(side_effect=["核对编号和时间。", "开发a组"])
     with (
-        patch("core.monitor.quiz_eval.open_llm", return_value=nullcontext(Mock(invoke=model))),
+        patch(
+            "workbench.evaluation.quiz_eval.open_llm", return_value=nullcontext(Mock(invoke=model))
+        ),
         patch("requests.sessions.Session.send", side_effect=AssertionError("HTTP")) as send,
         patch.object(socket.socket, "connect", side_effect=AssertionError("TCP")) as connect,
         patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS")) as resolve,
@@ -144,7 +146,7 @@ def test_local_comparison_overrides_only_model_and_keeps_defaults() -> None:
     original_model = settings.llm.model
     profile = Comparison(id="batch1", model="test:9b")
     with patch(
-        "core.monitor.quiz_eval.open_llm",
+        "workbench.evaluation.quiz_eval.open_llm",
         return_value=nullcontext(Mock(invoke=Mock(side_effect=["编号 时间", "开发 A 组"]))),
     ) as client:
         result = evaluate_dataset(_sample(), 2, Mock(), comparison=profile)

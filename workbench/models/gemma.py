@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from core.roles.query_features import extract_features, select_candidates
+from workbench.models.query_features import extract_features, select_candidates
 
 
 class GemmaSession:

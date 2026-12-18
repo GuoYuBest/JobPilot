@@ -10,18 +10,19 @@ import pytest
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
-from core.file_snapshot import read_snapshot
-from core.roles import ProjectContext, Role, code_search, role_agents
-from core.roles.code_index import parse_symbols
-from core.roles.code_search import (
+from workbench.agents import Role, role_agents
+from workbench.context.project_context import ProjectContext
+from workbench.retrieval import code_search
+from workbench.retrieval.code_index import parse_symbols
+from workbench.retrieval.code_search import (
     code_guidance,
-    current_candidates,
     current_source_plan,
     rank_symbols,
 )
-from core.roles.project_ranking import retrieval_session, select_sections
+from workbench.retrieval.project_ranking import retrieval_session, select_sections
+from workbench.tools.file_snapshot import read_snapshot
 
-_PATH = "core/monitor/backend/invoices.py"
+_PATH = "workbench/monitor/backend/invoices.py"
 _QUERY = f"修改 {_PATH}，核对 Invoice.amount"
 _SOURCE = "class Invoice:\n    def amount(self):\n        return 'private-source'\n"
 
@@ -40,7 +41,7 @@ def workspace(tmp_path: Path) -> Path:
 def test_static_ranking_dependency_overlap_and_missing() -> None:
     source = "from .total import compute as calc\n" + _SOURCE.replace("'private-source'", "calc()")
     symbols = list(parse_symbols(_PATH, source).values())
-    target = "core/monitor/backend/total.py"
+    target = "workbench/monitor/backend/total.py"
     symbols.extend(parse_symbols(target, "def compute(): return 0").values())
     for pool in (symbols, symbols[::-1]):
         assert [s.name for s in rank_symbols(_QUERY, pool)] == [
@@ -56,8 +57,8 @@ def test_static_refresh_and_isolation(workspace: Path) -> None:
     path = workspace / _PATH
     with (
         patch.object(code_search, "parse_symbols", wraps=parse_symbols) as parser,
-        patch("core.roles.project_ranking.extract_features", side_effect=AssertionError),
-        patch("core.roles.semantic_rank.open_ranker", side_effect=AssertionError),
+        patch("workbench.retrieval.project_ranking.extract_features", side_effect=AssertionError),
+        patch("workbench.retrieval.semantic_rank.open_ranker", side_effect=AssertionError),
         retrieval_session(_QUERY, "static"),
     ):
         assert select_sections({"invoice", "amount"}, ["Invoice amount", "Other"]) == {0}
@@ -85,8 +86,8 @@ def test_code_selection_runs_once_and_rechecks_snapshots(workspace: Path) -> Non
         retrieval_session(_QUERY, "gemma_code"),
         patch.object(code_search, "select_candidates", return_value=(1,)) as select,
         patch.object(code_search, "log_event") as event,
-        patch("core.roles.project_ranking.extract_features", side_effect=AssertionError),
-        patch("core.roles.semantic_rank.open_ranker", side_effect=AssertionError),
+        patch("workbench.retrieval.project_ranking.extract_features", side_effect=AssertionError),
+        patch("workbench.retrieval.semantic_rank.open_ranker", side_effect=AssertionError),
     ):
         assert select_sections({"invoice", "amount"}, ["Invoice amount", "Other"]) == {0}
         assert code_guidance(workspace, "breakdown") is None
@@ -310,11 +311,11 @@ def test_source_plan_isolated_by_root_request_and_phase(workspace: Path) -> None
             assert current_source_plan(workspace, "test")[1] == {}
         assert code_guidance(workspace, "review")
         assert current_source_plan(other, "review") == ([], {})
-        assert not current_candidates(workspace, "review")
+        assert not current_source_plan(workspace, "review")[0]
         assert code_guidance(workspace, "test")
-        assert not current_candidates(workspace, "review")
+        assert not current_source_plan(workspace, "review")[0]
         assert current_source_plan(workspace, "test") == ([], {})
         assert code_guidance(workspace, "review")
-        assert current_candidates(workspace, "review")
+        assert current_source_plan(workspace, "review")[0]
         assert current_source_plan(workspace, "review") == ([], {})
     assert current_source_plan(workspace, "test") == ([], {})

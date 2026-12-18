@@ -11,7 +11,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from core.roles.code_index import Symbol
+from workbench.retrieval.code_index import Symbol
 
 _SCRIPT = Path(__file__).resolve().with_name("typescript-index.ts")
 _NAME = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*", re.ASCII)

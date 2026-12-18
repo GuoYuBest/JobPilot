@@ -1,0 +1,87 @@
+"""根据本轮材料给出只读补查建议，不访问仓库或调用工具。"""
+
+import re
+
+from pydantic import ValidationError
+
+from workbench.workflow.intent.execution_report import CodeLocation
+
+from .source_tools import _MAX_ITEMS
+from .tool_scope import _allowed
+
+_PREFIX = "首轮按授权补缺，勿重读。"
+PLAN_LIMIT = 95
+
+
+def _parse_location(item: str) -> CodeLocation | None:
+    if not isinstance(item, str):
+        return None
+    path, _, target = item.partition(":")
+    symbol, marker, line = target.partition("@")
+    if marker and not re.fullmatch(r"[1-9][0-9]{0,9}", line):
+        return None
+    try:
+        location = CodeLocation(
+            path=path, symbol=symbol, line=int(line) if marker else None, interface=None
+        )
+    except ValidationError:
+        return None
+    # 仅作词法排除。读取权限、文件存在性与内容仍由工具核实。
+    return location if _allowed(location.path) else None
+
+
+def _numbers(positions: list[int], limit: int) -> str:
+    numbers = ",".join(map(str, positions[:limit]))
+    # 当前材料中序号最多两位。意外的长序号也不能撑大首轮指令。
+    if len(numbers) > limit * 3 - 1:
+        return f"{positions[0]}等"
+    return numbers + ("等" if len(positions) > limit else "")
+
+
+def plan_reads(
+    phase: str | None,
+    locations: tuple[str, ...],
+    covered: frozenset[str],
+    symbols: tuple[str, ...],
+) -> str:
+    """跨材料从 1 编号。过滤、去重均不改变原序号，绝不将材料内容拼入指令。"""
+    if phase not in ("document", "task", "repair", "test", "review"):
+        return ""
+    reads: list[int] = []
+    searches: list[int] = []
+    seen = set(covered)
+    if phase != "document":
+        for index, item in enumerate(locations, 1):
+            location = _parse_location(item)
+            if location is None:
+                continue
+            key = f"{location.path}:{location.symbol}"
+            if key in seen:
+                continue
+            seen.add(key)
+            if location.path.endswith(".py") or location.line is not None:
+                reads.append(index)
+            else:
+                searches.append(index)
+
+    if reads and searches:
+        hint = (
+            f"inspect_code读{_numbers(reads, _MAX_ITEMS - 1)}，"
+            f"非Python无行号{_numbers(searches, _MAX_ITEMS)}按符号搜。"
+        )
+        if len(reads) >= _MAX_ITEMS or len(searches) > _MAX_ITEMS:
+            hint += "每批读≤7搜≤8。"
+    elif reads:
+        hint = f"read_batch读{_numbers(reads, _MAX_ITEMS)}，兼搜改用inspect_code。"
+        if len(reads) >= _MAX_ITEMS:
+            hint += "仅读≤8，兼搜≤7，超限分批。"
+    elif searches:
+        hint = f"非Python无行号{_numbers(searches, _MAX_ITEMS)}用search_code按符号搜。"
+        if len(searches) > _MAX_ITEMS:
+            hint += "每批≤8。"
+    elif any(key not in seen and _parse_location(key) for key in symbols):
+        hint = "候选按坐标用read_batch，兼搜用inspect_code，仅搜用search_code。"
+    else:
+        return ""
+    plan = _PREFIX + hint
+    return plan if len(plan) <= PLAN_LIMIT else ""

@@ -1,8 +1,8 @@
 """仅将候选的编号、限定名、签名与引用关系交给本地模型。"""
 
-from core.roles.code_index import Symbol
-from core.roles.code_search import build_candidate_cards
 from workbench.models.gemma import GemmaSession
+from workbench.retrieval.code_index import Symbol
+from workbench.retrieval.code_search import build_candidate_cards
 
 
 def select_definitions(session: GemmaSession, task: str, pool: list[Symbol]) -> list[Symbol]:

@@ -1,25 +1,25 @@
 [
   {
     "id": "P01",
-    "question": "在 core/development/tool_scope.py 中找出负责核对受信 Git 仓库根目录的函数。",
+    "question": "在 workbench/tools/tool_scope.py 中找出负责核对受信 Git 仓库根目录的函数。",
     "expected": [
-      "core/development/tool_scope.py:require_repository"
+      "workbench/tools/tool_scope.py:require_repository"
     ],
     "reason": "拒绝链接、重定向和覆盖仓库路径的环境变量。"
   },
   {
     "id": "P02",
-    "question": "定位 core/logger/command_labels.py 中按命令字符串汇总去重操作的函数。",
+    "question": "定位 workbench/logger/command_labels.py 中按命令字符串汇总去重操作的函数。",
     "expected": [
-      "core/logger/command_labels.py:command_actions"
+      "workbench/logger/command_labels.py:command_actions"
     ],
     "reason": "计量按固定词表去重，独立于展示条数。"
   },
   {
     "id": "P03",
-    "question": "查看 core/monitor/backend/quiz_models.py 的作答评分函数。",
+    "question": "查看 workbench/evaluation/quiz_models.py 的作答评分函数。",
     "expected": [
-      "core/monitor/backend/quiz_models.py:score_answer"
+      "workbench/evaluation/quiz_models.py:score_answer"
     ],
     "reason": "按要点覆盖率或规范化后的全文是否相同判分。"
   },
@@ -27,7 +27,7 @@
     "id": "S01",
     "question": "定位 Run 答卷的 prompt_version 字段与版本校验所在的类。",
     "expected": [
-      "core/monitor/backend/quiz_models.py:Run"
+      "workbench/evaluation/quiz_models.py:Run"
     ],
     "reason": "答卷模型保存题目版本并核实输入。"
   },
@@ -35,7 +35,7 @@
     "id": "S02",
     "question": "找出 TaskBreakdown.task_order 的实现，核查同时解锁的任务如何排序。",
     "expected": [
-      "core/intent/work_plan.py:TaskBreakdown.task_order"
+      "workbench/workflow/intent/work_plan.py:TaskBreakdown.task_order"
     ],
     "reason": "同优先级按原编号排序。"
   },
@@ -43,7 +43,7 @@
     "id": "S03",
     "question": "查找负责组装首轮批量补查建议的 plan_reads 函数。",
     "expected": [
-      "core/development/tool_plan.py:plan_reads"
+      "workbench/tools/tool_plan.py:plan_reads"
     ],
     "reason": "从交接坐标中过滤已覆盖项，并按工具限制提示补查。"
   },
@@ -51,7 +51,7 @@
     "id": "S04",
     "question": "定位 read_snapshot，核实打开文件前后的身份检查。",
     "expected": [
-      "core/file_snapshot.py:read_snapshot"
+      "workbench/tools/file_snapshot.py:read_snapshot"
     ],
     "reason": "基于文件状态校验身份、链接数及读取长度。"
   },
@@ -59,7 +59,7 @@
     "id": "S05",
     "question": "需要看 ContextStore.record_usage 对摘要使用记录的处理。",
     "expected": [
-      "core/development/context_store.py:ContextStore.record_usage"
+      "workbench/context/context_store.py:ContextStore.record_usage"
     ],
     "reason": "将实际调用与已用摘要关联。"
   },
@@ -67,7 +67,7 @@
     "id": "B01",
     "question": "历史开发任务的日志已过期，要从持久化快照按创建时间倒序列出所有请求编号，入口在哪里？",
     "expected": [
-      "core/development/task_store.py:list_development_task_ids"
+      "workbench/workflow/task_store.py:list_development_task_ids"
     ],
     "reason": "从任务表按时间倒序列出编号。"
   },
@@ -75,7 +75,7 @@
     "id": "B02",
     "question": "子进程输出拆成多个数据块时，哪个类拼接半行并跳过超长行？",
     "expected": [
-      "core/development/event_stream.py:EventLines"
+      "workbench/models/event_stream.py:EventLines"
     ],
     "reason": "按块接收并丢弃超长行至换行。"
   },
@@ -83,7 +83,7 @@
     "id": "B03",
     "question": "中文答题时全角英文和半角英文应等价，哪里统一处理空白和大小写？",
     "expected": [
-      "core/monitor/backend/quiz_models.py:normalized"
+      "workbench/evaluation/quiz_models.py:normalized"
     ],
     "reason": "规范化文本后折叠大小写并去空白。"
   },
@@ -91,7 +91,7 @@
     "id": "B04",
     "question": "项目经理拆分的工作可能相互依赖，查找负责给任务计算执行顺序的方法。",
     "expected": [
-      "core/intent/work_plan.py:TaskBreakdown.task_order"
+      "workbench/workflow/intent/work_plan.py:TaskBreakdown.task_order"
     ],
     "reason": "完成一项后纳入新解锁的任务。"
   },
@@ -99,7 +99,7 @@
     "id": "B05",
     "question": "从项目文档里提取标题时，怎样忽略代码围栏内部看起来像标题的行？找出识别标题的函数。",
     "expected": [
-      "core/development/source_tools.py:_headings"
+      "workbench/tools/source_tools.py:_headings"
     ],
     "reason": "按围栏外的标题构建层级和原始行号。"
   },
@@ -107,7 +107,7 @@
     "id": "B06",
     "question": "找出按时间遍历监测台全部归档和当前日志的历史事件迭代器。",
     "expected": [
-      "core/monitor/backend/event_feed.py:iter_history"
+      "workbench/monitor/backend/event_feed.py:iter_history"
     ],
     "reason": "按时间处理归档和当前记录并校验事件。"
   },
@@ -115,7 +115,7 @@
     "id": "B07",
     "question": "监测台的请求摘要只能由固定词表拼成。找出分类前生成这段摘要的函数。",
     "expected": [
-      "core/logger/event_labels.py:summarize_request"
+      "workbench/logger/event_labels.py:summarize_request"
     ],
     "reason": "用白名单主题及操作生成请求摘要。"
   },
@@ -123,7 +123,7 @@
     "id": "B08",
     "question": "定位处理用户补充说明时把操作记录与状态放在同一次条件写入的方法。",
     "expected": [
-      "core/development/task_store.py:TaskSession.apply_decision"
+      "workbench/workflow/task_store.py:TaskSession.apply_decision"
     ],
     "reason": "在同一版本下保存人工操作及状态。"
   },
@@ -131,7 +131,7 @@
     "id": "H01",
     "question": "两个 Question 类中，哪个要求题目和标准答案包含中文并校验关键词组？",
     "expected": [
-      "core/monitor/backend/quiz_models.py:Question"
+      "workbench/evaluation/quiz_models.py:Question"
     ],
     "reason": "本地开发题要求中英文规则及要点，外部题库类型不同。"
   },
@@ -139,7 +139,7 @@
     "id": "H02",
     "question": "找出外部导入题库的 Question 定义，编号是 UUID，允许没有答案。",
     "expected": [
-      "core/monitor/backend/question_bank.py:Question"
+      "workbench/evaluation/question_bank.py:Question"
     ],
     "reason": "导入快照中的答案可为空。"
   },
@@ -147,7 +147,7 @@
     "id": "H03",
     "question": "找出 search_code 中实际遍历文件、合并重叠上下文行的实现，排除工具声明。",
     "expected": [
-      "core/development/source_tools.py:search_code"
+      "workbench/tools/source_tools.py:search_code"
     ],
     "reason": "按单行匹配取并集并合并相邻上下文。"
   },
@@ -155,7 +155,7 @@
     "id": "H04",
     "question": "找出任务会话里追加交付回执时校验版本的 confirm_delivery 方法。",
     "expected": [
-      "core/development/task_store.py:TaskSession.confirm_delivery"
+      "workbench/workflow/task_store.py:TaskSession.confirm_delivery"
     ],
     "reason": "会话方法负责条件写入并阻止重复确认。"
   },
@@ -163,8 +163,8 @@
     "id": "A01",
     "question": "查找 search_code 的所有同名定义，保留歧义。",
     "expected": [
-      "core/development/agent_tools.py:search_code",
-      "core/development/source_tools.py:search_code"
+      "workbench/tools/agent_tools.py:search_code",
+      "workbench/tools/source_tools.py:search_code"
     ],
     "reason": "既有工具声明也有搜索实现。"
   },
@@ -172,8 +172,8 @@
     "id": "A02",
     "question": "定位所有名为 confirm_delivery 的定义，暂时无法确定要修改哪一个。",
     "expected": [
-      "core/development/task_store.py:TaskSession.confirm_delivery",
-      "core/monitor/confirm_delivery.py:confirm_delivery"
+      "workbench/workflow/task_store.py:TaskSession.confirm_delivery",
+      "workbench/workflow/confirm_delivery.py:confirm_delivery"
     ],
     "reason": "任务会话和提交确认入口均有该名称。"
   },
@@ -181,60 +181,60 @@
     "id": "R01",
     "question": "定位 read_question_bank，并找出监测台接口的直接调用方和覆盖题库缺失的测试。",
     "expected": [
-      "core/monitor/backend/question_bank.py:read_question_bank"
+      "workbench/evaluation/question_bank.py:read_question_bank"
     ],
     "reason": "应用工厂内注册的接口读取本地题库，接口测试覆盖缺失与损坏。",
-    "caller": "core/monitor/backend/monitor_api.py:create_app",
+    "caller": "workbench/monitor/backend/monitor_api.py:create_app",
     "test": "tests/test_question_bank.py:test_missing_empty_damaged_and_access_control"
   },
   {
     "id": "R02",
     "question": "定位 compact_test_guide，并找出项目资料加载时的调用方和验证保留指定章节的测试。",
     "expected": [
-      "core/roles/workbench_docs.py:compact_test_guide"
+      "workbench/context/workbench_docs.py:compact_test_guide"
     ],
     "reason": "项目资料加载时压缩测试说明，测试校验点名的章节。",
-    "caller": "core/roles/project_context.py:load_project_documents",
+    "caller": "workbench/context/project_context.py:load_project_documents",
     "test": "tests/test_workbench_docs.py:test_guide_preserves_named_or_changed_sections"
   },
   {
     "id": "R03",
     "question": "查找 get_assist_models、使用它的辅助接口以及只读取本机配置的测试。",
     "expected": [
-      "core/monitor/assistance.py:get_assist_models"
+      "workbench/monitor/assistance.py:get_assist_models"
     ],
     "reason": "路由读取各类辅助任务的模型名，测试确认没有加载模型。",
-    "caller": "core/monitor/backend/assist_api.py:create_assist_router",
+    "caller": "workbench/monitor/backend/assist_api.py:create_assist_router",
     "test": "tests/test_assistance.py:test_repository_assistance_is_local"
   },
   {
     "id": "R04",
     "question": "找出 fork_tool_hint、生成模型输入时使用它的直接调用方与校验当前角色权限的测试。",
     "expected": [
-      "core/development/agent_tools.py:fork_tool_hint"
+      "workbench/tools/agent_tools.py:fork_tool_hint"
     ],
     "reason": "生成前提供分叉工具提示，测试按角色校验允许的操作。",
-    "caller": "core/development/codex_model.py:CodexChatModel._generate",
+    "caller": "workbench/models/codex_model.py:CodexChatModel._generate",
     "test": "tests/test_agent_tools.py:test_fork_routes_only_current_role_actions"
   },
   {
     "id": "R05",
     "question": "定位 delivery_gap，核查开发任务的交付校验调用方，以及验证只能确认一次的测试。",
     "expected": [
-      "core/development/delivery.py:delivery_gap"
+      "workbench/workflow/delivery.py:delivery_gap"
     ],
     "reason": "任务验证交付缺口，测试覆盖回执、提交和重复确认。",
-    "caller": "core/development/task_store.py:DevelopmentTask.validate_delivery",
+    "caller": "workbench/workflow/task_store.py:DevelopmentTask.validate_delivery",
     "test": "tests/test_development.py:test_delivery_requires_complete_receipts_current_commit_and_one_confirmation"
   },
   {
     "id": "R06",
     "question": "查找 invoke_role、意图路由的角色分派调用方和防止项目经理跨阶段泄漏的测试。",
     "expected": [
-      "core/roles/role_agents.py:invoke_role"
+      "workbench/agents/role_agents.py:invoke_role"
     ],
     "reason": "分派时调用角色，同一项目经理实例切换阶段应隔离资料。",
-    "caller": "core/intent/intent_router.py:_dispatch_roles",
+    "caller": "workbench/workflow/intent/intent_router.py:_dispatch_roles",
     "test": "tests/test_role_agents.py:test_same_manager_agent_switches_phases_without_leaking_into_discussion"
   },
   {

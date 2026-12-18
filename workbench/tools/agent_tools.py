@@ -1,0 +1,582 @@
+"""受信宿主提供固定工具集，只在角色对应或更窄的 Codex 沙箱执行。"""
+
+import inspect
+import json
+import os
+import re
+import subprocess
+import sys
+from collections.abc import Callable
+from functools import cache, partial
+from pathlib import Path
+from threading import Event
+from time import perf_counter
+from typing import Any, TypedDict
+
+from langchain_core.runnables import RunnableLambda
+from langchain_core.tools import StructuredTool
+from langchain_core.utils.function_calling import convert_to_openai_function
+from langsmith import tracing_context
+from pydantic import BaseModel, ConfigDict, ValidationError, create_model
+
+from workbench.agents import ROLE_REGISTRY, Role
+from workbench.logger import log_event
+from workbench.logger.tool_names import TOOL_SUBTYPES
+
+from . import check_tools, source_tools, symbol_context, tool_cache
+from .tool_reply import TEXT_LIMIT, TRUNCATION_MARKER, decode_reply, parse_replies
+from .tool_scope import PRIVATE_KEY, ToolError, check_path, list_sources, read_text, source_scope
+
+
+def search_code(
+    root: Path,
+    query: str | list[str],
+    path: str | list[str] = "",
+    context_lines: int = 0,
+    symbol: bool = False,
+) -> str:
+    """在相同授权范围内选择文本检索或单个 Python 符号的组合检索。"""
+    if symbol:
+        if not isinstance(query, str) or context_lines != 0:
+            raise ToolError("invalid_arguments")
+        return symbol_context.search_symbol_context(root, query, path)
+    return source_tools.search_code(root, query, path, context_lines)
+
+
+# 宿主先按权限过滤。CLI 可能按工具名重新排序，首屏工具由 _SHARED 决定。
+_TOOLS: dict[Callable[..., str], str] = {
+    source_tools.search_files: "1至8个路径子串或 glob 取并集。",
+    search_code: (
+        "最多8词并集，path 最多8个文件/目录/glob。邻行0至5，命中:邻行-。"
+        "symbol=true 只传单个 Python 标识符，不加邻行。uv.lock 仅查包版本。"
+    ),
+    source_tools.inspect_code: "字面检索并读1至7项。path 仅限检索，items 同 read_batch。",
+    source_tools.read_batch: "1至8项：文件、文件:起行-末行、文件:符号[@行号]、文件#章节。",
+    check_tools.git_status: "现存源码状态含未跟踪。",
+    check_tools.git_diff: "对 HEAD。path 仅单文件字符串，可省。include_status=true 含全局状态。",
+    check_tools.check_diff: "现存跟踪源码空白检查。",
+    check_tools.run_tests: "1至8个 tests/test_*.py，可带 ::类::方法。",
+    check_tools.run_lint: "Ruff 只查1至8个 Python 文件。",
+    check_tools.type_check: "mypy 查1至8个 Python 文件。",
+    check_tools.verify_python: "全局空白、path 的 Ruff+mypy、tests 的 pytest，失败即停。",
+    source_tools.find_symbol: "定位 Python 定义和行号。可限文件或目录。",
+    source_tools.find_references: "查 Python 符号的静态引用，动态绑定需补查。",
+    check_path: "探测文件或目录可见性。",
+    source_tools.read_file: "读取小文本文件。",
+    source_tools.read_lines: "读取带行号的闭区间，从 1 起。",
+    source_tools.read_symbol: "读取 Python 定义，方法用类名.方法。",
+    source_tools.read_docs: "按 Markdown 标题读取章节。",
+    source_tools.get_dependencies: "查 Python 符号的直接静态依赖。",
+}
+_VERIFY = {"run_tests", "run_lint", "type_check", "verify_python"}
+_SHARED = {"search_files", "search_code", "inspect_code", "read_batch", "git_status"}
+_DIFF = {"git_diff", "check_diff"}
+_ROLES = {
+    Role.PROJECT_MANAGER: _SHARED | {"find_symbol"},
+    Role.BACKEND_DEVELOPER: _SHARED | _DIFF | _VERIFY | {"find_references"},
+    Role.FRONTEND_DEVELOPER: _SHARED | _DIFF | {"check_path"},
+    Role.TEST_ENGINEER: _SHARED | _DIFF | _VERIFY,
+    Role.CODE_REVIEWER: _SHARED | _DIFF | {"find_references"},
+}
+_FORK_ACTIONS = set().union(*_ROLES.values()) - _SHARED
+_CACHEABLE = {fn.__name__ for fn in _TOOLS if fn.__module__ == source_tools.__name__} | {
+    search_code.__name__
+}
+MAX_READ_BATCH_SIZE = 12
+_SECRET = re.compile(
+    r"(?i)(?:\b[\w-]*?(?:password|passwd|access_token|refresh_token|api[_-]?key|authorization|secret)"
+    r"['\"]?\s*[:=]|bearer\s+|sk-[A-Za-z0-9_-]{12})"
+)
+
+
+@cache
+def _contracts() -> dict[str, type[BaseModel]]:
+    schemas: dict[str, type[BaseModel]] = {}
+    for fn in _TOOLS:
+        params = inspect.signature(fn).parameters
+        fields: dict[str, Any] = {
+            key: (
+                value.annotation,
+                ... if value.default is inspect.Parameter.empty else value.default,
+            )
+            for key, value in params.items()
+            if key != "root"
+        }
+        schemas[fn.__name__] = create_model(
+            fn.__name__,
+            __config__=ConfigDict(
+                strict=True, extra="forbid", str_max_length=512, hide_input_in_errors=True
+            ),
+            **fields,
+        )
+    if schemas.keys() != TOOL_SUBTYPES.keys():
+        raise RuntimeError("工具契约与计量不一致")
+    return schemas
+
+
+def is_verification(name: str) -> bool:
+    return name in _VERIFY
+
+
+def _can_register(name: str, can_write: bool, role: Role | None) -> bool:
+    if role is not None and name not in _ROLES[role]:
+        return False
+    return not is_verification(name) or (
+        can_write and (role is None or ROLE_REGISTRY[role].can_execute)
+    )
+
+
+def _namespace(tools: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [
+        dict(
+            type="namespace",
+            name="jobpilot",
+            description="项目相对路径用 /。empty 表示无匹配，truncated 表示需缩小读取范围。",
+            tools=tools,
+        )
+    ]
+
+
+def _spec(name: str, description: str) -> dict[str, object]:
+    schema = _contracts()[name].model_json_schema()
+    schema.pop("title", None)
+    for field in schema["properties"].values():
+        field.pop("title", None)
+    return dict(type="function", name=name, description=description, inputSchema=schema)
+
+
+def tool_specs(can_write: bool, role: Role | None = None) -> list[dict[str, object]]:
+    tools = []
+    for fn, desc in _TOOLS.items():
+        name = fn.__name__
+        if not _can_register(name, can_write, role):
+            continue
+        spec = _spec(name, desc)
+        if role is not None and name not in _SHARED:
+            # 保留完整注册契约和单次 RPC。仅延后呈现角色专属定义，不共享权限或回执。
+            spec["deferLoading"] = True
+        tools.append(spec)
+    return _namespace(tools)
+
+
+class _ForkArguments(TypedDict, total=False):
+    path: str | list[str]
+    symbol: str
+    include_status: bool
+    tests: str | list[str]
+
+
+class _ForkAction(BaseModel):
+    model_config = ConfigDict(
+        strict=True, extra="forbid", str_max_length=512, hide_input_in_errors=True
+    )
+    action: str
+    args: _ForkArguments
+
+
+def fork_tool_specs() -> list[dict[str, object]]:
+    """父线程无法为不同分支重设动态工具，只注册公共读取和受控动作入口。"""
+    tools = [_spec(fn.__name__, desc) for fn, desc in _TOOLS.items() if fn.__name__ in _SHARED]
+    tools.append(
+        dict(
+            type="function",
+            name="role_action",
+            description="仅限当前角色列明的专属动作。args 使用该动作的参数，无参数时传 {}。",
+            inputSchema=convert_to_openai_function(_ForkAction)["parameters"],
+        )
+    )
+    return _namespace(tools)
+
+
+def resolve_fork_tool(name: object, arguments: object, allowed: set[str]) -> tuple[str, object]:
+    """只解包分支授权的动作，不补默认值。实际调用仍走原工具契约及沙箱。"""
+    if isinstance(name, str) and name in _SHARED and name in allowed:
+        return name, arguments
+    if name == "role_action":
+        request = _ForkAction.model_validate(arguments)
+        if request.action in allowed and request.action in _FORK_ACTIONS:
+            return request.action, request.args
+    raise ValueError("分支工具未授权")
+
+
+def fork_tool_hint(role: Role, can_write: bool) -> str:
+    """授权来自工具注册表，动作参数按原契约展示。"""
+    actions = []
+    for fn, desc in _TOOLS.items():
+        name = fn.__name__
+        if name not in _FORK_ACTIONS or not _can_register(name, can_write, role):
+            continue
+        fields = _contracts()[name].model_fields
+        params = ",".join(
+            key if field.is_required() else key + "?" for key, field in fields.items()
+        )
+        description = desc if name in _VERIFY | _DIFF else ""
+        actions.append(f"{name}({params}){description}")
+    example = (
+        'action:"find_symbol",args:{symbol:"Run"}'
+        if role is Role.PROJECT_MANAGER
+        else 'action:"git_diff",args:{include_status:true}'
+    )
+    return (
+        "专属动作只能经 jobpilot 的 role_action 调用，不能直接调用动作名。"
+        f"本次允许（? 可省略）{'、'.join(actions)}。"
+        f"例如在 functions.exec 中用 await tools.jobpilot__role_action({{{example}}})。"
+    )
+
+
+def _validate(name: str, arguments: object, can_write: bool) -> dict[str, Any]:
+    if name not in _contracts() or (not can_write and name in _VERIFY):
+        raise ToolError("access_denied")
+    try:
+        values = _contracts()[name].model_validate(arguments).model_dump()
+        if any(isinstance(v, list) and not 1 <= len(v) <= 8 for v in values.values()):
+            raise ToolError("invalid_arguments")
+        if (
+            name == "search_code"
+            and values["symbol"]
+            and (not isinstance(values["query"], str) or values["context_lines"] != 0)
+        ):
+            raise ToolError("invalid_arguments")
+        if name == "inspect_code" and len(values["items"]) > 7:
+            raise ToolError("invalid_arguments")
+        return values
+    except ValidationError as exc:
+        raise ToolError("invalid_arguments") from exc
+
+
+def redact_source(text: str) -> str:
+    """对初始片段和按需读取使用同一凭据遮盖规则。"""
+    if PRIVATE_KEY.search(text):
+        return "[redacted]"
+    return "\n".join("[redacted]" if _SECRET.search(line) else line for line in text.split("\n"))
+
+
+def _result(
+    text: str = "", error: str | None = None, exit_code: int | None = None
+) -> dict[str, object]:
+    safe = redact_source(text)
+    data: dict[str, object] = {
+        "status": "error" if error else "ok" if safe else "empty",
+        "text": safe[:TEXT_LIMIT],
+        "truncated": len(safe) > TEXT_LIMIT or bool(TRUNCATION_MARKER.search(safe)),
+    }
+    if error:
+        data["error"] = error
+    if exit_code is not None:
+        data["exit_code"] = exit_code
+    return {
+        "contentItems": [
+            {
+                "type": "inputText",
+                "text": json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+            }
+        ],
+        "success": error is None,
+    }
+
+
+def repeated_read_reply() -> dict[str, object]:
+    """同轮完整回执已核实且内容未变时，保留显式重读入口。"""
+    return _result("本轮同参结果已核对未变，请沿用前次正文。确需重看可再次同参调用。")
+
+
+def _execute(root: Path, can_write: bool, name: str, arguments: object) -> dict[str, object]:
+    try:
+        values = _validate(name, arguments, can_write)
+        fn = next(f for f in _TOOLS if f.__name__ == name)
+        with tracing_context(enabled=False):
+            tool = StructuredTool.from_function(
+                func=partial(fn, root),
+                name=name,
+                description=_TOOLS[fn],
+                args_schema=_contracts()[name],
+                infer_schema=False,
+            )
+            text = tool.invoke(values)
+        return _result(text)
+    except ToolError as exc:
+        return _result(exc.detail, exc.code, exc.exit_code)
+    except PermissionError:
+        return _result(error="access_denied")
+    except (OSError, UnicodeError):
+        return _result(error="read_failed")
+
+
+type _Reply = dict[str, object]
+
+
+def _run_read(root: Path, job: dict[str, Any]) -> dict[str, Any]:
+    name = job["name"]
+    arguments = job["arguments"]
+    if name not in _CACHEABLE:
+        return {"reply": _execute(root, False, name, arguments)}
+    files = list_sources(root)
+    try:
+        stamp = job.get("stamp")
+        if stamp and name in ("search_code", "inspect_code", "find_symbol"):
+            # 原来无匹配的路径可能出现了链接等拒绝项，可读文件清单未必发生变化。
+            source_tools.search_paths(root, arguments["path"])
+        if stamp and tool_cache.unchanged(stamp, files, partial(read_text, root)):
+            return {"reused": True}
+    except (ToolError, OSError, UnicodeError):
+        # 旧文件不可读时重新按当前清单核实；不可返回旧内容或重试已执行的查询。
+        return {"reply": _execute(root, False, name, arguments)}
+    with tool_cache.record_reads() as reads:
+        reply = _execute(root, False, name, arguments)
+    return {
+        "reply": reply,
+        "stamp": tool_cache.make_stamp(files, reads)
+        if reply["success"] and (reads or name == "search_files")
+        else None,
+    }
+
+
+def must_stop(name: str, reply: _Reply) -> bool:
+    """工具不可用、回执损坏或子进程可能被终止，不得交回角色自动重跑。"""
+    if reply.get("success") is True:
+        return False
+    error = decode_reply(name, reply).error
+    return error in {"timeout", "unavailable", "internal_error"} or (
+        is_verification(name) and error == "output_limit"
+    )
+
+
+def _run_reads(root: Path, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Git 操作依赖同一改动清单。独立的源码读取可与 Git 子进程重叠。"""
+    groups: dict[bool, list[int]] = {}
+    for index, job in enumerate(jobs):
+        if is_verification(job["name"]):
+            raise ValueError("只读批次不能混入验证")
+        uses_git = job["name"] == "git_status" or job["name"] in _DIFF
+        groups.setdefault(uses_git, []).append(index)
+
+    stopped = Event()
+
+    def run_group(indices: list[int]) -> dict[int, dict[str, Any]]:
+        outcomes: dict[int, dict[str, Any]] = {}
+        with check_tools.share_changes():
+            for i in indices:
+                if stopped.is_set():
+                    outcomes[i] = {"reply": _result("前项异常，未执行", "internal_error")}
+                    continue
+                try:
+                    outcome = _run_read(root, jobs[i])
+                    outcomes[i] = outcome
+                    if "reply" in outcome and must_stop(jobs[i]["name"], outcome["reply"]):
+                        stopped.set()
+                except Exception:
+                    stopped.set()
+                    raise
+        return outcomes
+
+    # 线程会继承当前 ContextVar。先固定可读清单，避免并发初始化或重复查询。
+    try:
+        list_sources(root)
+    except ToolError as exc:
+        return [{"reply": _result(exc.detail, exc.code, exc.exit_code)} for _ in jobs]
+    except (OSError, UnicodeError):
+        return [{"reply": _result(error="read_failed")} for _ in jobs]
+    if len(groups) == 1:
+        return list(run_group(next(iter(groups.values()))).values())
+    with tracing_context(enabled=False):
+        results = RunnableLambda(run_group).batch(
+            list(groups.values()), config={"max_concurrency": 2, "callbacks": []}
+        )
+    ordered = {i: value for group in results for i, value in group.items()}
+    return [ordered[i] for i in range(len(jobs))]
+
+
+def _run_jobs(root: Path, verify: bool, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not 1 <= len(jobs) <= MAX_READ_BATCH_SIZE:
+        raise ValueError("工具批次大小不符")
+    with source_scope():
+        if any(job["name"] == "verify_python" for job in jobs):
+            if verify or len(jobs) != 1 or jobs[0].get("preflight") is not True:
+                raise ValueError("组合验证只能在独立只读沙箱预检")
+            # 此分支只跑目标校验和 check_diff，后续步骤由宿主逐个放行。
+            return [{"reply": _execute(root, True, "verify_python", jobs[0]["arguments"])}]
+        if verify:
+            if len(jobs) != 1 or not is_verification(jobs[0]["name"]):
+                raise ValueError("验证必须独立执行")
+            return [{"reply": _execute(root, True, jobs[0]["name"], jobs[0]["arguments"])}]
+        return _run_reads(root, jobs)
+
+
+def run_worker() -> None:
+    """沙箱只接收同权限的一批只读操作或单次独立验证。"""
+    root = Path.cwd()
+    if len(sys.argv) != 3 or root != Path(sys.argv[1]) or sys.argv[2] not in ("read", "verify"):
+        raise ValueError("工具工作区不符")
+    payload = json.loads(sys.stdin.buffer.read(1024 * 1024))
+    data = _run_jobs(root, sys.argv[2] == "verify", payload)
+    sys.stdout.buffer.write(json.dumps(data, ensure_ascii=False).encode())
+
+
+def _sandbox(
+    executable: str, root: Path, verify: bool, jobs: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """工作目录、命令和权限由宿主固定。未知结果不拆分重发。"""
+    try:
+        profile = ":workspace" if verify else ":read-only"
+        bootstrap = (
+            "import sys;sys.path.insert(0," + repr(str(Path(__file__).resolve().parents[2])) + ");"
+            "from workbench.tools.agent_tools import run_worker;run_worker()"
+        )
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper()
+            in {
+                "PATH",
+                "PATHEXT",
+                "SYSTEMROOT",
+                "WINDIR",
+                "USERPROFILE",
+                "LOCALAPPDATA",
+                "APPDATA",
+                "TEMP",
+                "TMP",
+                "SYSTEMDRIVE",
+                "COMSPEC",
+                "PROGRAMFILES",
+                "PROGRAMDATA",
+                "HOMEDRIVE",
+                "HOMEPATH",
+                "CODEX_HOME",
+                "HOME",
+                "LANG",
+                "LC_ALL",
+            }
+        }
+        env.update(JOBPILOT_CODEX_CHILD="1", GIT_OPTIONAL_LOCKS="0", PYTHONDONTWRITEBYTECODE="1")
+        proc = subprocess.run(
+            [
+                executable,
+                "sandbox",
+                "-C",
+                str(root),
+                "-P",
+                profile,
+                "-c",
+                "sandbox_workspace_write.network_access=false",
+                "--",
+                sys.executable,
+                "-IB",
+                "-X",
+                "utf8",
+                "-c",
+                bootstrap,
+                str(root),
+                "verify" if verify else "read",
+            ],
+            input=json.dumps(jobs, ensure_ascii=False).encode(),
+            cwd=root,
+            env=env,
+            timeout=110 if verify else 30,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        return parse_replies(proc.stdout, jobs, cacheable=_CACHEABLE)
+    except subprocess.TimeoutExpired:
+        error = "timeout"
+    except (OSError, subprocess.CalledProcessError):
+        error = "unavailable"
+    except ValueError:
+        error = "internal_error"
+    return [{"reply": _result(error=error)} for _ in jobs]
+
+
+def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]) -> list[_Reply]:
+    """按参数去重。同请求只共享成功读取，命中前由当前只读沙箱检查文件。"""
+    if not 1 <= len(calls) <= MAX_READ_BATCH_SIZE:
+        raise ValueError("工具批次大小不符")
+    cache = tool_cache.current_cache()
+    jobs: dict[bytes, dict[str, Any]] = {}
+    order: list[bytes] = []
+    answers: dict[bytes, _Reply] = {}
+    prior: dict[bytes, _Reply] = {}
+    for i, (name, arguments) in enumerate(calls):
+        try:
+            values = _validate(name, arguments, False)
+        except ToolError as exc:
+            key = bytes([i])
+            order.append(key)
+            answers[key] = _result(exc.detail, exc.code)
+            continue
+        key = tool_cache.query_key(root, name, values)
+        order.append(key)
+        if key in jobs:
+            continue
+        job: dict[str, Any] = {"name": name, "arguments": values}
+        if cache is not None and key in cache:
+            job["stamp"], prior[key] = cache[key]
+        jobs[key] = job
+    if jobs:
+        start = perf_counter()
+        outcomes = _sandbox(executable, root, False, list(jobs.values()))
+        log_event(
+            "retrieval.batch", "只读工具批次已执行", elapsed_ms=(perf_counter() - start) * 1000
+        )
+        for key, item in zip(jobs, outcomes, strict=True):
+            if item.get("reused") is True:
+                answers[key] = prior[key]
+                log_event("retrieval.reused", "已核对并复用只读结果")
+            else:
+                answers[key] = item["reply"]
+                if cache is not None:
+                    cache.pop(key, None)
+                    if item.get("stamp") and item["reply"]["success"] and len(cache) < 64:
+                        cache[key] = (item["stamp"], answers[key])
+    return [answers[key] for key in order]
+
+
+def call_tool(
+    executable: str,
+    root: Path,
+    can_write: bool,
+    name: str,
+    arguments: object,
+    *,
+    guard: Callable[[], None] | None = None,
+) -> _Reply:
+    if not is_verification(name):
+        return call_read_batch(executable, root, [(name, arguments)])[0]
+    try:
+        values = _validate(name, arguments, can_write)
+    except ToolError as exc:
+        return _result(exc.detail, exc.code)
+    if name == "verify_python":
+        if guard is None:
+            return _result(error="access_denied")
+        return _verify_python(executable, root, values, guard)
+    reply: _Reply = _sandbox(executable, root, True, [{"name": name, "arguments": values}])[0][
+        "reply"
+    ]
+    return reply
+
+
+def _verify_python(
+    executable: str, root: Path, values: dict[str, Any], guard: Callable[[], None]
+) -> _Reply:
+    completed: list[str] = []
+    failure = None
+    for name, args in check_tools.split_python_checks(**values):
+        guard()
+        job: dict[str, Any] = {"name": name, "arguments": args}
+        if name == "verify_python":
+            job["preflight"] = True
+        outcome = _sandbox(executable, root, name != "verify_python", [job])[0]
+        guard()
+        body = decode_reply(name, outcome["reply"])
+        if body.status == "error":
+            failure = ToolError(body.error or "internal_error", body.text, body.exit_code)
+            break
+        if not body.text.strip() or body.truncated:
+            failure = ToolError("internal_error")
+            break
+        completed.append(body.text)
+    try:
+        return _result(check_tools.format_python_checks(completed, failure))
+    except ToolError as exc:
+        return _result(exc.detail, exc.code, exc.exit_code)

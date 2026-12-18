@@ -13,22 +13,22 @@ from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 
 from backend.config import DevelopmentContextSettings, DevelopmentLogSettings, DevelopmentSettings
 from backend.config.settings import LlmSettings
-from core.development import ChatRequest
-from core.development.codex_model import CodexChatModel
-from core.development.context_compression import ContextCompressionError, PreparedContext
-from core.development.context_session import load_chat_history, save_chat_reply
-from core.development.context_store import ContextStore, ContextSummary
-from core.intent.task_state import (
-    MonitoringInterruptedError,
-    TaskCancelledError,
-    UnconfirmedResultError,
-)
-from core.logger import (
+from workbench.context.context_compression import ContextCompressionError, PreparedContext
+from workbench.context.context_session import load_chat_history, save_chat_reply
+from workbench.context.context_store import ContextStore, ContextSummary
+from workbench.logger import (
     configure_llm_logging,
     get_request_id,
     log_event,
     request_context,
     shutdown_llm_logging,
+)
+from workbench.models.codex_model import CodexChatModel
+from workbench.workflow.entry import ChatRequest
+from workbench.workflow.intent.task_state import (
+    MonitoringInterruptedError,
+    TaskCancelledError,
+    UnconfirmedResultError,
 )
 
 _LOCAL = LlmSettings.model_validate(
@@ -40,8 +40,10 @@ _CURRENT = "private-当前请求"
 
 @pytest.fixture
 def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[ContextStore]:
-    monkeypatch.setattr("core.development.task_store._get_task_path", lambda: tmp_path / "tasks.db")
-    monkeypatch.setattr("core.development.local_summary.get_assist_llm", lambda task: _LOCAL)
+    monkeypatch.setattr(
+        "workbench.workflow.task_store._get_task_path", lambda: tmp_path / "tasks.db"
+    )
+    monkeypatch.setattr("workbench.models.local_summary.get_assist_llm", lambda task: _LOCAL)
     configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
     try:
         with request_context():
@@ -134,7 +136,7 @@ def test_local_bounded_history_and_reuse(store: ContextStore, tmp_path: Path) ->
     assert summary.parent_summary_id and store.usages_for_summary(summary.parent_summary_id)
     assert store.messages_for_summary(summary.summary_id) == store.list_messages()[:2]
     assert "private-" not in (tmp_path / "llm.jsonl").read_text("utf-8")
-    with patch("core.development.local_summary.get_assist_llm") as lookup:
+    with patch("workbench.models.local_summary.get_assist_llm") as lookup:
         assert _prepare(messages) == prepared
         assert _prepare([HumanMessage("预算内")]).summary_id is None
         lookup.assert_not_called()
@@ -174,7 +176,7 @@ def test_incomplete_generation_never_retries(store: ContextStore, reason: str) -
 
     with (
         patch.object(httpx.Client, "send", autospec=True, side_effect=send) as http,
-        patch("core.development.codex_model.subprocess.run") as cli,
+        patch("workbench.models.codex_model.subprocess.run") as cli,
         pytest.raises(UnconfirmedResultError) as error,
     ):
         _prepare(_messages(store))
@@ -187,20 +189,20 @@ def test_cancellation_and_lost_monitor_stop_before_call(store: ContextStore) -> 
     messages = _messages(store)
     with patch("backend.llm.ollama_client.create_ollama") as create:
         with (
-            patch("core.development.local_summary.is_request_tracked", return_value=False),
+            patch("workbench.models.local_summary.is_request_tracked", return_value=False),
             pytest.raises(MonitoringInterruptedError),
         ):
             _prepare(messages)
         with (
             patch(
-                "core.development.codex_model._check_cancellation", side_effect=TaskCancelledError
+                "workbench.models.codex_model._check_cancellation", side_effect=TaskCancelledError
             ),
             pytest.raises(TaskCancelledError),
         ):
             _prepare(messages)
         with (
             patch(
-                "core.development.local_summary.get_assist_llm",
+                "workbench.models.local_summary.get_assist_llm",
                 side_effect=ValueError("private-错误"),
             ),
             pytest.raises(ContextCompressionError, match="配置不可用"),

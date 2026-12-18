@@ -32,7 +32,42 @@ from backend.config import (
     DevelopmentSettings,
     get_development_settings,
 )
-from core.development import (
+from workbench.agents import ROLE_PROMPTS, ROLE_REGISTRY, Role
+from workbench.agents.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
+from workbench.agents.role_agents import PROJECT_PREFIX_CHARS
+from workbench.agents.role_prompts import role_instructions
+from workbench.context.context_compression import PreparedContext, estimate_tokens
+from workbench.context.context_session import (
+    ContextPersistenceError,
+    load_chat_history,
+    save_chat_reply,
+)
+from workbench.context.context_store import ContextStore, get_context_session_id
+from workbench.context.project_context import (
+    ProjectContext,
+    load_project_context,
+    load_project_documents,
+)
+from workbench.evaluation.evaluation_store import evaluate_history
+from workbench.logger import configure_llm_logging, shutdown_llm_logging
+from workbench.logger.codex_events import CodexEvents
+from workbench.logger.event_labels import is_request_summary, summarize_request
+from workbench.logger.llm_log import _EventFile
+from workbench.logger.swe_usage import measure_trial
+from workbench.models.codex_model import (
+    CodexChatModel,
+    codex_command,
+    evaluation_workspace,
+)
+from workbench.models.execution_monitor import run_execution
+from workbench.models.swe_driver import fork_session
+from workbench.monitor.backend.event_feed import EventFeed
+from workbench.monitor.backend.monitor_api import create_app
+from workbench.workflow.__main__ import main
+from workbench.workflow.chat_request import ChatMessage
+from workbench.workflow.confirm_delivery import confirm_delivery
+from workbench.workflow.delivery import DeliveryReceipt, delivery_gap
+from workbench.workflow.entry import (
     ChatRequest,
     DevelopmentTask,
     get_development_task,
@@ -40,46 +75,19 @@ from core.development import (
     resume_development,
     run_development,
 )
-from core.development.__main__ import main
-from core.development.chat_request import ChatMessage
-from core.development.codex_model import (
-    CodexChatModel,
-    codex_command,
-    evaluation_workspace,
+from workbench.workflow.intent import ExecutionReport, RequirementDocument, TaskBreakdown
+from workbench.workflow.intent.development_flow import DevelopmentFlow
+from workbench.workflow.intent.intent_recognition import Intent, IntentDecision, Target
+from workbench.workflow.intent.output_schema import render_output_schema
+from workbench.workflow.intent.task_state import MonitoringInterruptedError
+from workbench.workflow.intent.work_plan import (
+    IndependentTestReport,
+    RequirementAnalysis,
+    ReviewReport,
 )
-from core.development.context_compression import PreparedContext, estimate_tokens
-from core.development.context_session import (
-    ContextPersistenceError,
-    load_chat_history,
-    save_chat_reply,
-)
-from core.development.context_store import ContextStore, get_context_session_id
-from core.development.delivery import DeliveryReceipt, delivery_gap
-from core.development.execution_monitor import run_execution
-from core.development.request_summaries import read_request_summaries, save_request_summary
-from core.development.swe_driver import fork_session
-from core.development.swe_usage import measure_trial
-from core.development.task_decisions import TaskDecision, apply_task_decision
-from core.development.task_store import TaskConflictError, TaskSession, open_task_store
-from core.intent import ExecutionReport, RequirementDocument, TaskBreakdown
-from core.intent.development_flow import DevelopmentFlow
-from core.intent.intent_recognition import Intent, IntentDecision, Target
-from core.intent.output_schema import render_output_schema
-from core.intent.task_state import MonitoringInterruptedError
-from core.intent.work_plan import IndependentTestReport, RequirementAnalysis, ReviewReport
-from core.logger import configure_llm_logging, shutdown_llm_logging
-from core.logger.codex_events import CodexEvents
-from core.logger.event_labels import is_request_summary, summarize_request
-from core.logger.llm_log import _EventFile
-from core.monitor.backend import create_app
-from core.monitor.backend.evaluation_store import evaluate_history
-from core.monitor.backend.event_feed import EventFeed
-from core.monitor.confirm_delivery import confirm_delivery
-from core.roles import ROLE_PROMPTS, ROLE_REGISTRY, ProjectContext, Role
-from core.roles.project_context import load_project_context, load_project_documents
-from core.roles.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
-from core.roles.role_agents import PROJECT_PREFIX_CHARS
-from core.roles.role_prompts import role_instructions
+from workbench.workflow.request_summaries import read_request_summaries, save_request_summary
+from workbench.workflow.task_decisions import TaskDecision, apply_task_decision
+from workbench.workflow.task_store import TaskConflictError, TaskSession, open_task_store
 
 _CHECK = {
     "source": "langchain",
@@ -158,7 +166,7 @@ def _set_replies(cli: Mock, *replies: str) -> None:
 def test_readonly_summary_is_separate_from_tasks_and_logs(
     cli: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("core.development.request_summaries._LIMIT", 1)
+    monkeypatch.setattr("workbench.workflow.request_summaries._LIMIT", 1)
     assert read_request_summaries() == {}
     _set_replies(cli, _decision("discussion", Role.BACKEND_DEVELOPER), "仅供讨论")
     reply = run_development("讨论接口参数")
@@ -281,15 +289,17 @@ def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mock]:
         logging=DevelopmentLogSettings(directory=tmp_path),
     )
     monkeypatch.setattr("backend.config._development", settings)
-    monkeypatch.setattr("core.intent.intent_router._router", None)
-    monkeypatch.setattr("core.roles.role_agents._agents", {})
-    monkeypatch.setattr("core.development._service", None)
-    monkeypatch.setattr("core.development.task_store._get_task_path", lambda: tmp_path / "tasks.db")
+    monkeypatch.setattr("workbench.workflow.intent.intent_router._router", None)
+    monkeypatch.setattr("workbench.agents.role_agents._agents", {})
+    monkeypatch.setattr("workbench.workflow.entry._service", None)
+    monkeypatch.setattr(
+        "workbench.workflow.task_store._get_task_path", lambda: tmp_path / "tasks.db"
+    )
     monkeypatch.delenv("JOBPILOT_CODEX_CHILD", raising=False)
     with (
-        patch("core.development.codex_model.shutil.which", return_value=sys.executable),
-        patch("core.development.codex_model.subprocess.run") as run,
-        patch("core.development.codex_model.run_execution") as execute,
+        patch("workbench.models.codex_model.shutil.which", return_value=sys.executable),
+        patch("workbench.models.codex_model.subprocess.run") as run,
+        patch("workbench.models.codex_model.run_execution") as execute,
     ):
 
         def simulate_execution(
@@ -349,9 +359,9 @@ def rules_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_cli_keeps_complete_root_rules_once_in_role_input(
     cli: Mock, rules_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("core.development.codex_model._PROJECT_ROOT", rules_root)
+    monkeypatch.setattr("workbench.models.codex_model._PROJECT_ROOT", rules_root)
     # 只向路由器提供独立项目资料，保持常规 CLI 模式及真实的 LangChain 角色调用。
-    monkeypatch.setattr("core.development.evaluation_root", lambda: rules_root)
+    monkeypatch.setattr("workbench.workflow.entry.evaluation_root", lambda: rules_root)
     _set_replies(
         cli,
         _decision("execution", Role.BACKEND_DEVELOPER),
@@ -361,7 +371,7 @@ def test_cli_keeps_complete_root_rules_once_in_role_input(
         _PASSED,
         _AUDIT,
     )
-    with patch("core.development.codex_model.run_metered") as driver:
+    with patch("workbench.models.codex_model.run_metered") as driver:
         result = run_development("新增筛选", execute=True)
         assert result.status == "routed" and result.request_id
         driver.assert_not_called()
@@ -395,8 +405,8 @@ def test_unverified_rules_keep_native_cli_loading(
         root.mkdir()
         (root / ".git").mkdir()
         (root / "AGENTS.md").write_text("另一个根的规则", encoding="utf8")
-    monkeypatch.setattr("core.development.codex_model._PROJECT_ROOT", root)
-    monkeypatch.setattr("core.development.evaluation_root", lambda: rules_root)
+    monkeypatch.setattr("workbench.models.codex_model._PROJECT_ROOT", root)
+    monkeypatch.setattr("workbench.workflow.entry.evaluation_root", lambda: rules_root)
     generate = CodexChatModel._generate
 
     def intercept(
@@ -426,8 +436,8 @@ def test_unverified_rules_keep_native_cli_loading(
 def test_changed_final_prompt_keeps_native_rules(
     cli: Mock, chat_store: ContextStore, rules_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("core.development.codex_model._PROJECT_ROOT", rules_root)
-    monkeypatch.setattr("core.development.evaluation_root", lambda: rules_root)
+    monkeypatch.setattr("workbench.models.codex_model._PROJECT_ROOT", rules_root)
+    monkeypatch.setattr("workbench.workflow.entry.evaluation_root", lambda: rules_root)
     prepare = CodexChatModel._prepare_input
 
     def change_prompt(
@@ -448,7 +458,7 @@ def test_changed_final_prompt_keeps_native_rules(
 
 def test_workbench_missing_notice_only_for_confirmed_absence(rules_root: Path) -> None:
     context = ProjectContext(root=rules_root, workbench=True)
-    arch = rules_root / "core" / "ARCHITECTURE.md"
+    arch = rules_root / "workbench" / "ARCHITECTURE.md"
     arch.parent.mkdir()
 
     def references(selected: ProjectContext) -> tuple[str, ...]:
@@ -458,13 +468,13 @@ def test_workbench_missing_notice_only_for_confirmed_absence(rules_root: Path) -
 
     assert not references(context.model_copy(update={"include_architecture": False}))
     assert not references(context.model_copy(update={"workbench": False}))
-    assert "当前工作区缺少 core/ARCHITECTURE.md" in references(context)[0]
+    assert "当前工作区缺少 workbench/ARCHITECTURE.md" in references(context)[0]
     assert len(load_project_documents(Role.PROJECT_MANAGER, context)) == 1
     arch.write_text(" ", encoding="utf8")
     assert not references(context)
     arch.write_text("核对实际资料", encoding="utf8")
-    assert references(context) == ("【core/ARCHITECTURE.md】\n核对实际资料",)
-    with patch("core.roles.project_context.ProjectSectionRetriever.invoke", return_value=[]):
+    assert references(context) == ("【workbench/ARCHITECTURE.md】\n核对实际资料",)
+    with patch("workbench.context.project_context.ProjectSectionRetriever.invoke", return_value=[]):
         assert (
             len(
                 load_project_documents(
@@ -537,9 +547,9 @@ def test_pathless_retrieval_reaches_original_roles_without_extra_turns(
     )
     sources = {"core/price.py": "def subtotal(): return 'private-code'"}
     with (
-        patch("core.development.retrieval_scope.load_sources", return_value=sources),
+        patch("workbench.tools.retrieval_scope.load_sources", return_value=sources),
         patch("workbench.models.gemma.extract_features", side_effect=AssertionError),
-        patch("core.development.codex_model.run_metered", side_effect=cli) as driver,
+        patch("workbench.models.codex_model.run_metered", side_effect=cli) as driver,
     ):
         result = run_development("修改 subtotal 函数并验证", execute=True)
     assert result.status == "routed" and driver.call_count == 5
@@ -556,10 +566,10 @@ def test_first_read_plan_uses_only_current_visible_handoffs(
     settings = get_development_settings().model_copy(update={"standard_tools": True})
     monkeypatch.setattr("backend.config._development", settings)
     feasibility = (
-        "核实调用。\n实现|core/roles/cart.py|Cart.total|15"
+        "核实调用。\n实现|workbench/agents/cart.py|Cart.total|15"
         "\n调用|frontend/page.ts|render\n用例|tests/test_cart.py|test_total|7"
     )
-    latest = {**_LOCATION, "path": "core/roles/cart.py", "symbol": "Cart.total"}
+    latest = {**_LOCATION, "path": "workbench/agents/cart.py", "symbol": "Cart.total"}
     _set_replies(
         cli,
         _decision("execution", Role.BACKEND_DEVELOPER),
@@ -569,7 +579,7 @@ def test_first_read_plan_uses_only_current_visible_handoffs(
         _PASSED,
         _AUDIT,
     )
-    with patch("core.development.codex_model.run_metered", side_effect=cli) as driver:
+    with patch("workbench.models.codex_model.run_metered", side_effect=cli) as driver:
         result = run_development("修改筛选并验证", execute=True)
     assert result.status == "routed"
     prompts = [call.kwargs["prompt"].decode() for call in driver.call_args_list]
@@ -596,7 +606,7 @@ def test_workbench_native_tools_are_scoped_to_roles(
         _PASSED,
         _AUDIT,
     )
-    with patch("core.development.codex_model.run_metered", side_effect=cli) as driver:
+    with patch("workbench.models.codex_model.run_metered", side_effect=cli) as driver:
         if evaluation:
             with evaluation_workspace("gpt-test") as root, measure_trial():
                 (root / "AGENTS.md").write_text("模拟规则", encoding="utf8")
@@ -658,9 +668,9 @@ def test_excerpts_stay_out_of_shared_context_and_do_not_trigger_summary(
         evaluation_workspace("gpt-test") as root,
         measure_trial(),
         fork_session() if fork else nullcontext(),
-        patch("core.development.codex_model.run_metered", side_effect=cli) as driver,
+        patch("workbench.models.codex_model.run_metered", side_effect=cli) as driver,
         patch(
-            "core.development.codex_model.build_source_context",
+            "workbench.models.codex_model.build_source_context",
             side_effect=lambda root, phase, **kw: "" if phase == "breakdown" else snippet,
         ),
     ):
@@ -704,9 +714,9 @@ def test_swe_warmup_precedes_planning_and_excludes_private_messages(
         evaluation_workspace("gpt-test") as root,
         measure_trial() as meters,
         fork_session(warm=True),
-        patch("core.development.codex_model.run_metered", side_effect=cli),
-        patch("core.development.fork_warmup.confirm_parent") as parent,
-        patch("core.development.codex_model.needs_warmup", side_effect=lambda: not parent.called),
+        patch("workbench.models.codex_model.run_metered", side_effect=cli),
+        patch("workbench.models.fork_warmup.confirm_parent") as parent,
+        patch("workbench.models.codex_model.needs_warmup", side_effect=lambda: not parent.called),
     ):
         (root / ".git").mkdir()
         (root / "AGENTS.md").write_text("公共根规则", encoding="utf8")
@@ -740,7 +750,7 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
     with (
         evaluation_workspace("gpt-test") as root,
         measure_trial(),
-        patch("core.development.codex_model.run_metered", side_effect=cli) as driver,
+        patch("workbench.models.codex_model.run_metered", side_effect=cli) as driver,
     ):
         (root / ".git").mkdir()
         (root / "AGENTS.md").write_text("唯一公共规则 </message> & 验证", encoding="utf8")
@@ -787,7 +797,7 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
         assert parts.root_chars == (
             len("【AGENTS.md】\n唯一公共规则 </message> & 验证") if index else 0
         )
-        notice = "【资料核查】当前工作区缺少 core/ARCHITECTURE.md，请说明影响，勿再读取。"
+        notice = "【资料核查】当前工作区缺少 workbench/ARCHITECTURE.md，请说明影响，勿再读取。"
         assert parts.reference_chars == (len(notice) if index else 0)
         assert notice not in common and full.count(notice) == int(index != 0)
         assert (parts.role_chars > 0) == (index != 0)
@@ -910,10 +920,10 @@ def test_delivery_requires_complete_receipts_current_commit_and_one_confirmation
             confirm_delivery(rid, receipt)
     with pytest.raises(TaskConflictError):
         confirm_delivery(rid, receipt.model_copy(update={"revision": task.revision - 1}))
-    with patch("core.monitor.confirm_delivery._check_commit", side_effect=ValueError):
+    with patch("workbench.workflow.confirm_delivery._check_commit", side_effect=ValueError):
         with pytest.raises(ValueError):
             confirm_delivery(rid, receipt)
-    with patch("core.monitor.confirm_delivery._check_commit"):
+    with patch("workbench.workflow.confirm_delivery._check_commit"):
         with pytest.raises(ValueError):
             confirm_delivery(rid, receipt.model_copy(update={"checked_ids": (1, 1)}))
         with TestClient(
@@ -1197,7 +1207,7 @@ def test_prompt_and_credentials_stay_out_of_arguments(
 
 @pytest.mark.parametrize("path", [None, "./codex.exe"])
 def test_missing_or_relative_executable_is_rejected(cli: Mock, path: str | None) -> None:
-    with patch("core.development.codex_model.shutil.which", return_value=path):
+    with patch("workbench.models.codex_model.shutil.which", return_value=path):
         assert run_development("只讨论接口").status == "error"
     cli.assert_not_called()
 
@@ -1276,7 +1286,9 @@ def test_cli_reads_utf8_and_emits_one_json_result(
     capsys: pytest.CaptureFixture[str],
     execute: bool,
 ) -> None:
-    monkeypatch.setattr(sys, "argv", ["core.development", *(["--execute"] if execute else [])])
+    monkeypatch.setattr(
+        sys, "argv", ["workbench.workflow.entry", *(["--execute"] if execute else [])]
+    )
     monkeypatch.setattr(
         sys, "stdin", io.TextIOWrapper(io.BytesIO("请修改页面".encode("utf-8-sig")))
     )
@@ -1318,7 +1330,7 @@ def test_cli_reads_utf8_and_emits_one_json_result(
 
 
 def test_cli_rejects_abbreviated_authorization(cli: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sys, "argv", ["core.development", "--e"])
+    monkeypatch.setattr(sys, "argv", ["workbench.workflow.entry", "--e"])
     with pytest.raises(SystemExit) as caught:
         main()
     assert caught.value.code == 2
@@ -1327,7 +1339,7 @@ def test_cli_rejects_abbreviated_authorization(cli: Mock, monkeypatch: pytest.Mo
 
 def _invoke_chat(monkeypatch: pytest.MonkeyPatch, payload: object, *, execute: bool = False) -> int:
     monkeypatch.setattr(
-        sys, "argv", ["core.development", "--chat", *(["--execute"] if execute else [])]
+        sys, "argv", ["workbench.workflow.entry", "--chat", *(["--execute"] if execute else [])]
     )
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8-sig")
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
@@ -1518,7 +1530,9 @@ def test_chat_without_trusted_id_or_with_context_off_never_reuses_history(
     )
     assert run_development(chat_store.session_id).status == "unsupported"
     with monkeypatch.context() as scoped:
-        scoped.setattr("core.development.task_store._get_task_path", lambda: tmp_path / "other.db")
+        scoped.setattr(
+            "workbench.workflow.task_store._get_task_path", lambda: tmp_path / "other.db"
+        )
         assert run_development(chat).status == "unsupported"
     settings = get_development_settings().model_copy(
         update={"context": DevelopmentContextSettings()}
@@ -1754,7 +1768,7 @@ def test_chat_context_reopens_in_new_process_with_source_ids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path = tmp_path / "tasks.db"
-    monkeypatch.setattr("core.development.task_store._get_task_path", lambda: path)
+    monkeypatch.setattr("workbench.workflow.task_store._get_task_path", lambda: path)
     store = ContextStore(session_id="session-a")
     chat = ChatRequest(text="private-first", session_id=store.session_id)
     assert not load_chat_history(store, chat, "a" * 32, is_resume=False)
@@ -1766,9 +1780,10 @@ def test_chat_context_reopens_in_new_process_with_source_ids(
             """import sys
 from pathlib import Path
 from unittest.mock import patch
-from core.development import ChatRequest, task_store
-from core.development.context_session import load_chat_history
-from core.development.context_store import ContextStore
+from workbench.workflow.entry import ChatRequest
+from workbench.workflow import task_store
+from workbench.context.context_session import load_chat_history
+from workbench.context.context_store import ContextStore
 with patch.object(task_store, '_get_task_path', return_value=Path(sys.argv[1])):
     store = ContextStore(session_id='session-a')
     chat = ChatRequest(text='继续', session_id=store.session_id)
@@ -2125,7 +2140,7 @@ def test_cli_counts_contract_before_granting_task_input(
     )
     # 先测相同任务的实际输入，之后仅增大执行角色的动态项目资料。
     _set_replies(cli, *replies, _completed("完成"))
-    with patch("core.roles.role_agents.load_project_documents", return_value=("规则",)):
+    with patch("workbench.agents.role_agents.load_project_documents", return_value=("规则",)):
         assert run_development(chat, execute=True).status == "routed"
     contract = render_output_schema(ExecutionReport)
     original = cli.call_args.kwargs["input"].decode()
@@ -2135,7 +2150,7 @@ def test_cli_counts_contract_before_granting_task_input(
     cli.reset_mock()
     _set_replies(cli, *replies, *(["历史要点"] if extra else []), _completed("完成"))
     with patch(
-        "core.roles.role_agents.load_project_documents",
+        "workbench.agents.role_agents.load_project_documents",
         side_effect=[("规则",), ("规则",), ("规则" + "甲" * padding,)],
     ):
         result = run_development(
@@ -2419,7 +2434,7 @@ def test_disabled_role_budget_preserves_explicit_history_only(
         get_development_settings().model_copy(update={"context": limits}),
     )
     _set_replies(cli, _decision("discussion", Role.BACKEND_DEVELOPER), "答复")
-    with patch("core.development.codex_model.prepare_context") as prepare:
+    with patch("workbench.models.codex_model.prepare_context") as prepare:
         result = run_development(chat)
     assert result.status == "routed" and result.message == "答复"
     prepare.assert_not_called()
@@ -2460,7 +2475,7 @@ def test_resumed_test_role_compresses_only_history_and_keeps_prior_receipt(
     )
     # 只有独立测试的动态资料使完整输入超预算，审查仍须收到未压缩的历史。
     with patch(
-        "core.roles.role_agents.load_project_documents",
+        "workbench.agents.role_agents.load_project_documents",
         side_effect=[("规则",), ("规则",), ("规则",), (rules,), ("规则",)],
     ):
         result = resume_development(
@@ -2620,7 +2635,7 @@ def test_final_cli_input_is_recounted_even_if_prepared_count_is_wrong(
 ) -> None:
     chat = _seed_long_history(chat_store)
     with patch(
-        "core.development.codex_model.prepare_context",
+        "workbench.models.codex_model.prepare_context",
         return_value=PreparedContext("超" * 32_001, 1, "unused"),
     ):
         result = run_development(chat)
@@ -2634,7 +2649,9 @@ def test_cli_protected_overflow_explains_stop_before_role(
 ) -> None:
     _set_replies(cli, _decision("discussion", Role.BACKEND_DEVELOPER))
     chat = ChatRequest(text="只读", session_id=chat_store.session_id)
-    with patch("core.roles.role_agents.load_project_documents", return_value=("规则" * 16_000,)):
+    with patch(
+        "workbench.agents.role_agents.load_project_documents", return_value=("规则" * 16_000,)
+    ):
         result = run_development(chat)
     assert result.status == "error" and "强制保留" in result.message
     assert cli.call_count == 1 and not chat_store.get_summary()
@@ -2745,7 +2762,7 @@ def test_chat_rejects_unsafe_envelopes_before_calling_cli(
 def test_unbound_request_cannot_dispatch_or_generate_monitor_link(
     cli: Mock, invalid_id: str | None
 ) -> None:
-    with patch("core.development.request_context", return_value=nullcontext(invalid_id)):
+    with patch("workbench.workflow.entry.request_context", return_value=nullcontext(invalid_id)):
         result = run_development(ChatRequest(text="修改模块"), execute=True)
     assert result.status == "unavailable" and "请求编号" in result.message
     assert result.request_id is result.monitor_url is None
@@ -2769,7 +2786,7 @@ def test_execution_requires_recorded_start(
     )
     monkeypatch.setattr("backend.config._development", settings)
     with (
-        patch("core.logger.llm_log._EventFile.flush", side_effect=OSError("private"))
+        patch("workbench.logger.llm_log._EventFile.flush", side_effect=OSError("private"))
         if failure == "write"
         else nullcontext()
     ):
@@ -2789,7 +2806,7 @@ def test_execution_requires_recorded_start(
 def test_dispatch_failure_preserves_request_without_retry(
     cli: Mock, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    with patch("core.development._get_service", side_effect=RuntimeError("private")) as get:
+    with patch("workbench.workflow.entry._get_service", side_effect=RuntimeError("private")) as get:
         result = run_development("private", execute=True)
     assert result.status == "error" and "勿自动重试" in result.message
     get.assert_called_once()
@@ -3578,9 +3595,9 @@ def interrupted_task(cli: Mock, monkeypatch: pytest.MonkeyPatch) -> DevelopmentT
     assert saved.state.reports[0].message == "private-first"
     _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write"])
     shutdown_llm_logging()
-    monkeypatch.setattr("core.intent.intent_router._router", None)
-    monkeypatch.setattr("core.roles.role_agents._agents", {})
-    monkeypatch.setattr("core.development._service", None)
+    monkeypatch.setattr("workbench.workflow.intent.intent_router._router", None)
+    monkeypatch.setattr("workbench.agents.role_agents._agents", {})
+    monkeypatch.setattr("workbench.workflow.entry._service", None)
     cli.reset_mock()
     return saved
 

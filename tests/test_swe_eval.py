@@ -6,22 +6,40 @@ from unittest.mock import patch
 
 import pytest
 
-import core.development as development
+import workbench.workflow.entry as development
 from backend.config import DevelopmentSettings
-from core.development import ChatRequest, DevelopmentTask
-from core.development.codex_model import codex_command, evaluation_workspace, in_evaluation
-from core.development.swe_usage import start_meter
-from core.development.task_decisions import get_decision_actions
-from core.development.task_store import TaskSession
-from core.intent import RouteResult
-from core.monitor import swe_eval, swe_trial
-from core.monitor.backend.swe_api import read_swe, read_swe_history
-from core.monitor.swe_dataset import TASKS, extract_patch
+from workbench.evaluation import swe_eval, swe_trial
+from workbench.evaluation.swe_dataset import TASKS, extract_patch
+from workbench.logger.swe_usage import start_meter
+from workbench.models.codex_model import codex_command, evaluation_workspace, in_evaluation
+from workbench.monitor.backend.swe_api import read_swe, read_swe_history
+from workbench.workflow.entry import ChatRequest, DevelopmentTask
+from workbench.workflow.intent import RouteResult
+from workbench.workflow.task_decisions import get_decision_actions
+from workbench.workflow.task_store import TaskSession
 
 _TASK = TASKS[0]
 _BASE = "1" * 40
 _MODEL = "gpt-test"
 _RID = "1" * 32
+
+
+def test_historical_calibration_survives_host_reorganization(tmp_path: Path) -> None:
+    # 7510fef 版五道题与隐藏测试的校准摘要，不涉及真实模型。
+    assert swe_eval._digest(_MODEL) == (
+        "5c90ac190ba61fbc8ee01c7e3d55f0c3ca4d49d6981be744a484976de5a095d0"
+    )
+    historical = b"core/monitor/backend/quiz_models.py\0core/monitor/backend/README.md"
+    with patch("workbench.evaluation.swe_dataset.command", side_effect=[b"", historical, b"diff"]):
+        assert extract_patch(tmp_path, _TASK) == b"diff"
+    with (
+        patch(
+            "workbench.evaluation.swe_dataset.command",
+            side_effect=[b"", b"workbench/evaluation/quiz_models.py"],
+        ),
+        pytest.raises(ValueError, match="补丁超出范围"),
+    ):
+        extract_patch(tmp_path, _TASK)
 
 
 def test_manual_evaluation_rechecks_original_plan() -> None:
@@ -71,13 +89,15 @@ def test_sandbox_scoped_to_independent_copy() -> None:
 def test_new_test_allowed_existing_test_rejected(tmp_path: Path) -> None:
     with (
         patch(
-            "core.monitor.swe_dataset.command", side_effect=[b"", b"tests/test_case.py", b"exists"]
+            "workbench.evaluation.swe_dataset.command",
+            side_effect=[b"", b"tests/test_case.py", b"exists"],
         ),
         pytest.raises(ValueError),
     ):
         extract_patch(tmp_path, _TASK)
     with patch(
-        "core.monitor.swe_dataset.command", side_effect=[b"", b"tests/test_case.py", b"", b"diff"]
+        "workbench.evaluation.swe_dataset.command",
+        side_effect=[b"", b"tests/test_case.py", b"", b"diff"],
     ):
         assert extract_patch(tmp_path, _TASK) == b"diff"
 

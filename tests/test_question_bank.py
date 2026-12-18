@@ -10,15 +10,15 @@ import pytest
 from fastapi.testclient import TestClient
 from langsmith.utils import LangSmithConnectionError
 
-from core.monitor import import_questions
-from core.monitor.backend import create_app
-from core.monitor.backend.question_bank import (
+from workbench.evaluation import import_questions
+from workbench.evaluation.question_bank import (
     DATASET_NAME,
     SHARE_ID,
     SOURCE_URL,
     get_question_path,
     read_question_bank,
 )
+from workbench.monitor.backend.monitor_api import create_app
 
 _ORIGIN = "http://127.0.0.1:8765"
 _URL = "/api/question-bank"

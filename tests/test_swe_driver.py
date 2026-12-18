@@ -10,13 +10,14 @@ from unittest.mock import ANY, Mock, call, patch
 
 import pytest
 
-from core.development import agent_tools, swe_driver, tool_cache
-from core.development.codex_model import codex_command, evaluation_workspace
-from core.development.swe_driver import PlanningStep, _Session, run_metered
-from core.development.swe_usage import TurnMeter
-from core.intent.task_state import MonitoringInterruptedError
-from core.logger.codex_events import CodexEvents
-from core.roles import Role
+from workbench.agents import Role
+from workbench.logger.codex_events import CodexEvents
+from workbench.logger.swe_usage import TurnMeter
+from workbench.models import swe_driver
+from workbench.models.codex_model import codex_command, evaluation_workspace
+from workbench.models.swe_driver import PlanningStep, _Session, run_metered
+from workbench.tools import agent_tools, tool_cache
+from workbench.workflow.intent.task_state import MonitoringInterruptedError
 
 
 def _handshake(root: Path, write: bool = True) -> dict[str, object]:
@@ -110,11 +111,11 @@ def test_workbench_protocol_batches_reads_separately_before_and_after_verificati
     meter = TurnMeter(role.value)
     tools = Mock()
     with (
-        patch("core.logger.codex_events.log_event") as log,
-        patch("core.development.swe_driver.subprocess.Popen") as popen,
-        patch("core.development.agent_tools.call_tool", tools.verify),
-        patch("core.development.agent_tools.call_read_batch", tools.batch),
-        patch("core.development.swe_driver.is_request_tracked", return_value=True),
+        patch("workbench.logger.codex_events.log_event") as log,
+        patch("workbench.models.swe_driver.subprocess.Popen") as popen,
+        patch("workbench.tools.agent_tools.call_tool", tools.verify),
+        patch("workbench.tools.agent_tools.call_read_batch", tools.batch),
+        patch("workbench.models.swe_driver.is_request_tracked", return_value=True),
     ):
         popen.side_effect = lambda argv, **kw: spawn(
             [sys.executable, "-u", "-c", _DYNAMIC_SERVER, json.dumps(handshake)], **kw
@@ -236,8 +237,8 @@ def test_fork_binds_source_and_role_before_tool_dispatch(tmp_path: Path) -> None
 def test_dynamic_tools_bind_item_to_call_identity_permission_and_stage() -> None:
     with (
         evaluation_workspace("gpt-test") as root,
-        patch("core.development.agent_tools.call_read_batch") as batch,
-        patch("core.development.swe_driver.is_request_tracked", return_value=True) as tracked,
+        patch("workbench.tools.agent_tools.call_read_batch") as batch,
+        patch("workbench.models.swe_driver.is_request_tracked", return_value=True) as tracked,
     ):
         command = [*codex_command("codex", False)[1], "-"]
         role = Role.CODE_REVIEWER
@@ -314,8 +315,8 @@ def test_dynamic_tools_bind_item_to_call_identity_permission_and_stage() -> None
 def test_read_batch_boundaries_and_no_replay(mode: str) -> None:
     with (
         evaluation_workspace("gpt-test") as root,
-        patch("core.development.agent_tools.call_read_batch") as batch,
-        patch("core.development.swe_driver.is_request_tracked", return_value=True) as tracked,
+        patch("workbench.tools.agent_tools.call_read_batch") as batch,
+        patch("workbench.models.swe_driver.is_request_tracked", return_value=True) as tracked,
     ):
         command = [*codex_command("codex", False)[1], "-"]
         session = _Session(
@@ -421,7 +422,7 @@ def test_nonadjacent_confirmed_reads_shorten_once_and_reset_on_edit_or_check() -
     with (
         evaluation_workspace("gpt-test") as root,
         tool_cache.tool_session(),
-        patch("core.development.swe_driver.is_request_tracked", return_value=True),
+        patch("workbench.models.swe_driver.is_request_tracked", return_value=True),
         patch.object(agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)),
     ):
         subprocess.run(["git", "init", "-q"], cwd=root, check=True)
@@ -450,7 +451,7 @@ def test_confirmed_read_window_is_bounded_and_uses_current_snapshots() -> None:
     with (
         evaluation_workspace("gpt-test") as root,
         tool_cache.tool_session(),
-        patch("core.development.swe_driver.is_request_tracked", return_value=True),
+        patch("workbench.models.swe_driver.is_request_tracked", return_value=True),
         patch.object(agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)),
     ):
         subprocess.run(["git", "init", "-q"], cwd=root, check=True)
@@ -470,7 +471,7 @@ def test_repeat_notice_needs_confirmed_full_result_and_a_fresh_sandbox_check() -
     with (
         evaluation_workspace("gpt-test") as root,
         tool_cache.tool_session(),
-        patch("core.development.swe_driver.is_request_tracked", return_value=True),
+        patch("workbench.models.swe_driver.is_request_tracked", return_value=True),
         patch.object(
             agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)
         ) as sandbox,
@@ -508,7 +509,7 @@ def test_unconfirmed_or_incomplete_reads_are_not_shortened() -> None:
     with (
         evaluation_workspace("gpt-test") as root,
         tool_cache.tool_session(),
-        patch("core.development.swe_driver.is_request_tracked", return_value=True),
+        patch("workbench.models.swe_driver.is_request_tracked", return_value=True),
         patch.object(agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)),
     ):
         subprocess.run(["git", "init", "-q"], cwd=root, check=True)
@@ -633,8 +634,8 @@ def test_planning_reuses_only_matching_read_only_session(tmp_path: Path, change:
     commands = [["document", "breakdown"]] if change == "none" else [["document"], ["breakdown"]]
     shared = "private rules"
     with (
-        patch("core.logger.codex_events.log_event") as log,
-        patch("core.development.swe_driver.subprocess.Popen") as popen,
+        patch("workbench.logger.codex_events.log_event") as log,
+        patch("workbench.models.swe_driver.subprocess.Popen") as popen,
         evaluation_workspace("gpt-test") as root,
     ):
         for i, phase in enumerate(["document", "breakdown"]):
@@ -790,7 +791,7 @@ def test_incomplete_turn_cannot_publish_totals(fault: str) -> None:
             else:
                 total.update(inputTokens=70, totalTokens=99)
             notify("thread/tokenUsage/updated", tokenUsage={"total": total})
-        with patch("core.logger.codex_events.log_event") as log:
+        with patch("workbench.logger.codex_events.log_event") as log:
             notify("turn/completed", turn={"id": "ok", "status": "completed"})
             assert "input_tokens" not in log.call_args.kwargs
         assert session.usage == {} and not session.meter.is_complete
@@ -838,8 +839,8 @@ def test_protocol_process(tmp_path: Path, mode: str) -> None:
     spawn = subprocess.Popen
     with (
         evaluation_workspace("gpt-test") as root,
-        patch("core.logger.codex_events.log_event") as log,
-        patch("core.development.swe_driver.subprocess.Popen") as popen,
+        patch("workbench.logger.codex_events.log_event") as log,
+        patch("workbench.models.swe_driver.subprocess.Popen") as popen,
     ):
         command = codex_command("codex", True)[1]
         command.extend(["--output-last-message", str(path), "--output-schema", str(schema), "-"])
@@ -905,7 +906,7 @@ def test_protocol_process(tmp_path: Path, mode: str) -> None:
 def test_unknown_tool_outcome_aborts_before_responding_or_dispatching_next_step(code: str) -> None:
     with (
         evaluation_workspace("gpt-test") as root,
-        patch("core.development.swe_driver.is_request_tracked", return_value=True),
+        patch("workbench.models.swe_driver.is_request_tracked", return_value=True),
         patch.object(
             agent_tools, "call_read_batch", return_value=[agent_tools._result(error=code)]
         ) as dispatch,
