@@ -2,6 +2,9 @@
 
 import logging
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
@@ -9,12 +12,39 @@ from time import perf_counter
 from workbench.agents.role_prompts import Role
 from workbench.logger import log_event
 from workbench.retrieval import CodeRetriever, RetrievalRequest, RetrievalResult
+from workbench.retrieval.code_index import Symbol, parse_symbols
 from workbench.retrieval.code_search import _SOURCE as _ROLE_SOURCE
 from workbench.retrieval.project_ranking import _scope
 from workbench.retrieval.query import SOURCE_PATH, can_discover
 from workbench.tools.file_snapshot import read_snapshot
 
 from .tool_scope import PRIVATE_KEY, ToolError, list_sources, source_scope
+
+_public_task: ContextVar[tuple[Path, str, str] | None] = ContextVar("public_task", default=None)
+# 固定题面中的字段类型约束，只匹配到类型名。并列的限制仍交给范围检查。
+_VALUE_RULE = re.compile(
+    r"(?:只|仅)接受(?:正整数|整数|浮点数|布尔值|字符串|数值)(?=[并且。，；,;\n]|$)"
+)
+
+
+@contextmanager
+def public_task_scope(
+    root: Path, prompt: str, requirement: str, paths: tuple[str, ...]
+) -> Iterator[None]:
+    """只由可信评测入口绑定公开题面。模板的写入和执行约束仍随原话交给角色。"""
+    if (
+        not requirement
+        or requirement not in prompt
+        or not paths
+        or any(p not in prompt for p in paths)
+    ):
+        raise ValueError("公开检索材料与题面不一致")
+    token = _public_task.set((root, prompt, "\n".join((requirement, *paths))))
+    try:
+        yield
+    finally:
+        _public_task.reset(token)
+
 
 _SOURCE = re.compile(
     r"(?:(?:core|workbench)/(?:[A-Za-z_]\w*/)*|tests/test_)[A-Za-z_]\w*\.py", re.ASCII
@@ -79,7 +109,7 @@ def _fingerprint(root: Path, sources: dict[str, str]) -> bytes:
     return digest.digest()
 
 
-def _describe(result: RetrievalResult, budget: int) -> str:
+def _describe(result: RetrievalResult, budget: int, selected: tuple[Symbol, ...] = ()) -> str:
     frontend = sum(p.endswith((".ts", ".tsx")) for p in result.searched)
     summary = (
         f"【预检索线索】工作台与公开测试，Python {len(result.searched) - frontend} 份，"
@@ -92,7 +122,8 @@ def _describe(result: RetrievalResult, budget: int) -> str:
     rows = [summary]
     remaining = budget - len(summary) - len(notice) - 1
     omitted = False
-    for match in result.matches:
+    priorities = {symbol.name: i for i, symbol in enumerate(selected)}
+    for match in sorted(result.matches, key=lambda m: priorities.get(m.name, len(selected))):
         row = f"{match.relation} {match.name} L{match.line}-{match.end}"
         if match.is_interface:
             row += " [接口]"
@@ -112,6 +143,43 @@ def _describe(result: RetrievalResult, budget: int) -> str:
     return "\n".join(rows)
 
 
+def _prepare_evidence(
+    result: RetrievalResult, sources: dict[str, str], budget: int, excerpts: list[Symbol] | None
+) -> str:
+    if excerpts is None or result.status not in ("found", "partial"):
+        return _describe(result, budget)
+    # 缓存只保存坐标。每个角色在当前已核实的内存快照中重新确认整段定义。
+    parsed: dict[str, dict[str, Symbol]] = {}
+    order = ("definition", "caller", "test", "reference", "related_test")
+    priorities = {relation: index for index, relation in enumerate(order)}
+    matches = sorted(
+        (m for m in result.matches if m.relation in priorities),
+        key=lambda m: (priorities[m.relation], m.relation == "reference" and m.is_interface),
+    )
+    selected: dict[str, Symbol] = {}
+    for match in matches:
+        path = match.name.partition(":")[0]
+        if (
+            match.relation in selected
+            or not path.endswith(".py")
+            or len(match.name) > 150
+            or path not in sources
+            or path not in result.searched
+        ):
+            continue
+        if path not in parsed:
+            parsed[path] = parse_symbols(path, sources[path])
+        symbol = parsed[path].get(match.name)
+        if symbol and (symbol.start, symbol.end) == (match.line, match.end):
+            selected[match.relation] = symbol
+        if len(selected) == 3:
+            break
+    if "definition" not in selected:
+        return _describe(result, budget)
+    excerpts.extend(selected.values())
+    return _describe(result, min(440, budget), tuple(selected.values()))
+
+
 def discover_code(
     root: Path,
     phase: str | None,
@@ -119,6 +187,7 @@ def discover_code(
     *,
     budget: int = 1600,
     has_candidates: bool = False,
+    excerpts: list[Symbol] | None = None,
 ) -> str:
     """仅由已受监测的标准工具角色调用。按调度复用坐标，重新核对可读清单与内容。"""
     ranking = _scope.get()
@@ -129,15 +198,20 @@ def discover_code(
         or phase not in ("document", "task", "test", "review", "repair")
     ):
         return ""
-    paths = SOURCE_PATH.findall(ranking.text.replace("\\", "/"))
+    public = _public_task.get()
+    if public and public[:2] != (root, ranking.text):
+        return ""
+    task = public[2] if public else ranking.text
+    probe = _VALUE_RULE.sub(" ", task) if public else task
+    paths = SOURCE_PATH.findall(task.replace("\\", "/"))
     if paths:
         if not has_candidates and not all(
             _ROLE_SOURCE.fullmatch(p) or p.endswith((".ts", ".tsx")) for p in paths
         ):
             return ""
-        if not can_discover(ranking.text.replace("\\", "/"), with_paths=True):
+        if not can_discover(probe.replace("\\", "/"), with_paths=True):
             return ""
-    elif not can_discover(ranking.text):
+    elif not can_discover(task):
         return ""
     start = perf_counter()
     with ranking.lock:
@@ -156,13 +230,14 @@ def discover_code(
             stamp = _fingerprint(root, sources)
             previous = ranking.discovery
             if previous and previous[0] == stamp:
-                return _describe(previous[1], budget)
+                return _prepare_evidence(previous[1], sources, budget, excerpts)
             request = RetrievalRequest(
                 role=role.value,
-                task=ranking.text,
+                task=task,
                 scope=tuple(sources),
                 use_gemma=(
                     ranking.mode == "gemma_code"
+                    and public is None
                     and previous is None
                     and ranking.code_selection is None
                 ),
@@ -170,8 +245,9 @@ def discover_code(
             result = CodeRetriever(sources).retrieve(request)
             if _fingerprint(root, load_sources(root)) != stamp:
                 raise ToolError("snapshot_changed")
+            evidence = _prepare_evidence(result, sources, budget, excerpts)
             ranking.discovery = stamp, result
-        except (OSError, ToolError, ValueError, RuntimeError):
+        except (OSError, ToolError, ValueError, RuntimeError, SyntaxError, OverflowError):
             log_event(
                 "retrieval.static_failed",
                 "静态定位不可用，按原范围核实",
@@ -203,4 +279,4 @@ def discover_code(
                 "已提供代码坐标",
                 elapsed_ms=elapsed,
             )
-        return _describe(result, budget)
+        return evidence

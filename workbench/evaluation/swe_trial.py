@@ -30,6 +30,7 @@ from workbench.models.codex_model import (
 from workbench.models.swe_driver import fork_session, run_metered
 from workbench.monitor.backend.event_feed import iter_history
 from workbench.monitor.backend.swe_api import CacheCall, Outcome, Stage, ToolCounts
+from workbench.tools.retrieval_scope import public_task_scope
 from workbench.workflow.delivery import delivery_gap
 from workbench.workflow.entry import ChatRequest, _run_development, run_development
 from workbench.workflow.intent import RouteResult
@@ -330,11 +331,11 @@ def _collect(
         print(task.id, arm, "ready", flush=True)
         started = perf_counter()
         if arm == "platform":
-            reply = (
-                _resume_access(task, root, *resume_access)
-                if resume_access
-                else run_development(task.prompt, execute=True)
-            )
+            if resume_access:
+                reply = _resume_access(task, root, *resume_access)
+            else:
+                with public_task_scope(root, task.prompt, task.requirement, task.production_paths):
+                    reply = run_development(task.prompt, execute=True)
             result.elapsed_ms = round((perf_counter() - started) * 1000)
             if resume_access and reply.request_id != resume_access[0]:
                 raise ValueError("原任务编号异常")

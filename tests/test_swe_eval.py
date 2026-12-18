@@ -8,11 +8,20 @@ import pytest
 
 import workbench.workflow.entry as development
 from backend.config import DevelopmentSettings
+from workbench.agents import Role
+from workbench.context.source_context import build_source_context
 from workbench.evaluation import swe_eval, swe_trial
 from workbench.evaluation.swe_dataset import TASKS, extract_patch
 from workbench.logger.swe_usage import start_meter
-from workbench.models.codex_model import codex_command, evaluation_workspace, in_evaluation
+from workbench.models.codex_model import (
+    codex_command,
+    evaluation_root,
+    evaluation_workspace,
+    in_evaluation,
+)
 from workbench.monitor.backend.swe_api import read_swe, read_swe_history
+from workbench.retrieval.project_ranking import retrieval_session
+from workbench.tools import retrieval_scope
 from workbench.workflow.entry import ChatRequest, DevelopmentTask
 from workbench.workflow.intent import RouteResult
 from workbench.workflow.task_decisions import get_decision_actions
@@ -115,6 +124,41 @@ def prepared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         folder.mkdir()
         swe_eval.calibrate(folder, _MODEL)
     return folder
+
+
+def test_platform_search_uses_public_fields_only_in_the_current_copy(prepared: Path) -> None:
+    sources = {
+        _TASK.production_paths[0]: "class Run:\n    version = 1\n",
+        "core/monitor/backend/store.py": "from .quiz_models import Run\ndef save(): return Run()",
+        "tests/test_model.py": (
+            "from core.monitor.backend.quiz_models import Run\ndef test_run(): Run()"
+        ),
+    }
+
+    def respond(text: str, *, execute: bool) -> RouteResult:
+        root = evaluation_root()
+        assert root and text == _TASK.prompt and execute
+        with retrieval_session(text, "gemma_code"):
+            assert not build_source_context(root.parent, "task", role=Role.BACKEND_DEVELOPER)
+            context = build_source_context(root, "task", role=Role.BACKEND_DEVELOPER)
+            assert "class Run:" in context and "def save(): return Run()" in context
+            assert "def test_run(): Run()" in context
+            assert _TASK.suite not in context and _TASK.reference not in context
+        return RouteResult(status="error", message="模拟结束")
+
+    with (
+        patch.object(swe_trial, "run_development", side_effect=respond) as run,
+        patch.object(retrieval_scope, "_catalog", return_value=list(sources)),
+        patch.object(retrieval_scope, "load_sources", return_value=sources) as load,
+        patch.object(retrieval_scope, "log_event"),
+        patch("workbench.models.gemma.GemmaSession.keywords", side_effect=AssertionError),
+    ):
+        swe_trial.attempt(_TASK, _BASE, _MODEL, "platform", prepared / "JP-001-platform")
+        run.assert_called_once()
+        assert load.call_count == 2
+        with retrieval_session(_TASK.prompt, "static"):
+            assert not build_source_context(prepared, "task", role=Role.BACKEND_DEVELOPER)
+            assert load.call_count == 2
 
 
 @pytest.mark.parametrize(

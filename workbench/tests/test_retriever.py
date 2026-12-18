@@ -112,12 +112,68 @@ def test_first_turn_rechecks_tracked_sources(tmp_path: Path) -> None:
     ):
         text = build_source_context(tmp_path, "document", role=Role.PROJECT_MANAGER)
         assert "core/cards.py:charge L1" in text and "test_card" in text
+        assert "1: def charge()" in text and "… 省略 L2-3" in text
+        assert "2: def sell(): charge()" in text and "2: def test_card(): charge()" in text
         assert "private-source" not in text and "hidden" not in text
         assert text == build_source_context(tmp_path, "task", role=_ROLE)
+        planned = build_source_context(
+            tmp_path, "task", role=_ROLE, locations=("core/shop.py:sell", "core/cards.py:charge")
+        )
+        assert "read_batch读2" in planned and "read_batch读1" not in planned
         (tmp_path / "core/cards.py").write_text("\n" + _SOURCE["core/cards.py"], encoding="utf-8")
         assert "charge L2" in build_source_context(tmp_path, "review", role=Role.CODE_REVIEWER)
         keywords.assert_called_once()
         assert _TASK not in str(log.call_args_list) and "cards.py" not in str(log.call_args_list)
+
+
+def test_long_caller_focuses_on_match_and_refreshes_between_roles(tmp_path: Path) -> None:
+    sources = dict(_SOURCE)
+    prefix = "from .cards import charge\ndef sell():\n" + "    wait()\n" * 140
+    sources["core/shop.py"] = prefix + "    charge()\n    api_key = 123\n"
+    with (
+        retrieval_session("定位 charge 方法", "static"),
+        patch.object(retrieval_scope, "load_sources", return_value=sources),
+        patch.object(retrieval_scope, "log_event"),
+    ):
+        text = build_source_context(tmp_path, "task", role=_ROLE)
+        assert len(text) <= 1800 and "143:     charge()" in text
+        assert "省略 L3-142" in text and "api_key" not in text
+        sources["core/shop.py"] = prefix + "    return charge()\n"
+        review = build_source_context(tmp_path, "review", role=Role.CODE_REVIEWER)
+        assert "143:     return charge()" in review and "143:     charge()" not in review
+        assert "private-source" not in review
+
+
+def test_ambiguous_definitions_are_coordinates_only(tmp_path: Path) -> None:
+    sources = {**_SOURCE, "core/other.py": "def charge(): return 100"}
+    with (
+        retrieval_session("定位 charge 函数", "static"),
+        patch.object(retrieval_scope, "load_sources", return_value=sources),
+        patch.object(retrieval_scope, "log_event"),
+    ):
+        text = build_source_context(tmp_path, "task", role=_ROLE)
+        assert "ambiguous" in text and "def charge" not in text
+        assert "当前代码快照" not in text
+
+
+def test_public_scope_is_tied_to_the_exact_task_and_workspace(tmp_path: Path) -> None:
+    path = "core/cards.py"
+    requirement = "定位 charge，参数只接受整数，禁止读取测试。"
+    prompt = f"修改 {path}。{requirement}仅在副本内。"
+    with (
+        patch.object(retrieval_scope, "load_sources", side_effect=AssertionError),
+        patch.object(retrieval_scope, "_catalog", side_effect=AssertionError),
+        retrieval_scope.public_task_scope(tmp_path, prompt, requirement, (path,)),
+    ):
+        with retrieval_session(prompt, "static"):
+            assert not build_source_context(tmp_path, "task", role=_ROLE)
+        with retrieval_session("定位 charge 函数", "static"):
+            assert not build_source_context(tmp_path, "task", role=_ROLE)
+        with (
+            pytest.raises(ValueError),
+            retrieval_scope.public_task_scope(tmp_path, prompt, requirement, ("core/unlisted.py",)),
+        ):
+            pytest.fail("不应接受未列入公开题面的路径")
 
 
 @pytest.mark.parametrize(

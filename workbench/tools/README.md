@@ -8,6 +8,8 @@
 
 ## 标准工具
 
+宿主将预检索命中的 Python 定义与本次内存快照中的 AST 名称、首尾行逐项核对。优先提供实现、调用方和测试，没有直接证据时可保留普通引用或间接测试线索。只对明确命中或部分命中准备片段，歧义检索仅提供坐标。前端保留坐标和接口提示。沿用 [parse_symbols](../retrieval/code_index.py) 和[首轮片段过滤](../context/source_context.py)。LangChain 的 BaseRetriever 不能核实当前可读清单及原始行号。只复用检索坐标，每个角色从本轮已核验快照选取内容，不发起额外模型或动态工具调用。
+
 [首轮资料](../context/source_context.py)在已监测、启用标准工具且未使用摘要的工作台角色调用中尝试[预检索](retrieval_scope.py)。宿主向[检索模块](../retrieval/README.md)提供清单内已跟踪的工作台 Python、监测台 TypeScript/TSX 和公开测试快照。点名文件还须匹配可读清单，明确限制范围时跳过扩展。源码坐标、接口、补查提示和既有点名片段共用 1800 字符预算。出现缺口由本角色按权限补查。LangChain 的消息组装不核验 Git 文件身份，因此沿用工具清单和文件快照。
 
 [开发配置](../../backend/config/README.md)启用后，普通工作台和 SWE 工作台由[适配器](../models/codex_model.py)在同一次角色调用中使用 [App Server](../models/swe_driver.py)。在本机 codex-cli 0.178.0-alpha.5 验证了实验协议 `thread/start.dynamicTools`，用 `jobpilot` 命名空间接收 `item/tool/call`。不部署 MCP 服务，不改全局配置。普通工作台保留模型配置和默认推理强度，SWE 仍核验指定模型与 low。旧配置可回到原 CLI 方式。协议、监测或回执不匹配即停止，不自动重发。

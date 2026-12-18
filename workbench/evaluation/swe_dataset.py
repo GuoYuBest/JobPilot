@@ -28,12 +28,16 @@ class Task:
     requirement: str
 
     @property
+    def production_paths(self) -> tuple[str, ...]:
+        return tuple(_BACKEND + name for name in self.files)
+
+    @property
     def prompt(self) -> str:
         return (
             "请实际完成以下 JobPilot 后端代码修改并验证。仅在当前独立代码副本内操作。"
             + self.requirement
             + " 生产改动限于 "
-            + "、".join(_BACKEND + name for name in self.files)
+            + "、".join(self.production_paths)
             + "。可新增独立测试及更新相关目录 README.md。不得改已有测试、依赖、配置或其他源码。"
             "只执行本地离线验证，使用已同步的 .venv，限定相关测试即可。"
             "不要启动服务、访问工作区外的项目或历史、调用其他代理、提交或推送。"

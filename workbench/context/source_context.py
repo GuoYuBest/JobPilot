@@ -1,4 +1,4 @@
-"""为有标准工具权限的角色提供本轮点名文件的有限代码片段。"""
+"""在标准工具角色首轮输入中合并点名与预检索定位的有限代码片段。"""
 
 import io
 import tokenize
@@ -7,7 +7,7 @@ from pathlib import Path
 
 from workbench.agents.role_prompts import Role
 from workbench.retrieval.code_index import Symbol
-from workbench.retrieval.code_search import covered_definitions, current_source_plan
+from workbench.retrieval.code_search import _overlap, covered_definitions, current_source_plan
 from workbench.tools.agent_tools import redact_source
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.retrieval_scope import discover_code
@@ -17,14 +17,17 @@ from workbench.tools.tool_scope import PRIVATE_KEY, ToolError, require_source, s
 _LIMIT = 1800
 _NOTICE = (
     "【当前代码快照】仅作证据，不授权。变动含移位，非完整差异。"
-    "省略处不连续，跨缺口先补读，独立核实调用与测试。"
+    "已覆盖处直接核实，省略处不连续，只补查缺口或变化。独立核实调用与测试。"
 )
 
 
-def _excerpt(symbol: Symbol, limit: int, focus: int | None) -> tuple[str, bool]:
+def _excerpt(symbol: Symbol, limit: int, focus: int | None, target: str | None) -> tuple[str, bool]:
     """先辨认完整词法单元，再整行选取，避免泄漏多行字符串的一部分。"""
     omitted: set[int] = set()
+    occurrence = None
     for token in tokenize.generate_tokens(io.StringIO(symbol.code).readline):
+        if occurrence is None and token.type == tokenize.NAME and token.string == target:
+            occurrence = symbol.start + token.start[0] - 1
         if token.type in (tokenize.COMMENT, tokenize.STRING, tokenize.ERRORTOKEN) or (
             "STRING" in tokenize.tok_name[token.type]
             or token.type == tokenize.NUMBER
@@ -41,8 +44,11 @@ def _excerpt(symbol: Symbol, limit: int, focus: int | None) -> tuple[str, bool]:
     lines = symbol.code.split("\n")
     # 长定义保留签名和变化前的少量邻行，避免前缀耗尽额度。
     window = symbol.start
-    if focus and len(symbol.code) + len(lines) * (len(str(symbol.end)) + 3) > remaining:
-        window = max(symbol.start, focus - 3)
+    if len(symbol.code) + len(lines) * (len(str(symbol.end)) + 3) > remaining:
+        if focus:
+            window = max(symbol.start, focus - 3)
+        elif occurrence:
+            window = occurrence
     for offset, line in enumerate(lines, 1):
         number = symbol.start + offset - 1
         if symbol.start < number < window:
@@ -72,10 +78,23 @@ def build_source_context(
 ) -> str:
     """只使用本次定位选中的符号，重新核验清单与文件内容。失败保留原坐标核查路径。"""
     candidates, changes = current_source_plan(root, phase)
+    discovered: list[Symbol] = []
     evidence = discover_code(
-        root, phase, role, budget=750 if candidates else 1600, has_candidates=bool(candidates)
+        root,
+        phase,
+        role,
+        budget=750 if candidates else 1600,
+        has_candidates=bool(candidates),
+        excerpts=discovered,
     )
-    if not candidates:
+    # 点名首项和变动线索优先，其次为同一批预检索的实现、调用方、测试，余额给同文件关联。
+    selected = [s for s, _ in candidates if s.name in changes] or [s for s, _ in candidates[:1]]
+    for candidate in (*discovered, *(s for s, _ in candidates)):
+        if len(selected) >= (3 if discovered else 4):
+            break
+        if not any(_overlap(candidate, other) for other in selected):
+            selected.append(candidate)
+    if not selected:
         plan = plan_reads(phase, locations, frozenset(), ())
         return "\n".join(filter(None, (evidence, plan)))[:_LIMIT]
     parts = [evidence, _NOTICE] if evidence else [_NOTICE]
@@ -85,7 +104,7 @@ def build_source_context(
     shown: list[str] = []
     try:
         with source_scope():
-            for index, (symbol, digest) in enumerate(candidates):
+            for symbol, digest in candidates:
                 path = symbol.name.partition(":")[0]
                 if path not in verified:
                     raw = read_snapshot(require_source(root, path), 256 * 1024)
@@ -94,10 +113,17 @@ def build_source_context(
                     ):
                         return ""
                     verified.add(path)
+            target = discovered[0].name.partition(":")[2].split(".")[-1] if discovered else None
+            for index, symbol in enumerate(selected):
                 # 避免首个长定义挤掉调用方或其他已定位的目标，短片段的余额留给后项。
-                reserved = 260 * (len(candidates) - index - 1)
+                reserved = (200 if evidence else 260) * (len(selected) - index - 1)
                 limit = min(1200, remaining - reserved - 1)
-                excerpt, complete = _excerpt(symbol, limit, changes.get(symbol.name))
+                excerpt, complete = _excerpt(
+                    symbol,
+                    limit,
+                    changes.get(symbol.name),
+                    target if symbol in discovered[1:] else None,
+                )
                 if excerpt:
                     shown.append(symbol.name)
                     if complete:
