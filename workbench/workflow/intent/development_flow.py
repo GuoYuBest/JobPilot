@@ -86,7 +86,7 @@ class DevelopmentFlow:
     def record_document(self, document: RequirementDocument) -> None:
         self._topics = {
             cast(DocumentField, key): summarize_field(value)
-            for key, value in document.model_dump(exclude={"verdict"}).items()
+            for key, value in document.model_dump(exclude={"verdict", "locations", "cases"}).items()
             if value
         }
         if document.verdict != "ready":

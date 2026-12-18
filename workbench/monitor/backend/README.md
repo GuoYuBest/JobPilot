@@ -173,7 +173,7 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 
 令牌复用标准库 `secrets.token_bytes`、`hmac.digest` 与 `compare_digest`，重启后旧令牌失效。版本与操作时间线通过任务库的条件更新一并提交。FastAPI 的 `BackgroundTasks.add_task` 只负责在响应后运行通过校验的继续调用，进程退出不重放。LangChain 1.7.0 的 `HumanInTheLoopMiddleware` 审批模型工具调用，无法核验本机来源、任务范围和快照版本。LangGraph 1.3.3 的 `interrupt` 会从节点开头重入。这里使用原任务的安全断点，沿用已有 LangChain 调用、回调与耗时，不新增加载、HTML 处理、切分、检索或模型集成。
 
-摘要与子任务回执仅供本机同源页面阅读，禁止写入浏览器持久存储、日志或导出。不返回历史对话、整份快照、内部交接字段或复用审查记录。复用任务库的摘要校验、Pydantic 快照和[调度回执顺序](../../workflow/intent/plan_execution.py)，按原编号和轮次显示，无需用模型重新生成。操作事件 `request.supplemented`、`request.confirmed`、`request.cancelled` 仅附固定说明及必要统计，使用同一编号。验证见[决策接口测试](../../../tests/test_task_decisions.py)与[开发入口测试](../../../tests/test_development.py)。
+摘要与子任务回执仅供本机同源页面阅读，禁止写入浏览器持久存储、日志或导出。不返回历史对话、整份快照、内部交接字段或复用审查记录。任务列表沿用原字段，过滤案例编号映射和标准工具执行证据。复用任务库的摘要校验、Pydantic 快照和[调度回执顺序](../../workflow/intent/task_state.py)，按原编号和轮次显示，无需用模型重新生成。操作事件 `request.supplemented`、`request.confirmed`、`request.cancelled` 仅附固定说明及必要统计，使用同一编号。验证见[决策接口测试](../../../tests/test_task_decisions.py)与[开发入口测试](../../../tests/test_development.py)。
 
 ## 事件接口
 

@@ -1,0 +1,316 @@
+"""一次角色调用内，用宿主沙箱与 App Server 的配对回执核实执行证据。"""
+
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from hashlib import sha256
+from pathlib import Path
+from threading import Lock
+from typing import Any, Self
+
+from pydantic import BaseModel, ConfigDict, NonNegativeInt, model_validator
+
+from workbench.agents import Role
+from workbench.logger import get_request_id, is_current_request
+
+from .check_tools import format_python_checks, is_test_target, normalize_test_target
+from .tool_reply import ToolBody, decode_reply
+from .tool_scope import SECRET_LINE, ToolError, _allowed, normalize_path
+
+_TESTS = {"run_tests", "verify_python"}
+_CHECKS = _TESTS | {"check_diff", "type_check", "run_lint"}
+_GIT = {"git_diff", "git_status"}
+
+
+def _is_safe_path(name: str) -> bool:
+    return (
+        bool(re.fullmatch(r"[\w][\w./-]*", name))
+        and not SECRET_LINE.search(name)
+        and _allowed(name)
+    )
+
+
+class VerificationEvidence(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    tests_passed: NonNegativeInt = 0
+    failed: NonNegativeInt = 0
+    is_confirmed: bool = True
+    has_test_failure: bool = False
+    changes: NonNegativeInt = 0
+    diff_read: bool = False
+    verified_targets: tuple[str, ...] = ()
+    changed_paths: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _check_evidence(self) -> Self:
+        if (
+            bool(self.tests_passed) != bool(self.verified_targets)
+            or self.tests_passed < len(self.verified_targets)
+            or (self.failed and self.tests_passed)
+            or (self.has_test_failure and not self.failed)
+            or (not self.is_confirmed and (self.tests_passed or self.has_test_failure))
+            or (self.changed_paths and not self.changes)
+            or any(not is_test_target(p) for p in self.verified_targets)
+            or any(not _is_safe_path(p) for p in self.verified_targets + self.changed_paths)
+            or any(
+                len(set(paths)) != len(paths)
+                for paths in (self.verified_targets, self.changed_paths)
+            )
+        ):
+            raise ValueError("验证证据不完整或路径无效")
+        return self
+
+    @property
+    def has_verified(self) -> bool:
+        return bool(
+            self.is_confirmed and self.tests_passed and self.verified_targets and not self.failed
+        )
+
+
+def _test_outcome(
+    root: Path, name: str, arguments: dict[str, Any], body: ToolBody
+) -> tuple[int, set[str]]:
+    """返回全通过计数与文件，或已核准的用例失败。其他结果均不能作为缺陷依据。"""
+    paths = arguments["tests" if name == "verify_python" else "path"]
+    if isinstance(paths, str):
+        paths = [paths]
+    if (
+        not isinstance(paths, list)
+        or not 1 <= len(paths) <= 8
+        or not all(isinstance(p, str) for p in paths)
+    ):
+        raise ValueError
+    targets = list(dict.fromkeys(normalize_test_target(root, p) for p in paths))
+    files = {target.partition("::")[0] for target in targets}
+    if not all(map(_is_safe_path, files)):
+        raise ValueError
+    failed = body.status == "error"
+    text = body.text
+    if name == "verify_python":
+        # 只有前三步成功且第四步明确执行，才允许按 pytest 的结果核验。
+        first = text.partition("\n")[0].removeprefix("[预检及 check_diff] 完成 ")
+        checks = format_python_checks([first, "ruff OK", "mypy OK", "ok"])
+        prefix = checks.rpartition("\n")[0] + "\n[run_tests] " + ("失败\n" if failed else "完成 ")
+        if not text.startswith(prefix):
+            raise ValueError
+        text = text[len(prefix) :]
+    elif not failed:
+        prefix = ", ".join(targets) + ": "
+        if not text.startswith(prefix):
+            raise ValueError
+        text = text[len(prefix) :]
+    if failed:
+        summary, *nodes = text.split("\n")
+        failures = re.fullmatch(r"([1-9][0-9]{0,5}) failed(?:, [1-9][0-9]{0,5} passed)?", summary)
+        if (
+            body.error != "check_failed"
+            or body.exit_code != 1
+            or not failures
+            or len(nodes) != min(10, int(failures[1]))
+            or any(
+                "::" not in node
+                or not is_test_target(node)
+                or not any(node == target or node.startswith(target + "::") for target in targets)
+                for node in nodes
+            )
+        ):
+            raise ValueError
+        return 0, set()
+    count = re.fullmatch(r"([1-9][0-9]{0,5}) passed", text)
+    if not count or int(count[1]) < len(files):
+        raise ValueError
+    return int(count[1]), files
+
+
+class _Turn:
+    """每个已绑定的会话只由 App Server 收包循环顺序写入。"""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.pending: dict[str, tuple[bool, bytes]] = {}
+        self.active: dict[str, str] = {}
+        self.edited: set[str] = set()
+        self.visible: set[str] = set()
+        self.verified: set[str] = set()
+        self.passed = self.failed = self.changes = 0
+        self.diff_read = self.finished = False
+        self.is_confirmed = True
+        self.has_test_failure = False
+
+    def _mark_unknown(self) -> None:
+        self.is_confirmed = False
+        self.failed += 1
+
+    def observe_native(self, item: dict[str, Any], completed: bool) -> None:
+        # shell 无法证明只读。开始和结束均隔断先前验证，重叠的测试也不能算通过。
+        self.passed = 0
+        self.has_test_failure = False
+        self.verified.clear()
+        self.visible.clear()
+        self.diff_read = False
+        key, kind = item.get("id"), item["type"]
+        if not isinstance(key, str) or not key.strip():
+            self._mark_unknown()
+        elif not completed:
+            if key in self.active:
+                self._mark_unknown()
+            self.active[key] = kind
+        elif (
+            self.active.pop(key, None) != kind
+            or item.get("status") != "completed"
+            or item.get("error") is not None
+            or item.get("success") is False
+        ):
+            self._mark_unknown()
+        elif kind == "fileChange":
+            edits = item.get("changes")
+            if not isinstance(edits, list) or not edits:
+                self._mark_unknown()
+                return
+            self.changes += 1
+            for edit in edits:
+                if isinstance(edit, dict) and isinstance(path := edit.get("path"), str):
+                    try:
+                        name = normalize_path(self.root, path)
+                    except ToolError:
+                        continue
+                    if _is_safe_path(name):
+                        self.edited.add(name)
+
+    def record(self, key: str, name: str, arguments: Any, reply: dict[str, Any]) -> None:
+        if name not in _CHECKS and name not in _GIT:
+            return
+        body = decode_reply(name, reply)
+        if body.truncated and name in _CHECKS:
+            self._mark_unknown()
+            return
+        # 以宿主实际执行时序归属验证。稍后到达的完成事件只确认，不得恢复旧证据。
+        digest = sha256(reply["contentItems"][0]["text"].encode()).digest()
+        self.pending[key] = reply["success"], digest
+        if name in _TESTS:
+            try:
+                count, files = _test_outcome(self.root, name, arguments, body)
+            except (ToolError, ValueError, TypeError, KeyError):
+                self._mark_unknown()
+            else:
+                if count:
+                    self.passed += count
+                    self.verified.update(files)
+                else:
+                    self.has_test_failure = True
+                    self.failed += 1
+        elif body.status == "error":
+            self.failed += int(name in _CHECKS)
+        elif name in _GIT:
+            status = body.text
+            if name == "git_diff":
+                self.diff_read = True
+                if arguments.get("include_status") is not True or not status.startswith(
+                    "[git_status]\n"
+                ):
+                    return
+                status, separator, _ = status.removeprefix("[git_status]\n").partition(
+                    "\n[git_diff]\n"
+                )
+                if not separator or "… [truncated]" in status:
+                    return
+            elif body.truncated:
+                return
+            # git_status 由沙箱对照允许清单生成。只取本轮补丁与现存改动的交集。
+            self.visible = {
+                row[3:]
+                for row in status.splitlines()
+                if re.fullmatch(r"(?:[ MADTCU]{2}|\?\?) .+", row)
+            } & self.edited
+
+    def confirm(self, item: dict[str, Any]) -> None:
+        pending = self.pending.pop(item["id"], None)
+        if pending is None:
+            return
+        success, digest = pending
+        blocks = item.get("contentItems")
+        if not (
+            item.get("status") == ("completed" if success else "failed")
+            and item.get("success") is success
+            and item.get("error") is None
+            and isinstance(blocks, list)
+            and len(blocks) == 1
+            and isinstance(blocks[0], dict)
+            and blocks[0].get("type") == "inputText"
+            and isinstance(text := blocks[0].get("text"), str)
+            and sha256(text.encode()).digest() == digest
+        ):
+            self.is_confirmed = False
+            self.failed += int(success)
+            self.diff_read = False
+            self.visible.clear()
+
+    def snapshot(self) -> VerificationEvidence:
+        if not self.finished or self.active or self.pending:
+            return VerificationEvidence(is_confirmed=False, failed=self.failed + 1)
+        if not self.is_confirmed:
+            return VerificationEvidence(is_confirmed=False, failed=self.failed)
+        return VerificationEvidence(
+            has_test_failure=self.has_test_failure,
+            tests_passed=0 if self.failed else self.passed,
+            verified_targets=() if self.failed else tuple(sorted(self.verified)),
+            failed=self.failed,
+            changes=self.changes,
+            changed_paths=tuple(sorted(self.visible)),
+            diff_read=self.diff_read,
+        )
+
+
+class _Stage:
+    def __init__(self, role: Role | None) -> None:
+        self.role = role
+        self.request_id = get_request_id()
+        self.lock = Lock()
+        self.turn: _Turn | None = None
+        self.result: VerificationEvidence | None = None
+        self.closed = False
+
+    def snapshot(self) -> VerificationEvidence | None:
+        with self.lock:
+            if not self.closed:
+                raise ValueError("角色调用尚未结束")
+            return self.result
+
+
+_stage: ContextVar[_Stage | None] = ContextVar("jobpilot_stage_evidence", default=None)
+
+
+@contextmanager
+def collect_evidence(role: Role | None = None) -> Iterator[_Stage]:
+    stage = _Stage(role)
+    token = _stage.set(stage)
+    try:
+        yield stage
+    finally:
+        _stage.reset(token)
+        with stage.lock:
+            stage.closed = True
+            if stage.turn is not None:
+                stage.result = stage.turn.snapshot()
+                stage.turn = None
+
+
+def bind_evidence(request_id: str, role: Role | None, root: Path) -> _Turn | None:
+    """仅由实际使用标准工具的会话绑定。非标准后端不伪造空验证记录。"""
+    stage = _stage.get()
+    if stage is None:
+        return None
+    with stage.lock:
+        if (
+            stage.closed
+            or stage.turn is not None
+            or not is_current_request(request_id)
+            or stage.request_id != request_id
+            or role is None
+            or (stage.role is not None and stage.role is not role)
+        ):
+            raise ValueError("角色执行证据与请求不符")
+        stage.turn = _Turn(root)
+        return stage.turn

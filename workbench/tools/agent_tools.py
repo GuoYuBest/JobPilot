@@ -25,7 +25,7 @@ from workbench.logger import log_event
 from workbench.logger.tool_names import TOOL_SUBTYPES
 
 from . import check_tools, source_tools, symbol_context, tool_cache
-from .tool_reply import TEXT_LIMIT, TRUNCATION_MARKER, decode_reply, parse_replies
+from .tool_reply import TEXT_LIMIT, TRUNCATION_MARKER, batch_texts, decode_reply, parse_replies
 from .tool_scope import (
     PRIVATE_KEY,
     SECRET_LINE,
@@ -337,19 +337,32 @@ def _run_read(root: Path, job: dict[str, Any]) -> dict[str, Any]:
         if stamp and name in ("search_code", "inspect_code", "find_symbol"):
             # 原来无匹配的路径可能出现了链接等拒绝项，可读文件清单未必发生变化。
             source_tools.search_paths(root, arguments["path"])
-        if stamp and tool_cache.unchanged(stamp, files, partial(read_text, root)):
+        selected = None
+        if stamp and name == "read_batch":
+            selected = {source_tools._split_item(root, item)[0] for item in arguments["items"]}
+        if stamp and tool_cache.unchanged(
+            stamp, files, partial(read_text, root), selected=selected
+        ):
             return {"reused": True}
     except (ToolError, OSError, UnicodeError):
         # 旧文件不可读时重新按当前清单核实；不可返回旧内容或重试已执行的查询。
         return {"reply": _execute(root, False, name, arguments)}
     with tool_cache.record_reads() as reads:
         reply = _execute(root, False, name, arguments)
-    return {
+    result: dict[str, Any] = {
         "reply": reply,
         "stamp": tool_cache.make_stamp(files, reads)
         if reply["success"] and (reads or name == "search_files")
         else None,
     }
+    if name == "read_batch" and result["stamp"] and reads.lengths:
+        body = decode_reply(name, reply)
+        if not body.truncated and "[redacted]" not in body.text:
+            result["parts"] = {
+                "lengths": reads.lengths,
+                "digests": [reads[path] for path in sorted(reads)],
+            }
+    return result
 
 
 def must_stop(name: str, reply: _Reply) -> bool:
@@ -518,6 +531,7 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
     order: list[bytes] = []
     answers: dict[bytes, _Reply] = {}
     prior: dict[bytes, _Reply] = {}
+    selectors: dict[bytes, list[tool_cache.Selector]] = {}
     for i, (name, arguments) in enumerate(calls):
         try:
             values = _validate(name, arguments, False)
@@ -532,8 +546,17 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
         if key in jobs:
             continue
         job: dict[str, Any] = {"name": name, "arguments": values}
+        if cache is not None and name == "read_batch" and isinstance(identity["items"][0], tuple):
+            selectors[key] = identity["items"]
         if cache is not None and (entry := cache.get(key)):
             job["stamp"], prior[key] = entry
+        elif cache is not None and key in selectors:
+            candidate = tool_cache.batch_candidate(cache, root, selectors[key])
+            if candidate:
+                stamp, parts = candidate
+                text = source_tools.replay_batch(selectors[key], parts)
+                if text is not None:
+                    job["stamp"], prior[key] = stamp, _result(text)
         jobs[key] = job
     if jobs:
         start = perf_counter()
@@ -553,12 +576,22 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
                     cache.total += counts[key]
                     if item.get("reused") is True:
                         cache.hits += counts[key]
+                        if key not in cache and len(cache) < 64:
+                            cache[key] = (jobs[key]["stamp"], answers[key])
                         continue
                     if answers[key]["success"]:
                         cache.hits += counts[key] - 1
                     cache.pop(key, None)
+                    cache.batches.pop(key, None)
                     if item.get("stamp") and item["reply"]["success"] and len(cache) < 64:
                         cache[key] = (item["stamp"], answers[key])
+                        if key in selectors and (info := item.get("parts")):
+                            body = decode_reply("read_batch", answers[key])
+                            texts = batch_texts(body, info["lengths"])
+                            indexed = tool_cache.index_batch(
+                                selectors[key], texts, item["stamp"], info["digests"]
+                            )
+                            cache.batches[key] = root, indexed
     return [answers[key] for key in order]
 
 

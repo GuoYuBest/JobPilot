@@ -70,7 +70,7 @@ class _Plan(BaseModel):
     reason: Evidence
     effort: Literal["low", "medium", "high"]
 
-    def breakdown(self) -> TaskBreakdown:
+    def breakdown(self, case_ids: tuple[int, ...]) -> TaskBreakdown:
         return TaskBreakdown(
             dispatch=DispatchPlan(
                 difficulty=self.difficulty,
@@ -86,6 +86,7 @@ class _Plan(BaseModel):
                     title=self.development_title,
                     role=Role.BACKEND_DEVELOPER,
                     priority=self.priority,
+                    case_ids=case_ids,
                     dependsOn=(),
                     acceptance=self.development_acceptance,
                 ),
@@ -93,6 +94,7 @@ class _Plan(BaseModel):
                     title=self.test_title,
                     role=Role.TEST_ENGINEER,
                     priority=self.priority,
+                    case_ids=case_ids,
                     dependsOn=(1,),
                     acceptance=self.test_acceptance,
                 ),
@@ -459,7 +461,7 @@ def run_gp_role(
                 "根据定稿拆成一项后端实现（含新增测试）和一项依赖实现的独立验证。"
                 "分别给出具体标题、验收标准，评估优先级、难度、"
                 "风险、依据及工作量。宿主填入固定依赖和审查位。",
-            ).breakdown()
+            ).breakdown(config.get("jobpilot_case_ids", ()))
         else:
             work = gp_workspace(
                 request_id, resolve_codex_cli(settings), partial(_guard, request_id)

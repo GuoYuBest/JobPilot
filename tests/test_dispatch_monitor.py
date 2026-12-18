@@ -78,7 +78,9 @@ def test_dispatch_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
         assert response.status_code == 200 and "private-" not in response.text
         view = response.json()
         assert view["dispatch"] == dispatch.model_dump(mode="json")
-        assert view["dispatch_runs"] == [run.model_dump(mode="json")]
+        assert view["dispatch_runs"] == [
+            run.model_dump(mode="json", exclude={"standard_tools", "proof"})
+        ]
         assert view["dispatch_runs"][0]["context_chars"] is None
         assert view["dispatch_runs"][0]["reused_reads"] == 0
         assert view["requires_execution_authorization"] and view["completed_ids"] == []

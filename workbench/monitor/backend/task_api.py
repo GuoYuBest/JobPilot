@@ -22,7 +22,6 @@ from workbench.workflow.entry import (
 )
 from workbench.workflow.intent import WorkTask
 from workbench.workflow.intent.dispatch import DispatchPlan, DispatchRun
-from workbench.workflow.intent.plan_execution import _saved_reports
 from workbench.workflow.intent.task_state import StopReason, TaskPhase, TaskState, TaskStatus
 from workbench.workflow.request_summaries import read_request_summaries
 from workbench.workflow.task_decisions import DecisionDeniedError, get_decision_actions
@@ -58,7 +57,7 @@ def _iter_receipts(state: TaskState) -> Iterator[TaskReceipt]:
     if not plan:
         return
     cycle = 0
-    for number, report in _saved_reports(state, plan):
+    for number, report in state.saved_reports():
         if number is not None:
             yield TaskReceipt(
                 task_id=number,
@@ -192,9 +191,12 @@ def create_task_router() -> APIRouter:
                 summary=task.summary,
                 receipts=tuple(_iter_receipts(state)),
                 dispatch=state.breakdown.dispatch if state.breakdown else None,
-                dispatch_runs=state.dispatch_runs,
+                dispatch_runs=tuple(
+                    run.model_copy(update={"standard_tools": None, "proof": None})
+                    for run in state.dispatch_runs
+                ),
                 tasks=tuple(
-                    PlannedTask(id=number, **item.model_dump(by_alias=True))
+                    PlannedTask(id=number, **item.model_dump(by_alias=True, exclude={"case_ids"}))
                     for number, item in enumerate(state.breakdown.tasks, 1)
                 )
                 if state.breakdown

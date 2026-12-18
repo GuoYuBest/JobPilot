@@ -1,10 +1,12 @@
 """开发编排的恢复依据。状态不携带执行授权，也不从监测日志还原。"""
 
+from collections.abc import Iterator
 from typing import Literal, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from workbench.agents import Role
+from workbench.tools.execution_evidence import VerificationEvidence
 
 from .dispatch import DispatchRun
 from .execution_report import ExecutionReport
@@ -16,6 +18,33 @@ from .work_plan import (
     ReviewReport,
     TaskBreakdown,
 )
+
+type Step = Literal["task", "test", "repair", "review"]
+type Report = ExecutionReport | ReviewReport
+
+
+def check_verification(
+    proof: VerificationEvidence, role: Role, plan: TaskBreakdown | None, report: Report
+) -> None:
+    """仅用于提供标准工具的通道，不能将模型文字当作实际执行记录。"""
+    if report.status not in ("completed", "defects"):
+        return
+    if not proof.is_confirmed:
+        raise ValueError("执行证据签收未确认")
+    if role == Role.CODE_REVIEWER and not proof.diff_read:
+        raise ValueError("审查未核对 Git 差异")
+    tests_backend = (
+        role == Role.TEST_ENGINEER
+        and plan
+        and any(task.role == Role.BACKEND_DEVELOPER for task in plan.tasks)
+    )
+    if report.status == "defects":
+        if tests_backend and not (proof.has_verified or proof.has_test_failure):
+            raise ValueError("独立测试缺陷缺少本次实际测试证据")
+        return
+    if (role == Role.BACKEND_DEVELOPER or tests_backend) and not proof.has_verified:
+        raise ValueError("后端改动缺少本次角色最终版本的测试证据")
+
 
 type TaskStatus = Literal[
     "ready",
@@ -107,6 +136,96 @@ class TaskState(BaseModel):
     stop_reason: StopReason | None = None
     interrupted_report: ExecutionReport | IndependentTestReport | ReviewReport | None = None
 
+    def next_assignment(self) -> tuple[Role, Step]:
+        """只从当前回执前缀决定角色和阶段。"""
+        plan = self.breakdown
+        if not plan or self.status != "ready" or self.phase not in ("task", "review"):
+            raise ValueError("计划尚未就绪或已经结束")
+        number = self.task_id
+        if number is None:
+            return Role.CODE_REVIEWER, "review"
+        role = plan.tasks[number - 1].role
+        if self.pending_fixes:
+            return role, "repair"
+        if number in plan.test_ids and plan.developer_ids:
+            return role, "test"
+        return role, "task"
+
+    def saved_reports(self) -> Iterator[tuple[int | None, Report]]:
+        """重建入口所需的全部证据，不把历史答复重新发送给角色。"""
+        plan = self.breakdown
+        if not plan:
+            return
+        count = len(plan.developer_ids)
+        yield from zip(plan.developer_ids, self.reports[:count], strict=False)
+        for batch in self.batches:
+            yield from zip(plan.test_ids, batch.passed_tests, strict=False)
+            test_id = (
+                plan.test_ids[len(batch.passed_tests)]
+                if isinstance(batch.finding, IndependentTestReport)
+                else None
+            )
+            yield test_id, batch.finding
+            yield from zip(batch.finding.repair_ids(plan), batch.fixes, strict=False)
+        yield from zip(plan.test_ids, self.reports[count:], strict=False)
+        if self.review:
+            yield None, self.review
+
+    def changed_paths(self, number: int) -> tuple[str, ...]:
+        """只读最近一次对应开发或返修的结果，不能拿旧轮次填补未知。"""
+        for run in reversed(self.dispatch_runs):
+            if run.task_id == number and run.phase in ("task", "repair"):
+                return run.proof.changed_paths if run.proof else ()
+        return ()
+
+    def test_evidence(self) -> list[dict[str, object]]:
+        """只给审查提供本轮独立测试的实际入口与通过数，不传模型判断。"""
+        records: list[dict[str, object]] = []
+        for run in reversed(self.dispatch_runs):
+            if run.phase != "test":
+                break
+            if run.proof and run.proof.has_verified:
+                records.append(
+                    {
+                        "id": run.task_id,
+                        "verified_targets": run.proof.verified_targets,
+                        "tests_passed": run.proof.tests_passed,
+                    }
+                )
+        return records[::-1]
+
+    def _check_proofs(self, plan: TaskBreakdown) -> None:
+        receipts = iter(self.saved_reports())
+        developed: set[int] = set()
+        for run in self.dispatch_runs:
+            if run.phase in ("document", "breakdown"):
+                if run.proof:
+                    raise ValueError("规划不能带执行证据")
+                continue
+            receipt = next(receipts, None)
+            if receipt is None:
+                # 未确认的调用允许留存现场，不得据此推进。
+                if self.status not in ("unconfirmed", "cancel_requested", "cancelled"):
+                    raise ValueError("执行证据缺少对应回执")
+                continue
+            number, report = receipt
+            role = plan.tasks[number - 1].role if number else Role.CODE_REVIEWER
+            if number is None:
+                phase = "review"
+            elif number in developed:
+                phase = "repair"
+            elif number in plan.test_ids and plan.developer_ids:
+                phase = "test"
+            else:
+                phase = "task"
+                developed.add(number)
+            if number != run.task_id or role != run.role or phase != run.phase:
+                raise ValueError("执行证据与调度顺序不一致")
+            if run.proof is not None:
+                check_verification(run.proof, role, plan, report)
+        if next(receipts, None) is not None:
+            raise ValueError("执行回执缺少调用记录")
+
     @property
     def pending_fixes(self) -> tuple[int, ...]:
         if self.breakdown and self.batches:
@@ -180,13 +299,24 @@ class TaskState(BaseModel):
         ):
             raise ValueError("任务回执与调度顺序不一致")
         plan = self.breakdown
+        has_source = False
         for run in self.dispatch_runs:
+            # 旧快照可按前缀恢复。新版调用即使改走非标准通道也必须明确记录来源。
+            if run.standard_tools is None and has_source:
+                raise ValueError("调用记录缺少执行证据来源")
+            has_source = run.standard_tools is not None
+            if run.proof and not plan:
+                raise ValueError("执行证据缺少对应计划")
             if run.phase in ("document", "breakdown", "review"):
                 if run.task_id is not None:
                     raise ValueError("规划与审查调用不绑定子任务编号")
             elif not plan or run.task_id not in plan.task_order:
                 raise ValueError("调用记录缺少有效的子任务编号")
         if plan:
+            assert self.document is not None
+            plan.check_coverage(self.document)
+            if any(run.proof for run in self.dispatch_runs):
+                self._check_proofs(plan)
             for number, report in zip(plan.task_order, self.reports, strict=False):
                 if isinstance(report, ExecutionReport):
                     if number in plan.developer_ids:

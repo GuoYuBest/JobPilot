@@ -230,7 +230,8 @@ def is_test_target(path: str) -> bool:
     return len(path) <= 512 and _TEST.fullmatch(path) is not None
 
 
-def _validate_test_target(root: Path, path: str) -> str:
+def normalize_test_target(root: Path, path: str) -> str:
+    """纯词法校验，用于对照沙箱返回的规范目标。不可据此访问文件。"""
     file, sep, node = path.partition("::")
     try:
         path = normalize_path(root, file) + sep + node
@@ -238,7 +239,6 @@ def _validate_test_target(root: Path, path: str) -> str:
         raise ToolError("invalid_test", exc.detail) from exc
     if not is_test_target(path):
         raise ToolError("invalid_test")
-    require_source(root, path.partition("::")[0])
     return path
 
 
@@ -252,7 +252,8 @@ def _resolve_targets(root: Path, path: str | list[str], *, is_test: bool) -> lis
         if not isinstance(item, str) or len(item) > 512:
             raise ToolError("invalid_arguments")
         if is_test:
-            target = _validate_test_target(root, item)
+            target = normalize_test_target(root, item)
+            require_source(root, target.partition("::")[0])
         else:
             # 即使在 -- 之后，部分检查器也会把 @ 文件解释为参数清单。
             target = normalize_path(root, item)

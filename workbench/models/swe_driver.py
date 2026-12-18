@@ -20,6 +20,7 @@ from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_usage import TOOL_TYPES, TurnMeter
 from workbench.tools import agent_tools, tool_cache
+from workbench.tools.execution_evidence import bind_evidence
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.tool_reply import decode_reply
 from workbench.workflow.intent.task_state import MonitoringInterruptedError
@@ -111,10 +112,12 @@ class _Session:
         self.can_write = self.profile == ":workspace"
         self.request_id = get_request_id()
         self.tools: list[dict[str, object]] = []
+        self.evidence = None
         if standard_tools is True and isinstance(events.role, Role):
             if self.can_write and not ROLE_REGISTRY[events.role].can_execute:
                 raise ValueError("角色与工具权限不符")
             self.tools = agent_tools.tool_specs(self.can_write, role=events.role)
+            self.evidence = bind_evidence(self.request_id, events.role, cwd)
         self.tool_names = {
             tool["name"]
             for group in self.tools
@@ -383,6 +386,15 @@ class _Session:
             ):
                 self.flush_reads()
                 self._forget_reads()
+                if self.evidence is not None:
+                    item = params["item"]
+                    if (
+                        not self.turn_id
+                        or params.get("turnId") != self.turn_id
+                        or (method == "item/started" and item.get("id") in self.items)
+                    ):
+                        raise ValueError("原生工具事件不匹配")
+                    self.evidence.observe_native(item, method == "item/completed")
             if (
                 method.startswith("item/")
                 and params["item"].get("type") == "dynamicToolCall"
@@ -465,6 +477,8 @@ class _Session:
                 or self.active_calls.get(call_id) != signature
             ):
                 raise ValueError("动态工具回执不匹配")
+            if self.evidence is not None:
+                self.evidence.confirm(item)
             sent = self._sent_reads.pop(call_id, None)
             if (
                 sent is not None
@@ -541,6 +555,8 @@ class _Session:
         )
         self._guard_tools()
         _check_tool_outcome(name, result)
+        if self.evidence is not None:
+            self.evidence.record(call_id, name, params["arguments"], result)
         self.pending += _encode(id=request_id, result=result)
 
     def check_timeout(self) -> None:
@@ -575,8 +591,10 @@ class _Session:
             )
         ):
             raise ValueError("只读批次回执不完整")
-        for (name, _), reply in zip(calls, results, strict=True):
+        for key, (name, arguments), reply in zip(batch, calls, results, strict=True):
             _check_tool_outcome(name, reply)
+            if self.evidence is not None:
+                self.evidence.record(key, name, arguments, reply)
         # 只有只读沙箱重新核实命中时，call_read_batch 才返回同一缓存对象。
         # 保留未命中的已确认正文，丢弃未确认记录。命中即消费，下一次可取回全文。
         previous = tuple(self._confirmed_reads)
@@ -945,6 +963,8 @@ def run_metered(
         if session.output is not None:
             with session.output.open("x", encoding="utf8") as fp:
                 fp.write(session.reply)
+        if session.evidence is not None:
+            session.evidence.finished = events.has_completed and not events.has_failed
     except (OSError, ValueError, KeyError, AttributeError, TypeError, RecursionError):
         log_event("stream.failed", "执行通道中断", role=events.role, level=logging.ERROR)
         raise MonitoringInterruptedError("执行通道中断") from None

@@ -130,14 +130,15 @@ _BACKEND_TASK: dict[str, object] = {
 _AUDIT = json.dumps({"status": "completed", "message": "只读审查无阻断问题", "defects": []})
 
 
-def _plan(*tasks: dict[str, object]) -> str:
+def _plan(*tasks: dict[str, object], case_count: int = len(_CASES)) -> str:
     developers = sum(t["role"] in ("backend_developer", "frontend_developer") for t in tasks)
     ids = range(0 if developers else 1, len(tasks) + 1)
     strategy = "single" if (developers or len(tasks)) == 1 else "serial"
-    return json.dumps({"tasks": tasks, "dispatch": make_dispatch(*ids, strategy=strategy)})
+    mapped = [{"case_ids": list(range(1, case_count + 1)), **task} for task in tasks]
+    return json.dumps({"tasks": mapped, "dispatch": make_dispatch(*ids, strategy=strategy)})
 
 
-def _development_plan(*tasks: dict[str, object]) -> str:
+def _development_plan(*tasks: dict[str, object], case_count: int = len(_CASES)) -> str:
     return _plan(
         *tasks,
         {
@@ -146,6 +147,7 @@ def _development_plan(*tasks: dict[str, object]) -> str:
             "role": "test_engineer",
             "dependsOn": list(range(1, len(tasks) + 1)),
         },
+        case_count=case_count,
     )
 
 
@@ -2203,7 +2205,7 @@ def test_independent_context_test_fits_original_budget_with_complete_contract(
         cli,
         _decision("execution", Role.BACKEND_DEVELOPER),
         json.dumps(document),
-        _plan(task, test),
+        _plan(task, test, case_count=len(scenarios)),
         _completed("完成"),
         _PASSED,
         _AUDIT,
@@ -3097,6 +3099,7 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
     assert result.document and result.document.model_dump() == {
         **{k: v for k, v in _DOCUMENT.items() if k != "single_delivery"},
         "acceptance": _ACCEPTANCE,
+        "cases": tuple(_CASES),
     }
     assert result.breakdown and result.breakdown.task_order == (4, 2, 3, 1)
     assert set(result.reuse_reviews) == {backend, frontend, tester}
@@ -3174,6 +3177,172 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
     logs = (tmp_path / "llm.jsonl").read_text("utf-8") + capsys.readouterr().err
     assert "private-" not in logs + batch.model_dump_json()
     assert "演示数据已有城市字段" not in logs
+
+
+def test_host_proofs_are_scoped_to_latest_repair_and_current_tests(
+    cli: Mock, tmp_path: Path
+) -> None:
+    from workbench.tools.execution_evidence import VerificationEvidence
+    from workbench.workflow.intent.role_inputs import IndependentTestInput, prepare_input
+
+    backend = Role.BACKEND_DEVELOPER
+    analysis = {
+        **_DOCUMENT,
+        "locations": [{**_LOCATION, "kind": "实现", "end_line": 54}],
+        "single_delivery": {"role": backend, "priority": "P1", "dispatch": make_dispatch(1, 2, 0)},
+    }
+    finding = json.loads(_defects(1, review=True))
+    finding["defects"][0].update(case_ids=[2], locations=[_LOCATION])
+    _set_replies(
+        cli,
+        _decision("execution", backend),
+        json.dumps(analysis),
+        _completed("第一版"),
+        _PASSED,
+        json.dumps(finding),
+        _completed("修正"),
+        _PASSED,
+        _AUDIT,
+    )
+    dev = VerificationEvidence(
+        tests_passed=2,
+        verified_targets=("tests/test_private_self.py",),
+        changes=1,
+        changed_paths=("backend/old.py",),
+    )
+    test = VerificationEvidence(tests_passed=3, verified_targets=("tests/test_private_old.py",))
+    review = VerificationEvidence(diff_read=True)
+    fixed = dev.model_copy(update={"changed_paths": ("backend/new.py",)})
+    retest = VerificationEvidence(tests_passed=4, verified_targets=("tests/test_private_new.py",))
+    with patch(
+        "workbench.tools.execution_evidence._Stage.snapshot",
+        side_effect=[dev, test, review, fixed, retest, review],
+    ):
+        result = run_development(ChatRequest(text="按城市筛选岗位"), execute=True)
+    assert result.status == "routed" and result.request_id
+    saved = get_development_task(result.request_id)
+    assert saved and saved.state.document and saved.state.breakdown
+    state = saved.state
+    assert saved.state.document.case_ids == (1, 2, 3)
+    assert state.changed_paths(1) == ("backend/new.py",)
+    prompts = [call.kwargs["input"].decode() for call in cli.call_args_list]
+    assert "CityFilter.match@42" in prompts[2] and '"end_line":54' in prompts[2]
+    assert all("test_private_self" not in prompt for prompt in prompts)
+    assert "backend/old.py" in prompts[3] and "backend/old.py" not in prompts[6]
+    assert "backend/new.py" in prompts[6] and "test_private_old" not in prompts[6]
+    assert "test_private_old" in prompts[4] and "test_private_old" not in prompts[7]
+    assert "test_private_new" in prompts[7] and '"tests_passed":4' in prompts[7]
+    assert '"case_ids":[2]' in prompts[5] and "private-bug-0" in prompts[5]
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8765") as client:
+        response = client.get(
+            f"/api/tasks/{result.request_id}", headers={"Sec-Fetch-Site": "same-origin"}
+        )
+    assert response.status_code == 200
+    assert all(key not in response.text for key in ("test_private_", "case_ids", "changed_paths"))
+    snapshot = state.model_dump(mode="json", by_alias=True)
+    snapshot["dispatch_runs"][-2]["proof"] = {}
+    with pytest.raises(ValidationError, match="测试证据"):
+        type(state).model_validate_json(json.dumps(snapshot))
+    prefix = state.model_copy(
+        update={
+            "status": "ready",
+            "review": None,
+            "reports": state.reports[:1],
+            "dispatch_runs": state.dispatch_runs[:-2],
+        }
+    )
+    role, phase = prefix.next_assignment()
+    roles = (backend, Role.TEST_ENGINEER)
+    material = prepare_input(prefix, role, phase, roles, frozenset())
+    assert material
+    invalid: tuple[dict[str, object], ...] = (
+        {"verification": []},
+        {"can_write": True},
+        {"dependencies": []},
+    )
+    for extra in invalid:
+        with pytest.raises(ValueError):
+            IndependentTestInput.model_validate({**material, **extra})
+    with pytest.raises(ValueError):
+        prepare_input(prefix, backend, "repair", roles, frozenset())
+    with pytest.raises(ValueError):
+        prepare_input(prefix, role, phase, (backend,), frozenset())
+    development = material["development"]
+    assert isinstance(development, list)
+    development[0].update(
+        title="别的任务",
+        acceptance_ref="T999.acceptance",
+        locations=[{"item": "../outside.py:Fake@9"}],
+    )
+    fresh = prepare_input(prefix, role, phase, roles, frozenset())
+    assert fresh and "T999" not in str(fresh) and "outside.py" not in str(fresh)
+    # 旧任务在两个角色间暂停，恢复后只对新调用要求工具证据。
+    legacy = state.model_dump(mode="json", by_alias=True)
+    for record in legacy["dispatch_runs"][:4]:
+        record.pop("proof", None)
+        del record["standard_tools"]
+    resumed = type(state).model_validate_json(json.dumps(legacy))
+    assert resumed.changed_paths(1) == ("backend/new.py",)
+    assert resumed.dispatch_runs[1].proof is None
+    for i in (-1, -2, -3, 1):
+        snapshot = state.model_dump(mode="json", by_alias=True)
+        del snapshot["dispatch_runs"][i]["proof"]
+        with pytest.raises(ValidationError, match="执行证据"):
+            type(state).model_validate_json(json.dumps(snapshot))
+        del snapshot["dispatch_runs"][i]["standard_tools"]
+        with pytest.raises(ValidationError, match="执行证据来源"):
+            type(state).model_validate_json(json.dumps(snapshot))
+
+
+@pytest.mark.parametrize("missing", [0, 1, 2])
+def test_unverified_success_stops_before_next_role(cli: Mock, missing: int) -> None:
+    from workbench.tools.execution_evidence import VerificationEvidence
+
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("开发完成"),
+        _PASSED,
+        _AUDIT,
+    )
+    tests = VerificationEvidence(tests_passed=1, verified_targets=("tests/test_api.py",))
+    proofs = [tests, tests, VerificationEvidence(diff_read=True)]
+    proofs[missing] = VerificationEvidence()
+    with patch("workbench.tools.execution_evidence._Stage.snapshot", side_effect=proofs):
+        result = run_development(ChatRequest(text="按城市筛选岗位"), execute=True)
+    assert result.status == "error" and result.request_id and cli.call_count == 4 + missing
+    saved = get_development_task(result.request_id)
+    assert saved and saved.state.status == "unconfirmed"
+    assert saved.state.stop_reason == "invalid_receipt" and not saved.state.batches
+    assert len(saved.state.reports) == missing and not saved.state.review
+
+
+def test_defect_cannot_authorize_repair_without_confirmed_evidence() -> None:
+    from workbench.tools.execution_evidence import VerificationEvidence
+    from workbench.workflow.intent.role_dispatch import read_report
+    from workbench.workflow.intent.work_plan import TaskBreakdown
+
+    plan = TaskBreakdown.model_validate_json(_development_plan(_BACKEND_TASK))
+    failure = VerificationEvidence(failed=1, has_test_failure=True)
+    for evidence in (VerificationEvidence(), VerificationEvidence(failed=1, is_confirmed=False)):
+        assert read_report(_defects(1), Role.TEST_ENGINEER, "test", plan, evidence) is None
+        assert (
+            read_report(_defects(1, review=True), Role.CODE_REVIEWER, "review", plan, evidence)
+            is None
+        )
+    assert read_report(_defects(1), Role.TEST_ENGINEER, "test", plan, failure) is not None
+    assert (
+        read_report(
+            _defects(1, review=True),
+            Role.CODE_REVIEWER,
+            "review",
+            plan,
+            VerificationEvidence(diff_read=True),
+        )
+        is not None
+    )
 
 
 def test_dispatch_selects_optional_roles_locations_and_repair_effort(
@@ -3331,7 +3500,9 @@ def test_single_delivery_requires_matching_roles_and_keeps_independent_checks(
         "feasibility": "导出模块已有数量检查入口",
         "single_delivery": suggestion,
     }
-    fallback = _development_plan({**_BACKEND_TASK, "title": goal, "acceptance": "校验导出数量"})
+    fallback = _development_plan(
+        {**_BACKEND_TASK, "title": goal, "acceptance": "校验导出数量"}, case_count=2
+    )
     _set_replies(
         cli,
         _decision("execution", role),
@@ -3421,7 +3592,11 @@ def test_grouped_delivery_preserves_acceptance_with_fewer_developer_calls(
         assert result.document and request.text in prompts[2]
         assert all(criterion in result.document.acceptance for criterion in criteria)
         assert (
-            json.dumps(result.document.model_dump(), ensure_ascii=False, separators=(",", ":"))
+            json.dumps(
+                result.document.model_dump(exclude={"cases"}),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
             in prompts[2]
         )
         rules = prompts[2].split('<message type="system">')[2].split("</message>")[0]
@@ -3539,7 +3714,7 @@ def test_breakdown_preserves_separate_deliveries_and_external_dependencies(cli: 
                 ],
             }
         ),
-        _plan(*tasks, test),
+        _plan(*tasks, test, case_count=2),
         *(_completed("已完成") for _ in tasks),
         _PASSED,
         _AUDIT,
@@ -3557,7 +3732,7 @@ def test_breakdown_preserves_separate_deliveries_and_external_dependencies(cli: 
     assert result.breakdown.tasks[-1].depends_on == (1, 2, 3, 4, 5)
     for task, call in zip(tasks, cli.call_args_list[3:-2], strict=True):
         assert (
-            json.dumps(task, ensure_ascii=False, separators=(",", ":"))
+            json.dumps({**task, "case_ids": [1, 2]}, ensure_ascii=False, separators=(",", ":"))
             in call.kwargs["input"].decode()
         )
     _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write"] * 6 + ["read-only"])

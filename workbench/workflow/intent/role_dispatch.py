@@ -3,7 +3,6 @@
 import logging
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Literal
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
@@ -12,20 +11,30 @@ from workbench.agents import Role
 from workbench.agents.role_agents import RoleAgent, RolePhase, get_agent, invoke_role
 from workbench.context.project_context import ProjectContext
 from workbench.logger import is_request_tracked, log_event
+from workbench.tools.execution_evidence import VerificationEvidence, collect_evidence
 from workbench.tools.tool_cache import read_counts
 
 from .dispatch import DispatchRun
 from .execution_report import ExecutionReport
 from .intent_recognition import IntentDecision
-from .task_state import ReceiptTrackingError, TaskRecorder, TaskState
+from .role_inputs import prepare_input
+from .task_state import (
+    ReceiptTrackingError,
+    Report,
+    Step,
+    TaskRecorder,
+    TaskState,
+    check_verification,
+)
 from .work_plan import DEVELOPERS, IndependentTestReport, ReviewReport, TaskBreakdown
-
-type Step = Literal["task", "test", "repair", "review"]
-type Report = ExecutionReport | ReviewReport
 
 
 def read_report(
-    reply: str, role: Role, step: Step = "task", plan: TaskBreakdown | None = None
+    reply: str,
+    role: Role,
+    step: Step = "task",
+    plan: TaskBreakdown | None = None,
+    proof: VerificationEvidence | None = None,
 ) -> Report | None:
     """只有独立测试和只读审查接受结构化缺陷，普通失败一律停止。"""
     report: Report
@@ -40,6 +49,8 @@ def read_report(
             report = ExecutionReport.model_validate_json(reply)
             if role in DEVELOPERS:
                 report.check_development(is_repair=step == "repair")
+        if proof is not None:
+            check_verification(proof, role, plan, report)
     except ValueError:
         log_event(
             "agent.review.invalid" if step == "review" else "execution.invalid",
@@ -90,6 +101,10 @@ class RoleDispatch:
     _agents: dict[Role, RoleAgent] = field(init=False, default_factory=dict)
     _pending: DispatchRun | None = field(init=False, default=None)
 
+    @property
+    def proof(self) -> VerificationEvidence | None:
+        return self._pending.proof if self._pending else None
+
     def __post_init__(self) -> None:
         decision = self.decision if self.decision.intent == "execution" else None
         self.optional = self.decision.optional_developers
@@ -119,8 +134,8 @@ class RoleDispatch:
         self,
         role: Role,
         phase: RolePhase | None = None,
-        material: dict[str, object] | None = None,
     ) -> str:
+        material = prepare_input(self.state, role, phase, self.roles, self.optional)
         execution = self.decision.intent == "execution"
         if execution and not is_request_tracked(self.request_id):
             log_event("request.tracking.failed", "调用前监测中断", level=logging.ERROR)
@@ -151,29 +166,40 @@ class RoleDispatch:
         before = read_counts() if phase else None
         interrupted = None
         try:
-            reply = invoke_role(
-                self._agents[role],
-                text=self.text,
-                history=self.history,
-                material=material,
-                context=self.context,
-                request_id=self.request_id,
-                phase=phase,
-                execution_role=role if can_execute else None,
-                effort=effort,
-                metrics=metrics,
-            )
+            with collect_evidence(role) as stage:
+                reply = invoke_role(
+                    self._agents[role],
+                    text=self.text,
+                    history=self.history,
+                    material=material,
+                    context=self.context,
+                    request_id=self.request_id,
+                    phase=phase,
+                    execution_role=role if can_execute else None,
+                    effort=effort,
+                    metrics=metrics,
+                    case_ids=self.state.document.case_ids
+                    if phase == "breakdown" and self.state.document
+                    else (),
+                )
         except ReceiptTrackingError as error:
             # 只有已返回的答复可计量。追溯失败时仍核实回执，但绝不推进任务。
             interrupted = error
             reply = error.reply
         if phase:
             self._pending = DispatchRun.from_metrics(
-                role, phase, number, metrics, before, read_counts(), prior
+                role,
+                phase,
+                number,
+                metrics,
+                before,
+                read_counts(),
+                prior,
+                stage.snapshot() if plan else None,
             )
         if interrupted:
             if self.recorder and phase in ("task", "test", "repair", "review"):
-                receipt = read_report(reply, role, phase, plan)
+                receipt = read_report(reply, role, phase, plan, self.proof)
                 self.save(
                     status="unconfirmed",
                     stop_reason="monitor_interrupted" if receipt else "invalid_receipt",

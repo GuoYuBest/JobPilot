@@ -244,7 +244,7 @@ print(result.status, result.roles, result.message)
 
 [模型适配器](../models/codex_model.py)引导开发、修复、独立测试和只读审查从需求文档的 `feasibility` 和任务材料中的 `locations` 获取线索。同一符号优先核实最新开发交接的位置。开发和返修在 `handoff.locations` 优先标出已核实的改动接口、调用方和用例，最多三处。角色独立核对当前实现和全部验收，线索缺失或过期时自行查找。分类、摘要和任务拆分不接收这条检索指令。
 
-沿用 [任务材料](intent/plan_execution.py) 和 LangChain 的 `AIMessage` 传递一份需求文档，使用 `SystemMessage` 和 `get_buffer_string(format="xml")` 分隔指令与参考数据。定位不授予权限，宿主不据此打开文件或执行命令。CLI 内部自行发起工具调用，LangChain 的检索器和回调不能合并这些调用。此处不新增文档加载、切分、工具缓存或跨角色会话。[模拟验证](../../tests/test_development.py)检查材料发送范围、转义和隔离。实际节省量须对照同题的响应和工具记录，工具同名不能证明查了相同内容。
+沿用 [按依赖提取的材料](intent/handoff.py) 和 LangChain 的 `AIMessage` 传递一份需求文档，使用 `SystemMessage` 和 `get_buffer_string(format="xml")` 分隔指令与参考数据。定位不授予权限，宿主不据此打开文件或执行命令。CLI 内部自行发起工具调用，LangChain 的检索器和回调不能合并这些调用。此处不新增文档加载、切分、工具缓存或跨角色会话。[模拟验证](../../tests/test_development.py)检查材料发送范围、转义和隔离。实际节省量须对照同题的响应和工具记录，工具同名不能证明查了相同内容。
 
 Windows 角色优先用 `git grep` 查已跟踪文件，其他文件用 `Select-String`，避免部分沙箱内 `rg` 启动受限。复用 Codex CLI 的 `shell_environment_policy.set`，只对角色子命令设置 `GIT_OPTIONAL_LOCKS=0` 和 `PYTHONDONTWRITEBYTECODE=1`，降低查询时的非必要写入。可写角色另设 `UV_NO_CACHE=1`，用临时目录避开共享缓存写入。LangChain 回调只观察调用，无法设置 CLI 内部子命令环境。实际权限仍取决于沙箱和目录，临时目录不可用时报告受阻，禁止提权或自动重试。
 

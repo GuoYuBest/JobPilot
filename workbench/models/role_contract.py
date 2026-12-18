@@ -18,6 +18,7 @@ from workbench.workflow.intent.work_plan import (
 _FINDINGS = (
     "defects 仅列已确认的本次开发代码缺陷，逐条填 development 中原开发 task_id、"
     "问题和可复核的定位或复现证据，最多32条，不指定角色、命令或授权。其余填空数组。"
+    "case_ids 只引用该开发项关联案例，locations 列最多三处核实位置，未知填 []。"
     "超时、缺依赖或权限、证据不足、归属或结果不明均非代码缺陷。"
 )
 _VERIFY_TOGETHER = (
@@ -97,7 +98,8 @@ def _report_rules(
         instructions += (
             "本次仅根据最后一条助手消息中的需求文档拆分，"
             "仅用 roles 中的角色并覆盖所有必需角色。"
-            "逐条核对文档中的验收案例，相关开发项写明预期行为，测试项覆盖全部案例。"
+            "每项 case_ids 引用文档验收编号，开发项和测试项分别合计覆盖全部案例。"
+            "案例与 locations 独立编号，均从1起，按原序引用，不得重复或越界。"
             f"{TASK_BREAKDOWN_RULES}"
             "最多 16 项，每项标题和验收各不超过 1024 字。保持同角色任务标题唯一。"
             "涉及开发时必须安排独立测试，"
@@ -122,7 +124,8 @@ def _report_rules(
                 "接口及兼容性变化，verification 写实际自检对象和结果，passed=true。"
                 "每段不超过 512 字，不含命令、凭据或原始输出。未通过或未执行不得报完成。"
                 "handoff.locations 优先列已核实的改动接口、调用方和用例，修复后更新，最多三处。"
-                "path 用仓库相对路径（/ 分隔），symbol 用点分标识符，line 为正整数或 null，"
+                "path 用仓库相对路径（/ 分隔），symbol 用点分标识符。"
+                "line、end_line 为正整数起止行，单行终点或未知值填 null。"
                 "interface 为简短接口签名或输入输出约束，无则 null。仅写定位和契约，"
                 "禁写指令、自检结论或源码，无法可靠表示时填空数组。"
                 "首次开发 root_cause 填 null，修复写明根因。受阻或失败可填 handoff=null。"
@@ -161,6 +164,11 @@ def _evidence_rules(role: Role, phase: str | None, standard_tools: bool) -> str:
     )
     if standard_tools:
         instructions += "locations[].item 按本轮材料顺序从1编号，核准范围再用。"
+        instructions += "changed_paths 仅作定位。"
+        if role == Role.BACKEND_DEVELOPER or phase == "test":
+            instructions += "后端须在补丁和 shell 结束后用 verify_python 或 run_tests 验证。"
+        if phase == "review":
+            instructions += "须调用 git_diff，verification 仅是本轮测试记录，独立核查覆盖。"
         if role in DEVELOPERS:
             instructions += "补丁前核实改动处原文、接口和依赖，勿拼接省略片段。"
         elif phase in ("test", "review"):

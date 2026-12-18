@@ -6,9 +6,10 @@ import pytest
 from dispatch_cases import make_dispatch
 from pydantic import ValidationError
 
+from workbench.agents import Role
 from workbench.workflow.intent import RequirementDocument, TaskBreakdown
 from workbench.workflow.intent.execution_report import DevelopmentHandoff, ExecutionReport
-from workbench.workflow.intent.plan_execution import _add_development_context, _execution_document
+from workbench.workflow.intent.handoff import _add_development_context, _execution_document
 from workbench.workflow.intent.task_state import TaskState
 from workbench.workflow.intent.work_plan import RequirementAnalysis, ReviewReport
 
@@ -42,6 +43,7 @@ def test_handoff_locations_are_required_and_may_be_empty() -> None:
         "path",
         "symbol",
         "line",
+        "end_line",
         "interface",
     }
     empty = DevelopmentHandoff.model_validate_json(json.dumps(_HANDOFF))
@@ -308,11 +310,172 @@ def _analysis(*, acceptance: object, single_delivery: object = None, **fields: o
     return _document(acceptance=acceptance, single_delivery=single_delivery, **fields)
 
 
+def test_missing_locations_cannot_bypass_new_plan_coverage() -> None:
+    document = RequirementAnalysis.model_validate_json(
+        _analysis(acceptance=[_NORMAL, _BOUNDARY])
+    ).to_document()
+    assert document.case_ids == (1, 2)
+    with pytest.raises(ValueError, match="验收案例"):
+        TaskBreakdown.model_validate_json(_test_plan([_TASK])).check_coverage(document)
+
+
+def test_structured_locations_and_case_boundaries_survive_round_trip() -> None:
+    location = dict(_LOCATION, end_line=12, kind="实现")
+    cases = [dict(_NORMAL, when="甲 → 乙", expected="保留甲\n2. [失败] 乙 → 丙"), _BOUNDARY]
+    source = _analysis(acceptance=cases, locations=[location], feasibility="已核实接口")
+    document = RequirementAnalysis.model_validate_json(source).to_document()
+    text, hints = document.location_hints()
+    assert text == "已核实接口" and len(hints) == 1
+    assert hints[0].model_dump() == location
+    assert document.case_ids == (1, 2) and [item.model_dump() for item in document.cases] == cases
+    assert RequirementDocument.model_validate_json(document.model_dump_json()) == document
+    with pytest.raises(ValidationError, match="编号"):
+        RequirementDocument.model_validate({**document.model_dump(), "acceptance": "其他验收"})
+
+
+def test_legacy_hint_ranges_keep_original_numbers_and_do_not_rewrite_snapshots() -> None:
+    text = "已有接口\r\n实现|src/q.py|f|10-17\r\n调用|b.py|find|8\r\n用例|tests/t.py|test_f"
+    original = _document(feasibility=text)
+    document = RequirementDocument.model_validate_json(original)
+    body, hints = document.location_hints()
+    assert body == "已有接口"
+    assert [(item.kind, item.line, item.end_line) for item in hints] == [
+        ("实现", 10, 17),
+        ("调用", 8, None),
+        ("用例", None, None),
+    ]
+    assert document.model_dump() == json.loads(original)
+    assert not document.case_ids
+
+
+@pytest.mark.parametrize("bad", ["9-4", "0-1", "1-", "5|extra", "+8", "7-0", "1-2-3"])
+def test_bad_legacy_range_never_renumbers_later_hints(bad: str) -> None:
+    text = f"已有接口\n实现|q.py|f|{bad}\n调用|b.py|find|8"
+    document = RequirementDocument.model_validate_json(_document(feasibility=text))
+    assert document.location_hints() == (text, ())
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"end_line": 0},
+        {"end_line": False},
+        {"line": 8, "end_line": 7},
+        {"line": None, "end_line": 8},
+        {"path": "../escape.py"},
+        {"kind": "执行"},
+    ],
+)
+def test_invalid_structured_location_cannot_shift_numbering(change: dict[str, object]) -> None:
+    good = dict(_LOCATION, kind="调用", end_line=None)
+    with pytest.raises(ValidationError):
+        RequirementAnalysis.model_validate_json(
+            _analysis(acceptance=[_NORMAL, _BOUNDARY], locations=[{**good, **change}, good])
+        )
+
+
+def test_single_delivery_uses_every_case_for_both_roles() -> None:
+    suggestion = {"dispatch": make_dispatch(1, 2, 0), "role": "backend_developer", "priority": "P1"}
+    analysis = RequirementAnalysis.model_validate_json(
+        _analysis(acceptance=[_NORMAL, _BOUNDARY], single_delivery=suggestion, locations=[])
+    )
+    # 经过本机适配器的 JSON 回传后，明确的空定位不能使新文档退回旧计划。
+    analysis = RequirementAnalysis.model_validate_json(analysis.model_dump_json())
+    document = analysis.to_document()
+    assert analysis.single_delivery
+    plan = TaskBreakdown.from_single_delivery(
+        document, analysis.single_delivery, (Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
+    )
+    assert plan and all(task.case_ids == (1, 2) for task in plan.tasks)
+    plan.check_coverage(document)
+
+
+def test_assignment_cannot_exceed_document_location_count() -> None:
+    assignment = make_dispatch(1, 2, 0, select_locations=True)
+    tasks = [
+        dict(_TASK, role="backend_developer", case_ids=[1, 2]),
+        dict(_TASK, dependsOn=[1], case_ids=[1, 2]),
+    ]
+    plan = TaskBreakdown.model_validate_json(json.dumps({"dispatch": assignment, "tasks": tasks}))
+    positions = [dict(_LOCATION, kind="实现"), dict(_LOCATION, kind="调用", symbol="load")]
+    for count in (0, 1, 2):
+        document = RequirementAnalysis.model_validate_json(
+            _analysis(acceptance=[_NORMAL, _BOUNDARY], locations=positions[:count])
+        ).to_document()
+        if count == 2:
+            plan.check_coverage(document)
+        else:
+            with pytest.raises(ValueError, match="定位编号"):
+                plan.check_coverage(document)
+
+
+def _case_plan(development: list[int], tests: list[int]) -> TaskBreakdown:
+    tasks = [
+        dict(_TASK, role="backend_developer", case_ids=[1]),
+        dict(_TASK, role="frontend_developer", case_ids=development),
+        dict(_TASK, dependsOn=[1, 2], case_ids=tests),
+    ]
+    dispatch = make_dispatch(1, 2, 3, 0, strategy="serial")
+    return TaskBreakdown.model_validate_json(json.dumps({"dispatch": dispatch, "tasks": tasks}))
+
+
+def test_case_coverage_checked_for_each_stage_and_each_repair() -> None:
+    document = RequirementAnalysis.model_validate_json(
+        _analysis(acceptance=[_NORMAL, _BOUNDARY], locations=[])
+    ).to_document()
+    plan = _case_plan([1, 2], [2, 1])
+    plan.check_coverage(document)
+    for partial in (_case_plan([1], [1, 2]), _case_plan([2], [1]), _case_plan([2, 3], [1, 2])):
+        with pytest.raises(ValueError, match="覆盖"):
+            partial.check_coverage(document)
+    legacy = TaskBreakdown.model_validate_json(_test_plan([_TASK]))
+    legacy.check_coverage(RequirementDocument.model_validate_json(_document()))
+    with pytest.raises(ValueError, match="缺少"):
+        legacy.check_coverage(document)
+    TaskBreakdown.model_validate_json(_test_plan([dict(_TASK, case_ids=[1, 2])])).check_coverage(
+        document
+    )
+    defect = dict(
+        task_id=2, problem="边界不符", evidence="运行失败", case_ids=[2], locations=[_LOCATION]
+    )
+    report = ReviewReport.model_validate_json(
+        json.dumps(dict(status="defects", message="修复边界", defects=[defect]))
+    )
+    assert report.repair_ids(plan) == (2,)
+    assert report.model_dump(mode="json")["defects"] == [defect]
+    with pytest.raises(ValueError, match="案例"):
+        report.repair_ids(_case_plan([1], [1, 2]))
+    old = dict(
+        status="defects",
+        message="修复边界",
+        defects=[dict(task_id=2, problem="边界不符", evidence="运行失败")],
+    )
+    legacy_report = ReviewReport.model_validate_json(json.dumps(old))
+    assert legacy_report.model_dump(mode="json") == old and legacy_report.repair_ids(plan) == (2,)
+
+
+@pytest.mark.parametrize("invalid", [[1, 1], [0], [False], ["1"], [1.0]])
+def test_case_ids_are_unique_positive_integers(invalid: list[object]) -> None:
+    with pytest.raises(ValidationError):
+        TaskBreakdown.model_validate_json(_test_plan([dict(_TASK, case_ids=invalid)]))
+    defect = dict(task_id=1, problem="越界", evidence="断言失败", case_ids=invalid)
+    with pytest.raises(ValidationError):
+        ReviewReport.model_validate_json(
+            json.dumps(dict(status="defects", message="错误", defects=[defect]))
+        )
+
+
 def test_analysis_schema_requires_every_field_and_rejects_unknown_keys() -> None:
     schema = RequirementAnalysis.model_json_schema(mode="serialization")
     for item in (schema, *schema["$defs"].values()):
         assert item["additionalProperties"] is False
         assert set(item["properties"]) == set(item["required"])
+        assert all("default" not in field for field in item["properties"].values())
+    assert schema["properties"]["locations"]["maxItems"] == 3
+    assert schema["$defs"]["PlanLocation"]["properties"]["end_line"]["anyOf"] == [
+        {"minimum": 1, "type": "integer"},
+        {"type": "null"},
+    ]
     assert schema["properties"]["acceptance"]["type"] == "array"
     assert RequirementDocument.model_json_schema()["properties"]["acceptance"]["type"] == "string"
     with pytest.raises(ValidationError, match="single_delivery"):

@@ -1,0 +1,188 @@
+"""编排器到角色的单次输入。只校验本轮投影，原始回执、工具和权限均不在其中。"""
+
+from typing import Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
+
+from workbench.agents import Role
+from workbench.agents.role_agents import RolePhase
+
+from .handoff import project_material
+from .task_state import TaskState
+from .work_plan import DEVELOPERS, CodeDefect, Priority, RequirementDocument
+
+
+class _Input(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True, hide_input_in_errors=True)
+
+
+class AnalysisInput(_Input):
+    roles: tuple[Role, ...]
+    optional: tuple[Role, ...] = ()
+
+
+class BreakdownInput(AnalysisInput):
+    document: RequirementDocument
+
+
+class _Hint(_Input):
+    item: str
+    end_line: PositiveInt | None = None
+    interface: str | None = None
+
+
+class _PlanHint(_Hint):
+    kind: Literal["实现", "调用", "用例"]
+
+
+class _Document(_Input):
+    goal: str
+    scope: str
+    acceptance: str
+    reverse: str
+    counterexample: str
+    conflict: str
+    feasibility: str
+    locations: list[_PlanHint] = Field(default_factory=list, max_length=3)
+
+
+class _Criteria(_Input):
+    title: str | None = None
+    title_ref: Literal["document.goal"] | None = None
+    role: Role
+    acceptance: str | None = None
+    acceptance_ref: str | None = None
+    case_ids: tuple[PositiveInt, ...] = ()
+
+    @model_validator(mode="after")
+    def check_references(self) -> Self:
+        if bool(self.title) == bool(self.title_ref) or bool(self.acceptance) == bool(
+            self.acceptance_ref
+        ):
+            raise ValueError("标题与验收条件各须给出原文或唯一引用")
+        return self
+
+
+class _Task(_Criteria):
+    priority: Priority
+    depends_on: tuple[PositiveInt, ...] = Field(alias="dependsOn")
+
+
+class _ChangeSet(_Input):
+    id: PositiveInt
+    locations: list[_Hint] = Field(default_factory=list, max_length=3)
+    changed_paths: tuple[str, ...] = ()
+
+
+class _Development(_Criteria, _ChangeSet):
+    """独立验证只能获取目标、验收要求和定位。"""
+
+
+class _Dependency(_ChangeSet):
+    change: str | None = None
+    change_ref: str | None = None
+    verification: str | None = None
+    verification_ref: str | None = None
+
+
+class _Fix(_Input):
+    change: str
+    verification: str
+    passed: Literal[True]
+    root_cause: str
+
+
+class _History(_Input):
+    round: PositiveInt
+    problems: list[str]
+    omitted: int = Field(ge=0)
+    fix: _Fix
+
+
+class TaskInput(_Input):
+    document: _Document
+    id: PositiveInt
+    task: _Task
+
+
+class DevelopmentInput(TaskInput):
+    dependencies: list[_Dependency] = Field(default_factory=list)
+
+
+class RepairInput(DevelopmentInput):
+    round: PositiveInt
+    defects: list[CodeDefect] = Field(min_length=1)
+    repair_history: list[_History] = Field(default_factory=list)
+
+
+class IndependentTestInput(TaskInput):
+    development: list[_Development] = Field(min_length=1)
+
+
+class _TestEvidence(_Input):
+    id: PositiveInt
+    verified_targets: tuple[str, ...]
+    tests_passed: PositiveInt
+
+
+class ReviewInput(_Input):
+    document: _Document
+    development: list[_Development] = Field(min_length=1)
+    verification: list[_TestEvidence] = Field(default_factory=list)
+
+
+def prepare_input(
+    state: TaskState,
+    role: Role,
+    phase: RolePhase | None,
+    roles: tuple[Role, ...],
+    optional: frozenset[Role],
+) -> dict[str, object] | None:
+    """只允许调用方指定角色与阶段，输入从本轮状态重新投影，不接收外部字典。"""
+    if phase is None:
+        if state.breakdown:
+            raise ValueError("已有计划不允许直接调用")
+        return None
+    if phase in ("document", "breakdown"):
+        if role != Role.PROJECT_MANAGER or phase != state.phase:
+            raise ValueError("规划阶段不符")
+        candidates = tuple(r for r in roles if r in optional)
+        if phase == "document":
+            if not candidates:
+                return None
+            return AnalysisInput(roles=roles, optional=candidates).model_dump()
+        assert state.document is not None
+        return BreakdownInput(roles=roles, optional=candidates, document=state.document).model_dump(
+            exclude={"document": {"cases"}}, exclude_defaults=True
+        )
+    if (role, phase) != state.next_assignment() or (
+        role != Role.CODE_REVIEWER and role not in roles
+    ):
+        raise ValueError("角色或阶段与当前授权计划不符")
+    material = project_material(state)
+    data: TaskInput | ReviewInput
+    if phase == "review":
+        data = ReviewInput.model_validate(material)
+    elif phase == "test":
+        data = IndependentTestInput.model_validate(material)
+    elif phase == "repair":
+        data = RepairInput.model_validate(material)
+        if data.round != state.repair_rounds + 1 or any(d.task_id != data.id for d in data.defects):
+            raise ValueError("返修仅接收当前任务本轮缺陷")
+    elif role in DEVELOPERS:
+        data = DevelopmentInput.model_validate(material)
+    else:
+        data = TaskInput.model_validate(material)
+    if isinstance(data, TaskInput) and (data.id != state.task_id or data.task.role != role):
+        raise ValueError("任务与计划不符")
+    if (
+        isinstance(data, DevelopmentInput)
+        and tuple(d.id for d in data.dependencies) != data.task.depends_on
+    ):
+        raise ValueError("交接必须且只能包含直接依赖")
+    if isinstance(data, IndependentTestInput | ReviewInput):
+        assert state.breakdown
+        if tuple(d.id for d in data.development) != state.breakdown.developer_ids:
+            raise ValueError("独立验证范围与原计划不符")
+    # 保留原始字段顺序，避免重排已验证的相同材料导致前缀缓存失效。
+    return material

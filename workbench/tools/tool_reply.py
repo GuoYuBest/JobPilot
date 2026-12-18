@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from workbench.logger.tool_names import TOOL_ERROR_CODES
 
+from .tool_cache import content_digest
+
 TEXT_LIMIT = 4000
 TRUNCATION_MARKER = re.compile(r"(?m)^(?:\[\d+ truncated\]|… \[truncated\])")
 _CHECKS = {"check_diff", "run_tests", "run_lint", "type_check", "verify_python"}
@@ -44,6 +46,29 @@ class _Stamp(_Record):
     content: _Digest
     # tool_scope 最多接受一万条 Git 记录。复用时仍在沙箱内核对实际清单长度。
     positions: list[Annotated[int, Field(ge=0, lt=10000)]] = Field(max_length=1024)
+
+
+class _BatchParts(_Record):
+    lengths: list[Annotated[int, Field(gt=0, le=TEXT_LIMIT)]] = Field(min_length=1, max_length=8)
+    digests: list[_Digest] = Field(min_length=1, max_length=8)
+
+
+def batch_texts(body: ToolBody, lengths: list[int]) -> list[str]:
+    """仅按沙箱回报的逐段长度切分，逐项复核标签、分隔和总长。"""
+    if body.status != "ok" or body.truncated or "[redacted]" in body.text:
+        raise ValueError
+    offset = 0
+    parts = []
+    for i, length in enumerate(lengths, 1):
+        label = ("\n" if i > 1 else "") + f"[{i} ok]\n"
+        if not body.text.startswith(label, offset):
+            raise ValueError
+        offset += len(label)
+        parts.append(body.text[offset : offset + length])
+        offset += length
+    if offset != len(body.text):
+        raise ValueError
+    return parts
 
 
 def _parse_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -104,15 +129,28 @@ def _validate_item(job: dict[str, Any], item: dict[str, Any], cacheable: Collect
             raise ValueError
         stamp = _Stamp.model_validate(job["stamp"])
     else:
-        if item.keys() not in ({"reply"}, {"reply", "stamp"}):
+        if item.keys() not in ({"reply"}, {"reply", "stamp"}, {"reply", "stamp", "parts"}):
             raise ValueError
         # 只读预检只执行 check_diff。汇总回执才可能包含 pytest 零退出码失败。
         body = decode_reply("check_diff" if name == "verify_python" else name, item["reply"])
         if item.get("stamp") is None:
+            if "parts" in item:
+                raise ValueError
             return
         if body.status == "error":
             raise ValueError
         stamp = _Stamp.model_validate(item["stamp"])
+        if "parts" in item:
+            parts = _BatchParts.model_validate(item["parts"])
+            if (
+                name != "read_batch"
+                or len(parts.lengths) != len(job.get("arguments", {}).get("items", []))
+                or len(parts.digests) > len(parts.lengths)
+                or len(parts.digests) != len(stamp.positions)
+                or content_digest(parts.digests) != stamp.content
+            ):
+                raise ValueError
+            batch_texts(body, parts.lengths)
     if (
         name not in cacheable
         or (name == "search_files") != (not stamp.positions)

@@ -8,6 +8,7 @@ from backend.config import REASONING_EFFORTS, ReasoningEffort
 from workbench.agents import Role
 from workbench.agents.role_agents import RolePhase
 from workbench.logger.workflow_progress import MAX_TASKS
+from workbench.tools.execution_evidence import VerificationEvidence
 
 from .execution_report import Evidence
 
@@ -62,6 +63,14 @@ class DispatchRun(BaseModel):
     context_chars: int | None
     reused_reads: int | None
     eligible_reads: int | None
+    standard_tools: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    proof: VerificationEvidence | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def check_source(self) -> Self:
+        if (self.standard_tools is True) != (self.proof is not None):
+            raise ValueError("标准工具调用和执行证据不一致")
+        return self
 
     @classmethod
     def from_metrics(
@@ -73,10 +82,13 @@ class DispatchRun(BaseModel):
         before: tuple[int, int] | None,
         after: tuple[int, int] | None,
         previous: str | None,
+        proof: VerificationEvidence | None = None,
     ) -> Self:
         model, effort, chars = (metrics.get(key) for key in ("model", "effort", "context_chars"))
         return cls(
             role=role,
+            standard_tools=proof is not None,
+            proof=proof,
             phase=phase,
             task_id=number,
             model=model if isinstance(model, str) else None,

@@ -1,5 +1,6 @@
 """等价检索只复用已复核的结果，不改变原始工具请求或错误语义。"""
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -12,6 +13,7 @@ from workbench.agents import Role
 from workbench.retrieval.code_index import parse_symbols
 from workbench.tools import agent_tools, source_tools, tool_cache, tool_scope
 from workbench.tools.file_snapshot import read_snapshot
+from workbench.tools.tool_reply import parse_replies
 
 
 @pytest.fixture
@@ -27,7 +29,8 @@ def _worker(
     executable: str, root: Path, verify: bool, jobs: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     assert not verify
-    return agent_tools._run_jobs(root, verify, jobs)
+    raw = json.dumps(agent_tools._run_jobs(root, verify, jobs), ensure_ascii=False).encode()
+    return parse_replies(raw, jobs, cacheable=agent_tools._CACHEABLE)
 
 
 def test_role_batch_replay(repo: Path) -> None:
@@ -130,6 +133,118 @@ def test_aliases_keep_order_selectors_and_authorization(repo: Path) -> None:
         (repo / "copy.py").hardlink_to(repo / sample)
         assert not agent_tools.call_tool("codex", repo, False, *calls[1])["success"]
         assert tool_cache.read_counts() == (1, 7)
+
+
+def _batch(root: Path, *items: str) -> dict[str, object]:
+    return agent_tools.call_tool("codex", root, False, "read_batch", {"items": list(items)})
+
+
+def test_reordered_reads_rebuild_full_replies_and_recheck_only_requested_paths(repo: Path) -> None:
+    path = "backend/sample.py"
+    (repo / "README.md").write_text("Header\n[2 ok]\nnot a label\n", encoding="utf8")
+    calls = [
+        ["README.md", path + ":Item"],
+        [path + ":Item", "README.md"],
+        [path + ":2-2"],
+        ["README.md:1-3"],
+        [path + ":1-2", path + ":2-2", path + ":2-2"],
+    ]
+    with patch.object(agent_tools, "_sandbox", side_effect=_worker):
+        expected = [_batch(repo, *items) for items in calls]
+    assert all(item["success"] for item in expected)
+    with (
+        tool_cache.tool_session(),
+        patch.object(agent_tools, "_sandbox", side_effect=_worker) as worker,
+        patch.object(agent_tools, "_execute", wraps=agent_tools._execute) as execute,
+        patch.object(tool_scope, "read_snapshot", wraps=read_snapshot) as snapshot,
+        patch.object(source_tools, "parse_symbols", wraps=parse_symbols) as parse,
+    ):
+        actual = [_batch(repo, *items) for items in calls]
+        assert actual == expected
+        assert worker.call_count == 5 and execute.call_count == parse.call_count == 1
+        assert [c.args[0].name for c in snapshot.call_args_list] == [
+            "README.md",
+            "sample.py",
+            "README.md",
+            "sample.py",
+            "sample.py",
+            "README.md",
+            "sample.py",
+        ]
+        assert "not a label" not in str(worker.call_args_list)
+        assert "count = 1" not in str(worker.call_args_list)
+        assert tool_cache.read_counts() == (4, 5)
+        # 同一新参数下一次仍能由现有驱动按回执对象识别，不把重排误认为同一份正文。
+        assert actual[0] is not actual[1] and _batch(repo, *calls[1]) is actual[1]
+
+
+def test_join_only_fully_covered_intervals_of_the_same_snapshot(repo: Path) -> None:
+    path = repo / "README.md"
+    path.write_text("one\ntwo\nthree\nfour\nfive\nsix\n", encoding="utf8")
+    with (
+        tool_cache.tool_session(),
+        patch.object(agent_tools, "_sandbox", side_effect=_worker) as worker,
+    ):
+        _batch(repo, "README.md:1-3")
+        _batch(repo, "README.md:3-5")
+        assert "4: four" in str(_batch(repo, "README.md:2-4"))
+        assert tool_cache.read_counts() == (1, 3)
+        assert "6: six" in str(_batch(repo, "README.md:4-7"))
+        assert "stamp" not in worker.call_args.args[-1][0]
+        assert "invalid_arguments" in str(_batch(repo, "README.md:3-2"))
+        assert "out_of_range" in str(_batch(repo, "README.md:7-7"))
+        assert "invalid_path" in str(_batch(repo, "backend/../README.md:1-2"))
+        assert tool_cache.read_counts() == (1, 7)
+
+        original = path.stat()
+        path.write_text("new\ntwo\nthree\nfour\nfive\nsix\n", encoding="utf8")
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        assert "1: new" in str(_batch(repo, "README.md:1-2"))
+        assert "1: new" in str(_batch(repo, "README.md:1-4"))
+        assert "stamp" not in worker.call_args.args[-1][0]
+        (repo / "added.py").touch()
+        assert "1: new" in str(_batch(repo, "README.md:1-1"))
+        assert tool_cache.read_counts() == (1, 10)
+        (repo / "copy.py").hardlink_to(path)
+        assert not _batch(repo, "README.md:1-3")["success"]
+
+
+@pytest.mark.parametrize("text", ["api_key = 'fake'\nsafe", "safe\n" + "x" * 5000])
+def test_partial_hidden_or_truncated_sections_never_supply_a_new_range(
+    repo: Path, text: str
+) -> None:
+    (repo / "README.md").write_text(text, encoding="utf8")
+    with tool_cache.tool_session(), patch.object(agent_tools, "_sandbox", side_effect=_worker):
+        assert "fake" not in str(_batch(repo, "README.md"))
+        assert "fake" not in str(_batch(repo, "README.md:1-1"))
+        assert tool_cache.read_counts() == (0, 2)
+
+
+def test_reordered_ranges_do_not_cross_roots_or_sessions(
+    repo: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    second = tmp_path_factory.mktemp("other")
+    subprocess.run(["git", "init", "-q"], cwd=second, check=True)
+    (second / "README.md").write_text("sample\n", encoding="utf8")
+    with tool_cache.tool_session(), patch.object(agent_tools, "_sandbox", side_effect=_worker):
+        _batch(repo, "README.md")
+        _batch(second, "README.md:1-1")
+        assert tool_cache.read_counts() == (0, 2)
+        with tool_cache.tool_session():
+            _batch(repo, "README.md:1-1")
+            assert tool_cache.read_counts() == (0, 1)
+
+
+def test_worker_checks_requested_paths_before_reuse(repo: Path) -> None:
+    job = {"name": "read_batch", "arguments": {"items": ["README.md"]}}
+    result = _worker("codex", repo, False, [job])[0]
+    assert result["parts"]["lengths"] == [len("sample\n")]
+    changed = dict(job, arguments={"items": ["backend/sample.py"]}, stamp=result["stamp"])
+    with patch.object(tool_scope, "read_snapshot", wraps=read_snapshot) as snapshot:
+        current = _worker("codex", repo, False, [changed])[0]
+        assert "class Item" in str(current["reply"])
+        snapshot.assert_called_once()
+        assert snapshot.call_args.args[0].name == "sample.py"
 
 
 def test_equivalent_batch_preserves_requests_and_reply_order(repo: Path) -> None:

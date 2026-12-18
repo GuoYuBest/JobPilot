@@ -2,7 +2,7 @@
 
 import re
 from pathlib import PureWindowsPath
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
@@ -30,6 +30,11 @@ def _reject_placeholder(value: str) -> str:
 
 
 Evidence = Annotated[str, AfterValidator(_reject_placeholder)]
+
+
+def require_output_fields(schema: dict[str, Any]) -> None:
+    """旧快照可省略新增空字段，模型输出契约仍须列出全部字段。"""
+    schema["required"] = list(schema["properties"])
 
 
 class ReuseCheck(BaseModel):
@@ -63,14 +68,25 @@ class CodeLocation(BaseModel):
     """待核实的代码位置。"""
 
     # 不预先 strip，避免换行、制表符等被静默修正为有效位置。
-    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, strict=True, frozen=True)
+    model_config = ConfigDict(
+        extra="forbid",
+        hide_input_in_errors=True,
+        strict=True,
+        frozen=True,
+        json_schema_extra=require_output_fields,
+    )
     path: str = Field(max_length=160)
     symbol: str = Field(max_length=96)
     line: Annotated[int, Field(ge=1)] | None
     interface: Annotated[Evidence, Field(max_length=160)] | None
+    end_line: Annotated[int, Field(ge=1)] | None = Field(
+        default_factory=lambda: None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def _validate_location(self) -> Self:
+        if self.end_line is not None and (self.line is None or self.line > self.end_line):
+            raise ValueError("代码位置须从有效起始行开始且行号不能倒序")
         if any(
             not re.fullmatch(r"\w[\w.-]*", part)
             or part.endswith(".")

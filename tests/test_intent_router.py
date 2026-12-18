@@ -18,9 +18,9 @@ from workbench.agents import ROLE_PROMPTS, ROLE_REGISTRY, Role
 from workbench.context.project_context import ProjectContext
 from workbench.logger import configure_llm_logging, shutdown_llm_logging
 from workbench.workflow.intent import get_router
+from workbench.workflow.intent.handoff import project_material
 from workbench.workflow.intent.intent_recognition import INTENT_FORMAT_SUFFIX, IntentDecision
 from workbench.workflow.intent.output_schema import render_output_schema
-from workbench.workflow.intent.plan_execution import _next_step
 from workbench.workflow.intent.task_state import TaskState
 
 _BACKEND = ("backend_developer", "backend")
@@ -217,7 +217,7 @@ def test_execution_material_references_only_exact_goals(
     )
     assert state.breakdown
     before = state.model_dump_json()
-    _, _, material = _next_step(state, state.breakdown)
+    material = project_material(state)
     assert material["document"] == document
     detail = material["task"]
     assert isinstance(detail, dict) and detail["acceptance_ref"] == "document.acceptance"

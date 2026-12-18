@@ -1,6 +1,7 @@
 """真实题集静态核验，模拟本机模型并检查 LangSmith 离线评分。"""
 
 import json
+import re
 import socket
 import sys
 from pathlib import Path
@@ -24,6 +25,33 @@ from workbench.evaluation.code_cases import (
 )
 from workbench.evaluation.code_eval import Choice, Prediction, Selection, _predict, score_batch
 from workbench.evaluation.langsmith_eval import local_client
+from workbench.workflow.intent.work_plan import RequirementDocument
+
+
+def test_workflow_reading_keeps_legacy_locations_together_on_invalid_path() -> None:
+    bank, _ = load_bank("workflow")
+    reading = next(item for item in bank.reading if item.id == "WR4")
+    location = next(item for item in bank.cases if item.id == "W04")
+    assert set(reading.symbols) < set(location.expected)
+    lines = re.findall("“([^”]+)”", reading.question)
+    assert len(lines) == 4
+    text = "\n".join(lines)
+    document = RequirementDocument(
+        verdict="ready",
+        goal="核对定位",
+        scope="模拟模块",
+        acceptance="保留原始编号",
+        questions="",
+        reverse="检查遗漏",
+        counterexample="路径越界",
+        conflict="无冲突",
+        feasibility=text,
+    )
+    assert document.location_hints() == (text, ())
+    assert reading.options["ABCD".index(reading.answer)] == "整段原文不变，不提取任何定位"
+    valid = document.model_copy(update={"feasibility": text.replace("../b.py", "src/b.py")})
+    prose, hints = valid.location_hints()
+    assert prose == lines[0] and [hint.line for hint in hints] == [12, 2, 8]
 
 
 @pytest.mark.parametrize("name", BANKS)

@@ -1,17 +1,18 @@
 """需求先定稿再拆分。文档和计划均为只读材料，不能授予执行权限。"""
 
+import re
 from functools import cached_property
 from graphlib import CycleError, TopologicalSorter
 from heapq import heappop, heappush
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from workbench.agents import Role
 from workbench.logger.workflow_progress import MAX_TASKS
 
 from .dispatch import DispatchPlan
-from .execution_report import Evidence, ReuseReview
+from .execution_report import CodeLocation, Evidence, ReuseReview, require_output_fields
 
 DEVELOPERS = frozenset((Role.FRONTEND_DEVELOPER, Role.BACKEND_DEVELOPER))
 MAX_REPAIR_ROUNDS = 3
@@ -24,6 +25,38 @@ _CONFIG = ConfigDict(
     str_strip_whitespace=True,
     str_max_length=1024,
 )
+
+
+class PlanLocation(CodeLocation):
+    kind: Literal["实现", "调用", "用例"]
+
+
+class AcceptanceCase(BaseModel):
+    """需求中的可观察行为，不包含执行指令或权限。"""
+
+    model_config = ConfigDict(**_CONFIG, str_min_length=1)
+    kind: Literal["normal", "boundary", "failure"]
+    when: Evidence
+    expected: Evidence
+
+
+_CASE_LABELS = {"normal": "正常", "boundary": "边界", "failure": "失败"}
+
+
+def _validate_cases(cases: tuple[AcceptanceCase, ...], *, is_ready: bool) -> None:
+    if is_ready:
+        kinds = {case.kind for case in cases}
+        if "normal" not in kinds or not kinds.intersection({"boundary", "failure"}):
+            raise ValueError("需求须覆盖正常场景及至少一种边界或失败场景")
+    if len({case.when for case in cases}) != len(cases):
+        raise ValueError("相同条件须合并预期结果，存在冲突时先澄清")
+
+
+def _render_cases(cases: tuple[AcceptanceCase, ...]) -> str:
+    return "\n".join(
+        f"{index}. [{_CASE_LABELS[case.kind]}] {case.when} → {case.expected}"
+        for index, case in enumerate(cases, 1)
+    )
 
 
 class _RequirementFields[Acceptance](BaseModel):
@@ -44,31 +77,69 @@ class _RequirementFields[Acceptance](BaseModel):
 class RequirementDocument(_RequirementFields[str]):
     """冲突、问题与可行性须在拆分之前核对。"""
 
+    locations: tuple[PlanLocation, ...] = Field(
+        default_factory=tuple, max_length=3, exclude_if=lambda value: not value
+    )
+    cases: tuple[AcceptanceCase, ...] = Field(
+        default_factory=tuple, exclude_if=lambda value: not value
+    )
+
+    @property
+    def case_ids(self) -> tuple[int, ...]:
+        return tuple(range(1, len(self.cases) + 1))
+
+    def location_hints(self) -> tuple[str, tuple[PlanLocation, ...]]:
+        """旧定位要么保留整组原序号，要么保留原文。不能因坏行或重复项挪动编号。"""
+        text = self.feasibility
+        if self.locations:
+            return text, self.locations
+        lines = text.split("\n")
+        hints: list[PlanLocation] = []
+        while len(lines) > 1 and "|" in lines[-1]:
+            match = re.fullmatch(
+                r"(实现|调用|用例)\|([^|]+)\|([^|]+)"
+                r"(?:\|([1-9][0-9]{0,9})(?:-([1-9][0-9]{0,9}))?)?",
+                lines.pop().removesuffix("\r"),
+            )
+            if not match or len(hints) == 3:
+                return text, ()
+            kind, path, symbol, start, end = match.groups()
+            try:
+                hints.append(
+                    PlanLocation.model_validate(
+                        {
+                            "kind": kind,
+                            "path": path,
+                            "symbol": symbol,
+                            "line": int(start) if start else None,
+                            "end_line": int(end) if end else None,
+                            "interface": None,
+                        }
+                    )
+                )
+            except ValueError:
+                return text, ()
+        if not hints or any("|" in line for line in lines):
+            return text, ()
+        return "\n".join(lines).removesuffix("\r"), tuple(reversed(hints))
+
     @model_validator(mode="after")
     def validate_evidence(self) -> Self:
+        if self.cases:
+            _validate_cases(self.cases, is_ready=self.verdict == "ready")
+            if _render_cases(self.cases) != self.acceptance:
+                raise ValueError("验收案例与原文编号不一致")
         if self.verdict != "ready":
             if not self.questions:
                 raise ValueError("请列出待澄清或阻塞事项")
             return self
-        evidence = self.model_dump(exclude={"verdict", "questions"})
+        evidence = self.model_dump(exclude={"verdict", "questions", "locations", "cases"})
         if self.questions or any(
             value.casefold() in {"", "-", "n/a", "todo", "null", "待补充", "未核对", "未知"}
             for value in evidence.values()
         ):
             raise ValueError("待澄清或缺少验证依据，不能拆分")
         return self
-
-
-class AcceptanceCase(BaseModel):
-    """需求中的可观察行为，不包含执行指令或权限。"""
-
-    model_config = ConfigDict(**_CONFIG, str_min_length=1)
-    kind: Literal["normal", "boundary", "failure"]
-    when: Evidence
-    expected: Evidence
-
-
-_CASE_LABELS = {"normal": "正常", "boundary": "边界", "failure": "失败"}
 
 
 Priority = Literal["P0", "P1", "P2"]
@@ -86,37 +157,47 @@ class SingleDelivery(BaseModel):
 class RequirementAnalysis(_RequirementFields[tuple[AcceptanceCase, ...]]):
     """校验结构化验收案例和项目经理的单项交付建议。"""
 
+    model_config = ConfigDict(json_schema_extra=require_output_fields)
+    locations: tuple[PlanLocation, ...] = Field(default_factory=tuple, max_length=3)
     single_delivery: SingleDelivery | None
 
     @model_validator(mode="after")
     def validate_cases(self) -> Self:
-        if self.verdict == "ready":
-            kinds = {case.kind for case in self.acceptance}
-            if "normal" not in kinds or not kinds.intersection({"boundary", "failure"}):
-                raise ValueError("需求须覆盖正常场景及至少一种边界或失败场景")
-        if len({case.when for case in self.acceptance}) != len(self.acceptance):
-            raise ValueError("相同条件须合并预期结果，存在冲突时先澄清")
+        _validate_cases(self.acceptance, is_ready=self.verdict == "ready")
         return self
 
     def to_document(self) -> RequirementDocument:
-        """每个案例只保存一份。完整验收文本沿用原有长度和依据校验，禁止截断。"""
+        """所有新分析一律保留案例边界，旧任务直接加载定稿文档。"""
         fields = self.model_dump(exclude={"acceptance", "single_delivery"})
-        fields["acceptance"] = "\n".join(
-            f"{index}. [{_CASE_LABELS[case.kind]}] {case.when} → {case.expected}"
-            for index, case in enumerate(self.acceptance, 1)
-        )
+        fields["acceptance"] = _render_cases(self.acceptance)
+        fields["cases"] = self.acceptance
         return RequirementDocument.model_validate(fields)
+
+
+def _check_case_ids(numbers: tuple[int, ...]) -> tuple[int, ...]:
+    if len(set(numbers)) != len(numbers):
+        raise ValueError("验收案例编号重复")
+    return numbers
+
+
+_CaseIds = Annotated[tuple[Annotated[int, Field(ge=1)], ...], AfterValidator(_check_case_ids)]
 
 
 class WorkTask(BaseModel):
     """任务不能携带编号、执行权限、关联请求或完成状态。"""
 
-    model_config = ConfigDict(**_CONFIG, str_min_length=1, serialize_by_alias=True)
+    model_config = ConfigDict(
+        **_CONFIG,
+        str_min_length=1,
+        serialize_by_alias=True,
+        json_schema_extra=require_output_fields,
+    )
     title: str
     role: Role
     priority: Priority
     depends_on: tuple[int, ...] = Field(alias="dependsOn")
     acceptance: str
+    case_ids: _CaseIds = Field(default_factory=tuple, exclude_if=lambda value: not value)
 
 
 class TaskBreakdown(BaseModel):
@@ -146,6 +227,7 @@ class TaskBreakdown(BaseModel):
                     priority=suggestion.priority,
                     dependsOn=(),
                     acceptance=document.acceptance,
+                    case_ids=document.case_ids,
                 ),
                 WorkTask(
                     title="独立验证全部验收条件并检查回归",
@@ -153,10 +235,30 @@ class TaskBreakdown(BaseModel):
                     priority=suggestion.priority,
                     dependsOn=(1,),
                     acceptance=document.acceptance,
+                    case_ids=document.case_ids,
                 ),
             ),
         )
         return proposal if proposal.matches_roles(roles, optional) else None
+
+    def check_coverage(self, document: RequirementDocument) -> None:
+        """只按文档中的稳定编号核对。多项可共享案例，开发和测试分别覆盖全部。"""
+        expected = set(document.case_ids)
+        if expected or document.locations:
+            count = len(document.location_hints()[1])
+            if any(
+                number > count
+                for assignment in self.dispatch.assignments
+                for number in assignment.locations
+            ):
+                raise ValueError("任务引用的文档定位编号越界")
+        if not expected and all(not task.case_ids for task in self.tasks):
+            return
+        if any(not task.case_ids for task in self.tasks):
+            raise ValueError("任务缺少关联验收案例")
+        for group in (self.developer_ids, self.test_ids):
+            if group and {case for i in group for case in self.tasks[i - 1].case_ids} != expected:
+                raise ValueError("任务引用未知案例或未覆盖全部验收案例")
 
     @cached_property
     def developer_ids(self) -> tuple[int, ...]:
@@ -227,10 +329,14 @@ class TaskBreakdown(BaseModel):
 class CodeDefect(BaseModel):
     """只能引用原开发项，不能指定角色、命令或权限。"""
 
-    model_config = ConfigDict(**_CONFIG, str_min_length=1)
+    model_config = ConfigDict(**_CONFIG, str_min_length=1, json_schema_extra=require_output_fields)
     task_id: int = Field(ge=1, le=MAX_TASKS)
     problem: Evidence
     evidence: Evidence
+    case_ids: _CaseIds = Field(default_factory=tuple, exclude_if=lambda value: not value)
+    locations: tuple[CodeLocation, ...] = Field(
+        default_factory=tuple, max_length=3, exclude_if=lambda value: not value
+    )
 
 
 class ReviewReport(BaseModel):
@@ -257,6 +363,11 @@ class ReviewReport(BaseModel):
         targets = {defect.task_id for defect in self.defects}
         if not targets.issubset(plan.developer_ids):
             raise ValueError("缺陷只能指向已授权的开发任务")
+        if any(
+            not set(defect.case_ids).issubset(plan.tasks[defect.task_id - 1].case_ids)
+            for defect in self.defects
+        ):
+            raise ValueError("缺陷只能关联对应开发任务的验收案例")
         return tuple(number for number in plan.developer_ids if number in targets)
 
 

@@ -7,18 +7,21 @@
     "workbench/workflow/intent/execution_report.py:CodeLocation",
     "workbench/workflow/intent/execution_report.py:ReuseReview",
     "workbench/workflow/intent/plan_execution.py:_changes",
-    "workbench/workflow/intent/plan_execution.py:_execution_document",
-    "workbench/workflow/intent/plan_execution.py:_latest_handoffs",
-    "workbench/workflow/intent/plan_execution.py:_reference_goal",
+    "workbench/workflow/intent/handoff.py:_execution_document",
+    "workbench/workflow/intent/handoff.py:_latest_handoffs",
+    "workbench/workflow/intent/handoff.py:_reference_goal",
     "workbench/workflow/intent/role_dispatch.py:read_report",
     "workbench/workflow/intent/task_state.py:RepairBatch.pending_ids",
     "workbench/workflow/intent/task_state.py:TaskState._check_repairs",
     "workbench/workflow/intent/task_state.py:TaskState.can_resume_plan",
-    "workbench/workflow/intent/work_plan.py:RequirementAnalysis.to_document",
-    "workbench/workflow/intent/work_plan.py:RequirementAnalysis.validate_cases",
+    "workbench/workflow/intent/task_state.py:TaskState.validate_progress",
+    "workbench/workflow/intent/work_plan.py:_render_cases",
+    "workbench/workflow/intent/work_plan.py:_validate_cases",
+    "workbench/workflow/intent/work_plan.py:RequirementDocument.location_hints",
     "workbench/workflow/intent/work_plan.py:TaskBreakdown.from_single_delivery",
     "workbench/workflow/intent/work_plan.py:TaskBreakdown.matches_roles",
     "workbench/workflow/intent/work_plan.py:TaskBreakdown.task_order",
+    "workbench/workflow/intent/work_plan.py:TaskBreakdown.validate_tasks",
     "workbench/context/project_context.py:load_project_documents",
     "workbench/retrieval/project_ranking.py:_Ranking._features",
     "workbench/retrieval/project_ranking.py:_Ranking._refine",
@@ -35,10 +38,10 @@
       "id": "W01",
       "question": "需求分析对象 RequirementAnalysis 已收到一组验收案例。请定位检查案例类别覆盖与重复触发条件的逻辑，以及把这些案例按顺序编号并转换为定稿文本的逻辑。范围止于定稿，不看任务拆分。",
       "expected": [
-        "workbench/workflow/intent/work_plan.py:RequirementAnalysis.validate_cases",
-        "workbench/workflow/intent/work_plan.py:RequirementAnalysis.to_document"
+        "workbench/workflow/intent/work_plan.py:_validate_cases",
+        "workbench/workflow/intent/work_plan.py:_render_cases"
       ],
-      "reason": "validate_cases 对就绪需求检查正常及边界或失败类别，并拒绝重复条件。to_document 对验收案例从 1 开始编号，写入定稿文档。"
+      "reason": "_validate_cases 对就绪需求检查正常及边界或失败类别，并拒绝重复条件。_render_cases 对验收案例从 1 开始编号，生成定稿文本。"
     },
     {
       "id": "W02",
@@ -53,18 +56,20 @@
       "question": "恢复已有开发计划前，必须核对当前角色集合、测试项是否排在开发之后，以及已有回执的类型能否与旧任务逐项对上。找这两层准入判断，不追踪排序算法或数据库操作。",
       "expected": [
         "workbench/workflow/intent/work_plan.py:TaskBreakdown.matches_roles",
-        "workbench/workflow/intent/task_state.py:TaskState.can_resume_plan"
+        "workbench/workflow/intent/work_plan.py:TaskBreakdown.validate_tasks",
+        "workbench/workflow/intent/task_state.py:TaskState.validate_progress"
       ],
-      "reason": "计划层要求角色集合一致，存在测试且调度顺序等于开发项后接测试项。状态层再核对是否需人工介入及回执是否为预期的独立测试类型。"
+      "reason": "计划层由 matches_roles 核对必需角色和授权范围，validate_tasks 要求测试依赖全部开发项且排在开发之后。状态层由 validate_progress 按计划顺序核对各项回执类型。"
     },
     {
       "id": "W04",
       "question": "经理写在 feasibility 末尾的代码定位有时没有单独传给开发者。已知可见交接已准备好，只检查末尾定位行的提取和去重，以及路径、点分符号和正整数行号的结构校验。",
       "expected": [
-        "workbench/workflow/intent/plan_execution.py:_execution_document",
+        "workbench/workflow/intent/work_plan.py:RequirementDocument.location_hints",
+        "workbench/workflow/intent/handoff.py:_execution_document",
         "workbench/workflow/intent/execution_report.py:CodeLocation"
       ],
-      "reason": "前者从末尾读取最多三条定位，用可见交接的路径与符号去重。后者定义行号下界并逐段检查相对路径和符号。"
+      "reason": "location_hints 从旧格式正文末尾提取整组定位，_execution_document 按可见交接的路径和符号去重。CodeLocation 定义行号下界并逐段检查相对路径和符号。"
     },
     {
       "id": "W05",
@@ -92,7 +97,7 @@
         "workbench/models/query_features.py:extract_features",
         "workbench/retrieval/project_ranking.py:_Ranking._features"
       ],
-      "reason": "内部提取器检查完成原因、模型名、内容和有效词数。外层入口隔离调用并统一推理异常。排序对象只在未初始化时提词，失败缓存空元组。"
+      "reason": "内部提取器严格解析完整数组，核对检索词和有效词数。外层入口隔离调用并统一推理异常。排序对象只在未初始化时提词，失败缓存空元组。"
     },
     {
       "id": "W08",
@@ -161,7 +166,7 @@
     },
     {
       "id": "WR4",
-      "symbols": ["workbench/workflow/intent/plan_execution.py:_execution_document", "workbench/workflow/intent/execution_report.py:CodeLocation"],
+      "symbols": ["workbench/workflow/intent/work_plan.py:RequirementDocument.location_hints", "workbench/workflow/intent/execution_report.py:CodeLocation"],
       "question": "可行性字段依次有四行，分别是“可以调整”“实现|src/a.py|Run|12”“调用|../b.py|build|2”“用例|tests/test_a.py|test_run|8”。最新交接为空。执行后正文与定位列表如何分配？",
       "options": [
         "只保留第一行正文，另外三行全部转为定位",
@@ -169,8 +174,8 @@
         "正文保留第一行与第三行，第二行和第四行转为定位",
         "整段原文不变，不提取任何定位"
       ],
-      "answer": "B",
-      "reason": "从末行开始成功提取用例。上一行包含父目录段，无法通过相对路径校验，循环直接停止，保留此前尚未取出的全部正文。"
+      "answer": "D",
+      "reason": "旧格式的定位必须整组有效。第三行含父目录段，未通过 CodeLocation 的相对路径校验，location_hints 保留全部原文并返回空定位。"
     }
   ]
 }

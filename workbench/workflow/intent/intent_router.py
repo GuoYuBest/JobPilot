@@ -18,10 +18,11 @@ from .development_flow import DevelopmentFlow
 from .execution_report import ExecutionReport, ReuseReview
 from .intent_recognition import Intent, IntentDecision, build_recognizer, recognize_intent
 from .plan_execution import Stop, run_plan
-from .role_dispatch import Report, RoleDispatch, read_report
+from .role_dispatch import RoleDispatch, read_report
 from .task_state import (
     ModelInputError,
     MonitoringInterruptedError,
+    Report,
     StopReason,
     TaskCancelledError,
     TaskPersistenceError,
@@ -259,15 +260,12 @@ def _prepare_plan(dispatch: RoleDispatch, flow: DevelopmentFlow) -> Stop | None:
 
     document = saved.document
     optional = dispatch.optional
-    candidates: dict[str, object] = {"roles": roles}
-    if optional:
-        candidates["optional"] = tuple(role for role in roles if role in optional)
     try:
         plan = None
         if document is None or document.verdict != "ready":
             flow.start_analysis(prepare_only=dispatch.prepare_only)
             analysis = RequirementAnalysis.model_validate_json(
-                dispatch.invoke(Role.PROJECT_MANAGER, "document", candidates if optional else None)
+                dispatch.invoke(Role.PROJECT_MANAGER, "document")
             )
             document = analysis.to_document()
             clarify = document.verdict == "clarify"
@@ -291,15 +289,12 @@ def _prepare_plan(dispatch: RoleDispatch, flow: DevelopmentFlow) -> Stop | None:
                 )
         if plan is None:
             plan = TaskBreakdown.model_validate_json(
-                dispatch.invoke(
-                    Role.PROJECT_MANAGER,
-                    "breakdown",
-                    {"document": document.model_dump(), **candidates},
-                )
+                dispatch.invoke(Role.PROJECT_MANAGER, "breakdown")
             )
             if not plan.matches_roles(roles, optional):
                 raise ValueError("计划与本轮角色范围或独立测试顺序不一致")
 
+        plan.check_coverage(document)
         question = None
         if dispatch.prepare_only:
             question = "请核对目标、范围、验收条件和执行角色，是否授权按此计划执行？"

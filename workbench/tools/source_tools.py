@@ -12,6 +12,7 @@ from typing import Any
 
 from workbench.retrieval.code_index import Symbol, parse_symbols
 
+from . import tool_cache
 from .tool_scope import (
     SECRET_LINE,
     ToolError,
@@ -28,6 +29,7 @@ _MAX_CHARS = 16 * 1024 * 1024
 _MAX_MATCH_CHARS = 128 * 1024
 _MAX_ITEMS = 8
 _BATCH_LIMIT = 4000
+_RANGE = re.compile(r"([0-9]+)-([0-9]+)")
 _FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)")
 _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
 
@@ -456,11 +458,48 @@ def _read_item(root: Path, item: str, sources: dict[str, _Source]) -> str | _Num
     # 仅这些分支由宿主逐行编号，整文件和带定位说明的回执不能推断行区间。
     if marker == "#":
         text = _section_text(source, selector)
-    elif match := re.fullmatch(r"([0-9]+)-([0-9]+)", selector):
+    elif match := _RANGE.fullmatch(selector):
         text = _range_text(source, int(match[1]), int(match[2]))
     else:
         text = _symbol_text(source, selector)
     return _Numbered(path, text[:_BATCH_LIMIT])
+
+
+def _numbered_item(marker: str, selector: str) -> bool:
+    return marker == "#" or (marker == ":" and "@" not in selector)
+
+
+def replay_batch(items: list[tool_cache.Selector], parts: list[tool_cache.Part]) -> str | None:
+    """原选项可以重排。新行区间须逐行已知，不能用片段推断文件末尾、标题或符号。"""
+    known = {part.selector: part.text for part in parts}
+    sections: list[str | _Numbered] = []
+    for path, marker, selector in items:
+        text = known.get((path, marker, selector))
+        if text is None:
+            bounds = _RANGE.fullmatch(selector) if marker == ":" else None
+            if not bounds:
+                return None
+            start, end = map(int, bounds.groups())
+            rows: dict[int, str] = {}
+            for (name, kind, key), body in known.items():
+                if name != path:
+                    continue
+                if not kind:
+                    rows.update(enumerate(_Source(path, body).lines, 1))
+                elif _numbered_item(kind, key):
+                    for row in body.split("\n"):
+                        number, sep, line = row.partition(": ")
+                        if not sep or not re.fullmatch("[1-9][0-9]{0,6}", number):
+                            return None
+                        rows[int(number)] = line
+            if not 1 <= start <= end or end - start >= len(rows):
+                return None
+            try:
+                text = _number([rows[i] for i in range(start, end + 1)], start)[:_BATCH_LIMIT]
+            except KeyError:
+                return None
+        sections.append(_Numbered(path, text) if _numbered_item(marker, selector) else text)
+    return format_sections(sections)
 
 
 def _section_error(exc: ToolError | OSError | UnicodeError) -> ToolError:
@@ -486,7 +525,15 @@ def _read_sections(
 
 def read_batch(root: Path, items: list[str]) -> str:
     """同批按序读取文件、起止行、Python 符号或 Markdown 章节。保留失败项及成功片段。"""
-    return format_sections(_read_sections(root, items, {}))
+    sections = _read_sections(root, items, {})
+    result = format_sections(sections)
+    # 只记录原样返回的完整段边界。源码可能自带分隔标记，不能靠搜索标签反推边界。
+    parts = [
+        s.text if isinstance(s, _Numbered) else s for s in sections if not isinstance(s, ToolError)
+    ]
+    if all(parts) and result == "\n".join(f"[{i} ok]\n{s}" for i, s in enumerate(parts, 1)):
+        tool_cache.observe_batch([len(s) for s in parts])
+    return result
 
 
 def inspect_code(

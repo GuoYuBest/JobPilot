@@ -1,0 +1,364 @@
+"""模拟 App Server 收包和已校验的沙箱回执，不启动模型、CLI 或检查子进程。"""
+
+import json
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+from unittest.mock import patch
+
+import pytest
+from pydantic import ValidationError
+from test_swe_driver import _handshake, _invoke_once
+
+from workbench.agents import Role
+from workbench.logger import request_context
+from workbench.logger.codex_events import CodexEvents
+from workbench.logger.swe_usage import TurnMeter
+from workbench.models import swe_driver
+from workbench.models.codex_model import codex_command
+from workbench.models.swe_driver import _Session
+from workbench.tools import agent_tools, check_tools
+from workbench.tools.execution_evidence import (
+    VerificationEvidence,
+    bind_evidence,
+    collect_evidence,
+)
+from workbench.tools.tool_scope import ToolError
+from workbench.workflow.intent.task_state import MonitoringInterruptedError
+
+_FILE = "tests/test_demo.py"
+_NODE = _FILE + "::test_private"
+_ROLE = Role.TEST_ENGINEER
+
+
+def _event(session: _Session, method: str, **params: object) -> None:
+    data = dict(method=method, params=dict(threadId="t", turnId="r", **params))
+    session.receive(json.dumps(data).encode())
+
+
+def _run(
+    action: Callable[[_Session], object], *, standard_tools: bool = True
+) -> VerificationEvidence | None:
+    root, command = codex_command("codex", True)
+
+    def exchange(child: object, session: _Session, *args: object) -> None:
+        session.receive(b'{"id":1,"result":{}}')
+        session.receive(json.dumps(dict(id=2, result=_handshake(root))).encode())
+        session.receive(b'{"id":3,"result":{"turn":{"id":"r"}}}')
+        session.pending = b""
+        _event(session, "turn/started", turn={"id": "r"})
+        action(session)
+        _event(session, "turn/completed", turn={"id": "r", "status": "completed"})
+
+    with (
+        request_context(),
+        collect_evidence(_ROLE) as stage,
+        patch.object(swe_driver, "_open_child"),
+        patch.object(swe_driver, "_exchange", exchange),
+        patch.object(swe_driver, "_finish"),
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch("workbench.logger.codex_events.log_event"),
+    ):
+        swe_driver.run_metered(
+            [*command, "-"],
+            prompt=b"fake",
+            cwd=root,
+            env={},
+            events=CodexEvents(_ROLE),
+            warning_seconds=10,
+            timeout=30,
+            meter=TurnMeter(_ROLE.value),
+            standard_tools=standard_tools,
+            evaluation=False,
+        )
+    return stage.snapshot()
+
+
+def _verify(session: _Session, **overrides: object) -> None:
+    reply = agent_tools._result(f"{_NODE}: 3 passed")
+    with patch.object(agent_tools, "call_tool", return_value=reply):
+        _invoke_once(session, "run_tests", {"path": _NODE}, **overrides)
+
+
+def _failure(
+    session: _Session,
+    summary: str = f"1 failed, 2 passed\n{_NODE}",
+    *,
+    combined: bool = False,
+    exit_code: int = 1,
+    overrides: dict[str, object] | None = None,
+) -> None:
+    name = "verify_python" if combined else "run_tests"
+    args: dict[str, object] = {"path": _FILE, "tests": _NODE} if combined else {"path": _NODE}
+    if combined:
+        error = ToolError("check_failed", summary, exit_code)
+        with pytest.raises(ToolError) as caught:
+            check_tools.format_python_checks(
+                ["git diff --check OK (1)", "ruff OK", "mypy OK"], error
+            )
+        summary = caught.value.detail
+    reply = agent_tools._result(summary, "check_failed", exit_code)
+    with patch.object(agent_tools, "call_tool", return_value=reply):
+        _invoke_once(session, name, args, **({"status": "failed"} | (overrides or {})))
+
+
+def _edit(session: _Session, kind: str = "fileChange", *, complete: bool = True) -> None:
+    item = dict(id="edit", type=kind, status="inProgress")
+    _event(session, "item/started", item=item)
+    if complete:
+        edits = [
+            {"path": path, "diff": "private-diff"}
+            for path in (
+                _FILE,
+                "tests/test_swe_hidden.py",
+                "backend/config/settings.json",
+                "../private.py",
+                "not_in_status.py",
+                "backend/token.py",
+            )
+        ]
+        _event(session, "item/completed", item=dict(item, changes=edits, status="completed"))
+
+
+def test_verify_and_intersect_current_edits_with_visible_status() -> None:
+    def execute(session: _Session) -> None:
+        _edit(session)
+        _verify(session)
+        status = (
+            f"[git_status]\n?? {_FILE}\n M unrelated.py\n M backend/config/settings.json\n"
+            " M backend/token.py\n M tests/test_swe_hidden.py\n[git_diff]\n"
+        )
+        reply = agent_tools._result(status + "private-diff" * 420)
+        with patch.object(agent_tools, "call_read_batch", return_value=[reply]):
+            _invoke_once(session, "git_diff", {"include_status": True})
+
+    result = _run(execute)
+    assert result and result.has_verified and result.diff_read
+    assert result.verified_targets == result.changed_paths == (_FILE,)
+    assert result.changes == 1 and result.tests_passed == 3
+    raw = result.model_dump_json()
+    assert "private" not in raw and "3 passed" not in raw
+    assert VerificationEvidence.model_validate_json(raw) == result
+    with pytest.raises(ValidationError):
+        result.tests_passed = 0
+
+
+@pytest.mark.parametrize("kind", ["fileChange", "commandExecution"])
+@pytest.mark.parametrize("again", [False, True])
+def test_only_checks_after_changes_count(kind: str, again: bool) -> None:
+    def execute(session: _Session) -> None:
+        _verify(session)
+        _edit(session, kind)
+        if again:
+            _verify(session)
+
+    result = _run(execute)
+    assert result and result.has_verified is again
+    assert result.tests_passed == (3 if again else 0)
+    assert result.changes == int(kind == "fileChange") and not result.changed_paths
+
+
+@pytest.mark.parametrize("failure", [True, False])
+def test_late_confirmation_does_not_restore_stale_verification(failure: bool) -> None:
+    def execute(session: _Session) -> None:
+        receive = session.receive
+
+        def delayed(line: bytes) -> None:
+            event = json.loads(line)
+            if event.get("method") == "item/completed":
+                with patch.object(session, "receive", receive):
+                    _edit(session)
+            receive(line)
+
+        with patch.object(session, "receive", delayed):
+            (_failure if failure else _verify)(session)
+
+    result = _run(execute)
+    assert result and result.changes == 1 and not result.has_verified
+    assert result.is_confirmed and not result.has_test_failure
+
+
+def test_replayed_patch_cannot_issue_evidence() -> None:
+    def execute(session: _Session) -> None:
+        _edit(session)
+        _edit(session)
+
+    with pytest.raises(MonitoringInterruptedError):
+        _run(execute)
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_git_status_cannot_substitute_for_confirmed_diff(confirmed: bool) -> None:
+    def execute(session: _Session) -> None:
+        _edit(session)
+        reply = agent_tools._result(" M " + _FILE)
+        with patch.object(agent_tools, "call_read_batch", return_value=[reply]):
+            _invoke_once(session, "git_status", {})
+            if not confirmed:
+                _invoke_once(session, "git_diff", {}, contentItems=[])
+
+    result = _run(execute)
+    assert result and not result.diff_read
+    assert result.changed_paths == ((_FILE,) if confirmed else ())
+
+
+def test_failure_or_ambiguous_confirmation_cannot_be_masked_by_later_pass() -> None:
+    def execute(session: _Session) -> None:
+        _verify(session, contentItems=agent_tools._result("different")["contentItems"])
+        _verify(session, success=False)
+        reply = agent_tools._result("2 failed", "check_failed", 1)
+        with patch.object(agent_tools, "call_tool", return_value=reply):
+            _invoke_once(session, "run_tests", {"path": _FILE})
+        _verify(session)
+
+    result = _run(execute)
+    assert result and not result.has_verified and not result.verified_targets
+    assert result.failed == 3 and not result.is_confirmed and not result.has_test_failure
+
+
+@pytest.mark.parametrize("combined", [True, False])
+def test_only_confirmed_pytest_failure_in_current_revision_counts(combined: bool) -> None:
+    result = _run(lambda session: _failure(session, combined=combined))
+    assert result and result.is_confirmed and result.has_test_failure
+    assert result.failed == 1 and not result.has_verified and not result.verified_targets
+    assert "test_private" not in result.model_dump_json()
+
+    def execute(session: _Session) -> None:
+        _failure(session, combined=combined)
+        _edit(session)
+
+    stale = _run(execute)
+    assert stale and stale.is_confirmed and not stale.has_test_failure and not stale.has_verified
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"status": "completed"},
+        {"success": True},
+        {"error": "private"},
+        {"contentItems": []},
+        {"contentItems": agent_tools._result("other", "check_failed", 1)["contentItems"]},
+    ],
+)
+def test_unconfirmed_failure_stays_unknown_after_later_results(
+    overrides: dict[str, object],
+) -> None:
+    def execute(session: _Session) -> None:
+        _failure(session, overrides=overrides)
+        _edit(session)
+        _verify(session)
+        _failure(session)
+
+    result = _run(execute)
+    assert result and not result.is_confirmed and not result.has_test_failure
+    assert not result.has_verified and not result.verified_targets
+
+
+@pytest.mark.parametrize(
+    ("summary", "code"),
+    [
+        ("", 1),
+        ("1 failed", 1),
+        ("1 failed\ntests/test_other.py::test_x", 1),
+        ("1 failed\ntests/test_demo.py::test_other", 1),
+        (f"2 failed\n{_NODE}", 1),
+        (f"1 failed, 1 error\n{_NODE}", 1),
+        (f"1 failed, 1 skipped\n{_NODE}", 1),
+        (f"1 error\n{_NODE}", 1),
+        (f"1 failed\n{_NODE}", 2),
+        (f"1 failed\n{_NODE}", 0),
+        (f"1 failed\n{_NODE}\n… [truncated]", 1),
+    ],
+)
+def test_unknown_or_environment_error_never_justifies_repair(summary: str, code: int) -> None:
+    result = _run(lambda session: _failure(session, summary, exit_code=code))
+    assert result and not result.is_confirmed and not result.has_test_failure
+    assert not result.has_verified
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"{_NODE}: 2 passed, 1 skipped",
+        "3 passed",
+        f"{_NODE}: 0 passed",
+        f"{_NODE}: 2 passed\n… [truncated]",
+    ],
+)
+def test_incomplete_test_summary_fails(text: str) -> None:
+    with patch.object(agent_tools, "call_tool", return_value=agent_tools._result(text)):
+        result = _run(lambda session: _invoke_once(session, "run_tests", {"path": _NODE}))
+    assert result and result.failed == 1 and not result.has_verified
+    assert not result.is_confirmed and not result.has_test_failure
+
+
+def test_combined_check_requires_complete_chain_and_covers_both_files() -> None:
+    args: dict[str, object] = {"path": "demo.py", "tests": [_NODE, "tests\\test_more.py"]}
+    summary = check_tools.format_python_checks(
+        ["git diff --check OK (1)", "ruff OK: demo.py", "mypy OK: demo.py", "tests: 2 passed"]
+    )
+    for text in (summary, summary.splitlines()[-1], summary.replace("2 passed", "1 passed")):
+        with patch.object(agent_tools, "call_tool", return_value=agent_tools._result(text)):
+            result = _run(lambda session: _invoke_once(session, "verify_python", args))
+        assert result and result.has_verified == (text == summary)
+        if result.has_verified:
+            assert result.verified_targets == (_FILE, "tests/test_more.py")
+
+
+def test_no_model_claims_or_nonstandard_channels_can_issue_evidence() -> None:
+    def claim(session: _Session) -> None:
+        _event(session, "item/completed", item=dict(type="agentMessage", text="3 passed"))
+
+    assert _run(claim, standard_tools=False) is None
+    assert _run(claim) == VerificationEvidence()
+    with collect_evidence() as stage:
+        pass
+    assert stage.snapshot() is None
+    pending = _run(lambda session: _edit(session, complete=False))
+    assert pending and pending.failed and not pending.has_verified and not pending.is_confirmed
+
+
+def test_isolated_request_and_role_binding(tmp_path: Path) -> None:
+    barrier = Barrier(2)
+
+    def collect(index: int) -> VerificationEvidence | None:
+        with request_context() as request_id, collect_evidence(_ROLE) as stage:
+            with pytest.raises(ValueError):
+                bind_evidence(request_id, Role.BACKEND_DEVELOPER, tmp_path)
+            with request_context() as other, pytest.raises(ValueError):
+                bind_evidence(other, _ROLE, tmp_path)
+            turn = bind_evidence(request_id, _ROLE, tmp_path)
+            assert turn
+            barrier.wait(timeout=5)
+            with pytest.raises(ValueError):
+                bind_evidence(request_id, _ROLE, tmp_path)
+            if index:
+                turn.finished = True
+        return stage.snapshot()
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(collect, [0, 1]))
+    assert results == [VerificationEvidence(is_confirmed=False, failed=1), VerificationEvidence()]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        dict(tests_passed=1),
+        dict(tests_passed=1, verified_targets=(_NODE,)),
+        dict(tests_passed=1, verified_targets=("tests/test_swe_hidden.py",)),
+        dict(tests_passed=1, verified_targets=(_FILE,), failed=1),
+        dict(tests_passed=1, verified_targets=(_FILE,), is_confirmed=False),
+        dict(has_test_failure=True),
+        dict(has_test_failure=True, failed=1, is_confirmed=False),
+        dict(changes=1, changed_paths=("../private.py",)),
+        dict(changes=1, changed_paths=("backend/config/settings.json",)),
+        dict(changed_paths=(_FILE,)),
+        dict(command="private"),
+    ],
+)
+def test_reject_fabricated_persisted_fields(fields: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        VerificationEvidence.model_validate(fields)

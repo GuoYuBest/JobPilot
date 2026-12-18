@@ -227,6 +227,14 @@ def test_gp_workflow(
             assert reply.request_id
             task = get_development_task(reply.request_id)
             assert task and task.is_evaluation and delivery_gap(task.state) is None
+            assert task.state.document and task.state.document.case_ids == (1, 2)
+            assert task.state.breakdown and [
+                item.case_ids for item in task.state.breakdown.tasks
+            ] == [
+                (1, 2),
+                (1, 2),
+            ]
+            assert all(run.proof is None for run in task.state.dispatch_runs)
             assert [r.phase for r in task.state.dispatch_runs] == [
                 "document",
                 "breakdown",

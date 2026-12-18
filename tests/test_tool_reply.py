@@ -170,3 +170,28 @@ def test_zero_exit_failure_only_allowed_in_final_python_plan() -> None:
     assert decode_reply("verify_python", reply).exit_code == 0
     with pytest.raises(ValueError):
         _parse(json.dumps([{"reply": reply}]).encode(), {"name": "verify_python"})
+
+
+def test_read_parts_require_complete_verified_text_and_matching_file_digests() -> None:
+    arguments = {"items": ["demo.py:1-1", "demo.py:2-2"]}
+    job = {"name": "read_batch", "arguments": arguments}
+    reply = agent_tools._result("[1 ok]\n1: a\n[2 ok]\n2: b")
+    parts = {"lengths": [4, 4], "digests": ["f" * 64]}
+    item = {"reply": reply, "stamp": _stamp(), "parts": parts}
+    assert _parse(json.dumps([item]).encode(), job) == [item]
+    invalid: list[dict[str, Any]] = [
+        dict(parts=dict(parts, lengths=[True, 4])),
+        dict(parts=dict(parts, lengths=[3, 5])),
+        dict(parts=dict(parts, lengths=[4, 5])),
+        dict(parts=dict(parts, lengths=[4])),
+        dict(parts=dict(parts, digests=["a" * 64])),
+        dict(parts=dict(parts, extra="raw")),
+        dict(reply=agent_tools._result("[1 truncated]\n1: a\n[2 ok]\n2: b")),
+        dict(reply=agent_tools._result("[1 ok]\n[redacted]\n[2 ok]\n2: b")),
+        dict(stamp=None),
+    ]
+    for changes in invalid:
+        with pytest.raises(ValueError):
+            _parse(json.dumps([dict(item, **changes)]).encode(), job)
+    with pytest.raises(ValueError):
+        _parse(json.dumps([item]).encode(), dict(job, name="inspect_code"))

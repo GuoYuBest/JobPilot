@@ -68,7 +68,7 @@ print(router.route("请设计一个品牌 Logo").message)
 前端或后端执行请求始终进入编排，包括纯文本入口。`match_roles` 先验证原始候选，再按注册表补齐唯一的测试工程师，统一核对执行权限、角色模型和请求追踪。项目经理和审查员只读。[对话入口](../README.md#对话自动开发)的 `plan_execution=True` 还为单独测试请求生成计划。此参数不授予执行权。角色和模型单例中均不保存文档、任务编号或执行状态。
 
 1. [项目经理](../../agents/prompts/project_manager.py)只读生成 [RequirementAnalysis](work_plan.py)。`goal` 和 `scope` 区分目标、范围、排除项及必须保留的行为。`reverse`、`counterexample`、`conflict`、`feasibility` 记录验证依据。只有 `verdict=ready`、依据完整、[验收案例](#需求验收案例)有效且 `questions` 为空才拆分。`clarify` 或 `blocked` 必须列明问题，分别返回 `clarify` 或 `unavailable`。
-2. 新请求只含一个不可分交付物，且能在同一授权、环境下一次独立验收时，项目经理可用 `single_delivery` 建议开发角色与优先级。文档定稿后，宿主仅在核准范围允许由该开发角色与测试工程师完成时，用完整目标和验收条件建立开发项及依赖它的独立测试项。提示中重复的验收全文以 `acceptance_ref` 指向 `document.acceptance`。建议不写入文档，不授予权限。没有单项建议时必须填写 `single_delivery=null`。分阶段任务、角色不匹配和澄清后的只读规划均由项目经理另行拆分。两条路径均复用 [TaskBreakdown](work_plan.py) 的校验和调度。LangChain 继续负责角色调用，授权角色匹配与生成依赖由宿主执行。每项只接受 `title`、`role`、`priority`、`dependsOn` 和 `acceptance`。任务数为 1 至 16，同角色标题不得重复。计划必须覆盖必需角色，禁止添加候选之外的角色，不能把只读角色转为写入。
+2. 新请求只含一个不可分交付物，且能在同一授权、环境下一次独立验收时，项目经理可用 `single_delivery` 建议开发角色与优先级。文档定稿后，宿主仅在核准范围允许由该开发角色与测试工程师完成时，用完整目标和验收条件建立开发项及依赖它的独立测试项。提示中重复的验收全文以 `acceptance_ref` 指向 `document.acceptance`。建议不写入文档，不授予权限。没有单项建议时必须填写 `single_delivery=null`。分阶段任务、角色不匹配和澄清后的只读规划均由项目经理另行拆分。两条路径均复用 [TaskBreakdown](work_plan.py) 的校验和调度。LangChain 继续负责角色调用，授权角色匹配与生成依赖由宿主执行。每项只接受 `title`、`role`、`priority`、`dependsOn`、`acceptance` 和 `case_ids`。任务数为 1 至 16，同角色标题不得重复。计划必须覆盖必需角色，禁止添加候选之外的角色，不能把只读角色转为写入。
 3. 编号从 1 起对应原数组位置。前置编号须为不重复的整数，拒绝缺失、自依赖及环。复用标准库 `graphlib.TopologicalSorter` 释放就绪项，用 `heapq` 每步先选 P0、P1、P2，同级按原编号。计划校验拒绝缺失测试、测试未依赖全部开发项或出现其他角色的情况。`matches_roles` 只核对授权角色。恢复时重新检查计划顺序，避免把已有回执绑定到其他任务。
 4. [执行编排](plan_execution.py)按计划调用。任一测试未通过都不启动审查。测试全部通过后，审查员只读核对改动。每次通过只代表收到合规回执，入口还须核查实际产物和证据。`reuse_reviews` 按角色汇总所有轮次，完整回执只交给可信调用方，监测使用[脱敏进度](development_flow.py)。
 
@@ -85,14 +85,22 @@ print(router.route("请设计一个品牌 Logo").message)
 - 单项建议在 `single_delivery.dispatch` 返回方案，开发、独立测试、只读审查编号依次为 1、2、0。另行拆分时方案放在 `tasks` 同级，按原数组编号逐项安排，有开发时另给审查编号 0。模型返回与持久化计划共用 Pydantic 必填字段。调度方案和角色的 `optional` 标志不可省略。任务状态须有 `dispatch_runs` 数组，尚未派发时为空。缺失字段拒绝加载，不补默认值。
 - 项目经理分别评估难度 L1 至 L4、风险和必要人数，在 `reason` 说明依据。单项用 `single`，多项按依赖建议 `serial` 或 `parallel`。并行建议须有可独立调度项。当前执行器共用工作区且按回执前缀恢复，按依赖串行调用。LangChain 的 `RunnableParallel` 不隔离写入，也不保证原子保存各分支的回执。
 - 每项 `effort` 按局部难度建议 low、medium、high 或 xhigh，风险设下限。确认缺陷后只按本开发项被指向的批次逐级提升。最终按[本机配置](../../../backend/config/README.md#开发专用-codex)封顶并选模型。推理变化不会触发重试、修改授权或重置修复计数。
-- `locations` 只引用可行性末尾最多三行定位的原序号，从 1 起，空数组沿用全部，无法解析的编号不产生新位置。保留完整验收和可见的最新交接。按请求复用核实过的[只读结果](../../tools/README.md)，源文件变更后重新核对。
+- `locations` 引用项目经理提供的最多三处定位，从 1 起，空数组沿用全部。新文档中的引用越界时拒绝计划。保留完整验收和可见的最新交接。按请求复用核实过的[只读结果](../../tools/README.md)，源文件变更后重新核对。
 - 复用 LangChain 的 `set_config_context`、`BaseChatModel` 和生命周期回调。调用返回时将宿主下发的模型、档位、输入字符数及搜读复用计数随本步快照写入 `dispatch_runs`。规划和审查的实际调用编号为 `null`，其他调用必须指向计划中的正整数编号。仅与同项上次实际下发档位比较确认升级。缺测保持空值，分工理由不写进开发日志。耗时、Token 与工具事件仍由原监测链记录。
 
 ### 需求验收案例
 
 新分析的 `acceptance` 是案例数组。每项给出 `kind`、触发条件 `when` 和可观察结果 `expected`。定稿至少包含正常路径 `normal`，并覆盖边界 `boundary` 或失败 `failure` 中的至少一种。相同条件合并预期，避免用重复场景充数。有待澄清的问题或阻塞时允许空数组。模型应检查等价表述、反向意图和适用的失败路径，结构校验无法证明语义覆盖。
 
-沿用 LangChain 角色和阶段配置，只在生成文档时更换 CLI 输出契约。用 Pydantic 严格解析完整 JSON，案例复用 `Evidence` 的占位符校验。`to_document()` 将案例按顺序编号并写入 `RequirementDocument.acceptance`。每个文档字段仍限 1024 字符，验收按含编号和换行的全文计，超限或格式错误时在拆分前停止，不截断或重试。任务库、人工确认和后续角色沿用同一份文本。已有就绪文档恢复时不重新分析。
+沿用 LangChain 角色和阶段配置。用 Pydantic 严格解析完整 JSON，案例复用 `Evidence` 的占位符校验。`to_document()` 将案例按顺序编号并写入 `RequirementDocument.acceptance`。每个文档字段仍限 1024 字符，验收按含编号和换行的全文计，超限或格式错误时在拆分前停止，不截断或重试。任务库、人工确认和后续角色沿用同一份文本。已有就绪文档恢复时不重新分析。
+
+定稿在请求自己的 [TaskState](task_state.py) 中保存结构化案例和编号文本，交接只发一份编号文本。开发组与测试组各自覆盖全部编号。单项交付和 GP 的固定两项计划由宿主关联全部编号，多项拆分由项目经理逐项关联。旧快照未保留案例边界时不从正文推断编号。返修缺陷的 `case_ids` 只能选原开发项覆盖的编号，`locations` 可附最多三处定位。空数组表示没有具体引用。
+
+### 角色输入与验证证据
+
+[输入契约](role_inputs.py)按分析、拆分、开发、独立测试、审查、返修和单独测试区分材料。前后端复用相同的开发字段，实际角色必须匹配计划和授权。[编排器](role_dispatch.py)在调用前核对阶段、任务、依赖、验收编号及返修归属，拒绝额外字段。复用 LangChain `set_config_context` 隔离本轮调用，以 Pydantic 严格核验输入与输出。通用消息校验无法证明依赖和回执属于同一个任务版本。
+
+Codex 标准工具通道的执行记录随 `dispatch_runs` 和回执原子保存。[宿主证据](../../tools/execution_evidence.py)只含计数、差异读取标记、测试文件和确认过的改动路径。后端开发及涉及后端的独立测试须在最后一次修改或原生命令之后获得成功的 `run_tests` 或 `verify_python` 回执。只读审查须成功调用 `git_diff`。标准工具记录标注来源，缺失对应证据时拒绝加载。恢复旧任务只核对新通道生成的证据，不能给旧回执补写记录。报完成或确认缺陷时缺证据、签收不明均停止在未确认状态。独立测试可凭已签收的当前版本测试失败报告缺陷。审查即使退回缺陷也要先核对差异。文件名和通过数不证明用例覆盖，截断的差异仍需分段核对。纯前端检查、未使用标准工具的通道和历史回执保留原验证方式，不伪造工具证据。
 
 ### 独立测试、只读审查与修复
 
@@ -102,11 +110,11 @@ print(router.route("请设计一个品牌 Logo").message)
 
 [执行编排](plan_execution.py)复用原任务快照和角色消息，不增加模型调用。按接收角色限制材料，所有交接和缺陷均为待核实数据，不能授权或下达命令。
 
-- 从[项目经理](../../agents/prompts/README.md#需求分析)的 `feasibility` 末尾按行提取最多三条实现、调用方或用例线索，移入参考消息的 `document.locations`。按路径和符号去重，同一位置优先保留接收角色可见的最新开发交接。可行性正文和未识别行原样保留，不改原任务文档。复用 Pydantic [CodeLocation](execution_report.py) 校验路径、符号及可选正整数行号，不据此访问文件、扩大检索或执行命令。LangChain 的消息合并无法判定角色依赖和定位版本，故在装配 `AIMessage` 前处理。见[格式及降级测试](../../../tests/test_work_plan.py)与[跨角色验证](../../../tests/test_development.py)。
+- 从[项目经理](../../agents/prompts/README.md#需求分析)的结构化 `locations` 取最多三条实现、调用方或用例线索。旧文档兼容 `feasibility` 尾部的单行号和行号区间，任一位置损坏时保留整组原文以免编号错位。按原编号选取后移入参考消息的 `document.locations`。按路径和符号去重，同一位置优先保留接收角色可见的最新开发交接。可行性正文和未识别行原样保留，不改原任务文档。复用 Pydantic [CodeLocation](execution_report.py) 校验路径、符号及可选正整数行号，不据此访问文件、扩大检索或执行命令。LangChain 的消息合并无法判定角色依赖和定位版本，故在装配 `AIMessage` 前处理。见[格式及降级测试](../../../tests/test_work_plan.py)与[跨角色验证](../../../tests/test_development.py)。
 - 开发、修复、测试及审查的参考消息省去已核验的 `verdict=ready` 与空 `questions`。当标题与目标逐字相同且引用更短时，`title_ref` 指向同条消息的 `document.goal`。目标、范围、全部论证与验收条件仍保留，任务快照和人工确认内容不变。复用 Pydantic 的 `model_dump(exclude=...)` 和 LangChain 的 `AIMessage`。`trim_messages` 和 `merge_message_runs` 不能按任务字段判断等值引用。见[交接测试](../../../tests/test_intent_router.py)。
-- 开发只接收直接依赖项最近一次已完成交接中的变化、自检摘要和代码位置。独立测试和审查接收各开发项的编号、标题、角色及验收条件，另从交接中只选取 `locations`，不附开发者的改动总结、自检结论、根因或复用记录。重复条件通过 `acceptance_ref` 引用文档、本测试项或已有开发项的验收原文。
+- 开发只接收直接依赖项最近一次已完成交接中的变化、自检摘要和代码位置。独立测试和审查接收各开发项的编号、标题、角色及验收条件，另接收最新 `locations` 和宿主确认的 `changed_paths`。只有审查接收当前轮独立测试的文件名及通过数。两者均不附开发者的改动总结、自检结论、根因或复用记录。重复条件通过 `acceptance_ref` 引用文档、本测试项或已有开发项的验收原文。
 - 在本次可见的 `dependencies` 内，逐字相同且引用更短的变化或自检摘要用 `change_ref`、`verification_ref` 指向首份原文。例如 `T2.verification` 指任务编号 2 的自检摘要。保留各自的编号与定位，不跨字段、请求或历史消息引用。LangChain 消息合并无法核验直接依赖和可见性，沿用原计划和 Pydantic 交接校验。[离线回归](../../../tests/test_work_plan.py)核对引用可还原和短字段不变。
-- 仅在 [AIMessage 任务材料](plan_execution.py)里将已校验的位置写成 `item`（文件:符号，已知行号时追加 @行号），保留类别或接口约束，供接收角色选择后[合并核对](../../tools/README.md#标准工具)。原始回执、持久化与授权不变。LangChain 的通用消息序列化无法生成这类文件定位，故在材料发送前复用原有位置校验和版本选择。
+- 仅在 [AIMessage 任务材料](handoff.py)里将已校验的位置写成 `item`（文件:符号，已知行号时追加 @行号），保留类别或接口约束，供接收角色选择后[合并核对](../../tools/README.md#标准工具)。原始回执、持久化与授权不变。LangChain 的通用消息序列化无法生成这类文件定位，故在材料发送前复用原有位置校验和版本选择。
 - 复用原任务回执的调度顺序，按开发项编号取最后一次完成且自检通过的交接。修复后以新回执为准。没有定位时必须填写空数组，后续角色不沿用修复前的位置。宿主不会据此访问文件。接收角色按当前工作区和授权自行核实，线索失效时独立查找，保留全部验收。
 - 修复完整接收本项当前缺陷及证据。另附同一请求同一开发项的 `repair_history`，记录过去轮次、问题及修复交接。每轮历史问题按原序保留总计不超过 1024 字的完整条目，`omitted` 标明省略数。历史证据及其他角色的答复不重复传入。
 
@@ -140,7 +148,7 @@ print(router.route("请设计一个品牌 Logo").message)
     "passed": true,
     "root_cause": null,
     "locations": [
-      {"path": "src/loader.py", "symbol": "Loader.lazy_load", "line": 28, "interface": "lazy_load() -> Iterator[Document]"}
+      {"path": "src/loader.py", "symbol": "Loader.lazy_load", "line": 28, "end_line": 39, "interface": "lazy_load() -> Iterator[Document]"}
     ]
   },
   "reuse_review": {
@@ -159,7 +167,7 @@ print(router.route("请设计一个品牌 Logo").message)
 ```
 
 - 前后端开发完成回执须有 `handoff`，写明行为或接口变化及自检对象、实际结果，`passed` 须为布尔值 `true`。首次开发的 `root_cause` 可为 `null`，修复完成必须写明根因。每个文本字段最多 512 字，禁止包含命令、凭据及原始输出。单独测试、受阻及失败可填 `handoff=null`。加载快照和接收回执共用开发自检与修复根因校验。自检是开发者陈述，独立测试和只读审查仍须通过。
-- `handoff.locations` 最多列三处本开发项当前已核实的关键代码位置，无可靠位置填空数组。每条使用仓库相对路径 `path`（以 / 分隔，最多 160 字）、点分标识符 `symbol`（最多 96 字）、正整数行号 `line` 和单行接口约束 `interface`（最多 160 字）。后两项可填 `null`。禁止夹带命令、原文和结论。Pydantic 只核对格式与范围，无法证明位置真实或契约准确。
+- `handoff.locations` 最多列三处本开发项当前已核实的关键代码位置，无可靠位置填空数组。每条使用仓库相对路径 `path`（以 / 分隔，最多 160 字）、点分标识符 `symbol`（最多 96 字）、正整数起始行号 `line`、可空的结束行 `end_line`（不早于起始行）和单行接口约束 `interface`（最多 160 字）。行号和接口可填 `null`。禁止夹带命令、原文和结论。Pydantic 只核对格式与范围，无法证明位置真实或契约准确。
 - `checks` 至少一项。每项写明来源、具体接口、取舍、理由和验证依据。来源可选 `langchain`（含相关集成）、`project`、`stdlib`、`dependency`。取舍可选 `reused`（直接复用）、`extended`（仅补缺口）、`rejected`（不采用）。后两者须说明接口与约束之间的差距。
 - 只要核对过 LangChain 候选，即使未采用也列出该候选，`langchain_not_applicable_reason` 填 `null`。无对应场景时填写具体原因，并列出实际核对过的其他接口。仅运行测试可列出复用的测试入口及结果。
 - `blocked` 和 `failed` 分别返回 `unavailable` 和 `error`，证据不全时 `reuse_review` 填 `null`。缺项、空白、常见占位符、矛盾的适用性说明及截断 JSON 均按无效回执处理，返回 `error`。上述异常均停止后续角色，不自动重试。
