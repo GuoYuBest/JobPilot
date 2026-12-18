@@ -147,6 +147,25 @@ def _reads(samples: list[_Sample]) -> list[str]:
             if counts["original_chars"]
             else "已记录的角色无截断段。"
         )
+        if counts["opened"]:
+            followups = Counter[str]()
+            for run in runs:
+                if run.read_followup:
+                    followups.update(run.read_followup.model_dump())
+            confirmed = followups.pop("confirmed", 0)
+            recorded = followups.total()
+            lines.append(f"签发后首批搜读有记录 {recorded}/{counts['opened']} 个编号。")
+            if recorded:
+                lines.append(
+                    f"CLI 确认下发 {confirmed}/{recorded} 个续读编号。"
+                    "仅计原样确认，无法判断模型是否阅读。"
+                )
+                lines.append(
+                    f"按编号续读 {followups['resumed']} · 同文件行号相交 {followups['overlap']} · "
+                    f"同文件其他读取 {followups['same_file']} · 仅搜索 {followups['search']} · "
+                    f"其他读取 {followups['other']} · 全部失败 {followups['failed']} · "
+                    f"无后续搜读 {followups['no_read']}。按编号计，不能据此推断是否补齐。"
+                )
     return lines
 
 

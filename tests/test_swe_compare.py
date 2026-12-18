@@ -170,6 +170,30 @@ def test_read_denominators(
     assert "截断 1/4（25.00%）" in output and "续读成功 2/2（100.00%）" in output
     assert "单段 1、批次 1" in output and "返回 200/300 字符" in output
     assert "未补齐 1 个区间" in output and "约 25 Token" in output
+    assert "签发后首批搜读有记录 0/2 个编号" in output and "无后续搜读" not in output
+    assert "CLI 确认下发" not in output
+    tracked = DispatchRun.model_validate(
+        dict(
+            run.model_dump(),
+            read_followup=dict(
+                confirmed=1,
+                resumed=1,
+                overlap=0,
+                same_file=0,
+                search=0,
+                other=0,
+                failed=0,
+                no_read=1,
+            ),
+        )
+    )
+    saved.state.dispatch_runs = (run, tracked, tracked)
+    _invoke(monkeypatch, "v1 swe-a swe-b")
+    output = capsys.readouterr().out
+    assert "签发后首批搜读有记录 4/6 个编号" in output
+    assert "CLI 确认下发 2/4 个续读编号" in output
+    assert "按编号续读 2 · 同文件行号相交 0 · 同文件其他读取 0" in output
+    assert "仅搜索 0 · 其他读取 0 · 全部失败 0 · 无后续搜读 2" in output
     saved.is_evaluation = False
     with pytest.raises(SystemExit):
         _invoke(monkeypatch, "v1 swe-a")

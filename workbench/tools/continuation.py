@@ -2,7 +2,8 @@
 
 import re
 import secrets
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -10,7 +11,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, model_validator
 
 from .tool_scope import ToolError
 
@@ -21,6 +22,20 @@ _MAX_OPEN = 128
 _MAX_REQUESTS = 64
 _MAX_PAGES = 8
 _MAX_CHARS = 64_000
+
+
+class ReadFollowup(BaseModel):
+    """每个已发编号只计下一批搜读的一种结果，不持久化编号、查询或路径。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, hide_input_in_errors=True)
+    confirmed: NonNegativeInt
+    resumed: NonNegativeInt
+    overlap: NonNegativeInt
+    same_file: NonNegativeInt
+    search: NonNegativeInt
+    other: NonNegativeInt
+    failed: NonNegativeInt
+    no_read: NonNegativeInt
 
 
 class Ticket(BaseModel):
@@ -67,12 +82,18 @@ class Continuations:
         self._lock = Lock()
         self._open: dict[str, tuple[_Chain, Ticket]] = {}
         self._pending: dict[Pending, tuple[_Chain, Ticket]] = {}
+        self._awaiting: dict[Path, list[tuple[str, Ticket]]] = {}
+        self._followups: Counter[str] = Counter()
+        self._unconfirmed: set[str] = set()
         self._requests = 0
         self._closed = False
 
     def _issue(self, chain: _Chain, start: int, end: int) -> Ticket:
         ticket = Ticket(id="@more-" + secrets.token_hex(8), start=start, end=end)
         self._open[ticket.id] = chain, ticket
+        self._awaiting.setdefault(chain.root, []).append((chain.item, ticket))
+        self._followups["no_read"] += 1
+        self._unconfirmed.add(ticket.id)
         return ticket
 
     def register(self, root: Path, item: str, snapshot: str, start: int, end: int) -> Ticket | None:
@@ -158,9 +179,37 @@ class Continuations:
                 return []
             return [self._issue(chain, left, right) for left, right in merged]
 
+    def take_prior(self, root: Path) -> list[tuple[str, Ticket]]:
+        """在本批签发新编号之前取走待观察的编号，同一批内的查询彼此不可见。"""
+        with self._lock:
+            return self._awaiting.pop(root, [])
+
+    def record_followups(self, outcomes: Counter[str]) -> None:
+        with self._lock:
+            self._followups["no_read"] -= outcomes.total()
+            self._followups.update(outcomes)
+
+    def confirm_delivery(self, tickets: Sequence[Ticket]) -> None:
+        """只计原样签收且由本角色签发的编号，同批重复请求不会重复计量。"""
+        with self._lock:
+            for ticket in tickets:
+                if ticket.id in self._unconfirmed:
+                    self._unconfirmed.remove(ticket.id)
+                    self._followups["confirmed"] += 1
+
+    def followup_counts(self) -> ReadFollowup | None:
+        with self._lock:
+            if not self._followups:
+                return None
+            return ReadFollowup.model_validate(
+                {key: self._followups[key] for key in ReadFollowup.model_fields}
+            )
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            self._awaiting.clear()
+            self._unconfirmed.clear()
             self._open.clear()
             self._pending.clear()
 

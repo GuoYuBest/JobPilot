@@ -33,9 +33,9 @@ def repo(tmp_path: Path) -> Iterator[Path]:
         yield tmp_path
 
 
-def _read(repo: Path, item: str, **options: object) -> ToolBody:
+def _read(repo: Path, *items: str, **options: object) -> ToolBody:
     name = "inspect_code" if options else "read_batch"
-    reply = agent_tools.call_tool("mock", repo, False, name, {"items": [item], **options})
+    reply = agent_tools.call_tool("mock", repo, False, name, {"items": list(items), **options})
     assert "snapshot" not in str(reply)
     return decode_reply(name, reply)
 
@@ -76,6 +76,75 @@ def test_cached_truncation_issues_fresh_ticket_and_rejects_stale_snapshot(repo: 
         (repo / "sample.py").write_text("unexpected = 1\n", encoding="utf8")
         failed = _read(repo, cached.next_reads[0].id)
         assert failed.status == "error" and "unexpected" not in failed.text
+
+
+def test_reordered_cached_sections_keep_batch_gaps_and_live_tickets(repo: Path) -> None:
+    items = ["sample.py:1-250", "sample.py:751-1000"]
+    with read_session():
+        for item in items:
+            single = _read(repo, item)
+            assert single.status == "ok" and not single.truncated
+    cache = tool_cache.current_cache()
+    assert cache and len(cache.batches) == 2
+    # 先尝试组合完整片段，再反序组合，最后复用反序整批回执。
+    issued: set[str] = set()
+    for order in (items, items[::-1], items[::-1]):
+        with read_session():
+            body = _read(repo, *order)
+            assert body.truncated and body.gaps and body.next_reads
+            assert {gap.section for gap in body.gaps} == {1, 2}
+            tickets = {ticket.section: ticket for ticket in body.next_reads}
+            seen = re.findall(r"value_(\d+)", body.text)
+            for gap in body.gaps:
+                assert gap.reason == "batch"
+                assert order[gap.section - 1] == f"sample.py:{gap.first_line}-{gap.last_line}"
+                ticket = tickets[gap.section]
+                assert ticket.id not in issued
+                issued.add(ticket.id)
+                assert (ticket.start, ticket.end) == (gap.missing_start, gap.missing_end)
+                rest = _read(repo, ticket.id)
+                assert rest.status == "ok" and not rest.truncated
+                seen.extend(re.findall(r"value_(\d+)", rest.text))
+            assert sorted(map(int, seen)) == [*range(1, 251), *range(751, 1001)]
+    stats = tool_cache.read_stats()
+    assert stats and stats.full == 1
+
+
+def test_lock_projection_does_not_suppress_gaps_or_cache_versions(repo: Path) -> None:
+    lock = repo / "uv.lock"
+    lock.write_text(
+        '[[package]]\nname = "example"\nversion = "1.0"\nsource = { path = "hidden" }\n',
+        encoding="utf8",
+    )
+    subprocess.run(["git", "add", "--", "uv.lock"], cwd=repo, check=True)
+    paths = [r".\uv.lock", "sample.py"]
+    with read_session():
+        body = _read(repo, "sample.py", query=["example", "value_"], path=paths)
+        assert body.gaps and {gap.reason for gap in body.gaps} == {"file", "search"}
+        assert "1.0" in body.text and "hidden" not in body.text
+        assert body.next_reads and [ticket.section for ticket in body.next_reads] == [2]
+        assert not tool_cache.current_cache()
+        lock.write_text('[[package]]\nname = "example"\nversion = "2.0"\n', encoding="utf8")
+        updated = _read(repo, "sample.py", query=["example", "value_"], path=paths)
+        assert "2.0" in updated.text and not tool_cache.current_cache()
+        assert "value_0500" in _read(repo, body.next_reads[0].id + ":500-500").text
+        denied = _read(repo, "uv.lock", query="example", path=paths)
+        assert denied.status == "error" and not denied.next_reads and not denied.gaps
+
+
+def test_failed_cache_validation_uses_only_new_read_for_recovery(repo: Path) -> None:
+    with read_session():
+        first = _read(repo, "sample.py")
+        assert first.next_reads and tool_cache.current_cache()
+        source = repo / "sample.py"
+        source.write_text(source.read_text(encoding="utf8").replace("value_", "fresh_"), "utf8")
+        with patch.object(tool_cache, "unchanged", side_effect=PermissionError) as check:
+            current = _read(repo, "sample.py")
+        check.assert_called_once()
+        assert current.gaps and current.next_reads and not tool_cache.current_cache()
+        assert "fresh_" in current.text and "value_" not in current.text
+        assert _read(repo, first.next_reads[0].id).status == "error"
+        assert "fresh_0500" in _read(repo, current.next_reads[0].id + ":500-500").text
 
 
 def test_inspect_only_issues_file_ticket_and_sandbox_cannot_choose_the_path(repo: Path) -> None:
@@ -170,3 +239,75 @@ def test_targeting_only_an_oversized_line_explains_how_to_recover(repo: Path) ->
         assert failed.error == "output_limit" and "按原路径" in failed.text
         assert not failed.next_reads and _read(repo, ticket.id).status == "error"
         assert "3: item" in _read(repo, "sample.py:3-4").text
+
+
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [
+        ("resume", "resumed"),
+        ("sample.py:500-501", "overlap"),
+        ("./sample.py:1-2", "same_file"),
+        ("sample.py", "same_file"),
+        ("search", "search"),
+        ("other.py", "other"),
+        ("missing.py", "failed"),
+        ("idle", "no_read"),
+    ],
+)
+def test_first_followup_is_role_local_and_excludes_the_issuing_batch(
+    repo: Path, action: str, expected: str
+) -> None:
+    (repo / "other.py").write_text("helper = 1", encoding="utf8")
+    with read_session() as reads:
+        replies = agent_tools.call_read_batch(
+            "mock",
+            repo,
+            [
+                ("read_batch", {"items": ["sample.py"]}),
+                ("read_batch", {"items": ["sample.py:500-501"]}),
+            ],
+        )
+        body = decode_reply("read_batch", replies[0])
+        assert body.next_reads
+        initial = reads.followup_counts()
+        assert initial and initial.no_read == 1
+        with read_session() as isolated:
+            _read(repo, "other.py")
+            assert isolated.followup_counts() is None
+        if action == "resume":
+            _read(repo, body.next_reads[0].id)
+        elif action == "search":
+            agent_tools.call_tool("mock", repo, False, "search_code", {"query": "helper"})
+        elif action != "idle":
+            _read(repo, action)
+        if action != "idle":
+            _read(repo, "other.py")
+    counts = reads.followup_counts()
+    assert counts and counts.model_dump()[expected] >= 1
+    data = counts.model_dump_json()
+    assert "sample.py" not in data and "@more-" not in data
+    if action not in ("sample.py", "resume"):
+        assert sum(counts.model_dump().values()) == 1
+
+
+def test_followup_priority_and_multiple_distinct_tickets(repo: Path) -> None:
+    with read_session() as reads:
+        replies = agent_tools.call_read_batch(
+            "mock", repo, [("read_batch", {"items": ["sample.py", "sample.py:1-990"]})]
+        )
+        body = decode_reply("read_batch", replies[0])
+        assert body.next_reads and len(body.next_reads) == 2
+        ticket = body.next_reads[0]
+        agent_tools.call_read_batch(
+            "mock",
+            repo,
+            [
+                ("search_code", {"query": "value_0500"}),
+                ("inspect_code", {"query": "value_0500", "items": ["sample.py:500-501"]}),
+                ("read_batch", {"items": [ticket.id + ":500-501"]}),
+            ],
+        )
+    counts = reads.followup_counts()
+    assert counts and counts.resumed == 1 and counts.overlap == 1 and counts.no_read == 2
+    stats = tool_cache.read_recovery()
+    assert stats and stats.opened == sum(counts.model_dump().values()) == 4

@@ -301,6 +301,7 @@ test('角色工具明细区分完整命中、部分复用、零毫秒和未执�
         body_chars: 12400, repeated_chars: 400, continuations: 1, continued: 1, retruncated: 0,
         continuation_chars: 4700, estimated_tokens: 1175, opened: 3, closed: 1,
       },
+      read_followup: { confirmed: 2, resumed: 1, overlap: 1, same_file: 0, search: 0, other: 0, failed: 0, no_read: 1 },
       tool_timings: { read_batches: 2, read_ms: 12, preflight_calls: 1, preflight_ms: 0,
         lint_calls: 0, lint_ms: 0, typecheck_calls: 0, typecheck_ms: 0, tests_calls: 1, tests_ms: 100 },
     }],
@@ -312,6 +313,8 @@ test('角色工具明细区分完整命中、部分复用、零毫秒和未执�
   assert.match(text, /单段过长 1 · 批次限额 2 · 搜索 1 · 超长行 0 · 已返回 7,200 \/ 23,000 字符/)
   assert.match(text, /工具原文（引用压缩前）.*12,400 字符 · 完全重复 400 字符/)
   assert.match(text, /续读成功.*100.0%（1\/1） · 再次截断 0 次 · 未补齐 2 个区间 · 返回 4,700 字符 · 估算 1,175 Token/)
+  assert.match(text, /签发后首批搜读（3 个编号）.*按编号续读 1 · 同文件行号相交 1 · 同文件其他读取 0 · 仅搜索 0 · 其他读取 0 · 全部失败 0 · 无后续搜读 1/)
+  assert.match(text, /CLI 确认下发.*2\/3 个续读编号/)
   assert.match(text, /只读批次 2 次 \/ 12 ms · 验证预检 1 次 \/ 0 ms · pytest 1 次 \/ 100 ms/)
   assert.doesNotMatch(text, /Ruff|mypy/)
   assert.equal(posts.length, 0)

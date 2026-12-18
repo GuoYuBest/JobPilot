@@ -20,6 +20,8 @@ export type DispatchPlan = {
 const outcomes = ['full', 'partial', 'cold', 'changed', 'uncovered', 'failed'] as const
 const readKeys = [...outcomes, 'file_reuses', 'section_reuses', 'search_reuses', 'ast_reuses', 'manifest_changes'] as const
 const qualityKeys = ['observed', 'truncated', 'repeated', 'complete'] as const
+const followupActions = ['resumed', 'overlap', 'same_file', 'search', 'other', 'failed', 'no_read'] as const
+const followupKeys = [...followupActions, 'confirmed'] as const
 const recoveryKeys = [
   'file', 'batch', 'search', 'line', 'original_chars', 'returned_chars', 'body_chars', 'repeated_chars',
   'continuations', 'continued', 'retruncated', 'continuation_chars', 'estimated_tokens', 'opened', 'closed',
@@ -56,6 +58,7 @@ export type DispatchRun = {
   read_stats?: ReadStats
   read_quality?: ReadQuality
   read_recovery?: ReadRecovery
+  read_followup?: Record<typeof followupKeys[number], number>
   tool_timings?: ToolTimings
 }
 
@@ -114,7 +117,11 @@ export function isDispatchRun(value: unknown, ids: Set<number>): value is Dispat
     !read_stats || !isTaskId(eligible_reads) || !quality.observed ||
     quality.observed > eligible_reads - read_stats.failed ||
     quality.repeated > quality.observed || quality.complete + quality.truncated > quality.observed)) return false
-  if (value.read_recovery !== undefined && !isReadRecovery(value.read_recovery, read_stats, quality)) return false
+  const { read_recovery: recovery, read_followup: followup } = value
+  if (recovery !== undefined && !isReadRecovery(recovery, read_stats, quality)) return false
+  if (followup !== undefined && (!recovery?.opened || !hasCounts(followup, followupKeys) ||
+    followup.confirmed > recovery.opened || followup.resumed > recovery.continued ||
+    followupActions.reduce((total, key) => total + followup[key], 0) !== recovery.opened)) return false
   if (tool_timings !== undefined && (!hasCounts(tool_timings, timingKeys) ||
     timingSteps(tool_timings).some(([, count, ms]) => !count && ms > 0))) return false
   return (

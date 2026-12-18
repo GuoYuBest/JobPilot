@@ -1,13 +1,56 @@
 """把已核对的沙箱缺口转换为当前角色的只读补查入口。"""
 
 import json
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from . import tool_cache
-from .continuation import Pending, current_reads
+from . import source_tools, tool_cache
+from .continuation import Pending, Ticket, current_reads
 from .read_pages import Page
 from .tool_reply import NextRead, ReadGap, decode_reply
+
+
+def classify_followups(
+    root: Path,
+    prior: list[tuple[str, Ticket]],
+    calls: list[tuple[str, object]],
+    replies: list[dict[str, object]],
+) -> Counter[str]:
+    """只比较成功请求的选择器，不解析返回正文，不把行号相交视作已读证明。"""
+    resumed: set[str] = set()
+    selections: dict[str, list[tuple[int, int]]] = {}
+    fallback = "failed"
+    for (name, args), reply in zip(calls, replies, strict=True):
+        if reply["success"] is not True:
+            continue
+        if name == "search_code" and fallback == "failed":
+            fallback = "search"
+        if name not in ("read_batch", "inspect_code") or not isinstance(args, dict):
+            continue
+        fallback = "other"
+        for item in args["items"]:
+            if item.startswith("@more-") and name == "read_batch":
+                resumed.add(item.partition(":")[0])
+                continue
+            path, marker, selector = source_tools._split_item(root, item)
+            ranges = selections.setdefault(path, [])
+            if marker == ":" and (bounds := source_tools._RANGE.fullmatch(selector)):
+                ranges.append((int(bounds[1]), int(bounds[2])))
+
+    outcomes: Counter[str] = Counter()
+    for original, ticket in prior:
+        path = source_tools._split_item(root, original)[0]
+        if ticket.id in resumed:
+            outcomes["resumed"] += 1
+        elif path in selections:
+            intersects = any(
+                start <= ticket.end and ticket.start <= end for start, end in selections[path]
+            )
+            outcomes["overlap" if intersects else "same_file"] += 1
+        else:
+            outcomes[fallback] += 1
+    return outcomes
 
 
 def deliver_read(

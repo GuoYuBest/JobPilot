@@ -27,7 +27,7 @@ from workbench.logger.tool_names import TOOL_SUBTYPES
 
 from . import check_tools, read_worker, source_tools, symbol_context, tool_cache
 from .continuation import Pending, current_reads
-from .read_delivery import deliver_read
+from .read_delivery import classify_followups, deliver_read
 from .read_pages import capture_pages, truncate_search
 from .tool_reply import TRUNCATION_MARKER, batch_texts, decode_reply, get_text_limit, parse_replies
 from .tool_scope import (
@@ -355,18 +355,19 @@ def _run_read(root: Path, job: dict[str, Any]) -> dict[str, Any]:
     arguments = job["arguments"]
     if name not in _CACHEABLE:
         return {"reply": _execute(root, False, name, arguments)}
+    files: list[str] | None
+    stamp = job.get("stamp")
     try:
         files, selected = _read_scope(root, name, arguments)
-        stamp = job.get("stamp")
         if stamp and tool_cache.unchanged(
             stamp, files, partial(read_text, root), selected=selected
         ):
             return {"reused": True}
     except (ToolError, OSError, UnicodeError):
-        # 旧文件不可读时重新按当前清单核实；不可返回旧内容或重试已执行的查询。
         if "resume" in job:
             return {"reply": _result("续读范围已失效", "access_denied")}
-        return {"reply": _execute(root, False, name, arguments)}
+        # 版本摘要等不适用普通清单，旧指纹也可能无法复核。仍按工具权限执行一次并收集缺口。
+        files = None
     with tool_cache.record_reads() as reads, capture_pages() as pages:
         if resume := job.get("resume"):
             if name != "read_batch" or len(arguments["items"]) != 1:
@@ -392,15 +393,17 @@ def _run_read(root: Path, job: dict[str, Any]) -> dict[str, Any]:
                 reply = _result(error="read_failed")
         else:
             reply = _execute(root, False, name, arguments)
-    result: dict[str, Any] = {
-        "reply": reply,
-        "stamp": tool_cache.make_stamp(files, reads)
+    result: dict[str, Any] = {"reply": reply}
+    if reply["success"] and pages and decode_reply(name, reply).truncated:
+        result["pages"] = [page.model_dump() for page in pages]
+    if files is None:
+        return result
+    result["stamp"] = (
+        tool_cache.make_stamp(files, reads)
         if reply["success"] and (reads or name == "search_files")
-        else None,
-    }
+        else None
+    )
     if reply["success"]:
-        if pages and decode_reply(name, reply).truncated:
-            result["pages"] = [page.model_dump() for page in pages]
         observed = reads.observation(
             manifest_changed=bool(stamp and stamp["manifest"] != tool_cache.manifest_digest(files))
         )
@@ -611,6 +614,13 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
     if not 1 <= len(calls) <= MAX_READ_BATCH_SIZE:
         raise ValueError("工具批次大小不符")
     cache = tool_cache.current_cache()
+    session = current_reads()
+    previous = (
+        session.take_prior(root)
+        if session
+        and any(name in {"read_batch", "inspect_code", "search_code"} for name, _ in calls)
+        else []
+    )
     jobs: dict[bytes, dict[str, Any]] = {}
     order: list[bytes] = []
     answers: dict[bytes, _Reply] = {}
@@ -724,7 +734,10 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
                         cache.pop(key, None)
                         cache.batches.pop(key, None)
                         cache.pages.pop(key, None)
-    return [answers[key] for key in order]
+    replies = [answers[key] for key in order]
+    if previous and session:
+        session.record_followups(classify_followups(root, previous, calls, replies))
+    return replies
 
 
 def call_tool(

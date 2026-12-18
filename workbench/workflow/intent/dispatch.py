@@ -8,6 +8,7 @@ from backend.config import REASONING_EFFORTS, ReasoningEffort
 from workbench.agents import Role
 from workbench.agents.role_agents import RolePhase
 from workbench.logger.workflow_progress import MAX_TASKS
+from workbench.tools.continuation import ReadFollowup
 from workbench.tools.execution_evidence import VerificationEvidence
 from workbench.tools.tool_cache import ReadQuality, ReadRecovery, ReadStats, ToolTimings
 
@@ -67,6 +68,7 @@ class DispatchRun(BaseModel):
     read_stats: ReadStats | None = Field(default=None, exclude_if=lambda value: value is None)
     read_quality: ReadQuality | None = Field(default=None, exclude_if=lambda value: value is None)
     read_recovery: ReadRecovery | None = Field(default=None, exclude_if=lambda value: value is None)
+    read_followup: ReadFollowup | None = Field(default=None, exclude_if=lambda value: value is None)
     tool_timings: ToolTimings | None = Field(default=None, exclude_if=lambda value: value is None)
     standard_tools: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     proof: VerificationEvidence | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -93,6 +95,15 @@ class DispatchRun(BaseModel):
             or not 0 < self.read_quality.observed <= self.eligible_reads - stats.failed
         ):
             raise ValueError("搜读质量计数超出有效返回范围")
+        if self.read_followup is not None and (
+            not self.read_recovery
+            or not self.read_recovery.opened
+            or self.read_followup.resumed > self.read_recovery.continued
+            or self.read_followup.confirmed > self.read_recovery.opened
+            or sum(self.read_followup.model_dump(exclude={"confirmed"}).values())
+            != self.read_recovery.opened
+        ):
+            raise ValueError("后续搜读计数与续读编号数不符")
         if recovery := self.read_recovery:
             quality = self.read_quality
             segments = recovery.file + recovery.batch + recovery.search + recovery.line
@@ -126,6 +137,7 @@ class DispatchRun(BaseModel):
         tool_timings: ToolTimings | None = None,
         read_quality: ReadQuality | None = None,
         read_recovery: ReadRecovery | None = None,
+        read_followup: ReadFollowup | None = None,
     ) -> Self:
         model, effort, chars = (metrics.get(key) for key in ("model", "effort", "context_chars"))
         return cls(
@@ -135,6 +147,7 @@ class DispatchRun(BaseModel):
             read_stats=read_stats,
             read_quality=read_quality,
             read_recovery=read_recovery,
+            read_followup=read_followup,
             tool_timings=tool_timings,
             phase=phase,
             task_id=number,

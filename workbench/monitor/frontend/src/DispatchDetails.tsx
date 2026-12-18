@@ -17,6 +17,7 @@ export function ProposedEffort({ plan, id }: { plan: DispatchPlan; id: number })
 
 function ToolDetails({ run }: { run: DispatchRun }) {
   const { read_stats: stats, read_quality: quality, read_recovery: recovery, tool_timings: time } = run
+  const followup = run.read_followup
   const steps = time ? timingSteps(time).filter(([, count]) => count > 0) : []
   if (!stats && !steps.length) return null
   return <tr><td colSpan={6}>
@@ -41,6 +42,14 @@ function ToolDetails({ run }: { run: DispatchRun }) {
             续读成功　{ratio(recovery.continued, recovery.continuations)}（{recovery.continued}/{recovery.continuations}）
             {' · 再次截断 '}{recovery.retruncated} 次 · 未补齐 {recovery.opened - recovery.closed} 个区间
             {!!recovery.continued && <> · 返回 {recovery.continuation_chars.toLocaleString('zh-CN')} 字符 · 估算 {recovery.estimated_tokens.toLocaleString('zh-CN')} Token</>}
+          </p>}
+          {followup && <p title="CLI 工具完成事件原样确认下发的编号只计一次，无法判断模型是否已阅读。">
+            CLI 确认下发　{followup.confirmed}/{recovery.opened} 个续读编号
+          </p>}
+          {followup && <p title="每个编号只看同一角色下一批搜读，忽略同批请求、Git 和验证。行号相交仅表示请求范围与缺口重叠，不能据此判断是否补齐或为何选择该操作。">
+            签发后首批搜读（{recovery.opened} 个编号）　按编号续读 {followup.resumed} · 同文件行号相交 {followup.overlap}
+            {' · 同文件其他读取 '}{followup.same_file} · 仅搜索 {followup.search} · 其他读取 {followup.other}
+            {' · 全部失败 '}{followup.failed} · 无后续搜读 {followup.no_read}
           </p>}
         </>}
         <p>复用文件次　文件 {stats.file_reuses} · 片段 {stats.section_reuses} · 检索 {stats.search_reuses} · 语法树 {stats.ast_reuses}（可重叠） · 清单变化 {stats.manifest_changes} 次</p>

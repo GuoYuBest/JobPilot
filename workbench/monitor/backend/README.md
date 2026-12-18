@@ -155,10 +155,11 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 | `timeline` | 按提交顺序保存的人工操作，每项含 `action`、`expected_revision`、`timestamp` 和 `authorized`。操作记录不授予权限 |
 | `actions`、`requires_execution_authorization`、`decision_token` | 当前状态允许的操作、确认时是否需明确授权执行、绑定当前来源及完整快照的令牌。无可用操作时为 `[]`、`false`、`null`。不得因需要授权就默认勾选 |
 
-每条调用可附四组由宿主统计的非负整数，未记录时省略该组。历史任务无需迁移。只展示已保存的统计，不返回验证证据、文件名或工具参数。复用 [DispatchRun](../../workflow/intent/dispatch.py) 和 [工具计量](../../tools/tool_cache.py)，LangChain 回调与链耗时无法区分沙箱批次、缓存回放及验证子步骤。
+每条调用可附五组由宿主统计的非负整数，未记录时省略该组。历史任务无需迁移。只展示已保存的统计，不返回验证证据、文件名或工具参数。复用 [DispatchRun](../../workflow/intent/dispatch.py) 和 [工具计量](../../tools/tool_cache.py)，LangChain 回调与链耗时无法区分沙箱批次、缓存回放及验证子步骤。
 
 - `read_stats` 的 `full/partial/cold/changed/uncovered/failed` 互斥，合计等于有效搜读数，完整命中等于 `reused_reads`。`file_reuses/section_reuses/search_reuses/ast_reuses` 可重叠，`manifest_changes` 单独统计。失效原因按[搜读规则](../../tools/README.md)归类。
 - `read_quality` 与 `read_stats` 一同提供。`observed` 只计 `read_batch`、`inspect_code`、`search_code` 通过校验的成功返回，包含空结果和缓存回放。须大于零且不超过 `eligible_reads - read_stats.failed`。`truncated` 计截断，`complete` 计非空且未截断，二者合计不超过 `observed`。`repeated` 计同一工具会话内同一项目、工具及归一化查询自第二次成功起的调用数，含同批和跨角色，最多等于 `observed`。仅持久化这四个计数。
+- `read_followup` 只在签发了续读编号且计量可用时出现。`confirmed` 为 CLI 原样确认的编号数，不超过 `read_recovery.opened`。`resumed/overlap/same_file/search/other/failed/no_read` 为[签发后首批搜读](../../tools/README.md#截断与续读)的互斥分类，总和等于签发数。同编号成功续读不超过成功续读请求数。旧记录缺测时不填零。只存计数，不写路径、选择器、编号或原文。
 - `read_recovery` 是可选的续读统计，只有数字。不存储编号、原文、查询摘要或文件摘要。与 `read_stats` 一同提供。只有失败的续读时可以没有 `read_quality`。
   - `file/batch/search/line` 分别统计成功返回中明确标记为单段过长、批次预算不足、检索过长和单行过长的段数。一个请求可截断多段。`original_chars/returned_chars` 汇总这些段分配预算前与实际展示的字符数，不含分段和省略标签。
   - `body_chars` 汇总成功搜读的正文字符数，含标签，不含 JSON 封装和续读元数据。`repeated_chars` 仅计同一工具会话中归一化查询和正文摘要都相同的后续成功返回，不推断部分重叠。

@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from workbench.agents import Role
 from workbench.monitor.backend import task_api
 from workbench.tools import tool_cache
+from workbench.tools.continuation import ReadFollowup
 from workbench.tools.tool_cache import ReadQuality, ReadRecovery, ReadStats, ToolTimings
 from workbench.workflow.entry import ChatRequest, DevelopmentTask
 from workbench.workflow.intent import RequirementDocument, TaskBreakdown, WorkTask, role_dispatch
@@ -169,6 +170,25 @@ def test_role_read_stats_are_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (run.reused_reads, run.eligible_reads) == (1, 6)
     assert run.read_quality == ReadQuality(observed=4, repeated=1, complete=2, truncated=1)
     assert run.read_recovery == _RECOVERY
+    followup = dict(
+        confirmed=2, resumed=1, overlap=0, same_file=0, search=0, other=1, failed=0, no_read=0
+    )
+    counted = DispatchRun.model_validate({**dict(run), "read_followup": followup})
+    assert counted.read_followup and counted.read_followup.resumed == 1
+    for changes in (
+        {"confirmed": 3},
+        {"other": True},
+        {"other": -1, "search": 2},
+        {"resumed": 2, "other": 0},
+        {"no_read": 1},
+        {"query": "private-argument"},
+    ):
+        with pytest.raises(ValueError):
+            DispatchRun.model_validate({**dict(run), "read_followup": {**followup, **changes}})
+    with pytest.raises(ValueError):
+        DispatchRun.model_validate({**dict(idle), "read_followup": followup})
+    with pytest.raises(ValueError):
+        DispatchRun.model_validate({**dict(run), "read_followup": {"resumed": 1, "other": 1}})
     assert run.tool_timings == ToolTimings(read_batches=2, read_ms=16, lint_calls=1, lint_ms=100)
     assert run.read_stats == ReadStats(
         full=1,
@@ -281,6 +301,9 @@ def test_dispatch_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
                 "estimated_tokens": 0,
                 "closed": 0,
             }
+        ),
+        read_followup=ReadFollowup(
+            confirmed=1, resumed=0, overlap=1, same_file=0, search=0, other=0, failed=0, no_read=1
         ),
         tool_timings=ToolTimings(read_batches=1, read_ms=37),
     )

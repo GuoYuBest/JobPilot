@@ -177,7 +177,7 @@ class RoleDispatch:
         timings_before = tool_timings() if phase else None
         interrupted = None
         try:
-            with collect_evidence(role) as stage, read_session():
+            with collect_evidence(role) as stage, read_session() as reads:
                 reply = invoke_role(
                     self._agents[role],
                     text=self.text,
@@ -218,6 +218,7 @@ class RoleDispatch:
                 read_recovery=recovery_after.delta(recovery_before)
                 if recovery_after is not None
                 else None,
+                read_followup=reads.followup_counts() if recovery_after is not None else None,
                 tool_timings=timings_after.delta(timings_before)
                 if timings_after is not None
                 else None,

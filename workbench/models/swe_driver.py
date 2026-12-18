@@ -20,6 +20,7 @@ from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_usage import TOOL_TYPES, TurnMeter
 from workbench.tools import agent_tools, tool_cache
+from workbench.tools.continuation import current_reads
 from workbench.tools.execution_evidence import bind_evidence
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.tool_reply import decode_reply
@@ -156,6 +157,7 @@ class _Session:
         self.requests: set[int | str] = set()
         self.queued_reads: dict[str, int | str] = {}
         self._sent_reads: dict[str, _Read] = {}
+        self._ticket_replies: dict[str, _Object] = {}
         self._confirmed_reads: deque[_Read] = deque(maxlen=16)
         self.flush_at = 0.0
         self.started = 0.0
@@ -507,11 +509,23 @@ class _Session:
             if self.evidence is not None:
                 self.evidence.confirm(item)
             sent = self._sent_reads.pop(call_id, None)
-            if (
-                sent is not None
-                and item.get("status") == "completed"
+            ticket_reply = self._ticket_replies.pop(call_id, None)
+            successful = (
+                item.get("status") == "completed"
                 and item.get("success") is True
                 and item.get("error") is None
+            )
+            if (
+                successful
+                and ticket_reply is not None
+                and item.get("contentItems") == ticket_reply["contentItems"]
+                and (registry := current_reads()) is not None
+            ):
+                body = decode_reply(item["tool"], ticket_reply)
+                registry.confirm_delivery(body.next_reads or [])
+            if (
+                successful
+                and sent is not None
                 and item.get("contentItems") == sent.reply["contentItems"]
                 and not any(sent.reply is old.reply for old in self._confirmed_reads)
             ):
@@ -656,6 +670,11 @@ class _Session:
                 if id(old.reply) not in returned
                 and not any(part.selector in consumed for part in old.parts)
             )
+        # 按最终发送内容等待 CLI 确认，不能用编号已生成或宿主排队代替回执。
+        if current_reads() is not None:
+            for call_id, (name, _), result in zip(batch, calls, results, strict=True):
+                if name in ("read_batch", "inspect_code") and decode_reply(name, result).next_reads:
+                    self._ticket_replies[call_id] = result
         # 仅合并沙箱开销。协议应答、完成事件和计量仍按原始调用独立关联。
         self.pending += b"".join(
             _encode(id=rpc_id, result=result)

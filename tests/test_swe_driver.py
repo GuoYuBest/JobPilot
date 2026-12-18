@@ -17,6 +17,8 @@ from workbench.models import swe_driver
 from workbench.models.codex_model import codex_command, evaluation_workspace
 from workbench.models.swe_driver import PlanningStep, _Session, run_metered
 from workbench.tools import agent_tools, tool_cache
+from workbench.tools.continuation import read_session
+from workbench.tools.tool_reply import decode_reply
 from workbench.workflow.intent.task_state import MonitoringInterruptedError
 
 
@@ -416,6 +418,33 @@ def _invoke_once(
     item.update(overrides)
     session.receive(json.dumps(dict(method="item/completed", params=params)).encode())
     return result
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_truncated_ticket_delivery_requires_an_exact_cli_echo(confirmed: bool) -> None:
+    with (
+        evaluation_workspace("gpt-test") as root,
+        tool_cache.tool_session(),
+        read_session() as reads,
+        patch("workbench.models.swe_driver.is_request_tracked", return_value=True),
+        patch.object(agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)),
+    ):
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        (root / "sample.py").write_text("example = 1\n" * 1000, encoding="utf8")
+        reader = _reader(root, Role.CODE_REVIEWER)
+        result = _read_once(reader) if confirmed else _read_once(reader, contentItems=[])
+        body = decode_reply("read_batch", result)
+        assert body.next_reads and body.gaps
+        count = reads.followup_counts()
+        assert count and count.no_read == 1 and count.confirmed == int(confirmed)
+        if confirmed:
+            ticket = body.next_reads[0]
+            _read_once(reader, f"{ticket.id}:{ticket.start}-{ticket.start + 1}")
+            count = reads.followup_counts()
+            assert count and count.resumed == 1 and count.confirmed == 2 and count.no_read == 1
+            reads.confirm_delivery(body.next_reads)
+            assert reads.followup_counts() == count
+        assert not reader._ticket_replies
 
 
 def test_batch_delta_uses_only_confirmed_same_version_parts_and_can_be_reopened() -> None:

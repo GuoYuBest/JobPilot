@@ -62,6 +62,7 @@ uv run --locked python -m workbench.evaluation.swe_compare --case JP-001 --group
 - 每版建议对照 2–3 个独立样本。按轮列修复、回归结果，按指标列有效轮数、均值和样本标准差。缺测不补零，单次无法判断稳定收益。总 Token 等于输入加输出，未缓存输入等于输入减缓存输入，作答耗时以秒计。
 - 可加 `--weights 0.1 4` 查看折算输入 Token，示例公式为未缓存输入加 0.1 倍缓存输入和 4 倍输出。需要估算费用时另传 `--prices 输入单价 缓存单价 输出单价`，依次按每百万未缓存输入、缓存输入、输出计费，币种沿用传入单价。权重仅作演示，不内置报价，其他费用需另行核算。
 - `read_quality` 按成功返回的搜读请求计截断、重复、非空完整率，重复可能与另两项重叠。`read_recovery` 的截断原因按段计，续读成功率按尝试计，未补齐按区间计。重复字符按引用压缩前同查询同正文计，不能折算为模型输入或节省量。分别报告有记录的轮数，仅合计有明细的角色。旧快照缺项或本机无快照时无法还原，损坏或与任务不符则停止。
+- [签发后首批搜读](../monitor/frontend/README.md)将有 `read_followup` 记录的编号数与已知签发总数对照。复用任务快照校验和 `Counter`，只累加有记录的七类计数。另列 CLI 工具完成事件原样确认下发的编号数，重复确认只计一次，分母只含有记录的编号，无法判断模型是否阅读。旧任务缺测时不归入「无后续搜读」。编号可能在后续批次才被使用，首批统计不能代替续读成功率。
 
 复用 `load_report`、`read_snapshot`、`parse_unique_json` 和 Pydantic 校验报告及校准，`read_task_snapshot` 与 `delivery_gap` 核验对应评测任务。LangChain 的 `UsageMetadataCallbackHandler` 不能还原离线历史及工具搜读计数，因此用标准库 `statistics` 和 `decimal` 处理已记录的数字。见[离线测试](../../tests/test_swe_compare.py)。
 

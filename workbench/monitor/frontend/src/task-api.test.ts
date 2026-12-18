@@ -44,6 +44,22 @@ test('拒绝错位的调度建议和不可信的读取计数，建议不参与�
   const paged = { ...measured, read_quality: { ...quality, complete: 0, truncated: 1 }, read_recovery: recovery }
   extra = { dispatch_runs: [paged, review] }
   assert.deepEqual((await readTask(id, signal)).dispatch_runs[0], paged)
+  const followup = { confirmed: 2, resumed: 0, overlap: 1, same_file: 0, search: 0, other: 0, failed: 0, no_read: 1 }
+  const tracked = { ...paged, read_followup: followup }
+  extra = { dispatch_runs: [tracked, review] }
+  assert.deepEqual((await readTask(id, signal)).dispatch_runs[0], tracked)
+  extra = { dispatch_runs: [{ ...paged, read_followup: { ...followup, confirmed: 0 } }] }
+  assert.equal((await readTask(id, signal)).dispatch_runs[0].read_followup?.confirmed, 0)
+  for (const invalid of [
+    null, { ...followup, resumed: undefined }, { ...followup, path: 'private' },
+    ...[undefined, -1, 3, 0.5, true, null].map(confirmed => ({ ...followup, confirmed })),
+    { ...followup, resumed: 1, no_read: 0 },
+    { ...followup, other: 1 }, { ...followup, overlap: 0 }, { ...followup, failed: -1, search: 1 },
+    { ...followup, overlap: 0.5, no_read: 1.5 }, { ...followup, same_file: false },
+  ]) {
+    extra = { dispatch_runs: [{ ...paged, read_followup: invalid }] }
+    await assert.rejects(readTask(id, signal))
+  }
   for (const change of [
     { closed: 1 }, { continuations: 1 }, { retruncated: 1 }, { continued: 1 }, { estimated_tokens: 1 },
     { repeated_chars: 7201 }, { continuation_chars: 1 }, { original_chars: 6999 },
@@ -80,6 +96,8 @@ test('拒绝错位的调度建议和不可信的读取计数，建议不参与�
     { dispatch_runs: [{ ...run, reused_reads: 2 }] },
     { dispatch_runs: [{ ...run, read_quality: quality }] },
     { dispatch_runs: [{ ...measured, read_recovery: recovery }] },
+    { dispatch_runs: [{ ...measured, read_followup: followup }] },
+    { dispatch_runs: [{ ...failed, read_followup: { ...followup, confirmed: 0, overlap: 0, no_read: 0 } }] },
     { dispatch_runs: [{ ...paged, read_quality: undefined }] },
     { dispatch_runs: [{ ...measured, eligible_reads: 2, read_stats: { ...stats, failed: 1 }, read_quality: { ...quality, observed: 2 } }] },
     { dispatch_runs: [{ ...run, read_stats: { ...stats, cold: 1 } }] },
