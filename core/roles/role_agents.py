@@ -110,6 +110,22 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
     ).with_listeners(on_start=partial(log_chain_start, role=role), on_end=on_end, on_error=on_end)
 
 
+def _location_items(material: dict[str, object]) -> tuple[str, ...]:
+    """只在本轮可见材料里编号，保留无效项的占位，忽略历史和自由文本。"""
+    groups = [material.get("document")]
+    for field in ("development", "dependencies"):
+        records = material.get(field)
+        if isinstance(records, list):
+            groups.extend(records)
+    items = []
+    for record in groups:
+        if isinstance(record, dict) and isinstance(locations := record.get("locations"), list):
+            for location in locations:
+                item = location.get("item") if isinstance(location, dict) else None
+                items.append(item if isinstance(item, str) and len(item) <= 512 else "")
+    return tuple(items)
+
+
 def invoke_role(
     agent: RoleAgent,
     *,
@@ -141,6 +157,12 @@ def invoke_role(
             "configurable": {
                 "jobpilot_request_id": request_id,
                 "jobpilot_phase": phase,
+                "jobpilot_location_items": _location_items(material)
+                if context
+                and context.workbench
+                and material
+                and phase in ("task", "test", "repair", "review")
+                else (),
                 "jobpilot_execution_role": execution_role,
                 "jobpilot_single_development": isinstance(development, list)
                 and len(development) == 1,

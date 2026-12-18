@@ -6,6 +6,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from hashlib import sha256
 from threading import Lock
 from time import perf_counter
@@ -67,6 +68,15 @@ def _bm25(query: set[str], rows: list[set[str]]) -> dict[int, float]:
         )
 
 
+@dataclass
+class _SourceSnapshot:
+    digest: bytes
+    symbols: dict[str, "Symbol"]
+    updated: dict[str, int] = field(default_factory=dict)
+    moved: frozenset[str] = frozenset()
+    selected: tuple[str, ...] = ()
+
+
 class _Ranking:
     def __init__(self, text: str, mode: str, stack: ExitStack) -> None:
         self.text = text
@@ -75,7 +85,7 @@ class _Ranking:
         self.lock = Lock()
         self.features: tuple[str, ...] | None = None
         self.ranker: SemanticRanker | None = None
-        self.source_cache: dict[str, tuple[bytes, list[Symbol]]] = {}
+        self.source_cache: dict[tuple[str, str], _SourceSnapshot] = {}
         self.source_picks: tuple[str, str, tuple[Symbol, ...]] | None = None
         self.code_selection: tuple[bytes, tuple[str, ...]] | None = None
         self.cache: dict[bytes, frozenset[int]] = {}

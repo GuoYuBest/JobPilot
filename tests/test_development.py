@@ -519,6 +519,37 @@ def test_plan_locations_follow_the_current_task_without_sharing_verdicts(cli: Mo
         assert "private-verification" not in prompt
 
 
+def test_first_read_plan_uses_only_current_visible_handoffs(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_development_settings().model_copy(update={"standard_tools": True})
+    monkeypatch.setattr("backend.config._development", settings)
+    feasibility = (
+        "核实调用。\n实现|core/roles/cart.py|Cart.total|15"
+        "\n调用|frontend/page.ts|render\n用例|tests/test_cart.py|test_total|7"
+    )
+    latest = {**_LOCATION, "path": "core/roles/cart.py", "symbol": "Cart.total"}
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps({**_DOCUMENT, "feasibility": feasibility}),
+        _development_plan(_BACKEND_TASK),
+        _completed("开发完成", locations=[latest]),
+        _PASSED,
+        _AUDIT,
+    )
+    with patch("core.development.codex_model.run_metered", side_effect=cli) as driver:
+        result = run_development("修改筛选并验证", execute=True)
+    assert result.status == "routed"
+    prompts = [call.kwargs["prompt"].decode() for call in driver.call_args_list]
+    assert len(prompts) == 5
+    assert "首轮按授权补缺" not in prompts[0] + prompts[1]
+    assert "inspect_code读1,3，非Python无行号2" in prompts[2]
+    for prompt in prompts[3:]:
+        assert "inspect_code读2,3，非Python无行号1" in prompt
+        assert prompt.count("Cart.total@42") == 1 and "Cart.total@15" not in prompt
+
+
 @pytest.mark.parametrize("evaluation", [True, False])
 def test_workbench_native_tools_are_scoped_to_roles(
     cli: Mock, monkeypatch: pytest.MonkeyPatch, evaluation: bool
@@ -599,7 +630,7 @@ def test_excerpts_stay_out_of_shared_context_and_do_not_trigger_summary(
         patch("core.development.codex_model.run_metered", side_effect=cli) as driver,
         patch(
             "core.development.codex_model.build_source_context",
-            side_effect=lambda root, phase: "" if phase == "breakdown" else snippet,
+            side_effect=lambda root, phase, **kw: "" if phase == "breakdown" else snippet,
         ),
     ):
         if fork:

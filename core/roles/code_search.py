@@ -12,7 +12,7 @@ from core.file_snapshot import read_snapshot
 from core.logger import log_event
 
 from .code_index import Symbol, parse_symbols
-from .project_ranking import _NEGATIVE, _TARGET, _bm25, _Ranking, _scope, _words
+from .project_ranking import _NEGATIVE, _TARGET, _bm25, _Ranking, _scope, _SourceSnapshot, _words
 from .query_features import select_candidates
 
 _IDENTIFIER = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", re.ASCII)
@@ -61,6 +61,7 @@ _SOURCE = re.compile(
     r"(?<![\w./:\-])(?:" + "|".join(map(re.escape, _MODULES)) + r")/[A-Za-z_]\w*\.py(?![\w./:\-])",
     re.ASCII | re.IGNORECASE,
 )
+_FOLLOW_UP = {"repair", "test", "review"}
 
 
 def _overlap(a: Symbol, b: Symbol) -> bool:
@@ -199,6 +200,64 @@ def _choose_symbols(ranking: _Ranking, symbols: list[Symbol], fingerprint: bytes
     return selected
 
 
+def _refresh(
+    name: str, raw: bytes, digest: bytes, previous: _SourceSnapshot | None
+) -> _SourceSnapshot:
+    if previous and digest == previous.digest:
+        return previous
+    symbols = parse_symbols(name, raw.decode("utf-8-sig"))
+    if previous is None:
+        return _SourceSnapshot(digest, symbols)
+
+    # 仅记本次调度中观察到的变化。首见文件没有比较依据，消失或歧义的定义不沿用。
+    updated: dict[str, int] = {}
+    moved = set(previous.moved.intersection(symbols))
+    for key, item in symbols.items():
+        before = previous.symbols.get(key)
+        if before is None:
+            updated[key] = item.start
+        elif item.code != before.code:
+            line = item.start
+            for old, new in zip(before.code.split("\n"), item.code.split("\n"), strict=False):
+                if old != new:
+                    break
+                line += 1
+            updated[key] = min(line, item.end)
+        elif key in previous.updated:
+            updated[key] = previous.updated[key] + item.start - before.start
+        elif item.start != before.start:
+            moved.add(key)
+    return _SourceSnapshot(
+        digest,
+        symbols,
+        updated,
+        frozenset(moved - updated.keys()),
+        tuple(key for key in previous.selected if key in symbols),
+    )
+
+
+def _prioritize_changes(picks: list[Symbol], snapshots: list[_SourceSnapshot]) -> list[Symbol]:
+    # 复用已选限定名时只取当前定义。变更本身不使未命中的任意定义进入候选。
+    updated = {key for snapshot in snapshots for key in snapshot.updated}
+    moved = {key for snapshot in snapshots for key in snapshot.moved}
+    previous = [
+        snapshot.symbols[key]
+        for snapshot in snapshots
+        for key in snapshot.selected
+        if key in updated or key in moved
+    ]
+    candidates = sorted(
+        [*previous, *picks], key=lambda s: (s.name not in updated, s.name not in moved)
+    )
+    result: list[Symbol] = []
+    for item in candidates:
+        if not any(_overlap(item, other) for other in result):
+            result.append(item)
+            if len(result) == 3:
+                break
+    return result
+
+
 def code_guidance(root: Path, phase: str | None) -> str | None:
     """只返回候选坐标。每轮角色调用都重新核实文件身份与内容。"""
     ranking = _scope.get()
@@ -213,23 +272,30 @@ def code_guidance(root: Path, phase: str | None) -> str | None:
         start = perf_counter()
         try:
             symbols: list[Symbol] = []
+            snapshots: list[_SourceSnapshot] = []
             stamp = sha256(str(root).encode())
             for name in sorted(_target_paths(root, ranking.text)):
                 raw = read_snapshot(root / name, 256 * 1024)
                 digest = sha256(raw).digest()
                 stamp.update(name.encode() + b"\0" + digest)
-                cached = ranking.source_cache.get(name)
-                if cached is None or cached[0] != digest:
-                    index = parse_symbols(name, raw.decode("utf-8-sig"))
-                    cached = digest, list(index.values())
-                    ranking.source_cache[name] = cached
-                symbols.extend(cached[1])
+                key = (str(root), name)
+                cached = _refresh(name, raw, digest, ranking.source_cache.get(key))
+                ranking.source_cache[key] = cached
+                snapshots.append(cached)
+                symbols.extend(cached.symbols.values())
             selected = (
                 _choose_symbols(ranking, symbols, stamp.digest())
                 if ranking.mode == "gemma_code" and symbols
                 else []
             )
-            picks = selected or rank_symbols(ranking.text, symbols)
+            has_changes = phase in _FOLLOW_UP and any(s.updated or s.moved for s in snapshots)
+            picks = selected or rank_symbols(ranking.text, symbols, limit=8 if has_changes else 3)
+            if has_changes:
+                picks = _prioritize_changes(picks, snapshots)
+            for snapshot in snapshots:
+                snapshot.selected = tuple(
+                    s.name for s in picks if s.name in snapshot.symbols and len(s.name) <= 150
+                )
             # 仅在调度内交给受信适配器，源码不进入角色消息元数据和本机模型。
             ranking.source_picks = str(root), phase, tuple(s for s in picks if len(s.name) <= 150)
         except (
@@ -257,11 +323,13 @@ def code_guidance(root: Path, phase: str | None) -> str | None:
     )
 
 
-def current_candidates(root: Path, phase: str | None) -> list[tuple[Symbol, bytes]]:
+def current_source_plan(
+    root: Path, phase: str | None
+) -> tuple[list[tuple[Symbol, bytes]], dict[str, int]]:
     """只消费同目录、同阶段刚生成的坐标。附同文件一跳定义，调用方须再核对快照。"""
     ranking = _scope.get()
     if ranking is None:
-        return []
+        return [], {}
     with ranking.lock:
         current, ranking.source_picks = ranking.source_picks, None
         if (
@@ -269,17 +337,59 @@ def current_candidates(root: Path, phase: str | None) -> list[tuple[Symbol, byte
             or current[:2] != (str(root), phase)
             or _NO_EXCERPTS.search(_EDIT_SCOPE.sub("。", ranking.text))
         ):
-            return []
+            return [], {}
+
+        def snapshot(item: Symbol) -> _SourceSnapshot:
+            return ranking.source_cache[str(root), item.name.partition(":")[0]]
+
+        def priority(item: Symbol) -> tuple[bool, bool]:
+            source = snapshot(item)
+            return item.name not in source.updated, item.name not in source.moved
+
         picks = list(current[2])
-        for item in current[2]:
-            _, symbols = ranking.source_cache[item.name.partition(":")[0]]
-            for related in symbols:
-                if len(picks) >= 4:
-                    break
-                if (
-                    (related.name in item.refs or item.name in related.refs)
-                    and len(related.name) <= 150
-                    and not any(_overlap(related, other) for other in picks)
-                ):
-                    picks.append(related)
-        return [(s, ranking.source_cache[s.name.partition(":")[0]][0]) for s in picks]
+        related = [
+            other
+            for item in picks
+            for other in snapshot(item).symbols.values()
+            if (other.name in item.refs or item.name in other.refs) and len(other.name) <= 150
+        ]
+        if phase in _FOLLOW_UP:
+            related.sort(key=priority)
+        for other in related:
+            if len(picks) >= 4:
+                break
+            if not any(_overlap(other, item) for item in picks):
+                picks.append(other)
+        if phase in _FOLLOW_UP:
+            picks.sort(key=priority)
+        changed: dict[str, int] = {}
+        candidates = []
+        for item in picks:
+            source = snapshot(item)
+            candidates.append((item, source.digest))
+            if phase in _FOLLOW_UP:
+                if item.name in source.updated:
+                    changed[item.name] = source.updated[item.name]
+                elif item.name in source.moved:
+                    changed[item.name] = item.start
+        return candidates, changed
+
+
+def current_candidates(root: Path, phase: str | None) -> list[tuple[Symbol, bytes]]:
+    """兼容只消费定位和快照摘要的调用方。"""
+    return current_source_plan(root, phase)[0]
+
+
+def covered_definitions(root: Path, symbol: Symbol) -> set[str]:
+    """仅完整片段可用。按同一 AST 中实际存在的行区间确认覆盖，排除歧义定义。"""
+    ranking = _scope.get()
+    if ranking:
+        with ranking.lock:
+            source = ranking.source_cache.get((str(root), symbol.name.partition(":")[0]))
+            if source and source.symbols.get(symbol.name) is symbol:
+                return {
+                    item.name
+                    for item in source.symbols.values()
+                    if symbol.start <= item.start and item.end <= symbol.end
+                }
+    return {symbol.name}

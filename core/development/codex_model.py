@@ -88,13 +88,11 @@ _WINDOWS_READ = (
     "缺失说明影响，区分无匹配、读写权限、读取错误和验证失败。"
 )
 _STANDARD_READ = (
-    "优先用 jobpilot 标准工具。缺定义用 search_code(query=标识符,symbol=true)查定义、引用、测试。"
-    "已定位用 inspect_code(query=词组,items=位置数组)，path 限源码和 tests，邻行 context_lines=2。"
-    "仅读用 read_batch。独立读取同次 functions.exec 发出并等齐结果，勿换序重发整组。"
+    "用 jobpilot 标准工具。Python 定位用 search_code(symbol=true)，"
+    "搜读用 inspect_code(query,items)，邻行 context_lines=2，限源码和测试。"
+    "同次 functions.exec 等齐结果，勿换序重发整组。"
 )
-_DEFERRED_TOOLS = (
-    "专属工具按需加载，支持 functions.exec 时可在同次调用从 ALL_TOOLS 查 jobpilot__ 前缀。"
-)
+_DEFERRED_TOOLS = "按需同次从 ALL_TOOLS 查 jobpilot__ 前缀。"
 _FINDINGS = (
     "defects 仅列已确认的本次开发代码缺陷，逐条填 development 中原开发 task_id、"
     "问题和可复核的定位或复现证据，最多32条，不指定角色、命令或授权。其余填空数组。"
@@ -592,18 +590,13 @@ class CodexChatModel(BaseChatModel):
                     "独立核验本项全部验收条件。"
                 )
             instructions += (
-                "首轮合并互不依赖的只读查询，按已知路径和符号一并核对差异、接口、调用方、用例和相关文档，"
-                "避免先列目录再逐文件读。修改、验证分开。"
+                "首轮合并互不依赖的只读查询，按已知位置一并核对差异、接口、调用方、用例和相关文档。"
+                "修改、验证分开。"
             )
             if standard_tools:
                 if phase != "document":
-                    instructions += (
-                        "先核准范围，将 locations[].item 合并到 items。非 Python 无行号时按符号搜。"
-                    )
-                instructions += (
-                    "简单任务争取首轮读齐，第二轮集中补缺。已有证据直接进入下一步，"
-                    "遇截断、变更、矛盾或验收缺口继续按需查证。"
-                )
+                    instructions += "locations[].item 按本轮材料顺序从1编号，核准范围再用。"
+                instructions += "证据够即推进，第二轮集中补缺。截断、过期或矛盾处须核实。"
         if output_model is ExecutionReport and self.role is Role.TEST_ENGINEER:
             instructions += "单独测试的 handoff 填 null。"
         if can_write:
@@ -690,7 +683,9 @@ class CodexChatModel(BaseChatModel):
         excerpt_chars = 0
         if standard_tools and summary_id is None and original_system is not None:
             # 资料只进入本次 CLI 的非共享区。不持久化、不送摘要，也不以片段触发压缩。
-            excerpt = build_source_context(root, phase)
+            excerpt = build_source_context(
+                root, phase, locations=config.get("jobpilot_location_items", ())
+            )
             if excerpt and prompt == prefix + get_buffer_string(messages, format="xml"):
                 augmented = [*messages[:2], AIMessage(content=excerpt), *messages[2:]]
                 candidate = prefix + get_buffer_string(augmented, format="xml")

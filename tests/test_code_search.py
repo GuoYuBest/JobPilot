@@ -2,6 +2,7 @@
 
 import sqlite3
 import subprocess
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,9 +10,15 @@ import pytest
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
+from core.file_snapshot import read_snapshot
 from core.roles import ProjectContext, Role, code_search, role_agents
 from core.roles.code_index import parse_symbols
-from core.roles.code_search import code_guidance, rank_symbols
+from core.roles.code_search import (
+    code_guidance,
+    current_candidates,
+    current_source_plan,
+    rank_symbols,
+)
 from core.roles.project_ranking import retrieval_session, select_sections
 
 _PATH = "core/monitor/backend/invoices.py"
@@ -196,3 +203,118 @@ def test_prompt_coordinates_only_in_workbench(workspace: Path) -> None:
                 "静态定位"
                 not in system.content[: system.additional_kwargs[role_agents.PROJECT_PREFIX_CHARS]]
             )
+
+
+def test_follow_up_uses_current_selection_and_keeps_changed_line_until_review(
+    workspace: Path,
+) -> None:
+    path = workspace / _PATH
+    key = _PATH + ":quote"
+    query = f"修改 {_PATH}，检查 invoice_rate"
+    original = "def quote():\n    total = 1\n    return invoice_rate\n"
+    updated = original.replace("invoice_rate", "total")
+    path.write_bytes(original.encode())
+    with (
+        retrieval_session(query, "gemma_code"),
+        patch.object(code_search, "read_snapshot", wraps=read_snapshot) as read,
+        patch.object(code_search, "parse_symbols", wraps=parse_symbols) as parse,
+        patch.object(code_search, "select_candidates", return_value=(1,)) as select,
+        patch.object(code_search, "log_event") as log,
+    ):
+        assert code_guidance(workspace, "task")
+        assert current_source_plan(workspace, "task")[1] == {}
+        path.write_bytes(updated.encode())
+        for phase in ("test", "review"):
+            assert f"{key} L1-3" in (code_guidance(workspace, phase) or "")
+            candidates, changed = current_source_plan(workspace, phase)
+            assert changed == {key: 3}
+            ((symbol, digest),) = candidates
+            assert symbol.name == key and "return total" in symbol.code
+            assert digest == sha256(updated.encode()).digest()
+            assert current_source_plan(workspace, phase) == ([], {})
+        assert read.call_count == 3 and parse.call_count == 2
+        path.write_bytes(("\n" + updated).encode())
+        assert code_guidance(workspace, "repair")
+        assert current_source_plan(workspace, "repair")[1] == {key: 4}
+        path.write_bytes(b"def quote():\n    total = 1\n")
+        assert code_guidance(workspace, "review")
+        assert current_source_plan(workspace, "review")[1] == {key: 2}
+        path.write_bytes(b"def quote(): return 1\ndef quote(): return 2\n")
+        assert not code_guidance(workspace, "review")
+        assert current_source_plan(workspace, "review") == ([], {})
+        select.assert_called_once()
+        assert _PATH not in str(log.mock_calls) and "invoice_rate" not in str(log.mock_calls)
+
+
+def test_new_matching_definition_precedes_moved_candidates_within_limits(workspace: Path) -> None:
+    path = workspace / _PATH
+    source = "".join(f"def {name}(): return 1\n" for name in ("alpha", "beta", "gamma"))
+    path.write_bytes(source.encode())
+    with retrieval_session(f"修改 {_PATH}，检查 alpha beta gamma zeta", "static"):
+        assert code_guidance(workspace, "task")
+        path.write_bytes(("\n" + source + "def zeta(): return 2\ndef private(): return 3").encode())
+        hint = code_guidance(workspace, "test")
+        assert hint and len(hint.splitlines()) == 4
+        assert hint.splitlines()[1] == f"{_PATH}:zeta L5-5"
+        candidates, changed = current_source_plan(workspace, "test")
+        assert len(candidates) == len(changed) == 3
+        assert all(changed[s.name] == s.start for s, _ in candidates)
+        assert _PATH + ":private" not in changed
+        assert code_guidance(workspace, "task")
+        assert current_source_plan(workspace, "task")[1] == {}
+
+
+def test_changed_caller_uses_only_existing_same_file_expansion(workspace: Path) -> None:
+    path = workspace / _PATH
+    source = "from .other import external\ndef total(): return external()\n" + "".join(
+        f"def caller_{i}(): return total()\n" for i in range(5)
+    )
+    path.write_bytes(source.encode())
+    other = _PATH.replace("invoices", "other")
+    (workspace / other).write_bytes(b"def external(): return 10\n")
+    subprocess.run(["git", "add", "--", other], cwd=workspace, check=True)
+    query = f"修改 {_PATH}，检查 total"
+    with (
+        retrieval_session(query, "static"),
+        patch.object(code_search, "read_snapshot", wraps=read_snapshot) as read,
+    ):
+        assert code_guidance(workspace, "task")
+        path.write_bytes(source.replace("caller_4(): return", "caller_4(): return 1 +").encode())
+        assert code_guidance(workspace, "review")
+        picks, changed = current_source_plan(workspace, "review")
+        assert len(picks) == 4 and picks[0][0].name == _PATH + ":caller_4"
+        assert changed == {_PATH + ":caller_4": 7}
+        assert [call.args[0] for call in read.call_args_list] == [path, path]
+    with retrieval_session(query + "，不要展示源码", "static"):
+        assert code_guidance(workspace, "task")
+        path.write_bytes(source.encode())
+        assert code_guidance(workspace, "review")
+        assert current_source_plan(workspace, "review") == ([], {})
+
+
+def test_source_plan_isolated_by_root_request_and_phase(workspace: Path) -> None:
+    other = workspace / "second"
+    (other / _PATH).parent.mkdir(parents=True)
+    (other / _PATH).write_bytes(("\n" + _SOURCE).encode())
+    subprocess.run(["git", "init", "-q"], cwd=other, check=True)
+    subprocess.run(["git", "add", "--", _PATH], cwd=other, check=True)
+    with retrieval_session(_QUERY, "static"):
+        assert code_guidance(workspace, "task")
+        assert code_guidance(other, "test")
+        assert current_source_plan(other, "test")[1] == {}
+        (workspace / _PATH).write_bytes(("\n" + _SOURCE).encode())
+        assert code_guidance(workspace, "test")
+        assert current_source_plan(workspace, "test")[1] == {_PATH + ":Invoice.amount": 3}
+        with retrieval_session(_QUERY, "static"):
+            assert code_guidance(workspace, "test")
+            assert current_source_plan(workspace, "test")[1] == {}
+        assert code_guidance(workspace, "review")
+        assert current_source_plan(other, "review") == ([], {})
+        assert not current_candidates(workspace, "review")
+        assert code_guidance(workspace, "test")
+        assert not current_candidates(workspace, "review")
+        assert current_source_plan(workspace, "test") == ([], {})
+        assert code_guidance(workspace, "review")
+        assert current_candidates(workspace, "review")
+        assert current_source_plan(workspace, "review") == ([], {})
+    assert current_source_plan(workspace, "test") == ([], {})

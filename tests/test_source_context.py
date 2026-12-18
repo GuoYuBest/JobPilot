@@ -62,6 +62,77 @@ def test_edit_restriction_does_not_prevent_authorized_read(repo: Path) -> None:
         assert "return adjust(value)" in build_source_context(repo, "task")
 
 
+def test_changed_body_is_visible_across_roles_within_original_budget(repo: Path) -> None:
+    source = repo / _PATH
+    head = "def calculate_total(value):\n" + "    value += 1\n" * 140
+    source.write_text(head + "    return value + 2\n", encoding="utf8")
+    with retrieval_session(_QUERY, "static"):
+        assert code_guidance(repo, "task")
+        assert "变动线索" not in build_source_context(repo, "task")
+        source.write_text(head + "    return value + 4\n", encoding="utf8")
+        for phase in ("test", "review", "repair"):
+            assert code_guidance(repo, phase)
+            text = build_source_context(repo, phase, locations=(f"{_PATH}:calculate_total",))
+            assert "变动线索 L142" in text and "142:     return value + 4" in text
+            assert "1: def calculate_total" in text and "… 省略 L2-138" in text
+            assert "read_batch读1" in text and len(text) <= 1800
+        source.write_text(head + "    return 'private literal'\n", encoding="utf8")
+        assert code_guidance(repo, "review")
+        text = build_source_context(repo, "review")
+        assert "private" not in text and "省略 L142-142" in text
+    with retrieval_session(_QUERY, "static"):
+        assert code_guidance(repo, "test")
+        assert "变动线索" not in build_source_context(repo, "test")
+
+
+def test_plan_uses_coverage_and_never_opens_handoff_paths(repo: Path) -> None:
+    locations = (f"{_PATH}:adjust@42", f"{_PATH}:calculate_total", "frontend/page.ts:render")
+    with retrieval_session(_QUERY, "static"):
+        assert code_guidance(repo, "task")
+        text = build_source_context(repo, "task", locations=locations)
+        assert "inspect_code读2，非Python无行号3" in text and "frontend" not in text
+    with patch("core.development.source_context.require_source", side_effect=AssertionError):
+        hint = build_source_context(repo, "review", locations=locations)
+        assert "inspect_code读1,2" in hint and _PATH not in hint
+
+
+def test_initial_context_reserves_space_for_related_definitions(repo: Path) -> None:
+    (repo / _PATH).write_text(
+        "def calculate_total(value):\n"
+        + "    value += 1\n" * 120
+        + "    return adjust(value)\n\n"
+        + "def adjust(value):\n"
+        + "    value -= 1\n" * 120
+        + "    return value\n\n"
+        + "def invoice(value):\n    return calculate_total(value)\n",
+        encoding="utf8",
+    )
+    with retrieval_session(_QUERY, "static"):
+        assert code_guidance(repo, "task")
+        text = build_source_context(repo, "task")
+        assert len(text) <= 1800 and "变动线索" not in text
+        assert "def calculate_total" in text and "def adjust" in text
+        assert "def invoice" in text and "return calculate_total(value)" in text
+
+
+def test_complete_class_covers_only_unique_methods_from_same_snapshot(repo: Path) -> None:
+    source = repo / _PATH
+    source.write_text(
+        "class Bill:\n    def total(self): return 1\n"
+        "    def duplicate(self): return 2\n    def duplicate(self): return 3\n",
+        encoding="utf8",
+    )
+    locations = tuple(f"{_PATH}:Bill.{name}" for name in ("total", "duplicate", "missing"))
+    with retrieval_session(f"修改 {_PATH} 中的 Bill 类", "static"):
+        assert code_guidance(repo, "test")
+        text = build_source_context(repo, "test", locations=locations)
+        assert "class Bill" in text and "read_batch读2,3" in text
+        source.write_text("class Bill:\n    def total(self): return 'hidden'\n", encoding="utf8")
+        assert code_guidance(repo, "review")
+        text = build_source_context(repo, "review", locations=locations)
+        assert "hidden" not in text and "read_batch读1,2,3" in text
+
+
 def test_no_cross_phase_or_disallowed_excerpts(repo: Path) -> None:
     for query in (
         _QUERY + "不要展示源码",
