@@ -2,10 +2,13 @@
 
 import re
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import chain, groupby
 from pathlib import Path
+from typing import Any
 
 from workbench.retrieval.code_index import Symbol, parse_symbols
 
@@ -104,7 +107,7 @@ def _matcher(terms: list[str], whole_word: bool) -> Callable[[str], bool]:
 def _match_lines(
     name: str, text: str, matches: Callable[[str], bool], context_lines: int
 ) -> Iterator[str]:
-    lines = _Source(name, text).lines
+    lines = _get_source(name, text).lines
     last_emitted = 0
     context_end = 0
     for number, line in enumerate(lines, 1):
@@ -234,13 +237,42 @@ class _Source:
             raise ToolError("parse_failed") from None
 
 
+_parsed: ContextVar[dict[str, _Source] | None] = ContextVar("batch_sources", default=None)
+
+
+@contextmanager
+def share_sources() -> Iterator[None]:
+    """仅供当前沙箱的串行只读组共享解析，路径授权与内容读取仍逐项执行。"""
+    sources: dict[str, _Source] = {}
+    token = _parsed.set(sources)
+    try:
+        yield
+    finally:
+        sources.clear()
+        _parsed.reset(token)
+
+
+def _get_source(path: str, text: str) -> _Source:
+    sources = _parsed.get()
+    # 全库检索也只在组内保留有限数量的小文件。逐份比较最新正文，不依赖时间戳。
+    if sources is None or len(text) > 64 * 1024:
+        return _Source(path, text)
+    previous = sources.get(path)
+    if previous is not None and previous.text == text:
+        return previous
+    source = _Source(path, text)
+    if previous is not None or len(sources) < 64:
+        sources[path] = source
+    return source
+
+
 def _number(lines: list[str], start: int) -> str:
     return "\n".join(f"{i}: {line}" for i, line in enumerate(lines, start))
 
 
 def read_lines(root: Path, path: str, start: int, end: int) -> str:
     """行号从 1 起，两端均包含在内。末行超出文件时停在文件尾。"""
-    return _range_text(_Source(path, read_text(root, path)), start, end)
+    return _range_text(_get_source(path, read_text(root, path)), start, end)
 
 
 def _range_text(source: _Source, start: int, end: int) -> str:
@@ -268,7 +300,7 @@ def _headings(lines: list[str]) -> Iterator[tuple[int, int, str]]:
 
 def read_docs(root: Path, path: str, heading: str) -> str:
     """按完整标题选取 Markdown 章节，包含下级内容。"""
-    return _section_text(_Source(path, read_text(root, path)), heading)
+    return _section_text(_get_source(path, read_text(root, path)), heading)
 
 
 def _section_text(source: _Source, heading: str) -> str:
@@ -290,7 +322,7 @@ def _section_text(source: _Source, heading: str) -> str:
 
 def _definitions(root: Path, paths: list[str]) -> Iterator[Symbol]:
     for path, text in _scan(root, paths):
-        yield from _Source(path, text).definitions
+        yield from _get_source(path, text).definitions
 
 
 def _match(symbol: str, definitions: Iterator[Symbol]) -> Iterator[Symbol]:
@@ -322,7 +354,7 @@ def find_symbol(root: Path, symbol: str, path: str | list[str] = "") -> str:
 
 def _load(root: Path, path: str) -> _Source:
     path = normalize_path(root, path)
-    return _Source(path, read_text(root, path))
+    return _get_source(path, read_text(root, path))
 
 
 def _resolve(source: _Source, symbol: str) -> Symbol | None:
@@ -366,14 +398,55 @@ class _Numbered:
     text: str
 
 
-def _read_item(root: Path, item: str, sources: dict[str, _Source]) -> str | _Numbered:
+def _split_item(root: Path, item: str) -> tuple[str, str, str]:
     _validate_term(item)
     path, marker, selector = item.partition("#")
     if not marker and path.rfind(":") > 1:
         path, marker, selector = path.rpartition(":")
-    path = normalize_path(root, path)
+    return normalize_path(root, path), marker, selector
+
+
+def query_identity(root: Path, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """只归一化已通过参数契约的等价调用。沙箱仍核验原请求，失败项保持原序。"""
+    if name not in ("read_batch", "inspect_code", "search_code", "find_symbol", "search_files"):
+        return arguments
+    identity = arguments.copy()
+    try:
+        if name == "search_files":
+            # 折叠可能变长，先校验原值。模式不按文件路径处理。
+            patterns = _terms(arguments["pattern"])
+            identity["pattern"] = sorted({p.replace("\\", "/").casefold() for p in patterns})
+            return identity
+        if "items" in arguments:
+            identity["items"] = [_split_item(root, item) for item in arguments["items"]]
+        paired = arguments.get("paired")
+        path = arguments.get("path")
+        if path:
+            if isinstance(path, list):
+                paths = [normalize_path(root, p) for p in path]
+                if not paired:
+                    # 多路径失败按原序报告，find_symbol 对显式文件和数组的类型检查不同。
+                    paths = list(dict.fromkeys(paths))
+                identity["path"] = (
+                    paths[0] if not paired and len(paths) == 1 and name != "find_symbol" else paths
+                )
+            else:
+                identity["path"] = normalize_path(root, path)
+        query = arguments.get("query")
+        if isinstance(query, list) and not paired and not arguments.get("symbol"):
+            # 字面量并集不依赖顺序。配对检索必须保留词与路径的位置。
+            terms = sorted(_terms(query))
+            identity["query"] = terms[0] if len(terms) == 1 else terms
+    except ToolError:
+        # 词或路径无效时交由原工具逐项报告；不能用有效调用代替。
+        return arguments
+    return identity
+
+
+def _read_item(root: Path, item: str, sources: dict[str, _Source]) -> str | _Numbered:
+    path, marker, selector = _split_item(root, item)
     if path not in sources:
-        sources[path] = _Source(path, read_text(root, path))
+        sources[path] = _get_source(path, read_text(root, path))
     source = sources[path]
     if not marker:
         return source.text[:_BATCH_LIMIT]

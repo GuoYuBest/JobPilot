@@ -10,7 +10,7 @@
     "workbench/workflow/intent/plan_execution.py:_execution_document",
     "workbench/workflow/intent/plan_execution.py:_latest_handoffs",
     "workbench/workflow/intent/plan_execution.py:_reference_goal",
-    "workbench/workflow/intent/plan_execution.py:read_report",
+    "workbench/workflow/intent/role_dispatch.py:read_report",
     "workbench/workflow/intent/task_state.py:RepairBatch.pending_ids",
     "workbench/workflow/intent/task_state.py:TaskState._check_repairs",
     "workbench/workflow/intent/task_state.py:TaskState.can_resume_plan",

@@ -49,40 +49,7 @@ def read_counts() -> tuple[int, int] | None:
         return entries.hits, entries.total
 
 
-def _query_identity(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """仅用于已通过入口契约的参数，沙箱仍校验并执行原调用。"""
-    if name == "search_files":
-        # 按原文通过长度校验后再折叠大小写。折叠可能变长，不将折叠结果回传执行。
-        value = arguments["pattern"]
-        patterns = [value] if isinstance(value, str) else value
-        folded = sorted({p.replace("\\", "/").casefold() for p in patterns})
-        return {**arguments, "pattern": folded}
-    # 配对检索中词和路径的位置共同决定范围，不能分别排序或去重。
-    if arguments.get("paired") or name not in ("search_code", "inspect_code", "find_symbol"):
-        return arguments
-
-    identity = arguments.copy()
-    query = arguments.get("query")
-    if isinstance(query, list) and not arguments.get("symbol"):
-        # 逐行查任一字面量，顺序不影响命中和截断。符号模式不接受数组。
-        terms = sorted(set(query))
-        identity["query"] = terms[0] if len(terms) == 1 else terms
-
-    path = arguments.get("path", "")
-    if isinstance(path, list):
-        # 多个失败路径须按原顺序报告。find_symbol 对显式文件和数组的类型检查不同。
-        paths = list(dict.fromkeys(p.replace("\\", "/") for p in path))
-        if len(paths) == 1 and paths[0] and name != "find_symbol":
-            identity["path"] = paths[0]
-        else:
-            identity["path"] = paths
-    elif path:
-        identity["path"] = path.replace("\\", "/")
-    return identity
-
-
-def query_key(root: Path, name: str, arguments: dict[str, Any]) -> bytes:
-    identity = _query_identity(name, arguments)
+def query_key(root: Path, name: str, identity: dict[str, Any]) -> bytes:
     return sha256(json.dumps([str(root), name, identity], sort_keys=True).encode()).digest()
 
 

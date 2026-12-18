@@ -43,6 +43,8 @@ print(router.route("请设计一个品牌 Logo").message)
 
 [识别链](intent_recognition.py)用 `MessagesPlaceholder` 保留历史顺序和消息编号，不按条数截断。本轮原话始终单独放在末条用户消息。langchain-core 1.9.5 的 `with_listeners` 合并配置时会再读取外层链的配置，因此 `recognize_intent` 通过 `set_config_context` 只传本轮请求编号，保留识别链自身的日志监听器。历史、摘要和外层执行标识都不能授予权限。即使分类返回 `execution`，仍须通过本轮宿主授权和角色校验。
 
+模型未实现 `with_structured_output` 时，`ChatPromptTemplate` 在系统消息末尾附加 `INTENT_FORMAT_SUFFIX`，包含 `render_output_schema` 生成的完整分类契约。仅当评测适配器提供更窄的同一契约时，可按整个后缀精确匹配后替换，保留其他指令、历史和用户原话。普通模型仍按原契约解析，见[分类回归](../../../tests/test_intent_router.py)。
+
 [开发模型适配器](../../context/README.md#调用前上下文压缩)在发送前估算完整输入，包括 CLI 前缀、分类指令、角色清单、输出格式说明、历史及 XML 转义。未超预算时保留原文。严格超过预算才核对历史来源，复用符合条件的摘要或生成新版本。摘要仅作助手参考消息。超预算又没有可信会话、必保原文超预算、摘要生成或存储失败时返回 `error`，停止后续调用，不改发超预算原文。关闭配置时仍沿用本次显式上文和原有分类提示。直接传入其他 LangChain 模型的通用路由不自动接入开发库或 CLI 预算。
 
 确认分类模型已用摘要返回非空答复后，[会话库](../../context/README.md#上下文存储与追溯)才登记使用。按 `usages_for_request(request_id)` 查找 `classifier/intent`，再由 `summaries_for_call(call_id)` 和 `messages_for_summary(summary_id)` 回查版本与来源。反向使用 `usages_for_summary(summary_id)`。分类结果未通过解析或执行授权校验时，已确认的调用记录仍保留。仅生成摘要、未发出分类或结果未知时不登记分类使用。
@@ -103,6 +105,7 @@ print(router.route("请设计一个品牌 Logo").message)
 - 从[项目经理](../../agents/prompts/README.md#需求分析)的 `feasibility` 末尾按行提取最多三条实现、调用方或用例线索，移入参考消息的 `document.locations`。按路径和符号去重，同一位置优先保留接收角色可见的最新开发交接。可行性正文和未识别行原样保留，不改原任务文档。复用 Pydantic [CodeLocation](execution_report.py) 校验路径、符号及可选正整数行号，不据此访问文件、扩大检索或执行命令。LangChain 的消息合并无法判定角色依赖和定位版本，故在装配 `AIMessage` 前处理。见[格式及降级测试](../../../tests/test_work_plan.py)与[跨角色验证](../../../tests/test_development.py)。
 - 开发、修复、测试及审查的参考消息省去已核验的 `verdict=ready` 与空 `questions`。当标题与目标逐字相同且引用更短时，`title_ref` 指向同条消息的 `document.goal`。目标、范围、全部论证与验收条件仍保留，任务快照和人工确认内容不变。复用 Pydantic 的 `model_dump(exclude=...)` 和 LangChain 的 `AIMessage`。`trim_messages` 和 `merge_message_runs` 不能按任务字段判断等值引用。见[交接测试](../../../tests/test_intent_router.py)。
 - 开发只接收直接依赖项最近一次已完成交接中的变化、自检摘要和代码位置。独立测试和审查接收各开发项的编号、标题、角色及验收条件，另从交接中只选取 `locations`，不附开发者的改动总结、自检结论、根因或复用记录。重复条件通过 `acceptance_ref` 引用文档、本测试项或已有开发项的验收原文。
+- 在本次可见的 `dependencies` 内，逐字相同且引用更短的变化或自检摘要用 `change_ref`、`verification_ref` 指向首份原文。例如 `T2.verification` 指任务编号 2 的自检摘要。保留各自的编号与定位，不跨字段、请求或历史消息引用。LangChain 消息合并无法核验直接依赖和可见性，沿用原计划和 Pydantic 交接校验。[离线回归](../../../tests/test_work_plan.py)核对引用可还原和短字段不变。
 - 仅在 [AIMessage 任务材料](plan_execution.py)里将已校验的位置写成 `item`（文件:符号，已知行号时追加 @行号），保留类别或接口约束，供接收角色选择后[合并核对](../../tools/README.md#标准工具)。原始回执、持久化与授权不变。LangChain 的通用消息序列化无法生成这类文件定位，故在材料发送前复用原有位置校验和版本选择。
 - 复用原任务回执的调度顺序，按开发项编号取最后一次完成且自检通过的交接。修复后以新回执为准。没有定位时必须填写空数组，后续角色不沿用修复前的位置。宿主不会据此访问文件。接收角色按当前工作区和授权自行核实，线索失效时独立查找，保留全部验收。
 - 修复完整接收本项当前缺陷及证据。另附同一请求同一开发项的 `repair_history`，记录过去轮次、问题及修复交接。每轮历史问题按原序保留总计不超过 1024 字的完整条目，`omitted` 标明省略数。历史证据及其他角色的答复不重复传入。

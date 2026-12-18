@@ -283,6 +283,8 @@ class GPWorkspace:
         self._test: str | None = None
         self._task: str | None = None
         self._references: dict[str, str] = {}
+        self._initial_sections: dict[str, str] = {}
+        self._catalog: str | None = None
         self._check()
 
     def _check_root(self) -> None:
@@ -325,15 +327,19 @@ class GPWorkspace:
         sources = {_SOURCE: self._original, _PUBLIC: self._public, **self._references}
         parts = []
         for path in paths:
-            symbols = parse_symbols(path, sources[path])
-            try:
-                items = [symbols[f"{path}:{name}"] for name in _LIMIT_SYMBOLS[path]]
-            except KeyError:
-                raise RuntimeError("初版公开符号缺失") from None
+            if path not in self._initial_sections:
+                symbols = parse_symbols(path, sources[path])
+                try:
+                    items = [symbols[f"{path}:{name}"] for name in _LIMIT_SYMBOLS[path]]
+                except KeyError:
+                    raise RuntimeError("初版公开符号缺失") from None
+                self._initial_sections[path] = "\n".join(
+                    f"# {path}:{item.start}\n{item.code}" for item in items
+                )
             if catalog:
                 parts.append(path + "  " + ", ".join(_LIMIT_SYMBOLS[path]))
             else:
-                parts.extend(f"# {path}:{item.start}\n{item.code}" for item in items)
+                parts.append(self._initial_sections[path])
         self._check()
         result = "\n".join(parts)
         if len(result.encode()) > 14 * 1024:
@@ -342,7 +348,14 @@ class GPWorkspace:
 
     def limit_catalog(self) -> str:
         """只列出经初版源码核验的候选文件与公开符号。"""
-        return self._limit_material(list(_LIMIT_SYMBOLS), catalog=True)
+        self._catalog = self._limit_material(list(_LIMIT_SYMBOLS), catalog=True)
+        return self._catalog
+
+    def verified_catalog(self) -> str | None:
+        """角色重新选材前复核副本，复用目录时不传递上一角色的选择。"""
+        if self._catalog is not None:
+            self._check()
+        return self._catalog
 
     def read_limit(self, paths: list[str]) -> str:
         """始终按选定文件返回初版符号，返修差异由 diff 单独提供。"""

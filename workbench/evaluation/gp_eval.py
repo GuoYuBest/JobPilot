@@ -219,6 +219,7 @@ def _attempt(folder: Path, provider: Side, case: Task, *, assist_padding: bool =
                         return
                     if case == GP_LIMIT_TASK and provider == "gemma":
                         result["diagnostics"] = limit_scope(rid).diagnostics.model_dump()
+                        result["engineering"] = limit_scope(rid).cost.model_dump()
                 result["request_id"] = rid
                 print(rid, reply.status, reply.intent, flush=True)
                 task = get_development_task(rid)

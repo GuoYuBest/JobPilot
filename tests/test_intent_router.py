@@ -18,7 +18,8 @@ from workbench.agents import ROLE_PROMPTS, ROLE_REGISTRY, Role
 from workbench.context.project_context import ProjectContext
 from workbench.logger import configure_llm_logging, shutdown_llm_logging
 from workbench.workflow.intent import get_router
-from workbench.workflow.intent.intent_recognition import IntentDecision
+from workbench.workflow.intent.intent_recognition import INTENT_FORMAT_SUFFIX, IntentDecision
+from workbench.workflow.intent.output_schema import render_output_schema
 from workbench.workflow.intent.plan_execution import _next_step
 from workbench.workflow.intent.task_state import TaskState
 
@@ -111,6 +112,9 @@ def test_multiple_roles_run_once_in_first_seen_order(
     assert started.call_count == 3
     [routing_messages] = started.call_args_list[0].args[1]
     catalog = routing_messages[0].content
+    schema = render_output_schema(IntentDecision, mode="validation")
+    assert catalog.endswith(INTENT_FORMAT_SUFFIX) and catalog.count(schema) == 1
+    assert INTENT_FORMAT_SUFFIX.endswith(schema)
     for role, definition in ROLE_REGISTRY.items():
         assert role.value in catalog and definition.capability in catalog
         assert definition.description in catalog and definition.prompt not in catalog

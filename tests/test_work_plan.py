@@ -8,7 +8,8 @@ from pydantic import ValidationError
 
 from workbench.workflow.intent import RequirementDocument, TaskBreakdown
 from workbench.workflow.intent.execution_report import DevelopmentHandoff, ExecutionReport
-from workbench.workflow.intent.plan_execution import _execution_document
+from workbench.workflow.intent.plan_execution import _add_development_context, _execution_document
+from workbench.workflow.intent.task_state import TaskState
 from workbench.workflow.intent.work_plan import RequirementAnalysis, ReviewReport
 
 _TASK: dict[str, object] = {
@@ -182,6 +183,66 @@ def test_plan_location_deduplication_keeps_caller_and_other_paths() -> None:
         {"kind": "调用", "item": "b.py:find"},
     ]
     assert doc.feasibility == text
+
+
+def test_dependency_references_only_reuse_visible_identical_long_fields() -> None:
+    backend = {**_TASK, "role": "backend_developer"}
+    tasks = [
+        *({**backend, "title": title} for title in ("索引", "查询", "统计", "导出")),
+        {**backend, "title": "汇总", "dependsOn": [2, 3, 4]},
+        {**_TASK, "dependsOn": [1, 2, 3, 4, 5]},
+    ]
+    plan = TaskBreakdown.model_validate_json(
+        json.dumps(
+            dict(tasks=tasks, dispatch=make_dispatch(1, 2, 3, 4, 5, 6, 0, strategy="serial"))
+        )
+    )
+    change = "只返回本次用户选中且未删除的记录，保留原分页顺序"
+    checked = (
+        "已验证空列表、跨页选择、重复项目和损坏记录的错误处理。"
+        "导出与分页列表保持一致，未选中和已删除记录均未写入结果。"
+    )
+    original = DevelopmentHandoff.model_validate_json(
+        json.dumps({**_HANDOFF, "change": change, "verification": checked})
+    )
+    location = DevelopmentHandoff.model_validate_json(
+        json.dumps({**original.model_dump(), "locations": [_LOCATION]})
+    )
+    other = original.model_copy(update={"change": change + "，排除空项"})
+    material: dict[str, object] = {}
+    state = TaskState(dispatch_runs=())
+    latest = {1: original, 2: original, 3: location, 4: other}
+    _add_development_context(material, state, plan, 5, latest)
+    sources = material["dependencies"]
+    assert sources == [
+        dict(id=2, change=change, verification=checked),
+        dict(
+            id=3,
+            change_ref="T2.change",
+            verification_ref="T2.verification",
+            locations=[{"item": "src/query/list.py:Query.find@1"}],
+        ),
+        dict(id=4, change=other.change, verification_ref="T2.verification"),
+    ]
+    # 只使用接收方实际可见的原文字段重建，禁止从其他交接或引用链取值。
+    assert isinstance(sources, list)
+    visible = {f"T{row['id']}.{key}": value for row in sources for key, value in row.items()}
+    expanded = [
+        {k.removesuffix("_ref"): visible[v] if k.endswith("_ref") else v for k, v in row.items()}
+        for row in sources
+    ]
+    for row in expanded:
+        note = latest[row["id"]]
+        assert (row["change"], row["verification"]) == (note.change, note.verification)
+    assert len(json.dumps(sources, ensure_ascii=False)) < len(
+        json.dumps(expanded, ensure_ascii=False)
+    )
+    assert location.verification == checked
+    short = original.model_copy(update={"change": "短", "verification": "通过"})
+    _add_development_context(material, state, plan, 5, {3: short, 4: short})
+    assert material["dependencies"] == [
+        dict(id=i, change="短", verification="通过") for i in (3, 4)
+    ]
 
 
 def _test_plan(tasks: list[dict[str, object]]) -> str:

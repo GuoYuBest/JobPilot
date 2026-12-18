@@ -25,6 +25,8 @@ GP-002 的 `limit_catalog()` 复用 [parse_symbols](../retrieval/code_index.py)�
 资料包含模型、API、存储、评测入口和两份公开测试。返修时另读当前差异。LangChain 的 BaseRetriever
 和 PythonCodeTextSplitter 不能校验授权快照或保证原始符号边界。
 
+目录首次解析的初版片段仅在本次副本实例内复用。`verified_catalog()` 在下一角色选材前重新核验授权和全部已读文件。角色仍独立选择，复用不传递判断和验证结论。每批按原顺序、白名单和字节限制返回，修改后的实际差异独立读取。见[初版复核与失效](../../tests/test_gp_workspace.py)。
+
 模型通过 `apply_limit_patch(path, before, after, tests)` 指定相对路径、初版及修改后的完整单行声明和测试。
 宿主核对初版 `Run.sdk_version` 的唯一字段、类型、构造和原有上下限，复用 `apply_limit` 按 AST 的 UTF-8 字节位置
 只替换 `max_length` 数字。输入限制为 1 到 256 之间且有变化的整数，是否满足题面由独立评测判断。
@@ -75,6 +77,20 @@ LangChain 的 `render_text_description_and_args` 接收完整工具实例，无�
 本机 codex-cli 0.178.0-alpha.5 的离线对照使用空临时配置、虚构输入和本机模拟 Responses 服务。仅调整注册顺序时，CLI 在工具说明中按名称重新排序。延后呈现专属定义后，五个角色请求的首项工具定义相同。逐角色模拟一次专属调用并核对返回、工具名单及原协议编号。升级后可用 `app-server generate-json-schema --experimental` 检查 `DynamicToolNamespaceTool` 是否仍支持此字段，并复测。只比较内存中的工具及消息内容，不持久化原始请求。输入长度和公共前缀均不代表实际缓存命中，复测看同题 `cache_calls` 的首响输入与命中、后续轮数和最终判分。
 
 ### 固定组合与复用边界
+
+- [等价查询](source_tools.py)与沙箱共用 `normalize_path` 和读取项解析。检索路径、`read_batch`
+  和 `inspect_code` 的文件部分可以使用等价的相对路径、分隔符或根内绝对路径。读取顺序、
+  行号提示、符号名、章节原文及配对关系保留。无效参数仍按原请求判错。归一化只用于同批合并和
+  [请求内复用](tool_cache.py)的键，跨角色仍核验当前工具授权、Git 清单和实际读取内容。
+- [只读批次](agent_tools.py)中多个不同请求对同一文件执行检索和读取时，仍逐项核对身份并读取快照。
+  同路径且完整正文相等才复用行列表和 [parse_symbols](../retrieval/code_index.py) 结果。每个串行组最多
+  暂存 64 份、每份最多 65,536 字符，组结束即清空。LangChain 的 `RunnableLambda.batch` 负责调度独立组，
+  `StructuredTool` 负责工具调用，两者不核验查询等价性或文件内容。组内解析复用不计入 `read_counts()` 命中。
+- 离线复核使用 `uv run --locked pytest -q tests/test_tool_cache.py::test_role_batch_replay`。
+  [固定样例](../../tests/test_tool_cache.py)的两个角色共 7 次搜读，逐项比对单独执行回执。在
+  `a1e4268` 和当前实现分别回放相同请求，两批作业数由 5、2 变为 4、2，实际工具执行由 7 次降至 4 次，
+  文件快照由 7 次降至 6 次，符号解析由 6 次降至 1 次，命中由 0/7 变为 3/7。仅衡量这组含路径别名的
+  进程内调用，未启动 CLI 或模型，不能推算真实请求的耗时或 Token 节省。
 
 - `search_files(pattern=["*.py","README.md"])` 一次遍历清单，按原清单顺序给出并集。最多 8 项。多词正文检索、已知位置的组合读取及状态与差异的查询方式见下文。同一批只读调用内，程序识别需要工作区状态的 Git 操作，只复用一次成功的可见改动清单，状态和差异仍分别出具回执。切换批次即重新获取。
 - 已授权且需要全部四项时选 `verify_python(path=["workbench/workflow/entry.py"],tests=["tests/test_development.py"])`。两组各限 1 至 8 项。首步在只读沙箱核准两组目标并做全局 `check_diff`，随后宿主固定按 `run_lint`、`type_check`、`run_tests` 逐项使用独立验证沙箱。每步前后检查监测与时限。返回已完成、首项失败和未执行项，监测中断立即停止。只需部分时使用单项。每个角色须独立验证，禁止由其他角色的结果代替。组合验证是一个工具请求，子检查仍有各自的成本。

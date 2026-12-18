@@ -7,6 +7,7 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Callable
+from contextlib import nullcontext
 from functools import cache, partial
 from pathlib import Path
 from threading import Event
@@ -374,7 +375,8 @@ def _run_reads(root: Path, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     def run_group(indices: list[int]) -> dict[int, dict[str, Any]]:
         outcomes: dict[int, dict[str, Any]] = {}
-        with check_tools.share_changes():
+        parsed = source_tools.share_sources() if len(indices) > 1 else nullcontext()
+        with check_tools.share_changes(), parsed:
             for i in indices:
                 if stopped.is_set():
                     outcomes[i] = {"reply": _result("前项异常，未执行", "internal_error")}
@@ -524,7 +526,8 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
             order.append(key)
             answers[key] = _result(exc.detail, exc.code)
             continue
-        key = tool_cache.query_key(root, name, values)
+        identity = source_tools.query_identity(root, name, values)
+        key = tool_cache.query_key(root, name, identity)
         order.append(key)
         if key in jobs:
             continue

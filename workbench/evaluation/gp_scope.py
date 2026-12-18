@@ -11,6 +11,7 @@ from workbench.tools.gp_workspace import GPWorkspace
 from workbench.tools.retrieval_scope import public_task_scope
 
 from .gp_case import GP_LIMIT_TASK, GP_TASK
+from .gp_cost import GpCost
 from .gp_diagnostics import LimitDiagnostics
 from .swe_dataset import Task
 
@@ -24,6 +25,7 @@ class _Scope:
     is_closed: bool = False
     workspace: GPWorkspace | None = None
     diagnostics: LimitDiagnostics = field(default_factory=LimitDiagnostics)
+    cost: GpCost = field(default_factory=GpCost)
     coverage: tuple[str, ...] | None = None
 
 
@@ -92,6 +94,13 @@ def gp_root(request_id: str, provider: str) -> Path | None:
 def gp_task(request_id: str) -> Task | None:
     scope = _scope.get()
     return scope.task if scope and gp_root(request_id, "gemma") is not None else None
+
+
+def current_cost() -> GpCost | None:
+    scope = _scope.get()
+    if not scope or not scope.request_id or gp_task(scope.request_id) != GP_LIMIT_TASK:
+        return None
+    return scope.cost
 
 
 def gp_workspace(request_id: str, executable: str, guard: Callable[[], None]) -> GPWorkspace:

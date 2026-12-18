@@ -7,11 +7,11 @@ from pathlib import Path
 
 from .source_tools import (
     _BATCH_LIMIT,
+    _get_source,
     _location,
     _match,
     _number,
     _scan,
-    _Source,
     _terms,
     _validate_term,
     format_sections,
@@ -29,7 +29,7 @@ def _scan_records(root: Path, paths: list[str], query: str) -> Iterator[tuple[in
     for name, text in _scan(root, paths):
         if not word.search(text):
             continue
-        source = _Source(name, text)
+        source = _get_source(name, text)
         hints = locations
         try:
             definitions = source.definitions

@@ -12,7 +12,7 @@
 
 [工具](../workbench/workflow/README.md#固定组合与复用边界)离线回归用 `uv run --locked pytest tests -k tool`。
 
-[GP-002](../workbench/evaluation/README.md#gp-002-工作台评测) 用 `uv run --locked pytest tests -k "test_gp_"` 离线验证[选材和补丁](test_gp_workspace.py)、[边界预期](test_gp_boundaries.py)、[独立测试与返修](test_gp_agent.py)、[报告](test_gp_report.py)、[工具统计](test_gp_actions.py)和[历史归档](test_gp_archive.py)。模拟回执不代表真实模型通过。
+[GP-002](../workbench/evaluation/README.md#gp-002-工作台评测) 用 `uv run --locked pytest tests -k "test_gp_"` 离线验证[副本](test_gp_workspace.py)、[边界](test_gp_boundaries.py)、[独立测试与返修](test_gp_agent.py)、[报告](test_gp_report.py)、[开销](test_gp_cost.py)、[工具](test_gp_actions.py)和[归档](test_gp_archive.py)。模拟回执不能证明模型通过。
 
 ## 测试临时目录
 
@@ -128,9 +128,7 @@ Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。
 - [最终输入及使用记录](../workbench/context/README.md#最终输入与摘要使用记录)检查动态项目资料、XML、输出契约、严格预算、只读权限、跨请求复用、多阶段调用编号及反查，覆盖取消、超时、失败事件、无答复、写入回滚和日志脱敏。
 - [可信会话与续接](../workbench/workflow/README.md#可信会话与续接)核对宿主标识缺失与禁用、分类和角色输入、问答隔离、恢复和写入失败。另起进程回读长答复和消息编号。
 
-[C08](acceptance.md#开发上下文离线验收) 对应 `test_chat_history_requires_confirmed_execution`。两组各使用独立临时库，核对结束事件写入正常或中断后的任务状态、已存回执、调用次数，以及下一轮分类和角色输入中上轮问答的出现次数。
-
-[C09](acceptance.md#开发上下文离线验收) 运行 `uv run --locked pytest tests/test_development.py::test_classifier_usage_keeps_version_sent_before_concurrent_compression`。用线程事件控制同一会话的两个模拟分类逆序返回，核对实际发送的版本、未完成问答隔离及超时后的调用总数。首版保留的近期答复和第二个请求附带的材料都是子版的直接来源，首版原文可沿父级找回。
+[C08、C09](acceptance.md#开发上下文离线验收) 分别运行 [test_development.py](test_development.py) 的 `test_chat_history_requires_confirmed_execution` 和 `test_classifier_usage_keeps_version_sent_before_concurrent_compression`。核对中断隔离、问答次数、逆序返回时实际发送的版本和摘要来源。
 
 [开发入口测试](test_development.py)用临时配置核对摘要模型、取消和超时差异。SQLite 触发器模拟执行、独立测试、修复及只读审查答复后的追溯写入失败。使用 `-s -k independent_context_test` 可对照 32000 默认预算下的排除表达和链接选择。仓库配置另按 100000 测试阈值。
 

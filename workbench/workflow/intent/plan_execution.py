@@ -85,13 +85,18 @@ def _add_development_context(
     dependencies = plan.tasks[number - 1].depends_on
     if dependencies:
         sources = []
+        # 只引用本次交接中已出现的同名字段，始终指向原文，不跨角色或轮次查找。
+        originals: dict[tuple[str, str], str] = {}
         for i in dependencies:
             if note := latest.get(i):
-                source: dict[str, object] = {
-                    "id": i,
-                    "change": note.change,
-                    "verification": note.verification,
-                }
+                source: dict[str, object] = {"id": i}
+                for field, text in (("change", note.change), ("verification", note.verification)):
+                    ref = originals.get((field, text))
+                    if ref and len(text) > len(ref) + len("_ref"):
+                        source[field + "_ref"] = ref
+                    else:
+                        source[field] = text
+                        originals.setdefault((field, text), f"T{i}.{field}")
                 _add_locations(source, note)
                 sources.append(source)
         material["dependencies"] = sources

@@ -13,6 +13,7 @@ from workbench.monitor import get_monitor_url
 from workbench.monitor.backend.json_body import parse_unique_json
 from workbench.tools.file_snapshot import read_snapshot
 
+from .gp_cost import GpCost
 from .gp_diagnostics import LimitDiagnostics
 from .swe_eval import _write_report
 
@@ -61,6 +62,7 @@ class _Receipt(BaseModel):
     stages: list[_Stage]
     assist_padding: bool = False
     diagnostics: LimitDiagnostics | None = None
+    engineering: GpCost | None = None
     repair_rounds: NonNegativeInt | None = None
 
     @property
@@ -91,6 +93,37 @@ def _number(n: float | None) -> str:
     if n is None:
         return "—"
     return f"{n:,.2f}".rstrip("0").rstrip(".") if isinstance(n, float) else f"{n:,}"
+
+
+def _engineering(cost: GpCost) -> list[str]:
+    chars = sum(t.input_chars for t in cost.turns)
+    repeated = sum(t.repeated_chars for t in cost.turns)
+    ratio = f"{repeated / chars:.1%}" if chars else "—"
+    rows = [
+        "## 工程开销",
+        "",
+        f"按已完成响应统计，可见输入 {chars:,} 字符，跨轮重复 {repeated:,} 字符（{ratio}），"
+        f"约 {sum(t.repeated_estimate for t in cost.turns):,} Token。"
+        "按前轮已出现的完整行估算，包含必需规则，不代表缓存命中或可删除用量。",
+        "",
+        f"目录检索 {cost.catalogs} 次，返回相同目录 {cost.repeated_catalogs} 次。"
+        f"复核后复用目录 {cost.catalog_reuses} 次。"
+        f"选材 {cost.reads} 文件次，重复 {cost.repeated_reads}，"
+        f"其中跨角色 {cost.cross_role_reads}。"
+        f"工具共 {cost.tool_calls} 次，失败 {cost.tool_failures} 次，"
+        f"成功文本返回合计 {cost.tool_text_bytes:,} 字节，耗时 {cost.tool_ms:,.0f} ms。",
+        "",
+        "| 阶段 | 首次输入 Token | 累计输入 Token | 重复字符 | 模型调用耗时 ms |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for phase in dict.fromkeys(t.phase for t in cost.turns):
+        turns = [t for t in cost.turns if t.phase == phase]
+        rows.append(
+            f"| {_NAMES[phase]} | {turns[0].input_tokens:,} | "
+            f"{sum(t.input_tokens for t in turns):,} | {sum(t.repeated_chars for t in turns):,} | "
+            f"{sum(t.elapsed_ms for t in turns):,.0f} |"
+        )
+    return [*rows, ""]
 
 
 def _metrics(stages: list[_Stage]) -> dict[str, float | None]:
@@ -152,10 +185,19 @@ def _validate_receipt(folder: Path, case: str, raw: object) -> _Receipt:
         raise ValueError("报告目录与执行入口不符")
     if folder.name == "direct" and receipt.request_id is not None:
         raise ValueError("直连不能使用工作台回执")
-    if (receipt.diagnostics is not None or receipt.assist_padding) and (
-        case != "GP-002" or receipt.side != "gemma"
-    ):
+    if (
+        receipt.diagnostics is not None or receipt.assist_padding or receipt.engineering is not None
+    ) and (case != "GP-002" or receipt.side != "gemma"):
         raise ValueError("协作诊断仅适用于 GP-002 工作台")
+    cost = receipt.engineering
+    if cost is not None and (
+        receipt.input_tokens is not None
+        and sum(t.input_tokens for t in cost.turns) != receipt.input_tokens
+        or receipt.stages
+        and all(s.tools is not None for s in receipt.stages)
+        and sum(s.tools or 0 for s in receipt.stages) != cost.tool_calls
+    ):
+        raise ValueError("工程计量与工作台回执不符")
     return receipt
 
 
@@ -311,6 +353,7 @@ def _render(
         "修复项在基线失败，回归项在基线通过。两类全部通过且流程完成才算解决。",
         "",
         *(_diagnosis(receipt) if case == "GP-002" else []),
+        *(_engineering(receipt.engineering) if receipt.engineering else []),
         "## 全程用量",
         "",
         *usage,

@@ -214,6 +214,14 @@ uv run --locked python -m workbench.evaluation.gp_eval report gp-001-example
 
 [GP-002](gp_case.py) 单独检验本机 Gemma 的工作台协作流程。沿用 GP-001 的历史快照、LangChain 角色与计量、沙箱、交付检查和判分。只修改临时副本中 Run.sdk_version 的长度上限，从 40 改为 64，保留最短长度、必填、去空白、类型和其他校验。轮次名绑定题号。工作台使用 Gemma，可另选同一轮的 Codex 直连作对照。
 
+### 工程开销对照
+
+在新的轮次目录依次执行下方命令。对照时固定材料清单、模型、辅助设置和验收。先核对交付状态、隐藏验收及各角色覆盖，再比较相同范围的响应、工具和 Token。中断轮只保留实际消耗，不参与完成任务的节约率计算。首次模型加载、机器负荷和角色输出会影响耗时，需单列首轮时间。
+
+- [本机角色](gp_agent.py)只在意图末尾精确匹配原格式要求时移除通用契约，发送收窄后的同一契约。GP-002 经理按需求和拆分两阶段调用，开发声明和自检用例分开生成，保留独立测试与只读审查。
+- [工程计量](gp_cost.py)写入 Gemma 的 `receipt.json` 中的 `engineering` 和本地 `report.md`。以完成的模型响应为单位，记录实际输入、调用墙钟耗时及此前响应输入中出现过的完整行字符数。LangChain `count_tokens_approximately` 按默认比例估算重复行，扣除空消息开销。包括必要的规则与上下文，不能当作缓存命中或可节约 Token。角色内多次调用按阶段汇总。只在请求内比较行和目录指纹、初版选材路径，持久化计数，不写指纹或正文。旧回执无此段时不补估。
+- 目录检索、复核后复用次数、跨角色重复选材与工具批次分别统计。工具耗时含失败，返回字节仅计成功的文本。LangChain 的模型用量回调不提供行重复、材料版本、跨角色选择和宿主工具字节数。GP 固定副本与生产搜读权限不同，[标准工具](../tools/README.md#标准工具)须另跑 `uv run --locked pytest tests/test_tool_cache.py`。两条路径不能相互推算整题节约量。
+
 ```powershell
 uv run --locked python -m workbench.evaluation.gp_eval prepare gp-002-example
 uv run --locked python -m workbench.evaluation.gp_eval run gp-002-example --agent gemma --execute

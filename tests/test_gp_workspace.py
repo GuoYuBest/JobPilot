@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from workbench.models.codex_model import evaluation_workspace
+from workbench.retrieval.code_index import parse_symbols
 from workbench.tools import agent_tools
 from workbench.tools.gp_workspace import GPTestFailure, GPWorkspace
 
@@ -104,7 +105,13 @@ def test_limit_catalog_and_selection_use_the_initial_snapshot(root: Path) -> Non
         + "def test_run_is_exclusive_across_services_and_history_survives_edits(): pass"
     )
     workspace = _sdk_workspace(root)
-    catalog = workspace.limit_catalog()
+    assert workspace.verified_catalog() is None
+    with patch("workbench.tools.gp_workspace.parse_symbols", wraps=parse_symbols) as parse:
+        catalog = workspace.limit_catalog()
+        assert workspace.verified_catalog() == catalog
+        workspace.read_limit([_FILE, _PUBLIC])
+        workspace.read_limit([_PUBLIC, _FILE])
+        assert parse.call_count == 6
     assert len(catalog.splitlines()) == 6 and _FILE in catalog and "evaluate_dataset" in catalog
     assert _SDK not in catalog and "unrelated" not in catalog
     paths = ["workbench/monitor/quiz_eval.py", _FILE]
@@ -114,6 +121,8 @@ def test_limit_catalog_and_selection_use_the_initial_snapshot(root: Path) -> Non
     workspace.apply_limit_patch(_FILE, _SDK, _SDK.replace("40", "30"), _SDK_TEST)
     assert workspace.read_limit(paths) == source
     caller.write_text("def evaluate_dataset(): pass")
+    with pytest.raises(RuntimeError, match="变更"):
+        workspace.verified_catalog()
     with pytest.raises(RuntimeError, match="变更"):
         workspace.read_limit([_FILE])
     with pytest.raises(RuntimeError, match="变更"):

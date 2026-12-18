@@ -320,6 +320,16 @@ def test_workbench_report_rejects_invalid_evidence(workbench_folder: Path, fault
     assert not (workbench_folder / "report.md").exists()
 
 
+def test_reject_foreign_or_contradictory_engineering(folder: Path) -> None:
+    data = dict(_RECEIPT, engineering={})
+    _save(folder / "gemma/receipt.json", data)
+    with pytest.raises(ValueError, match="仅适用于 GP-002"):
+        write_report(folder, base="a" * 40, title="字段", requirement="修改")
+    _save(folder / "gemma/receipt.json", dict(data, task_id="GP-002"))
+    with pytest.raises(ValueError, match="工程计量"):
+        write_workbench_report(folder, base="a" * 40, title="字段", requirement="修改")
+
+
 def test_wrong_case_cannot_be_reported(folder: Path) -> None:
     with pytest.raises(ValueError, match="评测题号"):
         _workbench_report(folder)

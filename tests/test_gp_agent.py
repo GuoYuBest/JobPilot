@@ -21,6 +21,7 @@ from workbench.models.codex_model import CodexChatModel, evaluation_workspace
 from workbench.tools.gp_workspace import GPTestFailure
 from workbench.workflow.delivery import delivery_gap
 from workbench.workflow.entry import get_development_task, run_development
+from workbench.workflow.intent.intent_recognition import INTENT_FORMAT_SUFFIX
 from workbench.workflow.intent.task_state import ModelInputError
 
 _CASES = gp_agent._Tests(
@@ -156,6 +157,11 @@ def test_gp_workflow(
         )
     else:
         select = _reply(group="ABEF")
+        work.verified_catalog.side_effect = [
+            None,
+            work.limit_catalog.return_value,
+            work.limit_catalog.return_value,
+        ]
         answers.insert(1, select)
         proposal = dict(path=_PATH, before=_BEFORE, after=_AFTER, **details)
         good = _reply(**_LIMITS.model_dump())
@@ -230,6 +236,7 @@ def test_gp_workflow(
                 "review",
             ]
             targets = client.invoke.call_args_list[0].kwargs["format"]["properties"]["targets"]
+            assert INTENT_FORMAT_SUFFIX not in client.invoke.call_args_list[0].args[0][0].text
             assert {item["properties"]["role"]["const"] for item in targets["items"]["anyOf"]} == {
                 "backend_developer",
                 "test_engineer",
@@ -244,6 +251,13 @@ def test_gp_workflow(
                 assert work.verify_limit.call_count == 1 + int(repair)
                 assert task.state.repair_rounds == int(repair)
                 stats = limit_scope(reply.request_id).diagnostics
+                cost = limit_scope(reply.request_id).cost
+                assert cost.catalogs == 1 and cost.catalog_reuses == 1 + int(repair)
+                assert cost.reads == 8 + 4 * int(repair)
+                assert cost.cross_role_reads == cost.repeated_reads == cost.reads - 4
+                assert len(cost.turns) == len(answers) == (16 if repair else 11)
+                assert sum(t.input_tokens for t in cost.turns) == len(answers) * 42
+                assert cost.tool_failures == int(assist)
                 assert stats.first_gaps == (2 if repair or assist else 0)
                 assert stats.developer_padding_fixes == (1 if assist else None)
                 assert stats.tester_padding_fixes == (1 if assist else None)
