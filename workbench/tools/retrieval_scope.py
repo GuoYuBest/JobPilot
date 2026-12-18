@@ -2,7 +2,7 @@
 
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -23,7 +23,16 @@ from workbench.tools.file_snapshot import read_snapshot
 
 from .tool_scope import PRIVATE_KEY, ToolError, list_sources, source_scope
 
-_public_task: ContextVar[tuple[Path, str, str] | None] = ContextVar("public_task", default=None)
+
+@dataclass(repr=False)
+class _PublicTask:
+    root: Path
+    prompt: str
+    query: str
+    priorities: dict[Role, tuple[tuple[str, bytes], ...]] = field(default_factory=dict)
+
+
+_public_task: ContextVar[_PublicTask | None] = ContextVar("public_task", default=None)
 # 固定题面中的字段类型约束，只匹配到类型名。并列的限制仍交给范围检查。
 _VALUE_RULE = re.compile(
     r"(?:只|仅)接受(?:正整数|整数|浮点数|布尔值|字符串|数值)(?=[并且。，；,;\n]|$)"
@@ -42,7 +51,7 @@ def public_task_scope(
         or any(p not in prompt for p in paths)
     ):
         raise ValueError("公开检索材料与题面不一致")
-    token = _public_task.set((root, prompt, "\n".join((requirement, *paths))))
+    token = _public_task.set(_PublicTask(root, prompt, "\n".join((requirement, *paths))))
     try:
         yield
     finally:
@@ -121,6 +130,61 @@ def _fingerprint(root: Path, sources: dict[str, str]) -> bytes:
     for path, source in sorted(sources.items()):
         digest.update(b"\0" + path.encode() + b"\0" + sha256(source.encode()).digest())
     return digest.digest()
+
+
+def _with_source(item: Symbol, lines: dict[str, list[str]], sources: dict[str, str]) -> Symbol:
+    path = item.name.partition(":")[0]
+    if path not in lines:
+        lines[path] = sources[path].replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return replace(item, code="\n".join(lines[path][item.start - 1 : item.end]))
+
+
+def _file_digest(item: Symbol, sources: dict[str, str]) -> bytes:
+    return sha256(sources[item.name.partition(":")[0]].encode()).digest()
+
+
+def plan_code_reads(
+    root: Path,
+    select: Callable[[str, list[tuple[str, Symbol]]], dict[Role, tuple[int, ...]]],
+) -> None:
+    """只允许本次公开题面。梳理完成后缓存限定名与文件摘要，不保存源码或模型原文。"""
+    public = _public_task.get()
+    ranking = _scope.get()
+    if (
+        not public
+        or not ranking
+        or public.priorities
+        or (root, ranking.text) != (public.root, public.prompt)
+    ):
+        raise ValueError("代码梳理缺少独立的公开任务")
+    initial = discover_code(root, "document", Role.PROJECT_MANAGER)
+    if not initial.excerpts or not ranking.discovery:
+        raise ValueError("无法核实代码梳理范围")
+    stamp, result, symbols = ranking.discovery
+    with source_scope():
+        sources = load_sources(root)
+    if _fingerprint(root, sources) != stamp:
+        raise ValueError("代码梳理前快照发生变化")
+    relations = {m.name: m.relation for m in result.matches}
+    lines: dict[str, list[str]] = {}
+    candidates = [
+        (relations.get(key, "dependency"), _with_source(symbols[key], lines, sources))
+        for key in dict.fromkeys((*relations, *symbols))
+        if key in symbols and len(key) <= 150
+    ][:16]
+    choices = select(public.query, candidates)
+    priorities = {}
+    for role, indexes in choices.items():
+        if (
+            not indexes
+            or len(set(indexes)) != len(indexes)
+            or any(type(i) is not int or not 1 <= i <= len(candidates) for i in indexes)
+        ):
+            raise ValueError("代码梳理编号无效")
+        priorities[role] = tuple(
+            (s.name, _file_digest(s, sources)) for s in (candidates[i - 1][1] for i in indexes)
+        )
+    public.priorities = priorities
 
 
 @dataclass
@@ -250,18 +314,28 @@ def _prepare_evidence(
             ):
                 snippets.insert(1, item)
                 break
+    public = _public_task.get()
+    cached = [
+        symbols[key]
+        for key, digest in (public.priorities.get(role, ()) if public else ())
+        if key in symbols and _file_digest(symbols[key], sources) == digest
+    ]
+    if cached:
+        ordered = [primary, *(s for s in snippets if s.name in preferred), *cached, *snippets]
+        snippets = []
+        for item in ordered:
+            if not any(_overlap(item, other) for other in snippets):
+                snippets.append(item)
     # 只从本轮复核后的内容按 Python 行号截取，不重跑 AST 或使用前一角色的正文。
     lines: dict[str, list[str]] = {}
-    excerpts = []
-    for item in snippets[:3]:
-        path = item.name.partition(":")[0]
-        if path not in lines:
-            lines[path] = sources[path].replace("\r\n", "\n").replace("\r", "\n").split("\n")
-        code = "\n".join(lines[path][item.start - 1 : item.end])
-        excerpts.append(replace(item, code=code))
     limit = 700 if role is Role.PROJECT_MANAGER else 400
     evidence = _describe(result, min(limit, budget), role, tuple(snippets[:3]))
-    evidence.excerpts = tuple(excerpts)
+    evidence.excerpts = tuple(_with_source(item, lines, sources) for item in snippets[:3])
+    if public and public.priorities:
+        hits = {item.name.partition(":")[0] for item in snippets[:3] if item in cached}
+        log_event("retrieval.static", "核对角色代码参考", role=role, file_count=len(hits))
+        if hits:
+            evidence.summary += "含本角色的 Codex 梳理位置，已核对当前文件。"
     return evidence
 
 
@@ -284,9 +358,9 @@ def discover_code(
     ):
         return SourceEvidence()
     public = _public_task.get()
-    if public and public[:2] != (root, ranking.text):
+    if public and (public.root, public.prompt) != (root, ranking.text):
         return SourceEvidence()
-    task = public[2] if public else ranking.text
+    task = public.query if public else ranking.text
     probe = _VALUE_RULE.sub(" ", task) if public else task
     paths = SOURCE_PATH.findall(task.replace("\\", "/"))
     if paths:

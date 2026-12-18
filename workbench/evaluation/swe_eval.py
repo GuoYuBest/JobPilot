@@ -224,8 +224,13 @@ def main() -> None:
     forks = parser.add_mutually_exclusive_group()
     forks.add_argument("--fork", action="store_true", help="工作台从本轮公共资料派生独立临时会话")
     forks.add_argument("--warm-fork", action="store_true", help="工作台先额外推理一次，再分叉")
+    parser.add_argument(
+        "--code-map", action="store_true", help="仅配合 --warm-fork，额外调用一次 Codex 梳理代码"
+    )
     parser.add_argument("--resume-access", metavar=("REQUEST_ID", "REVISION"), nargs=2)
     args = parser.parse_args()
+    if args.code_map and not args.warm_fork:
+        parser.error("--code-map 只能配合 --warm-fork 使用")
     if (args.fork or args.warm_fork) and (
         args.action != "run" or args.arm != "platform" or args.resume_access
     ):
@@ -262,6 +267,9 @@ def main() -> None:
                 parser.error("不匹配原受阻请求")
             resume = (rid, int(rev))
             dest = dest / "continuation"
+        modes = {"fork": args.fork, "warm_fork": args.warm_fork}
+        if args.code_map:
+            modes["code_map"] = True
         result = attempt(
             task,
             base_commit(task),
@@ -269,8 +277,7 @@ def main() -> None:
             args.arm,
             dest,
             resume_access=resume,
-            fork=args.fork,
-            warm_fork=args.warm_fork,
+            **modes,
         )
         print(result.reason)
     print(folder)

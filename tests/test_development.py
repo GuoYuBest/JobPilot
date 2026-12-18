@@ -745,6 +745,46 @@ def test_excerpts_stay_out_of_shared_context_and_do_not_trigger_summary(
             assert prompt.index("test-excerpt") < prompt.rindex("修改筛选并验证")
 
 
+@pytest.mark.parametrize("reason", ["rules", "cancel"])
+def test_code_map_rechecks_before_public_warmup(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    from workbench.workflow.intent.task_state import TaskCancelledError
+
+    settings = get_development_settings().model_copy(update={"standard_tools": True})
+    monkeypatch.setattr("backend.config._development", settings)
+    _set_replies(cli, _decision("execution", Role.BACKEND_DEVELOPER))
+
+    def check_cancelled(_: str) -> None:
+        if reason == "cancel" and excerpt.called:
+            raise TaskCancelledError("模拟取消")
+
+    def build_excerpt(*args: object, **kwargs: object) -> str:
+        if reason == "rules":
+            (root / "AGENTS.md").write_text("已变化", encoding="utf8")
+        return "模拟当前片段"
+
+    with (
+        evaluation_workspace("gpt-test") as root,
+        measure_trial(),
+        fork_session(warm=True, code_map=True),
+        patch("workbench.models.codex_model.run_metered", side_effect=cli),
+        patch("workbench.models.codex_model.prepare_code_map") as survey,
+        patch(
+            "workbench.models.codex_model.build_source_context", side_effect=build_excerpt
+        ) as excerpt,
+        patch("workbench.models.codex_model._check_cancellation", side_effect=check_cancelled),
+        patch("workbench.models.codex_model.warm_workbench") as parent,
+    ):
+        (root / ".git").mkdir()
+        (root / "AGENTS.md").write_text("公共根规则", encoding="utf8")
+        result = run_development("私有开发需求", execute=True)
+    survey.assert_called_once()
+    excerpt.assert_called_once()
+    parent.assert_not_called()
+    assert result.status != "routed" and cli.call_count == 1
+
+
 def test_swe_warmup_precedes_planning_and_excludes_private_messages(
     cli: Mock, monkeypatch: pytest.MonkeyPatch
 ) -> None:

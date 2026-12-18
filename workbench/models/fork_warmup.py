@@ -1,9 +1,11 @@
-"""工作台和离线探针共用的单轮公共历史预热。"""
+"""单轮公共历史预热，以及可选的独立代码定位。"""
 
 import json
+import subprocess
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
+from typing import override
 
 from pydantic import BaseModel, ConfigDict
 
@@ -21,6 +23,7 @@ from .swe_driver import (
     _finish,
     _open_child,
     _Session,
+    needs_code_map,
     prepare_fork,
 )
 
@@ -72,6 +75,69 @@ def isolated_command(command: list[str], home: Path) -> list[str]:
         *_WARM_TOOL_FLAGS,
         "-",
     ]
+
+
+class _CodeMapSession(_Session):
+    @override
+    def receive(self, line: bytes) -> None:
+        # 在下一次写管道前停止，包含握手后监测失效和 CLI 声明可重试的错误。
+        message = json.loads(line)
+        method = message.get("method")
+        if method == "error":
+            raise ValueError("代码定位收到错误")
+        if method in ("item/started", "item/completed"):
+            kind = message["params"]["item"]["type"]
+            if kind not in ("userMessage", "reasoning", "agentMessage"):
+                raise ValueError("代码定位只允许消息")
+        super().receive(line)
+        if not is_request_tracked(self.request_id):
+            raise MonitoringInterruptedError("代码定位监测中断")
+
+
+def run_code_map(
+    command: list[str],
+    root: Path,
+    env: dict[str, str],
+    prompt: str,
+    *,
+    schema: type[BaseModel],
+    timeout: int,
+) -> str:
+    """预热前独立定位一次。子目录随本次评测清理，失败也不能重新进入。"""
+    source = _SOURCE.get()
+    if source is None or not needs_code_map() or source.identity is not None:
+        raise MonitoringInterruptedError("代码定位范围无效")
+    try:
+        home = source.home / "code-map"
+        home.mkdir()
+        if not prompt.strip() or "mcp_servers={}" not in command:
+            raise ValueError("缺少定位材料或工具隔离")
+        isolated = isolated_command(command, home)
+        isolated[-1:-1] = ["--disable", "view_image", "--disable", "browser_use_external"]
+        parts = dict(
+            root_chars=0,
+            reference_chars=len(prompt),
+            role_chars=0,
+            instructions_chars=0,
+            task_chars=0,
+            envelope_chars=0,
+            schema_chars=len(render_output_schema(schema)),
+        )
+        log_event("codex.requested", "工作台代码定位", sandbox="read-only")
+        meter = start_meter("warmup", prompt, parts=parts)
+        session = _CodeMapSession(isolated, root, prompt.encode(), CodexEvents(None), meter)
+        run_confirmation(session, env, schema, timeout=timeout)
+        return session.reply
+    except (
+        OSError,
+        ValueError,
+        LookupError,
+        AttributeError,
+        TypeError,
+        RuntimeError,
+        subprocess.SubprocessError,
+    ):
+        raise MonitoringInterruptedError("工作台代码定位未确认") from None
 
 
 def confirm_parent(

@@ -720,6 +720,7 @@ def _kill_if_running(child: subprocess.Popen[bytes]) -> None:
 class _ForkSource:
     home: Path
     warm: bool = False
+    code_map: bool = False
     baseline: _Session | None = None
     thread_id: str = ""
     history: Path | None = None
@@ -754,17 +755,24 @@ def needs_warmup() -> bool:
     return source is not None and source.warm and source.baseline is None
 
 
+def needs_code_map() -> bool:
+    source = _SOURCE.get()
+    return source is not None and source.code_map and needs_warmup()
+
+
 @contextmanager
-def fork_session(*, warm: bool = False) -> Iterator[Path]:
+def fork_session(*, warm: bool = False, code_map: bool = False) -> Iterator[Path]:
     """一个评测请求只创建一个只读父线程。目录和模型登录环境分开。"""
     if fork_enabled():
         raise ValueError("禁止嵌套分叉试验")
+    if code_map and not warm:
+        raise ValueError("代码梳理仅用于预热分叉")
     base = Path(gettempdir()).resolve() / "JobPilot"
     base.mkdir(exist_ok=True)
     if base.resolve() != base:
         raise OSError("临时目录被重定向")
     with TemporaryDirectory(dir=base, prefix="fork-") as home:
-        token = _SOURCE.set(_ForkSource(Path(home), warm=warm))
+        token = _SOURCE.set(_ForkSource(Path(home), warm=warm, code_map=code_map))
         try:
             yield Path(home)
         finally:

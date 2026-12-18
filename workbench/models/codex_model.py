@@ -32,6 +32,7 @@ from workbench.agents.role_agents import (
     ROLE_CHARS,
     WORKBENCH_SCOPE,
 )
+from workbench.context.code_map import CodeMap, prepare_code_map
 from workbench.context.context_compression import (
     ContextCompressionError,
     PreparedContext,
@@ -45,6 +46,7 @@ from workbench.context.source_context import build_source_context
 from workbench.logger import is_current_request, is_request_tracked, log_event
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_usage import TurnMeter, start_meter
+from workbench.tools.tool_scope import ToolError
 from workbench.workflow.intent.task_state import (
     MonitoringInterruptedError,
     ReceiptTrackingError,
@@ -57,12 +59,13 @@ from workbench.workflow.task_store import TaskConflictError, TaskSession, get_de
 
 from .event_stream import read_event_stream
 from .execution_monitor import run_execution
-from .fork_warmup import warm_workbench
+from .fork_warmup import run_code_map, warm_workbench
 from .local_summary import open_local_summary
 from .role_contract import build_role_contract
 from .swe_driver import (
     PlanningStep,
     fork_enabled,
+    needs_code_map,
     needs_warmup,
     planning_session,
     run_metered,
@@ -550,6 +553,36 @@ class CodexChatModel(BaseChatModel):
                 )
         else:
             prompt = prefix + get_buffer_string(messages, format="xml")
+        if fork and needs_code_map():
+            if (
+                role is not Role.PROJECT_MANAGER
+                or phase != "document"
+                or can_write
+                or not shared
+                or original_system is None
+                or summary_id is not None
+                or not prompt.startswith(shared)
+            ):
+                raise ContextCompressionError("代码梳理要求完整的只读需求分析")
+
+            def inspect_sources(text: str) -> str:
+                if not _has_current_rules(root, role, original_system):
+                    raise ContextCompressionError("梳理前无法核验根规则")
+                _check_cancellation(request_id)
+                return run_code_map(
+                    [*command, "-c", "project_doc_max_bytes=0", "-"],
+                    root,
+                    build_child_environment(),
+                    text,
+                    schema=CodeMap,
+                    timeout=self.settings.timeout_seconds,
+                )
+
+            try:
+                prepare_code_map(root, self.settings.context.budget_tokens, inspect_sources)
+            except (ValueError, OSError, ToolError, SyntaxError):
+                raise MonitoringInterruptedError("代码梳理未确认") from None
+            _check_cancellation(request_id)
         excerpt_chars = 0
         if standard_tools and summary_id is None and original_system is not None:
             # 资料只进入本次 CLI 的非共享区。不持久化、不送摘要，也不以片段触发压缩。

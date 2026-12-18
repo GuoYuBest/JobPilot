@@ -111,6 +111,9 @@ uv run --locked python -m workbench.evaluation.swe_eval grade swe-demo --execute
 
 - `--fork` 只注入公共资料，不增加模型预热轮次。
 - `--warm-fork` 在分叉前增加一次只读父会话推理。父子会话均关闭通用 shell，按原授权保留标准工具和原生补丁。需要额外脚本的任务可能受限。报告单列公共预热（`warmup`），其响应、耗时与用量计入全程。各角色沿用同一父轮的累计用量基线，分别核算增量。
+- `--warm-fork --code-map` 在公共预热之外单独增加一次只读、禁用工具的 Codex 代码梳理。各角色按已核验的位置复用本轮缓存，源码不进入共享父历史。梳理耗时与用量也计入 `warmup`，比较总量时要计入两次调用。仅新建工作台作答可选，直连、冷分叉、恢复、准备、判分和归档均拒绝此开关。日常开发和未指定该开关的评测保持原行为。
+
+复用 [argparse 入口](swe_eval.py)与[单次作答](swe_trial.py)校验选项，沿用 [fork_session](../models/swe_driver.py) 限定本轮范围。LangChain 的 `RunnableConfig` 无法校验本机评测命令、分叉模式与恢复状态的组合。见[离线入口与计量回归](../../tests/test_swe_eval.py)。
 
 比较时单列各角色首次响应的缓存输入，项目经理后续拆解不算首次。核对全程未缓存输入时应包含父轮成本。
 

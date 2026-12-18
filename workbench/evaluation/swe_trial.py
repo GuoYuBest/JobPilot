@@ -277,12 +277,15 @@ def attempt(
     resume_access: tuple[str, int] | None = None,
     fork: bool = False,
     warm_fork: bool = False,
+    code_map: bool = False,
 ) -> Outcome:
     """一次有明确授权的调用。拒绝复用旧目录，也不根据模型消息决定是否重发。"""
     if task not in TASKS or base != base_commit(task) or arm not in ("platform", "direct"):
         raise ValueError("未知评测输入")
     if fork and warm_fork:
         raise ValueError("分叉模式只能选择一种")
+    if code_map and not warm_fork:
+        raise ValueError("代码梳理仅用于预热分叉")
     if (fork or warm_fork) and (arm != "platform" or resume_access):
         raise ValueError("分叉仅用于新工作台作答")
     if resume_access:
@@ -303,7 +306,10 @@ def attempt(
     started = perf_counter()
     try:
         with measure_trial() as meters:
-            with fork_session(warm=warm_fork) if fork or warm_fork else nullcontext():
+            options = {"warm": warm_fork}
+            if code_map:
+                options["code_map"] = True
+            with fork_session(**options) if fork or warm_fork else nullcontext():
                 outcome = _collect(task, base, model, arm, dest, resume_access, result)
             if resume_access is None:
                 _record_stages(result, meters, dest)

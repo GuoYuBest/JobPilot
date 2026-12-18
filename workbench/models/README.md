@@ -23,6 +23,12 @@
 
 [本机摘要](local_summary.py)只用于上下文压缩。[只读裁判](codex_judge.py)用于经确认的[答题评审](../monitor/README.md#codex-评审)，不取得开发角色的权限。
 
+## SWE 代码定位
+
+仅显式启用 `--code-map` 时，[单次定位](fork_warmup.py)在公共预热前使用独立、临时、只读的 Codex 会话。沿用评测入口的 MCP 空配置和工具限制，禁用 shell、看图和外部浏览器，不注册工作台工具。只接受消息和推理，出现工具事件、监测中断、错误或无法核实单次用量时停止。评测临时目录中独占创建的子目录阻止重复提交，随本题清理。
+
+复用 [App Server 会话](swe_driver.py)、`run_confirmation` 和 Pydantic 输出契约。LangChain 的 `with_structured_output` 无法核实临时线程、工具事件和 CLI 用量。输入只计入本次 `warmup` 的参考资料字符，契约单独计数，全程计入本次消耗。定位输入和答复不传给公共父线程。见[隔离及本机回环测试](../../tests/test_swe_cache.py)。
+
 ## 检索辅助
 
 每次代码检索新建一个 [GemmaSession](gemma.py)。它只保存本次计数。模型客户端沿用现有的本机连接管理、上下文预算、最长 15 秒超时与追踪隔离。

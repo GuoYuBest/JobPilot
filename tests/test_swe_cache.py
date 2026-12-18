@@ -403,6 +403,73 @@ def test_warm_probe_forks_only_after_verified_parent(tmp_path: Path, fault: str)
     assert not list(tmp_path.rglob("*.jsonl"))
 
 
+@pytest.mark.parametrize(
+    "kind", ["commandExecution", "mcpToolCall", "fileChange", "unknown", "retry", "monitor"]
+)
+def test_code_map_rejects_tools_and_never_retries(tmp_path: Path, kind: str) -> None:
+    def inject_event(child: object, session: _Session, **kwargs: int) -> None:
+        assert not session.can_write and not session.tools and not session.shared
+        assert "shell_tool" in session.args and "mcp_servers={}" in session.args
+        assert not session.parent_id and not session.resume_source
+        message: dict[str, object] = {"method": "item/started", "params": {"item": {"type": kind}}}
+        if kind == "retry":
+            message = {"method": "error", "params": {"willRetry": True}}
+        elif kind == "monitor":
+            tracked.return_value = False
+            message = {"id": 1, "result": {}}
+        session.receive(json.dumps(message).encode())
+        pytest.fail("未在收到异常通知时立即停止")
+
+    with (
+        evaluation_workspace("mock"),
+        patch.object(swe_driver, "gettempdir", return_value=str(tmp_path)),
+        patch.object(fork_warmup, "is_request_tracked", return_value=True) as tracked,
+        patch.object(fork_warmup, "log_event"),
+        patch.object(fork_warmup, "_open_child") as opened,
+        patch.object(fork_warmup, "_exchange", side_effect=inject_event),
+        measure_trial() as meters,
+        swe_driver.fork_session(warm=True, code_map=True),
+    ):
+        root, cmd = codex_command("mock", False)
+        for _ in range(2):
+            with pytest.raises(MonitoringInterruptedError):
+                fork_warmup.run_code_map(
+                    [*cmd, "-"], root, {}, "sample", schema=fork_warmup.Ack, timeout=10
+                )
+        opened.assert_called_once()
+        assert len(meters) == 1 and swe_driver.needs_warmup()
+
+
+def test_code_map_is_separate_from_warm_history(tmp_path: Path) -> None:
+    prompt = "sample code map"
+    with (
+        _serve_probe(replies_count=2) as (server, incoming),
+        patch.object(swe_driver, "gettempdir", return_value=str(tmp_path)),
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(fork_warmup, "is_request_tracked", return_value=True),
+        patch.object(swe_driver, "get_request_id", return_value="a" * 32),
+        patch.object(fork_warmup, "log_event"),
+        measure_trial() as meters,
+        swe_driver.fork_session(warm=True, code_map=True),
+    ):
+        root, cmd = _probe_command(server, False)
+        env = _probe_env(tmp_path)
+        reply = fork_warmup.run_code_map(cmd, root, env, prompt, schema=fork_warmup.Ack, timeout=15)
+        assert json.loads(reply) == {"ack": True} and swe_driver.needs_warmup()
+        fork_warmup.warm_workbench(
+            cmd, root, env, "shared context", root_chars=6, instruction_chars=7, timeout=15
+        )
+        isolated, parent = incoming.get_nowait(), incoming.get_nowait()
+        marker = _digest([{"type": "input_text", "text": prompt}])
+        assert marker in isolated.values() and marker not in parent.values()
+        assert isolated["has_shell"] == isolated["has_action"] == _digest(False)
+        assert isolated["header"] != parent["header"] and incoming.empty()
+        assert [m.samples[0].input_tokens for m in meters] == [5000, 5100]
+        parts = meters[0].parts
+        assert parts and parts.reference_chars == len(prompt)
+        assert parts.schema_chars == len(render_output_schema(fork_warmup.Ack))
+
+
 def test_workbench_warm_fork_preserves_parent_and_counts_only_new_tokens(tmp_path: Path) -> None:
     request = "a" * 32
     shared = "shared instructions"
