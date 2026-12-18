@@ -25,6 +25,8 @@ import {
   failureReason,
   formatCount,
   instanceLabel,
+  modelName,
+  modelRequest,
   intentName,
   resultTitle,
   roleList,
@@ -215,6 +217,8 @@ export function Details({ trace, step, seeLogs, workflow, task }: {
   const first = events[0]
   const request = events.find((e) => e.event === 'request.started')
   const cli = cliStatus(step)
+  const requestModel = modelRequest(events)
+  const model = modelName(requestModel)
   const chains = events.filter((e) => e.event === 'chain.completed' || e.event === 'chain.failed')
   const models = events.flatMap((e) => e.event.startsWith('model.') && e.elapsed_ms != null ? [e.elapsed_ms] : [])
   const modelMs = models.reduce((total, value) => total + value, 0)
@@ -335,9 +339,16 @@ export function Details({ trace, step, seeLogs, workflow, task }: {
             <dt>{step.kind === 'agent' ? '首次记录' : '发生时间'}</dt>
             <dd>{clockTime(step.startedAt)}</dd>
           </>}
+          {model && (
+            <>
+              <dt>{requestModel?.model_source === 'configured' ? '配置模型' : '请求模型'}</dt>
+              <dd title={model}>{model}</dd>
+            </>
+          )}
           {cli && (
             <>
-              <dt>Codex CLI</dt>
+              <dt>{requestModel?.event === 'gemma.requested' ? '本机 Gemma'
+                : requestModel?.event.startsWith('codex.') ? 'Codex CLI' : '模型调用'}</dt>
               <dd>{cli}</dd>
             </>
           )}

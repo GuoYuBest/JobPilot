@@ -104,7 +104,9 @@ def test_read_only_loop_and_metrics(local: Mock, role: Role, tmp_path: Path) -> 
     assert "synthetic-private" not in raw and "模拟答复" not in raw and "sample.py" not in raw
     events = [MonitorEvent.model_validate_json(line) for line in raw.splitlines()]
     assert {row.request_id for row in events} == {result.request_id}
-    assert sum(row.event == "gemma.requested" for row in events) == 2
+    requested = [row for row in events if row.event == "gemma.requested"]
+    assert len(requested) == 2
+    assert all(row.model == "gemma4:12b" and row.model_source == "requested" for row in requested)
     turns = [row for row in events if row.event == "turn.completed"]
     assert len(turns) == 3 and all(
         row.input_tokens == 42 and row.cached_input_tokens is None for row in turns

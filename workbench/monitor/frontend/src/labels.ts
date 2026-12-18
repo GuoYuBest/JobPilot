@@ -52,8 +52,28 @@ export const entryName = (entry: LogEvent['entry']) =>
   entry === 'chat' ? 'Codex 对话' : entry === 'manual' ? '直接调用' : '未标注'
 export const formatCount = (v?: number) => (v == null ? '—' : v.toLocaleString('en-US'))
 export const clockTime = (timestamp: string) => timestamp.slice(11, timestamp[19] === '.' ? 23 : 19)
+// 只从模型请求事件读型号。turn.* 是共享的计量事件，旧记录可能缺少来源。
+export function modelRequest(events: LogEvent[]) {
+  let fallback: LogEvent | undefined
+  for (let i = events.length - 1; i >= 0; i--) {
+    const row = events[i]
+    if (row.event === 'codex.requested' || row.event === 'gemma.requested') return row
+    if (row.event === 'request.resumed' || row.event === 'request.started') break
+    if (row.event.startsWith('codex.')) fallback = row
+    if (row.event.startsWith('turn.')) fallback ??= row
+  }
+  return fallback
+}
+export function modelName(row?: LogEvent) {
+  if (!row || typeof row.model !== 'string' || !/^[a-z0-9][a-z0-9._:-]{0,159}$/i.test(row.model)) return
+  if (row.event === 'gemma.requested' && row.model_source === 'requested') return row.model
+  if (row.event === 'codex.requested' && (row.model_source === 'requested' || row.model_source === 'configured')) {
+    return row.model
+  }
+}
 export function cliStatus(step: Step) {
   const flags: Record<string, string> = {
+    'gemma.requested': '已请求',
     'codex.requested': '已请求',
     'codex.started': '已启动',
     'turn.started': '已开始处理',
@@ -170,7 +190,9 @@ export function stepCaption(step: Step, trace: Trace) {
 export function logSource(e: LogEvent) {
   if (e.event === 'request.started') return entryName(e.entry)
   if (e.event.startsWith('tool.')) return '工具'
-  if (e.event.startsWith('codex.') || e.event.startsWith('turn.')) return 'Codex CLI'
+  if (e.event.startsWith('codex.')) return 'Codex CLI'
+  if (e.event === 'gemma.requested') return '本机 Gemma'
+  if (e.event.startsWith('turn.')) return '模型调用'
   if (e.event.startsWith('model.') || e.event.startsWith('chain.')) return 'LangChain'
   if (e.event.startsWith('intent.')) return '意图识别'
   if (e.role) return roleName(e.role)
@@ -216,6 +238,7 @@ export function logMessage(e: LogEvent, trace: Trace, owner?: Step) {
 export function logFacts(e: LogEvent) {
   return [
     e.authorized != null && (e.authorized ? '已授权执行' : '未授权执行'),
+    modelName(e) && (e.model_source === 'configured' ? '配置 ' : '模型 ') + e.model,
     e.sandbox && sandboxName(e.sandbox),
     e.exit_code != null && '退出码 ' + e.exit_code,
     e.file_count != null && e.file_count + ' 个文件',

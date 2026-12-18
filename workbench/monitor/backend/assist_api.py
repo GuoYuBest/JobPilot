@@ -6,8 +6,10 @@ from typing import Annotated, get_args
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from backend.config import get_local_llm
 from backend.config.settings import LocalModel
 from backend.llm import LlmOutputError, LlmUnavailableError
+from workbench.logger.event_labels import is_model_label
 from workbench.monitor.assistance import (
     Assistance,
     AssistanceBusyError,
@@ -37,6 +39,7 @@ class AssistInput(BaseModel):
 
 
 class AssistModels(BaseModel):
+    agent_model: LocalModel | None = None
     models: dict[AssistTask, LocalModel] = Field(min_length=len(get_args(AssistTask)))
 
 
@@ -54,10 +57,19 @@ async def _read_input(request: Request) -> AssistInput:
 def create_assist_router() -> APIRouter:
     router = APIRouter()
 
-    @router.get(ASSIST_PATH)
+    @router.get(ASSIST_PATH, response_model_exclude_none=True)
     def models() -> AssistModels:
         try:
-            return AssistModels(models=get_assist_models())
+            models = get_assist_models()
+            # 辅助任务可单独覆盖模型，不能据此推断本机 Agent 的配置。
+            try:
+                name = get_local_llm().require_ollama()
+            except (OSError, ValueError):
+                return AssistModels(models=models)
+            return AssistModels(
+                models=models,
+                agent_model=name if is_model_label("gemma.requested", name, "requested") else None,
+            )
         except (OSError, ValueError, RuntimeError) as error:
             _logger.error("辅助模型配置不可用 | type=%s", type(error).__name__)
             raise HTTPException(503, "无法读取辅助任务配置，请检查本机设置。") from None

@@ -20,7 +20,13 @@ from typing import TYPE_CHECKING, Any, LiteralString, override
 from uuid import uuid4
 
 from .command_labels import is_command_action
-from .event_labels import FAILURE_REASONS, TOOL_TYPES, is_request_summary, is_tool_name
+from .event_labels import (
+    FAILURE_REASONS,
+    TOOL_TYPES,
+    is_model_label,
+    is_request_summary,
+    is_tool_name,
+)
 from .tool_names import DYNAMIC_FAILURE_REASONS, TOOL_SUBTYPES
 from .workflow_progress import WorkflowProgress
 
@@ -252,6 +258,9 @@ def log_event(
     if not _logger.isEnabledFor(level):
         return
     data: dict[str, object] = {}
+    model, source = fields.pop("model", None), fields.pop("model_source", None)
+    if is_model_label(event, model, source):
+        data.update(model=model, model_source=source)
     for key, value in fields.items():
         if key in _METRICS and type(value) in (int, float, bool):
             data[key] = value

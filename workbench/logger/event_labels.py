@@ -5,6 +5,33 @@ import re
 from .command_labels import COMMAND_NAMES, command_actions, is_simple_search, parse_command
 from .tool_names import TOOL_SUBTYPES, standard_tool_name
 
+# 只展示可识别的型号。配置允许自定义别名，别名不一定适合写入日志。
+_CODEX_MODEL = re.compile(
+    r"(?:gpt-\d{1,2}(?:\.\d{1,2})?o?|o[1-9]|codex)"
+    r"(?:-(?:codex|mini|nano|max|pro|spark|astra|latest|preview)){0,3}"
+    r"(?:-20\d\d-\d\d-\d\d)?",
+    re.ASCII,
+)
+_GEMMA_MODEL = re.compile(
+    r"gemma(?:\d{1,2}(?:\.\d{1,2})?)?"
+    r"(?::(?:latest|e?\d{1,3}(?:\.\d)?b(?:-it)?(?:-(?:fp16|bf16|q[2-8](?:_[0-9kms]){1,2}))?))?",
+    re.ASCII | re.I,
+)
+
+
+def is_model_label(event: str, model: object, model_source: object) -> bool:
+    """仅模型请求可携带型号与来源。配置推断仅适用于未显式选型的 Codex。"""
+    if type(model) is not str or type(model_source) is not str:
+        return False
+    if event == "codex.requested":
+        return model_source in ("requested", "configured") and bool(_CODEX_MODEL.fullmatch(model))
+    return (
+        event == "gemma.requested"
+        and model_source == "requested"
+        and bool(_GEMMA_MODEL.fullmatch(model))
+    )
+
+
 # 只概括诉求，不能用于判断授权、角色或执行结果。
 _ACTIONS = {
     "讨论": ("讨论", "分析", "如何", "怎么", "为什么", "是否", "能否", "风险", "只读"),

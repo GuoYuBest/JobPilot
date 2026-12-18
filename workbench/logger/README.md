@@ -35,7 +35,7 @@ Get-Content -LiteralPath $log -Encoding UTF8 | ConvertFrom-Json |
 | --- | --- |
 | 意图匹配 | `intent.matched` 的 `intent` 和 `role` 给出意图和通过校验的候选角色。即使匹配成功，也可能在授权校验或前一角色处理时中断 |
 | Agent 生命周期 | 只根据 `agent.started` 的 `role` 确认实际调用。`agent.created` 和 `agent.reused` 只表示实例已准备好。多角色请求会先准备所有实例，再逐一调用 |
-| 模型 | `codex.requested` 的 `sandbox` 为请求的权限。`turn.completed` 记录 CLI 提供的 Token 用量。`model.completed` 和 `chain.completed` 分别给出模型与包含该模型的链耗时，两者有重叠 |
+| 模型 | `codex.requested` 和 `gemma.requested` 可带 `model` 与 `model_source`，前者还记录请求的 `sandbox`。`turn.completed` 记录已上报的 Token 用量。`model.completed` 和 `chain.completed` 分别给出模型与包含该模型的链耗时，两者有重叠 |
 | 工具 | `tool` 给出类型，`tool_name` 是可识别的工具名，`tool_action` 是可识别的命令操作。按请求、角色和可用的 `item_id` 对照 `tool.started`、`tool.completed`、`tool.failed`、`tool.unconfirmed`。部分工具只上报结束事件，结果未确认时不能推断成功 |
 | 失败原因 | 仅 `tool.failed` 记录 `failure_reason`。例如 `tool_name=uv`、`tool_action=uv run python -m pytest`、`failure_reason=权限不足`。按 [rg 退出码约定](https://github.com/BurntSushi/ripgrep/blob/master/crates/core/flags/doc/template.rg.1)，仅对明确的单条 `rg`、退出码 1、汇总输出确认为空且无错误信息的事件标记「检索无匹配」。沿用 CLI 事件解析和命令词表，LangChain 回调无法获知子命令退出原因。保留原始失败事件，证据不足时写入「原因未识别」，旧记录不补写 |
 | 执行监测 | 在监测台事件日志中筛选 `execution.silent` 可查看静默告警。等级为 WARNING，`elapsed_ms` 为本段静默时长，每段只记录一次。进程仍在观察中。`stream.failed` 表示执行通道故障，`turn.failed` 表示本轮执行失败 |
@@ -64,6 +64,7 @@ LangChain 的 `with_listeners` 与 `Run.latency` 继续提供调用记录和耗�
 - CLI 的程序名可能只有 `pwsh`。[命令标签](command_labels.py)复用标准库 `shlex`、`PureWindowsPath` 解析不超过 4096 字符的命令，识别常见 shell 包装、简单赋值、管道和连续命令。只在程序和子命令位置匹配固定词表，按顺序最多保留 3 个不同操作，例如「git status、rg、Get-Content」。`tool_name` 是首个可识别程序。复杂脚本可能只保留外壳名或工具类型。不会执行脚本，标签无法证明条件分支实际运行或其中哪一步出错。其他工具仅采信明确且一致的已知名称。
 - [失败分类](event_labels.py)在内存中先看明确的中断状态，再检查错误码和错误消息，命令类还检查标准错误和合并输出。每段最多查看末尾 4096 字符。按中英文特征归为权限、命令、路径、超时、依赖、语法、连接、测试、代码检查、补丁等类别。输出中出现相似文字可能导致误判。仅有退出码时不猜原因，分类也不影响执行、权限或重试规则。
 - Git 空白检查复用 `command_actions` 和「代码检查未通过」类别。仅在识别到 `git diff --check` 和带文件、行号的标准英文空白诊断时归类，仍保留失败事件。文件、行号和原文均不写入日志。LangChain 的 `on_tool_error` 拿不到 CLI 内部 Git 诊断，沿用本地正则白名单。见[失败原因测试](../../tests/test_codex_events.py)。
+- [型号标签](event_labels.py)仅接受受限的 GPT、Codex、o 系列及本机 Gemma 型号。`requested` 表示明确下发的型号，`configured` 只用于 Codex 本机配置预期。写入和监测读取均成对校验，遇到自定义别名、路径、自由文本和不匹配的来源则省略字段对。见[读写回归](../../tests/test_llm_logger.py)。
 - 不记录用户原话、历史原文、提示词、模型答复、思维链、原始命令、参数值、工具输出、变更路径、凭据和原始异常。写入端丢弃未通过校验的动态字段。
 
 使用 `run_development` 会自动初始化。直接调用 `get_router` 或 `get_agent` 的 Python 宿主可在启动时调用 `configure_llm_logging(get_development_settings().logging)`，在任务外层使用 `with request_context():`，退出时调用 `shutdown_llm_logging()`。日志函数从 `workbench.logger` 导入，配置入口从 `backend.config` 导入。

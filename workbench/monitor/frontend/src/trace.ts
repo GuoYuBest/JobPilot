@@ -4,6 +4,8 @@ export type LogEvent = {
   level: string
   event: string
   message: string
+  model?: string
+  model_source?: 'requested' | 'configured'
   entry?: 'chat' | 'manual'
   request_summary?: string
   role?: string

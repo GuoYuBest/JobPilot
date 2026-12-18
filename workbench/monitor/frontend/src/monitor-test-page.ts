@@ -166,6 +166,12 @@ export async function mountMonitor(t: TestContext, id: string) {
   return {
     page,
     browser,
+    async pushEvents(events: unknown[], append = false) {
+      const data = JSON.stringify({ events, skipped: 0, truncated: false, source: 'ready' })
+      await act(async () => {
+        stream.dispatchEvent(new MessageEvent(append ? 'append' : 'snapshot', { data }))
+      })
+    },
     async pushWorkflow(workflow: Workflow, initialize = false) {
       const event = {
         request_id: workflow.request_id, timestamp: new Date().toISOString(),

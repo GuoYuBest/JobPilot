@@ -4,7 +4,7 @@
 
 [Gemma 运行循环](gemma_agent.py)用 `ChatOllama` 的 `format` 限定每轮只能答复或选择一个已注册工具，复用现有角色工具的 JSON Schema、`IntentDecision` 和 `ExecutionReport`。原生 `bind_tools` 允许返回多次调用，无法替代逐次授权、预算及验证证据检查。分类禁用工具。每个角色最多四次工具调用，重复动作、预算不足、监测中断或未知结果立即停止。宿主独立指定测试文件或节点，全部验证通过才允许测试完成回执。工具结果只作资料，模型不能补授权。上下文按 UTF-8 字节保守估计，预留模板与生成空间，沿用工作台输入预算，不做隐式截断或远端摘要。
 
-每次推理使用独立的 `turn.completed` 记录实际输入和输出，缺少缓存指标时留空。监测台的 `gemma.requested` 标记模型来源。参见[入口及并发测试](../../tests/test_agent_runtime.py)。
+每次推理使用独立的 `turn.completed` 记录实际输入和输出，缺少缓存指标时留空。模型请求的[型号标签](../logger/README.md)取自本轮 Ollama 设置或 Codex 明确传入的模型，包括独立定位及预热。Codex 未指定模型时只读取 `configured_codex_model` 的配置预期，无法核实时留空，保持原命令和分派不变。LangChain 通用回调不能确定 CLI 的配置来源或服务端最终执行版本。参见[入口及并发测试](../../tests/test_agent_runtime.py)和[调用回归](../../tests/test_development.py)。
 
 [工作台目录](../README.md) · [本机辅助模型调用](query_features.py)和 [Codex 适配器](codex_model.py)
 

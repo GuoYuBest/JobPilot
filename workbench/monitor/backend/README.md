@@ -1,6 +1,6 @@
 # 本地监控 API
 
-模型来源由 `codex.requested` 或 `gemma.requested` 事件标明。两者共用 `turn.started`、`turn.completed` 和 `turn.failed`，监测接口仅提供固定标签和已核实的计量。
+仅 `codex.requested` 和 `gemma.requested` 可附带 [model 和 model_source](../../logger/event_labels.py)。`requested` 表示明确下发的型号，`configured` 表示 Codex 本机配置预期。两者均不能证明服务端最终执行版本。历史记录缺少字段、型号不可信或来源不匹配时省略字段对并保留事件。两种后端共用 `turn.started`、`turn.completed` 和 `turn.failed`。
 
 服务在[监测入口](../README.md)启动，仅供本机同源浏览器访问[开发日志](../../logger/README.md)、[前端构建产物](../frontend/README.md)和原任务。事件接口只读。人工决定交给[可信开发入口](../../workflow/README.md#原任务恢复)校验及调度，页面不能直接访问 CLI、模型、工具或数据库。
 
@@ -15,7 +15,7 @@
 
 [辅助接口](assist_api.py)只接收本机同源页面的请求。GET 和 POST 都需要唯一的 `Sec-Fetch-Site: same-origin`，不接受查询参数。POST 还需要同源 `Origin` 和 `Content-Type: application/json`。
 
-- `GET /api/assist` 仅返回 `{models}`，按任务列出配置生效的本机模型标识。读取配置不探测 Ollama，也不启动推理。
+- `GET /api/assist` 返回 `{models, agent_model?}`。`models` 按辅助任务列出配置，`agent_model` 单独读取工作台本机 Agent 的默认配置，仅返回符合日志白名单的 Gemma 型号。缺失时省略，当前配置不能证明历史调用或服务在线。读取配置不探测 Ollama，也不启动推理。
 - `POST /api/assist` 仅接收 `{task, text}`。支持 `intent` 意图初筛、`requirements` 需求整理、`summary` 上下文摘要、`logs` 日志摘录、`retrieval` 检索词提取和 `examples` 评测数据草稿。每次只整理用户提交的原文，不读取路径、不联网检索、不写题库、不授予执行权限或分派开发。
 - 正文限制为 1 至 4000 个 Unicode 字符，拒绝纯空白、空字符和无效编码。请求体上限为 64 KiB。成功返回 `{task, model, elapsed_ms, fields}`，其中 `fields` 是包含 `label` 与 `value` 的对象列表。结果仅供核对，接口不保存正文和结果，不自动重试。
 - 错误仅返回固定的 `detail`。400 表示带查询参数，403 表示非同源，413 表示请求过大，415 表示非 JSON，422 表示请求无效，409 表示辅助任务忙碌，502 表示模型输出无效，503 表示配置或服务不可用。

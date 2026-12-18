@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.config.settings import LlmSettings
 from backend.llm import LlmOutputError, LlmUnavailableError
 from workbench.monitor.assistance import Assistance, AssistanceBusyError
 from workbench.monitor.backend import assist_api
@@ -33,6 +34,7 @@ def generate(monkeypatch: pytest.MonkeyPatch) -> Mock:
 def config(monkeypatch: pytest.MonkeyPatch) -> Mock:
     mock = Mock(return_value=_MODELS)
     monkeypatch.setattr(assist_api, "get_assist_models", mock)
+    monkeypatch.setattr(assist_api, "get_local_llm", LlmSettings)
     return mock
 
 
@@ -50,6 +52,26 @@ def test_read_models_only(client: TestClient, generate: Mock, config: Mock, tmp_
     config.assert_called_once_with()
     generate.assert_not_called()
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [("gemma4:12b", "gemma4:12b"), ("local-private", None), ("gemma:cloud", None)],
+)
+def test_agent_config_is_separate_from_assist(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    generate: Mock,
+    name: str,
+    expected: str | None,
+) -> None:
+    settings = LlmSettings.model_validate({"model": name, "base_url": "http://127.0.0.1:11434"})
+    monkeypatch.setattr(assist_api, "get_local_llm", lambda: settings)
+    response = client.get(_PATH, headers=_HEADERS)
+    assert response.status_code == 200
+    assert response.json().get("agent_model") == expected
+    assert response.json()["models"] == _MODELS
+    generate.assert_not_called()
 
 
 def test_unverified_models_are_not_published(

@@ -163,8 +163,14 @@ def run_gemma(
     ):
         raise ModelInputError("无法核对本机 Agent 权限或阶段，已停止。")
     _guard(request_id)
-    log_event("gemma.requested", "请求调用本机 Gemma", role=role)
     model = get_local_llm().model_copy(update={"num_ctx": settings.gemma_num_ctx})
+    log_event(
+        "gemma.requested",
+        "请求调用本机 Gemma",
+        role=role,
+        model=model.model,
+        model_source="requested",
+    )
     history = list(messages)
     tools = None
     if role is None:

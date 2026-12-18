@@ -21,6 +21,7 @@ from workbench.logger import (
     request_context,
     shutdown_llm_logging,
 )
+from workbench.monitor.backend.monitor_events import MonitorEvent
 
 
 @pytest.fixture(autouse=True)
@@ -32,6 +33,47 @@ def _reset_logging() -> Iterator[None]:
 
 def _read_events(directory: Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in (directory / "llm.jsonl").read_text("utf-8").splitlines()]
+
+
+@pytest.mark.parametrize(
+    ("event", "model", "source", "allowed"),
+    [
+        ("codex.requested", "gpt-6.3-astra", "requested", True),
+        ("codex.requested", "gpt-5.3-codex", "configured", True),
+        ("gemma.requested", "gemma4:12b", "requested", True),
+        ("gemma.requested", "gemma4:12b-it-q4_K_M", "requested", True),
+        ("gemma.requested", "gemma4:12b", "configured", False),
+        ("codex.requested", "gemma4:12b", "requested", False),
+        ("codex.requested", "gpt-5-private", "requested", False),
+        ("codex.requested", "sk-private-sample", "configured", False),
+        ("codex.requested", "gpt-5", "private", False),
+        ("codex.requested", "gpt-5", None, False),
+        ("gemma.requested", "gemma4:12b-cloud", "requested", False),
+        ("gemma.requested", "gemma4:12b/private", "requested", False),
+        ("turn.completed", "gpt-5", "requested", False),
+    ],
+)
+def test_model_labels_are_verified_on_write_and_read(
+    tmp_path: Path,
+    event: str,
+    model: str,
+    source: str | None,
+    allowed: bool,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    with request_context("sample"):
+        log_event(event, "模拟事件", model=model, model_source=source)
+    [row] = _read_events(tmp_path)
+    raw = json.dumps(dict(row, model=model, model_source=source))
+    display = MonitorEvent.model_validate_json(raw).model_dump(exclude_none=True)
+    assert display["event"] == event
+    assert "private" not in capsys.readouterr().err
+    for data in (row, display):
+        if allowed:
+            assert (data["model"], data["model_source"]) == (model, source)
+        else:
+            assert "model" not in data and "model_source" not in data
 
 
 def test_concurrent_setup_and_level_change(

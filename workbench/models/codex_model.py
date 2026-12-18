@@ -626,9 +626,18 @@ class CodexChatModel(BaseChatModel):
                 command.extend(["--output-schema", str(schema)])
             if self.is_summarizer or usage:
                 _check_cancellation(request_id)
+            # 无显式参数时仅展示本机配置预期，不能据此更改命令、分派指标或用量。
+            display_model = model
+            if display_model is None:
+                try:
+                    display_model = configured_codex_model()
+                except (OSError, ValueError, RuntimeError):
+                    display_model = None
             log_event(
                 "codex.requested",
                 "请求调用 Codex CLI",
+                model=display_model,
+                model_source="requested" if model is not None else "configured",
                 stage=None if self.is_summarizer else ("agent" if role else "intent"),
                 role=role,
                 sandbox=sandbox,

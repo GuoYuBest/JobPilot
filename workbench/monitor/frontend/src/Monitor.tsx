@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react'
 import { History } from './History'
+import { ModelBadge } from './ModelBadge'
 import { currentPage, MainNavigation, PlannedPanel, SectionNavigation, SettingsLink } from './Navigation'
 import { usePlanDetails } from './PlanDetails'
 import { executionFlow } from './execution-flow'
@@ -243,7 +244,8 @@ export function Monitor() {
         <b>JobPilot</b>
         <span className="divider" />
         <MainNavigation page={page} monitorHref={monitorHref} />
-        <div className={'connection ' + connection} aria-live="polite">
+        <ModelBadge trace={monitoring ? trace : traces[0]} connection={connection} />
+        <div className={'connection ' + connection} aria-live="polite" title="监测台与日志服务的连接状态">
           <i />
           {connectionLabels[connection]}
         </div>

@@ -123,9 +123,15 @@ def run_code_map(
             envelope_chars=0,
             schema_chars=len(render_output_schema(schema)),
         )
-        log_event("codex.requested", "工作台代码定位", sandbox="read-only")
         meter = start_meter("warmup", prompt, parts=parts)
         session = _CodeMapSession(isolated, root, prompt.encode(), CodexEvents(None), meter)
+        log_event(
+            "codex.requested",
+            "工作台代码定位",
+            sandbox="read-only",
+            model=session.model,
+            model_source="requested",
+        )
         run_confirmation(session, env, schema, timeout=timeout)
         return session.reply
     except (
@@ -161,6 +167,14 @@ def confirm_parent(
         shared,
     )
     parent.resume_source = True
+    if source.warm:
+        log_event(
+            "codex.requested",
+            "工作台公共资料预热",
+            sandbox="read-only",
+            model=parent.model,
+            model_source="requested",
+        )
     prepare_fork(parent, warning_seconds=10, timeout=min(20, timeout))
     path = parent.history_path
     if not path:
@@ -205,7 +219,6 @@ def warm_workbench(
         envelope_chars=len(shared) - root_chars - instruction_chars,
         schema_chars=len(render_output_schema(Ack)),
     )
-    log_event("codex.requested", "工作台公共资料预热", sandbox="read-only")
     meter = start_meter("warmup", shared + _CONFIRM, parts=parts)
     try:
         confirm_parent(

@@ -1261,6 +1261,33 @@ def test_model_overrides_do_not_grant_writes(
     _assert_permissions(cli, ["read-only"] * 3)
 
 
+@pytest.mark.parametrize("configured", ["gpt-5.3-codex", None])
+def test_model_label_matches_explicit_or_default_without_changing_command(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, configured: str | None
+) -> None:
+    settings = DevelopmentSettings(
+        enabled=True, role_model="gpt-6.3-astra", logging=DevelopmentLogSettings(directory=tmp_path)
+    )
+    monkeypatch.setattr("backend.config._development", settings)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    if configured:
+        (tmp_path / "config.toml").write_text(
+            f'model="gpt-5"\nprofile="example"\n[profiles.example]\nmodel="{configured}"',
+            encoding="utf8",
+        )
+    _set_replies(cli, _decision("discussion", Role.BACKEND_DEVELOPER), "分析")
+    assert run_development("讨论接口").message == "分析"
+    first, second = cli.call_args_list
+    assert "--model" not in first.args[0] and "gpt-6.3-astra" in second.args[0]
+    rows = (tmp_path / "llm.jsonl").read_text(encoding="utf8").splitlines()
+    intent, role = [
+        event for row in rows if (event := json.loads(row))["event"] == "codex.requested"
+    ]
+    assert intent.get("model") == configured
+    assert intent.get("model_source") == ("configured" if configured else None)
+    assert role["model"] == "gpt-6.3-astra" and role["model_source"] == "requested"
+
+
 def test_unmatched_request_never_reaches_worker(cli: Mock) -> None:
     _set_replies(cli, _decision("unsupported"))
     result = run_development("请设计品牌 Logo", execute=True)

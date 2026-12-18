@@ -263,9 +263,6 @@ header strong {
   color: var(--muted);
 }
 @media (max-width: 1200px) {
-  .monitor-tabs {
-    gap: 12px;
-  }
   .monitor-tabs a {
     font-size: 14px;
   }
@@ -273,26 +270,68 @@ header strong {
     gap: 6px;
   }
 }
-@media (max-width: 1110px) {
+.divider {
+  margin: 0 9px;
+  border-left: 1px solid var(--line);
+  height: 21px;
+}
+.model-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 260px;
+  margin-left: auto;
+  margin-right: 9px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: var(--accent);
+  color: var(--primary);
+  font-size: 13px;
+  line-height: 20px;
+}
+.model-badge span {
+  color: var(--sub);
+  font-size: 12px;
+}
+.model-badge strong {
+  min-width: 0;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.model-badge.unknown {
+  background: var(--soft);
+  color: var(--sub);
+}
+@media (max-width: 1370px) {
+  .monitor-tabs {
+    gap: 12px;
+  }
+  .model-badge {
+    margin-right: 4px;
+    gap: 5px;
+    padding-inline: 7px;
+  }
+}
+@media (max-width: 1250px) {
   .monitor-tabs a svg {
     display: none;
   }
 }
-@media (max-width: 960px) {
+@media (max-width: 1110px) {
   header .outline span {
     display: none;
   }
   .monitor-tabs {
     overflow-x: auto;
   }
-}
-.divider {
-  margin: 0 9px;
-  border-left: 1px solid var(--line);
-  height: 21px;
+  .model-badge {
+    flex-shrink: 0;
+    max-width: 185px;
+  }
 }
 .connection {
-  margin-left: auto;
   font-size: 13px;
   gap: 9px;
   color: var(--sub);

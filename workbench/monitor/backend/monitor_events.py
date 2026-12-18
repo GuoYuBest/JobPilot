@@ -1,6 +1,6 @@
 """浏览器可见的事件契约，拒绝未经确认的事件类型和自由文本。"""
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, override
 
 from pydantic import (
     AwareDatetime,
@@ -13,6 +13,7 @@ from pydantic import (
 )
 
 from workbench.agents import Role
+from workbench.logger.event_labels import is_model_label
 from workbench.logger.llm_log import ITEM_ID_PATTERN, REQUEST_ID_PATTERN, is_event_label
 from workbench.logger.workflow_progress import WorkflowProgress
 
@@ -111,6 +112,8 @@ class MonitorEvent(BaseModel):
     request_id: str = Field(pattern=f"^{REQUEST_ID_PATTERN.pattern}$")
     level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
     event: str
+    model: str | None = None
+    model_source: Literal["requested", "configured"] | None = None
     progress: WorkflowProgress[Role] | None = Field(default=None, exclude=True)
     entry: str | None = None
     build_id: str | None = None
@@ -135,6 +138,24 @@ class MonitorEvent(BaseModel):
     cache_write_input_tokens: Counter | None = None
     output_tokens: Counter | None = None
     reasoning_output_tokens: Counter | None = None
+
+    @field_validator("model", "model_source", mode="before")
+    @classmethod
+    def filter_model_label(cls, value: object, info: ValidationInfo) -> str | None:
+        if type(value) is not str:
+            return None
+        if info.field_name == "model_source" and value not in ("requested", "configured"):
+            return None
+        return value
+
+    @override
+    def model_post_init(self, context: object) -> None:
+        # 旧日志可能含同名的自由文本。仅在构造时清除不可信字段对，保留可靠事件和指标。
+        if (self.model is not None or self.model_source is not None) and not is_model_label(
+            self.event, self.model, self.model_source
+        ):
+            object.__setattr__(self, "model", None)
+            object.__setattr__(self, "model_source", None)
 
     @field_validator("event")
     @classmethod
