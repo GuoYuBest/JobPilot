@@ -12,8 +12,9 @@ from workbench.agents import Role
 from workbench.context.source_context import build_source_context
 from workbench.models.gemma import GemmaSession
 from workbench.retrieval import CodeRetriever, RetrievalRequest
-from workbench.retrieval.project_ranking import retrieval_session
+from workbench.retrieval.project_ranking import _words, retrieval_session
 from workbench.retrieval.query import can_discover
+from workbench.retrieval.search import search
 from workbench.tools import retrieval_scope
 
 _SOURCE = {
@@ -50,6 +51,24 @@ def test_scope_budget_and_exact_symbol() -> None:
         assert partial.needs_codex and partial.missing == ("caller", "test")
         incomplete = retriever.retrieve(_request("定位 charge 和 nonexistent_method 两个函数"))
         assert incomplete.status == "partial" and "definition" in incomplete.missing
+
+
+def test_lexical_index_is_lazy_and_fallback_reuses_only_current_search() -> None:
+    with (
+        patch("workbench.retrieval.index._words", wraps=_words) as words,
+        patch("workbench.models.gemma.extract_features", return_value=()),
+        patch("workbench.models.gemma.select_candidates", side_effect=RuntimeError),
+    ):
+        engine = CodeRetriever(_SOURCE)
+        assert engine.retrieve(_request("定位 charge 函数")).status == "found"
+        # 精确查找只需给测试线索排序，不给所有定义的正文分词。
+        assert not any("def charge" in call.args[0] for call in words.call_args_list)
+        with patch("workbench.retrieval.retriever.search", wraps=search) as lookup:
+            for count in (1, 2):
+                result = engine.retrieve(_request("定位 cards 扣款登记的实现"))
+                assert result.status == "found" and result.model_failures == 1
+                assert result.model_calls == 2 and lookup.call_count == count
+        assert sum("def charge" in call.args[0] for call in words.call_args_list) == 1
 
 
 def test_selection_and_fallback() -> None:
@@ -157,7 +176,10 @@ def test_role_evidence_and_change_hints_are_request_local(tmp_path: Path) -> Non
             assert max(map(len, (manager, developer, test, review))) <= 1800
             other = build_source_context(tmp_path / "other", "review", role=Role.CODE_REVIEWER)
             assert "较开发前快照" not in other
-        with retrieval_session("定位 charge 方法", "static"):
+        with (
+            retrieval_session("定位 charge 方法", "static"),
+            patch("workbench.context.source_context._line_digests", side_effect=AssertionError),
+        ):
             fresh = build_source_context(tmp_path, "review", role=Role.CODE_REVIEWER)
             assert "较开发前快照" not in fresh
         assert "normalize" not in str(log.call_args_list)

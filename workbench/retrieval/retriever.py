@@ -3,6 +3,7 @@
 import re
 import sqlite3
 from dataclasses import replace
+from functools import cache
 from time import perf_counter
 
 from workbench.models.gemma import GemmaSession
@@ -143,23 +144,29 @@ class CodeRetriever:
         task = request.task
         if not request.use_gemma or route_mentions(task):
             return search(self._index, task, ())
+
+        @cache
+        def lookup(terms: tuple[str, ...]) -> tuple[list[Symbol], bool]:
+            """只在本次定位内复用同一组检索词的结果，不缓存模型调用或异常。"""
+            return search(self._index, task, terms)
+
         # 唯一精确符号无须推理；同名目标由当前角色核对，不让模型消除歧义。
         names = set(_IDENTIFIER.findall(task))
         if names:
-            pool, ambiguous = search(self._index, task, ())
+            pool, ambiguous = lookup(())
             if ambiguous or (len(pool) == 1 and _named(pool[0], names)):
                 return pool, ambiguous
         try:
             terms = session.keywords(task)
         except (ValueError, RuntimeError):
-            return search(self._index, task, ())
-        pool, ambiguous = search(self._index, task, terms)
+            return lookup(())
+        pool, ambiguous = lookup(terms)
         if not pool or ambiguous:
             return pool, ambiguous
         try:
             return select_definitions(session, task, pool), False
         except (ValueError, RuntimeError):
-            return search(self._index, task, ())
+            return lookup(())
 
 
 def _named(symbol: Symbol, names: set[str]) -> bool:

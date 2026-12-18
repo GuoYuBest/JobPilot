@@ -70,6 +70,12 @@ print(router.route("请设计一个品牌 Logo").message)
 
 ### 项目经理分派
 
+离线回归用 `uv run --locked pytest tests/test_development.py tests/test_dispatch_context.py tests/test_dispatch_monitor.py tests/test_reasoning_config.py workbench/tests/test_retriever.py -k "not swe and not evaluation"`。模拟角色绑定、档位与位置选择、契约模式隔离、监测中断和检索回退。
+
+[角色调度](role_dispatch.py)按请求管理角色绑定和回执。路由器仍提前核对全部候选的能力和模型配置。可选开发角色只在计划选中后绑定，执行首项前核对所有选中角色。未选中的候选不会创建 Agent。单项和多项计划共用确认步骤，恢复直接使用原计划。
+
+角色调用前先把当前版本标为未确认。正常返回、回执无效和追溯中断都将当次可核实的计量与处理结果一并保存，不单独推进版本。LangChain 的 `create_agent` 和 `set_config_context` 继续负责调用及权限隔离。回调无法替代任务库的版本检查和取消处理。只对固定 Pydantic 契约用标准库 `lru_cache` 按模型类和生成模式复用 [JSON 结构](output_schema.py)，不缓存角色输入或答复。
+
 识别阶段的 `targets[].optional` 仅用于范围明确、参与必要性待核实的开发角色，缺省为必需。同一角色重复出现时必需优先。项目经理从核准候选中选择，只有带[调度方案](dispatch.py)的计划可省去可选开发角色，必须保留至少一个开发角色及全部验收要求。仅测试的请求不得增加开发人员。恢复和交付复用同一校验。
 
 - 单项建议在 `single_delivery.dispatch` 返回方案，开发、独立测试、只读审查编号依次为 1、2、0。另行拆分时方案放在 `tasks` 同级，按原数组编号逐项安排，有开发时另给审查编号 0。旧快照缺失方案时按原角色和档位继续。

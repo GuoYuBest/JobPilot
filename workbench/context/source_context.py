@@ -30,6 +30,10 @@ _ROLE_FOCUS = {
 }
 
 
+def _line_digests(symbol: Symbol) -> tuple[bytes, ...]:
+    return tuple(sha256(line.encode()).digest() for line in symbol.code.split("\n"))
+
+
 def _change_hints(
     root: Path, phase: str | None, role: Role | None, symbols: list[Symbol]
 ) -> dict[str, tuple[int, str]]:
@@ -49,13 +53,15 @@ def _change_hints(
             if symbol.end - symbol.start >= 1024:
                 continue
             key = (str(root), symbol.name)
-            lines = tuple(sha256(line.encode()).digest() for line in symbol.code.split("\n"))
             if is_baseline:
-                if len(ranking.initial_lines) < 16:
-                    ranking.initial_lines.setdefault(key, (symbol.start, lines))
+                if key not in ranking.initial_lines and len(ranking.initial_lines) < 16:
+                    ranking.initial_lines[key] = symbol.start, _line_digests(symbol)
                 continue
             previous = ranking.initial_lines.get(key)
-            if not previous or previous[1] == lines:
+            if not previous:
+                continue
+            lines = _line_digests(symbol)
+            if previous[1] == lines:
                 continue
             edits = [
                 (i, j, a, b)

@@ -1,6 +1,7 @@
 """为意图识别和角色回执生成紧凑的 Pydantic 契约。"""
 
 import json
+from functools import lru_cache
 from typing import override
 
 from pydantic import BaseModel
@@ -13,6 +14,7 @@ class _OutputSchema(GenerateJsonSchema):
         return False
 
 
+@lru_cache(maxsize=16)
 def render_output_schema(
     contract: type[BaseModel], *, mode: JsonSchemaMode = "serialization"
 ) -> str:

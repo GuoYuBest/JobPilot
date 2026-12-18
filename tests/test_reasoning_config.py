@@ -1,11 +1,12 @@
 """只检查本地配置和模拟传输层收到的参数，不启动模型。"""
 
+import json
 import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage, get_buffer_string
 from langchain_core.runnables.config import set_config_context
 from pydantic import ValidationError
 
@@ -81,7 +82,12 @@ def test_role_command_and_metrics(
         HumanMessage(content="虚构请求"),
     ]
 
+    contracts: list[str] = []
+
     def simulate_reply(command: list[str], **kwargs: object) -> None:
+        if "--output-schema" in command:
+            schema = Path(command[command.index("--output-schema") + 1])
+            contracts.append(json.loads(schema.read_text(encoding="utf-8"))["title"])
         output = Path(command[command.index("--output-last-message") + 1])
         output.write_text("模拟答复", encoding="utf-8")
 
@@ -94,6 +100,9 @@ def test_role_command_and_metrics(
             patch("workbench.models.codex_model.subprocess.run") as run,
             patch("workbench.models.codex_model.run_execution") as execute,
             patch("workbench.models.codex_model.run_metered") as standard,
+            patch(
+                "workbench.models.codex_model.get_buffer_string", wraps=get_buffer_string
+            ) as render,
             set_config_context(
                 {
                     "configurable": {
@@ -118,10 +127,25 @@ def test_role_command_and_metrics(
         shutdown_llm_logging()
     assert command[command.index("--model") + 1] == expected_model
     assert "untrusted" not in command
+    expected_contract = {
+        "document": "RequirementAnalysis",
+        "breakdown": "TaskBreakdown",
+        "review": "ReviewReport",
+        "test": "IndependentTestReport",
+        "task": "ExecutionReport",
+        "repair": "ExecutionReport",
+    }
+    assert contracts == (
+        [expected_contract[phase]]
+        if phase and (granted or phase in ("document", "breakdown", "review"))
+        else []
+    )
     flags = [item for item in command if item.startswith("model_reasoning_effort=")]
     assert flags == ([f'model_reasoning_effort="{expected_effort}"'] if expected_effort else [])
     if settings.standard_tools:
         assert "虚构片段" in prompt
+        # 未启用预算时，未经增补的完整消息只序列化一次。
+        assert sum(len(call.args[0]) == 3 for call in render.call_args_list) == 1
     assert metrics == {
         "model": expected_model,
         "effort": expected_effort,

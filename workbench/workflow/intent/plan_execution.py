@@ -10,9 +10,9 @@ from workbench.logger import is_request_tracked, log_event
 from workbench.logger.workflow_progress import Note
 
 from .development_flow import DevelopmentFlow
-from .dispatch import DispatchRun
 from .execution_report import CodeLocation, DevelopmentHandoff, ExecutionReport
-from .task_state import RepairBatch, TaskRecorder, TaskState
+from .role_dispatch import Report, RoleDispatch, Step, read_report
+from .task_state import RepairBatch, TaskState
 from .work_plan import (
     DEVELOPERS,
     MAX_REPAIR_ROUNDS,
@@ -22,59 +22,7 @@ from .work_plan import (
     TaskBreakdown,
 )
 
-type Step = Literal["task", "test", "repair", "review"]
-type Report = ExecutionReport | ReviewReport
 type Stop = tuple[Literal["error", "unavailable", "clarify"], str]
-
-
-def read_report(
-    reply: str, role: Role, step: Step = "task", plan: TaskBreakdown | None = None
-) -> Report | None:
-    """只有独立测试和只读审查接受结构化缺陷，普通失败一律停止。"""
-    report: Report
-    try:
-        if step in ("test", "review"):
-            if plan is None:
-                raise ValueError("验证缺少原计划")
-            schema = IndependentTestReport if step == "test" else ReviewReport
-            report = schema.model_validate_json(reply)
-            report.repair_ids(plan)
-        else:
-            report = ExecutionReport.model_validate_json(reply)
-            if role in DEVELOPERS and report.status == "completed":
-                if not report.handoff or not report.handoff.passed:
-                    raise ValueError("开发完成须提交已通过的针对性自检依据")
-                if step == "repair" and not report.handoff.root_cause:
-                    raise ValueError("修复完成须说明缺陷根因")
-    except ValueError:
-        log_event(
-            "agent.review.invalid" if step == "review" else "execution.invalid",
-            "角色回执或缺陷归属无效",
-            role=role,
-            level=logging.ERROR,
-            exc_info=True,
-        )
-        return None
-    if report.status == "defects":
-        log_event("agent.defects", "已确认代码缺陷", role=role, level=logging.WARNING)
-    elif step == "review" and report.status != "completed":
-        log_event(
-            "agent.review.blocked" if report.status == "blocked" else "agent.review.failed",
-            "只读审查未完成",
-            role=role,
-            level=logging.WARNING if report.status == "blocked" else logging.ERROR,
-        )
-    else:
-        log_event(
-            "execution.report",
-            "角色执行回执",
-            role=role,
-            status=report.status,
-            level={"completed": logging.INFO, "blocked": logging.WARNING, "failed": logging.ERROR}[
-                report.status
-            ],
-        )
-    return report
 
 
 def _saved_reports(state: TaskState, plan: TaskBreakdown) -> Iterator[tuple[int | None, Report]]:
@@ -324,15 +272,13 @@ def _changes(
 
 
 def run_plan(
-    state: TaskState,
-    plan: TaskBreakdown,
+    dispatch: RoleDispatch,
     flow: DevelopmentFlow,
-    recorder: TaskRecorder | None,
-    invoke: Callable[[Role, Step, dict[str, object], TaskState], str],
     collect: Callable[[int | None, Report], None],
-    request_id: str,
-    runs: list[DispatchRun],
 ) -> Stop | None:
+    state = dispatch.state
+    plan = state.breakdown
+    assert plan is not None
     for number, prior in _saved_reports(state, plan):
         collect(number, prior)
     while state.phase != "delivery":
@@ -342,33 +288,22 @@ def run_plan(
             flow.start_review()
         else:
             flow.start_task(number)
-        reply = invoke(role, step, material, state)
+        reply = dispatch.invoke(role, step, material)
         report = read_report(reply, role, step, plan)
         if report is None:
-            if recorder:
-                recorder.save(
-                    status="unconfirmed", stop_reason="invalid_receipt", dispatch_runs=tuple(runs)
-                )
+            dispatch.save(status="unconfirmed", stop_reason="invalid_receipt")
             flow.stop("failed", Note.INVALID)
             return "error", "缺陷归属、执行回执、自检或复用依据无效。请核查已有改动，勿自动重试。"
         collect(number, report)
-        changes = _changes(state, plan, step, report)
-        changes["dispatch_runs"] = tuple(runs)
-        if not is_request_tracked(request_id):
+        if not is_request_tracked(dispatch.request_id):
             log_event("request.tracking.failed", "执行期间监测中断", level=logging.ERROR)
-            if recorder:
-                recorder.save(
-                    status="unconfirmed",
-                    stop_reason="monitor_interrupted",
-                    interrupted_report=report,
-                    dispatch_runs=tuple(runs),
-                )
+            dispatch.save(
+                status="unconfirmed", stop_reason="monitor_interrupted", interrupted_report=report
+            )
             return "error", "监测中断，执行结果未确认，勿自动重试。"
-        if recorder:
-            recorder.save(**changes)
-            state = recorder.state
-        else:
-            state = state.model_copy(update=changes)
+        changes = _changes(state, plan, step, report)
+        dispatch.save(**changes)
+        state = dispatch.state
         if "repair_rounds" in changes:
             log_event("agent.repair.completed", "本轮修复回执已收齐，待重新验证", role=role)
         if (

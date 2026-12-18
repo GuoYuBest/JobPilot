@@ -1,0 +1,184 @@
+"""单次请求内绑定角色、核对执行权限，并把调用计量和回执写入同一版本。"""
+
+import logging
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Literal
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, HumanMessage
+
+from workbench.agents import Role
+from workbench.agents.role_agents import RoleAgent, RolePhase, get_agent, invoke_role
+from workbench.context.project_context import ProjectContext
+from workbench.logger import is_request_tracked, log_event
+from workbench.tools.tool_cache import read_counts
+
+from .dispatch import DispatchRun
+from .execution_report import ExecutionReport
+from .intent_recognition import IntentDecision
+from .task_state import ReceiptTrackingError, TaskRecorder, TaskState
+from .work_plan import DEVELOPERS, IndependentTestReport, ReviewReport, TaskBreakdown
+
+type Step = Literal["task", "test", "repair", "review"]
+type Report = ExecutionReport | ReviewReport
+
+
+def read_report(
+    reply: str, role: Role, step: Step = "task", plan: TaskBreakdown | None = None
+) -> Report | None:
+    """只有独立测试和只读审查接受结构化缺陷，普通失败一律停止。"""
+    report: Report
+    try:
+        if step in ("test", "review"):
+            if plan is None:
+                raise ValueError("验证缺少原计划")
+            schema = IndependentTestReport if step == "test" else ReviewReport
+            report = schema.model_validate_json(reply)
+            report.repair_ids(plan)
+        else:
+            report = ExecutionReport.model_validate_json(reply)
+            if role in DEVELOPERS and report.status == "completed":
+                if not report.handoff or not report.handoff.passed:
+                    raise ValueError("开发完成须提交已通过的针对性自检依据")
+                if step == "repair" and not report.handoff.root_cause:
+                    raise ValueError("修复完成须说明缺陷根因")
+    except ValueError:
+        log_event(
+            "agent.review.invalid" if step == "review" else "execution.invalid",
+            "角色回执或缺陷归属无效",
+            role=role,
+            level=logging.ERROR,
+            exc_info=True,
+        )
+        return None
+    if report.status == "defects":
+        log_event("agent.defects", "已确认代码缺陷", role=role, level=logging.WARNING)
+    elif step == "review" and report.status != "completed":
+        log_event(
+            "agent.review.blocked" if report.status == "blocked" else "agent.review.failed",
+            "只读审查未完成",
+            role=role,
+            level=logging.WARNING if report.status == "blocked" else logging.ERROR,
+        )
+    else:
+        log_event(
+            "execution.report",
+            "角色执行回执",
+            role=role,
+            status=report.status,
+            level={"completed": logging.INFO, "blocked": logging.WARNING, "failed": logging.ERROR}[
+                report.status
+            ],
+        )
+    return report
+
+
+@dataclass(kw_only=True, repr=False)
+class RoleDispatch:
+    """每个请求独占。调用前先占用版本，返回后只随本步结果推进。"""
+
+    decision: IntentDecision
+    roles: tuple[Role, ...]
+    request_id: str
+    models: Mapping[Role, BaseChatModel]
+    text: str
+    history: Sequence[HumanMessage | AIMessage]
+    context: ProjectContext | None
+    recorder: TaskRecorder | None
+    prepare_only: bool
+    state: TaskState = field(init=False)
+    optional: frozenset[Role] = field(init=False)
+    has_started_execution: bool = field(init=False)
+    _agents: dict[Role, RoleAgent] = field(init=False, default_factory=dict)
+    _pending: DispatchRun | None = field(init=False, default=None)
+
+    def __post_init__(self) -> None:
+        decision = self.decision if self.decision.intent == "execution" else None
+        self.optional = self.decision.optional_developers
+        self.state = self.recorder.state if self.recorder else TaskState(decision=decision)
+        self.has_started_execution = bool(self.state.reports)
+
+    def bind(self, roles: Iterable[Role]) -> None:
+        """首次执行前一次核对全部选中角色，避免半途才发现模型绑定冲突。"""
+        for role in roles:
+            if role not in self._agents:
+                self._agents[role] = get_agent(role, self.models[role])
+
+    def save(self, **changes: object) -> None:
+        """正常、无效和中断回执共用一个落盘点。无记录器时也推进同一个任务状态。"""
+        if self._pending is not None:
+            changes["dispatch_runs"] = (*self.state.dispatch_runs, self._pending)
+        if self.recorder:
+            self.recorder.save(**changes)
+            self.state = self.recorder.state
+        else:
+            self.state = TaskState.model_validate({**dict(self.state), **changes})
+        self._pending = None
+
+    def invoke(
+        self,
+        role: Role,
+        phase: RolePhase | None = None,
+        material: dict[str, object] | None = None,
+    ) -> str:
+        execution = self.decision.intent == "execution"
+        if execution and not is_request_tracked(self.request_id):
+            log_event("request.tracking.failed", "调用前监测中断", level=logging.ERROR)
+            raise RuntimeError("无法核对执行监测")
+        can_execute = (
+            execution
+            and not self.prepare_only
+            and role in self.roles
+            and phase in (None, "task", "test", "repair")
+        )
+        number = self.state.task_id
+        plan = self.state.breakdown
+        effort = prior = None
+        if plan and plan.dispatch:
+            repairs = 0
+            if phase == "repair":
+                repairs = sum(number in b.finding.repair_ids(plan) for b in self.state.batches)
+                prior = next(
+                    (r.effort for r in reversed(self.state.dispatch_runs) if r.task_id == number),
+                    None,
+                )
+            effort = plan.dispatch.requested_effort(number, repairs)
+
+        if self.recorder:
+            self.recorder.save(status="unconfirmed")
+        self.has_started_execution |= can_execute
+        metrics: dict[str, object] = {}
+        before = read_counts() if phase else None
+        interrupted = None
+        try:
+            reply = invoke_role(
+                self._agents[role],
+                text=self.text,
+                history=self.history,
+                material=material,
+                context=self.context,
+                request_id=self.request_id,
+                phase=phase,
+                execution_role=role if can_execute else None,
+                effort=effort,
+                metrics=metrics,
+            )
+        except ReceiptTrackingError as error:
+            # 只有已返回的答复可计量。追溯失败时仍核实回执，但绝不推进任务。
+            interrupted = error
+            reply = error.reply
+        if phase:
+            self._pending = DispatchRun.from_metrics(
+                role, phase, number, metrics, before, read_counts(), prior
+            )
+        if interrupted:
+            if self.recorder and phase in ("task", "test", "repair", "review"):
+                receipt = read_report(reply, role, phase, plan)
+                self.save(
+                    status="unconfirmed",
+                    stop_reason="monitor_interrupted" if receipt else "invalid_receipt",
+                    interrupted_report=receipt,
+                )
+            raise interrupted
+        return reply

@@ -270,6 +270,17 @@ def test_cli_schema_preserves_contract_and_field_named_title(contract: type[Base
     assert json.loads(compact) == expected
 
 
+def test_output_schema_reuses_fixed_contract_only_in_the_same_mode() -> None:
+    with patch.object(
+        RequirementAnalysis, "model_json_schema", wraps=RequirementAnalysis.model_json_schema
+    ) as generate:
+        render_output_schema.cache_clear()
+        compact = render_output_schema(RequirementAnalysis)
+        assert compact == render_output_schema(RequirementAnalysis)
+        assert compact != render_output_schema(RequirementAnalysis, mode="validation")
+        assert generate.call_count == 2
+
+
 @pytest.mark.parametrize("contract", [IndependentTestReport, ReviewReport, ExecutionReport])
 def test_gate_schemas_require_all_cli_fields(
     contract: type[ReviewReport | ExecutionReport],
@@ -3128,6 +3139,9 @@ def test_dispatch_selects_optional_roles_locations_and_repair_effort(
         ("review", "high", False),
     ]
     assert all(run.role != frontend for run in runs)
+    update = EventFeed(tmp_path).read()
+    assert update and not update[2].skipped
+    assert frontend not in {e.role for e in update[2].events if e.event == "agent.created"}
     for run, call in zip(runs, cli.call_args_list[1:], strict=True):
         prompt = call.kwargs["input"].decode()
         assert run.context_chars == len(prompt)
@@ -3139,6 +3153,44 @@ def test_dispatch_selects_optional_roles_locations_and_repair_effort(
         assert ("src/filter.py" in prompt) == (run.role == backend)
         assert ("tests/example.py" in prompt) == (run.role != backend)
     assert "private-plan" not in (tmp_path / "llm.jsonl").read_text("utf8")
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_dispatch_binds_selected_optional_agents_before_any_write(
+    cli: Mock, conflict: bool
+) -> None:
+    from workbench.agents.role_agents import get_agent
+
+    backend, frontend = Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER
+    decision = json.loads(_decision("execution", backend, frontend))
+    decision["targets"][1]["optional"] = True
+    plan = json.loads(
+        _development_plan(_BACKEND_TASK, {**_BACKEND_TASK, "role": frontend, "title": "筛选列表"})
+    )
+    plan["dispatch"] = _dispatch(1, 2, 3, 0, strategy="serial")
+    if conflict:
+        get_agent(frontend, CodexChatModel(settings=get_development_settings(), role=frontend))
+    _set_replies(
+        cli,
+        json.dumps(decision),
+        json.dumps(_DOCUMENT),
+        json.dumps(plan),
+        _completed("接口"),
+        _completed("页面"),
+        _PASSED,
+        _AUDIT,
+    )
+    result = run_development(ChatRequest(text="按城市筛选并展示岗位"), execute=True)
+    if conflict:
+        assert result.status == "error"
+        _assert_permissions(cli, ["read-only"] * 3)
+    else:
+        assert result.status == "routed" and result.request_id
+        task = get_development_task(result.request_id)
+        assert task and [run.role for run in task.state.dispatch_runs if run.phase == "task"] == [
+            backend,
+            frontend,
+        ]
 
 
 def test_dispatch_enforces_dependencies_scope_and_risk() -> None:

@@ -3,6 +3,7 @@
 import ast
 from collections import Counter, defaultdict
 from dataclasses import replace
+from functools import cached_property
 
 from workbench.retrieval.code_index import Symbol, parse_symbols
 from workbench.retrieval.project_ranking import _words
@@ -83,15 +84,19 @@ class SourceIndex:
                 self._tests.add(key)
             else:
                 self.definitions.append(symbol)
-        self.terms = [
-            _words("\n".join((item.name, item.code, *self.routes.endpoints.get(item.name, ()))))
-            for item in self.definitions
-        ]
         self._incoming: dict[str, list[Symbol]] = defaultdict(list)
         for item in self.symbols.values():
             for target in item.refs:
                 if target in self.symbols:
                     self._incoming[target].append(item)
+
+    @cached_property
+    def terms(self) -> list[set[str]]:
+        """仅词项检索需要全量分词。精确符号和路由命中直接使用已有绑定。"""
+        return [
+            _words("\n".join((item.name, item.code, *self.routes.endpoints.get(item.name, ()))))
+            for item in self.definitions
+        ]
 
     def _connect_frontend(self, ts: TypeScriptIndex) -> None:
         """只把可唯一确认的 HTTP 方法和路径作为调用，其他候选留给角色核实。"""

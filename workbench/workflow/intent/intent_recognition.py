@@ -14,6 +14,7 @@ from workbench.agents import ROLE_REGISTRY, Role
 from workbench.logger import log_chain_end, log_chain_start
 
 from .output_schema import render_output_schema
+from .work_plan import DEVELOPERS
 
 type Intent = Literal["discussion", "draft", "execution", "clarify", "unsupported"]
 
@@ -41,12 +42,9 @@ class IntentDecision(BaseModel):
         """仅允许收窄明确标注的候选开发角色。重复建议中必需项优先。"""
         if self.intent != "execution":
             return frozenset()
-        required = {target.role for target in self.targets if not target.optional}
-        return frozenset(
-            role
-            for role in (Role.FRONTEND_DEVELOPER, Role.BACKEND_DEVELOPER)
-            if role not in required and any(target.role == role for target in self.targets)
-        )
+        optional = {target.role for target in self.targets if target.optional}
+        optional.difference_update(target.role for target in self.targets if not target.optional)
+        return frozenset(role for role in DEVELOPERS if role in optional)
 
 
 _INSTRUCTIONS = """你负责软件开发请求的意图识别。只分类，不回答任务，不执行操作。

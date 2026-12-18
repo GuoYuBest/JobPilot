@@ -1,6 +1,6 @@
 # 测试与验收
 
-[调度集成](test_development.py)、[档位映射](test_reasoning_config.py)、[定位复用](test_dispatch_context.py)和[监测快照](test_dispatch_monitor.py)使用虚构数据。运行 `uv run --locked pytest tests/test_development.py tests/test_dispatch_context.py tests/test_dispatch_monitor.py tests/test_reasoning_config.py -k "dispatch or reasoning"`。
+[调度](test_development.py)、[档位](test_reasoning_config.py)、[定位复用](test_dispatch_context.py)、[监测](test_dispatch_monitor.py)见[离线回归](../workbench/workflow/intent/README.md#项目经理分派)。
 
 [静态定位](test_code_search.py)、[索引](test_code_index.py)、[核分](test_code_eval.py)离线验证。
 
@@ -62,11 +62,13 @@ Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。
 
 ## 开发角色、路由与上下文预算
 
+角色、调度与回执回归用 `uv run --locked pytest tests/test_development.py tests/test_role_agents.py tests/test_intent_router.py tests/test_context_compression.py tests/test_codex_timeout.py tests/test_project_context.py tests/test_work_plan.py tests/test_monitor_api.py -k "not swe and not evaluation"`。
+
 [项目资料检索](../workbench/agents/README.md#按章节检索)运行 `uv run --locked pytest tests/test_project_context.py tests/test_role_agents.py tests/test_development.py::test_independent_context_test_fits_original_budget_with_complete_contract -s`。用同一份模拟独立测试输入比较整份资料与章节原文，核对来源、跨章引用、文件限制、并发隔离和更新。输出为包含 XML 转义与回执契约的估算值。历史压缩和摘要追溯另见下方专项测试。
 
 [角色测试](test_role_agents.py)用 LangChain 模拟聊天模型检查五个 Agent 的系统消息、规则即时更新、并发项目隔离、单例复用和日志脱敏。另用只提供项目名称的临时仓库验证[共享规则](../workbench/agents/prompts/README.md)可以跨项目复用，且每个角色只收到对应的指令。[项目资料测试](test_project_context.py)覆盖默认文档选择、路径校验、缺失文件和大小限制。实际模型的回答质量需要单独评估。
 
-[角色上下文与授权](../workbench/agents/README.md#开发角色的上下文与授权)和[分类预算](../workbench/workflow/intent/README.md#分类上下文与预算)运行 `uv run --locked pytest tests/test_development.py tests/test_role_agents.py tests/test_intent_router.py tests/test_context_compression.py tests/test_codex_timeout.py`。覆盖输入预算边界、开关、缺少会话、嵌套授权隔离、摘要复用、来源回滚和调用追溯。恢复时保留澄清和验收原文，超限后保留回执并停止。
+[角色上下文与授权](../workbench/agents/README.md#开发角色的上下文与授权)和[分类预算](../workbench/workflow/intent/README.md#分类上下文与预算)测试覆盖输入预算边界、开关、缺少会话、嵌套授权隔离、摘要复用、来源回滚和调用追溯。恢复时保留澄清和验收原文，超限后保留回执并停止。
 
 [意图路由测试](test_intent_router.py)使用模拟的结构化输出和 JSON 文本，验证五个角色的实际调用、历史消息和项目资料隔离、多角色去重、未知角色及错误能力拦截、澄清、执行限制、模型异常与日志脱敏。模拟结果不能衡量真实模型的意图识别准确率。
 
@@ -76,11 +78,11 @@ Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。
 
 [需求和任务测试](test_work_plan.py)覆盖[验收案例](../workbench/workflow/intent/README.md#需求验收案例)的正常、边界、失败、等价表述和相反意图，检查缺项、重复条件、占位符、越权字段、编号后长度和旧文档兼容性。[开发入口测试](test_development.py)核对新契约只在分析时启用，案例随文档传至拆分、开发、测试和审查，文档无效时不启动开发。
 
-以上测试及[监测接口测试](test_monitor_api.py)还覆盖待澄清与冲突、优先级与循环依赖、角色范围、同角色多任务、回执核对、只读审查、失败停机、流程摘要隔离及 SSE 增量与重连。运行 `uv run --locked pytest tests/test_work_plan.py tests/test_development.py tests/test_intent_router.py tests/test_role_agents.py tests/test_monitor_api.py`。模拟 CLI 与进程内接口测试无法验证真实模型质量、沙箱权限或浏览器呈现。
+以上测试及[监测接口测试](test_monitor_api.py)还覆盖待澄清与冲突、优先级与循环依赖、角色范围、同角色多任务、回执核对、只读审查、失败停机、流程摘要隔离及 SSE 增量与重连。模拟 CLI 与进程内接口测试无法验证真实模型质量、沙箱权限或浏览器呈现。
 
 [开发项合并对照](test_development.py)固定原话、需求文档和角色，分别预设拆成三项和合为一项的规划答复。按请求统计首次开发启动事件，逐项核对下发的接口、校验和说明验收条件，回读两份计划。另检查[拆分规则](../workbench/agents/prompts/README.md#新计划的开发项划分)保留跨角色、分阶段、独立交付及授权范围不同的任务，拒绝无效依赖。该对照只衡量给定计划的模拟调用次数，未测真实模型的拆分选择或耗时。
 
-运行 `uv run --locked pytest tests/test_development.py tests/test_role_agents.py tests/test_intent_router.py tests/test_project_context.py` 验证[复用要求](../workbench/workflow/intent/README.md#执行回执)。检查完成回执缺项、空白、占位、矛盾说明或截断时停止后续角色，受阻和失败可如实上报。有效记录按角色返回，不写入日志、不传给后续角色。角色测试另核对无模型调用的文档处理也必须检查 LangChain。模拟回执不能证明模型实际核对了候选接口。
+按[复用要求](../workbench/workflow/intent/README.md#执行回执)检查完成回执缺项、空白、占位、矛盾说明或截断时停止后续角色，受阻和失败可如实上报。有效记录按角色返回，不写入日志、不传给后续角色。角色测试另核对无模型调用的文档处理也必须检查 LangChain。模拟回执不能证明模型实际核对了候选接口。
 
 请求追踪回归测试核对本轮编号和监测链接，覆盖编号缺失、跨请求错配、分类失败但有回复、开始记录写入失败、执行中途更换日志目录及分派异常。未获监测确认时检查后续执行次数为零，已返回的角色回执保留供核查。只读请求另外验证监测缺口提示。
 

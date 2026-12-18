@@ -160,11 +160,11 @@ class TaskBreakdown(BaseModel):
         )
         return proposal if proposal.matches_roles(roles, optional) else None
 
-    @property
+    @cached_property
     def developer_ids(self) -> tuple[int, ...]:
         return tuple(i for i in self.task_order if self.tasks[i - 1].role in DEVELOPERS)
 
-    @property
+    @cached_property
     def test_ids(self) -> tuple[int, ...]:
         return tuple(i for i in self.task_order if self.tasks[i - 1].role == Role.TEST_ENGINEER)
 

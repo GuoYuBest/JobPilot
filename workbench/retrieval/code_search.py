@@ -311,12 +311,11 @@ def code_guidance(root: Path, phase: str | None) -> str | None:
             picks = selected or rank_symbols(ranking.text, symbols, limit=8 if has_changes else 3)
             if has_changes:
                 picks = _prioritize_changes(picks, snapshots)
+            visible = tuple(s for s in picks if len(s.name) <= 150)
             for snapshot in snapshots:
-                snapshot.selected = tuple(
-                    s.name for s in picks if s.name in snapshot.symbols and len(s.name) <= 150
-                )
+                snapshot.selected = tuple(s.name for s in visible if s.name in snapshot.symbols)
             # 仅在调度内交给受信适配器，源码不进入角色消息元数据和本机模型。
-            ranking.source_picks = str(root), phase, tuple(s for s in picks if len(s.name) <= 150)
+            ranking.source_picks = str(root), phase, visible
         except (
             OSError,
             ValueError,
@@ -329,18 +328,16 @@ def code_guidance(root: Path, phase: str | None) -> str | None:
                 "retrieval.static_failed", "静态定位不可用，按原范围核实", level=logging.WARNING
             )
             return None
-    locations = [f"{s.name} L{s.start}-{s.end}" for s in picks if len(s.name) <= 150]
-    if not locations:
+    if not visible:
         return None
+    locations = "\n".join(f"{s.name} L{s.start}-{s.end}" for s in visible)
     if selected:
         return (
             "【本机定位建议】仅作线索，先用已有资料核实实现和调用方，必要证据有错漏时自行补查。\n"
-            + "\n".join(locations)
+            + locations
         )
     log_event("retrieval.static", "已提供静态定位候选", elapsed_ms=(perf_counter() - start) * 1000)
-    return "【静态定位候选】先核实已有资料，必要证据缺失时自行补查，保留全部验收。\n" + "\n".join(
-        locations
-    )
+    return "【静态定位候选】先核实已有资料，必要证据缺失时自行补查，保留全部验收。\n" + locations
 
 
 def current_source_plan(
