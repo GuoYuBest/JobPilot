@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from fastapi import FastAPI
@@ -10,12 +11,84 @@ from fastapi.testclient import TestClient
 
 from workbench.agents import Role
 from workbench.monitor.backend import task_api
+from workbench.tools.tool_cache import ReadStats
 from workbench.workflow.entry import ChatRequest, DevelopmentTask
-from workbench.workflow.intent import RequirementDocument, TaskBreakdown, WorkTask
+from workbench.workflow.intent import RequirementDocument, TaskBreakdown, WorkTask, role_dispatch
 from workbench.workflow.intent.dispatch import Assignment, DispatchPlan, DispatchRun
 from workbench.workflow.intent.intent_recognition import IntentDecision, Target
 from workbench.workflow.intent.task_state import TaskState
 from workbench.workflow.task_store import TaskSession, open_task_store
+
+
+def test_role_read_stats_are_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    pm = Role.PROJECT_MANAGER
+    dispatch = role_dispatch.RoleDispatch(
+        decision=IntentDecision(
+            intent="execution",
+            summary="字段测试",
+            targets=[Target(role=Role.TEST_ENGINEER, capability="test", optional=False)],
+        ),
+        roles=(Role.TEST_ENGINEER,),
+        request_id="a" * 32,
+        models={},
+        text="验证字段",
+        history=(),
+        context=None,
+        recorder=None,
+        prepare_only=True,
+    )
+    dispatch._agents[pm] = Mock()
+    monkeypatch.setattr(role_dispatch, "is_request_tracked", lambda _: True)
+    monkeypatch.setattr(role_dispatch, "invoke_role", Mock(return_value="模拟答复"))
+    before = ReadStats(full=2, cold=1, file_reuses=1, ast_reuses=1)
+    after = ReadStats(
+        full=3,
+        partial=1,
+        cold=2,
+        changed=1,
+        uncovered=1,
+        failed=1,
+        file_reuses=4,
+        section_reuses=2,
+        search_reuses=1,
+        ast_reuses=3,
+        manifest_changes=1,
+    )
+    monkeypatch.setattr(
+        role_dispatch, "read_stats", Mock(side_effect=[before, after, after, after, None, None])
+    )
+    monkeypatch.setattr(
+        role_dispatch, "read_counts", Mock(side_effect=[(2, 3), (3, 9), (3, 9), (3, 9), None, None])
+    )
+    for _ in range(3):
+        dispatch.invoke(pm, "document")
+        dispatch.save()
+    run, idle, unmeasured = dispatch.state.dispatch_runs
+    assert (run.reused_reads, run.eligible_reads) == (1, 6)
+    assert run.read_stats == ReadStats(
+        full=1,
+        partial=1,
+        cold=1,
+        changed=1,
+        uncovered=1,
+        failed=1,
+        file_reuses=3,
+        section_reuses=2,
+        search_reuses=1,
+        ast_reuses=2,
+        manifest_changes=1,
+    )
+    assert (idle.reused_reads, idle.eligible_reads) == (0, 0)
+    assert (unmeasured.reused_reads, unmeasured.eligible_reads) == (None, None)
+    for item in (idle, unmeasured):
+        assert "read_stats" not in item.model_dump()
+    legacy = run.model_dump_json(exclude={"read_stats"})
+    assert DispatchRun.model_validate_json(legacy).model_dump_json() == legacy
+    for change in ({"reused_reads": 2}, {"eligible_reads": 5}, {"eligible_reads": None}):
+        with pytest.raises(ValueError, match="缓存明细"):
+            DispatchRun.model_validate({**dict(run), **change})
+    with pytest.raises(ValueError, match="缓存明细"):
+        DispatchRun.model_validate({**dict(idle), "read_stats": ReadStats()})
 
 
 def test_dispatch_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -37,7 +110,14 @@ def test_dispatch_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
         assignments=(Assignment(task_id=1, effort="low", locations=(2,)),),
     )
     run = DispatchRun.from_metrics(
-        Role.PROJECT_MANAGER, "document", None, {"model": "fixture"}, (0, 0), (0, 1), None
+        Role.PROJECT_MANAGER,
+        "document",
+        None,
+        {"model": "fixture"},
+        (0, 0),
+        (0, 1),
+        None,
+        read_stats=ReadStats(cold=1),
     )
     with TestClient(app) as client:
         unplanned = client.get(path).json()
@@ -74,12 +154,15 @@ def test_dispatch_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
             dispatch_runs=(run,),
         )
         session.save(**dict(state))
+        with open_task_store() as db:
+            snapshot = db.execute("SELECT snapshot FROM tasks").fetchone()[0]
+            assert DevelopmentTask.model_validate_json(snapshot).state.dispatch_runs == (run,)
         response = client.get(path)
         assert response.status_code == 200 and "private-" not in response.text
         view = response.json()
         assert view["dispatch"] == dispatch.model_dump(mode="json")
         assert view["dispatch_runs"] == [
-            run.model_dump(mode="json", exclude={"standard_tools", "proof"})
+            run.model_dump(mode="json", exclude={"standard_tools", "proof", "read_stats"})
         ]
         assert view["dispatch_runs"][0]["context_chars"] is None
         assert view["dispatch_runs"][0]["reused_reads"] == 0

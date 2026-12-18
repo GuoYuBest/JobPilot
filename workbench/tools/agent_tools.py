@@ -3,6 +3,7 @@
 import inspect
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import Counter
@@ -24,7 +25,7 @@ from workbench.agents import ROLE_REGISTRY, Role
 from workbench.logger import log_event
 from workbench.logger.tool_names import TOOL_SUBTYPES
 
-from . import check_tools, source_tools, symbol_context, tool_cache
+from . import check_tools, read_worker, source_tools, symbol_context, tool_cache
 from .tool_reply import TEXT_LIMIT, TRUNCATION_MARKER, batch_texts, decode_reply, parse_replies
 from .tool_scope import (
     PRIVATE_KEY,
@@ -32,6 +33,7 @@ from .tool_scope import (
     ToolError,
     check_path,
     list_sources,
+    normalize_path,
     read_text,
     source_scope,
 )
@@ -326,20 +328,30 @@ def _execute(root: Path, can_write: bool, name: str, arguments: object) -> dict[
 type _Reply = dict[str, object]
 
 
+def _read_scope(root: Path, name: str, arguments: dict[str, Any]) -> tuple[list[str], set[str]]:
+    """依赖清单由当前沙箱重新推导，严禁按上次回执提供的路径读取。"""
+    if name in ("read_file", "read_lines", "read_symbol", "read_docs"):
+        path = normalize_path(root, arguments["path"])
+        return [path], {path}
+    if name not in ("read_batch", "inspect_code", "search_code", "find_symbol"):
+        return list_sources(root), set()
+    selected: set[str] = set()
+    if name in ("read_batch", "inspect_code"):
+        selected = {source_tools._split_item(root, item)[0] for item in arguments["items"]}
+    if name == "read_batch":
+        return sorted(selected), selected
+    paths = source_tools.search_paths(root, arguments.get("path", ""))
+    return sorted(selected.union(paths)), selected
+
+
 def _run_read(root: Path, job: dict[str, Any]) -> dict[str, Any]:
     name = job["name"]
     arguments = job["arguments"]
     if name not in _CACHEABLE:
         return {"reply": _execute(root, False, name, arguments)}
-    files = list_sources(root)
     try:
+        files, selected = _read_scope(root, name, arguments)
         stamp = job.get("stamp")
-        if stamp and name in ("search_code", "inspect_code", "find_symbol"):
-            # 原来无匹配的路径可能出现了链接等拒绝项，可读文件清单未必发生变化。
-            source_tools.search_paths(root, arguments["path"])
-        selected = None
-        if stamp and name == "read_batch":
-            selected = {source_tools._split_item(root, item)[0] for item in arguments["items"]}
         if stamp and tool_cache.unchanged(
             stamp, files, partial(read_text, root), selected=selected
         ):
@@ -355,6 +367,12 @@ def _run_read(root: Path, job: dict[str, Any]) -> dict[str, Any]:
         if reply["success"] and (reads or name == "search_files")
         else None,
     }
+    if reply["success"]:
+        observed = reads.observation(
+            manifest_changed=bool(stamp and stamp["manifest"] != tool_cache.manifest_digest(files))
+        )
+        if counters := observed.model_dump(exclude_defaults=True):
+            result["observation"] = counters
     if name == "read_batch" and result["stamp"] and reads.lengths:
         body = decode_reply(name, reply)
         if not body.truncated and "[redacted]" not in body.text:
@@ -438,9 +456,31 @@ def _run_jobs(root: Path, verify: bool, jobs: list[dict[str, Any]]) -> list[dict
 
 
 def run_worker() -> None:
-    """沙箱只接收同权限的一批只读操作或单次独立验证。"""
+    """只读会话逐批重建可读清单，测试与验证仍独立启动。"""
     root = Path.cwd()
-    if len(sys.argv) != 3 or root != Path(sys.argv[1]) or sys.argv[2] not in ("read", "verify"):
+    if len(sys.argv) != 3 or root != Path(sys.argv[1]):
+        raise ValueError("工具工作区不符")
+    if sys.argv[2] == "read-stream":
+        with source_tools.share_sources():
+            while frame := sys.stdin.buffer.readline(1024 * 1024 + 64):
+                if not frame.endswith(b"\n"):
+                    raise ValueError("只读请求超限")
+                nonce, jobs = json.loads(frame)
+                if (
+                    not isinstance(nonce, str)
+                    or not re.fullmatch("[0-9a-f]{32}", nonce)
+                    or not isinstance(jobs, list)
+                    or any(job["name"] == "verify_python" for job in jobs)
+                ):
+                    raise ValueError("只读请求无效")
+                result = _run_jobs(root, False, jobs)
+                encoded = json.dumps(
+                    [nonce, result], ensure_ascii=False, separators=(",", ":")
+                ).encode()
+                sys.stdout.buffer.write(encoded + b"\n")
+                sys.stdout.buffer.flush()
+        return
+    if sys.argv[2] not in ("read", "verify"):
         raise ValueError("工具工作区不符")
     payload = json.loads(sys.stdin.buffer.read(1024 * 1024))
     data = _run_jobs(root, sys.argv[2] == "verify", payload)
@@ -451,12 +491,9 @@ def _sandbox(
     executable: str, root: Path, verify: bool, jobs: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """工作目录、命令和权限由宿主固定。未知结果不拆分重发。"""
+    streaming = False
     try:
-        profile = ":workspace" if verify else ":read-only"
-        bootstrap = (
-            "import sys;sys.path.insert(0," + repr(str(Path(__file__).resolve().parents[2])) + ");"
-            "from workbench.tools.agent_tools import run_worker;run_worker()"
-        )
+        command = read_worker.sandbox_command(executable, root, verify)
         env = {
             k: v
             for k, v in os.environ.items()
@@ -484,41 +521,31 @@ def _sandbox(
             }
         }
         env.update(JOBPILOT_CODEX_CHILD="1", GIT_OPTIONAL_LOCKS="0", PYTHONDONTWRITEBYTECODE="1")
-        proc = subprocess.run(
-            [
-                executable,
-                "sandbox",
-                "-C",
-                str(root),
-                "-P",
-                profile,
-                "-c",
-                "sandbox_workspace_write.network_access=false",
-                "--",
-                sys.executable,
-                "-IB",
-                "-X",
-                "utf8",
-                "-c",
-                bootstrap,
-                str(root),
-                "verify" if verify else "read",
-            ],
-            input=json.dumps(jobs, ensure_ascii=False).encode(),
-            cwd=root,
-            env=env,
-            timeout=110 if verify else 30,
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-        return parse_replies(proc.stdout, jobs, cacheable=_CACHEABLE)
+        payload = json.dumps(jobs, ensure_ascii=False).encode()
+        raw = None
+        if not verify and not any(job["name"] == "verify_python" for job in jobs):
+            raw = read_worker.exchange(command, root, env, payload)
+            streaming = raw is not None
+        if raw is None:
+            raw = subprocess.run(
+                command,
+                input=payload,
+                cwd=root,
+                env=env,
+                timeout=110 if verify else 30,
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            ).stdout
+        return parse_replies(raw, jobs, cacheable=_CACHEABLE)
     except subprocess.TimeoutExpired:
         error = "timeout"
     except (OSError, subprocess.CalledProcessError):
         error = "unavailable"
     except ValueError:
         error = "internal_error"
+    if streaming:
+        read_worker.invalidate()
     return [{"reply": _result(error=error)} for _ in jobs]
 
 
@@ -573,14 +600,11 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
                 answers[key] = item["reply"]
             if cache is not None and jobs[key]["name"] in _CACHEABLE:
                 with cache.lock:
-                    cache.total += counts[key]
+                    cache.record(item, counts[key], key in prior)
                     if item.get("reused") is True:
-                        cache.hits += counts[key]
                         if key not in cache and len(cache) < 64:
                             cache[key] = (jobs[key]["stamp"], answers[key])
                         continue
-                    if answers[key]["success"]:
-                        cache.hits += counts[key] - 1
                     cache.pop(key, None)
                     cache.batches.pop(key, None)
                     if item.get("stamp") and item["reply"]["success"] and len(cache) < 64:
@@ -588,9 +612,7 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
                         if key in selectors and (info := item.get("parts")):
                             body = decode_reply("read_batch", answers[key])
                             texts = batch_texts(body, info["lengths"])
-                            indexed = tool_cache.index_batch(
-                                selectors[key], texts, item["stamp"], info["digests"]
-                            )
+                            indexed = tool_cache.index_batch(selectors[key], texts, info["digests"])
                             cache.batches[key] = root, indexed
     return [answers[key] for key in order]
 

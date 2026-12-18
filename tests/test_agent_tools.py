@@ -384,7 +384,8 @@ def test_reuse_rechecks_content_manifest_and_session(repo: Path) -> None:
             assert "Changed" in read()
             assert "stamp" not in worker.call_args.args[-1][0]
         assert "Changed" in read()
-        assert sum(c.args[0] == "retrieval.reused" for c in log.call_args_list) == 2
+        # 新增无关文件后，显式单文件请求仍能由只读沙箱复核原文。
+        assert sum(c.args[0] == "retrieval.reused" for c in log.call_args_list) == 3
         assert "Visible" not in str(log.call_args_list)
         (repo / "alias.py").hardlink_to(repo / "sample.py")
         assert "Changed" not in read()

@@ -33,6 +33,49 @@ def _worker(
     return parse_replies(raw, jobs, cacheable=agent_tools._CACHEABLE)
 
 
+def test_scope_and_partial_read_accounting(repo: Path) -> None:
+    path = "backend/sample.py"
+
+    def search(scope: str) -> dict[str, object]:
+        return agent_tools.call_tool(
+            "codex", repo, False, "search_code", {"query": "count", "path": scope}
+        )
+
+    with (
+        tool_cache.tool_session(),
+        source_tools.share_sources(),
+        patch.object(agent_tools, "_sandbox", side_effect=_worker),
+    ):
+        first = search("backend")
+        (repo / "a.py").write_text("count = 2", encoding="utf8")
+        assert search("backend") is first
+        (repo / "backend/a.py").write_text("count = 3", encoding="utf8")
+        expanded = search("backend")
+        assert "count = 3" in str(expanded) and "count = 2" not in str(expanded)
+        assert tool_cache.read_stats() == tool_cache.ReadStats(
+            cold=1, full=1, partial=1, manifest_changes=1, file_reuses=1, search_reuses=1
+        )
+        before = tool_cache.read_stats()
+        assert before is not None
+        assert agent_tools.call_tool("codex", repo, False, "read_batch", {"items": [path]})[
+            "success"
+        ]
+        (repo / path).write_text("count = 4", encoding="utf8")
+        assert "count = 4" in str(search("backend"))
+        assert "count = 4" in str(search(path))
+        (repo / path).unlink()
+        assert not agent_tools.call_tool("codex", repo, False, "read_batch", {"items": [path]})[
+            "success"
+        ]
+        after = tool_cache.read_stats()
+        assert after is not None
+        assert after.delta(before) == tool_cache.ReadStats(
+            partial=2, uncovered=1, failed=1, file_reuses=3, search_reuses=2
+        )
+        assert tool_cache.read_counts() == (1, 7)
+    assert tool_cache.read_stats() is None
+
+
 def test_role_batch_replay(repo: Path) -> None:
     """同一组原始请求与逐项独立执行对照，复查每份回执及调度计量。"""
     path = "backend/sample.py"
@@ -204,7 +247,7 @@ def test_join_only_fully_covered_intervals_of_the_same_snapshot(repo: Path) -> N
         assert "stamp" not in worker.call_args.args[-1][0]
         (repo / "added.py").touch()
         assert "1: new" in str(_batch(repo, "README.md:1-1"))
-        assert tool_cache.read_counts() == (1, 10)
+        assert tool_cache.read_counts() == (2, 10)
         (repo / "copy.py").hardlink_to(path)
         assert not _batch(repo, "README.md:1-3")["success"]
 
@@ -245,6 +288,24 @@ def test_worker_checks_requested_paths_before_reuse(repo: Path) -> None:
         assert "class Item" in str(current["reply"])
         snapshot.assert_called_once()
         assert snapshot.call_args.args[0].name == "sample.py"
+
+
+@pytest.mark.parametrize("name", ["read_batch", "inspect_code"])
+def test_stamp_must_cover_every_explicit_read(repo: Path, name: str) -> None:
+    items = ["README.md", "backend/sample.py"]
+    arguments: dict[str, Any] = {"items": items}
+    if name == "inspect_code":
+        arguments.update(path="README.md", query="sample")
+    job = {"name": name, "arguments": arguments}
+    readme = {"name": "read_batch", "arguments": {"items": [items[0]]}}
+    stamp = _worker("codex", repo, False, [readme])[0]["stamp"]
+    stamp["manifest"] = tool_cache.manifest_digest(sorted(items))
+    (repo / items[1]).write_text("new_value = 2", encoding="utf8")
+    current = _worker("codex", repo, False, [dict(job, stamp=stamp)])[0]
+    assert "new_value = 2" in str(current["reply"])
+    (repo / items[1]).unlink()
+    missing = _worker("codex", repo, False, [dict(job, stamp=stamp)])[0]
+    assert not missing["reply"]["success"]
 
 
 def test_equivalent_batch_preserves_requests_and_reply_order(repo: Path) -> None:

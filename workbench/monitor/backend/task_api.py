@@ -192,7 +192,9 @@ def create_task_router() -> APIRouter:
                 receipts=tuple(_iter_receipts(state)),
                 dispatch=state.breakdown.dispatch if state.breakdown else None,
                 dispatch_runs=tuple(
-                    run.model_copy(update={"standard_tools": None, "proof": None})
+                    run.model_copy(
+                        update={"standard_tools": None, "proof": None, "read_stats": None}
+                    )
                     for run in state.dispatch_runs
                 ),
                 tasks=tuple(

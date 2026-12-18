@@ -4,11 +4,11 @@ import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import chain, groupby
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from workbench.retrieval.code_index import Symbol, parse_symbols
 
@@ -29,6 +29,8 @@ _MAX_CHARS = 16 * 1024 * 1024
 _MAX_MATCH_CHARS = 128 * 1024
 _MAX_ITEMS = 8
 _BATCH_LIMIT = 4000
+_MAX_SOURCES = 64
+_MAX_PER_SOURCE = 8
 _RANGE = re.compile(r"([0-9]+)-([0-9]+)")
 _FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)")
 _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
@@ -107,9 +109,9 @@ def _matcher(terms: list[str], whole_word: bool) -> Callable[[str], bool]:
 
 
 def _match_lines(
-    name: str, text: str, matches: Callable[[str], bool], context_lines: int
+    source: "_Source", matches: Callable[[str], bool], context_lines: int
 ) -> Iterator[str]:
-    lines = _get_source(name, text).lines
+    name, lines = source.path, source.lines
     last_emitted = 0
     context_end = 0
     for number, line in enumerate(lines, 1):
@@ -124,6 +126,31 @@ def _match_lines(
         else:
             continue
         last_emitted = number
+
+
+def _search_source(
+    source: "_Source", terms: list[str], whole_word: bool, context_lines: int
+) -> Iterator[str]:
+    # 范围及配对已逐次核验，单个文件内仅词的并集、整词开关和邻行数决定结果。
+    key = (tuple(sorted(terms)), whole_word, context_lines)
+    if cached := source.searches.get(key):
+        yield from source.reuse("search", cached)
+        return
+    entries = _match_lines(source, _matcher(terms, whole_word), context_lines)
+    if not source.is_shared:
+        yield from entries
+        return
+    rows = []
+    remaining = _BATCH_LIMIT
+    for row in entries:
+        yield row
+        if len(row) > remaining or SECRET_LINE.search(row):
+            yield from entries
+            return
+        rows.append(row)
+        remaining -= len(row) + 1
+    # 外层按全批预算提前停止迭代时不会到达这里，不会把部分命中当作完整结果。
+    _remember(source.searches, key, tuple(rows))
 
 
 def search_code(
@@ -209,7 +236,12 @@ def _search_text(
     matches = (
         row
         for name, text in _scan(root, sorted(scoped), snapshots)
-        for row in _match_lines(name, text, _matcher(scoped[name], whole_word), context_lines)
+        for row in _search_source(
+            snapshots.get(name) or _get_source(name, text, prioritize=len(scoped) <= _MAX_ITEMS),
+            scoped[name],
+            whole_word,
+            context_lines,
+        )
     )
     return _compact_matches(_collect_matches(chain(locked, matches)))
 
@@ -218,25 +250,49 @@ def read_file(root: Path, path: str) -> str:
     return read_text(root, path)
 
 
+type _Saved[T] = tuple[object | None, T]
+type _Search = tuple[tuple[str, ...], bool, int]
+
+
+def _remember[K, T](entries: dict[K, _Saved[T]], key: K, value: T) -> None:
+    if len(entries) >= _MAX_PER_SOURCE:
+        del entries[next(iter(entries))]
+    entries[key] = tool_cache.current_read_token(), value
+
+
 @dataclass
 class _Source:
-    """一次批量读取内，同一文件的行号、章节和各个符号基于同一份快照。"""
+    """同一路径同一版本的解析与完整片段，只在本次沙箱内存中使用。"""
 
     path: str
     text: str
+    is_shared: bool = False
+    sections: dict[tuple[str, str], _Saved[str]] = field(default_factory=dict)
+    searches: dict[_Search, _Saved[tuple[str, ...]]] = field(default_factory=dict)
+    _symbols: _Saved[list[Symbol]] | None = None
+
+    def reuse[T](self, kind: Literal["section", "search", "ast"], saved: _Saved[T]) -> T:
+        token, value = saved
+        if token is not tool_cache.current_read_token():
+            tool_cache.observe_reuse(self.path, kind)
+        return value
 
     @cached_property
     def lines(self) -> list[str]:
         return self.text.removesuffix("\n").split("\n") if self.text else []
 
-    @cached_property
+    @property
     def definitions(self) -> list[Symbol]:
         if not self.path.endswith(".py"):
             raise ToolError("unsupported_file")
+        if self._symbols is not None:
+            return self.reuse("ast", self._symbols)
         try:
-            return list(parse_symbols(self.path, self.text).values())
+            symbols = list(parse_symbols(self.path, self.text).values())
         except (SyntaxError, ValueError, RecursionError, OverflowError):
             raise ToolError("parse_failed") from None
+        self._symbols = tool_cache.current_read_token(), symbols
+        return symbols
 
 
 _parsed: ContextVar[dict[str, _Source] | None] = ContextVar("batch_sources", default=None)
@@ -244,7 +300,10 @@ _parsed: ContextVar[dict[str, _Source] | None] = ContextVar("batch_sources", def
 
 @contextmanager
 def share_sources() -> Iterator[None]:
-    """仅供当前沙箱的串行只读组共享解析，路径授权与内容读取仍逐项执行。"""
+    """当前沙箱串行复用，内层批次沿用外层作用域，授权与内容读取仍逐项执行。"""
+    if _parsed.get() is not None:
+        yield
+        return
     sources: dict[str, _Source] = {}
     token = _parsed.set(sources)
     try:
@@ -254,17 +313,28 @@ def share_sources() -> Iterator[None]:
         _parsed.reset(token)
 
 
-def _get_source(path: str, text: str) -> _Source:
+def _get_source(path: str, text: str, *, prioritize: bool = False) -> _Source:
     sources = _parsed.get()
-    # 全库检索也只在组内保留有限数量的小文件。逐份比较最新正文，不依赖时间戳。
-    if sources is None or len(text) > 64 * 1024:
-        return _Source(path, text)
-    previous = sources.get(path)
+    previous = sources.get(path) if sources is not None else None
     if previous is not None and previous.text == text:
+        if prioritize and sources is not None:
+            sources[path] = sources.pop(path)
+        tool_cache.observe_source(path, "same")
         return previous
-    source = _Source(path, text)
-    if previous is not None or len(sources) < 64:
-        sources[path] = source
+    tool_cache.observe_source(path, "changed" if previous is not None else "cold")
+    if sources is None:
+        return _Source(path, text)
+    # 新版本超出容量也立即废弃旧版本。逐份比较最新正文，不依赖时间戳。
+    sources.pop(path, None)
+    if len(text) > 64 * 1024:
+        return _Source(path, text)
+    if len(sources) >= _MAX_SOURCES:
+        # 大范围扫描不挤掉已有条目。点名文件和小范围查询可以置换最早的条目。
+        if not prioritize:
+            return _Source(path, text)
+        del sources[next(iter(sources))]
+    source = _Source(path, text, is_shared=True)
+    sources[path] = source
     return source
 
 
@@ -274,7 +344,7 @@ def _number(lines: list[str], start: int) -> str:
 
 def read_lines(root: Path, path: str, start: int, end: int) -> str:
     """行号从 1 起，两端均包含在内。末行超出文件时停在文件尾。"""
-    return _range_text(_get_source(path, read_text(root, path)), start, end)
+    return _range_text(_get_source(path, read_text(root, path), prioritize=True), start, end)
 
 
 def _range_text(source: _Source, start: int, end: int) -> str:
@@ -302,7 +372,7 @@ def _headings(lines: list[str]) -> Iterator[tuple[int, int, str]]:
 
 def read_docs(root: Path, path: str, heading: str) -> str:
     """按完整标题选取 Markdown 章节，包含下级内容。"""
-    return _section_text(_get_source(path, read_text(root, path)), heading)
+    return _section_text(_get_source(path, read_text(root, path), prioritize=True), heading)
 
 
 def _section_text(source: _Source, heading: str) -> str:
@@ -356,7 +426,7 @@ def find_symbol(root: Path, symbol: str, path: str | list[str] = "") -> str:
 
 def _load(root: Path, path: str) -> _Source:
     path = normalize_path(root, path)
-    return _get_source(path, read_text(root, path))
+    return _get_source(path, read_text(root, path), prioritize=True)
 
 
 def _resolve(source: _Source, symbol: str) -> Symbol | None:
@@ -445,24 +515,33 @@ def query_identity(root: Path, name: str, arguments: dict[str, Any]) -> dict[str
     return identity
 
 
+def _select_text(source: _Source, marker: str, selector: str) -> str:
+    if not marker:
+        return source.text
+    if marker == "#":
+        return _section_text(source, selector)
+    if "@" in selector:
+        symbol, _, line = selector.partition("@")
+        return _location_text(source, symbol, line)
+    if match := _RANGE.fullmatch(selector):
+        return _range_text(source, int(match[1]), int(match[2]))
+    return _symbol_text(source, selector)
+
+
 def _read_item(root: Path, item: str, sources: dict[str, _Source]) -> str | _Numbered:
     path, marker, selector = _split_item(root, item)
     if path not in sources:
-        sources[path] = _get_source(path, read_text(root, path))
+        sources[path] = _get_source(path, read_text(root, path), prioritize=True)
     source = sources[path]
-    if not marker:
-        return source.text[:_BATCH_LIMIT]
-    if marker == ":" and "@" in selector:
-        symbol, _, line = selector.partition("@")
-        return _location_text(source, symbol, line)[:_BATCH_LIMIT]
-    # 仅这些分支由宿主逐行编号，整文件和带定位说明的回执不能推断行区间。
-    if marker == "#":
-        text = _section_text(source, selector)
-    elif match := _RANGE.fullmatch(selector):
-        text = _range_text(source, int(match[1]), int(match[2]))
+    key = marker, selector
+    if cached := source.sections.get(key):
+        text = source.reuse("section", cached)
     else:
-        text = _symbol_text(source, selector)
-    return _Numbered(path, text[:_BATCH_LIMIT])
+        text = _select_text(source, marker, selector)
+        if source.is_shared and text and len(text) <= _BATCH_LIMIT and not SECRET_LINE.search(text):
+            _remember(source.sections, key, text)
+    text = text[:_BATCH_LIMIT]
+    return _Numbered(path, text) if _numbered_item(marker, selector) else text
 
 
 def _numbered_item(marker: str, selector: str) -> bool:

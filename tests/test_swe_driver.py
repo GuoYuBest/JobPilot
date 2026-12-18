@@ -498,7 +498,7 @@ def test_repeat_notice_needs_confirmed_full_result_and_a_fresh_sandbox_check() -
         reviewer = _reader(root, Role.CODE_REVIEWER)
         assert _read_once(reviewer) == first
         (root / "new.py").touch()
-        assert _read_once(reviewer) == first  # 清单变化后即使正文相同也须重新提供。
+        assert _read_once(reviewer) == agent_tools.repeated_read_reply()  # 无关文件不影响复核。
         source.write_text("modified_value = 100\n" * 20, encoding="utf8")
         assert "modified_value" in str(_read_once(reviewer))
         source.unlink()

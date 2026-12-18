@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from workbench.tools import agent_tools, tool_cache
+from workbench.tools import agent_tools, read_worker, tool_cache
 from workbench.tools.tool_reply import TEXT_LIMIT, decode_reply, parse_replies
 
 
@@ -149,18 +149,39 @@ def test_stamps_require_cacheable_success_and_reuse_requires_a_prior_stamp() -> 
             _parse(json.dumps([entry]).encode(), {"name": name})
 
 
+@pytest.mark.parametrize(
+    "observation",
+    [
+        {"file_reuses": True},
+        {"file_reuses": -1},
+        {"section_reuses": 1},
+        {"file_reuses": 1, "ast_reuses": 2},
+        {"manifest_changes": 1},
+        {"path": "demo.py"},
+    ],
+)
+def test_reject_unproven_read_counts(observation: dict[str, Any]) -> None:
+    entry = {"reply": agent_tools._result("ok"), "stamp": _stamp(), "observation": observation}
+    with pytest.raises(ValueError):
+        _parse(json.dumps([entry]).encode(), {"name": "read_batch"})
+
+
 def test_corrupt_second_reply_invalidates_batch_without_retry_or_cache(tmp_path: Path) -> None:
     private = '{"status":"error","status":"ok","text":"private","truncated":false}'
     replies = [
         {"reply": agent_tools._result("hit"), "stamp": _stamp()},
         {"reply": {"success": True, "contentItems": [{"type": "inputText", "text": private}]}},
     ]
-    with patch("subprocess.run") as run, tool_cache.tool_session():
-        run.return_value.stdout = json.dumps(replies).encode()
+    with (
+        patch.object(read_worker, "exchange", return_value=json.dumps(replies).encode()) as run,
+        patch.object(read_worker, "invalidate") as invalidate,
+        tool_cache.tool_session(),
+    ):
         results = agent_tools.call_read_batch(
             "codex", tmp_path, [("search_code", {"query": "hit"}), ("git_status", {})]
         )
         run.assert_called_once()
+        invalidate.assert_called_once()
         assert results == [agent_tools._result(error="internal_error")] * 2
         assert not tool_cache.current_cache()
 

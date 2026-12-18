@@ -9,6 +9,7 @@ from workbench.agents import Role
 from workbench.agents.role_agents import RolePhase
 from workbench.logger.workflow_progress import MAX_TASKS
 from workbench.tools.execution_evidence import VerificationEvidence
+from workbench.tools.tool_cache import ReadStats
 
 from .execution_report import Evidence
 
@@ -63,6 +64,7 @@ class DispatchRun(BaseModel):
     context_chars: int | None
     reused_reads: int | None
     eligible_reads: int | None
+    read_stats: ReadStats | None = Field(default=None, exclude_if=lambda value: value is None)
     standard_tools: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     proof: VerificationEvidence | None = Field(default=None, exclude_if=lambda value: value is None)
 
@@ -70,6 +72,18 @@ class DispatchRun(BaseModel):
     def check_source(self) -> Self:
         if (self.standard_tools is True) != (self.proof is not None):
             raise ValueError("标准工具调用和执行证据不一致")
+        stats = self.read_stats
+        if stats is not None:
+            total = (
+                stats.full
+                + stats.partial
+                + stats.cold
+                + stats.changed
+                + stats.uncovered
+                + stats.failed
+            )
+            if total == 0 or total != self.eligible_reads or stats.full != self.reused_reads:
+                raise ValueError("只读缓存明细与角色搜读计数不一致")
         return self
 
     @classmethod
@@ -83,12 +97,14 @@ class DispatchRun(BaseModel):
         after: tuple[int, int] | None,
         previous: str | None,
         proof: VerificationEvidence | None = None,
+        read_stats: ReadStats | None = None,
     ) -> Self:
         model, effort, chars = (metrics.get(key) for key in ("model", "effort", "context_chars"))
         return cls(
             role=role,
             standard_tools=proof is not None,
             proof=proof,
+            read_stats=read_stats,
             phase=phase,
             task_id=number,
             model=model if isinstance(model, str) else None,

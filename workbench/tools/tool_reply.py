@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from workbench.logger.tool_names import TOOL_ERROR_CODES
 
-from .tool_cache import content_digest
+from .tool_cache import ReadObservation, content_digest
 
 TEXT_LIMIT = 4000
 TRUNCATION_MARKER = re.compile(r"(?m)^(?:\[\d+ truncated\]|… \[truncated\])")
@@ -129,10 +129,17 @@ def _validate_item(job: dict[str, Any], item: dict[str, Any], cacheable: Collect
             raise ValueError
         stamp = _Stamp.model_validate(job["stamp"])
     else:
-        if item.keys() not in ({"reply"}, {"reply", "stamp"}, {"reply", "stamp", "parts"}):
+        keys = item.keys() - {"observation"}
+        if keys not in ({"reply"}, {"reply", "stamp"}, {"reply", "stamp", "parts"}):
             raise ValueError
         # 只读预检只执行 check_diff。汇总回执才可能包含 pytest 零退出码失败。
         body = decode_reply("check_diff" if name == "verify_python" else name, item["reply"])
+        if "observation" in item:
+            if name not in cacheable or body.status == "error" or "stamp" not in item:
+                raise ValueError
+            observed = ReadObservation.model_validate(item["observation"])
+            if observed.manifest_changes and "stamp" not in job:
+                raise ValueError
         if item.get("stamp") is None:
             if "parts" in item:
                 raise ValueError
