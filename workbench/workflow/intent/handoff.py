@@ -43,6 +43,8 @@ def _add_locations(
             detail["head_hunks"] = proof.head_hunks
     if note and note.locations:
         detail["locations"] = [_location_hint(item) for item in note.locations]
+        if note.calls:
+            detail["calls"] = tuple(call.model_dump() for call in note.calls)
 
 
 def _add_development_context(
@@ -92,7 +94,7 @@ def _add_development_context(
                         "round": index,
                         "problems": shown,
                         "omitted": len(problems) - len(shown),
-                        "fix": fix.handoff.model_dump(exclude={"locations"})
+                        "fix": fix.handoff.model_dump(exclude={"locations", "calls"})
                         if fix.handoff
                         else None,
                     }

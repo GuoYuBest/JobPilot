@@ -155,9 +155,10 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 | `timeline` | 按提交顺序保存的人工操作，每项含 `action`、`expected_revision`、`timestamp` 和 `authorized`。操作记录不授予权限 |
 | `actions`、`requires_execution_authorization`、`decision_token` | 当前状态允许的操作、确认时是否需明确授权执行、绑定当前来源及完整快照的令牌。无可用操作时为 `[]`、`false`、`null`。不得因需要授权就默认勾选 |
 
-每条调用可附两组由宿主统计的非负整数，未记录时省略该组。历史任务无需迁移。只展示已保存的统计，不返回验证证据、文件名或工具参数。复用 [DispatchRun](../../workflow/intent/dispatch.py) 和 [工具计量](../../tools/tool_cache.py)，LangChain 回调与链耗时无法区分沙箱批次及验证子步骤。
+每条调用可附三组由宿主统计的非负整数，未记录时省略该组。历史任务无需迁移。只展示已保存的统计，不返回验证证据、文件名或工具参数。复用 [DispatchRun](../../workflow/intent/dispatch.py) 和 [工具计量](../../tools/tool_cache.py)，LangChain 回调与链耗时无法区分沙箱批次、缓存回放及验证子步骤。
 
 - `read_stats` 的 `full/partial/cold/changed/uncovered/failed` 互斥，合计等于有效搜读数，完整命中等于 `reused_reads`。`file_reuses/section_reuses/search_reuses/ast_reuses` 可重叠，`manifest_changes` 单独统计。失效原因按[搜读规则](../../tools/README.md)归类。
+- `read_quality` 与 `read_stats` 一同提供。`observed` 只计 `read_batch`、`inspect_code`、`search_code` 通过校验的成功返回，包含空结果和缓存回放。须大于零且不超过 `eligible_reads - read_stats.failed`。`truncated` 计截断，`complete` 计非空且未截断，二者合计不超过 `observed`。`repeated` 计同一工具会话内同一项目、工具及归一化查询自第二次成功起的调用数，含同批和跨角色，最多等于 `observed`。仅持久化这四个计数。
 - `tool_timings` 的 `read_batches` 和 `read_ms` 按只读批次统计。`preflight/lint/typecheck/tests` 分别用 `_calls`、`_ms` 表示执行次数和累计等待毫秒数。未执行的步骤耗时为零。并发时不得以各步相加代替全程墙钟耗时。
 
 所有任务详情顶层字段均须返回。任务详情和决策接口只读取当前格式。快照缺少必需调度记录字段、计划缺少调度建议或回执不合规时返回 503，保留原数据，不转换格式、补写记录或重放角色。

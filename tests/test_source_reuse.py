@@ -158,7 +158,7 @@ def test_scan_limits_and_interrupted_search_keep_full_file_semantics(repo: Path)
 
 
 def test_section_budget_recomputed_when_combining_and_splitting(repo: Path) -> None:
-    (repo / _DOC).write_text("# Notes\n" + "sample\n" * 230 + "end\n", encoding="utf8")
+    (repo / _DOC).write_text("# Notes\n" + "sample\n" * 460 + "end\n", encoding="utf8")
     item = _DOC + "#Notes"
     expected, _ = _run(repo, "read_batch", items=[item])
     combined, _ = _run(repo, "inspect_code", items=[item], query="sample", path=_DOC)
@@ -175,7 +175,7 @@ def test_section_budget_recomputed_when_combining_and_splitting(repo: Path) -> N
 def test_oversized_sensitive_and_failed_results_not_saved(repo: Path) -> None:
     (repo / _A).write_text("def bad(:\n", encoding="utf8")
     (repo / _B).write_text("password = 'dummy'\n", encoding="utf8")
-    (repo / _DOC).write_text("# Long\n" + "sample\n" * 700, encoding="utf8")
+    (repo / _DOC).write_text("# Long\n" + "sample\n" * 1400, encoding="utf8")
     with (
         tools.share_sources(),
         patch.object(tools, "parse_symbols", wraps=parse_symbols) as parse,

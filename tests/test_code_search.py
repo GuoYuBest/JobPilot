@@ -263,9 +263,9 @@ def test_new_matching_definition_precedes_moved_candidates_within_limits(workspa
         assert hint and len(hint.splitlines()) == 4
         assert hint.splitlines()[1] == f"{_PATH}:zeta L5-5"
         candidates, changed = current_source_plan(workspace, "test")
-        assert len(candidates) == len(changed) == 3
-        assert all(changed[s.name] == s.start for s, _ in candidates)
-        assert _PATH + ":private" not in changed
+        assert len(candidates) == 3
+        assert changed == {_PATH + ":zeta": 5}
+        assert all(2 <= s.start <= 4 for s, _ in candidates[1:])
         assert code_guidance(workspace, "task")
         assert current_source_plan(workspace, "task")[1] == {}
 
@@ -309,8 +309,12 @@ def test_source_plan_isolated_by_root_request_and_phase(workspace: Path) -> None
         assert code_guidance(other, "test")
         assert current_source_plan(other, "test")[1] == {}
         (workspace / _PATH).write_bytes(("\n" + _SOURCE).encode())
+        assert "Invoice.amount L3-4" in (code_guidance(workspace, "test") or "")
+        assert current_source_plan(workspace, "test")[1] == {}
+        updated = _SOURCE.replace("'private-source'", "2")
+        (workspace / _PATH).write_bytes(("\n" + updated).encode())
         assert code_guidance(workspace, "test")
-        assert current_source_plan(workspace, "test")[1] == {_PATH + ":Invoice.amount": 3}
+        assert current_source_plan(workspace, "test")[1] == {_PATH + ":Invoice.amount": 4}
         with retrieval_session(_QUERY, "static"):
             assert code_guidance(workspace, "test")
             assert current_source_plan(workspace, "test")[1] == {}

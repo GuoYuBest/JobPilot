@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 from workbench.agents import Role
 from workbench.agents.role_agents import RolePhase
 
+from .execution_report import CallSite, validate_call_sites
 from .handoff import project_material
 from .task_state import TaskState
 from .work_plan import DEVELOPERS, CodeDefect, Priority, RequirementDocument
@@ -73,6 +74,12 @@ class _ChangeSet(_Input):
     locations: list[_Hint] = Field(default_factory=list, max_length=3)
     changed_paths: tuple[str, ...] = ()
     head_hunks: tuple[str, ...] = ()
+    calls: tuple[CallSite, ...] = Field(default_factory=tuple, max_length=3)
+
+    @model_validator(mode="after")
+    def _check_calls(self) -> Self:
+        validate_call_sites(self.calls, len(self.locations))
+        return self
 
 
 class _Development(_Criteria, _ChangeSet):

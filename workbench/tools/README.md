@@ -50,7 +50,7 @@ GP-002 独立验证 `verify_limit(tests)` 同时增加第三个目标 `tests/tes
 
 [GemmaTools](gemma_tools.py) 每次角色调用单独创建。目录由 [tool_specs](agent_tools.py) 的当前角色权限、参数契约和固定子集生成。可用的只读动作包括 `read_batch`、`inspect_code`、`search_code`、`git_status`、`git_diff` 和 `check_diff`。项目经理没有后两项。手动 Gemma 只给已授权的单独测试角色开放 `run_tests`。宿主用 `--test-target` 确定本轮可用的文件或节点，工具拒绝扩大范围、重复运行和额外参数。不提供通用命令或写入入口。
 
-沿用 `call_tool`、LangChain `StructuredTool.invoke`、原沙箱及[回执校验](tool_reply.py)。模型收到 `ok`、`empty` 或 `error` 的 JSON，正文按原规则遮盖并限制在 4000 字符以内。参数错误或确定的测试失败保留错误码。结果未知、验证回执截断或监测中断时停止。本次授权的全部目标逐项通过时，`has_verified` 才成立。失败后其他验证成功也不能恢复通过状态，空白检查不能替代测试。
+沿用 `call_tool`、LangChain `StructuredTool.invoke`、原沙箱及[回执校验](tool_reply.py)。模型收到 `ok`、`empty` 或 `error` 的 JSON，正文按原规则遮盖并沿用下方各工具的上限。参数错误或确定的测试失败保留错误码。结果未知、验证回执截断或监测中断时停止。本次授权的全部目标逐项通过时，`has_verified` 才成立。失败后其他验证成功也不能恢复通过状态，空白检查不能替代测试。
 
 LangChain 的 `render_text_description_and_args` 接收完整工具实例，无法直接展示已核准的沙箱契约子集。工具回调只覆盖沙箱内的函数执行，宿主在调用前后检查授权和监测，复用[白名单日志](../logger/README.md)和固定错误标签，记录耗时，不记录参数与结果正文。见[模拟回归](../../tests/test_gemma_tools.py)。
 
@@ -67,6 +67,10 @@ LangChain 的 `render_text_description_and_args` 接收完整工具实例，无�
 LangChain 的 StructuredTool 回调看不到 CLI 原生补丁及宿主签收，保留标准工具原授权和沙箱，在同次收包时核对。无额外 Git 或模型调用。原参数、节点、命令、正文及签收指纹不进入证据。见[离线协议测试](../../tests/test_execution_evidence.py)。
 
 ## 标准工具
+
+[工具正文上限](tool_reply.py)按脱敏后的字符数计算。`read_batch` 与 `inspect_code` 各 8000，`search_code` 的字面和符号搜索均为 6000，其他工具仍为 4000。JSON 封装和转义不计入正文预算。按工具名核对沙箱和复用结果，按整行或分段截断时即使不足上限也可能标记 `truncated`。复用 LangChain `StructuredTool.invoke`、现有分段和 Pydantic 回执校验。`ToolMessage` 和 `PythonCodeTextSplitter` 无法验证工具权限、当前快照与各段截断标记。见[上限及脱敏](../../tests/test_agent_tools.py)和[回执边界](../../tests/test_tool_reply.py)。
+
+[搜读质量](tool_cache.py)按角色记录上述三种工具的成功返回次数，包含空结果。截断率按明确截断标记计算。有效覆盖率指非空且未截断的返回占比，无法衡量对需求的语义覆盖。重复读取率以同一调度会话、工作区及工具的归一化查询键为准，从第二次成功返回起计入，包含同批和跨角色调用。重复与截断可重叠，文件变化后的必要复读也计入。失败沿用原统计。只在会话内保留查询摘要用于去重，持久化仅保存计数，旧任务或无有效样本时不补零。LangChain 的缓存命中与调用回调无法判定这些查询是否相同。见[缓存计量](../../tests/test_tool_cache.py)和[调度回归](../../tests/test_dispatch_monitor.py)。
 
 宿主将预检索命中的 Python 定义与本次内存快照中的 AST 名称、首尾行逐项核对。项目经理优先看调用关系，开发可从已解析的同文件引用补一个直接依赖，测试优先看用例，审查优先看接口和调用方。只对明确命中或部分命中准备片段，歧义检索仅提供坐标。TypeScript 保留坐标和接口提示。沿用 [parse_symbols](../retrieval/code_index.py) 和[首轮片段过滤](../context/source_context.py)。LangChain 的 BaseRetriever 不能核实当前可读清单及原始行号。只复用检索坐标，每个角色从本轮已核验快照选取内容，不发起额外模型或动态工具调用。
 
@@ -120,23 +124,23 @@ LangChain 的 StructuredTool 回调看不到 CLI 原生补丁及宿主签收，�
 
 保留单项读取和直接依赖查询的内部契约。Python 引用仅做静态定位。状态含未跟踪文件，差异与空白检查只覆盖相对 HEAD 的现存已跟踪文件，不能证明删除或排除路径无变化。保留原生补丁与已授权的必要补查。
 
-- 同时找调用方和读已知实现时，用一次 `inspect_code(query=["Role", "get_agent"], path="tests", items=["workbench/agents/role_agents.py:get_agent", "workbench/agents/README.md#角色注册"])`。第 1 段按普通文本检索，支持邻行，`path` 只限定搜索。其后按 `read_batch` 语法读 1 至 7 项。各项独立核验可读范围，某段失败保留其他已取得的片段并标记整体失败。共用一次只读沙箱、同文件快照和 4000 字符的分段预算。复用 [StructuredTool 契约](agent_tools.py) 与 [检索、读取和分段逻辑](source_tools.py)。LangChain 的 RunnableParallel 无法保证多个操作使用同一文件快照或按原行号共享截断预算。见[工具边界](../../tests/test_agent_tools.py)与[快照测试](../../tests/test_source_tools.py)。
+- 同时找调用方和读已知实现时，用一次 `inspect_code(query=["Role", "get_agent"], path="tests", items=["workbench/agents/role_agents.py:get_agent", "workbench/agents/README.md#角色注册"])`。第 1 段按普通文本检索，支持邻行，`path` 只限定搜索。其后按 `read_batch` 语法读 1 至 7 项。各项独立核验可读范围，某段失败保留其他已取得的片段并标记整体失败。共用一次只读沙箱、同文件快照和 8000 字符的分段预算。复用 [StructuredTool 契约](agent_tools.py) 与 [检索、读取和分段逻辑](source_tools.py)。LangChain 的 RunnableParallel 无法保证多个操作使用同一文件快照或按原行号共享截断预算。见[工具边界](../../tests/test_agent_tools.py)与[快照测试](../../tests/test_source_tools.py)。
 - 首个补丁按[开发角色约束](../agents/prompts/README.md)核对目标原文、调用方和验收反例。预读片段中跳过和截短的行标为 `… 省略 L起行-末行`，不得把两侧拼成连续上下文。涉及缺口时按范围补读，保留原生补丁、自检、独立测试和审查。复用现有 tokenize 筛选和 AST 行号，不额外调用模型。
 - [首轮代码片段](../context/source_context.py)只用于已监测、开启标准工具且有[本轮定位](../agents/README.md#工作台本地排序)的工作台角色。复核相同根目录、阶段、可读清单、文件身份和 SHA-256 后，按优先级附带候选和同文件一跳定义。每个符号最多 1200 字符，整段最多 1800 字符。用标准库 `tokenize` 按行省略字符串、注释和长数字，复用工具凭据遮盖。已知私钥标记、不可读、快照变化、解析失败或检测到禁止摘录的表达时不附片段。裁剪片段仅供核查，不能作为授权、完整源码或测试结论。
-- 有预检索资料时为后续候选各预留 200 字符，其余情况预留 260 字符。后续有目标的直接调用时共多预留 160 字符。修复、测试和审查优先展示本次调度观察到变化的定义，长定义尽量保留签名与变化行附近的代码。移位也会标记，首次读取没有变化依据，仍须独立核对差异。
+- 有预检索资料时为后续候选各预留 200 字符，其余情况预留 260 字符。后续有目标的直接调用或已绑定的成员调用时共多预留 160 字符。修复、测试和审查优先展示本次调度观察到变化的定义，长定义尽量保留签名与变化行附近的代码。纯移位只刷新坐标，不占用变动名额。首次读取没有变化依据，仍须独立核对差异。
 - 测试角色的首个用例未直接调用目标时，[预检索](retrieval_scope.py)可在第三个片段补入直接调用目标的测试辅助函数，保留原用例与分派点名项。复用索引的 `is_test_case` 和调用绑定，LangChain 文本切分器无法区分用例和辅助函数。辅助函数不计为用例或实测证据。见[分派回归](../../tests/test_dispatch_context.py)。
-- [首轮补查建议](tool_plan.py)和片段共用 1800 字符。通过 LangChain 当前调用的配置按材料顺序传递可见的 `locations[].item`，忽略历史和自由文本。复用 `CodeLocation`、工具范围和批量限制，跳过无效、重复、已完整展示的定义。只给出序号及批读、搜读或搜索建议，已有缺口时再查。建议不打开交接路径，不执行工具，也不增加权限。LangChain 批处理接口不掌握角色可见范围和源码省略行。见[分批与去重](../../tests/test_tool_plan.py)。
+- [首轮补查建议](tool_plan.py)和片段共用 1800 字符。通过 LangChain 当前调用的配置按材料顺序传递可见的 `locations[].item`，忽略历史和自由文本。复用 `CodeLocation`、工具范围和批量限制，跳过无效、重复、已完整展示的定义。补查按原序号提示。条件允许时，较长且未完整展示的定义附上当前改动或调用处附近的行范围，忽略交接中的旧行号。补读仍须确认内容和作用域。建议不打开交接路径，不执行工具，也不增加权限。LangChain 批处理接口不掌握角色可见范围和源码省略行。见[分批与去重](../../tests/test_tool_plan.py)。
 - 在原始消息完成预算检查后，复用 LangChain `AIMessage`、`get_buffer_string` 的 XML 转义，将片段和建议置于执行指令之后、历史和任务材料之前。保留原始输入和契约，若已使用历史摘要或附加后超出预算则跳过。二者不写入共享前缀、摘要、持久历史或监测日志。评测中同一项目经理接续拆分任务时可沿用该临时线程的上下文。二者计入 `reference_chars`，无需额外模型请求。见[快照边界](../../tests/test_source_context.py)和[输入预算](../../tests/test_development.py)。
 - 使用 `search_code(query="get_agent", symbol=true, path=["workbench/agents", "tests"])` 一次查询 Python 定义、同名引用行和测试线索。限一个非关键字标识符，`context_lines` 须为 0。仅在指定范围内扫描 Python 文件，不跟随导入或搜索锁文件。同名文本可能来自注释或其他作用域，需独立核实。复用 [AST 索引](../retrieval/code_index.py)、扫描限制和分段预算。LangChain 的 PythonCodeTextSplitter 无法同时提取限定名、原始行号和同一快照中的同名文本。见[组合检索](symbol_context.py)和[回归用例](../../tests/test_symbol_context.py)。
 - 核对授权后，可把交接的 `locations[].item` 合并给 `inspect_code` 或 `read_batch`。例如 `workbench/agents/role_agents.py:get_agent@42` 优先按当前 Python 定义读取，行号已变仍能定位。无定义时仅在指定行命中末级标识符才返回标为同名文本的邻行，须核实作用域。符号有歧义、解析失败或路径受限时保留错误。复用同一 StructuredTool、快照和整批预算，不自动读取交接中的文件。见[批量核实](../../tests/test_source_tools.py)。
 - 同时查状态和差异时，使用 `git_diff(include_status=true)`。只取得一次可见改动清单，按状态和差异分段，合计最多 4000 字符。可选 `path` 只限定差异。两段均为空时返回空。默认仍只查差异，单查状态用 `git_status`。
 - 查找实现时可用 `search_code(query="def run", path="workbench", context_lines=2)`。前后各取 0 至 5 行，默认 0。命中行号后用冒号，邻行用短横线，重叠行不重复。沿用扫描预算和原行号，锁文件不扩展邻行。LangChain 的 PythonCodeTextSplitter 按语法切分，不能直接给出精确的命中行窗口。
 - `search_code` 和 `inspect_code` 的字面检索默认仍在所有指定路径查全部词。需要分范围时，例如 `inspect_code(query=["Run", "prompt_version"], path=["workbench/evaluation", "tests"], paired=true, whole_word=true, items=["workbench/evaluation/quiz_models.py:Run"])`。按等长数组逐对查，最多 8 对，合并返回命中行。各对没有单独的空结果或完成标记，截断时须补查。交叠范围只扫描一次，`items` 单独核验。缓存保留词与路径的对应关系。整词模式用标准库 `re.escape` 匹配字面量，要求两侧均无 Unicode 单词字符（含下划线）。两项开关均不能与 `symbol=true` 合用。
-- 字面检索和组合搜读对同文件多行只写一次路径，包括未达 4000 字符的短结果。保留原行号、命中与邻行标记。路径触发脱敏时保留逐行遮盖。`read_batch` 和 `inspect_code` 在分配预算后，若同一快照前段已完整展示某项的连续编号行，则该项可简写为 `[3 ok]` 和 `L2-7 见[2]`。整文件、带定位提示的读取、遮盖行、未展示或部分重叠的区间不作简写。每项仍独立校验并保留空项、错误和截断状态。复用 StructuredTool、清单、快照及分段预算。LangChain 的 `BaseRetriever.invoke` 不提供逐词路径授权和原行号，`PythonCodeTextSplitter` 无法判断同一快照在截断后实际展示的行，`Runnable.batch` 也不能合并已经发出的请求。见[搜读对照和遮盖](../../tests/test_agent_tools.py)、[整词和范围](../../tests/test_source_tools.py)、[缓存隔离](../../tests/test_tool_cache.py)。
+- 字面检索和组合搜读对同文件多行只写一次路径，包括未达预算的短结果。保留原行号、命中与邻行标记。路径触发脱敏时保留逐行遮盖。`read_batch` 和 `inspect_code` 在分配预算后，若同一快照前段已完整展示某项的连续编号行，则该项可简写为 `[3 ok]` 和 `L2-7 见[2]`。整文件、带定位提示的读取、遮盖行、未展示或部分重叠的区间不作简写。每项仍独立校验并保留空项、错误和截断状态。复用 StructuredTool、清单、快照及分段预算。LangChain 的 `BaseRetriever.invoke` 不提供逐词路径授权和原行号，`PythonCodeTextSplitter` 无法判断同一快照在截断后实际展示的行，`Runnable.batch` 也不能合并已经发出的请求。见[搜读对照和遮盖](../../tests/test_agent_tools.py)、[整词和范围](../../tests/test_source_tools.py)、[缓存隔离](../../tests/test_tool_cache.py)。
 - [验证工具](check_tools.py)的 `path` 接受单值或 1 至 8 项数组。pytest 限测试文件或节点，Ruff、mypy 限 Python 文件。逐项校验整批后按规范路径去重，同类目标用一个进程，整批沿用 90 秒与 512 KiB 输出限制。需要隔离的目标分开调用。多目标 pytest 复用锁定版的重叠选择器处理，并用 `-rfEp` 短摘要核对通过数和每个目标的通过记录。缺少证据或某一目标全部跳过均报失败。单目标沿用原摘要规则。
 - [角色指令](../models/codex_model.py)提示同一角色避免重复查询未变的内容，截断或证据不足时补查。独立测试、审查仍各自核验。一次多目标请求只产生一次实际工具调用，仍按原工具名计量。LangChain `Runnable.batch` 默认并发执行多次调用，无法合并进程的启动和检查开销，因此把已核验的目标作为一次 `StructuredTool` 调用的参数。
 - `search_code` 的 query、path 各可传单值或最多 8 项，按单行字面量取并集。路径支持文件、目录、清单内的 glob。标准库 fnmatchcase 逐段匹配，`*` 不跨目录，`**` 匹配零层或多层目录。`search_files` 的无目录模式在各层匹配文件名。兼容反斜杠及库内绝对路径。合法未命中返回空，显式读取缺失文件或越界仍报错。
-- `read_batch` 的 items 按序接受 1 至 8 项，如 `a.py:Run`、`a.py:2-8`、`README.md#启动` 或完整文件名。单次复用同文件快照与 AST。单项出错保留其余片段并报告失败。已获准读取的起始行越界时附带文件行数。正文含标签最多 4000 字符，短项的剩余额度由长项均分，截断保留整行。常见凭据行会遮盖，不能以此授权处理敏感材料。
+- `read_batch` 的 items 按序接受 1 至 8 项，如 `a.py:Run`、`a.py:2-8`、`README.md#启动` 或完整文件名。单次复用同文件快照与 AST。单项出错保留其余片段并报告失败。已获准读取的起始行越界时附带文件行数。正文含标签最多 8000 字符，短项的剩余额度由长项均分，截断保留整行。常见凭据行会遮盖，不能以此授权处理敏感材料。
 - 显式 `search_code(query="langchain", path="uv.lock")` 只查根目录 Git 跟踪的锁文件。快照限制 2 MiB，以标准库 tomllib 解析，用锁定的 packaging 校验包名和版本。普通文本检索不能隔离包来源、下载地址和其他字段，故只返回标明为摘要的包名和版本，不生成行号。原文不进入普通读取、通配符或差异清单，涉及锁文件的结果不跨批缓存。
 - [工具契约](agent_tools.py)复用 Pydantic 严格参数和关闭追踪的 LangChain StructuredTool。Runnable.batch 默认并发调用，不能管理 CLI 内部的 RPC 身份和合用沙箱。按线程、轮次、调用编号和实参核对，同角色 40 毫秒内最多 12 个只读调用合并为一批，相同参数去重，逐项响应和计量。验证先清空读队列，单次独立使用工作区写权限。宿主固定根目录、权限和禁网设置。输出状态 `ok`、`empty`、`error` 分别表示命中、无匹配、失败。批次异常不拆分重发。
 - [请求内复用](tool_cache.py)用 ContextVar 隔离，至多暂存 64 项脱敏检索和读取结果。按根目录、工具和参数匹配，每批重建可读清单，复核本次依赖的路径和实际读取内容的 SHA-256。显式读取只依赖点名文件，搜索复核当前目录或通配符展开的路径，清单查询仍核对完整范围。无关文件增删不使点名读取失效。不共享错误、验证、Git 状态或判断。请求结束清空。

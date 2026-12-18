@@ -6,7 +6,9 @@ from unittest.mock import patch
 
 import pytest
 
+from workbench.agents import Role
 from workbench.context.source_context import build_source_context
+from workbench.retrieval.code_index import parse_symbols
 from workbench.retrieval.code_search import code_guidance
 from workbench.retrieval.project_ranking import retrieval_session
 
@@ -85,6 +87,23 @@ def test_changed_body_is_visible_across_roles_within_original_budget(repo: Path)
         assert "变动线索" not in build_source_context(repo, "test")
 
 
+def test_review_reserves_space_for_changed_line_before_neighbors(repo: Path) -> None:
+    source = repo / _PATH
+    head = "def calculate_total(value):\n" + "    value += 1\n" * 80
+    source.write_text(head + "    return value\n", encoding="utf8")
+    with retrieval_session(_QUERY, "static"):
+        assert code_guidance(repo, "task")
+        build_source_context(repo, "task", role=Role.BACKEND_DEVELOPER)
+        changed = "    return " + " + ".join(["value"] * 66)
+        source.write_text(head + changed + "\n", encoding="utf8")
+        assert code_guidance(repo, "review")
+        text = build_source_context(
+            repo, "review", role=Role.CODE_REVIEWER, locations=(f"{_PATH}:calculate_total@1",)
+        )
+        assert f"82: {changed}" in text and len(text) <= 1800
+        assert "1优先L79-82" in text
+
+
 def test_plan_uses_coverage_and_never_opens_handoff_paths(repo: Path) -> None:
     locations = (f"{_PATH}:adjust@42", f"{_PATH}:calculate_total", "frontend/page.ts:render")
     with retrieval_session(_QUERY, "static"):
@@ -94,6 +113,65 @@ def test_plan_uses_coverage_and_never_opens_handoff_paths(repo: Path) -> None:
     with patch("workbench.context.source_context.require_source", side_effect=AssertionError):
         hint = build_source_context(repo, "review", locations=locations)
         assert "inspect_code读1,2" in hint and _PATH not in hint
+
+
+def test_review_prioritizes_change_constructor_and_deserialization(repo: Path) -> None:
+    model = repo / _PATH
+    source = (
+        "from pydantic import BaseModel\n"
+        "class Item(BaseModel):\n    price: int\n"
+        "class Invoice(BaseModel):\n    items: list[Item]\n"
+        "def calculate_total(items): return sum(row.price for row in items)\n"
+    )
+    model.write_text(source, encoding="utf8")
+    path = "workbench/monitor/backend/store.py"
+    padding = "    prepare()\n" * 80
+    (repo / path).write_text(
+        "from .invoice import Invoice as Bill\n"
+        "def issue(items) -> Bill:\n" + padding + "    return Bill(items=items)\n"
+        "def load(data) -> Bill:\n" + padding + "    return Bill.from_row(data)\n",
+        encoding="utf8",
+    )
+    subprocess.run(["git", "add", path], cwd=repo, check=True)
+    with retrieval_session(f"修改 {_PATH} 中的 Invoice 类", "static"):
+        assert code_guidance(repo, "task")
+        build_source_context(repo, "task", role=Role.BACKEND_DEVELOPER)
+        model.write_text(
+            source.replace("def calculate", "    version: int = 1\ndef calculate"), encoding="utf8"
+        )
+        for locations in (
+            (f"{_PATH}:Invoice", f"{path}:load@2", "tests/test_cache.py:test_load"),
+            (),
+        ):
+            assert code_guidance(repo, "review")
+            text = build_source_context(
+                repo, "review", role=Role.CODE_REVIEWER, locations=locations
+            )
+            assert len(text) <= 1800 and "6:     version: int = 1" in text
+            assert (
+                "83:     return Bill(items=items)" in text
+                and "165:     return Bill.from_row(data)" in text
+            )
+            assert "def calculate_total" not in text and "class Item" not in text
+            if locations:
+                assert "2优先L162-165" in text
+
+
+def test_member_focus_requires_bound_owner_and_preserves_call_classification() -> None:
+    symbols = parse_symbols(
+        _PATH,
+        "class Invoice: pass\n"
+        "def save(item: Invoice): return item.serialize()\n"
+        "def load(data): return Invoice.from_row(data)\n"
+        "def rebound(item: Invoice):\n    item = replace()\n    return item.serialize()\n"
+        "def annotate(item: Invoice): return item\n"
+        "def both(data):\n    Invoice.from_row(data)\n    return Invoice()\n",
+    )
+    target = f"{_PATH}:Invoice"
+    for name, line in (("save", 2), ("load", 3), ("rebound", None), ("annotate", None)):
+        symbol = symbols[f"{_PATH}:{name}"]
+        assert symbol.call_line(target) == line and target not in symbol.calls
+    assert symbols[f"{_PATH}:both"].call_line(target) == 10
 
 
 def test_initial_context_reserves_space_for_related_definitions(repo: Path) -> None:

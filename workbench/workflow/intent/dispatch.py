@@ -9,7 +9,7 @@ from workbench.agents import Role
 from workbench.agents.role_agents import RolePhase
 from workbench.logger.workflow_progress import MAX_TASKS
 from workbench.tools.execution_evidence import VerificationEvidence
-from workbench.tools.tool_cache import ReadStats, ToolTimings
+from workbench.tools.tool_cache import ReadQuality, ReadStats, ToolTimings
 
 from .execution_report import Evidence
 
@@ -65,6 +65,7 @@ class DispatchRun(BaseModel):
     reused_reads: int | None
     eligible_reads: int | None
     read_stats: ReadStats | None = Field(default=None, exclude_if=lambda value: value is None)
+    read_quality: ReadQuality | None = Field(default=None, exclude_if=lambda value: value is None)
     tool_timings: ToolTimings | None = Field(default=None, exclude_if=lambda value: value is None)
     standard_tools: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     proof: VerificationEvidence | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -85,6 +86,12 @@ class DispatchRun(BaseModel):
             )
             if total == 0 or total != self.eligible_reads or stats.full != self.reused_reads:
                 raise ValueError("只读缓存明细与角色搜读计数不一致")
+        if self.read_quality is not None and (
+            stats is None
+            or self.eligible_reads is None
+            or not 0 < self.read_quality.observed <= self.eligible_reads - stats.failed
+        ):
+            raise ValueError("搜读质量计数超出有效返回范围")
         return self
 
     @classmethod
@@ -100,6 +107,7 @@ class DispatchRun(BaseModel):
         proof: VerificationEvidence | None = None,
         read_stats: ReadStats | None = None,
         tool_timings: ToolTimings | None = None,
+        read_quality: ReadQuality | None = None,
     ) -> Self:
         model, effort, chars = (metrics.get(key) for key in ("model", "effort", "context_chars"))
         return cls(
@@ -107,6 +115,7 @@ class DispatchRun(BaseModel):
             standard_tools=proof is not None,
             proof=proof,
             read_stats=read_stats,
+            read_quality=read_quality,
             tool_timings=tool_timings,
             phase=phase,
             task_id=number,

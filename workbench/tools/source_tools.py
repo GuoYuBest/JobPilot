@@ -13,6 +13,7 @@ from typing import Any, Literal
 from workbench.retrieval.code_index import Symbol, parse_symbols
 
 from . import tool_cache
+from .tool_reply import BATCH_LIMIT
 from .tool_scope import (
     SECRET_LINE,
     ToolError,
@@ -28,7 +29,6 @@ _MAX_FILES = 1024
 _MAX_CHARS = 16 * 1024 * 1024
 _MAX_MATCH_CHARS = 128 * 1024
 _MAX_ITEMS = 8
-_BATCH_LIMIT = 4000
 _MAX_SOURCES = 64
 _MAX_PER_SOURCE = 8
 _RANGE = re.compile(r"([0-9]+)-([0-9]+)")
@@ -141,7 +141,7 @@ def _search_source(
         yield from entries
         return
     rows = []
-    remaining = _BATCH_LIMIT
+    remaining = BATCH_LIMIT
     for row in entries:
         yield row
         if len(row) > remaining or SECRET_LINE.search(row):
@@ -547,9 +547,9 @@ def _read_item(root: Path, item: str, sources: dict[str, _Source]) -> str | _Num
         text = source.reuse("section", cached)
     else:
         text = _select_text(source, marker, selector)
-        if source.is_shared and text and len(text) <= _BATCH_LIMIT and not SECRET_LINE.search(text):
+        if source.is_shared and text and len(text) <= BATCH_LIMIT and not SECRET_LINE.search(text):
             _remember(source.sections, key, text)
-    text = text[:_BATCH_LIMIT]
+    text = text[:BATCH_LIMIT]
     return _Numbered(path, text) if _numbered_item(marker, selector) else text
 
 
@@ -583,7 +583,7 @@ def replay_batch(items: list[tool_cache.Selector], parts: list[tool_cache.Part])
             if not 1 <= start <= end or end - start >= len(rows):
                 return None
             try:
-                text = _number([rows[i] for i in range(start, end + 1)], start)[:_BATCH_LIMIT]
+                text = _number([rows[i] for i in range(start, end + 1)], start)[:BATCH_LIMIT]
             except KeyError:
                 return None
         sections.append(_Numbered(path, text) if _numbered_item(marker, selector) else text)
@@ -666,7 +666,9 @@ def _compact_numbered(rows: list[str], numbered: dict[int, str]) -> None:
                 break
 
 
-def format_sections(sections: Sequence[str | ToolError | _Numbered]) -> str:
+def format_sections(
+    sections: Sequence[str | ToolError | _Numbered], *, limit: int = BATCH_LIMIT
+) -> str:
     """按原序编号。短段的剩余额度由长段均分，整批只上报首个错误码。"""
     if isinstance(sections, str) or not 1 <= len(sections) <= _MAX_ITEMS:
         raise ToolError("invalid_arguments")
@@ -689,7 +691,7 @@ def format_sections(sections: Sequence[str | ToolError | _Numbered]) -> str:
             matches.append((i, section))
 
     # 先扣错误、空项和项间换行。按长度分配，按原序写回。
-    remaining = _BATCH_LIMIT - sum(map(len, rows)) - (len(rows) - 1)
+    remaining = limit - sum(map(len, rows)) - (len(rows) - 1)
     matches.sort(key=lambda pair: len(pair[1]))
     for used, (i, text) in enumerate(matches):
         budget = remaining // (len(matches) - used)

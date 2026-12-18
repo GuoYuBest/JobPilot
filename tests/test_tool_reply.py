@@ -8,7 +8,13 @@ from unittest.mock import patch
 import pytest
 
 from workbench.tools import agent_tools, read_worker, tool_cache
-from workbench.tools.tool_reply import TEXT_LIMIT, decode_reply, parse_replies
+from workbench.tools.tool_reply import (
+    BATCH_LIMIT,
+    SEARCH_LIMIT,
+    TEXT_LIMIT,
+    decode_reply,
+    parse_replies,
+)
 
 
 def _parse(raw: bytes, *jobs: dict[str, Any]) -> list[dict[str, Any]]:
@@ -30,7 +36,10 @@ def test_round_trip_keeps_partial_results_stamps_and_reuse_order() -> None:
             "reply": agent_tools._result("[1 ok]\n一\n[2 error=not_found]", "not_found"),
             "stamp": None,
         },
-        {"reply": agent_tools._result("x" * (TEXT_LIMIT + 1)), "stamp": stamp},
+        {
+            "reply": agent_tools._result("x" * (SEARCH_LIMIT + 1), name="search_code"),
+            "stamp": stamp,
+        },
         {"reply": agent_tools._result("[1 truncated]\n示例")},
         {"reused": True},
     ]
@@ -72,7 +81,11 @@ def test_failure_with_no_text_is_not_empty(tool: str, error: str, code: int | No
         ("read_batch", True, dict(text="")),
         ("read_batch", True, dict(error=None)),
         ("read_batch", True, dict(exit_code=0)),
-        ("read_batch", True, dict(text="a" * (TEXT_LIMIT + 1))),
+        ("read_batch", True, dict(text="a" * (BATCH_LIMIT + 1))),
+        ("inspect_code", True, dict(text="a" * (BATCH_LIMIT + 1))),
+        ("search_code", True, dict(text="a" * (SEARCH_LIMIT + 1))),
+        ("git_diff", True, dict(text="a" * (TEXT_LIMIT + 1))),
+        ("read_batch", True, dict(text="a" * TEXT_LIMIT, truncated=True)),
         ("read_batch", True, dict(text="… [truncated]")),
         ("read_batch", True, dict(truncated=True)),
         ("read_batch", True, dict(truncated=0)),

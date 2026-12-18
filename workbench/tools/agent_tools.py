@@ -26,7 +26,7 @@ from workbench.logger import log_event
 from workbench.logger.tool_names import TOOL_SUBTYPES
 
 from . import check_tools, read_worker, source_tools, symbol_context, tool_cache
-from .tool_reply import TEXT_LIMIT, TRUNCATION_MARKER, batch_texts, decode_reply, parse_replies
+from .tool_reply import TRUNCATION_MARKER, batch_texts, decode_reply, get_text_limit, parse_replies
 from .tool_scope import (
     PRIVATE_KEY,
     SECRET_LINE,
@@ -277,13 +277,14 @@ def redact_source(text: str) -> str:
 
 
 def _result(
-    text: str = "", error: str | None = None, exit_code: int | None = None
+    text: str = "", error: str | None = None, exit_code: int | None = None, *, name: str = ""
 ) -> dict[str, object]:
     safe = redact_source(text)
+    limit = get_text_limit(name)
     data: dict[str, object] = {
         "status": "error" if error else "ok" if safe else "empty",
-        "text": safe[:TEXT_LIMIT],
-        "truncated": len(safe) > TEXT_LIMIT or bool(TRUNCATION_MARKER.search(safe)),
+        "text": safe[:limit],
+        "truncated": len(safe) > limit or bool(TRUNCATION_MARKER.search(safe)),
     }
     if error:
         data["error"] = error
@@ -304,7 +305,7 @@ def repeated_read_reply(
     *, text: str = "本轮同参结果已核对未变，请沿用前次正文。确需重看可再次同参调用。"
 ) -> dict[str, object]:
     """同轮完整回执已核实且内容未变时，保留显式重读入口。"""
-    return _result(text)
+    return _result(text, name="read_batch")
 
 
 def _execute(root: Path, can_write: bool, name: str, arguments: object) -> dict[str, object]:
@@ -320,9 +321,9 @@ def _execute(root: Path, can_write: bool, name: str, arguments: object) -> dict[
                 infer_schema=False,
             )
             text = tool.invoke(values)
-        return _result(text)
+        return _result(text, name=name)
     except ToolError as exc:
-        return _result(exc.detail, exc.code, exc.exit_code)
+        return _result(exc.detail, exc.code, exc.exit_code, name=name)
     except PermissionError:
         return _result(error="access_denied")
     except (OSError, UnicodeError):
@@ -430,7 +431,10 @@ def _run_reads(root: Path, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     try:
         list_sources(root)
     except ToolError as exc:
-        return [{"reply": _result(exc.detail, exc.code, exc.exit_code)} for _ in jobs]
+        return [
+            {"reply": _result(exc.detail, exc.code, exc.exit_code, name=job["name"])}
+            for job in jobs
+        ]
     except (OSError, UnicodeError):
         return [{"reply": _result(error="read_failed")} for _ in jobs]
     if len(groups) == 1:
@@ -590,7 +594,7 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
         except ToolError as exc:
             key = bytes([i])
             order.append(key)
-            answers[key] = _result(exc.detail, exc.code)
+            answers[key] = _result(exc.detail, exc.code, name=name)
             continue
         identity = source_tools.query_identity(root, name, values)
         key = tool_cache.query_key(root, name, identity)
@@ -612,7 +616,7 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
                 stamp, parts = candidate
                 text = source_tools.replay_batch(selectors[key], parts)
                 if text is not None:
-                    job["stamp"], prior[key] = stamp, _result(text)
+                    job["stamp"], prior[key] = stamp, _result(text, name=name)
         jobs[key] = job
     if jobs:
         start = perf_counter()
@@ -629,17 +633,26 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
                 log_event("retrieval.reused", "已核对并复用只读结果")
             else:
                 answers[key] = item["reply"]
-            if cache is not None and jobs[key]["name"] in _CACHEABLE:
+            name = jobs[key]["name"]
+            if cache is not None and name in _CACHEABLE:
                 with cache.lock:
                     cache.record(item, counts[key], key in prior)
+                    body = None
+                    if (
+                        name in {"read_batch", "inspect_code", "search_code"}
+                        and answers[key]["success"]
+                    ):
+                        body = decode_reply(name, answers[key])
+                        cache.record_quality(
+                            key, counts[key], empty=body.status == "empty", truncated=body.truncated
+                        )
                     if item.get("reused") is True:
                         if key not in cache or cache[key][0] != jobs[key]["stamp"]:
                             cache.remember(key, jobs[key]["stamp"], answers[key])
                         continue
                     if item.get("stamp") and item["reply"]["success"]:
                         cache.remember(key, item["stamp"], answers[key])
-                        if key in selectors and (info := item.get("parts")):
-                            body = decode_reply("read_batch", answers[key])
+                        if body is not None and key in selectors and (info := item.get("parts")):
                             texts = batch_texts(body, info["lengths"])
                             indexed = tool_cache.index_batch(selectors[key], texts, info["digests"])
                             cache.batches[key] = root, indexed

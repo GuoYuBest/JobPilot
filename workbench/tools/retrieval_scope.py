@@ -85,7 +85,7 @@ _ROLE_ORDER = {
     Role.BACKEND_DEVELOPER: _DEVELOPMENT_ORDER,
     Role.FRONTEND_DEVELOPER: _DEVELOPMENT_ORDER,
     Role.TEST_ENGINEER: ("definition", "test", "related_test", "caller", "interface", "reference"),
-    Role.CODE_REVIEWER: ("definition", "interface", "caller", "reference", "test", "related_test"),
+    Role.CODE_REVIEWER: _DEVELOPMENT_ORDER,
 }
 
 
@@ -260,11 +260,22 @@ def _prepare_evidence(
         return _describe(result, budget, role)
     order = _ROLE_ORDER[role]
     priorities = {relation: index for index, relation in enumerate(order)}
+    # 审查同时查看直接构造与读写目标的成员操作。仅凭类型标注的引用不提升。
+    targets = {m.name for m in result.matches if m.relation == "definition"}
+    operations = {
+        m.name
+        for m in result.matches
+        if role is Role.CODE_REVIEWER
+        and m.relation in ("interface", "reference")
+        and (item := symbols.get(m.name))
+        and any(owner in targets for owner, _ in item.member_lines)
+    }
     matches = sorted(
         (m for m in result.matches if m.relation in priorities),
         key=lambda m: (
             m.relation != "definition",
             m.name not in preferred,
+            role is Role.CODE_REVIEWER and m.relation != "caller" and m.name not in operations,
             priorities[m.relation],
             m.relation == "reference" and m.is_interface,
         ),

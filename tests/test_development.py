@@ -3102,7 +3102,15 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
         json.dumps(_DOCUMENT),
         _plan(*tasks),
         _completed("private-receipt", locations=[{**_LOCATION, "path": "src/private-config.py"}]),
-        _completed("接口完成", locations=[_LOCATION], verification="private-self-check"),
+        _completed(
+            "接口完成",
+            locations=[
+                _LOCATION,
+                {"path": "src/api.py", "symbol": "search", "line": 11, "interface": None},
+            ],
+            calls=[{"caller": 2, "callee": 1, "line": 28}],
+            verification="private-self-check",
+        ),
         _completed("页面完成"),
         _PASSED,
         _AUDIT,
@@ -3141,6 +3149,9 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
         # 4 号与 2 号互不依赖，3 号仅依赖 2 号。独立验证拿到定位，不拿自检。
         assert prompt.count("src/private-config.py") == int(index in (6, 7))
         assert prompt.count("src/private-city.py") == int(index in (5, 6, 7))
+        assert prompt.count('"calls":[{"caller":2,"callee":1,"line":28}]') == int(
+            index in (5, 6, 7)
+        )
         assert ("private-self-check" in prompt) == (index == 5)
         if index in (5, 6, 7):
             assert "src/private-city.py:CityFilter.match@42" in prompt

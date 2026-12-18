@@ -61,6 +61,31 @@ def test_handoff_locations_are_required_and_may_be_empty() -> None:
     assert DevelopmentHandoff.model_validate_json(current.model_dump_json()) == current
 
 
+def test_calls_reference_the_current_handoff_and_preserve_old_snapshots() -> None:
+    old = DevelopmentHandoff.model_validate_json(json.dumps(_HANDOFF))
+    assert old.calls == () and "calls" not in old.model_dump()
+    caller = {**_LOCATION, "symbol": "load", "line": 6, "end_line": 12}
+    call = {"caller": 2, "callee": 1, "line": 12}
+    data = {**_HANDOFF, "locations": [_LOCATION, caller], "calls": [call]}
+    note = DevelopmentHandoff.model_validate_json(json.dumps(data))
+    assert note.model_dump(mode="json") == data
+    for bad in (
+        {"caller": 0},
+        {"caller": 3},
+        {"callee": True},
+        {"callee": 3},
+        {"line": "8"},
+        {"line": 5},
+        {"line": 13},
+        {"path": "other.py"},
+    ):
+        with pytest.raises(ValidationError):
+            DevelopmentHandoff.model_validate_json(json.dumps({**data, "calls": [{**call, **bad}]}))
+    for calls in ([call, call], [{**call, "line": n} for n in range(6, 10)]):
+        with pytest.raises(ValidationError):
+            DevelopmentHandoff.model_validate_json(json.dumps({**data, "calls": calls}))
+
+
 @pytest.mark.parametrize("field", ["reuse_review", "handoff"])
 def test_blocked_report_requires_explicit_null_fields(field: str) -> None:
     data = {"status": "blocked", "message": "缺少页面", "reuse_review": None, "handoff": None}

@@ -576,7 +576,7 @@ def test_unconfirmed_or_incomplete_reads_are_not_shortened() -> None:
         params = dict(threadId="t", turnId="r", item=dict(type="commandExecution", id="shell"))
         reader.receive(json.dumps(dict(method="item/started", params=params)).encode())
         assert _read_once(reader) == first
-        source.write_text("long_value = 1\n" * 500, encoding="utf8")
+        source.write_text("long_value = 1\n" * 600, encoding="utf8")
         long_read = _read_once(reader)
         assert json.loads(long_read["contentItems"][0]["text"])["truncated"]
         assert _read_once(reader) == long_read

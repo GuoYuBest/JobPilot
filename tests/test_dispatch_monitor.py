@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from workbench.agents import Role
 from workbench.monitor.backend import task_api
-from workbench.tools.tool_cache import ReadStats, ToolTimings
+from workbench.tools.tool_cache import ReadQuality, ReadStats, ToolTimings
 from workbench.workflow.entry import ChatRequest, DevelopmentTask
 from workbench.workflow.intent import RequirementDocument, TaskBreakdown, WorkTask, role_dispatch
 from workbench.workflow.intent.dispatch import Assignment, DispatchPlan, DispatchRun
@@ -60,6 +60,11 @@ def test_role_read_stats_are_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         role_dispatch, "read_counts", Mock(side_effect=[(2, 3), (3, 9), (3, 9), (3, 9), None, None])
     )
+    prior = ReadQuality(observed=2, repeated=1, complete=1, truncated=0)
+    final = ReadQuality(observed=6, repeated=2, complete=3, truncated=1)
+    monkeypatch.setattr(
+        role_dispatch, "read_quality", Mock(side_effect=[prior, final, final, final, None, None])
+    )
     initial = ToolTimings(read_batches=1, read_ms=42)
     measured = ToolTimings(read_batches=3, read_ms=58, lint_calls=1, lint_ms=100)
     monkeypatch.setattr(
@@ -72,6 +77,7 @@ def test_role_read_stats_are_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
         dispatch.save()
     run, idle, unmeasured = dispatch.state.dispatch_runs
     assert (run.reused_reads, run.eligible_reads) == (1, 6)
+    assert run.read_quality == ReadQuality(observed=4, repeated=1, complete=2, truncated=1)
     assert run.tool_timings == ToolTimings(read_batches=2, read_ms=16, lint_calls=1, lint_ms=100)
     assert run.read_stats == ReadStats(
         full=1,
@@ -90,9 +96,22 @@ def test_role_read_stats_are_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (unmeasured.reused_reads, unmeasured.eligible_reads) == (None, None)
     for item in (idle, unmeasured):
         assert "read_stats" not in item.model_dump()
+        assert "read_quality" not in item.model_dump()
         assert "tool_timings" not in item.model_dump()
-    legacy = run.model_dump_json(exclude={"read_stats", "tool_timings"})
-    assert DispatchRun.model_validate_json(legacy).model_dump_json() == legacy
+    for missing in ({"read_quality"}, {"read_stats", "read_quality", "tool_timings"}):
+        legacy = run.model_dump_json(exclude=missing)
+        assert DispatchRun.model_validate_json(legacy).model_dump_json() == legacy
+    for quality in (
+        {"observed": 0, "repeated": 0, "complete": 0, "truncated": 0},
+        {**dict(final), "observed": 6},
+        {**dict(final), "observed": 5, "truncated": 3},
+        {**dict(final), "observed": 5, "repeated": 6},
+        {**dict(final), "observed": 5, "raw": "private"},
+        {**dict(final), "observed": 5, "truncated": True},
+        {"observed": 5},
+    ):
+        with pytest.raises(ValueError):
+            DispatchRun.model_validate({**dict(run), "read_quality": quality})
     for change in ({"reused_reads": 2}, {"eligible_reads": 5}, {"eligible_reads": None}):
         with pytest.raises(ValueError, match="缓存明细"):
             DispatchRun.model_validate({**dict(run), **change})
@@ -127,6 +146,7 @@ def test_dispatch_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
         (0, 1),
         None,
         read_stats=ReadStats(cold=1),
+        read_quality=ReadQuality(observed=1, repeated=0, complete=1, truncated=0),
         tool_timings=ToolTimings(read_batches=1, read_ms=37),
     )
     with TestClient(app) as client:

@@ -73,7 +73,32 @@ def test_scope_and_partial_read_accounting(repo: Path) -> None:
             partial=2, uncovered=1, failed=1, file_reuses=3, search_reuses=2
         )
         assert tool_cache.read_counts() == (1, 7)
+        assert tool_cache.read_quality() == tool_cache.ReadQuality(
+            observed=6, repeated=3, truncated=0, complete=6
+        )
     assert tool_cache.read_stats() is None
+    assert tool_cache.read_quality() is None
+
+
+def test_quality_counts_empty_and_truncated_per_request(repo: Path) -> None:
+    (repo / "README.md").write_text("x" * 9000, encoding="utf8")
+    with tool_cache.tool_session(), patch.object(agent_tools, "_sandbox", side_effect=_worker):
+        for _ in range(2):
+            assert _batch(repo, "README.md")["success"]
+        assert agent_tools.call_tool("codex", repo, False, "search_code", {"query": "absent"})[
+            "success"
+        ]
+        assert agent_tools.call_tool("codex", repo, False, "search_files", {"pattern": "*.md"})[
+            "success"
+        ]
+        assert tool_cache.read_quality() == tool_cache.ReadQuality(
+            observed=3, repeated=1, truncated=2, complete=0
+        )
+        with tool_cache.tool_session():
+            assert _batch(repo, "README.md")["success"]
+            assert tool_cache.read_quality() == tool_cache.ReadQuality(
+                observed=1, repeated=0, truncated=1, complete=0
+            )
 
 
 def test_role_batch_replay(repo: Path) -> None:
@@ -124,6 +149,9 @@ def test_role_batch_replay(repo: Path) -> None:
         assert jobs == [4, 2]
         assert (execute.call_count, snapshot.call_count, parse.call_count) == (4, 6, 1)
         assert tool_cache.read_counts() == (3, 7)
+        assert tool_cache.read_quality() == tool_cache.ReadQuality(
+            observed=7, repeated=3, truncated=0, complete=7
+        )
 
 
 def test_reparse_same_size_change_within_a_batch_and_reset_afterward(repo: Path) -> None:
@@ -271,6 +299,10 @@ def test_join_only_fully_covered_intervals_of_the_same_snapshot(repo: Path) -> N
         _batch(repo, "README.md:3-5")
         assert "4: four" in str(_batch(repo, "README.md:2-4"))
         assert tool_cache.read_counts() == (1, 3)
+        # 片段重组可完整命中缓存，三次的请求范围仍然不同。
+        assert tool_cache.read_quality() == tool_cache.ReadQuality(
+            observed=3, repeated=0, truncated=0, complete=3
+        )
         assert "6: six" in str(_batch(repo, "README.md:4-7"))
         assert "stamp" not in worker.call_args.args[-1][0]
         assert "invalid_arguments" in str(_batch(repo, "README.md:3-2"))
@@ -291,7 +323,7 @@ def test_join_only_fully_covered_intervals_of_the_same_snapshot(repo: Path) -> N
         assert not _batch(repo, "README.md:1-3")["success"]
 
 
-@pytest.mark.parametrize("text", ["api_key = 'fake'\nsafe", "safe\n" + "x" * 5000])
+@pytest.mark.parametrize("text", ["api_key = 'fake'\nsafe", "safe\n" + "x" * 9000])
 def test_partial_hidden_or_truncated_sections_never_supply_a_new_range(
     repo: Path, text: str
 ) -> None:

@@ -1,5 +1,6 @@
 import { Fragment } from 'react'
 import { phaseNames, riskNames, strategyNames, timingSteps, type DispatchPlan, type DispatchRun } from './dispatch'
+import { ratio } from './evaluation'
 import { roleName } from './labels'
 import type { TaskView } from './task-api'
 
@@ -15,7 +16,7 @@ export function ProposedEffort({ plan, id }: { plan: DispatchPlan; id: number })
 }
 
 function ToolDetails({ run }: { run: DispatchRun }) {
-  const { read_stats: stats, tool_timings: time } = run
+  const { read_stats: stats, read_quality: quality, tool_timings: time } = run
   const steps = time ? timingSteps(time).filter(([, count]) => count > 0) : []
   if (!stats && !steps.length) return null
   return <tr><td colSpan={6}>
@@ -23,6 +24,11 @@ function ToolDetails({ run }: { run: DispatchRun }) {
       <summary>{roleName(run.role)} · 工具明细</summary>
       {stats && <>
         <p>搜读结果　完整命中 {stats.full} · 部分复用 {stats.partial} · 无候选 {stats.cold} · 旧结果失效 {stats.changed} · 范围未覆盖 {stats.uncovered} · 失败 {stats.failed}</p>
+        {quality && <p title="统计 read_batch、inspect_code 和 search_code 的成功返回，含空结果。同一会话中相同查询从第二次起计重复，文件变化后仍计。有效覆盖指非空且未截断。">
+          搜读质量　截断率 {ratio(quality.truncated, quality.observed)}（{quality.truncated}/{quality.observed}）
+          {' · 重复读取率 '}{ratio(quality.repeated, quality.observed)}（{quality.repeated}/{quality.observed}）
+          {' · 有效覆盖率 '}{ratio(quality.complete, quality.observed)}（{quality.complete}/{quality.observed}）
+        </p>}
         <p>复用文件次　文件 {stats.file_reuses} · 片段 {stats.section_reuses} · 检索 {stats.search_reuses} · 语法树 {stats.ast_reuses}（可重叠） · 清单变化 {stats.manifest_changes} 次</p>
       </>}
       {steps.length > 0 && <p>累计耗时　{steps

@@ -30,6 +30,21 @@ def test_mixed_items_choose_combined_lookup_only_for_missing_evidence() -> None:
     assert "非Python无行号1用search_code按符号搜" in hint and "read_batch" not in hint
 
 
+def test_focus_ranges_use_current_shown_symbols_and_original_positions() -> None:
+    hint = plan_reads(
+        "review",
+        (_SEEN, _UI, _TARGET + "@77", _TARGET, "frontend/page.ts:load@2"),
+        frozenset({_SEEN}),
+        (_SEEN, _TARGET),
+        focus_ranges={_SEEN: (2, 5), _TARGET: (108, 124), "frontend/page.ts:load": (3, 8)},
+    )
+    assert "inspect_code读3,5" in hint and "3优先L108-124" in hint
+    assert hint.count("优先") == 1 and "77" not in hint and len(hint) <= 95
+    assert "优先" not in plan_reads(
+        "test", (_TARGET,), frozenset(), (_TARGET,), focus_ranges={_TARGET: (7, 5)}
+    )
+
+
 @pytest.mark.parametrize("phase", [None, "summary", "breakdown", "other"])
 def test_unsupported_phases_never_suggest_tools(phase: str | None) -> None:
     assert plan_reads(phase, (_TARGET,), frozenset(), (_SEEN,)) == ""

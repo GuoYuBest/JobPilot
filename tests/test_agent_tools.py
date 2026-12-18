@@ -20,6 +20,7 @@ from workbench.tools.agent_tools import (
     resolve_fork_tool,
     tool_specs,
 )
+from workbench.tools.tool_reply import decode_reply, parse_replies
 from workbench.tools.tool_scope import ToolError, list_sources, source_scope
 
 
@@ -263,13 +264,45 @@ def _worker(
     return agent_tools._run_jobs(root, verify, jobs)
 
 
+def test_long_batch_preserves_partial_errors_and_verified_replay(repo: Path) -> None:
+    content = "示例" * 3500
+    (repo / "notes.txt").write_text(content, encoding="utf8")
+    jobs = [
+        {"name": "read_batch", "arguments": {"items": ["notes.txt"]}},
+        {"name": "inspect_code", "arguments": {"query": "Visible", "items": ["notes.txt"]}},
+        {"name": "read_batch", "arguments": {"items": ["notes.txt", "notes.txt:2-2"]}},
+    ]
+    raw = json.dumps(_worker("mock", repo, False, jobs), ensure_ascii=False).encode()
+    results = parse_replies(raw, jobs, cacheable=agent_tools._CACHEABLE)
+    assert results[0]["parts"]["lengths"] == [len(content)]
+    for job, result in zip(jobs, results, strict=True):
+        body = decode_reply(str(job["name"]), result["reply"])
+        assert not body.truncated and content in body.text
+    assert not results[2]["reply"]["success"]
+    with tool_cache.tool_session(), patch.object(agent_tools, "_sandbox", side_effect=_worker):
+        for item in ("notes.txt", "notes.txt:1-1"):
+            result = call_tool("mock", repo, False, "read_batch", {"items": [item]})
+            assert decode_reply("read_batch", result).text.endswith(content)
+        assert tool_cache.read_counts() == (1, 2)
+    delta = agent_tools.repeated_read_reply(text=content)
+    assert decode_reply("read_batch", delta).text == content
+
+
+@pytest.mark.parametrize("symbol", [False, True])
+def test_search_supports_six_thousand_characters_for_both_modes(repo: Path, symbol: bool) -> None:
+    (repo / "sample.py").write_text("def marker():\n" + "    marker()\n" * 500, encoding="utf8")
+    result = _execute(repo, False, "search_code", dict(query="marker", symbol=symbol))
+    body = decode_reply("search_code", result)
+    assert body.truncated and 5900 <= len(body.text) <= 6000
+
+
 def test_scoped_inspection_covers_two_searches_and_a_read_in_one_call(repo: Path) -> None:
-    (repo / "api.py").write_text("check()\n" * 250 + "return Run()\n", encoding="utf8")
-    (repo / "cases.py").write_text("Run()\n" * 250 + "check()\n", encoding="utf8")
+    (repo / "api.py").write_text("check()\n" * 500 + "return Run()\n", encoding="utf8")
+    (repo / "cases.py").write_text("Run()\n" * 500 + "check()\n", encoding="utf8")
     items = ["sample.py:Visible"]
     args = dict(query=["Run", "check"], path=["api.py", "cases.py"], items=items)
     broad = _contents(_execute(repo, False, "inspect_code", args))
-    assert broad["truncated"] and "251: check()" not in broad["text"]
+    assert broad["truncated"] and "501: check()" not in broad["text"]
     first = _contents(
         _execute(repo, False, "inspect_code", dict(query="Run", path="api.py", items=items))
     )
@@ -277,8 +310,8 @@ def test_scoped_inspection_covers_two_searches_and_a_read_in_one_call(repo: Path
     combined = _contents(_execute(repo, False, "inspect_code", dict(args, paired=True)))
     assert not combined["truncated"]
     assert combined["text"] == first["text"].replace("\n[2 ok]", f"\n{second['text']}\n[2 ok]")
-    assert "api.py:251: return Run()" in combined["text"]
-    assert "cases.py:251: check()" in combined["text"] and "class Visible:" in combined["text"]
+    assert "api.py:501: return Run()" in combined["text"]
+    assert "cases.py:501: check()" in combined["text"] and "class Visible:" in combined["text"]
 
 
 @pytest.mark.parametrize("lines", [3, 120])

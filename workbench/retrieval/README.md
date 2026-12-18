@@ -69,6 +69,8 @@ print(result.status, result.matches, result.missing)
 
 [请求内排序状态](project_ranking.py)为[首轮代码快照](../context/source_context.py)保留首次开发时已定位定义的起行及逐行 SHA-256 摘要，最多 16 个定义，每个最多 1024 行，超过行数的定义跳过。按副本路径和限定名隔离，调度结束即释放。LangChain 检索结果不维护跨阶段的行号对应关系。定位提示只引导角色补查必要缺口。
 
-[Python 索引](code_index.py)沿用 AST 中的调用表达式和导入绑定，给每个原始直接调用目标保留最早的行号。相同名称的类型标注不计入调用，跨文件推断出的附加关系不生成行号。LangChain 通用检索接口无法区分这些引用。仅在[首轮快照](../context/source_context.py)选择片段时读取行号，结果分类与权限不变。
+[代码定位](code_search.py)每次从当前快照取行号。仅整体移位的定义保留正常相关性排序，正文变化和新增的已命中定义可优先进入跟进阶段。已记录的变动行随之后的整体移位同步调整。见[跨阶段回归](../../tests/test_code_search.py)。
+
+[Python 索引](code_index.py)沿用 AST 中的调用表达式和导入绑定，分别记录首次直接调用和首次成员调用行。后者可用于定位已绑定类型或带明确类型标注的参数的读写，例如反序列化。单独的类型标注不计入调用，跨文件推断出的附加关系不生成行号。LangChain 通用检索接口无法区分这些引用。仅在[首轮快照](../context/source_context.py)选择片段和建议补查范围时使用，结果分类与权限不变。见[成员调用回归](../../tests/test_source_context.py)。
 
 见[模拟集成测试](../tests/test_retriever.py)、[角色提示验证](../../tests/test_development.py)和[真实仓库评测](../evaluation/README.md)。

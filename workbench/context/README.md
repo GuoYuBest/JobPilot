@@ -18,7 +18,7 @@
 
 [预检索坐标](../tools/retrieval_scope.py)与当前片段的路径、限定名和起止行全部匹配时，原坐标连同关系和接口提示移到片段标题。无法展示正文时保留坐标。项目经理的首个目标仅当过滤后能完整展示时可从 300 字放宽到 560 字，仍为调用方和测试保留空间。其他目标沿用原配额。复用检索的 `Match` 与 `Symbol`，LangChain 的 `BaseRetriever` 和 `PythonCodeTextSplitter` 无法核实两者的行区间与角色预算。见[交接回归](../../tests/test_dispatch_context.py)。
 
-长调用方优先展示[静态索引](../retrieval/code_index.py)中目标的首次直接调用，避免类型标注占满窗口。变动行仍优先，无法定位可展示的调用时沿用标识符线索。后续片段中有直接调用时在原总预算内多预留 160 字符。复用 `tokenize`、凭据过滤和 LangChain 消息预算，`PythonCodeTextSplitter` 不提供别名绑定与原始行号。见[调用点和测试辅助函数回归](../../tests/test_dispatch_context.py)。
+审查时优先保留正文变动、直接调用方及读写目标的成员调用，纯移位只更新坐标。长函数按变动行、[静态索引](../retrieval/code_index.py)中的首次直接调用、成员调用、标识符依次选择窗口，避免类型标注占满片段。后续有直接或成员调用时在原总预算内多预留 160 字符。已展示但不完整且超过 40 行的定义，在本轮位置清单内且有可靠变动或调用行时，可提示聚焦其前 3 行至后 10 行，范围不超出定义。仍由工具重新核验权限。复用 `tokenize`、凭据过滤和 LangChain 消息预算，`PythonCodeTextSplitter` 不提供别名绑定与原始行号。见[长函数补查](../../tests/test_source_context.py)与[测试辅助函数回归](../../tests/test_dispatch_context.py)。
 
 工作台架构固定为 [workbench/ARCHITECTURE.md](../ARCHITECTURE.md)。缺失时按该路径提示。规则和测试说明只精简与当前核对值完全匹配的章节。其余章节保留原文，含未隔离的专用内容时拒绝加载。
 

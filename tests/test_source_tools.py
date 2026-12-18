@@ -173,7 +173,7 @@ def test_inspect_code_limits_and_partial_failures(root: Path) -> None:
     assert "[1 error=" in failure.value.detail and "[2 ok]" in failure.value.detail
     (root / _API).write_text("total()\n" * 1500, encoding="utf8")
     text = tools.inspect_code(root, "total", [f"{_MODEL}:2-3"] * 7, _API)
-    assert text.startswith("[1 truncated]") and "[8 ok]" in text and len(text) <= 4000
+    assert text.startswith("[1 truncated]") and "[8 ok]" in text and len(text) <= 8000
 
 
 def test_numbered_lines_and_range_validation(root: Path) -> None:
@@ -350,7 +350,7 @@ def test_read_reference_requires_complete_matching_numbered_lines(root: Path) ->
 
 def test_batch_never_points_to_missing_lines_or_forged_numbers(root: Path) -> None:
     (root / _DOC).write_text(
-        "2: example content\nexample content\n" + "x" * 4200 + "\nlast line", encoding="utf8"
+        "2: example content\nexample content\n" + "x" * 8200 + "\nlast line", encoding="utf8"
     )
     text = tools.read_batch(root, [_DOC, _DOC + ":2-2", _DOC + ":1-4", _DOC + ":4-4"])
     assert "[1 truncated]" in text and "[2 ok]\n2: example content" in text
@@ -358,45 +358,45 @@ def test_batch_never_points_to_missing_lines_or_forged_numbers(root: Path) -> No
 
 
 def test_batch_truncates_only_between_lines_and_reports_every_part(root: Path) -> None:
-    (root / _DOC).write_text("start\n" + "x" * 5000 + "secret=value\n", encoding="utf8")
+    (root / _DOC).write_text("start\n" + "x" * 9000 + "secret=value\n", encoding="utf8")
     results = tools.read_batch(root, [_DOC] * 7 + [_MODEL + ":2-3"])
-    assert len(results) <= 4000 and "xxx" not in results
+    assert len(results) <= 8000 and "xxx" not in results
     assert all(f"[{n} truncated]\nstart" in results for n in range(1, 8))
     assert "[8 ok]\n2: def total" in results
 
 
 @pytest.mark.parametrize("long_first", [False, True])
 def test_batch_reuses_short_items_budget_in_either_order(root: Path, long_first: bool) -> None:
-    long_text = "a" * 3600
+    long_text = "a" * 7600
     (root / _DOC).write_text(long_text, encoding="utf8")
     items = [_MODEL + ":2-3", _MODEL + ":missing", _DOC]
     if long_first:
         items.reverse()
     result = tools.read_batch(root, items)
-    assert len(result) <= 4000 and "truncated" not in result
+    assert len(result) <= 8000 and "truncated" not in result
     assert f"[{items.index(_DOC) + 1} ok]\n{long_text}" in result
     assert f"[{items.index(_MODEL + ':missing') + 1} empty]" in result
     assert "2: def total" in result
 
 
 def test_batch_shares_extra_budget_between_long_parts(root: Path) -> None:
-    (root / _DOC).write_text("a" * 1700 + "\n" + "b" * 900, encoding="utf8")
-    (root / _API).write_text("c" * 1800 + "\n" + "d" * 900, encoding="utf8")
+    (root / _DOC).write_text("a" * 3700 + "\n" + "b" * 900, encoding="utf8")
+    (root / _API).write_text("c" * 3800 + "\n" + "d" * 900, encoding="utf8")
     result = tools.read_batch(root, [_DOC, _MODEL + ":2-2", _API])
     assert result.splitlines() == [
         "[1 truncated]",
-        "a" * 1700,
+        "a" * 3700,
         "[2 ok]",
         "2: def total(count):",
         "[3 truncated]",
-        "c" * 1800,
+        "c" * 3800,
     ]
-    assert len(result) <= 4000
+    assert len(result) <= 8000
 
 
 def test_batch_out_of_range_only_reports_authorized_line_counts(root: Path) -> None:
     (root / _DOC).write_text("", encoding="utf8")
-    (root / _API).write_text("v" * 3500, encoding="utf8")
+    (root / _API).write_text("v" * 7500, encoding="utf8")
     with pytest.raises(ToolError, match="out_of_range") as error:
         tools.read_batch(root, [_MODEL + ":8-8", "../private.py:3-5", _DOC + ":1-2", _API])
     assert error.value.detail.splitlines() == [
@@ -404,16 +404,16 @@ def test_batch_out_of_range_only_reports_authorized_line_counts(root: Path) -> N
         "[2 error=invalid_path]",
         "[3 error=out_of_range] lines=0",
         "[4 ok]",
-        "v" * 3500,
+        "v" * 7500,
     ]
-    assert len(error.value.detail) <= 4000
+    assert len(error.value.detail) <= 8000
 
 
 def test_section_budget_counts_labels_and_separators(root: Path) -> None:
-    sections = ["定义\n" + "a" * 3940, "引用", ""]
-    sections[0] += "b" * (4000 - len(tools.format_sections(sections)))
+    sections = ["定义\n" + "a" * 7940, "引用", ""]
+    sections[0] += "b" * (8000 - len(tools.format_sections(sections)))
     exact = tools.format_sections(sections)
-    assert len(exact) == 4000 and "truncated" not in exact
+    assert len(exact) == 8000 and "truncated" not in exact
     (root / _DOC).write_text(sections[0], encoding="utf8")
     assert tools.format_sections([sections[0]]) == tools.read_batch(root, [_DOC])
     sections[0] += "x"

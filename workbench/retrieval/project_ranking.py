@@ -75,7 +75,6 @@ class _SourceSnapshot:
     digest: bytes
     symbols: dict[str, "Symbol"]
     updated: dict[str, int] = field(default_factory=dict)
-    moved: frozenset[str] = frozenset()
     selected: tuple[str, ...] = ()
 
 

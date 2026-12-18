@@ -6,7 +6,6 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from .source_tools import (
-    _BATCH_LIMIT,
     _get_source,
     _location,
     _match,
@@ -17,6 +16,7 @@ from .source_tools import (
     format_sections,
     search_paths,
 )
+from .tool_reply import SEARCH_LIMIT
 from .tool_scope import ToolError, normalize_path
 
 _MAX_LOCATIONS = 8
@@ -62,7 +62,7 @@ def _scan_records(root: Path, paths: list[str], query: str) -> Iterator[tuple[in
 
 
 def search_symbol_context(root: Path, query: str, path: str | list[str] = "") -> str:
-    """标题和片段共用批量读取预算。只扫描原检索范围，不沿导入追加路径。"""
+    """标题和片段共用检索预算。只扫描原检索范围，不沿导入追加路径。"""
     _validate_term(query)
     if not query.isidentifier() or keyword.iskeyword(query):
         raise ToolError("invalid_arguments")
@@ -73,6 +73,6 @@ def search_symbol_context(root: Path, query: str, path: str | list[str] = "") ->
     sections = [""] * len(titles)
     for group, row in _scan_records(root, paths, query):
         # 保留首次溢出的完整行，由 format_sections 统一标记截断。
-        if len(sections[group]) < _BATCH_LIMIT:
+        if len(sections[group]) < SEARCH_LIMIT:
             sections[group] = (sections[group] or titles[group]) + "\n" + row
-    return format_sections(sections)
+    return format_sections(sections, limit=SEARCH_LIMIT)

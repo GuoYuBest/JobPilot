@@ -81,6 +81,21 @@ class ReadStats(FileReuse):
     failed: NonNegativeInt = 0
 
 
+class ReadQuality(_Counters):
+    """三种搜读工具成功返回的次数。重复项也可能被截断或为空。"""
+
+    observed: NonNegativeInt
+    truncated: NonNegativeInt
+    repeated: NonNegativeInt
+    complete: NonNegativeInt
+
+    @model_validator(mode="after")
+    def check_totals(self) -> Self:
+        if self.repeated > self.observed or self.complete + self.truncated > self.observed:
+            raise ValueError("搜读质量计数不一致")
+        return self
+
+
 class ReadObservation(FileReuse):
     changed: bool = False
 
@@ -125,6 +140,18 @@ class Cache(dict[bytes, Entry]):
         self.total = 0
         self.stats: Counter[str] = Counter()
         self.timings: Counter[str] = Counter()
+        self.quality = Counter(observed=0, truncated=0, repeated=0, complete=0)
+        self.seen_queries: set[bytes] = set()
+
+    def record_quality(self, key: bytes, count: int, *, empty: bool, truncated: bool) -> None:
+        """持锁记录已核验的成功回执。按会话内的归一化查询摘要计重复，独立于命中。"""
+        self.quality["observed"] += count
+        self.quality["repeated"] += count if key in self.seen_queries else count - 1
+        self.seen_queries.add(key)
+        if truncated:
+            self.quality["truncated"] += count
+        elif not empty:
+            self.quality["complete"] += count
 
     def remember(self, key: bytes, stamp: dict[str, Any], reply: dict[str, object]) -> None:
         """持锁保存最新核准结果。达到容量后按写入顺序逐出旧结果及对应的片段。"""
@@ -174,6 +201,7 @@ def tool_session() -> Iterator[None]:
         with read_worker.worker_session():
             yield
     finally:
+        entries.seen_queries.clear()
         entries.batches.clear()
         entries.clear()
         _cache.reset(token)
@@ -213,6 +241,14 @@ def read_stats() -> ReadStats | None:
         return None
     with entries.lock:
         return ReadStats.model_validate(dict(entries.stats))
+
+
+def read_quality() -> ReadQuality | None:
+    entries = current_cache()
+    if entries is None:
+        return None
+    with entries.lock:
+        return ReadQuality.model_validate(dict(entries.quality))
 
 
 def current_read_token() -> object | None:

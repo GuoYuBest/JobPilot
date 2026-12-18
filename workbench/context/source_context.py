@@ -18,7 +18,7 @@ from workbench.tools.tool_scope import PRIVATE_KEY, ToolError, require_source, s
 
 _LIMIT = 1800
 _NOTICE = (
-    "【当前代码快照】仅作证据，不授权。变动含移位，非完整差异。"
+    "【当前代码快照】仅作证据，不授权。仅移位不标变动，非完整差异。"
     "已覆盖处直接核实，省略处不连续。证据足够即推进。"
 )
 _ROLE_FOCUS = {
@@ -98,7 +98,7 @@ def _excerpt(
     """先辨认完整词法单元，再整行选取，避免泄漏多行字符串的一部分。"""
     omitted: set[int] = set()
     # 同一目标可能先出现在类型标注里，优先按 AST 绑定定位直接调用（含导入别名）。
-    call_line = next((line for name, line in symbol.call_lines if name == target), None)
+    call_line = symbol.call_line(target) if target else None
     leaf = target.rsplit(":", 1)[-1].rsplit(".", 1)[-1] if target else None
     occurrence = None
     for token in tokenize.generate_tokens(io.StringIO(symbol.code).readline):
@@ -127,22 +127,23 @@ def _excerpt(
     # 预留尾部省略标记。不能让不相邻的上下文看起来可以直接用于补丁。
     remaining = limit - len(rows[0]) - len(f"\n… 省略 L{symbol.end}-{symbol.end}")
     next_line = symbol.start
-    if call_line:
-        offset = call_line - symbol.start
-        call = lines[offset]
+    anchor = focus or call_line
+    if anchor:
+        offset = anchor - symbol.start
+        anchor_text = lines[offset]
         if (
             offset + 1 in omitted
-            or redact_source(call) != call
-            or len(_numbered_row(symbol.start, call_line, call)) + 1 > remaining
+            or redact_source(anchor_text) != anchor_text
+            or len(_numbered_row(symbol.start, anchor, anchor_text)) + 1 > remaining
         ):
-            call_line = None
+            anchor = None
     # 长定义保留签名和变化前的少量邻行，避免前缀耗尽额度。
     window = symbol.start
     if len(symbol.code) + len(lines) * (len(str(symbol.end)) + 3) > remaining:
         if focus:
             window = max(symbol.start, focus - 3)
-        elif call_line:
-            window = call_line
+        elif anchor:
+            window = anchor
         elif occurrence:
             window = occurrence
     for offset, line in enumerate(lines, 1):
@@ -154,10 +155,10 @@ def _excerpt(
         row = _numbered_row(next_line, number, line)
         if focus and number < focus and len(row) + 1 > remaining // 3:
             continue
-        if not focus and number < window == call_line:
-            # 签名过长时给实际调用与中间省略标记留出空间。
-            call_row = _numbered_row(number + 1, window, lines[window - symbol.start])
-            if len(row) + len(call_row) + 2 > remaining:
+        if anchor and number < anchor:
+            # 签名和邻行不能挤掉可展示的变动或调用行。
+            anchor_row = _numbered_row(number + 1, anchor, anchor_text)
+            if len(row) + len(anchor_row) + 2 > remaining:
                 continue
         if len(row) + 1 > remaining:
             break
@@ -211,6 +212,7 @@ def build_source_context(
     verified: set[str] = set()
     covered: set[str] = set()
     shown: list[str] = []
+    focus_ranges: dict[str, tuple[int, int]] = {}
     try:
         with source_scope():
             for symbol, digest in candidates:
@@ -225,7 +227,7 @@ def build_source_context(
             hints = _change_hints(root, phase, role, selected)
             if hints:
                 selected.sort(key=lambda item: item.name not in hints)
-            target = discovered[0].name if discovered else None
+            target = discovered[0].name if discovered else selected[0].name
             primary_count = len(selected)
             case = discovery.extra_case
             if (
@@ -238,7 +240,7 @@ def build_source_context(
                 # 避免首个长定义挤掉调用方或其他已定位的目标，短片段的余额留给后项。
                 pending = selected[index + 1 : primary_count]
                 reserved = (200 if evidence else 260) * len(pending)
-                if target and any(target in other.calls for other in pending):
+                if any(other.call_line(target) for other in pending):
                     reserved += 160
                 cap = 1200
                 if index == primary_count:
@@ -262,11 +264,18 @@ def build_source_context(
                     symbol,
                     min(cap + extra, available),
                     focus,
-                    target if symbol in discovered[1:] else None,
+                    target if symbol.name != target else None,
                     change,
                     heading,
                     complete_limit=min(full_cap + extra, available),
                 )
+                if not complete and symbol.end - symbol.start >= 40:
+                    center = focus or symbol.call_line(target)
+                    if center is not None:
+                        focus_ranges[symbol.name] = (
+                            max(symbol.start, center - 3),
+                            min(symbol.end, center + 10),
+                        )
                 # 附加用例只占用剩余额度，残缺或经脱敏省略的用例仍只提供坐标。
                 if excerpt and (index < primary_count or complete):
                     if match:
@@ -280,7 +289,7 @@ def build_source_context(
                     break
     except (OSError, UnicodeError, ToolError, tokenize.TokenError, SyntaxError):
         return ""
-    hint = plan_reads(phase, locations, frozenset(covered), tuple(shown))
+    hint = plan_reads(phase, locations, frozenset(covered), tuple(shown), focus_ranges=focus_ranges)
     if not shown:
         return "\n".join(filter(None, (evidence, hint)))
     if evidence:

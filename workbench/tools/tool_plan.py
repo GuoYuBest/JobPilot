@@ -52,12 +52,15 @@ def plan_reads(
     locations: tuple[str, ...],
     covered: frozenset[str],
     symbols: tuple[str, ...],
+    *,
+    focus_ranges: dict[str, tuple[int, int]] | None = None,
 ) -> str:
     """跨材料从 1 编号。过滤、去重均不改变原序号，绝不将材料内容拼入指令。"""
     if phase not in ("document", "task", "repair", "test", "review"):
         return ""
     reads: list[int] = []
     searches: list[int] = []
+    ranges: list[str] = []
     seen = set(covered)
     if phase != "document":
         for index, item in enumerate(locations, 1):
@@ -70,6 +73,11 @@ def plan_reads(
             seen.add(key)
             if location.path.endswith(".py") or location.line is not None:
                 reads.append(index)
+                # 范围只来自本轮核准的源码片段，不使用交接中的历史行号。
+                if focus_ranges and key in focus_ranges and key in symbols:
+                    start, end = focus_ranges[key]
+                    if type(start) is int and type(end) is int and 1 <= start <= end:
+                        ranges.append(f"{index}优先L{start}-{end}。")
             else:
                 searches.append(index)
 
@@ -99,4 +107,7 @@ def plan_reads(
     else:
         return ""
     plan = _PREFIX + hint
+    for window in ranges:
+        if len(plan) + len(window) <= PLAN_LIMIT:
+            plan += window
     return plan if len(plan) <= PLAN_LIMIT else ""

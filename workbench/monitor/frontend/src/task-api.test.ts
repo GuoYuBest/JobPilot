@@ -26,12 +26,24 @@ test('拒绝错位的调度建议和不可信的读取计数，建议不参与�
   const review = { ...run, phase: 'review', role: 'code_reviewer', task_id: null }
   const stats = { full: 1, cold: 0, partial: 0, failed: 0, changed: 0, uncovered: 0, manifest_changes: 0,
     file_reuses: 1, ast_reuses: 0, search_reuses: 0, section_reuses: 0 }
+  const quality = { observed: 1, repeated: 1, complete: 1, truncated: 0 }
   const timings = { read_batches: 1, read_ms: 0, preflight_calls: 0, preflight_ms: 0,
     lint_calls: 0, lint_ms: 0, typecheck_calls: 0, typecheck_ms: 0, tests_calls: 0, tests_ms: 0 }
   let extra: Record<string, unknown> = { dispatch_runs: [run, review] }
   t.mock.method(globalThis, 'fetch', async () => Response.json({ ...plan, ...extra }))
   const task = await readTask(id, signal)
   assert.deepEqual(makeDecision(task, 'confirm', '', true), makeDecision(plan, 'confirm', '', true))
+  const measured = { ...run, read_stats: stats, read_quality: quality }
+  extra = { dispatch_runs: [measured, review] }
+  assert.deepEqual((await readTask(id, signal)).dispatch_runs[0], measured)
+  for (const invalid of [
+    { ...quality, observed: 2 }, { ...quality, repeated: 2 }, { ...quality, truncated: 1 },
+    { ...quality, complete: -1 }, { ...quality, raw: 'private' }, { observed: 1 },
+    { observed: 0, repeated: 0, complete: 0, truncated: 0 },
+  ]) {
+    extra = { dispatch_runs: [{ ...measured, read_quality: invalid }] }
+    await assert.rejects(readTask(id, signal))
+  }
   for (extra of [
     { dispatch: null },
     { dispatch: undefined },
@@ -45,6 +57,8 @@ test('拒绝错位的调度建议和不可信的读取计数，建议不参与�
     { dispatch: { ...dispatch, assignments: [...assignments.slice(1), assignment, assignment] } },
     { dispatch: { ...dispatch, assignments: [...assignments.slice(1), { ...assignment, locations: [4] }] } },
     { dispatch_runs: [{ ...run, reused_reads: 2 }] },
+    { dispatch_runs: [{ ...run, read_quality: quality }] },
+    { dispatch_runs: [{ ...measured, eligible_reads: 2, read_stats: { ...stats, failed: 1 }, read_quality: { ...quality, observed: 2 } }] },
     { dispatch_runs: [{ ...run, read_stats: { ...stats, cold: 1 } }] },
     { dispatch_runs: [{ ...run, read_stats: { ...stats, full: 0, partial: 1 } }] },
     { dispatch_runs: [{ ...run, read_stats: { ...stats, file_reuses: -1 } }] },

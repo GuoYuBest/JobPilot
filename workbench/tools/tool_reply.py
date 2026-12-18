@@ -12,8 +12,17 @@ from workbench.logger.tool_names import TOOL_ERROR_CODES
 from .tool_cache import ReadObservation, content_digest
 
 TEXT_LIMIT = 4000
+SEARCH_LIMIT = 6000
+BATCH_LIMIT = 8000
 TRUNCATION_MARKER = re.compile(r"(?m)^(?:\[\d+ truncated\]|… \[truncated\])")
 _CHECKS = {"check_diff", "run_tests", "run_lint", "type_check", "verify_python"}
+
+
+def get_text_limit(name: str) -> int:
+    """由宿主的工具名决定正文上限，沙箱与接收端使用同一规则。"""
+    if name in {"read_batch", "inspect_code"}:
+        return BATCH_LIMIT
+    return SEARCH_LIMIT if name == "search_code" else TEXT_LIMIT
 
 
 class _Record(BaseModel):
@@ -22,7 +31,7 @@ class _Record(BaseModel):
 
 class ToolBody(_Record):
     status: Literal["ok", "empty", "error"]
-    text: str = Field(max_length=TEXT_LIMIT)
+    text: str = Field(max_length=BATCH_LIMIT)
     truncated: bool
     error: str | None = None
     exit_code: int | None = Field(default=None, ge=-(2**31), lt=2**32)
@@ -49,7 +58,7 @@ class _Stamp(_Record):
 
 
 class _BatchParts(_Record):
-    lengths: list[Annotated[int, Field(gt=0, le=TEXT_LIMIT)]] = Field(min_length=1, max_length=8)
+    lengths: list[Annotated[int, Field(gt=0, le=BATCH_LIMIT)]] = Field(min_length=1, max_length=8)
     digests: list[_Digest] = Field(min_length=1, max_length=8)
 
 
@@ -79,9 +88,12 @@ def _parse_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def _validate_body(name: str, reply: _Reply, body: ToolBody) -> None:
+    limit = get_text_limit(name)
+    if len(body.text) > limit:
+        raise ValueError
     # 达到返回上限时，即使没有段内标记，也可能在最外层发生了截断。
     has_marker = bool(TRUNCATION_MARKER.search(body.text))
-    if body.truncated != has_marker and not (body.truncated and len(body.text) == TEXT_LIMIT):
+    if body.truncated != has_marker and not (body.truncated and len(body.text) == limit):
         raise ValueError
     if reply.success:
         if (

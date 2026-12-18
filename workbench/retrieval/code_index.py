@@ -20,6 +20,16 @@ class Symbol:
     calls: frozenset[str] = frozenset()
     # 原始绑定的首次直接调用行。跨文件推断的关系没有可靠行号。
     call_lines: tuple[tuple[str, int], ...] = ()
+    # 对象或类型的成员调用可定位序列化等操作，但不算作对类型的直接调用。
+    member_lines: tuple[tuple[str, int], ...] = ()
+
+    def call_line(self, target: str) -> int | None:
+        """优先取直接调用，缺少直接调用时取已绑定的成员操作。"""
+        for sites in (self.call_lines, self.member_lines):
+            for name, line in sites:
+                if name == target:
+                    return line
+        return None
 
 
 type Definition = ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef
@@ -183,6 +193,11 @@ def parse_symbols(
                 )
             refs.discard(key)
             used.update(refs)
+            members: dict[str, int] = {}
+            for callee, line in calls.items():
+                owner = callee.rpartition(".")[0]
+                if owner in refs:
+                    members[owner] = min(line, members.get(owner, line))
             result[key] = Symbol(
                 key,
                 start,
@@ -192,6 +207,7 @@ def parse_symbols(
                 frozenset(refs),
                 frozenset(calls.keys() & refs),
                 tuple((name, line) for name, line in calls.items() if name in refs),
+                tuple(members.items()),
             )
         return used
 
@@ -206,6 +222,7 @@ def parse_symbols(
                 refs=refs,
                 calls=entry.calls & refs,
                 call_lines=tuple(pair for pair in entry.call_lines if pair[0] in refs),
+                member_lines=tuple(pair for pair in entry.member_lines if pair[0] in refs),
             )
     if on_tree is not None:
         on_tree(path, tree)

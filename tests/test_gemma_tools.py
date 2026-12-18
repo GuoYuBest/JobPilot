@@ -9,7 +9,7 @@ import pytest
 from workbench.agents import Role
 from workbench.tools import agent_tools, gemma_tools
 from workbench.tools.gemma_tools import GemmaTools
-from workbench.tools.tool_reply import TEXT_LIMIT
+from workbench.tools.tool_reply import BATCH_LIMIT, TEXT_LIMIT
 from workbench.workflow.intent.task_state import MonitoringInterruptedError
 
 _READ = {"inspect_code", "read_batch", "search_code", "git_status"}
@@ -52,7 +52,13 @@ def tools(tmp_path: Path) -> GemmaTools:
 
 def test_model_receives_bounded_redacted_result_and_distinct_statuses(tools: GemmaTools) -> None:
     replies = [
-        [{"reply": agent_tools._result("secret = private_value\n" + "sample" * 800)}],
+        [
+            {
+                "reply": agent_tools._result(
+                    "secret = private_value\n" + "sample" * 1400, name="read_batch"
+                )
+            }
+        ],
         [{"reply": agent_tools._result()}],
     ]
     with (
@@ -61,7 +67,7 @@ def test_model_receives_bounded_redacted_result_and_distinct_statuses(tools: Gem
     ):
         body = json.loads(tools.invoke("read_batch", {"items": ["sample.py"]}))
         assert body["status"] == "ok" and body["truncated"]
-        assert len(body["text"]) == TEXT_LIMIT and "private_value" not in body["text"]
+        assert len(body["text"]) == BATCH_LIMIT and "private_value" not in body["text"]
         assert json.loads(tools.invoke("search_code", {"query": "sample"}))["status"] == "empty"
         failed = json.loads(tools.invoke("git_status", {"command": "sample"}))
         assert failed["status"] == "error" and failed["error"] == "invalid_arguments"

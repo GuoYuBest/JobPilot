@@ -295,12 +295,14 @@ test('角色工具明细区分完整命中、部分复用、零毫秒和未执�
         full: 1, cold: 0, partial: 2, failed: 0, changed: 1, uncovered: 0, manifest_changes: 0,
         file_reuses: 4, ast_reuses: 1, search_reuses: 1, section_reuses: 2,
       },
+      read_quality: { observed: 3, repeated: 2, complete: 1, truncated: 1 },
       tool_timings: { read_batches: 2, read_ms: 12, preflight_calls: 1, preflight_ms: 0,
         lint_calls: 0, lint_ms: 0, typecheck_calls: 0, typecheck_ms: 0, tests_calls: 1, tests_ms: 100 },
     }],
   })
   const text = panel().one('table').textContent
   assert.match(text, /完整命中 1 · 部分复用 2 · 无候选 0 · 旧结果失效 1/)
+  assert.match(text, /截断率 33.3%（1\/3） · 重复读取率 66.7%（2\/3） · 有效覆盖率 33.3%（1\/3）/)
   assert.match(text, /文件 4 · 片段 2 · 检索 1 · 语法树 1/)
   assert.match(text, /只读批次 2 次 \/ 12 ms · 验证预检 1 次 \/ 0 ms · pytest 1 次 \/ 100 ms/)
   assert.doesNotMatch(text, /Ruff|mypy/)

@@ -19,6 +19,7 @@ export type DispatchPlan = {
 
 const outcomes = ['full', 'partial', 'cold', 'changed', 'uncovered', 'failed'] as const
 const readKeys = [...outcomes, 'file_reuses', 'section_reuses', 'search_reuses', 'ast_reuses', 'manifest_changes'] as const
+const qualityKeys = ['observed', 'truncated', 'repeated', 'complete'] as const
 const timingKeys = [
   'read_batches', 'read_ms', 'preflight_calls', 'preflight_ms', 'lint_calls', 'lint_ms',
   'typecheck_calls', 'typecheck_ms', 'tests_calls', 'tests_ms',
@@ -47,6 +48,7 @@ export type DispatchRun = {
   reused_reads: number | null
   eligible_reads: number | null
   read_stats?: ReadStats
+  read_quality?: Record<typeof qualityKeys[number], number>
   tool_timings?: ToolTimings
 }
 
@@ -83,6 +85,11 @@ export function isDispatchRun(value: unknown, ids: Set<number>): value is Dispat
   if (read_stats !== undefined && (!hasCounts(read_stats, readKeys) ||
     read_stats.full !== reused_reads || !eligible_reads ||
     outcomes.reduce((sum, key) => sum + read_stats[key], 0) !== eligible_reads)) return false
+  const quality = value.read_quality
+  if (quality !== undefined && (!hasCounts(quality, qualityKeys) ||
+    !read_stats || !isTaskId(eligible_reads) || !quality.observed ||
+    quality.observed > eligible_reads - read_stats.failed ||
+    quality.repeated > quality.observed || quality.complete + quality.truncated > quality.observed)) return false
   if (tool_timings !== undefined && (!hasCounts(tool_timings, timingKeys) ||
     timingSteps(tool_timings).some(([, count, ms]) => !count && ms > 0))) return false
   return (

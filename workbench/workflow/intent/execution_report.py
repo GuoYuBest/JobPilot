@@ -105,6 +105,20 @@ class CodeLocation(BaseModel):
         return self
 
 
+class CallSite(BaseModel):
+    """两端均引用同一开发项的 locations，行号指向调用表达式。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, hide_input_in_errors=True)
+    caller: int = Field(ge=1, le=3)
+    callee: int = Field(ge=1, le=3)
+    line: int = Field(ge=1, le=9_999_999_999)
+
+
+def validate_call_sites(calls: tuple[CallSite, ...], count: int) -> None:
+    if len(set(calls)) != len(calls) or any(max(c.caller, c.callee) > count for c in calls):
+        raise ValueError("调用关系须去重，且只能引用本项已有定位")
+
+
 class DevelopmentHandoff(BaseModel):
     """供依赖项核对的行为变化及自检结果，不传递整份开发答复。"""
 
@@ -113,12 +127,29 @@ class DevelopmentHandoff(BaseModel):
         strict=True,
         frozen=True,
         str_max_length=512,
+        json_schema_extra=require_output_fields,
     )
     change: Evidence
     verification: Evidence
     passed: bool
     root_cause: Evidence | None
     locations: tuple[CodeLocation, ...] = Field(max_length=3)
+    calls: tuple[CallSite, ...] = Field(
+        default_factory=tuple, max_length=3, exclude_if=lambda value: not value
+    )
+
+    @model_validator(mode="after")
+    def _check_calls(self) -> Self:
+        validate_call_sites(self.calls, len(self.locations))
+        for call in self.calls:
+            caller = self.locations[call.caller - 1]
+            if (
+                caller.line is not None
+                and call.line < caller.line
+                or (caller.end_line is not None and call.line > caller.end_line)
+            ):
+                raise ValueError("调用行须在已知调用方范围内")
+        return self
 
 
 class ExecutionReport(BaseModel):
