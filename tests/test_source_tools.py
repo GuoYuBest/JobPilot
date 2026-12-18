@@ -91,6 +91,37 @@ def test_inspect_code_shares_one_snapshot_and_returns_ordered_evidence(root: Pat
     assert tools.inspect_code(root, "absent", [f"{_MODEL}:absent"]) == ""
 
 
+def test_paired_queries_share_snapshots_and_deduplicate_overlaps(root: Path) -> None:
+    with patch.object(tools, "read_text", wraps=read_text) as read:
+        result = tools.inspect_code(
+            root,
+            ["total", "compute", "total", "return"],
+            [_MODEL + ":total"],
+            ["core/*.py", _API, _API, _MODEL],
+            paired=True,
+            whole_word=True,
+        )
+        assert read.call_count == 2
+    assert result.count(f"{_API}:1:") == 1
+    assert f"{_API}:6:" in result and f"{_MODEL}:3:" in result
+    assert not tools.search_code(root, ["total", "return"], [_DOC, _DOC], paired=True)
+    with pytest.raises(ToolError, match="invalid_path") as failure:
+        tools.inspect_code(root, ["total", "x"], [_DOC], [_API, "../hidden.py"], paired=True)
+    assert failure.value.detail.startswith("[1 error=invalid_path]\n[2 ok]")
+    assert "hidden.py" not in failure.value.detail
+
+
+def test_whole_word_matches_escaped_literals_and_preserves_context(root: Path) -> None:
+    (root / _API).write_text("RuntimeError\nRun_1\n预Run\nRun()\na.b\naxb\n", encoding="utf8")
+    assert tools.search_code(root, ["Run", "a.b"], _API, 1, whole_word=True).splitlines() == [
+        f"{_API}:3- 预Run",
+        f"{_API}:4: Run()",
+        f"{_API}:5: a.b",
+        f"{_API}:6- axb",
+    ]
+    assert len(tools.search_code(root, "Run", _API).splitlines()) == 4
+
+
 def test_inspect_code_rechecks_handoff_on_current_snapshot(root: Path) -> None:
     with patch.object(tools, "read_text", wraps=read_text) as read:
         text = tools.inspect_code(

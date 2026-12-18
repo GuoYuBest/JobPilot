@@ -38,7 +38,8 @@ def _query_identity(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         patterns = [value] if isinstance(value, str) else value
         folded = sorted({p.replace("\\", "/").casefold() for p in patterns})
         return {**arguments, "pattern": folded}
-    if name not in ("search_code", "inspect_code", "find_symbol"):
+    # 配对检索中词和路径的位置共同决定范围，不能分别排序或去重。
+    if arguments.get("paired") or name not in ("search_code", "inspect_code", "find_symbol"):
         return arguments
 
     identity = arguments.copy()

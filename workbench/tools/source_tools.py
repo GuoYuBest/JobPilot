@@ -1,15 +1,16 @@
 """角色沙箱中的只读工具。所有路径均通过宿主清单和快照边界核验。"""
 
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import cached_property
-from itertools import chain
+from itertools import chain, groupby
 from pathlib import Path
 
 from workbench.retrieval.code_index import Symbol, parse_symbols
 
 from .tool_scope import (
+    SECRET_LINE,
     ToolError,
     list_sources,
     matches_glob,
@@ -93,12 +94,21 @@ def search_files(root: Path, pattern: str | list[str]) -> str:
     )
 
 
-def _match_lines(name: str, text: str, terms: list[str], context_lines: int) -> Iterator[str]:
+def _matcher(terms: list[str], whole_word: bool) -> Callable[[str], bool]:
+    if whole_word:
+        pattern = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, terms)) + r")(?!\w)")
+        return lambda line: pattern.search(line) is not None
+    return lambda line: any(term in line for term in terms)
+
+
+def _match_lines(
+    name: str, text: str, matches: Callable[[str], bool], context_lines: int
+) -> Iterator[str]:
     lines = _Source(name, text).lines
     last_emitted = 0
     context_end = 0
     for number, line in enumerate(lines, 1):
-        if any(term in line for term in terms):
+        if matches(line):
             # 只补尚未返回的前文。后文逐行判断，避免把下一处命中标成邻行。
             for previous in range(max(last_emitted + 1, number - context_lines), number):
                 yield f"{name}:{previous}- {lines[previous - 1]}"
@@ -112,10 +122,58 @@ def _match_lines(name: str, text: str, terms: list[str], context_lines: int) -> 
 
 
 def search_code(
-    root: Path, query: str | list[str], path: str | list[str] = "", context_lines: int = 0
+    root: Path,
+    query: str | list[str],
+    path: str | list[str] = "",
+    context_lines: int = 0,
+    paired: bool = False,
+    whole_word: bool = False,
 ) -> str:
     """按单行字面量取并集，可附前后各至多五行。重叠行只返回一次。"""
-    return _search_text(root, query, path, context_lines, {})
+    text = _search_text(root, query, path, context_lines, {}, paired, whole_word)
+    return _compact_matches(text) if len(text) > _BATCH_LIMIT else text
+
+
+def _compact_matches(text: str) -> str:
+    """仅压缩检索生成的路径前缀。清单路径不含冒号，源码行内的冒号和缩进原样保留。"""
+    rows = []
+    for path, group in groupby(text.split("\n"), key=lambda row: row.partition(":")[0]):
+        lines = list(group)
+        # 路径本身触发凭据遮盖时，仍让每一行带上路径并整行脱敏。
+        if len(lines) == 1 or not lines[0].startswith(path + ":") or SECRET_LINE.search(path + ":"):
+            rows.extend(lines)
+        else:
+            rows.append(path + ":")
+            rows.extend(line[len(path) + 1 :] for line in lines)
+    return "\n".join(rows)
+
+
+def _search_scope(
+    root: Path, query: str | list[str], path: str | list[str], paired: bool
+) -> dict[str, list[str]]:
+    terms = _terms(query)
+    if paired:
+        if not isinstance(path, list) or not isinstance(query, list) or len(query) != len(path):
+            raise ToolError("invalid_arguments")
+        _terms(path)
+        # 必须先配对再去重。一个词可以查多处，同一文件也可能命中多个范围。
+        scoped: dict[str, list[str]] = {}
+        for term, item in zip(query, path, strict=True):
+            target = normalize_path(root, item)
+            names = [target] if target == "uv.lock" else resolve_paths(root, target)
+            for name in names:
+                selected = scoped.setdefault(name, [])
+                if term not in selected:
+                    selected.append(term)
+        return scoped
+    if path == "":
+        return dict.fromkeys(list_sources(root), terms)
+    targets = [normalize_path(root, item) for item in _terms(path)]
+    sources = [p for p in targets if p != "uv.lock"]
+    scoped = dict.fromkeys(search_paths(root, sources) if sources else [], terms)
+    if "uv.lock" in targets:
+        scoped["uv.lock"] = terms
+    return scoped
 
 
 def _search_text(
@@ -124,25 +182,30 @@ def _search_text(
     path: str | list[str],
     context_lines: int,
     snapshots: dict[str, "_Source"],
+    paired: bool,
+    whole_word: bool,
 ) -> str:
-    if type(context_lines) is not int or not 0 <= context_lines <= 5:
+    if (
+        type(context_lines) is not int
+        or not 0 <= context_lines <= 5
+        or type(paired) is not bool
+        or type(whole_word) is not bool
+    ):
         raise ToolError("invalid_arguments")
-    terms = _terms(query)
+    scoped = _search_scope(root, query, path, paired)
     # 锁文件只开放显式版本检索。摘要没有源文件行号，不能作为源码坐标返回。
-    targets = [normalize_path(root, item) for item in _terms(path)] if path != "" else []
-    if path == "":
-        paths = list_sources(root)
-    else:
-        sources = [p for p in targets if p != "uv.lock"]
-        paths = search_paths(root, sources) if sources else []
-    versions = read_locked_versions(root).splitlines() if "uv.lock" in targets else []
-    locked = (
-        f"uv.lock [版本摘要] {line}" for line in versions if any(term in line for term in terms)
-    )
+    locked = []
+    if lock_terms := scoped.pop("uv.lock", None):
+        matches_lock = _matcher(lock_terms, whole_word)
+        locked = [
+            f"uv.lock [版本摘要] {line}"
+            for line in read_locked_versions(root).splitlines()
+            if matches_lock(line)
+        ]
     matches = (
         row
-        for name, text in _scan(root, paths, snapshots)
-        for row in _match_lines(name, text, terms, context_lines)
+        for name, text in _scan(root, sorted(scoped), snapshots)
+        for row in _match_lines(name, text, _matcher(scoped[name], whole_word), context_lines)
     )
     return _collect_matches(chain(locked, matches))
 
@@ -351,6 +414,8 @@ def inspect_code(
     items: list[str],
     path: str | list[str] = "",
     context_lines: int = 0,
+    paired: bool = False,
+    whole_word: bool = False,
 ) -> str:
     """第一个分段留给检索，共用同文件快照。任一分段失败仍返回已核实的其他段。"""
     if not isinstance(items, list) or len(items) >= _MAX_ITEMS:
@@ -358,10 +423,12 @@ def inspect_code(
     sources: dict[str, _Source] = {}
     sections = _read_sections(root, items, sources)
     try:
-        matches = _search_text(root, query, path, context_lines, sources)
+        matches = _search_text(root, query, path, context_lines, sources, paired, whole_word)
     except (ToolError, OSError, UnicodeError) as exc:
         sections.insert(0, _section_error(exc))
     else:
+        if len(matches) + sum(len(s) for s in sections if isinstance(s, str)) > _BATCH_LIMIT:
+            matches = _compact_matches(matches)
         sections.insert(0, matches)
     return format_sections(sections)
 

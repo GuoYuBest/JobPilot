@@ -92,8 +92,12 @@ _WINDOWS_READ = (
     "缺失说明影响，区分无匹配、读写权限、读取错误和验证失败。"
 )
 _STANDARD_READ = (
-    "用 jobpilot 标准工具。Python 定位用 search_code(symbol=true)，"
-    "搜读用 inspect_code(query,items)，邻行 context_lines=2，限源码和测试。"
+    "用 jobpilot 标准工具。已知路径免搜文件。多词检索和已知位置合用一次 "
+    "inspect_code(query,items)，仅取正文用 read_batch。检索限源码和测试。"
+    "仅搜用 search_code，单个 Python 标识符优先 symbol=true 同取定义、引用和测试线索。"
+    "字面检索需完整词时用 whole_word=true，分范围用 paired=true 逐对搜。"
+    "需要邻行才加 context_lines=2。"
+    "本轮已核实且未变的内容和状态勿重复查。"
     "同次 functions.exec 等齐结果，勿换序重发整组。"
 )
 _DEFERRED_TOOLS = "按需同次从 ALL_TOOLS 查 jobpilot__ 前缀。"

@@ -74,6 +74,11 @@ def test_tools_available_only_with_their_contract() -> None:
         ("search_code", {"query": "a" * 513}),
         ("search_code", {"query": ["a"] * 9}),
         ("search_code", {"query": "a", "context_lines": True}),
+        ("search_code", {"query": "a", "path": "sample.py", "paired": True}),
+        ("search_code", {"query": ["a"], "path": ["a", "b"], "paired": True}),
+        ("search_code", {"query": "a", "whole_word": 1}),
+        ("search_code", {"query": "a", "symbol": True, "whole_word": True}),
+        ("inspect_code", {"query": ["a"], "paired": True, "items": ["sample.py"]}),
         ("git_diff", {"include_status": 1}),
         ("run_tests", {"path": ["tests/test_demo.py"]}),
         ("read_batch", {"items": []}),
@@ -258,6 +263,37 @@ def _worker(
     return agent_tools._run_jobs(root, verify, jobs)
 
 
+def test_scoped_inspection_covers_two_searches_and_a_read_in_one_call(repo: Path) -> None:
+    (repo / "api.py").write_text("check()\n" * 250 + "return Run()\n", encoding="utf8")
+    (repo / "cases.py").write_text("Run()\n" * 250 + "check()\n", encoding="utf8")
+    items = ["sample.py:Visible"]
+    args = dict(query=["Run", "check"], path=["api.py", "cases.py"], items=items)
+    broad = _contents(_execute(repo, False, "inspect_code", args))
+    assert broad["truncated"] and "251: check()" not in broad["text"]
+    first = _contents(
+        _execute(repo, False, "inspect_code", dict(query="Run", path="api.py", items=items))
+    )
+    second = _contents(_execute(repo, False, "search_code", dict(query="check", path="cases.py")))
+    combined = _contents(_execute(repo, False, "inspect_code", dict(args, paired=True)))
+    assert not combined["truncated"]
+    assert combined["text"] == first["text"].replace("\n[2 ok]", f"\n{second['text']}\n[2 ok]")
+    assert "api.py:251: return Run()" in combined["text"]
+    assert "cases.py:251: check()" in combined["text"] and "class Visible:" in combined["text"]
+
+
+def test_long_search_keeps_line_numbers_and_redacts_before_return(repo: Path) -> None:
+    name = "long_source_name_for_callers.py"
+    (repo / name).write_text("Run()\n" * 120 + "api_key = 'Run'\nend: Run()\n", encoding="utf8")
+    for tool, extra in (("search_code", {}), ("inspect_code", {"items": ["sample.py"]})):
+        data = _contents(_execute(repo, False, tool, dict(query="Run", path=name, **extra)))
+        assert not data["truncated"] and data["text"].count(name) == 1
+        assert "120: Run()\n[redacted]\n122: end: Run()" in data["text"]
+    hidden = "bearer example.py"
+    (repo / hidden).write_text("Run()\n" * 250, encoding="utf8")
+    data = _contents(_execute(repo, False, "search_code", dict(query="Run", path=hidden)))
+    assert set(data["text"].splitlines()) == {"[redacted]"}
+
+
 def test_inspect_code_checks_both_inputs_and_redacts_before_reuse(repo: Path) -> None:
     other = repo / "other.py"
     other.write_text("demo = 1\napi_key='FAKE_VALUE'\n", encoding="utf8")
@@ -385,6 +421,10 @@ def test_lock_search_is_explicit_projected_and_never_cached(repo: Path) -> None:
         assert not tool_cache.current_cache()
         lock.write_text('[[package]]\nname = "visible-lib"\nversion = "1.2.4"\n', encoding="utf8")
         assert "1.2.4" in search()
+        scoped = dict(query=["Visible", "visible-lib"], path=["sample.py", "uv.lock"], paired=True)
+        paired = _contents(call_tool("codex", repo, False, "search_code", scoped))["text"]
+        assert "1.2.4" in paired and "class Visible" in paired and "private" not in paired
+        assert not tool_cache.current_cache()
         assert "uv.lock" not in list_sources(repo)
         assert not _execute(repo, False, "read_file", {"path": "uv.lock"})["success"]
         assert not _execute(repo, False, "read_batch", {"items": ["uv.lock"]})["success"]

@@ -33,6 +33,10 @@ _PRIVATE = re.compile(
     re.I,
 )
 PRIVATE_KEY = re.compile(r"-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----", re.I)
+SECRET_LINE = re.compile(
+    r"(?i)(?:\b[\w-]*?(?:password|passwd|access_token|refresh_token|api[_-]?key|authorization|secret)"
+    r"['\"]?\s*[:=]|bearer\s+|sk-[A-Za-z0-9_-]{12})"
+)
 _BLOCKED = {
     "tests/test_swe_hidden.py",
     "backend/config/settings.json",

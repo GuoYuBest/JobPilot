@@ -48,6 +48,25 @@ def test_equivalent_batch_preserves_requests_and_reply_order(repo: Path) -> None
         assert files is folded and "core/sample.py" in str(files) and "README.md" in str(files)
 
 
+def test_scope_pairing_and_word_boundaries_are_part_of_cache_identity(repo: Path) -> None:
+    args = dict(query=["Item", "sample"], path=["core", "README.md"], paired=True)
+    calls: list[tuple[str, object]] = [
+        ("search_code", args),
+        ("search_code", dict(args, query=["sample", "Item"])),
+        ("search_code", dict(args, query=["sample", "Item"], paired=False)),
+        ("search_code", dict(query="Ite", path="core")),
+        ("search_code", dict(query="Ite", path="core", whole_word=True)),
+    ]
+    with patch.object(agent_tools, "_sandbox", side_effect=_worker), tool_cache.tool_session():
+        hit, swapped, union, partial, word = agent_tools.call_read_batch("codex", repo, calls)
+        assert "class Item" in str(hit) and "README.md" in str(hit)
+        assert swapped == word == agent_tools._result()
+        assert union == hit and "class Item" in str(partial)
+        (repo / "README.md").write_text("other\n", encoding="utf8")
+        new = agent_tools.call_tool("codex", repo, False, *calls[0])
+        assert "class Item" in str(new) and "README.md" not in str(new)
+
+
 def test_pattern_size_checked_before_casefold_and_union(repo: Path) -> None:
     term = "ß" * 300
     calls: list[tuple[str, object]] = [

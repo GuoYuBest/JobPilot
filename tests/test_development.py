@@ -631,8 +631,18 @@ def test_workbench_native_tools_are_scoped_to_roles(
             role in (Role.BACKEND_DEVELOPER, Role.CODE_REVIEWER)
         )
         assert ("check_diff()" in prompt) == (active and role is not Role.PROJECT_MANAGER)
-        assert ("context_lines=2" in prompt) is active
-        assert ("inspect_code(" in prompt) is active
+        for hint in (
+            "已知路径免搜文件",
+            "合用一次 inspect_code(query,items)",
+            "仅取正文用 read_batch",
+            "仅搜用 search_code",
+            "单个 Python 标识符优先 symbol=true",
+            "需完整词时用 whole_word=true",
+            "分范围用 paired=true",
+            "需要邻行才加 context_lines=2",
+            "本轮已核实且未变的内容和状态勿重复查",
+        ):
+            assert (hint in prompt) is active
         assert ("勿换序重发整组" in prompt) is active
         assert ("等齐结果" in prompt) is active
         assert "无通用 shell" not in prompt
@@ -727,6 +737,7 @@ def test_swe_warmup_precedes_planning_and_excludes_private_messages(
     assert "shell_tool" in command and "--output-schema" not in command
     assert "公共根规则" in shared and "私有开发需求" not in shared and "role_action" not in shared
     assert "无通用 shell" in shared and "locations[].item" not in shared
+    assert "paired=true" in shared and "whole_word=true" in shared
     for call in cli.call_args_list[1:]:
         text = call.kwargs["prompt"].decode()
         assert "无通用 shell" in text and "write_stdin" not in text and "独立脚本" not in text

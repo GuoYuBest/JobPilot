@@ -3,7 +3,6 @@
 import inspect
 import json
 import os
-import re
 import subprocess
 import sys
 from collections.abc import Callable
@@ -25,7 +24,15 @@ from workbench.logger.tool_names import TOOL_SUBTYPES
 
 from . import check_tools, source_tools, symbol_context, tool_cache
 from .tool_reply import TEXT_LIMIT, TRUNCATION_MARKER, decode_reply, parse_replies
-from .tool_scope import PRIVATE_KEY, ToolError, check_path, list_sources, read_text, source_scope
+from .tool_scope import (
+    PRIVATE_KEY,
+    SECRET_LINE,
+    ToolError,
+    check_path,
+    list_sources,
+    read_text,
+    source_scope,
+)
 
 
 def search_code(
@@ -34,23 +41,27 @@ def search_code(
     path: str | list[str] = "",
     context_lines: int = 0,
     symbol: bool = False,
+    paired: bool = False,
+    whole_word: bool = False,
 ) -> str:
     """在相同授权范围内选择文本检索或单个 Python 符号的组合检索。"""
     if symbol:
-        if not isinstance(query, str) or context_lines != 0:
+        if not isinstance(query, str) or context_lines != 0 or paired or whole_word:
             raise ToolError("invalid_arguments")
         return symbol_context.search_symbol_context(root, query, path)
-    return source_tools.search_code(root, query, path, context_lines)
+    return source_tools.search_code(root, query, path, context_lines, paired, whole_word)
 
 
+_LITERAL_SEARCH = (
+    "最多8词并集，path 最多8个文件/目录/glob。paired=true 按等长 query/path 数组逐对搜，"
+    "whole_word=true 限完整词。邻行0至5，命中:邻行-。uv.lock 仅查包版本。"
+)
 # 宿主先按权限过滤。CLI 可能按工具名重新排序，首屏工具由 _SHARED 决定。
 _TOOLS: dict[Callable[..., str], str] = {
     source_tools.search_files: "1至8个路径子串或 glob 取并集。",
-    search_code: (
-        "最多8词并集，path 最多8个文件/目录/glob。邻行0至5，命中:邻行-。"
-        "symbol=true 只传单个 Python 标识符，不加邻行。uv.lock 仅查包版本。"
-    ),
-    source_tools.inspect_code: "字面检索并读1至7项。path 仅限检索，items 同 read_batch。",
+    search_code: _LITERAL_SEARCH + "或用 symbol=true 仅传单个 Python 标识符及可选范围。",
+    source_tools.inspect_code: "字面检索并读1至7项。path 仅限检索，items 同 read_batch。"
+    + _LITERAL_SEARCH,
     source_tools.read_batch: "1至8项：文件、文件:起行-末行、文件:符号[@行号]、文件#章节。",
     check_tools.git_status: "现存源码状态含未跟踪。",
     check_tools.git_diff: "对 HEAD。path 仅单文件字符串，可省。include_status=true 含全局状态。",
@@ -83,10 +94,6 @@ _CACHEABLE = {fn.__name__ for fn in _TOOLS if fn.__module__ == source_tools.__na
     search_code.__name__
 }
 MAX_READ_BATCH_SIZE = 12
-_SECRET = re.compile(
-    r"(?i)(?:\b[\w-]*?(?:password|passwd|access_token|refresh_token|api[_-]?key|authorization|secret)"
-    r"['\"]?\s*[:=]|bearer\s+|sk-[A-Za-z0-9_-]{12})"
-)
 
 
 @cache
@@ -234,7 +241,17 @@ def _validate(name: str, arguments: object, can_write: bool) -> dict[str, Any]:
         if (
             name == "search_code"
             and values["symbol"]
-            and (not isinstance(values["query"], str) or values["context_lines"] != 0)
+            and (
+                not isinstance(values["query"], str)
+                or values["context_lines"] != 0
+                or values["whole_word"]
+            )
+        ):
+            raise ToolError("invalid_arguments")
+        if values.get("paired") and (
+            not isinstance(values["query"], list)
+            or not isinstance(values["path"], list)
+            or len(values["query"]) != len(values["path"])
         ):
             raise ToolError("invalid_arguments")
         if name == "inspect_code" and len(values["items"]) > 7:
@@ -248,7 +265,9 @@ def redact_source(text: str) -> str:
     """对初始片段和按需读取使用同一凭据遮盖规则。"""
     if PRIVATE_KEY.search(text):
         return "[redacted]"
-    return "\n".join("[redacted]" if _SECRET.search(line) else line for line in text.split("\n"))
+    return "\n".join(
+        "[redacted]" if SECRET_LINE.search(line) else line for line in text.split("\n")
+    )
 
 
 def _result(
