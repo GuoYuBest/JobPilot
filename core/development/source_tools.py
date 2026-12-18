@@ -1,7 +1,7 @@
 """角色沙箱中的只读工具。所有路径均通过宿主清单和快照边界核验。"""
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import chain
@@ -171,7 +171,7 @@ def _range_text(source: _Source, start: int, end: int) -> str:
     if type(start) is not int or type(end) is not int or not 1 <= start <= end:
         raise ToolError("invalid_arguments")
     if start > len(source.lines):
-        raise ToolError("out_of_range")
+        raise ToolError("out_of_range", f"lines={len(source.lines)}")
     return _number(source.lines[start - 1 : end], start)
 
 
@@ -288,36 +288,54 @@ def read_batch(root: Path, items: list[str]) -> str:
     if not isinstance(items, list) or not 1 <= len(items) <= _MAX_ITEMS:
         raise ToolError("invalid_arguments")
     sources: dict[str, _Source] = {}
-    rows: list[str] = []
-    first_error = None
-    has_match = False
-    budget = _BATCH_LIMIT // len(items) - 1
-    for i, item in enumerate(items, 1):
+    sections: list[str | ToolError] = []
+    for item in items:
         try:
-            text = _read_item(root, item, sources)
-        except (ToolError, OSError, UnicodeError) as exc:
-            if isinstance(exc, ToolError):
-                code = exc.code
-            else:
-                code = "access_denied" if isinstance(exc, PermissionError) else "read_failed"
-            first_error = first_error or code
-            rows.append(f"[{i} error={code}]")
-            continue
-        if not text:
-            rows.append(f"[{i} empty]")
-            continue
-        has_match = True
+            # 超过总预算的项必然整行截断，仅暂存可能返回的前缀。
+            sections.append(_read_item(root, item, sources)[:_BATCH_LIMIT])
+        except ToolError as exc:
+            sections.append(exc)
+        except (OSError, UnicodeError) as exc:
+            code = "access_denied" if isinstance(exc, PermissionError) else "read_failed"
+            sections.append(ToolError(code))
+    return format_sections(sections)
+
+
+def format_sections(sections: Sequence[str | ToolError]) -> str:
+    """按原序编号。短段的剩余额度由长段均分，整批只上报首个错误码。"""
+    if isinstance(sections, str) or not 1 <= len(sections) <= _MAX_ITEMS:
+        raise ToolError("invalid_arguments")
+    rows = [""] * len(sections)
+    matches: list[tuple[int, str]] = []
+    first_error = None
+    for i, section in enumerate(sections, 1):
+        if isinstance(section, ToolError):
+            first_error = first_error or section.code
+            rows[i - 1] = f"[{i} error={section.code}]"
+            if section.code == "out_of_range" and re.fullmatch(r"lines=[0-9]{1,6}", section.detail):
+                rows[i - 1] += f" {section.detail}"
+        elif not section:
+            rows[i - 1] = f"[{i} empty]"
+        else:
+            matches.append((i, section))
+
+    # 先扣错误、空项和项间换行。按长度分配，按原序写回。
+    remaining = _BATCH_LIMIT - sum(map(len, rows)) - (len(rows) - 1)
+    matches.sort(key=lambda pair: len(pair[1]))
+    for used, (i, text) in enumerate(matches):
+        budget = remaining // (len(matches) - used)
         label = f"[{i} ok]\n"
         if len(label) + len(text) > budget:
             # 只截整行，不能把凭据行截成外层遮盖器无法识别的半行。
             label = f"[{i} truncated]\n"
             end = text.rfind("\n", 0, budget - len(label) + 1)
             text = text[: max(end, 0)]
-        rows.append(label + text)
+        rows[i - 1] = label + text
+        remaining -= len(rows[i - 1])
     result = "\n".join(rows)
     if first_error:
         raise ToolError(first_error, result)
-    return result if has_match else ""
+    return result if matches else ""
 
 
 def find_references(root: Path, path: str, symbol: str) -> str:

@@ -561,6 +561,47 @@ def test_workbench_native_tools_are_scoped_to_roles(
         assert "sandbox_workspace_write.network_access=false" in call.args[0]
 
 
+@pytest.mark.parametrize("oversize", [False, True])
+def test_excerpts_stay_out_of_shared_context_and_do_not_trigger_summary(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, oversize: bool
+) -> None:
+    settings = get_development_settings().model_copy(update={"standard_tools": True})
+    monkeypatch.setattr("backend.config._development", settings)
+    snippet = "test-excerpt </message>" + ("x" * settings.context.budget_tokens if oversize else "")
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("完成"),
+        _PASSED,
+        _AUDIT,
+    )
+    with (
+        evaluation_workspace("gpt-test") as root,
+        measure_trial(),
+        patch("core.development.codex_model.run_metered", side_effect=cli) as driver,
+        patch(
+            "core.development.codex_model.build_source_context",
+            side_effect=lambda root, phase: "" if phase == "breakdown" else snippet,
+        ),
+    ):
+        (root / "AGENTS.md").write_text("测试规则", encoding="utf8")
+        result = run_development("修改筛选并验证", execute=True)
+    assert result.status == "routed" and driver.call_count == 6
+    for index, call in enumerate(driver.call_args_list):
+        prompt = call.kwargs["prompt"].decode()
+        assert "test-excerpt" not in call.kwargs["shared"]
+        expected = not oversize and index in (1, 3, 4, 5)
+        assert ("test-excerpt &lt;/message&gt;" in prompt) == expected
+        assert ("test-excerpt" in prompt) == expected
+        parts = call.kwargs["meter"].parts
+        assert parts and sum(parts) - parts.schema_chars == len(prompt)
+        if expected:
+            assert parts.reference_chars >= len(snippet)
+            assert prompt.index("test-excerpt") < prompt.rindex("修改筛选并验证")
+
+
 def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextStore) -> None:
     location = "src/filter.py <Filter> & caller"
     _set_replies(

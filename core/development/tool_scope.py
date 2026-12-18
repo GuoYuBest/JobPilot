@@ -33,6 +33,7 @@ _PRIVATE = re.compile(
 )
 PRIVATE_KEY = re.compile(r"-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----", re.I)
 _BLOCKED = {
+    "tests/test_swe_hidden.py",
     "backend/config/settings.json",
     "core/monitor/swe_checks.py",
     "core/monitor/swe_dataset.py",

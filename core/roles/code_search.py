@@ -23,12 +23,31 @@ _RESTRICTED = re.compile(
 )
 _READ_LIMIT = re.compile(
     r"(?:禁|不|勿|别|无权|避免|无需|未授权)(?:止|得|要|能|可|允许|可以|直接|再|\s)*"
+    r"(?:(?:改动?|修改|更改|编辑|变更|删除)[^，,。；;！？!?\n]{0,20}"
+    r"(?:或|和|与|并|、|以及)(?:直接|再|\s)*)?"
     r"(?:读|查阅|查看|打开|访问|扫描|检索|分析)|"
     r"\b(?:don['’]t|never|avoid|no|not|without)\s+(?:read|open|access|inspect|scan)"
 )
 _LIST_HEADER = re.compile(
     r"(?:禁止|严禁|请勿|不得|不要|示例|例如|举例|\b(?:exclude|skip|example|never)\b)"
     r"[^，,。；;！？!?\n:：]{0,24}[:：]"
+)
+# 仅忽略明确的写入限制。宾语只接受名词列表，含并列动作时保留整句限制。
+_EDIT_OBJECT = (
+    r"(?:任何|已有|现有|其他|其它|其余|原有)?(?:源码|源代码|代码|文件|配置|依赖|测试|文档)"
+)
+_EDIT_SCOPE = re.compile(
+    r"(?:^|[，,。；;！？!?\n])\s*请?(?:不得|禁止|不要|不能|无需|勿|别)"
+    rf"(?:改动?|修改|更改|编辑|变更|删除){_EDIT_OBJECT}(?:(?:、|和|或|与|以及){_EDIT_OBJECT})*"
+    r"(?=\s*(?:[，,。；;！？!?\n]|$))"
+)
+_NO_EXCERPTS = re.compile(
+    r"(?:不|禁|勿|别|避免|无需)[^，,。；;！？!?\n]{0,20}"
+    r"(?:源码|代码|原文|正文|摘录|转发|外发|发送|上传|展示|引用|披露|附带|给出|贴出|提供)"
+    r"|(?:只|仅)[^，,。；;！？!?\n]{0,12}(?:坐标|行号|路径|文件名)"
+    r"|\b(?:don['’]t|no|not|never|avoid|without|only)\b.{0,40}"
+    r"\b(?:source|code|snippets?|excerpts?|share|send)\b",
+    re.IGNORECASE,
 )
 _MODULES = (
     "core/monitor/backend",
@@ -190,6 +209,7 @@ def code_guidance(root: Path, phase: str | None) -> str | None:
     ):
         return None
     with ranking.lock:
+        ranking.source_picks = None
         start = perf_counter()
         try:
             symbols: list[Symbol] = []
@@ -204,14 +224,14 @@ def code_guidance(root: Path, phase: str | None) -> str | None:
                     cached = digest, list(index.values())
                     ranking.source_cache[name] = cached
                 symbols.extend(cached[1])
-            if ranking.mode == "gemma_code" and symbols:
-                picks = _choose_symbols(ranking, symbols, stamp.digest())
-                if picks:
-                    return (
-                        "【本机定位建议】仅作线索，核实实现和调用方，错漏时自行补查。\n"
-                        + "\n".join(f"{s.name} L{s.start}-{s.end}" for s in picks)
-                    )
-            picks = rank_symbols(ranking.text, symbols)
+            selected = (
+                _choose_symbols(ranking, symbols, stamp.digest())
+                if ranking.mode == "gemma_code" and symbols
+                else []
+            )
+            picks = selected or rank_symbols(ranking.text, symbols)
+            # 仅在调度内交给受信适配器，源码不进入角色消息元数据和本机模型。
+            ranking.source_picks = str(root), phase, tuple(s for s in picks if len(s.name) <= 150)
         except (
             OSError,
             ValueError,
@@ -227,7 +247,39 @@ def code_guidance(root: Path, phase: str | None) -> str | None:
     locations = [f"{s.name} L{s.start}-{s.end}" for s in picks if len(s.name) <= 150]
     if not locations:
         return None
+    if selected:
+        return "【本机定位建议】仅作线索，核实实现和调用方，错漏时自行补查。\n" + "\n".join(
+            locations
+        )
     log_event("retrieval.static", "已提供静态定位候选", elapsed_ms=(perf_counter() - start) * 1000)
     return "【静态定位候选】先按行核实，动态依赖或缺口自行补查，保留全部验收。\n" + "\n".join(
         locations
     )
+
+
+def current_candidates(root: Path, phase: str | None) -> list[tuple[Symbol, bytes]]:
+    """只消费同目录、同阶段刚生成的坐标。附同文件一跳定义，调用方须再核对快照。"""
+    ranking = _scope.get()
+    if ranking is None:
+        return []
+    with ranking.lock:
+        current, ranking.source_picks = ranking.source_picks, None
+        if (
+            current is None
+            or current[:2] != (str(root), phase)
+            or _NO_EXCERPTS.search(_EDIT_SCOPE.sub("。", ranking.text))
+        ):
+            return []
+        picks = list(current[2])
+        for item in current[2]:
+            _, symbols = ranking.source_cache[item.name.partition(":")[0]]
+            for related in symbols:
+                if len(picks) >= 4:
+                    break
+                if (
+                    (related.name in item.refs or item.name in related.refs)
+                    and len(related.name) <= 150
+                    and not any(_overlap(related, other) for other in picks)
+                ):
+                    picks.append(related)
+        return [(s, ranking.source_cache[s.name.partition(":")[0]][0]) for s in picks]

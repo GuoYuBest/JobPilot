@@ -20,12 +20,29 @@ from core.logger import log_event
 from core.logger.tool_names import TOOL_SUBTYPES
 from core.roles import ROLE_REGISTRY, Role
 
-from . import check_tools, source_tools, tool_cache
+from . import check_tools, source_tools, symbol_context, tool_cache
 from .tool_scope import PRIVATE_KEY, ToolError, check_path, list_sources, read_text, source_scope
+
+
+def search_code(
+    root: Path,
+    query: str | list[str],
+    path: str | list[str] = "",
+    context_lines: int = 0,
+    symbol: bool = False,
+) -> str:
+    """在相同授权范围内选择文本检索或单个 Python 符号的组合检索。"""
+    if symbol:
+        if not isinstance(query, str) or context_lines != 0:
+            raise ToolError("invalid_arguments")
+        return symbol_context.search_symbol_context(root, query, path)
+    return source_tools.search_code(root, query, path, context_lines)
+
 
 _TOOLS: dict[Callable[..., str], str] = {
     source_tools.search_files: "按相对路径子串或 glob 找文件。",
-    source_tools.search_code: (
+    search_code: (
+        "查单个 Python 标识符用 symbol=true，返回定义、引用和测试线索，不加 context_lines。"
         "最多8词取并集。path 可传文件、目录、glob 或最多8项数组。"
         "context_lines=0至5，命中行号后用冒号，上下文用短横线。"
         "查锁定版本用包名和 path=uv.lock，仅返回包名和版本。"
@@ -59,7 +76,9 @@ _ROLES = {
     Role.TEST_ENGINEER: _SHARED | _DIFF | _VERIFY,
     Role.CODE_REVIEWER: _SHARED | _DIFF | {"find_references"},
 }
-_CACHEABLE = {fn.__name__ for fn in _TOOLS if fn.__module__ == source_tools.__name__}
+_CACHEABLE = {fn.__name__ for fn in _TOOLS if fn.__module__ == source_tools.__name__} | {
+    search_code.__name__
+}
 _LIMIT = 4000
 MAX_READ_BATCH_SIZE = 12
 _SECRET = re.compile(
@@ -134,12 +153,17 @@ def _validate(name: str, arguments: object, can_write: bool) -> dict[str, Any]:
         raise ToolError("invalid_arguments") from exc
 
 
+def redact_source(text: str) -> str:
+    """对初始片段和按需读取使用同一凭据遮盖规则。"""
+    if PRIVATE_KEY.search(text):
+        return "[redacted]"
+    return "\n".join("[redacted]" if _SECRET.search(line) else line for line in text.split("\n"))
+
+
 def _result(
     text: str = "", error: str | None = None, exit_code: int | None = None
 ) -> dict[str, object]:
-    if PRIVATE_KEY.search(text):
-        text = "[redacted]"
-    safe = "\n".join("[redacted]" if _SECRET.search(line) else line for line in text.split("\n"))
+    safe = redact_source(text)
     data: dict[str, object] = {
         "status": "error" if error else "ok" if safe else "empty",
         "text": safe[:_LIMIT],

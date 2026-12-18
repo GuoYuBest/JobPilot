@@ -76,6 +76,7 @@ class _Ranking:
         self.features: tuple[str, ...] | None = None
         self.ranker: SemanticRanker | None = None
         self.source_cache: dict[str, tuple[bytes, list[Symbol]]] = {}
+        self.source_picks: tuple[str, str, tuple[Symbol, ...]] | None = None
         self.code_selection: tuple[bytes, tuple[str, ...]] | None = None
         self.cache: dict[bytes, frozenset[int]] = {}
 

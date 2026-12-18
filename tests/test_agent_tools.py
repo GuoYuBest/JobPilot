@@ -90,6 +90,19 @@ def test_invalid_verification_batches_do_not_start_a_sandbox(repo: Path) -> None
         sandbox.assert_not_called()
 
 
+def test_symbol_search_shares_permissions_but_not_literal_cache(repo: Path) -> None:
+    query = {"query": "Visible", "path": "sample.py"}
+    with patch.object(agent_tools, "_sandbox", side_effect=_worker), tool_cache.tool_session():
+        literal = _contents(call_tool("codex", repo, False, "search_code", query))
+        symbol = _contents(call_tool("codex", repo, False, "search_code", dict(query, symbol=True)))
+        assert literal["text"] == "sample.py:1: class Visible:"
+        assert "sample.py:Visible L1-2" in symbol["text"]
+        assert len(tool_cache.current_cache() or {}) == 2
+    for params in ({"query": ["Visible"]}, {"context_lines": 1}, {"symbol": 1}):
+        args = {**query, "symbol": True, **params}
+        assert _contents(_execute(repo, False, "search_code", args))["error"] == "invalid_arguments"
+
+
 def test_pinned_worker_profile_and_no_leaked_arguments(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

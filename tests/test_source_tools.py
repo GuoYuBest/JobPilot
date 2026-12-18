@@ -243,3 +243,62 @@ def test_batch_truncates_only_between_lines_and_reports_every_part(root: Path) -
     assert len(results) <= 4000 and "xxx" not in results
     assert all(f"[{n} truncated]\nstart" in results for n in range(1, 8))
     assert "[8 ok]\n2: def total" in results
+
+
+@pytest.mark.parametrize("long_first", [False, True])
+def test_batch_reuses_short_items_budget_in_either_order(root: Path, long_first: bool) -> None:
+    long_text = "a" * 3600
+    (root / _DOC).write_text(long_text, encoding="utf8")
+    items = [_MODEL + ":2-3", _MODEL + ":missing", _DOC]
+    if long_first:
+        items.reverse()
+    result = tools.read_batch(root, items)
+    assert len(result) <= 4000 and "truncated" not in result
+    assert f"[{items.index(_DOC) + 1} ok]\n{long_text}" in result
+    assert f"[{items.index(_MODEL + ':missing') + 1} empty]" in result
+    assert "2: def total" in result
+
+
+def test_batch_shares_extra_budget_between_long_parts(root: Path) -> None:
+    (root / _DOC).write_text("a" * 1700 + "\n" + "b" * 900, encoding="utf8")
+    (root / _API).write_text("c" * 1800 + "\n" + "d" * 900, encoding="utf8")
+    result = tools.read_batch(root, [_DOC, _MODEL + ":2-2", _API])
+    assert result.splitlines() == [
+        "[1 truncated]",
+        "a" * 1700,
+        "[2 ok]",
+        "2: def total(count):",
+        "[3 truncated]",
+        "c" * 1800,
+    ]
+    assert len(result) <= 4000
+
+
+def test_batch_out_of_range_only_reports_authorized_line_counts(root: Path) -> None:
+    (root / _DOC).write_text("", encoding="utf8")
+    (root / _API).write_text("v" * 3500, encoding="utf8")
+    with pytest.raises(ToolError, match="out_of_range") as error:
+        tools.read_batch(root, [_MODEL + ":8-8", "../private.py:3-5", _DOC + ":1-2", _API])
+    assert error.value.detail.splitlines() == [
+        "[1 error=out_of_range] lines=7",
+        "[2 error=invalid_path]",
+        "[3 error=out_of_range] lines=0",
+        "[4 ok]",
+        "v" * 3500,
+    ]
+    assert len(error.value.detail) <= 4000
+
+
+def test_section_budget_counts_labels_and_separators(root: Path) -> None:
+    sections = ["定义\n" + "a" * 3940, "引用", ""]
+    sections[0] += "b" * (4000 - len(tools.format_sections(sections)))
+    exact = tools.format_sections(sections)
+    assert len(exact) == 4000 and "truncated" not in exact
+    (root / _DOC).write_text(sections[0], encoding="utf8")
+    assert tools.format_sections([sections[0]]) == tools.read_batch(root, [_DOC])
+    sections[0] += "x"
+    assert tools.format_sections(sections) == "[1 truncated]\n定义\n[2 ok]\n引用\n[3 empty]"
+    assert not tools.format_sections(["", ""])
+    for invalid in ([], ["a"] * 9):
+        with pytest.raises(ToolError, match="invalid_arguments"):
+            tools.format_sections(invalid)

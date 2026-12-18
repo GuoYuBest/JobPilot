@@ -58,6 +58,7 @@ from .context_store import ContextStore, ContextUsage, get_context_session_id
 from .event_stream import read_event_stream
 from .execution_monitor import run_execution
 from .local_summary import open_local_summary
+from .source_context import build_source_context
 from .swe_driver import PlanningStep, planning_session, run_metered
 from .swe_usage import TurnMeter, start_meter
 from .task_store import TaskConflictError, TaskSession, get_development_task
@@ -78,9 +79,11 @@ _WINDOWS_READ = (
     "缺失说明影响，区分无匹配、读写权限、读取错误和验证失败。"
 )
 _STANDARD_READ = (
-    "优先用 jobpilot 标准工具。已知位置一次 read_batch 按符号或行段读。"
-    "未知位置一次 search_code 传多词、多路径，需邻行加 context_lines=2。"
-    "首轮并发发出独立只读调用，等齐结果。只补查缺口，不重复读已核实且未变的内容。"
+    "优先用 jobpilot 标准工具。若附当前代码快照，先核对，缺口集中在首轮查完。"
+    "查 Python 定义、调用与测试用一次 search_code(query=单个标识符,symbol=true)，"
+    "path 覆盖获准的相关源码目录和 tests。"
+    "多词文本用普通搜索，需邻行加 context_lines=2。已知位置一次 read_batch 按符号或行段读。"
+    "同轮并发发出独立只读调用，等齐结果。已核实且未变不再查，证据足够直接进入下一步。"
     "无匹配不算失败。禁绕过限制，说明缺口。修改用原生补丁。"
 )
 _FINDINGS = (
@@ -273,6 +276,7 @@ def _prompt_parts(
     instructions: str,
     prompt: str,
     schema: str,
+    excerpt_chars: int = 0,
 ) -> dict[str, int] | None:
     """只计可核实的逻辑正文长度，XML 转义和边界开销单列。"""
     root = references = role = 0
@@ -281,7 +285,7 @@ def _prompt_parts(
         if PROJECT_REFERENCE_CHARS not in sizes or ROLE_CHARS not in sizes:
             return None
         root = sizes[PROJECT_PREFIX_CHARS] - len(PROJECT_NOTICE)
-        references = sizes[PROJECT_REFERENCE_CHARS]
+        references = sizes[PROJECT_REFERENCE_CHARS] + excerpt_chars
         role = sizes[ROLE_CHARS]
         instructions += PROJECT_NOTICE
         # 角色输入前两条为动态系统消息与本次执行约束。
@@ -628,6 +632,19 @@ class CodexChatModel(BaseChatModel):
                 )
         else:
             prompt = prefix + get_buffer_string(messages, format="xml")
+        excerpt_chars = 0
+        if standard_tools and summary_id is None and original_system is not None:
+            # 资料只进入本次 CLI 的非共享区。不持久化、不送摘要，也不以片段触发压缩。
+            excerpt = build_source_context(root, phase)
+            if excerpt and prompt == prefix + get_buffer_string(messages, format="xml"):
+                augmented = [*messages[:2], AIMessage(content=excerpt), *messages[2:]]
+                candidate = prefix + get_buffer_string(augmented, format="xml")
+                tokens = estimate_tokens(candidate + schema_text)
+                if tokens <= self.settings.context.budget_tokens:
+                    prompt = candidate
+                    excerpt_chars = len(excerpt)
+                    if self.settings.context.enabled:
+                        metadata["estimated_input_tokens"] = tokens
         if shared and not prompt.startswith(shared):
             raise ContextCompressionError("公共资料与最终输入不符")
         if self.role is not None and original_system is not None:
@@ -698,6 +715,7 @@ class CodexChatModel(BaseChatModel):
                                     common + instructions,
                                     prompt,
                                     schema_text,
+                                    excerpt_chars,
                                 )
                                 if summary_id is None and not self.is_summarizer
                                 else None

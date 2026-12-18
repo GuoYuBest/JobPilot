@@ -96,6 +96,7 @@ def test_lexical_scope_and_private_paths(root: Path) -> None:
             "core/.private/*",
             "core/lib/secret.py",
             "core/monitor/swe_checks.py",
+            "tests/test_swe_hidden.py",
             "backend/config/settings.json",
             "output/tests/log.txt",
             "core/venv/lib",
