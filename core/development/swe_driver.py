@@ -24,6 +24,7 @@ from core.roles import ROLE_REGISTRY, Role
 from . import agent_tools, tool_cache
 from .event_stream import READ_SIZE, EventLines
 from .swe_usage import TOOL_TYPES, TurnMeter
+from .tool_reply import decode_reply
 
 type _Object = dict[str, Any]
 
@@ -42,33 +43,23 @@ _FIELDS = {
 }
 
 
+def _check_tool_outcome(name: str, reply: _Object) -> None:
+    """确定的工具错误可交还角色处置。异常或未知回执不再交给模型猜测或重发。"""
+    if agent_tools.must_stop(name, reply):
+        raise MonitoringInterruptedError("工具异常或回执无法核实，已停止调度")
+
+
 def _encode(**message: object) -> bytes:
     return json.dumps(message, ensure_ascii=False).encode() + b"\n"
 
 
-def _is_full_read(result: _Object) -> bool:
+def _is_full_read(name: str, result: _Object) -> bool:
     """只为较长的完整正文保留复用提示，空、截断及未知返回原样传递。"""
-    blocks = result.get("contentItems")
-    if result.get("success") is not True or not isinstance(blocks, list) or len(blocks) != 1:
-        return False
-    block = blocks[0]
-    if not isinstance(block, dict) or block.get("type") != "inputText":
-        return False
-    text = block.get("text")
-    if not isinstance(text, str):
-        return False
     try:
-        data = json.loads(text)
-    except (TypeError, ValueError, RecursionError):
+        body = decode_reply(name, result)
+    except ValueError:
         return False
-    return (
-        isinstance(data, dict)
-        and data.keys() == {"status", "text", "truncated"}
-        and data["status"] == "ok"
-        and data["truncated"] is False
-        and isinstance(data["text"], str)
-        and len(data["text"]) >= 128
-    )
+    return body.status == "ok" and not body.truncated and len(body.text) >= 128
 
 
 class _Session:
@@ -135,7 +126,7 @@ class _Session:
         self.requests: set[int | str] = set()
         self.queued_reads: dict[str, int | str] = {}
         self._sent_reads: dict[str, _Object] = {}
-        self._confirmed_reads: list[_Object] = []
+        self._confirmed_reads: deque[_Object] = deque(maxlen=16)
         self.flush_at = 0.0
         self.started = 0.0
         self.timeout: int | None = None
@@ -481,6 +472,7 @@ class _Session:
                 and item.get("success") is True
                 and item.get("error") is None
                 and item.get("contentItems") == sent["contentItems"]
+                and not any(sent is reply for reply in self._confirmed_reads)
             ):
                 self._confirmed_reads.append(sent)
             del self.active_calls[call_id]
@@ -548,6 +540,7 @@ class _Session:
             guard=self._guard_tools,
         )
         self._guard_tools()
+        _check_tool_outcome(name, result)
         self.pending += _encode(id=request_id, result=result)
 
     def check_timeout(self) -> None:
@@ -582,18 +575,23 @@ class _Session:
             )
         ):
             raise ValueError("只读批次回执不完整")
-        # 只有只读沙箱重新核实命中时，call_read_batch 才返回上批的同一缓存对象。
-        # 保留强引用而不比较 id 或文本。提示不登记为正文，下一批同参可主动重读。
+        for (name, _), reply in zip(calls, results, strict=True):
+            _check_tool_outcome(name, reply)
+        # 只有只读沙箱重新核实命中时，call_read_batch 才返回同一缓存对象。
+        # 保留未命中的已确认正文，丢弃未确认记录。命中即消费，下一次可取回全文。
         previous = tuple(self._confirmed_reads)
         self._forget_reads()
         cache = tool_cache.current_cache()
         if cache:
+            self._confirmed_reads.extend(
+                reply for reply in previous if not any(reply is result for result in results)
+            )
             for i, (call_id, result) in enumerate(zip(batch, results, strict=True)):
                 if not any(result is reply for _, reply in cache.values()):
                     continue
                 if any(result is reply for reply in previous):
                     results[i] = agent_tools.repeated_read_reply()
-                elif _is_full_read(result):
+                elif _is_full_read(calls[i][0], result):
                     self._sent_reads[call_id] = result
         # 仅合并沙箱开销。协议应答、完成事件和计量仍按原始调用独立关联。
         self.pending += b"".join(

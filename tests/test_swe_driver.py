@@ -88,7 +88,9 @@ for i,call in enumerate(calls):
 for i in range(len(calls)):
     msg=json.loads(sys.stdin.readline())
     assert msg["id"]==i and msg["result"]["success"]==(i!=3)
-    assert msg["result"]["contentItems"][0]["text"]==calls[i]["tool"]*1000
+    text=msg["result"]["contentItems"][0]["text"]
+    if i==3: assert json.loads(text)["error"]=="invalid_arguments"
+    else: assert text==calls[i]["tool"]*1000
 for i in reversed(range(len(calls))):
     notify("item/completed",item=dict(type="dynamicToolCall",id=str(i),
         status="failed" if i==3 else "completed",success=i!=3,**calls[i]))
@@ -121,7 +123,9 @@ def test_workbench_protocol_batches_reads_separately_before_and_after_verificati
             success=True, contentItems=[dict(type="inputText", text=a[3] * 1000)]
         )
         tools.batch.side_effect = lambda *a: [
-            dict(success=i != 3, contentItems=[dict(type="inputText", text=name * 1000)])
+            agent_tools._result(error="invalid_arguments")
+            if i == 3
+            else dict(success=True, contentItems=[dict(type="inputText", text=name * 1000)])
             for i, (name, _) in enumerate(a[2])
         ]
         run_metered(
@@ -277,7 +281,7 @@ def test_dynamic_tools_bind_item_to_call_identity_permission_and_stage() -> None
         with pytest.raises(ValueError):
             session.receive(b'{"id":0,"method":"unknown","params":{}}')
         batch.assert_not_called()
-        batch.return_value = [dict(success=False, contentItems=[])]
+        batch.return_value = [agent_tools._result(error="invalid_arguments")]
         _dynamic_call(session)
         with pytest.raises(ValueError):
             _dynamic_call(session)
@@ -377,21 +381,27 @@ def test_read_batch_boundaries_and_no_replay(mode: str) -> None:
             assert batch.call_count == 1
 
 
-def _reader(root: Path, role: Role) -> _Session:
-    command = [*codex_command("codex", False)[1], "-"]
+def _reader(root: Path, role: Role, *, can_write: bool = False) -> _Session:
+    command = [*codex_command("codex", can_write)[1], "-"]
     session = _Session(
         command, root, b"prompt", CodexEvents(role), TurnMeter(role.value), standard_tools=True
     )
     session.receive(b'{"id":1,"result":{}}')
-    session.receive(json.dumps(dict(id=2, result=_handshake(root, False))).encode())
+    session.receive(json.dumps(dict(id=2, result=_handshake(root, can_write))).encode())
     session.receive(b'{"id":3,"result":{"turn":{"id":"r"}}}')
     session.pending = b""
     return session
 
 
-def _read_once(session: _Session, **overrides: object) -> dict[str, Any]:
+def _read_once(session: _Session, path: str = "sample.py", **overrides: object) -> dict[str, Any]:
+    return _invoke_once(session, "read_batch", {"items": [path]}, **overrides)
+
+
+def _invoke_once(
+    session: _Session, name: str, arguments: dict[str, object], **overrides: object
+) -> dict[str, Any]:
     index = len(session.requests)
-    args = dict(tool="read_batch", arguments={"items": ["sample.py"]})
+    args = dict(tool=name, arguments=arguments)
     item: dict[str, Any] = dict(type="dynamicToolCall", namespace="jobpilot", id=str(index), **args)
     params = dict(threadId="t", turnId="r", item=item)
     session.receive(json.dumps(dict(method="item/started", params=params)).encode())
@@ -405,6 +415,55 @@ def _read_once(session: _Session, **overrides: object) -> dict[str, Any]:
     item.update(overrides)
     session.receive(json.dumps(dict(method="item/completed", params=params)).encode())
     return result
+
+
+def test_nonadjacent_confirmed_reads_shorten_once_and_reset_on_edit_or_check() -> None:
+    with (
+        evaluation_workspace("gpt-test") as root,
+        tool_cache.tool_session(),
+        patch("core.development.swe_driver.is_request_tracked", return_value=True),
+        patch.object(agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)),
+    ):
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        for path in ("sample.py", "other.py"):
+            (root / path).write_text("same_text = 1\n" * 50, encoding="utf8")
+        reader = _reader(root, Role.BACKEND_DEVELOPER, can_write=True)
+        full = _read_once(reader)
+        assert "same_text" in str(full)
+        assert _read_once(reader, "other.py") == full
+        notice = agent_tools.repeated_read_reply()
+        assert _read_once(reader) == notice
+        assert _read_once(reader, "other.py") == notice
+        assert _read_once(reader) == full
+        assert _read_once(reader, "other.py") == full
+        params = dict(threadId="t", turnId="r", item=dict(type="fileChange", id="edit"))
+        reader.receive(json.dumps(dict(method="item/started", params=params)).encode())
+        assert _read_once(reader) == full
+        assert _read_once(reader, "other.py") == full
+        with patch.object(agent_tools, "call_tool", return_value=agent_tools._result("passed")):
+            _invoke_once(reader, "run_lint", {"path": "sample.py"})
+        assert _read_once(reader) == full
+        assert _read_once(reader, "other.py") == full
+
+
+def test_confirmed_read_window_is_bounded_and_uses_current_snapshots() -> None:
+    with (
+        evaluation_workspace("gpt-test") as root,
+        tool_cache.tool_session(),
+        patch("core.development.swe_driver.is_request_tracked", return_value=True),
+        patch.object(agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)),
+    ):
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        paths = [f"example_{n}.py" for n in range(17)]
+        for path in paths:
+            (root / path).write_text("original = 10\n" * 20, encoding="utf8")
+        reader = _reader(root, Role.CODE_REVIEWER)
+        for path in paths:
+            assert "original" in str(_read_once(reader, path))
+        assert "original" in str(_read_once(reader, paths[0]))
+        (root / paths[5]).write_text("changed = 12\n" * 20, encoding="utf8")
+        assert "changed" in str(_read_once(reader, paths[5]))
+        assert _read_once(reader, paths[-1]) == agent_tools.repeated_read_reply()
 
 
 def test_repeat_notice_needs_confirmed_full_result_and_a_fresh_sandbox_check() -> None:
@@ -840,3 +899,31 @@ def test_protocol_process(tmp_path: Path, mode: str) -> None:
             and "multi_agent" in args
             and "mcp_servers={}" in args
         )
+
+
+@pytest.mark.parametrize("code", ["internal_error", "timeout", "unavailable"])
+def test_unknown_tool_outcome_aborts_before_responding_or_dispatching_next_step(code: str) -> None:
+    with (
+        evaluation_workspace("gpt-test") as root,
+        patch("core.development.swe_driver.is_request_tracked", return_value=True),
+        patch.object(
+            agent_tools, "call_read_batch", return_value=[agent_tools._result(error=code)]
+        ) as dispatch,
+    ):
+        session = _reader(root, Role.CODE_REVIEWER)
+        with pytest.raises(MonitoringInterruptedError, match="停止调度"):
+            _read_once(session)
+        dispatch.assert_called_once()
+        assert session.pending == b"" and not session.queued_reads
+        with pytest.raises(MonitoringInterruptedError):
+            swe_driver._check_tool_outcome("verify_python", agent_tools._result("部分已执行", code))
+
+
+def test_confirmed_failures_are_distinct_from_missing_receipts() -> None:
+    for code in ("parse_failed", "invalid_arguments", "access_denied", "not_found"):
+        swe_driver._check_tool_outcome("search_code", agent_tools._result(error=code))
+    swe_driver._check_tool_outcome(
+        "verify_python", agent_tools._result("1 skipped", "check_failed", 0)
+    )
+    with pytest.raises(ValueError):
+        swe_driver._check_tool_outcome("git_diff", dict(success=False, contentItems=[]))

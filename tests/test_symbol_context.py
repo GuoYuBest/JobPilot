@@ -8,9 +8,11 @@ from unittest.mock import patch
 import pytest
 
 from core.development import source_tools
-from core.development.agent_tools import _result
+from core.development.agent_tools import _execute, _result
 from core.development.symbol_context import search_symbol_context
+from core.development.tool_reply import decode_reply
 from core.development.tool_scope import ToolError, read_text, source_scope
+from core.roles.code_index import parse_symbols
 
 
 @pytest.fixture
@@ -94,3 +96,48 @@ def test_lookup_respects_scan_and_parse_failures(repo: Path) -> None:
         (repo / "core/ledger.py").write_text("def debit(", encoding="utf-8")
         with pytest.raises(ToolError, match="parse_failed"):
             search_symbol_context(repo, "debit")
+
+
+def test_parse_failure_returns_only_locations_from_the_same_scan(repo: Path) -> None:
+    (repo / "core/ledger.py").write_text(
+        "debit_more()\npassword = 'fictional debit'\ndef debit(\n", encoding="utf-8"
+    )
+    with (
+        source_scope(),
+        patch.object(source_tools, "read_text", wraps=read_text) as read,
+        patch.object(source_tools, "parse_symbols", wraps=parse_symbols) as parse,
+    ):
+        result = _execute(
+            repo, False, "search_code", {"symbol": True, "query": "debit", "path": "core"}
+        )
+    body = decode_reply("search_code", result)
+    assert not result["success"] and body.status == "error" and body.error == "parse_failed"
+    assert "不能确认定义" in body.text and not body.truncated
+    assert body.text.splitlines()[1:] == [
+        "core/ledger.py:2",
+        "core/ledger.py:3",
+        "core/client.py:2",
+    ]
+    assert "fictional" not in body.text and "Ledger.debit" not in body.text
+    assert [call.args[1] for call in read.call_args_list] == ["core/client.py", "core/ledger.py"]
+    assert [call.args[0] for call in parse.call_args_list] == ["core/client.py", "core/ledger.py"]
+
+
+def test_parse_failure_prioritizes_broken_file_and_marks_overflow(repo: Path) -> None:
+    (repo / "core/client.py").write_text("debit()\n" * 20, encoding="utf-8")
+    (repo / "core/ledger.py").write_text("def debit(\n", encoding="utf-8")
+    with source_scope():
+        result = _execute(repo, False, "search_code", {"symbol": True, "query": "debit"})
+    body = decode_reply("search_code", result)
+    assert body.error == "parse_failed" and body.truncated
+    assert body.text.splitlines()[1] == "core/ledger.py:1"
+    assert body.text.count("core/client.py:") == 7 and "tests/" not in body.text
+    assert body.text.endswith("… [truncated]") and len(body.text) <= 4000
+
+
+def test_other_read_errors_discard_parse_hints(repo: Path) -> None:
+    (repo / "core/client.py").write_text("def debit(\n", encoding="utf-8")
+    (repo / "core/ledger.py").write_bytes(b"debit()\0")
+    with source_scope(), pytest.raises(ToolError, match="unsupported_file") as failure:
+        search_symbol_context(repo, "debit")
+    assert failure.value.detail == ""

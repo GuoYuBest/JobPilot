@@ -176,7 +176,11 @@ def _sources(root: Path) -> _SourceCatalog:
             timeout=8,
             check=True,
         ).stdout
-    except (OSError, subprocess.SubprocessError) as exc:
+    except subprocess.TimeoutExpired as exc:
+        raise ToolError("timeout") from exc
+    except OSError as exc:
+        raise ToolError("unavailable") from exc
+    except subprocess.SubprocessError as exc:
         raise ToolError("git_failed") from exc
     count = raw.count(b"\0")
     if len(raw) - 2 * count > 4 * 1024 * 1024 or count > 10000:

@@ -9,9 +9,11 @@ import sys
 from collections.abc import Callable
 from functools import cache, partial
 from pathlib import Path
+from threading import Event
 from time import perf_counter
 from typing import Any, TypedDict
 
+from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import StructuredTool
 from langchain_core.utils.function_calling import convert_to_openai_function
 from langsmith import tracing_context
@@ -308,8 +310,8 @@ def _run_read(root: Path, job: dict[str, Any]) -> dict[str, Any]:
     arguments = job["arguments"]
     if name not in _CACHEABLE:
         return {"reply": _execute(root, False, name, arguments)}
+    files = list_sources(root)
     try:
-        files = list_sources(root)
         stamp = job.get("stamp")
         if stamp and name in ("search_code", "inspect_code", "find_symbol"):
             # 原来无匹配的路径可能出现了链接等拒绝项，可读文件清单未必发生变化。
@@ -329,6 +331,61 @@ def _run_read(root: Path, job: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def must_stop(name: str, reply: _Reply) -> bool:
+    """工具不可用、回执损坏或子进程可能被终止，不得交回角色自动重跑。"""
+    if reply.get("success") is True:
+        return False
+    error = decode_reply(name, reply).error
+    return error in {"timeout", "unavailable", "internal_error"} or (
+        is_verification(name) and error == "output_limit"
+    )
+
+
+def _run_reads(root: Path, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Git 操作依赖同一改动清单。独立的源码读取可与 Git 子进程重叠。"""
+    groups: dict[bool, list[int]] = {}
+    for index, job in enumerate(jobs):
+        if is_verification(job["name"]):
+            raise ValueError("只读批次不能混入验证")
+        uses_git = job["name"] == "git_status" or job["name"] in _DIFF
+        groups.setdefault(uses_git, []).append(index)
+
+    stopped = Event()
+
+    def run_group(indices: list[int]) -> dict[int, dict[str, Any]]:
+        outcomes: dict[int, dict[str, Any]] = {}
+        with check_tools.share_changes():
+            for i in indices:
+                if stopped.is_set():
+                    outcomes[i] = {"reply": _result("前项异常，未执行", "internal_error")}
+                    continue
+                try:
+                    outcome = _run_read(root, jobs[i])
+                    outcomes[i] = outcome
+                    if "reply" in outcome and must_stop(jobs[i]["name"], outcome["reply"]):
+                        stopped.set()
+                except Exception:
+                    stopped.set()
+                    raise
+        return outcomes
+
+    # 线程会继承当前 ContextVar。先固定可读清单，避免并发初始化或重复查询。
+    try:
+        list_sources(root)
+    except ToolError as exc:
+        return [{"reply": _result(exc.detail, exc.code, exc.exit_code)} for _ in jobs]
+    except (OSError, UnicodeError):
+        return [{"reply": _result(error="read_failed")} for _ in jobs]
+    if len(groups) == 1:
+        return list(run_group(next(iter(groups.values()))).values())
+    with tracing_context(enabled=False):
+        results = RunnableLambda(run_group).batch(
+            list(groups.values()), config={"max_concurrency": 2, "callbacks": []}
+        )
+    ordered = {i: value for group in results for i, value in group.items()}
+    return [ordered[i] for i in range(len(jobs))]
+
+
 def _run_jobs(root: Path, verify: bool, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not 1 <= len(jobs) <= MAX_READ_BATCH_SIZE:
         raise ValueError("工具批次大小不符")
@@ -342,8 +399,7 @@ def _run_jobs(root: Path, verify: bool, jobs: list[dict[str, Any]]) -> list[dict
             if len(jobs) != 1 or not is_verification(jobs[0]["name"]):
                 raise ValueError("验证必须独立执行")
             return [{"reply": _execute(root, True, jobs[0]["name"], jobs[0]["arguments"])}]
-        with check_tools.share_changes():
-            return [_run_read(root, job) for job in jobs]
+        return _run_reads(root, jobs)
 
 
 def run_worker() -> None:

@@ -54,6 +54,12 @@ CLI 和意图识别复用[紧凑契约](../intent/output_schema.py)，以 Pydant
 - [回执契约](tool_reply.py)按原始字节和嵌套正文分层校验，禁止重复键、多余字段、矛盾状态、无效退出码或错误复用。任一项失效整批标记内部错误，不写缓存，不拆分重发。复用标准库 JSON、Pydantic 严格校验和已有工具错误码。LangChain StructuredTool 校验调用参数，JsonOutputParser 容忍不完整 JSON，无法直接校验两层沙箱回执。见[回执边界](../../tests/test_tool_reply.py)及[固定检查](../../tests/test_check_tools.py)。
 - 复用已有工具注册和 LangChain StructuredTool.invoke。Runnable.batch 的默认并发不满足分步隔离及失败即停。BaseCache 的提示词和模型键无法替代可读清单、文件摘要和请求作用域。组合规则无需另调模型，不增加依赖。
 
+### 并行和失败处置
+
+- [只读沙箱](agent_tools.py)将同批 Git 状态、差异和空白检查归为一组，其他只读操作归为另一组。两组都有任务时，先校验并固定一份可读清单，复用 LangChain `RunnableLambda.batch` 和线程上下文，关闭跟踪，并发上限 2。各组内部串行，按请求下标还原结果。单组直接执行。验证和写入不参与并发。
+- 无匹配、参数错误、确定的检查失败各自保留语义。符号检索遇到 Python 解析失败仍返回 `parse_failed`，在同一次扫描中附最多 8 个同名文本位置，优先列解析失败的文件，不能当作定义证据。解析之外的读取和授权异常不提供该备用结果。复用[原扫描与行号](symbol_context.py)，PythonCodeTextSplitter 不提供失败快照中的原行号。见[失败用例](../../tests/test_symbol_context.py)。
+- 超时、工具不可用、内部回执错误、验证进程输出超限均停止调度，禁止自动重发。已并发启动的只读操作可结束，余项取消。单纯文件过大可改查更小的已授权范围。检查失败或读取不全不能推定成功。见[并行和失败边界](../../tests/test_agent_tools.py)。
+
 保留单项读取和直接依赖查询的内部契约。Python 引用仅做静态定位。状态含未跟踪文件，差异与空白检查只覆盖相对 HEAD 的现存已跟踪文件，不能证明删除或排除路径无变化。保留原生补丁与已授权的必要补查。
 
 - 同时找调用方和读已知实现时，用一次 `inspect_code(query=["Invoice", "calculate"], path="tests", items=["core/models.py:Invoice", "core/README.md#计费"])`。第 1 段按普通文本检索，支持邻行，`path` 只限定搜索。其后按 `read_batch` 语法读 1 至 7 项。各项独立核验可读范围，某段失败保留其他已取得的片段并标记整体失败。共用一次只读沙箱、同文件快照和 4000 字符的分段预算。复用 [StructuredTool 契约](agent_tools.py) 与 [检索、读取和分段逻辑](source_tools.py)。LangChain 的 RunnableParallel 无法保证多个操作使用同一文件快照或按原行号共享截断预算。见[工具边界](../../tests/test_agent_tools.py)与[快照测试](../../tests/test_source_tools.py)。
@@ -71,7 +77,7 @@ CLI 和意图识别复用[紧凑契约](../intent/output_schema.py)，以 Pydant
 - 显式 `search_code(query="langchain", path="uv.lock")` 只查根目录 Git 跟踪的锁文件。快照限制 2 MiB，以标准库 tomllib 解析，用锁定的 packaging 校验包名和版本。普通文本检索不能隔离包来源、下载地址和其他字段，故只返回标明为摘要的包名和版本，不生成行号。原文不进入普通读取、通配符或差异清单，涉及锁文件的结果不跨批缓存。
 - [工具契约](agent_tools.py)复用 Pydantic 严格参数和关闭追踪的 LangChain StructuredTool。Runnable.batch 默认并发调用，不能管理 CLI 内部的 RPC 身份和合用沙箱。按线程、轮次、调用编号和实参核对，同角色 40 毫秒内最多 12 个只读调用合用一次只读沙箱，相同参数去重，逐项响应和计量。验证先清空读队列，单次独立使用工作区写权限。宿主固定根目录、权限和禁网设置。输出状态 `ok`、`empty`、`error` 分别表示命中、无匹配、失败。批次异常不拆分重发。
 - [请求内复用](tool_cache.py)用 ContextVar 隔离，至多暂存 64 项脱敏检索和读取结果。按根目录、工具和参数匹配，下一只读沙箱用当前可读清单、实际读过的内容重新计算 SHA-256，匹配后才复用。清单或相关内容变化时重新查询。不共享错误、验证、Git 状态或判断。请求结束清空。
-- [会话适配器](swe_driver.py)仅在同角色同一轮的相邻只读批次中缩短重复正文。上批完整成功的正文至少 128 字，CLI 完成事件原样确认，本批同参且沙箱复核命中，才返回沿用前文的提示。下一批再查可取回全文。角色切换、命令、补丁或验证均隔断这一行为。短文、截断、失败、空结果及回执不确定时保留原返回。仍按实际调用和返回量计量，无法据此推断模型少发了几次请求。LangChain 工具回调看不到 CLI 的逐项完成回执，见[协议测试](../../tests/test_swe_driver.py)。
+- [会话适配器](swe_driver.py)仅在同角色同一轮内保留最近 16 份已确认的长正文引用，可跨过其他只读批次。完整成功的正文至少 128 字，CLI 完成事件原样确认，本批等价查询且沙箱复核命中，才返回沿用前文的提示。下一批再查可取回全文。角色切换、命令、补丁或验证均隔断这一行为。短文、截断、失败、空结果及回执不确定时保留原返回。仍按实际调用和返回量计量，无法据此推断模型少发了几次请求。LangChain 工具回调看不到 CLI 的逐项完成回执，见[协议测试](../../tests/test_swe_driver.py)。
 
 [清单](tool_scope.py)只允许普通 Git 仓库当前工作区，按跟踪和未忽略文件清单选择常用源码文档，限制项目目录并排除链接、敏感配置和隐藏判分文件。复用[文件快照](../file_snapshot.py)，单文件上限 512 KiB。[检索](source_tools.py)复用[静态索引](../roles/code_index.py)，扫描上限 1024 个文件和 16 Mi 字符。LangChain MarkdownHeaderTextSplitter 和 PythonCodeTextSplitter 无法同时保留原行号、标题范围及符号绑定。[验证工具](check_tools.py)固定命令参数和超时，限量读取输出，测试失败只提供摘要及位置。现有 SWE 校准命令没有同样的输出限制，不能直接处理工具输入。
 

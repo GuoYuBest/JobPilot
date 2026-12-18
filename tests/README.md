@@ -8,7 +8,7 @@
 
 [首轮与分叉](test_swe_cache.py)设 `JOBPILOT_CACHE_PROBE=1` 启用。回环核对前缀、键、四角色预热及续接用量，不测真实命中。
 
-[标准工具](../core/development/README.md#固定组合与复用边界)离线验证使用 `uv run --locked pytest tests/test_agent_tools.py tests/test_check_tools.py tests/test_tool_reply.py tests/test_tool_cache.py tests/test_source_tools.py tests/test_swe_driver.py tests/test_swe_usage.py`。覆盖角色权限、跨角色重新核实、联合查询、验证分步停止、严格回执和逐项计量。模拟宿主及虚构 Git 工作区中的调用次数不能替代真实任务的模型轮数、Token 和耗时。
+[工具](../core/development/README.md#固定组合与复用边界)离线回归用 `uv run --locked pytest tests -k tool`。
 
 ## 测试临时目录
 

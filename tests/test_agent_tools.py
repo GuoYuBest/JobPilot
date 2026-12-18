@@ -543,3 +543,103 @@ def test_python_plan_respects_monitor_interruption(repo: Path) -> None:
                 guard=guard,
             )
         sandbox.assert_called_once()
+
+
+def test_mixed_reads_share_one_catalog_and_overlap_git_with_search(repo: Path) -> None:
+    from threading import Barrier, get_ident
+
+    barrier = Barrier(2, timeout=5)
+    threads: dict[str, int] = {}
+    original = agent_tools._run_read
+    jobs = [
+        dict(name="git_status", arguments={}),
+        dict(name="read_batch", arguments={"items": ["sample.py:Visible"]}),
+        dict(name="git_diff", arguments={"include_status": True}),
+        dict(name="search_code", arguments={"query": "absent"}),
+    ]
+
+    def observe(root: Path, job: dict[str, Any]) -> dict[str, Any]:
+        name = job["name"]
+        threads[name] = get_ident()
+        if name in ("git_status", "read_batch"):
+            barrier.wait()
+        return original(root, job)
+
+    with (
+        patch.object(agent_tools, "_run_read", side_effect=observe),
+        patch.object(subprocess, "run", wraps=subprocess.run) as git,
+    ):
+        rows = agent_tools._run_jobs(repo, False, jobs)
+    assert (
+        threads["git_status"]
+        == threads["git_diff"]
+        != threads["read_batch"]
+        == threads["search_code"]
+    )
+    assert sum("ls-files" in c.args[0] for c in git.call_args_list) == 1
+    assert "sample.py" in _contents(rows[0]["reply"])["text"]
+    assert "class Visible" in _contents(rows[1]["reply"])["text"]
+    assert "[git_diff]" in _contents(rows[2]["reply"])["text"]
+    assert _contents(rows[3]["reply"])["status"] == "empty"
+    assert rows[1]["stamp"] and rows[3]["stamp"]
+    assert "stamp" not in rows[0] and "stamp" not in rows[2]
+
+
+def test_mixed_reads_reject_verification_and_never_retry_bad_manifest(repo: Path) -> None:
+    jobs: list[dict[str, Any]] = [
+        dict(name="git_status", arguments={}),
+        dict(name="search_code", arguments={"query": "Visible"}),
+    ]
+    with (
+        patch.object(agent_tools, "_run_read") as run,
+        patch.object(agent_tools, "list_sources", side_effect=ToolError("git_failed")) as files,
+    ):
+        results = agent_tools._run_jobs(repo, False, jobs)
+        assert [_contents(row["reply"])["error"] for row in results] == ["git_failed"] * 2
+        files.assert_called_once()
+        for name in ("verify_python", "run_tests", "type_check", "run_lint"):
+            with pytest.raises(ValueError):
+                agent_tools._run_jobs(repo, False, [*jobs, dict(name=name, arguments={})])
+        run.assert_not_called()
+
+
+def test_git_timeout_stops_unstarted_jobs_without_replaying_status(repo: Path) -> None:
+    jobs: list[dict[str, Any]] = [
+        dict(name=name, arguments={}) for name in ("git_status", "git_diff", "check_diff")
+    ]
+    with patch.object(check_tools, "_git", side_effect=ToolError("timeout")) as git:
+        outcomes = agent_tools._run_jobs(repo, False, jobs)
+        git.assert_called_once()
+    first, *rest = [_contents(x["reply"]) for x in outcomes]
+    assert first["error"] == "timeout"
+    assert all(r["error"] == "internal_error" and "未执行" in r["text"] for r in rest)
+
+
+@pytest.mark.parametrize("tool", ["verify_python", "type_check", "run_lint", "run_tests"])
+def test_check_output_limit_is_unconfirmed_but_oversize_read_is_not(tool: str) -> None:
+    result = _result(error="output_limit")
+    assert agent_tools.must_stop(tool, result)
+    assert not agent_tools.must_stop("search_code", result)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [
+        (subprocess.TimeoutExpired("private", 8), "timeout"),
+        (OSError("private"), "unavailable"),
+        (subprocess.CalledProcessError(1, "private"), "git_failed"),
+    ],
+)
+def test_manifest_failure_is_never_replayed(
+    repo: Path, mixed: bool, failure: Exception, code: str
+) -> None:
+    jobs: list[dict[str, Any]] = [dict(name="search_files", arguments={"pattern": "*.py"})]
+    if mixed:
+        jobs.append(dict(name="git_status", arguments={}))
+    with patch.object(subprocess, "run", side_effect=failure) as run:
+        results = agent_tools._run_jobs(repo, False, jobs)
+        run.assert_called_once()
+    assert len(results) == len(jobs) and "private" not in str(results)
+    assert all(_contents(row["reply"])["error"] == code for row in results)
+    assert agent_tools.must_stop("search_files", results[0]["reply"]) == (code != "git_failed")
