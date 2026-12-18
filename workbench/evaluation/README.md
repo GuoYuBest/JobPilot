@@ -197,3 +197,37 @@ uv run --locked python -m workbench.evaluation.gp_eval report gp-001-example
 - [Gemma 适配](gp_agent.py)复用 LangChain 的角色图、消息、模型调用、回调和 Pydantic 结构化输出。模型接口无法限制文件写入，宿主用[定向工具](../tools/gp_workspace.py)提供实际定义、调用方和测试样例，先接收模型编写的字段声明，再让模型设计正常、边界、失败数据与预期。宿主将它们作为字面量写入固定 pytest 函数，分别定位旧值、去空白、字段写出、JSON 回读、边界和失败场景，不纠正模型的数值或预期。工作台按原版语法树插入代码并复用公开样例构造合法答卷。拒绝时提供片段和行号。开发自检最多三份不同方案，只有明确的代码拒绝或测试失败可以继续。独立测试角色重新运行新增测试及已有回归，审查角色只读核对差异。编排层返修仍须有可归因的缺陷。Codex 沿用原生工具，双方工具可用范围不同。
 - [报告](gp_report.py)从回执、计量和判分生成 report.md。直连耗时只计 `_direct`，工作台耗时只计 `run_development`，准备环境、校准和外部验收不计入。两种分词器、缓存统计和辅助工具不同，不能把单次用量之差等同于模型能力或费用差异。
 - 离线回归见[校准](../../tests/test_gp_case.py)、[入口](../../tests/test_gp_eval.py)、[角色](../../tests/test_gp_agent.py)、[副本](../../tests/test_gp_workspace.py)和[报告](../../tests/test_gp_report.py)。
+
+## GP-002 工作台评测
+
+[GP-002](gp_case.py) 单独检验本机 Gemma 的工作台协作流程。沿用 GP-001 的历史快照、LangChain 角色与计量、沙箱、交付检查和判分。只修改临时副本中 Run.sdk_version 的长度上限，从 40 改为 64，保留最短长度、必填、去空白、类型和其他校验。轮次名绑定题号。工作台使用 Gemma，可另选同一轮的 Codex 直连作对照。
+
+```powershell
+uv run --locked python -m workbench.evaluation.gp_eval prepare gp-002-example
+uv run --locked python -m workbench.evaluation.gp_eval run gp-002-example --agent gemma --execute
+```
+
+按[双模型评测](#gp-001-双模型评测)相同规则核查两份补丁。只在工作台完整交付且人工核查通过后判分。异常或阻塞时仅生成报告并保留缺测。
+
+```powershell
+uv run --locked python -m workbench.evaluation.gp_eval grade gp-002-example --agent gemma
+uv run --locked python -m workbench.evaluation.gp_eval report gp-002-example
+```
+
+- 评测命令直接调用 `run_development`，监测台按请求号显示历史、当前进度和子任务。创建副本与同步离线依赖发生在请求开始前。
+- Gemma 读取受限源码、调用方和测试样例，形成需求与计划，再分轮给出新上限及五个边界长度。宿主用[受限编辑](../tools/gp_workspace.py)按 AST 只替换原上限数字，按模型提供的长度组装 pytest 并附带既有约束检查。开发角色自检通过后，测试角色重新运行测试并判断结果，审查角色只读核查实际差异。该评测衡量受辅助的协作能力。
+- [独立验收](gp_limit_checks.py.txt)与[校准参考](gp_limit_reference.patch)不进入角色副本。验收、公开自检和角色回执分别核对，不能用任一项替代完整交付。
+
+### 同题直连与诊断
+
+需要对照时，在同一轮目录执行一次以下命令。分别核查 `direct/` 和 `gemma/` 的候选生产补丁与测试，使用同一套隐藏验收。直连同样须完成人工核查后才能运行 grade。
+
+```powershell
+uv run --locked python -m workbench.evaluation.gp_eval run gp-002-example --agent direct --execute
+uv run --locked python -m workbench.evaluation.gp_eval grade gp-002-example --agent direct
+uv run --locked python -m workbench.evaluation.gp_eval report gp-002-example
+```
+
+- 直连复用 SWE 计量器，有完整数据时输出 `usage.json` 和 `metrics.json`。只保留白名单阶段、工具行为和用量，禁止存储原始命令、参数及返回正文。直连目录存在时，双方均需有终态回执，不能把工作台 Codex 回执当作直连。
+- 核对每轮输入、输出和缓存。缓存已含在输入内，缺测不记零。结合角色交接与相同资料的发送次数分析上下文开销，不把字符数直接换算成节省的 Token。
+- 按先后顺序核对工具类型、结果、耗时和中间写入。相同工具名不足以证明重复；分开报告可复用查询、变更后重新读取、开发自检与独立测试。核对模型给出的五个长度是否实际覆盖不同边界，测试全绿不能单独证明用例覆盖充分。

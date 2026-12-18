@@ -174,9 +174,7 @@ def _dispatch_request(
     if is_gp and not (
         settings.standard_tools and settings.allow_writes and session and not session.task.revision
     ):
-        return RouteResult(
-            status="unavailable", message="GP-001 需要新评测副本、标准工具及执行授权。"
-        )
+        return RouteResult(status="unavailable", message="GP 需要新评测副本、标准工具及执行授权。")
     if is_local and (chat or (in_evaluation() and not is_gp) or not settings.standard_tools):
         return RouteResult(
             status="unavailable", message="本机 Gemma 仅支持启用标准工具的手动入口。"

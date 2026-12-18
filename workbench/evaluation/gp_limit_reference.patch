@@ -1,0 +1,10 @@
+diff --git a/core/monitor/backend/quiz_models.py b/core/monitor/backend/quiz_models.py
+--- a/core/monitor/backend/quiz_models.py
++++ b/core/monitor/backend/quiz_models.py
+@@ -110,5 +110,5 @@ class Run(_Record):
+     started: str
+     model: str = Field(min_length=1, max_length=160)
+-    sdk_version: str = Field(min_length=1, max_length=40)
++    sdk_version: str = Field(min_length=1, max_length=64)
+     elapsed_ms: int = Field(ge=0)
+     results: list[Result] = Field(min_length=1, max_length=200)

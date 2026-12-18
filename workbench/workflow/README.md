@@ -112,7 +112,7 @@ Python 宿主直接构造 `ChatRequest(text="继续讨论游标", session_id=thr
 
 ## 本机 Gemma
 
-[GP-001 独立评测](../evaluation/README.md#gp-001-双模型评测)通过 `gp_trial` 绑定一次完整题面、模型、临时副本和请求编号。只有该入口可以在新评测会话中让 Gemma 执行受限的后端开发和测试，沿用工作台的需求、拆分、执行、审查和交付门槛。普通手动入口、已保存的任务和其他 SWE 题不继承此授权。
+[GP-001](../evaluation/README.md#gp-001-双模型评测) 和 [GP-002](../evaluation/README.md#gp-002-工作台评测) 通过 `gp_trial` 绑定一次完整题面、模型、临时副本和请求编号。只有该入口可以在新评测会话中让 Gemma 执行受限的后端开发和测试，沿用工作台的需求、拆分、执行、审查和交付门槛。普通手动入口、已保存的任务和其他 SWE 题不继承此授权。
 
 在仓库根目录用 PowerShell 7 运行只读示例。首次使用前确认 `ollama list` 中已有配置的模型，当前为 `gemma4:12b`。
 

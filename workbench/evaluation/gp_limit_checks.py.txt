@@ -1,0 +1,95 @@
+"""GP-002 独立验收，仅复制到判分副本。"""
+
+import json
+
+import pytest
+from core.monitor.backend.quiz_models import Run
+from pydantic import ValidationError
+
+
+def _record(**changes: object) -> dict[str, object]:
+    return {
+        "id": "sdk_sample",
+        "bank_id": "sample",
+        "bank_name": "模拟题库",
+        "revision": 1,
+        "started": "2026-02-03T04:05:06Z",
+        "model": "mock",
+        "sdk_version": "1.0",
+        "elapsed_ms": 10,
+        "results": [
+            {
+                "id": "q1",
+                "category": "模拟",
+                "question": "是否允许提交",
+                "answer": "否",
+                "actual": "否",
+                "score": 1,
+                "passed": True,
+                "missing": [],
+                "elapsed_ms": 3,
+            }
+        ],
+        **changes,
+    }
+
+
+def _reject(record: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        Run.model_validate(record)
+    with pytest.raises(ValidationError):
+        Run.model_validate_json(json.dumps(record))
+
+
+def _round_trip(value: str) -> None:
+    record = _record(sdk_version=value)
+    for run in (Run.model_validate(record), Run.model_validate_json(json.dumps(record))):
+        assert run.sdk_version == value.strip()
+        output = run.model_dump_json()
+        assert json.loads(output)["sdk_version"] == value.strip()
+        assert Run.model_validate_json(output) == run
+
+
+class TestRunSdkVersion:
+    def test_legacy_values(self) -> None:
+        for text in (" 1 ", " sdk  2.0-rc.1 ", "a" * 40):
+            _round_trip(text)
+
+    def test_new_range(self) -> None:
+        for length in range(41, 64):
+            _round_trip("v" * length)
+
+    def test_new_maximum(self) -> None:
+        _round_trip("x" * 64)
+
+    def test_trim_before_counting_characters(self) -> None:
+        _round_trip("\u3000\t" + "版本" * 32 + " \n")
+
+    def test_reject_overflow(self) -> None:
+        for value in ("a" * 65, " " + "版" * 65 + " ", "b" * 128):
+            _reject(_record(sdk_version=value))
+
+    def test_required_and_nonempty(self) -> None:
+        record = _record()
+        del record["sdk_version"]
+        _reject(record)
+        for value in ("", " \n\t", "\u3000"):
+            _reject(_record(sdk_version=value))
+
+    def test_strict_type(self) -> None:
+        for value in (None, 0, 1.5, True, [], {}):
+            _reject(_record(sdk_version=value))
+        with pytest.raises(ValidationError):
+            Run.model_validate(_record(sdk_version=b"1"))
+
+    def test_other_fields(self) -> None:
+        _reject(_record(started="2026-02-03T04:05:06+08:00"))
+        _reject(_record(model="m" * 161))
+        _reject(_record(revision=True))
+        _reject(_record(unexpected=True))
+
+    def test_answer_integrity(self) -> None:
+        answers = _record()["results"]
+        assert isinstance(answers, list)
+        _reject(_record(results=answers * 2))
+        _reject(_record(results=[dict(answers[0], score=0)]))

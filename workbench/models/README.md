@@ -37,7 +37,7 @@
 
 ## 本机 Gemma 客户端
 
-[GP-001](../evaluation/README.md#gp-001-双模型评测)复用 `AgentModel`、`invoke_turn`、LangChain 的消息和模型生命周期、Ollama 原生 JSON Schema、用量校验、取消和监测。仅本题由评测适配器提供阶段契约和受限工具。完整交接与差异按 UTF-8 字节保守计入窗口，本题窗口取 `max(49152, development.gemma_num_ctx)`，测试数据设计最多输出 4096 Token，其他角色轮次使用原有上限。日常调用不变。
+[GP-001](../evaluation/README.md#gp-001-双模型评测) 和 [GP-002](../evaluation/README.md#gp-002-工作台评测) 复用 `AgentModel`、`invoke_turn`、LangChain 的消息和模型生命周期、Ollama 原生 JSON Schema、用量校验、取消和监测。这两题由评测适配器提供阶段契约和受限工具。完整交接与差异按 UTF-8 字节保守计入窗口，评测窗口取 `max(49152, development.gemma_num_ctx)`，测试数据设计最多输出 4096 Token，其他角色轮次使用原有上限。日常调用不变。
 
 [Gemma 客户端](gemma_client.py)和[检索辅助](query_features.py)共用 `open_gemma_client`。它在进程内按冻结的 `LlmSettings` 加锁复用连接，最后一个使用者退出后释放。检索的 15 秒超时上限不改变角色的配置。复用 `LlmSettings.require_ollama` 及 [create_ollama](../../backend/llm/ollama_client.py) 的回环地址校验、无代理、禁重定向与连接池清理。只接受本机 Gemma，拒绝云模型和调试输出。
 

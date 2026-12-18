@@ -12,8 +12,9 @@ from backend.config import DevelopmentLogSettings, DevelopmentSettings
 from backend.config.settings import LlmSettings
 from workbench.agents import ROLE_REGISTRY, Role
 from workbench.evaluation import gp_agent
-from workbench.evaluation.gp_case import GP_TASK
+from workbench.evaluation.gp_case import GP_LIMIT_TASK, GP_TASK
 from workbench.evaluation.gp_scope import gp_trial
+from workbench.evaluation.swe_dataset import Task
 from workbench.logger import shutdown_llm_logging
 from workbench.models.codex_model import CodexChatModel, evaluation_workspace
 from workbench.tools.gp_workspace import GPTestFailure
@@ -40,7 +41,11 @@ def _reply(**fields: object) -> AIMessage:
     )
 
 
-def test_gp_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+_LIMITS = gp_agent._LimitTests(minimum=1, old_max=40, first_new=41, new_max=52, first_invalid=53)
+
+
+@pytest.mark.parametrize("case", [GP_TASK, GP_LIMIT_TASK], ids=["note", "limit"])
+def test_gp_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: Task) -> None:
     settings = DevelopmentSettings(
         enabled=True,
         allow_writes=True,
@@ -104,12 +109,12 @@ def test_gp_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             effort="low",
         ),
         _reply(
-            field="字段",
+            **({"field": "字段"} if case == GP_TASK else {"max_length": 52}),
             change="新增校验",
             reuse_reason="复用 Run",
             root_cause=None,
         ),
-        _reply(**_CASES.model_dump()),
+        _reply(**(_CASES if case == GP_TASK else _LIMITS).model_dump()),
         review,
         review,
     ]
@@ -120,9 +125,9 @@ def test_gp_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                 CodexChatModel, "_generate", side_effect=AssertionError("禁止回退")
             ) as remote,
             evaluation_workspace(model.require_ollama()) as root,
-            gp_trial(root, "gemma"),
+            gp_trial(root, "gemma", case),
         ):
-            reply = run_development(GP_TASK.prompt, agent="gemma", execute=True)
+            reply = run_development(case.prompt, agent="gemma", execute=True)
             assert reply.status == "routed", reply.message
             assert reply.request_id
             task = get_development_task(reply.request_id)
@@ -140,7 +145,12 @@ def test_gp_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                 "test_engineer",
             }
             assert work.verify.call_count == 2
-            work.apply_additions.assert_called_once_with("字段", _CASES.lines())
+            if case == GP_TASK:
+                work.apply_additions.assert_called_once_with("字段", _CASES.lines())
+                work.apply_limit.assert_not_called()
+            else:
+                work.apply_limit.assert_called_once_with(52, _LIMITS.lines())
+                work.apply_additions.assert_not_called()
             remote.assert_not_called()
     finally:
         shutdown_llm_logging()

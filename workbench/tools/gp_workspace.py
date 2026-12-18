@@ -1,4 +1,4 @@
-"""GP-001 一次作答的固定源码、测试、受限替换和沙箱验证。"""
+"""GP 评测单次作答的固定源码、测试、受限替换和沙箱验证。"""
 
 import ast
 import os
@@ -258,6 +258,7 @@ class GPWorkspace:
         self._original = self._current = _read(root, _SOURCE)
         self._public = _read(root, _PUBLIC)
         self._test: str | None = None
+        self._task: str | None = None
         self._check()
 
     def _check_root(self) -> None:
@@ -337,25 +338,67 @@ class GPWorkspace:
         self._check()
         return "\n".join(parts)
 
+    def _original_run(self, task: str) -> ast.ClassDef:
+        self._check()
+        if self._task is not None and self._task != task:
+            raise RuntimeError("同一评测副本不能混用题目")
+        self._task = task
+        return _run_node(ast.parse(self._original))
+
     def apply_additions(self, field: str, tests: list[str]) -> None:
         """按初版 AST 在原字段后插入一行，重交时替换上次的增量。"""
-        self._check()
-        run = _run_node(ast.parse(self._original))
+        run = self._original_run("GP-001")
         declarations = [node for node in run.body if isinstance(node, ast.AnnAssign)]
         if not declarations:
             raise RuntimeError("原始字段位置无效")
         names = {node.target.id for node in declarations if isinstance(node.target, ast.Name)}
         _check_field(field, names)
-        cases = _test_functions(tests)
-        fixture = "import pytest\nfrom pydantic import ValidationError\n" + self.read_tests()
-        test_module = f"{fixture}\n{_PAYLOAD}\n{cases}\n"
-        _check_module(_parse(test_module))
         last = declarations[-1]
         lines = self._original.splitlines(keepends=True)
         pos = last.end_lineno or last.lineno
         newline = "\r\n" if lines[pos - 1].endswith("\r\n") else "\n"
         lines.insert(pos, " " * last.col_offset + field + newline)
-        source = "".join(lines)
+        self._apply("".join(lines), tests)
+
+    def apply_limit(self, max_length: int, tests: list[str]) -> None:
+        """仅替换初版 Run.sdk_version 中已核实的上限整数。"""
+        run = self._original_run("GP-002")
+        if type(max_length) is not int or not 1 <= max_length <= 256:
+            raise ValueError("max_length 仅限 1 到 256 的整数")
+        expected = ast.parse("sdk_version: str = Field(min_length=1, max_length=40)").body[0]
+        targets = [
+            node
+            for node in ast.walk(run)
+            if isinstance(node, ast.Name)
+            and node.id == "sdk_version"
+            and isinstance(node.ctx, ast.Store)
+        ]
+        declaration = next(
+            (
+                node
+                for node in run.body
+                if isinstance(node, ast.AnnAssign) and ast.dump(node) == ast.dump(expected)
+            ),
+            None,
+        )
+        if len(targets) != 1 or declaration is None or not isinstance(declaration.value, ast.Call):
+            raise RuntimeError("原始 sdk_version 声明不符")
+        limit = declaration.value.keywords[1].value
+        if ast.get_source_segment(self._original, limit) != "40":
+            raise RuntimeError("原始 sdk_version 上限位置无效")
+        # AST 列号按 UTF-8 字节计，按原始偏移替换，保留全部其他字节及行尾。
+        lines = self._original.encode().splitlines(keepends=True)
+        line = lines[limit.lineno - 1]
+        lines[limit.lineno - 1] = (
+            line[: limit.col_offset] + str(max_length).encode() + line[limit.end_col_offset :]
+        )
+        self._apply(b"".join(lines).decode(), tests)
+
+    def _apply(self, source: str, tests: list[str]) -> None:
+        cases = _test_functions(tests)
+        fixture = "import pytest\nfrom pydantic import ValidationError\n" + self.read_tests()
+        test_module = f"{fixture}\n{_PAYLOAD}\n{cases}\n"
+        _check_module(_parse(test_module))
         _parse(source)
         self._check()
         _write(self._root / _NEW, test_module, self._test)

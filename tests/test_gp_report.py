@@ -1,11 +1,11 @@
-"""GP-001 离线报告只消费模拟回执。"""
+"""GP-001 与 GP-002 的单侧、双侧报告只消费模拟回执。"""
 
 import json
 from pathlib import Path
 
 import pytest
 
-from workbench.evaluation.gp_report import write_report
+from workbench.evaluation.gp_report import write_report, write_workbench_report
 
 _STAGE = {
     "role": "backend_developer",
@@ -28,6 +28,16 @@ _RECEIPT = {
     "output_tokens": 40,
     "stages": [_STAGE, _STAGE],
 }
+_DIRECT = {
+    **_RECEIPT,
+    "side": "direct",
+    "model": "remote",
+    "request_id": None,
+    "elapsed_ms": 100,
+    "input_tokens": 100,
+    "output_tokens": 20,
+    "stages": [dict(_STAGE, role="direct", phase="direct")],
+}
 
 
 def _save(path: Path, value: object) -> None:
@@ -35,26 +45,21 @@ def _save(path: Path, value: object) -> None:
 
 
 @pytest.fixture
-def folder(tmp_path: Path) -> Path:
+def workbench_folder(tmp_path: Path) -> Path:
     _save(tmp_path / "baseline.json", {"new": False, "old": True})
-    for model in ("gemma", "direct"):
-        (tmp_path / model).mkdir()
-        _save(tmp_path / model / "checks.json", {"old": True, "new": True})
-    _save(tmp_path / "gemma/receipt.json", _RECEIPT)
-    _save(
-        tmp_path / "direct/receipt.json",
-        {
-            **_RECEIPT,
-            "side": "direct",
-            "model": "remote",
-            "request_id": None,
-            "elapsed_ms": 100,
-            "input_tokens": 100,
-            "output_tokens": 20,
-            "stages": [_STAGE],
-        },
-    )
+    (tmp_path / "gemma").mkdir()
+    _save(tmp_path / "gemma/checks.json", {"old": True, "new": True})
+    _save(tmp_path / "gemma/receipt.json", dict(_RECEIPT, task_id="GP-002"))
     return tmp_path
+
+
+@pytest.fixture
+def folder(workbench_folder: Path) -> Path:
+    _save(workbench_folder / "gemma/receipt.json", _RECEIPT)
+    (workbench_folder / "direct").mkdir()
+    _save(workbench_folder / "direct/checks.json", {"old": True, "new": True})
+    _save(workbench_folder / "direct/receipt.json", _DIRECT)
+    return workbench_folder
 
 
 def _report(folder: Path) -> str:
@@ -161,3 +166,134 @@ def test_only_completed_pairs_show_ratios(folder: Path) -> None:
     _save(folder / "gemma/receipt.json", dict(_RECEIPT, request_id=None))
     with pytest.raises(ValueError):
         _report(folder)
+
+
+def _workbench_report(folder: Path) -> str:
+    path = write_workbench_report(folder, base="abc123", title="模拟", requirement="修改版本校验")
+    assert path == folder / "report.md"
+    return path.read_text(encoding="utf-8")
+
+
+def test_workbench_report_needs_only_gemma(workbench_folder: Path) -> None:
+    report = _workbench_report(workbench_folder)
+    for row in (
+        "# GP-002 · 模拟",
+        "基线提交 abc123",
+        "修改版本校验",
+        "| 项目 | 工作台 Gemma |",
+        "| 模型 | local |",
+        "| 状态 | 已解决 |",
+        "修复通过 | 1/1",
+        "回归通过 | 1/1",
+        "修复 · new | 通过",
+        "回归 · old | 通过",
+        "http://127.0.0.1:8765/#request=" + "a" * 32,
+        "耗时（ms） | 80",
+        "响应次数 | 4",
+        "工具次数 | 2",
+        "总 Token | 240",
+        "后端开发 | 执行 | 2 | 20.5 | 4 | 2 | 200 | 150 | 40",
+        "调用方",
+        "测试夹具",
+        "Gemma 按题目要求选择 `sdk_version`",
+        "测试数据和预期",
+        "定向替换",
+        "组装 pytest",
+    ):
+        assert row in report
+    assert "Codex" not in report and "直连" not in report and "%" not in report
+
+
+def test_workbench_report_blocked_without_usage(workbench_folder: Path) -> None:
+    (workbench_folder / "gemma/checks.json").unlink()
+    _save(
+        workbench_folder / "gemma/receipt.json",
+        dict(
+            _RECEIPT,
+            task_id="GP-002",
+            status="blocked",
+            reason="待确认",
+            request_id=None,
+            elapsed_ms=None,
+            input_tokens=None,
+            output_tokens=None,
+            stages=[],
+        ),
+    )
+    report = _workbench_report(workbench_folder)
+    assert "状态 | 阻塞" in report and "修复通过 | 未判分" in report
+    assert "耗时（ms） | —" in report and "总 Token | —" in report and "无阶段记录" in report
+
+
+@pytest.mark.parametrize("fault", ["wrong_side", "missing_id", "wrong_checks"])
+def test_workbench_report_rejects_invalid_evidence(workbench_folder: Path, fault: str) -> None:
+    if fault == "wrong_checks":
+        _save(workbench_folder / "gemma/checks.json", {"other": True})
+    else:
+        side = "direct" if fault == "wrong_side" else "gemma"
+        _save(
+            workbench_folder / "gemma/receipt.json",
+            dict(_RECEIPT, task_id="GP-002", side=side, request_id=None),
+        )
+    with pytest.raises(ValueError):
+        _workbench_report(workbench_folder)
+    assert not (workbench_folder / "report.md").exists()
+
+
+def test_wrong_case_cannot_be_reported(folder: Path) -> None:
+    with pytest.raises(ValueError, match="评测题号"):
+        _workbench_report(folder)
+
+
+def test_gp002_adds_direct_comparison_to_workbench_report(workbench_folder: Path) -> None:
+    assert "Codex" not in _workbench_report(workbench_folder)
+    direct = workbench_folder / "direct"
+    direct.mkdir()
+    _save(direct / "receipt.json", dict(_DIRECT, task_id="GP-002"))
+    _save(direct / "checks.json", {"old": True, "new": True})
+    report = _workbench_report(workbench_folder)
+    for text in (
+        "# GP-002",
+        "| 项目 | 工作台 Gemma | Codex 直连 |",
+        "| 模型 | local | remote |",
+        "修复通过 | 1/1 | 1/1",
+        "回归通过 | 1/1 | 1/1",
+        "总 Token | 240 | 120 | 200.0%",
+        "## Codex 直连 角色阶段明细",
+        "五个边界长度",
+        "定向替换原上限数字",
+        "固定模板组装 pytest",
+        "sdk_version",
+    ):
+        assert text in report
+    assert report.count("#request=") == 1
+    assert all(s not in report for s in ("GP-001", "只评测工作台", "编写字段声明", "字段插入位置"))
+    _save(direct / "receipt.json", dict(_DIRECT, task_id="GP-002", status="unresolved"))
+    _save(direct / "checks.json", {"old": True, "new": False})
+    report = _workbench_report(workbench_folder)
+    assert "修复通过 | 1/1 | 0/1" in report and "总 Token | 240 | 120 | —" in report
+
+
+@pytest.mark.parametrize(
+    "fault", ["empty", "pending", "wrong_task", "missing_id", "no_checks", "wrong_side"]
+)
+def test_gp002_rejects_incomplete_or_mismatched_direct(workbench_folder: Path, fault: str) -> None:
+    previous = _workbench_report(workbench_folder)
+    direct = workbench_folder / "direct"
+    direct.mkdir()
+    data = dict(_DIRECT, task_id="GP-002")
+    if fault == "wrong_task":
+        data["task_id"] = "GP-001"
+    elif fault == "missing_id":
+        data.pop("task_id")
+    elif fault == "wrong_side":
+        data["side"] = "gemma"
+    elif fault == "pending":
+        data["status"] = "pending"
+    if fault != "empty":
+        _save(direct / "receipt.json", data)
+    if fault in ("wrong_task", "missing_id", "wrong_side"):
+        _save(direct / "checks.json", {"old": True, "new": True})
+    with pytest.raises(ValueError):
+        _workbench_report(workbench_folder)
+    assert (workbench_folder / "report.md").read_text(encoding="utf-8") == previous

@@ -1,4 +1,4 @@
-"""GP-001 一次一侧，先校准，人工核对候选补丁后独立判分。"""
+"""GP 一次一侧，先校准，人工核对候选补丁后独立判分。"""
 
 import argparse
 import json
@@ -27,10 +27,10 @@ from workbench.workflow.entry import (
     run_development,
 )
 
-from .gp_case import GP_HIDDEN, GP_REFERENCE, GP_TASK, calibrate_gp, gp_checks
+from .gp_case import GP_LIMIT_TASK, GP_TASK, calibrate_gp, gp_checks, gp_materials
 from .gp_scope import gp_root, gp_trial
-from .swe_dataset import DOCUMENT_REVISION, base_commit, command, extract_patch, prepare
-from .swe_trial import _direct
+from .swe_dataset import DOCUMENT_REVISION, Task, base_commit, command, extract_patch, prepare
+from .swe_trial import TrialReceipt, _direct, _record_stages
 
 type Side = AgentProvider | Literal["direct"]
 
@@ -41,13 +41,14 @@ def _save(path: Path, data: object) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
 
 
-def _identity() -> dict[str, str]:
+def _identity(case: Task) -> dict[str, str]:
+    hidden, reference = gp_materials(case)
     return dict(
-        base=base_commit(GP_TASK),
+        base=base_commit(case),
         documents=DOCUMENT_REVISION,
-        prompt=sha256(GP_TASK.prompt.encode()).hexdigest(),
-        reference=sha256(GP_REFERENCE.read_bytes()).hexdigest(),
-        hidden=sha256(GP_HIDDEN.read_bytes()).hexdigest(),
+        prompt=sha256(case.prompt.encode()).hexdigest(),
+        reference=sha256(reference.read_bytes()).hexdigest(),
+        hidden=sha256(hidden.read_bytes()).hexdigest(),
     )
 
 
@@ -148,13 +149,14 @@ def _time_call(result: dict[str, Any]) -> Iterator[None]:
         result["elapsed_ms"] = round((perf_counter() - started) * 1000)
 
 
-def _attempt(folder: Path, provider: Side) -> None:
+def _attempt(folder: Path, provider: Side, case: Task) -> None:
     dest = folder / provider
     model = get_local_llm().require_ollama() if provider == "gemma" else configured_codex_model()
     dest.mkdir()
     result: dict[str, Any] = dict(
         model=model,
         side=provider,
+        task_id=case.id,
         request_id=None,
         status="error",
         reason="准备未完成",
@@ -166,12 +168,12 @@ def _attempt(folder: Path, provider: Side) -> None:
     )
     try:
         with evaluation_workspace(model) as root:
-            prepare(root, base_commit(GP_TASK), GP_TASK)
-            print(GP_TASK.id, provider, model, "ready", flush=True)
+            prepare(root, base_commit(case), case)
+            print(case.id, provider, model, "ready", flush=True)
             if provider == "direct":
                 result["reason"] = "直连调用未确认"
                 with measure_trial() as meters, _time_call(result):
-                    inputs, outputs = _direct(GP_TASK, root)
+                    inputs, outputs = _direct(case, root)
                 row = dict(
                     role="direct",
                     phase="direct",
@@ -181,12 +183,32 @@ def _attempt(folder: Path, provider: Side) -> None:
                 )
                 if len(meters) == 1 and meters[0].role == "direct":
                     _add_counters(row, meters[0])
+                    # 沿用 JP 的逐响应白名单统计，不保存命令或工具正文。
+                    trace = TrialReceipt(
+                        status="error",
+                        reason="仅供计量",
+                        elapsed_ms=result["elapsed_ms"],
+                        input_tokens=inputs,
+                        output_tokens=outputs,
+                        fixed=None,
+                        retained=None,
+                        request_id=None,
+                    )
+                    _record_stages(trace, meters, dest)
+                    if trace.stages:
+                        _save(
+                            dest / "metrics.json",
+                            trace.model_dump(
+                                mode="json",
+                                include={"stages", "tool_counts", "cache_calls", "tool_trace"},
+                            ),
+                        )
                 result.update(input_tokens=inputs, output_tokens=outputs, stages=[row])
             else:
                 result["reason"] = "未取得完整工作台回执"
-                with measure_trial() as meters, gp_trial(root, provider):
+                with measure_trial() as meters, gp_trial(root, provider, case):
                     with _time_call(result):
-                        reply = run_development(GP_TASK.prompt, agent=provider, execute=True)
+                        reply = run_development(case.prompt, agent=provider, execute=True)
                     rid = reply.request_id
                     if not rid or gp_root(rid, provider) != root:
                         return
@@ -202,7 +224,7 @@ def _attempt(folder: Path, provider: Side) -> None:
                     task
                     and task.request_id == rid
                     and task.is_evaluation
-                    and task.request == ChatRequest(text=GP_TASK.prompt)
+                    and task.request == ChatRequest(text=case.prompt)
                     and reply.status == "routed"
                     and reply.intent == "execution"
                     and reply.breakdown
@@ -214,7 +236,7 @@ def _attempt(folder: Path, provider: Side) -> None:
                     return
                 result["repair_rounds"] = task.state.repair_rounds
             result["reason"] = "补丁未通过范围核验"
-            patch = extract_patch(root, GP_TASK)
+            patch = extract_patch(root, case)
             tests = command(root, "git", "diff", "--cached", "--no-ext-diff", "HEAD", "--", "tests")
             if not patch or not command(
                 root, "git", "diff", "--cached", "--name-only", "HEAD", "--", "tests/test_*.py"
@@ -234,13 +256,14 @@ def _attempt(folder: Path, provider: Side) -> None:
         _save(dest / "receipt.json", result)
 
 
-def _grade(folder: Path, provider: Side, baseline: dict[str, bool]) -> None:
+def _grade(folder: Path, provider: Side, baseline: dict[str, bool], case: Task) -> None:
     dest = folder / provider
     receipt = dest / "receipt.json"
     data = json.loads(read_snapshot(receipt, 1024**2))
     patch = read_snapshot(dest / "candidate.patch", 1024**2)
     if (
-        data.get("side") != provider
+        data.get("task_id") != case.id
+        or data.get("side") != provider
         or data.get("status") != "pending"
         or (dest / "checks.json").exists()
         or not patch
@@ -249,7 +272,7 @@ def _grade(folder: Path, provider: Side, baseline: dict[str, bool]) -> None:
         or (provider != "direct" and not data.get("request_id"))
     ):
         raise ValueError("补丁与回执不符")
-    scores = gp_checks(patch)
+    scores = gp_checks(patch, task=case)
     if scores.keys() != baseline.keys():
         raise ValueError("验收集合已改变")
     _save(dest / "checks.json", scores)
@@ -269,8 +292,11 @@ def main() -> None:
     parser.add_argument("--agent", choices=("direct", "codex", "gemma"))
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args()
-    if not re.fullmatch(r"gp-001-[a-z0-9-]{1,48}", args.name):
-        parser.error("轮次必须以 gp-001- 开头")
+    if not re.fullmatch(r"gp-00[12]-[a-z0-9-]{1,48}", args.name):
+        parser.error("轮次必须以 gp-001- 或 gp-002- 开头")
+    case = GP_LIMIT_TASK if args.name.startswith("gp-002-") else GP_TASK
+    if case == GP_LIMIT_TASK and args.agent == "codex":
+        parser.error("GP-002 使用 direct 直连或 gemma 工作台")
     if (args.action in ("run", "grade")) != bool(args.agent) or args.execute != (
         args.action == "run"
     ):
@@ -282,34 +308,37 @@ def main() -> None:
         raise ValueError("评测路径不能重定向")
     if args.action == "prepare":
         folder.mkdir(parents=True)
-        baseline = calibrate_gp()
+        baseline = calibrate_gp(task=case)
         _save(folder / "baseline.json", baseline)
         _save(
             folder / "manifest.json",
             dict(
-                **_identity(), baseline=sha256((folder / "baseline.json").read_bytes()).hexdigest()
+                **_identity(case),
+                baseline=sha256((folder / "baseline.json").read_bytes()).hexdigest(),
             ),
         )
         print("red", len(baseline) - sum(baseline.values()), "green", sum(baseline.values()))
         return
     raw = read_snapshot(folder / "baseline.json", 1024**2)
     if json.loads(read_snapshot(folder / "manifest.json", 65536)) != dict(
-        **_identity(), baseline=sha256(raw).hexdigest()
+        **_identity(case), baseline=sha256(raw).hexdigest()
     ):
         raise ValueError("轮次与校准材料不符")
     if args.action == "run":
-        Context().run(_attempt, folder, args.agent)
+        Context().run(_attempt, folder, args.agent, case)
     elif args.action == "grade":
-        _grade(folder, args.agent, json.loads(raw))
+        _grade(folder, args.agent, json.loads(raw), case)
     else:
-        from .gp_report import write_report
+        from .gp_report import write_report, write_workbench_report
+
+        render = write_workbench_report if case == GP_LIMIT_TASK else write_report
 
         print(
-            write_report(
+            render(
                 folder,
-                base=base_commit(GP_TASK),
-                title=GP_TASK.title,
-                requirement=GP_TASK.requirement,
+                base=base_commit(case),
+                title=case.title,
+                requirement=case.requirement,
             )
         )
 

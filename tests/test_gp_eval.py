@@ -11,7 +11,7 @@ import pytest
 
 from workbench.agents import Role
 from workbench.evaluation import gp_eval, gp_scope
-from workbench.evaluation.gp_case import GP_TASK
+from workbench.evaluation.gp_case import GP_LIMIT_TASK, GP_TASK
 from workbench.logger.swe_usage import TurnMeter
 from workbench.workflow.entry import ChatRequest
 
@@ -33,7 +33,7 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gp_scope, "evaluation_root", lambda: root)
     monkeypatch.setattr(gp_eval, "evaluation_workspace", lambda _: nullcontext(root))
     monkeypatch.setattr(gp_eval, "base_commit", lambda _: "frozen")
-    monkeypatch.setattr(gp_eval, "calibrate_gp", lambda: {"new": False, "original": True})
+    monkeypatch.setattr(gp_eval, "calibrate_gp", lambda *, task: {"new": False, "original": True})
     monkeypatch.setattr(gp_eval, "development_build_id", lambda: "mock")
     monkeypatch.setattr(gp_eval, "configured_codex_model", lambda: "remote")
     monkeypatch.setattr(
@@ -177,7 +177,7 @@ def test_once_per_side_then_separate_grade(
     scores = {"original": passed, "new": True}
     with patch.object(gp_eval, "gp_checks", return_value=scores) as checks:
         _main("grade", "--agent", provider)
-    checks.assert_called_once_with(b"candidate")
+    checks.assert_called_once_with(b"candidate", task=GP_TASK)
     assert json.loads((dest / "checks.json").read_bytes()) == scores
     assert json.loads(receipt.read_bytes())["status"] == ("resolved" if passed else "unresolved")
     with pytest.raises(ValueError):
@@ -436,3 +436,57 @@ def test_direct_uses_jp_runner_without_workbench(trial: SimpleNamespace) -> None
     with patch.object(gp_eval, "gp_checks", return_value={"original": True, "new": True}):
         _main("grade", "--agent", "direct")
     assert json.loads((dest / "receipt.json").read_bytes())["status"] == "resolved"
+
+
+def test_limit_task_scope_and_providers(tmp_path: Path) -> None:
+    root = tmp_path / "copy"
+    with gp_scope.gp_trial(root, "gemma", GP_LIMIT_TASK):
+        with pytest.raises(ValueError):
+            gp_scope.bind_gp_request(GP_TASK.prompt, _RID, "gemma", execute=True)
+        assert gp_scope.bind_gp_request(GP_LIMIT_TASK.prompt, _RID, "gemma", execute=True)
+        assert gp_scope.gp_task(_RID) == GP_LIMIT_TASK
+        assert gp_scope.gp_task(_OTHER) is None
+    assert gp_scope.gp_task(_RID) is None
+    name = "gp-002-isolated"
+    _main("prepare", name=name)
+    with pytest.raises(SystemExit):
+        _main("run", "--agent", "codex", "--execute", name=name)
+    assert gp_eval._identity(GP_TASK) != gp_eval._identity(GP_LIMIT_TASK)
+
+
+def test_other_case_cannot_be_graded(trial: SimpleNamespace) -> None:
+    _main("run", "--agent", "gemma", "--execute")
+    path = trial.folder / "gemma/receipt.json"
+    value = json.loads(path.read_bytes())
+    value["task_id"] = GP_LIMIT_TASK.id
+    path.write_text(json.dumps(value), encoding="utf8")
+    with pytest.raises(ValueError, match="补丁与回执"):
+        _main("grade", "--agent", "gemma")
+
+
+def test_limit_direct_with_jp_meter(trial: SimpleNamespace) -> None:
+    from workbench.logger.swe_usage import start_meter
+
+    def direct(task: object, root: Path) -> tuple[int, int]:
+        assert task == GP_LIMIT_TASK
+        meter = start_meter("direct", "mock")
+        assert meter is not None
+        total = dict(inputTokens=23, cachedInputTokens=12, outputTokens=3)
+        meter.observe("thread/tokenUsage/updated", {"tokenUsage": {"total": total}})
+        return (23, 3)
+
+    name = "gp-002-meter"
+    _main("prepare", name=name)
+    with (
+        patch.object(gp_eval, "_direct", side_effect=direct),
+        patch.object(gp_eval, "run_development", side_effect=AssertionError("禁止分派")),
+    ):
+        _main("run", "--agent", "direct", "--execute", name=name)
+    dest = trial.folder.parent / name / "direct"
+    data = json.loads((dest / "receipt.json").read_bytes())
+    assert data["task_id"] == "GP-002" and data["request_id"] is None
+    assert data["stages"][0]["cached_input_tokens"] == 12
+    assert json.loads((dest / "metrics.json").read_bytes())["stages"][0]["input_tokens"] == 23
+    with patch.object(gp_eval, "gp_checks", return_value={"original": True, "new": True}) as check:
+        _main("grade", "--agent", "direct", name=name)
+    check.assert_called_once_with(b"candidate", task=GP_LIMIT_TASK)

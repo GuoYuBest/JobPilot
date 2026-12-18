@@ -1,4 +1,4 @@
-"""GP-001 的本机角色适配。仅接收固定副本、题面和宿主已核准的角色。"""
+"""GP 的本机角色适配。仅接收固定副本、题面和宿主已核准的角色。"""
 
 import json
 import os
@@ -41,8 +41,9 @@ from workbench.workflow.intent.work_plan import (
     WorkTask,
 )
 
-from .gp_case import GP_TASK
-from .gp_scope import gp_root, gp_workspace
+from .gp_case import GP_LIMIT_TASK, GP_TASK
+from .gp_scope import gp_task, gp_workspace
+from .swe_dataset import Task
 
 _PHASES = {
     None: None,
@@ -97,12 +98,67 @@ class _Plan(BaseModel):
         )
 
 
-class _Change(BaseModel):
+class _Proposal(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
-    field: str
     change: Evidence
     reuse_reason: Evidence
     root_cause: str | None
+
+
+class _Change(_Proposal):
+    field: str
+
+
+class _LimitChange(_Proposal):
+    max_length: int = Field(ge=1, le=256)
+
+
+class _LimitTests(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+    old_max: int = Field(ge=1, le=256)
+    first_new: int = Field(ge=1, le=256)
+    new_max: int = Field(ge=1, le=256)
+    first_invalid: int = Field(ge=1, le=257)
+    minimum: int = Field(ge=1, le=256)
+
+    def lines(self) -> list[str]:
+        """把每个长度假设变成独立断言，失败时返回准确用例名。"""
+        cases = [
+            f"""def test_{name}() -> None:
+    text = 'v' * {length}
+    run = Run.model_validate(_payload(sdk_version=text))
+    assert run.sdk_version == text"""
+            for name, length in (
+                ("minimum", self.minimum),
+                ("old_max", self.old_max),
+                ("first_new", self.first_new),
+                ("new_max", self.new_max),
+            )
+        ]
+        cases.append(f"""def test_over_limit() -> None:
+    with pytest.raises(ValidationError):
+        Run.model_validate(_payload(sdk_version='v' * {self.first_invalid}))
+
+
+def test_required() -> None:
+    data = _payload()
+    data.pop('sdk_version')
+    with pytest.raises(ValidationError):
+        Run.model_validate(data)
+
+
+def test_invalid_values() -> None:
+    for value in ('', '   ', None, 1):
+        with pytest.raises(ValidationError):
+            Run.model_validate(_payload(sdk_version=value))
+
+
+def test_normalize_and_round_trip() -> None:
+    value = 'v' * {self.new_max}
+    run = Run.model_validate(_payload(sdk_version=' ' + value + ' '))
+    assert run.sdk_version == value
+    assert Run.model_validate_json(run.model_dump_json()) == run""")
+        return "\n\n\n".join(cases).splitlines()
 
 
 class _Tests(BaseModel):
@@ -197,8 +253,15 @@ def _tool[T](role: Role, name: str, call: Callable[[], T]) -> T:
     return value
 
 
+type Solution = tuple[_Change, _Tests] | tuple[_LimitChange, _LimitTests]
+
+
 def _develop(
-    work: GPWorkspace, source: str, repair: bool, propose: Callable[[str], tuple[_Change, _Tests]]
+    work: GPWorkspace,
+    source: str,
+    repair: bool,
+    propose: Callable[[str], Solution],
+    case: Task = GP_TASK,
 ) -> ExecutionReport:
     role = Role.BACKEND_DEVELOPER
     feedback = ""
@@ -206,7 +269,19 @@ def _develop(
     failure = "开发自检未通过"
     for _ in range(3):
         candidate, tests = propose(source + feedback)
-        key = (candidate.field, tests.model_dump_json())
+        if (
+            case == GP_LIMIT_TASK
+            and isinstance(candidate, _LimitChange)
+            and isinstance(tests, _LimitTests)
+        ):
+            apply_change = partial(work.apply_limit, candidate.max_length, tests.lines())
+            value: int | str = candidate.max_length
+        elif case == GP_TASK and isinstance(candidate, _Change) and isinstance(tests, _Tests):
+            apply_change = partial(work.apply_additions, candidate.field, tests.lines())
+            value = candidate.field
+        else:
+            raise ModelInputError("评测题目与变更不匹配")
+        key = (value, tests.model_dump_json())
         if key in seen:
             break
         seen.add(key)
@@ -214,7 +289,7 @@ def _develop(
             _tool(
                 role,
                 "edit",
-                partial(work.apply_additions, candidate.field, tests.lines()),
+                apply_change,
             )
         except ValueError as exc:
             failure = str(exc)
@@ -235,7 +310,7 @@ def _develop(
                         root_cause=candidate.root_cause if repair else None,
                         locations=(
                             CodeLocation(
-                                path=GP_TASK.production_paths[0],
+                                path=case.production_paths[0],
                                 symbol="Run",
                                 line=None,
                                 interface=None,
@@ -252,6 +327,7 @@ def _develop(
 def run_gp_role(
     settings: DevelopmentSettings, role: Role | None, request_id: str, messages: list[BaseMessage]
 ) -> ChatResult:
+    case = gp_task(request_id)
     config = ensure_config().get("configurable", {})
     phase = config.get("jobpilot_phase")
     grant = role if phase in ("task", "repair", "test") else None
@@ -260,17 +336,17 @@ def run_gp_role(
         or not settings.standard_tools
         or not settings.allow_writes
         or CHILD_MARKER in os.environ
-        or gp_root(request_id, "gemma") is None
+        or case is None
         or phase not in _PHASES
         or _PHASES[phase] is not role
         or config.get("jobpilot_execution_role") is not grant
         or not messages
         or not isinstance(messages[0], SystemMessage)
         or not isinstance(messages[-1], HumanMessage)
-        or messages[-1].text != GP_TASK.prompt
+        or messages[-1].text != case.prompt
         or (role and messages[0].additional_kwargs.get(WORKBENCH_SCOPE) is not True)
     ):
-        raise ModelInputError("未确认 GP-001 角色或副本")
+        raise ModelInputError("未确认 GP 角色或副本")
     _guard(request_id)
     # 本题须在同一轮容纳项目材料、开发交接和完整差异，独立于日常只读窗口。
     model = get_local_llm().model_copy(update={"num_ctx": max(49152, settings.gemma_num_ctx)})
@@ -326,7 +402,7 @@ def run_gp_role(
                 request_id,
                 history,
                 schema,
-                output_limit=4096 if contract is _Tests else None,
+                output_limit=4096 if contract in (_Tests, _LimitTests) else None,
             )
             return contract.model_validate_json(answer.text)
 
@@ -366,7 +442,26 @@ def run_gp_role(
                     if phase == "repair":
                         data += "\n" + _tool(role, "git_diff", work.diff)
 
-                    def propose(material: str) -> tuple[_Change, _Tests]:
+                    def propose(material: str) -> Solution:
+                        if case == GP_LIMIT_TASK:
+                            update = ask(
+                                _LimitChange,
+                                "本轮只改 Run.sdk_version 现有声明的 max_length 整数。"
+                                "从题面确定修改后的值，宿主按语法树落盘。"
+                                "change 简述修改，reuse_reason 说明沿用的校验及理由。"
+                                "首次开发 root_cause 为 null，修复时填写根因。",
+                                material,
+                            )
+                            samples = ask(
+                                _LimitTests,
+                                "独立根据题面和初版代码设计长度测试，每项仅填整数。"
+                                "old_max 为原上限，first_new 为扩大后第一种新允许长度，"
+                                "new_max 为新上限，first_invalid 为刚超过新上限的长度，"
+                                "minimum 为去空白后的最小有效长度。宿主按这些预期执行"
+                                " pytest 并另外检验必填、类型、去空白和 JSON 往返。",
+                                material,
+                            )
+                            return update, samples
                         change = ask(
                             _Change,
                             "本轮只写生产实现，由宿主插入 Run，下一轮单独编写测试。"
@@ -387,7 +482,7 @@ def run_gp_role(
                         )
                         return change, tests
 
-                    result = _develop(work, data, phase == "repair", propose)
+                    result = _develop(work, data, phase == "repair", propose, case)
             else:
                 diff = _tool(role, "git_diff", work.diff)
                 passed = True

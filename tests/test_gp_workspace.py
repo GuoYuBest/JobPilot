@@ -17,6 +17,11 @@ _PUBLIC = "tests/test_quiz_eval.py"
 _TARGETS = [_NEW, f"{_PUBLIC}::{_CASE}"]
 _CLASS = "class Run(_Record):\n    id: Identifier"
 _FIELD = "sample: int = Field(default=1)"
+_SDK = "sdk_version: str = Field(min_length=1, max_length=40)"
+_SDK_TEST = [
+    "def test_sdk():",
+    "    assert Run(**_payload(sdk_version='demo')).sdk_version == 'demo'",
+]
 _TEST = [
     '@pytest.mark.parametrize("value", [1, 2])',
     "def test_sample(value: int) -> None:",
@@ -67,6 +72,85 @@ def test_only_active_evaluation_root() -> None:
         GPWorkspace(root / "other", "mock", Mock())
     with pytest.raises(RuntimeError):
         GPWorkspace(root, "mock", Mock())
+
+
+def _sdk_workspace(root: Path, declaration: str = _SDK) -> GPWorkspace:
+    path = root / _FILE
+    text = path.read_text().replace(_CLASS, f"{_CLASS}\n    {declaration}  # 40")
+    text += f"\nclass Other:\n    {_SDK}\n"
+    path.write_bytes(text.replace("\n", "\r\n").encode())
+    return GPWorkspace(root, "mock", Mock())
+
+
+def test_limit_replaces_only_original_number_on_every_apply(root: Path) -> None:
+    workspace = _sdk_workspace(root)
+    original = (root / _FILE).read_bytes()
+    for value in (1, 256, 23):
+        workspace.apply_limit(value, _SDK_TEST)
+        expected = original.replace(b"max_length=40", f"max_length={value}".encode(), 1)
+        assert (root / _FILE).read_bytes() == expected
+        diff = workspace.diff()
+        assert f"max_length={value})  # 40" in diff
+        assert "+def _payload(" in diff and "+def test_sdk():" in diff
+
+
+@pytest.mark.parametrize("value", [True, False, 0, -1, 257, 7.5, "7", None])
+def test_invalid_limit_stops_before_writes(root: Path, value: object) -> None:
+    workspace = _sdk_workspace(root)
+    original = (root / _FILE).read_bytes()
+    with pytest.raises(ValueError, match="max_length"):
+        workspace.apply_limit(value, _SDK_TEST)  # type: ignore[arg-type]
+    assert original == (root / _FILE).read_bytes() and not (root / _NEW).exists()
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        _SDK.replace("sdk_version", "other"),
+        _SDK.replace("str", "int"),
+        _SDK.replace("Field", "other.Field"),
+        _SDK.replace("=1,", "=True,"),
+        _SDK.replace("=1,", "=2,"),
+        _SDK.replace("40", "41"),
+        _SDK.replace("40", "20 + 20"),
+        _SDK.replace("40", "40, strict=True"),
+        _SDK + "\n    " + _SDK,
+        _SDK + "\n    sdk_version = 'other'",
+    ],
+)
+def test_reject_changed_limit_declaration(root: Path, declaration: str) -> None:
+    workspace = _sdk_workspace(root, declaration)
+    original = (root / _FILE).read_bytes()
+    with pytest.raises(RuntimeError, match="sdk_version"):
+        workspace.apply_limit(7, _SDK_TEST)
+    assert original == (root / _FILE).read_bytes() and not (root / _NEW).exists()
+
+
+@pytest.mark.parametrize("limit_first", [True, False])
+def test_never_mix_edits_in_one_workspace(root: Path, limit_first: bool) -> None:
+    workspace = _sdk_workspace(root)
+    if limit_first:
+        workspace.apply_limit(7, _SDK_TEST)
+    else:
+        workspace.apply_additions(_FIELD, _TEST)
+    before = workspace.diff()
+    with pytest.raises(RuntimeError, match="混用"):
+        if limit_first:
+            workspace.apply_additions(_FIELD, _TEST)
+        else:
+            workspace.apply_limit(7, _SDK_TEST)
+    assert workspace.diff() == before
+
+
+def test_limit_keeps_test_and_snapshot_guards(root: Path) -> None:
+    workspace = _sdk_workspace(root)
+    original = (root / _FILE).read_bytes()
+    with pytest.raises(ValueError, match="tests 第2行"):
+        workspace.apply_limit(7, ["def test_bad():", "    open('private')"])
+    assert original == (root / _FILE).read_bytes() and not (root / _NEW).exists()
+    (root / _FILE).write_text("foreign")
+    with pytest.raises(RuntimeError, match="变更"):
+        workspace.apply_limit(7, _SDK_TEST)
 
 
 def test_public_scope_and_repair_diff(root: Path) -> None:
