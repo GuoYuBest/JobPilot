@@ -75,4 +75,4 @@ def search_symbol_context(root: Path, query: str, path: str | list[str] = "") ->
         # 保留首次溢出的完整行，由 format_sections 统一标记截断。
         if len(sections[group]) < SEARCH_LIMIT:
             sections[group] = (sections[group] or titles[group]) + "\n" + row
-    return format_sections(sections, limit=SEARCH_LIMIT)
+    return format_sections(sections, limit=SEARCH_LIMIT, has_search=True)

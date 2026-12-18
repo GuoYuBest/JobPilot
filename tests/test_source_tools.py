@@ -9,6 +9,7 @@ import pytest
 
 from workbench.retrieval.code_index import parse_symbols
 from workbench.tools import source_tools as tools
+from workbench.tools.read_pages import capture_pages
 from workbench.tools.tool_scope import ToolError, read_text, source_scope
 
 _MODEL = "backend/models.py"
@@ -382,16 +383,132 @@ def test_batch_reuses_short_items_budget_in_either_order(root: Path, long_first:
 def test_batch_shares_extra_budget_between_long_parts(root: Path) -> None:
     (root / _DOC).write_text("a" * 3700 + "\n" + "b" * 900, encoding="utf8")
     (root / _API).write_text("c" * 3800 + "\n" + "d" * 900, encoding="utf8")
-    result = tools.read_batch(root, [_DOC, _MODEL + ":2-2", _API])
+    with capture_pages() as pages:
+        result = tools.read_batch(root, [_DOC, _MODEL + ":2-2", _API])
+    assert [(page.section, page.reason) for page in pages] == [(1, "batch"), (3, "batch")]
     assert result.splitlines() == [
         "[1 truncated]",
         "a" * 3700,
+        "… 省略 L2-2",
         "[2 ok]",
         "2: def total(count):",
         "[3 truncated]",
         "c" * 3800,
+        "… 省略 L2-2",
     ]
     assert len(result) <= 8000
+
+
+@pytest.mark.parametrize("selector", ["", ":3-890", ":long", ":long@77", "#Notes"])
+def test_resume_covers_missing_lines_and_only_missing_lines(root: Path, selector: str) -> None:
+    path = _DOC if selector == "#Notes" else _MODEL
+    header = "# title\n# unrelated\n" + ("# Notes" if path == _DOC else "def long():")
+    text = header + "\n" + "".join(f"    value = {i:05d}.0\n" for i in range(4, 891))
+    (root / path).write_text(text, encoding="utf8")
+    item = path + selector
+    with capture_pages() as pages:
+        result = tools.read_batch(root, [item])
+    (page,) = pages
+    assert page.reason == "file" and page.first_line == (3 if selector else 1)
+    assert page.last_line == 890 and "value = 00890" in result and "value = 00004" in result
+    assert page.total_chars > 8000 and 0 < page.returned_chars < 8000
+    assert len(result) <= 8000
+    for _ in range(6):
+        start, end = page.missing_start, page.missing_end
+        with capture_pages() as more:
+            extra = tools.read_remaining(root, item, page.snapshot, start, end)
+        assert len(extra) <= 8000 and f"{start}:     value = {start:05d}" in extra
+        result += "\n" + extra
+        if not more:
+            break
+        (page,) = more
+        assert (page.first_line, page.last_line) == (start, end)
+        assert start < page.missing_start <= page.missing_end < end
+    assert all(result.count(f"value = {i:05d}") == 1 for i in range(4, 891))
+
+
+@pytest.mark.parametrize("excess", [0, 1])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_small_overage_borrows_only_within_batch_budget(
+    root: Path, excess: int, reverse: bool
+) -> None:
+    # 8000 字符减去段间换行，两段均额 3999，按 115% 向下取整后最多 4598。
+    size = 4598 - len("[1 ok]\n") + excess
+    (root / _DOC).write_text("x" * size, encoding="utf8")
+    (root / _API).write_text("run()\n" * 2400, encoding="utf8")
+    items = [_API, _DOC] if reverse else [_DOC, _API]
+    with capture_pages() as pages:
+        text = tools.read_batch(root, items)
+    assert len(text) <= 8000
+    assert ("x" * size in text) == (excess == 0)
+    assert len(pages) == 1 + excess
+    other = next(p for p in pages if p.section == items.index(_API) + 1)
+    assert other.returned_chars >= 3000
+
+
+def test_resume_authorizes_current_source_and_checks_selected_range(root: Path) -> None:
+    text = "head\n" + "".join(f"item {i:05d}\n" for i in range(2, 1800))
+    (root / _DOC).write_text(text, encoding="utf8")
+    item = f"{_DOC}:100-1700"
+    with capture_pages() as pages:
+        tools.read_batch(root, [item])
+    (page,) = pages
+    with patch.object(tools, "read_text", wraps=read_text) as read:
+        answer = tools.read_remaining(root, item, page.snapshot, 1001, 1002)
+    assert read.call_count == 1
+    assert answer == "[1 ok]\n1001: item 01001\n1002: item 01002"
+    for first, last in [(True, 200), (99, 100), (300, 299), (100, 1701)]:
+        with pytest.raises(ToolError, match="invalid_arguments"):
+            tools.read_remaining(root, item, page.snapshot, first, last)
+    (root / _DOC).write_text(text.replace("head", "next"), encoding="utf8")
+    with pytest.raises(ToolError, match="invalid_arguments"):
+        tools.read_remaining(root, item, page.snapshot, 1001, 1002)
+    with pytest.raises(ToolError, match="invalid_path"):
+        tools.read_remaining(root, "../private.py", page.snapshot, 1, 2)
+
+
+def test_pages_distinguish_overlong_lines_and_search(root: Path) -> None:
+    (root / _DOC).write_text("x" * 8500 + "secret=dummy", encoding="utf8")
+    (root / _API).write_text("target()\n" * 900, encoding="utf8")
+    with capture_pages() as outer:
+        with capture_pages() as inner:
+            text = tools.read_batch(root, [_DOC])
+        result = tools.inspect_code(root, "target", [f"{_MODEL}:total"], _API)
+    assert "dummy" not in text and "xxx" not in text and "单行过长" in text
+    assert len(inner) == 1 and inner[0].reason == "line" and inner[0].returned_chars == 0
+    assert len(outer) == 1 and outer[0].reason == "search" and not outer[0].snapshot
+    assert outer[0].section == 1 and "缩小搜索范围" in result and "[2 ok]" in result
+
+
+def test_oversized_middle_line_does_not_hide_other_readable_rows(root: Path) -> None:
+    text = "header\n" + "x" * 9000 + "\n" + "item\n" * 1500 + "last\n\n"
+    (root / _DOC).write_text(text, encoding="utf8")
+    with capture_pages() as pages:
+        body = tools.read_batch(root, [_DOC])
+    (first,) = pages
+    assert first.reason == "file" and first.last_line == 1504 and first.missing_start == 2
+    assert body.endswith("last\n") and "xxx" not in body
+    with capture_pages() as pages:
+        rest = tools.read_remaining(root, _DOC, first.snapshot, 2, first.missing_end)
+    assert "xxx" not in rest and "item" in rest
+    while pages and pages[0].reason != "line":
+        (page,) = pages
+        assert page.missing_start == 2 and page.missing_end < page.last_line
+        with capture_pages() as pages:
+            rest += tools.read_remaining(root, _DOC, page.snapshot, 2, page.missing_end)
+    (blocked,) = pages
+    assert blocked.missing_start == blocked.missing_end == 2
+    assert body.count("item") + rest.count("item") == 1500
+    assert "单行过长" in rest
+
+
+def test_search_scan_limit_has_no_file_coordinates_or_continuation(root: Path) -> None:
+    (root / _DOC).write_text("find this " + "x" * 150000 + "\n", encoding="utf8")
+    with capture_pages() as pages:
+        body = tools.inspect_code(root, "find this", [_MODEL], path=_DOC)
+    (page,) = pages
+    assert page.reason == "search" and page.snapshot == ""
+    assert body.startswith("[1 truncated]") and "缩小搜索范围" in body
 
 
 def test_batch_out_of_range_only_reports_authorized_line_counts(root: Path) -> None:

@@ -585,6 +585,7 @@ class _Session:
         if self.evidence is not None:
             self.evidence.record(call_id, name, params["arguments"], result)
         self.pending += _encode(id=request_id, result=result)
+        self.meter.record_queued_replies(1)
 
     def check_timeout(self) -> None:
         if self.timeout is not None and monotonic() - self.started >= self.timeout:
@@ -660,6 +661,7 @@ class _Session:
             _encode(id=rpc_id, result=result)
             for rpc_id, result in zip(batch.values(), results, strict=True)
         )
+        self.meter.record_queued_replies(len(results))
 
 
 def _exchange(

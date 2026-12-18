@@ -99,6 +99,8 @@ print(router.route("请设计一个品牌 Logo").message)
 
 ### 角色输入与验证证据
 
+[角色调度](role_dispatch.py)每次独立进入[续读会话](../../tools/continuation.py)，跨角色只复用经核实的读取结果。角色回执可附 `read_recovery` 聚合计数，不传续读编号、摘要或代码。沿用原 Pydantic 回执和 LangChain 调用，调用回调无法核对沙箱选择器和缺失行区间。意图识别仅压缩提示，分类器不得借历史消息增加本轮授权。
+
 [角色调用](role_dispatch.py)在已有的搜读计数旁记录调度内 [工具计时](../../tools/tool_cache.py) 的前后差值。仅在有可核实增量时与该角色回执原子保存，不把上一角色或已归档修复的耗时算入本轮。LangChain 链计时不能区分只读沙箱与分步验证。监测台仅展示[脱敏统计](../../monitor/backend/README.md#原任务人工决策)，见[快照测试](../../../tests/test_dispatch_monitor.py)。
 
 [输入契约](role_inputs.py)按分析、拆分、开发、独立测试、审查、返修和单独测试区分材料。前后端复用相同的开发字段，实际角色必须匹配计划和授权。[编排器](role_dispatch.py)在调用前核对阶段、任务、依赖、验收编号及返修归属，拒绝额外字段。复用 LangChain `set_config_context` 隔离本轮调用，以 Pydantic 严格核验输入与输出。通用消息校验无法证明依赖和回执属于同一个任务版本。

@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -22,6 +23,8 @@ from workbench.workflow.task_store import (
     TaskConflictError,
     TaskSession,
     open_task_store,
+    read_task_snapshot,
+    read_task_summaries,
 )
 
 
@@ -36,6 +39,84 @@ def _new_task() -> DevelopmentTask:
     return DevelopmentTask(request_id=uuid4().hex, request=ChatRequest(text="调整演示接口"))
 
 
+def _replace_snapshot(request_id: str, data: dict[str, object]) -> None:
+    snapshot = json.dumps(data)
+    with open_task_store() as db:
+        db.execute(
+            "UPDATE tasks SET snapshot=?, digest=? WHERE request_id=?",
+            (snapshot, hashlib.sha256(snapshot.encode()).digest(), request_id),
+        )
+
+
+def test_legacy_snapshot_upgrades_only_on_next_write(task_path: Path) -> None:
+    session = TaskSession(_new_task())
+    session.save(status="waiting_confirmation", question="哪个字段？")
+    data = session.task.model_dump(mode="json", by_alias=True)
+    assert data.pop("schema_version") == 1
+    _replace_snapshot(session.request_id, data)
+    original = task_path.read_bytes()
+    restored = get_development_task(session.request_id)
+    assert restored == read_task_snapshot(session.request_id) == session.task
+    assert read_task_summaries() == ({}, 0)
+    assert task_path.read_bytes() == original
+    assert restored is not None
+    TaskSession(restored).claim(restored.revision, "城市")
+    with open_task_store() as db:
+        assert db.execute(
+            "SELECT revision, json_extract(snapshot, '$.schema_version'), "
+            "json_extract(snapshot, '$.state.status') FROM tasks"
+        ).fetchone() == (2, 1, "ready")
+
+
+@pytest.mark.parametrize("version", [2, -1, 1.0, True, None, "1"])
+def test_reject_unknown_snapshot_version_even_with_valid_digest(
+    task_path: Path, version: object
+) -> None:
+    session = TaskSession(_new_task())
+    session.save(status="waiting_confirmation", question="哪个字段？")
+    data = session.task.model_dump(mode="json", by_alias=True)
+    data["schema_version"] = version
+    _replace_snapshot(session.request_id, data)
+    original = task_path.read_bytes()
+    for read in (get_development_task, read_task_snapshot):
+        with pytest.raises(ValueError, match="schema_version"):
+            read(session.request_id)
+    assert read_task_summaries() == ({}, 1)
+    with pytest.raises(TaskConflictError):
+        session.claim(1, "城市")
+    assert task_path.read_bytes() == original
+
+
+@pytest.mark.parametrize("damage", ["missing", "unknown"])
+def test_reject_malformed_legacy_snapshot(task_path: Path, damage: str) -> None:
+    session = TaskSession(_new_task())
+    session.save(status="ready")
+    data = session.task.model_dump(mode="json", by_alias=True, exclude={"schema_version"})
+    if damage == "missing":
+        del data["is_evaluation"]
+    else:
+        data["unexpected"] = True
+    _replace_snapshot(session.request_id, data)
+    with pytest.raises(ValueError):
+        read_task_snapshot(session.request_id)
+
+
+def test_read_snapshot_never_initializes_storage(task_path: Path) -> None:
+    task = _new_task()
+    with pytest.raises(ValueError):
+        read_task_snapshot("../other")
+    assert read_task_snapshot(task.request_id) is None
+    assert not task_path.exists()
+    with open_task_store() as db:
+        with patch("sqlite3.connect") as connect:
+            assert read_task_snapshot(task.request_id) is None
+            connect.assert_not_called()
+        assert db.total_changes == 0
+    with patch("sqlite3.connect", wraps=sqlite3.connect) as connect:
+        assert read_task_snapshot(task.request_id) is None
+        connect.assert_called_once_with(task_path.as_uri() + "?mode=ro", uri=True)
+
+
 @pytest.mark.parametrize("missing", ["timestamp", "authorized", "history"])
 def test_restart_rejects_missing_decision_evidence(task_path: Path, missing: str) -> None:
     session = TaskSession(_new_task())
@@ -48,12 +129,7 @@ def test_restart_rejects_missing_decision_evidence(task_path: Path, missing: str
     data = saved.model_dump(mode="json", by_alias=True)
     parent = data["request"] if missing == "history" else data["timeline"][0]
     del parent[missing]
-    snapshot = json.dumps(data)
-    with open_task_store() as db:
-        db.execute(
-            "UPDATE tasks SET snapshot=?, digest=? WHERE request_id=?",
-            (snapshot, hashlib.sha256(snapshot.encode()).digest(), saved.request_id),
-        )
+    _replace_snapshot(saved.request_id, data)
     with pytest.raises(ValueError, match="快照"):
         get_development_task(saved.request_id)
 
@@ -122,6 +198,8 @@ def test_reject_duplicate_stale_and_damaged_snapshots(task_path: Path) -> None:
         db.execute("UPDATE tasks SET snapshot = json_remove(snapshot, '$.state')")
     with pytest.raises(ValueError, match="校验失败"):
         get_development_task(task.request_id)
+    with pytest.raises(ValueError, match="校验失败"):
+        read_task_snapshot(task.request_id)
 
 
 def test_store_closes_after_last_user_and_recovers_after_failed_open(task_path: Path) -> None:

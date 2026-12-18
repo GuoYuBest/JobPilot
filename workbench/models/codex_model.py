@@ -61,7 +61,7 @@ from .event_stream import read_event_stream
 from .execution_monitor import run_execution
 from .fork_warmup import run_code_map, warm_workbench
 from .local_summary import open_local_summary
-from .role_contract import build_role_contract
+from .role_contract import REPORT_FINISH, build_role_contract
 from .swe_driver import (
     PlanningStep,
     fork_enabled,
@@ -104,6 +104,7 @@ _WARM_READ_USAGE = (
     "仅搜用 search_code。按需选 symbol=true、whole_word=true 或 paired=true。"
 )
 _READ_GUARD = (
+    "截断只补必要缺口，用 read_batch 传 next_reads 编号，失效先重定位。"
     "本轮已核实且未变的内容和状态勿重复查。"
     "同次 functions.exec 等齐结果，勿换序重发整组。"
     "无匹配不算失败。禁绕过限制，说明缺口。修改用原生补丁。"
@@ -519,6 +520,8 @@ class CodexChatModel(BaseChatModel):
                 common += _DEFERRED_TOOLS
         elif os.name == "nt" and role is not None:
             common += _WINDOWS_READ
+        if warm:
+            common += "有回执契约的子角色须遵守以下规则。" + REPORT_FINISH
         shared = warm_rules = ""
         if original_system is not None:
             # 保留公共可信边界，将本次权限和阶段约束置于项目资料之后、所有对话之前。

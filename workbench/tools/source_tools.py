@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cached_property
+from hashlib import sha256
 from itertools import chain, groupby
 from pathlib import Path
 from typing import Any, Literal
@@ -13,6 +14,7 @@ from typing import Any, Literal
 from workbench.retrieval.code_index import Symbol, parse_symbols
 
 from . import tool_cache
+from .read_pages import truncate_file, truncate_search
 from .tool_reply import BATCH_LIMIT
 from .tool_scope import (
     SECRET_LINE,
@@ -22,6 +24,7 @@ from .tool_scope import (
     normalize_path,
     read_locked_versions,
     read_text,
+    redact_source,
     resolve_paths,
 )
 
@@ -278,6 +281,10 @@ class _Source:
         return value
 
     @cached_property
+    def snapshot(self) -> str:
+        return sha256(self.text.encode()).hexdigest()
+
+    @cached_property
     def lines(self) -> list[str]:
         return self.text.removesuffix("\n").split("\n") if self.text else []
 
@@ -334,6 +341,15 @@ def _get_source(path: str, text: str, *, prioritize: bool = False) -> _Source:
             return _Source(path, text)
         del sources[next(iter(sources))]
     source = _Source(path, text, is_shared=True)
+    if previous is not None:
+        # 只核对已有的明确行选择器，最多 8 个。两次取相同闭区间，含文件尾变长或缩短。
+        # 符号绑定、章节边界及搜索可能受段外改动影响，不能依靠局部相等复用。
+        for key, saved in previous.sections.items():
+            marker, selector = key
+            if marker == ":" and (bounds := _RANGE.fullmatch(selector)):
+                start, end = map(int, bounds.groups())
+                if previous.lines[start - 1 : end] == source.lines[start - 1 : end]:
+                    source.sections[key] = saved
     sources[path] = source
     return source
 
@@ -465,9 +481,21 @@ def _location_text(source: _Source, symbol: str, line: str) -> str:
 
 
 @dataclass(frozen=True)
-class _Numbered:
-    path: str
+class _Selection:
+    source: _Source
     text: str
+    numbered: bool
+    has_heading: bool = False
+
+    @property
+    def body(self) -> str:
+        # 定位提示的首行由 _location_text 生成，不是源码行。
+        return self.text.partition("\n")[2] if self.has_heading else self.text
+
+    @property
+    def first_line(self) -> int:
+        # 只读取宿主添加的编号，不解析整文件正文中的相似前缀。
+        return int(self.body.partition(": ")[0]) if self.numbered or self.has_heading else 1
 
 
 def _split_item(root: Path, item: str) -> tuple[str, str, str]:
@@ -537,7 +565,7 @@ def _select_text(source: _Source, marker: str, selector: str) -> str:
     return _symbol_text(source, selector)
 
 
-def _read_item(root: Path, item: str, sources: dict[str, _Source]) -> str | _Numbered:
+def _read_item(root: Path, item: str, sources: dict[str, _Source]) -> _Selection:
     path, marker, selector = _split_item(root, item)
     if path not in sources:
         sources[path] = _get_source(path, read_text(root, path), prioritize=True)
@@ -549,8 +577,9 @@ def _read_item(root: Path, item: str, sources: dict[str, _Source]) -> str | _Num
         text = _select_text(source, marker, selector)
         if source.is_shared and text and len(text) <= BATCH_LIMIT and not SECRET_LINE.search(text):
             _remember(source.sections, key, text)
-    text = text[:BATCH_LIMIT]
-    return _Numbered(path, text) if _numbered_item(marker, selector) else text
+    return _Selection(
+        source, text, _numbered_item(marker, selector), marker == ":" and "@" in selector
+    )
 
 
 def _numbered_item(marker: str, selector: str) -> bool:
@@ -560,7 +589,7 @@ def _numbered_item(marker: str, selector: str) -> bool:
 def replay_batch(items: list[tool_cache.Selector], parts: list[tool_cache.Part]) -> str | None:
     """原选项可以重排。新行区间须逐行已知，不能用片段推断文件末尾、标题或符号。"""
     known = {part.selector: part.text for part in parts}
-    sections: list[str | _Numbered] = []
+    sections: list[_Selection] = []
     for path, marker, selector in items:
         text = known.get((path, marker, selector))
         if text is None:
@@ -583,10 +612,13 @@ def replay_batch(items: list[tool_cache.Selector], parts: list[tool_cache.Part])
             if not 1 <= start <= end or end - start >= len(rows):
                 return None
             try:
-                text = _number([rows[i] for i in range(start, end + 1)], start)[:BATCH_LIMIT]
+                text = _number([rows[i] for i in range(start, end + 1)], start)
             except KeyError:
                 return None
-        sections.append(_Numbered(path, text) if _numbered_item(marker, selector) else text)
+        sections.append(_Selection(_Source(path, ""), text, _numbered_item(marker, selector)))
+    # 拼接后若需要截断，交由沙箱从同一份完整快照生成缺口和摘要。
+    if sum(len(part.text) + len("[1 ok]\n") + 1 for part in sections) - 1 > BATCH_LIMIT:
+        return None
     return format_sections(sections)
 
 
@@ -598,13 +630,12 @@ def _section_error(exc: ToolError | OSError | UnicodeError) -> ToolError:
 
 def _read_sections(
     root: Path, items: list[str], sources: dict[str, _Source]
-) -> list[str | ToolError | _Numbered]:
+) -> list[str | ToolError | _Selection]:
     if not isinstance(items, list) or not 1 <= len(items) <= _MAX_ITEMS:
         raise ToolError("invalid_arguments")
-    sections: list[str | ToolError | _Numbered] = []
+    sections: list[str | ToolError | _Selection] = []
     for item in items:
         try:
-            # 超过总预算的项必然整行截断，仅暂存可能返回的前缀。
             sections.append(_read_item(root, item, sources))
         except (ToolError, OSError, UnicodeError) as exc:
             sections.append(_section_error(exc))
@@ -616,12 +647,31 @@ def read_batch(root: Path, items: list[str]) -> str:
     sections = _read_sections(root, items, {})
     result = format_sections(sections)
     # 只记录原样返回的完整段边界。源码可能自带分隔标记，不能靠搜索标签反推边界。
-    parts = [
-        s.text if isinstance(s, _Numbered) else s for s in sections if not isinstance(s, ToolError)
-    ]
-    if all(parts) and result == "\n".join(f"[{i} ok]\n{s}" for i, s in enumerate(parts, 1)):
+    parts = [s.text for s in sections if isinstance(s, _Selection)]
+    if (
+        all(parts)
+        and sum(map(len, parts)) <= len(result)
+        and result == "\n".join(f"[{i} ok]\n{s}" for i, s in enumerate(parts, 1))
+    ):
         tool_cache.observe_batch([len(s) for s in parts])
     return result
+
+
+def read_remaining(root: Path, item: str, snapshot: str, start: int, end: int) -> str:
+    """重新核准原选择，仅在同一快照内截取指定缺口。宿主另行核对票据与已读区间。"""
+    if type(start) is not int or type(end) is not int or not 1 <= start <= end:
+        raise ToolError("invalid_arguments")
+    selected = _read_item(root, item, {})
+    if selected.source.snapshot != snapshot:
+        raise ToolError("invalid_arguments", "原文件已变化，请重新核实定位。")
+    if not selected.text:
+        raise ToolError("invalid_arguments", "原定位不可用。")
+    first = selected.first_line
+    last = first + selected.body.removesuffix("\n").count("\n")
+    if not first <= start <= end <= last:
+        raise ToolError("invalid_arguments", "续读范围超出原选择。")
+    text = _range_text(selected.source, start, end)
+    return format_sections([_Selection(selected.source, text, True)])
 
 
 def inspect_code(
@@ -644,14 +694,14 @@ def inspect_code(
         sections.insert(0, _section_error(exc))
     else:
         sections.insert(0, matches)
-    return format_sections(sections)
+    return format_sections(sections, has_search=True)
 
 
 def _compact_numbered(rows: list[str], numbered: dict[int, str]) -> None:
     """预算分配后，仅引用同文件前段中完整出现的连续行，保留每项的状态和原行号。"""
     for i, path in numbered.items():
         label, _, text = rows[i - 1].partition("\n")
-        if label != f"[{i} ok]" or SECRET_LINE.search(text):
+        if label != f"[{i} ok]" or "[redacted]" in text or SECRET_LINE.search(text):
             continue
         start = text.partition(":")[0]
         end = text.rpartition("\n")[2].partition(":")[0]
@@ -659,7 +709,11 @@ def _compact_numbered(rows: list[str], numbered: dict[int, str]) -> None:
         for previous, other in numbered.items():
             if previous >= i:
                 break
-            if path == other and f"\n{text}\n" in rows[previous - 1] + "\n":
+            if (
+                path == other
+                and rows[previous - 1].startswith(f"[{previous} ok]\n")
+                and f"\n{text}\n" in rows[previous - 1] + "\n"
+            ):
                 summary = f"{reference}[{previous}]"
                 if len(summary) < len(text):
                     rows[i - 1] = f"{label}\n{summary}"
@@ -667,7 +721,10 @@ def _compact_numbered(rows: list[str], numbered: dict[int, str]) -> None:
 
 
 def format_sections(
-    sections: Sequence[str | ToolError | _Numbered], *, limit: int = BATCH_LIMIT
+    sections: Sequence[str | ToolError | _Selection],
+    *,
+    limit: int = BATCH_LIMIT,
+    has_search: bool = False,
 ) -> str:
     """按原序编号。短段的剩余额度由长段均分，整批只上报首个错误码。"""
     if isinstance(sections, str) or not 1 <= len(sections) <= _MAX_ITEMS:
@@ -677,8 +734,9 @@ def format_sections(
     numbered: dict[int, str] = {}
     first_error = None
     for i, section in enumerate(sections, 1):
-        if isinstance(section, _Numbered):
-            numbered[i] = section.path
+        if isinstance(section, _Selection):
+            if section.numbered:
+                numbered[i] = section.source.path
             section = section.text
         if isinstance(section, ToolError):
             first_error = first_error or section.code
@@ -693,14 +751,41 @@ def format_sections(
     # 先扣错误、空项和项间换行。按长度分配，按原序写回。
     remaining = limit - sum(map(len, rows)) - (len(rows) - 1)
     matches.sort(key=lambda pair: len(pair[1]))
+    # 短段略超均额时优先给足，后续更长项仍至少保留初始均额的 3/4。
+    minimum = remaining * 3 // (4 * max(len(matches), 1))
     for used, (i, text) in enumerate(matches):
-        budget = remaining // (len(matches) - used)
+        pending = len(matches) - used
+        budget = remaining // pending
+        allowance = min(budget * 115 // 100, remaining - (pending - 1) * minimum)
         label = f"[{i} ok]\n"
-        if len(label) + len(text) > budget:
+        original = sections[i - 1]
+        safe = redact_source(text) if len(text) + len(label) <= allowance else None
+        if (
+            safe is None
+            or len(safe) + len(label) > allowance
+            or (has_search and isinstance(original, str) and text.endswith("… [truncated]"))
+        ):
             # 只截整行，不能把凭据行截成外层遮盖器无法识别的半行。
             label = f"[{i} truncated]\n"
-            end = text.rfind("\n", 0, budget - len(label) + 1)
-            text = text[: max(end, 0)]
+            room = budget - len(label)
+            if isinstance(original, _Selection):
+                text = truncate_file(
+                    original.text,
+                    i,
+                    room,
+                    first_line=original.first_line,
+                    snapshot=original.source.snapshot,
+                    full_budget=limit - len(f"[{i} ok]\n"),
+                    has_heading=original.has_heading,
+                    numbered=original.numbered,
+                )
+            elif has_search:
+                text = truncate_search(text, i, room)
+            else:
+                end = text.rfind("\n", 0, room + 1)
+                text = text[: max(end, 0)]
+        else:
+            text = safe
         rows[i - 1] = label + text
         remaining -= len(rows[i - 1])
     if numbered:

@@ -26,10 +26,11 @@ from workbench.logger import log_event
 from workbench.logger.tool_names import TOOL_SUBTYPES
 
 from . import check_tools, read_worker, source_tools, symbol_context, tool_cache
+from .continuation import Pending, current_reads
+from .read_delivery import deliver_read
+from .read_pages import capture_pages, truncate_search
 from .tool_reply import TRUNCATION_MARKER, batch_texts, decode_reply, get_text_limit, parse_replies
 from .tool_scope import (
-    PRIVATE_KEY,
-    SECRET_LINE,
     ToolError,
     check_path,
     list_sources,
@@ -37,6 +38,7 @@ from .tool_scope import (
     read_text,
     source_scope,
 )
+from .tool_scope import redact_source as redact_source
 
 
 def search_code(
@@ -53,7 +55,14 @@ def search_code(
         if not isinstance(query, str) or context_lines != 0 or paired or whole_word:
             raise ToolError("invalid_arguments")
         return symbol_context.search_symbol_context(root, query, path)
-    return source_tools.search_code(root, query, path, context_lines, paired, whole_word)
+    text = redact_source(
+        source_tools.search_code(root, query, path, context_lines, paired, whole_word)
+    )
+    limit = get_text_limit("search_code")
+    if len(text) > limit or text.endswith("… [truncated]"):
+        marker = "\n… [truncated]"
+        return truncate_search(text, 1, limit - len(marker)) + marker
+    return text
 
 
 _LITERAL_SEARCH = (
@@ -68,6 +77,7 @@ _TOOLS: dict[Callable[..., str], str] = {
     + _LITERAL_SEARCH,
     source_tools.read_batch: (
         "已知实现、依赖、用例合并读1至8项。支持文件、文件:起行-末行、文件:符号[@行号]、文件#章节。"
+        "截断只补必要缺口，items 单独传 next_reads 的 id 或 id:起行-末行，编号单次有效。"
     ),
     check_tools.git_status: "现存源码状态含未跟踪。",
     check_tools.git_diff: "对 HEAD。path 仅单文件字符串，可省。include_status=true 含全局状态。",
@@ -144,7 +154,7 @@ def _namespace(tools: list[dict[str, object]]) -> list[dict[str, object]]:
         dict(
             type="namespace",
             name="jobpilot",
-            description="项目相对路径用 /。empty 表示无匹配，truncated 表示需缩小读取范围。",
+            description="相对路径用 /。empty 无匹配，truncated 见 gaps 或 read_batch 续读。",
             tools=tools,
         )
     ]
@@ -267,15 +277,6 @@ def _validate(name: str, arguments: object, can_write: bool) -> dict[str, Any]:
         raise ToolError("invalid_arguments") from exc
 
 
-def redact_source(text: str) -> str:
-    """对初始片段和按需读取使用同一凭据遮盖规则。"""
-    if PRIVATE_KEY.search(text):
-        return "[redacted]"
-    return "\n".join(
-        "[redacted]" if SECRET_LINE.search(line) else line for line in text.split("\n")
-    )
-
-
 def _result(
     text: str = "", error: str | None = None, exit_code: int | None = None, *, name: str = ""
 ) -> dict[str, object]:
@@ -363,9 +364,34 @@ def _run_read(root: Path, job: dict[str, Any]) -> dict[str, Any]:
             return {"reused": True}
     except (ToolError, OSError, UnicodeError):
         # 旧文件不可读时重新按当前清单核实；不可返回旧内容或重试已执行的查询。
+        if "resume" in job:
+            return {"reply": _result("续读范围已失效", "access_denied")}
         return {"reply": _execute(root, False, name, arguments)}
-    with tool_cache.record_reads() as reads:
-        reply = _execute(root, False, name, arguments)
+    with tool_cache.record_reads() as reads, capture_pages() as pages:
+        if resume := job.get("resume"):
+            if name != "read_batch" or len(arguments["items"]) != 1:
+                raise ValueError("续读必须是单项读取")
+            try:
+                text = source_tools.read_remaining(root, arguments["items"][0], **resume)
+                if pages and (pages[0].missing_start, pages[0].missing_end) == (
+                    resume["start"],
+                    resume["end"],
+                ):
+                    detail = (
+                        "单行过长，无法续读。"
+                        if pages[0].reason == "line"
+                        else "本次续读未返回源码，请缩小行区间。"
+                    )
+                    raise ToolError("output_limit", detail + "编号已失效，其他行请按原路径读取。")
+                reply = _result(text, name=name)
+            except ToolError as exc:
+                reply = _result(exc.detail, exc.code, name=name)
+            except PermissionError:
+                reply = _result(error="access_denied")
+            except (OSError, UnicodeError):
+                reply = _result(error="read_failed")
+        else:
+            reply = _execute(root, False, name, arguments)
     result: dict[str, Any] = {
         "reply": reply,
         "stamp": tool_cache.make_stamp(files, reads)
@@ -373,6 +399,8 @@ def _run_read(root: Path, job: dict[str, Any]) -> dict[str, Any]:
         else None,
     }
     if reply["success"]:
+        if pages and decode_reply(name, reply).truncated:
+            result["pages"] = [page.model_dump() for page in pages]
         observed = reads.observation(
             manifest_changed=bool(stamp and stamp["manifest"] != tool_cache.manifest_digest(files))
         )
@@ -587,6 +615,8 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
     order: list[bytes] = []
     answers: dict[bytes, _Reply] = {}
     prior: dict[bytes, _Reply] = {}
+    prior_pages: dict[bytes, list[dict[str, Any]]] = {}
+    pending: dict[bytes, Pending] = {}
     selectors: dict[bytes, list[tool_cache.Selector]] = {}
     for i, (name, arguments) in enumerate(calls):
         try:
@@ -595,6 +625,34 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
             key = bytes([i])
             order.append(key)
             answers[key] = _result(exc.detail, exc.code, name=name)
+            continue
+        if name == "read_batch" and any(s.startswith("@more-") for s in values["items"]):
+            registry = current_reads()
+            try:
+                if registry is None or len(values["items"]) != 1:
+                    raise ToolError("invalid_arguments", "续读需在原角色内单独传一个编号。")
+                request = registry.reserve(root, values["items"][0])
+            except ToolError as exc:
+                key = bytes([i])
+                order.append(key)
+                answers[key] = _result(exc.detail, exc.code, name=name)
+                if cache is not None:
+                    with cache.lock:
+                        cache.record({"reply": answers[key]}, 1, False)
+                        cache.record_recovery(1, continuation=True, success=False)
+                continue
+            key = tool_cache.query_key(root, name, values)
+            pending[key] = request
+            order.append(key)
+            jobs[key] = {
+                "name": name,
+                "arguments": {"items": [request.item]},
+                "resume": {
+                    "snapshot": request.snapshot,
+                    "start": request.start,
+                    "end": request.end,
+                },
+            }
             continue
         identity = source_tools.query_identity(root, name, values)
         key = tool_cache.query_key(root, name, identity)
@@ -608,6 +666,7 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
             with cache.lock:
                 if entry := cache.get(key):
                     job["stamp"], prior[key] = entry
+                    prior_pages[key] = cache.pages.get(key, [])
         if cache is not None and key in selectors:
             # 其他批次可能已读取了更新后的同一文件。优先按最新可用版本合成，
             # 同一指纹保留原回执对象；两种路径都要由当前沙箱重新授权和验签。
@@ -617,6 +676,7 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
                 text = source_tools.replay_batch(selectors[key], parts)
                 if text is not None:
                     job["stamp"], prior[key] = stamp, _result(text, name=name)
+                    prior_pages.pop(key, None)
         jobs[key] = job
     if jobs:
         start = perf_counter()
@@ -634,31 +694,36 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
             else:
                 answers[key] = item["reply"]
             name = jobs[key]["name"]
+            pages = prior_pages.get(key, []) if item.get("reused") else item.get("pages", [])
+            original = answers[key]
+            if name in {"read_batch", "inspect_code", "search_code"}:
+                answers[key] = deliver_read(
+                    root, jobs[key], original, pages, pending.get(key), key, counts[key]
+                )
             if cache is not None and name in _CACHEABLE:
                 with cache.lock:
                     cache.record(item, counts[key], key in prior)
-                    body = None
-                    if (
-                        name in {"read_batch", "inspect_code", "search_code"}
-                        and answers[key]["success"]
-                    ):
-                        body = decode_reply(name, answers[key])
-                        cache.record_quality(
-                            key, counts[key], empty=body.status == "empty", truncated=body.truncated
-                        )
+                    if key in pending:
+                        continue
                     if item.get("reused") is True:
                         if key not in cache or cache[key][0] != jobs[key]["stamp"]:
-                            cache.remember(key, jobs[key]["stamp"], answers[key])
+                            cache.remember(key, jobs[key]["stamp"], original)
+                            if pages:
+                                cache.pages[key] = pages
                         continue
                     if item.get("stamp") and item["reply"]["success"]:
-                        cache.remember(key, item["stamp"], answers[key])
-                        if body is not None and key in selectors and (info := item.get("parts")):
+                        cache.remember(key, item["stamp"], original)
+                        if pages:
+                            cache.pages[key] = pages
+                        if key in selectors and (info := item.get("parts")):
+                            body = decode_reply(name, original)
                             texts = batch_texts(body, info["lengths"])
                             indexed = tool_cache.index_batch(selectors[key], texts, info["digests"])
                             cache.batches[key] = root, indexed
                     else:
                         cache.pop(key, None)
                         cache.batches.pop(key, None)
+                        cache.pages.pop(key, None)
     return [answers[key] for key in order]
 
 

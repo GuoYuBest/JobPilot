@@ -38,7 +38,7 @@ def require_output_fields(schema: dict[str, Any]) -> None:
 
 
 class ReuseCheck(BaseModel):
-    """一个实际核对过的候选接口。补充或放弃复用时须说明具体缺口。"""
+    """实查接口，补充或放弃复用须说明具体缺口。"""
 
     model_config = _REPORT_CONFIG
     source: Literal["langchain", "project", "stdlib", "dependency"]
@@ -49,7 +49,7 @@ class ReuseCheck(BaseModel):
 
 
 class ReuseReview(BaseModel):
-    """列明核对结果。没有 LangChain 候选时必须说明适用范围。"""
+    """列核对结果，无 LangChain 候选须说明适用范围。"""
 
     model_config = _REPORT_CONFIG
     checks: tuple[ReuseCheck, ...] = Field(min_length=1)
@@ -106,7 +106,7 @@ class CodeLocation(BaseModel):
 
 
 class CallSite(BaseModel):
-    """两端均引用同一开发项的 locations，行号指向调用表达式。"""
+    """两端引用同项 locations，行号指向调用表达式。"""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True, hide_input_in_errors=True)
     caller: int = Field(ge=1, le=3)
@@ -120,7 +120,7 @@ def validate_call_sites(calls: tuple[CallSite, ...], count: int) -> None:
 
 
 class DevelopmentHandoff(BaseModel):
-    """供依赖项核对的行为变化及自检结果，不传递整份开发答复。"""
+    """仅传行为变化及自检结果供依赖项核对。"""
 
     model_config = ConfigDict(
         **_REPORT_CONFIG,
@@ -153,7 +153,7 @@ class DevelopmentHandoff(BaseModel):
 
 
 class ExecutionReport(BaseModel):
-    """角色必须明确报告执行结果。CLI 正常退出只表示它完成了回答。"""
+    """明确报告执行结果，CLI 正常退出不代表成功。"""
 
     model_config = _REPORT_CONFIG
     status: Literal["completed", "blocked", "failed"]

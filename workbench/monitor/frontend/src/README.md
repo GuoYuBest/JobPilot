@@ -4,6 +4,8 @@
 
 搜读质量复用 [ratio](evaluation.ts) 展示百分比和原始计数。只在 `read_quality` 四项完整且分母符合[接口约束](../../backend/README.md#原任务人工决策)时显示，历史调用缺失该组时保留原有缓存明细。见[任务接口测试](task-api.test.ts)。
 
+可选的 `read_recovery` 沿用同一计数校验和百分比展示逻辑。段数、区间数和请求次数分别显示，不用截断段数推断截断率。页面只接收聚合值，不能据此发起续读或获得文件权限。见[工具明细回归](task-panel.test.ts)。
+
 [角色对比](swe-breakdown.ts)复用已有响应分类计算单次调用内最长连续搜读，不合并不同调用，缺失轨迹时留空。[评测面板](SwePanel.tsx)按同一批可比调用统计公共预热占未缓存输入的份额。复用已有配对及缓存计数，LangChain 链级回调不提供 CLI 响应序列或预热分母。见[阶段测试](swe-breakdown.test.ts)与[缓存测试](swe-cache.test.ts)。
 
 [模型标识](ModelBadge.tsx)复用事件流和 [readAssistConfig](assist-api.ts)。[型号提取](labels.ts)按请求与节点反向读取最近的模型请求，遇到恢复或新请求边界即停止。通用轮次事件不推断供应商。只有旧的 Gemma 或来源缺失的轮次需要补读同源配置；配置始终单独标注。前端不访问模型，LangChain 回调和型号过滤由后端负责。见[组件测试](model-badge.test.ts)。

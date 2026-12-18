@@ -20,11 +20,17 @@ export type DispatchPlan = {
 const outcomes = ['full', 'partial', 'cold', 'changed', 'uncovered', 'failed'] as const
 const readKeys = [...outcomes, 'file_reuses', 'section_reuses', 'search_reuses', 'ast_reuses', 'manifest_changes'] as const
 const qualityKeys = ['observed', 'truncated', 'repeated', 'complete'] as const
+const recoveryKeys = [
+  'file', 'batch', 'search', 'line', 'original_chars', 'returned_chars', 'body_chars', 'repeated_chars',
+  'continuations', 'continued', 'retruncated', 'continuation_chars', 'estimated_tokens', 'opened', 'closed',
+] as const
 const timingKeys = [
   'read_batches', 'read_ms', 'preflight_calls', 'preflight_ms', 'lint_calls', 'lint_ms',
   'typecheck_calls', 'typecheck_ms', 'tests_calls', 'tests_ms',
 ] as const
 type ReadStats = Record<typeof readKeys[number], number>
+type ReadQuality = Record<typeof qualityKeys[number], number>
+type ReadRecovery = Record<typeof recoveryKeys[number], number>
 type ToolTimings = Record<typeof timingKeys[number], number>
 
 export function timingSteps(time: ToolTimings) {
@@ -48,7 +54,8 @@ export type DispatchRun = {
   reused_reads: number | null
   eligible_reads: number | null
   read_stats?: ReadStats
-  read_quality?: Record<typeof qualityKeys[number], number>
+  read_quality?: ReadQuality
+  read_recovery?: ReadRecovery
   tool_timings?: ToolTimings
 }
 
@@ -79,6 +86,23 @@ function hasCounts<K extends string>(value: unknown, keys: readonly K[]): value 
     keys.every(key => value[key] === 0 || isTaskId(value[key]))
 }
 
+function isReadRecovery(value: unknown, stats: ReadStats | undefined, quality: ReadQuality | undefined): value is ReadRecovery {
+  if (!stats || !hasCounts(value, recoveryKeys)) return false
+  const segments = value.file + value.batch + value.search + value.line
+  return value.closed <= value.opened && value.closed <= value.continued &&
+    value.retruncated <= value.continued && value.continued <= value.continuations &&
+    value.continuations - value.continued <= stats.failed &&
+    value.continued <= (quality?.observed ?? 0) && value.retruncated <= (quality?.truncated ?? 0) &&
+    (value.continued > 0 || (!value.estimated_tokens && !value.continuation_chars)) &&
+    Math.max(value.repeated_chars, value.continuation_chars) <= value.body_chars &&
+    value.returned_chars <= value.original_chars &&
+    (!!quality || (!value.body_chars && value.continuations > 0)) &&
+    (!value.repeated_chars || !!quality?.repeated) &&
+    (!!quality?.truncated || (!segments && !value.original_chars)) &&
+    (!value.opened || !!quality?.truncated || value.continued > 0) &&
+    !!segments === !!value.original_chars && segments <= 8 * (quality?.truncated ?? 0)
+}
+
 export function isDispatchRun(value: unknown, ids: Set<number>): value is DispatchRun {
   if (!isObject(value)) return false
   const { phase, role, task_id, context_chars, reused_reads, eligible_reads, read_stats, tool_timings } = value
@@ -90,6 +114,7 @@ export function isDispatchRun(value: unknown, ids: Set<number>): value is Dispat
     !read_stats || !isTaskId(eligible_reads) || !quality.observed ||
     quality.observed > eligible_reads - read_stats.failed ||
     quality.repeated > quality.observed || quality.complete + quality.truncated > quality.observed)) return false
+  if (value.read_recovery !== undefined && !isReadRecovery(value.read_recovery, read_stats, quality)) return false
   if (tool_timings !== undefined && (!hasCounts(tool_timings, timingKeys) ||
     timingSteps(tool_timings).some(([, count, ms]) => !count && ms > 0))) return false
   return (

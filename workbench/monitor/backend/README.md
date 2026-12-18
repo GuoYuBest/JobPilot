@@ -155,10 +155,15 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 | `timeline` | 按提交顺序保存的人工操作，每项含 `action`、`expected_revision`、`timestamp` 和 `authorized`。操作记录不授予权限 |
 | `actions`、`requires_execution_authorization`、`decision_token` | 当前状态允许的操作、确认时是否需明确授权执行、绑定当前来源及完整快照的令牌。无可用操作时为 `[]`、`false`、`null`。不得因需要授权就默认勾选 |
 
-每条调用可附三组由宿主统计的非负整数，未记录时省略该组。历史任务无需迁移。只展示已保存的统计，不返回验证证据、文件名或工具参数。复用 [DispatchRun](../../workflow/intent/dispatch.py) 和 [工具计量](../../tools/tool_cache.py)，LangChain 回调与链耗时无法区分沙箱批次、缓存回放及验证子步骤。
+每条调用可附四组由宿主统计的非负整数，未记录时省略该组。历史任务无需迁移。只展示已保存的统计，不返回验证证据、文件名或工具参数。复用 [DispatchRun](../../workflow/intent/dispatch.py) 和 [工具计量](../../tools/tool_cache.py)，LangChain 回调与链耗时无法区分沙箱批次、缓存回放及验证子步骤。
 
 - `read_stats` 的 `full/partial/cold/changed/uncovered/failed` 互斥，合计等于有效搜读数，完整命中等于 `reused_reads`。`file_reuses/section_reuses/search_reuses/ast_reuses` 可重叠，`manifest_changes` 单独统计。失效原因按[搜读规则](../../tools/README.md)归类。
 - `read_quality` 与 `read_stats` 一同提供。`observed` 只计 `read_batch`、`inspect_code`、`search_code` 通过校验的成功返回，包含空结果和缓存回放。须大于零且不超过 `eligible_reads - read_stats.failed`。`truncated` 计截断，`complete` 计非空且未截断，二者合计不超过 `observed`。`repeated` 计同一工具会话内同一项目、工具及归一化查询自第二次成功起的调用数，含同批和跨角色，最多等于 `observed`。仅持久化这四个计数。
+- `read_recovery` 是可选的续读统计，只有数字。不存储编号、原文、查询摘要或文件摘要。与 `read_stats` 一同提供。只有失败的续读时可以没有 `read_quality`。
+  - `file/batch/search/line` 分别统计成功返回中明确标记为单段过长、批次预算不足、检索过长和单行过长的段数。一个请求可截断多段。`original_chars/returned_chars` 汇总这些段分配预算前与实际展示的字符数，不含分段和省略标签。
+  - `body_chars` 汇总成功搜读的正文字符数，含标签，不含 JSON 封装和续读元数据。`repeated_chars` 仅计同一工具会话中归一化查询和正文摘要都相同的后续成功返回，不推断部分重叠。
+  - `continuations/continued/retruncated` 分别计续读请求、成功回执、成功但仍截断的次数。失败续读并入 `read_stats.failed`。`continuation_chars` 只计成功续读的正文，`estimated_tokens` 沿用 LangChain `count_tokens_approximately` 逐次估算并扣除空消息开销，不计入实测用量。工具回调不能覆盖缓存重组，链级用量无法分离某一工具引起的推理开销。
+  - `opened/closed` 统计角色内发放和成功消费的续读区间数。一次精准续读可把原区间拆为多个新缺口。同批共用编号只计一次。差值只反映未通过续读入口补齐的区间，不能判定证据缺失。见[计数、兼容和快照回归](../../../tests/test_dispatch_monitor.py)。
 - `tool_timings` 的 `read_batches` 和 `read_ms` 按只读批次统计。`preflight/lint/typecheck/tests` 分别用 `_calls`、`_ms` 表示执行次数和累计等待毫秒数。未执行的步骤耗时为零。并发时不得以各步相加代替全程墙钟耗时。
 
 所有任务详情顶层字段均须返回。任务详情和决策接口只读取当前格式。快照缺少必需调度记录字段、计划缺少调度建议或回执不合规时返回 503，保留原数据，不转换格式、补写记录或重放角色。

@@ -5,13 +5,13 @@ import os
 import re
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
 from typing import Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from workbench.workflow.intent.task_state import TaskCancelledError, TaskPersistenceError, TaskState
 
@@ -19,6 +19,7 @@ from .chat_request import ChatMessage, ChatRequest
 from .delivery import DeliveryReceipt, delivery_gap
 
 TASK_ID_PATTERN = r"[0-9a-f]{32}"
+_SNAPSHOT_VERSION = 1
 _lock = RLock()
 _connection: sqlite3.Connection | None = None
 _users = 0
@@ -45,6 +46,7 @@ class DevelopmentTask(BaseModel):
     """仅供可信宿主核对，包含原话和完整回执，禁止直接发送至日志或监测接口。"""
 
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid", hide_input_in_errors=True)
+    schema_version: int = _SNAPSHOT_VERSION
     request_id: str = Field(pattern=f"^{TASK_ID_PATTERN}$")
     revision: int = Field(default=0, ge=0)
     request: ChatRequest
@@ -54,6 +56,13 @@ class DevelopmentTask(BaseModel):
     timeline: tuple[DecisionRecord, ...] = ()
     state: TaskState = Field(default_factory=lambda: TaskState(dispatch_runs=()))
     delivery: DeliveryReceipt | None = None
+
+    @field_validator("schema_version")
+    @classmethod
+    def _check_schema_version(cls, value: int) -> int:
+        if value != _SNAPSHOT_VERSION:
+            raise ValueError("不支持该开发任务快照版本")
+        return value
 
     @property
     def summary(self) -> str | None:
@@ -80,13 +89,17 @@ def _get_task_path() -> Path:
     return Path.home() / ".jobpilot" / "tasks" / f"{workspace}.sqlite3"
 
 
-def _connect() -> sqlite3.Connection:
-    path = _get_task_path()
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+def _check_task_path(path: Path) -> None:
     if path.parent.is_symlink() or path.parent.is_junction() or path.is_symlink():
         raise OSError("开发任务库不能使用链接")
     if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
         raise OSError("开发任务库需要独立文件")
+
+
+def _connect() -> sqlite3.Connection:
+    path = _get_task_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _check_task_path(path)
     db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
     try:
         db.execute("PRAGMA synchronous = FULL")
@@ -131,17 +144,40 @@ def lock_task_store() -> Iterator[sqlite3.Connection]:
         yield db
 
 
-def get_development_task(request_id: str) -> DevelopmentTask | None:
-    """按完整编号读取。不存在返回 None，存储或快照损坏抛错，绝不回放日志。"""
+def _check_request_id(request_id: str) -> None:
     if not isinstance(request_id, str) or not re.fullmatch(TASK_ID_PATTERN, request_id):
         raise ValueError("需要完整的开发任务编号")
+
+
+def _fetch_task(db: sqlite3.Connection, request_id: str) -> tuple[int, str, bytes] | None:
+    row: tuple[int, str, bytes] | None = db.execute(
+        "SELECT revision, snapshot, digest FROM tasks WHERE request_id = ?", (request_id,)
+    ).fetchone()
+    return row
+
+
+def get_development_task(request_id: str) -> DevelopmentTask | None:
+    """按完整编号读取。不存在返回 None，存储或快照损坏抛错，绝不回放日志。"""
+    _check_request_id(request_id)
     with lock_task_store() as db:
-        row = db.execute(
-            "SELECT revision, snapshot, digest FROM tasks WHERE request_id = ?", (request_id,)
-        ).fetchone()
-    if row is None:
-        return None
-    return _decode_task(request_id, *row)
+        row = _fetch_task(db, request_id)
+    return _decode_task(request_id, *row) if row else None
+
+
+def read_task_snapshot(request_id: str) -> DevelopmentTask | None:
+    """离线统计只读已有任务，禁止创建目录、数据库或表。"""
+    _check_request_id(request_id)
+    with _lock:
+        if _connection is not None:
+            row = _fetch_task(_connection, request_id)
+        else:
+            path = _get_task_path()
+            _check_task_path(path)
+            if not path.exists():
+                return None
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                row = _fetch_task(db, request_id)
+    return _decode_task(request_id, *row) if row else None
 
 
 def _decode_task(request_id: str, revision: int, snapshot: str, digest: bytes) -> DevelopmentTask:
@@ -152,7 +188,13 @@ def _decode_task(request_id: str, revision: int, snapshot: str, digest: bytes) -
     # 新建任务可以使用默认值，持久化必须包含写入时的完整任务及进度。
     records = (task, task.state, task.state.decision, *task.timeline, task.delivery)
     for record in records:
-        if record is not None and record.model_fields_set != type(record).model_fields.keys():
+        if record is None:
+            continue
+        fields = record.model_fields_set
+        if record is task:
+            # 早期快照只允许缺少格式标记，其余字段仍须完整匹配。
+            fields = fields | {"schema_version"}
+        if fields != type(record).model_fields.keys():
             raise ValueError("开发任务快照字段不完整")
     if "history" not in task.request.model_fields_set:
         raise ValueError("开发任务快照缺少请求上下文")
@@ -322,6 +364,7 @@ class TaskSession:
             raise TaskConflictError("原任务已确认交付")
         revision = self.task.revision
         updated = DevelopmentTask(
+            schema_version=self.task.schema_version,
             request_id=self.request_id,
             revision=revision + 1,
             request=self.task.request,
@@ -345,8 +388,17 @@ class TaskSession:
             else:
                 change = db.execute(
                     "UPDATE tasks SET revision = ?, snapshot = ?, digest = ? WHERE request_id = ? "
-                    "AND revision = ?",
-                    (checked.revision, snapshot, digest, self.request_id, revision),
+                    "AND revision = ? AND (json_type(snapshot, '$.schema_version') IS NULL OR "
+                    "(json_type(snapshot, '$.schema_version') = 'integer' AND "
+                    "json_extract(snapshot, '$.schema_version') = ?))",
+                    (
+                        checked.revision,
+                        snapshot,
+                        digest,
+                        self.request_id,
+                        revision,
+                        _SNAPSHOT_VERSION,
+                    ),
                 )
             if change.rowcount != 1:
                 raise TaskConflictError("任务版本已变化")

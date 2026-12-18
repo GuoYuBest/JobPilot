@@ -50,6 +50,21 @@
 
 定位补查成本时，按 `tool_trace[].role` 分组。在每次响应的 `tools` 中，凡 `stages` 含 `search` 或 `read` 的工具各计一次，同时涉及两类也只计一次。该响应只要有这类工具，就计一轮涉及搜读的响应。此口径包含混合操作，不能直接用页面「检索与阅读」一行代替。合并工具后若响应轮数未降，只能确认调用变少。是否提速还要对照整题耗时。
 
+### 同题多轮离线对比
+
+[离线命令](swe_compare.py)只读 `output/tests/<轮次>/report.json`、同目录的 `calibration.json` 和对应的本机任务快照。它只向终端打印工作台侧汇总，不会启动评测、调用模型、重新判分或修改历史。将示例中的轮次换成已有编号，每个 `--group` 后跟一个版本标签和该版本的轮次。只传一组可查看组内波动。
+
+```powershell
+uv run --locked python -m workbench.evaluation.swe_compare --case JP-001 --group before swe-old-a swe-old-b --group after swe-new-a swe-new-b
+```
+
+- 只接受已判分的解决和未解决样本。组内和跨组均禁止重复轮次或请求。核对题面、起点、参考提交、校准摘要、验收基线、模型和已记录的预热次数，条件不一致时停止。旧报告缺少工作台提交号及完整启动参数，标签由调用者提供，需另行确认组内版本相同、分叉模式和工具配置可比。
+- 每版建议对照 2–3 个独立样本。按轮列修复、回归结果，按指标列有效轮数、均值和样本标准差。缺测不补零，单次无法判断稳定收益。总 Token 等于输入加输出，未缓存输入等于输入减缓存输入，作答耗时以秒计。
+- 可加 `--weights 0.1 4` 查看折算输入 Token，示例公式为未缓存输入加 0.1 倍缓存输入和 4 倍输出。需要估算费用时另传 `--prices 输入单价 缓存单价 输出单价`，依次按每百万未缓存输入、缓存输入、输出计费，币种沿用传入单价。权重仅作演示，不内置报价，其他费用需另行核算。
+- `read_quality` 按成功返回的搜读请求计截断、重复、非空完整率，重复可能与另两项重叠。`read_recovery` 的截断原因按段计，续读成功率按尝试计，未补齐按区间计。重复字符按引用压缩前同查询同正文计，不能折算为模型输入或节省量。分别报告有记录的轮数，仅合计有明细的角色。旧快照缺项或本机无快照时无法还原，损坏或与任务不符则停止。
+
+复用 `load_report`、`read_snapshot`、`parse_unique_json` 和 Pydantic 校验报告及校准，`read_task_snapshot` 与 `delivery_gap` 核验对应评测任务。LangChain 的 `UsageMetadataCallbackHandler` 不能还原离线历史及工具搜读计数，因此用标准库 `statistics` 和 `decimal` 处理已记录的数字。见[离线测试](../../tests/test_swe_compare.py)。
+
 ### 父会话预热对照
 
 仅在明确授权真实调用后运行 `uv run --locked python -m workbench.evaluation.cache_probe --execute`。[独立探针](cache_probe.py)用临时空目录、固定合成确认任务和当前登录的只读 CLI。先恢复本轮新建的临时父历史，完成一次推理，再各自从已完成的父轮分叉一次。第一个分支沿用父输出格式，第二个更换字段。三轮都禁用 shell，不接受工具调用。父轮失败、历史变动、回执或计量不完整时停止，不重发。只输出本轮标识、模型和各轮计量，不执行题目，不改变工作台默认行为。
@@ -123,7 +138,10 @@ uv run --locked python -m workbench.evaluation.swe_eval grade swe-demo --execute
 
 直连与工作台共用 [TurnMeter](../logger/swe_usage.py)。`tool_counts` 记录发起的工具调用，含失败尝试。一次复合命令是一次调用，检索、阅读、修改、验证、其他分别按涉及该类别的调用计数，同一类别在一次调用内只计一次。各类别可重叠，总数按工具编号在各次模型调用内去重。即使整次响应归入混合，也能单独看到所用工具的分类计数。只保存固定分类和数字，不提供命令参数或推测脚本内部行为。历史记录没有工具明细时不回填。
 
-本地可选的 `activity.json` 与 `usage.json` 按调用和响应下标对应。用于核对长命令跨越响应边界的情况，原工具仍只归首次出现的响应。每段只保存六个非负整数。
+本地可选的 `activity.json` 与 `usage.json` 按调用和响应下标对应。用于核对长命令跨越响应边界的情况，原工具仍只归首次出现的响应。每段只保存非负整数。旧记录缺少新增字段时按缺测处理。
+
+- `pending_dynamic` 是此刻待完成的动态工具数，`completed_dynamic` 是本段首次收到完成通知的数量。`queued_replies` 是宿主已排队返回的工具结果数，不等于模型已消费。
+- `unaccompanied_usage` 标记没有新工具、待完成或已完成工具、排队回执、助手消息和终端交互的用量段。仅供定位，不能据此扣减 Token 或断定发生重试。
 
 - `pending_commands` 是本次用量更新时已启动、尚未收到完成通知的命令数，不能跨段相加。`completed_commands` 为本段首次收到完成通知的命令数，包含失败的命令。
 - `commentary`、`final_answer`、`other_messages` 按本段首次完成的助手消息及其阶段统计，未标注的归入其他。`terminal_interactions` 只统计终端交互通知，无法区分轮询和键入，也不代表所有等待。

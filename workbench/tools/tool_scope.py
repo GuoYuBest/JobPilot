@@ -64,6 +64,15 @@ class _CatalogScope:
 _catalog: ContextVar[_CatalogScope | None] = ContextVar("tool_catalog", default=None)
 
 
+def redact_source(text: str) -> str:
+    """对初始片段和按需读取使用同一凭据遮盖规则。"""
+    if PRIVATE_KEY.search(text):
+        return "[redacted]"
+    return "\n".join(
+        "[redacted]" if SECRET_LINE.search(line) else line for line in text.split("\n")
+    )
+
+
 class ToolError(Exception):
     def __init__(self, code: str, detail: str = "", exit_code: int | None = None) -> None:
         super().__init__(code)

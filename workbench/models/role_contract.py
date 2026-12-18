@@ -15,6 +15,10 @@ from workbench.workflow.intent.work_plan import (
     RequirementAnalysis,
 )
 
+REPORT_FINISH = (
+    "不单独播报计划或进度。工具返回后证据齐全且无待办，或须停止时，"
+    "直接返回一份完整 JSON，简述逐项依据和未完成项，勿重复查询。"
+)
 _FINDINGS = (
     "defects 仅列已确认的本次开发代码缺陷，逐条填 development 中原开发 task_id、"
     "问题和可复核的定位或复现证据，最多32条，不指定角色、命令或授权。其余填空数组。"
@@ -168,7 +172,7 @@ def _evidence_rules(role: Role, phase: str | None, standard_tools: bool) -> str:
     if standard_tools:
         instructions += (
             "补查建议中的 locations[].item 按本轮材料顺序从1编号，核准范围再用。"
-            "长函数优先按当前变动或调用行用文件:起行-末行补查，截断后只补缺口。"
+            "长函数按变动或调用行补查。关键原文未核实不得修改或确认通过。"
         )
         instructions += (
             "changed_paths 仅作定位。head_hunks 为该项相对 HEAD 的部分差异区间，须复核。"
@@ -236,9 +240,7 @@ def build_role_contract(
                     "分别保留各项结论，返修后全部重测。"
                 )
     if output_model is not None:
-        instructions += (
-            "不单独播报计划或进度。证据齐全或须停止时直接返回一份完整 JSON，"
-            "不再重复查询，简述逐项依据和未完成项。"
-        )
+        if not warm:
+            instructions += REPORT_FINISH
         return instructions, render_output_schema(output_model)
     return instructions, ""

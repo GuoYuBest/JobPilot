@@ -28,6 +28,10 @@ class _Activity:
 
     pending_commands: int = 0
     completed_commands: int = 0
+    pending_dynamic: int = 0
+    completed_dynamic: int = 0
+    queued_replies: int = 0
+    unaccompanied_usage: int = 0
     commentary: int = 0
     final_answer: int = 0
     other_messages: int = 0
@@ -122,9 +126,17 @@ class TurnMeter:
                     self._activity.pending_commands -= 1
                     self._activity.completed_commands += 1
                     self._recover_command(tool, position, item)
+                elif kind == "dynamicToolCall":
+                    self._activity.pending_dynamic -= 1
+                    self._activity.completed_dynamic += 1
                 tool.complete(item, (when - started) // 1_000_000)
             return
         tool = ToolReading.from_item(item)
+        if kind == "dynamicToolCall":
+            if completed:
+                self._activity.completed_dynamic += 1
+            else:
+                self._activity.pending_dynamic += 1
         if kind == "commandExecution":
             if completed:
                 self._activity.completed_commands += 1
@@ -181,6 +193,10 @@ class TurnMeter:
             self._activity.final_answer += 1
         else:
             self._activity.other_messages += 1
+
+    def record_queued_replies(self, count: int) -> None:
+        """工具结果已加入宿主发送队列，不能推断 CLI 或模型已收到。"""
+        self._activity.queued_replies += count
 
     def observe(self, method: str, params: dict[str, Any]) -> None:
         if method == "item/commandExecution/terminalInteraction":
@@ -260,8 +276,26 @@ class TurnMeter:
         )
         self.response_tools.append(self._tools)
         if self.activity is not None:
+            row = self._activity
+            # 无新工具的用量段未必有最终答复。保留实测用量，不把空段当成可删除调用。
+            if not self._tools and not any(
+                (
+                    row.pending_commands,
+                    row.completed_commands,
+                    row.pending_dynamic,
+                    row.completed_dynamic,
+                    row.queued_replies,
+                    row.commentary,
+                    row.final_answer,
+                    row.other_messages,
+                    row.terminal_interactions,
+                )
+            ):
+                row.unaccompanied_usage = 1
             self.activity.append(self._activity)
-            self._activity = _Activity(pending_commands=self._activity.pending_commands)
+            self._activity = _Activity(
+                pending_commands=row.pending_commands, pending_dynamic=row.pending_dynamic
+            )
         self._tools = []
         self._pending.clear()
         self._total = current

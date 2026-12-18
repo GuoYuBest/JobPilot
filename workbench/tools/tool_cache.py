@@ -11,12 +11,14 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Literal, Self
 
+from langchain_core.messages.utils import count_tokens_approximately
 from pydantic import BaseModel, ConfigDict, NonNegativeInt, model_validator
 
 from . import read_worker
 
 type Entry = tuple[dict[str, Any], dict[str, object]]
 type Selector = tuple[str, str, str]
+_EMPTY_TOKENS = count_tokens_approximately([""])
 
 
 @dataclass(frozen=True)
@@ -96,15 +98,53 @@ class ReadQuality(_Counters):
         return self
 
 
+class ReadRecovery(_Counters):
+    """按段记截断原因，按请求记录成功续读、未补齐的区间和回执规模。"""
+
+    file: NonNegativeInt
+    batch: NonNegativeInt
+    search: NonNegativeInt
+    line: NonNegativeInt
+    original_chars: NonNegativeInt
+    returned_chars: NonNegativeInt
+    body_chars: NonNegativeInt
+    repeated_chars: NonNegativeInt
+    continuations: NonNegativeInt
+    continued: NonNegativeInt
+    retruncated: NonNegativeInt
+    continuation_chars: NonNegativeInt
+    estimated_tokens: NonNegativeInt
+    opened: NonNegativeInt
+    closed: NonNegativeInt
+
+    @model_validator(mode="after")
+    def check_totals(self) -> Self:
+        if (
+            self.closed > self.opened
+            or not self.retruncated <= self.continued <= self.continuations
+            or self.closed > self.continued
+            or (not self.continued and (self.estimated_tokens or self.continuation_chars))
+            or max(self.repeated_chars, self.continuation_chars) > self.body_chars
+            or self.returned_chars > self.original_chars
+        ):
+            raise ValueError("截断与续读统计不一致")
+        return self
+
+
 class ReadObservation(FileReuse):
     changed: bool = False
+    # 沙箱内用于核实 section_reuses 的子集。旧文件对象本身没有复用。
+    retained_ranges: NonNegativeInt = 0
 
     @model_validator(mode="after")
     def check_limits(self) -> Self:
         if (
             self.manifest_changes > 1
             or self.file_reuses > 10000
-            or max(self.section_reuses, self.search_reuses, self.ast_reuses) > self.file_reuses
+            or self.retained_ranges > min(self.section_reuses, 8)
+            or (self.retained_ranges and not self.changed)
+            or max(self.section_reuses - self.retained_ranges, self.search_reuses, self.ast_reuses)
+            > self.file_reuses
         ):
             raise ValueError("只读复用计数不一致")
         return self
@@ -124,6 +164,9 @@ class ReadSet(dict[str, str]):
         return ReadObservation(
             file_reuses=sum(state == "same" for state in self.sources.values()),
             section_reuses=kinds["section"],
+            retained_ranges=sum(
+                kind == "section" and self.sources[path] == "changed" for path, kind in self.reused
+            ),
             search_reuses=kinds["search"],
             ast_reuses=kinds["ast"],
             changed="changed" in self.sources.values(),
@@ -136,14 +179,26 @@ class Cache(dict[bytes, Entry]):
         super().__init__()
         self.lock = Lock()
         self.batches: dict[bytes, tuple[Path, list[Part]]] = {}
+        self.pages: dict[bytes, list[dict[str, Any]]] = {}
         self.hits = 0
         self.total = 0
         self.stats: Counter[str] = Counter()
         self.timings: Counter[str] = Counter()
         self.quality = Counter(observed=0, truncated=0, repeated=0, complete=0)
         self.seen_queries: set[bytes] = set()
+        self.recovery = Counter(dict.fromkeys(ReadRecovery.model_fields, 0))
+        self.seen_bodies: set[tuple[bytes, bytes]] = set()
 
-    def record_quality(self, key: bytes, count: int, *, empty: bool, truncated: bool) -> None:
+    def record_quality(
+        self,
+        key: bytes,
+        count: int,
+        *,
+        empty: bool,
+        truncated: bool,
+        text: str,
+        continuation: bool = False,
+    ) -> None:
         """持锁记录已核验的成功回执。按会话内的归一化查询摘要计重复，独立于命中。"""
         self.quality["observed"] += count
         self.quality["repeated"] += count if key in self.seen_queries else count - 1
@@ -152,16 +207,58 @@ class Cache(dict[bytes, Entry]):
             self.quality["truncated"] += count
         elif not empty:
             self.quality["complete"] += count
+        if text:
+            # 相同查询可能读到不同版本，只有正文也相同时才累加重复字符。
+            identity = (key, sha256(text.encode()).digest())
+            self.recovery["body_chars"] += len(text) * count
+            repeats = count if identity in self.seen_bodies else count - 1
+            self.recovery["repeated_chars"] += len(text) * repeats
+            self.seen_bodies.add(identity)
+            if continuation:
+                estimate = count_tokens_approximately([text]) - _EMPTY_TOKENS
+                self.recovery["estimated_tokens"] += count * estimate
+
+    def record_recovery(
+        self,
+        count: int,
+        *,
+        reasons: tuple[str, ...] = (),
+        original_chars: int = 0,
+        returned_chars: int = 0,
+        continuation: bool = False,
+        success: bool = True,
+        truncated: bool = False,
+        continuation_chars: int = 0,
+        opened: int = 0,
+        closed: int = 0,
+    ) -> None:
+        """持锁按原调用次数计回执，同一批共用的区间只按实际发放和完成次数计。"""
+        if continuation:
+            self.recovery["continuations"] += count
+        if not success:
+            return
+        if continuation:
+            self.recovery["continued"] += count
+            self.recovery["retruncated"] += count * int(truncated)
+            self.recovery["continuation_chars"] += continuation_chars * count
+        for reason in reasons:
+            self.recovery[reason] += count
+        self.recovery["original_chars"] += original_chars * count
+        self.recovery["returned_chars"] += returned_chars * count
+        self.recovery["opened"] += opened
+        self.recovery["closed"] += closed
 
     def remember(self, key: bytes, stamp: dict[str, Any], reply: dict[str, object]) -> None:
         """持锁保存最新核准结果。达到容量后按写入顺序逐出旧结果及对应的片段。"""
         if key in self:
             del self[key]
             self.batches.pop(key, None)
+            self.pages.pop(key, None)
         elif len(self) >= 64:
             oldest = next(iter(self))
             del self[oldest]
             self.batches.pop(oldest, None)
+            self.pages.pop(oldest, None)
         self[key] = (stamp, reply)
 
     def record(self, item: dict[str, Any], count: int, had_candidate: bool) -> None:
@@ -177,7 +274,7 @@ class Cache(dict[bytes, Entry]):
         self.hits += count - 1
         self.stats["full"] += count - 1
         info = ReadObservation.model_validate(item.get("observation", {}))
-        self.stats.update(info.model_dump(exclude={"changed"}))
+        self.stats.update(info.model_dump(exclude={"changed", "retained_ranges"}))
         if info.section_reuses or info.search_reuses:
             self.stats["partial"] += 1
         elif info.changed or had_candidate:
@@ -202,7 +299,9 @@ def tool_session() -> Iterator[None]:
             yield
     finally:
         entries.seen_queries.clear()
+        entries.seen_bodies.clear()
         entries.batches.clear()
+        entries.pages.clear()
         entries.clear()
         _cache.reset(token)
 
@@ -251,6 +350,14 @@ def read_quality() -> ReadQuality | None:
         return ReadQuality.model_validate(dict(entries.quality))
 
 
+def read_recovery() -> ReadRecovery | None:
+    entries = current_cache()
+    if entries is None:
+        return None
+    with entries.lock:
+        return ReadRecovery.model_validate(dict(entries.recovery))
+
+
 def current_read_token() -> object | None:
     reads = _reads.get()
     return reads.token if reads is not None else None
@@ -262,7 +369,10 @@ def observe_source(path: str, state: Literal["cold", "same", "changed"]) -> None
 
 
 def observe_reuse(path: str, kind: Literal["section", "search", "ast"]) -> None:
-    if (reads := _reads.get()) is not None and reads.sources.get(path) == "same":
+    if (reads := _reads.get()) is None:
+        return
+    state = reads.sources.get(path)
+    if state == "same" or (state == "changed" and kind == "section"):
         reads.reused.add((path, kind))
 
 

@@ -33,7 +33,7 @@ class Ack(BaseModel):
     ack: bool
 
 
-_CONFIRM = "本轮仅确认收到公共资料，不执行任务，禁止调用工具。只返回 ack 为 true 的 JSON。"
+_CONFIRM = '仅确认公共资料，禁止执行任务或调工具。只返回 JSON {"ack":true}。'
 
 
 def run_confirmation(

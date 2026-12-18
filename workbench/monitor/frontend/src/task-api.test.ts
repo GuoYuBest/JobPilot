@@ -36,6 +36,27 @@ test('拒绝错位的调度建议和不可信的读取计数，建议不参与�
   const measured = { ...run, read_stats: stats, read_quality: quality }
   extra = { dispatch_runs: [measured, review] }
   assert.deepEqual((await readTask(id, signal)).dispatch_runs[0], measured)
+  const recovery = {
+    file: 1, batch: 1, search: 0, line: 0, original_chars: 12000, returned_chars: 7000,
+    body_chars: 7200, repeated_chars: 0, continuations: 0, continued: 0, retruncated: 0,
+    continuation_chars: 0, estimated_tokens: 0, opened: 2, closed: 0,
+  }
+  const paged = { ...measured, read_quality: { ...quality, complete: 0, truncated: 1 }, read_recovery: recovery }
+  extra = { dispatch_runs: [paged, review] }
+  assert.deepEqual((await readTask(id, signal)).dispatch_runs[0], paged)
+  for (const change of [
+    { closed: 1 }, { continuations: 1 }, { retruncated: 1 }, { continued: 1 }, { estimated_tokens: 1 },
+    { repeated_chars: 7201 }, { continuation_chars: 1 }, { original_chars: 6999 },
+    { line: 7 }, { search: -1 }, { line: true }, { raw: 'private' }, { opened: undefined },
+  ]) {
+    extra = { dispatch_runs: [{ ...paged, read_recovery: { ...recovery, ...change } }] }
+    await assert.rejects(readTask(id, signal))
+  }
+  const failed = { ...run, reused_reads: 0, read_stats: { ...stats, full: 0, failed: 1 }, read_recovery: {
+    ...recovery, file: 0, batch: 0, original_chars: 0, returned_chars: 0, body_chars: 0, opened: 0, continuations: 1,
+  } }
+  extra = { dispatch_runs: [failed, review] }
+  assert.deepEqual((await readTask(id, signal)).dispatch_runs[0], failed)
   for (const invalid of [
     { ...quality, observed: 2 }, { ...quality, repeated: 2 }, { ...quality, truncated: 1 },
     { ...quality, complete: -1 }, { ...quality, raw: 'private' }, { observed: 1 },
@@ -58,6 +79,8 @@ test('拒绝错位的调度建议和不可信的读取计数，建议不参与�
     { dispatch: { ...dispatch, assignments: [...assignments.slice(1), { ...assignment, locations: [4] }] } },
     { dispatch_runs: [{ ...run, reused_reads: 2 }] },
     { dispatch_runs: [{ ...run, read_quality: quality }] },
+    { dispatch_runs: [{ ...measured, read_recovery: recovery }] },
+    { dispatch_runs: [{ ...paged, read_quality: undefined }] },
     { dispatch_runs: [{ ...measured, eligible_reads: 2, read_stats: { ...stats, failed: 1 }, read_quality: { ...quality, observed: 2 } }] },
     { dispatch_runs: [{ ...run, read_stats: { ...stats, cold: 1 } }] },
     { dispatch_runs: [{ ...run, read_stats: { ...stats, full: 0, partial: 1 } }] },

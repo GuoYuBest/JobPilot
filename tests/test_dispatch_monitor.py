@@ -11,13 +11,97 @@ from fastapi.testclient import TestClient
 
 from workbench.agents import Role
 from workbench.monitor.backend import task_api
-from workbench.tools.tool_cache import ReadQuality, ReadStats, ToolTimings
+from workbench.tools import tool_cache
+from workbench.tools.tool_cache import ReadQuality, ReadRecovery, ReadStats, ToolTimings
 from workbench.workflow.entry import ChatRequest, DevelopmentTask
 from workbench.workflow.intent import RequirementDocument, TaskBreakdown, WorkTask, role_dispatch
 from workbench.workflow.intent.dispatch import Assignment, DispatchPlan, DispatchRun
 from workbench.workflow.intent.intent_recognition import IntentDecision, Target
 from workbench.workflow.intent.task_state import TaskState
 from workbench.workflow.task_store import TaskSession, open_task_store
+
+_RECOVERY = ReadRecovery(
+    file=1,
+    batch=1,
+    search=0,
+    line=0,
+    original_chars=14400,
+    returned_chars=7980,
+    body_chars=12000,
+    repeated_chars=100,
+    continuations=2,
+    continued=1,
+    retruncated=0,
+    continuation_chars=3900,
+    estimated_tokens=975,
+    opened=2,
+    closed=1,
+)
+
+
+def test_read_recovery_counts_actual_gaps_and_same_body_only() -> None:
+    with tool_cache.tool_session():
+        cache = tool_cache.current_cache()
+        assert cache is not None
+        with cache.lock:
+            cache.record_quality(b"read", 2, empty=False, truncated=True, text="头尾")
+            cache.record_recovery(
+                2,
+                reasons=("file", "batch", "search", "line"),
+                original_chars=30000,
+                returned_chars=2,
+                truncated=True,
+                opened=2,
+            )
+            cache.record_quality(b"read", 1, empty=False, truncated=False, text="新版本")
+            cache.record_quality(b"other", 1, empty=False, truncated=False, text="头尾")
+            cache.record_quality(
+                b"page", 1, empty=False, truncated=True, text="a" * 400, continuation=True
+            )
+            cache.record_recovery(
+                1,
+                reasons=("file",),
+                original_chars=9000,
+                returned_chars=400,
+                continuation=True,
+                truncated=True,
+                continuation_chars=400,
+                opened=1,
+                closed=1,
+            )
+            cache.record_recovery(1, continuation=True, success=False)
+        recovery = tool_cache.read_recovery()
+        assert recovery is not None
+        assert recovery.model_dump(exclude={"estimated_tokens"}) == dict(
+            file=3,
+            batch=2,
+            search=2,
+            line=2,
+            original_chars=69000,
+            returned_chars=404,
+            body_chars=409,
+            repeated_chars=2,
+            continuations=2,
+            continued=1,
+            retruncated=1,
+            continuation_chars=400,
+            opened=3,
+            closed=1,
+        )
+        assert recovery.estimated_tokens > 0
+        assert b"read" in cache.seen_queries
+        with cache.lock:
+            cache.remember(b"read", {}, {})
+            cache.pages[b"read"] = [{}]
+            cache.remember(b"read", {}, {})
+            assert not cache.pages
+            cache.pages[b"read"] = [{}]
+            for i in range(64):
+                cache.remember(bytes([i]), {}, {})
+            assert not cache.pages
+            cache.pages[b"last"] = [{}]
+    assert not cache.pages and not cache.seen_bodies
+    assert tool_cache.read_recovery() is None
 
 
 def test_role_read_stats_are_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -65,6 +149,12 @@ def test_role_read_stats_are_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         role_dispatch, "read_quality", Mock(side_effect=[prior, final, final, final, None, None])
     )
+    extra = ReadRecovery.model_validate({k: 2 * v for k, v in _RECOVERY.model_dump().items()})
+    monkeypatch.setattr(
+        role_dispatch,
+        "read_recovery",
+        Mock(side_effect=[_RECOVERY, extra, extra, extra, None, None]),
+    )
     initial = ToolTimings(read_batches=1, read_ms=42)
     measured = ToolTimings(read_batches=3, read_ms=58, lint_calls=1, lint_ms=100)
     monkeypatch.setattr(
@@ -78,6 +168,7 @@ def test_role_read_stats_are_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
     run, idle, unmeasured = dispatch.state.dispatch_runs
     assert (run.reused_reads, run.eligible_reads) == (1, 6)
     assert run.read_quality == ReadQuality(observed=4, repeated=1, complete=2, truncated=1)
+    assert run.read_recovery == _RECOVERY
     assert run.tool_timings == ToolTimings(read_batches=2, read_ms=16, lint_calls=1, lint_ms=100)
     assert run.read_stats == ReadStats(
         full=1,
@@ -97,8 +188,13 @@ def test_role_read_stats_are_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
     for item in (idle, unmeasured):
         assert "read_stats" not in item.model_dump()
         assert "read_quality" not in item.model_dump()
+        assert "read_recovery" not in item.model_dump()
         assert "tool_timings" not in item.model_dump()
-    for missing in ({"read_quality"}, {"read_stats", "read_quality", "tool_timings"}):
+    for missing in (
+        {"read_recovery"},
+        {"read_quality", "read_recovery"},
+        {"read_stats", "read_quality", "read_recovery", "tool_timings"},
+    ):
         legacy = run.model_dump_json(exclude=missing)
         assert DispatchRun.model_validate_json(legacy).model_dump_json() == legacy
     for quality in (
@@ -117,6 +213,34 @@ def test_role_read_stats_are_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
             DispatchRun.model_validate({**dict(run), **change})
     with pytest.raises(ValueError, match="缓存明细"):
         DispatchRun.model_validate({**dict(idle), "read_stats": ReadStats()})
+    for changes in (
+        {"closed": 2},
+        {"continuations": 3},
+        {"continued": 0},
+        {"retruncated": 2},
+        {"repeated_chars": 12001},
+        {"continuation_chars": 12001},
+        {"original_chars": 7979},
+        {"line": 7},
+        {"search": -1},
+        {"line": True},
+        {"raw": "private"},
+    ):
+        with pytest.raises(ValueError):
+            DispatchRun.model_validate(
+                {**dict(run), "read_recovery": {**dict(_RECOVERY), **changes}}
+            )
+    with pytest.raises(ValueError):
+        DispatchRun.model_validate({**dict(run), "read_quality": None})
+    failed = ReadRecovery.model_validate(
+        dict.fromkeys(ReadRecovery.model_fields, 0) | {"continuations": 1}
+    )
+    assert (
+        DispatchRun.model_validate(
+            {**dict(run), "read_quality": None, "read_recovery": failed}
+        ).read_recovery
+        == failed
+    )
 
 
 def test_dispatch_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -146,7 +270,18 @@ def test_dispatch_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
         (0, 1),
         None,
         read_stats=ReadStats(cold=1),
-        read_quality=ReadQuality(observed=1, repeated=0, complete=1, truncated=0),
+        read_quality=ReadQuality(observed=1, repeated=0, complete=0, truncated=1),
+        read_recovery=_RECOVERY.model_copy(
+            update={
+                "body_chars": 8000,
+                "repeated_chars": 0,
+                "continuations": 0,
+                "continued": 0,
+                "continuation_chars": 0,
+                "estimated_tokens": 0,
+                "closed": 0,
+            }
+        ),
         tool_timings=ToolTimings(read_batches=1, read_ms=37),
     )
     with TestClient(app) as client:

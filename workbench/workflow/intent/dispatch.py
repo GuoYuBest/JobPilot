@@ -9,7 +9,7 @@ from workbench.agents import Role
 from workbench.agents.role_agents import RolePhase
 from workbench.logger.workflow_progress import MAX_TASKS
 from workbench.tools.execution_evidence import VerificationEvidence
-from workbench.tools.tool_cache import ReadQuality, ReadStats, ToolTimings
+from workbench.tools.tool_cache import ReadQuality, ReadRecovery, ReadStats, ToolTimings
 
 from .execution_report import Evidence
 
@@ -66,6 +66,7 @@ class DispatchRun(BaseModel):
     eligible_reads: int | None
     read_stats: ReadStats | None = Field(default=None, exclude_if=lambda value: value is None)
     read_quality: ReadQuality | None = Field(default=None, exclude_if=lambda value: value is None)
+    read_recovery: ReadRecovery | None = Field(default=None, exclude_if=lambda value: value is None)
     tool_timings: ToolTimings | None = Field(default=None, exclude_if=lambda value: value is None)
     standard_tools: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     proof: VerificationEvidence | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -92,6 +93,22 @@ class DispatchRun(BaseModel):
             or not 0 < self.read_quality.observed <= self.eligible_reads - stats.failed
         ):
             raise ValueError("搜读质量计数超出有效返回范围")
+        if recovery := self.read_recovery:
+            quality = self.read_quality
+            segments = recovery.file + recovery.batch + recovery.search + recovery.line
+            if (
+                not stats
+                or recovery.continuations - recovery.continued > stats.failed
+                or recovery.continued > (quality.observed if quality else 0)
+                or recovery.retruncated > (quality.truncated if quality else 0)
+                or (not quality and (recovery.body_chars or not recovery.continuations))
+                or (recovery.repeated_chars and not (quality and quality.repeated))
+                or (not (quality and quality.truncated) and (segments or recovery.original_chars))
+                or (recovery.opened and not (quality and (quality.truncated or recovery.continued)))
+                or bool(segments) != bool(recovery.original_chars)
+                or (quality and segments > 8 * quality.truncated)
+            ):
+                raise ValueError("续读统计超出角色搜读范围")
         return self
 
     @classmethod
@@ -108,6 +125,7 @@ class DispatchRun(BaseModel):
         read_stats: ReadStats | None = None,
         tool_timings: ToolTimings | None = None,
         read_quality: ReadQuality | None = None,
+        read_recovery: ReadRecovery | None = None,
     ) -> Self:
         model, effort, chars = (metrics.get(key) for key in ("model", "effort", "context_chars"))
         return cls(
@@ -116,6 +134,7 @@ class DispatchRun(BaseModel):
             proof=proof,
             read_stats=read_stats,
             read_quality=read_quality,
+            read_recovery=read_recovery,
             tool_timings=tool_timings,
             phase=phase,
             task_id=number,

@@ -5,10 +5,12 @@ import re
 from collections.abc import Collection
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from workbench.logger.tool_names import TOOL_ERROR_CODES
 
+from .continuation import Ticket
+from .read_pages import Page
 from .tool_cache import ReadObservation, content_digest
 
 TEXT_LIMIT = 4000
@@ -29,10 +31,27 @@ class _Record(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
 
 
+class ReadGap(_Record):
+    section: int = Field(ge=1, le=8)
+    reason: Literal["file", "batch", "search", "line"]
+    total_chars: int = Field(ge=0, le=8 * 1024**2)
+    returned_chars: int = Field(ge=0, le=BATCH_LIMIT)
+    first_line: int | None = Field(default=None, ge=1)
+    last_line: int | None = Field(default=None, ge=1)
+    missing_start: int | None = Field(default=None, ge=1)
+    missing_end: int | None = Field(default=None, ge=1)
+
+
+class NextRead(Ticket):
+    section: int = Field(ge=1, le=8)
+
+
 class ToolBody(_Record):
     status: Literal["ok", "empty", "error"]
     text: str = Field(max_length=BATCH_LIMIT)
     truncated: bool
+    gaps: list[ReadGap] | None = Field(default=None, min_length=1, max_length=8)
+    next_reads: list[NextRead] | None = Field(default=None, min_length=1, max_length=8)
     error: str | None = None
     exit_code: int | None = Field(default=None, ge=-(2**31), lt=2**32)
 
@@ -91,6 +110,11 @@ def _validate_body(name: str, reply: _Reply, body: ToolBody) -> None:
     limit = get_text_limit(name)
     if len(body.text) > limit:
         raise ValueError
+    if body.model_fields_set & {"gaps", "next_reads"}:
+        if not reply.success or name not in {"read_batch", "inspect_code", "search_code"}:
+            raise ValueError
+        if body.gaps and not body.truncated or name == "search_code" and body.next_reads:
+            raise ValueError
     # 达到返回上限时，即使没有段内标记，也可能在最外层发生了截断。
     has_marker = bool(TRUNCATION_MARKER.search(body.text))
     if body.truncated != has_marker and not (body.truncated and len(body.text) == limit):
@@ -134,6 +158,35 @@ def decode_reply(name: str, reply: dict[str, Any]) -> ToolBody:
         raise ValueError("工具回执无效") from None
 
 
+_PAGES = TypeAdapter(Annotated[list[Page], Field(min_length=1, max_length=8)])
+
+
+def _check_pages(job: dict[str, Any], raw: object, body: ToolBody) -> None:
+    name = job["name"]
+    if (
+        not body.truncated
+        or body.status != "ok"
+        or name not in ("inspect_code", "read_batch", "search_code")
+    ):
+        raise ValueError
+    pages = _PAGES.validate_python(raw, strict=True)
+    if len({page.section for page in pages}) != len(pages):
+        raise ValueError
+    for page in pages:
+        search = name == "search_code" or (name == "inspect_code" and page.section == 1)
+        if search != (page.reason == "search"):
+            raise ValueError
+        if not search and page.section - int(name == "inspect_code") > len(
+            job.get("arguments", {}).get("items", [])
+        ):
+            raise ValueError
+        if more := job.get("resume"):
+            if page.snapshot != more["snapshot"] or not (
+                more["start"] <= page.first_line <= page.last_line <= more["end"]
+            ):
+                raise ValueError
+
+
 def _validate_item(job: dict[str, Any], item: dict[str, Any], cacheable: Collection[str]) -> None:
     name = job["name"]
     if "reused" in item:
@@ -141,15 +194,22 @@ def _validate_item(job: dict[str, Any], item: dict[str, Any], cacheable: Collect
             raise ValueError
         stamp = _Stamp.model_validate(job["stamp"])
     else:
-        keys = item.keys() - {"observation"}
+        keys = item.keys() - {"observation", "pages"}
         if keys not in ({"reply"}, {"reply", "stamp"}, {"reply", "stamp", "parts"}):
             raise ValueError
         # 只读预检只执行 check_diff。汇总回执才可能包含 pytest 零退出码失败。
         body = decode_reply("check_diff" if name == "verify_python" else name, item["reply"])
+        # 续读编号只由角色宿主生成，不允许沙箱自带编号、路径或补查指令。
+        if body.model_fields_set & {"gaps", "next_reads"}:
+            raise ValueError
+        if "pages" in item:
+            _check_pages(job, item["pages"], body)
         if "observation" in item:
             if name not in cacheable or body.status == "error" or "stamp" not in item:
                 raise ValueError
             observed = ReadObservation.model_validate(item["observation"])
+            if observed.retained_ranges > len(job.get("arguments", {}).get("items", [])):
+                raise ValueError
             if observed.manifest_changes and "stamp" not in job:
                 raise ValueError
         if item.get("stamp") is None:

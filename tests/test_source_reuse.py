@@ -1,8 +1,10 @@
 """临时仓库对照逐次执行与串行复用，核对完整回执和实际调用次数。"""
 
+import json
 import os
 import subprocess
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -10,6 +12,7 @@ import pytest
 from workbench.retrieval.code_index import parse_symbols
 from workbench.tools import agent_tools, tool_cache
 from workbench.tools import source_tools as tools
+from workbench.tools.tool_reply import parse_replies
 from workbench.tools.tool_scope import read_text, source_scope
 
 _A = "backend/a.py"
@@ -129,6 +132,73 @@ def test_changed_file_and_lost_authorization_never_replay_old_results(repo: Path
         assert "value2" in str(denied)
 
 
+def test_unchanged_line_range_on_changed_file_is_partial_not_full(repo: Path) -> None:
+    def sandbox(
+        executable: str, root: Path, verify: bool, jobs: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        assert not verify
+        raw = json.dumps(agent_tools._run_jobs(root, verify, jobs)).encode()
+        return parse_replies(raw, jobs, cacheable=agent_tools._CACHEABLE)
+
+    args = {"items": [_A + ":1-1", _A + ":2-2", _A + ":other", _A + ":other@3", _A]}
+    path = repo / _A
+    original = path.stat()
+    with (
+        tool_cache.tool_session(),
+        tools.share_sources(),
+        patch.object(agent_tools, "_sandbox", side_effect=sandbox),
+        patch.object(tools, "_select_text", wraps=tools._select_text) as select,
+    ):
+        first = agent_tools.call_tool("mock", repo, False, "read_batch", args)
+        assert first["success"] and select.call_count == 5
+        path.write_text(_CODE.replace("value1", "value9"), encoding="utf8")
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        updated = agent_tools.call_tool("mock", repo, False, "read_batch", args)
+        assert updated["success"] and "value9" in str(updated) and "value1" not in str(updated)
+        # 只有第一行可以直接沿用。即使源码文本未变，也须重算符号和定位提示。
+        assert select.call_count == 9
+        assert tool_cache.read_stats() == tool_cache.ReadStats(cold=1, partial=1, section_reuses=1)
+        assert tool_cache.read_counts() == (0, 2)
+        path.write_text("# moved\n" + _CODE, encoding="utf8")
+        moved = agent_tools.call_tool("mock", repo, False, "read_batch", args)
+        assert moved["success"] and "1: # moved" in str(moved) and select.call_count == 14
+        assert tool_cache.read_stats() == tool_cache.ReadStats(
+            cold=1, partial=1, changed=1, section_reuses=1
+        )
+        (repo / "outside.py").hardlink_to(path)
+        denied = agent_tools.call_tool("mock", repo, False, "read_batch", args)
+        assert not denied["success"] and "value1" not in str(denied)
+
+
+def test_changed_ranges_observe_end_of_file_and_content_dependent_selectors(repo: Path) -> None:
+    items = [_DOC + ":2-99", _DOC + "#Notes", _DOC]
+    with tools.share_sources():
+        _run(repo, "inspect_code", items=items, query="Example", path=_DOC)
+        (repo / _DOC).write_text("# Notes\nExample\n# Other\nEnd\nextra\n", encoding="utf8")
+        current, counts = _run(repo, "inspect_code", items=items, query="Example", path=_DOC)
+        assert "5: extra" in str(current) and counts == tool_cache.ReadObservation(changed=True)
+        (repo / _DOC).write_text("# Notes\nExample\n", encoding="utf8")
+        current, counts = _run(repo, "inspect_code", items=items, query="Example", path=_DOC)
+        assert "extra" not in str(current) and counts == tool_cache.ReadObservation(changed=True)
+        (repo / _DOC).write_text("# Header\nExample\n", encoding="utf8")
+        current, counts = _run(repo, "inspect_code", items=items, query="Example", path=_DOC)
+        assert "[3 empty]" in str(current)
+        assert counts == tool_cache.ReadObservation(
+            changed=True, section_reuses=1, retained_ranges=1
+        )
+
+
+def test_cross_version_reuse_requires_bounded_matching_counts() -> None:
+    for observed in (
+        dict(section_reuses=1, retained_ranges=1),
+        dict(section_reuses=1, retained_ranges=2, changed=True),
+        dict(section_reuses=9, retained_ranges=9, changed=True),
+        dict(section_reuses=1, search_reuses=1, retained_ranges=1, changed=True),
+    ):
+        with pytest.raises(ValueError):
+            tool_cache.ReadObservation.model_validate(observed)
+
+
 def test_scoped_pairs_neighbors_and_whole_word_remain_distinct(repo: Path) -> None:
     with tools.share_sources():
         _run(repo, "search_code", query="target", path=[_A, _B])
@@ -162,7 +232,7 @@ def test_section_budget_recomputed_when_combining_and_splitting(repo: Path) -> N
     item = _DOC + "#Notes"
     expected, _ = _run(repo, "read_batch", items=[item])
     combined, _ = _run(repo, "inspect_code", items=[item], query="sample", path=_DOC)
-    assert "truncated" in str(combined) and "end" not in str(combined)
+    assert "truncated" in str(combined) and "462: end" in str(combined)
     with tools.share_sources():
         first, _ = _run(repo, "read_batch", items=[item])
         assert first == expected and "end" in str(first)

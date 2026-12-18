@@ -155,7 +155,7 @@ class SingleDelivery(BaseModel):
 
 
 class RequirementAnalysis(_RequirementFields[tuple[AcceptanceCase, ...]]):
-    """校验结构化验收案例和项目经理的单项交付建议。"""
+    """验收案例与单项交付建议。"""
 
     model_config = ConfigDict(json_schema_extra=require_output_fields)
     locations: tuple[PlanLocation, ...] = Field(default_factory=tuple, max_length=3)
@@ -340,7 +340,7 @@ class CodeDefect(BaseModel):
 
 
 class ReviewReport(BaseModel):
-    """只接受明确列出证据的缺陷。失败或受阻不能触发修复。"""
+    """缺陷须有证据，失败或受阻不触发修复。"""
 
     model_config = ConfigDict(
         strict=True,
@@ -372,7 +372,7 @@ class ReviewReport(BaseModel):
 
 
 class IndependentTestReport(ReviewReport):
-    """完成测试工作还需明确报告通过，未运行或结果未知不能放行。"""
+    """须明确报告通过，未运行或未知不得放行。"""
 
     passed: bool
     reuse_review: ReuseReview | None

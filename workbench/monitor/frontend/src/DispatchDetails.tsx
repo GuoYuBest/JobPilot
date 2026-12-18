@@ -16,7 +16,7 @@ export function ProposedEffort({ plan, id }: { plan: DispatchPlan; id: number })
 }
 
 function ToolDetails({ run }: { run: DispatchRun }) {
-  const { read_stats: stats, read_quality: quality, tool_timings: time } = run
+  const { read_stats: stats, read_quality: quality, read_recovery: recovery, tool_timings: time } = run
   const steps = time ? timingSteps(time).filter(([, count]) => count > 0) : []
   if (!stats && !steps.length) return null
   return <tr><td colSpan={6}>
@@ -29,6 +29,20 @@ function ToolDetails({ run }: { run: DispatchRun }) {
           {' · 重复读取率 '}{ratio(quality.repeated, quality.observed)}（{quality.repeated}/{quality.observed}）
           {' · 有效覆盖率 '}{ratio(quality.complete, quality.observed)}（{quality.complete}/{quality.observed}）
         </p>}
+        {recovery && <>
+          {!!recovery.original_chars && <p title="按有明确原因的截断段计数，一次请求可能有多段。字符数只统计这些段。">
+            截断段　单段过长 {recovery.file} · 批次限额 {recovery.batch} · 搜索 {recovery.search} · 超长行 {recovery.line}
+            {' · 已返回 '}{recovery.returned_chars.toLocaleString('zh-CN')} / {recovery.original_chars.toLocaleString('zh-CN')} 字符
+          </p>}
+          {!!recovery.body_chars && <p title="同一工具会话中，查询和整段原文都相同才算重复。按引用压缩前计数，不能当作实际模型输入量。">
+            工具原文（引用压缩前）　{recovery.body_chars.toLocaleString('zh-CN')} 字符 · 完全重复 {recovery.repeated_chars.toLocaleString('zh-CN')} 字符
+          </p>}
+          {!!(recovery.opened || recovery.continuations) && <p title="只计经续读入口发出的请求。按需未读、失效和再次截断产生的区间也可能尚未补齐。Token 只估算成功续读的正文。">
+            续读成功　{ratio(recovery.continued, recovery.continuations)}（{recovery.continued}/{recovery.continuations}）
+            {' · 再次截断 '}{recovery.retruncated} 次 · 未补齐 {recovery.opened - recovery.closed} 个区间
+            {!!recovery.continued && <> · 返回 {recovery.continuation_chars.toLocaleString('zh-CN')} 字符 · 估算 {recovery.estimated_tokens.toLocaleString('zh-CN')} Token</>}
+          </p>}
+        </>}
         <p>复用文件次　文件 {stats.file_reuses} · 片段 {stats.section_reuses} · 检索 {stats.search_reuses} · 语法树 {stats.ast_reuses}（可重叠） · 清单变化 {stats.manifest_changes} 次</p>
       </>}
       {steps.length > 0 && <p>累计耗时　{steps

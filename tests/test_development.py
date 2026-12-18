@@ -831,6 +831,7 @@ def test_swe_warmup_precedes_planning_and_excludes_private_messages(
     assert "私有开发需求" not in shared and "role_action" not in shared
     assert "无通用 shell" in shared and "locations[].item" not in shared
     assert "paired=true" in shared and "whole_word=true" in shared
+    assert "直接返回一份完整 JSON" in shared and "next_reads" in shared
     common = WORKBENCH_RULES[COMMON_RULES] if is_compact else COMMON_RULES
     assert common in shared and CODE_QUALITY_RULES in shared
     assert {c.kwargs["events"].role for c in cli.call_args_list[1:]} == set(Role)
@@ -838,6 +839,7 @@ def test_swe_warmup_precedes_planning_and_excludes_private_messages(
         text = call.kwargs["prompt"].decode()
         assert call.kwargs["shared"] == shared and text.startswith(shared)
         assert text.count(common) == text.count(CODE_QUALITY_RULES) == 1
+        assert text.count("直接返回一份完整 JSON") == text.count("传 next_reads 编号") == 1
         assert "无通用 shell" in text and "write_stdin" not in text and "独立脚本" not in text
         assert ("须自行实际运行" in text) == (call.kwargs["events"].role is Role.TEST_ENGINEER)
     assert [m.role for m in meters[:3]] == ["intent", "warmup", "project_manager"]

@@ -54,6 +54,8 @@ Get-Content -LiteralPath $log -Encoding UTF8 | ConvertFrom-Json |
 
 LangChain 的 `with_listeners` 与 `Run.latency` 继续提供调用记录和耗时，无法确认业务层是否已经验收结构化回执。仅在这些判断点补充统计，复用同一文件的隔离、轮转和监测故障处理。锁定版 `PIIMiddleware` 针对邮箱等已知模式，不能保证拒绝任意命令或项目正文，因此仍使用固定词表。统计不写入终端，监测接口将其与可导出的事件分开返回。
 
+[SWE 计量](swe_usage.py)按用量更新边界关联动态工具的开始、完成、宿主回执排队与消息阶段。只保存[计数](../evaluation/README.md)，不持久化关联标识。沿用 LangChain 回调和实测用量，UsageMetadataCallbackHandler 无法区分 CLI 内工具回执、等待与最终消息。
+
 ## 配置与边界
 
 - [配置文件](../../backend/config/settings.json)中的 `development.logging` 独立控制目录、最低等级和归档数。默认写入 `~/.jobpilot/development/llm.jsonl`，等级为 INFO，按本地午夜轮转，最多保留 14 份归档。相对路径以配置文件所在目录为准。目录不可写时保留终端输出。同一文件按单进程轮转，多进程长期并行运行时应使用不同目录。

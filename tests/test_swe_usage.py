@@ -63,6 +63,10 @@ def test_activity_tracks_commands_across_usage_boundaries(tmp_path: Path) -> Non
     empty = dict(
         pending_commands=0,
         completed_commands=0,
+        pending_dynamic=0,
+        completed_dynamic=0,
+        queued_replies=0,
+        unaccompanied_usage=0,
         commentary=0,
         final_answer=0,
         other_messages=0,
@@ -75,6 +79,38 @@ def test_activity_tracks_commands_across_usage_boundaries(tmp_path: Path) -> Non
             dict(empty, completed_commands=1, final_answer=1, other_messages=1),
         ]
     ]
+
+
+def test_usage_without_new_tools_is_not_necessarily_a_final_answer(tmp_path: Path) -> None:
+    meter = TurnMeter("backend_developer")
+    items = [
+        dict(type="dynamicToolCall", namespace="jobpilot", tool=name, id=f"private-{i}")
+        for i, name in enumerate(("git_diff", "verify_python"))
+    ]
+    for item in items:
+        meter.observe("item/started", {"item": item})
+    _report(meter, 10, 5, 1)
+    meter.record_queued_replies(2)
+    for item in items:
+        for _ in range(2):
+            meter.observe("item/completed", {"item": dict(item, success=True)})
+    _report(meter, 15, 7, 2)
+    _report(meter, 25, 9, 3)
+    meter.observe(
+        "item/completed", {"item": dict(type="agentMessage", id="end", phase="final_answer")}
+    )
+    _report(meter, 30, 10, 4)
+    result = _receipt()
+    _record_stages(result, [meter], tmp_path)
+    raw = (tmp_path / "activity.json").read_text()
+    assert "private-" not in raw
+    rows = json.loads(raw)[0]
+    assert [r["pending_dynamic"] for r in rows] == [2, 0, 0, 0]
+    assert [r["completed_dynamic"] for r in rows] == [0, 2, 0, 0]
+    assert [r["queued_replies"] for r in rows] == [0, 2, 0, 0]
+    assert [r["unaccompanied_usage"] for r in rows] == [0, 0, 1, 0]
+    assert [r["final_answer"] for r in rows] == [0, 0, 0, 1]
+    assert sum(r.input_tokens for r in meter.samples) == 30
 
 
 @pytest.mark.parametrize("key", [None, " ", "a"])
