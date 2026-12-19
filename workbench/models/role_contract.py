@@ -187,8 +187,13 @@ def _evidence_rules(
         instructions += "document.conflict 是规划记录，保留有效限制，权限以本阶段宿主授权为准。"
     if "calls" in fields:
         instructions += "calls 的 caller、callee 仅引用同项 locations 序号，line 为待核实的调用行。"
-    instructions += "核对授权与路径后，同符号优先核实最新开发定位。"
-    instructions += "仅按所附坐标或本次变更补读，" if exclusive else "缺失或过期自行定位，"
+    if exclusive:
+        instructions += (
+            "交接位置不授予读取权限，符号及行号以【Gemma 定位】中的当前坐标为准。"
+            "仅按这些坐标或本次变更补读，未列符号可按已列文件的已知行段核实。"
+        )
+    else:
+        instructions += "核对授权与路径后，同符号优先核实最新开发定位。缺失或过期自行定位，"
     instructions += "独立核验本项全部验收条件。"
     if standard_tools:
         if "locations" in fields and not exclusive:

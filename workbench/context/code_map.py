@@ -8,7 +8,7 @@ from langchain_core.prompts import ChatPromptTemplate
 
 from workbench.agents.role_prompts import Role
 from workbench.models.query_features import CodeMap as CodeMap
-from workbench.models.query_features import select_role_cards
+from workbench.models.query_features import select_candidates, select_role_cards
 from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.code_search import build_candidate_cards
 from workbench.tools.retrieval_scope import plan_code_reads
@@ -51,6 +51,27 @@ def prepare_code_map(root: Path, budget: int, invoke: Callable[[str], str]) -> N
     plan_code_reads(root, select)
 
 
+def _build_evidence_cards(task: str, symbols: list[Symbol]) -> list[str]:
+    if (
+        redact_source(task) != task
+        or len({s.name for s in symbols}) != len(symbols)
+        or any(
+            len(s.name) > 150 or PRIVATE_KEY.search(s.code) or redact_source(s.card) != s.card
+            for s in symbols
+        )
+    ):
+        raise ValueError("角色证据候选无效")
+    return build_candidate_cards(symbols)
+
+
+def select_handoff_evidence(task: str, candidates: list[Symbol]) -> tuple[str, ...]:
+    """仅在宿主核准的交接候选中补选，按 Gemma 返回的顺序还原限定名。"""
+    if not 1 <= len(candidates) <= 8 or len(task) > 4096:
+        raise ValueError("交接补选输入无效")
+    ids = select_candidates(task, _build_evidence_cards(task, candidates))
+    return tuple(candidates[i - 1].name for i in ids)
+
+
 def select_role_evidence(
     task: str, candidates: list[tuple[str, Symbol]]
 ) -> dict[Role, tuple[int, ...]]:
@@ -66,19 +87,11 @@ def select_role_evidence(
     }
     if (
         not 1 <= len(candidates) <= 16
-        or redact_source(task) != task
         or not any(kind == "definition" for kind, _ in candidates)
-        or len({s.name for _, s in candidates}) != len(candidates)
-        or any(
-            kind not in relations
-            or len(s.name) > 150
-            or PRIVATE_KEY.search(s.code)
-            or redact_source(s.card) != s.card
-            for kind, s in candidates
-        )
+        or any(kind not in relations for kind, _ in candidates)
     ):
         raise ValueError("角色证据候选无效")
-    cards = build_candidate_cards([s for _, s in candidates])
+    cards = _build_evidence_cards(task, [s for _, s in candidates])
     return select_role_cards(
         task, [(kind, card) for (kind, _), card in zip(candidates, cards, strict=True)]
     )

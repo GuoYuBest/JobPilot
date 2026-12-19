@@ -1,7 +1,8 @@
 """显式实验的两路召回与按角色选择只使用模拟模型。"""
 
 import json
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
 from unittest.mock import Mock
@@ -11,7 +12,7 @@ from langchain_core.messages import AIMessage
 
 from backend.config.settings import LlmSettings
 from workbench.agents import Role
-from workbench.context.code_map import select_role_evidence
+from workbench.context.code_map import select_handoff_evidence, select_role_evidence
 from workbench.logger import retrieval_metrics
 from workbench.models import query_features
 from workbench.retrieval.code_index import Symbol, parse_symbols
@@ -88,7 +89,8 @@ def test_experiment_checks_scope_before_local_ranking(scores: Mock) -> None:
     scores.assert_not_called()
 
 
-def test_role_cards_only_and_one_isolated_metered_call(monkeypatch: pytest.MonkeyPatch) -> None:
+@contextmanager
+def _metered_reply(monkeypatch: pytest.MonkeyPatch, answer: str) -> Iterator[Mock]:
     local = LlmSettings.model_validate(
         {"model": "gemma4:12b", "base_url": "http://127.0.0.1:11434", "num_ctx": 8192}
     )
@@ -98,7 +100,7 @@ def test_role_cards_only_and_one_isolated_metered_call(monkeypatch: pytest.Monke
     def reply(*args: object, **kwargs: object) -> AIMessage:
         assert not outer.get()
         return AIMessage(
-            content=_ANSWER,
+            content=answer,
             response_metadata={"model": local.model, "done": True, "done_reason": "stop"},
             usage_metadata={"input_tokens": 90, "output_tokens": 30, "total_tokens": 120},
         )
@@ -111,9 +113,20 @@ def test_role_cards_only_and_one_isolated_metered_call(monkeypatch: pytest.Monke
     token = outer.set(True)
     try:
         with retrieval_metrics.measure_trial_attempts(runtime=True) as attempts:
-            result = select_role_evidence(_TASK, _CANDIDATES)
+            yield client.invoke
     finally:
         outer.reset(token)
+    assert [stage for _, stage in attempts] == ["locate"]
+    event.assert_called_once()
+    assert event.call_args.kwargs["gemma_tokens"] == 120 and _TASK not in str(event.call_args)
+    client.invoke.assert_called_once()
+    system, _ = client.invoke.call_args.args[0]
+    assert _TASK not in system.text and "tools" not in client.invoke.call_args.kwargs
+
+
+def test_role_cards_only_and_one_isolated_metered_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _metered_reply(monkeypatch, _ANSWER) as invoke:
+        result = select_role_evidence(_TASK, _CANDIDATES)
     assert result == {
         Role.PROJECT_MANAGER: (1,),
         Role.BACKEND_DEVELOPER: (3, 2),
@@ -121,12 +134,7 @@ def test_role_cards_only_and_one_isolated_metered_call(monkeypatch: pytest.Monke
         Role.TEST_ENGINEER: (1, 2, 3),
         Role.CODE_REVIEWER: (2,),
     }
-    assert [stage for _, stage in attempts] == ["locate"]
-    event.assert_called_once()
-    assert event.call_args.kwargs["gemma_tokens"] == 120 and _TASK not in str(event.call_args)
-    client.invoke.assert_called_once()
-    system, data = client.invoke.call_args.args[0]
-    assert _TASK not in system.text and "tools" not in client.invoke.call_args.kwargs
+    _, data = invoke.call_args.args[0]
     assert json.loads(data.text) == {
         "task": _TASK,
         "candidates": [
@@ -185,4 +193,57 @@ def test_role_selection_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
         select_role_evidence(_TASK + " password=example", _CANDIDATES)
     invoke.assert_not_called()
     select_role_evidence(_TASK, _CANDIDATES + items[:-1])
+    invoke.assert_called_once()
+
+
+def test_handoff_sends_only_cards_and_preserves_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _metered_reply(monkeypatch, "[3,1]") as invoke:
+        result = select_handoff_evidence(_TASK, _SYMBOLS[:3])
+    assert result == (f"{_FILE}:save", f"{_FILE}:Invoice.check")
+    system, data = invoke.call_args.args[0]
+    assert system == query_features._SELECTION_PROMPT.format_messages(text="")[0]
+    assert json.loads(data.text) == {
+        "task": _TASK,
+        "candidates": [
+            {"id": 1, "symbol": f"{_FILE}:Invoice.check ()"},
+            {"id": 2, "symbol": f"{_FILE}:Invoice class"},
+            {"id": 3, "symbol": f"{_FILE}:save (item) 引用[2]"},
+        ],
+    }
+
+
+def test_handoff_bounds_and_empty_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    invoke = Mock(side_effect=["[]", "[8,1,5]"])
+    monkeypatch.setattr(query_features, "_invoke_gemma", invoke)
+    symbols = list(parse_symbols(_FILE, "".join(f"def f{i}(): pass\n" for i in range(9))).values())
+    first = symbols[0]
+    for candidates in (
+        [],
+        symbols,
+        [first, first],
+        [replace(first, name="x" * 151)],
+        [replace(first, card="api_key=example")],
+        [replace(first, code="-----BEGIN PRIVATE KEY-----")],
+    ):
+        with pytest.raises(ValueError):
+            select_handoff_evidence(_TASK, candidates)
+    for task in (" ", _TASK + " password=example", "x" * 4097):
+        with pytest.raises(ValueError):
+            select_handoff_evidence(task, [first])
+    invoke.assert_not_called()
+    assert select_handoff_evidence(_TASK, [first]) == ()
+    assert select_handoff_evidence("x" * 4096, symbols[:8]) == tuple(
+        symbols[i].name for i in (7, 0, 4)
+    )
+    assert invoke.call_count == 2
+
+
+@pytest.mark.parametrize("response", ["[0]", "[1,5]", "[1,1]", "[true]", TimeoutError("模拟故障")])
+def test_handoff_propagates_failure_without_retry(
+    monkeypatch: pytest.MonkeyPatch, response: str | TimeoutError
+) -> None:
+    invoke = Mock(side_effect=[response])
+    monkeypatch.setattr(query_features, "_invoke_gemma", invoke)
+    with pytest.raises(RuntimeError, match="本机候选选择失败"):
+        select_handoff_evidence(_TASK, _SYMBOLS)
     invoke.assert_called_once()

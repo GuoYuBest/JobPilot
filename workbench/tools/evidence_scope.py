@@ -1,4 +1,4 @@
-"""单次 SWE 作答共享的定位结果。只保留限定名，不跨角色缓存源码。"""
+"""单次 SWE 作答共享的定位结果。只保留限定名与校验摘要，不跨角色缓存源码。"""
 
 from collections import Counter
 from collections.abc import Iterator
@@ -30,6 +30,8 @@ class EvidenceScope:
     attempted: bool = False
     primary: tuple[str, ...] = ()
     choices: dict[Role, tuple[str, ...]] = field(default_factory=dict)
+    candidates: frozenset[str] = frozenset()
+    supplement: dict[str, bytes] | None = None
     known: frozenset[str] = frozenset()
     denials: dict[str, Counter[str]] = field(default_factory=dict)
 

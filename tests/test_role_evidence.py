@@ -28,6 +28,7 @@ from workbench.models.codex_process import CodexCall
 from workbench.models.codex_workspace import evaluation_workspace
 from workbench.retrieval import semantic_rank
 from workbench.retrieval.project_ranking import retrieval_session
+from workbench.tools.evidence_gate import ReadGate
 from workbench.tools.evidence_scope import current_evidence, use_evidence
 from workbench.tools.retrieval_scope import runtime_task_scope
 from workbench.workflow.intent.task_state import MonitoringInterruptedError, TaskCancelledError
@@ -37,6 +38,15 @@ _TASK = f"在 {_FILE} 的 Invoice 增加字段。"
 _SOURCE = "class Invoice:\n    count: int\n\ndef store():\n    return Invoice()\n"
 _CHOICES = '{"planning":[2],"development":[1],"testing":[2],"review":[1,2]}'
 _PM = Role.PROJECT_MANAGER
+_DEV = Role.BACKEND_DEVELOPER
+_STORE = "workbench/context/archive.py"
+_LOAD = _STORE + ":load"
+_SAVE = _STORE + ":save"
+_ARCHIVE = (
+    "from workbench.context.invoice import Invoice\n"
+    "def load():\n    return Invoice()\n"
+    "def save(row):\n    return row.export()\n"
+)
 
 
 @pytest.fixture
@@ -133,6 +143,115 @@ def test_prompt_selection_once_per_trial_and_current_source_per_role(model_calls
             )
         assert invoke.call_count == 5
     assert current_evidence() is None
+
+
+def test_verified_planning_handoff_is_visible_and_readable(
+    tmp_path: Path, model_calls: Mock
+) -> None:
+    sources = {_FILE: _SOURCE, _STORE: _ARCHIVE}
+    with (
+        use_evidence(tmp_path, _TASK, _TASK) as scope,
+        retrieval_session(_TASK, "gemma_code"),
+        runtime_task_scope(tmp_path, _TASK, _TASK),
+        patch.object(evidence, "load_sources", side_effect=lambda *a, **kw: sources.copy()),
+    ):
+        assert _LOAD in build_source_context(tmp_path, "document", role=_PM)
+        assert _LOAD not in build_source_context(tmp_path, "task", role=_DEV)
+        assert _LOAD not in scope.known
+        sources[_STORE] = "\n" + _ARCHIVE
+        text = build_source_context(tmp_path, "task", role=_DEV, locations=(_LOAD + "@2", _LOAD))
+        assert text.count(_LOAD + " L3-4") == 1 and len(text) <= 1800
+        gate = ReadGate(scope, _DEV, frozenset())
+        assert gate.first_denial([_LOAD, _STORE + ":3-4"]) is None
+        assert gate.first_denial([_SAVE]) == "unlisted_symbol"
+        sources[_STORE] = _ARCHIVE.replace("return Invoice()", "return None")
+        assert _LOAD not in build_source_context(tmp_path, "repair", role=_DEV, locations=(_LOAD,))
+        assert _LOAD not in scope.known
+        assert model_calls.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("answer", "accepted"),
+    [("[1,2]", {_LOAD, _SAVE}), ("[1]", {_LOAD}), ("[2]", set()), ("[]", set())],
+)
+def test_supplement_requires_selected_link_and_current_visible_handoff(
+    tmp_path: Path, model_calls: Mock, answer: str, accepted: set[str]
+) -> None:
+    other = "workbench/context/unrelated.py"
+    sources = {_FILE: _SOURCE, _STORE: _ARCHIVE, other: "def other(): pass\n"}
+    model_calls.side_effect = [
+        "[1]",
+        _CHOICES.replace("[2]", "[1]").replace("[1,2]", "[1]"),
+        answer,
+    ]
+    locations = (
+        _SAVE + "@999",
+        _LOAD + "@999",
+        other + ":other",
+        _STORE + ":unknown",
+        "not a location",
+    )
+    with (
+        use_evidence(tmp_path, _TASK, _TASK) as scope,
+        retrieval_session(_TASK, "gemma_code"),
+        runtime_task_scope(tmp_path, _TASK, _TASK),
+        patch.object(evidence, "load_sources", side_effect=lambda *a, **kw: sources.copy()),
+    ):
+        build_source_context(tmp_path, "document", role=_PM, locations=locations)
+        assert scope.known == {_FILE + ":Invoice"} and model_calls.call_count == 2
+        for phase, role in [
+            ("task", _DEV),
+            ("test", Role.TEST_ENGINEER),
+            ("review", Role.CODE_REVIEWER),
+        ]:
+            text = build_source_context(tmp_path, phase, role=role, locations=locations)
+            assert scope.known == {_FILE + ":Invoice", *accepted}
+            assert all(key in text for key in scope.known) and "999" not in text
+        assert model_calls.call_count == 3
+        cards = model_calls.call_args.args[1]
+        assert _LOAD in cards and _SAVE in cards and other not in cards and "999" not in cards
+        build_source_context(tmp_path, "repair", role=_DEV)
+        assert scope.known == {_FILE + ":Invoice"}
+        sources[_STORE] = _ARCHIVE.replace("row.export()", "None")
+        build_source_context(tmp_path, "repair", role=_DEV, locations=locations)
+        assert _SAVE not in scope.known
+        assert model_calls.call_count == 3
+
+
+@pytest.mark.parametrize("failure", ["snapshot", "invalid", "monitor", "cancel"])
+def test_interrupted_handoff_never_grants_or_repeats(
+    tmp_path: Path, model_calls: Mock, failure: str
+) -> None:
+    sources = {_FILE: _SOURCE, _STORE: _ARCHIVE}
+    with (
+        use_evidence(tmp_path, _TASK, _TASK) as scope,
+        retrieval_session(_TASK, "gemma_code"),
+        runtime_task_scope(tmp_path, _TASK, _TASK),
+        patch.object(evidence, "load_sources", side_effect=lambda *a, **kw: sources.copy()),
+    ):
+        build_source_context(tmp_path, "document", role=_PM)
+
+        def select(*args: object) -> str:
+            if failure == "snapshot":
+                sources[_STORE] += "\n"
+            return "[9]" if failure == "invalid" else "[1]"
+
+        model_calls.side_effect = select
+        errors = {"monitor": MonitoringInterruptedError, "cancel": TaskCancelledError}
+        with (
+            patch.object(
+                evidence, "is_request_tracked", side_effect=[True, failure != "monitor", True]
+            ),
+            patch.object(
+                evidence,
+                "check_cancellation",
+                side_effect=[None, TaskCancelledError() if failure == "cancel" else None, None],
+            ),
+            pytest.raises(errors.get(failure, ContextCompressionError)),
+        ):
+            build_source_context(tmp_path, "task", role=_DEV, locations=(_SAVE,))
+        assert not scope.known and scope.supplement == {}
+        assert model_calls.call_count == 3
 
 
 @pytest.mark.parametrize("failure", ["empty", "wrong", "invalid", "changed", "unbound"])

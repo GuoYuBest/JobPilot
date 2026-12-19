@@ -7,6 +7,7 @@ from time import perf_counter
 from workbench.agents import Role
 from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.models.query_features import select_candidates
+from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.code_search import _IDENTIFIER, build_candidate_cards, matches_symbol
 from workbench.retrieval.index import SourceIndex
 from workbench.retrieval.project_ranking import _scope
@@ -19,6 +20,7 @@ from workbench.tools.retrieval_scope import (
     load_sources,
     resolve_discovery_query,
 )
+from workbench.tools.tool_plan import preferred_symbols
 from workbench.tools.tool_scope import source_scope
 from workbench.workflow.intent.task_state import MonitoringInterruptedError
 from workbench.workflow.task_store import check_cancellation
@@ -28,6 +30,27 @@ def _guard_selection(request_id: str) -> None:
     if not is_request_tracked(request_id):
         raise MonitoringInterruptedError("独占定位监测中断")
     check_cancellation(request_id)
+
+
+def _candidates(index: SourceIndex, primary: list[Symbol], task: str) -> list[tuple[str, Symbol]]:
+    candidates = [("definition", s) for s in primary]
+    dependencies = sorted({name for s in primary for name in s.refs if name in index.symbols})
+    seen = {s.name for s in primary}
+    related = index.related(primary, 16, task)
+    links = [(index.symbols[k], "dependency") for k in dependencies[:4]]
+    for symbol, kind in links + related:
+        if symbol.name not in seen and len(symbol.name) <= 150:
+            candidates.append((kind, symbol))
+            seen.add(symbol.name)
+        if len(candidates) == 16:
+            break
+    return candidates
+
+
+def _verify_snapshot(root: Path, sources: dict[str, str]) -> None:
+    with source_scope():
+        if sources != load_sources(root, include_frontend=False):
+            raise ValueError("定位期间代码快照发生变化")
 
 
 def _select(scope: EvidenceScope, path: str, index: SourceIndex, sources: dict[str, str]) -> None:
@@ -56,25 +79,13 @@ def _select(scope: EvidenceScope, path: str, index: SourceIndex, sources: dict[s
     ):
         raise ValueError("主定义与点名目标不符")
     primary = [index.symbols[pool[i - 1].name] for i in ids]
-    candidates = [("definition", s) for s in primary]
-    dependencies = sorted({name for s in primary for name in s.refs if name in index.symbols})
-    seen = {s.name for s in primary}
-    related = index.related(primary, 16, task)
-    links = [(index.symbols[k], "dependency") for k in dependencies[:4]]
-    for symbol, kind in links + related:
-        if symbol.name not in seen and len(symbol.name) <= 150:
-            candidates.append((kind, symbol))
-            seen.add(symbol.name)
-        if len(candidates) == 16:
-            break
+    candidates = _candidates(index, primary, task)
     _guard_selection(request_id)
     choices = select_role_evidence(task, candidates)
     _guard_selection(request_id)
     if set(choices) != set(Role):
         raise ValueError("角色选材不完整")
-    with source_scope():
-        if sources != load_sources(scope.root, include_frontend=False):
-            raise ValueError("定位期间代码快照发生变化")
+    _verify_snapshot(scope.root, sources)
     log_event(
         "retrieval.code_selected",
         "本机已选择角色代码坐标",
@@ -85,9 +96,61 @@ def _select(scope: EvidenceScope, path: str, index: SourceIndex, sources: dict[s
         role: tuple(candidates[i - 1][1].name for i in indexes) for role, indexes in choices.items()
     }
     scope.primary = tuple(s.name for s in primary)
+    scope.candidates = frozenset(s.name for _, s in candidates)
 
 
-def role_sources(root: Path, role: Role, scope: EvidenceScope) -> SourceEvidence:
+def _handoff(
+    scope: EvidenceScope,
+    index: SourceIndex,
+    sources: dict[str, str],
+    requested: frozenset[str],
+) -> list[str]:
+    """交接仅用于核对本轮已定位的关系。不能以交接文本、旧行号或两跳推断打开文件。"""
+    if not requested:
+        return []
+    primary = [index.symbols[key] for key in scope.primary]
+    links = _candidates(index, primary, scope.change_request)
+    current = scope.candidates.intersection(s.name for _, s in links)
+    chosen = set(scope.primary).union(*scope.choices.values()) & current
+    direct = requested & current
+    # 仅关联位置本身或其同文件内的结构化交接符号可供补选。失联的旧候选不能转为同文件候选。
+    paths = {key.partition(":")[0] for key in chosen | direct}
+    siblings = {
+        key
+        for key in requested - scope.candidates
+        if key in index.local_python and len(key) <= 150 and key.partition(":")[0] in paths
+    }
+    pending = direct - chosen
+    missing = [s for _, s in links if s.name in pending]
+    missing.extend(index.local_python[key] for key in sorted(siblings))
+    if missing and scope.supplement is None:
+        from .code_map import select_handoff_evidence
+
+        scope.supplement = {}
+        request_id = get_request_id()
+        _guard_selection(request_id)
+        picks = select_handoff_evidence(scope.change_request, missing[:8])
+        _guard_selection(request_id)
+        _verify_snapshot(scope.root, sources)
+        _guard_selection(request_id)
+        scope.supplement = {key: sha256(index.symbols[key].code.encode()).digest() for key in picks}
+    added = {
+        key
+        for key, digest in (scope.supplement or {}).items()
+        if key in requested
+        and key in index.symbols
+        and sha256(index.symbols[key].code.encode()).digest() == digest
+    }
+    # 同批其他项必须依附于确实入选的关联位置，不能借由彼此取得新路径。
+    verified = chosen | (direct & added)
+    verified_paths = {key.partition(":")[0] for key in verified}
+    extra = [key for key in sorted(siblings & added) if key.partition(":")[0] in verified_paths]
+    return [s.name for _, s in links if s.name in direct and s.name in verified] + extra
+
+
+def role_sources(
+    root: Path, role: Role, scope: EvidenceScope, locations: tuple[str, ...] = ()
+) -> SourceEvidence:
     ranking = _scope.get()
     if (
         root != scope.root
@@ -111,9 +174,11 @@ def role_sources(root: Path, role: Role, scope: EvidenceScope) -> SourceEvidence
     keys = dict.fromkeys((*scope.primary, *scope.choices[role]))
     if not keys.keys() <= index.symbols.keys():
         raise ValueError("选定的代码坐标已失效")
+    requested = preferred_symbols(locations).difference(keys)
+    extras = _handoff(scope, index, sources, requested)
+    keys.update(dict.fromkeys(extras[:3]))
     lines: dict[str, list[str]] = {}
     selected = tuple(_with_source(index.symbols[k], lines, sources) for k in keys)
-    scope.known = frozenset(keys)
     return SourceEvidence(
         summary="【Gemma 定位】首项为主定义，以下为本角色可补读坐标，非完整清单。",
         excerpts=selected,

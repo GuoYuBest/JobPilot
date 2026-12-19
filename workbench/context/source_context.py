@@ -453,10 +453,11 @@ def _role_context(
     limit: int,
     change_parts: tuple[Part, ...],
     scope: EvidenceScope,
+    locations: tuple[str, ...],
 ) -> str:
     from .role_evidence import role_sources
 
-    evidence = role_sources(root, role, scope)
+    evidence = role_sources(root, role, scope, locations)
     selected = list(evidence.excerpts)
     primary = selected[0].name
     hints = _change_hints(root, phase, role, selected)
@@ -492,7 +493,10 @@ def _role_context(
             excerpt = _reference_change_rows(excerpt, duplicates)
         parts.append(excerpt or heading)
         remaining -= len(parts[-1]) - len(heading)
-    return "\n".join(parts) if remaining >= 0 else ""
+    if remaining < 0:
+        return ""
+    scope.known = frozenset(s.name for s in selected)
+    return "\n".join(parts)
 
 
 def build_source_context(
@@ -506,8 +510,6 @@ def build_source_context(
 ) -> str:
     """只使用本次定位选中的符号，重新核验清单与文件内容。失败保留原坐标核查路径。"""
     limit = min(_LIMIT, limit)
-    if limit <= 0:
-        return ""
     if scope := current_evidence():
         from workbench.workflow.intent.task_state import (
             MonitoringInterruptedError,
@@ -516,14 +518,20 @@ def build_source_context(
 
         from .context_compression import ContextCompressionError
 
+        scope.known = frozenset()
+        if limit <= 0:
+            return ""
         if role is None:
             raise ContextCompressionError("独占定位缺少角色")
         try:
-            return _role_context(root, phase, role, limit, change_parts, scope)
+            visible = locations if phase in ("task", "repair", "test", "review") else ()
+            return _role_context(root, phase, role, limit, change_parts, scope, visible)
         except (MonitoringInterruptedError, TaskPersistenceError):
             raise
         except (OSError, RuntimeError, ValueError, ToolError, tokenize.TokenError, SyntaxError):
             raise ContextCompressionError("无法验证 Gemma 选材或当前源码快照") from None
+    if limit <= 0:
+        return ""
     candidates, changes = current_source_plan(root, phase)
     preferred = (
         preferred_symbols(locations)
