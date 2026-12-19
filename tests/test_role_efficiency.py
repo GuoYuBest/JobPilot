@@ -93,3 +93,52 @@ def test_verified_workbench_rules_only_reduce_repeated_shared_instructions() -> 
         ):
             assert role_instructions(role, phase, workbench_rules=other) == original
         assert role_instructions(role, None, workbench_rules=rules) == role_instructions(role, None)
+
+
+def test_role_instructions_fit_actual_inputs_and_permissions() -> None:
+    from workbench.models.role_contract import build_role_contract
+
+    for role, phase, writable in (
+        (Role.TEST_ENGINEER, "task", True),
+        (Role.TEST_ENGINEER, "test", True),
+        (Role.CODE_REVIEWER, "review", False),
+        (Role.BACKEND_DEVELOPER, "task", False),
+        (Role.FRONTEND_DEVELOPER, "task", True),
+        (Role.BACKEND_DEVELOPER, "repair", True),
+    ):
+        rules, schema = build_role_contract(
+            role,
+            phase,
+            can_write=writable,
+            standard_tools=True,
+            fork=False,
+            warm=False,
+            single_development=True,
+        )
+        assert ("defects[].task_id 取自 development[].id" in rules) == (phase in ("test", "review"))
+        assert ("status=defects" in rules) == (phase in ("test", "review"))
+        assert ("修改用原生补丁" in rules) == (
+            writable and role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER)
+        )
+        check_shell = role is Role.CODE_REVIEWER or (
+            writable and role is not Role.FRONTEND_DEVELOPER
+        )
+        assert ("结束所有原生 shell 命令" in rules) == check_shell
+        warm_rules, _ = build_role_contract(
+            role,
+            phase,
+            can_write=writable,
+            standard_tools=True,
+            fork=True,
+            warm=True,
+            single_development=True,
+        )
+        assert "结束所有原生 shell 命令" not in warm_rules
+        if not writable:
+            assert "verify_python" not in rules and "修改、验证分开" not in rules
+        if role is Role.FRONTEND_DEVELOPER:
+            assert "pytest" not in rules
+        if role is Role.TEST_ENGINEER and phase == "task":
+            assert "handoff 填 null" in rules and "head_hunks" not in rules
+        if phase == "review":
+            assert "reuse_review" not in rules + schema and "git_diff" in rules

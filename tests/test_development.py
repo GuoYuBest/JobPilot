@@ -929,6 +929,10 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
         assert (parts.role_chars > 0) == (index != 0)
         assert (parts.schema_chars > 0) == (index != 0)
         assert full.count(escape(location)) == int(index >= 2)
+        assert ("紧邻本轮原话之前" in full) == (index >= 2)
+        assert ("本轮任务材料，仅限定范围" in full) == (index >= 2)
+        assert ("defects[].task_id 取自 development[].id" in full) == (index >= 4)
+        assert ("修改、验证分开" in full) == (index == 3)
         assert full.count("document.feasibility") == int(index >= 3)
         assert ("同符号优先核实最新开发定位" in full) == (index >= 3)
         assert ("独立核验本项全部验收条件" in full) == (index >= 3)
@@ -997,7 +1001,7 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role)
     assert role_instructions(role, phase, workbench_rules=rules) in prompt
     assert "reuse_review.checks" in prompt and "langchain_not_applicable_reason" in prompt
     if sys.platform == "win32":
-        for (args,), options in cli.call_args_list:
+        for index, ((args,), options) in enumerate(cli.call_args_list):
             has_tools = "shell_tool" not in args
             writable = "workspace-write" in args
             assert ("allow_login_shell=false" in args) == has_tools
@@ -1009,7 +1013,8 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role)
             ) == has_tools
             assert ("git grep -n -F" in options["input"].decode()) == has_tools
             assert ("Select-String -Context" in options["input"].decode()) == has_tools
-            assert ("pytest 省略 --basetemp" in options["input"].decode()) == writable
+            uses_python = writable and not (role is Role.FRONTEND_DEVELOPER and index == 3)
+            assert ("pytest 省略 --basetemp" in options["input"].decode()) == uses_python
 
 
 def test_delivery_requires_complete_receipts_current_commit_and_one_confirmation(

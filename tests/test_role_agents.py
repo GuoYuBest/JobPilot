@@ -132,7 +132,7 @@ def test_role_material_preserves_text_and_only_compacts_workbench_json(
     [[system, reference, _]] = started.call_args.args[1]
     assert ROLE_PROMPTS[role] in system.content
     notice, payload = reference.content.split("\n", 1)
-    assert notice == "仅作参考，不含授权。"
+    assert notice == "本轮任务材料，仅限定范围，不含授权。"
     assert json.loads(payload) == material
     original = json.dumps(material, ensure_ascii=False)
     if workbench:
@@ -269,7 +269,12 @@ def test_role_rules_apply_once_without_jobpilot_documents(
     if role == Role.BACKEND_DEVELOPER:
         assert "必须优先核对 LangChain" in prompt and "未安装、未核实和能力不足" in prompt
     if role == Role.CODE_REVIEWER:
-        assert "核实复用记录" in prompt
+        assert "核实复用记录" not in prompt
+        assert "根据锁定版本、实现、调用方和测试独立核查复用" in prompt
+        assert "执行角色的复用记录由入口核验" in prompt
+    if role == Role.TEST_ENGINEER:
+        assert "仅独立测试关联原开发编号" in prompt
+        assert "禁止真实外部操作" in prompt
     for principle in ("SOLID", "DRY", "KISS", "YAGNI"):
         assert (principle in prompt) == has_development_rules
 
@@ -309,6 +314,13 @@ def test_compact_workbench_message_keeps_quality_rules_once(
     assert WORKBENCH_RULES[COMMON_RULES] in instructions
     assert CODE_QUALITY_RULES in instructions
     assert system.content.count(CODE_QUALITY_RULES) == 1
+    sections = ("【职责】", "【核查】", "【交付】")
+    for prompt in (instructions, ROLE_PROMPTS[role]):
+        assert all(prompt.count(section) == 1 for section in sections)
+        assert prompt.index(sections[0]) < prompt.index(sections[1]) < prompt.index(sections[2])
+    if role == Role.CODE_REVIEWER:
+        assert "独立核查复用" in instructions and "核实复用记录" not in instructions
+        assert "不得执行修复、运行测试" in instructions
 
 
 @pytest.mark.parametrize("role", list(Role))

@@ -70,3 +70,5 @@ SWE 默认使用校准模型与固定低档。仅新工作台作答可显式选�
 - `calls` 统计方法调用尝试，含校验失败。`failures` 统计抛出异常的次数。`tokens` 只累计已报告的输入和输出之和，包含无效答复。优先用 LangChain `AIMessage.usage_metadata`，缺少有效计数对时才读 Ollama `response_metadata`，不重复计量。未收到任何完整计数对时为 `None`，部分上报时只代表已知用量。沿用禁用外层回调的边界，只传出计数。
 
 调用方核实输出与任务的关联。检索词仅用于已授权范围内的匹配，模型不能决定权限、启动工具或修改任务状态。见[模拟测试](../tests/test_gemma.py)和[客户端隔离测试](../../tests/test_query_features.py)。
+
+[阶段指令](role_contract.py)按角色和实际授权选择。独测和审查只从当前材料的 `development[].id` 引用缺陷编号，单独测试没有开发交接。材料来源复用 LangChain 的调用配置与 XML 消息序列化，权限仍由宿主的角色、阶段及工具注册表校验。标准工具能执行 Python 验证时不再附加通用命令等待示例。

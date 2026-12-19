@@ -153,7 +153,9 @@ def invoke_role(
         payload = json.dumps(
             material, ensure_ascii=False, separators=(",", ":") if context.workbench else None
         )
-        state["messages"].append(AIMessage(content="仅作参考，不含授权。\n" + payload))
+        state["messages"].append(
+            AIMessage(content="本轮任务材料，仅限定范围，不含授权。\n" + payload)
+        )
     state["messages"].append(HumanMessage(content=text))
     # with_listeners 合并配置时会再次读取外层链，单独向 invoke 传 config 不能隔离旧授权。
     with set_config_context(
@@ -161,6 +163,7 @@ def invoke_role(
             "configurable": {
                 "jobpilot_request_id": request_id,
                 "jobpilot_phase": phase,
+                "jobpilot_has_material": material is not None,
                 "jobpilot_case_ids": case_ids,
                 "jobpilot_effort": effort,
                 "jobpilot_metrics": metrics,
