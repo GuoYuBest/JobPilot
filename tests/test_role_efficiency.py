@@ -134,6 +134,14 @@ def test_role_instructions_fit_actual_inputs_and_permissions() -> None:
             single_development=True,
         )
         assert "结束所有原生 shell 命令" not in warm_rules
+        for contract in (rules, warm_rules):
+            assert ("能共同验收则合并" in contract) == (
+                writable and role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER)
+            )
+            assert ("单跑 Ruff、mypy 或 pytest" in contract) == ("verify_python" in contract)
+            assert ("path 传 .py，tests 传 tests/ 下的 test_*.py" in contract) == (
+                writable and role in (Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
+            )
         if not writable:
             assert "verify_python" not in rules and "修改、验证分开" not in rules
         if role is Role.FRONTEND_DEVELOPER:

@@ -27,7 +27,7 @@ LangChain `Runnable.batch` 无法证明开发变更归属或跨次工具权限�
 启用公共预热时，[Codex 适配器](codex_model.py)按角色加载器记录的长度找到指令起点，仅将逐字匹配的通用规则和代码质量规则移入父消息。其余文档、任务、权限和回执契约仍在各自的原有范围内。公共工具已注册参数说明，预热提示只补充工具选择和合并用法。复用 LangChain 的动态提示与 `get_buffer_string`，保留完整逻辑输入预算。通用消息裁剪无法校验公共段的来源和父子会话关系。预热轮将移入的规则计入指令，角色仍按完整逻辑输入计量。见[边界核验](../../tests/test_reasoning_config.py)和[分叉消息回归](../../tests/test_development.py)。
 
 项目经理在需求分析时按目标和调用关系核对范围、分工、可行性及验收。仅合并补查会影响这些判断的缺口。
-使用标准工具时，[补查建议](../tools/tool_plan.py)在需要同时核实实现与调用方时优先提示一次组合查询。
+标准工具的独立读查可同次发出，依赖新结果或超限时分批。需求分析同时缺原文与引用时，结合[补查建议](../tools/tool_plan.py)使用一次 `inspect_code`。开发优先合并可共同验收的修改。组合验证的 `path` 和 `tests` 分别对应 Python 文件和测试目标，普通与分叉角色均遵循[沙箱预检](../tools/check_tools.py)。不限制必要的补查、修复和重测次数，仍受原任务授权与返修上限约束。
 沿用 LangChain 的动态角色指令和阶段配置，通用消息裁剪无法判断省略的实现细节是否影响规划。
 审查仅把已知且互不依赖的补查和 Git 差异安排在同轮。多词合搜，兼读使用 inspect_code，依赖新结果或超限时再分批。开发、独立测试和只读审查保留各自的验证要求。见[阶段测试](../../tests/test_development.py)。
 
@@ -48,6 +48,8 @@ SWE 默认使用校准模型与固定低档。仅新工作台作答可显式选�
 已知实现并需要查调用方时，优先一次 `inspect_code`。只需查单个 Python 标识符时，先用 `search_code(symbol=true)` 获取定义、引用和测试线索。字面检索可按完整标识符匹配，或逐对指定检索词与范围，按需取邻行。复用 LangChain 的 `SystemMessage` 和 `get_buffer_string` 组装输入。`Runnable.batch` 无法合并模型已发出的多个工具请求，因此在发出前提示角色选择[组合工具](../tools/README.md#标准工具)。[离线回归](../../tests/test_development.py)核对指令与角色范围，实际调用次数以评测为准。
 
 [本机摘要](local_summary.py)只用于上下文压缩。[只读裁判](codex_judge.py)用于经确认的[答题评审](../monitor/README.md#codex-评审)，不取得开发角色的权限。
+
+本机 `codex-cli 0.179.0-alpha.5.1` 的 `app-server generate-json-schema --experimental` 中，`thread/compact/start` 只接收线程编号，`thread/revert` 回退到指定轮次前，未见运行中按条替换已签收工具正文的接口。调用前的 LangChain 消息裁剪也无法更新 CLI 内部历史。因此在[发送新回执前](../tools/README.md#检索命中后自动阅读)消除重复，不回退会话或改写已签收证据。
 
 预热分支将通用搜读补缺和结构化回执收尾提示置于共享前缀。父会话只确认资料，角色权限、具体回执契约及任务材料留在各自调用。意图分类继续在预热之前独立执行。复用 LangChain 提示模板、结构化输出、回调及[按模型和模式缓存的 Pydantic 契约](../workflow/intent/output_schema.py)，只压缩指令和说明文字。模板不决定宿主的权限和会话边界。见[前缀隔离与回执测试](../../tests/test_development.py)。
 

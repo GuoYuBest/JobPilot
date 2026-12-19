@@ -4,6 +4,8 @@
 
 在授权范围内定位实现、接口、直接调用方和相关测试，标出同名定义和缺失证据。
 
+[Python 索引](code_index.py)从同一棵 AST 记录类体开头连续的具名注解字段末行。字段和其他语句共用末行时不提供该边界。只保留坐标，供[首轮选材](../context/source_context.py)核对当前快照。LangChain 文本切分无法区分类字段与方法内的局部注解。见[索引回归](../../tests/test_code_index.py)。
+
 [文档检索](section_retriever.py)沿用 LangChain 的 `BaseRetriever`、Markdown 分段及
 `Document.metadata["source"]`。分段器不解析链接归属，故以 `posixpath` 在已加载的项目相对路径内
 匹配文档链接的目标文件和标题。页内链接只关联同一来源。不会打开链接或扩大可读范围。

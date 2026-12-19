@@ -4,6 +4,7 @@ import io
 import re
 import tokenize
 from collections import Counter
+from dataclasses import replace
 from difflib import SequenceMatcher
 from hashlib import sha256
 from pathlib import Path
@@ -232,6 +233,7 @@ def _excerpt(
     header: str,
     *,
     complete_limit: int,
+    allow_blank_lines: bool = False,
 ) -> tuple[str, bool]:
     """先辨认完整词法单元，再整行选取，避免泄漏多行字符串的一部分。"""
     omitted: set[int] = set()
@@ -253,8 +255,12 @@ def _excerpt(
     elif focus is not None:
         header += f" 变动线索 L{focus}"
     lines = symbol.code.split("\n")
-    # 规划只给能完整展示的短目标额外空间。保留长定义的上限和调用方的额度。
-    if not omitted and len(symbol.code) < complete_limit and all(line.strip() for line in lines):
+    # 只有整段可核实时才保留普通空行。过滤或超预算仍走原有省略和重点定位。
+    if (
+        not omitted
+        and len(symbol.code) < complete_limit
+        and all(line.strip() or (allow_blank_lines and not line.strip(" \t")) for line in lines)
+    ):
         body = "\n".join(f"{i}: {line}" for i, line in enumerate(lines, symbol.start))
         if (
             len(header) + len(body) + 1 <= complete_limit
@@ -311,6 +317,37 @@ def _excerpt(
     return "\n".join(rows), complete
 
 
+def _visible_rows(excerpt: str) -> set[str]:
+    """仅比较宿主编号的非空源码行，忽略标题、空行和省略提示。"""
+    return {row for row in excerpt.split("\n")[1:] if row.partition(": ")[2].strip()}
+
+
+def _field_block(symbol: Symbol, heading: str, limit: int) -> str:
+    """只取 AST 确认的字段前缀。沿用完整片段过滤，方法等后续内容保留缺口。"""
+    end = symbol.fields_end
+    if end is None or not symbol.start <= end < symbol.end:
+        return ""
+    missing = f"\n… 省略 L{end + 1}-{symbol.end}"
+    code = "\n".join(symbol.code.split("\n", end - symbol.start + 1)[:-1])
+    if len(code) + len(missing) + len(heading) > limit:
+        return ""
+    fields = replace(symbol, code=code, end=end)
+    try:
+        text, complete = _excerpt(
+            fields,
+            0,
+            None,
+            None,
+            "",
+            heading,
+            complete_limit=limit - len(missing),
+            allow_blank_lines=True,
+        )
+    except (tokenize.TokenError, SyntaxError):
+        return ""
+    return text + missing if complete else ""
+
+
 def build_source_context(
     root: Path,
     phase: str | None,
@@ -360,6 +397,7 @@ def build_source_context(
     remaining = limit - len("\n".join(parts)) - PLAN_LIMIT - 1
     if remaining <= 0:
         return evidence if len(evidence) <= limit else ""
+    field_block: tuple[int, str] | None = None
     verified: set[str] = set()
     covered: set[str] = set()
     shown: list[str] = []
@@ -383,6 +421,11 @@ def build_source_context(
             if hints:
                 selected.sort(key=lambda item: item.name not in hints)
             target = discovered[0].name if discovered else selected[0].name
+            is_planning = role is Role.PROJECT_MANAGER and phase == "document"
+            allow_blank_lines = is_planning or (
+                phase in ("task", "repair")
+                and role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER)
+            )
             primary_count = len(selected)
             case = discovery.extra_case
             if (
@@ -413,7 +456,17 @@ def build_source_context(
                 credit = len(heading) + 1 if match else 0
                 available = remaining - reserved - 1 + credit
                 extra = len(heading) - len(coordinate)
-                full_cap = 560 if role is Role.PROJECT_MANAGER and index == 0 else cap
+                # 直接调用须有 AST 绑定的行号。成员操作、推断引用和测试不放宽。
+                is_direct_caller = (
+                    is_planning
+                    and not _is_test(symbol.name.partition(":")[0])
+                    and any(name == target for name, _ in symbol.call_lines)
+                )
+                full_cap = (
+                    560
+                    if role is Role.PROJECT_MANAGER and (index == 0 or is_direct_caller)
+                    else cap
+                )
                 focus, change = hints.get(symbol.name, (changes.get(symbol.name), ""))
                 excerpt, complete = _excerpt(
                     symbol,
@@ -423,6 +476,7 @@ def build_source_context(
                     change,
                     heading,
                     complete_limit=min(full_cap + extra, available),
+                    allow_blank_lines=allow_blank_lines,
                 )
                 if not complete and symbol.end - symbol.start >= 40:
                     center = focus or symbol.call_line(target)
@@ -438,6 +492,10 @@ def build_source_context(
                     shown.append(symbol.name)
                     if complete:
                         covered.update(covered_definitions(root, symbol))
+                    elif is_planning and index == 0 and symbol.name == target:
+                        block = _field_block(symbol, heading, full_cap + extra)
+                        if block and _visible_rows(excerpt) < _visible_rows(block):
+                            field_block = len(parts), block
                     parts.append(excerpt)
                     remaining -= len(excerpt) + 1 - credit
                 if remaining < 100:
@@ -451,4 +509,9 @@ def build_source_context(
         parts[0] = discovery.render()
     if hint:
         parts.append(hint)
+    # 其他候选与补查提示已落位，字段只使用实际剩余的空间。
+    if field_block:
+        position, block = field_block
+        if len("\n".join(parts)) - len(parts[position]) + len(block) <= limit:
+            parts[position] = block
     return "\n".join(parts)

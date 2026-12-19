@@ -193,6 +193,102 @@ def test_handoff_reuses_coordinates_and_keeps_short_target_intact(tmp_path: Path
         assert "masked" not in changed and "return n" not in changed
 
 
+def test_manager_expands_only_complete_direct_caller_and_reserves_next_case(tmp_path: Path) -> None:
+    path = "workbench/context/shop.py"
+    sources = {
+        "workbench/context/cards.py": "def charge(n):\n    n += 1\n\n    return n\n",
+        path: "from .cards import charge as apply_fee\ndef sell(n):\n"
+        + "    n += 1\n" * 19
+        + "    return apply_fee(n)\n",
+        "tests/test_cards.py": (
+            "from workbench.context.cards import charge\ndef test_card(): assert charge(2) == 3"
+        ),
+    }
+    with (
+        retrieval_session("定位 charge 函数", "static"),
+        patch.object(retrieval_scope, "load_sources", return_value=sources),
+        patch.object(retrieval_scope, "log_event"),
+    ):
+        full = build_source_context(tmp_path, "document", role=Role.PROJECT_MANAGER)
+        assert "caller workbench/context/shop.py:sell L2-22" in full
+        assert full.count("n += 1") == 20 and "22:     return apply_fee(n)" in full
+        assert "省略 L" not in full and "read_batch" not in full and len(full) <= 1800
+        limited = build_source_context(tmp_path, "document", role=Role.PROJECT_MANAGER, limit=840)
+        assert "省略 L" in limited and "22:     return apply_fee(n)" in limited
+        assert "assert charge(2)" in limited and len(limited) <= 840
+        original = sources[path]
+        sources[path] = original.replace(
+            "return apply_fee(n)", "api_key = n\n    return apply_fee(n)"
+        )
+        masked = build_source_context(tmp_path, "document", role=Role.PROJECT_MANAGER)
+        assert "api_key" not in masked and "23:     return apply_fee(n)" in masked
+        assert masked.count("n += 1") == 1 and "省略 L" in masked
+        sources[path] = original.replace("apply_fee(n)", "apply_fee")
+        reference = build_source_context(tmp_path, "document", role=Role.PROJECT_MANAGER)
+        assert "def sell(n)" in reference and "省略 L" in reference
+        assert "return apply_fee(n)" not in reference
+
+
+def test_planning_keeps_short_field_block_without_claiming_complete_class(tmp_path: Path) -> None:
+    path = "workbench/context/quote.py"
+    fields = "".join(f"    amount_{i}: int = 0\n" for i in range(10))
+    code = (
+        "@model\nclass Quote:\n" + fields + "    tax: int = (\n        123\n    )\n"
+        "    def validate(self):\n        raise ValueError('private')\n"
+    )
+    sources = {
+        path: code,
+        "workbench/context/cart.py": "from .quote import Quote\ndef sell(): return Quote()",
+        "tests/test_q.py": (
+            "from workbench.context.quote import Quote\ndef test_quote(): assert Quote()"
+        ),
+    }
+    with (
+        retrieval_session("定位 Quote 类", "static"),
+        patch.object(retrieval_scope, "load_sources", return_value=sources),
+        patch.object(retrieval_scope, "log_event"),
+    ):
+
+        def plan(limit: int = 1800) -> str:
+            return build_source_context(
+                tmp_path, "document", role=Role.PROJECT_MANAGER, limit=limit
+            )
+
+        text = plan()
+        assert "13:     tax: int = (\n14:         123\n15:     )\n… 省略 L16-17" in text
+        assert "read_batch" in text and "private" not in text and "validate" not in text
+        assert "return Quote()" in text and "assert Quote()" in text and len(text) <= 1800
+        small = plan(760)
+        assert "14:         123" not in small and len(small) <= 760
+        for unsafe in ("# hidden", "'private'", "12345678", "api_key = 0"):
+            sources[path] = code.replace("amount_0: int = 0", "amount_0: int = 0\n    " + unsafe)
+            limited = plan()
+            assert unsafe not in limited and "tax: int" not in limited
+
+
+@pytest.mark.parametrize("method_fits", [True, False])
+def test_planning_never_spends_extra_budget_on_empty_lines_alone(
+    tmp_path: Path, method_fits: bool
+) -> None:
+    method = "    def settle(self):" if method_fits else "    def settle(self, flag='hidden'):"
+    sources = {
+        "workbench/context/quote.py": (
+            "class Quote:\n    price: int\n"
+            + "\n" * 12
+            + f"    tax: int\n{method}\n        return 'hidden'\n"
+        )
+    }
+    with (
+        retrieval_session("定位 Quote 类", "static"),
+        patch.object(retrieval_scope, "load_sources", return_value=sources),
+        patch.object(retrieval_scope, "log_event"),
+    ):
+        text = build_source_context(tmp_path, "document", role=Role.PROJECT_MANAGER)
+    assert "15:     tax: int" in text and "… 省略 L3-14" in text
+    assert ("16:     def settle(self):" in text) == method_fits
+    assert "hidden" not in text and "read_batch" in text
+
+
 def test_long_caller_shows_bound_call_instead_of_return_annotation(tmp_path: Path) -> None:
     path = "workbench/context/shop.py"
     sources = {

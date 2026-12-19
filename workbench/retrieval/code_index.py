@@ -22,6 +22,8 @@ class Symbol:
     call_lines: tuple[tuple[str, int], ...] = ()
     # 对象或类型的成员调用可定位序列化等操作，但不算作对类型的直接调用。
     member_lines: tuple[tuple[str, int], ...] = ()
+    # 类体开头连续的带注解字段。只存原文件末行，不保存字段值。
+    fields_end: int | None = None
 
     def call_line(self, target: str) -> int | None:
         """优先取直接调用，缺少直接调用时取已绑定的成员操作。"""
@@ -154,6 +156,16 @@ def _references(
     return refs, calls
 
 
+def _leading_fields_end(node: ast.ClassDef) -> int | None:
+    end = None
+    for stmt in node.body:
+        if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
+            # 不能将同一行分号后的其他语句计入字段区。
+            return None if stmt.lineno == end else end
+        end = stmt.end_lineno
+    return end
+
+
 def parse_symbols(
     path: str,
     source: str,
@@ -208,6 +220,7 @@ def parse_symbols(
                 frozenset(calls.keys() & refs),
                 tuple((name, line) for name, line in calls.items() if name in refs),
                 tuple(members.items()),
+                _leading_fields_end(node) if isinstance(node, ast.ClassDef) else None,
             )
         return used
 

@@ -64,6 +64,47 @@ def test_edit_restriction_does_not_prevent_authorized_read(repo: Path) -> None:
         assert "return adjust(value)" in build_source_context(repo, "task")
 
 
+@pytest.mark.parametrize(
+    ("phase", "role", "complete"),
+    [
+        ("document", Role.PROJECT_MANAGER, True),
+        ("task", Role.BACKEND_DEVELOPER, True),
+        ("repair", Role.FRONTEND_DEVELOPER, True),
+        ("test", Role.TEST_ENGINEER, False),
+        ("review", Role.CODE_REVIEWER, False),
+        ("task", None, False),
+    ],
+)
+def test_safe_blank_lines_keep_coordinates_only_for_planning_and_development(
+    repo: Path, phase: str, role: Role | None, complete: bool
+) -> None:
+    (repo / _PATH).write_text(
+        "def calculate_total(value):\n    value += 1\n\n    \n    return value\n", encoding="utf8"
+    )
+    with retrieval_session(_QUERY, "static"):
+        assert code_guidance(repo, phase)
+        text = build_source_context(
+            repo, phase, role=role, locations=(f"{_PATH}:calculate_total@99",)
+        )
+    assert "5:     return value" in text
+    assert ("3: \n4:     \n5:" in text) == complete
+    assert ("省略 L3-4" in text) != complete
+    assert ("read_batch" in text) != complete
+
+
+@pytest.mark.parametrize("line", ["# private", "s = 'private'", "n = 12345678", "api_key = value"])
+def test_blank_lines_cannot_make_filtered_excerpts_complete(repo: Path, line: str) -> None:
+    (repo / _PATH).write_text(
+        f"def calculate_total(value):\n\n    {line}\n    return value\n", encoding="utf8"
+    )
+    with retrieval_session(_QUERY, "static"):
+        assert code_guidance(repo, "task")
+        text = build_source_context(
+            repo, "task", role=Role.BACKEND_DEVELOPER, locations=(f"{_PATH}:calculate_total",)
+        )
+    assert line not in text and "省略 L2-3" in text and "read_batch读1" in text
+
+
 def test_changed_body_is_visible_across_roles_within_original_budget(repo: Path) -> None:
     source = repo / _PATH
     head = "def calculate_total(value):\n" + "    value += 1\n" * 140

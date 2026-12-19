@@ -75,8 +75,9 @@ def _tool_rules(
     can_verify_python = _can_use_managed_tests(role, standard_tools)
     if can_write and can_verify_python:
         instructions += (
-            "需全部四项时用 verify_python(path,tests)，仅需部分时用单项。"
-            "同类目标合并到一次调用的 path 数组，最多8项。需隔离的分开。"
+            "需四项合用 verify_python，path 传 .py，tests 传 tests/ 下的 test_*.py"
+            "（可带 ::函数或 ::类::方法），各1至8项。"
+            "单跑 Ruff、mypy 或 pytest 时同类合到一次调用的 path 数组（≤8），需隔离则分开。"
         )
     if os.name == "nt" and can_write and not warm:
         if not can_verify_python and role is not Role.FRONTEND_DEVELOPER:
@@ -161,9 +162,10 @@ def _evidence_rules(role: Role, phase: str | None, standard_tools: bool) -> str:
     if phase not in ("document", "task", "repair", "test", "review"):
         return ""
     if phase == "document":
+        batch = "兼查原文和引用时合用 inspect_code。" if standard_tools else ""
         return (
             "按目标定义和调用关系评估影响。仅合并补查可能改变范围、分工、可行性或验收的缺口。"
-            "证据足够即返回，不为实现细节或填满定位追加查询。"
+            f"{batch}证据足够即返回，不为实现细节或填满定位追加查询。"
         )
     if role is Role.TEST_ENGINEER and phase == "task":
         return "仅核对本项测试目标和验收条件。"
@@ -189,10 +191,9 @@ def _evidence_rules(role: Role, phase: str | None, standard_tools: bool) -> str:
                 "未跟踪文件逐个用 read_batch 单传完整路径核查全文，无法补齐时报 blocked。"
                 "verification 仅是本轮测试记录，独立核查覆盖。"
                 "同轮核对差异和已知独立缺口，多词合搜，兼读用 inspect_code。"
-                "依赖新结果或超限时再分批。"
             )
         if role in DEVELOPERS:
-            instructions += "补丁前核实改动处原文、接口和依赖，勿拼接省略片段。"
+            instructions += "补丁前核实改动处原文、接口、依赖和用例，勿拼接省略片段。"
         elif phase in ("test", "review"):
             instructions += "若有快照变动摘要，仅供定位。须独立核对 Git 差异及未跟踪测试。"
             instructions += (
@@ -208,7 +209,7 @@ def _evidence_rules(role: Role, phase: str | None, standard_tools: bool) -> str:
     if role in DEVELOPERS:
         instructions += "修改、验证分开。"
         if standard_tools:
-            instructions += "修改用原生补丁。"
+            instructions += "修改用原生补丁，能共同验收则合并。"
     return instructions
 
 

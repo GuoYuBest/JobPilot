@@ -17,7 +17,7 @@ from workbench.retrieval.code_index import Symbol, parse_symbols
 
 from . import tool_cache
 from .read_pages import truncate_file, truncate_search
-from .tool_reply import BATCH_LIMIT
+from .tool_reply import BATCH_LIMIT, TRUNCATION_MARKER
 from .tool_scope import (
     SECRET_LINE,
     ToolError,
@@ -833,7 +833,7 @@ def inspect_code(
 
 
 def _compact_expansion(rows: list[str], sections: Sequence[str | ToolError | _Selection]) -> None:
-    """预算分配后只移除另段原样交付的邻行。命中行和截断段均不改动。"""
+    """只移除另段原样交付的邻行。命中行和截断段均不改动。"""
     if not rows[0].startswith("[1 ok]\n"):
         return
     label, path, *lines = rows[0].split("\n")
@@ -857,7 +857,7 @@ def _compact_expansion(rows: list[str], sections: Sequence[str | ToolError | _Se
 
 
 def _compact_numbered(rows: list[str], numbered: dict[int, str]) -> None:
-    """预算分配后，仅引用同文件前段中完整出现的连续行，保留每项的状态和原行号。"""
+    """仅引用同文件前段中完整出现的连续行，保留每项的状态和原行号。"""
     for i, path in numbered.items():
         label, _, text = rows[i - 1].partition("\n")
         if label != f"[{i} ok]" or "[redacted]" in text or SECRET_LINE.search(text):
@@ -877,6 +877,19 @@ def _compact_numbered(rows: list[str], numbered: dict[int, str]) -> None:
                 if len(summary) < len(text):
                     rows[i - 1] = f"{label}\n{summary}"
                 break
+
+
+def _join_sections(
+    rows: list[str],
+    sections: Sequence[str | ToolError | _Selection],
+    numbered: dict[int, str],
+    auto_read: bool,
+) -> str:
+    if numbered:
+        _compact_numbered(rows, numbered)
+    if auto_read:
+        _compact_expansion(rows, sections)
+    return "\n".join(rows)
 
 
 def format_sections(
@@ -910,6 +923,26 @@ def format_sections(
 
     # 先扣错误、空项和项间换行。按长度分配，按原序写回。
     remaining = limit - sum(map(len, rows)) - (len(rows) - 1)
+    # 相互覆盖的长段若先分页，双方都可能丢失可引用的原文。只接受整批无损交付，
+    # 否则用未改动的原段分页，避免生成无效缺口或把截断项当成引用依据。
+    if (
+        not first_error
+        and (auto_read or len(numbered) > len(set(numbered.values())))
+        and sum(len(text) + len(f"[{i} ok]\n") for i, text in matches) > remaining
+        and all(
+            len(text) <= (2 * limit if auto_read and i == 1 else limit)
+            and not TRUNCATION_MARKER.search(text)
+            and "[redacted]" not in text
+            and redact_source(text) == text
+            for i, text in matches
+        )
+    ):
+        complete = rows.copy()
+        for i, text in matches:
+            complete[i - 1] = f"[{i} ok]\n{text}"
+        result = _join_sections(complete, sections, numbered, auto_read)
+        if len(result) <= limit:
+            return result
     matches.sort(key=lambda pair: len(pair[1]))
     # 短段略超均额时优先给足，后续更长项仍至少保留初始均额的 3/4。
     minimum = remaining * 3 // (4 * max(len(matches), 1))
@@ -948,11 +981,7 @@ def format_sections(
             text = safe
         rows[i - 1] = label + text
         remaining -= len(rows[i - 1])
-    if numbered:
-        _compact_numbered(rows, numbered)
-    if auto_read:
-        _compact_expansion(rows, sections)
-    result = "\n".join(rows)
+    result = _join_sections(rows, sections, numbered, auto_read)
     if first_error:
         raise ToolError(first_error, result)
     return result if matches else ""

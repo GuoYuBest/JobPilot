@@ -121,6 +121,57 @@ def test_auto_read_removes_only_visible_neighbors_across_selections(root: Path) 
     assert empty.startswith("[1 empty]\n[2 ok]")
 
 
+@pytest.mark.parametrize("search", [True, False])
+def test_overlapping_batch_fits_before_paging(root: Path, search: bool) -> None:
+    source = "def total(value):\n" + "    value += 1\n" * 260 + "    return value\n"
+    (root / _MODEL).write_text(source, encoding="utf8")
+    name = "inspect_code" if search else "read_batch"
+    args = (
+        {"query": "total", "items": [_MODEL + ":total"], "auto_read": True}
+        if search
+        else {"items": [_MODEL + ":total", _MODEL + ":2-240"]}
+    )
+    with capture_pages() as pages:
+        body = decode_reply(name, agent_tools._execute(root, False, name, args))
+    assert body.status == "ok" and not body.truncated and not pages
+    assert len(body.text) <= 8000 and body.text.count("value += 1") == 260
+    assert tools.read_symbol(root, _MODEL, "total") in body.text
+    if search:
+        assert f"[1 ok]\n{_MODEL}:\n1: def total(value):" in body.text
+        assert f"{_API}:1: from .models import total as compute" in body.text
+        assert "[2 ok]\n1: def total(value):" in body.text
+    else:
+        assert body.text.endswith("[2 ok]\nL2-240 见[1]")
+
+
+def test_over_budget_batch_cannot_borrow_another_files_lines(root: Path) -> None:
+    code = "def total(value):\n" + "    value += 1\n" * 260 + "    return value\n"
+    for path in (_MODEL, _API):
+        (root / path).write_text(code, encoding="utf8")
+    with capture_pages() as pages:
+        result = tools.read_batch(root, [_MODEL + ":total", _API + ":2-240"])
+    assert "见[1]" not in result and {p.section for p in pages} == {1, 2}
+    with capture_pages() as pages:
+        result = tools.inspect_code(root, "total", [_API + ":total"], path=_MODEL, auto_read=True)
+    assert "2-     value += 1" in result and {p.section for p in pages} == {1, 2}
+
+
+def test_overlapping_batch_falls_back_for_masked_or_incomplete_evidence(root: Path) -> None:
+    file = root / _MODEL
+    code = "def total(value):\n" + "    value += 1\n" * 330 + "    return value\n"
+    file.write_text(code + "api_key = 'FAKE_EXAMPLE'\n", encoding="utf8")
+    with capture_pages() as pages:
+        result = tools.inspect_code(root, "total", [_MODEL], auto_read=True)
+    assert "FAKE_EXAMPLE" not in result and "[redacted]" in result
+    assert "2-     value += 1" in result and {p.section for p in pages} == {1, 2}
+    with pytest.raises(ToolError) as failed:
+        tools.read_batch(root, [_MODEL + ":total", _MODEL + ":2-240", "../denied.py"])
+    assert "[3 error=invalid_path]" in failed.value.detail and "见[1]" not in failed.value.detail
+    with capture_pages() as pages:
+        result = tools.read_batch(root, [_MODEL + ":missing", _MODEL + ":total", _MODEL + ":2-240"])
+    assert not pages and result.startswith("[1 empty]\n[2 ok]") and result.endswith("见[2]")
+
+
 def test_auto_read_truncated_and_redacted_selections_cannot_hide_neighbors(root: Path) -> None:
     (root / _MODEL).write_text(
         "# padding\n" * 1000 + "def total():\n    return 7\n" + "# after\n" * 1000,

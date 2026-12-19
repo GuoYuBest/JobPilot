@@ -26,6 +26,19 @@ def test_source_ranges_and_cards_never_require_imports() -> None:
         parse_symbols("pkg/x.py", "def broken(")
 
 
+def test_leading_fields_exclude_method_locals_and_shared_statement_lines() -> None:
+    code = (
+        "@decorate\nclass Invoice:\n    total: int = (\n        1\n    )\n"
+        "    def settle(self):\n        tax: int = 2\n"
+        "class Mixed:\n    amount: int = 1; save()\n    tax: int = 2\n"
+        "class Late:\n    prepare()\n    amount: int = 1\n"
+    )
+    rows = parse_symbols("pkg/x.py", code)
+    assert rows["pkg/x.py:Invoice"].fields_end == 5
+    for name in ("Invoice.settle", "Mixed", "Late"):
+        assert rows[f"pkg/x.py:{name}"].fields_end is None
+
+
 def test_imports_owners_and_direct_references() -> None:
     rows = parse_symbols(
         "pkg/tasks/job.py",

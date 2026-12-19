@@ -699,6 +699,8 @@ def test_workbench_native_tools_are_scoped_to_roles(
             "分范围用 paired=true",
             "需要邻行才加 context_lines=2",
             "本轮已核实且未变的内容和状态勿重复查",
+            "已知独立读查在同次 functions.exec 发出并等齐结果",
+            "依赖新结果或超限再分批",
         ):
             assert (hint in prompt) is active
         assert ("勿换序重发整组" in prompt) is active
@@ -712,6 +714,9 @@ def test_workbench_native_tools_are_scoped_to_roles(
             role is Role.PROJECT_MANAGER and not planning_only
         )
         assert ("仅合并补查可能改变范围" in prompt) == (
+            role is Role.PROJECT_MANAGER and not planning_only
+        )
+        assert ("原文和引用时合用 inspect_code" in prompt) == (
             role is Role.PROJECT_MANAGER and not planning_only
         )
         assert ("补丁前核实改动处原文" in prompt) == (role is Role.BACKEND_DEVELOPER)
@@ -874,12 +879,14 @@ def test_swe_warmup_precedes_planning_and_excludes_private_messages(
     common = WORKBENCH_RULES[COMMON_RULES] if is_compact else COMMON_RULES
     assert common in shared and CODE_QUALITY_RULES in shared
     assert {c.kwargs["events"].role for c in cli.call_args_list[1:]} == set(Role)
-    for call in cli.call_args_list[1:]:
+    assert "已知独立读查在同次 functions.exec" in shared
+    for index, call in enumerate(cli.call_args_list[1:]):
         text = call.kwargs["prompt"].decode()
         assert call.kwargs["shared"] == shared and text.startswith(shared)
         assert text.count(common) == text.count(CODE_QUALITY_RULES) == 1
         assert text.count("直接返回一份完整 JSON") == text.count("传 next_reads 编号") == 1
         assert "只补必要缺口" in shared and "单传 next_reads 编号" in shared
+        assert ("原文和引用时合用 inspect_code" in text) == (index == 0)
         assert ("多词合搜，兼读用 inspect_code" in text) == (
             call.kwargs["events"].role is Role.CODE_REVIEWER
         )
