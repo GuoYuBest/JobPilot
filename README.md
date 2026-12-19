@@ -10,7 +10,7 @@ JobPilot 是面向个人求职者的 Web 项目。前端使用 TypeScript，后�
 
 [workbench/](workbench/README.md) 提供五个 [LangChain 开发 Agent](workbench/agents/README.md)。[开发入口](workbench/workflow/README.md)复用本机已登录的 Codex CLI，先[识别意图](workbench/workflow/intent/README.md)，再由匹配的角色调用 Codex。模型默认跟随本机设置，开发配置与求职业务模型分开。
 
-工作台建设期间，所有项目开发由 Codex 直接完成，原生子 Agent 按需协作。[自动分派](backend/config/README.md#开发专用-codex)已关闭。工作台完成后按用户指示切换，详见[项目规则](AGENTS.md#开发-agent-入口)。
+工作台建设期间，所有项目开发由 Codex 直接完成，原生子 Agent 按[协作流程](.agents/README.md)核对需求、预审方案、实施和验收。[自动分派](backend/config/README.md#开发专用-codex)已关闭。工作台完成后按用户指示切换，详见[项目规则](AGENTS.md#开发-agent-入口)。
 
 [Agent 监测台](workbench/monitor/README.md)提供本地 Web 页面，能查看意图识别、角色创建与复用、Codex 工具调用及最终结果。服务支持在[原任务下补充、确认及取消](workbench/monitor/backend/README.md#原任务人工决策)。按说明首次构建后，运行 `uv run --locked python -m workbench.monitor`，访问 [127.0.0.1:8765](http://127.0.0.1:8765/)。
 

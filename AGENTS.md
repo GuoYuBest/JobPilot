@@ -1,6 +1,6 @@
 # JobPilot 项目规则
 
-本文件统一维护 JobPilot 全项目规则。开发前须阅读并遵守所涉模块的架构与安全约束，工作台见[工作台架构](workbench/ARCHITECTURE.md)，其余模块见[系统架构](ARCHITECTURE.md)，跨模块时两者均适用。另须先读目标目录的 `README.md` 和相关[验收场景](tests/acceptance.md)。缺少材料时说明影响，不得声称已检查。
+仅 Codex 直接开发须先读[协作流程](.agents/README.md)，工作台角色不适用。开发前须读并遵守[工作台](workbench/ARCHITECTURE.md)或[其余模块](ARCHITECTURE.md)的架构和安全约束，跨模块两者均读。先读目标目录 README.md 和相关[验收场景](tests/acceptance.md)。材料缺失须说明影响，不得声称已检查。
 
 ## 技术栈与职责
 
