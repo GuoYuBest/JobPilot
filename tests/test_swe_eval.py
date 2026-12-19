@@ -24,7 +24,8 @@ from workbench.models.codex_workspace import (
 )
 from workbench.monitor.backend.swe_api import read_swe, read_swe_history
 from workbench.retrieval.project_ranking import retrieval_session
-from workbench.tools import retrieval_scope
+from workbench.tools import agent_tools, retrieval_scope, search_delivery
+from workbench.tools.tool_reply import decode_reply
 from workbench.workflow.entry import ChatRequest, DevelopmentTask
 from workbench.workflow.intent import RouteResult
 from workbench.workflow.task_decisions import get_decision_actions
@@ -256,6 +257,46 @@ def prepared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         folder.mkdir()
         swe_eval.calibrate(folder, _MODEL)
     return folder
+
+
+def test_runtime_search_checks_the_request_but_ranks_the_whole_prompt(prepared: Path) -> None:
+    target = _TASK.production_paths[0]
+    other = "workbench/tools/other.py"
+    original = agent_tools._result(
+        f"{target}:1: class Run:\n{other}:2: Run()" + "x" * 2600, name="search_code"
+    )
+
+    def respond(text: str, *, execute: bool) -> RouteResult:
+        root = evaluation_root()
+        assert root and text == _TASK.prompt and execute
+        assert retrieval_scope.resolve_discovery_query(root.parent, text) is None
+        assert retrieval_scope.resolve_discovery_query(root, "定位 Run 类") is None
+        assert retrieval_scope.resolve_discovery_query(root, text) == (text, [target])
+        replies = [original]
+        with retrieval_session(text, "gemma_code"):
+            search_delivery.filter_search_results(
+                root,
+                Role.BACKEND_DEVELOPER,
+                [("search_code", {"query": "Run"})],
+                replies,
+                lambda: None,
+            )
+            assert decode_reply("search_code", replies[0]).truncated
+            assert select.call_args.args[0] == text
+        return RouteResult(status="error", message="模拟结束")
+
+    with (
+        patch.object(swe_trial, "run_development", side_effect=respond) as run,
+        patch.object(retrieval_scope, "_catalog", return_value=[target, other]),
+        patch.object(search_delivery, "select_candidates", return_value=(1,)) as select,
+    ):
+        swe_trial.attempt(
+            _TASK, _BASE, _MODEL, "platform", prepared / "JP-001-platform", runtime_policy=True
+        )
+        run.assert_called_once()
+        select.assert_called_once()
+    assert retrieval_scope.resolve_discovery_query(prepared, "定位 Run 类") == ("定位 Run 类", [])
+    assert retrieval_scope.resolve_discovery_query(prepared, _TASK.prompt) is None
 
 
 def test_platform_search_uses_public_fields_only_in_the_current_copy(prepared: Path) -> None:

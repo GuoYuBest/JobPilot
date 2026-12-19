@@ -320,6 +320,39 @@ def test_no_scope_expansion(text: str, tmp_path: Path) -> None:
         assert not build_source_context(tmp_path, "task", role=_ROLE)
 
 
+@pytest.mark.parametrize("limit", ["仅修改", "只改", "生产改动限于"])
+def test_edit_limits_keep_original_query_and_paths(tmp_path: Path, limit: str) -> None:
+    path = "workbench/tools/orders.py"
+    text = f"定位订单校验。{limit} {path}。数量只接受正整数。不得改已有测试、依赖、配置或其他源码。"
+    assert retrieval_scope.resolve_discovery_query(tmp_path, text) == (text, [path])
+
+
+@pytest.mark.parametrize(
+    "limit",
+    [
+        "仅修改 workbench/tools/a.py，禁止读取测试",
+        "仅修改 workbench/tools/a.py 并只看该文件",
+        "只改 ../workbench/tools/a.py",
+        "仅修改 workbench/tools/a.py 和 README.md",
+        "仅修改 workbench/tools/a.py。不要贴出源码。",
+        "不得改已有测试、配置或读取源码",
+        "不得修改代码，或查看配置",
+        "禁止修改代码\n或查看测试",
+        "禁止修改代码；或读取源码",
+        "只改 workbench/tools/a.py\n及读取配置",
+        "禁止修改代码\n或把原文贴给我",
+        "禁止修改代码。或查看测试",
+        "只改 workbench/tools/a.py。并读取配置",
+        "只接受正整数并禁止查看源码",
+        "只读取 workbench/tools/a.py",
+        "只在 workbench/tools/a.py 查找",
+    ],
+)
+def test_read_limits_still_block_discovery(tmp_path: Path, limit: str) -> None:
+    text = f"检查 workbench/tools/orders.py。{limit}。"
+    assert retrieval_scope.resolve_discovery_query(tmp_path, text) is None
+
+
 def test_method_is_not_a_file() -> None:
     assert can_discover("检查 Card.pay 方法")
     assert not can_discover("检查 card.py 的 pay 方法")

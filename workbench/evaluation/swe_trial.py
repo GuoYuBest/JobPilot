@@ -33,7 +33,7 @@ from workbench.models.swe_driver import fork_session, run_metered
 from workbench.monitor.backend.event_feed import iter_history
 from workbench.monitor.backend.swe_api import CacheCall, Outcome, Stage, ToolCounts
 from workbench.tools.file_snapshot import read_snapshot
-from workbench.tools.retrieval_scope import public_task_scope
+from workbench.tools.retrieval_scope import public_task_scope, runtime_task_scope
 from workbench.tools.tool_cache import measure_overlap
 from workbench.workflow.delivery import delivery_gap
 from workbench.workflow.entry import ChatRequest, _run_development, run_development
@@ -421,7 +421,8 @@ def _collect(
                 if resume_access:
                     reply = _resume_access(task, root, *resume_access)
                 elif result.runtime_policy:
-                    reply = run_development(task.prompt, execute=True)
+                    with runtime_task_scope(root, task.prompt, task.change_request):
+                        reply = run_development(task.prompt, execute=True)
                 else:
                     with public_task_scope(
                         root, task.prompt, task.requirement, task.production_paths

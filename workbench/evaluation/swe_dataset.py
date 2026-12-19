@@ -49,14 +49,17 @@ class Task:
     def prompt(self) -> str:
         return self.build_prompt(native_agents=False)
 
+    @property
+    def change_request(self) -> str:
+        """完整需求和生产改动范围，不含宿主执行说明。"""
+        return self.requirement + " 生产改动限于 " + "、".join(self.production_paths) + "。"
+
     def build_prompt(self, *, native_agents: bool) -> str:
         delegation = "" if native_agents else "、调用其他代理"
         return (
             "请实际完成以下 JobPilot 后端代码修改并验证。仅在当前独立代码副本内操作。"
-            + self.requirement
-            + " 生产改动限于 "
-            + "、".join(self.production_paths)
-            + "。可新增独立测试及更新相关目录 README.md。不得改已有测试、依赖、配置或其他源码。"
+            + self.change_request
+            + "可新增独立测试及更新相关目录 README.md。不得改已有测试、依赖、配置或其他源码。"
             "只执行本地离线验证，使用已同步的 .venv，限定相关测试即可。"
             f"不要启动服务、访问工作区外的项目或历史{delegation}、提交或推送。"
             "本轮仅交付代码补丁，由外部独立验收。"

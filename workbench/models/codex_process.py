@@ -15,7 +15,7 @@ from workbench.logger.swe_usage import TurnMeter, start_meter
 from workbench.workflow.intent.task_state import MonitoringInterruptedError, UnconfirmedResultError
 from workbench.workflow.task_store import check_cancellation
 
-from .codex_workspace import build_child_environment, configured_codex_model, in_evaluation
+from .codex_workspace import build_child_environment, configured_codex_model, current_evaluation
 from .event_stream import read_event_stream
 from .execution_monitor import run_execution
 from .swe_driver import PlanningStep, run_metered
@@ -48,7 +48,8 @@ class CodexCall:
         role, phase = self.role, self.phase
         can_write, standard_tools = self.can_write, self.standard_tools
         is_summarizer = phase == "summary"
-        evaluation = in_evaluation()
+        workspace = current_evaluation()
+        evaluation = workspace is not None
         with TemporaryDirectory(prefix="jobpilot-codex-") as directory:
             output = Path(directory) / "reply.txt"
             if schema_text:
@@ -103,6 +104,11 @@ class CodexCall:
                         command,
                         standard_tools=standard_tools,
                         evaluation=evaluation,
+                        runtime_root=(
+                            workspace.root
+                            if workspace and workspace.runtime_policy and standard_tools
+                            else None
+                        ),
                         evaluation_effort=effort,
                         prompt=payload,
                         shared=shared,

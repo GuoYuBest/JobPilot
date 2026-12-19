@@ -2,7 +2,13 @@
 
 import re
 
-from workbench.retrieval.code_search import _LIST_HEADER, _NO_EXCERPTS, _READ_LIMIT, _RESTRICTED
+from workbench.retrieval.code_search import (
+    _EDIT_SCOPE,
+    _LIST_HEADER,
+    _NO_EXCERPTS,
+    _READ_LIMIT,
+    _RESTRICTED,
+)
 
 from .routes import route_mentions, strip_routes
 
@@ -13,6 +19,29 @@ _WORKBENCH_PATH = re.compile(
     r"(?:workbench/monitor/frontend/src/(?:[\w-]+/)*)?[\w.-]+\.tsx?|workbench/(?:\w+/)*\w+\.py",
     re.ASCII,
 )
+
+# 只移除明确的修改限定词。保留动词和路径，后续仍须核对路径的类型、数量与清单。
+_EDIT_PATHS = re.compile(
+    r"请?(?:(?:只|仅)(?:改动?|修改|编辑)|(?:生产)?(?:改动|修改)限于)"
+    rf"\s*({SOURCE_PATH.pattern}(?:\s*、\s*{SOURCE_PATH.pattern})*)",
+    re.ASCII | re.I,
+)
+_CONTINUATION = re.compile(r"。\s*(?:或|及|与|和|并|以及|同时|还|也|再|、)")
+
+
+def read_scope_probe(task: str) -> str:
+    """仅豁免独立成句的写入限制。换行、逗号和分号均可能连接受限动作。"""
+    if _CONTINUATION.search(task):
+        return task
+    sentences = task.split("。")
+    for index, sentence in enumerate(sentences):
+        clause = sentence.strip()
+        if _EDIT_SCOPE.fullmatch(clause):
+            sentences[index] = ""
+        elif match := _EDIT_PATHS.fullmatch(clause):
+            sentences[index] = "修改 " + match[1]
+    return "。".join(sentences)
+
 
 _CODE_TASK = re.compile(
     r"定位|查找|找出|实现|新增|增加|修复|修改|优化|重构|调试|校验|接口|调用方|定义|"

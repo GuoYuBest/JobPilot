@@ -10,11 +10,12 @@ from unittest.mock import ANY, Mock, call, patch
 
 import pytest
 
+from backend.config import DevelopmentSettings
 from workbench.agents import Role
 from workbench.logger import request_context
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_usage import TurnMeter, measure_trial, start_meter
-from workbench.models import swe_driver
+from workbench.models import codex_process, swe_driver
 from workbench.models.codex_workspace import codex_command, evaluation_workspace
 from workbench.models.native_usage import NativeUsage
 from workbench.models.swe_driver import PlanningStep, _Session, run_metered
@@ -503,11 +504,15 @@ def _reader(
         standard_tools=True,
         evaluation=evaluation,
     )
+    _start_reader(session, can_write)
+    return session
+
+
+def _start_reader(session: _Session, can_write: bool) -> None:
     session.receive(b'{"id":1,"result":{}}')
-    session.receive(json.dumps(dict(id=2, result=_handshake(root, can_write))).encode())
+    session.receive(json.dumps(dict(id=2, result=_handshake(session.cwd, can_write))).encode())
     session.receive(b'{"id":3,"result":{"turn":{"id":"r"}}}')
     session.pending = b""
-    return session
 
 
 def _read_once(session: _Session, path: str = "sample.py", **overrides: object) -> dict[str, Any]:
@@ -601,12 +606,94 @@ def test_search_delivery_rechecks_original_on_repeat_and_after_edit(name: str) -
             assert "lookup" not in str(usage)
 
 
+def _long_search_result() -> dict[str, object]:
+    text = "workbench/tools/a.py:1: lookup()\nworkbench/tools/b.py:1: lookup()" + "z" * 2800
+    return agent_tools._result(text, name="search_code")
+
+
+@pytest.mark.parametrize("mode", ["fixed", "runtime", "mismatch"])
+def test_only_runtime_workspace_filters_search_results(mode: str, tmp_path: Path) -> None:
+    name = "search_code"
+    args: dict[str, object] = {"query": "lookup"}
+    original = _long_search_result()
+
+    def exchange(_: object, session: _Session, *args_unused: object) -> None:
+        assert session.evaluation
+        _start_reader(session, False)
+        first = _invoke_once(session, name, args)
+        if mode == "runtime":
+            assert decode_reply(name, first).truncated
+        else:
+            assert first == original
+        assert _invoke_once(session, name, args) == original
+        session.reply = "ok"
+
+    with (
+        evaluation_workspace("gpt-test", runtime_policy=mode != "fixed") as root,
+        measure_trial(),
+        retrieval_session("定位查询函数", "gemma_code"),
+        patch.object(codex_process, "is_request_tracked", return_value=True),
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(swe_driver, "_open_child"),
+        patch.object(swe_driver, "_finish"),
+        patch.object(swe_driver, "_exchange", side_effect=exchange),
+        patch.object(search_delivery, "has_public_paths", return_value=True),
+        patch.object(search_delivery, "select_candidates", return_value=(1,)) as select,
+        patch.object(agent_tools, "call_read_batch", side_effect=lambda *_: [original]),
+        patch.object(swe_driver, "log_event") as log,
+    ):
+        command = codex_command("codex", False)[1]
+        if mode != "fixed":
+            command.extend(["--model", "gpt-test", "-c", 'model_reasoning_effort="low"'])
+        if mode == "mismatch":
+            root = tmp_path
+            command[command.index("--cd") + 1] = str(root)
+        if mode == "runtime":
+            # 仅处于运行策略副本中，未由宿主绑定筛选根目录的评测会话仍保留原回执。
+            unbound = _Session(
+                [*command, "-"],
+                root,
+                b"prompt",
+                CodexEvents(Role.PROJECT_MANAGER),
+                TurnMeter(),
+                standard_tools=True,
+            )
+            _start_reader(unbound, False)
+            assert _invoke_once(unbound, name, args) == original
+            select.assert_not_called()
+        caller = codex_process.CodexCall(
+            DevelopmentSettings(standard_tools=True),
+            "a" * 32,
+            root,
+            Role.PROJECT_MANAGER,
+            phase="document",
+            can_write=False,
+            standard_tools=True,
+            summarized=False,
+        )
+        assert (
+            caller.invoke(
+                command,
+                prompt="定位查询函数",
+                schema_text="",
+                shared="",
+                model="gpt-test",
+                effort="low",
+                parts=None,
+                metrics=None,
+            )
+            == "ok"
+        )
+        expected = ["retrieval.delivered", "retrieval.reread"] if mode == "runtime" else []
+        assert [c.args[0] for c in log.call_args_list] == expected
+        assert select.call_count == int(mode == "runtime")
+
+
 @pytest.mark.parametrize("echo", [True, False])
 def test_search_metrics_need_original_echo_before_new_query(echo: bool) -> None:
     name = "search_code"
     args: dict[str, object] = {"query": "lookup"}
-    text = "workbench/tools/a.py:1: lookup()\nworkbench/tools/b.py:1: lookup()" + "z" * 2800
-    original = agent_tools._result(text, name=name)
+    original = _long_search_result()
     with (
         evaluation_workspace("gpt-test") as root,
         retrieval_session("定位查询函数", "gemma_code"),

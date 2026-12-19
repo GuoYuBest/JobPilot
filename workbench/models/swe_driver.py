@@ -74,6 +74,7 @@ class _Session:
         *,
         standard_tools: bool = False,
         evaluation: bool = True,
+        runtime_root: Path | None = None,
         evaluation_effort: str | None = "low",
         is_parent: bool = False,
     ) -> None:
@@ -103,6 +104,7 @@ class _Session:
                 raise ValueError("不支持的 SWE 参数")
         self.cwd = cwd
         self.evaluation = evaluation
+        self.can_filter_search = standard_tools is True and (not evaluation or runtime_root == cwd)
         self.model = options.get("--model")
         if evaluation and not self.model:
             raise ValueError("评测必须指定模型")
@@ -652,7 +654,7 @@ class _Session:
         for (name, _), reply in zip(calls, results, strict=True):
             _check_tool_outcome(name, reply)
         self._guard_tools()
-        if not self.evaluation and isinstance(self.events.role, Role):
+        if self.can_filter_search and isinstance(self.events.role, Role):
             originals: tuple[_Object, ...] = tuple(results)
             filter_search_results(self.cwd, self.events.role, calls, results, self._guard_tools)
             for key, original, result in zip(batch, originals, results, strict=True):
@@ -964,6 +966,7 @@ def run_metered(
     planning: PlanningStep | None = None,
     standard_tools: bool = False,
     evaluation: bool = True,
+    runtime_root: Path | None = None,
     evaluation_effort: str | None = "low",
 ) -> None:
     """单次发送。仅只读需求分析可将已完成的临时线程交给同请求的计划拆分。"""
@@ -977,6 +980,7 @@ def run_metered(
             shared,
             standard_tools=standard_tools,
             evaluation=evaluation,
+            runtime_root=runtime_root,
             evaluation_effort=evaluation_effort,
         )
         plans = _PLANS.get() if evaluation else None

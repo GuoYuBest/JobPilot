@@ -18,7 +18,7 @@ from workbench.retrieval.code_search import _SOURCE as _ROLE_SOURCE
 from workbench.retrieval.code_search import _overlap
 from workbench.retrieval.index import is_test_case
 from workbench.retrieval.project_ranking import _scope
-from workbench.retrieval.query import SOURCE_PATH, can_discover
+from workbench.retrieval.query import SOURCE_PATH, can_discover, read_scope_probe
 from workbench.retrieval.search import hybrid_file_candidates
 from workbench.tools.file_snapshot import read_snapshot
 
@@ -34,10 +34,28 @@ class _PublicTask:
 
 
 _public_task: ContextVar[_PublicTask | None] = ContextVar("public_task", default=None)
-# 固定题面中的字段类型约束，只匹配到类型名。并列的限制仍交给范围检查。
+_runtime_task: ContextVar[tuple[Path, str, str] | None] = ContextVar("runtime_task", default=None)
+# 题面中的字段类型约束，只匹配到类型名。并列的限制仍交给范围检查。
 _VALUE_RULE = re.compile(
     r"(?:只|仅)接受(?:正整数|整数|浮点数|布尔值|字符串|数值)(?=[并且。，；,;\n]|$)"
 )
+
+
+@contextmanager
+def runtime_task_scope(root: Path, prompt: str, change_request: str) -> Iterator[None]:
+    """仅由可信宿主划出原文中的需求段，用于检查读限制，不替换检索任务。"""
+    if (
+        not change_request
+        or change_request not in prompt
+        or SOURCE_PATH.findall(change_request) != SOURCE_PATH.findall(prompt)
+        or _public_task.get() is not None
+    ):
+        raise ValueError("运行策略的需求段与题面不一致")
+    token = _runtime_task.set((root, prompt, change_request))
+    try:
+        yield
+    finally:
+        _runtime_task.reset(token)
 
 
 @contextmanager
@@ -123,8 +141,15 @@ def resolve_discovery_query(root: Path, text: str) -> tuple[str, list[str]] | No
         return None
     task = public.query if public else text
     paths = SOURCE_PATH.findall(task.replace("\\", "/"))
-    probe = _VALUE_RULE.sub(" ", task) if public and paths else task
-    if not can_discover(probe.replace("\\", "/") if paths else task, with_paths=bool(paths)):
+    runtime = _runtime_task.get()
+    if runtime and (public or runtime[:2] != (root, text)):
+        return None
+    probe = runtime[2] if runtime else task
+    if paths:
+        probe = _VALUE_RULE.sub(" ", probe.replace("\\", "/"))
+    if not public:
+        probe = read_scope_probe(probe)
+    if not can_discover(probe, with_paths=bool(paths)):
         return None
     return task, paths
 
