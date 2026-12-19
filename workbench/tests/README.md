@@ -10,6 +10,6 @@
 - [静态分析](test_search.py)核对同名、导入别名、直接调用、普通引用与测试预算。
 - [检索与接入](test_retriever.py)覆盖授权清单、范围限制、失败降级、快照变化和原角色补查。
 - [同名建议](test_candidate_cards.py)核对候选原词、主建议和备选坐标、歧义回退与多角色复用。
-- [本机调用](test_gemma.py)核对结构化响应、隔离与用量统计。[评测判分](test_retrieval_eval.py)验证标注、空题和坐标。
+- [本机调用](test_gemma.py)核对主定义与通用选择的提示隔离、单选、多选、空选、异常回退及用量统计。[评测判分](test_retrieval_eval.py)验证标注、空题和坐标。
 
 真实仓库的[检索对照](../evaluation/README.md)单独运行，pytest 不启动真实模型。

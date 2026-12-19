@@ -1,5 +1,6 @@
 """用模拟 LangChain 消息验证代码检索的本机模型边界与计量。"""
 
+import json
 from contextlib import nullcontext
 from unittest.mock import Mock
 
@@ -9,8 +10,14 @@ from langchain_core.messages import AIMessage
 from backend.config.settings import LlmSettings
 from workbench.models import query_features
 from workbench.models.gemma import GemmaSession
+from workbench.retrieval import CodeRetriever, RetrievalRequest
 
 _TASK = "找出旧答卷 Run 的保存位置"
+_STOCK = {
+    "stock.py": (
+        'def add(): "库存记录登记"\ndef check(): "库存记录核对"\ndef debit(): "库存记录扣除"'
+    )
+}
 _LOCAL = LlmSettings.model_validate(
     {"model": "gemma4:12b", "base_url": "http://127.0.0.1:11434", "num_ctx": 2048}
 )
@@ -82,3 +89,57 @@ def test_invalid_cards_unavailable_client_and_out_of_range_choice(client: Mock) 
         session.select(_TASK, ["Run"])
     assert (session.calls, session.failures, session.tokens) == (3, 3, None)
     assert client.invoke.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("task", "picks", "expected"),
+    [
+        ("哪个函数负责库存记录的新增？", "[1]", ["add"]),
+        ("找出库存记录的登记、核对和扣除函数", "[2,3,1]", ["check", "debit", "add"]),
+        ("查找库存记录的退款凭证", "[]", []),
+    ],
+)
+def test_definition_selection_isolates_task_and_keeps_valid_picks(
+    client: Mock, task: str, picks: str, expected: list[str]
+) -> None:
+    client.invoke.side_effect = [_reply("[]"), _reply(picks), _reply("[]"), _reply("[]")]
+    request = RetrievalRequest(
+        task=task, role="backend_developer", scope=tuple(_STOCK), use_gemma=True
+    )
+    result = CodeRetriever(_STOCK).retrieve(request)
+    assert result.model_calls == client.invoke.call_count == 2 and not result.model_failures
+    assert result.status == ("partial" if expected else "not_found")
+    assert [m.name for m in result.matches] == [f"stock.py:{name}" for name in expected]
+
+    system, data = client.invoke.call_args.args[0]
+    assert system.type == "system" and data.type == "human"
+    assert task not in system.text and "stock.py" not in system.text
+    payload = json.loads(data.text)
+    assert payload["task"] == task
+    cards = [row["symbol"] for row in payload["candidates"]]
+    assert len(cards) == 3
+    # 用相同任务和候选走默认选择和长搜索回执，只有主定义走专用系统提示。
+    GemmaSession().select(task, cards)
+    query_features.select_candidates(task, cards, for_search=True)
+    general, search = (call.args[0] for call in client.invoke.call_args_list[-2:])
+    assert general == search and general[1] == data and general[0].text != system.text
+
+
+@pytest.mark.parametrize("failure", [_reply("[1,4]"), _reply("[1,1]"), TimeoutError()])
+def test_bad_definition_selection_restores_whole_static_result(
+    client: Mock, failure: AIMessage | TimeoutError
+) -> None:
+    engine = CodeRetriever(_STOCK)
+    request = RetrievalRequest(
+        task="哪个函数负责库存记录的新增？", role="backend_developer", scope=tuple(_STOCK)
+    )
+    static = engine.retrieve(request)
+    assert len(static.matches) == 3
+    client.invoke.side_effect = [_reply("[]"), failure]
+    result = engine.retrieve(request.model_copy(update={"use_gemma": True}))
+    assert result.model_calls == client.invoke.call_count == 2 and result.model_failures == 1
+    assert (result.status, result.matches, result.missing) == (
+        static.status,
+        static.matches,
+        static.missing,
+    )

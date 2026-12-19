@@ -89,6 +89,7 @@ SWE 默认使用校准模型与固定低档。仅新工作台作答可显式选�
 
 - `keywords(task)` 复用 `extract_features`，将文档提词切换为代码检索提示词。允许返回 0 至 8 个中英文词或代码标识符，可补充英文词根。按大小写不敏感去重。包含路径、命令或格式非法的词时拒绝该次结果。
 - `select(task, cards)` 复用 `select_candidates`，从 1 至 8 份已授权的符号描述中选择最多 3 个互异编号，编号从 1 开始。空元组表示模型未选中。两种调用均用 LangChain `ChatPromptTemplate`、`BaseChatModel.invoke` 和 Pydantic 严格校验完整数组，失败抛出 `ValueError` 或 `RuntimeError`，不自动重试。
+- 全库普通主定义筛选使用 `select(task, cards, for_definitions=True)`。通用筛选关注值得核实的相关项，不能区分一个职责的多个步骤和多个独立目标。专用 LangChain 系统提示要求同时核对业务对象和操作，按独立目标选择，证据不足可空选。任务原话与候选作为 JSON 资料传入。沿用相同的编号约束、输入预算、客户端、计量和错误处理。同名建议、点名文件和工具回执筛选沿用通用提示。
 - `calls` 统计方法调用尝试，含校验失败。`failures` 统计抛出异常的次数。`tokens` 只累计已报告的输入和输出之和，包含无效答复。优先用 LangChain `AIMessage.usage_metadata`，缺少有效计数对时才读 Ollama `response_metadata`，不重复计量。未收到任何完整计数对时为 `None`，部分上报时只代表已知用量。沿用禁用外层回调的边界，只传出计数。
 
 调用方核实输出与任务的关联。检索词仅用于已授权范围内的匹配，模型不能决定权限、启动工具或修改任务状态。见[模拟测试](../tests/test_gemma.py)和[客户端隔离测试](../../tests/test_query_features.py)。

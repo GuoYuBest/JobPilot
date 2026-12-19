@@ -19,9 +19,8 @@ from workbench.tools.tool_scope import redact_source
 
 
 def select_definitions(session: GemmaSession, task: str, pool: list[Symbol]) -> list[Symbol]:
-    # 直接调用和测试另由索引扩展，模型只判断主定义。
-    focus = "只选直接实现任务目标的最小定义集合，单一目标只选一个。调用方和测试另查。\n"
-    return [pool[i - 1] for i in session.select(focus + task, build_candidate_cards(pool))]
+    ids = session.select(task, build_candidate_cards(pool), for_definitions=True)
+    return [pool[i - 1] for i in ids]
 
 
 _CARD_WORD = re.compile(r"[A-Za-z][A-Za-z0-9]+|[\u3400-\u9fff]{2,}")

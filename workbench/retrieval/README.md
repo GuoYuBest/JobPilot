@@ -85,8 +85,12 @@ print(result.status, result.matches, result.missing)
 
 见[模拟集成测试](../tests/test_retriever.py)、[角色提示验证](../../tests/test_development.py)和[真实仓库评测](../evaluation/README.md)。
 
+### 普通主定义的选择
+
+全库扩词后仍有多个无歧义候选时，[选择器](selector.py)复用 [Gemma 会话](../models/README.md#检索辅助)，不再将选择要求拼入用户任务。系统提示要求单目标优先只选直接实现，多项输入或处理步骤不自动算作多个目标。多目标仍可选至多三个，不按第一名强行截断。业务对象不符或证据不足可返回空数组。有效空选仍需角色补查，调用失败回退原静态结果。相关调用方与测试由索引另行扩展。见[模拟用例](../tests/test_gemma.py)。
+
 ### 同名定义的核实顺序
 
 开启辅助的全库预检索中，原话点名 2–3 处同名 Python 或 TypeScript 定义且预算放得下全部定义时，可由 [Gemma](selector.py) 建议先核实一处。遇到文件、限定名、路由、明确并列或要求保留全部、解析缺口、快照中存在重复限定名时保持静态结果。重复类可能隐藏同名成员，因此即使记录的重复项看似无关也跳过建议。复用[搜索筛选的列全判定](query.py)。跨语言时使用相同的已核准快照，带 HTTP 请求、路由绑定或含美元符号的限定名不参与。复用 AST、候选签名、直接调用编号、任务分词和敏感信息过滤。只附加与定义说明或正文重合的任务原词，每组至多两条，不发送整段说明和实现。匹配词也可能来自注释，不能证明语义一致。
 
-沿用 LangChain 提示、ChatOllama 及编号校验。另由宿主核对单选项有区别于其它候选的匹配词，空选、多选、证据不足或失败均保留静态结果，不重试。主建议记作 `definition`，其余同名坐标记作 `alternative`，与关联项去重。始终保留 `ambiguous`、`unique_definition` 和 `needs_codex`，不据此提供源片段或确定修改目标。点名文件、普通候选及关闭辅助的请求保持原输入。见[回归用例](../tests/test_candidate_cards.py)。
+沿用 LangChain 提示、ChatOllama 及编号校验。另由宿主核对单选项有区别于其它候选的匹配词，空选、多选、证据不足或失败均保留静态结果，不重试。主建议记作 `definition`，其余同名坐标记作 `alternative`，与关联项去重。始终保留 `ambiguous`、`unique_definition` 和 `needs_codex`，不据此提供源片段或确定修改目标。点名文件、普通候选及关闭辅助的请求不使用同名建议。见[回归用例](../tests/test_candidate_cards.py)。

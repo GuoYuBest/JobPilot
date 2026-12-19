@@ -33,7 +33,11 @@ class GemmaSession:
         with self._track_call():
             return extract_features(task, for_code=True, record_tokens=self._record_tokens)
 
-    def select(self, task: str, cards: list[str]) -> tuple[int, ...]:
+    def select(
+        self, task: str, cards: list[str], *, for_definitions: bool = False
+    ) -> tuple[int, ...]:
         """候选卡按传入顺序从 1 编号，空选为有效结果。"""
         with self._track_call():
-            return select_candidates(task, cards, record_tokens=self._record_tokens)
+            return select_candidates(
+                task, cards, record_tokens=self._record_tokens, for_definitions=for_definitions
+            )
