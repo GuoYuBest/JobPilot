@@ -102,3 +102,5 @@ LangChain 的提示缓存不管理角色权限和源码变化。[工具宿主](.
 - 预算或来源不满足要求时，[路由器](../workflow/intent/README.md#结果与边界)返回 `error` 和固定原因。验证见[模拟 CLI 测试](../../tests/test_development.py)，包含契约使输入恰好达到预算及超出 1 个估算 Token、只读摘要、取消、异常停机及多阶段追溯。
 
 [角色选材](context_compression.py)先保留任务、规则、历史和输出契约。复用 LangChain 的 get_buffer_string、count_tokens_approximately 按 XML 转义后的完整输入计量。优先容纳整批本轮变动，再按剩余额度检索定位，超限仅放弃可选材料。历史压缩后的输入不预读，不用摘要替换本轮任务。
+
+独测和审查在变动原文能完整送达时，才允许[源码摘录](source_context.py)引用同一消息内的变动段号。路径、文件快照、行号和正文均相同且引用更短时合并连续行。保留标题、独有行和缺口，不扩大核实范围。LangChain 的消息裁剪无法核实源码版本和回执段号，复用[沙箱分段](../models/role_reads.py)和[已核对的行区间](../tools/source_tools.py)。整批超限、截断、脱敏、读取失败或版本不符时不去重。见[回退与跨角色回归](../../tests/test_role_reads.py)。

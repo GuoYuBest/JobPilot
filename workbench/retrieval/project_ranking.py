@@ -59,6 +59,8 @@ _QUALITY_SCOPE = re.compile(
 )
 # 子任务行首的通过标准只约束本项。用户原话和“运行全部用例”等范围指令仍须完整核对。
 _TASK_CRITERION = re.compile(r"^(?:独立验证)?全部(?:用例通过|验收条件)", re.M)
+# 只用于主题冲突判断，仍参与原始章节排序。
+_GENERAL_CHECKS = {"版本", "核对", "类型", "状态", "通过", "失败", "重复", "全部", "成功", "python"}
 _SPLITTER = RecursiveCharacterTextSplitter(chunk_size=300, chunk_overlap=35)
 _scope: ContextVar["_Ranking | None"] = ContextVar("project_ranking", default=None)
 
@@ -251,6 +253,19 @@ def is_workbench_only() -> bool:
     return True
 
 
+def _matches_topic(term: str, topic: str, evidence: str) -> bool:
+    """连词加半个词、通用词加状态谓语都无法独立定题。仅在后文明确不同时排除。"""
+    if len(term) == 2 and term[0] in "和及与或":
+        pattern = rf"{term}([\u3400-\u9fff]?)"
+    elif term[:2] in _GENERAL_CHECKS and term[2:] in {"保持", "维持", "仍为", "变为"}:
+        pattern = rf"{term}为?([\u3400-\u9fff]{{2}})?"
+    else:
+        return True
+    expected = set(re.findall(pattern, topic))
+    actual = set(re.findall(pattern, evidence))
+    return "" in expected or "" in actual or not expected.isdisjoint(actual)
+
+
 def select_test_guide(
     query: str, topics: tuple[str, ...], *, excluded_cases: str = "", constraints: str = ""
 ) -> str:
@@ -282,15 +297,16 @@ def select_test_guide(
     matched = [topic for topic in topics if words & _words(" ".join(_FILENAME.findall(topic)))]
     if len(matched) != 1:
         return complete
-    # 直接提及被省略行中的任意连续四字时保留原主题。独立测试是通用角色名。
+    # 任一处明确提及待省略验收仍保留原主题。独立测试是通用角色名。
     if any(
-        phrase != "独立测试" and phrase in evidence
+        phrase != "独立测试"
+        and phrase in evidence
+        and _matches_topic(phrase, excluded_cases, evidence)
         for phrase in re.findall(r"(?=([\u3400-\u9fff]{4}))", excluded_cases)
     ):
         return complete
     other = "".join(topic for topic in topics if topic != matched[0])
-    # 通用变更与检查用语只在此处忽略，仍参与原始章节排序。
-    general = {"版本", "核对", "类型", "状态", "通过", "失败", "重复", "全部", "成功", "python"}
-    if (_words(evidence) - general) & (_words(other) - _words(matched[0])):
+    overlaps = (_words(evidence) - _GENERAL_CHECKS) & (_words(other) - _words(matched[0]))
+    if any(_matches_topic(term, other, evidence) for term in overlaps):
         return complete
     return matched[0]

@@ -27,6 +27,7 @@ from langgraph.runtime import Runtime
 from backend.config import DevelopmentContextSettings
 from workbench.logger import log_event
 from workbench.models.local_summary import LocalSummaryModel
+from workbench.tools.tool_cache import Part
 from workbench.workflow.intent.task_state import (
     ModelInputError,
     MonitoringInterruptedError,
@@ -66,6 +67,14 @@ class PreparedContext:
     summary_id: str | None = None
 
 
+@dataclass(frozen=True, repr=False)
+class ChangeRead:
+    """本轮变动正文和已核实的同批分段。分段仅供本次源码选材使用。"""
+
+    text: str
+    parts: tuple[Part, ...] = ()
+
+
 def estimate_tokens(text: str) -> int:
     """按中文为主的单份 CLI 输入估算，计入单条消息的角色和固定开销。"""
     return count_tokens_approximately([text], chars_per_token=1.0)
@@ -83,8 +92,8 @@ def fit_role_material(
     prompt: str,
     schema: str,
     budget: int,
-    changes: Callable[[int], str],
-    sources: Callable[[int], str],
+    changes: Callable[[int], ChangeRead | None],
+    sources: Callable[[int, tuple[Part, ...]], str],
     from_original: bool = False,
 ) -> tuple[str, int, int] | None:
     """只在原始消息中插入可选材料，先为任务、权限和回执留出预算。"""
@@ -101,15 +110,18 @@ def fit_role_material(
     if room <= 0:
         return None
     # 变动资料限完整批次，不裁掉分页编号或失败状态。源代码定位只使用剩余额度。
-    change = changes(room)
+    batch = changes(room)
+    change = batch.text if batch else ""
     size = _count_body(change)
-    if size > room:
+    # 允许引用前，确认仅送达变动正文也能通过实际 XML 预算。否则必须保留完整源码摘录。
+    if size > room or (change and estimate_tokens(render(change) + schema) > budget):
         change = ""
         size = 0
     remaining = room - size - int(bool(change))
-    excerpt = sources(remaining) if remaining > 0 else ""
+    parts = batch.parts if batch and change else ()
+    excerpt = sources(remaining, parts) if remaining > 0 else ""
     combined = "\n".join(filter(None, (excerpt, change)))
-    for material in dict.fromkeys((combined, change, excerpt)):
+    for material in dict.fromkeys((combined, change)):
         if material:
             candidate = render(material)
             tokens = estimate_tokens(candidate + schema)

@@ -592,6 +592,48 @@ def test_workbench_quiz_cases_keep_evidence_and_explicit_requests(
             assert "| Q01 |" in load_project_context(role, context, query=query)
 
 
+def test_monitor_topic_checks_the_context_of_weak_matches(workbench_root: Path) -> None:
+    context = ProjectContext(root=workbench_root, workbench=True)
+    for filename in ("README.md", "acceptance.md"):
+        (workbench_root / "tests" / filename).write_bytes(
+            Path(__file__).with_name(filename).read_bytes()
+        )
+    query = "修改 workbench/monitor/backend/quiz_models.py，核对答卷"
+    role = Role.TEST_ENGINEER
+
+    def check_topic(detail: str, *, expect_full: bool) -> None:
+        for origin in ("source", "query", "constraints"):
+            source = query + "，" + detail if origin == "source" else query
+            focus = query + "\n" + detail if origin == "query" else query
+            constraints = detail if origin == "constraints" else ""
+            with retrieval_session(source, "static"):
+                docs = load_project_documents(
+                    role, context, query=focus, test_constraints=constraints
+                )
+            result = "\n".join(docs)
+            assert "test_quiz_api.py" in result and "| Q10 |" in result
+            assert ("test_evaluation.py" in result) is expect_full, (detail, origin)
+            assert ("| Q03 |" in result) is expect_full, (detail, origin)
+
+    for detail in (
+        "JSON 序列化和重新读取",
+        "版本保持为整数 2",
+        "序列化和重新读取。版本保持为整数 2",
+        "更新和重置后，版本保持原值",
+    ):
+        check_topic(detail, expect_full=False)
+    for detail in (
+        "开发版本保持未知",
+        "版本保持为未知",
+        "版本保持",
+        "遗漏和重复",
+        "核查顺序和重复",
+        "版本保持原值，旧请求的开发版本保持未知",
+        "序列化和重新读取，确保无遗漏和重复",
+    ):
+        check_topic(detail, expect_full=True)
+
+
 def test_workbench_missing_architecture_and_untrusted_sections(workbench_root: Path) -> None:
     (workbench_root / "workbench/ARCHITECTURE.md").unlink()
     (workbench_root / "tests/README.md").write_text("未分章的业务说明", encoding="utf-8")

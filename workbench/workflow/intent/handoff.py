@@ -13,6 +13,7 @@ _PLANNING_STATUS = re.compile(
     r"(?:用户要求实际修改并验证，但)?本次宿主仅授权需求分析"
     r"(?:。(?:需求可定稿，)?本轮未修改文件、未运行测试，也未交付补丁)?。?"
 )
+_READ_ONLY_PROGRESS = "本轮仅完成只读需求核实，未生成补丁或运行测试。"
 
 
 def _latest_handoffs(state: TaskState, plan: TaskBreakdown) -> dict[int, DevelopmentHandoff]:
@@ -139,6 +140,16 @@ def _reference_goal(detail: dict[str, object], goal: str) -> None:
         detail["title_ref"] = "document.goal"
 
 
+def _project_feasibility(prose: str) -> str:
+    """旧定位未能完整分离时保留原文。工作区说明单独出现时可能是前置条件。"""
+    if "|" in prose or not prose.endswith(_READ_ONLY_PROGRESS):
+        return prose
+    body = prose.removesuffix(_READ_ONLY_PROGRESS).rstrip()
+    body = body.removesuffix("当前工作区状态无改动。").rstrip()
+    # 两句作为一个整体判断边界，避免从引用、风险或限制中拆出第二句。
+    return body if not body or body.endswith("。") else prose
+
+
 def _execution_document(
     document: RequirementDocument,
     latest: dict[int, DevelopmentHandoff],
@@ -152,6 +163,7 @@ def _execution_document(
     if document.reverse in (document.goal, document.scope, document.acceptance):
         del result["reverse"]
     prose, hints = document.location_hints()
+    result["feasibility"] = _project_feasibility(prose)
     if not hints:
         return result, {}
     # 开发后行号可能变化，只对本角色实际获准接收的交接去重。
@@ -166,7 +178,6 @@ def _execution_document(
             categories.setdefault(key, set()).add(loc.kind)
         elif key not in locations:
             locations[key] = {"kind": loc.kind, **_location_hint(loc)}
-    result["feasibility"] = prose
     if locations:
         result["locations"] = list(locations.values())
     # 只补本角色选中、类别唯一的线索，不用旧坐标或旧接口覆盖最新交接。

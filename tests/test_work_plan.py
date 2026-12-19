@@ -7,6 +7,7 @@ from dispatch_cases import make_dispatch
 from pydantic import ValidationError
 
 from workbench.agents import Role
+from workbench.agents.prompts.project_manager import REQUIREMENT_RULES
 from workbench.agents.role_agents import _evidence_fields, _location_items
 from workbench.workflow.intent import RequirementDocument, TaskBreakdown
 from workbench.workflow.intent.execution_report import DevelopmentHandoff, ExecutionReport
@@ -15,7 +16,7 @@ from workbench.workflow.intent.handoff import (
     _add_locations,
     _execution_document,
 )
-from workbench.workflow.intent.role_inputs import IndependentTestInput, ReviewInput
+from workbench.workflow.intent.role_inputs import IndependentTestInput, ReviewInput, prepare_input
 from workbench.workflow.intent.task_state import TaskState
 from workbench.workflow.intent.work_plan import RequirementAnalysis, ReviewReport
 
@@ -221,6 +222,84 @@ def test_execution_keeps_restrictions_even_with_locations(conflict: str) -> None
     data, _ = _execution_document(doc, {})
     assert data["conflict"] == conflict and data["reverse"] == doc.reverse
     assert data["feasibility"] == "限制" and data["locations"]
+
+
+_READ_ONLY_PROGRESS = "本轮仅完成只读需求核实，未生成补丁或运行测试。"
+_PLANNING_TAIL = "当前工作区状态无改动。" + _READ_ONLY_PROGRESS
+
+
+@pytest.mark.parametrize("tail", [_READ_ONLY_PROGRESS, _PLANNING_TAIL])
+@pytest.mark.parametrize("body", ["", "复用 Query.find。规范见 README.md#筛选。"])
+def test_only_execution_projects_planning_tail_without_locations(body: str, tail: str) -> None:
+    source = json.loads(_document(feasibility=body + tail))
+    roles = (Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
+    state = {
+        "dispatch_runs": [],
+        "decision": {
+            "intent": "execution",
+            "summary": "增加筛选",
+            "targets": [{"role": "backend_developer", "capability": "backend", "optional": False}],
+            "question": None,
+        },
+        "document": source,
+    }
+    planning = TaskState.model_validate_json(json.dumps(state))
+    draft = prepare_input(planning, Role.PROJECT_MANAGER, "breakdown", roles, frozenset())
+    assert draft and draft["document"] == source
+    state["breakdown"] = {
+        "tasks": [{**_TASK, "role": "backend_developer"}, {**_TASK, "dependsOn": [1]}],
+        "dispatch": make_dispatch(1, 2, 0),
+    }
+    execution = TaskState.model_validate_json(json.dumps(state))
+    original = execution.model_dump_json()
+    task = prepare_input(execution, roles[0], "task", roles, frozenset())
+    assert task and isinstance(task["document"], dict)
+    assert task["document"]["feasibility"] == body
+    assert task["document"]["conflict"] == source["conflict"]
+    assert execution.model_dump_json() == original
+
+
+@pytest.mark.parametrize("is_structured", [True, False])
+def test_planning_tail_preserves_selected_location_numbers(is_structured: bool) -> None:
+    body = "已核实调用。"
+    text = body + _PLANNING_TAIL
+    locations = [
+        {**_LOCATION, "kind": "实现"},
+        {**_LOCATION, "kind": "调用", "path": "b.py", "symbol": "find", "line": 8},
+    ]
+    if not is_structured:
+        text += "\r\n实现|src/query/list.py|Query.find|1\r\n调用|b.py|find|8"
+        locations = []
+    doc = RequirementDocument.model_validate_json(_document(feasibility=text, locations=locations))
+    data, _ = _execution_document(doc, {}, (2,))
+    assert data["feasibility"] == body
+    assert data["locations"] == [{"kind": "调用", "item": "b.py:find@8"}]
+    assert doc.feasibility == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "已核实。当前工作区状态无改动。",
+        "用户要求：" + _PLANNING_TAIL,
+        "风险取决于" + _PLANNING_TAIL,
+        "原文为“" + _PLANNING_TAIL + "”",
+        "保留限制，" + _READ_ONLY_PROGRESS,
+        "已核实。" + _PLANNING_TAIL + "需先取得写入权限。",
+        "已核实。" + _READ_ONLY_PROGRESS[:-1] + "，禁止写入。",
+        "已核实。" + _PLANNING_TAIL + "\n实现|a.py|f|9-4\n调用|b.py|find|8",
+        "已核实。\n实现|a.py|f|9-4\n继续核查。" + _PLANNING_TAIL,
+    ],
+)
+def test_execution_preserves_ambiguous_progress_and_invalid_locations(text: str) -> None:
+    doc = RequirementDocument.model_validate_json(_document(feasibility=text))
+    data, _ = _execution_document(doc, {})
+    assert data == doc.model_dump(exclude={"questions", "verdict"})
+
+
+def test_feasibility_prompt_excludes_planning_progress() -> None:
+    field = REQUIREMENT_RULES.split("feasibility")[1].split("locations")[0]
+    assert "不写规划阶段的工作区状态、补丁或测试进度" in field
 
 
 def test_only_current_evidence_selects_reading_hints() -> None:

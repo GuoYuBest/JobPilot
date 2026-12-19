@@ -220,6 +220,7 @@ class SourceEvidence:
     rows: dict[Match, str] = field(default_factory=dict)
     excerpts: tuple[Symbol, ...] = ()
     extra_case: Symbol | None = None
+    snapshots: dict[str, str] = field(default_factory=dict, repr=False)
 
     def render(self) -> str:
         return "\n".join((self.summary, *self.rows.values()))
@@ -375,6 +376,11 @@ def _prepare_evidence(
     limit = 700 if role is Role.PROJECT_MANAGER else 400
     evidence = _describe(result, min(limit, budget), role, tuple(snippets[:3]))
     evidence.excerpts = tuple(_with_source(item, lines, sources) for item in snippets[:3])
+    if role in (Role.TEST_ENGINEER, Role.CODE_REVIEWER):
+        # 与工具 read_text 的换行归一化一致，直接复用本轮已核准的文件内容。
+        evidence.snapshots = {
+            path: sha256("\n".join(rows).encode()).hexdigest() for path, rows in lines.items()
+        }
     # 三个主位置已占满时，只补充能看到断言的直接调用用例。仅调用不增加行为线索。
     if (
         is_development

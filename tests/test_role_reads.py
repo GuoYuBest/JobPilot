@@ -2,12 +2,15 @@
 
 import json
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from workbench.agents import Role
+from workbench.context.context_compression import ChangeRead
+from workbench.context.source_context import build_source_context
 from workbench.logger import request_context
 from workbench.models import role_reads
 from workbench.retrieval.project_ranking import retrieval_session
@@ -59,8 +62,8 @@ def test_read_changes_once_per_role(tmp_path: Path, role: Role, phase: str) -> N
             "fake", tmp_path, request_id, Role.PROJECT_MANAGER, "document"
         )
         material = role_reads.read_changes("fake", tmp_path, request_id, role, phase)
-        assert "price = 12" in material and "# other" not in material
-        assert ("test_cart()" in material) == (role is Role.TEST_ENGINEER)
+        assert material and "price = 12" in material.text and "# other" not in material.text
+        assert ("test_cart()" in material.text) == (role is Role.TEST_ENGINEER)
         assert "test_cart" not in str(log.call_args)
         assert not role_reads.read_changes("fake", tmp_path, request_id, role, phase)
         sandbox.assert_called_once()
@@ -96,7 +99,8 @@ def test_initial_read_keeps_missing_ranges_or_partial_failure(tmp_path: Path, st
         ),
     ):
         material = role_reads.read_changes("fake", tmp_path, request_id, role, "test")
-        body = ToolBody.model_validate(json.loads(material.split("\n")[-1]))
+        assert material and not material.parts
+        body = ToolBody.model_validate(json.loads(material.text.split("\n")[-1]))
         assert "test_demo" in body.text
         if stale:
             assert body.status == "error" and body.error == "out_of_range"
@@ -152,6 +156,64 @@ def test_no_read_when_change_header_cannot_fit(tmp_path: Path) -> None:
         call.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "role, phase, number", [(Role.TEST_ENGINEER, "test", 2), (Role.CODE_REVIEWER, "review", 1)]
+)
+def test_change_read_replaces_only_same_snapshot_rows(
+    tmp_path: Path, role: Role, phase: str, number: int
+) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    code = "class Invoice:\n    amount: int = 1\n    discount: int = 0\n    tax_rate: int = 2\n"
+    for path, value in (
+        (_CODE, code),
+        (_TEST, '"""\n[2 ok]\n2: fake\n"""\ndef test_demo(): pass\n'),
+    ):
+        (tmp_path / path).parent.mkdir(parents=True)
+        (tmp_path / path).write_bytes(value.replace("\n", "\r\n").encode())
+    subprocess.run(["git", "add", "--", _CODE], cwd=tmp_path, check=True)
+    with (
+        request_context() as rid,
+        retrieval_session("核对 Invoice 类", "static"),
+        tool_cache.tool_session(),
+        patch.object(role_reads, "is_request_tracked", return_value=True),
+        patch.object(role_reads, "check_cancellation"),
+        patch.object(
+            agent_tools,
+            "_sandbox",
+            side_effect=lambda _, root, verify, jobs: agent_tools._run_jobs(root, verify, jobs),
+        ) as sandbox,
+    ):
+        # 冷读、同批缓存和由其他批次合成的读取均以本轮实际交付为准。
+        for hunk in ("2-3", "2-3", "2-2"):
+            proof = _PROOF.model_copy(update={"head_hunks": (_CODE + ":" + hunk,)})
+            with collect_evidence(role, development=(proof,)):
+                material = role_reads.read_changes("fake", tmp_path, rid, role, phase)
+            assert material and len(material.parts) == number
+            part = material.parts[-1]
+            assert part.selector == (_CODE, ":", hunk)
+            original = build_source_context(tmp_path, phase, role=role)
+            excerpt = build_source_context(tmp_path, phase, role=role, change_parts=material.parts)
+            span = "2-3" if hunk == "2-3" else "2"
+            marker = f"… L{span} 见变动[{number}]"
+            assert marker in excerpt and excerpt.replace(marker, part.text) == original
+            assert "1: class Invoice:" in excerpt and "4:     tax_rate" in excerpt
+            for field in ("amount: int", "discount: int"):
+                assert (excerpt + material.text).count(field) == 1
+        assert sandbox.call_count == 3
+        for invalid in (
+            replace(part, digest="0" * 64),
+            replace(part, selector=(_TEST, ":", "2-2")),
+            replace(part, text=part.text.replace("= 1", "= 9")),
+            replace(part, selector=(_CODE, ":", "3-3")),
+        ):
+            original = build_source_context(tmp_path, phase, role=role, change_parts=(invalid,))
+            assert "2:     amount: int = 1" in original and "见变动[" not in original
+        # 目标行相同但文件其他位置已改动，也不可按旧版本折叠。
+        (tmp_path / _CODE).write_text(code + "\n# new revision\n", encoding="utf8")
+        updated = build_source_context(tmp_path, phase, role=role, change_parts=(part,))
+        assert "2:     amount: int = 1" in updated and "见变动[" not in updated
+
+
 def test_context_priority_and_xml_budget() -> None:
     from unittest.mock import Mock
 
@@ -166,7 +228,7 @@ def test_context_priority_and_xml_budget() -> None:
     ]
     prompt = "前缀" + get_buffer_string(messages, format="xml")
     schema = "回执" * 100
-    changes = Mock(return_value="变动<&")
+    changes = Mock(return_value=ChangeRead("变动<&"))
     sources = Mock(return_value="定位" * 100)
 
     def select(room: int, text: str = prompt) -> tuple[str, int, int] | None:
@@ -188,7 +250,14 @@ def test_context_priority_and_xml_budget() -> None:
     assert fitted[2] == estimate_tokens(fitted[0] + schema)
     assert select(fitted[2] - estimate_tokens(prompt + schema)) == fitted
     assert select(fitted[2] - estimate_tokens(prompt + schema) - 1) is None
-    changes.return_value = "变动" * 200
+    changes.return_value = ChangeRead("变动" * 200)
     sources.return_value = "定位"
     result = select(80)
     assert result and "定位" in result[0] and "变动" not in result[0]
+    part = tool_cache.Part("1" * 64, (_CODE, ":", "2-2"), "2: amount = 12")
+    changes.return_value = ChangeRead("<" * 40, (part,))
+    sources.side_effect = lambda _, parts: "见变动[1]" if parts else "2: amount = 12"
+    fallback = select(90)
+    assert fallback and "2: amount = 12" in fallback[0] and "见变动" not in fallback[0]
+    together = select(500)
+    assert together and "见变动[1]" in together[0] and "&lt;" * 40 in together[0]

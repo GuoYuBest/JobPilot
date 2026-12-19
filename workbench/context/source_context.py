@@ -8,6 +8,7 @@ from collections import Counter
 from dataclasses import replace
 from difflib import SequenceMatcher
 from hashlib import sha256
+from itertools import groupby
 from pathlib import Path
 
 from workbench.agents.role_prompts import Role
@@ -31,7 +32,8 @@ from workbench.tools.retrieval_scope import (
     is_public_source,
     resolve_discovery_query,
 )
-from workbench.tools.source_tools import _headings
+from workbench.tools.source_tools import _headings, _number, verified_ranges
+from workbench.tools.tool_cache import Part
 from workbench.tools.tool_plan import PLAN_LIMIT, plan_reads, preferred_symbols
 from workbench.tools.tool_scope import (
     PRIVATE_KEY,
@@ -377,6 +379,46 @@ def _visible_rows(excerpt: str) -> set[str]:
     return {row for row in excerpt.split("\n")[1:] if row.partition(": ")[2].strip()}
 
 
+def _change_rows(
+    root: Path, parts: tuple[Part, ...], snapshots: dict[str, str]
+) -> dict[str, dict[str, int]]:
+    """只索引本轮同版、当前变动消息中可逐字回查的行。保留原批次序号。"""
+    result: dict[str, dict[str, int]] = {}
+    for index, part in enumerate(parts, 1):
+        path, marker, _ = part.selector
+        if snapshots.get(path) != part.digest:
+            continue
+        if not marker:
+            numbered = _number(part.text.removesuffix("\n").split("\n"), 1)
+        elif verified_ranges(root, [part]):
+            numbered = part.text
+        else:
+            continue
+        rows = result.setdefault(path, {})
+        for line in numbered.split("\n"):
+            rows.setdefault(line, index)
+    return result
+
+
+def _reference_change_rows(excerpt: str, rows: dict[str, int]) -> str:
+    """只折叠连续相同的宿主编号行。标题、原有省略标记和独有行原样保留。"""
+    header, *lines = excerpt.split("\n")
+    result = [header]
+    for index, group in groupby(lines, key=rows.get):
+        if index is None:
+            result.extend(group)
+            continue
+        block = list(group)
+        first, last = block[0].partition(":")[0], block[-1].partition(":")[0]
+        span = first if first == last else f"{first}-{last}"
+        ref = f"… L{span} 见变动[{index}]"
+        if len(ref) < len("\n".join(block)):
+            result.append(ref)
+        else:
+            result.extend(block)
+    return "\n".join(result)
+
+
 def _field_block(symbol: Symbol, heading: str, limit: int) -> str:
     """只取 AST 确认的字段前缀。沿用完整片段过滤，方法等后续内容保留缺口。"""
     end = symbol.fields_end
@@ -410,6 +452,7 @@ def build_source_context(
     locations: tuple[str, ...] = (),
     role: Role | None = None,
     limit: int = _LIMIT,
+    change_parts: tuple[Part, ...] = (),
 ) -> str:
     """只使用本次定位选中的符号，重新核验清单与文件内容。失败保留原坐标核查路径。"""
     limit = min(_LIMIT, limit)
@@ -457,17 +500,23 @@ def build_source_context(
     covered: set[str] = set()
     shown: list[str] = []
     focus_ranges: dict[str, tuple[int, int]] = {}
+    snapshots = discovery.snapshots
     try:
         with source_scope():
             for symbol, digest in candidates:
                 path = symbol.name.partition(":")[0]
                 if path not in verified:
                     raw = read_snapshot(require_source(root, path), 256 * 1024)
-                    if sha256(raw).digest() != digest or PRIVATE_KEY.search(
-                        raw.decode("utf-8-sig")
-                    ):
+                    source = raw.decode("utf-8-sig")
+                    if sha256(raw).digest() != digest or PRIVATE_KEY.search(source):
                         return ""
+                    if change_parts:
+                        normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+                        stamp = sha256(normalized.encode()).hexdigest()
+                        if snapshots.setdefault(path, stamp) != stamp:
+                            snapshots.pop(path)
                     verified.add(path)
+            changes_by_path = _change_rows(root, change_parts, snapshots)
             outline = _module_outline(root, verified)
             if outline and remaining - len(outline) > 600:
                 parts.append(outline)
@@ -552,8 +601,11 @@ def build_source_context(
                         block = _field_block(symbol, heading, full_cap + extra)
                         if block and _visible_rows(excerpt) < _visible_rows(block):
                             field_block = len(parts), block
-                    parts.append(excerpt)
+                    # 沿用原选材配额，避免省出的字符在后续片段中重新填满。
                     remaining -= len(excerpt) + 1 - credit
+                    if duplicate_rows := changes_by_path.get(symbol.name.partition(":")[0]):
+                        excerpt = _reference_change_rows(excerpt, duplicate_rows)
+                    parts.append(excerpt)
                 if remaining < 100:
                     break
     except (OSError, UnicodeError, ToolError, tokenize.TokenError, SyntaxError):

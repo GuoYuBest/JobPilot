@@ -1,5 +1,7 @@
 # 模型接入
 
+[变动预读](role_reads.py)在已核准的当前工具结果上，复用请求内的 `batch_candidate` 和 `replay_batch` 核对分段与整批正文。只有能够逐字还原本次完整结果时才附加内部分段，供[上下文选材](../context/README.md)去重。源码中可能包含伪造段号，不能靠文本分割判断归属。LangChain 消息本身不提供沙箱段边界。没有可靠记录时保留原文，不额外读文件或请求模型。
+
 Codex 和 Gemma 在发起动态工具前均核对监测与[原任务取消状态](../workflow/task_store.py)。Codex 还在只读批次执行前和组合验证的各个子步骤间核对。App Server 在途时只读任务快照，取消后不再发起下一步，保留待核实状态。工具异常或未知结果优先报告，不能由同时发生的取消掩盖。LangChain 工具回调不掌握 SQLite 的任务版本或沙箱子步骤，复用宿主守卫和现有快照校验。见[动态工具回归](../../tests/test_swe_driver.py)和[Gemma 工具回归](../../tests/test_gemma_tools.py)。
 
 [AgentModel](agent_runtime.py) 复用 LangChain 的 `BaseChatModel`、`ensure_config`、现有意图链与 `create_agent` 角色图。宿主用 `agent_session` 把后端绑定到当前请求编号，跨线程或请求不匹配时停止。分类和各角色分别复用实例。外层统一执行回调，Codex 复用原生成逻辑，不额外启动一层链。

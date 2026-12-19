@@ -476,12 +476,13 @@ class CodexChatModel(BaseChatModel):
                 changes=lambda room: read_changes(
                     executable, root, request_id, role, phase, limit=room
                 ),
-                sources=lambda room: build_source_context(
+                sources=lambda room, parts: build_source_context(
                     root,
                     phase,
                     locations=config.get("jobpilot_location_items", ()),
                     role=role,
                     limit=room,
+                    change_parts=parts,
                 ),
             )
             if fitted:
