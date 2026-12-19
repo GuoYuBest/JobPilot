@@ -101,6 +101,8 @@ print(router.route("请设计一个品牌 Logo").message)
 
 ### 角色输入与验证证据
 
+后端开发若在组合验证中遇到已核实的 Ruff 或 mypy 代码错误，须在同轮内修补对应文件并按[原范围完整复验](../../tools/README.md#角色执行证据)。仅运行 `run_tests` 无法清除此项失败。该规则不增加角色调用或返修轮次。
+
 [角色调度](role_dispatch.py)每次独立进入[续读会话](../../tools/continuation.py)，跨角色只复用经核实的读取结果。角色回执可附 `read_recovery` 聚合计数，不传续读编号、摘要或代码。沿用原 Pydantic 回执和 LangChain 调用，调用回调无法核对沙箱选择器和缺失行区间。意图识别仅压缩提示，分类器不得借历史消息增加本轮授权。
 
 [角色调用](role_dispatch.py)在已有的搜读计数旁记录调度内 [工具计时](../../tools/tool_cache.py) 的前后差值。仅在有可核实增量时与该角色回执原子保存，不把上一角色或已归档修复的耗时算入本轮。LangChain 链计时不能区分只读沙箱与分步验证。监测台仅展示[脱敏统计](../../monitor/backend/README.md#原任务人工决策)，见[快照测试](../../../tests/test_dispatch_monitor.py)。

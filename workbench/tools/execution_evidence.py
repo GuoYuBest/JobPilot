@@ -4,6 +4,7 @@ import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
@@ -14,7 +15,13 @@ from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, model_validat
 from workbench.agents import Role
 from workbench.logger import get_request_id, is_current_request
 
-from .check_tools import format_python_checks, is_test_target, normalize_test_target
+from .check_tools import (
+    format_python_checks,
+    has_diff_receipt,
+    is_test_target,
+    iter_check_targets,
+    source_failure_paths,
+)
 from .tool_reply import ToolBody, decode_reply
 from .tool_scope import SECRET_LINE, ToolError, _allowed, normalize_path
 
@@ -106,20 +113,8 @@ class VerificationEvidence(BaseModel):
         )
 
 
-def _test_outcome(
-    root: Path, name: str, arguments: dict[str, Any], body: ToolBody
-) -> tuple[int, set[str]]:
+def _test_outcome(name: str, targets: list[str], body: ToolBody) -> tuple[int, set[str]]:
     """返回全通过计数与文件，或已核准的用例失败。其他结果均不能作为缺陷依据。"""
-    paths = arguments["tests" if name == "verify_python" else "path"]
-    if isinstance(paths, str):
-        paths = [paths]
-    if (
-        not isinstance(paths, list)
-        or not 1 <= len(paths) <= 8
-        or not all(isinstance(p, str) for p in paths)
-    ):
-        raise ValueError
-    targets = list(dict.fromkeys(normalize_test_target(root, p) for p in paths))
     files = {target.partition("::")[0] for target in targets}
     if not all(map(_is_safe_path, files)):
         raise ValueError
@@ -161,11 +156,22 @@ def _test_outcome(
     return int(count[1]), files
 
 
+@dataclass
+class _SourceFailure:
+    sources: set[str]
+    tests: set[str]
+    diagnostics: set[str]
+    is_patched: bool = False
+    is_rechecked: bool = False
+
+
 class _Turn:
     """每个已绑定的会话只由 App Server 收包循环顺序写入。"""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, role: Role) -> None:
         self.root = root
+        self.role = role
+        self.source_failures: list[_SourceFailure] = []
         self.pending: dict[str, tuple[bool, bytes]] = {}
         self.active: dict[str, str] = {}
         self.edited: set[str] = set()
@@ -185,6 +191,8 @@ class _Turn:
         # shell 无法证明只读。开始和结束均隔断先前验证，重叠的测试也不能算通过。
         self.passed = 0
         self.has_test_failure = False
+        for failure in self.source_failures:
+            failure.is_rechecked = False
         self.verified.clear()
         self.visible.clear()
         self.head_hunks = ()
@@ -217,6 +225,42 @@ class _Turn:
                         continue
                     if _is_safe_path(name):
                         self.edited.add(name)
+                        for failure in self.source_failures:
+                            if name in failure.diagnostics:
+                                failure.is_patched = True
+
+    def _record_test(self, name: str, arguments: dict[str, Any], body: ToolBody) -> None:
+        combined = name == "verify_python"
+        targets = list(
+            iter_check_targets(self.root, arguments["tests" if combined else "path"], is_test=True)
+        )
+        sources = set()
+        if combined and self.role == Role.BACKEND_DEVELOPER and not self.active:
+            sources = set(iter_check_targets(self.root, arguments["path"], is_test=False))
+            if self.source_failures and not has_diff_receipt(body.text):
+                raise ValueError
+            if body.error == "check_failed" and body.exit_code == 1:
+                paths = source_failure_paths(self.root, body.text)
+                if paths and paths <= sources and all(map(_is_safe_path, sources)):
+                    self.source_failures.append(_SourceFailure(sources, set(targets), paths))
+                    self.failed += 1
+                    return
+        count, files = _test_outcome(name, targets, body)
+        if not count:
+            self.has_test_failure = True
+            self.failed += 1
+            return
+        self.passed += count
+        self.verified.update(files)
+        # 原约束保留到轮末。签收只核实身份，不能让迟到的成功覆盖后续修改。
+        if sources:
+            for failure in self.source_failures:
+                if (
+                    failure.is_patched
+                    and failure.sources <= sources
+                    and failure.tests.issubset(targets)
+                ):
+                    failure.is_rechecked = True
 
     def record(self, key: str, name: str, arguments: Any, reply: dict[str, Any]) -> None:
         if name not in _CHECKS and name not in _GIT:
@@ -230,16 +274,9 @@ class _Turn:
         self.pending[key] = reply["success"], digest
         if name in _TESTS:
             try:
-                count, files = _test_outcome(self.root, name, arguments, body)
+                self._record_test(name, arguments, body)
             except (ToolError, ValueError, TypeError, KeyError):
                 self._mark_unknown()
-            else:
-                if count:
-                    self.passed += count
-                    self.verified.update(files)
-                else:
-                    self.has_test_failure = True
-                    self.failed += 1
         elif body.status == "error":
             self.failed += int(name in _CHECKS)
         elif name in _GIT:
@@ -294,11 +331,12 @@ class _Turn:
             return VerificationEvidence(is_confirmed=False, failed=self.failed + 1)
         if not self.is_confirmed:
             return VerificationEvidence(is_confirmed=False, failed=self.failed)
+        failed = self.failed - sum(failure.is_rechecked for failure in self.source_failures)
         return VerificationEvidence(
             has_test_failure=self.has_test_failure,
-            tests_passed=0 if self.failed else self.passed,
-            verified_targets=() if self.failed else tuple(sorted(self.verified)),
-            failed=self.failed,
+            tests_passed=0 if failed else self.passed,
+            verified_targets=() if failed else tuple(sorted(self.verified)),
+            failed=failed,
             changes=self.changes,
             changed_paths=tuple(sorted(self.visible)),
             head_hunks=self.head_hunks,
@@ -379,5 +417,5 @@ def bind_evidence(request_id: str, role: Role | None, root: Path) -> _Turn | Non
             or (stage.role is not None and stage.role is not role)
         ):
             raise ValueError("角色执行证据与请求不符")
-        stage.turn = _Turn(root)
+        stage.turn = _Turn(root, role)
         return stage.turn

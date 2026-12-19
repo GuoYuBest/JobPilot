@@ -26,6 +26,9 @@ _SUMMARY = re.compile(r"\b\d+ (?:passed|failed|skipped|xfailed|xpassed|errors?|d
 _LOCATION = re.compile(r"^([\w./\\-]+\.py:\d+(?::\d+)?): (.+)$")
 _CODE = re.compile(r"^(?:[A-Z]+\d+|invalid-syntax)\b|\[[a-z-]+\]$")
 _SCOPE = "仅检查现存、已跟踪且在允许范围内的源码与 HEAD 的差异。"
+_NO_DIFF = f"范围内无改动，未执行 git diff --check。{_SCOPE}"
+_CHECK_LABELS = ("预检及 check_diff", "run_lint", "type_check", "run_tests")
+_MAX_LOCATIONS = 12
 
 
 def _execute(root: Path, args: list[str], *, git: bool) -> tuple[int, str]:
@@ -165,7 +168,7 @@ def _diff(root: Path, path: str, *, check: bool, changes: list[str] | None = Non
             changes = _changes(root)
         names = [row[3:] for row in changes if not row.startswith("??")]
     if not names:
-        return f"范围内无改动，未执行 git diff --check。{_SCOPE}" if check else ""
+        return _NO_DIFF if check else ""
     output = _git(
         root,
         "diff",
@@ -243,26 +246,32 @@ def normalize_test_target(root: Path, path: str) -> str:
     return path
 
 
-def _resolve_targets(root: Path, path: str | list[str], *, is_test: bool) -> list[str]:
-    """先逐项验完整批，再按规范路径保序去重。"""
+def iter_check_targets(root: Path, path: str | list[str], *, is_test: bool) -> Iterator[str]:
+    """仅做词法核对并保序去重。沙箱仍须核实文件清单。"""
     paths = [path] if isinstance(path, str) else path
     if not isinstance(paths, list) or not 1 <= len(paths) <= 8:
         raise ToolError("invalid_arguments")
-    targets: list[str] = []
+    seen: set[str] = set()
     for item in paths:
         if not isinstance(item, str) or len(item) > 512:
             raise ToolError("invalid_arguments")
         if is_test:
             target = normalize_test_target(root, item)
-            require_source(root, target.partition("::")[0])
         else:
             # 即使在 -- 之后，部分检查器也会把 @ 文件解释为参数清单。
             target = normalize_path(root, item)
             if not re.fullmatch(r"[\w][\w./-]*\.py", target):
                 raise ToolError("invalid_path")
-            require_source(root, target)
-        if target not in targets:
-            targets.append(target)
+        if target not in seen:
+            seen.add(target)
+            yield target
+
+
+def _resolve_targets(root: Path, path: str | list[str], *, is_test: bool) -> list[str]:
+    targets = []
+    for target in iter_check_targets(root, path, is_test=is_test):
+        require_source(root, target.partition("::")[0])
+        targets.append(target)
     return targets
 
 
@@ -330,7 +339,7 @@ def _check_source(root: Path, path: str | list[str], *args: str) -> str:
             if match := _LOCATION.fullmatch(line):
                 error = _CODE.search(match[2])
                 locations.append(match[1] + (" " + error[0] if error else ""))
-        raise ToolError("check_failed", "\n".join(locations[:12]), code)
+        raise ToolError("check_failed", "\n".join(locations[:_MAX_LOCATIONS]), code)
     return f"{args[0]} OK: {', '.join(targets)}"
 
 
@@ -365,18 +374,12 @@ def split_python_checks(
     ]
 
 
-def format_python_checks(completed: list[str], failure: ToolError | None = None) -> str:
-    """合并按序核实的脱敏回执。先列状态，再为首个错误保留诊断空间。"""
-    labels = ("预检及 check_diff", "run_lint", "type_check", "run_tests")
+def _check_summary(completed: list[str]) -> str:
     count = len(completed)
-    if (
-        count > len(labels)
-        or (count == len(labels)) != (failure is None)
-        or any(not text.strip() for text in completed)
-    ):
+    if count > len(_CHECK_LABELS) or any(not text.strip() for text in completed):
         raise ToolError("internal_error")
     lines = []
-    for index, name in enumerate(labels):
+    for index, name in enumerate(_CHECK_LABELS):
         if index < count:
             text = completed[index]
             # 目标已在请求中给出，去除重复的路径清单，保留检查范围及 pytest 摘要。
@@ -390,9 +393,50 @@ def format_python_checks(completed: list[str], failure: ToolError | None = None)
         else:
             status = "未执行"
         lines.append(f"[{name}] {status}")
-    summary = "\n".join(lines)
+    return "\n".join(lines)
+
+
+def format_python_checks(completed: list[str], failure: ToolError | None = None) -> str:
+    """合并按序核实的脱敏回执。先列状态，再为首个错误保留诊断空间。"""
+    if (len(completed) == len(_CHECK_LABELS)) != (failure is None):
+        raise ToolError("internal_error")
+    summary = _check_summary(completed)
     if failure is not None:
         if failure.detail:
             summary += "\n" + _limit_lines(failure.detail, 4000 - len(summary) - 1)
         raise ToolError(failure.code, summary, failure.exit_code) from failure
     return summary
+
+
+def has_diff_receipt(text: str) -> bool:
+    """复验要求有宿主生成的完整预检结果，包括仅有未跟踪文件的情形。"""
+    label = f"[{_CHECK_LABELS[0]}] 完成 "
+    if not text.startswith(label):
+        return False
+    first = text.partition("\n")[0].removeprefix(label)
+    return first == _NO_DIFF or bool(
+        re.fullmatch(r"git diff --check OK \([1-9][0-9]*\)\. " + re.escape(_SCOPE), first)
+    )
+
+
+def source_failure_paths(root: Path, text: str) -> set[str]:
+    """从组合验证首个静态检查失败中核对诊断位置，不接受环境错误或 pytest 摘要。"""
+    statuses = len(_CHECK_LABELS)
+    lines = text.split("\n")
+    if not has_diff_receipt(text) or not 1 <= len(lines) - statuses <= _MAX_LOCATIONS:
+        return set()
+    first = lines[0].removeprefix(f"[{_CHECK_LABELS[0]}] 完成 ")
+    summary = "\n".join(lines[:statuses])
+    if summary == _check_summary([first]):
+        code = r"(?:[A-Z]+[0-9]+|invalid-syntax)"
+    elif summary == _check_summary([first, "ruff OK"]):
+        code = r"\[[a-z-]+\]"
+    else:
+        return set()
+    paths = set()
+    for line in lines[statuses:]:
+        match = re.fullmatch(r"([\w./\\-]+\.py):[1-9]\d*(?::[1-9]\d*)?(?: " + code + ")?", line)
+        if not match:
+            return set()
+        paths.add(normalize_path(root, match[1]))
+    return paths

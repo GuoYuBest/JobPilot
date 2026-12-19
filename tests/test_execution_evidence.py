@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
+from test_development import _completed
 from test_swe_driver import _handshake, _invoke_once
 
 from workbench.agents import Role
@@ -25,11 +26,16 @@ from workbench.tools.execution_evidence import (
     collect_evidence,
 )
 from workbench.tools.tool_scope import ToolError
-from workbench.workflow.intent.task_state import MonitoringInterruptedError
+from workbench.workflow.intent import ExecutionReport
+from workbench.workflow.intent.task_state import MonitoringInterruptedError, check_verification
 
 _FILE = "tests/test_demo.py"
 _NODE = _FILE + "::test_private"
 _ROLE = Role.TEST_ENGINEER
+_BACKEND = Role.BACKEND_DEVELOPER
+_DIFF = f"git diff --check OK (1). {check_tools._SCOPE}"
+_MYPY = f"{_FILE}:3 [assignment]"
+_REPORT = ExecutionReport.model_validate_json(_completed("完成"))
 
 
 def _event(session: _Session, method: str, **params: object) -> None:
@@ -38,7 +44,7 @@ def _event(session: _Session, method: str, **params: object) -> None:
 
 
 def _run(
-    action: Callable[[_Session], object], *, standard_tools: bool = True
+    action: Callable[[_Session], object], *, standard_tools: bool = True, role: Role = _ROLE
 ) -> VerificationEvidence | None:
     root, command = codex_command("codex", True)
 
@@ -53,7 +59,7 @@ def _run(
 
     with (
         request_context(),
-        collect_evidence(_ROLE) as stage,
+        collect_evidence(role) as stage,
         patch.object(swe_driver, "_open_child"),
         patch.object(swe_driver, "_exchange", exchange),
         patch.object(swe_driver, "_finish"),
@@ -65,10 +71,10 @@ def _run(
             prompt=b"fake",
             cwd=root,
             env={},
-            events=CodexEvents(_ROLE),
+            events=CodexEvents(role),
             warning_seconds=10,
             timeout=30,
-            meter=TurnMeter(_ROLE.value),
+            meter=TurnMeter(role.value),
             standard_tools=standard_tools,
             evaluation=False,
         )
@@ -103,14 +109,21 @@ def _failure(
         _invoke_once(session, name, args, **({"status": "failed"} | (overrides or {})))
 
 
-def _edit(session: _Session, kind: str = "fileChange", *, complete: bool = True) -> None:
-    item = dict(id="edit", type=kind, status="inProgress")
+def _edit(
+    session: _Session,
+    kind: str = "fileChange",
+    *,
+    complete: bool = True,
+    edit_id: str = "edit",
+    path: str = _FILE,
+) -> None:
+    item = dict(id=edit_id, type=kind, status="inProgress")
     _event(session, "item/started", item=item)
     if complete:
         edits = [
-            {"path": path, "diff": "private-diff"}
-            for path in (
-                _FILE,
+            {"path": name, "diff": "private-diff"}
+            for name in (
+                path,
                 "tests/test_swe_hidden.py",
                 "backend/config/settings.json",
                 "../private.py",
@@ -119,6 +132,110 @@ def _edit(session: _Session, kind: str = "fileChange", *, complete: bool = True)
             )
         ]
         _event(session, "item/completed", item=dict(item, changes=edits, status="completed"))
+
+
+def _python_check(
+    session: _Session,
+    diagnostic: str | None = None,
+    *,
+    path: str | list[str] = _FILE,
+    tests: str | list[str] = _NODE,
+    is_lint: bool = False,
+    precheck: str = _DIFF,
+    exit_code: int = 1,
+    is_signed: bool = True,
+) -> None:
+    steps = [precheck, "ruff OK", "mypy OK"]
+    overrides: dict[str, object] = {} if is_signed else {"contentItems": []}
+    if diagnostic is None:
+        names = tests if isinstance(tests, str) else ", ".join(tests)
+        reply = agent_tools._result(
+            check_tools.format_python_checks([*steps, f"{names}: 3 passed"])
+        )
+    else:
+        error = ToolError("check_failed", diagnostic, exit_code)
+        with pytest.raises(ToolError) as caught:
+            check_tools.format_python_checks(steps[: 1 if is_lint else 2], error)
+        failure = caught.value
+        reply = agent_tools._result(failure.detail, failure.code, failure.exit_code)
+        overrides["status"] = "failed"
+    with patch.object(agent_tools, "call_tool", return_value=reply):
+        _invoke_once(session, "verify_python", {"path": path, "tests": tests}, **overrides)
+
+
+@pytest.mark.parametrize("is_lint", [True, False])
+def test_backend_static_failure_recovers_after_patch_and_full_check(is_lint: bool) -> None:
+    def execute(session: _Session) -> None:
+        _python_check(session, f"{_FILE}:3:2 F401" if is_lint else _MYPY, is_lint=is_lint)
+        _edit(session)
+        _python_check(session)
+
+    result = _run(execute, role=_BACKEND)
+    assert result == VerificationEvidence(changes=1, tests_passed=3, verified_targets=(_FILE,))
+    check_verification(result, _BACKEND, None, _REPORT)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "failed_only",
+        "no_edit",
+        "other_file",
+        "prior_edit",
+        "less_source",
+        "less_nodes",
+        "tests_only",
+        "edit_after_pass",
+    ],
+)
+def test_backend_static_failure_requires_current_full_recheck(scenario: str) -> None:
+    sources = [_FILE, "demo.py"]
+    nodes = [_NODE, _FILE + "::test_other"] if scenario == "less_nodes" else _NODE
+
+    def execute(session: _Session) -> None:
+        if scenario == "prior_edit":
+            _edit(session, edit_id="before")
+        _python_check(session, _MYPY, path=sources, tests=nodes)
+        if scenario == "failed_only":
+            return
+        if scenario != "no_edit":
+            _edit(session, path="demo.py" if scenario in {"other_file", "prior_edit"} else _FILE)
+        if scenario != "tests_only":
+            _python_check(
+                session,
+                path=_FILE if scenario == "less_source" else sources,
+            )
+        if scenario == "edit_after_pass":
+            _edit(session, edit_id="after")
+        if scenario in {"tests_only", "edit_after_pass"}:
+            _verify(session)
+
+    result = _run(execute, role=_BACKEND)
+    assert result and result.is_confirmed and not result.has_test_failure
+    assert result.failed == 1 and not result.has_verified and not result.verified_targets
+    with pytest.raises(ValueError, match="缺少.*测试证据"):
+        check_verification(result, _BACKEND, None, _REPORT)
+
+
+@pytest.mark.parametrize(
+    "scenario", ["receipt", "recheck_receipt", "exit", "summary", "outside", "precheck", "tester"]
+)
+def test_unknown_static_failure_stays_unknown_after_recheck(scenario: str) -> None:
+    def execute(session: _Session) -> None:
+        invalid = {"summary": "1 failed", "outside": "other.py:3 [assignment]"}
+        _python_check(
+            session,
+            invalid.get(scenario, _MYPY),
+            precheck="invalid" if scenario == "precheck" else _DIFF,
+            exit_code=2 if scenario == "exit" else 1,
+            is_signed=scenario != "receipt",
+        )
+        _edit(session)
+        _python_check(session, is_signed=scenario != "recheck_receipt")
+
+    result = _run(execute, role=_ROLE if scenario == "tester" else _BACKEND)
+    assert result and not result.is_confirmed and not result.has_test_failure
+    assert not result.has_verified and not result.verified_targets
 
 
 def test_verify_and_intersect_current_edits_with_visible_status() -> None:

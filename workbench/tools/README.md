@@ -69,7 +69,8 @@ LangChain 的 `render_text_description_and_args` 接收完整工具实例，无�
 [collect_evidence(role)](execution_evidence.py) 按本轮请求和角色隔离。只允许绑定一个实际使用标准工具的 [App Server 会话](../models/swe_driver.py)。退出后 `snapshot()` 返回冻结的 `VerificationEvidence`。未绑定时返回 `None`，包括非标准通道、纯模拟答复和另有验证规则的 Gemma。已绑定但没有完整结果时不能证明通过。
 
 - 宿主复用 [decode_reply](tool_reply.py) 和 [pytest 目标校验](check_tools.py)。只有 `run_tests` 或四步完整的 `verify_python` 返回全通过记录，且对应完成事件确认成功、内容匹配时，才累计 `tests_passed`。失败、缺项、跳过、截断或确认不符时不保留通过目标。`verified_targets` 仅列去重后的相对测试文件名，不能据此推断文件内所有用例都已执行。
-- 失败同样须核对签收。仅当 pytest 退出码为 1、失败摘要无混合错误或跳过、失败节点与实际目标及工具上限相符，且 CLI 确认对应失败时，`has_test_failure` 才成立。环境故障、未执行测试和结果不明不能据此返修。补丁或原生命令会清除此前的失败依据。签收歧义、验证摘要不匹配或会话未完成时，`is_confirmed=false`，该角色本轮后续成功也无法恢复。
+- 失败同样须核对签收。仅当 pytest 退出码为 1、失败摘要无混合错误或跳过、失败节点与实际目标及工具上限相符，且 CLI 确认对应失败时，`has_test_failure` 才成立。环境故障、未执行测试和结果不明不能据此返修。补丁或原生命令会清除此前的测试失败依据。签收歧义、验证摘要不匹配或会话未完成时，`is_confirmed=false`，该角色本轮后续成功也无法恢复。
+- 后端开发同轮调用 `verify_python` 时，若预检通过、Ruff 或 mypy 返回 `check_failed` 和退出码 1、诊断位置属于本次源码范围、后续步骤明确未执行，宿主记录一次已知失败。它不提供 pytest 证据，也不触发重试。失败后须成功修补至少一个对应诊断文件，并在最后一次修改或命令后完整通过覆盖原源码和测试目标（含节点）的 `verify_python`。每次失败单独核对，签收全部匹配后，最终 `failed` 只计仍未解决的失败。首次工具失败仍保留在监测记录中。宿主复用[组合步骤与目标校验](check_tools.py)，仅在本轮内比对范围，不把诊断和节点写入快照。
 - 原生补丁或命令开始和结束时均清空先前测试与差异读取证据。通用命令、退出码或模型文字均不能证明测试通过。`changes` 计成功补丁数，`changed_paths` 只取本轮补丁与后续 `git_status` 或 `git_diff(include_status=true)` 完整可见状态的交集，缺少状态时留空。`diff_read` 只证明本轮成功调用了 `git_diff`，截断时仍须分段核查。
 
 LangChain 的 StructuredTool 回调看不到 CLI 原生补丁及宿主签收，保留标准工具原授权和沙箱，在同次收包时核对。无额外 Git 或模型调用。原参数、节点、命令、正文及签收指纹不进入证据。见[离线协议测试](../../tests/test_execution_evidence.py)。
