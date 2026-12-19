@@ -18,7 +18,8 @@ from workbench.models import swe_driver
 from workbench.models.codex_workspace import codex_command, evaluation_workspace
 from workbench.models.native_usage import NativeUsage
 from workbench.models.swe_driver import PlanningStep, _Session, run_metered
-from workbench.tools import agent_tools, tool_cache
+from workbench.retrieval.project_ranking import retrieval_session
+from workbench.tools import agent_tools, search_delivery, tool_cache
 from workbench.tools.continuation import read_session
 from workbench.tools.execution_evidence import collect_evidence
 from workbench.tools.tool_reply import decode_reply
@@ -489,10 +490,18 @@ def test_read_batch_boundaries_and_no_replay(mode: str) -> None:
             assert batch.call_count == 1
 
 
-def _reader(root: Path, role: Role, *, can_write: bool = False) -> _Session:
+def _reader(
+    root: Path, role: Role, *, can_write: bool = False, evaluation: bool = True
+) -> _Session:
     command = [*codex_command("codex", can_write)[1], "-"]
     session = _Session(
-        command, root, b"prompt", CodexEvents(role), TurnMeter(role.value), standard_tools=True
+        command,
+        root,
+        b"prompt",
+        CodexEvents(role),
+        TurnMeter(role.value),
+        standard_tools=True,
+        evaluation=evaluation,
     )
     session.receive(b'{"id":1,"result":{}}')
     session.receive(json.dumps(dict(id=2, result=_handshake(root, can_write))).encode())
@@ -532,6 +541,58 @@ def _invoke_once(
     item.update(overrides)
     session.receive(json.dumps(dict(method="item/completed", params=params)).encode())
     return result
+
+
+@pytest.mark.parametrize("name", ["search_code", "inspect_code"])
+def test_search_delivery_rechecks_original_on_repeat_and_after_edit(name: str) -> None:
+    with (
+        evaluation_workspace("gpt-test") as root,
+        tool_cache.tool_session(),
+        read_session(),
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)),
+        patch.object(search_delivery, "select_candidates", return_value=(2,)) as select,
+    ):
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        folder = root / "workbench/tools"
+        folder.mkdir(parents=True)
+        other = folder / "billing.py"
+        other.write_text("lookup('other_source', some_long_argument)\n" * 60, encoding="utf8")
+        (folder / "orders.py").write_text("lookup('target_source')\n", encoding="utf8")
+        args: dict[str, object] = {"query": "lookup", "path": "workbench/tools"}
+        if name == "inspect_code":
+            args["items"] = ["workbench/tools/billing.py:1-2"]
+        reader = _reader(root, Role.BACKEND_DEVELOPER, evaluation=False)
+        task = "定位订单查询调用方"
+        with retrieval_session(task, "gemma_code"):
+            before = _invoke_once(reader, name, args)
+            select.assert_not_called()  # 未跟踪
+        subprocess.run(["git", "add", "workbench"], cwd=root, check=True)
+        with retrieval_session(task, "static"):
+            assert _invoke_once(reader, name, args) == before
+        with retrieval_session(task, "gemma_code"):
+            for role in (Role.TEST_ENGINEER, Role.CODE_REVIEWER):
+                assert _invoke_once(_reader(root, role, evaluation=False), name, args) == before
+            assert _invoke_once(_reader(root, Role.PROJECT_MANAGER), name, args) == before
+            select.assert_not_called()
+            first = decode_reply(name, _invoke_once(reader, name, args))
+            assert first.truncated and first.gaps and first.gaps[0].reason == "search"
+            assert first.next_reads is None and "相同参数" in first.text
+            assert "billing.py 命中 L1,L2" in first.text and "L60" in first.text
+            assert "orders.py:1: lookup('target_source')" in first.text
+            assert "other_source" not in first.text.partition("\n[2 ok]\n")[0]
+            if name == "inspect_code":
+                tail = decode_reply(name, before).text.partition("\n[2 ok]\n")[2]
+                assert "other_source" in tail and first.text.endswith("\n[2 ok]\n" + tail)
+            assert _invoke_once(reader, name, args) == before
+            other.write_text("lookup('changed')\n", encoding="utf8")
+            after = decode_reply(name, _invoke_once(reader, name, args))
+            assert "changed" in after.text and "other_source" not in after.text
+            counts = tool_cache.read_counts()
+            assert counts is not None and counts[0] >= 2
+            select.assert_called_once()
+            assert select.call_args.args[0] == task
+            assert "lookup" not in str(select.call_args) and "_source" not in str(select.call_args)
 
 
 @pytest.mark.parametrize("mode", ["diff_first", "read_first", "separate", "swapped", "tester"])

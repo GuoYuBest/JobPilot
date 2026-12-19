@@ -91,7 +91,7 @@ function ModelOptions({ config, choice, disabled, onChange }: {
           Gemma 辅助代码检索
         </label>
         <div id="retrieval-info">
-          <p>仅用于 Codex 工作台请求。候选较多时由本机 Gemma 辅助筛选。精确命中、模型不可用或关闭时使用静态检索。</p>
+          <p>仅用于 Codex 工作台请求。本机 Gemma 可筛选代码候选项和较长的多文件搜索结果。用相同参数再查可获取当前版本的未筛选结果。未勾选或筛选失败时沿用默认检索。</p>
           {retrievalModel && (config.retrieval_override || isGemmaModel(retrievalModel)) &&
             <p>{config.retrieval_override ? '单独指定' : '跟随辅助模型'} · <code>{retrievalModel}</code></p>}
           {warning && <p className="model-warning">{warning}

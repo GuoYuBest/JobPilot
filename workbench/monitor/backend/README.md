@@ -15,6 +15,7 @@
 
 [设置接口](model_settings_api.py)沿用[监测入口](monitor_api.py)的同源校验、耗时和错误响应。GET 和 POST 都要求唯一的 `Sec-Fetch-Site: same-origin`，POST 还要求同源 `Origin` 和 JSON。禁止查询参数。
 
+- [长搜索筛选](../../tools/README.md#gemma-筛选长搜索结果)的 `retrieval.search_selected`、`search_kept`、`search_failed`、`search_unavailable` 事件沿用固定消息白名单。分别表示采用、保留原文、模型失败及清单不可用。
 - `GET /api/model-settings` 返回 `{agent_provider, assistant_model, gemma_model, gemma_retrieval, retrieval_override, models, ollama_available, revision}`。主模型入口为 `codex` 或 `gemma`。辅助默认型号和本机 Gemma 型号可为 `null`。`gemma_retrieval` 表示工作台 Codex 的代码检索策略是否为 `gemma_code`。只读的 `retrieval_override` 来自 `assistance.retrieval`，为 `null` 时检索使用辅助默认型号。清单仅含本机对话模型。清单不可用时返回空数组和 `ollama_available=false`，保留原配置。
 - `POST /api/model-settings` 仅接收 `{agent_provider, assistant_model, gemma_retrieval, revision}`，检索开关必须为布尔值。复用 [read_json_body](json_body.py) 限制 4 KiB 并拒绝重复字段。保存前重新核实清单，新选辅助型号或启用 Gemma 须在清单中。开启检索或保持开启且实际检索型号变化时，通过 `LlmSettings.require_gemma` 和本机清单核实该型号。保留辅助型号时即使清单不可用也可关闭检索或切回 Codex。成功返回同结构和保存后的版本。不会更改授权、启动角色或自动切换模型。
 - 错误仅返回 `{detail}`。版本过期或写入冲突返回 409，输入或新选型号无效返回 422，无法读取配置、核实所需清单或保存时返回 503。

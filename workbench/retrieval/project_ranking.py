@@ -108,6 +108,8 @@ class _Ranking:
         self.source_picks: tuple[str, str, tuple[Symbol, ...]] | None = None
         # 点名文件与全库定位共享一次机会。即使调用后快照失效，也不重新问模型。
         self.has_checked_candidates = False
+        # 工具交付与预检索各自限次。同一请求再次搜索必须能拿到原始回执。
+        self.has_filtered_search = False
         self.code_selection: tuple[bytes, tuple[str, ...]] | None = None
         self.discovery: tuple[bytes, RetrievalResult, dict[str, Symbol]] | None = None
         self.cache: dict[bytes, frozenset[int]] = {}

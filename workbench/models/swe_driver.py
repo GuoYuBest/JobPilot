@@ -25,6 +25,7 @@ from workbench.tools import agent_tools
 from workbench.tools.continuation import current_reads
 from workbench.tools.execution_evidence import bind_evidence
 from workbench.tools.file_snapshot import read_snapshot
+from workbench.tools.search_delivery import filter_search_results
 from workbench.tools.tool_reply import ToolBody, decode_reply
 from workbench.workflow.intent.task_state import MonitoringInterruptedError
 from workbench.workflow.task_store import check_cancellation
@@ -621,7 +622,9 @@ class _Session:
         for (name, _), reply in zip(calls, results, strict=True):
             _check_tool_outcome(name, reply)
         self._guard_tools()
-        # CLI 完成事件不能证明模型看到了正文。缓存命中也传递沙箱复核后的原回执。
+        if not self.evaluation and isinstance(self.events.role, Role):
+            filter_search_results(self.cwd, self.events.role, calls, results, self._guard_tools)
+        # CLI 完成事件不能证明模型看到了正文。按最终交付内容登记证据。
         if self.evidence is not None:
             self.evidence.record_batch(list(zip(batch, calls, results, strict=True)))
         # 按最终发送内容等待 CLI 确认，不能用编号已生成或宿主排队代替回执。

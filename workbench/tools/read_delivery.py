@@ -8,7 +8,7 @@ from typing import Any
 from . import source_tools, tool_cache
 from .continuation import Pending, Ticket, current_reads
 from .read_pages import Page
-from .tool_reply import NextRead, ReadGap, decode_reply
+from .tool_reply import NextRead, ReadGap, ToolBody, decode_reply
 
 
 def classify_followups(
@@ -136,11 +136,18 @@ def deliver_read(
         )
         for page in pages
     ]
-    # 同一缓存对象可被另一角色复用，不能把本角色的续读编号写回缓存。
+    return encode_read(body, gaps, tickets)
+
+
+def encode_read(body: ToolBody, gaps: list[ReadGap], tickets: list[NextRead]) -> dict[str, object]:
+    """同一缓存对象可被另一角色复用，只改本次交付的副本。"""
     data = body.model_dump(exclude_none=True)
     if gaps:
         data["gaps"] = [g.model_dump(exclude_none=True) for g in gaps]
     if tickets:
         data["next_reads"] = [t.model_dump() for t in tickets]
     text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    return {"success": ok, "contentItems": [{"type": "inputText", "text": text}]}
+    return {
+        "success": body.status != "error",
+        "contentItems": [{"type": "inputText", "text": text}],
+    }
