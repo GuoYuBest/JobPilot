@@ -11,6 +11,16 @@
 - `monitor_events.py` 通过 Pydantic 严格校验时间戳、级别、请求编号、角色、工具类型及指标。复用角色枚举、开发日志的条目编号规则和[标签校验](../../logger/llm_log.py)。`message` 由事件对应的固定中文说明、已验证的摘要或操作标签、失败原因重建。文件中的原始文案、命令、路径、参数、堆栈及额外字段不会返回。
 - 运行监测与质量概览共用 [MonitorEvent](monitor_events.py) 的事件白名单。检索词提取、检索降级、语义与精排模型加载及评分、请求摘要保存失败只展示固定文案和已校验的事件字段。新增日志类型时须同步登记并验证实时窗口和历史读取。未知事件仍计入跳过数。
 
+## Gemma 评测
+
+同源只读 [GET /api/gemma](gemma_api.py) 返回生成时间、当前 Codex 代码辅助的开关与配置型号、`runtime` 和 `offline`。不接收目录、查询参数、原文或命令，不访问模型服务。配置或日志不可读返回 503，报告目录不可用则保留运行统计。完整任务正文和候选内容均不返回。
+
+- [日志汇总](../../logger/README.md#gemma-代码辅助)复用 `iter_history` 与 MonitorEvent，仅覆盖仍能读取的归档。启用请求、参与请求均按编号去重，角色重试计入调用次数。耗时为模型调用尝试的算术平均和最近秩 P95，用量缺报按次数列出。历史定位和搜索事件独立计数，最近 30 条供查原请求。无法解析或令 Token 合计超出浏览器安全整数范围的日志行计入跳过数。仪表盘刷新不写入评测库。
+- [离线汇总](gemma_reports.py)只在工作区 `output/tests` 内识别 `retrieval-<32位小写十六进制>/report.json` 和 `search-delivery-<同格式>/metrics.json`。扫描上限 4096 项，按文件修改时间取最近 64 份候选，每份至多 1 MiB、1024 例。忽略纯静态轮次，超限、无法读取与单份异常分别标识。旧报告没有工作区状态时保留未知。
+- 检索对照仅比较同份报告中题号与必需位置数相符的两组。精确率按命中数除以选出数，召回率按命中数除以必需数，F1 按两倍命中数除以两者之和。分母为零时返回空值。完全正确率以整题为单位。筛选实验只统计同组样例与强制重查估算，不能推断线上节省或补读概率。
+
+复用 `read_snapshot`、`parse_unique_json`、型号白名单、Pydantic 和 [code_eval](../../evaluation/code_eval.py) 的统计公式，按逐题记录复核已存的汇总，不重新判题。LangChain 的文档加载、切分、检索和模型回调不提供文件身份、成对报告与 CLI 回执核验。见[接口回归](../../../tests/test_gemma_api.py)、[报告回归](../../../tests/test_gemma_reports.py)和[工具回显回归](../../../tests/test_swe_driver.py)。
+
 ## 模型设置
 
 [设置接口](model_settings_api.py)沿用[监测入口](monitor_api.py)的同源校验、耗时和错误响应。GET 和 POST 都要求唯一的 `Sec-Fetch-Site: same-origin`，POST 还要求同源 `Origin` 和 JSON。禁止查询参数。

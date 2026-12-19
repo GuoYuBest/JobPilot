@@ -74,6 +74,12 @@ _MESSAGES = {
     "context.summarized": "开发上下文摘要已保存",
     "retrieval.extracted": "检索词提取完成",
     "retrieval.static": "已提供静态定位候选",
+    "retrieval.enabled": "本轮已开启 Gemma 代码检索",
+    "retrieval.keywords": "Gemma 提取代码检索词",
+    "retrieval.locate": "Gemma 选择代码候选",
+    "retrieval.filter": "Gemma 筛选长搜索结果",
+    "retrieval.delivered": "CLI 已确认收到精简搜索结果",
+    "retrieval.reread": "CLI 已确认同参数完整重查",
     "retrieval.no_match": "预检索未定位，需角色补查",
     "retrieval.code_selected": "本机已选择代码坐标",
     "retrieval.code_empty": "本机未选出坐标，沿用静态检索",
@@ -155,6 +161,9 @@ class MonitorEvent(BaseModel):
     cache_write_input_tokens: Counter | None = None
     output_tokens: Counter | None = None
     reasoning_output_tokens: Counter | None = None
+    gemma_tokens: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
+    before_tokens: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
+    after_tokens: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @field_validator("agent_call_id")
     @classmethod

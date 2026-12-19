@@ -1,5 +1,7 @@
 # 工作流编排
 
+普通 Codex 请求在启用 `gemma_code` 时由[入口](entry.py)绑定[检索计量](../logger/README.md#gemma-代码辅助)。入口不为刷新评测页启动角色，评测副本和本机独立角色不计入代码辅助参与率。
+
 [工作台目录](../README.md) · [调用方式](#直接调用) · [原任务恢复](#原任务恢复) · [意图与角色路由](intent/README.md)
 
 [开发入口](entry.py)接收本轮请求和宿主授权，协调意图识别、角色顺序与验收。使用[任务库](task_store.py)保存进度，按[人工决定](task_decisions.py)核验恢复条件。模型调用由[模型适配器](../models/README.md)负责。

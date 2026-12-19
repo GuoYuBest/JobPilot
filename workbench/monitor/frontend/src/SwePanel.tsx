@@ -10,7 +10,7 @@ import {
   toolStages, toolSubtypes, traceLabels, traceRows, type TraceStage,
 } from './swe-tools'
 import {
-  isJudged, measuredCases, type Outcome, pairedCases, readSwe, summarize, type SweCase, type SweReport, toolComparison,
+  isJudged, measuredCases, type Outcome, outcomeLabels, pairedCases, readSwe, summarize, type SweCase, type SweReport, toolComparison,
 } from './swe-report'
 import { useTaskRead } from './use-task-read'
 import { gpTotals } from './swe-gp'
@@ -20,7 +20,6 @@ import './swe-panel.css'
 const labels = { direct: 'Codex 直连', platform: 'JobPilot 工作台' }
 const names = { direct: '左侧 · Codex 直连', platform: '右侧 · JobPilot 工作台' }
 const sides = ['direct', 'platform'] as const
-const states = { resolved: '已解决', unresolved: '未解决', error: '执行异常', blocked: '受阻' }
 const number = (n: number | null | undefined) => n?.toLocaleString('zh-CN') ?? '—'
 const dateLabel = (report: SweReport) => new Date(report.created).toLocaleString('zh-CN', { hour12: false })
 type Value = number | null | undefined
@@ -104,7 +103,7 @@ function Results({ item, outcome, reference }: {
   return <div>
     <div className="row">
       {outcome.gp && <b>{outcome.gp.model}{outcome.gp.assisted && ' · 辅助'}</b>}
-      <b className={'swe-result ' + outcome.status}>{states[outcome.status]}</b>
+      <b className={'swe-result ' + outcome.status}>{outcomeLabels[outcome.status]}</b>
       <span>修复 <Metric value={outcome.fixed} base={base?.fixed} /> / {item.red}</span>
       <span>回归 <Metric value={outcome.retained} base={base?.retained} /> / {item.green}</span>
     </div>

@@ -12,6 +12,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from pydantic import Field, TypeAdapter
 
 from backend.config import get_assist_llm
+from workbench.logger.retrieval_metrics import measure_attempt
 
 from .gemma_client import _read_gemma_text, _request_gemma
 from .gemma_client import open_gemma_client as _open_client
@@ -124,11 +125,12 @@ def extract_features(
     """仅接收本轮任务目标。隔离外层回调，失败不重试，不外传原始异常。"""
     if not isinstance(text, str) or not text.strip():
         raise ValueError("检索目标不能为空")
-    try:
-        return Context().run(_extract, text, for_code, record_tokens)
-    except Exception:
-        pass
-    raise RuntimeError("本机检索词提取失败")
+    with measure_attempt("keywords" if for_code else None, record_tokens) as record:
+        try:
+            return Context().run(_extract, text, for_code, record)
+        except Exception:
+            pass
+        raise RuntimeError("本机检索词提取失败")
 
 
 def _select(
@@ -147,7 +149,11 @@ def _select(
 
 
 def select_candidates(
-    text: str, candidates: list[str], *, record_tokens: Callable[[int], None] | None = None
+    text: str,
+    candidates: list[str],
+    *,
+    record_tokens: Callable[[int], None] | None = None,
+    for_search: bool = False,
 ) -> tuple[int, ...]:
     """只接收当轮原话和已授权的简短符号描述。返回从 1 开始的编号，空数组表示无匹配。"""
     if not isinstance(text, str) or not text.strip():
@@ -158,8 +164,9 @@ def select_candidates(
         or any(not isinstance(item, str) or not item.strip() for item in candidates)
     ):
         raise ValueError("须提供 1 至 8 条非空候选描述")
-    try:
-        return Context().run(_select, text, candidates, record_tokens)
-    except Exception:
-        pass
-    raise RuntimeError("本机候选选择失败")
+    with measure_attempt("filter" if for_search else "locate", record_tokens) as record:
+        try:
+            return Context().run(_select, text, candidates, record)
+        except Exception:
+            pass
+        raise RuntimeError("本机候选选择失败")

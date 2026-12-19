@@ -196,6 +196,11 @@ _JSON: dict[str, Any] = dict(ensure_ascii=False, separators=(",", ":"), allow_na
 _EMPTY_TOKENS = count_tokens_approximately([""])
 
 
+def estimate_output_tokens(text: str) -> int:
+    """扣除同一种空消息的角色和封装开销，估算不进入实际用量。"""
+    return count_tokens_approximately([text]) - _EMPTY_TOKENS
+
+
 @dataclass(slots=True)
 class ToolReading:
     """仅保留白名单操作和计量。开始时就绑定响应，完成事件只补充同一条。"""
@@ -259,8 +264,7 @@ class ToolReading:
             if text is None:
                 return
             size = len(text.encode("utf8"))
-            # 扣除同一种空消息的角色和封装开销，估算不进入实际用量。
-            tokens = count_tokens_approximately([text]) - _EMPTY_TOKENS
+            tokens = estimate_output_tokens(text)
         except (ValueError, TypeError, RecursionError, OverflowError):
             # 不完整或无法编码的返回内容不影响该工具的其他计量。
             return

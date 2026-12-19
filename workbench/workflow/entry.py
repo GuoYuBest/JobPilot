@@ -33,6 +33,7 @@ from workbench.logger import (
     request_context,
 )
 from workbench.logger.event_labels import summarize_request
+from workbench.logger.retrieval_metrics import measure_retrieval
 from workbench.models.agent_runtime import AgentModel, AgentProvider, agent_session
 from workbench.models.codex_workspace import (
     CHILD_MARKER,
@@ -210,6 +211,9 @@ def _dispatch_request(
         open_task_store() if session and can_execute else nullcontext(),
         tool_session() if settings.standard_tools else nullcontext(),
         retrieval_session(current_text, "static" if is_local or is_gp else retrieval),
+        measure_retrieval()
+        if retrieval == "gemma_code" and not (is_local or is_gp or in_evaluation())
+        else nullcontext(),
     ):
         return service.router.route(
             current_text,

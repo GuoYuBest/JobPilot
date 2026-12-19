@@ -76,6 +76,9 @@ _METRICS = {
     "cache_write_input_tokens",
     "output_tokens",
     "reasoning_output_tokens",
+    "gemma_tokens",
+    "before_tokens",
+    "after_tokens",
 }
 EVENT_LABELS: dict[str, set[str] | frozenset[str]] = {
     "entry": {"chat", "manual"},

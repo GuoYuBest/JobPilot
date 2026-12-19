@@ -1,5 +1,7 @@
 # 监测页面源码
 
+[Gemma 评测](GemmaPanel.tsx)通过 `#gemma` 懒加载，沿用[主题变量](gemma-panel.css)、`useTaskRead` 的超时和旧读取取消机制。可见时轮询[只读接口](gemma-report.ts) `GET /api/gemma`，复用 `request`、`count`、`isGemmaModel`、`isRequestId` 与 `requestHash`，校验同题计数、阶段次序、计量与重查分母后展示。GP 区独立复用 `readSwe`、`validHistory` 与 `outcomeLabels`，按各侧的 `gp.model` 识别记录。LangChain 的检索、模型与回调接口不负责 React 视图或浏览器报告校验。页面仅读取同源聚合数据，不接触原始日志或调用模型。见[组件与接口测试](gemma-report.test.ts)及[导航测试](navigation.test.ts)。
+
 [调用关联](trace.ts) 在请求内按角色和宿主调用编号分隔工具，复用原事件、链耗时及用量统计。[执行流程](execution-flow.ts) 将有编号的调用与[调度和回执](task-api.ts)关联，按次生成节点和工具分组。窗口截断时只保留可见证据，缺号、角色冲突或重复启动不猜配。见[交错调用](trace.test.ts)和[返修关联](execution-flow.test.ts)。
 
 项目经理的规划调用由 [开发入口](../../../workflow/intent/intent_router.py) 校验并保存，没有执行回执。页面复用 [TaskState.phase](../../../workflow/intent/task_state.py) 在[原任务接口](../../backend/task_api.py)中提供的阶段和成果字段。仅在同阶段最后一次调度有可核实编号时标注保存结果，早期澄清调用不沿用最新成果。需求文档须已就绪，计划还须有调度和子任务。单独的 LangChain 链结束事件不能证明成果已通过业务校验。展示结果不影响决策、授权或交付。见[页面回归](task-panel.test.ts)。

@@ -95,7 +95,7 @@ def _select_reply(
     name: str, task: str, selection: SearchSelection, body: ToolBody, role: Role, start: float
 ) -> dict[str, object] | None:
     try:
-        picks = select_candidates(task, selection.cards)
+        picks = select_candidates(task, selection.cards, for_search=True)
     except (ValueError, RuntimeError):
         log_event(
             "retrieval.search_failed",

@@ -1,0 +1,100 @@
+.gemma {
+  padding: 22px max(24px, (100% - 1550px) / 2) 32px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.gemma :is(.summary, .row) { flex-wrap: wrap; }
+.gemma a {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--primary);
+  text-decoration: none;
+}
+.gemma a:hover { text-decoration: underline; }
+.gemma .panel-bar { padding: 10px 20px; color: var(--sub); }
+.gemma h2 { font-size: 16px; color: var(--ink); }
+.gemma h2 svg { color: var(--primary); }
+.gemma label { display: flex; align-items: center; gap: 10px; white-space: nowrap; }
+.gemma select {
+  color: var(--ink);
+  background: var(--card);
+  font-size: 13px;
+  height: 34px;
+  max-width: min(52vw, 580px);
+  text-overflow: ellipsis;
+  padding-inline: 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+.gemma select:hover { border-color: var(--primary); }
+.gemma-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  padding: 12px 20px;
+  color: var(--sub);
+}
+.gemma-meta b {
+  padding: 2px 9px;
+  border-radius: 5px;
+  color: var(--primary);
+  background: var(--accent);
+}
+.gemma-compare {
+  display: grid;
+  grid-template-columns: minmax(560px, 1.65fr) minmax(386px, 1fr);
+}
+.gemma-scroll, .gemma-compare { overflow: auto; max-height: 420px; }
+.gemma table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+.gemma th, .gemma td {
+  border-block-start: 1px solid var(--line);
+  font-weight: 400;
+  padding: 9px 14px;
+  text-align: right;
+}
+.gemma .panel-bar + .gemma-scroll thead th { border: none; }
+.gemma tr > :first-child { text-align: left; padding-left: 20px; }
+.gemma tr > :last-child { padding-right: 20px; }
+.gemma th { font-weight: 500; }
+.gemma thead th {
+  position: sticky;
+  top: 0;
+  background: var(--soft);
+  color: var(--sub);
+}
+.gemma tbody tr:hover { background: var(--soft); }
+.gemma :is(th,td) small { display: block; color: var(--sub); font-size: 12px; }
+.gemma-compare table + table { border-left: 1px solid var(--line); }
+.gemma-compare :is(th, td) { padding: 8px 12px; }
+.gemma-compare tr > :nth-child(2) { --series: var(--blue); }
+.gemma-compare tr > :nth-child(3) { --series: var(--primary); }
+.gemma-compare thead th::before {
+  content: '';
+  display: inline-block;
+  background: var(--series);
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 2px;
+}
+.gemma-compare thead th:is(:first-child, :nth-child(4))::before { display: none; }
+.gemma-compare table:first-child td:has(.gemma-bar) { width: 35%; }
+.gemma-bar { display: grid; grid-template-columns: minmax(48px, 1fr) 54px; align-items: center; gap: 8px; }
+.gemma-bar span, .gemma-bar i { display: block; height: 9px; border-radius: 3px; }
+.gemma-bar span { background: var(--line); }
+.gemma-bar i { background: var(--series); }
+.gemma .gemma-rise { color: color-mix(in srgb, var(--green) 80%, var(--ink)); font-weight: 600; }
+.gemma .gemma-drop { color: color-mix(in srgb, var(--red) 80%, var(--ink)); font-weight: 600; }
+.gemma-facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding-block: 14px; }
+.gemma-facts div { padding: 0 20px; }
+.gemma-facts div + div { border-left: 1px solid var(--line); }
+.gemma-facts dt, .gemma-facts small { color: var(--sub); }
+.gemma-facts small { font-size: 13px; font-weight: 400; margin-left: 5px; }
+.gemma-facts dd { margin-top: 3px; font-size: 21px; font-weight: 600; }
+.gemma p { margin: 0; color: var(--sub); }
+.gemma .panel p { padding: 11px 20px; }
+.gemma .panel :not(.panel-bar) + p { border-top: 1px solid var(--line); }
+.gemma > p { text-align: center; }

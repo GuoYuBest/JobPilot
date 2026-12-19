@@ -10,9 +10,15 @@
 
 [工具分类](tool_names.py)允许一个固定名称对应多个已知子类。`inspect_code` 同时计入文本检索和文件读取，全程按编号只计一次。`verify_python` 按请求的四种检查标记工具子类，计为一次验证请求，子类不代表每项都已执行或通过。复用 [SWE 计量器](swe_tools.py)处理组合，LangChain 生命周期回调无法观察 CLI 内部的工具编号。参数与正文不进入日志，见[计量测试](../../tests/test_swe_usage.py)。
 
-本机代码定位只记录选中、空选或失败和耗时，不记录候选、输入或模型答复。只读沙箱以 `retrieval.batch` 记录批次及耗时，核对命中用 `retrieval.reused`。这两项不计入工具次数，不记录路径、指纹或文本。
+本机代码定位的结果事件记录选中、空选或失败和耗时，不记录候选、输入或模型答复。只读沙箱以 `retrieval.batch` 记录批次及耗时，核对命中用 `retrieval.reused`。这两项不计入工具次数，不记录路径、指纹或文本。
 
 宿主按角色计划执行的首批变动读取另标记 `retrieval.planned`，只附角色。统计模型发起的工具调用和宿主自动读取时分别列出，勿重复累计 `retrieval.batch`。实时和历史回归见[监测测试](../../tests/test_monitor_api.py)。
+
+### Gemma 代码辅助
+
+[计量上下文](retrieval_metrics.py)在普通工作台启用 `gemma_code` 的 Codex 调度中记录 `retrieval.enabled`。用 `retrieval.keywords`、`retrieval.locate`、`retrieval.filter` 区分代码检索词扩展、候选选择和长搜索筛选。每次尝试记录结果、耗时和可得的 `gemma_tokens` 输入输出合计，含失败的已报用量。静态定位、文档提词、评测及主角色调用不混入。无启用记录的旧数据不用于计算参与率。
+
+[角色宿主](../models/swe_driver.py)只在 CLI 成功原样回显后记录 `retrieval.delivered` 的 `before_tokens` 和 `after_tokens`。同一会话后来用同工具同参数首次成功重查完整结果才记 `retrieval.reread` 的 `after_tokens`。并发、缺失回显、截断和错误均不计。不覆盖其他参数或按行补读，也不能判断模型是否已理解。估算沿用 LangChain `count_tokens_approximately` 和工具输出口径，不并入真实模型用量。模型回调看不到宿主筛选前的回执及 CLI 签收，故复用宿主验证和本机模型现有用量回调。见 [Gemma 评测](../monitor/backend/README.md#gemma-评测)。
 
 工作台[标准工具词表](tool_names.py)仅按 `jobpilot` 命名空间与明确的动态工具名归类。监测日志记录固定工具名，SWE 复用检索、阅读和验证子类，命令动作留空。协议完成时核对 动态工具成功标志及标准工具单个文本块的 JSON 状态。空匹配是正常返回，业务失败保留为失败事件，仅输出固定原因。命名空间、参数、错误详情和原文均不写入日志。复用 CLI 的 `CodexEvents`、SWE 的 `ToolReading` 和 LangChain `count_tokens_approximately`。LangChain 的工具回调不能直接观察 CLI 内部动态工具结果。见[事件校验](../../tests/test_codex_events.py)与[计量测试](../../tests/test_swe_usage.py)。
 

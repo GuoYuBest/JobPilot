@@ -23,6 +23,7 @@ from workbench.logger.llm_log import get_llm_log_directory
 
 from .assist_api import ASSIST_PATH, create_assist_router
 from .event_feed import EventFeed
+from .gemma_api import GEMMA_PATH, GemmaDashboard, read_gemma_dashboard
 from .model_settings_api import MODEL_SETTINGS_PATH, create_model_settings_router
 from .monitor_events import EventBatch
 from .quiz_api import QUIZ_ROUTES, create_quiz_router
@@ -51,6 +52,7 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
     route = path.rstrip("/")
     is_json_api = path in QUIZ_ROUTES or path in (
         ASSIST_PATH,
+        GEMMA_PATH,
         MODEL_SETTINGS_PATH,
         SWE_PATH,
         SWE_HISTORY_PATH,
@@ -171,6 +173,16 @@ def create_app(
     @app.get(SWE_HISTORY_PATH)
     def get_swe_history() -> SweHistory:
         return read_swe_history(directory)
+
+    @app.get(GEMMA_PATH)
+    def get_gemma() -> GemmaDashboard:
+        # 注入独立日志的测试服务不能读到真实工作区的评测结果。
+        root = Path(__file__).resolve().parents[3] if include_tasks else directory
+        try:
+            return read_gemma_dashboard(directory, root / "output" / "tests")
+        except (OSError, ValueError, RuntimeError) as error:
+            _logger.error("Gemma 评测不可用 | type=%s", type(error).__name__)
+            raise HTTPException(503, "无法读取 Gemma 评测，请检查本机配置与日志。") from None
 
     @app.get("/api/question-bank")
     def get_question_bank() -> QuestionBank:

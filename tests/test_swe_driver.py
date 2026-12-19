@@ -552,6 +552,7 @@ def test_search_delivery_rechecks_original_on_repeat_and_after_edit(name: str) -
         patch.object(swe_driver, "is_request_tracked", return_value=True),
         patch.object(agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)),
         patch.object(search_delivery, "select_candidates", return_value=(2,)) as select,
+        patch.object(swe_driver, "log_event") as events,
     ):
         subprocess.run(["git", "init", "-q"], cwd=root, check=True)
         folder = root / "workbench/tools"
@@ -593,6 +594,49 @@ def test_search_delivery_rechecks_original_on_repeat_and_after_edit(name: str) -
             select.assert_called_once()
             assert select.call_args.args[0] == task
             assert "lookup" not in str(select.call_args) and "_source" not in str(select.call_args)
+            usage = [c for c in events.call_args_list if c.args[0].startswith("retrieval.")]
+            assert [c.args[0] for c in usage] == ["retrieval.delivered", "retrieval.reread"]
+            assert usage[0].kwargs["before_tokens"] == usage[1].kwargs["after_tokens"]
+            assert 0 < usage[0].kwargs["after_tokens"] < usage[0].kwargs["before_tokens"]
+            assert "lookup" not in str(usage)
+
+
+@pytest.mark.parametrize("echo", [True, False])
+def test_search_metrics_need_original_echo_before_new_query(echo: bool) -> None:
+    name = "search_code"
+    args: dict[str, object] = {"query": "lookup"}
+    text = "workbench/tools/a.py:1: lookup()\nworkbench/tools/b.py:1: lookup()" + "z" * 2800
+    original = agent_tools._result(text, name=name)
+    with (
+        evaluation_workspace("gpt-test") as root,
+        retrieval_session("定位查询函数", "gemma_code"),
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(search_delivery, "has_public_paths", return_value=True),
+        patch.object(search_delivery, "select_candidates", return_value=(1,)),
+        patch.object(
+            agent_tools,
+            "call_read_batch",
+            side_effect=lambda _, root, calls: [original] * len(calls),
+        ),
+        patch.object(swe_driver, "log_event") as log,
+    ):
+        session = _reader(root, Role.PROJECT_MANAGER, evaluation=False)
+        pairs = [_queue_tool(session, name, args) for _ in range(2)]
+        session.flush_reads()
+        for (_, params), line in zip(pairs, session.pending.splitlines(), strict=True):
+            item = params["item"]
+            item.update(json.loads(line)["result"], status="completed")
+            if not echo:
+                item["contentItems"] = []
+            session.receive(json.dumps(dict(method="item/completed", params=params)).encode())
+        session.pending = b""
+        assert log.call_count == int(echo)
+        _invoke_once(session, name, args, contentItems=[])
+        _invoke_once(session, name, {"query": "different"})
+        assert log.call_count == int(echo)
+        _invoke_once(session, name, args)
+        _invoke_once(session, name, args)
+        assert log.call_count == 2 * int(echo)
 
 
 @pytest.mark.parametrize("mode", ["diff_first", "read_first", "separate", "swapped", "tester"])

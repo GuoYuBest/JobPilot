@@ -1,0 +1,171 @@
+"""从真实日志写入到监测接口的 Gemma 检索统计。只使用临时文件和虚构响应。"""
+
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from backend.config import DevelopmentLogSettings
+from workbench.logger import configure_llm_logging, request_context, shutdown_llm_logging
+from workbench.logger.retrieval_metrics import measure_retrieval
+from workbench.models import query_features
+from workbench.models.gemma import GemmaSession
+from workbench.monitor.backend.gemma_api import read_runtime
+from workbench.monitor.backend.monitor_api import create_app
+
+_HEADERS = {"Sec-Fetch-Site": "same-origin"}
+_URL = "http://127.0.0.1:8765"
+
+
+def _line(event: str, request: str = "a", **values: object) -> str:
+    return (
+        json.dumps(
+            dict(
+                timestamp="2026-12-19T12:00:00+08:00",
+                request_id=request,
+                level="INFO",
+                event=event,
+                message="sensitive-prompt",
+                **values,
+            )
+        )
+        + "\n"
+    )
+
+
+def test_gemma_attempts_preserve_existing_usage_and_hide_content(tmp_path: Path) -> None:
+    def invoke(*args: object) -> str:
+        record = args[-1]
+        if callable(record):
+            record(17)
+        return '["orders"]' if "keywords" in str(args[1]) else "[1]"
+
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    try:
+        with (
+            request_context("sample"),
+            patch.object(query_features, "_invoke_gemma", side_effect=invoke),
+        ):
+            session = GemmaSession()
+            with measure_retrieval():
+                assert session.keywords("private-keywords") == ("orders",)
+                assert session.select("private-task", ["one", "two"]) == (1,)
+                assert session.tokens == 34 and session.usage_reports == 2
+                assert query_features.select_candidates(
+                    "private-task", ["one", "two"], for_search=True
+                ) == (1,)
+                with patch.object(query_features, "_invoke_gemma", side_effect=TimeoutError):
+                    try:
+                        session.select("private-task", ["one"])
+                    except RuntimeError:
+                        pass
+                    else:
+                        raise AssertionError("必须保留失败语义")
+            session.select("private-task", ["one"])
+    finally:
+        shutdown_llm_logging()
+    raw = (tmp_path / "llm.jsonl").read_text("utf8")
+    assert "private" not in raw and "orders" not in raw and "TimeoutError" not in raw
+    result = read_runtime(tmp_path)
+    assert result.participated == result.requests == 1
+    assert [s.calls for s in result.stages] == [1, 2, 1]
+    assert [s.failures for s in result.stages] == [0, 1, 0]
+    assert all(s.known_tokens == 17 and s.usage_reports == 1 for s in result.stages)
+    assert result.recent[0].tokens is None and result.recent[0].message.endswith("失败")
+
+
+def test_gemma_runtime_counts_only_paired_results_across_rotation(tmp_path: Path) -> None:
+    (tmp_path / "llm.jsonl.2026-12-18").write_text(
+        _line("retrieval.code_selected", "legacy")
+        + _line("retrieval.static", "legacy")
+        + _line("gemma.requested", "manual")
+        + _line("retrieval.enabled") * 2
+        + _line("retrieval.enabled", "idle")
+        + _line("retrieval.search_selected"),
+        encoding="utf8",
+    )
+    delivery = _line("retrieval.delivered", before_tokens=840, after_tokens=300)
+    reread = _line("retrieval.reread", after_tokens=824)
+    (tmp_path / "llm.jsonl").write_text(
+        "broken\n"
+        + _line("retrieval.reread", "wrong", after_tokens=900)
+        + _line("retrieval.delivered", "wrong", before_tokens=880, after_tokens=50)
+        + reread
+        + delivery * 2
+        + reread * 2
+        + _line("retrieval.search_kept")
+        + _line("retrieval.search_unavailable")
+        + _line("retrieval.search_failed")
+        + _line("retrieval.locate", "orphan", elapsed_ms=1000, status="completed")
+        + "".join(
+            _line("retrieval.locate", status="completed", elapsed_ms=i, gemma_tokens=0)
+            for i in range(1, 41)
+        ),
+        encoding="utf8",
+    )
+    with TestClient(create_app(tmp_path), base_url=_URL, headers=_HEADERS) as client:
+        response = client.get("/api/gemma")
+        assert response.status_code == 200 and "sensitive" not in response.text
+        assert response.json()["offline"]["unavailable"]
+        data = response.json()["runtime"]
+        assert data == client.get("/api/gemma").json()["runtime"]
+        assert data["skipped"] == 1
+        assert data["requests"] == 2 and data["participated"] == 1
+        assert data["legacy_selected"] == data["static_events"] == data["gemma_requests"] == 1
+        assert data["stages"][0]["mean_ms"] is None
+        stage = data["stages"][1]
+        assert stage["calls"] == stage["usage_reports"] == 40 and stage["known_tokens"] == 0
+        assert stage["mean_ms"] == 20.5 and stage["p95_ms"] == 38
+        assert len(data["recent"]) == 30 and data["recent"][0]["elapsed_ms"] == 40
+        assert data["selected"] == data["kept"] == data["failed"] == data["unavailable"] == 1
+        assert data["measured"] == data["rereads"] == 1
+        assert (data["before_tokens"], data["after_tokens"], data["reread_tokens"]) == (
+            840,
+            300,
+            824,
+        )
+
+
+def test_gemma_unsafe_totals_skip_only_affected_events(tmp_path: Path) -> None:
+    limit = 2**53 - 1
+    (tmp_path / "llm.jsonl").write_text(
+        _line("retrieval.enabled")
+        + _line("retrieval.filter", status="completed", elapsed_ms=5, gemma_tokens=1)
+        + _line("retrieval.filter", status="completed", elapsed_ms=5, gemma_tokens=limit)
+        + _line("retrieval.locate", status="completed", elapsed_ms=5, gemma_tokens=limit)
+        + _line("retrieval.search_selected")
+        + _line("retrieval.delivered", before_tokens=8, after_tokens=4)
+        + _line("retrieval.reread", after_tokens=8)
+        + _line("retrieval.search_selected", "b")
+        + _line("retrieval.delivered", "b", before_tokens=limit, after_tokens=4)
+        + _line("retrieval.search_selected", "c")
+        + _line("retrieval.delivered", "c", before_tokens=10, after_tokens=2)
+        + _line("retrieval.reread", "c", after_tokens=limit)
+        + _line("retrieval.keywords", status="completed", elapsed_ms=5, gemma_tokens=2),
+        encoding="utf8",
+    )
+    result = read_runtime(tmp_path)
+    assert result.skipped == 4
+    assert [s.known_tokens for s in result.stages] == [2, 0, 1]
+    assert result.measured == 2 and result.rereads == 1
+    assert (result.before_tokens, result.after_tokens, result.reread_tokens) == (18, 6, 8)
+
+
+def test_gemma_access_and_missing_or_unavailable_data(tmp_path: Path) -> None:
+    with TestClient(create_app(tmp_path), base_url=_URL) as client:
+        assert client.get("/api/gemma").status_code == 403
+        assert client.get("/api/gemma", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+        assert client.get("/api/gemma?path=other", headers=_HEADERS).status_code == 400
+        assert (
+            client.post("/api/gemma", headers={**_HEADERS, "origin": _URL}, json={}).status_code
+            == 405
+        )
+        empty = client.get("/api/gemma", headers=_HEADERS).json()
+        assert empty["runtime"]["requests"] == 0 and not empty["runtime"]["recent"]
+        assert all(s["p95_ms"] is None for s in empty["runtime"]["stages"])
+        with patch(
+            "workbench.monitor.backend.gemma_api.iter_history", side_effect=OSError("private")
+        ):
+            error = client.get("/api/gemma", headers=_HEADERS)
+            assert error.status_code == 503 and "private" not in error.text

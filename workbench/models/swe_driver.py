@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 import subprocess
 from collections import deque
 from collections.abc import Iterator
@@ -20,6 +21,7 @@ from backend.config import REASONING_EFFORTS
 from workbench.agents import ROLE_REGISTRY, Role
 from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.logger.codex_events import CodexEvents
+from workbench.logger.swe_tools import estimate_output_tokens
 from workbench.logger.swe_usage import TOOL_TYPES, TurnMeter
 from workbench.tools import agent_tools
 from workbench.tools.continuation import current_reads
@@ -143,6 +145,9 @@ class _Session:
         self.requests: set[int | str] = set()
         self.queued_reads: dict[str, int | str] = {}
         self._ticket_replies: dict[str, _Object] = {}
+        self._search_replies: dict[str, tuple[int | None, _Object]] = {}
+        self._filtered_search: tuple[str, object] | None = None
+        self._rechecks: set[str] = set()
         self.flush_at = 0.0
         self.started = 0.0
         self.timeout: int | None = None
@@ -503,6 +508,28 @@ class _Session:
                 and item.get("success") is True
                 and item.get("error") is None
             )
+            self._rechecks.discard(call_id)
+            if expected := self._search_replies.pop(call_id, None):
+                before, reply = expected
+                if successful and item.get("contentItems") == reply["contentItems"]:
+                    after = estimate_output_tokens(reply["contentItems"][0]["text"])
+                    if before is not None:
+                        self._filtered_search = signature
+                        log_event(
+                            "retrieval.delivered",
+                            "CLI 已确认收到精简搜索结果",
+                            role=self.events.role,
+                            before_tokens=before,
+                            after_tokens=after,
+                        )
+                    elif signature == self._filtered_search:
+                        self._filtered_search = None
+                        log_event(
+                            "retrieval.reread",
+                            "CLI 已确认同参数完整重查",
+                            role=self.events.role,
+                            after_tokens=after,
+                        )
             if (
                 successful
                 and ticket_reply is not None
@@ -516,6 +543,9 @@ class _Session:
             raise ValueError("动态工具编号重复")
         else:
             self.active_calls[call_id] = signature
+            # 同批或此前已并行发起的相同查询不能算作看过精简结果后的补读。
+            if signature == self._filtered_search:
+                self._rechecks.add(call_id)
 
     def _call_tool(self, message: _Object) -> None:
         params = message.get("params")
@@ -623,7 +653,21 @@ class _Session:
             _check_tool_outcome(name, reply)
         self._guard_tools()
         if not self.evaluation and isinstance(self.events.role, Role):
+            originals: tuple[_Object, ...] = tuple(results)
             filter_search_results(self.cwd, self.events.role, calls, results, self._guard_tools)
+            for key, original, result in zip(batch, originals, results, strict=True):
+                if result is not original:
+                    before = estimate_output_tokens(original["contentItems"][0]["text"])
+                    self._search_replies[key] = before, result
+                elif key in self._rechecks and result["success"]:
+                    body = decode_reply(self.active_calls[key][0], result)
+                    if (
+                        body.status == "ok"
+                        and not body.truncated
+                        and "[redacted]" not in body.text
+                        and not re.search(r"(?m)^\[\d+ error=", body.text)
+                    ):
+                        self._search_replies[key] = None, result
         # CLI 完成事件不能证明模型看到了正文。按最终交付内容登记证据。
         if self.evidence is not None:
             self.evidence.record_batch(list(zip(batch, calls, results, strict=True)))

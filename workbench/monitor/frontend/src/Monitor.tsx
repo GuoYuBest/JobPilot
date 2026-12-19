@@ -51,6 +51,9 @@ const QuizResults = lazy(() => import('./QuizResults').catch(() => ({
 const SwePanel = lazy(() => import('./SwePanel').catch(() => ({
   default: () => <main role="alert">代码评测页面加载失败，请刷新浏览器。</main>,
 })))
+const GemmaPanel = lazy(() => import('./GemmaPanel').catch(() => ({
+  default: () => <main role="alert">Gemma 评测页面加载失败，请刷新浏览器。</main>,
+})))
 
 type RequestProps = {
   trace?: Trace; traces: Trace[]; workflow?: Workflow | null; hasTask: boolean
@@ -323,6 +326,11 @@ export function Monitor() {
       {view === 'swe' && (
         <Suspense fallback={<main role="status">正在加载代码评测…</main>}>
           <SwePanel />
+        </Suspense>
+      )}
+      {view === 'gemma' && (
+        <Suspense fallback={<main role="status">正在加载 Gemma 评测…</main>}>
+          <GemmaPanel />
         </Suspense>
       )}
       {drawer && <button className="backdrop" aria-label="收起请求历史" onClick={() => setDrawer(false)} />}

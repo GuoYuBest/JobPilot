@@ -591,7 +591,7 @@ def test_plan_locations_follow_the_current_task_without_sharing_verdicts(cli: Mo
 
 
 def test_pathless_retrieval_reaches_original_roles_without_extra_turns(
-    cli: Mock, monkeypatch: pytest.MonkeyPatch
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     settings = get_development_settings().model_copy(
         update={"standard_tools": True, "project_retrieval": "gemma_code"}
@@ -614,6 +614,12 @@ def test_pathless_retrieval_reaches_original_roles_without_extra_turns(
     ):
         result = run_development("修改 subtotal 函数并验证", execute=True)
     assert result.status == "routed" and driver.call_count == 5
+    events = [
+        json.loads(line)["event"]
+        for line in (tmp_path / "llm.jsonl").read_text("utf8").splitlines()
+    ]
+    assert events.count("retrieval.enabled") == 1
+    assert not {"retrieval.keywords", "retrieval.locate", "retrieval.filter"}.intersection(events)
     for index, call in enumerate(driver.call_args_list):
         prompt = call.kwargs["prompt"].decode()
         assert ("workbench/context/price.py:subtotal L1" in prompt) == (index != 1)

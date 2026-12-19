@@ -5,6 +5,7 @@ import { groupLabels, isSubtype, type Stage, stageLabels, type ToolCounts, toolM
 import { isObject } from './workflow.ts'
 
 export { type Stage, stageLabels }
+export const outcomeLabels = { resolved: '已解决', unresolved: '未解决', error: '执行异常', blocked: '受阻' }
 export type Outcome = {
   status: 'resolved' | 'unresolved' | 'error' | 'blocked'
   fixed: number | null; retained: number | null; elapsed_ms: number
