@@ -20,8 +20,7 @@ from pydantic import Field, ValidationError
 from backend.config import get_development_settings
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.llm_log import get_llm_log_directory
-from workbench.logger.retrieval_metrics import Stage as AssistStage
-from workbench.logger.retrieval_metrics import measure_trial_attempts
+from workbench.logger.retrieval_metrics import Decision, measure_trial_attempts
 from workbench.logger.swe_usage import TurnMeter, measure_trial, start_meter
 from workbench.models.codex_workspace import (
     build_child_environment,
@@ -130,7 +129,7 @@ def _direct(
 
 
 def _tokens(
-    request_id: str, metrics: TrialMetrics | None, attempts: list[tuple[str, AssistStage]] | None
+    request_id: str, metrics: TrialMetrics | None, attempts: list[Decision] | None
 ) -> tuple[int | None, int | None]:
     directory = get_llm_log_directory(get_development_settings().logging)
     events = []
@@ -141,7 +140,9 @@ def _tokens(
         elif e is None and events and events[-1].event != "request.finished":
             damaged = True
     if not damaged and metrics and attempts is not None:
-        metrics.gemma_usage = trial_usage(events, request_id, attempts)
+        metrics.gemma_usage = trial_usage(
+            events, request_id, attempts, runtime=metrics.conditions.policy == "runtime"
+        )
     turns = [e for e in events if e.event == "turn.completed"]
     if len(turns) != sum(e.event == "codex.requested" for e in events):
         return None, None
@@ -414,7 +415,7 @@ def _collect(
         started = perf_counter()
         if arm == "platform":
             with (
-                measure_trial_attempts()
+                measure_trial_attempts(runtime=result.runtime_policy)
                 if metrics and metrics.conditions.retrieval == "gemma_code" and not resume_access
                 else nullcontext()
             ) as attempts:

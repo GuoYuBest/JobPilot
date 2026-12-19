@@ -50,6 +50,9 @@ test('拒绝损坏的指标、乱序阶段、越界请求链接和重复轮次',
     (r: GemmaReport) => { r.runtime.recent[0].tokens = -1 },
     (r: GemmaReport) => { r.runtime.participated = 6 },
     (r: GemmaReport) => { r.runtime.rereads = 3 },
+    (r: GemmaReport) => { Object.assign(r.runtime, { skips: { search_gap: 0 } }) },
+    (r: GemmaReport) => { Object.assign(r.runtime, { skips: { raw: 1 } }) },
+    (r: GemmaReport) => { Object.assign(r.runtime, { skips: null }) },
     (r: GemmaReport) => { r.offline.retrieval[0].static.f1 = 0.1 },
     (r: GemmaReport) => { r.offline.retrieval[0].static.cases = 5 },
     (r: GemmaReport) => { r.offline.delivery[0].retained = 4 },
@@ -241,6 +244,7 @@ test('区分部分缺报、全部缺报、额外消耗及零基准，不把缺�
 test('Gemma 页仅显示两项离线报告，刷新保留选择，离开时取消旧读取，不加载 GP', async t => {
   const current = structuredClone(report)
   current.runtime.skipped = 3
+  current.runtime.skips = { search_empty: 5, search_gap: 2 }
   let result: unknown = current
   const signals: AbortSignal[] = []
   const paths: string[] = []

@@ -8,7 +8,7 @@ from time import perf_counter
 
 from workbench.models.gemma import GemmaSession
 from workbench.retrieval.code_index import Symbol
-from workbench.retrieval.code_search import can_refine_candidates, matches_symbol
+from workbench.retrieval.code_search import can_refine_candidates, candidate_block, matches_symbol
 
 from .index import SourceIndex, is_test_case
 from .models import Match, RetrievalRequest, RetrievalResult, Status
@@ -23,10 +23,18 @@ _INTERFACE = re.compile(r"接口|契约|请求体|响应体|\b(?:api|interface|s
 class CodeRetriever:
     """每个实例仅服务同一份已授权文件集合。批量评测可在该集合内复用。"""
 
-    def __init__(self, sources: dict[str, str]) -> None:
+    def __init__(self, sources: dict[str, str], *, allow_file_expansion: bool = True) -> None:
+        self._allow_file_expansion = allow_file_expansion
         self._scope = frozenset(sources)
         self._index = SourceIndex(sources)
         self._searched = tuple(sorted(self._scope.difference(self._index.errors)))
+
+    def has_named_target(self, task: str, paths: list[str]) -> bool:
+        """全库词法池可忽略单字符名，判断辅助机会时仍须核对点名文件的完整符号。"""
+        prefixes = tuple(path + ":" for path in paths)
+        symbols = [s for key, s in self._index.local_python.items() if key.startswith(prefixes)]
+        duplicates = [key for key in self._index.duplicates if key.startswith(prefixes)]
+        return candidate_block(task, symbols, duplicates) == "exact"
 
     def python_locations(self, result: RetrievalResult) -> dict[str, Symbol]:
         """只保留原始 Python 定义及同文件直接依赖的位置与绑定，不保留正文和文档。"""
@@ -50,12 +58,14 @@ class CodeRetriever:
         request: RetrievalRequest,
         *,
         on_initial: Callable[[tuple[str, ...]], None] | None = None,
+        session: GemmaSession | None = None,
     ) -> RetrievalResult:
         if frozenset(request.scope) != self._scope:
             raise ValueError("检索范围与已授权快照不一致")
         start = perf_counter()
-        session = GemmaSession()
+        session = session or GemmaSession()
         status: Status
+        static_reason = None
         missing: list[str] = []
         items: list[tuple[Symbol, str]] = []
         if self._index.errors:
@@ -102,6 +112,12 @@ class CodeRetriever:
                     if preferred:
                         alternatives = [s for s in selected if s != preferred]
                         selected = [preferred]
+                if request.use_gemma and not session.calls:
+                    static_reason = (
+                        "ambiguous"
+                        if ambiguous
+                        else candidate_block(request.task, original[0], self._index.duplicates)
+                    )
                 items = [(s, "definition") for s in selected]
                 items.extend((s, "alternative") for s in alternatives)
                 reserved = {s.name for s in alternatives}
@@ -140,6 +156,7 @@ class CodeRetriever:
             session.failures,
             session.tokens,
             session.usage_reports,
+            static_reason,
         )
 
     def _gaps(
@@ -202,7 +219,11 @@ class CodeRetriever:
     ) -> tuple[list[Symbol], bool]:
         task = request.task
         pool, ambiguous = original
-        if request.use_gemma and (merged := self._file_candidates(task, pool, ambiguous)):
+        if (
+            request.use_gemma
+            and self._allow_file_expansion
+            and (merged := self._file_candidates(task, pool, ambiguous))
+        ):
             try:
                 return select_definitions(session, task, merged), False
             except (ValueError, RuntimeError):

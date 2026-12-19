@@ -12,6 +12,8 @@ from time import perf_counter
 
 from workbench.agents.role_prompts import Role
 from workbench.logger import log_event
+from workbench.logger.retrieval_metrics import SkipReason, record_skip
+from workbench.models.gemma import GemmaSession
 from workbench.retrieval import CodeRetriever, Match, RetrievalRequest, RetrievalResult
 from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.code_search import _SOURCE as _ROLE_SOURCE
@@ -79,6 +81,12 @@ def public_task_scope(
 
 _SOURCE = re.compile(r"(?:workbench/(?:[A-Za-z_]\w*/)*|tests/test_)[A-Za-z_]\w*\.py", re.ASCII)
 _FRONTEND = re.compile(r"workbench/monitor/frontend/src/(?:[\w-]+/)*[\w.-]+\.tsx?", re.ASCII)
+_INDEX_SKIPS: dict[str | None, SkipReason] = {
+    "route": "index_route",
+    "exact": "index_exact",
+    "few": "index_few",
+    "ambiguous": "index_ambiguous",
+}
 _GAPS = {
     "caller": "直接调用方",
     "definition": "目标定义",
@@ -461,19 +469,27 @@ def discover_code(
         or phase not in ("document", "task", "test", "review", "repair")
     ):
         return SourceEvidence()
+    enabled = ranking.mode == "gemma_code" and _public_task.get() is None
     query = resolve_discovery_query(root, ranking.text)
     if query is None:
+        if enabled:
+            record_skip("index_scope", role)
         return SourceEvidence()
     task, paths = query
     if not has_candidates and not all(
         _ROLE_SOURCE.fullmatch(p) or p.endswith((".ts", ".tsx")) for p in paths
     ):
+        if enabled:
+            record_skip("index_scope", role)
         return SourceEvidence()
     start = perf_counter()
     with ranking.lock:
+        skip: SkipReason | None = "index_unavailable" if enabled else None
+        session: GemmaSession | None = None
         try:
             with source_scope():
                 if paths and not has_public_paths(root, paths):
+                    skip = "index_scope" if enabled else None
                     return SourceEvidence("点名文件未通过工作台预检索范围核验，请按原权限核实。")
                 sources = load_sources(root)
                 if paths and any(
@@ -483,26 +499,54 @@ def discover_code(
             stamp = _fingerprint(root, sources)
             previous = ranking.discovery
             if previous and previous[0] == stamp:
+                skip = "index_reuse" if enabled else None
                 return _prepare_evidence(previous[1], previous[2], sources, budget, role, preferred)
+            first = ranking.candidate_sources
+            if enabled:
+                # 仅比较题面点名且经清单核准的文件。缺文件、换副本或编码变化保守走静态。
+                digests = {
+                    (str(root), path): sha256(sources[path].encode()).digest()
+                    for path in paths
+                    if path in sources
+                }
+                if previous or (first is not None and (not digests or first != digests)):
+                    skip = "index_changed"
+                    ranking.candidate_sources = {}
+                elif ranking.has_used_candidates:
+                    skip = "index_limit"
+                else:
+                    skip = None
+                    ranking.candidate_sources = digests
+            retriever = CodeRetriever(sources, allow_file_expansion=first is None)
+            if enabled and skip is None and paths and retriever.has_named_target(task, paths):
+                skip = "index_exact"
             request = RetrievalRequest(
                 role=role.value,
                 task=task,
                 scope=tuple(sources),
-                use_gemma=(
-                    ranking.mode == "gemma_code"
-                    and _public_task.get() is None
-                    and not ranking.has_checked_candidates
-                ),
+                use_gemma=enabled and skip is None,
             )
-            retriever = CodeRetriever(sources)
-            ranking.has_checked_candidates = True
-            result = retriever.retrieve(request)
+            if request.use_gemma:
+                # 异常或快照失效时不重试。仅确认未调用且快照稳定后才可交给点名定位。
+                ranking.has_used_candidates = True
+            session = GemmaSession()
+            result = retriever.retrieve(request, session=session)
+            if request.use_gemma and not result.model_calls:
+                skip = (
+                    "index_unavailable"
+                    if result.status == "failed"
+                    else _INDEX_SKIPS.get(result.static_reason, "index_static")
+                )
             symbols = retriever.python_locations(result)
             if _fingerprint(root, load_sources(root)) != stamp:
                 raise ToolError("snapshot_changed")
             evidence = _prepare_evidence(result, symbols, sources, budget, role, preferred)
             ranking.discovery = stamp, result, symbols
+            if request.use_gemma and not result.model_calls and result.status != "failed":
+                ranking.has_used_candidates = False
         except (OSError, ToolError, ValueError, RuntimeError, SyntaxError, OverflowError):
+            if enabled and skip is None and (session is None or not session.calls):
+                skip = "index_unavailable"
             log_event(
                 "retrieval.static_failed",
                 "静态定位不可用，按原范围核实",
@@ -510,6 +554,11 @@ def discover_code(
                 elapsed_ms=(perf_counter() - start) * 1000,
             )
             return SourceEvidence("预检索未能核实当前代码，请在原权限内自行补查。")
+        finally:
+            if paths and skip in ("index_unavailable", "index_scope"):
+                ranking.candidate_sources = {}
+            if skip:
+                record_skip(skip, role)
         if result.model_failures:
             log_event(
                 "retrieval.code_failed",

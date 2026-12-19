@@ -107,10 +107,13 @@ class _Ranking:
         self.initial_lines: dict[tuple[str, str], tuple[int, tuple[bytes, ...]]] = {}
         self.source_picks: tuple[str, str, tuple[Symbol, ...]] | None = None
         # 点名文件与全库定位共享一次机会。即使调用后快照失效，也不重新问模型。
-        self.has_checked_candidates = False
+        self.has_used_candidates = False
+        self.file_check: bytes | None = None
+        # 两个入口各检查一次。仅同一副本、相同点名文件快照能沿用未使用的机会。
+        self.candidate_sources: dict[tuple[str, str], bytes] | None = None
         # 工具交付与预检索各自限次。同一请求再次搜索必须能拿到原始回执。
         self.has_filtered_search = False
-        self.code_selection: tuple[bytes, tuple[str, ...]] | None = None
+        self.code_selection: tuple[str, ...] = ()
         self.discovery: tuple[bytes, RetrievalResult, dict[str, Symbol]] | None = None
         self.cache: dict[bytes, frozenset[int]] = {}
 

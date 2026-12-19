@@ -21,9 +21,11 @@ from workbench.logger.llm_log import (
     is_agent_call_event,
     is_event_label,
 )
+from workbench.logger.retrieval_metrics import SKIP_EVENTS, SKIP_MESSAGES
 from workbench.logger.workflow_progress import WorkflowProgress
 
 _MESSAGES = {
+    **{event: SKIP_MESSAGES[reason] for event, reason in SKIP_EVENTS.items()},
     "log.unavailable": "开发日志文件不可用",
     "config.failed": "开发配置加载失败",
     "request.started": "开发请求开始",

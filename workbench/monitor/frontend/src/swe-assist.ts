@@ -1,3 +1,4 @@
+import { validSkips, type SkipCounts } from './gemma-skips.ts'
 import { count } from './swe-cache.ts'
 import { isObject } from './workflow.ts'
 
@@ -8,6 +9,7 @@ export type AssistStage = {
 }
 export type AssistUsage = {
   stages: AssistStage[]
+  skips?: SkipCounts
   code_selected: number; measured: number; before_tokens: number; after_tokens: number
   rereads: number; reread_tokens: number
 }
@@ -23,7 +25,10 @@ export function validAssist(value: unknown): value is GemmaAssist {
     || (value.policy !== 'fixed' && value.policy !== 'runtime')) return false
   const u = value.usage
   if (u === null) return true
-  if (value.mode !== 'gemma_code' || !isObject(u) || Object.keys(u).length !== 7
+  if (value.mode !== 'gemma_code' || !isObject(u)) return false
+  const hasSkips = Object.hasOwn(u, 'skips')
+  if (Object.keys(u).length !== (hasSkips ? 8 : 7)
+    || (hasSkips && (value.policy !== 'runtime' || !validSkips(u.skips)))
     || !Array.isArray(u.stages) || u.stages.length !== Object.keys(assistStages).length
     || !count(u.code_selected) || !count(u.measured) || !count(u.rereads) || u.rereads > u.measured
     || !count(u.before_tokens) || !count(u.after_tokens) || !count(u.reread_tokens)

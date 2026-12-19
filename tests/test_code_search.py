@@ -23,7 +23,7 @@ from workbench.retrieval.code_search import (
 from workbench.retrieval.project_ranking import retrieval_session, select_sections
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.read_pages import capture_pages
-from workbench.tools.retrieval_scope import public_task_scope
+from workbench.tools.retrieval_scope import discover_code, public_task_scope
 from workbench.tools.source_tools import inspect_code, read_batch
 
 _PATH = "workbench/monitor/backend/invoices.py"
@@ -195,6 +195,122 @@ def test_duplicate_target_does_not_trigger_choice_between_unrelated_candidates(
         patch.object(code_search, "select_candidates", side_effect=AssertionError),
     ):
         assert code_guidance(workspace, "document") == expected
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_static_file_check_leaves_one_opportunity_for_index(workspace: Path, changed: bool) -> None:
+    # 单一业务词不足以通过文件内词法评分，全库索引能在同一文件内找到两个明确候选。
+    source = 'def add():\n    """payment"""\n    pass\ndef refund():\n    """payment"""\n    pass'
+    path = workspace / _PATH
+    path.write_text(source, encoding="utf8", newline="\n")
+    with (
+        retrieval_session(f"修改 {_PATH} payment", "gemma_code"),
+        patch.object(code_search, "select_candidates", side_effect=AssertionError),
+        patch.object(code_search, "record_skip") as skipped,
+        patch("workbench.models.query_features._invoke_gemma", side_effect=RuntimeError) as invoke,
+        patch("workbench.retrieval.retriever.hybrid_file_candidates", side_effect=AssertionError),
+    ):
+        code_guidance(workspace, "document", expand=lambda *_: [])
+        skipped.assert_called_once_with("file_few")
+        if changed:
+            path.write_text(source + "\n", encoding="utf8")
+        assert discover_code(workspace, "document", Role.PROJECT_MANAGER).rows
+        assert discover_code(workspace, "task", Role.BACKEND_DEVELOPER).rows
+        assert invoke.call_count == int(not changed)
+
+
+@pytest.mark.parametrize("change", ["none", "modified", "untracked"])
+def test_static_index_check_does_not_spend_file_choice(workspace: Path, change: str) -> None:
+    path = workspace / _PATH
+    # 每个定义只命中一个业务词，全库索引退回文件顺序，文件定位有两个正分候选。
+    source = 'def first(): return "payment"\ndef second(): return "receipt"\n'
+    path.write_text(source, encoding="utf8")
+    with (
+        retrieval_session(f"修改 {_PATH} payment receipt", "gemma_code"),
+        patch("workbench.models.query_features._invoke_gemma", side_effect=AssertionError),
+        patch("workbench.retrieval.retriever.hybrid_file_candidates", return_value=[]),
+        patch.object(code_search, "select_candidates", return_value=()) as select,
+    ):
+        discover_code(workspace, "document", Role.PROJECT_MANAGER)
+        if change == "modified":
+            path.write_text(source + "\n", encoding="utf8")
+        if change == "untracked":
+            with patch.object(code_search, "_target_paths", return_value=[]):
+                code_guidance(workspace, "document")
+        code_guidance(workspace, "document")
+        code_guidance(workspace, "task")
+        assert select.call_count == int(change == "none")
+
+
+@pytest.mark.parametrize("file_first", [False, True])
+def test_exact_short_symbol_blocks_model_in_both_orders(workspace: Path, file_first: bool) -> None:
+    source = 'def x(): pass\ndef a(): return "payment receipt"\ndef b(): return "payment receipt"'
+    (workspace / _PATH).write_text(source, encoding="utf8")
+    with (
+        retrieval_session(f"修改 {_PATH} x payment receipt", "gemma_code"),
+        patch("workbench.models.query_features._invoke_gemma") as invoke,
+        patch("workbench.tools.retrieval_scope.record_skip") as skipped,
+    ):
+        if file_first:
+            code_guidance(workspace, "document")
+        discover_code(workspace, "document", Role.PROJECT_MANAGER)
+        if not file_first:
+            code_guidance(workspace, "document")
+        invoke.assert_not_called()
+        skipped.assert_called_once_with("index_exact", Role.PROJECT_MANAGER)
+
+
+@pytest.mark.parametrize("change", ["modified", "syntax", "missing", "denied", "untracked"])
+def test_changed_file_cannot_restore_unused_opportunity(workspace: Path, change: str) -> None:
+    path = workspace / _PATH
+    source = 'def a(): return "payment"\ndef b(): return "payment"'
+    with (
+        retrieval_session(f"修改 {_PATH} payment", "gemma_code"),
+        patch("workbench.models.query_features._invoke_gemma") as invoke,
+    ):
+        path.write_text(source, encoding="utf8")
+        code_guidance(workspace, "document")
+        if change == "missing":
+            path.unlink()
+        elif change == "syntax":
+            path.write_text("def broken(", encoding="utf8")
+        elif change == "modified":
+            path.write_text(source + "\n", encoding="utf8")
+        if change == "denied":
+            with patch("workbench.tools.retrieval_scope.has_public_paths", return_value=False):
+                discover_code(workspace, "task", Role.BACKEND_DEVELOPER)
+        elif change == "untracked":
+            with patch.object(code_search, "_target_paths", return_value=[]):
+                code_guidance(workspace, "task")
+        else:
+            code_guidance(workspace, "task")
+        path.write_text(source, encoding="utf8")
+        discover_code(workspace, "task", Role.BACKEND_DEVELOPER)
+        invoke.assert_not_called()
+
+
+def test_unavailable_file_ranking_counts_only_before_attempt(workspace: Path) -> None:
+    (workspace / _PATH).write_text(_MULTIPLE, encoding="utf8")
+    with (
+        retrieval_session(_BUSINESS, "gemma_code"),
+        patch.object(code_search, "rank_symbols", side_effect=sqlite3.Error),
+        patch.object(code_search, "record_skip") as skipped,
+    ):
+        assert code_guidance(workspace, "document") is None
+        skipped.assert_called_once_with("file_unavailable")
+    with (
+        retrieval_session(_BUSINESS, "gemma_code"),
+        patch.object(
+            code_search,
+            "rank_symbols",
+            side_effect=[list(parse_symbols(_PATH, _MULTIPLE).values()), sqlite3.Error],
+        ),
+        patch.object(code_search, "select_candidates", return_value=()) as select,
+        patch.object(code_search, "record_skip") as skipped,
+    ):
+        assert code_guidance(workspace, "document") is None
+        select.assert_called_once()
+        skipped.assert_not_called()
 
 
 def test_named_and_repository_search_share_one_decision(workspace: Path) -> None:

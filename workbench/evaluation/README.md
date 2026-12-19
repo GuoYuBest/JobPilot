@@ -56,7 +56,7 @@ Recall@5 使用初排，Rerank Recall@5 使用 Gemma 流程最终结果（含保
 
 ## SWE 响应计量
 
-JP 工作台在作答配置为 `gemma_code` 的新请求内单独记录检索辅助。复用[模型调用计量](../logger/retrieval_metrics.py)、[请求事件配对](../monitor/backend/gemma_api.py)与 [TrialMetrics](trial_metrics.py)，核对请求首尾及各阶段次数，按题归档 `gemma_usage`。固定公开任务仍限制预检索和工具筛选。实际策略可按[普通工作台门槛](../tools/README.md#gemma-筛选长搜索结果)筛选长搜索结果。续答或回执不完整时不补成零次。LangChain 回调能提供单次模型用量，无法证明 CLI 接收了精简结果或是否补读。此处不增加模型调用，不改变作答、授权、统计基线或判分。
+JP 工作台在作答配置为 `gemma_code` 的新请求内单独记录检索辅助。复用[模型调用计量](../logger/retrieval_metrics.py)、[请求事件配对](../monitor/backend/gemma_api.py)与 [TrialMetrics](trial_metrics.py)，核对请求首尾及各阶段次数，按题归档 `gemma_usage`。固定公开任务仍限制预检索和工具筛选。实际策略可按[普通工作台门槛](../tools/README.md#gemma-筛选长搜索结果)筛选长搜索结果。实际策略逐题归档可核对的跳过原因次数 `skips`，与调用尝试分别对账。旧记录和固定基准无此字段。新记录空表表示无跳过事件。续答或回执不完整时不补成零次。LangChain 回调能提供单次模型用量，无法证明 CLI 接收了精简结果或是否补读。此处不增加模型调用，不改变作答、授权、统计基线或判分。
 
 
 开启首轮变动资料调度时，按同一请求的 `retrieval.planned` 事件单列宿主执行的批数。它们已计入角色只读批次耗时和搜读质量，不在模型发起的 `tool_counts.total` 内。核对总体操作量时把两项相加。角色私有材料仍计入模型输入，使用了自动展开的 `search_code` 仍按文本检索计，单看子类无法确认展开次数。宿主准备的变动资料可能因输入预算未下发，签发续读编号不等于模型已收到。

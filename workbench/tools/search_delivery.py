@@ -7,6 +7,7 @@ from time import perf_counter
 
 from workbench.agents import Role
 from workbench.logger import log_event
+from workbench.logger.retrieval_metrics import SkipReason, record_skip
 from workbench.models.query_features import select_candidates
 from workbench.retrieval.project_ranking import _scope
 from workbench.retrieval.query import COMPLETE_LIST
@@ -27,53 +28,79 @@ def filter_search_results(
 ) -> None:
     """最多替换本批中的一个列表项。不修改共享回执，重查仍走原沙箱校验。"""
     ranking = _scope.get()
-    if (
-        ranking is None
-        or ranking.mode != "gemma_code"
-        or ranking.has_filtered_search
-        or _public_task.get() is not None
-        or role not in (Role.PROJECT_MANAGER, Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER)
-    ):
+    if ranking is None or ranking.mode != "gemma_code" or _public_task.get() is not None:
         return
+
+    def skip(reason: SkipReason) -> None:
+        record_skip(reason, role)
+
+    # 范围或清单核验中止后，只按工具名计数，不再解析同批余下的回执。
+    blocked = False
     for index, (name, args) in enumerate(calls):
+        if name not in ("search_code", "inspect_code"):
+            continue
+        if blocked:
+            skip("search_batch")
+            continue
+        if role not in (Role.PROJECT_MANAGER, Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER):
+            skip("search_role")
+            continue
+        if ranking.has_filtered_search:
+            skip("search_limit")
+            continue
         original = results[index]
-        if (
-            name not in ("search_code", "inspect_code")
-            or not original["success"]
-            or not isinstance(args, dict)
-            or any(args.get(key) for key in ("symbol", "paired", "auto_read"))
-        ):
+        if not original["success"]:
+            skip("search_failed")
+            continue
+        if not isinstance(args, dict):
+            skip("search_format")
+            continue
+        if any(args.get(key) for key in ("symbol", "paired", "auto_read")):
+            skip("search_mode")
             continue
         body = decode_reply(name, original)
-        if body.status != "ok" or body.truncated or body.gaps or body.next_reads:
+        if body.status != "ok":
+            skip("search_empty" if body.status == "empty" else "search_failed")
             continue
-        selection = parse_search(name, body.text)
+        if body.truncated or body.gaps or body.next_reads:
+            skip("search_gap")
+            continue
+        selection = parse_search(name, body.text, on_skip=skip)
         if selection is None:
             continue
         query = resolve_discovery_query(root, ranking.text)
-        if (
-            query is None
-            or COMPLETE_LIST.search(ranking.text)
-            or redact_source(ranking.text) != ranking.text
-        ):
-            return
+        if query is None:
+            skip("search_scope")
+            blocked = True
+            continue
+        if COMPLETE_LIST.search(ranking.text):
+            skip("search_all")
+            blocked = True
+            continue
+        if redact_source(ranking.text) != ranking.text:
+            skip("search_private")
+            blocked = True
+            continue
         task, paths = query
         start = perf_counter()
         try:
             selected = None if paths else frozenset(selection.paths)
             with source_scope(selected=selected):
-                if not has_public_paths(root, [*paths, *selection.paths]):
-                    return
+                blocked = not has_public_paths(root, [*paths, *selection.paths])
         except (OSError, ToolError, ValueError, RuntimeError):
             log_event(
                 "retrieval.search_unavailable", "检索清单不可用，保留原回执", level=logging.WARNING
             )
-            return
+            blocked = True
         finally:
             guard()
+        if blocked:
+            skip("search_scope")
+            continue
         with ranking.lock:
             if ranking.has_filtered_search:
-                return
+                skip("search_limit")
+                continue
             ranking.has_filtered_search = True
         try:
             reply = _select_reply(name, task, selection, body, role, start)
@@ -82,7 +109,6 @@ def filter_search_results(
             guard()
         if reply is not None:
             results[index] = reply
-        return
 
 
 def _select_reply(

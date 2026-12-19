@@ -20,7 +20,7 @@ from workbench.logger import (
     request_context,
     shutdown_llm_logging,
 )
-from workbench.logger.retrieval_metrics import measure_attempt, measure_trial_attempts
+from workbench.logger.retrieval_metrics import measure_attempt, measure_trial_attempts, record_skip
 from workbench.monitor.backend import swe_api
 from workbench.monitor.backend.event_feed import iter_history
 from workbench.monitor.backend.gemma_api import read_runtime
@@ -644,8 +644,11 @@ def test_swe_assist_archive_and_history(tmp_path: Path) -> None:
     role = Role.BACKEND_DEVELOPER
     configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
     try:
-        with measure_trial_attempts() as attempts, request_context(rid):
+        with measure_trial_attempts(runtime=True) as attempts, request_context(rid):
             log_event("request.started", "开始")
+            record_skip("file_exact")
+            record_skip("search_short", role)
+            record_skip("search_short", role)
             with measure_attempt("keywords", None) as record:
                 assert record
                 record(19)
@@ -664,19 +667,30 @@ def test_swe_assist_archive_and_history(tmp_path: Path) -> None:
     finally:
         shutdown_llm_logging()
     ordinary = read_runtime(tmp_path)
-    assert not ordinary.requests and not any(s.calls for s in ordinary.stages)
+    assert (
+        not ordinary.requests and not ordinary.skips and not any(s.calls for s in ordinary.stages)
+    )
     events = [e for e in iter_history(tmp_path) if e]
-    assert trial_usage(events[:-1], rid, attempts) is None
-    assert trial_usage(events[1:], rid, attempts) is None
-    assert trial_usage(events, "b" * 32, attempts) is None
-    assert trial_usage(events, rid, attempts[:-1]) is None
-    assert trial_usage([*events[:-1], *events[-2:]], rid, attempts) is None
+    assert trial_usage(events[:-1], rid, attempts, runtime=True) is None
+    assert trial_usage(events[1:], rid, attempts, runtime=True) is None
+    assert trial_usage(events, "b" * 32, attempts, runtime=True) is None
+    assert trial_usage(events, rid, attempts[:-1], runtime=True) is None
+    assert trial_usage([*events[:-1], *events[-2:]], rid, attempts, runtime=True) is None
+    assert trial_usage(events, rid, attempts, runtime=True)
+    assert trial_usage(events, rid, attempts[1:], runtime=True) is None
+    assert trial_usage(events, rid, attempts) is None
+    zero = trial_usage([events[0], events[-1]], rid, [], runtime=True)
+    assert zero and zero.skips == {}
     inactive = trial_usage([events[0], events[-1]], rid, [])
     assert inactive and all(not x.calls for x in inactive.stages)
     with patch.object(swe_trial, "get_llm_log_directory", return_value=tmp_path):
         swe_trial._tokens(rid, archive, attempts)
     usage = archive.gemma_usage
     assert usage and usage.measured == usage.rereads == 1
+    assert usage.skips == {"file_exact": 1, "search_short": 2}
+    for invalid in ({"file_exact": 0}, {"raw": 1}, {"file_exact": True}):
+        with pytest.raises(ValidationError):
+            type(usage).model_validate({**usage.model_dump(), "skips": invalid})
     assert usage.before_tokens - usage.after_tokens - usage.reread_tokens == -7
     assert [s.calls for s in usage.stages] == [1, 1, 1]
     assert [s.failures for s in usage.stages] == [0, 1, 0]

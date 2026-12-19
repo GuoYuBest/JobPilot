@@ -380,8 +380,15 @@ test('辅助统计拒绝错误阶段、直连混入、无请求编号及不可�
   assert.ok(!valid(passed, withAssist))
   assert.ok(!valid({ ...withAssist, request_id: null }))
   assert.ok(!valid({ ...passed, gemma_assist: { ...measuredAssist, mode: 'static' } }))
+  assert.ok(!valid({ ...passed, gemma_assist: {
+    ...measuredAssist, policy: 'fixed', usage: { ...measuredAssist.usage, skips: {} },
+  } }))
   for (const patch of [{ rereads: 2 }, { code_selected: 2 }, { measured: 2 }, { before_tokens: 35 },
-    { reread_tokens: -1 }, { stages: [] }, { raw: '拒绝正文' }]) {
+    { reread_tokens: -1 }, { stages: [] }, { raw: '拒绝正文' }, { skips: null }, { skips: [] },
+    { skips: { search_short: 0 } }, { skips: { search_role: 0.5 } }, { skips: { file_exact: -1 } },
+    { skips: { index_scope: Number.MAX_SAFE_INTEGER + 1 } }, { skips: { search_text: 1 } },
+    { skips: { toString: 1 } }, { skips: { search_gap: '1' } }, { skips: {}, text: '拒绝正文' },
+    { skips: { file_exact: Number.MAX_SAFE_INTEGER, search_role: 1 } }]) {
     const outcome = structuredClone(withAssist)
     Object.assign(outcome.gemma_assist.usage, patch)
     assert.equal(valid(outcome), false)
@@ -399,13 +406,17 @@ test('Gemma 辅助跟随工作台，区分实测、补读、静态、缺测与�
     ...report, id, cases: [{ ...example, platform: { ...passed, gemma_assist } }],
   })
   const idle = structuredClone(measuredAssist)
-  Object.assign(idle.usage, { code_selected: 0, measured: 0, before_tokens: 0, after_tokens: 0, rereads: 0, reread_tokens: 0 })
+  Object.assign(idle.usage, {
+    code_selected: 0, measured: 0, before_tokens: 0, after_tokens: 0, rereads: 0, reread_tokens: 0,
+    skips: { search_short: 2, file_exact: 1, index_reuse: 3, search_role: 1 },
+  })
   for (const s of idle.usage.stages) Object.assign(s,
     { calls: 0, failures: 0, known_tokens: 0, usage_reports: 0, elapsed_ms: 0 })
   const reports = [
     record('active', measuredAssist), record('static', { mode: 'static', policy: 'fixed', usage: null }),
     record('missing'), record('unknown', { ...measuredAssist, usage: null }), record('idle', idle),
-    record('extra', { ...measuredAssist, usage: { ...measuredAssist.usage, reread_tokens: 85 } }),
+    record('extra', { ...measuredAssist, usage: { ...measuredAssist.usage, reread_tokens: 85, skips: {} } }),
+    record('mixed', { ...measuredAssist, usage: { ...measuredAssist.usage, skips: { search_limit: 1 } } }),
   ]
   t.mock.method(globalThis, 'fetch', async (path: string) =>
     Response.json(path === '/api/tasks' ? [] : { reports, skipped: 0 }))
@@ -416,6 +427,7 @@ test('Gemma 辅助跟随工作台，区分实测、补读、静态、缺测与�
   const text = () => panel(page, 'Gemma 辅助').textContent
   assert.match(text(), /调用 4 次.*失败 2 次.*已知 Token 63.*估算净节省 Token\s*50/)
   assert.match(text(), /检索词扩展.*100 − 35 − 15.*代码定位.*0.0%.*— \/ 1.*搜索结果筛选.*50.0%/)
+  assert.match(text(), /未记录跳过原因/)
   await choose('左侧', 'static')
   assert.match(text(), /已参与/)
   await choose('右侧', 'static')
@@ -427,8 +439,13 @@ test('Gemma 辅助跟随工作台，区分实测、补读、静态、缺测与�
   assert.match(text(), /已启用 · 缺少计量/)
   await choose('右侧', 'idle')
   assert.match(text(), /调用 0 次.*已启用 · 未调用.*无法估算/)
+  assert.match(text(), /点名定位.*精确符号 1 次.*全库预检.*复用快照 3 次.*搜索筛选.*角色不参与 1 次.*搜索段不足 2,400 字符 2 次/)
   await choose('右侧', 'extra')
   assert.match(text(), /估算净节省 Token\s*多用 20/)
+  assert.match(text(), /无跳过记录/)
+  assert.doesNotMatch(text(), /精确符号/)
+  await choose('右侧', 'mixed')
+  assert.match(text(), /调用 4 次.*已参与.*搜索筛选.*已用筛选额度 1 次/)
 })
 
 test('历史接口不可用时显示最新报告和明确提示', async t => {

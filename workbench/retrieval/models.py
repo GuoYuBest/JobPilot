@@ -53,6 +53,7 @@ class RetrievalResult:
     model_failures: int
     model_tokens: int | None
     model_usage_reports: int = 0
+    static_reason: Literal["route", "exact", "few", "ambiguous"] | None = None
 
     @property
     def needs_codex(self) -> bool:

@@ -297,6 +297,12 @@ class GemmaAssist(_Record):
     policy: Literal["fixed", "runtime"]
     usage: AssistUsage | None
 
+    @model_validator(mode="after")
+    def check_skips(self) -> Self:
+        if self.usage and self.usage.skips is not None and self.policy != "runtime":
+            raise ValueError("固定评测不统计跳过原因")
+        return self
+
 
 class Outcome(_Record):
     status: Literal["resolved", "unresolved", "error", "blocked"]

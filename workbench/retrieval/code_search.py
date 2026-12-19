@@ -8,9 +8,11 @@ from collections.abc import Callable, Iterable
 from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
+from typing import Literal
 
 from workbench.config.source_paths import EVALUATION_SOURCES, WORKBENCH_MODULES
 from workbench.logger import log_event
+from workbench.logger.retrieval_metrics import record_skip
 from workbench.models.query_features import select_candidates
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.tool_scope import _allowed
@@ -86,11 +88,17 @@ def matches_symbol(key: str, names: set[str]) -> bool:
 
 def can_refine_candidates(task: str, symbols: list[Symbol], duplicates: Iterable[str] = ()) -> bool:
     """精确目标和路由由静态索引处理，不让模型删减或消歧。"""
-    if len(symbols) < 2 or route_mentions(task):
-        return False
+    return candidate_block(task, symbols, duplicates) is None
+
+
+def candidate_block(
+    task: str, symbols: list[Symbol], duplicates: Iterable[str]
+) -> Literal["route", "exact", "few"] | None:
+    if route_mentions(task):
+        return "route"
     text = _SOURCE.sub("", _EXCLUDE.sub("", task.replace("\\", "/")))
     names = set(_IDENTIFIER.findall(text))
-    return not names or not (
+    if names and (
         any(matches_symbol(item.name, names) for item in symbols)
         # 重复类的成员不会入索引，点名 Class.method 时也不能改选无关定义。
         or any(
@@ -98,7 +106,9 @@ def can_refine_candidates(task: str, symbols: list[Symbol], duplicates: Iterable
             or any(name.startswith(key.partition(":")[2] + ".") for name in names)
             for key in duplicates
         )
-    )
+    ):
+        return "exact"
+    return "few" if len(symbols) < 2 else None
 
 
 def symbol_scores(query: str, symbols: list[Symbol]) -> dict[str, float]:
@@ -155,11 +165,11 @@ def rank_symbols(
     return selected
 
 
-def _target_paths(root: Path, text: str) -> list[str]:
+def _target_names(text: str) -> set[str]:
     text = text.replace("\\", "/").casefold()
     # 否定清单或限制读取的指代可能跨句，无法证明目标时放弃整个提示。
     if _READ_LIMIT.search(text) or _LIST_HEADER.search(text):
-        return []
+        return set()
     positive: set[str] = set()
     excluded: set[str] = set()
     for clause in re.split(r"[，,。；;！？!?\r\n]", text):
@@ -169,7 +179,11 @@ def _target_paths(root: Path, text: str) -> list[str]:
         elif _TARGET.search(clause):
             positive.update(paths)
     wanted = positive - excluded
-    if not 1 <= len(wanted) <= 4 or not (root / ".git").exists():
+    return wanted if 1 <= len(wanted) <= 4 else set()
+
+
+def _target_paths(root: Path, wanted: set[str]) -> list[str]:
+    if not wanted or not (root / ".git").exists():
         return []
     # 路径仅来自宿主项目的 Git 清单，用户和角色不能构造打开路径。
     tracked = (
@@ -213,31 +227,46 @@ def _choose_symbols(
     ranking: _Ranking,
     symbols: list[Symbol],
     fingerprint: bytes,
+    digests: dict[tuple[str, str], bytes],
     snapshots: list[_SourceSnapshot],
     expand: FileExpansion | None,
 ) -> list[Symbol]:
     """只在首个有效快照上问一次。候选变更后退回当前快照的静态排序。"""
-    if ranking.code_selection is not None:
-        previous, names = ranking.code_selection
-        if previous != fingerprint:
+    if ranking.file_check is not None:
+        if ranking.file_check != fingerprint:
+            ranking.candidate_sources = {}
+            record_skip("file_changed")
             return []
+        record_skip("file_reuse")
         catalog = {s.name: s for s in symbols}
-        return [catalog[name] for name in names if name in catalog]
-    if ranking.has_checked_candidates:
+        return [catalog[name] for name in ranking.code_selection if name in catalog]
+    ranking.file_check = fingerprint
+    if ranking.has_used_candidates:
+        record_skip("file_limit")
         return []
-    ranking.has_checked_candidates = True
+    first = ranking.candidate_sources
+    if first is not None and first != digests:
+        record_skip("file_changed")
+        return []
+    ranking.candidate_sources = digests
     duplicates = {key for snapshot in snapshots for key in snapshot.duplicates}
-    if not can_refine_candidates(ranking.text, symbols, duplicates):
+    if reason := candidate_block(ranking.text, symbols, duplicates):
+        record_skip(
+            "file_exact" if reason == "exact" else "file_route" if reason == "route" else "file_few"
+        )
         return []
-    merged = expand(ranking.text, symbols) if expand and not duplicates else []
+    # 另一入口可能已执行同一文件的语义扩展，不在本轮重复尝试。
+    merged = expand(ranking.text, symbols) if first is None and expand and not duplicates else []
     pool = merged or [
         s
         for s in rank_symbols(ranking.text, symbols, limit=8, candidate_pool=True)
         if len(s.name) <= 150
     ]
     if len(pool) < 2:
+        record_skip("file_few")
         return []
     cards = build_candidate_cards(pool)
+    ranking.has_used_candidates = True
     start = perf_counter()
     try:
         ids = select_candidates(ranking.text, cards, for_definitions=bool(merged))
@@ -263,7 +292,7 @@ def _choose_symbols(
                 elapsed_ms=(perf_counter() - start) * 1000,
             )
     selected = [pool[i - 1] for i in ids]
-    ranking.code_selection = fingerprint, tuple(s.name for s in selected)
+    ranking.code_selection = tuple(s.name for s in selected)
     return selected
 
 
@@ -333,25 +362,34 @@ def code_guidance(
         return None
     with ranking.lock:
         ranking.source_picks = None
+        pending = ranking.mode == "gemma_code"
+        already_used = ranking.has_used_candidates
         start = perf_counter()
         try:
             symbols: list[Symbol] = []
             snapshots: list[_SourceSnapshot] = []
+            digests: dict[tuple[str, str], bytes] = {}
             stamp = sha256(str(root).encode())
-            for name in sorted(_target_paths(root, ranking.text)):
+            wanted = _target_names(ranking.text)
+            for name in sorted(_target_paths(root, wanted)):
                 raw = read_snapshot(root / name, 256 * 1024)
                 digest = sha256(raw).digest()
                 stamp.update(name.encode() + b"\0" + digest)
                 key = (str(root), name)
+                digests[key] = digest
                 cached = _refresh(name, raw, digest, ranking.source_cache.get(key))
                 ranking.source_cache[key] = cached
                 snapshots.append(cached)
                 symbols.extend(cached.symbols.values())
+            if pending and wanted and not snapshots:
+                ranking.candidate_sources = {}
+                record_skip("file_unavailable")
             selected = (
-                _choose_symbols(ranking, symbols, stamp.digest(), snapshots, expand)
-                if ranking.mode == "gemma_code" and symbols
+                _choose_symbols(ranking, symbols, stamp.digest(), digests, snapshots, expand)
+                if ranking.mode == "gemma_code" and snapshots
                 else []
             )
+            pending = False
             has_changes = phase in _FOLLOW_UP and any(s.updated for s in snapshots)
             picks = selected or rank_symbols(ranking.text, symbols, limit=8 if has_changes else 3)
             if has_changes:
@@ -369,6 +407,10 @@ def code_guidance(
             subprocess.SubprocessError,
             sqlite3.Error,
         ):
+            if pending:
+                ranking.candidate_sources = {}
+                if already_used or not ranking.has_used_candidates:
+                    record_skip("file_unavailable")
             log_event(
                 "retrieval.static_failed", "静态定位不可用，按原范围核实", level=logging.WARNING
             )

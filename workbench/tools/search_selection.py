@@ -1,9 +1,11 @@
 """按完整字面量检索结果制作坐标卡，选段后保留可核对的命中位置。"""
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import pairwise
 
+from workbench.logger.retrieval_metrics import SkipReason
 from workbench.retrieval.index import _is_test
 
 from .retrieval_scope import is_public_source
@@ -67,39 +69,54 @@ def _match_lines(rows: list[str]) -> list[str]:
     return hits
 
 
-def parse_search(name: str, text: str) -> SearchSelection | None:
+def parse_search(
+    name: str, text: str, *, on_skip: Callable[[SkipReason], None] | None = None
+) -> SearchSelection | None:
     """只接受 _compact_matches 的单行文件或分组文件，搜读工具只解析首段。"""
+
+    result = _classify_search(name, text)
+    if isinstance(result, SearchSelection):
+        return result
+    if on_skip is not None:
+        on_skip(result)
+    return None
+
+
+def _classify_search(name: str, text: str) -> SearchSelection | SkipReason:
     if (
         name not in ("search_code", "inspect_code")
         or len(text) > get_text_limit(name)
         or "\r" in text
         or "\0" in text
-        or "[redacted]" in text
-        or "… [truncated]" in text
-        or redact_source(text) != text
     ):
-        return None
+        return "search_format"
+    if "… [truncated]" in text:
+        return "search_gap"
+    if "[redacted]" in text or redact_source(text) != text:
+        return "search_private"
     tail = ""
     if name == "inspect_code":
         # 只把独占一行的标签作为分隔，命中行和邻行都带原行号。
         labels = list(_LABEL.finditer(text))
+        if text.startswith("[1 empty]\n"):
+            return "search_empty"
         if (
             not text.startswith("[1 ok]\n")
             or not 2 <= len(labels) <= 8
             or any(label[0] != f"[{i} ok]" for i, label in enumerate(labels, 1))
             or labels[-1].end() + 1 >= len(text)
         ):
-            return None
+            return "search_format"
         end = labels[1].start() - 1
         if any(right.start() - left.end() < 3 for left, right in pairwise(labels)):
-            return None
+            return "search_format"
         text, tail = text[len("[1 ok]\n") : end], text[end:]
     if len(text) < _MIN_SEARCH_CHARS:
-        return None
+        return "search_short"
     # 只有文件路径以非数字开头，行内的冒号、空格和看似路径的源码均不参与分段。
     blocks = tuple(re.split(r"\n(?=[^0-9])", text))
     if not 2 <= len(blocks) <= 8:
-        return None
+        return "search_files"
     paths: list[str] = []
     cards: list[str] = []
     for block in blocks:
@@ -107,16 +124,15 @@ def parse_search(name: str, text: str) -> SearchSelection | None:
         path, separator, single = header.partition(":")
         if (
             not separator
-            or not _allowed(path)
-            or not is_public_source(path)
-            or _is_test(path)
             or (paths and path <= paths[-1])
             or (bool(rows) if single else len(rows) < 2)
         ):
-            return None
+            return "search_format"
+        if not _allowed(path) or not is_public_source(path) or _is_test(path):
+            return "search_scope"
         hits = _match_lines([single] if single else rows)
         if not hits:
-            return None
+            return "search_format"
         paths.append(path)
         cards.append(f"{path} 命中 {','.join(hits)}")
     return SearchSelection(tuple(paths), cards, blocks, tail)

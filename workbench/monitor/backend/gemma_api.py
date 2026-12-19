@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from backend.config import read_model_preferences
 from workbench.agents import Role
-from workbench.logger.retrieval_metrics import Stage
+from workbench.logger.retrieval_metrics import SKIP_EVENTS, SkipReason, Stage
 
 from .event_feed import iter_history
 from .gemma_reports import GemmaReports, p95, read_gemma_reports
@@ -80,6 +80,7 @@ class GemmaRuntime(BaseModel):
     requests: int
     participated: int
     skipped: int
+    skips: dict[SkipReason, int]
     legacy_selected: int
     legacy_failed: int
     legacy_empty: int
@@ -132,6 +133,7 @@ def summarize_runtime(
     participated: set[str] = set()
     usage = {stage: _Usage() for stage in _STAGES.values()}
     counts: Counter[str] = Counter()
+    skips: Counter[SkipReason] = Counter()
     recent: deque[RecentEvent] = deque(maxlen=30)
     pending: set[tuple[str, Role | None, str | None]] = set()
     delivered: set[tuple[str, Role | None, str | None]] = set()
@@ -149,6 +151,10 @@ def summarize_runtime(
             continue
         if event in ("retrieval.static", "gemma.requested"):
             counts[event] += 1
+            continue
+        if reason := SKIP_EVENTS.get(event):
+            if request in requests:
+                skips[reason] += 1
             continue
         if stage := _STAGES.get(event):
             if request not in requests:
@@ -205,6 +211,7 @@ def summarize_runtime(
         requests=len(requests),
         participated=len(participated),
         skipped=skipped,
+        skips=dict(skips),
         legacy_selected=counts["retrieval.code_selected"],
         legacy_failed=counts["retrieval.code_failed"],
         legacy_empty=counts["retrieval.code_empty"],

@@ -204,6 +204,41 @@ def test_changed_snapshot_does_not_repeat_model_attempt(tmp_path: Path) -> None:
         keywords.assert_called_once()
 
 
+@pytest.mark.parametrize("step", ["construct", "retrieve", "evidence"])
+def test_index_error_counts_a_skip_only_before_call(tmp_path: Path, step: str) -> None:
+    target = {
+        "construct": "CodeRetriever",
+        "retrieve": "CodeRetriever.retrieve",
+        "evidence": "_prepare_evidence",
+    }[step]
+    with (
+        retrieval_session(_TASK, "gemma_code"),
+        patch.object(retrieval_scope, "load_sources", return_value=_MULTIPLE),
+        patch.object(retrieval_scope, "record_skip") as skipped,
+        patch("workbench.tools.retrieval_scope." + target, side_effect=RuntimeError),
+        patch("workbench.models.query_features._invoke_gemma", side_effect=RuntimeError) as invoke,
+    ):
+        assert "未能核实" in retrieval_scope.discover_code(tmp_path, "task", _ROLE).summary
+        if step == "evidence":
+            invoke.assert_called_once()
+            skipped.assert_not_called()
+        else:
+            invoke.assert_not_called()
+            skipped.assert_called_once_with("index_unavailable", _ROLE)
+
+
+def test_invalid_index_is_not_a_static_hit(tmp_path: Path) -> None:
+    with (
+        retrieval_session(_TASK, "gemma_code"),
+        patch.object(
+            retrieval_scope, "load_sources", return_value={"workbench/tools/a.py": "def bad("}
+        ),
+        patch.object(retrieval_scope, "record_skip") as skipped,
+    ):
+        retrieval_scope.discover_code(tmp_path, "task", _ROLE)
+        skipped.assert_called_once_with("index_unavailable", _ROLE)
+
+
 def test_role_evidence_and_change_hints_are_request_local(tmp_path: Path) -> None:
     sources = dict(_SOURCE)
     path = "workbench/context/cards.py"

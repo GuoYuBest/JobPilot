@@ -1,7 +1,7 @@
 """从沙箱检索文本筛选文件，独立的点名段和坐标必须可回查。"""
 
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -156,12 +156,14 @@ def test_selection_failure_and_small_savings_preserve_original(
         patch.object(search_delivery, "has_public_paths", return_value=True),
         patch.object(search_delivery, "select_candidates", side_effect=[answer]) as select,
         patch.object(search_delivery, "log_event") as log,
+        patch.object(search_delivery, "record_skip") as skip,
     ):
         for role in (_ROLE, Role.PROJECT_MANAGER):
             replies = [original]
             search_delivery.filter_search_results(tmp_path, role, [_CALL], replies, Mock())
             assert replies[0] is original
         select.assert_called_once()
+        skip.assert_called_once_with("search_limit", Role.PROJECT_MANAGER)
         assert "privateText" not in str(log.call_args_list) and _TASK not in str(log.call_args_list)
 
 
@@ -174,6 +176,7 @@ def test_unfiltered_evidence_and_identical_batch_entries(tmp_path: Path) -> None
         retrieval_session(_TASK, "gemma_code"),
         patch.object(search_delivery, "has_public_paths", return_value=True),
         patch.object(search_delivery, "select_candidates", return_value=(1,)) as select,
+        patch.object(search_delivery, "record_skip") as skip,
     ):
         calls: list[tuple[str, object]] = [
             ("search_code", {"query": "search", key: True})
@@ -188,6 +191,85 @@ def test_unfiltered_evidence_and_identical_batch_entries(tmp_path: Path) -> None
         assert decode_reply("search_code", replies[-2]).truncated
         assert decode_reply("search_code", original).text == _SEARCH
         select.assert_called_once()
+        assert skip.call_args_list == [
+            *([call("search_mode", _ROLE)] * 3),
+            call("search_short", _ROLE),
+            call("search_gap", _ROLE),
+            call("search_failed", _ROLE),
+            call("search_limit", _ROLE),
+        ]
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "reason"),
+    [
+        ("inspect_code", format_sections([_FIRST, _SECOND], has_search=True), "search_short"),
+        ("inspect_code", format_sections(["", _SECOND], has_search=True), "search_empty"),
+        ("inspect_code", "[1 ok]\n" + _SEARCH, "search_format"),
+        ("search_code", "", "search_empty"),
+        ("search_code", _SECOND, "search_files"),
+        ("search_code", _SEARCH + " [redacted]", "search_private"),
+        ("search_code", _SEARCH.replace(_A, "tests/test_a.py"), "search_scope"),
+    ],
+)
+def test_search_skip_classifies_search_segment_once(
+    tmp_path: Path, name: str, text: str, reason: str
+) -> None:
+    original = agent_tools._result(text, name=name)
+    replies = [original]
+    with (
+        retrieval_session(_TASK, "gemma_code"),
+        patch.object(search_delivery, "record_skip") as skip,
+        patch.object(search_delivery, "has_public_paths", side_effect=AssertionError),
+    ):
+        search_delivery.filter_search_results(tmp_path, _ROLE, [(name, {})], replies, Mock())
+        skip.assert_called_once_with(reason, _ROLE)
+        assert replies[0] is original
+
+
+@pytest.mark.parametrize(
+    ("task", "reason"),
+    [
+        ("定位全部调用方", "search_all"),
+        ("只查入口", "search_scope"),
+        ("定位函数 api_key=sample", "search_private"),
+        (_TASK, "search_scope"),
+    ],
+)
+def test_search_batch_stops_without_examining_later_results(
+    tmp_path: Path, task: str, reason: str
+) -> None:
+    original = agent_tools._result(_SEARCH, name="search_code")
+    with (
+        retrieval_session(task, "gemma_code"),
+        patch.object(search_delivery, "record_skip") as skip,
+        patch.object(search_delivery, "has_public_paths", return_value=False) as check,
+        patch.object(search_delivery, "decode_reply", wraps=decode_reply) as decode,
+        patch.object(search_delivery, "select_candidates", side_effect=AssertionError),
+    ):
+        calls = [_CALL, ("read_batch", {}), _CALL]
+        search_delivery.filter_search_results(tmp_path, _ROLE, calls, [original] * 3, Mock())
+        assert skip.call_args_list == [call(reason, _ROLE), call("search_batch", _ROLE)]
+        assert check.call_count == int(task == _TASK)
+        decode.assert_called_once()
+
+
+def test_search_skips_only_for_enabled_unbound_requests(tmp_path: Path) -> None:
+    original = agent_tools._result(_SEARCH, name="search_code")
+    with (
+        patch.object(search_delivery, "record_skip") as skip,
+        patch.object(search_delivery, "decode_reply", side_effect=AssertionError),
+    ):
+        with retrieval_session(_TASK, "static"):
+            search_delivery.filter_search_results(tmp_path, _ROLE, [_CALL], [original], Mock())
+        with retrieval_session(_TASK, "gemma_code"):
+            with public_task_scope(tmp_path, _TASK + _A, _TASK, (_A,)):
+                search_delivery.filter_search_results(tmp_path, _ROLE, [_CALL], [original], Mock())
+            skip.assert_not_called()
+            search_delivery.filter_search_results(
+                tmp_path, Role.TEST_ENGINEER, [_CALL], [original], Mock()
+            )
+        skip.assert_called_once_with("search_role", Role.TEST_ENGINEER)
 
 
 def test_scope_checks_or_monitoring_failure_do_not_release_filtered_text(tmp_path: Path) -> None:

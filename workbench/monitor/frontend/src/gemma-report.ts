@@ -1,3 +1,4 @@
+import { validSkips, type SkipCounts } from './gemma-skips.ts'
 import { request, validText } from './json-request.ts'
 import { roles } from './labels.ts'
 import { isGemmaModel } from './model-settings.ts'
@@ -35,7 +36,7 @@ type Recent = {
   timestamp: string; request_id: string; event: string; message: string
   role: string | null; elapsed_ms: number | null; tokens: number | null
 }
-export type Runtime = Counts<typeof runtimeFields> & { stages: Stage[]; recent: Recent[] }
+export type Runtime = Counts<typeof runtimeFields> & { stages: Stage[]; recent: Recent[]; skips?: SkipCounts }
 export type GemmaReport = {
   generated_at: string; enabled: boolean; model: string | null; runtime: Runtime
   offline: { retrieval: Retrieval[]; delivery: Delivery[]; skipped: number; limited: boolean; unavailable: boolean }
@@ -96,6 +97,7 @@ function validArchives(rows: unknown, valid: (row: Record<string, unknown>) => b
 
 function validRuntime(row: unknown) {
   return counts(row, runtimeFields) && row.participated <= row.requests
+    && (!Object.hasOwn(row, 'skips') || validSkips(row.skips))
     && row.rereads <= row.measured && row.measured <= row.selected && (row.rereads > 0 || !row.reread_tokens)
     && (row.measured ? row.before_tokens > row.after_tokens : !row.before_tokens && !row.after_tokens)
     && Array.isArray(row.stages) && row.stages.length === stageNames.length

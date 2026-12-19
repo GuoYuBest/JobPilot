@@ -1,5 +1,6 @@
 import { Sparkles } from 'lucide-react'
 import { ratio } from './evaluation'
+import { skipGroups } from './gemma-skips'
 import { duration, formatCount } from './labels'
 import { assistStages, netSavings, type AssistStage, type AssistUsage, type GemmaAssist } from './swe-assist'
 import type { SweReport } from './swe-report'
@@ -35,6 +36,7 @@ function CaseRows({ id, assist }: { id: string; assist?: GemmaAssist }) {
   const stages = usage?.stages.filter(row => row.calls) ?? []
   const span = stages.length || 1
   const net = usage && netSavings(usage)
+  const skips = usage?.skips && skipGroups(usage.skips)
   return <tbody>
     <tr>
       <th scope="rowgroup" rowSpan={span}>{id}
@@ -52,6 +54,13 @@ function CaseRows({ id, assist }: { id: string; assist?: GemmaAssist }) {
       </td>
     </tr>
     {stages.slice(1).map(row => <tr key={row.stage}><StageCells row={row} /></tr>)}
+    {usage && assist.policy === 'runtime' && <tr className="swe-detail">
+      <th scope="row">跳过原因</th>
+      <td colSpan={9}><div className="swe-notes">
+        {!skips ? '未记录跳过原因' : !skips.length ? '无跳过记录' :
+          skips.map(({ stage, text }) => <div key={stage}><strong>{stage}</strong>　{text}</div>)}
+      </div></td>
+    </tr>}
   </tbody>
 }
 
@@ -96,6 +105,7 @@ export function SweAssist({ report }: { report?: SweReport }) {
         <div className="swe-notes">
           {measured.length ? '已计 ' + measured.length + ' 题，估算净节省 = 精简前 − 已送达精简结果 − 补读。' : '未记录已送达的精简结果，无法估算节省量。'}
           仅估算工具返回文本，不代表整轮实际节省。调用成功率不衡量检索准确率。
+          {samples.some(s => s.skips && Object.keys(s.skips).length > 0) && '跳过次数按环节分别统计，不计入模型调用或失败。'}
           {cases.some(c => c.platform?.gemma_assist?.policy === 'fixed') && '固定策略下，公开任务限制预检索和搜索结果筛选。'}
         </div>
       </>}

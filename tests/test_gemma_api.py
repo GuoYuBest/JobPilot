@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from backend.config import DevelopmentLogSettings
 from workbench.logger import configure_llm_logging, request_context, shutdown_llm_logging
-from workbench.logger.retrieval_metrics import measure_retrieval
+from workbench.logger.retrieval_metrics import measure_retrieval, record_skip
 from workbench.models import query_features
 from workbench.models.gemma import GemmaSession
 from workbench.monitor.backend.gemma_api import read_runtime
@@ -48,7 +48,11 @@ def test_gemma_attempts_preserve_existing_usage_and_hide_content(tmp_path: Path)
             patch.object(query_features, "_invoke_gemma", side_effect=invoke),
         ):
             session = GemmaSession()
+            record_skip("file_route")
             with measure_retrieval():
+                record_skip("search_gap")
+                record_skip("search_gap")
+                record_skip("index_few")
                 assert session.keywords("private-keywords") == ("orders",)
                 assert session.select("private-task", ["one", "two"]) == (1,)
                 assert session.tokens == 34 and session.usage_reports == 2
@@ -68,6 +72,7 @@ def test_gemma_attempts_preserve_existing_usage_and_hide_content(tmp_path: Path)
     raw = (tmp_path / "llm.jsonl").read_text("utf8")
     assert "private" not in raw and "orders" not in raw and "TimeoutError" not in raw
     result = read_runtime(tmp_path)
+    assert result.skips == {"search_gap": 2, "index_few": 1}
     assert result.participated == result.requests == 1
     assert [s.calls for s in result.stages] == [1, 2, 1]
     assert [s.failures for s in result.stages] == [0, 1, 0]

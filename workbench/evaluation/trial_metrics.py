@@ -8,7 +8,7 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.config import get_development_settings
-from workbench.logger.retrieval_metrics import Stage
+from workbench.logger.retrieval_metrics import Decision, SkipReason, Stage
 from workbench.monitor.backend.gemma_api import summarize_runtime
 from workbench.monitor.backend.json_body import parse_unique_json
 from workbench.monitor.backend.monitor_events import MonitorEvent
@@ -105,12 +105,16 @@ class AssistUsage(_Record):
     after_tokens: _Count
     rereads: _Count
     reread_tokens: _Count
+    skips: dict[SkipReason, Annotated[int, Field(gt=0, le=_MAX)]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def check_usage(self) -> Self:
         success = {s.stage: s.calls - s.failures for s in self.stages}
         if (
-            len(success) != 3
+            sum((self.skips or {}).values()) > _MAX
+            or len(success) != 3
             or sum(s.calls for s in self.stages) > _MAX
             or sum(s.known_tokens for s in self.stages) > _MAX
             or sum(s.elapsed_ms for s in self.stages) > _MAX
@@ -126,7 +130,7 @@ class AssistUsage(_Record):
 
 
 def trial_usage(
-    events: list[MonitorEvent], request_id: str, attempts: list[tuple[str, Stage]]
+    events: list[MonitorEvent], request_id: str, attempts: list[Decision], *, runtime: bool = False
 ) -> AssistUsage | None:
     """完整新作答才发布。续答、日志断裂、跨请求或重复调用回执不能拼出新成绩。"""
     if (
@@ -155,9 +159,12 @@ def trial_usage(
     ):
         return None
     summary = summarize_runtime(events, trial_request=request_id)
+    recorded: Counter[Decision] = Counter({(request_id, s.stage): s.calls for s in summary.stages})
+    recorded.update({(request_id, reason): count for reason, count in summary.skips.items()})
     if (
         summary.skipped
-        or Counter(attempts) != Counter({(request_id, s.stage): s.calls for s in summary.stages})
+        or (not runtime and summary.skips)
+        or Counter(attempts) != recorded
         or summary.measured != counts["retrieval.delivered"]
         or summary.rereads != counts["retrieval.reread"]
     ):
@@ -175,6 +182,7 @@ def trial_usage(
                 )
                 for s in summary.stages
             ],
+            skips=summary.skips if runtime else None,
             code_selected=summary.legacy_selected,
             measured=summary.measured,
             before_tokens=summary.before_tokens,
@@ -203,6 +211,7 @@ class TrialMetrics(_Record):
         if self.gemma_usage is not None and (
             self.conditions.retrieval != "gemma_code"
             or self.conditions.mode == "resume"
+            or (self.conditions.policy != "runtime" and self.gemma_usage.skips is not None)
             or not self.request_id
         ):
             raise ValueError("辅助统计缺少对应的完整作答")
