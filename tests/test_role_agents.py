@@ -105,6 +105,7 @@ def test_same_manager_agent_switches_phases_without_leaking_into_discussion(
         assert system.content.count("独立项目约束") == 1
         expected = role_instructions(role, phase)
         assert system.content.endswith(expected)
+        assert system.content.count(CODE_QUALITY_RULES) == 1
         assert system.additional_kwargs[role_agents.ROLE_CHARS] == len(expected)
 
 
@@ -140,10 +141,27 @@ def test_role_material_preserves_text_and_only_compacts_workbench_json(
         assert payload == original
 
 
+def test_project_discussions_require_current_evidence_before_proposing_changes() -> None:
+    assert "分析项目需求或评估方案时，即使只讨论，也须先按影响范围核实现状" in CODE_QUALITY_RULES
+    assert "只复用仍有效的依据，变化或冲突处补查" in CODE_QUALITY_RULES
+    assert "已有能力足够时说明用法" in CODE_QUALITY_RULES
+    assert "关键判断注明具体来源" in CODE_QUALITY_RULES
+    assert "证据不足须说明缺口和影响，不得下定论或给出实施方案" in CODE_QUALITY_RULES
+
+
+def test_manager_cannot_finalize_requirements_with_missing_evidence() -> None:
+    assert "关键证据不足不得定稿" in REQUIREMENT_RULES
+    assert "证据齐全且无待确认事项才填 verdict=ready" in REQUIREMENT_RULES
+    assert "需用户决定范围、接口或验收分歧时填 clarify" in REQUIREMENT_RULES
+    assert "缺少必要资料或权限无法核实，或已确认无法实施时填 blocked" in REQUIREMENT_RULES
+    assert "questions 写明原因和影响，区分未知与不可行" in REQUIREMENT_RULES
+
+
 def test_verified_locations_only_requested_in_feasibility() -> None:
     before, field = REQUIREMENT_RULES.split("feasibility")
     field, after = field.split("acceptance", 1)
-    assert "可行性与缺口" in field and "本轮核实" in field
+    assert "注明核实的实现、调用方或资料出处" in field
+    assert "可复用能力、可行性与缺口" in field and "本轮核实" in field
     assert "相对路径#完整标题" in field and "不为交接另查" in field
     assert "仓库相对路径和符号" in field and "按需附调用方、测试位置或行号" in field
     assert "定位去重，仅供核对" in field and "禁写命令、原文或猜测" in field

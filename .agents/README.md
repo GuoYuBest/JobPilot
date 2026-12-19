@@ -2,7 +2,7 @@
 
 [项目规则](../AGENTS.md)规定授权、工程约束和交付要求。这里仅指导 Codex 及其原生子 Agent 直接处理 JobPilot 开发任务。工作台运行时角色仍按[原有分派规则](../AGENTS.md#工作台分派规则仅适用于实际通过工作台处理的请求)执行。流程不授予写入、真实模型评测或外发权限。
 
-主 Codex 先按下表确定范围，再按阶段读取相应[规则](rules/README.md)和 [Skill](skills/README.md)。只读咨询不启动开发。用户只要求方案、测试或审查时，止于指定交付物。
+主 Codex 先按[需求规则](rules/03-requirements.md)核实现状，再按影响范围选择下表的检查和相应[规则](rules/README.md)与 [Skill](skills/README.md)。只读的需求讨论和方案评估也要核实，只交付分析或建议。用户只要求测试或审查时，止于指定交付物。
 
 | 变更范围 | 开工前需要什么 |
 | --- | --- |
@@ -14,7 +14,7 @@
 
 | 阶段 | 读取与执行 | 交接依据 |
 | --- | --- | --- |
-| 明确需求 | [需求规则](rules/03-requirements.md) · [需求分析](skills/jobpilot-requirements/SKILL.md) | 每项要求有可核实的结果，每项计划有依据 |
+| 明确需求 | [需求规则](rules/03-requirements.md) · [需求分析](skills/jobpilot-requirements/SKILL.md) | 现状和差距有出处，建议有依据，定稿时每项要求可验收 |
 | 准备方案 | [工程规则](rules/01-engineering.md) · [复用核查](rules/framework-reuse.md) | 核对调用链、已有入口和失败路径，确定最小改动范围 |
 | 分工与预审 | [协作规则](rules/02-collaboration.md) · [方案预审](skills/jobpilot-mainline-review/SKILL.md) | 明确写入范围和依赖。需预审时先核原始目标、反例、复用与边界 |
 | 实施与自检 | [开发](skills/jobpilot-development/SKILL.md) | 交回实际差异、自检和剩余风险 |

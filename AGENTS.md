@@ -1,6 +1,8 @@
 # JobPilot 项目规则
 
-仅 Codex 直接开发须先读[协作流程](.agents/README.md)，工作台角色不适用。开发前须读并遵守[工作台](workbench/ARCHITECTURE.md)或[其余模块](ARCHITECTURE.md)的架构和安全约束，跨模块两者均读。先读目标目录 README.md 和相关[验收场景](tests/acceptance.md)。材料缺失须说明影响，不得声称已检查。
+Codex 直接处理需求（含讨论和方案评估）须先按[需求规则](.agents/rules/03-requirements.md)核实现状再建议，证据不足不得定论。
+
+仅 Codex 直接开发须先读[协作流程](.agents/README.md)。开发前须读并遵守[工作台](workbench/ARCHITECTURE.md)或[其余模块](ARCHITECTURE.md)的架构和安全约束，跨模块均读。先读目标目录 README.md 和相关[验收场景](tests/acceptance.md)。缺资料须说明影响，不得声称已查。
 
 ## 技术栈与职责
 
