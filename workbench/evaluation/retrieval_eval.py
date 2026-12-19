@@ -18,7 +18,7 @@ from workbench.logger.event_labels import is_model_label
 from workbench.models.codex_workspace import configured_codex_model
 from workbench.retrieval import CodeRetriever, RetrievalRequest, RetrievalResult
 from workbench.retrieval.code_index import Symbol
-from workbench.retrieval.index import SourceIndex
+from workbench.retrieval.index import SourceIndex, _is_test
 from workbench.retrieval.query import can_discover
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.retrieval_scope import load_sources
@@ -48,6 +48,16 @@ def validate_cases(raw: bytes, symbols: dict[str, Symbol]) -> list[Case]:
             or (c.id.startswith("R") != bool(c.caller or c.test))
         ):
             raise ValueError(f"{c.id} 主定义或题型无效")
+        if c.id.startswith("A"):
+            leaf = c.expected[0].partition(":")[2].rsplit(".", 1)[-1]
+            actual = {
+                name
+                for name in symbols
+                if not _is_test(name.partition(":")[0])
+                and name.partition(":")[2].rsplit(".", 1)[-1] == leaf
+            }
+            if actual != expected:
+                raise ValueError(f"{c.id} 同名定义与源码快照不符")
         if c.id.startswith("R") and (
             not c.caller
             or not c.test

@@ -14,7 +14,7 @@ from .models import Match, RetrievalRequest, RetrievalResult, Status
 from .query import named_targets
 from .routes import route_mentions
 from .search import search
-from .selector import select_definitions
+from .selector import prefer_definition, select_definitions
 
 _INTERFACE = re.compile(r"接口|契约|请求体|响应体|\b(?:api|interface|schema)\b", re.I | re.ASCII)
 
@@ -70,8 +70,36 @@ class CodeRetriever:
                 if len(selected) > min(3, limit):
                     missing.append("truncated")
                 selected = selected[: min(3, limit)]
+                alternatives: list[Symbol] = []
+                if (
+                    ambiguous
+                    and request.use_gemma
+                    and not session.calls
+                    and not missing
+                    and all(
+                        (
+                            s.name in self._index.local_python
+                            or s.name.partition(":")[0].endswith((".ts", ".tsx"))
+                        )
+                        and s.name not in self._index.requests
+                        and s.name not in self._index.routes.endpoints
+                        and s.name not in self._index.uncertain
+                        for s in selected
+                    )
+                ):
+                    preferred = prefer_definition(
+                        session, request.task, selected, self._index.duplicates
+                    )
+                    if preferred:
+                        alternatives = [s for s in selected if s != preferred]
+                        selected = [preferred]
                 items = [(s, "definition") for s in selected]
-                items += self._index.related(selected, limit - len(items), request.task)
+                items.extend((s, "alternative") for s in alternatives)
+                reserved = {s.name for s in alternatives}
+                related = self._index.related(selected, limit - len(selected), request.task)
+                items += [(s, rel) for s, rel in related if s.name not in reserved][
+                    : limit - len(items)
+                ]
                 keys = {s.name for s, _ in items}
                 if selected:
                     missing.extend(self._gaps(request.task, selected, items, keys))

@@ -49,6 +49,26 @@ def test_evaluation_rejects_invalid_gold() -> None:
             validate_cases(json.dumps(rows).encode(), _SYMBOLS)
 
 
+def test_ambiguous_gold_must_cover_all_production_definitions() -> None:
+    files = {
+        "workbench/shop.py": "def total(): pass",
+        "workbench/order.py": "class Order:\n    def total(self): pass",
+        "workbench/basket.py": "def total(): pass",
+        "workbench/tests/test_order.py": "def total(): pass",
+    }
+    symbols = {k: v for p, text in files.items() for k, v in parse_symbols(p, text).items()}
+    expected = [
+        "workbench/shop.py:total",
+        "workbench/order.py:Order.total",
+        "workbench/basket.py:total",
+    ]
+    case = dict(id="A01", question="所有 total 定义", reason="同名", expected=expected)
+    assert validate_cases(json.dumps([case]).encode(), symbols)[0].expected == expected
+    case["expected"] = expected[:2]
+    with pytest.raises(ValueError, match="同名定义"):
+        validate_cases(json.dumps([case]).encode(), symbols)
+
+
 def test_evaluation_failure_never_counts_as_correct_empty() -> None:
     case = validate_cases(json.dumps([_EMPTY]).encode(), _SYMBOLS)[0]
     failure = RetrievalResult("failed", (), ("index",), (), 0.1, 1, 1, None)

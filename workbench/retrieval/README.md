@@ -43,8 +43,8 @@ print(result.status, result.matches, result.missing)
 ## 数据和权限
 
 1. [宿主](../tools/retrieval_scope.py)复用 [Git 工具清单](../tools/tool_scope.py)和[快照校验](../tools/file_snapshot.py)，读取清单内已跟踪的 `workbench/` Python 模块、根目录 `tests/test_*.py` 和 `workbench/monitor/frontend/src/` 下的 TypeScript、TSX 与相关测试。保留敏感文件、隐藏测试、SWE 判分及检索题库隔离。单文件上限 256 KiB，共计至多 512 份、8 MiB。配置、模型、用户给出的路径均不能自行增加可读文件。
-2. [请求](models.py)的范围须与索引快照一致。角色标识不授予权限。模型只接触本轮任务和候选的限定名、形参或类型及引用编号。模型生成的词不能指定文件、触发工具或排除宿主限制。
-3. [检索入口](retriever.py)按快照建立[索引](index.py)，[静态搜索](search.py)复用现有 Python AST、标识符匹配、SQLite FTS5 BM25 和源码行号。先用原话搜索。精确命名、指定路由、同名歧义或候选少于两项时跳过推理。开启辅助后，其他任务可由 [Gemma](../models/README.md)扩展业务词。扩展后仍有多个候选且无歧义才从最多 8 项中[选择](selector.py)至多 3 个主定义。模型有效空选保留为空，异常时按原文静态检索，不自动重试。LangChain 的通用检索器和 Python 文本切分器无法核实作用域、直接调用和原始行号。
+2. [请求](models.py)的范围须与索引快照一致。角色标识不授予权限。普通筛选只提供本轮任务和候选的限定名、形参或类型及引用编号。模型生成的词不能指定文件、触发工具或排除宿主限制。
+3. [检索入口](retriever.py)按快照建立[索引](index.py)，[静态搜索](search.py)复用现有 Python AST、标识符匹配、SQLite FTS5 BM25 和源码行号。先用原话搜索。精确命名、指定路由、同名歧义或候选少于两项时跳过扩词和普通筛选。开启辅助后，其他任务可由 [Gemma](../models/README.md)扩展业务词。扩展后仍有多个候选且无歧义才从最多 8 项中[选择](selector.py)至多 3 个主定义。模型有效空选保留为空，异常时按原文静态检索，不自动重试。LangChain 的通用检索器和 Python 文本切分器无法核实作用域、直接调用和原始行号。
 4. 为主定义扩展直接调用、接口、测试及普通引用。总上限 1 至 20 项。返回 `name`（相对路径与限定名）、`line`、`end`、`relation`、`is_interface` 和 `endpoints`。辅助函数和间接关联的 `related_test` 只提供线索。静态引用不能证明测试执行通过。
 
 ## 接口和调用关系
@@ -84,3 +84,9 @@ print(result.status, result.matches, result.missing)
 [Python 索引](code_index.py)沿用 AST 中的调用表达式和导入绑定，分别记录首次直接调用和首次成员调用行。后者可用于定位已绑定类型或带明确类型标注的参数的读写，例如反序列化。单独的类型标注不计入调用，跨文件推断出的附加关系不生成行号。LangChain 通用检索接口无法区分这些引用。仅在[首轮快照](../context/source_context.py)选择片段和建议补查范围时使用，结果分类与权限不变。见[成员调用回归](../../tests/test_source_context.py)。
 
 见[模拟集成测试](../tests/test_retriever.py)、[角色提示验证](../../tests/test_development.py)和[真实仓库评测](../evaluation/README.md)。
+
+### 同名定义的核实顺序
+
+开启辅助的全库预检索中，原话点名 2–3 处同名 Python 或 TypeScript 定义且预算放得下全部定义时，可由 [Gemma](selector.py) 建议先核实一处。遇到文件、限定名、路由、明确并列或要求保留全部、解析缺口、快照中存在重复限定名时保持静态结果。重复类可能隐藏同名成员，因此即使记录的重复项看似无关也跳过建议。复用[搜索筛选的列全判定](query.py)。跨语言时使用相同的已核准快照，带 HTTP 请求、路由绑定或含美元符号的限定名不参与。复用 AST、候选签名、直接调用编号、任务分词和敏感信息过滤。只附加与定义说明或正文重合的任务原词，每组至多两条，不发送整段说明和实现。匹配词也可能来自注释，不能证明语义一致。
+
+沿用 LangChain 提示、ChatOllama 及编号校验。另由宿主核对单选项有区别于其它候选的匹配词，空选、多选、证据不足或失败均保留静态结果，不重试。主建议记作 `definition`，其余同名坐标记作 `alternative`，与关联项去重。始终保留 `ambiguous`、`unique_definition` 和 `needs_codex`，不据此提供源片段或确定修改目标。点名文件、普通候选及关闭辅助的请求保持原输入。见[回归用例](../tests/test_candidate_cards.py)。

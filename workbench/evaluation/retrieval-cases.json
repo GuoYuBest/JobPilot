@@ -145,11 +145,11 @@
   },
   {
     "id": "H03",
-    "question": "找出 search_code 中实际遍历文件、合并重叠上下文行的实现，排除工具声明。",
+    "question": "找出专做文本检索、按单行字面量取并集、支持前后邻行的 search_code 入口。",
     "expected": [
       "workbench/tools/source_tools.py:search_code"
     ],
-    "reason": "按单行匹配取并集并合并相邻上下文。"
+    "reason": "目标为文本检索的公开入口，符号分派和内部遍历由其他函数负责。"
   },
   {
     "id": "H04",
@@ -166,16 +166,17 @@
       "workbench/tools/agent_tools.py:search_code",
       "workbench/tools/source_tools.py:search_code"
     ],
-    "reason": "既有工具声明也有搜索实现。"
+    "reason": "工具分派入口和文本检索入口同名。"
   },
   {
     "id": "A02",
     "question": "定位所有名为 confirm_delivery 的定义，暂时无法确定要修改哪一个。",
     "expected": [
       "workbench/workflow/task_store.py:TaskSession.confirm_delivery",
-      "workbench/workflow/confirm_delivery.py:confirm_delivery"
+      "workbench/workflow/confirm_delivery.py:confirm_delivery",
+      "workbench/tools/continuation.py:Continuations.confirm_delivery"
     ],
-    "reason": "任务会话和提交确认入口均有该名称。"
+    "reason": "任务会话、提交确认入口和补读签收方法均有该名称。"
   },
   {
     "id": "R01",

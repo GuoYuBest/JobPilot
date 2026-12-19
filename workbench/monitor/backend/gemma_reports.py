@@ -99,7 +99,9 @@ class GemmaReports(_Record):
     unavailable: bool = False
 
 
-_Relation = Literal["definition", "test", "related_test", "caller", "reference", "interface"]
+_Relation = Literal[
+    "definition", "alternative", "test", "related_test", "caller", "reference", "interface"
+]
 _Match = Annotated[tuple[str, Annotated[int, Field(gt=0)], _Relation], Field(strict=False)]
 
 
@@ -115,9 +117,36 @@ class _Query(_Record):
     id: str = Field(pattern=r"^[A-Z0-9]{2,8}$")
     status: Literal["found", "partial", "ambiguous", "not_found", "failed"]
     matches: list[_Match] = Field(max_length=10)
+    missing: list[str] = Field(default_factory=list)
     elapsed_ms: _Duration
     counts: _RowCounts
     invalid: _Count = 0
+
+    def check_alternatives(self, *, is_gemma: bool, definitions: int) -> None:
+        alternatives = sum(relation == "alternative" for _, _, relation in self.matches)
+        if not alternatives:
+            return
+        if (
+            not is_gemma
+            or self.status != "ambiguous"
+            or "unique_definition" not in self.missing
+            or definitions != 1
+            or alternatives > 2
+            or self.counts.model_calls != 1
+            or self.counts.model_failures
+            or self.counts.failed
+        ):
+            raise ValueError("备选定义与歧义记录不符")
+        leaves = set()
+        for name, _, relation in self.matches:
+            if relation not in ("definition", "alternative"):
+                continue
+            path, _, qualified = name.partition(":")
+            if not path or not all(part.isidentifier() for part in qualified.split(".")):
+                raise ValueError("备选定义缺少有效限定名")
+            leaves.add(qualified.rsplit(".", 1)[-1])
+        if len(leaves) != 1:
+            raise ValueError("备选定义与主定义不同名")
 
     def check_direct(self) -> None:
         relations = Counter(match[2] for match in self.matches)
@@ -138,7 +167,8 @@ class _Group(_Record):
     rows: list[_Query] = Field(min_length=1, max_length=1024)
     summary: dict[str, object]
 
-    def score(self, *, is_direct: bool = False) -> Score:
+    def score(self, group: Literal["static", "gemma", "codex"]) -> Score:
+        is_direct = group == "codex"
         totals: Counter[str] = Counter()
         elapsed_us = 0
         for row in self.rows:
@@ -148,6 +178,7 @@ class _Group(_Record):
             if is_direct:
                 row.check_direct()
             definitions = sum(m[2] == "definition" for m in row.matches)
+            row.check_alternatives(is_gemma=group == "gemma", definitions=definitions)
             empty = row.status == "not_found" and not row.matches
             exact = (
                 c.required == c.selected == c.hits and row.status != "failed"
@@ -205,7 +236,7 @@ class _Comparison(_Record):
         ):
             raise ValueError("直连型号或源码快照不匹配")
         return CodexScore(
-            model=direct.model, effort=direct.effort, **direct.score(is_direct=True).model_dump()
+            model=direct.model, effort=direct.effort, **direct.score("codex").model_dump()
         )
 
 
@@ -239,8 +270,8 @@ def _read_retrieval(data: object, name: str, timestamp: str) -> Retrieval | None
             "head": data.get("head"),
             "dirty": data.get("dirty"),
             "bank_sha256": data.get("bank_sha256"),
-            "static": static.score(),
-            "gemma": gemma.score(),
+            "static": static.score("static"),
+            "gemma": gemma.score("gemma"),
             "codex": comparison.direct_score() if comparison else None,
         }
     )

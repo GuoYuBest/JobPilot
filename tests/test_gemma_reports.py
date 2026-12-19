@@ -83,6 +83,19 @@ def _direct_report() -> dict[str, Any]:
     return data
 
 
+_PRIMARY = ["workbench/private.py:First.lookup", 4, "definition"]
+_OTHER = ["workbench/private.py:Second.lookup", 9, "alternative"]
+_THIRD = ["workbench/other.py:lookup", 1, "alternative"]
+
+
+def _ambiguous_group() -> dict[str, Any]:
+    group = _group(1)
+    group["rows"][0].update(
+        status="ambiguous", missing=["caller", "unique_definition"], matches=[_PRIMARY, _OTHER]
+    )
+    return group
+
+
 def _sample() -> dict[str, Any]:
     return {
         "tool": "search_code",
@@ -132,6 +145,64 @@ def test_retrieval_comparison_and_empty_denominators(tmp_path: Path) -> None:
         "recall": 0.5,
         "f1": 2 / 3,
     }
+
+
+def test_gemma_alternatives_do_not_inflate_selected_or_hits(tmp_path: Path) -> None:
+    data = _report()
+    data["gemma"] = _ambiguous_group()
+    _write(tmp_path, 1, data)
+    data["gemma"]["rows"][0]["matches"].extend(
+        [_THIRD, ["workbench/private.py:other", 15, "reference"]]
+    )
+    _write(tmp_path, 2, data)
+    reports = read_gemma_reports(tmp_path)
+    assert reports.skipped == 0 and len(reports.retrieval) == 2
+    assert "lookup" not in reports.model_dump_json()
+    for report in reports.retrieval:
+        assert report.gemma.selected == report.gemma.hits == report.gemma.model_calls == 1
+        assert report.gemma.exact == 0 and report.gemma.f1 == 2 / 3
+
+
+@pytest.mark.parametrize(
+    ("fields", "counts"),
+    [
+        ({"status": "found"}, {}),
+        ({"missing": ["http_method"]}, {}),
+        ({"missing": "unique_definition"}, {}),
+        ({"matches": [_PRIMARY, ["workbench/private.py:Second.other", 9, "alternative"]]}, {}),
+        ({"matches": [_PRIMARY, ["workbench/private.py:First.lookup", 9, "alternative"]]}, {}),
+        ({"matches": [_PRIMARY, _OTHER, _OTHER]}, {}),
+        ({"matches": [_PRIMARY, _OTHER, _THIRD, ["workbench/f.py:lookup", 1, "alternative"]]}, {}),
+        ({"matches": [_PRIMARY, _OTHER, ["workbench/f.py:lookup", 1, "definition"]]}, {}),
+        ({"matches": [_OTHER]}, {}),
+        ({"matches": [["malformed", 1, "definition"], ["other", 2, "alternative"]]}, {}),
+        ({}, {"model_calls": 2}),
+        ({}, {"model_calls": 0, "known_tokens": 0}),
+        ({}, {"model_failures": 1}),
+        ({}, {"failed": 1}),
+        ({}, {"selected": 2}),
+    ],
+)
+def test_inconsistent_gemma_alternatives_skip_the_round(
+    tmp_path: Path, fields: dict[str, Any], counts: dict[str, int]
+) -> None:
+    group = _ambiguous_group()
+    group["rows"][0].update(fields)
+    group["rows"][0]["counts"].update(counts)
+    group["summary"]["all"].update(counts)
+    _write(tmp_path, 1, {**_report(), "gemma": group})
+    assert read_gemma_reports(tmp_path).skipped == 1
+
+
+@pytest.mark.parametrize("group", ["static", "codex"])
+def test_alternative_relation_is_forbidden_outside_gemma(tmp_path: Path, group: str) -> None:
+    data = _direct_report()
+    row = data[group]["rows"][0]
+    row.update(matches=[_PRIMARY, _OTHER], missing=["unique_definition"])
+    _write(tmp_path, 1, data)
+    row["status"] = "ambiguous"
+    _write(tmp_path, 2, data)
+    assert read_gemma_reports(tmp_path).skipped == 2
 
 
 def test_codex_binding_invalid_choices_and_missing_usage(tmp_path: Path) -> None:

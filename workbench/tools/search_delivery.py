@@ -1,7 +1,6 @@
 """Codex 宿主仅在已核验的只读回执上筛选。沙箱和缓存始终使用原文。"""
 
 import logging
-import re
 from collections.abc import Callable
 from pathlib import Path
 from time import perf_counter
@@ -10,18 +9,13 @@ from workbench.agents import Role
 from workbench.logger import log_event
 from workbench.models.query_features import select_candidates
 from workbench.retrieval.project_ranking import _scope
+from workbench.retrieval.query import COMPLETE_LIST
 
 from .read_delivery import encode_read
 from .retrieval_scope import _public_task, has_public_paths, resolve_discovery_query
 from .search_selection import SearchSelection, parse_search
 from .tool_reply import ToolBody, decode_reply
 from .tool_scope import ToolError, redact_source, source_scope
-
-_COMPLETE = re.compile(
-    r"所有|全部|完整|全量|全数|逐|每|穷举|列全|找全|一览|无遗漏|"
-    r"\b(all|each|every|complete|exhaustive|full)\b",
-    re.I,
-)
 
 
 def filter_search_results(
@@ -59,7 +53,7 @@ def filter_search_results(
         query = resolve_discovery_query(root, ranking.text)
         if (
             query is None
-            or _COMPLETE.search(ranking.text)
+            or COMPLETE_LIST.search(ranking.text)
             or redact_source(ranking.text) != ranking.text
         ):
             return

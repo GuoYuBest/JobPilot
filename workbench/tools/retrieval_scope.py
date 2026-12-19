@@ -245,12 +245,15 @@ def _describe(
         summary += (
             "未确认：" + "、".join(_GAPS[k] for k in result.missing) + "。仅影响当前判断时补查。"
         )
+    if any(m.relation == "alternative" for m in result.matches):
+        summary += "Gemma 建议先核实 definition，alternative 是同名备选，仍需确认。"
     notice = "部分坐标或接口已省略。"
     rows: dict[Match, str] = {}
     remaining = budget - len(summary) - len(notice) - 1
     omitted = False
     priorities = {symbol.name: i for i, symbol in enumerate(selected)}
     order = {name: i for i, name in enumerate(_ROLE_ORDER[role])}
+    order["alternative"] = order["definition"]  # 保持主定义、备选的原始顺序，先于其它关联。
     for match in sorted(
         result.matches,
         key=lambda m: (priorities.get(m.name, len(selected)), order.get(m.relation, len(order))),

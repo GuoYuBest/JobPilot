@@ -28,6 +28,12 @@ _NARROW = re.compile(
     re.I,
 )
 
+COMPLETE_LIST = re.compile(
+    r"所有|全部|完整|全量|全数|逐|每|穷举|列全|找全|一览|无遗漏|"
+    r"\b(all|each|every|complete|exhaustive|full)\b",
+    re.I,
+)
+
 _SYMBOL = r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*"
 _LIST = re.compile(rf"{_SYMBOL}(?:\s*(?:和|与|及|、|,|，|\band\b)\s*{_SYMBOL})+", re.ASCII)
 
