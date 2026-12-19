@@ -4,6 +4,10 @@
 
 定义工具参数、授权检查、执行与结果校验，合并可独立完成的只读查询。
 
+### 审查覆盖
+
+审查使用 `git_diff(include_status=true)` 核对允许清单内的现存文件。对完整状态中的已跟踪文件，须逐个获得未截断、未遮盖的 Git 文本差异块，允许单文件补查。未跟踪文件在核对状态后逐个用 `read_batch` 单传文件路径核实全文。清单变化或原生命令使旧证据失效，二进制、无法补齐或无可见改动应报受阻。沿用沙箱、`decode_reply` 与原样签收，LangChain 的工具成功事件不能证明返回范围。见[执行证据回归](../../tests/test_execution_evidence.py)。
+
 ### 检索命中后自动阅读
 
 未知位置时可用 `search_code(query="get_agent", auto_read=true)`，兼查已知位置则用 `inspect_code(query="get_agent", items=["workbench/agents/README.md#角色注册"], auto_read=true)`。只接收单个字符串，可限定路径、整词，不与非零邻行、逐对查找或符号检索组合。默认仍为原字面检索。

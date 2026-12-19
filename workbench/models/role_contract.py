@@ -181,7 +181,9 @@ def _evidence_rules(role: Role, phase: str | None, standard_tools: bool) -> str:
             instructions += "后端须在补丁和 shell 结束后用 verify_python 或 run_tests 验证。"
         if phase == "review":
             instructions += (
-                "须调用 git_diff，verification 仅是本轮测试记录，独立核查覆盖。"
+                "须调用 git_diff(include_status=true)，截断时逐文件补齐差异。"
+                "未跟踪文件逐个用 read_batch 单传完整路径核查全文，无法补齐时报 blocked。"
+                "verification 仅是本轮测试记录，独立核查覆盖。"
                 "同轮核对差异和已知独立缺口，多词合搜，兼读用 inspect_code。"
                 "依赖新结果或超限时再分批。"
             )

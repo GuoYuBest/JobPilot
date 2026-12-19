@@ -19,7 +19,21 @@ from workbench.models.swe_driver import PlanningStep, _Session, run_metered
 from workbench.tools import agent_tools, tool_cache
 from workbench.tools.continuation import read_session
 from workbench.tools.tool_reply import decode_reply
-from workbench.workflow.intent.task_state import MonitoringInterruptedError
+from workbench.workflow import task_store
+from workbench.workflow.chat_request import ChatRequest
+from workbench.workflow.intent.task_state import (
+    MonitoringInterruptedError,
+    TaskCancelledError,
+    TaskPersistenceError,
+)
+
+
+@pytest.fixture(autouse=True)
+def task_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "tasks.sqlite3"
+    monkeypatch.setattr(task_store, "_get_task_path", lambda: path)
+    monkeypatch.setattr(swe_driver, "get_request_id", lambda: "a" * 32)
+    return path
 
 
 def _handshake(root: Path, write: bool = True) -> dict[str, object]:
@@ -420,6 +434,62 @@ def _invoke_once(
     item.update(overrides)
     session.receive(json.dumps(dict(method="item/completed", params=params)).encode())
     return result
+
+
+@pytest.mark.parametrize("mode", ["read", "verify", "between", "unknown"])
+def test_cancel_fences_dynamic_tools_without_finishing_the_turn(mode: str) -> None:
+    task = task_store.TaskSession(
+        task_store.DevelopmentTask(request_id="a" * 32, request=ChatRequest(text="模拟验证"))
+    )
+    task.save(status="unconfirmed")
+
+    def cancel() -> None:
+        task.apply_decision(task_store.DecisionRecord(action="cancel", expected_revision=1), None)
+
+    def first_step(*args: object) -> dict[str, object]:
+        cancel()
+        if mode == "unknown":
+            return agent_tools._result(error="timeout")
+        return agent_tools._result("OK")
+
+    with (
+        evaluation_workspace("gpt-test") as root,
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(agent_tools, "call_read_batch") as batch,
+        patch.object(agent_tools, "_run_check", side_effect=first_step) as checks,
+    ):
+        session = _reader(root, Role.BACKEND_DEVELOPER, can_write=True)
+        if mode in ("read", "verify"):
+            cancel()
+        with pytest.raises(MonitoringInterruptedError if mode == "unknown" else TaskCancelledError):
+            if mode == "read":
+                _read_once(session)
+            else:
+                _invoke_once(
+                    session, "verify_python", {"path": "sample.py", "tests": "tests/test_sample.py"}
+                )
+        batch.assert_not_called()
+        assert checks.call_count == int(mode in ("between", "unknown"))
+        assert not session.pending
+        saved = task_store.read_task_snapshot(task.request_id)
+        assert saved and saved.revision == 2 and saved.state.status == "cancel_requested"
+
+
+def test_dynamic_guard_neither_creates_a_task_store_nor_ignores_store_failure(
+    task_path: Path,
+) -> None:
+    with (
+        evaluation_workspace("gpt-test") as root,
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(agent_tools, "call_read_batch", return_value=[agent_tools._result()]) as batch,
+    ):
+        session = _reader(root, Role.BACKEND_DEVELOPER)
+        _read_once(session)
+        assert not task_path.exists()
+        task_path.write_bytes(b"invalid")
+        with pytest.raises(TaskPersistenceError):
+            _read_once(session)
+        batch.assert_called_once()
 
 
 @pytest.mark.parametrize("confirmed", [True, False])

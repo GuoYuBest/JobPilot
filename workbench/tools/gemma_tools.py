@@ -135,13 +135,13 @@ class GemmaTools:
                 body = decode_reply(name, reply)
             except (ValueError, LookupError, TypeError, RecursionError):
                 raise MonitoringInterruptedError("工具回执无效") from None
-            self._guard()
             if (
                 agent_tools.must_stop(name, reply)
                 or (is_verification and body.truncated)
                 or agent_tools.redact_source(body.text) != body.text
             ):
                 raise MonitoringInterruptedError("工具结果无法确认")
+            self._guard()
             elapsed_ms = (perf_counter() - started) * 1000
             if body.status == "error":
                 reason = dynamic_failure_reason(
@@ -166,7 +166,7 @@ class GemmaTools:
                     elapsed_ms=(perf_counter() - started) * 1000,
                     **labels,
                 )
-            self._guard()
+        self._guard()
         if is_verification and body.status == "ok":
             self._passed.update(targets)
         return body.model_dump_json(exclude_none=True)

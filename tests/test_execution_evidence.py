@@ -1,7 +1,7 @@
 """模拟 App Server 收包和已校验的沙箱回执，不启动模型、CLI 或检查子进程。"""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -36,6 +36,80 @@ _BACKEND = Role.BACKEND_DEVELOPER
 _DIFF = f"git diff --check OK (1). {check_tools._SCOPE}"
 _MYPY = f"{_FILE}:3 [assignment]"
 _REPORT = ExecutionReport.model_validate_json(_completed("完成"))
+
+
+def _review(*calls: tuple[str, Mapping[str, object], str]) -> VerificationEvidence:
+    from workbench.tools.execution_evidence import _Turn
+
+    turn = _Turn(Path.cwd(), Role.CODE_REVIEWER)
+    for i, (name, arguments, text) in enumerate(calls):
+        reply = agent_tools._result(text, name=name)
+        turn.record(str(i), name, arguments, reply)
+        turn.confirm(dict(id=str(i), status="completed", **reply))
+    turn.finished = True
+    return turn.snapshot()
+
+
+_HEADER = f"[git_status]\n M {_FILE}\n[git_diff]\n"
+_PATCH = f"diff --git a/{_FILE} b/{_FILE}\n@@ -1 +1 @@\n-old\n+new\n"
+
+
+@pytest.mark.parametrize(
+    "diff", ["", "[redacted]", _PATCH + "… [truncated]", "Binary files differ"]
+)
+def test_review_needs_complete_visible_content(diff: str) -> None:
+    proof = _review(("git_diff", {"include_status": True}, _HEADER + diff))
+    with pytest.raises(ValueError):
+        check_verification(proof, Role.CODE_REVIEWER, None, _REPORT)
+
+
+def test_review_coverage_requires_all_files_and_resets_on_status_change() -> None:
+    initial = ("git_diff", {"include_status": True}, _HEADER + _PATCH)
+    check_verification(_review(initial), Role.CODE_REVIEWER, None, _REPORT)
+    status = _HEADER.replace("[git_diff]", "?? tests/test_added.py\n[git_diff]")
+    tracked = ("git_diff", {"include_status": True, "path": _FILE}, status + _PATCH)
+    added = ("read_batch", {"items": ["tests/test_added.py"]}, "[1 ok]\ncode")
+    check_verification(_review(tracked, added), Role.CODE_REVIEWER, None, _REPORT)
+    for proof in (
+        _review(tracked),
+        _review(initial, ("git_status", {}, f"M  {_FILE}")),
+        _review(("git_diff", {}, "")),
+        _review(("git_diff", {"path": _FILE}, _PATCH)),
+        _review(tracked, added, ("git_status", {}, " M tests/test_other.py")),
+        _review(tracked, added, (added[0], added[1], "[1 ok]\n[redacted]")),
+        _review(tracked, added, (added[0], added[1], "[1 truncated]\ncode")),
+        _review(tracked, (added[0], added[1], "[1 ok]\n[redacted]")),
+        _review(tracked, (added[0], added[1], "[1 truncated]\ncode")),
+    ):
+        with pytest.raises(ValueError):
+            check_verification(proof, Role.CODE_REVIEWER, None, _REPORT)
+
+
+@pytest.mark.parametrize("args", [None, {"path": ["tests/test_demo.py"]}])
+def test_invalid_review_arguments_are_known_tool_errors(args: object) -> None:
+    from workbench.tools.execution_evidence import _Turn
+
+    turn = _Turn(Path.cwd(), Role.CODE_REVIEWER)
+    reply = agent_tools._result(error="invalid_arguments")
+    turn.record("invalid", "git_diff", args, reply)
+    turn.confirm(dict(id="invalid", status="failed", **reply))
+    turn.finished = True
+    assert turn.snapshot().is_confirmed and not turn.snapshot().review_complete
+
+
+def test_review_can_complete_a_truncated_global_diff_per_file() -> None:
+    proof = _review(
+        ("git_diff", {"include_status": True}, _HEADER + "… [truncated]"),
+        ("git_diff", {"path": _FILE}, _PATCH),
+    )
+    assert proof.review_complete
+    added = _review(
+        ("git_diff", {"include_status": True}, _HEADER.replace(" M ", "?? ")),
+        ("read_batch", {"items": [_FILE]}, "[1 ok]\ncode"),
+    )
+    assert added.review_complete
+    with pytest.raises(ValueError):
+        check_verification(VerificationEvidence(diff_read=True), Role.CODE_REVIEWER, None, _REPORT)
 
 
 def _event(session: _Session, method: str, **params: object) -> None:

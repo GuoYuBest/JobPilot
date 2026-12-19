@@ -666,8 +666,7 @@ class CodexChatModel(BaseChatModel):
                 schema = Path(directory) / "output-schema.json"
                 schema.write_text(schema_text, encoding="utf-8")
                 command.extend(["--output-schema", str(schema)])
-            if self.is_summarizer or usage:
-                _check_cancellation(request_id)
+            _check_cancellation(request_id)
             # 无显式参数时仅展示本机配置预期，不能据此更改命令、分派指标或用量。
             display_model = model
             if display_model is None:

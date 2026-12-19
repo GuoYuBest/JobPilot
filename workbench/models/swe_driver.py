@@ -25,6 +25,7 @@ from workbench.tools.execution_evidence import bind_evidence
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.tool_reply import decode_reply
 from workbench.workflow.intent.task_state import MonitoringInterruptedError
+from workbench.workflow.task_store import check_cancellation
 
 from .event_stream import READ_SIZE, EventLines
 
@@ -594,8 +595,8 @@ class _Session:
             params["arguments"],
             guard=self._guard_tools,
         )
-        self._guard_tools()
         _check_tool_outcome(name, result)
+        self._guard_tools()
         if self.evidence is not None:
             self.evidence.record(call_id, name, params["arguments"], result)
         self.pending += _encode(id=request_id, result=result)
@@ -609,6 +610,7 @@ class _Session:
         self.check_timeout()
         if not is_request_tracked(self.request_id):
             raise MonitoringInterruptedError("动态工具调用监测已中断")
+        check_cancellation(self.request_id, in_flight=True)
 
     def _forget_reads(self) -> None:
         self._sent_reads.clear()
@@ -621,7 +623,6 @@ class _Session:
         batch, self.queued_reads = self.queued_reads, {}
         calls = [self.active_calls[key] for key in batch]
         results = agent_tools.call_read_batch(self.args[0], self.cwd, calls)
-        self._guard_tools()
         if (
             not isinstance(results, list)
             or len(results) != len(batch)
@@ -633,10 +634,9 @@ class _Session:
             )
         ):
             raise ValueError("只读批次回执不完整")
-        for key, (name, arguments), reply in zip(batch, calls, results, strict=True):
+        for (name, _), reply in zip(calls, results, strict=True):
             _check_tool_outcome(name, reply)
-            if self.evidence is not None:
-                self.evidence.record(key, name, arguments, reply)
+        self._guard_tools()
         # 只有只读沙箱重新核实命中时，call_read_batch 才返回同一缓存对象。
         # 保留未命中的已确认正文，丢弃未确认记录。命中即消费，下一次可取回全文。
         previous = tuple(self._confirmed_reads)
@@ -670,6 +670,9 @@ class _Session:
                 if id(old.reply) not in returned
                 and not any(part.selector in consumed for part in old.parts)
             )
+        if self.evidence is not None:
+            for key, (name, arguments), reply in zip(batch, calls, results, strict=True):
+                self.evidence.record(key, name, arguments, reply)
         # 按最终发送内容等待 CLI 确认，不能用编号已生成或宿主排队代替回执。
         if current_reads() is not None:
             for call_id, (name, _), result in zip(batch, calls, results, strict=True):

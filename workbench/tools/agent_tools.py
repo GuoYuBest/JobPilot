@@ -811,7 +811,6 @@ def _verify_python(
     for name, args in check_tools.split_python_checks(**values):
         guard()
         reply = _run_check(executable, root, name, args)
-        guard()
         body = decode_reply(name, reply)
         if body.status == "error":
             failure = ToolError(body.error or "internal_error", body.text, body.exit_code)
@@ -819,6 +818,7 @@ def _verify_python(
         if not body.text.strip() or body.truncated:
             failure = ToolError("internal_error")
             break
+        guard()
         completed.append(body.text)
     try:
         return _result(check_tools.format_python_checks(completed, failure))

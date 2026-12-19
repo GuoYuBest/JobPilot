@@ -1,5 +1,7 @@
 # 模型接入
 
+Codex 和 Gemma 在发起动态工具前均核对监测与[原任务取消状态](../workflow/task_store.py)。Codex 还在只读批次执行前和组合验证的各个子步骤间核对。App Server 在途时只读任务快照，取消后不再发起下一步，保留待核实状态。工具异常或未知结果优先报告，不能由同时发生的取消掩盖。LangChain 工具回调不掌握 SQLite 的任务版本或沙箱子步骤，复用宿主守卫和现有快照校验。见[动态工具回归](../../tests/test_swe_driver.py)和[Gemma 工具回归](../../tests/test_gemma_tools.py)。
+
 [AgentModel](agent_runtime.py) 复用 LangChain 的 `BaseChatModel`、`ensure_config`、现有意图链与 `create_agent` 角色图。宿主用 `agent_session` 把后端绑定到当前请求编号，跨线程或请求不匹配时停止。分类和各角色分别复用实例。外层统一执行回调，Codex 复用原生成逻辑，不额外启动一层链。
 
 [Gemma 运行循环](gemma_agent.py)用 `ChatOllama` 的 `format` 限定每轮只能答复或选择一个已注册工具，复用现有角色工具的 JSON Schema、`IntentDecision` 和 `ExecutionReport`。原生 `bind_tools` 允许返回多次调用，无法替代逐次授权、预算及验证证据检查。分类禁用工具。每个角色最多四次工具调用，重复动作、预算不足、监测中断或未知结果立即停止。宿主独立指定测试文件或节点，全部验证通过才允许测试完成回执。工具结果只作资料，模型不能补授权。上下文按 UTF-8 字节保守估计，预留模板与生成空间，沿用工作台输入预算，不做隐式截断或远端摘要。

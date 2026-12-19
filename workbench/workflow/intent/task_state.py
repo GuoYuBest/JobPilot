@@ -24,14 +24,22 @@ type Report = ExecutionReport | ReviewReport
 
 
 def check_verification(
-    proof: VerificationEvidence, role: Role, plan: TaskBreakdown | None, report: Report
+    proof: VerificationEvidence,
+    role: Role,
+    plan: TaskBreakdown | None,
+    report: Report,
+    *,
+    persisted: bool = False,
 ) -> None:
     """仅用于提供标准工具的通道，不能将模型文字当作实际执行记录。"""
     if report.status not in ("completed", "defects"):
         return
     if not proof.is_confirmed:
         raise ValueError("执行证据签收未确认")
-    if role == Role.CODE_REVIEWER and not proof.diff_read:
+    if role == Role.CODE_REVIEWER and (
+        not proof.diff_read
+        or not (proof.review_complete or (persisted and proof.review_complete is None))
+    ):
         raise ValueError("审查未核对 Git 差异")
     tests_backend = (
         role == Role.TEST_ENGINEER
@@ -226,7 +234,7 @@ class TaskState(BaseModel):
             if number != run.task_id or role != run.role or phase != run.phase:
                 raise ValueError("执行证据与调度顺序不一致")
             if run.proof is not None:
-                check_verification(run.proof, role, plan, report)
+                check_verification(run.proof, role, plan, report, persisted=True)
         if next(receipts, None) is not None:
             raise ValueError("执行回执缺少调用记录")
 

@@ -753,6 +753,15 @@ def test_excerpts_stay_out_of_shared_context_and_do_not_trigger_summary(
             assert prompt.index("test-excerpt") < prompt.rindex("修改筛选并验证")
 
 
+def test_cancel_before_plain_intent_skips_codex(cli: Mock) -> None:
+    from workbench.workflow.intent.task_state import TaskCancelledError
+
+    with patch("workbench.models.codex_model._check_cancellation", side_effect=TaskCancelledError):
+        result = run_development("核实接口")
+    assert result.status != "routed"
+    cli.assert_not_called()
+
+
 @pytest.mark.parametrize("reason", ["rules", "cancel"])
 def test_code_map_rechecks_before_public_warmup(
     cli: Mock, monkeypatch: pytest.MonkeyPatch, reason: str
@@ -3246,7 +3255,7 @@ def test_host_proofs_are_scoped_to_latest_repair_and_current_tests(
         head_hunks=("backend/old.py:3-7",),
     )
     test = VerificationEvidence(tests_passed=3, verified_targets=("tests/test_private_old.py",))
-    review = VerificationEvidence(diff_read=True)
+    review = VerificationEvidence(diff_read=True, review_complete=True)
     fixed = dev.model_copy(
         update={"changed_paths": ("backend/new.py",), "head_hunks": ("backend/new.py:9-12",)}
     )
@@ -3260,6 +3269,14 @@ def test_host_proofs_are_scoped_to_latest_repair_and_current_tests(
     saved = get_development_task(result.request_id)
     assert saved and saved.state.document and saved.state.breakdown
     state = saved.state
+    legacy_review = state.dispatch_runs[-1].model_copy(
+        update={"proof": VerificationEvidence(diff_read=True)}
+    )
+    old = state.model_copy(update={"dispatch_runs": (*state.dispatch_runs[:-1], legacy_review)})
+    with pytest.raises(ValueError, match="标准工具审查"):
+        TaskSession(saved.model_copy(update={"state": old})).confirm_delivery(
+            DeliveryReceipt(revision=saved.revision, commit_id="a" * 40, checked_ids=(1, 2))
+        )
     assert saved.state.document.case_ids == (1, 2, 3)
     assert state.changed_paths(1) == ("backend/new.py",)
     prompts = [call.kwargs["input"].decode() for call in cli.call_args_list]
@@ -3351,7 +3368,7 @@ def test_unverified_success_stops_before_next_role(cli: Mock, missing: int) -> N
         _AUDIT,
     )
     tests = VerificationEvidence(tests_passed=1, verified_targets=("tests/test_api.py",))
-    proofs = [tests, tests, VerificationEvidence(diff_read=True)]
+    proofs = [tests, tests, VerificationEvidence(diff_read=True, review_complete=True)]
     proofs[missing] = VerificationEvidence()
     with patch("workbench.tools.execution_evidence._Stage.snapshot", side_effect=proofs):
         result = run_development(ChatRequest(text="按城市筛选岗位"), execute=True)
@@ -3382,7 +3399,7 @@ def test_defect_cannot_authorize_repair_without_confirmed_evidence() -> None:
             Role.CODE_REVIEWER,
             "review",
             plan,
-            VerificationEvidence(diff_read=True),
+            VerificationEvidence(diff_read=True, review_complete=True),
         )
         is not None
     )

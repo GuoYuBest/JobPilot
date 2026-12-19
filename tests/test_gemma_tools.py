@@ -10,7 +10,7 @@ from workbench.agents import Role
 from workbench.tools import agent_tools, gemma_tools
 from workbench.tools.gemma_tools import GemmaTools
 from workbench.tools.tool_reply import BATCH_LIMIT, TEXT_LIMIT
-from workbench.workflow.intent.task_state import MonitoringInterruptedError
+from workbench.workflow.intent.task_state import MonitoringInterruptedError, TaskCancelledError
 
 _READ = {"inspect_code", "read_batch", "search_code", "git_status"}
 _DIFF = {"git_diff", "check_diff"}
@@ -133,6 +133,20 @@ def test_unmasked_or_truncated_check_is_not_evidence(tools: GemmaTools, text: st
     ):
         tools.invoke("run_tests", {"path": "tests/test_example.py"})
     assert not tools.has_verified and "synthetic" not in str(log.call_args_list)
+
+
+def test_cancellation_cannot_mask_unknown_tool_result(tmp_path: Path) -> None:
+    guard = Mock(side_effect=[None, None, TaskCancelledError()])
+    tools = GemmaTools(
+        "mock", tmp_path, Role.TEST_ENGINEER, test_targets=("tests/test_example.py",), guard=guard
+    )
+    with (
+        patch.object(agent_tools, "call_tool", return_value=agent_tools._result(error="timeout")),
+        patch.object(gemma_tools, "log_event") as log,
+        pytest.raises(MonitoringInterruptedError),
+    ):
+        tools.invoke("run_tests", {"path": "tests/test_example.py"})
+    assert not tools.has_verified and log.call_args.args[0] == "tool.unconfirmed"
 
 
 @pytest.mark.parametrize("before", [False, True])

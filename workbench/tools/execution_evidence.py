@@ -71,6 +71,7 @@ class VerificationEvidence(BaseModel):
     has_test_failure: bool = False
     changes: NonNegativeInt = 0
     diff_read: bool = False
+    review_complete: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     verified_targets: tuple[str, ...] = ()
     changed_paths: tuple[str, ...] = ()
     head_hunks: tuple[str, ...] = Field(
@@ -90,7 +91,8 @@ class VerificationEvidence(BaseModel):
             ):
                 raise ValueError("差异定位必须属于本轮已核实文件")
         if (
-            bool(self.tests_passed) != bool(self.verified_targets)
+            (self.review_complete and (not self.is_confirmed or not self.diff_read))
+            or bool(self.tests_passed) != bool(self.verified_targets)
             or self.tests_passed < len(self.verified_targets)
             or (self.failed and self.tests_passed)
             or (self.has_test_failure and not self.failed)
@@ -165,12 +167,96 @@ class _SourceFailure:
     is_rechecked: bool = False
 
 
+class _Review:
+    """只核对沙箱可见改动。清单、正文回执均来自当前只读审查。"""
+
+    def __init__(self) -> None:
+        self.status = ""
+        self.tracked: set[str] = set()
+        self.added: set[str] = set()
+        self.diffs: set[str] = set()
+        self.files: set[str] = set()
+        self.has_global_diff = False
+
+    def _clear(self) -> None:
+        self.status = ""
+        self.tracked.clear()
+        self.added.clear()
+        self.diffs.clear()
+        self.files.clear()
+        self.has_global_diff = False
+
+    def _status(self, text: str) -> None:
+        tracked, added = set[str](), set[str]()
+        for row in text.split("\n"):
+            if not re.fullmatch(r"(?:[ MADTC]{2}|\?\?) .+", row) or not _is_safe_path(row[3:]):
+                self._clear()
+                return
+            (added if row.startswith("??") else tracked).add(row[3:])
+        if text != self.status:
+            self._clear()
+            self.status = text
+            self.tracked, self.added = tracked, added
+
+    def record(self, name: str, args: dict[str, Any], body: ToolBody) -> None:
+        if not isinstance(args, dict) or not isinstance(args.get("path", ""), str):
+            self._clear()
+            return
+        text = body.text
+        complete = body.status == "ok" and not body.truncated and "[redacted]" not in text
+        if name == "read_batch":
+            items = args.get("items")
+            if isinstance(items, list):
+                paths = self.added.intersection(item for item in items if isinstance(item, str))
+                if not complete:
+                    self.files.difference_update(paths)
+                elif len(items) == 1 and text.startswith("[1 ok]\n"):
+                    self.files.update(paths)
+            return
+        if name == "git_status":
+            self._status(text if complete else "")
+            return
+        if args.get("include_status"):
+            status, sep, text = text.removeprefix("[git_status]\n").partition("\n[git_diff]\n")
+            self._status(status if sep and body.text.startswith("[git_status]\n") else "")
+        path = args.get("path")
+        if not path:
+            self.has_global_diff = complete
+            self.diffs.clear()
+        else:
+            self.diffs.discard(path)
+        if not complete:
+            return
+        # 只识别行首 Git 头和真实差异块，源码行带有空格或 +/- 前缀。
+        current = ""
+        for row in text.split("\n"):
+            if row.startswith("diff --git "):
+                match = re.fullmatch(r"diff --git a/(\S+) b/\1", row)
+                current = match[1] if match else ""
+            elif (
+                current
+                and (not path or current == path)
+                and re.match(r"@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", row)
+            ):
+                self.diffs.add(current)
+
+    @property
+    def is_complete(self) -> bool:
+        return bool(
+            (self.tracked or (self.added and self.has_global_diff))
+            and self.tracked <= self.diffs
+            and self.added <= self.files
+        )
+
+
 class _Turn:
     """每个已绑定的会话只由 App Server 收包循环顺序写入。"""
 
     def __init__(self, root: Path, role: Role) -> None:
         self.root = root
         self.role = role
+        self.review = _Review() if role == Role.CODE_REVIEWER else None
+        self.expected: frozenset[str] = frozenset()
         self.source_failures: list[_SourceFailure] = []
         self.pending: dict[str, tuple[bool, bytes]] = {}
         self.active: dict[str, str] = {}
@@ -197,6 +283,8 @@ class _Turn:
         self.visible.clear()
         self.head_hunks = ()
         self.diff_read = False
+        if self.review:
+            self.review = _Review()
         key, kind = item.get("id"), item["type"]
         if not isinstance(key, str) or not key.strip():
             self._mark_unknown()
@@ -263,9 +351,11 @@ class _Turn:
                     failure.is_rechecked = True
 
     def record(self, key: str, name: str, arguments: Any, reply: dict[str, Any]) -> None:
-        if name not in _CHECKS and name not in _GIT:
+        if name not in _CHECKS and name not in _GIT and not (self.review and name == "read_batch"):
             return
         body = decode_reply(name, reply)
+        if self.review and name in (*_GIT, "read_batch"):
+            self.review.record(name, arguments, body)
         if body.truncated and name in _CHECKS:
             self._mark_unknown()
             return
@@ -341,12 +431,19 @@ class _Turn:
             changed_paths=tuple(sorted(self.visible)),
             head_hunks=self.head_hunks,
             diff_read=self.diff_read,
+            review_complete=(
+                self.review.is_complete
+                and self.expected <= (self.review.tracked | self.review.added)
+                if self.review
+                else None
+            ),
         )
 
 
 class _Stage:
     def __init__(self, role: Role | None, development: tuple[VerificationEvidence, ...]) -> None:
         self.role = role
+        self.expected = frozenset(path for proof in development for path in proof.changed_paths)
         self.development = development
         self.request_id = get_request_id()
         self.lock = Lock()
@@ -418,4 +515,5 @@ def bind_evidence(request_id: str, role: Role | None, root: Path) -> _Turn | Non
         ):
             raise ValueError("角色执行证据与请求不符")
         stage.turn = _Turn(root, role)
+        stage.turn.expected = stage.expected
         return stage.turn

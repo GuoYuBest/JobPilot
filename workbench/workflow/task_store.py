@@ -165,7 +165,7 @@ def get_development_task(request_id: str) -> DevelopmentTask | None:
 
 
 def read_task_snapshot(request_id: str) -> DevelopmentTask | None:
-    """离线统计只读已有任务，禁止创建目录、数据库或表。"""
+    """统计和调用守卫只读已有任务，禁止创建目录、数据库或表。"""
     _check_request_id(request_id)
     with _lock:
         if _connection is not None:
@@ -349,6 +349,11 @@ class TaskSession:
 
     def confirm_delivery(self, receipt: DeliveryReceipt) -> None:
         """终态任务只允许追加一次入口确认，沿用原任务的乐观锁和快照校验。"""
+        if any(
+            run.phase == "review" and run.proof and run.proof.review_complete is not True
+            for run in self.state.dispatch_runs
+        ):
+            raise ValueError("标准工具审查缺少完整范围证据")
         self._write(self.state, self.task.clarifications, delivery=receipt)
 
     def _write(
@@ -405,14 +410,18 @@ class TaskSession:
         self.task = checked
 
 
-def check_cancellation(request_id: str) -> None:
-    """每次模型或工具调用前核对原任务是否已取消。"""
+def check_cancellation(request_id: str, *, in_flight: bool = False) -> None:
+    """核对原任务取消状态。在途角色尚未签收，工具边界只阻止继续，不代为收尾。"""
     try:
-        task = get_development_task(request_id)
+        task = read_task_snapshot(request_id)
     except (OSError, ValueError, sqlite3.Error):
         raise TaskPersistenceError("无法核实原任务是否已取消") from None
     if task and task.state.status in ("cancel_requested", "cancelled"):
-        if task.state.status == "cancel_requested" and task.state.stop_reason is None:
+        if (
+            not in_flight
+            and task.state.status == "cancel_requested"
+            and task.state.stop_reason is None
+        ):
             # 仅在两次已知调用之间执行。上一批已返回，目标尚未发送，按当前版本收尾。
             TaskSession(task).save(status="cancelled")
         raise TaskCancelledError("任务已取消，不再发送模型输入")
