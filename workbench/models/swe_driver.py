@@ -27,6 +27,7 @@ from workbench.tools import agent_tools
 from workbench.tools.continuation import current_reads
 from workbench.tools.execution_evidence import bind_evidence
 from workbench.tools.file_snapshot import read_snapshot
+from workbench.tools.read_metrics import current_read_requests
 from workbench.tools.search_delivery import filter_search_results
 from workbench.tools.tool_reply import ToolBody, decode_reply
 from workbench.workflow.intent.task_state import MonitoringInterruptedError
@@ -670,6 +671,12 @@ class _Session:
                         and not re.search(r"(?m)^\[\d+ error=", body.text)
                     ):
                         self._search_replies[key] = None, result
+        if (
+            self.evaluation
+            and isinstance(self.events.role, Role)
+            and (sample := current_read_requests())
+        ):
+            sample.record(self.cwd, self.events.role, calls, results)
         # CLI 完成事件不能证明模型看到了正文。按最终交付内容登记证据。
         if self.evidence is not None:
             self.evidence.record_batch(list(zip(batch, calls, results, strict=True)))

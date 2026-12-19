@@ -1,5 +1,15 @@
 # 评测系统
 
+## 按角色核对搜索与读取
+
+[离线对比](swe_compare.py)在每组已判轮次下给出三种计数。用 `uv run --locked python -m workbench.evaluation.swe_compare --case JP-001 --group before swe-old --group after swe-new`，将示例轮次换成实际编号。
+
+- `tool_trace` 按模型实际发起的工具事件计。读取含 Git。搜索和读取可以重叠，读取失败、协议拒绝和状态未知分列。一次响应可含多次工具调用。
+- `runs[].read_recovery` 沿用宿主成功搜读和续读统计，含宿主预读。截断段数、未补齐区间数和工具调用次数不可相加。
+- 新工作台评测的 [metrics.json](trial_metrics.py) 另存 [read_requests](../tools/README.md#swe-搜读统计)。按角色列出请求方式、资料类别、空结果、截断及首个错误码。整批失败只计一次，不能从 `invalid_arguments` 推断某种权限限制。未产生对应记录、续答、旧轮次和未开标准工具时缺省，不补零。历史报告仍可单独还原前两组数据。
+
+复用原始角色轨迹和归档身份校验。LangChain 的用量回调无法从总 Token 还原按角色的批量请求。核验见[新旧归档对比](../../tests/test_swe_compare.py)及[真实入口模拟](../../tests/test_swe_eval.py)。
+
 [工作台目录](../README.md) · [代码定位评测](#本地代码理解与定位评测)和 [SWE 评测](#自建-swe-代码评测)
 
 管理评测数据、运行和判分，比较代码检索质量、任务通过率、耗时与 Token 用量。[工作流基准](benchmark.py)、[题库](question_bank.py)和[答卷存储](quiz_store.py)由本模块维护，页面与 HTTP 契约见[监测台](../monitor/README.md#本地质量评测)。

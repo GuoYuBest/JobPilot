@@ -23,6 +23,7 @@ from workbench.retrieval.project_ranking import retrieval_session
 from workbench.tools import agent_tools, search_delivery, tool_cache
 from workbench.tools.continuation import read_session
 from workbench.tools.execution_evidence import collect_evidence
+from workbench.tools.read_metrics import current_read_requests, measure_read_requests
 from workbench.tools.tool_reply import decode_reply
 from workbench.workflow import task_store
 from workbench.workflow.chat_request import ChatRequest
@@ -606,6 +607,60 @@ def test_search_delivery_rechecks_original_on_repeat_and_after_edit(name: str) -
             assert "lookup" not in str(usage)
 
 
+def test_only_model_issued_reads_record_host_results_without_source() -> None:
+    with (
+        evaluation_workspace("gpt-test") as root,
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        measure_read_requests() as reads,
+        patch.object(agent_tools, "call_read_batch") as batch,
+    ):
+        role = Role.CODE_REVIEWER
+        session = _reader(root, role)
+        items = [
+            "workbench/tools/billing.py",
+            "README.md#SecretTitle",
+            "tests/test_billing.py:2-3",
+            "workbench/tools/billing.py:Invoice@9",
+        ]
+        mixed = agent_tools._result("[1 ok]\n[2 error=invalid_path]", name="inspect_code")
+        batch.return_value = [mixed]
+        assert _invoke_once(session, "inspect_code", {"query": "hidden", "items": items}) == mixed
+        refused = agent_tools._result("private", "invalid_arguments", name="read_batch")
+        batch.return_value = [refused]
+        rejected: list[dict[str, object]] = [{}, {"items": [None]}, {"items": ["../unsafe.py"]}]
+        for args in rejected:
+            assert _invoke_once(session, "read_batch", args) == refused
+        batch.return_value = [
+            agent_tools._result("… [truncated]", "out_of_range", name="read_batch")
+        ]
+        assert not _read_once(session, "@more-0000000000000000")["success"]
+        # 直接由宿主读取资料不经过模型的工具入口。
+        agent_tools.call_read_batch("codex", root, [("read_batch", {"items": items})])
+        batch.return_value = [agent_tools._result("", name="read_batch")]
+        with measure_read_requests() as other:
+            _read_once(_reader(root, Role.TEST_ENGINEER), "tests/test_one.py")
+            assert other.snapshot()[Role.TEST_ENGINEER].empty == 1
+        assert current_read_requests() is reads
+        snapshot = reads.snapshot()
+        assert list(snapshot) == [role]
+        profile = snapshot[role]
+        assert profile.tools == {"inspect_code": 1, "read_batch": 4}
+        assert profile.errors == {"invalid_arguments": 3, "out_of_range": 1}
+        assert profile.gaps == {"unknown": 1} and profile.truncated == 1
+        assert profile.selectors == {
+            "file": 1,
+            "heading": 1,
+            "symbol": 1,
+            "lines": 1,
+            "unknown": 3,
+            "continuation": 1,
+        }
+        assert profile.sources == {"source": 2, "test": 1, "document": 1, "unknown": 4}
+        raw = profile.model_dump_json()
+        assert not any(s in raw for s in ("more-", "billing", "private", "SecretTitle", "Invoice"))
+    assert current_read_requests() is None
+
+
 def _long_search_result() -> dict[str, object]:
     text = "workbench/tools/a.py:1: lookup()\nworkbench/tools/b.py:1: lookup()" + "z" * 2800
     return agent_tools._result(text, name="search_code")
@@ -631,6 +686,7 @@ def test_only_runtime_workspace_filters_search_results(mode: str, tmp_path: Path
     with (
         evaluation_workspace("gpt-test", runtime_policy=mode != "fixed") as root,
         measure_trial(),
+        measure_read_requests() as reads,
         retrieval_session("定位查询函数", "gemma_code"),
         patch.object(codex_process, "is_request_tracked", return_value=True),
         patch.object(swe_driver, "is_request_tracked", return_value=True),
@@ -687,6 +743,9 @@ def test_only_runtime_workspace_filters_search_results(mode: str, tmp_path: Path
         expected = ["retrieval.delivered", "retrieval.reread"] if mode == "runtime" else []
         assert [c.args[0] for c in log.call_args_list] == expected
         assert select.call_count == int(mode == "runtime")
+        profile = reads.snapshot()[Role.PROJECT_MANAGER]
+        assert profile.gaps == ({"search": 1} if mode == "runtime" else {})
+        assert profile.tools == {"search_code": 3 if mode == "runtime" else 2}
 
 
 @pytest.mark.parametrize("echo", [True, False])

@@ -119,6 +119,71 @@ def test_unknown_usage(
         assert f"|{key}|0|—|—|" in output
     assert "估算费用" not in output and "折算输入" not in output
     assert "搜读质量有记录 0/1" in output and "截断 0/" not in output
+    assert "工具明细覆盖 0/1 轮，标准搜读请求覆盖 0/1 轮" in output
+    assert "读取失败" not in output
+
+
+def test_role_read_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for key in "ab":
+        _write(tmp_path, key)
+        folder = tmp_path / f"swe-{key}"
+        dest = folder / f"{_TASK.id}-platform"
+        dest.mkdir()
+        archive = TrialMetrics.start(folder, _TASK.id, "standard", False)
+        archive.request_id = key * 32
+        archive.conditions.standard_tools = True
+        if key == "b":
+            (dest / "metrics.json").write_text(archive.model_dump_json(), encoding="utf8")
+            continue
+        data = archive.model_dump()
+        data["read_requests"] = {
+            "backend_developer": dict(
+                tools={"inspect_code": 1, "read_batch": 1},
+                selectors={"lines": 1, "file": 1},
+                sources={"test": 1, "source": 1},
+                errors={"invalid_arguments": 1},
+                gaps={"batch": 1},
+                truncated=1,
+                empty=0,
+            ),
+        }
+        (dest / "metrics.json").write_text(json.dumps(data), encoding="utf8")
+        report = folder / "report.json"
+        obj = json.loads(report.read_bytes())
+        side = obj["cases"][0]["platform"]
+        tool: dict[str, object] = dict(
+            kind="dynamicToolCall",
+            actions=[],
+            elapsed_ms=None,
+            timing=None,
+            output_bytes=None,
+            output_chars=None,
+            estimated_tokens=None,
+        )
+        tools = [
+            dict(tool, stages=["read", "search"], status="completed"),
+            dict(tool, stages=["read"], status="failed"),
+            dict(tool, stages=["read"], status="declined"),
+            dict(tool, stages=["read"], status="unknown"),
+            dict(tool, stages=["verify"], status="completed"),
+        ]
+        response = side["stages"][0].copy()
+        response.pop("responses")
+        side["tool_counts"].update(total=5, search=1, read=4, verify=1)
+        side["tool_trace"] = [
+            dict(role="backend_developer", responses=[dict(response, tools=tools)])
+        ]
+        report.write_text(json.dumps(obj), encoding="utf8")
+    _invoke(monkeypatch, "v1 swe-a swe-b")
+    output = capsys.readouterr().out
+    assert "工具明细覆盖 1/2 轮，标准搜读请求覆盖 1/2 轮" in output
+    assert "|backend_developer|5|1|4|1|1|1|1|1|1|" in output
+    assert "backend_developer（1 轮）截断 1 次，空结果 0 次" in output
+    assert "工具 inspect_code 1、read_batch 1" in output
+    assert "选择器 file 1、lines 1" in output and "资料 source 1、test 1" in output
+    assert "错误 invalid_arguments 1" in output and "截断段 batch 1" in output
 
 
 def test_read_denominators(
@@ -173,6 +238,7 @@ def test_read_denominators(
     assert "截断 1/4（25.00%）" in output and "续读成功 2/2（100.00%）" in output
     assert "单段 1、批次 1" in output and "返回 200/300 字符" in output
     assert "未补齐 1 个区间" in output and "约 25 Token" in output
+    assert "backend_developer 单段 1、批次 1、检索 0、超长行 0，续读 2/2" in output
     assert "签发后首批搜读有记录 0/2 个编号" in output and "无后续搜读" not in output
     assert "CLI 确认下发" not in output
     tracked = DispatchRun.model_validate(
@@ -200,6 +266,7 @@ def test_read_denominators(
     _invoke(monkeypatch, "v1 swe-a swe-b")
     output = capsys.readouterr().out
     assert "签发后首批搜读有记录 4/6 个编号" in output
+    assert "backend_developer 单段 3、批次 3、检索 0、超长行 0，续读 6/6" in output
     assert "CLI 确认下发 2/4 个续读编号" in output
     assert "按编号续读 2 · 同文件行号相交 0 · 同文件其他读取 0" in output
     assert "仅搜索 0 · 其他读取 0 · 全部失败 0 · 无后续搜读 2" in output

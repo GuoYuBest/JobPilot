@@ -14,6 +14,7 @@ from workbench.agents import Role
 from workbench.context.source_context import build_source_context
 from workbench.evaluation import swe_eval, swe_trial
 from workbench.evaluation.swe_dataset import TASKS, extract_patch
+from workbench.evaluation.trial_metrics import TrialMetrics
 from workbench.logger.swe_usage import start_meter
 from workbench.models import swe_driver
 from workbench.models.codex_workspace import (
@@ -25,6 +26,7 @@ from workbench.models.codex_workspace import (
 from workbench.monitor.backend.swe_api import read_swe, read_swe_history
 from workbench.retrieval.project_ranking import retrieval_session
 from workbench.tools import agent_tools, retrieval_scope, search_delivery
+from workbench.tools.read_metrics import current_read_requests
 from workbench.tools.tool_reply import decode_reply
 from workbench.workflow.entry import ChatRequest, DevelopmentTask
 from workbench.workflow.intent import RouteResult
@@ -257,6 +259,60 @@ def prepared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         folder.mkdir()
         swe_eval.calibrate(folder, _MODEL)
     return folder
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_read_requests_archive_is_bound_and_rejects_free_text(
+    prepared: Path, enabled: bool
+) -> None:
+    def respond(text: str, *, execute: bool) -> RouteResult:
+        root = evaluation_root()
+        reads = current_read_requests()
+        assert root and execute and text == _TASK.prompt
+        if enabled:
+            assert reads
+            reads.record(
+                root,
+                Role.TEST_ENGINEER,
+                [("read_batch", {"items": ["tests/test_example.py"]})],
+                [agent_tools._result("restricted", "access_denied", name="read_batch")],
+            )
+        else:
+            assert reads is None
+        return RouteResult(status="clarify", message="等待", request_id=_RID)
+
+    with (
+        patch(
+            "workbench.evaluation.trial_metrics.get_development_settings",
+            return_value=DevelopmentSettings(standard_tools=enabled),
+        ),
+        patch.object(swe_trial, "run_development", side_effect=respond),
+        patch.object(swe_trial, "_tokens", return_value=(None, None)),
+        patch.object(swe_trial, "get_development_task", return_value=None),
+    ):
+        swe_trial.attempt(_TASK, _BASE, _MODEL, "platform", prepared / "JP-001-platform")
+    assert current_read_requests() is None
+    record = TrialMetrics.load(prepared, _TASK.id, _RID)
+    assert record
+    if not enabled:
+        assert record.read_requests is None and "read_requests" not in record.model_dump()
+        return
+    assert record.read_requests and record.read_requests[Role.TEST_ENGINEER].errors == {
+        "access_denied": 1
+    }
+    raw = record.model_dump_json()
+    assert "example" not in raw and "restricted" not in raw
+    for before, after in (
+        ("test_engineer", "arbitrary"),
+        ("access_denied", "arbitrary"),
+        ('"read_batch":1', '"read_batch":true'),
+        ('"test":1', '"test":2'),
+        ('"truncated":0', '"truncated":1'),
+        ('"standard"', '"resume"'),
+    ):
+        assert before in raw
+        with pytest.raises(ValueError):
+            TrialMetrics.model_validate_json(raw.replace(before, after))
 
 
 def test_runtime_search_checks_the_request_but_ranks_the_whole_prompt(prepared: Path) -> None:

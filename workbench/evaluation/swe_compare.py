@@ -3,16 +3,18 @@
 import argparse
 import re
 import statistics
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from workbench.agents import Role
 from workbench.monitor.backend.json_body import parse_unique_json
 from workbench.monitor.backend.swe_api import ROUND_ID, Outcome, load_report
 from workbench.tools.file_snapshot import read_snapshot
+from workbench.tools.read_metrics import ReadRequests
 
 from .swe_dataset import TASKS, Task
 from .swe_eval import _OUTPUT, read_trial_receipt
@@ -137,6 +139,82 @@ def _metrics(
     return values
 
 
+def _role_reads(samples: list[_Sample]) -> list[str]:
+    """仅汇总各自有记录的轮次。宿主预读不进入模型发起的工具次数。"""
+    tools: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    recovery: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    requests: defaultdict[str, list[ReadRequests]] = defaultdict(list)
+    traces = profiles = 0
+    for sample in samples:
+        if trace := sample.outcome.tool_trace:
+            traces += 1
+            for turn in trace:
+                counts = tools[turn.role]
+                for response in turn.responses:
+                    counts["total"] += len(response.tools)
+                    for tool in response.tools:
+                        counts.update(tool.stages)
+                        if "read" in tool.stages:
+                            counts["both"] += int("search" in tool.stages)
+                            counts[tool.status] += 1
+        for run in sample.runs:
+            if run.read_recovery:
+                role = run.role if run.role in Role else "unknown"
+                recovery[role].update(run.read_recovery.model_dump())
+        if sample.archive and sample.archive.read_requests is not None:
+            profiles += 1
+            for role, profile in sample.archive.read_requests.items():
+                requests[role].append(profile)
+
+    lines = [
+        f"按角色合计，工具明细覆盖 {traces}/{len(samples)} 轮，"
+        f"标准搜读请求覆盖 {profiles}/{len(samples)} 轮。缺测不补零。"
+    ]
+    if tools:
+        lines.extend(
+            [
+                "模型工具按次计。读取含 Git，搜读合用在搜索、读取中各计一次，总数仅计一次。",
+                "读取状态以工具事件为准。策略拦截可能记为失败，不能仅凭状态判断原因。",
+                "",
+                "|角色|总数|搜索|读取|搜读合用|读取完成|读取失败|读取拒绝（declined）|"
+                "读取状态未知|验证|",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for role, c in tools.items():
+            lines.append(
+                f"|{role}|{c['total']}|{c['search']}|{c['read']}|{c['both']}|{c['completed']}|"
+                f"{c['failed']}|{c['declined']}|{c['unknown'] + c['incomplete']}|{c['verify']}|"
+            )
+    if recovery:
+        lines.extend(["", "宿主搜读含预读。截断按段计，续读按成功次数和尝试次数计。"])
+        for role, c in recovery.items():
+            status = f"{c['continued']}/{c['continuations']}" if c["continuations"] else "无尝试"
+            lines.append(
+                f"- {role} 单段 {c['file']}、批次 {c['batch']}、检索 {c['search']}、"
+                f"超长行 {c['line']}，续读 {status}，"
+                f"未补齐 {c['opened'] - c['closed']} 个区间。"
+            )
+    if requests:
+        lines.extend(["", "标准搜读按工具请求计，错误仅计首个错误码。选择器和资料按请求项计。"])
+        for role, records in requests.items():
+            lines.append(
+                f"- {role}（{len(records)} 轮）截断 {sum(r.truncated for r in records)} 次，"
+                f"空结果 {sum(r.empty for r in records)} 次。"
+            )
+            groups: defaultdict[str, Counter[str]] = defaultdict(Counter)
+            for record in records:
+                groups["工具"].update(record.tools)
+                groups["选择器"].update(record.selectors)
+                groups["资料"].update(record.sources)
+                groups["错误"].update(record.errors)
+                groups["截断段"].update(record.gaps)
+            for label, values in groups.items():
+                totals = "、".join(f"{k} {v}" for k, v in sorted(values.items()))
+                lines.append(f"  - {label} {totals or '无'}")
+    return lines
+
+
 def _reads(samples: list[_Sample]) -> list[str]:
     runs = [run for sample in samples for run in sample.runs]
     quality = [run.read_quality for run in runs if run.read_quality]
@@ -213,7 +291,7 @@ def _reads(samples: list[_Sample]) -> list[str]:
                     f"其他读取 {followups['other']} · 全部失败 {followups['failed']} · "
                     f"无后续搜读 {followups['no_read']}。按编号计，不能据此推断是否补齐。"
                 )
-    return lines
+    return [*lines, "", *_role_reads(samples)]
 
 
 def _rate(raw: str) -> Decimal:

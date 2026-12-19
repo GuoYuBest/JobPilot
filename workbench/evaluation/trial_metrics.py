@@ -8,12 +8,14 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.config import get_development_settings
+from workbench.agents import Role
 from workbench.logger.retrieval_metrics import Decision, SkipReason, Stage
 from workbench.monitor.backend.gemma_api import summarize_runtime
 from workbench.monitor.backend.json_body import parse_unique_json
 from workbench.monitor.backend.monitor_events import MonitorEvent
 from workbench.tools.continuation import ReadFollowup
 from workbench.tools.file_snapshot import read_snapshot
+from workbench.tools.read_metrics import ReadRequests
 from workbench.tools.tool_cache import ReadOverlap, ReadQuality, ReadRecovery, ToolTimings
 from workbench.workflow.entry import development_build_id
 
@@ -204,10 +206,21 @@ class TrialMetrics(_Record):
     conditions: Conditions
     runs: list[RoleMetrics]
     intervals: ReadOverlap | None = None
+    read_requests: dict[str, ReadRequests] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     gemma_usage: AssistUsage | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def check_assistance(self) -> Self:
+        if self.read_requests is not None and (
+            not self.read_requests
+            or self.conditions.mode == "resume"
+            or not self.conditions.standard_tools
+            or not self.request_id
+            or not self.read_requests.keys() <= {role.value for role in Role}
+        ):
+            raise ValueError("搜读统计缺少对应的工作台作答")
         if self.gemma_usage is not None and (
             self.conditions.retrieval != "gemma_code"
             or self.conditions.mode == "resume"
