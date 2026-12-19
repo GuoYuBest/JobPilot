@@ -380,6 +380,26 @@ test('仅快照也有分轮时间线，选中修复后日志增量与轮转不�
   assert.equal(posts.length, 0)
 })
 
+test('单项计划的需求文档有快照即显示已保存，日志到达后不等待执行回执或补拆分节点', async t => {
+  const { task, events } = repairHistory()
+  const runs = task.dispatch_runs.filter(run => run.phase !== 'breakdown')
+  const { page, fire, pushEvents, posts } = await openTask(t, {
+    ...task, dispatch_runs: runs,
+  })
+  const rows = () => page.all('button').filter(n => n.attributes.get('class')?.startsWith('step-row'))
+  const manager = () => rows().filter(n => n.one('strong').textContent.startsWith('项目经理'))
+  assert.equal(manager().length, 1)
+  assert.match(manager()[0].textContent, /需求文档.*文档已保存/)
+  await fire(manager()[0])
+  const details = () => page.all('section').find(n => n.attributes.get('class') === 'panel details')!
+  assert.match(details().textContent, /文档已保存.*仅有任务快照/)
+  await pushEvents(events.filter(e => !e.agent_call_id || runs.some(run => run.agent_call_id === e.agent_call_id)))
+  assert.equal(manager().length, 1)
+  assert.match(manager()[0].textContent, /需求文档.*文档已保存/)
+  assert.match(details().textContent, /文档已保存.*总 Token102/)
+  assert.equal(posts.length, 0)
+})
+
 test('按次查看用量和重叠耗时，工具可往返原调用，切换修复轮次不串用量', async t => {
   const { task, events } = measuredHistory()
   const { page, fire, pushEvents, posts } = await openTask(t, task)

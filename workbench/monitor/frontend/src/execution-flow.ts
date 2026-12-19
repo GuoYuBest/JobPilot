@@ -148,13 +148,32 @@ function callLabel(call: LinkedCall, task?: TaskView) {
   }
 }
 
-function callResult({ run, receipts, activity }: LinkedCall, task?: TaskView): {
+function callResult({ id, run, receipts, activity }: LinkedCall, trace: Trace, task?: TaskView): {
   state: Step['state']; result: string
 } {
   if (activity?.state === 'failed') return { state: 'failed', result: '失败' }
   if (receipts.some(row => row.kind === 'review') || activity?.events.some(e => e.event === 'agent.defects'))
     return { state: 'blocked', result: '发现缺陷' }
   if (activity?.state === 'blocked') return { state: 'blocked', result: '受阻' }
+  if (task && run && (run.phase === 'document' || run.phase === 'breakdown')) {
+    // 快照只保留最新规划成果。无编号的后续调用也会使前一轮失去归属依据。
+    const latest = task.dispatch_runs.filter(row => row.phase === run.phase).at(-1)
+    const unknown = { state: 'unknown', result: '未确认' } as const
+    if (latest !== run || run.role !== 'project_manager') return unknown
+    // 有同号日志却未能关联，可能是角色冲突或重复启动，不能按纯快照处理。
+    if (!activity && trace.events.some(e => e.agent_call_id === id)) return unknown
+    if (task.phase === 'document' && run.phase === 'document') {
+      if (task.status === 'waiting_confirmation') return { state: 'blocked', result: '待澄清' }
+      if (task.status === 'blocked') return { state: 'blocked', result: '受阻' }
+    }
+    // TaskState.phase 由已校验的文档和计划计算。规划不产生 execution.report。
+    if (task.phase === 'intent' || task.phase === 'document' ||
+      !task.goal?.trim() || !task.scope?.trim() || !task.acceptance?.trim()) return unknown
+    if (run.phase === 'document') return { state: 'success', result: '文档已保存' }
+    if (task.phase !== 'breakdown' && task.dispatch && task.tasks.length)
+      return { state: 'success', result: '计划已保存' }
+    return unknown
+  }
   const reported = activity?.events.some(e => e.event === 'execution.report' && e.status === 'completed')
   if (reported && !receipts.length) {
     if (run?.phase === 'review' && task?.status === 'completed' && task.phase === 'delivery')
@@ -170,7 +189,7 @@ function callResult({ run, receipts, activity }: LinkedCall, task?: TaskView): {
 function callStages(calls: LinkedCall[], trace: Trace, roles: Step[], task?: TaskView): FlowStep[] {
   const byRole = new Set(calls.map(call => call.role))
   const numbered: FlowStep[] = calls.map(call => {
-    const { state, result } = callResult(call, task)
+    const { state, result } = callResult(call, trace, task)
     const activity = call.activity
     return {
       ...activity, kind: 'agent', id: 'call-' + call.id, role: call.role, run: call.run,

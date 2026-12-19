@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { executionFlow, spaceColumns, stepEvidence, stride } from './execution-flow.ts'
-import { id, other, plan, repairHistory } from './task-fixtures.ts'
+import { id, other, plan, repairHistory, waiting } from './task-fixtures.ts'
 import { buildTraces, emptyTrace, type LogEvent } from './trace.ts'
 import type { Workflow } from './workflow.ts'
 
@@ -60,6 +60,60 @@ test('按同请求的调用编号关联返修和回执，日志截断、旧记�
   assert.equal(executionFlow(conflict, workflow, task).calls[1].activity, undefined)
 })
 
+const [documentRun, breakdownRun] = repairHistory().task.dispatch_runs
+const planned = { ...plan, dispatch_runs: [documentRun, breakdownRun] }
+const savedDoc = ['success', '文档已保存']
+const savedPlan = ['success', '计划已保存']
+const unknown = ['unknown', '未确认']
+
+function planningResults(task: typeof plan, events: LogEvent[] = []) {
+  const trace = events.length ? buildTraces([start, ...events], now)[0] : emptyTrace(id)
+  return executionFlow(trace, undefined, task).stages.filter(s => s.agentCallId)
+    .map(s => [s.state, s.call?.result])
+}
+
+test('等待执行授权时纯快照可确认规划成果，免拆分时不补造拆分调用', () => {
+  assert.deepEqual(planningResults(planned), [savedDoc, savedPlan])
+  assert.deepEqual(planningResults({ ...planned, phase: 'review' }), [savedDoc, savedPlan])
+  const single = { ...plan, dispatch_runs: [documentRun] }
+  const stages = executionFlow(emptyTrace(id), undefined, single).stages
+  assert.deepEqual(stages.filter(s => s.role === manager.role).map(s => s.call?.result), ['文档已保存'])
+})
+
+test('阶段未推进或成果缺失，不能靠调用记录确认文档或计划', () => {
+  for (const missing of [{ goal: null }, { scope: ' ' }, { acceptance: null }])
+    assert.deepEqual(planningResults({ ...planned, ...missing }), [unknown, unknown])
+  for (const phase of ['intent', 'document'] as const)
+    assert.deepEqual(planningResults({ ...planned, phase, status: 'unconfirmed' }), [unknown, unknown])
+  for (const missing of [{ dispatch: null }, { tasks: [] }, { phase: 'breakdown' as const }])
+    assert.deepEqual(planningResults({ ...planned, ...missing }), [savedDoc, unknown])
+})
+
+test('重复澄清只归属最后一次同阶段调用，后续无编号也不能沿用前次编号', () => {
+  const docs = [documentRun, { ...documentRun, agent_call_id: other }]
+  const pending = { ...waiting, phase: 'document' as const, dispatch_runs: docs }
+  assert.deepEqual(planningResults(pending), [unknown, ['blocked', '待澄清']])
+  assert.deepEqual(planningResults({ ...pending, status: 'blocked' }), [unknown, ['blocked', '受阻']])
+  assert.deepEqual(planningResults({ ...plan, dispatch_runs: [...docs, breakdownRun] }),
+    [unknown, savedDoc, savedPlan])
+  const legacy = planned.dispatch_runs.map(run => ({ ...run, agent_call_id: undefined }))
+  assert.deepEqual(planningResults({ ...plan, dispatch_runs: [documentRun, legacy[0], breakdownRun, legacy[1]] }),
+    [unknown, unknown])
+})
+
+test('同号角色冲突、重复启动和明确失败或受阻不能被规划快照覆盖', () => {
+  const agent_call_id = documentRun.agent_call_id
+  const started = { ...manager, agent_call_id }
+  assert.deepEqual(planningResults(planned, [{ ...dev, agent_call_id }]), [unknown, savedPlan])
+  assert.deepEqual(planningResults(planned, [started, started]), [unknown, savedPlan])
+  const failed = { ...event('chain.failed', manager.role), agent_call_id }
+  const blocked = { ...event('execution.report', manager.role, 'blocked'), agent_call_id }
+  assert.deepEqual(planningResults(planned, [started, failed]), [['failed', '失败'], savedPlan])
+  assert.deepEqual(planningResults(planned, [started, blocked]), [['blocked', '受阻'], savedPlan])
+  const ended = { ...event('chain.completed', manager.role), agent_call_id }
+  assert.deepEqual(planningResults({ ...planned, request_id: other }, [started, ended]), [unknown])
+})
+
 test('按真实顺序拆分两轮返修，工具、用量、回执和角色证据不跨轮', () => {
   const { task, events } = repairHistory()
   const [trace] = buildTraces(events)
@@ -70,7 +124,8 @@ test('按真实顺序拆分两轮返修，工具、用量、回执和角色证�
     '需求文档', '任务拆分', 'T2 · 首次开发', 'T1 · 首测', 'T2 · 第1轮修复',
     'T1 · 第1轮复测', '首次审查', 'T2 · 第2轮修复', 'T1 · 第2轮复测', '第1次复审',
   ])
-  assert.deepEqual(calls.map(s => s.state), ['unknown', 'unknown', 'success', 'blocked', 'success',
+  assert.deepEqual(calls.slice(0, 2).map(s => s.call?.result), ['文档已保存', '计划已保存'])
+  assert.deepEqual(calls.map(s => s.state), ['success', 'success', 'success', 'blocked', 'success',
     'success', 'blocked', 'success', 'success', 'success'])
   assert.equal(flow.current, undefined)
   assert.equal(flow.returns.length, 0)
@@ -89,6 +144,7 @@ test('按真实顺序拆分两轮返修，工具、用量、回执和角色证�
   assert.equal(JSON.stringify(trace), before)
   const archived = executionFlow(emptyTrace(id), undefined, task)
   assert.deepEqual(archived.stages.map(s => s.id), calls.map(s => s.id))
+  assert.deepEqual(archived.stages.slice(0, 2).map(s => [s.state, s.call?.result]), [savedDoc, savedPlan])
   assert.ok(archived.stages.every(s => !s.events.length && !s.calledAt && s.elapsedMs === undefined))
   assert.equal(archived.stages[2].call?.result, '已存回执')
   assert.equal(archived.stages[2].state, 'unknown')

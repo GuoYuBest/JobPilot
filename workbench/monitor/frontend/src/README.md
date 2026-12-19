@@ -2,6 +2,8 @@
 
 [调用关联](trace.ts) 在请求内按角色和宿主调用编号分隔工具，复用原事件、链耗时及用量统计。[执行流程](execution-flow.ts) 将有编号的调用与[调度和回执](task-api.ts)关联，按次生成节点和工具分组。窗口截断时只保留可见证据，缺号、角色冲突或重复启动不猜配。见[交错调用](trace.test.ts)和[返修关联](execution-flow.test.ts)。
 
+项目经理的规划调用由 [开发入口](../../../workflow/intent/intent_router.py) 校验并保存，没有执行回执。页面复用 [TaskState.phase](../../../workflow/intent/task_state.py) 在[原任务接口](../../backend/task_api.py)中提供的阶段和成果字段。仅在同阶段最后一次调度有可核实编号时标注保存结果，早期澄清调用不沿用最新成果。需求文档须已就绪，计划还须有调度和子任务。单独的 LangChain 链结束事件不能证明成果已通过业务校验。展示结果不影响决策、授权或交付。见[页面回归](task-panel.test.ts)。
+
 [单次调用详情](CallDetails.tsx)和[样式](call-details.css)复用现有节点、调度快照、工具明细、比例与耗时格式。[统计](call-metrics.ts)按字段核对可见的 `turn.completed`，缺项或子项超出所属轮次时不拼出完整值。工具复用已配对事件，排除运行中估时和倒序时间。核对了 LangChain 1.7.0 和 Core 1.9.5 的运行回调，直接使用 [log_chain_end](../../../logger/langchain_events.py) 已记录的根链和模型子调用耗时。回调不提供浏览器日志窗口的完整性判断和快照关联，前端只补展示统计，无新增请求、模型调用或依赖。见[统计测试](call-metrics.test.ts)和[交互测试](task-panel.test.ts)。
 
 [任务面板](TaskPanel.tsx) 仅在 [503 明确标记缺失调用历史](../../backend/README.md#原任务人工决策) 时暂停当前详情的自动重读。手动重新读取可恢复，其他读取故障沿用原轮询。页面复用原生 fetch 和 React 状态，无需模型调用。
