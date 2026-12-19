@@ -123,9 +123,9 @@ export const projectTodos: Todo[] = [
       note: '已合并到执行流程。角色节点显示当前进度和阶段依据，拖动保留序号、连线和工具分组。',
     },
     {
-      id: 'stage-details', priority: 'P1', status: 'active',
+      id: 'stage-details', priority: 'P1', status: 'done',
       title: '从阶段展开 Agent、工具调用和节点详情',
-      note: '有编号的调用已按执行顺序分轮展示，工具和日志可双向定位。下一步完善单次调用的耗时、Token 和缓存明细。',
+      note: '有编号的调用按执行顺序分轮展示，可查看单次 Token、缓存命中率、耗时和逐次工具记录，支持定位相关日志。'
     },
     {
       id: 'todo-storage', priority: 'P1', status: 'open', stage: 'evaluation',

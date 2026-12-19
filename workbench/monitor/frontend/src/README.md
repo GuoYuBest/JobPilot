@@ -2,6 +2,8 @@
 
 [调用关联](trace.ts) 在请求内按角色和宿主调用编号分隔工具，复用原事件、链耗时及用量统计。[执行流程](execution-flow.ts) 将有编号的调用与[调度和回执](task-api.ts)关联，按次生成节点和工具分组。窗口截断时只保留可见证据，缺号、角色冲突或重复启动不猜配。见[交错调用](trace.test.ts)和[返修关联](execution-flow.test.ts)。
 
+[单次调用详情](CallDetails.tsx)和[样式](call-details.css)复用现有节点、调度快照、工具明细、比例与耗时格式。[统计](call-metrics.ts)按字段核对可见的 `turn.completed`，缺项或子项超出所属轮次时不拼出完整值。工具复用已配对事件，排除运行中估时和倒序时间。核对了 LangChain 1.7.0 和 Core 1.9.5 的运行回调，直接使用 [log_chain_end](../../../logger/langchain_events.py) 已记录的根链和模型子调用耗时。回调不提供浏览器日志窗口的完整性判断和快照关联，前端只补展示统计，无新增请求、模型调用或依赖。见[统计测试](call-metrics.test.ts)和[交互测试](task-panel.test.ts)。
+
 [任务面板](TaskPanel.tsx) 仅在 [503 明确标记缺失调用历史](../../backend/README.md#原任务人工决策) 时暂停当前详情的自动重读。手动重新读取可恢复，其他读取故障沿用原轮询。页面复用原生 fetch 和 React 状态，无需模型调用。
 
 [实际分派](DispatchDetails.tsx)按角色展开[工具明细](../../backend/README.md#原任务人工决策)，沿用同一任务查询和纯文本渲染。计数、耗时及明细总和由 [dispatch.ts](dispatch.ts) 校验，缺测不展示，零毫秒且确实执行的步骤保留。前端仅使用聚合值，明细不参与授权。见[任务详情测试](task-panel.test.ts)。

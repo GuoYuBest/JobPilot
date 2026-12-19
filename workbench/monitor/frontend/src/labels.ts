@@ -136,12 +136,16 @@ export function toolList(steps: Step[]) {
   const actions = steps.filter((s) => s.kind === 'tool').flatMap((s) => stepTitle(s).split('、'))
   return [...new Set(actions)].join('、')
 }
-export function toolCaller(step: Step, trace?: Trace) {
+export function toolParent(step: Step, trace?: Trace) {
   if (step.agentCallId && step.parentId) {
     const parent = trace?.steps.find(node => node.id === step.parentId)
     if (parent?.call && parent.agentCallId === step.agentCallId && parent.role === step.role)
-      return stepTitle(parent)
+      return parent
   }
+}
+export function toolCaller(step: Step, trace?: Trace) {
+  const parent = toolParent(step, trace)
+  if (parent) return stepTitle(parent)
   if (step.role) return roleName(step.role)
   return step.parentId === 'intent' ? '意图识别' : '调用方未记录'
 }

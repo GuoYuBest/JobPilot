@@ -110,3 +110,34 @@ export function repairHistory() {
   record('request.finished', { status: 'routed', intent: 'execution' })
   return { task, events }
 }
+
+export function measuredHistory() {
+  const { task, events } = repairHistory()
+  const run = task.dispatch_runs[4]
+  run.eligible_reads = run.reused_reads = 1
+  run.read_stats = {
+    full: 1, cold: 0, partial: 0, failed: 0, changed: 0, uncovered: 0, manifest_changes: 0,
+    file_reuses: 1, ast_reuses: 0, search_reuses: 0, section_reuses: 1,
+  }
+  run.tool_timings = { read_batches: 1, read_ms: 12, preflight_calls: 1, preflight_ms: 0,
+    lint_calls: 0, lint_ms: 0, typecheck_calls: 0, typecheck_ms: 0, tests_calls: 1, tests_ms: 100 }
+  const i = events.findIndex(e => e.agent_call_id === run.agent_call_id)
+  const start = events[i]
+  function row(event: string, ms: number, fields: Partial<LogEvent>): LogEvent {
+    return { ...start, event, message: event, timestamp: new Date(Date.parse(start.timestamp) + ms).toISOString(), ...fields }
+  }
+  const read = { tool: 'command_execution', tool_name: 'read_batch', item_id: 'item_1' }
+  const check = { ...read, tool_name: 'pytest', item_id: 'item_2' }
+  events.splice(i + 1, 4,
+    row('tool.started', 100, read), row('tool.completed', 112, read),
+    row('turn.completed', 1000, { input_tokens: 10000, cached_input_tokens: 9500, output_tokens: 345,
+      reasoning_output_tokens: 200 }),
+    row('model.completed', 1050, { elapsed_ms: 1020 }),
+    row('tool.started', 1400, check),
+    row('tool.failed', 1520, { ...check, exit_code: 1, failure_reason: '校验未通过' }),
+    row('turn.completed', 3500, { input_tokens: 5000, cached_input_tokens: 2000, output_tokens: 145,
+      reasoning_output_tokens: 50 }),
+    row('model.completed', 3510, { elapsed_ms: 2380 }),
+    row('chain.completed', 3600, { elapsed_ms: 3600 }))
+  return { task, events }
+}

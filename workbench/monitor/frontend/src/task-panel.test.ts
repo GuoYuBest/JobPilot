@@ -3,7 +3,7 @@ import { test, type TestContext } from 'node:test'
 import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
 import type { TaskView } from './task-api.ts'
-import { id, other, plan, repairHistory, timestamp, waiting } from './task-fixtures.ts'
+import { id, measuredHistory, other, plan, repairHistory, timestamp, waiting } from './task-fixtures.ts'
 import type { Workflow } from './workflow.ts'
 
 const detail = '/api/tasks/' + id
@@ -377,6 +377,34 @@ test('仅快照也有分轮时间线，选中修复后日志增量与轮转不�
     n.attributes.get('aria-expanded') === 'true'))
   await pushEvents(events.filter(e => e.agent_call_id !== repairId))
   assert.match(page.textContent, /没有匹配的日志/)
+  assert.equal(posts.length, 0)
+})
+
+test('按次查看用量和重叠耗时，工具可往返原调用，切换修复轮次不串用量', async t => {
+  const { task, events } = measuredHistory()
+  const { page, fire, pushEvents, posts } = await openTask(t, task)
+  const details = () => page.all('section').find(n => n.attributes.get('class') === 'panel details')!
+  const repair = (n: number) => page.all('button').find(node =>
+    node.attributes.get('class')?.startsWith('step-row') && node.textContent.includes('第' + n + '轮修复'))!
+  await fire(repair(1))
+  assert.match(details().textContent, /仅有任务快照.*没有本次调用的 Token/)
+  await fire(details().one('button', '耗时'))
+  assert.match(details().textContent, /整链耗时—.*只读批次 · 1 次12 ms.*验证预检 · 1 次0 ms.*pytest · 1 次100 ms/)
+  assert.doesNotMatch(details().textContent, /Ruff|mypy/)
+  await pushEvents(events)
+  assert.match(details().textContent, /整链耗时3.60 s模型累计 · 2 次3.40 s工具累计 · 2\/2 次132 ms/)
+  await fire(details().one('button', '用量'))
+  assert.match(details().textContent, /总 Token15,490输入缓存命中率76.7%.*15,000 \/ 490缓存输入11,500未缓存输入3,500其中推理输出250/)
+  await fire(details().one('button', '工具 2'))
+  assert.match(details().textContent, /完整命中 1.*read_batch.*12 ms.*pytest.*校验未通过.*item_2.*120 ms/)
+  await fire(details().one('ol').all('button')[1])
+  assert.match(details().textContent, /失败原因校验未通过.*调用编号item_2.*退出码1.*节点耗时120 ms/)
+  await fire(details().one('button', '前端开发 · T2 · 第1轮修复'))
+  await fire(details().one('button', '信息'))
+  assert.match(details().textContent, /角色调用 ID/)
+  await fire(repair(2))
+  assert.match(details().textContent, /总 Token116输入缓存命中率—.*缓存输入—未缓存输入—/)
+  assert.doesNotMatch(details().textContent, /15,490|76.7%/)
   assert.equal(posts.length, 0)
 })
 

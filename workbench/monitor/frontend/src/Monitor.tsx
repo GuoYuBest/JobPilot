@@ -27,7 +27,7 @@ import { readTaskIds, readTaskSummaries, type TaskView } from './task-api'
 import { TaskPanel, useTaskSnapshot } from './TaskPanel'
 import { TodoList } from './TodoList'
 import { revealFromLog, type GroupModes } from './tool-groups'
-import { emptyTrace, type Trace } from './trace'
+import { emptyTrace, type Step, type Trace } from './trace'
 import { useEvents } from './use-events'
 import { useTaskRead } from './use-task-read'
 import type { Workflow } from './workflow'
@@ -111,6 +111,10 @@ function RequestView({ trace, traces, workflow, task, connected, pin, children }
       logs.scrollIntoView({ block: 'nearest' })
     }
   }
+  function showStep(step: Step) {
+    select(step.id)
+    setModes((current) => revealFromLog(current, step))
+  }
   useEffect(() => {
     const escape = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setExpanded(false)
@@ -126,7 +130,7 @@ function RequestView({ trace, traces, workflow, task, connected, pin, children }
       {workflow === null && <div className="notice" role="status">流程数据无效，当前仅显示可核对的记录。</div>}
       {hasEvents && <Metrics trace={trace} onErrors={() => showLogs({ level: 'errors', query: '' })} />}
       {hasEvents && <Quality key={trace.id} trace={trace} traces={traces} />}
-      <div className="workspace">
+      <div className={flow.calls.length ? 'workspace with-calls' : 'workspace'}>
         <FlowPanel
           flow={flow}
           trace={view}
@@ -135,7 +139,7 @@ function RequestView({ trace, traces, workflow, task, connected, pin, children }
           modes={modes}
           change={(id, mode) => setModes((current) => ({ ...current, [id]: mode }))}
         />
-        <Details workflow={workflow} task={task} trace={view} step={selected}
+        <Details workflow={workflow} task={task} trace={view} step={selected} select={showStep}
           seeLogs={() => showLogs({ ...allLogs, scope: selected.id })} />
       </div>
       <section className="panel plan-details" aria-label={task ? '任务明细' : '计划摘要'}
@@ -146,10 +150,7 @@ function RequestView({ trace, traces, workflow, task, connected, pin, children }
         trace={view}
         filters={filters}
         setFilters={setFilters}
-        select={(step) => {
-          select(step.id)
-          setModes((current) => revealFromLog(current, step))
-        }}
+        select={showStep}
         expanded={expanded}
         setExpanded={setExpanded}
       />}

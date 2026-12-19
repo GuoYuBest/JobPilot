@@ -11,6 +11,9 @@ import {
   Wrench,
 } from 'lucide-react'
 import { useState } from 'react'
+import { CallDetails } from './CallDetails'
+import { toolDuration } from './call-metrics'
+import { ratio } from './evaluation'
 import { StatusIcon, StepIcon } from './FlowPanel'
 import { stepEvidence, type FlowStep } from './execution-flow'
 import { showPlan } from './PlanDetails'
@@ -38,9 +41,10 @@ import {
   tokens,
   toolCaller,
   toolList,
+  toolParent,
   toolType,
 } from './labels'
-import type { Trace } from './trace'
+import type { Step, Trace } from './trace'
 import { firstPass, rework, toolQuality } from './quality'
 
 export function CopyId({ id, label = '请求 ID' }: { id: string; label?: string }) {
@@ -107,10 +111,6 @@ export function RequestOverview({ trace }: { trace: Trace }) {
   )
 }
 
-function rate(count: number, total: number) {
-  return total ? ((count / total) * 100).toFixed(1) + '%' : '—'
-}
-
 export function Quality({ trace, traces }: { trace: Trace; traces: Trace[] }) {
   const { total, groups } = toolQuality(trace)
   const repair = rework(trace)
@@ -136,7 +136,7 @@ export function Quality({ trace, traces }: { trace: Trace; traces: Trace[] }) {
             {groups.map(row => (
               <tr key={[row.role, row.name].join('/')}>
                 <td>{roleName(row.role)}</td><td>{row.name}</td><td>{row.finished}</td>
-                <td>{row.errors}</td><td>{rate(row.errors, row.finished)}</td><td>{row.checks}</td>
+                <td>{row.errors}</td><td>{ratio(row.errors, row.finished)}</td><td>{row.checks}</td>
                 <td>{row.empty}</td><td>{row.unknown}</td><td>{row.pending}</td>
               </tr>
             ))}
@@ -151,7 +151,7 @@ export function Quality({ trace, traces }: { trace: Trace; traces: Trace[] }) {
         </p>
       )}
       {first.total > 0 && (
-        <p>当前日志窗口 · 开发首轮通过 {first.passed}/{first.total}（{rate(first.passed, first.total)}）。仅统计有开始记录且已退回或审查通过的开发请求。</p>
+        <p>当前日志窗口 · 开发首轮通过 {first.passed}/{first.total}（{ratio(first.passed, first.total)}）。仅统计有开始记录且已退回或审查通过的开发请求。</p>
       )}
     </details>
   )
@@ -208,10 +208,13 @@ export function Metrics({ trace, onErrors }: { trace: Trace; onErrors: () => voi
   )
 }
 
-export function Details({ trace, step, seeLogs, workflow, task }: {
+export function Details({ trace, step, select, seeLogs, workflow, task }: {
+  select: (step: Step) => void
   trace: Trace; step: FlowStep; seeLogs: () => void; workflow?: Workflow | null; task?: TaskView
 }) {
   const evidence = stepEvidence(step, trace, workflow)
+  const single = step.kind === 'agent' && !!step.agentCallId
+  const parent = step.kind === 'tool' ? toolParent(step, trace) : undefined
   const events = step.events
   const last = events[events.length - 1]
   const first = events[0]
@@ -258,7 +261,7 @@ export function Details({ trace, step, seeLogs, workflow, task }: {
             {status}
           </span>
         </div>
-        <dl>
+        <CallDetails step={step} tools={tools} select={select}>
           {step.agentCallId && (
             <>
               <dt>角色调用 ID</dt>
@@ -307,7 +310,8 @@ export function Details({ trace, step, seeLogs, workflow, task }: {
               <dt>调用编号</dt>
               <dd>{first.item_id ?? '—'}</dd>
               <dt>调用方</dt>
-              <dd>{toolCaller(step, trace)}</dd>
+              <dd>{parent ? <button className="link" onClick={() => select(parent)}>{stepTitle(parent)}</button>
+                : toolCaller(step)}</dd>
               {last.exit_code != null && (
                 <>
                   <dt>退出码</dt>
@@ -354,6 +358,11 @@ export function Details({ trace, step, seeLogs, workflow, task }: {
               <dd title={model}>{model}</dd>
             </>
           )}
+          {step.run && <>
+            <dt>调度模型</dt><dd>{step.run.model ?? '—'}</dd>
+            <dt>推理档位</dt><dd>{step.run.effort ?? '—'}{step.run.escalated && ' · 已升级'}</dd>
+            <dt>上下文字符数</dt><dd>{formatCount(step.run.context_chars ?? undefined)}</dd>
+          </>}
           {cli && (
             <>
               <dt>{requestModel?.event === 'gemma.requested' ? '本机 Gemma'
@@ -367,25 +376,25 @@ export function Details({ trace, step, seeLogs, workflow, task }: {
               <dd>{sandboxName(sandbox)}</dd>
             </>
           )}
-          {step.kind !== 'request' && (
+          {!single && step.kind !== 'request' && (
             <>
               <dt>{step.kind === 'result' ? '本次调用耗时' : chains.length > 1 ? '已记录累计耗时' : '节点耗时'}</dt>
-              <dd>{duration(step.elapsedMs)}</dd>
+              <dd>{duration(step.kind === 'tool' && step.agentCallId ? toolDuration(step) : step.elapsedMs)}</dd>
             </>
           )}
-          {chains.length > 1 && (
+          {!single && chains.length > 1 && (
             <>
               <dt>末次链耗时</dt>
               <dd>{duration(chains.at(-1)?.elapsed_ms)} · 共 {chains.length} 次结束记录</dd>
             </>
           )}
-          {models.length > 0 && duration(modelMs) !== duration(step.elapsedMs) && (
+          {!single && models.length > 0 && duration(modelMs) !== duration(step.elapsedMs) && (
             <>
               <dt>模型累计耗时</dt>
               <dd>{duration(modelMs)}</dd>
             </>
           )}
-          {tokens(step) != null && (
+          {!single && tokens(step) != null && (
             <>
               <dt>输入 / 输出</dt>
               <dd title="Token">
@@ -393,7 +402,7 @@ export function Details({ trace, step, seeLogs, workflow, task }: {
               </dd>
             </>
           )}
-          {tools.length > 0 && (
+          {!single && tools.length > 0 && (
             <>
               <dt>工具调用</dt>
               <dd>
@@ -415,7 +424,7 @@ export function Details({ trace, step, seeLogs, workflow, task }: {
               <dd>{trace.events.length}</dd>
             </>
           )}
-        </dl>
+        </CallDetails>
       </div>
       {step.kind === 'agent' && (
         <div className="plan-links">

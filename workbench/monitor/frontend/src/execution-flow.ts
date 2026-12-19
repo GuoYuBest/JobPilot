@@ -4,7 +4,7 @@ import type { TaskView } from './task-api.ts'
 import { buildTraces, type AgentCall, type Step, type Trace } from './trace.ts'
 import type { StageKey, Workflow } from './workflow.ts'
 
-export type FlowStep = Step & { activity?: 'live' | 'stale' }
+export type FlowStep = Step & { activity?: 'live' | 'stale'; run?: TaskView['dispatch_runs'][number] }
 export const stride = 194
 export type Positions = Record<string, XYPosition>
 
@@ -173,7 +173,7 @@ function callStages(calls: LinkedCall[], trace: Trace, roles: Step[], task?: Tas
     const { state, result } = callResult(call, task)
     const activity = call.activity
     return {
-      ...activity, kind: 'agent', id: 'call-' + call.id, role: call.role,
+      ...activity, kind: 'agent', id: 'call-' + call.id, role: call.role, run: call.run,
       agentCallId: call.id, call: { label: callLabel(call, task), result },
       state, startedAt: activity?.startedAt ?? '', events: activity?.events ?? [],
     }

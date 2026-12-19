@@ -15,14 +15,14 @@ export function ProposedEffort({ plan, id }: { plan: DispatchPlan; id: number })
   )
 }
 
-function ToolDetails({ run }: { run: DispatchRun }) {
+export function ToolDetails({ run, inPanel = false }: { run: DispatchRun; inPanel?: boolean }) {
   const { read_stats: stats, read_quality: quality, read_recovery: recovery, tool_timings: time } = run
   const followup = run.read_followup
   const steps = time ? timingSteps(time).filter(([, count]) => count > 0) : []
-  if (!stats && !steps.length) return null
-  return <tr><td colSpan={6}>
+  if (!stats && (inPanel || !steps.length)) return null
+  const content = (
     <details className="dispatch-tools">
-      <summary>{roleName(run.role)} · 工具明细</summary>
+      <summary>{inPanel ? '搜读与复用明细' : roleName(run.role) + ' · 工具明细'}</summary>
       {stats && <>
         <p>搜读结果　完整命中 {stats.full} · 部分复用 {stats.partial} · 无候选 {stats.cold} · 旧结果失效 {stats.changed} · 范围未覆盖 {stats.uncovered} · 失败 {stats.failed}</p>
         {quality && <p title="统计 read_batch、inspect_code 和 search_code 的成功返回，含空结果。同一会话中相同查询从第二次起计重复，文件变化后仍计。有效覆盖指非空且未截断。">
@@ -54,10 +54,11 @@ function ToolDetails({ run }: { run: DispatchRun }) {
         </>}
         <p>复用文件次　文件 {stats.file_reuses} · 片段 {stats.section_reuses} · 检索 {stats.search_reuses} · 语法树 {stats.ast_reuses}（可重叠） · 清单变化 {stats.manifest_changes} 次</p>
       </>}
-      {steps.length > 0 && <p>累计耗时　{steps
+      {!inPanel && steps.length > 0 && <p>累计耗时　{steps
         .map(([name, count, ms]) => name + ' ' + count + ' 次 / ' + ms.toLocaleString('zh-CN') + ' ms').join(' · ')}</p>}
     </details>
-  </td></tr>
+  )
+  return inPanel ? content : <tr><td colSpan={6}>{content}</td></tr>
 }
 
 function RunTable({ runs }: { runs: DispatchRun[] }) {
