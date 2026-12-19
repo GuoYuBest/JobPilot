@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from workbench.agents import Role
 from workbench.evaluation.gp_actions import GP_ACTION_NAMES
 from workbench.evaluation.gp_diagnostics import LimitDiagnostics
+from workbench.evaluation.trial_metrics import AssistUsage, TrialMetrics
 from workbench.logger.command_labels import is_command_action
 from workbench.logger.swe_tools import (
     SUBTYPE_STAGES,
@@ -291,6 +292,12 @@ class GpDetails(_Record):
             raise ValueError("协作诊断和辅助仅适用于 GP-002 工作台")
 
 
+class GemmaAssist(_Record):
+    mode: Literal["static", "gemma_code", "other"]
+    policy: Literal["fixed", "runtime"]
+    usage: AssistUsage | None
+
+
 class Outcome(_Record):
     status: Literal["resolved", "unresolved", "error", "blocked"]
     elapsed_ms: _Count
@@ -311,6 +318,12 @@ class Outcome(_Record):
         default=None, min_length=1, max_length=64, exclude_if=lambda v: v is None
     )
     gp: GpDetails | None = Field(default=None, exclude_if=lambda v: v is None)
+    gemma_assist: GemmaAssist | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @field_validator("gemma_assist", mode="before")
+    @classmethod
+    def _reject_assistance(cls, value: object) -> None:
+        raise ValueError("辅助指标只能由宿主从对应作答归档补入")
 
     @model_validator(mode="after")
     def _validate_gp(self) -> Self:
@@ -601,3 +614,48 @@ def read_swe_history(directory: Path) -> SweHistory:
         reports[i], used = _with_cache_baseline(directory, report, remaining)
         remaining -= used
     return SweHistory(reports=reports, skipped=skipped)
+
+
+def attach_assistance(reports: Iterable[SweReport], root: Path) -> None:
+    """仅修饰已校验的 API 副本，保留原始报告与缓存基线的哈希。总读取上限 16 MiB。"""
+    remaining = 128
+    for report in reports:
+        if not ROUND_ID.fullmatch(report.id):
+            continue
+        # 发布者只在模型标识中标记实际策略的工作台题号。
+        runtime = set[str]()
+        if report.model.startswith("runtime["):
+            prefix, separator, _ = report.model.partition("] / base=")
+            if not separator:
+                continue
+            runtime.update(prefix.removeprefix("runtime[").split(","))
+        for case in report.cases:
+            side = case.platform
+            if (
+                not side
+                or not side.request_id
+                or side.gp
+                or not re.fullmatch(r"JP-[0-9]{3}", case.id)
+            ):
+                continue
+            if not remaining:
+                return
+            remaining -= 1
+            try:
+                record = TrialMetrics.load(
+                    root / report.id, case.id, side.request_id, max_bytes=128 * 1024
+                )
+            except (OSError, ValueError, RuntimeError, RecursionError):
+                continue
+            if record is None or (case.id in runtime) != (record.conditions.policy == "runtime"):
+                continue
+            mode: Literal["static", "gemma_code", "other"] = "other"
+            if record.conditions.retrieval == "static":
+                mode = "static"
+            elif record.conditions.retrieval == "gemma_code":
+                mode = "gemma_code"
+            side.gemma_assist = GemmaAssist(
+                mode=mode,
+                policy=record.conditions.policy,
+                usage=record.gemma_usage,
+            )

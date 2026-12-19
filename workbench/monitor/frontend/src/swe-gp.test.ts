@@ -71,7 +71,7 @@ test('GP 仅同材料同版本已判且未辅助时配对，允许单侧与保�
   assert.equal(compareCases(direct, { ...standard, cases: [{ ...standard.cases[0], materials: 'f'.repeat(64) }] }).length, 2)
 })
 
-test('从保存的 JP 选择切到最新 Gemma，五面板都可读且辅助轮次无差异箭头', async t => {
+test('从保存的 JP 选择切到最新 Gemma，六面板都可读且辅助轮次无差异箭头', async t => {
   t.mock.method(globalThis, 'fetch', async (path: string) => path === '/api/tasks'
     ? Response.json([]) : Response.json({ reports: [report, direct, jp], skipped: 0 }))
   const { page, browser, fire } = await mountMonitor(t, 'fixture')
@@ -89,6 +89,7 @@ test('从保存的 JP 选择切到最新 Gemma，五面板都可读且辅助轮�
   assert.match(overview.textContent, /gemma4:12b.*辅助评测.*开发 1 条.*测试 0 条.*边界重复且漏测 错误/)
   assert.deepEqual(overview.one('tbody').all('td').map(c => c.textContent), ['100.0%', '70 ms', '120', '—', '—', '2', '3', '4'])
   assert.match(panel('阶段对比').textContent, /需求梳理.*任务拆分/)
+  assert.match(panel('Gemma 辅助').textContent, /GP 轮次单独统计主模型和规则辅助/)
   assert.match(panel('工具对比').textContent, /执行测试4111.5 ms/)
   assert.match(panel('角色对比').textContent, /项目经理23463 ms/)
   assert.equal(panel('逐题验收').one('a').attributes.get('href'), '#request=' + outcome.request_id)

@@ -16,7 +16,9 @@
 
 ### Gemma 代码辅助
 
-[计量上下文](retrieval_metrics.py)在普通工作台启用 `gemma_code` 的 Codex 调度中记录 `retrieval.enabled`。用 `retrieval.keywords`、`retrieval.locate`、`retrieval.filter` 区分代码检索词扩展、候选选择和长搜索筛选。每次尝试记录结果、耗时和可得的 `gemma_tokens` 输入输出合计，含失败的已报用量。静态定位、文档提词、评测及主角色调用不混入。无启用记录的旧数据不用于计算参与率。
+[计量上下文](retrieval_metrics.py)在普通工作台启用 `gemma_code` 的 Codex 调度中记录 `retrieval.enabled`。用 `retrieval.keywords`、`retrieval.locate`、`retrieval.filter` 区分代码检索词扩展、候选选择和长搜索筛选。每次尝试记录结果、耗时和可得的 `gemma_tokens` 输入输出合计，含失败的已报用量。普通工作台的辅助调用次数不计静态定位、文档提词、评测及主角色调用。无启用记录的旧数据不用于计算参与率。
+
+[SWE 作答](../evaluation/swe_trial.py)另用 `measure_trial_attempts` 记录本轮尝试，不发普通工作台的 `retrieval.enabled`。模型计量仍复用原有 LangChain 集成上报用量、阶段事件和计时。回调不能区分公开评测与日常请求，也无法确认角色收到的工具内容，故[按轮次归档](../evaluation/trial_metrics.py)核对原请求起止事件、阶段次数及角色调用编号，复用[已有日志配对](../monitor/backend/gemma_api.py)汇总签收与补读。明细缺失、事件不一致或跨段续答时不推算。既有结果事件仍按全量展示，普通请求参与率与阶段调用次数不包含 SWE。无已确认送达的精简结果时没有可量化的节省。见[归档与接口用例](../../tests/test_swe_api.py)。
 
 [角色宿主](../models/swe_driver.py)只在 CLI 成功原样回显后记录 `retrieval.delivered` 的 `before_tokens` 和 `after_tokens`。同一会话后来用同工具同参数首次成功重查完整结果才记 `retrieval.reread` 的 `after_tokens`。并发、缺失回显、截断和错误均不计。不覆盖其他参数或按行补读，也不能判断模型是否已理解。估算沿用 LangChain `count_tokens_approximately` 和工具输出口径，不并入真实模型用量。模型回调看不到宿主筛选前的回执及 CLI 签收，故复用宿主验证和本机模型现有用量回调。见 [Gemma 评测](../monitor/backend/README.md#gemma-评测)。
 

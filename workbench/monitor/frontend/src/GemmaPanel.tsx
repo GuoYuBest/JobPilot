@@ -29,6 +29,9 @@ const names = { static: '静态检索', gemma: 'Gemma 辅助', codex: 'Codex 直
 const quality: [string, (s: Score) => number | null][] = [
   ['精确率', s => s.precision], ['召回率', s => s.recall], ['F1', s => s.f1],
   ['完全正确率', s => s.exact / s.cases],
+  ['Recall@5', s => s.recall_at_5 ?? null],
+  ['Rerank Recall@5', s => s.rerank_recall_at_5 ?? null],
+  ['MRR', s => s.mrr ?? null],
 ]
 
 function revision(run: Retrieval) {
@@ -96,7 +99,7 @@ function RetrievalPanel({ runs, unavailable }: { runs: Retrieval[]; unavailable:
         <table aria-label="离线检索对照">
           <thead><tr>
             <th scope="col">指标<small>历史轮次</small><small>{common ? common.static.cases + ' 道题' : '模型与样本'}</small></th>
-            {columns.map(({ method, run }) => <th scope="col" key={method}>
+            {columns.map(({ method, run, score }) => <th scope="col" key={method}>
               <label htmlFor={'gemma-' + method}>{names[method]}</label>
               <select id={'gemma-' + method} aria-label={names[method] + '历史轮次'}
                 title={ids[method]} value={ids[method]}
@@ -107,6 +110,7 @@ function RetrievalPanel({ runs, unavailable }: { runs: Retrieval[]; unavailable:
                 </option>)}
               </select>
               <small>{run ? model(run, method) : '—'}{!common && run && ' · ' + run.static.cases + ' 道题'}</small>
+              {score?.ranking_cases != null && <small>排序样本 {score.ranking_cases} 题{score.initial_replayed && ' · 初排复算'}</small>}
               {!common && run && <small>{revision(run)}</small>}
             </th>)}
           </tr></thead>
@@ -138,6 +142,8 @@ function RetrievalPanel({ runs, unavailable }: { runs: Retrieval[]; unavailable:
       </div>
       <details><summary>指标说明</summary>
         <p>精确率 = 命中 / 选出，召回率 = 命中 / 应命中，F1 = 2 × 命中 /（选出 + 应命中）。完全正确率只判主定义和空结果，调用方与测试不计入。同轮高亮较高的质量指标和较低的平均耗时。</p>
+        <p>Recall@5 按原始问题的初排前 5 项计算。标有“初排复算”的列使用同版源码快照离线复算。Rerank Recall@5 按 Gemma 辅助流程最终返回的前 5 项计算，当前最多返回 3 个主定义，包含保留静态结果和失败回退，未另用重排模型。两项均先算每题召回率，再取平均。</p>
+        <p>MRR 是最终主定义中首个正确结果的排名倒数均值，未命中记 0。三项排序指标均不计应返回空结果的题目。未执行对应阶段或缺少排序依据时显示“—”。</p>
         <p>Codex 直连使用原生工具，每题独立启动一次会话。调用次数按会话统计，耗时含 CLI 启动，Token 为输入（含缓存）与输出之和。节省量为同轮直连总量减去本列用量，比例以直连总量为分母。模型分词方式不同，差额只供离线检索对比，不能折算为费用或实际开发任务的节省量。</p>
       </details>
     </> : <p role="status">{unavailable

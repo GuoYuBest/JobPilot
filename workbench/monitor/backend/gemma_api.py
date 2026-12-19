@@ -1,6 +1,7 @@
 """按原请求和角色回执汇总 Gemma 代码辅助，不从历史静态检索推断调用。"""
 
 from collections import Counter, deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -120,7 +121,14 @@ def _recent(row: MonitorEvent) -> RecentEvent:
 
 def read_runtime(directory: Path) -> GemmaRuntime:
     """只配对仍有前置记录的回显。日志轮转丢失的部分不能计作零耗时或已送达。"""
-    requests: set[str] = set()
+    return summarize_runtime(iter_history(directory))
+
+
+def summarize_runtime(
+    events: Iterable[MonitorEvent | None], *, trial_request: str | None = None
+) -> GemmaRuntime:
+    """评测的启用状态来自该轮配置，通过已绑定的唯一请求与普通日志隔离。"""
+    requests = {trial_request} if trial_request else set()
     participated: set[str] = set()
     usage = {stage: _Usage() for stage in _STAGES.values()}
     counts: Counter[str] = Counter()
@@ -128,12 +136,12 @@ def read_runtime(directory: Path) -> GemmaRuntime:
     pending: set[tuple[str, Role | None, str | None]] = set()
     delivered: set[tuple[str, Role | None, str | None]] = set()
     skipped = before = after = reread = known_tokens = 0
-    for row in iter_history(directory):
+    for row in events:
         if row is None:
             skipped += 1
             continue
         request = row.request_id
-        if request == "-":
+        if request == "-" or (trial_request and request != trial_request):
             continue
         event = row.event
         if event == "retrieval.enabled":

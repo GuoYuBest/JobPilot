@@ -32,6 +32,7 @@ from .swe_api import (
     SWE_PATH,
     SweHistory,
     SweSnapshot,
+    attach_assistance,
     read_swe,
     read_swe_history,
 )
@@ -166,20 +167,28 @@ def create_app(
             _logger.error("本地评测不可用 | type=%s", type(error).__name__)
             raise HTTPException(503, "无法核实评测数据，请检查本地日志与评测库。") from None
 
+    # 注入独立日志的测试服务不能读到真实工作区的评测结果。
+    reports = (
+        (Path(__file__).resolve().parents[3] if include_tasks else directory) / "output" / "tests"
+    )
+
     @app.get(SWE_PATH)
     def get_swe() -> SweSnapshot:
-        return read_swe(directory)
+        snapshot = read_swe(directory)
+        if snapshot.report:
+            attach_assistance([snapshot.report], reports)
+        return snapshot
 
     @app.get(SWE_HISTORY_PATH)
     def get_swe_history() -> SweHistory:
-        return read_swe_history(directory)
+        history = read_swe_history(directory)
+        attach_assistance(history.reports, reports)
+        return history
 
     @app.get(GEMMA_PATH)
     def get_gemma() -> GemmaDashboard:
-        # 注入独立日志的测试服务不能读到真实工作区的评测结果。
-        root = Path(__file__).resolve().parents[3] if include_tasks else directory
         try:
-            return read_gemma_dashboard(directory, root / "output" / "tests")
+            return read_gemma_dashboard(directory, reports)
         except (OSError, ValueError, RuntimeError) as error:
             _logger.error("Gemma 评测不可用 | type=%s", type(error).__name__)
             raise HTTPException(503, "无法读取 Gemma 评测，请检查本机配置与日志。") from None

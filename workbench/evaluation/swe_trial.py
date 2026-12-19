@@ -20,6 +20,8 @@ from pydantic import Field, ValidationError
 from backend.config import get_development_settings
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.llm_log import get_llm_log_directory
+from workbench.logger.retrieval_metrics import Stage as AssistStage
+from workbench.logger.retrieval_metrics import measure_trial_attempts
 from workbench.logger.swe_usage import TurnMeter, measure_trial, start_meter
 from workbench.models.codex_workspace import (
     build_child_environment,
@@ -39,7 +41,7 @@ from workbench.workflow.intent import RouteResult
 from workbench.workflow.task_store import TaskSession, get_development_task
 
 from .swe_dataset import TASKS, Task, base_commit, extract_patch, prepare
-from .trial_metrics import Mode, RoleMetrics, TrialMetrics
+from .trial_metrics import Mode, RoleMetrics, TrialMetrics, trial_usage
 
 type Arm = Literal["direct", "platform"]
 RECEIPT_BYTES = 1024 * 1024
@@ -127,9 +129,19 @@ def _direct(
     return _total([a for a, _ in events.usage]), _total([b for _, b in events.usage])
 
 
-def _tokens(request_id: str) -> tuple[int | None, int | None]:
+def _tokens(
+    request_id: str, metrics: TrialMetrics | None, attempts: list[tuple[str, AssistStage]] | None
+) -> tuple[int | None, int | None]:
     directory = get_llm_log_directory(get_development_settings().logging)
-    events = [e for e in iter_history(directory) if e and e.request_id == request_id]
+    events = []
+    damaged = False
+    for e in iter_history(directory):
+        if e and e.request_id == request_id:
+            events.append(e)
+        elif e is None and events and events[-1].event != "request.finished":
+            damaged = True
+    if not damaged and metrics and attempts is not None:
+        metrics.gemma_usage = trial_usage(events, request_id, attempts)
     turns = [e for e in events if e.event == "turn.completed"]
     if len(turns) != sum(e.event == "codex.requested" for e in events):
         return None, None
@@ -401,13 +413,20 @@ def _collect(
         print(task.id, arm, "ready", flush=True)
         started = perf_counter()
         if arm == "platform":
-            if resume_access:
-                reply = _resume_access(task, root, *resume_access)
-            elif result.runtime_policy:
-                reply = run_development(task.prompt, execute=True)
-            else:
-                with public_task_scope(root, task.prompt, task.requirement, task.production_paths):
+            with (
+                measure_trial_attempts()
+                if metrics and metrics.conditions.retrieval == "gemma_code" and not resume_access
+                else nullcontext()
+            ) as attempts:
+                if resume_access:
+                    reply = _resume_access(task, root, *resume_access)
+                elif result.runtime_policy:
                     reply = run_development(task.prompt, execute=True)
+                else:
+                    with public_task_scope(
+                        root, task.prompt, task.requirement, task.production_paths
+                    ):
+                        reply = run_development(task.prompt, execute=True)
             result.elapsed_ms = round((perf_counter() - started) * 1000)
             if resume_access and reply.request_id != resume_access[0]:
                 raise ValueError("原任务编号异常")
@@ -421,7 +440,9 @@ def _collect(
                 flush=True,
             )
             if reply.request_id:
-                result.input_tokens, result.output_tokens = _tokens(reply.request_id)
+                result.input_tokens, result.output_tokens = _tokens(
+                    reply.request_id, metrics, attempts
+                )
             current = get_development_task(reply.request_id) if reply.request_id else None
             if (
                 current

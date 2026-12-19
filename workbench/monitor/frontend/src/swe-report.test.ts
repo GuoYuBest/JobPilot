@@ -360,6 +360,77 @@ test('存储不可写时仍可切换轮次，受阻或异常带部分计数时�
   assert.equal(markers().length, 0)
 })
 
+const measuredAssist = {
+  mode: 'gemma_code', policy: 'runtime',
+  usage: {
+    stages: [
+      { stage: 'keywords', calls: 1, failures: 0, known_tokens: 23, usage_reports: 1, elapsed_ms: 10 },
+      { stage: 'locate', calls: 1, failures: 1, known_tokens: 0, usage_reports: 0, elapsed_ms: 9 },
+      { stage: 'filter', calls: 2, failures: 1, known_tokens: 40, usage_reports: 1, elapsed_ms: 20 },
+    ],
+    code_selected: 1, measured: 1, before_tokens: 100, after_tokens: 35, rereads: 1, reread_tokens: 15,
+  },
+} satisfies NonNullable<Outcome['gemma_assist']>
+
+test('辅助统计拒绝错误阶段、直连混入、无请求编号及不可核实的结果', () => {
+  const withAssist = { ...passed, gemma_assist: measuredAssist }
+  const valid = (platform: Outcome, direct: Outcome | null = null) =>
+    validSnapshot({ report: { ...report, cases: [{ ...example, platform, direct }] } })
+  assert.ok(valid(withAssist))
+  assert.ok(!valid(passed, withAssist))
+  assert.ok(!valid({ ...withAssist, request_id: null }))
+  assert.ok(!valid({ ...passed, gemma_assist: { ...measuredAssist, mode: 'static' } }))
+  for (const patch of [{ rereads: 2 }, { code_selected: 2 }, { measured: 2 }, { before_tokens: 35 },
+    { reread_tokens: -1 }, { stages: [] }, { raw: '拒绝正文' }]) {
+    const outcome = structuredClone(withAssist)
+    Object.assign(outcome.gemma_assist.usage, patch)
+    assert.equal(valid(outcome), false)
+  }
+  for (const patch of [{ calls: 0 }, { failures: 2 }, { stage: 'locate' }, { stage: 'other' },
+    { elapsed_ms: NaN }, { usage_reports: 0 }, { known_tokens: 3.5 }]) {
+    const outcome = structuredClone(withAssist)
+    Object.assign(outcome.gemma_assist.usage.stages[0], patch)
+    assert.equal(valid(outcome), false)
+  }
+})
+
+test('Gemma 辅助跟随工作台，区分实测、补读、静态、缺测与零次调用', async t => {
+  const record = (id: string, gemma_assist?: Outcome['gemma_assist']) => ({
+    ...report, id, cases: [{ ...example, platform: { ...passed, gemma_assist } }],
+  })
+  const idle = structuredClone(measuredAssist)
+  Object.assign(idle.usage, { code_selected: 0, measured: 0, before_tokens: 0, after_tokens: 0, rereads: 0, reread_tokens: 0 })
+  for (const s of idle.usage.stages) Object.assign(s,
+    { calls: 0, failures: 0, known_tokens: 0, usage_reports: 0, elapsed_ms: 0 })
+  const reports = [
+    record('active', measuredAssist), record('static', { mode: 'static', policy: 'fixed', usage: null }),
+    record('missing'), record('unknown', { ...measuredAssist, usage: null }), record('idle', idle),
+    record('extra', { ...measuredAssist, usage: { ...measuredAssist.usage, reread_tokens: 85 } }),
+  ]
+  t.mock.method(globalThis, 'fetch', async (path: string) =>
+    Response.json(path === '/api/tasks' ? [] : { reports, skipped: 0 }))
+  const { page, browser, fire, refresh } = await mountMonitor(t, 'fixture')
+  browser.location.hash = '#swe'
+  await refresh()
+  const { choose } = recordPickers(page, fire)
+  const text = () => panel(page, 'Gemma 辅助').textContent
+  assert.match(text(), /调用 4 次.*失败 2 次.*已知 Token 63.*估算净节省 Token\s*50/)
+  assert.match(text(), /检索词扩展.*100 − 35 − 15.*代码定位.*0.0%.*— \/ 1.*搜索结果筛选.*50.0%/)
+  await choose('左侧', 'static')
+  assert.match(text(), /已参与/)
+  await choose('右侧', 'static')
+  assert.match(text(), /估算净节省 Token\s*—.*静态检索 · 未启用/)
+  assert.doesNotMatch(text(), /100 − 35/)
+  await choose('右侧', 'missing')
+  assert.match(text(), /缺少辅助归档/)
+  await choose('右侧', 'unknown')
+  assert.match(text(), /已启用 · 缺少计量/)
+  await choose('右侧', 'idle')
+  assert.match(text(), /调用 0 次.*已启用 · 未调用.*无法估算/)
+  await choose('右侧', 'extra')
+  assert.match(text(), /估算净节省 Token\s*多用 20/)
+})
+
 test('历史接口不可用时显示最新报告和明确提示', async t => {
   t.mock.method(globalThis, 'fetch', async (path: string) => {
     if (path === '/api/tasks') return Response.json([])
@@ -410,12 +481,12 @@ test('两侧候选按来源显示完整本地时间，独立选择后刷新与�
   assert.equal(canvas.length, 1)
   assert.equal(canvas[0].all('select').length, 2)
   assert.deepEqual(canvas[0].all('section').map(el => el.attributes.get('aria-label')), [
-    '评测总览', '阶段对比', '工具对比', '角色对比', '逐题验收',
+    '评测总览', '阶段对比', 'Gemma 辅助', '工具对比', '角色对比', '逐题验收',
   ])
   const nav = canvas[0].one('nav')
   const targets = nav.all('button').filter(el => el.attributes.has('aria-controls'))
   assert.deepEqual(targets.map(el => el.attributes.get('aria-controls')), [
-    'swe-overview', 'swe-stages', 'swe-tools', 'swe-roles', 'swe-cases',
+    'swe-overview', 'swe-stages', 'swe-assist', 'swe-tools', 'swe-roles', 'swe-cases',
   ])
   assert.equal(targets[0].attributes.get('aria-current'), 'location')
   assert.ok(nav.one('button', '统计口径'))

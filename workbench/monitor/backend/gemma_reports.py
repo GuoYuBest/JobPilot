@@ -6,12 +6,13 @@ import re
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
+from statistics import fmean
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from workbench.evaluation.code_eval import _summary
-from workbench.evaluation.retrieval_eval import snapshot_digest
+from workbench.evaluation.retrieval_eval import matching_ranks, ranking_bank, snapshot_digest
 from workbench.logger.event_labels import is_model_label
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.retrieval_scope import is_public_source
@@ -57,6 +58,11 @@ class _Summary(_Counts):
 
 class Score(_Summary):
     f1: _Ratio | None
+    recall_at_5: _Ratio | None = Field(default=None, exclude_if=lambda v: v is None)
+    rerank_recall_at_5: _Ratio | None = Field(default=None, exclude_if=lambda v: v is None)
+    mrr: _Ratio | None = Field(default=None, exclude_if=lambda v: v is None)
+    ranking_cases: _Count | None = Field(default=None, exclude_if=lambda v: v is None)
+    initial_replayed: bool = Field(default=False, exclude_if=lambda v: not v)
 
 
 class CodexScore(Score):
@@ -113,6 +119,9 @@ class _StoredSummary(_Summary):
     failed: _Count = Field(default=0, exclude=True)
 
 
+type _Ranks = list[Annotated[int, Field(ge=1, le=5)]]
+
+
 class _Query(_Record):
     id: str = Field(pattern=r"^[A-Z0-9]{2,8}$")
     status: Literal["found", "partial", "ambiguous", "not_found", "failed"]
@@ -121,6 +130,30 @@ class _Query(_Record):
     elapsed_ms: _Duration
     counts: _RowCounts
     invalid: _Count = 0
+    hit_ranks: _Ranks | None = Field(default=None, max_length=3)
+    initial_ranks: _Ranks | None = Field(default=None, max_length=3)
+
+    def definitions(self) -> tuple[str, ...]:
+        return tuple(name for name, _, rel in self.matches if rel == "definition")
+
+    def check_ranks(self, is_static: bool) -> None:
+        hits = self.hit_ranks
+        if hits is not None and (
+            self.invalid
+            or hits != sorted(set(hits))
+            or len(hits) != self.counts.hits
+            or any(i > self.counts.selected for i in hits)
+        ):
+            raise ValueError("最终主定义命中名次不符")
+        initial = self.initial_ranks
+        if initial is not None and (
+            not is_static
+            or initial != sorted(set(initial))
+            or len(initial) > self.counts.required
+            or [i for i in initial if i <= 3] != hits
+            or (initial != hits and (self.counts.selected != 3 or "truncated" not in self.missing))
+        ):
+            raise ValueError("初排名次与静态结果不符")
 
     def check_alternatives(self, *, is_gemma: bool, definitions: int) -> None:
         alternatives = sum(relation == "alternative" for _, _, relation in self.matches)
@@ -173,6 +206,7 @@ class _Group(_Record):
         elapsed_us = 0
         for row in self.rows:
             c = row.counts
+            row.check_ranks(group == "static")
             if ("invalid" in row.model_fields_set) != is_direct:
                 raise ValueError("错选计数与检索组不符")
             if is_direct:
@@ -240,7 +274,106 @@ class _Comparison(_Record):
         )
 
 
-def _read_retrieval(data: object, name: str, timestamp: str) -> Retrieval | None:
+class _Replay(_Record):
+    snapshot: _Digest
+    initial: dict[str, Annotated[list[str], Field(max_length=5)]] = Field(max_length=1024)
+
+
+def _replay_initial(
+    directory: Path, data: dict[str, object], rows: list[_Query], answers: dict[str, list[str]]
+) -> list[list[int]] | None:
+    """仅复用绑定题库与源码的离线静态重放。路径不接受报告中提供的文件名。"""
+    try:
+        sources = TypeAdapter(dict[str, _Digest]).validate_python(data.get("sources"), strict=True)
+        if not sources or not all(is_public_source(p, include_frontend=False) for p in sources):
+            return None
+        key = snapshot_digest(str(data["bank_sha256"]), sources)
+        raw = read_snapshot(directory / f"initial-{key}.json", 128 * 1024)
+        replay = _Replay.model_validate(parse_unique_json(raw.decode("utf8")))
+        if replay.snapshot != key or replay.initial.keys() != answers.keys():
+            return None
+        ranks = []
+        for row in rows:
+            names = replay.initial[row.id]
+            if (
+                len(set(names)) != len(names)
+                or tuple(names[:3]) != row.definitions()
+                or (len(names) > 3) != ("truncated" in row.missing)
+                or any(name.partition(":")[0] not in sources for name in names)
+            ):
+                return None
+            ranks.append(matching_ranks(tuple(names), answers[row.id]))
+        return ranks
+    except (OSError, RuntimeError, ValueError, OverflowError):
+        # 旁注缺失或失效只影响初排，不丢弃历史成绩。
+        return None
+
+
+def _score_order(score: Score, rows: list[_Query], answers: dict[str, list[str]] | None) -> None:
+    positives = [row for row in rows if row.counts.required]
+    if not positives:
+        return
+    score.ranking_cases = len(positives)
+    reciprocals = []
+    for row in positives:
+        hits = row.hit_ranks
+        if answers is not None and not row.invalid:
+            actual = matching_ranks(row.definitions(), answers[row.id])
+            if len(actual) != row.counts.hits or (hits is not None and actual != hits):
+                raise ValueError("主定义命中与题库不符")
+            hits = actual
+        if hits is not None:
+            reciprocals.append(1 / hits[0] if hits else 0.0)
+    if len(reciprocals) == len(positives):
+        score.mrr = fmean(reciprocals)
+
+
+def _rankings(
+    report: Retrieval,
+    static: _Group,
+    gemma: _Group,
+    comparison: _Comparison | None,
+    directory: Path,
+    data: dict[str, object],
+    bank: tuple[str, dict[str, list[str]]] | None,
+) -> None:
+    answers = bank[1] if bank and report.bank_sha256 == bank[0] else None
+    if answers is not None and {k: len(v) for k, v in answers.items()} != {
+        row.id: row.counts.required for row in static.rows
+    }:
+        raise ValueError("题库与逐题分母不匹配")
+    _score_order(report.static, static.rows, answers)
+    _score_order(report.gemma, gemma.rows, answers)
+    if comparison and report.codex:
+        _score_order(report.codex, comparison.codex.rows, answers)
+    if not report.static.ranking_cases:
+        return
+    # 当前辅助组最终最多三个主定义，旁证和同名备选不占排名。
+    report.gemma.rerank_recall_at_5 = fmean(
+        r.counts.hits / r.counts.required for r in gemma.rows if r.counts.required
+    )
+    initial = [row.initial_ranks for row in static.rows]
+    if answers and all(ranks is None for ranks in initial):
+        replay = _replay_initial(directory, data, static.rows, answers)
+        if replay is not None:
+            initial = list(replay)
+            report.static.initial_replayed = report.gemma.initial_replayed = True
+    recalls = [
+        len(hits) / row.counts.required
+        for row, hits in zip(static.rows, initial, strict=True)
+        if row.counts.required and hits is not None
+    ]
+    if len(recalls) == report.static.ranking_cases:
+        report.static.recall_at_5 = report.gemma.recall_at_5 = fmean(recalls)
+
+
+def _read_retrieval(
+    data: object,
+    name: str,
+    timestamp: str,
+    directory: Path,
+    bank: tuple[str, dict[str, list[str]]] | None,
+) -> Retrieval | None:
     if not isinstance(data, dict) or "static" not in data:
         raise ValueError("缺少静态检索记录")
     if "gemma" not in data and "model" not in data and "codex" not in data:
@@ -262,7 +395,7 @@ def _read_retrieval(data: object, name: str, timestamp: str) -> Retrieval | None
         or any(row.counts.model_calls for row in static.rows)
     ):
         raise ValueError("检索对照组不匹配")
-    return Retrieval.model_validate(
+    report = Retrieval.model_validate(
         {
             "id": name,
             "timestamp": timestamp,
@@ -275,6 +408,8 @@ def _read_retrieval(data: object, name: str, timestamp: str) -> Retrieval | None
             "codex": comparison.direct_score() if comparison else None,
         }
     )
+    _rankings(report, static, gemma, comparison, directory, data, bank)
+    return report
 
 
 _Size = Annotated[list[Annotated[int, Field(gt=0, le=65536)]], Field(min_length=2, max_length=2)]
@@ -369,6 +504,10 @@ def read_gemma_reports(directory: Path) -> GemmaReports:
         return GemmaReports(unavailable=True)
     if len(files) > _MAX_REPORTS:
         result.limited = True
+    try:
+        bank = ranking_bank()
+    except (ValueError, RuntimeError, OSError):
+        bank = None
     for modified, path in sorted(files, reverse=True)[:_MAX_REPORTS]:
         try:
             timestamp = datetime.fromtimestamp(modified / 10**9, UTC).isoformat()
@@ -378,7 +517,7 @@ def read_gemma_reports(directory: Path) -> GemmaReports:
             name = path.parent.name
             if path.name == "metrics.json":
                 result.delivery.append(_read_delivery(data, name, timestamp))
-            elif report := _read_retrieval(data, name, timestamp):
+            elif report := _read_retrieval(data, name, timestamp, directory, bank):
                 result.retrieval.append(report)
         except (OSError, RuntimeError, ValueError, OverflowError):
             result.skipped += 1

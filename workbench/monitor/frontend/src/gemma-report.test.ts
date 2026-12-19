@@ -108,7 +108,38 @@ async function openComparison(t: TestContext, current: GemmaReport) {
   }
 }
 
-test('同轮合并十项指标，切换未测轮次清除直连数据和差额', async t => {
+test('初排、辅助筛选和最终排序紧接完全正确率，列按原轮次独立切换', async t => {
+  const current = threeWayReport()
+  const first = current.offline.retrieval[0]
+  Object.assign(first.static, { ranking_cases: 3, recall_at_5: 0.5, initial_replayed: true, mrr: 0.25 })
+  Object.assign(first.gemma, { ranking_cases: 3, recall_at_5: 0.5, rerank_recall_at_5: 0, mrr: 0 })
+  Object.assign(first.codex!, { ranking_cases: 3, mrr: 1 })
+  const { panel, table, values, choose } = await openComparison(t, current)
+  assert.deepEqual(table.all('tbody')[0].all('th').slice(-4).map(h => h.textContent),
+    ['完全正确率', 'Recall@5', 'Rerank Recall@5', 'MRR'])
+  assert.match(panel.textContent, /排序样本 3 题 · 初排复算/)
+  assert.deepEqual(values('Recall@5'), ['50.0%', '50.0%', '—'])
+  assert.deepEqual(values('Rerank Recall@5'), ['—', '0.0%', '—'])
+  assert.deepEqual(values('MRR'), ['25.0%', '0.0%', '100.0%'])
+  await choose(1, 1)
+  assert.deepEqual(values('MRR'), ['25.0%', '—', '100.0%'])
+  assert.deepEqual(values('Rerank Recall@5'), ['—', '—', '—'])
+  await choose(0, 1)
+  assert.doesNotMatch(panel.textContent, /排序样本 3 题 · 初排复算/)
+  assert.deepEqual(values('Recall@5'), ['—', '—', '—'])
+})
+
+test('排序指标拒绝越界分值、无样本、来源与阶段矛盾', () => {
+  for (const patch of [{ mrr: -1 }, { mrr: 1.1 }, { mrr: '1' }, { ranking_cases: 0 },
+    { ranking_cases: 5 }, { ranking_cases: null, mrr: 0 }, { initial_replayed: true },
+    { initial_replayed: 1 }, { rerank_recall_at_5: 1 }]) {
+    const current = threeWayReport()
+    Object.assign(current.offline.retrieval[0].static, { ranking_cases: 3 }, patch)
+    assert.equal(isGemmaReport(current, 200), false, JSON.stringify(patch))
+  }
+})
+
+test('同轮指标对比，切换未测轮次清除直连数据和差额', async t => {
   const { panel, table, values, choose, selected } = await openComparison(t, threeWayReport())
   assert.equal(table.all('select').length, 3)
   assert.doesNotMatch(panel.textContent, /同轮联动/)

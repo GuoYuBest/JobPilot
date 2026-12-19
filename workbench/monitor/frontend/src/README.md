@@ -2,7 +2,7 @@
 
 [Gemma 评测](GemmaPanel.tsx)通过 `#gemma` 懒加载，可见时用 `useTaskRead` 轮询[只读接口](gemma-report.ts) `GET /api/gemma`，沿用超时、失败保留和取消旧读取机制。页面只展示离线检索和离线工具筛选实验。GP 报告由代码评测页读取。保留 `isGemmaReport` 对完整接口的契约验证。
 
-`RetrievalPanel` 按轮次编号选择 `static`、`gemma` 和可选 `codex`。复用 `validScore` 核对样本、比例和计量，同一报告内用 `known_tokens` 与 `unknown_usage` 判断能否展示差额，复用 `ratio`、`formatCount` 和 `duration`。既有报告已提供原始计量，无需模型调用或新埋点。LangChain 模型和回调接口不承担浏览器选列与派生展示。见[组件与接口测试](gemma-report.test.ts)及[导航测试](navigation.test.ts)。
+`RetrievalPanel` 按轮次编号选择 `static`、`gemma` 和可选 `codex`。复用 `validScore` 核对样本、比例和计量，同一报告内用 `known_tokens` 与 `unknown_usage` 判断能否展示差额，复用 `ratio`、`formatCount` 和 `duration`。排序指标按各列实际样本展示，复算初排时标注来源。缺少排序依据时保留空值。LangChain 模型和回调接口不承担浏览器选列与派生展示。见[组件与接口测试](gemma-report.test.ts)及[导航测试](navigation.test.ts)。
 
 [调用关联](trace.ts) 在请求内按角色和宿主调用编号分隔工具，复用原事件、链耗时及用量统计。[执行流程](execution-flow.ts) 将有编号的调用与[调度和回执](task-api.ts)关联，按次生成节点和工具分组。窗口截断时只保留可见证据，缺号、角色冲突或重复启动不猜配。见[交错调用](trace.test.ts)和[返修关联](execution-flow.test.ts)。
 
@@ -35,6 +35,7 @@
 - [代码评测](SwePanel.tsx)与[样式](swe-panel.css)仅在 `#swe` 加载。评测总览、阶段对比、工具对比、角色对比和逐题验收共用置顶选择与导航，复用 `useTaskRead` 读取[同源历史报告](../../backend/README.md#代码评测报告)。[对比选择](swe-comparison.ts)用原生 localStorage 只保存两侧轮次编号。左侧固定直连，右侧固定工作台。`compareCases` 按题号、需求、版本和用例数匹配，[报告校验](swe-report.ts)用 `measuredCases` 按指标筛选本侧 `isJudged` 的记录。只有两侧样本数都等于 `pairedCases` 中该指标的共同覆盖数且非零，才允许标差异。总览仅在整套题均可比时标差异。LangChain 监听器提供链级记录，无法配对本机历史报告或判断前端指标的可比性。[组件测试](swe-report.test.ts)与[选择测试](swe-comparison.test.ts)覆盖选择联动、刷新恢复、缺测降级和版本变化。
 - [EvaluationPanel.tsx](EvaluationPanel.tsx) 和 [evaluation.css](evaluation.css) 按需加载。[evaluation.ts](evaluation.ts) 校验[评测接口](../../backend/README.md#质量评测接口)返回的计数、时间、版本及结果，按日期或版本汇总。复用 `quality.ts` 的失败分类及 `useTaskRead` 的超时和旧请求丢弃逻辑，间隔为零时仅主动刷新。[测试](evaluation.test.ts)覆盖分母、缺失值、分组与无效数据。
 - [GP 计量校验](swe-gp.ts)复用安全整数、角色和入口检查，校验角色阶段、各侧总量和操作计数。[GP 面板](GpUsage.tsx)复用角色名称、耗时、占比及既有表格样式。浏览器只读取历史，不运行模型；Python LangChain 的模板、加载器、HTML 切分、转换、检索与模型回调不能校验历史报告的材料摘要或渲染前端。见[GP 校验与组件测试](swe-gp.test.ts)。
+- [Gemma 辅助区](SweAssist.tsx)只取右侧 JP 轮次的 `platform.gemma_assist`，由[辅助计量校验](swe-assist.ts)复用 `count`、`isObject` 核对阶段、成功次数和精简送达计数。精简与补读只影响工具文本估算，保留主模型的原有计量。沿用[报告测试](swe-report.test.ts)核对历史切换与缺测。LangChain 的模型回调提供原始用量，无法判断浏览器所选轮次和展示范围。
 - [阶段与角色统计](swe-breakdown.ts)复用 `usageMean`、`toolGroups` 和 `cacheRoles`。`stageComparison` 按响应内工具标签并集归入十个平铺阶段，工具可分项计数，响应不可重复计量。全程使用原始阶段和去重工具总数。缺少逐响应明细不推断组合，新旧验证标签混用时关闭相关行差异标记。`roleComparison` 另按实际角色累计，复用[调用校验](swe-cache.ts)的 `cache_calls` 与逐响应记录。角色面板下方用 `cacheStats` 单独汇总本侧已判题的缓存记录。JP 直连有三条 `cache_calls` 时按主子顺序展示，`callLabel` 同时供工具展开使用。多线程耗时是全局相邻计量更新间隔，不展示独立首响时延。见[阶段和角色测试](swe-breakdown.test.ts)与[缓存测试](swe-cache.test.ts)。
 - [工具校验](swe-tools.ts)复用角色、安全整数和对象校验，对照 [tool_counts 和 tool_trace](../../backend/README.md#代码评测报告) 核对阶段、总数、调用顺序与首响。`toolSubtypes` 优先采用后端协议子类，旧记录仅依据已保存的标签识别。`toolGroups` 映射默认八分类。只有工具面板提供行内明细，按分类、原始阶段、类型或操作展开。`toolComparison` 分侧汇总已判题明细，`toolMeans` 和明细共用 `traceRows`，全程直接统计原始工具列表。估算值沿用后端 LangChain `count_tokens_approximately` 的结果，前端不接收原文。见[工具测试](swe-tools.test.ts)与[操作测试](swe-subtypes.test.ts)。
 - LangSmith 实验沿用评测面板和同源接口。前端核对场景唯一性、状态白名单和得分一致性，复用 `comparableRuns` 和 `passed` 筛选可比实验、计算改善和退步。浏览不调用 LangSmith 评测接口。旧接口缺失 `langsmith_runs` 时单独提示版本，其他评测仍可读。

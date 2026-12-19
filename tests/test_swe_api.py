@@ -3,12 +3,27 @@
 import json
 import logging
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from backend.config import DevelopmentLogSettings
+from workbench.agents import Role
+from workbench.evaluation import swe_trial
+from workbench.evaluation.trial_metrics import TrialMetrics, trial_usage
+from workbench.logger import (
+    agent_call_context,
+    configure_llm_logging,
+    log_event,
+    request_context,
+    shutdown_llm_logging,
+)
+from workbench.logger.retrieval_metrics import measure_attempt, measure_trial_attempts
 from workbench.monitor.backend import swe_api
+from workbench.monitor.backend.event_feed import iter_history
+from workbench.monitor.backend.gemma_api import read_runtime
 from workbench.monitor.backend.monitor_api import create_app
 from workbench.monitor.backend.swe_api import (
     ARCHIVE_PREFIX,
@@ -615,3 +630,96 @@ def test_reject_duplicates_and_invalid_dates() -> None:
     for changes in ({"cases": [_CASE, _CASE]}, {"created": "2026-02-30T00:00:00Z"}):
         with pytest.raises(ValidationError):
             SweReport.model_validate(_REPORT | changes)
+
+
+def test_swe_assist_archive_and_history(tmp_path: Path) -> None:
+    published = dict(_REPORT, model="runtime[JP-001] / base=fixture")
+    folder = tmp_path / "output/tests/swe-local-1"
+    results = folder / "JP-001-platform"
+    results.mkdir(parents=True)
+    rid = "a" * 32
+    archive = TrialMetrics.start(folder, "JP-001", "standard", True)
+    archive.request_id = rid
+    archive.conditions.retrieval = "gemma_code"
+    role = Role.BACKEND_DEVELOPER
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    try:
+        with measure_trial_attempts() as attempts, request_context(rid):
+            log_event("request.started", "开始")
+            with measure_attempt("keywords", None) as record:
+                assert record
+                record(19)
+            with pytest.raises(RuntimeError), measure_attempt("locate", None):
+                raise RuntimeError("模拟失败，无用量")
+            with agent_call_context(rid, role):
+                with measure_attempt("filter", None) as record:
+                    assert record
+                    record(31)
+                log_event("retrieval.search_selected", "已筛选", role=role)
+                log_event(
+                    "retrieval.delivered", "已送达", role=role, before_tokens=30, after_tokens=8
+                )
+                log_event("retrieval.reread", "完整重查", role=role, after_tokens=29)
+            log_event("request.finished", "结束")
+    finally:
+        shutdown_llm_logging()
+    ordinary = read_runtime(tmp_path)
+    assert not ordinary.requests and not any(s.calls for s in ordinary.stages)
+    events = [e for e in iter_history(tmp_path) if e]
+    assert trial_usage(events[:-1], rid, attempts) is None
+    assert trial_usage(events[1:], rid, attempts) is None
+    assert trial_usage(events, "b" * 32, attempts) is None
+    assert trial_usage(events, rid, attempts[:-1]) is None
+    assert trial_usage([*events[:-1], *events[-2:]], rid, attempts) is None
+    inactive = trial_usage([events[0], events[-1]], rid, [])
+    assert inactive and all(not x.calls for x in inactive.stages)
+    with patch.object(swe_trial, "get_llm_log_directory", return_value=tmp_path):
+        swe_trial._tokens(rid, archive, attempts)
+    usage = archive.gemma_usage
+    assert usage and usage.measured == usage.rereads == 1
+    assert usage.before_tokens - usage.after_tokens - usage.reread_tokens == -7
+    assert [s.calls for s in usage.stages] == [1, 1, 1]
+    assert [s.failures for s in usage.stages] == [0, 1, 0]
+    assert [s.usage_reports for s in usage.stages] == [1, 0, 1]
+    assert [s.known_tokens for s in usage.stages] == [19, 0, 31]
+    (results / "metrics.json").write_text(archive.model_dump_json(), encoding="utf8")
+    (tmp_path / REPORT_NAME).write_text(json.dumps(published), encoding="utf8")
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
+        report = client.get(SWE_PATH, headers=_HEADERS).json()["report"]
+        assert client.get(SWE_HISTORY_PATH, headers=_HEADERS).json()["reports"] == [report]
+        assert report["cases"][0]["platform"]["gemma_assist"] == {
+            "mode": "gemma_code",
+            "policy": "runtime",
+            "usage": usage.model_dump(),
+        }
+    # API 的补充数据不能由原报告自报。
+    with pytest.raises(ValidationError):
+        SweReport.model_validate(report)
+    with pytest.raises(ValidationError):
+        type(usage).model_validate({**usage.model_dump(), "measured": 0})
+    assert json.loads((tmp_path / REPORT_NAME).read_bytes()) == published
+
+
+def test_swe_assist_legacy_and_mismatched_archive(tmp_path: Path) -> None:
+    folder = tmp_path / "output/tests/swe-local-1"
+    dest = folder / "JP-001-platform"
+    dest.mkdir(parents=True)
+    archive = TrialMetrics.start(folder, "JP-001", "standard", False)
+    archive.conditions.retrieval = "static"
+    archive.request_id = "a" * 32
+    path = dest / "metrics.json"
+    (tmp_path / REPORT_NAME).write_text(json.dumps(_REPORT), encoding="utf8")
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
+        path.write_text(archive.model_dump_json(), encoding="utf8")
+        report = client.get(SWE_PATH, headers=_HEADERS).json()["report"]
+        assert report["cases"][0]["platform"]["gemma_assist"] == {
+            "mode": "static",
+            "policy": "fixed",
+            "usage": None,
+        }
+        for field, bad in (("request_id", "b" * 32), ("case", "JP-002"), ("round_id", "swe-other")):
+            path.write_text(json.dumps({**archive.model_dump(), field: bad}), encoding="utf8")
+            assert client.get(SWE_PATH, headers=_HEADERS).json() == {"report": _REPORT}
+        path.write_text(archive.model_dump_json(), encoding="utf8")
+        (dest / "continuation").mkdir()
+        assert client.get(SWE_PATH, headers=_HEADERS).json() == {"report": _REPORT}

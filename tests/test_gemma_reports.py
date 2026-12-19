@@ -130,7 +130,11 @@ def test_retrieval_comparison_and_empty_denominators(tmp_path: Path) -> None:
     assert latest.static.precision is latest.static.recall is latest.static.f1 is None
     assert latest.gemma.exact == 1
     assert older.static.model_calls == 0
+    assert latest.gemma.ranking_cases is None
+    assert older.gemma.recall_at_5 is None and older.gemma.mrr is None
     assert older.gemma.model_dump() == {
+        "ranking_cases": 1,
+        "rerank_recall_at_5": 0.5,
         "cases": 1,
         "required": 2,
         "hits": 1,
@@ -435,3 +439,58 @@ def test_limit_rounds_and_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(gemma_reports, "_MAX_ENTRIES", 1)
     reports = read_gemma_reports(tmp_path)
     assert reports.limited and len(reports.retrieval) == 1
+
+
+def test_rankings_distinguish_final_order_empty_and_cutoff(tmp_path: Path) -> None:
+    data = _direct_report()
+    for group in ("static", "gemma", "codex"):
+        row = data[group]["rows"][0]
+        row["matches"] = [
+            ["unrelated", 2, "definition"],
+            ["helper", 1, "caller"],
+            ["answer", 3, "definition"],
+            ["other", 4, "definition"],
+        ]
+        row.update(hit_ranks=[2], missing=["truncated"])
+        row["counts"].update(selected=3)
+        data[group]["summary"]["all"].update(selected=3, precision=1 / 3)
+    data["static"]["rows"][0]["initial_ranks"] = [2, 5]
+    _write(tmp_path, 1, data)
+    run = read_gemma_reports(tmp_path).retrieval[0]
+    assert run.static.recall_at_5 == run.gemma.recall_at_5 == 1
+    assert run.gemma.rerank_recall_at_5 == 0.5
+    assert run.static.rerank_recall_at_5 is None and not run.gemma.initial_replayed
+    assert run.codex and run.codex.mrr == run.gemma.mrr == run.static.mrr == 0.5
+    assert run.codex.recall_at_5 is run.codex.rerank_recall_at_5 is None
+    assert "answer" not in run.model_dump_json()
+
+
+@pytest.mark.parametrize("bad", [[True], [0], [6], [1, 1], [2], [1, 5]])
+def test_invalid_rank_never_changes_score(tmp_path: Path, bad: list[int]) -> None:
+    data = _report()
+    data["static"]["rows"][0].update(hit_ranks=[1], initial_ranks=bad)
+    _write(tmp_path, 1, data)
+    assert read_gemma_reports(tmp_path).skipped == 1
+
+
+def test_old_rankings_require_matching_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _direct_report()
+    name = "workbench/private.py:answer"
+    answers = {"A1": [name, "workbench/private.py:another"]}
+    for group in ("static", "gemma", "codex"):
+        data[group]["rows"][0]["matches"][0][0] = name
+    _write(tmp_path, 1, data)
+    digest = data["codex"]["snapshot"]
+    supplement = tmp_path / f"initial-{digest}.json"
+    supplement.write_text(json.dumps({"snapshot": digest, "initial": {"A1": [name]}}))
+    missing = read_gemma_reports(tmp_path).retrieval[0]
+    assert missing.gemma.mrr is missing.gemma.recall_at_5 is None
+    monkeypatch.setattr(gemma_reports, "ranking_bank", lambda: (data["bank_sha256"], answers))
+    score = read_gemma_reports(tmp_path).retrieval[0].gemma
+    assert score.mrr == 1 and score.initial_replayed and score.recall_at_5 == 0.5
+    for snapshot, initial in [(digest, ["wrong"]), ("2" * 64, [name]), (digest, [name, name])]:
+        supplement.write_text(json.dumps({"snapshot": snapshot, "initial": {"A1": initial}}))
+        score = read_gemma_reports(tmp_path).retrieval[0].gemma
+        assert score.mrr == 1 and score.recall_at_5 is None and not score.initial_replayed

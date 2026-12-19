@@ -1,3 +1,4 @@
+import { type GemmaAssist, validAssist } from './swe-assist.ts'
 import { type GpData, validGp } from './swe-gp.ts'
 import { request, validText } from './json-request.ts'
 import { type CacheCall, count, validCacheCalls } from './swe-cache.ts'
@@ -12,6 +13,7 @@ export type Outcome = {
   input_tokens: number | null; output_tokens: number | null
   reason: string; request_id: string | null
   gp?: GpData
+  gemma_assist?: GemmaAssist
   stages?: Stage[] | null
   tool_counts?: ToolCounts | null
   tool_trace?: ToolTurn[] | null
@@ -56,6 +58,8 @@ function validOutcome(value: unknown, gp: string | null, red: number, green: num
     || (input_tokens !== null && !count(input_tokens)) || (output_tokens !== null && !count(output_tokens))
     || (fixed !== null && (!count(fixed) || fixed > red))
     || (retained !== null && (!count(retained) || retained > green))) return false
+  if (value.gemma_assist !== undefined
+    && (gp || side !== 'platform' || !request_id || !validAssist(value.gemma_assist))) return false
   if (!validStages(value.stages, elapsed_ms, input_tokens, output_tokens)
     || !validCacheCalls(value.cache_calls, value.stages, side)
     || !validTools(value.tool_counts, value.tool_trace, value.stages, value.cache_calls, side)) return false

@@ -1,13 +1,17 @@
 """只读统计的版本化归档，不依赖任务恢复格式。"""
 
 import hashlib
+from collections import Counter
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.config import get_development_settings
+from workbench.logger.retrieval_metrics import Stage
+from workbench.monitor.backend.gemma_api import summarize_runtime
 from workbench.monitor.backend.json_body import parse_unique_json
+from workbench.monitor.backend.monitor_events import MonitorEvent
 from workbench.tools.continuation import ReadFollowup
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.tool_cache import ReadOverlap, ReadQuality, ReadRecovery, ToolTimings
@@ -70,6 +74,118 @@ class Conditions(_Record):
         )
 
 
+_MAX = 2**53 - 1
+_Count = Annotated[int, Field(ge=0, le=_MAX)]
+
+
+class AssistStage(_Record):
+    stage: Stage
+    calls: _Count
+    failures: _Count
+    known_tokens: _Count
+    usage_reports: _Count
+    elapsed_ms: float = Field(ge=0, le=_MAX, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def check_stage(self) -> Self:
+        if (
+            max(self.failures, self.usage_reports) > self.calls
+            or (not self.usage_reports and self.known_tokens)
+            or (not self.calls and self.elapsed_ms)
+        ):
+            raise ValueError("辅助模型阶段用量不一致")
+        return self
+
+
+class AssistUsage(_Record):
+    stages: list[AssistStage] = Field(min_length=3, max_length=3)
+    code_selected: _Count
+    measured: _Count
+    before_tokens: _Count
+    after_tokens: _Count
+    rereads: _Count
+    reread_tokens: _Count
+
+    @model_validator(mode="after")
+    def check_usage(self) -> Self:
+        success = {s.stage: s.calls - s.failures for s in self.stages}
+        if (
+            len(success) != 3
+            or sum(s.calls for s in self.stages) > _MAX
+            or sum(s.known_tokens for s in self.stages) > _MAX
+            or sum(s.elapsed_ms for s in self.stages) > _MAX
+            or self.code_selected > success["keywords"] + success["locate"]
+            or self.measured > success["filter"]
+            or self.rereads > self.measured
+            or (not self.rereads and self.reread_tokens)
+            or (not self.measured and (self.before_tokens or self.after_tokens))
+            or self.before_tokens - self.after_tokens < self.measured
+        ):
+            raise ValueError("代码辅助结果与用量不一致")
+        return self
+
+
+def trial_usage(
+    events: list[MonitorEvent], request_id: str, attempts: list[tuple[str, Stage]]
+) -> AssistUsage | None:
+    """完整新作答才发布。续答、日志断裂、跨请求或重复调用回执不能拼出新成绩。"""
+    if (
+        not events
+        or events[0].event != "request.started"
+        or events[-1].event != "request.finished"
+        or any(e.request_id != request_id for e in events)
+        or any(
+            e.event
+            in {
+                "request.started",
+                "request.finished",
+                "request.paused",
+                "request.resumed",
+                "retrieval.enabled",
+            }
+            for e in events[1:-1]
+        )
+    ):
+        return None
+    counts = Counter(e.event for e in events)
+    if any(
+        e.event in {"retrieval.search_selected", "retrieval.delivered", "retrieval.reread"}
+        and not e.agent_call_id
+        for e in events
+    ):
+        return None
+    summary = summarize_runtime(events, trial_request=request_id)
+    if (
+        summary.skipped
+        or Counter(attempts) != Counter({(request_id, s.stage): s.calls for s in summary.stages})
+        or summary.measured != counts["retrieval.delivered"]
+        or summary.rereads != counts["retrieval.reread"]
+    ):
+        return None
+    try:
+        return AssistUsage(
+            stages=[
+                AssistStage(
+                    stage=s.stage,
+                    calls=s.calls,
+                    failures=s.failures,
+                    known_tokens=s.known_tokens,
+                    usage_reports=s.usage_reports,
+                    elapsed_ms=(s.mean_ms or 0) * s.calls,
+                )
+                for s in summary.stages
+            ],
+            code_selected=summary.legacy_selected,
+            measured=summary.measured,
+            before_tokens=summary.before_tokens,
+            after_tokens=summary.after_tokens,
+            rereads=summary.rereads,
+            reread_tokens=summary.reread_tokens,
+        )
+    except ValueError:
+        return None
+
+
 class TrialMetrics(_Record):
     version: Literal[1]
     round_id: str
@@ -80,6 +196,17 @@ class TrialMetrics(_Record):
     conditions: Conditions
     runs: list[RoleMetrics]
     intervals: ReadOverlap | None = None
+    gemma_usage: AssistUsage | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def check_assistance(self) -> Self:
+        if self.gemma_usage is not None and (
+            self.conditions.retrieval != "gemma_code"
+            or self.conditions.mode == "resume"
+            or not self.request_id
+        ):
+            raise ValueError("辅助统计缺少对应的完整作答")
+        return self
 
     @classmethod
     def start(cls, folder: Path, case: str, mode: Mode, runtime: bool) -> Self:
@@ -95,15 +222,22 @@ class TrialMetrics(_Record):
         )
 
     @classmethod
-    def load(cls, folder: Path, case: str, rid: str | None) -> Self | None:
+    def load(
+        cls, folder: Path, case: str, rid: str | None, *, max_bytes: int = 1024**2
+    ) -> Self | None:
         dest = folder / f"{case}-platform"
-        if (dest / "continuation").exists():
+        resumed = (dest / "continuation").exists()
+        if resumed:
             dest /= "continuation"
         try:
-            raw = read_snapshot(dest / "metrics.json", 1024**2)
+            raw = read_snapshot(dest / "metrics.json", min(max_bytes, 1024**2))
         except FileNotFoundError:
             return None
         record = cls.model_validate(parse_unique_json(raw.decode("utf8")))
-        if (record.round_id, record.case, record.request_id) != (folder.name, case, rid):
+        if resumed != (record.conditions.mode == "resume") or (
+            record.round_id,
+            record.case,
+            record.request_id,
+        ) != (folder.name, case, rid):
             raise ValueError("归档统计与轮次或请求不符")
         return record

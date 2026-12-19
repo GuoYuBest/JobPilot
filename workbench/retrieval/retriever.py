@@ -2,6 +2,7 @@
 
 import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import replace
 from time import perf_counter
 
@@ -44,7 +45,12 @@ class CodeRetriever:
         # 依赖按源文件内定义次序选择，避免集合的迭代顺序影响角色输入。
         return {key: replace(item, code="", card="") for key, item in local.items() if key in keys}
 
-    def retrieve(self, request: RetrievalRequest) -> RetrievalResult:
+    def retrieve(
+        self,
+        request: RetrievalRequest,
+        *,
+        on_initial: Callable[[tuple[str, ...]], None] | None = None,
+    ) -> RetrievalResult:
         if frozenset(request.scope) != self._scope:
             raise ValueError("检索范围与已授权快照不一致")
         start = perf_counter()
@@ -61,7 +67,10 @@ class CodeRetriever:
             missing.append("definition")
         else:
             try:
-                selected, ambiguous = self._locate(request, session)
+                original = search(self._index, request.task, ())
+                if on_initial is not None:
+                    on_initial(tuple(s.name for s in original[0][:5]))
+                selected, ambiguous = self._locate(request, session, original)
             except sqlite3.Error:
                 status = "failed"
                 missing.append("index")
@@ -189,10 +198,9 @@ class CodeRetriever:
         return hybrid_file_candidates(task, symbols, single=None if ambiguous else pool[0])
 
     def _locate(
-        self, request: RetrievalRequest, session: GemmaSession
+        self, request: RetrievalRequest, session: GemmaSession, original: tuple[list[Symbol], bool]
     ) -> tuple[list[Symbol], bool]:
         task = request.task
-        original = search(self._index, task, ())
         pool, ambiguous = original
         if request.use_gemma and (merged := self._file_candidates(task, pool, ambiguous)):
             try:

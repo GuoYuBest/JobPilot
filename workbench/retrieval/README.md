@@ -6,6 +6,8 @@
 
 在授权范围内定位实现、接口、直接调用方和相关测试，标出同名定义和缺失证据。
 
+[检索器](retriever.py)可通过可选的 `on_initial` 观察首次原话匹配的前五个限定名，位置在辅助选择和最终截断之前。[离线评测](../evaluation/retrieval_eval.py)只在静态组记录这份共用初排。观察者不接收源码、题库或参考答案，不修改返回数量，不额外搜索。
+
 [Python 索引](code_index.py)从同一棵 AST 记录类体开头连续的具名注解字段末行。字段和其他语句共用末行时不提供该边界。只保留坐标，供[首轮选材](../context/source_context.py)核对当前快照。LangChain 文本切分无法区分类字段与方法内的局部注解。见[索引回归](../../tests/test_code_index.py)。
 
 [文档检索](section_retriever.py)沿用 LangChain 的 `BaseRetriever`、Markdown 分段及

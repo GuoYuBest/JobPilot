@@ -81,3 +81,23 @@ def test_evaluation_failure_never_counts_as_correct_empty() -> None:
     for invalid in ((item, item), (replace(item, line=3),), (replace(item, name="fake"),)):
         with pytest.raises(ValueError):
             score_case(case, replace(failure, matches=invalid), _SYMBOLS)
+
+
+@pytest.mark.parametrize("rank", [5, 6])
+def test_real_static_pool_is_scored_before_result_limit(rank: int) -> None:
+    path = "workbench/context/ledger.py"
+    source = "".join(f"def option{i}(): pass\n" for i in range(1, 7))
+    symbols = parse_symbols(path, source)
+    raw = dict(
+        id="P01",
+        question=f"查看 {path} 的退款复核函数",
+        reason="模拟",
+        expected=[f"{path}:option{rank}"],
+    )
+    cases = validate_cases(json.dumps([raw]).encode(), symbols)
+    result = evaluate(cases, {path: source}, symbols, use_gemma=False)
+    rows = result["rows"]
+    assert isinstance(rows, list)
+    assert rows[0]["hit_ranks"] == []
+    assert rows[0]["initial_ranks"] == ([5] if rank == 5 else [])
+    assert len(rows[0]["matches"]) == 3 and rows[0]["counts"]["hits"] == 0

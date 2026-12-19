@@ -30,6 +30,10 @@
 }
 .swe-nav > button:hover { color: var(--primary); }
 .swe-nav > button[aria-current] { color: var(--primary); border-color: currentColor; font-weight: 600; }
+@media (max-width: 1060px) {
+  .swe-nav { gap: 12px; }
+  .swe-nav > button { font-size: 13px; gap: 4px; }
+}
 .swe-nav .swe-help { margin-left: auto; font-size: 13px; }
 #swe-guide { width: 540px; padding: 20px; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
 #swe-guide::backdrop { background: #15193455; }
@@ -103,7 +107,7 @@
 .swe-usage-bar i { display: block; background: var(--accent); height: 100%; border-radius: 4px; }
 .swe-share { display: grid; grid-template-columns: minmax(60px, 1fr) 10ch; align-items: center; gap: 6px; }
 .swe-overview .swe-usage-bar { margin-top: 7px; }
-.swe-overview small { display: block; color: var(--sub); font-weight: 400; font-size: 12px; margin-top: 4px; }
+.swe-assist small, .swe-overview small { display: block; color: var(--sub); font-weight: 400; font-size: 12px; margin-top: 4px; }
 .swe-overview table :is(td, th) { padding: 10px 16px; font-size: 13px; }
 .swe-stages > .swe-scroll > table > :is(thead, tbody, tfoot) > tr > :last-child { padding-right: 16px; }
 .swe-stages .swe-notes { padding: 10px 18px; font-size: 12px; }

@@ -13,6 +13,8 @@
 
 ## Gemma 评测
 
+[排序统计](gemma_reports.py)在各组得分中提供 `ranking_cases`、`recall_at_5`、`rerank_recall_at_5` 和 `mrr`。仅返回可核实指标。新轮次复核名次范围、去重、命中数和静态前三项。旧轮次须核对本地固定题库 SHA-256、题号、目标数和实际主定义命中后才复算 MRR。初排重放附档 `output/tests/initial-<题库与源码联合摘要>.json` 限 128 KiB，包含 `snapshot` 与按题号列出的前五个原始限定名 `initial`。校验摘要、同一题集、静态主定义前缀、截断状态及清单范围后标注 `initial_replayed`。缺失或损坏时保留原报告，初排缺测。接口不运行检索或模型，也不暴露候选。见[检索评分与用例](../../../tests/test_gemma_reports.py)。
+
 同源只读 [GET /api/gemma](gemma_api.py) 返回生成时间、当前 Codex 代码辅助的开关与配置型号、`runtime` 和 `offline`。不接收目录、查询参数、原文或命令，不访问模型服务。配置或日志不可读返回 503，报告目录不可用则保留运行统计。完整任务正文和候选内容均不返回。
 
 - [日志汇总](../../logger/README.md#gemma-代码辅助)复用 `iter_history` 与 MonitorEvent，仅覆盖仍能读取的归档。启用请求、参与请求均按编号去重，角色重试计入调用次数。耗时为模型调用尝试的算术平均和最近秩 P95，用量缺报按次数列出。历史定位和搜索事件独立计数，最近 30 条供查原请求。无法解析或令 Token 合计超出浏览器安全整数范围的日志行计入跳过数。仪表盘刷新不写入评测库。
@@ -99,6 +101,8 @@ GP 每个非空结果均含 `gp`。其中 `model` 表示该侧模型，`assisted
 工具操作按[白名单](../../evaluation/gp_actions.py)每种至多一行，只接收操作名 `name`、调用数 `calls`、
 失败数 `failed` 和耗时 `elapsed_ms`。失败数不超过调用数，调用合计须等于阶段工具总数。
 缺少完整记录时省略或传 `null`，空数组表示已确认没有调用。
+
+JP 工作台结果可由服务补入 `gemma_assist`。在原报告和缓存基线核验后，从宿主指定的评测目录按轮次、题号、工作台侧和请求号核对 [TrialMetrics](../../evaluation/trial_metrics.py)。每次至多 128 份、每份 128 KiB。字段缺失表示未能绑定，`mode` 和 `policy` 表示当时配置，`usage: null` 表示没有完整计量。三阶段用量、选中和送达次数只属于该次工作台作答。工具精简净减少量扣除已送达的精简文本及匹配的补读文本，不计入 Codex 实测用量。原始 SWE 报告不得自行提供该字段。见[接口测试](../../../tests/test_swe_api.py)。
 
 每组结果可选 `stages`。缺失或 null 表示没有完整计量。有值时必须是非空数组，按 [响应分类](../../evaluation/README.md#自建-swe-代码评测)每类至多一项。每行包含 `stage`、正整数 `responses`、非负整数 `elapsed_ms`、`input_tokens`、`cached_input_tokens` 和 `output_tokens`。缓存不得超过输入，阶段输入和输出分别与题目总量相等，累计耗时不超过题目耗时。
 

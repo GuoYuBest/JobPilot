@@ -20,6 +20,8 @@ type Counts<T extends readonly string[]> = Record<T[number], number>
 type Archive = { id: string; timestamp: string }
 type Score = Counts<typeof scoreFields> & {
   mean_ms: number; precision: number | null; recall: number | null; f1: number | null
+  recall_at_5?: number | null; rerank_recall_at_5?: number | null; mrr?: number | null
+  ranking_cases?: number | null; initial_replayed?: boolean
 }
 export type Retrieval = Archive & {
   model: string; head: string; dirty: boolean | null; bank_sha256: string; static: Score; gemma: Score
@@ -48,8 +50,16 @@ const timestamp = (value: unknown) => typeof value === 'string'
   && Number.isFinite(Date.parse(value))
 const time = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0
 
-function validScore(row: unknown): row is Score {
+function validScore(row: unknown, method: 'static' | 'gemma' | 'codex'): row is Score {
   return counts(row, scoreFields) && row.cases > 0 && row.exact <= row.cases
+    && (row.ranking_cases == null || (count(row.ranking_cases) && row.ranking_cases > 0
+      && row.ranking_cases <= Math.min(row.cases, row.required)))
+    && (row.initial_replayed === undefined || typeof row.initial_replayed === 'boolean')
+    && (!row.initial_replayed || row.recall_at_5 != null)
+    && (method === 'gemma' || row.rerank_recall_at_5 == null)
+    && (method !== 'codex' || row.recall_at_5 == null)
+    && [row.recall_at_5, row.rerank_recall_at_5, row.mrr].every(v =>
+      v == null || (row.ranking_cases != null && time(v) && v <= 1))
     && row.hits <= Math.min(row.selected, row.required) && row.model_failures <= row.model_calls
     && row.unknown_usage <= row.model_calls && time(row.mean_ms)
     && (row.model_calls > row.unknown_usage || !row.known_tokens)
@@ -64,10 +74,10 @@ function validRetrieval(row: Record<string, unknown>) {
     && isGemmaModel(row.model) && typeof row.head === 'string' && /^[a-f0-9]{40}$/.test(row.head)
     && (row.dirty === null || typeof row.dirty === 'boolean')
     && typeof row.bank_sha256 === 'string' && /^[a-f0-9]{64}$/.test(row.bank_sha256)
-    && validScore(row.static) && validScore(row.gemma) && row.static.cases === row.gemma.cases
+    && validScore(row.static, 'static') && validScore(row.gemma, 'gemma') && row.static.cases === row.gemma.cases
     && row.static.required === row.gemma.required && row.static.model_calls === 0
     && (direct == null || (isObject(direct) && validText(direct.model, 160) && direct.effort === 'low'
-      && validScore(direct) && direct.cases === row.static.cases && direct.required === row.static.required
+      && validScore(direct, 'codex') && direct.cases === row.static.cases && direct.required === row.static.required
       && direct.model_calls === direct.cases && direct.model_failures === 0))
 }
 

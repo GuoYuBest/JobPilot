@@ -106,6 +106,20 @@ def score_case(case: Case, result: RetrievalResult, symbols: dict[str, Symbol]) 
     )
 
 
+def ranking_bank() -> tuple[str, dict[str, list[str]]]:
+    """旧轮次只根据相同字节的题库认定主定义是否命中。"""
+    raw = read_snapshot(_BANK, 128 * 1024)
+    cases = TypeAdapter(list[Case]).validate_json(raw)
+    expected = {case.id: case.expected for case in cases}
+    if len(expected) != len(cases) or any(len(set(v)) != len(v) for v in expected.values()):
+        raise ValueError("排序题库包含重复项")
+    return sha256(raw).hexdigest(), expected
+
+
+def matching_ranks(names: tuple[str, ...], expected: list[str]) -> list[int]:
+    return [i for i, name in enumerate(names, 1) if name in expected]
+
+
 def evaluate(
     cases: list[Case],
     sources: dict[str, str],
@@ -125,6 +139,7 @@ def evaluate(
     elapsed: Counter[str] = Counter()
     for case in cases:
         invalid = 0
+        initial: list[tuple[str, ...]] = []
         if retriever is None:
             from workbench.evaluation.direct_retrieval import retrieve_direct
 
@@ -139,9 +154,17 @@ def evaluate(
                     scope=tuple(sources),
                     use_gemma=use_gemma,
                     max_results=10,
-                )
+                ),
+                on_initial=initial.append if not use_gemma else None,
             )
         counts = score_case(case, result, symbols)
+        # 答案不传给检索器。保留名次用于题库更新后的历史复核，直连无效项已丢失原顺序。
+        ranks = {}
+        if not invalid:
+            final = tuple(m.name for m in result.matches if m.relation == "definition")
+            ranks["hit_ranks"] = matching_ranks(final, case.expected)
+        if initial:
+            ranks["initial_ranks"] = matching_ranks(initial[0], case.expected)
         if invalid:
             counts["selected"] += invalid
             counts["exact"] = 0
@@ -157,6 +180,7 @@ def evaluate(
                 "missing": result.missing,
                 "elapsed_ms": result.elapsed_ms,
                 "counts": counts,
+                **ranks,
                 "matches": [(m.name, m.line, m.relation) for m in result.matches],
                 **({"invalid": invalid} if direct_model else {}),
             }

@@ -1,4 +1,4 @@
-import { Layers, Users, ChartColumn, LayoutGrid, Wrench, CircleCheck, Info, X, ArrowDown, ArrowUp, ChevronDown, ExternalLink, RefreshCw } from 'lucide-react'
+import { Sparkles, Layers, Users, ChartColumn, LayoutGrid, Wrench, CircleCheck, Info, X, ArrowDown, ArrowUp, ChevronDown, ExternalLink, RefreshCw } from 'lucide-react'
 import { useRef, useEffect, useState } from 'react'
 import { ratio } from './evaluation'
 import { duration } from './labels'
@@ -14,6 +14,7 @@ import {
 } from './swe-report'
 import { useTaskRead } from './use-task-read'
 import { gpTotals } from './swe-gp'
+import { SweAssist } from './SweAssist'
 import { GpUsage, GpDiagnosis, GpTools, type GpEntry } from './GpUsage'
 import './swe-panel.css'
 
@@ -400,7 +401,7 @@ function Delta({ before, after, time = false }: { before: Value; after: Value; t
 
 const canvases = [
   ['overview', '评测总览', LayoutGrid], ['stages', '阶段对比', Layers],
-  ['tools', '工具对比', Wrench], ['roles', '角色对比', Users], ['cases', '逐题验收', CircleCheck],
+  ['assist', 'Gemma 辅助', Sparkles], ['tools', '工具对比', Wrench], ['roles', '角色对比', Users], ['cases', '逐题验收', CircleCheck],
 ] as const
 
 function CanvasNav() {
@@ -436,6 +437,7 @@ function CanvasNav() {
     <dialog id="swe-guide">
       <form method="dialog" className="row"><h2>统计口径</h2><button aria-label="关闭"><X size={18} /></button></form>
       <p>总览汇总各侧所选轮次，解决率只计已判任务。同题同版本且均已判分才比较差异。缓存属于输入，总 Token 为输入与输出之和。</p>
+      <p>Gemma 辅助按所选工作台轮次的实际请求统计，含受阻和执行异常题。成功率仅表示调用成功，离线检索质量见 Gemma 评测。精简估算不并入主模型用量。</p>
       <p>阶段和工具均值按各侧有记录的已判题计算，指标覆盖的题目和版本一致才比较。一次响应仅归一行。仅含检索和阅读的归入检索与阅读，多类操作中含测试或检查的归入组合验证，其余多类操作归入其他组合。</p>
       <p>耗时按连续用量更新的间隔统计，可能包含上次工具执行时间。全程含未分配耗时。工具独立计时，返回 Token 为估算值，不加入实际用量。</p>
       <p>GP 按角色阶段统计，每条阶段记录代表一次调用。辅助轮次及评测材料不同的题不计算差异。</p>
@@ -559,6 +561,7 @@ function Comparison({ reports, picks, setPicks }: ComparisonProps) {
       GP 与 JP 使用不同的计量口径。下方阶段与角色仅列 GP 记录，两侧结果可在逐题验收核对。
     </div>}
     {entries.length ? <GpUsage entries={entries} /> : <Stages cases={cases} />}
+    <SweAssist report={right} />
     <ToolCanvas key={picks.left + ':' + picks.right} cases={cases} entries={entries} />
     {entries.length ? <GpUsage entries={entries} byRole /> : <RoleCanvas cases={cases} />}
     <div className="panel swe-canvas" id="swe-cases">
