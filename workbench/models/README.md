@@ -29,7 +29,9 @@ LangChain `Runnable.batch` 无法证明开发变更归属或跨次工具权限�
 
 [角色契约](role_contract.py)依据适配器核准的权限与阶段选取工具说明、核验要求和回执结构。复用工作流的 `render_output_schema` 生成 CLI 所需的 Pydantic 契约。LangChain 的 `with_structured_output` 不负责 CLI 的输出文件和沙箱参数。未开启输入压缩时，适配器直接使用刚由 `get_buffer_string` 序列化的原始输入，开启时仍核对压缩结果和完整消息，再决定能否附加源码片段。见[角色调用回归](../../tests/test_reasoning_config.py)。
 
-角色实例复用 LangChain 的 `ensure_config()` 读取本次调用的 `configurable`，不把分派状态写入共享模型。项目经理规划采用[本机配置](../../backend/config/README.md#开发专用-codex)的规划档位。获授权的开发、返修、测试和只读审查可接收 `jobpilot_effort`，缺失时沿用原角色模型与 CLI 推理设置。LangChain 的 `ConfigurableField` 可切换参数，档位上限与可信模型映射由 `DevelopmentSettings.resolve_role` 统一校验，CLI 与 App Server 共用同一组模型和推理参数。评测继续使用评测指定模型与固定低档。
+角色实例复用 LangChain 的 `ensure_config()` 读取本次调用的 `configurable`，不把分派状态写入共享模型。项目经理规划采用[本机配置](../../backend/config/README.md#开发专用-codex)的规划档位。获授权的开发、返修、测试和只读审查可接收 `jobpilot_effort`，缺失时沿用原角色模型与 CLI 推理设置。LangChain 的 `ConfigurableField` 可切换参数，档位上限与可信模型映射由 `DevelopmentSettings.resolve_role` 统一校验，CLI 与 App Server 共用同一组模型和推理参数。
+
+SWE 默认使用校准模型与固定低档。仅新工作台作答可显式选择 `--runtime-policy`，复用上述规划、角色档位和意图分类模型配置。未指定模型时沿用校准模型，未指定档位时沿用 CLI 设置。App Server 握手核对模型和显式档位，保留评测副本、网络与工具隔离。该模式不能与继续作答、分叉或代码梳理组合。
 
 最终输入拼装后，仅向调用方本次提供的 `jobpilot_metrics` 字典回填模型、实际下发的档位和提示词字符数（不含单独传递的输出结构）。模型或档位为 `None` 表示沿用 CLI 默认值。该字典不保存输入正文。
 

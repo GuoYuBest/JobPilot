@@ -8,6 +8,7 @@ import tomllib
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
@@ -75,7 +76,16 @@ from .swe_driver import (
 
 CHILD_MARKER = "JOBPILOT_CODEX_CHILD"
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_EVALUATION: ContextVar[tuple[Path, str] | None] = ContextVar("swe_workspace", default=None)
+
+
+@dataclass(frozen=True)
+class _Evaluation:
+    root: Path
+    model: str
+    runtime_policy: bool
+
+
+_EVALUATION: ContextVar[_Evaluation | None] = ContextVar("swe_workspace", default=None)
 _INSTRUCTIONS = (
     "你是 JobPilot 分派的单次子调用，不是入口主 Codex。下方 System 是角色指令，"
     "最后一条 Human 是本次用户原话。此前消息只用于理解指代，不继承执行授权。"
@@ -128,17 +138,20 @@ def _split_warm_rules(body: str, role_chars: object) -> tuple[str, str]:
 
 
 @contextmanager
-def evaluation_workspace(model: str) -> Iterator[Path]:
+def evaluation_workspace(model: str, *, runtime_policy: bool = False) -> Iterator[Path]:
     """仅供本机代码评测。宿主创建新目录，调用方不能指定已有项目路径。"""
     if CHILD_MARKER in os.environ or _EVALUATION.get() is not None:
         raise RuntimeError("禁止嵌套代码评测")
+    if type(runtime_policy) is not bool or (runtime_policy and fork_enabled()):
+        raise ValueError("实际调度策略仅限独立评测")
     # Windows 的 mkdtemp 会创建仅所有者可访问的目录，受限角色无法读取。
     # 使用系统临时区的继承权限，只创建和清理本次独立副本，不改已有目录 ACL。
     base = Path(gettempdir()).resolve()
     root = base / f"JobPilot-swe-{uuid4().hex}"
     root.mkdir(mode=0o777 if os.name == "nt" else 0o700)
     try:
-        token = _EVALUATION.set((root, TypeAdapter(CodexModel).validate_python(model, strict=True)))
+        calibrated = TypeAdapter(CodexModel).validate_python(model, strict=True)
+        token = _EVALUATION.set(_Evaluation(root, calibrated, runtime_policy))
         try:
             with planning_session():
                 yield root
@@ -160,7 +173,7 @@ def in_evaluation() -> bool:
 
 def evaluation_root() -> Path | None:
     current = _EVALUATION.get()
-    return current[0] if current else None
+    return current.root if current else None
 
 
 def _has_current_rules(root: Path, role: Role, system: SystemMessage) -> bool:
@@ -197,7 +210,7 @@ def _has_current_rules(root: Path, role: Role, system: SystemMessage) -> bool:
 def codex_command(executable: str, can_write: bool) -> tuple[Path, list[str]]:
     """共用 CLI 沙箱和工具限制。评测两组附加相同的隔离选项。"""
     evaluation = _EVALUATION.get()
-    root = evaluation[0] if evaluation else _PROJECT_ROOT
+    root = evaluation.root if evaluation else _PROJECT_ROOT
     sandbox, profile = (
         ("workspace-write", ":workspace") if can_write else ("read-only", ":read-only")
     )
@@ -226,12 +239,10 @@ def codex_command(executable: str, can_write: bool) -> tuple[Path, list[str]]:
         f'shell_environment_policy.set.{CHILD_MARKER}="1"',
     ]
     if evaluation:
+        if not evaluation.runtime_policy:
+            command.extend(["--model", evaluation.model, "-c", 'model_reasoning_effort="low"'])
         command.extend(
             [
-                "--model",
-                evaluation[1],
-                "-c",
-                'model_reasoning_effort="low"',
                 "-c",
                 "mcp_servers={}",
                 "--disable",
@@ -466,6 +477,7 @@ class CodexChatModel(BaseChatModel):
         warm = fork and warm_fork_enabled()
         if fork and not standard_tools:
             raise ValueError("工作台分叉需要角色标准工具")
+        fixed = evaluation is not None and not evaluation.runtime_policy
         effort: str | None = None
         if role is None:
             command.extend(
@@ -488,7 +500,7 @@ class CodexChatModel(BaseChatModel):
                 role is Role.CODE_REVIEWER and phase == "review"
             )
             model, effort = self.settings.resolve_role(
-                config.get("jobpilot_effort") if can_assign_effort and evaluation is None else None,
+                config.get("jobpilot_effort") if can_assign_effort and not fixed else None,
                 planning=role is Role.PROJECT_MANAGER and phase in ("document", "breakdown"),
             )
             instructions, schema_text = build_role_contract(
@@ -508,10 +520,11 @@ class CodexChatModel(BaseChatModel):
                 options["UV_NO_CACHE"] = "1"
             for key, value in options.items():
                 command.extend(["-c", f'shell_environment_policy.set.{key}="{value}"'])
-        if evaluation is not None:
-            # 评测命令已由 codex_command 固定模型和档位，监测沿用实际值。
-            model, effort = evaluation[1], "low"
+        if evaluation is not None and fixed:
+            model, effort = evaluation.model, "low"
         else:
+            if evaluation is not None and model is None:
+                model = evaluation.model
             if model is not None:
                 command.extend(["--model", model])
             if effort is not None:
@@ -715,6 +728,7 @@ class CodexChatModel(BaseChatModel):
                         command,
                         standard_tools=standard_tools,
                         evaluation=evaluation is not None,
+                        evaluation_effort=effort,
                         prompt=payload,
                         shared=shared,
                         planning=planning,

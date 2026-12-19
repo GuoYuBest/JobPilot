@@ -2,6 +2,7 @@
 
 import json
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,10 +14,16 @@ from pydantic import ValidationError
 from backend.config import DevelopmentLogSettings, DevelopmentSettings, ReasoningSettings
 from workbench.agents import Role
 from workbench.agents.prompts.shared_rules import CODE_QUALITY_RULES, COMMON_RULES, WORKBENCH_RULES
-from workbench.agents.role_agents import WORKBENCH_SCOPE
+from workbench.agents.role_agents import PROJECT_PREFIX_CHARS, WORKBENCH_SCOPE
 from workbench.agents.role_prompts import role_instructions
 from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
-from workbench.models.codex_model import CHILD_MARKER, CodexChatModel, _split_warm_rules
+from workbench.logger.swe_usage import measure_trial
+from workbench.models.codex_model import (
+    CHILD_MARKER,
+    CodexChatModel,
+    _split_warm_rules,
+    evaluation_workspace,
+)
 
 
 @pytest.mark.parametrize("common", [COMMON_RULES, WORKBENCH_RULES[COMMON_RULES]])
@@ -77,7 +84,9 @@ def test_reject_invalid_reasoning_config(config: dict[str, str]) -> None:
         (None, None, False, "high", "classifier", None),
     ],
 )
+@pytest.mark.parametrize("mode", ["regular", "fixed", "runtime"])
 def test_role_command_and_metrics(
+    mode: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     role: Role | None,
@@ -99,7 +108,9 @@ def test_role_command_and_metrics(
     model = CodexChatModel(settings=settings, role=role, cache=False)
     metrics: dict[str, object] = {}
     messages = [
-        SystemMessage(content="虚构规则", additional_kwargs={WORKBENCH_SCOPE: True}),
+        SystemMessage(
+            content="虚构规则", additional_kwargs={WORKBENCH_SCOPE: True, PROJECT_PREFIX_CHARS: 2}
+        ),
         HumanMessage(content="虚构请求"),
     ]
 
@@ -116,6 +127,10 @@ def test_role_command_and_metrics(
     try:
         with (
             request_context() as request_id,
+            measure_trial(),
+            evaluation_workspace("calibrated", runtime_policy=mode == "runtime")
+            if mode != "regular"
+            else nullcontext(),
             patch("workbench.models.codex_model.resolve_codex_cli", return_value=sys.executable),
             patch("workbench.models.codex_model.build_source_context", return_value="虚构片段"),
             patch("workbench.models.codex_model.subprocess.run") as run,
@@ -138,7 +153,13 @@ def test_role_command_and_metrics(
             ) as context,
         ):
             log_event("request.started", "开发请求开始", authorized=True, entry="manual")
-            transport = standard if settings.standard_tools else execute if granted else run
+            transport = (
+                standard
+                if settings.standard_tools or mode != "regular"
+                else execute
+                if granted
+                else run
+            )
             transport.side_effect = simulate_reply
             assert context.run(model.invoke, messages).text == "模拟答复"
             transport.assert_called_once()
@@ -146,6 +167,13 @@ def test_role_command_and_metrics(
             prompt = transport.call_args.kwargs["input" if transport is run else "prompt"].decode()
     finally:
         shutdown_llm_logging()
+    if mode == "fixed":
+        expected_model, expected_effort = "calibrated", "low"
+    if mode != "regular":
+        assert transport.call_args.kwargs["evaluation_effort"] == expected_effort
+        assert "mcp_servers={}" in command
+        assert "sandbox_workspace_write.network_access=false" in command
+    assert command.count("--model") == 1
     assert command[command.index("--model") + 1] == expected_model
     assert "untrusted" not in command
     expected_contract = {

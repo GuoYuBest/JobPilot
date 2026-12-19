@@ -13,12 +13,12 @@ from uuid import uuid4
 from backend.config import get_development_settings
 from workbench.logger.llm_log import get_llm_log_directory
 from workbench.models.codex_model import configured_codex_model
+from workbench.monitor.backend.json_body import parse_unique_json
 from workbench.monitor.backend.swe_api import (
     _REPORT_BYTES,
     ARCHIVE_PREFIX,
     REPORT_NAME,
     ROUND_ID,
-    Outcome,
     SweCase,
     SweReport,
     load_report,
@@ -98,19 +98,24 @@ def _read(folder: Path) -> tuple[SweReport, dict[str, dict[str, bool]]]:
     return data, calibration["baseline"]
 
 
-def evaluate(task: Task, base: str, old: dict[str, bool], folder: Path, arm: Arm) -> Outcome | None:
-    dest = folder / (task.id + "-" + arm)
-    if not dest.exists():
-        return None
-    receipt = TrialReceipt.model_validate_json(read_snapshot(dest / "receipt.json", RECEIPT_BYTES))
+def read_trial_receipt(dest: Path, arm: Arm) -> tuple[Path, TrialReceipt]:
+    """读取同一次作答的累计消耗，不触发判分。"""
+
+    def read(path: Path) -> TrialReceipt:
+        raw = read_snapshot(path / "receipt.json", RECEIPT_BYTES)
+        return TrialReceipt.model_validate(parse_unique_json(raw.decode("utf8")))
+
+    receipt = read(dest)
+    if receipt.runtime_policy and arm != "platform":
+        raise ValueError("实际调度策略仅适用于工作台")
     if (dest / "continuation").exists():
         dest = dest / "continuation"
         first = receipt
-        receipt = TrialReceipt.model_validate_json(
-            read_snapshot(dest / "receipt.json", RECEIPT_BYTES)
-        )
+        receipt = read(dest)
         if (
             arm != "platform"
+            or first.runtime_policy
+            or receipt.runtime_policy
             or first.status != "blocked"
             or not first.request_id
             or first.request_id != receipt.request_id
@@ -118,6 +123,16 @@ def evaluate(task: Task, base: str, old: dict[str, bool], folder: Path, arm: Arm
             raise ValueError("继续回执与原请求不符")
         # 平台用量按原请求编号汇总，耗时则按各次实际执行累加。
         receipt.elapsed_ms += first.elapsed_ms
+    return dest, receipt
+
+
+def evaluate(
+    task: Task, base: str, old: dict[str, bool], folder: Path, arm: Arm
+) -> TrialReceipt | None:
+    dest = folder / (task.id + "-" + arm)
+    if not dest.exists():
+        return None
+    dest, receipt = read_trial_receipt(dest, arm)
     if receipt.status == "blocked":
         return receipt
     if receipt.status == "error" and not receipt.patch_sha256:
@@ -181,9 +196,15 @@ def archive(folder: Path, directory: Path) -> None:
 
 def publish(folder: Path, directory: Path) -> SweReport:
     data, baseline = _read(folder)
+    runtime_cases = []
     for case, task in zip(data.cases, TASKS, strict=True):
         case.direct = evaluate(task, case.base, baseline[task.id], folder, "direct")
-        case.platform = evaluate(task, case.base, baseline[task.id], folder, "platform")
+        platform = evaluate(task, case.base, baseline[task.id], folder, "platform")
+        if platform and platform.runtime_policy:
+            runtime_cases.append(task.id)
+        case.platform = platform
+    if runtime_cases:
+        data.model = f"runtime[{','.join(runtime_cases)}] / base={data.model}"[:160]
     data.created = datetime.now(UTC).isoformat()
     report = SweReport.model_validate(data.model_dump())
     for entry in report.cases:
@@ -222,6 +243,9 @@ def main() -> None:
     parser.add_argument("--arm", choices=["direct", "platform"])
     parser.add_argument("--execute", action="store_true")
     forks = parser.add_mutually_exclusive_group()
+    forks.add_argument(
+        "--runtime-policy", action="store_true", help="按本机配置和调度计划选择模型和档位"
+    )
     forks.add_argument("--fork", action="store_true", help="工作台从本轮公共资料派生独立临时会话")
     forks.add_argument("--warm-fork", action="store_true", help="工作台先额外推理一次，再分叉")
     parser.add_argument(
@@ -231,10 +255,10 @@ def main() -> None:
     args = parser.parse_args()
     if args.code_map and not args.warm_fork:
         parser.error("--code-map 只能配合 --warm-fork 使用")
-    if (args.fork or args.warm_fork) and (
+    if (args.fork or args.warm_fork or args.runtime_policy) and (
         args.action != "run" or args.arm != "platform" or args.resume_access
     ):
-        parser.error("分叉仅用于新工作台作答")
+        parser.error("分叉或实际调度策略仅用于新工作台作答")
     if not ROUND_ID.fullmatch(args.round_id):
         parser.error("使用 swe- 开头的英文小写轮次编号")
     folder = _OUTPUT / args.round_id
@@ -263,13 +287,20 @@ def main() -> None:
             last = TrialReceipt.model_validate_json(
                 read_snapshot(dest / "receipt.json", RECEIPT_BYTES)
             )
-            if args.arm != "platform" or last.status != "blocked" or last.request_id != rid:
+            if (
+                args.arm != "platform"
+                or last.runtime_policy
+                or last.status != "blocked"
+                or last.request_id != rid
+            ):
                 parser.error("不匹配原受阻请求")
             resume = (rid, int(rev))
             dest = dest / "continuation"
         modes = {"fork": args.fork, "warm_fork": args.warm_fork}
         if args.code_map:
             modes["code_map"] = True
+        if args.runtime_policy:
+            modes["runtime_policy"] = True
         result = attempt(
             task,
             base_commit(task),

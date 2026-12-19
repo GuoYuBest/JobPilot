@@ -49,6 +49,23 @@ def _handshake(root: Path, write: bool = True) -> dict[str, object]:
     }
 
 
+def test_runtime_policy_checks_and_sends_selected_effort() -> None:
+    with evaluation_workspace("gpt-test", runtime_policy=True) as root:
+        cmd = codex_command("codex", False)[1]
+        assert "--model" not in cmd and 'model_reasoning_effort="low"' not in cmd
+        cmd.extend(["--model", "gpt-test", "-c", 'model_reasoning_effort="high"', "-"])
+        session = _Session(
+            cmd, root, b"prompt", CodexEvents(None), TurnMeter(), evaluation_effort="high"
+        )
+        session.receive(b'{"id":1,"result":{}}')
+        handshake = _handshake(root, False)
+        with pytest.raises(ValueError, match="无法确认"):
+            session.receive(json.dumps(dict(id=2, result=handshake)).encode())
+        handshake["reasoningEffort"] = "high"
+        session.receive(json.dumps(dict(id=2, result=handshake)).encode())
+        assert json.loads(session.pending)["params"]["effort"] == "high"
+
+
 def test_only_skill_path_compression_can_be_enabled() -> None:
     with evaluation_workspace("gpt-test") as root:
         cmd = codex_command("codex", False)[1]

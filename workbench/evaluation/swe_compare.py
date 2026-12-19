@@ -2,7 +2,6 @@
 
 import argparse
 import re
-import sqlite3
 import statistics
 from collections import Counter
 from dataclasses import dataclass
@@ -14,13 +13,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from workbench.monitor.backend.json_body import parse_unique_json
 from workbench.monitor.backend.swe_api import ROUND_ID, Outcome, load_report
 from workbench.tools.file_snapshot import read_snapshot
-from workbench.workflow import task_store
-from workbench.workflow.chat_request import ChatRequest
-from workbench.workflow.delivery import delivery_gap
-from workbench.workflow.intent.dispatch import DispatchRun
 
 from .swe_dataset import TASKS, Task
-from .swe_eval import _OUTPUT
+from .swe_eval import _OUTPUT, read_trial_receipt
+from .swe_trial import TrialReceipt
+from .trial_metrics import RoleMetrics, TrialMetrics
 
 
 class _Calibration(BaseModel):
@@ -33,15 +30,28 @@ class _Calibration(BaseModel):
 class _Sample:
     round_id: str
     outcome: Outcome
-    runs: tuple[DispatchRun, ...]
+    archive: TrialMetrics | None
     conditions: tuple[object, ...]
     warmups: int | None
     red: int
     green: int
 
+    @property
+    def runs(self) -> list[RoleMetrics]:
+        return self.archive.runs if self.archive else []
+
+    @property
+    def graded(self) -> bool:
+        return self.outcome.status in ("resolved", "unresolved")
+
 
 def _load(folder: Path, task: Task) -> _Sample:
-    report = load_report(folder / "report.json")
+    try:
+        report = load_report(folder / "report.json")
+    except FileNotFoundError:
+        report = load_report(folder / "dataset.json")
+        if any(c.platform for c in report.cases):
+            raise ValueError("题集不应包含成绩") from None
     case = next((c for c in report.cases if c.id == task.id), None)
     if (
         not case
@@ -52,8 +62,16 @@ def _load(folder: Path, task: Task) -> _Sample:
     ):
         raise ValueError("轮次或题面不匹配")
     side = case.platform
-    if not side or side.status not in ("resolved", "unresolved") or not side.request_id:
-        raise ValueError("工作台未判分或无请求编号")
+    dest = folder / f"{task.id}-platform"
+    if side is None or (side.status == "blocked" and (dest / "continuation").exists()):
+        _, latest = read_trial_receipt(dest, "platform")
+        if side and latest.request_id != side.request_id:
+            raise ValueError("原请求不匹配")
+        if latest.status not in ("blocked", "error") or latest.patch_sha256:
+            raise ValueError("未判分的补丁不能计为失败")
+        side = latest
+    if side.status in ("resolved", "unresolved") and not side.request_id:
+        raise ValueError("已判工作台无请求编号")
     raw = read_snapshot(folder / "calibration.json", 1024**2)
     calibration = _Calibration.model_validate(parse_unique_json(raw.decode("utf-8-sig")))
     checks = calibration.baseline.get(task.id, {})
@@ -61,16 +79,32 @@ def _load(folder: Path, task: Task) -> _Sample:
         raise ValueError("验收基线不匹配")
     calls = side.cache_calls or side.tool_trace
     warmups = sum(c.role == "warmup" for c in calls) if calls else None
-    conditions = (report.model, calibration.digest, case.base, checks, warmups)
-    saved = task_store.read_task_snapshot(side.request_id)
-    if saved is not None and (
-        not saved.is_evaluation
-        or saved.request != ChatRequest(text=task.prompt)
-        or delivery_gap(saved.state) is not None
-    ):
-        raise ValueError("评测快照与工作台回执不符")
-    runs = saved.state.dispatch_runs if saved is not None else ()
-    return _Sample(report.id, side, runs, conditions, warmups, case.red, case.green)
+    archive = TrialMetrics.load(folder, task.id, side.request_id)
+    model = report.model
+    runtime = False
+    if model.startswith("runtime["):
+        prefix, separator, _ = model.partition("] / base=")
+        dataset = load_report(folder / "dataset.json")
+        if (
+            not separator
+            or dataset.id != report.id
+            or model != (prefix + separator + dataset.model)[:160]
+        ):
+            raise ValueError("校准模型不匹配")
+        runtime = task.id in prefix.removeprefix("runtime[").split(",")
+        model = dataset.model
+    if isinstance(side, TrialReceipt):
+        runtime = side.runtime_policy
+    if runtime != bool(archive and archive.conditions.policy == "runtime"):
+        raise ValueError("运行策略不匹配")
+    conditions = (
+        model,
+        calibration.digest,
+        case.base,
+        checks,
+        archive.conditions if archive else None,
+    )
+    return _Sample(report.id, side, archive, conditions, warmups, case.red, case.green)
 
 
 def _metrics(
@@ -181,6 +215,7 @@ def _compare(args: argparse.Namespace) -> str:
     rounds: set[str] = set()
     requests: set[str] = set()
     conditions = None
+    graded_warmups: set[int | None] = set()
     for label, *names in args.group:
         if not names or label in groups or not re.fullmatch(r"[\w.-]{1,64}", label):
             raise ValueError("每组需唯一版本标签和至少一个轮次")
@@ -191,17 +226,24 @@ def _compare(args: argparse.Namespace) -> str:
             rounds.add(name)
             sample = _load(_OUTPUT / name, task)
             rid = sample.outcome.request_id
-            if not rid or rid in requests:
+            if rid and rid in requests:
                 raise ValueError("不能重复计入同一请求")
-            requests.add(rid)
+            if rid:
+                requests.add(rid)
+            if sample.graded:
+                graded_warmups.add(sample.warmups)
+                if len(graded_warmups) > 1:
+                    raise ValueError("预热次数不一致")
             if conditions is not None and sample.conditions != conditions:
                 raise ValueError("模型、校准、代码起点、参考版或预热次数不一致")
             conditions = sample.conditions
             groups[label].append(sample)
+        if len({s.archive.build for s in groups[label] if s.archive}) > 1:
+            raise ValueError("组内宿主版本不一致")
     lines = [
         f"# {task.id} 工作台离线对比",
         "",
-        "按已判轮次统计，含未解决样本。版本标签由调用方指定，需另行核对实际版本和启动参数。",
+        "均值只计已判轮次，含未解决样本。受阻和异常单列已知消耗。",
         "单个样本不能判断稳定收益。样本标准差至少需要两次有效观测。缺测不计入均值。",
     ]
     if args.weights:
@@ -214,14 +256,40 @@ def _compare(args: argparse.Namespace) -> str:
             + "、".join(map(str, args.prices))
             + "。仅按这三项估算，单位与所给单价一致。"
         )
-    for label, samples in groups.items():
+    for label, attempts in groups.items():
+        samples = [s for s in attempts if s.graded]
+        failures = [s for s in attempts if not s.graded]
         resolved = sum(s.outcome.status == "resolved" for s in samples)
-        warmups = samples[0].warmups
+        warmups = samples[0].warmups if samples else None
+        archive = attempts[0].archive
+        setup = "旧报告缺少运行条件和搜读归档，版本及策略未知，不能判断严格可比性。"
+        if archive:
+            policy = archive.conditions
+            setup = (
+                f"宿主 {archive.build or '未知'}，策略 {policy.policy}，模式 {policy.mode}，"
+                f"标准工具 {policy.standard_tools}，检索 {policy.retrieval}，"
+                f"配置 {policy.settings_digest[:12]}。"
+            )
+        failed_rows = [_metrics(s, args.weights, args.prices) for s in failures]
+        costs = []
+        if failures:
+            costs.append(f"尝试 {len(attempts)} 轮，受阻或异常 {len(failures)} 轮。")
+            for metric in ("总输入", "输出", "总 Token", "作答秒数", "估算费用"):
+                if metric == "估算费用" and not args.prices:
+                    continue
+                known = [r[metric] for r in failed_rows if metric in r]
+                costs.append(
+                    f"失败{metric}合计 {sum(known) if known else '—'}"
+                    f"（已知 {len(known)}/{len(failures)}）。"
+                )
+            costs.extend(f"- {s.round_id} {s.outcome.status}" for s in failures)
         lines.extend(
             [
                 "",
                 f"## {label}（解决 {resolved}/{len(samples)}）",
-                f"每轮预热次数为 {warmups if warmups is not None else '未知'}。",
+                setup,
+                *costs,
+                f"已判轮次每轮预热次数为 {warmups if warmups is not None else '未知'}。",
                 *(
                     f"- {s.round_id} 修复 {s.outcome.fixed}/{s.red}，"
                     f"回归通过 {s.outcome.retained}/{s.green}"
@@ -254,7 +322,8 @@ def _compare(args: argparse.Namespace) -> str:
             avg = format(statistics.mean(values), fmt) if values else "—"
             sd = format(statistics.stdev(values), fmt) if len(values) > 1 else "—"
             lines.append(f"|{key}|{len(values)}|{avg}|{sd}|")
-        lines.extend(["", *_reads(samples)])
+        if samples:
+            lines.extend(["", *_reads(samples)])
     return "\n".join(lines)
 
 
@@ -275,8 +344,8 @@ def main() -> None:
     args = parser.parse_args()
     try:
         print(_compare(args))
-    except (OSError, ValueError, sqlite3.Error, RecursionError):
-        parser.error("请核对分组、唯一轮次及请求、已判报告、校准条件和任务快照")
+    except (OSError, ValueError, RecursionError):
+        parser.error("请核对分组、唯一轮次及请求、评测归档、校准和运行条件")
 
 
 if __name__ == "__main__":

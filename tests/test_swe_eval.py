@@ -296,7 +296,9 @@ def test_archive_rejects_invalid_arguments(args: list[str]) -> None:
     archive.assert_not_called()
 
 
-@pytest.mark.parametrize("mode", ["--fork", "--warm-fork", "--warm-fork --code-map"])
+@pytest.mark.parametrize(
+    "mode", ["--fork", "--warm-fork", "--warm-fork --code-map", "--runtime-policy"]
+)
 @pytest.mark.parametrize(
     "args",
     [
@@ -309,13 +311,27 @@ def test_archive_rejects_invalid_arguments(args: list[str]) -> None:
         ["run", "--arm", "platform", "--execute", "--fork", "--warm-fork"],
     ],
 )
-def test_fork_only_for_new_workbench_trial(args: list[str], mode: str) -> None:
+def test_modes_only_for_new_workbench_trial(args: list[str], mode: str) -> None:
     with (
         patch("sys.argv", ["swe_eval", args[0], "swe-test", *args[1:], *mode.split()]),
         pytest.raises(SystemExit) as caught,
     ):
         swe_eval.main()
     assert caught.value.code == 2
+
+
+@pytest.mark.parametrize("other", ["--fork", "--warm-fork", "--code-map"])
+def test_runtime_policy_requires_independent_trial(prepared: Path, other: str) -> None:
+    args = ["swe_eval", "run", prepared.name, "--case", _TASK.id, "--arm", "platform", "--execute"]
+    with (
+        patch("sys.argv", [*args, "--runtime-policy", other]),
+        patch.object(swe_eval, "_OUTPUT", prepared.parent),
+        patch.object(swe_eval, "attempt") as attempt,
+        pytest.raises(SystemExit) as caught,
+    ):
+        swe_eval.main()
+    assert caught.value.code == 2
+    attempt.assert_not_called()
 
 
 @pytest.mark.parametrize("fork", [False, True])
@@ -338,7 +354,9 @@ def test_code_map_requires_warm_fork(prepared: Path, fork: bool) -> None:
     assert not dest.exists()
 
 
-@pytest.mark.parametrize("mode", ["", "--fork", "--warm-fork", "--warm-fork --code-map"])
+@pytest.mark.parametrize(
+    "mode", ["", "--fork", "--warm-fork", "--warm-fork --code-map", "--runtime-policy"]
+)
 def test_workbench_fork_modes_and_warmup_usage(prepared: Path, mode: str) -> None:
     roles = ["intent", "project_manager"]
     if "--warm-fork" in mode:
@@ -366,7 +384,10 @@ def test_workbench_fork_modes_and_warmup_usage(prepared: Path, mode: str) -> Non
         patch.object(swe_trial, "get_development_task", return_value=None),
     ):
         swe_eval.main()
-        if "--code-map" in mode:
+        if mode == "--runtime-policy":
+            assert attempt.call_args.kwargs["runtime_policy"] is True
+            scope.assert_not_called()
+        elif "--code-map" in mode:
             assert attempt.call_args.kwargs["code_map"] is True
             scope.assert_called_once_with(warm=True, code_map=True)
         elif mode:
@@ -375,6 +396,10 @@ def test_workbench_fork_modes_and_warmup_usage(prepared: Path, mode: str) -> Non
         else:
             scope.assert_not_called()
     report = swe_eval.publish(prepared, prepared / "logs")
+    assert report.model == (
+        f"runtime[{_TASK.id}] / base={_MODEL}" if mode == "--runtime-policy" else _MODEL
+    )
+    assert swe_eval._read(prepared)[0].model == _MODEL
     side = report.cases[0].platform
     assert side and side.cache_calls and side.tool_trace and side.stages
     assert [row.role for row in side.cache_calls] == [row.role for row in side.tool_trace] == roles

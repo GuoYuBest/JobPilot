@@ -30,6 +30,7 @@ from workbench.models.codex_model import (
 from workbench.models.swe_driver import fork_session, run_metered
 from workbench.monitor.backend.event_feed import iter_history
 from workbench.monitor.backend.swe_api import CacheCall, Outcome, Stage, ToolCounts
+from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.retrieval_scope import public_task_scope
 from workbench.workflow.delivery import delivery_gap
 from workbench.workflow.entry import ChatRequest, _run_development, run_development
@@ -37,12 +38,14 @@ from workbench.workflow.intent import RouteResult
 from workbench.workflow.task_store import TaskSession, get_development_task
 
 from .swe_dataset import TASKS, Task, base_commit, extract_patch, prepare
+from .trial_metrics import Mode, RoleMetrics, TrialMetrics
 
 type Arm = Literal["direct", "platform"]
 RECEIPT_BYTES = 1024 * 1024
 
 
 class TrialReceipt(Outcome):
+    runtime_policy: bool = Field(default=False, exclude_if=lambda value: not value)
     patch_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
 
 
@@ -278,10 +281,13 @@ def attempt(
     fork: bool = False,
     warm_fork: bool = False,
     code_map: bool = False,
+    runtime_policy: bool = False,
 ) -> Outcome:
     """一次有明确授权的调用。拒绝复用旧目录，也不根据模型消息决定是否重发。"""
     if task not in TASKS or base != base_commit(task) or arm not in ("platform", "direct"):
         raise ValueError("未知评测输入")
+    if runtime_policy and (arm != "platform" or resume_access or fork or warm_fork or code_map):
+        raise ValueError("实际策略仅支持独立的新工作台作答")
     if fork and warm_fork:
         raise ValueError("分叉模式只能选择一种")
     if code_map and not warm_fork:
@@ -291,9 +297,15 @@ def attempt(
     if resume_access:
         if arm != "platform":
             raise ValueError("仅工作台支持澄清")
+        prior = TrialReceipt.model_validate_json(
+            read_snapshot(dest.parent / "receipt.json", RECEIPT_BYTES)
+        )
+        if prior.runtime_policy:
+            raise ValueError("实际策略轮次不支持继续作答")
         _access_session(task, *resume_access)
     dest.mkdir()
     result = TrialReceipt(
+        runtime_policy=runtime_policy,
         status="error",
         elapsed_ms=0,
         input_tokens=None,
@@ -304,13 +316,29 @@ def attempt(
         request_id=resume_access[0] if resume_access else None,
     )
     started = perf_counter()
+    metrics = None
     try:
+        if arm == "platform":
+            mode: Mode = (
+                "resume"
+                if resume_access
+                else "code_map"
+                if code_map
+                else "warm"
+                if warm_fork
+                else "fork"
+                if fork
+                else "standard"
+            )
+            metrics = TrialMetrics.start(
+                dest.parent.parent if resume_access else dest.parent, task.id, mode, runtime_policy
+            )
         with measure_trial() as meters:
             options = {"warm": warm_fork}
             if code_map:
                 options["code_map"] = True
             with fork_session(**options) if fork or warm_fork else nullcontext():
-                outcome = _collect(task, base, model, arm, dest, resume_access, result)
+                outcome = _collect(task, base, model, arm, dest, resume_access, result, metrics)
             if resume_access is None:
                 _record_stages(result, meters, dest)
             return outcome
@@ -321,6 +349,12 @@ def attempt(
         raise
     finally:
         (dest / "receipt.json").write_text(result.model_dump_json(), encoding="utf8")
+        if metrics:
+            metrics.request_id = result.request_id
+            try:
+                (dest / "metrics.json").write_text(metrics.model_dump_json(), encoding="utf8")
+            except OSError:
+                print("统计归档写入失败，请勿使用该轮次对照。", file=sys.stderr)
 
 
 def _collect(
@@ -331,14 +365,17 @@ def _collect(
     dest: Path,
     resume_access: tuple[str, int] | None,
     result: TrialReceipt,
+    metrics: TrialMetrics | None,
 ) -> Outcome:
-    with evaluation_workspace(model) as root:
+    with evaluation_workspace(model, runtime_policy=result.runtime_policy) as root:
         prepare(root, base, task)
         print(task.id, arm, "ready", flush=True)
         started = perf_counter()
         if arm == "platform":
             if resume_access:
                 reply = _resume_access(task, root, *resume_access)
+            elif result.runtime_policy:
+                reply = run_development(task.prompt, execute=True)
             else:
                 with public_task_scope(root, task.prompt, task.requirement, task.production_paths):
                     reply = run_development(task.prompt, execute=True)
@@ -358,9 +395,19 @@ def _collect(
                 result.input_tokens, result.output_tokens = _tokens(reply.request_id)
             current = get_development_task(reply.request_id) if reply.request_id else None
             if (
+                current
+                and current.is_evaluation
+                and current.request == ChatRequest(text=task.prompt)
+            ):
+                if metrics:
+                    metrics.runs = [
+                        RoleMetrics.model_validate(r, from_attributes=True)
+                        for r in current.state.dispatch_runs
+                    ]
+            else:
+                current = None
+            if (
                 not current
-                or not current.is_evaluation
-                or current.request != ChatRequest(text=task.prompt)
                 or delivery_gap(current.state) is not None
                 or reply.status != "routed"
                 or reply.intent != "execution"

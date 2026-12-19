@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory, gettempdir
 from time import monotonic, sleep
 from typing import Any
 
+from backend.config import REASONING_EFFORTS
 from workbench.agents import ROLE_REGISTRY, Role
 from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.logger.codex_events import CodexEvents
@@ -104,6 +105,7 @@ class _Session:
         *,
         standard_tools: bool = False,
         evaluation: bool = True,
+        evaluation_effort: str | None = "low",
         is_parent: bool = False,
     ) -> None:
         # 只消费宿主 codex_command 生成的参数，拒绝不认识的新开关。
@@ -175,8 +177,10 @@ class _Session:
         self.turn: _Object = {
             "input": [{"type": "text", "text": text[len(shared) :], "text_elements": []}],
         }
-        if evaluation:
-            self.turn["effort"] = "low"
+        if evaluation and evaluation_effort is not None:
+            if evaluation_effort not in REASONING_EFFORTS:
+                raise ValueError("未知的评测推理档位")
+            self.turn["effort"] = evaluation_effort
         if not is_parent and "--output-schema" in options:
             self.turn["outputSchema"] = json.loads(Path(options["--output-schema"]).read_bytes())
         self.events = events
@@ -290,7 +294,7 @@ class _Session:
                 or not isinstance(result["model"], str)
                 or not result["model"].strip()
                 or (self.model is not None and result["model"] != self.model)
-                or (self.evaluation and result["reasoningEffort"] != "low")
+                or ("effort" in self.turn and result["reasoningEffort"] != self.turn["effort"])
                 or sandbox["type"] != self.sandbox
                 or sandbox.get("networkAccess", False) is not False
                 or sandbox.get("writableRoots")
@@ -771,6 +775,7 @@ class _PendingPlan:
             and self.step.request_id == step.request_id
             and session.cwd == previous.cwd
             and session.model == previous.model
+            and session.turn.get("effort") == previous.turn.get("effort")
             and session.args == previous.args
             and session.tools == previous.tools
             and session.shared == previous.shared
@@ -965,6 +970,7 @@ def run_metered(
     planning: PlanningStep | None = None,
     standard_tools: bool = False,
     evaluation: bool = True,
+    evaluation_effort: str | None = "low",
 ) -> None:
     """单次发送。仅只读需求分析可将已完成的临时线程交给同请求的计划拆分。"""
     try:
@@ -977,6 +983,7 @@ def run_metered(
             shared,
             standard_tools=standard_tools,
             evaluation=evaluation,
+            evaluation_effort=evaluation_effort,
         )
         plans = _PLANS.get() if evaluation else None
         source = _SOURCE.get() if evaluation and events.role is not None else None

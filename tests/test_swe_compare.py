@@ -3,16 +3,15 @@
 import json
 import sys
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 
 from workbench.agents import Role
 from workbench.evaluation import swe_compare
 from workbench.evaluation.swe_dataset import TASKS
+from workbench.evaluation.trial_metrics import RoleMetrics, TrialMetrics
 from workbench.tools.tool_cache import ReadQuality, ReadRecovery, ReadStats
 from workbench.workflow import task_store
-from workbench.workflow.chat_request import ChatRequest
 from workbench.workflow.intent.dispatch import DispatchRun
 
 _TASK = TASKS[0]
@@ -81,7 +80,7 @@ def _write(
 @pytest.fixture(autouse=True)
 def _offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(swe_compare, "_OUTPUT", tmp_path)
-    monkeypatch.setattr(task_store, "read_task_snapshot", lambda _: None)
+    monkeypatch.setattr(task_store, "read_task_snapshot", lambda _: pytest.fail("不应读取任务库"))
 
 
 def _invoke(monkeypatch: pytest.MonkeyPatch, args: str) -> None:
@@ -157,13 +156,15 @@ def test_read_denominators(
             closed=1,
         ),
     )
-    saved = Mock(
-        is_evaluation=True, request=ChatRequest(text=_TASK.prompt), state=Mock(dispatch_runs=(run,))
-    )
-    monkeypatch.setattr(swe_compare, "delivery_gap", lambda _: None)
-    monkeypatch.setattr(
-        task_store, "read_task_snapshot", lambda rid: saved if rid == "a" * 32 else None
-    )
+    for key in ("a", "b"):
+        folder = tmp_path / f"swe-{key}"
+        archive = TrialMetrics.start(folder, _TASK.id, "standard", False)
+        archive.request_id = key * 32
+        if key == "a":
+            archive.runs = [RoleMetrics.model_validate(run, from_attributes=True)]
+        dest = folder / f"{_TASK.id}-platform"
+        dest.mkdir()
+        (dest / "metrics.json").write_text(archive.model_dump_json(), encoding="utf8")
     _invoke(monkeypatch, "v1 swe-a swe-b")
     output = capsys.readouterr().out
     assert "搜读质量有记录 1/2" in output and "续读明细有记录 1/2" in output
@@ -187,14 +188,21 @@ def test_read_denominators(
             ),
         )
     )
-    saved.state.dispatch_runs = (run, tracked, tracked)
+    folder = tmp_path / "swe-a"
+    record = TrialMetrics.load(folder, _TASK.id, "a" * 32)
+    assert record
+    archive = record
+    path = folder / f"{_TASK.id}-platform" / "metrics.json"
+    archive.runs.extend([RoleMetrics.model_validate(tracked, from_attributes=True)] * 2)
+    path.write_text(archive.model_dump_json(), encoding="utf8")
     _invoke(monkeypatch, "v1 swe-a swe-b")
     output = capsys.readouterr().out
     assert "签发后首批搜读有记录 4/6 个编号" in output
     assert "CLI 确认下发 2/4 个续读编号" in output
     assert "按编号续读 2 · 同文件行号相交 0 · 同文件其他读取 0" in output
     assert "仅搜索 0 · 其他读取 0 · 全部失败 0 · 无后续搜读 2" in output
-    saved.is_evaluation = False
+    archive.request_id = "b" * 32
+    path.write_text(archive.model_dump_json(), encoding="utf8")
     with pytest.raises(SystemExit):
         _invoke(monkeypatch, "v1 swe-a")
     assert not capsys.readouterr().out
@@ -239,3 +247,104 @@ def test_incompatible_reports(
         _invoke(monkeypatch, "v1 swe-a --group v2 swe-b")
     captured = capsys.readouterr()
     assert not captured.out and "internal-private" not in captured.err
+
+
+def test_failed_cost_excludes_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(tmp_path, "a")
+    _write(tmp_path, "b", 60)
+    folder = tmp_path / "swe-b"
+    report = folder / "report.json"
+    obj = json.loads(report.read_bytes())
+    result = obj["cases"][0]["platform"]
+    result.update(status="error", fixed=None, retained=None)
+    report.write_text(json.dumps(obj), encoding="utf8")
+    _invoke(monkeypatch, "v1 swe-a swe-b")
+    output = capsys.readouterr().out
+    assert "失败总 Token合计 63" in output and "|总 Token|1|33.000|—|" in output
+    obj["cases"][0]["platform"] = None
+    report.rename(folder / "dataset.json")
+    (folder / "dataset.json").write_text(json.dumps(obj), encoding="utf8")
+    dest = folder / f"{_TASK.id}-platform"
+    dest.mkdir()
+    receipt = dest / "receipt.json"
+    receipt.write_text(json.dumps(result), encoding="utf8")
+    _invoke(monkeypatch, "v1 swe-b")
+    assert "失败总 Token合计 63" in capsys.readouterr().out
+    result["patch_sha256"] = "a" * 64
+    receipt.write_text(json.dumps(result), encoding="utf8")
+    with pytest.raises(SystemExit):
+        _invoke(monkeypatch, "v1 swe-b")
+
+
+@pytest.mark.parametrize("change", ["build", "mode", "policy", "missing"])
+def test_mixed_conditions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    for key in ("a", "b"):
+        _write(tmp_path, key)
+        folder = tmp_path / f"swe-{key}"
+        dest = folder / f"{_TASK.id}-platform"
+        dest.mkdir()
+        if key == "b" and change == "missing":
+            continue
+        archive = TrialMetrics.start(
+            folder,
+            _TASK.id,
+            "fork" if change == "mode" and key == "b" else "standard",
+            change == "policy" and key == "b",
+        )
+        archive.request_id = key * 32
+        archive.build = key * 16 if change == "build" else None
+        (dest / "metrics.json").write_text(archive.model_dump_json(), encoding="utf8")
+    with pytest.raises(SystemExit):
+        _invoke(monkeypatch, "v1 swe-a swe-b")
+
+
+@pytest.mark.parametrize("runtime", [True, False])
+def test_policy_by_case_with_unpublished_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    runtime: bool,
+) -> None:
+    for key in ("a", "b"):
+        _write(tmp_path, key)
+        folder = tmp_path / f"swe-{key}"
+        report = folder / "report.json"
+        obj = json.loads(report.read_bytes())
+        result = obj["cases"][0]["platform"]
+        obj["cases"][0]["platform"] = None
+        report.rename(folder / "dataset.json")
+        (folder / "dataset.json").write_text(json.dumps(obj), encoding="utf8")
+        dest = folder / f"{_TASK.id}-platform"
+        dest.mkdir()
+        archive = TrialMetrics.start(folder, _TASK.id, "standard", runtime)
+        archive.request_id = key * 32
+        (dest / "metrics.json").write_text(archive.model_dump_json(), encoding="utf8")
+        if key == "a":
+            cases = (_TASK.id + "," if runtime else "") + TASKS[1].id
+            obj["model"] = f"runtime[{cases}] / base=fixture"
+            obj["cases"][0]["platform"] = result
+            report.write_text(json.dumps(obj), encoding="utf8")
+        else:
+            result.update(status="error", fixed=None, retained=None, runtime_policy=runtime)
+            (dest / "receipt.json").write_text(json.dumps(result), encoding="utf8")
+    _invoke(monkeypatch, "v1 swe-a swe-b")
+    assert "失败总 Token合计 33" in capsys.readouterr().out
+
+
+def test_pending_continuation_not_counted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write(tmp_path, "a")
+    folder = tmp_path / "swe-a"
+    report = folder / "report.json"
+    obj = json.loads(report.read_bytes())
+    result = obj["cases"][0]["platform"]
+    result.update(status="blocked", fixed=None, retained=None)
+    report.write_text(json.dumps(obj), encoding="utf8")
+    dest = folder / f"{_TASK.id}-platform"
+    (dest / "continuation").mkdir(parents=True)
+    (dest / "receipt.json").write_text(json.dumps(result), encoding="utf8")
+    result.update(status="error", patch_sha256="a" * 64)
+    (dest / "continuation" / "receipt.json").write_text(json.dumps(result), encoding="utf8")
+    with pytest.raises(SystemExit):
+        _invoke(monkeypatch, "v1 swe-a")
