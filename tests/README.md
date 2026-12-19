@@ -8,7 +8,7 @@
 
 [数据库测试](test_qdrant_store.py)使用 Qdrant 内存集合、临时磁盘及 LangChain 模拟嵌入，无需服务或密钥。
 
-`JOBPILOT_CACHE_PROBE=1` 启用[回环测试](test_swe_cache.py)，核对前缀、键、预热分叉、续接用量、工具正文和长验证等待，不测真实命中。
+`JOBPILOT_CACHE_PROBE=1` 启用[CLI 回环](test_swe_cache.py)。`-k matched_fork_warmup` 复用模拟端，同配置核对冷组中断提示与热组确认问答，不测真实收益。
 
 [工具](../workbench/workflow/README.md#固定组合与复用边界)离线回归用 `uv run --locked pytest tests -k tool`。
 

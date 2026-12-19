@@ -12,6 +12,7 @@ import subprocess
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
+from functools import partial
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -74,7 +75,7 @@ def _digest(value: object) -> bytes:
     return sha256(json.dumps(value).encode()).digest()
 
 
-def _summarize(body: dict[str, Any]) -> dict[str, bytes]:
+def _summarize(body: dict[str, Any], *, fork_home: Path | None = None) -> dict[str, bytes]:
     # 不保留凭据、文本、工具参数、缓存键或线程号。只比较同一批内的差异。
     items = body["input"]
     schema = body["text"]["format"].get("schema", {})
@@ -83,6 +84,7 @@ def _summarize(body: dict[str, Any]) -> dict[str, bytes]:
     declarations = json.dumps(items[0]["tools"])
     groups = {
         "key": body["prompt_cache_key"],
+        "instructions": body.get("instructions"),
         "format": body["text"]["format"],
         "tools": items[0]["tools"],
         "settings": [body["model"], body["reasoning"], body["parallel_tool_calls"]],
@@ -96,7 +98,14 @@ def _summarize(body: dict[str, Any]) -> dict[str, bytes]:
             continue
         if item["role"] not in ("user", "developer", "assistant"):
             raise ValueError("未识别的消息角色")
-        groups[f"{item['role']}_{index}"] = item["content"]
+        content = item["content"]
+        if fork_home and item["role"] in ("developer", "user"):
+            # CLI 会把临时目录写入权限说明。只替换本组的准确路径，保留其余权限和顺序。
+            for path in (str(fork_home), fork_home.as_posix()):
+                content = [
+                    dict(part, text=part["text"].replace(path, "<fork-home>")) for part in content
+                ]
+        groups[f"{item['role']}_{index}"] = content
     return {k: _digest(v) for k, v in groups.items()}
 
 
@@ -137,6 +146,15 @@ def test_summarize_ignores_metadata_and_preserves_tool_order() -> None:
     sample = _summarize(body)
     assert "secret" not in repr(sample)
     assert _summarize(dict(body, client_metadata={"trace": "secret"})) == sample
+    assert _summarize(dict(body, instructions="changed")) != sample
+
+    def permission(home: Path, mode: str) -> dict[str, bytes]:
+        content = [{"type": "input_text", "text": f"{home.as_posix()} {mode}"}]
+        items = [{"tools": tools}, {"role": "developer", "content": content}]
+        return _summarize(dict(body, input=items), fork_home=home)
+
+    assert permission(Path("cold"), "read") == permission(Path("warm"), "read")
+    assert permission(Path("cold"), "read") != permission(Path("warm"), "write")
     tools.reverse()
     assert _summarize(body)["tools"] != sample["tools"]
     with pytest.raises(ValueError, match="未识别"):
@@ -170,6 +188,19 @@ def _probe_env(home: Path) -> dict[str, str]:
     return env
 
 
+def _check_fork_permissions(session: _Session, role: Role, write: bool) -> None:
+    assert session.can_write is write
+    assert session.tools == tool_specs(write, role)
+    assert ("find_symbol" in session.tool_names) == (role is Role.PROJECT_MANAGER)
+    assert ("git_diff" in session.tool_names) == (role is not Role.PROJECT_MANAGER)
+    args = {"action": "run_tests", "args": {"path": ["tests/test_sample.py"]}}
+    if write:
+        assert resolve_fork_tool("role_action", args, session.tool_names)[0] == "run_tests"
+    else:
+        with pytest.raises(ValueError):
+            resolve_fork_tool("role_action", args, session.tool_names)
+
+
 def _capture(
     server: HTTPServer,
     incoming: Queue[dict[str, bytes]],
@@ -200,13 +231,7 @@ def _capture(
         swe_driver.prepare_fork(session, warning_seconds=10, timeout=15)
         assert session.history_path is not None
         histories.add(session.history_path)
-        # 按真分支的动作名单测试，模拟端不下发命令或执行工具。
-        args = {"action": "run_tests", "args": {"path": ["tests/test_sample.py"]}}
-        if write:
-            assert resolve_fork_tool("role_action", args, session.tool_names)[0] == "run_tests"
-        else:
-            with pytest.raises(ValueError):
-                resolve_fork_tool("role_action", args, session.tool_names)
+        _check_fork_permissions(session, role, write)
     with subprocess.Popen(
         session.args,
         cwd=root,
@@ -286,7 +311,7 @@ def _stream_reply(index: int, program: str = "") -> bytes:
 
 @contextmanager
 def _serve_probe(
-    *, replies_count: int = 0, programs: tuple[str, ...] = ()
+    *, replies_count: int = 0, programs: tuple[str, ...] = (), reply_indices: tuple[int, ...] = ()
 ) -> Iterator[tuple[HTTPServer, Queue[dict[str, bytes]]]]:
     if os.getenv("JOBPILOT_CACHE_PROBE") != "1":
         pytest.skip("需显式开启本机 CLI 对照")
@@ -294,7 +319,7 @@ def _serve_probe(
     replies = (
         (_stream_reply(i, program) for i, program in enumerate(programs))
         if programs
-        else map(_stream_reply, range(replies_count))
+        else map(_stream_reply, reply_indices or range(replies_count))
     )
 
     class Handler(BaseHTTPRequestHandler):
@@ -727,6 +752,141 @@ def test_workbench_warm_fork_preserves_parent_and_counts_only_new_tokens(tmp_pat
         assert counts == [5000] + [5100] * 5
     assert not swe_driver.warm_fork_enabled()
     assert not list((tmp_path / "JobPilot").iterdir())
+
+
+def _user_marker(text: str) -> bytes:
+    return _digest([{"type": "input_text", "text": text}])
+
+
+def _fork_messages(data: dict[str, bytes]) -> list[tuple[str, bytes]]:
+    return [
+        (key.split("_")[0], value)
+        for key, value in data.items()
+        if key.startswith(("user_", "developer_", "assistant_", "tools_"))
+    ]
+
+
+def _check_fork_pair(
+    cold: dict[str, bytes], warm: dict[str, bytes], parent: dict[str, bytes], shared: str
+) -> None:
+    assert cold["key"] != warm["key"] == parent["key"] == parent["header"]
+    for key in ("settings", "instructions", "tools"):
+        assert cold[key] == warm[key] == parent[key], key
+    assert cold["format"] == warm["format"]
+    assert cold["allowed"] == warm["allowed"]
+    prefix = _fork_messages(parent)
+    assert prefix[-2:] == [
+        ("user", _user_marker(shared)),
+        ("user", _user_marker(fork_warmup._CONFIRM)),
+    ]
+    # CLI 0.179.0-alpha.5.1 分叉未完成的注入历史时会插入一条 <turn_aborted>。
+    # 固定整条 developer 消息的摘要，不能忽略其他通知或沙箱变化。
+    aborted = bytes.fromhex("b426ea28e2d19d9b03dfc8d99b8e00199a6eda599cb4c1c2f1fb83e8dc872901")
+    ack = _digest([{"type": "output_text", "text": '{"ack":true}'}])
+    before, after = _fork_messages(cold), _fork_messages(warm)
+    assert before[: len(prefix)] == [*prefix[:-1], ("developer", aborted)]
+    assert after == [*prefix, ("assistant", ack), *before[len(prefix) :]]
+
+
+def test_matched_fork_warmup(tmp_path: Path) -> None:
+    """只切换公共确认轮。固定实际传输的角色契约和工具，不使用默认冷分叉提示。"""
+    shared = "shared instructions"
+    profiles = (
+        (Role.PROJECT_MANAGER, "document", False),
+        (Role.BACKEND_DEVELOPER, "task", True),
+        (Role.TEST_ENGINEER, "test", True),
+        (Role.CODE_REVIEWER, "review", False),
+    )
+    # 两组同角色收到同一合成回执。第 0 条只给预热确认。
+    replies = (1, 2, 3, 4)
+    children: set[bytes] = set()
+    parents: set[bytes] = set()
+    cold: dict[Role, dict[str, bytes]] = {}
+    private_markers: set[bytes] = set()
+    with (
+        _serve_probe(reply_indices=(*replies, 0, *replies)) as (server, incoming),
+        patch.object(swe_driver, "gettempdir", return_value=str(tmp_path)),
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(fork_warmup, "is_request_tracked", return_value=True),
+        patch.object(swe_driver, "get_request_id", return_value="a" * 32),
+        patch.object(fork_warmup, "log_event"),
+        patch.object(swe_driver, "_exchange", wraps=swe_driver._exchange) as exchange,
+    ):
+        for warm in (False, True):
+            with (
+                measure_trial() as meters,
+                swe_driver.fork_session(warm=warm) as home,
+                patch(__name__ + "._summarize", partial(_summarize, fork_home=home)),
+            ):
+                env = _probe_env(home)
+                if warm:
+                    root, command = _probe_command(server, False)
+                    fork_warmup.warm_workbench(
+                        command, root, env, shared, root_chars=4, instruction_chars=5, timeout=15
+                    )
+                    parent = incoming.get_nowait()
+                for role, phase, write in profiles:
+                    private, schema = build_role_contract(
+                        role,
+                        phase,
+                        can_write=write,
+                        standard_tools=True,
+                        fork=True,
+                        warm=True,
+                        single_development=True,
+                    )
+                    path = home / "schema.json"
+                    path.write_text(schema, encoding="utf8")
+                    root, command = _probe_command(server, write)
+                    if not warm:
+                        command[-1:-1] = swe_driver._WARM_TOOL_FLAGS
+                    prompt = shared + private
+                    swe_driver.run_metered(
+                        [*command[:-1], "--output-schema", str(path), "-"],
+                        cwd=root,
+                        env=env,
+                        events=CodexEvents(role),
+                        prompt=prompt.encode(),
+                        shared=shared,
+                        standard_tools=True,
+                        warning_seconds=10,
+                        timeout=20,
+                        meter=start_meter(role.value, prompt),
+                    )
+                    session: _Session = exchange.call_args.args[1]
+                    _check_fork_permissions(session, role, write)
+                    data = incoming.get_nowait()
+                    data["allowed"] = _digest(sorted(session.tool_names))
+                    assert data["key"] == data["header"] == _digest(session.parent_id)
+                    parents.add(data["key"])
+                    children.add(_digest(session.thread_id))
+                    assert data["has_shell"] == _digest(False)
+                    assert data["has_action"] == data["has_patch"] == _digest(True)
+                    messages = _fork_messages(data)
+                    marker = _user_marker(private)
+                    assert messages[-1] == ("user", marker)
+                    private_markers.add(marker)
+                    assert messages.count(("user", _user_marker(shared))) == 1
+                    assert all(kind != "tools" for kind, _ in messages)
+                    if not warm:
+                        cold[role] = data
+                        assert all(kind != "assistant" for kind, _ in messages)
+                    else:
+                        _check_fork_pair(cold[role], data, parent, shared)
+                    assert incoming.empty()
+                roles = [role.value for role, _, _ in profiles]
+                assert [m.role for m in meters] == (["warmup"] if warm else []) + roles
+                expected = [(5100, 4900, 5)] + [(5100, 0, 5)] * 3
+                if warm:
+                    expected.insert(0, (5000, 0, 5))
+                assert all(m.context_tokens is not None and len(m.samples) == 1 for m in meters)
+                assert [m.samples[0][2:] for m in meters] == expected
+                assert len(parents) == 1 + int(warm)
+            assert not home.exists()
+    assert len(children) == 2 * len(profiles) and children.isdisjoint(parents)
+    assert len(private_markers) == len(profiles)
+    for snapshot in cold.values():
+        assert sum(value in private_markers for _, value in _fork_messages(snapshot)) == 1
 
 
 def test_cli_cache_fields(
