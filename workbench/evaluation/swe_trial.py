@@ -32,6 +32,7 @@ from workbench.monitor.backend.event_feed import iter_history
 from workbench.monitor.backend.swe_api import CacheCall, Outcome, Stage, ToolCounts
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.retrieval_scope import public_task_scope
+from workbench.tools.tool_cache import measure_overlap
 from workbench.workflow.delivery import delivery_gap
 from workbench.workflow.entry import ChatRequest, _run_development, run_development
 from workbench.workflow.intent import RouteResult
@@ -333,12 +334,17 @@ def attempt(
             metrics = TrialMetrics.start(
                 dest.parent.parent if resume_access else dest.parent, task.id, mode, runtime_policy
             )
-        with measure_trial() as meters:
+        with (
+            measure_trial() as meters,
+            measure_overlap() if metrics and not resume_access else nullcontext() as sample,
+        ):
             options = {"warm": warm_fork}
             if code_map:
                 options["code_map"] = True
             with fork_session(**options) if fork or warm_fork else nullcontext():
                 outcome = _collect(task, base, model, arm, dest, resume_access, result, metrics)
+            if sample is not None and metrics:
+                metrics.intervals = sample.snapshot()
             if resume_access is None:
                 _record_stages(result, meters, dest)
             return outcome

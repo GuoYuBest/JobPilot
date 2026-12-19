@@ -92,3 +92,5 @@ LangChain 的提示缓存不管理角色权限和源码变化。[工具宿主](.
 - 仅在 CLI 正常退出、未报告 `turn.failed` 且读到本次独立结果文件中的非空答复后，才用 `ContextStore.record_usage` 关联本次选用的 `summary_id`。直接复用 langchain-core 1.9.5 的 `CallbackManagerForLLMRun.run_id` 作为调用编号，无回调管理器时才生成 UUID。多次调用同一版本各记一次，可用[双向查询](#上下文存储与追溯)核对。调用有答复不代表结构化回执合格、执行成功或任务已交付。
 - LangChain 生命周期回调继续统计运行耗时。回调无法独立确认 CLI 失败事件、答复文件和所用版本，因此在适配器确认答复后登记。未发送、调用失败、超时、丢失答复或空答复均不登记。写入无法确认时停止，可能已有工作区改动，须按原编号核实，禁止自动重试。开发日志及监测事件只展示固定的摘要保存提示，不提供摘要正文或来源。
 - 预算或来源不满足要求时，[路由器](../workflow/intent/README.md#结果与边界)返回 `error` 和固定原因。验证见[模拟 CLI 测试](../../tests/test_development.py)，包含契约使输入恰好达到预算及超出 1 个估算 Token、只读摘要、取消、异常停机及多阶段追溯。
+
+[角色选材](context_compression.py)先保留任务、规则、历史和输出契约。复用 LangChain 的 get_buffer_string、count_tokens_approximately 按 XML 转义后的完整输入计量。优先容纳整批本轮变动，再按剩余额度检索定位，超限仅放弃可选材料。历史压缩后的输入不预读，不用摘要替换本轮任务。

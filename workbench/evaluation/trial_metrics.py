@@ -10,7 +10,7 @@ from backend.config import get_development_settings
 from workbench.monitor.backend.json_body import parse_unique_json
 from workbench.tools.continuation import ReadFollowup
 from workbench.tools.file_snapshot import read_snapshot
-from workbench.tools.tool_cache import ReadQuality, ReadRecovery, ToolTimings
+from workbench.tools.tool_cache import ReadOverlap, ReadQuality, ReadRecovery, ToolTimings
 from workbench.workflow.entry import development_build_id
 
 type Mode = Literal["standard", "fork", "warm", "code_map", "resume"]
@@ -79,6 +79,7 @@ class TrialMetrics(_Record):
     build: str | None = Field(pattern=r"^[a-f0-9]{16}$")
     conditions: Conditions
     runs: list[RoleMetrics]
+    intervals: ReadOverlap | None = None
 
     @classmethod
     def start(cls, folder: Path, case: str, mode: Mode, runtime: bool) -> Self:

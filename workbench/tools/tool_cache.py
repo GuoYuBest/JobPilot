@@ -99,6 +99,75 @@ class ReadQuality(_Counters):
         return self
 
 
+class ReadOverlap(_Counters):
+    """SWE 中可核实的行区间读取总行数、重合行数及其中跨角色重合行数。"""
+
+    lines: NonNegativeInt = 0
+    overlap: NonNegativeInt = 0
+    cross_role: NonNegativeInt = 0
+
+    @model_validator(mode="after")
+    def check_totals(self) -> Self:
+        if not self.cross_role <= self.overlap <= self.lines:
+            raise ValueError("读取区间重合计数不一致")
+        return self
+
+
+type ReadRange = tuple[bytes, range]
+
+
+class _OverlapSample:
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._seen: dict[tuple[bytes, int], set[str]] = {}
+        self._ranges: dict[tuple[bytes, str], list[ReadRange]] = {}
+        self._lines = self._overlap = self._cross_role = 0
+
+    def record(
+        self, key: bytes, content: str, ranges: list[ReadRange] | None, role: str | None, count: int
+    ) -> None:
+        with self._lock:
+            # 原回执对象直接命中时，只复用同一查询、同一内容指纹已核实的区间。
+            if ranges is None:
+                ranges = self._ranges.get((key, content), [])
+            else:
+                self._ranges[key, content] = ranges
+            for version, numbers in ranges:
+                for number in numbers:
+                    line = version, number
+                    self._lines += count
+                    self._overlap += count if line in self._seen else count - 1
+                    roles = self._seen.setdefault(line, set())
+                    if role is not None:
+                        if roles - {role}:
+                            self._cross_role += count
+                        roles.add(role)
+
+    def snapshot(self) -> ReadOverlap:
+        with self._lock:
+            return ReadOverlap(
+                lines=self._lines, overlap=self._overlap, cross_role=self._cross_role
+            )
+
+
+_overlap: ContextVar[_OverlapSample | None] = ContextVar("swe_read_overlap", default=None)
+
+
+@contextmanager
+def measure_overlap() -> Iterator[_OverlapSample]:
+    """仅在本轮评测内保留文件版本摘要与已核对行号。"""
+    sample = _OverlapSample()
+    token = _overlap.set(sample)
+    try:
+        yield sample
+    finally:
+        _overlap.reset(token)
+
+
+def current_overlap() -> _OverlapSample | None:
+    return _overlap.get()
+
+
 class ReadRecovery(_Counters):
     """按段记截断原因，按请求记录成功续读、未补齐的区间和回执规模。"""
 

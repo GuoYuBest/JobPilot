@@ -461,6 +461,12 @@ class _Stage:
 _stage: ContextVar[_Stage | None] = ContextVar("jobpilot_stage_evidence", default=None)
 
 
+def current_role() -> Role | None:
+    """只读取宿主为本次调用绑定的角色，不授予工具权限。"""
+    stage = _stage.get()
+    return stage.role if stage is not None and not stage.closed else None
+
+
 @contextmanager
 def collect_evidence(
     role: Role | None = None, *, development: tuple[VerificationEvidence, ...] = ()

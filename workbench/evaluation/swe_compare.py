@@ -147,6 +147,19 @@ def _reads(samples: list[_Sample]) -> list[str]:
         f"搜读质量有记录 {quality_n}/{len(samples)} 轮，续读明细有记录 "
         f"{recovery_n}/{len(samples)} 轮。仅汇总已记录的角色。"
     ]
+    intervals = [
+        sample.archive.intervals
+        for sample in samples
+        if sample.archive and sample.archive.intervals
+    ]
+    if intervals:
+        total_lines = sum(item.lines for item in intervals)
+        overlap = sum(item.overlap for item in intervals)
+        cross = sum(item.cross_role for item in intervals)
+        lines.append(
+            f"显式行区间有记录 {len(intervals)}/{len(samples)} 轮，"
+            f"完整返回 {total_lines} 行，重复 {overlap} 行，其中跨角色 {cross} 行。"
+        )
     if quality:
         counts = Counter[str]()
         for q in quality:

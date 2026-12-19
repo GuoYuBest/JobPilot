@@ -38,6 +38,7 @@ from workbench.context.context_compression import (
     ContextCompressionError,
     PreparedContext,
     estimate_tokens,
+    fit_role_material,
     prepare_context,
 )
 from workbench.context.context_session import ContextPersistenceError
@@ -622,32 +623,28 @@ class CodexChatModel(BaseChatModel):
             _check_cancellation(request_id)
         excerpt_chars = 0
         if standard_tools and summary_id is None and original_system is not None:
-            # 资料只进入本次 CLI 的非共享区。不持久化、不送摘要，也不以片段触发压缩。
-            excerpt = build_source_context(
-                root, phase, locations=config.get("jobpilot_location_items", ()), role=role
+            fitted = fit_role_material(
+                messages,
+                prefix=prefix,
+                prompt=prompt,
+                schema=schema_text,
+                budget=self.settings.context.budget_tokens,
+                from_original=not self.settings.context.enabled,
+                changes=lambda room: read_changes(
+                    executable, root, request_id, role, phase, limit=room
+                ),
+                sources=lambda room: build_source_context(
+                    root,
+                    phase,
+                    locations=config.get("jobpilot_location_items", ()),
+                    role=role,
+                    limit=room,
+                ),
             )
-            # 关闭预算时，prompt 刚由同一组消息直接生成，无需再次序列化。
-            if not self.settings.context.enabled or prompt == prefix + get_buffer_string(
-                messages, format="xml"
-            ):
-                changes = read_changes(executable, root, request_id, role, phase)
-                # 完整批次优先；放不下时仍保留原来的定位，不裁掉任务、规则或回执。
-                for material in (
-                    ("\n".join(filter(None, (excerpt, changes))), excerpt)
-                    if changes
-                    else (excerpt,)
-                ):
-                    if not material:
-                        continue
-                    augmented = [*messages[:2], AIMessage(content=material), *messages[2:]]
-                    candidate = prefix + get_buffer_string(augmented, format="xml")
-                    tokens = estimate_tokens(candidate + schema_text)
-                    if tokens <= self.settings.context.budget_tokens:
-                        prompt = candidate
-                        excerpt_chars = len(material)
-                        if self.settings.context.enabled:
-                            metadata["estimated_input_tokens"] = tokens
-                        break
+            if fitted:
+                prompt, excerpt_chars, tokens = fitted
+                if self.settings.context.enabled:
+                    metadata["estimated_input_tokens"] = tokens
         if shared and not prompt.startswith(shared):
             raise ContextCompressionError("公共资料与最终输入不符")
         if role is not None and original_system is not None:

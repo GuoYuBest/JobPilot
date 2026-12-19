@@ -59,7 +59,8 @@ def test_read_changes_once_per_role(tmp_path: Path, role: Role, phase: str) -> N
             "fake", tmp_path, request_id, Role.PROJECT_MANAGER, "document"
         )
         material = role_reads.read_changes("fake", tmp_path, request_id, role, phase)
-        assert "price = 12" in material and "test_cart()" in material and "# other" not in material
+        assert "price = 12" in material and "# other" not in material
+        assert ("test_cart()" in material) == (role is Role.TEST_ENGINEER)
         assert "test_cart" not in str(log.call_args)
         assert not role_reads.read_changes("fake", tmp_path, request_id, role, phase)
         sandbox.assert_called_once()
@@ -134,3 +135,60 @@ def test_unconfirmed_initial_read_stops(tmp_path: Path, failure: str) -> None:
     ):
         role_reads.read_changes("fake", tmp_path, request_id, role, "test")
     assert batch.call_count == int(failure not in ("untracked", "cancel"))
+
+
+def test_no_read_when_change_header_cannot_fit(tmp_path: Path) -> None:
+    with (
+        request_context() as rid,
+        collect_evidence(Role.TEST_ENGINEER, development=(_PROOF,)),
+        patch.object(role_reads, "check_cancellation"),
+        patch.object(role_reads, "is_request_tracked", return_value=True),
+        patch.object(role_reads, "can_plan_reads", return_value=True),
+        patch.object(agent_tools, "call_read_batch") as call,
+    ):
+        assert not role_reads.read_changes(
+            "fake", tmp_path, rid, Role.TEST_ENGINEER, "test", limit=20
+        )
+        call.assert_not_called()
+
+
+def test_context_priority_and_xml_budget() -> None:
+    from unittest.mock import Mock
+
+    from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, get_buffer_string
+
+    from workbench.context.context_compression import estimate_tokens, fit_role_material
+
+    messages: list[BaseMessage] = [
+        SystemMessage(content="项目"),
+        SystemMessage(content="权限"),
+        HumanMessage(content="目标"),
+    ]
+    prompt = "前缀" + get_buffer_string(messages, format="xml")
+    schema = "回执" * 100
+    changes = Mock(return_value="变动<&")
+    sources = Mock(return_value="定位" * 100)
+
+    def select(room: int, text: str = prompt) -> tuple[str, int, int] | None:
+        return fit_role_material(
+            messages,
+            prompt=text,
+            prefix="前缀",
+            schema=schema,
+            budget=estimate_tokens(prompt + schema) + room,
+            changes=changes,
+            sources=sources,
+        )
+
+    assert select(0) is None and select(1000, "压缩后的输入") is None
+    changes.assert_not_called()
+    sources.assert_not_called()
+    fitted = select(80)
+    assert fitted and "变动&lt;&amp;" in fitted[0] and "定位" not in fitted[0]
+    assert fitted[2] == estimate_tokens(fitted[0] + schema)
+    assert select(fitted[2] - estimate_tokens(prompt + schema)) == fitted
+    assert select(fitted[2] - estimate_tokens(prompt + schema) - 1) is None
+    changes.return_value = "变动" * 200
+    sources.return_value = "定位"
+    result = select(80)
+    assert result and "定位" in result[0] and "变动" not in result[0]

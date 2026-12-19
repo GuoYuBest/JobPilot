@@ -12,6 +12,7 @@ import pytest
 from workbench.agents import Role
 from workbench.retrieval.code_index import parse_symbols
 from workbench.tools import agent_tools, source_tools, tool_cache, tool_scope
+from workbench.tools.execution_evidence import collect_evidence
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.tool_reply import parse_replies
 
@@ -286,6 +287,71 @@ def test_full_cache_replaces_oldest_entry_and_its_batch(repo: Path) -> None:
         assert _batch(repo, "README.md") is latest
         assert oldest not in cache and oldest not in cache.batches
         assert len(cache) == 64 and len(cache.batches) == 1
+
+
+def test_overlap_uses_actual_ranges_and_verified_replays(repo: Path) -> None:
+    path = repo / "README.md"
+    path.write_text("one\ntwo\nthree\nfour\nfive\nsix\n", encoding="utf8")
+    with (
+        tool_cache.measure_overlap() as sample,
+        tool_cache.tool_session(),
+        patch.object(agent_tools, "_sandbox", side_effect=_worker),
+    ):
+        with collect_evidence(Role.BACKEND_DEVELOPER):
+            _batch(repo, "README.md:1-3")
+            _batch(repo, "README.md:3-5")
+            _batch(repo, "README.md:2-4")  # 由两份缓存重组。
+        assert sample.snapshot() == tool_cache.ReadOverlap(lines=9, overlap=4)
+        with collect_evidence(Role.TEST_ENGINEER):
+            _batch(repo, "./README.md:2-4")
+            _batch(repo, "README.md:4-99")  # 文件只有六行。
+        assert sample.snapshot() == tool_cache.ReadOverlap(lines=15, overlap=9, cross_role=5)
+        with collect_evidence(Role.CODE_REVIEWER):
+            _batch(repo, "README.md:1-3")
+            path.write_text("one\ntwo\nthree\nfour\nfive\nchanged\n", encoding="utf8")
+            _batch(repo, "README.md:1-3")  # 目标三行相同，整个文件已换版。
+        assert tool_cache.read_counts() == (3, 7)
+    assert sample.snapshot().model_dump() == {"lines": 21, "overlap": 12, "cross_role": 8}
+    assert tool_cache.current_overlap() is None
+
+
+def test_overlap_ignores_unverified_or_implicit_ranges(repo: Path) -> None:
+    with (
+        tool_cache.measure_overlap() as sample,
+        tool_cache.tool_session(),
+        patch.object(agent_tools, "_sandbox", side_effect=_worker),
+    ):
+        _batch(repo, "backend/sample.py:Item", "README.md")
+        _batch(repo, "backend/sample.py:1-2", "backend/sample.py:1-1")  # 折叠为引用。
+        _batch(repo, "README.md:1-1", "missing.py:1-2")
+        _batch(repo, "README.md:2-3")
+        (repo / "README.md").write_text("long line" * 1000 + "\nend", encoding="utf8")
+        _batch(repo, "README.md:1-2")
+        assert sample.snapshot() == tool_cache.ReadOverlap()
+        query = ("read_batch", {"items": ["backend/sample.py:1-2"]})
+        agent_tools.call_read_batch("codex", repo, [query, query])
+        with collect_evidence(Role.TEST_ENGINEER):
+            _batch(repo, "backend/sample.py:1-2")
+        # 未绑定角色的调用保留区间统计，不能推定为另一角色。
+        assert sample.snapshot() == tool_cache.ReadOverlap(lines=6, overlap=4)
+        with pytest.raises(ValueError):
+            tool_cache.ReadOverlap(lines=2, overlap=1, cross_role=2)
+
+
+def test_overlap_separates_identical_files_and_rejects_missing_rows(repo: Path) -> None:
+    (repo / "backend/other.py").write_bytes((repo / "backend/sample.py").read_bytes())
+    with (
+        tool_cache.measure_overlap() as sample,
+        tool_cache.tool_session(),
+        patch.object(agent_tools, "_sandbox", side_effect=_worker),
+    ):
+        with collect_evidence(Role.TEST_ENGINEER):
+            _batch(repo, "backend/sample.py:1-2")
+        with collect_evidence(Role.CODE_REVIEWER):
+            _batch(repo, "backend/other.py:1-2")
+        assert sample.snapshot() == tool_cache.ReadOverlap(lines=4)
+    invalid = tool_cache.Part("a" * 64, ("backend/sample.py", ":", "1-3"), "1: one\n3: three")
+    assert source_tools.verified_ranges(repo, [invalid]) == []
 
 
 def test_join_only_fully_covered_intervals_of_the_same_snapshot(repo: Path) -> None:

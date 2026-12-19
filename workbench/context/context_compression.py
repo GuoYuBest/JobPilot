@@ -1,6 +1,6 @@
 """为一次开发模型调用准备有预算和原文依据的输入，不持有执行权限。"""
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 from uuid import uuid4
@@ -74,6 +74,48 @@ def estimate_tokens(text: str) -> int:
 def _count_body(text: str) -> int:
     # 摘要正文在 XML 中会转义，角色和边界已计入固定开销。
     return estimate_tokens(escape(text)) - estimate_tokens("")
+
+
+def fit_role_material(
+    messages: list[BaseMessage],
+    *,
+    prefix: str,
+    prompt: str,
+    schema: str,
+    budget: int,
+    changes: Callable[[int], str],
+    sources: Callable[[int], str],
+    from_original: bool = False,
+) -> tuple[str, int, int] | None:
+    """只在原始消息中插入可选材料，先为任务、权限和回执留出预算。"""
+    if not from_original and prompt != prefix + get_buffer_string(messages, format="xml"):
+        return None
+
+    def render(material: str) -> str:
+        augmented = [*messages[:2], AIMessage(content=material), *messages[2:]]
+        return prefix + get_buffer_string(augmented, format="xml")
+
+    # 空消息的边界和换行由同一个 XML 序列化器给出，不重复渲染整个对话。
+    wrapper = get_buffer_string([AIMessage(content="")], format="xml") + "\n"
+    room = budget - estimate_tokens(prompt + schema + wrapper)
+    if room <= 0:
+        return None
+    # 变动资料限完整批次，不裁掉分页编号或失败状态。源代码定位只使用剩余额度。
+    change = changes(room)
+    size = _count_body(change)
+    if size > room:
+        change = ""
+        size = 0
+    remaining = room - size - int(bool(change))
+    excerpt = sources(remaining) if remaining > 0 else ""
+    combined = "\n".join(filter(None, (excerpt, change)))
+    for material in dict.fromkeys((combined, change, excerpt)):
+        if material:
+            candidate = render(material)
+            tokens = estimate_tokens(candidate + schema)
+            if tokens <= budget:
+                return candidate, len(material), tokens
+    return None
 
 
 def _reference(text: str) -> AIMessage:

@@ -10,7 +10,7 @@ from workbench.agents import Role
 from workbench.evaluation import swe_compare
 from workbench.evaluation.swe_dataset import TASKS
 from workbench.evaluation.trial_metrics import RoleMetrics, TrialMetrics
-from workbench.tools.tool_cache import ReadQuality, ReadRecovery, ReadStats
+from workbench.tools.tool_cache import ReadOverlap, ReadQuality, ReadRecovery, ReadStats
 from workbench.workflow import task_store
 from workbench.workflow.intent.dispatch import DispatchRun
 
@@ -162,11 +162,13 @@ def test_read_denominators(
         archive.request_id = key * 32
         if key == "a":
             archive.runs = [RoleMetrics.model_validate(run, from_attributes=True)]
+            archive.intervals = ReadOverlap(lines=12, overlap=5, cross_role=3)
         dest = folder / f"{_TASK.id}-platform"
         dest.mkdir()
         (dest / "metrics.json").write_text(archive.model_dump_json(), encoding="utf8")
     _invoke(monkeypatch, "v1 swe-a swe-b")
     output = capsys.readouterr().out
+    assert "显式行区间有记录 1/2 轮，完整返回 12 行，重复 5 行，其中跨角色 3 行" in output
     assert "搜读质量有记录 1/2" in output and "续读明细有记录 1/2" in output
     assert "截断 1/4（25.00%）" in output and "续读成功 2/2（100.00%）" in output
     assert "单段 1、批次 1" in output and "返回 200/300 字符" in output

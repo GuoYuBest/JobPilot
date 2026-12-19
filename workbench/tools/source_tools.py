@@ -683,7 +683,42 @@ def _numbered_item(marker: str, selector: str) -> bool:
     return marker == "#" or (marker == ":" and "@" not in selector)
 
 
-def replay_batch(items: list[tool_cache.Selector], parts: list[tool_cache.Part]) -> str | None:
+def verified_ranges(root: Path, parts: list[tool_cache.Part]) -> list[tool_cache.ReadRange]:
+    """仅从完整段的逐行编号核实明确区间，末行超过文件长度时按实际返回计。"""
+    ranges = []
+    for part in parts:
+        path, marker, selector = part.selector
+        if marker != ":" or not (match := _RANGE.fullmatch(selector)):
+            continue
+        start, end = map(int, match.groups())
+        rows = part.text.split("\n")
+        stop = start + len(rows)
+        if 1 <= start <= stop - 1 <= end and all(
+            row.startswith(f"{i}: ") for i, row in enumerate(rows, start)
+        ):
+            version = tool_cache.query_key(root, path, {"digest": part.digest})
+            ranges.append((version, range(start, stop)))
+    return ranges
+
+
+def _complete_parts(sections: Sequence[str | ToolError | _Selection], result: str) -> list[str]:
+    # 源码可能自带分隔标记，不能靠搜索标签反推边界。
+    parts = [s.text for s in sections if isinstance(s, _Selection)]
+    if (
+        all(parts)
+        and sum(map(len, parts)) <= len(result)
+        and result == "\n".join(f"[{i} ok]\n{s}" for i, s in enumerate(parts, 1))
+    ):
+        return parts
+    return []
+
+
+def replay_batch(
+    items: list[tool_cache.Selector],
+    parts: list[tool_cache.Part],
+    *,
+    indexed: list[tool_cache.Part] | None = None,
+) -> str | None:
     """原选项可以重排。新行区间须逐行已知，不能用片段推断文件末尾、标题或符号。"""
     known = {part.selector: part.text for part in parts}
     sections: list[_Selection] = []
@@ -716,7 +751,13 @@ def replay_batch(items: list[tool_cache.Selector], parts: list[tool_cache.Part])
     # 拼接后若需要截断，交由沙箱从同一份完整快照生成缺口和摘要。
     if sum(len(part.text) + len("[1 ok]\n") + 1 for part in sections) - 1 > BATCH_LIMIT:
         return None
-    return format_sections(sections)
+    result = format_sections(sections)
+    if indexed is not None and (texts := _complete_parts(sections, result)):
+        files = {part.selector[0]: part.digest for part in parts}
+        indexed.extend(
+            tool_cache.index_batch(items, texts, [files[path] for path in sorted(files)])
+        )
+    return result
 
 
 def _section_error(exc: ToolError | OSError | UnicodeError) -> ToolError:
@@ -743,13 +784,7 @@ def read_batch(root: Path, items: list[str]) -> str:
     """同批按序读取文件、起止行、Python 符号或 Markdown 章节。保留失败项及成功片段。"""
     sections = _read_sections(root, items, {})
     result = format_sections(sections)
-    # 只记录原样返回的完整段边界。源码可能自带分隔标记，不能靠搜索标签反推边界。
-    parts = [s.text for s in sections if isinstance(s, _Selection)]
-    if (
-        all(parts)
-        and sum(map(len, parts)) <= len(result)
-        and result == "\n".join(f"[{i} ok]\n{s}" for i, s in enumerate(parts, 1))
-    ):
+    if parts := _complete_parts(sections, result):
         tool_cache.observe_batch([len(s) for s in parts])
     return result
 

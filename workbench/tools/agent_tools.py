@@ -27,6 +27,7 @@ from workbench.logger.tool_names import TOOL_SUBTYPES
 
 from . import check_tools, read_worker, source_tools, symbol_context, tool_cache
 from .continuation import Pending, current_reads
+from .execution_evidence import current_role
 from .read_delivery import classify_followups, deliver_read
 from .read_pages import capture_pages, truncate_search
 from .tool_reply import TRUNCATION_MARKER, batch_texts, decode_reply, get_text_limit, parse_replies
@@ -640,6 +641,8 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
     prior_pages: dict[bytes, list[dict[str, Any]]] = {}
     pending: dict[bytes, Pending] = {}
     selectors: dict[bytes, list[tool_cache.Selector]] = {}
+    sample = tool_cache.current_overlap()
+    replayed: dict[bytes, list[tool_cache.Part]] = {}
     for i, (name, arguments) in enumerate(calls):
         try:
             values = _validate(name, arguments, False)
@@ -695,8 +698,11 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
             candidate = tool_cache.batch_candidate(cache, root, selectors[key])
             if candidate and candidate[0] != job.get("stamp"):
                 stamp, parts = candidate
-                text = source_tools.replay_batch(selectors[key], parts)
+                indexed: list[tool_cache.Part] | None = [] if sample else None
+                text = source_tools.replay_batch(selectors[key], parts, indexed=indexed)
                 if text is not None:
+                    if indexed is not None:
+                        replayed[key] = indexed
                     job["stamp"], prior[key] = stamp, _result(text, name=name)
                     prior_pages.pop(key, None)
         jobs[key] = job
@@ -728,6 +734,19 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
                     if key in pending:
                         continue
                     if item.get("reused") is True:
+                        if sample and key in selectors:
+                            ranges = (
+                                source_tools.verified_ranges(root, replayed[key])
+                                if key in replayed
+                                else None
+                            )
+                            sample.record(
+                                key,
+                                jobs[key]["stamp"]["content"],
+                                ranges,
+                                current_role(),
+                                counts[key],
+                            )
                         if key not in cache or cache[key][0] != jobs[key]["stamp"]:
                             cache.remember(key, jobs[key]["stamp"], original)
                             if pages:
@@ -742,6 +761,14 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
                             texts = batch_texts(body, info["lengths"])
                             indexed = tool_cache.index_batch(selectors[key], texts, info["digests"])
                             cache.batches[key] = root, indexed
+                            if sample:
+                                sample.record(
+                                    key,
+                                    item["stamp"]["content"],
+                                    source_tools.verified_ranges(root, indexed),
+                                    current_role(),
+                                    counts[key],
+                                )
                     else:
                         cache.pop(key, None)
                         cache.batches.pop(key, None)

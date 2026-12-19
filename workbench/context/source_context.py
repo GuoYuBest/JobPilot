@@ -312,9 +312,17 @@ def _excerpt(
 
 
 def build_source_context(
-    root: Path, phase: str | None, *, locations: tuple[str, ...] = (), role: Role | None = None
+    root: Path,
+    phase: str | None,
+    *,
+    locations: tuple[str, ...] = (),
+    role: Role | None = None,
+    limit: int = _LIMIT,
 ) -> str:
     """只使用本次定位选中的符号，重新核验清单与文件内容。失败保留原坐标核查路径。"""
+    limit = min(_LIMIT, limit)
+    if limit <= 0:
+        return ""
     candidates, changes = current_source_plan(root, phase)
     preferred = (
         preferred_symbols(locations)
@@ -325,7 +333,7 @@ def build_source_context(
         root,
         phase,
         role,
-        budget=750 if candidates else 1600,
+        budget=min(limit, 750 if candidates else 1600),
         has_candidates=bool(candidates),
         preferred=preferred,
     )
@@ -343,10 +351,15 @@ def build_source_context(
             selected.append(candidate)
     if not selected:
         plan = plan_reads(phase, locations, frozenset(), ())
-        return "\n".join(filter(None, (evidence, plan)))[:_LIMIT]
+        combined = "\n".join(filter(None, (evidence, plan)))
+        if len(combined) <= limit:
+            return combined
+        return evidence if len(evidence) <= limit else ""
     notice = _NOTICE + (_ROLE_FOCUS.get(role, "") if role else "")
     parts = [evidence, notice] if evidence else [notice]
-    remaining = _LIMIT - len("\n".join(parts)) - PLAN_LIMIT - 1
+    remaining = limit - len("\n".join(parts)) - PLAN_LIMIT - 1
+    if remaining <= 0:
+        return evidence if len(evidence) <= limit else ""
     verified: set[str] = set()
     covered: set[str] = set()
     shown: list[str] = []
