@@ -48,10 +48,23 @@ class _PromptParts(NamedTuple):
     schema_chars: int
 
 
+class ResponseClock:
+    """共享同一进程的用量边界，交错响应只分配一次墙钟时间。"""
+
+    def __init__(self) -> None:
+        self._last_ns = perf_counter_ns()
+
+    def take_elapsed_ms(self) -> int:
+        now = perf_counter_ns()
+        elapsed_ms = (now - self._last_ns) // 1_000_000
+        self._last_ns = now
+        return elapsed_ms
+
+
 class TurnMeter:
     """按轮差分线程累计用量。相同累计值的状态通知不切断区间。"""
 
-    def __init__(self, role: str = "unknown") -> None:
+    def __init__(self, role: str = "unknown", *, clock: ResponseClock | None = None) -> None:
         self.role = role
         self.prompt_chars: int | None = None
         self.parts: _PromptParts | None = None
@@ -67,7 +80,7 @@ class TurnMeter:
         self.activity: list[_Activity] | None = []
         self._activity = _Activity()
         self._message_phases: dict[str, str] = {}
-        self._last_ns = perf_counter_ns()
+        self.clock = clock or ResponseClock()
         self._seen: dict[str, tuple[ToolReading, int, int]] = {}
         self._pending: set[ToolStage] = set()
         self._tools: list[ToolReading] = []
@@ -249,7 +262,6 @@ class TurnMeter:
         if not 0 <= cached <= inputs or outputs < 0:
             self.is_valid = False
             return
-        now = perf_counter_ns()
         stage = response_stage(self._pending)
         last = usage.get("last") if isinstance(usage, dict) else None
         self._context_tokens = None
@@ -271,9 +283,7 @@ class TurnMeter:
                     # 线程可能在上轮之后产生了未计量的响应，不能把增量归给本轮。
                     self.is_valid = False
                     return
-        self.samples.append(
-            Sample(stage, (now - self._last_ns) // 1_000_000, inputs, cached, outputs)
-        )
+        self.samples.append(Sample(stage, self.clock.take_elapsed_ms(), inputs, cached, outputs))
         self.response_tools.append(self._tools)
         if self.activity is not None:
             row = self._activity
@@ -299,7 +309,6 @@ class TurnMeter:
         self._tools = []
         self._pending.clear()
         self._total = current
-        self._last_ns = now
 
     @property
     def is_complete(self) -> bool:
@@ -325,13 +334,17 @@ def measure_trial() -> Iterator[list[TurnMeter]]:
 
 
 def start_meter(
-    role: str = "unknown", prompt: str | None = None, *, parts: dict[str, int] | None = None
+    role: str = "unknown",
+    prompt: str | None = None,
+    *,
+    parts: dict[str, int] | None = None,
+    clock: ResponseClock | None = None,
 ) -> TurnMeter:
     meters = _METERS.get()
     previous = _PROMPTS.get()
     if meters is None or previous is None:
         raise RuntimeError("未开启本题计量")
-    meter = TurnMeter(role)
+    meter = TurnMeter(role, clock=clock)
     if prompt is not None:
         # 只在本题本侧的内存里比较宿主可见文本。计量器及落盘结果均不保留正文。
         meter.prompt_chars = len(prompt)

@@ -1,8 +1,7 @@
 import { cacheRoles, type CacheCall } from './swe-cache.ts'
-import { type Outcome, type pairedCases, type Stage, usageMean } from './swe-report.ts'
+import { measuredCases, type Outcome, type Stage, type SweCase, usageMean } from './swe-report.ts'
 import { type ToolDetail, toolGroups, type ToolTurn } from './swe-tools.ts'
 
-type Paired = ReturnType<typeof pairedCases>
 type Side = 'direct' | 'platform'
 type Response = ToolTurn['responses'][number]
 const stageNames = {
@@ -77,9 +76,8 @@ function collect(outcomes: Outcome[]) {
   const toolCount = outcomes.filter(item => item.tool_counts).length
   const complete = outcomes.every(item => item.tool_trace)
   function toolMean(key: Phase | 'total') {
-    if (!outcomes.length) return null
-    if (key === 'final') return 0
     if (!toolCount) return null
+    if (key === 'final') return 0
     if (key === 'total') return tools / toolCount
     if (!complete && needsTrace(key)) return null
     return (calls.get(key) ?? 0) / toolCount
@@ -91,31 +89,35 @@ function collect(outcomes: Outcome[]) {
   return { mean, toolMean, complete }
 }
 
-export function stageComparison(paired: Paired) {
-  const measured = paired.filter(item => item.direct.stages && item.platform.stages)
-  const counted = measured.filter(item => item.direct.tool_counts && item.platform.tool_counts)
-  const traceCount = counted.filter(item => item.direct.tool_trace && item.platform.tool_trace).length
-  const verification = measured.flatMap(item => [item.direct, item.platform]).flatMap(outcome =>
+export function stageComparison(cases: SweCase[]) {
+  const measured = measuredCases(cases, 'stages')
+  const counted = measuredCases(cases, 'tool_counts')
+  const traced = measuredCases(cases, 'tool_trace')
+  const verification = [...traced.direct.results, ...traced.platform.results].flatMap(outcome =>
     (outcome.tool_trace ?? []).flatMap(call => call.responses.flatMap(response =>
       response.tools.filter(tool => tool.stages.includes('verify')))))
   const mixedSchemas = verification.some(tool => !tool.subtypes) && verification.some(tool => tool.subtypes)
-  function side(key: Side) {
-    return collect(measured.map(item => {
-      const result = item[key]
-      return item.direct.tool_counts && item.platform.tool_counts ? result : { ...result, tool_counts: null }
-    }))
-  }
-  const direct = side('direct'), platform = side('platform')
+  const direct = collect(measured.direct.results), platform = collect(measured.platform.results)
   function row(stage: Phase | 'total') {
+    const compatible = !needsTrace(stage) || (direct.complete && platform.complete &&
+      !(mixedSchemas && (stage === 'test' || stage === 'check' || stage === 'validation')))
     return {
       stage, label: stage === 'total' ? '全程合计' : stageNames[stage],
       direct: direct.mean(stage), platform: platform.mean(stage),
       tools: { direct: direct.toolMean(stage), platform: platform.toolMean(stage) },
-      comparable: !needsTrace(stage) || (direct.complete && platform.complete &&
-        !(mixedSchemas && (stage === 'test' || stage === 'check' || stage === 'validation'))),
+      comparable: measured.comparable && compatible,
+      toolsComparable: counted.comparable && compatible,
     }
   }
-  return { count: measured.length, traceCount, toolCount: counted.length, rows: phases.map(row), overall: row('total') }
+  return { measured, counted, traced, rows: phases.map(row), overall: row('total') }
+}
+
+export function isNative(result: Outcome) {
+  return !result.gp && result.cache_calls?.length === 3 && result.cache_calls[0].role === 'direct'
+}
+
+export function callLabel(result: Outcome, role: CacheCall['role'], index: number) {
+  return isNative(result) ? index === 0 ? '主线程' : '子线程 ' + index : cacheRoles[role]
 }
 
 type RoleRow = {
@@ -142,7 +144,7 @@ function longestReadStreak(records: Call[]) {
 
 function roleRows(side: Side, outcomes: Outcome[]): RoleRow[] {
   const calls: Call[] = []
-  const grouped = new Map<CacheCall['role'], Call[]>()
+  const grouped = new Map<string, Call[]>()
   for (const result of outcomes) {
     const turns = result.tool_trace, caches = result.cache_calls
     const records = turns ?? caches
@@ -150,16 +152,17 @@ function roleRows(side: Side, outcomes: Outcome[]): RoleRow[] {
     records.forEach(({ role }, index) => {
       const call = { cache: caches?.[index], turn: turns?.[index] }
       calls.push(call)
-      const roleCalls = grouped.get(role) ?? []
+      const label = callLabel(result, role, index)
+      const roleCalls = grouped.get(label) ?? []
       roleCalls.push(call)
-      grouped.set(role, roleCalls)
+      grouped.set(label, roleCalls)
     })
   }
-  const complete = outcomes.every(item => item.tool_trace || item.cache_calls)
   const all = outcomes.flatMap(item => item.stages ?? [])
 
   const overall = usageMean(all, 1)
   function row(records: Call[], label: string, summary: boolean): RoleRow {
+    const complete = !summary || (outcomes.length > 0 && outcomes.every(item => item.tool_trace || item.cache_calls))
     const cache = records.flatMap(call => call.cache ?? [])
     const responses = records.flatMap(call => call.turn?.responses ?? [])
     const full = records.every(call => call.turn)
@@ -185,25 +188,24 @@ function roleRows(side: Side, outcomes: Outcome[]): RoleRow[] {
         }
       }
     }
-    const tools = summary ? outcomes.every(item => item.tool_counts)
+    const tools = summary ? outcomes.length && outcomes.every(item => item.tool_counts)
       ? outcomes.reduce((n, item) => n + (item.tool_counts?.total ?? 0), 0) : null
       : full ? responses.reduce((n, response) => n + response.tools.length, 0) : null
     return {
       side, label, summary, calls: complete ? records.length : null,
       readStreak: complete ? longestReadStreak(records) : null,
-      responses: usage?.responses ?? responseCount, tools, elapsed: usage?.elapsed ?? null,
+      responses: usage?.responses ?? (complete ? responseCount : null), tools, elapsed: usage?.elapsed ?? null,
       firstUncached: complete ? firstUncached : null, hitRate: usage ? usage.hitRate : input ? cached / input : null,
       prefix: average('prefix_chars'), repeated: average('repeated_chars'), total: usage?.total ?? null,
       share: usage && overall?.total ? usage.total / overall.total : null,
     }
   }
-  if (!outcomes.length) return []
   const totals = row(calls, side === 'direct' ? 'Codex 直连' : 'JobPilot 工作台', true)
-  if (side === 'direct' || !complete) return [totals]
-  return [totals, ...Array.from(grouped, ([role, records]) => row(records, cacheRoles[role], false))]
+  if (side === 'direct' && !outcomes.some(isNative)) return [totals]
+  return [totals, ...Array.from(grouped, ([label, records]) => row(records, label, false))]
 }
 
-export function roleComparison(paired: Paired) {
-  const measured = paired.filter(item => item.direct.stages && item.platform.stages)
-  return [...roleRows('direct', measured.map(item => item.direct)), ...roleRows('platform', measured.map(item => item.platform))]
+export function roleComparison(cases: SweCase[]) {
+  const measured = measuredCases(cases, 'stages')
+  return [...roleRows('direct', measured.direct.results), ...roleRows('platform', measured.platform.results)]
 }

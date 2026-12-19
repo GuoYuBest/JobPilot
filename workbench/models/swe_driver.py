@@ -29,6 +29,7 @@ from workbench.workflow.intent.task_state import MonitoringInterruptedError
 from workbench.workflow.task_store import check_cancellation
 
 from .event_stream import READ_SIZE, EventLines
+from .native_usage import NativeUsage
 
 type _Object = dict[str, Any]
 
@@ -141,6 +142,22 @@ class _Session:
         if Path(options["--cd"]) != cwd or f'default_permissions="{self.profile}"' not in self.args:
             raise ValueError("评测副本或权限不一致")
         self.can_write = self.profile == ":workspace"
+        self.native = None
+        if "features.multi_agent_v2=true" in self.args:
+            if (
+                not evaluation
+                or not self.model
+                or evaluation_effort != "low"
+                or not self.can_write
+                or is_parent
+                or shared
+                or standard_tools
+                or events.role is not None
+                or meter.role != "direct"
+                or meter.prompt_chars is not None
+            ):
+                raise ValueError("原生多 Agent 仅限独立直连评测")
+            self.native = NativeUsage(meter)
         self.request_id = get_request_id()
         self.tools: list[dict[str, object]] = []
         self.evidence = None
@@ -394,6 +411,8 @@ class _Session:
             return
         method = message["method"]
         params = message.get("params", {})
+        if self.native:
+            self.native.observe(method, params, self.thread_id, self.turn_id)
         if not self.thread_id or params.get("threadId") != self.thread_id:
             return
         if method == "model/rerouted":
@@ -483,6 +502,8 @@ class _Session:
                 self.usage = {}
             elif self.meter.cache_write_input_tokens is not None:
                 self.usage["cache_write_input_tokens"] = self.meter.cache_write_input_tokens
+            if self.native:
+                self.native.finish(self.usage)
             self.events.handle_line(_encode(type="turn.completed", usage=self.usage))
         elif method == "error":
             if params.get("willRetry") is False:

@@ -93,7 +93,7 @@ test('首次和后续响应按 Token 汇总，首响按调用次数平均', () =
   })
 })
 
-test('缓存汇总移至角色对比，首响只用双方明细齐全的题，旧报告仍按阶段展示命中率', async t => {
+test('缓存汇总按本侧明细统计首响，旧报告仍按阶段展示命中率', async t => {
   const oldCase = { ...example, id: 'JP-2', platform: {
     ...legacy, stages: legacy.stages?.map(stage => ({ ...stage, cached_input_tokens: 30 })),
   } }
@@ -113,13 +113,13 @@ test('缓存汇总移至角色对比，首响只用双方明细齐全的题，�
   const panel = (name: string) => page.all('section').find(el => el.attributes.get('aria-label') === name)!
   const table = panel('阶段对比').one('table')
   const header = panel('角色对比').textContent
-  assert.match(header, /左侧 · Codex 直连累计调用 1 次平均首响 100 ms首次命中率 100\.0%后续命中率 44\.4%/)
+  assert.match(header, /左侧 · Codex 直连累计调用 2 次平均首响 100 ms首次命中率 100\.0%后续命中率 44\.4%/)
   assert.match(header, /右侧 · JobPilot 工作台累计调用 2 次平均首响 200 ms首次命中率 25\.0%后续命中率 66\.7%/)
   assert.match(table.one('tfoot').textContent, /50\.0%.*40\.0%/)
   assert.doesNotMatch(table.textContent, /累计调用|平均首响|公共前缀|重复行|意图识别|测试工程师/)
   assert.equal(table.all('details').length, 0)
   const roleRows = () => panel('角色对比').one('tbody').all('tr')
-  assert.equal(roleRows().length, 2)
+  assert.equal(roleRows().length, 4)
   await fire(page.one('button', '刷新报告'))
   assert.deepEqual(roleRows().map(row => row.one('th').textContent), [
     'Codex 直连', 'JobPilot 工作台', '意图识别', '测试工程师',
@@ -146,5 +146,5 @@ test('缓存汇总移至角色对比，首响只用双方明细齐全的题，�
   await fire(page.one('button', '刷新报告'))
   assert.match(page.textContent, /调用明细 0 \/ 1 题/)
   assert.match(panel('阶段对比').one('tfoot').textContent, /50\.0%.*30\.0%/)
-  assert.doesNotMatch(page.textContent, /平均首响|累计调用|缓存分析/)
+  assert.match(panel('角色对比').textContent, /左侧 · Codex 直连累计调用 1 次平均首响 100 ms.*右侧 · JobPilot 工作台累计调用 —平均首响 —/)
 })

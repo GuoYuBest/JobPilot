@@ -46,7 +46,7 @@ Get-Content -LiteralPath $log -Encoding UTF8 | ConvertFrom-Json |
 | 原任务人工决定 | `request.supplemented`、`request.confirmed` 和 `request.cancelled` 分别记录补充、确认和取消后续步骤。确认事件的 `authorized` 区分只读规划和明确授权执行。日志不含补充正文或令牌，持久化操作顺序以任务库为准 |
 | 开发验证 | `agent.defects` 仅在校验缺陷证据字段及原开发编号后记录。`agent.defects.repeated` 表示本批至少一项与本请求历史中的开发项编号和问题描述完全相同，每批最多记一次。`agent.repair.completed` 表示本轮全部修复回执收齐，仍待复测。`agent.repair.limit` 表示三轮后仍有缺陷。角色生命周期无法提供这些业务结论，日志只写固定说明，不记录交接、缺陷正文或修复指令 |
 
-[SWE 计量](swe_usage.py)按会话累计用量，[工具计量](swe_tools.py)根据工具事件分类。口径见[响应计量](../evaluation/README.md#swe-响应计量)。
+[SWE 计量](swe_usage.py)按会话累计用量，原生多 Agent 共用 ResponseClock 以相邻有效用量通知切分时间，重复通知不重置时间。LangChain 运行回调没有这些进程内的响应边界。[工具计量](swe_tools.py)根据工具事件分类。口径见[响应计量](../evaluation/README.md#swe-响应计量)。
 
 ## 开发流程统计
 

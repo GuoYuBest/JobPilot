@@ -146,7 +146,7 @@ export function toolMeans(turns: ToolTurn[], stage: TraceStage, cases: number) {
     return { value: observed ? sum / cases : null, observed, total: tools.length }
   }
   return {
-    calls: { value: unknown ? null : tools.length / cases, observed: tools.length, total: tools.length },
+    calls: { value: !cases || unknown ? null : tools.length / cases, observed: tools.length, total: tools.length },
     failures: metric(t => t.status === 'unknown' || t.status === 'incomplete' ? null : Number(t.status === 'failed')),
     elapsed: metric(t => t.elapsed_ms),
     bytes: metric(t => t.output_bytes),

@@ -46,12 +46,20 @@ RECEIPT_BYTES = 1024 * 1024
 
 
 class TrialReceipt(Outcome):
+    native_agents: bool = Field(default=False, exclude_if=lambda value: not value)
     runtime_policy: bool = Field(default=False, exclude_if=lambda value: not value)
     patch_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
 
 
 _DIRECT = PromptTemplate.from_template(
     "你是独立编程助手 Codex。本次只做这道题，自行实现并验证，勿分派。\n{task}"
+)
+_NATIVE = PromptTemplate.from_template(
+    "你是编程助手 Codex。本次只做这道题，明确要求通过 Codex 原生多 Agent 协作。"
+    "你负责实现和自检，完成后用 spawn_agent 启动第一名子 Agent 独立执行相关离线验证，"
+    "等待通过后再启动第二名子 Agent 只读审查本题差异并等待结果。只启动这两名子 Agent，"
+    "沿用同一模型和 low 推理强度。向他们传达题目限制，禁止子 Agent 修改文件、"
+    "再分派或访问副本外的项目和历史。你核对结果后交付。\n{task}"
 )
 
 
@@ -78,9 +86,11 @@ def _total(values: list[int | None]) -> int | None:
     return sum(n for n in values if n is not None)
 
 
-def _direct(task: Task, root: Path) -> tuple[int | None, int | None]:
+def _direct(
+    task: Task, root: Path, *, native_agents: bool = False
+) -> tuple[int | None, int | None]:
     settings = get_development_settings()
-    cwd, args = codex_command(resolve_codex_cli(settings), True)
+    cwd, args = codex_command(resolve_codex_cli(settings), True, native_agents=native_agents)
     if cwd != root or not settings.enabled or not settings.allow_writes:
         raise RuntimeError("评测工作区或授权无效")
     if os.name == "nt":
@@ -102,11 +112,16 @@ def _direct(task: Task, root: Path) -> tuple[int | None, int | None]:
             events=events,
             warning_seconds=settings.execution_silence_warning_seconds,
             timeout=None,
-            meter=start_meter("direct", prompt),
+            meter=start_meter("direct", None if native_agents else prompt),
         )
 
     with tracing_context(enabled=False):
-        RunnableLambda(invoke).invoke(_DIRECT.format(task=task.prompt))
+        prompt = (
+            _NATIVE.format(task=task.build_prompt(native_agents=True))
+            if native_agents
+            else _DIRECT.format(task=task.prompt)
+        )
+        RunnableLambda(invoke).invoke(prompt)
     if not events.has_completed or events.has_failed:
         raise RuntimeError("直接调用未确认")
     return _total([a for a, _ in events.usage]), _total([b for _, b in events.usage])
@@ -283,10 +298,13 @@ def attempt(
     warm_fork: bool = False,
     code_map: bool = False,
     runtime_policy: bool = False,
+    native_agents: bool = False,
 ) -> Outcome:
     """一次有明确授权的调用。拒绝复用旧目录，也不根据模型消息决定是否重发。"""
     if task not in TASKS or base != base_commit(task) or arm not in ("platform", "direct"):
         raise ValueError("未知评测输入")
+    if native_agents and (arm != "direct" or task.id != "JP-001" or resume_access):
+        raise ValueError("原生多 Agent 仅限新 JP-001 直连作答")
     if runtime_policy and (arm != "platform" or resume_access or fork or warm_fork or code_map):
         raise ValueError("实际策略仅支持独立的新工作台作答")
     if fork and warm_fork:
@@ -306,6 +324,7 @@ def attempt(
         _access_session(task, *resume_access)
     dest.mkdir()
     result = TrialReceipt(
+        native_agents=native_agents,
         runtime_policy=runtime_policy,
         status="error",
         elapsed_ms=0,
@@ -347,6 +366,10 @@ def attempt(
                 metrics.intervals = sample.snapshot()
             if resume_access is None:
                 _record_stages(result, meters, dest)
+                if native_agents and not (
+                    result.cache_calls and result.tool_trace and len(result.tool_trace) == 3
+                ):
+                    raise ValueError("原生多 Agent 计量明细不完整")
             return outcome
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
         result.patch_sha256 = None
@@ -424,7 +447,11 @@ def _collect(
                 result.reason = f"工作台未完成执行，状态 {reply.status}，未自动重试。"
                 return result
         else:
-            result.input_tokens, result.output_tokens = _direct(task, root)
+            result.input_tokens, result.output_tokens = (
+                _direct(task, root, native_agents=True)
+                if result.native_agents
+                else _direct(task, root)
+            )
             result.elapsed_ms = round((perf_counter() - started) * 1000)
         try:
             patch = extract_patch(root, task)

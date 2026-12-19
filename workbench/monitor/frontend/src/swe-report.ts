@@ -136,18 +136,32 @@ export function usageMean(rows: Usage[], count: number, elapsedMs?: number) {
   }
 }
 
-export function toolComparison(paired: ReturnType<typeof pairedCases>) {
-  const traced = paired.filter(item => item.direct.tool_trace && item.platform.tool_trace)
-  const direct = traced.flatMap(item => item.direct.tool_trace ?? [])
-  const platform = traced.flatMap(item => item.platform.tool_trace ?? [])
+// compareCases 已拆分同题异版。覆盖题数相等仍可能是不同题，需核对共有记录。
+export function measuredCases(cases: SweCase[], field: 'stages' | 'tool_counts' | 'tool_trace' | 'cache_calls') {
+  function sample(side: 'direct' | 'platform') {
+    const judged = cases.map(item => item[side]).filter(isJudged)
+    return { judged: judged.length, results: judged.filter(item => item[field]) }
+  }
+  const direct = sample('direct'), platform = sample('platform')
+  const paired = pairedCases(cases).filter(item => item.direct[field] && item.platform[field]).length
+  return { direct, platform, paired, comparable: paired > 0 && paired === direct.results.length && paired === platform.results.length }
+}
+
+export function toolComparison(cases: SweCase[]) {
+  const traced = measuredCases(cases, 'tool_trace')
+  const direct = traced.direct.results.flatMap(item => item.tool_trace ?? [])
+  const platform = traced.platform.results.flatMap(item => item.tool_trace ?? [])
   const all = [...direct, ...platform].flatMap(turn => turn.responses.flatMap(row => row.tools))
   const mixedVersions = all.some(tool => !tool.subtypes) && all.some(tool => tool.subtypes)
   function summary(stage: TraceStage) {
-    if (!traced.length || stage === 'mixed' || stage === 'final') return null
-    const comparable = !mixedVersions || !(isSubtype(stage) || Object.hasOwn(groupLabels, stage))
-    return { direct: toolMeans(direct, stage, traced.length), platform: toolMeans(platform, stage, traced.length), comparable }
+    if (stage === 'mixed' || stage === 'final') return null
+    const comparable = traced.comparable && (!mixedVersions || !(isSubtype(stage) || Object.hasOwn(groupLabels, stage)))
+    return {
+      direct: toolMeans(direct, stage, traced.direct.results.length),
+      platform: toolMeans(platform, stage, traced.platform.results.length), comparable,
+    }
   }
-  return { traceCount: traced.length, summary }
+  return { traced, summary }
 }
 
 export function summarize(items: (Outcome | null)[]) {

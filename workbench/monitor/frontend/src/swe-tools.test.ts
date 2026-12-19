@@ -218,7 +218,7 @@ test('工具对比独立展开两侧明细，筛选混合中的工具并保留�
   await toggle('文件读取', false)
 })
 
-test('角色对比仅在工作台下展开实际角色，计入组合的工具与无工具响应，未采集的字符数保持缺测', async t => {
+test('单调用直连仅列合计，工作台展开实际角色，计入组合的工具与无工具响应，未采集的字符数保持缺测', async t => {
   const { section } = await mountComparison(t, [item])
   const roles = section('角色对比').one('tbody').all('tr')
   assert.deepEqual(roles.map(row => row.one('th').textContent), [
@@ -231,13 +231,73 @@ test('角色对比仅在工作台下展开实际角色，计入组合的工具�
   assert.deepEqual(cells[3], ['1', '1', '0', '0', '10 ms', '5', '68.8%', '—', '—', '21'])
 })
 
-test('单侧工具明细可查看，不将单侧记录纳入双侧工具均值', async t => {
+test('仅有直连时保留工具均值和展开明细，缺失侧显示横线', async t => {
   const { tools, traces, fire } = await mountComparison(t, [{ ...item, platform: null }])
   assert.equal(traces().length, 0)
-  assert.match(tools.one('tfoot').textContent, /暂无双侧可比明细/)
-  assert.doesNotMatch(tools.textContent, /35 ms|12 B|rg --files/)
+  assert.deepEqual(tools.one('tfoot').all('td').map(cell => cell.textContent),
+    ['3', '1 (2/3)', '35 ms (2/3)', '12 B (2/3)', '2 (2/3)', ...Array(5).fill('—')])
+  assert.doesNotMatch(tools.textContent, /rg --files/)
   await fire(tools.one('button', '全程'))
   assert.equal(traces().length, 1)
   assert.match(traces()[0].textContent, /Codex 直连 · 调用 1 · 响应 1.*rg --files.*35 ms.*12 B/)
   assert.match(tools.textContent, /此轮无同版本题目/)
+})
+
+test('旧直连只有总量，工作台各面板仍显示本侧记录，保留可比的总量差异', async t => {
+  const old = { ...direct, stages: null, tool_counts: null, tool_trace: null, cache_calls: null }
+  const { tools, traces, fire, section } = await mountComparison(t, [{ ...item, direct: old, platform: {
+    ...platform, elapsed_ms: 80, cache_calls: [
+      { ...call, role: 'project_manager', responses: 1, input_tokens: 12, cached_input_tokens: 5 },
+      { ...call, role: 'test_engineer', responses: 1, first_elapsed_ms: 10, first_input_tokens: 16,
+        first_cached_input_tokens: 11, input_tokens: 16, cached_input_tokens: 11 },
+    ],
+  } }])
+  const overview = section('评测总览')
+  assert.deepEqual(overview.one('tfoot').all('td').map(cell => cell.textContent),
+    ['持平', '+100.0%', '持平', ...Array(5).fill('—')])
+  assert.deepEqual(section('阶段对比').one('tfoot').all('td').map(cell => cell.textContent),
+    [...Array(9).fill('—'), '3', '2', '80 ms', '28', '16', '57.1%', '12', '8', '36'])
+  assert.match(tools.textContent, /直连 · 明细 0 \/ 1 题.*工作台 · 明细 1 \/ 1 题/)
+  assert.deepEqual(tools.one('tfoot').all('td').map(cell => cell.textContent),
+    [...Array(5).fill('—'), '3', '1 (2/3)', '35 ms (2/3)', '12 B (2/3)', '2 (2/3)'])
+  const roles = section('角色对比')
+  assert.match(roles.textContent, /项目经理.*测试工程师.*直连累计调用 —.*工作台累计调用 2 次/)
+  assert.deepEqual(roles.one('tbody').all('tr')[0].all('td').map(cell => cell.textContent), Array(10).fill('—'))
+  await fire(tools.one('button', '全程'))
+  assert.equal(traces().length, 1)
+  assert.match(traces()[0].textContent, /项目经理.*测试工程师/)
+})
+
+test('两侧覆盖数相同但题目不同，显示各自数值，不比较阶段、工具或缓存命中率', async t => {
+  const second = { ...item, id: 'JP-002', direct: null, platform: { ...platform, elapsed_ms: 90,
+    tool_trace: platform.tool_trace.map(turn => ({ ...turn, responses: turn.responses.map(row => ({
+      ...row, tools: row.tools.map(tool => ({ ...tool, elapsed_ms: 15, timing: 'reported' })),
+    })) })),
+  } }
+  const { tools, section } = await mountComparison(t, [{ ...item, platform: null }, second])
+  const stages = section('阶段对比').one('tfoot')
+  assert.match(stages.textContent, /40 ms.*90 ms/)
+  assert.match(tools.one('tfoot').textContent, /35 ms.*45 ms/)
+  assert.doesNotMatch(stages.all('td')[14].attributes.get('title')!, /持平|百分点/)
+  for (const row of [stages, tools.one('tfoot')]) {
+    assert.ok(row.all('td').every(cell => !cell.all('svg').length))
+  }
+  assert.ok(section('评测总览').one('tfoot').all('td').every(cell => cell.textContent === '—'))
+})
+
+test('原生直连按主子顺序列出三次调用，保留全局响应间隔和独立工具耗时，不显示独立首响', async t => {
+  const native = {
+    ...direct, cache_calls: [call, call, call], tool_trace: [turn, turn, turn],
+    stages: direct.stages.map(s => ({ ...s, responses: 3, elapsed_ms: s.elapsed_ms * 3,
+      input_tokens: s.input_tokens * 3, cached_input_tokens: s.cached_input_tokens * 3, output_tokens: s.output_tokens * 3 })),
+    elapsed_ms: 120, input_tokens: 84, output_tokens: 24,
+    tool_counts: { total: 9, search: 3, read: 3, edit: 6, verify: 0, other: 0 },
+  }
+  const { tools, traces, fire, section } = await mountComparison(t, [{ ...item, direct: native }])
+  const roles = section('角色对比')
+  assert.deepEqual(roles.one('tbody').all('tr').slice(0, 4).map(row => [row.one('th').textContent, row.all('td').at(-1)?.textContent]),
+    [['Codex 直连', '108'], ['主线程', '36'], ['子线程 1', '36'], ['子线程 2', '36']])
+  assert.match(roles.textContent, /直连累计调用 3 次平均首响 —.*全局计量更新间隔/)
+  await fire(tools.one('button', '全程'))
+  assert.match(traces()[0].textContent, /主线程 · 调用 1.*全局间隔 25 ms.*35 ms协议返回.*子线程 1 · 调用 2.*子线程 2 · 调用 3/)
 })

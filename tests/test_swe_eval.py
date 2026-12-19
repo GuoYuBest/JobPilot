@@ -3,6 +3,7 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -14,6 +15,7 @@ from workbench.context.source_context import build_source_context
 from workbench.evaluation import swe_eval, swe_trial
 from workbench.evaluation.swe_dataset import TASKS, extract_patch
 from workbench.logger.swe_usage import start_meter
+from workbench.models import swe_driver
 from workbench.models.codex_workspace import (
     codex_command,
     evaluation_root,
@@ -94,6 +96,8 @@ def test_manual_evaluation_rechecks_original_plan() -> None:
 
 
 def test_sandbox_scoped_to_independent_copy() -> None:
+    with pytest.raises(ValueError):
+        codex_command("codex", True, native_agents=True)
     normal = codex_command("codex", True)
     with evaluation_workspace(_MODEL) as root:
         for writable, profile in [(False, "read-only"), (True, "workspace-write")]:
@@ -104,6 +108,123 @@ def test_sandbox_scoped_to_independent_copy() -> None:
             pytest.fail("不应启动递归评测")
     assert not root.exists() and not in_evaluation()
     assert codex_command("codex", True) == normal
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--arm", "platform", "--case", "JP-001", "--execute"],
+        ["--arm", "direct", "--case", "JP-002", "--execute"],
+        ["--arm", "direct", "--case", "JP-001"],
+        ["--arm", "direct", "--case", "JP-001", "--execute", "--fork"],
+        ["--arm", "direct", "--case", "JP-001", "--execute", "--resume-access", _RID, "1"],
+    ],
+)
+def test_native_cli_rejects_out_of_scope(extra: list[str]) -> None:
+    with (
+        patch("sys.argv", ["swe_eval", "run", "swe-test", "--native-agents", *extra]),
+        pytest.raises(SystemExit) as error,
+    ):
+        swe_eval.main()
+    assert error.value.code == 2
+
+
+def test_native_direct_round_trip(prepared: Path) -> None:
+    now = 0
+
+    def exchange(child: object, session: swe_driver._Session, *args: object) -> None:
+        nonlocal now
+        assert "agents.max_threads=3" in session.args and "agents.max_depth=1" in session.args
+        assert "sandbox_workspace_write.network_access=false" in session.args
+        assert "features.multi_agent_v2=true" in session.args
+        prompt = session.turn["input"][0]["text"]
+        assert "spawn_agent" in prompt and "调用其他代理" not in prompt
+        assert _TASK.requirement in prompt and "禁止子 Agent 修改文件" in prompt
+
+        def send(**data: Any) -> None:
+            session.receive(json.dumps(data).encode())
+
+        def event(key: str, method: str, **data: Any) -> None:
+            send(method=method, params=dict(threadId=key, turnId=key, **data))
+
+        send(id=1, result={})
+        send(
+            id=2,
+            result=dict(
+                activePermissionProfile=dict(id=":workspace"),
+                approvalPolicy="never",
+                thread=dict(id="root", ephemeral=True),
+                model=_MODEL,
+                reasoningEffort="low",
+                cwd=str(session.cwd),
+                runtimeWorkspaceRoots=[str(session.cwd)],
+                sandbox=dict(type="workspaceWrite", networkAccess=False),
+            ),
+        )
+        send(id=3, result=dict(turn=dict(id="root")))
+        for key in ("root", "test", "review"):
+            event(key, "turn/started", turn=dict(id=key, rootTurnId="root"))
+        for key in ("test", "root", "review"):
+            item = dict(
+                id="same",
+                type="commandExecution",
+                command="git diff secret-path",
+                exitCode=0,
+                aggregatedOutput="private-output",
+                durationMs=10,
+            )
+            event(key, "item/completed", item=item)
+            event(key, "item/completed", item=item)
+            now += 1_000_000
+            counts = dict(inputTokens=100, cachedInputTokens=90, outputTokens=5)
+            event(key, "thread/tokenUsage/updated", tokenUsage=dict(total=counts, last=counts))
+            event(key, "thread/tokenUsage/updated", tokenUsage=dict(total=counts, last=counts))
+        for key in ("review", "test", "root"):
+            event(key, "turn/completed", turn=dict(id=key, status="completed"))
+            assert session.events.has_completed == (key == "root")
+
+    argv = [
+        "swe_eval",
+        "run",
+        prepared.name,
+        "--case",
+        "JP-001",
+        "--arm",
+        "direct",
+        "--execute",
+        "--native-agents",
+    ]
+    with (
+        patch("sys.argv", argv),
+        patch.object(swe_eval, "_OUTPUT", prepared.parent),
+        patch.object(
+            swe_trial,
+            "get_development_settings",
+            return_value=DevelopmentSettings(enabled=True, allow_writes=True, auto_route=False),
+        ),
+        patch.object(swe_trial, "resolve_codex_cli", return_value="codex"),
+        patch.object(swe_trial, "perf_counter", side_effect=[0.0, 1.0, 1.003]),
+        patch("workbench.logger.swe_usage.perf_counter_ns", side_effect=lambda: now),
+        patch.object(swe_driver, "_open_child") as opened,
+        patch.object(swe_driver, "_exchange", side_effect=exchange),
+        patch.object(swe_driver, "_finish"),
+        patch.object(swe_trial, "extract_patch", return_value=b"patch"),
+    ):
+        swe_eval.main()
+        opened.assert_called_once()
+    with patch.object(swe_eval, "checks", return_value={"fix": True, "keep": True}):
+        report = swe_eval.publish(prepared, prepared / "logs")
+    assert read_swe_history(prepared / "logs").reports == [report]
+    d = report.cases[0].direct
+    assert d and d.status == "resolved" and "原生多 Agent" in d.reason
+    assert (d.input_tokens, d.output_tokens, d.elapsed_ms) == (300, 15, 3)
+    assert d.stages and sum(s.elapsed_ms for s in d.stages) == 3
+    assert d.tool_counts and d.tool_counts.total == 3
+    assert d.tool_trace and len(d.tool_trace) == 3
+    assert d.cache_calls and all(c.prompt_chars is None for c in d.cache_calls)
+    assert sum(c.cached_input_tokens for c in d.cache_calls) == 270
+    raw = report.model_dump_json()
+    assert "secret-path" not in raw and "private-output" not in raw
 
 
 def test_new_test_allowed_existing_test_rejected(tmp_path: Path) -> None:

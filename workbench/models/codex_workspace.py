@@ -79,7 +79,9 @@ def evaluation_root() -> Path | None:
     return current.root if current else None
 
 
-def codex_command(executable: str, can_write: bool) -> tuple[Path, list[str]]:
+def codex_command(
+    executable: str, can_write: bool, *, native_agents: bool = False
+) -> tuple[Path, list[str]]:
     """共用 CLI 沙箱和工具限制。评测两组附加相同的隔离选项。"""
     evaluation = _EVALUATION.get()
     root = evaluation.root if evaluation else _PROJECT_ROOT
@@ -101,8 +103,6 @@ def codex_command(executable: str, can_write: bool) -> tuple[Path, list[str]]:
         f'default_permissions="{profile}"',
         "--disable",
         "apps",
-        "--disable",
-        "multi_agent",
         "-c",
         'approval_policy="never"',
         "-c",
@@ -110,6 +110,25 @@ def codex_command(executable: str, can_write: bool) -> tuple[Path, list[str]]:
         "-c",
         f'shell_environment_policy.set.{CHILD_MARKER}="1"',
     ]
+    if native_agents:
+        if not evaluation or not evaluation.fixed or not can_write or fork_enabled():
+            raise ValueError("原生多 Agent 仅限固定模型的独立直连副本")
+        command.extend(
+            [
+                "-c",
+                "features.multi_agent=true",
+                "-c",
+                "features.multi_agent_v2=true",
+                "-c",
+                "agents.max_threads=3",
+                "-c",
+                "agents.max_depth=1",
+                "-c",
+                f'model="{evaluation.model}"',
+            ]
+        )
+    else:
+        command.extend(["--disable", "multi_agent"])
     if evaluation:
         if evaluation.fixed:
             command.extend(["--model", evaluation.model, "-c", 'model_reasoning_effort="low"'])

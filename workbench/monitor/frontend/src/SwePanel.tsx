@@ -3,14 +3,14 @@ import { useRef, useEffect, useState } from 'react'
 import { ratio } from './evaluation'
 import { duration } from './labels'
 import { type Arm, compareCases, gpBaseline, hasResults, type Picks, readPicks, resolvePicks, savePicks } from './swe-comparison'
-import { cacheRoles, cacheStats } from './swe-cache'
-import { stageComparison, roleComparison, responsePhase } from './swe-breakdown'
+import { cacheStats } from './swe-cache'
+import { callLabel, isNative, stageComparison, roleComparison, responsePhase } from './swe-breakdown'
 import {
   groupKeys, stageLabels, statusLabels, subtypeKeys, timingLabels, toolKinds, toolLabels, type ToolMeans,
   toolStages, toolSubtypes, traceLabels, traceRows, type TraceStage,
 } from './swe-tools'
 import {
-  isJudged, type Outcome, pairedCases, readSwe, summarize, type SweCase, type SweReport, toolComparison,
+  isJudged, measuredCases, type Outcome, pairedCases, readSwe, summarize, type SweCase, type SweReport, toolComparison,
 } from './swe-report'
 import { useTaskRead } from './use-task-read'
 import { gpTotals } from './swe-gp'
@@ -49,8 +49,8 @@ function ToolTrace({ outcome, stage, side }: { outcome: Outcome | null; stage: T
       <thead><tr><th>工具与操作</th><th>独立耗时</th><th>返回大小</th><th>估算 Token</th></tr></thead>
       {rows.map(({ role, call, index, response, tools }) => <tbody key={call + ':' + index}>
         <tr><th scope="rowgroup" colSpan={4}>
-          <b>{cacheRoles[role]} · 调用 {call} · 响应 {index}</b>
-          {' · '}{stageLabels[response.stage]} · {duration(response.elapsed_ms)}
+          <b>{callLabel(outcome, role, call - 1)} · 调用 {call} · 响应 {index}</b>
+          {' · '}{stageLabels[response.stage]} · {isNative(outcome) && '全局间隔 '}{duration(response.elapsed_ms)}
           <span>实际 Token　输入 {number(response.input_tokens)} · 其中缓存 {number(response.cached_input_tokens)}
             {' · '}输出 {number(response.output_tokens)}</span>
           <span>对比阶段 · {responsePhase(response)}</span>
@@ -80,11 +80,10 @@ function StageDetails({ cases, stage }: { cases: ComparedCases; stage: TraceStag
       {cases.map(item => <div key={item.id + ':' + (item.absent ?? 'both')}>
         <div className="swe-detail-heading">
           <b>{item.id} · {item.title}</b>
-          {(!isJudged(item.direct) || !isJudged(item.platform)) && ' · 未纳入阶段均值'}
         </div>
         <div className="swe-detail-grid">
           {sides.map(side => <div key={side}>
-            <b className={side}>{names[side]}</b>
+            <b className={side}>{names[side]}{item[side]?.tool_trace && !isJudged(item[side]) && ' · 未判，不计入均值'}</b>
             {item.absent === (side === 'direct' ? 'left' : 'right')
               ? <div className="swe-wait">此轮无同版本题目</div>
               : <ToolTrace outcome={item[side]} stage={stage} side={side} />}
@@ -126,8 +125,11 @@ function Results({ item, outcome, reference }: {
 
 const metrics = ['工具', '响应', '耗时', '输入', '其中缓存', '命中率', '未缓存', '输出', '总 Token']
 const fields = ['tools', 'responses', 'elapsed', 'input', 'cached', 'hitRate', 'uncached', 'output', 'total'] as const
-type Pairs = ReturnType<typeof pairedCases>
 type StageRow = ReturnType<typeof stageComparison>['overall']
+
+function coverage(sample: ReturnType<typeof measuredCases>[Arm]) {
+  return sample.results.length + ' / ' + sample.judged + ' 题'
+}
 
 function cacheHint(row: StageRow, side: Arm, count: number) {
   const usage = row[side]
@@ -145,9 +147,9 @@ function cacheHint(row: StageRow, side: Arm, count: number) {
     : `工作台${diff > 0 ? '高' : '低'} ${points} 个百分点`)
 }
 
-function Stages({ paired }: { paired: Pairs }) {
+function Stages({ cases }: { cases: ComparedCases }) {
   const [full, setFull] = useState(true)
-  const { count, traceCount, toolCount, rows, overall } = stageComparison(paired)
+  const { measured, traced, counted, rows, overall } = stageComparison(cases)
   const columns = fields.filter(field => full || (field !== 'input' && field !== 'cached' && field !== 'output'))
   function line(row: StageRow) {
     return <tr key={row.label}>
@@ -155,15 +157,17 @@ function Stages({ paired }: { paired: Pairs }) {
       {sides.map(side => columns.map(field => {
         const read = (arm: Arm) => field === 'tools' ? row.tools[arm] : row[arm]?.[field]
         const value = read(side)
+        const count = measured[side].results.length
+        const comparable = field === 'tools' ? row.toolsComparable : row.comparable
         const missing = value != null ? undefined
-          : field === 'tools' || !count ? '缺少可比较记录'
+          : field === 'tools' || !count ? '本侧缺少记录'
           : row[side] ? '无输入，无法计算命中率'
-          : traceCount < count ? '无单独响应或缺少明细'
+          : traced[side].results.length < count ? '无单独响应或缺少明细'
           : row.tools[side] ? '工具出现在组合响应中，未单独报告本项用量' : '本阶段无单独响应'
         const hint = field === 'hitRate' ? cacheHint(row, side, count) : undefined
         return <td key={side + field} className={missing ? 'swe-missing' : undefined}
           title={missing ?? hint} aria-label={hint}>
-          <Metric value={value} base={side === 'platform' && row.comparable ? read('direct') : null}
+          <Metric value={value} base={side === 'platform' && comparable ? read('direct') : null}
             time={field === 'elapsed'} percent={field === 'hitRate'} />
         </td>
       }))}
@@ -179,7 +183,7 @@ function Stages({ paired }: { paired: Pairs }) {
         <button type="button" aria-pressed={full} onClick={() => setFull(true)}>全部指标</button>
       </div>
     </div>
-    {!count && <div className="swe-coverage">暂无双方均已判分且阶段用量完整的同题记录。</div>}
+    {!measured.comparable && <div className="swe-coverage">两侧分别统计已判题，仅同题同版且覆盖一致的指标显示差异。</div>}
     <div className="swe-scroll">
       <table aria-label="按阶段比较每题平均工具调用、响应、耗时和 Token 用量">
         <colgroup span={1} />
@@ -199,8 +203,9 @@ function Stages({ paired }: { paired: Pairs }) {
     </div>
     <div className="swe-notes">
       单项工具次数包含组合中的调用，组合行显示该组的调用次数。工具次数不可跨行相加，全程按调用去重。每次响应的耗时和 Token 仅归入一个阶段。
-      <br />“—”表示无独立响应或缺少记录。阶段记录 {count} / {paired.length} 题，工具计数 {toolCount} / {paired.length} 题，
-      响应细分 {traceCount} / {paired.length} 题。{traceCount < count && '旧报告无法拆分的用量仅保留在全程合计。'}
+      “—”表示无独立响应或缺少记录。按本侧已判题统计覆盖，无法拆分的用量仅保留在全程合计。
+      {sides.map(side => <div key={side}>{labels[side]}　阶段记录 {coverage(measured[side])}，工具计数 {coverage(counted[side])}，响应细分 {coverage(traced[side])}</div>)}
+      {measured.direct.results.some(isNative) && '直连响应耗时按各线程共用的全局计量更新间隔归属，包含等待时间。'}
     </div>
   </section>
 }
@@ -211,19 +216,19 @@ function UsageBar({ share }: { share: Value }) {
   </span>
 }
 
-function RoleCanvas({ paired }: { paired: Pairs }) {
-  const rows = roleComparison(paired)
-  const measured = paired.filter(item => item.direct.cache_calls?.length && item.platform.cache_calls?.length)
+function RoleCanvas({ cases }: { cases: ComparedCases }) {
+  const rows = roleComparison(cases)
+  const measured = measuredCases(cases, 'cache_calls')
   return <section id="swe-roles" className="panel swe-canvas swe-stages swe-roles" aria-label="角色对比">
     <div className="row">
       <h2><Users size={17} />角色对比</h2><span className="counter">按实际调用</span>
-      <span className="swe-cost">调用明细 {measured.length} / {paired.length} 题</span>
+      {sides.map(side => <span className="swe-cost" key={side}>{labels[side]} · 缓存调用明细 {coverage(measured[side])}</span>)}
     </div>
-    {rows.length ? <div className="swe-scroll">
+    <div className="swe-scroll">
       <table aria-label="按角色比较响应和上下文用量">
         <thead><tr>{['调用方', '调用', '响应', '工具', '最长连续搜读', '响应耗时', '首响未缓存', '命中率', '平均公共前缀', '平均重复字符', '总 Token']
           .map(label => <th key={label} scope="col">{label}</th>)}</tr></thead>
-        <tbody>{rows.map(row => <tr key={row.side + row.label} className={row.side + (row.summary ? ' swe-role-total' : '')}>
+        <tbody>{rows.map(row => <tr key={row.side + (row.summary ? 'total' : row.label)} className={row.side + (row.summary ? ' swe-role-total' : '')}>
           <th scope="row">{row.summary ? labels[row.side] : row.label}</th>
           <td>{number(row.calls)}</td><td>{number(row.responses)}</td><td>{number(row.tools)}</td>
           <td>{number(row.readStreak)}</td>
@@ -233,20 +238,23 @@ function RoleCanvas({ paired }: { paired: Pairs }) {
           <td><div className="swe-share"><UsageBar share={row.share} />{number(row.total)}</div></td>
         </tr>)}</tbody>
       </table>
-    </div> : <div className="swe-coverage">暂无可比较的角色记录。</div>}
+    </div>
     <div className="swe-notes">
-      {!!measured.length && sides.map(side => {
-        const calls = measured.flatMap(item => item[side].cache_calls ?? [])
-        const stats = cacheStats(calls)
+      {sides.map(side => {
+        const calls = measured[side].results.flatMap(item => item.cache_calls ?? [])
+        const stats = calls.length ? cacheStats(calls) : null
+        const native = measured[side].results.some(isNative)
         const warmup = calls.filter(call => call.role === 'warmup')
         const cost = warmup.reduce((sum, call) => sum + call.input_tokens - call.cached_input_tokens, 0)
         return <div key={side} className="swe-call-summary">
-          <b>{names[side]}</b><span>累计调用 {number(calls.length)} 次</span><span>平均首响 {duration(stats.firstMs)}</span>
-          <span>首次命中率 {ratio(stats.hit, stats.first)}</span><span>后续命中率 {ratio(stats.laterHit, stats.later)}</span>
-          {warmup.length > 0 && <span>预热未缓存 {number(cost)} / {number(stats.first + stats.later - stats.hit - stats.laterHit)} Token</span>}
+          <b>{names[side]}</b><span>累计调用 {stats ? number(calls.length) + ' 次' : '—'}</span>
+          <span>平均首响 {stats && !native ? duration(stats.firstMs) : '—'}</span>
+          <span>首次命中率 {stats ? ratio(stats.hit, stats.first) : '—'}</span><span>后续命中率 {stats ? ratio(stats.laterHit, stats.later) : '—'}</span>
+          {stats && warmup.length > 0 && <span>预热未缓存 {number(cost)} / {number(stats.first + stats.later - stats.hit - stats.laterHit)} Token</span>}
         </div>
       })}
-      最长连续搜读按单次调用内连续只做检索或阅读的响应数计算。色条表示该角色占本侧总 Token 的比例。首响未缓存为各次调用首次响应的未缓存输入之和。预热分母为本侧未缓存输入。公共前缀与重复行按字符计，两者可能重叠。
+      {measured.direct.results.some(isNative) && '直连各线程的响应耗时按全局计量更新间隔分摊，含等待，无法推算独立首响时延。'}
+      各侧按已判题统计，角色明细只列已记录的调用。最长连续搜读按单次调用内连续只做检索或阅读的响应数计算。色条表示该角色占本侧总 Token 的比例。首响未缓存为各次调用首次响应的未缓存输入之和。预热分母为本侧未缓存输入。公共前缀与重复行按字符计，两者可能重叠。
     </div>
   </section>
 }
@@ -277,17 +285,16 @@ function ToolRow({ stage, cases, stats }: {
           {observed < total && <small title="有记录的工具次数 / 工具总次数"> ({observed}/{total})</small>}
         </td>
       })) : <td className="swe-empty" colSpan={2 * toolFields.length}>
-        {stage === 'mixed' ? '展开查看同一响应中的所有工具，已计入各分类' :
-          stage === 'final' ? '展开查看未调用工具的响应' : '暂无双侧可比明细'}
+        {stage === 'mixed' ? '展开查看同一响应中的所有工具，已计入各分类' : '展开查看未调用工具的响应'}
       </td>}
     </tr>
     {open && <StageDetails cases={cases} stage={stage} />}
   </>
 }
 
-function ToolCanvas({ paired, cases, entries }: { entries: GpEntry[]; paired: ReturnType<typeof pairedCases>; cases: ComparedCases }) {
+function ToolCanvas({ cases, entries }: { entries: GpEntry[]; cases: ComparedCases }) {
   const [group, setGroup] = useState<'group' | 'stage' | 'kind' | 'action'>('group')
-  const { traceCount, summary } = toolComparison(paired)
+  const { traced, summary } = toolComparison(cases)
   const turns = cases.flatMap(item => sides.flatMap(side => item[side]?.tool_trace ?? []))
   const hasTrace = turns.length > 0
   const tools = turns.flatMap(turn => turn.responses.flatMap(response => response.tools))
@@ -298,7 +305,8 @@ function ToolCanvas({ paired, cases, entries }: { entries: GpEntry[]; paired: Re
     <div className="row">
       <h2><Wrench size={17} />工具对比</h2>
       {entries.length ? <span className="counter">GP · 实际调用</span> : <>
-        <span className="counter">每题平均</span><span className="counter">双侧明细 {traceCount} / {paired.length} 题</span>
+        <span className="counter">每题平均</span>
+        {sides.map(side => <span key={side} className="counter">{labels[side]} · 明细 {coverage(traced[side])}</span>)}
       </>}
       {hasTrace && <>
         <span className="swe-cost">点击行名展开工具明细</span>
@@ -337,7 +345,7 @@ function ToolCanvas({ paired, cases, entries }: { entries: GpEntry[]; paired: Re
         </table>
       </div>
       <div className="swe-notes">
-        均值只统计同版本、双方已判且工具明细齐全的题。一次工具调用可涉及多个阶段或操作，全程只计一次。展开后只列匹配工具，实测 Token 属于整次响应。
+        各侧仅统计有工具明细的已判题，覆盖的题目和版本一致才标升降。一次工具调用可涉及多个阶段或操作，全程只计一次。展开后只列匹配工具，实测 Token 属于整次响应。
         <br />工具耗时为各次独立耗时之和，可能并行。返回大小按 UTF-8 字节计，估算 Token 不计入实测。括号为已记录次数 / 工具次数，部分缺测只汇总已知值，不标升降。文件修改未返回文本时，大小与估算值显示“—”。
       </div>
     </> : entries.length ? null : <div className="swe-notes">所选报告未提供工具明细，无法比较独立耗时和返回量。</div>}
@@ -429,7 +437,7 @@ function CanvasNav() {
     <dialog id="swe-guide">
       <form method="dialog" className="row"><h2>统计口径</h2><button aria-label="关闭"><X size={18} /></button></form>
       <p>总览汇总各侧所选轮次，解决率只计已判任务。同题同版本且均已判分才比较差异。缓存属于输入，总 Token 为输入与输出之和。</p>
-      <p>阶段均值按双方记录齐全的同题计算。一次响应仅归一行。仅含检索和阅读的归入检索与阅读，多类操作中含测试或检查的归入组合验证，其余多类操作归入其他组合。</p>
+      <p>阶段和工具均值按各侧有记录的已判题计算，指标覆盖的题目和版本一致才比较。一次响应仅归一行。仅含检索和阅读的归入检索与阅读，多类操作中含测试或检查的归入组合验证，其余多类操作归入其他组合。</p>
       <p>耗时按连续用量更新的间隔统计，可能包含上次工具执行时间。全程含未分配耗时。工具独立计时，返回 Token 为估算值，不加入实际用量。</p>
       <p>GP 按角色阶段统计，每条阶段记录代表一次调用。辅助轮次及评测材料不同的题不计算差异。</p>
     </dialog>
@@ -551,9 +559,9 @@ function Comparison({ reports, picks, setPicks }: ComparisonProps) {
     {entries.length === 1 && left && right && <div className="swe-notes gp-mixed">
       GP 与 JP 使用不同的计量口径。下方阶段与角色仅列 GP 记录，两侧结果可在逐题验收核对。
     </div>}
-    {entries.length ? <GpUsage entries={entries} /> : <Stages paired={paired} />}
-    <ToolCanvas key={picks.left + ':' + picks.right} paired={paired} cases={cases} entries={entries} />
-    {entries.length ? <GpUsage entries={entries} byRole /> : <RoleCanvas paired={paired} />}
+    {entries.length ? <GpUsage entries={entries} /> : <Stages cases={cases} />}
+    <ToolCanvas key={picks.left + ':' + picks.right} cases={cases} entries={entries} />
+    {entries.length ? <GpUsage entries={entries} byRole /> : <RoleCanvas cases={cases} />}
     <div className="panel swe-canvas" id="swe-cases">
       <div className="row"><h2><CircleCheck size={17} />逐题验收</h2><span className="counter">{cases.length} 题</span></div>
       <section className="swe-grid" aria-label="逐题验收">

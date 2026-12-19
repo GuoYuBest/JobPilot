@@ -49,7 +49,7 @@ const mixed = {
   platform: { ...passed, stages: [{ ...read, stage: 'final' as const }], tool_counts: zero },
 }
 
-test('明细只对双侧有记录的已判题求均值，多分类工具全程只算一次，返回缺测保留覆盖数', () => {
+test('工具各侧有明细的已判题独立求均值，多分类工具全程只算一次，返回缺测保留覆盖数', () => {
   const command = {
     kind: 'commandExecution', stages: ['read', 'search'], actions: [], status: 'completed',
     elapsed_ms: 38, timing: 'reported', output_bytes: 12, output_chars: 5, estimated_tokens: 3,
@@ -79,21 +79,24 @@ test('明细只对双侧有记录的已判题求均值，多分类工具全程�
   ]
   assert.ok(validSnapshot({ report: { ...report, cases } }))
   const paired = pairedCases(cases)
-  const { traceCount, summary } = toolComparison(paired)
-  assert.equal(traceCount, 2)
-  assert.equal(stageComparison(paired).toolCount, 3)
+  const { traced, summary } = toolComparison(cases)
+  assert.equal(traced.paired, 2)
+  assert.equal(traced.direct.results.length, 4)
+  assert.equal(traced.platform.results.length, 2)
+  assert.equal(stageComparison(paired).counted.paired, 3)
+  assert.equal(summary('total')?.comparable, false)
   assert.deepEqual(summary('total')?.direct, {
-    calls: { value: 1, observed: 2, total: 2 },
-    failures: { value: 0.5, observed: 2, total: 2 }, elapsed: { value: 19, observed: 2, total: 2 },
-    bytes: { value: 6, observed: 1, total: 2 }, estimate: { value: 1.5, observed: 1, total: 2 },
+    calls: { value: 1.5, observed: 6, total: 6 },
+    failures: { value: 0.75, observed: 6, total: 6 }, elapsed: { value: 28.5, observed: 6, total: 6 },
+    bytes: { value: 9, observed: 3, total: 6 }, estimate: { value: 2.25, observed: 3, total: 6 },
   })
   assert.equal(summary('total')?.platform.elapsed.value, null)
   assert.equal(summary('total')?.platform.calls.value, 0)
   assert.deepEqual(summary('commandExecution'), summary('read'))
   assert.deepEqual(summary('fileChange'), summary('edit'))
-  assert.equal(toolComparison([paired[2]]).summary('total'), null)
+  assert.equal(toolComparison([paired[2]]).summary('total')?.platform.calls.value, null)
   assert.deepEqual(summary('search'), summary('read'))
-  assert.equal(summary('read')?.direct.elapsed.value, 19)
+  assert.equal(summary('read')?.direct.elapsed.value, 28.5)
   assert.equal(summary('edit')?.direct.elapsed.value, 0)
   assert.equal(summary('edit')?.direct.bytes.value, null)
   assert.equal(summary('mixed'), null)
@@ -117,16 +120,16 @@ test('工具计数允许同次多类及零次，拒绝缺阶段、缺字段、�
   }
 })
 
-test('阶段按总输入加权命中率，工具仅统计双侧计数齐全的同题，混合和无工具不拆分', async t => {
+test('阶段按本侧总输入加权命中率，工具计数独立统计，混合和无工具不拆分', async t => {
   const historical = { ...mixed, id: 'JP-2', direct: {
     ...mixed.direct, input_tokens: 0, tool_counts: null,
     stages: [{ ...read, stage: 'mixed' as const, input_tokens: 0, cached_input_tokens: 0 }],
   }, platform: { ...mixed.platform, tool_counts: mixed.direct.tool_counts } }
   const cases = [mixed, historical, { ...mixed, id: 'JP-3', direct: { ...mixed.direct, status: 'blocked' as const } }]
-  const { count, toolCount, overall, rows } = stageComparison(pairedCases(cases))
-  assert.equal(count, 2)
-  assert.equal(toolCount, 1)
-  assert.deepEqual(overall.tools, { direct: 2, platform: 0 })
+  const { measured, counted, overall, rows } = stageComparison(cases)
+  assert.equal(measured.paired, 2)
+  assert.equal(counted.paired, 1)
+  assert.deepEqual(overall.tools, { direct: 2, platform: 2 / 3 })
   assert.equal(overall.direct?.hitRate, 1 / 3)
   assert.equal(stageComparison(pairedCases([historical])).overall.direct?.hitRate, null)
   assert.deepEqual(rows.map(row => [row.label, row.tools?.direct]), [
@@ -142,15 +145,15 @@ test('阶段按总输入加权命中率，工具仅统计双侧计数齐全的�
   })
   assert.match(page.textContent, /阶段记录 2 \/ 2 题.*工具计数 1 \/ 2 题/)
   const search = panel(page, '阶段对比').one('tbody').all('tr')[0]
-  assert.deepEqual(search.all('td').map(cell => cell.textContent), ['2', ...Array(8).fill('—'), '0', ...Array(8).fill('—')])
-  assert.equal(search.one('span').attributes.get('title'), '低于左侧 2')
+  assert.deepEqual(search.all('td').map(cell => cell.textContent), ['2', ...Array(8).fill('—'), '0.667', ...Array(8).fill('—')])
+  assert.equal(search.all('span').length, 0)
   const edit = panel(page, '阶段对比').one('tbody').all('tr')[3]
   assert.deepEqual(edit.all('td').map(cell => cell.textContent), ['0', ...Array(8).fill('—'), '0', ...Array(8).fill('—')])
   assert.equal(edit.all('span').length, 0)
   assert.equal(panel(page, '阶段对比').one('tfoot').all('td')[0].textContent, '2')
   const totals = panel(page, '阶段对比').one('tfoot').all('td')
   assert.match(totals[5].attributes.get('title')!, /共 4 次响应\n缓存输入 10 ÷ 输入 30 ≈ 33.33%/)
-  assert.match(totals[14].attributes.get('title')!, /缓存输入 20 ÷ 输入 60 ≈ 33.33%\n直连 33.33%，两侧持平/)
+  assert.match(totals[14].attributes.get('title')!, /缓存输入 30 ÷ 输入 90 ≈ 33.33%$/)
   assert.equal(search.all('td')[14].attributes.has('aria-label'), false)
 })
 
@@ -174,25 +177,27 @@ test('阶段计数、时间和 Token 需与单题一致，旧报告仍可读取'
   }
 })
 
-test('同题均值仅计双方已判且埋点齐全的题，缓存不重复累加，未出现阶段仍用同一分母', () => {
+test('单侧缺阶段不影响对方的统计，缓存不重复累加，未出现阶段仍用同一分母', () => {
   const paired = pairedCases([
     measured, { ...measured, id: 'JP-002', direct: { ...example.direct, stages: [{ ...read, stage: 'edit' }] } },
     { ...measured, id: 'JP-003', platform: passed }, { ...measured, id: 'JP-004', direct: null },
     { ...measured, id: 'JP-005', platform: { ...passed, status: 'blocked', stages: [read] } },
   ])
   assert.equal(paired.length, 3)
-  const { rows, overall, count } = stageComparison(paired)
-  assert.equal(count, 2)
+  const { rows, overall, measured: samples } = stageComparison(paired)
+  assert.equal(samples.paired, 2)
+  assert.equal(overall.comparable, false)
   assert.equal(rows.length, 10)
   assert.deepEqual(rows.filter(row => row.direct || row.platform).map(row => row.label), ['阅读', '修改'])
   assert.deepEqual(rows[1].direct, {
-    responses: 1, elapsed: 40, input: 15, cached: 5, hitRate: 1 / 3, uncached: 10, output: 10, total: 25,
+    responses: 4 / 3, elapsed: 160 / 3, input: 20, cached: 20 / 3, hitRate: 1 / 3,
+    uncached: 40 / 3, output: 40 / 3, total: 100 / 3,
   })
   assert.equal(rows[1].platform, null)
   assert.deepEqual(overall.platform, {
     responses: 2, elapsed: 100, input: 30, cached: 15, hitRate: 0.5, uncached: 15, output: 20, total: 50,
   })
-  assert.equal(stageComparison(pairedCases([example])).count, 0)
+  assert.equal(stageComparison(pairedCases([example])).measured.paired, 0)
 })
 
 test('严格校验代码评测快照与结果证据，拒绝非法链接、缺分或错误分母', () => {
@@ -237,7 +242,7 @@ test('代码评测可直达、刷新只发 GET，区分无报告和失败，保�
   assert.match(page.textContent, /修复任务.*<em>模拟需求<\/em>.*回归未通过.*验收通过/)
   assert.equal(page.all('em').length, 0)
   assert.equal(page.one('a', '查看请求 ').attributes.get('href'), '#request=' + passed.request_id)
-  assert.match(page.textContent, /暂无双方均已判分且阶段用量完整/)
+  assert.match(page.textContent, /阶段记录 0 \/ 1 题/)
   await fire(page.one('button', '刷新报告'))
   assert.match(page.textContent, /阶段记录 1 \/ 1 题.*工具计数 0 \/ 1 题/)
   const table = panel(page, '阶段对比').one('table')

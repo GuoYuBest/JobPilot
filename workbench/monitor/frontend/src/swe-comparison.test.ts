@@ -104,7 +104,7 @@ test('固定读取左直连右工作台，按左侧顺序和右侧余项排列�
   assert.equal(latest.cases[0].direct, null)
 })
 
-test('同号但起点、参考、需求、红绿数任一不同均拆开，未配对结果不进入均值', () => {
+test('同号但起点、参考、需求、红绿数任一不同均拆开，未配对结果不计算差异', () => {
   for (const change of [
     { base: '3'.repeat(40) }, { reference: '4'.repeat(40) }, { requirement: '其他需求' },
     { red: 2 }, { green: 3 },

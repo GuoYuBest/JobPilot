@@ -106,6 +106,10 @@ def read_trial_receipt(dest: Path, arm: Arm) -> tuple[Path, TrialReceipt]:
         return TrialReceipt.model_validate(parse_unique_json(raw.decode("utf8")))
 
     receipt = read(dest)
+    if receipt.native_agents and (
+        arm != "direct" or receipt.runtime_policy or (dest / "continuation").exists()
+    ):
+        raise ValueError("原生多 Agent 回执与作答入口不符")
     if receipt.runtime_policy and arm != "platform":
         raise ValueError("实际调度策略仅适用于工作台")
     if (dest / "continuation").exists():
@@ -116,6 +120,7 @@ def read_trial_receipt(dest: Path, arm: Arm) -> tuple[Path, TrialReceipt]:
             arm != "platform"
             or first.runtime_policy
             or receipt.runtime_policy
+            or receipt.native_agents
             or first.status != "blocked"
             or not first.request_id
             or first.request_id != receipt.request_id
@@ -133,6 +138,14 @@ def evaluate(
     if not dest.exists():
         return None
     dest, receipt = read_trial_receipt(dest, arm)
+    if receipt.native_agents and (
+        task.id != "JP-001"
+        or (
+            receipt.patch_sha256
+            and not (receipt.cache_calls and receipt.tool_trace and len(receipt.tool_trace) == 3)
+        )
+    ):
+        raise ValueError("原生多 Agent 题目或计量不符")
     if receipt.status == "blocked":
         return receipt
     if receipt.status == "error" and not receipt.patch_sha256:
@@ -158,6 +171,11 @@ def evaluate(
         if all(results.values())
         else "未通过 " + "、".join(k for k in results if not results[k])[:360]
     )
+    if receipt.native_agents:
+        receipt.reason += (
+            " Codex 原生多 Agent，依次记录主线程和两个子线程。"
+            "响应耗时按跨线程相邻用量更新间隔分配。子线程模型与档位未独立核实。"
+        )
     return receipt
 
 
@@ -244,6 +262,9 @@ def main() -> None:
     parser.add_argument("--execute", action="store_true")
     forks = parser.add_mutually_exclusive_group()
     forks.add_argument(
+        "--native-agents", action="store_true", help="JP-001 直连使用原生主线程和两个子线程"
+    )
+    forks.add_argument(
         "--runtime-policy", action="store_true", help="按本机配置和调度计划选择模型和档位"
     )
     forks.add_argument("--fork", action="store_true", help="工作台从本轮公共资料派生独立临时会话")
@@ -253,6 +274,14 @@ def main() -> None:
     )
     parser.add_argument("--resume-access", metavar=("REQUEST_ID", "REVISION"), nargs=2)
     args = parser.parse_args()
+    if args.native_agents and (
+        args.action != "run"
+        or args.arm != "direct"
+        or args.case != "JP-001"
+        or not args.execute
+        or args.resume_access
+    ):
+        parser.error("原生多 Agent 仅限新 JP-001 直连作答并显式执行")
     if args.code_map and not args.warm_fork:
         parser.error("--code-map 只能配合 --warm-fork 使用")
     if (args.fork or args.warm_fork or args.runtime_policy) and (
@@ -297,6 +326,8 @@ def main() -> None:
             resume = (rid, int(rev))
             dest = dest / "continuation"
         modes = {"fork": args.fork, "warm_fork": args.warm_fork}
+        if args.native_agents:
+            modes["native_agents"] = True
         if args.code_map:
             modes["code_map"] = True
         if args.runtime_policy:

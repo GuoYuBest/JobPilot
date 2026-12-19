@@ -12,9 +12,10 @@ import pytest
 
 from workbench.agents import Role
 from workbench.logger.codex_events import CodexEvents
-from workbench.logger.swe_usage import TurnMeter
+from workbench.logger.swe_usage import TurnMeter, measure_trial, start_meter
 from workbench.models import swe_driver
 from workbench.models.codex_workspace import codex_command, evaluation_workspace
+from workbench.models.native_usage import NativeUsage
 from workbench.models.swe_driver import PlanningStep, _Session, run_metered
 from workbench.tools import agent_tools, tool_cache
 from workbench.tools.continuation import read_session
@@ -85,6 +86,75 @@ def _session(root: Path, write: bool = False) -> _Session:
     session = _Session([*cmd, "-"], root, b"prompt", CodexEvents(None), TurnMeter())
     session.receive(b'{"id":1,"result":{}}')
     return session
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "parent",
+        "root_turn",
+        "turn",
+        "failed",
+        "late",
+        "missing",
+        "usage",
+        "extra",
+        "rerouted",
+        "error",
+        "duplicate",
+        "merged",
+        "pending",
+        "unclosed",
+    ],
+)
+def test_native_rejects_incomplete_or_unrelated_work(fault: str) -> None:
+    with measure_trial():
+        meter = start_meter("direct")
+        usage = NativeUsage(meter)
+        tokens = dict(inputTokens=10, cachedInputTokens=2, outputTokens=3)
+        meter.observe("thread/tokenUsage/updated", dict(tokenUsage=dict(total=tokens, last=tokens)))
+
+        def emit(method: str, **params: Any) -> None:
+            usage.observe(method, dict(threadId=key, **params), "main", "root")
+
+        with pytest.raises(ValueError, match="原生"):
+            for key in ("a", "b", "c")[: 3 if fault == "extra" else 1 if fault == "missing" else 2]:
+                turn = dict(id=key, rootTurnId="foreign" if fault == "root_turn" else "root")
+                emit(
+                    "thread/started",
+                    thread=dict(id=key, parentThreadId="other" if fault == "parent" else "main"),
+                )
+                emit("turn/started", turn=turn)
+                if fault == "duplicate":
+                    emit("turn/started", turn=turn)
+                if fault in ("rerouted", "error"):
+                    emit(
+                        "model/rerouted" if fault == "rerouted" else "error",
+                        turnId=key,
+                        willRetry=False,
+                    )
+                last = dict(tokens, outputTokens=2) if fault == "merged" else tokens
+                if fault == "unclosed":
+                    emit("item/started", turnId=key, item=dict(id="tool", type="commandExecution"))
+                if fault != "usage":
+                    emit(
+                        "thread/tokenUsage/updated",
+                        turnId="bad" if fault == "turn" else key,
+                        tokenUsage=dict(total=tokens, last=last),
+                    )
+                if fault == "pending":
+                    emit("item/started", turnId=key, item=dict(id="tool", type="commandExecution"))
+                emit(
+                    "turn/completed",
+                    turn=dict(turn, status="failed" if fault == "failed" else "completed"),
+                )
+                if fault == "late":
+                    emit(
+                        "thread/tokenUsage/updated",
+                        turnId=key,
+                        tokenUsage=dict(total=tokens, last=tokens),
+                    )
+            usage.finish(dict(input_tokens=10, cached_input_tokens=2, output_tokens=3))
 
 
 _DYNAMIC_SERVER = """

@@ -61,8 +61,8 @@ const single = {
 
 test('固定十阶段，单项计数包含组合调用，互斥响应按输入加权且全程去重', () => {
   const stats = stageComparison(pairedCases([item, single]))
-  assert.equal(stats.count, 2)
-  assert.equal(stats.traceCount, 2)
+  assert.equal(stats.measured.paired, 2)
+  assert.equal(stats.traced.paired, 2)
   assert.deepEqual(stats.rows.map(row => row.label),
     ['检索', '阅读', '检索与阅读', '修改', '测试', '检查', '组合验证', '其他组合', '无工具响应', '其他操作'])
   const [search, read, both, edit, , , validation, , final] = stats.rows
@@ -113,15 +113,19 @@ test('角色按调用计合计，首响按每个调用重置，缺少缓存字�
   assert.equal(rows[1].total, rows[2].total! + rows[3].total!)
 })
 
-test('旧报告只使用可核对的原有阶段，未判或单侧缺阶段不参与，无法拆出的组合不补零', () => {
+test('旧报告各侧独立使用已判的原有阶段，无法拆出的组合不补零', () => {
   const skipped = [
     { ...item, direct: { ...item.direct!, stages: null, tool_trace: null, tool_counts: null } },
     { ...item, platform: null }, { ...item, direct: { ...item.direct!, status: 'blocked' as const } },
   ]
-  assert.deepEqual(stageComparison(pairedCases([single, ...skipped])), stageComparison(pairedCases([single])))
+  const partial = stageComparison([single, ...skipped])
+  assert.equal(partial.measured.direct.results.length, 2)
+  assert.equal(partial.measured.platform.results.length, 3)
+  assert.equal(partial.measured.paired, 1)
+  assert.equal(partial.overall.comparable, false)
   const legacy = { ...item, platform: { ...item.platform!, tool_trace: null } }
   const stats = stageComparison(pairedCases([legacy]))
-  assert.equal(stats.traceCount, 0)
+  assert.equal(stats.traced.paired, 0)
   assert.equal(stats.rows[0].tools.platform, 2)
   assert.equal(stats.rows[2].tools.platform, null)
   assert.equal(stats.rows[2].comparable, false)
@@ -132,11 +136,13 @@ test('旧报告只使用可核对的原有阶段，未判或单侧缺阶段不�
   assert.equal(roles[1].total, 58)
 })
 
-test('缺单侧工具计数的题不进入另一侧的工具分子，局部缺测不能当作零次稀释组合', () => {
+test('工具计数独立按本侧覆盖计算，局部缺测不能当作零次稀释组合', () => {
   const old = { ...item, id: 'old', platform: { ...item.platform!, tool_counts: null, tool_trace: null } }
   const stats = stageComparison(pairedCases([item, old]))
-  assert.equal(stats.toolCount, 1)
-  assert.equal(stats.traceCount, 1)
+  assert.equal(stats.counted.paired, 1)
+  assert.equal(stats.traced.paired, 1)
+  assert.equal(stats.overall.comparable, true)
+  assert.equal(stats.overall.toolsComparable, false)
   assert.deepEqual(stats.rows[0].tools, { direct: 3, platform: 2 })
   assert.deepEqual(stats.overall.tools, { direct: 4, platform: 3 })
   assert.equal(stats.rows[2].tools.direct, 4)
