@@ -1,0 +1,38 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:/Python314/python.exe -I -S -B C:/ProgramData/OpenAI/Codex/jobpilot_plan_guard.py --root D:/JobPilot",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^Bash$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:/Python314/python.exe -I -S -B C:/ProgramData/OpenAI/Codex/jobpilot_plan_guard.py --root D:/JobPilot",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:/Python314/python.exe -I -S -B C:/ProgramData/OpenAI/Codex/jobpilot_plan_guard.py --root D:/JobPilot",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
