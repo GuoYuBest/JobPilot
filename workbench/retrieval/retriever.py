@@ -11,9 +11,9 @@ from workbench.retrieval.code_search import can_refine_candidates, matches_symbo
 
 from .index import SourceIndex, is_test_case
 from .models import Match, RetrievalRequest, RetrievalResult, Status
-from .query import named_targets
+from .query import SOURCE_PATH, named_targets
 from .routes import route_mentions
-from .search import search
+from .search import hybrid_file_candidates, search
 from .selector import prefer_definition, select_definitions
 
 _INTERFACE = re.compile(r"接口|契约|请求体|响应体|\b(?:api|interface|schema)\b", re.I | re.ASCII)
@@ -168,12 +168,37 @@ class CodeRetriever:
             gaps.append("test")
         return gaps
 
+    def _file_candidates(self, task: str, pool: list[Symbol], ambiguous: bool) -> list[Symbol]:
+        """仅补足单项命中或按文件顺序兜底的查询，显式符号由文件筛选器拒绝。"""
+        if not pool or (len(pool) > 1 and not ambiguous) or self._index.errors:
+            return []
+        paths = SOURCE_PATH.findall(task.replace("\\", "/"))
+        if len(paths) != 1:
+            return []
+        prefix = paths[0] + ":"
+        if any(k.startswith(prefix) for k in self._index.duplicates) or any(
+            not s.name.startswith(prefix) or s.name not in self._index.local_python for s in pool
+        ):
+            return []
+        # 只取同一快照中的 Python 生产定义，不引入测试或路由合成项。
+        symbols = [
+            s
+            for s in self._index.definitions
+            if s.name.startswith(prefix) and s.name in self._index.local_python
+        ]
+        return hybrid_file_candidates(task, symbols, single=None if ambiguous else pool[0])
+
     def _locate(
         self, request: RetrievalRequest, session: GemmaSession
     ) -> tuple[list[Symbol], bool]:
         task = request.task
         original = search(self._index, task, ())
         pool, ambiguous = original
+        if request.use_gemma and (merged := self._file_candidates(task, pool, ambiguous)):
+            try:
+                return select_definitions(session, task, merged), False
+            except (ValueError, RuntimeError):
+                return original
         if (
             not request.use_gemma
             or ambiguous

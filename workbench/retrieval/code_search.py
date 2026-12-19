@@ -4,7 +4,7 @@ import logging
 import re
 import sqlite3
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
@@ -67,6 +67,7 @@ _SOURCE = re.compile(
     + r")(?![\w./:\-])",
     re.ASCII | re.IGNORECASE,
 )
+LEXICAL_CUTOFF = 0.4
 _FOLLOW_UP = {"repair", "test", "review"}
 
 
@@ -100,12 +101,10 @@ def can_refine_candidates(task: str, symbols: list[Symbol], duplicates: Iterable
     )
 
 
-def rank_symbols(
-    query: str, symbols: list[Symbol], *, limit: int = 3, candidate_pool: bool = False
-) -> list[Symbol]:
-    """关键词命中提供起点，直接依赖和调用者仅在同批候选中加权。"""
-    if not symbols or limit < 1:
-        return []
+def symbol_scores(query: str, symbols: list[Symbol]) -> dict[str, float]:
+    """按符号和文件内 BM25 评分，不含调用关系奖励。"""
+    if not symbols:
+        return {}
     # 保留模块名之外的限定符号和下划线，不将文件名误当成符号。
     query = _SOURCE.sub("", _EXCLUDE.sub("", query.replace("\\", "/")))
     names = {
@@ -125,6 +124,16 @@ def rank_symbols(
         match = any("_" in word and word in identifiers for word in names - base_names)
         lexical = scores.get(i, 0.0) / peak if len(terms) >= 2 else 0.0
         base[symbol.name] = lexical + (exact or float(match))
+    return base
+
+
+def rank_symbols(
+    query: str, symbols: list[Symbol], *, limit: int = 3, candidate_pool: bool = False
+) -> list[Symbol]:
+    """关键词命中提供起点，直接依赖和调用者仅在同批候选中加权。"""
+    if not symbols or limit < 1:
+        return []
+    base = symbol_scores(query, symbols)
     # 只扩展一跳，关联奖励不累加，避免通用工具因引用多而淹没目标。
     boosted = base.copy()
     for symbol in symbols:
@@ -135,7 +144,7 @@ def rank_symbols(
                     boosted[symbol.name], base[symbol.name] + 0.5 * base[target]
                 )
     selected: list[Symbol] = []
-    cutoff = 0.0 if candidate_pool else 0.4 * max(boosted.values())
+    cutoff = 0.0 if candidate_pool else LEXICAL_CUTOFF * max(boosted.values())
     for symbol in sorted(symbols, key=lambda s: (-boosted[s.name], s.name)):
         if boosted[symbol.name] <= 0 or boosted[symbol.name] < cutoff:
             break
@@ -197,8 +206,15 @@ def build_candidate_cards(pool: list[Symbol]) -> list[str]:
     return cards
 
 
+type FileExpansion = Callable[[str, list[Symbol]], list[Symbol]]
+
+
 def _choose_symbols(
-    ranking: _Ranking, symbols: list[Symbol], fingerprint: bytes, snapshots: list[_SourceSnapshot]
+    ranking: _Ranking,
+    symbols: list[Symbol],
+    fingerprint: bytes,
+    snapshots: list[_SourceSnapshot],
+    expand: FileExpansion | None,
 ) -> list[Symbol]:
     """只在首个有效快照上问一次。候选变更后退回当前快照的静态排序。"""
     if ranking.code_selection is not None:
@@ -210,10 +226,11 @@ def _choose_symbols(
     if ranking.has_checked_candidates:
         return []
     ranking.has_checked_candidates = True
-    duplicates = (key for snapshot in snapshots for key in snapshot.duplicates)
+    duplicates = {key for snapshot in snapshots for key in snapshot.duplicates}
     if not can_refine_candidates(ranking.text, symbols, duplicates):
         return []
-    pool = [
+    merged = expand(ranking.text, symbols) if expand and not duplicates else []
+    pool = merged or [
         s
         for s in rank_symbols(ranking.text, symbols, limit=8, candidate_pool=True)
         if len(s.name) <= 150
@@ -223,7 +240,7 @@ def _choose_symbols(
     cards = build_candidate_cards(pool)
     start = perf_counter()
     try:
-        ids = select_candidates(ranking.text, cards)
+        ids = select_candidates(ranking.text, cards, for_definitions=bool(merged))
     except (ValueError, RuntimeError):
         ids = ()
         log_event(
@@ -303,7 +320,9 @@ def _prioritize_changes(picks: list[Symbol], snapshots: list[_SourceSnapshot]) -
     return result
 
 
-def code_guidance(root: Path, phase: str | None) -> str | None:
+def code_guidance(
+    root: Path, phase: str | None, *, expand: FileExpansion | None = None
+) -> str | None:
     """只返回候选坐标。每轮角色调用都重新核实文件身份与内容。"""
     ranking = _scope.get()
     if (
@@ -329,7 +348,7 @@ def code_guidance(root: Path, phase: str | None) -> str | None:
                 snapshots.append(cached)
                 symbols.extend(cached.symbols.values())
             selected = (
-                _choose_symbols(ranking, symbols, stamp.digest(), snapshots)
+                _choose_symbols(ranking, symbols, stamp.digest(), snapshots, expand)
                 if ranking.mode == "gemma_code" and symbols
                 else []
             )

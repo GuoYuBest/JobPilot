@@ -44,7 +44,7 @@ print(result.status, result.matches, result.missing)
 
 1. [宿主](../tools/retrieval_scope.py)复用 [Git 工具清单](../tools/tool_scope.py)和[快照校验](../tools/file_snapshot.py)，读取清单内已跟踪的 `workbench/` Python 模块、根目录 `tests/test_*.py` 和 `workbench/monitor/frontend/src/` 下的 TypeScript、TSX 与相关测试。保留敏感文件、隐藏测试、SWE 判分及检索题库隔离。单文件上限 256 KiB，共计至多 512 份、8 MiB。配置、模型、用户给出的路径均不能自行增加可读文件。
 2. [请求](models.py)的范围须与索引快照一致。角色标识不授予权限。普通筛选只提供本轮任务和候选的限定名、形参或类型及引用编号。模型生成的词不能指定文件、触发工具或排除宿主限制。
-3. [检索入口](retriever.py)按快照建立[索引](index.py)，[静态搜索](search.py)复用现有 Python AST、标识符匹配、SQLite FTS5 BM25 和源码行号。先用原话搜索。精确命名、指定路由、同名歧义或候选少于两项时跳过扩词和普通筛选。开启辅助后，其他任务可由 [Gemma](../models/README.md)扩展业务词。扩展后仍有多个候选且无歧义才从最多 8 项中[选择](selector.py)至多 3 个主定义。模型有效空选保留为空，异常时按原文静态检索，不自动重试。LangChain 的通用检索器和 Python 文本切分器无法核实作用域、直接调用和原始行号。
+3. [检索入口](retriever.py)按快照建立[索引](index.py)，[静态搜索](search.py)复用现有 Python AST、标识符匹配、SQLite FTS5 BM25 和源码行号。先用原话搜索。精确命名、指定路由、同名歧义或候选少于两项时跳过扩词和普通筛选。指定单个文件时可先走[文件内混合检索](#文件内混合检索)。开启辅助后，其他任务可由 [Gemma](../models/README.md)扩展业务词。扩展后仍有多个候选且无歧义才从最多 8 项中[选择](selector.py)至多 3 个主定义。模型有效空选保留为空，异常时按原文静态检索，不自动重试。LangChain 的通用检索器和 Python 文本切分器无法核实作用域、直接调用和原始行号。
 4. 为主定义扩展直接调用、接口、测试及普通引用。总上限 1 至 20 项。返回 `name`（相对路径与限定名）、`line`、`end`、`relation`、`is_interface` 和 `endpoints`。辅助函数和间接关联的 `related_test` 只提供线索。静态引用不能证明测试执行通过。
 
 ## 接口和调用关系
@@ -69,7 +69,7 @@ print(result.status, result.matches, result.missing)
 
 ## 工作台接入
 
-[系统设置](http://127.0.0.1:8765/#settings)的「Gemma 辅助代码检索」默认关闭。对新 Codex 请求，勾选并保存使用 `gemma_code`，取消后恢复 `static`。点名 Python 文件的[定位提示](code_search.py)只让模型筛选已有候选，空选沿用静态排序。全库预检索按上文扩词和筛选。两条路径在同一请求内共用一次判断，跨角色不再推理。文件变化后按当前快照静态重查。公开评测绑定的全库预检索保留静态限制。
+[系统设置](http://127.0.0.1:8765/#settings)的「Gemma 辅助代码检索」默认关闭。对新 Codex 请求，勾选并保存使用 `gemma_code`，取消后恢复 `static`。点名 Python 文件的[定位提示](code_search.py)只让模型筛选宿主提供的候选，空选沿用静态排序。全库预检索按上文扩词和筛选。两条路径在同一请求内共用一次判断，跨角色不再推理。文件变化后按当前快照静态重查。公开评测绑定的全库预检索保留静态限制。
 
 [索引](index.py)借助标准库 `cached_property` 在首次词项查询时才对当前快照的全部定义分词。精确符号或路由直接命中时跳过这一步。复用 LangChain 提示模板和本机 ChatOllama，原话的搜索结果直接用于回退。LangChain 缓存无法核对授权清单与当前文件指纹。点名文件时，坐标、跟踪变动和片段使用同一组符合长度限制的候选。
 
@@ -84,6 +84,14 @@ print(result.status, result.matches, result.missing)
 [Python 索引](code_index.py)沿用 AST 中的调用表达式和导入绑定，分别记录首次直接调用和首次成员调用行。后者可用于定位已绑定类型或带明确类型标注的参数的读写，例如反序列化。单独的类型标注不计入调用，跨文件推断出的附加关系不生成行号。LangChain 通用检索接口无法区分这些引用。仅在[首轮快照](../context/source_context.py)选择片段和建议补查范围时使用，结果分类与权限不变。见[成员调用回归](../../tests/test_source_context.py)。
 
 见[模拟集成测试](../tests/test_retriever.py)、[角色提示验证](../../tests/test_development.py)和[真实仓库评测](../evaluation/README.md)。
+
+### 文件内混合检索
+
+启用 Gemma 检索时，自然语言点名一个已核验的工作台 Python 文件且包含 2–64 个生产定义，才考虑[混合召回](search.py)。上限用于控制单次 CPU 编码成本，超过时保留原流程。全库入口只补单项静态命中或没有词项命中时按文件顺序给出的候选。先进入点名定位的角色通过[宿主回调](../tools/retrieval_scope.py)复用相同召回逻辑。两条入口共用一次判断，不重试。公开任务、明确符号、重复限定名、路由、列全、范围受限、任务过长及敏感摘要等跳过扩展。大写业务专名须在 AST 文档摘要中按原词出现，仅有调用或引用时跳过扩展。保留原有检索权限和快照复核。
+
+1. [符号评分](code_search.py)复用原始 SQLite FTS5 BM25 与 AST，取本文件内的词项排名，不加调用关系奖励。[语义模型](semantic_rank.py)通过 `open_ranker().scores` 在 CPU 上独立检索限定名、签名与 AST 文档摘要，避免只在词项已命中时才有机会参与。复用本机缓存的 BGE、LangChain HuggingFaceEmbeddings、输入长度验证和计量，无下载、持久向量库或交叉编码器。通用文本切分和文档排序不能核对源码坐标和权限。
+2. 原始分值不可直接相加，按名次交替选取，去掉重复和重叠范围，最多 8 项。全库入口若仅有一项静态命中，且为文件内词项首位，次名不足其 40% 或没有次名，语义也排前三，则保留静态结果。此规则复用原词项候选的相对门槛，不是置信概率。
+3. Gemma 只接收任务与原有符号卡，最多选 3 项，不接收 BGE 使用的正文摘要。BGE 不可用时沿用原通道，Gemma 异常回到静态，正常空选仍按各入口原语义处理。BGE 加载及打分使用 `semantic.loaded`、`semantic.scored`，不可用记 `retrieval.lexical`。耗时计入检索，Gemma 调用数和 Token 不含 BGE。见[混合检索回归](../tests/test_file_retrieval.py)。
 
 ### 普通主定义的选择
 

@@ -19,6 +19,7 @@ from workbench.retrieval.code_search import _overlap
 from workbench.retrieval.index import is_test_case
 from workbench.retrieval.project_ranking import _scope
 from workbench.retrieval.query import SOURCE_PATH, can_discover
+from workbench.retrieval.search import hybrid_file_candidates
 from workbench.tools.file_snapshot import read_snapshot
 
 from .tool_scope import PRIVATE_KEY, ToolError, list_sources, source_scope
@@ -126,6 +127,15 @@ def resolve_discovery_query(root: Path, text: str) -> tuple[str, list[str]] | No
     if not can_discover(probe.replace("\\", "/") if paths else task, with_paths=bool(paths)):
         return None
     return task, paths
+
+
+def expand_file_candidates(task: str, symbols: list[Symbol]) -> list[Symbol]:
+    """点名定位已核验 Git 来源。公开评测和非公开源码不参与语义扩展。"""
+    if _public_task.get() is not None or not all(
+        is_public_source(s.name.partition(":")[0], include_frontend=False) for s in symbols
+    ):
+        return []
+    return hybrid_file_candidates(task, symbols)
 
 
 def has_public_paths(root: Path, paths: list[str]) -> bool:

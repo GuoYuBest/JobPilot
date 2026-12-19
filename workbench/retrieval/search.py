@@ -1,14 +1,28 @@
 """优先核对任务点名的符号，其余按当前快照中的检索词和定义打分。"""
 
+import logging
 import re
+import sqlite3
 from collections import Counter
+from itertools import zip_longest
 
+from workbench.logger import log_event
 from workbench.retrieval.code_index import Symbol
-from workbench.retrieval.code_search import _EXCLUDE, _GENERIC, _IDENTIFIER, _overlap
+from workbench.retrieval.code_search import (
+    _EXCLUDE,
+    _GENERIC,
+    _IDENTIFIER,
+    _SOURCE,
+    LEXICAL_CUTOFF,
+    _overlap,
+    can_refine_candidates,
+    symbol_scores,
+)
 from workbench.retrieval.project_ranking import _bm25, _words
+from workbench.tools.tool_scope import PRIVATE_KEY, redact_source
 
-from .index import SourceIndex
-from .query import SOURCE_PATH
+from .index import SourceIndex, _is_test
+from .query import COMPLETE_LIST, SOURCE_PATH, can_discover, named_targets
 from .routes import matches_request, route_mentions
 
 _NAMED = re.compile(
@@ -16,6 +30,92 @@ _NAMED = re.compile(
     re.ASCII,
 )
 _LIMIT = 8
+_FILE_LIMIT = 64
+_FILE_TARGET = re.compile(
+    r"""(?:函数|方法|类|入口|定义|名为|定位|查找|找出|[`"'“‘「])\s*[A-Za-z_]"""
+    r"|[A-Za-z_]\w*\s*(?:的\s*)?(?:定义|实现|函数|方法|类|入口|\(|[。？！?!，,]|$)",
+    re.ASCII,
+)
+
+
+def hybrid_file_candidates(
+    task: str, symbols: list[Symbol], *, single: Symbol | None = None
+) -> list[Symbol]:
+    """只合并同一已核准文件的两路候选。空列表表示沿用原检索。"""
+    task = task.replace("\\", "/")
+    paths = SOURCE_PATH.findall(task)
+    if (
+        len(paths) != 1
+        or len(task) > 4096
+        or not _SOURCE.fullmatch(paths[0])
+        or _is_test(paths[0])
+        or not can_discover(task, with_paths=True)
+        or not 2 <= len(symbols) <= _FILE_LIMIT
+        or not can_refine_candidates(task, symbols)
+        or redact_source(task) != task
+    ):
+        return []
+    query = SOURCE_PATH.sub(" ", task).strip()
+    if COMPLETE_LIST.search(query) or named_targets(query) or _FILE_TARGET.search(query):
+        return []
+    # 大写专名只按 AST 文档中的原词放行。代码里调用了某个名称不能证明它是业务词。
+    names = set(_IDENTIFIER.findall(query))
+    if names:
+        if re.search(r"定义|实现|类|方法|入口|是否|这个|名为", query) or any(
+            not word.isalpha() or not word[0].isupper() for word in names
+        ):
+            return []
+        documented = {
+            word
+            for item in symbols
+            for word in _IDENTIFIER.findall(item.card.partition(" ")[2].partition(" ")[2])
+        }
+        if not names <= documented:
+            return []
+    if any(
+        s.name.partition(":")[0] != paths[0]
+        or len(s.name) > 150
+        or PRIVATE_KEY.search(s.code)
+        or redact_source(s.card) != s.card
+        for s in symbols
+    ):
+        return []
+
+    # 两路独立召回。对原始分值不作跨模型比较，无词项命中仍可找到定义。
+    try:
+        from .semantic_rank import open_ranker
+
+        weights = symbol_scores(task, symbols)
+        texts = [s.card.partition(":")[2].replace("_", " ") for s in symbols]
+        with open_ranker() as ranker:
+            scores = ranker.scores(query, texts)
+        ranked = sorted(zip(scores, symbols, strict=True), key=lambda pair: -pair[0])
+    except (ImportError, OSError, RuntimeError, ValueError, sqlite3.Error):
+        log_event("retrieval.lexical", "文件语义检索不可用，沿用原定位", level=logging.WARNING)
+        return []
+    dense = [s for score, s in ranked if score > 0]
+    if not dense:
+        return []
+    lexical = sorted(
+        (s for s in symbols if weights[s.name] > 0), key=lambda s: (-weights[s.name], s.name)
+    )
+    # 沿用静态定位的四成门槛。唯一命中独占词项优势且进入语义前三时保留原结果。
+    if (
+        single is not None
+        and lexical
+        and lexical[0] == single
+        and single in dense[:3]
+        and (len(lexical) == 1 or weights[lexical[1].name] < LEXICAL_CUTOFF * weights[single.name])
+    ):
+        return []
+    pool: list[Symbol] = []
+    for pair in zip_longest(lexical, dense):
+        for item in pair:
+            if item and not any(_overlap(item, other) for other in pool):
+                pool.append(item)
+                if len(pool) == _LIMIT:
+                    return pool
+    return pool if len(pool) >= 2 else []
 
 
 def _in_files(key: str, paths: set[str]) -> bool:
