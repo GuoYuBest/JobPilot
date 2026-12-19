@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { act } from 'react'
 import { isGemmaReport, type GemmaReport } from './gemma-report.ts'
 import { mountMonitor } from './monitor-test-page.ts'
@@ -74,48 +74,147 @@ test('Codex 直连仅接受同题、每题一次、低档位且计量有效的�
   ]) assert.equal(valid({ ...direct, ...invalid }), false, JSON.stringify(invalid))
 })
 
-test('同题双表均显示 Codex 直连，差值仍按 Gemma 对静态，切换旧轮后无残留', async t => {
+function threeWayReport() {
   const current = structuredClone(report)
-  current.offline.retrieval[0].codex = {
+  const [first, second] = current.offline.retrieval
+  first.gemma.unknown_usage = 0
+  first.codex = {
     ...score, model: 'gpt-5', effort: 'low', model_calls: 4, hits: 3, selected: 3,
-    precision: 1, recall: 0.75, f1: 6 / 7, exact: 2, mean_ms: 4900, known_tokens: 23456, unknown_usage: 1,
+    precision: 1, recall: 0.75, f1: 6 / 7, exact: 2, mean_ms: 4900, known_tokens: 1000,
   }
-  current.offline.retrieval[1].codex = null
-  current.offline.retrieval.push({
-    ...runs[0], id: 'retrieval-' + 'c'.repeat(32),
-    codex: { ...current.offline.retrieval[0].codex, hits: 0, selected: 0, precision: null, recall: 0, f1: 0,
-      exact: 0, known_tokens: 0, unknown_usage: 4 },
-  })
+  second.static = { ...score, exact: 0 }
+  second.codex = null
+  return current
+}
+
+async function openComparison(t: TestContext, current: GemmaReport) {
   t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/gemma' ? current : []))
   const ui = await mountMonitor(t, 'fixture')
   ui.browser.location.hash = '#gemma'
   await ui.refresh()
   const panel = ui.page.all('main').find(m => m.attributes.get('class') === 'gemma')!
-  const [quality, usage] = panel.all('table')
-  const column = (table: typeof quality) => table.one('tbody').all('tr').map(row => row.all('td')[2].textContent)
-  assert.match(ui.page.textContent, /Codex 直连 · gpt-5 · low/)
-  assert.match(ui.page.textContent, /每题独立启动一次会话.*CLI 启动.*含缓存/)
-  for (const table of [quality, usage]) assert.equal(table.all('th')[3].textContent, 'Codex 直连')
-  assert.deepEqual(column(quality), ['100.0%', '75.0%', '85.7%', '50.0%'])
-  assert.deepEqual(column(usage), ['3 / 3 / 4', '2 / 4', '4.90 s', '4 / 0', '23,456 / 1'])
-  assert.equal(quality.one('tbody').all('tr')[3].all('td')[3].textContent, '+50.0')
-  const select = panel.one('select')
-  select.value = runs[1].id
-  await ui.fire(select, 'change')
-  assert.match(ui.page.textContent, /Codex 直连未测/)
-  assert.doesNotMatch(ui.page.textContent, /gpt-5|23,456/)
-  assert.deepEqual(column(quality), Array(4).fill('未测'))
-  assert.deepEqual(column(usage), Array(5).fill('未测'))
-  select.value = current.offline.retrieval[2].id
-  await ui.fire(select, 'change')
-  assert.deepEqual(column(quality), ['—', '0.0%', '0.0%', '0.0%'])
-  assert.equal(column(usage)[4], '— / 4')
+  const table = panel.all('table').find(node => node.attributes.get('aria-label') === '离线检索对照')!
+  const values = (name: string) => table.all('tr').find(row => row.all('th')[0]?.textContent === name)!
+    .all('td').map(cell => cell.textContent)
+  const choose = async (column: number, run: number) => {
+    const select = table.all('select')[column]
+    select.value = current.offline.retrieval[run].id
+    await ui.fire(select, 'change')
+  }
+  return {
+    panel, table, values, choose,
+    refresh: () => ui.fire(panel.one('button', '刷新报告')),
+    selected: () => table.all('select').map(node => node.attributes.get('title')),
+  }
+}
+
+test('同轮合并十项指标，切换未测轮次清除直连数据和差额', async t => {
+  const { panel, table, values, choose, selected } = await openComparison(t, threeWayReport())
+  assert.equal(table.all('select').length, 3)
+  assert.doesNotMatch(panel.textContent, /同轮联动/)
+  assert.deepEqual(selected(), Array(3).fill(runs[0].id))
+  assert.equal(new Set(table.all('select')[0].options.map(option => option.textContent)).size, 2)
+  assert.deepEqual(table.all('tbody').map(group => group.all('th')[0].textContent), ['检索质量', '样本统计', '性能与成本'])
+  assert.match(table.textContent, /静态检索.*Gemma 辅助.*Codex 直连.*gpt-5.*low/)
+  assert.match(panel.textContent, /每题独立启动一次会话.*CLI 启动.*含缓存/)
+  assert.deepEqual(values('精确率'), ['50.0%', '50.0%', '100.0%'])
+  assert.deepEqual(values('召回率'), ['50.0%', '50.0%', '75.0%'])
+  assert.deepEqual(values('F1'), ['50.0%', '50.0%', '85.7%'])
+  assert.deepEqual(values('完全正确率'), ['25.0%', '75.0%', '50.0%'])
+  assert.deepEqual(values('命中 / 选出 / 应命中'), ['2 / 4 / 4', '2 / 4 / 4', '3 / 3 / 4'])
+  assert.deepEqual(values('完全正确 / 总题数'), ['1 / 4', '3 / 4', '2 / 4'])
+  assert.deepEqual(values('每题平均耗时'), ['40 ms', '40 ms', '4.90 s'])
+  assert.deepEqual(values('调用 / 失败'), ['0 / 0', '2 / 1', '4 / 0'])
+  assert.deepEqual(values('已知 Token / 缺报次数'), ['0 / 0', '123 / 0', '1,000 / 0'])
+  assert.deepEqual(values('节省 Token 总数'), ['1,000（100.0%）', '877（87.7%）', '对照基准'])
+  await choose(2, 1)
+  assert.deepEqual(selected(), [runs[0].id, runs[0].id, runs[1].id])
+  assert.match(table.textContent, /gemma4:12b.*本轮未测/)
+  assert.doesNotMatch(table.textContent, /gpt-5|1,000|877/)
+  assert.deepEqual(values('完全正确率'), ['25.0%', '75.0%', '—'])
+  assert.deepEqual(values('节省 Token 总数'), ['—', '—', '—'])
 })
 
-test('Gemma 评测可直达，分开统计同题、归档和样例，手动刷新保留选择，离开时取消旧读取', async t => {
-  let result: unknown = report
+test('各列独立锁定轮次，新增和缺失归档不替换选择，回到同轮恢复标优与节省量', async t => {
+  const current = threeWayReport()
+  const [first, second] = current.offline.retrieval
+  Object.assign(second, { head: first.head, bank_sha256: first.bank_sha256, dirty: first.dirty })
+  second.gemma.exact = 2
+  const { panel, table, values, choose, refresh, selected } = await openComparison(t, current)
+  const best = () => table.all('td').filter(cell => cell.attributes.get('class')?.includes('gemma-best'))
+  assert.ok(best().length)
+  await choose(1, 1)
+  assert.deepEqual(selected(), [first.id, second.id, first.id])
+  assert.match(panel.textContent, /跨轮/)
+  assert.equal(best().length, 0)
+  assert.deepEqual(values('完全正确率'), ['25.0%', '50.0%', '50.0%'])
+  assert.deepEqual(values('节省 Token 总数').slice(0, 2), ['—', '—'])
+  const latest = { ...second, id: 'retrieval-' + 'c'.repeat(32) }
+  current.offline.retrieval.unshift(latest)
+  await refresh()
+  assert.deepEqual(selected(), [first.id, second.id, first.id])
+  assert.deepEqual(values('完全正确率'), ['25.0%', '50.0%', '50.0%'])
+  current.offline.retrieval.pop()
+  await refresh()
+  assert.match(panel.textContent, /暂不可读/)
+  assert.equal(best().length, 0)
+  assert.deepEqual(values('节省 Token 总数').slice(0, 2), ['—', '—'])
+  await choose(0, 0)
+  assert.deepEqual(selected(), [latest.id, second.id, first.id])
+  assert.deepEqual(values('完全正确率'), ['0.0%', '—', '50.0%'])
+  assert.match(panel.textContent, /暂不可读/)
+  current.offline.retrieval.push(second)
+  await refresh()
+  assert.deepEqual(selected(), [latest.id, second.id, first.id])
+  assert.match(table.textContent, /gemma4:4b/)
+  await choose(1, 1)
+  assert.deepEqual(selected(), [latest.id, first.id, first.id])
+  assert.deepEqual(values('节省 Token 总数'), ['—', '—', '—'])
+  await choose(0, 1)
+  assert.deepEqual(selected(), [first.id, first.id, first.id])
+  assert.ok(best().length)
+  assert.doesNotMatch(panel.textContent, /暂不可读|跨轮/)
+  assert.deepEqual(values('节省 Token 总数'), ['1,000（100.0%）', '877（87.7%）', '对照基准'])
+})
+
+test('区分部分缺报、全部缺报、额外消耗及零基准，不把缺报当成零用量', async t => {
+  const current = threeWayReport()
+  const { gemma, codex } = current.offline.retrieval[0]
+  assert.ok(codex)
+  gemma.unknown_usage = 1
+  const { values, refresh } = await openComparison(t, current)
+  const saved = () => values('节省 Token 总数').slice(0, 2)
+  assert.deepEqual(values('已知 Token / 缺报次数'), ['0 / 0', '123 / 1', '1,000 / 0'])
+  assert.deepEqual(saved(), ['1,000（100.0%）', '—'])
+  gemma.unknown_usage = 0
+  codex.unknown_usage = 1
+  await refresh()
+  assert.deepEqual(saved(), ['—', '—'])
+  Object.assign(codex, { hits: 0, selected: 0, precision: null, recall: 0, f1: 0, exact: 0, known_tokens: 0, unknown_usage: 4 })
+  await refresh()
+  assert.equal(values('精确率')[2], '—')
+  assert.equal(values('召回率')[2], '0.0%')
+  assert.equal(values('已知 Token / 缺报次数')[2], '— / 4')
+  assert.deepEqual(saved(), ['—', '—'])
+  codex.unknown_usage = 0
+  await refresh()
+  assert.deepEqual(saved(), ['0', '多用 123'])
+  codex.known_tokens = 100
+  await refresh()
+  assert.deepEqual(saved(), ['100（100.0%）', '多用 23（23.0%）'])
+  gemma.known_tokens = 100
+  await refresh()
+  assert.equal(saved()[1], '0（0.0%）')
+})
+
+test('Gemma 页仅显示两项离线报告，刷新保留选择，离开时取消旧读取，不加载 GP', async t => {
+  const current = structuredClone(report)
+  current.runtime.skipped = 3
+  let result: unknown = current
   const signals: AbortSignal[] = []
+  const paths: string[] = []
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    paths.push(path)
     if (path !== '/api/gemma') return Response.json([])
     assert.equal(init.method, 'GET')
     signals.push(init.signal!)
@@ -130,26 +229,22 @@ test('Gemma 评测可直达，分开统计同题、归档和样例，手动刷�
   assert.equal(page.one('a', 'Gemma 评测').attributes.get('aria-current'), 'page')
   assert.equal(page.one('a', 'GP 代码评测').attributes.get('href'), '#swe')
   assert.equal(page.one('a', '运行监测').attributes.get('href'), '#')
-  assert.ok(page.all('a').some(a => a.attributes.get('href') === '#request=' + id && a.attributes.get('title') === id))
   const panel = page.all('main').find(m => m.attributes.get('class') === 'gemma')!
-  assert.match(panel.textContent, /完全正确率25.0%75.0%未测\+50.0/)
-  assert.match(panel.textContent, /Gemma 参与率40.0%/)
-  assert.match(panel.textContent, /已知 Token230 缺报 1 次/)
-  assert.match(panel.textContent, /故障回退率30.0%/)
-  assert.match(panel.textContent, /节省 100（12.5%）/)
+  assert.deepEqual(panel.all('h2').map(h => h.textContent), ['离线检索对照', '离线工具筛选实验'])
+  assert.equal(panel.all('table').length, 2)
+  assert.ok(!panel.all('div').some(node => node.attributes.get('class') === 'notice'))
+  assert.doesNotMatch(panel.textContent, /无效日志|GP 报告|最近检索事件|搜索结果筛选与重查|运行监测/)
   assert.match(panel.textContent, /多用 15（15.0%）/)
-  assert.match(panel.textContent, /GP 报告读取失败/)
-  const select = panel.one('select')
+  const select = panel.all('select')[1]
   select.value = runs[1].id
   await ui.fire(select, 'change')
   assert.match(panel.textContent, /gemma4:4b/)
   result = {}
   await ui.fire(panel.one('button', '刷新报告'))
   assert.match(panel.textContent, /Gemma 报告读取失败.*保留上次/)
-  result = report
+  result = current
   await ui.fire(panel.one('button', '刷新报告'))
   assert.doesNotMatch(panel.textContent, /Gemma 报告读取失败/)
-  assert.match(panel.textContent, /GP 报告读取失败/)
   assert.match(panel.textContent, /gemma4:4b/)
   assert.equal(signals.length, 3)
   await act(async () => {
@@ -174,43 +269,22 @@ test('Gemma 评测可直达，分开统计同题、归档和样例，手动刷�
     ui.browser.dispatchEvent(new Event('hashchange'))
   })
   assert.equal(page.one('a', '运行监测').attributes.get('href'), '#request=' + id)
+  assert.ok(!paths.some(path => path.startsWith('/api/swe')))
 })
 
-test('无参与标记、缺失报告与损坏记录均有提示，不用零代替比例', async t => {
+test('离线报告缺失、受限或损坏保留提示，不再混入运行日志', async t => {
   const empty = structuredClone(report)
   Object.assign(empty.offline, { retrieval: [], delivery: [], skipped: 2, limited: true })
-  Object.assign(empty.runtime, { requests: 0, participated: 0, recent: [], skipped: 3 })
-  Object.assign(empty.runtime.stages[0], { calls: 0, failures: 0, usage_reports: 0, known_tokens: 0, mean_ms: null, p95_ms: null })
+  empty.runtime.skipped = 3
   t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/gemma' ? empty : []))
   const ui = await mountMonitor(t, 'fixture')
   ui.browser.location.hash = '#gemma'
   await ui.refresh()
   assert.match(ui.page.textContent, /暂.*同题对照报告/)
-  assert.match(ui.page.textContent, /无法计算参与率/)
-  assert.match(ui.page.textContent, /已跳过 2 份离线报告。已跳过 3 条无效日志/)
-  assert.match(ui.page.textContent, /暂无检索事件/)
-  assert.doesNotMatch(ui.page.textContent, /Gemma 参与率0.0%/)
-})
-
-test('GP 按各侧明确型号筛选，保留辅助标记与缺失用量，独立于主接口', async t => {
-  const outcome = {
-    status: 'resolved', fixed: 2, retained: 3, elapsed_ms: 100, input_tokens: 80, output_tokens: null,
-    reason: '模拟通过', request_id: 'a'.repeat(32), gp: { model: 'gemma4:12b', phases: [], assisted: true },
-  }
-  const item = {
-    id: 'GP-002', title: '模拟任务', requirement: '模拟需求', base: 'a'.repeat(40), reference: 'b'.repeat(64),
-    materials: 'c'.repeat(64), red: 2, green: 3, platform: outcome,
-    direct: { ...outcome, request_id: null, gp: { model: 'other', phases: [], assisted: false } },
-  }
-  const gp = { version: 1, id: 'swe-gp-002-here', created: '2026-01-01T00:00:00Z', model: 'other', cases: [item] }
-  t.mock.method(globalThis, 'fetch', async (path: string) =>
-    Response.json(path === '/api/swe/history' ? { reports: [gp], skipped: 1 } : []))
-  const ui = await mountMonitor(t, 'fixture')
-  ui.browser.location.hash = '#gemma'
-  await ui.refresh()
-  assert.match(ui.page.textContent, /Gemma 报告读取失败/)
-  assert.match(ui.page.textContent, /已跳过 1 份代码评测报告/)
-  const table = ui.page.all('table').find(row => row.attributes.get('aria-label') === 'Gemma 代码评测历史')!
-  assert.match(table.textContent, /GP-002gemma4:12b工作台 · 辅助评测已解决2 \/ 23 \/ 3100 ms80 \/ —/)
-  assert.doesNotMatch(table.textContent, /other|直连/)
+  assert.match(ui.page.textContent, /离线报告数量受限.*已跳过 2 份离线报告/)
+  assert.doesNotMatch(ui.page.textContent, /无效日志|暂无检索事件/)
+  empty.offline.unavailable = true
+  await ui.fire(ui.page.one('button', '刷新报告'))
+  assert.match(ui.page.textContent, /无法读取离线检索报告/)
+  assert.match(ui.page.textContent, /无法读取离线工具筛选报告/)
 })

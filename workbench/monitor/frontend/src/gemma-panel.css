@@ -16,43 +16,21 @@
 .gemma .panel-bar { padding: 10px 20px; color: var(--sub); }
 .gemma h2 { font-size: 16px; color: var(--ink); }
 .gemma h2 svg { color: var(--primary); }
-.gemma label { display: flex; align-items: center; gap: 10px; white-space: nowrap; }
 .gemma select {
+  display: block;
+  width: 100%;
+  margin: 7px 0 6px;
   color: var(--ink);
   background: var(--card);
   font-size: 13px;
-  height: 34px;
-  max-width: min(52vw, 580px);
+  height: 33px;
   text-overflow: ellipsis;
-  padding-inline: 10px;
+  padding-inline: 9px;
   border: 1px solid var(--border);
   border-radius: 7px;
 }
-.gemma select:hover { border-color: var(--primary); }
-.gemma-meta {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 20px;
-  padding: 12px 20px;
-  color: var(--sub);
-}
-.gemma-meta b {
-  padding: 2px 9px;
-  border-radius: 5px;
-  color: var(--primary);
-  background: var(--accent);
-}
-.gemma-meta .gemma-codex {
-  color: color-mix(in srgb, var(--green) 75%, var(--ink));
-  background: var(--green-bg);
-}
-.gemma-untested { color: var(--sub); }
-.gemma-compare {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) max(41%, 484px);
-}
-.gemma-scroll, .gemma-compare { overflow: auto; max-height: 420px; }
+.gemma select:hover { border-color: var(--series); }
+.gemma-scroll { overflow: auto; max-height: 420px; }
 .gemma table { width: 100%; border-collapse: collapse; white-space: nowrap; }
 .gemma th, .gemma td {
   border-block-start: 1px solid var(--line);
@@ -72,41 +50,77 @@
 }
 .gemma tbody tr:hover { background: var(--soft); }
 .gemma :is(th,td) small { display: block; color: var(--sub); font-size: 12px; }
-.gemma-compare table + table { border-left: 1px solid var(--line); }
-.gemma-compare :is(th, td) { width: auto; }
-.gemma-compare td { cursor: default; }
-.gemma-compare table:first-child { table-layout: fixed; }
-.gemma-compare table:first-child th:first-child { width: 96px; }
-.gemma-compare table:first-child th:last-child { width: 124px; }
-.gemma-compare :is(th, td) { padding: 8px clamp(6px, 0.65vw, 12px); }
-.gemma-compare td { white-space: normal; }
+.gemma-compare { overflow-x: auto; }
+.gemma-compare table { min-width: 890px; table-layout: fixed; }
+.gemma-compare :is(th, td) {
+  width: auto;
+  position: static;
+  vertical-align: middle;
+  padding: 8px 20px;
+  font-size: 13px;
+  white-space: normal;
+  cursor: default;
+}
+.gemma-compare thead th {
+  vertical-align: top;
+  width: auto;
+  text-align: left;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  border-top: none;
+  padding-block: 11px;
+}
+.gemma-compare thead th:first-child { width: 18%; }
+@media (max-width: 1190px) {
+  .gemma-compare :is(th, td) { padding-inline: 10px; }
+  .gemma-compare thead th:first-child { width: 190px; }
+}
+.gemma-compare thead th:first-child small:first-child { margin: 7px 0 6px; line-height: 33px; }
+.gemma-compare th small { font-weight: 400; }
+.gemma-compare th small + small { margin-top: 3px; }
+.gemma-compare tbody th { background: transparent; }
+.gemma-compare th[scope="rowgroup"] {
+  background: var(--soft);
+  font-weight: 600;
+  color: var(--sub);
+  font-size: 12px;
+  padding-block: 5px;
+}
+.gemma-compare tbody:first-of-type th[scope="rowgroup"] { background: var(--card); }
 .gemma-compare tr > :nth-child(2) { --series: var(--blue); }
 .gemma-compare tr > :nth-child(3) { --series: var(--primary); }
 .gemma-compare tr > :nth-child(4) { --series: var(--green); }
-.gemma-compare thead th:is(:nth-child(2), :nth-child(3), :nth-child(4))::before {
+.gemma-compare label::before {
   content: '';
   display: inline-block;
   background: var(--series);
-  width: 8px;
-  height: 8px;
-  margin-right: 6px;
+  width: 9px;
+  height: 9px;
+  margin-right: 7px;
   border-radius: 2px;
 }
-.gemma-bar { display: grid; grid-template-columns: minmax(0, 1fr) 48px; align-items: center; gap: 8px; }
-@media (max-width: 1060px) {
-  .gemma-compare { grid-template-columns: 1fr; max-height: none; }
-}
-.gemma-bar span, .gemma-bar i { display: block; height: 9px; border-radius: 3px; }
+.gemma-bar { display: grid; grid-template-columns: minmax(0, 1fr) 54px; align-items: center; gap: 8px; }
+.gemma-bar span, .gemma-bar i { display: block; height: 8px; border-radius: 3px; }
 .gemma-bar span { background: var(--line); }
 .gemma-bar i { background: var(--series); }
-.gemma .gemma-rise { color: color-mix(in srgb, var(--green) 80%, var(--ink)); font-weight: 600; }
+.gemma .gemma-best, .gemma .gemma-rise { color: color-mix(in srgb, var(--green) 68%, var(--ink)); font-weight: 600; }
 .gemma .gemma-drop { color: color-mix(in srgb, var(--red) 80%, var(--ink)); font-weight: 600; }
-.gemma-facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding-block: 14px; }
-.gemma-facts div { padding: 0 20px; }
-.gemma-facts div + div { border-left: 1px solid var(--line); }
-.gemma-facts dt, .gemma-facts small { color: var(--sub); }
-.gemma-facts small { font-size: 13px; font-weight: 400; margin-left: 5px; }
-.gemma-facts dd { margin-top: 3px; font-size: 21px; font-weight: 600; }
+.gemma-compare .gemma-savings { background: color-mix(in srgb, var(--accent) 52%, var(--card)); }
+.gemma-compare .gemma-savings > * { padding-block: 11px; }
+.gemma-compare .gemma-savings th { font-weight: 600; }
+.gemma-compare .gemma-savings td:last-child { color: var(--sub); }
+.gemma-context {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 15px;
+  color: var(--sub);
+  padding: 10px 20px;
+}
+.gemma details { border-top: 1px solid var(--line); }
+.gemma summary { width: fit-content; padding: 10px 20px; color: var(--sub); cursor: pointer; }
+.gemma summary:hover { color: var(--primary); }
 .gemma p { margin: 0; color: var(--sub); }
 .gemma .panel p { padding: 11px 20px; }
 .gemma .panel :not(.panel-bar) + p { border-top: 1px solid var(--line); }

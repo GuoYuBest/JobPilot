@@ -1,6 +1,6 @@
 # 开发 Agent 监测
 
-从「质量评测」进入 [Gemma 评测](http://127.0.0.1:8765/#gemma)，查看检索质量、长搜索筛选实验、普通工作台用量和最近事件。历史 GP 代码评测独立展示。页面只读，不会启动评测或改变当前设置。详见[统计口径](backend/README.md#gemma-评测)。
+从「质量评测」进入 [Gemma 评测](http://127.0.0.1:8765/#gemma)，对照静态检索、Gemma 辅助与 Codex 直连的质量、样本和成本，查看离线工具筛选实验。页面只读，不会启动评测或改变当前设置。详见[统计口径](backend/README.md#gemma-评测)。
 
 在本机查看[开发入口](../workflow/README.md)写入的[开发 LLM 日志](../logger/README.md)。[Python 服务](backend/README.md)在同一端口提供[TypeScript 页面](frontend/README.md)、只读事件和[原任务人工决策接口](backend/README.md#原任务人工决策)。监测台不创建开发请求，不访问业务日志和 Qdrant。
 
