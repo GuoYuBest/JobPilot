@@ -1,5 +1,17 @@
 # 评测系统
 
+## JP-001 独占定位实验
+
+[Gemma 选择](../../tests/test_gemma_selection.py)、[角色输入](../../tests/test_role_evidence.py)和[工具权限](../../tests/test_evidence_gate.py)使用模拟模型验证，不启动真实 SWE 作答。
+
+沿用请求监测和取消检查，在 BGE、两次 Gemma 调用之间及交付选择结果前核对。监测中断或取消立即停止。核验变更时 Git 超时、不可用及内部故障须中止当前批次，不能作为普通拒绝继续补读。
+
+仅在明确授权的全新 JP-001 评测中，给 `run` 的工作台实际策略参数 `--case JP-001 --arm platform --runtime-policy --execute` 再加 `--gemma-only`。默认关闭，不修改配置。须使用 Codex、标准工具和 `gemma_code`，不支持直连、分叉、预热或续答。失败停止，不自动重试或改由 Codex 搜索。
+
+与普通实际策略的区别是，宿主用原题中已核准的需求段做两路召回和两次 Gemma 选择，完整题面仍传给角色。规划、开发、测试、审查按角色收到当前代码，规划拆分不重复附送。Codex 仅能按[补读权限](../tools/README.md#独占定位的补读范围)核实缺口。测试验证、原生补丁、独立审查和隐藏验收要求保持不变。
+
+核对 `metrics.json` 的 `conditions.mode=gemma_only`、`gemma_usage`、按角色的 `evidence_denials` 和 `read_requests`。拒绝只计补读入口的首个校验原因，含宿主预读，不与模型工具失败相加。旧报告缺项不补零。离线对比保留同条件检查，不同模式分别汇总。实测需同时核对验收、零搜索、补读与续读、总调用、缓存与未缓存输入、输出、Gemma 用量及总耗时，保留失败成本。离线模拟无法证明节省。
+
 ## 按角色核对搜索与读取
 
 [离线对比](swe_compare.py)在每组已判轮次下给出三种计数。用 `uv run --locked python -m workbench.evaluation.swe_compare --case JP-001 --group before swe-old --group after swe-new`，将示例轮次换成实际编号。

@@ -23,7 +23,7 @@ from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_tools import estimate_output_tokens
 from workbench.logger.swe_usage import TOOL_TYPES, TurnMeter
-from workbench.tools import agent_tools
+from workbench.tools import agent_tools, evidence_gate
 from workbench.tools.continuation import current_reads
 from workbench.tools.execution_evidence import bind_evidence
 from workbench.tools.file_snapshot import read_snapshot
@@ -143,6 +143,29 @@ class _Session:
             if group.get("name") == "jobpilot" and isinstance(entries := group.get("tools"), list)
             for tool in entries
         }
+        self.scope = evidence_gate.check_workspace(cwd)
+        if self.scope is not None:
+            disabled = {
+                value
+                for flag, value in zip(self.args[3::2], self.args[4::2], strict=True)
+                if flag == "--disable"
+            }
+            if (
+                not evaluation
+                or self.native
+                or is_parent
+                or fork_enabled()
+                or not {"shell_tool", "view_image", "multi_agent", "plugins"} <= disabled
+                or "mcp_servers={}" not in self.args
+                or not self.tool_names <= evidence_gate.ALLOWED_TOOLS
+                or (events.role is None and self.can_write)
+                or (
+                    events.role is not None
+                    and (runtime_root != cwd or not self.tool_names or not self.scope.known)
+                )
+            ):
+                raise ValueError("独占定位评测的工具或证据范围不符")
+            self.can_filter_search = False
         self.active_calls: dict[str, tuple[str, object]] = {}
         self.call_ids: set[str] = set()
         self.requests: set[int | str] = set()
@@ -405,6 +428,16 @@ class _Session:
         ):
             self._check_turn(params.get("turnId", ""))
         if method in ("thread/tokenUsage/updated", "item/started", "item/completed"):
+            if self.scope is not None and method.startswith("item/"):
+                item = params["item"]
+                if item["type"] in {
+                    "commandExecution",
+                    "webSearch",
+                    "mcpToolCall",
+                    "collabAgentToolCall",
+                    "imageView",
+                } or (item["type"] == "dynamicToolCall" and item.get("namespace") != "jobpilot"):
+                    raise ValueError("独占定位评测收到未授权工具事件")
             if method.startswith("item/") and params["item"].get("type") in (
                 "fileChange",
                 "commandExecution",
@@ -620,6 +653,8 @@ class _Session:
 
     def _guard_tools(self) -> None:
         self.check_timeout()
+        if self.scope is not None and evidence_gate.check_workspace(self.cwd) is not self.scope:
+            raise ValueError("独占定位评测作用域已失效")
         if not is_request_tracked(self.request_id):
             raise MonitoringInterruptedError("动态工具调用监测已中断")
         check_cancellation(self.request_id, in_flight=True)

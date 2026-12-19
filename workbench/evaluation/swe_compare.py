@@ -144,6 +144,8 @@ def _role_reads(samples: list[_Sample]) -> list[str]:
     tools: defaultdict[str, Counter[str]] = defaultdict(Counter)
     recovery: defaultdict[str, Counter[str]] = defaultdict(Counter)
     requests: defaultdict[str, list[ReadRequests]] = defaultdict(list)
+    denials: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    recorded = 0
     traces = profiles = 0
     for sample in samples:
         if trace := sample.outcome.tool_trace:
@@ -165,11 +167,20 @@ def _role_reads(samples: list[_Sample]) -> list[str]:
             profiles += 1
             for role, profile in sample.archive.read_requests.items():
                 requests[role].append(profile)
+        if sample.archive and sample.archive.evidence_denials is not None:
+            recorded += 1
+            for role, reasons in sample.archive.evidence_denials.items():
+                denials[role].update(reasons)
 
     lines = [
         f"按角色合计，工具明细覆盖 {traces}/{len(samples)} 轮，"
         f"标准搜读请求覆盖 {profiles}/{len(samples)} 轮。缺测不补零。"
     ]
+    if recorded:
+        total = sum(counts.total() for counts in denials.values())
+        lines.append(f"独占定位补读拒绝共 {total} 次，记录覆盖 {recorded}/{len(samples)} 轮。")
+        for role, reasons in sorted(denials.items()):
+            lines.append(role + " " + "、".join(f"{k} {v}" for k, v in sorted(reasons.items())))
     if tools:
         lines.extend(
             [

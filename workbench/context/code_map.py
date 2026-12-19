@@ -1,31 +1,22 @@
-"""单次评测的只读代码梳理。Codex 只能选择宿主给出的候选编号。"""
+"""单次评测的只读代码梳理。模型只能选择宿主给出的候选编号。"""
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated
 
 from langchain_core.messages import get_buffer_string
 from langchain_core.prompts import ChatPromptTemplate
-from pydantic import BaseModel, ConfigDict, Field
 
 from workbench.agents.role_prompts import Role
+from workbench.models.query_features import CodeMap as CodeMap
+from workbench.models.query_features import select_role_cards
 from workbench.retrieval.code_index import Symbol
+from workbench.retrieval.code_search import build_candidate_cards
 from workbench.tools.retrieval_scope import plan_code_reads
+from workbench.tools.tool_scope import PRIVATE_KEY, redact_source
 from workbench.workflow.intent.output_schema import render_output_schema
 
 from .context_compression import estimate_tokens
 from .source_context import _excerpt
-
-_PICKS = Annotated[list[int], Field(min_length=1, max_length=3)]
-
-
-class CodeMap(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
-    planning: _PICKS
-    development: _PICKS
-    testing: _PICKS
-    review: _PICKS
-
 
 _PROMPT = ChatPromptTemplate.from_messages(
     [
@@ -55,13 +46,39 @@ def prepare_code_map(root: Path, budget: int, invoke: Callable[[str], str]) -> N
         prompt = get_buffer_string(messages, format="xml")
         if estimate_tokens(prompt + render_output_schema(CodeMap)) > budget:
             raise ValueError("代码梳理超过预算")
-        result = CodeMap.model_validate_json(invoke(prompt))
-        return {
-            Role.PROJECT_MANAGER: tuple(result.planning),
-            Role.BACKEND_DEVELOPER: tuple(result.development),
-            Role.FRONTEND_DEVELOPER: tuple(result.development),
-            Role.TEST_ENGINEER: tuple(result.testing),
-            Role.CODE_REVIEWER: tuple(result.review),
-        }
+        return CodeMap.model_validate_json(invoke(prompt)).map_roles()
 
     plan_code_reads(root, select)
+
+
+def select_role_evidence(
+    task: str, candidates: list[tuple[str, Symbol]]
+) -> dict[Role, tuple[int, ...]]:
+    """Gemma 仅接收原需求和授权编号卡，片段由宿主从快照提取。"""
+    relations = {
+        "definition",
+        "dependency",
+        "caller",
+        "interface",
+        "reference",
+        "test",
+        "related_test",
+    }
+    if (
+        not 1 <= len(candidates) <= 16
+        or redact_source(task) != task
+        or not any(kind == "definition" for kind, _ in candidates)
+        or len({s.name for _, s in candidates}) != len(candidates)
+        or any(
+            kind not in relations
+            or len(s.name) > 150
+            or PRIVATE_KEY.search(s.code)
+            or redact_source(s.card) != s.card
+            for kind, s in candidates
+        )
+    ):
+        raise ValueError("角色证据候选无效")
+    cards = build_candidate_cards([s for _, s in candidates])
+    return select_role_cards(
+        task, [(kind, card) for (kind, _), card in zip(candidates, cards, strict=True)]
+    )

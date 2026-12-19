@@ -42,6 +42,43 @@ def hybrid_file_candidates(
     task: str, symbols: list[Symbol], *, single: Symbol | None = None
 ) -> list[Symbol]:
     """只合并同一已核准文件的两路候选。空列表表示沿用原检索。"""
+    return _rank_file(task, symbols, single=single, require_both=False)
+
+
+def rank_file_candidates(task: str, symbols: list[Symbol]) -> list[Symbol]:
+    """仅供宿主已核准范围的实验需求。精确点名也须两路命中，空结果须停止。"""
+    return _rank_file(task, symbols, single=None, require_both=True)
+
+
+def _can_expand(task: str, query: str, symbols: list[Symbol]) -> bool:
+    """普通辅助检索只扩展无明确目标的自然语言查询。"""
+    if (
+        not can_discover(task, with_paths=True)
+        or not can_refine_candidates(task, symbols)
+        or COMPLETE_LIST.search(query)
+        or named_targets(query)
+        or _FILE_TARGET.search(query)
+    ):
+        return False
+    # 大写专名只按 AST 文档中的原词放行。代码里调用了某个名称不能证明它是业务词。
+    names = set(_IDENTIFIER.findall(query))
+    if not names:
+        return True
+    if re.search(r"定义|实现|类|方法|入口|是否|这个|名为", query) or any(
+        not word.isalpha() or not word[0].isupper() for word in names
+    ):
+        return False
+    documented = {
+        word
+        for item in symbols
+        for word in _IDENTIFIER.findall(item.card.partition(" ")[2].partition(" ")[2])
+    }
+    return names <= documented
+
+
+def _rank_file(
+    task: str, symbols: list[Symbol], *, single: Symbol | None, require_both: bool
+) -> list[Symbol]:
     task = task.replace("\\", "/")
     paths = SOURCE_PATH.findall(task)
     if (
@@ -49,29 +86,16 @@ def hybrid_file_candidates(
         or len(task) > 4096
         or not _SOURCE.fullmatch(paths[0])
         or _is_test(paths[0])
-        or not can_discover(task, with_paths=True)
         or not 2 <= len(symbols) <= _FILE_LIMIT
-        or not can_refine_candidates(task, symbols)
         or redact_source(task) != task
     ):
         return []
     query = SOURCE_PATH.sub(" ", task).strip()
-    if COMPLETE_LIST.search(query) or named_targets(query) or _FILE_TARGET.search(query):
+    if require_both:
+        if not query or len({s.name for s in symbols}) != len(symbols):
+            return []
+    elif not _can_expand(task, query, symbols):
         return []
-    # 大写专名只按 AST 文档中的原词放行。代码里调用了某个名称不能证明它是业务词。
-    names = set(_IDENTIFIER.findall(query))
-    if names:
-        if re.search(r"定义|实现|类|方法|入口|是否|这个|名为", query) or any(
-            not word.isalpha() or not word[0].isupper() for word in names
-        ):
-            return []
-        documented = {
-            word
-            for item in symbols
-            for word in _IDENTIFIER.findall(item.card.partition(" ")[2].partition(" ")[2])
-        }
-        if not names <= documented:
-            return []
     if any(
         s.name.partition(":")[0] != paths[0]
         or len(s.name) > 150
@@ -81,7 +105,7 @@ def hybrid_file_candidates(
     ):
         return []
 
-    # 两路独立召回。对原始分值不作跨模型比较，无词项命中仍可找到定义。
+    # 两路独立召回，不跨模型比较原始分值。仅普通辅助允许词项无命中。
     try:
         from .semantic_rank import open_ranker
 
@@ -91,7 +115,8 @@ def hybrid_file_candidates(
             scores = ranker.scores(query, texts)
         ranked = sorted(zip(scores, symbols, strict=True), key=lambda pair: -pair[0])
     except (ImportError, OSError, RuntimeError, ValueError, sqlite3.Error):
-        log_event("retrieval.lexical", "文件语义检索不可用，沿用原定位", level=logging.WARNING)
+        if not require_both:
+            log_event("retrieval.lexical", "文件语义检索不可用，沿用原定位", level=logging.WARNING)
         return []
     dense = [s for score, s in ranked if score > 0]
     if not dense:
@@ -99,6 +124,8 @@ def hybrid_file_candidates(
     lexical = sorted(
         (s for s in symbols if weights[s.name] > 0), key=lambda s: (-weights[s.name], s.name)
     )
+    if require_both and not lexical:
+        return []
     # 沿用静态定位的四成门槛。唯一命中独占词项优势且进入语义前三时保留原结果。
     if (
         single is not None

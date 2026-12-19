@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from workbench.agents import Role
 from workbench.agents.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
 from workbench.tools.agent_tools import fork_tool_hint
+from workbench.tools.evidence_scope import current_evidence
 from workbench.workflow.intent import ExecutionReport, ReviewReport, TaskBreakdown
 from workbench.workflow.intent.execution_report import StandaloneTestReport
 from workbench.workflow.intent.output_schema import render_output_schema
@@ -63,15 +64,17 @@ def _tool_rules(
     if fork:
         instructions += fork_tool_hint(role, can_write)
     elif standard_tools:
+        allow_search = current_evidence() is None
         if role is Role.PROJECT_MANAGER:
-            instructions += "可用 find_symbol(symbol,path) 定位定义。"
+            if allow_search:
+                instructions += "可用 find_symbol(symbol,path) 定位定义。"
         else:
             if phase not in ("test", "review"):
                 instructions += "需同时查状态和差异时用一次 git_diff(include_status=true)。"
             instructions += "check_diff() 只查已跟踪源码空白，未跟踪文件另核。"
-            if role is Role.FRONTEND_DEVELOPER:
+            if allow_search and role is Role.FRONTEND_DEVELOPER:
                 instructions += "可用 check_path(path) 核实可见性。"
-            elif role in (Role.BACKEND_DEVELOPER, Role.CODE_REVIEWER):
+            elif allow_search and role in (Role.BACKEND_DEVELOPER, Role.CODE_REVIEWER):
                 instructions += "可用 find_references(path,symbol) 查静态引用。"
     can_verify_python = _can_use_managed_tests(role, standard_tools)
     if can_write and can_verify_python:
@@ -83,7 +86,7 @@ def _tool_rules(
             "若仍运行，只用 functions.wait 等待原 cell_id，保留各段输出，勿重启。"
             "遵守原超时、取消和监测中断的停止条件。"
         )
-    if os.name == "nt" and can_write and not warm:
+    if os.name == "nt" and can_write and not warm and current_evidence() is None:
         if not can_verify_python and role is not Role.FRONTEND_DEVELOPER:
             instructions += (
                 "优先用 uv run --locked --no-cache 配合 python -m pytest "
@@ -167,8 +170,9 @@ def _evidence_rules(
 ) -> str:
     if phase not in ("document", "task", "repair", "test", "review"):
         return ""
+    exclusive = current_evidence() is not None
     if phase == "document":
-        batch = "兼查原文和引用时合用 inspect_code。" if standard_tools else ""
+        batch = "兼查原文和引用时合用 inspect_code。" if standard_tools and not exclusive else ""
         return (
             "按目标定义和调用关系评估影响。仅合并补查可能改变范围、分工、可行性或验收的缺口。"
             f"{batch}证据足够即返回，不为实现细节或填满定位追加查询。"
@@ -183,12 +187,11 @@ def _evidence_rules(
         instructions += "document.conflict 是规划记录，保留有效限制，权限以本阶段宿主授权为准。"
     if "calls" in fields:
         instructions += "calls 的 caller、callee 仅引用同项 locations 序号，line 为待核实的调用行。"
-    instructions += (
-        "核对授权与路径后，同符号优先核实最新开发定位。缺失或过期自行定位，"
-        "独立核验本项全部验收条件。"
-    )
+    instructions += "核对授权与路径后，同符号优先核实最新开发定位。"
+    instructions += "仅按所附坐标或本次变更补读，" if exclusive else "缺失或过期自行定位，"
+    instructions += "独立核验本项全部验收条件。"
     if standard_tools:
-        if "locations" in fields:
+        if "locations" in fields and not exclusive:
             instructions += "补查建议中的 locations[].item 按本轮材料顺序从1编号，核准范围再用。"
         instructions += "长函数按变动或调用行补查。关键原文未核实不得修改或确认通过。"
         if "changed_paths" in fields:
@@ -201,8 +204,9 @@ def _evidence_rules(
             instructions += (
                 "先发 git_diff(include_status=true)，截断时逐文件补齐差异。"
                 "同批或之后逐个用 read_batch 单传未跟踪文件完整路径核查全文，无法补齐时报 blocked。"
-                "独立核查覆盖。同轮核对差异和已知独立缺口，多词合搜，兼读用 inspect_code。"
+                "独立核查覆盖。同轮核对差异和已知独立缺口"
             )
+            instructions += "。" if exclusive else "，多词合搜，兼读用 inspect_code。"
             if "verification" in fields:
                 instructions += "verification 仅是本轮测试记录。"
         if role in DEVELOPERS:
@@ -246,6 +250,7 @@ def build_role_contract(
     if (
         standard_tools
         and not warm
+        and current_evidence() is None
         and (
             (can_write and role in (Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER))
             or output_model is ReviewReport
@@ -259,7 +264,11 @@ def build_role_contract(
         instructions += "单独测试的 handoff 填 null，自行运行，勿修改开发代码。"
     if can_write:
         instructions += _VERIFY_TOGETHER
-        if not warm and not _can_use_managed_tests(role, standard_tools):
+        if (
+            not warm
+            and not _can_use_managed_tests(role, standard_tools)
+            and current_evidence() is None
+        ):
             instructions += _SHELL_WAIT
         if output_model is IndependentTestReport:
             status_instruction = (

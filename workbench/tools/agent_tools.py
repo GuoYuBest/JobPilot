@@ -25,7 +25,15 @@ from workbench.agents import ROLE_REGISTRY, Role
 from workbench.logger import log_event
 from workbench.logger.tool_names import TOOL_SUBTYPES
 
-from . import check_tools, read_worker, source_tools, symbol_context, tool_cache
+from . import (
+    check_tools,
+    evidence_gate,
+    evidence_scope,
+    read_worker,
+    source_tools,
+    symbol_context,
+    tool_cache,
+)
 from .continuation import Pending, current_reads
 from .execution_evidence import current_role
 from .read_delivery import classify_followups, deliver_read
@@ -104,6 +112,7 @@ _TOOLS: dict[Callable[..., str], str] = {
     source_tools.get_dependencies: "查 Python 符号的直接静态依赖。",
 }
 _VERIFY = {"run_tests", "run_lint", "type_check", "verify_python"}
+_STOP_ERRORS = frozenset({"timeout", "unavailable", "internal_error"})
 _SHARED = {"search_files", "search_code", "inspect_code", "read_batch", "git_status"}
 _DIFF = {"git_diff", "check_diff"}
 _ROLES = {
@@ -150,6 +159,10 @@ def is_verification(name: str) -> bool:
 
 
 def _can_register(name: str, can_write: bool, role: Role | None) -> bool:
+    if evidence_scope.current_evidence() is not None and (
+        role is None or name not in evidence_gate.ALLOWED_TOOLS
+    ):
+        return False
     if role is not None and name not in _ROLES[role]:
         return False
     return not is_verification(name) or (
@@ -429,9 +442,7 @@ def must_stop(name: str, reply: _Reply) -> bool:
     if reply.get("success") is True:
         return False
     error = decode_reply(name, reply).error
-    return error in {"timeout", "unavailable", "internal_error"} or (
-        is_verification(name) and error == "output_limit"
-    )
+    return error in _STOP_ERRORS or (is_verification(name) and error == "output_limit")
 
 
 def _run_reads(root: Path, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -619,6 +630,7 @@ def recheck_review_batch(
     executable: str, root: Path, calls: tuple[tuple[str, object], ...]
 ) -> list[_Reply]:
     """宿主复核不改变模型读取缓存、续读编号或调用次数。"""
+    evidence_gate.check_workspace(root)
     if not 1 <= len(calls) <= MAX_READ_BATCH_SIZE or any(
         name not in {"git_status", "git_diff", "read_batch"} for name, _ in calls
     ):
@@ -631,10 +643,23 @@ def recheck_review_batch(
         tool_cache.record_timing("read", (perf_counter() - start) * 1000)
 
 
+def _check_evidence_tools(
+    root: Path, can_write: bool, calls: list[tuple[str, object]]
+) -> evidence_gate.ReadGate | None:
+    scope = evidence_gate.check_workspace(root)
+    if scope is None:
+        return None
+    role = current_role()
+    if role is None or any(not _can_register(name, can_write, role) for name, _ in calls):
+        raise ValueError("未获授权的评测工具")
+    return evidence_gate.ReadGate(scope, role, _STOP_ERRORS)
+
+
 def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]) -> list[_Reply]:
     """按参数去重。同请求只共享成功读取，命中前由当前只读沙箱检查文件。"""
     if not 1 <= len(calls) <= MAX_READ_BATCH_SIZE:
         raise ValueError("工具批次大小不符")
+    gate = _check_evidence_tools(root, False, calls)
     cache = tool_cache.current_cache()
     session = current_reads()
     previous = (
@@ -653,9 +678,23 @@ def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]
     sample = tool_cache.current_overlap()
     replayed: dict[bytes, list[tool_cache.Part]] = {}
     for i, (name, arguments) in enumerate(calls):
+        reason = None
         try:
             values = _validate(name, arguments, False)
+            if gate and name == "read_batch" and (reason := gate.first_denial(values["items"])):
+                raise ToolError(
+                    "invalid_arguments",
+                    "只读检索已定位或本次变更的文件、已知符号、行段和项目文档。",
+                )
         except ToolError as exc:
+            if gate and name == "read_batch":
+                if exc.code in _STOP_ERRORS:
+                    # 预检阶段尚未启动沙箱。只给故障项原错误码，其余项统一中断。
+                    return [
+                        _result(error=exc.code if j == i else "internal_error", name=tool)
+                        for j, (tool, _) in enumerate(calls)
+                    ]
+                gate.scope.record_denial(gate.role, reason or "invalid_arguments")
             key = bytes([i])
             order.append(key)
             answers[key] = _result(exc.detail, exc.code, name=name)
@@ -799,6 +838,7 @@ def call_tool(
 ) -> _Reply:
     if not is_verification(name):
         return call_read_batch(executable, root, [(name, arguments)])[0]
+    _check_evidence_tools(root, can_write, [(name, arguments)])
     try:
         values = _validate(name, arguments, can_write)
     except ToolError as exc:

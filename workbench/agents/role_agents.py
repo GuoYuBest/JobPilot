@@ -25,6 +25,7 @@ from pydantic import Field
 from workbench.context.project_context import ProjectContext, load_project_documents
 from workbench.logger import log_chain_end, log_chain_start, log_event
 from workbench.retrieval.code_search import code_guidance
+from workbench.tools.evidence_scope import current_evidence
 from workbench.tools.retrieval_scope import expand_file_candidates
 
 from .role_prompts import Role, role_instructions
@@ -88,7 +89,9 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
             role, phase, workbench_rules=rules if context.workbench else ""
         )
         if context.workbench:
-            if hint := code_guidance(context.root, phase, expand=expand_file_candidates):
+            if current_evidence() is None and (
+                hint := code_guidance(context.root, phase, expand=expand_file_candidates)
+            ):
                 references.append(hint)
             instructions += (
                 f"\n工作台架构仅参考 {context.architecture.as_posix()}，缺失时说明缺口，"

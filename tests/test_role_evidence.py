@@ -1,0 +1,286 @@
+"""独占定位从显式评测入口到最终角色输入的离线边界。"""
+
+import sys
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+from langchain_core.messages import HumanMessage, SystemMessage
+from pydantic import ValidationError
+
+from backend.config import get_development_settings
+from workbench.agents import Role, role_agents
+from workbench.context import role_evidence as evidence
+from workbench.context.context_compression import (
+    ChangeRead,
+    ContextCompressionError,
+    fit_role_material,
+)
+from workbench.context.project_context import ProjectContext
+from workbench.context.source_context import build_source_context
+from workbench.evaluation import swe_compare, swe_eval, swe_trial, trial_metrics
+from workbench.evaluation.swe_dataset import TASKS
+from workbench.logger import retrieval_metrics
+from workbench.models import codex_model, query_features
+from workbench.models.codex_process import CodexCall
+from workbench.models.codex_workspace import evaluation_workspace
+from workbench.retrieval import semantic_rank
+from workbench.retrieval.project_ranking import retrieval_session
+from workbench.tools.evidence_scope import current_evidence, use_evidence
+from workbench.tools.retrieval_scope import runtime_task_scope
+from workbench.workflow.intent.task_state import MonitoringInterruptedError, TaskCancelledError
+
+_FILE = "workbench/context/invoice.py"
+_TASK = f"在 {_FILE} 的 Invoice 增加字段。"
+_SOURCE = "class Invoice:\n    count: int\n\ndef store():\n    return Invoice()\n"
+_CHOICES = '{"planning":[2],"development":[1],"testing":[2],"review":[1,2]}'
+_PM = Role.PROJECT_MANAGER
+
+
+@pytest.fixture
+def model_calls(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    monkeypatch.setattr(evidence, "get_request_id", lambda: "rid")
+    monkeypatch.setattr(evidence, "is_request_tracked", lambda rid: rid == "rid")
+    monkeypatch.setattr(evidence, "check_cancellation", lambda _: None)
+    scores = Mock()
+    scores.scores.return_value = [1.0, 1.0]
+    monkeypatch.setattr(semantic_rank, "open_ranker", lambda: nullcontext(scores))
+    calls = Mock(side_effect=["[1]", _CHOICES])
+    monkeypatch.setattr(query_features, "_invoke_gemma", calls)
+    monkeypatch.setattr(evidence, "load_sources", lambda *a, **kw: {_FILE: _SOURCE})
+    return calls
+
+
+def test_prompt_selection_once_per_trial_and_current_source_per_role(model_calls: Mock) -> None:
+    settings = get_development_settings().model_copy(
+        update={
+            "enabled": True,
+            "agent_provider": "codex",
+            "standard_tools": True,
+            "project_retrieval": "gemma_code",
+        }
+    )
+    settings = settings.model_copy(
+        update={"context": settings.context.model_copy(update={"enabled": False})}
+    )
+    sources = {_FILE: _SOURCE}
+    with (
+        evaluation_workspace("gpt-test", runtime_policy=True) as root,
+        use_evidence(root, _TASK, _TASK) as scope,
+        retrieval_session(_TASK, "gemma_code"),
+        runtime_task_scope(root, _TASK, _TASK),
+        patch.object(evidence, "load_sources", side_effect=lambda *a, **kw: sources.copy()),
+        patch.object(role_agents, "load_project_documents", return_value=["项目规则", "测试说明"]),
+        patch.object(role_agents, "code_guidance", side_effect=AssertionError),
+        patch.object(codex_model, "is_current_request", return_value=True),
+        patch.object(codex_model, "is_request_tracked", return_value=True),
+        patch.object(codex_model, "resolve_codex_cli", return_value="codex"),
+        patch.object(CodexCall, "invoke", return_value="ok") as invoke,
+    ):
+        stages: tuple[tuple[role_agents.RolePhase, Role], ...] = (
+            ("document", _PM),
+            ("breakdown", _PM),
+            ("task", Role.BACKEND_DEVELOPER),
+            ("test", Role.TEST_ENGINEER),
+            ("review", Role.CODE_REVIEWER),
+        )
+        for phase, role in stages:
+            if phase == "test":
+                sources[_FILE] = "\n" + _SOURCE.replace("count: int", "count: float")
+            model = codex_model.CodexChatModel(settings=settings, role=role, cache=False)
+            role_agents.invoke_role(
+                role_agents._create_role_agent(role, model),
+                text=_TASK,
+                history=[],
+                material=None,
+                context=ProjectContext(root=root, workbench=True),
+                request_id="test",
+                phase=phase,
+                execution_role=role if phase in ("task", "test") else None,
+            )
+            prompt = invoke.call_args.kwargs["prompt"]
+            assert all(
+                x not in prompt
+                for x in ("search_code", "inspect_code", "find_symbol", "find_references")
+            )
+            assert ("class Invoice" in prompt) == (phase != "breakdown")
+            if phase == "breakdown":
+                continue
+            assert ("def store" in prompt) == (phase != "task")
+            assert (_FILE + ":store" in scope.known) == (phase != "task")
+            if phase in ("test", "review"):
+                assert "Invoice L2-3" in prompt and "count: float" in prompt
+                assert "count: int" not in prompt
+        assert model_calls.call_count == 2
+        assert len(invoke.call_args_list) == 5
+        with (
+            patch.object(codex_model, "build_source_context", return_value=""),
+            pytest.raises(ContextCompressionError),
+        ):
+            role_agents.invoke_role(
+                role_agents._create_role_agent(
+                    _PM, codex_model.CodexChatModel(settings=settings, role=_PM, cache=False)
+                ),
+                text=_TASK,
+                history=[],
+                material=None,
+                context=ProjectContext(root=root, workbench=True),
+                request_id="test",
+                phase="document",
+                execution_role=None,
+            )
+        assert invoke.call_count == 5
+    assert current_evidence() is None
+
+
+@pytest.mark.parametrize("failure", ["empty", "wrong", "invalid", "changed", "unbound"])
+def test_failed_selection_never_falls_back_or_retries(
+    tmp_path: Path, model_calls: Mock, failure: str
+) -> None:
+    if failure == "empty":
+        model_calls.side_effect = ["[]"]
+    elif failure == "wrong":
+        model_calls.side_effect = ["[2]"]
+    elif failure == "invalid":
+        model_calls.side_effect = ["[1]", "{}"]
+    sources = [{_FILE: _SOURCE}, {_FILE: _SOURCE + "\n"}, {_FILE: _SOURCE}]
+    with (
+        use_evidence(tmp_path, _TASK, _TASK),
+        retrieval_session(_TASK, "gemma_code"),
+        runtime_task_scope(tmp_path, _TASK, _TASK) if failure != "unbound" else nullcontext(),
+        patch.object(evidence, "load_sources", side_effect=sources),
+    ):
+        for _ in range(2):
+            with pytest.raises(ContextCompressionError):
+                build_source_context(tmp_path, "document", role=_PM)
+        assert (
+            model_calls.call_count
+            == {"empty": 1, "wrong": 1, "invalid": 2, "changed": 2, "unbound": 0}[failure]
+        )
+
+
+@pytest.mark.parametrize("after", [1, 2])
+def test_gemma_receipt_monitor_failure_stops_selection(
+    tmp_path: Path, model_calls: Mock, after: int
+) -> None:
+    with (
+        use_evidence(tmp_path, _TASK, _TASK) as scope,
+        retrieval_session(_TASK, "gemma_code"),
+        runtime_task_scope(tmp_path, _TASK, _TASK),
+        retrieval_metrics.measure_trial_attempts(runtime=True) as attempts,
+        patch.object(retrieval_metrics, "get_request_id", return_value="rid"),
+        patch.object(retrieval_metrics, "is_current_request", return_value=True),
+        patch.object(retrieval_metrics, "log_event") as log,
+        patch.object(evidence, "is_request_tracked", side_effect=lambda _: log.call_count < after),
+        pytest.raises(MonitoringInterruptedError),
+    ):
+        build_source_context(tmp_path, "document", role=_PM)
+    assert model_calls.call_count == after
+    assert attempts == [("rid", "locate")] * after
+    assert not scope.known and not scope.choices and not scope.primary
+
+
+def test_cancellation_after_ranking_prevents_gemma(tmp_path: Path, model_calls: Mock) -> None:
+    with (
+        use_evidence(tmp_path, _TASK, _TASK),
+        retrieval_session(_TASK, "gemma_code"),
+        runtime_task_scope(tmp_path, _TASK, _TASK),
+        patch.object(
+            evidence, "check_cancellation", side_effect=[None, TaskCancelledError("模拟取消")]
+        ),
+        pytest.raises(TaskCancelledError),
+    ):
+        build_source_context(tmp_path, "document", role=_PM)
+    model_calls.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["", "&" * 100])
+def test_changes_alone_cannot_replace_required_evidence(source: str) -> None:
+    def fit(required: bool) -> tuple[str, int, int] | None:
+        return fit_role_material(
+            [SystemMessage(content="rules"), HumanMessage(content="task")],
+            prefix="",
+            prompt="task",
+            schema="",
+            budget=150,
+            from_original=True,
+            changes=lambda _: ChangeRead("changes"),
+            sources=lambda *_: source,
+            require_sources=required,
+        )
+
+    assert fit(False)
+    assert fit(True) is None
+
+
+def test_experiment_is_opt_in_and_archives_only_reasons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task = TASKS[0]
+    dest = tmp_path / "JP-001-platform"
+    settings = get_development_settings().model_copy(
+        update={
+            "agent_provider": "codex",
+            "standard_tools": True,
+            "project_retrieval": "gemma_code",
+        }
+    )
+    monkeypatch.setattr(swe_trial, "get_development_settings", lambda: settings)
+    monkeypatch.setattr(trial_metrics, "get_development_settings", lambda: settings)
+    monkeypatch.setattr(swe_trial, "base_commit", lambda _: "base")
+    monkeypatch.setattr(swe_trial, "prepare", lambda *_: None)
+    monkeypatch.setattr(swe_trial, "get_development_task", lambda _: None)
+    monkeypatch.setattr(swe_trial, "_tokens", lambda *_: (0, 0))
+
+    def run(prompt: str, *, execute: bool) -> SimpleNamespace:
+        scope = current_evidence()
+        assert (
+            scope
+            and scope.prompt == prompt
+            and scope.change_request == task.change_request
+            and execute
+        )
+        scope.record_denial(_PM, "unlisted_symbol")
+        return SimpleNamespace(request_id="rid", intent="execution", roles=[], status="blocked")
+
+    monkeypatch.setattr(swe_trial, "run_development", run)
+    with pytest.raises(ValueError):
+        swe_trial.attempt(task, "base", "gpt-test", "platform", dest, gemma_only=True)
+    assert not dest.exists()
+    outcome = swe_trial.attempt(
+        task, "base", "gpt-test", "platform", dest, runtime_policy=True, gemma_only=True
+    )
+    assert outcome.status == "blocked" and current_evidence() is None
+    archive = trial_metrics.TrialMetrics.load(tmp_path, task.id, "rid")
+    assert archive and archive.conditions.mode == "gemma_only"
+    assert archive.evidence_denials == {_PM.value: {"unlisted_symbol": 1}}
+    row = swe_compare._Sample(tmp_path.name, outcome, archive, (), None, 0, 0)
+    assert "unlisted_symbol 1" in "\n".join(swe_compare._role_reads([row]))
+    bad = archive.model_dump()
+    bad["evidence_denials"] = {_PM.value: {"raw path": 1}}
+    with pytest.raises(ValidationError):
+        trial_metrics.TrialMetrics.model_validate(bad)
+    bad = archive.model_dump()
+    bad["conditions"]["mode"] = "standard"
+    with pytest.raises(ValidationError):
+        trial_metrics.TrialMetrics.model_validate(bad)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        "",
+        "--execute",
+        "--execute --runtime-policy --case JP-001 --arm direct",
+        "--execute --runtime-policy --case JP-002 --arm platform",
+    ],
+)
+def test_cli_rejects_unbound_experiment(args: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        sys, "argv", ["swe_eval", "run", "swe-sample", "--gemma-only", *args.split()]
+    )
+    with pytest.raises(SystemExit) as exit_info:
+        swe_eval.main()
+    assert exit_info.value.code == 2

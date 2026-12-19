@@ -1,0 +1,188 @@
+"""显式实验的两路召回与按角色选择只使用模拟模型。"""
+
+import json
+from contextlib import nullcontext
+from contextvars import ContextVar
+from dataclasses import replace
+from unittest.mock import Mock
+
+import pytest
+from langchain_core.messages import AIMessage
+
+from backend.config.settings import LlmSettings
+from workbench.agents import Role
+from workbench.context.code_map import select_role_evidence
+from workbench.logger import retrieval_metrics
+from workbench.models import query_features
+from workbench.retrieval.code_index import Symbol, parse_symbols
+from workbench.retrieval.search import hybrid_file_candidates, rank_file_candidates
+from workbench.retrieval.semantic_rank import SemanticRanker
+
+_FILE = "workbench/context/invoice.py"
+_TASK = f"在 {_FILE} 增加 Invoice 校验。"
+_SOURCE = (
+    'class Invoice:\n    """发票模型"""\n    def check(self): return "example-body"\n'
+    "def save(item): return Invoice()\n"
+    "def load(): pass\n"
+)
+_SYMBOLS = list(parse_symbols(_FILE, _SOURCE).values())
+_CANDIDATES = [("definition", _SYMBOLS[1]), ("caller", _SYMBOLS[2]), ("dependency", _SYMBOLS[0])]
+_ANSWER = '{"planning":[1],"development":[3,2],"testing":[1,2,3],"review":[2]}'
+
+
+@pytest.fixture
+def scores(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    rank = Mock(return_value=[0.95, 0.9, 0.3, 0.8])
+    monkeypatch.setattr(SemanticRanker, "scores", rank)
+    return rank
+
+
+def test_experiment_ranks_even_explicit_targets_and_skips_overlaps(scores: Mock) -> None:
+    assert not hybrid_file_candidates(_TASK, _SYMBOLS)
+    scores.assert_not_called()
+    picks = rank_file_candidates(_TASK, _SYMBOLS)
+    assert [s.name.partition(":")[2] for s in picks] == ["Invoice", "load", "save"]
+    scores.assert_called_once()
+    query, descriptions = scores.call_args.args
+    assert _FILE not in query and "Invoice" in query
+    assert len(descriptions) == 4 and "example-body" not in str(descriptions)
+
+
+def test_experiment_requires_both_rankings(scores: Mock) -> None:
+    assert not rank_file_candidates(f"寻找 {_FILE} 的退款证据", _SYMBOLS)
+    scores.return_value = [0.0] * 4
+    assert not rank_file_candidates(_TASK, _SYMBOLS)
+    scores.return_value = [1.0]
+    assert not rank_file_candidates(_TASK, _SYMBOLS)
+    scores.side_effect = RuntimeError("模拟内部故障")
+    assert not rank_file_candidates(_TASK, _SYMBOLS)
+    assert scores.call_count == 4
+
+
+def test_experiment_interleaves_the_two_rankings_and_limits_to_eight(scores: Mock) -> None:
+    source = "".join(f"def row{i}(): pass\n" for i in range(10))
+    symbols = list(parse_symbols(_FILE, source).values())
+    scores.return_value = [i / 10 for i in range(10)]
+    picks = rank_file_candidates(f"修改 {_FILE} 的 row0 和 row1", symbols)
+    assert picks == [symbols[i] for i in (0, 9, 1, 8, 7, 6, 5, 4)]
+
+
+def test_experiment_checks_scope_before_local_ranking(scores: Mock) -> None:
+    for task in (_TASK + "x" * 4096, _TASK + " other.py", _TASK + " password=example"):
+        assert not rank_file_candidates(task, _SYMBOLS)
+    for path in ("workbench/context/test_invoice.py", "backend/invoice.py"):
+        assert not rank_file_candidates(
+            _TASK.replace(_FILE, path), list(parse_symbols(path, _SOURCE).values())
+        )
+    first, *rest = _SYMBOLS
+    invalid: list[list[Symbol]] = [
+        [first],
+        _SYMBOLS * 17,
+        [first, first],
+        [replace(first, name="other.py:check"), *rest],
+        [replace(first, card="api_key=example"), *rest],
+        [replace(first, code="-----BEGIN PRIVATE KEY-----"), *rest],
+    ]
+    for symbols in invalid:
+        assert not rank_file_candidates(_TASK, symbols)
+    scores.assert_not_called()
+
+
+def test_role_cards_only_and_one_isolated_metered_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    local = LlmSettings.model_validate(
+        {"model": "gemma4:12b", "base_url": "http://127.0.0.1:11434", "num_ctx": 8192}
+    )
+    client, event = Mock(), Mock()
+    outer = ContextVar("outer", default=False)
+
+    def reply(*args: object, **kwargs: object) -> AIMessage:
+        assert not outer.get()
+        return AIMessage(
+            content=_ANSWER,
+            response_metadata={"model": local.model, "done": True, "done_reason": "stop"},
+            usage_metadata={"input_tokens": 90, "output_tokens": 30, "total_tokens": 120},
+        )
+
+    client.invoke.side_effect = reply
+    monkeypatch.setattr(query_features, "get_assist_llm", lambda _: local)
+    monkeypatch.setattr(query_features, "_open_client", lambda _: nullcontext(client))
+    monkeypatch.setattr(retrieval_metrics, "log_event", event)
+    monkeypatch.setattr(retrieval_metrics, "is_current_request", lambda _: True)
+    token = outer.set(True)
+    try:
+        with retrieval_metrics.measure_trial_attempts(runtime=True) as attempts:
+            result = select_role_evidence(_TASK, _CANDIDATES)
+    finally:
+        outer.reset(token)
+    assert result == {
+        Role.PROJECT_MANAGER: (1,),
+        Role.BACKEND_DEVELOPER: (3, 2),
+        Role.FRONTEND_DEVELOPER: (3, 2),
+        Role.TEST_ENGINEER: (1, 2, 3),
+        Role.CODE_REVIEWER: (2,),
+    }
+    assert [stage for _, stage in attempts] == ["locate"]
+    event.assert_called_once()
+    assert event.call_args.kwargs["gemma_tokens"] == 120 and _TASK not in str(event.call_args)
+    client.invoke.assert_called_once()
+    system, data = client.invoke.call_args.args[0]
+    assert _TASK not in system.text and "tools" not in client.invoke.call_args.kwargs
+    assert json.loads(data.text) == {
+        "task": _TASK,
+        "candidates": [
+            {"id": 1, "relation": "definition", "symbol": f"{_FILE}:Invoice class"},
+            {"id": 2, "relation": "caller", "symbol": f"{_FILE}:save (item) 引用[1]"},
+            {"id": 3, "relation": "dependency", "symbol": f"{_FILE}:Invoice.check ()"},
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        _ANSWER[:-1],
+        _ANSWER.replace('"review"', '"review":[1],"review"'),
+        _ANSWER.replace('"review"', '"unknown"'),
+        _ANSWER.replace("[2]", "[0]"),
+        _ANSWER.replace("[2]", "[4]"),
+        _ANSWER.replace("[2]", "[2,2]"),
+        _ANSWER.replace("[2]", "[]"),
+        _ANSWER.replace("[2]", "[true]"),
+        _ANSWER.replace("[2]", '["2"]'),
+        _ANSWER.replace("[2]", "[2.0]"),
+        _ANSWER.replace("[2]", "[1,2,3,4]"),
+        TimeoutError("模拟内部故障"),
+    ],
+)
+def test_invalid_role_answer_never_publishes_partial_results(
+    monkeypatch: pytest.MonkeyPatch, response: str | TimeoutError
+) -> None:
+    invoke = Mock(side_effect=[response])
+    monkeypatch.setattr(query_features, "_invoke_gemma", invoke)
+    with pytest.raises(RuntimeError) as error:
+        select_role_evidence(_TASK, _CANDIDATES)
+    assert error.value.__context__ is None and str(response) not in str(error.value)
+    invoke.assert_called_once()
+
+
+def test_role_selection_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    invoke = Mock(return_value=_ANSWER)
+    monkeypatch.setattr(query_features, "_invoke_gemma", invoke)
+    items = [
+        ("test", replace(_SYMBOLS[0], name=f"tests/test_example.py:test_item_{i}"))
+        for i in range(14)
+    ]
+    for rows in (
+        [],
+        items,
+        _CANDIDATES + items,
+        _CANDIDATES * 2,
+        [("bad", _SYMBOLS[3]), *_CANDIDATES],
+    ):
+        with pytest.raises(ValueError):
+            select_role_evidence(_TASK, rows)
+    with pytest.raises(ValueError):
+        select_role_evidence(_TASK + " password=example", _CANDIDATES)
+    invoke.assert_not_called()
+    select_role_evidence(_TASK, _CANDIDATES + items[:-1])
+    invoke.assert_called_once()

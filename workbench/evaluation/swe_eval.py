@@ -272,8 +272,13 @@ def main() -> None:
     parser.add_argument(
         "--code-map", action="store_true", help="仅配合 --warm-fork，额外调用一次 Codex 梳理代码"
     )
+    parser.add_argument(
+        "--gemma-only", action="store_true", help="JP-001 实验，仅由 Gemma 和混合检索定位代码"
+    )
     parser.add_argument("--resume-access", metavar=("REQUEST_ID", "REVISION"), nargs=2)
     args = parser.parse_args()
+    if args.gemma_only and (not args.runtime_policy or args.case != "JP-001" or not args.execute):
+        parser.error("--gemma-only 仅用于显式执行的 JP-001 工作台实际策略作答")
     if args.native_agents and (
         args.action != "run"
         or args.arm != "direct"
@@ -332,6 +337,8 @@ def main() -> None:
             modes["code_map"] = True
         if args.runtime_policy:
             modes["runtime_policy"] = True
+        if args.gemma_only:
+            modes["gemma_only"] = True
         result = attempt(
             task,
             base_commit(task),

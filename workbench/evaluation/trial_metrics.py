@@ -14,12 +14,13 @@ from workbench.monitor.backend.gemma_api import summarize_runtime
 from workbench.monitor.backend.json_body import parse_unique_json
 from workbench.monitor.backend.monitor_events import MonitorEvent
 from workbench.tools.continuation import ReadFollowup
+from workbench.tools.evidence_scope import DENIALS
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.read_metrics import ReadRequests
 from workbench.tools.tool_cache import ReadOverlap, ReadQuality, ReadRecovery, ToolTimings
 from workbench.workflow.entry import development_build_id
 
-type Mode = Literal["standard", "fork", "warm", "code_map", "resume"]
+type Mode = Literal["standard", "fork", "warm", "code_map", "resume", "gemma_only"]
 
 
 class _Record(BaseModel):
@@ -210,9 +211,30 @@ class TrialMetrics(_Record):
         default=None, exclude_if=lambda value: value is None
     )
     gemma_usage: AssistUsage | None = Field(default=None, exclude_if=lambda value: value is None)
+    evidence_denials: dict[str, dict[str, Annotated[int, Field(gt=0, le=_MAX)]]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def check_assistance(self) -> Self:
+        exclusive = self.conditions.mode == "gemma_only"
+        if exclusive and (
+            self.case != "JP-001"
+            or self.conditions.policy != "runtime"
+            or not self.conditions.standard_tools
+            or self.conditions.retrieval != "gemma_code"
+        ):
+            raise ValueError("Gemma 独占定位与评测条件不一致")
+        if self.evidence_denials is not None and (
+            not exclusive
+            or not self.request_id
+            or not self.evidence_denials.keys() <= {role.value for role in Role}
+            or any(
+                not counts or not counts.keys() <= DENIALS
+                for counts in self.evidence_denials.values()
+            )
+        ):
+            raise ValueError("补读拒绝原因与评测不一致")
         if self.read_requests is not None and (
             not self.read_requests
             or self.conditions.mode == "resume"

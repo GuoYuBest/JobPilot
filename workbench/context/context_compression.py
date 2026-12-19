@@ -95,6 +95,7 @@ def fit_role_material(
     changes: Callable[[int], ChangeRead | None],
     sources: Callable[[int, tuple[Part, ...]], str],
     from_original: bool = False,
+    require_sources: bool = False,
 ) -> tuple[str, int, int] | None:
     """只在原始消息中插入可选材料，先为任务、权限和回执留出预算。"""
     if not from_original and prompt != prefix + get_buffer_string(messages, format="xml"):
@@ -120,8 +121,10 @@ def fit_role_material(
     remaining = room - size - int(bool(change))
     parts = batch.parts if batch and change else ()
     excerpt = sources(remaining, parts) if remaining > 0 else ""
+    if require_sources and not excerpt:
+        return None
     combined = "\n".join(filter(None, (excerpt, change)))
-    for material in dict.fromkeys((combined, change)):
+    for material in dict.fromkeys((combined,) if require_sources else (combined, change)):
         if material:
             candidate = render(material)
             tokens = estimate_tokens(candidate + schema)

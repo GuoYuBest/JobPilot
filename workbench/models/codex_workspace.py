@@ -15,6 +15,7 @@ from pydantic import TypeAdapter
 
 from backend.config import DevelopmentSettings
 from backend.config.settings import CodexModel
+from workbench.tools.evidence_gate import check_workspace
 
 from .swe_driver import fork_enabled, planning_session
 
@@ -110,6 +111,10 @@ def codex_command(
         "-c",
         f'shell_environment_policy.set.{CHILD_MARKER}="1"',
     ]
+    if check_workspace(root) is not None:
+        if not evaluation or evaluation.fixed or native_agents or fork_enabled():
+            raise ValueError("独占定位仅限独立运行策略评测")
+        command.extend(["--disable", "shell_tool", "--disable", "view_image"])
     if native_agents:
         if not evaluation or not evaluation.fixed or not can_write or fork_enabled():
             raise ValueError("原生多 Agent 仅限固定模型的独立直连副本")

@@ -31,6 +31,7 @@ from workbench.models.codex_workspace import (
 from workbench.models.swe_driver import fork_session, run_metered
 from workbench.monitor.backend.event_feed import iter_history
 from workbench.monitor.backend.swe_api import CacheCall, Outcome, Stage, ToolCounts
+from workbench.tools.evidence_scope import use_evidence
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.read_metrics import measure_read_requests
 from workbench.tools.retrieval_scope import public_task_scope, runtime_task_scope
@@ -313,6 +314,7 @@ def attempt(
     code_map: bool = False,
     runtime_policy: bool = False,
     native_agents: bool = False,
+    gemma_only: bool = False,
 ) -> Outcome:
     """一次有明确授权的调用。拒绝复用旧目录，也不根据模型消息决定是否重发。"""
     if task not in TASKS or base != base_commit(task) or arm not in ("platform", "direct"):
@@ -321,6 +323,18 @@ def attempt(
         raise ValueError("原生多 Agent 仅限新 JP-001 直连作答")
     if runtime_policy and (arm != "platform" or resume_access or fork or warm_fork or code_map):
         raise ValueError("实际策略仅支持独立的新工作台作答")
+    if gemma_only:
+        settings = get_development_settings()
+        if (
+            not runtime_policy
+            or task.id != "JP-001"
+            or settings.agent_provider != "codex"
+            or not settings.standard_tools
+            or settings.project_retrieval != "gemma_code"
+        ):
+            raise ValueError(
+                "Gemma 独占定位仅限 JP-001 工作台实际策略、Codex 标准工具和 gemma_code"
+            )
     if fork and warm_fork:
         raise ValueError("分叉模式只能选择一种")
     if code_map and not warm_fork:
@@ -362,6 +376,8 @@ def attempt(
                 if warm_fork
                 else "fork"
                 if fork
+                else "gemma_only"
+                if gemma_only
                 else "standard"
             )
             metrics = TrialMetrics.start(
@@ -428,8 +444,17 @@ def _collect(
                 if resume_access:
                     reply = _resume_access(task, root, *resume_access)
                 elif result.runtime_policy:
-                    with runtime_task_scope(root, task.prompt, task.change_request):
+                    with (
+                        runtime_task_scope(root, task.prompt, task.change_request),
+                        use_evidence(root, task.prompt, task.change_request)
+                        if metrics and metrics.conditions.mode == "gemma_only"
+                        else nullcontext() as evidence,
+                    ):
                         reply = run_development(task.prompt, execute=True)
+                    if evidence and metrics and reply.request_id:
+                        metrics.evidence_denials = {
+                            role: dict(counts) for role, counts in evidence.denials.items()
+                        }
                 else:
                     with public_task_scope(
                         root, task.prompt, task.requirement, task.production_paths

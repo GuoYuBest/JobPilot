@@ -37,6 +37,7 @@ from workbench.context.context_store import ContextStore, ContextUsage, get_cont
 from workbench.context.project_context import ProjectContext, load_project_context
 from workbench.context.source_context import build_source_context
 from workbench.logger import is_current_request, is_request_tracked, log_event
+from workbench.tools.evidence_scope import current_evidence
 from workbench.tools.tool_scope import ToolError
 from workbench.workflow.intent.task_state import (
     MonitoringInterruptedError,
@@ -85,6 +86,13 @@ _STANDARD_READ = (
     "已知路径免搜文件。按符号或行段读，变更后重新定位。"
     "模块说明先读文件#完整标题，覆盖通用约束和相关章节。标题未知限该文档搜 ## 和任务词。"
     "标题仅作线索。"
+)
+_EVIDENCE_READ = (
+    "代码定位仅由 Gemma 与混合检索完成。禁止自行搜索、猜符号或绕过工具。"
+    "独立核实所附证据并完成规定检查。缺口一次合并补读，勿重复读未变内容。"
+    '用 text(await tools.jobpilot__read_batch({items:["路径:已列符号","路径:起行-止行"]}))。'
+    "源码仅限已列路径或本次变更文件，符号须照抄坐标。文档可用路径#完整标题。"
+    "截断只传 next_reads 给 read_batch 续读。证据仍不足须说明。"
 )
 _READ_USAGE = (
     "多词检索和已知位置合用一次 inspect_code(query,items)，仅取正文用 read_batch。"
@@ -321,18 +329,29 @@ class CodexChatModel(BaseChatModel):
         if fork and not standard_tools:
             raise ValueError("工作台分叉需要角色标准工具")
         fixed = evaluation is not None and evaluation.fixed
+        evidence = current_evidence()
+        if evidence and (
+            not evaluation
+            or fixed
+            or root != evidence.root
+            or fork
+            or self.settings.project_retrieval != "gemma_code"
+            or self.settings.agent_provider != "codex"
+            or (
+                role is not None
+                and (
+                    not standard_tools
+                    or phase not in ("document", "breakdown", "task", "repair", "test", "review")
+                )
+            )
+        ):
+            raise ContextCompressionError("Gemma 定位与当前角色或评测条件不一致")
+        require_sources = evidence is not None and role is not None and phase != "breakdown"
         effort: str | None = None
         if role is None:
-            command.extend(
-                [
-                    "--disable",
-                    "shell_tool",
-                    "--disable",
-                    "view_image",
-                    "-c",
-                    "project_doc_max_bytes=0",
-                ]
-            )
+            if not evidence:
+                command.extend(["--disable", "shell_tool", "--disable", "view_image"])
+            command.extend(["-c", "project_doc_max_bytes=0"])
             if self.is_summarizer:
                 command.extend(["-c", "mcp_servers={}"])
             schema_text = ""
@@ -381,7 +400,11 @@ class CodexChatModel(BaseChatModel):
         # 共同的只读工具用法放在角色资料之前，写入权限与执行约束仍随本次调用下发。
         common = _INSTRUCTIONS
         if standard_tools:
-            common += _STANDARD_READ + (_WARM_READ_USAGE if warm else _READ_USAGE) + _READ_GUARD
+            common += (
+                _EVIDENCE_READ
+                if evidence
+                else _STANDARD_READ + (_WARM_READ_USAGE if warm else _READ_USAGE) + _READ_GUARD
+            )
             if not fork:
                 common += _DEFERRED_TOOLS
         elif os.name == "nt" and role is not None:
@@ -465,7 +488,12 @@ class CodexChatModel(BaseChatModel):
                 raise MonitoringInterruptedError("代码梳理未确认") from None
             _check_cancellation(request_id)
         excerpt_chars = 0
-        if standard_tools and summary_id is None and original_system is not None:
+        if (
+            standard_tools
+            and summary_id is None
+            and original_system is not None
+            and (not evidence or require_sources)
+        ):
             fitted = fit_role_material(
                 messages,
                 prefix=prefix,
@@ -473,6 +501,7 @@ class CodexChatModel(BaseChatModel):
                 schema=schema_text,
                 budget=self.settings.context.budget_tokens,
                 from_original=not self.settings.context.enabled,
+                require_sources=require_sources,
                 changes=lambda room: read_changes(
                     executable, root, request_id, role, phase, limit=room
                 ),
@@ -489,6 +518,8 @@ class CodexChatModel(BaseChatModel):
                 prompt, excerpt_chars, tokens = fitted
                 if self.settings.context.enabled:
                     metadata["estimated_input_tokens"] = tokens
+        if require_sources and not excerpt_chars:
+            raise ContextCompressionError("当前角色的 Gemma 代码证据未完整装入输入")
         if shared and not prompt.startswith(shared):
             raise ContextCompressionError("公共资料与最终输入不符")
         if role is not None and original_system is not None:

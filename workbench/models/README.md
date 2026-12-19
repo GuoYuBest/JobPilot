@@ -1,5 +1,7 @@
 # 模型接入
 
+[独占定位实验](../evaluation/README.md#jp-001-独占定位实验)复用本机 ChatOllama、ChatPromptTemplate、CodeMap 结构校验和调用计量。先选主定义，再按角色选择编号。只给模型已核实的需求段及限定名、签名、关系和引用编号。宿主核验编号和实际输入，角色提示不再推荐搜索。CLI 禁用 shell 与看图，App Server 会话再核对工具声明和原生事件。LangChain 提示及回调不能代替进程和工具权限校验。
+
 [SWE 驱动](swe_driver.py)在标准工具批次展开、校验及可选的搜索筛选后，按原始调用顺序交给[搜读计量](../tools/README.md#swe-搜读统计)。这里观察宿主准备发送的回执。CLI 是否确认、工具完成状态仍以原协议为准。LangChain 的模型用量回调无法区分同次响应内的不同请求。宿主变动预读与审查复查不进入这组模型请求计数。见[协议回归](../../tests/test_swe_driver.py)。
 
 [代码检索调用](query_features.py)在原有 ChatOllama 隔离上下文外记[尝试和用量](../logger/README.md#gemma-代码辅助)。失败及缺报沿用原有处理，日志不转发 LangChain 消息。宿主只在收到成功且内容一致的工具回显后计量精简和同参重查。

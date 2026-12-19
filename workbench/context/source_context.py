@@ -23,6 +23,7 @@ from workbench.retrieval.index import _is_test
 from workbench.retrieval.project_ranking import _NEGATIVE, _scope
 from workbench.retrieval.query import SOURCE_PATH
 from workbench.tools.agent_tools import redact_source
+from workbench.tools.evidence_scope import EvidenceScope, current_evidence
 from workbench.tools.execution_evidence import VerificationEvidence
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.retrieval_scope import (
@@ -445,6 +446,55 @@ def _field_block(symbol: Symbol, heading: str, limit: int) -> str:
     return text + missing if complete else ""
 
 
+def _role_context(
+    root: Path,
+    phase: str | None,
+    role: Role,
+    limit: int,
+    change_parts: tuple[Part, ...],
+    scope: EvidenceScope,
+) -> str:
+    from .role_evidence import role_sources
+
+    evidence = role_sources(root, role, scope)
+    selected = list(evidence.excerpts)
+    primary = selected[0].name
+    hints = _change_hints(root, phase, role, selected)
+    with source_scope():
+        rows = _change_rows(root, change_parts, evidence.snapshots)
+        outline = _module_outline(root, {primary.partition(":")[0]})
+    notice = evidence.summary + _NOTICE + _ROLE_FOCUS[role]
+    headings = [f"{s.name} L{s.start}-{s.end}" for s in selected]
+    remaining = limit - len("\n".join([notice, *headings]))
+    if outline and remaining > len(outline) + 900:
+        notice += "\n" + outline
+        remaining -= len(outline) + 1
+    parts = [notice]
+    for i, (symbol, heading) in enumerate(zip(selected, headings, strict=True)):
+        # 先为每个坐标留位。短定义用不完的余额交给后续调用方、约束或用例。
+        reserve = 180 * (len(selected) - i - 1)
+        cap = min(remaining, max(remaining - reserve, 360)) + len(heading)
+        focus, change = hints.get(symbol.name, (None, ""))
+        excerpt, _ = _excerpt(
+            symbol,
+            cap,
+            focus,
+            primary if i else None,
+            change,
+            heading,
+            complete_limit=cap,
+            allow_blank_lines=True,
+            allow_config_hint=True,
+        )
+        if not i and not excerpt:
+            return ""
+        if excerpt and (duplicates := rows.get(symbol.name.partition(":")[0])):
+            excerpt = _reference_change_rows(excerpt, duplicates)
+        parts.append(excerpt or heading)
+        remaining -= len(parts[-1]) - len(heading)
+    return "\n".join(parts) if remaining >= 0 else ""
+
+
 def build_source_context(
     root: Path,
     phase: str | None,
@@ -458,6 +508,22 @@ def build_source_context(
     limit = min(_LIMIT, limit)
     if limit <= 0:
         return ""
+    if scope := current_evidence():
+        from workbench.workflow.intent.task_state import (
+            MonitoringInterruptedError,
+            TaskPersistenceError,
+        )
+
+        from .context_compression import ContextCompressionError
+
+        if role is None:
+            raise ContextCompressionError("独占定位缺少角色")
+        try:
+            return _role_context(root, phase, role, limit, change_parts, scope)
+        except (MonitoringInterruptedError, TaskPersistenceError):
+            raise
+        except (OSError, RuntimeError, ValueError, ToolError, tokenize.TokenError, SyntaxError):
+            raise ContextCompressionError("无法验证 Gemma 选材或当前源码快照") from None
     candidates, changes = current_source_plan(root, phase)
     preferred = (
         preferred_symbols(locations)
