@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from workbench.models.codex_model import evaluation_workspace
+from workbench.models.codex_workspace import evaluation_workspace
 from workbench.retrieval.code_index import parse_symbols
 from workbench.tools import agent_tools
 from workbench.tools.gp_workspace import GPTestFailure, GPWorkspace

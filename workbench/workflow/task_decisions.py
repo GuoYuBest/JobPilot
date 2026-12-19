@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from backend.config import get_development_settings
 from workbench.agents import ROLE_REGISTRY
 from workbench.logger import configure_llm_logging, log_event, request_context
-from workbench.models.codex_model import CHILD_MARKER
+from workbench.models.codex_workspace import CHILD_MARKER
 from workbench.workflow.intent.intent_router import match_roles
 
 from .task_store import (

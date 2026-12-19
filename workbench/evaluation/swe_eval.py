@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from backend.config import get_development_settings
 from workbench.logger.llm_log import get_llm_log_directory
-from workbench.models.codex_model import configured_codex_model
+from workbench.models.codex_workspace import configured_codex_model
 from workbench.monitor.backend.json_body import parse_unique_json
 from workbench.monitor.backend.swe_api import (
     _REPORT_BYTES,

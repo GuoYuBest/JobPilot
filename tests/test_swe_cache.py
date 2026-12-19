@@ -29,7 +29,7 @@ from workbench.evaluation import cache_probe
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_usage import TurnMeter, measure_trial, start_meter
 from workbench.models import fork_warmup, swe_driver
-from workbench.models.codex_model import codex_command, evaluation_workspace
+from workbench.models.codex_workspace import codex_command, evaluation_workspace
 from workbench.models.swe_driver import _Session
 from workbench.tools.agent_tools import resolve_fork_tool, tool_specs
 from workbench.tools.file_snapshot import read_snapshot

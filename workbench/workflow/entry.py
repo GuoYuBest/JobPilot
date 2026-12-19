@@ -34,7 +34,7 @@ from workbench.logger import (
 )
 from workbench.logger.event_labels import summarize_request
 from workbench.models.agent_runtime import AgentModel, AgentProvider, agent_session
-from workbench.models.codex_model import (
+from workbench.models.codex_workspace import (
     CHILD_MARKER,
     evaluation_root,
     in_evaluation,

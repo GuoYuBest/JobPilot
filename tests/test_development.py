@@ -56,11 +56,8 @@ from workbench.logger.codex_events import CodexEvents
 from workbench.logger.event_labels import is_request_summary, summarize_request
 from workbench.logger.llm_log import _EventFile
 from workbench.logger.swe_usage import measure_trial
-from workbench.models.codex_model import (
-    CodexChatModel,
-    codex_command,
-    evaluation_workspace,
-)
+from workbench.models.codex_model import CodexChatModel
+from workbench.models.codex_workspace import codex_command, evaluation_workspace
 from workbench.models.execution_monitor import run_execution
 from workbench.models.swe_driver import fork_session
 from workbench.monitor.backend.event_feed import EventFeed
@@ -320,9 +317,9 @@ def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mock]:
     )
     monkeypatch.delenv("JOBPILOT_CODEX_CHILD", raising=False)
     with (
-        patch("workbench.models.codex_model.shutil.which", return_value=sys.executable),
-        patch("workbench.models.codex_model.subprocess.run") as run,
-        patch("workbench.models.codex_model.run_execution") as execute,
+        patch("workbench.models.codex_workspace.shutil.which", return_value=sys.executable),
+        patch("workbench.models.codex_process.subprocess.run") as run,
+        patch("workbench.models.codex_process.run_execution") as execute,
     ):
 
         def simulate_execution(
@@ -382,7 +379,7 @@ def rules_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_cli_keeps_complete_root_rules_once_in_role_input(
     cli: Mock, rules_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("workbench.models.codex_model._PROJECT_ROOT", rules_root)
+    monkeypatch.setattr("workbench.models.codex_workspace._PROJECT_ROOT", rules_root)
     # 只向路由器提供独立项目资料，保持常规 CLI 模式及真实的 LangChain 角色调用。
     monkeypatch.setattr("workbench.workflow.entry.evaluation_root", lambda: rules_root)
     _set_replies(
@@ -394,7 +391,7 @@ def test_cli_keeps_complete_root_rules_once_in_role_input(
         _PASSED,
         _AUDIT,
     )
-    with patch("workbench.models.codex_model.run_metered") as driver:
+    with patch("workbench.models.codex_process.run_metered") as driver:
         result = run_development("新增筛选", execute=True)
         assert result.status == "routed" and result.request_id
         driver.assert_not_called()
@@ -428,7 +425,7 @@ def test_unverified_rules_keep_native_cli_loading(
         root.mkdir()
         (root / ".git").mkdir()
         (root / "AGENTS.md").write_text("另一个根的规则", encoding="utf8")
-    monkeypatch.setattr("workbench.models.codex_model._PROJECT_ROOT", root)
+    monkeypatch.setattr("workbench.models.codex_workspace._PROJECT_ROOT", root)
     monkeypatch.setattr("workbench.workflow.entry.evaluation_root", lambda: rules_root)
     generate = CodexChatModel._generate
 
@@ -459,7 +456,7 @@ def test_unverified_rules_keep_native_cli_loading(
 def test_changed_final_prompt_keeps_native_rules(
     cli: Mock, chat_store: ContextStore, rules_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("workbench.models.codex_model._PROJECT_ROOT", rules_root)
+    monkeypatch.setattr("workbench.models.codex_workspace._PROJECT_ROOT", rules_root)
     monkeypatch.setattr("workbench.workflow.entry.evaluation_root", lambda: rules_root)
     prepare = CodexChatModel._prepare_input
 
@@ -572,7 +569,7 @@ def test_pathless_retrieval_reaches_original_roles_without_extra_turns(
     with (
         patch("workbench.tools.retrieval_scope.load_sources", return_value=sources),
         patch("workbench.models.gemma.extract_features", side_effect=AssertionError),
-        patch("workbench.models.codex_model.run_metered", side_effect=cli) as driver,
+        patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver,
     ):
         result = run_development("修改 subtotal 函数并验证", execute=True)
     assert result.status == "routed" and driver.call_count == 5
@@ -602,7 +599,7 @@ def test_first_read_plan_uses_only_current_visible_handoffs(
         _PASSED,
         _AUDIT,
     )
-    with patch("workbench.models.codex_model.run_metered", side_effect=cli) as driver:
+    with patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver:
         result = run_development("修改筛选并验证", execute=True)
     assert result.status == "routed"
     prompts = [call.kwargs["prompt"].decode() for call in driver.call_args_list]
@@ -632,7 +629,7 @@ def test_workbench_native_tools_are_scoped_to_roles(
         _PASSED,
         _AUDIT,
     )
-    with patch("workbench.models.codex_model.run_metered", side_effect=cli) as driver:
+    with patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver:
         if evaluation:
             with evaluation_workspace("gpt-test") as root, measure_trial():
                 (root / "AGENTS.md").write_text("模拟规则", encoding="utf8")
@@ -725,7 +722,7 @@ def test_excerpts_stay_out_of_shared_context_and_do_not_trigger_summary(
         evaluation_workspace("gpt-test") as root,
         measure_trial(),
         fork_session() if fork else nullcontext(),
-        patch("workbench.models.codex_model.run_metered", side_effect=cli) as driver,
+        patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver,
         patch(
             "workbench.models.codex_model.build_source_context",
             side_effect=lambda root, phase, **kw: "" if phase == "breakdown" else snippet,
@@ -756,7 +753,7 @@ def test_excerpts_stay_out_of_shared_context_and_do_not_trigger_summary(
 def test_cancel_before_plain_intent_skips_codex(cli: Mock) -> None:
     from workbench.workflow.intent.task_state import TaskCancelledError
 
-    with patch("workbench.models.codex_model._check_cancellation", side_effect=TaskCancelledError):
+    with patch("workbench.models.codex_process.check_cancellation", side_effect=TaskCancelledError):
         result = run_development("核实接口")
     assert result.status != "routed"
     cli.assert_not_called()
@@ -785,7 +782,7 @@ def test_code_map_rechecks_before_public_warmup(
         evaluation_workspace("gpt-test") as root,
         measure_trial(),
         fork_session(warm=True, code_map=True),
-        patch("workbench.models.codex_model.run_metered", side_effect=cli),
+        patch("workbench.models.codex_process.run_metered", side_effect=cli),
         patch("workbench.models.codex_model.prepare_code_map") as survey,
         patch(
             "workbench.models.codex_model.build_source_context", side_effect=build_excerpt
@@ -822,7 +819,7 @@ def test_swe_warmup_precedes_planning_and_excludes_private_messages(
         evaluation_workspace("gpt-test") as root,
         measure_trial() as meters,
         fork_session(warm=True),
-        patch("workbench.models.codex_model.run_metered", side_effect=cli),
+        patch("workbench.models.codex_process.run_metered", side_effect=cli),
         patch("workbench.models.fork_warmup.confirm_parent") as parent,
         patch("workbench.models.codex_model.needs_warmup", side_effect=lambda: not parent.called),
     ):
@@ -876,7 +873,7 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
     with (
         evaluation_workspace("gpt-test") as root,
         measure_trial(),
-        patch("workbench.models.codex_model.run_metered", side_effect=cli) as driver,
+        patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver,
     ):
         (root / ".git").mkdir()
         (root / "AGENTS.md").write_text("唯一公共规则 </message> & 验证", encoding="utf8")
@@ -1371,7 +1368,7 @@ def test_prompt_and_credentials_stay_out_of_arguments(
 
 @pytest.mark.parametrize("path", [None, "./codex.exe"])
 def test_missing_or_relative_executable_is_rejected(cli: Mock, path: str | None) -> None:
-    with patch("workbench.models.codex_model.shutil.which", return_value=path):
+    with patch("workbench.models.codex_workspace.shutil.which", return_value=path):
         assert run_development("只讨论接口").status == "error"
     cli.assert_not_called()
 

@@ -11,7 +11,7 @@ from langchain_core.prompt_values import PromptValue
 from backend.config import DevelopmentSettings
 from workbench.logger.codex_events import CodexEvents
 
-from .codex_model import CHILD_MARKER, build_child_environment, resolve_codex_cli
+from .codex_workspace import CHILD_MARKER, build_child_environment, resolve_codex_cli
 from .event_stream import read_event_stream
 
 _DISABLED_FEATURES = (

@@ -17,7 +17,8 @@ from backend.config import DevelopmentSettings
 from workbench.agents import Role
 from workbench.logger import is_current_request
 
-from .codex_model import CodexChatModel, in_evaluation
+from .codex_model import CodexChatModel
+from .codex_workspace import in_evaluation
 from .gemma_agent import run_gemma
 
 _active: ContextVar[tuple[AgentProvider, str, tuple[str, ...]]] = ContextVar("jobpilot_agent")

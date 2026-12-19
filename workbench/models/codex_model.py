@@ -2,16 +2,9 @@
 
 import logging
 import os
-import shutil
-import subprocess
-import tomllib
-from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
-from contextvars import ContextVar
-from dataclasses import dataclass
+from contextlib import ExitStack
 from functools import cached_property
 from pathlib import Path
-from tempfile import TemporaryDirectory, gettempdir
 from typing import Any, override
 from uuid import uuid4
 
@@ -20,10 +13,8 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, get_buffer_string
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import ensure_config
-from pydantic import TypeAdapter
 
 from backend.config import DevelopmentSettings
-from backend.config.settings import CodexModel
 from workbench.agents import ROLE_REGISTRY, Role
 from workbench.agents.prompts.shared_rules import CODE_QUALITY_RULES, COMMON_RULES, WORKBENCH_RULES
 from workbench.agents.role_agents import (
@@ -46,47 +37,36 @@ from workbench.context.context_store import ContextStore, ContextUsage, get_cont
 from workbench.context.project_context import ProjectContext, load_project_context
 from workbench.context.source_context import build_source_context
 from workbench.logger import is_current_request, is_request_tracked, log_event
-from workbench.logger.codex_events import CodexEvents
-from workbench.logger.swe_usage import TurnMeter, start_meter
 from workbench.tools.tool_scope import ToolError
 from workbench.workflow.intent.task_state import (
     MonitoringInterruptedError,
     ReceiptTrackingError,
     TaskPersistenceError,
-    UnconfirmedResultError,
 )
 from workbench.workflow.intent.work_plan import DEVELOPERS
 from workbench.workflow.task_store import TaskConflictError
 from workbench.workflow.task_store import check_cancellation as _check_cancellation
 
-from .event_stream import read_event_stream
-from .execution_monitor import run_execution
+from .codex_process import CodexCall
+from .codex_workspace import (
+    CHILD_MARKER,
+    build_child_environment,
+    codex_command,
+    configured_codex_model,
+    current_evaluation,
+    resolve_codex_cli,
+)
 from .fork_warmup import run_code_map, warm_workbench
 from .local_summary import open_local_summary
 from .role_contract import REPORT_FINISH, build_role_contract
 from .role_reads import read_changes
 from .swe_driver import (
-    PlanningStep,
     fork_enabled,
     needs_code_map,
     needs_warmup,
-    planning_session,
-    run_metered,
     warm_fork_enabled,
 )
 
-CHILD_MARKER = "JOBPILOT_CODEX_CHILD"
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-
-
-@dataclass(frozen=True)
-class _Evaluation:
-    root: Path
-    model: str
-    runtime_policy: bool
-
-
-_EVALUATION: ContextVar[_Evaluation | None] = ContextVar("swe_workspace", default=None)
 _INSTRUCTIONS = (
     "你是 JobPilot 分派的单次子调用，不是入口主 Codex。下方 System 是角色指令，"
     "最后一条 Human 是本次用户原话。历史仅用于理解指代，执行权限只来自宿主本次配置。"
@@ -138,45 +118,6 @@ def _split_warm_rules(body: str, role_chars: object) -> tuple[str, str]:
     return "", body
 
 
-@contextmanager
-def evaluation_workspace(model: str, *, runtime_policy: bool = False) -> Iterator[Path]:
-    """仅供本机代码评测。宿主创建新目录，调用方不能指定已有项目路径。"""
-    if CHILD_MARKER in os.environ or _EVALUATION.get() is not None:
-        raise RuntimeError("禁止嵌套代码评测")
-    if type(runtime_policy) is not bool or (runtime_policy and fork_enabled()):
-        raise ValueError("实际调度策略仅限独立评测")
-    # Windows 的 mkdtemp 会创建仅所有者可访问的目录，受限角色无法读取。
-    # 使用系统临时区的继承权限，只创建和清理本次独立副本，不改已有目录 ACL。
-    base = Path(gettempdir()).resolve()
-    root = base / f"JobPilot-swe-{uuid4().hex}"
-    root.mkdir(mode=0o777 if os.name == "nt" else 0o700)
-    try:
-        calibrated = TypeAdapter(CodexModel).validate_python(model, strict=True)
-        token = _EVALUATION.set(_Evaluation(root, calibrated, runtime_policy))
-        try:
-            with planning_session():
-                yield root
-        finally:
-            _EVALUATION.reset(token)
-    finally:
-        if root.resolve() != root or root.parent != base or root.is_symlink() or root.is_junction():
-            raise OSError("代码评测目录被重定向")
-        if os.name == "nt":
-            for item in (root / ".git" / "objects").rglob("*"):
-                if item.is_file() and item.resolve() == item and not item.is_symlink():
-                    item.chmod(0o600)
-        shutil.rmtree(root)
-
-
-def in_evaluation() -> bool:
-    return _EVALUATION.get() is not None
-
-
-def evaluation_root() -> Path | None:
-    current = _EVALUATION.get()
-    return current.root if current else None
-
-
 def _has_current_rules(root: Path, role: Role, system: SystemMessage) -> bool:
     """仅在 CLI 工作目录按相同资料范围重建的根规则与输入相符时抑制重复注入。"""
     end = system.additional_kwargs.get(PROJECT_PREFIX_CHARS)
@@ -206,107 +147,6 @@ def _has_current_rules(root: Path, role: Role, system: SystemMessage) -> bool:
     except (OSError, ValueError):
         # 初次资料加载仍按原规则严格校验。复核失败时让 CLI 照常加载项目规则。
         return False
-
-
-def codex_command(executable: str, can_write: bool) -> tuple[Path, list[str]]:
-    """共用 CLI 沙箱和工具限制。评测两组附加相同的隔离选项。"""
-    evaluation = _EVALUATION.get()
-    root = evaluation.root if evaluation else _PROJECT_ROOT
-    sandbox, profile = (
-        ("workspace-write", ":workspace") if can_write else ("read-only", ":read-only")
-    )
-    command = [
-        executable,
-        "exec",
-        "--ephemeral",
-        "--json",
-        "--color",
-        "never",
-        "--cd",
-        str(root),
-        "--sandbox",
-        sandbox,
-        "-c",
-        f'default_permissions="{profile}"',
-        "--disable",
-        "apps",
-        "--disable",
-        "multi_agent",
-        "-c",
-        'approval_policy="never"',
-        "-c",
-        'web_search="disabled"',
-        "-c",
-        f'shell_environment_policy.set.{CHILD_MARKER}="1"',
-    ]
-    if evaluation:
-        if not evaluation.runtime_policy:
-            command.extend(["--model", evaluation.model, "-c", 'model_reasoning_effort="low"'])
-        command.extend(
-            [
-                "-c",
-                "mcp_servers={}",
-                "--disable",
-                "plugins",
-                "--disable",
-                "memories",
-                "--disable",
-                "hooks",
-                "--disable",
-                "browser_use",
-                "--disable",
-                "computer_use",
-                "--disable",
-                "image_generation",
-                "-c",
-                "sandbox_workspace_write.network_access=false",
-            ]
-        )
-    return root, command
-
-
-def configured_codex_model() -> str:
-    """按本机 CLI 配置解析选中配置组的模型，供需要固定模型名的调用复用。"""
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    try:
-        with (home / "config.toml").open("rb") as source:
-            config = tomllib.load(source)
-        profile = config.get("profile")
-        selected = config["profiles"][profile] if profile else {}
-        return TypeAdapter(CodexModel).validate_python(
-            selected.get("model", config.get("model")), strict=True
-        )
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        raise ValueError("无法核实 Codex 模型名") from None
-
-
-def resolve_codex_cli(settings: DevelopmentSettings) -> str:
-    executable = shutil.which(settings.codex_executable)
-    if (
-        not executable
-        or not Path(executable).is_absolute()
-        or (os.name == "nt" and Path(executable).suffix.lower() != ".exe")
-    ):
-        raise RuntimeError("未找到可用的 Codex CLI")
-    return executable
-
-
-def build_child_environment() -> dict[str, str]:
-    """保留本机登录环境，不沿用 API 凭据或桌面父会话。"""
-    env = os.environ.copy()
-    for key in (
-        "OPENAI_API_KEY",
-        "OPENAI_BASE_URL",
-        "CODEX_API_KEY",
-        "CODEX_THREAD_ID",
-        "CODEX_SESSION_ID",
-        "CODEX_TOOL_CALL_ID",
-        "CODEX_APP_TOOLS_PIPE_PATH",
-        "CODEX_PERMISSION_PROFILE",
-    ):
-        env.pop(key, None)
-    env[CHILD_MARKER] = "1"
-    return env
 
 
 def _prompt_parts(
@@ -429,7 +269,7 @@ class CodexChatModel(BaseChatModel):
         executable = resolve_codex_cli(self.settings)
 
         role = self.role
-        evaluation = _EVALUATION.get()
+        evaluation = current_evaluation()
         granted = config.get("jobpilot_execution_role")
         phase = config.get("jobpilot_phase")
         if self.is_summarizer != (phase == "summary") or (
@@ -473,12 +313,11 @@ class CodexChatModel(BaseChatModel):
         )
         if standard_tools and evaluation is None:
             command.extend(["-c", "sandbox_workspace_write.network_access=false"])
-        sandbox = "workspace-write" if can_write else "read-only"
         fork = evaluation is not None and fork_enabled() and role is not None
         warm = fork and warm_fork_enabled()
         if fork and not standard_tools:
             raise ValueError("工作台分叉需要角色标准工具")
-        fixed = evaluation is not None and not evaluation.runtime_policy
+        fixed = evaluation is not None and evaluation.fixed
         effort: str | None = None
         if role is None:
             command.extend(
@@ -675,133 +514,32 @@ class CodexChatModel(BaseChatModel):
                 timeout=self.settings.timeout_seconds,
             )
             _check_cancellation(request_id)
-        with TemporaryDirectory(prefix="jobpilot-codex-") as directory:
-            output = Path(directory) / "reply.txt"
-            if schema_text:
-                schema = Path(directory) / "output-schema.json"
-                schema.write_text(schema_text, encoding="utf-8")
-                command.extend(["--output-schema", str(schema)])
-            _check_cancellation(request_id)
-            # 无显式参数时仅展示本机配置预期，不能据此更改命令、分派指标或用量。
-            display_model = model
-            if display_model is None:
-                try:
-                    display_model = configured_codex_model()
-                except (OSError, ValueError, RuntimeError):
-                    display_model = None
-            log_event(
-                "codex.requested",
-                "请求调用 Codex CLI",
-                model=display_model,
-                model_source="requested" if model is not None else "configured",
-                stage=None if self.is_summarizer else ("agent" if role else "intent"),
-                role=role,
-                sandbox=sandbox,
+        parts = None
+        if evaluation is not None and summary_id is None and not self.is_summarizer:
+            parts = _prompt_parts(
+                messages, original_system, common + instructions, prompt, schema_text, excerpt_chars
             )
-            command.extend(["--output-last-message", str(output), "-"])
-            events = CodexEvents(role)
-            payload = prompt.encode("utf-8")
-            metrics = config.get("jobpilot_metrics")
-            if isinstance(metrics, dict):
-                metrics.update(model=model, effort=effort, context_chars=len(prompt))
-            env = build_child_environment()
-            try:
-                if (phase or can_write or usage or standard_tools) and not is_request_tracked(
-                    request_id
-                ):
-                    log_event("request.tracking.failed", "开发流程监测中断", level=logging.ERROR)
-                    raise MonitoringInterruptedError("无法核对本次开发流程记录")
-                if evaluation is not None or standard_tools:
-                    planning = None
-                    if (
-                        role is Role.PROJECT_MANAGER
-                        and phase in ("document", "breakdown")
-                        and summary_id is None
-                        and shared
-                        and not can_write
-                    ):
-                        planning = PlanningStep(
-                            request_id,
-                            phase,
-                            estimate_tokens(prompt + schema_text),
-                            self.settings.context.budget_tokens,
-                        )
-                    run_metered(
-                        command,
-                        standard_tools=standard_tools,
-                        evaluation=evaluation is not None,
-                        evaluation_effort=effort,
-                        prompt=payload,
-                        shared=shared,
-                        planning=planning,
-                        cwd=root,
-                        env=env,
-                        events=events,
-                        warning_seconds=self.settings.execution_silence_warning_seconds,
-                        timeout=None if can_write else self.settings.timeout_seconds,
-                        meter=start_meter(
-                            role.value if role else ("unknown" if self.is_summarizer else "intent"),
-                            prompt,
-                            parts=(
-                                _prompt_parts(
-                                    messages,
-                                    original_system,
-                                    common + instructions,
-                                    prompt,
-                                    schema_text,
-                                    excerpt_chars,
-                                )
-                                if summary_id is None and not self.is_summarizer
-                                else None
-                            ),
-                        )
-                        if evaluation is not None
-                        else TurnMeter(role.value if role else "unknown"),
-                    )
-                elif can_write:
-                    run_execution(
-                        command,
-                        prompt=payload,
-                        cwd=root,
-                        env=env,
-                        events=events,
-                        warning_seconds=self.settings.execution_silence_warning_seconds,
-                    )
-                else:
-                    with read_event_stream(events.handle_line) as stream:
-                        subprocess.run(
-                            command,
-                            input=payload,
-                            cwd=root,
-                            env=env,
-                            stdout=stream,
-                            stderr=subprocess.DEVNULL,
-                            timeout=self.settings.timeout_seconds,
-                            check=True,
-                            shell=False,
-                        )
-                if events.has_failed:
-                    raise RuntimeError("Codex 本轮失败")
-            except subprocess.TimeoutExpired:
-                log_event("codex.timeout", "Codex CLI 调用超时", role=role, level=logging.WARNING)
-                if self.is_summarizer or usage:
-                    raise UnconfirmedResultError("涉及摘要的模型调用超时，结果待核实") from None
-                raise
-            except subprocess.CalledProcessError as error:
-                log_event(
-                    "codex.failed",
-                    "Codex CLI 异常退出",
-                    role=role,
-                    exit_code=error.returncode,
-                    level=logging.ERROR,
-                )
-                raise
-            try:
-                answer = output.read_text(encoding="utf-8-sig").strip()
-            except (OSError, UnicodeError) as error:
-                raise UnconfirmedResultError("无法核实角色答复") from error
-        if not answer:
-            raise UnconfirmedResultError("Codex CLI 未返回答复")
+        metrics = config.get("jobpilot_metrics")
+        call = CodexCall(
+            settings=self.settings,
+            request_id=request_id,
+            root=root,
+            role=role,
+            phase=phase,
+            can_write=can_write,
+            standard_tools=standard_tools,
+            summarized=summary_id is not None,
+        )
+        answer = call.invoke(
+            command,
+            prompt=prompt,
+            schema_text=schema_text,
+            shared=shared,
+            model=model,
+            effort=effort,
+            parts=parts,
+            metrics=metrics if isinstance(metrics, dict) else None,
+        )
         if usage is not None and summary_id is not None:
             try:
                 _record_summary_usage(usage, summary_id)

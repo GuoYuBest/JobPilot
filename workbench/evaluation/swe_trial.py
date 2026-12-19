@@ -21,7 +21,7 @@ from backend.config import get_development_settings
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.llm_log import get_llm_log_directory
 from workbench.logger.swe_usage import TurnMeter, measure_trial, start_meter
-from workbench.models.codex_model import (
+from workbench.models.codex_workspace import (
     build_child_environment,
     codex_command,
     evaluation_workspace,

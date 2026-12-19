@@ -8,7 +8,7 @@ from difflib import unified_diff
 from pathlib import Path
 from tempfile import NamedTemporaryFile, gettempdir
 
-from workbench.models.codex_model import evaluation_root
+from workbench.models.codex_workspace import evaluation_root
 from workbench.retrieval.code_index import parse_symbols
 
 from . import agent_tools

@@ -14,7 +14,7 @@ from workbench.agents import Role
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_usage import TurnMeter
 from workbench.models import swe_driver
-from workbench.models.codex_model import codex_command, evaluation_workspace
+from workbench.models.codex_workspace import codex_command, evaluation_workspace
 from workbench.models.swe_driver import PlanningStep, _Session, run_metered
 from workbench.tools import agent_tools, tool_cache
 from workbench.tools.continuation import read_session

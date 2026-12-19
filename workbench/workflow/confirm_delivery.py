@@ -9,7 +9,7 @@ from pathlib import Path
 from backend.config import get_development_settings
 from workbench.evaluation.evaluation_store import evaluate_history
 from workbench.logger.llm_log import get_llm_log_directory
-from workbench.models.codex_model import CHILD_MARKER
+from workbench.models.codex_workspace import CHILD_MARKER
 from workbench.workflow.delivery import DeliveryReceipt
 from workbench.workflow.task_store import TaskConflictError, TaskSession, get_development_task
 

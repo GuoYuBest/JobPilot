@@ -17,7 +17,7 @@ from backend.config import DevelopmentSettings, get_local_llm
 from workbench.agents import ROLE_REGISTRY, Role
 from workbench.agents.role_agents import WORKBENCH_SCOPE
 from workbench.logger import log_event
-from workbench.models.codex_model import CHILD_MARKER, resolve_codex_cli
+from workbench.models.codex_workspace import CHILD_MARKER, resolve_codex_cli
 from workbench.models.gemma_agent import _guard, invoke_turn
 from workbench.models.gemma_client import open_gemma_client
 from workbench.tools.gp_workspace import GPTestFailure, GPWorkspace

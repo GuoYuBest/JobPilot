@@ -14,7 +14,7 @@ from workbench.context.source_context import build_source_context
 from workbench.evaluation import swe_eval, swe_trial
 from workbench.evaluation.swe_dataset import TASKS, extract_patch
 from workbench.logger.swe_usage import start_meter
-from workbench.models.codex_model import (
+from workbench.models.codex_workspace import (
     codex_command,
     evaluation_root,
     evaluation_workspace,

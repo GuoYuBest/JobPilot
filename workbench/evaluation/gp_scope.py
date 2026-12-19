@@ -6,7 +6,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from workbench.models.codex_model import evaluation_root
+from workbench.models.codex_workspace import evaluation_root
 from workbench.tools.gp_workspace import GPWorkspace
 from workbench.tools.retrieval_scope import public_task_scope
 

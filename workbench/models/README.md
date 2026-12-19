@@ -8,6 +8,10 @@ Codex 和 Gemma 在发起动态工具前均核对监测与[原任务取消状态
 
 每次推理使用独立的 `turn.completed` 记录实际输入和输出，缺少缓存指标时留空。模型请求的[型号标签](../logger/README.md)取自本轮 Ollama 设置或 Codex 明确传入的模型，包括独立定位及预热。Codex 未指定模型时只读取 `configured_codex_model` 的配置预期，无法核实时留空，保持原命令和分派不变。LangChain 通用回调不能确定 CLI 的配置来源或服务端最终执行版本。参见[入口及并发测试](../../tests/test_agent_runtime.py)和[调用回归](../../tests/test_development.py)。
 
+[工作区](codex_workspace.py)集中处理 CLI 定位、子进程环境、沙箱参数及请求内的独立评测副本。调用方直接复用同一组 `ContextVar` 和 Pydantic 型号校验，固定策略和实际策略共用隔离配置。
+
+[适配器](codex_model.py)保留 LangChain `BaseChatModel`、角色授权与上下文组装，调用[单次执行](codex_process.py)时传入本次策略和已核对输入。执行层统一在发起前校验取消和监测，按现有只读、写入监测和标准工具通道处理超时、事件和最终答复。LangChain 通用模型回调不能提供本机子进程、临时回执或沙箱状态，继续复用标准库与当前执行监测器。见[取消和超时测试](../../tests/test_codex_timeout.py)。
+
 [工作台目录](../README.md) · [本机辅助模型调用](query_features.py)和 [Codex 适配器](codex_model.py)
 
 ## 开发模型与会话

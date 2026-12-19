@@ -12,7 +12,7 @@ from langsmith import Client
 from backend.config import DevelopmentSettings
 from workbench.evaluation.judge_eval import evaluate_judge
 from workbench.evaluation.quiz_models import Question, Result, Run, score_answer
-from workbench.models.codex_model import CHILD_MARKER
+from workbench.models.codex_workspace import CHILD_MARKER
 
 
 @pytest.fixture(autouse=True)

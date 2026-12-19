@@ -13,7 +13,8 @@ from langchain_core.runnables.config import set_config_context
 from backend.config import DevelopmentLogSettings, DevelopmentSettings
 from workbench.agents import Role
 from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
-from workbench.models.codex_model import CHILD_MARKER, CodexChatModel
+from workbench.models.codex_model import CodexChatModel
+from workbench.models.codex_workspace import CHILD_MARKER
 
 
 @pytest.fixture
@@ -54,9 +55,9 @@ def test_timeout_follows_current_write_permission(
     )
     model = CodexChatModel(settings=settings, role=role, cache=False)
     with (
-        patch("workbench.models.codex_model.shutil.which", return_value=sys.executable),
-        patch("workbench.models.codex_model.subprocess.run") as run,
-        patch("workbench.models.codex_model.run_execution") as execute,
+        patch("workbench.models.codex_workspace.shutil.which", return_value=sys.executable),
+        patch("workbench.models.codex_process.subprocess.run") as run,
+        patch("workbench.models.codex_process.run_execution") as execute,
         set_config_context(
             {
                 "configurable": {
@@ -93,11 +94,51 @@ def test_role_grant_without_matching_request_cannot_launch_cli(
     model = CodexChatModel(settings=DevelopmentSettings(enabled=True, allow_writes=True), role=role)
     config = {"jobpilot_execution_role": role, "jobpilot_request_id": supplied_id}
     with (
-        patch("workbench.models.codex_model.subprocess.run") as run,
-        patch("workbench.models.codex_model.run_execution") as execute,
+        patch("workbench.models.codex_process.subprocess.run") as run,
+        patch("workbench.models.codex_process.run_execution") as execute,
         set_config_context({"configurable": config}) as context,
         pytest.raises(RuntimeError, match="请求编号"),
     ):
         context.run(model._generate, [HumanMessage(content=tracked_request)])
     run.assert_not_called()
     execute.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "write,standard", [(False, False), (True, False), (True, True), (False, True)]
+)
+def test_cancellation_before_any_transport(
+    tmp_path: Path, tracked_request: str, write: bool, standard: bool
+) -> None:
+    from workbench.models import codex_process
+    from workbench.workflow.intent.task_state import TaskCancelledError
+
+    call = codex_process.CodexCall(
+        settings=DevelopmentSettings(enabled=True, allow_writes=True),
+        request_id=tracked_request,
+        root=tmp_path,
+        role=Role.BACKEND_DEVELOPER,
+        phase="task",
+        can_write=write,
+        standard_tools=standard,
+        summarized=False,
+    )
+    metrics: dict[str, object] = {}
+    with (
+        patch.object(codex_process, "check_cancellation", side_effect=TaskCancelledError),
+        patch.object(codex_process, "run_execution") as execute,
+        patch.object(codex_process, "run_metered") as metered,
+        patch.object(subprocess, "run") as plain,
+        pytest.raises(TaskCancelledError),
+    ):
+        call.invoke(
+            ["fake"],
+            prompt="模拟",
+            schema_text="{}",
+            shared="",
+            model=None,
+            effort=None,
+            parts=None,
+            metrics=metrics,
+        )
+    assert not metrics and not execute.called and not metered.called and not plain.called

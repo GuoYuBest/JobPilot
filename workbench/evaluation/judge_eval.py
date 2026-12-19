@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from backend.config import get_development_settings
 from workbench.evaluation.quiz_models import JudgeGrade, JudgeReport, Result, Run
 from workbench.models.codex_judge import request_judgment
-from workbench.models.codex_model import configured_codex_model
+from workbench.models.codex_workspace import configured_codex_model
 from workbench.monitor.backend.json_body import parse_unique_json
 
 from .langsmith_eval import local_client

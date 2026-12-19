@@ -15,7 +15,7 @@ from backend.config import get_development_settings, get_local_llm
 from workbench.logger.llm_log import get_llm_log_directory
 from workbench.logger.swe_usage import TurnMeter, measure_trial
 from workbench.models.agent_runtime import AgentProvider
-from workbench.models.codex_model import configured_codex_model, evaluation_workspace
+from workbench.models.codex_workspace import configured_codex_model, evaluation_workspace
 from workbench.monitor.backend.event_feed import iter_history
 from workbench.monitor.backend.monitor_events import MonitorEvent
 from workbench.tools.file_snapshot import read_snapshot

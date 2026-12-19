@@ -18,12 +18,8 @@ from workbench.agents.role_agents import PROJECT_PREFIX_CHARS, WORKBENCH_SCOPE
 from workbench.agents.role_prompts import role_instructions
 from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
 from workbench.logger.swe_usage import measure_trial
-from workbench.models.codex_model import (
-    CHILD_MARKER,
-    CodexChatModel,
-    _split_warm_rules,
-    evaluation_workspace,
-)
+from workbench.models.codex_model import CodexChatModel, _split_warm_rules
+from workbench.models.codex_workspace import CHILD_MARKER, evaluation_workspace
 
 
 @pytest.mark.parametrize("common", [COMMON_RULES, WORKBENCH_RULES[COMMON_RULES]])
@@ -133,9 +129,9 @@ def test_role_command_and_metrics(
             else nullcontext(),
             patch("workbench.models.codex_model.resolve_codex_cli", return_value=sys.executable),
             patch("workbench.models.codex_model.build_source_context", return_value="虚构片段"),
-            patch("workbench.models.codex_model.subprocess.run") as run,
-            patch("workbench.models.codex_model.run_execution") as execute,
-            patch("workbench.models.codex_model.run_metered") as standard,
+            patch("workbench.models.codex_process.subprocess.run") as run,
+            patch("workbench.models.codex_process.run_execution") as execute,
+            patch("workbench.models.codex_process.run_metered") as standard,
             patch(
                 "workbench.models.codex_model.get_buffer_string", wraps=get_buffer_string
             ) as render,

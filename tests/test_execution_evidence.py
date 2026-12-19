@@ -17,7 +17,7 @@ from workbench.logger import request_context
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_usage import TurnMeter
 from workbench.models import swe_driver
-from workbench.models.codex_model import codex_command
+from workbench.models.codex_workspace import codex_command
 from workbench.models.swe_driver import _Session
 from workbench.tools import agent_tools, check_tools
 from workbench.tools.execution_evidence import (

@@ -31,7 +31,7 @@ from workbench.workflow.intent.task_state import (
 )
 from workbench.workflow.task_store import check_cancellation
 
-from .codex_model import CHILD_MARKER, in_evaluation, resolve_codex_cli
+from .codex_workspace import CHILD_MARKER, in_evaluation, resolve_codex_cli
 from .gemma_client import invoke_gemma, open_gemma_client
 
 _MAX_ACTIONS = 4

@@ -17,7 +17,8 @@ from workbench.evaluation.gp_case import GP_LIMIT_TASK, GP_TASK
 from workbench.evaluation.gp_scope import gp_trial, limit_scope
 from workbench.evaluation.swe_dataset import Task
 from workbench.logger import shutdown_llm_logging
-from workbench.models.codex_model import CodexChatModel, evaluation_workspace
+from workbench.models.codex_model import CodexChatModel
+from workbench.models.codex_workspace import evaluation_workspace
 from workbench.tools.gp_workspace import GPTestFailure
 from workbench.workflow.delivery import delivery_gap
 from workbench.workflow.entry import get_development_task, run_development

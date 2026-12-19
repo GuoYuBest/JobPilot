@@ -176,7 +176,7 @@ def test_incomplete_generation_never_retries(store: ContextStore, reason: str) -
 
     with (
         patch.object(httpx.Client, "send", autospec=True, side_effect=send) as http,
-        patch("workbench.models.codex_model.subprocess.run") as cli,
+        patch("workbench.models.codex_process.subprocess.run") as cli,
         pytest.raises(UnconfirmedResultError) as error,
     ):
         _prepare(_messages(store))
