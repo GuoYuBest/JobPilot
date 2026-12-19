@@ -24,16 +24,25 @@
 
 [运行脚本](retrieval_eval.py)复用现有代码评测的 [Search](code_cases.py)、[计分汇总](code_eval.py)、[文件快照](../tools/file_snapshot.py)和 [AST 符号解析](../retrieval/code_index.py)。旧题库预设有限候选，无法验证完整范围的候选召回。LangChain 的检索接口也不验证 Python 调用关系，因此在评分端额外校验主定义、调用表达式和测试引用。运行前发现符号或关系失效即停止。分组 N 的范围和题意随模块迁移人工复核。
 
+### Codex 直连检索
+
+仅在明确获准调用两个模型后，使用 `uv run --locked python -m workbench.evaluation.retrieval_eval --gemma --codex`。该命令按顺序完成静态检索、本机辅助与 [Codex 直连](direct_retrieval.py)。每轮只加载一次公开 Python 源码。所有组共用同一题库、源码、主定义上限和判分端。直连结果额外绑定题库和源码清单的联合摘要，禁止跨轮合并。进入[评测页面](../monitor/README.md)或刷新不会发起模型调用。
+
+直连逐题复用 [SWE 评测副本](../models/codex_workspace.py)、原生只读工具、固定模型和 low 档。每题新建独立临时工作区，只复制允许文件，不复制 Git 历史、答案表、其他组输出或会话。仅传本题问题和输出规则，要求只检索副本、禁用网络及外部扩展。工作目录和只读权限经过握手核验，未证明系统级阻断副本外的所有读取。
+
+复用 LangChain `PromptTemplate`、`RunnableLambda`、Pydantic [输出契约](../workflow/intent/output_schema.py)、[直连事件](swe_trial.py)和[用量计量](../models/swe_driver.py)。通用加载、转换、切分、检索和模型回调无法核对评测副本的文件范围、CLI 完成事件与原生工具边界。返回的限定名只用于查询内存索引，按同一索引取行号。未知或重复主定义只保留 `invalid` 数量，逐个计为错选。空数组且两项关联证据为空才算空选。无效回执、失联或单题超时停止，不重发，不给空题得分。中断时保留 `pending-retrieval-*` 中已完成组和逐题记录，全部完成才发布新轮。见[隔离与判分回归](../../tests/test_direct_retrieval_eval.py)。
+
 ### 报告解读
 
-这是 Python 检索模块对照。运行脚本显式关闭前端快照，复用[同一索引](../retrieval/index.py)核对包含工厂内路由的 Python 坐标。此题库不衡量 TypeScript 和跨语言调用召回。所有题都直接调用检索器。额外按工作台[原话预检](../retrieval/query.py)分为 `eligible` 和 `bypassed`，仅表示题面能否触发无路径检索。生产入口还检查监测、标准工具、角色阶段和预算，点名文件时单独核对清单。
+这是 Python 检索对照。运行脚本显式关闭前端快照，复用[同一索引](../retrieval/index.py)核对包含工厂内路由的 Python 坐标。此题库不衡量 TypeScript 和跨语言调用召回。工作台两组直接调用检索器，Codex 自行查找代码。额外按工作台[原话预检](../retrieval/query.py)分为 `eligible` 和 `bypassed`，仅表示题面能否触发无路径检索。生产入口还检查监测、标准工具、角色阶段和预算，点名文件时单独核对清单。
 
 每次输出独立的 `output/tests/retrieval-<随机编号>/report.json`。用 `head` 核对运行时仓库基线，用题库与各文件 SHA-256 核对实际输入。未提交改动也可能进入工作副本快照。各组 `rows` 保留题号、结果状态、位置、缺口和计数，`summary` 按题型及全量汇总。
 
 - 主定义按相对路径和限定名精确匹配。微平均召回率为命中数除以预期总数，精确率为命中数除以返回总数。分母为零时记为 `null`。主定义集合一致计入 `exact`，空题必须返回 `not_found` 且没有位置。
 - R 组分别核对 `caller_hits` 和 `test_hits`，只计关系及位置都正确的指定证据。A 组的 `ambiguous` 计需补查的歧义状态。两类指标与主定义单独统计。
 - `index_ms` 单列建索引耗时，`mean_ms` 为每题检索均值，包含实际发生的本机推理。`known_tokens` 仅累计已知用量，`unknown_usage` 非零时总用量不完整。
-- `needs_codex` 是建议补查题数。本评测不启动 Codex，无法推断实际开发任务的工具调用、Token 或耗时节省。题库用于当前项目回归，部分题型共享目标，不能代替独立项目验证。
+- 直连的 `model_calls` 计独立会话，耗时包含 CLI 启动与工具往返，不含准备副本。Token 为输入（包含缓存）加输出。原生搜索命令失败后仍取得有效答案的会话按答案计分。不同模型的 Token 计数不可直接折算成费用。
+- `needs_codex` 和歧义标识只解释工作台策略。页面的完全正确率只评主定义和空题，调用方、测试证据另外核对。本评测无法推断实际开发任务的工具调用、Token 或耗时节省。题库用于当前项目回归，部分题型共享目标，不能代替独立项目验证。
 
 ## SWE 响应计量
 

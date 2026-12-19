@@ -43,9 +43,14 @@
   color: var(--primary);
   background: var(--accent);
 }
+.gemma-meta .gemma-codex {
+  color: color-mix(in srgb, var(--green) 75%, var(--ink));
+  background: var(--green-bg);
+}
+.gemma-untested { color: var(--sub); }
 .gemma-compare {
   display: grid;
-  grid-template-columns: minmax(560px, 1.65fr) minmax(386px, 1fr);
+  grid-template-columns: minmax(0, 1fr) max(41%, 484px);
 }
 .gemma-scroll, .gemma-compare { overflow: auto; max-height: 420px; }
 .gemma table { width: 100%; border-collapse: collapse; white-space: nowrap; }
@@ -68,10 +73,17 @@
 .gemma tbody tr:hover { background: var(--soft); }
 .gemma :is(th,td) small { display: block; color: var(--sub); font-size: 12px; }
 .gemma-compare table + table { border-left: 1px solid var(--line); }
-.gemma-compare :is(th, td) { padding: 8px 12px; }
+.gemma-compare :is(th, td) { width: auto; }
+.gemma-compare td { cursor: default; }
+.gemma-compare table:first-child { table-layout: fixed; }
+.gemma-compare table:first-child th:first-child { width: 96px; }
+.gemma-compare table:first-child th:last-child { width: 124px; }
+.gemma-compare :is(th, td) { padding: 8px clamp(6px, 0.65vw, 12px); }
+.gemma-compare td { white-space: normal; }
 .gemma-compare tr > :nth-child(2) { --series: var(--blue); }
 .gemma-compare tr > :nth-child(3) { --series: var(--primary); }
-.gemma-compare thead th::before {
+.gemma-compare tr > :nth-child(4) { --series: var(--green); }
+.gemma-compare thead th:is(:nth-child(2), :nth-child(3), :nth-child(4))::before {
   content: '';
   display: inline-block;
   background: var(--series);
@@ -80,9 +92,10 @@
   margin-right: 6px;
   border-radius: 2px;
 }
-.gemma-compare thead th:is(:first-child, :nth-child(4))::before { display: none; }
-.gemma-compare table:first-child td:has(.gemma-bar) { width: 35%; }
-.gemma-bar { display: grid; grid-template-columns: minmax(48px, 1fr) 54px; align-items: center; gap: 8px; }
+.gemma-bar { display: grid; grid-template-columns: minmax(0, 1fr) 48px; align-items: center; gap: 8px; }
+@media (max-width: 1060px) {
+  .gemma-compare { grid-template-columns: 1fr; max-height: none; }
+}
 .gemma-bar span, .gemma-bar i { display: block; height: 9px; border-radius: 3px; }
 .gemma-bar span { background: var(--line); }
 .gemma-bar i { background: var(--series); }

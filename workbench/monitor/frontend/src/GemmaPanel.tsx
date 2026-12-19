@@ -40,16 +40,21 @@ function ScoreBar({ score }: { score: number | null }) {
 }
 
 function Comparison({ run }: { run: Retrieval }) {
+  const direct = run.codex
   return <>
     <div className="gemma-meta">
-      <b>{run.model}</b><span>{run.static.cases} 道同题</span>
+      <b>{run.model}</b>
+      {direct ? <b className="gemma-codex">Codex 直连 · {direct.model} · {direct.effort}</b>
+        : <span>Codex 直连未测</span>}
+      <span>{run.static.cases} 道同题</span>
       <span title={run.head}>版本 {run.head.slice(0, 8)} · {run.dirty === null ? '工作区状态未知'
         : run.dirty ? '有未提交改动' : '无未提交改动'}</span>
       <span title={'SHA-256 · ' + run.bank_sha256}>题库 {run.bank_sha256.slice(0, 10)}</span>
     </div>
     <div className="gemma-compare">
       <table aria-label="同题检索质量">
-        <thead><tr><th>指标</th><th>静态检索</th><th>Gemma 辅助</th><th>差值（百分点）</th></tr></thead>
+        <thead><tr><th>指标</th><th>静态检索</th><th>Gemma 辅助</th><th>Codex 直连</th>
+          <th title="Gemma 辅助减静态检索（百分点）">Gemma − 静态</th></tr></thead>
         <tbody>{(Object.keys(measures) as (keyof typeof measures)[]).map(key => {
           const score = (s: Retrieval['static']) => key === 'exact' ? s.exact / s.cases : s[key]
           const a = score(run.static), b = score(run.gemma)
@@ -57,6 +62,7 @@ function Comparison({ run }: { run: Retrieval }) {
           return <tr key={key}>
             <th scope="row">{measures[key]}</th>
             <ScoreBar score={a} /><ScoreBar score={b} />
+            {direct ? <ScoreBar score={score(direct)} /> : <td className="gemma-untested">未测</td>}
             <td className={!diff ? '' : diff > 0 ? 'gemma-rise' : 'gemma-drop'}>
               {diff === null ? '—' : (diff > 0 ? '+' : '') + diff.toFixed(1)}
             </td>
@@ -64,12 +70,16 @@ function Comparison({ run }: { run: Retrieval }) {
         })}</tbody>
       </table>
       <table aria-label="同题检索明细">
-        <thead><tr><th>样本与用量</th><th>静态检索</th><th>Gemma 辅助</th></tr></thead>
+        <thead><tr><th>样本与用量</th><th>静态检索</th><th>Gemma 辅助</th><th>Codex 直连</th></tr></thead>
         <tbody>{details.map(([label, value]) =>
-          <tr key={label}><th scope="row">{label}</th><td>{value(run.static)}</td><td>{value(run.gemma)}</td></tr>)}</tbody>
+          <tr key={label}><th scope="row">{label}</th><td>{value(run.static)}</td><td>{value(run.gemma)}</td>
+            {direct ? <td>{value(direct)}</td> : <td className="gemma-untested">未测</td>}
+          </tr>)}</tbody>
       </table>
     </div>
-    <p>精确率 = 命中 / 选出，召回率 = 命中 / 应命中，F1 = 2 × 命中 /（选出 + 应命中）。完全正确率按整题判定，包含应返回空结果的题。差值为 Gemma 辅助减静态检索。</p>
+    <p>差值单位为百分点。精确率 = 命中 / 选出，召回率 = 命中 / 应命中，F1 = 2 × 命中 /（选出 + 应命中）。完全正确率只判主定义和空结果，调用方与测试不计入。
+      {direct && <><br />Codex 直连使用原生工具，每题独立启动一次会话。调用次数按会话统计，耗时含 CLI 启动，Token 为输入（含缓存）与输出之和。</>}
+    </p>
   </>
 }
 

@@ -1,4 +1,4 @@
-"""在同一批项目源码上对照静态与本机 Gemma 辅助检索。"""
+"""在同一批项目源码上对照静态检索、Gemma 辅助和可选的 Codex 直连。"""
 
 import argparse
 import json
@@ -14,6 +14,8 @@ from pydantic import TypeAdapter
 from backend.config import get_assist_llm
 from workbench.evaluation.code_cases import Search
 from workbench.evaluation.code_eval import _summary
+from workbench.logger.event_labels import is_model_label
+from workbench.models.codex_workspace import configured_codex_model
 from workbench.retrieval import CodeRetriever, RetrievalRequest, RetrievalResult
 from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.index import SourceIndex
@@ -95,25 +97,44 @@ def score_case(case: Case, result: RetrievalResult, symbols: dict[str, Symbol]) 
 
 
 def evaluate(
-    cases: list[Case], sources: dict[str, str], symbols: dict[str, Symbol], *, use_gemma: bool
+    cases: list[Case],
+    sources: dict[str, str],
+    symbols: dict[str, Symbol],
+    *,
+    use_gemma: bool,
+    direct_model: str | None = None,
+    progress: Path | None = None,
 ) -> dict[str, object]:
+    if direct_model and use_gemma:
+        raise ValueError("直连与本机辅助必须独立")
     start = perf_counter()
-    retriever = CodeRetriever(sources)
+    retriever = None if direct_model else CodeRetriever(sources)
     index_ms = round((perf_counter() - start) * 1000, 2)
     rows = []
     groups: dict[str, Counter[str]] = {}
     elapsed: Counter[str] = Counter()
     for case in cases:
-        result = retriever.retrieve(
-            RetrievalRequest(
-                task=case.question,
-                role="backend_developer",
-                scope=tuple(sources),
-                use_gemma=use_gemma,
-                max_results=10,
+        invalid = 0
+        if retriever is None:
+            from workbench.evaluation.direct_retrieval import retrieve_direct
+
+            assert direct_model
+            print(f"Codex {case.id} started", flush=True)
+            result, invalid = retrieve_direct(case.question, sources, symbols, direct_model)
+        else:
+            result = retriever.retrieve(
+                RetrievalRequest(
+                    task=case.question,
+                    role="backend_developer",
+                    scope=tuple(sources),
+                    use_gemma=use_gemma,
+                    max_results=10,
+                )
             )
-        )
         counts = score_case(case, result, symbols)
+        if invalid:
+            counts["selected"] += invalid
+            counts["exact"] = 0
         eligible = can_discover(case.question)
         for group in ("all", case.id[0], "eligible" if eligible else "bypassed"):
             groups.setdefault(group, Counter()).update(counts)
@@ -127,20 +148,41 @@ def evaluate(
                 "elapsed_ms": result.elapsed_ms,
                 "counts": counts,
                 "matches": [(m.name, m.line, m.relation) for m in result.matches],
+                **({"invalid": invalid} if direct_model else {}),
             }
         )
+        if progress:
+            with progress.open("a", encoding="utf8") as stream:
+                stream.write(json.dumps(rows[-1], ensure_ascii=False) + "\n")
+            print(f"Codex {case.id} completed {result.elapsed_ms} ms", flush=True)
     summary = {
         group: {**_summary(counts), "mean_ms": round(elapsed[group] / counts["cases"] / 1000, 2)}
         for group, counts in groups.items()
     }
-    print("gemma" if use_gemma else "static", summary["all"], flush=True)
+    print(direct_model or ("gemma" if use_gemma else "static"), summary["all"], flush=True)
+    if direct_model:
+        return {"model": direct_model, "effort": "low", "summary": summary, "rows": rows}
     return {"index_ms": index_ms, "summary": summary, "rows": rows}
+
+
+def snapshot_digest(bank_sha256: str, sources: dict[str, str]) -> str:
+    """将独立直连结果绑定到同一题库与所有允许文件的内容。"""
+    manifest = json.dumps([bank_sha256, sources], sort_keys=True, separators=(",", ":"))
+    return sha256(manifest.encode()).hexdigest()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gemma", action="store_true", help="静态组后再运行本机模型辅助组")
+    parser.add_argument(
+        "--codex", action="store_true", help="和 --gemma 同用，按题真实调用只读 Codex"
+    )
     args = parser.parse_args()
+    if args.codex and not args.gemma:
+        parser.error("三方对照必须同时指定 --gemma 和 --codex")
+    direct_model = configured_codex_model() if args.codex else None
+    if args.codex and not is_model_label("codex.requested", direct_model, "configured"):
+        parser.error("当前 Codex 型号无法在监测台核验")
     raw = read_snapshot(_BANK, 128 * 1024)
     sources = load_sources(_ROOT, include_frontend=False)
     index = SourceIndex(sources)
@@ -148,24 +190,42 @@ def main() -> None:
         raise ValueError("题库源码快照存在未解析文件")
     symbols = index.symbols
     cases = validate_cases(raw, symbols)
-    report = {
+    bank_sha256 = sha256(raw).hexdigest()
+    fingerprints = {p: sha256(s.encode()).hexdigest() for p, s in sources.items()}
+    report: dict[str, object] = {
         "head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=_ROOT).decode().strip(),
         "dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=_ROOT)),
-        "bank_sha256": sha256(raw).hexdigest(),
-        "sources": {p: sha256(s.encode()).hexdigest() for p, s in sources.items()},
+        "bank_sha256": bank_sha256,
+        "sources": fingerprints,
         "symbols": len(symbols),
         "static": evaluate(cases, sources, symbols, use_gemma=False),
     }
     if args.gemma:
         report["model"] = get_assist_llm("retrieval").require_ollama()
         report["gemma"] = evaluate(cases, sources, symbols, use_gemma=True)
-    target = _ROOT / "output/tests" / f"retrieval-{uuid4().hex}"
+    suffix = uuid4().hex
+    target = _ROOT / "output/tests" / f"retrieval-{suffix}"
     if target.resolve() != target:
         raise OSError("评测报告目录经过重定向")
-    target.mkdir(parents=True)
-    (target / "report.json").write_text(
+    staging = target.with_name(f"pending-retrieval-{suffix}")
+    staging.mkdir(parents=True)
+    if direct_model:
+        print(staging, flush=True)
+        (staging / "baseline.json").write_text(json.dumps(report), encoding="utf8")
+        direct = evaluate(
+            cases,
+            sources,
+            symbols,
+            use_gemma=False,
+            direct_model=direct_model,
+            progress=staging / "completed.jsonl",
+        )
+        direct["snapshot"] = snapshot_digest(bank_sha256, fingerprints)
+        report["codex"] = direct
+    (staging / "report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    staging.rename(target)
     print(target / "report.json")
 
 

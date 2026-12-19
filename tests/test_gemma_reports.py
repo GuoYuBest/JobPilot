@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from workbench.evaluation.retrieval_eval import snapshot_digest
 from workbench.monitor.backend import gemma_reports
 from workbench.monitor.backend.gemma_reports import p95, read_gemma_reports
 
@@ -68,6 +69,20 @@ def _report() -> dict[str, Any]:
     }
 
 
+def _direct_report() -> dict[str, Any]:
+    data = _report()
+    data["sources"] = {"workbench/private.py": "4" * 64}
+    direct = _group(1)
+    direct.update(
+        model="gpt-5.4",
+        effort="low",
+        snapshot=snapshot_digest(data["bank_sha256"], data["sources"]),
+    )
+    direct["rows"][0].update(invalid=0, status="found")
+    data["codex"] = direct
+    return data
+
+
 def _sample() -> dict[str, Any]:
     return {
         "tool": "search_code",
@@ -95,6 +110,7 @@ def test_retrieval_comparison_and_empty_denominators(tmp_path: Path) -> None:
     assert not (reports.skipped or reports.limited or reports.unavailable)
     assert "private" not in reports.model_dump_json()
     latest, older = reports.retrieval
+    assert latest.model_dump()["codex"] is older.model_dump()["codex"] is None
     assert [latest.id, older.id] == [second.parent.name, first.parent.name]
     assert older.timestamp == datetime.fromtimestamp(1700000001, UTC).isoformat()
     assert older.model == "gemma4:12b" and older.dirty is False and latest.dirty is None
@@ -116,6 +132,121 @@ def test_retrieval_comparison_and_empty_denominators(tmp_path: Path) -> None:
         "recall": 0.5,
         "f1": 2 / 3,
     }
+
+
+def test_codex_binding_invalid_choices_and_missing_usage(tmp_path: Path) -> None:
+    data = _direct_report()
+    _write(tmp_path, 1, data)
+    direct = data["codex"]
+    row = direct["rows"][0]
+    row.update(invalid=1, status="partial")
+    row["counts"].update(selected=2, known_tokens=0, unknown_usage=1)
+    direct["summary"]["all"].update(row["counts"], precision=0.5)
+    _write(tmp_path, 2, data)
+    reports = read_gemma_reports(tmp_path)
+    assert reports.skipped == 0
+    assert all(
+        value not in reports.model_dump_json() for value in ("private", "sources", "snapshot")
+    )
+    invalid, valid = (r.codex for r in reports.retrieval)
+    assert valid and invalid
+    assert valid.model == "gpt-5.4" and valid.effort == "low"
+    assert valid.model_calls == 1 and valid.known_tokens == 300 and valid.f1 == 2 / 3
+    assert invalid.selected == 2 and invalid.exact == 0 and invalid.hits == 1
+    assert invalid.f1 == 0.5 and invalid.unknown_usage == 1 and invalid.known_tokens == 0
+
+
+def test_invalid_codex_choice_is_not_a_correct_empty_answer(tmp_path: Path) -> None:
+    data = _direct_report()
+    for key, calls in (("static", 0), ("gemma", 2), ("codex", 1)):
+        data[key].update(_group(calls, empty=True))
+    direct = data["codex"]
+    row = direct["rows"][0]
+    row.update(invalid=1, status="partial")
+    row["counts"].update(selected=1, exact=0)
+    direct["summary"]["all"].update(row["counts"], precision=0)
+    _write(tmp_path, 1, data)
+    row["counts"]["exact"] = direct["summary"]["all"]["exact"] = 1
+    _write(tmp_path, 2, data)
+    reports = read_gemma_reports(tmp_path)
+    assert reports.skipped == 1
+    score = reports.retrieval[0].codex
+    assert score and score.exact == 0 and score.f1 == 0 and score.recall is None
+
+
+def test_invalid_codex_reports_never_fall_back_to_two_groups(tmp_path: Path) -> None:
+    _write(tmp_path, 1, _report())
+    data = _direct_report()
+    direct = data["codex"]
+    invalid: list[dict[str, Any]] = [
+        {"codex": None},
+        {"bank_sha256": "f" * 64},
+        {"sources": {"workbench/private.py": "f" * 64}},
+        {"codex": {**direct, "effort": "high"}},
+        {"codex": {**direct, "model": "gpt-5.4-private"}},
+        {"codex": {**direct, "rows": []}},
+        {"codex": {**direct, "rows": direct["rows"] * 2}},
+        {"codex": {**direct, "summary": {}}},
+    ]
+    for index, changes in enumerate(invalid, start=2):
+        _write(tmp_path, index, {**data, **changes})
+    for index, sources in enumerate(
+        ({"../private.py": "4" * 64}, {"workbench/private.py": "g" * 64}, {}), start=10
+    ):
+        direct["snapshot"] = snapshot_digest(data["bank_sha256"], sources)
+        _write(tmp_path, index, {**data, "sources": sources})
+    reports = read_gemma_reports(tmp_path)
+    assert reports.skipped == 11
+    assert len(reports.retrieval) == 1 and reports.retrieval[0].codex is None
+
+
+@pytest.mark.parametrize("group", ["static", "gemma", "codex"])
+def test_only_direct_rows_must_have_invalid_count(tmp_path: Path, group: str) -> None:
+    data = _direct_report()
+    row = data[group]["rows"][0]
+    if group == "codex":
+        del row["invalid"]
+    else:
+        row["invalid"] = 0
+    _write(tmp_path, 1, data)
+    assert read_gemma_reports(tmp_path).skipped == 1
+
+
+@pytest.mark.parametrize(
+    ("fields", "counts"),
+    [
+        ({"id": "B1"}, {}),
+        ({"status": "failed"}, {}),
+        ({"status": "partial", "invalid": 1}, {}),
+        ({"invalid": False}, {}),
+        ({}, {"model_calls": 2}),
+        ({}, {"model_failures": 1}),
+        ({}, {"failed": 1}),
+        ({}, {"model_calls": 0, "known_tokens": 0}),
+        ({}, {"unknown_usage": 1}),
+    ],
+)
+def test_direct_rows_require_one_successful_call_and_matching_case(
+    tmp_path: Path, fields: dict[str, Any], counts: dict[str, int]
+) -> None:
+    data = _direct_report()
+    direct = data["codex"]
+    direct["rows"][0].update(fields)
+    direct["rows"][0]["counts"].update(counts)
+    direct["summary"]["all"].update(counts)
+    _write(tmp_path, 1, data)
+    assert read_gemma_reports(tmp_path).skipped == 1
+
+
+def test_direct_row_missing_from_longer_comparison_is_not_complete(tmp_path: Path) -> None:
+    data = _direct_report()
+    for key in ("static", "gemma"):
+        group = data[key]
+        row = group["rows"][0]
+        group["rows"].append({**row, "id": "A2"})
+        group["summary"]["all"].update({k: 2 * v for k, v in row["counts"].items()})
+    _write(tmp_path, 1, data)
+    assert read_gemma_reports(tmp_path).skipped == 1
 
 
 def test_delivery_counts_targets_usage_and_only_filtered_rereads(tmp_path: Path) -> None:

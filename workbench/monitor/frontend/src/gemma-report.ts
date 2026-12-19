@@ -23,6 +23,7 @@ type Score = Counts<typeof scoreFields> & {
 }
 export type Retrieval = Archive & {
   model: string; head: string; dirty: boolean | null; bank_sha256: string; static: Score; gemma: Score
+  codex?: (Score & { model: string; effort: 'low' }) | null
 }
 export type Delivery = Archive & Counts<typeof deliveryFields> & { mean_ms: number; p95_ms: number }
 type Stage = Counts<typeof stageFields> & {
@@ -58,12 +59,16 @@ function validScore(row: unknown): row is Score {
 }
 
 function validRetrieval(row: Record<string, unknown>) {
+  const direct = row.codex
   return typeof row.id === 'string' && /^retrieval-[a-f0-9]{32}$/.test(row.id)
     && isGemmaModel(row.model) && typeof row.head === 'string' && /^[a-f0-9]{40}$/.test(row.head)
     && (row.dirty === null || typeof row.dirty === 'boolean')
     && typeof row.bank_sha256 === 'string' && /^[a-f0-9]{64}$/.test(row.bank_sha256)
     && validScore(row.static) && validScore(row.gemma) && row.static.cases === row.gemma.cases
     && row.static.required === row.gemma.required && row.static.model_calls === 0
+    && (direct == null || (isObject(direct) && validText(direct.model, 160) && direct.effort === 'low'
+      && validScore(direct) && direct.cases === row.static.cases && direct.required === row.static.required
+      && direct.model_calls === direct.cases && direct.model_failures === 0))
 }
 
 function validDelivery(row: Record<string, unknown>) {

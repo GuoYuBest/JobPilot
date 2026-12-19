@@ -61,6 +61,57 @@ test('拒绝损坏的指标、乱序阶段、越界请求链接和重复轮次',
   }
 })
 
+test('Codex 直连仅接受同题、每题一次、低档位且计量有效的对照，兼容缺失和空值', () => {
+  const direct = { ...score, model: 'gpt-5', effort: 'low', model_calls: 4 }
+  const valid = (codex: unknown) => isGemmaReport({
+    ...report, offline: { ...report.offline, retrieval: [{ ...runs[0], codex }, runs[1]] },
+  }, 200)
+  assert.ok(valid(null))
+  assert.ok(valid(direct))
+  for (const invalid of [
+    { model: ' ' }, { effort: 'high' }, { cases: 5, model_calls: 5 }, { model_calls: 3 }, { model_failures: 1 },
+    { required: 6, recall: 2 / 6, f1: 4 / 10 }, { unknown_usage: 4, known_tokens: 1 }, { f1: 0.1 },
+  ]) assert.equal(valid({ ...direct, ...invalid }), false, JSON.stringify(invalid))
+})
+
+test('同题双表均显示 Codex 直连，差值仍按 Gemma 对静态，切换旧轮后无残留', async t => {
+  const current = structuredClone(report)
+  current.offline.retrieval[0].codex = {
+    ...score, model: 'gpt-5', effort: 'low', model_calls: 4, hits: 3, selected: 3,
+    precision: 1, recall: 0.75, f1: 6 / 7, exact: 2, mean_ms: 4900, known_tokens: 23456, unknown_usage: 1,
+  }
+  current.offline.retrieval[1].codex = null
+  current.offline.retrieval.push({
+    ...runs[0], id: 'retrieval-' + 'c'.repeat(32),
+    codex: { ...current.offline.retrieval[0].codex, hits: 0, selected: 0, precision: null, recall: 0, f1: 0,
+      exact: 0, known_tokens: 0, unknown_usage: 4 },
+  })
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/gemma' ? current : []))
+  const ui = await mountMonitor(t, 'fixture')
+  ui.browser.location.hash = '#gemma'
+  await ui.refresh()
+  const panel = ui.page.all('main').find(m => m.attributes.get('class') === 'gemma')!
+  const [quality, usage] = panel.all('table')
+  const column = (table: typeof quality) => table.one('tbody').all('tr').map(row => row.all('td')[2].textContent)
+  assert.match(ui.page.textContent, /Codex 直连 · gpt-5 · low/)
+  assert.match(ui.page.textContent, /每题独立启动一次会话.*CLI 启动.*含缓存/)
+  for (const table of [quality, usage]) assert.equal(table.all('th')[3].textContent, 'Codex 直连')
+  assert.deepEqual(column(quality), ['100.0%', '75.0%', '85.7%', '50.0%'])
+  assert.deepEqual(column(usage), ['3 / 3 / 4', '2 / 4', '4.90 s', '4 / 0', '23,456 / 1'])
+  assert.equal(quality.one('tbody').all('tr')[3].all('td')[3].textContent, '+50.0')
+  const select = panel.one('select')
+  select.value = runs[1].id
+  await ui.fire(select, 'change')
+  assert.match(ui.page.textContent, /Codex 直连未测/)
+  assert.doesNotMatch(ui.page.textContent, /gpt-5|23,456/)
+  assert.deepEqual(column(quality), Array(4).fill('未测'))
+  assert.deepEqual(column(usage), Array(5).fill('未测'))
+  select.value = current.offline.retrieval[2].id
+  await ui.fire(select, 'change')
+  assert.deepEqual(column(quality), ['—', '0.0%', '0.0%', '0.0%'])
+  assert.equal(column(usage)[4], '— / 4')
+})
+
 test('Gemma 评测可直达，分开统计同题、归档和样例，手动刷新保留选择，离开时取消旧读取', async t => {
   let result: unknown = report
   const signals: AbortSignal[] = []
@@ -81,7 +132,7 @@ test('Gemma 评测可直达，分开统计同题、归档和样例，手动刷�
   assert.equal(page.one('a', '运行监测').attributes.get('href'), '#')
   assert.ok(page.all('a').some(a => a.attributes.get('href') === '#request=' + id && a.attributes.get('title') === id))
   const panel = page.all('main').find(m => m.attributes.get('class') === 'gemma')!
-  assert.match(panel.textContent, /完全正确率25.0%75.0%\+50.0/)
+  assert.match(panel.textContent, /完全正确率25.0%75.0%未测\+50.0/)
   assert.match(panel.textContent, /Gemma 参与率40.0%/)
   assert.match(panel.textContent, /已知 Token230 缺报 1 次/)
   assert.match(panel.textContent, /故障回退率30.0%/)

@@ -11,8 +11,10 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from workbench.evaluation.code_eval import _summary
+from workbench.evaluation.retrieval_eval import snapshot_digest
 from workbench.logger.event_labels import is_model_label
 from workbench.tools.file_snapshot import read_snapshot
+from workbench.tools.retrieval_scope import is_public_source
 
 from .json_body import parse_unique_json
 
@@ -23,6 +25,7 @@ _MAX_ENTRIES = 4096
 _Count = Annotated[int, Field(ge=0, le=2**53 - 1)]
 _Duration = Annotated[float, Field(ge=0, le=2**53 - 1, allow_inf_nan=False)]
 _Ratio = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+_Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
 def p95(values: list[float]) -> float | None:
@@ -56,15 +59,21 @@ class Score(_Summary):
     f1: _Ratio | None
 
 
+class CodexScore(Score):
+    model: str
+    effort: Literal["low"]
+
+
 class Retrieval(_Record):
     id: str
     timestamp: str
     model: str
     head: str = Field(pattern=r"^[0-9a-f]{40}$")
     dirty: bool | None = None
-    bank_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    bank_sha256: _Digest
     static: Score
     gemma: Score
+    codex: CodexScore | None = None
 
 
 class Delivery(_Record):
@@ -94,23 +103,51 @@ _Relation = Literal["definition", "test", "related_test", "caller", "reference",
 _Match = Annotated[tuple[str, Annotated[int, Field(gt=0)], _Relation], Field(strict=False)]
 
 
+class _RowCounts(_Counts):
+    failed: _Count = Field(default=0, exclude=True)
+
+
+class _StoredSummary(_Summary):
+    failed: _Count = Field(default=0, exclude=True)
+
+
 class _Query(_Record):
     id: str = Field(pattern=r"^[A-Z0-9]{2,8}$")
     status: Literal["found", "partial", "ambiguous", "not_found", "failed"]
     matches: list[_Match] = Field(max_length=10)
     elapsed_ms: _Duration
-    counts: _Counts
+    counts: _RowCounts
+    invalid: _Count = 0
+
+    def check_direct(self) -> None:
+        relations = Counter(match[2] for match in self.matches)
+        if (
+            self.counts.model_calls != 1
+            or self.counts.model_failures
+            or self.counts.failed
+            or not relations.keys() <= {"definition", "test", "caller"}
+            or max(relations["test"], relations["caller"]) > 1
+            or self.status in ("failed", "ambiguous")
+            or (self.status == "not_found" and self.invalid)
+            or (self.status == "found") != bool(relations["definition"] and not self.invalid)
+        ):
+            raise ValueError("直连明细与独立调用结果不符")
 
 
 class _Group(_Record):
     rows: list[_Query] = Field(min_length=1, max_length=1024)
     summary: dict[str, object]
 
-    def score(self) -> Score:
+    def score(self, *, is_direct: bool = False) -> Score:
         totals: Counter[str] = Counter()
         elapsed_us = 0
         for row in self.rows:
             c = row.counts
+            if ("invalid" in row.model_fields_set) != is_direct:
+                raise ValueError("错选计数与检索组不符")
+            if is_direct:
+                row.check_direct()
+            definitions = sum(m[2] == "definition" for m in row.matches)
             empty = row.status == "not_found" and not row.matches
             exact = (
                 c.required == c.selected == c.hits and row.status != "failed"
@@ -121,9 +158,9 @@ class _Group(_Record):
                 c.cases != 1
                 or c.required > 3
                 or c.selected > 3
-                or c.hits > min(c.required, c.selected)
-                or c.exact != int(exact)
-                or c.selected != sum(m[2] == "definition" for m in row.matches)
+                or c.hits > min(c.required, definitions)
+                or c.exact != int(exact and not row.invalid)
+                or c.selected != definitions + row.invalid
                 or len({m[0] for m in row.matches}) != len(row.matches)
                 or (row.status in ("failed", "not_found") and row.matches)
                 or c.model_calls > 2
@@ -134,7 +171,9 @@ class _Group(_Record):
             totals.update(c.model_dump())
             elapsed_us += round(row.elapsed_ms * 1000)
         # 沿用检索评测的微秒累计、每题均值与零分母语义。
-        summary = _Summary.model_validate(self.summary.get("all"))
+        summary = _StoredSummary.model_validate(self.summary.get("all"))
+        if is_direct and summary.failed:
+            raise ValueError("直连汇总含失败题目")
         if summary.model_dump() != {
             **_summary(totals),
             "mean_ms": round(elapsed_us / len(self.rows) / 1000, 2),
@@ -145,20 +184,50 @@ class _Group(_Record):
         return Score(**summary.model_dump(), f1=f1)
 
 
+class _DirectGroup(_Group):
+    model: str
+    effort: Literal["low"]
+    snapshot: _Digest
+
+
+class _Comparison(_Record):
+    bank_sha256: _Digest
+    sources: dict[str, _Digest] = Field(min_length=1)
+    codex: _DirectGroup
+
+    def direct_score(self) -> CodexScore:
+        direct = self.codex
+        # 报告内的名称仅用于内存中的范围和摘要核对，不读当前工作区。
+        if (
+            not is_model_label("codex.requested", direct.model, "configured")
+            or any(not is_public_source(p, include_frontend=False) for p in self.sources)
+            or direct.snapshot != snapshot_digest(self.bank_sha256, self.sources)
+        ):
+            raise ValueError("直连型号或源码快照不匹配")
+        return CodexScore(
+            model=direct.model, effort=direct.effort, **direct.score(is_direct=True).model_dump()
+        )
+
+
 def _read_retrieval(data: object, name: str, timestamp: str) -> Retrieval | None:
     if not isinstance(data, dict) or "static" not in data:
         raise ValueError("缺少静态检索记录")
-    if "gemma" not in data and "model" not in data:
+    if "gemma" not in data and "model" not in data and "codex" not in data:
         return None
     if not is_model_label("gemma.requested", data.get("model"), "requested"):
         raise ValueError("检索型号不可核实")
     static = _Group.model_validate(data["static"])
     gemma = _Group.model_validate(data.get("gemma"))
+    comparison = _Comparison.model_validate(data) if "codex" in data else None
+    groups = [gemma, comparison.codex] if comparison else [gemma]
     required = {row.id: row.counts.required for row in static.rows}
     if (
         len(required) != len(static.rows)
-        or len(required) != len(gemma.rows)
-        or required != {row.id: row.counts.required for row in gemma.rows}
+        or any(
+            len(required) != len(group.rows)
+            or required != {row.id: row.counts.required for row in group.rows}
+            for group in groups
+        )
         or any(row.counts.model_calls for row in static.rows)
     ):
         raise ValueError("检索对照组不匹配")
@@ -172,6 +241,7 @@ def _read_retrieval(data: object, name: str, timestamp: str) -> Retrieval | None
             "bank_sha256": data.get("bank_sha256"),
             "static": static.score(),
             "gemma": gemma.score(),
+            "codex": comparison.direct_score() if comparison else None,
         }
     )
 
