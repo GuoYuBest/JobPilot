@@ -4,7 +4,9 @@ Codex 和 Gemma 在发起动态工具前均核对监测与[原任务取消状态
 
 [AgentModel](agent_runtime.py) 复用 LangChain 的 `BaseChatModel`、`ensure_config`、现有意图链与 `create_agent` 角色图。宿主用 `agent_session` 把后端绑定到当前请求编号，跨线程或请求不匹配时停止。分类和各角色分别复用实例。外层统一执行回调，Codex 复用原生成逻辑，不额外启动一层链。
 
-[Gemma 运行循环](gemma_agent.py)用 `ChatOllama` 的 `format` 限定每轮只能答复或选择一个已注册工具，复用现有角色工具的 JSON Schema、`IntentDecision` 和 `ExecutionReport`。原生 `bind_tools` 允许返回多次调用，无法替代逐次授权、预算及验证证据检查。分类禁用工具。每个角色最多四次工具调用，重复动作、预算不足、监测中断或未知结果立即停止。宿主独立指定测试文件或节点，全部验证通过才允许测试完成回执。工具结果只作资料，模型不能补授权。上下文按 UTF-8 字节保守估计，预留模板与生成空间，沿用工作台输入预算，不做隐式截断或远端摘要。
+[Gemma 运行循环](gemma_agent.py)用 `ChatOllama` 的 `format` 限定每轮只能答复或选择一个已注册工具，复用现有角色工具的 JSON Schema 和 `IntentDecision`。原生 `bind_tools` 允许返回多次调用，无法替代逐次授权、预算及验证证据检查。分类禁用工具。每个角色最多四次工具调用，重复动作、预算不足、监测中断或未知结果立即停止。工具结果只作资料，模型不能补授权。上下文按 UTF-8 字节保守估计，预留模板与生成空间，沿用工作台输入预算，不做隐式截断或远端摘要。
+
+只读答复仍为字符串。单独测试的提示、动作契约和回执校验共用 [`StandaloneTestReport`](../workflow/intent/execution_report.py)，沿用执行状态和复用依据校验，`handoff` 必填且只能为 `null`，不传开发交接定义。宿主独立指定测试文件或节点，全部目标实际验证通过才允许测试完成回执。见[模型输入与工具证据回归](../../tests/test_agent_runtime.py)。
 
 每次推理使用独立的 `turn.completed` 记录实际输入和输出，缺少缓存指标时留空。模型请求的[型号标签](../logger/README.md)取自本轮 Ollama 设置或 Codex 明确传入的模型，包括独立定位及预热。Codex 未指定模型时只读取 `configured_codex_model` 的配置预期，无法核实时留空，保持原命令和分派不变。LangChain 通用回调不能确定 CLI 的配置来源或服务端最终执行版本。参见[入口及并发测试](../../tests/test_agent_runtime.py)和[调用回归](../../tests/test_development.py)。
 

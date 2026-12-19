@@ -76,6 +76,7 @@ from workbench.workflow.entry import (
 )
 from workbench.workflow.intent import ExecutionReport, RequirementDocument, TaskBreakdown
 from workbench.workflow.intent.development_flow import DevelopmentFlow
+from workbench.workflow.intent.execution_report import StandaloneTestReport
 from workbench.workflow.intent.intent_recognition import Intent, IntentDecision, Target
 from workbench.workflow.intent.output_schema import render_output_schema
 from workbench.workflow.intent.task_state import MonitoringInterruptedError
@@ -213,6 +214,10 @@ def _completed(message: str, **handoff: object) -> str:
     )
 
 
+def _tested(message: str) -> str:
+    return json.dumps({**json.loads(_completed(message)), "handoff": None})
+
+
 _PASSED = json.dumps(
     {
         "status": "completed",
@@ -263,6 +268,7 @@ def _assert_permissions(cli: Mock, modes: list[str]) -> None:
         IndependentTestReport,
         ReviewReport,
         ExecutionReport,
+        StandaloneTestReport,
     ],
 )
 def test_cli_schema_preserves_contract_and_field_named_title(contract: type[BaseModel]) -> None:
@@ -279,6 +285,29 @@ def test_cli_schema_preserves_contract_and_field_named_title(contract: type[Base
     assert json.loads(compact) == expected
 
 
+def test_direct_test_rejects_development_handoff(cli: Mock) -> None:
+    _set_replies(cli, _decision("execution", Role.TEST_ENGINEER), _completed("含开发交接"))
+    result = run_development("只运行测试", execute=True)
+    assert result.status == "error" and cli.call_count == 2
+    assert not result.reuse_reviews
+
+
+def test_standalone_schema_excludes_only_development_handoff() -> None:
+    full = json.loads(render_output_schema(ExecutionReport))
+    standalone = json.loads(render_output_schema(StandaloneTestReport))
+    assert standalone["required"] == full["required"]
+    assert standalone["properties"] == {**full["properties"], "handoff": {"type": "null"}}
+    assert standalone["$defs"] == {key: full["$defs"][key] for key in ("ReuseReview", "ReuseCheck")}
+    complete = json.loads(_completed("验证通过"))
+    with pytest.raises(ValueError):
+        StandaloneTestReport.model_validate(complete)
+    complete["handoff"] = None
+    assert StandaloneTestReport.model_validate(complete).status == "completed"
+    complete["reuse_review"] = None
+    with pytest.raises(ValueError):
+        StandaloneTestReport.model_validate(complete)
+
+
 def test_output_schema_reuses_fixed_contract_only_in_the_same_mode() -> None:
     with patch.object(
         RequirementAnalysis, "model_json_schema", wraps=RequirementAnalysis.model_json_schema
@@ -290,7 +319,9 @@ def test_output_schema_reuses_fixed_contract_only_in_the_same_mode() -> None:
         assert generate.call_count == 2
 
 
-@pytest.mark.parametrize("contract", [IndependentTestReport, ReviewReport, ExecutionReport])
+@pytest.mark.parametrize(
+    "contract", [IndependentTestReport, ReviewReport, ExecutionReport, StandaloneTestReport]
+)
 def test_gate_schemas_require_all_cli_fields(
     contract: type[ReviewReport | ExecutionReport],
 ) -> None:
@@ -969,7 +1000,7 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role)
             if is_development
             else []
         ),
-        _completed("模拟执行回执"),
+        _completed("模拟执行回执") if is_development else _tested("模拟执行回执"),
         _PASSED,
         _AUDIT,
     )
@@ -1107,7 +1138,7 @@ def test_writes_do_not_persist_across_calls_to_same_agent(cli: Mock) -> None:
 
 def test_explicit_rerun_cannot_replay_cached_execution(cli: Mock) -> None:
     decision = _decision("execution", Role.TEST_ENGINEER)
-    _set_replies(cli, decision, _completed("第一次回执"), decision, _completed("第二次回执"))
+    _set_replies(cli, decision, _tested("第一次回执"), decision, _tested("第二次回执"))
     previous = get_llm_cache()
     try:
         set_llm_cache(InMemoryCache())
@@ -1390,7 +1421,7 @@ def test_execution_failure_is_not_retried_or_logged_verbatim(
 
     cli.side_effect = respond
     result = run_development("private-input", execute=True)
-    assert schemas == [json.loads(render_output_schema(ExecutionReport))]
+    assert schemas == [json.loads(render_output_schema(StandaloneTestReport))]
     assert "reuse_review" in schemas[0]["required"]
     for schema in (schemas[0], *schemas[0]["$defs"].values()):
         assert schema["additionalProperties"] is False
@@ -1832,7 +1863,7 @@ def test_chat_context_write_failure_stops_and_never_replays(
             _decision("execution", Role.TEST_ENGINEER),
             json.dumps(_DOCUMENT),
             _plan({**_BACKEND_TASK, "role": "test_engineer"}),
-            _completed("private-answer"),
+            _tested("private-answer"),
         )
     else:
         _set_replies(cli, _decision("discussion", Role.TEST_ENGINEER), "private-answer")
@@ -2300,16 +2331,16 @@ def test_cli_counts_contract_before_granting_task_input(
         json.dumps({"text": "验证", "history": [{"role": "assistant", "content": "前文" * 1800}]})
     )
     # 先测相同任务的实际输入，之后仅增大执行角色的动态项目资料。
-    _set_replies(cli, *replies, _completed("完成"))
+    _set_replies(cli, *replies, _tested("完成"))
     with patch("workbench.agents.role_agents.load_project_documents", return_value=("规则",)):
         assert run_development(chat, execute=True).status == "routed"
-    contract = render_output_schema(ExecutionReport)
+    contract = render_output_schema(StandaloneTestReport)
     original = cli.call_args.kwargs["input"].decode()
     budget = get_development_settings().context.budget_tokens
     padding = budget - estimate_tokens(original + contract) + extra
     assert padding > 0 and estimate_tokens(original + "甲" * padding) < budget
     cli.reset_mock()
-    _set_replies(cli, *replies, *(["历史要点"] if extra else []), _completed("完成"))
+    _set_replies(cli, *replies, *(["历史要点"] if extra else []), _tested("完成"))
     with patch(
         "workbench.agents.role_agents.load_project_documents",
         side_effect=[("规则",), ("规则",), ("规则" + "甲" * padding,)],
@@ -4948,7 +4979,7 @@ def test_chat_test_only_does_not_grant_development_or_claim_delivery(
         _decision("execution", Role.TEST_ENGINEER),
         json.dumps({**_DOCUMENT, "goal": "验证岗位筛选接口", "scope": "只运行测试，不改存储"}),
         _plan({**_BACKEND_TASK, "title": "验证接口", "role": "test_engineer"}),
-        _completed("验证已完成"),
+        _tested("验证已完成"),
     )
     result = run_development(ChatRequest(text="只运行接口测试，不改存储"), execute=True)
     assert result.status == "routed" and result.roles == (Role.TEST_ENGINEER,)
@@ -5011,9 +5042,9 @@ def test_concurrent_chats_keep_documents_and_task_status_separate(
             elif title == "TaskBreakdown":
                 reply = _plan({**_BACKEND_TASK, "role": "test_engineer", "title": goals[key]})
             else:
-                assert title == "ExecutionReport"
+                assert title == "StandaloneTestReport"
                 reply = (
-                    _completed(key)
+                    _tested(key)
                     if key == "private-a"
                     else json.dumps(
                         {"status": "blocked", "message": key, "handoff": None, "reuse_review": None}
@@ -5081,7 +5112,7 @@ def test_cli_traces_match_agent_lifecycle_and_tool_outcome_without_content(
     ) -> subprocess.CompletedProcess[bytes]:
         answer = _decision("execution", role)
         if "--output-schema" in args:
-            answer = _completed("private-result")
+            answer = _tested("private-result")
             item = {"type": "command_execution", "id": "item_1", "command": "git private-command"}
             stdout.write(b"private-malformed\n")
             for kind in ("item.started", "item.completed"):

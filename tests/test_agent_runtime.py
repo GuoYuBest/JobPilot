@@ -23,6 +23,8 @@ from workbench.monitor.backend.monitor_events import MonitorEvent
 from workbench.tools import agent_tools
 from workbench.workflow import __main__ as cli
 from workbench.workflow.entry import ChatRequest, run_development
+from workbench.workflow.intent.execution_report import ExecutionReport, StandaloneTestReport
+from workbench.workflow.intent.output_schema import render_output_schema
 
 
 def _decision(role: Role, intent: str = "discussion") -> dict[str, object]:
@@ -108,6 +110,8 @@ def test_read_only_loop_and_metrics(
     assert local.tool.call_args.args[2:] == (False, "read_batch", {"items": ["sample.py"]})
     assert local.invoke.call_count == 3
     assert "synthetic-private" in local.invoke.call_args.args[0][-1].text
+    actions = local.invoke.call_args.kwargs["format"]["anyOf"]
+    assert actions[0]["properties"]["args"] == {"type": "string"}
     raw = (tmp_path / "llm.jsonl").read_text(encoding="utf8")
     assert "synthetic-private" not in raw and "模拟答复" not in raw and "sample.py" not in raw
     events = [MonitorEvent.model_validate_json(line) for line in raw.splitlines()]
@@ -190,6 +194,32 @@ def test_verification_needs_tool_evidence(
     if passed:
         assert local.tool.call_args.args[2:4] == (True, "run_tests")
         assert result.reuse_reviews
+        rendered = render_output_schema(StandaloneTestReport)
+        assert len(rendered) < len(render_output_schema(ExecutionReport))
+        for turn in local.invoke.call_args_list[1:]:
+            prompt = turn.args[0][0].text
+            assert rendered in prompt and "DevelopmentHandoff" not in prompt
+            schema = turn.kwargs["format"]
+            answer = schema["anyOf"][0]["properties"]
+            assert answer["action"] == {"const": "answer"}
+            assert {**answer["args"], "$defs": schema["$defs"]} == json.loads(rendered)
+            assert "handoff" in answer["args"]["required"]
+            assert answer["args"]["properties"]["handoff"] == {"type": "null"}
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_standalone_test_requires_explicit_null_handoff(local: Mock, missing: bool) -> None:
+    report: dict[str, object] = dict(status="blocked", message="缺少依赖", reuse_review=None)
+    if not missing:
+        report["handoff"] = dict(
+            change="开发改动", verification="已检查", passed=True, root_cause=None, locations=[]
+        )
+    local.invoke.side_effect = [_reply(_decision(Role.TEST_ENGINEER, "execution")), _answer(report)]
+    result = run_development(
+        "只运行模拟用例", agent="gemma", execute=True, test_targets=("tests/test_0.py",)
+    )
+    assert result.status == "error" and local.invoke.call_count == 2
+    local.tool.assert_not_called()
 
 
 @pytest.mark.parametrize("failure", ["repeat", "unauthorized", "limit", "bad", "lost"])

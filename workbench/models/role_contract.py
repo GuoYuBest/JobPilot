@@ -8,6 +8,7 @@ from workbench.agents import Role
 from workbench.agents.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
 from workbench.tools.agent_tools import fork_tool_hint
 from workbench.workflow.intent import ExecutionReport, ReviewReport, TaskBreakdown
+from workbench.workflow.intent.execution_report import StandaloneTestReport
 from workbench.workflow.intent.output_schema import render_output_schema
 from workbench.workflow.intent.work_plan import (
     DEVELOPERS,
@@ -57,7 +58,7 @@ def _tool_rules(
     )
 
     if can_write and role is Role.TEST_ENGINEER:
-        instructions += "仅测试可列测试入口及结果。"
+        instructions += "测试的复用依据可列测试入口及结果。"
     if fork:
         instructions += fork_tool_hint(role, can_write)
     elif standard_tools:
@@ -180,10 +181,8 @@ def _evidence_rules(role: Role, phase: str | None, standard_tools: bool) -> str:
         instructions += (
             "changed_paths 仅作定位。head_hunks 为该项相对 HEAD 的部分差异区间，须复核。"
         )
-        if role == Role.BACKEND_DEVELOPER:
+        if role is Role.BACKEND_DEVELOPER or phase == "test":
             instructions += "后端须在最后一次改动后用 verify_python 或 run_tests 验证。"
-        elif phase == "test":
-            instructions += "后端独测须在最后一次改动后用 verify_python 或 run_tests 验证。"
         if phase == "review":
             instructions += (
                 "须调用 git_diff(include_status=true)，截断时逐文件补齐差异。"
@@ -241,6 +240,7 @@ def build_role_contract(
             "最终验证与差异核对前结束所有原生 shell 命令，之后即使只读命令也会清空证据。"
         )
     if output_model is ExecutionReport and role is Role.TEST_ENGINEER:
+        output_model = StandaloneTestReport
         instructions += "单独测试的 handoff 填 null，自行运行，勿修改开发代码。"
     if can_write:
         instructions += _VERIFY_TOGETHER

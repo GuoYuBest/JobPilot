@@ -26,7 +26,7 @@ Windows 角色共用的只读工具说明置于根规则前。写入、独立测
 
 工作台分类与摘要只收文本，不加载看图和独立休眠工具。SWE 工作台角色也不加载独立休眠工具，保留运行中命令的等待与回收。常规开发角色和 SWE 直连保留原生工具。以上调整只在[角色适配器](../models/codex_model.py)的子进程参数中生效，不改全局设置、默认指令或项目权限。见[入口测试](../../tests/test_development.py)。
 
-CLI 和意图识别复用[紧凑契约](intent/output_schema.py)，以 Pydantic 的 `GenerateJsonSchema.field_title_should_be_set` 跳过自动字段标题，省略与 `$defs` 键重复的定义标题，保留根契约标识。预算、分段计量与 CLI 共用同一份紧凑 UTF-8 JSON。LangChain 的 `convert_to_openai_function` 会展开引用并转换为工具定义，无法原样保留此处的 `$defs` 和模型描述。六种契约均由[开发入口测试](../../tests/test_development.py)逐字段核对，保留真正的 `title` 字段、别名、必填项及校验规则。
+CLI 和意图识别复用[紧凑契约](intent/output_schema.py)，以 Pydantic 的 `GenerateJsonSchema.field_title_should_be_set` 跳过自动字段标题，省略与 `$defs` 键重复的定义标题，保留根契约标识。预算、分段计量与 CLI 共用同一份紧凑 UTF-8 JSON。LangChain 的 `convert_to_openai_function` 会展开引用并转换为工具定义，无法原样保留此处的 `$defs` 和模型描述。各类契约均由[开发入口测试](../../tests/test_development.py)逐字段核对，保留真正的 `title` 字段、别名、必填项及校验规则。
 
 工作台子进程通过 `--enable compress_skill_paths` 缩短技能清单的重复目录。保留技能、全局指令、原生工具和角色隔离，直连评测不变。[App Server 适配器](../models/swe_driver.py)仅转发这一项启用参数。LangChain 消息层无法调整 CLI 附加的清单。该选项在本机 codex-cli 0.178.0-alpha.5 仍为开发中功能，升级前需核对。可在空目录以虚构输入对照 `codex debug prompt-input` 的技能段长度，不保存原文。该命令不包含实际角色调用的所有动态内容，字符变化不能直接换算 Token。标准工具的首轮独立只读调用共同发出，等待结果后再判断缺口，工具返回仅压缩 JSON 分隔空白。见[参数边界](../../tests/test_swe_driver.py)。
 

@@ -192,6 +192,6 @@ Codex 标准工具通道的执行记录随 `dispatch_runs` 和回执原子保存
 
 [意图识别](intent_recognition.py)通过 `ChatPromptTemplate` 和 `MessagesPlaceholder` 组织输入，优先使用 `with_structured_output`。锁定版 LangChain 的 `PydanticOutputParser.get_format_instructions` 固定附加通用示例和冗余标题。模型未实现原生接口时，直接用 [Pydantic 紧凑契约](output_schema.py) 的校验模式生成同一模型的约束，配合 `StrOutputParser` 和 `model_validate_json` 严格解析完整对象，避免截断数据被补全后错误分派。识别失败不会切换模型重试。
 
-执行回执沿用 LangChain 角色调用和 Pydantic 校验。锁定版 `langchain-core` 的 `PydanticOutputParser.parse_result` 会经过允许补齐截断内容的 `parse_json_markdown`，执行结果必须以完整 JSON 为准，因此继续使用 `ExecutionReport.model_validate_json`。用同一模型生成 CLI 所需的序列化模式，额外校验完成状态与复用记录、候选来源与不适用理由的关系，无需额外模型调用。
+执行回执沿用 LangChain 角色调用和 Pydantic 校验。锁定版 `langchain-core` 的 `PydanticOutputParser.parse_result` 会经过允许补齐截断内容的 `parse_json_markdown`，执行结果必须以完整 JSON 为准，因此继续使用 `ExecutionReport.model_validate_json`。单独测试以 `StandaloneTestReport` 从同一 Pydantic 模型派生，生成契约和校验新回执时均使用该类型，只允许必填的 `handoff` 为 `null`，不再向模型提供开发交接、调用关系和代码定位对象。独立验收仍使用 `IndependentTestReport`，既有任务存储和判分逻辑保持不变。复用同一序列化器，额外校验完成状态与复用记录、候选来源与不适用理由的关系，无需额外模型调用。
 
 [路由器](intent_router.py)在调用 [get_agent](../../agents/role_agents.py) 前逐项核对角色和能力。它能拒绝虚构标识和不匹配的组合，不能保证模型对每句话的语义判断正确。增加角色时按[角色注册说明](../../agents/README.md#角色注册)修改注册表即可，无需增加路由分支。

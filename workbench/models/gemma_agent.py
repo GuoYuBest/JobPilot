@@ -21,7 +21,7 @@ from workbench.agents.role_agents import WORKBENCH_SCOPE
 from workbench.context.context_compression import estimate_tokens
 from workbench.logger import is_request_tracked, log_event
 from workbench.tools.gemma_tools import GemmaTools
-from workbench.workflow.intent.execution_report import ExecutionReport
+from workbench.workflow.intent.execution_report import StandaloneTestReport
 from workbench.workflow.intent.intent_recognition import IntentDecision
 from workbench.workflow.intent.output_schema import render_output_schema
 from workbench.workflow.intent.task_state import (
@@ -51,7 +51,9 @@ def _guard(request_id: str) -> None:
 
 
 def _step_schema(tools: GemmaTools, can_verify: bool) -> dict[str, Any]:
-    answer = json.loads(render_output_schema(ExecutionReport)) if can_verify else {"type": "string"}
+    answer = (
+        json.loads(render_output_schema(StandaloneTestReport)) if can_verify else {"type": "string"}
+    )
     definitions = answer.pop("$defs", {})
     return {
         "$defs": definitions,
@@ -71,7 +73,7 @@ def _instructions(tools: GemmaTools, can_verify: bool) -> str:
     scope = (
         "只允许执行本次明确要求的测试。answer 的 args 填完整执行回执，handoff 填 null。"
         "只有真实验证成功才可报 completed，并填写 reuse_review。受阻报 blocked，失败报 failed。"
-        + render_output_schema(ExecutionReport)
+        + render_output_schema(StandaloneTestReport)
         if can_verify
         else "仅分析或提供草稿，不执行测试，不修改文件。answer 的 args 是中文答复字符串。"
     )
@@ -130,8 +132,8 @@ def _answer(args: str | dict[str, Any], tools: GemmaTools, can_verify: bool) -> 
         if not isinstance(args, str) or not args.strip():
             raise ValueError("只读答复无效")
         return args
-    report = ExecutionReport.model_validate(args)
-    if report.handoff or (report.status == "completed" and not tools.has_verified):
+    report = StandaloneTestReport.model_validate(args)
+    if report.status == "completed" and not tools.has_verified:
         raise ValueError("测试缺少可核对的依据")
     return report.model_dump_json()
 

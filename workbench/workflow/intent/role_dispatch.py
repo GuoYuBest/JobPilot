@@ -22,7 +22,7 @@ from workbench.tools.tool_cache import (
 )
 
 from .dispatch import DispatchRun
-from .execution_report import ExecutionReport
+from .execution_report import ExecutionReport, StandaloneTestReport
 from .intent_recognition import IntentDecision
 from .role_inputs import prepare_input
 from .task_state import (
@@ -53,7 +53,12 @@ def read_report(
             report = schema.model_validate_json(reply)
             report.repair_ids(plan)
         else:
-            report = ExecutionReport.model_validate_json(reply)
+            contract = (
+                StandaloneTestReport
+                if role is Role.TEST_ENGINEER and step == "task"
+                else ExecutionReport
+            )
+            report = contract.model_validate_json(reply)
             if role in DEVELOPERS:
                 report.check_development(is_repair=step == "repair")
         if proof is not None:

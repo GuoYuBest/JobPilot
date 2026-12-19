@@ -174,3 +174,9 @@ class ExecutionReport(BaseModel):
         if self.status == "completed" and self.reuse_review is None:
             raise ValueError("完成回执缺少复用依据")
         return self
+
+
+class StandaloneTestReport(ExecutionReport):
+    """单独测试无需开发交接。"""
+
+    handoff: None
