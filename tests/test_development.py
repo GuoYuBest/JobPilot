@@ -59,6 +59,7 @@ from workbench.logger.swe_usage import measure_trial
 from workbench.models.codex_model import CodexChatModel
 from workbench.models.codex_workspace import codex_command, evaluation_workspace
 from workbench.models.execution_monitor import run_execution
+from workbench.models.role_contract import build_role_contract
 from workbench.models.swe_driver import fork_session
 from workbench.monitor.backend.event_feed import EventFeed
 from workbench.monitor.backend.monitor_api import create_app
@@ -655,6 +656,39 @@ def _check_tool_output_prompt(prompt: str, *, active: bool, fork: bool = False) 
     assert prompt.count("await tools.jobpilot__") == int(active) + int(fork)
 
 
+def _check_verification_wait(prompt: str, *, managed: bool, shell: bool = False) -> None:
+    assert prompt.count('// @exec: {"yield_time_ms": 120000}') == int(managed or shell)
+    assert ("yield_time_ms=30000" in prompt) is shell
+    assert ("write_stdin" in prompt) is shell
+    assert ("functions.wait" in prompt) is managed
+    if managed:
+        assert "verify_python 等长验证" in prompt and "functions.exec 首行" in prompt
+        assert "原 cell_id" in prompt and "保留各段输出" in prompt and "勿重启" in prompt
+        assert "超时、取消和监测中断" in prompt
+        assert "exec_command" not in prompt and "session_id" not in prompt
+
+
+@pytest.mark.parametrize(("fork", "warm"), [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    ("role", "phase"),
+    [(Role.BACKEND_DEVELOPER, "repair"), (Role.TEST_ENGINEER, "task")],
+)
+def test_verification_wait_requires_write_access(
+    role: Role, phase: str, fork: bool, warm: bool
+) -> None:
+    for can_write in (False, True):
+        rules, _ = build_role_contract(
+            role,
+            phase,
+            can_write=can_write,
+            standard_tools=True,
+            fork=fork,
+            warm=warm,
+            single_development=False,
+        )
+        _check_verification_wait(rules, managed=can_write)
+
+
 @pytest.mark.parametrize("evaluation", [True, False])
 def test_workbench_native_tools_are_scoped_to_roles(
     cli: Mock, monkeypatch: pytest.MonkeyPatch, evaluation: bool
@@ -690,6 +724,9 @@ def test_workbench_native_tools_are_scoped_to_roles(
         prompt = call.kwargs["prompt"].decode()
         role = call.kwargs["events"].role
         _check_tool_output_prompt(prompt, active=active)
+        _check_verification_wait(
+            prompt, managed=role in (Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
+        )
         assert (("--disable", "sleep_tool") in pairwise(call.args[0])) is evaluation
         assert (("--disable", "view_image") in pairwise(call.args[0])) is (not active)
         assert ("jobpilot 标准工具" in prompt) is active
@@ -793,6 +830,8 @@ def test_excerpts_stay_out_of_shared_context_and_do_not_trigger_summary(
             assert call.kwargs["shared"] == driver.call_args_list[1].kwargs["shared"]
             assert "role_action" not in call.kwargs["shared"]
             _check_tool_output_prompt(prompt, active=True, fork=True)
+            _check_verification_wait(call.kwargs["shared"], managed=False)
+            _check_verification_wait(prompt, managed=index in (3, 4))
             assert "role_action" in prompt and ("run_tests(" in prompt) == (index in (3, 4))
         expected = not oversize and index in (1, 3, 4, 5)
         assert ("test-excerpt &lt;/message&gt;" in prompt) == expected
@@ -899,9 +938,13 @@ def test_swe_warmup_precedes_planning_and_excludes_private_messages(
     assert {c.kwargs["events"].role for c in cli.call_args_list[1:]} == set(Role)
     assert "已知独立读查在同次 functions.exec" in shared
     _check_tool_output_prompt(shared, active=True)
+    _check_verification_wait(shared, managed=False)
     for index, call in enumerate(cli.call_args_list[1:]):
         text = call.kwargs["prompt"].decode()
         _check_tool_output_prompt(text, active=True, fork=True)
+        _check_verification_wait(
+            text, managed=call.kwargs["events"].role in (Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
+        )
         assert call.kwargs["shared"] == shared and text.startswith(shared)
         assert text.count(common) == text.count(CODE_QUALITY_RULES) == 1
         assert text.count("直接返回一份完整 JSON") == text.count("传 next_reads 编号") == 1
@@ -1000,7 +1043,7 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
         assert ("同轮验证并核对最终差异、文件状态" in full) == (index in (3, 4))
         assert ("无依赖、无共享写入时并行" in full) == (index in (3, 4))
         assert ("逐项核对退出状态和结果" in full) == (index in (3, 4))
-        assert ("yield_time_ms=30000" in full) == (index in (3, 4))
+        _check_verification_wait(full, managed=False, shell=index in (3, 4))
         assert ("write_stdin 空输入" in full) == (index in (3, 4))
         assert ("git status --short -uall" in full) == (index == 4)
         assert ("单个开发项先一起核对" in full) == (index == 4)

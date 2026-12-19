@@ -31,9 +31,10 @@ _VERIFY_TOGETHER = (
     "同轮验证并核对最终差异、文件状态。仅环境兼容、无依赖、无共享写入时并行，"
     "有依赖先等前项，需隔离或排障时分轮。逐项核对退出状态和结果，不以末项覆盖失败。"
 )
+_EXEC_WAIT_HEADER = '// @exec: {"yield_time_ms": 120000}'
 _SHELL_WAIT = (
     "长检查优先用 exec_command 的 yield_time_ms=30000。支持 functions.exec 时首行用 "
-    '// @exec: {"yield_time_ms": 120000}，同单元对运行中的 session_id 用 write_stdin 空输入等候，'
+    f"{_EXEC_WAIT_HEADER}，同单元对运行中的 session_id 用 write_stdin 空输入等候，"
     "保留各段输出，勿短轮询或重启。遵守原超时和停止条件。"
 )
 
@@ -78,6 +79,9 @@ def _tool_rules(
             "需四项合用 verify_python，path 传 .py，tests 传 tests/ 下的 test_*.py"
             "（可带 ::函数或 ::类::方法），各1至8项。"
             "单跑 Ruff、mypy 或 pytest 时同类合到一次调用的 path 数组（≤8），需隔离则分开。"
+            f"verify_python 等长验证在 functions.exec 首行用 {_EXEC_WAIT_HEADER}。"
+            "若仍运行，只用 functions.wait 等待原 cell_id，保留各段输出，勿重启。"
+            "遵守原超时、取消和监测中断的停止条件。"
         )
     if os.name == "nt" and can_write and not warm:
         if not can_verify_python and role is not Role.FRONTEND_DEVELOPER:

@@ -1,7 +1,7 @@
 """显式启用的本机 Codex 请求对照。仅比较字段，不推算服务端命中率。
 
 JOBPILOT_CACHE_PROBE=1 时运行 uv run --locked pytest tests/test_swe_cache.py -s。
-使用临时配置与合成文本，模拟端拒绝首个请求或返回虚构用量。仅交付测试下发固定的只读调用。
+使用临时配置与合成文本，模拟端拒绝首个请求或返回虚构用量。验证工具只返回模拟结果。
 验证独立启动和同源分叉，按请求比较公共消息、角色隔离、缓存键与工具正文标记，不记录原文。
 """
 
@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
@@ -30,6 +31,7 @@ from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_usage import TurnMeter, measure_trial, start_meter
 from workbench.models import fork_warmup, swe_driver
 from workbench.models.codex_workspace import codex_command, evaluation_workspace
+from workbench.models.role_contract import build_role_contract
 from workbench.models.swe_driver import _Session
 from workbench.tools import agent_tools, tool_cache
 from workbench.tools.agent_tools import resolve_fork_tool, tool_specs
@@ -345,6 +347,86 @@ def _serve_probe(
 _MARKERS = ("alpha_begin", "alpha_end", "beta_begin", "beta_end", "?? a.py")
 
 
+@contextmanager
+def _tool_probe(
+    tmp_path: Path, programs: tuple[str, ...], *, warm: bool
+) -> Iterator[tuple[HTTPServer, Queue[dict[str, bytes]]]]:
+    with (
+        _serve_probe(programs=("",) * int(warm) + programs) as probe,
+        patch.object(swe_driver, "gettempdir", return_value=str(tmp_path)),
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(swe_driver, "check_cancellation"),
+        patch.object(swe_driver, "get_request_id", return_value="a" * 32),
+        patch.object(fork_warmup, "is_request_tracked", return_value=True),
+        patch.object(fork_warmup, "log_event"),
+        patch.object(agent_tools, "log_event"),
+        tool_cache.tool_session(),
+        measure_trial(),
+        swe_driver.fork_session(warm=True) if warm else nullcontext(),
+    ):
+        yield probe
+
+
+def test_cli_waits_for_long_verification_in_one_cell(tmp_path: Path) -> None:
+    """模拟端按角色指令调用一次工具。检查真实 CLI 下一次请求已拿到结果。"""
+    role = Role.BACKEND_DEVELOPER
+    rules, schema_text = build_role_contract(
+        role,
+        "task",
+        can_write=True,
+        standard_tools=True,
+        fork=True,
+        warm=True,
+        single_development=True,
+    )
+    pragma = '// @exec: {"yield_time_ms": 120000}'
+    assert pragma in rules
+    program = (
+        f"{pragma}\n"
+        'text(await tools.jobpilot__role_action({action:"verify_python",'
+        'args:{path:"a.py",tests:"tests/test_demo.py"}}))'
+    )
+
+    def verify(*args: object, **kwargs: object) -> dict[str, object]:
+        assert args[2:4] == (True, "verify_python")
+        time.sleep(34)  # 跨过 CLI 默认等待时间，不启动实际验证进程。
+        return agent_tools._result(_MARKERS[0])
+
+    shared = "shared instructions"
+    env = _probe_env(tmp_path)
+    with (
+        _tool_probe(tmp_path, (program, ""), warm=True) as (server, incoming),
+        patch.object(agent_tools, "call_tool", side_effect=verify) as check,
+    ):
+        root, command = _probe_command(server, False)
+        fork_warmup.warm_workbench(
+            command, root, env, shared, root_chars=4, instruction_chars=5, timeout=15
+        )
+        incoming.get_nowait()
+        root, command = _probe_command(server, True)
+        schema = tmp_path / "schema.json"
+        schema.write_text(schema_text, encoding="utf8")
+        prompt = shared + rules
+        swe_driver.run_metered(
+            [*command[:-1], "--output-schema", str(schema), "-"],
+            cwd=root,
+            env=env,
+            events=CodexEvents(role),
+            prompt=prompt.encode(),
+            shared=shared,
+            standard_tools=True,
+            warning_seconds=45,
+            timeout=60,
+            meter=start_meter(role.value, prompt),
+        )
+        check.assert_called_once()
+        incoming.get_nowait()
+        result = incoming.get_nowait()
+        assert result["call"] == _digest("call_1")
+        assert result["markers"] == _digest(_MARKERS[:1])
+        assert incoming.empty()
+
+
 @pytest.mark.parametrize("warm", [False, True])
 def test_cli_delivers_repeated_reads_after_missing_or_partial_output(
     tmp_path: Path, warm: bool
@@ -370,18 +452,8 @@ def test_cli_delivers_repeated_reads_after_missing_or_partial_output(
     shared = "shared instructions"
     env = _probe_env(tmp_path)
     with (
-        _serve_probe(programs=("",) * int(warm) + programs) as (server, incoming),
-        patch.object(swe_driver, "gettempdir", return_value=str(tmp_path)),
-        patch.object(swe_driver, "is_request_tracked", return_value=True),
-        patch.object(swe_driver, "check_cancellation"),
-        patch.object(swe_driver, "get_request_id", return_value="a" * 32),
-        patch.object(fork_warmup, "is_request_tracked", return_value=True),
-        patch.object(fork_warmup, "log_event"),
-        patch.object(agent_tools, "log_event"),
+        _tool_probe(tmp_path, programs, warm=warm) as (server, incoming),
         patch.object(agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)),
-        tool_cache.tool_session(),
-        measure_trial(),
-        swe_driver.fork_session(warm=True) if warm else nullcontext(),
     ):
         root, command = _probe_command(server, False)
         subprocess.run(["git", "init", "-q"], cwd=root, check=True)
