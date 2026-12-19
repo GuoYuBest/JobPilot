@@ -49,7 +49,7 @@ function validStages(raw: unknown, elapsed: number, input: number | null, output
   return ms <= elapsed && incoming === input && outgoing === output
 }
 
-function validOutcome(value: unknown, gp: string | null, red: number, green: number, side: 'direct' | 'platform') {
+function validOutcome(value: unknown, gp: string | null, id: string, red: number, green: number, side: 'direct' | 'platform') {
   if (value === null) return true
   if (!isObject(value)) return false
   const { status, request_id, elapsed_ms, input_tokens, output_tokens, fixed, retained, reason } = value
@@ -58,8 +58,11 @@ function validOutcome(value: unknown, gp: string | null, red: number, green: num
     || (input_tokens !== null && !count(input_tokens)) || (output_tokens !== null && !count(output_tokens))
     || (fixed !== null && (!count(fixed) || fixed > red))
     || (retained !== null && (!count(retained) || retained > green))) return false
-  if (value.gemma_assist !== undefined
-    && (gp || side !== 'platform' || !request_id || !validAssist(value.gemma_assist))) return false
+  if (value.gemma_assist !== undefined) {
+    if (gp || side !== 'platform' || !request_id || !validAssist(value.gemma_assist)) return false
+    const comparison = value.gemma_assist.comparison
+    if (comparison !== undefined && (id !== 'JP-001' || (typeof comparison === 'object' && !isId(comparison.baseline_id)))) return false
+  }
   if (!validStages(value.stages, elapsed_ms, input_tokens, output_tokens)
     || !validCacheCalls(value.cache_calls, value.stages, side)
     || !validTools(value.tool_counts, value.tool_trace, value.stages, value.cache_calls, side)) return false
@@ -90,8 +93,8 @@ export function validSnapshot(data: unknown): data is { report: SweReport | null
     && isSha(row.base) && (gp ? rows.length === 1 && row.id === gp && digest(row.reference) && digest(row.materials)
       && (row.platform != null || row.direct != null) : isSha(row.reference) && row.materials == null && !/^GP-/i.test(row.id))
     && count(row.red) && row.red > 0
-    && count(row.green) && row.green > 0 && validOutcome(row.direct, gp, row.red, row.green, 'direct')
-    && validOutcome(row.platform, gp, row.red, row.green, 'platform')) && new Set(rows.map(row => row.id)).size === rows.length
+    && count(row.green) && row.green > 0 && validOutcome(row.direct, gp, row.id, row.red, row.green, 'direct')
+    && validOutcome(row.platform, gp, row.id, row.red, row.green, 'platform')) && new Set(rows.map(row => row.id)).size === rows.length
 }
 
 type History = { reports: SweReport[]; skipped: number }

@@ -4,10 +4,10 @@ import hashlib
 import logging
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, NamedTuple, Self
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -292,10 +292,31 @@ class GpDetails(_Record):
             raise ValueError("协作诊断和辅助仅适用于 GP-002 工作台")
 
 
+type _RoleMatch = Literal["same", "different", "unknown"]
+
+
+class TokenComparison(_Record):
+    """同题两个工作台样本。工具返回估算与 Codex 整轮实测分别计量。"""
+
+    baseline_id: _Id
+    role_match: _RoleMatch
+    replaced_tokens: _Count | None
+    baseline_read_tokens: _Count | None
+    current_read_tokens: _Count | None
+    net_tokens: int | None
+    baseline_total: _Count | None
+    current_total: _Count | None
+    savings_rate: float | None
+
+
+type _Comparison = TokenComparison | Literal["no_baseline", "incomplete"]
+
+
 class GemmaAssist(_Record):
     mode: Literal["static", "gemma_code", "other"]
     policy: Literal["fixed", "runtime"]
     usage: AssistUsage | None
+    comparison: _Comparison | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def check_skips(self) -> Self:
@@ -622,8 +643,14 @@ def read_swe_history(directory: Path) -> SweHistory:
     return SweHistory(reports=reports, skipped=skipped)
 
 
-def attach_assistance(reports: Iterable[SweReport], root: Path) -> None:
-    """仅修饰已校验的 API 副本，保留原始报告与缓存基线的哈希。总读取上限 16 MiB。"""
+class _Trial(NamedTuple):
+    report: SweReport
+    case: SweCase
+    side: Outcome
+    metrics: TrialMetrics
+
+
+def _load_trials(reports: Iterable[SweReport], root: Path) -> Iterator[_Trial]:
     remaining = 128
     for report in reports:
         if not ROUND_ID.fullmatch(report.id):
@@ -655,13 +682,126 @@ def attach_assistance(reports: Iterable[SweReport], root: Path) -> None:
                 continue
             if record is None or (case.id in runtime) != (record.conditions.policy == "runtime"):
                 continue
-            mode: Literal["static", "gemma_code", "other"] = "other"
-            if record.conditions.retrieval == "static":
-                mode = "static"
-            elif record.conditions.retrieval == "gemma_code":
-                mode = "gemma_code"
-            side.gemma_assist = GemmaAssist(
-                mode=mode,
-                policy=record.conditions.policy,
-                usage=record.gemma_usage,
-            )
+            yield _Trial(report, case, side, record)
+
+
+def _matches_baseline(base: _Trial, current: _Trial) -> bool:
+    # 对齐题目与宿主配置，实际执行的角色和档位另外披露。
+    if (
+        base.metrics.conditions.mode != "standard"
+        or base.side.status != "resolved"
+        or base.report.id == current.report.id
+        or base.side.request_id == current.side.request_id
+        or datetime.fromisoformat(base.report.created)
+        >= datetime.fromisoformat(current.report.created)
+        or base.report.model != current.report.model
+        or not base.metrics.build
+        or base.metrics.build != current.metrics.build
+    ):
+        return False
+    question = base.case.model_dump(exclude={"direct", "platform"})
+    settings = base.metrics.conditions.model_dump(exclude={"mode"})
+    return question == current.case.model_dump(
+        exclude={"direct", "platform"}
+    ) and settings == current.metrics.conditions.model_dump(exclude={"mode"})
+
+
+def _safe_tokens(value: int | None) -> int | None:
+    return value if value is not None and abs(value) <= 2**53 - 1 else None
+
+
+def _estimate_returns(side: Outcome) -> tuple[int | None, int | None]:
+    """按调用归类。搜索兼读整笔计入搜索，不能拆开的其他组合保留缺测。"""
+    if not side.tool_trace:
+        return None, None
+    search: list[int | None] = []
+    reads: list[int | None] = []
+    eligible = {
+        "file_search",
+        "text_search",
+        "directory",
+        "file_read",
+        "source",
+        "document",
+        "config",
+    }
+    responses = (r for turn in side.tool_trace for r in turn.responses)
+    for response in responses:
+        for tool in response.tools:
+            if not {"search", "read"}.intersection(tool.stages):
+                continue
+            kinds = set(tool.subtypes or ())
+            if kinds and kinds <= {"git_read", "path_check"}:
+                continue
+            amounts = search if "search" in tool.stages else reads
+            amounts.append(tool.estimated_tokens if kinds and kinds <= eligible else None)
+    # 完整轨迹中无该类调用才记零。单次计量缺失则保留未知。
+    return _safe_tokens(_sum_known(search or [0])), _safe_tokens(_sum_known(reads or [0]))
+
+
+def _compare_roles(base: TrialMetrics, current: TrialMetrics) -> _RoleMatch:
+    profiles = [
+        [(r.role, r.phase, r.model, r.effort) for r in record.runs] for record in (base, current)
+    ]
+    if not all(profiles) or any(not all(row) for profile in profiles for row in profile):
+        return "unknown"
+    return "same" if profiles[0] == profiles[1] else "different"
+
+
+def _compare_tokens(current: _Trial, trials: list[_Trial]) -> _Comparison:
+    usage = current.metrics.gemma_usage
+    counts = current.side.tool_counts
+    if (
+        current.side.status != "resolved"
+        or not usage
+        or not usage.code_selected
+        or not counts
+        or counts.search
+    ):
+        return "incomplete"
+    base = max(
+        (t for t in trials if _matches_baseline(t, current)),
+        key=lambda t: (datetime.fromisoformat(t.report.created), t.report.id),
+        default=None,
+    )
+    if not base:
+        return "no_baseline"
+
+    replaced, before = _estimate_returns(base.side)
+    _, after = _estimate_returns(current.side)
+    net = None
+    if replaced is not None and before is not None and after is not None:
+        net = _safe_tokens(replaced + before - after)
+    total = _safe_tokens(_sum_known((base.side.input_tokens, base.side.output_tokens)))
+    actual = _safe_tokens(_sum_known((current.side.input_tokens, current.side.output_tokens)))
+    return TokenComparison(
+        baseline_id=base.report.id,
+        role_match=_compare_roles(base.metrics, current.metrics),
+        replaced_tokens=replaced,
+        baseline_read_tokens=before,
+        current_read_tokens=after,
+        net_tokens=net,
+        baseline_total=total,
+        current_total=actual,
+        savings_rate=(total - actual) / total if total and actual is not None else None,
+    )
+
+
+def attach_assistance(reports: Iterable[SweReport], root: Path) -> None:
+    """仅修饰已校验的 API 副本，保留原始报告与缓存基线的哈希。总读取上限 16 MiB。"""
+    trials = list(_load_trials(reports, root))
+    for trial in trials:
+        record = trial.metrics
+        mode: Literal["static", "gemma_code", "other"] = "other"
+        if record.conditions.retrieval == "static":
+            mode = "static"
+        elif record.conditions.retrieval == "gemma_code":
+            mode = "gemma_code"
+        trial.side.gemma_assist = GemmaAssist(
+            mode=mode,
+            policy=record.conditions.policy,
+            usage=record.gemma_usage,
+            comparison=(
+                _compare_tokens(trial, trials) if record.conditions.mode == "gemma_only" else None
+            ),
+        )

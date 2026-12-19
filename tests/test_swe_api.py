@@ -2,6 +2,7 @@
 
 import json
 import logging
+from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,7 +13,7 @@ from pydantic import ValidationError
 from backend.config import DevelopmentLogSettings
 from workbench.agents import Role
 from workbench.evaluation import swe_trial
-from workbench.evaluation.trial_metrics import TrialMetrics, trial_usage
+from workbench.evaluation.trial_metrics import AssistUsage, TrialMetrics, trial_usage
 from workbench.logger import (
     agent_call_context,
     configure_llm_logging,
@@ -21,6 +22,7 @@ from workbench.logger import (
     shutdown_llm_logging,
 )
 from workbench.logger.retrieval_metrics import measure_attempt, measure_trial_attempts, record_skip
+from workbench.logger.swe_tools import SUBTYPE_STAGES, ToolStage, response_stage
 from workbench.monitor.backend import swe_api
 from workbench.monitor.backend.event_feed import iter_history
 from workbench.monitor.backend.gemma_api import read_runtime
@@ -737,3 +739,297 @@ def test_swe_assist_legacy_and_mismatched_archive(tmp_path: Path) -> None:
         path.write_text(archive.model_dump_json(), encoding="utf8")
         (dest / "continuation").mkdir()
         assert client.get(SWE_PATH, headers=_HEADERS).json() == {"report": _REPORT}
+
+
+def _benefit_round(
+    root: Path, name: str, *, exclusive: bool, tools: list[tuple[str, int | None]], total: int
+) -> SweReport:
+    folder = root / name
+    dest = folder / "JP-001-platform"
+    dest.mkdir(parents=True)
+    rid = ("b" if exclusive else "a") * 32
+    metrics = TrialMetrics.start(folder, "JP-001", "gemma_only" if exclusive else "standard", True)
+    metrics.request_id = rid
+    metrics.build = "0" * 16
+    metrics.conditions.retrieval = "gemma_code"
+    metrics.conditions.standard_tools = True
+    metrics.gemma_usage = AssistUsage.model_validate(
+        {
+            "stages": [
+                dict(
+                    stage=stage,
+                    calls=int(exclusive and stage == "locate"),
+                    failures=0,
+                    known_tokens=0,
+                    usage_reports=0,
+                    elapsed_ms=0.0,
+                )
+                for stage in ("keywords", "locate", "filter")
+            ],
+            "code_selected": int(exclusive),
+            "measured": 0,
+            "before_tokens": 0,
+            "after_tokens": 0,
+            "rereads": 0,
+            "reread_tokens": 0,
+        }
+    )
+    (dest / "metrics.json").write_text(metrics.model_dump_json(), encoding="utf8")
+    details = []
+    stage_counts: Counter[ToolStage] = Counter()
+    for labels, tokens in tools:
+        kinds = labels.split()
+        stages = sorted({SUBTYPE_STAGES[k] for k in kinds})
+        stage_counts.update(stages)
+        details.append(
+            dict(
+                _DETAIL,
+                kind="dynamicToolCall",
+                actions=[],
+                stages=stages,
+                subtypes=kinds,
+                estimated_tokens=tokens,
+                output_bytes=tokens,
+                output_chars=tokens,
+            )
+        )
+    counts = {s: stage_counts.get(s, 0) for s in ("search", "read", "verify", "edit", "other")}
+    output = min(total, 3)
+    group = response_stage(set(stage_counts))
+    stage = dict(
+        _STAGE,
+        stage=group,
+        input_tokens=total - output,
+        cached_input_tokens=0,
+        output_tokens=output,
+    )
+    response = {k: v for k, v in stage.items() if k != "responses"} | {"tools": details}
+    result = dict(
+        _RESULT,
+        request_id=rid,
+        input_tokens=total - output,
+        output_tokens=output,
+        stages=[stage],
+        tool_trace=[dict(_TURN, responses=[response])],
+        tool_counts=dict(total=len(tools), **counts),
+    )
+    return SweReport.model_validate(
+        dict(
+            _REPORT,
+            id=name,
+            model="runtime[JP-001] / base=fixture",
+            created="2026-01-02T00:00:00Z" if exclusive else _REPORT["created"],
+            cases=[dict(_CASE, platform=result)],
+        )
+    )
+
+
+@pytest.fixture
+def benefit_pair(tmp_path: Path) -> tuple[SweReport, SweReport]:
+    root = tmp_path / "output/tests"
+    default = _benefit_round(
+        root,
+        "swe-normal",
+        exclusive=False,
+        total=345396,
+        tools=[
+            ("text_search", 400),
+            ("file_search", 59),
+            ("text_search file_read", 6084),
+            ("source", 1016),
+            ("document", 1000),
+            ("git_read", 500),
+        ],
+    )
+    current = _benefit_round(
+        root,
+        "swe-current",
+        exclusive=True,
+        total=361151,
+        tools=[("file_read", 10056), ("path_check", 100)],
+    )
+    return default, current
+
+
+def test_assist_comparison_in_history(
+    tmp_path: Path, benefit_pair: tuple[SweReport, SweReport]
+) -> None:
+    default, current = benefit_pair
+    (tmp_path / REPORT_NAME).write_text(current.model_dump_json(), encoding="utf8")
+    archive = tmp_path / f"{ARCHIVE_PREFIX}{default.id}.json"
+    archive.write_text(default.model_dump_json(), encoding="utf8")
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
+        latest = client.get(SWE_PATH, headers=_HEADERS).json()["report"]
+        assert latest["cases"][0]["platform"]["gemma_assist"]["comparison"] == "no_baseline"
+        new, old = client.get(SWE_HISTORY_PATH, headers=_HEADERS).json()["reports"]
+    assert "comparison" not in old["cases"][0]["platform"]["gemma_assist"]
+    assert new["cases"][0]["platform"]["gemma_assist"]["comparison"] == {
+        "baseline_id": default.id,
+        "role_match": "unknown",
+        "replaced_tokens": 6543,
+        "baseline_read_tokens": 2016,
+        "current_read_tokens": 10056,
+        "net_tokens": -1497,
+        "baseline_total": 345396,
+        "current_total": 361151,
+        "savings_rate": pytest.approx(-15755 / 345396),
+    }
+    assert json.loads((tmp_path / REPORT_NAME).read_bytes()) == current.model_dump()
+    with pytest.raises(ValidationError):
+        SweReport.model_validate(new)
+
+
+@pytest.mark.parametrize(
+    "mismatch", ["base", "build", "settings", "request", "model", "time", "unresolved", "missing"]
+)
+def test_assist_rejects_incomparable_baseline(
+    tmp_path: Path, benefit_pair: tuple[SweReport, SweReport], mismatch: str
+) -> None:
+    base, current = benefit_pair
+    root = tmp_path / "output/tests"
+    side = base.cases[0].platform
+    target = current.cases[0].platform
+    assert side and target
+    path = root / base.id / "JP-001-platform/metrics.json"
+    record = TrialMetrics.model_validate_json(path.read_bytes())
+    if mismatch == "base":
+        base.cases[0].base = "f" * 40
+    elif mismatch == "build":
+        record.build = None
+    elif mismatch == "settings":
+        record.conditions.settings_digest = "f" * 64
+    elif mismatch == "request":
+        record.request_id = side.request_id = target.request_id
+    elif mismatch == "model":
+        base.model = "runtime[JP-001] / base=other"
+    elif mismatch == "time":
+        base.created = current.created
+    elif mismatch == "unresolved":
+        side.status = "unresolved"
+        side.fixed = 0
+    elif mismatch == "missing":
+        record.request_id = "d" * 32
+    path.write_text(record.model_dump_json(), encoding="utf8")
+    swe_api.attach_assistance([base, current], root)
+    assert target.gemma_assist and target.gemma_assist.comparison == "no_baseline"
+
+
+@pytest.mark.parametrize("condition", ["search", "blocked", "no_counts", "no_usage"])
+def test_assist_requires_verified_exclusive_result(
+    tmp_path: Path, benefit_pair: tuple[SweReport, SweReport], condition: str
+) -> None:
+    base, current = benefit_pair
+    root = tmp_path / "output/tests"
+    side = current.cases[0].platform
+    assert side and side.tool_counts
+    if condition == "blocked":
+        side.status = "blocked"
+        side.fixed = side.retained = None
+    elif condition == "no_usage":
+        path = root / current.id / "JP-001-platform/metrics.json"
+        record = TrialMetrics.model_validate_json(path.read_bytes())
+        record.gemma_usage = None
+        path.write_text(record.model_dump_json(), encoding="utf8")
+    else:
+        side.tool_trace = None
+        if condition == "search":
+            side.tool_counts.search = 1
+        else:
+            side.tool_counts = None
+    swe_api.attach_assistance([base, current], root)
+    assert side.gemma_assist and side.gemma_assist.comparison == "incomplete"
+
+
+@pytest.mark.parametrize(
+    ("tools", "search", "reads", "net"),
+    [
+        ([("text_search", 10), ("source", None)], 10, None, None),
+        ([("text_search", None), ("file_read", 5)], None, 5, None),
+        ([("file_read", 6), ("text_search git_read", 2)], None, 6, None),
+        ([("text_search", 2**53 - 1), ("text_search", 1)], None, 0, None),
+        ([("text_search", 2**53 - 1), ("source", 100)], 2**53 - 1, 100, None),
+        ([("file_search", 4), ("text_search file_read", 6)], 10, 0, 0),
+        ([("directory", 15), ("config", 5)], 15, 5, 10),
+    ],
+)
+def test_assist_partial_estimates_and_zero_denominator(
+    tmp_path: Path,
+    tools: list[tuple[str, int | None]],
+    search: int | None,
+    reads: int | None,
+    net: int | None,
+) -> None:
+    base = _benefit_round(tmp_path, "swe-before", exclusive=False, total=0, tools=tools)
+    current = _benefit_round(
+        tmp_path, "swe-after", exclusive=True, total=10, tools=[("file_read", 10)]
+    )
+    swe_api.attach_assistance([base, current], tmp_path)
+    side = current.cases[0].platform
+    assert side and side.gemma_assist
+    result = side.gemma_assist.comparison
+    assert isinstance(result, swe_api.TokenComparison)
+    assert (result.replaced_tokens, result.baseline_read_tokens, result.net_tokens) == (
+        search,
+        reads,
+        net,
+    )
+    assert result.baseline_total == 0 and result.savings_rate is None
+
+
+def test_assist_latest_baseline_without_trace_at_read_limit(
+    tmp_path: Path, benefit_pair: tuple[SweReport, SweReport]
+) -> None:
+    old, current = benefit_pair
+    root = tmp_path / "output/tests"
+    new = _benefit_round(
+        root, "swe-closer", exclusive=False, total=400000, tools=[("file_search", 9)]
+    )
+    new.created = "2026-01-01T12:00:00Z"
+    side = current.cases[0].platform
+    assert side
+    side.tool_trace = None
+    fillers = [old.model_copy(update={"id": f"swe-absent-{i}"}) for i in range(126)]
+    with patch.object(TrialMetrics, "load", wraps=TrialMetrics.load) as load:
+        swe_api.attach_assistance([current, new, old, *fillers], root)
+        assert load.call_count == 128
+    assert side.gemma_assist
+    result = side.gemma_assist.comparison
+    assert isinstance(result, swe_api.TokenComparison)
+    assert result.baseline_id == new.id and result.replaced_tokens == 9
+    assert result.current_read_tokens is None and result.net_tokens is None
+    assert result.savings_rate == pytest.approx((400000 - 361151) / 400000)
+
+
+@pytest.mark.parametrize(
+    ("effort", "match"), [("low", "same"), ("medium", "different"), (None, "unknown")]
+)
+def test_assist_role_conditions_and_legacy_read(
+    tmp_path: Path, benefit_pair: tuple[SweReport, SweReport], effort: str | None, match: str
+) -> None:
+    root = tmp_path / "output/tests"
+    for report, level in zip(benefit_pair, ("low", effort), strict=True):
+        path = root / report.id / "JP-001-platform/metrics.json"
+        data = json.loads(path.read_bytes())
+        data["runs"] = [
+            dict(
+                role="test_engineer",
+                phase="test",
+                model="fixture",
+                effort=level,
+                read_quality=None,
+                read_recovery=None,
+                read_followup=None,
+                tool_timings=None,
+            )
+        ]
+        path.write_text(json.dumps(data), encoding="utf8")
+    side = benefit_pair[1].cases[0].platform
+    assert side and side.tool_trace
+    side.tool_trace[0].responses[0].tools[0].subtypes = None
+    swe_api.attach_assistance(benefit_pair, root)
+    assert side.gemma_assist
+    result = side.gemma_assist.comparison
+    assert isinstance(result, swe_api.TokenComparison)
+    assert result.role_match == match
+    assert result.replaced_tokens == 6543 and result.net_tokens is None
+    assert result.savings_rate is not None

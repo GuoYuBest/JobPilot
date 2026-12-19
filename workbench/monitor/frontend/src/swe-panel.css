@@ -108,6 +108,20 @@
 .swe-share { display: grid; grid-template-columns: minmax(60px, 1fr) 10ch; align-items: center; gap: 6px; }
 .swe-overview .swe-usage-bar { margin-top: 7px; }
 .swe-assist small, .swe-overview small { display: block; color: var(--sub); font-weight: 400; font-size: 12px; margin-top: 4px; }
+.swe-search-savings { border-top: 1px solid var(--line); padding: 12px 18px; }
+.swe-search-savings > .row { gap: 12px; }
+.swe-search-savings dl {
+  display: grid;
+  grid-template-columns: 1fr 1.25fr 1.25fr;
+  margin: 10px 0 0;
+  padding: 12px 0;
+  border-radius: 8px;
+  background: var(--soft);
+}
+.swe-search-savings dl > div { padding: 0 16px; }
+.swe-search-savings dl > div + div { border-left: 1px solid var(--line); }
+.swe-search-savings dd { margin: 4px 0 0; font-size: 21px; font-weight: 600; text-align: left; }
+.swe-search-savings .swe-notes { padding: 8px 0 0; }
 .swe-overview table :is(td, th) { padding: 10px 16px; font-size: 13px; }
 .swe-stages > .swe-scroll > table > :is(thead, tbody, tfoot) > tr > :last-child { padding-right: 16px; }
 .swe-stages .swe-notes { padding: 10px 18px; font-size: 12px; }

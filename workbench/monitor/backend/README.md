@@ -85,6 +85,17 @@
 
 ## 代码评测报告
 
+### Gemma 独占定位的 Token 收益
+
+历史接口在 [attach_assistance](swe_api.py) 的同一批已核验归档内，为 `gemma_only` 的工作台作答补充 `gemma_assist.comparison`。不修改原报告，不启动评测。复用 [TrialMetrics.load](../../evaluation/trial_metrics.py) 的身份核验、Pydantic 的工具与阶段对账和既有读取限额。LangChain 的模型回调只能计量单次调用，无法判断两份历史作答能否配对。这里直接使用归档的工具估值和整轮实测，不重新分词。
+
+- 仅对已解决、确认 Gemma 选中代码且工具计数证明零搜索的独占组计算，否则返回 `incomplete`。从本次已加载历史中选择报告时间严格更早、最近通过的 `standard` 工作台作答，同时间按轮次编号降序。要求请求和轮次均不同，题目、需求、版本、验收基数、报告模型、非空宿主构建及除实验模式外的归档条件相同。无匹配时返回 `no_baseline`。单份快照接口不额外加载历史，无法独立配对。旧模式不附加该字段。
+- 对照对象用 `baseline_id` 指明工作台基线。按实际角色、阶段、模型及推理档位的顺序标注 `role_match`，取值为 `same`、`different` 或记录不完整时的 `unknown`。单组观测不证明因果。
+- `replaced_tokens` 为基线文件查找、目录及文本搜索的返回估值，搜索兼读取按整次调用归入搜索。两组单独的文件、源码、文档和配置读取分别计入 `baseline_read_tokens` 与 `current_read_tokens`，排除纯 Git 和路径检查。`net_tokens` 为替代量加基线读取再减独占读取。完整轨迹下无相关调用计零。缺轨迹、缺子类、混入无法拆分的类别、缺估值或整数溢出时仅受影响的指标为 `null`。
+- `baseline_total` 与 `current_total` 为两轮 Codex 的输入（含缓存）加输出。`savings_rate` 为基线总量减独占总量后除以基线总量，负值表示多用。总量缺失或基线为零时收益率为 `null`。本机 Gemma 用量、工具精简节省量和搜读估值均独立展示，不能叠加抵扣。见[接口回归](../../../tests/test_swe_api.py)。
+
+### 轮次与用量
+
 GP 归档沿用 `/api/swe/history`。轮次号为 `swe-` 加原 `gp-001-*` 或 `gp-002-*` 目录名，
 每轮只有同编号的一题，至少有一侧作答。`base` 是 40 位 Git 提交号，`reference` 是参考补丁的
 64 位 SHA-256，`materials` 是冻结评测材料清单的 SHA-256。普通 SWE 报告沿用 40 位参考提交，

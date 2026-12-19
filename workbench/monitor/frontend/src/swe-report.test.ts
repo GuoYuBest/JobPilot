@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { stageComparison } from './swe-breakdown.ts'
 import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
+import type { TokenComparison } from './swe-assist.ts'
 import { type Outcome, pairedCases, type Stage, summarize, toolComparison, validHistory, validSnapshot } from './swe-report.ts'
 
 const passed: Outcome = {
@@ -371,6 +372,84 @@ const measuredAssist = {
     code_selected: 1, measured: 1, before_tokens: 100, after_tokens: 35, rereads: 1, reread_tokens: 15,
   },
 } satisfies NonNullable<Outcome['gemma_assist']>
+
+const comparison = {
+  baseline_id: 'swe-default', role_match: 'different', replaced_tokens: 6543,
+  baseline_read_tokens: 1000, current_read_tokens: 9040, net_tokens: -1497,
+  baseline_total: 345396, current_total: 361151, savings_rate: -15755 / 345396,
+} satisfies TokenComparison
+
+test('独占定位对比只接受 JP-001 工作台运行时 Gemma 的完整字段和有效数值', () => {
+  const valid = (data: unknown, patch = {}, id = 'JP-001') => validSnapshot({ report: { ...report,
+    cases: [{ ...example, id, platform: { ...passed, gemma_assist: { ...measuredAssist, comparison: data, ...patch } } }],
+  } })
+  assert.ok(valid(comparison))
+  assert.ok(valid('incomplete', { usage: null }))
+  assert.ok(valid('no_baseline'))
+  assert.ok(!valid(comparison, {}, 'JP-002'))
+  assert.ok(!valid('incomplete', { mode: 'static', usage: null }))
+  assert.ok(!valid(comparison, { policy: 'fixed' }))
+  for (const invalid of [null, undefined, false, 'unknown', [], { baseline_id: 'swe-default' }]) {
+    assert.ok(!valid(invalid))
+  }
+  for (const patch of [{ raw: '拒绝原文' }, { baseline_id: '非法' }, { role_match: 'maybe' },
+    { replaced_tokens: -1 }, { baseline_read_tokens: 0.5 }, { current_read_tokens: true },
+    { net_tokens: 1.5 }, { net_tokens: Number.MIN_SAFE_INTEGER - 1 }, { replaced_tokens: null },
+    { current_total: Number.MAX_SAFE_INTEGER + 1 }, { current_total: null }, { baseline_total: 0 },
+    { savings_rate: Infinity }, { savings_rate: NaN }, { savings_rate: '0.2' }]) {
+    assert.ok(!valid({ ...comparison, ...patch }))
+  }
+})
+
+test('独占定位只随右侧切换，搜索、搜读和整轮分别显示正负、零、计量缺失与基线状态', async t => {
+  const record = (id: string, data: TokenComparison, usage = data === 'incomplete' ? null : measuredAssist.usage) => ({
+    ...report, id, cases: [{ ...example, platform: { ...passed, gemma_assist: { ...measuredAssist, usage, comparison: data } } }],
+  })
+  const reports = [
+    record('extra', comparison), report,
+    record('saved', { ...comparison, role_match: 'same', current_read_tokens: 1000, net_tokens: 6543,
+      baseline_total: 100, current_total: 90, savings_rate: 0.1 }),
+    record('even', { ...comparison, role_match: 'unknown', replaced_tokens: 0, current_read_tokens: 1000,
+      net_tokens: 0, current_total: 345396, savings_rate: 0 }),
+    record('zero', { ...comparison, baseline_total: 0, savings_rate: null }),
+    record('missing', { ...comparison, current_read_tokens: null, net_tokens: null, current_total: null, savings_rate: null }),
+    record('partial', { ...comparison, replaced_tokens: null, net_tokens: null }),
+    record('overflow', { ...comparison, replaced_tokens: Number.MAX_SAFE_INTEGER, current_read_tokens: 0, net_tokens: null }),
+    record('unpaired', 'no_baseline'), record('incomplete', 'incomplete'),
+  ]
+  t.mock.method(globalThis, 'fetch', async (path: string) =>
+    Response.json(path === '/api/tasks' ? [] : { reports, skipped: 0 }))
+  const { page, browser, fire, refresh } = await mountMonitor(t, 'fixture')
+  browser.location.hash = '#swe'
+  await refresh()
+  const { choose } = recordPickers(page, fire)
+  const text = () => panel(page, 'Gemma 辅助').textContent
+  const initial = text()
+  assert.match(initial, /工具精简估算净节省 Token\s*50.*默认工作台基线\s*swe-default.*推理档位不同/)
+  assert.match(initial, /搜索替代量 · 估算 Token6,543.*搜读净节省 · 估算 Token−1,497.*6,543 \+ 1,000 − 9,040/)
+  assert.match(initial, /整轮 Codex 实测收益率−4\.6%.*345,396 → 361,151.*不能归因于 Gemma/)
+  await choose('左侧', 'saved')
+  assert.equal(text(), initial)
+  await choose('右侧', 'saved')
+  assert.match(text(), /净节省 · 估算 Token\+6,543.*实测收益率\+10\.0%/)
+  assert.doesNotMatch(text(), /推理档位/)
+  await choose('右侧', 'even')
+  assert.match(text(), /推理档位未知.*搜索替代量 · 估算 Token0.*净节省 · 估算 Token0.*实测收益率0\.0%/)
+  await choose('右侧', 'zero')
+  assert.match(text(), /实测收益率—.*基线用量为零/)
+  await choose('右侧', 'missing')
+  assert.match(text(), /搜索替代量 · 估算 Token6,543.*净节省 · 估算 Token—.*搜读计量不完整.*345,396 → —.*整轮用量不完整/)
+  await choose('右侧', 'partial')
+  assert.match(text(), /搜索替代量 · 估算 Token—.*基线搜索返回计量不完整.*实测收益率−4\.6%/)
+  await choose('右侧', 'overflow')
+  assert.match(text(), /超出安全整数范围.*实测收益率−4\.6%/)
+  await choose('右侧', 'unpaired')
+  assert.match(text(), /未找到更早且匹配的默认工作台轮次/)
+  await choose('右侧', 'incomplete')
+  assert.match(text(), /无法确认 Gemma 已参与定位且 Codex 搜索为零.*缺少计量/)
+  await choose('右侧', report.id)
+  assert.doesNotMatch(text(), /独占定位|实测收益率|swe-default/)
+})
 
 test('辅助统计拒绝错误阶段、直连混入、无请求编号及不可核实的结果', () => {
   const withAssist = { ...passed, gemma_assist: measuredAssist }

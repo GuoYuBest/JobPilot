@@ -13,14 +13,40 @@ export type AssistUsage = {
   code_selected: number; measured: number; before_tokens: number; after_tokens: number
   rereads: number; reread_tokens: number
 }
+export type TokenComparison = 'no_baseline' | 'incomplete' | {
+  baseline_id: string
+  role_match: 'same' | 'different' | 'unknown'
+  replaced_tokens: number | null
+  baseline_read_tokens: number | null
+  current_read_tokens: number | null
+  net_tokens: number | null
+  baseline_total: number | null
+  current_total: number | null
+  savings_rate: number | null
+}
 export type GemmaAssist = {
   mode: 'static' | 'gemma_code' | 'other'
   policy: 'fixed' | 'runtime'
   usage: AssistUsage | null
+  comparison?: TokenComparison
+}
+
+function validComparison(value: unknown): value is TokenComparison {
+  if (value === 'no_baseline' || value === 'incomplete') return true
+  if (!isObject(value) || Object.keys(value).length !== 9 || typeof value.baseline_id !== 'string'
+    || (value.role_match !== 'same' && value.role_match !== 'different' && value.role_match !== 'unknown')) return false
+  const estimates = [value.replaced_tokens, value.baseline_read_tokens, value.current_read_tokens]
+  if (![...estimates, value.baseline_total, value.current_total].every(n => n === null || count(n))) return false
+  if (value.net_tokens !== null && (!Number.isSafeInteger(value.net_tokens) || estimates.includes(null))) return false
+  return value.savings_rate === null || (Number.isFinite(value.savings_rate)
+    && !!value.baseline_total && value.current_total !== null)
 }
 
 export function validAssist(value: unknown): value is GemmaAssist {
-  if (!isObject(value) || Object.keys(value).length !== 3
+  if (!isObject(value)) return false
+  const compared = Object.hasOwn(value, 'comparison')
+  if (Object.keys(value).length !== (compared ? 4 : 3)
+    || (compared && (value.mode !== 'gemma_code' || value.policy !== 'runtime' || !validComparison(value.comparison)))
     || (value.mode !== 'static' && value.mode !== 'gemma_code' && value.mode !== 'other')
     || (value.policy !== 'fixed' && value.policy !== 'runtime')) return false
   const u = value.usage
