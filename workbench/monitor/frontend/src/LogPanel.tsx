@@ -31,7 +31,7 @@ export function LogPanel({ trace, filters, setFilters, select, expanded, setExpa
   const selected = trace.steps.find((s) => s.id === scope)
   const owners = new Map(trace.steps.flatMap((s) => s.events.map((e) => [e, s] as const)))
   function inScope(s?: Step) {
-    return !selected || s?.id === selected.id || s?.parentId === selected.id
+    return !scope || s?.id === scope || s?.parentId === scope
   }
   const rows = trace.events
     .map((event, index) => {
@@ -52,13 +52,13 @@ export function LogPanel({ trace, filters, setFilters, select, expanded, setExpa
           事件日志 <span className="counter">{rows.length}</span>
         </h2>
         <div className="row log-filters">
-          {selected && (
+          {scope && (
             <button
               className="scope"
               onClick={() => setFilters({ ...filters, scope: undefined })}
               title="移除节点筛选"
             >
-              <span>{stepTitle(selected)} {selected.events[0].item_id}</span>
+              <span>{selected ? stepTitle(selected) : '节点已离开窗口'} {selected?.events[0]?.item_id}</span>
               <X size={13} />
             </button>
           )}

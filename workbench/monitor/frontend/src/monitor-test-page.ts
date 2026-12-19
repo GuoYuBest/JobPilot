@@ -104,6 +104,7 @@ class TestNode extends EventTarget {
 export async function mountMonitor(t: TestContext, id: string) {
   const doc = Object.assign(new EventTarget(), {
     oninput: null,
+    getElementById: () => null,
     createElement: (tag: string) => new TestNode(tag),
     createElementNS: (_: string, tag: string) => new TestNode(tag),
     createTextNode: (nodeValue: string) => Object.assign(new TestNode('#text'), { nodeValue }),

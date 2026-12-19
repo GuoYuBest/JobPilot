@@ -37,7 +37,7 @@ import {
   Workflow,
   X,
 } from 'lucide-react'
-import { clockTime, duration, stepCaption, stepTitle, stateText, toolCaller } from './labels'
+import { clockTime, duration, roleName, stepCaption, stepTitle, stateText, toolCaller } from './labels'
 import { spaceColumns, stride, type ExecutionFlow, type FlowStep, type Positions } from './execution-flow'
 import {
   groupTools,
@@ -49,12 +49,12 @@ import {
 } from './tool-groups'
 import type { State, Step, Trace } from './trace'
 
-export function StatusIcon({ state }: { state: State }) {
+export function StatusIcon({ state, label }: { state: State; label?: string }) {
   const Icon = { success: Check, blocked: ShieldMinus, failed: X, unknown: CircleDashed, running: Activity }[
     state
   ]
   return (
-    <span title={stateText[state]} className={'status-icon ' + state}>
+    <span title={label ?? stateText[state]} className={'status-icon ' + state}>
       <Icon size={state === 'blocked' ? 16 : 12} strokeWidth={state === 'blocked' ? 2 : 3} />
     </span>
   )
@@ -73,13 +73,13 @@ type Props = { trace: Trace; selected: Step; select: (id: string) => void }
 type StageNode = Node<{
   step: FlowStep; caption: string; active: boolean; order: number; select: () => void
 }, 'stage'>
-type GroupProps = Props & { group: ToolGroup; display: Display; change: (mode: Display) => void }
+type GroupProps = Props & { group: ToolGroup; compactTitle?: string; display: Display; change: (mode: Display) => void }
 type GroupNode = Node<GroupProps, 'tools'>
 
 function captionFor(step: FlowStep, trace: Trace) {
   if (step.activity === 'stale') return '待核实 · 暂无新进展'
   if (step.activity === 'live') return '正在执行'
-  if (!step.events.length) return '计划参与 · 未见调用'
+  if (!step.call && !step.events.length) return '计划参与 · 未见调用'
   return stepCaption(step, trace)
 }
 
@@ -87,7 +87,7 @@ function Stage({ data }: NodeProps<StageNode>) {
   const { step, caption, active, select } = data
   const time = step.kind === 'request' ? step.startedAt.slice(11, 19) : duration(step.elapsedMs)
   const status = step.kind === 'request' || step.kind === 'intent' ? stateText[step.state] : undefined
-  const description = [stepTitle(step), status, caption, time].filter(Boolean).join(' · ')
+  const description = [stepTitle(step), status, caption, time, step.agentCallId].filter(Boolean).join(' · ')
   return (
     <>
       <Handle type="target" id="in" position={Position.Left} />
@@ -105,12 +105,13 @@ function Stage({ data }: NodeProps<StageNode>) {
         <span className="stage-top">
           <StepIcon step={step} />
           <span className="stage-time">{time}</span>
-          <StatusIcon state={step.state} />
+          <StatusIcon state={step.state} label={step.call ? caption : undefined} />
         </span>
         <strong>
           <span className="node-order">{String(data.order).padStart(2, '0')}</span>
-          <span>{stepTitle(step)}</span>
+          <span>{step.call ? roleName(step.role) : stepTitle(step)}</span>
         </strong>
+        {step.call && <span className="call-round">{step.call.label}</span>}
         <small>
           <span>{caption}</span>
         </small>
@@ -121,29 +122,37 @@ function Stage({ data }: NodeProps<StageNode>) {
   )
 }
 
-function StepRow({ step, trace, selected, select }: Props & { step: FlowStep }) {
+function StepRow({ step, trace, selected, select, display }: Props & { step: FlowStep; display?: Display }) {
   const title = stepTitle(step)
   const caption = captionFor(step, trace)
-  const item = step.events[0]?.item_id
-  const description = [clockTime(step.startedAt), title, caption, item, duration(step.elapsedMs)]
+  const item = step.kind === 'tool' ? step.events[0]?.item_id : undefined
+  const row = useRef<HTMLButtonElement>(null)
+  const active = step.id === selected.id
+  // 日志跳转和切换视图时跟随所选调用或工具，不查找其他分组里的同名项。
+  useEffect(() => {
+    if (active && (step.call || display)) row.current?.scrollIntoView({ block: 'nearest' })
+  }, [step.id, active, display])
+  const description = [clockTime(step.startedAt), title, caption, item, duration(step.elapsedMs), step.agentCallId]
     .filter(Boolean)
     .join(' · ')
   return (
     <button
+      ref={row}
       className={`step-row ${step.state} ${step.activity ?? ''}`}
       aria-current={step.activity === 'live' ? 'step' : undefined}
-      aria-pressed={step.id === selected.id}
+      aria-pressed={active}
       aria-label={description}
       title={description}
       onClick={() => select(step.id)}
     >
       <time>{clockTime(step.startedAt) || '—'}</time>
-      <StatusIcon state={step.state} />
+      <StatusIcon state={step.state} label={step.call ? caption : undefined} />
       <span className="timeline-label">
         <strong>{title}</strong>
         <small>{caption}</small>
       </span>
       {item && <code>{item}</code>}
+      {step.call && step.agentCallId && <code>#{step.agentCallId.slice(0, 8)}</code>}
       <span className="step-cost">
         <Clock size={13} /> {duration(step.elapsedMs)}
       </span>
@@ -155,34 +164,30 @@ function ToolCalls(props: GroupProps) {
   const { group, selected, display, change } = props
   const open = display !== 'closed'
   const all = display === 'all'
-  const caller = toolCaller(group.tools[0])
+  const caller = toolCaller(group.tools[0], props.trace)
+  const callId = group.tools[0].agentCallId
   const count = group.tools.length
   const visible = visibleTools(group, display, selected.id)
   const active = group.tools.includes(selected)
-  const rows = useRef<HTMLDivElement>(null)
-  // 日志跳转或切换视图时，确保选中项在长列表的可见区域内。
-  useEffect(() => {
-    if (!open || !active) return
-    rows.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: 'nearest' })
-  }, [selected.id, active, open, all])
 
   return (
-    <div className={`tool-group nopan nodrag ${open ? 'open' : ''} ${active ? 'active' : ''}`}>
+    <div className={`tool-group nopan nodrag ${open ? 'open' : ''} ${active ? 'active' : ''} ${callId ? 'call-tools' : ''}`}>
       <button
         className="tool-toggle"
         aria-expanded={open}
-        aria-label={`${open ? '收起' : '展开'}${caller}的工具调用，共 ${count} 次，${group.failed} 次失败`}
+        title={callId && `${caller} · ${callId}`}
+        aria-label={`${open ? '收起' : '展开'}${caller}的工具调用，共 ${count} 次，${group.failed} 次失败${callId ? ' · ' + callId : ''}`}
         onClick={() => change(open ? 'closed' : 'preview')}
       >
         <Terminal size={16} />
-        <strong>{caller}</strong>
+        <strong>{props.compactTitle ?? caller}</strong>
         <span className="tool-total">工具调用 {count} 次</span>
         <span className={group.failed ? 'danger-text' : ''}>{group.failed} 次失败</span>
         {open ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
       </button>
       {open && (
         <>
-          <div className="tool-rows nowheel" ref={rows}>
+          <div className="tool-rows nowheel">
             {visible.map((step) => (
               <StepRow key={step.id} {...props} step={step} />
             ))}
@@ -268,8 +273,9 @@ function layout({ trace, selected, select }: Props, groups: GroupProps[], flow: 
   const columns = groups.map((data) => {
     const index = nodes.findIndex((n) => n.id === data.group.parentId)
     const parent = nodes[index]
+    const call = stages[index]?.call
     return {
-      data,
+      data: call ? { ...data, compactTitle: String(index + 1).padStart(2, '0') + ' · ' + call.label } : data,
       center: parent ? index * stride + width / 2 : span / 2,
       offsetX: parent ? parent.position.x - index * stride : 0,
       offsetY: parent?.position.y ?? 0,
@@ -279,8 +285,11 @@ function layout({ trace, selected, select }: Props, groups: GroupProps[], flow: 
   const total = columns.reduce((sum, col) => sum + col.width + gap, -gap)
   const center = columns.reduce((sum, col) => sum + col.center, 0) / columns.length
   let x = total > span ? (span - total) / 2 : Math.max(0, Math.min(span - total, center - total / 2))
-  for (const { data, width: columnWidth, offsetX, offsetY } of columns) {
+  // 多轮调用中有些阶段没有工具。保留这些空列，避免把工具移到其他轮次下方。
+  if (flow.calls.length) x = -Infinity
+  for (const { data, width: columnWidth, center, offsetX, offsetY } of columns) {
     const { group, display } = data
+    if (flow.calls.length) x = Math.max(x, center - columnWidth / 2)
     const count = group.tools.length
     const rows = Math.min(count, previewSize) + (count > previewSize ? 1 : 0)
     const height = display === 'closed' ? 60 : 42 + rows * 34
@@ -309,14 +318,35 @@ function layout({ trace, selected, select }: Props, groups: GroupProps[], flow: 
   return { nodes, edges }
 }
 
-function ZoomControls({ layoutKey, reset }: { layoutKey: string; reset: () => void }) {
-  const { zoomIn, zoomOut, fitView } = useReactFlow()
+function ZoomControls({ layoutKey, focus, reset }: { layoutKey: string; focus?: string; reset: () => void }) {
+  const { zoomIn, zoomOut, fitView, getNodes, getNodesBounds, getViewport } = useReactFlow()
   const { zoom } = useViewport()
-  const size = useStore((s) => s.width + 'x' + s.height)
+  const viewportWidth = useStore((s) => s.width)
+  const viewportHeight = useStore((s) => s.height)
+  const previous = useRef('')
   useEffect(() => {
-    const frame = requestAnimationFrame(() => void fitView(fit))
+    const frame = requestAnimationFrame(() => {
+      const key = layoutKey + ':' + viewportWidth + ':' + viewportHeight
+      const sameLayout = previous.current === key
+      previous.current = key
+      const nodes = getNodes()
+      if (!focus || getNodesBounds(nodes).width * 0.9 <= viewportWidth) {
+        if (!sameLayout) void fitView(fit)
+        return
+      }
+      // 长流程默认聚焦选中步骤，仍可手动适应全图。点击可见节点时保留用户的缩放和平移。
+      const target = nodes.find(n => n.id === focus)
+      if (!target) return
+      const { x, y, zoom } = getViewport()
+      const left = target.position.x * zoom + x
+      const top = target.position.y * zoom + y
+      if (sameLayout && left >= 0 && left + (target.width ?? 0) * zoom <= viewportWidth
+        && top >= 0 && top + (target.height ?? 0) * zoom <= viewportHeight) return
+      const nearby = nodes.filter(n => Math.abs(n.position.x - target.position.x) < viewportWidth / 2 - width / 2)
+      void fitView({ ...fit, nodes: nearby, minZoom: 0.9, maxZoom: 1 })
+    })
     return () => cancelAnimationFrame(frame)
-  }, [size, fitView, layoutKey])
+  }, [viewportWidth, viewportHeight, fitView, getNodes, getNodesBounds, getViewport, layoutKey, focus])
   return (
     <Panel position="bottom-left" className="zoom">
       <button title="缩小" aria-label="缩小" onClick={() => void zoomOut()}>
@@ -344,6 +374,9 @@ function Canvas({ groups, flow, positions, move, ...props }: Props & {
   const origin = useRef<Positions | null>(null)
   const [reset, setReset] = useState(0)
   const layoutKey = reset + nodes.map((n) => [n.id, n.width, n.height].join(':')).join('|')
+  const selected = props.selected
+  const focus = selected.kind === 'tool'
+    ? groups.find(({ group }) => group.tools.includes(selected))?.group.id : selected.id
   function onNodesChange(changes: NodeChange[]) {
     for (const change of changes) {
       if (change.type !== 'position' || !change.position || !ids.includes(change.id)) continue
@@ -378,7 +411,8 @@ function Canvas({ groups, flow, positions, move, ...props }: Props & {
       aria-label="执行流程画布"
     >
       <Background color="var(--dot)" gap={16} size={1.1} />
-      <ZoomControls layoutKey={layoutKey} reset={() => { move({}); setReset(n => n + 1) }} />
+      <ZoomControls layoutKey={layoutKey} focus={flow.calls.length ? focus : undefined}
+        reset={() => { move({}); setReset(n => n + 1) }} />
     </ReactFlow>
   )
 }
@@ -421,7 +455,7 @@ export default function FlowPanel({ flow, modes, change, ...props }: FlowProps) 
         </h2>
         {flow.current && (
           <button className={'flow-current ' + flow.current.activity}
-            title="跟随当前步骤" onClick={() => props.select('')} aria-live="polite">
+            title={`跟随当前步骤 · ${stepTitle(flow.current)}`} onClick={() => props.select('')} aria-live="polite">
             {flow.current.activity === 'live' ? '当前' : '待核实'} · {stepTitle(flow.current)}
           </button>
         )}

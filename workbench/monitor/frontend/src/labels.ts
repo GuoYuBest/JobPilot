@@ -125,7 +125,7 @@ export function stepTitle(step: Step) {
     case 'intent':
       return '意图识别'
     case 'agent':
-      return roleName(step.role)
+      return [roleName(step.role), step.call?.label].filter(Boolean).join(' · ')
     case 'tool':
       return toolLabel(step.toolName, step.toolAction) ?? toolType(step.toolType)
     case 'result':
@@ -136,7 +136,12 @@ export function toolList(steps: Step[]) {
   const actions = steps.filter((s) => s.kind === 'tool').flatMap((s) => stepTitle(s).split('、'))
   return [...new Set(actions)].join('、')
 }
-export function toolCaller(step: Step) {
+export function toolCaller(step: Step, trace?: Trace) {
+  if (step.agentCallId && step.parentId) {
+    const parent = trace?.steps.find(node => node.id === step.parentId)
+    if (parent?.call && parent.agentCallId === step.agentCallId && parent.role === step.role)
+      return stepTitle(parent)
+  }
   if (step.role) return roleName(step.role)
   return step.parentId === 'intent' ? '意图识别' : '调用方未记录'
 }
@@ -162,7 +167,8 @@ export function instanceLabel(step: Step) {
   }
 }
 export function callLabel(step: Step) {
-  return step.calledAt ? '已调用' : '未见调用记录'
+  if (step.calledAt) return '已调用'
+  return step.call ? '已记录，缺少开始时间' : '未见调用记录'
 }
 export function stepCaption(step: Step, trace: Trace) {
   switch (step.kind) {
@@ -171,6 +177,7 @@ export function stepCaption(step: Step, trace: Trace) {
     case 'intent':
       return (trace.intent ? intentName(trace.intent) : '意图未记录') + ' · 候选 ' + roleList(trace.candidateRoles)
     case 'agent': {
+      if (step.call) return step.call.result
       const call = callLabel(step)
       const instance = instanceLabel(step)
       if (!step.calledAt && instance && step.state === 'unknown') return instance + ' · ' + call

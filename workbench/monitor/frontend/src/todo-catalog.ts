@@ -125,7 +125,7 @@ export const projectTodos: Todo[] = [
     {
       id: 'stage-details', priority: 'P1', status: 'active',
       title: '从阶段展开 Agent、工具调用和节点详情',
-      note: '角色节点已关联阶段依据和工具分组，尚需区分同一角色在不同轮次的每次调用。',
+      note: '有编号的调用已按执行顺序分轮展示，工具和日志可双向定位。下一步完善单次调用的耗时、Token 和缓存明细。',
     },
     {
       id: 'todo-storage', priority: 'P1', status: 'open', stage: 'evaluation',

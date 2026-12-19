@@ -43,7 +43,7 @@ import {
 import type { Trace } from './trace'
 import { firstPass, rework, toolQuality } from './quality'
 
-export function CopyId({ id }: { id: string }) {
+export function CopyId({ id, label = '请求 ID' }: { id: string; label?: string }) {
   const [state, setState] = useState('')
   async function copy() {
     setState('复制中')
@@ -59,7 +59,7 @@ export function CopyId({ id }: { id: string }) {
     <button
       className="id-copy"
       title={id}
-      aria-label="复制请求 ID"
+      aria-label={'复制' + label}
       disabled={state === '复制中'}
       onClick={() => void copy()}
     >
@@ -225,6 +225,9 @@ export function Details({ trace, step, seeLogs, workflow, task }: {
   const sandbox = events.find((e) => e.sandbox)?.sandbox
   const tools = trace.steps.filter((s) => s.parentId === step.id)
   const failed = tools.filter((s) => s.state === 'failed').length
+  const status = step.activity === 'stale' ? '待核实'
+    : step.activity === 'live' ? stateText.running
+    : step.call?.result ?? (events.length ? stateText[step.state] : '计划参与')
   const subtitle =
     step.kind === 'agent'
       ? step.role
@@ -244,18 +247,24 @@ export function Details({ trace, step, seeLogs, workflow, task }: {
         </h2>
       </div>
       <div className="detail-body" key={step.id}>
-        <div className="node-identity">
+        <div className={'node-identity' + (step.call ? ' call-identity' : '')}>
           <StepIcon step={step} />
           <div>
             <h3>{stepTitle(step)}</h3>
             <small>{subtitle}</small>
           </div>
           <span className={'state ' + step.state}>
-            <StatusIcon state={step.state} />
-            {step.activity === 'stale' ? '待核实' : !events.length && !step.activity ? '计划参与' : stateText[step.state]}
+            <StatusIcon state={step.state} label={step.call ? status : undefined} />
+            {status}
           </span>
         </div>
         <dl>
+          {step.agentCallId && (
+            <>
+              <dt>角色调用 ID</dt>
+              <dd><CopyId id={step.agentCallId} label="角色调用 ID" /></dd>
+            </>
+          )}
           {step.kind === 'agent' && (
             <>
               <dt>实际调用</dt>
@@ -298,7 +307,7 @@ export function Details({ trace, step, seeLogs, workflow, task }: {
               <dt>调用编号</dt>
               <dd>{first.item_id ?? '—'}</dd>
               <dt>调用方</dt>
-              <dd>{toolCaller(step)}</dd>
+              <dd>{toolCaller(step, trace)}</dd>
               {last.exit_code != null && (
                 <>
                   <dt>退出码</dt>
@@ -414,7 +423,7 @@ export function Details({ trace, step, seeLogs, workflow, task }: {
           <button className="link" onClick={() => showPlan('plan-tasks')}>子任务与回执</button>
         </div>
       )}
-      <button className="related" onClick={seeLogs} disabled={!events.length}>
+      <button className="related" onClick={seeLogs} disabled={!events.length && !tools.length}>
         <FileText size={15} /> 查看相关日志 <ArrowDownToLine size={14} />
       </button>
     </section>

@@ -1,7 +1,7 @@
 import type { XYPosition } from '@xyflow/react'
 import { developmentProgress } from './development-progress.ts'
 import type { TaskView } from './task-api.ts'
-import type { AgentCall, Step, Trace } from './trace.ts'
+import { buildTraces, type AgentCall, type Step, type Trace } from './trace.ts'
 import type { StageKey, Workflow } from './workflow.ts'
 
 export type FlowStep = Step & { activity?: 'live' | 'stale' }
@@ -30,6 +30,7 @@ export function spaceColumns(ids: string[], positions: Positions, anchor?: strin
 
 export type ExecutionFlow = {
   stages: FlowStep[]
+  steps: Step[]
   calls: {
     id: string
     role: string
@@ -73,16 +74,33 @@ function stageKeys(step: Step): StageKey[] {
 
 // 阶段依据跟随选中的角色，不另画一条流程，也不据此授予执行权限。
 export function stepEvidence(step: Step, trace: Trace, workflow?: Workflow | null) {
+  // 流程快照只有最近一轮，不能用它覆盖历史调用的独立结果。
+  if (step.call) return []
   const keys = stageKeys(step)
   if (!keys.length) return []
   return developmentProgress(trace, workflow).filter(s => keys.includes(s.key) && s.label !== '未记录')
 }
 
-function currentId(trace: Trace, workflow?: Workflow, task?: TaskView) {
+function currentId(trace: Trace, calls: LinkedCall[], workflow?: Workflow, task?: TaskView) {
   if (trace.status || (trace.state !== 'running' && !trace.idleSince)) return
   if (task && task.status !== 'unconfirmed' && task.status !== 'ready') return
   if (task?.stop_reason && task.stop_reason !== 'unknown_result') return
   if (trace.events.at(-1)?.event === 'request.resumed') return 'request'
+  // 流程快照可能晚于事件。已落盘、已结束或前一轮的调用不能被角色级进度重新点亮。
+  if (calls.length) {
+    for (let i = trace.events.length - 1; i >= 0; i--) {
+      const row = trace.events[i]
+      if (row.event === 'request.resumed' || row.event === 'request.confirmed') return
+      if (row.event !== 'agent.started') continue
+      if (!row.agent_call_id) return
+      const call = calls.find(c => c.id === row.agent_call_id)
+      if (!call?.activity || call.run || call.activity.events.some(e =>
+        e.event.startsWith('chain.') || e.event === 'execution.report' || e.event === 'agent.defects' ||
+        e.event === 'execution.invalid')) return
+      return 'call-' + call.id
+    }
+    return
+  }
   const running = workflow?.stages.find(s => s.status === 'running')
   const active = workflow?.tasks?.find(t => t.status === 'running')
   const next = task?.tasks.find(t => t.id === task.task_id)
@@ -103,7 +121,89 @@ function currentId(trace: Trace, workflow?: Workflow, task?: TaskView) {
   }
 }
 
-// 角色节点按首次调用排列，同一角色重入时保留回向箭头。未调用的计划项不伪造事件和时间。
+type LinkedCall = ExecutionFlow['calls'][number]
+
+function callLabel(call: LinkedCall, task?: TaskView) {
+  const { run, receipts, activity } = call
+  if (!run || !task) return activity?.calledAt ? '实际调用' : '调用片段'
+  const prefix = run.task_id ? 'T' + run.task_id + ' · ' : ''
+  const round = receipts[0]?.round
+  const batch = round && round > 0 ? '第' + round + '轮' : ''
+  // 一批中可有多个开发和测试项。首次审查也可能在多次测试退回之后。
+  const prior = task.dispatch_runs.slice(0, task.dispatch_runs.indexOf(run))
+  switch (run.phase) {
+    case 'document': return '需求文档'
+    case 'breakdown': return '任务拆分'
+    case 'repair': return prefix + batch + '修复'
+    case 'review': {
+      const reviews = prior.filter(item => item.phase === 'review').length
+      return reviews ? '第' + reviews + '次复审' : '首次审查'
+    }
+    case 'task':
+      if (run.role !== 'test_engineer') return prefix + '首次开发'
+      return prefix + '独立测试'
+    case 'test':
+      return prefix + (prior.some(item => item.phase === 'test' && item.task_id === run.task_id)
+        ? batch + '复测' : '首测')
+  }
+}
+
+function callResult({ run, receipts, activity }: LinkedCall, task?: TaskView): {
+  state: Step['state']; result: string
+} {
+  if (activity?.state === 'failed') return { state: 'failed', result: '失败' }
+  if (receipts.some(row => row.kind === 'review') || activity?.events.some(e => e.event === 'agent.defects'))
+    return { state: 'blocked', result: '发现缺陷' }
+  if (activity?.state === 'blocked') return { state: 'blocked', result: '受阻' }
+  const reported = activity?.events.some(e => e.event === 'execution.report' && e.status === 'completed')
+  if (reported && !receipts.length) {
+    if (run?.phase === 'review' && task?.status === 'completed' && task.phase === 'delivery')
+      return { state: 'success', result: '审查通过' }
+    return { state: 'unknown', result: '角色报告完成' }
+  }
+  if (activity?.state === 'success')
+    return { state: 'success', result: reported ? '已签收' : '已答复' }
+  // 任务接口的回执正文没有状态字段，不能从文字、后续阶段或整个请求结果推断通过。
+  return { state: 'unknown', result: receipts.length ? '已存回执' : '未确认' }
+}
+
+function callStages(calls: LinkedCall[], trace: Trace, roles: Step[], task?: TaskView): FlowStep[] {
+  const byRole = new Set(calls.map(call => call.role))
+  const numbered: FlowStep[] = calls.map(call => {
+    const { state, result } = callResult(call, task)
+    const activity = call.activity
+    return {
+      ...activity, kind: 'agent', id: 'call-' + call.id, role: call.role,
+      agentCallId: call.id, call: { label: callLabel(call, task), result },
+      state, startedAt: activity?.startedAt ?? '', events: activity?.events ?? [],
+    }
+  })
+  // 同一请求可能从旧版本恢复。只聚合未编号的旧事件，不把准备、调度事件算作额外调用。
+  const legacyRoles = new Set(task?.dispatch_runs.filter(r => !r.agent_call_id).map(r => r.role))
+  for (const row of trace.events) {
+    if (row.agent_call_id || !row.role || row.stage === 'intent') continue
+    // 滚动窗口可能从旧调用中间开始，工具、用量和回执仍需独立的日志入口。
+    if (/^(turn|chain|model|tool|codex|gemma|stream)\./.test(row.event) ||
+      ['agent.started', 'agent.empty', 'agent.defects', 'execution.report', 'execution.invalid']
+        .includes(row.event)) legacyRoles.add(row.role)
+  }
+  const prior: FlowStep[] = []
+  if (legacyRoles.size) {
+    const legacy = buildTraces(trace.events.filter(row => !row.agent_call_id))[0]
+    for (const role of legacyRoles) {
+      const step = legacy?.steps.find(s => s.role === role && s.kind === 'agent')
+      prior.push({
+        kind: 'agent', role, id: 'agent-' + role, events: [], startedAt: '', ...step,
+        state: step?.state === 'running' ? 'unknown' : step?.state ?? 'unknown',
+        call: { label: '未分轮', result: '旧记录' },
+      })
+    }
+  }
+  const planned = roles.filter(s => s.role && !byRole.has(s.role) && !legacyRoles.has(s.role))
+  return [...prior, ...numbered, ...planned]
+}
+
+// 无编号请求沿用角色聚合和回向箭头；有编号时按实际调用拆分，未执行的角色保留计划位置。
 export function executionFlow(
   trace: Trace, snapshot?: Workflow | null, saved?: TaskView, connected = true,
 ): ExecutionFlow {
@@ -127,12 +227,13 @@ export function executionFlow(
     const id = 'agent-' + role
     return agents.get(id) ?? { kind: 'agent', id, role, state: 'unknown', events: [], startedAt: '' }
   })
+  const calls = linkCalls(trace, task)
   const orderedSteps = [
     ...steps.filter(s => s.kind === 'request' || s.kind === 'intent'),
-    ...orderedAgents,
+    ...(calls.length ? callStages(calls, trace, orderedAgents, task) : orderedAgents),
     ...steps.filter(s => (s.kind === 'agent' && !s.role) || s.kind === 'result'),
   ]
-  const id = connected ? currentId(trace, workflow, task) : undefined
+  const id = connected ? currentId(trace, calls, workflow, task) : undefined
   const stages: FlowStep[] = orderedSteps.map(step => {
     if (step.id === id && !['failed', 'blocked'].includes(step.state)) {
       return trace.idleSince
@@ -146,10 +247,22 @@ export function executionFlow(
   let previous: string | undefined
   for (const event of trace.events) {
     if (event.event !== 'agent.started' || !event.role) continue
+    if (event.agent_call_id && calls.length) {
+      previous = undefined
+      continue
+    }
     const target = 'agent-' + event.role
     if (previous && (rank.get(previous) ?? -1) > (rank.get(target) ?? Infinity))
       links.set(previous + ':' + target, { source: previous, target })
     previous = target
   }
-  return { stages, calls: linkCalls(trace, task), current: stages.find(s => s.activity), returns: [...links.values()] }
+  const owners = new Map(calls.flatMap(c => c.activity?.tools.map(t => [t.id, 'call-' + c.id] as const) ?? []))
+  const tools = trace.steps.filter(step => step.kind === 'tool').map(step => {
+    if (!calls.length) return step
+    const previous = step.parentId ?? (step.role ? 'agent-' + step.role : undefined)
+    const parentId = owners.get(step.id) ?? (!step.agentCallId && previous && rank.has(previous)
+      ? previous : undefined)
+    return { ...step, parentId, state: step.state === 'running' && parentId !== id ? 'unknown' as const : step.state }
+  })
+  return { stages, steps: [...stages, ...tools], calls, current: stages.find(s => s.activity), returns: [...links.values()] }
 }

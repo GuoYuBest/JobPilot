@@ -3,7 +3,7 @@ import { test, type TestContext } from 'node:test'
 import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
 import type { TaskView } from './task-api.ts'
-import { id, other, plan, timestamp, waiting } from './task-fixtures.ts'
+import { id, other, plan, repairHistory, timestamp, waiting } from './task-fixtures.ts'
 import type { Workflow } from './workflow.ts'
 
 const detail = '/api/tasks/' + id
@@ -352,6 +352,32 @@ test('独立提出的测试请求由测试角色执行，task 阶段显示为测
   })
   const record = panel().all('details')[1].one('table').all('tr')[1]
   assert.deepEqual(record.all('td').map(cell => cell.textContent), ['T2 · 测试', '测试工程师', 'fixture', 'low', '40', '1 / 2'])
+})
+
+test('仅快照也有分轮时间线，选中修复后日志增量与轮转不串到别的调用', async (t) => {
+  const { task, events } = repairHistory()
+  const { page, fire, pushEvents, posts } = await openTask(t, task)
+  const repairId = task.dispatch_runs[4].agent_call_id!
+  const button = () => page.all('button').find(node =>
+    node.attributes.get('class')?.startsWith('step-row') && node.textContent.includes('第1轮修复'))!
+  assert.match(page.textContent, /流程仅展示已保存的调用/)
+  assert.equal(page.all('button').filter(n => n.attributes.get('class')?.startsWith('step-row')).length, 10)
+  await fire(button())
+  assert.match(page.one('h3', '前端开发 · T2 · 第1轮修复').textContent, /第1轮修复/)
+  const logs = () => page.all('button').find(node => node.textContent.trim() === '查看相关日志')!
+  assert.ok(logs().attributes.has('disabled'))
+  await pushEvents(events)
+  assert.equal(button().attributes.get('aria-pressed'), 'true')
+  await fire(logs())
+  const table = page.all('table').find(node => node.attributes.get('class') === 'event-table')!
+  assert.equal(table.one('tbody').all('tr').length, 6)
+  await fire(page.one('button', 'tool.completed'))
+  assert.ok(page.one('pre').textContent.includes(repairId))
+  assert.ok(page.all('button').some(n => n.attributes.get('aria-label')?.includes(repairId) &&
+    n.attributes.get('aria-expanded') === 'true'))
+  await pushEvents(events.filter(e => e.agent_call_id !== repairId))
+  assert.match(page.textContent, /没有匹配的日志/)
+  assert.equal(posts.length, 0)
 })
 
 test('已知旧快照暂停重读，事件刷新也不重试，手动读取恢复后才允许操作', async (t) => {

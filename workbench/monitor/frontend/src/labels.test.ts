@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  callLabel,
   cliStatus,
   clockTime,
   entryName,
@@ -13,9 +14,10 @@ import {
   stepTitle,
   title,
   tokens,
+  toolCaller,
   toolList,
 } from './labels.ts'
-import { buildTraces, type LogEvent } from './trace.ts'
+import { buildTraces, type LogEvent, type Step } from './trace.ts'
 
 const event: LogEvent = {
   timestamp: '2026-01-01T11:12:13+08:00',
@@ -25,6 +27,38 @@ const event: LogEvent = {
   role: 'backend_developer',
   level: 'INFO',
 }
+
+test('角色按调用显示轮次及结果，仅快照也有记录，旧节点保留原状', () => {
+  const [trace] = buildTraces([event])
+  const legacy = trace.steps[0]
+  const repair = {
+    ...legacy, id: 'repair', agentCallId: 'b'.repeat(32), events: [], startedAt: '',
+    call: { label: 'T2 · 第1轮修复', result: '已存回执' },
+  }
+  assert.equal(stepTitle(legacy), '后端开发')
+  assert.equal(callLabel(legacy), '未见调用记录')
+  assert.equal(stepTitle(repair), '后端开发 · T2 · 第1轮修复')
+  assert.equal(stepCaption(repair, trace), '已存回执')
+  assert.equal(callLabel(repair), '已记录，缺少开始时间')
+  assert.equal(callLabel({ ...repair, calledAt: event.timestamp }), '已调用')
+})
+
+test('工具按父节点和调用编号显示所属轮次，冲突时不借用其他同角色的标签', () => {
+  const [trace] = buildTraces([event])
+  const steps = ['首测', '第1轮复测'].map((label, index) => ({
+    ...trace.steps[0], id: 'test-' + index, role: 'test_engineer', agentCallId: String(index).repeat(32),
+    call: { label: 'T3 · ' + label, result: index ? '已签收' : '发现缺陷' },
+  }))
+  const tool: Step = {
+    ...steps[1], kind: 'tool', call: undefined, parentId: steps[1].id, toolName: 'pytest',
+  }
+  const linked = { ...trace, steps: [...steps, tool] }
+  assert.equal(toolCaller(tool, linked), '测试工程师 · T3 · 第1轮复测')
+  assert.equal(stepTitle(tool), 'pytest')
+  assert.equal(toolCaller({ ...tool, parentId: steps[0].id }, linked), '测试工程师')
+  assert.equal(toolCaller({ ...tool, agentCallId: undefined }, linked), '测试工程师')
+  assert.equal(toolCaller({ ...tool, role: event.role }, linked), '后端开发')
+})
 
 test('分别展示实例创建、CLI 本轮状态和请求状态', () => {
   const events = ['agent.created', 'codex.requested', 'codex.started', 'turn.completed', 'codex.failed'].map(

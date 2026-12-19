@@ -49,6 +49,7 @@ export type Step = Timeline & {
   role?: string
   parentId?: string
   agentCallId?: string
+  call?: { label: string; result: string }
   calledAt?: string
   toolName?: string
   toolAction?: string
@@ -308,6 +309,14 @@ function buildSteps(trace: Trace, now: number) {
   }
 }
 
+// 仅剩任务快照时提供空事件窗口。不能把已保存的调用合成为日志或当前进度。
+export function emptyTrace(id: string): Trace {
+  return {
+    id, events: [], startedAt: '', state: 'unknown', roles: [], candidateRoles: [],
+    calledRoles: [], steps: [], calls: [], toolCount: 0, failedTools: 0,
+  }
+}
+
 function summarize(id: string, events: LogEvent[], now: number): Trace {
   const start = events.find((row) => row.event === 'request.started')
   // 暂停和恢复共用编号。只有最近一次调用的结束事件能说明当前分派结果。
@@ -344,17 +353,11 @@ function summarize(id: string, events: LogEvent[], now: number): Trace {
   const age = now - Date.parse(last.timestamp)
   const isLive = active && !status && age >= 0 && age < IDLE_MS
   const trace: Trace = {
-    id,
+    ...emptyTrace(id),
     events,
     startedAt: (start ?? events[0]!).timestamp,
     state: status || end ? outcome(status) : isLive ? 'running' : 'unknown',
     roles: [...new Set(events.flatMap((row) => (row.role ? [row.role] : [])))],
-    candidateRoles: [],
-    calledRoles: [],
-    steps: [],
-    calls: [],
-    toolCount: 0,
-    failedTools: 0,
   }
   if (!status && !end && age >= IDLE_MS) trace.idleSince = last.timestamp
   if (start?.entry) trace.entry = start.entry

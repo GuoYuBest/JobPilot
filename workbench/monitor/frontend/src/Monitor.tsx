@@ -27,7 +27,7 @@ import { readTaskIds, readTaskSummaries, type TaskView } from './task-api'
 import { TaskPanel, useTaskSnapshot } from './TaskPanel'
 import { TodoList } from './TodoList'
 import { revealFromLog, type GroupModes } from './tool-groups'
-import type { Trace } from './trace'
+import { emptyTrace, type Trace } from './trace'
 import { useEvents } from './use-events'
 import { useTaskRead } from './use-task-read'
 import type { Workflow } from './workflow'
@@ -62,6 +62,7 @@ function RequestContent({ id, connection, hidden, pin, indexNotice, ...props }: 
   const { trace, hasTask, workflow } = props
   const snapshot = useTaskSnapshot(id, connection, hidden || !hasTask, trace, workflow)
   const task = hasTask ? snapshot.data : undefined
+  const flowTrace = trace ?? (task?.dispatch_runs.some(run => run.agent_call_id) ? emptyTrace(id) : undefined)
   const connected = connection === 'connected' && (!hasTask || !snapshot.failed)
   let readNotice = indexNotice
   if (hasTask) {
@@ -74,10 +75,10 @@ function RequestContent({ id, connection, hidden, pin, indexNotice, ...props }: 
   })
   return <>
     {hasTask && <TaskPanel id={id} connection={connection} trace={trace} pin={pin} snapshot={snapshot}>
-      {!trace && plan}
+      {!flowTrace && plan}
     </TaskPanel>}
-    {trace ? <RequestView {...props}
-      trace={task?.summary ? { ...trace, originalSummary: task.summary } : trace}
+    {flowTrace ? <RequestView {...props}
+      trace={task?.summary ? { ...flowTrace, originalSummary: task.summary } : flowTrace}
       pin={pin} task={task} connected={connected}>
       {plan}
     </RequestView> :
@@ -93,12 +94,13 @@ function RequestView({ trace, traces, workflow, task, connected, pin, children }
   const [filters, setFilters] = useState(allLogs)
   const [expanded, setExpanded] = useState(false)
   const flow = executionFlow(trace, workflow, task, connected)
-  const selected = flow.stages.find(s => s.id === active)
-    ?? trace.steps.find(s => s.id === active)
+  const view = { ...trace, steps: flow.steps }
+  const hasEvents = trace.events.length > 0
+  const selected = flow.steps.find(s => s.id === active)
     ?? flow.current
-    ?? flow.stages.find(s => s.calledAt)
+    ?? flow.stages.find(s => s.calledAt || s.agentCallId)
     ?? flow.stages.find(s => s.kind === 'intent')
-    ?? trace.steps[0]
+    ?? flow.steps[0]
   const failure = trace.events.find(e => [
     'agent.plan.failed', 'request.tracking.failed', 'request.failed', 'request.blocked', 'router.failed',
   ].includes(e.event))
@@ -118,29 +120,30 @@ function RequestView({ trace, traces, workflow, task, connected, pin, children }
   }, [])
   return (
     <>
-      <RequestOverview trace={trace} />
+      {hasEvents ? <RequestOverview trace={trace} /> :
+        <div className="notice">当前日志窗口没有此任务的事件，流程仅展示已保存的调用和计划。</div>}
       {failure && <div className="notice" role="status">{failure.message}</div>}
       {workflow === null && <div className="notice" role="status">流程数据无效，当前仅显示可核对的记录。</div>}
-      <Metrics trace={trace} onErrors={() => showLogs({ level: 'errors', query: '' })} />
-      <Quality key={trace.id} trace={trace} traces={traces} />
+      {hasEvents && <Metrics trace={trace} onErrors={() => showLogs({ level: 'errors', query: '' })} />}
+      {hasEvents && <Quality key={trace.id} trace={trace} traces={traces} />}
       <div className="workspace">
         <FlowPanel
           flow={flow}
-          trace={trace}
+          trace={view}
           selected={selected}
           select={select}
           modes={modes}
           change={(id, mode) => setModes((current) => ({ ...current, [id]: mode }))}
         />
-        <Details workflow={workflow} task={task} trace={trace} step={selected}
+        <Details workflow={workflow} task={task} trace={view} step={selected}
           seeLogs={() => showLogs({ ...allLogs, scope: selected.id })} />
       </div>
       <section className="panel plan-details" aria-label={task ? '任务明细' : '计划摘要'}
         onFocus={pin} onPointerDown={pin}>
         {children}
       </section>
-      <LogPanel
-        trace={trace}
+      {hasEvents && <LogPanel
+        trace={view}
         filters={filters}
         setFilters={setFilters}
         select={(step) => {
@@ -149,7 +152,7 @@ function RequestView({ trace, traces, workflow, task, connected, pin, children }
         }}
         expanded={expanded}
         setExpanded={setExpanded}
-      />
+      />}
     </>
   )
 }

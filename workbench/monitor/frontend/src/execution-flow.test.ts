@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { executionFlow, spaceColumns, stepEvidence, stride } from './execution-flow.ts'
-import { id, other, plan } from './task-fixtures.ts'
-import { buildTraces, type LogEvent } from './trace.ts'
+import { id, other, plan, repairHistory } from './task-fixtures.ts'
+import { buildTraces, emptyTrace, type LogEvent } from './trace.ts'
 import type { Workflow } from './workflow.ts'
 
 const now = Date.parse('2026-01-01T01:00:00Z')
@@ -58,6 +58,116 @@ test('按同请求的调用编号关联返修和回执，日志截断、旧记�
   assert.equal(executionFlow(trace, workflow, { ...task, request_id: other }).calls[0].run, undefined)
   const [conflict] = buildTraces([start, { ...testCall, agent_call_id: other }], now)
   assert.equal(executionFlow(conflict, workflow, task).calls[1].activity, undefined)
+})
+
+test('按真实顺序拆分两轮返修，工具、用量、回执和角色证据不跨轮', () => {
+  const { task, events } = repairHistory()
+  const [trace] = buildTraces(events)
+  const before = JSON.stringify(trace)
+  const flow = executionFlow(trace, workflow, task)
+  const calls = flow.stages.filter(s => s.kind === 'agent')
+  assert.deepEqual(calls.map(s => s.call?.label), [
+    '需求文档', '任务拆分', 'T2 · 首次开发', 'T1 · 首测', 'T2 · 第1轮修复',
+    'T1 · 第1轮复测', '首次审查', 'T2 · 第2轮修复', 'T1 · 第2轮复测', '第1次复审',
+  ])
+  assert.deepEqual(calls.map(s => s.state), ['unknown', 'unknown', 'success', 'blocked', 'success',
+    'success', 'blocked', 'success', 'success', 'success'])
+  assert.equal(flow.current, undefined)
+  assert.equal(flow.returns.length, 0)
+  assert.equal(new Set(calls.map(s => s.id)).size, calls.length)
+  assert.equal(flow.steps.filter(s => s.kind === 'tool').length, trace.toolCount)
+  for (const [i, step] of calls.entries()) {
+    const run = task.dispatch_runs[i]
+    assert.equal(step.agentCallId, run.agent_call_id)
+    assert.equal(step.inputTokens, 101 + i)
+    assert.equal(step.elapsedMs, 1001 + i)
+    assert.deepEqual(stepEvidence(step, trace, workflow), [])
+    const tools = flow.steps.filter(s => s.parentId === step.id)
+    assert.equal(tools.length, run.task_id ? 1 : 0)
+    assert.ok(tools.every(t => t.agentCallId === step.agentCallId))
+  }
+  assert.equal(JSON.stringify(trace), before)
+  const archived = executionFlow(emptyTrace(id), undefined, task)
+  assert.deepEqual(archived.stages.map(s => s.id), calls.map(s => s.id))
+  assert.ok(archived.stages.every(s => !s.events.length && !s.calledAt && s.elapsedMs === undefined))
+  assert.equal(archived.stages[2].call?.result, '已存回执')
+  assert.equal(archived.stages[2].state, 'unknown')
+})
+
+test('已保存的旧调用不被滞后流程点亮，实时节点跨签收保持标识且未签收不判成功', () => {
+  const { task, events } = repairHistory()
+  const repair = task.dispatch_runs[4]
+  const start = events.findIndex(e => e.agent_call_id === repair.agent_call_id)
+  const pending = { ...task, status: 'unconfirmed' as const, dispatch_runs: task.dispatch_runs.slice(0, 4),
+    receipts: task.receipts.slice(0, 2), task_id: 2, phase: 'task' as const }
+  const [live] = buildTraces(events.slice(0, start + 2), Date.parse(events[start + 1].timestamp))
+  const flow = executionFlow(live, workflow, pending)
+  assert.equal(flow.current?.agentCallId, repair.agent_call_id)
+  assert.equal(flow.stages.filter(s => s.activity).length, 1)
+  assert.equal(executionFlow(live, workflow, pending, false).current, undefined)
+  const [ended] = buildTraces(events.slice(0, start + 6), Date.parse(events[start + 5].timestamp))
+  const stale = executionFlow(ended, workflow, pending)
+  assert.equal(stale.current, undefined)
+  assert.equal(stale.stages.find(s => s.id === flow.current?.id)?.call?.result, '角色报告完成')
+  assert.equal(executionFlow(ended, workflow, task).stages.find(s => s.id === flow.current?.id)?.state, 'success')
+})
+
+test('同角色多任务首测与首次开发分别按原编号判断，不能把第一次执行标成复测', () => {
+  const { task } = repairHistory()
+  task.tasks.push({ ...task.tasks[0], id: 3 }, { ...task.tasks[1], id: 4 })
+  task.dispatch_runs[5].task_id = 3
+  task.dispatch_runs[4].phase = 'task'
+  task.dispatch_runs[4].task_id = 4
+  task.receipts[3].task_id = 3
+  task.receipts[2] = { ...task.receipts[2], kind: 'development', task_id: 4, round: 0 }
+  const flow = executionFlow(emptyTrace(id), undefined, task)
+  assert.equal(flow.stages[4].call?.label, 'T4 · 首次开发')
+  assert.equal(flow.stages[5].call?.label, 'T3 · 首测')
+})
+
+test('历史混合记录的未编号调用独立汇总，纯日志只展示可确认的调用与工具', () => {
+  const { task, events } = repairHistory()
+  const first = task.dispatch_runs[2]
+  const old = first.agent_call_id
+  delete first.agent_call_id
+  delete task.receipts[0].agent_call_id
+  const [trace] = buildTraces(events.map(row => row.agent_call_id === old
+    ? { ...row, agent_call_id: undefined } : row))
+  const flow = executionFlow(trace, undefined, task)
+  const devs = flow.stages.filter(step => step.role === first.role)
+  assert.deepEqual(devs.map(node => node.inputTokens), [103, 105, 108])
+  assert.equal(devs[0].call?.label, '未分轮')
+  assert.equal(flow.steps.filter(step => step.parentId === devs[0].id).length, 1)
+  const logs = executionFlow(trace)
+  assert.equal(logs.stages.filter(node => node.kind === 'agent').length, 10)
+  assert.ok(logs.stages.every(node => !node.call?.label.includes('修复')))
+  const [partial] = buildTraces(events.filter(row => row.event.startsWith('tool.')))
+  const tools = executionFlow(partial)
+  assert.ok(tools.stages.every(node => node.call?.label === '调用片段' && !node.calledAt))
+  assert.equal(tools.steps.filter(step => step.kind === 'tool' && step.parentId).length, 6)
+})
+
+test('截断旧调用开头后，同角色新调用不能挤掉旧工具、用量或回执的日志入口', () => {
+  const { task, events } = repairHistory()
+  const old = task.dispatch_runs[2].agent_call_id
+  const repair = task.dispatch_runs[4].agent_call_id
+  const tail = events.filter(e => e.agent_call_id === old && e.event !== 'agent.started')
+    .map(e => ({ ...e, agent_call_id: undefined }))
+  const next = events.filter(e => e.agent_call_id === repair)
+  for (const prior of [tail, tail.slice(0, 2), tail.slice(2)]) {
+    const [trace] = buildTraces([...prior, ...next])
+    const flow = executionFlow(trace)
+    assert.deepEqual(flow.stages.map(s => s.inputTokens), [prior.length === 2 ? undefined : 103, 105])
+    const [legacy, current] = flow.stages
+    assert.equal(legacy.calledAt, undefined)
+    assert.equal(legacy.call?.label, '未分轮')
+    assert.equal(current.agentCallId, repair)
+    const owned = flow.steps.filter(s => s.id === legacy.id || s.parentId === legacy.id)
+    assert.ok(prior.every(e => owned.some(step => step.events.includes(e))))
+    assert.ok(next.every(e => owned.every(step => !step.events.includes(e))))
+  }
+  const [created] = buildTraces([event('agent.created', dev.role), event('agent.reused', dev.role), ...next])
+  assert.equal(executionFlow(created).stages.length, 1)
 })
 
 test('同角色返工保留首次顺序和回向关系，当前高亮随本轮实际调用转移', () => {
