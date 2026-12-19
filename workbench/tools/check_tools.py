@@ -18,6 +18,7 @@ from .tool_scope import (
     require_repository,
     require_source,
 )
+from .type_cache import cache_options
 
 _MAX_OUTPUT = 512 * 1024
 _TEST = re.compile(r"tests/(?:[a-zA-Z_]\w*/)*test_\w+\.py(?:::[a-zA-Z_]\w*){0,2}", re.ASCII)
@@ -320,6 +321,8 @@ def run_tests(root: Path, path: str | list[str]) -> str:
 
 def _check_source(root: Path, path: str | list[str], *args: str) -> str:
     targets = _resolve_targets(root, path, is_test=False)
+    if args[0] == "mypy":
+        args = (*args, *cache_options(root))
     code, output = _python(root, *args, "--", *targets)
     if code:
         locations = []
@@ -340,7 +343,7 @@ def run_lint(root: Path, path: str | list[str]) -> str:
 
 def type_check(root: Path, path: str | list[str]) -> str:
     """使用当前项目的 mypy 配置一次检查指定文件。"""
-    return _check_source(root, path, "mypy", "--no-incremental", f"--cache-dir={os.devnull}")
+    return _check_source(root, path, "mypy")
 
 
 def verify_python(root: Path, path: str | list[str], tests: str | list[str]) -> str:

@@ -36,9 +36,11 @@ from .tool_scope import (
     list_sources,
     normalize_path,
     read_text,
+    require_repository,
     source_scope,
 )
 from .tool_scope import redact_source as redact_source
+from .type_cache import select_cache
 
 
 def search_code(
@@ -49,14 +51,15 @@ def search_code(
     symbol: bool = False,
     paired: bool = False,
     whole_word: bool = False,
+    auto_read: bool = False,
 ) -> str:
     """在相同授权范围内选择文本检索或单个 Python 符号的组合检索。"""
     if symbol:
-        if not isinstance(query, str) or context_lines != 0 or paired or whole_word:
+        if not isinstance(query, str) or context_lines != 0 or paired or whole_word or auto_read:
             raise ToolError("invalid_arguments")
         return symbol_context.search_symbol_context(root, query, path)
     text = redact_source(
-        source_tools.search_code(root, query, path, context_lines, paired, whole_word)
+        source_tools.search_code(root, query, path, context_lines, paired, whole_word, auto_read)
     )
     limit = get_text_limit("search_code")
     if len(text) > limit or text.endswith("… [truncated]"):
@@ -68,6 +71,7 @@ def search_code(
 _LITERAL_SEARCH = (
     "最多8词并集，path 最多8个文件/目录/glob。paired=true 按等长 query/path 数组逐对搜，"
     "whole_word=true 限完整词。邻行0至5，命中:邻行-。uv.lock 仅查包版本。"
+    "单个字符串可用 auto_read=true 展开唯一定义或唯一命中，勿配邻行或 symbol。"
 )
 # 宿主先按权限过滤。CLI 可能按工具名重新排序，首屏工具由 _SHARED 决定。
 _TOOLS: dict[Callable[..., str], str] = {
@@ -271,6 +275,10 @@ def _validate(name: str, arguments: object, can_write: bool) -> dict[str, Any]:
             not isinstance(values["query"], list)
             or not isinstance(values["path"], list)
             or len(values["query"]) != len(values["path"])
+        ):
+            raise ToolError("invalid_arguments")
+        if values.get("auto_read") and (
+            not isinstance(values["query"], str) or values["context_lines"] or values.get("symbol")
         ):
             raise ToolError("invalid_arguments")
         if name == "inspect_code" and len(values["items"]) > 7:
@@ -514,7 +522,8 @@ def _run_jobs(root: Path, verify: bool, jobs: list[dict[str, Any]]) -> list[dict
         if verify:
             if len(jobs) != 1 or not is_verification(jobs[0]["name"]):
                 raise ValueError("验证必须独立执行")
-            return [{"reply": _execute(root, True, jobs[0]["name"], jobs[0]["arguments"])}]
+            with select_cache(jobs[0].get("type_cache")):
+                return [{"reply": _execute(root, True, jobs[0]["name"], jobs[0]["arguments"])}]
         return _run_reads(root, jobs)
 
 
@@ -771,8 +780,25 @@ def _run_check(executable: str, root: Path, name: str, args: dict[str, Any]) -> 
         job["preflight"] = True
     start = perf_counter()
     try:
-        reply: _Reply = _sandbox(executable, root, name != "verify_python", [job])[0]["reply"]
-        return reply
+        cache = tool_cache.current_cache() if name == "type_check" else None
+        if cache is not None:
+            try:
+                require_repository(root)
+            except (OSError, ToolError):
+                cache = None
+        with cache.type_cache.use(root) if cache is not None else nullcontext() as identifier:
+            if identifier:
+                job["type_cache"] = identifier
+            reply: _Reply = _sandbox(executable, root, name != "verify_python", [job])[0]["reply"]
+            if identifier and cache is not None:
+                body = decode_reply(name, reply)
+                if body.status == "ok" and not body.truncated:
+                    paths = args["path"]
+                    paths = [paths] if isinstance(paths, str) else paths
+                    expected = dict.fromkeys(normalize_path(root, path) for path in paths)
+                    if body.text == f"mypy OK: {', '.join(expected)}":
+                        cache.type_cache.confirm()
+            return reply
     finally:
         tool_cache.record_timing(name, (perf_counter() - start) * 1000)
 

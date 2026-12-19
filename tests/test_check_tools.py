@@ -1,12 +1,20 @@
 """标准验证命令只用临时 Git 副本或假执行器，不接收任意选项。"""
 
+import os
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
+from librt.internal import cache_version
+from mypy.cache import CACHE_VERSION
+from mypy.util import hash_digest
 
+from workbench.tools import agent_tools, tool_cache
 from workbench.tools import check_tools as tools
 from workbench.tools.tool_scope import ToolError
 
@@ -258,3 +266,76 @@ def test_python_checks_retain_first_failure_and_remaining_steps(
     assert detail.count("完成") == count
     assert detail.count("失败") == 1 and detail.count("未执行") == 3 - count
     assert "backend/first.py:1 F401" in detail
+
+
+@pytest.mark.parametrize("change", ["clean", "dependency", "config", "stamp", "failure", "wrong"])
+def test_type_cache_rechecks_modules_and_never_shares_results(project: Path, change: str) -> None:
+    target = "tests/test_sample.py"
+    dependency = project / "inputs.py"
+    dependency.write_bytes(b"value = 1")
+    observed: list[tuple[str, ...]] = []
+    folders: list[Path] = []
+
+    def run(root: Path, *args: str) -> tuple[int, str]:
+        observed.append(args)
+        if "--incremental" in args:
+            directory = Path(args[3].removeprefix("--cache-dir="))
+            assert directory.parent == project / ".mypy_cache"
+            folders.append(directory)
+            version = directory / "3.12"
+            if not version.exists():
+                version.mkdir()
+                with closing(sqlite3.connect(version / "cache.db")) as db:
+                    db.execute("CREATE TABLE files2 (path TEXT, data BLOB)")
+                    db.execute(
+                        "INSERT INTO files2 VALUES ('inputs.meta.ff', ?)",
+                        (bytes([cache_version(), CACHE_VERSION]),),
+                    )
+                    db.commit()
+        return (1, "") if change == "failure" and len(observed) == 1 else (0, "")
+
+    def sandbox(
+        exe: str, root: Path, verify: bool, jobs: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        assert verify and len(jobs) == 1 and jobs[0]["arguments"] == {"path": target}
+        replies = agent_tools._run_jobs(root, verify, jobs)
+        if change == "wrong" and len(observed) == 1:
+            replies[0]["reply"] = agent_tools._result("mypy OK: wrong.py")
+        return replies
+
+    def verify() -> bool:
+        reply = agent_tools.call_tool("codex", project, True, "type_check", {"path": target})
+        return bool(reply["success"])
+
+    with (
+        patch.object(agent_tools, "_sandbox", side_effect=sandbox),
+        patch.object(tools, "_python", side_effect=run),
+        patch("mypy.cache.CacheMeta") as cache,
+    ):
+        module = cache.read.return_value
+        module.path = dependency.name
+        module.size = dependency.stat().st_size
+        module.hash = hash_digest(dependency.read_bytes())
+        with tool_cache.tool_session():
+            assert verify() == (change != "failure")
+            if change == "dependency":
+                info = dependency.stat()
+                dependency.write_bytes(b"value = 2")
+                os.utime(dependency, ns=(info.st_atime_ns, info.st_mtime_ns))
+            elif change == "config":
+                (project / "pyproject.toml").write_text("[tool.mypy]\nstrict=true\n")
+            elif change == "stamp":
+                (folders[0] / "3.12/cache.db").write_bytes(b"tampered")
+            assert verify()
+            assert ("--incremental" in observed[1]) == (change == "clean")
+            if change == "clean":
+                assert folders[0] == folders[1]
+            if change in ("failure", "config", "stamp", "wrong"):
+                cache.read.assert_not_called()
+        assert not folders[0].exists()
+        with tool_cache.tool_session():
+            assert verify()
+            assert folders[-1] != folders[0]
+        assert not folders[-1].exists()
+        assert verify()
+        assert len(observed) == 4 and "--no-incremental" in observed[-1]

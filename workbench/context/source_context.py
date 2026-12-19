@@ -16,10 +16,19 @@ from workbench.retrieval.code_search import (
     covered_definitions,
     current_source_plan,
 )
+from workbench.retrieval.index import _is_test
 from workbench.retrieval.project_ranking import _NEGATIVE, _scope
+from workbench.retrieval.query import SOURCE_PATH
 from workbench.tools.agent_tools import redact_source
+from workbench.tools.execution_evidence import VerificationEvidence
 from workbench.tools.file_snapshot import read_snapshot
-from workbench.tools.retrieval_scope import _public_task, discover_code
+from workbench.tools.retrieval_scope import (
+    _public_task,
+    discover_code,
+    has_public_paths,
+    is_public_source,
+    resolve_discovery_query,
+)
 from workbench.tools.source_tools import _headings
 from workbench.tools.tool_plan import PLAN_LIMIT, plan_reads, preferred_symbols
 from workbench.tools.tool_scope import (
@@ -32,6 +41,7 @@ from workbench.tools.tool_scope import (
 )
 
 _LIMIT = 1800
+_CHANGE_READ_LIMIT = 4
 _DOC_ACTION = r"(?:核对|查阅|读取|查看|更新|维护|参考|检查)\s*"
 _MODULE_DOC = r"(?:相关|同|本|所在|目标)(?:模块|目录)的?\s*README\.md"
 _NOTICE = (
@@ -45,6 +55,68 @@ _ROLE_FOCUS = {
     Role.TEST_ENGINEER: "对照改动和验收条件核实用例，独立实测。",
     Role.CODE_REVIEWER: "独立审查实际差异、受影响的接口与调用。",
 }
+
+
+def can_plan_reads(root: Path, items: tuple[str, ...] = ()) -> bool:
+    """不使用交接和对话历史推断范围。预检索未启用或点名路径存疑时不自动调度。"""
+    ranking = _scope.get()
+    if ranking is None or ranking.mode not in ("static", "gemma_code"):
+        return False
+    try:
+        with source_scope():
+            text = ranking.text
+            tests: set[str] = set()
+            if items and _public_task.get() is None:
+                # 静态索引不含尚未跟踪的用例。只对本轮确实要读的同名测试改用工具清单核验。
+                text = text.replace("\\", "/")
+                named = SOURCE_PATH.findall(text)
+                if len(named) > 4:
+                    return False
+                tests = set(named).intersection(item.partition(":")[0] for item in items)
+                tests = {p for p in tests if _is_test(p) and is_public_source(p)}
+                if tests:
+                    text = SOURCE_PATH.sub(lambda m: " " if m[0] in tests else m[0], text)
+            query = resolve_discovery_query(root, text)
+            if query is None:
+                return False
+            for path in tests:
+                require_source(root, path)
+            return not query[1] or has_public_paths(root, query[1])
+    except (OSError, UnicodeError, ToolError):
+        return False
+
+
+def plan_change_reads(
+    proofs: tuple[VerificationEvidence, ...], role: Role | None, phase: str | None
+) -> tuple[str, ...]:
+    """仅从宿主确认的本轮变更选段。旧行号仅供定位，工具须按当前副本重新核实。"""
+    if not (
+        (role is Role.TEST_ENGINEER and phase == "test")
+        or (role is Role.CODE_REVIEWER and phase == "review")
+    ):
+        return ()
+    # 多个开发项可能返修同一文件，计划顺序不能证明哪一个区间更新。
+    selections: dict[str, tuple[str, ...]] = {}
+    for proof in proofs:
+        # 前端没有 pytest 动作。这里只判断变更来源，不代替后端和独测的实测门槛。
+        if not proof.is_confirmed or proof.failed or not proof.diff_read:
+            return ()
+        for path in proof.changed_paths:
+            if is_public_source(path):
+                hunks = tuple(h for h in proof.head_hunks if h.startswith(path + ":"))
+                if selections.setdefault(path, hunks) != hunks:
+                    selections[path] = ()
+    tests: list[str] = []
+    sources: list[str] = []
+    for path, hunks in selections.items():
+        if _is_test(path):
+            # 新增测试未被 Git 跟踪时没有 HEAD 区间，按已确认的原路径选取。
+            tests.extend(hunks or (path,))
+        else:
+            sources.extend(hunks)
+    first, second = (tests, sources) if role is Role.TEST_ENGINEER else (sources, tests)
+    # 先保证两类各有一项，再按角色顺序分配余量。
+    return tuple((first[:1] + second[:1] + first[1:] + second[1:])[:_CHANGE_READ_LIMIT])
 
 
 def _module_outline(root: Path, verified: set[str]) -> str:

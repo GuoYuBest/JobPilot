@@ -4,12 +4,119 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from workbench.agents import Role
-from workbench.context.source_context import build_source_context
+from workbench.context.source_context import build_source_context, can_plan_reads, plan_change_reads
 from workbench.retrieval import index
 from workbench.retrieval.code_index import parse_symbols
 from workbench.retrieval.project_ranking import _scope, retrieval_session
 from workbench.tools import agent_tools, retrieval_scope, tool_cache
+from workbench.tools.execution_evidence import VerificationEvidence
+from workbench.tools.source_tools import read_batch
+from workbench.tools.tool_scope import ToolError
+
+
+def test_change_reads_require_current_authorized_task_and_public_path(tmp_path: Path) -> None:
+    path = "workbench/context/cards.py"
+    file = tmp_path / path
+    file.parent.mkdir(parents=True)
+    file.write_text("class Card: pass\n", encoding="utf8")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    request = f"修改 {path}，核对 Card"
+    with retrieval_session(request, "static"):
+        assert not can_plan_reads(tmp_path)
+        subprocess.run(["git", "add", "--", path], cwd=tmp_path, check=True)
+        assert can_plan_reads(tmp_path)
+        assert not can_plan_reads(tmp_path / "other")
+    assert not can_plan_reads(tmp_path)
+    with retrieval_session(request, "rules"):
+        assert not can_plan_reads(tmp_path)
+    for extra in ("，禁止读测试", "，只给路径", "。以下是示例", "，切勿再看代码"):
+        with retrieval_session(request + extra, "static"):
+            assert not can_plan_reads(tmp_path)
+    with retrieval_session("核对 Card 的用例", "static"):
+        assert can_plan_reads(tmp_path)
+    requirement = "修改 Card，标识只接受正整数并能往返。"
+    prompt = f"{requirement} 生产修改仅限 {path}。不得改已有测试。"
+    with retrieval_session(prompt, "static"):
+        assert not can_plan_reads(tmp_path)
+        for root, text, expected in (
+            (tmp_path, prompt, True),
+            (tmp_path.parent, prompt, False),
+            (tmp_path, prompt + " 补充", False),
+        ):
+            with retrieval_scope.public_task_scope(root, text, requirement, (path,)):
+                assert can_plan_reads(tmp_path) is expected
+
+
+def test_change_reads_use_current_untracked_test_and_targeted_hunk(tmp_path: Path) -> None:
+    path = "workbench/context/cards.py"
+    test = "tests/test_cards.py"
+    for name, body in ((path, "class Card:\n    size = 10\n"), (test, "def test_new(): pass")):
+        file = tmp_path / name
+        file.parent.mkdir(parents=True)
+        file.write_text(body, encoding="utf8")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "--", path], cwd=tmp_path, check=True)
+    hunk = path + ":2-2"
+    proof = VerificationEvidence(
+        changes=1,
+        diff_read=True,
+        changed_paths=(path, test, "tests/README.md", "tests/test_hidden_cards.py"),
+        head_hunks=(hunk, "tests/README.md:1-2"),
+        tests_passed=1,
+        verified_targets=(test,),
+    )
+    proofs = (proof, proof)
+    items = plan_change_reads(proofs, Role.TEST_ENGINEER, "test")
+    assert items == (test, hunk)
+    assert plan_change_reads(proofs, Role.CODE_REVIEWER, "review") == (hunk, test)
+    assert plan_change_reads(proofs, Role.CODE_REVIEWER, "test") == ()
+    assert plan_change_reads(proofs, Role.BACKEND_DEVELOPER, "task") == ()
+    assert plan_change_reads((VerificationEvidence(),), Role.TEST_ENGINEER, "test") == ()
+    assert test not in retrieval_scope.load_sources(tmp_path)
+    task = f"修改 {path} 并新增 {test}"
+    with retrieval_session(task, "static"):
+        assert can_plan_reads(tmp_path, items)
+        assert not can_plan_reads(tmp_path, (hunk,))
+        assert not can_plan_reads(tmp_path)
+    with retrieval_session(task + "，不得读取测试", "static"):
+        assert not can_plan_reads(tmp_path, items)
+    with retrieval_session("新增 tests/test_missing.py", "static"):
+        assert not can_plan_reads(tmp_path, ("tests/test_missing.py",))
+    batch = read_batch(tmp_path, list(items))
+    assert "def test_new" in batch and "size = 10" in batch and "class Card" not in batch
+    (tmp_path / test).write_text("def test_update(): pass", encoding="utf8")
+    (tmp_path / path).write_text("class Card: pass\n", encoding="utf8")
+    with pytest.raises(ToolError, match="out_of_range") as invalid:
+        read_batch(tmp_path, list(items))
+    updated = invalid.value.detail
+    assert "def test_update" in updated and "test_new" not in updated and "size" not in updated
+    changed_again = proof.model_copy(update={"changed_paths": (path,), "head_hunks": ()})
+    assert plan_change_reads((*proofs, changed_again), Role.TEST_ENGINEER, "test") == (test,)
+    assert plan_change_reads((changed_again, *proofs), Role.TEST_ENGINEER, "test") == (test,)
+
+
+def test_change_reads_reserve_room_for_both_test_and_production() -> None:
+    path = "workbench/monitor/frontend/src/cards.ts"
+    tests = tuple(f"workbench/monitor/frontend/src/cards{i}.test.ts" for i in range(5))
+    hunk = path + ":1-8"
+    proof = VerificationEvidence(
+        changes=1,
+        diff_read=True,
+        changed_paths=(*tests, path),
+        head_hunks=(hunk,),
+    )
+    assert not proof.has_verified
+    items = plan_change_reads((proof,), Role.TEST_ENGINEER, "test")
+    assert items == (tests[0], hunk, tests[1], tests[2])
+    for blocked in (
+        VerificationEvidence(changes=1, changed_paths=tests),
+        VerificationEvidence(changes=1, changed_paths=tests, diff_read=True, failed=1),
+        VerificationEvidence(changes=1, changed_paths=tests, diff_read=True, is_confirmed=False),
+    ):
+        assert not plan_change_reads((blocked,), Role.TEST_ENGINEER, "test")
 
 
 def test_developer_fits_dependency_caller_and_complete_case_in_first_read(tmp_path: Path) -> None:

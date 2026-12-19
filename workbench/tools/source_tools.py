@@ -1,6 +1,8 @@
 """角色沙箱中的只读工具。所有路径均通过宿主清单和快照边界核验。"""
 
+import ast
 import re
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -163,9 +165,10 @@ def search_code(
     context_lines: int = 0,
     paired: bool = False,
     whole_word: bool = False,
+    auto_read: bool = False,
 ) -> str:
     """按单行字面量取并集，可附前后各至多五行。重叠行只返回一次。"""
-    return _search_text(root, query, path, context_lines, {}, paired, whole_word)
+    return _search_text(root, query, path, context_lines, {}, paired, whole_word, auto_read)
 
 
 def _compact_matches(text: str) -> str:
@@ -218,12 +221,15 @@ def _search_text(
     snapshots: dict[str, "_Source"],
     paired: bool,
     whole_word: bool,
+    auto_read: bool,
 ) -> str:
     if (
         type(context_lines) is not int
         or not 0 <= context_lines <= 5
         or type(paired) is not bool
         or type(whole_word) is not bool
+        or type(auto_read) is not bool
+        or (auto_read and (not isinstance(query, str) or context_lines or paired))
     ):
         raise ToolError("invalid_arguments")
     scoped = _search_scope(root, query, path, paired)
@@ -236,15 +242,16 @@ def _search_text(
             for line in read_locked_versions(root).splitlines()
             if matches_lock(line)
         ]
+    sources = (
+        snapshots.get(name) or _get_source(name, text, prioritize=len(scoped) <= _MAX_ITEMS)
+        for name, text in _scan(root, sorted(scoped), snapshots)
+    )
+    if auto_read and isinstance(query, str) and lock_terms is None:
+        return _auto_matches(sources, query, whole_word)
     matches = (
         row
-        for name, text in _scan(root, sorted(scoped), snapshots)
-        for row in _search_source(
-            snapshots.get(name) or _get_source(name, text, prioritize=len(scoped) <= _MAX_ITEMS),
-            scoped[name],
-            whole_word,
-            context_lines,
-        )
+        for source in sources
+        for row in _search_source(source, scoped[source.path], whole_word, context_lines)
     )
     return _compact_matches(_collect_matches(chain(locked, matches)))
 
@@ -273,6 +280,15 @@ class _Source:
     sections: dict[tuple[str, str], _Saved[str]] = field(default_factory=dict)
     searches: dict[_Search, _Saved[tuple[str, ...]]] = field(default_factory=dict)
     _symbols: _Saved[list[Symbol]] | None = None
+    definition_counts: Counter[str] = field(default_factory=Counter)
+
+    def _count_definitions(self, path: str, tree: ast.Module) -> None:
+        # 索引不收录局部、条件和同名重复定义，自动展开前仍须计入歧义判断。
+        self.definition_counts = Counter(
+            node.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+        )
 
     def reuse[T](self, kind: Literal["section", "search", "ast"], saved: _Saved[T]) -> T:
         token, value = saved
@@ -295,7 +311,9 @@ class _Source:
         if self._symbols is not None:
             return self.reuse("ast", self._symbols)
         try:
-            symbols = list(parse_symbols(self.path, self.text).values())
+            symbols = list(
+                parse_symbols(self.path, self.text, on_tree=self._count_definitions).values()
+            )
         except (SyntaxError, ValueError, RecursionError, OverflowError):
             raise ToolError("parse_failed") from None
         self._symbols = tool_cache.current_read_token(), symbols
@@ -404,8 +422,12 @@ def _section_text(source: _Source, heading: str) -> str:
     if len(matches) > 1:
         raise ToolError("ambiguous_heading")
     start, level = matches[0]
-    end = next((i for i, d, _ in titles if i > start and d <= level), len(lines))
+    end = _heading_end(titles, start, level, len(lines))
     return _number(lines[start:end], start + 1)
+
+
+def _heading_end(titles: list[tuple[int, int, str]], start: int, level: int, size: int) -> int:
+    return next((i for i, d, _ in titles if i > start and d <= level), size)
 
 
 def _definitions(root: Path, paths: list[str]) -> Iterator[Symbol]:
@@ -424,6 +446,81 @@ def _match(symbol: str, definitions: Iterator[Symbol]) -> Iterator[Symbol]:
 
 def _location(item: Symbol) -> str:
     return f"{item.name} L{item.start}-{item.end}"
+
+
+def _hit_range(source: _Source, line: int) -> tuple[int, int]:
+    """单处命中时取最内层定义或章节。其他文本只看邻行。"""
+    if source.path.endswith(".py"):
+        scopes = [s for s in source.definitions if s.start <= line <= s.end]
+        if scopes:
+            target = min(scopes, key=lambda s: s.end - s.start)
+            return target.start, target.end
+    if source.path.casefold().endswith(".md"):
+        headings = list(_headings(source.lines))
+        for start, depth, _ in reversed(headings):
+            if start < line:
+                return start + 1, _heading_end(headings, start, depth, len(source.lines))
+    return max(1, line - 3), min(len(source.lines), line + 5)
+
+
+def _auto_matches(sources: Iterator[_Source], query: str, whole_word: bool) -> str:
+    """只展开当前搜索范围内的唯一 Python 定义或唯一命中，不按源码文本拼接路径。"""
+    first: _Source | None = None
+    target: tuple[_Source, int, int] | None = None
+    definitions = 0
+
+    def scan() -> Iterator[str]:
+        nonlocal first, target, definitions
+        for source in sources:
+            matches = _search_source(source, [query], whole_word, 0)
+            row = next(matches, None)
+            if row is None:
+                continue
+            if first is None:
+                first = source
+            if definitions < 2 and query.isidentifier() and source.path.endswith(".py"):
+                symbols = source.definitions
+                definitions += source.definition_counts[query]
+                if symbol := next(_match(query, iter(symbols)), None):
+                    target = source, symbol.start, symbol.end
+            yield row
+            yield from matches
+
+    text = _collect_matches(scan())
+    if first is None or definitions > 1 or text.endswith("… [truncated]"):
+        return _compact_matches(text)
+    if target is None:
+        if "\n" in text:
+            return _compact_matches(text)
+        source = first
+        # 路径与行号均由 _match_lines 添加，绝不解析命中正文。
+        number = int(text[len(source.path) + 1 :].partition(":")[0])
+        start, end = _hit_range(source, number)
+    else:
+        source, start, end = target
+    # 保留原命中标记，其他行标作邻行。展开段优先，避免前面的引用挤掉目标。
+    prefix = source.path + ":"
+    hits = set()
+    rest = []
+    for row in text.split("\n"):
+        if (
+            row.startswith(prefix)
+            and start <= (number := int(row[len(prefix) :].partition(":")[0])) <= end
+        ):
+            hits.add(number)
+        else:
+            rest.append(row)
+    order: Iterator[int] = iter(range(start, end + 1))
+    if hits:
+        anchor = min(hits)
+        # 长定义或章节可能在命中之前就被搜索预算截断，先交付命中行，原行号不变。
+        if (
+            sum(len(line) + 8 for line in source.lines[start - 1 : anchor - 1])
+            > BATCH_LIMIT // _MAX_ITEMS
+        ):
+            order = chain([anchor], range(start, anchor), range(anchor + 1, end + 1))
+    expanded = (f"{prefix}{i}{':' if i in hits else '-'} {source.lines[i - 1]}" for i in order)
+    return _compact_matches(_collect_matches(chain(expanded, rest)))
 
 
 def _python_paths(root: Path) -> list[str]:
@@ -682,6 +779,7 @@ def inspect_code(
     context_lines: int = 0,
     paired: bool = False,
     whole_word: bool = False,
+    auto_read: bool = False,
 ) -> str:
     """第一个分段留给检索，共用同文件快照。任一分段失败仍返回已核实的其他段。"""
     if not isinstance(items, list) or len(items) >= _MAX_ITEMS:
@@ -689,12 +787,38 @@ def inspect_code(
     sources: dict[str, _Source] = {}
     sections = _read_sections(root, items, sources)
     try:
-        matches = _search_text(root, query, path, context_lines, sources, paired, whole_word)
+        matches = _search_text(
+            root, query, path, context_lines, sources, paired, whole_word, auto_read
+        )
     except (ToolError, OSError, UnicodeError) as exc:
         sections.insert(0, _section_error(exc))
     else:
         sections.insert(0, matches)
-    return format_sections(sections, has_search=True)
+    return format_sections(sections, has_search=True, auto_read=auto_read)
+
+
+def _compact_expansion(rows: list[str], sections: Sequence[str | ToolError | _Selection]) -> None:
+    """预算分配后只移除另段原样交付的邻行。命中行和截断段均不改动。"""
+    if not rows[0].startswith("[1 ok]\n"):
+        return
+    label, path, *lines = rows[0].split("\n")
+    if not path.endswith(":"):
+        return
+    covered: set[str] = set()
+    for index, section in enumerate(sections[1:], 2):
+        if (
+            isinstance(section, _Selection)
+            and section.source.path + ":" == path
+            and section.text
+            and rows[index - 1] == f"[{index} ok]\n{section.text}"
+            and "[redacted]" not in section.text
+        ):
+            start = section.first_line
+            end = start + section.body.removesuffix("\n").count("\n")
+            covered.update(f"{i}- {section.source.lines[i - 1]}" for i in range(start, end + 1))
+    if covered:
+        # 搜索段只有首个文件含展开的邻行，其他文件仅有带冒号的字面命中。
+        rows[0] = "\n".join([label, path, *(line for line in lines if line not in covered)])
 
 
 def _compact_numbered(rows: list[str], numbered: dict[int, str]) -> None:
@@ -725,6 +849,7 @@ def format_sections(
     *,
     limit: int = BATCH_LIMIT,
     has_search: bool = False,
+    auto_read: bool = False,
 ) -> str:
     """按原序编号。短段的剩余额度由长段均分，整批只上报首个错误码。"""
     if isinstance(sections, str) or not 1 <= len(sections) <= _MAX_ITEMS:
@@ -790,6 +915,8 @@ def format_sections(
         remaining -= len(rows[i - 1])
     if numbered:
         _compact_numbered(rows, numbered)
+    if auto_read:
+        _compact_expansion(rows, sections)
     result = "\n".join(rows)
     if first_error:
         raise ToolError(first_error, result)

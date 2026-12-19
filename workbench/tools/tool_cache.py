@@ -15,6 +15,7 @@ from langchain_core.messages.utils import count_tokens_approximately
 from pydantic import BaseModel, ConfigDict, NonNegativeInt, model_validator
 
 from . import read_worker
+from .type_cache import TypeCache
 
 type Entry = tuple[dict[str, Any], dict[str, object]]
 type Selector = tuple[str, str, str]
@@ -178,6 +179,7 @@ class Cache(dict[bytes, Entry]):
     def __init__(self) -> None:
         super().__init__()
         self.lock = Lock()
+        self.type_cache = TypeCache()
         self.batches: dict[bytes, tuple[Path, list[Part]]] = {}
         self.pages: dict[bytes, list[dict[str, Any]]] = {}
         self.hits = 0
@@ -304,6 +306,7 @@ def tool_session() -> Iterator[None]:
         entries.pages.clear()
         entries.clear()
         _cache.reset(token)
+        entries.type_cache.close()
 
 
 def current_cache() -> Cache | None:

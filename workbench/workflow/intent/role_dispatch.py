@@ -175,9 +175,16 @@ class RoleDispatch:
         quality_before = read_quality() if phase else None
         recovery_before = read_recovery() if phase else None
         timings_before = tool_timings() if phase else None
+        development: tuple[VerificationEvidence, ...] = ()
+        if plan and execution and not self.prepare_only and phase in ("test", "review"):
+            development = tuple(
+                proof
+                for task_id in plan.developer_ids
+                if (proof := self.state.development_evidence(task_id)) is not None
+            )
         interrupted = None
         try:
-            with collect_evidence(role) as stage, read_session() as reads:
+            with collect_evidence(role, development=development) as stage, read_session() as reads:
                 reply = invoke_role(
                     self._agents[role],
                     text=self.text,

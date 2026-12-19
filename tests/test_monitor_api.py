@@ -206,6 +206,7 @@ def test_retrieval_and_summary_events_survive_live_and_history_reads(tmp_path: P
         ("retrieval.code_empty", "本机未选出坐标，沿用静态检索", "INFO", 1.0),
         ("retrieval.code_failed", "本机定位不可用，沿用静态检索", "WARNING", 1.0),
         ("retrieval.batch", "只读工具批次已执行", "INFO", 2.0),
+        ("retrieval.planned", "已执行角色首批变动读取", "INFO", None),
         ("retrieval.reused", "已核对并复用只读结果", "INFO", None),
         ("retrieval.static_failed", "静态定位不可用，按原范围核实", "WARNING", None),
         ("retrieval.fallback", "本机提词失败，使用原文检索", "WARNING", None),

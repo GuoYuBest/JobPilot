@@ -441,6 +441,24 @@ def test_scope_pairing_and_word_boundaries_are_part_of_cache_identity(repo: Path
         assert "class Item" in str(new) and "README.md" not in str(new)
 
 
+@pytest.mark.parametrize("name", ["search_code", "inspect_code"])
+def test_auto_read_isolated_and_rechecked_when_definition_changes(repo: Path, name: str) -> None:
+    args = {"query": "Item", "path": "backend"}
+    direct = {**args, "items": ["README.md"]} if name == "inspect_code" else args
+    expanded = dict(direct, auto_read=True)
+    calls: list[tuple[str, object]] = [(name, direct), (name, expanded), (name, expanded)]
+    with patch.object(agent_tools, "_sandbox", side_effect=_worker), tool_cache.tool_session():
+        hits, first, reused = agent_tools.call_read_batch("codex", repo, calls)
+        assert first is reused and "count = 1" in str(first) and "count =" not in str(hits)
+        assert agent_tools.call_tool("codex", repo, False, name, expanded) is first
+        (repo / "backend/sample.py").write_text("class Item:\n    count = 2\n", encoding="utf8")
+        changed = agent_tools.call_tool("codex", repo, False, name, expanded)
+        assert "count = 2" in str(changed)
+        (repo / "backend/second.py").write_text("class Item: pass\n", encoding="utf8")
+        ambiguous = agent_tools.call_tool("codex", repo, False, name, expanded)
+        assert "second.py" in str(ambiguous) and "count =" not in str(ambiguous)
+
+
 def test_pattern_size_checked_before_casefold_and_union(repo: Path) -> None:
     term = "ß" * 300
     calls: list[tuple[str, object]] = [

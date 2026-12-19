@@ -8,8 +8,10 @@ from unittest.mock import patch
 import pytest
 
 from workbench.retrieval.code_index import parse_symbols
+from workbench.tools import agent_tools
 from workbench.tools import source_tools as tools
 from workbench.tools.read_pages import capture_pages
+from workbench.tools.tool_reply import decode_reply
 from workbench.tools.tool_scope import ToolError, read_text, source_scope
 
 _MODEL = "backend/models.py"
@@ -79,6 +81,109 @@ def test_search_context_marks_hits_and_merges_overlaps(root: Path) -> None:
     for invalid in (-1, True, 6):
         with pytest.raises(ToolError, match="invalid_arguments"):
             tools.search_code(root, "total", _MODEL, context_lines=invalid)
+
+
+def test_auto_read_finds_definition_and_keeps_references_from_one_scan(root: Path) -> None:
+    with patch.object(tools, "read_text", wraps=read_text) as read:
+        result = tools.inspect_code(root, "total", [_API + ":Api.load"], auto_read=True)
+    assert read.call_count == 3
+    assert result.startswith(f"[1 ok]\n{_MODEL}:\n2: def total(count):\n3-     return count + 1")
+    assert f"{_API}:1: from .models import total as compute" in result
+    assert "[2 ok]\n4:     @staticmethod" in result
+    assert "class Left" not in result
+    overlap = tools.inspect_code(root, "total", [_MODEL + ":total"], auto_read=True)
+    assert overlap.count("return count + 1") == 1
+    assert not tools.search_code(root, "absent", auto_read=True)
+
+
+def test_auto_read_uses_nearest_python_and_markdown_scope(root: Path) -> None:
+    method = tools.search_code(root, "compute(3)", auto_read=True)
+    assert "4-     @staticmethod" in method and "6:         return compute(3)" in method
+    assert "class Api" not in method and "def shadow" not in method
+    assert tools.search_code(root, "说明", auto_read=True) == f"{_DOC}:\n9- ### 参数\n10: 说明"
+    assert "## 工具" in tools.search_code(root, "仍然忽略", auto_read=True)
+    assert tools.search_code(root, "tot", whole_word=True, auto_read=True) == ""
+    assert "return count" not in tools.search_code(root, "total", _API, auto_read=True)
+    with pytest.raises(ToolError, match="invalid_path"):
+        tools.search_code(root, "total", [_MODEL, "../untrusted.py"], auto_read=True)
+
+
+def test_auto_read_removes_only_visible_neighbors_across_selections(root: Path) -> None:
+    partial = tools.inspect_code(root, "total", [_MODEL + ":3-3"], auto_read=True)
+    assert partial.count("return count + 1") == 1 and "2: def total(" in partial
+    items = [_API + ":4-4", _API + ":6-7"]
+    combined = tools.inspect_code(root, "load", items, auto_read=True)
+    assert combined.count("@staticmethod") == combined.count("return compute(3)") == 1
+    assert "5:     def load()" in combined
+    other = tools.inspect_code(root, "total", [_API + ":3-3"], auto_read=True)
+    assert "3-     return count + 1" in other
+    empty = tools.inspect_code(root, "not_found", [_API + ":3-3"], auto_read=True)
+    assert empty.startswith("[1 empty]\n[2 ok]")
+
+
+def test_auto_read_truncated_and_redacted_selections_cannot_hide_neighbors(root: Path) -> None:
+    (root / _MODEL).write_text(
+        "# padding\n" * 1000 + "def total():\n    return 7\n" + "# after\n" * 1000,
+        encoding="utf8",
+    )
+    with capture_pages() as pages:
+        result = tools.inspect_code(root, "total", [_MODEL], auto_read=True)
+    assert "1002-     return 7" in result and "[2 truncated]" in result
+    assert len(pages) == 1 and pages[0].section == 2
+    assert pages[0].missing_start <= 1002 <= pages[0].missing_end
+    (root / _MODEL).write_text(
+        "def total():\n    return 7\napi_key = 'FAKE_EXAMPLE'\n", encoding="utf8"
+    )
+    result = tools.inspect_code(root, "total", [_MODEL + ":2-3"], auto_read=True)
+    assert "2-     return 7" in result and "[redacted]" in result and "FAKE_EXAMPLE" not in result
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["if flag:\n    def total(): pass\n", "def outer():\n    async def total(): pass\n"],
+)
+def test_auto_read_unindexed_definition_is_still_ambiguous(root: Path, code: str) -> None:
+    (root / _API).write_text(code, encoding="utf8")
+    assert tools.search_code(root, "total", auto_read=True) == tools.search_code(root, "total")
+
+
+def test_auto_read_ambiguous_results_keep_candidates_without_expansion(root: Path) -> None:
+    for query in ("process", "return"):
+        assert tools.search_code(root, query, auto_read=True) == tools.search_code(root, query)
+    for count in (1, 2):
+        (root / _API).write_text("def total():\n    return 8\n" * count, encoding="utf8")
+        assert tools.search_code(root, "total", auto_read=True) == tools.search_code(root, "total")
+    (root / _API).write_text("def total(:\n", encoding="utf8")
+    with pytest.raises(ToolError, match="parse_failed") as failure:
+        tools.inspect_code(root, "total", [_MODEL + ":total"], auto_read=True)
+    assert "[2 ok]\n2: def total" in failure.value.detail
+
+
+def test_auto_read_long_scope_prioritizes_the_hit(root: Path) -> None:
+    (root / _DOC).write_text("# Guide\n" + "General\n" * 1100 + "Specific\n", encoding="utf8")
+    args = {"query": "Specific", "auto_read": True}
+    body = decode_reply("search_code", agent_tools._execute(root, False, "search_code", args))
+    assert body.truncated and body.text.count("1102: Specific") == 1
+
+
+@pytest.mark.parametrize("name", ["search_code", "inspect_code"])
+def test_auto_read_preserves_limits_and_redaction(root: Path, name: str) -> None:
+    (root / _MODEL).write_text(
+        "def total():\n    api_key='FAKE_EXAMPLE'\n" + "    result = 1\n" * 1000, encoding="utf8"
+    )
+    args = {"query": "total", "auto_read": True}
+    if name == "inspect_code":
+        args["items"] = [_DOC + "#参数"]
+    with capture_pages() as pages:
+        body = decode_reply(name, agent_tools._execute(root, False, name, args))
+    assert body.status == "ok" and body.truncated
+    assert "[redacted]" in body.text and "FAKE_EXAMPLE" not in body.text
+    assert len(pages) == 1 and pages[0].reason == "search" and pages[0].section == 1
+    if name == "inspect_code":
+        assert "[2 ok]" in body.text and "说明" in body.text
+    for extra in ({"query": ["total"]}, {"context_lines": 2}, {"symbol": True}, {"auto_read": 1}):
+        invalid = decode_reply(name, agent_tools._execute(root, False, name, {**args, **extra}))
+        assert invalid.error == "invalid_arguments"
 
 
 def test_inspect_code_shares_one_snapshot_and_returns_ordered_evidence(root: Path) -> None:

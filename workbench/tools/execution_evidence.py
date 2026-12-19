@@ -307,8 +307,9 @@ class _Turn:
 
 
 class _Stage:
-    def __init__(self, role: Role | None) -> None:
+    def __init__(self, role: Role | None, development: tuple[VerificationEvidence, ...]) -> None:
         self.role = role
+        self.development = development
         self.request_id = get_request_id()
         self.lock = Lock()
         self.turn: _Turn | None = None
@@ -326,8 +327,10 @@ _stage: ContextVar[_Stage | None] = ContextVar("jobpilot_stage_evidence", defaul
 
 
 @contextmanager
-def collect_evidence(role: Role | None = None) -> Iterator[_Stage]:
-    stage = _Stage(role)
+def collect_evidence(
+    role: Role | None = None, *, development: tuple[VerificationEvidence, ...] = ()
+) -> Iterator[_Stage]:
+    stage = _Stage(role, development)
     token = _stage.set(stage)
     try:
         yield stage
@@ -335,9 +338,30 @@ def collect_evidence(role: Role | None = None) -> Iterator[_Stage]:
         _stage.reset(token)
         with stage.lock:
             stage.closed = True
+            stage.development = ()
             if stage.turn is not None:
                 stage.result = stage.turn.snapshot()
                 stage.turn = None
+
+
+def take_development_evidence(
+    request_id: str, role: Role | None
+) -> tuple[VerificationEvidence, ...]:
+    """在本角色绑定工具前只取一次。模型材料和配置不能指定自动读取的文件。"""
+    stage = _stage.get()
+    if stage is None or role not in (Role.TEST_ENGINEER, Role.CODE_REVIEWER):
+        return ()
+    with stage.lock:
+        if (
+            stage.closed
+            or stage.turn is not None
+            or stage.role is not role
+            or stage.request_id != request_id
+            or not is_current_request(request_id)
+        ):
+            return ()
+        result, stage.development = stage.development, ()
+        return result
 
 
 def bind_evidence(request_id: str, role: Role | None, root: Path) -> _Turn | None:

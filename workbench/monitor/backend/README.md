@@ -221,6 +221,7 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 | `retrieval.code_selected`、`retrieval.code_empty`、`retrieval.code_failed` | 本机代码定位选中、空选或失败，保留耗时，不显示候选与任务正文 |
 | `retrieval.no_match` | 工作台预检索未给出位置，提示角色补查，沿用固定文案和耗时 |
 | `retrieval.batch`、`retrieval.reused` | 分别显示只读批次及复用命中的固定消息，不增加工具调用数 |
+| `retrieval.planned` | 标记宿主为测试或审查执行了一次首批变动读取。该批已计入只读耗时，独立于模型发起的调用，不证明模型看过或确认过材料 |
 | `tool.started`、`tool.completed`、`tool.failed`、`tool.unconfirmed` | `tool` 是工具类型，`tool_name` 是可核实的程序名或工具名，例如 `git`、`read_file`。按事件区分开始、完成、失败、结果未确认，保留可用的 `item_id`、`exit_code` 和 `file_count` |
 | 上述四类工具事件中的 `command_execution` | 可选的 `tool_action` 按[操作词表](../../logger/command_labels.py)校验。接受 1 至 3 个不重复的标签，用「、」分隔。首个程序须与 `tool_name` 一致。例如 `git` 对应「git status、rg」 |
 | `tool.failed` | `failure_reason` 只接受[预设原因](../../logger/event_labels.py)。没有足够证据时为「原因未识别」。旧记录可能缺失该字段，接口不会根据退出码推断。错误原因和操作标签含自由文本或归属错误时，整行计入 `skipped` |

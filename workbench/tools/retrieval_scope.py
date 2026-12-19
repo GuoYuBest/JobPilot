@@ -89,25 +89,50 @@ _ROLE_ORDER = {
 }
 
 
+def is_public_source(name: str, *, include_frontend: bool = True) -> bool:
+    """对已通过工具范围检查的路径排除非公开材料，不授予读取权限。"""
+    stem = Path(name).stem.lower()
+    if (
+        "hidden" in name.lower()
+        or "code_cases" in stem
+        or re.search(r"(?:^|[._-])swe(?:[._-]|$)", stem)
+    ):
+        return False
+    if include_frontend and _FRONTEND.fullmatch(name):
+        return True
+    return bool(_SOURCE.fullmatch(name)) and (
+        name.startswith("workbench/evaluation/")
+        or not re.search(r"(?:^|_)eval", stem)
+        or stem in {"quiz_eval", "test_quiz_eval"}
+    )
+
+
 def _catalog(root: Path, include_frontend: bool) -> list[str]:
-    approved = []
-    for name in list_sources(root, tracked_only=True):
-        stem = Path(name).stem.lower()
-        if (
-            "hidden" in name.lower()
-            or "code_cases" in stem
-            or re.search(r"(?:^|[._-])swe(?:[._-]|$)", stem)
-        ):
-            continue
-        if include_frontend and _FRONTEND.fullmatch(name):
-            approved.append(name)
-        elif _SOURCE.fullmatch(name) and (
-            name.startswith("workbench/evaluation/")
-            or not re.search(r"(?:^|_)eval", stem)
-            or stem in {"quiz_eval", "test_quiz_eval"}
-        ):
-            approved.append(name)
-    return approved
+    return [
+        name
+        for name in list_sources(root, tracked_only=True)
+        if is_public_source(name, include_frontend=include_frontend)
+    ]
+
+
+def resolve_discovery_query(root: Path, text: str) -> tuple[str, list[str]] | None:
+    """预检索和首轮调度共用本轮原话、公开评测绑定和读取限制。"""
+    public = _public_task.get()
+    if public and (public.root, public.prompt) != (root, text):
+        return None
+    task = public.query if public else text
+    paths = SOURCE_PATH.findall(task.replace("\\", "/"))
+    probe = _VALUE_RULE.sub(" ", task) if public and paths else task
+    if not can_discover(probe.replace("\\", "/") if paths else task, with_paths=bool(paths)):
+        return None
+    return task, paths
+
+
+def has_public_paths(root: Path, paths: list[str]) -> bool:
+    """点名路径必须在当前已跟踪清单内。"""
+    approved = set(_catalog(root, True))
+    filenames = {p.rpartition("/")[2] for p in approved}
+    return all(path in approved or path in filenames for path in paths)
 
 
 def load_sources(root: Path, *, include_frontend: bool = True) -> dict[str, str]:
@@ -392,32 +417,20 @@ def discover_code(
         or phase not in ("document", "task", "test", "review", "repair")
     ):
         return SourceEvidence()
-    public = _public_task.get()
-    if public and (public.root, public.prompt) != (root, ranking.text):
+    query = resolve_discovery_query(root, ranking.text)
+    if query is None:
         return SourceEvidence()
-    task = public.query if public else ranking.text
-    probe = _VALUE_RULE.sub(" ", task) if public else task
-    paths = SOURCE_PATH.findall(task.replace("\\", "/"))
-    if paths:
-        if not has_candidates and not all(
-            _ROLE_SOURCE.fullmatch(p) or p.endswith((".ts", ".tsx")) for p in paths
-        ):
-            return SourceEvidence()
-        if not can_discover(probe.replace("\\", "/"), with_paths=True):
-            return SourceEvidence()
-    elif not can_discover(task):
+    task, paths = query
+    if not has_candidates and not all(
+        _ROLE_SOURCE.fullmatch(p) or p.endswith((".ts", ".tsx")) for p in paths
+    ):
         return SourceEvidence()
     start = perf_counter()
     with ranking.lock:
         try:
             with source_scope():
-                if paths:
-                    approved = set(_catalog(root, True))
-                    filenames = {p.rpartition("/")[2] for p in approved}
-                    if any(path not in approved and path not in filenames for path in paths):
-                        return SourceEvidence(
-                            "点名文件未通过工作台预检索范围核验，请按原权限核实。"
-                        )
+                if paths and not has_public_paths(root, paths):
+                    return SourceEvidence("点名文件未通过工作台预检索范围核验，请按原权限核实。")
                 sources = load_sources(root)
                 if paths and any(
                     not any(name == p or name.endswith("/" + p) for name in sources) for p in paths
@@ -433,7 +446,7 @@ def discover_code(
                 scope=tuple(sources),
                 use_gemma=(
                     ranking.mode == "gemma_code"
-                    and public is None
+                    and _public_task.get() is None
                     and previous is None
                     and ranking.code_selection is None
                 ),

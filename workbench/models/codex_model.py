@@ -62,6 +62,7 @@ from .execution_monitor import run_execution
 from .fork_warmup import run_code_map, warm_workbench
 from .local_summary import open_local_summary
 from .role_contract import REPORT_FINISH, build_role_contract
+from .role_reads import read_changes
 from .swe_driver import (
     PlanningStep,
     fork_enabled,
@@ -106,6 +107,7 @@ _WARM_READ_USAGE = (
     "仅搜用 search_code。按需选 symbol=true、whole_word=true 或 paired=true。"
 )
 _READ_GUARD = (
+    "未知位置可用 auto_read=true 单词搜读，已知独立查询同轮发出。"
     "只补必要缺口，用 read_batch 单传 next_reads 编号，失效先重定位。"
     "本轮已核实且未变的内容和状态勿重复查。"
     "同次 functions.exec 等齐结果，勿换序重发整组。"
@@ -607,18 +609,27 @@ class CodexChatModel(BaseChatModel):
                 root, phase, locations=config.get("jobpilot_location_items", ()), role=role
             )
             # 关闭预算时，prompt 刚由同一组消息直接生成，无需再次序列化。
-            if excerpt and (
-                not self.settings.context.enabled
-                or prompt == prefix + get_buffer_string(messages, format="xml")
+            if not self.settings.context.enabled or prompt == prefix + get_buffer_string(
+                messages, format="xml"
             ):
-                augmented = [*messages[:2], AIMessage(content=excerpt), *messages[2:]]
-                candidate = prefix + get_buffer_string(augmented, format="xml")
-                tokens = estimate_tokens(candidate + schema_text)
-                if tokens <= self.settings.context.budget_tokens:
-                    prompt = candidate
-                    excerpt_chars = len(excerpt)
-                    if self.settings.context.enabled:
-                        metadata["estimated_input_tokens"] = tokens
+                changes = read_changes(executable, root, request_id, role, phase)
+                # 完整批次优先；放不下时仍保留原来的定位，不裁掉任务、规则或回执。
+                for material in (
+                    ("\n".join(filter(None, (excerpt, changes))), excerpt)
+                    if changes
+                    else (excerpt,)
+                ):
+                    if not material:
+                        continue
+                    augmented = [*messages[:2], AIMessage(content=material), *messages[2:]]
+                    candidate = prefix + get_buffer_string(augmented, format="xml")
+                    tokens = estimate_tokens(candidate + schema_text)
+                    if tokens <= self.settings.context.budget_tokens:
+                        prompt = candidate
+                        excerpt_chars = len(material)
+                        if self.settings.context.enabled:
+                            metadata["estimated_input_tokens"] = tokens
+                        break
         if shared and not prompt.startswith(shared):
             raise ContextCompressionError("公共资料与最终输入不符")
         if role is not None and original_system is not None:

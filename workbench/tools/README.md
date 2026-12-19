@@ -4,6 +4,12 @@
 
 定义工具参数、授权检查、执行与结果校验，合并可独立完成的只读查询。
 
+### 检索命中后自动阅读
+
+未知位置时可用 `search_code(query="get_agent", auto_read=true)`，兼查已知位置则用 `inspect_code(query="get_agent", items=["workbench/agents/README.md#角色注册"], auto_read=true)`。只接收单个字符串，可限定路径、整词，不与非零邻行、逐对查找或符号检索组合。默认仍为原字面检索。
+
+对当前授权范围内的唯一 Python 定义展开正文并保留引用，其他唯一行取最内层定义、Markdown 章节或邻行。有歧义、搜索未完成或涉及锁文件时保留字面结果。自动正文占搜索段预算。仅在搜索段完整、点名段完整且原文可见时移除重叠邻行，保留命中行和原行号。点名项仍按原分段规则核对并可续读。复用 StructuredTool、[同一快照与 AST](source_tools.py)、标题及分段预算，LangChain BaseRetriever 和 PythonCodeTextSplitter 无法确认源码授权或同名歧义。见[搜读回归](../../tests/test_source_tools.py)与[缓存隔离](../../tests/test_tool_cache.py)。
+
 [代码梳理实验](../context/README.md#评测前的代码梳理)复用公开题面绑定、可读清单和快照。LangChain 检索结果不能证明文件仍有效，故[预检索](retrieval_scope.py)核对副本、候选和文件摘要后才按角色排序。缓存不提供读写权限，失效时使用当前检索结果。日志仅按角色记录选中片段中匹配缓存的文件数，准备片段不代表已发送。
 
 工具只在宿主授权范围内操作。角色建议和检索结果不能扩大读写范围。
@@ -133,6 +139,10 @@ LangChain 的 StructuredTool 回调看不到 CLI 原生补丁及宿主签收，�
 - [计时](tool_cache.py)按角色记录只读批次及组合预检、Ruff、mypy、pytest 的启动次数和等待毫秒数。单独运行的后三项同样计入对应项。只读批次含 Git，合并调用只计一次。步骤失败计时，未执行为零次，未采集不补零。复用 `perf_counter` 与计数快照差值，覆盖宿主调用沙箱的时间。LangChain 工具生命周期位于沙箱内部，无法计入进程启动与回执校验。不存参数、路径及输出。
 
 ### 并行和失败处置
+
+同一 `tool_session` 内，[类型检查](type_cache.py)复用锁定的 mypy 2.4.1 增量分析。每次仍在独立验证沙箱中实际执行 mypy。首次用 `--incremental --sqlite-cache` 在当前工作区 `.mypy_cache` 下创建随机子目录。只有明确成功后宿主才保留配置、锁文件及缓存分片摘要。再次使用前通过 `read_snapshot` 核验完整性，在沙箱中按当前格式用 `CacheMeta.read` 和 `hash_digest` 复查源文件，避免同秒等长改动漏检。无会话、缓存不可用或输入无法确认时走原全量检查。退出时核实身份，只清理本次子目录。升级 mypy 时需复核缓存格式与失效回归。
+
+复用原 StructuredTool 和验证步骤。LangChain BaseCache 不具备模块依赖与文件版本信息，RunnableParallel 不能保证上一项失败后不启动后续步骤。组合验证仍按预检、Ruff、mypy、pytest 顺序执行。开发自检和测试工程师各自运行，缓存不提供通过结论。见[变更、隔离与失败测试](../../tests/test_check_tools.py)。
 
 - [只读沙箱](agent_tools.py)将同批 Git 状态、差异和空白检查归为一组，其他只读操作归为另一组。两组都有任务时，先校验并固定一份可读清单，复用 LangChain `RunnableLambda.batch` 和线程上下文，关闭跟踪，并发上限 2。各组内部串行，按请求下标还原结果。单组直接执行。验证和写入不参与并发。
 - 无匹配、参数错误、确定的检查失败各自保留语义。符号检索遇到 Python 解析失败仍返回 `parse_failed`，在同一次扫描中附最多 8 个同名文本位置，优先列解析失败的文件，不能当作定义证据。解析之外的读取和授权异常不提供该备用结果。复用[原扫描与行号](symbol_context.py)，PythonCodeTextSplitter 不提供失败快照中的原行号。见[失败用例](../../tests/test_symbol_context.py)。

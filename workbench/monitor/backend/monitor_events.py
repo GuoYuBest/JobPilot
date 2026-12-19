@@ -68,6 +68,7 @@ _MESSAGES = {
     "retrieval.code_empty": "本机未选出坐标，沿用静态检索",
     "retrieval.code_failed": "本机定位不可用，沿用静态检索",
     "retrieval.batch": "只读工具批次已执行",
+    "retrieval.planned": "已执行角色首批变动读取",
     "retrieval.reused": "已核对并复用只读结果",
     "retrieval.static_failed": "静态定位不可用，按原范围核实",
     "retrieval.fallback": "本机提词失败，使用原文检索",
