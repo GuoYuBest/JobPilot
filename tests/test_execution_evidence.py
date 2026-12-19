@@ -1,7 +1,8 @@
 """模拟 App Server 收包和已校验的沙箱回执，不启动模型、CLI 或检查子进程。"""
 
 import json
-from collections.abc import Callable, Mapping
+import subprocess
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -25,6 +26,7 @@ from workbench.tools.execution_evidence import (
     bind_evidence,
     collect_evidence,
 )
+from workbench.tools.tool_reply import ToolBody, decode_reply
 from workbench.tools.tool_scope import ToolError
 from workbench.workflow.intent import ExecutionReport
 from workbench.workflow.intent.task_state import MonitoringInterruptedError, check_verification
@@ -38,20 +40,115 @@ _MYPY = f"{_FILE}:3 [assignment]"
 _REPORT = ExecutionReport.model_validate_json(_completed("完成"))
 
 
-def _review(*calls: tuple[str, Mapping[str, object], str]) -> VerificationEvidence:
+def _review(
+    *calls: tuple[str, Mapping[str, object], str], root: Path | None = None
+) -> VerificationEvidence:
     from workbench.tools.execution_evidence import _Turn
 
-    turn = _Turn(Path.cwd(), Role.CODE_REVIEWER)
+    turn = _Turn(root or Path.cwd(), Role.CODE_REVIEWER)
     for i, (name, arguments, text) in enumerate(calls):
         reply = agent_tools._result(text, name=name)
         turn.record(str(i), name, arguments, reply)
         turn.confirm(dict(id=str(i), status="completed", **reply))
-    turn.finished = True
+
+    def recheck(queries: list[tuple[str, object]]) -> Iterator[ToolBody]:
+        assert turn.review is not None
+        texts = {"git_status": turn.review.status, "git_diff": _PATCH, "read_batch": "[1 ok]\ncode"}
+        for tool, args in queries:
+            result = (
+                agent_tools._execute(root, False, tool, args)
+                if root is not None
+                else agent_tools._result(texts[tool], name=tool)
+            )
+            yield decode_reply(tool, result)
+
+    turn.finish(recheck)
     return turn.snapshot()
 
 
 _HEADER = f"[git_status]\n M {_FILE}\n[git_diff]\n"
 _PATCH = f"diff --git a/{_FILE} b/{_FILE}\n@@ -1 +1 @@\n-old\n+new\n"
+
+
+def test_review_requires_current_untracked_text(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    path = tmp_path / _FILE
+    path.parent.mkdir()
+    path.write_bytes(b"code\r\n")
+    diff = ("git_diff", {"include_status": True}, _HEADER.replace(" M ", "?? "))
+    read = ("read_batch", {"items": [_FILE]}, "[1 ok]\ncode\n")
+    assert _review(diff, read, root=tmp_path).review_complete
+    path.write_bytes(b"edit\r\n")
+    assert not _review(diff, read, root=tmp_path).review_complete
+    fresh = ("read_batch", {"items": [_FILE]}, "[1 ok]\nedit\n")
+    assert _review(diff, read, fresh, root=tmp_path).review_complete
+    path.write_bytes(b"edit")
+    assert not _review(diff, fresh, root=tmp_path).review_complete
+    path.write_bytes(b"edit\n")
+    subprocess.run(["git", "add", "--", _FILE], cwd=tmp_path, check=True)
+    assert not _review(diff, fresh, root=tmp_path).review_complete
+
+
+def test_review_requires_current_tracked_diff_and_manifest(tmp_path: Path) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True)
+
+    git("init", "-q")
+    path = tmp_path / _FILE
+    path.parent.mkdir()
+    path.write_bytes(b"x = 1\n")
+    git("add", "--", _FILE)
+    git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "base")
+    path.write_bytes(b"x = 2\n")
+    diff = (
+        "git_diff",
+        {"include_status": True},
+        check_tools.git_diff(tmp_path, include_status=True),
+    )
+    assert _review(diff, root=tmp_path).review_complete
+    path.write_bytes(b"x = 5\n")
+    assert not _review(diff, root=tmp_path).review_complete
+    path.write_bytes(b"x = 2\n")
+    (tmp_path / "tests/test_other.py").write_bytes(b"code")
+    assert not _review(diff, root=tmp_path).review_complete
+
+
+def test_review_batch_cannot_carry_read_across_changed_manifests() -> None:
+    from workbench.tools.execution_evidence import _Turn
+
+    turn = _Turn(Path.cwd(), Role.CODE_REVIEWER)
+    calls: list[tuple[str, dict[str, object], str]] = [
+        ("git_status", {}, f"?? {_FILE}\n?? tests/test_other.py"),
+        ("read_batch", {"items": [_FILE]}, "[1 ok]\ncode"),
+        ("git_diff", {"include_status": True}, _HEADER.replace(" M ", "?? ")),
+    ]
+    entries = [
+        (str(i), (name, args), agent_tools._result(text, name=name))
+        for i, (name, args, text) in enumerate(calls)
+    ]
+    turn.record_batch(entries)
+    for key, _, reply in entries:
+        turn.confirm(dict(id=key, status="completed", **reply))
+    with patch("workbench.tools.execution_evidence.log_event") as log:
+        turn.finish(lambda _: pytest.fail("不得补签"))
+        assert not turn.snapshot().review_complete
+    log.assert_called_once_with(
+        "agent.review.added", "审查缺少新增文件全文", role=Role.CODE_REVIEWER
+    )
+
+
+def test_review_recheck_error_never_exposes_text_or_accepts_old_receipt(tmp_path: Path) -> None:
+    diff = ("git_diff", {"include_status": True}, _HEADER.replace(" M ", "?? "))
+    read = ("read_batch", {"items": [_FILE]}, "[1 ok]\nprivate")
+    with (
+        patch.object(check_tools, "git_status", return_value=f"?? {_FILE}"),
+        patch("workbench.tools.source_tools.read_text", side_effect=OSError("private")),
+        patch("workbench.tools.execution_evidence.log_event") as log,
+    ):
+        assert not _review(diff, read, root=tmp_path).review_complete
+    log.assert_called_once_with(
+        "agent.review.unavailable", "审查无法复核变更", role=Role.CODE_REVIEWER
+    )
 
 
 @pytest.mark.parametrize(
@@ -93,8 +190,9 @@ def test_invalid_review_arguments_are_known_tool_errors(args: object) -> None:
     reply = agent_tools._result(error="invalid_arguments")
     turn.record("invalid", "git_diff", args, reply)
     turn.confirm(dict(id="invalid", status="failed", **reply))
-    turn.finished = True
-    assert turn.snapshot().is_confirmed and not turn.snapshot().review_complete
+    turn.finish(lambda _: pytest.fail("不得补签"))
+    proof = turn.snapshot()
+    assert proof.is_confirmed and proof.review_complete is False
 
 
 def test_review_can_complete_a_truncated_global_diff_per_file() -> None:

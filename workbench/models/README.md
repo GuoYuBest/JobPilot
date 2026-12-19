@@ -33,6 +33,8 @@ LangChain `Runnable.batch` 无法证明开发变更归属或跨次工具权限�
 沿用 LangChain 的动态角色指令和阶段配置，通用消息裁剪无法判断省略的实现细节是否影响规划。
 审查仅把已知且互不依赖的补查和 Git 差异安排在同轮。多词合搜，兼读使用 inspect_code，依赖新结果或超限时再分批。开发、独立测试和只读审查保留各自的验证要求。见[阶段测试](../../tests/test_development.py)。
 
+审查优先发出附状态的 Git 差异。一次响应可能拆成多批，只有同一只读批次内的新增文件全文可与该批首份清单一起核对。[会话驱动](swe_driver.py)保留工具执行、编号、返回与签收顺序，仅将本批证据交给[审查覆盖检查](../tools/README.md#审查覆盖)。LangChain 的工具回调没有宿主批次与 CLI 签收信息。
+
 [CodexChatModel](codex_model.py) 实现 LangChain 的 `BaseChatModel`，在调用前核对[输入预算](../context/README.md#调用前上下文压缩)。[会话驱动](swe_driver.py)负责 App Server 协议，由[工具宿主](../tools/README.md)校验工具请求。命令行通道使用[事件读取](event_stream.py)和[执行监测](execution_monitor.py)，按[工作流规则](../workflow/README.md#执行监测)处理异常与未知结果。
 
 [角色契约](role_contract.py)依据适配器核准的权限与阶段选取工具说明、核验要求和回执结构。复用工作流的 `render_output_schema` 生成 CLI 所需的 Pydantic 契约。LangChain 的 `with_structured_output` 不负责 CLI 的输出文件和沙箱参数。未开启输入压缩时，适配器直接使用刚由 `get_buffer_string` 序列化的原始输入，开启时仍核对压缩结果和完整消息，再决定能否附加源码片段。见[角色调用回归](../../tests/test_reasoning_config.py)。

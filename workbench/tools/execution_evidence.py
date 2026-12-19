@@ -1,7 +1,7 @@
 """一次角色调用内，用宿主沙箱与 App Server 的配对回执核实执行证据。"""
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -13,7 +13,7 @@ from typing import Any, Self
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, model_validator
 
 from workbench.agents import Role
-from workbench.logger import get_request_id, is_current_request
+from workbench.logger import get_request_id, is_current_request, log_event
 
 from .check_tools import (
     format_python_checks,
@@ -29,6 +29,7 @@ _TESTS = {"run_tests", "verify_python"}
 _CHECKS = _TESTS | {"check_diff", "type_check", "run_lint"}
 _GIT = {"git_diff", "git_status"}
 _MAX_HUNKS = 3
+type _Recheck = Callable[[list[tuple[str, object]]], Iterator[ToolBody]]
 
 
 def _is_safe_path(name: str) -> bool:
@@ -174,8 +175,8 @@ class _Review:
         self.status = ""
         self.tracked: set[str] = set()
         self.added: set[str] = set()
-        self.diffs: set[str] = set()
-        self.files: set[str] = set()
+        self.diffs: dict[str, bytes] = {}
+        self.files: dict[str, bytes] = {}
         self.has_global_diff = False
 
     def _clear(self) -> None:
@@ -208,10 +209,11 @@ class _Review:
             items = args.get("items")
             if isinstance(items, list):
                 paths = self.added.intersection(item for item in items if isinstance(item, str))
-                if not complete:
-                    self.files.difference_update(paths)
-                elif len(items) == 1 and text.startswith("[1 ok]\n"):
-                    self.files.update(paths)
+                for added_path in paths:
+                    if not complete:
+                        self.files.pop(added_path, None)
+                    elif len(items) == 1 and text.startswith("[1 ok]\n"):
+                        self.files[added_path] = sha256(text.encode()).digest()
             return
         if name == "git_status":
             self._status(text if complete else "")
@@ -224,29 +226,48 @@ class _Review:
             self.has_global_diff = complete
             self.diffs.clear()
         else:
-            self.diffs.discard(path)
+            self.diffs.pop(path, None)
         if not complete:
             return
         # 只识别行首 Git 头和真实差异块，源码行带有空格或 +/- 前缀。
-        current = ""
-        for row in text.split("\n"):
-            if row.startswith("diff --git "):
-                match = re.fullmatch(r"diff --git a/(\S+) b/\1", row)
-                current = match[1] if match else ""
-            elif (
-                current
-                and (not path or current == path)
-                and re.match(r"@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", row)
+        for block in re.split(r"(?m)(?=^diff --git )", text):
+            match = re.match(r"diff --git a/(\S+) b/\1\n", block)
+            if (
+                match
+                and match[1] in self.tracked
+                and (not path or match[1] == path)
+                and re.search(r"(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", block)
             ):
-                self.diffs.add(current)
+                self.diffs[match[1]] = sha256(block.encode()).digest()
 
-    @property
-    def is_complete(self) -> bool:
-        return bool(
-            (self.tracked or (self.added and self.has_global_diff))
-            and self.tracked <= self.diffs
-            and self.added <= self.files
-        )
+    def covers(self, expected: frozenset[str], recheck: _Recheck) -> bool:
+        if not self.status or not expected <= self.tracked | self.added:
+            log_event("agent.review.manifest", "审查缺少完整变更清单", role=Role.CODE_REVIEWER)
+        elif not self.tracked <= self.diffs.keys() or not (self.tracked or self.has_global_diff):
+            log_event("agent.review.diff", "审查缺少完整差异", role=Role.CODE_REVIEWER)
+        elif not self.added <= self.files.keys():
+            log_event("agent.review.added", "审查缺少新增文件全文", role=Role.CODE_REVIEWER)
+        else:
+            # 只有原覆盖齐全才能复核。按文件比对，避免完整差异超出单次工具上限。
+            calls: list[tuple[str, object]] = [("git_status", {})]
+            calls.extend(("git_diff", {"path": path}) for path in self.diffs)
+            calls.extend(("read_batch", {"items": [path]}) for path in self.files)
+            digests = [
+                sha256(self.status.encode()).digest(),
+                *self.diffs.values(),
+                *self.files.values(),
+            ]
+            for body, digest in zip(recheck(calls), digests, strict=True):
+                if body.status == "error" or body.truncated or "[redacted]" in body.text:
+                    log_event(
+                        "agent.review.unavailable", "审查无法复核变更", role=Role.CODE_REVIEWER
+                    )
+                    return False
+                if sha256(body.text.encode()).digest() != digest:
+                    log_event("agent.review.stale", "审查清单或文件已变化", role=Role.CODE_REVIEWER)
+                    return False
+            return True
+        return False
 
 
 class _Turn:
@@ -266,6 +287,7 @@ class _Turn:
         self.verified: set[str] = set()
         self.passed = self.failed = self.changes = 0
         self.diff_read = self.finished = False
+        self.review_complete: bool | None = None
         self.is_confirmed = True
         self.has_test_failure = False
 
@@ -350,6 +372,23 @@ class _Turn:
                 ):
                     failure.is_rechecked = True
 
+    def record_batch(
+        self, entries: Sequence[tuple[str, tuple[str, object], dict[str, object]]]
+    ) -> None:
+        """仅在本批首份清单之前暂缓登记全文。之后清单再变仍须重新读取。"""
+        if self.review:
+            for i, (_, (name, args), _) in enumerate(entries):
+                if name == "git_status" or (
+                    name == "git_diff"
+                    and isinstance(args, dict)
+                    and args.get("include_status") is True
+                ):
+                    prefix = sorted(entries[: i + 1], key=lambda e: e[1][0] == "read_batch")
+                    entries = [*prefix, *entries[i + 1 :]]
+                    break
+        for key, (name, args), reply in entries:
+            self.record(key, name, args, reply)
+
     def record(self, key: str, name: str, arguments: Any, reply: dict[str, Any]) -> None:
         if name not in _CHECKS and name not in _GIT and not (self.review and name == "read_batch"):
             return
@@ -416,6 +455,11 @@ class _Turn:
             self.diff_read = False
             self.visible.clear()
 
+    def finish(self, recheck: _Recheck) -> None:
+        if self.review and self.is_confirmed and not self.active and not self.pending:
+            self.review_complete = self.review.covers(self.expected, recheck)
+        self.finished = True
+
     def snapshot(self) -> VerificationEvidence:
         if not self.finished or self.active or self.pending:
             return VerificationEvidence(is_confirmed=False, failed=self.failed + 1)
@@ -431,12 +475,7 @@ class _Turn:
             changed_paths=tuple(sorted(self.visible)),
             head_hunks=self.head_hunks,
             diff_read=self.diff_read,
-            review_complete=(
-                self.review.is_complete
-                and self.expected <= (self.review.tracked | self.review.added)
-                if self.review
-                else None
-            ),
+            review_complete=self.review_complete,
         )
 
 

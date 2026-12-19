@@ -213,6 +213,7 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 | `agent.started` | `role` 代表实际开始处理的角色。仅出现创建或复用事件的角色不计入调用 |
 | `request.workflow` | [自动开发流程](../../workflow/intent/README.md#自动开发流程)已有进度变化。统计字段仅用于生成独立的 `workflows`，不进入导出的事件 |
 | `agent.plan.failed`、`agent.review.invalid` | 分别表示需求、任务或审查回执校验失败，不展示答复原文 |
+| `agent.review.manifest`、`agent.review.diff`、`agent.review.added`、`agent.review.stale`、`agent.review.unavailable` | 审查覆盖核对时依次表示清单不足、差异不足、缺少新增文件全文、版本变化、无法复核。仅显示固定原因，终态仍由工作流判定 |
 | `agent.plan.blocked`、`agent.review.blocked`、`agent.review.failed` | 分别表示需求受阻、缺少审查条件或审查执行失败，按返回结果停止流程 |
 | `agent.defects`、`agent.repair.limit` | 独立测试或审查明确报告代码缺陷、三轮修复用尽后暂停。均仅给出固定说明，缺陷内容保留在原任务库 |
 | `agent.defects.repeated`、`agent.repair.completed` | 本批存在同一开发项的问题描述重复、本轮修复回执收齐。均只返回固定说明，不表示已经复测通过 |

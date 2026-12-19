@@ -10,6 +10,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from hashlib import sha256
+from itertools import batched
 from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
 from time import monotonic, sleep
@@ -24,7 +25,7 @@ from workbench.tools import agent_tools
 from workbench.tools.continuation import current_reads
 from workbench.tools.execution_evidence import bind_evidence
 from workbench.tools.file_snapshot import read_snapshot
-from workbench.tools.tool_reply import decode_reply
+from workbench.tools.tool_reply import ToolBody, decode_reply
 from workbench.workflow.intent.task_state import MonitoringInterruptedError
 from workbench.workflow.task_store import check_cancellation
 
@@ -589,6 +590,16 @@ class _Session:
             raise MonitoringInterruptedError("动态工具调用监测已中断")
         check_cancellation(self.request_id, in_flight=True)
 
+    def recheck_review(self, calls: list[tuple[str, object]]) -> Iterator[ToolBody]:
+        for group in batched(calls, agent_tools.MAX_READ_BATCH_SIZE):
+            self._guard_tools()
+            replies = agent_tools.recheck_review_batch(self.args[0], self.cwd, group)
+            self._guard_tools()
+            for (name, _), reply in zip(group, replies, strict=True):
+                _check_tool_outcome(name, reply)
+            for (name, _), reply in zip(group, replies, strict=True):
+                yield decode_reply(name, reply)
+
     def flush_reads(self) -> None:
         if not self.queued_reads:
             return
@@ -612,8 +623,7 @@ class _Session:
         self._guard_tools()
         # CLI 完成事件不能证明模型看到了正文。缓存命中也传递沙箱复核后的原回执。
         if self.evidence is not None:
-            for key, (name, arguments), reply in zip(batch, calls, results, strict=True):
-                self.evidence.record(key, name, arguments, reply)
+            self.evidence.record_batch(list(zip(batch, calls, results, strict=True)))
         # 按最终发送内容等待 CLI 确认，不能用编号已生成或宿主排队代替回执。
         if current_reads() is not None:
             for call_id, (name, _), result in zip(batch, calls, results, strict=True):
@@ -975,8 +985,8 @@ def run_metered(
         if session.output is not None:
             with session.output.open("x", encoding="utf8") as fp:
                 fp.write(session.reply)
-        if session.evidence is not None:
-            session.evidence.finished = events.has_completed and not events.has_failed
+        if session.evidence is not None and events.has_completed and not events.has_failed:
+            session.evidence.finish(session.recheck_review)
     except (OSError, ValueError, KeyError, AttributeError, TypeError, RecursionError):
         log_event("stream.failed", "执行通道中断", role=events.role, level=logging.ERROR)
         raise MonitoringInterruptedError("执行通道中断") from None

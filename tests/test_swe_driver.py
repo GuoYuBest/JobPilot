@@ -11,6 +11,7 @@ from unittest.mock import ANY, Mock, call, patch
 import pytest
 
 from workbench.agents import Role
+from workbench.logger import request_context
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_usage import TurnMeter, measure_trial, start_meter
 from workbench.models import swe_driver
@@ -19,6 +20,7 @@ from workbench.models.native_usage import NativeUsage
 from workbench.models.swe_driver import PlanningStep, _Session, run_metered
 from workbench.tools import agent_tools, tool_cache
 from workbench.tools.continuation import read_session
+from workbench.tools.execution_evidence import collect_evidence
 from workbench.tools.tool_reply import decode_reply
 from workbench.workflow import task_store
 from workbench.workflow.chat_request import ChatRequest
@@ -503,24 +505,90 @@ def _read_once(session: _Session, path: str = "sample.py", **overrides: object) 
     return _invoke_once(session, "read_batch", {"items": [path]}, **overrides)
 
 
+def _queue_tool(
+    session: _Session, name: str, arguments: dict[str, object]
+) -> tuple[int, dict[str, Any]]:
+    index = len(session.requests)
+    call_id = f"tool-{index}"
+    args = dict(tool=name, arguments=arguments)
+    item: dict[str, Any] = dict(type="dynamicToolCall", namespace="jobpilot", id=call_id, **args)
+    params = dict(threadId="t", turnId="r", item=item)
+    session.receive(json.dumps(dict(method="item/started", params=params)).encode())
+    _dynamic_call(session, rpc_id=index, callId=call_id, **args)
+    return index, params
+
+
 def _invoke_once(
     session: _Session, name: str, arguments: dict[str, object], **overrides: object
 ) -> dict[str, Any]:
-    index = len(session.requests)
-    args = dict(tool=name, arguments=arguments)
-    item: dict[str, Any] = dict(type="dynamicToolCall", namespace="jobpilot", id=str(index), **args)
-    params = dict(threadId="t", turnId="r", item=item)
-    session.receive(json.dumps(dict(method="item/started", params=params)).encode())
-    _dynamic_call(session, rpc_id=index, callId=str(index), **args)
+    index, params = _queue_tool(session, name, arguments)
     session.flush_reads()
     response = json.loads(session.pending)
     assert response["id"] == index
     session.pending = b""
     result: dict[str, Any] = response["result"]
+    item = params["item"]
     item.update(result, status="completed")
     item.update(overrides)
     session.receive(json.dumps(dict(method="item/completed", params=params)).encode())
     return result
+
+
+@pytest.mark.parametrize("mode", ["diff_first", "read_first", "separate", "swapped", "tester"])
+def test_review_added_file_in_read_batch(mode: str) -> None:
+    role = Role.TEST_ENGINEER if mode == "tester" else Role.CODE_REVIEWER
+    with (
+        evaluation_workspace("gpt-test") as root,
+        request_context("a" * 32),
+        collect_evidence(role) as stage,
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(
+            agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)
+        ) as sandbox,
+    ):
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        path = "test_added.py"
+        (root / path).write_text("def test_added(): pass\n", encoding="utf8")
+        session = _reader(root, role)
+        calls: list[tuple[str, dict[str, object]]] = [
+            ("read_batch", {"items": [path]}),
+            ("git_diff", {"include_status": True}),
+        ]
+        if mode == "diff_first":
+            calls.reverse()
+        if mode == "separate":
+            assert _invoke_once(session, *calls.pop(0))["success"]
+        queued = [_queue_tool(session, *entry) for entry in calls]
+        session.flush_reads()
+        assert sandbox.call_count == (2 if mode == "separate" else 1)
+        replies = [json.loads(line) for line in session.pending.splitlines()]
+        session.pending = b""
+        assert [reply["id"] for reply in replies] == [index for index, _ in queued]
+        for (name, _), reply in zip(calls, replies, strict=True):
+            body = decode_reply(name, reply["result"])
+            assert body.status == "ok" and not body.truncated
+            assert ("def test_added()" if name == "read_batch" else f"?? {path}") in body.text
+        # 逆序签收。仅错配正文时，原编号与参数仍合法，但证据必须失效。
+        if mode == "swapped":
+            replies.reverse()
+        for (_, params), reply in zip(reversed(queued), reversed(replies), strict=True):
+            params["item"].update(reply["result"], status="completed")
+            session.receive(json.dumps(dict(method="item/completed", params=params)).encode())
+        session.receive(
+            b'{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"r",'
+            b'"status":"completed"}}}'
+        )
+        assert session.evidence is not None
+        assert session.events.has_completed and not session.events.has_failed
+        session.evidence.finish(session.recheck_review)
+        assert sandbox.call_count == (1 if mode in ("swapped", "tester") else 2)
+    proof = stage.snapshot()
+    assert proof is not None
+    assert proof.is_confirmed is (mode != "swapped")
+    if mode in ("tester", "swapped"):
+        assert proof.review_complete is None
+    else:
+        assert proof.diff_read and proof.review_complete is (mode != "separate")
 
 
 @pytest.mark.parametrize("mode", ["read", "verify", "between", "unknown"])

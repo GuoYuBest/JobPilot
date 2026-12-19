@@ -192,13 +192,18 @@ def test_snapshot_orders_archives_and_rebuilds_safe_messages(tmp_path: Path) -> 
         assert active.read_bytes() == original
 
 
-def test_retrieval_and_summary_events_survive_live_and_history_reads(tmp_path: Path) -> None:
+def test_review_retrieval_and_summary_events_survive_live_and_history_reads(tmp_path: Path) -> None:
     active = tmp_path / "llm.jsonl"
     active.write_bytes(_line())
     feed = EventFeed(tmp_path)
     first = feed.read()
     assert first and first[1] == "snapshot"
     expected = [
+        ("agent.review.manifest", "审查缺少完整变更清单", "INFO", None),
+        ("agent.review.diff", "审查缺少完整差异", "INFO", None),
+        ("agent.review.added", "审查缺少新增文件全文", "INFO", None),
+        ("agent.review.stale", "审查清单或文件已变化", "INFO", None),
+        ("agent.review.unavailable", "审查无法复核变更", "INFO", None),
         *(("retrieval.extracted", "检索词提取完成", "INFO", i + 0.5) for i in range(8)),
         ("retrieval.static", "已提供静态定位候选", "INFO", 2.0),
         ("retrieval.no_match", "预检索未定位，需角色补查", "INFO", 2.0),

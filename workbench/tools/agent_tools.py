@@ -615,6 +615,22 @@ def _sandbox(
     return [{"reply": _result(error=error)} for _ in jobs]
 
 
+def recheck_review_batch(
+    executable: str, root: Path, calls: tuple[tuple[str, object], ...]
+) -> list[_Reply]:
+    """宿主复核不改变模型读取缓存、续读编号或调用次数。"""
+    if not 1 <= len(calls) <= MAX_READ_BATCH_SIZE or any(
+        name not in {"git_status", "git_diff", "read_batch"} for name, _ in calls
+    ):
+        raise ValueError("审查复核批次无效")
+    jobs = [{"name": name, "arguments": _validate(name, args, False)} for name, args in calls]
+    start = perf_counter()
+    try:
+        return [item["reply"] for item in _sandbox(executable, root, False, jobs)]
+    finally:
+        tool_cache.record_timing("read", (perf_counter() - start) * 1000)
+
+
 def call_read_batch(executable: str, root: Path, calls: list[tuple[str, object]]) -> list[_Reply]:
     """按参数去重。同请求只共享成功读取，命中前由当前只读沙箱检查文件。"""
     if not 1 <= len(calls) <= MAX_READ_BATCH_SIZE:
