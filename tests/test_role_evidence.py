@@ -27,10 +27,12 @@ from workbench.models import codex_model, query_features
 from workbench.models.codex_process import CodexCall
 from workbench.models.codex_workspace import evaluation_workspace
 from workbench.retrieval import semantic_rank
+from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.project_ranking import retrieval_session
 from workbench.tools.evidence_gate import ReadGate
 from workbench.tools.evidence_scope import current_evidence, use_evidence
-from workbench.tools.retrieval_scope import runtime_task_scope
+from workbench.tools.read_metrics import measure_read_requests
+from workbench.tools.retrieval_scope import SourceEvidence, runtime_task_scope
 from workbench.workflow.intent.task_state import MonitoringInterruptedError, TaskCancelledError
 
 _FILE = "workbench/context/invoice.py"
@@ -88,6 +90,7 @@ def test_prompt_selection_once_per_trial_and_current_source_per_role(model_calls
         patch.object(codex_model, "is_request_tracked", return_value=True),
         patch.object(codex_model, "resolve_codex_cli", return_value="codex"),
         patch.object(CodexCall, "invoke", return_value="ok") as invoke,
+        measure_read_requests(track_coverage=True) as sample,
     ):
         stages: tuple[tuple[role_agents.RolePhase, Role], ...] = (
             ("document", _PM),
@@ -125,6 +128,9 @@ def test_prompt_selection_once_per_trial_and_current_source_per_role(model_calls
                 assert "count: int" not in prompt
         assert model_calls.call_count == 2
         assert len(invoke.call_args_list) == 5
+        assert sample.coverage()[_DEV.value].initial == {"full": 1}
+        assert sample.coverage()[_PM.value].initial == {"full": 2}
+        assert sample.coverage()[Role.TEST_ENGINEER.value].requests == {}
         with (
             patch.object(codex_model, "build_source_context", return_value=""),
             pytest.raises(ContextCompressionError),
@@ -143,6 +149,62 @@ def test_prompt_selection_once_per_trial_and_current_source_per_role(model_calls
             )
         assert invoke.call_count == 5
     assert current_evidence() is None
+
+
+def test_exclusive_coverage_matches_current_numbered_material(tmp_path: Path) -> None:
+    primary = Symbol(_FILE + ":Invoice", 1, 2, "class Invoice:\n    count: int", "")
+    partial = Symbol(_LOAD, 5, 6, 'def load():\n    return "hidden"', "")
+    position = Symbol(_SAVE, 8, 8, "def save(): pass  # hidden", "")
+    entries: list[tuple[str, int, int, str]] = []
+    with (
+        use_evidence(tmp_path, _TASK, _TASK) as scope,
+        patch.object(
+            evidence,
+            "role_sources",
+            return_value=SourceEvidence(excerpts=(primary, partial, position)),
+        ),
+    ):
+        text = build_source_context(
+            tmp_path, "task", role=_DEV, locations=(_SAVE + "@999",), coverage=entries
+        )
+        assert entries == [
+            (primary.name, 1, 2, "full"),
+            (_LOAD, 5, 6, "partial"),
+            (_SAVE, 8, 8, "coordinate"),
+        ]
+        assert "代码2,3未完整展示" in text and "read_batch" in text and "省略 L6-6" in text
+        assert "代码3 " + _SAVE in text and "hidden" not in text and "999" not in text
+        assert len(text) <= 1800 and scope.known == {primary.name, _LOAD, _SAVE}
+        assert not build_source_context(tmp_path, "task", role=_DEV, limit=20)
+        assert not scope.known
+
+
+def test_exclusive_reserves_short_case_and_bound_call_with_long_primary(tmp_path: Path) -> None:
+    def make(name: str, code: str) -> Symbol:
+        return Symbol(name, 1, code.count("\n") + 1, code, "")
+
+    primary = make(
+        _FILE + ":Invoice", "class Invoice:\n" + "    value: int\n" * 110 + "    end: int"
+    )
+    helper = make("tests/test_invoice.py:factory", "def factory():\n    return Invoice()")
+    case = make(
+        "tests/test_invoice.py:test_invoice",
+        "def test_invoice():\n" + "    assert factory().value == 1\n" * 9 + "    assert Invoice()",
+    )
+    entries: list[tuple[str, int, int, str]] = []
+    with (
+        use_evidence(tmp_path, _TASK, _TASK),
+        patch.object(
+            evidence, "role_sources", return_value=SourceEvidence(excerpts=(primary, helper, case))
+        ),
+    ):
+        text = build_source_context(
+            tmp_path, "test", role=Role.TEST_ENGINEER, coverage=entries, limit=1080
+        )
+    assert len(text) <= 1080 and "class Invoice" in text and "省略" in text
+    assert (case.name, case.start, case.end, "full") in entries
+    assert "11:     assert Invoice()" in text
+    assert "代码1未完整展示" in text
 
 
 def test_verified_planning_handoff_is_visible_and_readable(

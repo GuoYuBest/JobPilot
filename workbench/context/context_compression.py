@@ -96,6 +96,7 @@ def fit_role_material(
     sources: Callable[[int, tuple[Part, ...]], str],
     from_original: bool = False,
     require_sources: bool = False,
+    on_sources_fitted: Callable[[], None] | None = None,
 ) -> tuple[str, int, int] | None:
     """只在原始消息中插入可选材料，先为任务、权限和回执留出预算。"""
     if not from_original and prompt != prefix + get_buffer_string(messages, format="xml"):
@@ -129,6 +130,8 @@ def fit_role_material(
             candidate = render(material)
             tokens = estimate_tokens(candidate + schema)
             if tokens <= budget:
+                if excerpt and material == combined and on_sources_fitted is not None:
+                    on_sources_fitted()
                 return candidate, len(material), tokens
     return None
 

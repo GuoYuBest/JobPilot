@@ -16,7 +16,7 @@ from workbench.monitor.backend.monitor_events import MonitorEvent
 from workbench.tools.continuation import ReadFollowup
 from workbench.tools.evidence_scope import DENIALS
 from workbench.tools.file_snapshot import read_snapshot
-from workbench.tools.read_metrics import ReadRequests
+from workbench.tools.read_metrics import ReadRequests, SourceCoverage
 from workbench.tools.tool_cache import ReadOverlap, ReadQuality, ReadRecovery, ToolTimings
 from workbench.workflow.entry import development_build_id
 
@@ -210,6 +210,9 @@ class TrialMetrics(_Record):
     read_requests: dict[str, ReadRequests] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    source_coverage: dict[str, SourceCoverage] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     gemma_usage: AssistUsage | None = Field(default=None, exclude_if=lambda value: value is None)
     evidence_denials: dict[str, dict[str, Annotated[int, Field(gt=0, le=_MAX)]]] | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -243,6 +246,23 @@ class TrialMetrics(_Record):
             or not self.read_requests.keys() <= {role.value for role in Role}
         ):
             raise ValueError("搜读统计缺少对应的工作台作答")
+        if self.source_coverage is not None:
+            if (
+                not self.source_coverage
+                or not self.request_id
+                or self.case != "JP-001"
+                or self.conditions.policy != "runtime"
+                or self.conditions.mode not in ("standard", "gemma_only")
+                or not self.conditions.standard_tools
+                or not self.source_coverage.keys() <= {role.value for role in Role}
+            ):
+                raise ValueError("首轮源码统计缺少对应的实际策略作答")
+            for role, counts in self.source_coverage.items():
+                profile = (self.read_requests or {}).get(role)
+                if sum(counts.requests.values()) > (
+                    sum(profile.selectors.values()) if profile else 0
+                ):
+                    raise ValueError("首轮源码关联的读取项超出实际请求")
         if self.gemma_usage is not None and (
             self.conditions.retrieval != "gemma_code"
             or self.conditions.mode == "resume"

@@ -11,6 +11,15 @@ _TARGET = "workbench/context/cost.py:total"
 _UI = "frontend/table.ts:render"
 
 
+@pytest.mark.parametrize("phase", ["document", "task", "repair", "review", "test"])
+def test_exclusive_plan_uses_only_visible_code_ordinals(phase: str) -> None:
+    visible = (_TARGET, _SEEN, _TARGET + "_other")
+    plan = plan_reads(phase, (_UI,), frozenset({_SEEN}), visible, exclusive=True)
+    assert "代码1,3" in plan and "read_batch" in plan
+    assert "search_code" not in plan and "inspect_code" not in plan and _UI not in plan
+    assert not plan_reads(phase, (_UI,), frozenset(visible), visible, exclusive=True)
+
+
 @pytest.mark.parametrize("phase", ["task", "repair", "test", "review"])
 def test_positions_are_original_ordinals_excluding_covered_and_repeated(phase: str) -> None:
     locations = (_SEEN + "@12", "../bad.py:run", _TARGET, _TARGET + "@9", _UI + "@16")

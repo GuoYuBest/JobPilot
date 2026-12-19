@@ -54,10 +54,18 @@ def plan_reads(
     symbols: tuple[str, ...],
     *,
     focus_ranges: dict[str, tuple[int, int]] | None = None,
+    exclusive: bool = False,
 ) -> str:
     """跨材料从 1 编号。过滤、去重均不改变原序号，绝不将材料内容拼入指令。"""
     if phase not in ("document", "task", "repair", "test", "review"):
         return ""
+    if exclusive:
+        # 编号只指向最终列出的代码，绝不沿用交接编号、路径或旧行号。
+        gaps = [i for i, key in enumerate(symbols, 1) if key not in covered]
+        if not gaps:
+            return ""
+        ids = _numbers(gaps, _MAX_ITEMS)
+        return _PREFIX + f"代码{ids}未完整展示。仅将必要且独立的缺口按当前坐标合并到 read_batch。"
     reads: list[int] = []
     searches: list[int] = []
     ranges: list[str] = []

@@ -19,7 +19,7 @@ from workbench.retrieval.code_search import (
     covered_definitions,
     current_source_plan,
 )
-from workbench.retrieval.index import _is_test
+from workbench.retrieval.index import _is_test, is_test_case
 from workbench.retrieval.project_ranking import _NEGATIVE, _scope
 from workbench.retrieval.query import SOURCE_PATH
 from workbench.tools.agent_tools import redact_source
@@ -44,6 +44,8 @@ from workbench.tools.tool_scope import (
     require_source,
     source_scope,
 )
+
+type _Coverage = list[tuple[str, int, int, str]]
 
 _LIMIT = 1800
 _CHANGE_READ_LIMIT = 4
@@ -307,7 +309,7 @@ def _excerpt(
         and len(symbol.code) < complete_limit
         and all(line.strip() or (allow_blank_lines and not line.strip(" \t")) for line in lines)
     ):
-        body = "\n".join(f"{i}: {line}" for i, line in enumerate(lines, symbol.start))
+        body = _number(lines, symbol.start)
         if (
             len(header) + len(body) + 1 <= complete_limit
             and redact_source(symbol.code) == symbol.code
@@ -446,6 +448,23 @@ def _field_block(symbol: Symbol, heading: str, limit: int) -> str:
     return text + missing if complete else ""
 
 
+def _body_reserve(
+    symbol: Symbol, role: Role, primary: str, hints: dict[str, tuple[int, str]]
+) -> int:
+    """按带行号的正文长度预留空间，短定义用实际长度，长定义只留重点窗口。"""
+    path = symbol.name.partition(":")[0]
+    is_case = role is Role.TEST_ENGINEER and _is_test(path) and is_test_case(symbol)
+    has_focus = symbol.name in hints or symbol.call_line(primary) is not None
+    ceiling = 470 if is_case else 360 if has_focus else 300
+    if len(symbol.code) < ceiling:
+        length = len(_number(symbol.code.split("\n"), symbol.start)) + 1
+        if symbol.name in hints:
+            length += 1 + len(hints[symbol.name][1])
+        if length <= ceiling:
+            return length
+    return 260 if is_case or has_focus else 180
+
+
 def _role_context(
     root: Path,
     phase: str | None,
@@ -454,6 +473,7 @@ def _role_context(
     change_parts: tuple[Part, ...],
     scope: EvidenceScope,
     locations: tuple[str, ...],
+    coverage: _Coverage | None,
 ) -> str:
     from .role_evidence import role_sources
 
@@ -465,37 +485,60 @@ def _role_context(
         rows = _change_rows(root, change_parts, evidence.snapshots)
         outline = _module_outline(root, {primary.partition(":")[0]})
     notice = evidence.summary + _NOTICE + _ROLE_FOCUS[role]
-    headings = [f"{s.name} L{s.start}-{s.end}" for s in selected]
+    names = tuple(s.name for s in selected)
+    headings = [f"代码{i} {s.name} L{s.start}-{s.end}" for i, s in enumerate(selected, 1)]
     remaining = limit - len("\n".join([notice, *headings]))
     if outline and remaining > len(outline) + 900:
         notice += "\n" + outline
         remaining -= len(outline) + 1
     parts = [notice]
+    covered: set[str] = set()
+    reserves = [360, *(_body_reserve(s, role, primary, hints) for s in selected[1:])]
+    # 优先保证主定义正文。小预算宁可省掉补读建议，也不能挤掉必要证据。
+    plan_size = len(plan_reads(phase, (), frozenset(), names, exclusive=True)) + 1
+    if remaining <= plan_size + 360:
+        plan_size = 0
     for i, (symbol, heading) in enumerate(zip(selected, headings, strict=True)):
-        # 先为每个坐标留位。短定义用不完的余额交给后续调用方、约束或用例。
-        reserve = 180 * (len(selected) - i - 1)
-        cap = min(remaining, max(remaining - reserve, 360)) + len(heading)
+        # 保持 Gemma 的顺序。未用完的额度留给后项，避免首个长类挤掉短用例。
+        reserve = sum(reserves[i + 1 :])
+        room = max(0, remaining - plan_size)
+        available = min(room, max(room - reserve, reserves[i]))
         focus, change = hints.get(symbol.name, (None, ""))
-        excerpt, _ = _excerpt(
-            symbol,
-            cap,
-            focus,
-            primary if i else None,
-            change,
-            heading,
-            complete_limit=cap,
-            allow_blank_lines=True,
-            allow_config_hint=True,
-        )
+        # 主定义首行过长时可借用辅助正文的份额，仍保留所有已选坐标。
+        for size in (available, remaining) if not i and available < remaining else (available,):
+            cap = size + len(heading)
+            excerpt, complete = _excerpt(
+                symbol,
+                cap,
+                focus,
+                primary if i else None,
+                change,
+                heading,
+                complete_limit=cap,
+                allow_blank_lines=True,
+                allow_config_hint=True,
+            )
+            if excerpt:
+                if size > room:
+                    plan_size = 0
+                break
         if not i and not excerpt:
             return ""
+        if complete:
+            covered.add(symbol.name)
+        if coverage is not None:
+            state = "full" if complete else "partial" if excerpt else "coordinate"
+            coverage.append((symbol.name, symbol.start, symbol.end, state))
         if excerpt and (duplicates := rows.get(symbol.name.partition(":")[0])):
             excerpt = _reference_change_rows(excerpt, duplicates)
         parts.append(excerpt or heading)
         remaining -= len(parts[-1]) - len(heading)
     if remaining < 0:
         return ""
-    scope.known = frozenset(s.name for s in selected)
+    plan = plan_reads(phase, (), frozenset(covered), names, exclusive=True)
+    if plan and len("\n".join(parts)) + len(plan) + 1 <= limit:
+        parts.append(plan)
+    scope.known = frozenset(names)
     return "\n".join(parts)
 
 
@@ -507,6 +550,7 @@ def build_source_context(
     role: Role | None = None,
     limit: int = _LIMIT,
     change_parts: tuple[Part, ...] = (),
+    coverage: _Coverage | None = None,
 ) -> str:
     """只使用本次定位选中的符号，重新核验清单与文件内容。失败保留原坐标核查路径。"""
     limit = min(_LIMIT, limit)
@@ -525,7 +569,7 @@ def build_source_context(
             raise ContextCompressionError("独占定位缺少角色")
         try:
             visible = locations if phase in ("task", "repair", "test", "review") else ()
-            return _role_context(root, phase, role, limit, change_parts, scope, visible)
+            return _role_context(root, phase, role, limit, change_parts, scope, visible, coverage)
         except (MonitoringInterruptedError, TaskPersistenceError):
             raise
         except (OSError, RuntimeError, ValueError, ToolError, tokenize.TokenError, SyntaxError):
@@ -548,6 +592,8 @@ def build_source_context(
     )
     discovered = discovery.excerpts
     evidence = discovery.render()
+    if coverage is not None:
+        coverage.extend((m.name, m.line, m.end, "coordinate") for m in discovery.rows)
     # 保留直接点名和变动线索。分派位置只在已核准的候选中优先，不据此打开新文件。
     selected = [s for s, _ in candidates if s.name in changes] or [s for s, _ in candidates[:1]]
     pool = [*discovered, *(s for s, _ in candidates)]
@@ -669,6 +715,17 @@ def build_source_context(
                     if match:
                         del discovery.rows[match]
                     shown.append(symbol.name)
+                    if coverage is not None:
+                        if match:
+                            coverage.remove((match.name, match.line, match.end, "coordinate"))
+                        coverage.append(
+                            (
+                                symbol.name,
+                                symbol.start,
+                                symbol.end,
+                                "full" if complete else "partial",
+                            )
+                        )
                     if complete:
                         covered.update(covered_definitions(root, symbol))
                     elif is_planning and index == 0 and symbol.name == target:

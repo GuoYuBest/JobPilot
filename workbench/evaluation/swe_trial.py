@@ -386,7 +386,7 @@ def attempt(
         with (
             measure_trial() as meters,
             measure_overlap() if metrics and not resume_access else nullcontext() as sample,
-            measure_read_requests()
+            measure_read_requests(track_coverage=runtime_policy and task.id == "JP-001")
             if metrics and metrics.conditions.standard_tools and not resume_access
             else nullcontext() as reads,
         ):
@@ -399,6 +399,7 @@ def attempt(
                 metrics.intervals = sample.snapshot()
             if reads is not None and metrics and result.request_id:
                 metrics.read_requests = reads.snapshot() or None
+                metrics.source_coverage = reads.coverage() or None
             if resume_access is None:
                 _record_stages(result, meters, dest)
                 if native_agents and not (

@@ -11,6 +11,7 @@ from workbench.models.query_features import CodeMap as CodeMap
 from workbench.models.query_features import select_candidates, select_role_cards
 from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.code_search import build_candidate_cards
+from workbench.retrieval.index import _is_test, is_test_case
 from workbench.tools.retrieval_scope import plan_code_reads
 from workbench.tools.tool_scope import PRIVATE_KEY, redact_source
 from workbench.workflow.intent.output_schema import render_output_schema
@@ -92,6 +93,9 @@ def select_role_evidence(
     ):
         raise ValueError("角色证据候选无效")
     cards = _build_evidence_cards(task, [s for _, s in candidates])
-    return select_role_cards(
-        task, [(kind, card) for (kind, _), card in zip(candidates, cards, strict=True)]
-    )
+    rows = []
+    for (kind, symbol), card in zip(candidates, cards, strict=True):
+        if kind in ("test", "related_test") and _is_test(symbol.name.partition(":")[0]):
+            kind += "_case" if is_test_case(symbol) else "_helper"
+        rows.append((kind, card))
+    return select_role_cards(task, rows)

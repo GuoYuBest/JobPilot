@@ -1,4 +1,4 @@
-"""SWE 模型发起的搜读。只累计宿主准备发送的回执，不保留选择项或正文。"""
+"""SWE 模型发起的搜读。按当前首包比对请求，归档仅保留计数。"""
 
 from collections import Counter, defaultdict
 from collections.abc import Iterator
@@ -23,8 +23,29 @@ _TOOLS = {"read_batch", "inspect_code", "search_code"}
 _SELECTORS = {"file", "lines", "symbol", "heading", "continuation", "unknown"}
 _SOURCES = {"source", "test", "document", "other", "unknown"}
 _GAPS = {"file", "batch", "search", "line", "unknown"}
+_COVERAGE = {"full", "partial", "coordinate"}
 _MAX = 2**53 - 1
 type _Counts = dict[str, Annotated[int, Field(gt=0, le=_MAX)]]
+type _Entry = tuple[str, int, int, str]
+
+
+class SourceCoverage(BaseModel):
+    """首包按定义计，后续按请求项计。两者不要求一一对应。"""
+
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+    initial: _Counts
+    requests: _Counts
+
+    @model_validator(mode="after")
+    def check_counts(self) -> Self:
+        if (
+            not self.initial.keys() <= _COVERAGE
+            or not 0 < sum(self.initial.values()) <= _MAX
+            or not self.requests.keys() <= self.initial.keys() | {"overlap", "outside", "unknown"}
+            or sum(self.requests.values()) > _MAX
+        ):
+            raise ValueError("首轮源码覆盖统计不一致")
+        return self
 
 
 class ReadRequests(BaseModel):
@@ -62,15 +83,15 @@ class ReadRequests(BaseModel):
         return self
 
 
-def _classify_item(root: Path, item: object) -> tuple[str, str]:
+def _classify_item(root: Path, item: object) -> tuple[str, str, str, str]:
     if not isinstance(item, str):
-        return "unknown", "unknown"
+        return "unknown", "unknown", "", ""
     if item.startswith("@more-"):
-        return "continuation", "unknown"
+        return "continuation", "unknown", "", ""
     try:
         path, marker, selector = source_tools._split_item(root, item)
     except ToolError:
-        return "unknown", "unknown"
+        return "unknown", "unknown", "", ""
     if not marker:
         kind = "file"
     elif marker == "#":
@@ -78,12 +99,38 @@ def _classify_item(root: Path, item: object) -> tuple[str, str]:
     else:
         kind = "lines" if source_tools._RANGE.fullmatch(selector) else "symbol"
     if path.endswith(".md"):
-        return kind, "document"
-    if _is_test(path):
-        return kind, "test"
-    if path.endswith((".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".css", ".html", ".vue")):
-        return kind, "source"
-    return kind, "other"
+        source = "document"
+    elif _is_test(path):
+        source = "test"
+    elif path.endswith((".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".css", ".html", ".vue")):
+        source = "source"
+    else:
+        source = "other"
+    return kind, source, path, selector
+
+
+def _relation(entries: tuple[_Entry, ...], kind: str, path: str, selector: str) -> str:
+    """只比较请求坐标。跨边界或同时命中父子定义均不推断为已完整提供。"""
+    if not path:
+        return "unknown"
+    local = [entry for entry in entries if entry[0].partition(":")[0] == path]
+    if not local:
+        return "outside"
+    if kind == "file":
+        return "overlap"
+    if kind == "symbol":
+        target = path + ":" + selector.partition("@")[0]
+        states = [entry[3] for entry in local if entry[0] == target]
+        return states[0] if len(states) == 1 else "unknown"
+    if kind != "lines":
+        return "unknown"
+    start, end = map(int, selector.split("-"))
+    if not 1 <= start <= end:
+        return "unknown"
+    hits = [entry for entry in local if entry[1] <= end and entry[2] >= start]
+    if len(hits) == 1 and hits[0][1] <= start and end <= hits[0][2]:
+        return hits[0][3]
+    return "overlap" if hits else "outside"
 
 
 @dataclass
@@ -95,6 +142,9 @@ class _Summary:
     gaps: Counter[str] = field(default_factory=Counter)
     truncated: int = 0
     empty: int = 0
+    entries: tuple[_Entry, ...] = field(default=(), repr=False)
+    initial: Counter[str] = field(default_factory=Counter)
+    requests: Counter[str] = field(default_factory=Counter)
 
     def record(self, root: Path, name: str, args: object, reply: dict[str, object]) -> None:
         body = decode_reply(name, reply)
@@ -115,15 +165,32 @@ class _Summary:
         if not isinstance(items, list) or not 1 <= len(items) <= limit:
             items = [None]
         for item in items:
-            kind, source = _classify_item(root, item)
+            kind, source, path, selector = _classify_item(root, item)
             self.selectors[kind] += 1
             self.sources[source] += 1
+            if self.entries:
+                relation = (
+                    _relation(self.entries, kind, path, selector)
+                    if body.status == "ok"
+                    else "unknown"
+                )
+                self.requests[relation] += 1
 
 
 class _Sample:
-    def __init__(self) -> None:
+    def __init__(self, *, track_coverage: bool) -> None:
+        self.track_coverage = track_coverage
         self._roles: defaultdict[str, _Summary] = defaultdict(_Summary)
         self._lock = Lock()
+
+    def start_context(self, role: Role, entries: list[_Entry]) -> None:
+        """同角色新调用一律替换旧坐标，空列表表示本次没有可核实的源码包。"""
+        if not self.track_coverage:
+            return
+        with self._lock:
+            data = self._roles[role.value]
+            data.entries = tuple(entries)
+            data.initial.update(entry[3] for entry in entries)
 
     def record(
         self,
@@ -142,6 +209,15 @@ class _Sample:
             return {
                 role: ReadRequests.model_validate(data, from_attributes=True)
                 for role, data in self._roles.items()
+                if data.tools
+            }
+
+    def coverage(self) -> dict[str, SourceCoverage]:
+        with self._lock:
+            return {
+                role: SourceCoverage.model_validate(data, from_attributes=True)
+                for role, data in self._roles.items()
+                if data.initial
             }
 
 
@@ -149,8 +225,8 @@ _current: ContextVar[_Sample | None] = ContextVar("swe_read_requests", default=N
 
 
 @contextmanager
-def measure_read_requests() -> Iterator[_Sample]:
-    sample = _Sample()
+def measure_read_requests(*, track_coverage: bool = False) -> Iterator[_Sample]:
+    sample = _Sample(track_coverage=track_coverage)
     token = _current.set(sample)
     try:
         yield sample

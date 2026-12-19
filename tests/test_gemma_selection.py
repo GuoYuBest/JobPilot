@@ -124,6 +124,18 @@ def _metered_reply(monkeypatch: pytest.MonkeyPatch, answer: str) -> Iterator[Moc
     assert _TASK not in system.text and "tools" not in client.invoke.call_args.kwargs
 
 
+def test_role_cards_distinguish_cases_from_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    symbols = parse_symbols("tests/test_invoice.py", "def make(): pass\ndef test_load(): pass\n")
+    with _metered_reply(monkeypatch, _ANSWER) as invoke:
+        select_role_evidence(_TASK, [_CANDIDATES[0], *(("test", s) for s in symbols.values())])
+    _, data = invoke.call_args.args[0]
+    assert [row["relation"] for row in json.loads(data.text)["candidates"]] == [
+        "definition",
+        "test_helper",
+        "test_case",
+    ]
+
+
 def test_role_cards_only_and_one_isolated_metered_call(monkeypatch: pytest.MonkeyPatch) -> None:
     with _metered_reply(monkeypatch, _ANSWER) as invoke:
         result = select_role_evidence(_TASK, _CANDIDATES)

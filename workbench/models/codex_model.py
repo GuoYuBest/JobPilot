@@ -3,7 +3,7 @@
 import logging
 import os
 from contextlib import ExitStack
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Any, override
 from uuid import uuid4
@@ -38,6 +38,7 @@ from workbench.context.project_context import ProjectContext, load_project_conte
 from workbench.context.source_context import build_source_context
 from workbench.logger import is_current_request, is_request_tracked, log_event
 from workbench.tools.evidence_scope import current_evidence
+from workbench.tools.read_metrics import current_read_requests
 from workbench.tools.tool_scope import ToolError
 from workbench.workflow.intent.task_state import (
     MonitoringInterruptedError,
@@ -488,6 +489,14 @@ class CodexChatModel(BaseChatModel):
                 raise MonitoringInterruptedError("代码梳理未确认") from None
             _check_cancellation(request_id)
         excerpt_chars = 0
+        sample = current_read_requests()
+        coverage: list[tuple[str, int, int, str]] | None = None
+        on_sources_fitted = None
+        if sample is not None and sample.track_coverage and role is not None:
+            # 新调用先清除旧坐标。最终 XML 若只装入变动资料，不登记候选源码。
+            sample.start_context(role, [])
+            coverage = []
+            on_sources_fitted = partial(sample.start_context, role, coverage)
         if (
             standard_tools
             and summary_id is None
@@ -502,6 +511,7 @@ class CodexChatModel(BaseChatModel):
                 budget=self.settings.context.budget_tokens,
                 from_original=not self.settings.context.enabled,
                 require_sources=require_sources,
+                on_sources_fitted=on_sources_fitted,
                 changes=lambda room: read_changes(
                     executable, root, request_id, role, phase, limit=room
                 ),
@@ -512,6 +522,7 @@ class CodexChatModel(BaseChatModel):
                     role=role,
                     limit=room,
                     change_parts=parts,
+                    coverage=coverage,
                 ),
             )
             if fitted:

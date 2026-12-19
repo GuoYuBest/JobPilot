@@ -230,6 +230,7 @@ def test_context_priority_and_xml_budget() -> None:
     schema = "回执" * 100
     changes = Mock(return_value=ChangeRead("变动<&"))
     sources = Mock(return_value="定位" * 100)
+    accepted = Mock()
 
     def select(room: int, text: str = prompt) -> tuple[str, int, int] | None:
         return fit_role_material(
@@ -240,6 +241,7 @@ def test_context_priority_and_xml_budget() -> None:
             budget=estimate_tokens(prompt + schema) + room,
             changes=changes,
             sources=sources,
+            on_sources_fitted=accepted,
         )
 
     assert select(0) is None and select(1000, "压缩后的输入") is None
@@ -250,10 +252,12 @@ def test_context_priority_and_xml_budget() -> None:
     assert fitted[2] == estimate_tokens(fitted[0] + schema)
     assert select(fitted[2] - estimate_tokens(prompt + schema)) == fitted
     assert select(fitted[2] - estimate_tokens(prompt + schema) - 1) is None
+    accepted.assert_not_called()
     changes.return_value = ChangeRead("变动" * 200)
     sources.return_value = "定位"
     result = select(80)
     assert result and "定位" in result[0] and "变动" not in result[0]
+    accepted.assert_called_once_with()
     part = tool_cache.Part("1" * 64, (_CODE, ":", "2-2"), "2: amount = 12")
     changes.return_value = ChangeRead("<" * 40, (part,))
     sources.side_effect = lambda _, parts: "见变动[1]" if parts else "2: amount = 12"

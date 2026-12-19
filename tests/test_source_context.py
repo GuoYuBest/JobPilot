@@ -211,8 +211,11 @@ def test_plan_uses_coverage_and_never_opens_handoff_paths(repo: Path) -> None:
     locations = (f"{_PATH}:adjust@42", f"{_PATH}:calculate_total", "frontend/page.ts:render")
     with retrieval_session(_QUERY, "static"):
         assert code_guidance(repo, "task")
-        text = build_source_context(repo, "task", locations=locations)
+        coverage: list[tuple[str, int, int, str]] = []
+        text = build_source_context(repo, "task", locations=locations, coverage=coverage)
         assert "inspect_code读2，非Python无行号3" in text and "frontend" not in text
+        assert any(key == f"{_PATH}:adjust" and state == "full" for key, _, _, state in coverage)
+        assert all(key in text for key, *_ in coverage)
     with patch("workbench.context.source_context.require_source", side_effect=AssertionError):
         hint = build_source_context(repo, "review", locations=locations)
         assert "inspect_code读1,2" in hint and _PATH not in hint
