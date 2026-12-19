@@ -29,6 +29,8 @@ from workbench.tools.source_tools import inspect_code, read_batch
 _PATH = "workbench/monitor/backend/invoices.py"
 _QUERY = f"修改 {_PATH}，核对 Invoice.amount"
 _SOURCE = "class Invoice:\n    def amount(self):\n        return 'private-source'\n"
+_MULTIPLE = _SOURCE + "\ndef invoice_sum(): return 1\n"
+_BUSINESS = f"修改 {_PATH}，核对 invoice_total invoice_amount"
 
 
 @pytest.fixture
@@ -161,11 +163,60 @@ def test_static_refresh_and_isolation(workspace: Path) -> None:
     assert code_guidance(workspace, "test") is None
 
 
+@pytest.mark.parametrize(
+    "query", [_QUERY, _BUSINESS + " Invoice.amount", _BUSINESS + " GET /api/bill"]
+)
+def test_exact_symbols_and_routes_skip_selection(workspace: Path, query: str) -> None:
+    (workspace / _PATH).write_text(_MULTIPLE, encoding="utf8")
+    with (
+        retrieval_session(query, "gemma_code"),
+        patch.object(code_search, "select_candidates", side_effect=AssertionError),
+    ):
+        assert "静态定位" in (code_guidance(workspace, "task") or "")
+
+
+@pytest.mark.parametrize(
+    ("definition", "target"),
+    [("def invoice_total(): pass", ""), ("class Wallet:\n    def pay(self): pass", " Wallet.pay")],
+)
+def test_duplicate_target_does_not_trigger_choice_between_unrelated_candidates(
+    workspace: Path,
+    definition: str,
+    target: str,
+) -> None:
+    source = _MULTIPLE + (definition + "\n") * 2
+    query = _BUSINESS + target
+    (workspace / _PATH).write_text(source, encoding="utf8")
+    with retrieval_session(query, "static"):
+        expected = code_guidance(workspace, "document")
+        assert expected and "Invoice.amount" in expected and "invoice_sum" in expected
+    with (
+        retrieval_session(query, "gemma_code"),
+        patch.object(code_search, "select_candidates", side_effect=AssertionError),
+    ):
+        assert code_guidance(workspace, "document") == expected
+
+
+def test_named_and_repository_search_share_one_decision(workspace: Path) -> None:
+    (workspace / _PATH).write_text(_MULTIPLE, encoding="utf8")
+    with (
+        retrieval_session(_BUSINESS, "gemma_code"),
+        patch.object(code_search, "select_candidates", return_value=(1,)) as select,
+        patch("workbench.models.gemma.GemmaSession.keywords", side_effect=AssertionError),
+    ):
+        assert "本机定位建议" in (code_guidance(workspace, "document") or "")
+        assert build_source_context(workspace, "document", role=Role.PROJECT_MANAGER)
+        assert "本机定位建议" in (code_guidance(workspace, "task") or "")
+        select.assert_called_once()
+
+
 def test_code_selection_runs_once_and_rechecks_snapshots(workspace: Path) -> None:
     path = workspace / _PATH
-    path.write_text(_SOURCE.replace("return", "'private-doc'\n        return"), encoding="utf8")
+    path.write_text(
+        _MULTIPLE.replace("return", "'private-doc'\n        return", 1), encoding="utf8"
+    )
     with (
-        retrieval_session(_QUERY, "gemma_code"),
+        retrieval_session(_BUSINESS, "gemma_code"),
         patch.object(code_search, "select_candidates", return_value=(1,)) as select,
         patch.object(code_search, "log_event") as event,
         patch("workbench.retrieval.project_ranking.extract_features", side_effect=AssertionError),
@@ -182,7 +233,7 @@ def test_code_selection_runs_once_and_rechecks_snapshots(workspace: Path) -> Non
         assert "private" not in str(select.call_args)
         assert event.call_args.args[0] == "retrieval.code_selected"
         assert _PATH not in str(event.mock_calls)
-        path.write_text("\n" + _SOURCE, encoding="utf8")
+        path.write_text("\n" + _MULTIPLE, encoding="utf8")
         refreshed = code_guidance(workspace, "repair")
         assert refreshed and "静态定位" in refreshed and "Invoice.amount L3-4" in refreshed
         path.unlink()
@@ -192,6 +243,7 @@ def test_code_selection_runs_once_and_rechecks_snapshots(workspace: Path) -> Non
 
 @pytest.mark.parametrize("failed", [True, False])
 def test_code_fallback_preserves_static_lookup(workspace: Path, failed: bool) -> None:
+    (workspace / _PATH).write_text(_MULTIPLE, encoding="utf8")
     with (
         patch.object(code_search, "select_candidates", return_value=()) as select,
         patch.object(code_search, "log_event") as event,
@@ -199,7 +251,7 @@ def test_code_fallback_preserves_static_lookup(workspace: Path, failed: bool) ->
         if failed:
             select.side_effect = RuntimeError("private-error")
         for expected in (1, 2):
-            with retrieval_session(_QUERY, "gemma_code"):
+            with retrieval_session(_BUSINESS, "gemma_code"):
                 for phase in ("document", "task"):
                     hint = code_guidance(workspace, phase)
                     assert hint and "静态定位" in hint and "Invoice.amount L2-3" in hint
@@ -330,7 +382,7 @@ def test_follow_up_uses_current_selection_and_keeps_changed_line_until_review(
         path.write_bytes(b"def quote(): return 1\ndef quote(): return 2\n")
         assert not code_guidance(workspace, "review")
         assert current_source_plan(workspace, "review") == ([], {})
-        select.assert_called_once()
+        select.assert_not_called()
         assert _PATH not in str(log.mock_calls) and "invoice_rate" not in str(log.mock_calls)
 
 

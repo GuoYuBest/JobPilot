@@ -1,11 +1,11 @@
-"""系统设置只编辑两个模型字段，保留其他配置的原始值与相对路径。"""
+"""系统设置只编辑模型选择和代码检索偏好，保留其余配置与相对路径。"""
 
 import json
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictBool
 
 from . import settings
 from .settings import AgentProvider, LocalModel, Settings
@@ -21,10 +21,12 @@ class ModelPreferences(BaseModel):
     agent_provider: AgentProvider
     assistant_model: LocalModel | None
     gemma_model: LocalModel | None
+    gemma_retrieval: StrictBool
+    retrieval_override: LocalModel | None
     revision: str
 
 
-def _parse_preferences(raw: bytes) -> tuple[ModelPreferences, str | None]:
+def _parse_preferences(raw: bytes) -> tuple[ModelPreferences, Settings]:
     config = Settings.model_validate_json(
         raw.decode("utf-8-sig"), context=settings._DEFAULT_FILE.parent
     )
@@ -36,9 +38,11 @@ def _parse_preferences(raw: bytes) -> tuple[ModelPreferences, str | None]:
         agent_provider=config.development.agent_provider,
         assistant_model=config.assistance.default_model or config.llm.model,
         gemma_model=gemma,
+        gemma_retrieval=config.development.project_retrieval == "gemma_code",
+        retrieval_override=config.assistance.retrieval,
         revision=sha256(raw).hexdigest(),
     )
-    return preferences, config.assistance.default_model
+    return preferences, config
 
 
 def read_model_preferences() -> ModelPreferences:
@@ -46,18 +50,33 @@ def read_model_preferences() -> ModelPreferences:
 
 
 def write_model_preferences(
-    *, agent_provider: AgentProvider, assistant_model: str | None, revision: str
-) -> tuple[ModelPreferences, str | None]:
-    """锁内原子替换，同时返回页面有效值和文件原始默认值，保留继承语义。"""
+    *,
+    agent_provider: AgentProvider,
+    assistant_model: str | None,
+    gemma_retrieval: bool,
+    revision: str,
+) -> tuple[ModelPreferences, Settings]:
+    """锁内原子替换，返回页面有效值和校验过的配置，保留继承语义。"""
+    if type(gemma_retrieval) is not bool:
+        raise ValueError("请用布尔值选择 Gemma 代码检索")
     path = settings._DEFAULT_FILE
     raw = path.read_bytes()
-    current, default_model = _parse_preferences(raw)
+    current, config = _parse_preferences(raw)
     if current.revision != revision:
         raise ModelPreferencesConflictError
-    if agent_provider == current.agent_provider and assistant_model == current.assistant_model:
-        return current, default_model
+    if (
+        agent_provider == current.agent_provider
+        and assistant_model == current.assistant_model
+        and gemma_retrieval == current.gemma_retrieval
+    ):
+        return current, config
     doc = json.loads(raw)
-    doc.setdefault("development", {})["agent_provider"] = agent_provider
+    if agent_provider != current.agent_provider:
+        doc.setdefault("development", {})["agent_provider"] = agent_provider
+    if gemma_retrieval != current.gemma_retrieval:
+        doc.setdefault("development", {})["project_retrieval"] = (
+            "gemma_code" if gemma_retrieval else "static"
+        )
     if assistant_model != current.assistant_model:
         if assistant_model is None:
             raise ValueError("请选择辅助模型")

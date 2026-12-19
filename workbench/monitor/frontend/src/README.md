@@ -23,7 +23,7 @@
 按请求组织来自同源接口的开发事件，在浏览器中绘制流程图、显示详情和筛选日志。题库页面只解析用户主动选择的文件或输入文本，前端不直连模型和数据库。
 
 - `main.tsx` 挂载 `Monitor.tsx`，统一管理请求选择、节点选择和筛选条件。`History.tsx` 展示可搜索的请求历史。
-- [系统设置](ModelSettings.tsx)仅在 `#settings` 挂载。[样式](model-settings.css)复用监测台主题变量。[模型接口](model-settings.ts)复用 `useTaskRead`、`json-request.ts` 与 `isObject` 读取同源 `/api/model-settings`，核对本机型号与版本。保存只提交主 Agent、辅助模型与原版本，回执须匹配选择。失败不自动重试。保存后顶栏按需重读缺失型号的配置，进入辅助任务会重新读各任务型号。LangChain 的模型、文档、检索及回调接口不能处理浏览器设置交互。清单、授权和持久化由服务端负责。见[设置测试](model-settings.test.ts)。
+- [系统设置](ModelSettings.tsx)仅在 `#settings` 挂载。[样式](model-settings.css)复用监测台主题变量。[模型接口](model-settings.ts)复用 `useTaskRead`、`json-request.ts` 与 `isObject` 读取同源 `/api/model-settings`，核对本机型号与版本。保存只提交主 Agent、辅助模型、`gemma_retrieval` 复选框状态与原版本，回执须匹配选择。检索型号优先使用只读的 `retrieval_override`，否则跟随辅助模型。开启或更换生效型号时提示核对本机 Gemma，离线可关闭。复选框仅影响新的 Codex 工作台请求。失败不自动重试。保存后顶栏按需重读缺失型号的配置，进入辅助任务会重新读各任务型号。LangChain 的模型、文档、检索及回调接口不能处理浏览器设置交互。清单、授权和持久化由服务端负责。见[设置测试](model-settings.test.ts)。
 - [Navigation.tsx](Navigation.tsx) 集中维护[两级导航](../README.md#页面导航)的名称、地址和开放状态。预留页只展示静态说明和相关入口，不挂载业务组件。启用页面时保留原地址，将对应项改为实际视图并在 [Monitor.tsx](Monitor.tsx) 接入组件。原生链接和 `hashchange` 同步当前页面，其余地址片段交给 `readRequestPin` 校验。
 - 概览、实验和对比复用同一评测组件，切页回到顶部并保留已有读取。浏览器路由和视图状态由 React 管理，Python LangChain 的模型、加载、检索和回调接口不处理浏览器导航，无需新增依赖。[导航测试](navigation.test.ts)覆盖预留入口、页面直达、对照选择、暂停与返回。
 - `evaluation.ts` 与 `task-api.ts` 校验交付状态和提交编号。质量评测及原任务面板只读展示服务端结论，浏览器不核准交付，不修改历史流程记录。

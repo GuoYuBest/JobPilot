@@ -23,14 +23,18 @@ _SOURCE = {
     "tests/test_cards.py": "from workbench.context.cards import charge\ndef test_card(): charge()",
 }
 _TASK = "定位扣款登记的实现"
+_MULTIPLE = {
+    **_SOURCE,
+    "workbench/context/ledger.py": 'def refund():\n    """扣款登记撤销"""\n    pass',
+}
 _ROLE = Role.BACKEND_DEVELOPER
 
 
-def _request(task: str = _TASK, limit: int = 10) -> RetrievalRequest:
+def _request(task: str = _TASK, limit: int = 10, *, multiple: bool = False) -> RetrievalRequest:
     return RetrievalRequest(
         task=task,
         role="backend_developer",
-        scope=tuple(_SOURCE),
+        scope=tuple(_MULTIPLE if multiple else _SOURCE),
         use_gemma=True,
         max_results=limit,
     )
@@ -59,34 +63,64 @@ def test_lexical_index_is_lazy_and_fallback_reuses_only_current_search() -> None
         patch("workbench.models.gemma.extract_features", return_value=()),
         patch("workbench.models.gemma.select_candidates", side_effect=RuntimeError),
     ):
-        engine = CodeRetriever(_SOURCE)
-        assert engine.retrieve(_request("定位 charge 函数")).status == "found"
+        engine = CodeRetriever(_MULTIPLE)
+        assert engine.retrieve(_request("定位 charge 函数", multiple=True)).status == "found"
         # 精确查找只需给测试线索排序，不给所有定义的正文分词。
         assert not any("def charge" in call.args[0] for call in words.call_args_list)
         with patch("workbench.retrieval.retriever.search", wraps=search) as lookup:
             for count in (1, 2):
-                result = engine.retrieve(_request("定位 cards 扣款登记的实现"))
-                assert result.status == "found" and result.model_failures == 1
+                result = engine.retrieve(_request(multiple=True))
+                # 第二个静态候选没有调用方或用例，回退不得伪造完整覆盖。
+                assert result.status == "partial" and result.missing == ("caller", "test")
+                assert result.model_failures == 1
                 assert result.model_calls == 2 and lookup.call_count == count
         assert sum("def charge" in call.args[0] for call in words.call_args_list) == 1
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["定位 charge 和 sell 函数", "定位 cards 扣款登记的实现", "定位不存在的 missing_fn 函数"],
+)
+def test_no_model_for_named_or_small_candidate_sets(text: str) -> None:
+    engine = CodeRetriever(_MULTIPLE)
+    request = _request(text, multiple=True)
+    with patch.object(GemmaSession, "keywords", side_effect=AssertionError):
+        result = engine.retrieve(request)
+    assert result.model_calls == 0
+    assert (
+        result.matches == engine.retrieve(request.model_copy(update={"use_gemma": False})).matches
+    )
+
+
+def test_term_expansion_can_leave_a_single_candidate() -> None:
+    with (
+        patch.object(GemmaSession, "keywords", return_value=("charge", "cards")),
+        patch.object(GemmaSession, "select", side_effect=AssertionError),
+    ):
+        result = CodeRetriever(_MULTIPLE).retrieve(_request(multiple=True))
+    assert [m.name for m in result.matches if m.relation == "definition"] == [
+        "workbench/context/cards.py:charge"
+    ]
+
+
 def test_selection_and_fallback() -> None:
-    retriever = CodeRetriever(_SOURCE)
+    retriever = CodeRetriever(_MULTIPLE)
+    request = _request(multiple=True)
+    static = retriever.retrieve(request.model_copy(update={"use_gemma": False}))
     with (
         patch("workbench.models.gemma.extract_features", return_value=("charge",)),
         patch("workbench.models.gemma.select_candidates", return_value=()) as select,
     ):
-        empty = retriever.retrieve(_request())
+        empty = retriever.retrieve(request)
         assert empty.status == "not_found" and empty.needs_codex
         assert empty.model_calls == 2 and not empty.model_failures
         assert "private-source" not in str(select.call_args)
         select.side_effect = RuntimeError("private-error")
-        fallback = retriever.retrieve(_request())
-        assert fallback.status == "found" and fallback.model_failures == 1
+        fallback = retriever.retrieve(request)
+        assert fallback.matches == static.matches and fallback.model_failures == 1
         assert fallback.model_calls == 2 and "private-error" not in repr(fallback)
     with patch("workbench.models.gemma.extract_features", side_effect=RuntimeError):
-        fallback = retriever.retrieve(_request())
+        fallback = retriever.retrieve(request)
         assert fallback.model_calls == fallback.model_failures == 1
         assert fallback.matches[0].name == "workbench/context/cards.py:charge"
 
@@ -112,7 +146,7 @@ def test_bad_index_is_not_empty() -> None:
 
 def test_first_turn_rechecks_tracked_sources(tmp_path: Path) -> None:
     for path, code in {
-        **_SOURCE,
+        **_MULTIPLE,
         "workbench/context/secrets.py": "def charge(): pass",
         "tests/test_swe_hidden.py": "def test_hidden(): pass",
         "backend/cards.py": "def charge(): pass",
@@ -124,7 +158,7 @@ def test_first_turn_rechecks_tracked_sources(tmp_path: Path) -> None:
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
     (tmp_path / "workbench/context/new.py").write_text("def charge(): pass", encoding="utf-8")
-    assert retrieval_scope.load_sources(tmp_path) == _SOURCE
+    assert retrieval_scope.load_sources(tmp_path) == _MULTIPLE
     with (
         retrieval_session(_TASK, "gemma_code"),
         patch("workbench.models.gemma.extract_features", return_value=("charge",)) as keywords,
@@ -152,6 +186,22 @@ def test_first_turn_rechecks_tracked_sources(tmp_path: Path) -> None:
         assert "charge L2" in build_source_context(tmp_path, "review", role=Role.CODE_REVIEWER)
         keywords.assert_called_once()
         assert _TASK not in str(log.call_args_list) and "cards.py" not in str(log.call_args_list)
+
+
+def test_changed_snapshot_does_not_repeat_model_attempt(tmp_path: Path) -> None:
+    with (
+        retrieval_session(_TASK, "gemma_code"),
+        patch.object(
+            retrieval_scope, "load_sources", side_effect=[_MULTIPLE, {}, _MULTIPLE, _MULTIPLE]
+        ),
+        patch("workbench.models.gemma.extract_features", side_effect=RuntimeError) as keywords,
+        patch.object(retrieval_scope, "log_event"),
+    ):
+        first = retrieval_scope.discover_code(tmp_path, "document", Role.PROJECT_MANAGER)
+        assert "未能核实" in first.summary
+        second = retrieval_scope.discover_code(tmp_path, "task", _ROLE)
+        assert any(m.name.endswith(":charge") for m in second.rows)
+        keywords.assert_called_once()
 
 
 def test_role_evidence_and_change_hints_are_request_local(tmp_path: Path) -> None:

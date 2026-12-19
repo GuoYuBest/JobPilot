@@ -3,12 +3,11 @@
 import re
 import sqlite3
 from dataclasses import replace
-from functools import cache
 from time import perf_counter
 
 from workbench.models.gemma import GemmaSession
 from workbench.retrieval.code_index import Symbol
-from workbench.retrieval.code_search import _IDENTIFIER
+from workbench.retrieval.code_search import can_refine_candidates, matches_symbol
 
 from .index import SourceIndex, is_test_case
 from .models import Match, RetrievalRequest, RetrievalResult, Status
@@ -110,7 +109,10 @@ class CodeRetriever:
         self, task: str, selected: list[Symbol], items: list[tuple[Symbol, str]], keys: set[str]
     ) -> list[str]:
         gaps: list[str] = []
-        if any(not any(_named(s, {name}) for s in selected) for name in named_targets(task)):
+        if any(
+            not any(matches_symbol(s.name, {name}) for s in selected)
+            for name in named_targets(task)
+        ):
             gaps.append("definition")
         required = {k for s in selected for k in self._index.interfaces_for(s)}
         if (
@@ -142,33 +144,20 @@ class CodeRetriever:
         self, request: RetrievalRequest, session: GemmaSession
     ) -> tuple[list[Symbol], bool]:
         task = request.task
-        if not request.use_gemma or route_mentions(task):
-            return search(self._index, task, ())
-
-        @cache
-        def lookup(terms: tuple[str, ...]) -> tuple[list[Symbol], bool]:
-            """只在本次定位内复用同一组检索词的结果，不缓存模型调用或异常。"""
-            return search(self._index, task, terms)
-
-        # 唯一精确符号无须推理；同名目标由当前角色核对，不让模型消除歧义。
-        names = set(_IDENTIFIER.findall(task))
-        if names:
-            pool, ambiguous = lookup(())
-            if ambiguous or (len(pool) == 1 and _named(pool[0], names)):
-                return pool, ambiguous
+        original = search(self._index, task, ())
+        pool, ambiguous = original
+        if (
+            not request.use_gemma
+            or ambiguous
+            or not can_refine_candidates(task, pool, self._index.duplicates)
+        ):
+            return original
         try:
             terms = session.keywords(task)
-        except (ValueError, RuntimeError):
-            return lookup(())
-        pool, ambiguous = lookup(terms)
-        if not pool or ambiguous:
-            return pool, ambiguous
-        try:
+            if terms:
+                pool, ambiguous = search(self._index, task, terms)
+                if ambiguous or len(pool) < 2:
+                    return pool, ambiguous
             return select_definitions(session, task, pool), False
         except (ValueError, RuntimeError):
-            return lookup(())
-
-
-def _named(symbol: Symbol, names: set[str]) -> bool:
-    qualified = symbol.name.partition(":")[2]
-    return qualified in names or qualified.rsplit(".", 1)[-1] in names
+            return original

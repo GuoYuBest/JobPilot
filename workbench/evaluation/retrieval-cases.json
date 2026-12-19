@@ -214,7 +214,7 @@
       "workbench/tools/agent_tools.py:fork_tool_hint"
     ],
     "reason": "生成前提供分叉工具提示，测试按角色校验允许的操作。",
-    "caller": "workbench/models/codex_model.py:CodexChatModel._generate",
+    "caller": "workbench/models/role_contract.py:_tool_rules",
     "test": "tests/test_agent_tools.py:test_fork_routes_only_current_role_actions"
   },
   {
@@ -234,7 +234,7 @@
       "workbench/agents/role_agents.py:invoke_role"
     ],
     "reason": "分派时调用角色，同一项目经理实例切换阶段应隔离资料。",
-    "caller": "workbench/workflow/intent/intent_router.py:_dispatch_roles",
+    "caller": "workbench/workflow/intent/role_dispatch.py:RoleDispatch._invoke",
     "test": "tests/test_role_agents.py:test_same_manager_agent_switches_phases_without_leaking_into_discussion"
   },
   {

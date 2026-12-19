@@ -453,11 +453,11 @@ def discover_code(
                 use_gemma=(
                     ranking.mode == "gemma_code"
                     and _public_task.get() is None
-                    and previous is None
-                    and ranking.code_selection is None
+                    and not ranking.has_checked_candidates
                 ),
             )
             retriever = CodeRetriever(sources)
+            ranking.has_checked_candidates = True
             result = retriever.retrieve(request)
             symbols = retriever.python_locations(result)
             if _fingerprint(root, load_sources(root)) != stamp:

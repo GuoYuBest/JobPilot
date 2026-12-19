@@ -7,6 +7,7 @@ import { mountMonitor } from './monitor-test-page.ts'
 
 const current: Settings = {
   agent_provider: 'codex', assistant_model: 'helper:mini', gemma_model: 'gemma4:12b',
+  gemma_retrieval: false, retrieval_override: null,
   models: ['helper:mini', 'gemma4:12b', 'team/summary:4b'], ollama_available: true, revision: 'a'.repeat(64),
 }
 
@@ -58,7 +59,13 @@ async function openSettings(t: TestContext, initial: Settings = current) {
     field.value = name
     await ui.fire(field, 'change')
   }
-  return { ...ui, reads, posts, server, panel, navigate, button, select }
+  const toggle = async () => {
+    const checkbox = panel().one('input')
+    assert.ok(!checkbox.attributes.has('disabled'))
+    checkbox.checked = !checkbox.checked
+    await ui.fire(checkbox)
+  }
+  return { ...ui, reads, posts, server, panel, navigate, button, select, toggle }
 }
 
 test('主 Agent 与辅助模型独立选择，单次保存使用原版本，切换到辅助任务读取新值，历史请求不变', async t => {
@@ -86,7 +93,8 @@ test('主 Agent 与辅助模型独立选择，单次保存使用原版本，切�
   assert.deepEqual(posts, [])
   server.config = { ...current, agent_provider: 'gemma', assistant_model: 'team/summary:4b', revision: 'b'.repeat(64) }
   await fire(button('保存设置'), 'click', 2)
-  assert.deepEqual(posts, [{ agent_provider: 'gemma', assistant_model: 'team/summary:4b', revision: current.revision }])
+  assert.deepEqual(posts, [{ agent_provider: 'gemma', assistant_model: 'team/summary:4b',
+    gemma_retrieval: false, revision: current.revision }])
   assert.match(panel().textContent, /设置已保存/)
   assert.match(page.one('header').textContent, /最近请求fixture-v1/)
   assert.equal(reads.length, 1)
@@ -106,7 +114,8 @@ test('本机服务离线时可切回 Codex，原辅助值不丢失，刷新后�
   await fire(button('Codex CLI'))
   server.config = { ...offline, agent_provider: 'codex', revision: 'd'.repeat(64) }
   await fire(button('保存设置'))
-  assert.deepEqual(posts, [{ agent_provider: 'codex', assistant_model: current.assistant_model, revision: current.revision }])
+  assert.deepEqual(posts, [{ agent_provider: 'codex', assistant_model: current.assistant_model,
+    gemma_retrieval: false, revision: current.revision }])
   assert.ok(button('本机 Gemma').attributes.has('disabled'))
   server.config = { ...server.config, ollama_available: true, models: ['team/summary:4b'] }
   await fire(button('刷新设置'))
@@ -117,7 +126,8 @@ test('本机服务离线时可切回 Codex，原辅助值不丢失，刷新后�
   await fire(button('本机 Gemma'))
   server.config = { ...server.config, agent_provider: 'gemma', revision: 'e'.repeat(64) }
   await fire(button('保存设置'))
-  assert.deepEqual(posts[1], { agent_provider: 'gemma', assistant_model: current.assistant_model, revision: 'd'.repeat(64) })
+  assert.deepEqual(posts[1], { agent_provider: 'gemma', assistant_model: current.assistant_model,
+    gemma_retrieval: false, revision: 'd'.repeat(64) })
 })
 
 test('冲突或回执与选择不符时提示重读，未确认的写入不重发', async t => {
@@ -134,7 +144,8 @@ test('冲突或回执与选择不符时提示重读，未确认的写入不重�
   await fire(button('重新读取'))
   await fire(button('本机 Gemma'))
   await fire(button('保存设置'))
-  assert.deepEqual(posts[1], { agent_provider: 'gemma', assistant_model: current.assistant_model, revision: 'c'.repeat(64) })
+  assert.deepEqual(posts[1], { agent_provider: 'gemma', assistant_model: current.assistant_model,
+    gemma_retrieval: false, revision: 'c'.repeat(64) })
   assert.match(panel().textContent, /操作结果未知/)
   server.read = async () => Response.json({ detail: '服务不可用' }, { status: 503 })
   await fire(button('重新读取'))
@@ -172,8 +183,83 @@ test('拒绝非本机标识、重复清单和无效配置版本', async t => {
     { agent_provider: 'other' }, { assistant_model: 'fixture-cloud:2b' }, { models: ['abc', 'abc'] },
     { gemma_model: 'unknown:7b' }, { revision: 'invalid' }, { models: ['a'.repeat(161)] },
     { ollama_available: 1 }, { assistant_model: 'https://example.invalid' },
+    { gemma_retrieval: 'false' }, { gemma_retrieval: undefined },
+    { retrieval_override: 'gemma4:cloud' }, { retrieval_override: undefined },
   ]) {
     data = { ...current, ...invalid }
     await assert.rejects(readSettings(new AbortController().signal), /读取失败/)
   }
+})
+
+test('Gemma 只辅助 Codex 检索，切换需保存，可撤销，刷新后按回执恢复', async t => {
+  const initial = { ...current, assistant_model: 'gemma4:12b' }
+  const { panel, button, toggle, fire, refresh, server, posts, select } = await openSettings(t, initial)
+  assert.match(panel().textContent, /Gemma 辅助代码检索/)
+  assert.match(panel().textContent, /仅用于 Codex/)
+  assert.equal(panel().one('input').checked, false)
+  await toggle()
+  assert.equal(panel().one('input').checked, true)
+  await fire(button('撤销更改'))
+  assert.equal(panel().one('input').checked, false)
+  assert.deepEqual(posts, [])
+  await toggle()
+  server.config = { ...initial, gemma_retrieval: true, revision: 'b'.repeat(64) }
+  await fire(button('保存设置'), 'click', 2)
+  assert.deepEqual(posts, [{ agent_provider: 'codex', assistant_model: 'gemma4:12b',
+    gemma_retrieval: true, revision: current.revision }])
+  assert.match(panel().textContent, /设置已保存/)
+  await refresh()
+  assert.equal(panel().one('input').checked, true)
+  await select('helper:mini')
+  assert.match(panel().textContent, /选择本机 Gemma/)
+  assert.ok(button('保存设置').attributes.has('disabled'))
+  await toggle()
+  assert.ok(!button('保存设置').attributes.has('disabled'))
+})
+
+test('优先使用单独指定的检索模型，未安装时禁止新启用，替换辅助模型不覆盖检索配置', async t => {
+  const { panel, button, toggle, fire, server, posts, select } = await openSettings(t)
+  assert.ok(panel().one('input').attributes.has('disabled'))
+  server.config = { ...current, retrieval_override: 'gemma4:4b' }
+  await fire(button('刷新设置'))
+  await select('gemma4:12b')
+  assert.ok(panel().one('input').attributes.has('disabled'))
+  assert.match(panel().textContent, /未找到本机模型/)
+  await fire(button('撤销更改'))
+  server.config = { ...current, retrieval_override: 'gemma4:12b' }
+  await fire(button('刷新设置'))
+  await toggle()
+  await select('team/summary:4b')
+  server.config = { ...server.config, assistant_model: 'team/summary:4b', gemma_retrieval: true, revision: 'e'.repeat(64) }
+  await fire(button('保存设置'))
+  assert.deepEqual(posts, [{ agent_provider: 'codex', assistant_model: 'team/summary:4b',
+    gemma_retrieval: true, revision: current.revision }])
+  assert.match(panel().textContent, /设置已保存/)
+})
+
+test('离线允许保留原检索设置或关闭，未勾选时不可新启用', async t => {
+  const initial = { ...current, agent_provider: 'gemma' as const, ollama_available: false,
+    models: [], gemma_retrieval: true, assistant_model: 'gemma4:12b' }
+  const { panel, button, toggle, fire, server, posts } = await openSettings(t, initial)
+  await fire(button('Codex CLI'))
+  server.config = { ...initial, agent_provider: 'codex', revision: 'b'.repeat(64) }
+  await fire(button('保存设置'))
+  assert.equal(posts.length, 1)
+  assert.equal(panel().one('input').checked, true)
+  await toggle()
+  server.config = { ...server.config, gemma_retrieval: false, revision: 'c'.repeat(64) }
+  await fire(button('保存设置'))
+  assert.deepEqual(posts[1], { agent_provider: 'codex', assistant_model: 'gemma4:12b',
+    gemma_retrieval: false, revision: 'b'.repeat(64) })
+  assert.ok(panel().one('input').attributes.has('disabled'))
+})
+
+test('检索复选框回执不匹配时不报保存成功，也不自动重试', async t => {
+  const { panel, button, toggle, fire, server, posts } = await openSettings(t, { ...current, assistant_model: 'gemma4:12b' })
+  await toggle()
+  server.config = { ...server.config, revision: 'b'.repeat(64) }
+  await fire(button('保存设置'))
+  assert.match(panel().textContent, /操作结果未知/)
+  assert.ok(panel().one('input').attributes.has('disabled'))
+  assert.equal(posts.length, 1)
 })

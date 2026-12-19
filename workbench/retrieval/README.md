@@ -42,7 +42,7 @@ print(result.status, result.matches, result.missing)
 
 1. [宿主](../tools/retrieval_scope.py)复用 [Git 工具清单](../tools/tool_scope.py)和[快照校验](../tools/file_snapshot.py)，读取清单内已跟踪的 `workbench/` Python 模块、根目录 `tests/test_*.py` 和 `workbench/monitor/frontend/src/` 下的 TypeScript、TSX 与相关测试。保留敏感文件、隐藏测试、SWE 判分及检索题库隔离。单文件上限 256 KiB，共计至多 512 份、8 MiB。配置、模型、用户给出的路径均不能自行增加可读文件。
 2. [请求](models.py)的范围须与索引快照一致。角色标识不授予权限。模型只接触本轮任务和候选的限定名、形参或类型及引用编号。模型生成的词不能指定文件、触发工具或排除宿主限制。
-3. [检索入口](retriever.py)按快照建立[索引](index.py)，[静态搜索](search.py)复用现有 Python AST、标识符匹配、SQLite FTS5 BM25 和源码行号。唯一精确命中和同名歧义跳过推理。其他任务可由 [Gemma](../models/README.md)先扩展检索词，再从最多 8 个候选中[选择](selector.py)至多 3 个主定义。模型有效空选保留为空，异常时按原文静态检索，不自动重试。LangChain 的通用检索器和 Python 文本切分器无法核实作用域、直接调用和原始行号。
+3. [检索入口](retriever.py)按快照建立[索引](index.py)，[静态搜索](search.py)复用现有 Python AST、标识符匹配、SQLite FTS5 BM25 和源码行号。先用原话搜索。精确命名、指定路由、同名歧义或候选少于两项时跳过推理。开启辅助后，其他任务可由 [Gemma](../models/README.md)扩展业务词。扩展后仍有多个候选且无歧义才从最多 8 项中[选择](selector.py)至多 3 个主定义。模型有效空选保留为空，异常时按原文静态检索，不自动重试。LangChain 的通用检索器和 Python 文本切分器无法核实作用域、直接调用和原始行号。
 4. 为主定义扩展直接调用、接口、测试及普通引用。总上限 1 至 20 项。返回 `name`（相对路径与限定名）、`line`、`end`、`relation`、`is_interface` 和 `endpoints`。辅助函数和间接关联的 `related_test` 只提供线索。静态引用不能证明测试执行通过。
 
 ## 接口和调用关系
@@ -67,7 +67,9 @@ print(result.status, result.matches, result.missing)
 
 ## 工作台接入
 
-[索引](index.py)借助标准库 `cached_property` 在首次词项查询时才对当前快照的全部定义分词。精确符号或路由直接命中时跳过这一步。[检索入口](retriever.py)用 `functools.cache` 在单次定位内复用相同检索词的静态结果，包含空结果，异常不复用。LangChain 模型缓存不能代替这里的静态查询，模型调用和失败统计保持原样。点名文件时，坐标、跟踪变动和片段使用同一组符合长度限制的候选。
+[系统设置](http://127.0.0.1:8765/#settings)的「Gemma 辅助代码检索」默认关闭。对新 Codex 请求，勾选并保存使用 `gemma_code`，取消后恢复 `static`。点名 Python 文件的[定位提示](code_search.py)只让模型筛选已有候选，空选沿用静态排序。全库预检索按上文扩词和筛选。两条路径在同一请求内共用一次判断，跨角色不再推理。文件变化后按当前快照静态重查。公开评测绑定的全库预检索保留静态限制。
+
+[索引](index.py)借助标准库 `cached_property` 在首次词项查询时才对当前快照的全部定义分词。精确符号或路由直接命中时跳过这一步。复用 LangChain 提示模板和本机 ChatOllama，原话的搜索结果直接用于回退。LangChain 缓存无法核对授权清单与当前文件指纹。点名文件时，坐标、跟踪变动和片段使用同一组符合长度限制的候选。
 
 [静态索引](index.py)在补充跨文件关系前保留原始 Python 定义的引用。一次调度只复用命中定义及其同文件直接依赖的坐标与绑定，不在预检索缓存保存正文或文档字符串。每个角色复核可读清单及当前内容后，按原行号从当轮快照取片段，继续独立排序和过滤。LangChain 的 `BaseRetriever.invoke` 返回文档，无法提供项目内的文件授权复核或 Python 名称绑定。见[分派上下文测试](../../tests/test_dispatch_context.py)。
 

@@ -89,6 +89,7 @@ def _bm25(query: set[str], rows: list[set[str]]) -> dict[int, float]:
 class _SourceSnapshot:
     digest: bytes
     symbols: dict[str, "Symbol"]
+    duplicates: set[str]
     updated: dict[str, int] = field(default_factory=dict)
     selected: tuple[str, ...] = ()
 
@@ -105,6 +106,8 @@ class _Ranking:
         # 仅本次调度内首个开发快照的起行与逐行摘要，按副本和限定名隔离。
         self.initial_lines: dict[tuple[str, str], tuple[int, tuple[bytes, ...]]] = {}
         self.source_picks: tuple[str, str, tuple[Symbol, ...]] | None = None
+        # 点名文件与全库定位共享一次机会。即使调用后快照失效，也不重新问模型。
+        self.has_checked_candidates = False
         self.code_selection: tuple[bytes, tuple[str, ...]] | None = None
         self.discovery: tuple[bytes, RetrievalResult, dict[str, Symbol]] | None = None
         self.cache: dict[bytes, frozenset[int]] = {}

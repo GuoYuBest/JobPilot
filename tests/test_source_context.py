@@ -52,8 +52,7 @@ def test_snapshot_is_scoped_sanitized_and_refreshed(repo: Path) -> None:
         assert code_guidance(repo, "review")
         refreshed = build_source_context(repo, "review")
         assert "value + 2" in refreshed and "value + 1" not in refreshed
-        select.assert_called_once()
-        assert "private" not in str(select.call_args)
+        select.assert_not_called()
     assert not build_source_context(repo, "review")
 
 

@@ -4,6 +4,7 @@ import logging
 import re
 import sqlite3
 import subprocess
+from collections.abc import Iterable
 from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
@@ -16,6 +17,7 @@ from workbench.tools.tool_scope import _allowed
 
 from .code_index import Symbol, parse_symbols
 from .project_ranking import _NEGATIVE, _TARGET, _bm25, _Ranking, _scope, _SourceSnapshot, _words
+from .routes import route_mentions
 
 _IDENTIFIER = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", re.ASCII)
 _EXCLUDE = re.compile(r"(?:不看|不查|不找|不选|不追踪|不涉及|排除|无需|忽略以下|禁止)[^。；;\n]*")
@@ -73,6 +75,28 @@ def _overlap(a: Symbol, b: Symbol) -> bool:
         a.name.partition(":")[0] == b.name.partition(":")[0]
         and a.start <= b.end
         and b.start <= a.end
+    )
+
+
+def matches_symbol(key: str, names: set[str]) -> bool:
+    qualified = key.partition(":")[2]
+    return qualified in names or qualified.rsplit(".", 1)[-1] in names
+
+
+def can_refine_candidates(task: str, symbols: list[Symbol], duplicates: Iterable[str] = ()) -> bool:
+    """精确目标和路由由静态索引处理，不让模型删减或消歧。"""
+    if len(symbols) < 2 or route_mentions(task):
+        return False
+    text = _SOURCE.sub("", _EXCLUDE.sub("", task.replace("\\", "/")))
+    names = set(_IDENTIFIER.findall(text))
+    return not names or not (
+        any(matches_symbol(item.name, names) for item in symbols)
+        # 重复类的成员不会入索引，点名 Class.method 时也不能改选无关定义。
+        or any(
+            matches_symbol(key, names)
+            or any(name.startswith(key.partition(":")[2] + ".") for name in names)
+            for key in duplicates
+        )
     )
 
 
@@ -173,7 +197,9 @@ def build_candidate_cards(pool: list[Symbol]) -> list[str]:
     return cards
 
 
-def _choose_symbols(ranking: _Ranking, symbols: list[Symbol], fingerprint: bytes) -> list[Symbol]:
+def _choose_symbols(
+    ranking: _Ranking, symbols: list[Symbol], fingerprint: bytes, snapshots: list[_SourceSnapshot]
+) -> list[Symbol]:
     """只在首个有效快照上问一次。候选变更后退回当前快照的静态排序。"""
     if ranking.code_selection is not None:
         previous, names = ranking.code_selection
@@ -181,12 +207,18 @@ def _choose_symbols(ranking: _Ranking, symbols: list[Symbol], fingerprint: bytes
             return []
         catalog = {s.name: s for s in symbols}
         return [catalog[name] for name in names if name in catalog]
+    if ranking.has_checked_candidates:
+        return []
+    ranking.has_checked_candidates = True
+    duplicates = (key for snapshot in snapshots for key in snapshot.duplicates)
+    if not can_refine_candidates(ranking.text, symbols, duplicates):
+        return []
     pool = [
         s
         for s in rank_symbols(ranking.text, symbols, limit=8, candidate_pool=True)
         if len(s.name) <= 150
     ]
-    if not pool:
+    if len(pool) < 2:
         return []
     cards = build_candidate_cards(pool)
     start = perf_counter()
@@ -223,9 +255,10 @@ def _refresh(
 ) -> _SourceSnapshot:
     if previous and digest == previous.digest:
         return previous
-    symbols = parse_symbols(name, raw.decode("utf-8-sig"))
+    duplicates: set[str] = set()
+    symbols = parse_symbols(name, raw.decode("utf-8-sig"), duplicates=duplicates)
     if previous is None:
-        return _SourceSnapshot(digest, symbols)
+        return _SourceSnapshot(digest, symbols, duplicates)
 
     # 仅记本次调度中观察到的变化。首见文件没有比较依据，消失或歧义的定义不沿用。
     updated: dict[str, int] = {}
@@ -245,6 +278,7 @@ def _refresh(
     return _SourceSnapshot(
         digest,
         symbols,
+        duplicates,
         updated,
         tuple(key for key in previous.selected if key in symbols),
     )
@@ -295,7 +329,7 @@ def code_guidance(root: Path, phase: str | None) -> str | None:
                 snapshots.append(cached)
                 symbols.extend(cached.symbols.values())
             selected = (
-                _choose_symbols(ranking, symbols, stamp.digest())
+                _choose_symbols(ranking, symbols, stamp.digest(), snapshots)
                 if ranking.mode == "gemma_code" and symbols
                 else []
             )

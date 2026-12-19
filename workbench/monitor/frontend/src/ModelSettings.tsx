@@ -2,14 +2,23 @@ import { useEffect, useRef, useState } from 'react'
 import {
   Circle, CircleAlert, CircleCheck, CircleCheckBig, Cpu, LoaderCircle, RefreshCw, Save, Terminal,
 } from 'lucide-react'
-import { readSettings, saveSettings, type ModelChoice, type Settings } from './model-settings'
+import { isGemmaModel, readSettings, saveSettings, type ModelChoice, type Settings } from './model-settings'
 import { useTaskRead } from './use-task-read'
 import './model-settings.css'
 
-function gemmaUnavailable(config: Settings) {
-  if (!config.gemma_model) return '未配置 Gemma 模型'
+function gemmaUnavailable(config: Settings, name: string | null) {
+  if (!isGemmaModel(name)) return '未配置 Gemma 模型'
   if (!config.ollama_available) return 'Ollama 未连接'
-  return config.models.includes(config.gemma_model) ? '' : '未找到本机模型'
+  return config.models.includes(name) ? '' : '未找到本机模型'
+}
+
+function retrievalWarning(config: Settings, choice: ModelChoice) {
+  const model = config.retrieval_override ?? choice.assistant_model
+  if (!isGemmaModel(model)) return config.retrieval_override
+    ? '请将单独指定的检索模型设为本机 Gemma。'
+    : '如需启用，请在上方选择本机 Gemma 作为辅助模型。'
+  const warning = gemmaUnavailable(config, model)
+  return warning ? warning + '，请检查 Ollama 和检索模型后刷新设置。' : ''
 }
 
 function ModelOptions({ config, choice, disabled, onChange }: {
@@ -18,7 +27,9 @@ function ModelOptions({ config, choice, disabled, onChange }: {
   disabled: boolean
   onChange: (choice: ModelChoice) => void
 }) {
-  const unavailable = gemmaUnavailable(config)
+  const unavailable = gemmaUnavailable(config, config.gemma_model)
+  const retrievalModel = config.retrieval_override ?? choice.assistant_model
+  const warning = retrievalWarning(config, choice)
   const models = config.ollama_available ? config.models : []
   const current = config.assistant_model
   const missing = current && !models.includes(current)
@@ -70,8 +81,23 @@ function ModelOptions({ config, choice, disabled, onChange }: {
         <p className="model-warning">
           {!config.ollama_available ? '请检查本机 Ollama 服务后刷新。'
             : missing ? '当前辅助模型不在本机列表中。' : '请在本机安装可对话的模型后刷新。'}
-          可保留原设置，只更改主 Agent。
+          可保留原辅助模型。
         </p>}
+      <div className="retrieval-choice">
+        <label>
+          <input type="checkbox" checked={choice.gemma_retrieval} aria-describedby="retrieval-info"
+            disabled={disabled || (!!warning && !choice.gemma_retrieval && !config.gemma_retrieval)}
+            onChange={event => onChange({ ...choice, gemma_retrieval: event.currentTarget.checked })} />
+          Gemma 辅助代码检索
+        </label>
+        <div id="retrieval-info">
+          <p>仅用于 Codex 工作台请求。候选较多时由本机 Gemma 辅助筛选。精确命中、模型不可用或关闭时使用静态检索。</p>
+          {retrievalModel && (config.retrieval_override || isGemmaModel(retrievalModel)) &&
+            <p>{config.retrieval_override ? '单独指定' : '跟随辅助模型'} · <code>{retrievalModel}</code></p>}
+          {warning && <p className="model-warning">{warning}
+            {choice.gemma_retrieval && '也可取消勾选，恢复静态检索。'}</p>}
+        </div>
+      </div>
     </section>
   </>
 }
@@ -86,6 +112,10 @@ export default function ModelSettings({ onSaved }: { onSaved: (revision: string)
   const config = saved ?? read.data
   const choice = draft ?? config
   const changed = choice?.agent_provider !== config?.agent_provider || choice?.assistant_model !== config?.assistant_model
+    || choice?.gemma_retrieval !== config?.gemma_retrieval
+  const invalidRetrieval = config && choice?.gemma_retrieval
+    && (!config.gemma_retrieval || (!config.retrieval_override && choice.assistant_model !== config.assistant_model))
+    && !!retrievalWarning(config, choice)
   useEffect(() => {
     const original = document.title
     document.title = '系统设置 · JobPilot'
@@ -105,7 +135,7 @@ export default function ModelSettings({ onSaved }: { onSaved: (revision: string)
   }
 
   async function save() {
-    if (pending.current || !config || !choice || !changed || error || read.failed || read.loading) return
+    if (pending.current || !config || !choice || !changed || invalidRetrieval || error || read.failed || read.loading) return
     const controller = new AbortController()
     pending.current = controller
     setSaving(true)
@@ -148,7 +178,7 @@ export default function ModelSettings({ onSaved }: { onSaved: (revision: string)
               </span>}
             {error ? <button className="outline" onClick={refresh}>重新读取</button> : <>
               {changed && <button className="outline" disabled={saving} onClick={() => setDraft(undefined)}>撤销更改</button>}
-              <button className="settings-save" disabled={!changed || saving} onClick={save}>
+              <button className="settings-save" disabled={!changed || saving || invalidRetrieval} onClick={save}>
                 <Save size={15} />{saving ? '保存中…' : '保存设置'}
               </button>
             </>}

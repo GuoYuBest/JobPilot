@@ -1,9 +1,14 @@
 import { request, validText } from './json-request.ts'
 import { isObject } from './workflow.ts'
 
-export type ModelChoice = { agent_provider: 'codex' | 'gemma'; assistant_model: string | null }
+export type ModelChoice = {
+  agent_provider: 'codex' | 'gemma'
+  assistant_model: string | null
+  gemma_retrieval: boolean
+}
 export type Settings = ModelChoice & {
   gemma_model: string | null
+  retrieval_override: string | null
   models: string[]
   ollama_available: boolean
   revision: string
@@ -16,11 +21,16 @@ function localModel(name: unknown): name is string {
     && !name.toLowerCase().split(/[./:_-]/).includes('cloud')
 }
 
+export function isGemmaModel(name: unknown): name is string {
+  return localModel(name) && !/cloud/i.test(name) && /^gemma\d*(?:\.\d+)?(?::[\w.-]+)?$/i.test(name)
+}
+
 function isSettings(data: unknown, status: number): data is Settings {
   return status === 200 && isObject(data)
     && (data.agent_provider === 'codex' || data.agent_provider === 'gemma')
-    && (data.gemma_model === null || (localModel(data.gemma_model) && !/cloud/i.test(data.gemma_model)
-      && /^gemma\d*(?:\.\d+)?(?::[\w.-]+)?$/i.test(data.gemma_model)))
+    && (data.gemma_model === null || isGemmaModel(data.gemma_model))
+    && typeof data.gemma_retrieval === 'boolean'
+    && (data.retrieval_override === null || localModel(data.retrieval_override))
     && (data.assistant_model === null || localModel(data.assistant_model))
     && Array.isArray(data.models) && data.models.every(localModel)
     && new Set(data.models).size === data.models.length
@@ -33,9 +43,9 @@ export function readSettings(signal: AbortSignal) {
 }
 
 export function saveSettings(choice: ModelChoice, revision: string, signal: AbortSignal) {
-  const { agent_provider, assistant_model } = choice
+  const { agent_provider, assistant_model, gemma_retrieval } = choice
   return request(path, (data, status): data is Settings => {
     return isSettings(data, status) && data.agent_provider === agent_provider
-      && data.assistant_model === assistant_model
-  }, signal, { agent_provider, assistant_model, revision })
+      && data.assistant_model === assistant_model && data.gemma_retrieval === gemma_retrieval
+  }, signal, { agent_provider, assistant_model, gemma_retrieval, revision })
 }

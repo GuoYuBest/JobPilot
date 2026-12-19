@@ -55,22 +55,32 @@ _local_models: LocalModels | None = None
 
 
 def save_model_preferences(
-    *, agent_provider: AgentProvider, assistant_model: str | None, revision: str
+    *,
+    agent_provider: AgentProvider,
+    assistant_model: str | None,
+    gemma_retrieval: bool,
+    revision: str,
 ) -> ModelPreferences:
     """只替换模型偏好快照，已开始的调用继续持有原配置。"""
     global _active, _development, _local_models
     with _lock:
-        saved, default_model = write_model_preferences(
-            agent_provider=agent_provider, assistant_model=assistant_model, revision=revision
+        saved, config = write_model_preferences(
+            agent_provider=agent_provider,
+            assistant_model=assistant_model,
+            gemma_retrieval=gemma_retrieval,
+            revision=revision,
         )
-        provider = {"agent_provider": saved.agent_provider}
-        default = {"default_model": default_model}
+        development = {
+            "agent_provider": saved.agent_provider,
+            "project_retrieval": config.development.project_retrieval,
+        }
+        default = {"default_model": config.assistance.default_model}
         if _development is not None:
-            _development = _development.model_copy(update=provider)
+            _development = _development.model_copy(update=development)
         if _active is not None:
             _active = _active.model_copy(
                 update={
-                    "development": _active.development.model_copy(update=provider),
+                    "development": _active.development.model_copy(update=development),
                     "assistance": _active.assistance.model_copy(update=default),
                 }
             )

@@ -43,7 +43,9 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 
 [系统设置](http://127.0.0.1:8765/#settings)可以选择主 Agent 和默认辅助模型。辅助任务优先使用各自的覆盖值，另依次取 `assistance.default_model` 和 `llm.model`。例如设置 `assistance.summary` 只覆盖摘要。主 Agent 的本机 Gemma 和答题评测仍读取 `llm.model`，不受辅助模型选择影响。
 
-页面仅能修改 [settings.json](settings.json) 中的 `development.agent_provider` 和 `assistance.default_model`。[配置写入](model_preferences.py)复用 Pydantic 校验、进程锁及同目录原子替换，按文件版本拒绝过期保存，保留其他字段和相对路径。保存后监测进程更新只读快照，新工作台进程读取新值，在途调用保留原快照。其他已启动进程及手动编辑文件仍需重启加载。LangChain 的模型选择不负责本地配置持久化或并发校验。
+页面可修改 [settings.json](settings.json) 中的 `development.agent_provider`、`assistance.default_model` 和 `development.project_retrieval`。勾选「Gemma 辅助代码检索」并保存会将检索策略设为 `gemma_code`，取消后恢复仓库默认的 `static`。不切换复选框时，保留文件中原有的检索策略。此偏好仅对工作台 Codex 请求生效，不调整推理强度、主 Agent 或执行授权。检索先用 `assistance.retrieval`，未指定时沿用辅助默认模型或 `llm.model`。
+
+[配置写入](model_preferences.py)复用 Pydantic 校验、进程锁及同目录原子替换，按文件版本拒绝过期保存，保留其他字段和相对路径。保存后监测进程更新只读快照，新工作台进程读取新值，在途调用保留原快照。其他已启动进程及手动编辑文件仍需重启加载。LangChain 的模型选择不负责本地配置持久化或并发校验。
 
 | 配置项 | 用途 |
 | --- | --- |
@@ -66,7 +68,7 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | `development.agent_provider` | `"codex"` | 新请求默认用 Codex CLI，可选 `"gemma"` 用于本机只读和受控测试。单次显式选择优先，不改变授权或专用评测 |
 | `development.auto_route` | `false` | 工作台建设期间由 Codex 直接开发。关闭对话自动分派及依赖此开关的任务恢复，保留纯文本入口的独立校验 |
 | `development.standard_tools` | 仓库为 `true`，缺省为 `false` | 为已监测的工作台角色开启[标准工具](../../workbench/workflow/README.md#标准工具)。按角色注册 5 至 10 项，Python 验证仅对获执行权限的后端开发和测试开放。分类、摘要和直连不注册 |
-| `development.project_retrieval` | 仓库用 `static`，缺省为 `rules` | 只控制[开发角色的资料排序](../../workbench/agents/README.md#工作台本地排序)。`rules` 用标题规则，`static` 用原文 BM25 和限定范围的 Python 静态定位，不调用模型。`gemma_code` 在静态候选上由本机 Gemma 推荐代码坐标，每次调度最多一次，失败保留静态定位。可选的 `gemma` 加本机提词及 BM25，`hybrid` 再加 BGE，`rerank` 再加交叉编码器。四种模型模式沿用 `assistance.retrieval` 的本机模型映射，仅接受 Gemma |
+| `development.project_retrieval` | 仓库用 `static`，缺省为 `rules` | 只控制[开发角色的资料排序](../../workbench/agents/README.md#工作台本地排序)。`rules` 用标题规则，`static` 用原文 BM25 和限定范围的静态定位，不调用模型。`gemma_code` 在多个候选需要筛选时使用本机 Gemma，每次调度至多一轮，可包含提词和坐标推荐两次推理。精确命中跳过，调用失败保留静态定位。可选的 `gemma` 加本机提词及 BM25，`hybrid` 再加 BGE，`rerank` 再加交叉编码器。四种模型模式沿用 `assistance.retrieval` 的本机模型映射，仅接受 Gemma |
 | `development.codex_executable` | `"codex"` | PATH 中的可执行文件名或绝对路径，如 `C:/Program Files/Codex/codex.exe`。Windows 使用原生程序，禁止命令脚本、额外引号或参数 |
 | `development.intent_model` | `null` | Codex 的最终意图分类模型，留空采用 CLI 默认值。仅在 `summary_provider` 为 `codex` 时也用于[历史摘要](../../workbench/workflow/README.md#最终输入与摘要使用记录) |
 | `development.role_model` | `null` | 角色调用模型，留空跟随 Codex 默认模型 |

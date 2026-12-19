@@ -53,11 +53,13 @@
 .agent-choices strong {
   font-size: 15px;
 }
-.agent-choices code {
-  margin-left: 9px;
+.model-settings code {
   color: var(--sub);
   font: 12px var(--mono);
   overflow-wrap: anywhere;
+}
+.agent-choices code {
+  margin-left: 9px;
 }
 .agent-choices small {
   display: block;
@@ -122,6 +124,34 @@
 }
 .model-settings select + p {
   margin-top: 11px;
+}
+.retrieval-choice {
+  margin-top: 20px;
+}
+.retrieval-choice label {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.retrieval-choice input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: inherit;
+}
+.retrieval-choice input:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.retrieval-choice label:has(:disabled) {
+  color: var(--sub);
+  cursor: not-allowed;
+}
+.retrieval-choice p {
+  margin-left: 25px;
 }
 .settings-actions {
   padding: 16px 30px;

@@ -192,13 +192,19 @@ def test_model_preferences_persist_and_update_new_calls_only(
     monkeypatch.setattr(config, "_active", load_settings(source))
     assert before.agent_provider == "codex" and before.assistant_model == before.gemma_model
     switched = config.save_model_preferences(
-        agent_provider="gemma", assistant_model=before.assistant_model, revision=before.revision
+        agent_provider="gemma",
+        assistant_model=before.assistant_model,
+        gemma_retrieval=False,
+        revision=before.revision,
     )
     assert config.get_settings() == load_settings(source)
     assert config.get_settings().assistance.default_model is None
     assert config.get_assist_llm("intent") is local
     saved = config.save_model_preferences(
-        agent_provider="gemma", assistant_model="demo:3b", revision=switched.revision
+        agent_provider="gemma",
+        assistant_model="demo:3b",
+        gemma_retrieval=False,
+        revision=switched.revision,
     )
     assert saved == config.read_model_preferences()
     assert saved.revision != before.revision
@@ -212,15 +218,78 @@ def test_model_preferences_persist_and_update_new_calls_only(
     assert json.loads(source.read_bytes())["jobs"]["path"] == "相对路径"
     with pytest.raises(config.ModelPreferencesConflictError):
         config.save_model_preferences(
-            agent_provider="codex", assistant_model="demo:3b", revision=before.revision
+            agent_provider="codex",
+            assistant_model="demo:3b",
+            gemma_retrieval=False,
+            revision=before.revision,
         )
     with patch.object(Path, "replace", side_effect=PermissionError), pytest.raises(PermissionError):
         config.save_model_preferences(
-            agent_provider="codex", assistant_model="demo:3b", revision=saved.revision
+            agent_provider="codex",
+            assistant_model="demo:3b",
+            gemma_retrieval=False,
+            revision=saved.revision,
         )
     assert list(tmp_path.iterdir()) == [source]
     assert config.read_model_preferences() == saved
     assert get_development_settings().agent_provider == "gemma"
+
+
+@pytest.mark.parametrize("mode", ["static", "rules", "hybrid"])
+def test_retrieval_choice_updates_only_new_development_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    source = _write_settings(
+        tmp_path,
+        {
+            "development": {"project_retrieval": mode, "reasoning": {"planning": "low"}},
+            "llm": {"model": "base", "base_url": "http://127.0.0.1:11434"},
+            "assistance": {"retrieval": "gemma4:12b"},
+        },
+    )
+    monkeypatch.setattr("backend.config.settings._DEFAULT_FILE", source)
+    monkeypatch.setattr(config, "_active", None)
+    monkeypatch.setattr(config, "_development", None)
+    monkeypatch.setattr(config, "_local_models", None)
+    before = config.read_model_preferences()
+    assert not before.gemma_retrieval and before.retrieval_override == "gemma4:12b"
+    original = get_development_settings()
+    monkeypatch.setattr(config, "_active", load_settings(source))
+
+    def save_choice(revision: str, *, enabled: bool) -> config.ModelPreferences:
+        return config.save_model_preferences(
+            agent_provider="codex",
+            assistant_model="demo:3b",
+            gemma_retrieval=enabled,
+            revision=revision,
+        )
+
+    changed = save_choice(before.revision, enabled=False)
+    assert get_development_settings().project_retrieval == mode
+    assert config.get_settings() == load_settings(source)
+    unchanged = json.loads(source.read_bytes())
+    enabled = save_choice(changed.revision, enabled=True)
+    active = get_development_settings()
+    assert active == original.model_copy(update={"project_retrieval": "gemma_code"})
+    assert enabled.gemma_retrieval and enabled == config.read_model_preferences()
+    assert config.get_settings() == load_settings(source)
+    assert active == config.get_settings().development
+    assert config.get_assist_llm("retrieval").require_gemma() == "gemma4:12b"
+    assert original.project_retrieval == mode
+    assert not active.auto_route and active.agent_provider == "codex"
+    with pytest.raises(config.ModelPreferencesConflictError):
+        save_choice(changed.revision, enabled=False)
+    with patch.object(Path, "replace", side_effect=PermissionError), pytest.raises(PermissionError):
+        save_choice(enabled.revision, enabled=False)
+    assert config.read_model_preferences() == enabled
+    assert get_development_settings() is active
+    disabled = save_choice(enabled.revision, enabled=False)
+    assert not disabled.gemma_retrieval and disabled == config.read_model_preferences()
+    assert active.project_retrieval == "gemma_code"
+    assert get_development_settings().project_retrieval == "static"
+    assert config.get_settings() == load_settings(source)
+    unchanged["development"]["project_retrieval"] = "static"
+    assert json.loads(source.read_bytes()) == unchanged
 
 
 def test_model_preferences_reject_unknown_provider_and_cloud() -> None:

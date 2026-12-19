@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.config import ModelPreferences, ModelPreferencesConflictError
+from backend.config.settings import LlmSettings
 from backend.llm import LlmUnavailableError
 from workbench.monitor.backend import model_settings_api
 from workbench.monitor.backend.monitor_api import create_app
@@ -20,9 +21,19 @@ _PATH = "/api/model-settings"
 _GEMMA = "gemma4:12b"
 _MODELS = [_GEMMA, "local:small"]
 _CURRENT = ModelPreferences(
-    agent_provider="codex", assistant_model="old", gemma_model=_GEMMA, revision="a" * 64
+    agent_provider="codex",
+    assistant_model="old",
+    gemma_model=_GEMMA,
+    gemma_retrieval=False,
+    retrieval_override=None,
+    revision="a" * 64,
 )
-_REQUEST = {"agent_provider": "gemma", "assistant_model": "local:small", "revision": "a" * 64}
+_REQUEST = {
+    "agent_provider": "gemma",
+    "assistant_model": "local:small",
+    "gemma_retrieval": False,
+    "revision": "a" * 64,
+}
 
 
 @pytest.fixture
@@ -34,6 +45,8 @@ def store(monkeypatch: pytest.MonkeyPatch) -> Mock:
     monkeypatch.setattr(model_settings_api, "read_model_preferences", mock.read)
     monkeypatch.setattr(model_settings_api, "save_model_preferences", mock.save)
     monkeypatch.setattr(model_settings_api, "list_chat_models", mock.catalog)
+    local = LlmSettings.model_validate({"model": _GEMMA, "base_url": "http://127.0.0.1:11434"})
+    monkeypatch.setattr(model_settings_api, "get_local_llm", lambda: local)
     return mock
 
 
@@ -60,7 +73,7 @@ def test_read_and_save_settings(
     store.save.assert_called_once_with(**_REQUEST)
     assert store.catalog.call_count == store.read.call_count == 2
     assert "route=/api/model-settings | status=200" in caplog.text
-    assert _GEMMA not in caplog.text and _REQUEST["revision"] not in caplog.text
+    assert _GEMMA not in caplog.text and _CURRENT.revision not in caplog.text
 
 
 def test_late_catalog_cannot_commit_after_timeout(
@@ -81,11 +94,80 @@ def test_offline_allows_return_to_codex_without_changing_assistant(
     store.catalog.side_effect = LlmUnavailableError("private")
     offline = {"models": [], "ollama_available": False}
     assert client.get(_PATH, headers=_HEADERS).json() == current.model_dump() | offline
-    body = {"agent_provider": "codex", "assistant_model": assistant, "revision": current.revision}
+    body = {
+        "agent_provider": "codex",
+        "assistant_model": assistant,
+        "gemma_retrieval": False,
+        "revision": current.revision,
+    }
     store.save.return_value = current.model_copy(update=body | {"revision": "c" * 64})
     response = client.post(_PATH, headers=_HEADERS, json=body)
     assert response.status_code == 200
     assert response.json() == store.save.return_value.model_dump() | offline
+    store.save.assert_called_once_with(**body)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "override", "assistant", "models", "status"),
+    [
+        (False, None, _GEMMA, _MODELS, 200),
+        (False, _GEMMA, "local:small", _MODELS, 200),
+        (False, None, "local:small", _MODELS, 422),
+        (False, "local:small", _GEMMA, _MODELS, 422),
+        (False, "gemma4:1b", _GEMMA, _MODELS, 422),
+        (False, None, _GEMMA, None, 503),
+        (True, None, "local:small", _MODELS, 422),
+        (True, _GEMMA, "local:small", ["local:small"], 200),
+        (True, None, _GEMMA, None, 200),
+    ],
+)
+def test_validate_effective_retrieval_model_only_on_change(
+    client: TestClient,
+    store: Mock,
+    enabled: bool,
+    override: str | None,
+    assistant: str,
+    models: list[str] | None,
+    status: int,
+) -> None:
+    current = _CURRENT.model_copy(
+        update={
+            "assistant_model": _GEMMA,
+            "gemma_model": None,
+            "gemma_retrieval": enabled,
+            "retrieval_override": override,
+        }
+    )
+    store.read.return_value = current
+    if models is None:
+        store.catalog.side_effect = LlmUnavailableError("private")
+    else:
+        store.catalog.return_value = models
+    body = _REQUEST | {
+        "agent_provider": "codex",
+        "assistant_model": assistant,
+        "gemma_retrieval": True,
+    }
+    store.save.return_value = current.model_copy(update=body | {"revision": "b" * 64})
+    response = client.post(_PATH, headers=_HEADERS, json=body)
+    assert response.status_code == status
+    if status == 200:
+        store.save.assert_called_once_with(**body)
+        assert response.json()["gemma_retrieval"] is True
+        assert response.json()["retrieval_override"] == override
+    else:
+        assert "private" not in response.text
+        store.save.assert_not_called()
+
+
+def test_disable_retrieval_offline(client: TestClient, store: Mock) -> None:
+    current = _CURRENT.model_copy(update={"gemma_retrieval": True, "assistant_model": _GEMMA})
+    store.read.return_value = current
+    store.catalog.side_effect = LlmUnavailableError("private")
+    body = _REQUEST | {"agent_provider": "codex", "assistant_model": _GEMMA}
+    store.save.return_value = current.model_copy(update=body | {"revision": "b" * 64})
+    response = client.post(_PATH, headers=_HEADERS, json=body)
+    assert response.status_code == 200 and response.json()["gemma_retrieval"] is False
     store.save.assert_called_once_with(**body)
 
 
@@ -178,6 +260,11 @@ def test_forbid_extra_fields_and_invalid_input(client: TestClient, store: Mock) 
         _REQUEST | {"revision": "A" * 64},
         _REQUEST | {"assistant_model": "private:cloud"},
         _REQUEST | {"assistant_model": True},
+        {key: value for key, value in _REQUEST.items() if key != "gemma_retrieval"},
+        _REQUEST | {"gemma_retrieval": "true"},
+        _REQUEST | {"gemma_retrieval": 1},
+        _REQUEST | {"gemma_retrieval": None},
+        _REQUEST | {"retrieval_override": _GEMMA},
         _REQUEST | {"gemma_model": "private"},
         _REQUEST | {"auto_route": True},
         _REQUEST | {"models": ["private"]},
