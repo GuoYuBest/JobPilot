@@ -101,7 +101,10 @@ _READ_GUARD = (
     "单词搜读可用 auto_read=true。"
     "只补必要缺口，用 read_batch 单传 next_reads 编号，失效先重定位。"
     "本轮已核实且未变的内容和状态勿重复查。"
-    "已知独立读查在同次 functions.exec 发出并等齐结果。依赖新结果或超限再分批，勿换序重发整组。"
+    "已知独立读查在同次 functions.exec 发出并等齐结果。勿裸 await。"
+    '单次如 text(await tools.jobpilot__read_batch({items:["文件:符号"]}))，'
+    "独立批次用 text(await Promise.all([...]))。"
+    "长输出先核对外层 max_output_tokens，依赖新结果或超限再分批，勿换序重发整组。"
     "无匹配不算失败。禁绕过限制，说明缺口。"
 )
 _DEFERRED_TOOLS = "按需同次从 ALL_TOOLS 查 jobpilot__ 前缀。"

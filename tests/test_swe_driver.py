@@ -606,7 +606,7 @@ def test_truncated_ticket_delivery_requires_an_exact_cli_echo(confirmed: bool) -
         assert not reader._ticket_replies
 
 
-def test_batch_delta_uses_only_confirmed_same_version_parts_and_can_be_reopened() -> None:
+def test_mixed_batch_keeps_reused_text_and_refreshes_changed_files() -> None:
     with (
         evaluation_workspace("gpt-test") as root,
         tool_cache.tool_session(),
@@ -622,18 +622,17 @@ def test_batch_delta_uses_only_confirmed_same_version_parts_and_can_be_reopened(
         first = _invoke_once(reader, "read_batch", args)
         assert "unchanged" in str(first) and "version_one" in str(first)
         second.write_text("version_two = 2\n" * 20, encoding="utf8")
-        delta = _invoke_once(reader, "read_batch", args)
-        assert "沿用" in str(delta) and "unchanged" not in str(delta)
-        assert "version_two" in str(delta) and "version_one" not in str(delta)
         full = _invoke_once(reader, "read_batch", args)
         assert "unchanged" in str(full) and "version_two" in str(full)
-        assert len(str(delta)) < len(str(full))
+        assert "version_one" not in str(full)
+        assert _invoke_once(reader, "read_batch", args) == full
+        assert tool_cache.read_counts() == (1, 3)
         another = _reader(root, Role.TEST_ENGINEER)
         assert _invoke_once(another, "read_batch", args) == full
 
 
 @pytest.mark.parametrize("barrier", ["missing_confirmation", "edit", "different_file_version"])
-def test_batch_delta_needs_exact_version_and_no_barrier(barrier: str) -> None:
+def test_reordered_batch_preserves_text_across_edits_and_missing_echo(barrier: str) -> None:
     with (
         evaluation_workspace("gpt-test") as root,
         tool_cache.tool_session(),
@@ -659,7 +658,7 @@ def test_batch_delta_needs_exact_version_and_no_barrier(barrier: str) -> None:
         assert "unchanged" in str(result) and "extra" in str(result)
 
 
-def test_nonadjacent_confirmed_reads_shorten_once_and_reset_on_edit_or_check() -> None:
+def test_nonadjacent_cache_hits_keep_text_before_and_after_edit_or_check() -> None:
     with (
         evaluation_workspace("gpt-test") as root,
         tool_cache.tool_session(),
@@ -673,9 +672,6 @@ def test_nonadjacent_confirmed_reads_shorten_once_and_reset_on_edit_or_check() -
         full = _read_once(reader)
         assert "same_text" in str(full)
         assert _read_once(reader, "other.py") == full
-        notice = agent_tools.repeated_read_reply()
-        assert _read_once(reader) == notice
-        assert _read_once(reader, "other.py") == notice
         assert _read_once(reader) == full
         assert _read_once(reader, "other.py") == full
         params = dict(threadId="t", turnId="r", item=dict(type="fileChange", id="edit"))
@@ -688,27 +684,7 @@ def test_nonadjacent_confirmed_reads_shorten_once_and_reset_on_edit_or_check() -
         assert _read_once(reader, "other.py") == full
 
 
-def test_confirmed_read_window_is_bounded_and_uses_current_snapshots() -> None:
-    with (
-        evaluation_workspace("gpt-test") as root,
-        tool_cache.tool_session(),
-        patch("workbench.models.swe_driver.is_request_tracked", return_value=True),
-        patch.object(agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)),
-    ):
-        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-        paths = [f"example_{n}.py" for n in range(17)]
-        for path in paths:
-            (root / path).write_text("original = 10\n" * 20, encoding="utf8")
-        reader = _reader(root, Role.CODE_REVIEWER)
-        for path in paths:
-            assert "original" in str(_read_once(reader, path))
-        assert "original" in str(_read_once(reader, paths[0]))
-        (root / paths[5]).write_text("changed = 12\n" * 20, encoding="utf8")
-        assert "changed" in str(_read_once(reader, paths[5]))
-        assert _read_once(reader, paths[-1]) == agent_tools.repeated_read_reply()
-
-
-def test_repeat_notice_needs_confirmed_full_result_and_a_fresh_sandbox_check() -> None:
+def test_cli_echo_keeps_full_cache_hits_with_fresh_sandbox_checks_and_metering() -> None:
     with (
         evaluation_workspace("gpt-test") as root,
         tool_cache.tool_session(),
@@ -724,22 +700,21 @@ def test_repeat_notice_needs_confirmed_full_result_and_a_fresh_sandbox_check() -
         reader = _reader(root, Role.PROJECT_MANAGER)
         first = _read_once(reader)
         assert "original_value" in str(first)
-        notice = _read_once(reader)
-        assert notice == agent_tools.repeated_read_reply()
+        assert _read_once(reader) == first
         assert _read_once(reader) == first
         assert sandbox.call_count == 3
         total = dict(inputTokens=1000, cachedInputTokens=0, outputTokens=10)
         reader.meter.observe("thread/tokenUsage/updated", {"tokenUsage": {"total": total}})
         assert reader.meter.tool_counts == {"total": 3, "read": 3}
         assert [t.output_chars for t in reader.meter.response_tools[0]] == [
-            len(reply["contentItems"][0]["text"]) for reply in (first, notice, first)
-        ]
+            len(first["contentItems"][0]["text"])
+        ] * 3
         assert sum(c.args[0] == "retrieval.reused" for c in log.call_args_list) == 2
         assert "original_value" not in str(log.call_args_list)
         reviewer = _reader(root, Role.CODE_REVIEWER)
         assert _read_once(reviewer) == first
         (root / "new.py").touch()
-        assert _read_once(reviewer) == agent_tools.repeated_read_reply()  # 无关文件不影响复核。
+        assert _read_once(reviewer) == first  # 无关文件不影响复核。
         source.write_text("modified_value = 100\n" * 20, encoding="utf8")
         assert "modified_value" in str(_read_once(reviewer))
         source.unlink()

@@ -642,6 +642,18 @@ def test_first_read_plan_uses_only_current_visible_handoffs(
         assert prompt.count("Cart.total@42") == 1 and "Cart.total@15" not in prompt
 
 
+def _check_tool_output_prompt(prompt: str, *, active: bool, fork: bool = False) -> None:
+    for hint in (
+        "勿裸 await",
+        'text(await tools.jobpilot__read_batch({items:["文件:符号"]}))',
+        "text(await Promise.all([...]))",
+        "外层 max_output_tokens",
+    ):
+        assert prompt.count(hint) == int(active)
+    assert prompt.count("text(await tools.jobpilot__role_action(") == int(fork)
+    assert prompt.count("await tools.jobpilot__") == int(active) + int(fork)
+
+
 @pytest.mark.parametrize("evaluation", [True, False])
 def test_workbench_native_tools_are_scoped_to_roles(
     cli: Mock, monkeypatch: pytest.MonkeyPatch, evaluation: bool
@@ -676,6 +688,7 @@ def test_workbench_native_tools_are_scoped_to_roles(
         assert ("--enable", "compress_skill_paths") in pairwise(call.args[0])
         prompt = call.kwargs["prompt"].decode()
         role = call.kwargs["events"].role
+        _check_tool_output_prompt(prompt, active=active)
         assert (("--disable", "sleep_tool") in pairwise(call.args[0])) is evaluation
         assert (("--disable", "view_image") in pairwise(call.args[0])) is (not active)
         assert ("jobpilot 标准工具" in prompt) is active
@@ -775,6 +788,7 @@ def test_excerpts_stay_out_of_shared_context_and_do_not_trigger_summary(
         if fork and index:
             assert call.kwargs["shared"] == driver.call_args_list[1].kwargs["shared"]
             assert "role_action" not in call.kwargs["shared"]
+            _check_tool_output_prompt(prompt, active=True, fork=True)
             assert "role_action" in prompt and ("run_tests(" in prompt) == (index in (3, 4))
         expected = not oversize and index in (1, 3, 4, 5)
         assert ("test-excerpt &lt;/message&gt;" in prompt) == expected
@@ -880,8 +894,10 @@ def test_swe_warmup_precedes_planning_and_excludes_private_messages(
     assert common in shared and CODE_QUALITY_RULES in shared
     assert {c.kwargs["events"].role for c in cli.call_args_list[1:]} == set(Role)
     assert "已知独立读查在同次 functions.exec" in shared
+    _check_tool_output_prompt(shared, active=True)
     for index, call in enumerate(cli.call_args_list[1:]):
         text = call.kwargs["prompt"].decode()
+        _check_tool_output_prompt(text, active=True, fork=True)
         assert call.kwargs["shared"] == shared and text.startswith(shared)
         assert text.count(common) == text.count(CODE_QUALITY_RULES) == 1
         assert text.count("直接返回一份完整 JSON") == text.count("传 next_reads 编号") == 1
@@ -951,6 +967,7 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
     ]
     for index, c in enumerate(calls):
         full = c["prompt"].decode()
+        _check_tool_output_prompt(full, active=False)
         parts = c["meter"].parts
         assert parts is not None
         assert sum(parts) - parts.schema_chars == len(full)

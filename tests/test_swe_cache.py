@@ -1,8 +1,8 @@
 """显式启用的本机 Codex 请求对照。仅比较字段，不推算服务端命中率。
 
 JOBPILOT_CACHE_PROBE=1 时运行 uv run --locked pytest tests/test_swe_cache.py -s。
-使用临时配置与合成文本，模拟端拒绝首个请求或返回虚构用量，不下发工具调用。分别验证独立启动
-和同源分叉，后者按请求比较公共消息、角色隔离、缓存键与 Session-Id，不记录原文。
+使用临时配置与合成文本，模拟端拒绝首个请求或返回虚构用量。仅交付测试下发固定的只读调用。
+验证独立启动和同源分叉，按请求比较公共消息、角色隔离、缓存键与工具正文标记，不记录原文。
 """
 
 import json
@@ -10,7 +10,7 @@ import os
 import shutil
 import subprocess
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -31,6 +31,7 @@ from workbench.logger.swe_usage import TurnMeter, measure_trial, start_meter
 from workbench.models import fork_warmup, swe_driver
 from workbench.models.codex_workspace import codex_command, evaluation_workspace
 from workbench.models.swe_driver import _Session
+from workbench.tools import agent_tools, tool_cache
 from workbench.tools.agent_tools import resolve_fork_tool, tool_specs
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.workflow.intent import ExecutionReport, ReviewReport, TaskBreakdown
@@ -244,7 +245,7 @@ def _capture(
             child.kill()
 
 
-def _stream_reply(index: int) -> bytes:
+def _stream_reply(index: int, program: str = "") -> bytes:
     """回放固定用量，验证分叉后读取的是本轮用量。"""
     inputs, cached, field = ((5000, 0, "ack"), (5100, 4900, "ack"), (5100, 0, "accepted"))[
         min(index, 2)
@@ -255,13 +256,23 @@ def _stream_reply(index: int) -> bytes:
         output_tokens=5,
         total_tokens=inputs + 5,
     )
-    item = dict(
+    item: dict[str, Any] = dict(
         type="message",
         id=f"msg_{index}",
         role="assistant",
         phase="final_answer",
         content=[dict(type="output_text", text=json.dumps({field: True}, separators=(",", ":")))],
     )
+    if program:
+        item = dict(
+            type="custom_tool_call",
+            id=f"tool_{index}",
+            call_id=f"call_{index}",
+            namespace="functions",
+            name="exec",
+            input=program,
+            status="completed",
+        )
     response = dict(id=f"resp_{index}")
     events = (
         dict(type="response.created", response=response),
@@ -272,11 +283,17 @@ def _stream_reply(index: int) -> bytes:
 
 
 @contextmanager
-def _serve_probe(*, replies_count: int = 0) -> Iterator[tuple[HTTPServer, Queue[dict[str, bytes]]]]:
+def _serve_probe(
+    *, replies_count: int = 0, programs: tuple[str, ...] = ()
+) -> Iterator[tuple[HTTPServer, Queue[dict[str, bytes]]]]:
     if os.getenv("JOBPILOT_CACHE_PROBE") != "1":
         pytest.skip("需显式开启本机 CLI 对照")
     incoming: Queue[dict[str, bytes]] = Queue()
-    replies = map(_stream_reply, range(replies_count))
+    replies = (
+        (_stream_reply(i, program) for i, program in enumerate(programs))
+        if programs
+        else map(_stream_reply, range(replies_count))
+    )
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 5
@@ -288,7 +305,17 @@ def _serve_probe(*, replies_count: int = 0) -> Iterator[tuple[HTTPServer, Queue[
         def do_POST(self) -> None:
             size = int(self.headers["Content-Length"])
             if self.path == "/v1/responses" and 0 < size < 1_000_000:
-                snapshot = _summarize(json.loads(self.rfile.read(size)))
+                body = json.loads(self.rfile.read(size))
+                if programs:
+                    # 只核对最新一条输出，历史中相同的标记不能替当前回执作证。
+                    last = body["input"][-1]
+                    output = str(last.get("output", ""))
+                    snapshot = {
+                        "call": _digest(last.get("call_id")),
+                        "markers": _digest([marker for marker in _MARKERS if marker in output]),
+                    }
+                else:
+                    snapshot = _summarize(body)
                 snapshot["header"] = _digest(self.headers.get("Session-Id"))
                 incoming.put(snapshot)
                 if (reply := next(replies, None)) is not None:
@@ -313,6 +340,84 @@ def _serve_probe(*, replies_count: int = 0) -> Iterator[tuple[HTTPServer, Queue[
             server.shutdown()
             thread.join()
     assert server.fileno() == -1
+
+
+_MARKERS = ("alpha_begin", "alpha_end", "beta_begin", "beta_end", "?? a.py")
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_cli_delivers_repeated_reads_after_missing_or_partial_output(
+    tmp_path: Path, warm: bool
+) -> None:
+    first = 'tools.jobpilot__read_batch({items:["a.py"]})'
+    second = 'tools.jobpilot__inspect_code({query:"demo",items:["b.py"]})'
+    batch = f"await Promise.all([{first},{second}])"
+    diff = "text(await tools.jobpilot__git_diff({include_status:true}))"
+    if warm:
+        diff = (
+            "text(await tools.jobpilot__role_action("
+            '{action:"git_diff",args:{include_status:true}}))'
+        )
+        assert diff in agent_tools.fork_tool_hint(Role.CODE_REVIEWER, False)
+    programs = (
+        batch,
+        f"const [,b] = {batch}; text(b)",
+        f"text({batch})",
+        f"text(await {first})",
+        diff,
+        "",
+    )
+    shared = "shared instructions"
+    env = _probe_env(tmp_path)
+    with (
+        _serve_probe(programs=("",) * int(warm) + programs) as (server, incoming),
+        patch.object(swe_driver, "gettempdir", return_value=str(tmp_path)),
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(swe_driver, "check_cancellation"),
+        patch.object(swe_driver, "get_request_id", return_value="a" * 32),
+        patch.object(fork_warmup, "is_request_tracked", return_value=True),
+        patch.object(fork_warmup, "log_event"),
+        patch.object(agent_tools, "log_event"),
+        patch.object(agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)),
+        tool_cache.tool_session(),
+        measure_trial(),
+        swe_driver.fork_session(warm=True) if warm else nullcontext(),
+    ):
+        root, command = _probe_command(server, False)
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        for path, name in (("a.py", "alpha"), ("b.py", "beta")):
+            (root / path).write_text(
+                f"# {name}_begin\n" + "demo = 1\n" * 40 + f"# {name}_end\n", encoding="utf8"
+            )
+        if warm:
+            fork_warmup.warm_workbench(
+                command, root, env, shared, root_chars=4, instruction_chars=5, timeout=15
+            )
+            incoming.get_nowait()
+            root, command = _probe_command(server, False)
+        schema = tmp_path / "schema.json"
+        schema.write_text(render_output_schema(ReviewReport), encoding="utf8")
+        prompt = shared + "review"
+        swe_driver.run_metered(
+            [*command[:-1], "--output-schema", str(schema), "-"],
+            cwd=root,
+            env=env,
+            events=CodexEvents(Role.CODE_REVIEWER),
+            prompt=prompt.encode(),
+            shared=shared,
+            standard_tools=True,
+            warning_seconds=10,
+            timeout=20,
+            meter=start_meter(Role.CODE_REVIEWER.value, prompt),
+        )
+        incoming.get_nowait()
+        expected = ((), _MARKERS[2:4], _MARKERS[:4], _MARKERS[:2], _MARKERS[4:])
+        for index, markers in enumerate(expected, int(warm)):
+            data = incoming.get_nowait()
+            assert data["call"] == _digest(f"call_{index}")
+            assert data["markers"] == _digest(markers), index
+        assert incoming.empty()
+        assert tool_cache.read_counts() == (5, 7)
 
 
 @pytest.fixture

@@ -20,7 +20,7 @@ from workbench.agents import ROLE_REGISTRY, Role
 from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_usage import TOOL_TYPES, TurnMeter
-from workbench.tools import agent_tools, tool_cache
+from workbench.tools import agent_tools
 from workbench.tools.continuation import current_reads
 from workbench.tools.execution_evidence import bind_evidence
 from workbench.tools.file_snapshot import read_snapshot
@@ -56,42 +56,6 @@ def _check_tool_outcome(name: str, reply: _Object) -> None:
 
 def _encode(**message: object) -> bytes:
     return json.dumps(message, ensure_ascii=False).encode() + b"\n"
-
-
-def _is_full_read(name: str, result: _Object) -> bool:
-    """只为较长的完整正文保留复用提示，空、截断及未知返回原样传递。"""
-    try:
-        body = decode_reply(name, result)
-    except ValueError:
-        return False
-    return body.status == "ok" and not body.truncated and len(body.text) >= 128
-
-
-@dataclass(frozen=True)
-class _Read:
-    reply: _Object
-    parts: tuple[tool_cache.Part, ...]
-
-
-def _batch_delta(
-    parts: tuple[tool_cache.Part, ...], seen: dict[tool_cache.Selector, tool_cache.Part]
-) -> _Object | None:
-    """只折叠同轮已签收且路径、选择项、文件摘要和完整正文全部一致的长段。"""
-    if not parts or not seen:
-        return None
-    sections = []
-    shortened = False
-    for index, part in enumerate(parts, 1):
-        text = part.text
-        if len(text) >= 128 and seen.get(part.selector) == part:
-            text = "本轮同文件同选项已复核未变，请沿用此前正文。再查可取回全文。"
-            shortened = True
-        sections.append(f"[{index} ok]\n{text}")
-    if not shortened:
-        return None
-    text = "\n".join(sections)
-    reply = agent_tools.repeated_read_reply(text=text)
-    return reply if decode_reply("read_batch", reply).text == text else None
 
 
 class _Session:
@@ -176,9 +140,7 @@ class _Session:
         self.call_ids: set[str] = set()
         self.requests: set[int | str] = set()
         self.queued_reads: dict[str, int | str] = {}
-        self._sent_reads: dict[str, _Read] = {}
         self._ticket_replies: dict[str, _Object] = {}
-        self._confirmed_reads: deque[_Read] = deque(maxlen=16)
         self.flush_at = 0.0
         self.started = 0.0
         self.timeout: int | None = None
@@ -438,7 +400,6 @@ class _Session:
                 "commandExecution",
             ):
                 self.flush_reads()
-                self._forget_reads()
                 if self.evidence is not None:
                     item = params["item"]
                     if (
@@ -534,7 +495,6 @@ class _Session:
                 raise ValueError("动态工具回执不匹配")
             if self.evidence is not None:
                 self.evidence.confirm(item)
-            sent = self._sent_reads.pop(call_id, None)
             ticket_reply = self._ticket_replies.pop(call_id, None)
             successful = (
                 item.get("status") == "completed"
@@ -549,13 +509,6 @@ class _Session:
             ):
                 body = decode_reply(item["tool"], ticket_reply)
                 registry.confirm_delivery(body.next_reads or [])
-            if (
-                successful
-                and sent is not None
-                and item.get("contentItems") == sent.reply["contentItems"]
-                and not any(sent.reply is old.reply for old in self._confirmed_reads)
-            ):
-                self._confirmed_reads.append(sent)
             del self.active_calls[call_id]
         elif call_id in self.active_calls or call_id in self.call_ids or call_id in self.items:
             raise ValueError("动态工具编号重复")
@@ -610,7 +563,6 @@ class _Session:
             return
         # 验证可能改变文件，先完成此前的只读批次，再独立核验授权和监测。
         self.flush_reads()
-        self._forget_reads()
         self._guard_tools()
         result = agent_tools.call_tool(
             self.args[0],
@@ -637,10 +589,6 @@ class _Session:
             raise MonitoringInterruptedError("动态工具调用监测已中断")
         check_cancellation(self.request_id, in_flight=True)
 
-    def _forget_reads(self) -> None:
-        self._sent_reads.clear()
-        self._confirmed_reads.clear()
-
     def flush_reads(self) -> None:
         if not self.queued_reads:
             return
@@ -662,39 +610,7 @@ class _Session:
         for (name, _), reply in zip(calls, results, strict=True):
             _check_tool_outcome(name, reply)
         self._guard_tools()
-        # 只有只读沙箱重新核实命中时，call_read_batch 才返回同一缓存对象。
-        # 保留未命中的已确认正文，丢弃未确认记录。命中即消费，下一次可取回全文。
-        previous = tuple(self._confirmed_reads)
-        self._forget_reads()
-        cache = tool_cache.current_cache()
-        if cache:
-            seen = {part.selector: part for old in previous for part in old.parts}
-            consumed: set[tool_cache.Selector] = set()
-            returned = {id(result) for result in results}
-            with cache.lock:
-                indexed = {
-                    id(reply): tuple(cache.batches[key][1]) if key in cache.batches else ()
-                    for key, (_, reply) in cache.items()
-                }
-            for i, (call_id, result) in enumerate(zip(batch, results, strict=True)):
-                parts = indexed.get(id(result))
-                if parts is None:
-                    continue
-                consumed.update(part.selector for part in parts)
-                if any(result is old.reply for old in previous):
-                    results[i] = agent_tools.repeated_read_reply()
-                elif _is_full_read(calls[i][0], result):
-                    if delta := _batch_delta(parts, seen):
-                        results[i] = delta
-                    else:
-                        self._sent_reads[call_id] = _Read(result, parts)
-            # 简写本身永不成为基线。已引用或已更新的选项随原整批出窗，重查即可取得全文。
-            self._confirmed_reads.extend(
-                old
-                for old in previous
-                if id(old.reply) not in returned
-                and not any(part.selector in consumed for part in old.parts)
-            )
+        # CLI 完成事件不能证明模型看到了正文。缓存命中也传递沙箱复核后的原回执。
         if self.evidence is not None:
             for key, (name, arguments), reply in zip(batch, calls, results, strict=True):
                 self.evidence.record(key, name, arguments, reply)

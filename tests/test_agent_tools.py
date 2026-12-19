@@ -290,8 +290,6 @@ def test_long_batch_preserves_partial_errors_and_verified_replay(repo: Path) -> 
             result = call_tool("mock", repo, False, "read_batch", {"items": [item]})
             assert decode_reply("read_batch", result).text.endswith(content)
         assert tool_cache.read_counts() == (1, 2)
-    delta = agent_tools.repeated_read_reply(text=content)
-    assert decode_reply("read_batch", delta).text == content
 
 
 @pytest.mark.parametrize("symbol", [False, True])

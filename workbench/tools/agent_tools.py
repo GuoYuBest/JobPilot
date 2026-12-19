@@ -251,7 +251,7 @@ def fork_tool_hint(role: Role, can_write: bool) -> str:
     return (
         "专属动作只能经 jobpilot 的 role_action 调用，不能直接调用动作名。"
         f"本次允许（? 可省略）{'、'.join(actions)}。"
-        f"例如在 functions.exec 中用 await tools.jobpilot__role_action({{{example}}})。"
+        f"例如 text(await tools.jobpilot__role_action({{{example}}}))。"
     )
 
 
@@ -312,13 +312,6 @@ def _result(
         ],
         "success": error is None,
     }
-
-
-def repeated_read_reply(
-    *, text: str = "本轮同参结果已核对未变，请沿用前次正文。确需重看可再次同参调用。"
-) -> dict[str, object]:
-    """同轮完整回执已核实且内容未变时，保留显式重读入口。"""
-    return _result(text, name="read_batch")
 
 
 def _execute(root: Path, can_write: bool, name: str, arguments: object) -> dict[str, object]:
