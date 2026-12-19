@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from backend.config import REASONING_EFFORTS, ReasoningEffort
 from workbench.agents import Role
 from workbench.agents.role_agents import RolePhase
+from workbench.logger import AgentCallId
 from workbench.logger.workflow_progress import MAX_TASKS
 from workbench.tools.continuation import ReadFollowup
 from workbench.tools.execution_evidence import VerificationEvidence
@@ -65,6 +66,7 @@ class DispatchRun(BaseModel):
     context_chars: int | None
     reused_reads: int | None
     eligible_reads: int | None
+    agent_call_id: AgentCallId | None = Field(default=None, exclude_if=lambda value: value is None)
     read_stats: ReadStats | None = Field(default=None, exclude_if=lambda value: value is None)
     read_quality: ReadQuality | None = Field(default=None, exclude_if=lambda value: value is None)
     read_recovery: ReadRecovery | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -138,10 +140,12 @@ class DispatchRun(BaseModel):
         read_quality: ReadQuality | None = None,
         read_recovery: ReadRecovery | None = None,
         read_followup: ReadFollowup | None = None,
+        agent_call_id: AgentCallId | None = None,
     ) -> Self:
         model, effort, chars = (metrics.get(key) for key in ("model", "effort", "context_chars"))
         return cls(
             role=role,
+            agent_call_id=agent_call_id,
             standard_tools=proof is not None,
             proof=proof,
             read_stats=read_stats,

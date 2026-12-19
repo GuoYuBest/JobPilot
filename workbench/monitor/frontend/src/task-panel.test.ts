@@ -31,7 +31,7 @@ function accepted(revision: number) {
   return Response.json({ request_id: id, action: 'confirm', revision, status: 'ready' }, { status: 202 })
 }
 
-async function openTask(t: TestContext, view: TaskView, readStatus = 200) {
+async function openTask(t: TestContext, view: TaskView, readStatus = 200, headers?: HeadersInit) {
   const api = {
     view,
     readStatus,
@@ -50,7 +50,7 @@ async function openTask(t: TestContext, view: TaskView, readStatus = 200) {
     if (path === '/api/tasks/summaries') return Response.json(api.view.summary ? { [id]: api.view.summary } : {})
     reads.push(path)
     if (path === '/api/tasks') return Response.json([other, id])
-    return Response.json(api.view, { status: api.readStatus })
+    return Response.json(api.view, { status: api.readStatus, headers })
   })
   const ui = await mountMonitor(t, id)
   const panel = () => {
@@ -352,6 +352,24 @@ test('独立提出的测试请求由测试角色执行，task 阶段显示为测
   })
   const record = panel().all('details')[1].one('table').all('tr')[1]
   assert.deepEqual(record.all('td').map(cell => cell.textContent), ['T2 · 测试', '测试工程师', 'fixture', 'low', '40', '1 / 2'])
+})
+
+test('已知旧快照暂停重读，事件刷新也不重试，手动读取恢复后才允许操作', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { panel, api, fire, button, reads, pushEvents, posts } = await openTask(t, waiting, 503,
+    { 'X-JobPilot-Snapshot': 'missing-dispatch-history' })
+  assert.match(panel().textContent, /历史快照缺少调用记录.*暂停自动重读/)
+  assert.equal(panel().all('fieldset').length, 0)
+  const initial = reads.filter(path => path === detail).length
+  await pushEvents([{ request_id: id, timestamp, event: 'request.finished', status: 'routed',
+    message: '已分派', level: 'INFO' }])
+  await act(async () => t.mock.timers.tick(20000))
+  assert.equal(reads.filter(path => path === detail).length, initial)
+  api.readStatus = 200
+  await fire(button('重新读取任务'))
+  assert.equal(panel().one('h2').textContent, '等待用户确认')
+  assert.equal(reads.filter(path => path === detail).length, initial + 1)
+  assert.equal(posts.length, 0)
 })
 
 test('初次读取原任务失败时两个标签均提示失败，重读成功才显示空计划', async (t) => {

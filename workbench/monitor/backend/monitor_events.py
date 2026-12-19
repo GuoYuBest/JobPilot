@@ -13,8 +13,14 @@ from pydantic import (
 )
 
 from workbench.agents import Role
+from workbench.logger import AgentCallId
 from workbench.logger.event_labels import is_model_label
-from workbench.logger.llm_log import ITEM_ID_PATTERN, REQUEST_ID_PATTERN, is_event_label
+from workbench.logger.llm_log import (
+    ITEM_ID_PATTERN,
+    REQUEST_ID_PATTERN,
+    is_agent_call_event,
+    is_event_label,
+)
 from workbench.logger.workflow_progress import WorkflowProgress
 
 _MESSAGES = {
@@ -125,6 +131,7 @@ class MonitorEvent(BaseModel):
     build_id: str | None = None
     request_summary: str | None = None
     role: Role | None = None
+    agent_call_id: AgentCallId | None = Field(default=None, exclude_if=lambda value: value is None)
     stage: str | None = None
     intent: str | None = None
     status: str | None = None
@@ -144,6 +151,17 @@ class MonitorEvent(BaseModel):
     cache_write_input_tokens: Counter | None = None
     output_tokens: Counter | None = None
     reasoning_output_tokens: Counter | None = None
+
+    @field_validator("agent_call_id")
+    @classmethod
+    def validate_agent_call(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is not None and (
+            info.data.get("role") is None
+            or info.data.get("request_id") == "-"
+            or not is_agent_call_event(info.data.get("event", ""))
+        ):
+            raise ValueError("角色调用编号与请求、角色或事件不符")
+        return value
 
     @field_validator("model", "model_source", mode="before")
     @classmethod

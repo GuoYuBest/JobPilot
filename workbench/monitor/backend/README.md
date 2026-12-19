@@ -169,6 +169,10 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 
 所有任务详情顶层字段均须返回。任务详情和决策接口只读取当前格式。快照缺少必需调度记录字段、计划缺少调度建议或回执不合规时返回 503，保留原数据，不转换格式、补写记录或重放角色。
 
+仅详情 GET 对通过摘要和索引核对、缺少版本及 `state.dispatch_runs` 的快照，在 503 附 `X-JobPilot-Snapshot: missing-dispatch-history`。该标记只说明缺项，不能认定其他字段完整。读取失败仅写服务诊断，避免给原任务新增执行失败事件。决策接口仍按原规则拒绝。
+
+事件、`dispatch_runs` 和可核对的 `receipts` 可带同一 `agent_call_id`（32 位小写十六进制）。[任务接口](task_api.py) 复用 [TaskState](../../workflow/intent/task_state.py) 的回执顺序、角色、阶段与任务编号校验，排除规划调用后须完整对应。一次审查退回多项时共用调用编号。旧数据、调用与回执不齐时不强配。LangChain 的运行树不含宿主签收结果，调用编号不参与授权。
+
 调度详情直接复用任务快照中的 [DispatchPlan 和 DispatchRun](../../workflow/intent/dispatch.py)。LangChain 的 `BaseCallbackHandler` 只观察调用生命周期，无法还原已保存的角色分配与工具命中计数。接口仅读取，不额外调用模型、记录日志或增加授权字段。验证见[虚构快照测试](../../../tests/test_dispatch_monitor.py)。
 
 每次 POST 只发一个对象，必须包含 `action` 和当前 `expected_revision`（正整数）。不接受额外字段、执行命令、角色或权限配置。

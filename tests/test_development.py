@@ -2836,6 +2836,12 @@ def test_missing_usage_preserves_only_verified_receipt_and_stops(
         cli.call_args.kwargs["input"].decode()
     )
     assert len(saved.state.dispatch_runs) == len(replies) - 2
+    assert not saved.state.receipt_runs()
+    snapshot = EventFeed(tmp_path).read()
+    assert snapshot and last.agent_call_id
+    linked = [row.event for row in snapshot[2].events if row.agent_call_id == last.agent_call_id]
+    assert "agent.started" in linked
+    assert ("execution.invalid" if phase == "invalid" else "execution.report") in linked
     receipt = saved.state.interrupted_report
     if phase == "invalid":
         assert receipt is None and saved.state.stop_reason == "invalid_receipt"
@@ -4115,9 +4121,23 @@ def test_web_decisions_plan_then_authorize_the_same_task_once(
         ]
         assert client.get("/api/tasks").json() == [result.request_id]
         assert done["summary"] == "分类摘要"
+        development, test, review = done["dispatch_runs"][-3:]
+        assert len({run["agent_call_id"] for run in (development, test, review)}) == 3
         assert done["receipts"] == [
-            {"task_id": 1, "kind": "development", "round": 0, "message": "private-receipt"},
-            {"task_id": 2, "kind": "test", "round": 0, "message": "独立测试通过"},
+            {
+                "task_id": 1,
+                "kind": "development",
+                "round": 0,
+                "message": "private-receipt",
+                "agent_call_id": development["agent_call_id"],
+            },
+            {
+                "task_id": 2,
+                "kind": "test",
+                "round": 0,
+                "message": "独立测试通过",
+                "agent_call_id": test["agent_call_id"],
+            },
         ]
         snapshot = client.get("/api/events")
         assert snapshot.json()["skipped"] == 0
@@ -4655,10 +4675,47 @@ def test_invalid_or_failed_review_cannot_confirm_delivery(
     assert [(e.role, e.level) for e in batch[2].events if e.event == event] == [
         (Role.CODE_REVIEWER, level)
     ]
+    assert result.request_id
+    task = get_development_task(result.request_id)
+    assert task and (review_id := task.state.dispatch_runs[-1].agent_call_id)
+    assert [e.agent_call_id for e in batch[2].events if e.event == event] == [review_id]
     assert "private-invalid" not in result.message + batch[2].model_dump_json()
     stages = {entry.stage: entry.status for entry in batch[2].workflows[0].stages}
     assert stages["review"] == ("blocked" if status == "unavailable" else "failed")
     assert stages["delivery"] == "blocked"
+
+
+def test_one_review_can_link_multiple_tasks_without_reusing_repair_ids(
+    cli: Mock, tmp_path: Path
+) -> None:
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK, {**_BACKEND_TASK, "title": "调整配置", "dependsOn": [1]}),
+        _completed("接口完成"),
+        _completed("配置完成"),
+        _PASSED,
+        _defects(1, 2, review=True),
+        _completed("接口修复"),
+        _completed("配置修复"),
+        _PASSED,
+        _AUDIT,
+    )
+    result = run_development(ChatRequest(text="修改接口和配置"), execute=True)
+    assert result.status == "routed" and result.request_id
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8765") as client:
+        view = client.get(
+            f"/api/tasks/{result.request_id}", headers={"Sec-Fetch-Site": "same-origin"}
+        ).json()
+    ids = [run["agent_call_id"] for run in view["dispatch_runs"]]
+    assert len(ids) == len(set(ids)) == 10
+    assert [(r["task_id"], r["kind"], r["agent_call_id"]) for r in view["receipts"][3:7]] == [
+        (1, "review", ids[5]),
+        (2, "review", ids[5]),
+        (1, "repair", ids[6]),
+        (2, "repair", ids[7]),
+    ]
 
 
 def test_independent_test_and_review_share_rounds_and_retest_all(
@@ -4727,6 +4784,14 @@ def test_independent_test_and_review_share_rounds_and_retest_all(
         (3, "test", 2, "独立测试通过"),
         (4, "test", 2, "独立测试通过"),
     ]
+    runs = saved.state.dispatch_runs
+    call_ids = [run.agent_call_id for run in runs]
+    assert None not in call_ids and len(set(call_ids)) == len(runs)
+    # 两个规划调用和最终无缺陷的总审查没有子任务回执。
+    assert [row["agent_call_id"] for row in view["receipts"]] == call_ids[2:-1]
+    assert saved.state.receipt_runs() == runs[2:]
+    for unmatched in (runs[:-1], (*runs[:2], runs[3], runs[2], *runs[4:])):
+        assert not saved.state.model_copy(update={"dispatch_runs": unmatched}).receipt_runs()
     assert "private-bug-" not in str(view) and "private-first-change" not in str(view)
     assert {r: len(v.checks) for r, v in result.reuse_reviews.items()} == {
         backend: 2,
@@ -4778,6 +4843,12 @@ def test_independent_test_and_review_share_rounds_and_retest_all(
     assert update and not update[2].skipped
     events = update[2].events
     assert {e.request_id for e in events} == {result.request_id}
+    for name in ("agent.started", "codex.requested", "model.completed", "chain.completed"):
+        assert [e.agent_call_id for e in events if e.event == name and e.role] == call_ids
+    assert [
+        e.agent_call_id for e in events if e.event in ("execution.report", "agent.defects")
+    ] == call_ids[2:]
+    assert all(e.agent_call_id is None for e in events if e.role is None)
     assert [(e.role, e.level) for e in events if e.event == "agent.defects"] == [
         (tester, "WARNING"),
         (Role.CODE_REVIEWER, "WARNING"),
@@ -5212,6 +5283,7 @@ def test_cli_traces_match_agent_lifecycle_and_tool_outcome_without_content(
     rows = [json.loads(line) for line in output.splitlines()]
     ids = list(dict.fromkeys(row["request_id"] for row in rows))
     assert len(ids) == 2 and "-" not in ids
+    call_ids = set()
     for request_id, lifecycle in zip(ids, ("agent.created", "agent.reused"), strict=True):
         trace = [row for row in rows if row["request_id"] == request_id]
         events = [row["event"] for row in trace]
@@ -5226,6 +5298,13 @@ def test_cli_traces_match_agent_lifecycle_and_tool_outcome_without_content(
             < events.index("execution.report")
         )
         assert events.count("model.completed") == 2
+        call_id = trace[events.index("agent.started")]["agent_call_id"]
+        assert call_id not in call_ids
+        call_ids.add(call_id)
+        for index, row in enumerate(trace):
+            in_call = events.index("agent.started") <= index <= events.index("execution.report")
+            expected = call_id if in_call and row.get("role") == role else None
+            assert row.get("agent_call_id") == expected
         assert [row["input_tokens"] for row in trace if row["event"] == "turn.completed"] == [
             23,
             23,

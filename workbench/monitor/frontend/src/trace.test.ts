@@ -101,6 +101,53 @@ test('跨角色和意图阶段复用同一 item_id 时各自配对，支持仅�
   assert.equal(new Set(trace.steps.map((step) => step.id)).size, trace.steps.length)
 })
 
+test('同角色交错调用复用工具编号，各自保留耗时与用量，模型事件不重复计量', () => {
+  const a = { ...backend, agent_call_id: 'a'.repeat(32) }
+  const b = { ...backend, agent_call_id: 'b'.repeat(32) }
+  const events = [
+    row('request.started', 0, { intent: 'execution' }),
+    row('agent.started', 1, a), row('tool.started', 2, { ...a, ...command }),
+    row('agent.started', 2, b), row('tool.started', 2, { ...b, ...command }),
+    row('tool.failed', 4, { ...b, ...command }), row('turn.completed', 4, { ...b, input_tokens: 15 }),
+    row('chain.failed', 5, { ...b, elapsed_ms: 3 }),
+    row('tool.completed', 6, { ...a, ...command }),
+    row('turn.completed', 7, { ...a, input_tokens: 24, cached_input_tokens: 14, output_tokens: 4 }),
+    row('model.completed', 8, { ...a, input_tokens: 24, elapsed_ms: 6 }),
+    row('chain.completed', 9, { ...a, elapsed_ms: 8 }),
+    row('execution.report', 10, { ...a, status: 'completed' }),
+  ]
+  const [trace] = buildTraces(events, base + 10)
+  assert.deepEqual(trace.calls.map(c => [c.id, c.state, c.inputTokens, c.cachedInputTokens, c.outputTokens,
+    c.elapsedMs, c.tools[0].state, c.tools[0].elapsedMs]), [
+    [a.agent_call_id, 'success', 24, 14, 4, 8, 'success', 4],
+    [b.agent_call_id, 'failed', 15, undefined, undefined, 3, 'failed', 2],
+  ])
+  assert.equal(trace.inputTokens, 39)
+  assert.equal(trace.toolCount, 2)
+  assert.equal(trace.failedTools, 1)
+  assert.equal(trace.steps.find(s => s.kind === 'agent')?.elapsedMs, 11)
+  assert.ok(trace.calls.every(c => c.events.every(e => e.agent_call_id === c.id)))
+  const [partial] = buildTraces(events.slice(4))
+  assert.equal(partial.calls[0].tools[0].id, trace.calls[1].tools[0].id)
+  assert.equal(partial.calls[1].tools[0].elapsedMs, undefined)
+  assert.equal(partial.calls[1].calledAt, undefined)
+})
+
+test('角色或启动冲突不归属，旧工具不跨恢复接续，另一请求的同号调用独立', () => {
+  const a = { ...backend, agent_call_id: 'a'.repeat(32) }
+  const b = { ...backend, agent_call_id: 'b'.repeat(32) }
+  const [other, trace] = buildTraces([
+    row('agent.started', 0, a), row('chain.completed', 1, { ...a, ...frontend }),
+    row('agent.started', 2, b), row('agent.started', 3, b),
+    row('tool.started', 4, { ...backend, ...command }), row('request.resumed', 5),
+    row('tool.completed', 6, { ...backend, ...command }),
+    row('agent.started', 7, { ...a, request_id: 'other' }),
+  ], base + 10)
+  assert.equal(trace.toolCount, 2)
+  assert.equal(trace.calls.length, 0)
+  assert.equal(other.calls[0].id, a.agent_call_id)
+})
+
 test('同一角色下一轮重用编号时，缺失的结束记录保持未确认', () => {
   const [trace] = buildTraces(
     [
@@ -279,6 +326,27 @@ test('窗口淘汰较早事件后仍能按原节点定位同一次调用，同�
   assert.equal(before.steps[1].id, after.steps[0].id)
   assert.equal(new Set(after.steps.map((s) => s.id)).size, 3)
   assert.equal(after.toolCount, 3)
+})
+
+test('截断丢失意图时链结束不能确认执行，仅明确只读或收到完成回执才确认', () => {
+  const agent = { ...backend, agent_call_id: 'd'.repeat(32) }
+  const begin = row('agent.started', 1, agent)
+  const chain = row('chain.completed', 2, agent)
+  for (const events of [[row('request.started', 0, { intent: 'execution' }), begin, chain],
+    [begin, chain], [chain]]) {
+    const [trace] = buildTraces(events, base + 5)
+    assert.equal(trace.calls[0].state, 'unknown')
+    assert.equal(trace.steps.find(step => step.kind === 'agent')?.state, 'unknown')
+  }
+  for (const intent of ['discussion', 'draft']) {
+    const [trace] = buildTraces([row('intent.matched', 0, { intent }), begin, chain])
+    assert.equal(trace.calls[0].state, 'success')
+  }
+  const [confirmed] = buildTraces([chain, row('execution.report', 3, { ...agent, status: 'completed' })])
+  assert.equal(confirmed.calls[0].state, 'success')
+  const [resumed] = buildTraces([row('request.started', 0), begin, row('request.resumed', 3)], base + 5)
+  assert.equal(resumed.state, 'running')
+  assert.equal(resumed.calls[0].state, 'unknown')
 })
 
 test('链完成无法单独确认执行结果，失败和受限以角色回执为准', () => {

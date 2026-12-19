@@ -34,6 +34,17 @@ test('拒绝错位的调度建议和不可信的读取计数，建议不参与�
   const task = await readTask(id, signal)
   assert.deepEqual(makeDecision(task, 'confirm', '', true), makeDecision(plan, 'confirm', '', true))
   const measured = { ...run, read_stats: stats, read_quality: quality }
+  const linked = { ...run, agent_call_id: other }
+  const receipt = { task_id: 1, kind: 'test', round: 0, message: '通过', agent_call_id: other }
+  extra = { dispatch_runs: [linked], receipts: [receipt] }
+  assert.deepEqual((await readTask(id, signal)).receipts, [receipt])
+  for (extra of [
+    { dispatch_runs: [linked, linked] },
+    { dispatch_runs: [{ ...run, agent_call_id: 'bad' }] },
+    { dispatch_runs: [run], receipts: [receipt] },
+    { dispatch_runs: [linked], receipts: [{ ...receipt, kind: 'repair' }] },
+    { dispatch_runs: [linked], receipts: [{ ...receipt, task_id: 2 }] },
+  ]) await assert.rejects(readTask(id, signal))
   extra = { dispatch_runs: [measured, review] }
   assert.deepEqual((await readTask(id, signal)).dispatch_runs[0], measured)
   const recovery = {

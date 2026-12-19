@@ -18,7 +18,7 @@ from .development_flow import DevelopmentFlow
 from .execution_report import ExecutionReport, ReuseReview
 from .intent_recognition import Intent, IntentDecision, build_recognizer, recognize_intent
 from .plan_execution import Stop, run_plan
-from .role_dispatch import RoleDispatch, read_report
+from .role_dispatch import RoleDispatch
 from .task_state import (
     ModelInputError,
     MonitoringInterruptedError,
@@ -370,9 +370,8 @@ def _dispatch_roles(dispatch: RoleDispatch, flow: DevelopmentFlow | None) -> Rou
                 return finish(*stopped)
         else:
             for role in roles:
-                reply = dispatch.invoke(role)
                 if intent == "execution":
-                    receipt = read_report(reply, role)
+                    receipt = dispatch.invoke_report(role)
                     if not isinstance(receipt, ExecutionReport):
                         return finish(
                             "error",
@@ -386,8 +385,9 @@ def _dispatch_roles(dispatch: RoleDispatch, flow: DevelopmentFlow | None) -> Rou
                             "unavailable" if receipt.status == "blocked" else "error",
                             f"【{role.value}】\n{reply}",
                         )
+                else:
+                    reply = dispatch.invoke(role)
                 if not reply.strip():
-                    log_event("agent.empty", "角色未返回有效文本", level=logging.ERROR, role=role)
                     return finish("error", "角色答复不完整。")
                 replies.append(f"【{role.value}】\n{reply}" if len(roles) > 1 else reply)
                 if intent == "execution" and not is_request_tracked(request_id):

@@ -16,8 +16,10 @@ from enum import StrEnum
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from threading import RLock
-from typing import TYPE_CHECKING, Any, LiteralString, override
+from typing import TYPE_CHECKING, Annotated, Any, LiteralString, override
 from uuid import uuid4
+
+from pydantic import StringConstraints
 
 from .command_labels import is_command_action
 from .event_labels import (
@@ -40,11 +42,24 @@ class _RequestTrace:
     handler: _EventFile | None = None
 
 
+type AgentCallId = Annotated[
+    str, StringConstraints(strip_whitespace=False, pattern=r"^[0-9a-f]{32}$")
+]
+
+
+@dataclass(slots=True)
+class _AgentCall:
+    request: _RequestTrace | None
+    role: StrEnum
+    call_id: AgentCallId
+
+
 _logger = logging.getLogger("jobpilot_llm")
 _logger.setLevel(logging.WARNING)
 _logger.propagate = False
 _lock = RLock()
 _request: ContextVar[_RequestTrace | None] = ContextVar("development_request", default=None)
+_agent_call: ContextVar[_AgentCall | None] = ContextVar("development_agent_call", default=None)
 _active: DevelopmentLogSettings | None = None
 LLM_LOG_FILE = "llm.jsonl"
 REQUEST_ID_PATTERN = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
@@ -116,6 +131,24 @@ def is_event_label(
     return value in EVENT_LABELS.get(key, set())
 
 
+def is_agent_call_event(event: str) -> bool:
+    """调度、创建和复用也可能带角色，但不属于一次实际调用。"""
+    return event in {"agent.started", "agent.empty", "agent.defects"} or event.startswith(
+        (
+            "agent.review.",
+            "chain.",
+            "model.",
+            "codex.",
+            "gemma.",
+            "turn.",
+            "tool.",
+            "retrieval.",
+            "stream.",
+            "execution.",
+        )
+    )
+
+
 def get_llm_log_directory(settings: DevelopmentLogSettings) -> Path:
     """读写双方按相同配置定位开发日志，此处不创建目录。"""
     return settings.directory or Path.home() / ".jobpilot" / "development"
@@ -162,6 +195,19 @@ def request_context(request_id: str | None = None) -> Iterator[str]:
         # 已复制到工作线程的上下文也不能在请求结束后继续使用这次分派。
         trace.handler = None
         _request.reset(token)
+
+
+@contextmanager
+def agent_call_context(request_id: str, role: StrEnum) -> Iterator[AgentCallId]:
+    """仅将本次宿主编号绑定到原请求及指定角色，调用方不能指定编号。"""
+    call = _AgentCall(_request.get() if is_current_request(request_id) else None, role, uuid4().hex)
+    token = _agent_call.set(call)
+    try:
+        yield call.call_id
+    finally:
+        # 已复制到读流线程的上下文也须失效。
+        call.request = None
+        _agent_call.reset(token)
 
 
 class _Console(logging.Handler):
@@ -279,6 +325,15 @@ def log_event(
             for frame, number in traceback.walk_tb(error.__traceback__)
         ]
     request_id = get_request_id()
+    call = _agent_call.get()
+    if (
+        call is not None
+        and call.request is not None
+        and call.request is _request.get()
+        and fields.get("role") is call.role
+        and is_agent_call_event(event)
+    ):
+        data["agent_call_id"] = call.call_id
     entry = {
         "timestamp": datetime.now().astimezone().isoformat(timespec="milliseconds"),
         "level": logging.getLevelName(level),

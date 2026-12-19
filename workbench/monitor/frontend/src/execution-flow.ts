@@ -1,7 +1,7 @@
 import type { XYPosition } from '@xyflow/react'
 import { developmentProgress } from './development-progress.ts'
 import type { TaskView } from './task-api.ts'
-import type { Step, Trace } from './trace.ts'
+import type { AgentCall, Step, Trace } from './trace.ts'
 import type { StageKey, Workflow } from './workflow.ts'
 
 export type FlowStep = Step & { activity?: 'live' | 'stale' }
@@ -30,8 +30,34 @@ export function spaceColumns(ids: string[], positions: Positions, anchor?: strin
 
 export type ExecutionFlow = {
   stages: FlowStep[]
+  calls: {
+    id: string
+    role: string
+    activity?: AgentCall
+    run?: TaskView['dispatch_runs'][number]
+    receipts: TaskView['receipts']
+  }[]
   current?: FlowStep
   returns: { source: string; target: string }[]
+}
+
+// 日志窗口和任务快照可以分别缺失。仅用当前请求内的宿主编号关联，不按角色顺序补配。
+function linkCalls(trace: Trace, task?: TaskView) {
+  const calls = new Map<string, ExecutionFlow['calls'][number]>()
+  for (const run of task?.dispatch_runs ?? []) {
+    const id = run.agent_call_id
+    if (id) calls.set(id, { id, role: run.role, run, receipts: [] })
+  }
+  for (const receipt of task?.receipts ?? []) {
+    if (receipt.agent_call_id) calls.get(receipt.agent_call_id)?.receipts.push(receipt)
+  }
+  for (const activity of trace.calls) {
+    const { id, role } = activity
+    const saved = calls.get(id)
+    if (!saved) calls.set(id, { id, role, activity, receipts: [] })
+    else if (saved.role === role) saved.activity = activity
+  }
+  return [...calls.values()]
 }
 const managerStages: StageKey[] = ['enhancement', 'validation', 'document', 'breakdown', 'prioritization']
 
@@ -125,5 +151,5 @@ export function executionFlow(
       links.set(previous + ':' + target, { source: previous, target })
     previous = target
   }
-  return { stages, current: stages.find(s => s.activity), returns: [...links.values()] }
+  return { stages, calls: linkCalls(trace, task), current: stages.find(s => s.activity), returns: [...links.values()] }
 }

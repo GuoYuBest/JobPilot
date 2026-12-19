@@ -46,6 +46,7 @@ export function timingSteps(time: ToolTimings) {
 }
 
 export type DispatchRun = {
+  agent_call_id?: string
   phase: keyof typeof phaseNames
   role: string
   task_id: number | null
@@ -108,6 +109,8 @@ function isReadRecovery(value: unknown, stats: ReadStats | undefined, quality: R
 
 export function isDispatchRun(value: unknown, ids: Set<number>): value is DispatchRun {
   if (!isObject(value)) return false
+  if (value.agent_call_id !== undefined && (typeof value.agent_call_id !== 'string' ||
+    !/^[0-9a-f]{32}$/.test(value.agent_call_id))) return false
   const { phase, role, task_id, context_chars, reused_reads, eligible_reads, read_stats, tool_timings } = value
   if (read_stats !== undefined && (!hasCounts(read_stats, readKeys) ||
     read_stats.full !== reused_reads || !eligible_reads ||

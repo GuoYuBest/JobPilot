@@ -5,16 +5,20 @@ import logging
 import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
+from uuid import UUID
 
 import pytest
 
 from backend import logger as business
 from backend.config import DevelopmentLogSettings, LoggingSettings
+from workbench.agents import Role
 from workbench.logger import (
+    agent_call_context,
     configure_llm_logging,
     get_request_id,
     log_event,
@@ -33,6 +37,58 @@ def _reset_logging() -> Iterator[None]:
 
 def _read_events(directory: Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in (directory / "llm.jsonl").read_text("utf-8").splitlines()]
+
+
+def test_agent_call_id_is_host_owned_and_expires_with_context(tmp_path: Path) -> None:
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    role = Role.TEST_ENGINEER
+
+    def emit() -> None:
+        log_event("agent.started", "模拟角色", role=role, agent_call_id="a" * 32)
+
+    with request_context("same") as request:
+        emit()
+        with agent_call_context(request, role) as first:
+            emit()
+            copied = copy_context()
+            log_event("agent.started", "不同角色", role=Role.PROJECT_MANAGER)
+            with request_context(request):
+                emit()
+            with agent_call_context("wrong", role):
+                emit()
+            with pytest.raises(RuntimeError), agent_call_context(request, role) as second:
+                emit()
+                raise RuntimeError
+            emit()
+        copied.run(emit)
+        emit()
+    assert first != second
+    for call_id in (first, second):
+        assert UUID(hex=call_id).version == 4 and UUID(hex=call_id).hex == call_id
+    rows = _read_events(tmp_path)
+    assert [row.get("agent_call_id") for row in rows] == [
+        None,
+        first,
+        None,
+        None,
+        None,
+        second,
+        first,
+        None,
+        None,
+    ]
+    for row in rows:
+        view = MonitorEvent.model_validate_json(json.dumps(row)).model_dump()
+        assert view.get("agent_call_id") == row.get("agent_call_id")
+        assert ("agent_call_id" in view) == ("agent_call_id" in row)
+    for changes in (
+        {"request_id": "-"},
+        {"role": None},
+        {"agent_call_id": "private"},
+        {"event": "intent.matched"},
+    ):
+        with pytest.raises(ValueError):
+            MonitorEvent.model_validate_json(json.dumps({**rows[1], **changes}))
 
 
 @pytest.mark.parametrize(

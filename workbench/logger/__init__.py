@@ -2,6 +2,8 @@
 
 from .langchain_events import log_chain_end, log_chain_start
 from .llm_log import (
+    AgentCallId,
+    agent_call_context,
     configure_llm_logging,
     get_request_id,
     is_current_request,
@@ -12,6 +14,8 @@ from .llm_log import (
 )
 
 __all__ = [
+    "AgentCallId",
+    "agent_call_context",
     "configure_llm_logging",
     "get_request_id",
     "is_current_request",

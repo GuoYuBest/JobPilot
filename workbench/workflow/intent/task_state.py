@@ -206,9 +206,38 @@ class TaskState(BaseModel):
                 )
         return records[::-1]
 
-    def _check_proofs(self, plan: TaskBreakdown) -> None:
-        receipts = iter(self.saved_reports())
+    def _receipt_steps(
+        self, plan: TaskBreakdown
+    ) -> Iterator[tuple[int | None, Role, Step, Report]]:
         developed: set[int] = set()
+        for number, report in self.saved_reports():
+            role = plan.tasks[number - 1].role if number else Role.CODE_REVIEWER
+            phase: Step
+            if number is None:
+                phase = "review"
+            elif number in developed:
+                phase = "repair"
+            elif number in plan.test_ids and plan.developer_ids:
+                phase = "test"
+            else:
+                phase = "task"
+                developed.add(number)
+            yield number, role, phase, report
+
+    def receipt_runs(self) -> tuple[DispatchRun, ...]:
+        """仅完整一一匹配时可给回执附调用编号，缺失或有额外调用时不推断。"""
+        if not self.breakdown:
+            return ()
+        runs = tuple(
+            run for run in self.dispatch_runs if run.phase not in ("document", "breakdown")
+        )
+        expected = tuple(
+            (number, role, phase) for number, role, phase, _ in self._receipt_steps(self.breakdown)
+        )
+        return runs if tuple((run.task_id, run.role, run.phase) for run in runs) == expected else ()
+
+    def _check_proofs(self, plan: TaskBreakdown) -> None:
+        receipts = self._receipt_steps(plan)
         for run in self.dispatch_runs:
             if run.phase in ("document", "breakdown"):
                 if run.proof:
@@ -220,17 +249,7 @@ class TaskState(BaseModel):
                 if self.status not in ("unconfirmed", "cancel_requested", "cancelled"):
                     raise ValueError("执行证据缺少对应回执")
                 continue
-            number, report = receipt
-            role = plan.tasks[number - 1].role if number else Role.CODE_REVIEWER
-            if number is None:
-                phase = "review"
-            elif number in developed:
-                phase = "repair"
-            elif number in plan.test_ids and plan.developer_ids:
-                phase = "test"
-            else:
-                phase = "task"
-                developed.add(number)
+            number, role, phase, report = receipt
             if number != run.task_id or role != run.role or phase != run.phase:
                 raise ValueError("执行证据与调度顺序不一致")
             if run.proof is not None:
@@ -312,7 +331,12 @@ class TaskState(BaseModel):
             raise ValueError("任务回执与调度顺序不一致")
         plan = self.breakdown
         has_source = False
+        call_ids: set[str] = set()
         for run in self.dispatch_runs:
+            if run.agent_call_id is not None:
+                if run.agent_call_id in call_ids:
+                    raise ValueError("角色调用编号重复")
+                call_ids.add(run.agent_call_id)
             # 旧快照可按前缀恢复。新版调用即使改走非标准通道也必须明确记录来源。
             if run.standard_tools is None and has_source:
                 raise ValueError("调用记录缺少执行证据来源")

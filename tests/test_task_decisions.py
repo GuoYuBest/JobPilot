@@ -410,6 +410,48 @@ def test_untracked_continuation_stops_before_model(
     assert current["repair_rounds"] == 0 and current["timeline"][0]["authorized"] is False
 
 
+def test_missing_dispatch_history_is_read_only_and_does_not_fail_execution(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task = _waiting_session().task
+    path = f"/api/tasks/{task.request_id}"
+    headers = _headers(client, path)
+    events = Mock()
+    monkeypatch.setattr("workbench.monitor.backend.task_api.log_event", events)
+    data = task.model_dump(mode="json", by_alias=True)
+    del data["state"]["dispatch_runs"]
+    with open_task_store() as db:
+        for case in ("current", "wrong_revision", "wrong_id", "bad_digest", "legacy"):
+            candidate = dict(data)
+            if case != "current":
+                del candidate["schema_version"]
+            if case == "wrong_revision":
+                candidate["revision"] += 1
+            if case == "wrong_id":
+                candidate["request_id"] = uuid4().hex
+            snapshot = json.dumps(candidate)
+            digest = (
+                b"damaged" if case == "bad_digest" else hashlib.sha256(snapshot.encode()).digest()
+            )
+            db.execute("UPDATE tasks SET snapshot=?, digest=?", (snapshot, digest))
+            response = client.get(path, headers=_SITE)
+            assert response.status_code == 503 and "private" not in response.text
+            assert response.headers.get("X-JobPilot-Snapshot") == (
+                "missing-dispatch-history" if case == "legacy" else None
+            )
+            assert set(response.json()) == {"detail"}
+            events.assert_not_called()
+        result = client.post(
+            path + "/decisions", headers=headers, json={"action": "cancel", "expected_revision": 1}
+        )
+        assert result.status_code == 503 and "X-JobPilot-Snapshot" not in result.headers
+        assert db.execute("SELECT revision, snapshot, digest FROM tasks").fetchone() == (
+            task.revision,
+            snapshot,
+            digest,
+        )
+
+
 def test_damaged_task_cannot_issue_decisions_or_disclose_error(client: TestClient) -> None:
     task = _waiting_session().task
     path = f"/api/tasks/{task.request_id}"

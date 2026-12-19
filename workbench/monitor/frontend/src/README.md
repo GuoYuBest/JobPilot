@@ -1,5 +1,9 @@
 # 监测页面源码
 
+[调用关联](trace.ts) 在请求内按角色和宿主调用编号分隔工具，复用原事件、链耗时及用量统计。[执行流程](execution-flow.ts) 将有编号的调用与[调度和回执](task-api.ts)关联，主图仍按角色汇总。窗口截断时只保留可见证据，缺号、角色冲突或重复启动不猜配。见[交错调用](trace.test.ts)和[返修关联](execution-flow.test.ts)。
+
+[任务面板](TaskPanel.tsx) 仅在 [503 明确标记缺失调用历史](../../backend/README.md#原任务人工决策) 时暂停当前详情的自动重读。手动重新读取可恢复，其他读取故障沿用原轮询。页面复用原生 fetch 和 React 状态，无需模型调用。
+
 [实际分派](DispatchDetails.tsx)按角色展开[工具明细](../../backend/README.md#原任务人工决策)，沿用同一任务查询和纯文本渲染。计数、耗时及明细总和由 [dispatch.ts](dispatch.ts) 校验，缺测不展示，零毫秒且确实执行的步骤保留。前端仅使用聚合值，明细不参与授权。见[任务详情测试](task-panel.test.ts)。
 
 搜读质量复用 [ratio](evaluation.ts) 展示百分比和原始计数。只在 `read_quality` 四项完整且分母符合[接口约束](../../backend/README.md#原任务人工决策)时显示，历史调用缺失该组时保留原有缓存明细。见[任务接口测试](task-api.test.ts)。

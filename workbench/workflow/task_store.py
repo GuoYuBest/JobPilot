@@ -1,6 +1,7 @@
 """本机可信宿主的任务快照。只共享活动连接，不共享请求或角色状态。"""
 
 import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -11,7 +12,15 @@ from pathlib import Path
 from threading import RLock
 from typing import Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from workbench.workflow.intent.task_state import TaskCancelledError, TaskPersistenceError, TaskState
 
@@ -27,6 +36,10 @@ _users = 0
 
 class TaskConflictError(RuntimeError):
     """编号冲突、重复确认或过期版本，不能据此启动调用。"""
+
+
+class MissingDispatchHistoryError(ValueError):
+    """无版本快照缺少调用历史，不能补造空历史或据此恢复。"""
 
 
 type DecisionAction = Literal["confirm", "supplement", "cancel"]
@@ -184,7 +197,23 @@ def _decode_task(request_id: str, revision: int, snapshot: str, digest: bytes) -
     # 防止损坏的快照恰好仍可解析（如缺失回执列表而退回空默认值）。
     if hashlib.sha256(snapshot.encode()).digest() != digest:
         raise ValueError("开发任务快照校验失败")
-    task = DevelopmentTask.model_validate_json(snapshot)
+    try:
+        task = DevelopmentTask.model_validate_json(snapshot)
+    except ValidationError as error:
+        # 只分类已核对的缺项。当前版本、摘要损坏、索引不符仍走原错误路径。
+        if any(
+            issue["loc"] == ("state", "dispatch_runs") and issue["type"] == "missing"
+            for issue in error.errors(include_input=False, include_context=False, include_url=False)
+        ):
+            data = json.loads(snapshot)
+            if (
+                "schema_version" not in data
+                and data.get("request_id") == request_id
+                and type(data.get("revision")) is int
+                and data["revision"] == revision >= 1
+            ):
+                raise MissingDispatchHistoryError("无版本任务快照缺少调用记录") from None
+        raise
     # 新建任务可以使用默认值，持久化必须包含写入时的完整任务及进度。
     records = (task, task.state, task.state.decision, *task.timeline, task.delivery)
     for record in records:

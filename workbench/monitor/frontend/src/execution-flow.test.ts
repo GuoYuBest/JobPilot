@@ -42,6 +42,24 @@ test('执行图按调用与计划顺序展示全部角色，计划节点不虚�
   assert.equal(JSON.stringify(trace), original)
 })
 
+test('按同请求的调用编号关联返修和回执，日志截断、旧记录与角色冲突不猜配', () => {
+  const run = { role: 'frontend_developer', phase: 'task' as const, task_id: 2, model: null,
+    effort: null, escalated: false, context_chars: null, reused_reads: null, eligible_reads: null }
+  const repair = { ...run, phase: 'repair' as const, agent_call_id: other }
+  const receipt = { task_id: 2, kind: 'repair' as const, round: 1, message: '已修复', agent_call_id: other }
+  const task = { ...plan, dispatch_runs: [run, { ...run, agent_call_id: id }, repair], receipts: [receipt] }
+  const [trace] = buildTraces([start, dev, { ...dev, agent_call_id: other }, { ...done, agent_call_id: other }], now)
+  const { calls } = executionFlow(trace, workflow, task)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].activity, undefined)
+  assert.equal(calls[1].activity?.state, 'success')
+  assert.equal(calls[1].run, repair)
+  assert.deepEqual(calls[1].receipts, [receipt])
+  assert.equal(executionFlow(trace, workflow, { ...task, request_id: other }).calls[0].run, undefined)
+  const [conflict] = buildTraces([start, { ...testCall, agent_call_id: other }], now)
+  assert.equal(executionFlow(conflict, workflow, task).calls[1].activity, undefined)
+})
+
 test('同角色返工保留首次顺序和回向关系，当前高亮随本轮实际调用转移', () => {
   const events = [start, manager, dev, done, testCall]
   const active = executionFlow(buildTraces(events, now)[0])

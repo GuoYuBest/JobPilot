@@ -105,6 +105,21 @@ def test_read_recovery_counts_actual_gaps_and_same_body_only() -> None:
     assert tool_cache.read_recovery() is None
 
 
+def test_call_ids_are_optional_but_strict_and_unique_in_snapshots() -> None:
+    run = DispatchRun.from_metrics(
+        Role.PROJECT_MANAGER, "document", None, {"agent_call_id": "a" * 32}, None, None, None
+    )
+    legacy = TaskState(dispatch_runs=(run, run))
+    assert "agent_call_id" not in legacy.model_dump_json() and not legacy.receipt_runs()
+    assert TaskState.model_validate_json(legacy.model_dump_json()) == legacy
+    for invalid in ("", "A" * 32, "b" * 31, "c" * 33, " " + "d" * 32, 1):
+        with pytest.raises(ValueError):
+            DispatchRun.model_validate({**dict(run), "agent_call_id": invalid})
+    current = DispatchRun.model_validate({**dict(run), "agent_call_id": "b" * 32})
+    with pytest.raises(ValueError, match="角色调用编号重复"):
+        TaskState(dispatch_runs=(run, current, current))
+
+
 def test_role_read_stats_are_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
     pm = Role.PROJECT_MANAGER
     dispatch = role_dispatch.RoleDispatch(
@@ -167,6 +182,8 @@ def test_role_read_stats_are_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
         dispatch.invoke(pm, "document")
         dispatch.save()
     run, idle, unmeasured = dispatch.state.dispatch_runs
+    call_ids = {r.agent_call_id for r in dispatch.state.dispatch_runs}
+    assert len(call_ids) == 3 and None not in call_ids
     assert (run.reused_reads, run.eligible_reads) == (1, 6)
     assert run.read_quality == ReadQuality(observed=4, repeated=1, complete=2, truncated=1)
     assert run.read_recovery == _RECOVERY

@@ -9,6 +9,7 @@ export type LogEvent = {
   entry?: 'chat' | 'manual'
   request_summary?: string
   role?: string
+  agent_call_id?: string
   stage?: string
   intent?: string
   status?: string
@@ -39,6 +40,7 @@ type Timeline = {
   startedAt: string
   elapsedMs?: number
   inputTokens?: number
+  cachedInputTokens?: number
   outputTokens?: number
 }
 
@@ -46,6 +48,7 @@ export type Step = Timeline & {
   kind: 'request' | 'intent' | 'agent' | 'tool' | 'result'
   role?: string
   parentId?: string
+  agentCallId?: string
   calledAt?: string
   toolName?: string
   toolAction?: string
@@ -64,9 +67,12 @@ export type Trace = Timeline & {
   candidateRoles: string[]
   calledRoles: string[]
   steps: Step[]
+  calls: AgentCall[]
   toolCount: number
   failedTools: number
 }
+
+export type AgentCall = Step & { role: string; tools: Step[] }
 
 // 缺少终态时，长时间没有日志只能判定为未知，不推断成功、失败或一直运行。
 const IDLE_MS = 5 * 60_000
@@ -94,6 +100,8 @@ function outcome(status?: string): State {
 function addUsage(target: Timeline, row: LogEvent) {
   // 缓存与推理 Token 已包含在输入、输出中。没有用量记录时保留缺失值。
   if (row.input_tokens !== undefined) target.inputTokens = (target.inputTokens ?? 0) + row.input_tokens
+  if (row.cached_input_tokens !== undefined)
+    target.cachedInputTokens = (target.cachedInputTokens ?? 0) + row.cached_input_tokens
   if (row.output_tokens !== undefined) target.outputTokens = (target.outputTokens ?? 0) + row.output_tokens
 }
 
@@ -137,7 +145,10 @@ function updateStage(step: Step, row: LogEvent, trace: Trace) {
     // 链耗时已包含模型调用。执行请求要等到实际回执才能确认角色结果。
     if (row.elapsed_ms !== undefined) step.elapsedMs = (step.elapsedMs ?? 0) + row.elapsed_ms
     if (row.event === 'chain.failed') step.state = 'failed'
-    else if (step.kind !== 'agent' || trace.intent !== 'execution') step.state = 'success'
+    else if (step.kind !== 'agent' || trace.intent === 'discussion' || trace.intent === 'draft')
+      step.state = 'success'
+    // 窗口可能已丢失本次意图。链结束本身不能确认执行结果。
+    else if (step.state !== 'failed' && step.state !== 'blocked') step.state = 'unknown'
   } else if (
     /^intent\.(unsupported|clarify|blocked|unavailable)$/.test(row.event) ||
     row.event === 'request.blocked'
@@ -179,7 +190,8 @@ function recordTool(trace: Trace, row: LogEvent, pending: Map<string, Step>, ids
   }
   if (!tool) {
     // 事件窗口滚动时，前面的调用会离开窗口。不能用可见序号绑定选中项和日志筛选。
-    const identity = [row.role, row.timestamp, row.event, key].join('-')
+    const identity = [row.role, row.timestamp, row.event, key].join('-') +
+      (row.agent_call_id ? '-' + row.agent_call_id : '')
     const occurrence = (ids.get(identity) ?? 0) + 1
     ids.set(identity, occurrence)
     trace.toolCount++
@@ -191,6 +203,7 @@ function recordTool(trace: Trace, row: LogEvent, pending: Map<string, Step>, ids
       events: [],
     }
     if (row.role) tool.role = row.role
+    if (row.agent_call_id) tool.agentCallId = row.agent_call_id
     trace.steps.push(tool)
   }
   tool.toolType ??= row.tool
@@ -215,16 +228,42 @@ function recordTool(trace: Trace, row: LogEvent, pending: Map<string, Step>, ids
 
 function buildSteps(trace: Trace, now: number) {
   const stages = new Map<string, Step>()
+  const calls = new Map<string, AgentCall>()
+  const conflicts = new Set<string>()
   const toolIds = new Map<string, number>()
   // 两个角色的 CLI 可能同时使用相同 item_id，且每轮都可能重新编号。
   const pending = new Map<string, Map<string, Step>>()
   const unfinished = trace.state === 'running' ? 'running' : 'unknown'
   for (const row of trace.events) {
     const kind = stageKind(row)
+    const callId = row.agent_call_id
+    const owner = toolOwner(row.role)
+    const scope = callId ? owner + ':' + callId : owner
+    if (row.event === 'request.resumed') {
+      for (const call of calls.values()) if (call.state === 'running') call.state = 'unknown'
+      for (const tools of pending.values()) for (const tool of tools.values()) tool.state = 'unknown'
+      pending.clear()
+    }
+    if (callId && row.role && (kind === 'agent' || kind === 'tool')) {
+      let call = calls.get(callId)
+      if (!call) {
+        call = { id: callId, role: row.role, kind: 'agent', state: 'unknown',
+          startedAt: row.timestamp, events: [], tools: [] }
+        calls.set(callId, call)
+      }
+      if (call.role !== row.role || (row.event === 'agent.started' && call.calledAt))
+        conflicts.add(callId)
+      call.events.push(row)
+      if (kind === 'agent') {
+        updateStage(call, row, trace)
+        if (row.event === 'agent.defects' || row.event === 'agent.review.blocked') call.state = 'blocked'
+        if (row.event === 'agent.review.invalid') call.state = 'failed'
+      }
+      if (row.event === 'turn.completed') addUsage(call, row)
+    }
     if (kind === 'tool') {
-      const owner = toolOwner(row.role)
-      const tools = pending.get(owner) ?? new Map<string, Step>()
-      pending.set(owner, tools)
+      const tools = pending.get(scope) ?? new Map<string, Step>()
+      pending.set(scope, tools)
       recordTool(trace, row, tools, toolIds)
       continue
     }
@@ -238,12 +277,13 @@ function buildSteps(trace: Trace, now: number) {
       trace.steps.push(step)
     }
     step.events.push(row)
-    if (row.event.startsWith('turn.') || row.event.startsWith('chain.') || row.event === 'codex.started') {
+    if (row.event.startsWith('turn.') || row.event.startsWith('chain.') ||
+      row.event === 'codex.started' || row.event === 'agent.started') {
       // 上一轮缺少结束记录的调用留作未确认，避免拿下一轮的结束事件计算伪耗时。
-      pending.get(id)?.forEach((tool) => {
+      pending.get(scope)?.forEach((tool) => {
         tool.state = 'unknown'
       })
-      pending.delete(id)
+      pending.delete(scope)
     }
     if (row.event === 'turn.completed') {
       addUsage(step, row)
@@ -251,12 +291,17 @@ function buildSteps(trace: Trace, now: number) {
     }
     updateStage(step, row, trace)
   }
+  for (const id of conflicts) calls.delete(id)
+  trace.calls = [...calls.values()]
   for (const step of trace.steps) {
     // 截断的窗口里，父阶段的首条可见记录可能比工具调用晚。
     if (step.kind === 'tool') {
       const parent = stages.get(toolOwner(step.role))
+      const call = step.agentCallId ? calls.get(step.agentCallId) : undefined
+      call?.tools.push(step)
       if (parent) step.parentId = parent.id
-      if (step.state === 'running' && parent && parent.state !== 'running') step.state = 'unknown'
+      if (step.state === 'running' && (step.agentCallId
+        ? call?.state !== 'running' : parent && parent.state !== 'running')) step.state = 'unknown'
     }
     if (step.state !== 'running') continue
     step.elapsedMs ??= interval(step.calledAt ?? step.startedAt, now)
@@ -307,6 +352,7 @@ function summarize(id: string, events: LogEvent[], now: number): Trace {
     candidateRoles: [],
     calledRoles: [],
     steps: [],
+    calls: [],
     toolCount: 0,
     failedTools: 0,
   }

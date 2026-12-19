@@ -192,6 +192,24 @@ def test_snapshot_orders_archives_and_rebuilds_safe_messages(tmp_path: Path) -> 
         assert active.read_bytes() == original
 
 
+def test_agent_call_survives_stream_and_history_without_raw_fields(tmp_path: Path) -> None:
+    active = tmp_path / "llm.jsonl"
+    active.write_bytes(_line())
+    feed = EventFeed(tmp_path)
+    first = feed.read()
+    assert first and first[1] == "snapshot"
+    with active.open("ab") as log:
+        for event in ("agent.started", "tool.started", "turn.completed", "execution.report"):
+            log.write(_line(event, role="backend_developer", agent_call_id="a" * 32, raw="PRIVATE"))
+    update = feed.read(first[0])
+    assert update and update[1] == "append" and update[2].skipped == 0
+    assert [row.agent_call_id for row in update[2].events] == ["a" * 32] * 4
+    assert "PRIVATE" not in update[2].model_dump_json()
+    assert list(iter_history(tmp_path))[1:] == list(update[2].events)
+    snapshot = EventFeed(tmp_path).read()
+    assert snapshot and snapshot[2].events[1:] == update[2].events
+
+
 def test_review_retrieval_and_summary_events_survive_live_and_history_reads(tmp_path: Path) -> None:
     active = tmp_path / "llm.jsonl"
     active.write_bytes(_line())

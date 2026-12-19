@@ -8,7 +8,7 @@ from workbench.logger import is_request_tracked, log_event
 from workbench.logger.workflow_progress import Note
 
 from .development_flow import DevelopmentFlow
-from .role_dispatch import RoleDispatch, read_report
+from .role_dispatch import RoleDispatch
 from .task_state import RepairBatch, Report, Step, TaskState
 from .work_plan import (
     MAX_REPAIR_ROUNDS,
@@ -76,8 +76,7 @@ def run_plan(
             flow.start_review()
         else:
             flow.start_task(number)
-        reply = dispatch.invoke(role, step)
-        report = read_report(reply, role, step, plan, dispatch.proof)
+        report = dispatch.invoke_report(role, step)
         if report is None:
             dispatch.save(status="unconfirmed", stop_reason="invalid_receipt")
             flow.stop("failed", Note.INVALID)

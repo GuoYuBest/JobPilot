@@ -6,13 +6,13 @@ import re
 import secrets
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from workbench.logger import log_event, request_context
+from workbench.logger import AgentCallId, log_event, request_context
 from workbench.workflow.entry import (
     DevelopmentTask,
     TaskDecision,
@@ -29,6 +29,7 @@ from workbench.workflow.task_store import (
     TASK_ID_PATTERN,
     DecisionAction,
     DecisionRecord,
+    MissingDispatchHistoryError,
     TaskConflictError,
     read_task_summaries,
 )
@@ -47,6 +48,7 @@ class TaskReceipt(BaseModel):
     """保留角色答复原文，按真实调度顺序关联计划编号。"""
 
     task_id: int
+    agent_call_id: AgentCallId | None = Field(default=None, exclude_if=lambda value: value is None)
     kind: Literal["development", "test", "repair", "review"]
     round: int
     message: str
@@ -56,10 +58,14 @@ def _iter_receipts(state: TaskState) -> Iterator[TaskReceipt]:
     plan = state.breakdown
     if not plan:
         return
+    runs = iter(state.receipt_runs())
     cycle = 0
     for number, report in state.saved_reports():
+        run = next(runs, None)
+        call_id = run.agent_call_id if run else None
         if number is not None:
             yield TaskReceipt(
+                agent_call_id=call_id,
                 task_id=number,
                 kind="test" if number in plan.test_ids else "repair" if cycle else "development",
                 round=cycle,
@@ -69,7 +75,11 @@ def _iter_receipts(state: TaskState) -> Iterator[TaskReceipt]:
             # 总审查无单独任务编号，仅把明确引用开发项的缺陷回执归到对应项。
             for target in report.repair_ids(plan):
                 yield TaskReceipt(
-                    task_id=target, kind="review", round=cycle, message=report.message
+                    task_id=target,
+                    kind="review",
+                    round=cycle,
+                    message=report.message,
+                    agent_call_id=call_id,
                 )
         if report.status == "defects":
             cycle += 1
@@ -118,9 +128,19 @@ def _handle_errors(request_id: str | None = None) -> Iterator[None]:
         raise HTTPException(403, "当前权限或任务范围不允许该操作") from None
     except TaskConflictError:
         raise HTTPException(409, "请核对任务版本、当前问题和可用操作，勿自动重试") from None
-    except (ValueError, OSError, sqlite3.Error):
-        with request_context(request_id) if request_id else nullcontext():
-            log_event("request.failed", "任务数据核对失败", level=logging.ERROR, exc_info=True)
+    except (ValueError, OSError, sqlite3.Error) as error:
+        if request_id:
+            with request_context(request_id):
+                log_event("request.failed", "任务数据核对失败", level=logging.ERROR, exc_info=True)
+        else:
+            # 监测台读取失败不代表原任务执行失败，不能向其事件流写入新状态。
+            _logger.warning("任务读取失败 | error=%s", type(error).__name__)
+            if isinstance(error, MissingDispatchHistoryError):
+                raise HTTPException(
+                    503,
+                    "任务快照格式不兼容，缺少调用记录，无法核实进度",
+                    headers={"X-JobPilot-Snapshot": "missing-dispatch-history"},
+                ) from None
         raise HTTPException(503, "任务数据无法核实，请检查存储和快照格式，勿自动重试") from None
 
 
@@ -160,7 +180,7 @@ def create_task_router() -> APIRouter:
 
     @router.get("/{request_id}")
     def read_task(request: Request, request_id: str) -> TaskView:
-        with _handle_errors(request_id):
+        with _handle_errors():
             task = _load_task(request_id)
             state = task.state
             actions = get_decision_actions(task)

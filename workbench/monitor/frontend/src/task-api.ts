@@ -35,6 +35,7 @@ export const receiptKinds = {
   review: '审查回执',
 }
 type TaskReceipt = {
+  agent_call_id?: string
   task_id: number
   kind: keyof typeof receiptKinds
   round: number
@@ -89,6 +90,24 @@ function isReceipt(value: unknown, ids: Set<number>): value is TaskReceipt {
     value.round >= 0 && value.round <= 3 &&
     typeof value.message === 'string' && !!value.message.trim()
   )
+}
+
+function validCallLinks(runs: DispatchRun[], receipts: TaskReceipt[]) {
+  const calls = new Map<string, DispatchRun>()
+  for (const run of runs) {
+    if (!run.agent_call_id) continue
+    if (calls.has(run.agent_call_id)) return false
+    calls.set(run.agent_call_id, run)
+  }
+  return receipts.every(row => {
+    if (row.agent_call_id === undefined) return true
+    const run = calls.get(row.agent_call_id)
+    if (!run) return false
+    if (row.kind === 'review') return run.phase === 'review'
+    if (run.task_id !== row.task_id) return false
+    if (run.phase === 'task') return row.kind === (run.role === 'test_engineer' ? 'test' : 'development')
+    return row.kind === run.phase
+  })
 }
 
 function isDecisionRecord(value: unknown): value is DecisionRecord {
@@ -148,6 +167,7 @@ function isTaskView(value: unknown, id: string): value is TaskView {
           task.role === 'frontend_developer' || task.role === 'backend_developer'))) &&
     Array.isArray(value.dispatch_runs) && value.dispatch_runs.every(run => isDispatchRun(run, ids)) &&
     Array.isArray(value.receipts) && value.receipts.every(row => isReceipt(row, ids)) &&
+    validCallLinks(value.dispatch_runs, value.receipts) &&
     completed_ids.every((number) => ids.has(number)) &&
     new Set(completed_ids).size === completed_ids.length &&
     (task_id === null
@@ -197,17 +217,20 @@ export async function readTaskSummaries(signal: AbortSignal): Promise<Map<string
 
 export class TaskReadError extends Error {
   readonly status: number
+  readonly missingHistory: boolean
 
-  constructor(status: number) {
+  constructor(status: number, missingHistory = false) {
     super()
     this.status = status
+    this.missingHistory = missingHistory
   }
 }
 
 export async function readTask(id: string, signal: AbortSignal) {
   if (!isTaskKey(id)) throw Error()
   const response = await fetch('/api/tasks/' + id, { ...readOptions, signal })
-  if (response.status !== 200) throw new TaskReadError(response.status)
+  if (response.status !== 200) throw new TaskReadError(response.status,
+    response.status === 503 && response.headers.get('X-JobPilot-Snapshot') === 'missing-dispatch-history')
   const view: unknown = await response.json()
   if (!isTaskView(view, id)) throw Error()
   return view

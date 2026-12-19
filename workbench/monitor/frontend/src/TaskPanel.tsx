@@ -162,18 +162,26 @@ export function useTaskSnapshot(
   id: string, connection: string, hidden: boolean, trace?: Trace, workflow?: Workflow | null,
 ) {
   const [submitting, setSubmitting] = useState(false)
+  const [missingHistory, setMissingHistory] = useState(false)
   const revision = useRef(0)
   const read = useCallback(async (signal: AbortSignal) => {
-    const next = await readTask(id, signal)
+    const next = await readTask(id, signal).catch((error: unknown) => {
+      if (!signal.aborted && error instanceof TaskReadError && error.missingHistory) setMissingHistory(true)
+      throw error
+    })
     signal.throwIfAborted()
     if (next.revision < revision.current) throw Error('任务快照已过期')
     revision.current = next.revision
     return next
   }, [id])
   const snapshot = useTaskRead(
-    read, pollDelay, connection + ':' + (trace?.status ?? ''), submitting || hidden, workflow,
+    read, pollDelay, connection + ':' + (trace?.status ?? ''), submitting || hidden || missingHistory, workflow,
   )
-  return { ...snapshot, submitting, setSubmitting }
+  function refresh() {
+    setMissingHistory(false)
+    snapshot.refresh()
+  }
+  return { ...snapshot, refresh, submitting, setSubmitting }
 }
 
 export function TaskPanel({ id, connection, pin, trace, children, snapshot }: Props) {
@@ -248,7 +256,9 @@ export function TaskPanel({ id, connection, pin, trace, children, snapshot }: Pr
       {failed && (
         <div role="alert" className="notice">
           任务读取失败，当前状态无法核实。
-          {snapshot.error instanceof TaskReadError && snapshot.error.status === 503
+          {snapshot.error instanceof TaskReadError && snapshot.error.missingHistory
+            ? '历史快照缺少调用记录（503），无法核实进度。已暂停自动重读，可手动重新读取任务。'
+            : snapshot.error instanceof TaskReadError && snapshot.error.status === 503
             ? '服务暂时无法读取任务记录（503）。请检查任务库和快照格式，页面会自动重读。'
             : '请重新读取后再操作。'}
         </div>

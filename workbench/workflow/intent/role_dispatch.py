@@ -10,7 +10,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from workbench.agents import Role
 from workbench.agents.role_agents import RoleAgent, RolePhase, get_agent, invoke_role
 from workbench.context.project_context import ProjectContext
-from workbench.logger import is_request_tracked, log_event
+from workbench.logger import AgentCallId, agent_call_context, is_request_tracked, log_event
 from workbench.tools.continuation import read_session
 from workbench.tools.execution_evidence import VerificationEvidence, collect_evidence
 from workbench.tools.tool_cache import (
@@ -147,6 +147,19 @@ class RoleDispatch:
         role: Role,
         phase: RolePhase | None = None,
     ) -> str:
+        with agent_call_context(self.request_id, role) as call_id:
+            reply = self._invoke(role, phase, call_id)
+            if phase is None and not reply.strip():
+                log_event("agent.empty", "角色未返回有效文本", level=logging.ERROR, role=role)
+            return reply
+
+    def invoke_report(self, role: Role, step: Step | None = None) -> Report | None:
+        """执行调用与回执校验处于同一范围。无计划时沿用单独执行契约。"""
+        with agent_call_context(self.request_id, role) as call_id:
+            reply = self._invoke(role, step, call_id)
+            return read_report(reply, role, step or "task", self.state.breakdown, self.proof)
+
+    def _invoke(self, role: Role, phase: RolePhase | None, call_id: AgentCallId) -> str:
         material = prepare_input(self.state, role, phase, self.roles, self.optional)
         execution = self.decision.intent == "execution"
         if execution and not is_request_tracked(self.request_id):
@@ -223,6 +236,7 @@ class RoleDispatch:
                 read_counts(),
                 prior,
                 stage.snapshot() if plan else None,
+                agent_call_id=call_id,
                 read_stats=stats_after.delta(stats_before) if stats_after is not None else None,
                 read_quality=quality_after.delta(quality_before)
                 if quality_after is not None
