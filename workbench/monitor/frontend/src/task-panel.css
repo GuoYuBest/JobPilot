@@ -5,6 +5,51 @@
 .task-panel .progress-heading {
   flex-wrap: wrap;
 }
+.task-guidance {
+  display: grid;
+  grid-template-columns: minmax(170px, 1fr) 2fr;
+  gap: 6px 16px;
+  background: var(--soft);
+  padding: 9px 12px;
+  border-radius: 8px;
+}
+.task-guidance > div {
+  display: flex;
+  gap: 7px;
+}
+.task-guidance svg {
+  flex: none;
+  margin-top: 3px;
+  color: var(--primary);
+}
+.task-guidance.attention { background: var(--amber-bg); }
+.task-guidance.attention svg { color: var(--amber); }
+@container (max-width: 700px) {
+  .task-guidance { grid-template-columns: 1fr; }
+}
+.task-returns {
+  display: grid;
+  gap: 7px;
+}
+.task-returns summary span {
+  display: inline-block;
+  margin-left: 14px;
+  font-weight: 500;
+  color: var(--sub);
+}
+.task-returns summary .pending {
+  color: var(--amber);
+  font-weight: 600;
+}
+.return-body {
+  margin: 7px 0 0 22px;
+  border-left: 2px solid var(--ring);
+  padding-left: 12px;
+  max-height: 180px;
+  overflow: auto;
+}
+.return-body p { white-space: pre-wrap; }
+.return-body p:first-child { color: var(--ink); }
 .task-response,
 .task-text {
   padding: 10px 12px;

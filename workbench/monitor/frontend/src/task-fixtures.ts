@@ -23,7 +23,8 @@ export const waiting: TaskView = {
   tasks: [],
   task_id: null,
   completed_ids: [],
-  repair_rounds: 2,
+  repair_rounds: 0,
+  defect_batches: [],
   timeline: [],
   actions: ['confirm', 'supplement', 'cancel'],
   requires_execution_authorization: false,
@@ -66,6 +67,10 @@ export function repairHistory() {
   const task: TaskView = {
     ...plan, revision: 26, phase: 'delivery', status: 'completed', completed_ids: [2, 1],
     task_id: null, repair_rounds: 2, question: null, actions: [], decision_token: null,
+    defect_batches: [
+      { test_id: 1, target_ids: [2], pending_ids: [] },
+      { test_id: null, target_ids: [2], pending_ids: [] },
+    ],
     requires_execution_authorization: false, dispatch_runs: [], receipts: [],
   }
   const events: LogEvent[] = []
@@ -109,6 +114,32 @@ export function repairHistory() {
   call('review', 2)
   record('request.finished', { status: 'routed', intent: 'execution' })
   return { task, events }
+}
+
+export function blockedReview(): TaskView {
+  const closed = { test_id: 1, target_ids: [2], pending_ids: [] }
+  return {
+    ...plan, revision: 24, repair_rounds: 3, stop_reason: 'repair_limit',
+    question: '三轮修复后仍需人工核查。', actions: ['cancel'], requires_execution_authorization: false,
+    tasks: [
+      { ...plan.tasks[0], dependsOn: [2, 3] }, plan.tasks[1],
+      { ...plan.tasks[1], id: 3, role: 'backend_developer', title: '返回日期' },
+    ],
+    dispatch: {
+      ...plan.dispatch!, strategy: 'serial', assignments: [1, 2, 3, 0].map(task_id => ({
+        task_id, effort: 'medium', locations: [1],
+      })),
+    },
+    defect_batches: [closed, closed, closed, { test_id: null, target_ids: [2, 3], pending_ids: [2, 3] }],
+    receipts: [
+      ...[0, 1, 2].map(round => ({
+        kind: 'test' as const, round, task_id: 1, message: '日期格式与验收要求不一致',
+      })),
+      ...[2, 3].map(task_id => ({
+        kind: 'review' as const, round: 3, task_id, message: '前后端对空日期的处理不一致，缺少边界验证。',
+      })),
+    ],
+  }
 }
 
 export function measuredHistory() {

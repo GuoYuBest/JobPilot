@@ -47,6 +47,11 @@ type DecisionRecord = {
   timestamp: string
   authorized: boolean
 }
+export type DefectBatch = {
+  test_id: number | null
+  target_ids: number[]
+  pending_ids: number[]
+}
 export type TaskView = {
   request_id: string
   summary: string | null
@@ -60,6 +65,7 @@ export type TaskView = {
   completed_ids: number[]
   delivery_commit: string | null
   repair_rounds: number
+  defect_batches: DefectBatch[]
   stop_reason: keyof typeof stopReasons | null
   timeline: DecisionRecord[]
   question: string | null
@@ -107,6 +113,27 @@ function validCallLinks(runs: DispatchRun[], receipts: TaskReceipt[]) {
     if (run.task_id !== row.task_id) return false
     if (run.phase === 'task') return row.kind === (run.role === 'test_engineer' ? 'test' : 'development')
     return row.kind === run.phase
+  })
+}
+
+function validBatches(
+  value: unknown, tasks: PlannedTask[], rounds: number, current: unknown, completed: number[], limit: boolean,
+): value is DefectBatch[] {
+  if (!Array.isArray(value) || value.length < rounds || value.length > rounds + 1 ||
+    limit !== (value.length === 4)) return false
+  const roles = new Map(tasks.map(t => [t.id, t.role]))
+  return value.every((batch, index) => {
+    if (!isObject(batch)) return false
+    const { test_id, target_ids, pending_ids } = batch
+    if (test_id !== null && (!isTaskId(test_id) || roles.get(test_id) !== 'test_engineer')) return false
+    if (!Array.isArray(target_ids) || !target_ids.length || new Set(target_ids).size !== target_ids.length ||
+      !target_ids.every(id => roles.get(id) === 'backend_developer' || roles.get(id) === 'frontend_developer') ||
+      !Array.isArray(pending_ids)) return false
+    // 已修项按宿主调度顺序从批次头部移除，历史批次没有待修项。
+    if (index < rounds) return pending_ids.length === 0
+    const fixed = target_ids.length - pending_ids.length
+    return fixed >= 0 && (!limit || fixed === 0) && pending_ids.length > 0 && pending_ids[0] === current &&
+      pending_ids.every((id, i) => id === target_ids[fixed + i] && !completed.includes(id))
   })
 }
 
@@ -168,6 +195,11 @@ function isTaskView(value: unknown, id: string): value is TaskView {
     Array.isArray(value.dispatch_runs) && value.dispatch_runs.every(run => isDispatchRun(run, ids)) &&
     Array.isArray(value.receipts) && value.receipts.every(row => isReceipt(row, ids)) &&
     validCallLinks(value.dispatch_runs, value.receipts) &&
+    validBatches(value.defect_batches, tasks, value.repair_rounds, task_id, completed_ids,
+      value.stop_reason === 'repair_limit') &&
+    (value.defect_batches.length === value.repair_rounds || phase === 'task') &&
+    (value.stop_reason !== 'repair_limit' ||
+      (['waiting_confirmation', 'cancelled'].includes(status) && actions.every(action => action === 'cancel'))) &&
     completed_ids.every((number) => ids.has(number)) &&
     new Set(completed_ids).size === completed_ids.length &&
     (task_id === null

@@ -12,7 +12,7 @@ import {
   TaskReadError,
   type TaskView,
 } from './task-api.ts'
-import { id, other, plan, timestamp, waiting } from './task-fixtures.ts'
+import { blockedReview, id, other, plan, timestamp, waiting } from './task-fixtures.ts'
 import { buildTraces, type LogEvent } from './trace.ts'
 
 const signal = new AbortController().signal
@@ -287,6 +287,26 @@ test('拒绝跨任务、版本、角色、进度、授权、空值与依赖不�
     { tasks: [{ ...plan.tasks[1], role: 'other' }] },
   ]) {
     payload = { ...plan, ...change }
+    await assert.rejects(readTask(id, signal))
+  }
+})
+
+test('退回批次与修复轮数、角色和当前待修编号一致，达上限不能确认', async t => {
+  const task = blockedReview()
+  let payload: unknown = task
+  t.mock.method(globalThis, 'fetch', async () => Response.json(payload))
+  assert.deepEqual(await readTask(id, signal), task)
+  const closed = task.defect_batches.slice(0, 3)
+  const last = task.defect_batches[3]
+  for (const bad of [
+    { defect_batches: undefined }, { defect_batches: closed }, { repair_rounds: 2 },
+    { stop_reason: null }, { actions: ['confirm'], requires_execution_authorization: true },
+    { completed_ids: [3] }, { task_id: 3 }, { phase: 'review' },
+    ...[{ test_id: 2 }, { target_ids: [1, 2] }, { target_ids: [] }, { target_ids: [2, 2] },
+      { pending_ids: [2] }, { pending_ids: [3, 2] }, { pending_ids: [] }, { pending_ids: [2, 4] }]
+      .map(change => ({ defect_batches: [...closed, { ...last, ...change }] })),
+  ]) {
+    payload = { ...task, ...bad }
     await assert.rejects(readTask(id, signal))
   }
 })

@@ -3,7 +3,7 @@ import { test, type TestContext } from 'node:test'
 import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
 import type { TaskView } from './task-api.ts'
-import { id, measuredHistory, other, plan, repairHistory, timestamp, waiting } from './task-fixtures.ts'
+import { blockedReview, id, measuredHistory, other, plan, repairHistory, timestamp, waiting } from './task-fixtures.ts'
 import type { Workflow } from './workflow.ts'
 
 const detail = '/api/tasks/' + id
@@ -190,7 +190,7 @@ test('核对当前计划后明确授权，刷新清除勾选，提交期间禁�
   await refresh()
   checkHistory()
   assert.equal(posts.length, 1)
-  assert.match(panel().textContent, /第 11 版 · 执行子任务 T1 · 已完成修复 2 \/ 3 轮/)
+  assert.match(panel().textContent, /第 11 版 · 执行子任务 T1 · 已完成修复 0 \/ 3 轮/)
   assert.match(panel().textContent, /展示日期.*桌面监测台.*显示日期/s)
   assert.match(panel().textContent, /已完成 1 \/ 2/)
   const tasks = panel()
@@ -207,6 +207,59 @@ test('核对当前计划后明确授权，刷新清除勾选，提交期间禁�
       .map((node) => node.textContent),
     ['取消任务'],
   )
+})
+
+test('达上限后按批次合并审查回执，不生成第四轮修复，取消后不提示继续', async t => {
+  const task = blockedReview()
+  const { panel, api, posts, fire, button } = await openTask(t, task)
+  assert.equal(panel().one('h2').textContent, '等待人工介入')
+  assert.match(panel().textContent, /退回项 T2 · 前端开发 · 展示.*请人工核对/s)
+  const history = () => panel().all('section').find(n => n.attributes.get('aria-label') === '缺陷退回记录')!
+  assert.equal(history().all('details').length, 4)
+  assert.deepEqual(history().all('details').map(n => n.attributes.has('open')), [true, false, false, false])
+  assert.match(history().textContent, /第 4 次退回只读审查涉及 T2、T3需人工介入.*第 3 次退回独立测试 T1涉及 T2已收到修复回执/s)
+  assert.equal(history().textContent.split('前后端对空日期').length, 2)
+  assert.doesNotMatch(panel().textContent, /第 4 轮/)
+  assert.deepEqual(panel().one('fieldset').all('button').map(node => node.textContent), ['取消任务'])
+  assert.equal(panel().all('input').length, 0)
+  api.view = { ...task, revision: 25, status: 'cancelled', actions: [], decision_token: null, question: null }
+  await fire(button('重新读取任务'))
+  assert.match(panel().textContent, /不再启动后续步骤/)
+  assert.doesNotMatch(panel().textContent, /需人工介入|请人工核对|待修复/)
+  assert.equal(posts.length, 0)
+})
+
+test('部分修复只标剩余目标，审查说明冲突、缺失或任务读取失败时不猜原因', async t => {
+  const base = blockedReview()
+  const batch = { ...base.defect_batches[3], pending_ids: [3] }
+  const task: TaskView = { ...base, phase: 'task', task_id: 3, completed_ids: [2], status: 'failed',
+    question: null, stop_reason: 'agent_error', actions: [], decision_token: null, repair_rounds: 0,
+    defect_batches: [batch], receipts: base.receipts.slice(-2).map(row => ({ ...row, round: 0 })) }
+  const { panel, api, posts, fire, button } = await openTask(t, task)
+  assert.match(panel().textContent, /退回项 T3 · 后端开发 · 返回日期.*角色调用异常.*尚无完成回执　T3/s)
+  const [first, second] = task.receipts
+  for (const receipts of [[first], [first, { ...second, message: '不同说明' }]]) {
+    api.view = { ...task, revision: api.view.revision + 1, receipts }
+    await fire(button('重新读取任务'))
+    assert.match(panel().textContent, /无法核实具体原因/)
+  }
+  api.readStatus = 503
+  await fire(button('重新读取任务'))
+  assert.match(panel().textContent, /当前状态无法核实.*任务读取失败，当前内容可能不完整/s)
+  assert.doesNotMatch(panel().textContent, /退回项 T3|请先核对该阶段|无法核实具体原因/)
+  assert.equal(posts.length, 0)
+})
+
+test('独测退回按测试项和轮次定位纯文本，复验完成后归入历史', async t => {
+  const { task } = repairHistory()
+  task.receipts.find(row => row.kind === 'test')!.message = '<b>日期错误</b>'
+  const { panel, posts } = await openTask(t, task)
+  const history = panel().all('section').find(n => n.attributes.get('aria-label') === '缺陷退回记录')!
+  assert.match(history.textContent, /第 1 次退回独立测试 T1涉及 T2已收到修复回执.*<b>日期错误<\/b>/)
+  assert.equal(history.all('b').length, 0)
+  assert.ok(history.all('details').every(n => !n.attributes.has('open')))
+  assert.doesNotMatch(history.textContent, /待修复|人工介入/)
+  assert.equal(posts.length, 0)
 })
 
 test('原任务记录的停止原因优先于通用提示，重读不重试执行', async (t) => {
@@ -515,6 +568,7 @@ test('已分派评测按原编号展示各轮回执正文，换版后不残留�
     ...unconfirmed, phase: 'delivery', revision: 13, status: 'completed',
     summary: '仅在独立副本实现对比规模读取',
     completed_ids: [2, 1], task_id: null, repair_rounds: 1, actions: [], decision_token: null,
+    defect_batches: [{ test_id: null, target_ids: [2], pending_ids: [] }],
     receipts: [
       { task_id: 2, kind: 'development', round: 0, message: '原始开发信息\n<b>换行</b>' },
       { task_id: 1, kind: 'test', round: 0, message: '首次独立测试' },

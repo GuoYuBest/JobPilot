@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ClipboardList, RefreshCw } from 'lucide-react'
 import { roleList } from './labels'
+import { TaskGuidance } from './TaskGuidance'
 import {
   actionNames,
   clarificationLength,
@@ -231,6 +232,7 @@ export function TaskPanel({ id, connection, pin, trace, children, snapshot }: Pr
           <ClipboardList />
           {task?.delivery_commit
             ? '已核验交付 · ' + task.delivery_commit.slice(0, 8)
+            : task?.status === 'waiting_confirmation' && task.stop_reason === 'repair_limit' ? '等待人工介入'
             : notice === null ? '等待当前步骤回执' : task ? taskStatuses[task.status] : '原任务进度'}
         </h2>
         {task && (
@@ -268,17 +270,15 @@ export function TaskPanel({ id, connection, pin, trace, children, snapshot }: Pr
           {!trace && task.summary && (
             <div className="task-text"><strong>请求摘要</strong>{'\n'}{task.summary}</div>
           )}
-          {task.question && (
+          {task.question && !failed && (
             <div className="task-text question">
-              <strong>待确认问题与方案</strong>
+              <strong>{task.stop_reason === 'repair_limit' ? '自动修复已停止' : '待确认问题与方案'}</strong>
               {'\n'}
               {task.question}
             </div>
           )}
-          {notice && <div className="notice" role="status">{notice}</div>}
-          {['cancelled', 'cancel_requested'].includes(task.status) && (
-            <div>不再启动后续步骤。已取得的结果保留，已执行的操作不会回滚。</div>
-          )}
+          {!failed && <TaskGuidance task={task} notice={notice} connected={connection === 'connected'}
+            paused={loading || submitting || confirming || !!feedback?.error} />}
         </>
       )}
       {/* 日志窗口外的任务没有执行图，仍在原任务内提供核对依据。 */}

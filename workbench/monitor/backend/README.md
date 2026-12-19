@@ -148,6 +148,7 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 | `goal`、`scope`、`acceptance`、`tasks` | 用户核对的目标、范围、验收条件和原编号顺序的任务。每项含 `id`、`title`、`role`、`priority`、`dependsOn`、`acceptance`。未生成时前三项为 `null`、任务为空数组 |
 | `summary` | 原意图摘要，缺失时返回 `null`。不以用户输入替代摘要 |
 | `receipts` | 按调度顺序列出子任务编号 `task_id`、阶段 `kind`、轮次 `round` 和已保存的回执正文 `message`。首次开发、测试为第 0 轮，修复与重测为第 1 至 3 轮。阶段为 `development`、`test`、`repair` 或 `review`，总审查只关联明确指出缺陷的子任务。监测中断待核实的回执不作为已确认的进度 |
+| `defect_batches` | 按退回顺序列出已归档的批次，无则 `[]`。每批仅含独立测试编号 `test_id`（审查为 `null`）、按修复顺序去重的开发项 `target_ids` 和仍待修复的 `pending_ids`。第 4 批仅供人工核对。退回说明沿用同轮对应的 `receipts.message`，不返回缺陷原文、证据或定位 |
 | `dispatch` | 项目经理建议。含难度 `difficulty`、风险 `risk`、分工依据 `reason`、建议策略 `strategy` 和分配项 `assignments`。每项按 `task_id` 提供建议推理档位 `effort` 和上下文定位编号 `locations`，0 号任务指只读审查。仅未生成计划时为 `null`，纯测试计划同样须有建议 |
 | `dispatch_runs` | 按保存顺序返回角色 `role`、阶段 `phase`、原编号 `task_id`、实际调用模型 `model`、档位 `effort`、修复时是否升级 `escalated`、输入上下文字符数 `context_chars`、完整命中数 `reused_reads` 和有效搜读数 `eligible_reads`。可选明细见下文。需求文档、拆分和审查的任务编号为 `null`。可空指标未知时为 `null`，没有记录时为 `[]` |
 | `task_id`、`completed_ids`、`repair_rounds` | 下一项编号或 `null`、已完成编号和全任务修复计数。取消和人工确认不消耗修复次数 |
@@ -172,6 +173,8 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 仅详情 GET 对通过摘要和索引核对、缺少版本及 `state.dispatch_runs` 的快照，在 503 附 `X-JobPilot-Snapshot: missing-dispatch-history`。该标记只说明缺项，不能认定其他字段完整。读取失败仅写服务诊断，避免给原任务新增执行失败事件。决策接口仍按原规则拒绝。
 
 事件、`dispatch_runs` 和可核对的 `receipts` 可带同一 `agent_call_id`（32 位小写十六进制）。[任务接口](task_api.py) 复用 [TaskState](../../workflow/intent/task_state.py) 的回执顺序、角色、阶段与任务编号校验，排除规划调用后须完整对应。一次审查退回多项时共用调用编号。旧数据、调用与回执不齐时不强配。LangChain 的运行树不含宿主签收结果，调用编号不参与授权。
+
+批次只取 `TaskState.batches`。独测编号按已通过的测试数在计划的 `test_ids` 中定位。复用 [repair_ids](../../workflow/intent/work_plan.py) 和 [pending_ids](../../workflow/intent/task_state.py) 核实目标及剩余项。LangChain 回调无法判定修复签收，页面无需根据日志或回执正文猜测进度。
 
 调度详情直接复用任务快照中的 [DispatchPlan 和 DispatchRun](../../workflow/intent/dispatch.py)。LangChain 的 `BaseCallbackHandler` 只观察调用生命周期，无法还原已保存的角色分配与工具命中计数。接口仅读取，不额外调用模型、记录日志或增加授权字段。验证见[虚构快照测试](../../../tests/test_dispatch_monitor.py)。
 

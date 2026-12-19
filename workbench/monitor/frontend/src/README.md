@@ -62,6 +62,8 @@
 
 ## 原任务与人工决定
 
+[任务提示](TaskGuidance.tsx) 只读取同版 [TaskView](task-api.ts)。`defect_batches` 为必填数组，按宿主顺序验证测试来源、开发目标、已完成修复轮数和待修编号。批次下标对应退回回执的 `round`。测试按测试编号匹配，审查按整组目标核对，重复的审查说明只显示一次。缺失或冲突时提示无法核实。原文仅作纯文本，页面不读取内部缺陷对象，也不从日志、工具失败或回执措辞推断退回。复用任务快照和操作权限，不增加请求或模型调用。LangChain 运行回调不提供原任务的修复批次或授权状态。见[接口反例](task-api.test.ts)和[组件回归](task-panel.test.ts)。
+
 - [task-api.ts](task-api.ts) 使用浏览器 `fetch` 同源读取 [任务列表、详情与决定回执](../../backend/README.md#原任务人工决策)，禁止缓存和重定向。沿用 [workflow.ts](workflow.ts) 的角色、任务字段和依赖引用校验，额外核对任务库的 32 位十六进制编号、版本、可用操作、可空字段、授权要求和时间线。浏览器不计算执行顺序或授予角色权限。
 - [Monitor.tsx](Monitor.tsx) 在执行流程及节点详情之后、事件日志之前挂载 [PlanDetails.tsx](PlanDetails.tsx)。没有流程图的历史任务由 [TaskPanel.tsx](TaskPanel.tsx) 在原任务内展示。展示同版快照的目标、范围、验收和原编号子任务。按编号关联 `receipts`，分轮次以纯文本呈现角色回执。没有原任务时保留日志摘要。两项标签常驻，空列表不计算完成比例。复用 `useTaskRead` 区分加载、失败和空结果。原任务待授权时自动展开。
 - [development-progress.ts](development-progress.ts) 的 `planRows` 只用原任务 `completed_ids` 标记已保存的完成回执。实时记录中的请求、当前编号、角色、依赖和优先级一致时才显示运行提示。静默超时、已知停止原因、读取失败和连接中断时不推断运行或完成。

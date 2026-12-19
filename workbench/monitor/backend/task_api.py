@@ -23,6 +23,7 @@ from workbench.workflow.entry import (
 from workbench.workflow.intent import WorkTask
 from workbench.workflow.intent.dispatch import DispatchPlan, DispatchRun
 from workbench.workflow.intent.task_state import StopReason, TaskPhase, TaskState, TaskStatus
+from workbench.workflow.intent.work_plan import MAX_REPAIR_ROUNDS, IndependentTestReport
 from workbench.workflow.request_summaries import read_request_summaries
 from workbench.workflow.task_decisions import DecisionDeniedError, get_decision_actions
 from workbench.workflow.task_store import (
@@ -52,6 +53,27 @@ class TaskReceipt(BaseModel):
     kind: Literal["development", "test", "repair", "review"]
     round: int
     message: str
+
+
+class DefectBatch(BaseModel):
+    test_id: int | None
+    target_ids: tuple[int, ...]
+    pending_ids: tuple[int, ...]
+
+
+def _iter_defect_batches(state: TaskState) -> Iterator[DefectBatch]:
+    """只展示已归档退回的任务编号，不下发问题原文、定位和复现证据。"""
+    plan = state.breakdown
+    if not plan:
+        return
+    for batch in state.batches:
+        yield DefectBatch(
+            test_id=plan.test_ids[len(batch.passed_tests)]
+            if isinstance(batch.finding, IndependentTestReport)
+            else None,
+            target_ids=batch.finding.repair_ids(plan),
+            pending_ids=batch.pending_ids(plan),
+        )
 
 
 def _iter_receipts(state: TaskState) -> Iterator[TaskReceipt]:
@@ -108,6 +130,7 @@ class TaskView(BaseModel):
     dispatch_runs: tuple[DispatchRun, ...]
     summary: str | None
     receipts: tuple[TaskReceipt, ...]
+    defect_batches: tuple[DefectBatch, ...] = Field(max_length=MAX_REPAIR_ROUNDS + 1)
     actions: tuple[DecisionAction, ...]
     requires_execution_authorization: bool
     decision_token: str | None
@@ -210,6 +233,7 @@ def create_task_router() -> APIRouter:
                 acceptance=document.acceptance if document else None,
                 summary=task.summary,
                 receipts=tuple(_iter_receipts(state)),
+                defect_batches=tuple(_iter_defect_batches(state)),
                 dispatch=state.breakdown.dispatch if state.breakdown else None,
                 dispatch_runs=tuple(
                     run.model_copy(update={"standard_tools": None, "proof": None})

@@ -244,6 +244,15 @@ def _defects(*numbers: int, review: bool = False) -> str:
     )
 
 
+def _read_task_view(tmp_path: Path, request_id: str) -> dict[str, Any]:
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8765") as client:
+        response = client.get(f"/api/tasks/{request_id}", headers={"Sec-Fetch-Site": "same-origin"})
+    assert response.status_code == 200 and "private-proof-" not in response.text
+    view = response.json()
+    assert isinstance(view, dict)
+    return view
+
+
 def _read_options(cli: Mock, option: str) -> list[str]:
     return [args[args.index(option) + 1] for (args,), _ in cli.call_args_list]
 
@@ -2802,7 +2811,7 @@ def test_cli_summary_failed_role_keeps_only_confirmed_classifier_use(
     assert (usage.role, usage.phase) == ("classifier", "intent")
 
 
-@pytest.mark.parametrize("phase", ["task", "test", "repair", "review", "invalid"])
+@pytest.mark.parametrize("phase", ["task", "test", "defects", "repair", "review", "invalid"])
 def test_missing_usage_preserves_only_verified_receipt_and_stops(
     cli: Mock, chat_store: ContextStore, tmp_path: Path, phase: str
 ) -> None:
@@ -2814,14 +2823,14 @@ def test_missing_usage_preserves_only_verified_receipt_and_stops(
         _development_plan(_BACKEND_TASK),
         _completed("private-development") if phase != "invalid" else "private-bad-json",
     ]
-    if phase in ("test", "repair", "review"):
-        replies.append(_defects(1) if phase == "repair" else _PASSED)
+    if phase in ("test", "defects", "repair", "review"):
+        replies.append(_defects(1) if phase in ("defects", "repair") else _PASSED)
     if phase == "repair":
         replies.append(_completed("private-repair"))
     if phase == "review":
         replies.append(_AUDIT)
     _set_replies(cli, *replies)
-    reject = "task" if phase == "invalid" else phase
+    reject = {"invalid": "task", "defects": "test"}.get(phase, phase)
     with open_task_store() as db:
         db.executescript(f"""CREATE TEMP TRIGGER reject_receipt BEFORE INSERT ON context_calls
             WHEN NEW.phase = '{reject}' BEGIN SELECT RAISE(ABORT, 'private-error'); END;""")
@@ -2841,7 +2850,13 @@ def test_missing_usage_preserves_only_verified_receipt_and_stops(
     assert snapshot and last.agent_call_id
     linked = [row.event for row in snapshot[2].events if row.agent_call_id == last.agent_call_id]
     assert "agent.started" in linked
-    assert ("execution.invalid" if phase == "invalid" else "execution.report") in linked
+    event = {"invalid": "execution.invalid", "defects": "agent.defects"}.get(
+        phase, "execution.report"
+    )
+    assert event in linked
+    if phase == "defects":
+        view = _read_task_view(tmp_path, result.request_id)
+        assert view["defect_batches"] == [] and "private-finding" not in str(view)
     receipt = saved.state.interrupted_report
     if phase == "invalid":
         assert receipt is None and saved.state.stop_reason == "invalid_receipt"
@@ -3406,6 +3421,10 @@ def test_host_proofs_are_scoped_to_latest_repair_and_current_tests(
             f"/api/tasks/{result.request_id}", headers={"Sec-Fetch-Site": "same-origin"}
         )
     assert response.status_code == 200
+    assert response.json()["defect_batches"] == [
+        {"test_id": None, "target_ids": [1], "pending_ids": []}
+    ]
+    assert "private-bug-" not in response.text and "private-proof-" not in response.text
     assert all(
         key not in response.text
         for key in ("test_private_", "case_ids", "changed_paths", "head_hunks")
@@ -4049,6 +4068,7 @@ def test_web_decisions_plan_then_authorize_the_same_task_once(
         assert view["summary"] == (None if stage == "intent" else "分类摘要")
         assert "private-original" not in str(view)
         assert not view["receipts"] and "history" not in view
+        assert view["defect_batches"] == []
         response = client.post(
             path + "/decisions",
             headers={"X-JobPilot-Decision": view["decision_token"]},
@@ -4704,10 +4724,7 @@ def test_one_review_can_link_multiple_tasks_without_reusing_repair_ids(
     )
     result = run_development(ChatRequest(text="修改接口和配置"), execute=True)
     assert result.status == "routed" and result.request_id
-    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8765") as client:
-        view = client.get(
-            f"/api/tasks/{result.request_id}", headers={"Sec-Fetch-Site": "same-origin"}
-        ).json()
+    view = _read_task_view(tmp_path, result.request_id)
     ids = [run["agent_call_id"] for run in view["dispatch_runs"]]
     assert len(ids) == len(set(ids)) == 10
     assert [(r["task_id"], r["kind"], r["agent_call_id"]) for r in view["receipts"][3:7]] == [
@@ -4716,6 +4733,33 @@ def test_one_review_can_link_multiple_tasks_without_reusing_repair_ids(
         (1, "repair", ids[6]),
         (2, "repair", ids[7]),
     ]
+
+
+def test_legacy_defect_batch_uses_dependency_order_without_call_ids(
+    cli: Mock, tmp_path: Path
+) -> None:
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan({**_BACKEND_TASK, "dependsOn": [2]}, {**_BACKEND_TASK, "title": "配置"}),
+        _completed("配置完成"),
+        _completed("接口完成"),
+        _defects(1, 2, 1),
+        '{"status":"blocked","message":"受限","handoff":null,"reuse_review":null}',
+    )
+    result = run_development(ChatRequest(text="调整接口和配置"), execute=True)
+    assert result.request_id
+    saved = get_development_task(result.request_id)
+    assert saved and saved.state.stop_reason == "agent_error"
+    TaskSession(saved).save(
+        dispatch_runs=tuple(
+            run.model_copy(update={"agent_call_id": None}) for run in saved.state.dispatch_runs
+        )
+    )
+    view = _read_task_view(tmp_path, result.request_id)
+    assert "agent_call_id" not in str(view) and "private-bug-" not in str(view)
+    assert view["defect_batches"] == [{"test_id": 3, "target_ids": [2, 1], "pending_ids": [2, 1]}]
 
 
 def test_independent_test_and_review_share_rounds_and_retest_all(
@@ -4766,10 +4810,11 @@ def test_independent_test_and_review_share_rounds_and_retest_all(
         with pytest.raises(ValidationError, match="fixes|累计修复次数"):
             type(saved.state).model_validate_json(json.dumps(data))
     assert [len(batch.passed_tests) for batch in saved.state.batches] == [1, 2]
-    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8765") as client:
-        view = client.get(
-            f"/api/tasks/{result.request_id}", headers={"Sec-Fetch-Site": "same-origin"}
-        ).json()
+    view = _read_task_view(tmp_path, result.request_id)
+    assert view["defect_batches"] == [
+        {"test_id": 4, "target_ids": [1, 2], "pending_ids": []},
+        {"test_id": None, "target_ids": [2], "pending_ids": []},
+    ]
     assert [(r["task_id"], r["kind"], r["round"], r["message"]) for r in view["receipts"]] == [
         (1, "development", 0, "接口完成"),
         (2, "development", 0, "页面完成"),
@@ -4912,6 +4957,12 @@ def test_third_repair_stops_on_same_task_and_cannot_be_reauthorized(
         assert view["status"] == "waiting_confirmation" and view["stop_reason"] == "repair_limit"
         assert view["actions"] == ["cancel"] and not view["requires_execution_authorization"]
         assert "人工介入" in view["question"] and "private-bug-" not in str(view)
+        assert view["defect_batches"] == [
+            {"test_id": 2, "target_ids": [1], "pending_ids": []},
+            {"test_id": None, "target_ids": [1], "pending_ids": []},
+            {"test_id": 2, "target_ids": [1], "pending_ids": []},
+            {"test_id": None if review else 2, "target_ids": [1], "pending_ids": [1]},
+        ]
         events = client.get("/api/events").json()
         assert sum(e["event"] == "agent.repair.limit" for e in events["events"]) == 1
         assert events["events"][-1]["event"] == "request.paused"
@@ -4974,6 +5025,7 @@ def test_limit_past_descriptions_but_keep_current_defects_complete(cli: Mock) ->
 def test_restart_between_repairs_preserves_evidence_and_skips_completed_fixes(
     cli: Mock,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     _set_replies(
         cli,
@@ -5000,6 +5052,9 @@ def test_restart_between_repairs_preserves_evidence_and_skips_completed_fixes(
     saved = get_development_task(request_id)
     assert saved and saved.state.status == "ready" and saved.state.task_id == 2
     assert saved.state.repair_rounds == 0 and saved.state.completed_ids == (1,)
+    assert _read_task_view(tmp_path, request_id)["defect_batches"] == [
+        {"test_id": None, "target_ids": [1, 2], "pending_ids": [2]}
+    ]
     cli.reset_mock()
     _set_replies(cli, _completed("已修第二项"), _PASSED, _AUDIT)
     resumed = resume_development(request_id, expected_revision=saved.revision, execute=True)
@@ -5107,6 +5162,9 @@ def test_repair_exception_stops_without_charging_a_round(
             saved.state.interrupted_report and saved.state.interrupted_report.message == "修复完成"
         )
     assert not saved.state.batches[0].fixes or failure == "blocked"
+    assert _read_task_view(tmp_path, result.request_id)["defect_batches"] == [
+        {"test_id": 2, "target_ids": [1], "pending_ids": [1]}
+    ]
     assert (
         resume_development(result.request_id, expected_revision=saved.revision, execute=True).status
         == "unavailable"
