@@ -105,6 +105,69 @@ def test_blank_lines_cannot_make_filtered_excerpts_complete(repo: Path, line: st
     assert line not in text and "省略 L2-3" in text and "read_batch读1" in text
 
 
+@pytest.mark.parametrize("strict", [True, False])
+def test_hidden_strict_literal_keeps_line_gap_and_read_plan(repo: Path, strict: bool) -> None:
+    source = repo / _PATH
+    source.write_text(
+        "\n" * 20 + "class _Record(BaseModel):\n    model_config = ConfigDict(\n"
+        f'        strict={strict}, extra="forbid", str_strip_whitespace=True  # private\n'
+        "    )\n\nclass Invoice(_Record):\n    amount: int\n",
+        encoding="utf8",
+    )
+    with retrieval_session(f"修改 {_PATH} 中的 Invoice 类", "static"):
+
+        def snapshot(limit: int = 1800) -> str:
+            assert code_guidance(repo, "task")
+            return build_source_context(
+                repo,
+                "task",
+                role=Role.BACKEND_DEVELOPER,
+                locations=(f"{_PATH}:_Record",),
+                limit=limit,
+            )
+
+        text = snapshot()
+        hint = f"静态声明 L23 model_config.strict={strict}"
+        assert text.count(hint) == 1
+        assert "… 省略 L23-23\n24:     )" in text and "read_batch读1" in text
+        assert "forbid" not in text and "private" not in text and "str_strip" not in text
+        assert len(text) <= 1800
+        # 余额能容纳原片段与预留补查额度，但不足以追加线索。
+        budget = 480
+        limited = snapshot(budget)
+        assert len(limited) <= budget and hint not in limited and "read_batch读1" in limited
+        assert "… 省略 L23-23\n24:     )" in limited
+        assert code_guidance(repo, "task")
+        source.write_text("class Invoice: pass\n", encoding="utf8")
+        assert hint not in build_source_context(repo, "task", role=Role.BACKEND_DEVELOPER)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "model_config = ConfigDict(strict=1)",
+        "model_config = ConfigDict(strict=setting)",
+        "model_config = ConfigDict(strict=False, frozen=flag)",
+        "model_config = ConfigDict(strict=True, **other)",
+        "model_config = ConfigDict(other, strict=True)",
+        "model_config = ConfigDict(strict=True, strict=False)",
+        "model_config = ConfigDict(strict=True)\n    model_config = other",
+        "model_config = ConfigDict(strict=True)\n    if flag: model_config = other",
+        "if flag: model_config = ConfigDict(strict=True)",
+        "def configure(): model_config = ConfigDict(strict=True)",
+        "model_config = other.ConfigDict(strict=True)",
+        "model_config = ConfigDict(strict=True, api_key=0)",
+        "message = 'model_config = ConfigDict(strict=True)'",
+    ],
+)
+def test_unconfirmed_config_does_not_produce_hint(repo: Path, statement: str) -> None:
+    (repo / _PATH).write_text(f"class Invoice:\n    {statement}  # private\n", encoding="utf8")
+    with retrieval_session(f"修改 {_PATH} 中的 Invoice 类", "static"):
+        assert code_guidance(repo, "task")
+        text = build_source_context(repo, "task", role=Role.BACKEND_DEVELOPER)
+    assert "class Invoice" in text and "静态声明" not in text and "private" not in text
+
+
 def test_changed_body_is_visible_across_roles_within_original_budget(repo: Path) -> None:
     source = repo / _PATH
     head = "def calculate_total(value):\n" + "    value += 1\n" * 140

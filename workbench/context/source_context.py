@@ -1,5 +1,6 @@
 """在标准工具角色首轮输入中合并点名与预检索定位的有限代码片段。"""
 
+import ast
 import io
 import re
 import tokenize
@@ -224,6 +225,44 @@ def _numbered_row(start: int, number: int, line: str) -> str:
     return f"… 省略 L{start}-{number - 1}\n{row}" if start < number else row
 
 
+def _strict_hint(symbol: Symbol, omitted: set[int]) -> str:
+    """只转述当前类中明确的布尔字面量，不解释配置的继承或运行时效果。"""
+    if "ConfigDict" not in symbol.code or redact_source(symbol.code) != symbol.code:
+        return ""
+    try:
+        body = ast.parse(symbol.code).body
+    except (SyntaxError, ValueError, RecursionError):
+        return ""
+    if len(body) != 1 or not isinstance(body[0], ast.ClassDef):
+        return ""
+    for stmt in body[0].body:
+        if not (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and stmt.targets[0].id == "model_config"
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Name)
+            and stmt.value.func.id == "ConfigDict"
+            and not stmt.value.args
+        ):
+            continue
+        options = stmt.value.keywords
+        values = {
+            kw.arg: kw.value for kw in options if kw.arg and isinstance(kw.value, ast.Constant)
+        }
+        strict = values.get("strict")
+        if (
+            len(values) == len(options)
+            and strict is not None
+            and type(strict.value) is bool
+            and strict.lineno in omitted
+        ):
+            number = symbol.start + strict.lineno - 1
+            return f"静态声明 L{number} model_config.strict={strict.value}（未核实生效）"
+    return ""
+
+
 def _excerpt(
     symbol: Symbol,
     limit: int,
@@ -234,6 +273,7 @@ def _excerpt(
     *,
     complete_limit: int,
     allow_blank_lines: bool = False,
+    allow_config_hint: bool = False,
 ) -> tuple[str, bool]:
     """先辨认完整词法单元，再整行选取，避免泄漏多行字符串的一部分。"""
     omitted: set[int] = set()
@@ -241,7 +281,10 @@ def _excerpt(
     call_line = symbol.call_line(target) if target else None
     leaf = target.rsplit(":", 1)[-1].rsplit(".", 1)[-1] if target else None
     occurrence = None
+    config_names = 0
     for token in tokenize.generate_tokens(io.StringIO(symbol.code).readline):
+        if token.type == tokenize.NAME and token.string == "model_config":
+            config_names += 1
         if occurrence is None and token.type == tokenize.NAME and token.string == leaf:
             occurrence = symbol.start + token.start[0] - 1
         if token.type in (tokenize.COMMENT, tokenize.STRING, tokenize.ERRORTOKEN) or (
@@ -314,7 +357,19 @@ def _excerpt(
     complete = len(rows) - 1 == symbol.end - symbol.start + 1
     if next_line <= symbol.end:
         rows.append(f"… 省略 L{next_line}-{symbol.end}")
-    return "\n".join(rows), complete
+    text = "\n".join(rows)
+    # 只补已展示类的省略行。重复绑定或其他引用可能改变配置，保守跳过。
+    if (
+        allow_config_hint
+        and not complete
+        and omitted
+        and config_names == 1
+        and rows[1].startswith(f"{symbol.start}: class ")
+        and (hint := _strict_hint(symbol, omitted))
+        and len(text) + 1 + len(hint) <= limit
+    ):
+        text += "\n" + hint
+    return text, complete
 
 
 def _visible_rows(excerpt: str) -> set[str]:
@@ -422,7 +477,7 @@ def build_source_context(
                 selected.sort(key=lambda item: item.name not in hints)
             target = discovered[0].name if discovered else selected[0].name
             is_planning = role is Role.PROJECT_MANAGER and phase == "document"
-            allow_blank_lines = is_planning or (
+            is_planning_or_development = is_planning or (
                 phase in ("task", "repair")
                 and role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER)
             )
@@ -476,7 +531,8 @@ def build_source_context(
                     change,
                     heading,
                     complete_limit=min(full_cap + extra, available),
-                    allow_blank_lines=allow_blank_lines,
+                    allow_blank_lines=is_planning_or_development,
+                    allow_config_hint=is_planning_or_development,
                 )
                 if not complete and symbol.end - symbol.start >= 40:
                     center = focus or symbol.call_line(target)

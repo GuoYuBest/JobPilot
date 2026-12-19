@@ -3,6 +3,7 @@
 import hashlib
 import re
 
+from langchain_core.documents import Document
 from langchain_text_splitters import ExperimentalMarkdownSyntaxTextSplitter
 
 from workbench.retrieval.project_ranking import select_test_guide
@@ -152,6 +153,24 @@ _MONITOR_WEB = (
 )
 
 
+_QUIZ_GUIDE = (
+    "test_quiz_api.py 用临时 SQLite 验证导入、补齐、冲突、互斥、恢复、历史对比。"
+    "test_quiz_eval.py 查八套题、规则分及离线 SDK。test_judge_eval.py、test_judge_store.py "
+    "模拟评审核对输入隔离、证据和原子写入。保留 test_question_bank.py，验收 Q10–Q18、Q20。\n"
+)
+_MONITOR_TOPICS = (
+    "test_assistance.py、test_assist_api.py、test_local_summary.py 用模拟响应，桌面验收 Q19。",
+    _MONITOR_GUIDE,
+    _QUIZ_GUIDE,
+    _MONITOR_WEB,
+)
+_MONITOR_ORIGINAL = "615361f90ae7561f0ed524a42d50ec700effac1498e47a2cfc954abe6862fef9"
+_QUALITY_TABLES = {
+    "a064f6281e57a9be3311e1c160ff70d1adc2c9359ce348187c49ab53edbd0e1c",
+    "a0e71db71aef0ecd3ec08c219074a919a90b2c3642a3aca97d81e7420504e6b6",
+}
+_OTHER_CASE = re.compile(r"^\| Q0[1-579] \|.*", re.M)
+
 _TEST_GUIDES = {
     "2610244bae3f47184426f9d9ec516e94862b0cef8dae74c025ca9fdc9887d708": (_TEMP_GUIDE,),
     "a57a17058091ae0106f34d722036b2103a0676f69a4f339381b453a0ed8952d9": (
@@ -173,14 +192,7 @@ _TEST_GUIDES = {
         "检查脱敏、请求号与监测链接，监测未确认不执行，已返回回执保留。"
         "自动分派默认关闭，仅用隔离配置模拟开启。模拟不能证明实际模型、沙箱、浏览器或耗时结果。",
     ),
-    "ea3b4b204d1bb78d3a6aa340715e34b53a040616d4a72f794c3b08e53611e366": (
-        "test_assistance.py、test_assist_api.py、test_local_summary.py 用模拟响应，桌面验收 Q19。",
-        _MONITOR_GUIDE,
-        "test_quiz_api.py 用临时 SQLite 验证导入、补齐、冲突、互斥、恢复、历史对比。"
-        "test_quiz_eval.py 查八套题、规则分及离线 SDK。test_judge_eval.py、test_judge_store.py "
-        "模拟评审核对输入隔离、证据和原子写入。保留 test_question_bank.py，验收 Q10–Q18、Q20。\n",
-        _MONITOR_WEB,
-    ),
+    "ea3b4b204d1bb78d3a6aa340715e34b53a040616d4a72f794c3b08e53611e366": _MONITOR_TOPICS,
 }
 
 
@@ -203,20 +215,63 @@ def _compact_role_rules(text: str) -> str:
     return "".join(parts)
 
 
-def compact_test_guide(text: str, query: str) -> str:
+def select_monitor_topic(query: str, documents: list[Document], constraints: str) -> str:
+    """从本轮已授权的原始验收表提取可能省略的行，两份资料共用同一判断。"""
+    excluded = "\n".join(
+        line
+        for doc in documents
+        if doc.metadata["source"] == "tests/acceptance.md"
+        for line in _OTHER_CASE.findall(doc.page_content)
+    )
+    return select_test_guide(
+        query, _MONITOR_TOPICS, excluded_cases=excluded, constraints=constraints
+    )
+
+
+def compact_test_guide(text: str, query: str, monitor_topic: str = "") -> str:
     """查询直接针对测试说明时保留原文，非检索调用也不缩写。"""
     if not query.strip() or re.search(r"tests[/\\]readme\.md|conftest\.py|--basetemp", query, re.I):
         return text
     parts = []
     for section in split_sections(text, keep_first_level=True):
         title = section.titles[0] if section.titles else ""
-        topics = _TEST_GUIDES.get(_section_digest(section.text))
+        digest = _section_digest(section.text)
+        topics = _TEST_GUIDES.get(digest)
+        if digest == _MONITOR_ORIGINAL and monitor_topic == _QUIZ_GUIDE:
+            # 旧版只有原文章节可用，不能把新版测试文件和验收编号带回原工作区。
+            topics = (next(s for s in section.text.splitlines() if s.startswith("[开发题库测试]")),)
         if topics and title and title not in query:
-            brief = topics[0] if len(topics) == 1 else select_test_guide(query, topics)
+            brief = topics[0] if len(topics) == 1 else monitor_topic or "".join(topics)
             parts.append(f"## {title}\n\n{brief}\n\n")
         else:
             parts.append(section.text)
     return "".join(parts)
+
+
+def compact_quality_cases(text: str, monitor_topic: str, documents: list[Document]) -> str:
+    """仅精简已核实的独立质量表，保留跨主题引用、通用环境和离线评测要求。"""
+    if monitor_topic != _QUIZ_GUIDE or _section_digest(text) not in _QUALITY_TABLES:
+        return text
+    # 查已授权的原始资料，避免短说明掩盖交叉引用。只有核验过的监测章节可按主题取舍。
+    for doc in documents:
+        source = doc.metadata["source"]
+        if source == "tests/acceptance.md":
+            continue
+        content = doc.page_content
+        if source == "tests/README.md":
+            for section in split_sections(content, keep_first_level=True):
+                if section.titles == ("监测接口与前端",):
+                    digest = _section_digest(section.text)
+                    if digest != _MONITOR_ORIGINAL and _TEST_GUIDES.get(digest) != _MONITOR_TOPICS:
+                        return text
+                    content = content.replace(section.text, "", 1)
+                    break
+            else:
+                return text
+        if re.search(r"Q0\d|工作台质量评测", content, re.I):
+            return text
+    # Q06 与 Q08 是通用保护。题库及其后续验收均保留整行，含原换行符和引用。
+    return "".join(line for line in text.splitlines(keepends=True) if not _OTHER_CASE.match(line))
 
 
 def scope_document(source: str, text: str) -> str:

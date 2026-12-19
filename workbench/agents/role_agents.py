@@ -2,7 +2,7 @@
 
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from functools import partial
 from threading import Lock
 from time import perf_counter
@@ -48,6 +48,7 @@ class _TaskContext(ProjectContext):
     """仅在调用期传递本轮任务线索，不能通过历史消息冒充任务。"""
 
     focus: str = Field(exclude=True, repr=False)
+    test_constraints: str = Field(exclude=True, repr=False)
 
 
 def _extract_task_focus(material: dict[str, object]) -> str:
@@ -74,7 +75,11 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
         if isinstance(context, _TaskContext):
             query = f"{query}\n{context.focus}"
         rules, *references = load_project_documents(
-            role, context, query=query, include_missing_notice=context.workbench
+            role,
+            context,
+            query=query,
+            include_missing_notice=context.workbench,
+            test_constraints=context.test_constraints if isinstance(context, _TaskContext) else "",
         )
         prefix = PROJECT_NOTICE + rules
         phase = ensure_config().get("configurable", {}).get("jobpilot_phase")
@@ -111,15 +116,32 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
     ).with_listeners(on_start=partial(log_chain_start, role=role), on_end=on_end, on_error=on_end)
 
 
-def _location_items(material: dict[str, object]) -> tuple[str, ...]:
-    """只在本轮可见材料里编号，保留无效项的占位，忽略历史和自由文本。"""
-    groups = [material.get("document")]
+def _change_records(material: dict[str, object]) -> Iterator[dict[str, object]]:
     for field in ("development", "dependencies"):
         records = material.get(field)
         if isinstance(records, list):
-            groups.extend(records)
+            yield from (record for record in records if isinstance(record, dict))
+
+
+def _evidence_fields(material: dict[str, object] | None) -> frozenset[str]:
+    """只传本轮可见字段名来选择读法，历史、自由文本和字段值不进入配置。"""
+    if not material:
+        return frozenset()
+    document = material.get("document")
+    fields = {"verification"} if material.get("verification") else set()
+    if isinstance(document, dict):
+        fields.update(key for key in ("locations", "conflict") if document.get(key))
+    for record in _change_records(material):
+        fields.update(
+            key for key in ("locations", "calls", "changed_paths", "head_hunks") if record.get(key)
+        )
+    return frozenset(fields)
+
+
+def _location_items(material: dict[str, object]) -> tuple[str, ...]:
+    """只在本轮可见材料里编号，保留无效项的占位，忽略历史和自由文本。"""
     items = []
-    for record in groups:
+    for record in (material.get("document"), *_change_records(material)):
         if isinstance(record, dict) and isinstance(locations := record.get("locations"), list):
             for location in locations:
                 item = location.get("item") if isinstance(location, dict) else None
@@ -147,8 +169,17 @@ def invoke_role(
     # 只从本轮宿主组装的计划判断测试范围。历史、任务标题和模型自由文本不参与。
     development = material.get("development") if phase == "test" and material else None
     if material is not None:
+        # 范围和冲突只用于阻止精简，不参与排序或召回。
+        document = material.get("document")
+        constraints = ""
+        if isinstance(document, dict):
+            constraints = "\n".join(
+                document[k] for k in ("scope", "conflict") if isinstance(document.get(k), str)
+            )
         context = _TaskContext(
-            **(context or ProjectContext()).model_dump(), focus=_extract_task_focus(material)
+            **(context or ProjectContext()).model_dump(),
+            focus=_extract_task_focus(material),
+            test_constraints=constraints,
         )
         payload = json.dumps(
             material, ensure_ascii=False, separators=(",", ":") if context.workbench else None
@@ -164,6 +195,7 @@ def invoke_role(
                 "jobpilot_request_id": request_id,
                 "jobpilot_phase": phase,
                 "jobpilot_has_material": material is not None,
+                "jobpilot_evidence_fields": _evidence_fields(material),
                 "jobpilot_case_ids": case_ids,
                 "jobpilot_effort": effort,
                 "jobpilot_metrics": metrics,

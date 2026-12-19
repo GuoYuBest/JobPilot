@@ -7,7 +7,7 @@ from dispatch_cases import make_dispatch
 from pydantic import ValidationError
 
 from workbench.agents import Role
-from workbench.agents.role_agents import _location_items
+from workbench.agents.role_agents import _evidence_fields, _location_items
 from workbench.workflow.intent import RequirementDocument, TaskBreakdown
 from workbench.workflow.intent.execution_report import DevelopmentHandoff, ExecutionReport
 from workbench.workflow.intent.handoff import (
@@ -190,6 +190,50 @@ def _document(**changes: object) -> str:
 
 
 @pytest.mark.parametrize(
+    "conflict",
+    [
+        "无",
+        "无冲突。",
+        "本次宿主仅授权需求分析。",
+        "用户要求实际修改并验证，但本次宿主仅授权需求分析。"
+        "需求可定稿，本轮未修改文件、未运行测试，也未交付补丁。",
+    ],
+)
+def test_execution_omits_only_planning_status_and_exact_repeat(conflict: str) -> None:
+    doc = RequirementDocument.model_validate_json(
+        _document(conflict=conflict, reverse="保留原列表")
+    )
+    original = doc.model_dump()
+    data, _ = _execution_document(doc, {})
+    assert set(data) == {"goal", "scope", "acceptance", "counterexample", "feasibility"}
+    assert all(data[key] == original[key] for key in data)
+    assert doc.model_dump() == original
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    ["无冲突。不可修改存储", "本次宿主仅授权需求分析。用户要求先暂停。", "本轮用户仅授权需求分析"],
+)
+def test_execution_keeps_restrictions_even_with_locations(conflict: str) -> None:
+    doc = RequirementDocument.model_validate_json(
+        _document(conflict=conflict, reverse="保留原列表。", feasibility="限制\n实现|a.py|find|14")
+    )
+    data, _ = _execution_document(doc, {})
+    assert data["conflict"] == conflict and data["reverse"] == doc.reverse
+    assert data["feasibility"] == "限制" and data["locations"]
+
+
+def test_only_current_evidence_selects_reading_hints() -> None:
+    material: dict[str, object] = {
+        "document": {"feasibility": "calls verification head_hunks", "locations": []},
+        "repair_history": [{"calls": [1]}],
+        "dependencies": [{"changed_paths": ("a.py",), "verification": "自检通过"}],
+    }
+    assert _evidence_fields(material) == {"changed_paths"}
+    assert _evidence_fields(None) == set()
+
+
+@pytest.mark.parametrize(
     "suffix",
     [
         "现有文字中提到 实现|src/filter.py|Filter",
@@ -262,6 +306,7 @@ def test_independent_checks_keep_complementary_hints_and_remap_only_local_calls(
             "task": {**_TASK, "role": Role.TEST_ENGINEER, "dependsOn": (1,)},
         }
     )
+    assert _evidence_fields(material) == {"locations", "calls", "conflict"}
     assert _location_items(material) == (
         "tests/cart.py:test_search@1",
         "src/query/list.py:Query.find@22",

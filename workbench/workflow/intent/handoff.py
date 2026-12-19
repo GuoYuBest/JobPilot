@@ -1,10 +1,18 @@
 """按任务依赖选择可见交接，生成单次角色参考材料。"""
 
+import re
+
 from .execution_report import CodeLocation, DevelopmentHandoff, ExecutionReport
 from .task_state import TaskState
 from .work_plan import DEVELOPERS, RequirementDocument, TaskBreakdown
 
 type _Kinds = dict[tuple[str, str], str]
+
+# 只认整段纯规划状态。含用户限制、额外条件或未知表述时原样交接。
+_PLANNING_STATUS = re.compile(
+    r"(?:用户要求实际修改并验证，但)?本次宿主仅授权需求分析"
+    r"(?:。(?:需求可定稿，)?本轮未修改文件、未运行测试，也未交付补丁)?。?"
+)
 
 
 def _latest_handoffs(state: TaskState, plan: TaskBreakdown) -> dict[int, DevelopmentHandoff]:
@@ -138,6 +146,11 @@ def _execution_document(
 ) -> tuple[dict[str, object], _Kinds]:
     """按计划原编号选取，再按接收者实际可见的最新交接去重。"""
     result = document.model_dump(exclude={"verdict", "questions", "cases", "locations"})
+    conflict = document.conflict.removesuffix("。")
+    if conflict in {"无", "无冲突", "无规则冲突"} or _PLANNING_STATUS.fullmatch(document.conflict):
+        del result["conflict"]
+    if document.reverse in (document.goal, document.scope, document.acceptance):
+        del result["reverse"]
     prose, hints = document.location_hints()
     if not hints:
         return result, {}

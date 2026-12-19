@@ -40,9 +40,9 @@ class _Document(_Input):
     goal: str
     scope: str
     acceptance: str
-    reverse: str
+    reverse: str = ""
     counterexample: str
-    conflict: str
+    conflict: str = ""
     feasibility: str
     locations: list[_PlanHint] = Field(default_factory=list, max_length=3)
 

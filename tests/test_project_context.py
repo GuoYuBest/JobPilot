@@ -8,7 +8,11 @@ from langchain_core.runnables.config import set_config_context
 
 from workbench.agents import Role
 from workbench.agents.role_agents import get_agent
-from workbench.context.project_context import ProjectContext, load_project_context
+from workbench.context.project_context import (
+    ProjectContext,
+    load_project_context,
+    load_project_documents,
+)
 from workbench.retrieval.project_ranking import retrieval_session
 
 
@@ -513,6 +517,79 @@ def test_workbench_loads_only_verified_test_topic(
     ):
         with retrieval_session(query + other, mode):
             assert unrelated in load_project_context(role, context, query=query + other)
+
+
+@pytest.mark.parametrize("role", (Role.PROJECT_MANAGER, Role.TEST_ENGINEER))
+def test_workbench_quiz_cases_keep_evidence_and_explicit_requests(
+    workbench_root: Path, role: Role
+) -> None:
+    context = ProjectContext(root=workbench_root, workbench=True)
+    guide = workbench_root / "tests/README.md"
+    guide.write_bytes(Path(__file__).with_name("README.md").read_bytes())
+    acceptance = workbench_root / "tests/acceptance.md"
+    source = Path(__file__).with_name("acceptance.md").read_text("utf-8")
+    acceptance.write_text(source, encoding="utf-8", newline="\r\n")
+    query = "修改 workbench/monitor/backend/quiz_service.py，核对题库版本"
+    with retrieval_session(query, "static"):
+        result = load_project_context(role, context, query=query + "\nPython 导入成功")
+        assert "| Q01 |" not in result
+        assert "test_evaluation.py" not in result
+        assert "| 编号 | 场景 | 预期 |" in result
+        for line in source.splitlines():
+            if line.startswith(("| Q06 ", "| Q08 ", "| Q1", "| Q20 ")):
+                assert line in result
+        explicit = context.model_copy(update={"include_acceptance": True})
+        assert "| Q01 |" in load_project_context(role, explicit, query=query)
+        for restriction in ("必须检查 Q04", "保留全部工作台验收用例", "同时核对跨源请求"):
+            guarded = load_project_documents(
+                role, context, query=query, test_constraints=restriction
+            )
+            assert any("| Q04 |" in part for part in guarded)
+            assert all(restriction not in part for part in guarded)
+        for extra in (
+            "Q02–Q07",
+            "工作台质量评测",
+            "tests/acceptance.md",
+            "质量概览",
+            "记录基线",
+            "，验证跨归档、超过实时窗口的模拟请求连续刷新",
+            "，保持缓存 Token 计量",
+            "，按所有验收项",
+            "，验收表全部保留",
+            "，运行全部用例",
+            "，所有用例",
+            "，不得省略任何验收条件",
+            "，并核对全部工作台质量验收用例",
+            "，运行全套质量验收",
+            "，覆盖每一条验收条件",
+            "，同时检查跨源访问被拒绝",
+            "，对照能定位具体退步",
+            "，检查 workbench/monitor/backend/quiz_models.py",
+        ):
+            full = load_project_context(role, context, query=query + extra)
+            assert "| Q01 |" in full and "| Q04 |" in full and "| Q09 |" in full
+            if role is Role.TEST_ENGINEER:
+                assert "test_evaluation.py" in full
+        if role is Role.TEST_ENGINEER:
+            original = guide.read_bytes()
+            guide.write_bytes(original.replace(b"test_quiz_api.py", b"test_quiz_updated.py"))
+            changed = load_project_context(role, context, query=query)
+            assert "test_quiz_updated.py" in changed and "| Q01 |" in changed
+            guide.write_bytes(original)
+        acceptance.write_text(source.replace("Q01 |", "Q01 | 新条件"), encoding="utf-8")
+        assert "Q01 | 新条件" in load_project_context(role, context, query=query)
+        acceptance.write_text(source, encoding="utf-8")
+        (workbench_root / "AGENTS.md").write_text("须检查 Q03。", encoding="utf-8")
+        assert "| Q03 |" in load_project_context(role, context, query=query)
+    (workbench_root / "AGENTS.md").write_text("项目规则", encoding="utf-8")
+    for source_query in (
+        "不要" + query,
+        query + "，按 Q02–Q09 验收",
+        query + "，核对返工统计",
+        query + "，保留全部验收条件",
+    ):
+        with retrieval_session(source_query, "static"):
+            assert "| Q01 |" in load_project_context(role, context, query=query)
 
 
 def test_workbench_missing_architecture_and_untrusted_sections(workbench_root: Path) -> None:

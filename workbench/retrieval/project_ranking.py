@@ -46,6 +46,19 @@ _NEGATIVE = re.compile(
 _TARGET = re.compile(
     r"修改|只改|调整|修复|优化|检查|核对|限于|限定|只看|仅改|仅在|\b(?:fix|edit|update)\b"
 )
+# 质量表 Q01–05、Q07、Q09 的独立主题可能只出现在验收原文中，测试短说明无法覆盖。
+_QUALITY_SCOPE = re.compile(
+    r"归档|实时窗口|连续刷新|保存统计|工具参数|多轮|计时|缓存|token|复测|返工|退回|"
+    r"首轮|分派|质量|跨源|请求明细|评测实验|项目待办|基准|参数分支|"
+    r"交付确认|重复确认|任务明细|看板|本地实验|历史版本|更换预期|退步场景|"
+    r"验收(?:清单|表|文档)|全量|全套|"
+    r"(?:全部|所有|逐条|逐项|完整|任何|每|省略|遗漏|删减|裁剪|精简|跳过)"
+    r"[^，。；\n]*?(?:验收|用例|场景|测试)|"
+    r"(?:验收|测试|场景|用例)[^，。；\n]*?(?:全部|所有|完整|省略|遗漏|删减|裁剪|精简|跳过)",
+    re.I,
+)
+# 子任务行首的通过标准只约束本项。用户原话和“运行全部用例”等范围指令仍须完整核对。
+_TASK_CRITERION = re.compile(r"^(?:独立验证)?全部(?:用例通过|验收条件)", re.M)
 _SPLITTER = RecursiveCharacterTextSplitter(chunk_size=300, chunk_overlap=35)
 _scope: ContextVar["_Ranking | None"] = ContextVar("project_ranking", default=None)
 
@@ -238,20 +251,28 @@ def is_workbench_only() -> bool:
     return True
 
 
-def select_test_guide(query: str, topics: tuple[str, ...]) -> str:
+def select_test_guide(
+    query: str, topics: tuple[str, ...], *, excluded_cases: str = "", constraints: str = ""
+) -> str:
     """仅在本轮明确指定单个监测后端文件、对应唯一测试主题时精简默认说明。"""
     ranking = _scope.get()
     complete = "".join(topics)
     if ranking is None or ranking.mode not in ("static", "gemma_code") or not is_workbench_only():
         return complete
     source = ranking.text.replace("\\", "/").casefold()
+    evidence = source + "\n" + (query + "\n" + constraints).replace("\\", "/").casefold()
     paths = re.findall(r"\bworkbench/monitor/backend/([a-z][a-z0-9_]*)\.py\b", source, re.ASCII)
     if (
         len(paths) != 1
-        or set(_FILENAME.findall(query.casefold())) != set(paths)
+        or set(_FILENAME.findall(evidence)) != set(paths)
+        or not _FILENAME.search(query.casefold())
+        or _QUALITY_SCOPE.search(source)
+        or _QUALITY_SCOPE.search(constraints)
+        or _QUALITY_SCOPE.search(_TASK_CRITERION.sub("", query))
         or re.search(
-            r"\b[a-z]\d{2,}|#|前端|全量|全部测试|完整测试|所有测试|监测接口|工作流",
-            query,
+            r"\b[a-z]\d{2,}|#|前端|监测接口|工作流|"
+            r"tests/(?:readme|acceptance)\.md|conftest\.py|--basetemp",
+            evidence,
             re.I | re.A,
         )
     ):
@@ -261,9 +282,15 @@ def select_test_guide(query: str, topics: tuple[str, ...]) -> str:
     matched = [topic for topic in topics if words & _words(" ".join(_FILENAME.findall(topic)))]
     if len(matched) != 1:
         return complete
+    # 直接提及被省略行中的任意连续四字时保留原主题。独立测试是通用角色名。
+    if any(
+        phrase != "独立测试" and phrase in evidence
+        for phrase in re.findall(r"(?=([\u3400-\u9fff]{4}))", excluded_cases)
+    ):
+        return complete
     other = "".join(topic for topic in topics if topic != matched[0])
     # 通用变更与检查用语只在此处忽略，仍参与原始章节排序。
-    general = {"版本", "核对", "类型", "状态", "通过", "失败", "重复", "全部"}
-    if (_words(query) - general) & (_words(other) - _words(matched[0])):
+    general = {"版本", "核对", "类型", "状态", "通过", "失败", "重复", "全部", "成功", "python"}
+    if (_words(evidence) - general) & (_words(other) - _words(matched[0])):
         return complete
     return matched[0]

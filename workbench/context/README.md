@@ -38,6 +38,10 @@
 保留检查命令、覆盖范围与模拟限制。LangChain 分段器不能验证章节版本。直接点名章节或测试说明、
 章节内容变化时保留原文。见[版本及换行回归](../../tests/test_workbench_docs.py)。
 
+只有已核实版本、单一题库模块且无跨主题要求时，才从监测台测试说明选取题库段落，并在单独的质量验收表内保留通用保护 Q06、Q08 和 Q10 起的完整行。复用[章节检索与主题判定](../retrieval/project_ranking.py)，无法确认时保留原有选材。见[范围与版本回归](../../tests/test_project_context.py)。
+
+需求分析、开发与返修时，已展示的类若因字符串过滤而省略配置行，可在原片段额度内补充 `model_config = ConfigDict(...)` 的 `strict` 布尔字面量和行号。仅处理单次直接声明，跳过动态、展开、重复或敏感内容。保留省略标记，不推断继承或运行时效果。复用词法过滤和标准库 AST，LangChain 的 PythonCodeTextSplitter 无法核对赋值与字面量。见[源码摘录回归](../../tests/test_source_context.py)。
+
 ## 评测前的代码梳理
 
 仅在[工作台预热评测](../evaluation/README.md#工作台分叉)显式指定 `--code-map` 时，[代码梳理](code_map.py)把公开题面和最多 16 个已核准的 Python 片段交给独立只读 Codex。复用首轮脱敏、LangChain `ChatPromptTemplate`、XML 消息和含结构化输出契约的预算检查。梳理只返回规划、开发、测试和审查各自的候选编号，越界、重复、空选、超预算或调用未确认时停止。角色依旧独立核实，不沿用模型的执行结论。

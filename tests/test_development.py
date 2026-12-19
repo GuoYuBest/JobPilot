@@ -636,6 +636,7 @@ def test_first_read_plan_uses_only_current_visible_handoffs(
     prompts = [call.kwargs["prompt"].decode() for call in driver.call_args_list]
     assert len(prompts) == 5
     assert ["仅缺证据时按需补查：" in prompt for prompt in prompts] == [False] * 2 + [True] * 3
+    assert ["locations[].item" in prompt for prompt in prompts] == [False] * 2 + [True] * 3
     assert "inspect_code读1,3，非Python无行号2" in prompts[2]
     for prompt in prompts[3:]:
         assert "inspect_code读2,3，非Python无行号1" in prompt
@@ -741,7 +742,10 @@ def test_workbench_native_tools_are_scoped_to_roles(
         assert ("同轮验证并核对最终差异、文件状态" in prompt) == (
             role in (Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER)
         )
-        assert ("locations[].item" in prompt) == (active and role is not Role.PROJECT_MANAGER)
+        assert "locations[].item" not in prompt and "calls 的 caller" not in prompt
+        assert ("document.conflict 是规划记录" in prompt) == (
+            active and role is not Role.PROJECT_MANAGER
+        )
         if not active:
             assert render_output_schema(IntentDecision, mode="validation") in prompt
         assert ("include_status=true" in prompt) == (active and role is not Role.PROJECT_MANAGER)
@@ -3227,6 +3231,7 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
             index in (5, 6, 7)
         )
         assert ("private-self-check" in prompt) == (index == 5)
+        assert ("calls 的 caller" in prompt) == (index in (5, 6, 7))
         if index in (5, 6, 7):
             assert "src/private-city.py:CityFilter.match@42" in prompt
             assert "list&lt;City&gt; &amp; &lt;/message&gt;" in prompt
