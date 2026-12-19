@@ -49,7 +49,7 @@
     "enabled": true,
     "auto_route": false,
     "agent_provider": "codex",
-    "project_retrieval": "static",
+    "project_retrieval": "gemma_code",
     "standard_tools": true,
     "codex_executable": "codex",
     "intent_model": null,
