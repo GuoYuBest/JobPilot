@@ -95,9 +95,18 @@ def select_role_evidence(
     ):
         raise ValueError("角色证据候选无效")
     cards = _build_evidence_cards(task, [s for _, s in candidates])
+    primary = {
+        symbol.name: i for i, (kind, symbol) in enumerate(candidates, 1) if kind == "definition"
+    }
     rows = []
     for (kind, symbol), card in zip(candidates, cards, strict=True):
         if kind in ("test", "related_test") and _is_test(symbol.name.partition(":")[0]):
             kind += "_case" if is_test_case(symbol) else "_helper"
+        # 使用原编号指向调用对象。Path 只说明同一符号内有读写，不推断数据流。
+        for owner, method in symbol.member_operations:
+            if owner in primary:
+                card += f" 目标{primary[owner]}.{method}"
+            elif owner == "pathlib.py:Path":
+                card += f" Path.{method}"
         rows.append((kind, card))
     return select_role_cards(task, rows)

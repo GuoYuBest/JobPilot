@@ -6,6 +6,15 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from importlib.util import resolve_name
 
+_MODEL_OPERATIONS = {
+    "model_validate_json",
+    "model_validate",
+    "model_validate_strings",
+    "model_dump_json",
+    "model_dump",
+}
+_PATH_OPERATIONS = {"read_text", "read_bytes", "write_text", "write_bytes"}
+
 
 @dataclass(frozen=True)
 class Symbol:
@@ -24,6 +33,8 @@ class Symbol:
     member_lines: tuple[tuple[str, int], ...] = ()
     # 类体开头连续的带注解字段。只存原文件末行，不保存字段值。
     fields_end: int | None = None
+    # 静态绑定的限定名及白名单成员调用。仅作选材线索，不推断数据流。
+    member_operations: tuple[tuple[str, str], ...] = ()
 
     def call_line(self, target: str) -> int | None:
         """优先取直接调用，缺少直接调用时取已绑定的成员操作。"""
@@ -206,10 +217,14 @@ def parse_symbols(
             refs.discard(key)
             used.update(refs)
             members: dict[str, int] = {}
+            operations: list[tuple[str, str]] = []
             for callee, line in calls.items():
-                owner = callee.rpartition(".")[0]
+                owner, _, method = callee.rpartition(".")
                 if owner in refs:
                     members[owner] = min(line, members.get(owner, line))
+                    allowed = _PATH_OPERATIONS if owner == "pathlib.py:Path" else _MODEL_OPERATIONS
+                    if method in allowed:
+                        operations.append((owner, method))
             result[key] = Symbol(
                 key,
                 start,
@@ -221,6 +236,7 @@ def parse_symbols(
                 tuple((name, line) for name, line in calls.items() if name in refs),
                 tuple(members.items()),
                 _leading_fields_end(node) if isinstance(node, ast.ClassDef) else None,
+                tuple(operations),
             )
         return used
 
@@ -236,6 +252,9 @@ def parse_symbols(
                 calls=entry.calls & refs,
                 call_lines=tuple(pair for pair in entry.call_lines if pair[0] in refs),
                 member_lines=tuple(pair for pair in entry.member_lines if pair[0] in refs),
+                member_operations=tuple(
+                    pair for pair in entry.member_operations if pair[0] in refs
+                ),
             )
     if on_tree is not None:
         on_tree(path, tree)

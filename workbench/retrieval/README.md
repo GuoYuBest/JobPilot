@@ -14,6 +14,8 @@
 
 [SourceIndex](index.py) 的 `direct_bases` 复用 [PythonLinks.finish](python_links.py) 解析接口继承时核对的类与导出别名。仅记录同一快照内、不同于自身的直接基类，缺项不推断。LangChain 检索和切分无法区分继承与字段引用。独占选材可据此标注已入围的依赖，不增加检索候选或读取权限。
 
+`Symbol.member_operations` 复用 [静态调用绑定](code_index.py) 和已有成员行号遍历，只记录校验、导出方法的固定名称，以及绑定到 `pathlib.Path` 的文本和字节读写方法。LangChain 文本切分无法核对导入别名和参数类型。该字段只表示同一符号内存在相应调用语法，不证明代码已执行或文件内容来自指定模型，未识别的动态调用也不能据此排除。
+
 [文档检索](section_retriever.py)沿用 LangChain 的 `BaseRetriever`、Markdown 分段及
 `Document.metadata["source"]`。分段器不解析链接归属，故以 `posixpath` 在已加载的项目相对路径内
 匹配文档链接的目标文件和标题。页内链接只关联同一来源。不会打开链接或扩大可读范围。

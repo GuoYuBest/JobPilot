@@ -38,7 +38,7 @@ from workbench.workflow.intent.task_state import MonitoringInterruptedError, Tas
 _FILE = "workbench/context/invoice.py"
 _TASK = f"在 {_FILE} 的 Invoice 增加字段。"
 _SOURCE = "class Invoice:\n    count: int\n\ndef store():\n    return Invoice()\n"
-_CHOICES = '{"planning":[2],"development":[1],"testing":[2],"review":[1,2]}'
+_CHOICES = '{"planning":[2],"development":[],"testing":[2],"review":[2]}'
 _PM = Role.PROJECT_MANAGER
 _DEV = Role.BACKEND_DEVELOPER
 _STORE = "workbench/context/archive.py"
@@ -243,7 +243,7 @@ def test_supplement_requires_selected_link_and_current_visible_handoff(
     sources = {_FILE: _SOURCE, _STORE: _ARCHIVE, other: "def other(): pass\n"}
     model_calls.side_effect = [
         "[1]",
-        _CHOICES.replace("[2]", "[1]").replace("[1,2]", "[1]"),
+        _CHOICES.replace("[2]", "[]"),
         answer,
     ]
     locations = (

@@ -6,6 +6,69 @@ from workbench.retrieval.code_index import Symbol, parse_symbols
 from workbench.retrieval.index import SourceIndex
 
 
+def test_member_operations_retain_bound_model_and_path_calls_without_expanding_refs() -> None:
+    rows = parse_symbols(
+        "pkg/store.py",
+        """from pathlib import Path as File
+from .records import Record as Row
+class Local: pass
+def transfer(path: File, row: Row, item: Local):
+    Row.model_validate_json(path.read_text())
+    Row.model_validate(path.read_bytes())
+    Local.model_validate_strings({})
+    path.write_text(row.model_dump_json())
+    path.write_bytes(item.model_dump())
+    path.write_text(row.model_dump_json())
+    row.other()
+""",
+    )
+    transfer = rows["pkg/store.py:transfer"]
+    foreign = "pkg/records.py:Record"
+    local = "pkg/store.py:Local"
+    path = "pathlib.py:Path"
+    assert sorted(transfer.member_operations) == sorted(
+        [
+            (foreign, "model_validate_json"),
+            (foreign, "model_validate"),
+            (foreign, "model_dump_json"),
+            (local, "model_validate_strings"),
+            (local, "model_dump"),
+            (path, "read_text"),
+            (path, "read_bytes"),
+            (path, "write_text"),
+            (path, "write_bytes"),
+        ]
+    )
+    assert dict(transfer.member_lines) == {foreign: 5, path: 5, local: 7}
+    assert local in transfer.refs and local + ".model_dump" not in transfer.calls
+    assert foreign + ".other" in transfer.calls
+    assert dict(transfer.call_lines)[path + ".write_text"] == 8
+
+
+def test_member_operations_omit_unbound_shadowed_and_non_call_names() -> None:
+    rows = parse_symbols(
+        "pkg/store.py",
+        """from pathlib import Path
+from .records import Record as Row
+class Other: pass
+def wrong(path: Path):
+    path.model_dump()
+def ignored(Row, untyped, path: Path, other: Other):
+    Row.model_validate({})
+    untyped.model_dump_json()
+    path = untyped
+    path.read_text()
+    other.read_bytes()
+    other.model_dump
+    other.model_dump_extra()
+    # Other.model_validate_json()
+    return "Path.read_text()"
+""",
+    )
+    assert rows["pkg/store.py:wrong"].member_operations == ()
+    assert rows["pkg/store.py:ignored"].member_operations == ()
+
+
 def test_direct_bases_use_only_resolved_classes_from_the_same_snapshot() -> None:
     index = SourceIndex(
         {

@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from workbench.agents import Role
-from workbench.context.code_map import prepare_code_map
+from workbench.context.code_map import CodeMap, prepare_code_map
 from workbench.context.source_context import build_source_context
 from workbench.retrieval.project_ranking import retrieval_session
 from workbench.tools import retrieval_scope
@@ -38,6 +38,14 @@ def _evaluation(root: Path) -> Iterator[dict[str, str]]:
         patch.object(retrieval_scope, "log_event"),
     ):
         yield sources
+
+
+def test_standard_map_keeps_original_role_schema_and_budget() -> None:
+    schema = CodeMap.model_json_schema()
+    assert "description" not in schema
+    for field in schema["properties"].values():
+        assert (field["minItems"], field["maxItems"]) == (1, 3)
+        assert field["items"] == {"type": "integer"}
 
 
 def test_code_map_is_role_scoped_and_only_reuses_current_files(tmp_path: Path) -> None:

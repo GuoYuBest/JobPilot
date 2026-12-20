@@ -30,7 +30,7 @@ _SOURCE = (
 )
 _SYMBOLS = list(parse_symbols(_FILE, _SOURCE).values())
 _CANDIDATES = [("definition", _SYMBOLS[1]), ("caller", _SYMBOLS[2]), ("dependency", _SYMBOLS[0])]
-_ANSWER = '{"planning":[1],"development":[3,2],"testing":[1,2,3],"review":[2]}'
+_ANSWER = '{"planning":[],"development":[3,2],"testing":[2,3],"review":[2]}'
 
 
 @pytest.fixture
@@ -149,7 +149,8 @@ def test_role_cards_distinguish_inheritance_and_member_use(monkeypatch: pytest.M
     with _metered_reply(monkeypatch, _ANSWER) as invoke:
         select_role_evidence(_TASK, candidates)
     _, data = invoke.call_args.args[0]
-    rows = json.loads(data.text)["candidates"]
+    payload = json.loads(data.text)
+    rows = payload["provided"] + payload["candidates"]
     assert [row["symbol"].split()[0] for row in rows] == [s.name for _, s in candidates]
     assert {row["symbol"].split()[0].split(":")[1]: row["relation"] for row in rows} == {
         "Invoice": "definition",
@@ -163,13 +164,80 @@ def test_role_cards_distinguish_inheritance_and_member_use(monkeypatch: pytest.M
     assert "private-body" not in data.text and ".parse" not in data.text
 
 
+def test_role_cards_limit_operations_to_target_and_bound_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    index = SourceIndex(
+        {
+            _FILE: "class Invoice: pass\nclass Other: pass\n",
+            "workbench/context/storage.py": (
+                "from pathlib import Path as File\n"
+                "from .invoice import Invoice as Row, Other\n"
+                "def load(p: File): return Row.model_validate_json(p.read_text())\n"
+                "def save(p: File, row: Row):\n"
+                "    Other.model_validate({'password': 'internal'})\n"
+                "    p.write_text(row.model_dump_json())\n"
+            ),
+        }
+    )
+    primary = index.symbols[_FILE + ":Invoice"]
+    with _metered_reply(monkeypatch, _ANSWER) as invoke:
+        select_role_evidence(_TASK, _candidates(index, [primary], _TASK))
+    _, data = invoke.call_args.args[0]
+    cards = json.loads(data.text)["candidates"]
+    assert len(cards) == 2 and all(row["relation"] == "member" for row in cards)
+    load, save = [row["symbol"] for row in cards]
+    assert "目标1.model_validate_json" in load and "Path.read_text" in load
+    assert "目标1.model_dump_json" in save and "Path.write_text" in save
+    assert "model_validate" not in save and "internal" not in data.text
+
+
+def test_role_cards_preserve_original_ids_and_exclude_each_primary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = [*_CANDIDATES, ("definition", _SYMBOLS[3])]
+    rows[2], rows[3] = rows[3], rows[2]
+    with _metered_reply(monkeypatch, _ANSWER.replace("3", "4")) as invoke:
+        picks = select_role_evidence(_TASK, rows)
+    assert picks[Role.BACKEND_DEVELOPER] == (4, 2)
+    data = json.loads(invoke.call_args.args[0][1].text)
+    assert [row["id"] for row in data["provided"]] == [1, 3]
+    assert [row["id"] for row in data["candidates"]] == [2, 4]
+    for field in invoke.call_args.kwargs["format"]["properties"].values():
+        assert field["items"]["enum"] == [2, 4]
+        assert field["maxItems"] == 2 and field["uniqueItems"]
+    monkeypatch.setattr(query_features, "_invoke_gemma", Mock(return_value=_ANSWER))
+    with pytest.raises(RuntimeError):
+        select_role_evidence(_TASK, rows)
+
+
+def test_only_primary_skips_role_inference_after_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    invoke = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(query_features, "_invoke_gemma", invoke)
+    assert select_role_evidence(_TASK, _CANDIDATES[:1]) == {role: () for role in Role}
+    for task in (" ", "x" * 4097, _TASK + " password=example"):
+        with pytest.raises(ValueError):
+            select_role_evidence(task, _CANDIDATES[:1])
+    invoke.assert_not_called()
+
+
+def test_three_additional_choices_do_not_consume_primary_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer = _ANSWER.replace("[3,2]", "[3,2,4]")
+    with _metered_reply(monkeypatch, answer):
+        picks = select_role_evidence(_TASK, [*_CANDIDATES, ("reference", _SYMBOLS[3])])
+    assert picks[Role.BACKEND_DEVELOPER] == (3, 2, 4)
+
+
 def test_role_cards_distinguish_cases_from_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
     symbols = parse_symbols("tests/test_invoice.py", "def make(): pass\ndef test_load(): pass\n")
     with _metered_reply(monkeypatch, _ANSWER) as invoke:
         select_role_evidence(_TASK, [_CANDIDATES[0], *(("test", s) for s in symbols.values())])
     _, data = invoke.call_args.args[0]
     assert [row["relation"] for row in json.loads(data.text)["candidates"]] == [
-        "definition",
         "test_helper",
         "test_case",
     ]
@@ -179,17 +247,17 @@ def test_role_cards_only_and_one_isolated_metered_call(monkeypatch: pytest.Monke
     with _metered_reply(monkeypatch, _ANSWER) as invoke:
         result = select_role_evidence(_TASK, _CANDIDATES)
     assert result == {
-        Role.PROJECT_MANAGER: (1,),
+        Role.PROJECT_MANAGER: (),
         Role.BACKEND_DEVELOPER: (3, 2),
         Role.FRONTEND_DEVELOPER: (3, 2),
-        Role.TEST_ENGINEER: (1, 2, 3),
+        Role.TEST_ENGINEER: (2, 3),
         Role.CODE_REVIEWER: (2,),
     }
     _, data = invoke.call_args.args[0]
     assert json.loads(data.text) == {
         "task": _TASK,
+        "provided": [{"id": 1, "relation": "definition", "symbol": f"{_FILE}:Invoice class"}],
         "candidates": [
-            {"id": 1, "relation": "definition", "symbol": f"{_FILE}:Invoice class"},
             {"id": 2, "relation": "caller", "symbol": f"{_FILE}:save (item) 引用[1]"},
             {"id": 3, "relation": "dependency", "symbol": f"{_FILE}:Invoice.check ()"},
         ],
@@ -205,7 +273,7 @@ def test_role_cards_only_and_one_isolated_metered_call(monkeypatch: pytest.Monke
         _ANSWER.replace("[2]", "[0]"),
         _ANSWER.replace("[2]", "[4]"),
         _ANSWER.replace("[2]", "[2,2]"),
-        _ANSWER.replace("[2]", "[]"),
+        _ANSWER.replace("[2]", "[1]"),
         _ANSWER.replace("[2]", "[true]"),
         _ANSWER.replace("[2]", '["2"]'),
         _ANSWER.replace("[2]", "[2.0]"),
