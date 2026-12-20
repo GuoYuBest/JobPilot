@@ -153,13 +153,6 @@
 .ga .panel-bar { height: auto; min-height: 52px; flex-wrap: wrap; }
 .ga .panel-bar button { font-size: 13px; color: var(--primary); }
 .ga .panel-bar .row > h2 + span { border-left: 1px solid var(--line); padding-left: 14px; margin-left: 5px; }
-.ga-note {
-  padding: 10px 18px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--amber) 7%, var(--card));
-  border: 1px solid color-mix(in srgb, var(--amber) 35%, var(--line));
-  color: var(--amber);
-}
 .ga-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
 .ga-card { padding: 15px 20px; gap: 8px; color: var(--sub); }
 .ga-card > .row:first-child { justify-content: space-between; gap: 6px; }
@@ -174,7 +167,6 @@
 .ga [data-compare=higher] { color: color-mix(in srgb, var(--red) 91%, var(--ink)); }
 .ga [data-compare=lower] { color: color-mix(in srgb, var(--green) 83%, var(--ink)); }
 .ga [data-compare=equal] { color: var(--sub); }
-.ga [data-compare=equal]::before { content: '= '; font-weight: 600; }
 .ga-legend, .ga-foot {
   display: flex;
   align-items: center;
@@ -184,8 +176,8 @@
   color: var(--sub);
 }
 .ga-legend b { color: var(--ink); border-right: 1px solid var(--line); padding-right: 20px; }
-.ga-legend [data-compare]:not([data-compare=equal]) { font-weight: 650; }
-.ga-legend [data-compare]:not([data-compare=equal])::before {
+.ga-legend [data-compare] { font-weight: 650; }
+.ga-legend [data-compare]::before {
   content: '';
   display: inline-block;
   width: 10px;
@@ -194,7 +186,6 @@
   background: currentColor;
   border-radius: 50%;
 }
-.ga-legend [data-compare=equal]::before { background: var(--line); padding: 1px 5px; margin-right: 7px; border-radius: 4px; }
 .ga-foot { gap: 7px; font-size: 12px; border-top: 1px solid var(--line); }
 .ga-foot small, .ga-legend small { font-size: 12px; margin-left: auto; }
 .ga-scroll { overflow-x: auto; }
@@ -233,7 +224,6 @@
 .ga .ga-general.ga-short th .row { flex-wrap: nowrap; }
 .ga .ga-general tfoot > tr > * { background: var(--soft); font-weight: 600; }
 .ga .ga-general tfoot th { text-align: left; padding-left: 19px; position: sticky; left: 0; }
-.ga .ga-general .ga-rate[data-compare=equal]::before { font-size: 10px; }
 .ga .ga-general thead tr:first-child th { height: 58px; font-size: 14px; color: var(--ink); }
 .ga .ga-general thead tr:first-child small { margin-top: 7px; }
 .ga .ga-general thead tr:nth-child(2) th { height: 47px; padding-inline: 0; }
@@ -272,8 +262,6 @@
 .ga-meter { display: flex; align-items: center; justify-content: center; gap: 12px; }
 .ga-meter > span:nth-child(2) { width: 61px; text-align: right; font-weight: 600; }
 .ga-meter small { min-width: max(64px, 8ch); flex-shrink: 0; text-align: left; }
-.ga .ga-meter[data-compare=equal]::before { content: none; }
-.ga-meter[data-compare=equal] > span:nth-child(2)::before { content: '= '; }
 .ga-track { width: 40%; height: 6px; border-radius: 5px; overflow: hidden; background: var(--line); }
 .ga-track i { display: block; height: 100%; background: var(--muted); border-radius: inherit; }
 .ga [data-compare] i { background: currentColor; }

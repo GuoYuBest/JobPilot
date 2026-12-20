@@ -26,7 +26,7 @@ export function AssistControls({ demo, change }: { demo: boolean; change: (demo:
       <p>精确率为命中数占选出数的比例，召回率为命中数占应命中数的比例，F1 是两者的调和平均值。</p>
       <p>Recall@5 与 Rerank Recall@5 分别统计初排和重排前五位的目标召回率。MRR 为有目标评分项的首个命中排名倒数均值。</p>
       <p>C、F 不评排名。三路对照按补选集合统计 F 的精确率、召回率和 F1，旧单路缺少这些记录。直连自主搜索未记录初排。专项只计进入相应环节的样本，悬停可查看计数。C 的字符缩减不能换算为实际 Token 收益。</p>
-      <p>只对照题库、版本、快照与计分项一致的三方报告，按显示值比较。红色表示数值较高，绿色表示较低，灰色等号表示持平。耗时、失败数和用量同样按数值比较。缺报的 Token 不作比较。</p>
+      <p>只对照题库、版本、快照与计分项一致的三方报告，按显示值比较。红色表示数值较高，绿色表示较低，灰色数字表示持平。耗时、失败数和用量同样按数值比较。缺报的 Token 不作比较。</p>
       <p>用量和平均耗时按全部尝试项统计，含不计分项。共享调用只计一次。下方历史报告使用独立题库及原有标优规则，成绩不计入辅助卷。</p>
     </dialog>
   </>
@@ -205,10 +205,6 @@ export function GemmaAssist({ runs, comparisons, demo, unavailable }: Props) {
   return <>
     {!!missing.length && <div role="status" className="notice">所选{missing.map(c => names[c.method]).join('、')}轮次暂不可读，请重新选择。</div>}
     {mixed && <div className="notice" role="status">所选报告的来源、版本、快照或评分范围不同。仅与直连可比的列标色。旧单路报告没有逐题明细。</div>}
-    {archives.length > 0 && aligned && archives[0].excluded.length > 0 &&
-      <div className="ga-note" role="status">
-        三方对照 · {archives[0].excluded.join('、')} 结果未确认，三路均不计分。质量按 {first.cases} 项，调用与用量保留全部 {first.attempted_items} 项。
-      </div>}
     <div className="ga ga-cards">{columns.map(c => <Overview key={c.method} method={c.method}
       item={c.totals} model={c.model} base={comparable(c) ? direct.totals : undefined} />)}</div>
     <section className="panel ga">
@@ -244,6 +240,8 @@ export function GemmaAssist({ runs, comparisons, demo, unavailable }: Props) {
         : run && <><span>{gemma.model} · {run.split === 'diagnostic' ? '诊断卷，另留 20 项' : '留出卷，A、C 无留出项'}</span>
           <span title={run.head}>版本 {run.head.slice(0, 8)}</span><span title={run.bank_sha256}>题库 {run.bank_sha256.slice(0, 10)}</span>
           <span title={run.snapshot}>快照 {run.snapshot.slice(0, 10)}</span></>}
+        {archives.length > 0 && aligned && archives[0].excluded.length > 0 &&
+          <span>三方对照 · {archives[0].excluded.join('、')} 未确认 · 计分 {first.cases} 项 · 计量 {first.attempted_items} 项</span>}
         <small>点击测试集名称查看对应专项指标</small></div>
     </section>
     <section className="panel ga">

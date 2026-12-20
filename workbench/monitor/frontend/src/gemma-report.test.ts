@@ -232,7 +232,9 @@ test('三列实测独立选轮，更新汇总、通用、专项、成本与逐�
     await fire(el, 'change')
   }
   assert.deepEqual(general().all('select').map(el => el.attributes.get('title')), [run.id, run.id, run.id])
-  assert.match(panel.textContent, /B27.*159 项.*160 项/)
+  const foot = panel.all('div').find(el => el.attributes.get('class') === 'ga-foot')!
+  assert.match(foot.textContent, /B27 未确认.*计分 159 项.*计量 160 项/)
+  assert.ok(!panel.all('div').some(el => el.attributes.get('class') === 'ga-note'))
   assert.match(table('逐题结果').textContent, /B27.*不计分.*未确认/)
   assert.match(table('辅助测试集性能与成本').textContent, /平均 .*20 ms/)
   assert.equal(cell(21).textContent, '—')
