@@ -45,7 +45,9 @@ P03 改写为去掉路径的 T01，P02、B07 与留出题命中相同符号，�
 
 沿用请求监测和取消检查，在 BGE、两次 Gemma 调用之间及交付选择结果前核对。监测中断或取消立即停止。核验变更时 Git 超时、不可用及内部故障须中止当前批次，不能作为普通拒绝继续补读。
 
-仅在明确授权的全新 JP-001 评测中，给 `run` 的工作台实际策略参数 `--case JP-001 --arm platform --runtime-policy --execute` 再加 `--gemma-only`。默认关闭，不修改配置。须使用 Codex、标准工具和 `gemma_code`，不支持直连、分叉、预热或续答。失败停止，不自动重试或改由 Codex 搜索。
+按[项目规则](../../AGENTS.md)，获准进行 JP-001 整题验证时，只跑 Gemma 独占组。除非用户明确要求其他组，否则不跑默认组或直连组。缺少同版默认组时也不补跑。优先比较历次独占组的隐藏验收通过率、Token 用量、耗时和补读次数。引用已有默认组时标明轮次、版本和条件差异，不将跨版本差额当作本次改动的收益。
+
+每次使用新轮次，按下方[整题示例](#自建-swe-代码评测)显式传入 `--runtime-policy --gemma-only`。该执行约定不改变命令行默认值或日常配置。须使用 Codex、标准工具和 `gemma_code`，不支持直连、分叉、预热或续答。失败停止，不自动重试或改由 Codex 搜索。
 
 与普通实际策略的区别是，宿主用原题中已核准的需求段做两路召回，Gemma 先定位主定义。有额外候选时再按角色选择零至三个补充位置，主定义自动提供且不可重复选择。完整题面仍传给角色。规划、开发、测试、审查按角色收到当前代码，规划拆分不重复附送。Codex 仅能按[补读权限](../tools/README.md#独占定位的补读范围)核实缺口。测试验证、原生补丁、独立审查和隐藏验收要求保持不变。
 
@@ -211,14 +213,18 @@ JP-001 在直连和工作台作答时均使用 `workbench/monitor/backend/quiz_m
 
 ```powershell
 uv run --locked python -m workbench.evaluation.swe_eval prepare swe-demo
-uv run --locked python -m workbench.evaluation.swe_eval run swe-demo --case JP-001 --arm direct --execute
-uv run --locked python -m workbench.evaluation.swe_eval run swe-demo --case JP-001 --arm platform --execute
+uv run --locked python -m workbench.evaluation.swe_eval run swe-demo --case JP-001 --arm platform --runtime-policy --gemma-only --execute
+```
+
+先核实本轮执行回执和候选补丁，确认补丁可信后再单独判分。
+
+```powershell
 uv run --locked python -m workbench.evaluation.swe_eval grade swe-demo --execute
 ```
 
 ### JP-001 原生多 Agent 直连
 
-新轮次经授权后可用 `uv run --locked python -m workbench.evaluation.swe_eval run swe-demo --case JP-001 --arm direct --native-agents --execute` 代替普通直连。只修改分派指令，主线程实现并自检，要求两名子 Agent 先独立验证再只读审查。分工由提示词指定，三线程共享评测副本的沙箱权限。沿用原业务题面、生产文件限制、补丁检查及隐藏验收。默认直连、工作台和 GP 均不启用此模式。不支持与续跑、分叉或实际策略组合。
+仅当用户明确要求原生多 Agent 直连时，使用单独的新轮次执行 `uv run --locked python -m workbench.evaluation.swe_eval run swe-native --case JP-001 --arm direct --native-agents --execute`。只修改分派指令，主线程实现并自检，要求两名子 Agent 先独立验证再只读审查。分工由提示词指定，三线程共享评测副本的沙箱权限。沿用原业务题面、生产文件限制、补丁检查及隐藏验收。默认直连、工作台和 GP 均不启用此模式。不支持与续跑、分叉或实际策略组合。
 
 [直连入口](swe_trial.py)复用 LangChain PromptTemplate、RunnableLambda、每线程 TurnMeter 和原报告校验。专用临时进程只发一次根请求。按主线程、子线程启动次序保存三组 `direct`，分别记录阶段、工具、缓存和响应。工具编号只在同一线程内去重。子线程缺失、线程异常、轮次冲突或计量不完整时不发布完整成绩，不自动重试。提示词字符统计统一缺测，子线程的实际模型及推理档位不能从主线程推断。
 
@@ -236,7 +242,7 @@ uv run --locked python -m workbench.evaluation.swe_eval grade swe-demo --execute
 
 比较时单列各角色首次响应的缓存输入，项目经理后续拆解不算首次。核对全程未缓存输入时应包含父轮成本。
 
-两条 run 各调用真实 Codex 一次作答，平台内部按角色调用多次。仅在明确授权后执行，按需选择题号，每个题号和组别只运行一次。直连复用 LangChain PromptTemplate 和 RunnableLambda，工作台复用手动分派、独立测试、审查及交付证据检查。两组都通过本机 CLI 的 [App Server 临时会话](#swe-响应计量)作答，统一指定模型与低推理强度，作答目录只含起点快照和本地依赖。宿主按目录隔离，无法提供虚拟机级隔离。
+每条 `run` 命令发起一次真实 Codex 作答，工作台内部按角色调用多次。仅在明确授权后执行，每轮每个获准的题号和组别只运行一次。直连复用 LangChain PromptTemplate 和 RunnableLambda，工作台复用手动分派、独立测试、审查及交付证据检查。两种入口都通过本机 CLI 的 [App Server 临时会话](#swe-响应计量)作答，使用低推理强度。实际策略按本机配置和调度计划选择模型。作答目录只含起点快照和本地依赖。宿主按目录隔离，无法提供虚拟机级隔离。
 
 每题目录的 `usage.json` 按调用顺序分组，每次调用只保存各次响应的分类、耗时及用量数字。计量完整且与直连回执或工作台全请求事件对齐时才生成。按两次有效累计用量更新之间的活动将响应归入检索、阅读、修改、验证、混合、其他或无工具。间隔包括推理、工具执行和进程开销，首次从启动调用前计时，末次用量后的收尾和调用之间的时间只计入题目总耗时。工具分类依据可识别的动作，无法区分任意脚本的内部操作。多类活动同一响应归入混合。Token 属于整次响应，包含此前上下文，不能据此推算某条命令的独立费用。缓存输入是输入的子集。
 
