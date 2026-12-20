@@ -25,8 +25,10 @@ from workbench.workflow.intent.task_state import TaskCancelledError, Unconfirmed
 _RID = "e" * 32
 _ON = CaptureSettings(enabled=True, stages=GemmaStages.all_enabled())
 _SECRET = "模拟私密说明"
+_SENSITIVE = "password=fictional_value。"
 _HEADER = "@@ -1,2 +1,2 @@\n-old\n+new"
-_DIFF = _HEADER + "\n " + _SECRET * 120
+_CONTEXT = " " + _SECRET * 120 + "超长尾标"
+_DIFF = _HEADER + "\n" + _CONTEXT
 type Records = list[dict[str, Any]]
 
 
@@ -47,12 +49,14 @@ def _answer(content: str) -> AIMessage:
 def client() -> Iterator[Mock]:
     with (
         patch.object(query_features, "_open_client") as opened,
-        patch.object(material_selection, "log_event"),
+        patch.object(material_selection, "log_event") as logged,
         patch("workbench.agents.handoff_summary._guard_handoff"),
     ):
         invoke = opened.return_value.__enter__.return_value.invoke
         invoke.return_value = _answer("[]")
         yield invoke
+        assert _SECRET not in str(logged.call_args_list)
+        assert _SENSITIVE not in str(logged.call_args_list)
 
 
 @pytest.fixture
@@ -71,7 +75,6 @@ def records() -> Iterator[Records]:
         scope.begin(resume=False, chat=True, build=None)
         yield events
         assert not scope.failed
-        assert _SECRET not in json.dumps(events, ensure_ascii=False)
 
 
 def test_diff_preview_isolated_and_preparation_without_receipt(
@@ -79,7 +82,7 @@ def test_diff_preview_isolated_and_preparation_without_receipt(
 ) -> None:
     def respond(*args: object, **kwargs: object) -> AIMessage:
         assert current() is None and kwargs["config"] == {"callbacks": []}
-        return _answer("[]")
+        return _answer(" []\n")
 
     client.side_effect = respond
     original = agent_tools._result(_DIFF)
@@ -87,12 +90,44 @@ def test_diff_preview_isolated_and_preparation_without_receipt(
     assert decode_reply("git_diff", original).text == _DIFF
     assert decode_reply("git_diff", result).text.startswith(_HEADER + "\n… [truncated]")
     candidate, answer, use = records
-    preview = json.loads(client.call_args.args[0][-1].content)["candidates"]["1"]
-    assert candidate["lengths"] == [len(preview)] == [512]
+    system, user = client.call_args.args[0]
+    assert json.loads(user.content)["candidates"] == {"1": _CONTEXT[:512]}
+    assert candidate["originals"] == [_CONTEXT]
+    assert candidate["candidates"] == [_CONTEXT[:512]] and candidate["lengths"] == [512]
     assert candidate["stage"] == "g" and candidate["kind"] == "diff"
     assert answer["called"] and answer["picks"] == [] and answer["tokens"] == 15
+    assert answer["messages"] == [
+        {"role": "system", "content": system.content},
+        {"role": "user", "content": user.content},
+        {"role": "assistant", "content": " []\n"},
+    ]
+    assert answer["schema"] == client.call_args.kwargs["format"]
     assert use["decision"] == answer["decision"] == candidate["decision"]
     assert use["action"] == "prepared" and use["before"] is use["after"] is None
+
+
+def test_protected_diff_stays_out_of_selection(client: Mock, records: Records) -> None:
+    reply = agent_tools._result(_DIFF + "\n " + _SENSITIVE)
+    assert compact_reply(Path.cwd(), "git_diff", {}, reply, Mock()) is reply
+    client.assert_not_called()
+    assert records == [{"event": "skip", "stage": "g", "reason": "protected"}]
+
+
+def test_handoff_captures_ordered_originals_before_preview_filter(
+    client: Mock, records: Records
+) -> None:
+    client.return_value = _answer("[2]")
+    value = _SENSITIVE + _SECRET + "。禁止修改。"
+    after = compact_handoff({"document": {"feasibility": value}}, _RID)
+    assert json.loads(after)["document"]["feasibility"] == f"…{_SECRET}。禁止修改。"
+    candidate, answer, _ = records
+    previews = ["[redacted]", f"feasibility {_SECRET}。"]
+    assert candidate["originals"] == [f"feasibility {_SENSITIVE}", f"feasibility {_SECRET}。"]
+    assert candidate["candidates"] == previews
+    user = client.call_args.args[0][-1].content
+    assert json.loads(user)["candidates"] == {"1": previews[0], "2": previews[1]}
+    assert answer["messages"][1] == {"role": "user", "content": user}
+    assert answer["picks"] == [2]
 
 
 def test_same_reply_and_skips_never_reuse_previous_key(client: Mock, records: Records) -> None:
@@ -146,7 +181,7 @@ def test_failed_selection_never_prepares(
     client: Mock, records: Records, reply: str | None, reason: str
 ) -> None:
     if reply is None:
-        client.side_effect = TimeoutError(_SECRET)
+        client.side_effect = TimeoutError("模拟异常详情")
     else:
         client.return_value = _answer(reply)
     guard = Mock()
@@ -158,6 +193,11 @@ def test_failed_selection_never_prepares(
     assert failure["called"] and failure["status"] == "failed" and failure["reason"] == reason
     assert failure["tokens"] == (None if reply is None else 15)
     assert "picks" not in failure
+    if reply is None:
+        assert "模拟异常详情" not in str(records)
+        assert [m["role"] for m in failure["messages"]] == ["system", "user"]
+    else:
+        assert failure["messages"][-1] == {"role": "assistant", "content": reply}
 
 
 def test_guard_still_stops_before_call_or_after_selection(client: Mock, records: Records) -> None:
@@ -174,8 +214,11 @@ def test_disabled_capture_preserves_compaction(client: Mock) -> None:
         patch.object(sample_store, "open_samples") as opened,
         request_context(_RID),
         development_cli(),
-        capture_request(CaptureSettings(), _RID, resume=False, excluded=False),
+        capture_request(
+            CaptureSettings(enabled=False), _RID, resume=False, excluded=False
+        ) as scope,
     ):
+        assert scope is None
         reply = agent_tools._result(_DIFF)
         assert compact_reply(Path.cwd(), "git_diff", {}, reply, Mock()) is not reply
         assert decisions.latest("g") is None

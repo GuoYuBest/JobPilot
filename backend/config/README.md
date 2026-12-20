@@ -73,8 +73,8 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | `development.project_retrieval` | 仓库用 `gemma_code`，旧配置缺省为 `rules` | 控制[开发角色的资料排序](../../workbench/agents/README.md#工作台本地排序)。`rules` 用标题规则，`static` 用原文 BM25 和限定范围的静态定位，不调用模型。`gemma_code` 在多个候选需要筛选时使用本机 Gemma，初步定位每次调度至多一轮，可包含提词和坐标推荐。精确命中跳过初步推理。受监测的标准工具请求还默认启用[关联选材与交接补选](../../workbench/retrieval/README.md#工作台接入)、长搜索筛选及[强制精简与可信历史摘要](../../workbench/models/README.md#强制选材)。可选的 `gemma` 加本机提词及 BM25，`hybrid` 再加 BGE，`rerank` 再加交叉编码器。四种模型模式沿用 `assistance.retrieval` 的本机模型映射，仅接受 Gemma |
 | `development.codex_executable` | `"codex"` | PATH 中的可执行文件名或绝对路径，如 `C:/Program Files/Codex/codex.exe`。Windows 使用原生程序，禁止命令脚本、额外引号或参数 |
 | `development.gemma_stages` | `gemma_code` 下缺省全选 | [九项开关](settings.py)使用小写 `a` 至 `i`。显式配置必须提供九个布尔值。依次控制扩词、定位、搜索筛选、关联选取、角色选材、交接补选、工具精简、交接压缩、可信历史摘要。其他检索策略保留原行为，设置页显示全关。见[配置回归](../../tests/test_settings.py) |
-| `development.capture.enabled` | 缺省为 `false` | [本机开发样本采集](../../workbench/capture/README.md)总开关。关闭或未选择环节时不打开样本库，不影响角色或模型调用 |
-| `development.capture.stages` | 缺省全关 | 复用 `GemmaStages`，显式配置须提供小写 `a` 到 `i` 的九个布尔值，独立于 `gemma_stages` 和模型设置页 |
+| `development.capture.enabled` | 仓库和缺省均为 `true` | [本机开发样本采集](../../workbench/capture/README.md)总开关。省略 `capture` 或填 `{}` 也会开启采集。新样本在本机未加密数据库明文保存。设为 `false` 或关闭全部采集环节时不打开样本库，不影响角色或模型调用 |
+| `development.capture.stages` | 仓库和缺省均全选 | 复用 `GemmaStages`，显式配置须提供小写 `a` 到 `i` 的九个布尔值，独立于 `gemma_stages` 和模型设置页 |
 | `development.capture.retention_days` | 缺省为 `30` | 按请求的最近活动时间保留 1 至 365 天。复用严格正整数 `Count` 并限制上界。开始采集时清理到期请求，关闭采集不会自动删除历史数据。见[存储回归](../../tests/test_sample_store.py) |
 | `development.intent_model` | `null` | Codex 的最终意图分类模型，留空采用 CLI 默认值。仅在 `summary_provider` 为 `codex` 时也用于[历史摘要](../../workbench/workflow/README.md#最终输入与摘要使用记录) |
 | `development.role_model` | `null` | 角色调用模型，留空跟随 Codex 默认模型 |

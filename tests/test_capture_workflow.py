@@ -22,7 +22,7 @@ from test_development import (
 )
 
 from backend import config
-from backend.config.settings import CaptureSettings, GemmaStages
+from backend.config.settings import GemmaStages
 from workbench.agents import Role
 from workbench.agents.role_agents import invoke_role
 from workbench.capture import decisions, sample_store
@@ -43,8 +43,7 @@ cli_fixture = test_development.cli
 def samples(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_fixture: Mock) -> Path:
     path = tmp_path / "samples.db"
     settings = config.get_development_settings()
-    enabled = CaptureSettings(enabled=True, stages=GemmaStages.all_enabled())
-    monkeypatch.setattr(config, "_development", settings.model_copy(update={"capture": enabled}))
+    assert settings.capture.enabled and settings.capture.stages == GemmaStages.all_enabled()
     monkeypatch.setattr(sample_store, "_get_sample_path", lambda: path)
     monkeypatch.setattr("workbench.capture.session._revision", lambda: None)
     return path
@@ -87,6 +86,7 @@ def test_review_repair_and_role_read_coverage(samples: Path, cli_fixture: Mock) 
     assert result.status == "routed" and result.request_id and cli_fixture.call_count == 9
     assert current_read_requests() is None
     with closing(sqlite3.connect(samples)) as db:
+        metadata = json.loads(db.execute("SELECT metadata FROM runs").fetchone()[0])
         outcome = json.loads(db.execute("SELECT outcome FROM runs").fetchone()[0])
         rows = [json.loads(r[0]) for r in db.execute("SELECT record FROM records ORDER BY id")]
     assert outcome["label"] == "unverified" and outcome["status"] == "routed"
@@ -101,9 +101,16 @@ def test_review_repair_and_role_read_coverage(samples: Path, cli_fixture: Mock) 
     for row in roles:
         assert row["coverage"]["requests"] == {"partial": 1, "outside": 1}
         assert row["requests"]["tools"] == {"read_batch": 1}
-    public = json.dumps([outcome, rows], ensure_ascii=False)
-    for value in (result.request_id, "私有", "private-source", "invoice.py"):
-        assert value not in public
+    assert metadata["request_id"] == result.request_id and metadata["task"] == "私有需求"
+    assert [r["candidates"] for r in rows if r.get("stage") == "g"] == [["private-source"]] * 2
+    assert [r["message"] for r in feedback["receipts"] if r["call"] in calls] == [
+        "私有初版",
+        "私有修复",
+    ]
+    assert "invoice.py" not in str(rows)
+    log = (samples.parent / "llm.jsonl").read_text(encoding="utf8")
+    for value in ("私有初版", "私有修复", "private-source", "invoice.py"):
+        assert value not in log
     task = get_development_task(result.request_id)
     assert task and not task.delivery and not outcome["delivery"]
     receipt = DeliveryReceipt(revision=task.revision, commit_id="b" * 40, checked_ids=(1, 2))

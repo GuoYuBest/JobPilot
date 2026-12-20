@@ -11,7 +11,12 @@ from unittest.mock import patch
 import pytest
 from pydantic import ValidationError
 
-from backend.config.settings import DevelopmentSettings, GemmaStages, load_development_settings
+from backend.config.settings import (
+    DevelopmentSettings,
+    GemmaStages,
+    load_development_settings,
+    load_settings,
+)
 from workbench.capture import sample_store
 from workbench.capture.sample_store import SampleStore, open_samples
 
@@ -35,21 +40,42 @@ def _begin(
     return store.begin(alias, run, resume=resume, retention_days=1, metadata='{"version":1}')
 
 
-def test_capture_config_is_separate_and_off_by_default(
-    sample_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "capture",
+    [
+        None,
+        {},
+        {"enabled": False},
+        {"stages": GemmaStages.all_disabled().model_dump()},
+        *[
+            {
+                "enabled": True,
+                "stages": {**GemmaStages.all_disabled().model_dump(), "c": True},
+                "retention_days": days,
+            }
+            for days in (1, 365)
+        ],
+    ],
+)
+def test_capture_defaults_and_overrides_are_independent_of_inference(
+    sample_path: Path, monkeypatch: pytest.MonkeyPatch, capture: dict[str, object] | None
 ) -> None:
     config = sample_path.parent.parent / "settings.json"
     monkeypatch.setattr("backend.config.settings._DEFAULT_FILE", config)
-    config.write_text('{"development":{"enabled":true}}', encoding="utf-8")
+    development: dict[str, object] = {"enabled": True}
+    if capture is not None:
+        development["capture"] = capture
+    config.write_text(json.dumps({"development": development}), encoding="utf-8")
     settings = load_development_settings()
+    assert settings == load_settings(config).development
+    assert not settings.auto_route
     assert settings.gemma_stages == GemmaStages.all_enabled()
-    assert not settings.capture.enabled and settings.capture.retention_days == 30
-    assert settings.capture.stages == GemmaStages.all_disabled()
-    flags = {**GemmaStages.all_disabled().model_dump(), "c": True}
-    for days in (1, 365):
-        capture = {"enabled": True, "stages": flags, "retention_days": days}
-        config.write_text(json.dumps({"development": {"capture": capture}}), encoding="utf-8")
-        assert load_development_settings().capture.model_dump() == capture
+    assert settings.capture.model_dump() == {
+        "enabled": True,
+        "stages": dict.fromkeys("abcdefghi", True),
+        "retention_days": 30,
+        **(capture or {}),
+    }
     assert not sample_path.parent.exists()
 
 

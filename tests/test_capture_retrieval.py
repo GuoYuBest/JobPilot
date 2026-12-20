@@ -82,8 +82,7 @@ def events(request: pytest.FixtureRequest) -> Iterator[Events]:
         scope.begin(resume=False, chat=False, build=None)
         yield rows
         assert not scope.failed
-    for plain in (_TASK, _FILE, _OTHER, _RID, "charge", "private"):
-        assert plain not in str(rows)
+    assert all("messages" not in row for row in rows if not row.get("called"))
 
 
 @pytest.mark.parametrize("terms,action", [('["charge","Charge"]', "applied"), ("[]", "unused")])
@@ -104,6 +103,8 @@ def test_code_expansion_and_global_empty_selection(
     assert model.call_count == 2
     a, words, expansion, b, selected, decision, *skips = events
     assert a["stage"] == "a" and b["stage"] == "b"
+    assert a["subject"] == _TASK
+    assert words.get("outputs", []) == (["charge"] if action == "applied" else [])
     assert bool(words.get("outputs")) == (action == "applied")
     assert expansion["decision"] == a["decision"] and expansion["action"] == action
     assert selected["picks"] == [] and selected["status"] == "success"
@@ -189,7 +190,7 @@ def test_sensitive_role_input_skips_before_candidate_capture(events: Events, mod
         (_reply("[0]"), "range"),
         (_reply("[3]"), "range"),
         (_reply("[true]"), "schema"),
-        (_reply("[1"), "json"),
+        (_reply("  [1\r\n"), "json"),
         (_reply("[1]", stop=False), "response"),
         (RuntimeError("private"), "service"),
     ],
@@ -206,6 +207,14 @@ def test_call_failures_keep_cost_and_reason(
     assert candidate["lengths"] == [len(_FILE), len(_OTHER)]
     assert failure["decision"] == candidate["decision"] and failure["called"] is True
     assert failure["reason"] == reason and failure["status"] == "failed"
+    assert candidate["subject"] == _TASK and candidate["candidates"] == [_FILE, _OTHER]
+    messages = failure["messages"]
+    assert isinstance(messages, list) and failure["schema"] == model.call_args.kwargs["format"]
+    assert [m["content"] for m in messages[:2]] == [m.content for m in model.call_args.args[0]]
+    if isinstance(answer, AIMessage):
+        assert messages[-1] == {"role": "assistant", "content": answer.content}
+    else:
+        assert len(messages) == 2 and "private" not in str(events)
     assert failure["tokens"] == (None if reason == "service" else 24)
     assert tokens == ([] if reason == "service" else [24])
 
@@ -243,6 +252,11 @@ def test_joint_selection_requires_both_switches(events: Events, model: Mock) -> 
         return
     candidate, result = events
     assert candidate["stage"] == "de" and candidate["provided"] == [1, 3]
+    assert candidate["candidates"] == [
+        f"definition {_FILE}",
+        f"test {_OTHER}",
+        "definition private",
+    ]
     assert result["groups"] == {role.value: list(ids) for role, ids in choices.items()}
 
 

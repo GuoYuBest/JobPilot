@@ -75,7 +75,8 @@ def _read_records(path: Path) -> list[dict[str, object]]:
     db = path / "samples.db"
     with closing(sqlite3.connect(db)) as conn:
         rows = conn.execute("SELECT record FROM records ORDER BY id").fetchall()
-    assert b"private-" not in db.read_bytes() and get_request_id().encode() not in db.read_bytes()
+    assert b"private-" not in (path / "llm.jsonl").read_bytes()
+    assert b"private-error" not in db.read_bytes() and b"private-timeout" not in db.read_bytes()
     return [json.loads(row[0]) for row in rows]
 
 
@@ -89,7 +90,7 @@ def _respond(request: httpx.Request, **kwargs: object) -> httpx.Response:
             "model": _GEMMA.model,
             "done": True,
             "done_reason": "stop",
-            "message": {"role": "assistant", "content": "private-summary"},
+            "message": {"role": "assistant", "content": "  private-summary\n"},
             "prompt_eval_count": 20,
             "eval_count": 8,
         },
@@ -137,8 +138,15 @@ def test_capture_history_reuses_the_selected_version(store: ContextStore, tmp_pa
     summary = store.get_summary()
     assert summary and len(store.usages_for_summary(summary.summary_id)) == 2
     records = _read_records(tmp_path)
-    assert summary.summary_id not in str(records)
     first, result, prepared, applied, reuse, cached, *uses = records
+    assert first["subject"] == summary.summary_id
+    assert first["candidates"] == ["private-prior", "private-old"]
+    sent = json.loads(http.call_args.args[0].content)["messages"]
+    assert result["messages"] == [
+        *[{"role": m["role"], "content": m["content"]} for m in sent],
+        {"role": "assistant", "content": "  private-summary\n"},
+    ]
+    assert result["outputs"] == ["private-summary"] and "messages" not in cached
     assert first["stage"] == "i" and first["lengths"] == [13, 11]
     assert first["subject"] == reuse["subject"] and first["decision"] != reuse["decision"]
     assert result["called"] is True and result["tokens"] == 28 and result["status"] == "success"

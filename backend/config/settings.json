@@ -50,6 +50,21 @@
     "auto_route": false,
     "agent_provider": "codex",
     "project_retrieval": "gemma_code",
+    "capture": {
+      "enabled": true,
+      "stages": {
+        "a": true,
+        "b": true,
+        "c": true,
+        "d": true,
+        "e": true,
+        "f": true,
+        "g": true,
+        "h": true,
+        "i": true
+      },
+      "retention_days": 30
+    },
     "standard_tools": true,
     "codex_executable": "codex",
     "intent_model": null,

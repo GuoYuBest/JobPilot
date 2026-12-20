@@ -109,7 +109,7 @@ LangChain 的提示缓存不管理角色权限和源码变化。[工具宿主](.
 
 工作台勾选 I 且开启上下文压缩时，即使配置值为 `codex`，也只允许摘要映射指向的本机 Gemma。复用 [open_gemma_client 与 invoke_gemma](../models/gemma_client.py) 核实回环地址、模型、结束原因和用量。无可核实历史时，预算内保持原输入，超预算停止。模型配置不符、摘要失败或结果未知时停止，不切换到 Codex。短历史加上摘要标识可能反而变长。
 
-在允许[本机采集](../capture/decisions.py)的请求中，I 按实际分段登记历史的有序指纹和长度。通过模型、正文和分段上限校验后登记输出指纹。版本编号也只留本次运行内的指纹。整版复用单列 `called=false` 和 `reused`，无历史记 `no_history`，无法绑定会话记 `scope`。采集库不写原文、摘要正文或提示词。
+在允许[本机采集](../capture/decisions.py)的请求中，I 按实际分段保存历史原文、版本编号、送模 XML 消息和实际答复原文。通过模型、正文和分段上限校验后另记接受的摘要。整版复用单列 `called=false` 和 `reused`，无历史记 `no_history`，无法绑定会话记 `scope`。复用时记录已存摘要，不重复生成调用消息。
 
 LangChain 中间件和回调无法核实最终选用版本及下游使用记录。复用 `PreparedContext` 对应的版本和 `ContextStore.record_usage`，最终版装入 XML 后各段记 `prepared`，首段附原输入及压缩后含契约的估算 Token，均在选配源码材料前计算。父版用于生成下一版或最终版供分类、角色使用，均须使用记录写入成功后才记 `applied`。它只证明该调用取得确认答复，任务验收和执行结果须另查。见[分段、复用及失败回归](../../tests/test_capture_history.py)。
 

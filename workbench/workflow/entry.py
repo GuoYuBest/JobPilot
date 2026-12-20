@@ -210,6 +210,7 @@ def _dispatch_request(
             resume=bool(session and session.task.revision),
             chat=chat is not None,
             build=development_build_id(),
+            task=current_text,
         )
     retrieval = settings.project_retrieval if is_request_tracked(request_id) else "rules"
     root = evaluation_root()

@@ -125,5 +125,11 @@ def pytest_configure(config: pytest.Config) -> None:
     if not explicit:
         patch.setattr(config.option, "basetemp", str(location / "pytest"))
     patch.setattr(tempfile, "tempdir", str(location))
+    # 恢复、取消、确认也可能检查样本库。独立的 pytest 小项目不加载工作台。
+    if (root / "workbench/capture/sample_store.py").is_file():
+        patch.setattr(
+            "workbench.capture.sample_store._get_sample_path",
+            lambda: location / "capture" / "samples.sqlite3",
+        )
     for name in ("TEMP", "TMP", "TMPDIR"):
         patch.setenv(name, str(location))

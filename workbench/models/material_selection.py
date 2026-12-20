@@ -81,7 +81,7 @@ def select_material(
     ok = False
     try:
         stage: decisions.Stage = "h" if kind == "handoff" else "g"
-        with decisions.decision(stage, previews, kind=kind) as trace:
+        with decisions.decision(stage, previews, kind=kind, originals=parts) as trace:
             answer = decisions.isolated(
                 _invoke_gemma, _PROMPT, text, _IDS.json_schema(), usage.append
             )

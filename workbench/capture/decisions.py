@@ -1,6 +1,5 @@
-"""按调用保存有序引用。隔离的模型上下文仅接收无正文的进度信号。"""
+"""仅为获准采集的决策保留原文。模型上下文不能访问样本库或请求会话。"""
 
-import hashlib
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -10,6 +9,7 @@ from time import perf_counter
 from typing import Final, Literal, get_args
 from uuid import uuid4
 
+from langchain_core.messages import AIMessage, BaseMessage, convert_to_openai_messages
 from pydantic import ValidationError
 
 from backend.config import get_assist_llm
@@ -32,11 +32,14 @@ type Groups = Mapping[Role, Sequence[int]]
 NO_OPTIONS: Final[Skip] = "no_candidates"
 
 
-@dataclass
+@dataclass(repr=False)
 class _Progress:
     invoked: bool = False
     reason: Reason = "preflight"
     tokens: int | None = None
+    messages: list[dict[str, str]] = field(default_factory=list)
+    schema: dict[str, object] | None = None
+    incomplete: bool = False
 
 
 _progress = ContextVar[_Progress | None]("gemma_progress", default=None)
@@ -51,10 +54,32 @@ def isolated[**P, T](fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T
     return ctx.run(fn, *args, **kwargs)
 
 
-def invoking() -> None:
+def invoking(
+    messages: list[BaseMessage] | None = None, schema: dict[str, object] | None = None
+) -> None:
     if progress := _progress.get():
         progress.invoked = True
         progress.reason = "service"
+        if messages is not None:
+            try:
+                # 白名单只保留实际文本及角色，不转存调用元数据、参数或凭据。
+                for message in convert_to_openai_messages(messages):
+                    if not isinstance(message["content"], str):
+                        raise ValueError("需要文本消息")
+                    progress.messages.append(
+                        {"role": message["role"], "content": message["content"]}
+                    )
+                progress.schema = schema
+            except Exception:
+                progress.incomplete = True
+
+
+def received(result: object) -> None:
+    """在解析、校验和去除首尾空白之前保存实际文本，异常消息不当作答复。"""
+    if progress := _progress.get():
+        progress.reason = "response"
+        if isinstance(result, AIMessage) and isinstance(result.content, str):
+            progress.messages.append({"role": "assistant", "content": result.content})
 
 
 def check(reason: Reason, *, tokens: int | None = None) -> None:
@@ -62,10 +87,6 @@ def check(reason: Reason, *, tokens: int | None = None) -> None:
         progress.reason = reason
         if type(tokens) is int and tokens >= 0:
             progress.tokens = tokens
-
-
-def _ref(scope: CaptureSession, text: str) -> str:
-    return hashlib.blake2b(text.encode(), key=bytes.fromhex(scope.run), digest_size=16).hexdigest()
 
 
 def _enabled(stage: Stage) -> CaptureSession | None:
@@ -82,7 +103,7 @@ def _enabled(stage: Stage) -> CaptureSession | None:
 def _actor() -> dict[str, str]:
     call = current_call()
     if call and isinstance(call[0], Role):
-        return {"role": call[0].value, "call": alias(call[1])}
+        return {"role": call[0].value, "call": alias(call[1]), "agent_call_id": call[1]}
     return {}
 
 
@@ -92,7 +113,7 @@ def _ids(values: Sequence[int]) -> list[int]:
     return list(values)
 
 
-@dataclass
+@dataclass(repr=False)
 class Decision:
     key: str | None = None
     progress: _Progress = field(default_factory=_Progress)
@@ -114,7 +135,7 @@ class Decision:
                     role.value: _ids(ids) for role, ids in groups.items() if isinstance(role, Role)
                 }
             if outputs:
-                self.selected["outputs"] = [_ref(scope, v) for v in outputs]
+                self.selected["outputs"] = list(outputs)
                 self.selected["output_lengths"] = [len(v) for v in outputs]
         except Exception:
             scope.warn()
@@ -125,6 +146,9 @@ def _finish(
 ) -> None:
     try:
         progress = item.progress
+        if progress.incomplete:
+            scope.warn()
+            return
         reason = progress.reason
         if isinstance(error, ValidationError) and reason == "schema":
             kinds = {e["type"] for e in error.errors(include_input=False, include_context=False)}
@@ -147,6 +171,11 @@ def _finish(
                     else "unknown",
                     "elapsed_ms": round((perf_counter() - start) * 1000),
                     "tokens": progress.tokens,
+                    **(
+                        {"messages": progress.messages, "schema": progress.schema}
+                        if progress.messages
+                        else {}
+                    ),
                     **(item.selected if success and item.selected else {}),
                 }
             )
@@ -163,6 +192,7 @@ def decision(
     subject: str = "",
     kind: Kind | None = None,
     provided: Sequence[int] = (),
+    originals: Sequence[str] | None = None,
 ) -> Iterator[Decision]:
     item = Decision()
     scope = _enabled(stage)
@@ -180,8 +210,9 @@ def decision(
                     "stage": stage,
                     "model": model,
                     "kind": kind if kind in get_args(Kind.__value__) else None,
-                    "subject": _ref(scope, subject) if subject else None,
-                    "candidates": [_ref(scope, value) for value in candidates],
+                    "subject": subject or None,
+                    "candidates": list(candidates),
+                    **({"originals": list(originals)} if originals is not None else {}),
                     "lengths": [len(value) for value in candidates],
                     **({"provided": _ids(provided)} if provided else {}),
                     "label": "unverified",

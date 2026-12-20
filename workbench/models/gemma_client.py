@@ -78,7 +78,7 @@ def _request_gemma(
     output_limit: int,
 ) -> AIMessage:
     with tracing_context(enabled=False):
-        decisions.invoking()
+        decisions.invoking(messages, schema)
         result = client.invoke(
             messages,
             config={"callbacks": []},
@@ -87,7 +87,7 @@ def _request_gemma(
             format=schema,
             options={"num_ctx": num_ctx, "num_predict": output_limit, "temperature": 0},
         )
-        decisions.check("response")
+        decisions.received(result)
         return result
 
 

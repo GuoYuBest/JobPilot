@@ -1,4 +1,4 @@
-"""用虚构的多轮开发快照核对回执归属和隐私边界。"""
+"""用虚构的多轮开发快照核对回执原文和证据归属。"""
 
 import json
 
@@ -7,6 +7,7 @@ from test_development import (
     _AUDIT,
     _BACKEND_TASK,
     _DOCUMENT,
+    _LOCATION,
     _PASSED,
     _completed,
     _decision,
@@ -72,7 +73,9 @@ def completed_state() -> TaskState:
     backend = Role.BACKEND_DEVELOPER
     plan = _development_plan(_BACKEND_TASK, {**_BACKEND_TASK, "title": "配置", "dependsOn": [1]})
     dev = ExecutionReport.model_validate_json(_completed("private-dev", root_cause=None))
-    fix = ExecutionReport.model_validate_json(_completed("private-fix", root_cause="private-cause"))
+    fix = ExecutionReport.model_validate_json(
+        _completed("private-fix", root_cause="private-cause", locations=[_LOCATION])
+    )
     passed = IndependentTestReport.model_validate_json(_PASSED)
     return TaskState(
         status="completed",
@@ -118,15 +121,28 @@ def test_feedback_links_only_the_affected_development_calls(completed_state: Tas
     receipts, fixes = data["receipts"], data["corrections"]
     assert isinstance(receipts, list) and isinstance(fixes, list)
     assert [row["call"] for row in receipts] == [alias(_call(i)) for i in range(3, 13)]
+    assert [row["agent_call_id"] for row in receipts] == [_call(i) for i in range(3, 13)]
+    assert [row["message"] for row in receipts] == [
+        report.message for _, report in completed_state.saved_reports()
+    ]
     assert [row["round"] for row in receipts] == [0, 0, 0, 1, 1, 1, 2, 2, 2, 2]
     assert receipts[0]["read_quality"]["truncated"] == 1
-    assert receipts[0]["proof"]["changed_paths"] == [
-        alias(f"{_call(3)}:path:backend/private_change_3.py")
-    ]
+    assert receipts[0]["proof"]["changed_paths"] == ["backend/private_change_3.py"]
+    assert receipts[0]["proof"]["verified_targets"] == ["tests/test_private_self.py"]
+    assert receipts[0]["handoff"]["root_cause"] is None
+    assert receipts[2]["defects"] == json.loads(_defects(2))["defects"]
+    assert receipts[5]["defects"] == json.loads(_defects(2, 1, 2, review=True))["defects"]
     assert not receipts[2]["passed"] and receipts[2]["proof"]["has_test_failure"]
     assert receipts[-2]["passed"] and receipts[-2]["proof"]["tests_passed"] == 4
     assert receipts[-1]["review"] == "completed" and receipts[-1]["proof"]["review_complete"]
     assert all(receipts[i]["has_root_cause"] for i in (3, 6, 7))
+    assert receipts[3]["handoff"] == {
+        "change": "按城市筛选并保持接口兼容",
+        "verification": "模拟城市和无匹配用例通过",
+        "passed": True,
+        "root_cause": "private-cause",
+        "locations": [_LOCATION],
+    }
     assert len(fixes) == 3
     for fix, (task, first, previous, finding, repair, count) in zip(
         fixes, [(2, 4, 4, 5, 6, 1), (1, 3, 3, 8, 9, 1), (2, 4, 6, 8, 10, 2)], strict=True
@@ -141,8 +157,8 @@ def test_feedback_links_only_the_affected_development_calls(completed_state: Tas
             d for d in receipts[finding - 3]["defects"] if d["task_id"] == task
         ]
     payload = json.dumps(data, ensure_ascii=False)
-    assert "private" not in payload and "测试通过" not in payload and "按城市" not in payload
-    assert not any(_call(i) in payload for i in range(1, 13))
+    assert "private-model" not in payload and "reuse_review" not in payload
+    assert _call(1) not in payload and _call(2) not in payload
 
 
 def test_resume_does_not_duplicate_prior_receipts(completed_state: TaskState) -> None:
@@ -167,8 +183,22 @@ def test_missing_calls_never_borrow_an_earlier_fix(completed_state: TaskState) -
     assert not data["receipts_matched"]
     rows = data["receipts"]
     assert isinstance(rows, list) and rows[3]["proof"]["changed_paths"] is None
+    assert rows[3]["proof"]["verified_targets"] is None
+    assert rows[3]["call"] is None and rows[3]["agent_call_id"] is None
+    assert rows[3]["message"] is None and rows[3]["handoff"] is None
     fixes = data["corrections"]
     assert isinstance(fixes, list) and [fix["task_id"] for fix in fixes] == [1]
+
+
+def test_missing_finding_call_keeps_only_task_references(completed_state: TaskState) -> None:
+    runs = list(completed_state.dispatch_runs)
+    runs[7] = runs[7].model_copy(update={"agent_call_id": None})
+    state = completed_state.model_copy(update={"dispatch_runs": tuple(runs)})
+    data = project_feedback(state, start=7)
+    rows = data["receipts"]
+    assert isinstance(rows, list) and rows[0]["message"] is None
+    assert rows[0]["defects"] == [{"task_id": n} for n in (2, 1, 2)]
+    assert not data["receipts_matched"] and data["corrections"] == []
 
 
 def test_blocked_repair_has_no_root_cause_or_success_label(completed_state: TaskState) -> None:
@@ -188,6 +218,7 @@ def test_blocked_repair_has_no_root_cause_or_success_label(completed_state: Task
     rows = data["receipts"]
     assert isinstance(rows, list) and len(rows) == 1
     assert rows[0]["status"] == "blocked" and rows[0]["has_root_cause"] is False
+    assert rows[0]["message"] == "private" and rows[0]["handoff"] is None
 
 
 @pytest.mark.parametrize(

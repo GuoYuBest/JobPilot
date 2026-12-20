@@ -8,7 +8,7 @@
 
 ## 真实请求的 A–F 采集
 
-仅在[本机采集会话](../capture/session.py)允许时记录。[检索模型](../models/query_features.py)复用 LangChain 消息、Ollama 的 AIMessage 用量、原有计量与严格校验。[采集接口](../capture/decisions.py)按请求内指纹保留任务、候选顺序及有效输出，模型调用上下文仅透传调用状态和用量。LangChain 的模型和检索回调无法核实快照、缓存、角色选材或工具交付，因此采用情况由对应宿主记录。
+仅在[本机采集会话](../capture/session.py)允许时记录。[检索模型](../models/query_features.py)复用 LangChain 消息、Ollama 的 AIMessage 用量、原有计量与严格校验。[采集接口](../capture/decisions.py)按序保留任务与候选原文、送模消息、实际文本答复以及校验通过的结果。LangChain 的模型和检索回调无法核实快照、缓存、角色选材或工具交付，因此采用情况由对应宿主记录。
 
 - A 只跟踪[代码扩词](retriever.py)，扩展词确实用于再次检索时记为采用。旧版文档提词不计入。B 的[点名文件](code_search.py)空选沿用静态结果，全库主定义空选则保留空结果。同名建议须由宿主核准，快照变化后丢弃的结果不计采用。
 - C 仅在[搜索宿主](../tools/search_delivery.py)复核守卫并替换回执后记为采用，CLI 签收和同参重查另计。

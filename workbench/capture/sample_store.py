@@ -118,10 +118,12 @@ class SampleStore:
         _check_id(run)
         with _lock:
             with self._transaction() as db:
+                first_run = "SELECT 1 FROM runs WHERE alias = ? AND resume = 0"
+                # 无关的历史任务不触发清理。已登记的请求须在清理后再次确认未到期。
+                if resume and not db.execute(first_run, (alias,)).fetchone():
+                    return False
                 self._prune(db, retention_days)
-                original = db.execute(
-                    "SELECT 1 FROM runs WHERE alias = ? AND resume = 0", (alias,)
-                ).fetchone()
+                original = db.execute(first_run, (alias,)).fetchone()
                 if bool(original) != resume:
                     return False
                 now = time()

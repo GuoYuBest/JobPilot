@@ -21,26 +21,14 @@ def _project_proof(run: DispatchRun) -> dict[str, object] | None:
         "changes": proof.changes,
         "diff_read": proof.diff_read,
         "review_complete": proof.review_complete,
-        "changed_paths": [alias(f"{run.agent_call_id}:path:{p}") for p in proof.changed_paths]
-        if run.agent_call_id
-        else None,
-        "verified_targets": [alias(f"{run.agent_call_id}:path:{p}") for p in proof.verified_targets]
-        if run.agent_call_id
-        else None,
+        "changed_paths": list(proof.changed_paths) if run.agent_call_id else None,
+        "verified_targets": list(proof.verified_targets) if run.agent_call_id else None,
     }
 
 
 def _project_defects(run: DispatchRun, report: ReviewReport) -> list[dict[str, object]]:
-    if not run.agent_call_id:
-        return [{"task_id": defect.task_id} for defect in report.defects]
-    return [
-        {
-            "task_id": defect.task_id,
-            "problem": alias(f"{run.agent_call_id}:problem:{defect.problem}"),
-            "evidence": alias(f"{run.agent_call_id}:evidence:{defect.evidence}"),
-        }
-        for defect in report.defects
-    ]
+    fields = {"task_id", "problem", "evidence"} if run.agent_call_id else {"task_id"}
+    return [defect.model_dump(include=fields) for defect in report.defects]
 
 
 def _project_receipt(
@@ -48,11 +36,13 @@ def _project_receipt(
 ) -> dict[str, object]:
     receipt: dict[str, object] = {
         "call": call,
+        "agent_call_id": run.agent_call_id,
         "task_id": run.task_id,
         "role": run.role.value,
         "phase": run.phase,
         "round": cycle,
         "status": report.status,
+        "message": report.message if run.agent_call_id else None,
         "proof": _project_proof(run),
         "eligible_reads": run.eligible_reads,
         "reused_reads": run.reused_reads,
@@ -70,6 +60,9 @@ def _project_receipt(
     elif isinstance(report, ReviewReport):
         receipt["review"] = report.status
     else:
+        receipt["handoff"] = (
+            report.handoff.model_dump(mode="json") if run.agent_call_id and report.handoff else None
+        )
         if report.handoff:
             receipt["self_check_passed"] = report.handoff.passed
         if run.phase == "repair":

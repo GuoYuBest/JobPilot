@@ -272,8 +272,8 @@ class GemmaStages(_Section):
 class CaptureSettings(_Section):
     """仅控制开发样本的本地采集与保留，不改变辅助任务开关。"""
 
-    enabled: StrictBool = False
-    stages: GemmaStages = Field(default_factory=GemmaStages.all_disabled)
+    enabled: StrictBool = True
+    stages: GemmaStages = Field(default_factory=GemmaStages.all_enabled)
     retention_days: Annotated[Count, Field(le=365)] = 30
 
 

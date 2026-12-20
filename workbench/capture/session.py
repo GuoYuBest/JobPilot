@@ -78,12 +78,18 @@ class CaptureSession:
         # 只标记隔离状态，等原请求的结束事件及监测检查完成后再告警。
         self.failed = True
 
-    def begin(self, *, resume: bool, chat: bool, build: str | None) -> None:
+    def begin(
+        self, *, resume: bool, chat: bool, build: str | None, task: str | None = None
+    ) -> None:
         try:
+            if resume and not sample_store._get_sample_path().exists():
+                return
             store = self.resources.enter_context(sample_store.open_samples())
             metadata = json.dumps(
                 {
-                    "version": 1,
+                    "version": 2,
+                    "request_id": self.request_id,
+                    "task": task,
                     "source": "resume" if resume else "chat" if chat else "manual",
                     "build": build if build and re.fullmatch("[a-f0-9]{16}", build) else None,
                     "revision": _revision(),
