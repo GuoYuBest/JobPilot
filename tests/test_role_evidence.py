@@ -19,7 +19,7 @@ from workbench.context.context_compression import (
     fit_role_material,
 )
 from workbench.context.project_context import ProjectContext
-from workbench.context.source_context import build_source_context
+from workbench.context.source_context import build_source_context, render_role_evidence
 from workbench.evaluation import swe_compare, swe_eval, swe_trial, trial_metrics
 from workbench.evaluation.swe_dataset import TASKS
 from workbench.logger import retrieval_metrics
@@ -205,6 +205,53 @@ def test_exclusive_reserves_short_case_and_bound_call_with_long_primary(tmp_path
     assert (case.name, case.start, case.end, "full") in entries
     assert "11:     assert Invoice()" in text
     assert "代码1未完整展示" in text
+
+
+def test_long_case_preserves_assertions_and_bound_call_without_leaking_strings() -> None:
+    primary = Symbol(_LOAD, 1, 1, "def load(): pass", "")
+    lines = [
+        "def test_load():",
+        "    assert before.valid",
+        '    assert before.note == "private"',
+        *(["    prepare()"] * 26),
+        "    record = load()",
+        *(["    followup()"] * 24),
+        "    assert record.valid",
+    ]
+    case = Symbol(
+        "tests/test_archive.py:test_load",
+        1,
+        len(lines),
+        "\n".join(lines),
+        "",
+        call_lines=((_LOAD, 30),),
+    )
+    source = SourceEvidence(excerpts=(primary, case))
+    text = render_role_evidence(source, "test", Role.TEST_ENGINEER, hints={}, rows={}, limit=600)
+    assert len(text) <= 600 and "private" not in text
+    assert "2:     assert before.valid" in text and "55:     assert record.valid" in text
+    assert "省略 L3-29\n30:     record = load()" in text and "省略 L31-54" in text
+    changed = render_role_evidence(
+        source, "test", Role.TEST_ENGINEER, hints={case.name: (43, "")}, rows={}, limit=600
+    )
+    assert "43:     followup()" in changed and "private" not in changed
+
+
+def test_review_includes_safe_guard_before_call_and_preserves_call_on_overflow() -> None:
+    primary = Symbol(_LOAD, 1, 1, "def load(): pass", "")
+    for condition in ("ready", "ready" * 100, '"hidden"'):
+        code = "def save():\n" + "    prepare()\n" * 40 + f"    if {condition}:\n        load()"
+        caller = Symbol(_SAVE, 1, 43, code, "", call_lines=((_LOAD, 43),))
+        text = render_role_evidence(
+            SourceEvidence(excerpts=(primary, caller)),
+            "review",
+            Role.CODE_REVIEWER,
+            hints={},
+            rows={},
+            limit=520,
+        )
+        assert len(text) <= 520 and "43:         load()" in text and "hidden" not in text
+        assert ("42:     if ready:" in text) == (condition == "ready")
 
 
 def test_verified_planning_handoff_is_visible_and_readable(

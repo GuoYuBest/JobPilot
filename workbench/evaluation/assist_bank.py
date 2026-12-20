@@ -105,7 +105,13 @@ def _assemble(sources: dict[str, str]) -> tuple[dict[str, Item], set[str]]:
     }
     original = retrieval_eval.validate_cases(_read("retrieval-cases.json"), index.symbols)
     retrieval = {c.id: c for c in original}
-    queries = _load("assist-queries.json", TypeAdapter(list[Case]), _ids("T", 19))
+    # 合卷使用路由的直接调用坐标。独立检索卷保留旧题面指纹供历史排名回读。
+    additions = retrieval_eval.validate_cases(_read("assist-queries.json"), index.symbols)
+    revised = {c.id: c for c in additions}
+    if revised.keys() != {*_ids("T", 19), "R01", "R03"}:
+        raise ValueError("辅助检索题号不全或出现未知题号")
+    retrieval.update({key: revised[key] for key in ("R01", "R03")})
+    queries = [revised[key] for key in _ids("T", 19)]
     if any(
         len(c.expected) != 1
         or c.expected[0] not in index.local_python

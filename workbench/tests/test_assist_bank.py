@@ -9,9 +9,10 @@ from pydantic import TypeAdapter
 from workbench.evaluation import assist_bank as bank
 from workbench.evaluation.assist_bank import HandoffCase
 from workbench.evaluation.assist_search import SearchCase
-from workbench.evaluation.evidence_eval import EvidenceCase
+from workbench.evaluation.evidence_eval import EvidenceCase, _delivered
 from workbench.evaluation.evidence_report import case_ids
-from workbench.evaluation.retrieval_eval import Case
+from workbench.evaluation.retrieval_eval import Case, score_case
+from workbench.retrieval import CodeRetriever, RetrievalRequest
 from workbench.retrieval.index import SourceIndex
 from workbench.tools.retrieval_scope import load_sources
 
@@ -46,6 +47,29 @@ def test_stable_groups_and_role_pairs() -> None:
         1: 6,
         2: 2,
     }
+
+
+def test_diagnostic_targets_are_reachable_without_model_answers() -> None:
+    sources = load_sources(bank._ROOT, include_frontend=False)
+    cases, _ = bank._assemble(sources)
+    engine = CodeRetriever(sources)
+    for key in ("D01", "D03"):
+        query = cases[key]
+        assert isinstance(query, Case) and query.caller
+        result = engine.retrieve(
+            RetrievalRequest(
+                task=query.question, role="backend_developer", scope=tuple(sources), max_results=10
+            )
+        )
+        counts = score_case(query, result, engine._index.symbols)
+        assert counts["exact"] == counts["caller_hits"] == counts["test_hits"] == 1
+        factory = query.model_copy(update={"caller": query.caller.rsplit(".", 1)[0]})
+        assert not score_case(factory, result, engine._index.symbols)["caller_hits"]
+    for key in ("D08", "D22", "E03", "E04"):
+        item = cases[key]
+        assert isinstance(item, EvidenceCase) and item.related
+        chosen = [item.primary, item.related]
+        assert _delivered(item, chosen, engine._index, sources), key
 
 
 def test_conflicting_labels_and_repeated_prompts() -> None:

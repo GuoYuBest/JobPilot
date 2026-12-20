@@ -27,7 +27,10 @@ def normalized(value: str) -> str:
 
 class _Record(BaseModel):
     model_config = ConfigDict(
-        strict=True, extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True
+        strict=True,
+        extra="forbid",
+        str_strip_whitespace=True,
+        hide_input_in_errors=True,
     )
 
 

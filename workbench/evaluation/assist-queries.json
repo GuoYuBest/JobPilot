@@ -150,5 +150,21 @@
       "workbench/evaluation/quiz_models.py:initial_library"
     ],
     "reason": "首次建库时组合任务集和开发复盘问答。"
+  },
+  {
+    "id": "R01",
+    "question": "定位 read_question_bank，并找出监测台接口的直接调用方和覆盖题库缺失的测试。",
+    "expected": ["workbench/evaluation/question_bank.py:read_question_bank"],
+    "reason": "路由处理函数直接读取题库，外层应用工厂只负责注册。",
+    "caller": "workbench/monitor/backend/monitor_api.py:create_app.get_question_bank",
+    "test": "tests/test_question_bank.py:test_missing_empty_damaged_and_access_control"
+  },
+  {
+    "id": "R03",
+    "question": "查找 get_assist_models、使用它的辅助接口以及只读取本机配置的测试。",
+    "expected": ["workbench/monitor/assistance.py:get_assist_models"],
+    "reason": "辅助型号路由直接读取配置，外层路由工厂只负责注册。",
+    "caller": "workbench/monitor/backend/assist_api.py:create_assist_router.models",
+    "test": "tests/test_assistance.py:test_repository_assistance_is_local"
   }
 ]

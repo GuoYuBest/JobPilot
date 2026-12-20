@@ -280,6 +280,7 @@ def _excerpt(
     complete_limit: int,
     allow_blank_lines: bool = False,
     allow_config_hint: bool = False,
+    role: Role | None = None,
 ) -> tuple[str, bool]:
     """先辨认完整词法单元，再整行选取，避免泄漏多行字符串的一部分。"""
     omitted: set[int] = set()
@@ -332,16 +333,33 @@ def _excerpt(
             anchor = None
     # 长定义保留签名和变化前的少量邻行，避免前缀耗尽额度。
     window = symbol.start
+    assertions: set[int] = set()
     if len(symbol.code) + len(lines) * (len(str(symbol.end)) + 3) > remaining:
         if focus:
             window = max(symbol.start, focus - 3)
         elif anchor:
-            window = anchor
+            # 审查时带上调用前的条件。用例可能先断言再直接调用，也可能在调用后才断言。
+            window = anchor - 1 if role is Role.CODE_REVIEWER else anchor
+            if (
+                role is Role.TEST_ENGINEER
+                and _is_test(symbol.name.partition(":")[0])
+                and is_test_case(symbol)
+            ):
+                assertions = {
+                    symbol.start + i - 1
+                    for i, row_text in enumerate(lines, 1)
+                    if i not in omitted
+                    and row_text.lstrip().startswith("assert ")
+                    and redact_source(row_text) == row_text
+                }
         elif occurrence:
             window = occurrence
+    last_assertion = max(assertions, default=0)
     for offset, line in enumerate(lines, 1):
         number = symbol.start + offset - 1
-        if symbol.start < number < window:
+        if symbol.start < number < window and number not in assertions:
+            continue
+        if anchor and anchor < number < last_assertion and number not in assertions:
             continue
         if offset in omitted or not line.strip() or redact_source(line) != line:
             continue
@@ -548,6 +566,7 @@ def render_role_evidence(
                 complete_limit=cap,
                 allow_blank_lines=True,
                 allow_config_hint=True,
+                role=role,
             )
             if excerpt:
                 if size > room:

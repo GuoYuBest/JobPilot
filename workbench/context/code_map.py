@@ -72,7 +72,7 @@ def select_handoff_evidence(
     if not 1 <= len(candidates) <= 8 or len(task) > 4096:
         raise ValueError("交接补选输入无效")
     ids = select_candidates(
-        task, _build_evidence_cards(task, candidates), record_tokens=record_tokens
+        task, _build_evidence_cards(task, candidates), for_handoff=True, record_tokens=record_tokens
     )
     return tuple(candidates[i - 1].name for i in ids)
 

@@ -38,6 +38,9 @@ def test_evaluate_relations_and_empty() -> None:
 
 
 def test_evaluation_rejects_invalid_gold() -> None:
+    duplicate = json.dumps([_CASE]).replace('"id":', '"id": "T01", "id":')
+    with pytest.raises(ValueError):
+        validate_cases(duplicate.encode(), _SYMBOLS)
     for rows in (
         [],
         [_CASE, _CASE],

@@ -16,6 +16,7 @@ from workbench.evaluation.code_cases import Search
 from workbench.evaluation.code_eval import _summary
 from workbench.logger.event_labels import is_model_label
 from workbench.models.codex_workspace import configured_codex_model
+from workbench.monitor.backend.json_body import parse_unique_json
 from workbench.retrieval import CodeRetriever, RetrievalRequest, RetrievalResult
 from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.index import SourceIndex, _is_test
@@ -34,7 +35,7 @@ class Case(Search):
 
 def validate_cases(raw: bytes, symbols: dict[str, Symbol]) -> list[Case]:
     """只在判分端读取答案，按同一快照检查符号和一跳关系是否仍有效。"""
-    cases = TypeAdapter(list[Case]).validate_json(raw)
+    cases = TypeAdapter(list[Case]).validate_python(parse_unique_json(raw.decode("utf-8")))
     if not cases or len({c.id for c in cases}) != len(cases):
         raise ValueError("题库为空或题号重复")
     for c in cases:

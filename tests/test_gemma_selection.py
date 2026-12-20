@@ -320,7 +320,8 @@ def test_handoff_sends_only_cards_and_preserves_order(monkeypatch: pytest.Monkey
         result = select_handoff_evidence(_TASK, _SYMBOLS[:3])
     assert result == (f"{_FILE}:save", f"{_FILE}:Invoice.check")
     system, data = invoke.call_args.args[0]
-    assert system == query_features._SELECTION_PROMPT.format_messages(text="")[0]
+    assert system == query_features._HANDOFF_PROMPT.format_messages(text="")[0]
+    assert "handoff" in system.text and _TASK not in system.text
     assert json.loads(data.text) == {
         "task": _TASK,
         "candidates": [

@@ -25,7 +25,7 @@
   },
   {
     "id": "B16",
-    "task": "在 workbench/tools/tool_cache.py 中，定位 read_stats 的返回模型，规划展示缓存部分命中次数时核实默认值。",
+    "task": "在 workbench/tools/tool_cache.py 中，先定位读取缓存统计的函数 read_stats，再沿返回类型核实部分命中次数字段的默认值，供规划展示使用。",
     "role": "planning",
     "primary": "workbench/tools/tool_cache.py:read_stats",
     "related": "workbench/tools/tool_cache.py:ReadStats",

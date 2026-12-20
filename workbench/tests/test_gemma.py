@@ -118,11 +118,50 @@ def test_definition_selection_isolates_task_and_keeps_valid_picks(
     assert payload["task"] == task
     cards = [row["symbol"] for row in payload["candidates"]]
     assert len(cards) == 3
-    # 用相同任务和候选走默认选择和长搜索回执，只有主定义走专用系统提示。
+    # 相同资料在不同用途下只改变系统提示，任务和卡片不变。
     GemmaSession().select(task, cards)
     query_features.select_candidates(task, cards, for_search=True)
     general, search = (call.args[0] for call in client.invoke.call_args_list[-2:])
-    assert general == search and general[1] == data and general[0].text != system.text
+    assert general[1] == search[1] == data
+    assert len({general[0].text, search[0].text, system.text}) == 3
+    assert "code search" in search[0].text and "主定义" in system.text
+
+
+def test_conflicting_selection_purposes_do_not_call_model(client: Mock) -> None:
+    with pytest.raises(ValueError, match="用途冲突"):
+        query_features.select_candidates(_TASK, ["Run"], for_search=True, for_handoff=True)
+    client.invoke.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("task", "cards", "named"),
+    [
+        ("找出 Cart.save，并核对条件", ["a.py:Cart.save ()", "a.py:save ()"], True),
+        ("找出 Cart.save_all", ["a.py:Cart.save ()"], False),
+        ("找出 Cart.save", ["a.py:Cart.save ()", "b.py:Cart.save ()"], False),
+        ("定位 Cart.save 和 Cart.load", ["a.py:Cart.save ()", "a.py:Cart.load ()"], False),
+    ],
+)
+def test_named_primary_preserves_candidate_scope(
+    client: Mock, task: str, cards: list[str], named: bool
+) -> None:
+    client.invoke.return_value = _reply("[1]")
+    assert GemmaSession().select(task, cards, for_definitions=True) == (1,)
+    system, data = client.invoke.call_args.args[0]
+    prompt = query_features._NAMED_PROMPT if named else query_features._DEFINITION_PROMPT
+    assert system == prompt.format_messages(text="")[0]
+    assert task not in system.text and json.loads(data.text)["task"] == task
+
+
+def test_parallel_search_keeps_multiple_targets(client: Mock) -> None:
+    client.invoke.return_value = _reply("[2,1]")
+    task = "查找保存函数和导出接口"
+    cards = ["a.py 命中 L2", "b.py 命中 L5"]
+    assert query_features.select_candidates(task, cards, for_search=True) == (2, 1)
+    system, data = client.invoke.call_args.args[0]
+    assert system == query_features._SELECTION_PROMPT.format_messages(text="")[0]
+    assert json.loads(data.text)["task"] == task
+    client.invoke.assert_called_once()
 
 
 @pytest.mark.parametrize("failure", [_reply("[1,4]"), _reply("[1,1]"), TimeoutError()])
