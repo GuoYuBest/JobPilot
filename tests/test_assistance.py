@@ -31,7 +31,7 @@ def models(monkeypatch: pytest.MonkeyPatch) -> Settings:
 
 def test_repository_assistance_is_local() -> None:
     with patch("workbench.monitor.assistance.open_llm") as open_model:
-        tuned = "gemma4:12b-qlora-v1"
+        tuned = "gemma4:12b-qlora-v3"
         preferences = config.read_model_preferences()
         assert preferences.assistant_model == tuned
         assert preferences.retrieval_override is None and preferences.summary_override is None

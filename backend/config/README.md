@@ -43,7 +43,7 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 
 [系统设置](http://127.0.0.1:8765/#settings)可以选择主 Agent 和默认辅助模型。辅助任务优先使用各自的覆盖值，另依次取 `assistance.default_model` 和 `llm.model`。例如设置 `assistance.summary` 只覆盖摘要。主 Agent 的本机 Gemma 和答题评测仍读取 `llm.model`，不受辅助模型选择影响。
 
-仓库将 `assistance.default_model` 设为本机微调版 `gemma4:12b-qlora-v1`。六类 Web 辅助任务和已勾选的 A–I 环节默认使用此模型。要切回原版，在系统设置的「辅助模型」中选择 `gemma4:12b` 并保存。新请求随即生效，单独指定的型号不变。
+仓库将 `assistance.default_model` 设为本机微调版 `gemma4:12b-qlora-v3`。六类 Web 辅助任务和已勾选的 A–I 环节默认使用此模型。要切回原版，在系统设置的「辅助模型」中选择 `gemma4:12b` 并保存。新请求随即生效，单独指定的型号不变。
 
 页面可修改 [settings.json](settings.json) 中的 `development.agent_provider`、`assistance.default_model` 和「Gemma 辅助环节」。仓库默认全选 A–I。各项可单独勾选，取消后该环节走原有默认流程。选择有变动时，保存任一勾选使用 `gemma_code`，全部取消使用 `static`。只改模型时保留原检索策略。A–H 的型号优先取 `assistance.retrieval`，I 优先取 `assistance.summary`，未指定时沿用辅助默认模型或 `llm.model`。环节选择不调整执行授权、推理强度和主角色。
 
