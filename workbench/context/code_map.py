@@ -7,8 +7,14 @@ from langchain_core.messages import get_buffer_string
 from langchain_core.prompts import ChatPromptTemplate
 
 from workbench.agents.role_prompts import Role
+from workbench.capture import decisions
 from workbench.models.query_features import CodeMap as CodeMap
-from workbench.models.query_features import select_candidates, select_role_cards
+from workbench.models.query_features import (
+    related_selection,
+    role_stage,
+    select_candidates,
+    select_role_cards,
+)
 from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.code_search import build_candidate_cards
 from workbench.retrieval.index import _is_test, is_test_case
@@ -52,7 +58,9 @@ def prepare_code_map(root: Path, budget: int, invoke: Callable[[str], str]) -> N
     plan_code_reads(root, select)
 
 
-def _build_evidence_cards(task: str, symbols: list[Symbol]) -> list[str]:
+def _build_evidence_cards(
+    task: str, symbols: list[Symbol], *, stage: decisions.Stage | None = None
+) -> list[str]:
     if (
         redact_source(task) != task
         or len({s.name for s in symbols}) != len(symbols)
@@ -61,6 +69,8 @@ def _build_evidence_cards(task: str, symbols: list[Symbol]) -> list[str]:
             for s in symbols
         )
     ):
+        if stage:
+            decisions.skip(stage, "ineligible")
         raise ValueError("角色证据候选无效")
     return build_candidate_cards(symbols)
 
@@ -69,13 +79,18 @@ def select_related_evidence(task: str, candidates: list[tuple[str, Symbol]]) -> 
     """只开关联选取时，共用一组补充位置，由宿主按角色排序。"""
     pool = [(kind, item) for kind, item in candidates if kind != "definition"][:8]
     if not pool:
+        decisions.skip("d", decisions.NO_OPTIONS)
         return ()
     primary = [item.name for kind, item in candidates if kind == "definition"]
-    cards = _build_evidence_cards(task, [item for _, item in pool])
-    ids = select_candidates(
-        task,
-        [f"{card} {kind} 关联目标{primary}" for (kind, _), card in zip(pool, cards, strict=True)],
-    )
+    cards = _build_evidence_cards(task, [item for _, item in pool], stage="d")
+    with related_selection():
+        ids = select_candidates(
+            task,
+            [
+                f"{card} {kind} 关联目标{primary}"
+                for (kind, _), card in zip(pool, cards, strict=True)
+            ],
+        )
     return tuple(pool[i - 1][1].name for i in ids)
 
 
@@ -84,9 +99,13 @@ def select_handoff_evidence(
 ) -> tuple[str, ...]:
     """仅在宿主核准的交接候选中补选，按 Gemma 返回的顺序还原限定名。"""
     if not 1 <= len(candidates) <= 8 or len(task) > 4096:
+        decisions.skip("f", "ineligible")
         raise ValueError("交接补选输入无效")
     ids = select_candidates(
-        task, _build_evidence_cards(task, candidates), for_handoff=True, record_tokens=record_tokens
+        task,
+        _build_evidence_cards(task, candidates, stage="f"),
+        for_handoff=True,
+        record_tokens=record_tokens,
     )
     return tuple(candidates[i - 1].name for i in ids)
 
@@ -114,8 +133,9 @@ def select_role_evidence(
         or not any(kind == "definition" for kind, _ in candidates)
         or any(kind not in relations for kind, _ in candidates)
     ):
+        decisions.skip(role_stage(), "ineligible")
         raise ValueError("角色证据候选无效")
-    cards = _build_evidence_cards(task, [s for _, s in candidates])
+    cards = _build_evidence_cards(task, [s for _, s in candidates], stage=role_stage())
     primary = {
         symbol.name: i for i, (kind, symbol) in enumerate(candidates, 1) if kind == "definition"
     }

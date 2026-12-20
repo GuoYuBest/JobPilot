@@ -4,6 +4,7 @@ import json
 import re
 from copy import deepcopy
 
+from workbench.capture import decisions
 from workbench.logger import is_request_tracked
 from workbench.models.material_selection import record_delivery, select_material
 
@@ -30,6 +31,7 @@ def compact_handoff(material: dict[str, object], request_id: str) -> str:
     projected = deepcopy(material)
     document = projected.get("document")
     if not isinstance(document, dict):
+        decisions.skip("h", "ineligible")
         return before
     fields = [(document, "feasibility")]
     dependencies = projected.get("dependencies")
@@ -60,8 +62,11 @@ def compact_handoff(material: dict[str, object], request_id: str) -> str:
                 candidates.append(f"{key} {sentence}")
                 positions.append((sentences, i))
     if not candidates:
+        decisions.skip("h", decisions.NO_OPTIONS)
         return before
+    previous = decisions.latest("h")
     selected = select_material("handoff", candidates, lambda: _guard_handoff(request_id))
+    decision_key = decisions.latest("h")
     for number, (sentences, index) in enumerate(positions, 1):
         if number not in selected:
             sentences[index] = "…"
@@ -70,5 +75,7 @@ def compact_handoff(material: dict[str, object], request_id: str) -> str:
         if value.strip("… \t\r\n"):
             record[key] = value
     after = json.dumps(projected, ensure_ascii=False, separators=(",", ":"))
-    record_delivery("handoff", before, after)
+    record_delivery(
+        "handoff", before, after, decision_key=decision_key if decision_key != previous else None
+    )
     return after

@@ -6,10 +6,11 @@ from pathlib import Path
 from time import perf_counter
 
 from workbench.agents import Role
+from workbench.capture import decisions
 from workbench.logger import log_event
 from workbench.logger.retrieval_metrics import SkipReason, record_skip
 from workbench.models.query_features import select_candidates
-from workbench.retrieval.project_ranking import _scope
+from workbench.retrieval.project_ranking import _scope, capture_skip
 from workbench.retrieval.query import COMPLETE_LIST
 
 from .read_delivery import encode_read
@@ -38,6 +39,7 @@ def filter_search_results(
 
     def skip(reason: SkipReason) -> None:
         record_skip(reason, role)
+        capture_skip("c", reason)
 
     # 范围或清单核验中止后，只按工具名计数，不再解析同批余下的回执。
     blocked = False
@@ -107,13 +109,21 @@ def filter_search_results(
                 skip("search_limit")
                 continue
             ranking.has_filtered_search = True
+        previous = decisions.latest("c")
         try:
-            reply = _select_reply(name, task, selection, body, role, start)
-        finally:
-            # 模型超时也不能掩盖请求取消、监测中断或角色超时。
-            guard()
+            try:
+                reply = _select_reply(name, task, selection, body, role, start)
+            finally:
+                # 模型超时也不能掩盖请求取消、监测中断或角色超时。
+                guard()
+        except BaseException:
+            if (key := decisions.latest("c")) != previous:
+                decisions.mark(key, "rejected")
+            raise
         if reply is not None:
             results[index] = reply
+        if (key := decisions.latest("c")) != previous:
+            decisions.mark(key, "applied" if reply is not None else "unused")
 
 
 def _select_reply(

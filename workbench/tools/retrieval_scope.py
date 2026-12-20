@@ -11,16 +11,18 @@ from pathlib import Path
 from time import perf_counter
 
 from workbench.agents.role_prompts import Role
+from workbench.capture import decisions
 from workbench.logger import get_request_id, log_event
 from workbench.logger.retrieval_metrics import SkipReason, record_skip
 from workbench.models.gemma import GemmaSession
 from workbench.models.material_selection import material_stages
+from workbench.models.query_features import role_stage
 from workbench.retrieval import CodeRetriever, Match, RetrievalRequest, RetrievalResult
 from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.code_search import _SOURCE as _ROLE_SOURCE
 from workbench.retrieval.code_search import _overlap
 from workbench.retrieval.index import is_test_case
-from workbench.retrieval.project_ranking import _scope
+from workbench.retrieval.project_ranking import _scope, capture_skip
 from workbench.retrieval.query import SOURCE_PATH, can_discover, read_scope_probe
 from workbench.retrieval.search import hybrid_file_candidates
 from workbench.tools.file_snapshot import read_snapshot
@@ -367,12 +369,24 @@ class RoleSelection:
         )
 
         stages = material_stages()
+        stage = role_stage()
+        if stages.d or stages.e:
+            if self.has_failed:
+                decisions.skip(stage, "limit")
+            elif self.choices:
+                decisions.skip(stage, "cache")
+        if stages.f and (self.has_failed or not preferred):
+            decisions.skip("f", "limit" if self.has_failed else decisions.NO_OPTIONS)
         if self.has_failed or not (stages.d or stages.e or (stages.f and preferred)):
             return None
         request_id = get_request_id()
         _guard_selection(request_id)
         primary = [s.name for kind, s in self.cards if kind == "definition"]
         symbols = {s.name: s for _, s in self.cards}
+        previous = decisions.latest(stage)
+        previous_f = decisions.latest("f")
+        is_verified = False
+        supplement: tuple[str, ...] = ()
         try:
             if (stages.d or stages.e) and not self.choices:
                 choices = self._choose_roles(task, static_pool)
@@ -392,14 +406,20 @@ class RoleSelection:
                 )
             pending = preferred.difference(primary, chosen)
             missing = [s for _, s in self.cards if s.name in pending][:8]
+            if stages.f and preferred and not missing:
+                decisions.skip("f", decisions.NO_OPTIONS)
             if not self.choices and not missing:
                 return ()
             key = tuple(s.name for s in missing)
-            if stages.f and missing and key not in self.supplements:
-                supplement = select_handoff_evidence(task, missing)
-                _guard_selection(request_id)
-                verify()
-                self.supplements[key] = supplement
+            if stages.f and missing:
+                if key in self.supplements:
+                    decisions.skip("f", "cache")
+                else:
+                    supplement = select_handoff_evidence(task, missing)
+                    _guard_selection(request_id)
+                    verify()
+                    self.supplements[key] = supplement
+            is_verified = True
         except (TaskPersistenceError, UnconfirmedResultError):
             raise
         except (ValueError, RuntimeError):
@@ -410,6 +430,12 @@ class RoleSelection:
                 "retrieval.code_failed", "本机角色选材失败，保留静态线索", level=logging.WARNING
             )
             return None
+        finally:
+            # 同次交接失败会退回静态材料，之前的角色选择也没有被采用。
+            if (choice := decisions.latest(stage)) != previous:
+                decisions.mark(choice, "applied" if is_verified else "unused")
+            if (handoff := decisions.latest("f")) != previous_f:
+                decisions.mark(handoff, "applied" if is_verified and supplement else "unused")
         extra = self.supplements.get(key, ()) if stages.f else key
         if not self.choices and not extra:
             return ()
@@ -639,22 +665,33 @@ def discover_code(
         return SourceEvidence()
     assisted = ranking.mode == "gemma_code" and _public_task.get() is None
     enabled = assisted and (ranking.stages.a or ranking.stages.b)
+
+    def skip_index(reason: SkipReason) -> None:
+        record_skip(reason, role)
+        if ranking.stages.a:
+            capture_skip("a", reason)
+        if ranking.stages.b:
+            capture_skip("b", reason)
+
     query = resolve_discovery_query(root, ranking.text)
     if query is None:
         if enabled:
-            record_skip("index_scope", role)
+            skip_index("index_scope")
         return SourceEvidence()
     task, paths = query
     if not has_candidates and not all(
         _ROLE_SOURCE.fullmatch(p) or p.endswith((".ts", ".tsx")) for p in paths
     ):
         if enabled:
-            record_skip("index_scope", role)
+            skip_index("index_scope")
         return SourceEvidence()
     start = perf_counter()
     with ranking.lock:
         skip: SkipReason | None = "index_unavailable" if enabled else None
         session: GemmaSession | None = None
+        prior_a = decisions.latest("a")
+        prior_b = decisions.latest("b")
+        is_verified = False
         try:
             with source_scope():
                 if paths and not has_public_paths(root, paths):
@@ -722,12 +759,23 @@ def discover_code(
             symbols = retriever.python_locations(result)
             if _fingerprint(root, load_sources(root)) != stamp:
                 raise ToolError("snapshot_changed")
+            is_verified = True
+            if request.use_gemma and result.model_calls:
+                if ranking.stages.a and decisions.latest("a") == prior_a:
+                    decisions.skip("a", "ineligible")
+                if ranking.stages.b and decisions.latest("b") == prior_b:
+                    decisions.skip("b", "ineligible")
             ranking.role_selection = None
             stages = material_stages()
             if assisted and (stages.d or stages.e or stages.f):
                 cards = retriever.role_candidates(result, symbols)
                 if any(kind != "definition" for kind, _ in cards):
                     ranking.role_selection = RoleSelection(cards)
+                else:
+                    if stages.d or stages.e:
+                        decisions.skip(role_stage(), decisions.NO_OPTIONS)
+                    if stages.f:
+                        decisions.skip("f", decisions.NO_OPTIONS)
             ranking.discovery = stamp, result, symbols
             evidence = _prepare_evidence(
                 result,
@@ -759,7 +807,19 @@ def discover_code(
             if paths and skip in ("index_unavailable", "index_scope"):
                 ranking.candidate_sources = {}
             if skip:
-                record_skip(skip, role)
+                skip_index(skip)
+            if (key := decisions.latest("b")) != prior_b:
+                # 全库空选会清空主定义，同名建议须通过宿主校验并保留备选才生效。
+                is_applied = (
+                    is_verified
+                    and not result.model_failures
+                    and result.status != "failed"
+                    and (
+                        "unique_definition" not in result.missing
+                        or any(m.relation == "alternative" for m in result.matches)
+                    )
+                )
+                decisions.mark(key, "applied" if is_applied else "unused")
         if result.model_failures:
             log_event(
                 "retrieval.code_failed",

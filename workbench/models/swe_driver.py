@@ -18,6 +18,8 @@ from time import monotonic, sleep
 from typing import Any
 
 from workbench.agents import ROLE_REGISTRY, Role
+from workbench.capture import decisions
+from workbench.capture.reads import observe_batch
 from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_tools import estimate_output_tokens
@@ -37,6 +39,16 @@ from .event_stream import READ_SIZE, EventLines
 from .native_usage import NativeUsage
 
 type _Object = dict[str, Any]
+
+
+def _is_full_reply(body: ToolBody) -> bool:
+    return (
+        body.status == "ok"
+        and not body.truncated
+        and "[redacted]" not in body.text
+        and not re.search(r"(?m)^\[\d+ error=", body.text)
+    )
+
 
 CODEX_EFFORT = "low"
 CODEX_EFFORT_OPTION = f'model_reasoning_effort="{CODEX_EFFORT}"'
@@ -186,6 +198,11 @@ class _Session:
         self._ticket_replies: dict[str, _Object] = {}
         self._search_replies: dict[str, tuple[int | None, _Object]] = {}
         self._material_replies: dict[str, tuple[str, _Object]] = {}
+        self._capture_keys: dict[str, str] = {}
+        self._captured_search: str | None = None
+        self._confirmed_material: list[tuple[tuple[str, object], str]] = []
+        self._started_rechecks: dict[str, str] = {}
+        self._material_rechecks: dict[str, tuple[str, _Object]] = {}
         self._abridged: list[tuple[str, object]] = []
         self._filtered_search: tuple[str, object] | None = None
         self._rechecks: set[str] = set()
@@ -558,6 +575,11 @@ class _Session:
                 and item.get("error") is None
             )
             self._rechecks.discard(call_id)
+            decision_key = self._capture_keys.pop(call_id, None)
+            if repeated := self._material_rechecks.pop(call_id, None):
+                prior_key, full = repeated
+                if successful and item.get("contentItems") == full["contentItems"]:
+                    decisions.mark(prior_key, "reread")
             if material := self._material_replies.pop(call_id, None):
                 original, sent = material
                 if successful and item.get("contentItems") == sent["contentItems"]:
@@ -565,13 +587,20 @@ class _Session:
                         material_delivery.KINDS[item["tool"]],
                         original,
                         sent["contentItems"][0]["text"],
+                        decision_key=decision_key,
                     )
+                    if decision_key and item["tool"] != "run_tests":
+                        self._confirmed_material.append((signature, decision_key))
+                else:
+                    decisions.mark(decision_key, "rejected")
             if expected := self._search_replies.pop(call_id, None):
                 before, reply = expected
                 if successful and item.get("contentItems") == reply["contentItems"]:
                     after = estimate_output_tokens(reply["contentItems"][0]["text"])
                     if before is not None:
                         self._filtered_search = signature
+                        self._captured_search = decision_key
+                        decisions.mark(decision_key, "delivered", before=before, after=after)
                         log_event(
                             "retrieval.delivered",
                             "CLI 已确认收到精简搜索结果",
@@ -581,12 +610,16 @@ class _Session:
                         )
                     elif signature == self._filtered_search:
                         self._filtered_search = None
+                        decisions.mark(self._captured_search, "reread", after=after)
+                        self._captured_search = None
                         log_event(
                             "retrieval.reread",
                             "CLI 已确认同参数完整重查",
                             role=self.events.role,
                             after_tokens=after,
                         )
+                else:
+                    decisions.mark(decision_key, "rejected")
             if (
                 successful
                 and ticket_reply is not None
@@ -603,6 +636,10 @@ class _Session:
             # 同批或此前已并行发起的相同查询不能算作看过精简结果后的补读。
             if signature == self._filtered_search:
                 self._rechecks.add(call_id)
+            for delivered, prior_key in self._confirmed_material:
+                if signature == delivered:
+                    self._started_rechecks[call_id] = prior_key
+                    break
 
     def _call_tool(self, message: _Object) -> None:
         params = message.get("params")
@@ -689,8 +726,11 @@ class _Session:
             or self.active_calls[key] in self._abridged
         ):
             return reply
+        previous = decisions.latest("g")
         result = material_delivery.compact_reply(self.cwd, name, args, reply, self._guard_tools)
         if result is not reply:
+            if (selected := decisions.latest("g")) and selected != previous:
+                self._capture_keys[key] = selected
             self._material_replies[key] = reply["contentItems"][0]["text"], result
             if name != "run_tests":
                 self._abridged.append(self.active_calls[key])
@@ -736,6 +776,7 @@ class _Session:
             _check_tool_outcome(name, reply)
         self._guard_tools()
         if self.can_filter_search and isinstance(self.events.role, Role):
+            previous = decisions.latest("c")
             originals: tuple[_Object, ...] = tuple(results)
             # 混合搜读一旦省略任一段，同参重查两段都取当前完整结果。
             is_selecting = self.can_select_material and material_selection.material_stages().g
@@ -755,23 +796,25 @@ class _Session:
                 filter_search_results(self.cwd, self.events.role, calls, results, self._guard_tools)
             for key, original, result in zip(batch, originals, results, strict=True):
                 if result is not original:
+                    if (selected := decisions.latest("c")) and selected != previous:
+                        self._capture_keys[key] = selected
                     before = estimate_output_tokens(original["contentItems"][0]["text"])
                     self._search_replies[key] = before, result
                     if is_selecting and self.active_calls[key][0] == "inspect_code":
                         self._abridged.append(self.active_calls[key])
                 elif key in self._rechecks and result["success"]:
                     body = decode_reply(self.active_calls[key][0], result)
-                    if (
-                        body.status == "ok"
-                        and not body.truncated
-                        and "[redacted]" not in body.text
-                        and not re.search(r"(?m)^\[\d+ error=", body.text)
-                    ):
+                    if _is_full_reply(body):
                         self._search_replies[key] = None, result
         original_diffs: dict[str, _Object] = {}
         for index, key in enumerate(batch):
             original = results[index]
             results[index] = self._select_material(key, original)
+            prior_key = self._started_rechecks.pop(key, None)
+            if prior_key and original is results[index]:
+                body = decode_reply(calls[index][0], original)
+                if _is_full_reply(body) and not body.gaps and not body.next_reads:
+                    self._material_rechecks[key] = prior_key, original
             if results[index] is not original and calls[index][0] == "git_diff":
                 original_diffs[key] = original
         if (
@@ -780,6 +823,8 @@ class _Session:
             and (sample := current_read_requests())
         ):
             sample.record(self.cwd, self.events.role, calls, results)
+        elif not self.evaluation and isinstance(self.events.role, Role):
+            observe_batch(self.cwd, self.events.role, calls, results)
         # CLI 完成事件不能证明模型看到了正文。按最终交付内容登记证据。
         if self.evidence is not None:
             self.evidence.record_batch(

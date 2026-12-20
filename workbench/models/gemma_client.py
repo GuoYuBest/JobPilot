@@ -2,7 +2,6 @@
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from contextvars import Context
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any
@@ -13,6 +12,7 @@ from langchain_core.messages import AIMessage, BaseMessage
 from langsmith import tracing_context
 
 from backend.config.settings import LlmSettings
+from workbench.capture import decisions
 
 
 @dataclass
@@ -78,7 +78,8 @@ def _request_gemma(
     output_limit: int,
 ) -> AIMessage:
     with tracing_context(enabled=False):
-        return client.invoke(
+        decisions.invoking()
+        result = client.invoke(
             messages,
             config={"callbacks": []},
             stream=False,
@@ -86,6 +87,8 @@ def _request_gemma(
             format=schema,
             options={"num_ctx": num_ctx, "num_predict": output_limit, "temperature": 0},
         )
+        decisions.check("response")
+        return result
 
 
 def _read_gemma_text(result: AIMessage, name: str) -> str:
@@ -145,11 +148,13 @@ def invoke_gemma(
             raise ValueError
         if type(output_limit) is not int or not 0 < output_limit < settings.num_ctx:
             raise ValueError
-        result = Context().run(
+        result = decisions.isolated(
             _request_gemma, client, messages, settings.num_ctx, schema, output_limit
         )
         _read_gemma_text(result, name)
         _check_usage(result, settings.num_ctx, output_limit)
+        if result.usage_metadata:
+            decisions.check("response", tokens=result.usage_metadata["total_tokens"])
         return result
     except Exception:
         pass

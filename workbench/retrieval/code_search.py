@@ -10,15 +10,25 @@ from pathlib import Path
 from time import perf_counter
 from typing import Literal
 
+from workbench.capture import decisions
 from workbench.config.source_paths import EVALUATION_SOURCES, WORKBENCH_MODULES
 from workbench.logger import log_event
-from workbench.logger.retrieval_metrics import record_skip
+from workbench.logger.retrieval_metrics import SkipReason, record_skip
 from workbench.models.query_features import select_candidates
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.tool_scope import _allowed
 
 from .code_index import Symbol, parse_symbols
-from .project_ranking import _NEGATIVE, _TARGET, _bm25, _Ranking, _scope, _SourceSnapshot, _words
+from .project_ranking import (
+    _NEGATIVE,
+    _TARGET,
+    _bm25,
+    _Ranking,
+    _scope,
+    _SourceSnapshot,
+    _words,
+    capture_skip,
+)
 from .routes import route_mentions
 
 _IDENTIFIER = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", re.ASCII)
@@ -223,6 +233,11 @@ def build_candidate_cards(pool: list[Symbol]) -> list[str]:
 type FileExpansion = Callable[[str, list[Symbol]], list[Symbol]]
 
 
+def _skip_file(reason: SkipReason) -> None:
+    record_skip(reason)
+    capture_skip("b", reason)
+
+
 def _choose_symbols(
     ranking: _Ranking,
     symbols: list[Symbol],
@@ -235,23 +250,23 @@ def _choose_symbols(
     if ranking.file_check is not None:
         if ranking.file_check != fingerprint:
             ranking.candidate_sources = {}
-            record_skip("file_changed")
+            _skip_file("file_changed")
             return []
-        record_skip("file_reuse")
+        _skip_file("file_reuse")
         catalog = {s.name: s for s in symbols}
         return [catalog[name] for name in ranking.code_selection if name in catalog]
     ranking.file_check = fingerprint
     if ranking.has_used_candidates:
-        record_skip("file_limit")
+        _skip_file("file_limit")
         return []
     first = ranking.candidate_sources
     if first is not None and first != digests:
-        record_skip("file_changed")
+        _skip_file("file_changed")
         return []
     ranking.candidate_sources = digests
     duplicates = {key for snapshot in snapshots for key in snapshot.duplicates}
     if reason := candidate_block(ranking.text, symbols, duplicates):
-        record_skip(
+        _skip_file(
             "file_exact" if reason == "exact" else "file_route" if reason == "route" else "file_few"
         )
         return []
@@ -263,10 +278,11 @@ def _choose_symbols(
         if len(s.name) <= 150
     ]
     if len(pool) < 2:
-        record_skip("file_few")
+        _skip_file("file_few")
         return []
     cards = build_candidate_cards(pool)
     ranking.has_used_candidates = True
+    previous = decisions.latest("b")
     start = perf_counter()
     try:
         ids = select_candidates(ranking.text, cards, for_definitions=bool(merged))
@@ -293,6 +309,8 @@ def _choose_symbols(
             )
     selected = [pool[i - 1] for i in ids]
     ranking.code_selection = tuple(s.name for s in selected)
+    if (decision := decisions.latest("b")) != previous:
+        decisions.mark(decision, "applied" if selected else "unused")
     return selected
 
 
@@ -383,7 +401,7 @@ def code_guidance(
                 symbols.extend(cached.symbols.values())
             if pending and wanted and not snapshots:
                 ranking.candidate_sources = {}
-                record_skip("file_unavailable")
+                _skip_file("file_unavailable")
             selected = (
                 _choose_symbols(ranking, symbols, stamp.digest(), digests, snapshots, expand)
                 if pending and snapshots
@@ -410,7 +428,7 @@ def code_guidance(
             if pending:
                 ranking.candidate_sources = {}
                 if already_used or not ranking.has_used_candidates:
-                    record_skip("file_unavailable")
+                    _skip_file("file_unavailable")
             log_event(
                 "retrieval.static_failed", "静态定位不可用，按原范围核实", level=logging.WARNING
             )

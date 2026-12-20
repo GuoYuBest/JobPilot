@@ -1,6 +1,7 @@
 """为一次开发模型调用准备有预算和原文依据的输入，不持有执行权限。"""
 
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 from uuid import uuid4
@@ -25,6 +26,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langgraph.runtime import Runtime
 
 from backend.config import DevelopmentContextSettings
+from workbench.capture import decisions
 from workbench.logger import log_event
 from workbench.models.local_summary import LocalSummaryModel
 from workbench.tools.tool_cache import Part
@@ -74,6 +76,7 @@ class PreparedContext:
     tokens: int
     summary_id: str | None = None
     messages: tuple[BaseMessage, ...] = field(default=(), repr=False, compare=False)
+    summary_decisions: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
 
 @dataclass(frozen=True, repr=False)
@@ -307,6 +310,14 @@ def _matches_lineage(store: ContextStore, summary: ContextSummary, model_name: s
     return False
 
 
+def _capture_reuse(summary: ContextSummary) -> tuple[str, ...]:
+    """单列本次复用，保留同版关联，不沿用旧调用的执行状态。"""
+    with decisions.decision("i", subject=summary.summary_id) as trace:
+        trace.choose(outputs=[summary.content])
+    decisions.mark(trace.key, "reused")
+    return (trace.key,) if trace.key else ()
+
+
 def _compress(
     envelope: _Envelope,
     history: list[HumanMessage | AIMessage],
@@ -351,6 +362,8 @@ def _compress(
             if available > 0:
                 trigger_tokens = settings.target_tokens
             if reused.tokens <= trigger_tokens and (not is_forced or len(history) == 1):
+                if is_forced:
+                    return replace(reused, summary_decisions=_capture_reuse(latest))
                 return reused
 
     if available <= 0:
@@ -402,33 +415,51 @@ def _compress(
                 raise ContextCompressionError("摘要上限不足以保留全部历史分段。")
             texts = []
             generator = model_name
+            summary_id = uuid4().hex
+            keys: list[str] = []
+            parent_keys = prepared.summary_decisions
+            if parent and is_forced and prepared.summary_id is None:
+                parent_keys = _capture_reuse(parent)
             for index, part in enumerate(parts):
-                reply = _generate(
-                    model, part, template=template, request_id=request_id, limit=part_limit
+                capture = (
+                    decisions.decision("i", [m.text for m in part], subject=summary_id)
+                    if is_forced
+                    else nullcontext()
                 )
-                # 只有首段携带父摘要。非空答复已确认使用，即使子摘要超限也要留痕。
-                if parent and index == 0:
-                    store.record_usage(
-                        ContextUsage(
-                            request_id=request_id,
-                            call_id=uuid4().hex,
-                            role="summarizer",
-                            phase="summary",
-                        ),
-                        summary_ids=[parent.summary_id],
+                with capture as trace:
+                    reply = _generate(
+                        model, part, template=template, request_id=request_id, limit=part_limit
                     )
-                actual = reply.response_metadata.get("model_name", model_name)
-                if (
-                    not isinstance(actual, str)
-                    or not actual.strip()
-                    or (generator and generator != actual)
-                ):
-                    raise ContextCompressionError("无法核实各分段使用的摘要模型，已停止。")
-                generator = actual
-                text = reply.text.strip()
-                if _count_body(text) > part_limit:
-                    raise ContextCompressionError("摘要正文超过允许的 Token 上限，已停止。")
-                texts.append(text)
+                    # 首段使用父摘要，即使子版超限也保留已确认的父版使用记录。
+                    if parent and index == 0:
+                        store.record_usage(
+                            ContextUsage(
+                                request_id=request_id,
+                                call_id=uuid4().hex,
+                                role="summarizer",
+                                phase="summary",
+                            ),
+                            summary_ids=[parent.summary_id],
+                        )
+                        for key in parent_keys:
+                            decisions.mark(key, "applied")
+                    actual = reply.response_metadata.get("model_name", model_name)
+                    if (
+                        not isinstance(actual, str)
+                        or not actual.strip()
+                        or (generator and generator != actual)
+                    ):
+                        raise ContextCompressionError("无法核实各分段使用的摘要模型，已停止。")
+                    generator = actual
+                    text = reply.text.strip()
+                    if _count_body(text) > part_limit:
+                        if trace:
+                            decisions.check("range")
+                        raise ContextCompressionError("摘要正文超过允许的 Token 上限，已停止。")
+                    texts.append(text)
+                    if trace and trace.key:
+                        trace.choose(outputs=[text])
+                        keys.append(trace.key)
             content = "\n".join(texts)
             batch, pending = pending[:size], pending[size:]
             direct = batch[1:] if parent else batch
@@ -439,6 +470,7 @@ def _compress(
             version += 1
             assert generator is not None
             summary = ContextSummary(
+                summary_id=summary_id,
                 request_id=request_id,
                 content=content,
                 version=version,
@@ -450,7 +482,7 @@ def _compress(
             # _partition 已核对每个编号，仍将整批交给存储校验，不跳过任何直接来源。
             store.save_summary(summary, message_ids=[cast(str, m.id) for m in direct])
             log_event("context.summarized", "开发上下文摘要已保存")
-            prepared = replace(after, summary_id=summary.summary_id)
+            prepared = replace(after, summary_id=summary.summary_id, summary_decisions=tuple(keys))
             parent = summary
             if pending:
                 pending.insert(0, _reference(content))
@@ -486,27 +518,33 @@ def prepare_context(
     """传入完整前缀（含换行）、实际消息、可选输出契约和专用无工具只读摘要模型。"""
     original = _Envelope(instructions, output_schema, (), messages).render([])
     is_over_budget = settings.should_summarize(original.tokens)
-    if not is_over_budget and not (
-        settings.enabled
-        and isinstance(model, LocalSummaryModel)
-        and model.is_gemma
-        and any(m.id for m in messages[:-1] if isinstance(m, HumanMessage | AIMessage))
+    is_forced = settings.enabled and isinstance(model, LocalSummaryModel) and model.is_gemma
+    if not is_over_budget and not is_forced:
+        return original
+    if not is_over_budget and not any(
+        m.id for m in messages[:-1] if isinstance(m, HumanMessage | AIMessage)
     ):
+        decisions.skip("i", "no_history")
         return original
     try:
         session_id = get_context_session_id(request_id)
         if not session_id:
+            if is_forced:
+                decisions.skip("i", "scope")
             if not is_over_budget:
                 return original
             raise ContextCompressionError("没有可信会话，原文须强制保留，输入超预算，已停止。")
         store = ContextStore(session_id=session_id)
         start, history = _partition(store, messages, request_id)
-        if not history and not is_over_budget:
-            return original
+        if not history:
+            if is_forced:
+                decisions.skip("i", "no_history")
+            if not is_over_budget:
+                return original
         envelope = _Envelope(
             instructions, output_schema, messages[:start], messages[start + len(history) :]
         )
-        return _compress(
+        prepared = _compress(
             envelope,
             history,
             settings=settings,
@@ -515,6 +553,15 @@ def prepare_context(
             model=model,
             model_name=model_name,
         )
+        # 仅最终版本进入目标输入。每版只在首段登记一次完整 XML 与契约的预算差。
+        for index, key in enumerate(prepared.summary_decisions):
+            decisions.mark(
+                key,
+                "prepared",
+                before=original.tokens if index == 0 else None,
+                after=prepared.tokens if index == 0 else None,
+            )
+        return prepared
     except TaskCancelledError:
         raise
     except (ValueError, TaskConflictError, TaskPersistenceError):

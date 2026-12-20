@@ -7,6 +7,7 @@ import sys
 from pydantic import ValidationError
 
 from backend.config import get_development_settings
+from workbench.capture.session import development_cli
 from workbench.workflow.entry import ChatRequest, run_development
 from workbench.workflow.intent import RouteResult
 
@@ -59,4 +60,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    with development_cli():
+        raise SystemExit(main())

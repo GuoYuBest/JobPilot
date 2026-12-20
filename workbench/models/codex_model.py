@@ -24,6 +24,7 @@ from workbench.agents.role_agents import (
     ROLE_CHARS,
     WORKBENCH_SCOPE,
 )
+from workbench.capture import decisions
 from workbench.context.code_map import CodeMap, prepare_code_map
 from workbench.context.context_compression import (
     ContextCompressionError,
@@ -236,6 +237,7 @@ class CodexChatModel(BaseChatModel):
         """启用预算时，按实际标准输入和同一份输出契约复核，不信任准备阶段的计数。"""
         context = self.settings.context
         compressed: tuple[BaseMessage, ...] = ()
+        summary_decisions: tuple[str, ...] = ()
         if self.is_summarizer:
             # 摘要链已经给出完整指令。不能附加分类前缀，也不能再次进入压缩。
             prompt = get_buffer_string(messages, format="xml")
@@ -264,10 +266,11 @@ class CodexChatModel(BaseChatModel):
             if summary_id is not None and is_forced:
                 # 按压缩后的序列组装角色材料，避免选材时把原始历史放回去。
                 compressed = prepared.messages
+                summary_decisions = prepared.summary_decisions
         estimated_tokens = estimate_tokens(prompt + schema_text)
         if context.should_summarize(estimated_tokens):
             raise ContextCompressionError("最终输入估算值仍超预算，已停止发送。")
-        return PreparedContext(prompt, estimated_tokens, summary_id, compressed)
+        return PreparedContext(prompt, estimated_tokens, summary_id, compressed, summary_decisions)
 
     @override
     def _generate(
@@ -453,6 +456,7 @@ class CodexChatModel(BaseChatModel):
         if self.is_summarizer:
             metadata["model_name"] = model
         summary_id = None
+        summary_decisions: tuple[str, ...] = ()
         usage = None
         if self.settings.context.enabled:
             prepared = self._prepare_input(
@@ -463,6 +467,7 @@ class CodexChatModel(BaseChatModel):
             if summary_id is not None:
                 if material_stages().i:
                     messages = list(prepared.messages)
+                    summary_decisions = prepared.summary_decisions
                 usage = ContextUsage(
                     request_id=request_id,
                     call_id=run_manager.run_id.hex if run_manager else uuid4().hex,
@@ -602,6 +607,8 @@ class CodexChatModel(BaseChatModel):
         if usage is not None and summary_id is not None:
             try:
                 _record_summary_usage(usage, summary_id)
+                for key in summary_decisions:
+                    decisions.mark(key, "applied")
             except ContextPersistenceError:
                 if can_write or phase == "review":
                     raise ReceiptTrackingError(answer) from None

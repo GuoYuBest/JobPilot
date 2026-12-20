@@ -162,6 +162,14 @@ def get_request_id() -> str:
     return trace.request_id if trace else "-"
 
 
+def current_call() -> tuple[StrEnum, str] | None:
+    """只读本次宿主分派的角色和调用编号，不接受外部标识。"""
+    call = _agent_call.get()
+    if call and call.request is not None and call.request is _request.get():
+        return call.role, call.call_id
+    return None
+
+
 def is_current_request(request_id: object) -> bool:
     """编号必须属于当前请求。日志中的占位符不能作为分派凭据。"""
     return (

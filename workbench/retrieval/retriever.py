@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from time import perf_counter
 
+from workbench.capture import decisions
 from workbench.models.gemma import GemmaSession
 from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.code_search import can_refine_candidates, candidate_block, matches_symbol
@@ -268,12 +269,21 @@ class CodeRetriever:
             or not can_refine_candidates(task, pool, self._index.duplicates)
         ):
             return original
+        prior = decisions.latest("a")
+        has_expanded = False
         try:
             terms = session.keywords(task) if request.expand_keywords else ()
             if terms:
                 pool, ambiguous = search(self._index, task, terms)
+                has_expanded = True
                 if ambiguous or len(pool) < 2:
                     return pool, ambiguous
+        except (ValueError, RuntimeError):
+            return original
+        finally:
+            if (key := decisions.latest("a")) != prior:
+                decisions.mark(key, "applied" if has_expanded else "unused")
+        try:
             if not request.select_definitions:
                 return pool, ambiguous
             return select_definitions(session, task, pool), False

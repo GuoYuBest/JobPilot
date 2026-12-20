@@ -269,6 +269,14 @@ class GemmaStages(_Section):
         return any((self.a, self.b, self.c, self.d, self.e, self.f))
 
 
+class CaptureSettings(_Section):
+    """仅控制开发样本的本地采集与保留，不改变辅助任务开关。"""
+
+    enabled: StrictBool = False
+    stages: GemmaStages = Field(default_factory=GemmaStages.all_disabled)
+    retention_days: Annotated[Count, Field(le=365)] = 30
+
+
 class DevelopmentSettings(_Section):
     """开发工具专用配置。空模型标识由本机 Codex 决定。"""
 
@@ -280,6 +288,7 @@ class DevelopmentSettings(_Section):
         "rules"
     )
     gemma_stages: GemmaStages = Field(default_factory=GemmaStages.all_enabled)
+    capture: CaptureSettings = Field(default_factory=CaptureSettings)
     standard_tools: StrictBool = False
     codex_executable: str = "codex"
     intent_model: CodexModel | None = None

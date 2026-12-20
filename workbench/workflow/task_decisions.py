@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.config import get_development_settings
 from workbench.agents import ROLE_REGISTRY
+from workbench.capture.session import capture_request
 from workbench.logger import configure_llm_logging, log_event, request_context
 from workbench.models.codex_workspace import CHILD_MARKER
 from workbench.workflow.intent.intent_router import match_roles
@@ -135,4 +136,12 @@ def apply_task_decision(task: DevelopmentTask, decision: TaskDecision) -> TaskSe
             log_event("request.supplemented", "已保存补充说明", elapsed_ms=elapsed_ms)
         else:
             log_event("request.cancelled", "已取消后续步骤", elapsed_ms=elapsed_ms)
+            with capture_request(
+                settings.capture, task.request_id, resume=True, excluded=task.is_evaluation
+            ) as capture:
+                if capture:
+                    capture.begin(resume=True, chat=True, build=None)
+                    capture.finalize(
+                        session.state.status, session.state, len(session.state.dispatch_runs)
+                    )
     return session

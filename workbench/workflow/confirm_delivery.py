@@ -7,7 +7,9 @@ import subprocess
 from pathlib import Path
 
 from backend.config import get_development_settings
+from workbench.capture.session import capture_request
 from workbench.evaluation.evaluation_store import evaluate_history
+from workbench.logger import request_context
 from workbench.logger.llm_log import get_llm_log_directory
 from workbench.models.codex_workspace import CHILD_MARKER
 from workbench.workflow.delivery import DeliveryReceipt
@@ -47,13 +49,27 @@ def confirm_delivery(request_id: str, receipt: DeliveryReceipt) -> None:
     task = get_development_task(request_id)
     if task is None or task.revision != receipt.revision or task.delivery:
         raise TaskConflictError("任务版本不匹配或已确认")
-    directory = get_llm_log_directory(get_development_settings().logging)
+    settings = get_development_settings()
+    directory = get_llm_log_directory(settings.logging)
     report = evaluate_history(directory, include_tasks=True)
     evidence = next((r.delivery for r in report.requests if r.request_id == request_id), None)
     if not evidence or evidence.status != "pending" or evidence.revision != receipt.revision:
         raise ValueError("缺少完整的开发、测试、只读审查或监测依据")
     _check_commit(receipt.commit_id)
     TaskSession(task).confirm_delivery(receipt)
+    if settings.capture.enabled and not task.is_evaluation:
+        with (
+            request_context(request_id),
+            capture_request(settings.capture, request_id, resume=True, excluded=False) as capture,
+        ):
+            if capture:
+                capture.begin(resume=True, chat=True, build=None)
+                capture.finalize(
+                    "delivery_confirmed",
+                    task.state,
+                    len(task.state.dispatch_runs),
+                    delivery=receipt,
+                )
 
 
 def main() -> int:

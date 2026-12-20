@@ -2,8 +2,9 @@
 
 import json
 import re
-from collections.abc import Callable
-from contextvars import Context
+from collections.abc import Callable, Container, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Annotated
 
 from langchain_core.globals import get_debug, get_verbose
@@ -13,10 +14,31 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from backend.config import get_assist_llm
 from workbench.agents.role_prompts import Role
+from workbench.capture import decisions
 from workbench.logger.retrieval_metrics import measure_attempt
 
 from .gemma_client import _read_gemma_text, _request_gemma
 from .gemma_client import open_gemma_client as _open_client
+from .material_selection import material_stages
+
+_related = ContextVar("select_related_cards", default=False)
+
+
+@contextmanager
+def related_selection() -> Iterator[None]:
+    """D 单开与点名 B 共用同一提示和接口，按宿主入口区分。"""
+    token = _related.set(True)
+    try:
+        yield
+    finally:
+        _related.reset(token)
+
+
+def role_stage() -> decisions.Stage:
+    """按宿主的实际选材设置归类，采集开关不能改变调用方式。"""
+    stages = material_stages()
+    return "de" if stages.d and stages.e else "d" if stages.d else "e"
+
 
 _PROMPT = ChatPromptTemplate.from_messages(
     [
@@ -204,17 +226,18 @@ def _invoke_gemma(
         result = _request_gemma(client, messages, settings.num_ctx, schema, _OUTPUT_TOKENS)
     if not isinstance(result, AIMessage):
         raise ValueError
-    if record_tokens is not None:
-        # 无效答复同样有成本。只向调用方传递已上报的数字，不传消息或原始元数据。
-        usage = result.usage_metadata
-        metadata = result.response_metadata
-        for inputs, outputs in (
-            (usage.get("input_tokens"), usage.get("output_tokens")) if usage else (None, None),
-            (metadata.get("prompt_eval_count"), metadata.get("eval_count")),
-        ):
-            if type(inputs) is int and type(outputs) is int and min(inputs, outputs) >= 0:
+    # 无效答复同样有成本。只向调用方传递已上报的数字，不传消息或原始元数据。
+    usage = result.usage_metadata
+    metadata = result.response_metadata
+    for inputs, outputs in (
+        (usage.get("input_tokens"), usage.get("output_tokens")) if usage else (None, None),
+        (metadata.get("prompt_eval_count"), metadata.get("eval_count")),
+    ):
+        if type(inputs) is int and type(outputs) is int and min(inputs, outputs) >= 0:
+            decisions.check("response", tokens=inputs + outputs)
+            if record_tokens is not None:
                 record_tokens(inputs + outputs)
-                break
+            break
     return _read_gemma_text(result, name)
 
 
@@ -225,6 +248,7 @@ def _extract(
     content = _invoke_gemma(prompt, text, adapter.json_schema(), record_tokens)
     # LangChain 的 JSON 输出解析器可补齐截断内容，此处只接受完整数组。
     terms: dict[str, str] = {}
+    decisions.check("schema")
     for term in adapter.validate_json(content, strict=True):
         if _WORD.fullmatch(term) and not _FORBIDDEN.search(term) and term != text.strip():
             terms.setdefault(term.casefold(), term)
@@ -240,13 +264,29 @@ def extract_features(
 ) -> tuple[str, ...]:
     """仅接收本轮任务目标。隔离外层回调，失败不重试，不外传原始异常。"""
     if not isinstance(text, str) or not text.strip():
+        if for_code:
+            decisions.skip("a", "ineligible")
         raise ValueError("检索目标不能为空")
     with measure_attempt("keywords" if for_code else None, record_tokens) as record:
         try:
-            return Context().run(_extract, text, for_code, record)
+            if not for_code:
+                return decisions.isolated(_extract, text, for_code, record)
+            with decisions.decision("a", subject=text) as trace:
+                terms = decisions.isolated(_extract, text, for_code, record)
+                trace.choose(outputs=terms)
+                return terms
         except Exception:
             pass
         raise RuntimeError("本机检索词提取失败")
+
+
+def _validate_picks(picks: tuple[int, ...], allowed: Container[int]) -> None:
+    if len(set(picks)) != len(picks):
+        decisions.check("duplicate")
+        raise ValueError
+    if any(i not in allowed for i in picks):
+        decisions.check("range")
+        raise ValueError
 
 
 def _select(
@@ -261,9 +301,9 @@ def _select(
     schema["items"]["maximum"] = len(rows)
     schema["uniqueItems"] = True
     content = _invoke_gemma(prompt, data, schema, record_tokens)
+    decisions.check("schema")
     picks = _PICKS.validate_json(content, strict=True)
-    if len(set(picks)) != len(picks) or any(i > len(rows) for i in picks):
-        raise ValueError
+    _validate_picks(picks, range(1, len(rows) + 1))
     return picks
 
 
@@ -277,13 +317,17 @@ def select_candidates(
     for_handoff: bool = False,
 ) -> tuple[int, ...]:
     """只接收当轮原话和已授权的简短符号描述。返回从 1 开始的编号，空数组表示无匹配。"""
+    stage: decisions.Stage = (
+        "c" if for_search else "f" if for_handoff else ("d" if _related.get() else "b")
+    )
     if not isinstance(text, str) or not text.strip():
+        decisions.skip(stage, "ineligible")
         raise ValueError("检索目标不能为空")
-    if (
-        not isinstance(candidates, list)
-        or not 1 <= len(candidates) <= 8
-        or any(not isinstance(item, str) or not item.strip() for item in candidates)
+    count = len(candidates) if isinstance(candidates, list) else -1
+    if not 1 <= count <= 8 or any(
+        not isinstance(item, str) or not item.strip() for item in candidates
     ):
+        decisions.skip(stage, decisions.NO_OPTIONS if count == 0 else "ineligible")
         raise ValueError("须提供 1 至 8 条非空候选描述")
     if sum((for_definitions, for_search, for_handoff)) > 1:
         raise ValueError("候选选择用途冲突")
@@ -299,7 +343,10 @@ def select_candidates(
         prompt = _HANDOFF_PROMPT
     with measure_attempt("filter" if for_search else "locate", record_tokens) as record:
         try:
-            return Context().run(_select, prompt, text, candidates, record)
+            with decisions.decision(stage, candidates, subject=text) as trace:
+                picks = decisions.isolated(_select, prompt, text, candidates, record)
+                trace.choose(picks)
+                return picks
         except Exception:
             pass
         raise RuntimeError("本机候选选择失败")
@@ -314,7 +361,9 @@ def select_role_cards(
     """只接受宿主核准的关系和简短符号卡。任何组无效都放弃整次选择。"""
     from workbench.monitor.backend.json_body import parse_unique_json
 
+    stage = role_stage()
     if not task.strip() or len(task) > 4096 or not 1 <= len(cards) <= 16:
+        decisions.skip(stage, "ineligible")
         raise ValueError("角色选材输入无效")
     # 主定义只供理解引用。两组共用宿主的原编号，避免误将补充位置映射到其他定义。
     provided = []
@@ -328,8 +377,10 @@ def select_role_cards(
             candidates.append(row)
             allowed.append(i)
     if not provided:
+        decisions.skip(stage, "ineligible")
         raise ValueError("缺少已定位的主定义")
     if not allowed:
+        decisions.skip(stage, decisions.NO_OPTIONS)
         return {role: () for role in Role}
     data = json.dumps(
         {"task": task, "provided": provided, "candidates": candidates}, ensure_ascii=False
@@ -341,12 +392,26 @@ def select_role_cards(
         field["uniqueItems"] = True
     with measure_attempt("locate", record_tokens) as record:
         try:
-            content = Context().run(_invoke_gemma, _ROLE_PROMPT, data, schema, record)
-            choices = _RoleExtras.model_validate(parse_unique_json(content)).map_roles()
-            for picks in choices.values():
-                if len(set(picks)) != len(picks) or any(i not in allowed for i in picks):
-                    raise ValueError
-            return choices
+            with decisions.decision(
+                stage,
+                [f"{relation} {card}" for relation, card in cards],
+                subject=task,
+                provided=[i for i in range(1, len(cards) + 1) if i not in allowed],
+            ) as trace:
+                content = decisions.isolated(_invoke_gemma, _ROLE_PROMPT, data, schema, record)
+                decisions.check("json")
+                try:
+                    parsed = parse_unique_json(content)
+                except ValueError as exc:
+                    if str(exc) == "重复字段":
+                        decisions.check("duplicate")
+                    raise
+                decisions.check("schema")
+                choices = _RoleExtras.model_validate(parsed).map_roles()
+                for picks in choices.values():
+                    _validate_picks(picks, allowed)
+                trace.choose(groups=choices)
+                return choices
         except Exception:
             pass
         raise RuntimeError("本机角色证据选择失败")

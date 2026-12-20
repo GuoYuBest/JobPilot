@@ -8,6 +8,7 @@ from itertools import groupby, islice
 from pathlib import Path
 from typing import Any, Literal
 
+from workbench.capture import decisions
 from workbench.models import material_selection
 
 from . import source_tools
@@ -175,6 +176,7 @@ def compact_reply(
     """仅生成交付副本。原来有缺口、遮盖、错误或一次性续读编号时不再删减。"""
     kind = KINDS.get(name)
     if kind is None or not isinstance(args, dict):
+        decisions.skip("g", "ineligible")
         return reply
     body = decode_reply(name, reply)
     text = body.text
@@ -185,7 +187,9 @@ def compact_reply(
         or "[redacted]" in text
         or redact_source(text) != text
     ):
+        decisions.skip("g", "protected")
         return reply
+    previous = decisions.latest("g")
     if kind == "test":
         rendered = _shorten_tests(root, args, body, guard)
     else:
@@ -196,9 +200,16 @@ def compact_reply(
             else _read_spans(root, name, args.get("items"), text, rows)
         )
         rendered = _select_rows(rows, spans, kind, guard)
+    key = decisions.latest("g")
     if len(rendered) >= len(text):
+        if key == previous:
+            decisions.skip("g", decisions.NO_OPTIONS)
+        else:
+            decisions.mark(key, "unused")
         return reply
     filtered = body.model_copy(update={"text": rendered, "truncated": kind != "test"})
     result = encode_read(filtered, [], [])
     decode_reply(name, result)
+    if key != previous:
+        decisions.mark(key, "prepared")
     return result

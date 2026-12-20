@@ -9,6 +9,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 
 from workbench.agents import Role
 from workbench.agents.role_agents import RoleAgent, RolePhase, get_agent, invoke_role
+from workbench.capture.reads import capture_reads
 from workbench.context.project_context import ProjectContext
 from workbench.logger import AgentCallId, agent_call_context, is_request_tracked, log_event
 from workbench.tools.continuation import read_session
@@ -202,7 +203,11 @@ class RoleDispatch:
             )
         interrupted = None
         try:
-            with collect_evidence(role, development=development) as stage, read_session() as reads:
+            with (
+                collect_evidence(role, development=development) as stage,
+                read_session() as reads,
+                capture_reads(phase, number, self.state.repair_rounds),
+            ):
                 reply = invoke_role(
                     self._agents[role],
                     text=self.text,

@@ -17,6 +17,7 @@ from langsmith import tracing_context
 
 from backend.config import DevelopmentSettings, get_development_settings
 from workbench.agents import ROLE_REGISTRY, Role
+from workbench.capture.session import CaptureSession, capture_request
 from workbench.context.context_session import (
     ContextPersistenceError,
     load_chat_history,
@@ -106,6 +107,7 @@ def development_build_id() -> str | None:
     digest = hashlib.sha256()
     try:
         for folder in (
+            "capture",
             "workflow",
             "workflow/intent",
             "agents",
@@ -141,6 +143,7 @@ def _dispatch_request(
     settings: DevelopmentSettings,
     store: ContextStore | None,
     agent: AgentProvider = "codex",
+    capture: CaptureSession | None = None,
 ) -> RouteResult:
     chat = text if isinstance(text, ChatRequest) else None
     current_text = text if isinstance(text, str) else text.text
@@ -202,6 +205,12 @@ def _dispatch_request(
         if not current_text.strip() and session.task.clarifications:
             current_text = messages.pop().text
     can_execute = execute is True and settings.allow_writes
+    if capture and not is_gp and not is_local and is_request_tracked(request_id):
+        capture.begin(
+            resume=bool(session and session.task.revision),
+            chat=chat is not None,
+            build=development_build_id(),
+        )
     retrieval = settings.project_retrieval if is_request_tracked(request_id) else "rules"
     root = evaluation_root()
     evaluation = current_evaluation()
@@ -387,7 +396,19 @@ def _run_request(
     test_targets: tuple[str, ...],
 ) -> RouteResult:
     original_id = session.request_id if session else None
-    with request_context(original_id) as request_id, tracing_context(enabled=False):
+    with (
+        request_context(original_id) as request_id,
+        tracing_context(enabled=False),
+        capture_request(
+            settings.capture,
+            request_id,
+            resume=session is not None,
+            excluded=agent != "codex"
+            or in_evaluation()
+            or bool(session and session.task.is_evaluation),
+        ) as capture,
+    ):
+        start = len(session.state.dispatch_runs) if capture and session else 0
         if not is_current_request(request_id):
             log_event(
                 "request.tracking.failed", "开发请求编号无效，已停止分派", level=logging.ERROR
@@ -437,6 +458,7 @@ def _run_request(
                         settings=settings,
                         store=store,
                         agent=agent,
+                        capture=capture,
                     )
                 if session:
                     _record_result(session, result)
@@ -515,6 +537,8 @@ def _run_request(
                 message = f"{_report_context_failure()}\n{message}"
                 # 监测台取最后一条结束状态。仅更正结果，不重试答复写入或执行。
                 _log_request_end(result, status, started)
+        if capture:
+            capture.finalize(status, session.state if session else None, start)
         return result.model_copy(
             update={
                 "status": status,

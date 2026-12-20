@@ -109,6 +109,10 @@ LangChain 的提示缓存不管理角色权限和源码变化。[工具宿主](.
 
 工作台勾选 I 且开启上下文压缩时，即使配置值为 `codex`，也只允许摘要映射指向的本机 Gemma。复用 [open_gemma_client 与 invoke_gemma](../models/gemma_client.py) 核实回环地址、模型、结束原因和用量。无可核实历史时，预算内保持原输入，超预算停止。模型配置不符、摘要失败或结果未知时停止，不切换到 Codex。短历史加上摘要标识可能反而变长。
 
+在允许[本机采集](../capture/decisions.py)的请求中，I 按实际分段登记历史的有序指纹和长度。通过模型、正文和分段上限校验后登记输出指纹。版本编号也只留本次运行内的指纹。整版复用单列 `called=false` 和 `reused`，无历史记 `no_history`，无法绑定会话记 `scope`。采集库不写原文、摘要正文或提示词。
+
+LangChain 中间件和回调无法核实最终选用版本及下游使用记录。复用 `PreparedContext` 对应的版本和 `ContextStore.record_usage`，最终版装入 XML 后各段记 `prepared`，首段附原输入及压缩后含契约的估算 Token，均在选配源码材料前计算。父版用于生成下一版或最终版供分类、角色使用，均须使用记录写入成功后才记 `applied`。它只证明该调用取得确认答复，任务验收和执行结果须另查。见[分段、复用及失败回归](../../tests/test_capture_history.py)。
+
 强制策略为 `SummarizationMiddleware` 设置 `trigger=("messages", 2)` 和 `keep=("messages", 1)`，由它选中全部已核实历史，保留最后一条用户消息。复用前由宿主逐版核对模型与来源。整段历史已覆盖时复用合格版本，新增历史与父摘要合并压缩。父链中出现不同模型时从可信原文重建。LangChain 中间件不核对持久化来源和模型谱系。见[离线回归](../../tests/test_local_summary.py)。
 
 [历史评测](../evaluation/history_eval.py)的 `evaluate_history()` 仅供获准后显式调用。使用独立进程、临时任务库及日志，以虚构问答实际调用本机摘要，核对任务编号、只读限制、数量和字段关键词，检查来源与当前原话，比较前后 XML 估算量。通过 `get_usage_metadata_callback` 另列模型上报用量。关键词命中不证明语义完全正确。评测不发送下游 Codex 请求，无法证明整题收益。

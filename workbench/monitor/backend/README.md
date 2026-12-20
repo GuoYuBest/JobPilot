@@ -1,5 +1,7 @@
 # 本地监控 API
 
+`capture.failed` 沿用监测事件白名单，只展示固定告警。监测接口不读取[独立样本库](../../capture/README.md)。
+
 [材料精简](../../models/README.md#强制选材)的四种 `material.*` 事件复用现有 MonitorEvent 数值字段与固定消息白名单。模型调用有耗时，文本计量有前后估算值，不向页面传输候选和结果正文。
 
 仅 `codex.requested` 和 `gemma.requested` 可附带 [model 和 model_source](../../logger/event_labels.py)。`requested` 表示明确下发的型号，`configured` 表示 Codex 本机配置预期。两者均不能证明服务端最终执行版本。历史记录缺少字段、型号不可信或来源不匹配时省略字段对并保留事件。两种后端共用 `turn.started`、`turn.completed` 和 `turn.failed`。

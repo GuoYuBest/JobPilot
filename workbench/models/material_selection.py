@@ -4,7 +4,7 @@ import json
 import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from contextvars import Context, ContextVar
+from contextvars import ContextVar
 from time import perf_counter
 from typing import Annotated, Literal, LiteralString
 
@@ -12,6 +12,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from pydantic import Field, TypeAdapter
 
 from backend.config.settings import GemmaStages
+from workbench.capture import decisions
 from workbench.logger import log_event
 from workbench.logger.swe_tools import estimate_output_tokens
 from workbench.tools.tool_scope import redact_source
@@ -60,15 +61,16 @@ def select_material(
     """拒绝越界、重复、截断或无效答复。调用前后均检查宿主状态。"""
     from workbench.workflow.intent.task_state import UnconfirmedResultError
 
-    from .query_features import _invoke_gemma
+    from .query_features import _invoke_gemma, _validate_picks
 
     if not 1 <= len(parts) <= 24:
         raise ValueError("候选数量越界")
     # 尽量展示整块，避免同质前缀挤掉分支。最终提示预算仍由调用适配器按字节校验。
     clean = [redact_source(part) for part in parts]
     for limit in (512, 150, 64, 36):
+        previews = [p[:limit] for p in clean]
         text = json.dumps(
-            {"kind": kind, "candidates": {i: p[:limit] for i, p in enumerate(clean, 1)}},
+            {"kind": kind, "candidates": dict(enumerate(previews, 1))},
             ensure_ascii=False,
         )
         if len(text.encode()) <= 6000:
@@ -78,12 +80,17 @@ def select_material(
     started = perf_counter()
     ok = False
     try:
-        answer = Context().run(_invoke_gemma, _PROMPT, text, _IDS.json_schema(), usage.append)
-        ids = _IDS.validate_json(answer, strict=True)
-        if len(set(ids)) != len(ids) or any(i > len(parts) for i in ids):
-            raise ValueError
-        ok = True
-        return tuple(ids)
+        stage: decisions.Stage = "h" if kind == "handoff" else "g"
+        with decisions.decision(stage, previews, kind=kind) as trace:
+            answer = decisions.isolated(
+                _invoke_gemma, _PROMPT, text, _IDS.json_schema(), usage.append
+            )
+            decisions.check("schema", tokens=usage[0] if usage else None)
+            ids = tuple(_IDS.validate_json(answer, strict=True))
+            _validate_picks(ids, range(1, len(parts) + 1))
+            trace.choose(ids)
+            ok = True
+            return ids
     except Exception:
         raise UnconfirmedResultError("本机 Gemma 选材未确认，已停止交付。") from None
     finally:
@@ -98,11 +105,25 @@ def select_material(
         guard()
 
 
-def record_delivery(kind: MaterialKind, before: str, after: str) -> None:
-    """统计准备交付的文本估算量，不代替 CLI 签收和模型实际用量。"""
+def record_delivery(
+    kind: MaterialKind, before: str, after: str, *, decision_key: str | None = None
+) -> None:
+    """交接准备完成或工具回执经 CLI 签收后统计估算量，不计为模型实际用量。"""
+    before_tokens = estimate_output_tokens(before)
+    after_tokens = estimate_output_tokens(after)
     log_event(
         _EVENTS[kind],
         "材料准备完成",
-        before_tokens=estimate_output_tokens(before),
-        after_tokens=estimate_output_tokens(after),
+        before_tokens=before_tokens,
+        after_tokens=after_tokens,
     )
+    if decision_key:
+        action: decisions.Use = "delivered"
+        if kind == "handoff":
+            action = "prepared" if before != after else "unused"
+        decisions.mark(
+            decision_key,
+            action,
+            before=before_tokens,
+            after=after_tokens,
+        )

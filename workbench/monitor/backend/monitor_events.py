@@ -28,6 +28,7 @@ _MESSAGES = {
     **{event: SKIP_MESSAGES[reason] for event, reason in SKIP_EVENTS.items()},
     "log.unavailable": "开发日志文件不可用",
     "config.failed": "开发配置加载失败",
+    "capture.failed": "采集不完整，禁止用作训练依据",
     "request.started": "开发请求开始",
     "request.paused": "等待用户确认",
     "request.resumed": "开发任务继续",

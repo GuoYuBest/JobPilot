@@ -15,7 +15,9 @@ from typing import TYPE_CHECKING
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from backend.config.settings import GemmaStages
+from workbench.capture import decisions
 from workbench.logger import log_event
+from workbench.logger.retrieval_metrics import SkipReason
 from workbench.models.query_features import extract_features
 
 if TYPE_CHECKING:
@@ -24,6 +26,24 @@ if TYPE_CHECKING:
 
     from .code_index import Symbol
     from .semantic_rank import SemanticRanker
+
+
+def capture_skip(stage: decisions.Stage, reason: SkipReason) -> None:
+    """沿用检索日志的判断，只将固定类别写入采集库。"""
+    match reason.rpartition("_")[2]:
+        case "reuse":
+            decisions.skip(stage, "cache")
+        case "limit" | "batch":
+            decisions.skip(stage, "limit")
+        case "scope" | "changed":
+            decisions.skip(stage, "scope")
+        case "few" | "empty":
+            decisions.skip(stage, decisions.NO_OPTIONS)
+        case "private" | "gap" | "all":
+            decisions.skip(stage, "protected")
+        case _:
+            decisions.skip(stage, "ineligible")
+
 
 # 高频环境、交付和格式词不能单独决定主题。
 _NOISE = set(
