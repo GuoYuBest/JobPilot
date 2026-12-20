@@ -1,5 +1,6 @@
 """独占定位实验。由宿主固定候选边界，模型只选编号，跨角色重新解析当前定义。"""
 
+from collections.abc import Iterable
 from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
@@ -182,6 +183,13 @@ def role_sources(
     requested = preferred_symbols(locations).difference(keys)
     extras = _handoff(scope, index, sources, requested)
     keys.update(dict.fromkeys(extras[:3]))
+    return collect_evidence(keys, index, sources)
+
+
+def collect_evidence(
+    keys: Iterable[str], index: SourceIndex, sources: dict[str, str]
+) -> SourceEvidence:
+    """仅从已冻结的公开源码快照按选择顺序还原定义，不打开新文件。"""
     lines: dict[str, list[str]] = {}
     selected = tuple(_with_source(index.symbols[k], lines, sources) for k in keys)
     return SourceEvidence(

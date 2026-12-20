@@ -1,5 +1,7 @@
 # 监测页面源码
 
+[选材专项](GemmaEvidence.tsx)复用 Gemma 页现有只读轮询、同表列布局、比例与计量格式。[验证与统计](gemma-evidence.ts)按 [EvidenceReport](../../../evaluation/evidence_report.py) 的题号顺序、分卷、阶段和计量限制检查 `offline.evidence`，再按首个失分环节还原各项分母。旧接口缺字段时保留原页面。专项独立保存所选轮次，缺档时不替换为另一轮。LangChain 模型回调不负责浏览器选列与阶段分母，页面无模型请求。见[契约及组件测试](gemma-report.test.ts)。
+
 [Gemma 评测](GemmaPanel.tsx)通过 `#gemma` 懒加载，可见时用 `useTaskRead` 轮询[只读接口](gemma-report.ts) `GET /api/gemma`，沿用超时、失败保留和取消旧读取机制。页面只展示离线检索和离线工具筛选实验。GP 报告由代码评测页读取。保留 `isGemmaReport` 对完整接口的契约验证。
 
 `RetrievalPanel` 按轮次编号选择 `static`、`gemma` 和可选 `codex`。复用 `validScore` 核对样本、比例和计量，同一报告内用 `known_tokens` 与 `unknown_usage` 判断能否展示差额，复用 `ratio`、`formatCount` 和 `duration`。排序指标按各列实际样本展示，复算初排时标注来源。缺少排序依据时保留空值。LangChain 模型和回调接口不承担浏览器选列与派生展示。见[组件与接口测试](gemma-report.test.ts)及[导航测试](navigation.test.ts)。

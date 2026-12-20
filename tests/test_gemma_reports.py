@@ -7,7 +7,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
+from workbench.evaluation.evidence_report import EvidenceRow, case_ids
 from workbench.evaluation.retrieval_eval import snapshot_digest
 from workbench.monitor.backend import gemma_reports
 from workbench.monitor.backend.gemma_reports import p95, read_gemma_reports
@@ -110,6 +112,105 @@ def _sample() -> dict[str, Any]:
         "extra_ms": 120,
         "gemma_tokens": [420],
     }
+
+
+def test_evidence_split_and_recorded_time_order(tmp_path: Path) -> None:
+    regular = case_ids("diagnostic")
+    reserved = case_ids("holdout")
+    assert (len(regular), len(reserved)) == (40, 20)
+    assert not set(regular).intersection(reserved)
+    assert reserved == [
+        f"{letter}{number:02d}"
+        for letter, start, stop in [
+            ("A", 6, 9),
+            ("B", 9, 13),
+            ("C", 9, 13),
+            ("D", 9, 13),
+            ("E", 7, 9),
+            ("F", 6, 9),
+        ]
+        for number in range(start, stop)
+    ]
+    _write(tmp_path, 1, _report())
+    for index in range(1, 8):
+        folder = tmp_path / f"evidence-{index:032x}"
+        folder.mkdir()
+        rows = [
+            dict(
+                id=key,
+                role="review",
+                stage="handoff" if key.startswith("E") else "rank",
+                outcome="wrong_handoff" if key.startswith("E") else "pool_empty",
+                calls=int(key.startswith("E")),
+                known_tokens=0,
+                usage_reports=0,
+                elapsed_ms=0,
+            )
+            for key in reserved
+        ]
+        data: dict[str, Any] = dict(
+            id=folder.name,
+            timestamp=f"2026-01-01T00:00:0{9 - index}Z",
+            model="gemma4:12b",
+            head="a" * 40,
+            dirty=False,
+            bank_sha256="b" * 64,
+            snapshot="c" * 64,
+            split="holdout",
+            rows=rows,
+        )
+        if index == 3:
+            rows[-1]["id"] = rows[0]["id"]
+        elif index == 4:
+            data["model"] = "gemma:private"
+        elif index == 5:
+            data["timestamp"] = "2026-02-30T12:00:00Z"
+        elif index == 6:
+            data["split"] = "diagnostic"
+        elif index == 7:
+            rows[0]["id"] = regular[0]
+        path = folder / "report.json"
+        path.write_text(json.dumps(data), encoding="utf8")
+        os.utime(path, (1700000000 + index, 1700000000 + index))
+    result = read_gemma_reports(tmp_path)
+    assert result.skipped == 5 and len(result.retrieval) == 1
+    assert [r.id for r in result.evidence] == [f"evidence-{i:032x}" for i in (1, 2)]
+    assert "private" not in result.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(stage="handoff", calls=1),
+        dict(id="E01"),
+        dict(outcome="model_error"),
+        dict(stage="primary", outcome="wrong_primary"),
+        dict(stage="rank", outcome="pool_empty"),
+        dict(stage="role", outcome="related_absent"),
+        dict(stage="role", outcome="wrong_related", id="D01"),
+        dict(calls=1),
+        dict(calls=True),
+        dict(usage_reports=0, known_tokens=1),
+        dict(usage_reports=3),
+        dict(known_tokens=2**53),
+        dict(elapsed_ms=float("inf")),
+        dict(role="unknown"),
+        dict(raw="private"),
+    ],
+)
+def test_evidence_rejects_cross_stage_and_usage_errors(change: dict[str, object]) -> None:
+    row = dict(
+        id="B01",
+        role="planning",
+        stage="excerpt",
+        outcome="passed",
+        calls=2,
+        known_tokens=0,
+        usage_reports=1,
+        elapsed_ms=5.5,
+    )
+    with pytest.raises(ValidationError):
+        EvidenceRow.model_validate({**row, **change})
 
 
 def test_retrieval_comparison_and_empty_denominators(tmp_path: Path) -> None:

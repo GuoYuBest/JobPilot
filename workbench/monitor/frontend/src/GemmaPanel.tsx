@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import { ArrowUpRight, ChartNoAxesCombined, FlaskConical, RefreshCw } from 'lucide-react'
 import { ratio } from './evaluation'
+import { GemmaEvidence } from './GemmaEvidence'
+import type { Evidence } from './gemma-evidence'
 import { readGemma, type Delivery, type Retrieval } from './gemma-report'
 import { duration, formatCount } from './labels'
 import { useTaskRead } from './use-task-read'
@@ -53,7 +55,13 @@ function savings(score: Score, direct: Score) {
   </span>
 }
 
-function RetrievalPanel({ runs, unavailable }: { runs: Retrieval[]; unavailable: boolean }) {
+type RetrievalProps = { runs: Retrieval[]; unavailable: boolean; evidence?: Evidence[] }
+
+function RetrievalPanel({ runs, unavailable, evidence = [] }: RetrievalProps) {
+  const [selectedEvidence, setSelectedEvidence] = useState<string>()
+  const evidenceId = selectedEvidence ?? evidence[0]?.id
+  const hasEvidence = !!evidenceId
+  const Header = hasEvidence ? 'tbody' : 'thead'
   const [selection, setSelection] = useState<Record<Method, string>>()
   const latest = runs[0]?.id
   // 首次切换时保留其余两列的编号，避免新归档改变正在查看的对照组。
@@ -94,11 +102,13 @@ function RetrievalPanel({ runs, unavailable }: { runs: Retrieval[]; unavailable:
     <div className="panel-bar">
       <h2><ChartNoAxesCombined />离线检索对照</h2>
     </div>
-    {runs.length ? <>
+    {(hasEvidence || runs.length > 0) && (
       <div className="gemma-compare">
         <table aria-label="离线检索对照">
-          <thead><tr>
-            <th scope="col">指标<small>历史轮次</small><small>{common ? common.static.cases + ' 道题' : '模型与样本'}</small></th>
+          {hasEvidence && <GemmaEvidence runs={evidence} id={evidenceId} onSelect={setSelectedEvidence} />}
+          {runs.length > 0 && <>
+          <Header className="gemma-retrieval-head"><tr>
+            <th scope="col">{hasEvidence ? '检索对照' : '指标'}<small>历史轮次</small><small>{common ? common.static.cases + ' 道题' : '模型与样本'}</small></th>
             {columns.map(({ method, run, score }) => <th scope="col" key={method}>
               <label htmlFor={'gemma-' + method}>{names[method]}</label>
               <select id={'gemma-' + method} aria-label={names[method] + '历史轮次'}
@@ -113,7 +123,7 @@ function RetrievalPanel({ runs, unavailable }: { runs: Retrieval[]; unavailable:
               {score?.ranking_cases != null && <small>排序样本 {score.ranking_cases} 题{score.initial_replayed && ' · 初排复算'}</small>}
               {!common && run && <small>{revision(run)}</small>}
             </th>)}
-          </tr></thead>
+          </tr></Header>
           <tbody>
             <tr><th scope="rowgroup" colSpan={4}>检索质量</th></tr>
             {quality.map(([label, read]) => comparison(label, read))}
@@ -135,8 +145,11 @@ function RetrievalPanel({ runs, unavailable }: { runs: Retrieval[]; unavailable:
               </td>)}
             </tr>
           </tbody>
+          </>}
         </table>
       </div>
+    )}
+    {runs.length ? <>
       <div className="gemma-context" role="status">
         {common && <span>{revision(common)}</span>}<span>{status}</span>
       </div>
@@ -206,7 +219,7 @@ export default function GemmaPanel() {
         {offline.unavailable && '离线归档读取异常。'}{offline.limited && '离线报告数量受限。'}
         {!!offline.skipped && '已跳过 ' + offline.skipped + ' 份离线报告。'}
       </div> : null}
-      <RetrievalPanel runs={offline.retrieval} unavailable={offline.unavailable} />
+      <RetrievalPanel runs={offline.retrieval} unavailable={offline.unavailable} evidence={offline.evidence} />
       <DeliveryPanel rows={offline.delivery} unavailable={offline.unavailable} />
     </>}
     <p>本页只读取已有记录。页面可见时每分钟刷新。时间为浏览器本地时间，离线检索和工具实验按报告修改时间排列。缺失数据或分母为零显示「—」。</p>

@@ -1,0 +1,486 @@
+[
+  {
+    "id": "A01",
+    "task": "在 workbench/evaluation/quiz_models.py 中，找出限制开放题 score 只允许三个分档值的字段校验方法。",
+    "role": "testing",
+    "primary": "workbench/evaluation/quiz_models.py:JudgeGrade._check_grade",
+    "anchor": "value not in (0, 0.5, 1)"
+  },
+  {
+    "id": "A02",
+    "task": "在 workbench/evaluation/quiz_store.py 中，定位题库保存前比较 revision 与当前版本、发现冲突即拒绝的函数。",
+    "role": "development",
+    "primary": "workbench/evaluation/quiz_store.py:_check_revision",
+    "anchor": "current.revision != revision"
+  },
+  {
+    "id": "A03",
+    "task": "在 workbench/monitor/backend/json_body.py 中，定位按原始字节流检查 max_bytes 并对超限请求返回 413 的入口。",
+    "role": "review",
+    "primary": "workbench/monitor/backend/json_body.py:read_json_body",
+    "anchor": "len(raw) + len(block) > max_bytes"
+  },
+  {
+    "id": "A04",
+    "task": "在 workbench/workflow/task_store.py 中，定位会话保存交付回执 receipt 时核对 dispatch_runs 审查完整性的方法。",
+    "role": "review",
+    "primary": "workbench/workflow/task_store.py:TaskSession.confirm_delivery",
+    "anchor": "self._write(self.state, self.task.clarifications, delivery=receipt)"
+  },
+  {
+    "id": "A05",
+    "task": "在 workbench/evaluation/quiz_models.py 中，定位 Question._groups 验证器，查看如何拒绝不同关键词组内重复的备选词。",
+    "role": "development",
+    "primary": "workbench/evaluation/quiz_models.py:Question._groups",
+    "anchor": "if not text or text in seen"
+  },
+  {
+    "id": "A06",
+    "task": "在 workbench/retrieval/models.py 中，确认检索请求的 max_results 默认值、上下界和角色范围在哪个模型定义。",
+    "role": "planning",
+    "primary": "workbench/retrieval/models.py:RetrievalRequest",
+    "anchor": "max_results: int = Field(default=10, ge=1, le=20)"
+  },
+  {
+    "id": "A07",
+    "task": "在 workbench/retrieval/semantic_rank.py 中，定位计算向量 norm 后返回单位向量元组的归一化函数。",
+    "role": "development",
+    "primary": "workbench/retrieval/semantic_rank.py:_normalize",
+    "anchor": "return tuple(x / norm for x in vector)"
+  },
+  {
+    "id": "A08",
+    "task": "在 workbench/retrieval/query.py 中，定位提取多项点名目标的函数，按列表逐组收集 symbol 名称并去重。",
+    "role": "review",
+    "primary": "workbench/retrieval/query.py:named_targets",
+    "anchor": "for group in _LIST.findall(task)"
+  },
+  {
+    "id": "B01",
+    "task": "在 workbench/evaluation/quiz_models.py 中，定位包含 prompt_version 的历史答卷记录类，核对从数据库恢复旧答卷时走哪个 JSON 反序列化入口。",
+    "role": "development",
+    "primary": "workbench/evaluation/quiz_models.py:Run",
+    "anchor": "Run.model_validate_json(data)",
+    "related": "workbench/evaluation/quiz_store.py:_runs"
+  },
+  {
+    "id": "B02",
+    "task": "在 workbench/evaluation/quiz_models.py 中，定位单题开放题裁判结果 JudgeGrade 模型，核对继承的严格输入类型约束。",
+    "role": "development",
+    "primary": "workbench/evaluation/quiz_models.py:JudgeGrade",
+    "anchor": "strict=True",
+    "related": "workbench/evaluation/quiz_models.py:_Record"
+  },
+  {
+    "id": "B03",
+    "task": "在 workbench/evaluation/quiz_store.py 中，定位返回历史答卷及活动状态的读取入口，追踪 comparison_size 对每个模型题库数量的核实。",
+    "role": "review",
+    "primary": "workbench/evaluation/quiz_store.py:read_runs",
+    "anchor": "* COMPARISON_BANKS != size",
+    "related": "workbench/evaluation/quiz_store.py:_comparison_size"
+  },
+  {
+    "id": "B04",
+    "task": "在 workbench/evaluation/quiz_store.py 中，定位缩减后对比规模的标记校验函数，核对该值如何随 runs 历史记录返回。",
+    "role": "planning",
+    "primary": "workbench/evaluation/quiz_store.py:_comparison_size",
+    "anchor": "comparison_size=_comparison_size(db, runs)",
+    "related": "workbench/evaluation/quiz_store.py:read_runs"
+  },
+  {
+    "id": "B05",
+    "task": "在 workbench/monitor/backend/json_body.py 中，定位接收 text 的去重 JSON 解析函数，核验对象字段列表如何检测同名重复键。",
+    "role": "development",
+    "primary": "workbench/monitor/backend/json_body.py:parse_unique_json",
+    "anchor": "len(result) != len(fields)",
+    "related": "workbench/monitor/backend/json_body.py:_unique"
+  },
+  {
+    "id": "B06",
+    "task": "在 workbench/evaluation/quiz_store.py 中，定位题库保存入口 save_library，确认写入前在何处校验乐观版本。",
+    "role": "development",
+    "primary": "workbench/evaluation/quiz_store.py:save_library",
+    "anchor": "current.revision != revision",
+    "related": "workbench/evaluation/quiz_store.py:_check_revision"
+  },
+  {
+    "id": "B07",
+    "task": "在 workbench/workflow/intent/dispatch.py 中，定位按风险及 repairs 次数计算建议档位的方法，追溯没有任务编号时如何查找对应分配项。",
+    "role": "review",
+    "primary": "workbench/workflow/intent/dispatch.py:DispatchPlan.requested_effort",
+    "anchor": "item.task_id == (number or 0)",
+    "related": "workbench/workflow/intent/dispatch.py:DispatchPlan.assignment"
+  },
+  {
+    "id": "B08",
+    "task": "在 workbench/evaluation/quiz_models.py 中，定位根据 actual 和题目要点计算分数的函数，核对哪个模型校验器会重算并拒绝缺项列表不一致。",
+    "role": "review",
+    "primary": "workbench/evaluation/quiz_models.py:score_answer",
+    "anchor": "self.missing != missing",
+    "related": "workbench/evaluation/quiz_models.py:Result._validate_score"
+  },
+  {
+    "id": "B09",
+    "task": "在 workbench/retrieval/semantic_rank.py 中，定位计算 BGE 余弦相似度的公开方法，追踪对缓存中缺失的 texts 怎样去重编码。",
+    "role": "development",
+    "primary": "workbench/retrieval/semantic_rank.py:SemanticRanker.scores",
+    "anchor": "if key not in self._vectors",
+    "related": "workbench/retrieval/semantic_rank.py:SemanticRanker._score_vectors"
+  },
+  {
+    "id": "B10",
+    "task": "在 workbench/retrieval/code_search.py 中，定位将符号转成编号卡的函数，审查哪些证据在制卡前会因密钥或脱敏命中被拒绝。",
+    "role": "review",
+    "primary": "workbench/retrieval/code_search.py:build_candidate_cards",
+    "anchor": "PRIVATE_KEY.search(s.code)",
+    "related": "workbench/context/code_map.py:_build_evidence_cards"
+  },
+  {
+    "id": "B11",
+    "task": "在 workbench/logger/event_labels.py 中，定位生成请求摘要并可引用 previous_request 的函数，检查遇到否定内容时如何拆分正向与排除信息。",
+    "role": "development",
+    "primary": "workbench/logger/event_labels.py:summarize_request",
+    "anchor": "negative.append(part[match.start() :])",
+    "related": "workbench/logger/event_labels.py:_split_request"
+  },
+  {
+    "id": "B12",
+    "task": "在 workbench/retrieval/routes.py 中，定位从 task 抽取 verb 及 API 路径的函数，查明哪些条件会让点名路由直接跳过符号筛选。",
+    "role": "planning",
+    "primary": "workbench/retrieval/routes.py:route_mentions",
+    "anchor": "if route_mentions(task)",
+    "related": "workbench/retrieval/code_search.py:candidate_block"
+  },
+  {
+    "id": "C01",
+    "task": "在 workbench/monitor/assistance.py 中，规划本机辅助任务型号显示的调整。定位仅读配置、不探测 Ollama 的型号映射函数及验证只读接口不会触发生成的测试。",
+    "role": "planning",
+    "primary": "workbench/monitor/assistance.py:get_assist_models",
+    "anchor": "generate.assert_not_called()",
+    "related": "tests/test_assist_api.py:test_read_models_only"
+  },
+  {
+    "id": "C02",
+    "task": "在 workbench/context/workbench_docs.py 中，定位根据 query 压缩测试指南的函数，并查找项目资料装配时传入监测主题的调用点。",
+    "role": "development",
+    "primary": "workbench/context/workbench_docs.py:compact_test_guide",
+    "anchor": "compact_test_guide(body, query, monitor_topic)",
+    "related": "workbench/context/project_context.py:load_project_documents"
+  },
+  {
+    "id": "C03",
+    "task": "在 workbench/evaluation/question_bank.py 中，定位离线 question bank 文件读取入口，并选择覆盖本地文件缺失时 HTTP 404 的真实测试用例。",
+    "role": "testing",
+    "primary": "workbench/evaluation/question_bank.py:read_question_bank",
+    "anchor": "client.get(_URL, headers=_HEADERS).status_code == 404",
+    "related": "tests/test_question_bank.py:test_missing_empty_damaged_and_access_control"
+  },
+  {
+    "id": "C04",
+    "task": "在 workbench/workflow/delivery.py 中，定位判断交付证据缺口的函数，审查持久化任务校验回执时如何拒绝 delivery 版本不匹配。",
+    "role": "review",
+    "primary": "workbench/workflow/delivery.py:delivery_gap",
+    "anchor": "self.delivery.revision + 1 != self.revision",
+    "related": "workbench/workflow/task_store.py:DevelopmentTask.validate_delivery"
+  },
+  {
+    "id": "C05",
+    "task": "在 workbench/evaluation/quiz_store.py 中，规划开放题裁判启动变更，定位按 run_id 开始评审的函数及记录目标答卷编号的活动进度模型。",
+    "role": "planning",
+    "primary": "workbench/evaluation/quiz_store.py:start_judge",
+    "anchor": "judge_run_id: Identifier | None",
+    "related": "workbench/evaluation/quiz_store.py:ActiveRun"
+  },
+  {
+    "id": "C06",
+    "task": "在 workbench/tools/agent_tools.py 中，定位分叉会话可用操作提示生成函数，修改前核对角色工具指令中传递 can_write 的调用点。",
+    "role": "development",
+    "primary": "workbench/tools/agent_tools.py:fork_tool_hint",
+    "anchor": "fork_tool_hint(role, can_write)",
+    "related": "workbench/models/role_contract.py:_tool_rules"
+  },
+  {
+    "id": "C07",
+    "task": "在 workbench/agents/role_agents.py 中，定位 invoke_role 角色调用入口，并选择同一项目经理切换阶段后讨论指令不泄漏的回归用例。",
+    "role": "testing",
+    "primary": "workbench/agents/role_agents.py:invoke_role",
+    "anchor": "assert system.content.endswith(expected)",
+    "related": "tests/test_role_agents.py:test_same_manager_agent_switches_phases_without_leaking_into_discussion"
+  },
+  {
+    "id": "C08",
+    "task": "在 workbench/workflow/task_store.py 中，定位只读任务快照且不创建数据库的函数，审查取消检查在命令已开始 in_flight 时如何调用它。",
+    "role": "review",
+    "primary": "workbench/workflow/task_store.py:read_task_snapshot",
+    "anchor": "task = read_task_snapshot(request_id)",
+    "related": "workbench/workflow/task_store.py:check_cancellation"
+  },
+  {
+    "id": "C09",
+    "task": "在 workbench/retrieval/index.py 中，定位一跳关联候选生成方法，追踪如何给 tests 排序并区分测试函数和辅助函数。",
+    "role": "development",
+    "primary": "workbench/retrieval/index.py:SourceIndex.related",
+    "anchor": "is_helper = not is_test_case(item)",
+    "related": "workbench/retrieval/index.py:_rank_tests"
+  },
+  {
+    "id": "C10",
+    "task": "在 workbench/retrieval/code_search.py 中，定位按依赖和重叠范围筛选符号的函数，选择验证 limit 为零时无结果的静态排序用例。",
+    "role": "testing",
+    "primary": "workbench/retrieval/code_search.py:rank_symbols",
+    "anchor": "assert not rank_symbols(_QUERY, pool, limit=0)",
+    "related": "tests/test_code_search.py:test_static_ranking_dependency_overlap_and_missing"
+  },
+  {
+    "id": "C11",
+    "task": "在 workbench/retrieval/query.py 中，规划检索范围调整，定位通过 with_paths 判断任务能否预检索的入口，核查单文件候选扩充前如何调用它。",
+    "role": "planning",
+    "primary": "workbench/retrieval/query.py:can_discover",
+    "anchor": "not can_discover(task, with_paths=True)",
+    "related": "workbench/retrieval/search.py:_can_expand"
+  },
+  {
+    "id": "C12",
+    "task": "在 workbench/logger/event_labels.py 中，定位校验日志 model_source 和模型名称组合的函数，复核覆盖写入与读取双方校验的公开回归用例。",
+    "role": "review",
+    "primary": "workbench/logger/event_labels.py:is_model_label",
+    "anchor": "display = MonitorEvent.model_validate_json(raw)",
+    "related": "tests/test_llm_logger.py:test_model_labels_are_verified_on_write_and_read"
+  },
+  {
+    "id": "D01",
+    "task": "在 workbench/evaluation/quiz_models.py 中，定位答卷最终校验方法，检查 judge 给出的 evidence 是否逐字属于答卷开放题原文。",
+    "role": "review",
+    "primary": "workbench/evaluation/quiz_models.py:Run._check_run",
+    "anchor": "row.evidence not in answers[row.id]"
+  },
+  {
+    "id": "D02",
+    "task": "在 workbench/evaluation/quiz_store.py 中，定位按模型删除一组对比答卷的事务入口，核对实际 model 数量是否符合预期 bank 规模。",
+    "role": "development",
+    "primary": "workbench/evaluation/quiz_store.py:delete_comparison_model",
+    "anchor": "len({run.model for run in batch}) != expected // COMPARISON_BANKS"
+  },
+  {
+    "id": "D03",
+    "task": "在 workbench/workflow/task_store.py 中，定位将 pending、messages 和回执存为快照的底层方法，检查 snapshot 序列化后是否进行了模型回读验证。",
+    "role": "review",
+    "primary": "workbench/workflow/task_store.py:TaskSession._write",
+    "anchor": "checked = DevelopmentTask.model_validate_json(snapshot)"
+  },
+  {
+    "id": "D04",
+    "task": "在 workbench/workflow/task_store.py 中，定位负责加载旧回执和 SHA256 摘要校验的 _decode_task，核对任务编号和 revision 与行记录一致的条件。",
+    "role": "development",
+    "primary": "workbench/workflow/task_store.py:_decode_task",
+    "anchor": "task.request_id != request_id or task.revision != revision"
+  },
+  {
+    "id": "D05",
+    "task": "在 workbench/tools/tool_scope.py 中，定位扫描工作台 Git 来源清单的内部函数，检查已限定范围时如何收窄 names 集合。",
+    "role": "planning",
+    "primary": "workbench/tools/tool_scope.py:_sources",
+    "anchor": "names.intersection_update(scope.selected)"
+  },
+  {
+    "id": "D06",
+    "task": "在 workbench/evaluation/quiz_store.py 中，定位启动题库作答的函数，核对执行 comparison 时如何拒绝不一致的模型名。",
+    "role": "testing",
+    "primary": "workbench/evaluation/quiz_store.py:start_run",
+    "anchor": "run.model != comparison.model"
+  },
+  {
+    "id": "D07",
+    "task": "在 workbench/agents/role_agents.py 中，定位构建 LangChain 角色实例的工厂函数，找到动态提示 middleware 的注册点。",
+    "role": "development",
+    "primary": "workbench/agents/role_agents.py:_create_role_agent",
+    "anchor": "middleware=[build_prompt]"
+  },
+  {
+    "id": "D08",
+    "task": "在 workbench/workflow/intent/role_dispatch.py 中，定位角色分派中实际调用代理并保存搜读统计的方法，检查修复批次 repairs 怎样参与建议档位计算。",
+    "role": "review",
+    "primary": "workbench/workflow/intent/role_dispatch.py:RoleDispatch._invoke",
+    "anchor": "effort = plan.dispatch.requested_effort(number, repairs)"
+  },
+  {
+    "id": "D09",
+    "task": "在 workbench/retrieval/search.py 中，定位文件内合并 lexical 和 dense 候选的内部排序函数，确认如何抑制重叠定义。",
+    "role": "development",
+    "primary": "workbench/retrieval/search.py:_rank_file",
+    "anchor": "not any(_overlap(item, other) for other in pool)"
+  },
+  {
+    "id": "D10",
+    "task": "在 workbench/retrieval/retriever.py 中，定位生成 missing 线索的方法，找到判断接口关联 required 未完整覆盖的差集。",
+    "role": "review",
+    "primary": "workbench/retrieval/retriever.py:CodeRetriever._gaps",
+    "anchor": "required - keys"
+  },
+  {
+    "id": "D11",
+    "task": "在 workbench/logger/codex_events.py 中，定位接收 CLI 事件字节行的方法，确认用量 usage 对象类型异常的防护条件。",
+    "role": "testing",
+    "primary": "workbench/logger/codex_events.py:CodexEvents.handle_line",
+    "anchor": "if not isinstance(usage, dict)"
+  },
+  {
+    "id": "D12",
+    "task": "在 workbench/logger/event_labels.py 中，定位诊断命令失败原因的分类函数，确认 diagnostics 文本如何截取尾部并统一大小写。",
+    "role": "planning",
+    "primary": "workbench/logger/event_labels.py:classify_tool_failure",
+    "anchor": "tail = value[-4096:].casefold()"
+  },
+  {
+    "id": "E01",
+    "task": "在 workbench/evaluation/quiz_store.py 中，交接只缺非阻塞领取评测工作锁的函数，请只补充获得 SQLite 租约的那一项。",
+    "role": "development",
+    "primary": "workbench/evaluation/quiz_store.py:_claim_worker",
+    "handoff": [
+      "workbench/evaluation/quiz_store.py:_check_available",
+      "workbench/evaluation/quiz_store.py:_claim_worker",
+      "workbench/evaluation/quiz_store.py:_activity",
+      "workbench/evaluation/quiz_store.py:_launch"
+    ]
+  },
+  {
+    "id": "E02",
+    "task": "在 workbench/workflow/task_store.py 中，交接已经包含保存与确认逻辑，仅补充按预期版本认领任务并消费待确认澄清内容的会话方法。",
+    "role": "review",
+    "primary": "workbench/workflow/task_store.py:TaskSession.claim",
+    "handoff": [
+      "workbench/workflow/task_store.py:TaskSession.save",
+      "workbench/workflow/task_store.py:TaskSession.confirm_delivery",
+      "workbench/workflow/task_store.py:TaskSession.apply_decision",
+      "workbench/workflow/task_store.py:TaskSession.claim"
+    ]
+  },
+  {
+    "id": "E03",
+    "task": "在 workbench/evaluation/quiz_models.py 中，已有分值校验位置，仅补充判分理由必须含中文的字段校验器。",
+    "role": "testing",
+    "primary": "workbench/evaluation/quiz_models.py:JudgeGrade._check_reason",
+    "handoff": [
+      "workbench/evaluation/quiz_models.py:JudgeGrade._check_reason",
+      "workbench/evaluation/quiz_models.py:JudgeGrade._check_grade",
+      "workbench/evaluation/quiz_models.py:Question._chinese",
+      "workbench/evaluation/quiz_models.py:JudgeReport._check_report"
+    ]
+  },
+  {
+    "id": "E04",
+    "task": "在 workbench/tools/agent_tools.py 中，角色分叉工具列表已知，仅补充将动作请求解包并核对 allowed 权限的函数。",
+    "role": "review",
+    "primary": "workbench/tools/agent_tools.py:resolve_fork_tool",
+    "handoff": [
+      "workbench/tools/agent_tools.py:tool_specs",
+      "workbench/tools/agent_tools.py:fork_tool_specs",
+      "workbench/tools/agent_tools.py:resolve_fork_tool",
+      "workbench/tools/agent_tools.py:fork_tool_hint"
+    ]
+  },
+  {
+    "id": "E05",
+    "task": "在 workbench/tools/tool_scope.py 中，交接已给出文件读取位置，请只补充把传入绝对路径转换为仓库相对路径的规范化函数。",
+    "role": "development",
+    "primary": "workbench/tools/tool_scope.py:normalize_path",
+    "handoff": [
+      "workbench/tools/tool_scope.py:check_path",
+      "workbench/tools/tool_scope.py:normalize_path",
+      "workbench/tools/tool_scope.py:require_source",
+      "workbench/tools/tool_scope.py:read_text"
+    ]
+  },
+  {
+    "id": "E06",
+    "task": "在 workbench/agents/role_agents.py 中，已有角色创建和执行位置，只需补充按角色复用现有代理、拒绝更换绑定模型的缓存入口。",
+    "role": "planning",
+    "primary": "workbench/agents/role_agents.py:get_agent",
+    "handoff": [
+      "workbench/agents/role_agents.py:get_agent",
+      "workbench/agents/role_agents.py:invoke_role",
+      "workbench/agents/role_agents.py:_create_role_agent",
+      "workbench/agents/role_agents.py:_change_records"
+    ]
+  },
+  {
+    "id": "E07",
+    "task": "在 workbench/logger/command_labels.py 中，已有命令展示参数，单独补充返回完整操作列表且能收集 read_kinds 的公开函数。",
+    "role": "review",
+    "primary": "workbench/logger/command_labels.py:command_actions",
+    "handoff": [
+      "workbench/logger/command_labels.py:parse_command",
+      "workbench/logger/command_labels.py:classify_read",
+      "workbench/logger/command_labels.py:command_actions",
+      "workbench/logger/command_labels.py:is_command_action"
+    ]
+  },
+  {
+    "id": "E08",
+    "task": "在 workbench/retrieval/semantic_rank.py 中，仅补充按用户计数共享语义排序实例、最后一个调用者退出时触发回收的上下文管理器。",
+    "role": "development",
+    "primary": "workbench/retrieval/semantic_rank.py:open_ranker",
+    "handoff": [
+      "workbench/retrieval/semantic_rank.py:SemanticRanker._release",
+      "workbench/retrieval/semantic_rank.py:SemanticRanker.scores",
+      "workbench/retrieval/semantic_rank.py:SemanticRanker.rerank",
+      "workbench/retrieval/semantic_rank.py:open_ranker"
+    ]
+  },
+  {
+    "id": "F01",
+    "task": "在 workbench/evaluation/question_bank.py 中，找出编号为 UUID 且 answer 允许为空的外部题目类型，排除整份题库的来源检查。",
+    "role": "development",
+    "primary": "workbench/evaluation/question_bank.py:Question",
+    "anchor": "answer: str | None"
+  },
+  {
+    "id": "F02",
+    "task": "在 workbench/evaluation/quiz_store.py 中，定位单次保存裁判报告时检查并附加 judge 快照的函数，排除启动评审和删除对比记录。",
+    "role": "review",
+    "primary": "workbench/evaluation/quiz_store.py:_attach_judge",
+    "anchor": "run.judge.model_dump_json()"
+  },
+  {
+    "id": "F03",
+    "task": "在 workbench/evaluation/quiz_models.py 中，定位仅在一个题库内核实 questions 题面唯一性的方法，排除题库名称去重。",
+    "role": "testing",
+    "primary": "workbench/evaluation/quiz_models.py:Dataset._unique",
+    "anchor": "normalized(q.question) for q in self.questions"
+  },
+  {
+    "id": "F04",
+    "task": "在 workbench/workflow/task_store.py 中，定位批量读取摘要、累计 skipped 并跳过损坏快照的函数，排除单条任务读取。",
+    "role": "planning",
+    "primary": "workbench/workflow/task_store.py:read_task_summaries",
+    "anchor": "summaries[request_id] = summary"
+  },
+  {
+    "id": "F05",
+    "task": "在 workbench/evaluation/quiz_store.py 中，定位探测 active 评测是否中断并通过 judge_run_id 区分普通任务与裁判的函数，排除只在忙时抛冲突的检查。",
+    "role": "testing",
+    "primary": "workbench/evaluation/quiz_store.py:_activity",
+    "anchor": "cause = _JUDGE_INTERRUPTED if active.judge_run_id else _INTERRUPTED"
+  },
+  {
+    "id": "F06",
+    "task": "在 workbench/retrieval/semantic_rank.py 中，查找对 query 与 texts 配对后使用 cross encoder 重新排序的方法，排除向量相似度打分。",
+    "role": "review",
+    "primary": "workbench/retrieval/semantic_rank.py:SemanticRanker.rerank",
+    "anchor": "self._cross.score([(query, text) for text in texts])"
+  },
+  {
+    "id": "F07",
+    "task": "在 workbench/retrieval/routes.py 中，定位以 method 和 path 为参数、优先匹配参数个数最少的路由方法，排除任务原话解析。",
+    "role": "development",
+    "primary": "workbench/retrieval/routes.py:RouteIndex.resolve",
+    "anchor": "return [key for key, count in matches.items() if count == best]"
+  },
+  {
+    "id": "F08",
+    "task": "在 workbench/logger/command_labels.py 中，定位同时返回程序名和有限数量操作摘要的命令展示入口，排除汇总全部命令活动的列表函数。",
+    "role": "planning",
+    "primary": "workbench/logger/command_labels.py:parse_command",
+    "anchor": "_parse_actions(command, _MAX_ACTIONS)"
+  }
+]

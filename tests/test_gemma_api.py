@@ -7,6 +7,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from backend.config import DevelopmentLogSettings
+from workbench.evaluation.evidence_report import case_ids
 from workbench.logger import configure_llm_logging, request_context, shutdown_llm_logging
 from workbench.logger.retrieval_metrics import measure_retrieval, record_skip
 from workbench.models import query_features
@@ -167,6 +168,7 @@ def test_gemma_access_and_missing_or_unavailable_data(tmp_path: Path) -> None:
             == 405
         )
         empty = client.get("/api/gemma", headers=_HEADERS).json()
+        assert empty["offline"]["evidence"] == []
         assert empty["runtime"]["requests"] == 0 and not empty["runtime"]["recent"]
         assert all(s["p95_ms"] is None for s in empty["runtime"]["stages"])
         with patch(
@@ -174,3 +176,45 @@ def test_gemma_access_and_missing_or_unavailable_data(tmp_path: Path) -> None:
         ):
             error = client.get("/api/gemma", headers=_HEADERS)
             assert error.status_code == 503 and "private" not in error.text
+
+
+def test_evidence_only_dashboard_keeps_usage_and_skips_unsafe_round(tmp_path: Path) -> None:
+    reports = tmp_path / "output" / "tests"
+    folder = reports / ("evidence-" + "a" * 32)
+    folder.mkdir(parents=True)
+    data = dict(
+        id=folder.name,
+        timestamp="2026-12-20T00:00:00+00:00",
+        model="gemma4:12b",
+        head="a" * 40,
+        dirty=False,
+        bank_sha256="b" * 64,
+        snapshot="c" * 64,
+        split="diagnostic",
+        rows=[
+            dict(
+                id=key,
+                role="testing",
+                stage="handoff" if key.startswith("E") else "excerpt",
+                outcome="passed",
+                calls=1 if key.startswith("E") else 2,
+                known_tokens=0,
+                usage_reports=int(key != "A01"),
+                elapsed_ms=10.5,
+            )
+            for key in case_ids("diagnostic")
+        ],
+    )
+    body = json.dumps(data)
+    (folder / "report.json").write_text(body, encoding="utf8")
+    for name in ("b", "c"):
+        bad = reports / ("evidence-" + name * 32)
+        bad.mkdir()
+        content = body if name == "b" else json.dumps({**data, "id": bad.name, "prompt": "private"})
+        (bad / "report.json").write_text(content, encoding="utf8")
+    with TestClient(create_app(tmp_path), base_url=_URL, headers=_HEADERS) as client:
+        response = client.get("/api/gemma")
+        assert response.status_code == 200 and "private" not in response.text
+        offline = response.json()["offline"]
+        assert offline["skipped"] == 2 and not offline["retrieval"]
+        assert offline["evidence"] == [data]

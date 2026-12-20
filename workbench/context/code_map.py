@@ -65,16 +65,23 @@ def _build_evidence_cards(task: str, symbols: list[Symbol]) -> list[str]:
     return build_candidate_cards(symbols)
 
 
-def select_handoff_evidence(task: str, candidates: list[Symbol]) -> tuple[str, ...]:
+def select_handoff_evidence(
+    task: str, candidates: list[Symbol], *, record_tokens: Callable[[int], None] | None = None
+) -> tuple[str, ...]:
     """仅在宿主核准的交接候选中补选，按 Gemma 返回的顺序还原限定名。"""
     if not 1 <= len(candidates) <= 8 or len(task) > 4096:
         raise ValueError("交接补选输入无效")
-    ids = select_candidates(task, _build_evidence_cards(task, candidates))
+    ids = select_candidates(
+        task, _build_evidence_cards(task, candidates), record_tokens=record_tokens
+    )
     return tuple(candidates[i - 1].name for i in ids)
 
 
 def select_role_evidence(
-    task: str, candidates: list[tuple[str, Symbol]]
+    task: str,
+    candidates: list[tuple[str, Symbol]],
+    *,
+    record_tokens: Callable[[int], None] | None = None,
 ) -> dict[Role, tuple[int, ...]]:
     """Gemma 仅接收原需求和授权编号卡，片段由宿主从快照提取。"""
     relations = {
@@ -109,4 +116,4 @@ def select_role_evidence(
             elif owner == "pathlib.py:Path":
                 card += f" Path.{method}"
         rows.append((kind, card))
-    return select_role_cards(task, rows)
+    return select_role_cards(task, rows, record_tokens=record_tokens)

@@ -27,6 +27,7 @@ from workbench.tools.evidence_scope import EvidenceScope, current_evidence
 from workbench.tools.execution_evidence import VerificationEvidence
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.retrieval_scope import (
+    SourceEvidence,
     _public_task,
     discover_code,
     has_public_paths,
@@ -484,6 +485,36 @@ def _role_context(
     with source_scope():
         rows = _change_rows(root, change_parts, evidence.snapshots)
         outline = _module_outline(root, {primary.partition(":")[0]})
+    text = render_role_evidence(
+        evidence,
+        phase,
+        role,
+        hints=hints,
+        rows=rows,
+        outline=outline,
+        limit=limit,
+        coverage=coverage,
+    )
+    if text:
+        scope.known = frozenset(s.name for s in selected)
+    return text
+
+
+def render_role_evidence(
+    evidence: SourceEvidence,
+    phase: str | None,
+    role: Role,
+    *,
+    hints: dict[str, tuple[int, str]],
+    rows: dict[str, dict[str, int]],
+    outline: str = "",
+    limit: int = _LIMIT,
+    coverage: _Coverage | None = None,
+) -> str:
+    """工作台和离线诊断共用同一份带行号的角色摘录，不在此处授予补读权限。"""
+    limit = min(limit, _LIMIT)
+    selected = evidence.excerpts
+    primary = selected[0].name
     notice = evidence.summary + _NOTICE + _ROLE_FOCUS[role]
     names = tuple(s.name for s in selected)
     headings = [f"代码{i} {s.name} L{s.start}-{s.end}" for i, s in enumerate(selected, 1)]
@@ -538,7 +569,6 @@ def _role_context(
     plan = plan_reads(phase, (), frozenset(covered), names, exclusive=True)
     if plan and len("\n".join(parts)) + len(plan) + 1 <= limit:
         parts.append(plan)
-    scope.known = frozenset(names)
     return "\n".join(parts)
 
 

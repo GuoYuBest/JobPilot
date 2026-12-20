@@ -1,5 +1,7 @@
 # 工作台测试
 
+[test_evidence_eval.py](test_evidence_eval.py) 用虚构源码和模拟响应验证分卷隔离、候选和角色选择、关键行判定、用量与完整报告发布，不运行真实评测。
+
 [工作台目录](../README.md) · [现有测试说明](../../tests/README.md)和[验收清单](../../tests/acceptance.md)
 
 存放新增工作台模块的单元测试、接口契约测试和离线回归测试。

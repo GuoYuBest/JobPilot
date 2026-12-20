@@ -12,6 +12,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from workbench.evaluation.code_eval import _summary
+from workbench.evaluation.evidence_report import EvidenceReport
 from workbench.evaluation.retrieval_eval import matching_ranks, ranking_bank, snapshot_digest
 from workbench.logger.event_labels import is_model_label
 from workbench.tools.file_snapshot import read_snapshot
@@ -19,7 +20,7 @@ from workbench.tools.retrieval_scope import is_public_source
 
 from .json_body import parse_unique_json
 
-_ROUND = re.compile(r"(retrieval|search-delivery)-[0-9a-f]{32}")
+_ROUND = re.compile(r"(retrieval|search-delivery|evidence)-[0-9a-f]{32}")
 _REPORT_BYTES = 1024**2
 _MAX_REPORTS = 64
 _MAX_ENTRIES = 4096
@@ -100,6 +101,7 @@ class Delivery(_Record):
 class GemmaReports(_Record):
     retrieval: list[Retrieval] = Field(default_factory=list)
     delivery: list[Delivery] = Field(default_factory=list)
+    evidence: list[EvidenceReport] = Field(default_factory=list)
     skipped: int = 0
     limited: bool = False
     unavailable: bool = False
@@ -496,7 +498,9 @@ def read_gemma_reports(directory: Path) -> GemmaReports:
                     folder = directory / entry.name
                     if folder.is_symlink() or folder.is_junction() or not folder.is_dir():
                         raise OSError("轮次目录不可用")
-                    path = folder / ("report.json" if match[1] == "retrieval" else "metrics.json")
+                    path = folder / (
+                        "metrics.json" if match[1] == "search-delivery" else "report.json"
+                    )
                     files.append((path.lstat().st_mtime_ns, path))
                 except OSError:
                     result.skipped += 1
@@ -505,7 +509,11 @@ def read_gemma_reports(directory: Path) -> GemmaReports:
     if len(files) > _MAX_REPORTS:
         result.limited = True
     try:
-        bank = ranking_bank()
+        bank = (
+            ranking_bank()
+            if any(p.parent.name.startswith("retrieval-") for _, p in files)
+            else None
+        )
     except (ValueError, RuntimeError, OSError):
         bank = None
     for modified, path in sorted(files, reverse=True)[:_MAX_REPORTS]:
@@ -515,10 +523,16 @@ def read_gemma_reports(directory: Path) -> GemmaReports:
             if path.lstat().st_mtime_ns != modified:
                 raise OSError("报告已更新")
             name = path.parent.name
-            if path.name == "metrics.json":
+            if name.startswith("evidence-"):
+                evidence = EvidenceReport.model_validate(data)
+                if evidence.id != name:
+                    raise ValueError("专项报告与轮次目录不一致")
+                result.evidence.append(evidence)
+            elif path.name == "metrics.json":
                 result.delivery.append(_read_delivery(data, name, timestamp))
             elif report := _read_retrieval(data, name, timestamp, directory, bank):
                 result.retrieval.append(report)
         except (OSError, RuntimeError, ValueError, OverflowError):
             result.skipped += 1
+    result.evidence.sort(key=lambda r: datetime.fromisoformat(r.timestamp), reverse=True)
     return result

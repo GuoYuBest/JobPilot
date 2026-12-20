@@ -1,6 +1,6 @@
 # 代码检索
 
-仅 [JP-001 独占定位实验](../evaluation/README.md#jp-001-独占定位实验)使用 [rank_file_candidates](search.py)。复用现有 BM25 和 BGE 文件内排序，精确点名也做两路召回，各自按排名交错合并，去除重叠定义，最多八项。任一路缺失均停止。通用检索器的静态回退不适用于此实验，日常检索保留原策略。
+[JP-001 独占定位实验](../evaluation/README.md#jp-001-独占定位实验)和 [Gemma 选材专项](../evaluation/README.md#gemma-选材专项)共用 [rank_file_candidates](search.py)。复用现有 BM25 和 BGE 文件内排序，精确点名也做两路召回，各自按排名交错合并，去除重叠定义，最多八项。任一路缺失均停止。通用检索器的静态回退不适用于此实验，日常检索保留原策略。
 
 [请求作用域](project_ranking.py)分别限制预检索候选选择与[工具输出筛选](../tools/README.md#gemma-筛选长搜索结果)的调用次数。两者沿用同一设置，搜索回执、角色判断和补读结果不写入定位缓存。
 

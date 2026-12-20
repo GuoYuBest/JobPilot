@@ -1,4 +1,5 @@
 import { validSkips, type SkipCounts } from './gemma-skips.ts'
+import { validEvidence, type Evidence } from './gemma-evidence.ts'
 import { request, validText } from './json-request.ts'
 import { roles } from './labels.ts'
 import { isGemmaModel } from './model-settings.ts'
@@ -39,7 +40,7 @@ type Recent = {
 export type Runtime = Counts<typeof runtimeFields> & { stages: Stage[]; recent: Recent[]; skips?: SkipCounts }
 export type GemmaReport = {
   generated_at: string; enabled: boolean; model: string | null; runtime: Runtime
-  offline: { retrieval: Retrieval[]; delivery: Delivery[]; skipped: number; limited: boolean; unavailable: boolean }
+  offline: { retrieval: Retrieval[]; delivery: Delivery[]; evidence?: Evidence[]; skipped: number; limited: boolean; unavailable: boolean }
 }
 
 function counts<T extends readonly string[]>(row: unknown, fields: T): row is Counts<T> & Record<string, unknown> {
@@ -119,6 +120,7 @@ export function isGemmaReport(data: unknown, status: number): data is GemmaRepor
   const offline = data.offline
   return isObject(offline) && count(offline.skipped)
     && typeof offline.limited === 'boolean' && typeof offline.unavailable === 'boolean'
+    && (!Object.hasOwn(offline, 'evidence') || validArchives(offline.evidence, validEvidence))
     && validArchives(offline.retrieval, validRetrieval) && validArchives(offline.delivery, validDelivery)
 }
 

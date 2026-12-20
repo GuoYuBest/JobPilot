@@ -237,7 +237,12 @@ def select_candidates(
         raise RuntimeError("本机候选选择失败")
 
 
-def select_role_cards(task: str, cards: list[tuple[str, str]]) -> dict[Role, tuple[int, ...]]:
+def select_role_cards(
+    task: str,
+    cards: list[tuple[str, str]],
+    *,
+    record_tokens: Callable[[int], None] | None = None,
+) -> dict[Role, tuple[int, ...]]:
     """只接受宿主核准的关系和简短符号卡。任何组无效都放弃整次选择。"""
     from workbench.monitor.backend.json_body import parse_unique_json
 
@@ -266,7 +271,7 @@ def select_role_cards(task: str, cards: list[tuple[str, str]]) -> dict[Role, tup
         field["items"]["enum"] = allowed
         field["maxItems"] = min(field["maxItems"], len(allowed))
         field["uniqueItems"] = True
-    with measure_attempt("locate", None) as record:
+    with measure_attempt("locate", record_tokens) as record:
         try:
             content = Context().run(_invoke_gemma, _ROLE_PROMPT, data, schema, record)
             choices = _RoleExtras.model_validate(parse_unique_json(content)).map_roles()

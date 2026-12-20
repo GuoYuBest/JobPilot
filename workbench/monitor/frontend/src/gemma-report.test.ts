@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { act } from 'react'
 import { isGemmaReport, type GemmaReport } from './gemma-report.ts'
+import { evidenceRates, type Evidence, type EvidenceRow } from './gemma-evidence.ts'
 import { mountMonitor } from './monitor-test-page.ts'
 
 const timestamp = '2026-02-01T01:02:03.123456+00:00'
@@ -106,10 +107,104 @@ async function openComparison(t: TestContext, current: GemmaReport) {
   }
   return {
     panel, table, values, choose,
+    chooseEvidence: async (index: number) => {
+      const select = table.all('select').find(el => el.attributes.get('id') === 'gemma-evidence')!
+      select.value = current.offline.evidence![index].id
+      await ui.fire(select, 'change')
+    },
     refresh: () => ui.fire(panel.one('button', '刷新报告')),
     selected: () => table.all('select').map(node => node.attributes.get('title')),
   }
 }
+
+function evidenceRun(split: Evidence['split']): Evidence {
+  const rows: EvidenceRow[] = []
+  const diagnostic = split === 'diagnostic'
+  for (const [group, [regular, reserved]] of Object.entries({
+    A: [5, 3], B: [8, 4], C: [8, 4], D: [8, 4], E: [6, 2], F: [5, 3],
+  })) {
+    for (let i = 1; i <= (diagnostic ? regular : reserved); i++) {
+      const id = group + String(diagnostic ? i : regular + i).padStart(2, '0')
+      const calls = group === 'E' ? 1 : 2
+      rows.push({ id, role: 'review', stage: group === 'E' ? 'handoff' : 'excerpt', outcome: 'passed',
+        calls, usage_reports: calls, known_tokens: 20, elapsed_ms: 10 })
+    }
+  }
+  return {
+    id: 'evidence-' + (diagnostic ? 'a' : 'b').repeat(32), timestamp, model: 'gemma4:12b',
+    head: 'c'.repeat(40), dirty: false, bank_sha256: 'd'.repeat(64), snapshot: 'e'.repeat(64), split, rows,
+  }
+}
+
+test('专项严格核对题号、分卷、首个未通过阶段及调用用量', () => {
+  const valid = (evidence: unknown) => isGemmaReport({ ...report, offline: { ...report.offline, evidence } }, 200)
+  const run = evidenceRun('diagnostic')
+  assert.ok(valid([run, evidenceRun('holdout')]))
+  for (const invalid of [null, [run, run], [{ ...run, split: 'holdout' }], [{ ...run, dirty: null }],
+    [{ ...run, snapshot: 'wrong' }], [{ ...run, rows: run.rows.slice(1) }], [{ ...run, rows: [...run.rows].reverse() }]]) {
+    assert.equal(valid(invalid), false)
+  }
+  for (const patch of [{ id: 'A02' }, { role: 'user' }, { outcome: 'wrong_handoff', stage: 'handoff', calls: 1 },
+    { outcome: 'wrong_related', stage: 'role' }, { calls: 3 }, { elapsed_ms: -1 }, { usage_reports: 0 },
+    { usage_reports: 3 }, { extra: 'test' }, { outcome: 'model_error' }]) {
+    const invalid = structuredClone(run)
+    Object.assign(invalid.rows[0], patch)
+    assert.equal(valid([invalid]), false, JSON.stringify(patch))
+  }
+})
+
+test('专项独立展示实际分母、缺口及成本，只有专项也能打开，零分母留空', async t => {
+  const current = structuredClone(report)
+  current.offline.retrieval = []
+  const run = evidenceRun('diagnostic')
+  current.offline.evidence = [run]
+  function set(id: string, stage: EvidenceRow['stage'], outcome: EvidenceRow['outcome'], calls: number) {
+    Object.assign(run.rows.find(row => row.id === id)!, { stage, outcome, calls, usage_reports: 0, known_tokens: 0 })
+  }
+  set('A01', 'rank', 'pool_empty', 0)
+  set('B01', 'rank', 'not_recalled', 0)
+  set('B02', 'role', 'related_absent', 1)
+  set('C01', 'role', 'wrong_related', 2)
+  set('C02', 'role', 'model_error', 2)
+  set('D01', 'excerpt', 'excerpt_missing', 2)
+  set('E01', 'handoff', 'wrong_handoff', 1)
+  set('F01', 'primary', 'wrong_primary', 1)
+  assert.deepEqual(evidenceRates(run.rows).map(([, hits, count]) => [hits, count]),
+    [[32, 40], [32, 33], [31, 32], [14, 15], [12, 14], [27, 28], [5, 6], [4, 5]])
+  const { table, values, refresh } = await openComparison(t, current)
+  assert.match(table.textContent, /诊断 40 题.*20 题盲测.*专项未测.*Gemma 辅助.*Codex 直连.*专项未测/)
+  assert.deepEqual(values('整题通过率'), ['—', '32 / 40 80.0%', '—'])
+  assert.deepEqual(values('模型调用 / 失败'), ['—', '68 / 1', '—'])
+  assert.deepEqual(values('已知 Token / 缺报次数'), ['—', '640 / 9', '—'])
+  assert.match(table.textContent, /A01 审查 · 候选池不可用.*C02 审查 · 角色选材 · 模型调用失败.*E01 审查 · 交接补选有误/)
+  run.rows.filter(row => row.id.startsWith('F')).forEach(row => set(row.id, 'rank', 'pool_empty', 0))
+  await refresh()
+  assert.deepEqual(values('干扰排除命中率 · F'), ['—', '—', '—'])
+})
+
+test('专项与普通检索同表独立切换，已选专项归档缺失不能被其他轮次覆盖', async t => {
+  const current = threeWayReport()
+  current.offline.evidence = [evidenceRun('diagnostic'), evidenceRun('holdout')]
+  const { selected, chooseEvidence, values, choose, refresh, table } = await openComparison(t, current)
+  await chooseEvidence(1)
+  assert.deepEqual(selected().slice(1), Array(3).fill(runs[0].id))
+  await choose(2, 1)
+  assert.match(table.textContent, /本轮盲测 20 题/)
+  assert.deepEqual(values('整题通过率'), ['—', '20 / 20 100.0%', '—'])
+  assert.deepEqual(selected(), [current.offline.evidence[1].id, runs[0].id, runs[1].id, runs[0].id])
+  assert.deepEqual(values('完全正确率'), ['25.0%', '75.0%', '50.0%'])
+  current.offline.evidence.pop()
+  await refresh()
+  assert.match(table.textContent, /所选专项轮次暂不可读/)
+  assert.doesNotMatch(table.textContent, /整题通过率/)
+  current.offline.evidence = []
+  await refresh()
+  current.offline.evidence.push(evidenceRun('diagnostic'))
+  await refresh()
+  assert.match(table.textContent, /所选专项轮次暂不可读/)
+  await chooseEvidence(0)
+  assert.match(table.textContent, /本轮诊断 40 题/)
+})
 
 test('初排、辅助筛选和最终排序紧接完全正确率，列按原轮次独立切换', async t => {
   const current = threeWayReport()
