@@ -14,9 +14,11 @@ export const outcomes = {
   excerpt_missing: '未保留关键行', wrong_handoff: '交接补选有误', model_error: '模型调用失败',
 }
 
+type Ranking = { pool_size: number; initial_rank: number; selected: number; hit_rank: number }
 export type EvidenceRow = {
   id: string; role: keyof typeof roles; stage: keyof typeof stages; outcome: keyof typeof outcomes
   calls: number; usage_reports: number; known_tokens: number; elapsed_ms: number
+  ranking?: Ranking
 }
 export type Evidence = {
   id: string; timestamp: string; model: string; head: string; dirty: boolean
@@ -25,14 +27,28 @@ export type Evidence = {
 
 const related = (id: string) => id.startsWith('B') || id.startsWith('C')
 
+function validRanking(value: unknown, stage: unknown, outcome: unknown): value is Ranking {
+  if (!isObject(value) || Object.keys(value).length !== 4) return false
+  const { pool_size: size, initial_rank: initial, selected, hit_rank: hit } = value
+  if (!count(size) || size === 1 || size > 8 || !count(initial) || initial > size
+    || !count(selected) || selected > Math.min(3, size) || !count(hit) || hit > selected) return false
+  if (stage === 'rank') return !initial && !selected && (size === 0) === (outcome === 'pool_empty')
+  if (!initial || stage === 'handoff') return false
+  if (stage === 'primary' && outcome === 'model_error') return !selected
+  if (selected === size && !hit) return false
+  return (selected === 1 && hit === 1) === (stage === 'role' || stage === 'excerpt')
+}
+
 function validRow(row: unknown): row is EvidenceRow {
-  if (!isObject(row) || Object.keys(row).length !== 8 || typeof row.id !== 'string'
+  if (!isObject(row) || typeof row.id !== 'string'
     || typeof row.role !== 'string' || !Object.hasOwn(roles, row.role)
     || !count(row.calls) || !count(row.known_tokens) || !count(row.usage_reports)
     || row.usage_reports > row.calls || (!row.usage_reports && row.known_tokens)
     || typeof row.elapsed_ms !== 'number' || !Number.isFinite(row.elapsed_ms)
     || row.elapsed_ms < 0 || row.elapsed_ms > Number.MAX_SAFE_INTEGER) return false
   const { id, calls, outcome, stage } = row
+  const ranked = Object.hasOwn(row, 'ranking')
+  if (Object.keys(row).length !== (ranked ? 9 : 8) || (ranked && !validRanking(row.ranking, stage, outcome))) return false
   if (id.startsWith('E')) return stage === 'handoff' && calls === 1
     && (outcome === 'wrong_handoff' || outcome === 'model_error' || outcome === 'passed')
   switch (stage) {
@@ -60,9 +76,38 @@ export function validEvidence(run: Record<string, unknown>) {
       if ((i > size - held) === (run.split === 'holdout')) expected.push(group + String(i).padStart(2, '0'))
     }
   }
-  return run.rows.length === expected.length && run.rows.every((item, i) => validRow(item) && item.id === expected[i])
-    && count(run.rows.reduce((n, row) => n + row.known_tokens, 0))
-    && run.rows.reduce((n, row) => n + row.elapsed_ms, 0) <= Number.MAX_SAFE_INTEGER
+  const rows = run.rows
+  return rows.length === expected.length && rows.every((item, i) => validRow(item) && item.id === expected[i]
+    && (item.stage === 'handoff' || !!item.ranking === !!rows[0].ranking))
+    && count(rows.reduce((n, row) => n + row.known_tokens, 0))
+    && rows.reduce((n, row) => n + row.elapsed_ms, 0) <= Number.MAX_SAFE_INTEGER
+}
+
+// 每道非交接题有一个主定义。旧档只能从走到的阶段还原完全正确数，多选可能包含正确项。
+export function evidenceScore(rows: EvidenceRow[]) {
+  const questions = rows.filter(r => r.stage !== 'handoff')
+  const cases = questions.length
+  const exact = questions.filter(r => r.stage === 'role' || r.stage === 'excerpt').length
+  const ranks = questions.flatMap(r => r.ranking ? [r.ranking] : [])
+  const complete = cases > 0 && ranks.length === cases
+  const hits = ranks.filter(r => r.hit_rank > 0).length
+  const selected = ranks.reduce((sum, r) => sum + r.selected, 0)
+  const total = (key: 'calls' | 'usage_reports' | 'known_tokens' | 'elapsed_ms') =>
+    rows.reduce((sum, r) => sum + r[key], 0)
+  return {
+    cases, required: cases, exact, hits: complete ? hits : null, selected: complete ? selected : null,
+    precision: complete && selected ? hits / selected : null,
+    recall: complete ? hits / cases : null,
+    f1: complete ? 2 * hits / (selected + cases) : null,
+    ranking_cases: complete ? cases : null,
+    recall_at_5: complete ? ranks.filter(r => r.initial_rank > 0 && r.initial_rank <= 5).length / cases : null,
+    // 每题最终最多三项，因此最终前五覆盖全部选出项。
+    rerank_recall_at_5: complete ? hits / cases : null,
+    mrr: complete ? ranks.reduce((sum, r) => sum + (r.hit_rank ? 1 / r.hit_rank : 0), 0) / cases : null,
+    mean_ms: total('elapsed_ms') / rows.length,
+    model_calls: total('calls'), model_failures: rows.filter(r => r.outcome === 'model_error').length,
+    unknown_usage: total('calls') - total('usage_reports'), known_tokens: total('known_tokens'),
+  }
 }
 
 export function evidenceRates(rows: EvidenceRow[]) {

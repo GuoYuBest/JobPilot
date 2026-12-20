@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { act } from 'react'
 import { isGemmaReport, type GemmaReport } from './gemma-report.ts'
-import { evidenceRates, type Evidence, type EvidenceRow } from './gemma-evidence.ts'
+import { evidenceRun } from './gemma-evidence-fixture.ts'
+import { evidenceRates, type EvidenceRow } from './gemma-evidence.ts'
 import { mountMonitor } from './monitor-test-page.ts'
 
 const timestamp = '2026-02-01T01:02:03.123456+00:00'
@@ -100,39 +101,18 @@ async function openComparison(t: TestContext, current: GemmaReport) {
   const table = panel.all('table').find(node => node.attributes.get('aria-label') === '离线检索对照')!
   const values = (name: string) => table.all('tr').find(row => row.all('th')[0]?.textContent === name)!
     .all('td').map(cell => cell.textContent)
-  const choose = async (column: number, run: number) => {
-    const select = table.all('select')[column]
-    select.value = current.offline.retrieval[run].id
+  const selectRun = async (column: number, id: string) => {
+    const name = ['gemma-static', 'gemma-gemma', 'gemma-codex'][column]
+    const select = table.all('select').find(el => el.attributes.get('id') === name)!
+    select.value = id
     await ui.fire(select, 'change')
   }
   return {
-    panel, table, values, choose,
-    chooseEvidence: async (index: number) => {
-      const select = table.all('select').find(el => el.attributes.get('id') === 'gemma-evidence')!
-      select.value = current.offline.evidence![index].id
-      await ui.fire(select, 'change')
-    },
+    panel, table, values,
+    choose: (column: number, run: number) => selectRun(column, current.offline.retrieval[run].id),
+    chooseEvidence: (index: number) => selectRun(1, current.offline.evidence![index].id),
     refresh: () => ui.fire(panel.one('button', '刷新报告')),
     selected: () => table.all('select').map(node => node.attributes.get('title')),
-  }
-}
-
-function evidenceRun(split: Evidence['split']): Evidence {
-  const rows: EvidenceRow[] = []
-  const diagnostic = split === 'diagnostic'
-  for (const [group, [regular, reserved]] of Object.entries({
-    A: [5, 3], B: [8, 4], C: [8, 4], D: [8, 4], E: [6, 2], F: [5, 3],
-  })) {
-    for (let i = 1; i <= (diagnostic ? regular : reserved); i++) {
-      const id = group + String(diagnostic ? i : regular + i).padStart(2, '0')
-      const calls = group === 'E' ? 1 : 2
-      rows.push({ id, role: 'review', stage: group === 'E' ? 'handoff' : 'excerpt', outcome: 'passed',
-        calls, usage_reports: calls, known_tokens: 20, elapsed_ms: 10 })
-    }
-  }
-  return {
-    id: 'evidence-' + (diagnostic ? 'a' : 'b').repeat(32), timestamp, model: 'gemma4:12b',
-    head: 'c'.repeat(40), dirty: false, bank_sha256: 'd'.repeat(64), snapshot: 'e'.repeat(64), split, rows,
   }
 }
 
@@ -174,7 +154,9 @@ test('专项独立展示实际分母、缺口及成本，只有专项也能打�
   const { table, values, refresh } = await openComparison(t, current)
   assert.match(table.textContent, /诊断 40 题.*20 题盲测.*专项未测.*Gemma 辅助.*Codex 直连.*专项未测/)
   assert.deepEqual(values('整题通过率'), ['—', '32 / 40 80.0%', '—'])
-  assert.deepEqual(values('模型调用 / 失败'), ['—', '68 / 1', '—'])
+  assert.deepEqual(values('完全正确 / 总题数'), ['—', '31 / 34', '—'])
+  assert.deepEqual(values('完全正确率'), ['—', '91.2%', '—'])
+  assert.deepEqual(values('调用 / 失败'), ['—', '68 / 1', '—'])
   assert.deepEqual(values('已知 Token / 缺报次数'), ['—', '640 / 9', '—'])
   assert.match(table.textContent, /A01 审查 · 候选池不可用.*C02 审查 · 角色选材 · 模型调用失败.*E01 审查 · 交接补选有误/)
   run.rows.filter(row => row.id.startsWith('F')).forEach(row => set(row.id, 'rank', 'pool_empty', 0))
@@ -182,26 +164,83 @@ test('专项独立展示实际分母、缺口及成本，只有专项也能打�
   assert.deepEqual(values('干扰排除命中率 · F'), ['—', '—', '—'])
 })
 
-test('专项与普通检索同表独立切换，已选专项归档缺失不能被其他轮次覆盖', async t => {
+test('新旧专项与普通检索共用表头，按时间倒序，同刻专项优先，切换不残留质量、成本或详情', async t => {
   const current = threeWayReport()
-  current.offline.evidence = [evidenceRun('diagnostic'), evidenceRun('holdout')]
-  const { selected, chooseEvidence, values, choose, refresh, table } = await openComparison(t, current)
+  const diagnostic = evidenceRun('diagnostic', true)
+  const holdout = evidenceRun('holdout')
+  holdout.timestamp = timestamp.replace('123456', '123455')
+  holdout.head = 'f'.repeat(40)
+  holdout.rows[0].outcome = 'excerpt_missing'
+  current.offline.evidence = [holdout, diagnostic]
+  const { selected, chooseEvidence, values, choose, panel, table } = await openComparison(t, current)
+  assert.equal(panel.all('table').length, 2)
+  assert.equal(table.one('thead').all('tr').length, 1)
+  assert.deepEqual(selected(), [diagnostic.id])
+  const sections = () => table.all('tbody').flatMap(group => group.all('th').slice(0, 1))
+    .map(th => th.textContent.split(' · ')[0])
+  assert.deepEqual(sections(), ['通用指标', '专项指标', '样本统计', '性能与成本'])
+  const options = table.one('select').options.map(o => o.textContent)
+  assert.deepEqual(options.map(s => s.split(' · ')[0]), ['诊断', '普通检索', '普通检索', '盲测'])
+  assert.ok(options[0].includes(new Date(timestamp).toLocaleString('zh-CN', { hour12: false })))
+  assert.match(options[1], /aaaaaaaaaa · 三方/)
+  for (const label of ['精确率', '召回率', 'F1', '完全正确率', 'Recall@5', 'Rerank Recall@5', 'MRR']) {
+    assert.deepEqual(values(label), ['—', '100.0%', '—'])
+  }
+  assert.match(panel.textContent, /排序样本 34 题.*全卷 40 题.*版本 cccccccc.*快照 eeeeeeeeee/)
+  assert.deepEqual(values('命中 / 选出 / 应命中'), ['—', '34 / 34 / 34', '—'])
+  assert.deepEqual(values('已知 Token / 缺报次数'), ['—', '800 / 0', '—'])
+  assert.equal(table.all('i').length, 15)
+  await chooseEvidence(0)
+  assert.match(panel.textContent, /本轮盲测 20 题.*旧报告.*全卷 20 题.*A06 审查 · 未保留关键行.*版本 ffffffff/)
+  assert.deepEqual(sections(), ['通用指标', '专项指标', '样本统计', '性能与成本'])
+  assert.doesNotMatch(panel.textContent, /排序样本|版本 cccccccc/)
+  for (const label of ['精确率', '召回率', 'F1', 'Recall@5', 'Rerank Recall@5', 'MRR']) {
+    assert.deepEqual(values(label), ['—', '—', '—'])
+  }
+  assert.deepEqual(values('命中 / 选出 / 应命中'), ['—', '— / — / 18', '—'])
+  assert.deepEqual(values('整题通过率'), ['—', '19 / 20 95.0%', '—'])
+  assert.deepEqual(values('完全正确 / 总题数'), ['—', '18 / 18', '—'])
+  assert.deepEqual(values('已知 Token / 缺报次数'), ['—', '400 / 0', '—'])
+  await choose(1, 0)
+  assert.deepEqual(selected(), Array(3).fill(runs[0].id))
+  assert.match(panel.textContent, /普通检索 · 选材专项未测.*版本 aaaaaaaa/)
+  assert.doesNotMatch(panel.textContent, /整题通过率|分组成绩|旧报告|快照 eeeeeeeeee|A06 审查/)
+  assert.deepEqual(values('节省 Token 总数'), ['1,000（100.0%）', '877（87.7%）', '对照基准'])
+  await choose(0, 1)
   await chooseEvidence(1)
-  assert.deepEqual(selected().slice(1), Array(3).fill(runs[0].id))
-  await choose(2, 1)
-  assert.match(table.textContent, /本轮盲测 20 题/)
-  assert.deepEqual(values('整题通过率'), ['—', '20 / 20 100.0%', '—'])
-  assert.deepEqual(selected(), [current.offline.evidence[1].id, runs[0].id, runs[1].id, runs[0].id])
-  assert.deepEqual(values('完全正确率'), ['25.0%', '75.0%', '50.0%'])
+  assert.deepEqual(selected(), [diagnostic.id])
+  assert.deepEqual(values('每题平均耗时'), ['—', '10 ms', '—'])
+  assert.deepEqual(values('节省 Token 总数'), ['—', '—', '—'])
+  for (const label of ['每题平均耗时', '调用 / 失败', '已知 Token / 缺报次数']) table.one('th', label)
+  await choose(1, 1)
+  assert.deepEqual(selected(), [runs[1].id, runs[1].id, runs[0].id])
+  assert.deepEqual(values('完全正确率'), ['0.0%', '75.0%', '50.0%'])
+  assert.deepEqual(values('节省 Token 总数'), ['—', '—', '—'])
+  assert.match(panel.textContent, /跨轮/)
+  assert.ok(!table.all('td').some(cell => cell.attributes.get('class') === 'gemma-best'))
+})
+
+test('普通检索较新时默认三列同轮，切换专项后归档缺失不能被其他轮次覆盖', async t => {
+  const current = threeWayReport()
+  current.offline.retrieval[0].timestamp = timestamp.replace('123456', '123457')
+  current.offline.evidence = [evidenceRun('diagnostic'), evidenceRun('holdout')]
+  const { selected, chooseEvidence, values, refresh, panel, table } = await openComparison(t, current)
+  assert.deepEqual(selected(), Array(3).fill(runs[0].id))
+  await chooseEvidence(1)
+  const id = current.offline.evidence[1].id
   current.offline.evidence.pop()
   await refresh()
-  assert.match(table.textContent, /所选专项轮次暂不可读/)
+  assert.match(panel.textContent, /所选专项轮次暂不可读/)
+  assert.deepEqual(selected(), [id])
+  assert.deepEqual(values('完全正确率'), ['—', '—', '—'])
   assert.doesNotMatch(table.textContent, /整题通过率/)
   current.offline.evidence = []
+  current.offline.retrieval = []
   await refresh()
+  assert.deepEqual(selected(), [id])
   current.offline.evidence.push(evidenceRun('diagnostic'))
   await refresh()
-  assert.match(table.textContent, /所选专项轮次暂不可读/)
+  assert.match(panel.textContent, /所选专项轮次暂不可读/)
   await chooseEvidence(0)
   assert.match(table.textContent, /本轮诊断 40 题/)
 })
@@ -243,7 +282,7 @@ test('同轮指标对比，切换未测轮次清除直连数据和差额', async
   assert.doesNotMatch(panel.textContent, /同轮联动/)
   assert.deepEqual(selected(), Array(3).fill(runs[0].id))
   assert.equal(new Set(table.all('select')[0].options.map(option => option.textContent)).size, 2)
-  assert.deepEqual(table.all('tbody').map(group => group.all('th')[0].textContent), ['检索质量', '样本统计', '性能与成本'])
+  assert.deepEqual(table.all('tbody').map(group => group.all('th')[0].textContent), ['通用指标 · 检索质量', '样本统计', '性能与成本'])
   assert.match(table.textContent, /静态检索.*Gemma 辅助.*Codex 直连.*gpt-5.*low/)
   assert.match(panel.textContent, /每题独立启动一次会话.*CLI 启动.*含缓存/)
   assert.deepEqual(values('精确率'), ['50.0%', '50.0%', '100.0%'])

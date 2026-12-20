@@ -61,7 +61,7 @@
   white-space: normal;
   cursor: default;
 }
-.gemma-compare :is(thead, .gemma-retrieval-head) th {
+.gemma-compare thead th {
   vertical-align: top;
   width: auto;
   text-align: left;
@@ -76,20 +76,17 @@
   .gemma-compare :is(th, td) { padding-inline: 10px; }
   .gemma-compare thead th:first-child { width: 190px; }
 }
-.gemma-compare .gemma-retrieval-head th:first-child small:first-child { margin: 7px 0 6px; line-height: 33px; }
+.gemma-compare thead th:first-child small:first-child, .gemma-compare .gemma-untested small { margin: 7px 0 6px; line-height: 33px; }
 .gemma-compare th small { font-weight: 400; }
 .gemma-compare th small + small { margin-top: 3px; }
 .gemma-compare tbody th { background: transparent; }
-.gemma-compare tbody.gemma-retrieval-head th { background: var(--soft); border-top: 1px solid var(--border); }
-.gemma-compare .gemma-evidence-head :is(th:nth-child(2), th:nth-child(4)) { color: var(--sub); }
-.gemma-evidence-head th:not(:nth-child(3)) small { margin-top: 12px; }
+.gemma-compare thead th.gemma-untested { color: var(--sub); }
 .gemma-evidence td:is(:nth-child(2), :nth-child(4)) { color: var(--sub); }
-.gemma-evidence tr:first-child { background: color-mix(in srgb, var(--accent) 50%, var(--card)); }
-.gemma-evidence tr:first-child :is(th, .gemma-bar) { font-weight: 600; }
+.gemma-evidence tr:nth-child(2) { background: color-mix(in srgb, var(--accent) 50%, var(--card)); }
+.gemma-evidence tr:nth-child(2) :is(th, .gemma-bar) { font-weight: 600; }
 .gemma-evidence .gemma-bar { grid-template-columns: 46px minmax(0, 1fr) 54px; }
 .gemma-evidence .gemma-bar small { text-align: left; }
 .gemma-compare .gemma-evidence td[colspan] { padding: 0; }
-.gemma-evidence .gemma-context { justify-content: start; }
 .gemma-evidence dl { display: block; margin: 0; padding: 0 20px; }
 .gemma-evidence dl > div { display: grid; grid-template-columns: 210px minmax(0, 1fr); padding-block: 8px; border-top: 1px solid var(--line); }
 .gemma-evidence dd { display: flex; gap: 6px 20px; flex-wrap: wrap; margin: 0; text-align: left; color: var(--sub); }

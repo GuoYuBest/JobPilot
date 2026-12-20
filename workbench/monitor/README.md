@@ -88,7 +88,7 @@ uv run --locked python -m workbench.monitor
 
 ## 本地质量评测
 
-[Gemma 评测](http://127.0.0.1:8765/#gemma)的 Gemma 辅助列展示[选材专项](../evaluation/README.md#gemma-选材专项)轮次、分项得分及首个失分位置，与下方检索题的轮次独立。
+[Gemma 评测](http://127.0.0.1:8765/#gemma)在「Gemma 辅助」下拉框统一选择普通检索、[选材诊断或盲测](../evaluation/README.md#gemma-选材专项)。通用指标、专项指标、样本、成本和失分详情跟随所选日志更新。未测或缺少依据的指标不借用其他轮次的数据。
 
 在顶部打开[质量评测](http://127.0.0.1:8765/#evaluation)。首次打开和点击「刷新评测」时，[评测接口](backend/README.md#质量评测接口)汇总仍可读取的日志及归档，合并本机历史记录。这个页面独立于实时事件窗口。日志在首次汇总前已经过期的请求无法恢复。
 

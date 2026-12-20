@@ -1,10 +1,12 @@
 # 监测页面源码
 
-[选材专项](GemmaEvidence.tsx)复用 Gemma 页现有只读轮询、同表列布局、比例与计量格式。[验证与统计](gemma-evidence.ts)按 [EvidenceReport](../../../evaluation/evidence_report.py) 的题号顺序、分卷、阶段和计量限制检查 `offline.evidence`，再按首个失分环节还原各项分母。旧接口缺字段时保留原页面。专项独立保存所选轮次，缺档时不替换为另一轮。LangChain 模型回调不负责浏览器选列与阶段分母，页面无模型请求。见[契约及组件测试](gemma-report.test.ts)。
+[选材专项](GemmaEvidence.tsx)展示分项和失分详情。[验证与统计](gemma-evidence.ts)按 [EvidenceReport](../../../evaluation/evidence_report.py) 的题号、分卷、阶段和计量限制检查 `offline.evidence`。由 `evidenceRates` 按首个失分环节还原分项分母，由 `evidenceScore` 汇总非 E 组的主定义检索指标与全卷成本。旧档缺少选出与排名记录，保留完全正确率，不从整题通过率推算其余检索指标。参见[分卷样本](gemma-evidence-fixture.ts)和[契约及组件测试](gemma-report.test.ts)。
 
 [Gemma 评测](GemmaPanel.tsx)通过 `#gemma` 懒加载，可见时用 `useTaskRead` 轮询[只读接口](gemma-report.ts) `GET /api/gemma`，沿用超时、失败保留和取消旧读取机制。页面只展示离线检索和离线工具筛选实验。GP 报告由代码评测页读取。保留 `isGemmaReport` 对完整接口的契约验证。
 
-`RetrievalPanel` 按轮次编号选择 `static`、`gemma` 和可选 `codex`。复用 `validScore` 核对样本、比例和计量，同一报告内用 `known_tokens` 与 `unknown_usage` 判断能否展示差额，复用 `ratio`、`formatCount` 和 `duration`。排序指标按各列实际样本展示，复算初排时标注来源。缺少排序依据时保留空值。LangChain 模型和回调接口不承担浏览器选列与派生展示。见[组件与接口测试](gemma-report.test.ts)及[导航测试](navigation.test.ts)。
+`RetrievalPanel` 将专项与普通检索归档按时间倒序合并到 Gemma 列，复用原生稳定排序和 `Date.parse`，补齐 Python 时间戳中的微秒差异，同刻专项排在前面。React 通过完整编号保留手动选择，缺档不自动替换。专项隐藏普通检索两列的选择，切回时恢复。表头、检索质量、样本与成本共用同一套展示，复用 `ratio`、`formatCount` 和 `duration`。
+
+普通检索复用 `validScore` 核对样本、比例和计量，同一报告内用 `known_tokens` 与 `unknown_usage` 判断能否展示差额。排序指标按各列实际样本展示，复算初排时标注来源。缺少排序依据时保留空值。LangChain 的检索、模型与回调接口不提供浏览器选列和归档展示，页面无模型请求。见[组件与接口测试](gemma-report.test.ts)及[导航测试](navigation.test.ts)。
 
 [调用关联](trace.ts) 在请求内按角色和宿主调用编号分隔工具，复用原事件、链耗时及用量统计。[执行流程](execution-flow.ts) 将有编号的调用与[调度和回执](task-api.ts)关联，按次生成节点和工具分组。窗口截断时只保留可见证据，缺号、角色冲突或重复启动不猜配。见[交错调用](trace.test.ts)和[返修关联](execution-flow.test.ts)。
 

@@ -1,4 +1,4 @@
-"""Gemma 专项评测的写入和读取契约。仅记录逐题首个失分点和计量。"""
+"""Gemma 专项评测的写入和读取契约。记录首个失分点、主定义名次和计量。"""
 
 from datetime import datetime
 from typing import Literal, Self
@@ -42,6 +42,34 @@ class _Record(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
 
 
+class EvidenceRanking(_Record):
+    pool_size: int = Field(ge=0, le=8)
+    initial_rank: int = Field(ge=0)
+    selected: int = Field(ge=0, le=3)
+    hit_rank: int = Field(ge=0)
+
+    def matches_result(self, stage: Stage, outcome: Outcome) -> bool:
+        if (
+            self.pool_size == 1
+            or self.initial_rank > self.pool_size
+            or self.selected > self.pool_size
+            or self.hit_rank > self.selected
+        ):
+            return False
+        if stage == "rank":
+            is_empty = self.pool_size == 0
+            return self.initial_rank == self.selected == 0 and is_empty == (outcome == "pool_empty")
+        if not self.initial_rank or stage == "handoff":
+            return False
+        is_exact = self.selected == self.hit_rank == 1
+        if stage == "primary":
+            if outcome == "model_error":
+                return self.selected == 0
+            # 选项不重复，选完整个候选池必然包含目标。
+            return not is_exact and (self.selected < self.pool_size or self.hit_rank > 0)
+        return is_exact
+
+
 class EvidenceRow(_Record):
     id: str = Field(pattern=r"^[A-F][0-9]{2}$")
     role: Audience
@@ -51,6 +79,7 @@ class EvidenceRow(_Record):
     known_tokens: int = Field(ge=0, le=_MAX)
     usage_reports: int = Field(ge=0, le=2)
     elapsed_ms: float = Field(ge=0, le=_MAX, allow_inf_nan=False)
+    ranking: EvidenceRanking | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def validate_result(self) -> Self:
@@ -84,6 +113,10 @@ class EvidenceRow(_Record):
                 )
         if not valid:
             raise ValueError("题组、调用次数与首个失分阶段不符")
+        if "ranking" in self.model_fields_set and (
+            self.ranking is None or not self.ranking.matches_result(self.stage, self.outcome)
+        ):
+            raise ValueError("专项主定义名次与判分结果不符")
         return self
 
 
@@ -107,6 +140,8 @@ class EvidenceReport(_Record):
             raise ValueError("专项评测型号无法核实")
         if [row.id for row in self.rows] != case_ids(self.split):
             raise ValueError("专项题号不完整或顺序不符")
+        if len({row.ranking is not None for row in self.rows if row.stage != "handoff"}) > 1:
+            raise ValueError("专项主定义名次记录不完整")
         if (
             sum(r.known_tokens for r in self.rows) > _MAX
             or sum(r.elapsed_ms for r in self.rows) > _MAX

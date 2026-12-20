@@ -1,6 +1,6 @@
 # 工作台测试
 
-[test_evidence_eval.py](test_evidence_eval.py) 用虚构源码和模拟响应验证分卷隔离、候选和角色选择、关键行判定、用量与完整报告发布，不运行真实评测。
+[test_evidence_eval.py](test_evidence_eval.py) 用虚构源码和模拟响应验证分卷隔离、候选和角色选择、关键行判定、用量与完整报告发布。覆盖初排第六、最终多选第二命中、空池、未入围、调用失败、交接题排除、旧卷缺数兼容与异常名次拒收，不运行真实评测。
 
 [工作台目录](../README.md) · [现有测试说明](../../tests/README.md)和[验收清单](../../tests/acceptance.md)
 

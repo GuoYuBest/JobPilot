@@ -36,8 +36,17 @@ from workbench.retrieval.semantic_rank import open_ranker
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.retrieval_scope import load_sources
 
-from .evidence_report import Audience, EvidenceReport, EvidenceRow, Outcome, Split, Stage, case_ids
-from .retrieval_eval import snapshot_digest
+from .evidence_report import (
+    Audience,
+    EvidenceRanking,
+    EvidenceReport,
+    EvidenceRow,
+    Outcome,
+    Split,
+    Stage,
+    case_ids,
+)
+from .retrieval_eval import matching_ranks, snapshot_digest
 
 _ROOT = Path(__file__).resolve().parents[2]
 _BANK = Path(__file__).with_name("evidence-cases.json")
@@ -167,8 +176,21 @@ def evaluate_case(case: EvidenceCase, index: SourceIndex, sources: dict[str, str
     start = perf_counter()
     usage: list[int] = []
     calls = 0
+    selected: list[Symbol] = []
+
+    def get_primary_rank(symbols: list[Symbol]) -> int:
+        ranks = matching_ranks(tuple(s.name for s in symbols), [case.primary])
+        return ranks[0] if ranks else 0
 
     def finish(stage: Stage, outcome: Outcome) -> EvidenceRow:
+        ranking = None
+        if stage != "handoff":
+            ranking = EvidenceRanking(
+                pool_size=len(pool),
+                initial_rank=initial_rank,
+                selected=len(selected),
+                hit_rank=get_primary_rank(selected),
+            )
         return EvidenceRow(
             id=case.id,
             role=case.role,
@@ -178,6 +200,7 @@ def evaluate_case(case: EvidenceCase, index: SourceIndex, sources: dict[str, str
             known_tokens=sum(usage),
             usage_reports=len(usage),
             elapsed_ms=round((perf_counter() - start) * 1000, 2),
+            **({"ranking": ranking} if ranking else {}),
         )
 
     if case.handoff:
@@ -191,9 +214,10 @@ def evaluate_case(case: EvidenceCase, index: SourceIndex, sources: dict[str, str
 
     path = SOURCE_PATH.findall(case.task)[0]
     pool = rank_file_candidates(case.task, _definitions(index, path))
+    initial_rank = get_primary_rank(pool)
     if not pool:
         return finish("rank", "pool_empty")
-    if case.primary not in {s.name for s in pool}:
+    if not initial_rank:
         return finish("rank", "not_recalled")
     calls = 1
     try:

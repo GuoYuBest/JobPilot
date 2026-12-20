@@ -218,3 +218,27 @@ def test_evidence_only_dashboard_keeps_usage_and_skips_unsafe_round(tmp_path: Pa
         offline = response.json()["offline"]
         assert offline["skipped"] == 2 and not offline["retrieval"]
         assert offline["evidence"] == [data]
+
+        # 同一接口读取新旧报告，不能给旧档补入名次或用新档填充。
+        ranked = json.loads(body)
+        ranked["id"] = "evidence-" + "d" * 32
+        ranked["timestamp"] = "2026-12-21T00:00:00+00:00"
+        for row in ranked["rows"]:
+            if row["stage"] != "handoff":
+                row["ranking"] = dict(pool_size=8, initial_rank=1, selected=1, hit_rank=1)
+        ranked["rows"][0].update(
+            stage="primary",
+            outcome="wrong_primary",
+            calls=1,
+            ranking=dict(pool_size=8, initial_rank=6, selected=2, hit_rank=2),
+        )
+        directory = reports / ranked["id"]
+        directory.mkdir()
+        path = directory / "report.json"
+        path.write_text(json.dumps(ranked), encoding="utf8")
+        assert client.get("/api/gemma").json()["offline"]["evidence"] == [ranked, data]
+        del ranked["rows"][1]["ranking"]
+        path.write_text(json.dumps(ranked), encoding="utf8")
+        offline = client.get("/api/gemma").json()["offline"]
+        assert offline["skipped"] == 3 and offline["evidence"] == [data]
+        assert (folder / "report.json").read_text(encoding="utf8") == body

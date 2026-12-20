@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
 import { ArrowUpRight, ChartNoAxesCombined, FlaskConical, RefreshCw } from 'lucide-react'
 import { ratio } from './evaluation'
-import { GemmaEvidence } from './GemmaEvidence'
-import type { Evidence } from './gemma-evidence'
+import { Breakdown, GemmaEvidence } from './GemmaEvidence'
+import { evidenceScore, type Evidence } from './gemma-evidence'
 import { readGemma, type Delivery, type Retrieval } from './gemma-report'
 import { duration, formatCount } from './labels'
 import { useTaskRead } from './use-task-read'
@@ -26,7 +26,7 @@ function estimate({ before_tokens: before, after_tokens: after, reread_tokens: e
 
 const methods = ['static', 'gemma', 'codex'] as const
 type Method = typeof methods[number]
-type Score = Retrieval['static']
+type Score = Retrieval['static'] | ReturnType<typeof evidenceScore>
 const names = { static: '静态检索', gemma: 'Gemma 辅助', codex: 'Codex 直连' }
 const quality: [string, (s: Score) => number | null][] = [
   ['精确率', s => s.precision], ['召回率', s => s.recall], ['F1', s => s.f1],
@@ -36,7 +36,7 @@ const quality: [string, (s: Score) => number | null][] = [
   ['MRR', s => s.mrr ?? null],
 ]
 
-function revision(run: Retrieval) {
+function revision(run: Retrieval | Evidence) {
   const status = run.dirty === null ? '工作区状态未知' : run.dirty ? '有未提交改动' : '无未提交改动'
   return <>版本 <span title={run.head}>{run.head.slice(0, 8)}</span> · {status} · 题库 <span title={run.bank_sha256}>{run.bank_sha256.slice(0, 10)}</span></>
 }
@@ -57,23 +57,46 @@ function savings(score: Score, direct: Score) {
 
 type RetrievalProps = { runs: Retrieval[]; unavailable: boolean; evidence?: Evidence[] }
 
+// Python 归档精确到微秒，Date.parse 只能比较到毫秒。
+function microseconds(timestamp: string) {
+  return Number((timestamp.match(/\.\d{3}(\d{1,3})/)?.[1] ?? '').padEnd(3, '0'))
+}
+
+function newestFirst(a: Retrieval | Evidence, b: Retrieval | Evidence) {
+  return Date.parse(b.timestamp) - Date.parse(a.timestamp) || microseconds(b.timestamp) - microseconds(a.timestamp)
+}
+
+function optionText(run: Retrieval | Evidence) {
+  const type = 'split' in run ? (run.split === 'diagnostic' ? '诊断' : '盲测') : '普通检索'
+  return type + ' · ' + date(run.timestamp) + ' · ' + run.id.slice(-10) + ('codex' in run && run.codex ? ' · 三方' : '')
+}
+
 function RetrievalPanel({ runs, unavailable, evidence = [] }: RetrievalProps) {
-  const [selectedEvidence, setSelectedEvidence] = useState<string>()
-  const evidenceId = selectedEvidence ?? evidence[0]?.id
-  const hasEvidence = !!evidenceId
-  const Header = hasEvidence ? 'tbody' : 'thead'
   const [selection, setSelection] = useState<Record<Method, string>>()
-  const latest = runs[0]?.id
-  // 首次切换时保留其余两列的编号，避免新归档改变正在查看的对照组。
-  const ids = selection ?? { static: latest, gemma: latest, codex: latest }
+  const history = [...evidence, ...runs].sort(newestFirst)
+  const latest = history[0]
+  const baseline = latest && 'static' in latest ? latest.id : ''
+  const ids = selection ?? { static: baseline, gemma: latest?.id, codex: baseline }
+  const isSpecial = ids.gemma?.startsWith('evidence-')
+  const special = evidence.find(r => r.id === ids.gemma)
+  const metrics = special && evidenceScore(special.rows)
+  // 首次进入普通检索时对齐同轮。以后即使暂时切到专项，也保留两列对照。
+  function choose(method: Method, id: string) {
+    if (!ids.static && id.startsWith('retrieval-')) setSelection({ static: id, gemma: id, codex: id })
+    else setSelection({ ...ids, [method]: id })
+  }
+
   const columns = methods.map(method => {
-    const run = runs.find(r => r.id === ids[method])
-    return { method, run, score: run?.[method] }
+    const run = isSpecial ? undefined : runs.find(r => r.id === ids[method])
+    const score = method === 'gemma' && isSpecial ? metrics : run?.[method]
+    return { method, run, score }
   })
   const missing = columns.some(c => !c.run)
   const common = columns.every(c => c.run?.id === columns[0].run?.id) ? columns[0].run : undefined
   const direct = common?.codex
-  const status = missing ? '所选轮次暂不可读，请重新选择。'
+  const status = special ? '静态检索和 Codex 直连未参加专项，暂无节省量。'
+    : isSpecial ? '所选专项轮次暂不可读，请重新选择。'
+    : missing ? '所选轮次暂不可读，请重新选择。'
     : !common ? '跨轮对照，仅展示原值，暂停标优和节省量计算。'
     : !direct ? '本轮未测 Codex 直连，暂无节省量。'
     : direct.unknown_usage ? '直连用量缺报，暂停计算节省量。'
@@ -102,39 +125,50 @@ function RetrievalPanel({ runs, unavailable, evidence = [] }: RetrievalProps) {
     <div className="panel-bar">
       <h2><ChartNoAxesCombined />离线检索对照</h2>
     </div>
-    {(hasEvidence || runs.length > 0) && (
+    {(latest || selection) && <>
       <div className="gemma-compare">
         <table aria-label="离线检索对照">
-          {hasEvidence && <GemmaEvidence runs={evidence} id={evidenceId} onSelect={setSelectedEvidence} />}
-          {runs.length > 0 && <>
-          <Header className="gemma-retrieval-head"><tr>
-            <th scope="col">{hasEvidence ? '检索对照' : '指标'}<small>历史轮次</small><small>{common ? common.static.cases + ' 道题' : '模型与样本'}</small></th>
-            {columns.map(({ method, run, score }) => <th scope="col" key={method}>
-              <label htmlFor={'gemma-' + method}>{names[method]}</label>
-              <select id={'gemma-' + method} aria-label={names[method] + '历史轮次'}
-                title={ids[method]} value={ids[method]}
-                onChange={event => setSelection({ ...ids, [method]: event.currentTarget.value })}>
-                {!run && <option disabled value={ids[method]}>暂不可读 · {ids[method].slice(-10)}</option>}
-                {runs.map(row => <option key={row.id} value={row.id}>
-                  {date(row.timestamp)} · {row.id.slice(-10)}{row.codex ? ' · 三方' : ''}
-                </option>)}
-              </select>
-              <small>{run ? model(run, method) : '—'}{!common && run && ' · ' + run.static.cases + ' 道题'}</small>
-              {score?.ranking_cases != null && <small>排序样本 {score.ranking_cases} 题{score.initial_replayed && ' · 初排复算'}</small>}
-              {!common && run && <small>{revision(run)}</small>}
-            </th>)}
-          </tr></Header>
+          <thead><tr>
+            <th scope="col">{isSpecial ? '选材专项 · 60 题' : '指标'}
+              <small>{isSpecial ? '历史轮次' : '普通检索 · 选材专项未测'}</small>
+              <small>{special ? (special.split === 'diagnostic' ? '本轮诊断 40 题 · 另留 20 题盲测' : '本轮盲测 20 题')
+                : common ? common.static.cases + ' 道题' : '模型与样本'}</small>
+            </th>
+            {columns.map(({ method, run, score }) => {
+              if (isSpecial && method !== 'gemma') return <th scope="col" key={method} className="gemma-untested">
+                {names[method]}<small>专项未测</small>
+              </th>
+              const options = method === 'gemma' ? history : runs
+              const id = ids[method]
+              return <th scope="col" key={method}>
+                <label htmlFor={'gemma-' + method}>{names[method]}</label>
+                <select id={'gemma-' + method} aria-label={names[method] + '历史轮次'}
+                  title={id} value={id} disabled={!options.length}
+                  onChange={event => choose(method, event.currentTarget.value)}>
+                  {!run && !special && <option disabled value={id}>暂不可读 · {id.slice(-10)}</option>}
+                  {options.map(row => <option key={row.id} value={row.id}>{optionText(row)}</option>)}
+                </select>
+                <small>{special?.model ?? (run ? model(run, method) : '—')}{!common && run && ' · ' + run.static.cases + ' 道题'}</small>
+                {score?.ranking_cases != null && <small>排序样本 {score.ranking_cases} 题{'initial_replayed' in score && score.initial_replayed && ' · 初排复算'}</small>}
+                {!common && run && <small>{revision(run)}</small>}
+              </th>
+            })}
+          </tr></thead>
           <tbody>
-            <tr><th scope="rowgroup" colSpan={4}>检索质量</th></tr>
+            <tr><th scope="rowgroup" colSpan={4}>通用指标 · 检索质量
+              {metrics && ' · 主定义 ' + metrics.cases + ' 题（不含 E 组交接补选）'}
+              {metrics?.hits === null && ' · 旧报告缺少选出与排名记录，七项中仅可计算完全正确率'}
+            </th></tr>
             {quality.map(([label, read]) => comparison(label, read))}
           </tbody>
+          {special && <GemmaEvidence run={special} />}
           <tbody>
             <tr><th scope="rowgroup" colSpan={4}>样本统计</th></tr>
-            {detail('命中 / 选出 / 应命中', s => [s.hits, s.selected, s.required].join(' / '))}
+            {detail('命中 / 选出 / 应命中', s => [s.hits ?? '—', s.selected ?? '—', s.required].join(' / '))}
             {detail('完全正确 / 总题数', s => s.exact + ' / ' + s.cases)}
           </tbody>
           <tbody>
-            <tr><th scope="rowgroup" colSpan={4}>性能与成本</th></tr>
+            <tr><th scope="rowgroup" colSpan={4}>性能与成本{special && ' · 全卷 ' + special.rows.length + ' 题'}</th></tr>
             {comparison('每题平均耗时', s => s.mean_ms, true)}
             {detail('调用 / 失败', s => s.model_calls + ' / ' + s.model_failures)}
             {detail('已知 Token / 缺报次数', s => (s.model_calls
@@ -145,21 +179,26 @@ function RetrievalPanel({ runs, unavailable, evidence = [] }: RetrievalProps) {
               </td>)}
             </tr>
           </tbody>
-          </>}
+          {special && <tbody className="gemma-evidence"><tr><td colSpan={4}>
+            <Breakdown key={special.id} rows={special.rows} />
+          </td></tr></tbody>}
         </table>
       </div>
-    )}
-    {runs.length ? <>
       <div className="gemma-context" role="status">
-        {common && <span>{revision(common)}</span>}<span>{status}</span>
+        {special && <span>{revision(special)} · 快照 <span title={special.snapshot}>{special.snapshot.slice(0, 10)}</span></span>}
+        {common && <span>{revision(common)}</span>}
+        <span>{status}</span>
       </div>
       <details><summary>指标说明</summary>
         <p>精确率 = 命中 / 选出，召回率 = 命中 / 应命中，F1 = 2 × 命中 /（选出 + 应命中）。完全正确率只判主定义和空结果，调用方与测试不计入。同轮高亮较高的质量指标和较低的平均耗时。</p>
-        <p>Recall@5 按原始问题的初排前 5 项计算。标有“初排复算”的列使用同版源码快照离线复算。Rerank Recall@5 按 Gemma 辅助流程最终返回的前 5 项计算，当前最多返回 3 个主定义，包含保留静态结果和失败回退，未另用重排模型。两项均先算每题召回率，再取平均。</p>
-        <p>MRR 是最终主定义中首个正确结果的排名倒数均值，未命中记 0。三项排序指标均不计应返回空结果的题目。未执行对应阶段或缺少排序依据时显示“—”。</p>
+        <p>Recall@5 看初排前 5 项，Rerank Recall@5 看 Gemma 辅助流程最终返回的前 5 项，均先算每题召回率，再取平均。MRR 是最终主定义中首个正确结果的排名倒数均值。三项均排除应返回空结果的题，未命中记 0，缺少排序依据显示“—”。</p>
+        {isSpecial
+          ? <p>专项按实际候选顺序和 Gemma 的主定义选择计分。目标未入围或主定义调用失败时，最终结果记为未命中。多选包含目标计一次命中，但不算完全正确。整题通过还要满足该题的关联或摘录要求，交接补选单独判分。</p>
+          : <p>普通检索标有“初排复算”的列使用同版源码快照离线复算。最终结果最多包含 3 个主定义，包括保留的静态结果和失败回退，未另用重排模型。未执行的阶段显示“—”。</p>}
         <p>Codex 直连使用原生工具，每题独立启动一次会话。调用次数按会话统计，耗时含 CLI 启动，Token 为输入（含缓存）与输出之和。节省量为同轮直连总量减去本列用量，比例以直连总量为分母。模型分词方式不同，差额只供离线检索对比，不能折算为费用或实际开发任务的节省量。</p>
       </details>
-    </> : <p role="status">{unavailable
+    </>}
+    {!latest && <p role="status">{unavailable
       ? '无法读取离线检索报告。' : '暂无静态检索与 Gemma 的同题对照报告。'}</p>}
   </section>
 }
@@ -222,6 +261,6 @@ export default function GemmaPanel() {
       <RetrievalPanel runs={offline.retrieval} unavailable={offline.unavailable} evidence={offline.evidence} />
       <DeliveryPanel rows={offline.delivery} unavailable={offline.unavailable} />
     </>}
-    <p>本页只读取已有记录。页面可见时每分钟刷新。时间为浏览器本地时间，离线检索和工具实验按报告修改时间排列。缺失数据或分母为零显示「—」。</p>
+    <p>本页只读取已有记录。页面可见时每分钟刷新。时间为浏览器本地时间，选材专项使用评测记录时间，普通检索和工具实验使用报告修改时间。缺失数据或分母为零显示「—」。</p>
   </main>
 }

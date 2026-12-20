@@ -10,7 +10,12 @@ from unittest.mock import Mock, patch
 import pytest
 
 from workbench.evaluation import evidence_eval as ev
-from workbench.evaluation.evidence_report import EvidenceReport, EvidenceRow, case_ids
+from workbench.evaluation.evidence_report import (
+    EvidenceRanking,
+    EvidenceReport,
+    EvidenceRow,
+    case_ids,
+)
 from workbench.models import query_features
 from workbench.retrieval.index import SourceIndex
 
@@ -75,22 +80,51 @@ def test_invalid_reference_rejected_before_model(change: dict[str, object]) -> N
 def test_separate_candidate_gap_and_selection_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     invoke = Mock(return_value="[1]")
     monkeypatch.setattr(query_features, "_invoke_gemma", invoke)
-    for pool, status in (([], "pool_empty"), (_POOLS[1:], "not_recalled")):
+    other = [_INDEX.symbols[_EMPTY], _INDEX.symbols[_CALLER]]
+    for pool, status in (([], "pool_empty"), (other, "not_recalled")):
         with patch.object(ev, "rank_file_candidates", return_value=pool):
             row = ev.evaluate_case(_CASE, _INDEX, _SOURCES)
             assert row.outcome == status and row.calls == 0
+            assert row.ranking == EvidenceRanking(
+                pool_size=len(pool), initial_rank=0, selected=0, hit_rank=0
+            )
     invoke.assert_not_called()
     with patch.object(ev, "rank_file_candidates", return_value=_POOLS):
         missing = _CASE.model_copy(update={"related": _EMPTY})
         row = ev.evaluate_case(missing, _INDEX, _SOURCES)
         assert row.outcome == "related_absent" and row.calls == 1
+        assert row.ranking == EvidenceRanking(pool_size=2, initial_rank=1, selected=1, hit_rank=1)
         invoke.assert_called_once()
         invoke.return_value = "[1,2]"
         assert ev.evaluate_case(_CASE, _INDEX, _SOURCES).outcome == "wrong_primary"
         invoke.return_value = "[0]"
         row = ev.evaluate_case(_CASE, _INDEX, _SOURCES)
         assert (row.stage, row.outcome, row.calls) == ("primary", "model_error", 1)
+        assert row.ranking == EvidenceRanking(pool_size=2, initial_rank=1, selected=0, hit_rank=0)
         assert invoke.call_count == 3
+
+
+@pytest.mark.parametrize(
+    ("answer", "selected", "hit_rank"),
+    [("[3,6,1]", 3, 2), ("[6,2]", 2, 1), ("[1]", 1, 0), ("[]", 0, 0)],
+)
+def test_primary_ranks_keep_original_order(answer: str, selected: int, hit_rank: int) -> None:
+    sources = {_PATH: _SOURCES[_PATH] + "".join(f"def item{i}(): pass\n" for i in range(3))}
+    index = SourceIndex(sources)
+    pool = [s for s in index.local_python.values() if s.name != _INVOICE]
+    pool.append(index.symbols[_INVOICE])
+    with (
+        patch.object(ev, "rank_file_candidates", return_value=pool) as rank,
+        patch.object(query_features, "_invoke_gemma", return_value=answer) as model,
+    ):
+        row = ev.evaluate_case(_CASE, index, sources)
+    rank.assert_called_once()
+    model.assert_called_once()
+    assert row.outcome == "wrong_primary"
+    assert row.ranking == EvidenceRanking(
+        pool_size=6, initial_rank=6, selected=selected, hit_rank=hit_rank
+    )
+    assert _INVOICE not in row.model_dump_json() and answer not in row.model_dump_json()
 
 
 @pytest.mark.parametrize(
@@ -113,6 +147,7 @@ def test_original_ids_role_isolation_and_usage(
     with patch.object(ev, "rank_file_candidates", return_value=_POOLS):
         row = ev.evaluate_case(_CASE, _INDEX, _SOURCES)
     assert row.outcome == expected
+    assert row.ranking == EvidenceRanking(pool_size=2, initial_rank=1, selected=1, hit_rank=1)
     assert (row.calls, row.usage_reports, row.known_tokens) == (2, 2, 46)
     assert len(prompts) == 2 and all(p["task"] == _CASE.task for p in prompts)
     assert all(s not in json.dumps(prompts) for s in ("B01", "return Invoice()", "anchor"))
@@ -127,6 +162,7 @@ def test_no_supplement_and_incomplete_excerpts(monkeypatch: pytest.MonkeyPatch) 
     with patch.object(ev, "rank_file_candidates", return_value=_POOLS):
         row = ev.evaluate_case(case, _INDEX, _SOURCES)
         assert (row.outcome, row.calls, row.usage_reports) == ("passed", 1, 0)
+        assert row.ranking == EvidenceRanking(pool_size=2, initial_rank=2, selected=1, hit_rank=1)
         invoke.assert_called_once()
         with patch.object(ev, "render_role_evidence", return_value="… 省略 L6-6"):
             assert ev.evaluate_case(case, _INDEX, _SOURCES).outcome == "excerpt_missing"
@@ -157,8 +193,50 @@ def test_handoff_does_not_use_ranking(answer: str, status: str) -> None:
     ):
         row = ev.evaluate_case(case, _INDEX, _SOURCES)
         assert row.outcome == status and row.calls == 1
+        assert "ranking" not in row.model_dump()
         rank.assert_not_called()
         model.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("stage", "outcome", "values"),
+    [
+        ("rank", "pool_empty", (2, 0, 0, 0)),
+        ("rank", "not_recalled", (0, 0, 0, 0)),
+        ("rank", "not_recalled", (1, 0, 0, 0)),
+        ("rank", "not_recalled", (2, 1, 0, 0)),
+        ("rank", "not_recalled", (2, 0, 1, 0)),
+        ("primary", "model_error", (2, 1, 1, 0)),
+        ("primary", "wrong_primary", (2, 1, 1, 1)),
+        ("primary", "wrong_primary", (2, 1, 2, 0)),
+        ("primary", "wrong_primary", (2, 1, 3, 1)),
+        ("primary", "wrong_primary", (2, 0, 1, 0)),
+        ("primary", "wrong_primary", (2, 3, 1, 0)),
+        ("primary", "wrong_primary", (3, 1, 1, 2)),
+        ("primary", "wrong_primary", (8, 1, 4, 1)),
+        ("primary", "wrong_primary", (9, 1, 2, 1)),
+        ("primary", "wrong_primary", (2, 1, 1, -1)),
+        ("primary", "wrong_primary", (2, True, 1, 0)),
+        ("role", "model_error", (2, 1, 0, 0)),
+        ("excerpt", "passed", (2, 1, 2, 1)),
+        ("handoff", "passed", (2, 1, 1, 1)),
+    ],
+)
+def test_invalid_ranking_rejected(stage: str, outcome: str, values: tuple[int, ...]) -> None:
+    row = dict(
+        id="E01" if stage == "handoff" else "B01",
+        role="planning",
+        stage=stage,
+        outcome=outcome,
+        calls={"rank": 0, "role": 2, "excerpt": 2}.get(stage, 1),
+        known_tokens=0,
+        usage_reports=0,
+        elapsed_ms=0,
+    )
+    EvidenceRow.model_validate(row)
+    ranking = dict(zip(("pool_size", "initial_rank", "selected", "hit_rank"), values, strict=True))
+    with pytest.raises(ValueError):
+        EvidenceRow.model_validate({**row, "ranking": ranking})
 
 
 def test_bank_isolates_all_labelled_files() -> None:
@@ -206,15 +284,18 @@ def test_freeze_check_and_publication(tmp_path: Path, monkeypatch: pytest.Monkey
         monkeypatch.setattr(sys, "argv", ["test", "--execute"])
 
         def answer(case: ev.EvidenceCase, *_: object) -> EvidenceRow:
+            is_handoff = case.id.startswith("E")
+            ranking = EvidenceRanking(pool_size=2, initial_rank=1, selected=1, hit_rank=1)
             return EvidenceRow(
                 id=case.id,
                 role=case.role,
-                stage="handoff" if case.id.startswith("E") else "excerpt",
+                stage="handoff" if is_handoff else "excerpt",
                 outcome="passed",
-                calls=1 if case.id.startswith("E") else 2,
+                calls=1 if is_handoff else 2,
                 known_tokens=0,
                 usage_reports=0,
                 elapsed_ms=0,
+                **({} if is_handoff else {"ranking": ranking}),
             )
 
         evaluate.side_effect = answer
@@ -226,5 +307,19 @@ def test_freeze_check_and_publication(tmp_path: Path, monkeypatch: pytest.Monkey
             ev.main()
         assert evaluate.call_count == 40
         (report,) = (tmp_path / "output/tests").glob("evidence-*/report.json")
-        assert EvidenceReport.model_validate_json(report.read_bytes()).split == "diagnostic"
+        archive = EvidenceReport.model_validate_json(report.read_bytes())
+        assert archive.split == "diagnostic"
         assert _CALLER not in report.read_text(encoding="utf8")
+        data = json.loads(report.read_bytes())
+        assert sum("ranking" in row for row in data["rows"]) == 34
+        assert archive.model_dump() == data
+        first = data["rows"][0]
+        for invalid in (None, {"pool_size": 2}, {**first["ranking"], "answer": 1}):
+            with pytest.raises(ValueError):
+                EvidenceRow.model_validate({**first, "ranking": invalid})
+        del data["rows"][0]["ranking"]
+        with pytest.raises(ValueError, match="名次记录不完整"):
+            EvidenceReport.model_validate(data)
+        for row in data["rows"]:
+            row.pop("ranking", None)
+        assert EvidenceReport.model_validate(data).model_dump() == data
