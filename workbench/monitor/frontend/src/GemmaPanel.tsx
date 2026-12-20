@@ -265,7 +265,7 @@ export default function GemmaPanel() {
         {offline.unavailable && '离线归档读取异常。'}{offline.limited && '离线报告数量受限。'}
         {!!offline.skipped && '已跳过 ' + offline.skipped + ' 份离线报告。'}
     </div> : null}
-    {(offline || demo) && <GemmaAssist runs={offline?.assist ?? []} demo={demo} unavailable={!!offline?.unavailable} />}
+    {(offline || demo) && <GemmaAssist comparisons={offline?.compare ?? []} runs={offline?.assist ?? []} demo={demo} unavailable={!!offline?.unavailable} />}
     {offline && <details className="gemma-archives" hidden={demo}>
       <summary>独立历史报告 · 检索对照、选材专项与工具筛选实验</summary>
       <RetrievalPanel runs={offline.retrieval} unavailable={offline.unavailable} evidence={offline.evidence} />

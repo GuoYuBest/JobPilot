@@ -2,7 +2,7 @@
 
 [辅助测试集对比](GemmaAssist.tsx)逐行显示测试集编号和名称。[前端校验](gemma-assist.ts)按[辅助报告契约](../../backend/assist_report.py)校验 `offline.assist`，检查卷别、组序、分母和用量。沿用只读刷新、完整编号选轮、`ratio`、`formatCount` 与 `duration`。旧响应没有辅助卷时仍能显示独立报告。选轮使用 React 本地状态，不发起模型请求。见[契约与组件测试](gemma-report.test.ts)。
 
-实测只提供 Gemma 一列。[模拟对照](gemma-demo.ts)复用相同的分组类型和渲染路径，在内存生成两轮独立样例，不读取实测。三列共用组序、同一行的直连值和比较规则。旧检索表的同轮标优无法表达逐指标相对直连的高低。Python LangChain 模型、文档、检索与耗时回调不参与前端展示。见[模拟数据测试](gemma-demo.test.ts)。
+[三方对照](gemma-compare.ts)校验 `offline.compare` 及共同排除项，复用原有分组、分数和用量校验。对照卷单列尝试数，核算平均耗时时保留不计分项。三列按完整编号选轮、按组别对齐，[逐题表](GemmaCases.tsx)只对齐同范围同角色的结果，旧单路汇总不补明细。[模拟对照](gemma-demo.ts)复用分组和渲染路径，在内存生成两轮独立样例，不读取实测。Python LangChain 模型、文档、检索与耗时回调不参与前端展示。见[模拟数据测试](gemma-demo.test.ts)。
 
 [选材专项](GemmaEvidence.tsx)展示分项和失分详情。[验证与统计](gemma-evidence.ts)按 [EvidenceReport](../../../evaluation/evidence_report.py) 的题号、分卷、阶段和计量限制检查 `offline.evidence`。由 `evidenceRates` 按首个失分环节还原分项分母，由 `evidenceScore` 汇总非 E 组的主定义检索指标与全卷成本。旧档缺少选出与排名记录，保留完全正确率，不从整题通过率推算其余检索指标。参见[分卷样本](gemma-evidence-fixture.ts)和[契约及组件测试](gemma-report.test.ts)。
 

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { act } from 'react'
 import { isGemmaReport, type GemmaReport } from './gemma-report.ts'
+import type { CompareDetail, CompareRun, Method } from './gemma-compare.ts'
 import type { AssistGroup, AssistRun } from './gemma-assist.ts'
 import { evidenceRun } from './gemma-evidence-fixture.ts'
 import { evidenceRates, type EvidenceRow } from './gemma-evidence.ts'
@@ -156,6 +157,120 @@ function assistFixture(holdout = false): AssistRun {
   }
 }
 
+function comparisonFixture(suffix = 'a'): CompareRun {
+  const { head, bank_sha256, snapshot, model, groups } = assistFixture()
+  const details: CompareDetail[] = []
+  const reserved = new Set('B18 B19 B20 B29 B30 B31 B32 B38 B39 B40 D15 D16 D17 D18 E09 E10 E11 E12 F07 F08'.split(' '))
+  for (const { key } of groups) {
+    const end = key === 'B' ? 40 : key === 'F' ? 20 : 30
+    for (let i = 1; i <= end; i++) {
+      const id = key + String(i).padStart(2, '0')
+      if (!reserved.has(id)) details.push({ id, static: 'passed', gemma: 'passed', codex: id === 'B27' ? 'unconfirmed' : 'passed' })
+    }
+  }
+  const fraction = (total: number) => ({ hits: total, total })
+  function arm(method: Method) {
+    return structuredClone(groups).map(g => {
+      const attempted_items = g.cases
+      if (g.key === 'B') {
+        g.cases = g.passed = 29
+        Object.assign(g.metrics, { precision: fraction(32), recall: fraction(32), f1: fraction(64),
+          exact: fraction(29), initial5: fraction(32), final5: fraction(32), lines: fraction(17) })
+      }
+      if (g.key === 'F') Object.assign(g.metrics, { precision: fraction(16), recall: fraction(16), f1: fraction(32) })
+      if (method === 'static') g.calls = g.usage_reports = g.known_tokens = 0
+      if (method === 'codex' && 'ABD'.includes(g.key)) delete g.metrics.initial5
+      return { ...g, attempted_items }
+    })
+  }
+  return { id: 'compare-' + suffix.repeat(32), timestamp, head, snapshot, bank_sha256, split: 'diagnostic',
+    gemma: model, codex: 'gpt-5', effort: 'low', excluded: ['B27'], details,
+    methods: { static: arm('static'), gemma: arm('gemma'), codex: arm('codex') } }
+}
+
+test('三方归档只计共同确认项，拒绝明细错位、重复、漏报或用量口径异常', () => {
+  const valid = (compare: CompareRun[]) => isGemmaReport({ ...report, offline: { ...report.offline, compare } }, 200)
+  const run = comparisonFixture()
+  assert.ok(valid([run]))
+  assert.ok(!valid([run, run]))
+  for (const change of [
+    (r: CompareRun) => { r.details.reverse() },
+    (r: CompareRun) => { r.details[0].gemma = 'wrong_primary' },
+    (r: CompareRun) => { r.excluded = [] },
+    (r: CompareRun) => { r.methods.gemma[1].attempted_items-- },
+    (r: CompareRun) => { r.methods.static[1].calls++ },
+    (r: CompareRun) => { r.methods.codex[1].metrics.recall.total++ },
+  ]) {
+    const invalid = structuredClone(run)
+    change(invalid)
+    assert.ok(!valid([invalid]))
+  }
+})
+
+test('三列实测独立选轮，更新汇总、通用、专项、成本与逐题，保留旧卷和模拟隔离', async t => {
+  const current = structuredClone(report)
+  const run = comparisonFixture(), next = comparisonFixture('b')
+  next.details[29].codex = 'wrong_primary'
+  const a = next.methods.codex[0]
+  a.passed--
+  a.metrics.exact.hits--
+  a.metrics.empty.hits--
+  a.known_tokens++
+  const other = comparisonFixture('c')
+  other.snapshot = 'd'.repeat(64)
+  current.offline.compare = [run, next, other]
+  const held = assistFixture(true)
+  current.offline.assist = [assistFixture(), held]
+  const { panel, chooseAssist, fire, refresh } = await openComparison(t, current)
+  const table = (label: string) => panel.all('table').find(el => el.attributes.get('aria-label') === label)!
+  const general = () => table('辅助测试集通用指标')
+  const cell = (index: number) => general().one('tbody').all('td')[index]
+  const color = (index: number) => cell(index).all('span')[0].attributes.get('data-compare')
+  const change = async (i: number, id: string) => {
+    const el = general().all('select')[i]
+    el.value = id
+    await fire(el, 'change')
+  }
+  assert.deepEqual(general().all('select').map(el => el.attributes.get('title')), [run.id, run.id, run.id])
+  assert.match(panel.textContent, /B27.*159 项.*160 项/)
+  assert.match(table('逐题结果').textContent, /B27.*不计分.*未确认/)
+  assert.match(table('辅助测试集性能与成本').textContent, /平均 .*20 ms/)
+  assert.equal(cell(21).textContent, '—')
+  assert.equal(color(8), 'equal')
+  await change(2, next.id)
+  assert.equal(color(8), 'higher')
+  assert.equal(color(16), undefined)
+  assert.match(table('辅助测试集专项指标').textContent, /75.0%3 \/ 4/)
+  assert.match(table('辅助测试集性能与成本').textContent, /16,001 Token/)
+  assert.match(table('逐题结果').textContent, /A30.*主定义集合不符/)
+  assert.match(panel.textContent, /通过 158 \/ 159/)
+  await change(0, other.id)
+  assert.equal(color(0), undefined)
+  assert.equal(color(8), 'higher')
+  await chooseAssist(held.id)
+  assert.equal(cell(8).textContent, '—')
+  assert.equal(cell(24 + 8).textContent, '100.0%')
+  assert.equal(color(24 + 8), undefined)
+  await fire(panel.one('button', '模拟对照'))
+  assert.doesNotMatch(panel.textContent, /B27|逐题核对/)
+  await fire(panel.one('button', '本轮实测'))
+  await refresh()
+  assert.deepEqual(general().all('select').map(el => el.attributes.get('title')), [other.id, held.id, next.id])
+  current.offline.compare = [run, next]
+  await refresh()
+  assert.match(panel.textContent, /静态检索轮次暂不可读/)
+  assert.equal(cell(0).textContent, '—')
+  await change(0, run.id)
+  await chooseAssist(run.id)
+  await fire(panel.one('button', '仅看通过率'))
+  assert.equal(general().one('tbody').all('td').length, 18)
+  const filter = panel.all('select').find(el => el.attributes.get('aria-label') === '筛选通过情况')!
+  filter.value = 'gemma'
+  await fire(filter, 'change')
+  assert.equal(table('逐题结果').one('tbody').all('tr').length, 1)
+  assert.match(table('逐题结果').textContent, /A30/)
+})
+
 test('辅助卷按组和分母核对归档，拒绝跨卷、重复及异常计量', () => {
   const valid = (assist: unknown) => isGemmaReport({ ...report, offline: { ...report.offline, assist } }, 200)
   const run = assistFixture()
@@ -207,7 +322,7 @@ test('通用、专项与用量逐行标识测试集，切换和刷新不会串�
   assert.match(tables()[2].textContent, /全卷合计.*16,000 Token.*缺报 0 次/)
   await chooseAssist(held.id)
   await refresh()
-  assert.match(panel.textContent, /Gemma 辅助 通过.*20 \/ 20/)
+  assert.match(panel.textContent, /Gemma 辅助.*通过 20 \/ 20/)
   for (const table of tables()) assert.doesNotMatch(table.textContent, /需求语义检索|搜索结果精简/)
   assert.deepEqual(specialValues('歧义保留率'), ['—', '—', '—'])
   await fire(panel.one('button', '模拟对照'))
@@ -220,7 +335,7 @@ test('通用、专项与用量逐行标识测试集，切换和刷新不会串�
   assert.equal(tables().length, 0)
   assert.match(panel.textContent, /所选辅助测试集轮次暂不可读/)
   await chooseAssist(full.id)
-  assert.match(panel.textContent, /Gemma 辅助 通过.*160 \/ 160/)
+  assert.match(panel.textContent, /Gemma 辅助.*通过 160 \/ 160/)
 })
 
 test('模拟日志隔离空实测，直连切轮重算同一指标，通用、专项与成本均无箭头', async t => {

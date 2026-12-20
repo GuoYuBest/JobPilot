@@ -1,4 +1,5 @@
 import { isGemmaModel } from './model-settings.ts'
+import type { Method } from './gemma-compare.ts'
 import { count } from './swe-cache.ts'
 import { isObject } from './workflow.ts'
 
@@ -38,23 +39,31 @@ function validFraction(value: unknown): value is Fraction {
     && count(value.hits) && count(value.total) && value.hits <= value.total
 }
 
-function validMetrics(raw: unknown, key: Key, cases: number, passed: number) {
+// 三路卷保留全部尝试的计量，质量分母只取共同可判分的题号。旧单路仍按原卷核验。
+type CompareScope = { method: Method; attempted: number; ids: string[] }
+
+function validMetrics(raw: unknown, key: Key, cases: number, passed: number, scope?: CompareScope) {
   if (!isObject(raw)) return false
+  // 直连自主搜索没有初排记录。只有给定候选的题目才能对比初排。
+  const searchEnd = { A: 'A26', B: 'B12', C: '', D: 'D06', E: '', F: '' }[key]
+  const searches = scope?.ids.filter(id => id <= searchEnd).length
   const names = Object.keys(specialMetrics[key])
   names.push('exact')
-  if (key !== 'F') {
-    names.push('precision', 'recall', 'f1')
-    if (key !== 'C') names.push('initial5', 'final5')
+  if (key !== 'F' || scope) names.push('precision', 'recall', 'f1')
+  if (key !== 'C' && key !== 'F') {
+    names.push('final5')
+    if (scope?.method !== 'codex' || !searches) names.push('initial5')
   }
   if (Object.keys(raw).length !== names.length || !names.every(name => validFraction(raw[name]))) return false
   const m = raw as Record<string, Fraction>
   if (m.exact.total !== cases || m.exact.hits < passed) return false
-  if (key !== 'F' && (m.precision.total > cases * 3 || m.precision.hits !== m.recall.hits
+  const keepAll = key === 'C' && scope?.method === 'static'
+  if (m.precision && ((!keepAll && m.precision.total > cases * 3) || m.precision.hits !== m.recall.hits
     || m.f1.hits !== 2 * m.recall.hits || m.f1.total !== m.recall.total + m.precision.total)) return false
-  if (m.initial5 && (m.initial5.total !== m.recall.total || m.final5.total !== m.recall.total
-    || m.final5.hits !== m.recall.hits)) return false
-  const direct = key === 'D' && cases === 26 ? 6 : 0
+  if (m.initial5 && m.initial5.total !== m.recall.total) return false
+  if (m.final5 && (m.final5.total !== m.recall.total || m.final5.hits !== m.recall.hits)) return false
   if (key === 'D' || key === 'E') {
+    const direct = searches ?? (key === 'D' && cases === 26 ? 6 : 0)
     const located = m.primary.hits - m.entered.total
     const complete = passed - m.lines.hits
     if (m.recall.total !== cases || m.exact.hits !== m.primary.hits || m.exact.hits > m.recall.hits
@@ -66,31 +75,37 @@ function validMetrics(raw: unknown, key: Key, cases: number, passed: number) {
       && m.planning.hits + m.development.hits + m.testing.hits + m.review.hits === passed
   }
   switch (key) {
-    case 'A': return m.empty.total === 4 && m.initial5.total === 26 && m.exact.hits === passed
+    case 'A': return m.empty.total === (scope?.ids.filter(id => id >= 'A27').length ?? 4)
+      && m.recall.total === cases - m.empty.total && m.exact.hits === passed
       && m.empty.hits <= passed && passed - m.empty.hits <= m.recall.hits
-    case 'B': return m.ambiguous.total === (cases === 30 ? 2 : 0)
-      && m.recall.total === (cases === 30 ? 33 : 10) && m.exact.hits <= m.recall.hits
-      && m.lines.total <= Math.min(m.exact.hits, cases === 30 ? 18 : 10)
-      && passed >= m.lines.hits && passed - m.lines.hits <= (cases === 30 ? 12 : 0)
+    case 'B': {
+      const search = searches ?? (cases === 30 ? 12 : 0)
+      const ambiguous = scope?.ids.filter(id => id === 'B11' || id === 'B12').length ?? (cases === 30 ? 2 : 0)
+      const extra = scope ? ambiguous + Number(scope.ids.includes('B12')) : cases === 30 ? 3 : 0
+      return m.ambiguous.total === ambiguous && m.recall.total === cases + extra && m.exact.hits <= m.recall.hits
+        && m.lines.total <= Math.min(m.exact.hits, cases - search)
+        && passed >= m.lines.hits && passed - m.lines.hits <= search
+    }
     case 'C': return m.filtered.total === cases && m.retained.total === m.recall.total
       && m.retained.hits >= m.recall.hits && m.chars.total > 0 && passed <= m.filtered.hits
       && m.recall.total >= cases && m.recall.total <= 3 * cases
-    case 'F': return m.exact.hits === passed && m.empty.total === (cases === 18 ? 4 : 0)
+    case 'F': return m.exact.hits === passed && m.empty.total === (scope?.ids.filter(id => id >= 'F17').length ?? (cases === 18 ? 4 : 0))
       && m.supplement.total + m.empty.total === cases
       && m.supplement.hits + m.empty.hits === passed
   }
 }
 
-function validGroup(g: unknown, key: Key, cases: number): g is AssistGroup {
+export function validGroup(g: unknown, key: Key, cases: number, scope?: CompareScope): g is AssistGroup {
   if (!isObject(g) || g.key !== key || g.cases !== cases || !count(g.passed) || g.passed > cases
-    || !count(g.calls) || g.calls > cases * 2 || !count(g.failures) || g.failures > g.calls
+    || !count(g.calls) || g.calls > (scope?.attempted ?? cases) * 2 || !count(g.failures) || g.failures > g.calls
     || !count(g.known_tokens) || !count(g.usage_reports) || g.usage_reports > g.calls
     || (!g.usage_reports && g.known_tokens) || typeof g.elapsed_ms !== 'number'
     || !Number.isFinite(g.elapsed_ms) || g.elapsed_ms < 0) return false
   const ranked = key !== 'C' && key !== 'F'
-  return Object.keys(g).length === (ranked ? 10 : 9)
+  return Object.keys(g).length === (ranked ? 10 : 9) + Number(!!scope)
+    && (!scope || (g.attempted_items === scope.attempted && (scope.method !== 'static' || !g.calls)))
     && (!ranked || typeof g.mrr === 'number' && g.mrr >= 0 && g.mrr <= 1)
-    && validMetrics(g.metrics, key, cases, g.passed)
+    && validMetrics(g.metrics, key, cases, g.passed, scope)
 }
 
 export function validAssist(run: Record<string, unknown>) {

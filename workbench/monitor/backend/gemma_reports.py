@@ -19,9 +19,10 @@ from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.retrieval_scope import is_public_source
 
 from .assist_report import AssistReport
+from .compare_report import CompareReport, read_comparison
 from .json_body import parse_unique_json
 
-_ROUND = re.compile(r"(retrieval|search-delivery|evidence|assist)-[0-9a-f]{32}")
+_ROUND = re.compile(r"(retrieval|search-delivery|evidence|assist|compare)-[0-9a-f]{32}")
 _REPORT_BYTES = 1024**2
 _MAX_REPORTS = 64
 _MAX_ENTRIES = 4096
@@ -104,6 +105,7 @@ class GemmaReports(_Record):
     delivery: list[Delivery] = Field(default_factory=list)
     evidence: list[EvidenceReport] = Field(default_factory=list)
     assist: list[AssistReport] = Field(default_factory=list)
+    compare: list[CompareReport] = Field(default_factory=list)
     skipped: int = 0
     limited: bool = False
     unavailable: bool = False
@@ -525,7 +527,9 @@ def read_gemma_reports(directory: Path) -> GemmaReports:
             if path.lstat().st_mtime_ns != modified:
                 raise OSError("报告已更新")
             name = path.parent.name
-            if name.startswith("assist-"):
+            if name.startswith("compare-"):
+                result.compare.append(read_comparison(path.parent, data, _REPORT_BYTES))
+            elif name.startswith("assist-"):
                 assist = AssistReport.model_validate(data)
                 if assist.id != name:
                     raise ValueError("辅助题库报告与轮次目录不一致")
@@ -543,4 +547,5 @@ def read_gemma_reports(directory: Path) -> GemmaReports:
             result.skipped += 1
     result.evidence.sort(key=lambda r: datetime.fromisoformat(r.timestamp), reverse=True)
     result.assist.sort(key=lambda r: datetime.fromisoformat(r.timestamp), reverse=True)
+    result.compare.sort(key=lambda r: datetime.fromisoformat(r.timestamp), reverse=True)
     return result

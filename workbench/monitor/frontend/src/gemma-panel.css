@@ -141,7 +141,7 @@
 .ga-switch { display: flex; gap: 2px; background: var(--line); border-radius: 8px; padding: 3px; }
 .ga-switch button { padding: 5px 15px; border-radius: 6px; color: var(--sub); font-size: 13px; }
 .ga-switch [aria-pressed=true] { background: var(--card); color: var(--primary); font-weight: 600; box-shadow: var(--shadow); }
-.ga-switch button:last-child[aria-pressed=true] { color: var(--amber); }
+.summary .ga-switch button:last-child[aria-pressed=true] { color: var(--amber); }
 .ga-guide { padding: 22px; max-width: 560px; }
 .ga-guide form { font-size: 16px; justify-content: space-between; }
 .gemma .ga-guide p { margin-top: 12px; font-size: 14px; line-height: 1.75; }
@@ -153,8 +153,24 @@
 .ga .panel-bar { height: auto; min-height: 52px; flex-wrap: wrap; }
 .ga .panel-bar button { font-size: 13px; color: var(--primary); }
 .ga .panel-bar .row > h2 + span { border-left: 1px solid var(--line); padding-left: 14px; margin-left: 5px; }
-.ga-totals { gap: 20px; }
-.ga-totals b { font-size: 14px; color: var(--ink); }
+.ga-note {
+  padding: 10px 18px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--amber) 7%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--amber) 35%, var(--line));
+  color: var(--amber);
+}
+.ga-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.ga-card { padding: 15px 20px; gap: 8px; color: var(--sub); }
+.ga-card > .row:first-child { justify-content: space-between; gap: 6px; }
+.ga-card .ga-label { font-size: 15px; color: var(--ink); }
+.ga-card.ga-gemma { box-shadow: inset 0 3px var(--primary); }
+.ga-card.ga-codex { background: color-mix(in srgb, var(--selected) 44%, var(--card)); }
+.ga-score { display: flex; align-items: baseline; gap: 14px; }
+.ga-score .ga-rate { font-size: 30px; font-weight: 650; line-height: 1.25; color: var(--ink); }
+.ga-usage { gap: 6px 20px; }
+.ga-usage b { font-weight: 600; }
+.ga .panel-bar .ga-switch button[aria-pressed=false] { color: var(--sub); }
 .ga [data-compare=higher] { color: color-mix(in srgb, var(--red) 91%, var(--ink)); }
 .ga [data-compare=lower] { color: color-mix(in srgb, var(--green) 83%, var(--ink)); }
 .ga [data-compare=equal] { color: var(--sub); }
@@ -212,7 +228,12 @@
   font-weight: 600;
 }
 .ga tbody th:first-child, .ga-cost tfoot th { background: var(--card); }
-.ga-general { min-width: 1500px; }
+.ga-general { min-width: 1550px; }
+.ga .ga-general.ga-short { min-width: 1170px; }
+.ga .ga-general.ga-short th .row { flex-wrap: nowrap; }
+.ga .ga-general tfoot > tr > * { background: var(--soft); font-weight: 600; }
+.ga .ga-general tfoot th { text-align: left; padding-left: 19px; position: sticky; left: 0; }
+.ga .ga-general .ga-rate[data-compare=equal]::before { font-size: 10px; }
 .ga .ga-general thead tr:first-child th { height: 58px; font-size: 14px; color: var(--ink); }
 .ga .ga-general thead tr:first-child small { margin-top: 7px; }
 .ga .ga-general thead tr:nth-child(2) th { height: 47px; padding-inline: 0; }
@@ -256,18 +277,25 @@
 .ga-track { width: 40%; height: 6px; border-radius: 5px; overflow: hidden; background: var(--line); }
 .ga-track i { display: block; height: 100%; background: var(--muted); border-radius: inherit; }
 .ga [data-compare] i { background: currentColor; }
-.ga-cost { min-width: 1220px; }
+.ga-cost { min-width: 1350px; }
+.ga-filters select { margin: 0; width: auto; }
+.ga-details { max-height: 480px; }
+.ga-details table { min-width: 950px; }
+.ga .ga-details table thead th { position: sticky; top: 0; z-index: 2; }
+.ga .ga-details table tr th:first-child { text-align: left; padding-left: 19px; width: 245px; }
+.ga .ga-details .ga-miss { color: var(--amber); background: color-mix(in srgb, var(--amber) 5%, var(--card)); }
 .ga .ga-cost td:nth-child(n) { height: 58px; }
 .ga-cost td > span + span { margin-left: 13px; }
 .ga-cost td small { margin-top: 3px; }
 .ga .ga-cost tfoot > tr > * { background: var(--soft); font-weight: 600; }
 @media (max-width: 1620px) {
-  .ga-general { min-width: 1380px; font-size: 12px; }
+  .ga-general { min-width: 1440px; font-size: 12px; }
   .ga-meter { gap: 8px; }
   .ga-track { width: 35%; }
   .ga-general th .row { padding-inline: 7px; gap: 7px; }
   .ga .ga-general thead tr:first-child th { font-size: 13px; }
   .ga .ga-general thead tr:nth-child(2) th { font-size: 11.5px; }
-  .ga-totals { gap: 12px; }
+  .ga-card { padding: 13px 16px; }
+  .ga-usage { font-size: 12px; gap: 6px 12px; }
   .ga-legend { gap: 12px; }
 }
