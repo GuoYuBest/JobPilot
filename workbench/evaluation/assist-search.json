@@ -1,0 +1,626 @@
+[
+  {
+    "id": "C01",
+    "task": "定位 Codex 原生用量在结算时核对输入、缓存输入和输出令牌的实现。",
+    "tool": "search_code",
+    "query": "tokens",
+    "context_lines": 4,
+    "paths": [
+      "workbench/models/codex_model.py",
+      "workbench/models/native_usage.py"
+    ],
+    "expected": [
+      "workbench/models/native_usage.py"
+    ],
+    "anchors": [
+      "cached_input_tokens"
+    ]
+  },
+  {
+    "id": "C02",
+    "task": "查找按会话保存单次上下文用量时写入数据库的入口。",
+    "tool": "inspect_code",
+    "query": "usage",
+    "context_lines": 2,
+    "paths": [
+      "workbench/context/context_store.py",
+      "workbench/models/gemma_agent.py",
+      "workbench/models/gemma_client.py",
+      "workbench/models/native_usage.py"
+    ],
+    "expected": [
+      "workbench/context/context_store.py"
+    ],
+    "anchors": [
+      "INSERT INTO context_usage"
+    ]
+  },
+  {
+    "id": "C03",
+    "task": "核对 LangChain 回调将耗时换算为毫秒的代码，以及搜索回执筛选的耗时记录。",
+    "tool": "search_code",
+    "query": "elapsed_ms",
+    "context_lines": 3,
+    "paths": [
+      "workbench/logger/langchain_events.py",
+      "workbench/tools/agent_tools.py",
+      "workbench/tools/gemma_tools.py",
+      "workbench/tools/retrieval_scope.py",
+      "workbench/tools/search_delivery.py"
+    ],
+    "expected": [
+      "workbench/logger/langchain_events.py",
+      "workbench/tools/search_delivery.py"
+    ],
+    "anchors": [
+      "child.latency",
+      "perf_counter() - start"
+    ]
+  },
+  {
+    "id": "C04",
+    "task": "找出监测台组装 Gemma 运行数据和读取离线报告的两处实现。",
+    "tool": "inspect_code",
+    "query": "Gemma",
+    "context_lines": 1,
+    "paths": [
+      "workbench/context/source_context.py",
+      "workbench/models/codex_model.py",
+      "workbench/models/gemma_client.py",
+      "workbench/monitor/backend/gemma_api.py",
+      "workbench/monitor/backend/gemma_reports.py",
+      "workbench/retrieval/selector.py"
+    ],
+    "expected": [
+      "workbench/monitor/backend/gemma_api.py",
+      "workbench/monitor/backend/gemma_reports.py"
+    ],
+    "anchors": [
+      "def read_runtime",
+      "def read_gemma_reports"
+    ]
+  },
+  {
+    "id": "C05",
+    "task": "定位本机历史摘要模型如何获取摘要专用配置。",
+    "tool": "search_code",
+    "query": "summary",
+    "context_lines": 0,
+    "paths": [
+      "workbench/context/context_compression.py",
+      "workbench/logger/workflow_progress.py",
+      "workbench/models/codex_model.py",
+      "workbench/models/local_summary.py",
+      "workbench/monitor/backend/monitor_events.py",
+      "workbench/monitor/backend/task_api.py"
+    ],
+    "expected": [
+      "workbench/models/local_summary.py"
+    ],
+    "anchors": [
+      "get_assist_llm(\"summary\")"
+    ]
+  },
+  {
+    "id": "C06",
+    "task": "查找项目经理进入拆分阶段后切换角色提示词的代码。",
+    "tool": "inspect_code",
+    "query": "prompt",
+    "context_lines": 0,
+    "paths": [
+      "workbench/agents/role_agents.py",
+      "workbench/agents/role_prompts.py",
+      "workbench/context/context_compression.py",
+      "workbench/context/role_evidence.py",
+      "workbench/models/codex_process.py",
+      "workbench/models/fork_warmup.py"
+    ],
+    "expected": [
+      "workbench/agents/role_prompts.py"
+    ],
+    "anchors": [
+      "prompt = _compose_prompt(BREAKDOWN_PROMPT)"
+    ]
+  },
+  {
+    "id": "C07",
+    "task": "核对续读凭据签发前检验快照摘要格式的实现。",
+    "tool": "search_code",
+    "query": "snapshot",
+    "context_lines": 3,
+    "paths": [
+      "workbench/context/source_context.py",
+      "workbench/tools/continuation.py"
+    ],
+    "expected": [
+      "workbench/tools/continuation.py"
+    ],
+    "anchors": [
+      "fullmatch(\"[0-9a-f]{64}\", snapshot)"
+    ]
+  },
+  {
+    "id": "C08",
+    "task": "检查读取指标如何累计截断次数，以及搜索交付端如何判断是否已有截断。",
+    "tool": "inspect_code",
+    "query": "truncated",
+    "context_lines": 2,
+    "paths": [
+      "workbench/monitor/backend/event_feed.py",
+      "workbench/tools/read_metrics.py",
+      "workbench/tools/search_delivery.py",
+      "workbench/workflow/intent/dispatch.py"
+    ],
+    "expected": [
+      "workbench/tools/read_metrics.py",
+      "workbench/tools/search_delivery.py"
+    ],
+    "anchors": [
+      "self.truncated += 1",
+      "if body.truncated"
+    ]
+  },
+  {
+    "id": "C09",
+    "task": "找出搜索文本按预算分页、在边界上截取整行的实现。",
+    "tool": "search_code",
+    "query": "budget",
+    "context_lines": 0,
+    "paths": [
+      "workbench/context/context_compression.py",
+      "workbench/tools/check_tools.py",
+      "workbench/tools/read_pages.py",
+      "workbench/tools/retrieval_scope.py",
+      "workbench/tools/source_tools.py"
+    ],
+    "expected": [
+      "workbench/tools/read_pages.py"
+    ],
+    "anchors": [
+      "def truncate_search"
+    ]
+  },
+  {
+    "id": "C10",
+    "task": "定位取消决策的输入校验及任务存储层写入待取消状态的代码。",
+    "tool": "inspect_code",
+    "query": "cancel",
+    "context_lines": 1,
+    "paths": [
+      "workbench/context/role_evidence.py",
+      "workbench/evaluation/evaluation.py",
+      "workbench/models/role_reads.py",
+      "workbench/workflow/intent/task_state.py",
+      "workbench/workflow/task_decisions.py",
+      "workbench/workflow/task_store.py"
+    ],
+    "expected": [
+      "workbench/workflow/task_decisions.py",
+      "workbench/workflow/task_store.py"
+    ],
+    "anchors": [
+      "self.action == \"cancel\"",
+      "\"cancel_requested\" if"
+    ]
+  },
+  {
+    "id": "C11",
+    "task": "找出启动 Codex 子进程时根据写入能力决定超时参数的实现。",
+    "tool": "search_code",
+    "query": "timeout",
+    "context_lines": 2,
+    "paths": [
+      "workbench/models/codex_judge.py",
+      "workbench/models/codex_model.py",
+      "workbench/models/codex_process.py",
+      "workbench/models/fork_warmup.py",
+      "workbench/models/query_features.py",
+      "workbench/tools/read_worker.py",
+      "workbench/tools/tool_scope.py"
+    ],
+    "expected": [
+      "workbench/models/codex_process.py"
+    ],
+    "anchors": [
+      "timeout=None if can_write"
+    ]
+  },
+  {
+    "id": "C12",
+    "task": "核对读取会话聊天历史时检查存储会话编号和对话编号是否一致的逻辑。",
+    "tool": "inspect_code",
+    "query": "session",
+    "context_lines": 1,
+    "paths": [
+      "workbench/context/context_compression.py",
+      "workbench/context/context_session.py",
+      "workbench/models/codex_model.py",
+      "workbench/models/codex_workspace.py",
+      "workbench/models/fork_warmup.py",
+      "workbench/retrieval/selector.py",
+      "workbench/tools/agent_tools.py"
+    ],
+    "expected": [
+      "workbench/context/context_session.py"
+    ],
+    "anchors": [
+      "store.session_id != chat.session_id"
+    ]
+  },
+  {
+    "id": "C13",
+    "task": "查找模型日志检查当前请求编号与活动链路编号一致的代码。",
+    "tool": "search_code",
+    "query": "request_id",
+    "context_lines": 2,
+    "paths": [
+      "workbench/evaluation/evaluation_store.py",
+      "workbench/logger/llm_log.py"
+    ],
+    "expected": [
+      "workbench/logger/llm_log.py"
+    ],
+    "anchors": [
+      "request_id == get_request_id()"
+    ]
+  },
+  {
+    "id": "C14",
+    "task": "找出依据角色和聊天模型创建工作台角色实例的函数。",
+    "tool": "inspect_code",
+    "query": "role",
+    "context_lines": 1,
+    "paths": [
+      "workbench/agents/role_agents.py",
+      "workbench/agents/role_prompts.py",
+      "workbench/context/context_compression.py",
+      "workbench/context/role_evidence.py"
+    ],
+    "expected": [
+      "workbench/agents/role_agents.py"
+    ],
+    "anchors": [
+      "def _create_role_agent"
+    ]
+  },
+  {
+    "id": "C15",
+    "task": "定位统一 Agent 运行时把供应方与请求绑定到当前上下文的定义。",
+    "tool": "search_code",
+    "query": "agent",
+    "context_lines": 3,
+    "paths": [
+      "workbench/models/agent_runtime.py",
+      "workbench/models/codex_judge.py",
+      "workbench/models/codex_model.py",
+      "workbench/models/codex_workspace.py",
+      "workbench/models/gemma_agent.py"
+    ],
+    "expected": [
+      "workbench/models/agent_runtime.py"
+    ],
+    "anchors": [
+      "ContextVar(\"jobpilot_agent\")"
+    ]
+  },
+  {
+    "id": "C16",
+    "task": "检查本机模型的工具目录从哪里取得角色工具规格，并定位角色契约中判断可用托管测试的条件。",
+    "tool": "inspect_code",
+    "query": "tools",
+    "context_lines": 0,
+    "paths": [
+      "workbench/context/source_context.py",
+      "workbench/models/codex_process.py",
+      "workbench/models/role_contract.py",
+      "workbench/models/role_reads.py",
+      "workbench/tools/evidence_gate.py",
+      "workbench/tools/gemma_tools.py"
+    ],
+    "expected": [
+      "workbench/tools/gemma_tools.py",
+      "workbench/models/role_contract.py"
+    ],
+    "anchors": [
+      "agent_tools.tool_specs",
+      "def _can_use_managed_tests"
+    ]
+  },
+  {
+    "id": "C17",
+    "task": "核对读取指标中对批量读取和混合搜读条目总数的校验公式。",
+    "tool": "search_code",
+    "query": "read_batch",
+    "context_lines": 0,
+    "paths": [
+      "workbench/tools/agent_tools.py",
+      "workbench/tools/execution_evidence.py",
+      "workbench/tools/read_delivery.py",
+      "workbench/tools/read_metrics.py",
+      "workbench/tools/source_tools.py",
+      "workbench/tools/tool_plan.py",
+      "workbench/tools/tool_reply.py"
+    ],
+    "expected": [
+      "workbench/tools/read_metrics.py"
+    ],
+    "anchors": [
+      "items > 8 * self.tools.get"
+    ]
+  },
+  {
+    "id": "C18",
+    "task": "查找混合搜读工具的源码实现及角色工具层检查其点名条目数量的代码。",
+    "tool": "inspect_code",
+    "query": "inspect_code",
+    "context_lines": 1,
+    "paths": [
+      "workbench/models/codex_model.py",
+      "workbench/tools/agent_tools.py",
+      "workbench/tools/read_metrics.py",
+      "workbench/tools/source_tools.py",
+      "workbench/tools/tool_plan.py",
+      "workbench/tools/tool_reply.py"
+    ],
+    "expected": [
+      "workbench/tools/source_tools.py",
+      "workbench/tools/agent_tools.py"
+    ],
+    "anchors": [
+      "def inspect_code",
+      "len(values[\"items\"])"
+    ]
+  },
+  {
+    "id": "C19",
+    "task": "定位答题模型校验答卷分数和通过标志是否相符的实现。",
+    "tool": "search_code",
+    "query": "score",
+    "context_lines": 3,
+    "paths": [
+      "workbench/evaluation/quiz_models.py",
+      "workbench/retrieval/project_ranking.py"
+    ],
+    "expected": [
+      "workbench/evaluation/quiz_models.py"
+    ],
+    "anchors": [
+      "self.passed != (score == 1)"
+    ]
+  },
+  {
+    "id": "C20",
+    "task": "定位中文开发题库读取函数和答题导入接口转换单道问题的代码。",
+    "tool": "inspect_code",
+    "query": "question",
+    "context_lines": 2,
+    "paths": [
+      "workbench/evaluation/question_bank.py",
+      "workbench/monitor/assistance.py",
+      "workbench/monitor/backend/monitor_api.py",
+      "workbench/monitor/backend/quiz_api.py"
+    ],
+    "expected": [
+      "workbench/evaluation/question_bank.py",
+      "workbench/monitor/backend/quiz_api.py"
+    ],
+    "anchors": [
+      "def read_question_bank",
+      "def _question("
+    ]
+  },
+  {
+    "id": "C21",
+    "task": "核对交付确认命令如何校验回执版本以及已有交付状态。",
+    "tool": "search_code",
+    "query": "delivery",
+    "context_lines": 2,
+    "paths": [
+      "workbench/monitor/backend/task_api.py",
+      "workbench/workflow/confirm_delivery.py",
+      "workbench/workflow/intent/development_flow.py",
+      "workbench/workflow/intent/task_state.py",
+      "workbench/workflow/intent/work_plan.py"
+    ],
+    "expected": [
+      "workbench/workflow/confirm_delivery.py"
+    ],
+    "anchors": [
+      "task.revision != receipt.revision"
+    ]
+  },
+  {
+    "id": "C22",
+    "task": "检查任务接口按可执行动作签发决策凭证和工作流应用人工决策的两处代码。",
+    "tool": "inspect_code",
+    "query": "decision",
+    "context_lines": 0,
+    "paths": [
+      "workbench/monitor/backend/task_api.py",
+      "workbench/workflow/entry.py",
+      "workbench/workflow/intent/intent_router.py",
+      "workbench/workflow/intent/role_dispatch.py",
+      "workbench/workflow/intent/task_state.py",
+      "workbench/workflow/task_decisions.py"
+    ],
+    "expected": [
+      "workbench/monitor/backend/task_api.py",
+      "workbench/workflow/task_decisions.py"
+    ],
+    "anchors": [
+      "decision_token=sign",
+      "def apply_task_decision"
+    ]
+  },
+  {
+    "id": "C23",
+    "task": "找出保存答题题库时检测并发版本冲突的存储层实现。",
+    "tool": "search_code",
+    "query": "revision",
+    "context_lines": 1,
+    "paths": [
+      "workbench/evaluation/evaluation_store.py",
+      "workbench/evaluation/quiz_store.py",
+      "workbench/monitor/backend/event_feed.py",
+      "workbench/monitor/backend/model_settings_api.py",
+      "workbench/monitor/backend/monitor_api.py",
+      "workbench/monitor/backend/quiz_api.py",
+      "workbench/monitor/backend/task_api.py"
+    ],
+    "expected": [
+      "workbench/evaluation/quiz_store.py"
+    ],
+    "anchors": [
+      "current.revision != revision"
+    ]
+  },
+  {
+    "id": "C24",
+    "task": "定位角色证据交接时对缺失条目取前八项补选的代码。",
+    "tool": "inspect_code",
+    "query": "handoff",
+    "context_lines": 2,
+    "paths": [
+      "workbench/context/role_evidence.py",
+      "workbench/models/role_contract.py",
+      "workbench/workflow/delivery.py",
+      "workbench/workflow/intent/execution_report.py",
+      "workbench/workflow/intent/handoff.py"
+    ],
+    "expected": [
+      "workbench/context/role_evidence.py"
+    ],
+    "anchors": [
+      "missing[:8]"
+    ]
+  },
+  {
+    "id": "C25",
+    "task": "核对角色分派如何统计返修次数，以及执行计划如何在轮次用尽后停止。",
+    "tool": "search_code",
+    "query": "repair",
+    "context_lines": 2,
+    "paths": [
+      "workbench/monitor/backend/task_api.py",
+      "workbench/workflow/intent/plan_execution.py",
+      "workbench/workflow/intent/role_dispatch.py"
+    ],
+    "expected": [
+      "workbench/workflow/intent/role_dispatch.py",
+      "workbench/workflow/intent/plan_execution.py"
+    ],
+    "anchors": [
+      "repairs = sum",
+      "state.repair_rounds >= MAX_REPAIR_ROUNDS"
+    ]
+  },
+  {
+    "id": "C26",
+    "task": "找出 TypeScript 索引检查重复符号的代码，另查 Python 关联分析如何将调用解析到符号表。",
+    "tool": "inspect_code",
+    "query": "symbol",
+    "context_lines": 2,
+    "paths": [
+      "workbench/models/query_features.py",
+      "workbench/retrieval/python_links.py",
+      "workbench/retrieval/selector.py",
+      "workbench/retrieval/typescript.py"
+    ],
+    "expected": [
+      "workbench/retrieval/typescript.py",
+      "workbench/retrieval/python_links.py"
+    ],
+    "anchors": [
+      "len(names) != len(reply.symbols)",
+      "calls = {link"
+    ]
+  },
+  {
+    "id": "C27",
+    "task": "查找检索模型如何给输入候选符号从 1 开始编号。",
+    "tool": "search_code",
+    "query": "candidates",
+    "context_lines": 1,
+    "paths": [
+      "workbench/agents/role_agents.py",
+      "workbench/models/gemma.py",
+      "workbench/models/query_features.py",
+      "workbench/tools/retrieval_scope.py",
+      "workbench/tools/search_delivery.py"
+    ],
+    "expected": [
+      "workbench/models/query_features.py"
+    ],
+    "anchors": [
+      "enumerate(candidates, 1)"
+    ]
+  },
+  {
+    "id": "C28",
+    "task": "核对独占补读时工作区检查函数如何取得当前证据作用域。",
+    "tool": "inspect_code",
+    "query": "evidence",
+    "context_lines": 1,
+    "paths": [
+      "workbench/models/role_contract.py",
+      "workbench/models/role_reads.py",
+      "workbench/monitor/backend/gemma_reports.py",
+      "workbench/tools/agent_tools.py",
+      "workbench/tools/evidence_gate.py"
+    ],
+    "expected": [
+      "workbench/tools/evidence_gate.py"
+    ],
+    "anchors": [
+      "scope = evidence_scope.current_evidence()"
+    ]
+  },
+  {
+    "id": "C29",
+    "task": "核对监测事件聚合如何按请求保存最新进度，以及答题存储怎样从活动表取回进度和错误。",
+    "tool": "search_code",
+    "query": "progress",
+    "context_lines": 2,
+    "paths": [
+      "workbench/evaluation/quiz_store.py",
+      "workbench/logger/llm_log.py",
+      "workbench/monitor/backend/monitor_events.py",
+      "workbench/workflow/intent/development_flow.py"
+    ],
+    "expected": [
+      "workbench/monitor/backend/monitor_events.py",
+      "workbench/evaluation/quiz_store.py"
+    ],
+    "anchors": [
+      "latest[event.request_id] = progress",
+      "SELECT progress,error"
+    ]
+  },
+  {
+    "id": "C30",
+    "task": "找出模型设置、本机辅助和任务管理这三类接口各自的路由构造函数。",
+    "tool": "inspect_code",
+    "query": "router",
+    "context_lines": 0,
+    "paths": [
+      "workbench/monitor/backend/assist_api.py",
+      "workbench/monitor/backend/model_settings_api.py",
+      "workbench/monitor/backend/monitor_api.py",
+      "workbench/monitor/backend/monitor_events.py",
+      "workbench/monitor/backend/quiz_api.py",
+      "workbench/monitor/backend/task_api.py",
+      "workbench/workflow/entry.py",
+      "workbench/workflow/intent/intent_router.py"
+    ],
+    "expected": [
+      "workbench/monitor/backend/model_settings_api.py",
+      "workbench/monitor/backend/assist_api.py",
+      "workbench/monitor/backend/task_api.py"
+    ],
+    "anchors": [
+      "def create_model_settings_router",
+      "def create_assist_router",
+      "def create_task_router"
+    ]
+  }
+]

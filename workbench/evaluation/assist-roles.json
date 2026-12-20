@@ -1,0 +1,242 @@
+[
+  {
+    "id": "B13",
+    "task": "在 workbench/monitor/backend/gemma_api.py 中，定位汇合在线用量和离线报告的 Gemma 看板入口 read_gemma_dashboard。核查加载离线轮次之前如何识别报告目录重定向。",
+    "role": "review",
+    "primary": "workbench/monitor/backend/gemma_api.py:read_gemma_dashboard",
+    "related": "workbench/monitor/backend/gemma_reports.py:read_gemma_reports",
+    "anchor": "directory.resolve() != directory.absolute()"
+  },
+  {
+    "id": "B14",
+    "task": "在 workbench/monitor/backend/gemma_api.py 中，找出从日志目录读取 Gemma 运行统计的 read_runtime，核对它的历史事件来源如何按时间顺序遍历多个日志文件。",
+    "role": "development",
+    "primary": "workbench/monitor/backend/gemma_api.py:read_runtime",
+    "related": "workbench/monitor/backend/event_feed.py:iter_history",
+    "anchor": "reversed(_list_files(directory.absolute()))"
+  },
+  {
+    "id": "B15",
+    "task": "在 workbench/monitor/backend/gemma_reports.py 中，定位按最近秩计算第 95 百分位的函数，核查在线阶段用量快照中传给它的耗时序列。",
+    "role": "development",
+    "primary": "workbench/monitor/backend/gemma_reports.py:p95",
+    "related": "workbench/monitor/backend/gemma_api.py:_Usage.snapshot",
+    "anchor": "p95_ms=p95(self.times)"
+  },
+  {
+    "id": "B16",
+    "task": "在 workbench/tools/tool_cache.py 中，定位 read_stats 的返回模型，规划展示缓存部分命中次数时核实默认值。",
+    "role": "planning",
+    "primary": "workbench/tools/tool_cache.py:read_stats",
+    "related": "workbench/tools/tool_cache.py:ReadStats",
+    "anchor": "partial: NonNegativeInt = 0"
+  },
+  {
+    "id": "B17",
+    "task": "在 workbench/tools/tool_cache.py 中，定位返回续读统计快照的 read_recovery，为边界用例核对其数据模型中重复字符数的计数字段。",
+    "role": "testing",
+    "primary": "workbench/tools/tool_cache.py:read_recovery",
+    "related": "workbench/tools/tool_cache.py:ReadRecovery",
+    "anchor": "repeated_chars: NonNegativeInt"
+  },
+  {
+    "id": "B18",
+    "task": "在 workbench/tools/tool_plan.py 中，定位从已有 locations 提取优先符号集合的入口，审查逐项解析后是否还会按路径过滤。",
+    "role": "review",
+    "primary": "workbench/tools/tool_plan.py:preferred_symbols",
+    "related": "workbench/tools/tool_plan.py:_parse_location",
+    "anchor": "return location if _allowed(location.path) else None"
+  },
+  {
+    "id": "B19",
+    "task": "在 workbench/evaluation/quiz_models.py 中，定位首次创建题库的 initial_library，追踪开发复盘题文件按名称读取并按题库结构反序列化的调用。",
+    "role": "development",
+    "primary": "workbench/evaluation/quiz_models.py:initial_library",
+    "related": "workbench/evaluation/quiz_models.py:_load_banks",
+    "anchor": "Library.model_validate_json(Path(__file__).with_name(filename).read_bytes()).banks"
+  },
+  {
+    "id": "B20",
+    "task": "在 workbench/evaluation/quiz_store.py 中，核对 read_library 读取历史库时的分支，定位数据库已有快照时直接恢复对象的语句。",
+    "role": "testing",
+    "primary": "workbench/evaluation/quiz_store.py:read_library",
+    "related": "workbench/evaluation/quiz_store.py:_library",
+    "anchor": "Library.model_validate_json(row[0])"
+  },
+  {
+    "id": "B21",
+    "task": "在 workbench/evaluation/evaluation.py 中，定位带有返工次数和角色用量的 RequestScore，规划交付记录展示时核对嵌套证据里确认时间能否缺省。",
+    "role": "planning",
+    "primary": "workbench/evaluation/evaluation.py:RequestScore",
+    "related": "workbench/evaluation/evaluation.py:DeliveryEvidence",
+    "anchor": "confirmed_at: AwareDatetime | None = None"
+  },
+  {
+    "id": "B22",
+    "task": "在 workbench/tools/source_tools.py 中，定位按完整标题读取 Markdown 的 read_docs，沿调用核对按标题匹配前如何收集文档内各级标题。",
+    "role": "development",
+    "primary": "workbench/tools/source_tools.py:read_docs",
+    "related": "workbench/tools/source_tools.py:_section_text",
+    "anchor": "titles = list(_headings(lines))"
+  },
+  {
+    "id": "B23",
+    "task": "在 workbench/tools/source_tools.py 中，定位 read_lines 的行区间读取入口，追踪起点超过文件总行数时的边界判断。",
+    "role": "testing",
+    "primary": "workbench/tools/source_tools.py:read_lines",
+    "related": "workbench/tools/source_tools.py:_range_text",
+    "anchor": "if start > len(source.lines)"
+  },
+  {
+    "id": "B24",
+    "task": "在 workbench/monitor/backend/event_feed.py 中，定位日志追加读取方法 EventFeed._read_append，审查处理末尾不完整行时怎样在截取完整行后更新偏移量。",
+    "role": "review",
+    "primary": "workbench/monitor/backend/event_feed.py:EventFeed._read_append",
+    "related": "workbench/monitor/backend/event_feed.py:EventFeed._complete_lines",
+    "anchor": "self._offset = file.size - len(data) + end"
+  },
+  {
+    "id": "C13",
+    "task": "在 workbench/workflow/request_summaries.py 中，定位只读请求摘要的读取入口 read_request_summaries。规划时确认列表接口合并任务摘要的入口，开发时核对数据库加锁位置，测试时找出读取空摘要的现有断言。",
+    "role": "development",
+    "primary": "workbench/workflow/request_summaries.py:read_request_summaries",
+    "related": "workbench/workflow/task_store.py:lock_task_store",
+    "anchor": "with open_task_store() as db, _lock"
+  },
+  {
+    "id": "C14",
+    "task": "在 workbench/workflow/request_summaries.py 中，定位只读请求摘要的读取入口 read_request_summaries。规划时确认列表接口合并任务摘要的入口，开发时核对数据库加锁位置，测试时找出读取空摘要的现有断言。",
+    "role": "planning",
+    "primary": "workbench/workflow/request_summaries.py:read_request_summaries",
+    "related": "workbench/monitor/backend/task_api.py:create_task_router.list_summaries",
+    "anchor": "saved, skipped = read_task_summaries()"
+  },
+  {
+    "id": "C15",
+    "task": "在 workbench/workflow/request_summaries.py 中，定位只读请求摘要的读取入口 read_request_summaries。规划时确认列表接口合并任务摘要的入口，开发时核对数据库加锁位置，测试时找出读取空摘要的现有断言。",
+    "role": "testing",
+    "primary": "workbench/workflow/request_summaries.py:read_request_summaries",
+    "related": "tests/test_development.py:test_readonly_summary_is_separate_from_tasks_and_logs",
+    "anchor": "assert read_request_summaries() == {}"
+  },
+  {
+    "id": "C16",
+    "task": "在 workbench/context/context_store.py 中，定位批量保存会话消息的 ContextStore.save_messages 方法。规划时找出加载聊天历史时的写入调用，开发时核对请求和会话的绑定参数，审查时检查插入行数不符的处理。",
+    "role": "development",
+    "primary": "workbench/context/context_store.py:ContextStore.save_messages",
+    "related": "workbench/context/context_store.py:_bind_request",
+    "anchor": "(request_id, session_id),"
+  },
+  {
+    "id": "C17",
+    "task": "在 workbench/context/context_store.py 中，定位批量保存会话消息的 ContextStore.save_messages 方法。规划时找出加载聊天历史时的写入调用，开发时核对请求和会话的绑定参数，审查时检查插入行数不符的处理。",
+    "role": "planning",
+    "primary": "workbench/context/context_store.py:ContextStore.save_messages",
+    "related": "workbench/context/context_session.py:load_chat_history",
+    "anchor": "store.save_messages("
+  },
+  {
+    "id": "C18",
+    "task": "在 workbench/context/context_store.py 中，定位批量保存会话消息的 ContextStore.save_messages 方法。规划时找出加载聊天历史时的写入调用，开发时核对请求和会话的绑定参数，审查时检查插入行数不符的处理。",
+    "role": "review",
+    "primary": "workbench/context/context_store.py:ContextStore.save_messages",
+    "related": "workbench/context/context_store.py:_check_insert",
+    "anchor": "if cursor.rowcount != expected"
+  },
+  {
+    "id": "C19",
+    "task": "在 workbench/workflow/task_store.py 中，定位 TaskSession.save 的状态持久化入口。开发时追踪路由结果写入前的监测检查，审查取消冲突时的相邻版本约束，测试时核对旧快照只读阶段保持原样的用例。",
+    "role": "review",
+    "primary": "workbench/workflow/task_store.py:TaskSession.save",
+    "related": "workbench/workflow/task_store.py:TaskSession._check_cancellation",
+    "anchor": "current.revision != self.task.revision + 1"
+  },
+  {
+    "id": "C20",
+    "task": "在 workbench/workflow/task_store.py 中，定位 TaskSession.save 的状态持久化入口。开发时追踪路由结果写入前的监测检查，审查取消冲突时的相邻版本约束，测试时核对旧快照只读阶段保持原样的用例。",
+    "role": "development",
+    "primary": "workbench/workflow/task_store.py:TaskSession.save",
+    "related": "workbench/workflow/entry.py:_record_result",
+    "anchor": "if not is_request_tracked(session.request_id)"
+  },
+  {
+    "id": "C21",
+    "task": "在 workbench/workflow/task_store.py 中，定位 TaskSession.save 的状态持久化入口。开发时追踪路由结果写入前的监测检查，审查取消冲突时的相邻版本约束，测试时核对旧快照只读阶段保持原样的用例。",
+    "role": "testing",
+    "primary": "workbench/workflow/task_store.py:TaskSession.save",
+    "related": "tests/test_task_store.py:test_legacy_snapshot_upgrades_only_on_next_write",
+    "anchor": "assert task_path.read_bytes() == original"
+  },
+  {
+    "id": "C22",
+    "task": "在 workbench/workflow/intent/role_inputs.py 中，定位审查输入 ReviewInput。规划时核对需求文档携带的反例字段，开发时确认开发结果通过哪些父类组合验收条件和变更信息，测试时核对独立验证证据里的通过数量。",
+    "role": "planning",
+    "primary": "workbench/workflow/intent/role_inputs.py:ReviewInput",
+    "related": "workbench/workflow/intent/role_inputs.py:_Document",
+    "anchor": "counterexample: str"
+  },
+  {
+    "id": "C23",
+    "task": "在 workbench/workflow/intent/role_inputs.py 中，定位审查输入 ReviewInput。规划时核对需求文档携带的反例字段，开发时确认开发结果通过哪些父类组合验收条件和变更信息，测试时核对独立验证证据里的通过数量。",
+    "role": "development",
+    "primary": "workbench/workflow/intent/role_inputs.py:ReviewInput",
+    "related": "workbench/workflow/intent/role_inputs.py:_Development",
+    "anchor": "class _Development(_Criteria, _ChangeSet)"
+  },
+  {
+    "id": "C24",
+    "task": "在 workbench/workflow/intent/role_inputs.py 中，定位审查输入 ReviewInput。规划时核对需求文档携带的反例字段，开发时确认开发结果通过哪些父类组合验收条件和变更信息，测试时核对独立验证证据里的通过数量。",
+    "role": "testing",
+    "primary": "workbench/workflow/intent/role_inputs.py:ReviewInput",
+    "related": "workbench/workflow/intent/role_inputs.py:_TestEvidence",
+    "anchor": "tests_passed: PositiveInt"
+  },
+  {
+    "id": "C25",
+    "task": "在 workbench/tools/search_selection.py 中，定位支持跳过原因回调的 parse_search。规划时确认选择结果对象存放坐标卡的字段，测试时查找文件数量上下界的用例，审查时核实分类器是否限制工具回执长度。",
+    "role": "planning",
+    "primary": "workbench/tools/search_selection.py:parse_search",
+    "related": "workbench/tools/search_selection.py:SearchSelection",
+    "anchor": "cards: list[str]"
+  },
+  {
+    "id": "C26",
+    "task": "在 workbench/tools/search_selection.py 中，定位支持跳过原因回调的 parse_search。规划时确认选择结果对象存放坐标卡的字段，测试时查找文件数量上下界的用例，审查时核实分类器是否限制工具回执长度。",
+    "role": "testing",
+    "primary": "workbench/tools/search_selection.py:parse_search",
+    "related": "tests/test_search_selection.py:test_search_length_and_file_count_boundaries",
+    "anchor": "for count in (2, 8)"
+  },
+  {
+    "id": "C27",
+    "task": "在 workbench/tools/search_selection.py 中，定位支持跳过原因回调的 parse_search。规划时确认选择结果对象存放坐标卡的字段，测试时查找文件数量上下界的用例，审查时核实分类器是否限制工具回执长度。",
+    "role": "review",
+    "primary": "workbench/tools/search_selection.py:parse_search",
+    "related": "workbench/tools/search_selection.py:_classify_search",
+    "anchor": "len(text) > get_text_limit(name)"
+  },
+  {
+    "id": "C28",
+    "task": "在 workbench/monitor/backend/event_feed.py 中，定位 EventFeed.read 的增量读取入口。规划时核对事件批次的截断标记默认值，开发时找出追加读取失败后重新加载历史的分支，审查时确认枚举前如何检查日志目录重定向。",
+    "role": "planning",
+    "primary": "workbench/monitor/backend/event_feed.py:EventFeed.read",
+    "related": "workbench/monitor/backend/monitor_events.py:EventBatch",
+    "anchor": "truncated: bool = False"
+  },
+  {
+    "id": "C29",
+    "task": "在 workbench/monitor/backend/event_feed.py 中，定位 EventFeed.read 的增量读取入口。规划时核对事件批次的截断标记默认值，开发时找出追加读取失败后重新加载历史的分支，审查时确认枚举前如何检查日志目录重定向。",
+    "role": "development",
+    "primary": "workbench/monitor/backend/event_feed.py:EventFeed.read",
+    "related": "workbench/monitor/backend/event_feed.py:EventFeed._refresh",
+    "anchor": "lines, truncated = self._read_history(files)"
+  },
+  {
+    "id": "C30",
+    "task": "在 workbench/monitor/backend/event_feed.py 中，定位 EventFeed.read 的增量读取入口。规划时核对事件批次的截断标记默认值，开发时找出追加读取失败后重新加载历史的分支，审查时确认枚举前如何检查日志目录重定向。",
+    "role": "review",
+    "primary": "workbench/monitor/backend/event_feed.py:EventFeed.read",
+    "related": "workbench/monitor/backend/event_feed.py:_list_files",
+    "anchor": "if directory.resolve() != directory"
+  }
+]

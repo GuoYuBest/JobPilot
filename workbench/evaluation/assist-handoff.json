@@ -1,0 +1,188 @@
+[
+  {
+    "id": "F09",
+    "role": "review",
+    "task": "交接已给出摘要保存逻辑，审查还缺从单条原文反向追踪它直接生成的摘要和后续版本的查询。请补这一处。",
+    "known": "workbench/context/context_store.py:ContextStore.save_summary",
+    "handoff": [
+      "workbench/context/context_store.py:ContextStore.messages_for_summary",
+      "workbench/context/context_store.py:ContextStore.summaries_for_message",
+      "workbench/context/context_store.py:ContextStore.summaries_for_call",
+      "workbench/context/context_store.py:ContextStore.usages_for_summary"
+    ],
+    "expected": [
+      "workbench/context/context_store.py:ContextStore.summaries_for_message"
+    ],
+    "reason": "从消息沿后继版本查摘要，不能把从摘要回查原文当成同一方向。"
+  },
+  {
+    "id": "F10",
+    "role": "testing",
+    "task": "续读票据登记已经交接。测试还要覆盖同一批请求不能看到刚签发的票据，补出取走此前待观察编号的入口。",
+    "known": "workbench/tools/continuation.py:Continuations.register",
+    "handoff": [
+      "workbench/tools/continuation.py:Continuations._issue",
+      "workbench/tools/continuation.py:Continuations.followup_counts",
+      "workbench/tools/continuation.py:Continuations.reserve",
+      "workbench/tools/continuation.py:Continuations.take_prior"
+    ],
+    "expected": [
+      "workbench/tools/continuation.py:Continuations.take_prior"
+    ],
+    "reason": "取出并移除上一批记录，签发和计数均不满足。"
+  },
+  {
+    "id": "F11",
+    "role": "planning",
+    "task": "已拿到单一交付建议的结构。规划还缺把建议转换成任务计划的方法，请补到交接。",
+    "known": "workbench/workflow/intent/work_plan.py:SingleDelivery",
+    "handoff": [
+      "workbench/workflow/intent/work_plan.py:TaskBreakdown.from_single_delivery",
+      "workbench/workflow/intent/work_plan.py:TaskBreakdown.matches_roles",
+      "workbench/workflow/intent/work_plan.py:RequirementAnalysis.to_document",
+      "workbench/workflow/intent/work_plan.py:TaskBreakdown.task_order"
+    ],
+    "expected": [
+      "workbench/workflow/intent/work_plan.py:TaskBreakdown.from_single_delivery"
+    ],
+    "reason": "转换目标是任务计划，需求文档转换是干扰项。"
+  },
+  {
+    "id": "F12",
+    "role": "development",
+    "task": "历史事件遍历已定位。现在要处理末行只有半条 JSON 的轮询情况，补充按最后一个换行符更新偏移与尾部校验字节的方法。",
+    "known": "workbench/monitor/backend/event_feed.py:iter_history",
+    "handoff": [
+      "workbench/monitor/backend/event_feed.py:EventFeed._read_history",
+      "workbench/monitor/backend/event_feed.py:EventFeed._read_append",
+      "workbench/monitor/backend/event_feed.py:EventFeed._complete_lines",
+      "workbench/monitor/backend/event_feed.py:_parse_line"
+    ],
+    "expected": [
+      "workbench/monitor/backend/event_feed.py:EventFeed._complete_lines"
+    ],
+    "reason": "以换行符结尾的完整字节段决定下次读取位置。"
+  },
+  {
+    "id": "F13",
+    "role": "testing",
+    "task": "已知普通评分入口，交接还缺两个校验点，一个核对实际答卷的分数、通过标志和缺失要点，另一个检查整份裁判报告的时区和重复题号。",
+    "known": "workbench/evaluation/quiz_models.py:score_answer",
+    "handoff": [
+      "workbench/evaluation/quiz_models.py:Result._validate_score",
+      "workbench/evaluation/quiz_models.py:JudgeGrade._check_reason",
+      "workbench/evaluation/quiz_models.py:Run._check_run",
+      "workbench/evaluation/quiz_models.py:JudgeReport._check_report"
+    ],
+    "expected": [
+      "workbench/evaluation/quiz_models.py:Result._validate_score",
+      "workbench/evaluation/quiz_models.py:JudgeReport._check_report"
+    ],
+    "reason": "个体作答一致性和整份裁判报告分别校验。"
+  },
+  {
+    "id": "F14",
+    "role": "review",
+    "task": "已知回执解码入口。审查还需确定哪两处分别拒绝 JSON 重复字段和正文截断标志与状态矛盾，请一起补充。",
+    "known": "workbench/tools/tool_reply.py:decode_reply",
+    "handoff": [
+      "workbench/tools/tool_reply.py:_check_pages",
+      "workbench/tools/tool_reply.py:_validate_body",
+      "workbench/tools/tool_reply.py:_parse_fields",
+      "workbench/tools/tool_reply.py:batch_texts"
+    ],
+    "expected": [
+      "workbench/tools/tool_reply.py:_validate_body",
+      "workbench/tools/tool_reply.py:_parse_fields"
+    ],
+    "reason": "字段去重发生在对象解析期，状态一致性由正文校验负责。"
+  },
+  {
+    "id": "F15",
+    "role": "development",
+    "task": "交接给了使用记录的写入方法。现在手头只有单次调用编号，需要反查这次调用使用的各版摘要，请补对应的查询。",
+    "known": "workbench/context/context_store.py:ContextStore.record_usage",
+    "handoff": [
+      "workbench/context/context_store.py:ContextStore.usages_for_request",
+      "workbench/context/context_store.py:ContextStore.usages_for_summary",
+      "workbench/context/context_store.py:ContextStore.summaries_for_message",
+      "workbench/context/context_store.py:ContextStore.summaries_for_call"
+    ],
+    "expected": [
+      "workbench/context/context_store.py:ContextStore.summaries_for_call"
+    ],
+    "reason": "单次调用编号与请求编号不可混用。"
+  },
+  {
+    "id": "F16",
+    "role": "planning",
+    "task": "交接已经给出需求文档类型。请补上把分析结果固化成文档、同时保留结构化案例与验收原文的方法。",
+    "known": "workbench/workflow/intent/work_plan.py:RequirementDocument",
+    "handoff": [
+      "workbench/workflow/intent/work_plan.py:RequirementDocument.validate_evidence",
+      "workbench/workflow/intent/work_plan.py:RequirementAnalysis.to_document",
+      "workbench/workflow/intent/work_plan.py:RequirementAnalysis.validate_cases",
+      "workbench/workflow/intent/work_plan.py:_render_cases"
+    ],
+    "expected": [
+      "workbench/workflow/intent/work_plan.py:RequirementAnalysis.to_document"
+    ],
+    "reason": "独立渲染案例文本不足以生成文档。"
+  },
+  {
+    "id": "F17",
+    "role": "review",
+    "task": "交接已有票据登记入口，只需核对登记时对快照摘要格式的约束，若已有材料完整就无需补选。",
+    "known": "workbench/tools/continuation.py:Continuations.register",
+    "handoff": [
+      "workbench/tools/continuation.py:Continuations._issue",
+      "workbench/tools/continuation.py:Continuations.reserve",
+      "workbench/tools/continuation.py:Continuations.finish",
+      "workbench/tools/continuation.py:Ticket._check_order"
+    ],
+    "expected": [],
+    "reason": "快照格式校验就在已交接的登记函数里。"
+  },
+  {
+    "id": "F18",
+    "role": "testing",
+    "task": "交接中已有增量轮询日志的入口。测试需要单行超长或反序列化失败时返回空值的解析函数，候选缺失时不要猜测。",
+    "known": "workbench/monitor/backend/event_feed.py:EventFeed.read",
+    "handoff": [
+      "workbench/monitor/backend/event_feed.py:_list_files",
+      "workbench/monitor/backend/event_feed.py:EventFeed._complete_lines",
+      "workbench/monitor/backend/event_feed.py:_LogFile.read_from",
+      "workbench/monitor/backend/event_feed.py:EventFeed._read_append"
+    ],
+    "expected": [],
+    "reason": "候选里缺少 _parse_line，按行截取不能替代单行校验。"
+  },
+  {
+    "id": "F19",
+    "role": "development",
+    "task": "修改后交接清单还沿用旧位置。要找题库保存前比较乐观版本号、过期时报告冲突的函数。现有卡片如果全是内容校验就不补。",
+    "known": "workbench/evaluation/quiz_models.py:Library",
+    "handoff": [
+      "workbench/evaluation/quiz_models.py:Library._unique",
+      "workbench/evaluation/quiz_models.py:Dataset._unique",
+      "workbench/evaluation/quiz_models.py:Run._check_run",
+      "workbench/evaluation/quiz_models.py:Question._groups"
+    ],
+    "expected": [],
+    "reason": "版本冲突属于保存层，当前卡片仅涉及内容与完整性。"
+  },
+  {
+    "id": "F20",
+    "role": "planning",
+    "task": "规划已经拿到当前会话最新摘要的读取方式，需求仅确认省略编号时是否默认最新，没有新的交接缺口。",
+    "known": "workbench/context/context_store.py:ContextStore.get_summary",
+    "handoff": [
+      "workbench/context/context_store.py:ContextStore.list_messages",
+      "workbench/context/context_store.py:ContextStore.messages_for_summary",
+      "workbench/context/context_store.py:ContextStore.save_summary",
+      "workbench/context/context_store.py:ContextStore.summaries_for_message"
+    ],
+    "expected": [],
+    "reason": "原材料已经覆盖默认版本选择规则。"
+  }
+]

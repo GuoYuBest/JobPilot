@@ -1,0 +1,154 @@
+[
+  {
+    "id": "T01",
+    "question": "有些答题按要点给部分分，有些没配要点就要和标准答案一样。哪段代码决定最后得多少分？",
+    "expected": [
+      "workbench/evaluation/quiz_models.py:score_answer"
+    ],
+    "reason": "覆盖率打分和规范化全等比较在同一评分入口。"
+  },
+  {
+    "id": "T02",
+    "question": "我手上有一版摘要，想沿着父版本把最初的对话按顺序去重找回来。查找这段查询逻辑。",
+    "expected": [
+      "workbench/context/context_store.py:ContextStore.messages_for_summary"
+    ],
+    "reason": "递归查询父摘要，按原文写入顺序去重。"
+  },
+  {
+    "id": "T03",
+    "question": "一批会话原文里有条消息编号重复，为什么前面插入的也一起撤销了？找出批量落库的代码。",
+    "expected": [
+      "workbench/context/context_store.py:ContextStore.save_messages"
+    ],
+    "reason": "逐条写入复用同一事务，约束失败整批回滚。"
+  },
+  {
+    "id": "T04",
+    "question": "给定 request ID，想把这次请求里用过摘要的调用按发生顺序列出来，查询方法在哪里？",
+    "expected": [
+      "workbench/context/context_store.py:ContextStore.usages_for_request"
+    ],
+    "reason": "以会话和请求双重过滤调用表，按序号返回。"
+  },
+  {
+    "id": "T05",
+    "question": "监测日志文件被清空后重新写大了，找出增量读取时防止把旧结尾接到新日志前面的实现。",
+    "expected": [
+      "workbench/monitor/backend/event_feed.py:EventFeed._read_append"
+    ],
+    "reason": "检查文件身份、增长量和前次读取的尾部字节。"
+  },
+  {
+    "id": "T06",
+    "question": "浏览器带着上次的版本轮询监测事件，哪里判断回增量、完整快照还是没有变化？",
+    "expected": [
+      "workbench/monitor/backend/event_feed.py:EventFeed.read"
+    ],
+    "reason": "比较客户端版本、当前版本和上一批增量。"
+  },
+  {
+    "id": "T07",
+    "question": "两次续读同时拿同一张票，哪里先核对起止行再把整张票占住，防止读重？",
+    "expected": [
+      "workbench/tools/continuation.py:Continuations.reserve"
+    ],
+    "reason": "持锁检查范围，票据从开放表移入待完成表。"
+  },
+  {
+    "id": "T08",
+    "question": "补读了中间几行，剩下两头的缺口是在哪里合并和重新发编号的？",
+    "expected": [
+      "workbench/tools/continuation.py:Continuations.finish"
+    ],
+    "reason": "扣除已展示的行范围，合并缺口后再发票。"
+  },
+  {
+    "id": "T09",
+    "question": "批量读文件返回的正文里本来就有类似分段标签的字样，接收端在哪里按实际长度拆回各段？",
+    "expected": [
+      "workbench/tools/tool_reply.py:batch_texts"
+    ],
+    "reason": "利用逐段长度检查标签、分隔符和总长。"
+  },
+  {
+    "id": "T10",
+    "question": "各种工具的回执能有多长？查找沙箱和接收端共用的正文字符预算选择入口。",
+    "expected": [
+      "workbench/tools/tool_reply.py:get_text_limit"
+    ],
+    "reason": "按工具名称选择对应的字符预算。"
+  },
+  {
+    "id": "T11",
+    "question": "开发任务都分好了，测试却遗漏一条验收案例。项目经理的拆分在哪里查开发和测试覆盖？",
+    "expected": [
+      "workbench/workflow/intent/work_plan.py:TaskBreakdown.check_coverage"
+    ],
+    "reason": "按稳定案例标识分别比对两个集合。"
+  },
+  {
+    "id": "T12",
+    "question": "review 提到一个缺陷，如何核对返修指向原开发项和该项负责的案例？找出返回返修编号的地方。",
+    "expected": [
+      "workbench/workflow/intent/work_plan.py:ReviewReport.repair_ids"
+    ],
+    "reason": "缺陷任务编号和案例集合均需属于原计划。"
+  },
+  {
+    "id": "T13",
+    "question": "独立测试的结论说通过但没附验证依据，哪一处检查通过标志与结果状态，还要求测试入口？",
+    "expected": [
+      "workbench/workflow/intent/work_plan.py:IndependentTestReport.validate_result"
+    ],
+    "reason": "联查状态、布尔标志与复用和验证依据。"
+  },
+  {
+    "id": "T14",
+    "question": "旧需求里有几条重复的代码定位提示，哪里负责防止过滤坏行时把后续序号挪错？",
+    "expected": [
+      "workbench/workflow/intent/work_plan.py:RequirementDocument.location_hints"
+    ],
+    "reason": "旧定位的成组保留和回退逻辑。"
+  },
+  {
+    "id": "T15",
+    "question": "定位按请求编号从数据库读取已有任务快照的入口，统计和取消检查都要用。",
+    "expected": [
+      "workbench/workflow/task_store.py:read_task_snapshot"
+    ],
+    "reason": "入口限定为只读快照。"
+  },
+  {
+    "id": "T16",
+    "question": "角色还在执行时人点了取消，找出接收回执时核对取消是否紧随当前步骤的会话检查。",
+    "expected": [
+      "workbench/workflow/task_store.py:TaskSession._check_cancellation"
+    ],
+    "reason": "核对本步骤之后的取消状态并避免角色重放。"
+  },
+  {
+    "id": "T17",
+    "question": "给角色的资料检索如果回退到全文，如何确保回退仍然遵守主题隔离？找出检索之前裁定章节的函数。",
+    "expected": [
+      "workbench/context/workbench_docs.py:scope_document"
+    ],
+    "reason": "送入通用检索器前先隔离文档章节。"
+  },
+  {
+    "id": "T18",
+    "question": "我明确指定的项目说明丢了，应该按必需文档处理。在哪一步给要读取的相对路径标记是否必需？查找清单生成函数。",
+    "expected": [
+      "workbench/context/project_context.py:_select_documents"
+    ],
+    "reason": "先生成文件与必需性清单，再按清单加载。"
+  },
+  {
+    "id": "T19",
+    "question": "题库最早的版本号是 1，查找将任务集和开发类问答组合成初始版本的函数。",
+    "expected": [
+      "workbench/evaluation/quiz_models.py:initial_library"
+    ],
+    "reason": "首次建库时组合任务集和开发复盘问答。"
+  }
+]

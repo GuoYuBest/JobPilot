@@ -1,5 +1,7 @@
 # 工作台测试
 
+[辅助题库测试](test_assist_bank.py)核验[六组题源](../evaluation/README.md#gemma-辅助题库)与当前工作台公开源码的对应关系，并以虚构输入检查分卷冲突、重复题、无效交接候选、搜索长度及关键行失效。使用 `uv run --locked pytest workbench/tests/test_assist_bank.py`，不启动模型。
+
 [test_evidence_eval.py](test_evidence_eval.py) 用虚构源码和模拟响应验证分卷隔离、候选和角色选择、关键行判定、用量与完整报告发布。覆盖初排第六、最终多选第二命中、空池、未入围、调用失败、交接题排除、旧卷缺数兼容与异常名次拒收，不运行真实评测。
 
 [工作台目录](../README.md) · [现有测试说明](../../tests/README.md)和[验收清单](../../tests/acceptance.md)
