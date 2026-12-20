@@ -3,7 +3,7 @@ import { test, type TestContext } from 'node:test'
 import { act } from 'react'
 import { isGemmaReport, type GemmaReport } from './gemma-report.ts'
 import type { CompareDetail, CompareRun, Method } from './gemma-compare.ts'
-import type { AssistGroup, AssistRun } from './gemma-assist.ts'
+import { assistHistory, type AssistGroup, type AssistRun } from './gemma-assist.ts'
 import { evidenceRun } from './gemma-evidence-fixture.ts'
 import { evidenceRates, type EvidenceRow } from './gemma-evidence.ts'
 import { mountMonitor } from './monitor-test-page.ts'
@@ -205,6 +205,30 @@ test('三方归档只计共同确认项，拒绝明细错位、重复、漏报�
     change(invalid)
     assert.ok(!valid([invalid]))
   }
+})
+
+test('实测日志按归档微秒从早到晚混排，默认对齐最新对照，保留原数组和同刻顺序', async t => {
+  const current = structuredClone(report)
+  const older = comparisonFixture(), latest = comparisonFixture('b'), tied = comparisonFixture('c')
+  older.timestamp = timestamp.replace('123456', '123454')
+  const full = assistFixture(), held = assistFixture(true)
+  full.timestamp = timestamp.replace('123456', '123455')
+  held.timestamp = timestamp.replace('123456', '123457')
+  current.offline.compare = [latest, older, tied]
+  current.offline.assist = [held, full]
+  const history = assistHistory(Object.freeze(current.offline.compare), Object.freeze(current.offline.assist))
+  assert.deepEqual(history.all, [older, full, latest, tied, held])
+  assert.equal(history.latest, latest)
+  const { panel, refresh } = await openComparison(t, current)
+  const logs = () => panel.all('table').find(el => el.attributes.get('aria-label') === '辅助测试集通用指标')!.all('select')
+  const paired = [older.id, latest.id, tied.id]
+  assert.deepEqual(logs().map(el => el.options.map(o => o.attributes.get('value'))),
+    [paired, [older.id, full.id, latest.id, tied.id, held.id], paired])
+  assert.deepEqual(logs().map(el => el.attributes.get('title')), Array(3).fill(latest.id))
+  current.offline.compare = []
+  current.offline.assist = [full, held]
+  await refresh()
+  assert.deepEqual(logs().map(el => el.attributes.get('title')), [undefined, held.id, undefined])
 })
 
 test('三列实测独立选轮，更新汇总、通用、专项、成本与逐题，保留旧卷和模拟隔离', async t => {

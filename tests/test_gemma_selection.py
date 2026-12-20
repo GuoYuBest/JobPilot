@@ -243,6 +243,19 @@ def test_role_cards_distinguish_cases_from_helpers(monkeypatch: pytest.MonkeyPat
     ]
 
 
+def test_shared_check_can_use_the_same_dependency_across_roles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = _TASK + "追踪校验条件。"
+    answer = '{"planning":[3],"development":[3],"testing":[3],"review":[3]}'
+    with _metered_reply(monkeypatch, answer) as invoke:
+        result = select_role_evidence(task, _CANDIDATES)
+    assert result == {role: (3,) for role in Role}
+    system, data = invoke.call_args.args[0]
+    assert "shared question" in system.text and "explicit check" in system.text
+    assert json.loads(data.text)["task"] == task
+
+
 def test_role_cards_only_and_one_isolated_metered_call(monkeypatch: pytest.MonkeyPatch) -> None:
     with _metered_reply(monkeypatch, _ANSWER) as invoke:
         result = select_role_evidence(_TASK, _CANDIDATES)

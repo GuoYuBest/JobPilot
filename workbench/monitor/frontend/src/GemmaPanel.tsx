@@ -3,6 +3,7 @@ import { ArrowUpRight, ChartNoAxesCombined, FlaskConical, RefreshCw } from 'luci
 import { ratio } from './evaluation'
 import { Breakdown, GemmaEvidence } from './GemmaEvidence'
 import { GemmaAssist, AssistControls } from './GemmaAssist'
+import { compareArchiveTime } from './gemma-assist'
 import { evidenceScore, type Evidence } from './gemma-evidence'
 import { readGemma, type Delivery, type Retrieval } from './gemma-report'
 import { duration, formatCount } from './labels'
@@ -58,15 +59,6 @@ function savings(score: Score, direct: Score) {
 
 type RetrievalProps = { runs: Retrieval[]; unavailable: boolean; evidence?: Evidence[] }
 
-// Python 归档精确到微秒，Date.parse 只能比较到毫秒。
-function microseconds(timestamp: string) {
-  return Number((timestamp.match(/\.\d{3}(\d{1,3})/)?.[1] ?? '').padEnd(3, '0'))
-}
-
-function newestFirst(a: Retrieval | Evidence, b: Retrieval | Evidence) {
-  return Date.parse(b.timestamp) - Date.parse(a.timestamp) || microseconds(b.timestamp) - microseconds(a.timestamp)
-}
-
 function optionText(run: Retrieval | Evidence) {
   const type = 'split' in run ? (run.split === 'diagnostic' ? '诊断' : '盲测') : '普通检索'
   return type + ' · ' + date(run.timestamp) + ' · ' + run.id.slice(-10) + ('codex' in run && run.codex ? ' · 三方' : '')
@@ -74,7 +66,7 @@ function optionText(run: Retrieval | Evidence) {
 
 function RetrievalPanel({ runs, unavailable, evidence = [] }: RetrievalProps) {
   const [selection, setSelection] = useState<Record<Method, string>>()
-  const history = [...evidence, ...runs].sort(newestFirst)
+  const history = [...evidence, ...runs].sort((a, b) => compareArchiveTime(b, a))
   const latest = history[0]
   const baseline = latest && 'static' in latest ? latest.id : ''
   const ids = selection ?? { static: baseline, gemma: latest?.id, codex: baseline }

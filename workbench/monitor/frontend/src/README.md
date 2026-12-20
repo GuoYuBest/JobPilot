@@ -8,7 +8,7 @@
 
 [Gemma 评测](GemmaPanel.tsx)通过 `#gemma` 懒加载，可见时用 `useTaskRead` 轮询[只读接口](gemma-report.ts) `GET /api/gemma`，沿用超时、失败保留和取消旧读取机制。页面展示辅助测试集、离线检索、选材专项和离线工具筛选实验。GP 报告由代码评测页读取。保留 `isGemmaReport` 对完整接口的契约验证。
 
-`RetrievalPanel` 将专项与普通检索归档按时间倒序合并到 Gemma 列，复用原生稳定排序和 `Date.parse`，补齐 Python 时间戳中的微秒差异，同刻专项排在前面。React 通过完整编号保留手动选择，缺档不自动替换。专项隐藏普通检索两列的选择，切回时恢复。表头、检索质量、样本与成本共用同一套展示，复用 `ratio`、`formatCount` 和 `duration`。
+[归档时间比较](gemma-assist.ts)复用原生稳定排序和 `Date.parse`，补齐 Python 时间戳中的微秒差异。`assistHistory` 合并三方和单路实测后按时间升序展示，同刻对照在前，默认优先选最新对照。`RetrievalPanel` 仍将专项与普通检索归档按时间倒序合并到 Gemma 列，同刻专项排在前面。React 通过完整编号保留手动选择，缺档不自动替换。专项隐藏普通检索两列的选择，切回时恢复。表头、检索质量、样本与成本共用同一套展示，复用 `ratio`、`formatCount` 和 `duration`。
 
 普通检索复用 `validScore` 核对样本、比例和计量，同一报告内用 `known_tokens` 与 `unknown_usage` 判断能否展示差额。排序指标按各列实际样本展示，复算初排时标注来源。缺少排序依据时保留空值。LangChain 的检索、模型与回调接口不提供浏览器选列和归档展示，页面无模型请求。见[组件与接口测试](gemma-report.test.ts)及[导航测试](navigation.test.ts)。
 

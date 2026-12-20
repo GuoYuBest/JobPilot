@@ -2,7 +2,7 @@ import { Fragment, useRef, useState } from 'react'
 import { ChartColumn, ChevronRight, Clock, Info, Target, X } from 'lucide-react'
 import { ratio } from './evaluation'
 import { duration, formatCount } from './labels'
-import { datasets, qualityMetrics, specialMetrics, type AssistGroup, type AssistRun, type Fraction } from './gemma-assist'
+import { assistHistory, datasets, qualityMetrics, specialMetrics, type AssistGroup, type AssistRun, type Fraction } from './gemma-assist'
 import { demoGroups } from './gemma-demo'
 import { methods, type Method, type CompareRun } from './gemma-compare'
 import { GemmaCases } from './GemmaCases'
@@ -150,9 +150,10 @@ export function GemmaAssist({ runs, comparisons, demo, unavailable }: Props) {
   const [costs, showCosts] = useState(false)
   const [compact, setCompact] = useState(false)
   const targets = useRef<Partial<Record<Key, HTMLTableRowElement | null>>>({})
+  const { all: history, paired, latest } = assistHistory(comparisons, runs)
   const columns = methods.map(method => {
-    const options: Archive[] = method === 'gemma' ? [...comparisons, ...runs] : comparisons
-    const id = selected[method] ?? options[0]?.id
+    const options = method === 'gemma' ? history : paired
+    const id = selected[method] ?? (options.length ? latest?.id : undefined)
     const run = options.find(r => r.id === id)
     const archive = !demo && run && 'methods' in run ? run : undefined
     const data = demo ? demoGroups(method, rounds[method]) : archive?.methods[method]

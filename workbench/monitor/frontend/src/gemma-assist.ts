@@ -1,7 +1,25 @@
 import { isGemmaModel } from './model-settings.ts'
-import type { Method } from './gemma-compare.ts'
+import type { CompareRun, Method } from './gemma-compare.ts'
 import { count } from './swe-cache.ts'
 import { isObject } from './workflow.ts'
+
+// Python 归档精确到微秒，Date.parse 只能比较到毫秒。
+function microseconds(timestamp: string) {
+  return Number((timestamp.match(/\.\d{3}(\d{1,3})/)?.[1] ?? '').padEnd(3, '0'))
+}
+
+export function compareArchiveTime(a: { timestamp: string }, b: { timestamp: string }) {
+  return Date.parse(a.timestamp) - Date.parse(b.timestamp) || microseconds(a.timestamp) - microseconds(b.timestamp)
+}
+
+export function assistHistory(comparisons: readonly CompareRun[], runs: readonly AssistRun[]) {
+  const all = [...comparisons, ...runs].sort(compareArchiveTime)
+  const paired = all.filter(run => 'methods' in run)
+  // 默认对齐最近的三方对照。同刻保留接口返回的第一轮。
+  const defaults = paired.length ? paired : all
+  const latest = defaults.find(run => compareArchiveTime(run, defaults[defaults.length - 1]) === 0)
+  return { all, paired, latest }
+}
 
 export const datasets = {
   A: '需求语义检索', B: '代码精准定位', C: '搜索结果精简',
