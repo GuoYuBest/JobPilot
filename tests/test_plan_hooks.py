@@ -1,8 +1,10 @@
 """以模拟事件验证 Codex Hook 进程契约，不修改真实配置或信任状态。"""
 
 import json
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +13,8 @@ import pytest
 _SCRIPT = Path(__file__).resolve().parents[1] / ".codex" / "plan_guard.py"
 _SOURCE = "def example(): return 'source_marker'"
 _REQUEST = "请梳理开发阶段 prompt_marker"
+_NEXT = "修复后建议下一步做什么"
+_DESIGN = "请给出技术方案"
 _CURRENT = "现有 backend/demo.py 已实现加载，缺口是未校验。"
 _TECH = "可行，可复用读取入口，风险是影响兼容性。"
 _REPORT = "output/tests/demo/summary.md"
@@ -70,7 +74,7 @@ def _read(
         tool_input={"command": f"Get-Content {path}"},
         tool_response={"exit_code": exit_code, "output": output},
     )
-    assert "decision" not in result
+    assert not result
 
 
 def _stop(root: Path, answer: str = _PLAN, **fields: object) -> dict[str, Any]:
@@ -129,33 +133,14 @@ def test_reuse_requires_same_session_and_unchanged_sources(project: Path) -> Non
             assert marker not in data
 
 
-@pytest.mark.parametrize(
-    ("question", "path"),
-    [
-        (
-            "我们的规则中，每次我让你输出开发阶段，都需要结合我们项目的现在的情况吧",
-            ".agents/rules/03-requirements.md",
-        ),
-        ("你们开发阶段规划的规则是什么", "AGENTS.md"),
-    ],
-)
-def test_rules_question_requires_rules_but_no_plan(project: Path, question: str, path: str) -> None:
-    rule = "每次制定开发计划前需要按现有规则核实现状。"
+@pytest.mark.parametrize("path", ["AGENTS.md", ".agents/rules/03-requirements.md"])
+def test_rules_alone_cannot_substitute_for_implementation(project: Path, path: str) -> None:
+    rule = "计划必须核实现状和缺口。"
     (project / path).parent.mkdir(parents=True, exist_ok=True)
     (project / path).write_text(rule, encoding="utf-8")
-    _run(project, "UserPromptSubmit", prompt=question)
-    answer = f"依据 {path}，{rule}"
-    assert _stop(project, answer)["decision"] == "block"
-    _read(project, path, rule)
-    assert not _stop(project, answer, stop_hook_active=True)
-
-
-def test_rules_alone_cannot_substitute_for_implementation(project: Path) -> None:
-    rule = "计划必须核实现状和缺口。"
-    (project / "AGENTS.md").write_text(rule, encoding="utf-8")
     _run(project, "UserPromptSubmit", prompt=_REQUEST)
-    _read(project, "AGENTS.md", rule)
-    assert _stop(project, _PLAN.replace("backend/demo.py", "AGENTS.md"))["decision"] == "block"
+    _read(project, path, rule)
+    assert _stop(project, _PLAN.replace("backend/demo.py", path))["decision"] == "block"
 
 
 def test_other_roots_and_workbench_children_are_ignored(
@@ -168,8 +153,9 @@ def test_other_roots_and_workbench_children_are_ignored(
     assert not list((project.parent / "temp").iterdir())
 
 
-def test_missing_session_never_claims_verification(project: Path) -> None:
-    result = _run(project, "UserPromptSubmit", prompt=_REQUEST, session_id="")
+@pytest.mark.parametrize("session", ["", None, 42])
+def test_invalid_session_never_claims_verification(project: Path, session: object) -> None:
+    result = _run(project, "UserPromptSubmit", prompt=_REQUEST, session_id=session)
     assert result["systemMessage"]
 
 
@@ -188,93 +174,165 @@ def test_project_definition() -> None:
 
 
 @pytest.mark.parametrize(
-    ("prompt", "status"),
+    "prompt",
     [
-        ("第一阶段做得如何", "第一阶段已完成，剩下的还没开始。"),
-        ("项目开发阶段现在进展如何？", "已经完成第一阶段。"),
-        ("项目开发阶段现在进展如何？", "第一阶段：已完成。\n第二阶段：进行中。"),
+        "你好！",
+        "谢谢",
+        "好的",
+        "继续",
+        "那这个呢",
+        "什么是 Python 生成器？",
+        "怎么查看帮助",
+        "我们的规则中，每次我让你输出开发阶段，都需要结合我们项目的现在的情况吧",
+        "你们开发阶段规划的规则是什么",
+        "项目开发阶段现在进展如何？",
+        "项目加载功能还缺什么？",
+        "评估现有方案",
+        "评估设计方案",
+        "你觉得我给出的解决方案怎么样？",
+        "你给出的这个方案有什么风险？",
+        "请评价之前给出的方案是否可行",
+        "你是怎么修复这个问题的？",
+        "按你给出的技术方案执行",
+        "只汇报修复结果",
+        "别输出方案，直接修复",
+        "别制定开发方案，直接修复",
+        "请评估设计方案的风险",
+        "请汇报你怎么降低 Token 的",
+        "这是什么意思",
+        "你觉得这个方案合理吗",
+        "为什么要优化响应次数？",
+        "解释一下怎么降低 Token 是什么意思",
+        "可以解释一下分阶段开发吗？",
+        "请直接修复这个问题",
+        "按现有技术方案执行",
+        "修复完成了吗？",
+        "修复后有什么变化？",
+        "下一步做什么？",
+        "不要给出方案，也不用划分开发阶段，直接修复。",
+        "用户说“请给出技术方案”，是什么意思？",
+        "只解释原因，不要提修复后的下一步建议。",
     ],
 )
-def test_progress_requires_evidence_but_no_plan(project: Path, prompt: str, status: str) -> None:
-    _run(project, "UserPromptSubmit", prompt=prompt)
-    answer = f"{status}\n依据 backend/demo.py 已实现加载。"
-    assert _stop(project, answer)["decision"] == "block"
+def test_non_requests_stay_silent_even_when_answer_proposes_work(
+    project: Path, prompt: str
+) -> None:
+    assert not _run(project, "UserPromptSubmit", prompt=prompt)
+    assert not _stop(project, "建议方案是优化响应次数，预计减少 30%。\n" + _PLAN)
+
+
+def test_inactive_read_is_neither_recorded_nor_reusable(project: Path) -> None:
+    assert not _run(project, "UserPromptSubmit", prompt="直接修复加载问题")
     _read(project)
-    assert not _stop(project, answer, stop_hook_active=True)
+    state = project.parent / "temp/JobPilot/plan-guard.sqlite3"
+    if state.exists():
+        with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as db:
+            assert not db.execute("SELECT 1 FROM evidence").fetchone()
+    assert not _stop(project, "已修复加载问题。", stop_hook_active=True)
+    _run(project, "UserPromptSubmit", prompt=_NEXT, turn_id="b")
+    assert _stop(project, "复用上轮依据。" + _CURRENT, turn_id="b")["decision"] == "block"
+
+
+def test_insufficient_evidence_can_defer_plan(project: Path) -> None:
+    assert _run(project, "UserPromptSubmit", prompt="列出开发阶段")["hookSpecificOutput"]
+    assert not _stop(project, "证据不足，无法核实。影响排序，最小验证办法是补查实际配置。")
 
 
 @pytest.mark.parametrize(
-    ("prompt", "answer"),
-    [
-        ("你好！", "你好。"),
-        ("谢谢", "不客气。"),
-        ("什么是 Python 生成器？", "生成器可以按需产生值。"),
-        ("可以解释一下分阶段开发吗？", "可以分批交付。"),
-        ("列出开发阶段", "证据不足，无法核实。影响排序，最小验证办法是补查实际配置。"),
-        ("怎么查看帮助", "第一步：打开终端。第二步：运行帮助。"),
-    ],
+    "prompt",
+    [_NEXT, "请直接修复，然后建议修复后的下一步。", "修复完成后该做什么", "修复完以后给点建议"],
 )
-def test_no_plan_required(project: Path, prompt: str, answer: str) -> None:
-    _run(project, "UserPromptSubmit", prompt=prompt)
-    assert not _stop(project, answer)
-
-
-@pytest.mark.parametrize(
-    "prompt", ["项目加载功能还缺什么？", "那这个呢", "谢谢，顺便看看项目加载功能还缺什么"]
-)
-def test_default_requires_current_project_evidence(project: Path, prompt: str) -> None:
-    _run(project, "UserPromptSubmit", prompt=prompt)
+def test_next_step_requires_evidence_without_a_plan(project: Path, prompt: str) -> None:
+    assert _run(project, "UserPromptSubmit", prompt=prompt)["hookSpecificOutput"]
     assert _stop(project, _CURRENT)["decision"] == "block"
     _read(project)
     assert not _stop(project, _CURRENT, stop_hook_active=True)
 
 
-def test_ordinary_followup_requires_explicit_reuse(project: Path) -> None:
-    _run(project, "UserPromptSubmit", prompt="加载功能还缺什么？")
+@pytest.mark.parametrize("prompt", [_NEXT, "请输出方案"])
+def test_advice_requires_a_gap_even_with_a_read_source(project: Path, prompt: str) -> None:
+    assert _run(project, "UserPromptSubmit", prompt=prompt)["hookSpecificOutput"]
+    _read(project)
+    assert _stop(project, "现有 backend/demo.py 已实现加载。" + _TECH)["decision"] == "block"
+    assert not _stop(project, _CURRENT + _TECH, stop_hook_active=True)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "answer", "session", "intervening", "expected"),
+    [
+        ("请修复加载错误", "已修复加载错误。", "session-1", False, True),
+        ("请修复加载错误", "尚未修复加载错误。", "session-1", False, False),
+        ("请修复加载错误", "尚未确认已修复。", "session-1", False, False),
+        ("请修复加载错误", "如果已修复，请验证。", "session-1", False, False),
+        ("修复加载错误", "已修复部分问题，整体修复仍未完成。", "session-1", False, False),
+        ("修复加载错误", "不能说已经修复。", "session-1", False, False),
+        ("请修复加载错误", "已修复加载错误。", "session-2", False, False),
+        ("请修复加载错误", "已修复加载错误。", "session-1", True, False),
+        ("加载错误修复了吗？", "已修复加载错误。", "session-1", False, False),
+        ("修复后有什么变化？", "已修复加载错误。", "session-1", False, False),
+        ("你上次修复的是什么？", "已修复加载错误。", "session-1", False, False),
+        ("修复情况怎么样？", "已修复加载错误。", "session-1", False, False),
+    ],
+)
+def test_next_step_only_after_completed_repair_in_previous_turn(
+    project: Path, prompt: str, answer: str, session: str, intervening: bool, expected: bool
+) -> None:
+    assert not _run(project, "UserPromptSubmit", prompt=prompt)
+    assert not _stop(project, answer)
+    if intervening:
+        assert not _run(project, "UserPromptSubmit", prompt="好的", turn_id="unfinished")
+    ids = {"session_id": session, "turn_id": "next"}
+    result = _run(project, "UserPromptSubmit", prompt="下一步做什么？", **ids)
+    if expected:
+        assert result["hookSpecificOutput"]["additionalContext"]
+        assert _stop(project, _CURRENT, **ids)["decision"] == "block"
+    else:
+        assert not result
+        assert not _stop(project, _CURRENT, **ids)
+
+
+def test_next_step_requires_explicit_reuse(project: Path) -> None:
+    _run(project, "UserPromptSubmit", prompt=_NEXT)
     _read(project)
     assert not _stop(project, _CURRENT)
-    _run(project, "UserPromptSubmit", prompt="继续", turn_id="next")
+    _run(project, "UserPromptSubmit", prompt=_NEXT, turn_id="next")
     assert _stop(project, _CURRENT, turn_id="next")["decision"] == "block"
     assert not _stop(project, "复用上轮依据。" + _CURRENT, turn_id="next", stop_hook_active=True)
 
 
 @pytest.mark.parametrize(
-    ("prompt", "prefix", "partial"),
+    ("prompt", "partial"),
     [
-        ("你觉得这个方案合理吗", "", "风险是影响兼容性。"),
-        ("你觉得这个方案合理吗", "", "可行，可复用读取入口。"),
-        ("继续", "建议方案是增加校验。", ""),
+        (_DESIGN, "风险是影响兼容性。"),
+        ("评估现有方案，并给出技术方案", "可行，可复用读取入口。"),
     ],
 )
-def test_technical_assessment_requires_feasibility_and_risk(
-    project: Path, prompt: str, prefix: str, partial: str
-) -> None:
-    _run(project, "UserPromptSubmit", prompt=prompt)
+def test_design_requires_feasibility_and_risk(project: Path, prompt: str, partial: str) -> None:
+    assert _run(project, "UserPromptSubmit", prompt=prompt)["hookSpecificOutput"]
     _read(project)
-    assert _stop(project, prefix + _CURRENT + partial)["decision"] == "block"
-    assert not _stop(project, prefix + _CURRENT + _TECH, stop_hook_active=True)
+    assert _stop(project, _CURRENT + partial)["decision"] == "block"
+    assert not _stop(project, _CURRENT + _TECH, stop_hook_active=True)
 
 
-def test_technical_followup_retains_checks_even_with_reused_sources(project: Path) -> None:
-    _run(project, "UserPromptSubmit", prompt="你觉得这个方案合理吗")
+def test_continue_does_not_inherit_design_check(project: Path) -> None:
+    _run(project, "UserPromptSubmit", prompt=_DESIGN)
     _read(project)
     assert not _stop(project, _CURRENT + _TECH)
-    _run(project, "UserPromptSubmit", prompt="那这个呢", turn_id="next")
-    answer = "复用上轮依据。" + _CURRENT
-    assert _stop(project, answer, turn_id="next")["decision"] == "block"
-    assert not _stop(project, answer + _TECH, turn_id="next", stop_hook_active=True)
+    assert not _run(project, "UserPromptSubmit", prompt="继续", turn_id="next")
+    assert not _stop(project, _CURRENT, turn_id="next")
 
 
 @pytest.mark.parametrize(
     ("prompt", "prefix"),
     [
         ("如何优化项目性能？", _CURRENT),
-        ("继续", "建议优化响应次数。" + _CURRENT),
+        ("你打算怎么优化？", _CURRENT),
+        ("怎么降低 Token？", _CURRENT),
         ("制定性能优化开发计划", _PLAN),
     ],
 )
 def test_performance_requires_report(project: Path, prompt: str, prefix: str) -> None:
-    _run(project, "UserPromptSubmit", prompt=prompt)
+    assert _run(project, "UserPromptSubmit", prompt=prompt)["hookSpecificOutput"]
     _read(project)
     answer = prefix + _TECH + _PERF.replace(f"见 {_REPORT}，", "为")
     assert _stop(project, answer)["decision"] == "block"
@@ -290,7 +348,7 @@ def test_performance_requires_read_report_and_supported_numbers(project: Path) -
     assert _stop(project, answer)["decision"] == "block"
     _read(project, _REPORT, _METRIC)
     assert not _stop(project, answer, stop_hook_active=True)
-    _run(project, "UserPromptSubmit", prompt="继续", turn_id="next")
+    _run(project, "UserPromptSubmit", prompt="你打算怎么优化？", turn_id="next")
     reused = "复用上轮依据。" + answer
     unsupported = reused + "预计能减少 30% 的响应。"
     assert _stop(project, unsupported, turn_id="next")["decision"] == "block"
@@ -298,7 +356,7 @@ def test_performance_requires_read_report_and_supported_numbers(project: Path) -
 
 
 def test_evidence_for_each_stage_and_grouped_validation(project: Path) -> None:
-    _run(project, "UserPromptSubmit", prompt="那就按这个改成二期")
+    _run(project, "UserPromptSubmit", prompt="请划分开发阶段")
     _run(
         project,
         "PostToolUse",
@@ -315,14 +373,12 @@ def test_evidence_for_each_stage_and_grouped_validation(project: Path) -> None:
     assert not _stop(project, plan, stop_hook_active=True)
 
 
-def test_ordinary_followup_cannot_bypass_plan_check(project: Path) -> None:
-    _run(project, "UserPromptSubmit", prompt="继续")
-    assert _stop(project, "第一阶段：选材\n第二阶段：交接")["decision"] == "block"
-
-
-def test_explicit_plan_with_rule_reference(project: Path) -> None:
-    _run(project, "UserPromptSubmit", prompt="按规则帮我制定开发计划")
-    assert _stop(project, "1.选材\n2.验证")["decision"] == "block"
+@pytest.mark.parametrize("prompt", ["按规则帮我制定开发计划", "先解释原因，再划分开发阶段"])
+def test_explicit_plan_requires_validation_node(project: Path, prompt: str) -> None:
+    assert _run(project, "UserPromptSubmit", prompt=prompt)["hookSpecificOutput"]
+    _read(project)
+    assert _stop(project, _PLAN.split("验证节点")[0])["decision"] == "block"
+    assert not _stop(project, _PLAN, stop_hook_active=True)
 
 
 def test_changed_source_during_same_turn(project: Path) -> None:
@@ -341,10 +397,10 @@ def test_planned_file_is_not_evidence(project: Path) -> None:
 
 
 def test_only_active_setting_can_back_enabled_claim(project: Path) -> None:
-    _run(project, "UserPromptSubmit", prompt="功能是否启用？")
+    _run(project, "UserPromptSubmit", prompt=_NEXT)
     _read(project)
     path = "backend/settings.toml"
-    answer = f"backend/demo.py 已实现加载，{path} 已启用。"
+    answer = _CURRENT + f"{path} 已启用。"
     for flag in ("false", "true"):
         content = f"enabled = {flag}"
         (project / path).write_text(content, encoding="utf-8")
@@ -356,39 +412,41 @@ def test_only_active_setting_can_back_enabled_claim(project: Path) -> None:
 
 
 def test_reuse_chain_and_explicit_new_topic(project: Path) -> None:
-    _run(project, "UserPromptSubmit", prompt="现有实现还缺什么")
+    _run(project, "UserPromptSubmit", prompt=_NEXT)
     _read(project)
     assert not _stop(project, _CURRENT)
     for turn in ("b", "c"):
-        _run(project, "UserPromptSubmit", prompt="继续", turn_id=turn)
+        _run(project, "UserPromptSubmit", prompt=_NEXT, turn_id=turn)
         assert not _stop(project, "沿用上轮调查。" + _CURRENT, turn_id=turn)
-    _run(project, "UserPromptSubmit", prompt="换个话题，重新调查", turn_id="d")
+    _run(project, "UserPromptSubmit", prompt="换个话题，重新调查。" + _NEXT, turn_id="d")
     assert _stop(project, "沿用上轮调查。" + _CURRENT, turn_id="d")["decision"] == "block"
 
 
 def test_failed_turn_is_not_reusable(project: Path) -> None:
-    _run(project, "UserPromptSubmit", prompt="看下加载功能")
+    _run(project, "UserPromptSubmit", prompt=_NEXT)
     _read(project)
     assert _stop(project, "已有加载。", stop_hook_active=True)["systemMessage"]
-    _run(project, "UserPromptSubmit", prompt="继续", turn_id="b")
+    _run(project, "UserPromptSubmit", prompt=_NEXT, turn_id="b")
     assert _stop(project, "复用上轮依据。" + _CURRENT, turn_id="b")["decision"] == "block"
 
 
-def test_rule_question_does_not_need_repeated_keyword(project: Path) -> None:
-    (project / "AGENTS.md").write_text("需要先核实。", encoding="utf-8")
-    _run(project, "UserPromptSubmit", prompt="我们的规则是什么？")
-    _read(project, "AGENTS.md", "需要先核实。")
-    assert not _stop(project, "根据 AGENTS.md，需要先核实。")
+def test_unfinished_turn_interrupts_reuse(project: Path) -> None:
+    _run(project, "UserPromptSubmit", prompt=_NEXT)
+    _read(project)
+    assert not _stop(project, _CURRENT)
+    _run(project, "UserPromptSubmit", prompt=_DESIGN, turn_id="b")
+    _run(project, "UserPromptSubmit", prompt=_NEXT, turn_id="c")
+    assert _stop(project, "复用上轮依据。" + _CURRENT, turn_id="c")["decision"] == "block"
 
 
 def test_cost_risk_is_not_a_performance_proposal(project: Path) -> None:
-    _run(project, "UserPromptSubmit", prompt="评估这个技术方案")
+    _run(project, "UserPromptSubmit", prompt=_DESIGN)
     _read(project)
     assert not _stop(project, _CURRENT + "建议补充校验，减少错误。可行性高，风险是增加耗时。")
 
 
 def test_reading_code_is_not_a_passed_test(project: Path) -> None:
-    _run(project, "UserPromptSubmit", prompt="统计已验证吗？")
+    _run(project, "UserPromptSubmit", prompt=_NEXT)
     _read(project)
     assert _stop(project, _CURRENT + "测试已通过。")["decision"] == "block"
     assert not _stop(project, _CURRENT + "若测试通过再考虑下一步。", stop_hook_active=True)
@@ -405,16 +463,16 @@ def test_disabled_configuration_is_not_active(project: Path, flag: str) -> None:
     path = "backend/settings.toml"
     content = flag + "\nenabled = false"
     (project / path).write_text(content, encoding="utf-8")
-    _run(project, "UserPromptSubmit", prompt="功能是否启用？")
+    _run(project, "UserPromptSubmit", prompt=_NEXT)
     _read(project, path, content)
-    assert _stop(project, f"依据 {path}，已启用。")["decision"] == "block"
+    assert _stop(project, f"当前 {path} 已启用，缺口是未校验。")["decision"] == "block"
 
 
 def test_design_requires_implementation_not_just_test_code(project: Path) -> None:
     path = "tests/test_demo.py"
     (project / "tests").mkdir()
     (project / path).write_text(_SOURCE, encoding="utf-8")
-    _run(project, "UserPromptSubmit", prompt="评估这个技术方案")
+    _run(project, "UserPromptSubmit", prompt=_DESIGN)
     _read(project, path)
     answer = f"现有 {path} 覆盖正常流程，缺口是未校验。方案可行，风险是兼容性。"
     assert _stop(project, answer)["decision"] == "block"
@@ -422,7 +480,7 @@ def test_design_requires_implementation_not_just_test_code(project: Path) -> Non
     assert not _stop(project, answer + "对应 backend/demo.py。", stop_hook_active=True)
 
 
-@pytest.mark.parametrize("prompt", ["谢谢", "如何优化响应次数", "那这个呢"])
+@pytest.mark.parametrize("prompt", [_DESIGN, "如何优化响应次数", _NEXT])
 def test_unknown_cannot_mask_unsupported_advice(project: Path, prompt: str) -> None:
     _run(project, "UserPromptSubmit", prompt=prompt)
     answer = "证据不足，影响判断，最小验证是补查。建议立即上线，预计减少 30%。"

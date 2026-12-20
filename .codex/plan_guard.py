@@ -20,10 +20,10 @@ class _Check(IntFlag):
     PLAN = 1
     DESIGN = 2
     PERFORMANCE = 4
-    FACT = 8
-    EXEMPT = 16
+    SKIP = 8
+    REPAIR = 16
     RESET = 32
-    RULE = 64
+    FIXED = 64
 
 
 _GUIDE = (
@@ -39,7 +39,6 @@ _EXTRA = {
         "每个验证节点列阶段几完成后、覆盖成果、入口和通过标准。"
     ),
 }
-_FACT = re.compile(r"进度|进展|状态|做到哪|做得如何|是否|是不是|有没有|已经|支持吗|规则|启用了吗")
 _DESIGN = re.compile(
     r"技术方案|方案.{0,10}(?:合理|可行|风险|如何|怎么样|评估|行吗)|"
     r"评估.{0,10}(?:方案|架构|设计)|可行吗|合理吗|建议(?:方案|采用|改用|引入|切换到)|架构设计",
@@ -53,24 +52,6 @@ _PERF = re.compile(
     r"(?:性能|token|耗时|响应|延迟|吞吐|开销|成本)|performance optimi[sz]ation",
     re.I,
 )
-_FOLLOW = re.compile(r"^(?:那|这个|这样|继续|接着|再说|上面|刚才|前面|为什么|按这个|还有|具体)")
-_PROJECT = re.compile(
-    r"我们|咱们|你们|本地|项目|JobPilot|代码库|当前|现有|仓库|建议|方案|需求|计划|帮我|"
-    r"继续|该怎么改|这个功能|上轮|刚才|JP-\d+|our project|this repo",
-    re.I,
-)
-_SOCIAL = re.compile(
-    r"(?:你好|您好|早上好|晚上好|谢谢(?:你)?|多谢|辛苦了|再见|收到|明白了|好的?|嗯+|"
-    r"hi|hello|thank(?:s| you)|ok|bye)[啊啦呀！!。.…\s]*",
-    re.I,
-)
-_GENERAL = re.compile(
-    r"(?:什么是|什么叫|(?:可以|请)?(?:解释|介绍)(?:一下)?|科普一下|怎么查看帮助)"
-    r"[^，,。？！!?；;：:\n]{0,40}|[^，,。？！!?；;：:\n]{1,30}(?:是什么意思|是什么|的定义)|"
-    r"what (?:is|are) [\w -]+",
-    re.I,
-)
-_RULES = {"AGENTS.md", ".agents/rules/03-requirements.md"}
 _GUARD = {".codex/plan_guard.py", ".codex/managed-hooks.json", ".codex/README.md"}
 _VALUE = re.compile(r"(?<![\w.-])\d+(?:\.\d+)?(?:[%％]|倍)?", re.ASCII)
 _QUALITY_TARGET = re.compile(
@@ -102,10 +83,59 @@ _PLAN = re.compile(
     r"阶段\s*\|.*(?:改动|内容|缺口|目标|工作|任务|收益)",
     re.I,
 )
-_REQUEST = re.compile(
-    rf"(?:开发阶段|分阶段|分期开发|开发步骤|阶段计划|开发计划|阶段划分|实施阶段|"
-    rf"分成?.{{0,4}}(?:阶段|期)|(?:改成|改为|拆成|调整为)\s*{_NUMBER}\s*期|"
-    rf"几个阶段|哪些阶段|怎么分期|阶段怎么|phased? plan|development stages)",
+_QUOTED = re.compile(
+    r"(?ms)^\s*>[^\n]*|\x60\x60\x60.*?\x60\x60\x60|“[^”]*”|「[^」]*」|"
+    r"『[^』]*』|‘[^’]*’|\x22[^\x22\n]*\x22|'[^'\n]*'|\x60[^\x60\n]*\x60"
+)
+_NOT_REQUEST = re.compile(
+    r"不用|不要|无需|不需要|不必|(?<![分区特])别|不想|禁止|不是让|先不|不要求|"
+    r"什么意思|什么含义|为什么|为何|什么是|解释|如何理解|举例|例如|每次我让你|"
+    r"之前(?:让|要|请|说)|刚才让|原话|进展|进度|(?:方案|阶段|计划|规划)的?规则|"
+    r"规则(?:是什么|有哪些)|(?:评估|评价|审核|检查|审查|复核).{0,10}方案(?:$|的|风险|可行性)|"
+    r"(?:方案|计划).{0,12}(?:怎么样|有什么风险|有何风险|是否可行|是否合理|好不好|行不行)|"
+    r"(?:给出|输出|提出|制定|设计|推荐|规划)(?:过)?的.{0,12}(?:方案|计划|阶段)|"
+    r"(?:怎么|如何|怎样)(?:优化|修复|解决|设计|改进|降低|减少|提升|提速|改造)"
+    r"(?:的|了|.{1,24}的[呢啊]?$)|"
+    r"(?:汇报|报告|复述|回顾|展示|复盘).*(?:结果|方案|计划|做的)|"
+    r"(?:按|照着|根据).{0,14}(?:方案|计划).{0,8}(?:执行|修复|实施|开发)|"
+    r"(?:方案|阶段|计划)(?:是什么|有哪些|合理吗|可行吗)|"
+    r"\b(?:don't|do not|no need|why|explain)\b",
+    re.I,
+)
+_PROPOSE = re.compile(
+    r"制定|拟定|设计|重排|规划|梳理|列出|列一|给出|给我|给个|给一|给份|出个|"
+    r"提出|推荐|提供|输出|撰写|写个|写一|帮我想|划分|拆分|调整|改成|改为|"
+    r"只给|给(?:下|点|方案)|出(?:一份|一个|方案)|有什么(?:优化|解决|修复|改进)方案|"
+    r"\b(?:give|outline|propose|draft|create|write|suggest)\b",
+    re.I,
+)
+_STAGES = re.compile(
+    rf"开发阶段|分阶段|阶段计划|开发计划|开发步骤|阶段划分|实施阶段|"
+    rf"(?:分成?|拆成|改成|改为|调整为)(?:为)?(?:{_NUMBER}|几)(?:个)?(?:阶段|期)|"
+    r"phased? plan|development stages|development plan",
+    re.I,
+)
+_HOW = re.compile(
+    r"(?:怎么|如何|怎样)(?:来|去|进一步)?(?:优化|改进|提升|改造|修复|解决|降低|减少|提速|设计)|"
+    r"how (?:would|can|should|do) (?:we|you|i) (?:optimi[sz]e|improve|fix|reduce)",
+    re.I,
+)
+_REPAIR = re.compile(r"修复|修好|修完|修了|改好|改完|解决(?:后|了|完)|\bfix(?:ed|ing)?\b", re.I)
+_REPAIR_STATUS = re.compile(
+    r"汇报|报告|状态|进度|结果|完成了?吗|了[吗么没]|是否|有没有|尚未|未修复|"
+    r"没修|修复失败|如果|假如|未确认|无法确认|待修复|情况怎么样|有什么变化"
+)
+_REPAIR_ACTION = re.compile(
+    r"^(?:请|麻烦|直接|先|现在|帮我|你来|你帮我|继续|把)*\s*(?:修复|修好|改好|fix\b)|"
+    r"(?:请|麻烦|帮我|直接|把).{0,28}(?:修复|修好|改好)|修复一下|修复它",
+    re.I,
+)
+_NEXT = re.compile(
+    r"(?:下一步|接下来|后续).{0,12}(?:建议|怎么|如何|做什么|做啥|干什么|操作|该做|怎么办|呢$)|"
+    r"(?:建议|推荐|给出).{0,10}(?:下一步|接下来|后续)|^(?:那)?下一步$|"
+    r"(?:修复(?:完成|完)?|修好|修完|解决)(?:之|以)?后.{0,12}"
+    r"(?:做什么|做啥|怎么办|怎么做|怎么操作|给.{0,4}建议|有何建议|有什么建议)|"
+    r"\b(?:next steps?|what(?:'s| is) next)\b",
     re.I,
 )
 _FILE = re.compile(
@@ -118,50 +148,52 @@ _READ = re.compile(r"^\s*(Get-Content|cat|rg|Select-String)\s+([^;&|\x60$<>()\r\
 _WARNING = "JobPilot 证据检查未通过，请按需求规则核实现状与依据。"
 
 
-def _requests_plan(prompt: str) -> bool:
-    if not _REQUEST.search(prompt):
-        return False
-    if re.search(
-        r"(?:不用|不要|无需|别再|不必)[^，。！？\n]*(?:阶段|计划)|每次我让你|"
-        r"规则(?:是什么|有哪些|吗|中.{0,8}每次)|(?:什么|哪些|有没有)规则",
-        prompt,
-    ):
-        return False
-    if re.search(
-        r"制定|拟定|重排|规划|梳理|列出|列一|给出|拆分|改成|改为|调整|怎么分期|几个阶段|哪些阶段",
-        prompt,
-    ):
-        return True
-    return not re.search(
-        r"规则|为什么|是否每次|进展|进度|做得|完成了|解释|什么是|是什么意思|概念|如何理解",
-        prompt,
-    )
-
-
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
 def _classify(prompt: str, previous: _Check) -> _Check:
-    text = prompt.strip().rstrip("。！？!?")
-    if _SOCIAL.fullmatch(text) or (
-        _GENERAL.fullmatch(text) and not _PROJECT.search(text) and not _FILE.search(text)
-    ):
-        return _Check.EXEMPT
-    checks = _Check.PLAN if _requests_plan(text) else _Check.BASIC
-    if re.search("换个话题|换个需求|另一个|新需求|重新调查|不要复用|从头开始", text):
-        checks |= _Check.RESET
-    elif _FOLLOW.search(text):
-        checks |= previous & (_Check.DESIGN | _Check.PERFORMANCE)
-    if _DESIGN.search(text):
-        checks |= _Check.DESIGN
-    if _PERF.search(text):
-        checks |= _Check.PERFORMANCE
-    if _FACT.search(text) or re.search("请执行|帮我做|我同意|开始开发|提交修改|执行测试", text):
-        checks |= _Check.FACT
-    if "规则" in text:
-        checks |= _Check.RULE
-    return checks
+    """Only a user request may start a check. A reply cannot opt itself in."""
+    text = _QUOTED.sub(" ", prompt.rsplit("## My request:", 1)[-1])
+    reset = re.search("换个话题|换个需求|另一个|新需求|重新调查|不要复用|从头开始", text)
+    checks = _Check.RESET if reset else _Check.BASIC
+    repair_context = False
+    repair_request = False
+    requested = False
+    for part in re.split(r"[，,。！？!?；;\n]+", text):
+        clause = part.strip()
+        if not clause or _NOT_REQUEST.search(clause):
+            continue
+        if _REPAIR.search(clause) and not _REPAIR_STATUS.search(clause):
+            repair_context = True
+            if _REPAIR_ACTION.search(clause) and not re.search(
+                r"修复(?:后|完成后|的|情况|了吗)|有什么|什么变化|怎么样|怎么回事|上次", clause
+            ):
+                repair_request = True
+        propose = bool(_PROPOSE.search(clause))
+        phases = _STAGES.search(clause) and (
+            propose or re.search(r"怎么分|如何分|分几|分为|分成|几个阶段|拆成|怎么划分", clause)
+        )
+        solution = propose and re.search(
+            r"方案|对策|思路|优化建议|解决办法|plan\b|proposal\b", clause, re.I
+        )
+        followup = _NEXT.search(clause) and (
+            repair_context or (not reset and previous & _Check.FIXED)
+        )
+        if repair_context and re.search(r"该做什么|应该做啥|给(?:点|些|个)建议", clause):
+            followup = True
+        if not (phases or solution or _HOW.search(clause) or followup):
+            continue
+        requested = True
+        if phases:
+            checks |= _Check.PLAN
+        if solution or _DESIGN.search(clause):
+            checks |= _Check.DESIGN
+        if _PERF.search(clause):
+            checks |= _Check.PERFORMANCE
+    if requested:
+        return checks
+    return _Check.SKIP | _Check.REPAIR if repair_request else _Check.SKIP
 
 
 def _snapshot(root: Path, cwd: Path, name: str) -> tuple[str, bytes] | None:
@@ -170,11 +202,11 @@ def _snapshot(root: Path, cwd: Path, name: str) -> tuple[str, bytes] | None:
         if ".." in path.parts or not path.is_relative_to(root) or path.resolve() != path:
             return None
         relative = path.relative_to(root)
-        if relative.as_posix() not in _RULES | _GUARD and any(
+        if relative.as_posix() not in _GUARD and any(
             p.startswith(".") or p == "node_modules" for p in relative.parts
         ):
             return None
-        if path.name.lower() in {"agents.md", "skill.md"} and relative.as_posix() not in _RULES:
+        if path.name.lower() in {"agents.md", "skill.md"}:
             return None
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 2_000_000:
@@ -232,9 +264,7 @@ def _observe(db: sqlite3.Connection, root: Path, turn: str, event: dict[str, Any
         }
         if not matched:
             continue
-        if path in _RULES:
-            kind = "rule"
-        elif path.startswith(("output/tests/", "docs/testing/", "reports/")) and path.endswith(
+        if path.startswith(("output/tests/", "docs/testing/", "reports/")) and path.endswith(
             (".md", ".json", ".html")
         ):
             kind = "report"
@@ -322,14 +352,6 @@ def _answer_checks(text: str, checks: _Check) -> _Check | None:
     has_plan = bool(_PLAN.search(text) and not status)
     if has_plan:
         checks |= _Check.PLAN
-    if checks == _Check.EXEMPT and not (
-        _PROJECT.search(text)
-        or _FILE.search(text)
-        or _MEASURED.search(text)
-        or _ENABLED.search(text)
-        or re.search("已实现|已支持|缺口", text)
-    ):
-        return None
     if _DESIGN.search(text):
         checks |= _Check.DESIGN
     if _PERF.search(text) or _GAIN.search(_QUALITY_TARGET.sub("", text)):
@@ -342,18 +364,12 @@ def _answer_checks(text: str, checks: _Check) -> _Check | None:
         and not (_GAIN.search(text) or _MEASURED.search(text) or _ENABLED.search(text))
     ):
         return None
-    return checks & ~_Check.EXEMPT
+    return checks
 
 
 def _missing_checks(text: str, checks: _Check, kinds: set[str], metrics: set[str]) -> list[str]:
     missing = []
-    fact_only = checks & _Check.FACT and not (
-        checks & (_Check.DESIGN | _Check.PERFORMANCE | _Check.PLAN)
-        or re.search("建议|应该|推荐|需要改|应当|可以改", text)
-    )
-    if not kinds - {"docs", "rule"} and not (
-        fact_only and checks & _Check.RULE and "rule" in kinds and "已实现" not in text
-    ):
+    if not kinds - {"docs"}:
         missing.append("逐项引用可核查的项目文件")
     if _ENABLED.search(text) and _digest("active") not in metrics:
         missing.append("启用状态的配置或运行依据")
@@ -361,8 +377,6 @@ def _missing_checks(text: str, checks: _Check, kinds: set[str], metrics: set[str
         missing.append("验证结果的运行报告")
     if ("已实现" in text or checks & _Check.DESIGN) and not kinds & {"code", "config"}:
         missing.append("实际实现的源码或配置依据")
-    if fact_only:
-        return missing
     if not re.search("现状|目前|已有|现有|已实现|已启用|已验证|已支持|已完成|当前|原有", text):
         missing.append("已核实现状")
     gap = (
@@ -425,37 +439,64 @@ def _check_node(text: str) -> list[str]:
     return missing
 
 
+def _reported_fixed(answer: str) -> bool:
+    text = _QUOTED.sub("", answer)
+    if re.search(
+        r"未修复|没修|未确认|如果|假如|一旦|待修复|修复失败|未能修|无法确认|"
+        r"未完成|没完成|不能说|不能确认|并非|尚不确定|修复(?:了)?部分|部分(?:已)?修复",
+        text,
+    ):
+        return False
+    return bool(
+        re.search(
+            r"已经?(?:完成)?(?:修复|修好|解决)|修复(?:已)?完成|修好了|修完了|"
+            r"\b(?:has been fixed|fixed the|fix completed)\b",
+            text,
+            re.I,
+        )
+    )
+
+
 def _handle(db: sqlite3.Connection, root: Path, event: dict[str, Any]) -> dict[str, Any]:
-    # Old closed rows also included failed checks. Never reuse them.
-    session = _digest("v2\0" + str(root) + "\0" + event["session_id"])
+    session = _digest("v3\0" + str(root) + "\0" + event["session_id"])
     turn = _digest(session + "\0" + event["turn_id"])
     name = event["hook_event_name"]
     if name == "PostToolUse":
-        if db.execute("SELECT 1 FROM turns WHERE turn=? AND closed=0", (turn,)).fetchone():
+        if db.execute(
+            "SELECT 1 FROM turns WHERE turn=? AND closed=0 AND (requested & ?)=0",
+            (turn, _Check.SKIP),
+        ).fetchone():
             _observe(db, root, turn, event)
         return {}
     previous = db.execute(
         "SELECT turn,requested,closed FROM turns WHERE session=? AND turn!=? "
-        "AND created>=? AND closed!=0 AND created < COALESCE("
+        "AND created>=? AND created < COALESCE("
         "(SELECT created FROM turns WHERE turn=?),?) ORDER BY created DESC LIMIT 1",
         (session, turn, time.time() - 86400, turn, time.time()),
     ).fetchone()
     if name == "UserPromptSubmit":
-        checks = _classify(event["prompt"], _Check(previous[1]) if previous else _Check.BASIC)
+        prior = _Check(previous[1]) if previous and previous[2] else _Check.BASIC
+        checks = _classify(event["prompt"], prior)
         db.execute("DELETE FROM turns WHERE created < ?", (time.time() - 86400,))
         db.execute(
             "INSERT OR IGNORE INTO turns VALUES(?,?,?,?,0)",
             (turn, session, int(checks), time.time()),
         )
+        if checks & _Check.SKIP:
+            return {}
         guide = _GUIDE + "".join(msg for flag, msg in _EXTRA.items() if checks & flag)
         return {"hookSpecificOutput": {"hookEventName": name, "additionalContext": guide}}
     row = db.execute("SELECT requested,closed FROM turns WHERE turn=?", (turn,)).fetchone()
-    if not row:
-        return {"systemMessage": _WARNING} if name == "Stop" else {}
-    if row[1]:
+    if not row or row[1]:
+        return {}
+    checks = _Check(row[0])
+    if checks & _Check.SKIP:
+        if checks & _Check.REPAIR and _reported_fixed(event.get("last_assistant_message") or ""):
+            checks |= _Check.FIXED
+        db.execute("UPDATE turns SET closed=2,requested=? WHERE turn=?", (int(checks), turn))
         return {}
     answer = (event.get("last_assistant_message") or "").replace("**", "")
-    required = _answer_checks(answer, _Check(row[0]))
+    required = _answer_checks(answer, checks)
     missing = []
     if required is not None:
         reuse = previous and previous[2] == 1 and not required & _Check.RESET
