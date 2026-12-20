@@ -136,3 +136,18 @@
 .gemma .panel p { padding: 11px 20px; }
 .gemma .panel :not(.panel-bar) + p { border-top: 1px solid var(--line); }
 .gemma > p { text-align: center; }
+.gemma-assist { --series: var(--primary); }
+.gemma-assist label { display: flex; align-items: center; gap: 10px; white-space: nowrap; }
+.gemma-assist select { width: 326px; margin: 0; }
+.gemma-assist strong { color: var(--ink); font-weight: 600; }
+.assist-grid { overflow-x: auto; }
+.assist-grid table { min-width: 980px; }
+.assist-grid :is(th,td) { padding: 7px 12px; }
+.assist-grid tr > :first-child { width: 185px; font-weight: 600; }
+.assist-grid .gemma-bar { min-width: 118px; }
+.assist-grid .gemma-bar small { font-weight: 400; }
+.assist-grid tfoot { background: var(--soft); }
+.assist-special tr > :last-child { text-align: left; }
+.assist-special dl { display: grid; grid-template-columns: repeat(4, 1fr); gap: 9px 16px; margin: 0; }
+.assist-special dt { font-size: 12px; color: var(--sub); }
+.assist-special dd { display: flex; align-items: baseline; gap: 9px; margin: 2px 0 0; }

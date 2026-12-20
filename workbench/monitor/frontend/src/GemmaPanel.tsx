@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { ArrowUpRight, ChartNoAxesCombined, FlaskConical, RefreshCw } from 'lucide-react'
 import { ratio } from './evaluation'
 import { Breakdown, GemmaEvidence } from './GemmaEvidence'
+import { GemmaAssist } from './GemmaAssist'
 import { evidenceScore, type Evidence } from './gemma-evidence'
 import { readGemma, type Delivery, type Retrieval } from './gemma-report'
 import { duration, formatCount } from './labels'
@@ -124,6 +125,7 @@ function RetrievalPanel({ runs, unavailable, evidence = [] }: RetrievalProps) {
   return <section className="panel">
     <div className="panel-bar">
       <h2><ChartNoAxesCombined />离线检索对照</h2>
+      <span>{isSpecial ? '独立题库 · 选材专项，组号沿用原题库' : '独立题库 · 普通检索'}</span>
     </div>
     {(latest || selection) && <>
       <div className="gemma-compare">
@@ -258,6 +260,7 @@ export default function GemmaPanel() {
         {offline.unavailable && '离线归档读取异常。'}{offline.limited && '离线报告数量受限。'}
         {!!offline.skipped && '已跳过 ' + offline.skipped + ' 份离线报告。'}
       </div> : null}
+      <GemmaAssist runs={offline.assist ?? []} />
       <RetrievalPanel runs={offline.retrieval} unavailable={offline.unavailable} evidence={offline.evidence} />
       <DeliveryPanel rows={offline.delivery} unavailable={offline.unavailable} />
     </>}

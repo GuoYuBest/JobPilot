@@ -242,3 +242,159 @@ def test_evidence_only_dashboard_keeps_usage_and_skips_unsafe_round(tmp_path: Pa
         offline = client.get("/api/gemma").json()["offline"]
         assert offline["skipped"] == 3 and offline["evidence"] == [data]
         assert (folder / "report.json").read_text(encoding="utf8") == body
+
+
+def _assist_fixture(diagnostic: bool) -> dict[str, object]:
+    """虚构全通过样本，零分母表示该卷没有这种题。"""
+
+    def group(key: str, size: int, **totals: int) -> dict[str, object]:
+        if key in "DE":
+            totals.update(
+                precision=size, recall=size, f1=2 * size, exact=size, initial5=size, final5=size
+            )
+        metrics = {k: dict(hits=n, total=n) for k, n in totals.items()}
+        if key == "C":
+            metrics["chars"]["hits"] = 35000
+        return dict(
+            key=key,
+            cases=size,
+            passed=size,
+            calls=size,
+            failures=0,
+            known_tokens=10 * size,
+            usage_reports=size,
+            elapsed_ms=12.5 * size,
+            metrics=metrics,
+            **({"mrr": 1.0} if key in "ABDE" else {}),
+        )
+
+    b, direct, links, extra = (30, 6, 20, 3) if diagnostic else (10, 0, 4, 0)
+    size = direct + links
+    groups = [
+        group(
+            "B",
+            b,
+            precision=b + extra,
+            recall=b + extra,
+            f1=2 * (b + extra),
+            exact=b,
+            initial5=b + extra,
+            final5=b + extra,
+            ambiguous=2 if diagnostic else 0,
+            lines=b - 12 if diagnostic else b,
+        ),
+        group(
+            "D",
+            size,
+            primary=size,
+            caller=direct,
+            test=direct,
+            entered=links,
+            related=links,
+            lines=links,
+        ),
+        group(
+            "E",
+            size,
+            primary=size,
+            entered=size,
+            related=size,
+            lines=size,
+            planning=7 if diagnostic else 1,
+            development=7 if diagnostic else 1,
+            testing=6 if diagnostic else 1,
+            review=6 if diagnostic else 1,
+        ),
+        group(
+            "F",
+            18 if diagnostic else 2,
+            exact=18 if diagnostic else 2,
+            supplement=14 if diagnostic else 2,
+            empty=4 if diagnostic else 0,
+        ),
+    ]
+    if diagnostic:
+        groups.insert(
+            0,
+            group(
+                "A", 30, precision=26, recall=26, f1=52, exact=30, empty=4, initial5=26, final5=26
+            ),
+        )
+        groups.insert(
+            2,
+            group(
+                "C",
+                30,
+                precision=43,
+                recall=43,
+                f1=86,
+                exact=30,
+                filtered=30,
+                retained=43,
+                chars=100000,
+            ),
+        )
+    return dict(
+        id="assist-" + ("a" if diagnostic else "b") * 32,
+        timestamp=f"2026-12-{20 if diagnostic else 21}T00:00:00+00:00",
+        model="gemma4:12b",
+        head="a" * 40,
+        bank_sha256="b" * 64,
+        snapshot="c" * 64,
+        split="diagnostic" if diagnostic else "holdout",
+        groups=groups,
+    )
+
+
+def _invalid_assists(regular: dict[str, object]) -> list[str]:
+    invalid = [json.dumps(regular), "{", '{"id":1,"id":2}']
+    for group, changes in (
+        (0, {"mrr": None}),
+        (0, {"known_tokens": 2**53 - 1}),
+        (1, {"usage_reports": 100}),
+        (2, {"prompt": "private"}),
+        (2, {"mrr": 0.5}),
+        (3, {"key": "E"}),
+        (4, {"elapsed_ms": -0.5}),
+        (5, {"passed": True}),
+    ):
+        data = json.loads(json.dumps(regular))
+        data["id"] = f"assist-{len(invalid):032x}"
+        data["groups"][group].update(changes)
+        invalid.append(json.dumps(data))
+    for group, metric in enumerate(("initial5", "f1", "retained", "lines", "review", "empty")):
+        data = json.loads(json.dumps(regular))
+        data["id"] = f"assist-{len(invalid):032x}"
+        data["groups"][group]["metrics"][metric] = {"hits": 0, "total": 0}
+        invalid.append(json.dumps(data))
+    for group, metric in ((3, "exact"), (4, "final5"), (5, "exact")):
+        data = json.loads(json.dumps(regular))
+        data["id"] = f"assist-{len(invalid):032x}"
+        data["groups"][group]["metrics"][metric]["hits"] -= 1
+        invalid.append(json.dumps(data))
+    return invalid
+
+
+def test_assist_archives_are_isolated_and_ordered_by_timestamp(tmp_path: Path) -> None:
+    reports = tmp_path / "output" / "tests"
+    regular, held = _assist_fixture(True), _assist_fixture(False)
+    for report in (held, regular):
+        folder = reports / str(report["id"])
+        folder.mkdir(parents=True)
+        (folder / "report.json").write_text(json.dumps(report), "utf8")
+    pending = reports / ("pending-" + str(regular["id"]))
+    pending.mkdir()
+    (pending / "report.json").write_text("private", "utf8")
+    with TestClient(create_app(tmp_path), base_url=_URL, headers=_HEADERS) as client:
+        offline = client.get("/api/gemma").json()["offline"]
+        assert offline["assist"] == [held, regular] and offline["skipped"] == 0
+        assert not offline["evidence"] and not offline["retrieval"]
+        invalid_reports = _invalid_assists(regular)
+        for index, invalid in enumerate(invalid_reports):
+            folder = reports / f"assist-{index:032x}"
+            folder.mkdir()
+            (folder / "report.json").write_text(invalid, "utf8")
+        response = client.get("/api/gemma")
+        assert response.status_code == 200 and "private" not in response.text
+        offline = response.json()["offline"]
+        assert offline["assist"] == [held, regular] and offline["skipped"] == len(invalid_reports)

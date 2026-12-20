@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { act } from 'react'
 import { isGemmaReport, type GemmaReport } from './gemma-report.ts'
+import type { AssistGroup, AssistRun } from './gemma-assist.ts'
 import { evidenceRun } from './gemma-evidence-fixture.ts'
 import { evidenceRates, type EvidenceRow } from './gemma-evidence.ts'
 import { mountMonitor } from './monitor-test-page.ts'
@@ -109,12 +110,101 @@ async function openComparison(t: TestContext, current: GemmaReport) {
   }
   return {
     panel, table, values,
+    chooseAssist: async (id: string) => {
+      const select = panel.all('select').find(el => el.attributes.get('aria-label') === '辅助测试集评测轮次')!
+      select.value = id
+      await ui.fire(select, 'change')
+    },
     choose: (column: number, run: number) => selectRun(column, current.offline.retrieval[run].id),
     chooseEvidence: (index: number) => selectRun(1, current.offline.evidence![index].id),
     refresh: () => ui.fire(panel.one('button', '刷新报告')),
     selected: () => table.all('select').map(node => node.attributes.get('title')),
   }
 }
+
+function assistFixture(holdout = false): AssistRun {
+  const fraction = (total: number) => ({ hits: total, total })
+  const common = (n: number, cases: number) => ({
+    precision: fraction(n), recall: fraction(n), f1: fraction(2 * n), exact: fraction(cases),
+  })
+  function group(key: AssistGroup['key'], cases: number, metrics: AssistGroup['metrics']): AssistGroup {
+    return { key, cases, passed: cases, calls: cases, failures: 0, usage_reports: cases, known_tokens: cases * 100,
+      elapsed_ms: cases * 20, metrics, ...(['A', 'B', 'D', 'E'].includes(key) ? { mrr: 1 } : {}) }
+  }
+  const n = holdout ? 4 : 26
+  const links = (extras: number) => ({
+    ...common(n, n), initial5: fraction(n), final5: fraction(n),
+    primary: fraction(n), entered: fraction(extras), related: fraction(extras), lines: fraction(extras),
+  })
+  const targets = holdout ? 10 : 33
+  const direct = holdout ? 0 : 6
+  return {
+    id: 'assist-' + (holdout ? 'd' : 'a').repeat(32), timestamp, head: 'b'.repeat(40), bank_sha256: 'a'.repeat(64),
+    model: 'gemma4:12b', snapshot: 'c'.repeat(64), split: holdout ? 'holdout' : 'diagnostic',
+    groups: [
+      ...holdout ? [] : [group('A', 30, { ...common(26, 30), initial5: fraction(26), final5: fraction(26), empty: fraction(4) })],
+      group('B', holdout ? 10 : 30, { ...common(targets, holdout ? 10 : 30), initial5: fraction(targets),
+        final5: fraction(targets), ambiguous: fraction(holdout ? 0 : 2), lines: fraction(holdout ? 10 : 18) }),
+      ...holdout ? [] : [group('C', 30, { ...common(40, 30), filtered: fraction(30),
+        retained: fraction(40), chars: { hits: 1200, total: 3000 } })],
+      group('D', n, { ...links(n - direct), caller: fraction(direct), test: fraction(direct) }),
+      group('E', n, { ...links(n), planning: fraction(holdout ? 1 : 6), development: fraction(holdout ? 1 : 7),
+        testing: fraction(holdout ? 1 : 6), review: fraction(holdout ? 1 : 7) }),
+      group('F', holdout ? 2 : 18, { exact: fraction(holdout ? 2 : 18),
+        supplement: fraction(holdout ? 2 : 14), empty: fraction(holdout ? 0 : 4) }),
+    ],
+  }
+}
+
+test('辅助卷按组和分母核对归档，拒绝跨卷、重复及异常计量', () => {
+  const valid = (assist: unknown) => isGemmaReport({ ...report, offline: { ...report.offline, assist } }, 200)
+  const run = assistFixture()
+  assert.ok(valid([run, assistFixture(true)]))
+  for (const invalid of [null, [run, run], [{ ...run, split: 'holdout' }], [{ ...run, groups: run.groups.slice(1) }]]) {
+    assert.equal(valid(invalid), false)
+  }
+  for (const change of [
+    (g: AssistGroup[]) => { g.reverse() },
+    (g: AssistGroup[]) => { g[0].mrr = 1.1 },
+    (g: AssistGroup[]) => { g[1].metrics.initial5.total++ },
+    (g: AssistGroup[]) => { g[2].failures = 31 },
+    (g: AssistGroup[]) => { g[3].metrics.related.total++ },
+    (g: AssistGroup[]) => { g[3].metrics.primary.hits-- },
+    (g: AssistGroup[]) => { delete g[4].mrr },
+    (g: AssistGroup[]) => { g[4].metrics.review.hits-- },
+    (g: AssistGroup[]) => { g[5].metrics.empty.hits-- },
+    (g: AssistGroup[]) => { delete g[5].metrics.exact },
+  ]) {
+    const invalid = structuredClone(run)
+    change(invalid.groups)
+    assert.equal(valid([invalid]), false)
+  }
+})
+
+test('通用、专项与用量逐行标识测试集，切换和刷新不会串卷', async t => {
+  const current = structuredClone(report)
+  const full = assistFixture(), held = assistFixture(true)
+  current.offline.assist = [full, held]
+  const { panel, chooseAssist, refresh } = await openComparison(t, current)
+  const tables = () => panel.all('table').filter(el => el.attributes.get('aria-label')?.startsWith('辅助测试集'))
+  assert.equal(tables().length, 3)
+  for (const table of tables()) assert.match(table.textContent, /A · 需求语义检索.*B · 代码精准定位.*C · 搜索结果精简.*D · 关联代码选取.*E · 多角色选材.*F · 交接补全/)
+  assert.match(tables()[0].textContent, /通用指标.*33 \/ 33/)
+  assert.match(tables()[0].textContent, /D · 关联代码选取.*26 \/ 26.*E · 多角色选材.*26 \/ 26.*F · 交接补全.*18 \/ 18.*18 \/ 18/)
+  assert.match(tables()[1].textContent, /专项指标.*回执字符缩减率40.0%.*1,200 \/ 3,000/)
+  assert.match(tables()[2].textContent, /全卷合计.*16,000 \/ 0/)
+  await chooseAssist(held.id)
+  await refresh()
+  assert.match(panel.textContent, /全卷通过 20 \/ 20/)
+  for (const table of tables()) assert.doesNotMatch(table.textContent, /A ·|C ·/)
+  assert.match(tables()[1].textContent, /歧义保留率—/)
+  current.offline.assist = [full]
+  await refresh()
+  assert.equal(tables().length, 0)
+  assert.match(panel.textContent, /所选辅助测试集轮次暂不可读/)
+  await chooseAssist(full.id)
+  assert.match(panel.textContent, /全卷通过 160 \/ 160/)
+})
 
 test('专项严格核对题号、分卷、首个未通过阶段及调用用量', () => {
   const valid = (evidence: unknown) => isGemmaReport({ ...report, offline: { ...report.offline, evidence } }, 200)
