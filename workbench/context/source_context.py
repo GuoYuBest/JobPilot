@@ -644,10 +644,13 @@ def build_source_context(
     if coverage is not None:
         coverage.extend((m.name, m.line, m.end, "coordinate") for m in discovery.rows)
     # 保留直接点名和变动线索。分派位置只在已核准的候选中优先，不据此打开新文件。
-    selected = [s for s, _ in candidates if s.name in changes] or [s for s, _ in candidates[:1]]
-    pool = [*discovered, *(s for s, _ in candidates)]
-    if preferred:
-        pool.sort(key=lambda item: item.name not in preferred)
+    selected = [s for s, _ in candidates if s.name in changes]
+    pool = list(discovered)
+    if not discovery.has_role_selection:
+        selected = selected or [s for s, _ in candidates[:1]]
+        pool.extend(s for s, _ in candidates)
+        if preferred:
+            pool.sort(key=lambda item: item.name not in preferred)
     for candidate in pool:
         if len(selected) >= (3 if discovered else 4):
             break

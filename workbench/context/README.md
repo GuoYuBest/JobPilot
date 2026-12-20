@@ -24,7 +24,9 @@
 
 逐行摘要只在首次记录可用开发基线或与已有基线比较时计算。重复开发、超出基线数量限制或缺少可比较基线时，依然执行原文件复核。
 
-开发阶段的[预检索](../tools/retrieval_scope.py)从同文件的一跳依赖中优先选直接调用。三个主要片段已占满且没有用例时，仅从当前索引匹配的公开测试中选一个直接调用目标且带有断言线索的用例。主要片段不为它预留额度。剩余额度足够且能完整展示时才附上。沿用 AST 绑定及词法过滤，LangChain 的 PythonCodeTextSplitter 无法核对实际调用关系或判定经过滤的用例是否完整。见[选段与省略回归](../../tests/test_dispatch_context.py)。
+普通工作台按 [D、E、F 的选择](../tools/README.md#普通工作台的角色选材)使用 Gemma 时，[首轮代码快照](source_context.py)在已有变动证据之外采用本角色的主定义、交接补选和关联选择。未选项不再由静态排序补回。仅从已核实的 Python 定义摘录，前端及推断出的路由只展示已索引坐标。沿用 1800 字符预算、原文补读和独立验证。见[最终输入回归](../../tests/test_development.py)。
+
+静态策略开发阶段的[预检索](../tools/retrieval_scope.py)从同文件的一跳依赖中优先选直接调用。三个主要片段已占满且没有用例时，仅从当前索引匹配的公开测试中选一个直接调用目标且带有断言线索的用例。主要片段不为它预留额度。剩余额度足够且能完整展示时才附上。沿用 AST 绑定及词法过滤，LangChain 的 PythonCodeTextSplitter 无法核对实际调用关系或判定经过滤的用例是否完整。见[选段与省略回归](../../tests/test_dispatch_context.py)。
 
 宿主先按项目经理分派筛选并重编号材料位置。开发、修复、测试和审查以本轮收到的位置为准，在已核准的首轮候选中按路径和限定名优先展示对应定义，保留直接点名与变动线索。位置不会触发新的文件读取或新增授权。沿用 [CodeLocation 解析与补查规划](../tools/tool_plan.py)，错位的行号不覆盖当前快照。见[分派上下文测试](../../tests/test_dispatch_context.py)。
 
@@ -103,7 +105,7 @@ LangChain 的提示缓存不管理角色权限和源码变化。[工具宿主](.
 
 普通策略按 `development.context.summary_provider` 选择 Codex CLI 或 [本机摘要模型](../models/local_summary.py)。不会改变桌面 Codex 自身的对话压缩机制。
 
-工作台强制 Gemma 选材且开启上下文压缩时，即使配置值为 `codex`，也只允许摘要映射指向的本机 Gemma。复用 [open_gemma_client 与 invoke_gemma](../models/gemma_client.py) 核实回环地址、模型、结束原因和用量。无可核实历史时，预算内保持原输入，超预算停止。模型配置不符、摘要失败或结果未知时停止，不切换到 Codex。短历史加上摘要标识可能反而变长。
+工作台勾选 I 且开启上下文压缩时，即使配置值为 `codex`，也只允许摘要映射指向的本机 Gemma。复用 [open_gemma_client 与 invoke_gemma](../models/gemma_client.py) 核实回环地址、模型、结束原因和用量。无可核实历史时，预算内保持原输入，超预算停止。模型配置不符、摘要失败或结果未知时停止，不切换到 Codex。短历史加上摘要标识可能反而变长。
 
 强制策略为 `SummarizationMiddleware` 设置 `trigger=("messages", 2)` 和 `keep=("messages", 1)`，由它选中全部已核实历史，保留最后一条用户消息。复用前由宿主逐版核对模型与来源。整段历史已覆盖时复用合格版本，新增历史与父摘要合并压缩。父链中出现不同模型时从可信原文重建。LangChain 中间件不核对持久化来源和模型谱系。见[离线回归](../../tests/test_local_summary.py)。
 

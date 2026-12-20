@@ -11,12 +11,14 @@ from typing import Annotated, Literal, LiteralString
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import Field, TypeAdapter
 
+from backend.config.settings import GemmaStages
 from workbench.logger import log_event
 from workbench.logger.swe_tools import estimate_output_tokens
 from workbench.tools.tool_scope import redact_source
 
 MaterialKind = Literal["read", "diff", "test", "handoff"]
-_ENABLED = ContextVar("gemma_material", default=False)
+_OFF = GemmaStages.all_disabled()
+_ENABLED = ContextVar("gemma_material", default=_OFF)
 _EVENTS: dict[MaterialKind, LiteralString] = {
     "read": "material.read",
     "diff": "material.diff",
@@ -40,15 +42,15 @@ _IDS = TypeAdapter(Annotated[list[Annotated[int, Field(ge=1, le=24)]], Field(max
 
 
 @contextmanager
-def use_gemma_material(enabled: bool) -> Iterator[None]:
-    token = _ENABLED.set(enabled)
+def use_gemma_material(enabled: bool, stages: GemmaStages | None = None) -> Iterator[None]:
+    token = _ENABLED.set((stages or GemmaStages.all_enabled()) if enabled else _OFF)
     try:
         yield
     finally:
         _ENABLED.reset(token)
 
 
-def gemma_required() -> bool:
+def material_stages() -> GemmaStages:
     return _ENABLED.get()
 
 

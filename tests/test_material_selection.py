@@ -10,7 +10,7 @@ from backend.config import DevelopmentLogSettings
 from workbench.agents.handoff_summary import compact_handoff
 from workbench.evaluation.material_eval import _evaluate, _retained, material_cases
 from workbench.logger import configure_llm_logging, shutdown_llm_logging
-from workbench.models.material_selection import gemma_required, select_material, use_gemma_material
+from workbench.models.material_selection import material_stages, select_material, use_gemma_material
 from workbench.monitor.backend.monitor_events import MonitorEvent
 from workbench.workflow.intent.task_state import (
     MonitoringInterruptedError,
@@ -22,18 +22,18 @@ _MODEL = "workbench.models.query_features._invoke_gemma"
 
 
 def test_policy_is_scoped_and_cancellation_interrupts_selection() -> None:
-    assert not gemma_required()
+    assert not material_stages().g
     with use_gemma_material(True), patch(_MODEL, return_value="[1]") as model:
         with use_gemma_material(False):
-            assert not gemma_required()
-        assert gemma_required()
+            assert not material_stages().g
+        assert material_stages().g
         with pytest.raises(TaskCancelledError):
             select_material("diff", ["data"], Mock(side_effect=TaskCancelledError))
         model.assert_not_called()
         with pytest.raises(TaskCancelledError):
             select_material("read", ["data"], Mock(side_effect=[None, TaskCancelledError]))
         model.assert_called_once()
-    assert not gemma_required()
+    assert not material_stages().g
 
 
 @pytest.mark.parametrize("raw", ["[0]", "[2]", "[1,1]", "[true]", '["1"]', "[1.0]", "{", "[1"])

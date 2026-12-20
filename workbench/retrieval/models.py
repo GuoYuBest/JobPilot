@@ -19,6 +19,8 @@ class RetrievalRequest(BaseModel):
     ]
     scope: tuple[str, ...]
     use_gemma: bool = False
+    expand_keywords: bool = True
+    select_definitions: bool = True
     max_results: int = Field(default=10, ge=1, le=20)
 
     @field_validator("task")

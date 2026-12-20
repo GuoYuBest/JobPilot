@@ -31,6 +31,7 @@ from backend.config import (
     DevelopmentContextSettings,
     DevelopmentLogSettings,
     DevelopmentSettings,
+    GemmaStages,
     get_development_settings,
 )
 from workbench.agents import ROLE_PROMPTS, ROLE_REGISTRY, Role
@@ -628,6 +629,49 @@ def test_pathless_retrieval_reaches_original_roles_without_extra_turns(
         assert ("workbench/context/price.py:subtotal L1" in prompt) == (index != 1)
         assert ("仅影响当前判断时补查" in prompt) == (index != 1)
         assert "private-code" not in prompt
+
+
+@pytest.mark.parametrize("keys", ["abcdefghi", "h", "def", "gi"])
+def test_default_workbench_supplies_role_and_handoff_evidence(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, keys: str
+) -> None:
+    stages = GemmaStages.all_disabled().model_copy(update=dict.fromkeys(keys, True))
+    settings = get_development_settings().model_copy(
+        update={"standard_tools": True, "project_retrieval": "gemma_code", "gemma_stages": stages}
+    )
+    monkeypatch.setattr("backend.config._development", settings)
+    path = "workbench/context/price.py"
+    sources = {path: "def subtotal(): return 3\ndef checkout(): return subtotal()"}
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("开发完成", locations=[{**_LOCATION, "path": path, "symbol": "checkout"}]),
+        _PASSED,
+        _AUDIT,
+    )
+
+    def select(prompt: object, text: str, *args: object) -> str:
+        if "provided" in json.loads(text):
+            return '{"planning":[2],"development":[],"testing":[],"review":[]}'
+        return "[1]"
+
+    with (
+        patch("workbench.tools.retrieval_scope.load_sources", return_value=sources),
+        patch("workbench.models.gemma.extract_features", side_effect=AssertionError),
+        patch("workbench.models.query_features._invoke_gemma", side_effect=select) as model,
+        patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver,
+    ):
+        result = run_development("修改 subtotal 函数并验证", execute=True)
+    assert result.status == "routed"
+    prompts = [call.kwargs["prompt"].decode() for call in driver.call_args_list]
+    # 规划按角色选中，拆分不追加，开发空选，独测和审查共享已核实的交接补选。
+    assert ["def checkout(" in p for p in prompts] == [True, False, not stages.e, True, True]
+    calls = [json.loads(call.args[1]) for call in model.call_args_list]
+    assert sum("provided" in item for item in calls) == int(stages.e)
+    assert sum("task" in item and "provided" not in item for item in calls) == int(stages.f)
+    assert sum(item.get("kind") == "handoff" for item in calls) == 4 * int(stages.h)
 
 
 def test_first_read_plan_uses_only_current_visible_handoffs(

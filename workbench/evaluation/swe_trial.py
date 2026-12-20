@@ -325,15 +325,18 @@ def attempt(
         raise ValueError("实际策略仅支持独立的新工作台作答")
     if gemma_only:
         settings = get_development_settings()
+        stages = settings.gemma_stages
         if (
             not runtime_policy
             or task.id != "JP-001"
             or settings.agent_provider != "codex"
             or not settings.standard_tools
             or settings.project_retrieval != "gemma_code"
+            or not (stages.b and stages.d and stages.e and stages.f)
         ):
             raise ValueError(
-                "Gemma 独占定位仅限 JP-001 工作台实际策略、Codex 标准工具和 gemma_code"
+                "Gemma 独占定位仅限 JP-001 工作台实际策略、Codex 标准工具和 gemma_code，"
+                "须开启 B、D、E、F"
             )
     if fork and warm_fork:
         raise ValueError("分叉模式只能选择一种")

@@ -28,7 +28,12 @@ def filter_search_results(
 ) -> None:
     """最多替换本批中的一个列表项。不修改共享回执，重查仍走原沙箱校验。"""
     ranking = _scope.get()
-    if ranking is None or ranking.mode != "gemma_code" or _public_task.get() is not None:
+    if (
+        ranking is None
+        or ranking.mode != "gemma_code"
+        or not ranking.stages.c
+        or _public_task.get() is not None
+    ):
         return
 
     def skip(reason: SkipReason) -> None:

@@ -15,6 +15,7 @@ from .settings import (
     DevelopmentContextSettings,
     DevelopmentLogSettings,
     DevelopmentSettings,
+    GemmaStages,
     LlmSettings,
     LocalModels,
     LoggingSettings,
@@ -33,6 +34,7 @@ __all__ = [
     "DevelopmentContextSettings",
     "DevelopmentLogSettings",
     "DevelopmentSettings",
+    "GemmaStages",
     "LoggingSettings",
     "ModelPreferences",
     "ModelPreferencesConflictError",
@@ -58,7 +60,7 @@ def save_model_preferences(
     *,
     agent_provider: AgentProvider,
     assistant_model: str | None,
-    gemma_retrieval: bool,
+    gemma_stages: GemmaStages,
     revision: str,
 ) -> ModelPreferences:
     """只替换模型偏好快照，已开始的调用继续持有原配置。"""
@@ -67,12 +69,13 @@ def save_model_preferences(
         saved, config = write_model_preferences(
             agent_provider=agent_provider,
             assistant_model=assistant_model,
-            gemma_retrieval=gemma_retrieval,
+            gemma_stages=gemma_stages,
             revision=revision,
         )
         development = {
             "agent_provider": saved.agent_provider,
             "project_retrieval": config.development.project_retrieval,
+            "gemma_stages": config.development.gemma_stages,
         }
         default = {"default_model": config.assistance.default_model}
         if _development is not None:

@@ -67,6 +67,8 @@ class Conditions(_Record):
         keys = {"agent_provider", "timeout_seconds", "context"}
         if runtime:
             keys.update(("role_model", "intent_model", "reasoning"))
+            if settings.project_retrieval == "gemma_code":
+                keys.add("gemma_stages")
         raw = settings.model_dump_json(include=keys)
         return cls(
             policy="runtime" if runtime else "fixed",

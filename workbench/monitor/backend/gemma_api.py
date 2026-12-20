@@ -235,7 +235,7 @@ def read_gemma_dashboard(directory: Path, reports: Path) -> GemmaDashboard:
     preferences = read_model_preferences()
     return GemmaDashboard(
         generated_at=datetime.now(UTC),
-        enabled=preferences.gemma_retrieval and preferences.agent_provider == "codex",
+        enabled=preferences.gemma_stages.has_retrieval and preferences.agent_provider == "codex",
         model=preferences.retrieval_override or preferences.assistant_model,
         runtime=read_runtime(directory),
         offline=read_gemma_reports(reports),

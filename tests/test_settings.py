@@ -12,6 +12,7 @@ from backend.config import (
     DevelopmentContextSettings,
     DevelopmentLogSettings,
     DevelopmentSettings,
+    GemmaStages,
     Settings,
     get_development_settings,
     load_settings,
@@ -194,7 +195,7 @@ def test_model_preferences_persist_and_update_new_calls_only(
     switched = config.save_model_preferences(
         agent_provider="gemma",
         assistant_model=before.assistant_model,
-        gemma_retrieval=False,
+        gemma_stages=GemmaStages.all_disabled(),
         revision=before.revision,
     )
     assert config.get_settings() == load_settings(source)
@@ -203,7 +204,7 @@ def test_model_preferences_persist_and_update_new_calls_only(
     saved = config.save_model_preferences(
         agent_provider="gemma",
         assistant_model="demo:3b",
-        gemma_retrieval=False,
+        gemma_stages=GemmaStages.all_disabled(),
         revision=switched.revision,
     )
     assert saved == config.read_model_preferences()
@@ -220,14 +221,14 @@ def test_model_preferences_persist_and_update_new_calls_only(
         config.save_model_preferences(
             agent_provider="codex",
             assistant_model="demo:3b",
-            gemma_retrieval=False,
+            gemma_stages=GemmaStages.all_disabled(),
             revision=before.revision,
         )
     with patch.object(Path, "replace", side_effect=PermissionError), pytest.raises(PermissionError):
         config.save_model_preferences(
             agent_provider="codex",
             assistant_model="demo:3b",
-            gemma_retrieval=False,
+            gemma_stages=GemmaStages.all_disabled(),
             revision=saved.revision,
         )
     assert list(tmp_path.iterdir()) == [source]
@@ -252,7 +253,8 @@ def test_retrieval_choice_updates_only_new_development_snapshots(
     monkeypatch.setattr(config, "_development", None)
     monkeypatch.setattr(config, "_local_models", None)
     before = config.read_model_preferences()
-    assert not before.gemma_retrieval and before.retrieval_override == "gemma4:12b"
+    assert before.gemma_stages == GemmaStages.all_disabled()
+    assert before.retrieval_override == "gemma4:12b"
     original = get_development_settings()
     monkeypatch.setattr(config, "_active", load_settings(source))
 
@@ -260,7 +262,7 @@ def test_retrieval_choice_updates_only_new_development_snapshots(
         return config.save_model_preferences(
             agent_provider="codex",
             assistant_model="demo:3b",
-            gemma_retrieval=enabled,
+            gemma_stages=GemmaStages.all_enabled() if enabled else GemmaStages.all_disabled(),
             revision=revision,
         )
 
@@ -271,7 +273,8 @@ def test_retrieval_choice_updates_only_new_development_snapshots(
     enabled = save_choice(changed.revision, enabled=True)
     active = get_development_settings()
     assert active == original.model_copy(update={"project_retrieval": "gemma_code"})
-    assert enabled.gemma_retrieval and enabled == config.read_model_preferences()
+    assert enabled.gemma_stages == GemmaStages.all_enabled()
+    assert enabled == config.read_model_preferences()
     assert config.get_settings() == load_settings(source)
     assert active == config.get_settings().development
     assert config.get_assist_llm("retrieval").require_gemma() == "gemma4:12b"
@@ -284,12 +287,50 @@ def test_retrieval_choice_updates_only_new_development_snapshots(
     assert config.read_model_preferences() == enabled
     assert get_development_settings() is active
     disabled = save_choice(enabled.revision, enabled=False)
-    assert not disabled.gemma_retrieval and disabled == config.read_model_preferences()
+    assert disabled.gemma_stages == GemmaStages.all_disabled()
+    assert disabled == config.read_model_preferences()
     assert active.project_retrieval == "gemma_code"
     assert get_development_settings().project_retrieval == "static"
     assert config.get_settings() == load_settings(source)
     unchanged["development"]["project_retrieval"] = "static"
+    unchanged["development"]["gemma_stages"] = GemmaStages.all_disabled().model_dump()
     assert json.loads(source.read_bytes()) == unchanged
+
+
+def test_stage_snapshots_round_trip_independently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _write_settings(
+        tmp_path,
+        {
+            "development": {"project_retrieval": "gemma_code", "standard_tools": True},
+            "assistance": {"default_model": "gemma4:12b", "summary": "gemma4:1b"},
+        },
+    )
+    monkeypatch.setattr("backend.config.settings._DEFAULT_FILE", path)
+    monkeypatch.setattr(config, "_development", None)
+    monkeypatch.setattr(config, "_active", load_settings(path))
+    monkeypatch.setattr(config, "_local_models", None)
+    first = config.read_model_preferences()
+    assert first.summary_override == "gemma4:1b" and first.gemma_stages == GemmaStages.all_enabled()
+    current = first
+    for selected in ("ahi", "c", "i", "", "abcdefghi"):
+        flags = {key: key in selected for key in "abcdefghi"}
+        stages = GemmaStages.model_validate(flags)
+        old = config.get_development_settings()
+        current = config.save_model_preferences(
+            agent_provider="codex",
+            assistant_model=first.assistant_model,
+            gemma_stages=stages,
+            revision=current.revision,
+        )
+        assert current.gemma_stages == stages and old.gemma_stages != stages
+        assert current == config.read_model_preferences()
+        active = config.get_development_settings()
+        assert active == load_development_settings() == config.get_settings().development
+        assert active.gemma_stages == stages and active.standard_tools
+        assert active.project_retrieval == ("gemma_code" if selected else "static")
+        assert json.loads(path.read_bytes())["development"]["gemma_stages"] == flags
 
 
 def test_model_preferences_reject_unknown_provider_and_cloud() -> None:

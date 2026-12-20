@@ -474,6 +474,18 @@ def test_experiment_is_opt_in_and_archives_only_reasons(
         return SimpleNamespace(request_id="rid", intent="execution", roles=[], status="blocked")
 
     monkeypatch.setattr(swe_trial, "run_development", run)
+    original = settings
+    digest = trial_metrics.Conditions.capture("gemma_only", True).settings_digest
+    for field in ("b", "d", "e", "f"):
+        stages = original.gemma_stages.model_copy(update={field: False})
+        settings = original.model_copy(update={"gemma_stages": stages})
+        assert trial_metrics.Conditions.capture("gemma_only", True).settings_digest != digest
+        with pytest.raises(ValueError, match="须开启"):
+            swe_trial.attempt(
+                task, "base", "gpt-test", "platform", dest, runtime_policy=True, gemma_only=True
+            )
+        assert not dest.exists()
+    settings = original
     with pytest.raises(ValueError):
         swe_trial.attempt(task, "base", "gpt-test", "platform", dest, gemma_only=True)
     assert not dest.exists()

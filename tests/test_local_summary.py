@@ -13,7 +13,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from langchain_core.runnables.config import set_config_context
 
 from backend.config import DevelopmentContextSettings, DevelopmentLogSettings, DevelopmentSettings
-from backend.config.settings import LlmSettings
+from backend.config.settings import GemmaStages, LlmSettings
 from workbench.agents import Role
 from workbench.agents.role_agents import WORKBENCH_SCOPE
 from workbench.context.context_compression import ContextCompressionError, PreparedContext
@@ -253,7 +253,10 @@ def _workbench(role: Role | None = None) -> CodexChatModel:
     )
 
 
-def test_required_summary_keeps_current_material_and_source_selection(store: ContextStore) -> None:
+@pytest.mark.parametrize("tools", [True, False])
+def test_required_summary_keeps_current_material_and_source_selection(
+    store: ContextStore, tools: bool
+) -> None:
     messages = _short_messages(store)
     request_id = get_request_id()
     calls: list[str] = []
@@ -273,11 +276,13 @@ def test_required_summary_keeps_current_material_and_source_selection(store: Con
         patch("workbench.models.codex_model.build_source_context", return_value="private-源码"),
         patch("workbench.models.codex_model.CodexCall.invoke", return_value="答复") as cli,
     ):
-        baseline = _workbench()._prepare_input(
-            messages, prefix="", schema_text="", request_id=request_id
-        )
+        with use_gemma_material(True, GemmaStages.all_enabled().model_copy(update={"i": False})):
+            baseline = _workbench()._prepare_input(
+                messages, prefix="", schema_text="", request_id=request_id
+            )
         assert baseline.summary_id is None and not calls
-        with use_gemma_material(True):
+        stages = GemmaStages.all_disabled().model_copy(update={"i": True, "g": tools})
+        with use_gemma_material(True, stages):
             with set_config_context(
                 {"configurable": {"jobpilot_request_id": request_id}}
             ) as context:
@@ -300,7 +305,7 @@ def test_required_summary_keeps_current_material_and_source_selection(store: Con
             _CURRENT in prompt and "private-本轮任务材料" in prompt and "private-本轮澄清" in prompt
         )
     assert "private-源码" in cli.call_args.kwargs["prompt"]
-    assert "同参重读" in cli.call_args.kwargs["prompt"]
+    assert ("同参重读" in cli.call_args.kwargs["prompt"]) == tools
     summary = store.get_summary()
     assert summary and summary.model == _GEMMA.model
     assert store.messages_for_summary(summary.summary_id) == store.list_messages()[:2]

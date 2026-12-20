@@ -10,7 +10,7 @@ from unittest.mock import ANY, Mock, call, patch
 
 import pytest
 
-from backend.config import DevelopmentSettings
+from backend.config import DevelopmentSettings, GemmaStages
 from workbench.agents import Role
 from workbench.logger import request_context
 from workbench.logger.codex_events import CodexEvents
@@ -618,7 +618,14 @@ def test_search_delivery_rechecks_original_on_repeat_and_after_edit(name: str) -
         subprocess.run(["git", "add", "workbench"], cwd=root, check=True)
         with retrieval_session(task, "static"):
             assert _invoke_once(reader, name, args) == before
-        with retrieval_session(task, "gemma_code"):
+        with retrieval_session(
+            task, "gemma_code", GemmaStages.all_enabled().model_copy(update={"c": False})
+        ):
+            assert _invoke_once(reader, name, args) == before
+            select.assert_not_called()
+        with retrieval_session(
+            task, "gemma_code", GemmaStages.all_disabled().model_copy(update={"c": True})
+        ):
             for role in (Role.TEST_ENGINEER, Role.CODE_REVIEWER):
                 assert _invoke_once(_reader(root, role, evaluation=False), name, args) == before
             assert _invoke_once(_reader(root, Role.PROJECT_MANAGER), name, args) == before

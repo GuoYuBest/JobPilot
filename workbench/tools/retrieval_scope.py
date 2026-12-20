@@ -11,9 +11,10 @@ from pathlib import Path
 from time import perf_counter
 
 from workbench.agents.role_prompts import Role
-from workbench.logger import log_event
+from workbench.logger import get_request_id, log_event
 from workbench.logger.retrieval_metrics import SkipReason, record_skip
 from workbench.models.gemma import GemmaSession
+from workbench.models.material_selection import material_stages
 from workbench.retrieval import CodeRetriever, Match, RetrievalRequest, RetrievalResult
 from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.code_search import _SOURCE as _ROLE_SOURCE
@@ -264,6 +265,7 @@ class SourceEvidence:
     excerpts: tuple[Symbol, ...] = ()
     extra_case: Symbol | None = None
     snapshots: dict[str, str] = field(default_factory=dict, repr=False)
+    has_role_selection: bool = False
 
     def render(self) -> str:
         return "\n".join((self.summary, *self.rows.values()))
@@ -320,6 +322,113 @@ def _describe(
     return SourceEvidence(summary, rows)
 
 
+@dataclass
+class RoleSelection:
+    """仅在当前请求、当前源码指纹内共享角色编号。每次只处理本角色看得到的缺口。"""
+
+    cards: list[tuple[str, Symbol]]
+    choices: dict[Role, tuple[str, ...]] = field(default_factory=dict)
+    supplements: dict[tuple[str, ...], tuple[str, ...]] = field(default_factory=dict)
+    has_failed: bool = False
+
+    def _choose_roles(
+        self, task: str, static_pool: Callable[[], set[str]]
+    ) -> dict[Role, tuple[str, ...]]:
+        from workbench.context.code_map import select_related_evidence, select_role_evidence
+
+        stages = material_stages()
+        if not stages.e:
+            shared = select_related_evidence(task, self.cards)
+            return dict.fromkeys(Role, shared)
+        cards = self.cards
+        if not stages.d:
+            # 只开 E 时不得让模型扩展静态选材。保留前端仅有坐标的候选。
+            allowed = static_pool()
+            cards = [(kind, s) for kind, s in cards if kind == "definition" or s.name in allowed]
+        choices = select_role_evidence(task, cards)
+        return {
+            role: tuple(cards[i - 1][1].name for i in indexes) for role, indexes in choices.items()
+        }
+
+    def select(
+        self,
+        task: str,
+        role: Role,
+        preferred: frozenset[str],
+        verify: Callable[[], None],
+        static_pool: Callable[[], set[str]],
+        baseline: tuple[str, ...],
+    ) -> tuple[Symbol, ...] | None:
+        from workbench.context.code_map import select_handoff_evidence
+        from workbench.context.role_evidence import _guard_selection
+        from workbench.workflow.intent.task_state import (
+            TaskPersistenceError,
+            UnconfirmedResultError,
+        )
+
+        stages = material_stages()
+        if self.has_failed or not (stages.d or stages.e or (stages.f and preferred)):
+            return None
+        request_id = get_request_id()
+        _guard_selection(request_id)
+        primary = [s.name for kind, s in self.cards if kind == "definition"]
+        symbols = {s.name: s for _, s in self.cards}
+        try:
+            if (stages.d or stages.e) and not self.choices:
+                choices = self._choose_roles(task, static_pool)
+                _guard_selection(request_id)
+                verify()
+                self.choices = choices
+            chosen = self.choices.get(role, baseline)
+            if stages.d and not stages.e:
+                # 只对共享关联应用角色顺序，避免再次静态筛选丢掉同文件依赖和交接补选。
+                kinds = {item.name: kind for kind, item in self.cards}
+                priority = {kind: i for i, kind in enumerate(_ROLE_ORDER[role])}
+                priority["member"] = priority["reference"]
+                if role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER):
+                    priority.update(dependency=0, base=0)
+                chosen = tuple(
+                    sorted(chosen, key=lambda name: priority.get(kinds[name], len(priority)))
+                )
+            pending = preferred.difference(primary, chosen)
+            missing = [s for _, s in self.cards if s.name in pending][:8]
+            if not self.choices and not missing:
+                return ()
+            key = tuple(s.name for s in missing)
+            if stages.f and missing and key not in self.supplements:
+                supplement = select_handoff_evidence(task, missing)
+                _guard_selection(request_id)
+                verify()
+                self.supplements[key] = supplement
+        except (TaskPersistenceError, UnconfirmedResultError):
+            raise
+        except (ValueError, RuntimeError):
+            self.has_failed = True
+            _guard_selection(request_id)
+            verify()
+            log_event(
+                "retrieval.code_failed", "本机角色选材失败，保留静态线索", level=logging.WARNING
+            )
+            return None
+        extra = self.supplements.get(key, ()) if stages.f else key
+        if not self.choices and not extra:
+            return ()
+        order = dict.fromkeys((*primary, *extra, *chosen))
+        return tuple(symbols[name] for name in order if name in symbols)
+
+
+def _attach_excerpts(
+    evidence: SourceEvidence, snippets: list[Symbol], sources: dict[str, str], role: Role
+) -> None:
+    # 只从本轮复核后的内容按 Python 行号截取，不使用前一角色的正文。
+    lines: dict[str, list[str]] = {}
+    evidence.excerpts = tuple(_with_source(item, lines, sources) for item in snippets[:3])
+    if role in (Role.TEST_ENGINEER, Role.CODE_REVIEWER):
+        evidence.snapshots = {
+            path: sha256("\n".join(rows).encode()).hexdigest() for path, rows in lines.items()
+        }
+
+
 def _prepare_evidence(
     result: RetrievalResult,
     symbols: dict[str, Symbol],
@@ -327,9 +436,70 @@ def _prepare_evidence(
     budget: int,
     role: Role,
     preferred: frozenset[str],
+    selection: RoleSelection | None,
+    *,
+    task: str,
+    root: Path,
+    stamp: bytes,
 ) -> SourceEvidence:
     if result.status not in ("found", "partial"):
         return _describe(result, budget, role)
+    limit = min(budget, 700 if role is Role.PROJECT_MANAGER else 400)
+    if selection is not None:
+
+        def verify() -> None:
+            with source_scope():
+                if _fingerprint(root, load_sources(root)) != stamp:
+                    raise ToolError("snapshot_changed")
+
+        def static_pool() -> set[str]:
+            allowed = {m.name for m in result.matches if m.name not in symbols}
+            for current in Role:
+                evidence = _static_evidence(result, symbols, sources, budget, current, frozenset())
+                allowed.update(s.name for s in evidence.excerpts)
+                if evidence.extra_case:
+                    allowed.add(evidence.extra_case.name)
+            return allowed
+
+        stages = material_stages()
+        original = None
+        baseline: tuple[str, ...] = ()
+        if not (stages.d or stages.e) and preferred:
+            original = _static_evidence(result, symbols, sources, budget, role, frozenset())
+            baseline = tuple(s.name for s in original.excerpts)
+            if original.extra_case:
+                baseline += (original.extra_case.name,)
+            baseline += tuple(m.name for m in original.rows if m.name not in symbols)
+        picks = selection.select(task, role, preferred, verify, static_pool, baseline)
+        if original is not None and picks == ():
+            # 仅补交接时，无缺口或明确空选都保留原材料，不再按交接位置重新排序。
+            original.has_role_selection = True
+            return original
+        if picks is not None:
+            # 未入选的交接位置不补回。TypeScript 和推断出的路由仅展示核准坐标。
+            keys = {s.name for s in picks}
+            visible = replace(result, matches=tuple(m for m in result.matches if m.name in keys))
+            notice = "已按角色选材，非完整清单。"
+            evidence = _describe(visible, limit - len(notice), role, picks)
+            snippets = [symbols[s.name] for s in picks if s.name in symbols]
+            _attach_excerpts(evidence, snippets, sources, role)
+            if original is not None:
+                evidence.extra_case = original.extra_case
+            evidence.has_role_selection = True
+            evidence.summary += notice
+            return evidence
+    return _static_evidence(result, symbols, sources, budget, role, preferred)
+
+
+def _static_evidence(
+    result: RetrievalResult,
+    symbols: dict[str, Symbol],
+    sources: dict[str, str],
+    budget: int,
+    role: Role,
+    preferred: frozenset[str],
+) -> SourceEvidence:
+    limit = min(budget, 700 if role is Role.PROJECT_MANAGER else 400)
     order = _ROLE_ORDER[role]
     priorities = {relation: index for index, relation in enumerate(order)}
     # 审查同时查看直接构造与读写目标的成员操作。仅凭类型标注的引用不提升。
@@ -417,16 +587,8 @@ def _prepare_evidence(
         for item in ordered:
             if not any(_overlap(item, other) for other in snippets):
                 snippets.append(item)
-    # 只从本轮复核后的内容按 Python 行号截取，不重跑 AST 或使用前一角色的正文。
-    lines: dict[str, list[str]] = {}
-    limit = 700 if role is Role.PROJECT_MANAGER else 400
-    evidence = _describe(result, min(limit, budget), role, tuple(snippets[:3]))
-    evidence.excerpts = tuple(_with_source(item, lines, sources) for item in snippets[:3])
-    if role in (Role.TEST_ENGINEER, Role.CODE_REVIEWER):
-        # 与工具 read_text 的换行归一化一致，直接复用本轮已核准的文件内容。
-        evidence.snapshots = {
-            path: sha256("\n".join(rows).encode()).hexdigest() for path, rows in lines.items()
-        }
+    evidence = _describe(result, limit, role, tuple(snippets[:3]))
+    _attach_excerpts(evidence, snippets, sources, role)
     # 三个主位置已占满时，只补充能看到断言的直接调用用例。仅调用不增加行为线索。
     if (
         is_development
@@ -439,7 +601,7 @@ def _prepare_evidence(
             case = symbols.get(match.name)
             if not case or not is_test_case(case) or primary.name not in case.calls:
                 continue
-            candidate = _with_source(case, lines, sources)
+            candidate = _with_source(case, {}, sources)
             if re.search(r"\bassert\b|\.assert[A-Z]\w*\(|\bpytest\.raises\(", candidate.code):
                 evidence.extra_case = candidate
                 break
@@ -461,6 +623,12 @@ def discover_code(
     preferred: frozenset[str] = frozenset(),
 ) -> SourceEvidence:
     """仅由已受监测的标准工具角色调用。复用定位和定义前重新核对可读清单与内容。"""
+    from workbench.workflow.intent.task_state import (
+        MonitoringInterruptedError,
+        TaskPersistenceError,
+        UnconfirmedResultError,
+    )
+
     ranking = _scope.get()
     if (
         ranking is None
@@ -469,7 +637,8 @@ def discover_code(
         or phase not in ("document", "task", "test", "review", "repair")
     ):
         return SourceEvidence()
-    enabled = ranking.mode == "gemma_code" and _public_task.get() is None
+    assisted = ranking.mode == "gemma_code" and _public_task.get() is None
+    enabled = assisted and (ranking.stages.a or ranking.stages.b)
     query = resolve_discovery_query(root, ranking.text)
     if query is None:
         if enabled:
@@ -500,7 +669,18 @@ def discover_code(
             previous = ranking.discovery
             if previous and previous[0] == stamp:
                 skip = "index_reuse" if enabled else None
-                return _prepare_evidence(previous[1], previous[2], sources, budget, role, preferred)
+                return _prepare_evidence(
+                    previous[1],
+                    previous[2],
+                    sources,
+                    budget,
+                    role,
+                    preferred,
+                    ranking.role_selection,
+                    task=task,
+                    root=root,
+                    stamp=stamp,
+                )
             first = ranking.candidate_sources
             if enabled:
                 # 仅比较题面点名且经清单核准的文件。缺文件、换副本或编码变化保守走静态。
@@ -525,6 +705,8 @@ def discover_code(
                 task=task,
                 scope=tuple(sources),
                 use_gemma=enabled and skip is None,
+                expand_keywords=ranking.stages.a,
+                select_definitions=ranking.stages.b,
             )
             if request.use_gemma:
                 # 异常或快照失效时不重试。仅确认未调用且快照稳定后才可交给点名定位。
@@ -540,10 +722,29 @@ def discover_code(
             symbols = retriever.python_locations(result)
             if _fingerprint(root, load_sources(root)) != stamp:
                 raise ToolError("snapshot_changed")
-            evidence = _prepare_evidence(result, symbols, sources, budget, role, preferred)
+            ranking.role_selection = None
+            stages = material_stages()
+            if assisted and (stages.d or stages.e or stages.f):
+                cards = retriever.role_candidates(result, symbols)
+                if any(kind != "definition" for kind, _ in cards):
+                    ranking.role_selection = RoleSelection(cards)
             ranking.discovery = stamp, result, symbols
+            evidence = _prepare_evidence(
+                result,
+                symbols,
+                sources,
+                budget,
+                role,
+                preferred,
+                ranking.role_selection,
+                task=task,
+                root=root,
+                stamp=stamp,
+            )
             if request.use_gemma and not result.model_calls and result.status != "failed":
                 ranking.has_used_candidates = False
+        except (MonitoringInterruptedError, TaskPersistenceError, UnconfirmedResultError):
+            raise
         except (OSError, ToolError, ValueError, RuntimeError, SyntaxError, OverflowError):
             if enabled and skip is None and (session is None or not session.calls):
                 skip = "index_unavailable"
@@ -577,9 +778,9 @@ def discover_code(
         elif not result.matches:
             log_event("retrieval.no_match", "预检索未定位，需角色补查", elapsed_ms=elapsed)
         else:
-            assisted = result.model_calls and not result.model_failures
+            has_location = result.model_calls > 0 and not result.model_failures
             log_event(
-                "retrieval.code_selected" if assisted else "retrieval.static",
+                "retrieval.code_selected" if has_location else "retrieval.static",
                 "已提供代码坐标",
                 elapsed_ms=elapsed,
             )

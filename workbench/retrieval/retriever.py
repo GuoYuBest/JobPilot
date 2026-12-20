@@ -53,6 +53,38 @@ class CodeRetriever:
         # 依赖按源文件内定义次序选择，避免集合的迭代顺序影响角色输入。
         return {key: replace(item, code="", card="") for key, item in local.items() if key in keys}
 
+    def role_candidates(
+        self, result: RetrievalResult, locations: dict[str, Symbol]
+    ) -> list[tuple[str, Symbol]]:
+        """仅为已命中的坐标和主定义的同文件依赖保留签名卡，不缓存正文或文档。"""
+        if result.status not in ("found", "partial") or result.searched != self._searched:
+            return []
+        pool: dict[str, str] = {}
+        for match in result.matches:
+            item = self._index.symbols.get(match.name)
+            if not item or (item.start, item.end) != (match.line, match.end):
+                continue
+            if item.name in self._index.duplicates or len(item.name) > 150:
+                continue
+            pool[item.name] = match.relation
+        targets = {key for key, kind in pool.items() if kind == "definition"}
+        if not targets:
+            return []
+        bases = {base for key in targets for base in self._index.direct_bases.get(key, ())}
+        for key in locations:
+            if key not in pool and len(key) <= 150 and key not in self._index.duplicates:
+                pool[key] = "base" if key in bases else "dependency"
+        cards = []
+        for key, kind in pool.items():
+            item = self._index.symbols[key]
+            if kind == "reference" and any(owner in targets for owner, _ in item.member_lines):
+                kind = "member"
+            signature = item.card.removeprefix(key).strip().partition(" ")[0]
+            cards.append((kind, replace(item, code="", card=f"{key} {signature}")))
+            if len(cards) == 16:
+                break
+        return cards
+
     def retrieve(
         self,
         request: RetrievalRequest,
@@ -93,6 +125,7 @@ class CodeRetriever:
                 if (
                     ambiguous
                     and request.use_gemma
+                    and request.select_definitions
                     and not session.calls
                     and not missing
                     and all(
@@ -221,6 +254,7 @@ class CodeRetriever:
         pool, ambiguous = original
         if (
             request.use_gemma
+            and request.select_definitions
             and self._allow_file_expansion
             and (merged := self._file_candidates(task, pool, ambiguous))
         ):
@@ -235,11 +269,13 @@ class CodeRetriever:
         ):
             return original
         try:
-            terms = session.keywords(task)
+            terms = session.keywords(task) if request.expand_keywords else ()
             if terms:
                 pool, ambiguous = search(self._index, task, terms)
                 if ambiguous or len(pool) < 2:
                     return pool, ambiguous
+            if not request.select_definitions:
+                return pool, ambiguous
             return select_definitions(session, task, pool), False
         except (ValueError, RuntimeError):
             return original

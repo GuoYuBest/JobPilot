@@ -14,11 +14,13 @@ from typing import TYPE_CHECKING
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
+from backend.config.settings import GemmaStages
 from workbench.logger import log_event
 from workbench.models.query_features import extract_features
 
 if TYPE_CHECKING:
     from workbench.retrieval.models import RetrievalResult
+    from workbench.tools.retrieval_scope import RoleSelection
 
     from .code_index import Symbol
     from .semantic_rank import SemanticRanker
@@ -95,9 +97,12 @@ class _SourceSnapshot:
 
 
 class _Ranking:
-    def __init__(self, text: str, mode: str, stack: ExitStack) -> None:
+    def __init__(
+        self, text: str, mode: str, stack: ExitStack, stages: GemmaStages | None = None
+    ) -> None:
         self.text = text
         self.mode = mode
+        self.stages = stages or GemmaStages.all_enabled()
         self.stack = stack
         self.lock = Lock()
         self.features: tuple[str, ...] | None = None
@@ -115,6 +120,7 @@ class _Ranking:
         self.has_filtered_search = False
         self.code_selection: tuple[str, ...] = ()
         self.discovery: tuple[bytes, RetrievalResult, dict[str, Symbol]] | None = None
+        self.role_selection: RoleSelection | None = None
         self.cache: dict[bytes, frozenset[int]] = {}
 
     def _features(self) -> tuple[str, ...]:
@@ -225,10 +231,10 @@ class _Ranking:
 
 
 @contextmanager
-def retrieval_session(text: str, mode: str) -> Iterator[None]:
+def retrieval_session(text: str, mode: str, stages: GemmaStages | None = None) -> Iterator[None]:
     """生命周期限定在一次调度内。未启用时沿用原有标题规则。"""
     with ExitStack() as stack:
-        token = _scope.set(None if mode == "rules" else _Ranking(text, mode, stack))
+        token = _scope.set(None if mode == "rules" else _Ranking(text, mode, stack, stages))
         try:
             yield
         finally:

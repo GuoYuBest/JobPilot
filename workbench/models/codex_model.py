@@ -60,7 +60,7 @@ from .codex_workspace import (
 )
 from .fork_warmup import run_code_map, warm_workbench
 from .local_summary import open_local_summary
-from .material_selection import gemma_required
+from .material_selection import material_stages
 from .role_contract import REPORT_FINISH, build_role_contract
 from .role_reads import read_changes
 from .swe_driver import (
@@ -242,7 +242,7 @@ class CodexChatModel(BaseChatModel):
             summary_id = None
         else:
             with ExitStack() as resources:
-                is_forced = gemma_required()
+                is_forced = material_stages().i
                 local = is_forced or context.summary_provider == "local"
                 summarizer = (
                     resources.enter_context(
@@ -297,7 +297,7 @@ class CodexChatModel(BaseChatModel):
             and (
                 role is not None
                 or granted is not None
-                or gemma_required()
+                or material_stages().i
                 or not self.settings.context.enabled
                 or self.cache is not False
             )
@@ -413,7 +413,7 @@ class CodexChatModel(BaseChatModel):
                 if evidence
                 else _STANDARD_READ + (_WARM_READ_USAGE if warm else _READ_USAGE) + _READ_GUARD
             )
-            if gemma_required():
+            if material_stages().g:
                 common += (
                     "Gemma 省略且无编号时，按提示同参重读当前原文，不能用缺失内容作为核验依据。"
                 )
@@ -461,7 +461,7 @@ class CodexChatModel(BaseChatModel):
             prompt, summary_id = prepared.prompt, prepared.summary_id
             metadata["estimated_input_tokens"] = prepared.tokens
             if summary_id is not None:
-                if gemma_required():
+                if material_stages().i:
                     messages = list(prepared.messages)
                 usage = ContextUsage(
                     request_id=request_id,
@@ -512,7 +512,7 @@ class CodexChatModel(BaseChatModel):
             on_sources_fitted = partial(sample.start_context, role, coverage)
         if (
             standard_tools
-            and (summary_id is None or gemma_required())
+            and (summary_id is None or material_stages().i)
             and original_system is not None
             and (not evidence or require_sources)
         ):

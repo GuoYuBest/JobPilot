@@ -65,6 +65,20 @@ def _build_evidence_cards(task: str, symbols: list[Symbol]) -> list[str]:
     return build_candidate_cards(symbols)
 
 
+def select_related_evidence(task: str, candidates: list[tuple[str, Symbol]]) -> tuple[str, ...]:
+    """只开关联选取时，共用一组补充位置，由宿主按角色排序。"""
+    pool = [(kind, item) for kind, item in candidates if kind != "definition"][:8]
+    if not pool:
+        return ()
+    primary = [item.name for kind, item in candidates if kind == "definition"]
+    cards = _build_evidence_cards(task, [item for _, item in pool])
+    ids = select_candidates(
+        task,
+        [f"{card} {kind} 关联目标{primary}" for (kind, _), card in zip(pool, cards, strict=True)],
+    )
+    return tuple(pool[i - 1][1].name for i in ids)
+
+
 def select_handoff_evidence(
     task: str, candidates: list[Symbol], *, record_tokens: Callable[[int], None] | None = None
 ) -> tuple[str, ...]:

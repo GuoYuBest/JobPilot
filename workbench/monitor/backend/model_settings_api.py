@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from backend.config import (
     AgentProvider,
+    GemmaStages,
     ModelPreferences,
     ModelPreferencesConflictError,
     get_local_llm,
@@ -30,7 +31,7 @@ class _Selection(BaseModel):
 
     agent_provider: AgentProvider
     assistant_model: LocalModel | None
-    gemma_retrieval: bool
+    gemma_stages: GemmaStages
     revision: str = Field(pattern="^[0-9a-f]{64}$")
 
 
@@ -49,6 +50,21 @@ async def _read_selection(request: Request) -> _Selection:
     )
 
 
+def _changed_models(current: ModelPreferences, selection: _Selection) -> set[str | None]:
+    """只核实新勾选项及仍勾选但有效型号变化的项，允许离线减少选择。"""
+    models = set()
+    for stage, enabled in selection.gemma_stages:
+        if not enabled:
+            continue
+        override = current.summary_override if stage == "i" else current.retrieval_override
+        model = override or selection.assistant_model
+        if not getattr(current.gemma_stages, stage) or model != (
+            override or current.assistant_model
+        ):
+            models.add(model)
+    return models
+
+
 def _resolve_settings(selection: _Selection | None = None) -> _ModelSettings:
     started = monotonic()
     try:
@@ -61,41 +77,36 @@ def _resolve_settings(selection: _Selection | None = None) -> _ModelSettings:
         except LlmUnavailableError:
             models = []
             is_available = False
-        settings = _ModelSettings(
-            **current.model_dump(), models=models, ollama_available=is_available
-        )
+        settings = _ModelSettings(**dict(current), models=models, ollama_available=is_available)
         if selection is None:
             return settings
         is_new_assistant = selection.assistant_model != current.assistant_model
         is_new_gemma = selection.agent_provider == "gemma" and current.agent_provider != "gemma"
-        is_new_retrieval = selection.gemma_retrieval and (
-            not current.gemma_retrieval or (is_new_assistant and current.retrieval_override is None)
-        )
+        changed_models = _changed_models(current, selection)
         if is_new_assistant and selection.assistant_model is None:
             raise HTTPException(422, "请选择本机辅助模型。")
-        if not is_available and (is_new_assistant or is_new_gemma or is_new_retrieval):
+        if not is_available and (is_new_assistant or is_new_gemma or changed_models):
             raise HTTPException(503, "无法核实本机模型清单，请检查 Ollama。")
         if is_new_assistant and selection.assistant_model not in models:
             raise HTTPException(422, "所选辅助模型不在本机对话模型清单中。")
         if is_new_gemma and current.gemma_model not in models:
             raise HTTPException(422, "配置的 Gemma 不在本机对话模型清单中。")
-        if is_new_retrieval:
-            retrieval = current.retrieval_override or selection.assistant_model
+        for model in changed_models:
             try:
-                get_local_llm().model_copy(update={"model": retrieval}).require_gemma()
+                get_local_llm().model_copy(update={"model": model}).require_gemma()
             except ValueError:
-                raise HTTPException(422, "辅助代码检索需要本机 Gemma 模型。") from None
-            if retrieval not in models:
-                raise HTTPException(422, "代码检索使用的 Gemma 不在本机对话模型清单中。")
+                raise HTTPException(422, "所选辅助环节需要本机 Gemma 模型。") from None
+            if model not in models:
+                raise HTTPException(422, "辅助环节使用的 Gemma 不在本机对话模型清单中。")
         if monotonic() - started >= 10:
             raise HTTPException(503, "核对设置超时，未保存。请刷新后重试。")
         saved = save_model_preferences(
             agent_provider=selection.agent_provider,
             assistant_model=selection.assistant_model,
-            gemma_retrieval=selection.gemma_retrieval,
+            gemma_stages=selection.gemma_stages,
             revision=selection.revision,
         )
-        return settings.model_copy(update=saved.model_dump())
+        return settings.model_copy(update=dict(saved))
     except ModelPreferencesConflictError:
         raise HTTPException(409, _CONFLICT) from None
     except (OSError, ValueError) as error:

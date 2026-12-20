@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from backend.config import DevelopmentLogSettings
+from backend.config import DevelopmentLogSettings, GemmaStages, ModelPreferences
 from workbench.evaluation.evidence_report import case_ids
 from workbench.logger import configure_llm_logging, request_context, shutdown_llm_logging
 from workbench.logger.retrieval_metrics import measure_retrieval, record_skip
@@ -33,6 +33,29 @@ def _line(event: str, request: str = "a", **values: object) -> str:
         )
         + "\n"
     )
+
+
+def test_dashboard_only_reports_codex_retrieval_stages(tmp_path: Path) -> None:
+    with (
+        patch("workbench.monitor.backend.gemma_api.read_model_preferences") as read,
+        TestClient(create_app(tmp_path), base_url=_URL, headers=_HEADERS) as client,
+    ):
+        for stage in "abcdefghi":
+            prefs = ModelPreferences(
+                agent_provider="codex",
+                assistant_model="gemma4:12b",
+                gemma_model=None,
+                gemma_stages=GemmaStages.all_disabled().model_copy(update={stage: True}),
+                retrieval_override=None,
+                summary_override=None,
+                revision="a" * 64,
+            )
+            read.return_value = prefs
+            assert client.get("/api/gemma").json()["enabled"] == (stage in "abcdef")
+        read.return_value = prefs.model_copy(
+            update={"agent_provider": "gemma", "gemma_stages": GemmaStages.all_enabled()}
+        )
+        assert client.get("/api/gemma").json()["enabled"] is False
 
 
 def test_gemma_attempts_preserve_existing_usage_and_hide_content(tmp_path: Path) -> None:

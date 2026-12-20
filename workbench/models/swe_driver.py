@@ -685,7 +685,7 @@ class _Session:
         if (
             not self.can_select_material
             or name not in material_delivery.KINDS
-            or not material_selection.gemma_required()
+            or not material_selection.material_stages().g
             or self.active_calls[key] in self._abridged
         ):
             return reply
@@ -738,7 +738,7 @@ class _Session:
         if self.can_filter_search and isinstance(self.events.role, Role):
             originals: tuple[_Object, ...] = tuple(results)
             # 混合搜读一旦省略任一段，同参重查两段都取当前完整结果。
-            is_selecting = self.can_select_material and material_selection.gemma_required()
+            is_selecting = self.can_select_material and material_selection.material_stages().g
             if is_selecting and self._abridged:
                 eligible = [i for i, call in enumerate(calls) if call not in self._abridged]
                 subset = [results[i] for i in eligible]

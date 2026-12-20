@@ -243,6 +243,32 @@ class ReasoningSettings(_Section):
     xhigh: CodexModel | None = None
 
 
+class GemmaStages(_Section):
+    """工作台 A–I 的独立选择。显式配置必须提供全部九项。"""
+
+    a: StrictBool
+    b: StrictBool
+    c: StrictBool
+    d: StrictBool
+    e: StrictBool
+    f: StrictBool
+    g: StrictBool
+    h: StrictBool
+    i: StrictBool
+
+    @classmethod
+    def all_enabled(cls) -> Self:
+        return cls.model_validate(dict.fromkeys(cls.model_fields, True))
+
+    @classmethod
+    def all_disabled(cls) -> Self:
+        return cls.model_validate(dict.fromkeys(cls.model_fields, False))
+
+    @property
+    def has_retrieval(self) -> bool:
+        return any((self.a, self.b, self.c, self.d, self.e, self.f))
+
+
 class DevelopmentSettings(_Section):
     """开发工具专用配置。空模型标识由本机 Codex 决定。"""
 
@@ -253,6 +279,7 @@ class DevelopmentSettings(_Section):
     project_retrieval: Literal["rules", "static", "gemma_code", "gemma", "hybrid", "rerank"] = (
         "rules"
     )
+    gemma_stages: GemmaStages = Field(default_factory=GemmaStages.all_enabled)
     standard_tools: StrictBool = False
     codex_executable: str = "codex"
     intent_model: CodexModel | None = None

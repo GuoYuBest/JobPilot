@@ -2,7 +2,10 @@ import { useEffect, useRef, useState } from 'react'
 import {
   Circle, CircleAlert, CircleCheck, CircleCheckBig, Cpu, LoaderCircle, RefreshCw, Save, Terminal,
 } from 'lucide-react'
-import { isGemmaModel, readSettings, saveSettings, type ModelChoice, type Settings } from './model-settings'
+import {
+  isGemmaModel, readSettings, sameStages, saveSettings, stageKeys,
+  type ModelChoice, type Settings, type StageKey,
+} from './model-settings'
 import { useTaskRead } from './use-task-read'
 import './model-settings.css'
 
@@ -12,24 +15,87 @@ function gemmaUnavailable(config: Settings, name: string | null) {
   return config.models.includes(name) ? '' : '未找到本机模型'
 }
 
-function retrievalWarning(config: Settings, choice: ModelChoice) {
-  const model = config.retrieval_override ?? choice.assistant_model
-  if (!isGemmaModel(model)) return config.retrieval_override
-    ? '请将单独指定的检索模型设为本机 Gemma。'
-    : '如需启用，请在上方选择本机 Gemma 作为辅助模型。'
-  const warning = gemmaUnavailable(config, model)
-  return warning ? warning + '，请检查 Ollama 和检索模型后刷新设置。' : ''
+const stages: Record<StageKey, [string, string]> = {
+  a: ['需求语义检索', '从需求中提取并扩展检索词'],
+  b: ['代码精准定位', '定位目标函数、类或接口'],
+  c: ['搜索结果精简', '筛选较长的多文件搜索结果'],
+  d: ['关联代码选取', '选取调用方、依赖和相关测试'],
+  e: ['多角色选材', '按各角色的职责选择代码证据'],
+  f: ['交接补全', '从候选中补选交接遗漏的证据'],
+  g: ['工具结果精简', '精简补读、差异和成功测试回执'],
+  h: ['角色交接压缩', '精简角色间传递的技术说明'],
+  i: ['历史上下文压缩', '为可追溯的历史对话生成摘要'],
 }
 
-function ModelOptions({ config, choice, disabled, onChange }: {
+function canEnable(config: Settings, choice: ModelChoice, key: StageKey) {
+  const override = key === 'i' ? config.summary_override : config.retrieval_override
+  const model = override ?? choice.assistant_model
+  if (config.gemma_stages[key] && model === (override ?? config.assistant_model)) return true
+  return !gemmaUnavailable(config, model)
+}
+
+type OptionsProps = {
   config: Settings
   choice: ModelChoice
   disabled: boolean
   onChange: (choice: ModelChoice) => void
-}) {
+}
+
+function StageOptions({ config, choice, disabled, onChange }: OptionsProps) {
+  const selected = choice.gemma_stages
+  const count = stageKeys.filter(key => selected[key]).length
+  const canSelectAll = stageKeys.every(key => canEnable(config, choice, key))
+  const retrieval = config.retrieval_override ?? choice.assistant_model
+  const summary = config.summary_override ?? choice.assistant_model
+  const groups = retrieval === summary ? [['A–I', retrieval]] : [['A–H', retrieval], ['I', summary]]
+
+  function setAll(checked: boolean) {
+    const next = { ...selected }
+    for (const key of stageKeys) next[key] = checked
+    onChange({ ...choice, gemma_stages: next })
+  }
+
+  return <section aria-labelledby="stage-label">
+    <div className="summary">
+      <h2 id="stage-label">Gemma 辅助环节</h2>
+      <div className="stage-actions">
+        <span aria-live="polite">已选 {count} / {stageKeys.length}</span>
+        <button type="button" disabled={disabled || !canSelectAll || count === stageKeys.length}
+          onClick={() => setAll(true)}>全选</button>
+        <button type="button" disabled={disabled || !count} onClick={() => setAll(false)}>全不选</button>
+      </div>
+    </div>
+    <p>Codex 工作台按需使用本机 Gemma 处理勾选的环节，未勾选的环节沿用默认流程。</p>
+    <div className="stage-grid">
+      {stageKeys.map(key => {
+        const [title, description] = stages[key]
+        return <label key={key}>
+          <input type="checkbox" checked={selected[key]} name={key}
+            aria-label={key.toUpperCase() + ' ' + title} aria-describedby={'stage-' + key}
+            disabled={disabled || (!selected[key] && !canEnable(config, choice, key))}
+            onChange={event => onChange({ ...choice, gemma_stages: { ...selected, [key]: event.currentTarget.checked } })} />
+          <span>
+            <strong><b>{key.toUpperCase()}</b>{title}</strong>
+            <small id={'stage-' + key}>{description}</small>
+          </span>
+        </label>
+      })}
+    </div>
+    <div className="stage-models">
+      {groups.map(([range, model]) => {
+        const warning = gemmaUnavailable(config, model)
+        return <span key={range}>{range} · <code>{model ?? '未设置'}</code>
+          {warning && <span className="model-warning">（{warning}）</span>}
+        </span>
+      })}
+      <span>G–I 调用失败时停止处理。</span>
+    </div>
+    {!canSelectAll && <p className="model-warning">如需启用不可用的环节，请检查本机 Gemma 型号和 Ollama 连接。也可取消勾选。</p>}
+  </section>
+}
+
+function ModelOptions({ config, choice, disabled, onChange }: OptionsProps) {
   const unavailable = gemmaUnavailable(config, config.gemma_model)
-  const retrievalModel = config.retrieval_override ?? choice.assistant_model
-  const warning = retrievalWarning(config, choice)
   const models = config.ollama_available ? config.models : []
   const current = config.assistant_model
   const missing = current && !models.includes(current)
@@ -83,22 +149,8 @@ function ModelOptions({ config, choice, disabled, onChange }: {
             : missing ? '当前辅助模型不在本机列表中。' : '请在本机安装可对话的模型后刷新。'}
           可保留原辅助模型。
         </p>}
-      <div className="retrieval-choice">
-        <label>
-          <input type="checkbox" checked={choice.gemma_retrieval} aria-describedby="retrieval-info"
-            disabled={disabled || (!!warning && !choice.gemma_retrieval && !config.gemma_retrieval)}
-            onChange={event => onChange({ ...choice, gemma_retrieval: event.currentTarget.checked })} />
-          Gemma 辅助代码检索
-        </label>
-        <div id="retrieval-info">
-          <p>仅用于 Codex 工作台请求。本机 Gemma 可筛选代码候选项和较长的多文件搜索结果。用相同参数再查可获取当前版本的未筛选结果。未勾选或筛选失败时沿用默认检索。</p>
-          {retrievalModel && (config.retrieval_override || isGemmaModel(retrievalModel)) &&
-            <p>{config.retrieval_override ? '单独指定' : '跟随辅助模型'} · <code>{retrievalModel}</code></p>}
-          {warning && <p className="model-warning">{warning}
-            {choice.gemma_retrieval && '也可取消勾选，恢复静态检索。'}</p>}
-        </div>
-      </div>
     </section>
+    <StageOptions config={config} choice={choice} disabled={disabled} onChange={onChange} />
   </>
 }
 
@@ -112,10 +164,8 @@ export default function ModelSettings({ onSaved }: { onSaved: (revision: string)
   const config = saved ?? read.data
   const choice = draft ?? config
   const changed = choice?.agent_provider !== config?.agent_provider || choice?.assistant_model !== config?.assistant_model
-    || choice?.gemma_retrieval !== config?.gemma_retrieval
-  const invalidRetrieval = config && choice?.gemma_retrieval
-    && (!config.gemma_retrieval || (!config.retrieval_override && choice.assistant_model !== config.assistant_model))
-    && !!retrievalWarning(config, choice)
+    || (config && choice && !sameStages(choice.gemma_stages, config.gemma_stages))
+  const invalidStages = config && choice && stageKeys.some(key => choice.gemma_stages[key] && !canEnable(config, choice, key))
   useEffect(() => {
     const original = document.title
     document.title = '系统设置 · JobPilot'
@@ -135,7 +185,7 @@ export default function ModelSettings({ onSaved }: { onSaved: (revision: string)
   }
 
   async function save() {
-    if (pending.current || !config || !choice || !changed || invalidRetrieval || error || read.failed || read.loading) return
+    if (pending.current || !config || !choice || !changed || invalidStages || error || read.failed || read.loading) return
     const controller = new AbortController()
     pending.current = controller
     setSaving(true)
@@ -178,7 +228,7 @@ export default function ModelSettings({ onSaved }: { onSaved: (revision: string)
               </span>}
             {error ? <button className="outline" onClick={refresh}>重新读取</button> : <>
               {changed && <button className="outline" disabled={saving} onClick={() => setDraft(undefined)}>撤销更改</button>}
-              <button className="settings-save" disabled={!changed || saving || invalidRetrieval} onClick={save}>
+              <button className="settings-save" disabled={!changed || saving || invalidStages} onClick={save}>
                 <Save size={15} />{saving ? '保存中…' : '保存设置'}
               </button>
             </>}

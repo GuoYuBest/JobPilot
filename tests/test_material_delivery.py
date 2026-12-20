@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import pytest
 from test_swe_driver import _invoke_once, _reader
 
+from backend.config import GemmaStages
 from workbench.agents import Role
 from workbench.logger import request_context
 from workbench.models import material_selection, query_features, swe_driver
@@ -46,6 +47,22 @@ def gemma() -> Iterator[Mock]:
         patch.object(swe_driver, "check_cancellation"),
     ):
         yield model
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_tool_compaction_uses_only_g(gemma: Mock, enabled: bool) -> None:
+    selected = GemmaStages.all_disabled() if enabled else GemmaStages.all_enabled()
+    stages = selected.model_copy(update={"g": enabled})
+    first = agent_tools._result(_READ, name="read_batch")
+    with (
+        evaluation_workspace("gpt-test") as root,
+        patch.object(agent_tools, "call_read_batch", return_value=[first]),
+        material_selection.use_gemma_material(True, stages),
+    ):
+        reader = _reader(root, Role.BACKEND_DEVELOPER, evaluation=False)
+        reply = _invoke_once(reader, "read_batch", dict(_ARGS))
+    assert decode_reply("read_batch", reply).truncated == enabled
+    assert gemma.call_count == int(enabled)
 
 
 @pytest.mark.parametrize("numbered", [True, False])

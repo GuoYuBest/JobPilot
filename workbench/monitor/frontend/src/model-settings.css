@@ -1,7 +1,7 @@
 .model-settings {
   grid-row: 3;
-  padding: clamp(24px, 5vh, 56px) max(28px, (100% - 930px) / 2) 36px;
-  gap: 22px;
+  padding: clamp(16px, 3vh, 36px) max(28px, (100% - 960px) / 2) 24px;
+  gap: 16px;
 }
 .model-settings h1 {
   font-size: 24px;
@@ -15,7 +15,7 @@
   font-size: 13px;
 }
 .model-settings section {
-  padding: 26px 30px 28px;
+  padding: 18px 26px;
 }
 .model-settings section + section,
 .settings-actions {
@@ -25,10 +25,10 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px;
-  margin-top: 17px;
+  margin-top: 12px;
 }
 .agent-choices button {
-  padding: 19px 18px;
+  padding: 14px 16px;
   gap: 14px;
   justify-content: flex-start;
   align-items: flex-start;
@@ -106,7 +106,7 @@
 }
 .model-settings select {
   display: block;
-  margin-top: 17px;
+  margin-top: 12px;
   width: calc(50% - 8px);
   height: 42px;
   padding: 0 11px;
@@ -125,36 +125,84 @@
 .model-settings select + p {
   margin-top: 11px;
 }
-.retrieval-choice {
-  margin-top: 20px;
-}
-.retrieval-choice label {
-  display: inline-flex;
+.stage-actions,
+.stage-models {
+  display: flex;
   align-items: center;
-  gap: 9px;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-size: 13px;
+  color: var(--sub);
+}
+.stage-actions button {
+  height: 26px;
+  color: var(--primary);
   font-weight: 600;
+}
+.stage-actions button:enabled:hover {
+  text-decoration: underline;
+}
+.stage-actions button:disabled {
+  color: var(--sub);
+}
+.stage-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px 12px;
+  margin: 13px 0;
+}
+.stage-grid label {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 13px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
   cursor: pointer;
 }
-.retrieval-choice input {
+.stage-grid label:has(:checked) {
+  border-color: var(--ring);
+  background: var(--selected);
+}
+.stage-grid label:has(:enabled):hover {
+  border-color: var(--primary);
+}
+.stage-grid strong {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.stage-grid b {
+  color: var(--sub);
+  font: 600 14px var(--mono);
+}
+.stage-grid :checked + span b {
+  color: var(--primary);
+}
+.stage-grid small {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--sub);
+}
+.stage-grid input {
+  flex: none;
   width: 16px;
   height: 16px;
-  margin: 0;
+  margin: 3px 0 0;
   accent-color: var(--primary);
   cursor: inherit;
 }
-.retrieval-choice input:focus-visible {
+.stage-grid input:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
 }
-.retrieval-choice label:has(:disabled) {
+.stage-grid label:has(:disabled) {
   color: var(--sub);
   cursor: not-allowed;
 }
-.retrieval-choice p {
-  margin-left: 25px;
-}
 .settings-actions {
-  padding: 16px 30px;
+  padding: 14px 26px;
   background: var(--soft);
   color: var(--sub);
 }

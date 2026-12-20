@@ -362,7 +362,7 @@ def code_guidance(
         return None
     with ranking.lock:
         ranking.source_picks = None
-        pending = ranking.mode == "gemma_code"
+        pending = ranking.mode == "gemma_code" and ranking.stages.b
         already_used = ranking.has_used_candidates
         start = perf_counter()
         try:
@@ -386,7 +386,7 @@ def code_guidance(
                 record_skip("file_unavailable")
             selected = (
                 _choose_symbols(ranking, symbols, stamp.digest(), digests, snapshots, expand)
-                if ranking.mode == "gemma_code" and snapshots
+                if pending and snapshots
                 else []
             )
             pending = False

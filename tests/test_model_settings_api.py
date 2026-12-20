@@ -2,14 +2,14 @@
 
 import json
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.config import ModelPreferences, ModelPreferencesConflictError
+from backend.config import GemmaStages, ModelPreferences, ModelPreferencesConflictError
 from backend.config.settings import LlmSettings
 from backend.llm import LlmUnavailableError
 from workbench.monitor.backend import model_settings_api
@@ -20,20 +20,27 @@ _HEADERS = {"Origin": _URL, "Sec-Fetch-Site": "same-origin"}
 _PATH = "/api/model-settings"
 _GEMMA = "gemma4:12b"
 _MODELS = [_GEMMA, "local:small"]
+_OFF = GemmaStages.all_disabled().model_dump()
+_ON = _OFF | {"a": True}
 _CURRENT = ModelPreferences(
     agent_provider="codex",
     assistant_model="old",
     gemma_model=_GEMMA,
-    gemma_retrieval=False,
+    gemma_stages=GemmaStages.all_disabled(),
+    summary_override=None,
     retrieval_override=None,
     revision="a" * 64,
 )
 _REQUEST = {
     "agent_provider": "gemma",
     "assistant_model": "local:small",
-    "gemma_retrieval": False,
+    "gemma_stages": _OFF,
     "revision": "a" * 64,
 }
+
+
+def _saved(body: Mapping[str, object]) -> dict[str, object]:
+    return {**body, "gemma_stages": GemmaStages.model_validate(body["gemma_stages"])}
 
 
 @pytest.fixture
@@ -41,7 +48,9 @@ def store(monkeypatch: pytest.MonkeyPatch) -> Mock:
     mock = Mock()
     mock.read.return_value = _CURRENT
     mock.catalog.return_value = _MODELS
-    mock.save.return_value = _CURRENT.model_copy(update=_REQUEST | {"revision": "b" * 64})
+    mock.save.return_value = ModelPreferences.model_validate(
+        _CURRENT.model_dump() | _REQUEST | {"revision": "b" * 64}
+    )
     monkeypatch.setattr(model_settings_api, "read_model_preferences", mock.read)
     monkeypatch.setattr(model_settings_api, "save_model_preferences", mock.save)
     monkeypatch.setattr(model_settings_api, "list_chat_models", mock.catalog)
@@ -70,10 +79,17 @@ def test_read_and_save_settings(
     assert response.status_code == 200
     assert response.json() == store.save.return_value.model_dump() | catalog
     assert response.headers["Cache-Control"] == "no-store"
-    store.save.assert_called_once_with(**_REQUEST)
+    store.save.assert_called_once_with(**_saved(_REQUEST))
     assert store.catalog.call_count == store.read.call_count == 2
     assert "route=/api/model-settings | status=200" in caplog.text
     assert _GEMMA not in caplog.text and _CURRENT.revision not in caplog.text
+
+
+def test_invalid_catalog_never_commits(client: TestClient, store: Mock) -> None:
+    store.catalog.return_value = [*_MODELS, "private:cloud"]
+    response = client.post(_PATH, headers=_HEADERS, json=_REQUEST)
+    assert response.status_code == 503 and "private" not in response.text
+    store.save.assert_not_called()
 
 
 def test_late_catalog_cannot_commit_after_timeout(
@@ -97,14 +113,16 @@ def test_offline_allows_return_to_codex_without_changing_assistant(
     body = {
         "agent_provider": "codex",
         "assistant_model": assistant,
-        "gemma_retrieval": False,
+        "gemma_stages": _OFF,
         "revision": current.revision,
     }
-    store.save.return_value = current.model_copy(update=body | {"revision": "c" * 64})
+    store.save.return_value = ModelPreferences.model_validate(
+        current.model_dump() | body | {"revision": "c" * 64}
+    )
     response = client.post(_PATH, headers=_HEADERS, json=body)
     assert response.status_code == 200
     assert response.json() == store.save.return_value.model_dump() | offline
-    store.save.assert_called_once_with(**body)
+    store.save.assert_called_once_with(**_saved(body))
 
 
 @pytest.mark.parametrize(
@@ -134,7 +152,7 @@ def test_validate_effective_retrieval_model_only_on_change(
         update={
             "assistant_model": _GEMMA,
             "gemma_model": None,
-            "gemma_retrieval": enabled,
+            "gemma_stages": GemmaStages.model_validate(_ON if enabled else _OFF),
             "retrieval_override": override,
         }
     )
@@ -146,29 +164,99 @@ def test_validate_effective_retrieval_model_only_on_change(
     body = _REQUEST | {
         "agent_provider": "codex",
         "assistant_model": assistant,
-        "gemma_retrieval": True,
+        "gemma_stages": _ON,
     }
-    store.save.return_value = current.model_copy(update=body | {"revision": "b" * 64})
+    store.save.return_value = ModelPreferences.model_validate(
+        current.model_dump() | body | {"revision": "b" * 64}
+    )
     response = client.post(_PATH, headers=_HEADERS, json=body)
     assert response.status_code == status
     if status == 200:
-        store.save.assert_called_once_with(**body)
-        assert response.json()["gemma_retrieval"] is True
+        store.save.assert_called_once_with(**_saved(body))
+        assert response.json()["gemma_stages"] == _ON
         assert response.json()["retrieval_override"] == override
     else:
         assert "private" not in response.text
         store.save.assert_not_called()
 
 
+@pytest.mark.parametrize("stage", list("abcdefghi"))
+def test_recheck_each_new_stage_uses_its_own_override(
+    client: TestClient, store: Mock, stage: str
+) -> None:
+    # A–H 共用检索模型，I 独立。另一组已保存但当前不可用，不得阻止本组启用。
+    existing = _OFF | ({"i": True} if stage != "i" else {"b": True})
+    current = _CURRENT.model_copy(
+        update={
+            "gemma_stages": GemmaStages.model_validate(existing),
+            "summary_override": _GEMMA if stage == "i" else "local:small",
+            "retrieval_override": _GEMMA if stage != "i" else "local:small",
+        }
+    )
+    store.read.return_value = current
+    body = _REQUEST | {
+        "agent_provider": "codex",
+        "assistant_model": current.assistant_model,
+        "gemma_stages": existing | {stage: True},
+    }
+    store.save.return_value = ModelPreferences.model_validate(current.model_dump() | body)
+    response = client.post(_PATH, headers=_HEADERS, json=body)
+    assert response.status_code == 200
+    assert response.json()["gemma_stages"] == body["gemma_stages"]
+    store.save.assert_called_once_with(**_saved(body))
+    store.catalog.return_value = ["local:small"]
+    assert client.post(_PATH, headers=_HEADERS, json=body).status_code == 422
+    store.save.assert_called_once()
+
+
+def test_summary_follows_changed_assistant_and_offline_can_uncheck(
+    client: TestClient, store: Mock
+) -> None:
+    current = _CURRENT.model_copy(
+        update={
+            "gemma_stages": GemmaStages.all_enabled(),
+            "assistant_model": _GEMMA,
+            "retrieval_override": _GEMMA,
+        }
+    )
+    store.read.return_value = current
+    body = _REQUEST | {"agent_provider": "codex", "gemma_stages": current.gemma_stages.model_dump()}
+    assert client.post(_PATH, headers=_HEADERS, json=body).status_code == 422
+    store.save.assert_not_called()
+    store.catalog.side_effect = LlmUnavailableError("private")
+    body = body | {"assistant_model": _GEMMA, "gemma_stages": _ON}
+    store.save.return_value = ModelPreferences.model_validate(current.model_dump() | body)
+    assert client.post(_PATH, headers=_HEADERS, json=body).status_code == 200
+    store.save.assert_called_once_with(**_saved(body))
+
+
+def test_same_group_extra_checkbox_still_requires_ollama(client: TestClient, store: Mock) -> None:
+    store.read.return_value = _CURRENT.model_copy(
+        update={"gemma_stages": GemmaStages.model_validate(_ON), "assistant_model": _GEMMA}
+    )
+    store.catalog.side_effect = LlmUnavailableError("private")
+    body = _REQUEST | {
+        "agent_provider": "codex",
+        "assistant_model": _GEMMA,
+        "gemma_stages": _ON | {"b": True},
+    }
+    assert client.post(_PATH, headers=_HEADERS, json=body).status_code == 503
+    store.save.assert_not_called()
+
+
 def test_disable_retrieval_offline(client: TestClient, store: Mock) -> None:
-    current = _CURRENT.model_copy(update={"gemma_retrieval": True, "assistant_model": _GEMMA})
+    current = _CURRENT.model_copy(
+        update={"gemma_stages": GemmaStages.all_enabled(), "assistant_model": _GEMMA}
+    )
     store.read.return_value = current
     store.catalog.side_effect = LlmUnavailableError("private")
     body = _REQUEST | {"agent_provider": "codex", "assistant_model": _GEMMA}
-    store.save.return_value = current.model_copy(update=body | {"revision": "b" * 64})
+    store.save.return_value = ModelPreferences.model_validate(
+        current.model_dump() | body | {"revision": "b" * 64}
+    )
     response = client.post(_PATH, headers=_HEADERS, json=body)
-    assert response.status_code == 200 and response.json()["gemma_retrieval"] is False
-    store.save.assert_called_once_with(**body)
+    assert response.status_code == 200 and response.json()["gemma_stages"] == _OFF
+    store.save.assert_called_once_with(**_saved(body))
 
 
 @pytest.mark.parametrize(
@@ -221,10 +309,12 @@ def test_only_new_selections_must_be_installed(
     else:
         body = _REQUEST | {"assistant_model": "old"}
         store.catalog.return_value = [_GEMMA]
-    store.save.return_value = _CURRENT.model_copy(update=body | {"revision": "f" * 64})
+    store.save.return_value = ModelPreferences.model_validate(
+        _CURRENT.model_dump() | body | {"revision": "f" * 64}
+    )
     response = client.post(_PATH, headers=_HEADERS, json=body)
     assert response.status_code == 200
-    store.save.assert_called_once_with(**body)
+    store.save.assert_called_once_with(**_saved(body))
 
 
 def test_stale_and_concurrent_changes(client: TestClient, store: Mock) -> None:
@@ -237,7 +327,7 @@ def test_stale_and_concurrent_changes(client: TestClient, store: Mock) -> None:
     conflict = client.post(_PATH, headers=_HEADERS, json=_REQUEST)
     assert conflict.status_code == 409 and conflict.json() == response.json()
     assert "private" not in conflict.text
-    store.save.assert_called_once_with(**_REQUEST)
+    store.save.assert_called_once_with(**_saved(_REQUEST))
 
 
 def test_service_errors_are_sanitized(
@@ -260,10 +350,16 @@ def test_forbid_extra_fields_and_invalid_input(client: TestClient, store: Mock) 
         _REQUEST | {"revision": "A" * 64},
         _REQUEST | {"assistant_model": "private:cloud"},
         _REQUEST | {"assistant_model": True},
-        {key: value for key, value in _REQUEST.items() if key != "gemma_retrieval"},
-        _REQUEST | {"gemma_retrieval": "true"},
-        _REQUEST | {"gemma_retrieval": 1},
-        _REQUEST | {"gemma_retrieval": None},
+        {key: value for key, value in _REQUEST.items() if key != "gemma_stages"},
+        _REQUEST | {"gemma_stages": "true"},
+        _REQUEST | {"gemma_stages": 1},
+        _REQUEST | {"gemma_stages": None},
+        _REQUEST | {"gemma_stages": {k: v for k, v in _OFF.items() if k != "c"}},
+        _REQUEST | {"gemma_stages": _OFF | {"b": 0}},
+        _REQUEST | {"gemma_stages": _OFF | {"i": "true"}},
+        _REQUEST | {"gemma_stages": _OFF | {"j": True}},
+        _REQUEST | {"gemma_retrieval": False},
+        _REQUEST | {"summary_override": _GEMMA},
         _REQUEST | {"retrieval_override": _GEMMA},
         _REQUEST | {"gemma_model": "private"},
         _REQUEST | {"auto_route": True},
@@ -274,7 +370,8 @@ def test_forbid_extra_fields_and_invalid_input(client: TestClient, store: Mock) 
         assert "private" not in response.text
     headers = _HEADERS | {"Content-Type": "application/json"}
     duplicate = b'{"agent_provider":"codex",' + json.dumps(_REQUEST).encode()[1:]
-    for raw in (duplicate, b"\xff"):
+    duplicate_stage = json.dumps(_REQUEST).replace('"a": false', '"a": false, "a": true').encode()
+    for raw in (duplicate, duplicate_stage, b"\xff"):
         assert client.post(_PATH, headers=headers, content=raw).status_code == 422
     assert client.post(_PATH, headers=headers, content=b" " * 4097).status_code == 413
     store.read.assert_not_called()

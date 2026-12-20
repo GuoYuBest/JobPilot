@@ -2,9 +2,9 @@
 
 ## 强制选材
 
-[工作台入口](../workflow/entry.py)为使用标准工具且配置 `gemma_code` 的受监测 Codex 请求绑定[强制选材](material_selection.py)。包括 JP-001 独占组的实际策略，排除固定基准、分叉、GP 和本机主角色。策略仅在当前请求内生效，不能控制桌面 Codex 本身。原工具权限、任务授权与 `auto_route` 不变。
+[工作台入口](../workflow/entry.py)为使用标准工具且配置 `gemma_code` 的受监测 Codex 请求绑定[本次请求的选择](material_selection.py)。G 控制工具回执，H 控制交接精简，I 控制可信历史摘要。三项分别生效。未勾选项保留原有工具回执、交接或常规摘要策略。包括 JP-001 独占组的实际策略，排除固定基准、分叉、GP 和本机主角色。策略仅在当前请求内生效，不能控制桌面 Codex 本身。原工具权限、任务授权与 `auto_route` 不变。
 
-可精简的[补读、差异与成功测试回执](../tools/material_delivery.py)及[角色交接](../agents/handoff_summary.py)必须经过本机 Gemma。复用检索模型的 LangChain 消息模板、Ollama 客户端、超时、字节预算和用量读取。每次最多提供 24 个已脱敏候选的有限预览。宿主用 Pydantic 严格验证至多三个原文编号，允许空选，保留受保护内容。无候选不调用。失联、无效答复或取消时中止，不用其他模型补选。启用上下文压缩时，[可信历史](../context/README.md)单独由本机 Gemma 摘要，保留当轮消息。
+相应选项开启时，可精简的[补读、差异与成功测试回执](../tools/material_delivery.py)及[角色交接](../agents/handoff_summary.py)必须经过本机 Gemma。复用检索模型的 LangChain 消息模板、Ollama 客户端、超时、字节预算和用量读取。每次最多提供 24 个已脱敏候选的有限预览。宿主用 Pydantic 严格验证至多三个原文编号，允许空选，保留受保护内容。无候选不调用。失联、无效答复或取消时中止，不用其他模型补选。I 和上下文压缩同时启用时，[可信历史](../context/README.md)单独由本机 Gemma 摘要，保留当轮消息。
 
 开发日志的 `material.read/diff/test/handoff` 按请求记录耗时、状态和模型上报的 Token。另记交接准备或工具缩短版签收前后的估算量，不计入检索次数。这些局部指标无法推算整题收益。见[专项评测](../evaluation/README.md#材料压缩专项)。
 

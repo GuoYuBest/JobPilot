@@ -17,7 +17,7 @@
 
 [排序统计](gemma_reports.py)在各组得分中提供 `ranking_cases`、`recall_at_5`、`rerank_recall_at_5` 和 `mrr`。仅返回可核实指标。新轮次复核名次范围、去重、命中数和静态前三项。旧轮次须核对本地固定题库 SHA-256、题号、目标数和实际主定义命中后才复算 MRR。初排重放附档 `output/tests/initial-<题库与源码联合摘要>.json` 限 128 KiB，包含 `snapshot` 与按题号列出的前五个原始限定名 `initial`。校验摘要、同一题集、静态主定义前缀、截断状态及清单范围后标注 `initial_replayed`。缺失或损坏时保留原报告，初排缺测。接口不运行检索或模型，也不暴露候选。见[检索评分与用例](../../../tests/test_gemma_reports.py)。
 
-同源只读 [GET /api/gemma](gemma_api.py) 返回生成时间、当前 Codex 代码辅助的开关与配置型号、`runtime` 和 `offline`。不接收目录、查询参数、原文或命令，不访问模型服务。配置或日志不可读返回 503，报告目录不可用则保留运行统计。完整任务正文和候选内容均不返回。
+同源只读 [GET /api/gemma](gemma_api.py) 返回生成时间、当前 Codex 检索辅助的开关与配置型号（`enabled` 仅当主角色为 Codex 且 A–F 至少勾选一项时为真）、`runtime` 和 `offline`。不接收目录、查询参数、原文或命令，不访问模型服务。配置或日志不可读返回 503，报告目录不可用则保留运行统计。完整任务正文和候选内容均不返回。
 
 - [日志汇总](../../logger/README.md#gemma-代码辅助)复用 `iter_history` 与 MonitorEvent，仅覆盖仍能读取的归档。启用请求、参与请求均按编号去重，角色重试计入调用次数。耗时为模型调用尝试的算术平均和最近秩 P95，用量缺报按次数列出。历史定位和搜索事件独立计数，最近 30 条供查原请求。无法解析或令 Token 合计超出浏览器安全整数范围的日志行计入跳过数。仪表盘刷新不写入评测库。
 - [离线汇总](gemma_reports.py)只在工作区 `output/tests` 内识别 `retrieval-<32位小写十六进制>/report.json`、`search-delivery-<同格式>/metrics.json`、`evidence-<同格式>/report.json`、`assist-<同格式>/report.json` 和 `compare-<同格式>/report.json`。扫描上限 4096 项，按文件修改时间取最近 64 份候选，每个文件至多 1 MiB、1024 例。忽略纯静态轮次，超限、无法读取与单份异常分别标识。旧报告没有工作区状态时保留未知。
@@ -37,8 +37,8 @@
 
 - 普通启用请求的 `runtime.skips` 和实际策略代码评测单题的 `gemma_assist.usage.skips` 复用[跳过原因白名单](../../logger/retrieval_metrics.py)。分别按请求归属累计点名定位、全库预检、搜索筛选的判断次数，不改变模型参与率或无效日志数 `skipped`。
 - [长搜索筛选](../../tools/README.md#gemma-筛选长搜索结果)的 `retrieval.search_selected`、`search_kept`、`search_failed`、`search_unavailable` 事件沿用固定消息白名单。分别表示采用、保留原文、模型失败及清单不可用。
-- `GET /api/model-settings` 返回 `{agent_provider, assistant_model, gemma_model, gemma_retrieval, retrieval_override, models, ollama_available, revision}`。主模型入口为 `codex` 或 `gemma`。辅助默认型号和本机 Gemma 型号可为 `null`。`gemma_retrieval` 表示工作台 Codex 的代码检索策略是否为 `gemma_code`。只读的 `retrieval_override` 来自 `assistance.retrieval`，为 `null` 时检索使用辅助默认型号。清单仅含本机对话模型。清单不可用时返回空数组和 `ollama_available=false`，保留原配置。
-- `POST /api/model-settings` 仅接收 `{agent_provider, assistant_model, gemma_retrieval, revision}`，检索开关必须为布尔值。复用 [read_json_body](json_body.py) 限制 4 KiB 并拒绝重复字段。保存前重新核实清单，新选辅助型号或启用 Gemma 须在清单中。开启检索或保持开启且实际检索型号变化时，通过 `LlmSettings.require_gemma` 和本机清单核实该型号。保留辅助型号时即使清单不可用也可关闭检索或切回 Codex。成功返回同结构和保存后的版本。不会更改授权、启动角色或自动切换模型。
+- `GET /api/model-settings` 返回 `{agent_provider, assistant_model, gemma_model, gemma_stages, retrieval_override, summary_override, models, ollama_available, revision}`。主模型入口为 `codex` 或 `gemma`。辅助默认型号和本机 Gemma 型号可为 `null`。「Gemma 辅助环节」使用 `gemma_stages` 对象，小写 `a` 至 `i` 对应[九项设置](../../../backend/config/README.md#开发专用-codex)。只读的 `retrieval_override` 对应 A–H，`summary_override` 对应 I，为 `null` 时各自使用辅助默认型号。清单仅含本机对话模型。清单不可用时返回空数组和 `ollama_available=false`，保留原配置。
+- `POST /api/model-settings` 仅接收 `{agent_provider, assistant_model, gemma_stages, revision}`，九个布尔值均必填。缺项、多余项、旧版总开关或非布尔值均拒绝。复用 [read_json_body](json_body.py) 限制 4 KiB 并拒绝重复字段。保存前重新核实清单，新选辅助型号或启用 Gemma 须在清单中。新增勾选或已勾选环节的有效型号变化时，逐项通过 `LlmSettings.require_gemma` 和本机清单核实，重复型号只检查一次。保留辅助型号时即使清单不可用也可减少勾选或切回 Codex。成功返回同结构和保存后的版本。不会更改授权、启动角色或自动切换模型。
 - 错误仅返回 `{detail}`。版本过期或写入冲突返回 409，输入或新选型号无效返回 422，无法读取配置、核实所需清单或保存时返回 503。
 
 复用[配置版本校验与原子保存](../../../backend/config/model_preferences.py)、Pydantic 和 [list_chat_models](../../../backend/llm/ollama_client.py)。LangChain 的提示、文档处理、检索、聊天模型和回调接口不负责本机清单或配置事务，此处不发起推理。见[隔离接口测试](../../../tests/test_model_settings_api.py)。

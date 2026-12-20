@@ -213,15 +213,20 @@ def _dispatch_request(
     with (
         open_task_store() if session and can_execute else nullcontext(),
         tool_session() if settings.standard_tools else nullcontext(),
-        retrieval_session(current_text, "static" if is_local or is_gp else retrieval),
+        retrieval_session(
+            current_text, "static" if is_local or is_gp else retrieval, settings.gemma_stages
+        ),
         use_gemma_material(
             settings.standard_tools
             and retrieval == "gemma_code"
             and not (is_local or is_gp)
-            and (evaluation is None or evaluation.runtime_policy)
+            and (evaluation is None or evaluation.runtime_policy),
+            settings.gemma_stages,
         ),
         measure_retrieval()
-        if retrieval == "gemma_code" and not (is_local or is_gp or in_evaluation())
+        if retrieval == "gemma_code"
+        and settings.gemma_stages.has_retrieval
+        and not (is_local or is_gp or in_evaluation())
         else nullcontext(),
     ):
         return service.router.route(
