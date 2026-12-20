@@ -90,9 +90,9 @@
 .gemma-evidence .gemma-bar small { text-align: left; }
 .gemma-compare .gemma-evidence td[colspan] { padding: 0; }
 .gemma-evidence .gemma-context { justify-content: start; }
-.gemma-evidence dl { margin: 0; padding-inline: 20px; }
-.gemma-evidence dl div { display: grid; grid-template-columns: 210px 1fr; padding-block: 8px; border-top: 1px solid var(--line); }
-.gemma-evidence dd { display: flex; gap: 6px 20px; flex-wrap: wrap; margin: 0; color: var(--sub); }
+.gemma-evidence dl { display: block; margin: 0; padding: 0 20px; }
+.gemma-evidence dl > div { display: grid; grid-template-columns: 210px minmax(0, 1fr); padding-block: 8px; border-top: 1px solid var(--line); }
+.gemma-evidence dd { display: flex; gap: 6px 20px; flex-wrap: wrap; margin: 0; text-align: left; color: var(--sub); }
 .gemma-evidence dd strong { font-weight: 600; color: var(--ink); }
 .gemma-compare th[scope="rowgroup"] {
   background: var(--soft);
