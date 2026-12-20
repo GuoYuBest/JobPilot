@@ -113,6 +113,8 @@ def select_role_evidence(
         for owner, method in symbol.member_operations:
             if owner in primary:
                 card += f" 目标{primary[owner]}.{method}"
+                if method == "model_validate_json":
+                    card += "（JSON 反序列化）"
             elif owner == "pathlib.py:Path":
                 card += f" Path.{method}"
         rows.append((kind, card))

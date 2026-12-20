@@ -176,6 +176,7 @@ def test_role_cards_limit_operations_to_target_and_bound_paths(
                 "def load(p: File): return Row.model_validate_json(p.read_text())\n"
                 "def save(p: File, row: Row):\n"
                 "    Other.model_validate({'password': 'internal'})\n"
+                "    Other.model_validate_json('{}')\n"
                 "    p.write_text(row.model_dump_json())\n"
             ),
         }
@@ -187,22 +188,26 @@ def test_role_cards_limit_operations_to_target_and_bound_paths(
     cards = json.loads(data.text)["candidates"]
     assert len(cards) == 2 and all(row["relation"] == "member" for row in cards)
     load, save = [row["symbol"] for row in cards]
-    assert "目标1.model_validate_json" in load and "Path.read_text" in load
+    assert "目标1.model_validate_json（JSON 反序列化）" in load and "Path.read_text" in load
     assert "目标1.model_dump_json" in save and "Path.write_text" in save
+    assert data.text.count("反序列化") == 1
     assert "model_validate" not in save and "internal" not in data.text
 
 
 def test_role_cards_preserve_original_ids_and_exclude_each_primary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    rows = [*_CANDIDATES, ("definition", _SYMBOLS[3])]
-    rows[2], rows[3] = rows[3], rows[2]
+    receipt, load = parse_symbols(
+        _FILE, "class Receipt: pass\ndef load(blob): return Receipt.model_validate_json(blob)\n"
+    ).values()
+    rows = [*_CANDIDATES[:2], ("definition", receipt), ("member", load)]
     with _metered_reply(monkeypatch, _ANSWER.replace("3", "4")) as invoke:
         picks = select_role_evidence(_TASK, rows)
     assert picks[Role.BACKEND_DEVELOPER] == (4, 2)
     data = json.loads(invoke.call_args.args[0][1].text)
     assert [row["id"] for row in data["provided"]] == [1, 3]
     assert [row["id"] for row in data["candidates"]] == [2, 4]
+    assert "目标3.model_validate_json（JSON 反序列化）" in data["candidates"][1]["symbol"]
     for field in invoke.call_args.kwargs["format"]["properties"].values():
         assert field["items"]["enum"] == [2, 4]
         assert field["maxItems"] == 2 and field["uniqueItems"]
