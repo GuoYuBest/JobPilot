@@ -1,5 +1,7 @@
 # 本地监控 API
 
+[材料精简](../../models/README.md#强制选材)的四种 `material.*` 事件复用现有 MonitorEvent 数值字段与固定消息白名单。模型调用有耗时，文本计量有前后估算值，不向页面传输候选和结果正文。
+
 仅 `codex.requested` 和 `gemma.requested` 可附带 [model 和 model_source](../../logger/event_labels.py)。`requested` 表示明确下发的型号，`configured` 表示 Codex 本机配置预期。两者均不能证明服务端最终执行版本。历史记录缺少字段、型号不可信或来源不匹配时省略字段对并保留事件。两种后端共用 `turn.started`、`turn.completed` 和 `turn.failed`。
 
 服务在[监测入口](../README.md)启动，仅供本机同源浏览器访问[开发日志](../../logger/README.md)、[前端构建产物](../frontend/README.md)和原任务。事件接口只读。人工决定交给[可信开发入口](../../workflow/README.md#原任务恢复)校验及调度，页面不能直接访问 CLI、模型、工具或数据库。

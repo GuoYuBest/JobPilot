@@ -610,6 +610,7 @@ def test_pathless_retrieval_reaches_original_roles_without_extra_turns(
     with (
         patch("workbench.tools.retrieval_scope.load_sources", return_value=sources),
         patch("workbench.models.gemma.extract_features", side_effect=AssertionError),
+        patch("workbench.models.query_features._invoke_gemma", return_value="[1]") as selection,
         patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver,
     ):
         result = run_development("修改 subtotal 函数并验证", execute=True)
@@ -619,6 +620,8 @@ def test_pathless_retrieval_reaches_original_roles_without_extra_turns(
         for line in (tmp_path / "llm.jsonl").read_text("utf8").splitlines()
     ]
     assert events.count("retrieval.enabled") == 1
+    assert selection.call_count == 4
+    assert events.count("material.handoff") == 8
     assert not {"retrieval.keywords", "retrieval.locate", "retrieval.filter"}.intersection(events)
     for index, call in enumerate(driver.call_args_list):
         prompt = call.kwargs["prompt"].decode()

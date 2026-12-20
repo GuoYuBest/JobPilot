@@ -92,8 +92,8 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | 字段 | 仓库配置 | 含义 |
 | --- | --- | --- |
 | `development.context.enabled` | `true` | 启用自动摘要。设为 `false` 或省略时不触发压缩。此项不授予模型调用或写入权限 |
-| `development.context.summary_provider` | `"codex"` | 默认由 Codex CLI 生成超预算历史摘要。显式设为 `"local"` 才按 `assistance.summary` 选择本机模型。已保存的合格摘要仍可复用，失败不会换模型重试 |
-| `development.context.budget_tokens` | `100000` | 每次意图识别或角色调用前的完整输入预算。估算值超过预算才触发，等于预算不触发 |
+| `development.context.summary_provider` | `"codex"` | 普通策略由 Codex CLI 生成摘要，设为 `"local"` 时用 `assistance.summary`。[强制选材](../../workbench/models/README.md#强制选材)覆盖此项，要求本机摘要模型为 Gemma。已保存的合格摘要仍可复用，失败不会换模型重试 |
+| `development.context.budget_tokens` | `100000` | 每次意图识别或角色调用前的完整输入预算。普通策略严格超预算才压缩，强制选材在有可信历史时也压缩预算内输入 |
 | `development.context.target_tokens` | `20000` | 压缩后完整输入的目标上限，包含保留的原文和摘要 |
 | `development.context.summary_max_tokens` | `3000` | 单份摘要正文的估算 Token 上限 |
 

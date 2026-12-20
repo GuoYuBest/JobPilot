@@ -373,7 +373,10 @@ class _Turn:
                     failure.is_rechecked = True
 
     def record_batch(
-        self, entries: Sequence[tuple[str, tuple[str, object], dict[str, object]]]
+        self,
+        entries: Sequence[tuple[str, tuple[str, object], dict[str, object]]],
+        *,
+        original_diffs: dict[str, dict[str, object]] | None = None,
     ) -> None:
         """仅在本批首份清单之前暂缓登记全文。之后清单再变仍须重新读取。"""
         if self.review:
@@ -387,12 +390,35 @@ class _Turn:
                     entries = [*prefix, *entries[i + 1 :]]
                     break
         for key, (name, args), reply in entries:
-            self.record(key, name, args, reply)
+            original = original_diffs.get(key) if original_diffs else None
+            self.record(key, name, args, reply, original=original)
 
-    def record(self, key: str, name: str, arguments: Any, reply: dict[str, Any]) -> None:
+    def record(
+        self,
+        key: str,
+        name: str,
+        arguments: Any,
+        reply: dict[str, Any],
+        *,
+        original: dict[str, Any] | None = None,
+    ) -> None:
         if name not in _CHECKS and name not in _GIT and not (self.review and name == "read_batch"):
             return
         body = decode_reply(name, reply)
+        # 宿主用沙箱原件核验测试目标和差异坐标，签收摘要仍绑定实际交付的 JSON。
+        # 审查必须亲自收到完整变更，永远不能用被省略的材料补签。
+        if original is not None:
+            source = decode_reply(name, original)
+            if (
+                self.review
+                or name not in ("git_diff", "run_tests")
+                or source.status != "ok"
+                or source.truncated
+                or body.status != "ok"
+                or body.truncated != (name == "git_diff")
+            ):
+                raise ValueError("精简回执与原始证据不符")
+            body = source
         if self.review and name in (*_GIT, "read_batch"):
             self.review.record(name, arguments, body)
         if body.truncated and name in _CHECKS:

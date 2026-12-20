@@ -60,6 +60,7 @@ from .codex_workspace import (
 )
 from .fork_warmup import run_code_map, warm_workbench
 from .local_summary import open_local_summary
+from .material_selection import gemma_required
 from .role_contract import REPORT_FINISH, build_role_contract
 from .role_reads import read_changes
 from .swe_driver import (
@@ -234,15 +235,19 @@ class CodexChatModel(BaseChatModel):
     ) -> PreparedContext:
         """启用预算时，按实际标准输入和同一份输出契约复核，不信任准备阶段的计数。"""
         context = self.settings.context
+        compressed: tuple[BaseMessage, ...] = ()
         if self.is_summarizer:
             # 摘要链已经给出完整指令。不能附加分类前缀，也不能再次进入压缩。
             prompt = get_buffer_string(messages, format="xml")
             summary_id = None
         else:
             with ExitStack() as resources:
-                local = context.summary_provider == "local"
+                is_forced = gemma_required()
+                local = is_forced or context.summary_provider == "local"
                 summarizer = (
-                    resources.enter_context(open_local_summary(_check_cancellation))
+                    resources.enter_context(
+                        open_local_summary(_check_cancellation, is_gemma=is_forced)
+                    )
                     if local
                     else CodexChatModel(settings=self.settings, cache=False, is_summarizer=True)
                 )
@@ -256,10 +261,13 @@ class CodexChatModel(BaseChatModel):
                     model_name=None if local else self.settings.intent_model,
                 )
             prompt, summary_id = prepared.prompt, prepared.summary_id
+            if summary_id is not None and is_forced:
+                # 按压缩后的序列组装角色材料，避免选材时把原始历史放回去。
+                compressed = prepared.messages
         estimated_tokens = estimate_tokens(prompt + schema_text)
         if context.should_summarize(estimated_tokens):
             raise ContextCompressionError("最终输入估算值仍超预算，已停止发送。")
-        return PreparedContext(prompt, estimated_tokens, summary_id)
+        return PreparedContext(prompt, estimated_tokens, summary_id, compressed)
 
     @override
     def _generate(
@@ -289,6 +297,7 @@ class CodexChatModel(BaseChatModel):
             and (
                 role is not None
                 or granted is not None
+                or gemma_required()
                 or not self.settings.context.enabled
                 or self.cache is not False
             )
@@ -404,6 +413,10 @@ class CodexChatModel(BaseChatModel):
                 if evidence
                 else _STANDARD_READ + (_WARM_READ_USAGE if warm else _READ_USAGE) + _READ_GUARD
             )
+            if gemma_required():
+                common += (
+                    "Gemma 省略且无编号时，按提示同参重读当前原文，不能用缺失内容作为核验依据。"
+                )
             if not fork:
                 common += _DEFERRED_TOOLS
         elif os.name == "nt" and role is not None:
@@ -448,6 +461,8 @@ class CodexChatModel(BaseChatModel):
             prompt, summary_id = prepared.prompt, prepared.summary_id
             metadata["estimated_input_tokens"] = prepared.tokens
             if summary_id is not None:
+                if gemma_required():
+                    messages = list(prepared.messages)
                 usage = ContextUsage(
                     request_id=request_id,
                     call_id=run_manager.run_id.hex if run_manager else uuid4().hex,
@@ -497,7 +512,7 @@ class CodexChatModel(BaseChatModel):
             on_sources_fitted = partial(sample.start_context, role, coverage)
         if (
             standard_tools
-            and summary_id is None
+            and (summary_id is None or gemma_required())
             and original_system is not None
             and (not evidence or require_sources)
         ):

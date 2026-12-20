@@ -30,7 +30,7 @@ Windows 角色共用的只读工具说明置于根规则前。写入、独立测
 
 CLI 和意图识别复用[紧凑契约](intent/output_schema.py)，以 Pydantic 的 `GenerateJsonSchema.field_title_should_be_set` 跳过自动字段标题，省略与 `$defs` 键重复的定义标题，保留根契约标识。预算、分段计量与 CLI 共用同一份紧凑 UTF-8 JSON。LangChain 的 `convert_to_openai_function` 会展开引用并转换为工具定义，无法原样保留此处的 `$defs` 和模型描述。各类契约均由[开发入口测试](../../tests/test_development.py)逐字段核对，保留真正的 `title` 字段、别名、必填项及校验规则。
 
-工作台子进程通过 `--enable compress_skill_paths` 缩短技能清单的重复目录。保留技能、全局指令、原生工具和角色隔离，直连评测不变。[App Server 适配器](../models/swe_driver.py)仅转发这一项启用参数。LangChain 消息层无法调整 CLI 附加的清单。该选项在本机 codex-cli 0.178.0-alpha.5 仍为开发中功能，升级前需核对。可在空目录以虚构输入对照 `codex debug prompt-input` 的技能段长度，不保存原文。该命令不包含实际角色调用的所有动态内容，字符变化不能直接换算 Token。标准工具的首轮独立只读调用共同发出，等待结果后再判断缺口，工具返回仅压缩 JSON 分隔空白。见[参数边界](../../tests/test_swe_driver.py)。
+工作台子进程通过 `--enable compress_skill_paths` 缩短技能清单的重复目录。保留技能、全局指令、原生工具和角色隔离，直连评测不变。[App Server 适配器](../models/swe_driver.py)仅转发这一项启用参数。LangChain 消息层无法调整 CLI 附加的清单。该选项在本机 codex-cli 0.178.0-alpha.5 仍为开发中功能，升级前需核对。可在空目录以虚构输入对照 `codex debug prompt-input` 的技能段长度，不保存原文。该命令不包含实际角色调用的所有动态内容，字符变化不能直接换算 Token。标准工具的首轮独立只读调用共同发出，等待结果后再判断缺口，工具先压紧 JSON 分隔空白，启用[强制选材](../models/README.md#强制选材)时再精简可选内容。见[参数边界](../../tests/test_swe_driver.py)。
 
 复用 `dynamic_prompt` 生成的 `SystemMessage`、已有字符边界及 `get_buffer_string(format="xml")`。LangChain 的加载、检索与回调接口不能控制子进程附加的项目文档。见[命令和边界测试](../../tests/test_development.py)。本机 CLI 的实际注入行为可用隔离的临时用户目录和本地模拟服务对照验证，不能从宿主提示词长度推算实际 Token 降幅。
 
@@ -246,7 +246,7 @@ print(result.status, result.roles, result.message)
 
 简单任务建议首轮一次发出独立查询，第二轮集中核对缺口。优先用已知位置合查实现、调用和测试。截断、版本变化、冲突或验收缺口可继续补查。此目标不设硬上限，修改、自检、独立测试和只读审查各自保留。
 
-开发与修复通过[交接回执](intent/README.md#执行回执)提交代码位置和接口信息。复用 Pydantic 序列化契约、同一任务的回执及 LangChain `AIMessage`，仅把本步骤需要的线索作为不可信参考材料，原有上下文预算包含这些内容。输入中的位置不会扩大文档检索范围，不进入公共前缀、工具参数或日志。LangChain 消息历史无法按开发项区分返修版本与独立验证可见范围，因此由编排层选择本轮信息，无需额外文件加载、模型调用或共享会话。见[回执校验](../../tests/test_work_plan.py)和[交接与中断恢复测试](../../tests/test_development.py)。
+开发与修复通过[交接回执](intent/README.md#执行回执)提交代码位置和接口信息。复用 Pydantic 序列化契约、同一任务的回执及 LangChain `AIMessage`，仅把本步骤需要的线索作为不可信参考材料，原有上下文预算包含这些内容。输入中的位置不会扩大文档检索范围，不进入公共前缀、工具参数或日志。LangChain 消息历史无法按开发项区分返修版本与独立验证可见范围，因此由编排层选择本轮信息，无需额外文件加载或共享会话。强制选材时另由 Gemma [筛选交接说明](../agents/handoff_summary.py)。见[回执校验](../../tests/test_work_plan.py)和[交接与中断恢复测试](../../tests/test_development.py)。
 
 [模型适配器](../models/codex_model.py)引导开发、修复、独立测试和只读审查从需求文档的 `feasibility` 和任务材料中的 `locations` 获取线索。同一符号优先核实最新开发交接的位置。开发和返修在 `handoff.locations` 优先标出已核实的改动接口、调用方和用例，最多三处。角色独立核对当前实现和全部验收，线索缺失或过期时自行查找。分类、摘要和任务拆分不接收这条检索指令。
 

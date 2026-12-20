@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
+from functools import cached_property
 from threading import Lock
 from typing import Any, override
 
@@ -24,6 +25,8 @@ from backend.config.settings import LlmSettings
 from workbench.logger import is_request_tracked
 from workbench.workflow.intent.task_state import MonitoringInterruptedError, UnconfirmedResultError
 
+from .gemma_client import invoke_gemma, open_gemma_client
+
 _lock = Lock()
 _users = 0
 
@@ -32,6 +35,7 @@ class LocalSummaryModel(BaseChatModel):
     """与开发调用共享日志生命周期，仅保留本机客户端和不可变连接配置。"""
 
     check_cancellation: Callable[[str], None] = Field(exclude=True)
+    is_gemma: bool = False
     _resources: ExitStack = PrivateAttr(default_factory=ExitStack)
     _client: BaseChatModel | None = PrivateAttr(default=None)
 
@@ -40,7 +44,7 @@ class LocalSummaryModel(BaseChatModel):
     def _llm_type(self) -> str:
         return "local-history-summary"
 
-    @property
+    @cached_property
     def settings(self) -> LlmSettings:
         return get_assist_llm("summary")
 
@@ -59,6 +63,9 @@ class LocalSummaryModel(BaseChatModel):
 
         with _lock:
             if self._client is None:
+                if self.is_gemma:
+                    self._client = self._resources.enter_context(open_gemma_client(self.settings))
+                    return self._client
                 with ExitStack() as resources:
                     self._client = create_ollama(self.settings, resources)
                     self._resources.enter_context(resources.pop_all())
@@ -98,7 +105,18 @@ class LocalSummaryModel(BaseChatModel):
         }
         client = self._get_client()
         try:
-            result = client.invoke([messages[0], source], config={"callbacks": []}, options=options)
+            if self.is_gemma:
+                result = invoke_gemma(
+                    client,
+                    settings,
+                    [messages[0], source],
+                    schema=None,
+                    output_limit=self.output_limit,
+                )
+            else:
+                result = client.invoke(
+                    [messages[0], source], config={"callbacks": []}, options=options
+                )
         except Exception:
             raise UnconfirmedResultError("本机摘要未取得确认结果，已停止，勿重试。") from None
         info = result.response_metadata
@@ -116,9 +134,17 @@ _active: LocalSummaryModel | None = None
 
 
 @contextmanager
-def open_local_summary(check_cancellation: Callable[[str], None]) -> Iterator[LocalSummaryModel]:
+def open_local_summary(
+    check_cancellation: Callable[[str], None], *, is_gemma: bool = False
+) -> Iterator[LocalSummaryModel]:
     """按进程共享开发摘要客户端，首次实际推理才创建，最后一位调用者退出时释放。"""
     global _active, _users
+    if is_gemma:
+        # 同次压缩锁定摘要映射。连接由 Gemma 的进程级连接池按配置共享。
+        model = LocalSummaryModel(check_cancellation=check_cancellation, cache=False, is_gemma=True)
+        with model._resources, tracing_context(enabled=False):
+            yield model
+        return
     with _lock:
         if _active is None:
             _active = LocalSummaryModel(check_cancellation=check_cancellation, cache=False)

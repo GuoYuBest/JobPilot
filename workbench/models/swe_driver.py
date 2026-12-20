@@ -22,7 +22,7 @@ from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_tools import estimate_output_tokens
 from workbench.logger.swe_usage import TOOL_TYPES, TurnMeter
-from workbench.tools import agent_tools, evidence_gate
+from workbench.tools import agent_tools, evidence_gate, material_delivery
 from workbench.tools.continuation import current_reads
 from workbench.tools.execution_evidence import bind_evidence
 from workbench.tools.file_snapshot import read_snapshot
@@ -32,6 +32,7 @@ from workbench.tools.tool_reply import ToolBody, decode_reply
 from workbench.workflow.intent.task_state import MonitoringInterruptedError
 from workbench.workflow.task_store import check_cancellation
 
+from . import material_selection
 from .event_stream import READ_SIZE, EventLines
 from .native_usage import NativeUsage
 
@@ -113,6 +114,12 @@ class _Session:
         self.cwd = cwd
         self.evaluation = evaluation
         self.can_filter_search = standard_tools is True and (not evaluation or runtime_root == cwd)
+        self.can_select_material = (
+            self.can_filter_search
+            and isinstance(events.role, Role)
+            and events.role != Role.CODE_REVIEWER
+            and not fork_enabled()
+        )
         self.model = options.get("--model")
         if evaluation and not self.model:
             raise ValueError("评测必须指定模型")
@@ -178,6 +185,8 @@ class _Session:
         self.queued_reads: dict[str, int | str] = {}
         self._ticket_replies: dict[str, _Object] = {}
         self._search_replies: dict[str, tuple[int | None, _Object]] = {}
+        self._material_replies: dict[str, tuple[str, _Object]] = {}
+        self._abridged: list[tuple[str, object]] = []
         self._filtered_search: tuple[str, object] | None = None
         self._rechecks: set[str] = set()
         self.flush_at = 0.0
@@ -549,6 +558,14 @@ class _Session:
                 and item.get("error") is None
             )
             self._rechecks.discard(call_id)
+            if material := self._material_replies.pop(call_id, None):
+                original, sent = material
+                if successful and item.get("contentItems") == sent["contentItems"]:
+                    material_selection.record_delivery(
+                        material_delivery.KINDS[item["tool"]],
+                        original,
+                        sent["contentItems"][0]["text"],
+                    )
             if expected := self._search_replies.pop(call_id, None):
                 before, reply = expected
                 if successful and item.get("contentItems") == reply["contentItems"]:
@@ -646,14 +663,38 @@ class _Session:
         )
         _check_tool_outcome(name, result)
         self._guard_tools()
+        original = result
+        result = self._select_material(call_id, original)
         if self.evidence is not None:
-            self.evidence.record(call_id, name, params["arguments"], result)
+            self.evidence.record(
+                call_id,
+                name,
+                params["arguments"],
+                result,
+                original=original if result is not original else None,
+            )
         self.pending += _encode(id=request_id, result=result)
         self.meter.record_queued_replies(1)
 
     def check_timeout(self) -> None:
         if self.timeout is not None and monotonic() - self.started >= self.timeout:
             raise subprocess.TimeoutExpired("codex", self.timeout)
+
+    def _select_material(self, key: str, reply: _Object) -> _Object:
+        name, args = self.active_calls[key]
+        if (
+            not self.can_select_material
+            or name not in material_delivery.KINDS
+            or not material_selection.gemma_required()
+            or self.active_calls[key] in self._abridged
+        ):
+            return reply
+        result = material_delivery.compact_reply(self.cwd, name, args, reply, self._guard_tools)
+        if result is not reply:
+            self._material_replies[key] = reply["contentItems"][0]["text"], result
+            if name != "run_tests":
+                self._abridged.append(self.active_calls[key])
+        return result
 
     def _guard_tools(self) -> None:
         self.check_timeout()
@@ -696,11 +737,28 @@ class _Session:
         self._guard_tools()
         if self.can_filter_search and isinstance(self.events.role, Role):
             originals: tuple[_Object, ...] = tuple(results)
-            filter_search_results(self.cwd, self.events.role, calls, results, self._guard_tools)
+            # 混合搜读一旦省略任一段，同参重查两段都取当前完整结果。
+            is_selecting = self.can_select_material and material_selection.gemma_required()
+            if is_selecting and self._abridged:
+                eligible = [i for i, call in enumerate(calls) if call not in self._abridged]
+                subset = [results[i] for i in eligible]
+                filter_search_results(
+                    self.cwd,
+                    self.events.role,
+                    [calls[i] for i in eligible],
+                    subset,
+                    self._guard_tools,
+                )
+                for index, filtered in zip(eligible, subset, strict=True):
+                    results[index] = filtered
+            else:
+                filter_search_results(self.cwd, self.events.role, calls, results, self._guard_tools)
             for key, original, result in zip(batch, originals, results, strict=True):
                 if result is not original:
                     before = estimate_output_tokens(original["contentItems"][0]["text"])
                     self._search_replies[key] = before, result
+                    if is_selecting and self.active_calls[key][0] == "inspect_code":
+                        self._abridged.append(self.active_calls[key])
                 elif key in self._rechecks and result["success"]:
                     body = decode_reply(self.active_calls[key][0], result)
                     if (
@@ -710,6 +768,12 @@ class _Session:
                         and not re.search(r"(?m)^\[\d+ error=", body.text)
                     ):
                         self._search_replies[key] = None, result
+        original_diffs: dict[str, _Object] = {}
+        for index, key in enumerate(batch):
+            original = results[index]
+            results[index] = self._select_material(key, original)
+            if results[index] is not original and calls[index][0] == "git_diff":
+                original_diffs[key] = original
         if (
             self.evaluation
             and isinstance(self.events.role, Role)
@@ -718,7 +782,9 @@ class _Session:
             sample.record(self.cwd, self.events.role, calls, results)
         # CLI 完成事件不能证明模型看到了正文。按最终交付内容登记证据。
         if self.evidence is not None:
-            self.evidence.record_batch(list(zip(batch, calls, results, strict=True)))
+            self.evidence.record_batch(
+                list(zip(batch, calls, results, strict=True)), original_diffs=original_diffs
+            )
         # 按最终发送内容等待 CLI 确认，不能用编号已生成或宿主排队代替回执。
         if current_reads() is not None:
             for call_id, (name, _), result in zip(batch, calls, results, strict=True):

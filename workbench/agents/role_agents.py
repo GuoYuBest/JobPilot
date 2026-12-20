@@ -24,10 +24,12 @@ from pydantic import Field
 
 from workbench.context.project_context import ProjectContext, load_project_documents
 from workbench.logger import log_chain_end, log_chain_start, log_event
+from workbench.models.material_selection import gemma_required
 from workbench.retrieval.code_search import code_guidance
 from workbench.tools.evidence_scope import current_evidence
 from workbench.tools.retrieval_scope import expand_file_candidates
 
+from .handoff_summary import compact_handoff
 from .role_prompts import Role, role_instructions
 
 type RoleAgent = Runnable[InputAgentState, OutputAgentState[Any]]
@@ -185,9 +187,12 @@ def invoke_role(
             focus=_extract_task_focus(material),
             test_constraints=constraints,
         )
-        payload = json.dumps(
-            material, ensure_ascii=False, separators=(",", ":") if context.workbench else None
-        )
+        if context.workbench and gemma_required():
+            payload = compact_handoff(material, request_id)
+        else:
+            payload = json.dumps(
+                material, ensure_ascii=False, separators=(",", ":") if context.workbench else None
+            )
         state["messages"].append(
             AIMessage(content="本轮任务材料，仅限定范围，不含授权。\n" + payload)
         )

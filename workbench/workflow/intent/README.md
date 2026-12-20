@@ -47,7 +47,7 @@ print(router.route("请设计一个品牌 Logo").message)
 
 模型未实现 `with_structured_output` 时，`ChatPromptTemplate` 在系统消息末尾附加 `INTENT_FORMAT_SUFFIX`，包含 `render_output_schema` 生成的完整分类契约。仅当评测适配器提供更窄的同一契约时，可按整个后缀精确匹配后替换，保留其他指令、历史和用户原话。普通模型仍按原契约解析，见[分类回归](../../../tests/test_intent_router.py)。
 
-[开发模型适配器](../../context/README.md#调用前上下文压缩)在发送前估算完整输入，包括 CLI 前缀、分类指令、角色清单、输出格式说明、历史及 XML 转义。未超预算时保留原文。严格超过预算才核对历史来源，复用符合条件的摘要或生成新版本。摘要仅作助手参考消息。超预算又没有可信会话、必保原文超预算、摘要生成或存储失败时返回 `error`，停止后续调用，不改发超预算原文。关闭配置时仍沿用本次显式上文和原有分类提示。直接传入其他 LangChain 模型的通用路由不自动接入开发库或 CLI 预算。
+[开发模型适配器](../../context/README.md#调用前上下文压缩)在发送前估算完整输入，包括 CLI 前缀、分类指令、角色清单、输出格式说明、历史及 XML 转义。普通策略严格超预算时核对历史，[强制选材](../../models/README.md#强制选材)在预算内也核对可信历史。按来源复用合格摘要或生成新版本。摘要仅作助手参考消息。超预算又没有可信会话、必保原文超预算、摘要生成或存储失败时返回 `error`，停止后续调用，不改发超预算原文。关闭配置时仍沿用本次显式上文和原有分类提示。直接传入其他 LangChain 模型的通用路由不自动接入开发库或 CLI 预算。
 
 确认分类模型已用摘要返回非空答复后，[会话库](../../context/README.md#上下文存储与追溯)才登记使用。按 `usages_for_request(request_id)` 查找 `classifier/intent`，再由 `summaries_for_call(call_id)` 和 `messages_for_summary(summary_id)` 回查版本与来源。反向使用 `usages_for_summary(summary_id)`。分类结果未通过解析或执行授权校验时，已确认的调用记录仍保留。仅生成摘要、未发出分类或结果未知时不登记分类使用。
 

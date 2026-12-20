@@ -84,8 +84,8 @@ LangChain 的提示缓存不管理角色权限和源码变化。[工具宿主](.
 
 [context_compression.py](context_compression.py) 的 `prepare_context(messages, *, instructions, settings, request_id, model, model_name, output_schema="")` 供开发模型适配器组装单次输入。传入动态系统消息、项目资料、历史、任务材料和本轮原话，`instructions` 包括实际的 CLI 前缀和换行，`output_schema` 为另行发送的序列化回执契约。传入统一[开发配置](../../backend/config/README.md#开发专用-codex)的 `context` 快照和宿主核实的请求编号。
 
-- `PreparedContext.prompt` 是可直接发送的 XML 消息和前缀，`tokens` 还计入回执契约。`estimate_tokens` 复用 langchain-core 1.9.5 的 `count_tokens_approximately`，以中文为主的输入按每字符约一个 Token 估算，包括 XML 转义和单条输入开销。估算不包含供应商隐式提示，不能代替实际用量。关闭时或估算值不超过预算时保持原输入，不查库、不调用摘要模型。
-- 超预算时按本次请求已绑定的可信会话核对原文。仅压缩系统消息后、首条无来源材料前的连续历史，核对消息编号、角色和内容。当前原话、澄清、规则、任务和验收材料、权限前缀及回执契约均保留。历史摘要放入标明仅作参考的助手消息，沿用 `get_buffer_string(format="xml")` 转义。权限仍由宿主独立判定。
+- `PreparedContext.prompt` 是可直接发送的 XML 消息和前缀，`tokens` 还计入回执契约。`estimate_tokens` 复用 langchain-core 1.9.5 的 `count_tokens_approximately`，以中文为主的输入按每字符约一个 Token 估算，包括 XML 转义和单条输入开销。估算不包含供应商隐式提示，不能代替实际用量。关闭时保持原输入，不查库、不调用摘要模型。开启后，普通策略仅在超预算时压缩，[强制 Gemma 选材](../models/material_selection.py)在有可信历史时也压缩预算内输入。
+- 触发后按本次请求已绑定的可信会话核对原文。仅压缩系统消息后、首条无来源材料前的连续历史，核对消息编号、角色和内容。当前原话、澄清、规则、任务和验收材料、权限前缀及回执契约均保留。历史摘要放入标明仅作参考的助手消息，沿用 `get_buffer_string(format="xml")` 转义。权限仍由宿主独立判定。
 - 仅当最新版本全部来源与本轮历史前缀一致且正文仍符合上限时复用。`messages_for_summary` 按写入顺序返回来源，压缩模块按请求开始顺序聚合问答，再逐条核对原文编号，避免并发答复逆序导致重复生成。原输入超预算后，复用结果达到或低于目标才直接返回，仍高于目标时连同父摘要继续压缩，优先保留最近原文。若必保内容和摘要标识已占满目标，则以预算为限。缺少可信会话、无可压缩原文或空间不足时明确停止。
 - `model` 须为宿主允许的只读、无工具、无重试、`cache=False` 的专用聊天模型，`model_name` 为宿主提供的生成模型标识。摘要模型接收 `ChatPromptTemplate` 与 `MessagesPlaceholder` 生成的消息，按这些消息直接序列化的 XML 计算其预算。适配器不能额外拼入分类或角色指令，也不能递归压缩。沿用外层开发请求的本地追踪和 LangChain 回调，摘要链显式清除执行角色，阶段为 `summary`。摘要仅接受非空纯文本，拒绝工具调用和超出上限的输出。
 - 每版正文和直接来源由 `ContextStore.save_summary` 一起提交，再次压缩标记实际输入的父摘要。仅携带父摘要的首段收到非空纯文本答复后，先用 `ContextStore.record_usage` 登记 `summarizer/summary` 调用，再校验子摘要长度。超限时保留这次使用记录并停止，不保存子版本。空答复或结果未知不登记。`PreparedContext.summary_id` 仅标识待发送的摘要，分类或角色的使用记录仍应由适配器在实际调用得到确认后写入。禁止把准备结果计为已使用。只记录固定的 `context.summarized` 保存事件，不记录正文。
@@ -101,7 +101,13 @@ LangChain 的提示缓存不管理角色权限和源码变化。[工具宿主](.
 
 摘要使用独立的无缓存、无角色实例。只接受 `summary` 阶段且无执行授权的调用。摘要输入只含摘要模板和已核实的来源。发送各批及使用摘要的目标调用前重新核对取消和监测状态。
 
-仓库设置 `development.context.summary_provider=codex`，工作台超预算时由 Codex CLI 生成新历史摘要。显式改为 `local` 后可选用[本机摘要模型](../models/local_summary.py)。预算内或复用合格摘要时不会初始化本机客户端。不会改变桌面 Codex 自身的对话压缩机制。
+普通策略按 `development.context.summary_provider` 选择 Codex CLI 或 [本机摘要模型](../models/local_summary.py)。不会改变桌面 Codex 自身的对话压缩机制。
+
+工作台强制 Gemma 选材且开启上下文压缩时，即使配置值为 `codex`，也只允许摘要映射指向的本机 Gemma。复用 [open_gemma_client 与 invoke_gemma](../models/gemma_client.py) 核实回环地址、模型、结束原因和用量。无可核实历史时，预算内保持原输入，超预算停止。模型配置不符、摘要失败或结果未知时停止，不切换到 Codex。短历史加上摘要标识可能反而变长。
+
+强制策略为 `SummarizationMiddleware` 设置 `trigger=("messages", 2)` 和 `keep=("messages", 1)`，由它选中全部已核实历史，保留最后一条用户消息。复用前由宿主逐版核对模型与来源。整段历史已覆盖时复用合格版本，新增历史与父摘要合并压缩。父链中出现不同模型时从可信原文重建。LangChain 中间件不核对持久化来源和模型谱系。见[离线回归](../../tests/test_local_summary.py)。
+
+[历史评测](../evaluation/history_eval.py)的 `evaluate_history()` 仅供获准后显式调用。使用独立进程、临时任务库及日志，以虚构问答实际调用本机摘要，核对任务编号、只读限制、数量和字段关键词，检查来源与当前原话，比较前后 XML 估算量。通过 `get_usage_metadata_callback` 另列模型上报用量。关键词命中不证明语义完全正确。评测不发送下游 Codex 请求，无法证明整题收益。
 
 - [配置入口](../../backend/config/README.md)的 `get_assist_llm("summary")` 与网页摘要共用本机选型。开发流程独立复用 [create_ollama](../../backend/llm/ollama_client.py) 创建的 LangChain 客户端，关闭思考、云追踪、代理和缓存，最后一次使用后释放。业务 `open_llm` 会写业务日志，开发侧因此直接调用官方聊天模型，模型耗时沿用开发链回调。历史以转义后的 XML 作为一条用户消息，禁止工具和执行。
 - 生成前按本机窗口的六分之一限制输出和单版摘要，另留 256 个 Token 给聊天模板。输入按剩余窗口和开发预算的较小值限制 XML 的 UTF-8 字节数，使用同一套分批、拆分和原文回拼校验。该保守估算无法证明服务端实际容量。窗口不足、回执模型不符、结束原因不为 `stop` 或调用状态未知时停止，不自动改用 Codex 或重发。见[本机摘要模拟测试](../../tests/test_local_summary.py)。
@@ -113,6 +119,6 @@ LangChain 的提示缓存不管理角色权限和源码变化。[工具宿主](.
 - LangChain 生命周期回调继续统计运行耗时。回调无法独立确认 CLI 失败事件、答复文件和所用版本，因此在适配器确认答复后登记。未发送、调用失败、超时、丢失答复或空答复均不登记。写入无法确认时停止，可能已有工作区改动，须按原编号核实，禁止自动重试。开发日志及监测事件只展示固定的摘要保存提示，不提供摘要正文或来源。
 - 预算或来源不满足要求时，[路由器](../workflow/intent/README.md#结果与边界)返回 `error` 和固定原因。验证见[模拟 CLI 测试](../../tests/test_development.py)，包含契约使输入恰好达到预算及超出 1 个估算 Token、只读摘要、取消、异常停机及多阶段追溯。
 
-[角色选材](context_compression.py)先保留任务、规则、历史和输出契约。复用 LangChain 的 get_buffer_string、count_tokens_approximately 按 XML 转义后的完整输入计量。优先容纳整批本轮变动，再按剩余额度检索定位，超限仅放弃可选材料。历史压缩后的输入不预读，不用摘要替换本轮任务。
+[角色选材](context_compression.py)先保留任务、规则、历史和输出契约。复用 LangChain 的 get_buffer_string、count_tokens_approximately 按 XML 转义后的完整输入计量。优先容纳整批本轮变动，再按剩余额度检索定位，超限仅放弃可选材料。普通策略压缩后不预读。强制 Gemma 选材时以 `PreparedContext.messages` 中压缩后的消息重新核对 XML 和预算，再加入当前证据，不恢复被压缩的历史。独占定位要求的源码证据装不下时停止。
 
 独测和审查在变动原文能完整送达时，才允许[源码摘录](source_context.py)引用同一消息内的变动段号。路径、文件快照、行号和正文均相同且引用更短时合并连续行。保留标题、独有行和缺口，不扩大核实范围。LangChain 的消息裁剪无法核实源码版本和回执段号，复用[沙箱分段](../models/role_reads.py)和[已核对的行区间](../tools/source_tools.py)。整批超限、截断、脱敏、读取失败或版本不符时不去重。见[回退与跨角色回归](../../tests/test_role_reads.py)。
