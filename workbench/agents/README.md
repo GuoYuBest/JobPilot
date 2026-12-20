@@ -4,7 +4,7 @@
 
 [角色调用](role_agents.py)为点名文件传入[宿主混合召回](../retrieval/README.md#文件内混合检索)回调，保留请求内一次选择和静态回退。
 
-[角色调用](role_agents.py)复用 LangChain 的 `set_config_context` 传入本次推理档位、定位及计量容器。只从本轮材料的文档、直接依赖、开发项和独立验证提取非空证据字段名，供[阶段指令](../models/role_contract.py)选择读法。历史和自由文本不参与。角色实例不保存请求状态。由[工作流](../workflow/intent/README.md#项目经理分派)核准分派和恢复范围。
+[角色调用](role_agents.py)复用 LangChain 的 `set_config_context` 传入本次选模建议档位、定位及计量容器。只从本轮材料的文档、直接依赖、开发项和独立验证提取非空证据字段名，供[阶段指令](../models/role_contract.py)选择读法。历史和自由文本不参与。角色实例不保存请求状态。由[工作流](../workflow/intent/README.md#项目经理分派)核准分派和恢复范围。
 
 本目录定义可跨项目复用的开发 Agent 角色。具体技术栈、目录范围和检查命令由目标项目规定。在 JobPilot 中遵循[项目规则](../../AGENTS.md)。
 

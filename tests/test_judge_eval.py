@@ -84,6 +84,9 @@ def test_isolated_codex_batch_and_local_sdk(
             assert forbidden not in text
         assert "原回答" in text and "保持接口不变" in text
         assert command[-1] == "-" and command[command.index("--model") + 1] == "review-only"
+        assert [arg for arg in command if arg.startswith("model_reasoning_effort=")] == [
+            'model_reasoning_effort="low"'
+        ]
         assert {
             "--ephemeral",
             "--ignore-user-config",

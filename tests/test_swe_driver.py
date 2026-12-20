@@ -55,21 +55,62 @@ def _handshake(root: Path, write: bool = True) -> dict[str, object]:
     }
 
 
-def test_runtime_policy_checks_and_sends_selected_effort() -> None:
+def test_runtime_policy_may_select_a_model_but_cannot_override_low() -> None:
     with evaluation_workspace("gpt-test", runtime_policy=True) as root:
         cmd = codex_command("codex", False)[1]
-        assert "--model" not in cmd and 'model_reasoning_effort="low"' not in cmd
-        cmd.extend(["--model", "gpt-test", "-c", 'model_reasoning_effort="high"', "-"])
-        session = _Session(
-            cmd, root, b"prompt", CodexEvents(None), TurnMeter(), evaluation_effort="high"
-        )
+        assert "--model" not in cmd
+        cmd.extend(["--model", "gpt-test", "-"])
+        session = _Session(cmd, root, b"prompt", CodexEvents(None), TurnMeter())
+        assert session.args.count('model_reasoning_effort="low"') == 1
         session.receive(b'{"id":1,"result":{}}')
         handshake = _handshake(root, False)
-        with pytest.raises(ValueError, match="无法确认"):
-            session.receive(json.dumps(dict(id=2, result=handshake)).encode())
-        handshake["reasoningEffort"] = "high"
         session.receive(json.dumps(dict(id=2, result=handshake)).encode())
-        assert json.loads(session.pending)["params"]["effort"] == "high"
+        assert json.loads(session.pending)["params"]["effort"] == "low"
+        for effort in ("high", None):
+            with pytest.raises(ValueError, match="推理档位"):
+                _Session(
+                    cmd, root, b"prompt", CodexEvents(None), TurnMeter(), evaluation_effort=effort
+                )
+
+
+def test_command_requires_exactly_one_low_effort_option() -> None:
+    with evaluation_workspace("gpt-test") as root:
+        cmd = codex_command("codex", False)[1]
+        option = 'model_reasoning_effort="low"'
+        index = cmd.index(option)
+        for invalid in (
+            [*cmd[: index - 1], *cmd[index + 1 :]],
+            [*cmd[:index], 'model_reasoning_effort="high"', *cmd[index + 1 :]],
+            [*cmd, "-c", option],
+            [*cmd, "-c", 'model_reasoning_effort = "medium"'],
+        ):
+            with pytest.raises(ValueError, match="推理档位"):
+                _Session([*invalid, "-"], root, b"prompt", CodexEvents(None), TurnMeter())
+
+
+@pytest.mark.parametrize("evaluation", [False, True])
+@pytest.mark.parametrize("effort", ["medium", "high", None, "missing"])
+def test_unconfirmed_effort_blocks_turn(evaluation: bool, effort: str | None) -> None:
+    root, cmd = codex_command("codex", False)
+    role = Role.CODE_REVIEWER
+    session = _Session(
+        [*cmd, "--model", "gpt-test", "-"],
+        root,
+        b"prompt",
+        CodexEvents(role),
+        TurnMeter(role.value),
+        standard_tools=True,
+        evaluation=evaluation,
+    )
+    session.receive(b'{"id":1,"result":{}}')
+    handshake = _handshake(root, False)
+    if effort == "missing":
+        del handshake["reasoningEffort"]
+    else:
+        handshake["reasoningEffort"] = effort
+    with pytest.raises(ValueError, match="推理档位"):
+        session.receive(json.dumps(dict(id=2, result=handshake)).encode())
+    assert b"turn/start" not in session.pending
 
 
 def test_only_skill_path_compression_can_be_enabled() -> None:
@@ -181,7 +222,7 @@ assert {"read_batch","search_code","run_lint"} <= {t["name"] for t in group["too
 assert {t["name"] for t in group["tools"] if t.get("deferLoading")} == {
     "git_diff","check_diff","run_tests","run_lint","type_check","verify_python","find_references"}
 send(id=2,result=json.loads(sys.argv[1]))
-assert "effort" not in rpc("turn/start")["params"]
+assert rpc("turn/start")["params"]["effort"] == "low"
 send(id=3,result={"turn":{"id":"r"}})
 def notify(method,**data):
     send(method=method,params=dict(threadId="t",turnId="r",**data))
@@ -213,7 +254,6 @@ assert not sys.stdin.read()
 def test_workbench_protocol_batches_reads_separately_before_and_after_verification() -> None:
     root, command = codex_command("codex", True)
     handshake = _handshake(root)
-    handshake["reasoningEffort"] = None
     spawn = subprocess.Popen
     role = Role.BACKEND_DEVELOPER
     meter = TurnMeter(role.value)
@@ -323,6 +363,7 @@ def test_fork_binds_source_and_role_before_tool_dispatch(tmp_path: Path) -> None
                 session.receive(json.dumps(dict(id=2, result=handshake)).encode())
         handshake["thread"] = thread
         session.receive(json.dumps(dict(id=2, result=handshake)).encode())
+        assert json.loads(session.pending)["params"]["effort"] == "low"
         assert json.loads(session.pending)["params"]["input"][0]["text"] == "private"
         session.receive(b'{"id":3,"result":{"turn":{"id":"r"}}}')
         args = dict(action="git_diff", args=dict(include_status=True))
@@ -700,7 +741,7 @@ def test_only_runtime_workspace_filters_search_results(mode: str, tmp_path: Path
     ):
         command = codex_command("codex", False)[1]
         if mode != "fixed":
-            command.extend(["--model", "gpt-test", "-c", 'model_reasoning_effort="low"'])
+            command.extend(["--model", "gpt-test"])
         if mode == "mismatch":
             root = tmp_path
             command[command.index("--cd") + 1] = str(root)
@@ -734,7 +775,6 @@ def test_only_runtime_workspace_filters_search_results(mode: str, tmp_path: Path
                 schema_text="",
                 shared="",
                 model="gpt-test",
-                effort="low",
                 parts=None,
                 metrics=None,
             )

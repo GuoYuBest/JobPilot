@@ -17,7 +17,6 @@ from tempfile import TemporaryDirectory, gettempdir
 from time import monotonic, sleep
 from typing import Any
 
-from backend.config import REASONING_EFFORTS
 from workbench.agents import ROLE_REGISTRY, Role
 from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.logger.codex_events import CodexEvents
@@ -37,6 +36,9 @@ from .event_stream import READ_SIZE, EventLines
 from .native_usage import NativeUsage
 
 type _Object = dict[str, Any]
+
+CODEX_EFFORT = "low"
+CODEX_EFFORT_OPTION = f'model_reasoning_effort="{CODEX_EFFORT}"'
 
 _READ_WINDOW_SECONDS = 0.040
 _WARM_TOOL_FLAGS = ("--disable", "shell_tool")
@@ -76,7 +78,7 @@ class _Session:
         standard_tools: bool = False,
         evaluation: bool = True,
         runtime_root: Path | None = None,
-        evaluation_effort: str | None = "low",
+        evaluation_effort: str | None = CODEX_EFFORT,
         is_parent: bool = False,
     ) -> None:
         # 只消费宿主 codex_command 生成的参数，拒绝不认识的新开关。
@@ -93,8 +95,11 @@ class _Session:
         self.resume_source = False
         self.history_path: Path | None = None
         options: dict[str, str] = {}
+        efforts: list[str] = []
         for flag, value in zip(command[6:-1:2], command[7:-1:2], strict=True):
             if flag in ("-c", "--disable") or (flag, value) == ("--enable", "compress_skill_paths"):
+                if flag == "-c" and value.partition("=")[0].strip() == "model_reasoning_effort":
+                    efforts.append(value)
                 self.args.extend((flag, value))
             elif (
                 flag in ("--cd", "--sandbox", "--model", "--output-last-message", "--output-schema")
@@ -103,6 +108,8 @@ class _Session:
                 options[flag] = value
             else:
                 raise ValueError("不支持的 SWE 参数")
+        if evaluation_effort != CODEX_EFFORT or efforts != [CODEX_EFFORT_OPTION]:
+            raise ValueError("Codex 推理档位必须唯一指定为 low")
         self.cwd = cwd
         self.evaluation = evaluation
         self.can_filter_search = standard_tools is True and (not evaluation or runtime_root == cwd)
@@ -118,7 +125,6 @@ class _Session:
             if (
                 not evaluation
                 or not self.model
-                or evaluation_effort != "low"
                 or not self.can_write
                 or is_parent
                 or shared
@@ -188,11 +194,8 @@ class _Session:
         self.shared = shared
         self.turn: _Object = {
             "input": [{"type": "text", "text": text[len(shared) :], "text_elements": []}],
+            "effort": CODEX_EFFORT,
         }
-        if evaluation and evaluation_effort is not None:
-            if evaluation_effort not in REASONING_EFFORTS:
-                raise ValueError("未知的评测推理档位")
-            self.turn["effort"] = evaluation_effort
         if not is_parent and "--output-schema" in options:
             self.turn["outputSchema"] = json.loads(Path(options["--output-schema"]).read_bytes())
         self.events = events
@@ -295,6 +298,8 @@ class _Session:
             )
             self.pending_id = 2
         elif self.pending_id == 2:
+            if result.get("reasoningEffort") != CODEX_EFFORT:
+                raise ValueError("无法确认 Codex 推理档位为 low")
             sandbox = result["sandbox"]
             expected_ephemeral = not (self.is_parent or self.resume_source)
             if (
@@ -306,7 +311,6 @@ class _Session:
                 or not isinstance(result["model"], str)
                 or not result["model"].strip()
                 or (self.model is not None and result["model"] != self.model)
-                or ("effort" in self.turn and result["reasoningEffort"] != self.turn["effort"])
                 or sandbox["type"] != self.sandbox
                 or sandbox.get("networkAccess", False) is not False
                 or sandbox.get("writableRoots")
@@ -1009,7 +1013,7 @@ def run_metered(
     standard_tools: bool = False,
     evaluation: bool = True,
     runtime_root: Path | None = None,
-    evaluation_effort: str | None = "low",
+    evaluation_effort: str | None = CODEX_EFFORT,
 ) -> None:
     """单次发送。仅只读需求分析可将已完成的临时线程交给同请求的计划拆分。"""
     try:

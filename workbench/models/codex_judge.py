@@ -13,6 +13,7 @@ from workbench.logger.codex_events import CodexEvents
 
 from .codex_workspace import CHILD_MARKER, build_child_environment, resolve_codex_cli
 from .event_stream import read_event_stream
+from .swe_driver import CODEX_EFFORT_OPTION
 
 _DISABLED_FEATURES = (
     "shell_tool",
@@ -67,7 +68,7 @@ def request_judgment(
             "-c",
             "project_doc_max_bytes=0",
             "-c",
-            'model_reasoning_effort="low"',
+            CODEX_EFFORT_OPTION,
             *(arg for feature in _DISABLED_FEATURES for arg in ("--disable", feature)),
             "--output-schema",
             str(contract),

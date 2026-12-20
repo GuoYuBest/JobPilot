@@ -348,7 +348,6 @@ class CodexChatModel(BaseChatModel):
         ):
             raise ContextCompressionError("Gemma 定位与当前角色或评测条件不一致")
         require_sources = evidence is not None and role is not None and phase != "breakdown"
-        effort: str | None = None
         if role is None:
             if not evidence:
                 command.extend(["--disable", "shell_tool", "--disable", "view_image"])
@@ -362,7 +361,8 @@ class CodexChatModel(BaseChatModel):
             can_assign_effort = (can_write and phase in ("task", "repair", "test")) or (
                 role is Role.CODE_REVIEWER and phase == "review"
             )
-            model, effort = self.settings.resolve_role(
+            # 风险和返修建议仍用于本机选模，推理档位由工作台统一指定。
+            model, _ = self.settings.resolve_role(
                 config.get("jobpilot_effort") if can_assign_effort and not fixed else None,
                 planning=role is Role.PROJECT_MANAGER and phase in ("document", "breakdown"),
             )
@@ -390,14 +390,12 @@ class CodexChatModel(BaseChatModel):
             for key, value in options.items():
                 command.extend(["-c", f'shell_environment_policy.set.{key}="{value}"'])
         if evaluation is not None and fixed:
-            model, effort = evaluation.model, "low"
+            model = evaluation.model
         else:
             if evaluation is not None and model is None:
                 model = evaluation.model
             if model is not None:
                 command.extend(["--model", model])
-            if effort is not None:
-                command.extend(["-c", f'model_reasoning_effort="{effort}"'])
         # 共同的只读工具用法放在角色资料之前，写入权限与执行约束仍随本次调用下发。
         common = _INSTRUCTIONS
         if standard_tools:
@@ -583,7 +581,6 @@ class CodexChatModel(BaseChatModel):
             schema_text=schema_text,
             shared=shared,
             model=model,
-            effort=effort,
             parts=parts,
             metrics=metrics if isinstance(metrics, dict) else None,
         )

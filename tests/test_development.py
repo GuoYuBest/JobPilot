@@ -2272,6 +2272,9 @@ def test_cli_summary_tracks_each_confirmed_call_and_stage(
     assert _read_options(cli, "--model") == ["classifier"] * 2 + ["worker"] * 7
     _assert_permissions(cli, ["read-only"] * 4 + ["workspace-write"] * 4 + ["read-only"])
     summary_args = cli.call_args_list[0].args[0]
+    assert [arg for arg in summary_args if arg.startswith("model_reasoning_effort=")] == [
+        'model_reasoning_effort="low"'
+    ]
     assert {"shell_tool", "mcp_servers={}", "project_doc_max_bytes=0"} <= set(summary_args)
     assert {"view_image", "sleep_tool"} <= set(summary_args)
     assert _project_doc_limits(summary_args) == ["project_doc_max_bytes=0"]
@@ -3574,13 +3577,15 @@ def test_dispatch_selects_optional_roles_locations_and_repair_effort(
     assert task and delivery_gap(task.state) is None
     assert task.state.can_resume_plan((backend, frontend, Role.TEST_ENGINEER))
     runs = task.state.dispatch_runs
+    plan = task.state.breakdown
+    assert plan and plan.dispatch and plan.dispatch.requested_effort(1, 1) == "medium"
     assert [(r.phase, r.effort, r.escalated) for r in runs] == [
-        ("document", "medium", False),
+        ("document", "low", False),
         ("task", "low", False),
         ("test", "low", False),
-        ("repair", "medium", True),
+        ("repair", "low", False),
         ("test", "low", False),
-        ("review", "high", False),
+        ("review", "low", False),
     ]
     assert all(run.role != frontend for run in runs)
     update = EventFeed(tmp_path).read()

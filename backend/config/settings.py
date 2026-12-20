@@ -268,7 +268,7 @@ class DevelopmentSettings(_Section):
     def resolve_role(
         self, effort: str | None = None, *, planning: bool = False
     ) -> tuple[str | None, str | None]:
-        """只接受档位建议，先限制推理强度，再按生效档位选择本机配置的模型。"""
+        """按上限约束建议档位并选模，返回模型和选模依据。Codex 实发档位由适配器固定。"""
         requested = self.reasoning.planning if planning else effort
         if requested is None:
             return self.role_model, None

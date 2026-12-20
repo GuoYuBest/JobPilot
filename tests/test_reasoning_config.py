@@ -67,17 +67,18 @@ def test_reject_invalid_reasoning_config(config: dict[str, str]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("role", "phase", "granted", "requested", "expected_model", "expected_effort"),
+    ("role", "phase", "granted", "requested", "expected_model"),
     [
-        (Role.PROJECT_MANAGER, "document", False, "high", "planner", "medium"),
-        (Role.PROJECT_MANAGER, "breakdown", False, None, "planner", "medium"),
-        (Role.BACKEND_DEVELOPER, "task", True, "xhigh", "expert", "high"),
-        (Role.BACKEND_DEVELOPER, "repair", True, "medium", "planner", "medium"),
-        (Role.TEST_ENGINEER, "test", True, "low", "base", "low"),
-        (Role.CODE_REVIEWER, "review", False, "high", "expert", "high"),
-        (Role.BACKEND_DEVELOPER, "task", True, None, "base", None),
-        (Role.BACKEND_DEVELOPER, "task", False, "high", "base", None),
-        (None, None, False, "high", "classifier", None),
+        (Role.PROJECT_MANAGER, "document", False, "high", "planner"),
+        (Role.PROJECT_MANAGER, "breakdown", False, None, "planner"),
+        (Role.BACKEND_DEVELOPER, "task", True, "xhigh", "expert"),
+        (Role.BACKEND_DEVELOPER, "repair", True, "medium", "planner"),
+        (Role.FRONTEND_DEVELOPER, "repair", True, "high", "expert"),
+        (Role.TEST_ENGINEER, "test", True, "low", "base"),
+        (Role.CODE_REVIEWER, "review", False, "high", "expert"),
+        (Role.BACKEND_DEVELOPER, "task", True, None, "base"),
+        (Role.BACKEND_DEVELOPER, "task", False, "high", "base"),
+        (None, None, False, "high", "classifier"),
     ],
 )
 @pytest.mark.parametrize("mode", ["regular", "fixed", "runtime"])
@@ -90,7 +91,6 @@ def test_role_command_and_metrics(
     granted: bool,
     requested: str | None,
     expected_model: str,
-    expected_effort: str | None,
 ) -> None:
     monkeypatch.delenv(CHILD_MARKER, raising=False)
     settings = DevelopmentSettings(
@@ -164,9 +164,10 @@ def test_role_command_and_metrics(
     finally:
         shutdown_llm_logging()
     if mode == "fixed":
-        expected_model, expected_effort = "calibrated", "low"
+        expected_model = "calibrated"
+    if transport is standard:
+        assert transport.call_args.kwargs["evaluation_effort"] == "low"
     if mode != "regular":
-        assert transport.call_args.kwargs["evaluation_effort"] == expected_effort
         assert "mcp_servers={}" in command
         assert "sandbox_workspace_write.network_access=false" in command
     assert command.count("--model") == 1
@@ -186,13 +187,14 @@ def test_role_command_and_metrics(
         else []
     )
     flags = [item for item in command if item.startswith("model_reasoning_effort=")]
-    assert flags == ([f'model_reasoning_effort="{expected_effort}"'] if expected_effort else [])
+    assert flags == ['model_reasoning_effort="low"']
+    assert command[command.index(flags[0]) - 1] == "-c"
     if settings.standard_tools:
         assert "虚构片段" in prompt
         # 未启用预算时，未经增补的完整消息只序列化一次。
         assert sum(len(call.args[0]) == 3 for call in render.call_args_list) == 1
     assert metrics == {
         "model": expected_model,
-        "effort": expected_effort,
+        "effort": "low",
         "context_chars": len(prompt),
     }

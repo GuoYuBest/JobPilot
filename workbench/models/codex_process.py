@@ -18,7 +18,7 @@ from workbench.workflow.task_store import check_cancellation
 from .codex_workspace import build_child_environment, configured_codex_model, current_evaluation
 from .event_stream import read_event_stream
 from .execution_monitor import run_execution
-from .swe_driver import PlanningStep, run_metered
+from .swe_driver import CODEX_EFFORT, PlanningStep, run_metered
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +40,6 @@ class CodexCall:
         schema_text: str,
         shared: str,
         model: str | None,
-        effort: str | None,
         parts: dict[str, int] | None,
         metrics: dict[str, object] | None,
     ) -> str:
@@ -77,7 +76,7 @@ class CodexCall:
             events = CodexEvents(role)
             payload = prompt.encode("utf-8")
             if metrics is not None:
-                metrics.update(model=model, effort=effort, context_chars=len(prompt))
+                metrics.update(model=model, effort=CODEX_EFFORT, context_chars=len(prompt))
             env = build_child_environment()
             try:
                 if (
@@ -109,7 +108,7 @@ class CodexCall:
                             if workspace and workspace.runtime_policy and standard_tools
                             else None
                         ),
-                        evaluation_effort=effort,
+                        evaluation_effort=CODEX_EFFORT,
                         prompt=payload,
                         shared=shared,
                         planning=planning,

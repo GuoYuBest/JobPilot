@@ -137,7 +137,6 @@ def test_cancellation_before_any_transport(
             schema_text="{}",
             shared="",
             model=None,
-            effort=None,
             parts=None,
             metrics=metrics,
         )

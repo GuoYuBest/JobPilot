@@ -126,7 +126,7 @@ LangChain 的 StructuredTool 回调看不到 CLI 原生补丁及宿主签收，�
 
 [首轮资料](../context/source_context.py)在已监测、启用标准工具且未使用摘要的工作台角色调用中尝试[预检索](retrieval_scope.py)。宿主向[检索模块](../retrieval/README.md)提供清单内已跟踪的工作台 Python、监测台 TypeScript/TSX 和公开测试快照。点名文件还须匹配可读清单，明确限制范围时跳过扩展。源码坐标、接口、补查提示和既有点名片段共用 1800 字符预算。出现缺口由本角色按权限补查。LangChain 的消息组装不核验 Git 文件身份，因此沿用工具清单和文件快照。
 
-[开发配置](../../backend/config/README.md)启用后，普通工作台和 SWE 工作台由[适配器](../models/codex_model.py)在同一次角色调用中使用 [App Server](../models/swe_driver.py)。在本机 codex-cli 0.178.0-alpha.5 验证了实验协议 `thread/start.dynamicTools`，用 `jobpilot` 命名空间接收 `item/tool/call`。不部署 MCP 服务，不改全局配置。普通工作台保留模型配置和默认推理强度，SWE 默认核验校准模型与 low，实际调度策略按每次选定的模型和明确指定的档位核验。协议、监测或回执不匹配即停止，不自动重发。
+[开发配置](../../backend/config/README.md)启用后，普通工作台和 SWE 工作台由[适配器](../models/codex_model.py)在同一次角色调用中使用 [App Server](../models/swe_driver.py)。在本机 codex-cli 0.178.0-alpha.5 验证了实验协议 `thread/start.dynamicTools`，用 `jobpilot` 命名空间接收 `item/tool/call`。不部署 MCP 服务，不改全局配置。普通工作台保留模型配置，SWE 默认核验校准模型。两者均核验固定的 `low` 档位。协议、监测或回执不匹配即停止，不自动重发。
 
 标准工具共 19 项。每个角色只注册下列子集，调用也按这份名单校验。共同的五项为 `search_files`、`search_code`、`inspect_code`、`read_batch`、`git_status`。差异检查指 `git_diff`、`check_diff`。Python 验证指 `run_tests`、`run_lint`、`type_check`、`verify_python`，仅在有执行权限时提供。
 

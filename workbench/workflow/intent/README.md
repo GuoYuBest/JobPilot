@@ -86,7 +86,7 @@ print(router.route("请设计一个品牌 Logo").message)
 
 - 单项建议在 `single_delivery.dispatch` 返回方案，开发、独立测试、只读审查编号依次为 1、2、0。另行拆分时方案放在 `tasks` 同级，按原数组编号逐项安排，有开发时另给审查编号 0。模型返回与持久化计划共用 Pydantic 必填字段。调度方案和角色的 `optional` 标志不可省略。任务状态须有 `dispatch_runs` 数组，尚未派发时为空。缺失字段拒绝加载，不补默认值。
 - 项目经理分别评估难度 L1 至 L4、风险和必要人数，在 `reason` 说明依据。单项用 `single`，多项按依赖建议 `serial` 或 `parallel`。并行建议须有可独立调度项。当前执行器共用工作区且按回执前缀恢复，按依赖串行调用。LangChain 的 `RunnableParallel` 不隔离写入，也不保证原子保存各分支的回执。
-- 每项 `effort` 按局部难度建议 low、medium、high 或 xhigh，风险设下限。确认缺陷后只按本开发项被指向的批次逐级提升。最终按[本机配置](../../../backend/config/README.md#开发专用-codex)封顶并选模型。推理变化不会触发重试、修改授权或重置修复计数。
+- 每项 `effort` 按局部难度建议 low、medium、high 或 xhigh，风险设下限。确认缺陷后只按本开发项被指向的批次逐级提升。最终按[本机配置](../../../backend/config/README.md#开发专用-codex)封顶并选模型。工作台发出的 Codex 请求固定使用 `low`。建议变化不会触发重试、修改授权或重置修复计数。
 - `locations` 引用项目经理提供的最多三处定位，从 1 起，空数组沿用全部。新文档中的引用越界时拒绝计划。保留完整验收和可见的最新交接。按请求复用核实过的[只读结果](../../tools/README.md)，源文件变更后重新核对。
 - 复用 LangChain 的 `set_config_context`、`BaseChatModel` 和生命周期回调。调用返回时将宿主下发的模型、档位、输入字符数及搜读复用计数随本步快照写入 `dispatch_runs`。规划和审查的 `task_id` 为 `null`，其他调用指向计划中的正整数编号。仅与同项上次实际下发档位比较确认升级。缺测保持空值，分工理由不写进开发日志。
 - 每次分派由宿主生成[调用编号](../../logger/README.md#查看一次调用) `agent_call_id`，随阶段快照保存，同任务内不得重复。LangChain 回调不掌握回执归属。[任务状态](task_state.py)复用证据核对顺序，仅当非规划调用与已保存回执逐项匹配时关联。旧记录缺号不补写，编号不授予权限或证明执行成功。见[多轮回归](../../../tests/test_development.py)。

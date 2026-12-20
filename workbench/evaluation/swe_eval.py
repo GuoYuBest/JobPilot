@@ -265,7 +265,7 @@ def main() -> None:
         "--native-agents", action="store_true", help="JP-001 直连使用原生主线程和两个子线程"
     )
     forks.add_argument(
-        "--runtime-policy", action="store_true", help="按本机配置和调度计划选择模型和档位"
+        "--runtime-policy", action="store_true", help="按本机配置和调度计划选模型，推理固定 low"
     )
     forks.add_argument("--fork", action="store_true", help="工作台从本轮公共资料派生独立临时会话")
     forks.add_argument("--warm-fork", action="store_true", help="工作台先额外推理一次，再分叉")

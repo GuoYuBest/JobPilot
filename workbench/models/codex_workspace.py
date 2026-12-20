@@ -17,7 +17,7 @@ from backend.config import DevelopmentSettings
 from backend.config.settings import CodexModel
 from workbench.tools.evidence_gate import check_workspace
 
-from .swe_driver import fork_enabled, planning_session
+from .swe_driver import CODEX_EFFORT_OPTION, fork_enabled, planning_session
 
 CHILD_MARKER = "JOBPILOT_CODEX_CHILD"
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -107,6 +107,8 @@ def codex_command(
         "-c",
         'approval_policy="never"',
         "-c",
+        CODEX_EFFORT_OPTION,
+        "-c",
         'web_search="disabled"',
         "-c",
         f'shell_environment_policy.set.{CHILD_MARKER}="1"',
@@ -136,7 +138,7 @@ def codex_command(
         command.extend(["--disable", "multi_agent"])
     if evaluation:
         if evaluation.fixed:
-            command.extend(["--model", evaluation.model, "-c", 'model_reasoning_effort="low"'])
+            command.extend(["--model", evaluation.model])
         command.extend(
             [
                 "-c",

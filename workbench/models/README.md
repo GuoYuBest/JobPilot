@@ -55,13 +55,15 @@ LangChain `Runnable.batch` 无法证明开发变更归属或跨次工具权限�
 
 [角色契约](role_contract.py)依据适配器核准的权限与阶段选取工具说明、核验要求和回执结构。复用工作流的 `render_output_schema` 生成 CLI 所需的 Pydantic 契约。LangChain 的 `with_structured_output` 不负责 CLI 的输出文件和沙箱参数。未开启输入压缩时，适配器直接使用刚由 `get_buffer_string` 序列化的原始输入，开启时仍核对压缩结果和完整消息，再决定能否附加源码片段。见[角色调用回归](../../tests/test_reasoning_config.py)。
 
-角色实例复用 LangChain 的 `ensure_config()` 读取本次调用的 `configurable`，不把分派状态写入共享模型。项目经理规划采用[本机配置](../../backend/config/README.md#开发专用-codex)的规划档位。获授权的开发、返修、测试和只读审查可接收 `jobpilot_effort`，缺失时沿用原角色模型与 CLI 推理设置。LangChain 的 `ConfigurableField` 可切换参数，档位上限与可信模型映射由 `DevelopmentSettings.resolve_role` 统一校验，CLI 与 App Server 共用同一组模型和推理参数。
+角色实例复用 LangChain 的 `ensure_config()` 读取本次调用的 `configurable`，不把分派状态写入共享模型。`DevelopmentSettings.resolve_role` 继续按[本机配置](../../backend/config/README.md#开发专用-codex)校验规划和角色建议，应用上限并选模型。建议只影响选模。
+
+工作台发出的 Codex 请求固定为 `low`，包括分类、摘要、规划、开发、返修、测试、审查和评测。LangChain 的调用配置不能控制外部进程。复用 [codex_command](codex_workspace.py) 和[独立裁判](codex_judge.py)的 CLI 参数，统一传入一次 `model_reasoning_effort="low"`。[App Server](swe_driver.py) 在 `turn/start` 显式指定 `low`，握手档位缺失或不符时在发起推理前停止。见[协议回归](../../tests/test_swe_driver.py)。
 
 [原生多 Agent 计量](native_usage.py)仅供 [JP-001 显式直连](../evaluation/README.md#jp-001-原生多-agent-直连)。在独立临时进程内核对唯一根请求和两条单轮子线程的起止、轮次和可用的父子关系。CLI 可能不发送子线程元数据，此时依据专用进程及线程生命周期关联。仅主线程完成可结束作答。复用 TurnMeter 分线程计量，LangChain 的 UsageMetadataCallbackHandler 与 Runnable.with_listeners 无法观察 CLI 内部交错的线程和工具通知。
 
-SWE 默认使用校准模型与固定低档。仅新工作台作答可显式选择 `--runtime-policy`，复用上述规划、角色档位和意图分类模型配置。未指定模型时沿用校准模型，未指定档位时沿用 CLI 设置。App Server 握手核对模型和显式档位，保留评测副本、网络与工具隔离。该模式不能与继续作答、分叉或代码梳理组合。
+SWE 默认使用校准模型与固定低档。仅新工作台作答可显式选择 `--runtime-policy`，复用上述规划、角色和意图分类的选模配置。未指定模型时沿用校准模型。App Server 握手核对模型和显式档位，保留评测副本、网络与工具隔离。该模式不能与继续作答、分叉或代码梳理组合。
 
-最终输入拼装后，仅向调用方本次提供的 `jobpilot_metrics` 字典回填模型、实际下发的档位和提示词字符数（不含单独传递的输出结构）。模型或档位为 `None` 表示沿用 CLI 默认值。该字典不保存输入正文。
+最终输入拼装后，仅向调用方本次提供的 `jobpilot_metrics` 字典回填模型、实际下发的档位和提示词字符数（不含单独传递的输出结构）。模型为 `None` 表示沿用 CLI 默认模型。新请求的档位始终记为 `low`，历史记录保留原值。该字典不保存输入正文。
 
 开启标准工具时，角色先独立核对已有资料。证据充分就直接推进，只有必要证据缺失、截断、过期或矛盾时才合并补查。项目经理评估影响，开发者在修改前核实原文和依赖。测试和审查只把快照变动摘要用于定位，仍须独立核对 Git 差异及未跟踪测试。测试工程师实际运行用例，审查员保持只读。写入角色仍需核对最终差异和文件状态。标准工具通道在 [App Server 会话](swe_driver.py) 内配对原生修改事件及沙箱回执，将[验证证据](../tools/execution_evidence.py)交给本次调用的编排器。LangChain 回调无法单独证明 CLI 已签收某条结果，不能用模型答复补齐缺失回执。
 
