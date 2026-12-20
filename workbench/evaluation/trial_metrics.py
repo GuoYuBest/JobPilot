@@ -20,6 +20,8 @@ from workbench.tools.read_metrics import ReadRequests, SourceCoverage
 from workbench.tools.tool_cache import ReadOverlap, ReadQuality, ReadRecovery, ToolTimings
 from workbench.workflow.entry import development_build_id
 
+from .swe_dataset import TASKS
+
 type Mode = Literal["standard", "fork", "warm", "code_map", "resume", "gemma_only"]
 
 
@@ -228,7 +230,7 @@ class TrialMetrics(_Record):
         if self.conditions.force_gemma and not exclusive:
             raise ValueError("强制触发仅限 Gemma 独占定位")
         if exclusive and (
-            self.case != "JP-001"
+            not any(task.id == self.case and task.workbench_layout for task in TASKS)
             or self.conditions.policy != "runtime"
             or not self.conditions.standard_tools
             or self.conditions.retrieval != "gemma_code"
@@ -256,7 +258,7 @@ class TrialMetrics(_Record):
             if (
                 not self.source_coverage
                 or not self.request_id
-                or self.case != "JP-001"
+                or (not exclusive and self.case != "JP-001")
                 or self.conditions.policy != "runtime"
                 or self.conditions.mode not in ("standard", "gemma_only")
                 or not self.conditions.standard_tools

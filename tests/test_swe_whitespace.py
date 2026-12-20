@@ -1,6 +1,7 @@
 """用独立 Git 仓库验证 SWE 副本的行尾与空白检查。"""
 
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,7 +21,7 @@ def snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
-def _prepare_snapshot(root: Path, task: Task = TASKS[1]) -> None:
+def _prepare_snapshot(root: Path, task: Task) -> None:
     def run(path: Path, *args: str, timeout: int = 60) -> bytes:
         if args[0] == "uv":
             return b""
@@ -28,6 +29,17 @@ def _prepare_snapshot(root: Path, task: Task = TASKS[1]) -> None:
 
     with patch.object(swe_dataset, "export_snapshot"), patch.object(swe_dataset, "command", run):
         swe_dataset.prepare(root, "base", task)
+
+
+def _apply_to_original(grading: Path, snapshot: Path, task: Task) -> None:
+    subprocess.run(
+        ["git", "apply", "--whitespace=nowarn", "-"],
+        input=extract_patch(snapshot, task),
+        cwd=grading,
+        capture_output=True,
+        check=True,
+        timeout=15,
+    )
 
 
 def test_reject_mixed_rule_endings_before_replacing_workspace_documents(snapshot: Path) -> None:
@@ -84,16 +96,45 @@ def test_workspace_documents_follow_snapshot_and_patch_applies_to_original(
     frozen = grading / original
     frozen.parent.mkdir(parents=True)
     frozen.write_bytes(before)
-    subprocess.run(
-        ["git", "apply", "--whitespace=nowarn", "-"],
-        input=extract_patch(snapshot, task),
-        cwd=grading,
-        capture_output=True,
-        check=True,
-        timeout=15,
-    )
+    _apply_to_original(grading, snapshot, task)
     assert frozen.read_bytes() == source.read_bytes()
     caller.write_bytes(b"changed" + ending)
+    with pytest.raises(ValueError, match="补丁超出范围"):
+        extract_patch(snapshot, task)
+
+
+@pytest.mark.parametrize("task", TASKS[1:], ids=lambda task: task.id)
+def test_workspace_targets_round_trip_to_frozen_package(snapshot: Path, task: Task) -> None:
+    grading = snapshot.parent / "grading"
+    original = Path("core/monitor/backend")
+    for root in (snapshot, grading):
+        backend = root / original
+        backend.mkdir(parents=True)
+        (backend / "quiz_api.py").write_bytes(b"import core.monitor\n")
+        for name in task.files:
+            if name != "json_body.py":
+                (backend / name).write_bytes(b'package = "core.monitor"\n')
+    (snapshot / "AGENTS.md").write_bytes(b"rules\n")
+    with patch.object(swe_dataset, "_workspace_documents", return_value={}):
+        _prepare_snapshot(snapshot, task)
+
+    assert not (snapshot / "core").exists()
+    backend = snapshot / "workbench/monitor/backend"
+    assert (backend / "quiz_api.py").read_bytes() == b"import workbench.monitor\n"
+    for name in task.files:
+        target = backend / name
+        assert target.relative_to(snapshot).as_posix() in task.prompt
+        frozen = grading / original / name
+        if frozen.exists():
+            assert target.read_bytes() == frozen.read_bytes()
+        else:
+            assert not target.exists()
+        with target.open("ab") as stream:
+            stream.write(f'file = "{name}"\n'.encode())
+    _apply_to_original(grading, snapshot, task)
+    for name in task.files:
+        assert (grading / original / name).read_bytes() == (backend / name).read_bytes()
+    (backend / "quiz_api.py").write_bytes(b"changed\n")
     with pytest.raises(ValueError, match="补丁超出范围"):
         extract_patch(snapshot, task)
 
@@ -108,7 +149,7 @@ def test_crlf_snapshot_still_rejects_real_whitespace(snapshot: Path, extra_rule:
     source.write_bytes(before)
     (snapshot / "empty").touch()
     (snapshot / "data.bin").write_bytes(b"\0binary\r\n")
-    _prepare_snapshot(snapshot)
+    _prepare_snapshot(snapshot, replace(TASKS[1], workbench_layout=False))
     assert config.read_text(encoding="utf8") == original
     assert command(snapshot, "git", "show", "HEAD:example.py") == before
     source.write_bytes(before + b"two = 2\r\n")
@@ -129,5 +170,5 @@ def test_other_snapshots_keep_original_whitespace(
 ) -> None:
     for index, data in enumerate(contents):
         (snapshot / f"{index}.txt").write_bytes(data)
-    _prepare_snapshot(snapshot)
+    _prepare_snapshot(snapshot, replace(TASKS[1], workbench_layout=False))
     assert b"core.whitespace=" not in command(snapshot, "git", "config", "--local", "--list")

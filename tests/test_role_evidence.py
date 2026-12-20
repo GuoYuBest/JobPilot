@@ -2,6 +2,7 @@
 
 import sys
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -10,7 +11,7 @@ import pytest
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import ValidationError
 
-from backend.config import get_development_settings
+from backend.config import DevelopmentSettings, get_development_settings
 from workbench.agents import Role, role_agents
 from workbench.context import role_evidence as evidence
 from workbench.context.context_compression import (
@@ -21,7 +22,7 @@ from workbench.context.context_compression import (
 from workbench.context.project_context import ProjectContext
 from workbench.context.source_context import build_source_context, render_role_evidence
 from workbench.evaluation import swe_compare, swe_eval, swe_trial, trial_metrics
-from workbench.evaluation.swe_dataset import TASKS
+from workbench.evaluation.swe_dataset import TASKS, Task
 from workbench.logger import retrieval_metrics
 from workbench.models import codex_model, query_features
 from workbench.models.codex_process import CodexCall
@@ -31,7 +32,7 @@ from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.project_ranking import retrieval_session
 from workbench.tools.evidence_gate import ReadGate
 from workbench.tools.evidence_scope import current_evidence, use_evidence
-from workbench.tools.read_metrics import measure_read_requests
+from workbench.tools.read_metrics import current_read_requests, measure_read_requests
 from workbench.tools.retrieval_scope import SourceEvidence, runtime_task_scope
 from workbench.workflow.intent.task_state import MonitoringInterruptedError, TaskCancelledError
 
@@ -490,18 +491,13 @@ def test_changes_alone_cannot_replace_required_evidence(source: str) -> None:
     assert fit(True) is None
 
 
+@pytest.mark.parametrize("task", TASKS, ids=lambda task: task.id)
+@pytest.mark.parametrize("forced", [False, True])
 def test_experiment_is_opt_in_and_archives_only_reasons(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, task: Task, forced: bool
 ) -> None:
-    task = TASKS[0]
-    dest = tmp_path / "JP-001-platform"
-    settings = get_development_settings().model_copy(
-        update={
-            "agent_provider": "codex",
-            "standard_tools": True,
-            "project_retrieval": "gemma_code",
-        }
-    )
+    dest = tmp_path / f"{task.id}-platform"
+    settings = DevelopmentSettings(standard_tools=True, project_retrieval="gemma_code")
     monkeypatch.setattr(swe_trial, "get_development_settings", lambda: settings)
     monkeypatch.setattr(trial_metrics, "get_development_settings", lambda: settings)
     monkeypatch.setattr(swe_trial, "base_commit", lambda _: "base")
@@ -513,10 +509,18 @@ def test_experiment_is_opt_in_and_archives_only_reasons(
         scope = current_evidence()
         assert (
             scope
-            and scope.prompt == prompt
+            and scope.prompt == prompt == task.prompt
             and scope.change_request == task.change_request
+            and scope.force_gemma is forced
+            and scope.production_paths == (task.production_paths if task.id != "JP-001" else ())
             and execute
         )
+        assert scope.reference_path == (
+            "workbench/monitor/backend/quiz_api.py" if task.id == "JP-002" else None
+        )
+        reads = current_read_requests()
+        assert reads and reads.track_coverage
+        reads.start_context(_PM, [(_LOAD, 1, 2, "full")])
         scope.record_denial(_PM, "unlisted_symbol")
         return SimpleNamespace(request_id="rid", intent="execution", roles=[], status="blocked")
 
@@ -535,13 +539,32 @@ def test_experiment_is_opt_in_and_archives_only_reasons(
     settings = original
     with pytest.raises(ValueError):
         swe_trial.attempt(task, "base", "gpt-test", "platform", dest, gemma_only=True)
+    for changed in (
+        replace(task, requirement=task.requirement + " 加读任意文件"),
+        replace(task, files=(*task.files, "other.py")),
+    ):
+        with pytest.raises(ValueError, match="未知评测输入"):
+            swe_trial.attempt(
+                changed, "base", "gpt-test", "platform", dest, runtime_policy=True, gemma_only=True
+            )
     assert not dest.exists()
     outcome = swe_trial.attempt(
-        task, "base", "gpt-test", "platform", dest, runtime_policy=True, gemma_only=True
+        task,
+        "base",
+        "gpt-test",
+        "platform",
+        dest,
+        runtime_policy=True,
+        gemma_only=True,
+        force_gemma=forced,
     )
     assert outcome.status == "blocked" and current_evidence() is None
     archive = trial_metrics.TrialMetrics.load(tmp_path, task.id, "rid")
     assert archive and archive.conditions.mode == "gemma_only"
+    assert archive.conditions.force_gemma is forced
+    assert archive.source_coverage and archive.source_coverage[_PM].initial == {"full": 1}
+    with pytest.raises(ValidationError, match="独占定位与评测条件不一致"):
+        trial_metrics.TrialMetrics.model_validate({**archive.model_dump(), "case": "JP-006"})
     assert archive.evidence_denials == {_PM.value: {"unlisted_symbol": 1}}
     row = swe_compare._Sample(tmp_path.name, outcome, archive, (), None, 0, 0)
     assert "unlisted_symbol 1" in "\n".join(swe_compare._role_reads([row]))
@@ -561,7 +584,9 @@ def test_experiment_is_opt_in_and_archives_only_reasons(
         "",
         "--execute",
         "--execute --runtime-policy --case JP-001 --arm direct",
-        "--execute --runtime-policy --case JP-002 --arm platform",
+        "--execute --runtime-policy --case JP-006 --arm platform",
+        "--execute --runtime-policy --arm platform",
+        "--execute --case JP-002 --arm platform",
     ],
 )
 def test_cli_rejects_unbound_experiment(args: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -571,3 +596,31 @@ def test_cli_rejects_unbound_experiment(args: str, monkeypatch: pytest.MonkeyPat
     with pytest.raises(SystemExit) as exit_info:
         swe_eval.main()
     assert exit_info.value.code == 2
+
+
+@pytest.mark.parametrize("task", TASKS[1:], ids=lambda task: task.id)
+def test_cli_forces_exclusive_for_frozen_workbench_cases(
+    task: Task, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = ["swe_eval", "run", "swe-sample", "--case", task.id, "--arm", "platform"]
+    args.extend(["--runtime-policy", "--gemma-only", "--force-gemma", "--execute"])
+    attempt = Mock()
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(swe_eval, "_OUTPUT", tmp_path)
+    monkeypatch.setattr(swe_eval, "_read", lambda _: (SimpleNamespace(model="gpt-test"), None))
+    monkeypatch.setattr(swe_eval, "base_commit", lambda _: "base")
+    monkeypatch.setattr(swe_eval, "attempt", attempt)
+    swe_eval.main()
+    attempt.assert_called_once_with(
+        task,
+        "base",
+        "gpt-test",
+        "platform",
+        tmp_path / "swe-sample" / f"{task.id}-platform",
+        resume_access=None,
+        fork=False,
+        warm_fork=False,
+        runtime_policy=True,
+        gemma_only=True,
+        force_gemma=True,
+    )

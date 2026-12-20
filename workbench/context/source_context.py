@@ -49,6 +49,7 @@ from workbench.tools.tool_scope import (
 type _Coverage = list[tuple[str, int, int, str]]
 
 _LIMIT = 1800
+_PRIMARY_RESERVE = 360
 _CHANGE_READ_LIMIT = 4
 _DOC_ACTION = r"(?:核对|查阅|读取|查看|更新|维护|参考|检查)\s*"
 _MODULE_DOC = r"(?:相关|同|本|所在|目标)(?:模块|目录)的?\s*README\.md"
@@ -498,17 +499,22 @@ def _role_context(
 
     evidence = role_sources(root, role, scope, locations)
     selected = list(evidence.excerpts)
-    primary = selected[0].name
+    if not selected or tuple(s.name for s in selected[: len(scope.primary)]) != scope.primary:
+        return ""
+    primary_count = max(1, len(scope.primary))
     hints = _change_hints(root, phase, role, selected)
     with source_scope():
         rows = _change_rows(root, change_parts, evidence.snapshots)
-        outline = _module_outline(root, {primary.partition(":")[0]})
+        outline = _module_outline(
+            root, {s.name.partition(":")[0] for s in selected[:primary_count]}
+        )
     text = render_role_evidence(
         evidence,
         phase,
         role,
         hints=hints,
         rows=rows,
+        primary_count=primary_count,
         outline=outline,
         limit=limit,
         coverage=coverage,
@@ -525,6 +531,7 @@ def render_role_evidence(
     *,
     hints: dict[str, tuple[int, str]],
     rows: dict[str, dict[str, int]],
+    primary_count: int = 1,
     outline: str = "",
     limit: int = _LIMIT,
     coverage: _Coverage | None = None,
@@ -532,35 +539,44 @@ def render_role_evidence(
     """工作台和离线诊断共用同一份带行号的角色摘录，不在此处授予补读权限。"""
     limit = min(limit, _LIMIT)
     selected = evidence.excerpts
+    if not 1 <= primary_count <= len(selected):
+        return ""
     primary = selected[0].name
     notice = evidence.summary + _NOTICE + _ROLE_FOCUS[role]
     names = tuple(s.name for s in selected)
     headings = [f"代码{i} {s.name} L{s.start}-{s.end}" for i, s in enumerate(selected, 1)]
     remaining = limit - len("\n".join([notice, *headings]))
-    if outline and remaining > len(outline) + 900:
+    primary_budget = _PRIMARY_RESERVE * primary_count
+    if outline and remaining > len(outline) + max(900, primary_budget):
         notice += "\n" + outline
         remaining -= len(outline) + 1
     parts = [notice]
     covered: set[str] = set()
-    reserves = [360, *(_body_reserve(s, role, primary, hints) for s in selected[1:])]
+    pending: _Coverage = []
+    reserves = [_PRIMARY_RESERVE] * primary_count
+    reserves.extend(_body_reserve(s, role, primary, hints) for s in selected[primary_count:])
     # 优先保证主定义正文。小预算宁可省掉补读建议，也不能挤掉必要证据。
     plan_size = len(plan_reads(phase, (), frozenset(), names, exclusive=True)) + 1
-    if remaining <= plan_size + 360:
+    if remaining <= plan_size + primary_budget:
         plan_size = 0
     for i, (symbol, heading) in enumerate(zip(selected, headings, strict=True)):
         # 保持 Gemma 的顺序。未用完的额度留给后项，避免首个长类挤掉短用例。
         reserve = sum(reserves[i + 1 :])
         room = max(0, remaining - plan_size)
         available = min(room, max(room - reserve, reserves[i]))
+        # 预算不够每个主定义的预留量时平分，短定义省下的空间顺延。
+        required = i < primary_count
+        if required:
+            available = min(available, room // (primary_count - i))
         focus, change = hints.get(symbol.name, (None, ""))
         # 主定义首行过长时可借用辅助正文的份额，仍保留所有已选坐标。
-        for size in (available, remaining) if not i and available < remaining else (available,):
+        for size in (available, remaining) if required and available < remaining else (available,):
             cap = size + len(heading)
             excerpt, complete = _excerpt(
                 symbol,
                 cap,
                 focus,
-                primary if i else None,
+                None if required else primary,
                 change,
                 heading,
                 complete_limit=cap,
@@ -572,19 +588,21 @@ def render_role_evidence(
                 if size > room:
                     plan_size = 0
                 break
-        if not i and not excerpt:
+        if required and not excerpt:
             return ""
         if complete:
             covered.add(symbol.name)
         if coverage is not None:
             state = "full" if complete else "partial" if excerpt else "coordinate"
-            coverage.append((symbol.name, symbol.start, symbol.end, state))
+            pending.append((symbol.name, symbol.start, symbol.end, state))
         if excerpt and (duplicates := rows.get(symbol.name.partition(":")[0])):
             excerpt = _reference_change_rows(excerpt, duplicates)
         parts.append(excerpt or heading)
         remaining -= len(parts[-1]) - len(heading)
     if remaining < 0:
         return ""
+    if coverage is not None:
+        coverage.extend(pending)
     plan = plan_reads(phase, (), frozenset(covered), names, exclusive=True)
     if plan and len("\n".join(parts)) + len(plan) + 1 <= limit:
         parts.append(plan)

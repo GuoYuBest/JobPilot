@@ -6,9 +6,11 @@
 
 [独占角色选材](role_evidence.py)在既有候选内将直接基类标为 `base`，将有主定义成员调用行的普通引用标为 `member`。复用 [Python 索引](../retrieval/README.md)的静态绑定，保留候选顺序、编号、直接调用、接口与测试分类。成员调用仅是读写线索，不能证明实际执行或配置生效。角色仍须核对当前摘录和缺口。见[选材回归](../../tests/test_gemma_selection.py)。
 
-JP-001 独占实验额外指定 `--force-gemma` 时，宿主在核实同文件双路候选后，即使需求已点名也调用一次 [extract_features](../models/query_features.py) 提取代码检索词。复用 LangChain 消息模板、既有调用计量和 [symbol_scores](../retrieval/code_search.py) 对原池稳定排序，空词或同分保持原顺序。检索词不能新增或删除候选、改写题面或替代宿主的点名校验。调用失败或监测中断时停止。
+JP-001～005 独占实验额外指定 `--force-gemma` 时，宿主在核实同文件双路候选后，即使需求已点名也调用一次 [extract_features](../models/query_features.py) 提取代码检索词。复用 LangChain 消息模板、既有调用计量和 [symbol_scores](../retrieval/code_search.py) 对原池稳定排序，空词或同分保持原顺序。检索词不能新增或删除候选、改写题面或替代宿主的点名校验。调用失败或监测中断时停止。
 
 独占定位按 Gemma 顺序将当前代码编号。宿主沿用 [源码摘录](source_context.py) 的脱敏、省略和同版变更引用，按带行号的长度为短定义预留空间，长定义优先变动行、绑定调用及测试用例。主定义没有可展示正文时不能仅凭坐标继续。对未完整展示的编号，[补读规划](../tools/tool_plan.py)只提示按需合并独立的 `read_batch`，不引用交接旧行号或建议搜索。LangChain 消息裁剪无法判断 AST 定义是否完整或区分测试辅助函数。见[角色输入回归](../../tests/test_role_evidence.py)。
+
+多目标复用 [文件内排序](../retrieval/search.py)和 LangChain 编号选择。冻结题面的生产路径由评测宿主传入，每个文件各自双路召回并执行一次 B。A 仍只做一次，D/E 合并各文件主定义后统一选材。通用发现规则不变。各角色的主定义在摘录前缀逐项核对，按预算预留正文，任一主项缺失时整批不登记补读权限或覆盖。通用切分器无法校验符号边界和授权范围，沿用 `_excerpt` 及 [多主定义回归](../../tests/test_primary_excerpts.py)。
 
 在 [JP-001 独占定位实验](../evaluation/README.md#jp-001-独占定位实验)中，[角色选材](role_evidence.py)复用公开 Python 清单、SourceIndex 定义与一跳关联。[候选卡](code_map.py)按原编号标记目标的校验、反序列化、导出方法和同一符号内的 Path 读写调用。仅使用索引核对过的固定方法名，不传参数或字段值。角色提示要求精简证据时，单靠英文方法名可能漏选恢复入口。仅在索引将 `model_validate_json` 调用绑定到本轮主定义时附注“JSON 反序列化”。LangChain 模板继续隔离任务和卡片，调用归属由源码索引判断。这条线索不能证明代码实际读取了历史记录，也不强制选中该项。见[候选卡回归](../../tests/test_gemma_selection.py)。每个角色自动取得主定义，另可选零至三项关联位置和至多三项复核后的交接位置。沿用 1,800 字符上限、逐行脱敏、省略标记和同版变动去重。放不下的辅助片段保留坐标。主定义正文或整体 XML 输入无法核实时停止。
 

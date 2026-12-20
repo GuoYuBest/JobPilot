@@ -49,9 +49,11 @@ P03 改写为去掉路径的 T01，P02、B07 与留出题命中相同符号，�
 
 ## JP-001 独占定位实验
 
+JP-002～005 也支持同一独占入口。仅接收[冻结题面](swe_dataset.py)与对应起点。JP-002 新建文件时先核实目标尚不存在，在同包的 `quiz_api.py` 中定位已有逻辑，参考文件无修改权限。JP-003 按文件分别定位，JP-004 排除明确不修改的目标，JP-005 核对同文件多个点名定义。任一文件没有可用主证据时停止。逐题归档用量，仅 JP-001 返回历史对照。见[范围回归](../../tests/test_swe_targets.py)。
+
 [Gemma 选择](../../tests/test_gemma_selection.py)、[角色输入](../../tests/test_role_evidence.py)和[工具权限](../../tests/test_evidence_gate.py)使用模拟模型验证，不启动真实 SWE 作答。
 
-沿用请求监测和取消检查，在 BGE、两次 Gemma 调用之间及交付选择结果前核对。监测中断或取消立即停止。核验变更时 Git 超时、不可用及内部故障须中止当前批次，不能作为普通拒绝继续补读。
+沿用请求监测和取消检查，在 BGE、各次 Gemma 调用之间及交付选择结果前核对。监测中断或取消立即停止。核验变更时 Git 超时、不可用及内部故障须中止当前批次，不能作为普通拒绝继续补读。
 
 按[项目规则](../../AGENTS.md)，获准进行 JP-001 整题验证时，只跑 Gemma 独占组。除非用户明确要求其他组，否则不跑默认组或直连组。缺少同版默认组时也不补跑。优先比较历次独占组的隐藏验收通过率、Token 用量、耗时和补读次数。引用已有默认组时标明轮次、版本和条件差异，不将跨版本差额当作本次改动的收益。
 
@@ -72,7 +74,7 @@ P03 改写为去掉路径的 T01，P02、B07 与留出题命中相同符号，�
 - `tool_trace` 按模型实际发起的工具事件计。读取含 Git。搜索和读取可以重叠，读取失败、协议拒绝和状态未知分列。一次响应可含多次工具调用。
 - `runs[].read_recovery` 沿用宿主成功搜读和续读统计，含宿主预读。截断段数、未补齐区间数和工具调用次数不可相加。
 - 新工作台评测的 [metrics.json](trial_metrics.py) 另存 [read_requests](../tools/README.md#swe-搜读统计)。按角色列出请求方式、资料类别、空结果、截断及首个错误码。整批失败只计一次，不能从 `invalid_arguments` 推断某种权限限制。未产生对应记录、续答、旧轮次和未开标准工具时缺省，不补零。历史报告仍可单独还原前两组数据。
-- JP-001 实际策略的普通组和独占组使用标准工具时，`source_coverage` 按角色汇总。每次调用的首轮源码片段按定义计入 `initial`，其中 `full`、`partial`、`coordinate` 分别表示完整、部分、仅坐标。只计通过最终装配的源码材料，未单独统计变动预读。某角色没有可核对的首轮源码时省略该角色，有源码但未请求补读时 `requests` 为空表。
+- JP-001 实际策略的普通组及 JP-001～005 独占组使用标准工具时，`source_coverage` 按角色汇总。每次调用的首轮源码片段按定义计入 `initial`，其中 `full`、`partial`、`coordinate` 分别表示完整、部分、仅坐标。只计通过最终装配的源码材料，未单独统计变动预读。某角色没有可核对的首轮源码时省略该角色，有源码但未请求补读时 `requests` 为空表。
 - `requests` 按同次调用中模型显式请求的读取项计。限定名精确命中，或行段只与一个定义相交且完全落在其内时，归到该定义的首轮展示状态。同文件整读、跨边界或多定义交叠记为 `overlap`，文件或行段不相交记为 `outside`。失败或空回执、续读编号和无法确定的选择器记为 `unknown`。截断仍按请求范围比对。补丁后也只对照初始坐标，计数不能证明版本一致、正文重复、缺口已补齐或模型确实读过。
 
 复用原始角色轨迹和归档身份校验。LangChain 的用量回调无法从总 Token 还原按角色的批量请求。核验见[新旧归档对比](../../tests/test_swe_compare.py)及[真实入口模拟](../../tests/test_swe_eval.py)。
@@ -209,7 +211,7 @@ LangChain 的消息历史与模型缓存不能保留 App Server 的临时进程�
 
 ## 自建 SWE 代码评测
 
-JP-001 在直连和工作台作答时均使用 `workbench/monitor/backend/quiz_models.py`。仅在隔离副本调整包目录和 Python、Markdown 中的包引用，目标源码保持原始字节。两份项目文档从 `a9d34cc` 的 Git 归档读取，匹配起点 `AGENTS.md` 的行尾。遇到该文件混用行尾时停止准备。作答路径和文档版本计入校准摘要，须新建轮次。其他题目保持原布局，尚未适配当前工作台的[源码范围](../config/source_paths.py)。
+JP-001～005 的作答路径均使用 [工作台源码范围](../config/source_paths.py)内的 `workbench/monitor/backend/`。仅在隔离副本调整包目录和 Python、Markdown 中的包引用，目标源码保持原始字节。两份项目文档从 `a9d34cc` 的 Git 归档读取，匹配起点 `AGENTS.md` 的行尾。遇到该文件混用行尾时停止准备。作答路径和文档版本计入校准摘要，须新建轮次。
 
 提取前核对全部更改的路径。复用 Git `diff --relative` 和路径前缀生成指向原始 `core/monitor/backend/` 的生产补丁，判分仍在未改写的历史副本上运行。LangChain 的提示词和文档加载接口不管理 Git 归档、补丁及行尾，沿用 [Git 与标准库归档处理](swe_dataset.py)。涉及工作台路径的历史成绩仅供参考。
 
@@ -224,6 +226,8 @@ JP-001 在直连和工作台作答时均使用 `workbench/monitor/backend/quiz_m
 ```powershell
 uv run --locked python -m workbench.evaluation.swe_eval prepare swe-demo
 uv run --locked python -m workbench.evaluation.swe_eval run swe-demo --case JP-001 --arm platform --runtime-policy --gemma-only --execute
+# 另获整题授权且 A–I 全开时，可指定其他题号并强制提取关键词
+uv run --locked python -m workbench.evaluation.swe_eval run swe-demo --case JP-002 --arm platform --runtime-policy --gemma-only --force-gemma --execute
 ```
 
 先核实本轮执行回执和候选补丁，确认补丁可信后再单独判分。

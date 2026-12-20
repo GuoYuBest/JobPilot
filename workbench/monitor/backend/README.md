@@ -94,7 +94,7 @@
 
 ### Gemma 独占定位的 Token 收益
 
-历史接口在 [attach_assistance](swe_api.py) 的同一批已核验归档内，为 `gemma_only` 的工作台作答补充 `gemma_assist.comparison`。不修改原报告，不启动评测。复用 [TrialMetrics.load](../../evaluation/trial_metrics.py) 的身份核验、Pydantic 的工具与阶段对账和既有读取限额。LangChain 的模型回调只能计量单次调用，无法判断两份历史作答能否配对。这里直接使用归档的工具估值和整轮实测，不重新分词。
+历史接口在 [attach_assistance](swe_api.py) 的同一批已核验归档内，仅为 JP-001 的 `gemma_only` 工作台作答补充 `gemma_assist.comparison`。不修改原报告，不启动评测。复用 [TrialMetrics.load](../../evaluation/trial_metrics.py) 的身份核验、Pydantic 的工具与阶段对账和既有读取限额。LangChain 的模型回调只能计量单次调用，无法判断两份历史作答能否配对。这里直接使用归档的工具估值和整轮实测，不重新分词。
 
 - 仅对已解决、确认 Gemma 选中代码且工具计数证明零搜索的独占组计算，否则返回 `incomplete`。从本次已加载历史中选择报告时间严格更早、最近通过的 `standard` 工作台作答，同时间按轮次编号降序。要求请求和轮次均不同，题目、需求、版本、验收基数、报告模型、非空宿主构建及除实验模式外的归档条件相同。无匹配时返回 `no_baseline`。单份快照接口不额外加载历史，无法独立配对。旧模式不附加该字段。
 - 对照对象用 `baseline_id` 指明工作台基线。按实际角色、阶段、模型及推理档位的顺序标注 `role_match`，取值为 `same`、`different` 或记录不完整时的 `unknown`。单组观测不证明因果。

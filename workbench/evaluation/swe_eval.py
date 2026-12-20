@@ -273,7 +273,7 @@ def main() -> None:
         "--code-map", action="store_true", help="仅配合 --warm-fork，额外调用一次 Codex 梳理代码"
     )
     parser.add_argument(
-        "--gemma-only", action="store_true", help="JP-001 实验，仅由 Gemma 和混合检索定位代码"
+        "--gemma-only", action="store_true", help="JP 评测仅由 Gemma 和混合检索定位代码"
     )
     parser.add_argument(
         "--force-gemma", action="store_true", help="独占组 A–I 全开时，强制在定位前提取关键词"
@@ -282,8 +282,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.force_gemma and not args.gemma_only:
         parser.error("--force-gemma 只能配合 --gemma-only 使用")
-    if args.gemma_only and (not args.runtime_policy or args.case != "JP-001" or not args.execute):
-        parser.error("--gemma-only 仅用于显式执行的 JP-001 工作台实际策略作答")
+    if args.gemma_only and (not args.runtime_policy or not args.case or not args.execute):
+        parser.error("--gemma-only 仅用于显式执行的 JP 工作台实际策略作答")
     if args.native_agents and (
         args.action != "run"
         or args.arm != "direct"

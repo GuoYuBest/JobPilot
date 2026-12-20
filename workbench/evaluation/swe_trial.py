@@ -331,14 +331,14 @@ def attempt(
         stages = settings.gemma_stages
         if (
             not runtime_policy
-            or task.id != "JP-001"
+            or not task.workbench_layout
             or settings.agent_provider != "codex"
             or not settings.standard_tools
             or settings.project_retrieval != "gemma_code"
             or not (stages.b and stages.d and stages.e and stages.f)
         ):
             raise ValueError(
-                "Gemma 独占定位仅限 JP-001 工作台实际策略、Codex 标准工具和 gemma_code，"
+                "Gemma 独占定位仅限 JP 工作台副本、实际策略、Codex 标准工具和 gemma_code，"
                 "须开启 B、D、E、F"
             )
         if force_gemma and not all(stages.model_dump().values()):
@@ -398,7 +398,9 @@ def attempt(
         with (
             measure_trial() as meters,
             measure_overlap() if metrics and not resume_access else nullcontext() as sample,
-            measure_read_requests(track_coverage=runtime_policy and task.id == "JP-001")
+            measure_read_requests(
+                track_coverage=runtime_policy and (gemma_only or task.id == "JP-001")
+            )
             if metrics and metrics.conditions.standard_tools and not resume_access
             else nullcontext() as reads,
         ):
@@ -464,6 +466,12 @@ def _collect(
                             task.prompt,
                             task.change_request,
                             force_gemma=metrics.conditions.force_gemma,
+                            production_paths=task.production_paths if task.id != "JP-001" else (),
+                            reference_path=(
+                                "workbench/monitor/backend/quiz_api.py"
+                                if task.id == "JP-002"
+                                else None
+                            ),
                         )
                         if metrics and metrics.conditions.mode == "gemma_only"
                         else nullcontext() as evidence,

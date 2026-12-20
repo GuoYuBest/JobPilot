@@ -742,13 +742,19 @@ def test_swe_assist_legacy_and_mismatched_archive(tmp_path: Path) -> None:
 
 
 def _benefit_round(
-    root: Path, name: str, *, exclusive: bool, tools: list[tuple[str, int | None]], total: int
+    root: Path,
+    name: str,
+    *,
+    exclusive: bool,
+    tools: list[tuple[str, int | None]],
+    total: int,
+    case: str = "JP-001",
 ) -> SweReport:
     folder = root / name
-    dest = folder / "JP-001-platform"
+    dest = folder / f"{case}-platform"
     dest.mkdir(parents=True)
     rid = ("b" if exclusive else "a") * 32
-    metrics = TrialMetrics.start(folder, "JP-001", "gemma_only" if exclusive else "standard", True)
+    metrics = TrialMetrics.start(folder, case, "gemma_only" if exclusive else "standard", True)
     metrics.request_id = rid
     metrics.build = "0" * 16
     metrics.conditions.retrieval = "gemma_code"
@@ -817,11 +823,32 @@ def _benefit_round(
         dict(
             _REPORT,
             id=name,
-            model="runtime[JP-001] / base=fixture",
+            model=f"runtime[{case}] / base=fixture",
             created="2026-01-02T00:00:00Z" if exclusive else _REPORT["created"],
-            cases=[dict(_CASE, platform=result)],
+            cases=[dict(_CASE, id=case, platform=result)],
         )
     )
+
+
+@pytest.mark.parametrize("case", ["JP-002", "JP-003", "JP-004", "JP-005"])
+def test_exclusive_reports_preserve_usage_without_jp001_comparison(
+    tmp_path: Path, case: str
+) -> None:
+    current = _benefit_round(
+        tmp_path / "output/tests",
+        "swe-current",
+        exclusive=True,
+        total=500,
+        tools=[("file_read", 100)],
+        case=case,
+    )
+    (tmp_path / REPORT_NAME).write_text(current.model_dump_json(), encoding="utf8")
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
+        report = client.get(SWE_PATH, headers=_HEADERS).json()["report"]
+        assert client.get(SWE_HISTORY_PATH, headers=_HEADERS).json()["reports"] == [report]
+        assist = report["cases"][0]["platform"]["gemma_assist"]
+        assert assist["usage"]["code_selected"] == 1
+        assert "comparison" not in assist
 
 
 @pytest.fixture

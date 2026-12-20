@@ -42,17 +42,21 @@ _RID = "1" * 32
 
 def test_workspace_layout_requires_new_calibration(tmp_path: Path) -> None:
     # 原题和隐藏测试不变。作答目录及文档版本变化后，不能沿用旧轮次。
-    original = replace(_TASK, workbench_layout=False)
-    with patch.object(swe_eval, "TASKS", (original, *TASKS[1:])):
+    legacy = tuple(replace(task, workbench_layout=False) for task in TASKS)
+    with patch.object(swe_eval, "TASKS", legacy):
         assert swe_eval._digest(_MODEL) == (
             "5c90ac190ba61fbc8ee01c7e3d55f0c3ca4d49d6981be744a484976de5a095d0"
         )
+    with patch.object(swe_eval, "TASKS", (_TASK, *legacy[1:])):
+        assert swe_eval._digest(_MODEL) == (
+            "8c16ce77b15c884c70218779b69e2a9bd09042da3e5f8a63d043d265dd4fcfdf"
+        )
     assert swe_eval._digest(_MODEL) == (
-        "8c16ce77b15c884c70218779b69e2a9bd09042da3e5f8a63d043d265dd4fcfdf"
+        "7fd03234cfb0dcab6f44eb65904dd37c59a3ea5bfb4f2946ab5996562279266f"
     )
     historical = b"core/monitor/backend/quiz_models.py\0core/monitor/backend/README.md"
     with patch("workbench.evaluation.swe_dataset.command", side_effect=[b"", historical, b"diff"]):
-        assert extract_patch(tmp_path, original) == b"diff"
+        assert extract_patch(tmp_path, legacy[0]) == b"diff"
     with (
         patch("workbench.evaluation.swe_dataset.command", side_effect=[b"", historical]),
         pytest.raises(ValueError, match="补丁超出范围"),

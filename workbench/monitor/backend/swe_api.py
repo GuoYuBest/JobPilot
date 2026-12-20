@@ -802,6 +802,8 @@ def attach_assistance(reports: Iterable[SweReport], root: Path) -> None:
             policy=record.conditions.policy,
             usage=record.gemma_usage,
             comparison=(
-                _compare_tokens(trial, trials) if record.conditions.mode == "gemma_only" else None
+                _compare_tokens(trial, trials)
+                if record.case == "JP-001" and record.conditions.mode == "gemma_only"
+                else None
             ),
         )

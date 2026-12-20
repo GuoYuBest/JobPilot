@@ -91,6 +91,7 @@ TASKS = (
         "恰好达到上限允许。支持 UTF-8 BOM，按传入 Pydantic 模型验证并返回实例。"
         "解码、重复键、JSON、递归深度和模型校验失败"
         "统一 HTTP 422，详情使用 invalid，不泄露原文。原题库预览不受影响。",
+        workbench_layout=True,
     ),
     Task(
         "JP-003",
@@ -102,6 +103,7 @@ TASKS = (
         "调整 quiz_store._trim_runs，普通记录保留最新 10 条及每个在用题库最新 1 条，取并集。"
         "所有带对比编号的记录另保留最新 24 条，互不挤占。_runs 按 seq 降序最多读取 54 条。"
         "兼容旧记录和空库，沿用现有事务，不改 API 或模型调用。",
+        workbench_layout=True,
     ),
     Task(
         "JP-004",
@@ -113,6 +115,7 @@ TASKS = (
         "禁止额外字段。id 复用 Identifier，score 仅允许数值 0、0.5、1（拒绝布尔、字符串），"
         "reason 去首尾空白后 1 至 400 字且须含中文，evidence 为 1 至 300 字的原文，必须含"
         "非空白字符，首尾空格和换行须逐字保留。暂不修改 Run 和调用方，兼容历史答卷。",
+        workbench_layout=True,
     ),
     Task(
         "JP-005",
@@ -125,6 +128,7 @@ TASKS = (
         "在 RunHistory 增加可选 comparison_size，read_runs 仅在标记轮次匹配最新一条带 "
         "comparison_id 的记录时返回此标记值。忽略普通记录，不以现有记录条数猜测完成情况。"
         "无标记、轮次不匹配或无对比时序列化结果省略该字段。保留历史记录顺序。",
+        workbench_layout=True,
     ),
 )
 
