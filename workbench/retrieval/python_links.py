@@ -82,6 +82,7 @@ class PythonLinks:
     def __init__(self) -> None:
         self.interfaces: set[str] = set()
         self.contracts: dict[str, set[str]] = {}
+        self.direct_bases: dict[str, set[str]] = {}
         self._exports: dict[str, str] = {}
         self._bases: dict[str, set[str]] = {}
         self._annotations: dict[str, set[str]] = {}
@@ -145,7 +146,10 @@ class PythonLinks:
             if is_schema or "schemas" in path.split("/"):
                 self.interfaces.add(key)
             for base in self._bases[key]:
-                children[self._resolve(base)].add(key)
+                target = self._resolve(base)
+                children[target].add(key)
+                if target in classes and target != key:
+                    self.direct_bases.setdefault(key, set()).add(target)
         pending = list(_BASES | self.interfaces)
         while pending:
             for child in children.get(pending.pop(), ()):

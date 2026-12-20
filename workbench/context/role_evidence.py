@@ -35,11 +35,16 @@ def _guard_selection(request_id: str) -> None:
 def _candidates(index: SourceIndex, primary: list[Symbol], task: str) -> list[tuple[str, Symbol]]:
     candidates = [("definition", s) for s in primary]
     dependencies = sorted({name for s in primary for name in s.refs if name in index.symbols})
-    seen = {s.name for s in primary}
+    targets = {s.name for s in primary}
+    bases = {base for name in targets for base in index.direct_bases.get(name, ())}
+    seen = targets.copy()
     related = index.related(primary, 16, task)
-    links = [(index.symbols[k], "dependency") for k in dependencies[:4]]
+    links = [(index.symbols[k], "base" if k in bases else "dependency") for k in dependencies[:4]]
     for symbol, kind in links + related:
         if symbol.name not in seen and len(symbol.name) <= 150:
+            # 只细分已入围的普通引用，保留直接调用、接口和测试的原有分类。
+            if kind == "reference" and any(owner in targets for owner, _ in symbol.member_lines):
+                kind = "member"
             candidates.append((kind, symbol))
             seen.add(symbol.name)
         if len(candidates) == 16:

@@ -80,6 +80,8 @@ def select_role_evidence(
     relations = {
         "definition",
         "dependency",
+        "base",
+        "member",
         "caller",
         "interface",
         "reference",

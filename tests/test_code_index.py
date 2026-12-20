@@ -3,6 +3,41 @@
 import pytest
 
 from workbench.retrieval.code_index import Symbol, parse_symbols
+from workbench.retrieval.index import SourceIndex
+
+
+def test_direct_bases_use_only_resolved_classes_from_the_same_snapshot() -> None:
+    index = SourceIndex(
+        {
+            "pkg/__init__.py": "from .models import Record as PublicRecord",
+            "pkg/models.py": "class Record: pass\nclass Field: pass\n",
+            "pkg/jobs.py": (
+                "from pkg import PublicRecord as Row\n"
+                "from .models import Field\n"
+                "from external import Unknown\n"
+                "class Audit: pass\n"
+                "class Job(Row[int], Audit, Unknown):\n    user: Field\n"
+                "class Pending(Job): pass\n"
+                "class Loop(Loop): pass\n"
+                "def factory(): pass\n"
+                "class Unsupported(factory, Unknown): pass\n"
+            ),
+        }
+    )
+    job = "pkg/jobs.py:Job"
+    assert index.direct_bases == {
+        job: {"pkg/models.py:Record", "pkg/jobs.py:Audit"},
+        "pkg/jobs.py:Pending": {job},
+    }
+    assert index.contracts[job] == {"pkg/models.py:Field"}
+    assert index.symbols[job].refs == {
+        "pkg.py:PublicRecord",
+        "pkg/models.py:Record",
+        "pkg/jobs.py:Audit",
+        "external.py:Unknown",
+        "pkg/models.py:Field",
+    }
+    assert not index.symbols[job].calls
 
 
 def test_source_ranges_and_cards_never_require_imports() -> None:

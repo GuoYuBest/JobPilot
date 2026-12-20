@@ -13,9 +13,11 @@ from langchain_core.messages import AIMessage
 from backend.config.settings import LlmSettings
 from workbench.agents import Role
 from workbench.context.code_map import select_handoff_evidence, select_role_evidence
+from workbench.context.role_evidence import _candidates
 from workbench.logger import retrieval_metrics
 from workbench.models import query_features
 from workbench.retrieval.code_index import Symbol, parse_symbols
+from workbench.retrieval.index import SourceIndex
 from workbench.retrieval.search import hybrid_file_candidates, rank_file_candidates
 from workbench.retrieval.semantic_rank import SemanticRanker
 
@@ -122,6 +124,43 @@ def _metered_reply(monkeypatch: pytest.MonkeyPatch, answer: str) -> Iterator[Moc
     client.invoke.assert_called_once()
     system, _ = client.invoke.call_args.args[0]
     assert _TASK not in system.text and "tools" not in client.invoke.call_args.kwargs
+
+
+def test_role_cards_distinguish_inheritance_and_member_use(monkeypatch: pytest.MonkeyPatch) -> None:
+    index = SourceIndex(
+        {
+            _FILE: (
+                "class Record: pass\n"
+                "class Detail: pass\n"
+                "class Invoice(Record):\n    rows: list[Detail]\n"
+                "def decode(blob): return Invoice.parse(blob)\n"
+                "def label(row: Invoice): return 'private-body'\n"
+                "def make(): return Invoice(), Invoice.parse(None)\n"
+                "def unrelated(Invoice): return Invoice.parse(None)\n"
+            ),
+            "tests/test_invoice.py": (
+                "from workbench.context.invoice import Invoice\n"
+                "def test_load(): assert Invoice.parse(None)\n"
+            ),
+        }
+    )
+    primary = index.symbols[_FILE + ":Invoice"]
+    candidates = _candidates(index, [primary], _TASK)
+    with _metered_reply(monkeypatch, _ANSWER) as invoke:
+        select_role_evidence(_TASK, candidates)
+    _, data = invoke.call_args.args[0]
+    rows = json.loads(data.text)["candidates"]
+    assert [row["symbol"].split()[0] for row in rows] == [s.name for _, s in candidates]
+    assert {row["symbol"].split()[0].split(":")[1]: row["relation"] for row in rows} == {
+        "Invoice": "definition",
+        "Detail": "dependency",
+        "Record": "base",
+        "decode": "member",
+        "label": "reference",
+        "make": "caller",
+        "test_load": "test_case",
+    }
+    assert "private-body" not in data.text and ".parse" not in data.text
 
 
 def test_role_cards_distinguish_cases_from_helpers(monkeypatch: pytest.MonkeyPatch) -> None:

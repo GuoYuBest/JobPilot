@@ -77,6 +77,7 @@ class SourceIndex:
         self.errors = tuple(sorted(errors | ts.errors))
         self.interfaces = python.interfaces | ts.interfaces | set(self.routes.endpoints)
         self.contracts = python.contracts
+        self.direct_bases = python.direct_bases
         self.requests = ts.requests
         self._connect_frontend(ts)
         for key, symbol in self.symbols.items():
