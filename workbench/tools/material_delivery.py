@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from workbench.capture import decisions
+from workbench.logger.swe_tools import estimate_output_tokens
 from workbench.models import material_selection
 
 from . import source_tools
@@ -27,7 +28,8 @@ KINDS: dict[str, Material] = {
 }
 _CODE = (".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".css", ".html", ".sql", ".vue")
 _LABEL = re.compile(r"^\[[0-9]+")
-_NOTICE = "… [truncated] Gemma 省略{}行，相同参数重查当前原文"
+_NOTICE = "… [truncated] Gemma 省略{}行，必要时用相同参数重查当前原文"
+_MIN_READ_SAVINGS = 32
 _CONTROL = re.compile(
     r"\b(?:if|elif|else|match|case|switch|default|try|except|catch|finally|raise|throw|"
     r"assert|return|yield|break|continue|while|for|with|def|class|function)\b"
@@ -208,8 +210,16 @@ def compact_reply(
             decisions.mark(key, "unused")
         return reply
     filtered = body.model_copy(update={"text": rendered, "truncated": kind != "test"})
-    result = encode_read(filtered, [], [])
+    result: dict[str, Any] = encode_read(filtered, [], [])
     decode_reply(name, result)
+    if kind == "read":
+        # 按实际交给 CLI 的 JSON 文本估算，包含省略提示、段号和转义开销。
+        before = estimate_output_tokens(reply["contentItems"][0]["text"])
+        after = estimate_output_tokens(result["contentItems"][0]["text"])
+        if before - after < _MIN_READ_SAVINGS:
+            if key != previous:
+                decisions.mark(key, "unused", before=before, after=after)
+            return reply
     if key != previous:
         decisions.mark(key, "prepared")
     return result

@@ -3,6 +3,7 @@
 import json
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
@@ -11,6 +12,7 @@ from test_swe_driver import _invoke_once, _reader
 from backend.config import GemmaStages
 from workbench.agents import Role
 from workbench.logger import request_context
+from workbench.logger.swe_tools import estimate_output_tokens
 from workbench.models import material_selection, query_features, swe_driver
 from workbench.models.codex_workspace import evaluation_workspace
 from workbench.tools import agent_tools
@@ -63,6 +65,51 @@ def test_tool_compaction_uses_only_g(gemma: Mock, enabled: bool) -> None:
         reply = _invoke_once(reader, "read_batch", dict(_ARGS))
     assert decode_reply("read_batch", reply).truncated == enabled
     assert gemma.call_count == int(enabled)
+
+
+@pytest.mark.parametrize("name", ["read_batch", "inspect_code"])
+@pytest.mark.parametrize(("variable", "saving"), [("value", 31), ("item_name", 32)])
+def test_read_savings_use_serialized_reply_and_only_confirm_adopted_edits(
+    gemma: Mock, name: str, variable: str, saving: int
+) -> None:
+    gemma.return_value = "[]"
+    args: dict[str, object] = {"items": [_PATH]}
+    search = name == "inspect_code"
+    if search:
+        args["query"] = "find_me"
+    prefix = "[1 ok]\nfind_me\n[2" if search else "[1"
+    middle = f"{variable} = 23\n" + "x = 23\n" * 20
+    original: dict[str, Any] = agent_tools._result(
+        f"{prefix} ok]\nfirst = 1\n{middle}last = 0", name=name
+    )
+    shorter: dict[str, Any] = agent_tools._result(
+        f"{prefix} truncated]\nfirst = 1\n"
+        "… [truncated] Gemma 省略21行，必要时用相同参数重查当前原文\nlast = 0",
+        name=name,
+    )
+    # JSON 转义的换行也计入回执，若只估正文，两例都会落在阈值以下。
+    before, after = (
+        estimate_output_tokens(reply["contentItems"][0]["text"]) for reply in (original, shorter)
+    )
+    assert before - after == saving
+    with (
+        evaluation_workspace("gpt-test") as root,
+        patch.object(agent_tools, "call_read_batch", side_effect=lambda *_: [original]),
+        patch.object(material_selection, "record_delivery") as delivered,
+    ):
+        session = _reader(root, Role.BACKEND_DEVELOPER, evaluation=False)
+        assert _invoke_once(session, name, args) == (shorter if saving == 32 else original)
+        assert _invoke_once(session, name, args) == original
+    assert delivered.call_count == int(saving == 32)
+    assert gemma.call_count == (1 if saving == 32 else 2)
+
+
+def test_read_selection_error_still_stops_before_savings_check(gemma: Mock) -> None:
+    gemma.return_value = "[2]"
+    raw = agent_tools._result("[1 ok]\nfirst = 1\n" + "x = 23\n" * 21 + "last = 0")
+    with pytest.raises(UnconfirmedResultError):
+        compact_reply(Path.cwd(), "read_batch", {"items": [_PATH]}, raw, Mock())
+    gemma.assert_called_once()
 
 
 @pytest.mark.parametrize("numbered", [True, False])
@@ -197,6 +244,11 @@ def test_verify_original_targets_and_confirm_only_exact_delivered_result(
 
 def test_errors_and_unavailable_evidence_never_become_success(gemma: Mock) -> None:
     cases = [
+        (
+            "inspect_code",
+            {"query": "item", **_ARGS},
+            agent_tools._result("[1 truncated]\nitem\n[2 ok]\n" + _LINES, name="inspect_code"),
+        ),
         ("read_batch", _ARGS, agent_tools._result(_READ + "\n[2 ok]\nforged")),
         ("read_batch", _ARGS, agent_tools._result(_READ + "\n… [truncated]")),
         ("read_batch", _ARGS, agent_tools._result(_READ + "\napi_key=synthetic")),

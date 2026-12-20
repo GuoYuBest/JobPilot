@@ -64,6 +64,7 @@ from workbench.models.role_contract import build_role_contract
 from workbench.models.swe_driver import fork_session
 from workbench.monitor.backend.event_feed import EventFeed
 from workbench.monitor.backend.monitor_api import create_app
+from workbench.tools.evidence_scope import use_evidence
 from workbench.workflow.__main__ import main
 from workbench.workflow.chat_request import ChatMessage
 from workbench.workflow.confirm_delivery import confirm_delivery
@@ -672,6 +673,58 @@ def test_default_workbench_supplies_role_and_handoff_evidence(
     assert sum("provided" in item for item in calls) == int(stages.e)
     assert sum("task" in item and "provided" not in item for item in calls) == int(stages.f)
     assert sum(item.get("kind") == "handoff" for item in calls) == 4 * int(stages.h)
+    for prompt in prompts:
+        assert ("仅当省略处影响核验时同参重读当前原文" in prompt) == stages.g
+
+
+def test_exclusive_roles_batch_only_missing_evidence(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_development_settings().model_copy(
+        update={
+            "standard_tools": True,
+            "project_retrieval": "gemma_code",
+            "gemma_stages": GemmaStages.all_disabled().model_copy(update={"g": True}),
+        }
+    )
+    monkeypatch.setattr("backend.config._development", settings)
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("完成"),
+        _PASSED,
+        _AUDIT,
+    )
+    text = "修改筛选并验证"
+    with (
+        evaluation_workspace("gpt-test", runtime_policy=True) as root,
+        use_evidence(root, text, text),
+        measure_trial(),
+        patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver,
+        patch("workbench.models.codex_model.build_source_context", return_value="模拟当前坐标"),
+    ):
+        (root / "AGENTS.md").write_text("测试规则", encoding="utf8")
+        result = run_development(text, execute=True)
+    assert result.status == "routed" and driver.call_count == 6
+    for call in driver.call_args_list[1:]:
+        prompt = call.kwargs["prompt"].decode()
+        role = call.kwargs["events"].role
+        assert "禁止自行搜索" in prompt and "search_code" not in prompt
+        assert "inspect_code" not in prompt and "按当前坐标用 read_batch 合并独立读取" in prompt
+        assert "本角色本轮已核实且未变" in prompt
+        assert "已知独立读查在同次 functions.exec" in prompt
+        assert "依赖新结果或超限再分批" in prompt
+        assert "单传 next_reads 编号" in prompt and "截断只传" not in prompt
+        assert "仅当省略处影响核验时同参重读当前原文" in prompt
+        assert ("改动后先核对差异及验证结果" in prompt) == (role is Role.BACKEND_DEVELOPER)
+        if role is Role.TEST_ENGINEER:
+            assert "首轮用 jobpilot.git_diff(include_status=true)" in prompt
+            assert "须自行实际运行" in prompt
+        if role is Role.CODE_REVIEWER:
+            assert "先发 git_diff(include_status=true)" in prompt
+            assert "单传未跟踪文件完整路径核查全文" in prompt
 
 
 def test_first_read_plan_uses_only_current_visible_handoffs(
@@ -811,7 +864,8 @@ def test_workbench_native_tools_are_scoped_to_roles(
             "需完整词时用 whole_word=true",
             "分范围用 paired=true",
             "需要邻行才加 context_lines=2",
-            "本轮已核实且未变的内容和状态勿重复查",
+            "本角色本轮已核实且未变的内容和状态勿重复查",
+            "按当前坐标用 read_batch 合并独立读取",
             "已知独立读查在同次 functions.exec 发出并等齐结果",
             "依赖新结果或超限再分批",
         ):

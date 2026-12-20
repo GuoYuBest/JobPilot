@@ -85,6 +85,8 @@ _MESSAGES = {
     "material.diff": "Gemma 精简差异上下文",
     "material.test": "Gemma 精简测试目标",
     "material.handoff": "Gemma 精简角色交接",
+    "material.reread": "代码精简后同参重读相同原文",
+    "material.diff_reread": "差异精简后同参重读相同原文",
     "retrieval.delivered": "CLI 已确认收到精简搜索结果",
     "retrieval.reread": "CLI 已确认同参数完整重查",
     "retrieval.no_match": "预检索未定位，需角色补查",

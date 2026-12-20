@@ -113,6 +113,22 @@ def test_protected_diff_stays_out_of_selection(client: Mock, records: Records) -
     assert records == [{"event": "skip", "stage": "g", "reason": "protected"}]
 
 
+def test_small_read_savings_keep_original_and_capture_unused(
+    client: Mock, records: Records
+) -> None:
+    args = {"items": ["workbench/tools/demo.py"]}
+    text = "[1 ok]\nfirst = 1\nvalue = 23\n" + "x = 23\n" * 20 + "last = 0"
+    original = agent_tools._result(text, name="read_batch")
+    assert compact_reply(Path.cwd(), "read_batch", args, original, Mock()) is original
+    client.assert_called_once()
+    candidate, answer, use = records
+    assert candidate["stage"] == "g" and candidate["kind"] == "read"
+    assert answer["called"] and answer["status"] == "success" and answer["picks"] == []
+    assert use["decision"] == answer["decision"] == candidate["decision"]
+    assert use["action"] == "unused"
+    assert use["before"] - use["after"] == 31
+
+
 def test_handoff_captures_ordered_originals_before_preview_filter(
     client: Mock, records: Records
 ) -> None:

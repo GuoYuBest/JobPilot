@@ -215,7 +215,10 @@ def _evidence_rules(
             if "verification" in fields:
                 instructions += "verification 仅是本轮测试记录。"
         if role in DEVELOPERS:
-            instructions += "补丁前核实改动处原文、接口、依赖和用例，勿拼接省略片段。"
+            instructions += (
+                "补丁前核实改动处原文、接口、依赖和用例，勿拼接省略片段。"
+                "改动后先核对差异及验证结果，只补仍影响验收的缺口。"
+            )
         elif phase in ("test", "review"):
             instructions += "若有快照变动摘要，仅供定位。须独立核对 Git 差异及未跟踪测试。"
             instructions += (
@@ -277,9 +280,9 @@ def build_role_contract(
             instructions += _SHELL_WAIT
         if output_model is IndependentTestReport:
             status_instruction = (
-                "用 git_diff 动作（include_status=true）"
+                "首轮用 git_diff 动作（include_status=true）"
                 if fork
-                else "用 jobpilot.git_diff(include_status=true)"
+                else "首轮用 jobpilot.git_diff(include_status=true)"
                 if standard_tools
                 else "首轮用 git status --short -uall"
             )

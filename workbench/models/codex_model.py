@@ -88,14 +88,13 @@ _STANDARD_READ = (
     "仅当必要证据缺失、截断、过期或矛盾时，用 jobpilot 标准工具补查。"
     "已知路径免搜文件。按符号或行段读，变更后重新定位。"
     "模块说明先读文件#完整标题，覆盖通用约束和相关章节。标题未知限该文档搜 ## 和任务词。"
-    "标题仅作线索。"
+    "标题仅作线索。单词搜读可用 auto_read=true。"
 )
 _EVIDENCE_READ = (
     "代码定位仅由 Gemma 与混合检索完成。禁止自行搜索、猜符号或绕过工具。"
-    "独立核实所附证据并完成规定检查。缺口一次合并补读，勿重复读未变内容。"
+    "独立核实所附证据并完成规定检查。证据仍不足须说明。"
     '用 text(await tools.jobpilot__read_batch({items:["路径:已列符号","路径:起行-止行"]}))。'
     "源码仅限已列路径或本次变更文件，符号须照抄坐标。文档可用路径#完整标题。"
-    "截断只传 next_reads 给 read_batch 续读。证据仍不足须说明。"
 )
 _READ_USAGE = (
     "多词检索和已知位置合用一次 inspect_code(query,items)，仅取正文用 read_batch。"
@@ -108,15 +107,17 @@ _WARM_READ_USAGE = (
     "无通用 shell，仅用已授权工具。搜读合用 inspect_code，仅读取用 read_batch，"
     "仅搜用 search_code。按需选 symbol=true、whole_word=true 或 paired=true。"
 )
+_READ_EXAMPLE = (
+    '单次如 text(await tools.jobpilot__read_batch({items:["文件:符号"]}))。'
+    "无匹配不算失败。禁绕过限制，说明缺口。"
+)
 _READ_GUARD = (
-    "单词搜读可用 auto_read=true。"
-    "只补必要缺口，用 read_batch 单传 next_reads 编号，失效先重定位。"
-    "本轮已核实且未变的内容和状态勿重复查。"
+    "本角色本轮已核实且未变的内容和状态勿重复查。只补必要缺口，"
+    "按当前坐标用 read_batch 合并独立读取（每批最多8项，须单传的除外）。"
+    "续读用 read_batch 单传 next_reads 编号，失效先重定位。"
     "已知独立读查在同次 functions.exec 发出并等齐结果。勿裸 await。"
-    '单次如 text(await tools.jobpilot__read_batch({items:["文件:符号"]}))，'
     "独立批次用 text(await Promise.all([...]))。"
     "长输出先核对外层 max_output_tokens，依赖新结果或超限再分批，勿换序重发整组。"
-    "无匹配不算失败。禁绕过限制，说明缺口。"
 )
 _DEFERRED_TOOLS = "按需同次从 ALL_TOOLS 查 jobpilot__ 前缀。"
 
@@ -414,11 +415,13 @@ class CodexChatModel(BaseChatModel):
             common += (
                 _EVIDENCE_READ
                 if evidence
-                else _STANDARD_READ + (_WARM_READ_USAGE if warm else _READ_USAGE) + _READ_GUARD
+                else _STANDARD_READ + (_WARM_READ_USAGE if warm else _READ_USAGE) + _READ_EXAMPLE
             )
+            common += _READ_GUARD
             if material_stages().g:
                 common += (
-                    "Gemma 省略且无编号时，按提示同参重读当前原文，不能用缺失内容作为核验依据。"
+                    "若 Gemma 省略内容且无续读编号，仅当省略处影响核验时同参重读当前原文。"
+                    "不能用缺失内容作为核验依据。"
                 )
             if not fork:
                 common += _DEFERRED_TOOLS

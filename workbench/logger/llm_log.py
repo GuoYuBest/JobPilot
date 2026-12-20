@@ -136,7 +136,13 @@ def is_event_label(
 
 def is_agent_call_event(event: str) -> bool:
     """调度、创建和复用也可能带角色，但不属于一次实际调用。"""
-    return event in {"agent.started", "agent.empty", "agent.defects"} or event.startswith(
+    return event in {
+        "agent.started",
+        "agent.empty",
+        "agent.defects",
+        "material.reread",
+        "material.diff_reread",
+    } or event.startswith(
         (
             "agent.review.",
             "chain.",

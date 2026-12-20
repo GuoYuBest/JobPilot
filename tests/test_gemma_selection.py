@@ -248,6 +248,30 @@ def test_role_cards_distinguish_cases_from_helpers(monkeypatch: pytest.MonkeyPat
     ]
 
 
+def test_role_prompt_pairs_inherited_rules_with_relevant_tests_only_for_distinct_gaps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    index = SourceIndex(
+        {
+            _FILE: "class Record: pass\nclass Invoice(Record): pass\n",
+            "tests/test_invoice.py": "def test_invoice(): pass\n",
+        }
+    )
+    cards = [
+        ("definition", index.symbols[_FILE + ":Invoice"]),
+        ("base", index.symbols[_FILE + ":Record"]),
+        ("test", index.symbols["tests/test_invoice.py:test_invoice"]),
+    ]
+    with _metered_reply(monkeypatch, _ANSWER) as invoke:
+        picks = select_role_evidence(_TASK, cards)
+    invoke.assert_called_once()
+    system, data = invoke.call_args.args[0]
+    assert "base or validator" in system.text and "distinct gaps" in system.text
+    assert [row["relation"] for row in json.loads(data.text)["candidates"]] == ["base", "test_case"]
+    assert picks[Role.BACKEND_DEVELOPER] == (3, 2)
+    assert picks[Role.PROJECT_MANAGER] == ()
+
+
 def test_shared_check_can_use_the_same_dependency_across_roles(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

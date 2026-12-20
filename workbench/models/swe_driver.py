@@ -78,6 +78,13 @@ def _encode(**message: object) -> bytes:
     return json.dumps(message, ensure_ascii=False).encode() + b"\n"
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _DeliveredMaterial:
+    signature: tuple[str, object]
+    decision: str | None
+    original_digest: bytes
+
+
 class _Session:
     def __init__(
         self,
@@ -200,9 +207,9 @@ class _Session:
         self._material_replies: dict[str, tuple[str, _Object]] = {}
         self._capture_keys: dict[str, str] = {}
         self._captured_search: str | None = None
-        self._confirmed_material: list[tuple[tuple[str, object], str]] = []
-        self._started_rechecks: dict[str, str] = {}
-        self._material_rechecks: dict[str, tuple[str, _Object]] = {}
+        self._confirmed_material: list[_DeliveredMaterial] = []
+        self._started_rechecks: dict[str, _DeliveredMaterial] = {}
+        self._material_rechecks: dict[str, tuple[_DeliveredMaterial, _Object]] = {}
         self._abridged: list[tuple[str, object]] = []
         self._filtered_search: tuple[str, object] | None = None
         self._rechecks: set[str] = set()
@@ -577,9 +584,20 @@ class _Session:
             self._rechecks.discard(call_id)
             decision_key = self._capture_keys.pop(call_id, None)
             if repeated := self._material_rechecks.pop(call_id, None):
-                prior_key, full = repeated
+                prior, full = repeated
                 if successful and item.get("contentItems") == full["contentItems"]:
-                    decisions.mark(prior_key, "reread")
+                    # 采集记录同参重查当前原文。额外的重复开销仅在原件逐字相同时计入。
+                    decisions.mark(prior.decision, "reread")
+                    text = full["contentItems"][0]["text"]
+                    if sha256(text.encode()).digest() == prior.original_digest:
+                        log_event(
+                            "material.diff_reread"
+                            if item["tool"] == "git_diff"
+                            else "material.reread",
+                            "CLI 已确认精简后同参同文重查",
+                            role=self.events.role,
+                            after_tokens=estimate_output_tokens(text),
+                        )
             if material := self._material_replies.pop(call_id, None):
                 original, sent = material
                 if successful and item.get("contentItems") == sent["contentItems"]:
@@ -589,8 +607,12 @@ class _Session:
                         sent["contentItems"][0]["text"],
                         decision_key=decision_key,
                     )
-                    if decision_key and item["tool"] != "run_tests":
-                        self._confirmed_material.append((signature, decision_key))
+                    if item["tool"] != "run_tests":
+                        self._confirmed_material.append(
+                            _DeliveredMaterial(
+                                signature, decision_key, sha256(original.encode()).digest()
+                            )
+                        )
                 else:
                     decisions.mark(decision_key, "rejected")
             if expected := self._search_replies.pop(call_id, None):
@@ -636,9 +658,9 @@ class _Session:
             # 同批或此前已并行发起的相同查询不能算作看过精简结果后的补读。
             if signature == self._filtered_search:
                 self._rechecks.add(call_id)
-            for delivered, prior_key in self._confirmed_material:
-                if signature == delivered:
-                    self._started_rechecks[call_id] = prior_key
+            for delivered in self._confirmed_material:
+                if signature == delivered.signature:
+                    self._started_rechecks[call_id] = delivered
                     break
 
     def _call_tool(self, message: _Object) -> None:
@@ -810,11 +832,11 @@ class _Session:
         for index, key in enumerate(batch):
             original = results[index]
             results[index] = self._select_material(key, original)
-            prior_key = self._started_rechecks.pop(key, None)
-            if prior_key and original is results[index]:
+            prior = self._started_rechecks.pop(key, None)
+            if prior and original is results[index]:
                 body = decode_reply(calls[index][0], original)
                 if _is_full_reply(body) and not body.gaps and not body.next_reads:
-                    self._material_rechecks[key] = prior_key, original
+                    self._material_rechecks[key] = prior, original
             if results[index] is not original and calls[index][0] == "git_diff":
                 original_diffs[key] = original
         if (
