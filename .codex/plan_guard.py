@@ -27,7 +27,8 @@ class _Check(IntFlag):
 
 
 _GUIDE = (
-    "JobPilot 先核实现状。按需用单条 Get-Content 或 rg -n 模式 文件 查实现、配置、测试，"
+    "JobPilot 先核实现状，再给方案或下一步建议。"
+    "按需用单条 Get-Content 或 rg -n 模式 文件 查实现、配置、测试，"
     "引用已读文件相对路径。区分实现、启用和实测。建议说明已有能力与缺口。"
     "复用请注明复用依据，变化处补查。证据不足说明未知、影响和最小验证办法，勿推断。"
 )
@@ -478,14 +479,19 @@ def _handle(db: sqlite3.Connection, root: Path, event: dict[str, Any]) -> dict[s
         prior = _Check(previous[1]) if previous and previous[2] else _Check.BASIC
         checks = _classify(event["prompt"], prior)
         db.execute("DELETE FROM turns WHERE created < ?", (time.time() - 86400,))
-        db.execute(
+        insert = db.execute(
             "INSERT OR IGNORE INTO turns VALUES(?,?,?,?,0)",
             (turn, session, int(checks), time.time()),
         )
         if checks & _Check.SKIP:
             return {}
         guide = _GUIDE + "".join(msg for flag, msg in _EXTRA.items() if checks & flag)
-        return {"hookSpecificOutput": {"hookEventName": name, "additionalContext": guide}}
+        result: dict[str, Any] = {
+            "hookSpecificOutput": {"hookEventName": name, "additionalContext": guide}
+        }
+        if insert.rowcount == 1:
+            result["systemMessage"] = "已启动项目现状核查"
+        return result
     row = db.execute("SELECT requested,closed FROM turns WHERE turn=?", (turn,)).fetchone()
     if not row or row[1]:
         return {}

@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 _SCRIPT = Path(__file__).resolve().parents[1] / ".codex" / "plan_guard.py"
+_START_NOTICE = "已启动项目现状核查"
 _SOURCE = "def example(): return 'source_marker'"
 _REQUEST = "请梳理开发阶段 prompt_marker"
 _NEXT = "修复后建议下一步做什么"
@@ -81,15 +82,32 @@ def _stop(root: Path, answer: str = _PLAN, **fields: object) -> dict[str, Any]:
     return _run(root, "Stop", last_assistant_message=answer, **fields)
 
 
-def test_requires_evidence_without_looping_or_exposing_content(project: Path) -> None:
-    result = _run(project, "UserPromptSubmit", prompt=_REQUEST)
+def _assert_started(result: dict[str, Any]) -> None:
+    assert result["systemMessage"] == _START_NOTICE
     injection = result["hookSpecificOutput"]
     assert injection["hookEventName"] == "UserPromptSubmit"
-    assert "现状" in injection["additionalContext"]
+    assert "先核实现状" in injection["additionalContext"]
+
+
+def test_start_notice_once_per_session_and_turn(project: Path) -> None:
+    first = _run(project, "UserPromptSubmit", prompt=_REQUEST)
+    _assert_started(first)
+    replay = _run(project, "UserPromptSubmit", prompt=_REQUEST)
+    assert "systemMessage" not in replay
+    assert replay["hookSpecificOutput"] == first["hookSpecificOutput"]
+    _read(project)
+    assert not _stop(project)
+    _assert_started(_run(project, "UserPromptSubmit", prompt=_REQUEST, turn_id="next"))
+    _assert_started(_run(project, "UserPromptSubmit", prompt=_REQUEST, session_id="session-2"))
+
+
+def test_requires_evidence_without_looping_or_exposing_content(project: Path) -> None:
+    _assert_started(_run(project, "UserPromptSubmit", prompt=_REQUEST))
     first = _stop(project)
     assert first["decision"] == "block" and first["reason"]
     second = _stop(project, stop_hook_active=True)
-    assert "decision" not in second and second["systemMessage"]
+    assert "decision" not in second
+    assert "检查未通过" in second["systemMessage"] and _START_NOTICE not in second["systemMessage"]
 
 
 @pytest.mark.parametrize(("code", "text"), [(1, _SOURCE), (0, ""), (0, "unrelated output")])
@@ -156,7 +174,7 @@ def test_other_roots_and_workbench_children_are_ignored(
 @pytest.mark.parametrize("session", ["", None, 42])
 def test_invalid_session_never_claims_verification(project: Path, session: object) -> None:
     result = _run(project, "UserPromptSubmit", prompt=_REQUEST, session_id=session)
-    assert result["systemMessage"]
+    assert "检查未通过" in result["systemMessage"] and _START_NOTICE not in result["systemMessage"]
 
 
 def test_project_definition() -> None:
@@ -243,7 +261,7 @@ def test_insufficient_evidence_can_defer_plan(project: Path) -> None:
     [_NEXT, "请直接修复，然后建议修复后的下一步。", "修复完成后该做什么", "修复完以后给点建议"],
 )
 def test_next_step_requires_evidence_without_a_plan(project: Path, prompt: str) -> None:
-    assert _run(project, "UserPromptSubmit", prompt=prompt)["hookSpecificOutput"]
+    _assert_started(_run(project, "UserPromptSubmit", prompt=prompt))
     assert _stop(project, _CURRENT)["decision"] == "block"
     _read(project)
     assert not _stop(project, _CURRENT, stop_hook_active=True)
@@ -284,7 +302,7 @@ def test_next_step_only_after_completed_repair_in_previous_turn(
     ids = {"session_id": session, "turn_id": "next"}
     result = _run(project, "UserPromptSubmit", prompt="下一步做什么？", **ids)
     if expected:
-        assert result["hookSpecificOutput"]["additionalContext"]
+        _assert_started(result)
         assert _stop(project, _CURRENT, **ids)["decision"] == "block"
     else:
         assert not result
@@ -308,7 +326,7 @@ def test_next_step_requires_explicit_reuse(project: Path) -> None:
     ],
 )
 def test_design_requires_feasibility_and_risk(project: Path, prompt: str, partial: str) -> None:
-    assert _run(project, "UserPromptSubmit", prompt=prompt)["hookSpecificOutput"]
+    _assert_started(_run(project, "UserPromptSubmit", prompt=prompt))
     _read(project)
     assert _stop(project, _CURRENT + partial)["decision"] == "block"
     assert not _stop(project, _CURRENT + _TECH, stop_hook_active=True)
@@ -332,7 +350,7 @@ def test_continue_does_not_inherit_design_check(project: Path) -> None:
     ],
 )
 def test_performance_requires_report(project: Path, prompt: str, prefix: str) -> None:
-    assert _run(project, "UserPromptSubmit", prompt=prompt)["hookSpecificOutput"]
+    _assert_started(_run(project, "UserPromptSubmit", prompt=prompt))
     _read(project)
     answer = prefix + _TECH + _PERF.replace(f"见 {_REPORT}，", "为")
     assert _stop(project, answer)["decision"] == "block"
@@ -375,7 +393,7 @@ def test_evidence_for_each_stage_and_grouped_validation(project: Path) -> None:
 
 @pytest.mark.parametrize("prompt", ["按规则帮我制定开发计划", "先解释原因，再划分开发阶段"])
 def test_explicit_plan_requires_validation_node(project: Path, prompt: str) -> None:
-    assert _run(project, "UserPromptSubmit", prompt=prompt)["hookSpecificOutput"]
+    _assert_started(_run(project, "UserPromptSubmit", prompt=prompt))
     _read(project)
     assert _stop(project, _PLAN.split("验证节点")[0])["decision"] == "block"
     assert not _stop(project, _PLAN, stop_hook_active=True)
