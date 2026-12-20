@@ -275,8 +275,13 @@ def main() -> None:
     parser.add_argument(
         "--gemma-only", action="store_true", help="JP-001 实验，仅由 Gemma 和混合检索定位代码"
     )
+    parser.add_argument(
+        "--force-gemma", action="store_true", help="独占组 A–I 全开时，强制在定位前提取关键词"
+    )
     parser.add_argument("--resume-access", metavar=("REQUEST_ID", "REVISION"), nargs=2)
     args = parser.parse_args()
+    if args.force_gemma and not args.gemma_only:
+        parser.error("--force-gemma 只能配合 --gemma-only 使用")
     if args.gemma_only and (not args.runtime_policy or args.case != "JP-001" or not args.execute):
         parser.error("--gemma-only 仅用于显式执行的 JP-001 工作台实际策略作答")
     if args.native_agents and (
@@ -339,6 +344,8 @@ def main() -> None:
             modes["runtime_policy"] = True
         if args.gemma_only:
             modes["gemma_only"] = True
+        if args.force_gemma:
+            modes["force_gemma"] = True
         result = attempt(
             task,
             base_commit(task),

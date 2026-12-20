@@ -57,12 +57,13 @@ class RoleMetrics(_Record):
 class Conditions(_Record):
     policy: Literal["fixed", "runtime"]
     mode: Mode
+    force_gemma: bool = Field(default=False, exclude_if=lambda value: not value)
     standard_tools: bool
     retrieval: str
     settings_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
 
     @classmethod
-    def capture(cls, mode: Mode, runtime: bool) -> Self:
+    def capture(cls, mode: Mode, runtime: bool, *, force_gemma: bool = False) -> Self:
         settings = get_development_settings()
         keys = {"agent_provider", "timeout_seconds", "context"}
         if runtime:
@@ -73,6 +74,7 @@ class Conditions(_Record):
         return cls(
             policy="runtime" if runtime else "fixed",
             mode=mode,
+            force_gemma=force_gemma,
             standard_tools=settings.standard_tools,
             retrieval=settings.project_retrieval,
             settings_digest=hashlib.sha256(raw.encode()).hexdigest(),
@@ -223,6 +225,8 @@ class TrialMetrics(_Record):
     @model_validator(mode="after")
     def check_assistance(self) -> Self:
         exclusive = self.conditions.mode == "gemma_only"
+        if self.conditions.force_gemma and not exclusive:
+            raise ValueError("强制触发仅限 Gemma 独占定位")
         if exclusive and (
             self.case != "JP-001"
             or self.conditions.policy != "runtime"
@@ -275,7 +279,9 @@ class TrialMetrics(_Record):
         return self
 
     @classmethod
-    def start(cls, folder: Path, case: str, mode: Mode, runtime: bool) -> Self:
+    def start(
+        cls, folder: Path, case: str, mode: Mode, runtime: bool, *, force_gemma: bool = False
+    ) -> Self:
         return cls(
             version=1,
             round_id=folder.name,
@@ -283,7 +289,7 @@ class TrialMetrics(_Record):
             arm="platform",
             request_id=None,
             build=development_build_id(),
-            conditions=Conditions.capture(mode, runtime),
+            conditions=Conditions.capture(mode, runtime, force_gemma=force_gemma),
             runs=[],
         )
 

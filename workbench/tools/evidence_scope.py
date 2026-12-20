@@ -27,6 +27,7 @@ class EvidenceScope:
     root: Path
     prompt: str
     change_request: str
+    force_gemma: bool = field(default=False, kw_only=True)
     attempted: bool = False
     primary: tuple[str, ...] = ()
     choices: dict[Role, tuple[str, ...]] = field(default_factory=dict)
@@ -49,8 +50,10 @@ def current_evidence() -> EvidenceScope | None:
 
 
 @contextmanager
-def use_evidence(root: Path, prompt: str, change_request: str) -> Iterator[EvidenceScope]:
-    scope = EvidenceScope(root, prompt, change_request)
+def use_evidence(
+    root: Path, prompt: str, change_request: str, *, force_gemma: bool = False
+) -> Iterator[EvidenceScope]:
+    scope = EvidenceScope(root, prompt, change_request, force_gemma=force_gemma)
     token = _active.set(scope)
     try:
         yield scope

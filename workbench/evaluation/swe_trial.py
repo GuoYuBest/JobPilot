@@ -315,6 +315,7 @@ def attempt(
     runtime_policy: bool = False,
     native_agents: bool = False,
     gemma_only: bool = False,
+    force_gemma: bool = False,
 ) -> Outcome:
     """一次有明确授权的调用。拒绝复用旧目录，也不根据模型消息决定是否重发。"""
     if task not in TASKS or base != base_commit(task) or arm not in ("platform", "direct"):
@@ -323,6 +324,8 @@ def attempt(
         raise ValueError("原生多 Agent 仅限新 JP-001 直连作答")
     if runtime_policy and (arm != "platform" or resume_access or fork or warm_fork or code_map):
         raise ValueError("实际策略仅支持独立的新工作台作答")
+    if force_gemma and not gemma_only:
+        raise ValueError("强制触发仅限 Gemma 独占定位")
     if gemma_only:
         settings = get_development_settings()
         stages = settings.gemma_stages
@@ -338,6 +341,8 @@ def attempt(
                 "Gemma 独占定位仅限 JP-001 工作台实际策略、Codex 标准工具和 gemma_code，"
                 "须开启 B、D、E、F"
             )
+        if force_gemma and not all(stages.model_dump().values()):
+            raise ValueError("强制触发须开启 Gemma A–I 全部环节")
     if fork and warm_fork:
         raise ValueError("分叉模式只能选择一种")
     if code_map and not warm_fork:
@@ -384,7 +389,11 @@ def attempt(
                 else "standard"
             )
             metrics = TrialMetrics.start(
-                dest.parent.parent if resume_access else dest.parent, task.id, mode, runtime_policy
+                dest.parent.parent if resume_access else dest.parent,
+                task.id,
+                mode,
+                runtime_policy,
+                force_gemma=force_gemma,
             )
         with (
             measure_trial() as meters,
@@ -450,7 +459,12 @@ def _collect(
                 elif result.runtime_policy:
                     with (
                         runtime_task_scope(root, task.prompt, task.change_request),
-                        use_evidence(root, task.prompt, task.change_request)
+                        use_evidence(
+                            root,
+                            task.prompt,
+                            task.change_request,
+                            force_gemma=metrics.conditions.force_gemma,
+                        )
                         if metrics and metrics.conditions.mode == "gemma_only"
                         else nullcontext() as evidence,
                     ):

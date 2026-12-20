@@ -410,18 +410,65 @@ def test_gemma_receipt_monitor_failure_stops_selection(
     assert not scope.known and not scope.choices and not scope.primary
 
 
-def test_cancellation_after_ranking_prevents_gemma(tmp_path: Path, model_calls: Mock) -> None:
+@pytest.mark.parametrize(
+    ("terms", "pick"), [("[]", "[1]"), ('["unknown"]', "[1]"), ('["store"]', "[2]")]
+)
+def test_forced_keywords_only_reorder_verified_candidates_once(
+    tmp_path: Path, model_calls: Mock, terms: str, pick: str
+) -> None:
+    model_calls.side_effect = [terms, pick, _CHOICES]
     with (
-        use_evidence(tmp_path, _TASK, _TASK),
+        use_evidence(tmp_path, _TASK, _TASK, force_gemma=True) as scope,
+        retrieval_session(_TASK, "gemma_code"),
+        runtime_task_scope(tmp_path, _TASK, _TASK),
+        retrieval_metrics.measure_trial_attempts(runtime=True) as attempts,
+        patch.object(retrieval_metrics, "get_request_id", return_value="rid"),
+        patch.object(retrieval_metrics, "is_current_request", return_value=True),
+        patch.object(retrieval_metrics, "log_event"),
+    ):
+        for role, phase in ((_PM, "document"), (_DEV, "task")):
+            assert "class Invoice" in build_source_context(tmp_path, phase, role=role)
+        assert scope.primary == (_FILE + ":Invoice",)
+        assert scope.candidates == {_FILE + ":Invoice", _FILE + ":store"}
+    assert model_calls.call_args_list[0].args[:2] == (query_features._CODE_PROMPT, _TASK)
+    assert attempts == [("rid", "keywords"), ("rid", "locate"), ("rid", "locate")]
+
+
+@pytest.mark.parametrize("replies", [['["../archive.py"]'], ['["store"]', "[1]"]])
+def test_forced_keywords_cannot_bypass_failure_or_named_target(
+    tmp_path: Path, model_calls: Mock, replies: list[str]
+) -> None:
+    model_calls.side_effect = replies
+    with (
+        use_evidence(tmp_path, _TASK, _TASK, force_gemma=True) as scope,
+        retrieval_session(_TASK, "gemma_code"),
+        runtime_task_scope(tmp_path, _TASK, _TASK),
+    ):
+        for _ in range(2):
+            with pytest.raises(ContextCompressionError):
+                build_source_context(tmp_path, "document", role=_PM)
+        assert model_calls.call_count == len(replies)
+        assert not scope.primary and not scope.known and not scope.choices
+
+
+@pytest.mark.parametrize(("force_gemma", "calls"), [(False, 0), (True, 0), (True, 1)])
+def test_cancellation_before_or_after_keywords_stops_selection(
+    tmp_path: Path, model_calls: Mock, force_gemma: bool, calls: int
+) -> None:
+    model_calls.side_effect = ["[]"]
+    with (
+        use_evidence(tmp_path, _TASK, _TASK, force_gemma=force_gemma),
         retrieval_session(_TASK, "gemma_code"),
         runtime_task_scope(tmp_path, _TASK, _TASK),
         patch.object(
-            evidence, "check_cancellation", side_effect=[None, TaskCancelledError("模拟取消")]
+            evidence,
+            "check_cancellation",
+            side_effect=[None] * (1 + calls) + [TaskCancelledError("模拟取消")],
         ),
         pytest.raises(TaskCancelledError),
     ):
         build_source_context(tmp_path, "document", role=_PM)
-    model_calls.assert_not_called()
+    assert model_calls.call_count == calls
 
 
 @pytest.mark.parametrize("source", ["", "&" * 100])

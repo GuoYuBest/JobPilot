@@ -26,6 +26,7 @@ from workbench.models.codex_workspace import (
 from workbench.monitor.backend.swe_api import read_swe, read_swe_history
 from workbench.retrieval.project_ranking import retrieval_session
 from workbench.tools import agent_tools, retrieval_scope, search_delivery
+from workbench.tools.evidence_scope import current_evidence
 from workbench.tools.read_metrics import current_read_requests
 from workbench.tools.tool_reply import decode_reply
 from workbench.workflow.entry import ChatRequest, DevelopmentTask
@@ -550,6 +551,73 @@ def test_runtime_policy_requires_independent_trial(prepared: Path, other: str) -
         swe_eval.main()
     assert caught.value.code == 2
     attempt.assert_not_called()
+
+
+def test_force_gemma_requires_exclusive_and_all_stages(prepared: Path) -> None:
+    args = ["swe_eval", "run", prepared.name, "--case", _TASK.id, "--arm", "platform", "--execute"]
+    args.extend(["--runtime-policy", "--force-gemma"])
+    dest = prepared / "JP-001-platform"
+    with patch("sys.argv", args), pytest.raises(SystemExit) as error:
+        swe_eval.main()
+    assert error.value.code == 2
+    with pytest.raises(ValueError, match="独占"):
+        swe_trial.attempt(
+            _TASK, _BASE, _MODEL, "platform", dest, runtime_policy=True, force_gemma=True
+        )
+    settings = DevelopmentSettings(standard_tools=True, project_retrieval="gemma_code")
+    for stage in "abcdefghi":
+        stages = settings.gemma_stages.model_copy(update={stage: False})
+        disabled = settings.model_copy(update={"gemma_stages": stages})
+        with (
+            patch.object(swe_trial, "get_development_settings", return_value=disabled),
+            pytest.raises(ValueError, match="须开启"),
+        ):
+            swe_trial.attempt(
+                _TASK,
+                _BASE,
+                _MODEL,
+                "platform",
+                dest,
+                runtime_policy=True,
+                gemma_only=True,
+                force_gemma=True,
+            )
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize("forced", [False, True])
+def test_gemma_trigger_is_scoped_and_archived(prepared: Path, forced: bool) -> None:
+    args = ["swe_eval", "run", prepared.name, "--case", _TASK.id, "--arm", "platform", "--execute"]
+    args.extend(["--runtime-policy", "--gemma-only"])
+    if forced:
+        args.append("--force-gemma")
+    settings = DevelopmentSettings(standard_tools=True, project_retrieval="gemma_code")
+
+    def respond(text: str, *, execute: bool) -> RouteResult:
+        scope = current_evidence()
+        assert scope and scope.force_gemma is forced and execute and text == _TASK.prompt
+        return RouteResult(status="clarify", message="等待", request_id=_RID)
+
+    with (
+        patch("sys.argv", args),
+        patch.object(swe_eval, "_OUTPUT", prepared.parent),
+        patch.object(swe_trial, "get_development_settings", return_value=settings),
+        patch("workbench.evaluation.trial_metrics.get_development_settings", return_value=settings),
+        patch.object(swe_trial, "run_development", side_effect=respond) as run,
+        patch.object(swe_trial, "_tokens", return_value=(None, None)),
+        patch.object(swe_trial, "get_development_task", return_value=None),
+    ):
+        swe_eval.main()
+    run.assert_called_once()
+    assert current_evidence() is None
+    record = TrialMetrics.load(prepared, _TASK.id, _RID)
+    assert record and record.conditions.force_gemma is forced
+    assert ("force_gemma" in record.conditions.model_dump()) is forced
+    if forced:
+        raw = record.model_dump()
+        raw["conditions"]["mode"] = "standard"
+        with pytest.raises(ValueError, match="独占"):
+            TrialMetrics.model_validate(raw)
 
 
 @pytest.mark.parametrize("fork", [False, True])

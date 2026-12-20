@@ -7,9 +7,14 @@ from time import perf_counter
 
 from workbench.agents import Role
 from workbench.logger import get_request_id, is_request_tracked, log_event
-from workbench.models.query_features import select_candidates
+from workbench.models.query_features import extract_features, select_candidates
 from workbench.retrieval.code_index import Symbol
-from workbench.retrieval.code_search import _IDENTIFIER, build_candidate_cards, matches_symbol
+from workbench.retrieval.code_search import (
+    _IDENTIFIER,
+    build_candidate_cards,
+    matches_symbol,
+    symbol_scores,
+)
 from workbench.retrieval.index import SourceIndex
 from workbench.retrieval.project_ranking import _scope
 from workbench.retrieval.search import rank_file_candidates
@@ -74,6 +79,15 @@ def _select(scope: EvidenceScope, path: str, index: SourceIndex, sources: dict[s
     _guard_selection(request_id)
     if not pool:
         raise ValueError("混合检索没有可核实的候选")
+    if scope.force_gemma:
+        try:
+            terms = extract_features(task, for_code=True)
+        finally:
+            _guard_selection(request_id)
+        if terms:
+            # 扩展词只影响同一池内的顺序，不参与原题点名校验。
+            scores = symbol_scores(" ".join(terms), pool)
+            pool = sorted(pool, key=lambda symbol: -scores[symbol.name])
     ids = select_candidates(task, build_candidate_cards(pool), for_definitions=True)
     names = set(_IDENTIFIER.findall(task))
     named = {s.name for s in definitions if matches_symbol(s.name, names)}
