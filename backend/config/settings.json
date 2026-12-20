@@ -37,7 +37,7 @@
     "timeout_seconds": 120
   },
   "assistance": {
-    "default_model": "gemma4:12b",
+    "default_model": "gemma4:12b-qlora-v1",
     "intent": null,
     "requirements": null,
     "summary": null,

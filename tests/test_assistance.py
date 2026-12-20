@@ -31,7 +31,14 @@ def models(monkeypatch: pytest.MonkeyPatch) -> Settings:
 
 def test_repository_assistance_is_local() -> None:
     with patch("workbench.monitor.assistance.open_llm") as open_model:
-        assert get_assist_models() == dict.fromkeys(get_args(AssistTask), "gemma4:12b")
+        tuned = "gemma4:12b-qlora-v1"
+        preferences = config.read_model_preferences()
+        assert preferences.assistant_model == tuned
+        assert preferences.retrieval_override is None and preferences.summary_override is None
+        assert get_assist_models() == dict.fromkeys(get_args(AssistTask), tuned)
+        assert config.get_assist_llm("retrieval").require_gemma() == tuned
+        assert config.get_assist_llm("summary").require_gemma() == tuned
+        assert config.get_local_llm().require_gemma() == "gemma4:12b"
         open_model.assert_not_called()
 
 
