@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { ArrowUpRight, ChartNoAxesCombined, FlaskConical, RefreshCw } from 'lucide-react'
 import { ratio } from './evaluation'
 import { Breakdown, GemmaEvidence } from './GemmaEvidence'
-import { GemmaAssist } from './GemmaAssist'
+import { GemmaAssist, AssistControls } from './GemmaAssist'
 import { evidenceScore, type Evidence } from './gemma-evidence'
 import { readGemma, type Delivery, type Retrieval } from './gemma-report'
 import { duration, formatCount } from './labels'
@@ -229,6 +229,7 @@ function DeliveryPanel({ rows, unavailable }: { rows: Delivery[]; unavailable: b
 }
 
 export default function GemmaPanel() {
+  const [demo, setDemo] = useState(false)
   const [hidden, setHidden] = useState(document.hidden)
   const { data, failed, loading, refresh } = useTaskRead(readGemma, 60000, '', hidden)
   useEffect(() => {
@@ -245,25 +246,31 @@ export default function GemmaPanel() {
   return <main className="gemma" aria-label="Gemma 评测">
     <div className="summary">
       <div className="row"><h1>Gemma 评测</h1>
-        {data && <span className="counter">检索辅助{data.enabled ? '已开启' : '已关闭'}{data.model && ' · ' + data.model}</span>}
+        <span className="counter">辅助测试集</span>
+        {demo ? <span>仅供预览 · 模拟数据</span> : data && <span>检索辅助{data.enabled ? '已开启' : '已关闭'}{data.model && ' · ' + data.model}</span>}
       </div>
       <div className="row">
-        {data && <time dateTime={data.generated_at}>更新于 {date(data.generated_at)}</time>}
-        <a href="#swe" title="进入代码评测后选择「最新 Gemma」">GP 代码评测<ArrowUpRight size={15} /></a>
-        <button className="outline" disabled={loading} onClick={refresh}><RefreshCw size={14} />刷新报告</button>
+        {!demo && <>
+          {data && <time dateTime={data.generated_at}>更新于 {date(data.generated_at)}</time>}
+          <a href="#swe" title="进入代码评测后选择「最新 Gemma」">GP 代码评测<ArrowUpRight size={15} /></a>
+          <button className="outline" disabled={loading} onClick={refresh}><RefreshCw size={14} />刷新报告</button>
+        </>}
+        <AssistControls demo={demo} change={setDemo} />
       </div>
     </div>
-    {failed && <div className="notice" role="alert">Gemma 报告读取失败，请检查本机服务。{data && '下方保留上次读取结果。'}</div>}
-    {!data && !failed && <p role="status">正在读取 Gemma 评测报告…</p>}
-    {data && offline && <>
-      {(offline.skipped || offline.limited || offline.unavailable) ? <div className="notice" role="status">
+    {demo && <div className="notice" role="status">模拟对照模式　·　三列均为虚构数据，仅演示切换检索日志时的页面变化。切回「本轮实测」可查看本机诊断结果。</div>}
+    {!demo && failed && <div className="notice" role="alert">Gemma 报告读取失败，请检查本机服务。{data && '下方保留上次读取结果。'}</div>}
+    {!demo && !data && !failed && <p role="status">正在读取 Gemma 评测报告…</p>}
+    {!demo && offline && (offline.skipped || offline.limited || offline.unavailable) ? <div className="notice" role="status">
         {offline.unavailable && '离线归档读取异常。'}{offline.limited && '离线报告数量受限。'}
         {!!offline.skipped && '已跳过 ' + offline.skipped + ' 份离线报告。'}
-      </div> : null}
-      <GemmaAssist runs={offline.assist ?? []} />
+    </div> : null}
+    {(offline || demo) && <GemmaAssist runs={offline?.assist ?? []} demo={demo} unavailable={!!offline?.unavailable} />}
+    {offline && <details className="gemma-archives" hidden={demo}>
+      <summary>独立历史报告 · 检索对照、选材专项与工具筛选实验</summary>
       <RetrievalPanel runs={offline.retrieval} unavailable={offline.unavailable} evidence={offline.evidence} />
       <DeliveryPanel rows={offline.delivery} unavailable={offline.unavailable} />
-    </>}
-    <p>本页只读取已有记录。页面可见时每分钟刷新。时间为浏览器本地时间，选材专项使用评测记录时间，普通检索和工具实验使用报告修改时间。缺失数据或分母为零显示「—」。</p>
+    </details>}
+    {!demo && <p>本页只读取已有记录。页面可见时每分钟刷新。时间为浏览器本地时间，选材专项使用评测记录时间，普通检索和工具实验使用报告修改时间。缺失数据或分母为零显示「—」。</p>}
   </main>
 }

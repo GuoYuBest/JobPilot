@@ -109,7 +109,7 @@ async function openComparison(t: TestContext, current: GemmaReport) {
     await ui.fire(select, 'change')
   }
   return {
-    panel, table, values,
+    panel, table, values, fire: ui.fire,
     chooseAssist: async (id: string) => {
       const select = panel.all('select').find(el => el.attributes.get('aria-label') === '辅助测试集评测轮次')!
       select.value = id
@@ -185,25 +185,73 @@ test('通用、专项与用量逐行标识测试集，切换和刷新不会串�
   const current = structuredClone(report)
   const full = assistFixture(), held = assistFixture(true)
   current.offline.assist = [full, held]
-  const { panel, chooseAssist, refresh } = await openComparison(t, current)
+  const { panel, chooseAssist, refresh, fire } = await openComparison(t, current)
   const tables = () => panel.all('table').filter(el => el.attributes.get('aria-label')?.startsWith('辅助测试集'))
   assert.equal(tables().length, 3)
-  for (const table of tables()) assert.match(table.textContent, /A · 需求语义检索.*B · 代码精准定位.*C · 搜索结果精简.*D · 关联代码选取.*E · 多角色选材.*F · 交接补全/)
-  assert.match(tables()[0].textContent, /通用指标.*33 \/ 33/)
-  assert.match(tables()[0].textContent, /D · 关联代码选取.*26 \/ 26.*E · 多角色选材.*26 \/ 26.*F · 交接补全.*18 \/ 18.*18 \/ 18/)
-  assert.match(tables()[1].textContent, /专项指标.*回执字符缩减率40.0%.*1,200 \/ 3,000/)
-  assert.match(tables()[2].textContent, /全卷合计.*16,000 \/ 0/)
+  await fire(panel.one('button', '全部展开'))
+  await fire(panel.one('button', '展开各组'))
+  for (const table of tables()) assert.match(table.textContent, /A 需求语义检索.*B 代码精准定位.*C 搜索结果精简.*D 关联代码选取.*E 多角色选材.*F 交接补全/)
+  const general = tables()[0]
+  assert.equal(general.all('select').length, 3)
+  assert.equal(general.all('tbody')[0].all('td').length, 6 * 24)
+  assert.equal(general.all('span').some(s => s.attributes.has('data-compare')), false)
+  const cells = (i: number) => general.all('tbody')[0].all('tr')[i].all('td')
+  assert.equal(cells(1)[9].all('span')[0].attributes.get('title'), '33 / 33')
+  for (const i of [3, 4, 5]) {
+    const n = full.groups[i].cases
+    for (const j of [8, 12]) assert.equal(cells(i)[j].all('span')[0].attributes.get('title'), n + ' / ' + n)
+  }
+  const specialValues = (label: string) => tables()[1].all('tr').find(row =>
+    row.all('th').some(th => th.textContent === label))!.all('td').map(td => td.textContent)
+  assert.deepEqual(specialValues('回执字符缩减率'), ['—', '40.0%1,200 / 3,000', '—'])
+  assert.match(tables()[2].textContent, /全卷合计.*16,000 Token.*缺报 0 次/)
   await chooseAssist(held.id)
   await refresh()
-  assert.match(panel.textContent, /全卷通过 20 \/ 20/)
-  for (const table of tables()) assert.doesNotMatch(table.textContent, /A ·|C ·/)
-  assert.match(tables()[1].textContent, /歧义保留率—/)
+  assert.match(panel.textContent, /Gemma 辅助 通过.*20 \/ 20/)
+  for (const table of tables()) assert.doesNotMatch(table.textContent, /需求语义检索|搜索结果精简/)
+  assert.deepEqual(specialValues('歧义保留率'), ['—', '—', '—'])
+  await fire(panel.one('button', '模拟对照'))
   current.offline.assist = [full]
-  await refresh()
+  for (const hidden of [true, false]) await act(async () => {
+    Object.assign(document, { hidden })
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await fire(panel.one('button', '本轮实测'))
   assert.equal(tables().length, 0)
   assert.match(panel.textContent, /所选辅助测试集轮次暂不可读/)
   await chooseAssist(full.id)
-  assert.match(panel.textContent, /全卷通过 160 \/ 160/)
+  assert.match(panel.textContent, /Gemma 辅助 通过.*160 \/ 160/)
+})
+
+test('模拟日志隔离空实测，直连切轮重算同一指标，通用、专项与成本均无箭头', async t => {
+  const { panel, fire } = await openComparison(t, structuredClone(report))
+  assert.match(panel.textContent, /暂无可用的辅助测试集实测报告/)
+  await fire(panel.one('button', '模拟对照'))
+  assert.match(panel.textContent, /三列均为虚构数据/)
+  const [general, special, cost] = panel.all('table')
+  const logs = general.all('select')
+  const cells = general.all('tbody')[0].all('td')
+  const color = (i: number) => cells[i].all('span')[0].attributes.get('data-compare')
+  assert.equal(color(0), 'lower')
+  assert.equal(color(8), 'higher')
+  assert.equal(color(16), undefined)
+  assert.equal(color(24 + 8), 'lower')
+  assert.equal(color(48 + 8 + 7), undefined)
+  assert.equal(special.all('td')[1].all('span')[0].attributes.get('data-compare'), 'equal')
+  assert.equal(cost.all('td')[0].all('span')[0].attributes.get('data-compare'), 'lower')
+  const before = cost.textContent
+  logs[2].value = '2'
+  await fire(logs[2], 'change')
+  assert.equal(color(8), 'lower')
+  assert.equal(cells[8].textContent, '63.3%')
+  assert.notEqual(cost.textContent, before)
+  assert.equal(special.all('td')[1].all('span')[0].attributes.get('data-compare'), 'lower')
+  await fire(general.all('button')[3])
+  assert.match(special.textContent, /调用方命中率/)
+  assert.doesNotMatch(panel.textContent, /↑|↓/)
+  await fire(panel.one('button', '本轮实测'))
+  assert.match(panel.textContent, /暂无可用的辅助测试集实测报告/)
+  assert.doesNotMatch(panel.textContent, /模拟检索日志|三列均为虚构数据/)
 })
 
 test('专项严格核对题号、分卷、首个未通过阶段及调用用量', () => {

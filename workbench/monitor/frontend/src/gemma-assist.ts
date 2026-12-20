@@ -15,9 +15,10 @@ export const qualityMetrics = {
 const links = { primary: '主定义选对率', entered: '关联入围率', related: '角色选材命中率', lines: '关键行保留率' }
 export const specialMetrics = {
   A: { empty: '应空选正确率' },
-  B: { ambiguous: '歧义保留率', lines: links.lines },
-  C: { filtered: '回执精简率', retained: '必需命中行保留率', chars: '回执字符缩减率' },
-  D: { ...links, caller: '调用方命中率', test: '测试命中率' },
+  B: { lines: links.lines, ambiguous: '歧义保留率' },
+  C: { retained: '必需命中行保留率', filtered: '回执精简率', chars: '回执字符缩减率' },
+  D: { related: links.related, primary: links.primary, entered: links.entered, lines: links.lines,
+    caller: '调用方命中率', test: '测试命中率' },
   E: { ...links, planning: '规划通过率', development: '开发通过率', testing: '测试通过率', review: '审查通过率' },
   F: { supplement: '应补选完全正确率', empty: '应空选正确率' },
 }

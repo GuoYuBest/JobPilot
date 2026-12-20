@@ -1,5 +1,5 @@
 .gemma {
-  padding: 22px max(24px, (100% - 1550px) / 2) 32px;
+  padding: 22px max(2%, (100% - 1950px) / 2) 32px;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
@@ -136,18 +136,138 @@
 .gemma .panel p { padding: 11px 20px; }
 .gemma .panel :not(.panel-bar) + p { border-top: 1px solid var(--line); }
 .gemma > p { text-align: center; }
-.gemma-assist { --series: var(--primary); }
-.gemma-assist label { display: flex; align-items: center; gap: 10px; white-space: nowrap; }
-.gemma-assist select { width: 326px; margin: 0; }
-.gemma-assist strong { color: var(--ink); font-weight: 600; }
-.assist-grid { overflow-x: auto; }
-.assist-grid table { min-width: 980px; }
-.assist-grid :is(th,td) { padding: 7px 12px; }
-.assist-grid tr > :first-child { width: 185px; font-weight: 600; }
-.assist-grid .gemma-bar { min-width: 118px; }
-.assist-grid .gemma-bar small { font-weight: 400; }
-.assist-grid tfoot { background: var(--soft); }
-.assist-special tr > :last-child { text-align: left; }
-.assist-special dl { display: grid; grid-template-columns: repeat(4, 1fr); gap: 9px 16px; margin: 0; }
-.assist-special dt { font-size: 12px; color: var(--sub); }
-.assist-special dd { display: flex; align-items: baseline; gap: 9px; margin: 2px 0 0; }
+
+.gemma .summary { row-gap: 10px; }
+.ga-switch { display: flex; gap: 2px; background: var(--line); border-radius: 8px; padding: 3px; }
+.ga-switch button { padding: 5px 15px; border-radius: 6px; color: var(--sub); font-size: 13px; }
+.ga-switch [aria-pressed=true] { background: var(--card); color: var(--primary); font-weight: 600; box-shadow: var(--shadow); }
+.ga-switch button:last-child[aria-pressed=true] { color: var(--amber); }
+.ga-guide { padding: 22px; max-width: 560px; }
+.ga-guide form { font-size: 16px; justify-content: space-between; }
+.gemma .ga-guide p { margin-top: 12px; font-size: 14px; line-height: 1.75; }
+.ga-empty { padding: 18px 20px; gap: 12px; }
+.ga-empty select { max-width: 350px; }
+.gemma-archives { background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+.gemma-archives > summary { width: 100%; font-weight: 600; }
+.gemma-archives > .panel { margin: 0 14px 14px; }
+.ga .panel-bar { height: auto; min-height: 52px; flex-wrap: wrap; }
+.ga .panel-bar button { font-size: 13px; color: var(--primary); }
+.ga .panel-bar .row > h2 + span { border-left: 1px solid var(--line); padding-left: 14px; margin-left: 5px; }
+.ga-totals { gap: 20px; }
+.ga-totals b { font-size: 14px; color: var(--ink); }
+.ga [data-compare=higher] { color: color-mix(in srgb, var(--red) 91%, var(--ink)); }
+.ga [data-compare=lower] { color: color-mix(in srgb, var(--green) 83%, var(--ink)); }
+.ga [data-compare=equal] { color: var(--sub); }
+.ga [data-compare=equal]::before { content: '= '; font-weight: 600; }
+.ga-legend, .ga-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 11px 20px;
+  gap: 6px 20px;
+  color: var(--sub);
+}
+.ga-legend b { color: var(--ink); border-right: 1px solid var(--line); padding-right: 20px; }
+.ga-legend [data-compare]:not([data-compare=equal]) { font-weight: 650; }
+.ga-legend [data-compare]:not([data-compare=equal])::before {
+  content: '';
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 7px;
+  background: currentColor;
+  border-radius: 50%;
+}
+.ga-legend [data-compare=equal]::before { background: var(--line); padding: 1px 5px; margin-right: 7px; border-radius: 4px; }
+.ga-foot { gap: 7px; font-size: 12px; border-top: 1px solid var(--line); }
+.ga-foot small, .ga-legend small { font-size: 12px; margin-left: auto; }
+.ga-scroll { overflow-x: auto; }
+.ga table { table-layout: fixed; border-collapse: separate; border-spacing: 0; }
+.gemma .ga table :is(th,td) {
+  width: auto;
+  text-align: center;
+  padding: 0 3px;
+  height: 43px;
+  cursor: default;
+  vertical-align: middle;
+  border-bottom: 0;
+  position: static;
+}
+.ga table tbody th { background: var(--card); }
+.ga table thead th { position: static; font-size: 12px; font-weight: 550; line-height: 1.35; }
+.ga tbody tr:hover > * { background: var(--hover); }
+.ga tbody th button, .ga-single { display: inline-flex; align-items: center; gap: 9px; font-size: 13px; font-weight: 600; }
+.ga tbody button:hover { color: var(--primary); }
+.ga-key, .ga-label span { color: var(--primary); background: var(--accent); border-radius: 5px; font-weight: 650; font-size: 12px; padding: 2px 7px; }
+.ga-label { display: inline-flex; align-items: center; gap: 7px; font-weight: 650; }
+.ga .ga-label span { display: inline-block; font-size: 11px; padding: 2px 5px; }
+.ga table thead tr:first-child th:first-child, .ga table tbody th[scope=rowgroup],
+.ga .ga-general tbody th:first-child, .ga .ga-cost tr th:first-child {
+  width: 175px;
+  text-align: left;
+  padding-left: 19px;
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  font-weight: 600;
+}
+.ga tbody th:first-child, .ga-cost tfoot th { background: var(--card); }
+.ga-general { min-width: 1500px; }
+.ga .ga-general thead tr:first-child th { height: 58px; font-size: 14px; color: var(--ink); }
+.ga .ga-general thead tr:first-child small { margin-top: 7px; }
+.ga .ga-general thead tr:nth-child(2) th { height: 47px; padding-inline: 0; }
+.ga-general th .row { padding-inline: 12px; gap: 12px; justify-content: space-between; }
+.ga .ga-general select { flex: 1; min-width: 0; max-width: 76%; margin: 0; font-size: 12px; }
+.ga select:disabled { cursor: default; color: var(--muted); opacity: 1; }
+.ga-general [colspan], .ga-general thead tr:nth-child(2) th:nth-child(8n+1), .ga-general td:nth-child(8n+2) { border-left: 1px solid var(--border); }
+.ga-general tr:first-child th[colspan]:last-child { box-shadow: inset 0 3px var(--primary); background: var(--selected); }
+.ga-general tbody td:nth-child(n+18) { background: color-mix(in srgb, var(--selected) 42%, var(--card)); }
+.ga .ga-general tbody td:nth-child(8n+2) { position: relative; font-weight: 700; }
+.ga .ga-general tbody td:nth-child(n+10):nth-child(-n+17) .ga-rate:not([data-compare]) i { background: var(--primary); }
+.ga .ga-general th[colspan] { font-weight: 650; }
+.ga .ga-general select:disabled { background: var(--soft); border-color: var(--line); }
+.ga .ga-general thead th { font-weight: 600; }
+.ga .ga-general tbody td { height: 45px; }
+.ga table tbody th button small, .ga-single small { color: var(--muted); font-size: 11px; }
+.ga table .ga-missing { color: color-mix(in srgb, var(--muted) 55%, var(--card)); }
+.ga .ga-general thead tr:first-child th:first-child { background: var(--soft); }
+.ga .ga-general thead tr:first-child small { color: var(--muted); }
+.ga table tbody tr:hover .ga-missing { color: var(--muted); }
+.ga .ga-foot > span { margin-right: 10px; }
+.ga-rate i {
+  position: absolute;
+  bottom: 4px;
+  left: 10%;
+  height: 3px;
+  border-radius: 3px;
+  background: var(--muted);
+}
+.ga-special { min-width: 1080px; }
+.ga .ga-special thead tr:first-child th:first-child { width: 232px; }
+.ga .ga-special th[scope=rowgroup] { vertical-align: top; padding-top: 10px; }
+.ga .ga-special th[scope=row], .ga .ga-special thead th:nth-child(2) { width: 185px; text-align: left; }
+.ga-single { padding-left: 23px; }
+.ga-special button[aria-expanded=true] svg { transform: rotate(90deg); }
+.ga-meter { display: flex; align-items: center; justify-content: center; gap: 12px; }
+.ga-meter > span:nth-child(2) { width: 61px; text-align: right; font-weight: 600; }
+.ga-meter small { min-width: max(64px, 8ch); flex-shrink: 0; text-align: left; }
+.ga .ga-meter[data-compare=equal]::before { content: none; }
+.ga-meter[data-compare=equal] > span:nth-child(2)::before { content: '= '; }
+.ga-track { width: 40%; height: 6px; border-radius: 5px; overflow: hidden; background: var(--line); }
+.ga-track i { display: block; height: 100%; background: var(--muted); border-radius: inherit; }
+.ga [data-compare] i { background: currentColor; }
+.ga-cost { min-width: 1220px; }
+.ga .ga-cost td:nth-child(n) { height: 58px; }
+.ga-cost td > span + span { margin-left: 13px; }
+.ga-cost td small { margin-top: 3px; }
+.ga .ga-cost tfoot > tr > * { background: var(--soft); font-weight: 600; }
+@media (max-width: 1620px) {
+  .ga-general { min-width: 1380px; font-size: 12px; }
+  .ga-meter { gap: 8px; }
+  .ga-track { width: 35%; }
+  .ga-general th .row { padding-inline: 7px; gap: 7px; }
+  .ga .ga-general thead tr:first-child th { font-size: 13px; }
+  .ga .ga-general thead tr:nth-child(2) th { font-size: 11.5px; }
+  .ga-totals { gap: 12px; }
+  .ga-legend { gap: 12px; }
+}
