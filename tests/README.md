@@ -1,14 +1,6 @@
 # 测试与验收
 
-[调度](test_development.py)、[档位](test_reasoning_config.py)、[定位复用](test_dispatch_context.py)、[监测](test_dispatch_monitor.py)见[离线回归](../workbench/workflow/intent/README.md#项目经理分派)。
-
-[静态定位](test_code_search.py)、[索引](test_code_index.py)、[核分](test_code_eval.py)离线验证。
-
-[SWE、JP 精简与复盘、GP-002 回归](../workbench/evaluation/README.md#工作台评测回归)使用模拟数据，真实 CLI 回环须显式启用。
-
-[Gemma 候选审核](../workbench/capture/README.md#训练候选审核)仅用模拟响应与临时库联测。
-
-[错误案例](test_error_cases.py)复用上述模拟入口验证采集收尾和后端审核边界。[前端交互测试](../workbench/monitor/frontend/src/error-cases.test.ts)核对错误记录的只读展示与筛选。
+[工作台分派、评测、错误案例与候选联测](workbench-cases.md)
 
 [数据库测试](test_qdrant_store.py)使用 Qdrant 内存集合、临时磁盘及 LangChain 模拟嵌入，无需服务或密钥。
 

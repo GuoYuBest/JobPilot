@@ -1,12 +1,14 @@
 import { request, validText } from './json-request.ts'
 import { isRequestId } from './request-link.ts'
 import { count } from './swe-cache.ts'
+import { isId as isRoundId } from './swe-report.ts'
 import { isObject } from './workflow.ts'
 
 const caseStates = ['pending', 'observing', 'review', 'ready', 'dismissed'] as const
 export type CaseSummary = {
-  id: string; version: string; request_id: string; origin: 'workbench' | 'desktop'
-  time: string; title: string; stage: string; status: typeof caseStates[number]
+  id: string; version: string; request_id: string | null; round_id?: string
+  origin: 'workbench' | 'desktop' | 'evaluation' | 'monitor'
+  time: string | null; title: string; stage: string; status: typeof caseStates[number]
   rag: boolean; gemma: boolean; event_count: number
 }
 export type CaseDraft = {
@@ -25,18 +27,29 @@ export type CaseDetail = CaseSummary & {
   samples: CaseSample[]; draft: CaseDraft | null; reviewer: string | null; verification: string | null
   rag_document: string | null; training_json: string | null
 }
-type CaseList = { items: CaseSummary[]; invalid: number }
+type CaseList = { items: CaseSummary[]; invalid: number; incomplete?: boolean }
 const text = (v: unknown) => typeof v === 'string' && !!v.trim()
 const date = (v: unknown) => typeof v === 'string' && /^\d{4}-\d\d-\d\dT/.test(v) && Number.isFinite(Date.parse(v))
 const nullable = (v: unknown) => v === null || text(v)
 const sampleId = (v: unknown) => typeof v === 'string' && /^[a-f0-9]{32}\.[a-f0-9]{32}$/.test(v)
 const line = (v: unknown, max = 500) => validText(v, max) && !/[\r\n]/.test(v)
 
+function matchesOrigin(v: Record<string, unknown>) {
+  if (typeof v.id !== 'string') return false
+  const hasRequest = typeof v.request_id === 'string' && isRequestId(v.request_id)
+  if (/^[a-f0-9]{32}$/.test(v.id)) {
+    return (v.origin === 'workbench' || v.origin === 'desktop') && hasRequest && !('round_id' in v)
+  }
+  if ((!hasRequest && v.request_id !== null) || v.status !== 'pending' || v.gemma !== false || v.rag !== false) return false
+  if (v.origin === 'evaluation') return /^e-[a-f0-9]{32}$/.test(v.id) && isRoundId(v.round_id)
+  return (v.origin === 'monitor' || (v.origin === 'desktop' && v.request_id === null))
+    && /^l-[a-f0-9]{32}$/.test(v.id) && !('round_id' in v)
+}
+
 function isSummary(v: unknown): v is CaseSummary {
-  return isObject(v) && typeof v.id === 'string' && /^[a-f0-9]{32}$/.test(v.id)
+  return isObject(v) && matchesOrigin(v)
     && typeof v.version === 'string' && /^[a-f0-9]{64}$/.test(v.version)
-    && typeof v.request_id === 'string' && isRequestId(v.request_id)
-    && (v.origin === 'workbench' || v.origin === 'desktop') && date(v.time) && text(v.title) && text(v.stage)
+    && (date(v.time) || (v.origin === 'evaluation' && v.time === null)) && text(v.title) && text(v.stage)
     && typeof v.status === 'string' && caseStates.some(status => status === v.status)
     && typeof v.rag === 'boolean' && typeof v.gemma === 'boolean' && count(v.event_count)
 }
@@ -64,11 +77,15 @@ function isSample(v: unknown): v is CaseSample {
 function isDetail(v: unknown, row: CaseSummary): v is CaseDetail {
   if (!isObject(v)) return false
   const { build, revision, outcome, events, samples, draft, reviewer, verification, rag_document, training_json } = v
-  if (!isSummary(v) || v.id !== row.id || v.request_id !== row.request_id || v.origin !== row.origin
+  if (!isSummary(v) || v.id !== row.id || v.request_id !== row.request_id || v.origin !== row.origin || v.round_id !== row.round_id
     || !nullable(build) || !nullable(revision) || !text(outcome)
     || !Array.isArray(events) || events.length !== v.event_count || !events.every(isEvent)
     || !Array.isArray(samples) || !samples.every(isSample) || new Set(samples.map(s => s.id)).size !== samples.length
     || !(draft === null || isDraft(draft))) return false
+  if (v.id.startsWith('l-') || v.id.startsWith('e-')) {
+    return !samples.length && draft === null && reviewer === null && verification === null
+      && rag_document === null && training_json === null
+  }
   const { status } = v
   if (status === 'ready' || status === 'dismissed') {
     if (!line(reviewer, 80) || !line(verification)) return false
@@ -90,7 +107,8 @@ const readError = () => new Error(unavailable)
 export function loadCases(signal: AbortSignal): Promise<CaseList> {
   return request('/api/cases', (v, status): v is CaseList =>
     status === 200 && isObject(v) && count(v.invalid) && Array.isArray(v.items)
-    && v.items.every(item => isSummary(item) && Object.keys(item).length === 11)
+    && (v.incomplete === undefined || typeof v.incomplete === 'boolean')
+    && v.items.every(item => isSummary(item) && Object.keys(item).length === (item.origin === 'evaluation' ? 12 : 11))
     && new Set(v.items.map(item => item.id)).size === v.items.length,
   signal, undefined, unavailable, readError)
 }

@@ -2,15 +2,18 @@
 
 import logging
 import sqlite3
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from workbench.capture.candidate_review import ReviewConflictError
 from workbench.capture.candidates import CandidateNotFoundError, InvalidReviewError
-from workbench.capture.cases import CaseAction, CaseDetail, list_cases, process_case
+from workbench.capture.cases import CaseAction, process_case
 
+from .case_history import read_history
 from .json_body import read_json_body
 
 _LIST = "/api/cases"
@@ -20,11 +23,20 @@ CASE_ROUTES = frozenset({_LIST, _DETAIL, _REVIEW})
 _logger = logging.getLogger("uvicorn.monitor")
 
 
-def _respond(enabled: bool, body: CaseDetail | CaseAction | None = None) -> JSONResponse:
-    if not enabled:
+class _Lookup(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+    id: str = Field(pattern=r"^(?:[el]-)?[a-f0-9]{32}$")
+
+
+def _respond(
+    directory: Path | None, reports: Path, body: _Lookup | CaseAction | None = None
+) -> JSONResponse:
+    if directory is None:
         raise HTTPException(503, "独立日志服务不访问本机案例库。")
     try:
-        return JSONResponse(list_cases() if body is None else process_case(body))
+        if isinstance(body, CaseAction):
+            return JSONResponse(process_case(body))
+        return JSONResponse(read_history(directory, body.id if body else None, reports=reports))
     except CandidateNotFoundError:
         raise HTTPException(404, "案例不存在或已过期。") from None
     except ReviewConflictError:
@@ -46,23 +58,23 @@ def _respond(enabled: bool, body: CaseDetail | CaseAction | None = None) -> JSON
         raise HTTPException(503, "案例读写异常，请先核对当前记录，勿重复提交。") from None
 
 
-def create_case_router(*, enabled: bool) -> APIRouter:
+def create_case_router(*, directory: Path | None, reports: Path) -> APIRouter:
     router = APIRouter()
 
     @router.get(_LIST)
     async def read_cases() -> JSONResponse:
-        return await run_in_threadpool(_respond, enabled)
+        return await run_in_threadpool(_respond, directory, reports)
 
     @router.post(_DETAIL)
     async def read_case(request: Request) -> JSONResponse:
         body = await read_json_body(
             request,
-            CaseDetail,
+            _Lookup,
             max_bytes=1024,
             too_large="请求超过 1 KiB。",
             invalid="请核对案例编号。",
         )
-        return await run_in_threadpool(_respond, enabled, body)
+        return await run_in_threadpool(_respond, directory, reports, body)
 
     @router.post(_REVIEW)
     async def save_case(request: Request) -> JSONResponse:
@@ -73,6 +85,6 @@ def create_case_router(*, enabled: bool) -> APIRouter:
             too_large="请求超过 32 KiB。",
             invalid="请核对案例字段、证据和来源，勿填写敏感信息。",
         )
-        return await run_in_threadpool(_respond, enabled, body)
+        return await run_in_threadpool(_respond, directory, reports, body)
 
     return router

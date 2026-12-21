@@ -31,6 +31,48 @@ const complete: CaseDetail = {
   ...detail, ...ready, draft, reviewer: '乙', verification: '模拟复核', rag_document: '模拟知识', training_json: '{"messages":[]}',
 }
 const signal = new AbortController().signal
+const evaluation: CaseSummary = {
+  ...row, id: 'e-' + '3'.repeat(32), origin: 'evaluation', request_id: null,
+  title: 'JP-005 · 直连 · 模拟异常', round_id: 'mock-round-27',
+}
+const log: CaseSummary = { ...row, id: 'l-' + '4'.repeat(32), origin: 'monitor', title: '模拟运行异常' }
+const desktopLog: CaseSummary = {
+  ...log, id: 'l-' + '5'.repeat(32), origin: 'desktop', request_id: null, title: '模拟桌面故障',
+}
+
+test('校验新来源、编号前缀和轮次，拒绝将评测和日志记录混作训练样本', async t => {
+  let data: unknown
+  t.mock.method(globalThis, 'fetch', async () => Response.json(data))
+  const daily = { ...row, origin: 'desktop', id: '2'.repeat(32) }
+  data = { invalid: 0, items: [daily, row, evaluation, log, desktopLog] }
+  assert.deepEqual(await loadCases(signal), data)
+  for (const bad of [
+    ...[row, daily, log, desktopLog].map(item => ({ ...item, time: null })),
+    { ...evaluation, time: 'bad' }, { ...evaluation, time: undefined },
+    { ...evaluation, id: log.id }, { ...evaluation, round_id: undefined }, { ...evaluation, round_id: '../mock' },
+    { ...evaluation, round_id: 'x'.repeat(81) }, { ...evaluation, rag: true }, { ...evaluation, request_id: '-' },
+    { ...log, id: evaluation.id }, { ...log, round_id: 'test' }, { ...log, status: 'ready' }, { ...log, gemma: true },
+    { ...log, origin: 'desktop' }, { ...log, origin: 'workbench' }, { ...desktopLog, id: row.id },
+    { ...daily, request_id: null }, { ...daily, round_id: 'test' }, { ...row, request_id: null },
+  ]) {
+    data = { invalid: 0, items: [bad] }
+    await assert.rejects(loadCases(signal), /刷新/)
+  }
+  data = { invalid: 0, items: [row], incomplete: 1 }
+  await assert.rejects(loadCases(signal), /刷新/)
+  for (const sample of [evaluation, log, desktopLog, { ...log, request_id: null }, { ...evaluation, request_id: 'demo' }]) {
+    const record = { ...detail, ...sample, samples: [] }
+    data = record
+    assert.deepEqual(await loadCase(sample, signal), data)
+    for (const bad of [
+      { samples: detail.samples }, { draft }, { reviewer: '乙' }, { verification: '证据' },
+      { training_json: '{}' }, { rag_document: '资料' }, { round_id: 'another-round' },
+    ]) {
+      data = { ...record, ...bad }
+      await assert.rejects(loadCase(sample, signal), /刷新/)
+    }
+  }
+})
 
 test('案例仅请求列表和详情，保留已有记录的版本、来源和完整性校验', async t => {
   let data: unknown
@@ -152,6 +194,54 @@ test('从知识与训练打开案例，首条只读摘要，筛选切换和刷�
   assert.match(main().textContent, /读取案例列表失败/)
   assert.doesNotMatch(main().textContent, /还没有错误案例/)
   assert.equal(reads, 2)
+})
+
+test('独立评测缺少轮次时间时列表与详情都展示时间未知', async t => {
+  const entry: CaseSummary = { ...evaluation, stage: 'evaluation', time: null }
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path === '/api/cases') return Response.json({ items: [entry], invalid: 0 })
+    if (path === '/api/cases/detail') return Response.json({ ...detail, ...entry, samples: [] })
+    return Response.json([])
+  })
+  const { main, click } = await open(t)
+  assert.equal(main().one('time').textContent, '时间未知')
+  await click('查看案例')
+  assert.match(main().one('article').textContent, /评测 · 代码评测 · 时间未知/)
+})
+
+test('按题号、轮次和来源筛选，缺失部分证据仍展示有效记录，不为缺失的请求生成链接', async t => {
+  const items = [row, log, evaluation, desktopLog]
+  const reads: string[] = []
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (!path.startsWith('/api/cases')) return Response.json([])
+    reads.push(path)
+    if (path === '/api/cases') return Response.json({ items, incomplete: true, invalid: 1 })
+    const entry = items.find(item => item.id === JSON.parse(String(init.body)).id)
+    return Response.json({ ...detail, ...entry, samples: [] })
+  })
+  const { main, fill, click } = await open(t)
+  assert.match(main().textContent, /已跳过 1 条.*部分来源缺失或有无法读取的记录，已展示可核实的部分。.*共 4 条记录/s)
+  assert.match(main().textContent, /评测.*JP-005.*mock-round-27/s)
+  assert.deepEqual(main().one('select').all('option').map(o => o.textContent), ['全部来源', '工作台', '桌面开发', '评测', '运行日志'])
+  for (const search of ['jp-005', 'ROUND-27']) {
+    await fill(0, search)
+    assert.match(main().textContent, /匹配 1 条，共 4 条.*JP-005/s)
+  }
+  await fill(0, '')
+  await fill(0, 'evaluation', 'select')
+  await click('查看案例')
+  assert.match(main().one('article').textContent, /JP-005.*评测轮次 · mock-round-27.*请求编号未记录/s)
+  assert.doesNotMatch(main().textContent, /查看原请求/)
+  assert.equal(main().one('a', '代码评测').attributes.get('href'), '#swe')
+  await fill(0, 'monitor', 'select')
+  await click('查看案例')
+  assert.equal(main().one('a', '查看原请求').attributes.get('href'), '#request=mock-task')
+  assert.doesNotMatch(main().one('article').textContent, /JP-005|mock-round-27/)
+  await fill(0, 'desktop', 'select')
+  await click('查看案例')
+  assert.match(main().one('article').textContent, /模拟桌面故障.*请求编号未记录/s)
+  assert.equal(main().one('article').all('a').length, 0)
+  assert.deepEqual(reads, ['/api/cases', ...Array(3).fill('/api/cases/detail')])
 })
 
 test('历史来源变化仅提示记录已变化，保留事件数量和普通事件原文', async t => {

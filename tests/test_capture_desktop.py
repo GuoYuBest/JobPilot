@@ -16,7 +16,7 @@ import test_candidate_review as cli
 from fastapi.testclient import TestClient
 from test_capture_retrieval import _LOCAL, _reply
 
-from backend.config.settings import DevelopmentSettings, GemmaStages
+from backend.config.settings import DevelopmentLogSettings, DevelopmentSettings, GemmaStages
 from workbench.capture import decisions, desktop, sample_store
 from workbench.capture.desktop_source import Completion
 from workbench.models import query_features
@@ -45,7 +45,8 @@ def model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Mock]:
     monkeypatch.setattr(sample_store, "_get_sample_path", lambda: tmp_path / "samples.db")
     monkeypatch.setenv("CODEX_THREAD_ID", "b" * 32)
     monkeypatch.delenv(CHILD_MARKER, raising=False)
-    monkeypatch.setattr(desktop, "get_development_settings", lambda: _CONFIG)
+    config = _CONFIG.model_copy(update={"logging": DevelopmentLogSettings(directory=tmp_path)})
+    monkeypatch.setattr(desktop, "get_development_settings", lambda: config)
     for module in (desktop, query_features, decisions):
         monkeypatch.setattr(module, "get_assist_llm", lambda task: _LOCAL)
     target = tmp_path / _PATH

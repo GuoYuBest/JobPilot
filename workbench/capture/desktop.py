@@ -10,7 +10,8 @@ from uuid import UUID
 
 from backend.config import get_assist_llm, get_development_settings
 from backend.config.settings import CaptureSettings
-from workbench.logger import request_context
+from workbench.logger import configure_llm_logging, request_context, shutdown_llm_logging
+from workbench.logger.llm_log import DESKTOP_FAILURES, log_desktop_failure
 from workbench.models.codex_workspace import CHILD_MARKER, in_evaluation
 from workbench.models.query_features import select_candidates
 from workbench.monitor.backend.json_body import parse_unique_json
@@ -160,22 +161,56 @@ def _report(report: ErrorReport) -> dict[str, object]:
     return {"status": "reported", "id": scope.run, "request_id": request}
 
 
+def _incident(kind: str) -> dict[str, object]:
+    """无日常样本的桌面错误只写固定事件，不读任务、聊天或工具内容。"""
+    _context(report=True)
+    try:
+        configure_llm_logging(get_development_settings().logging)
+        event = log_desktop_failure(kind)
+    finally:
+        shutdown_llm_logging()
+    return {"status": "recorded", "event": event}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("action", choices=("start", "finish", "report"))
-    action = parser.parse_args().action
+    parser.add_argument("action", choices=("start", "finish", "report", "incident"))
+    parser.add_argument("--kind", choices=tuple(DESKTOP_FAILURES))
+    args = parser.parse_args()
+    action = args.action
+    if bool(args.kind) != (action == "incident"):
+        parser.error("仅 incident 需要指定 --kind")
+    started = False
     try:
+        if action == "incident":
+            print(json.dumps(_incident(args.kind)))
+            return
         raw = sys.stdin.buffer.read(16385)
         if len(raw) > 16384:
             raise ValueError("输入超限")
         data = parse_unique_json(raw.decode("utf-8-sig"))
         if action == "start":
-            result = _start(DesktopTask.model_validate(data))
+            task = DesktopTask.model_validate(data)
+            _context()
+            started = True
+            result = _start(task)
         elif action == "report":
-            result = _report(ErrorReport.model_validate(data))
+            report = ErrorReport.model_validate(data)
+            _context(report=True)
+            started = True
+            result = _report(report)
         else:
-            result = _finish(Completion.model_validate(data))
+            completion = Completion.model_validate(data)
+            _context()
+            started = True
+            result = _finish(completion)
     except Exception as error:
+        if started:
+            # 只记录失败事实，不重新采集。日志不可用也不改变原失败回执。
+            try:
+                _incident("capture")
+            except Exception:
+                print("desktop.incident_unconfirmed", file=sys.stderr)
         # 不输出验证异常、模型错误、输入正文或不确定的完成状态。
         print(
             json.dumps({"status": "unconfirmed", "action": action, "error": type(error).__name__})

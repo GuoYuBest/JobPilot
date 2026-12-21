@@ -88,18 +88,23 @@ def _recorded(data: Row, request: str) -> list[Incident]:
             contexts[key] = item
             continue
         prior = contexts.get(key)
-        events.append(
-            Incident(
-                item.event,
-                item.model_dump(include={"message"})["message"],
-                item.stage or (prior.stage if prior else None),
-                item.timestamp.isoformat(),
-                item.role,
-                item.model or (prior.model if prior else None),
-                item.elapsed_ms,
-            )
-        )
+        events.append(monitor_incident(item, prior))
     return events
+
+
+def monitor_incident(item: MonitorEvent, prior: MonitorEvent | None = None) -> Incident:
+    """只展示白名单事件的固定说明，排除请求摘要和原始消息。"""
+    return Incident(
+        item.event,
+        item.model_copy(update={"request_summary": None, "tool_action": None}).model_dump(
+            include={"message"}
+        )["message"],
+        item.stage or (prior.stage if prior else None),
+        item.timestamp.isoformat(),
+        item.role,
+        item.model or (prior.model if prior else None),
+        item.elapsed_ms,
+    )
 
 
 def _receipts(outcome: Row) -> list[Incident]:

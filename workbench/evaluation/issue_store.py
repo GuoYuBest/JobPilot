@@ -140,6 +140,22 @@ def list_cases() -> list[tuple[IssueCase, Decision]]:
         return [_decode(row) for row in db.execute(f"SELECT {_COLUMNS} FROM issues ORDER BY rowid")]
 
 
+def read_issue_history() -> tuple[list[IssueCase], int]:
+    """只读展示允许跳过单条损坏的快照。原审核入口仍要求整库可核验。"""
+    cases: list[IssueCase] = []
+    skipped = 0
+    with _store("ro") as db:
+        if db is not None:
+            for row in db.execute(f"SELECT {_COLUMNS} FROM issues ORDER BY rowid"):
+                try:
+                    record, _ = _decode(row)
+                except (ValueError, TypeError, RecursionError):
+                    skipped += 1
+                else:
+                    cases.append(record)
+    return cases, skipped
+
+
 def decide(request_id: str, decision: Decision) -> None:
     """人工筛选仅修改本库已有记录的标记。"""
     _DECISION.validate_python(decision, strict=True)

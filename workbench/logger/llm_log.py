@@ -39,6 +39,16 @@ if TYPE_CHECKING:
 
 INCIDENT_LIMIT = 128
 
+DESKTOP_FAILURES: dict[str, tuple[LiteralString, LiteralString]] = {
+    "capture": ("desktop.capture.failed", "桌面 Codex 采集未完成"),
+    "tool": ("desktop.tool.failed", "桌面 Codex 工具调用失败"),
+    "test": ("desktop.test.failed", "桌面 Codex 测试未通过"),
+    "review": ("desktop.review.failed", "桌面 Codex 审查发现问题"),
+    "execution": ("desktop.execution.failed", "桌面 Codex 执行失败"),
+    "timeout": ("desktop.timeout.failed", "桌面 Codex 调用超时"),
+    "delivery": ("desktop.delivery.failed", "桌面 Codex 交付失败"),
+}
+
 
 @dataclass(slots=True)
 class IncidentBuffer:
@@ -104,6 +114,7 @@ INCIDENT_FIELDS = {
 def is_incident(event: str, level: str, status: object) -> bool:
     return is_failure_event(event, level, status) or event in {
         "codex.timeout",
+        "log.unavailable",
         "codex.warning",
         "agent.conflict",
         "retrieval.lexical",
@@ -338,9 +349,10 @@ class _EventFile(TimedRotatingFileHandler):
     def emit(self, record: logging.LogRecord) -> None:
         # log_event 持锁直到同步写入结束。标准库在写入或轮转失败时调用 handleError。
         trace = _request.get()
-        if trace and record.__dict__.get("llm_event", {}).get("event") in (
-            "request.started",
-            "request.resumed",
+        event = record.__dict__.get("llm_event", {}).get("event", "")
+        if trace and (
+            event in ("request.started", "request.resumed")
+            or (trace.request_id == "-" and event.startswith("desktop."))
         ):
             trace.handler = self
         super().emit(record)
@@ -404,6 +416,21 @@ def configure_llm_logging(settings: DevelopmentLogSettings) -> None:
             return
         handler.setFormatter(_JsonFormatter())
         _logger.addHandler(handler)
+
+
+def log_desktop_failure(kind: str) -> str:
+    """确认无工作台请求的桌面事件写入文件，不为其创建分派编号。"""
+    event, message = DESKTOP_FAILURES[kind]
+    trace = _RequestTrace("-")
+    token = _request.set(trace)
+    try:
+        with _lock:
+            log_event(event, message, level=logging.ERROR)
+            if trace.handler is None or trace.handler not in _logger.handlers:
+                raise RuntimeError("未确认桌面错误写入")
+    finally:
+        _request.reset(token)
+    return event
 
 
 def log_event(

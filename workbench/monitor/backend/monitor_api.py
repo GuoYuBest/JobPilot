@@ -151,7 +151,6 @@ def create_app(
     app.middleware("http")(_check_access)
     app.include_router(create_task_router())
     app.include_router(create_candidate_router(enabled=use_workspace))
-    app.include_router(create_case_router(enabled=use_workspace))
     app.include_router(create_assist_router())
     app.include_router(create_model_settings_router())
     app.include_router(create_quiz_router(directory))
@@ -178,6 +177,9 @@ def create_app(
     # 注入独立日志的测试服务不能读到真实工作区的评测结果。
     reports = (
         (Path(__file__).resolve().parents[3] if use_workspace else directory) / "output" / "tests"
+    )
+    app.include_router(
+        create_case_router(directory=directory if use_workspace else None, reports=reports)
     )
 
     @app.get(SWE_PATH)

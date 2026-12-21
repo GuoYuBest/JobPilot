@@ -29,7 +29,14 @@ v3 来源 `desktop` 独立于工作台 v2，禁止恢复或混合批次。实际
 
 ## 错误案例
 
-在[错误案例库](http://127.0.0.1:8765/#cases)查看已收尾的日常开发请求。[事件提取](case_events.py)按请求合并异常、角色失败、返修线索和 Gemma 失败或答复纠正。新工作台请求收尾存白名单摘要。旧版 v2 首次查看只缓存能匹配同一已采集请求、构建与入口的首段日志摘要，标注可能缺失。无法恢复已轮转的细节，不从独立评测、历史对话或普通日志创建请求。禁用采集、未收尾、未受监测的失败可能缺失。评测标记或敏感文本筛查命中的任务不进入可用列表。
+- 本项目的 Codex 和工作台实际错误均自动记入错误案例库，包含中途修复的失败，无需用户提醒或处理。工作台日志、代码评测以及桌面采集命令已自动记录的错误不重复报。其余错误由桌面主 Codex 负责，包括工具、独立测试、审查及子 Agent 返回的失败。合规日常开发用同一次 `finish` 的 `errors` 附带脱敏现象，未开旁路且符合条件用 `report` 一次。
+- 没有可靠收尾渠道时（含未改代码或旁路失败），主 Codex 发现错误就按类别执行一次 `uv run --locked python -X utf8 -m workbench.capture.desktop incident --kind <tool|test|review|execution|timeout|delivery|capture>`。只记已发生的错误，不记预期拒绝或模拟故障，不抄原文、不推断根因。遵守本机开关和评测隔离，子 Agent 不自行上报。失败或结果不明时核对并说明缺口，不重报、不重启采集。
+
+[错误案例库](http://127.0.0.1:8765/#cases)统一展示日常记录、开发监测日志和代码评测中的错误。[只读汇总](../monitor/backend/case_history.py)不要求先有样本或最终任务失败。监测及评测记录依原来源保留，来源过期后可能缺失，不据此创建训练批次。
+
+日常采集的[事件提取](case_events.py)按请求合并异常、角色失败、返修线索和 Gemma 失败或答复纠正。新工作台请求收尾存白名单摘要。旧版 v2 首次查看只缓存能匹配同一已采集请求、构建与入口的首段日志摘要，标注可能缺失。不从独立评测、历史对话或普通日志创建日常请求。评测标记或敏感文本筛查命中的任务不进入日常采集列表。
+
+桌面主 Codex 对没有可靠收尾渠道的真实错误立即执行一次 `uv run --locked python -X utf8 -m workbench.capture.desktop incident --kind tool`。按实际情况将类别替换为 test、review、execution、timeout、delivery 或 capture。沿用 report 的项目、线程、采集开关和评测隔离，仅写固定事件，不接收任务正文，不调用 Gemma。收到 recorded 表示日志处理器已成功写入。start、finish、report 通过输入及环境检查后执行失败会自行记录 capture，失败回执不变。一个错误只用一个渠道。日志不可写、宿主中断或未执行项目规则时可能缺失。
 
 桌面没有终端监听。由主 Codex 在本次真实工作台开发的 `finish` 输入顶层添加可选的 `errors` 数组。仅在未启动定位旁路且采集启用、项目和来源可信时，使用相同的标准输入方式执行一次 `uv run --locked python -X utf8 -m workbench.capture.desktop report`，提交 `task`、`real_task=true` 和 `errors`。每条有 `stage`（development、test、review、delivery 之一）和单行脱敏现象 `message`，上限 500 字、16 条、总输入 16 KiB。只报有证据的失败，包括中途已修复的错误，超限时归并同类并注明遗漏。禁止提交命令、异常原文、个人资料或评测。v4 报告只创建案例，不调用模型，不产生训练样本。失败或回执不明先核查，禁止重报。
 

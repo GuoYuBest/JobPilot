@@ -1,5 +1,7 @@
 # 评测系统
 
+[read_issue_history](issue_store.py)只读返回逐条校验的复盘与跳过数量，供[错误案例库](../monitor/backend/case_history.py)与既有代码评测报告及日志合并。无需重跑评测，题面、参考答案与复盘原文不进入案例或日常样本。
+
 ## 工作台评测回归
 
 [SWE 判分](../../tests/test_swe_eval.py)、[只读接口](../../tests/test_swe_api.py)、[临时会话](../../tests/test_swe_driver.py)和[分阶段计量](../../tests/test_swe_usage.py)使用模拟数据。运行 `uv run --locked pytest tests -k swe`。

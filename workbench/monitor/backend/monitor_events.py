@@ -16,6 +16,7 @@ from workbench.agents import Role
 from workbench.logger import AgentCallId
 from workbench.logger.event_labels import is_model_label
 from workbench.logger.llm_log import (
+    DESKTOP_FAILURES,
     ITEM_ID_PATTERN,
     REQUEST_ID_PATTERN,
     is_agent_call_event,
@@ -25,6 +26,7 @@ from workbench.logger.retrieval_metrics import SKIP_EVENTS, SKIP_MESSAGES
 from workbench.logger.workflow_progress import WorkflowProgress
 
 _MESSAGES = {
+    **dict(DESKTOP_FAILURES.values()),
     **{event: SKIP_MESSAGES[reason] for event, reason in SKIP_EVENTS.items()},
     "log.unavailable": "开发日志文件不可用",
     "config.failed": "开发配置加载失败",

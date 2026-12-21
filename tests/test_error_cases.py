@@ -22,10 +22,18 @@ from backend.config import DevelopmentLogSettings
 from backend.config.settings import CaptureSettings
 from workbench.capture import case_events, cases, sample_store
 from workbench.capture.session import alias, capture_request, development_cli
+from workbench.evaluation import issue_store
 from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
 from workbench.monitor.backend import monitor_api
 
 _LIST = "/api/cases"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_issues(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(issue_store, "issue_path", lambda: tmp_path / "issues.sqlite3")
+
+
 _DETAIL = _LIST + "/detail"
 _REVIEW = _LIST + "/review"
 _DRAFT: dict[str, Any] = {
