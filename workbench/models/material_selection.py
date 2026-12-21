@@ -5,6 +5,7 @@ import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from enum import StrEnum
 from time import perf_counter
 from typing import Annotated, Literal, LiteralString
 
@@ -106,7 +107,13 @@ def select_material(
 
 
 def record_delivery(
-    kind: MaterialKind, before: str, after: str, *, decision_key: str | None = None
+    kind: MaterialKind,
+    before: str,
+    after: str,
+    *,
+    decision_key: str | None = None,
+    role: StrEnum | None = None,
+    item_id: str | None = None,
 ) -> None:
     """交接准备完成或工具回执经 CLI 签收后统计估算量，不计为模型实际用量。"""
     before_tokens = estimate_output_tokens(before)
@@ -114,6 +121,8 @@ def record_delivery(
     log_event(
         _EVENTS[kind],
         "材料准备完成",
+        role=role,
+        item_id=item_id,
         before_tokens=before_tokens,
         after_tokens=after_tokens,
     )

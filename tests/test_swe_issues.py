@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 import pytest
 from test_capture_feedback import completed_state as completed_state
 
-from workbench.evaluation import issue_store, swe_eval, swe_issues
+from workbench.evaluation import issue_store, swe_eval, swe_issues, swe_trial
 from workbench.evaluation.swe_archive import load_sample
 from workbench.evaluation.swe_dataset import TASKS
 from workbench.evaluation.swe_trial import TrialReceipt
@@ -97,6 +97,53 @@ def _run(folder: Path) -> None:
 def _cli(*args: str) -> None:
     with patch("sys.argv", ["swe_issues", *args]):
         swe_issues.main()
+
+
+def test_metrics_archive_and_legacy_read_only(
+    folder: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    receipt = _write(folder)
+    dest = folder / f"{_TASK.id}-platform"
+    receipt.runtime_policy = True
+    (dest / "receipt.json").write_text(receipt.model_dump_json(), encoding="utf8")
+    path = dest / "metrics.json"
+    metrics = TrialMetrics.model_validate_json(path.read_bytes())
+    metrics.conditions = metrics.conditions.model_copy(
+        update=dict(policy="runtime", standard_tools=True, retrieval="gemma_code")
+    )
+    path.write_text(metrics.model_dump_json(), encoding="utf8")
+    logs = folder.parent / "logs"
+    monkeypatch.setattr(swe_trial, "get_llm_log_directory", lambda *_: logs)
+    log = logs / "llm.jsonl"
+    start, again, finish = [json.loads(line) for line in log.read_text().splitlines()]
+    first = dict(again, event="material.read", before_tokens=21, after_tokens=10)
+    log.write_text("".join(json.dumps(r) + "\n" for r in (start, first, finish)), encoding="utf8")
+    _cli("metrics", folder.name)
+    assert "计量覆盖 0/1" in capsys.readouterr().out
+    with patch.object(swe_issues, "_LEGACY_REREAD_BUILDS", frozenset({_BUILD})):
+        _cli("metrics", folder.name)
+        assert "已计量合计 | 1 | 未知 | 0 | 11 | 0 | +11" in capsys.readouterr().out
+    rows = [start, first, again, again, finish]
+    log.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf8")
+    before = path.read_bytes()
+    _cli("metrics", folder.name, "--case", _TASK.id)
+    assert "已计量合计 | 1 | 未知 | 2 | 11 | 42 | -31" in capsys.readouterr().out
+    assert path.read_bytes() == before
+    for row in (first, again):
+        row.update(role="backend_developer", agent_call_id="d" * 32, item_id="item_1")
+    log.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf8")
+    metrics.request_id = None
+    swe_trial._tokens(_RID, metrics, None)
+    metrics.request_id = _RID
+    assert metrics.material_usage and metrics.material_usage.total.reread_rate == 1
+    path.write_text(metrics.model_dump_json(), encoding="utf8")
+    log.unlink()
+    with patch.object(swe_issues, "read_trial_events", side_effect=AssertionError):
+        _cli("metrics", folder.name)
+        assert "已计量合计 | 1 | 1/1 (100.0%) | 2 | 11 | 42 | -31" in capsys.readouterr().out
+        with pytest.raises(ValueError, match="重复"):
+            swe_issues._metrics([folder.name, folder.name], None)
+    assert not issue_store.issue_path().exists()
 
 
 def test_automatic_pending_grade_and_manual_replay(

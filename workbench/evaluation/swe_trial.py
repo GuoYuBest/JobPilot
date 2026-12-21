@@ -30,6 +30,7 @@ from workbench.models.codex_workspace import (
 )
 from workbench.models.swe_driver import fork_session, run_metered
 from workbench.monitor.backend.event_feed import iter_history
+from workbench.monitor.backend.monitor_events import MonitorEvent
 from workbench.monitor.backend.swe_api import CacheCall, Outcome, Stage, ToolCounts
 from workbench.tools.evidence_scope import use_evidence
 from workbench.tools.file_snapshot import read_snapshot
@@ -42,7 +43,7 @@ from workbench.workflow.intent import RouteResult
 from workbench.workflow.task_store import TaskSession, get_development_task
 
 from .swe_dataset import TASKS, Task, base_commit, extract_patch, prepare
-from .trial_metrics import Mode, RoleMetrics, TrialMetrics, trial_usage
+from .trial_metrics import Mode, RoleMetrics, TrialMetrics, trial_materials, trial_usage
 
 type Arm = Literal["direct", "platform"]
 RECEIPT_BYTES = 1024 * 1024
@@ -130,17 +131,24 @@ def _direct(
     return _total([a for a, _ in events.usage]), _total([b for _, b in events.usage])
 
 
-def _tokens(
-    request_id: str, metrics: TrialMetrics | None, attempts: list[Decision] | None
-) -> tuple[int | None, int | None]:
+def read_trial_events(request_id: str) -> tuple[list[MonitorEvent], bool]:
     directory = get_llm_log_directory(get_development_settings().logging)
-    events = []
+    events: list[MonitorEvent] = []
     damaged = False
     for e in iter_history(directory):
         if e and e.request_id == request_id:
             events.append(e)
         elif e is None and events and events[-1].event != "request.finished":
             damaged = True
+    return events, damaged
+
+
+def _tokens(
+    request_id: str, metrics: TrialMetrics | None, attempts: list[Decision] | None
+) -> tuple[int | None, int | None]:
+    events, damaged = read_trial_events(request_id)
+    if not damaged and metrics and metrics.conditions.supports_materials:
+        metrics.material_usage = trial_materials(events, request_id, metrics.build)
     if not damaged and metrics and attempts is not None:
         metrics.gemma_usage = trial_usage(
             events, request_id, attempts, runtime=metrics.conditions.policy == "runtime"

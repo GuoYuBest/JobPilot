@@ -83,6 +83,7 @@ class _DeliveredMaterial:
     signature: tuple[str, object]
     decision: str | None
     original_digest: bytes
+    item_id: str
 
 
 class _Session:
@@ -407,6 +408,10 @@ class _Session:
             raise ValueError("评测轮次不匹配")
         self.turn_id = turn_id
 
+    def _item_id(self, key: str) -> str:
+        """工具事件、缩短版签收与后续重查共用会话内编号，不记录 CLI 原始标识。"""
+        return f"item_{self.items.setdefault(key, len(self.items))}"
+
     def _item(self, method: str, item: _Object) -> None:
         kind = item["type"]
         if (
@@ -419,15 +424,10 @@ class _Session:
             return
         # 沿用现有 CLI 的事件字段及脱敏工具分类，不持久化原始工具调用。
         key = item.get("id")
-        index = (
-            self.items.setdefault(key, len(self.items))
-            if isinstance(key, str) and key.strip()
-            else None
-        )
         translated = dict(
             item,
             type=TOOL_TYPES[kind],
-            id=f"item_{index}" if index is not None else None,
+            id=self._item_id(key) if isinstance(key, str) and key.strip() else None,
             exit_code=item.get("exitCode"),
             aggregated_output=item.get("aggregatedOutput"),
         )
@@ -596,21 +596,25 @@ class _Session:
                             else "material.reread",
                             "CLI 已确认精简后同参同文重查",
                             role=self.events.role,
+                            item_id=prior.item_id,
                             after_tokens=estimate_output_tokens(text),
                         )
             if material := self._material_replies.pop(call_id, None):
                 original, sent = material
                 if successful and item.get("contentItems") == sent["contentItems"]:
+                    item_id = self._item_id(call_id) if item["tool"] != "run_tests" else None
                     material_selection.record_delivery(
                         material_delivery.KINDS[item["tool"]],
                         original,
                         sent["contentItems"][0]["text"],
                         decision_key=decision_key,
+                        role=self.events.role if item_id else None,
+                        item_id=item_id,
                     )
-                    if item["tool"] != "run_tests":
+                    if item_id:
                         self._confirmed_material.append(
                             _DeliveredMaterial(
-                                signature, decision_key, sha256(original.encode()).digest()
+                                signature, decision_key, sha256(original.encode()).digest(), item_id
                             )
                         )
                 else:

@@ -4,17 +4,11 @@
 
 [静态定位](test_code_search.py)、[索引](test_code_index.py)、[核分](test_code_eval.py)离线验证。
 
-[SWE 判分](test_swe_eval.py)、[只读接口](test_swe_api.py)、[临时会话](test_swe_driver.py)和[分阶段计量](test_swe_usage.py)使用模拟数据。运行 `uv run --locked pytest tests -k swe`。
-
-[JP 评测问题采集](test_swe_issues.py)、[事件时间线](test_issue_timeline.py)与[筛选及去重](test_issue_store.py)仅使用模拟来源和独立临时库。运行 `uv run --locked pytest tests -k "swe_issues or issue_store or issue_timeline"`。
+[SWE、JP 精简与复盘、GP-002 回归](../workbench/evaluation/README.md#工作台评测回归)使用模拟数据，真实 CLI 回环须显式启用。
 
 [数据库测试](test_qdrant_store.py)使用 Qdrant 内存集合、临时磁盘及 LangChain 模拟嵌入，无需服务或密钥。
 
-`JOBPILOT_CACHE_PROBE=1` 启用[CLI 回环](test_swe_cache.py)。`-k matched_fork_warmup` 复用模拟端，同配置核对冷组中断提示与热组确认问答，不测真实收益。
-
 [工具](../workbench/workflow/README.md#固定组合与复用边界)离线回归用 `uv run --locked pytest tests -k tool`。
-
-[GP-002](../workbench/evaluation/README.md#gp-002-工作台评测) 用 `uv run --locked pytest tests -k "test_gp_"` 离线验证[副本](test_gp_workspace.py)、[边界](test_gp_boundaries.py)、[独立测试与返修](test_gp_agent.py)、[报告](test_gp_report.py)、[开销](test_gp_cost.py)、[工具](test_gp_actions.py)和[归档](test_gp_archive.py)。模拟回执不能证明模型通过。
 
 ## 测试临时目录
 

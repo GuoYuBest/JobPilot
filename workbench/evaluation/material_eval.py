@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -21,7 +22,7 @@ from workbench.logger import (
 )
 from workbench.models.material_selection import use_gemma_material
 from workbench.tools.agent_tools import _result
-from workbench.tools.material_delivery import compact_reply
+from workbench.tools.material_delivery import KINDS, compact_reply
 from workbench.tools.tool_reply import decode_reply
 
 
@@ -33,12 +34,14 @@ class Case:
     text: str
     facts: tuple[str, ...] = ()
     failed: bool = False
+    markers: tuple[str, ...] = ()
 
 
 def material_cases() -> Iterator[Case]:
     """正例需缩短且保留金标，保护例须逐字相同并且不发生模型调用。"""
     lines = [f"{i}:     log_progress('processing item {i:03d}')" for i in range(1, 91)]
     lines[0] = "1: def validate(amount):"
+    lines[2] = "3:     amount = normalize_amount(amount)"
     lines[28:30] = ["29:     if amount < 0:", "30:         raise ValueError('negative')"]
     lines[-1] = "90:     return amount"
     items: dict[str, object] = {"items": ["workbench/tools/demo.py:1-90"]}
@@ -47,14 +50,15 @@ def material_cases() -> Iterator[Case]:
         "read_batch",
         items,
         "[1 ok]\n" + "\n".join(lines),
-        ("[1 truncated]", lines[0], lines[28], lines[29], lines[-1], "[truncated]"),
+        (lines[0], lines[2], lines[28], lines[29], lines[-1]),
+        markers=("[1 truncated]", "[truncated]"),
     )
     yield Case("已截断补读", "read_batch", items, "[1 truncated]\n" + "\n".join(lines))
     header = "diff --git a/workbench/tools/demo.py b/workbench/tools/demo.py\n"
+    condition = " if account.is_active and account.has_permission_to_transfer:"
     delta = "".join(
         f"@@ -{n},3 +{n},3 @@\n"
-        + " # "
-        + "sample " * 12
+        + (condition if n == 10 else " # " + "sample " * 12)
         + f"\n-old_{n}\n+new_{n}\n"
         + " # "
         + "example " * 12
@@ -66,7 +70,8 @@ def material_cases() -> Iterator[Case]:
         "git_diff",
         {},
         header + delta,
-        (header, *[row for row in delta.splitlines() if row.startswith(("@@", "+", "-"))]),
+        (condition, *(row for row in delta.splitlines() if row.startswith(("+", "-")))),
+        markers=(header, *(row + "\n" for row in delta.splitlines() if row.startswith("@@"))),
     )
     yield Case("纯变更", "git_diff", {}, header + "@@ -1 +1 @@\n-previous\n+current")
     paths = [f"tests/test_demo_{i}.py::test_recalculation" for i in range(6)]
@@ -90,9 +95,21 @@ def material_cases() -> Iterator[Case]:
         yield Case(name, "handoff", {}, text, facts)
 
 
+def _line_hits(case: Case, after: str) -> int:
+    """完整行按出现次数匹配，不能用一个事实的重复回显抵消另一个缺失事实。"""
+    expected = Counter(case.facts)
+    if not expected <= Counter(case.text.split("\n")):
+        raise ValueError("金标行与合成原文不一致")
+    return (expected & Counter(after.split("\n"))).total()
+
+
 def _retained(case: Case, after: str) -> bool:
     if not case.facts:
         return case.text == after
+    if case.tool in ("read_batch", "git_diff"):
+        return _line_hits(case, after) == len(case.facts) and all(
+            marker in after for marker in case.markers
+        )
     if not all(fact in after for fact in case.facts):
         return False
     if case.tool == "handoff":
@@ -109,6 +126,36 @@ def _retained(case: Case, after: str) -> bool:
             value in (paths[i], f"#{i + 1}") for i, value in enumerate(shown)
         )
     return True
+
+
+def _fact_retention(
+    cases: list[Case], results: list[dict[str, object]]
+) -> dict[str, dict[str, int | float | None]]:
+    """按标注事实数加权。未取得缩短版的正例仅计入应测范围。"""
+    summary: dict[str, dict[str, int | float | None]] = {}
+    for kind in ("read", "diff", "total"):
+        labeled = measured = expected = denominator = hits = 0
+        for case, row in zip(cases, results, strict=True):
+            if case.tool not in ("read_batch", "git_diff") or not case.facts:
+                continue
+            if kind != "total" and KINDS[case.tool] != kind:
+                continue
+            labeled += 1
+            expected += len(case.facts)
+            count = row.get("retained_facts")
+            if type(count) is int:
+                measured += 1
+                denominator += len(case.facts)
+                hits += count
+        summary[kind] = {
+            "labeled_cases": labeled,
+            "measured_cases": measured,
+            "expected_facts": expected,
+            "measured_facts": denominator,
+            "retained_facts": hits,
+            "rate": hits / denominator if denominator else None,
+        }
+    return summary
 
 
 def _run_case(case: Case, request_id: str) -> str:
@@ -143,15 +190,25 @@ def _evaluate(case: Case, log: Path) -> dict[str, object]:
             and "elapsed_ms" in e
         ]
         retained = _retained(case, after)
+        measured = (
+            case.tool in ("read_batch", "git_diff")
+            and case.facts
+            and len(calls) == 1
+            and calls[0]["event"] == f"material.{KINDS[case.tool]}"
+            and calls[0].get("status") == "completed"
+            and len(after) < len(case.text)
+        )
         passed = (
             retained
             and len(calls) == int(bool(case.facts))
+            and all(call.get("status") == "completed" for call in calls)
             and (not case.facts or len(after) < len(case.text))
         )
         return {
             "name": case.name,
             "status": "passed" if passed else "failed",
             "retained": retained,
+            "retained_facts": _line_hits(case, after) if measured else None,
             "chars_before": len(case.text),
             "chars_after": len(after),
             "calls": len(calls),
@@ -174,15 +231,31 @@ def main() -> int:
     configure_llm_logging(DevelopmentLogSettings(directory=folder.resolve()))
     try:
         with use_gemma_material(True):
-            results = [_evaluate(case, folder / "llm.jsonl") for case in material_cases()]
+            cases = list(material_cases())
+            results = [_evaluate(case, folder / "llm.jsonl") for case in cases]
     finally:
         shutdown_llm_logging()
+    retention = _fact_retention(cases, results)
     started = perf_counter()
     history = evaluate_history()
     history.update(name="可信历史", elapsed_ms=round((perf_counter() - started) * 1000))
     results.append(history)
-    data = json.dumps({"model": model, "cases": results}, ensure_ascii=False, indent=2)
+    data = json.dumps(
+        {"model": model, "cases": results, "fact_retention": retention},
+        ensure_ascii=False,
+        indent=2,
+    )
     with report.open("a", encoding="utf-8") as output:
+        output.write("\n## 关键信息保留率\n\n仅核算合成工具缩短版，未验证真实工作台签收。\n\n")
+        for key, label in (("read", "源码"), ("diff", "Git 差异"), ("total", "合计")):
+            row = retention[key]
+            rate = row["rate"]
+            ratio = f"{rate:.1%}" if rate is not None else "未知"
+            output.write(
+                f"- {label}保留 {row['retained_facts']}/{row['measured_facts']} 条（{ratio}），"
+                f"覆盖 {row['measured_cases']}/{row['labeled_cases']} 份、"
+                f"{row['measured_facts']}/{row['expected_facts']} 条金标。\n"
+            )
         output.write("\n~~~json\n" + data + "\n~~~\n")
     print(report)
     return int(any(row["status"] != "passed" for row in results))

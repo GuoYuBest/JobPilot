@@ -1,5 +1,21 @@
 # 评测系统
 
+## 工作台评测回归
+
+[SWE 判分](../../tests/test_swe_eval.py)、[只读接口](../../tests/test_swe_api.py)、[临时会话](../../tests/test_swe_driver.py)和[分阶段计量](../../tests/test_swe_usage.py)使用模拟数据。运行 `uv run --locked pytest tests -k swe`。
+
+[精简保留率](../../tests/test_material_selection.py)、[工具签收](../../tests/test_capture_receipts.py)、[重读率与净量](../../tests/test_material_usage.py)和[只读归档](../../tests/test_swe_issues.py)用虚构材料、模拟模型和临时目录验证。运行 `uv run --locked pytest tests/test_material_selection.py tests/test_capture_receipts.py tests/test_material_usage.py tests/test_swe_issues.py`。
+
+[JP 评测问题采集](../../tests/test_swe_issues.py)、[事件时间线](../../tests/test_issue_timeline.py)与[筛选及去重](../../tests/test_issue_store.py)仅使用模拟来源和独立临时库。运行 `uv run --locked pytest tests -k "swe_issues or issue_store or issue_timeline"`。
+
+`JOBPILOT_CACHE_PROBE=1` 启用[CLI 回环](../../tests/test_swe_cache.py)。`-k matched_fork_warmup` 复用模拟端，同配置核对冷组中断提示与热组确认问答，不测真实收益。
+
+[GP-002](#gp-002-工作台评测) 用 `uv run --locked pytest tests -k "test_gp_"` 离线验证[副本](../../tests/test_gp_workspace.py)、[边界](../../tests/test_gp_boundaries.py)、[独立测试与返修](../../tests/test_gp_agent.py)、[报告](../../tests/test_gp_report.py)、[开销](../../tests/test_gp_cost.py)、[工具](../../tests/test_gp_actions.py)和[归档](../../tests/test_gp_archive.py)。模拟回执不能证明模型通过。
+
+JP 工作台评测在新回执写入和成绩发布后自动收集[复盘线索](#jp-评测问题样本库)。用临时库检查带失败、修复、缺陷和多次重读的作答。待判补丁不得计为失败，补判后中间失败仍在，重复补录不增加样本或重置人工标记。非评测或身份冲突拒绝，缺失证据可见，采集故障不改变原始成绩和异常。补录不调用模型、不执行测试、不写日常样本库或训练文件。
+
+[精简计量](#精简后重读率与-token-净收益)用标注样例检查关键行遗漏、重复和保护场景。无可测事实时显示未知。模拟 CLI 签收后，同一份重读两次只计一份、扣两次完整开销。不同角色调用不能串联，内容变化不计重读。无签收或旧记录无关联时不报重读百分比，缺失证据不得伪造零开销。归档可独立读取，只读复盘不改原数据、不调用模型。
+
 ## JP 评测问题样本库
 
 工作台 JP-001～005 默认启用独立复盘。[命令入口](swe_eval.py)在 `run --arm platform` 的新作答回执落盘后收集，异常退出时也检查本次已写出的回执。`grade` 成功发布后按原请求补齐成绩。不采集直连、GP 或日常任务。准备、查看历史和离线比较不写库。未取得可核实的评测请求时不会生成替代编号。采集失败在终端单独提示，不改变原作答和评分。
@@ -19,10 +35,19 @@ uv run --locked python -m workbench.evaluation.swe_issues mark <请求编号> ke
 
 [复盘存储](issue_store.py)复用 [get_evaluation_path](evaluation_store.py)、SQLite 事务与 Pydantic 校验。LangChain 文档、切分、检索及模型回调接口不能核对跨角色的任务身份、补判和人工标记。离线回归见[入口](../../tests/test_swe_issues.py)、[事件](../../tests/test_issue_timeline.py)及[存储](../../tests/test_issue_store.py)。
 
+## 精简后重读率与 Token 净收益
+
+在项目根目录运行 `uv run --locked python -m workbench.evaluation.swe_issues metrics swe-demo`，可指定多个轮次或追加 `--case JP-001`。命令只读已核实的工作台作答，包含未进复盘库的正常作答。重复请求拒绝汇总，不回写历史文件、复盘库或训练集。
+
+- [归档入口](swe_trial.py)在实际策略下为启用标准工具和 Gemma 代码辅助的普通或独占新作答写入 `metrics.json` 的 `material_usage`。只统计 G 的源码与 Git 差异。复用 [事件校验](trial_metrics.py) 和 [签收关联](../logger/README.md)。无归档计量时只读查询原日志。续答、缺失起止、版本不符、事件断裂或关联冲突时标为未知，列出计量覆盖数。旧日志只有在出现重读、具备完整签收编号，或版本已核实支持记录重读时才计量。已核实的旧构建为 `c496a19`（`36ddd80684d6d436`）和 `c825f17`（`6e31bf3352d1c4d0`），以 [development_build_id](../workflow/entry.py) 比对。
+- [重读率](material_usage.py)为至少重读一次的精简签收份数除以全部精简签收份数。按同一请求内的角色调用编号和首次签收的工具序号去重。没有精简签收或旧日志缺少关联编号时不报百分比。相同 Token 数不能用来推断是同一份。
+- Token 净收益等于首次原件估值减去精简版估值，再扣掉每次同参同文完整重读的估值。正数表示少发，负数表示多发。复用 LangChain 的近似计量，模型回调无法证实 CLI 签收。该值仅描述工具文本量，不代表整题用量、费用或关闭精简的效果。重读不能判定遗漏，JP 缺少独立标注时保留率未知。
+
 ## 材料压缩专项
 
 [合成样本](material_eval.py)和[可信会话](history_eval.py)合计 9 项。运行 `uv run --locked python -m workbench.evaluation.material_eval --execute` 仅调用已配置的本机 Gemma，在 `output/tests/materials-*/README.md` 留存脱敏结果。没有执行真实工具、启动 Codex 或重跑 JP-001。
 
+- `fact_retention` 单列源码 5 条、差异 7 条人工指定的关键行及合计。按实际取得缩短版的关键行总数加权，报告命中数、覆盖样例和覆盖行数。须恰有一次相应模型调用成功并得到可解析的缩短版。保护、调用失败、无法解码及未缩短的样例不参与分母，遗漏关键行的缩短版照常计分，无有效样例时保留率未知。文件头、区块头及截断标记另作格式检查。复用标准库 Counter 对比完整行和出现次数，文档切分、检索或相似度不能验证逐行保留。该指标只反映合成样例。
 - 补读、Git 差异、测试目标和角色交接各一正一反。正例须实际调用一次、缩短且保留指定关键行、变动、可逆目标及约束。保护例须零调用、逐字不变。
 - 历史题在独立进程和临时目录用虚构会话生成摘要，检查四个关键词、来源、当前任务和完整 XML 估算量。关键词命中无法排除语义反转。历史估算 Token 和其他题的字符数分开报告。
 - 这是功能回归样本，未用于训练。另有 [P0 上下文压缩](p0-questions.json) 20 题考摘要内容，[P1 日志分析](p1-questions.json) 20 题考分类，均未验证真实角色交付。与下方 180 项独立计分。

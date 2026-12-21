@@ -12,9 +12,11 @@ from test_swe_driver import _invoke_once, _long_search_result, _queue_tool, _rea
 
 from backend.config import DevelopmentLogSettings
 from workbench.agents import Role
+from workbench.evaluation.material_usage import measure_materials
 from workbench.logger import (
     agent_call_context,
     configure_llm_logging,
+    log_event,
     request_context,
     shutdown_llm_logging,
 )
@@ -50,6 +52,7 @@ def test_material_recheck_without_samples(
         with (
             request_context() as request,
             agent_call_context(request, role) as call,
+            patch.object(material_selection, "log_event", log_event),
             evaluation_workspace("gpt-test", runtime_policy=True) as root,
             material_selection.use_gemma_material(True),
             patch.object(swe_driver, "is_request_tracked", return_value=True),
@@ -57,7 +60,7 @@ def test_material_recheck_without_samples(
             patch.object(
                 agent_tools,
                 "call_read_batch",
-                side_effect=[[original], [changed], [original], [original]],
+                side_effect=[[original], [changed], [original], [original], [original]],
             ),
         ):
             reader = _reader(root, role, evaluation=False)
@@ -67,17 +70,29 @@ def test_material_recheck_without_samples(
             assert event not in (tmp_path / "llm.jsonl").read_text(encoding="utf-8")
             full = _invoke_once(reader, name, args)
             assert full == original
+            assert _invoke_once(reader, name, args) == original
     finally:
         shutdown_llm_logging()
     client_fixture.assert_called_once()
     log = (tmp_path / "llm.jsonl").read_text(encoding="utf-8")
     assert "calculate(" not in log and "demo.py" not in log and "+new" not in log
-    matches = [MonitorEvent.model_validate_json(row) for row in log.splitlines() if event in row]
-    assert len(matches) == 1
-    record = matches[0]
-    assert record.request_id == request and record.agent_call_id == call and record.role == role
-    assert record.after_tokens == estimate_output_tokens(full["contentItems"][0]["text"])
-    assert record.elapsed_ms is None and record.gemma_tokens is None
+    assert "tool-0" not in log and "tool-4" not in log
+    events = [MonitorEvent.model_validate_json(row) for row in log.splitlines()]
+    tools = [row for row in events if row.event == "tool.completed"]
+    assert [row.item_id for row in tools] == [f"item_{i}" for i in range(5)]
+    kind = "material.read" if source else "material.diff"
+    [delivered] = [row for row in events if row.event == kind and row.before_tokens is not None]
+    matches = [row for row in events if row.event == event]
+    assert len(matches) == 2
+    for row in [delivered, *matches]:
+        assert row.request_id == request and row.agent_call_id == call and row.role == role
+        assert row.item_id == tools[0].item_id
+        assert row.elapsed_ms is None and row.gemma_tokens is None
+    assert delivered.before_tokens == estimate_output_tokens(full["contentItems"][0]["text"])
+    assert all(row.after_tokens == delivered.before_tokens for row in matches)
+    total = measure_materials(events).total
+    assert total.deliveries == total.reread_deliveries == 1
+    assert total.rereads == 2 and total.reread_tokens == 2 * delivered.before_tokens
 
 
 @pytest.mark.parametrize("name", ["search_code", "read_batch"])

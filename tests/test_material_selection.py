@@ -1,6 +1,7 @@
 """工作台强制本机选材的边界、实际交付和合成评测计分。"""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -8,7 +9,13 @@ import pytest
 
 from backend.config import DevelopmentLogSettings
 from workbench.agents.handoff_summary import compact_handoff
-from workbench.evaluation.material_eval import _evaluate, _retained, material_cases
+from workbench.evaluation.material_eval import (
+    _evaluate,
+    _fact_retention,
+    _line_hits,
+    _retained,
+    material_cases,
+)
 from workbench.logger import configure_llm_logging, shutdown_llm_logging
 from workbench.models.material_selection import material_stages, select_material, use_gemma_material
 from workbench.monitor.backend.monitor_events import MonitorEvent
@@ -97,13 +104,68 @@ def test_synthetic_grading_requires_calls_and_facts(tmp_path: Path) -> None:
     configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
     cases = list(material_cases())
     try:
-        with patch(_MODEL, side_effect=["[]", "[]", "[1]", "[3]"]) as model:
+        with patch(_MODEL, side_effect=["[1]", "[1]", "[1]", "[3]"]) as model:
             results = [_evaluate(case, log) for case in cases]
         assert len(results) == 8 and model.call_count == 4
         assert all(row["status"] == "passed" for row in results), results
+        summary = _fact_retention(cases, results)
+        assert summary["total"] == {
+            "labeled_cases": 2,
+            "measured_cases": 2,
+            "expected_facts": 12,
+            "measured_facts": 12,
+            "retained_facts": 12,
+            "rate": 1,
+        }
         for case in cases:
             assert not _retained(case, "")
         for line in log.read_text("utf8").splitlines():
             MonitorEvent.model_validate_json(line)
+    finally:
+        shutdown_llm_logging()
+
+
+def test_dropping_optional_gold_lines_is_measured_even_when_grading_fails(tmp_path: Path) -> None:
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    cases = list(material_cases())[:4]
+    try:
+        with patch(_MODEL, return_value="[]") as model:
+            results = [_evaluate(case, tmp_path / "llm.jsonl") for case in cases]
+        assert model.call_count == 2
+        assert [r["status"] for r in results] == ["failed", "passed", "failed", "passed"]
+        summary = _fact_retention(cases, results)
+        assert summary["read"]["rate"] == 4 / 5
+        assert summary["diff"]["rate"] == 6 / 7
+        assert summary["total"]["rate"] == 10 / 12
+    finally:
+        shutdown_llm_logging()
+
+
+def test_fact_matching_ignores_markers_and_requires_complete_lines_and_multiplicity() -> None:
+    case = next(material_cases())
+    assert _line_hits(case, case.text) == 5 and not _retained(case, case.text)
+    repeated = replace(case, text="same\nsame\nother", facts=("same", "same", "other"))
+    assert _line_hits(repeated, "same\nother\nother") == 2
+    assert _line_hits(repeated, "same_more\n same\nother ") == 0
+    with pytest.raises(ValueError, match="金标行"):
+        _line_hits(replace(repeated, text="same\nother"), "same\nsame\nother")
+
+
+def test_retention_coverage_excludes_missing_or_unshortened_results(tmp_path: Path) -> None:
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    read, _, diff = list(material_cases())[:3]
+    log = tmp_path / "llm.jsonl"
+    try:
+        with patch("workbench.evaluation.material_eval._run_case", return_value=read.text):
+            unchanged = _evaluate(read, log)
+        with patch(_MODEL, side_effect=TimeoutError):
+            missing = _evaluate(diff, log)
+        empty = _fact_retention([read, diff], [unchanged, missing])
+        assert empty["total"]["measured_cases"] == 0 and empty["total"]["rate"] is None
+        with patch(_MODEL, return_value="[1]"):
+            partial = _fact_retention([read, diff], [_evaluate(read, log), missing])
+        assert partial["total"]["measured_facts"] == 5
+        assert partial["total"]["expected_facts"] == 12
+        assert partial["diff"]["rate"] is None
     finally:
         shutdown_llm_logging()

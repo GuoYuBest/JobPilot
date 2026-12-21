@@ -140,6 +140,8 @@ def is_agent_call_event(event: str) -> bool:
         "agent.started",
         "agent.empty",
         "agent.defects",
+        "material.read",
+        "material.diff",
         "material.reread",
         "material.diff_reread",
     } or event.startswith(

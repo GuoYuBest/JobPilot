@@ -20,6 +20,7 @@ from workbench.tools.read_metrics import ReadRequests, SourceCoverage
 from workbench.tools.tool_cache import ReadOverlap, ReadQuality, ReadRecovery, ToolTimings
 from workbench.workflow.entry import development_build_id
 
+from .material_usage import MaterialUsage, measure_materials
 from .swe_dataset import TASKS
 
 type Mode = Literal["standard", "fork", "warm", "code_map", "resume", "gemma_only"]
@@ -63,6 +64,15 @@ class Conditions(_Record):
     standard_tools: bool
     retrieval: str
     settings_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+    @property
+    def supports_materials(self) -> bool:
+        return (
+            self.policy == "runtime"
+            and self.mode in ("standard", "gemma_only")
+            and self.standard_tools
+            and self.retrieval == "gemma_code"
+        )
 
     @classmethod
     def capture(cls, mode: Mode, runtime: bool, *, force_gemma: bool = False) -> Self:
@@ -138,11 +148,9 @@ class AssistUsage(_Record):
         return self
 
 
-def trial_usage(
-    events: list[MonitorEvent], request_id: str, attempts: list[Decision], *, runtime: bool = False
-) -> AssistUsage | None:
-    """完整新作答才发布。续答、日志断裂、跨请求或重复调用回执不能拼出新成绩。"""
-    if (
+def _complete_trial(events: list[MonitorEvent], request_id: str) -> bool:
+    """仅接受完整新作答，禁止关联续答、断裂或跨请求的事件。"""
+    return not (
         not events
         or events[0].event != "request.started"
         or events[-1].event != "request.finished"
@@ -158,7 +166,25 @@ def trial_usage(
             }
             for e in events[1:-1]
         )
-    ):
+    )
+
+
+def trial_materials(
+    events: list[MonitorEvent], request_id: str, build: str | None
+) -> MaterialUsage | None:
+    if not _complete_trial(events, request_id) or not build or events[0].build_id != build:
+        return None
+    try:
+        return measure_materials(events)
+    except ValueError:
+        return None
+
+
+def trial_usage(
+    events: list[MonitorEvent], request_id: str, attempts: list[Decision], *, runtime: bool = False
+) -> AssistUsage | None:
+    """完整新作答才发布。续答、日志断裂、跨请求或重复调用回执不能拼出新成绩。"""
+    if not _complete_trial(events, request_id):
         return None
     counts = Counter(e.event for e in events)
     if any(
@@ -220,12 +246,19 @@ class TrialMetrics(_Record):
         default=None, exclude_if=lambda value: value is None
     )
     gemma_usage: AssistUsage | None = Field(default=None, exclude_if=lambda value: value is None)
+    material_usage: MaterialUsage | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     evidence_denials: dict[str, dict[str, Annotated[int, Field(gt=0, le=_MAX)]]] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
     @model_validator(mode="after")
     def check_assistance(self) -> Self:
+        if self.material_usage is not None and (
+            not self.request_id or not self.build or not self.conditions.supports_materials
+        ):
+            raise ValueError("材料签收统计缺少对应的工作台实际策略作答")
         exclusive = self.conditions.mode == "gemma_only"
         if self.conditions.force_gemma and not exclusive:
             raise ValueError("强制触发仅限 Gemma 独占定位")
