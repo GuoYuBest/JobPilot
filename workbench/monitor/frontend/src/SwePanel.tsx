@@ -10,7 +10,7 @@ import {
   toolStages, toolSubtypes, traceLabels, traceRows, type TraceStage,
 } from './swe-tools'
 import {
-  isJudged, measuredCases, type Outcome, outcomeLabels, pairedCases, readSwe, summarize, type SweCase, type SweReport, toolComparison,
+  hasLearning, isJudged, measuredCases, type Outcome, outcomeLabels, pairedCases, readSwe, summarize, type SweCase, type SweReport, toolComparison,
 } from './swe-report'
 import { useTaskRead } from './use-task-read'
 import { gpTotals } from './swe-gp'
@@ -95,16 +95,16 @@ function StageDetails({ cases, stage }: { cases: ComparedCases; stage: TraceStag
   </td></tr>
 }
 
-function Results({ item, outcome, reference }: {
-  item: SweCase; outcome: Outcome | null; reference?: Outcome | null
+function Results({ item, outcome, base }: {
+  item: SweCase; outcome: Outcome | null; base: Outcome | null
 }) {
   if (!outcome) return <div className="swe-wait">待测</div>
-  const base = !outcome.gp?.assisted && isJudged(outcome) && isJudged(reference) ? reference : null
   const tokens = (row: Outcome | null) => row?.input_tokens == null || row.output_tokens == null
     ? null : row.input_tokens + row.output_tokens
   return <div>
     <div className="row">
       {outcome.gp && <b>{outcome.gp.model}{outcome.gp.assisted && ' · 辅助'}</b>}
+      {outcome.rag_learning && <b className="swe-result">RAG 学习实验</b>}
       <b className={'swe-result ' + outcome.status}>{outcomeLabels[outcome.status]}</b>
       <span>修复 <Metric value={outcome.fixed} base={base?.fixed} /> / {item.red}</span>
       <span>回归 <Metric value={outcome.retained} base={base?.retained} /> / {item.green}</span>
@@ -178,13 +178,13 @@ function Stages({ cases }: { cases: ComparedCases }) {
     <div className="row">
       <h2><Layers size={17} />阶段对比</h2>
       <span className="counter">每题平均</span><span className="counter">{rows.length} 个阶段</span>
-      <span className="swe-caption">缓存命中率 = 缓存输入 ÷ 输入 · 绿色 ↑ 表示命中率高于直连，悬停查看计算明细</span>
+      <span className="swe-caption">缓存命中率 = 缓存输入 ÷ 输入 · {hasLearning(cases) ? '学习实验仅列各侧结果' : '绿色 ↑ 表示命中率高于直连，悬停查看计算明细'}</span>
       <div className="swe-grouping" role="group" aria-label="阶段指标">
         <button type="button" aria-pressed={!full} onClick={() => setFull(false)}>核心指标</button>
         <button type="button" aria-pressed={full} onClick={() => setFull(true)}>全部指标</button>
       </div>
     </div>
-    {!measured.comparable && <div className="swe-coverage">两侧分别统计已判题，仅同题同版且覆盖一致的指标显示差异。</div>}
+    {!measured.comparable && !hasLearning(cases) && <div className="swe-coverage">两侧分别统计已判题，仅同题同版且覆盖一致的指标显示差异。</div>}
     <div className="swe-scroll">
       <table aria-label="按阶段比较每题平均工具调用、响应、耗时和 Token 用量">
         <colgroup span={1} />
@@ -219,6 +219,7 @@ function UsageBar({ share }: { share: Value }) {
 
 function RoleCanvas({ cases }: { cases: ComparedCases }) {
   const rows = roleComparison(cases)
+  const learning = hasLearning(cases)
   const measured = measuredCases(cases, 'cache_calls')
   return <section id="swe-roles" className="panel swe-canvas swe-stages swe-roles" aria-label="角色对比">
     <div className="row">
@@ -236,7 +237,7 @@ function RoleCanvas({ cases }: { cases: ComparedCases }) {
           <td>{duration(row.elapsed ?? undefined)}</td><td>{number(row.firstUncached)}</td>
           <td>{row.hitRate == null ? '—' : ratio(row.hitRate, 1)}</td>
           <td>{number(row.prefix == null ? null : Math.round(row.prefix))}</td><td>{number(row.repeated == null ? null : Math.round(row.repeated))}</td>
-          <td><div className="swe-share"><UsageBar share={row.share} />{number(row.total)}</div></td>
+          <td>{learning ? number(row.total) : <div className="swe-share"><UsageBar share={row.share} />{number(row.total)}</div>}</td>
         </tr>)}</tbody>
       </table>
     </div>
@@ -255,7 +256,8 @@ function RoleCanvas({ cases }: { cases: ComparedCases }) {
         </div>
       })}
       {measured.direct.results.some(isNative) && '直连各线程的响应耗时按全局计量更新间隔分摊，含等待，无法推算独立首响时延。'}
-      各侧按已判题统计，角色明细只列已记录的调用。最长连续搜读按单次调用内连续只做检索或阅读的响应数计算。色条表示该角色占本侧总 Token 的比例。首响未缓存为各次调用首次响应的未缓存输入之和。预热分母为本侧未缓存输入。公共前缀与重复行按字符计，两者可能重叠。
+      各侧按已判题统计，角色明细只列已记录的调用。最长连续搜读按单次调用内连续只做检索或阅读的响应数计算。
+      {learning ? '学习实验不与直连标差异。' : '色条表示该角色占本侧总 Token 的比例。'}首响未缓存为各次调用首次响应的未缓存输入之和。预热分母为本侧未缓存输入。公共前缀与重复行按字符计，两者可能重叠。
     </div>
   </section>
 }
@@ -346,7 +348,7 @@ function ToolCanvas({ cases, entries }: { entries: GpEntry[]; cases: ComparedCas
         </table>
       </div>
       <div className="swe-notes">
-        各侧仅统计有工具明细的已判题，覆盖的题目和版本一致才标升降。一次工具调用可涉及多个阶段或操作，全程只计一次。展开后只列匹配工具，实测 Token 属于整次响应。
+        各侧仅统计有工具明细的已判题，{hasLearning(cases) ? '学习实验不与直连标升降。' : '覆盖的题目和版本一致才标升降。'}一次工具调用可涉及多个阶段或操作，全程只计一次。展开后只列匹配工具，实测 Token 属于整次响应。
         <br />工具耗时为各次独立耗时之和，可能并行。返回大小按 UTF-8 字节计，估算 Token 不计入实测。括号为已记录次数 / 工具次数，部分缺测只汇总已知值，不标升降。文件修改未返回文本时，大小与估算值显示“—”。
       </div>
     </> : entries.length ? null : <div className="swe-notes">所选报告未提供工具明细，无法比较独立耗时和返回量。</div>}
@@ -364,6 +366,7 @@ function gpData(report: SweReport | undefined, side: Arm) {
 }
 
 function ragLabel(report?: SweReport) {
+  if (hasLearning(report?.cases)) return 'RAG 学习实验'
   const calls = report?.cases.flatMap(row => row.platform ? [row.platform.rag_assist] : []) ?? []
   const enabled = calls.filter(row => row?.version)
   if (enabled.length) return enabled.length === calls.length ? 'RAG 已开启' : '部分题确认开启 RAG'
@@ -385,6 +388,7 @@ function Picker({ side, selected, reports, onChange, single }: {
   return <div className="swe-picker">
     <h2>{labels[side]}</h2>
     <select aria-label={side === 'direct' ? '左侧评测记录' : '右侧评测记录'}
+      className={side === 'platform' && hasLearning(current?.cases) ? 'swe-learning' : undefined}
       value={selected} title={current && label(current)} disabled={!available.length}
       onChange={event => onChange(event.target.value)}>
       {single ? <option value="">仅查看工作台</option> : !available.length && <option value="">暂无记录</option>}
@@ -449,7 +453,7 @@ function CanvasNav() {
       <form method="dialog" className="row"><h2>统计口径</h2><button aria-label="关闭"><X size={18} /></button></form>
       <p>总览汇总各侧所选轮次，解决率只计已判任务。同题同版本且均已判分才比较差异。缓存属于输入，总 Token 为输入与输出之和。</p>
       <p>Gemma 辅助按所选工作台轮次的实际请求统计，含受阻和执行异常题。成功率仅表示调用成功，离线检索质量见 Gemma 评测。精简估算不并入主模型用量。</p>
-      <p>RAG 辅助仅统计 JP 工作台实际策略下显式开启 --rag 的检索。评测使用独立的冻结知识，每次最多命中一条。送达与开发角色自报采纳分别计数。注入估算 Token 不重复计入总用量。</p>
+      <p>JP 工作台实际策略下，--rag 使用冻结知识，另加 --rag-learning 进入独立的学习实验。学习实验不与普通组计算差异。每次最多命中一条。送达与开发角色自报采纳分别计数。注入估算 Token 不重复计入总用量。</p>
       <p>阶段和工具均值按各侧有记录的已判题计算，指标覆盖的题目和版本一致才比较。一次响应仅归一行。仅含检索和阅读的归入检索与阅读，多类操作中含测试或检查的归入组合验证，其余多类操作归入其他组合。</p>
       <p>耗时按连续用量更新的间隔统计，可能包含上次工具执行时间。全程含未分配耗时。工具独立计时，返回 Token 为估算值，不加入实际用量。</p>
       <p>GP 按角色阶段统计，每条阶段记录代表一次调用。辅助轮次及评测材料不同的题不计算差异。</p>
@@ -533,7 +537,11 @@ function Overview({ left, right, comparable }: { left?: SweReport; right?: SweRe
       {!single && <tfoot><tr><th scope="row">工作台差异</th>{overviewKeys.map(k => <td key={k}>{delta(k)}</td>)}</tr></tfoot>}
     </table></div>
     {platform && <GpDiagnosis data={platform} />}
-    {right?.cases.some(row => row.platform?.rag_assist?.version) && <div className="swe-notes">
+    {hasLearning(right?.cases) ? <div className="swe-notes">
+      RAG 学习实验题号　{right?.cases.filter(row => row.platform?.rag_learning).map(row => row.id).join('、')}。
+      {right?.cases.some(row => row.platform && !row.platform.rag_learning) && '右侧含多种策略，汇总仅代表整轮。'}
+      各侧保留本轮统计，整轮和逐题均不与直连计算差异。
+    </div> : right?.cases.some(row => row.platform?.rag_assist?.version) && <div className="swe-notes">
       右侧包含开启 RAG 的实验条件。与直连或其他策略的差异反映整体表现，不能单独归因于 RAG。
     </div>}
     {sides.map(side => {
@@ -557,14 +565,14 @@ function Comparison({ reports, picks, setPicks }: ComparisonProps) {
     return data && report ? [{ data, side, label: report.cases[0].id + ' · ' + data.model }] : []
   })
   const cases = compareCases(left, right)
-  const paired = pairedCases(cases)
+  const paired = new Set<SweCase>(pairedCases(cases))
   const sameSet = cases.every(item => !item.absent)
   const columns = {
     direct: { report: left, key: 'left' },
     platform: { report: right, key: 'right' },
   } as const
   const single = !left && !!gpData(right, 'platform')
-  const comparable = sameSet && paired.length === cases.length && paired.length > 0
+  const comparable = sameSet && paired.size === cases.length && paired.size > 0
   return <section className="swe-comparison" aria-label="评测对比">
     <div className="swe-sticky">
       <div className="swe-toolbar">
@@ -598,7 +606,7 @@ function Comparison({ reports, picks, setPicks }: ComparisonProps) {
           {sides.map(side => single && side === 'direct' ? null : item.absent === columns[side].key
             ? <div className="swe-wait" key={side}>此轮无同版本题目</div>
             : <Results key={side + ':' + columns[side].report?.id} item={item} outcome={item[side]}
-              reference={side === 'platform' ? item.direct : null} />)}
+              base={side === 'platform' && paired.has(item) ? item.direct : null} />)}
         </article>)}
       </section>
       <div className="swe-notes">

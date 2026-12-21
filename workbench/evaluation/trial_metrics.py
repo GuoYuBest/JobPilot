@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from backend.config import get_development_settings
 from workbench.agents import Role
-from workbench.knowledge.trial import VERSION, Observation, RagAssist, Trial, describe
+from workbench.knowledge.trial import Observation, RagAssist, Trial, describe, knowledge_version
 from workbench.logger import AgentCallId
 from workbench.logger.retrieval_metrics import Decision, SkipReason, Stage
 from workbench.monitor.backend.gemma_api import summarize_runtime
@@ -62,6 +62,9 @@ class RoleMetrics(_Record):
 
 
 class Conditions(_Record):
+    rag_methods: list[Annotated[str, Field(pattern=r"^K[0-9]{2}$")]] | None = Field(
+        default=None, min_length=1, max_length=64, exclude_if=lambda value: value is None
+    )
     rag: str | None = Field(
         default=None, pattern=r"^(off|[a-f0-9]{64})$", exclude_if=lambda value: value is None
     )
@@ -307,8 +310,7 @@ class TrialMetrics(_Record):
         unknown = RagAssist(status="unavailable", version=version, entries=[])
         usage = self.rag_usage
         if (
-            version != VERSION
-            or not usage
+            not usage
             or not self.request_id
             or not self.build
             or self.conditions.policy != "runtime"
@@ -327,13 +329,22 @@ class TrialMetrics(_Record):
         ]:
             return unknown
         try:
-            entries = [describe(entry) for entry in usage.entries]
+            methods = self.conditions.rag_methods
+            if version != knowledge_version(methods):
+                return unknown
+            entries = [describe(entry, methods) for entry in usage.entries]
         except ValueError:
             return unknown
         return RagAssist(status="recorded", version=version, entries=entries)
 
     @model_validator(mode="after")
     def check_assistance(self) -> Self:
+        if self.conditions.rag_methods is not None and (
+            self.conditions.rag in (None, "off")
+            or self.conditions.policy != "runtime"
+            or self.conditions.mode not in ("standard", "gemma_only")
+        ):
+            raise ValueError("学习实验与运行条件不符")
         if self.material_usage is not None and (
             not self.request_id or not self.build or not self.conditions.supports_materials
         ):

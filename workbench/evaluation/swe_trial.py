@@ -18,7 +18,8 @@ from langsmith import tracing_context
 from pydantic import Field, ValidationError
 
 from backend.config import get_development_settings
-from workbench.knowledge.trial import VERSION, measure_rag
+from workbench.knowledge.procedures import freeze_methods
+from workbench.knowledge.trial import knowledge_version, measure_rag
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.llm_log import get_llm_log_directory
 from workbench.logger.retrieval_metrics import Decision, measure_trial_attempts
@@ -326,6 +327,7 @@ def attempt(
     gemma_only: bool = False,
     force_gemma: bool = False,
     rag: bool = False,
+    rag_learning: bool = False,
 ) -> Outcome:
     """一次有明确授权的调用。拒绝复用旧目录，也不根据模型消息决定是否重发。"""
     if task not in TASKS or base != base_commit(task) or arm not in ("platform", "direct"):
@@ -377,8 +379,12 @@ def attempt(
         if prior.runtime_policy:
             raise ValueError("实际策略轮次不支持继续作答")
         _access_session(task, *resume_access)
+    if type(rag_learning) is not bool or (rag_learning and not rag):
+        raise ValueError("学习实验须显式启用 RAG")
+    methods = freeze_methods() if rag_learning else None
     dest.mkdir()
     result = TrialReceipt(
+        rag_learning=rag_learning,
         native_agents=native_agents,
         runtime_policy=runtime_policy,
         status="error",
@@ -414,7 +420,8 @@ def attempt(
                 runtime_policy,
                 force_gemma=force_gemma,
             )
-            metrics.conditions.rag = VERSION if rag else "off"
+            metrics.conditions.rag_methods = methods
+            metrics.conditions.rag = knowledge_version(methods) if rag else "off"
         with (
             measure_trial() as meters,
             measure_overlap() if metrics and not resume_access else nullcontext() as sample,
@@ -481,8 +488,11 @@ def _collect(
                 elif result.runtime_policy:
                     with (
                         runtime_task_scope(root, task.prompt, task.change_request),
-                        measure_rag(task.requirement)
-                        if metrics and metrics.conditions.rag == VERSION
+                        measure_rag(
+                            task.prompt if result.rag_learning else task.requirement,
+                            metrics.conditions.rag_methods,
+                        )
+                        if metrics and metrics.conditions.rag not in (None, "off")
                         else nullcontext() as rag_trial,
                         use_evidence(
                             root,

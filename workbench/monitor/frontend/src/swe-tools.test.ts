@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
-import { validHistory, validSnapshot } from './swe-report.ts'
+import { measuredCases, toolComparison, validHistory, validSnapshot } from './swe-report.ts'
 import { validTools } from './swe-tools.ts'
 
 const command = {
@@ -108,6 +108,24 @@ async function mountComparison(t: TestContext, cases: object[]) {
     .map(el => el.one('table'))
   return { tools, traces, fire, section }
 }
+
+test('学习实验未留计量时仍保留原始记录，整轮禁用直连差异和颜色', async t => {
+  const learning = { ...item, id: 'JP-005', platform: { ...platform, rag_learning: true, elapsed_ms: 80 } }
+  const cases = [item, learning]
+  const snapshot = { report: { ...report, cases } }
+  assert.ok(validSnapshot(snapshot) && snapshot.report)
+  for (const key of ['cache_calls', 'tool_counts', 'tool_trace', 'stages'] as const) {
+    assert.equal(measuredCases(snapshot.report.cases, key).comparable, false)
+  }
+  assert.equal(toolComparison(snapshot.report.cases).summary('total')?.comparable, false)
+  const { section } = await mountComparison(t, cases)
+  assert.match(section('RAG 辅助').textContent, /RAG 学习实验.*JP-005.*未记录 RAG 辅助/)
+  assert.match(section('逐题验收').textContent, /40 ms.*总 Token 36.*RAG 学习实验.*80 ms/)
+  for (const name of ['评测总览', '逐题验收', '阶段对比', '角色对比', '工具对比']) {
+    assert.ok(section(name).all('span').every(el => !/swe-(change|delta|up|down|usage-bar)/.test(el.attributes.get('class') ?? '')), name)
+    assert.doesNotMatch(section(name).textContent, /持平|个百分点/)
+  }
+})
 
 test('阶段固定十行，切换核心和全部指标时保留组合用量与全程合计', async t => {
   const { section, fire } = await mountComparison(t, [item])

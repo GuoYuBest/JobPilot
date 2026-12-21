@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { BookOpen, ChevronDown } from 'lucide-react'
 import { duration, formatCount, roles } from './labels'
 import { ragTotals, type RagAssist, type RagEntry } from './swe-rag'
-import { outcomeLabels, type Outcome, type SweReport } from './swe-report'
+import { hasLearning, outcomeLabels, type Outcome, type SweReport } from './swe-report'
 
 function status(assist?: RagAssist) {
   if (!assist) return '未记录或缺少归档'
@@ -52,7 +52,7 @@ function CaseRows({ id, title, result }: { id: string; title: string; result: Ou
     <tr>
       <th scope="row">{assist?.version ? <button type="button" className="swe-stage-toggle"
         aria-expanded={open} onClick={() => setOpen(!open)}><ChevronDown size={14} />{id}</button> : id}</th>
-      <td>{status(assist)}</td>
+      <td>{result.rag_learning && <><span className="swe-result">学习实验</span> </>}{status(assist)}</td>
       {assist?.status === 'recorded' ? <Metrics entries={assist.entries} />
         : <td className="swe-empty" colSpan={7}>—</td>}
       <td><span className={'swe-result ' + result.status}>{outcomeLabels[result.status]}</span></td>
@@ -67,17 +67,26 @@ function CaseRows({ id, title, result }: { id: string; title: string; result: Ou
 export function SweRag({ report }: { report?: SweReport }) {
   const cases = report?.cases.flatMap(row => row.platform ? [{ id: row.id, title: row.title, result: row.platform }] : []) ?? []
   const gp = cases[0]?.result.gp
+  const learning = hasLearning(report?.cases)
   const recorded = cases.filter(row => row.result.rag_assist?.status === 'recorded')
-  const entries = recorded.flatMap(row => row.result.rag_assist!.entries)
+  const groups = learning ? [
+    ['学习实验小计', recorded.filter(row => row.result.rag_learning)],
+    ['普通组小计', recorded.filter(row => !row.result.rag_learning)],
+  ] as const : [['本轮合计', recorded]] as const
   const passed = recorded.filter(({ result }) => result.status === 'resolved'
     && result.rag_assist!.entries.some(entry => entry.adoption === 'used'))
   return <section id="swe-rag" className="panel swe-canvas swe-stages swe-rag" aria-label="RAG 辅助">
     <div className="row">
       <h2><BookOpen size={17} />RAG 辅助</h2>
+      {learning && <b className="swe-result">RAG 学习实验</b>}
       {!gp && cases.length > 0 && <span className="counter">工作台 · 有计量 {recorded.length} / {cases.length} 题</span>}
-      {passed.length > 0 && <span className="swe-down">明确采纳且整题通过　{passed.map(row => row.id).join('、')}</span>}
-      {!gp && <span className="swe-caption">仅 JP 工作台实际策略 · 显式开启 <code>--rag</code></span>}
+      {passed.length > 0 && <span className={learning ? 'swe-cost' : 'swe-down'}>明确采纳且整题通过　{passed.map(row => row.id).join('、')}</span>}
+      {!gp && <span className="swe-caption">仅 JP 工作台实际策略 · <code>{learning ? '--rag --rag-learning' : '--rag'}</code></span>}
     </div>
+    {learning && <div className="swe-notes">
+      学习实验题号　{cases.filter(row => row.result.rag_learning).map(row => row.id).join('、')}。
+      计量缺失不改变实验分组。检索命中、资料送达、角色自报采纳和同类错误是否复发需分别核实，整题通过不能证明错误未复发。
+    </div>}
     {gp ? <div className="swe-notes">GP 专用轮次不参与 RAG 辅助统计。</div>
       : !cases.length ? <div className="swe-notes">暂无工作台作答记录。</div>
       : !cases.some(row => row.result.rag_assist?.version) ? <div className="swe-notes">
@@ -91,12 +100,13 @@ export function SweRag({ report }: { report?: SweReport }) {
             <th>检索失败</th><th>检索耗时</th><th>注入估算 Token</th><th>整题验收</th>
           </tr></thead>
           {cases.map(row => <CaseRows key={row.id} {...row} />)}
-          {!!recorded.length && <tfoot><tr>
-            <th scope="row">本轮合计</th><td>{recorded.length} 题</td><Metrics entries={entries} /><td>—</td>
-          </tr></tfoot>}
+          {!!recorded.length && <tfoot>{groups.map(([label, rows]) => rows.length > 0 && <tr key={label}>
+            <th scope="row">{label}</th><td>{rows.length} 题</td>
+            <Metrics entries={rows.flatMap(row => row.result.rag_assist!.entries)} /><td>—</td>
+          </tr>)}</tfoot>}
         </table></div>
         <div className="swe-notes">
-          展开题号查看冻结工程经验的版本与调用顺序。仅汇总有计量的题目。注入估算只计确认送达的资料，不重复计入总 Token。
+          展开题号查看知识版本与调用顺序。仅汇总有计量的题目。注入估算只计确认送达的资料，不重复计入总 Token。
           采纳由开发角色自报，整题验收独立判定，无法据此推断因果。
         </div>
       </>}

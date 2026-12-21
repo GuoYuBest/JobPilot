@@ -45,6 +45,9 @@ test('GP 角色、用量、工具和辅助标识与回执对齐，缺失保持�
   ] } })
   assert.ok(validSnapshot({ report }) && validSnapshot({ report: direct }))
   assert.equal(validSnapshot({ report: { ...report, cases: [{ ...item, platform: {
+    ...item.platform, rag_learning: true,
+  } }] } }), false)
+  assert.equal(validSnapshot({ report: { ...report, cases: [{ ...item, platform: {
     ...item.platform, rag_assist: { status: 'off', version: null, entries: [] },
   } }] } }), false)
   assert.ok(check({ phases: [], actions: null }))

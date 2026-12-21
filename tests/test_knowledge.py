@@ -50,7 +50,7 @@ class _Local(Embeddings):
 def model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Local:
     local = _Local()
     monkeypatch.setattr(search, "_encoder", lambda: local)
-    monkeypatch.setattr(issue_store, "issue_path", lambda: tmp_path / "issues.db")
+    monkeypatch.setattr(issue_store, "issue_path", lambda: tmp_path / "issues.sqlite3")
     return local
 
 

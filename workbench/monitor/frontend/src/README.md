@@ -1,5 +1,9 @@
 # 监测页面源码
 
+[知识接口](knowledge-api.ts)用现有来源映射识别 `procedure`，供[知识库与试搜](KnowledgePanel.tsx)展示「自动提炼」及来源筛选。分类和验证依据由后端提供，页面不根据标题或关键词推断。见[知识回归](knowledge.test.ts)。
+
+[代码评测](SwePanel.tsx)按 JP 工作台作答的 `rag_learning: true` 标识独立实验，缺少请求或计量归档时仍保留。标记与 `rag_assist.status = off` 互斥。[报告校验](swe-report.ts)通过 `hasLearning` 在 `pairedCases` 阻止整轮与直连配对，阶段、工具与逐题结果复用同一判断。[Gemma 辅助](SweAssist.tsx)停用历史对照，[RAG 辅助](SweRag.tsx)按学习实验和普通组分别小计。LangChain 回调不判断评测分组，前端直接读取已有历史接口，不运行模型。见[轮次回归](swe-report.test.ts)、[计量缺失](swe-tools.test.ts)与 [GP 隔离](swe-gp.test.ts)。
+
 [知识页面](KnowledgePanel.tsx)与[样式](knowledge.css)按需加载。[知识接口](knowledge-api.ts)复用同源 `request`、`validText`、`count` 和 `isObject`，分别校验 `GET /api/knowledge` 的目录与开发统计、`POST /api/rag/search` 的命中项和分数。仅向检索接口发送去除首尾空白的单行问题，由[服务端](../../backend/knowledge_api.py)做最终校验。来源、正文与验证依据只按纯文本显示。沿用 `useTaskRead` 的取消与过期保护，仅这两个页面将超时设为 45 秒以等待本地模型首次加载，不轮询或自动重发。见[接口和交互回归](knowledge.test.ts)。
 
 已核对 LangChain Core 1.9.5 的 `BaseRetriever`、`BaseLoader`、`BaseDocumentTransformer`、`ChatPromptTemplate`、`BaseChatModel`、`Runnable.with_listeners` 与 LangSmith `Run.latency`，以及 `HTMLHeaderTextSplitter`、`RecursiveCharacterTextSplitter`、`ChatOllama` 和 `QdrantVectorStore`。这些 Python 接口不负责浏览器的目录筛选、导航或证据展示。检索与排序保留在服务端，前端复用 React 和现有图标，不新增依赖。

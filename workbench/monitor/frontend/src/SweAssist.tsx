@@ -3,7 +3,7 @@ import { ratio } from './evaluation'
 import { skipGroups } from './gemma-skips'
 import { duration, formatCount } from './labels'
 import { assistStages, netSavings, type AssistStage, type AssistUsage, type GemmaAssist, type TokenComparison } from './swe-assist'
-import type { SweReport } from './swe-report'
+import { hasLearning, type SweReport } from './swe-report'
 
 function status(assist?: GemmaAssist) {
   if (!assist) return '缺少辅助归档'
@@ -120,7 +120,7 @@ function CaseRows({ id, assist }: { id: string; assist?: GemmaAssist }) {
 export function SweAssist({ report }: { report?: SweReport }) {
   const cases = report?.cases.filter(c => c.platform) ?? []
   const gp = cases[0]?.platform?.gp
-  const comparison = cases.find(c => c.id === 'JP-001')?.platform?.gemma_assist?.comparison
+  const comparison = !hasLearning(cases) && cases.find(c => c.id === 'JP-001')?.platform?.gemma_assist?.comparison
   const samples = cases.map(c => c.platform?.gemma_assist?.usage).filter((u): u is AssistUsage => !!u)
   const measured = samples.filter(u => u.measured)
   const total = measured.reduce<number | null>((sum, u) => {

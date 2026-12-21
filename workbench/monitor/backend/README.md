@@ -126,6 +126,8 @@ POST `/api/cases/review` 限 32 KiB，按[严格契约](../../capture/cases.py)�
 
 ## 代码评测报告
 
+JP 工作台结果中的可选 `rag_learning: true` 标识单列的学习实验。它随原报告保存，即使辅助归档缺失，页面仍隔离该轮次。直连和 GP 不接受此标记。辅助归档与标记不符时不补入，学习实验不匹配普通 Gemma 基线。知识库与试搜的 `origin` 另支持 `procedure`，只提供[通用方法及请求数](../../knowledge/README.md#从错误自动提炼)。
+
 最新报告与历史接口仅在读取时由[宿主](swe_api.py)为匹配的 JP 工作台结果补入可选 `rag_assist`。原始报告不可自报该字段。缺失表示无可核对的归档，`off` 表示关闭，`unavailable` 表示记录无法核实，`recorded` 的 entries 按开发调用顺序列出至多 64 项，可为空。版本、条目编号、标题、角色、阶段、结果、检索毫秒、确认送达估算 Token 和采纳声明来自[冻结版本与计量](../../evaluation/README.md#jp-评测的-rag-辅助)，不返回提示、调用编号或模型回复。
 
 ### Gemma 独占定位的 Token 收益

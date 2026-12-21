@@ -120,6 +120,9 @@ class DesktopEvidence(_Input):
 class DesktopError(_Input):
     stage: Literal["development", "test", "review", "delivery"]
     message: _Text
+    category: Literal["python_check", "batch_read"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("message")
     @classmethod

@@ -13,6 +13,7 @@ from test_swe_api import benefit_pair as benefit_pair
 
 from workbench.agents import Role
 from workbench.evaluation import swe_eval, swe_trial
+from workbench.evaluation.swe_archive import read_trial_receipt
 from workbench.evaluation.swe_dataset import TASKS
 from workbench.evaluation.trial_metrics import RoleMetrics, TrialMetrics
 from workbench.knowledge import trial
@@ -28,7 +29,30 @@ from workbench.monitor.backend.swe_api import (
 )
 
 
-def test_rag_attempt_isolated(cli: Mock, tmp_path: Path) -> None:
+def test_learning_forbidden_on_continuation(tmp_path: Path) -> None:
+    first = swe_trial.TrialReceipt(
+        status="blocked",
+        elapsed_ms=1,
+        input_tokens=None,
+        output_tokens=None,
+        fixed=None,
+        retained=None,
+        reason="等待授权",
+        request_id="a" * 32,
+    )
+    (tmp_path / "receipt.json").write_text(first.model_dump_json(), encoding="utf8")
+    path = tmp_path / "continuation" / "receipt.json"
+    path.parent.mkdir()
+    path.write_text(first.model_dump_json(), encoding="utf8")
+    assert read_trial_receipt(tmp_path, "platform")[1].elapsed_ms == 2
+    first.rag_learning = True
+    path.write_text(first.model_dump_json(), encoding="utf8")
+    with pytest.raises(ValueError, match="继续回执"):
+        read_trial_receipt(tmp_path, "platform")
+
+
+@pytest.mark.parametrize("learning", [False, True])
+def test_rag_attempt_isolated(cli: Mock, tmp_path: Path, learning: bool) -> None:
     task = TASKS[0]
     dest = tmp_path / "swe-offline" / "JP-001-platform"
     dest.parent.mkdir()
@@ -37,13 +61,14 @@ def test_rag_attempt_isolated(cli: Mock, tmp_path: Path) -> None:
         dev._decision("execution", Role.BACKEND_DEVELOPER),
         json.dumps(dev._DOCUMENT),
         dev._development_plan(dev._BACKEND_TASK),
-        dev._completed("完成 [RAG-K01-used]"),
+        dev._completed("完成 [RAG-K11-used]" if learning else "完成 [RAG-K01-used]"),
         dev._PASSED,
         dev._AUDIT,
     )
     base = "a" * 40
     with (
         patch.object(swe_trial, "base_commit", return_value=base),
+        patch.object(swe_trial, "freeze_methods", return_value=["K11"]) as freeze,
         patch.object(
             swe_trial,
             "prepare",
@@ -57,18 +82,34 @@ def test_rag_attempt_isolated(cli: Mock, tmp_path: Path) -> None:
         patch("workbench.knowledge.search.timed_read") as daily,
     ):
         outcome = swe_trial.attempt(
-            task, base, "gpt-test", "platform", dest, runtime_policy=True, rag=True
+            task,
+            base,
+            "gpt-test",
+            "platform",
+            dest,
+            runtime_policy=True,
+            rag=True,
+            rag_learning=learning,
         )
     prompts = [call.kwargs["prompt"].decode() for call in driver.call_args_list]
     assert ["评测工程经验" in p for p in prompts] == [False, False, False, True, False, False]
     assert all("[RAG-" not in p for p in prompts[4:])
     assert outcome.request_id and (dest / "candidate.patch").exists()
     metrics = TrialMetrics.load(dest.parent, task.id, outcome.request_id)
-    assert metrics and metrics.conditions.rag == trial.VERSION
+    assert metrics and metrics.conditions.rag == trial.knowledge_version(
+        ["K11"] if learning else None
+    )
+    assert outcome.rag_learning == learning and freeze.call_count == int(learning)
     usage = metrics.rag_assist(base, task.reference)
     assert usage and usage.status == "recorded"
     (entry,) = usage.entries
-    assert entry.adoption == "used" and entry.tokens and entry.title == "数据兼容与校验"
+    assert entry.adoption == "used" and entry.tokens
+    assert entry.lesson == ("K11" if learning else "K01")
+    if learning:
+        assert "先核对首个失败步骤" in prompts[3]
+        assert "数据兼容与校验" not in prompts[3]
+    else:
+        assert entry.title == "数据兼容与校验"
     assert task.requirement not in metrics.model_dump_json()
     assert metrics.rag_assist("b" * 40, task.reference) != usage
     assert not trial.trial_reference("backend_developer", "task")

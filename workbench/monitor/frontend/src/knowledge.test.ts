@@ -9,9 +9,13 @@ const entry = {
   source: 'workbench/demo.md', revision: '123abcf', evidence: '核验依据示例', limits: '仅在演示环境适用',
 }
 const hit = { ...entry, score: 0.85, keyword: 0.9, semantic: -0.1 }
+const procedure = {
+  ...entry, id: 'e'.repeat(32), origin: 'procedure', title: '通用排查', text: '核对接口边界',
+  source: 'K11 · 日常 1 个请求 · 隔离实验 2 个请求',
+}
 const stats = { queries: 8, matched: 6, provided: 5, adopted: 2, helpful: 1, unhelpful: 1, completed: 2, failed: 1 }
 const library = {
-  items: [entry, { ...entry, id: 'c'.repeat(32), origin: 'repair', title: '模拟修复', text: '修复演示' }],
+  items: [entry, { ...entry, id: 'c'.repeat(32), origin: 'repair', title: '模拟修复', text: '修复演示' }, procedure],
   skipped: 2, mode: 'hybrid', stats,
 }
 const results = { items: [hit], mode: 'hybrid', skipped: 0 }
@@ -73,6 +77,10 @@ test('知识库按来源和正文就地筛选，明确统计口径、来源版�
   assert.equal(main().all('img').length, 0)
   await fire(main().all('button').find(b => b.textContent.includes('模拟修复'))!)
   assert.match(main().one('article').textContent, /修复演示/)
+  assert.equal(main().one('option', '自动提炼').attributes.get('value'), 'procedure')
+  await fill('procedure', 'select')
+  assert.match(main().textContent, /知识条目 · 1 条.*自动提炼.*通用排查/)
+  assert.match(main().one('article').textContent, /已独立验证.*核对接口边界.*K11 · 日常 1 个请求/)
   await fill('guide', 'select')
   assert.match(main().textContent, /知识条目 · 1 条.*模拟指南/)
   await fill('修复演示', 'input')
@@ -100,7 +108,7 @@ test('试搜仅手动提交单行查询，展示降级、无命中和拒绝，�
     if (path !== '/api/rag/search') return Response.json([])
     requests.push(init)
     if (requests.length === 1) return late
-    if (requests.length === 2) return Response.json(results)
+    if (requests.length === 2) return Response.json({ ...results, items: [{ ...hit, ...procedure }] })
     if (requests.length === 3) return Response.json({ ...results, mode: 'keyword', items: [{ ...hit, semantic: null }] })
     if (requests.length === 4) return Response.json({ ...results, items: [] })
     return Response.json({ detail: '内部错误示例' }, { status: requests.length === 5 ? 422 : 503 })
@@ -124,6 +132,7 @@ test('试搜仅手动提交单行查询，展示降级、无命中和拒绝，�
   await click('检索')
   await act(async () => resolve(Response.json({ ...results, items: [] })))
   assert.match(main().textContent, /检索命中 · 1 条.*综合 0.850.*关键词 0.900.*语义 -0.100/)
+  assert.match(main().one('article').textContent, /通用排查.*不含评测题面或答案.*自动提炼 · K11/)
   await click('检索')
   assert.match(main().textContent, /已降级 · 仅关键词检索.*语义 未计分/)
   await click('检索')

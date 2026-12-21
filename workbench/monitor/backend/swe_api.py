@@ -327,6 +327,7 @@ class GemmaAssist(_Record):
 
 
 class Outcome(_Record):
+    rag_learning: bool = Field(default=False, exclude_if=lambda value: not value)
     status: Literal["resolved", "unresolved", "error", "blocked"]
     elapsed_ms: _Count
     input_tokens: _Count | None
@@ -482,6 +483,8 @@ class SweCase(_Record):
                 continue
             if is_gp != (result.gp is not None):
                 raise ValueError("GP 题号与作答明细不符")
+            if result.rag_learning and (is_direct or not re.fullmatch(r"JP-[0-9]{3}", self.id)):
+                raise ValueError("学习实验仅限 JP 工作台")
             if result.gp:
                 result.gp.check_side(self.id, is_direct)
                 if (is_direct and result.request_id is not None) or (
@@ -684,6 +687,8 @@ def _load_trials(reports: Iterable[SweReport], root: Path) -> Iterator[_Trial]:
                 continue
             if record is None or (case.id in runtime) != (record.conditions.policy == "runtime"):
                 continue
+            if side.rag_learning != bool(record.conditions.rag_methods):
+                continue
             yield _Trial(report, case, side, record)
 
 
@@ -806,7 +811,9 @@ def attach_assistance(reports: Iterable[SweReport], root: Path) -> None:
             usage=record.gemma_usage,
             comparison=(
                 _compare_tokens(trial, trials)
-                if record.case == "JP-001" and record.conditions.mode == "gemma_only"
+                if not trial.side.rag_learning
+                and record.case == "JP-001"
+                and record.conditions.mode == "gemma_only"
                 else None
             ),
         )

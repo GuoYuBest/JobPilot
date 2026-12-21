@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
@@ -13,7 +14,10 @@ from pydantic import BaseModel, ConfigDict
 
 from backend.config import get_development_settings
 from workbench.capture import cases, sample_store
-from workbench.capture.desktop_source import check_text
+from workbench.capture.candidate_sources import _row
+from workbench.capture.desktop_source import DesktopError, check_text
+
+from . import procedures
 
 ROOT = Path(__file__).resolve().parents[2]
 _GUIDE = Path(__file__).with_name("lessons.md")
@@ -62,7 +66,7 @@ class Entry(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     id: str
     version: str
-    origin: Literal["guide", "case", "repair"]
+    origin: Literal["guide", "case", "repair", "procedure"]
     title: str
     text: str
     source: str
@@ -76,7 +80,7 @@ class Entry(BaseModel):
 
 
 def _entry(
-    origin: Literal["guide", "case", "repair"],
+    origin: Literal["guide", "case", "repair", "procedure"],
     key: str,
     version: str,
     title: str,
@@ -174,15 +178,53 @@ def _repairs(request: str, version: str, delivery: dict[str, object]) -> Iterato
                     yield None
 
 
+def _categories(snapshot: sample_store.ReviewSource) -> set[str]:
+    # 仅在 _load_case 已核实整组来源后调用。不解释模型、日志或桌面自述文本。
+    keys = set[str]()
+    for run in snapshot.runs:
+        meta = _row(run.metadata)
+        outcome = _row(run.outcome or "{}")
+        if meta["source"] in ("desktop_report", "desktop"):
+            data = meta if meta["source"] == "desktop_report" else outcome
+            for error in data.get("errors", []):
+                category = DesktopError.model_validate(error).category
+                keys.update(m.key for m in procedures.METHODS if m.name == category)
+        else:
+            incidents = outcome.get("incidents")
+            if not incidents or incidents["gap"]:
+                return set()
+            for row in incidents["events"]:
+                if not row.get("agent_call_id"):
+                    continue
+                key = procedures.classify(
+                    row["event"],
+                    row.get("role"),
+                    row.get("tool_name") or row.get("tool"),
+                    row.get("failure_reason"),
+                )
+                if key:
+                    keys.add(key)
+    return keys
+
+
 def _daily(
-    store: sample_store.SampleStore, snapshot: sample_store.ReviewSource, days: int
+    store: sample_store.SampleStore,
+    snapshot: sample_store.ReviewSource,
+    days: int,
+    counts: Counter[str],
 ) -> Iterator[Entry | None]:
-    last = json.loads(snapshot.runs[-1].outcome or "{}")
-    if not isinstance(last, dict):
-        raise ValueError("结果无效")
+    last = _row(snapshot.runs[-1].outcome or "{}")
     confirmed = last.get("status") == "delivery_confirmed"
+    # 不为导入规则触发旧日志回查、创建归档或读取未完成任务。
     if not snapshot.case_review and not confirmed:
-        return
+        status = last.get("status")
+        if status in ("error", "routed"):
+            if not _row(snapshot.runs[0].outcome or "{}").get("incidents"):
+                return
+        elif status != "desktop_reported" and not (
+            status == "desktop_completed" and last.get("errors")
+        ):
+            return
     case = cases._load_case(store, snapshot, days)
     if not case:
         return
@@ -206,28 +248,50 @@ def _daily(
                 d.limits,
             )
         return
+    if not any(e.event == "capture.gap" for e in case.events):
+        counts.update(_categories(snapshot))
     if confirmed and meta["version"] == 2 and isinstance(last.get("delivery"), dict):
         yield from _repairs(request, case.version, last["delivery"])
+
+
+def _procedures(daily: Counter[str], experiments: Counter[str]) -> Iterator[Entry]:
+    for method in procedures.METHODS:
+        local, trials = daily[method.key], experiments[method.key]
+        if local or trials:
+            version = digest(method.key, method.body, method.tags, method.verification)
+            yield _entry(
+                "procedure",
+                method.key,
+                version,
+                method.title,
+                method.body,
+                f"{method.key} · 日常 {local} 个请求 · 隔离实验 {trials} 个请求",
+                version[:16],
+                method.verification,
+                "按错误类别自动汇总，仅为通用排查方法，未认定各次根因或修复效果。",
+            )
 
 
 def catalog() -> tuple[list[Entry], int]:
     entries, skipped = _guides()
     settings = get_development_settings().capture
-    if (
-        settings.enabled
-        and any(settings.stages.model_dump().values())
-        and sample_store._get_sample_path().exists()
-    ):
+    enabled = settings.enabled and any(settings.stages.model_dump().values())
+    daily: Counter[str] = Counter()
+    if enabled and sample_store._get_sample_path().exists():
         with sample_store.open_samples() as store:
             for snapshot in store.review_sources(settings.retention_days):
                 try:
-                    for item in list(_daily(store, snapshot, settings.retention_days)):
+                    for item in list(_daily(store, snapshot, settings.retention_days, daily)):
                         if item is None:
                             skipped += 1
                         else:
                             entries.append(item)
                 except (ValueError, LookupError, TypeError, OverflowError, RecursionError):
                     skipped += 1
+    if enabled:
+        experiments, invalid = procedures.evaluation_counts()
+        skipped += invalid
+        entries.extend(_procedures(daily, experiments))
     unique: dict[str, Entry] = {}
     for entry in entries:
         key = re.sub(r"\s+", "", entry.passage).casefold()

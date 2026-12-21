@@ -249,8 +249,13 @@ def main() -> None:
     parser.add_argument(
         "--rag", action="store_true", help="新 JP 工作台实际策略作答检索冻结工程经验"
     )
+    parser.add_argument(
+        "--rag-learning", action="store_true", help="配合 --rag 运行独立的通用错误经验实验"
+    )
     parser.add_argument("--resume-access", metavar=("REQUEST_ID", "REVISION"), nargs=2)
     args = parser.parse_args()
+    if args.rag_learning and not args.rag:
+        parser.error("--rag-learning 仅在显式 --rag 实验启用")
     if args.rag and (
         not args.runtime_policy or not args.case or not args.execute or args.fork or args.warm_fork
     ):
@@ -322,6 +327,8 @@ def main() -> None:
             modes["runtime_policy"] = True
         if args.rag:
             modes["rag"] = True
+        if args.rag_learning:
+            modes["rag_learning"] = True
         if args.gemma_only:
             modes["gemma_only"] = True
         if args.force_gemma:

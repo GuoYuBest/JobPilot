@@ -42,6 +42,7 @@ function RecordsPanel({ data, search = false }: { data: Records; search?: boolea
       </div>
       <article key={selected.id} aria-label="知识详情">
         <h2>{selected.title}</h2>
+        {selected.origin === 'procedure' && <p>由错误分类激活的通用排查方法，已独立验证，不含评测题面或答案。</p>}
         {isHit(selected) && <div className="knowledge-score">
           <strong>综合 {selected.score.toFixed(3)}</strong>
           <span>关键词 {selected.keyword.toFixed(3)}</span>
@@ -70,7 +71,7 @@ function Library() {
     <div className="row">
       <div>
         <h1>知识库</h1>
-        <p>查看开发时可引用的项目指南、核验案例和修复记录。</p>
+        <p>查看项目指南、核验案例、修复记录和自动提炼的排查方法。</p>
       </div>
       <a href="#rag">试用 RAG 检索<ArrowRight size={15} /></a>
       <button className="outline" disabled={loading} onClick={refresh}><RefreshCw size={15} />刷新知识库</button>

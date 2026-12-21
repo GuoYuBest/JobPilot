@@ -16,6 +16,7 @@ export type Outcome = {
   gp?: GpData
   gemma_assist?: GemmaAssist
   rag_assist?: RagAssist
+  rag_learning?: true
   stages?: Stage[] | null
   tool_counts?: ToolCounts | null
   tool_trace?: ToolTurn[] | null
@@ -60,8 +61,12 @@ function validOutcome(value: unknown, gp: string | null, id: string, red: number
     || (input_tokens !== null && !count(input_tokens)) || (output_tokens !== null && !count(output_tokens))
     || (fixed !== null && (!count(fixed) || fixed > red))
     || (retained !== null && (!count(retained) || retained > green))) return false
-  if (value.rag_assist !== undefined && (gp || side !== 'platform' || !request_id
-    || !/^JP-[0-9]{3}$/.test(id) || !validRag(value.rag_assist))) return false
+  if (value.rag_assist !== undefined || value.rag_learning !== undefined) {
+    if (gp || side !== 'platform' || !/^JP-[0-9]{3}$/.test(id)) return false
+    if (value.rag_learning !== undefined && value.rag_learning !== true) return false
+    if (value.rag_assist !== undefined && (!request_id || !validRag(value.rag_assist)
+      || (value.rag_learning && value.rag_assist.status === 'off'))) return false
+  }
   if (value.gemma_assist !== undefined) {
     if (gp || side !== 'platform' || !request_id || !validAssist(value.gemma_assist)) return false
     const comparison = value.gemma_assist.comparison
@@ -129,7 +134,13 @@ export function isJudged(row: Outcome | null | undefined): row is Outcome {
   return row?.status === 'resolved' || row?.status === 'unresolved'
 }
 
+export function hasLearning(cases?: SweCase[]) {
+  return cases?.some(item => item.platform?.rag_learning) ?? false
+}
+
 export function pairedCases(cases: SweCase[]) {
+  // 实验标记独立于计量归档。即使只标了一题，整轮也不与直连计算差值。
+  if (hasLearning(cases)) return []
   return cases.filter((item): item is SweCase & { direct: Outcome; platform: Outcome } =>
     isJudged(item.direct) && isJudged(item.platform) && !item.platform.gp?.assisted)
 }

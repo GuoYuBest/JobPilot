@@ -29,6 +29,8 @@ v3 来源 `desktop` 独立于工作台 v2，禁止恢复或混合批次。实际
 
 ## 错误案例
 
+主 Codex 在日常 `finish` 或 `report` 的每条错误中，若有明确工具证据，自动附上可选 `category`。Python 检查或测试未通过用 `python_check`，批量读取参数无效用 `batch_read`。其他情况省略，不根据报错猜测。仅用于[触发已核验的通用排查方法](../knowledge/README.md#从错误自动提炼)，不把错误原文作为知识，不改变训练与评测隔离。
+
 - 本项目的 Codex 和工作台实际错误均自动记入错误案例库，包含中途修复的失败，无需用户提醒或处理。工作台日志、代码评测以及桌面采集命令已自动记录的错误不重复报。其余错误由桌面主 Codex 负责，包括工具、独立测试、审查及子 Agent 返回的失败。合规日常开发用同一次 `finish` 的 `errors` 附带脱敏现象，未开旁路且符合条件用 `report` 一次。
 - 没有可靠收尾渠道时（含未改代码或旁路失败），主 Codex 发现错误就按类别执行一次 `uv run --locked python -X utf8 -m workbench.capture.desktop incident --kind <tool|test|review|execution|timeout|delivery|capture>`。只记已发生的错误，不记预期拒绝或模拟故障，不抄原文、不推断根因。遵守本机开关和评测隔离，子 Agent 不自行上报。失败或结果不明时核对并说明缺口，不重报、不重启采集。
 

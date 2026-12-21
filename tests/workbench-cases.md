@@ -12,6 +12,8 @@
 
 [JP 评测经验](test_swe_rag.py)用模拟回执检查开发角色隔离、最终送达和采纳匹配、策略限制、跨轮归档与异常降级。桌面端切换工作台轮次后检查「RAG 辅助」的汇总和逐题展开，缺失与零次数须分开，左侧切换不影响右侧记录。
 
+[错误类别与通用方法](test_procedures.py)在临时库验证触发、去重、撤销、隔离及缺失证据。学习实验缺失归档时仍须展示实验标记，不得恢复常规比较。结合[失败定位](test_check_tools.py)、[修补复验](test_execution_evidence.py)和[批量读取](test_swe_driver.py)验证对应工具约束。
+
 [Gemma 候选审核](../workbench/capture/README.md#训练候选审核)仅用模拟响应与临时库联测。
 
 [错误案例](test_error_cases.py)复用上述模拟入口验证采集收尾和后端审核边界。[前端交互测试](../workbench/monitor/frontend/src/error-cases.test.ts)核对错误记录的只读展示与筛选。

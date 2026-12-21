@@ -176,6 +176,7 @@
 .swe-grid details[open] svg { transform: rotate(180deg); }
 .swe-grid code, .swe-cost { color: var(--sub); font-size: 12px; }
 .swe-result { padding: 3px 8px; border-radius: 5px; color: var(--amber); background: var(--amber-bg); }
+.swe-picker select.swe-learning { color: var(--amber); border-color: var(--amber); font-weight: 600; }
 .swe-result.resolved { color: var(--green); background: var(--green-bg); }
 .swe-result.unresolved { color: var(--red); background: var(--red-bg); }
 .swe-stages .swe-stage-toggle {

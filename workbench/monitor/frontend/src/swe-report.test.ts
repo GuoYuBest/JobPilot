@@ -506,6 +506,15 @@ test('RAG 仅接受有请求的 JP 工作台，校验状态、版本、命中、
   assert.equal(valid(undefined, { direct: { ...passed, rag_assist: recorded } }), false)
   assert.equal(valid(undefined, { platform: { ...passed, request_id: null, rag_assist: recorded } }), false)
   assert.equal(valid(recorded, { id: 'OTHER-001' }), false)
+  const learning = { ...passed, rag_learning: true }
+  assert.ok(valid(undefined, { platform: { ...learning, request_id: null } }))
+  assert.ok(valid(undefined, { platform: { ...learning, rag_assist: unavailable } }))
+  assert.equal(valid(undefined, { direct: learning }), false)
+  assert.equal(valid(undefined, { platform: learning, id: 'OTHER-001' }), false)
+  assert.equal(valid(undefined, { platform: { ...learning, rag_assist: off } }), false)
+  for (const rag_learning of [false, 0, null, 'yes']) {
+    assert.equal(valid(undefined, { platform: { ...passed, rag_learning } }), false)
+  }
   for (const value of [
     null, { ...recorded, status: 'off' }, { ...off, entries: [hit] }, { ...unavailable, entries: [miss] },
     { ...recorded, version: null }, { ...recorded, version: 'Z'.repeat(64) }, { ...recorded, entries: Array(65).fill(hit) },
@@ -577,6 +586,42 @@ test('RAG 辅助按右侧轮次和逐题展示，保留未知计量并区分采�
   await choose('右侧', 'active')
   assert.doesNotMatch(text(), /示例知识/)
   assert.equal(reads, 1)
+})
+
+test('学习实验和冻结知识分组，切回普通轮次恢复原对照', async t => {
+  const ordinary = { ...measured, platform: {
+    ...measured.platform, rag_assist: recorded, gemma_assist: { ...measuredAssist, comparison },
+  } }
+  const learning = { ...measured, id: 'JP-005', platform: {
+    ...measured.platform, rag_learning: true as const, request_id: 'f'.repeat(32),
+    rag_assist: { ...recorded, entries: [{ ...hit, lesson: 'K11', title: '模拟通用排查' }] },
+  } }
+  const reports = [
+    { ...report, id: 'experiment', cases: [ordinary, learning] },
+    { ...report, id: 'baseline', cases: [ordinary] },
+  ]
+  assert.equal(pairedCases(reports[0].cases).length, 0)
+  assert.equal(stageComparison(reports[0].cases).overall.comparable, false)
+  t.mock.method(globalThis, 'fetch', async (path: string) =>
+    Response.json(path === '/api/tasks' ? [] : { reports, skipped: 0 }))
+  const { page, browser, fire, refresh } = await mountMonitor(t, 'fixture')
+  browser.location.hash = '#swe'
+  await refresh()
+  const { choose } = recordPickers(page, fire)
+  const rag = () => panel(page, 'RAG 辅助')
+  const picker = page.all('select').find(el => el.attributes.get('aria-label') === '右侧评测记录')!
+  assert.match(picker.attributes.get('title') ?? '', /RAG 学习实验/)
+  assert.match(panel(page, '评测总览').textContent, /RAG 学习实验题号.*JP-005.*多种策略.*不与直连/)
+  assert.doesNotMatch(panel(page, 'Gemma 辅助').textContent, /整轮 Codex 实测收益率/)
+  assert.match(rag().textContent, /RAG 学习实验.*--rag --rag-learning.*复发.*分别核实/)
+  assert.deepEqual(rag().one('tfoot').all('tr').map(el => el.one('th').textContent), ['学习实验小计', '普通组小计'])
+  assert.deepEqual(rag().one('tfoot').all('tr').map(el => el.all('td')[1].textContent), ['1', '4'])
+  await fire(rag().one('button', 'JP-005'))
+  assert.match(rag().textContent, /K11 · 模拟通用排查/)
+  await choose('右侧', 'baseline')
+  assert.doesNotMatch(rag().textContent, /学习实验|K11/)
+  assert.match(panel(page, 'Gemma 辅助').textContent, /整轮 Codex 实测收益率/)
+  assert.match(panel(page, '逐题验收').textContent, /持平/)
 })
 
 test('Gemma 辅助跟随工作台，区分实测、补读、静态、缺测与零次调用', async t => {

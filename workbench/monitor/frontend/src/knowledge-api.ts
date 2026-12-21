@@ -2,7 +2,7 @@ import { request, validText } from './json-request.ts'
 import { count } from './swe-cache.ts'
 import { isObject } from './workflow.ts'
 
-export const origins = { guide: '项目指南', case: '核验案例', repair: '修复记录' }
+export const origins = { guide: '项目指南', case: '核验案例', repair: '修复记录', procedure: '自动提炼' }
 export const metrics = {
   queries: '开发查询', matched: '命中资料', provided: '提供资料', adopted: '桌面采纳',
   helpful: '桌面反馈有用', unhelpful: '桌面反馈无用', completed: '角色回执成功', failed: '角色回执失败',

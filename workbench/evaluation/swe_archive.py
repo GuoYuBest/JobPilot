@@ -24,6 +24,8 @@ def read_trial_receipt(dest: Path, arm: Arm) -> tuple[Path, TrialReceipt]:
         return TrialReceipt.model_validate(parse_unique_json(raw.decode("utf8")))
 
     receipt = read(dest)
+    if receipt.rag_learning and not receipt.runtime_policy:
+        raise ValueError("学习实验只支持新工作台实际策略")
     if receipt.native_agents and (
         arm != "direct" or receipt.runtime_policy or (dest / "continuation").exists()
     ):
@@ -38,6 +40,7 @@ def read_trial_receipt(dest: Path, arm: Arm) -> tuple[Path, TrialReceipt]:
             arm != "platform"
             or first.runtime_policy
             or receipt.runtime_policy
+            or receipt.rag_learning
             or receipt.native_agents
             or first.status != "blocked"
             or not first.request_id
@@ -126,6 +129,8 @@ def load_sample(folder: Path, task: Task, *, receipt: TrialReceipt | None = None
         runtime = side.runtime_policy
     if runtime != bool(archive and archive.conditions.policy == "runtime"):
         raise ValueError("运行策略不匹配")
+    if side.rag_learning != bool(archive and archive.conditions.rag_methods):
+        raise ValueError("学习实验归档不匹配")
     conditions = (
         model,
         calibration.digest,

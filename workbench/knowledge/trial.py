@@ -13,6 +13,8 @@ from typing import Literal
 from langchain_core.prompts import PromptTemplate
 from pydantic import BaseModel, ConfigDict, Field
 
+from .procedures import BY_KEY
+
 # 仅整理自作答副本已有的 AGENTS.md，禁止从题目、历史作答或开发案例生成。
 _SOURCE = "a9d34cc7ee1e4f8b31cd6bb5258f1efc5070e64c"
 _LESSONS = (
@@ -51,17 +53,37 @@ VERSION = hashlib.sha256(
 ).hexdigest()
 
 
-def _retrieve(query: str) -> str | None:
+def _lessons(keys: list[str] | None) -> tuple[tuple[str, str, str, str], ...]:
+    if keys is None:
+        return _LESSONS
+    if not keys or keys != sorted(set(keys)) or not set(keys) <= BY_KEY.keys():
+        raise ValueError("学习实验经验编号不可核实")
+    return tuple((key, BY_KEY[key].title, BY_KEY[key].tags, BY_KEY[key].body) for key in keys)
+
+
+def knowledge_version(keys: list[str] | None) -> str:
+    if keys is None:
+        return VERSION
+    return hashlib.sha256(
+        json.dumps([_lessons(keys), _PROMPT.template, "procedure-top1-v1"]).encode()
+    ).hexdigest()
+
+
+def _retrieve(query: str, keys: list[str] | None = None) -> str | None:
     from workbench.retrieval.section_retriever import _extract_terms
 
     terms = _extract_terms(query, expand_context=False)
-    scores = [len(terms & _extract_terms(row[2], expand_context=False)) for row in _LESSONS]
+    lessons = _lessons(keys)
+    scores = [len(terms & _extract_terms(row[2], expand_context=False)) for row in lessons]
     best = max(scores)
-    return _LESSONS[scores.index(best)][0] if best else None
+    return lessons[scores.index(best)][0] if best else None
 
 
 def _reference(key: str) -> str:
-    _, title, _, body = next(row for row in _LESSONS if row[0] == key)
+    if key in BY_KEY:
+        title, body = BY_KEY[key].title, BY_KEY[key].body
+    else:
+        _, title, _, body = next(row for row in _LESSONS if row[0] == key)
     return _PROMPT.format(key=key, title=title, body=body)
 
 
@@ -84,6 +106,7 @@ class Trial:
     request: str | None = None
     entries: list[Observation] = field(default_factory=list)
     reliable: bool = True
+    methods: list[str] | None = None
 
 
 _trial = ContextVar[Trial | None]("jp_rag", default=None)
@@ -91,8 +114,8 @@ _current = ContextVar[Observation | None]("jp_rag_call", default=None)
 
 
 @contextmanager
-def measure_rag(query: str) -> Iterator[Trial]:
-    trial = Trial(query)
+def measure_rag(query: str, methods: list[str] | None = None) -> Iterator[Trial]:
+    trial = Trial(query, methods=methods)
     token = _trial.set(trial)
     try:
         yield trial
@@ -120,7 +143,7 @@ def track_development(request: str, call_id: str, role: str, phase: str | None) 
     trial.request = request
     started = perf_counter()
     try:
-        lesson = _retrieve(trial.query)
+        lesson = _retrieve(trial.query, trial.methods)
         outcome = "hit" if lesson else "miss"
     except Exception:
         lesson, outcome = None, "error"
@@ -188,10 +211,10 @@ class RagAssist(BaseModel):
     entries: list[RagEntry]
 
 
-def describe(entry: Observation) -> RagEntry:
+def describe(entry: Observation, methods: list[str] | None = None) -> RagEntry:
     from workbench.context.context_compression import estimate_tokens
 
-    title = next((row[1] for row in _LESSONS if row[0] == entry.lesson), None)
+    title = next((row[1] for row in _lessons(methods) if row[0] == entry.lesson), None)
     if (
         (entry.outcome == "hit") != bool(entry.lesson)
         or (entry.lesson and not title)

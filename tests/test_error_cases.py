@@ -20,10 +20,18 @@ from test_capture_retrieval import _reply
 
 from backend.config import DevelopmentLogSettings
 from backend.config.settings import CaptureSettings
+from workbench.agents import Role
 from workbench.capture import case_events, cases, sample_store
 from workbench.capture.session import alias, capture_request, development_cli
 from workbench.evaluation import issue_store
-from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
+from workbench.knowledge.sources import catalog
+from workbench.logger import (
+    agent_call_context,
+    configure_llm_logging,
+    log_event,
+    request_context,
+    shutdown_llm_logging,
+)
 from workbench.monitor.backend import monitor_api
 
 _LIST = "/api/cases"
@@ -159,6 +167,36 @@ def test_observe_and_rag(client: TestClient, path: Path) -> None:
         store.prune(30)
     with closing(sqlite3.connect(path)) as db:
         assert not db.execute("SELECT * FROM case_files").fetchall()
+
+
+def test_daily_workbench_procedure_from_structured_events(path: Path) -> None:
+    configure_llm_logging(DevelopmentLogSettings(directory=path.parent))
+    try:
+        with (
+            request_context(cli._RID),
+            development_cli(),
+            capture_request(CaptureSettings(), cli._RID, resume=False, excluded=False) as scope,
+        ):
+            assert scope
+            scope.begin(resume=False, chat=False, build="a" * 16, task="private-task")
+            log_event("request.started", "开始", entry="manual", build_id="a" * 16)
+            with agent_call_context(cli._RID, Role.BACKEND_DEVELOPER):
+                for _ in range(2):
+                    log_event(
+                        "tool.failed",
+                        "private-message",
+                        level=logging.ERROR,
+                        role=Role.BACKEND_DEVELOPER,
+                        tool="dynamic_tool_call",
+                        tool_name="verify_python",
+                        failure_reason="代码检查未通过",
+                    )
+            log_event("request.finished", "结束", status="error")
+            scope.finalize("error", None, 0)
+    finally:
+        shutdown_llm_logging()
+    (entry,) = [e for e in catalog()[0] if e.origin == "procedure"]
+    assert "日常 1 个请求" in entry.source and "private" not in entry.model_dump_json()
 
 
 @pytest.mark.parametrize("signal", ["timeout", "warning", "ordinary"])
