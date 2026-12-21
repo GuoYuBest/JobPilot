@@ -55,13 +55,16 @@ INTENT_FORMAT_SUFFIX = (
 
 _INSTRUCTIONS = """仅做软件开发意图识别，不回答或执行。以本轮原话为准，历史仅解指代。
 summary 简述目标、范围、限制和否定条件。禁止补充需求、变更清单或授予权限。
-以下每行依次为 role、capability、职责。targets 按需求顺序选必要角色，同一行配对。
+以下每行依次为 role、capability、适用范围、职责。targets 按需求顺序选必要角色，同一行配对。
 {catalog}
 
 - discussion 咨询、需求分析、方案讨论或基于已有材料只读审查。讨论不授权执行。
 - draft 代码、页面或测试用例等草案，可多角色。
-- execution 明确要求实际修改、运行测试等工具操作，不降为草案。只选实际执行者，
-  不额外添加经理或测试人员，需求整理和只读复核由宿主负责。
+- execution 明确要求实际修改、运行测试等工具操作，不降为草案。
+  execution 目标仅限：{executors}。targets 只列执行目标，不列流程步骤。
+  要求修改并测试、验收或审查时，只选所需开发角色。宿主安排需求整理、独立测试和测试通过后的只读审查。
+  例如修改页面并独测、审查，targets 仅选 frontend_developer。单独运行测试只选 test_engineer。
+  单独只读审查归 discussion。project_manager、code_reviewer 禁止列入 execution。
   optional 默认 false。仅范围明确、须经理核实实现后才能确定是否需要的开发角色填 true。
   用户指定或交付必需的角色必填 false。不得扩大授权。
 - clarify 目标不明、缺关键材料或指代不清。仅明确的历史方案可解释“就按这个做”。
@@ -73,9 +76,11 @@ summary 简述目标、范围、限制和否定条件。禁止补充需求、变
 def build_recognizer(model: BaseChatModel) -> Runnable[dict[str, Any], IntentDecision]:
     """只向识别模型提供职责摘要。优先使用模型的原生结构化输出。"""
     catalog = "\n".join(
-        f"{role.value} | {entry.capability} | {entry.description}"
+        f"{role.value} | {entry.capability} | {'可执行' if entry.can_execute else '只读'} | "
+        f"{entry.description}"
         for role, entry in ROLE_REGISTRY.items()
     )
+    executors = "、".join(role.value for role, entry in ROLE_REGISTRY.items() if entry.can_execute)
     instructions = ""
     try:
         structured = model.with_structured_output(IntentDecision)
@@ -92,7 +97,7 @@ def build_recognizer(model: BaseChatModel) -> Runnable[dict[str, Any], IntentDec
             MessagesPlaceholder("history"),
             ("human", "{text}"),
         ]
-    ).partial(catalog=catalog, format_instructions=instructions)
+    ).partial(catalog=catalog, executors=executors, format_instructions=instructions)
     return (prompt | output).with_listeners(
         on_start=log_chain_start, on_end=log_chain_end, on_error=log_chain_end
     )

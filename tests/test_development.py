@@ -1174,10 +1174,14 @@ def test_swe_shared_message_and_planning_scope(cli: Mock, chat_store: ContextSto
 
 
 @pytest.mark.parametrize(
-    "role", [Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER, Role.TEST_ENGINEER]
+    ("role", "text"),
+    [
+        (Role.BACKEND_DEVELOPER, "请按约定实现本次改动。"),
+        (Role.FRONTEND_DEVELOPER, "请修改页面导航，开发完成后独立测试，通过后只读审查。"),
+        (Role.TEST_ENGINEER, "只运行测试，不修改业务代码。"),
+    ],
 )
-def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role) -> None:
-    text = "请按约定实现本次改动。"
+def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role, text: str) -> None:
     is_development = role != Role.TEST_ENGINEER
     _set_replies(
         cli,
@@ -1193,6 +1197,13 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role)
     )
     result = run_development(text, execute=True)
     assert result.status == "routed"
+    classifier = cli.call_args_list[0].kwargs["input"].decode("utf-8")
+    assert (
+        "execution 目标仅限：backend_developer、frontend_developer、test_engineer。" in classifier
+    )
+    assert "targets 仅选 frontend_developer" in classifier
+    assert "单独运行测试只选 test_engineer" in classifier
+    assert "单独只读审查归 discussion" in classifier
     assert result.roles == ((role, Role.TEST_ENGINEER) if is_development else (role,))
     assert result.request_id and result.monitor_url == (
         f"http://127.0.0.1:8765/#request={result.request_id}"
@@ -1204,6 +1215,11 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role)
         _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write"] * 2 + ["read-only"])
         saved = get_development_task(result.request_id)
         assert saved and saved.state.review and saved.state.phase == "delivery"
+        assert [(run.role, run.phase) for run in saved.state.dispatch_runs[-3:]] == [
+            (role, "task"),
+            (Role.TEST_ENGINEER, "test"),
+            (Role.CODE_REVIEWER, "review"),
+        ]
     else:
         _assert_permissions(cli, ["read-only", "workspace-write"])
     for (args,), options in cli.call_args_list:
@@ -1491,6 +1507,9 @@ def test_reuse_checks_are_isolated_by_role_and_kept_out_of_logs(
         (Role.PROJECT_MANAGER,),
         (Role.CODE_REVIEWER,),
         (Role.FRONTEND_DEVELOPER, Role.CODE_REVIEWER),
+        (Role.FRONTEND_DEVELOPER, Role.TEST_ENGINEER, Role.CODE_REVIEWER),
+        (Role.TEST_ENGINEER, Role.CODE_REVIEWER),
+        (Role.FRONTEND_DEVELOPER, Role.PROJECT_MANAGER, Role.CODE_REVIEWER),
     ],
 )
 def test_read_only_target_blocks_entire_execution(cli: Mock, roles: tuple[Role, ...]) -> None:

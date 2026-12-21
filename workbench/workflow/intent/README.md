@@ -67,6 +67,8 @@ print(router.route("请设计一个品牌 Logo").message)
 
 ## 自动开发流程
 
+[分类提示](intent_recognition.py)复用 LangChain 的 `ChatPromptTemplate.partial`，按角色注册表的 `can_execute` 列出执行候选。开发后独测、审查属于宿主流程，分类时只选本轮所需开发角色。单独运行测试只选测试工程师，单独只读审查按讨论处理。结构化输出负责约束格式，无法核实本轮授权与角色权限。[路由](intent_router.py)仍逐项验证原始候选，混入只读角色时整单停止，不过滤后继续。开发还须核实审查员的注册、审查能力和只读属性。见[角色回归](../../../tests/test_intent_router.py)和[入口权限回归](../../../tests/test_development.py)。
+
 前端或后端执行请求始终进入编排，包括纯文本入口。`match_roles` 先验证原始候选，再按注册表补齐唯一的测试工程师，统一核对执行权限、角色模型和请求追踪。项目经理和审查员只读。[对话入口](../README.md#对话自动开发)的 `plan_execution=True` 还为单独测试请求生成计划。此参数不授予执行权。角色和模型单例中均不保存文档、任务编号或执行状态。
 
 1. [项目经理](../../agents/prompts/project_manager.py)只读生成 [RequirementAnalysis](work_plan.py)。`goal` 和 `scope` 区分目标、范围、排除项及必须保留的行为。`reverse`、`counterexample`、`conflict`、`feasibility` 记录验证依据。只有 `verdict=ready`、依据完整、[验收案例](#需求验收案例)有效且 `questions` 为空才拆分。`clarify` 或 `blocked` 必须列明问题，分别返回 `clarify` 或 `unavailable`。

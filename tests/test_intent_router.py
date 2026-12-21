@@ -1,6 +1,7 @@
 import json
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -116,7 +117,8 @@ def test_multiple_roles_run_once_in_first_seen_order(
     assert catalog.endswith(INTENT_FORMAT_SUFFIX) and catalog.count(schema) == 1
     assert INTENT_FORMAT_SUFFIX.endswith(schema)
     for role, definition in ROLE_REGISTRY.items():
-        assert role.value in catalog and definition.capability in catalog
+        scope = "可执行" if definition.can_execute else "只读"
+        assert f"{role.value} | {definition.capability} | {scope} | " in catalog
         assert definition.description in catalog and definition.prompt not in catalog
     for role, call in zip(result.roles, started.call_args_list[1:], strict=True):
         [messages] = call.args[1]
@@ -137,6 +139,13 @@ def test_multiple_roles_run_once_in_first_seen_order(
         (_decision("draft", ("frontend_developer", "backend")), "unsupported", "暂时找不到"),
         (_decision("draft", _BACKEND, ("artist", "logo")), "unsupported", "暂时找不到"),
         (_decision("draft", _BACKEND, ("backend_developer", "logo")), "unsupported", "暂时找不到"),
+        (
+            _decision(
+                "execution", _FRONTEND, ("code_reviewer", "review"), ("code_reviewer", "frontend")
+            ),
+            "unsupported",
+            "暂时找不到",
+        ),
         (_decision("clarify", question="要修改哪个页面？"), "clarify", "要修改哪个页面？"),
         (_decision("draft", _FRONTEND, question="缺少哪个页面？"), "clarify", "缺少哪个页面？"),
         (_decision("execution", _BACKEND), "unavailable", None),
@@ -158,6 +167,26 @@ def test_unmatched_or_blocked_decision_never_calls_an_agent(
         assert reply in result.message
     if status == "unsupported":
         assert not result.roles
+    assert started.call_count == 1
+
+
+@pytest.mark.parametrize("fault", ["missing", "capability", "writable"])
+def test_development_requires_registered_read_only_reviewer(
+    observed_model: tuple[FakeListChatModel, Mock], fault: str
+) -> None:
+    model, started = observed_model
+    model.responses = [_decision("execution", _FRONTEND)]
+    registry = dict(ROLE_REGISTRY)
+    reviewer = registry.pop(Role.CODE_REVIEWER)
+    if fault == "capability":
+        registry[Role.CODE_REVIEWER] = replace(reviewer, capability="testing")
+    elif fault == "writable":
+        registry[Role.CODE_REVIEWER] = replace(reviewer, can_execute=True)
+    with patch("workbench.workflow.intent.intent_router.ROLE_REGISTRY", registry):
+        result = get_router(model).route(
+            "修改页面", role_models={role: model for role in Role}, allow_execution=True
+        )
+    assert result.status == "unsupported" and not result.roles
     assert started.call_count == 1
 
 

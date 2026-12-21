@@ -77,7 +77,14 @@ def match_roles(decision: IntentDecision) -> tuple[Role, ...]:
         roles[role] = None
     if decision.intent == "execution" and DEVELOPERS.intersection(roles):
         tester = ROLE_REGISTRY.get(Role.TEST_ENGINEER)
-        if tester is None or tester.capability != "testing":
+        reviewer = ROLE_REGISTRY.get(Role.CODE_REVIEWER)
+        if (
+            tester is None
+            or tester.capability != "testing"
+            or reviewer is None
+            or reviewer.capability != "review"
+            or reviewer.can_execute
+        ):
             return ()
         roles[Role.TEST_ENGINEER] = None
     return tuple(roles)
