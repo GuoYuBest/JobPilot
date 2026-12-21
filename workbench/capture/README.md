@@ -1,6 +1,31 @@
 # Gemma 开发样本采集
 
-**默认开启 A–I 采集。新样本在本机以明文保存，不做脱敏。** 只收集本机工作台开发的待核验线索。采集不触发推理、不重试原任务、不训练或导出。桌面 Codex 直接开发没有此调用链。配置与监测台的 A–I 推理勾选相互独立。
+**候选在本机明文保存，默认保留 30 天。** 工作台 A–I 采集仅旁观已有调用，采集开关与推理开关独立。桌面 Codex 直接开发另有[旁路入口](#桌面旁路采集)，为定位任务单独调用一次本机 Gemma。均不重试原任务、不自动核验、训练或导出。
+
+## 桌面旁路采集
+
+按[项目规则](../../AGENTS.md#开发-agent-入口)由桌面主 Codex 调用[本地命令](desktop.py)。依赖主 Codex 执行规则，不安装全局钩子，不监听终端或读取聊天历史。工作台分派仍关闭。只在授权的真实工作台代码开发中使用。首次修改前若没有可靠的任务说明或可用生产源码，直接跳过。禁止为积累样本重跑任务、照录用户对话或使用评测及其衍生内容。
+
+1. 主 Codex 核实任务后、任何执行者改动前把**去除敏感信息的原始目标**和已获准查阅的文件列表交给 `start`。不要加入后来发现的答案。最多 8 个 Git 已跟踪、工具允许的工作台 Python 或监测台 TypeScript 生产文件，排除测试、题库和评测。任务和证据均为单行 1–500 字符，输入 JSON 最多 16 KiB。来源声明与文本筛查无法识别所有改写或敏感内容，存疑时不采集。
+2. [受控读取](../tools/tool_scope.py)与 [SourceIndex](../retrieval/index.py) 取当时快照，记录 HEAD 及规范化文本摘要。复用 [rank_symbols 与 build_candidate_cards](../retrieval/code_search.py) 给出最多 8 张主定义卡。收到标准错误流的 `desktop.snapshot_ready` 表明卡已固定，可继续开发。只用 [select_candidates](../models/query_features.py) 的 B 定位提示送任务和卡，不送源码全文或后续证据。配置要求开发和采集均启用、Codex 直接开发、`auto_route=false`、`project_retrieval=gemma_code`、推理与采集的 B 均开启。使用当前本机检索模型，不切换默认模型。
+3. 保留 `pending_evidence` 回执的 `run`、`request_id` 和编号对应的静态定义名。回执不返回 Gemma 选择。相同桌面线程、HEAD 与任务说明在保留期内只开一次批次，线程来自本机环境，仅作关联，不认证身份。同一次任务禁止换描述重跑。没有快照、服务或写入异常不阻断开发。无确认回执时核查本机状态，禁止自动再发。未补证、采集中断或没有实际调用的批次不可审核。
+4. 独测和只读复核后，同一主 Codex 在原线程执行一次 `finish`。按实际使用填写 `used`（从 1 开始的卡号，未使用为 `[]`），`outside` 表示使用了候选之外的材料，此时在 `development` 写明相关相对路径或符号和用途。三项说明分别记录开发结果、独立测试和审查的可核查依据。未执行或无法确认就如实说明，不粘贴日志、凭据、原始命令或完整个人信息。仅 `pending_review` 表示已进入待审。补录不延长保留期。
+
+以下是主 Codex 调用形式。变量由本次真实任务提供，不发送示例或模拟数据。
+
+```powershell
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$receipt = @{task=$goal; files=@($files); real_task=$true} | ConvertTo-Json -Compress |
+  uv run --locked python -X utf8 -m workbench.capture.desktop start | ConvertFrom-Json
+# 核对成功回执后保存编号。独测与审查后在同一线程使用原编号。
+@{run=$receipt.run; request_id=$receipt.request_id; evidence=@{
+    used=@($used); outside=$outside; development=$development; testing=$testing; review=$review
+}} | ConvertTo-Json -Depth 4 -Compress | uv run --locked python -X utf8 -m workbench.capture.desktop finish
+```
+
+v3 来源 `desktop` 独立于工作台 v2，禁止恢复或混合批次。实际使用记录由主 Codex 填写，仅为旁证。即使所有检查通过也不能推断选材正确。成功答复可保留原答或纠正，两种均需提案理由和另一人独立核验。超时无答和模型身份不明仅能查看或拒绝。通过后 `show --messages` 额外携带 `origin`、`request_id` 和 `id`，训练侧仍须按原任务和场景族隔离。
+
+[旁路联测](../../tests/test_capture_desktop.py)覆盖临时 Git 源码、模拟本机模型、跨连接补证、审核接口与失效。沿用 LangChain Core 1.9.5 的提示及消息转换、Ollama 1.2.0 集成和既有决策计量。通用文档加载、HTML 处理、切分、模型回调无法核验 Git 候选范围或跨进程补录。仅补充 [Pydantic 来源约束](desktop_source.py)和已有 [SQLite 快照事务](sample_store.py)的单次收尾。
 
 ## 入口和范围
 
@@ -33,7 +58,7 @@
 
 ## 训练候选审核
 
-[候选入口](candidates.py)只在本机按需读取日常采集库，不需要同步、扫描评测报告或运行模型。正常启用采集时，真实 CLI 日常任务完成收尾后，其中实际调用 Gemma 且保留输入的每次决策自动可查。仅跳过、缓存复用和预检未调用不生成候选。桌面 Codex 直接处理的开发不会进入这里。评测题、答案与按题改写的变体只用于诊断，核验人须排除它们。采集器不会自动判断手动粘贴内容的来源。
+[候选入口](candidates.py)只在本机按需读取日常采集库，无需同步、扫描评测报告或运行模型。工作台日常任务收尾或桌面旁路补证后，实际调用 Gemma 且保留输入的决策可查。跳过、缓存复用和预检未调用不生成候选。评测题、答案与按题改写的变体只用于诊断，核验人须排除它们。
 
 在工作台打开[知识与训练 → 训练样本](http://127.0.0.1:8765/#datasets)，按状态、环节或复盘线索筛选。点选单条后查看原文、纠正和核验。与下方 CLI 共用候选、版本和审核记录。审核人身份与真实来源由核验人负责确认，姓名字段不提供身份认证。页面不导出训练对话。
 
@@ -56,7 +81,7 @@ uv run --locked python -m workbench.capture.candidates show $id
 
 `show` 输出本机明文。请在可信终端查看，不要把原文贴到开发日志或提交到 Git。
 
-- [配对依据](candidate_sources.py)是同一请求的有效 v2 批次、决策编号及角色调用。原始输入、输出在 `source.result.messages`，其中最后的 assistant 保留原答复，包括错误 JSON 和空白。超时没有答复时可以查看或拒绝，不能补造原答或通过。候选原文与预览见 `source.candidate`，选材使用情况见 `source.uses`。
+- [配对依据](candidate_sources.py)为工作台同一请求的 v2 批次、决策编号及角色调用，或桌面 v3 单批决策与同线程补证。原始输入、输出在 `source.result.messages`，其中最后的 assistant 保留原答复，包括错误 JSON 和空白。超时没有答复时可以查看或拒绝，不能补造原答或通过。候选原文与预览见 `source.candidate`，工作台选材使用情况见 `source.uses`，桌面自报证据见 `source.feedback.desktop`。
 - 复盘时核对 `source.result.reason`、`source.feedback.receipts` 与 `corrections`。按任务和角色调用检查原开发、上一版、缺陷发现和返修。缺少相应调用时不附会原因。工具重读、角色返修和任务通过都不能自动决定 Gemma 的正确答案。
 - [审核记录](candidate_review.py)保留在 `history`。CLI 每次写入都从标准输入接收一个 UTF-8 JSON 对象。每次使用最新返回的 `version`，旧版本会被拒绝。核验人需重新打开明细核对实际提案，不能仅凭通知或摘要确认。
 
@@ -76,7 +101,7 @@ uv run --locked python -m workbench.capture.candidates show $id --messages
 ```
 
 - `passed` 须两项声明均为真，进入 `approved`。`failed` 进入 `rejected`，`unknown` 仍为 `pending`。三种结果均需说明方法和证据。待审或拒绝的候选可以重提，已通过的须先撤销。写入结果不明时先查明细，不重复提交。
-- 仅单条已通过的 `show --messages` 返回一行 JSON，保留原 system 和 user，把 assistant 换成核验过的纠正答案。审核不写训练目录、不外发、不启动训练。训练侧仍须审核来源、分组隔离、去重及样本质量。
+- 仅单条已通过的 `show --messages` 返回一行 JSON，保留原 system 和 user，assistant 使用已核验答案。审核不写训练目录、不外发、不启动训练。训练侧仍须审核来源、分组隔离、去重及样本质量。
 - 拒绝或撤销使用下列命令。原记录与理由仍可在保留期内回查。
 
 ```powershell

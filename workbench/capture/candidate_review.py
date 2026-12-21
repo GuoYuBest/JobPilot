@@ -118,6 +118,7 @@ class Review:
 
     def summary(self) -> dict[str, object]:
         return dict(
+            **({"origin": "desktop"} if self.item.metadata["source"] == "desktop" else {}),
             id=self.item.key,
             stage=self.item.candidate["stage"],
             model=self.item.candidate["model"],
@@ -134,10 +135,15 @@ class Review:
             raise ValueError("样本尚未通过")
         validate_answer(self.item, self.proposal.answer)
         return {
+            **(
+                {"origin": "desktop", "request_id": self.item.request_id, "id": self.item.key}
+                if self.item.metadata["source"] == "desktop"
+                else {}
+            ),
             "messages": [
                 *self.item.result["messages"][:2],
                 {"role": "assistant", "content": self.proposal.answer},
-            ]
+            ],
         }
 
 

@@ -33,8 +33,8 @@ function EmptySamples() {
       <path d="m82 68 4 4 8-9" fill="none" stroke="var(--card)" strokeWidth="3" />
     </svg>
     <h2>还没有可审核的样本</h2>
-    <p>工作台日常开发任务结束后，已采集并保留输入的 Gemma 调用会出现在这里。<br />
-      桌面 Codex 直接开发、跳过的调用和独立评测不计入样本。</p>
+    <p>工作台日常任务结束后，或桌面 Codex 补齐旁路采集的使用记录后，可在这里审核样本。<br />
+      跳过的调用和独立评测不计入样本。</p>
     <a href="#settings">查看 Gemma 辅助环节 <ArrowUpRight size={15} /></a>
   </div>
 }
@@ -44,7 +44,7 @@ function SampleDetail({ item, onSaving, onSaved }: {
   onSaving: (saving: boolean) => void
   onSaved: (message: string) => void
 }) {
-  const read = useCallback((signal: AbortSignal) => loadCandidate(item.id, signal), [item.id])
+  const read = useCallback((signal: AbortSignal) => loadCandidate(item, signal), [item])
   const { data, loading, failed } = useTaskRead(read, 0, item.id)
   if (loading) return <p role="status">正在读取样本原文…</p>
   if (failed || !data || data.version !== item.version) {
@@ -52,7 +52,7 @@ function SampleDetail({ item, onSaving, onSaved }: {
   }
   return <>
     <div className="sample-heading">
-      <h2>{stageName(item.stage)}{item.kind && ' · ' + kinds[item.kind]}</h2>
+      <h2>{item.origin === 'desktop' ? '桌面旁路' : '工作台'} · {stageName(item.stage)}{item.kind && ' · ' + kinds[item.kind]}</h2>
       <span className={'sample-state ' + item.state}>{states[item.state]}</span>
     </div>
     <SampleReview detail={data} onSaving={onSaving} onSaved={onSaved} />
@@ -87,7 +87,7 @@ export default function TrainingSamples() {
     <div className="sample-heading">
       <div>
         <h1>训练样本</h1>
-        <p>查看本机 Gemma 的原始答复，提交纠正并由另一人核验。审核通过后不会自动训练。</p>
+        <p>查看本机 Gemma 的原始答复，提交答案并由另一人核验。审核通过后不会自动训练。</p>
       </div>
       <button className="outline" disabled={loading || saving} onClick={() => { select(); refresh() }}>
         <RefreshCw size={15} />刷新列表
@@ -134,6 +134,7 @@ export default function TrainingSamples() {
                     <span className={'sample-state ' + item.state}>{states[item.state]}</span></span>
                   <small>{item.model} · {item.id.slice(-8)}</small>
                   <span className="sample-tags">
+                    <span>{item.origin === 'desktop' ? '桌面旁路' : '工作台'}</span>
                     {item.kind && <span>{kinds[item.kind]}</span>}
                     {item.signals.map(key => <span key={key}>{signals[key]}</span>)}
                     {item.proposed && item.state === 'pending' &&

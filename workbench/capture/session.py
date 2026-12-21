@@ -184,6 +184,32 @@ def current() -> CaptureSession | None:
 
 
 @contextmanager
+def desktop_capture(
+    settings: CaptureSettings, request_id: str, metadata: str
+) -> Iterator[CaptureSession]:
+    """桌面旁路独占一个不可恢复的批次，不借用工作台 CLI 的来源。"""
+    if not is_current_request(request_id) or _active.get() or not settings.enabled:
+        raise ValueError("旁路请求上下文不符")
+    scope = CaptureSession(settings, request_id)
+    token = _active.set(scope)
+    try:
+        store = scope.resources.enter_context(sample_store.open_samples())
+        if not store.begin(
+            alias(request_id),
+            scope.run,
+            resume=False,
+            retention_days=settings.retention_days,
+            metadata=metadata,
+        ):
+            raise ValueError("重复的旁路请求")
+        scope.store = store
+        yield scope
+    finally:
+        _active.reset(token)
+        scope.close()
+
+
+@contextmanager
 def capture_request(
     settings: CaptureSettings, request_id: str, *, resume: bool, excluded: bool
 ) -> Iterator[CaptureSession | None]:

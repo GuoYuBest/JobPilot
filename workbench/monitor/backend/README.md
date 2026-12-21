@@ -8,6 +8,8 @@
 
 ## 训练样本
 
+[桌面旁路](../../capture/README.md#桌面旁路采集)仅在 B 环节补证后出现。列表项、详情和审核回执增加 `origin="desktop"`，详情 `source.metadata.source` 为 `desktop`，`source.feedback.desktop` 返回使用编号、候选外标记与三项自报证据。工作台原契约不带这些新增字段。只有成功的桌面定位可以保留原答提案，独立核验要求不变。浏览器不能发起采集或补录。
+
 [审核接口](candidate_api.py)复用本机同源门禁、禁缓存响应、严格 JSON 请求体与线程池。注入独立日志目录时禁用。与 [CLI](../../capture/candidates.py) 共用 list_candidates、process_candidate、审核校验和写入前的来源及版本比对。LangChain 的模型和工具回调不负责任务来源、独立审核或 SQLite 事务，无需调用模型。
 
 - `GET /api/candidates` 同 CLI list，返回摘要、数量和无效请求计数。无查询参数。

@@ -18,7 +18,7 @@ function detail(item: CandidateSummary, answer: string | null = 'invalid'): Cand
   return {
     ...item, history: [],
     source: {
-      run, decision, request_id: 'mock', metadata: { request_id: 'mock' },
+      run, decision, request_id: 'mock', metadata: { request_id: 'mock', source: 'chat' },
       candidate: { event: 'candidate', stage, model, kind, decision, candidates: ['预览'], originals: ['材料正文'] },
       result: {
         event: 'result', decision, called: true, status: 'failed', reason: answer === null ? 'service' : 'json',
@@ -57,6 +57,7 @@ test('训练样本单独加载，空库与故障可区分，切出不继续请�
   assert.doesNotMatch(panel().textContent, /还没有/)
   await click('刷新列表')
   assert.match(panel().textContent, /还没有可审核/)
+  assert.match(panel().textContent, /桌面 Codex.*旁路采集.*独立评测不计入样本/s)
   await refresh()
   assert.equal(calls, 3)
   await go('#knowledge')
@@ -211,4 +212,67 @@ test('切换样本时晚到的原文和失败响应均不可写，过期版本�
   assert.match(panel().textContent, /审核记录已变化/)
   assert.ok(panel().one('button', '保存纠正').attributes.has('disabled'))
   assert.equal(writes, 1)
+})
+
+test('桌面旁路核对实际用材，保留正确空答或提交纠正均须提案依据，失败调用不预填', async t => {
+  const manual = sample('1', 'b')
+  const row: CandidateSummary = { ...sample('2', 'b'), origin: 'desktop', signals: [] }
+  const actions: ReviewAction[] = []
+  const current = detail(row, '[]')
+  const { source } = current
+  source.metadata.source = 'desktop'
+  source.result.status = 'success'
+  source.result.reason = null
+  const desktop = { used: [1], outside: true, development: '另用 demo.py', testing: '模拟测试记录', review: '模拟审查记录' }
+  source.feedback = { desktop }
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (path === '/api/candidates') return Response.json({ count: 2, invalid_requests: 0, items: [row, manual] })
+    if (path.endsWith('/detail')) return Response.json(JSON.parse(String(init.body)).id === row.id ? current : detail(manual, '[]'))
+    if (!path.endsWith('/review')) return Response.json([])
+    const { id, ...action } = JSON.parse(String(init.body))
+    assert.equal(id, row.id)
+    actions.push(action)
+    current.history.push({ current_source: true, review: action })
+    row.version = current.version = String(actions.length).repeat(64)
+    row.proposed = current.proposed = true
+    return Response.json(row)
+  })
+  const { panel, click, fire } = await open(t)
+  const list = panel().all('button').map(b => b.textContent)
+  assert.ok(list.some(label => /22222222.*桌面旁路/.test(label)))
+  assert.ok(list.some(label => /11111111.*工作台/.test(label)))
+  await click('22222222')
+  assert.match(panel().textContent, /实际使用材料.*#1 预览.*候选以外.*另用 demo.py.*模拟测试记录.*模拟审查记录/s)
+  assert.match(panel().textContent, /保留或纠正/)
+  async function enter(tag: string, i: number, value: string) {
+    const input = panel().all(tag)[i]
+    input.value = value
+    await fire(input, 'input')
+  }
+  // 模拟节点不会将 React 初始化的 defaultValue 自动同步给 value。
+  assert.equal(Reflect.get(panel().all('textarea')[0], 'defaultValue'), '[]')
+  await enter('input', 0, '甲')
+  assert.equal(panel().all('textarea')[0].value, '[]')
+  assert.ok(panel().one('button', '保存提案').attributes.has('disabled'))
+  await enter('textarea', 1, '按任务判断空答正确')
+  await click('保存提案')
+  assert.deepEqual(actions, [{ action: 'propose', version, author: '甲', reason: '按任务判断空答正确', answer: '[]' }])
+  assert.match(panel().textContent, /待核验的提案答案.*提交核验/s)
+  await click('提交答案')
+  await enter('input', 0, '甲')
+  await enter('textarea', 0, '[1]')
+  await enter('textarea', 1, '更正')
+  await click('保存提案')
+  assert.deepEqual(actions[1], { action: 'propose', version: '1'.repeat(64), author: '甲', reason: '更正', answer: '[1]' })
+  await click('11111111')
+  assert.doesNotMatch(panel().all('article')[0].textContent, /实际使用材料|保留或纠正|保存提案/)
+  desktop.used = []
+  desktop.outside = false
+  source.result.status = 'failed'
+  source.result.reason = 'truncated'
+  await click('22222222')
+  await click('提交纠正')
+  assert.match(panel().textContent, /未用到候选列表中的材料.*未使用候选以外的材料.*与原答复不同/s)
+  assert.equal(Reflect.get(panel().all('textarea')[0], 'defaultValue'), '')
+  assert.equal(panel().all('textarea')[0].value, '')
 })

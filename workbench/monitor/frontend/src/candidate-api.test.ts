@@ -15,7 +15,7 @@ const summary: CandidateSummary = {
   state: 'pending', proposed: false, validation: null,
 }
 const source: CandidateDetail['source'] = {
-  run, decision, request_id: 'demo', metadata: { request_id: 'demo' },
+  run, decision, request_id: 'demo', metadata: { request_id: 'demo', source: 'manual' },
   candidate: { event: 'candidate', decision, stage: 'de', model: summary.model, candidates: ['甲', '乙'] },
   result: {
     event: 'result', decision, called: true, status: 'success', schema: { type: 'object' },
@@ -54,10 +54,10 @@ test('候选请求同源、禁用缓存、传递取消信号，编号和三个�
     return Response.json(results.shift())
   })
   assert.deepEqual(await loadCandidates(signal), list)
-  assert.deepEqual(await loadCandidate(id, signal), detail)
-  assert.deepEqual(await reviewCandidate(id, proposal, signal), pending)
-  assert.deepEqual(await reviewCandidate(id, verify, signal), approved)
-  assert.deepEqual(await reviewCandidate(id, reject, signal), rejected)
+  assert.deepEqual(await loadCandidate(approved, signal), detail)
+  assert.deepEqual(await reviewCandidate(summary, proposal, signal), pending)
+  assert.deepEqual(await reviewCandidate(pending, verify, signal), approved)
+  assert.deepEqual(await reviewCandidate(approved, reject, signal), rejected)
   assert.deepEqual(calls, [
     ['/api/candidates', 'GET', undefined], ['/api/candidates/detail', 'POST', { id }],
     ...[proposal, verify, reject].map(action => ['/api/candidates/review', 'POST', { id, ...action }]),
@@ -82,10 +82,10 @@ test('失败调用保留空白原答或缺失答复，拒绝错配来源、消�
   const missing = { ...summary, signals, source: { ...source, signals, result: failed }, history: [] }
   let result: unknown = missing
   t.mock.method(globalThis, 'fetch', async () => Response.json(result))
-  assert.deepEqual(await loadCandidate(id, signal), missing)
+  assert.deepEqual(await loadCandidate(summary, signal), missing)
   const blank = { ...failed, messages: [...failed.messages, { role: 'assistant', content: '  ' }] }
   result = { ...missing, signals: ['failed'], source: { ...source, signals: ['failed'], result: blank } }
-  assert.deepEqual(await loadCandidate(id, signal), result)
+  assert.deepEqual(await loadCandidate(summary, signal), result)
   for (result of [
     { ...detail, id: `${run}.${run}` }, { ...detail, source: { ...source, decision: run } },
     { ...detail, source: { ...source, candidate: { ...source.candidate, provided: [{}] } } },
@@ -93,7 +93,7 @@ test('失败调用保留空白原答或缺失答复，拒绝错配来源、消�
     { ...detail, source: { ...source, result: { ...source.result, messages: failed.messages } } },
     { ...detail, source: { ...source, result: { ...source.result, decision: run } } },
     { ...detail, history: [{ current_source: true, review: { ...verify, independent: false } }] },
-  ]) await assert.rejects(loadCandidate(id, signal), /读取失败/)
+  ]) await assert.rejects(loadCandidate(summary, signal), /读取失败/)
 })
 
 test('未通过与暂无法判断的核验分别返回拒绝与待审核', async t => {
@@ -102,7 +102,7 @@ test('未通过与暂无法判断的核验分别返回拒绝与待审核', async
   for (const result of ['failed', 'unknown'] as const) {
     response = { ...approved, validation: result, state: result === 'failed' ? 'rejected' : 'pending' }
     const action: ReviewAction = { ...verify, result, real_task: false, independent: false }
-    assert.deepEqual(await reviewCandidate(id, action, signal), response)
+    assert.deepEqual(await reviewCandidate(pending, action, signal), response)
   }
 })
 
@@ -120,7 +120,7 @@ test('仅 413 和 422 可继续编辑，网络中断、错号、原版本、错�
     return reply
   })
   for (const [i] of replies.entries()) {
-    await assert.rejects(reviewCandidate(id, proposal, signal), (error: Error) => {
+    await assert.rejects(reviewCandidate(summary, proposal, signal), (error: Error) => {
       assert.equal(error instanceof InvalidReviewError, i < 2)
       assert.doesNotMatch(error.message, /模拟原文/)
       if (i >= 2) assert.match(error.message, /刷新/)
@@ -128,4 +128,46 @@ test('仅 413 和 422 可继续编辑，网络中断、错号、原版本、错�
     })
     assert.equal(calls, i + 1)
   }
+})
+
+test('桌面旁路仅支持 B，列表、明细、用材证据和审核回执须匹配同一来源', async t => {
+  const row: CandidateSummary = { ...summary, stage: 'b', origin: 'desktop', signals: [] }
+  const desktop = { used: [2, 1], outside: true, development: '开发', testing: '测试', review: '审查' }
+  const trace = {
+    ...source, metadata: { ...source.metadata, source: 'desktop' },
+    candidate: { ...source.candidate, stage: 'b' },
+    result: { ...source.result, messages: [...source.result.messages.slice(0, 2), { role: 'assistant', content: '[]' }] },
+    feedback: { desktop }, uses: [], signals: [],
+  }
+  const item = { ...row, source: trace, history: [] }
+  const list = { count: 1, invalid_requests: 0, items: [row] }
+  let result: unknown = list
+  t.mock.method(globalThis, 'fetch', async () => Response.json(result))
+  assert.deepEqual(await loadCandidates(signal), list)
+  for (const bad of [{ stage: 'd' }, { origin: 'other' }, { source: trace }]) {
+    result = { ...list, items: [{ ...row, ...bad }] }
+    await assert.rejects(loadCandidates(signal), /读取失败/)
+  }
+  result = item
+  assert.deepEqual(await loadCandidate(row, signal), item)
+  await assert.rejects(loadCandidate(summary, signal), /读取失败/)
+  for (const bad of [
+    { used: [1, 1] }, { used: [0] }, { used: [3] }, { used: [true] }, { used: [1.5] },
+    { outside: 0 }, { testing: ' ' }, { review: '换\n行' }, { development: '文'.repeat(501) },
+  ]) {
+    result = { ...item, source: { ...trace, feedback: { desktop: { ...desktop, ...bad } } } }
+    await assert.rejects(loadCandidate(row, signal), /读取失败/)
+  }
+  for (const bad of [{ metadata: source.metadata }, { feedback: {} }]) {
+    result = { ...item, source: { ...trace, ...bad } }
+    await assert.rejects(loadCandidate(row, signal), /读取失败/)
+  }
+  for (const bad of [{ metadata: trace.metadata }, { feedback: trace.feedback }]) {
+    result = { ...detail, source: { ...source, ...bad } }
+    await assert.rejects(loadCandidate(approved, signal), /读取失败/)
+  }
+  result = { ...pending, stage: 'b' }
+  await assert.rejects(reviewCandidate(row, proposal, signal), /结果未知/)
+  result = { ...row, proposed: true, version: verify.version }
+  await assert.rejects(reviewCandidate(summary, proposal, signal), /结果未知/)
 })

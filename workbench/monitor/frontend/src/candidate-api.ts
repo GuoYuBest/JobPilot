@@ -15,6 +15,7 @@ export type ReviewAction = { version: string } & (
 
 export type CandidateSummary = {
   id: string
+  origin?: 'desktop'
   stage: StageKey | 'de'
   model: string
   kind: 'read' | 'diff' | 'test' | 'handoff' | null
@@ -26,13 +27,17 @@ export type CandidateSummary = {
 }
 export type CandidateList = { count: number; invalid_requests: number; items: CandidateSummary[] }
 type Row = Record<string, unknown>
+type DesktopFeedback = {
+  used: number[]; outside: boolean
+  development: string; testing: string; review: string
+}
 type Message = { role: 'system' | 'user' | 'assistant'; content: string }
 export type CandidateDetail = CandidateSummary & {
   source: {
     run: string; decision: string; request_id: string; metadata: Row
     candidate: Row & { candidates: string[]; subject?: string | null; originals?: string[]; provided?: number[] }
     result: Row & { messages: Message[]; status: 'success' | 'failed'; reason?: string | null }
-    uses: Row[]; feedback: Row; signals: string[]
+    uses: Row[]; feedback: Row & { desktop?: DesktopFeedback }; signals: string[]
   }
   history: { current_source: boolean; review: ReviewAction }[]
 }
@@ -58,6 +63,7 @@ function isSummary(v: unknown): v is CandidateSummary {
     && isVersion(v.version) && hasText(v.model) && strings(v.signals)
     && v.signals.every(s => signalNames.has(s)) && new Set(v.signals).size === v.signals.length
     && (v.stage === 'de' || stageKeys.some(key => key === v.stage))
+    && (v.origin === undefined || (v.origin === 'desktop' && v.stage === 'b'))
     && (v.stage === 'g' ? v.kind === 'read' || v.kind === 'diff' || v.kind === 'test'
       : v.stage === 'h' ? v.kind === 'handoff' : v.kind === null)
     && (v.state === 'pending' || v.state === 'approved' || v.state === 'rejected')
@@ -66,7 +72,16 @@ function isSummary(v: unknown): v is CandidateSummary {
 }
 
 function summaryOnly(v: unknown): v is CandidateSummary {
-  return isSummary(v) && Object.keys(v).length === 9
+  return isSummary(v) && Object.keys(v).length === (v.origin === 'desktop' ? 10 : 9)
+}
+
+function matchesSource(origin: CandidateSummary['origin'], source: unknown, desktop: unknown, size: number) {
+  if (!origin) return desktop === undefined && (source === 'manual' || source === 'chat' || source === 'resume')
+  if (source !== 'desktop' || !isObject(desktop) || Object.keys(desktop).length !== 5) return false
+  const { used, outside, development, testing, review } = desktop
+  return size > 0 && size <= 8 && Array.isArray(used) && new Set(used).size === used.length
+    && used.every(n => count(n) && n > 0 && n <= size) && typeof outside === 'boolean'
+    && [development, testing, review].every(text => validText(text, 500) && !/[\r\n]/.test(text))
 }
 
 function isResult(v: unknown, decision: string) {
@@ -95,7 +110,8 @@ function isDetail(v: unknown, id: string): v is CandidateDetail {
       (Array.isArray(candidate.provided) && candidate.provided.every(n => count(n) && n > 0)))
     && isResult(result, decision)
     && Array.isArray(uses) && uses.every(u => isObject(u) && u.event === 'use' && u.decision === decision)
-    && isObject(feedback) && strings(signals) && signals.length === v.signals.length
+    && isObject(feedback) && matchesSource(v.origin, metadata.source, feedback.desktop, candidate.candidates.length)
+    && strings(signals) && signals.length === v.signals.length
     && signals.every((s, index) => s === v.signals[index])
     && Array.isArray(history) && history.every(h =>
       isObject(h) && typeof h.current_source === 'boolean' && isReview(h.review))
@@ -112,9 +128,9 @@ export function loadCandidates(signal: AbortSignal): Promise<CandidateList> {
   signal, undefined, unavailable, readError)
 }
 
-export function loadCandidate(id: string, signal: AbortSignal): Promise<CandidateDetail> {
+export function loadCandidate({ id, origin }: CandidateSummary, signal: AbortSignal): Promise<CandidateDetail> {
   return request('/api/candidates/detail', (v, status): v is CandidateDetail =>
-    status === 200 && isDetail(v, id), signal, { id }, unavailable, readError)
+    status === 200 && isDetail(v, id) && v.origin === origin, signal, { id }, unavailable, readError)
 }
 
 export class InvalidReviewError extends Error {}
@@ -126,9 +142,11 @@ function reviewError(status: number) {
   return new Error('审核结果未知，请刷新核对后再操作。')
 }
 
-export function reviewCandidate(id: string, action: ReviewAction, signal: AbortSignal): Promise<CandidateSummary> {
+export function reviewCandidate(
+  { id, origin }: CandidateSummary, action: ReviewAction, signal: AbortSignal,
+): Promise<CandidateSummary> {
   return request('/api/candidates/review', (v, status): v is CandidateSummary => {
-    if (status !== 200 || !summaryOnly(v) || v.id !== id || v.version === action.version) return false
+    if (status !== 200 || !summaryOnly(v) || v.id !== id || v.origin !== origin || v.version === action.version) return false
     if (action.action === 'reject') return v.state === 'rejected'
     if (action.action === 'propose') return v.state === 'pending' && v.proposed && v.validation === null
     return v.validation === action.result &&

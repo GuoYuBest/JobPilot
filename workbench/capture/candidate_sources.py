@@ -1,4 +1,4 @@
-"""仅投影同一日常请求中已收尾的 v2 调用。不为整题或角色推断模型标签。"""
+"""只投影已收尾的日常工作台调用与独立的桌面旁路批次。"""
 
 from collections import defaultdict
 from typing import Any, get_args
@@ -12,6 +12,7 @@ from workbench.monitor.backend.json_body import parse_unique_json
 
 from .candidate_records import Candidate, SourceRun
 from .decisions import Reason, Stage, Use
+from .desktop_source import DesktopEvidence, DesktopSource
 from .session import alias
 
 type _Row = dict[str, Any]
@@ -158,6 +159,22 @@ def _check_correction(fix: _Row, receipts: dict[str, _Row]) -> None:
         raise ValueError("返修证据不匹配")
 
 
+def desktop_candidate(run: SourceRun) -> Candidate:
+    """补录时与审核时核对同一份快照、决策和真实送模内容。"""
+    meta = _row(run.metadata)
+    source = DesktopSource.model_validate(meta)
+    _ID.validate_python(run.run, strict=True)
+    if run.resume or alias(source.request_id) != run.alias or len(run.records) != 2:
+        raise ValueError("旁路批次不完整")
+    (item,) = _calls(run, meta, {}, {})
+    source.check_cards(item)
+    messages = item.result["messages"]
+    rows = [{"id": i, "symbol": v} for i, v in enumerate(item.candidate["candidates"], 1)]
+    if parse_unique_json(messages[1]["content"]) != {"task": source.task, "candidates": rows}:
+        raise ValueError("旁路输入不一致")
+    return item
+
+
 def _project(runs: list[SourceRun]) -> list[Candidate]:
     owners: dict[str, Role] = {}
     reads: dict[str, _Row] = {}
@@ -171,6 +188,20 @@ def _project(runs: list[SourceRun]) -> list[Candidate]:
         meta = _row(run.metadata)
         if meta.get("version") == 1:
             return []
+        if meta.get("source") == "desktop":
+            if len(runs) != 1:
+                raise ValueError("旁路禁止混合来源或恢复")
+            outcome = _row(run.outcome)
+            if outcome.get("status") != "desktop_completed":
+                return []
+            if set(outcome) != {"status", "label", "desktop"} or outcome["label"] != "unverified":
+                raise ValueError("旁路收尾无效")
+            item = desktop_candidate(run)
+            evidence = DesktopEvidence.model_validate(outcome["desktop"])
+            evidence.check_usage(len(item.candidate["candidates"]))
+            outcomes[run.run] = outcome
+            items.append(item)
+            continue
         _check_source(meta, run, index > 0)
         if run.run in outcomes or run.alias != runs[0].alias:
             raise ValueError("采集批次不匹配")

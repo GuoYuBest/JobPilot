@@ -95,9 +95,19 @@ def validate_answer(item: Candidate, answer: str) -> None:
         raise ValueError("无法核实答复所属模型，仅可查看或拒绝")
     try:
         original = item.original
-        if original is None or not answer.strip() or original.strip() == answer.strip():
+        if original is None or not answer.strip():
             raise ValueError
         stage = item.candidate["stage"]
+        if (
+            item.metadata.get("source") == "desktop"
+            and stage == "b"
+            and item.result["status"] == "success"
+            and original == answer
+        ):
+            _check_selection(item, answer)
+            return
+        if original.strip() == answer.strip():
+            raise ValueError
         if stage == "i":
             _check_summary(item, answer)
             return

@@ -2,6 +2,8 @@
 
 训练样本按后端记录的失败原因区分答复达到长度上限、空白答复、意外工具调用或推理内容等情况。配置模型不代表实际答复来源。无法核实响应模型或没有收到答复时，页面只允许查看或拒绝，后端仍需[校验纠正资格](../../../capture/candidate_answers.py)。已收到的空白答复可纠正。
 
+桌面旁路仅支持 B 环节。列表、详情和审核回执的 `origin: "desktop"` 必须一致。详情同时核对 `metadata.source` 与 `feedback.desktop`，按候选卡号展示实际用材。编号从 1 开始，须唯一且在范围内。空数组仅说明未使用列表内材料，候选外用材单独提示。复用同源请求、React 表单和提案接口，成功答复可原样提交。后端负责校验原答与核验权限，页面不接触模型或训练流程。
+
 [训练样本](TrainingSamples.tsx)按需加载，复用设置的 A–I 名称和 useTaskRead 单次读取。左侧筛选本地摘要。[单条审核](SampleReview.tsx)以编号和版本隔离表单，原文仅作文本显示，不写浏览器存储。[候选客户端](candidate-api.ts)复用 JSON 请求与取消信号，补充响应结构、版本和审核回执校验。错误只用固定提示，413、422 可编辑，其余提交异常需重新读取。见[契约测试](candidate-api.test.ts)与[页面测试](training-samples.test.ts)。
 
 [辅助测试集对比](GemmaAssist.tsx)逐行显示测试集编号和名称。[前端校验](gemma-assist.ts)按[辅助报告契约](../../backend/assist_report.py)校验 `offline.assist`，检查卷别、组序、分母和用量。沿用只读刷新、完整编号选轮、`ratio`、`formatCount` 与 `duration`。旧响应没有辅助卷时仍能显示独立报告。选轮使用 React 本地状态，不发起模型请求。见[契约与组件测试](gemma-report.test.ts)。

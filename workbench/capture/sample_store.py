@@ -1,6 +1,7 @@
 """本机工作区的独立样本库。只接收采集边界已筛选并序列化的 JSON。"""
 
 import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -239,6 +240,26 @@ class SampleStore:
                 (alias, _cutoff(retention_days)),
             ).fetchone()
         )
+
+    def complete_desktop(
+        self, snapshot: ReviewSource, evidence: dict[str, object], retention_days: int
+    ) -> None:
+        """只允许未过期的同一份待补快照收尾一次，不重置采集时间。"""
+        from .desktop_source import _PENDING
+
+        (batch,) = snapshot.runs
+        if batch.outcome != _PENDING or snapshot.history:
+            raise ValueError("旁路批次不在待补状态")
+        outcome = json.dumps(
+            {"status": "desktop_completed", "label": "unverified", "desktop": evidence}
+        )
+        with _lock, self._transaction() as db:
+            if (
+                not self._current(db, batch.alias, retention_days)
+                or _load_source(db, batch.alias) != snapshot
+            ):
+                raise ValueError("旁路批次已变化")
+            db.execute("UPDATE runs SET outcome=? WHERE run=?", (outcome, batch.run))
 
     def append_review(
         self,
