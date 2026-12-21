@@ -1,5 +1,12 @@
 # 开发经验
 
+## 任务明细切换时因滚动返回值导致白屏
+原因是React effect 隐式返回 scrollIntoView 的 Promise，组件卸载时将其当作清理函数。处理方法是用块体调用 scrollIntoView 并让 effect 不返回值。模拟滚动返回 Promise，复验切换任务时卸载旧详情及中止旧请求。
+workbench/monitor/frontend/src/DailyDetail.tsx
+445c92c01ed2c4b093ba257cce9916dd7c822313
+workbench/monitor/frontend/src/daily-panel.test.ts 所在独立测试共 295 项通过。只读审查已核对该提交的源码 L234-L236。
+适用于在 React effect 中滚动且任务切换会卸载组件的页面，优先依据卸载时的报错和最小回归确认
+
 ## 项目经理回执中四类代码定位错误只报告通用校验失败
 原因是同一个位置校验器的行号范围、相对路径、符号和接口说明分支共用通用异常类型，脱敏后只能看见位置序号。处理方法是沿用原校验顺序，为四个分支分别设置固定错误类别，仅在需求文档的定位项放行。用合法定位作对照，每次仅改变一个条件，核对拒绝写入、诊断类别和原文隔离。
 workbench/workflow/intent/execution_report.py
