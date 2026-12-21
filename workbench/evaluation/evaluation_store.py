@@ -85,7 +85,9 @@ class EvaluationReport(Measurements):
 
 def get_evaluation_path(
     directory: Path,
-    filename: Literal["evaluation.sqlite3", "quiz.sqlite3", "quiz-worker.sqlite3"],
+    filename: Literal[
+        "evaluation.sqlite3", "quiz.sqlite3", "quiz-worker.sqlite3", "issues.sqlite3"
+    ],
 ) -> Path:
     """只使用宿主指定的评测目录，数据库及 SQLite 边文件均不可重定向。"""
     if directory.resolve() != directory.absolute():

@@ -4,113 +4,19 @@ import argparse
 import re
 import statistics
 from collections import Counter, defaultdict
-from dataclasses import dataclass
 from decimal import Decimal
-from pathlib import Path
-
-from pydantic import BaseModel, ConfigDict, Field
 
 from workbench.agents import Role
-from workbench.monitor.backend.json_body import parse_unique_json
-from workbench.monitor.backend.swe_api import ROUND_ID, Outcome, load_report
-from workbench.tools.file_snapshot import read_snapshot
+from workbench.monitor.backend.swe_api import ROUND_ID
 from workbench.tools.read_metrics import ReadRequests
 
-from .swe_dataset import TASKS, Task
-from .swe_eval import _OUTPUT, read_trial_receipt
-from .swe_trial import TrialReceipt
-from .trial_metrics import RoleMetrics, TrialMetrics
-
-
-class _Calibration(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
-    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
-    baseline: dict[str, dict[str, bool]]
-
-
-@dataclass(frozen=True)
-class _Sample:
-    round_id: str
-    outcome: Outcome
-    archive: TrialMetrics | None
-    conditions: tuple[object, ...]
-    warmups: int | None
-    red: int
-    green: int
-
-    @property
-    def runs(self) -> list[RoleMetrics]:
-        return self.archive.runs if self.archive else []
-
-    @property
-    def graded(self) -> bool:
-        return self.outcome.status in ("resolved", "unresolved")
-
-
-def _load(folder: Path, task: Task) -> _Sample:
-    try:
-        report = load_report(folder / "report.json")
-    except FileNotFoundError:
-        report = load_report(folder / "dataset.json")
-        if any(c.platform for c in report.cases):
-            raise ValueError("题集不应包含成绩") from None
-    case = next((c for c in report.cases if c.id == task.id), None)
-    if (
-        not case
-        or report.id != folder.name
-        or case.requirement != task.requirement
-        or case.reference != task.reference
-        or case.title != task.title
-    ):
-        raise ValueError("轮次或题面不匹配")
-    side = case.platform
-    dest = folder / f"{task.id}-platform"
-    if side is None or (side.status == "blocked" and (dest / "continuation").exists()):
-        _, latest = read_trial_receipt(dest, "platform")
-        if side and latest.request_id != side.request_id:
-            raise ValueError("原请求不匹配")
-        if latest.status not in ("blocked", "error") or latest.patch_sha256:
-            raise ValueError("未判分的补丁不能计为失败")
-        side = latest
-    if side.status in ("resolved", "unresolved") and not side.request_id:
-        raise ValueError("已判工作台无请求编号")
-    raw = read_snapshot(folder / "calibration.json", 1024**2)
-    calibration = _Calibration.model_validate(parse_unique_json(raw.decode("utf-8-sig")))
-    checks = calibration.baseline.get(task.id, {})
-    if sum(checks.values()) != case.green or len(checks) != case.red + case.green:
-        raise ValueError("验收基线不匹配")
-    calls = side.cache_calls or side.tool_trace
-    warmups = sum(c.role == "warmup" for c in calls) if calls else None
-    archive = TrialMetrics.load(folder, task.id, side.request_id)
-    model = report.model
-    runtime = False
-    if model.startswith("runtime["):
-        prefix, separator, _ = model.partition("] / base=")
-        dataset = load_report(folder / "dataset.json")
-        if (
-            not separator
-            or dataset.id != report.id
-            or model != (prefix + separator + dataset.model)[:160]
-        ):
-            raise ValueError("校准模型不匹配")
-        runtime = task.id in prefix.removeprefix("runtime[").split(",")
-        model = dataset.model
-    if isinstance(side, TrialReceipt):
-        runtime = side.runtime_policy
-    if runtime != bool(archive and archive.conditions.policy == "runtime"):
-        raise ValueError("运行策略不匹配")
-    conditions = (
-        model,
-        calibration.digest,
-        case.base,
-        checks,
-        archive.conditions if archive else None,
-    )
-    return _Sample(report.id, side, archive, conditions, warmups, case.red, case.green)
+from .swe_archive import OUTPUT as _OUTPUT
+from .swe_archive import Sample, load_sample
+from .swe_dataset import TASKS
 
 
 def _metrics(
-    sample: _Sample, weights: list[Decimal] | None, prices: list[Decimal] | None
+    sample: Sample, weights: list[Decimal] | None, prices: list[Decimal] | None
 ) -> dict[str, Decimal]:
     side = sample.outcome
     values = {"作答秒数": Decimal(side.elapsed_ms) / 1000}
@@ -139,7 +45,7 @@ def _metrics(
     return values
 
 
-def _role_reads(samples: list[_Sample]) -> list[str]:
+def _role_reads(samples: list[Sample]) -> list[str]:
     """仅汇总各自有记录的轮次。宿主预读不进入模型发起的工具次数。"""
     tools: defaultdict[str, Counter[str]] = defaultdict(Counter)
     recovery: defaultdict[str, Counter[str]] = defaultdict(Counter)
@@ -226,7 +132,7 @@ def _role_reads(samples: list[_Sample]) -> list[str]:
     return lines
 
 
-def _reads(samples: list[_Sample]) -> list[str]:
+def _reads(samples: list[Sample]) -> list[str]:
     runs = [run for sample in samples for run in sample.runs]
     quality = [run.read_quality for run in runs if run.read_quality]
     recovery = [run.read_recovery for run in runs if run.read_recovery]
@@ -313,7 +219,7 @@ def _rate(raw: str) -> Decimal:
 
 def _compare(args: argparse.Namespace) -> str:
     task = next(t for t in TASKS if t.id == args.case)
-    groups: dict[str, list[_Sample]] = {}
+    groups: dict[str, list[Sample]] = {}
     rounds: set[str] = set()
     requests: set[str] = set()
     conditions = None
@@ -326,7 +232,7 @@ def _compare(args: argparse.Namespace) -> str:
             if not ROUND_ID.fullmatch(name) or name in rounds:
                 raise ValueError("非法或重复轮次")
             rounds.add(name)
-            sample = _load(_OUTPUT / name, task)
+            sample = load_sample(_OUTPUT / name, task)
             rid = sample.outcome.request_id
             if rid and rid in requests:
                 raise ValueError("不能重复计入同一请求")

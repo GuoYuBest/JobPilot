@@ -1,5 +1,24 @@
 # 评测系统
 
+## JP 评测问题样本库
+
+工作台 JP-001～005 默认启用独立复盘。[命令入口](swe_eval.py)在 `run --arm platform` 的新作答回执落盘后收集，异常退出时也检查本次已写出的回执。`grade` 成功发布后按原请求补齐成绩。不采集直连、GP 或日常任务。准备、查看历史和离线比较不写库。未取得可核实的评测请求时不会生成替代编号。采集失败在终端单独提示，不改变原作答和评分。
+
+本机位置为 `~/.jobpilot/evaluation-issues/<工作区摘要>/issues.sqlite3`。按轮次、题号及请求去重，每个请求一条[时间线](issue_timeline.py)。完全正常且无复盘线索的请求不新建记录。保留工具失败、后续修改与验证、审查或测试缺陷、修复说明、回执异常，以及精简后同参数重读原文等事件。重读仅代表复盘线索，工具完成也不能替代最终验收。角色的缺陷、证据和失败说明按快照原文在本机明文保存，属于待核实资料。库中不复制完整提示词、工具参数或返回正文、补丁、隐藏测试和参考答案。与[日常采集](../capture/README.md)和训练目录隔离，筛选标记没有训练、导出或再次执行权限。
+
+在项目根目录用以下命令操作。补录只读已有证据，替换示例中的轮次和请求编号。`list` 可加 `--case JP-002` 或 `--decision pending`。人工标记可选 `pending` 待看、`keep` 保留复盘或 `dismiss` 忽略。重复补录和补判保留标记。
+
+```powershell
+uv run --locked python -m workbench.evaluation.swe_issues list
+uv run --locked python -m workbench.evaluation.swe_issues sync swe-demo --case JP-002
+uv run --locked python -m workbench.evaluation.swe_issues show <请求编号>
+uv run --locked python -m workbench.evaluation.swe_issues mark <请求编号> keep
+```
+
+[收集入口](swe_issues.py)复用 [SWE 归档校验](swe_archive.py)、[TrialMetrics.load](trial_metrics.py)、[read_task_snapshot](../workflow/task_store.py) 和 [iter_history](../monitor/backend/event_feed.py)。必须匹配冻结题面、评测标记、回执、版本和请求身份。未判补丁显示 `pending`，以已发布报告为准。来源冲突拒绝写入。日志缺失或损坏时标出缺口，补录命令返回非零，不能据此断定没有失败。待来源恢复后可重复补录，不会用残缺记录清空已有证据。
+
+[复盘存储](issue_store.py)复用 [get_evaluation_path](evaluation_store.py)、SQLite 事务与 Pydantic 校验。LangChain 文档、切分、检索及模型回调接口不能核对跨角色的任务身份、补判和人工标记。离线回归见[入口](../../tests/test_swe_issues.py)、[事件](../../tests/test_issue_timeline.py)及[存储](../../tests/test_issue_store.py)。
+
 ## 材料压缩专项
 
 [合成样本](material_eval.py)和[可信会话](history_eval.py)合计 9 项。运行 `uv run --locked python -m workbench.evaluation.material_eval --execute` 仅调用已配置的本机 Gemma，在 `output/tests/materials-*/README.md` 留存脱敏结果。没有执行真实工具、启动 Codex 或重跑 JP-001。

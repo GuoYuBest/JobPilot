@@ -21,7 +21,7 @@ from workbench.context.context_compression import (
 )
 from workbench.context.project_context import ProjectContext
 from workbench.context.source_context import build_source_context, render_role_evidence
-from workbench.evaluation import swe_compare, swe_eval, swe_trial, trial_metrics
+from workbench.evaluation import swe_archive, swe_compare, swe_eval, swe_trial, trial_metrics
 from workbench.evaluation.swe_dataset import TASKS, Task
 from workbench.logger import retrieval_metrics
 from workbench.models import codex_model, query_features
@@ -566,7 +566,7 @@ def test_experiment_is_opt_in_and_archives_only_reasons(
     with pytest.raises(ValidationError, match="独占定位与评测条件不一致"):
         trial_metrics.TrialMetrics.model_validate({**archive.model_dump(), "case": "JP-006"})
     assert archive.evidence_denials == {_PM.value: {"unlisted_symbol": 1}}
-    row = swe_compare._Sample(tmp_path.name, outcome, archive, (), None, 0, 0)
+    row = swe_archive.Sample(tmp_path.name, outcome, archive, (), None, 0, 0)
     assert "unlisted_symbol 1" in "\n".join(swe_compare._role_reads([row]))
     bad = archive.model_dump()
     bad["evidence_denials"] = {_PM.value: {"raw path": 1}}

@@ -13,7 +13,6 @@ from uuid import uuid4
 from backend.config import get_development_settings
 from workbench.logger.llm_log import get_llm_log_directory
 from workbench.models.codex_workspace import configured_codex_model
-from workbench.monitor.backend.json_body import parse_unique_json
 from workbench.monitor.backend.swe_api import (
     _REPORT_BYTES,
     ARCHIVE_PREFIX,
@@ -25,10 +24,12 @@ from workbench.monitor.backend.swe_api import (
 )
 from workbench.tools.file_snapshot import read_snapshot
 
+from .swe_archive import OUTPUT as _OUTPUT
+from .swe_archive import read_trial_receipt
 from .swe_dataset import DOCUMENT_REVISION, HIDDEN_CHECKS, TASKS, Task, base_commit, checks
+from .swe_issues import collect_issues
 from .swe_trial import RECEIPT_BYTES, Arm, TrialReceipt, attempt, omit_tool_subtypes
 
-_OUTPUT = Path(__file__).resolve().parents[2] / "output/tests"
 _ERRORS = (ValueError, OSError, RuntimeError, subprocess.SubprocessError)
 
 
@@ -96,39 +97,6 @@ def _read(folder: Path) -> tuple[SweReport, dict[str, dict[str, bool]]]:
         ):
             raise ValueError("题目与校准不符")
     return data, calibration["baseline"]
-
-
-def read_trial_receipt(dest: Path, arm: Arm) -> tuple[Path, TrialReceipt]:
-    """读取同一次作答的累计消耗，不触发判分。"""
-
-    def read(path: Path) -> TrialReceipt:
-        raw = read_snapshot(path / "receipt.json", RECEIPT_BYTES)
-        return TrialReceipt.model_validate(parse_unique_json(raw.decode("utf8")))
-
-    receipt = read(dest)
-    if receipt.native_agents and (
-        arm != "direct" or receipt.runtime_policy or (dest / "continuation").exists()
-    ):
-        raise ValueError("原生多 Agent 回执与作答入口不符")
-    if receipt.runtime_policy and arm != "platform":
-        raise ValueError("实际调度策略仅适用于工作台")
-    if (dest / "continuation").exists():
-        dest = dest / "continuation"
-        first = receipt
-        receipt = read(dest)
-        if (
-            arm != "platform"
-            or first.runtime_policy
-            or receipt.runtime_policy
-            or receipt.native_agents
-            or first.status != "blocked"
-            or not first.request_id
-            or first.request_id != receipt.request_id
-        ):
-            raise ValueError("继续回执与原请求不符")
-        # 平台用量按原请求编号汇总，耗时则按各次实际执行累加。
-        receipt.elapsed_ms += first.elapsed_ms
-    return dest, receipt
 
 
 def evaluate(
@@ -313,7 +281,10 @@ def main() -> None:
     elif args.action == "grade":
         if not args.execute:
             parser.error("仅在核实本地补丁可信后使用 --execute 验收")
-        publish(folder, get_llm_log_directory(get_development_settings().logging))
+        report = publish(folder, get_llm_log_directory(get_development_settings().logging))
+        for task, case in zip(TASKS, report.cases, strict=True):
+            if case.platform:
+                collect_issues(folder, task)
     else:
         if not args.execute or not args.case or not args.arm:
             parser.error("单次执行需要 --execute --case --arm")
@@ -346,15 +317,21 @@ def main() -> None:
             modes["gemma_only"] = True
         if args.force_gemma:
             modes["force_gemma"] = True
-        result = attempt(
-            task,
-            base_commit(task),
-            data.model,
-            args.arm,
-            dest,
-            resume_access=resume,
-            **modes,
-        )
+        # attempt 异常退出也可能已经落盘。拒绝复用旧目录时不能误采旧回执。
+        fresh = args.arm == "platform" and not dest.exists()
+        try:
+            result = attempt(
+                task,
+                base_commit(task),
+                data.model,
+                args.arm,
+                dest,
+                resume_access=resume,
+                **modes,
+            )
+        finally:
+            if fresh and (dest / "receipt.json").is_file():
+                collect_issues(folder, task)
         print(result.reason)
     print(folder)
 

@@ -6,6 +6,8 @@
 
 [SWE 判分](test_swe_eval.py)、[只读接口](test_swe_api.py)、[临时会话](test_swe_driver.py)和[分阶段计量](test_swe_usage.py)使用模拟数据。运行 `uv run --locked pytest tests -k swe`。
 
+[JP 评测问题采集](test_swe_issues.py)、[事件时间线](test_issue_timeline.py)与[筛选及去重](test_issue_store.py)仅使用模拟来源和独立临时库。运行 `uv run --locked pytest tests -k "swe_issues or issue_store or issue_timeline"`。
+
 [数据库测试](test_qdrant_store.py)使用 Qdrant 内存集合、临时磁盘及 LangChain 模拟嵌入，无需服务或密钥。
 
 `JOBPILOT_CACHE_PROBE=1` 启用[CLI 回环](test_swe_cache.py)。`-k matched_fork_warmup` 复用模拟端，同配置核对冷组中断提示与热组确认问答，不测真实收益。

@@ -131,5 +131,10 @@ def pytest_configure(config: pytest.Config) -> None:
             "workbench.capture.sample_store._get_sample_path",
             lambda: location / "capture" / "samples.sqlite3",
         )
+    if (root / "workbench/evaluation/issue_store.py").is_file():
+        patch.setattr(
+            "workbench.evaluation.issue_store.issue_path",
+            lambda: location / "evaluation-issues" / "issues.sqlite3",
+        )
     for name in ("TEMP", "TMP", "TMPDIR"):
         patch.setenv(name, str(location))
