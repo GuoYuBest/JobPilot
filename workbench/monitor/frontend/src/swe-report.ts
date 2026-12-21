@@ -1,5 +1,6 @@
 import { type GemmaAssist, validAssist } from './swe-assist.ts'
 import { type GpData, validGp } from './swe-gp.ts'
+import { type RagAssist, validRag } from './swe-rag.ts'
 import { request, validText } from './json-request.ts'
 import { type CacheCall, count, validCacheCalls } from './swe-cache.ts'
 import { groupLabels, isSubtype, type Stage, stageLabels, type ToolCounts, toolMeans, type ToolTurn, type TraceStage, validTools } from './swe-tools.ts'
@@ -14,6 +15,7 @@ export type Outcome = {
   reason: string; request_id: string | null
   gp?: GpData
   gemma_assist?: GemmaAssist
+  rag_assist?: RagAssist
   stages?: Stage[] | null
   tool_counts?: ToolCounts | null
   tool_trace?: ToolTurn[] | null
@@ -58,6 +60,8 @@ function validOutcome(value: unknown, gp: string | null, id: string, red: number
     || (input_tokens !== null && !count(input_tokens)) || (output_tokens !== null && !count(output_tokens))
     || (fixed !== null && (!count(fixed) || fixed > red))
     || (retained !== null && (!count(retained) || retained > green))) return false
+  if (value.rag_assist !== undefined && (gp || side !== 'platform' || !request_id
+    || !/^JP-[0-9]{3}$/.test(id) || !validRag(value.rag_assist))) return false
   if (value.gemma_assist !== undefined) {
     if (gp || side !== 'platform' || !request_id || !validAssist(value.gemma_assist)) return false
     const comparison = value.gemma_assist.comparison

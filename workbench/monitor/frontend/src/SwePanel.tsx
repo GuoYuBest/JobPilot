@@ -1,4 +1,4 @@
-import { Sparkles, Layers, Users, ChartColumn, LayoutGrid, Wrench, CircleCheck, Info, X, ArrowDown, ArrowUp, ChevronDown, ExternalLink, RefreshCw } from 'lucide-react'
+import { Sparkles, BookOpen, Layers, Users, ChartColumn, LayoutGrid, Wrench, CircleCheck, Info, X, ArrowDown, ArrowUp, ChevronDown, ExternalLink, RefreshCw } from 'lucide-react'
 import { useRef, useEffect, useState } from 'react'
 import { ratio } from './evaluation'
 import { duration } from './labels'
@@ -15,6 +15,7 @@ import {
 import { useTaskRead } from './use-task-read'
 import { gpTotals } from './swe-gp'
 import { SweAssist } from './SweAssist'
+import { SweRag } from './SweRag'
 import { GpUsage, GpDiagnosis, GpTools, type GpEntry } from './GpUsage'
 import './swe-panel.css'
 
@@ -362,6 +363,13 @@ function gpData(report: SweReport | undefined, side: Arm) {
   return report?.cases[0][side]?.gp
 }
 
+function ragLabel(report?: SweReport) {
+  const calls = report?.cases.flatMap(row => row.platform ? [row.platform.rag_assist] : []) ?? []
+  const enabled = calls.filter(row => row?.version)
+  if (enabled.length) return enabled.length === calls.length ? 'RAG 已开启' : '部分题确认开启 RAG'
+  return calls.length && calls.every(row => row?.status === 'off') ? 'RAG 未开启' : ''
+}
+
 function Picker({ side, selected, reports, onChange, single }: {
   single?: boolean
   side: Arm; selected: string; reports: SweReport[]; onChange: (id: string) => void
@@ -370,7 +378,9 @@ function Picker({ side, selected, reports, onChange, single }: {
   const current = available.find(item => item.id === selected)
   const label = (item: SweReport) => {
     const data = gpData(item, side)
-    return dateLabel(item) + ' · ' + (data ? data.model + (data.assisted ? ' · 规则辅助' : '') + ' · ' + item.id.slice(4) : item.id)
+    const rag = side === 'platform' ? ragLabel(item) : ''
+    return dateLabel(item) + ' · ' + (data ? data.model + (data.assisted ? ' · 规则辅助' : '') + ' · ' + item.id.slice(4)
+      : (rag ? rag + ' · ' : '') + item.id)
   }
   return <div className="swe-picker">
     <h2>{labels[side]}</h2>
@@ -401,7 +411,8 @@ function Delta({ before, after, time = false }: { before: Value; after: Value; t
 
 const canvases = [
   ['overview', '评测总览', LayoutGrid], ['stages', '阶段对比', Layers],
-  ['assist', 'Gemma 辅助', Sparkles], ['tools', '工具对比', Wrench], ['roles', '角色对比', Users], ['cases', '逐题验收', CircleCheck],
+  ['assist', 'Gemma 辅助', Sparkles], ['rag', 'RAG 辅助', BookOpen],
+  ['tools', '工具对比', Wrench], ['roles', '角色对比', Users], ['cases', '逐题验收', CircleCheck],
 ] as const
 
 function CanvasNav() {
@@ -438,6 +449,7 @@ function CanvasNav() {
       <form method="dialog" className="row"><h2>统计口径</h2><button aria-label="关闭"><X size={18} /></button></form>
       <p>总览汇总各侧所选轮次，解决率只计已判任务。同题同版本且均已判分才比较差异。缓存属于输入，总 Token 为输入与输出之和。</p>
       <p>Gemma 辅助按所选工作台轮次的实际请求统计，含受阻和执行异常题。成功率仅表示调用成功，离线检索质量见 Gemma 评测。精简估算不并入主模型用量。</p>
+      <p>RAG 辅助仅统计 JP 工作台实际策略下显式开启 --rag 的检索。评测使用独立的冻结知识，每次最多命中一条。送达与开发角色自报采纳分别计数。注入估算 Token 不重复计入总用量。</p>
       <p>阶段和工具均值按各侧有记录的已判题计算，指标覆盖的题目和版本一致才比较。一次响应仅归一行。仅含检索和阅读的归入检索与阅读，多类操作中含测试或检查的归入组合验证，其余多类操作归入其他组合。</p>
       <p>耗时按连续用量更新的间隔统计，可能包含上次工具执行时间。全程含未分配耗时。工具独立计时，返回 Token 为估算值，不加入实际用量。</p>
       <p>GP 按角色阶段统计，每条阶段记录代表一次调用。辅助轮次及评测材料不同的题不计算差异。</p>
@@ -481,6 +493,7 @@ function Overview({ left, right, comparable }: { left?: SweReport; right?: SweRe
     platform: overviewStats(right?.cases.map(c => c.platform) ?? []),
   }
   const platform = gpData(right, 'platform')
+  const rag = ragLabel(right)
   const models = [gpData(left, 'direct')?.model ?? left?.model, platform?.model ?? right?.model]
   const single = !left && !!platform
   function delta(field: OverviewKey) {
@@ -500,8 +513,9 @@ function Overview({ left, right, comparable }: { left?: SweReport; right?: SweRe
       <span className="counter">{comparable ? '同版本 ' + data.direct.total + ' 题' : '仅展示各侧结果'}</span>
       <span className="swe-cost">{[...new Set(models.filter(Boolean))].join(' / ')}</span>
       {platform?.assisted && <span className="swe-result">辅助评测</span>}
+      {rag && <span className="swe-result">{rag}</span>}
       <span className="swe-caption">{single ? '仅查看工作台' : comparable
-        ? '工作台相对 Codex 直连 · 比率差异按百分点计算' : '同题同版且均已判分的非辅助轮次才计算差异'}</span>
+        ? '工作台相对 Codex 直连 · 比率差异按百分点计算' : '仅同题同版且均已判分的可比轮次计算差异'}</span>
     </div>
     <div className="swe-scroll"><table aria-label="评测结果与用量">
       <thead><tr><th>评测对象</th>{overviewKeys.map(k => <th key={k}>{overviewLabels[k]}</th>)}</tr></thead>
@@ -519,6 +533,9 @@ function Overview({ left, right, comparable }: { left?: SweReport; right?: SweRe
       {!single && <tfoot><tr><th scope="row">工作台差异</th>{overviewKeys.map(k => <td key={k}>{delta(k)}</td>)}</tr></tfoot>}
     </table></div>
     {platform && <GpDiagnosis data={platform} />}
+    {right?.cases.some(row => row.platform?.rag_assist?.version) && <div className="swe-notes">
+      右侧包含开启 RAG 的实验条件。与直连或其他策略的差异反映整体表现，不能单独归因于 RAG。
+    </div>}
     {sides.map(side => {
       if (single && side === 'direct') return null
       const t = data[side]
@@ -562,6 +579,7 @@ function Comparison({ reports, picks, setPicks }: ComparisonProps) {
     </div>}
     {entries.length ? <GpUsage entries={entries} /> : <Stages cases={cases} />}
     <SweAssist report={right} />
+    <SweRag key={right?.id} report={right} />
     <ToolCanvas key={picks.left + ':' + picks.right} cases={cases} entries={entries} />
     {entries.length ? <GpUsage entries={entries} byRole /> : <RoleCanvas cases={cases} />}
     <div className="panel swe-canvas" id="swe-cases">

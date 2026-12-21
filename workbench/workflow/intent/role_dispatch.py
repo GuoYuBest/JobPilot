@@ -12,6 +12,7 @@ from workbench.agents.role_agents import RoleAgent, RolePhase, get_agent, invoke
 from workbench.capture.reads import capture_reads
 from workbench.context.project_context import ProjectContext
 from workbench.knowledge.runtime import track_role
+from workbench.knowledge.trial import record_adoption, track_development
 from workbench.logger import AgentCallId, agent_call_context, is_request_tracked, log_event
 from workbench.tools.continuation import read_session
 from workbench.tools.execution_evidence import VerificationEvidence, collect_evidence
@@ -158,10 +159,26 @@ class RoleDispatch:
     def invoke_report(self, role: Role, step: Step | None = None) -> Report | None:
         """执行调用与回执校验处于同一范围。无计划时沿用单独执行契约。"""
         with agent_call_context(self.request_id, role) as call_id:
-            with track_role(self.request_id, call_id) as usage:
+            with (
+                track_role(self.request_id, call_id) as usage,
+                track_development(
+                    self.request_id,
+                    call_id,
+                    role,
+                    step
+                    if self.decision.intent == "execution"
+                    and not self.prepare_only
+                    and role in self.roles
+                    else None,
+                ),
+            ):
                 reply = self._invoke(role, step, call_id)
                 report = read_report(reply, role, step or "task", self.state.breakdown, self.proof)
                 usage.completed = bool(report and report.status == "completed")
+                if usage.completed and isinstance(report, ExecutionReport) and role in DEVELOPERS:
+                    message = record_adoption(report.message)
+                    if message != report.message:
+                        report = report.model_copy(update={"message": message})
                 return report
 
     def _invoke(self, role: Role, phase: RolePhase | None, call_id: AgentCallId) -> str:

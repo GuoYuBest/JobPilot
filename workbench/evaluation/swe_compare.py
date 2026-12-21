@@ -278,6 +278,7 @@ def _compare(args: argparse.Namespace) -> str:
                 f"宿主 {archive.build or '未知'}，策略 {policy.policy}，"
                 f"模式 {policy.mode}{trigger}，标准工具 {policy.standard_tools}，"
                 f"检索 {policy.retrieval}，"
+                f"RAG {(policy.rag or '未知')[:12]}，"
                 f"配置 {policy.settings_digest[:12]}。"
             )
         failed_rows = [_metrics(s, args.weights, args.prices) for s in failures]

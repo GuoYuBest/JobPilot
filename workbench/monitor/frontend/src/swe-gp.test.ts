@@ -44,6 +44,9 @@ test('GP 角色、用量、工具和辅助标识与回执对齐，缺失保持�
     { ...item, platform: { ...outcome, gp: { ...data, ...patch } } },
   ] } })
   assert.ok(validSnapshot({ report }) && validSnapshot({ report: direct }))
+  assert.equal(validSnapshot({ report: { ...report, cases: [{ ...item, platform: {
+    ...item.platform, rag_assist: { status: 'off', version: null, entries: [] },
+  } }] } }), false)
   assert.ok(check({ phases: [], actions: null }))
   for (const patch of [
     { phases: [stage] }, { phases: [stage, { ...data.phases[1], phase: 'direct' }] },
@@ -90,6 +93,7 @@ test('从保存的 JP 选择切到最新 Gemma，六面板都可读且辅助轮�
   assert.deepEqual(overview.one('tbody').all('td').map(c => c.textContent), ['100.0%', '70 ms', '120', '—', '—', '2', '3', '4'])
   assert.match(panel('阶段对比').textContent, /需求梳理.*任务拆分/)
   assert.match(panel('Gemma 辅助').textContent, /GP 轮次单独统计主模型和规则辅助/)
+  assert.match(panel('RAG 辅助').textContent, /GP 专用轮次不参与/)
   assert.match(panel('工具对比').textContent, /执行测试4111.5 ms/)
   assert.match(panel('角色对比').textContent, /项目经理23463 ms/)
   assert.equal(panel('逐题验收').one('a').attributes.get('href'), '#request=' + outcome.request_id)

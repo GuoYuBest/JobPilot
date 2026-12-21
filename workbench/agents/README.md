@@ -58,6 +58,8 @@ print(result["messages"][-1].content)
 
 ## 工作台资料隔离
 
+[角色资料组装](role_agents.py)仅为显式开启[评测经验](../knowledge/README.md#代码评测隔离)的当前开发或返修角色附上命中参考。沿用系统消息资料区和预算，是否送达另由模型入口核实。
+
 工作台角色组装时由 `dynamic_prompt` 启用 `include_missing_notice`。仅当本轮需要读取工作台架构、且 `Path.stat` 确认文件不存在时，才在检索后的参考资料段说明缺失及处理要求。此提示计入 `reference_chars`，不改变根规则。未选中、空文件或检索未命中不能证明文件缺失。非文件、权限或读取异常仍报错。LangChain 的 `Document` 和 `BaseRetriever` 只处理已加载的内容，无法区分这些文件状态。见[开发入口测试](../../tests/test_development.py)。
 
 开发入口固定传入 `ProjectContext(workbench=True)`。五个角色只接收通用根规则、可用的[工作台架构](../ARCHITECTURE.md)及职责所需的通用测试与验收章节。缺少独立架构时不回退到根架构。当前项目显式模块须经宿主核准并位于 `workbench/` 下。原话、历史、角色线索和本地排序均不能扩大资料来源。

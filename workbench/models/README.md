@@ -103,6 +103,8 @@ SWE 默认使用校准模型与固定低档。仅新工作台作答可显式选�
 
 ## SWE 代码定位
 
+[Codex 模型入口](codex_model.py)在获准写入的评测开发调用返回后，核对请求、角色、阶段与未摘要的最终提示中完整的[冻结经验](../knowledge/trial.py)。仅核实送达，不记录提示原文，不改变定位权限。
+
 仅显式启用 `--code-map` 时，[单次定位](fork_warmup.py)在公共预热前使用独立、临时、只读的 Codex 会话。沿用评测入口的 MCP 空配置和工具限制，禁用 shell、看图和外部浏览器，不注册工作台工具。只接受消息和推理，出现工具事件、监测中断、错误或无法核实单次用量时停止。评测临时目录中独占创建的子目录阻止重复提交，随本题清理。
 
 复用 [App Server 会话](swe_driver.py)、`run_confirmation` 和 Pydantic 输出契约。LangChain 的 `with_structured_output` 无法核实临时线程、工具事件和 CLI 用量。输入只计入本次 `warmup` 的参考资料字符，契约单独计数，全程计入本次消耗。定位输入和答复不传给公共父线程。见[隔离及本机回环测试](../../tests/test_swe_cache.py)。

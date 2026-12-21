@@ -126,6 +126,8 @@ POST `/api/cases/review` 限 32 KiB，按[严格契约](../../capture/cases.py)�
 
 ## 代码评测报告
 
+最新报告与历史接口仅在读取时由[宿主](swe_api.py)为匹配的 JP 工作台结果补入可选 `rag_assist`。原始报告不可自报该字段。缺失表示无可核对的归档，`off` 表示关闭，`unavailable` 表示记录无法核实，`recorded` 的 entries 按开发调用顺序列出至多 64 项，可为空。版本、条目编号、标题、角色、阶段、结果、检索毫秒、确认送达估算 Token 和采纳声明来自[冻结版本与计量](../../evaluation/README.md#jp-评测的-rag-辅助)，不返回提示、调用编号或模型回复。
+
 ### Gemma 独占定位的 Token 收益
 
 历史接口在 [attach_assistance](swe_api.py) 的同一批已核验归档内，仅为 JP-001 的 `gemma_only` 工作台作答补充 `gemma_assist.comparison`。不修改原报告，不启动评测。复用 [TrialMetrics.load](../../evaluation/trial_metrics.py) 的身份核验、Pydantic 的工具与阶段对账和既有读取限额。LangChain 的模型回调只能计量单次调用，无法判断两份历史作答能否配对。这里直接使用归档的工具估值和整轮实测，不重新分词。

@@ -246,8 +246,15 @@ def main() -> None:
     parser.add_argument(
         "--force-gemma", action="store_true", help="独占组 A–I 全开时，强制在定位前提取关键词"
     )
+    parser.add_argument(
+        "--rag", action="store_true", help="新 JP 工作台实际策略作答检索冻结工程经验"
+    )
     parser.add_argument("--resume-access", metavar=("REQUEST_ID", "REVISION"), nargs=2)
     args = parser.parse_args()
+    if args.rag and (
+        not args.runtime_policy or not args.case or not args.execute or args.fork or args.warm_fork
+    ):
+        parser.error("--rag 仅用于显式执行的新 JP 工作台实际策略作答")
     if args.force_gemma and not args.gemma_only:
         parser.error("--force-gemma 只能配合 --gemma-only 使用")
     if args.gemma_only and (not args.runtime_policy or not args.case or not args.execute):
@@ -313,6 +320,8 @@ def main() -> None:
             modes["code_map"] = True
         if args.runtime_policy:
             modes["runtime_policy"] = True
+        if args.rag:
+            modes["rag"] = True
         if args.gemma_only:
             modes["gemma_only"] = True
         if args.force_gemma:

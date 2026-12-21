@@ -18,6 +18,7 @@ from langsmith import tracing_context
 from pydantic import Field, ValidationError
 
 from backend.config import get_development_settings
+from workbench.knowledge.trial import VERSION, measure_rag
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.llm_log import get_llm_log_directory
 from workbench.logger.retrieval_metrics import Decision, measure_trial_attempts
@@ -324,6 +325,7 @@ def attempt(
     native_agents: bool = False,
     gemma_only: bool = False,
     force_gemma: bool = False,
+    rag: bool = False,
 ) -> Outcome:
     """一次有明确授权的调用。拒绝复用旧目录，也不根据模型消息决定是否重发。"""
     if task not in TASKS or base != base_commit(task) or arm not in ("platform", "direct"):
@@ -332,6 +334,15 @@ def attempt(
         raise ValueError("原生多 Agent 仅限新 JP-001 直连作答")
     if runtime_policy and (arm != "platform" or resume_access or fork or warm_fork or code_map):
         raise ValueError("实际策略仅支持独立的新工作台作答")
+    if type(rag) is not bool or (
+        rag
+        and (
+            not runtime_policy
+            or not task.workbench_layout
+            or get_development_settings().agent_provider != "codex"
+        )
+    ):
+        raise ValueError("冻结经验仅用于 JP 工作台 Codex 实际策略新作答")
     if force_gemma and not gemma_only:
         raise ValueError("强制触发仅限 Gemma 独占定位")
     if gemma_only:
@@ -403,6 +414,7 @@ def attempt(
                 runtime_policy,
                 force_gemma=force_gemma,
             )
+            metrics.conditions.rag = VERSION if rag else "off"
         with (
             measure_trial() as meters,
             measure_overlap() if metrics and not resume_access else nullcontext() as sample,
@@ -469,6 +481,9 @@ def _collect(
                 elif result.runtime_policy:
                     with (
                         runtime_task_scope(root, task.prompt, task.change_request),
+                        measure_rag(task.requirement)
+                        if metrics and metrics.conditions.rag == VERSION
+                        else nullcontext() as rag_trial,
                         use_evidence(
                             root,
                             task.prompt,
@@ -521,6 +536,13 @@ def _collect(
                         RoleMetrics.model_validate(r, from_attributes=True)
                         for r in current.state.dispatch_runs
                     ]
+                    if (
+                        result.runtime_policy
+                        and not resume_access
+                        and reply.request_id
+                        and rag_trial
+                    ):
+                        metrics.record_rag(rag_trial, reply.request_id, base, task.reference)
             else:
                 current = None
             if (

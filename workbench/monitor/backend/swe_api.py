@@ -16,6 +16,7 @@ from workbench.agents import Role
 from workbench.evaluation.gp_actions import GP_ACTION_NAMES
 from workbench.evaluation.gp_diagnostics import LimitDiagnostics
 from workbench.evaluation.trial_metrics import AssistUsage, TrialMetrics
+from workbench.knowledge.trial import RagAssist
 from workbench.logger.command_labels import is_command_action
 from workbench.logger.swe_tools import (
     SUBTYPE_STAGES,
@@ -346,8 +347,9 @@ class Outcome(_Record):
     )
     gp: GpDetails | None = Field(default=None, exclude_if=lambda v: v is None)
     gemma_assist: GemmaAssist | None = Field(default=None, exclude_if=lambda v: v is None)
+    rag_assist: RagAssist | None = Field(default=None, exclude_if=lambda v: v is None)
 
-    @field_validator("gemma_assist", mode="before")
+    @field_validator("gemma_assist", "rag_assist", mode="before")
     @classmethod
     def _reject_assistance(cls, value: object) -> None:
         raise ValueError("辅助指标只能由宿主从对应作答归档补入")
@@ -792,6 +794,7 @@ def attach_assistance(reports: Iterable[SweReport], root: Path) -> None:
     trials = list(_load_trials(reports, root))
     for trial in trials:
         record = trial.metrics
+        trial.side.rag_assist = record.rag_assist(trial.case.base, trial.case.reference)
         mode: Literal["static", "gemma_code", "other"] = "other"
         if record.conditions.retrieval == "static":
             mode = "static"

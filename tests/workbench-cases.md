@@ -10,6 +10,8 @@
 
 [SWE、JP 精简与复盘、GP-002 回归](../workbench/evaluation/README.md#工作台评测回归)使用模拟数据，真实 CLI 回环须显式启用。
 
+[JP 评测经验](test_swe_rag.py)用模拟回执检查开发角色隔离、最终送达和采纳匹配、策略限制、跨轮归档与异常降级。桌面端切换工作台轮次后检查「RAG 辅助」的汇总和逐题展开，缺失与零次数须分开，左侧切换不影响右侧记录。
+
 [Gemma 候选审核](../workbench/capture/README.md#训练候选审核)仅用模拟响应与临时库联测。
 
 [错误案例](test_error_cases.py)复用上述模拟入口验证采集收尾和后端审核边界。[前端交互测试](../workbench/monitor/frontend/src/error-cases.test.ts)核对错误记录的只读展示与筛选。

@@ -4,6 +4,7 @@ import { stageComparison } from './swe-breakdown.ts'
 import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
 import type { TokenComparison } from './swe-assist.ts'
+import { ragTotals, type RagAssist, type RagEntry } from './swe-rag.ts'
 import { type Outcome, pairedCases, type Stage, summarize, toolComparison, validHistory, validSnapshot } from './swe-report.ts'
 
 const passed: Outcome = {
@@ -480,6 +481,104 @@ test('辅助统计拒绝错误阶段、直连混入、无请求编号及不可�
   }
 })
 
+const hit: RagEntry = {
+  role: 'backend_developer', phase: 'task', outcome: 'hit', elapsed_ms: 15.5,
+  lesson: 'K01', title: '示例知识', tokens: 80, adoption: 'used',
+}
+const miss: RagEntry = {
+  role: 'frontend_developer', phase: 'repair', outcome: 'miss', elapsed_ms: 3,
+  lesson: null, title: null, tokens: null, adoption: null,
+}
+const recorded: RagAssist = {
+  status: 'recorded', version: 'a'.repeat(64),
+  entries: [hit, miss, { ...miss, outcome: 'error' }, { ...hit, tokens: null, adoption: null }],
+}
+const off: RagAssist = { status: 'off', version: null, entries: [] }
+const unavailable: RagAssist = { ...recorded, status: 'unavailable', entries: [] }
+
+test('RAG 仅接受有请求的 JP 工作台，校验状态、版本、命中、送达和采纳关联', () => {
+  function valid(rag_assist: unknown, changes: object = {}) {
+    return validSnapshot({ report: { ...report, cases: [{
+      ...example, platform: { ...passed, rag_assist }, ...changes,
+    }] } })
+  }
+  for (const value of [off, unavailable, recorded, { ...recorded, entries: Array(64).fill(hit) }]) assert.ok(valid(value))
+  assert.equal(valid(undefined, { direct: { ...passed, rag_assist: recorded } }), false)
+  assert.equal(valid(undefined, { platform: { ...passed, request_id: null, rag_assist: recorded } }), false)
+  assert.equal(valid(recorded, { id: 'OTHER-001' }), false)
+  for (const value of [
+    null, { ...recorded, status: 'off' }, { ...off, entries: [hit] }, { ...unavailable, entries: [miss] },
+    { ...recorded, version: null }, { ...recorded, version: 'Z'.repeat(64) }, { ...recorded, entries: Array(65).fill(hit) },
+    ...[
+      { phase: 'test' }, { role: 'project_manager' }, { elapsed_ms: -1 }, { elapsed_ms: Infinity }, { elapsed_ms: 2 ** 53 },
+      { outcome: 'miss' }, { outcome: 'error' }, { lesson: 'K1' }, { title: ' ' }, { title: '题'.repeat(81) },
+      { tokens: null }, { tokens: 0 }, { tokens: 1.2 }, { tokens: 2 ** 53 }, { adoption: 'yes' }, { raw: '额外内容' },
+    ].map(change => ({ ...recorded, entries: [{ ...hit, ...change }] })),
+    { ...recorded, entries: [{ ...miss, adoption: 'unused' }] },
+  ]) assert.equal(valid(value), false)
+  assert.equal(ragTotals([{ ...hit, adoption: null, tokens: null }]).tokens, undefined)
+  assert.equal(ragTotals([hit, { ...hit, tokens: Number.MAX_SAFE_INTEGER }]).tokens, undefined)
+})
+
+test('RAG 辅助按右侧轮次和逐题展示，保留未知计量并区分采纳反馈和整题验收', async t => {
+  const record = (id: string, rag_assist?: RagAssist) => ({
+    ...report, id, cases: [{ ...example, platform: { ...passed, rag_assist } }],
+  })
+  const other: RagAssist = { ...recorded, entries: [{ ...hit, adoption: 'unused' }, { ...hit, adoption: null }, hit] }
+  const active = record('active', recorded)
+  active.cases.push({ ...example, id: 'JP-002', platform: { ...failed, request_id: 'c'.repeat(32), rag_assist: other } })
+  const mixed = record('mixed', recorded)
+  mixed.cases.push({ ...example, id: 'JP-002', platform: { ...blocked, request_id: 'c'.repeat(32), rag_assist: unavailable } })
+  mixed.cases.push({ ...example, id: 'JP-003', platform: { ...failed, request_id: 'd'.repeat(32), rag_assist: off } })
+  const reports = [
+    active, record('idle', { ...recorded, entries: [] }), record('missing'), record('off', off),
+    record('unknown', unavailable), mixed,
+  ]
+  let reads = 0
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path !== '/api/swe/history') return Response.json([])
+    reads++
+    return Response.json({ reports, skipped: 0 })
+  })
+  const { page, browser, fire, refresh } = await mountMonitor(t, 'fixture')
+  browser.location.hash = '#swe'
+  await refresh()
+  const { choose } = recordPickers(page, fire)
+  const view = () => panel(page, 'RAG 辅助')
+  const text = () => view().textContent
+  const totals = () => view().one('tfoot').all('td').map(cell => cell.textContent)
+  const anchor = page.one('button', 'RAG 辅助')
+  await fire(anchor)
+  assert.equal(anchor.attributes.get('aria-current'), 'location')
+  assert.match(panel(page, '评测总览').textContent, /RAG 已开启.*不能单独归因/)
+  assert.match(text(), /有计量 2 \/ 2 题.*明确采纳且整题通过　JP-001.*--rag/)
+  assert.doesNotMatch(text(), /明确采纳且整题通过　JP-001、JP-002|示例知识/)
+  assert.deepEqual(totals(), ['2 题', '7', '5', '4未确认 1', '2未知 1', '1', '83.5 ms', '320', '—'])
+  await fire(view().one('button', 'JP-001'))
+  assert.match(text(), /知识版本.*a{64}.*首次开发后端开发命中K01 · 示例知识已送达已采纳.*返修前端开发未命中.*检索失败.*未确认未知/)
+  await fire(view().one('button', 'JP-002'))
+  assert.match(text(), /已送达明确未用.*已送达未知/)
+  await choose('左侧', 'missing')
+  assert.match(text(), /示例知识/)
+  await choose('右侧', 'idle')
+  assert.match(text(), /未触发检索/)
+  assert.deepEqual(totals(), ['1 题', '0', '0', '0', '0', '0', '0 ms', '0', '—'])
+  await choose('右侧', 'unknown')
+  assert.match(text(), /计量不可核实/)
+  assert.doesNotMatch(text(), /本轮合计|示例知识|0 ms/)
+  await choose('右侧', 'missing')
+  assert.match(text(), /未记录 RAG 辅助或缺少归档/)
+  await choose('右侧', 'off')
+  assert.match(text(), /本轮未开启/)
+  await choose('右侧', 'mixed')
+  assert.match(panel(page, '评测总览').textContent, /部分题确认开启 RAG/)
+  assert.match(text(), /有计量 1 \/ 3 题.*JP-002计量不可核实.*受阻.*JP-003未开启/)
+  assert.deepEqual(totals(), ['1 题', '4', '2', '1未确认 1', '1', '1', '37 ms', '80', '—'])
+  await choose('右侧', 'active')
+  assert.doesNotMatch(text(), /示例知识/)
+  assert.equal(reads, 1)
+})
+
 test('Gemma 辅助跟随工作台，区分实测、补读、静态、缺测与零次调用', async t => {
   const record = (id: string, gemma_assist?: Outcome['gemma_assist']) => ({
     ...report, id, cases: [{ ...example, platform: { ...passed, gemma_assist } }],
@@ -577,12 +676,12 @@ test('两侧候选按来源显示完整本地时间，独立选择后刷新与�
   assert.equal(canvas.length, 1)
   assert.equal(canvas[0].all('select').length, 2)
   assert.deepEqual(canvas[0].all('section').map(el => el.attributes.get('aria-label')), [
-    '评测总览', '阶段对比', 'Gemma 辅助', '工具对比', '角色对比', '逐题验收',
+    '评测总览', '阶段对比', 'Gemma 辅助', 'RAG 辅助', '工具对比', '角色对比', '逐题验收',
   ])
   const nav = canvas[0].one('nav')
   const targets = nav.all('button').filter(el => el.attributes.has('aria-controls'))
   assert.deepEqual(targets.map(el => el.attributes.get('aria-controls')), [
-    'swe-overview', 'swe-stages', 'swe-assist', 'swe-tools', 'swe-roles', 'swe-cases',
+    'swe-overview', 'swe-stages', 'swe-assist', 'swe-rag', 'swe-tools', 'swe-roles', 'swe-cases',
   ])
   assert.equal(targets[0].attributes.get('aria-current'), 'location')
   assert.ok(nav.one('button', '统计口径'))

@@ -107,7 +107,11 @@
 .swe-usage-bar i { display: block; background: var(--accent); height: 100%; border-radius: 4px; }
 .swe-share { display: grid; grid-template-columns: minmax(60px, 1fr) 10ch; align-items: center; gap: 6px; }
 .swe-overview .swe-usage-bar { margin-top: 7px; }
-.swe-assist small, .swe-overview small { display: block; color: var(--sub); font-weight: 400; font-size: 12px; margin-top: 4px; }
+.swe-assist small, .swe-rag small, .swe-overview small { display: block; color: var(--sub); font-weight: 400; font-size: 12px; margin-top: 4px; }
+.swe-rag .swe-detail-scroll { background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+.swe-rag .swe-detail-scroll :is(th, td) { padding-inline: 12px; }
+.swe-rag .swe-detail-scroll :is(th, td):nth-child(5) { white-space: normal; text-align: left; min-width: 180px; }
+.swe-rag .swe-detail-scroll th { position: sticky; top: 0; background: var(--soft); }
 .swe-search-savings { border-top: 1px solid var(--line); padding: 12px 18px; }
 .swe-search-savings > .row { gap: 12px; }
 .swe-search-savings dl {

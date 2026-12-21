@@ -16,6 +16,8 @@
 
 ## 自建 SWE 代码评测
 
+在[代码评测](http://127.0.0.1:8765/#swe)选择右侧工作台轮次，进入「Gemma 辅助」下方的「RAG 辅助」。展开有记录的题号，查看开发和返修各次命中、确认送达、采纳自报及估算成本。仅[显式开启的 JP 新作答](../evaluation/README.md#jp-评测的-rag-辅助)产生此类记录。
+
 在[代码评测页面](frontend/README.md#代码评测)查看历史轮次。点击「最新 Gemma」查看[GP 代码评测历史](../evaluation/README.md#gp-代码评测历史)。题目、隔离副本、执行命令和判分方式见[自建 SWE](../evaluation/README.md#自建-swe-代码评测)。
 
 ## 启动

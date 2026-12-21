@@ -1,14 +1,17 @@
 """只读统计的版本化归档，不依赖任务恢复格式。"""
 
 import hashlib
+import json
 from collections import Counter
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from backend.config import get_development_settings
 from workbench.agents import Role
+from workbench.knowledge.trial import VERSION, Observation, RagAssist, Trial, describe
+from workbench.logger import AgentCallId
 from workbench.logger.retrieval_metrics import Decision, SkipReason, Stage
 from workbench.monitor.backend.gemma_api import summarize_runtime
 from workbench.monitor.backend.json_body import parse_unique_json
@@ -31,6 +34,7 @@ class _Record(BaseModel):
 
 
 class RoleMetrics(_Record):
+    agent_call_id: AgentCallId | None = Field(default=None, exclude_if=lambda value: value is None)
     role: str
     phase: str
     model: str | None
@@ -58,6 +62,9 @@ class RoleMetrics(_Record):
 
 
 class Conditions(_Record):
+    rag: str | None = Field(
+        default=None, pattern=r"^(off|[a-f0-9]{64})$", exclude_if=lambda value: value is None
+    )
     policy: Literal["fixed", "runtime"]
     mode: Mode
     force_gemma: bool = Field(default=False, exclude_if=lambda value: not value)
@@ -229,6 +236,11 @@ def trial_usage(
         return None
 
 
+class RagUsage(_Record):
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    entries: list[Observation] = Field(max_length=64)
+
+
 class TrialMetrics(_Record):
     version: Literal[1]
     round_id: str
@@ -238,6 +250,7 @@ class TrialMetrics(_Record):
     build: str | None = Field(pattern=r"^[a-f0-9]{16}$")
     conditions: Conditions
     runs: list[RoleMetrics]
+    rag_usage: RagUsage | None = Field(default=None, exclude_if=lambda value: value is None)
     intervals: ReadOverlap | None = None
     read_requests: dict[str, ReadRequests] | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -252,6 +265,72 @@ class TrialMetrics(_Record):
     evidence_denials: dict[str, dict[str, Annotated[int, Field(gt=0, le=_MAX)]]] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+    @field_validator("rag_usage", mode="before")
+    @classmethod
+    def _read_rag(cls, value: object) -> RagUsage | None:
+        try:
+            return RagUsage.model_validate(value)
+        except ValidationError:
+            # 附加计量损坏时保留独立的角色和 Gemma 统计。
+            return None
+
+    def _rag_digest(
+        self, entries: list[Observation], request: str, base: str, reference: str
+    ) -> str:
+        payload = [
+            self.round_id,
+            self.case,
+            self.arm,
+            request,
+            self.build,
+            base,
+            reference,
+            self.conditions.model_dump(),
+            [entry.model_dump() for entry in entries],
+        ]
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+    def record_rag(self, trial: Trial, request: str, base: str, reference: str) -> None:
+        if trial.reliable and trial.request in (None, request) and len(trial.entries) <= 64:
+            self.rag_usage = RagUsage(
+                digest=self._rag_digest(trial.entries, request, base, reference),
+                entries=trial.entries,
+            )
+
+    def rag_assist(self, base: str, reference: str) -> RagAssist | None:
+        version = self.conditions.rag
+        if version is None:
+            return None
+        if version == "off":
+            return RagAssist(status="off", version=None, entries=[]) if not self.rag_usage else None
+        unknown = RagAssist(status="unavailable", version=version, entries=[])
+        usage = self.rag_usage
+        if (
+            version != VERSION
+            or not usage
+            or not self.request_id
+            or not self.build
+            or self.conditions.policy != "runtime"
+            or self.conditions.mode not in ("standard", "gemma_only")
+            or usage.digest != self._rag_digest(usage.entries, self.request_id, base, reference)
+        ):
+            return unknown
+        calls = [
+            (run.agent_call_id, run.role, run.phase)
+            for run in self.runs
+            if run.role in ("backend_developer", "frontend_developer")
+            and run.phase in ("task", "repair")
+        ]
+        if len({call[0] for call in calls}) != len(calls) or calls != [
+            (entry.call_id, entry.role, entry.phase) for entry in usage.entries
+        ]:
+            return unknown
+        try:
+            entries = [describe(entry) for entry in usage.entries]
+        except ValueError:
+            return unknown
+        return RagAssist(status="recorded", version=version, entries=entries)
 
     @model_validator(mode="after")
     def check_assistance(self) -> Self:

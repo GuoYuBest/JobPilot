@@ -24,6 +24,7 @@ from pydantic import Field
 
 from workbench.context.project_context import ProjectContext, load_project_documents
 from workbench.knowledge.runtime import current_reference, reference
+from workbench.knowledge.trial import trial_reference
 from workbench.logger import log_chain_end, log_chain_start, log_event
 from workbench.models.material_selection import material_stages
 from workbench.retrieval.code_search import code_guidance
@@ -95,6 +96,8 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
             if role in (Role.FRONTEND_DEVELOPER, Role.BACKEND_DEVELOPER) and (
                 lesson := current_reference()
             ):
+                references.append(lesson)
+            if lesson := trial_reference(role, phase):
                 references.append(lesson)
             if current_evidence() is None and (
                 hint := code_guidance(context.root, phase, expand=expand_file_candidates)

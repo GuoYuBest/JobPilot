@@ -37,6 +37,7 @@ from workbench.context.context_session import ContextPersistenceError
 from workbench.context.context_store import ContextStore, ContextUsage, get_context_session_id
 from workbench.context.project_context import ProjectContext, load_project_context
 from workbench.context.source_context import build_source_context
+from workbench.knowledge.trial import confirm_delivery
 from workbench.logger import is_current_request, is_request_tracked, log_event
 from workbench.tools.evidence_scope import current_evidence
 from workbench.tools.read_metrics import current_read_requests
@@ -607,6 +608,8 @@ class CodexChatModel(BaseChatModel):
             parts=parts,
             metrics=metrics if isinstance(metrics, dict) else None,
         )
+        if evaluation and can_write and role in DEVELOPERS and summary_id is None:
+            confirm_delivery(request_id, role, phase, prompt)
         if usage is not None and summary_id is not None:
             try:
                 _record_summary_usage(usage, summary_id)
