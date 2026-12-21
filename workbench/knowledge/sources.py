@@ -5,7 +5,7 @@ import json
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -18,7 +18,7 @@ from workbench.capture import cases, sample_store
 from workbench.capture.candidate_sources import _row
 from workbench.capture.desktop_source import check_text
 
-from . import corrections, procedures
+from . import corrections, gemma, procedures
 
 if TYPE_CHECKING:
     from workbench.workflow.task_store import DevelopmentTask
@@ -221,6 +221,7 @@ class _Correction:
     code: str
     stage: str
     terms: set[str]
+    pattern: corrections.Pattern | None
 
 
 def _corrections(case: cases._Case, request: str, revision: str) -> Iterator[_Correction]:
@@ -240,19 +241,30 @@ def _corrections(case: cases._Case, request: str, revision: str) -> Iterator[_Co
         if not isinstance(text, str) or len(terms := corrections.topic_terms(text)) < 2:
             continue
         method = corrections.METHODS[code]
+        pattern = None
+        if (
+            stage == "b"
+            and code in {"R1", "R3"}
+            and review.proposal
+            and gemma.is_definition_message(item.result["messages"][0]["content"])
+        ):
+            pattern = corrections.pattern_for(
+                text, item.candidate["candidates"], json.loads(review.proposal.answer)
+            )
+        focus = corrections.FOCUS[pattern.kind] if pattern else method.focus
         desktop = item.metadata["source"] == "desktop"
         entry = _entry(
             "procedure",
             item.key,
             review.version,
             f"Gemma {stage.upper()} · {method.name} · {code}",
-            f"同类任务请核对{method.focus}。",
+            f"同类任务请核对{focus}。",
             ("桌面" if desktop else "工作台") + " · 样本 " + item.key,
             revision,
             ("桌面已补证" if desktop else "工作台已确认交付") + "，该次纠正已独立核验。",
             "仅供其他请求的同环节、相似主题参考，尚未验证提示效果。",
         )
-        yield _Correction(entry, request, code, stage, terms)
+        yield _Correction(entry, request, code, stage, terms, pattern)
 
 
 def _daily(
@@ -325,7 +337,15 @@ def _daily(
         yield from _corrections(case, request, meta["revision"])
 
 
-def match_corrections(stage: str, request: str, terms: set[str]) -> set[str]:
+def match_corrections(
+    stage: str,
+    request: str,
+    terms: set[str],
+    *,
+    subject: str,
+    candidates: Sequence[str],
+    definitions: bool,
+) -> set[str]:
     """复用当前快照重放审核。只读取有审核历史的请求，不缓存可撤回的结论。"""
     settings = get_development_settings().capture
     matches: set[str] = set()
@@ -346,7 +366,11 @@ def match_corrections(stage: str, request: str, terms: set[str]) -> set[str]:
                 ):
                     continue
                 common = len(item.terms & terms)
-                if common >= 2 and 3 * common >= len(item.terms) + len(terms):
+                if common < 2:
+                    continue
+                if definitions and item.pattern and item.pattern.matches(subject, candidates):
+                    matches.add(f"{item.code}:{item.pattern.kind}")
+                elif 3 * common >= len(item.terms) + len(terms):
                     matches.add(item.code)
     return matches
 

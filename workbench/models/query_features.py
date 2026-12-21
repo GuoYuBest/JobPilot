@@ -364,7 +364,9 @@ def select_candidates(
         prompt = _HANDOFF_PROMPT
     with measure_attempt("filter" if for_search else "locate", record_tokens) as record:
         try:
-            with decisions.decision(stage, candidates, subject=text) as trace:
+            with decisions.decision(
+                stage, candidates, subject=text, definitions=prompt is _DEFINITION_PROMPT
+            ) as trace:
                 picks = decisions.isolated(_select, prompt, text, candidates, record)
                 trace.choose(picks)
                 return picks

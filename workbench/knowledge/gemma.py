@@ -72,8 +72,34 @@ _TEMPLATE = PromptTemplate.from_template(
 
 
 def _prefix(key: str, action: str) -> str:
-    cue = _CUES[key] if key in _CUES else corrections.METHODS[key]
-    return _TEMPLATE.format(key=key, action=_ACTIONS[action], focus=cue.focus)
+    code, _, kind = key.partition(":")
+    cue = _CUES[code] if code in _CUES else corrections.METHODS[code]
+    focus = corrections.FOCUS[kind] if kind else cue.focus
+    return _TEMPLATE.format(key=code, action=_ACTIONS[action], focus=focus)
+
+
+def is_definition_message(text: str) -> bool:
+    """旧快照没有提示类型标记，只认可实际主定义模板和已知定位前缀。"""
+    from workbench.models.query_features import _DEFINITION_PROMPT
+
+    base = _DEFINITION_PROMPT.format_messages(text="")[0].text
+    if not text.endswith(base):
+        return False
+    prefix = text.removesuffix(base)
+    return not prefix or any(
+        prefix == _prefix(key, "locate")
+        for key in (
+            *_CUES,
+            "R1",
+            "R2",
+            "R3",
+            "R4",
+            "R1:display",
+            "R3:entry",
+            "R1:entry",
+            "R3:display",
+        )
+    )
 
 
 def matches_summary(text: str, expected: str) -> bool:
@@ -84,7 +110,13 @@ def matches_summary(text: str, expected: str) -> bool:
 
 
 def select_reference(
-    stage: str, subject: str, candidates: Sequence[str], request: str, *, desktop: bool
+    stage: str,
+    subject: str,
+    candidates: Sequence[str],
+    request: str,
+    *,
+    desktop: bool,
+    definitions: bool = False,
 ) -> str:
     if (
         stage not in ("b", "c", "d", "e", "de", "f", "g", "h", "i")
@@ -113,7 +145,14 @@ def select_reference(
     from . import sources
 
     terms = corrections.topic_terms(text)
-    corrected = sources.match_corrections(stage, request, terms)
+    corrected = sources.match_corrections(
+        stage,
+        request,
+        terms,
+        subject=subject,
+        candidates=candidates,
+        definitions=stage == "b" and definitions,
+    )
     if corrected:
         return _prefix(next(iter(corrected)), action) if len(corrected) == 1 else ""
     matches = [

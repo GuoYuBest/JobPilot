@@ -1,6 +1,7 @@
 """在模型客户端边界核对经验、原始资料和样本契约。不访问真实模型、案例库或索引。"""
 
 import json
+import subprocess
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,7 @@ from test_capture_workflow import samples as samples
 from backend.config.settings import GemmaStages
 from workbench.agents import Role
 from workbench.agents.role_agents import invoke_role
-from workbench.capture import decisions, session
+from workbench.capture import decisions, desktop, session
 from workbench.capture.candidate_answers import validate_answer
 from workbench.context.context_store import ContextStore
 from workbench.knowledge import corrections, gemma, procedures, sources
@@ -308,3 +309,174 @@ def test_conflicting_corrections_and_allowed_summary_template() -> None:
     assert prefix.startswith("【Gemma 经验 v1/R5】")
     assert gemma.matches_summary(prefix + "原文", "原文")
     assert not gemma.matches_summary(gemma._prefix("R1", "summary") + "原文", "原文")
+
+
+_ENTRY = "新增库存预警中心页面，设置导航入口并挂载页面。"
+_ENTRY_CARDS = [
+    "ui/Routes.tsx:routes variable 引用[3]",
+    "ui/Shell.tsx:Shell function 引用[4]",
+    "ui/Routes.tsx:other variable",
+    "ui/Shell.tsx:Help function",
+]
+_DISPLAY = "调整库存预警中心页面与卡片，合并重复提醒。"
+_DISPLAY_CARDS = [
+    "ui/Board.tsx:Board function 引用[2]",
+    "ui/Badge.tsx:Badge function",
+    "ui/Board.tsx:Filter function",
+]
+
+
+@pytest.mark.parametrize(
+    ("subject", "cards", "method", "words"),
+    [
+        (_ENTRY, _ENTRY_CARDS, "R3:entry", ("导航", "挂载")),
+        (_DISPLAY, _DISPLAY_CARDS, "R1:display", ("共享组件",)),
+    ],
+)
+def test_definition_cue_only_in_system_message(
+    records: Records,
+    client: Mock,
+    catalog: Mock,
+    subject: str,
+    cards: list[str],
+    method: str,
+    words: tuple[str, ...],
+) -> None:
+    def match(*args: object, **kwargs: Any) -> set[str]:
+        return {method} if kwargs["definitions"] else set()
+
+    with patch.object(sources, "match_corrections", side_effect=match) as lookup:
+        assert not query_features.select_candidates(subject, cards, for_definitions=True)
+    assert lookup.call_args.kwargs["subject"] == subject
+    assert lookup.call_args.kwargs["candidates"] == cards
+    system, user = client.call_args.args[0]
+    cue = system.text.removesuffix(
+        query_features._DEFINITION_PROMPT.format_messages(text="")[0].text
+    )
+    assert cue == gemma._prefix(method, "locate")
+    assert cue.startswith(f"【Gemma 经验 v1/{method.split(':')[0]}】")
+    assert all(word in cue for word in words)
+    assert not any(s in cue for s in ("库存预警中心", "ui/", "[1,2]", "[1, 2]", "引用["))
+    assert json.loads(user.text) == {
+        "task": subject,
+        "candidates": [{"id": i, "symbol": card} for i, card in enumerate(cards, 1)],
+    }
+    assert _candidate(records).result["messages"][0]["content"] == system.text
+    assert client.call_count == 1
+
+
+def test_plain_named_and_conflicting_methods_keep_original_prompt(
+    records: Records, client: Mock, catalog: Mock
+) -> None:
+    cards = [_ENTRY_CARDS[0], "ui/Shell.tsx:Layout.Shell function 引用[3]", _ENTRY_CARDS[2]]
+    with patch.object(sources, "match_corrections", return_value=set()) as lookup:
+        query_features.select_candidates(_ENTRY, cards)
+        assert lookup.call_args.kwargs["definitions"] is False
+        query_features.select_candidates(_ENTRY + "定位 Layout.Shell", cards, for_definitions=True)
+        assert lookup.call_args.kwargs["definitions"] is False
+        lookup.return_value = {"R3:entry", "R3:display"}
+        query_features.select_candidates(_ENTRY, _ENTRY_CARDS, for_definitions=True)
+        assert lookup.call_args.kwargs["definitions"] is True
+    prompts = (
+        query_features._SELECTION_PROMPT,
+        query_features._NAMED_PROMPT,
+        query_features._DEFINITION_PROMPT,
+    )
+    assert [call.args[0][0].text for call in client.call_args_list] == [
+        prompt.format_messages(text="")[0].text for prompt in prompts
+    ]
+
+
+def test_definition_history_requires_exact_template_and_known_prefix() -> None:
+    base = query_features._DEFINITION_PROMPT.format_messages(text="")[0].text
+    assert gemma.is_definition_message(base)
+    for code in ("R1", "R3", "R1:entry", "R3:entry", "R1:display", "R3:display"):
+        cue = gemma._prefix(code, "locate")
+        assert gemma.is_definition_message(cue + base)
+        assert not gemma.is_definition_message(cue + "任意历史附言" + base)
+    for prompt in (query_features._SELECTION_PROMPT, query_features._NAMED_PROMPT):
+        system = prompt.format_messages(text="")[0].text
+        assert not gemma.is_definition_message(system)
+        assert not gemma.is_definition_message(gemma._prefix("R1", "locate") + system)
+
+
+def test_entry_rewrite_requires_business_and_both_definitions() -> None:
+    pattern = corrections.pattern_for(_ENTRY, _ENTRY_CARDS, [1, 2])
+    assert pattern and pattern.kind == "entry"
+    rewrite = "为库存预警中心新增页面，定位菜单配置和页面挂载。"
+    assert pattern.matches(rewrite, list(reversed(_ENTRY_CARDS[:2])) + _ENTRY_CARDS[2:])
+    assert not pattern.matches(rewrite.replace("库存预警中心", "物流账单审计"), _ENTRY_CARDS)
+    assert not pattern.matches("库存预警中心只新增导航入口，页面挂载已有。", _ENTRY_CARDS)
+    assert not pattern.matches("新增库存预警中心页面入口，定位导航配置", _ENTRY_CARDS)
+    assert not pattern.matches("库存预警中心页面新增一列，展示更新时间。", _ENTRY_CARDS)
+    assert not pattern.matches("库存预警中心页面增加导出按钮，展示记录。", _ENTRY_CARDS)
+    assert not pattern.matches("新增库存预警中心页面的导出按钮，展示记录。", _ENTRY_CARDS)
+    admin = corrections.pattern_for("在管理后台" + _ENTRY, _ENTRY_CARDS, [1, 2])
+    assert admin and not admin.matches("在管理后台添加合同签署页面，展示付款信息。", _ENTRY_CARDS)
+    assert not pattern.matches("不要新增库存预警中心页面，排除导航与挂载。", _ENTRY_CARDS)
+    assert not pattern.matches(rewrite, _ENTRY_CARDS + [_ENTRY_CARDS[0]])
+    assert not pattern.matches(rewrite, [_ENTRY_CARDS[0], _ENTRY_CARDS[3]])
+    assert not corrections.pattern_for(_ENTRY, _ENTRY_CARDS, [1, 3])
+
+
+def test_display_rewrite_tracks_reference_after_reordering() -> None:
+    pattern = corrections.pattern_for(_DISPLAY, _DISPLAY_CARDS, [1, 2])
+    assert pattern and pattern.kind == "display"
+    rewrite = "库存预警中心合并重复警告，核对主页面和共享组件。"
+    changed = [_DISPLAY_CARDS[0], _DISPLAY_CARDS[2], _DISPLAY_CARDS[1]]
+    assert not pattern.matches(rewrite, changed)
+    changed[0] = "ui/Board.tsx:Board function 引用[3]"
+    assert pattern.matches(rewrite, changed)
+    assert not pattern.matches("库存预警中心页面与卡片，订单去重并显示成功提示。", changed)
+    assert not pattern.matches("库存预警中心页面与卡片，合并重复订单并显示成功提示。", changed)
+    assert not pattern.matches("库存预警中心页面与卡片，合并重复订单且弹出成功提示。", changed)
+    assert not pattern.matches("库存预警中心合并重复订单时提示冲突，页面及组件处理。", changed)
+    assert not pattern.matches(
+        "库存预警中心需要统一告警级别的配色，页面与组件采用相同样式。", changed
+    )
+    assert not pattern.matches("库存预警中心仅改主页面，排除共享组件的重复提醒。", changed)
+    assert not corrections.pattern_for(_DISPLAY, _DISPLAY_CARDS, [1, 3])
+
+
+def test_reviewed_display_across_requests_end_to_end(model: Mock) -> None:
+    """低词重合时，只有两次调用的目标、组件、引用和当前审核都符合才发送。"""
+    files = ["workbench/monitor/frontend/src/" + s for s in ("Board.tsx", "Badge.tsx")]
+    cards = [card.replace("ui/", "workbench/monitor/frontend/src/") for card in _DISPLAY_CARDS]
+    for path in files:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"export function {target.stem}() {{ return null }}", encoding="utf8")
+    subprocess.run(["git", "add", "--", *files], check=True)
+    original = {**desk._TASK, "task": _DISPLAY, "files": files}
+    changed = "库存预警中心合并重复警告，核对主页面和共享组件。"
+    x, y = map(corrections.topic_terms, (_DISPLAY, changed))
+    assert 3 * len(x & y) < len(x) + len(y)
+
+    def lookup(text: str, pool: list[str]) -> str:
+        return gemma.select_reference("b", text, pool, "f" * 32, desktop=True, definitions=True)
+
+    with patch.object(desktop, "build_candidate_cards", return_value=cards):
+        batch = desk._call("start", original)
+        key = desk._call(
+            "finish",
+            {"run": batch["run"], "request_id": batch["request_id"], "evidence": desk._EVIDENCE},
+        )["id"]
+        [row] = cli._call("list")["items"]
+        pending = cli._call(
+            "propose", key, body={**cli._PROPOSE, "version": row["version"], "answer": "[1,2]"}
+        )
+        assert not lookup(changed, cards)
+        approved = cli._call("verify", key, body={**cli._PASS, "version": pending["version"]})
+        assert not lookup(changed.replace("库存预警中心", "订货计划中心"), cards)
+        assert not lookup(changed, [cards[0].split(" 引用")[0], *cards[1:]])
+        desk._call("start", {**original, "task": changed})
+        system, user = model.call_args.args[0]
+        assert system.text.startswith(gemma._prefix("R1:display", "locate"))
+        assert json.loads(user.text)["task"] == changed
+        assert model.call_count == 2
+        cli._call(
+            "reject",
+            key,
+            body={"version": approved["version"], "reviewer": "丙", "reason": "证据变更"},
+        )
+        assert not lookup(changed, cards)

@@ -217,6 +217,7 @@ def decision(
     candidates: Sequence[str] = (),
     *,
     subject: str = "",
+    definitions: bool = False,
     kind: Kind | None = None,
     provided: Sequence[int] = (),
     originals: Sequence[str] | None = None,
@@ -254,7 +255,12 @@ def decision(
                 from workbench.knowledge.gemma import select_reference
 
                 item.progress.reference = select_reference(
-                    stage, subject, candidates, scope.request_id, desktop=scope.desktop
+                    stage,
+                    subject,
+                    candidates,
+                    scope.request_id,
+                    desktop=scope.desktop,
+                    definitions=definitions,
                 )
             except Exception:
                 from workbench.knowledge.runtime import _warn
