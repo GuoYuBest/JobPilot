@@ -95,7 +95,9 @@ export function CaseDataset({ state, fromCases = false }: {
         {data.invalid > 0 && '无法核实 ' + data.invalid + ' 条记录。'}</div>}
       {data.status === 'running' && <div>自动查询进度，重新打开页面可继续查看。</div>}
       {['unknown', 'failed', 'empty'].includes(data.status) && <div>{data.message} 同一版本不会重复生成。</div>}
-      {data.status === 'stale' && <div>案例来源已变化，旧版本不可下载。请在错误案例库生成新版本。</div>}
+      {data.status === 'stale' && <div>案例来源已变化，旧版本不可下载。
+        {fromCases ? '请点击本页的「Codex 生成训练集」生成新版本。' : '请在错误案例库生成新版本。'}
+      </div>}
     </>}
   </section>
 }

@@ -137,9 +137,11 @@ test('全库生成防重复，轮询和切换页面仅 GET，按最新版本下�
     else return setTimeout(callback, delay)
   })
   assert.match(main().textContent, /全库 5 条.*排除 2 条.*2 个主题.*不发送原文.*来源不完整/s)
+  assert.doesNotMatch(main().textContent, /案例来源已变化|请点击本页/)
   assert.deepEqual(state.posts, [])
   await click('Codex 生成训练集', 2)
   assert.match(main().textContent, /生成中/)
+  assert.doesNotMatch(main().textContent, /案例来源已变化|请点击本页/)
   assert.ok(main().one('button', 'Codex 生成训练集').attributes.has('disabled'))
   await go('#datasets')
   assert.match(main().textContent, /生成中/)
@@ -148,7 +150,7 @@ test('全库生成防重复，轮询和切换页面仅 GET，按最新版本下�
   await act(poll)
   assert.equal(state.reads, before + 1)
   assert.match(main().textContent, /2 条合成样本.*版本 b{12}.*同一案例.*超时.*未经审核.*不会自动训练/s)
-  assert.doesNotMatch(main().textContent, /Codex 生成训练集/)
+  assert.doesNotMatch(main().textContent, /Codex 生成训练集|案例来源已变化/)
   await click('下载 JSONL', 2)
   assert.deepEqual(downloads, ['jobpilot-gemma-bbbbbbbbbbbb.jsonl'])
   await go('#cases')
@@ -162,7 +164,7 @@ test('全库生成防重复，轮询和切换页面仅 GET，按最新版本下�
 })
 
 test('请求未确认不重发，刷新可恢复，同一版本的空结果、失败和未知均不可再次提交', async t => {
-  const { main, click, state } = await open(t, idle)
+  const { main, click, state, go } = await open(t, idle)
   const generate = () => main().one('button', 'Codex 生成训练集')
   state.reject = true
   await click('Codex 生成训练集')
@@ -172,10 +174,15 @@ test('请求未确认不重发，刷新可恢复，同一版本的空结果、�
     state.data = { ...running, status }
     await click('刷新列表')
     assert.ok(generate().attributes.has('disabled'))
-    assert.doesNotMatch(main().textContent, /下载 JSONL|模拟私有信息|未自动重发/)
+    assert.doesNotMatch(main().textContent, /下载 JSONL|模拟私有信息|未自动重发|案例来源已变化|请点击本页/)
   }
   state.data = { ...idle, status: 'stale' }
   await click('刷新列表')
   assert.equal(generate().attributes.has('disabled'), false)
+  assert.match(main().textContent, /案例来源已变化，旧版本不可下载。请点击本页的「Codex 生成训练集」生成新版本。/)
+  assert.doesNotMatch(main().textContent, /请在错误案例库生成新版本|下载 JSONL/)
+  await go('#datasets')
+  assert.match(main().textContent, /案例来源已变化，旧版本不可下载。请在错误案例库生成新版本。/)
+  assert.doesNotMatch(main().textContent, /Codex 生成训练集|下载 JSONL/)
   assert.deepEqual(state.posts, [{ action: 'generate' }])
 })
