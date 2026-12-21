@@ -1,8 +1,12 @@
 # 监测页面源码
 
+[知识页面](KnowledgePanel.tsx)与[样式](knowledge.css)按需加载。[知识接口](knowledge-api.ts)复用同源 `request`、`validText`、`count` 和 `isObject`，分别校验 `GET /api/knowledge` 的目录与开发统计、`POST /api/rag/search` 的命中项和分数。仅向检索接口发送去除首尾空白的单行问题，由[服务端](../../backend/knowledge_api.py)做最终校验。来源、正文与验证依据只按纯文本显示。沿用 `useTaskRead` 的取消与过期保护，仅这两个页面将超时设为 45 秒以等待本地模型首次加载，不轮询或自动重发。见[接口和交互回归](knowledge.test.ts)。
+
+已核对 LangChain Core 1.9.5 的 `BaseRetriever`、`BaseLoader`、`BaseDocumentTransformer`、`ChatPromptTemplate`、`BaseChatModel`、`Runnable.with_listeners` 与 LangSmith `Run.latency`，以及 `HTMLHeaderTextSplitter`、`RecursiveCharacterTextSplitter`、`ChatOllama` 和 `QdrantVectorStore`。这些 Python 接口不负责浏览器的目录筛选、导航或证据展示。检索与排序保留在服务端，前端复用 React 和现有图标，不新增依赖。
+
 错误案例的评测编号以 `e-` 开头，轮次复用[代码评测的 isId](swe-report.ts) 校验。运行日志与无采集批次的桌面故障编号以 `l-` 开头。这两种前缀的详情须没有训练样本、审核记录或转换结果。缺失请求编号时不构造链接。按题号搜索匹配标题，按轮次搜索匹配 `round_id`。列表的 `incomplete` 单独提示证据缺口，不计作无效记录数。
 
-案例库不依赖实时日志。在 [Monitor](Monitor.tsx) 进入 `#cases` 时，[useEvents](use-events.ts) 释放或跳过 SSE，避免长连接占用同源请求名额。此时隐藏实时状态和接收控制，其他页面仍遵循用户的暂停选择。
+知识库、RAG 检索和错误案例库不依赖实时日志。在 [Monitor](Monitor.tsx) 进入 `#knowledge`、`#rag` 或 `#cases` 时，[useEvents](use-events.ts) 释放或跳过 SSE，避免长连接占用同源请求名额。此时隐藏实时状态和接收控制，其他页面仍遵循用户的暂停选择。
 
 [错误案例库](ErrorCases.tsx)在 `#cases` 按需加载，只读展示异常记录。复用 `useTaskRead`、[请求链接](request-link.ts)、阶段名称和耗时格式。列表只读摘要，点选后才获取详情。[案例接口](case-api.ts)复用同源 JSON 请求、取消信号与字段检查，保留既有响应契约校验。页面只调用列表和详情接口，详情过期或读取失败时不沿用旧记录。见[模拟回归](error-cases.test.ts)。
 

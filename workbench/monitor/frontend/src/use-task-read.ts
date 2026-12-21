@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 
-// 仅轮询同源 GET。切换页面或任务、重连、提交决定时丢弃在途旧快照，避免覆盖新版本。
+// 只用于同源读取。切换页面或任务、重连、提交决定时丢弃在途旧快照，避免覆盖新版本。
 export function useTaskRead<T>(
   read: (signal: AbortSignal) => Promise<T>,
   intervalMs: number | ((data: T) => number),
@@ -8,6 +8,7 @@ export function useTaskRead<T>(
   suspended = false,
   // 同一请求收到新的流程快照时立即重读，其余日志更新不打断轮询。
   change?: object | null,
+  timeoutMs = 10000,
 ) {
   const [data, setData] = useState<T>()
   const [failure, setFailure] = useState<{ cause: unknown }>()
@@ -24,7 +25,7 @@ export function useTaskRead<T>(
     async function update() {
       let delay = intervalMs === 0 ? 0 : 10000
       try {
-        const next = await read(AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]))
+        const next = await read(AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]))
         if (controller.signal.aborted) return
         setData(next)
         setFailure(undefined)
@@ -41,6 +42,6 @@ export function useTaskRead<T>(
       controller.abort()
       window.clearTimeout(timer)
     }
-  }, [read, intervalMs, refreshKey, suspended, version, change])
+  }, [read, intervalMs, refreshKey, suspended, version, change, timeoutMs])
   return { data, failed: !!failure, error: failure?.cause, loading, refresh }
 }

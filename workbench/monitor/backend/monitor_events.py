@@ -26,6 +26,8 @@ from workbench.logger.retrieval_metrics import SKIP_EVENTS, SKIP_MESSAGES
 from workbench.logger.workflow_progress import WorkflowProgress
 
 _MESSAGES = {
+    "knowledge.failed": "开发知识不可用，保留原任务流程",
+    "knowledge.unavailable": "向量检索不可用，使用关键词",
     **dict(DESKTOP_FAILURES.values()),
     **{event: SKIP_MESSAGES[reason] for event, reason in SKIP_EVENTS.items()},
     "log.unavailable": "开发日志文件不可用",

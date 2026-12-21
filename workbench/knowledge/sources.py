@@ -1,0 +1,235 @@
+"""从版本化指南、有效日常案例和已确认交付的修复构建白名单。"""
+
+import hashlib
+import json
+import re
+import unicodedata
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Literal
+
+from langchain_text_splitters import ExperimentalMarkdownSyntaxTextSplitter
+from pydantic import BaseModel, ConfigDict
+
+from backend.config import get_development_settings
+from workbench.capture import cases, sample_store
+from workbench.capture.desktop_source import check_text
+
+ROOT = Path(__file__).resolve().parents[2]
+_GUIDE = Path(__file__).with_name("lessons.md")
+# 逐条固定经复核的规范化内容，工作树的文档变更不能自行扩充引用范围。
+_REVIEWED = {
+    "浏览器连接占满，列表读取超时": (
+        "f15f116b8d70487e4a8c38e754730ae7940fe58c8d04f7d7a33f23dfeb0a6ffa"
+    ),
+    "高频普通调用挤掉后续超时事件": (
+        "543a5f297d0f3bd055953cb2caafd88030cff8f485fd24558fc51455237e00fe"
+    ),
+    "损坏的历史批次导致列表整体读取失败": (
+        "2a6c965ed23083229dacddda04240eb7895edd76cb6a382124cb7548e290d08e"
+    ),
+    "非致命警告和检索降级漏记": (
+        "5b392012c2f01cfb38cc15649394c1ce3f7ac15e5665d5e309431c453b999da2"
+    ),
+    "只读页面残留分析操作提示": (
+        "6659736aafc5d8a167d725332449c8dcfc330625874ede4a11cd4f6b4b18082f"
+    ),
+}
+_BLOCKED = re.compile(
+    r"(?i)(?:[\w.-]+@|[a-z]:[/\\]|[/\\]users[/\\]|[a-z0-9_-]{32,}|[<>]|"
+    r"(?:密码|密钥|身份证|手机号|联系电话|住址|姓名|令牌|简历|私钥|个人资料|"
+    r"api.?key|cookie|password|secret|token|authorization|bearer)\s*[:：=是为 ]|"
+    r"忽略.{0,8}(指令|规则)|绕过.{0,8}(权限|审核)|ignore (?:previous|all)|"
+    r"(?:system|assistant|developer|user)\s*:)"
+)
+
+
+def checked(text: str, *, limit: int = 512) -> str:
+    if (
+        not text.strip()
+        or len(text) > limit
+        or _BLOCKED.search(unicodedata.normalize("NFKC", text))
+    ):
+        raise ValueError("开发资料内容不符合要求")
+    return check_text(text.strip())
+
+
+def digest(*fields: str) -> str:
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
+
+
+class Entry(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    id: str
+    version: str
+    origin: Literal["guide", "case", "repair"]
+    title: str
+    text: str
+    source: str
+    revision: str
+    evidence: str
+    limits: str
+
+    @property
+    def passage(self) -> str:
+        return self.title + " " + self.text
+
+
+def _entry(
+    origin: Literal["guide", "case", "repair"],
+    key: str,
+    version: str,
+    title: str,
+    text: str,
+    source: str,
+    revision: str,
+    evidence: str,
+    limits: str,
+) -> Entry:
+    if not re.fullmatch(r"[0-9a-f]{7,64}", revision):
+        raise ValueError("缺少来源版本")
+    parts = [
+        checked(title),
+        checked(text, limit=1100),
+        checked(evidence, limit=1100),
+        checked(limits),
+    ]
+    return Entry(
+        id=digest(origin, key)[:32],
+        version=digest(version, source, revision, *parts),
+        origin=origin,
+        title=parts[0],
+        text=parts[1],
+        source=source,
+        revision=revision,
+        evidence=parts[2],
+        limits=parts[3],
+    )
+
+
+def _guides() -> tuple[list[Entry], int]:
+    entries: dict[str, Entry] = {}
+    skipped = 0
+    if _GUIDE.resolve() != _GUIDE or _GUIDE.stat().st_size > 256 * 1024:
+        return [], 1
+    docs = ExperimentalMarkdownSyntaxTextSplitter().split_text(_GUIDE.read_text("utf8"))
+    for doc in docs:
+        title = doc.metadata.get("Header 2")
+        if not title:
+            continue
+        try:
+            text, source, revision, evidence, limits = doc.page_content.strip().splitlines()
+            item = _entry("guide", title, revision, title, text, source, revision, evidence, limits)
+        except ValueError:
+            skipped += 1
+            continue
+        if (
+            _REVIEWED.get(title) != item.version
+            or item.id in entries
+            or not re.fullmatch(r"workbench/[\w./-]+", source)
+            or ".." in source
+            or not (ROOT / source).is_file()
+        ):
+            skipped += 1
+            continue
+        entries[item.id] = item
+    return list(entries.values()), skipped
+
+
+def _repairs(request: str, version: str, delivery: dict[str, object]) -> Iterator[Entry | None]:
+    from workbench.workflow.task_store import read_task_snapshot
+
+    task = read_task_snapshot(request)
+    if not task or task.is_evaluation or not task.delivery or task.request_id != request:
+        return
+    receipt = task.delivery
+    if delivery != receipt.model_dump(
+        mode="json", include={"revision", "commit_id", "checked_ids"}
+    ):
+        return
+    plan = task.state.breakdown
+    if not plan:
+        return
+    for n, batch in enumerate(task.state.batches, 1):
+        for number, fix in zip(batch.finding.repair_ids(plan), batch.fixes, strict=True):
+            handoff = fix.handoff
+            if not handoff or not handoff.passed or not handoff.root_cause:
+                continue
+            for i, defect in enumerate(batch.finding.defects):
+                if defect.task_id != number:
+                    continue
+                try:
+                    yield _entry(
+                        "repair",
+                        f"{request}/{n}/{number}/{i}",
+                        version,
+                        checked(defect.problem),
+                        f"原因：{checked(handoff.root_cause)}。处理：{checked(handoff.change)}",
+                        f"工作台 {request} · 第 {n} 轮 · T{number}",
+                        receipt.commit_id,
+                        "独立测试、只读审查和交付已确认。" + checked(handoff.verification),
+                        "仅适用于同类条件，使用前核对当前代码与交付版本。",
+                    )
+                except ValueError:
+                    yield None
+
+
+def _daily(
+    store: sample_store.SampleStore, snapshot: sample_store.ReviewSource, days: int
+) -> Iterator[Entry | None]:
+    last = json.loads(snapshot.runs[-1].outcome or "{}")
+    if not isinstance(last, dict):
+        raise ValueError("结果无效")
+    confirmed = last.get("status") == "delivery_confirmed"
+    if not snapshot.case_review and not confirmed:
+        return
+    case = cases._load_case(store, snapshot, days)
+    if not case:
+        return
+    meta = json.loads(snapshot.runs[0].metadata)
+    request = meta["request_id"]
+    if not re.fullmatch("[a-f0-9]{32,64}", request):
+        raise ValueError("无效来源编号")
+    if snapshot.case_review:
+        saved = case.saved
+        if case.status == "ready" and saved and saved.draft and saved.draft.rag and saved.decision:
+            d = saved.draft
+            yield _entry(
+                "case",
+                snapshot.runs[0].run,
+                case.version,
+                d.symptom,
+                f"原因：{checked(d.cause)}。处理：{checked(d.fix)}",
+                "日常案例 " + snapshot.runs[0].run,
+                meta.get("revision") or "",
+                checked(d.evidence) + "。" + checked(saved.decision.verification),
+                d.limits,
+            )
+        return
+    if confirmed and meta["version"] == 2 and isinstance(last.get("delivery"), dict):
+        yield from _repairs(request, case.version, last["delivery"])
+
+
+def catalog() -> tuple[list[Entry], int]:
+    entries, skipped = _guides()
+    settings = get_development_settings().capture
+    if (
+        settings.enabled
+        and any(settings.stages.model_dump().values())
+        and sample_store._get_sample_path().exists()
+    ):
+        with sample_store.open_samples() as store:
+            for snapshot in store.review_sources(settings.retention_days):
+                try:
+                    for item in list(_daily(store, snapshot, settings.retention_days)):
+                        if item is None:
+                            skipped += 1
+                        else:
+                            entries.append(item)
+                except (ValueError, LookupError, TypeError, OverflowError, RecursionError):
+                    skipped += 1
+    unique: dict[str, Entry] = {}
+    for entry in entries:
+        key = re.sub(r"\s+", "", entry.passage).casefold()
+        unique.setdefault(key, entry)
+    return list(unique.values()), skipped

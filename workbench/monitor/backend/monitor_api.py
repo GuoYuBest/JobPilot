@@ -26,6 +26,7 @@ from .candidate_api import CANDIDATE_ROUTES, create_candidate_router
 from .case_api import CASE_ROUTES, create_case_router
 from .event_feed import EventFeed
 from .gemma_api import GEMMA_PATH, GemmaDashboard, read_gemma_dashboard
+from .knowledge_api import KNOWLEDGE_ROUTES, create_knowledge_router
 from .model_settings_api import MODEL_SETTINGS_PATH, create_model_settings_router
 from .monitor_events import EventBatch
 from .quiz_api import QUIZ_ROUTES, create_quiz_router
@@ -45,6 +46,7 @@ _STATIC_PATH = re.compile(r"/(?:index\.html|mark\.svg|assets/[\w.-]+\.(?:js|css|
 _POLL_SECONDS = 1.0
 _logger = logging.getLogger("uvicorn.monitor")
 _JSON_ROUTES = (
+    *KNOWLEDGE_ROUTES,
     *CANDIDATE_ROUTES,
     *CASE_ROUTES,
     *QUIZ_ROUTES,
@@ -150,6 +152,7 @@ def create_app(
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     app.middleware("http")(_check_access)
     app.include_router(create_task_router())
+    app.include_router(create_knowledge_router(enabled=use_workspace))
     app.include_router(create_candidate_router(enabled=use_workspace))
     app.include_router(create_assist_router())
     app.include_router(create_model_settings_router())

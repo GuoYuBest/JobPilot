@@ -11,6 +11,7 @@ from workbench.agents import Role
 from workbench.agents.role_agents import RoleAgent, RolePhase, get_agent, invoke_role
 from workbench.capture.reads import capture_reads
 from workbench.context.project_context import ProjectContext
+from workbench.knowledge.runtime import track_role
 from workbench.logger import AgentCallId, agent_call_context, is_request_tracked, log_event
 from workbench.tools.continuation import read_session
 from workbench.tools.execution_evidence import VerificationEvidence, collect_evidence
@@ -157,8 +158,11 @@ class RoleDispatch:
     def invoke_report(self, role: Role, step: Step | None = None) -> Report | None:
         """执行调用与回执校验处于同一范围。无计划时沿用单独执行契约。"""
         with agent_call_context(self.request_id, role) as call_id:
-            reply = self._invoke(role, step, call_id)
-            return read_report(reply, role, step or "task", self.state.breakdown, self.proof)
+            with track_role(self.request_id, call_id) as usage:
+                reply = self._invoke(role, step, call_id)
+                report = read_report(reply, role, step or "task", self.state.breakdown, self.proof)
+                usage.completed = bool(report and report.status == "completed")
+                return report
 
     def _invoke(self, role: Role, phase: RolePhase | None, call_id: AgentCallId) -> str:
         material = prepare_input(self.state, role, phase, self.roles, self.optional)

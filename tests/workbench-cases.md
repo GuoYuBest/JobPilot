@@ -1,5 +1,7 @@
 # 工作台分派与错误采集验收
 
+[开发知识回归](test_knowledge.py)使用临时向量库、模拟编码和角色回执，验证已确认返修进入下一轮检索，未确认和撤回内容不可见，角色隔离、降级、同源与反馈版本约束有效。桌面页面核对知识来源、相关命中、无匹配和试搜不增加使用数。
+
 [调度](test_development.py)、[档位](test_reasoning_config.py)、[定位复用](test_dispatch_context.py)、[监测](test_dispatch_monitor.py)见[离线回归](../workbench/workflow/intent/README.md#项目经理分派)。
 
 [静态定位](test_code_search.py)、[索引](test_code_index.py)、[核分](test_code_eval.py)离线验证。

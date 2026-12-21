@@ -23,6 +23,7 @@ from langchain_core.runnables.config import set_config_context
 from pydantic import Field
 
 from workbench.context.project_context import ProjectContext, load_project_documents
+from workbench.knowledge.runtime import current_reference, reference
 from workbench.logger import log_chain_end, log_chain_start, log_event
 from workbench.models.material_selection import material_stages
 from workbench.retrieval.code_search import code_guidance
@@ -91,6 +92,10 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
             role, phase, workbench_rules=rules if context.workbench else ""
         )
         if context.workbench:
+            if role in (Role.FRONTEND_DEVELOPER, Role.BACKEND_DEVELOPER) and (
+                lesson := current_reference()
+            ):
+                references.append(lesson)
             if current_evidence() is None and (
                 hint := code_guidance(context.root, phase, expand=expand_file_candidates)
             ):
@@ -198,6 +203,13 @@ def invoke_role(
         )
     state["messages"].append(HumanMessage(content=text))
     # with_listeners 合并配置时会再次读取外层链，单独向 invoke 传 config 不能隔离旧授权。
+    if (
+        context
+        and context.workbench
+        and execution_role in (Role.FRONTEND_DEVELOPER, Role.BACKEND_DEVELOPER)
+        and phase in (None, "task", "repair")
+    ):
+        reference(text, material, context.root)
     with set_config_context(
         {
             "configurable": {

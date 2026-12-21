@@ -1,5 +1,7 @@
 # 本地监控 API
 
+主工作区通过[开发知识接口](knowledge_api.py)提供同源、禁止缓存的 `GET /api/knowledge`（条目和统计）及 `POST /api/rag/search`（仅 query 单行 1–200 字，最多五条）。两者返回 items、mode、skipped，来源不可核实或独立日志服务返回 503。试搜不写使用反馈。详见[数据边界](../../knowledge/README.md)。
+
 ## 错误案例
 
 [案例接口](case_api.py)沿用仅本机同源、禁止缓存、禁查询参数、严格 JSON 与线程池边界，指定独立日志目录时禁用。GET `/api/cases` 返回摘要和异常来源数，旧批次首次读取可缓存同请求的脱敏摘要。POST `/api/cases/detail` 仅接收案例 id（1 KiB），返回事件和原始结果。日常案例保留原编号、版本、同请求样本资格和最新复盘。仅已通过的日常案例按需返回所选产物，训练 JSON 包含本机明文。

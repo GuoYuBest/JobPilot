@@ -115,6 +115,7 @@ def is_incident(event: str, level: str, status: object) -> bool:
     return is_failure_event(event, level, status) or event in {
         "codex.timeout",
         "log.unavailable",
+        "knowledge.unavailable",
         "codex.warning",
         "agent.conflict",
         "retrieval.lexical",

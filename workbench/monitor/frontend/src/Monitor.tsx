@@ -33,6 +33,9 @@ import { useTaskRead } from './use-task-read'
 import type { Workflow } from './workflow'
 import mark from '../mark.svg'
 
+const KnowledgePanel = lazy(() => import('./KnowledgePanel').catch(() => ({
+  default: () => <main role="alert">知识页面加载失败，请刷新浏览器。</main>,
+})))
 const ErrorCases = lazy(() => import('./ErrorCases').catch(() => ({
   default: () => <main role="alert">错误案例库加载失败，请刷新浏览器。</main>,
 })))
@@ -191,7 +194,9 @@ function readTheme() {
 export function Monitor() {
   const [page, setPage] = useState(currentPage)
   const { view } = page
-  const { traces, connection, paused, setPaused, reconnect, data } = useEvents(view === 'cases')
+  const knowledge = view === 'knowledge' || view === 'rag'
+  const onDemand = knowledge || view === 'cases'
+  const { traces, connection, paused, setPaused, reconnect, data } = useEvents(onDemand)
   const monitoring = view === 'monitor'
   const panel = monitoring ? '' : view === 'todos' ? ' show-todos' : ' show-page'
   const [pinned, setPinned] = useState(() => readRequestPin(monitoring ? window.location.hash : ''))
@@ -261,7 +266,9 @@ export function Monitor() {
         <b>JobPilot</b>
         <span className="divider" />
         <MainNavigation page={page} monitorHref={monitorHref} />
-        {view === 'cases' ? <div className="model-badge unknown"><FileClock size={16} />案例按需刷新</div> : <>
+        {onDemand ? <div className="model-badge unknown"><FileClock size={16} />
+          {knowledge ? '知识按需读取' : '案例按需刷新'}
+        </div> : <>
           <ModelBadge key={modelVersion} trace={monitoring ? trace : traces[0]} latest={!monitoring} connection={connection} />
           <div className={'connection ' + connection} aria-live="polite" title="监测台与日志服务的连接状态">
             <i />
@@ -306,6 +313,11 @@ export function Monitor() {
       <SectionNavigation page={page} monitorHref={monitorHref} />
       {view === 'planned' && <PlannedPanel page={page} monitorHref={monitorHref} />}
       {view === 'todos' && <TodoList />}
+      {knowledge && (
+        <Suspense fallback={<main role="status">正在加载{page.label}…</main>}>
+          <KnowledgePanel key={view} search={view === 'rag'} />
+        </Suspense>
+      )}
       {view === 'cases' && (
         <Suspense fallback={<main role="status">正在加载错误案例库…</main>}>
           <ErrorCases />

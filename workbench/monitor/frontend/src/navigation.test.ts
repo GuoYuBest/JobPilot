@@ -57,8 +57,6 @@ test('规划入口只展示说明，跨组切换保留请求，刷新可直达�
     ['Agent 管理', '工作流', '#workflows'],
     ['Agent 管理', 'MCP 工具', '#mcp'],
     ['Agent 管理', 'Skills 技能库', '#skills'],
-    ['知识与训练', '知识库', '#knowledge'],
-    ['知识与训练', 'RAG 检索', '#rag'],
     ['知识与训练', '模型训练', '#training'],
   ]) {
     await navigate(hash)

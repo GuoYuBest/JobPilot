@@ -6,7 +6,7 @@
 
 从「质量评测」进入 [Gemma 评测](http://127.0.0.1:8765/#gemma)，在「本轮实测」按轮次查看[六组题库](../evaluation/README.md#gemma-辅助题库)的通用指标、专项指标和成本。缺少同题日志时不比较。「模拟对照」只演示三列联动。原选材专项、普通检索和工具筛选实验收在实测页底部的「独立历史报告」。页面只读，不会启动评测或改变当前设置。详见[统计口径](backend/README.md#gemma-评测)。
 
-在本机查看[开发入口](../workflow/README.md)写入的[开发 LLM 日志](../logger/README.md)。[Python 服务](backend/README.md)在同一端口提供[TypeScript 页面](frontend/README.md)、只读事件和[原任务人工决策接口](backend/README.md#原任务人工决策)。监测台不创建开发请求，不访问业务日志和 Qdrant。
+在本机查看[开发入口](../workflow/README.md)写入的[开发 LLM 日志](../logger/README.md)。[Python 服务](backend/README.md)在同一端口提供[TypeScript 页面](frontend/README.md)、只读事件和[原任务人工决策接口](backend/README.md#原任务人工决策)。监测台不创建开发请求，不访问业务日志和业务向量库。[开发知识库](../knowledge/README.md)与 RAG 检索仅使用独立本机索引。
 
 在顶部选择「工作台」进入[项目待办](frontend/README.md#维护问题清单)，按分类和优先级跟踪日常发现的问题。也可以直接打开[默认端口的清单](http://127.0.0.1:8765/#todos)。项目初始清单随代码更新，手动修改仅保存在当前浏览器和当前端口。
 
