@@ -2,7 +2,7 @@
 
 import logging
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -77,6 +77,20 @@ class DailyDetail(Measurements):
     tools: list[DailyTool]
     assistance: DailyAssistance
     acceptance: DailyAcceptance
+    plan_issue: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+def _read_plan_issue(task: DevelopmentTask, events: Sequence[MonitorEvent]) -> str | None:
+    state = task.state
+    if state.stop_reason != "invalid_receipt" or state.phase not in ("document", "breakdown"):
+        return None
+    issue = None
+    for event in events:
+        if event.event in ("request.started", "request.confirmed", "request.resumed"):
+            issue = None
+        elif event.event == "agent.plan.failed":
+            issue = event.plan_issue if event.role is Role.PROJECT_MANAGER else None
+    return issue
 
 
 def _acceptance(task: DevelopmentTask) -> DailyAcceptance:
@@ -316,4 +330,5 @@ def read_daily_detail(directory: Path, request_id: str) -> DailyDetail | None:
         tools=tools,
         assistance=read_assistance(task, events),
         acceptance=_acceptance(task),
+        plan_issue=_read_plan_issue(task, events),
     )

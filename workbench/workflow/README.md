@@ -181,6 +181,14 @@ print(result.status, result.roles, result.message)
 
 浏览器不能调用 CLI、模型或设置角色权限。
 
+## 桌面交付登记
+
+桌面 Codex 直接完成真实日常代码任务时，主 Codex 在独立测试、只读审查和本地提交完成后，通过 [desktop_delivery.py](desktop_delivery.py) 登记本轮交付。只有可信本机桌面入口可以登记。记录绑定当前非空 HEAD，依赖主入口如实核对独测计数及只读审查，登记程序本身不运行测试、模型或工作台。
+
+将单条 UTF-8 JSON 交给 `uv run --locked python -m workbench.workflow.desktop_delivery`。填写完整的 `commit_id`、脱敏的单行 `summary`、实际运行并通过的 `python_tests`、`frontend_tests` 或 `browser_verified`。只在确有桌面浏览器验收通过时填 `browser_verified=true`，其余缺项省略。至少要有一项通过的检验记录，`review_passed` 与 `real_task` 必须以真实证据填 `true`。成功后返回 `recorded`，完全相同的登记返回 `already_recorded`，相同提交的冲突信息不能覆盖原记录。
+
+桌面登记复用任务库的工作区连接与只读读取边界，使用单独的表，不生成工作台任务编号。已有工作台交付凭据的提交不可再登记为桌面来源。桌面记录不进入原任务交付门槛、请求监测、训练采集或 SWE 报告。旧工作区缺表时只读返回空，桌面环境无法核实的用量和耗时不登记。单条损坏记录单列，保留其他可用记录。
+
 ## 原任务恢复
 
 统计入口 `read_task_snapshot` 与 `read_task_snapshots` 共用[任务库](task_store.py)的活动连接或 SQLite 只读连接，库不存在时返回空，不创建文件、表或目录。全量读取按创建倒序，不沿用近期摘要的条数上限。锁外逐行复用 `_decode_task` 核对摘要、版本、结构、索引及交付回执。无法核验的行返回 `None` 供[日常开发](../monitor/backend/README.md#日常开发)单列计数，存储故障继续上报。此路径不降级解析旧快照，不用日志补造任务，也不授予执行权限。

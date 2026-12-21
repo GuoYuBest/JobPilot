@@ -1,19 +1,30 @@
 import { useState, type ReactNode } from 'react'
 import { RefreshCw, Search } from 'lucide-react'
 import { DailyDetail } from './DailyDetail'
-import { readDaily, type DailyTask } from './daily-report'
+import { DesktopDelivery } from './DesktopDelivery'
+import { readDaily, type DailyTask, type DesktopDelivery as DesktopRecord } from './daily-report'
 import { evidenceLabels } from './evaluation'
 import { stamp } from './EvaluationParts'
 import { taskStatuses } from './task-api'
 import { useTaskRead } from './use-task-read'
 
-function taskLabel(task: DailyTask) {
+type DailyChoice = DailyTask | DesktopRecord
+
+const isWorkbench = (item: DailyChoice): item is DailyTask => 'request_id' in item
+const choiceKey = (item: DailyChoice) => isWorkbench(item) ? item.request_id : `desktop:${item.commit_id}`
+
+function taskLabel(task: DailyChoice) {
   const chars = Array.from(task.summary ?? '开发任务')
+  const summary = chars.length > 56 ? chars.slice(0, 56).join('') + '…' : chars.join('')
+  if (!isWorkbench(task)) {
+    return [stamp(task.recorded_at), '桌面 Codex', task.commit_id.slice(0, 8), summary].join(' · ')
+  }
   return [
     task.usage ? stamp(task.usage.started) : '时间未记录',
+    '工作台',
     task.status === 'completed' ? evidenceLabels[task.evidence] : taskStatuses[task.status],
     '#' + task.request_id.slice(0, 8),
-    chars.length > 56 ? chars.slice(0, 56).join('') + '…' : chars.join(''),
+    summary,
   ].join(' · ')
 }
 
@@ -24,13 +35,23 @@ export function DailyPanel({ heading }: { heading: ReactNode }) {
   const [selected, setSelected] = useState<string>()
   const [refreshIndex, setRefreshIndex] = useState(0)
   const items = data?.items ?? []
+  const desktop = data?.desktop
   const term = query.trim().replace(/^#/, '').toLowerCase()
   const rows = items.filter(t => (!state || (t.evidence === 'confirmed' ? 'confirmed' : t.status) === state)
     && (!term || t.request_id.includes(term) || t.commit_id?.includes(term) || t.summary?.toLowerCase().includes(term)))
-  const task = rows.find(row => row.request_id === selected) ?? rows[0]
-  const empty = items.length ? '没有符合筛选条件的任务' : '暂无可核实的日常开发任务'
+  const registered = (desktop?.items ?? []).filter(item => (!state || state === 'desktop-delivered')
+    && (!term || item.commit_id.includes(term) || item.summary.toLowerCase().includes(term)))
+  const choices: DailyChoice[] = [...registered, ...rows]
+  const latestRun = rows[0]?.usage?.started
+  const latestDelivery = registered[0]
+  const newest = latestDelivery && (!latestRun || Date.parse(latestDelivery.recorded_at) >= Date.parse(latestRun))
+    ? latestDelivery : rows[0]
+  const task = choices.find(item => choiceKey(item) === selected) ?? newest
+  const empty = items.length || desktop?.items.length ? '没有符合筛选条件的任务' : '暂无可核实的日常开发任务'
+  const selectedKey = task ? choiceKey(task) : ''
+  const hasNotes = data && (data.skipped > 0 || data.log_incomplete || desktop?.unavailable || !!desktop?.skipped)
   function refreshAll() {
-    if (task) setSelected(task.request_id)
+    if (task) setSelected(selectedKey)
     refresh()
     setRefreshIndex(index => index + 1)
   }
@@ -46,17 +67,18 @@ export function DailyPanel({ heading }: { heading: ReactNode }) {
     {data && <section className="swe-toolbar daily-toolbar" aria-label="日常开发任务">
       <div className="swe-picker">
         <h2>开发任务</h2>
-        <select aria-label="选择开发任务" value={task?.request_id ?? ''} disabled={!task}
-          aria-controls={task ? 'daily-selection' : undefined} title={task?.summary ?? task?.request_id}
+        <select aria-label="选择开发任务" value={selectedKey} disabled={!task}
+          aria-controls={task ? 'daily-selection' : undefined} title={task?.summary ?? (selectedKey || undefined)}
           onChange={e => setSelected(e.target.value)}>
           {!task && <option value="">{empty}</option>}
-          {rows.map(row => <option key={row.request_id} value={row.request_id}>{taskLabel(row)}</option>)}
+          {choices.map(item => <option key={choiceKey(item)} value={choiceKey(item)}>{taskLabel(item)}</option>)}
         </select>
       </div>
       <div className="daily-filters row">
         <select className="outline" aria-label="筛选任务状态" value={state} onChange={e => setState(e.target.value)}>
           <option value="">全部状态</option>
-          <option value="confirmed">已核验交付</option>
+          <option value="confirmed">工作台已核验交付</option>
+          <option value="desktop-delivered">桌面交付已登记</option>
           {Object.entries(taskStatuses).map(([key, label]) =>
             <option value={key} key={key}>{label}</option>)}
         </select>
@@ -64,11 +86,15 @@ export function DailyPanel({ heading }: { heading: ReactNode }) {
           placeholder="任务摘要、请求编号或提交" value={query} onChange={e => setQuery(e.target.value)} /></label>
       </div>
     </section>}
-    {task && <DailyDetail key={task.request_id + '/' + task.revision} task={task} refreshKey={String(refreshIndex)} />}
+    {task && (isWorkbench(task)
+      ? <DailyDetail key={task.request_id + '/' + task.revision} task={task} refreshKey={String(refreshIndex)} />
+      : <DesktopDelivery key={selectedKey} receipt={task} />)}
     {data && !task && <p className="panel swe-blank" role="status">{empty}</p>}
-    {data && (data.skipped > 0 || data.log_incomplete) && <div className="swe-notes daily-notes" role="status">
+    {hasNotes && <div className="swe-notes daily-notes" role="status">
       {data.skipped > 0 && <span>另有 {data.skipped} 份任务快照无法核实来源，未计入日常任务。</span>}
       {data.log_incomplete && <span>监测日志不完整，部分用量可能缺失。</span>}
+      {desktop?.unavailable && <span>桌面交付记录暂不可读。</span>}
+      {!!desktop?.skipped && <span>另有 {desktop.skipped} 条桌面交付记录无法核实来源。</span>}
     </div>}
   </main>
 }

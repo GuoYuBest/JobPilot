@@ -167,6 +167,9 @@ function blockedDetail(): DailyDetailData {
 test('日常明细拒绝错配角色、用量、检索证据与交付凭据', () => {
   assert.ok(isDailyDetail(detail))
   assert.ok(isDailyDetail(blockedDetail()))
+  assert.ok(isDailyDetail({ ...blockedDetail(), plan_issue: '需求分析 · locations[1] · location_path' }))
+  assert.ok(!isDailyDetail({ ...blockedDetail(), plan_issue: '需求分析 · locations[1] · value_error\n原文' }))
+  assert.ok(!isDailyDetail({ ...blockedDetail(), plan_issue: '需求分析 · locations[-1] · value_error' }))
   assert.equal(isDailyDetail(detail, 503), false)
   for (const change of [
     { calls: [{ ...detail.calls[0], role: 'test_engineer' }] },
@@ -176,7 +179,69 @@ test('日常明细拒绝错配角色、用量、检索证据与交付凭据', ()
     { assistance: { ...detail.assistance, rag: [{ ...detail.assistance.rag[0], provided: true }] } },
     { acceptance: { ...detail.acceptance, checked_ids: [], confirmed_at: null } },
     { stop_reason: 'not-a-known-reason' },
+    { plan_issue: '需求分析 · locations[1] · value_error' },
   ]) assert.equal(isDailyDetail({ ...detail, ...change }), false)
+})
+
+test('桌面交付按提交显示登记证据，来源过滤不请求工作台详情', async t => {
+  const reads: string[] = []
+  const first = '/api/daily/' + task.request_id
+  const second = '/api/daily/' + blocked.request_id
+  const receipt = {
+    commit_id: 'e'.repeat(40), summary: '桌面导航细节', recorded_at: '2026-01-02T00:00:00Z',
+    python_tests: 2, frontend_tests: null, browser_verified: true, review_passed: true,
+  } as const
+  const data: DailyReport = {
+    items: [task, blocked], skipped: 0, log_incomplete: false,
+    desktop: { items: [receipt], skipped: 0, unavailable: false },
+  }
+  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+    if (!url.startsWith('/api/daily')) return Response.json([])
+    assert.equal(options.method, 'GET')
+    reads.push(url)
+    if (url === first) return Response.json(detail)
+    if (url === second) return Response.json({ ...blockedDetail(), plan_issue: '需求分析 · locations[1] · location_path' })
+    assert.equal(url, '/api/daily')
+    return Response.json(data)
+  })
+  const { page, browser, fire } = await mountMonitor(t, 'fixture')
+  await act(async () => {
+    browser.location.hash = '#swe-daily'
+    browser.dispatchEvent(new Event('hashchange'))
+  })
+  const overview = tableFor(page, '桌面交付登记')
+  assert.deepEqual(reads, ['/api/daily'])
+  assert.match(page.textContent, /桌面 Codex.*桌面交付已登记.*桌面导航细节/s)
+  assert.deepEqual(overview.one('tbody').one('tr').all('td').map(cell => cell.textContent),
+    ['2', '未记录', '已登记通过', '已登记通过'])
+  assert.equal(overview.one('code').attributes.get('title'), receipt.commit_id)
+  assert.doesNotMatch(page.textContent, /查看运行监测|总 Token/)
+
+  const state = page.all('select').find(node => node.attributes.get('aria-label') === '筛选任务状态')
+  assert.ok(state)
+  state.value = 'confirmed'
+  await fire(state, 'change')
+  assert.deepEqual(reads, ['/api/daily', first])
+  assert.equal(page.one('a', '查看运行监测').attributes.get('href'), '#request=' + task.request_id)
+  state.value = 'desktop-delivered'
+  await fire(state, 'change')
+  assert.deepEqual(reads, ['/api/daily', first])
+  const select = page.all('select').find(node => node.attributes.get('aria-label') === '选择开发任务')
+  assert.ok(select)
+  assert.deepEqual(select.all('option').map(option => option.attributes.get('value')), [`desktop:${receipt.commit_id}`])
+  state.value = ''
+  await fire(state, 'change')
+  select.value = blocked.request_id
+  await fire(select, 'change')
+  assert.deepEqual(reads, ['/api/daily', first, second])
+  assert.match(page.textContent, /回执校验.*需求分析 · locations\[1\] · location_path.*下标从 0 开始/s)
+  assert.doesNotMatch(page.textContent, /浏览器核验/)
+
+  select.value = `desktop:${receipt.commit_id}`
+  await fire(select, 'change')
+  await fire(page.one('button', '刷新任务'))
+  assert.deepEqual(reads, ['/api/daily', first, second, '/api/daily'])
+  assert.ok(tableFor(page, '桌面交付登记'))
 })
 
 test('刷新后新增排在前面的任务时仍保留默认选中的详情', async t => {
@@ -289,6 +354,7 @@ test('单任务表格连续展示，定位时保留其他表与任务隔离', as
   assert.equal(scroll.mock.callCount(), 0)
   assert.equal(page.one('a', '查看运行监测').attributes.get('href'), '#request=' + blocked.request_id)
   assert.match(page.textContent, /未收到合规的执行回执/)
+  assert.match(page.textContent, /回执校验\s*未记录/)
   assert.ok(resolveFirst)
   assert.ok((aborted as AbortSignal | null)?.aborted)
   await act(async () => resolveFirst?.(Response.json(detail)))

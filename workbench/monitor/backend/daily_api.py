@@ -1,6 +1,7 @@
 """只读展示本工作区的开发任务及可核对的监测用量。"""
 
 import logging
+import sqlite3
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ from pydantic import AwareDatetime, Field
 from workbench.agents import Role
 from workbench.evaluation.evaluation import Measurements, RequestScore, measure
 from workbench.workflow.delivery import EvidenceGap, delivery_gap
+from workbench.workflow.desktop_delivery import DesktopDelivery, read_desktop_deliveries
 from workbench.workflow.intent.dispatch import DispatchRun
 from workbench.workflow.intent.intent_router import match_roles
 from workbench.workflow.intent.task_state import TaskPhase, TaskStatus
@@ -47,10 +49,26 @@ class DailyTask(Measurements):
     usage: DailyUsage | None = None
 
 
+class DesktopReport(Measurements):
+    items: list[DesktopDelivery] = Field(default_factory=list)
+    skipped: int = 0
+    unavailable: bool = False
+
+
 class DailyReport(Measurements):
     items: list[DailyTask]
     skipped: int
     log_incomplete: bool = False
+    desktop: DesktopReport | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+def _read_desktop_report() -> DesktopReport | None:
+    try:
+        items, skipped = read_desktop_deliveries()
+    except (OSError, sqlite3.Error) as error:
+        _logger.warning("桌面交付登记不可用 | type=%s", type(error).__name__)
+        return DesktopReport(unavailable=True)
+    return DesktopReport(items=items, skipped=skipped) if items or skipped else None
 
 
 def describe_daily_task(task: DevelopmentTask) -> DailyTask | None:
@@ -143,7 +161,7 @@ def _history(directory: Path, tokens: dict[str, DailyTokens]) -> Iterator[Monito
 
 
 def read_daily(directory: Path) -> DailyReport:
-    report = DailyReport(items=[], skipped=0)
+    report = DailyReport(items=[], skipped=0, desktop=_read_desktop_report())
     tokens: dict[str, DailyTokens] = {}
     for task in read_task_snapshots():
         if task is None:

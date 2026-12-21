@@ -21,7 +21,24 @@ export type DailyTask = Pick<TaskView, 'request_id' | 'summary' | 'status' | 'ph
   usage: DailyUsage | null
 }
 
-export type DailyReport = { items: DailyTask[]; skipped: number; log_incomplete: boolean }
+export type DesktopDelivery = {
+  commit_id: string
+  summary: string
+  recorded_at: string
+  python_tests: number | null
+  frontend_tests: number | null
+  browser_verified: true | null
+  review_passed: true
+}
+
+type DesktopReport = { items: DesktopDelivery[]; skipped: number; unavailable: boolean }
+
+export type DailyReport = {
+  items: DailyTask[]
+  skipped: number
+  log_incomplete: boolean
+  desktop?: DesktopReport
+}
 
 function isUsage(value: unknown): value is DailyUsage {
   if (!isObject(value) || Object.keys(value).length !== 6) return false
@@ -45,9 +62,29 @@ export function isDailyTask(value: unknown): value is DailyTask {
   return evidence === 'confirmed' ? typeof commit_id === 'string' && /^[0-9a-f]{40}$/.test(commit_id) : commit_id === null
 }
 
+function isDesktopDelivery(value: unknown): value is DesktopDelivery {
+  if (!isObject(value) || Object.keys(value).length !== 7) return false
+  const { commit_id, summary, recorded_at, python_tests, frontend_tests, browser_verified, review_passed } = value
+  const knownTests = (tests: unknown) => tests === null || (count(tests) && tests > 0)
+  return typeof commit_id === 'string' && /^[0-9a-f]{40}$/.test(commit_id)
+    && validText(summary, 240) && !/[\x00-\x1f\x7f]/.test(summary)
+    && typeof recorded_at === 'string' && caseDate(recorded_at) && /(Z|[+-]\d\d:\d\d)$/.test(recorded_at)
+    && knownTests(python_tests) && knownTests(frontend_tests)
+    && (browser_verified === null || browser_verified === true) && review_passed === true
+    && (python_tests !== null || frontend_tests !== null || browser_verified === true)
+}
+
+function isDesktopReport(value: unknown): value is DesktopReport {
+  return isObject(value) && Object.keys(value).length === 3 && count(value.skipped)
+    && typeof value.unavailable === 'boolean' && Array.isArray(value.items) && value.items.every(isDesktopDelivery)
+    && new Set(value.items.map(item => item.commit_id)).size === value.items.length
+}
+
 export function isDailyReport(data: unknown, status = 200): data is DailyReport {
-  if (status !== 200 || !isObject(data) || Object.keys(data).length !== 3 || !Array.isArray(data.items)
+  if (status !== 200 || !isObject(data) || !Array.isArray(data.items)
     || !count(data.skipped) || typeof data.log_incomplete !== 'boolean') return false
+  const hasDesktop = Object.hasOwn(data, 'desktop')
+  if (Object.keys(data).length !== (hasDesktop ? 4 : 3) || (hasDesktop && !isDesktopReport(data.desktop))) return false
   const ids = new Set<string>()
   for (const item of data.items) {
     if (!isDailyTask(item) || ids.has(item.request_id)) return false

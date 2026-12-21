@@ -60,6 +60,8 @@ function Overview({ detail }: { detail: DailyDetailData }) {
     <div className="swe-notes daily-fieldset">
       {usage && <p>开始时间　{stamp(usage.started)}</p>}
       {stop && <p><b>停止原因</b>　{stopReasons[stop]}</p>}
+      {stop === 'invalid_receipt' && <p><b>回执校验</b>　{detail.plan_issue
+        ? <><code>{detail.plan_issue}</code><span>（下标从 0 开始）</span></> : missing}</p>}
       {causes.length > 0 && <p><b>工具失败原因</b>　{causes.join('、')}</p>}
       {incomplete && <p role="status">本任务的监测记录有缺口，部分用量无法核实。</p>}
     </div>

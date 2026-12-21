@@ -60,3 +60,26 @@ test('日志未知值与零分开，拒绝缓存超出输入、非法时间和�
     { output_tokens: 0.5 }, { tool_failures: -1 }, { tool_failures: undefined }, { payload: '' },
   ]) assert.ok(!accepts({ usage: { ...usage, ...patch } }))
 })
+
+test('桌面收据单列当前证据，不接受重复、缺证或混入工作台字段', () => {
+  const receipt = {
+    commit_id: 'd'.repeat(40), summary: '调整导航文案', recorded_at: timestamp,
+    python_tests: 12, frontend_tests: null, browser_verified: null, review_passed: true,
+  }
+  const desktop = { items: [receipt], skipped: 0, unavailable: false }
+  assert.ok(isDailyReport({ ...empty, items: [task], desktop }))
+  assert.ok(isDailyReport({ ...empty, items: [task], desktop: { items: [], skipped: 1, unavailable: true } }))
+  assert.ok(!isDailyReport({ ...empty, desktop: { ...desktop, items: [receipt, receipt] } }))
+  assert.ok(!isDailyReport({ ...empty, desktop: null }))
+  for (const patch of [
+    { commit_id: 'd'.repeat(7) },
+    { summary: '带有\n换行的摘要' },
+    { recorded_at: '2026-01-01T00:00:00' },
+    { python_tests: 0 },
+    { python_tests: null },
+    { frontend_tests: 2.5 },
+    { browser_verified: false },
+    { review_passed: false },
+    { usage },
+  ]) assert.ok(!isDailyReport({ ...empty, desktop: { ...desktop, items: [{ ...receipt, ...patch }] } }))
+})

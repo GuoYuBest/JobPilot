@@ -3,6 +3,7 @@
 import hashlib
 import json
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
@@ -24,6 +25,7 @@ from workbench.agents import Role
 from workbench.monitor.backend.monitor_api import create_app
 from workbench.workflow.chat_request import ChatRequest
 from workbench.workflow.delivery import DeliveryReceipt
+from workbench.workflow.desktop_delivery import DesktopDelivery
 from workbench.workflow.intent.dispatch import DispatchRun
 from workbench.workflow.intent.intent_recognition import IntentDecision
 from workbench.workflow.intent.task_state import TaskState
@@ -195,6 +197,67 @@ def test_detail_scope(client: TestClient, tmp_path: Path) -> None:
     assert body["task"]["commit_id"] is None and body["acceptance"]["checked_ids"] == []
     with TestClient(create_app(log_directory=tmp_path), base_url=_ORIGIN, headers=_HEADERS) as api:
         assert api.get(f"{_PATH}/{rid}").status_code == 503
+
+
+def test_desktop_deliveries_are_separate_and_optional(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rid = _insert(_stopped())
+    delivery = DesktopDelivery(
+        commit_id="a" * 40,
+        summary="虚构桌面交付",
+        recorded_at=datetime(2026, 1, 1, tzinfo=UTC),
+        python_tests=12,
+        frontend_tests=None,
+        browser_verified=None,
+        review_passed=True,
+    )
+    read = Mock(return_value=([delivery], 1))
+    monkeypatch.setattr("workbench.monitor.backend.daily_api.read_desktop_deliveries", read)
+    report = client.get(_PATH).json()
+    assert report["desktop"] == {
+        "items": [delivery.model_dump(mode="json")],
+        "skipped": 1,
+        "unavailable": False,
+    }
+    assert [row["request_id"] for row in report["items"]] == [rid]
+    assert client.get(f"{_PATH}/{delivery.commit_id}").status_code == 404
+    read.side_effect = OSError("private record")
+    response = client.get(_PATH)
+    assert response.status_code == 200 and "private record" not in response.text
+    assert response.json()["desktop"] == {"items": [], "skipped": 0, "unavailable": True}
+    assert response.json()["items"] == report["items"]
+
+
+def test_plan_issue_shows_only_latest_whitelisted_planning_failure(
+    client: TestClient, tmp_path: Path
+) -> None:
+    rid = _insert(_stopped())
+    unrelated = _insert(_stopped())
+    log = tmp_path / "llm.jsonl"
+    role = Role.PROJECT_MANAGER
+    old_issue = "需求分析 · locations[1] · location_path"
+    latest_issue = "文档定稿 · acceptance[0].when · missing"
+    start = _event("request.started", rid)
+    latest = _event("agent.plan.failed", rid, role=role, plan_issue=latest_issue)
+    old = _event("agent.plan.failed", rid, role=role, plan_issue=old_issue)
+    end = _event("request.finished", rid, status="error", elapsed_ms=2)
+    split = _event("request.confirmed", rid) + _event("request.resumed", rid)
+    foreign = _event("agent.plan.failed", unrelated, role=role, plan_issue=old_issue)
+    log.write_text(start + old + split + latest + foreign + end, encoding="utf8")
+    response = client.get(f"{_PATH}/{rid}")
+    assert response.json()["plan_issue"] == latest_issue
+    assert "PRIVATE" not in response.text and old_issue not in response.text
+    log.write_text(start + old + split + end, encoding="utf8")
+    assert "plan_issue" not in client.get(f"{_PATH}/{rid}").json()
+    log.write_text(
+        start + old + latest + _event("agent.plan.failed", rid, role=role) + end, encoding="utf8"
+    )
+    assert "plan_issue" not in client.get(f"{_PATH}/{rid}").json()
+    forged = _event("agent.plan.failed", rid, role=role, plan_issue="任意路径或原始回执")
+    log.write_text(start + forged + end, encoding="utf8")
+    result = client.get(f"{_PATH}/{rid}")
+    assert "plan_issue" not in result.json() and "任意路径" not in result.text
 
 
 @pytest.mark.parametrize(("cache", "expected"), [(3, 5), (0, 2), (None, None), (7, None)])

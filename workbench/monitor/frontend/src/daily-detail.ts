@@ -73,6 +73,7 @@ export type DailyDetailData = {
   task: DailyTask
   log_incomplete: boolean
   stop_reason: keyof typeof stopReasons | null
+  plan_issue?: string
   calls: DailyCall[]
   tools: DailyTool[]
   assistance: { gemma: GemmaRow[]; rag: RagRow[]; gemma_incomplete: boolean; rag_incomplete: boolean }
@@ -99,6 +100,9 @@ const size = (value: unknown, keys: number): value is Record<string, unknown> =>
   isObject(value) && Object.keys(value).length === keys
 const noMoreThan = (part: unknown, total: unknown) =>
   part === null || (count(part) && count(total) && part <= total)
+
+// 字段和类别的白名单由后端判断，页面只接收可独立显示的三段短标签。
+const planIssue = /^(需求分析|文档定稿|任务拆分) · (整体|未知字段|[A-Za-z]\w*(?:\[(?:0|[1-9]\d{0,2})\]|\.[A-Za-z]\w*)*) · [a-z][a-z_]*$/
 
 function isCall(value: unknown): value is DailyCall {
   if (!size(value, 9)) return false
@@ -151,10 +155,14 @@ function isCheck(value: unknown): value is CheckRow {
 }
 
 export function isDailyDetail(value: unknown, status = 200): value is DailyDetailData {
-  if (status !== 200 || !size(value, 7) || !isDailyTask(value.task) || typeof value.log_incomplete !== 'boolean'
+  if (status !== 200 || !isObject(value) || !isDailyTask(value.task) || typeof value.log_incomplete !== 'boolean'
     || (value.stop_reason !== null && !oneOf(value.stop_reason, stopReasons))
     || !Array.isArray(value.calls) || !value.calls.every(isCall)
     || !Array.isArray(value.tools) || !value.tools.every(isTool)) return false
+  const hasPlanIssue = Object.hasOwn(value, 'plan_issue')
+  if (Object.keys(value).length !== (hasPlanIssue ? 8 : 7) || (hasPlanIssue && (
+    value.stop_reason !== 'invalid_receipt' || !label(value.plan_issue, 160) || !planIssue.test(value.plan_issue)
+  ))) return false
   const { assistance, acceptance } = value
   if (!size(assistance, 4) || typeof assistance.gemma_incomplete !== 'boolean'
     || typeof assistance.rag_incomplete !== 'boolean'
