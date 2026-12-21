@@ -1,5 +1,7 @@
 # 工作台分派与错误采集验收
 
+[RAG 效果统计](test_rag_effects.py)覆盖旧回执只读兼容、无样本和真实零、桌面反馈、工作台首次调用分组、返修复发、用量缺报及同源权限。结合[开发知识](test_knowledge.py)核对多次调用只计一个任务。浏览器从质量评测进入，切换周期和刷新不能改变查询计数，未提供一组不能当作关闭 RAG。
+
 [开发知识回归](test_knowledge.py)使用临时向量库、模拟编码和角色回执，验证已确认返修进入下一轮检索，未确认和撤回内容不可见，角色隔离、降级、同源与反馈版本约束有效。桌面页面核对知识来源、相关命中、无匹配和试搜不增加使用数。
 
 [调度](test_development.py)、[档位](test_reasoning_config.py)、[定位复用](test_dispatch_context.py)、[监测](test_dispatch_monitor.py)见[离线回归](../workbench/workflow/intent/README.md#项目经理分派)。

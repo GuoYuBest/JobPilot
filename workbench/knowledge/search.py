@@ -3,6 +3,7 @@
 import logging
 from contextlib import closing
 from threading import Lock
+from time import perf_counter
 from typing import Literal
 from uuid import UUID
 
@@ -103,6 +104,13 @@ def _vectors(entries: list[Entry], query: str | None) -> dict[str, float]:
         if not scores:
             raise RuntimeError("向量来源版本无法确认")
         return scores
+
+
+def timed_read(query: str) -> tuple[Results, float]:
+    """仅开发查询计时，包含等待、同步和降级，不计启动及反馈。"""
+    started = perf_counter()
+    result = read(query)
+    return result, (perf_counter() - started) * 1000
 
 
 def read(query: str | None = None) -> Results:

@@ -33,6 +33,9 @@ import { useTaskRead } from './use-task-read'
 import type { Workflow } from './workflow'
 import mark from '../mark.svg'
 
+const RagEffects = lazy(() => import('./RagEffects').catch(() => ({
+  default: () => <main role="alert">RAG 效果页面加载失败，请刷新浏览器。</main>,
+})))
 const KnowledgePanel = lazy(() => import('./KnowledgePanel').catch(() => ({
   default: () => <main role="alert">知识页面加载失败，请刷新浏览器。</main>,
 })))
@@ -195,8 +198,9 @@ export function Monitor() {
   const [page, setPage] = useState(currentPage)
   const { view } = page
   const knowledge = view === 'knowledge' || view === 'rag'
-  const onDemand = knowledge || view === 'cases'
-  const { traces, connection, paused, setPaused, reconnect, data } = useEvents(onDemand)
+  const onDemand = knowledge ? '知识按需读取' : view === 'cases' ? '案例按需刷新'
+    : view === 'rag-effects' ? '统计按需刷新' : ''
+  const { traces, connection, paused, setPaused, reconnect, data } = useEvents(!!onDemand)
   const monitoring = view === 'monitor'
   const panel = monitoring ? '' : view === 'todos' ? ' show-todos' : ' show-page'
   const [pinned, setPinned] = useState(() => readRequestPin(monitoring ? window.location.hash : ''))
@@ -267,7 +271,7 @@ export function Monitor() {
         <span className="divider" />
         <MainNavigation page={page} monitorHref={monitorHref} />
         {onDemand ? <div className="model-badge unknown"><FileClock size={16} />
-          {knowledge ? '知识按需读取' : '案例按需刷新'}
+          {onDemand}
         </div> : <>
           <ModelBadge key={modelVersion} trace={monitoring ? trace : traces[0]} latest={!monitoring} connection={connection} />
           <div className={'connection ' + connection} aria-live="polite" title="监测台与日志服务的连接状态">
@@ -361,6 +365,11 @@ export function Monitor() {
       {view === 'gemma' && (
         <Suspense fallback={<main role="status">正在加载 Gemma 评测…</main>}>
           <GemmaPanel />
+        </Suspense>
+      )}
+      {view === 'rag-effects' && (
+        <Suspense fallback={<main role="status">正在加载 RAG 效果…</main>}>
+          <RagEffects />
         </Suspense>
       )}
       {drawer && <button className="backdrop" aria-label="收起请求历史" onClick={() => setDrawer(false)} />}

@@ -30,6 +30,7 @@ from .knowledge_api import KNOWLEDGE_ROUTES, create_knowledge_router
 from .model_settings_api import MODEL_SETTINGS_PATH, create_model_settings_router
 from .monitor_events import EventBatch
 from .quiz_api import QUIZ_ROUTES, create_quiz_router
+from .rag_effects import Effects, read_effects
 from .swe_api import (
     SWE_HISTORY_PATH,
     SWE_PATH,
@@ -46,6 +47,7 @@ _STATIC_PATH = re.compile(r"/(?:index\.html|mark\.svg|assets/[\w.-]+\.(?:js|css|
 _POLL_SECONDS = 1.0
 _logger = logging.getLogger("uvicorn.monitor")
 _JSON_ROUTES = (
+    "/api/rag/effects",
     *KNOWLEDGE_ROUTES,
     *CANDIDATE_ROUTES,
     *CASE_ROUTES,
@@ -168,6 +170,16 @@ def create_app(
         update = feed.read()
         assert update is not None
         return update[2]
+
+    @app.get("/api/rag/effects")
+    def get_rag_effects() -> Effects:
+        if not use_workspace:
+            raise HTTPException(503, "独立日志服务不访问开发知识回执。")
+        try:
+            return read_effects(directory)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            _logger.error("开发检索统计不可用 | type=%s", type(error).__name__)
+            raise HTTPException(503, "无法读取开发检索统计，请检查本机回执。") from None
 
     @app.get("/api/evaluation")
     def get_evaluation() -> EvaluationReport:

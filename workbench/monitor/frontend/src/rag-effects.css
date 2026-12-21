@@ -1,0 +1,54 @@
+.rag-effects .eval-notes a, .rag-comparison, .rag-comparison strong, .rag-legend span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.rag-effects .eval-pair { grid-template-columns: minmax(0, 1.5fr) minmax(385px, 1fr); }
+.rag-effects .eval-pair th, .rag-effects .eval-pair td { padding-inline: 12px; }
+.rag-effects .eval-cards strong { overflow-wrap: anywhere; }
+.rag-feedback {
+  display: grid;
+  align-content: center;
+  flex: 1;
+  padding: 14px 18px;
+  gap: 16px;
+}
+.rag-bar {
+  display: flex;
+  background: var(--soft);
+  height: 10px;
+  border-radius: 6px;
+  overflow: hidden;
+}
+.rag-feedback span:nth-child(1) { --segment: var(--green); }
+.rag-feedback span:nth-child(2) { --segment: var(--amber); }
+.rag-feedback span:nth-child(3) { --segment: var(--primary); }
+.rag-feedback span:nth-child(4) { --segment: var(--border); }
+.rag-bar span, .rag-legend span::before { background: var(--segment); }
+.rag-legend {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  color: var(--sub);
+  font-size: 12px;
+  gap: 8px;
+}
+.rag-legend span::before { content: ''; width: 8px; height: 8px; border-radius: 50%; }
+.rag-legend b { color: var(--ink); font-size: 14px; }
+.rag-effects > .eval-panel :is(th, td):last-child {
+  text-align: left;
+  color: var(--sub);
+  font-size: 12px;
+  white-space: normal;
+}
+.rag-effects td small { color: var(--sub); font-size: 12px; margin-left: 14px; display: inline-block; min-width: 32px; }
+.rag-comparison {
+  flex-direction: row;
+  flex-wrap: wrap;
+  padding: 13px 17px;
+  gap: 8px 18px;
+  color: var(--sub);
+  font-size: 13px;
+}
+.rag-comparison strong { color: var(--ink); }
+.rag-comparison svg { color: var(--primary); }

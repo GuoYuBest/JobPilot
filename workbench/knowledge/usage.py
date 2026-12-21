@@ -17,40 +17,85 @@ from .sources import Entry
 _lock = RLock()
 
 
-def home() -> Path:
+def home(*, create: bool = True) -> Path:
     workspace = sample_store._get_sample_path()
     folder = workspace.parent / "knowledge" / workspace.stem
     if folder.resolve() != folder.absolute():
         raise OSError("知识目录经过重定向")
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if create:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     return folder
+
+
+def _path(*, create: bool) -> Path:
+    path = home(create=create) / "usage.sqlite3"
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        f = path.with_name(path.name + suffix)
+        if (
+            f.is_symlink()
+            or f.is_junction()
+            or (f.exists() and (not f.is_file() or f.stat().st_nlink != 1))
+        ):
+            raise OSError("回执路径无效")
+    return path
+
+
+def _has_latency(db: sqlite3.Connection) -> bool:
+    return any(row[1] == "latency_ms" for row in db.execute("PRAGMA table_info(usage)"))
+
+
+def observations(since: float) -> Iterator[sqlite3.Row]:
+    """旧回执的耗时保留为空，查看统计不建库、不迁移、不清理。"""
+    with _lock:
+        path = _path(create=False)
+        if not path.exists():
+            return
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.row_factory = sqlite3.Row
+            timing = "latency_ms" if _has_latency(db) else "NULL AS latency_ms"
+            yield from db.execute(
+                "SELECT owner, created, versions, provided, result, selected, vote, "
+                + timing
+                + " FROM usage WHERE created>=?",
+                (since,),
+            )
 
 
 @contextmanager
 def _store() -> Iterator[sqlite3.Connection]:
     with _lock:
-        path = home() / "usage.sqlite3"
-        for suffix in ("", "-journal", "-wal", "-shm"):
-            f = path.with_name(path.name + suffix)
-            if f.is_symlink() or (f.exists() and f.stat().st_nlink != 1):
-                raise OSError("回执路径无效")
+        path = _path(create=True)
         with closing(sqlite3.connect(path, timeout=2)) as db, db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS usage (
                 id TEXT PRIMARY KEY, owner TEXT NOT NULL, created REAL NOT NULL,
                 versions TEXT NOT NULL,
-                provided INTEGER NOT NULL, result TEXT, selected TEXT, vote TEXT)""")
+                provided INTEGER NOT NULL, result TEXT, selected TEXT, vote TEXT,
+                latency_ms REAL)""")
+            if not _has_latency(db):
+                db.execute("ALTER TABLE usage ADD COLUMN latency_ms REAL")
             days = get_development_settings().capture.retention_days
             db.execute("DELETE FROM usage WHERE created<?", (time() - days * 86400,))
             yield db
 
 
-def record(owner: str, items: Sequence[Entry], *, provided: bool, result: str | None = None) -> str:
+def record(
+    owner: str,
+    items: Sequence[Entry],
+    *,
+    provided: bool,
+    result: str | None = None,
+    latency_ms: float | None = None,
+) -> str:
     receipt = uuid4().hex
     versions = json.dumps({item.id: item.version for item in items})
     with _store() as db:
         db.execute(
-            "INSERT INTO usage VALUES(?,?,?,?,?,?,NULL,NULL)",
-            (receipt, owner, time(), versions, int(provided and bool(items)), result),
+            "INSERT INTO usage(id,owner,created,versions,provided,result,latency_ms) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (receipt, owner, time(), versions, int(provided and bool(items)), result, latency_ms),
         )
     return receipt
 

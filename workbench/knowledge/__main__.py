@@ -36,11 +36,11 @@ def execute(data: object) -> dict[str, object]:
     owner = alias("desktop-knowledge/" + thread)
     command = TypeAdapter(_Lookup | _Vote).validate_python(data)
     if isinstance(command, _Lookup):
-        from .search import read
+        from .search import timed_read
 
-        result = read(command.query)
+        result, latency_ms = timed_read(command.query)
         offered = result.items[:3]
-        receipt = usage.record(owner, offered, provided=True)
+        receipt = usage.record(owner, offered, provided=True, latency_ms=latency_ms)
         return {
             "receipt": receipt,
             "mode": result.mode,

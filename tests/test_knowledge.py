@@ -27,6 +27,7 @@ from workbench.evaluation import issue_store
 from workbench.knowledge import runtime, search, sources, usage
 from workbench.knowledge.__main__ import execute
 from workbench.monitor.backend.monitor_api import create_app
+from workbench.monitor.backend.rag_effects import read_effects
 from workbench.workflow.confirm_delivery import confirm_delivery
 from workbench.workflow.delivery import DeliveryReceipt
 from workbench.workflow.entry import ChatRequest, get_development_task, run_development
@@ -219,6 +220,11 @@ def test_verified_repair_enters_later_development(samples: Path, cli_fixture: Mo
     assert lesson.id in cli_fixture.call_args_list[-3].kwargs["input"].decode()
     assert "历史开发参考" not in cli_fixture.call_args_list[-2].kwargs["input"].decode()
     assert usage.stats()["completed"] == 3 and usage.stats()["adopted"] == 0
+    effects = read_effects(samples.parent).windows[0]
+    assert effects.workbench.timed == 3
+    assert effects.provided.tasks == 2 and not effects.unlinked
+    assert effects.all.first_pass.value == effects.all.repairs.value == 0.5
+    assert effects.all.recurrence.n == 1 and effects.all.recurrence.value == 0
     delivered = get_development_task(result.request_id)
     assert delivered and delivered.delivery
     batch = delivered.state.batches[0]

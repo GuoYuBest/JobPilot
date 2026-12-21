@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   ArrowRight, ChartColumn, CheckCheck, ChevronDown, Clock3, FlaskConical, Gauge,
   History, Info, RefreshCw, Search, Users, Wrench,
@@ -8,32 +8,15 @@ import {
   scopes, selectScores, stateNames, summarizeScores,
   type CaseScore, type Evaluation, type Experiment, type Scope, type Score,
 } from './evaluation'
-import { duration, formatCount, intentName, roles } from './labels'
+import { MetricCards, Panel, stamp, time } from './EvaluationParts'
+import { formatCount, intentName, roles } from './labels'
 import { requestHash } from './request-link'
 import { useTaskRead } from './use-task-read'
-import './evaluation.css'
 
 type Stats = ReturnType<typeof summarizeScores>
 const titles = { overview: '质量概览', experiments: '评测实验', compare: '实验对比' }
 type EvaluationView = keyof typeof titles
 const number = (n: number | null) => formatCount(n ?? undefined)
-const stamp = (s: string) => new Date(s).toLocaleString('zh-CN', { hour12: false })
-function time(ms: number | null) {
-  if (ms == null || ms < 60000) return duration(ms ?? undefined)
-  const seconds = Math.round(ms / 1000)
-  if (seconds >= 3600) return Math.floor(seconds / 3600) + ' 小时 ' + Math.floor(seconds % 3600 / 60) + ' 分'
-  return Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒'
-}
-function Panel({ title, icon, action, children }: {
-  title: string; icon: ReactNode; action?: ReactNode; children: ReactNode
-}) {
-  return (
-    <section className="panel eval-panel" aria-label={title}>
-      <div className="panel-bar"><h2>{icon}{title}</h2>{action}</div>
-      {children}
-    </section>
-  )
-}
 
 function Cards({ stats: s }: { stats: Stats }) {
   const cards = [
@@ -42,12 +25,7 @@ function Cards({ stats: s }: { stats: Stats }) {
     [<Wrench />, '工具成功率', ratio(s.success, s.finished), number(s.success) + ' / ' + number(s.finished) + ' 次已确认调用'],
     [<Clock3 />, '耗时中位数', time(s.median), 'P95  ' + time(s.p95) + ' · ' + s.timed + ' 个样本'],
   ] as const
-  return <div className="eval-cards">
-    {cards.map(([icon,label,value,note]) => <div className="panel" key={label}>
-      <span className="eval-icon">{icon}</span>
-      <div><span>{label}</span><strong>{value}</strong><small>{note}</small></div>
-    </div>)}
-  </div>
+  return <MetricCards cards={cards} />
 }
 
 function Comparison({ groups, version, toggle, selected, choose }: {

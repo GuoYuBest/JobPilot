@@ -6,7 +6,9 @@
 
 错误案例的评测编号以 `e-` 开头，轮次复用[代码评测的 isId](swe-report.ts) 校验。运行日志与无采集批次的桌面故障编号以 `l-` 开头。这两种前缀的详情须没有训练样本、审核记录或转换结果。缺失请求编号时不构造链接。按题号搜索匹配标题，按轮次搜索匹配 `round_id`。列表的 `incomplete` 单独提示证据缺口，不计作无效记录数。
 
-知识库、RAG 检索和错误案例库不依赖实时日志。在 [Monitor](Monitor.tsx) 进入 `#knowledge`、`#rag` 或 `#cases` 时，[useEvents](use-events.ts) 释放或跳过 SSE，避免长连接占用同源请求名额。此时隐藏实时状态和接收控制，其他页面仍遵循用户的暂停选择。
+[RAG 效果](RagEffects.tsx)复用[评测面板、指标卡和耗时格式](EvaluationParts.tsx)、[百分比](evaluation.ts)及 `useTaskRead`。进入页面或手动刷新时，[统计接口](rag-effects.ts)通过同源 `request` 读取 `GET /api/rag/effects`，用 `isObject`、`count` 校验查询总量、反馈、分组与各指标分母。窗口切换只读取同一快照。失败时不保留旧结果，任务历史缺失时仍显示查询记录。LangChain 的 `Runnable.with_listeners` 和 LangSmith 的 `Run.latency` 不负责展示请求级统计或核实任务分组，浏览器只渲染[后端观察统计](../../backend/rag_effects.py)，不执行检索或模型调用。见[组件与契约回归](rag-effects.test.ts)和[统计口径](../README.md#rag-效果)。
+
+RAG 效果、知识库、RAG 检索和错误案例库不依赖实时日志。在 [Monitor](Monitor.tsx) 进入 `#rag-effects`、`#knowledge`、`#rag` 或 `#cases` 时，[useEvents](use-events.ts) 释放或跳过 SSE，避免长连接占用同源请求名额。此时隐藏实时状态和接收控制，其他页面仍遵循用户的暂停选择。
 
 [错误案例库](ErrorCases.tsx)在 `#cases` 按需加载，只读展示异常记录。复用 `useTaskRead`、[请求链接](request-link.ts)、阶段名称和耗时格式。列表只读摘要，点选后才获取详情。[案例接口](case-api.ts)复用同源 JSON 请求、取消信号与字段检查，保留既有响应契约校验。页面只调用列表和详情接口，详情过期或读取失败时不沿用旧记录。见[模拟回归](error-cases.test.ts)。
 
