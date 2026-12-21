@@ -31,6 +31,7 @@ from .knowledge_api import KNOWLEDGE_ROUTES, create_knowledge_router
 from .model_settings_api import MODEL_SETTINGS_PATH, create_model_settings_router
 from .monitor_events import EventBatch
 from .quiz_api import QUIZ_ROUTES, create_quiz_router
+from .rag_comparison import COMPARISON_PATH, RagComparison, read_rag_comparison
 from .rag_effects import Effects, read_effects
 from .swe_api import (
     SWE_HISTORY_PATH,
@@ -48,6 +49,7 @@ _STATIC_PATH = re.compile(r"/(?:index\.html|mark\.svg|assets/[\w.-]+\.(?:js|css|
 _POLL_SECONDS = 1.0
 _logger = logging.getLogger("uvicorn.monitor")
 _JSON_ROUTES = (
+    COMPARISON_PATH,
     "/api/rag/effects",
     *KNOWLEDGE_ROUTES,
     *CANDIDATE_ROUTES,
@@ -201,6 +203,16 @@ def create_app(
     app.include_router(
         create_dataset_router(directory=directory if use_workspace else None, reports=reports)
     )
+
+    @app.get(COMPARISON_PATH)
+    def get_rag_comparison() -> RagComparison:
+        if not use_workspace:
+            raise HTTPException(503, "独立日志服务不访问定位回放。")
+        try:
+            return read_rag_comparison(reports)
+        except (OSError, RuntimeError, ValueError) as error:
+            _logger.error("定位回放不可用 | type=%s", type(error).__name__)
+            raise HTTPException(503, "无法读取定位回放，请检查本机报告目录。") from None
 
     @app.get(SWE_PATH)
     def get_swe() -> SweSnapshot:

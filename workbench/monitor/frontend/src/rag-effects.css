@@ -1,4 +1,4 @@
-.rag-effects .eval-notes a, .rag-comparison, .rag-comparison strong, .rag-legend span {
+.rag-effects .summary a, .rag-legend span {
   display: flex;
   align-items: center;
   gap: 5px;
@@ -41,14 +41,13 @@
   font-size: 12px;
   white-space: normal;
 }
-.rag-effects td small { color: var(--sub); font-size: 12px; margin-left: 14px; display: inline-block; min-width: 32px; }
-.rag-comparison {
-  flex-direction: row;
-  flex-wrap: wrap;
-  padding: 13px 17px;
-  gap: 8px 18px;
-  color: var(--sub);
-  font-size: 13px;
-}
-.rag-comparison strong { color: var(--ink); }
-.rag-comparison svg { color: var(--primary); }
+.rag-effects .eval-panel td small { color: var(--sub); font-size: 12px; margin-left: 14px; display: inline-block; min-width: 32px; }
+.rag-effects .rag-replay { padding: 0; }
+.rag-replay .panel-bar { height: auto; gap: 10px; flex-wrap: wrap; }
+.rag-replay select:disabled { cursor: default; }
+.rag-replay .gemma-compare th small { white-space: normal; }
+.rag-replay .gemma-compare thead th { text-align: left; }
+.rag-replay .gemma-bar { grid-template-columns: minmax(0, 1fr) 54px 50px; }
+.rag-replay .gemma-bar em { font-style: normal; }
+.rag-replay .gemma-bar em:not([class]) { color: var(--sub); }
+.rag-replay .gemma-context { border-top: 1px solid var(--line); }

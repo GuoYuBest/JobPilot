@@ -1,5 +1,7 @@
 # 监测页面源码
 
+[RAG 定位对比](RagComparison.tsx)复用 Gemma 对照样式、`ratio`、`duration`、`formatCount`，用独立的 `useTaskRead` 和同源 `request` 读取 `GET /api/rag/comparison`。[对比契约](rag-comparison.ts)复用 `count`、`isObject` 和 `isGemmaModel`，仅同模型、同样本组且后端配对摘要一致的轮次进入对照列。LangChain 的提示、文档加载与解析切分、检索、模型和回调接口均不参与浏览器的历史汇总展示。Gemma 历史检索报告没有这组提示送达及配对摘要，故分开校验。见[切换和失败隔离回归](rag-comparison.test.ts)。
+
 [知识接口](knowledge-api.ts)用现有来源映射识别 `procedure`，供[知识库与试搜](KnowledgePanel.tsx)展示「自动提炼」及来源筛选。分类和验证依据由后端提供，页面不根据标题或关键词推断。见[知识回归](knowledge.test.ts)。
 
 [代码评测](SwePanel.tsx)按 JP 工作台作答的 `rag_learning: true` 标识独立实验，缺少请求或计量归档时仍保留。标记与 `rag_assist.status = off` 互斥。[报告校验](swe-report.ts)通过 `hasLearning` 在 `pairedCases` 阻止整轮与直连配对，阶段、工具与逐题结果复用同一判断。[Gemma 辅助](SweAssist.tsx)停用历史对照，[RAG 辅助](SweRag.tsx)按学习实验和普通组分别小计。LangChain 回调不判断评测分组，前端直接读取已有历史接口，不运行模型。见[轮次回归](swe-report.test.ts)、[计量缺失](swe-tools.test.ts)与 [GP 隔离](swe-gp.test.ts)。

@@ -59,6 +59,7 @@ test('校验 RAG 效果的时间、计数、分母、来源与分组，缺证据
 test('质量评测下按需汇总，窗口切换不发请求，按明确反馈和有效任务分别展示观察统计', async t => {
   const calls: RequestInit[] = []
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (path === '/api/rag/comparison') return Response.json({ runs: [], limited: false, skipped: 0 })
     if (path !== '/api/rag/effects') return Response.json([])
     calls.push(init)
     if (calls.length === 2) return Response.json({ detail: '内部错误示例' }, { status: 503 })
@@ -85,7 +86,7 @@ test('质量评测下按需汇总，窗口切换不发请求，按明确反馈�
   assert.equal(calls[0].mode, 'same-origin')
   assert.match(main().textContent, /跳过 2 条.*检索命中率70.0%.*知识采纳率 · 桌面66.7%2 \/ 3.*50 ms4 \/ 10/)
   assert.match(main().textContent, /反馈覆盖率 75.0%.*采纳 · 有用 1.*采纳 · 无用 1.*明确未用 1.*未反馈 1/)
-  assert.match(main().textContent, /暂无配对数据.*未提供资料不代表关闭 RAG/)
+  assert.match(main().textContent, /暂无可核验的配对数据.*未提供资料不代表关闭 RAG/)
   assert.match(main().textContent, /1 次工作台查询未计入/)
   const taskRows = main().all('table')[1].one('tbody').all('tr')
   assert.deepEqual(taskRows.map(row => row.all('strong').map(strong => strong.textContent)), [

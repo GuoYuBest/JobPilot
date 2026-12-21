@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { ArrowUpRight, ChartColumn, CheckCheck, ChevronDown, Clock3, FlaskConical, Info, Layers, MessageSquare, RefreshCw, Search, Target } from 'lucide-react'
+import { ArrowUpRight, ChartColumn, CheckCheck, ChevronDown, Clock3, Info, Layers, MessageSquare, RefreshCw, Search, Target } from 'lucide-react'
+import { RagComparison } from './RagComparison'
 import { MetricCards, Panel, stamp, time } from './EvaluationParts'
 import { ratio } from './evaluation'
 import { formatCount } from './labels'
@@ -98,8 +99,12 @@ export default function RagEffects() {
     return () => { document.title = original }
   }, [])
   return <main className="evaluation rag-effects" aria-label="RAG 效果">
+    <div className="summary"><h1>RAG 效果</h1>
+      <a className="row" href="#knowledge">查看知识库<ArrowUpRight size={14} /></a>
+    </div>
+    <RagComparison />
     <div className="summary">
-      <div className="row"><h1>RAG 效果</h1><span className="counter">日常开发观察</span></div>
+      <h2>日常开发观察</h2>
       <div className="row">
         {data && !loading && !failed && <>
           <time dateTime={data.generated_at}>更新于 {stamp(data.generated_at)}</time>
@@ -114,17 +119,12 @@ export default function RagEffects() {
     {loading ? <p role="status">正在汇总开发记录…</p> : failed || !data || !period
       ? <div role="alert" className="notice">RAG 效果统计读取失败，请检查本机服务后重试。</div> : <>
         <div className="eval-notes">
-          <span><Info size={16} />自动汇总桌面 Codex 和工作台的日常开发查询，排除网页试搜与独立评测。</span>
-          <a href="#knowledge">查看知识库<ArrowUpRight size={14} /></a>
+          <span><Info size={16} />仅统计桌面 Codex 和工作台的日常开发查询。未提供资料不代表关闭 RAG，观察分组不能证明因果。</span>
         </div>
         {data.invalid > 0 && <div className="notice" role="status">跳过 {formatCount(data.invalid)} 条损坏记录，统计可能不完整。</div>}
         <QueryResults period={period} />
         {data.history_unavailable && <div className="notice" role="status">任务历史不可用，暂时无法统计工作台开发结果。查询记录仍可查看。</div>}
         <TaskResults period={period} unavailable={data.history_unavailable} />
-        <div className="panel rag-comparison">
-          <strong><FlaskConical size={17} />RAG 开关对照 · 暂无配对数据</strong>
-          <span>未提供资料不代表关闭 RAG。A/B 对照需使用相同模型、代码版本、任务与验收标准。当前分组仅供观察，不能判断因果。</span>
-        </div>
         <details className="panel eval-details">
           <summary><Info size={17} />统计口径与数据覆盖<span>近 {period.days} 天</span><ChevronDown size={16} /></summary>
           <p>查询按发生时间统计。检索耗时仅取成功返回且有计时的查询，包含索引同步，不含进程启动和回执写入。历史缺测不补零。</p>
