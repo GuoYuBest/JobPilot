@@ -57,6 +57,10 @@ def _connect() -> sqlite3.Connection:
                 record TEXT NOT NULL
             ) STRICT;
             CREATE INDEX IF NOT EXISTS by_run ON records(run);
+            CREATE TABLE IF NOT EXISTS case_files (
+                run TEXT PRIMARY KEY REFERENCES runs(run) ON DELETE CASCADE,
+                archive TEXT, review TEXT
+            ) STRICT;
         """)
         return db
     except BaseException:
@@ -98,6 +102,9 @@ def _cutoff(retention_days: int) -> float:
 class ReviewSource:
     runs: list[SourceRun]
     history: dict[str, list[tuple[str, str]]]
+    started_at: float
+    archive: str | None
+    case_review: str | None
 
 
 def _load_source(db: sqlite3.Connection, alias: str) -> ReviewSource:
@@ -122,7 +129,11 @@ def _load_source(db: sqlite3.Connection, alias: str) -> ReviewSource:
                 "SELECT decision, source, action FROM reviews WHERE run=? ORDER BY id", (run,)
             ):
                 history.setdefault(f"{run}.{decision}", []).append((source, action))
-    return ReviewSource(runs, history)
+    started, archive, review = db.execute(
+        "SELECT started_at,archive,review FROM runs LEFT JOIN case_files USING(run) WHERE run=?",
+        (runs[0].run,),
+    ).fetchone()
+    return ReviewSource(runs, history, started, archive, review)
 
 
 class SampleStore:
@@ -242,7 +253,12 @@ class SampleStore:
         )
 
     def complete_desktop(
-        self, snapshot: ReviewSource, evidence: dict[str, object], retention_days: int
+        self,
+        snapshot: ReviewSource,
+        evidence: dict[str, object],
+        retention_days: int,
+        *,
+        errors: list[dict[str, object]] | None = None,
     ) -> None:
         """只允许未过期的同一份待补快照收尾一次，不重置采集时间。"""
         from .desktop_source import _PENDING
@@ -251,7 +267,12 @@ class SampleStore:
         if batch.outcome != _PENDING or snapshot.history:
             raise ValueError("旁路批次不在待补状态")
         outcome = json.dumps(
-            {"status": "desktop_completed", "label": "unverified", "desktop": evidence}
+            {
+                "status": "desktop_completed",
+                "label": "unverified",
+                "desktop": evidence,
+                **({"errors": errors} if errors else {}),
+            }
         )
         with _lock, self._transaction() as db:
             if (
@@ -260,6 +281,28 @@ class SampleStore:
             ):
                 raise ValueError("旁路批次已变化")
             db.execute("UPDATE runs SET outcome=? WHERE run=?", (outcome, batch.run))
+
+    def save_case(
+        self,
+        snapshot: ReviewSource,
+        retention_days: int,
+        *,
+        archive: str | None,
+        review: str | None,
+    ) -> None:
+        """按首批次关联。收尾、样本核验与案例复核共享同一份快照检查。"""
+        first = snapshot.runs[0]
+        with _lock, self._transaction() as db:
+            if (
+                not self._current(db, first.alias, retention_days)
+                or _load_source(db, first.alias) != snapshot
+            ):
+                raise ValueError("案例来源或审核已变化")
+            db.execute(
+                "INSERT INTO case_files(run,archive,review) VALUES(?,?,?) "
+                "ON CONFLICT(run) DO UPDATE SET archive=excluded.archive,review=excluded.review",
+                (first.run, archive, review),
+            )
 
     def append_review(
         self,

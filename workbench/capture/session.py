@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from backend.config.settings import CaptureSettings
 from workbench.logger import is_current_request, log_event
+from workbench.logger.llm_log import request_incidents
 
 from . import sample_store
 
@@ -150,6 +151,7 @@ class CaptureSession:
                     if delivery
                     else None,
                     "feedback": project_feedback(state, start=start) if state else None,
+                    "incidents": request_incidents(self.request_id),
                 }
             )
         except Exception:

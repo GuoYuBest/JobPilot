@@ -117,10 +117,49 @@ class DesktopEvidence(_Input):
             raise ValueError("实际使用的候选编号无效")
 
 
+class DesktopError(_Input):
+    stage: Literal["development", "test", "review", "delivery"]
+    message: _Text
+
+    @field_validator("message")
+    @classmethod
+    def check_message(cls, value: str) -> str:
+        return check_text(value)
+
+
+type DesktopErrors = Annotated[list[DesktopError], Field(min_length=1, max_length=16)]
+
+
+class ErrorReport(_Input):
+    task: _Text
+    real_task: bool
+    errors: DesktopErrors
+
+    @field_validator("task")
+    @classmethod
+    def check_task(cls, value: str) -> str:
+        return check_text(value)
+
+    @field_validator("real_task")
+    @classmethod
+    def require_real(cls, value: bool) -> bool:
+        if not value:
+            raise ValueError("仅限日常任务")
+        return value
+
+
+class ReportSource(ErrorReport):
+    source: Literal["desktop_report"]
+    version: Literal[4]
+    request_id: _Hash
+    revision: str = Field(pattern=r"^(?:[a-f0-9]{40}|[a-f0-9]{64})$")
+
+
 class Completion(_Input):
     run: str = Field(pattern=r"^[a-f0-9]{32}$")
     request_id: _Hash
     evidence: DesktopEvidence
+    errors: DesktopErrors | None = None
 
 
 def desktop_request(thread: str, revision: str, task: str) -> str:

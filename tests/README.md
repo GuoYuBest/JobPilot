@@ -8,6 +8,8 @@
 
 [Gemma 候选审核](../workbench/capture/README.md#训练候选审核)仅用模拟响应与临时库联测。
 
+[错误案例](test_error_cases.py)复用上述模拟入口，配合[前端交互测试](../workbench/monitor/frontend/src/error-cases.test.ts)验证收尾、复盘和转换。
+
 [数据库测试](test_qdrant_store.py)使用 Qdrant 内存集合、临时磁盘及 LangChain 模拟嵌入，无需服务或密钥。
 
 [工具](../workbench/workflow/README.md#固定组合与复用边界)离线回归用 `uv run --locked pytest tests -k tool`。

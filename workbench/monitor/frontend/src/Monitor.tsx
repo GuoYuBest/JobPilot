@@ -33,6 +33,9 @@ import { useTaskRead } from './use-task-read'
 import type { Workflow } from './workflow'
 import mark from '../mark.svg'
 
+const ErrorCases = lazy(() => import('./ErrorCases').catch(() => ({
+  default: () => <main role="alert">错误案例库加载失败，请刷新浏览器。</main>,
+})))
 const TrainingSamples = lazy(() => import('./TrainingSamples').catch(() => ({
   default: () => <main role="alert">训练样本页面加载失败，请刷新浏览器。</main>,
 })))
@@ -186,9 +189,9 @@ function readTheme() {
 }
 
 export function Monitor() {
-  const { traces, connection, paused, setPaused, reconnect, data } = useEvents()
   const [page, setPage] = useState(currentPage)
   const { view } = page
+  const { traces, connection, paused, setPaused, reconnect, data } = useEvents(view === 'cases')
   const monitoring = view === 'monitor'
   const panel = monitoring ? '' : view === 'todos' ? ' show-todos' : ' show-page'
   const [pinned, setPinned] = useState(() => readRequestPin(monitoring ? window.location.hash : ''))
@@ -258,20 +261,22 @@ export function Monitor() {
         <b>JobPilot</b>
         <span className="divider" />
         <MainNavigation page={page} monitorHref={monitorHref} />
-        <ModelBadge key={modelVersion} trace={monitoring ? trace : traces[0]} latest={!monitoring} connection={connection} />
-        <div className={'connection ' + connection} aria-live="polite" title="监测台与日志服务的连接状态">
-          <i />
-          {connectionLabels[connection]}
-        </div>
-        <button
-          className="outline"
-          onClick={() => (retry ? reconnect() : setPaused(!paused))}
-          title={action + '日志事件，不改变任务执行状态'}
-          aria-label={action}
-        >
-          {retry ? <RefreshCw size={15} /> : paused ? <Play size={14} /> : <Pause size={14} />}{' '}
-          <span>{action}</span>
-        </button>
+        {view === 'cases' ? <div className="model-badge unknown"><FileClock size={16} />案例按需刷新</div> : <>
+          <ModelBadge key={modelVersion} trace={monitoring ? trace : traces[0]} latest={!monitoring} connection={connection} />
+          <div className={'connection ' + connection} aria-live="polite" title="监测台与日志服务的连接状态">
+            <i />
+            {connectionLabels[connection]}
+          </div>
+          <button
+            className="outline"
+            onClick={() => (retry ? reconnect() : setPaused(!paused))}
+            title={action + '日志事件，不改变任务执行状态'}
+            aria-label={action}
+          >
+            {retry ? <RefreshCw size={15} /> : paused ? <Play size={14} /> : <Pause size={14} />}{' '}
+            <span>{action}</span>
+          </button>
+        </>}
         <span className="divider secondary" />
         <SettingsLink page={page} />
         <button
@@ -301,6 +306,11 @@ export function Monitor() {
       <SectionNavigation page={page} monitorHref={monitorHref} />
       {view === 'planned' && <PlannedPanel page={page} monitorHref={monitorHref} />}
       {view === 'todos' && <TodoList />}
+      {view === 'cases' && (
+        <Suspense fallback={<main role="status">正在加载错误案例库…</main>}>
+          <ErrorCases />
+        </Suspense>
+      )}
       {view === 'datasets' && (
         <Suspense fallback={<main role="status">正在加载训练样本…</main>}>
           <TrainingSamples />

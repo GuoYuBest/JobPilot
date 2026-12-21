@@ -120,6 +120,7 @@ export async function mountMonitor(t: TestContext, id: string) {
     clearTimeout,
   })
   let stream: EventTarget
+  const streams: { readyState: number }[] = []
   const globals = {
     IS_REACT_ACT_ENVIRONMENT: true,
     document: doc,
@@ -132,6 +133,7 @@ export async function mountMonitor(t: TestContext, id: string) {
       constructor() {
         super()
         stream = this
+        streams.push(this)
         const data = JSON.stringify({ events: [], skipped: 0, truncated: false, source: 'empty' })
         queueMicrotask(() => this.dispatchEvent(new MessageEvent('snapshot', { data })))
       }
@@ -167,6 +169,7 @@ export async function mountMonitor(t: TestContext, id: string) {
   return {
     page,
     browser,
+    streams,
     async pushEvents(events: unknown[], append = false) {
       const data = JSON.stringify({ events, skipped: 0, truncated: false, source: 'ready' })
       await act(async () => {

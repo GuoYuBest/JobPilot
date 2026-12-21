@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable, Iterator
 
+from workbench.logger.llm_log import is_failure_event
 from workbench.monitor.backend.monitor_events import MonitorEvent
 from workbench.workflow.intent.execution_report import CodeLocation, ExecutionReport
 from workbench.workflow.intent.task_state import TaskState
@@ -71,13 +72,7 @@ def _findings(state: TaskState) -> Iterator[Finding]:
 
 
 def _is_signal(row: MonitorEvent) -> bool:
-    return (
-        row.event in _SIGNALS
-        or row.event.startswith("agent.review.")
-        or row.event.endswith((".failed", ".invalid", ".blocked", ".error", "_failed"))
-        or row.level in ("ERROR", "CRITICAL")
-        or row.status in ("error", "failed", "blocked", "unavailable")
-    )
+    return row.event in _SIGNALS or is_failure_event(row.event, row.level, row.status)
 
 
 def build_timeline(

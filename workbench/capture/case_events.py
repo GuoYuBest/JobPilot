@@ -1,0 +1,218 @@
+"""只从本机日常采集请求提取故障证据。旧请求按可信来源回查白名单事件。"""
+
+import json
+from dataclasses import dataclass, replace
+from typing import Any
+
+from pydantic import TypeAdapter
+
+from backend.config import get_development_settings
+from workbench.agents import Role
+from workbench.logger.llm_log import (
+    INCIDENT_FIELDS,
+    INCIDENT_LIMIT,
+    IncidentBuffer,
+    get_llm_log_directory,
+    is_incident,
+)
+from workbench.monitor.backend.event_feed import iter_history
+from workbench.monitor.backend.monitor_events import MonitorEvent
+
+from .candidate_review import Review, ReviewConflictError
+from .candidate_sources import _check_source, _row, report_source
+from .desktop_source import DesktopErrors, check_text
+from .sample_store import ReviewSource, SampleStore
+
+type Row = dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class Incident:
+    event: str
+    message: str
+    stage: str | None = None
+    time: str | None = None
+    role: str | None = None
+    model: str | None = None
+    elapsed_ms: float | None = None
+
+
+def _legacy(meta: Row) -> str:
+    directory = get_llm_log_directory(get_development_settings().logging)
+    buffer = IncidentBuffer()
+    started = False
+    ended = False
+    for item in iter_history(directory):
+        if not item or item.request_id != meta["request_id"]:
+            continue
+        if item.event == "request.started":
+            if (
+                started
+                or not meta["build"]
+                or item.build_id != meta["build"]
+                or item.entry != meta["source"]
+            ):
+                return '{"events":[],"gap":true}'
+            started = True
+        if not started:
+            continue
+        if item.event in ("request.finished", "request.paused"):
+            ended = True
+            break
+        if is_incident(item.event, item.level, item.status):
+            buffer.record(
+                item.event, item.model_dump(mode="json", include=INCIDENT_FIELDS, exclude_none=True)
+            )
+    # 旧日志只能佐证已看到的信号，不能证明中间没有遗漏。
+    return json.dumps({"events": buffer.events if ended else [], "gap": True})
+
+
+def _recorded(data: Row, request: str) -> list[Incident]:
+    contexts: dict[tuple[str, str | None, str | None], MonitorEvent] = {}
+    events = []
+    if (
+        set(data) != {"events", "gap"}
+        or type(data["gap"]) is not bool
+        or not isinstance(data["events"], list)
+        or len(data["events"]) > INCIDENT_LIMIT * 2
+    ):
+        raise ValueError("错误摘要无效")
+    for row in data["events"]:
+        if not isinstance(row, dict) or row.keys() - INCIDENT_FIELDS:
+            raise ValueError("错误摘要字段无效")
+        item = MonitorEvent.model_validate_json(json.dumps(row))
+        if item.request_id != request or not is_incident(item.event, item.level, item.status):
+            raise ValueError("错误不属于当前请求")
+        key = (item.event.split(".")[0], item.agent_call_id, item.role)
+        if item.event.endswith(".requested"):
+            contexts[key] = item
+            continue
+        prior = contexts.get(key)
+        events.append(
+            Incident(
+                item.event,
+                item.model_dump(include={"message"})["message"],
+                item.stage or (prior.stage if prior else None),
+                item.timestamp.isoformat(),
+                item.role,
+                item.model or (prior.model if prior else None),
+                item.elapsed_ms,
+            )
+        )
+    return events
+
+
+def _receipts(outcome: Row) -> list[Incident]:
+    events = []
+    feedback = outcome.get("feedback")
+    if feedback is not None and not isinstance(feedback, dict):
+        raise ValueError("反馈类型无效")
+    for receipt in (feedback or {}).get("receipts", []):
+        if not isinstance(receipt, dict) or (
+            receipt.get("proof") is not None and not isinstance(receipt["proof"], dict)
+        ):
+            raise ValueError("回执类型无效")
+        proof = receipt.get("proof") or {}
+        if (
+            receipt["status"] in ("failed", "blocked", "defects")
+            or receipt.get("passed") is False
+            or receipt.get("self_check_passed") is False
+            or proof.get("has_test_failure")
+            or proof.get("failed")
+        ):
+            phase = receipt["phase"]
+            if phase not in ("document", "breakdown", "task", "repair", "test", "review"):
+                raise ValueError("回执阶段无效")
+            events.append(
+                Incident(
+                    "receipt.failed",
+                    "角色回执记录失败、受阻或缺陷",
+                    phase,
+                    role=Role(receipt["role"]).value,
+                )
+            )
+    return events
+
+
+def collect_events(
+    store: SampleStore, snapshot: ReviewSource, reviews: list[Review], days: int
+) -> tuple[ReviewSource, list[Incident]]:
+    events: list[Incident] = []
+    gap = False
+    for index, run in enumerate(snapshot.runs):
+        meta = _row(run.metadata)
+        outcome = _row(run.outcome or "")
+        status = outcome["status"]
+        if meta["source"] == "desktop_report":
+            errors = report_source(run).errors
+            events.extend(Incident("desktop.reported", e.message, e.stage) for e in errors)
+            continue
+        if meta["source"] == "desktop":
+            if not reviews:
+                return snapshot, []
+            if "errors" in outcome:
+                errors = TypeAdapter(DesktopErrors).validate_python(outcome["errors"], strict=True)
+                events.extend(Incident("desktop.reported", e.message, e.stage) for e in errors)
+            continue
+        _check_source(meta, run, index > 0)
+        task = meta.get("task")
+        if task is not None:
+            if not isinstance(task, str):
+                raise ValueError("任务说明类型无效")
+            check_text(" ".join(task.split()))
+        if outcome.get("label") != "unverified" or status not in (
+            "error",
+            "unavailable",
+            "routed",
+            "delivery_confirmed",
+            "unsupported",
+            "clarify",
+            "cancelled",
+            "cancel_requested",
+        ):
+            return snapshot, []
+        data = outcome.get("incidents")
+        if data is None and index == 0:
+            if snapshot.archive is None:
+                archive = _legacy(meta)
+                try:
+                    store.save_case(snapshot, days, archive=archive, review=snapshot.case_review)
+                except ValueError as exc:
+                    raise ReviewConflictError from exc
+                snapshot = replace(snapshot, archive=archive)
+            data = _row(snapshot.archive or "")
+        if data is None:
+            gap = True
+        else:
+            events.extend(_recorded(data, meta["request_id"]))
+            gap |= data["gap"]
+        events.extend(_receipts(outcome))
+        if (
+            status in ("unavailable", "error")
+            or outcome.get("task_status") in ("blocked", "failed")
+            or outcome.get("stop_reason")
+        ):
+            events.append(Incident("capture.failure", "开发请求失败、受阻或服务不可用"))
+    for review in reviews:
+        item = review.item
+        if item.result["status"] == "failed":
+            events.append(
+                Incident(
+                    "gemma.failure",
+                    "Gemma 调用或结果校验失败",
+                    item.candidate["stage"],
+                    model=item.candidate["model"],
+                )
+            )
+        elif review.proposal and review.proposal.answer != item.original:
+            events.append(
+                Incident(
+                    "gemma.correction",
+                    "Gemma 答复有纠正记录",
+                    item.candidate["stage"],
+                    model=item.candidate["model"],
+                )
+            )
+    if events and gap:
+        events.append(Incident("capture.gap", "历史或截断记录，部分过程可能缺失"))
+    return snapshot, events

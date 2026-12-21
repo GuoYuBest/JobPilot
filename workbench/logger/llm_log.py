@@ -10,7 +10,7 @@ import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from logging.handlers import TimedRotatingFileHandler
@@ -37,10 +37,102 @@ if TYPE_CHECKING:
     from backend.config import DevelopmentLogSettings
 
 
+INCIDENT_LIMIT = 128
+
+
+@dataclass(slots=True)
+class IncidentBuffer:
+    """只在异常发生时落下最近一次同类调用的上下文，普通调用不占错误配额。"""
+
+    events: list[dict[str, object]] = field(default_factory=list)
+    contexts: dict[tuple[object, ...], dict[str, object]] = field(default_factory=dict)
+    failures: int = 0
+    truncated: bool = False
+
+    def record(self, event: str, row: dict[str, object]) -> None:
+        key = (event.partition(".")[0], row.get("agent_call_id"), row.get("role"))
+        if event.endswith(".requested"):
+            self.contexts.pop(key, None)
+            if len(self.contexts) >= INCIDENT_LIMIT:
+                self.contexts.pop(next(iter(self.contexts)))
+                self.truncated = True
+            self.contexts[key] = row
+            return
+        if self.failures >= INCIDENT_LIMIT:
+            self.truncated = True
+            return
+        if context := self.contexts.pop(key, None):
+            self.events.append(context)
+        self.events.append(row)
+        self.failures += 1
+
+
 @dataclass(slots=True)
 class _RequestTrace:
     request_id: str
     handler: _EventFile | None = None
+    incidents: IncidentBuffer = field(default_factory=IncidentBuffer)
+
+
+def is_failure_event(event: str, level: str, status: object) -> bool:
+    return (
+        event.startswith("agent.review.")
+        or event.endswith((".failed", ".invalid", ".blocked", ".error", "_failed"))
+        or level in ("ERROR", "CRITICAL")
+        or status in ("error", "failed", "blocked", "unavailable")
+    )
+
+
+INCIDENT_FIELDS = {
+    "timestamp",
+    "level",
+    "event",
+    "request_id",
+    "role",
+    "stage",
+    "model",
+    "model_source",
+    "agent_call_id",
+    "status",
+    "elapsed_ms",
+    "failure_reason",
+    "tool",
+    "tool_name",
+}
+
+
+def is_incident(event: str, level: str, status: object) -> bool:
+    return is_failure_event(event, level, status) or event in {
+        "codex.timeout",
+        "codex.warning",
+        "agent.conflict",
+        "retrieval.lexical",
+        "retrieval.hybrid",
+        "retrieval.rules",
+        "agent.defects",
+        "agent.defects.repeated",
+        "agent.empty",
+        "tool.unconfirmed",
+        "agent.repair.limit",
+        "retrieval.fallback",
+        "stream.warning",
+        "retrieval.search_unavailable",
+        "intent.unavailable",
+        "codex.requested",
+        "gemma.requested",
+    }
+
+
+def request_incidents(request_id: str) -> dict[str, object]:
+    """只向当前请求收尾提供脱敏事件，缺少记录不推断成功。"""
+    with _lock:
+        trace = _request.get()
+        if not trace or trace.request_id != request_id:
+            return {"events": [], "gap": True}
+        return {
+            "events": list(trace.incidents.events),
+            "gap": trace.incidents.truncated or not trace.handler,
+        }
 
 
 type AgentCallId = Annotated[
@@ -378,3 +470,10 @@ def log_event(
         _logger.log(
             level, "%s%s", message, details, extra={"request_id": request_id, "llm_event": entry}
         )
+        trace = _request.get()
+        if (
+            trace
+            and trace.handler
+            and is_incident(event, logging.getLevelName(level), data.get("status"))
+        ):
+            trace.incidents.record(event, {k: v for k, v in entry.items() if k in INCIDENT_FIELDS})

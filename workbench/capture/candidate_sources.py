@@ -12,7 +12,7 @@ from workbench.monitor.backend.json_body import parse_unique_json
 
 from .candidate_records import Candidate, SourceRun
 from .decisions import Reason, Stage, Use
-from .desktop_source import DesktopEvidence, DesktopSource
+from .desktop_source import DesktopErrors, DesktopEvidence, DesktopSource, ReportSource
 from .session import alias
 
 type _Row = dict[str, Any]
@@ -175,6 +175,18 @@ def desktop_candidate(run: SourceRun) -> Candidate:
     return item
 
 
+def report_source(run: SourceRun) -> ReportSource:
+    source = ReportSource.model_validate(_row(run.metadata))
+    if (
+        run.resume
+        or run.records
+        or alias(source.request_id) != run.alias
+        or _row(run.outcome or "") != {"status": "desktop_reported", "label": "unverified"}
+    ):
+        raise ValueError("错误报告来源无效")
+    return source
+
+
 def _project(runs: list[SourceRun]) -> list[Candidate]:
     owners: dict[str, Role] = {}
     reads: dict[str, _Row] = {}
@@ -188,12 +200,19 @@ def _project(runs: list[SourceRun]) -> list[Candidate]:
         meta = _row(run.metadata)
         if meta.get("version") == 1:
             return []
+        if meta.get("source") == "desktop_report":
+            if len(runs) != 1:
+                raise ValueError("错误报告禁止混合来源")
+            report_source(run)
+            return []
         if meta.get("source") == "desktop":
             if len(runs) != 1:
                 raise ValueError("旁路禁止混合来源或恢复")
             outcome = _row(run.outcome)
             if outcome.get("status") != "desktop_completed":
                 return []
+            if "errors" in outcome:
+                TypeAdapter(DesktopErrors).validate_python(outcome.pop("errors"), strict=True)
             if set(outcome) != {"status", "label", "desktop"} or outcome["label"] != "unverified":
                 raise ValueError("旁路收尾无效")
             item = desktop_candidate(run)
@@ -223,11 +242,13 @@ def _project(runs: list[SourceRun]) -> list[Candidate]:
             not in (None, "invalid_receipt", "agent_error", "repair_limit")
         ):
             return []
-        outcomes[run.run] = {k: v for k, v in outcome.items() if k != "feedback"}
+        outcomes[run.run] = {k: v for k, v in outcome.items() if k not in ("feedback", "incidents")}
         items.extend(_calls(run, meta, owners, reads))
         feedback = outcome.get("feedback")
         if feedback is not None:
             for receipt in feedback["receipts"]:
+                if not isinstance(receipt, dict):
+                    raise ValueError("角色回执类型无效")
                 call = _actor(receipt, owners)
                 if call:
                     if call in receipts:

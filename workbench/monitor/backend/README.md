@@ -1,5 +1,11 @@
 # 本地监控 API
 
+## 错误案例
+
+[案例接口](case_api.py)沿用仅本机同源、禁止缓存、禁查询参数、严格 JSON 与线程池边界，指定独立日志目录时禁用。GET `/api/cases` 返回摘要和异常来源数，旧批次首次读取可缓存同请求的脱敏摘要。POST `/api/cases/detail` 仅接收首批次 id（1 KiB），返回事件、同请求样本资格和最新复盘。仅已通过的案例按需返回所选产物，训练 JSON 包含本机明文。
+
+POST `/api/cases/review` 限 32 KiB，按[严格契约](../../capture/cases.py)提交 id、version 与 save、approve 或 dismiss。保存覆盖此前核验，独立核验后可取用，忽略或撤销须说明理由。不存在或过期返回 404，版本或状态冲突 409，证据或操作不合规 422，读写异常 503。结果不明先刷新核对。页面不可新建来源、指定日志、写入索引或发起训练。[联测](../../../tests/test_error_cases.py)核对隔离、并发版本及撤销。
+
 `capture.failed` 沿用监测事件白名单，只展示固定告警。事件与评测接口不读取[独立样本库](../../capture/README.md)。
 
 [材料精简](../../models/README.md#强制选材)的 `material.*` 事件复用现有 MonitorEvent 数值字段与固定消息白名单。模型调用有耗时，文本计量有前后估算值。另有 `material.reread` 和 `material.diff_reread` 标记源码或差异精简后的同参同文重查，用原精简签收的角色调用编号和工具序号关联，附完整回执估算量，不计入模型调用或 C 搜索重查。详见[开发日志](../../logger/README.md)。事件不向页面传输候选和结果正文。

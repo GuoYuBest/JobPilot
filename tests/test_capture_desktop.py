@@ -203,6 +203,16 @@ def test_disabled_and_forbidden(model: Mock, monkeypatch: pytest.MonkeyPatch) ->
             desktop, "get_development_settings", return_value=_CONFIG.model_copy(update=settings)
         ):
             _call("start", _TASK, deny=True)
+            if "capture" in settings or "auto_route" in settings:
+                _call(
+                    "report",
+                    {
+                        "task": "修正表单",
+                        "real_task": True,
+                        "errors": [{"stage": "test", "message": "校验失败"}],
+                    },
+                    deny=True,
+                )
     with patch.object(desktop, "in_evaluation", return_value=True):
         _call("start", _TASK, deny=True)
     monkeypatch.setenv(CHILD_MARKER, "1")

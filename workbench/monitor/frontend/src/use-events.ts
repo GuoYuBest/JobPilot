@@ -14,10 +14,11 @@ const initial: Snapshot = { events: [], workflows: new Map(), skipped: 0, trunca
 const maxEvents = 4000
 
 // 首帧和重连均以快照替换旧窗口，避免重放时把同一工具记录计入两次。
-export function useEvents() {
+export function useEvents(suspended: boolean) {
   const [window, setWindow] = useState<Snapshot>(initial)
   const [connection, setConnection] = useState<Connection>('connecting')
   const [paused, setPaused] = useState(false)
+  const inactive = suspended || paused
   const [revision, setRevision] = useState(0)
   const [now, setNow] = useState(Date.now)
   const reconnect = useCallback(() => {
@@ -26,7 +27,7 @@ export function useEvents() {
   }, [])
 
   useEffect(() => {
-    if (paused) {
+    if (inactive) {
       setConnection('paused')
       return
     }
@@ -64,14 +65,14 @@ export function useEvents() {
     stream.addEventListener('append', receive)
     stream.onerror = () => setConnection('retrying')
     return () => stream.close()
-  }, [paused, revision])
+  }, [inactive, revision])
 
   const traces = useMemo(() => buildTraces(window.events, now), [window.events, now])
   const running = traces.some((t) => t.state === 'running')
   useEffect(() => {
-    if (!running || paused) return
+    if (!running || inactive) return
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
-  }, [running, paused])
+  }, [running, inactive])
   return { traces, connection, paused, setPaused, reconnect, data: window }
 }

@@ -1,0 +1,270 @@
+"""用临时库、模拟响应、同源 HTTP 请求验证采集、复盘、撤销及隔离。"""
+
+import json
+import logging
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+from unittest.mock import Mock, patch
+
+import pytest
+import test_candidate_review as cli
+import test_capture_desktop as desk
+from fastapi.testclient import TestClient
+from test_candidate_api import _HEADERS, _ORIGIN
+from test_candidate_api import client as client
+from test_candidate_review import path as path
+from test_capture_desktop import model as model
+from test_capture_retrieval import _reply
+
+from backend.config import DevelopmentLogSettings
+from backend.config.settings import CaptureSettings
+from workbench.capture import case_events, cases, sample_store
+from workbench.capture.session import alias, capture_request, development_cli
+from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
+from workbench.monitor.backend import monitor_api
+
+_LIST = "/api/cases"
+_DETAIL = _LIST + "/detail"
+_REVIEW = _LIST + "/review"
+_DRAFT: dict[str, Any] = {
+    "author": "Ａ",
+    "symptom": "结果格式错误",
+    "cause": "字段缺失",
+    "fix": "补充字段",
+    "limits": "仅适用同一格式",
+    "evidence": "模拟检查通过",
+    "rag": True,
+    "real_task": True,
+    "sample_id": None,
+}
+_APPROVE = {
+    "action": "approve",
+    "reviewer": "乙",
+    "verification": "已核对证据",
+    "real_task": True,
+    "independent": True,
+}
+
+
+def _edit(
+    browser: TestClient, row: dict[str, Any], data: dict[str, Any], code: int = 200
+) -> dict[str, Any]:
+    result = browser.post(_REVIEW, json={"id": row["id"], "version": row["version"], **data})
+    assert result.status_code == code, result.text
+    assert result.headers["cache-control"] == "no-store"
+    value = result.json()
+    assert isinstance(value, dict)
+    return value
+
+
+def test_dual_conversion_and_revoke(client: TestClient) -> None:
+    client.headers.update(_HEADERS)
+    cli._capture("private-broken")
+    [item] = client.get(_LIST).json()["items"]
+    key = {"id": item["id"]}
+    detail = client.post(_DETAIL, json=key).json()
+    assert "private" not in str(detail)
+    [sample] = detail["samples"]
+    draft = _DRAFT | {"sample_id": sample["id"]}
+    save = {"action": "save", "draft": draft}
+    _edit(client, item, save, 422)
+    proposal = cli._propose()
+    approved = cli._call("verify", sample["id"], body={**cli._PASS, "version": proposal["version"]})
+    _edit(client, item, save, 409)
+    [current] = client.get(_LIST).json()["items"]
+    _edit(
+        client,
+        current,
+        {"action": "save", "draft": draft | {"sample_id": "f" * 32 + "." + "e" * 32}},
+        422,
+    )
+    review = _edit(client, current, save)
+    assert (
+        review["status"] == "review" and not review["training_json"] and not review["rag_document"]
+    )
+    _edit(client, current, save, 409)
+    for bad in ({"reviewer": "a"}, {"independent": False}, {"real_task": False}):
+        _edit(client, review, {**_APPROVE, **bad}, 422)
+    ready = _edit(client, review, _APPROVE)
+    assert ready["status"] == "ready"
+    assert json.loads(ready["training_json"]) == cli._call("show", sample["id"], "--messages")
+    assert "private-broken" not in ready["training_json"]
+    assert "private" not in ready["rag_document"] and "补充字段" in ready["rag_document"]
+    cli._call(
+        "reject",
+        sample["id"],
+        body={"version": approved["version"], "reviewer": "丙", "reason": "修正有误"},
+    )
+    fresh = client.post(_DETAIL, json=key).json()
+    assert fresh["status"] == "pending" and fresh["draft"] is None
+    assert fresh["training_json"] is None and fresh["rag_document"] is None
+    _edit(client, ready, save, 409)
+
+
+def test_observe_and_rag(client: TestClient, path: Path) -> None:
+    cli._capture(None, excluded=True)
+    assert not path.exists()
+    cli._capture(None)
+    assert client.get(_LIST).status_code == 403
+    client.headers.update(_HEADERS)
+    assert client.get(_LIST + "?path=x").status_code == 400
+    assert client.post(_DETAIL, json={"id": "a" * 32, "source": "other"}).status_code == 422
+    assert (
+        client.post(
+            _REVIEW, content=" " * 32769, headers={"content-type": "application/json"}
+        ).status_code
+        == 413
+    )
+    [row] = client.get(_LIST).json()["items"]
+    _edit(client, row, _APPROVE, 409)
+    for invalid in (
+        {"cause": ""},
+        {"fix": "JP-005"},
+        {"author": "a" * 81},
+        {"evidence": "token=private"},
+        {"real_task": False},
+        {"rag": 1},
+        {"fix": "a\nb"},
+    ):
+        _edit(client, row, {"action": "save", "draft": _DRAFT | invalid}, 422)
+    watching = _edit(
+        client,
+        row,
+        {"action": "save", "draft": _DRAFT | {"rag": False, "cause": "", "real_task": False}},
+    )
+    assert watching["status"] == "observing"
+    _edit(client, watching, _APPROVE, 409)
+    review = _edit(client, watching, {"action": "save", "draft": _DRAFT})
+    ready = _edit(client, review, _APPROVE)
+    assert ready["rag_document"] and ready["training_json"] is None
+    dismissed = _edit(
+        client, ready, {"action": "dismiss", "reviewer": "乙", "verification": "过期"}
+    )
+    assert dismissed["status"] == "dismissed" and dismissed["rag_document"] is None
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE runs SET updated_at=0")
+    assert client.get(_LIST).json() == {"items": [], "invalid": 0}
+    assert client.post(_DETAIL, json={"id": row["id"]}).status_code == 404
+    with sample_store.open_samples() as store:
+        store.prune(30)
+    with closing(sqlite3.connect(path)) as db:
+        assert not db.execute("SELECT * FROM case_files").fetchall()
+
+
+@pytest.mark.parametrize("signal", ["timeout", "warning", "ordinary"])
+def test_mid_task_failure_survives_log_rotation(path: Path, signal: str) -> None:
+    configure_llm_logging(DevelopmentLogSettings(directory=path.parent))
+    try:
+        with (
+            request_context(cli._RID),
+            development_cli(),
+            capture_request(CaptureSettings(), cli._RID, resume=False, excluded=False) as scope,
+        ):
+            assert scope
+            scope.begin(resume=False, chat=False, build="a" * 16, task="private-task")
+            log_event("request.started", "开始", entry="manual", build_id="a" * 16)
+            for _ in range(129):
+                log_event("codex.requested", "请求", stage="intent")
+            if signal == "timeout":
+                log_event(
+                    "codex.timeout", "private-message", level=logging.WARNING, elapsed_ms=300000
+                )
+            elif signal == "warning":
+                log_event("codex.warning", "private-message", level=logging.WARNING)
+            else:
+                log_event("retrieval.no_match", "private-message", level=logging.WARNING)
+            log_event("request.finished", "结束", status="routed")
+            scope.finalize("routed", None, 0)
+    finally:
+        shutdown_llm_logging()
+    with patch.object(case_events, "get_llm_log_directory", return_value=path.parent):
+        with closing(sqlite3.connect(path)) as db, db:
+            raw = db.execute("SELECT outcome FROM runs").fetchone()[0]
+            assert "private" not in raw
+            outcome = json.loads(raw)
+            del outcome["incidents"]
+            new = cases.list_cases()
+            if signal == "ordinary":
+                assert new == {"items": [], "invalid": 0}
+            else:
+                [row] = new["items"]
+                assert row["title"] == (
+                    "Codex CLI 调用超时" if signal == "timeout" else "Codex 报告非致命错误"
+                )
+                assert row["stage"] == "intent"
+            db.execute("UPDATE runs SET outcome=?", (json.dumps(outcome),))
+        legacy = cases.list_cases()
+        assert [r["title"] for r in legacy["items"]] == [r["title"] for r in new["items"]]
+    with patch.object(case_events, "iter_history", side_effect=AssertionError):
+        assert cases.list_cases() == legacy
+
+
+def test_bad_source_does_not_hide_valid_case(client: TestClient, path: Path) -> None:
+    cli._capture(None)
+    with closing(sqlite3.connect(path)) as db, db:
+        meta = json.loads(db.execute("SELECT metadata FROM runs").fetchone()[0])
+        for i, invalid in enumerate(([], ["private"], {"task": "private"})):
+            request = str(i) * 32
+            db.execute(
+                "INSERT INTO runs SELECT ?,?,0,?,started_at,updated_at,outcome "
+                "FROM runs WHERE alias=?",
+                (
+                    request,
+                    alias(request),
+                    json.dumps(meta | {"request_id": request, "task": invalid}),
+                    alias(cli._RID),
+                ),
+            )
+        damaged = {
+            "feedback": {"receipts": ["damaged"], "corrections": []},
+            "status": "routed",
+            "label": "unverified",
+        }
+        request = "d" * 32
+        db.execute(
+            "INSERT INTO runs SELECT ?,?,0,?,started_at,updated_at,? FROM runs WHERE alias=?",
+            (
+                request,
+                alias(request),
+                json.dumps(meta | {"request_id": request}),
+                json.dumps(damaged),
+                alias(cli._RID),
+            ),
+        )
+    response = client.get(_LIST, headers=_HEADERS)
+    assert response.status_code == 200 and response.json()["invalid"] == 4
+    [row] = response.json()["items"]
+    assert row["request_id"] == cli._RID
+
+
+def test_desktop_report_is_not_a_model_call(model: Mock) -> None:
+    error = {"stage": "test", "message": "模拟开发测试失败"}
+    body = {"task": "修复模拟表单", "real_task": True, "errors": [error]}
+    desk._call("report", body | {"task": "JP-005"}, deny=True)
+    desk._call("report", body | {"real_task": False}, deny=True)
+    result = desk._call("report", body)
+    desk._call("report", body, deny=True)
+    [item] = cases.list_cases()["items"]
+    assert result["id"] == item["id"] and item["origin"] == "desktop"
+    assert "模拟开发测试失败" not in str(item)
+    detail = cases.process_case(cases.CaseDetail(id=item["id"]))
+    assert detail["events"][0]["message"] == error["message"]
+    assert not model.called and cli._call("list")["count"] == 0
+    model.return_value = _reply("[1]")
+    finish = desk._start()
+    assert len(cases.list_cases()["items"]) == 1
+    desk._call("finish", finish | {"errors": [error]})
+    assert len(cases.list_cases()["items"]) == 2
+    assert model.call_count == 1 and cli._call("list")["count"] == 1
+
+
+def test_custom_log_service_cannot_open_cases(tmp_path: Path) -> None:
+    with (
+        patch.object(sample_store, "_connect") as connect,
+        TestClient(monitor_api.create_app(tmp_path), base_url=_ORIGIN, headers=_HEADERS) as browser,
+    ):
+        assert browser.get(_LIST).status_code == 503
+        assert browser.post(_DETAIL, json={"id": "f" * 32}).status_code == 503
+        connect.assert_not_called()

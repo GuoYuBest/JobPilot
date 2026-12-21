@@ -23,6 +23,7 @@ from workbench.logger.llm_log import get_llm_log_directory
 
 from .assist_api import ASSIST_PATH, create_assist_router
 from .candidate_api import CANDIDATE_ROUTES, create_candidate_router
+from .case_api import CASE_ROUTES, create_case_router
 from .event_feed import EventFeed
 from .gemma_api import GEMMA_PATH, GemmaDashboard, read_gemma_dashboard
 from .model_settings_api import MODEL_SETTINGS_PATH, create_model_settings_router
@@ -45,6 +46,7 @@ _POLL_SECONDS = 1.0
 _logger = logging.getLogger("uvicorn.monitor")
 _JSON_ROUTES = (
     *CANDIDATE_ROUTES,
+    *CASE_ROUTES,
     *QUIZ_ROUTES,
     ASSIST_PATH,
     GEMMA_PATH,
@@ -149,6 +151,7 @@ def create_app(
     app.middleware("http")(_check_access)
     app.include_router(create_task_router())
     app.include_router(create_candidate_router(enabled=use_workspace))
+    app.include_router(create_case_router(enabled=use_workspace))
     app.include_router(create_assist_router())
     app.include_router(create_model_settings_router())
     app.include_router(create_quiz_router(directory))
