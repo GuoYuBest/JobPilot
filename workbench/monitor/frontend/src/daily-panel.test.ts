@@ -14,8 +14,9 @@ const task: DailyTask = {
   },
 }
 
-test('日常任务区分交付和待核实，缓存不重复计入，筛选与刷新不触发 SWE', async t => {
+test('日常任务默认选择最新记录，可按状态和提交筛选，刷新与 SWE 隔离', async t => {
   const reads: string[] = []
+  const firstUrl = '/api/daily/' + task.request_id
   const data: DailyReport = {
     items: [task, {
       ...task, request_id: 'c'.repeat(32), status: 'unconfirmed', phase: 'document',
@@ -24,11 +25,13 @@ test('日常任务区分交付和待核实，缓存不重复计入，筛选与�
   }
   let failed = false
   t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
-    if (url !== '/api/daily' && !url.startsWith('/api/swe')) return Response.json([])
+    if (!url.startsWith('/api/daily') && !url.startsWith('/api/swe')) return Response.json([])
     reads.push(url)
     assert.equal(options.method, 'GET')
     if (url === '/api/swe/history') return Response.json({ reports: [], skipped: 0 })
     if (failed) return Response.json({ detail: '模拟私有错误' }, { status: 503 })
+    if (url === firstUrl) return Response.json(detail)
+    assert.equal(url, '/api/daily')
     return Response.json(data)
   })
   const { page, browser, fire } = await mountMonitor(t, 'fixture')
@@ -40,25 +43,45 @@ test('日常任务区分交付和待核实，缓存不重复计入，筛选与�
   assert.equal(page.one('a', '代码评测').attributes.get('aria-current'), 'page')
   assert.equal(page.one('a', '日常开发').attributes.get('aria-current'), 'page')
   assert.equal(page.one('a', '自建 SWE').attributes.get('href'), '#swe')
-  assert.equal(page.one('a', '#aaaaaaaa').attributes.get('href'), '#request=' + task.request_id)
-  assert.equal(page.one('button', '更新列表提示').attributes.get('aria-pressed'), 'false')
+  const picker = () => {
+    const field = page.all('select').find(node => node.attributes.get('aria-label') === '选择开发任务')
+    assert.ok(field)
+    return field
+  }
+  assert.equal(page.one('a', '查看运行监测').attributes.get('href'), '#request=' + task.request_id)
+  assert.equal(page.all('table').length, 0)
   assert.match(page.textContent, /3 份任务快照无法核实来源.*监测日志不完整/s)
-  const [first, second] = page.one('tbody').all('tr')
-  assert.match(first.textContent, /已核验交付提交 bbbbbbb/)
-  assert.deepEqual(first.all('td').slice(1).map(cell => cell.textContent),
-    ['2 分 5 秒', '1,243', '950', '250', '43', '2', '0'])
-  assert.match(second.textContent, /时间未记录.*当前步骤待核实.*需求文档/s)
-  assert.doesNotMatch(second.textContent, /已核验交付|提交 bbbbbbb/)
+  const [first, second] = picker().all('option')
+  assert.equal(first.attributes.get('value'), task.request_id)
+  assert.match(first.textContent, /已核验交付.*#aaaaaaaa.*更新列表提示/s)
+  assert.match(second.textContent, /时间未记录.*当前步骤待核实.*#cccccccc/s)
+  assert.doesNotMatch(second.textContent, /已核验交付/)
+  assert.match(page.textContent, /总耗时2 分 5 秒总 Token1,243输入 Token1,200缓存输入950非缓存输入250输出 Token43/)
+  assert.deepEqual(reads, ['/api/daily', firstUrl])
   const select = page.all('select').find(node => node.attributes.get('aria-label') === '筛选任务状态')
   assert.ok(select)
   select.value = 'confirmed'
   await fire(select, 'change')
-  assert.equal(page.one('tbody').all('tr').length, 1)
+  assert.deepEqual(picker().all('option').map(option => option.attributes.get('value')), [task.request_id])
+  assert.deepEqual(reads, ['/api/daily', firstUrl])
+  const search = page.all('input').find(node => node.attributes.get('aria-label') === '搜索日常开发任务')
+  assert.ok(search)
+  search.value = '不匹配的查询'
+  await fire(search, 'input')
+  assert.ok(picker().attributes.has('disabled'))
+  assert.match(page.textContent, /没有符合筛选条件的任务/)
+  assert.equal(page.all('a').some(link => link.textContent === '查看运行监测'), false)
+  assert.deepEqual(reads, ['/api/daily', firstUrl])
+  search.value = 'bbbbbbb'
+  await fire(search, 'input')
+  assert.equal(picker().attributes.has('disabled'), false)
+  assert.equal(page.one('a', '查看运行监测').attributes.get('href'), '#request=' + task.request_id)
   failed = true
   await fire(page.one('button', '刷新任务'))
-  assert.match(page.textContent, /读取失败.*保留上次读取的结果.*更新列表提示/s)
+  assert.match(page.textContent, /读取失败.*保留上次读取的结果.*更新列表提示.*1,243/s)
   assert.doesNotMatch(page.textContent, /模拟私有错误/)
-  assert.deepEqual(reads, ['/api/daily', '/api/daily'])
+  assert.deepEqual(reads.slice(0, 3), ['/api/daily', firstUrl, firstUrl])
+  assert.deepEqual(reads.slice(3).sort(), ['/api/daily', firstUrl].sort())
   await go('#swe')
   assert.equal(page.one('a', '日常开发').attributes.get('href'), '#swe-daily')
   assert.match(page.textContent, /暂无代码评测报告/)
@@ -67,6 +90,7 @@ test('日常任务区分交付和待核实，缓存不重复计入，筛选与�
   data.items = []
   await go('#swe-daily')
   assert.match(page.textContent, /暂无可核实的日常开发任务/)
+  assert.ok(picker().attributes.has('disabled'))
   assert.deepEqual(reads.slice(-2), ['/api/swe/history', '/api/daily'])
 })
 
@@ -140,7 +164,42 @@ test('日常明细拒绝错配角色、用量、检索证据与交付凭据', ()
   ]) assert.equal(isDailyDetail({ ...detail, ...change }), false)
 })
 
-test('点击任务展示四页签，快速换任务隔离旧明细，读取失败可刷新', async t => {
+test('刷新后新增排在前面的任务时仍保留默认选中的详情', async t => {
+  const list = '/api/daily'
+  const first = list + '/' + task.request_id
+  const second = list + '/' + blocked.request_id
+  const reads: string[] = []
+  const data: DailyReport = { items: [task], skipped: 0, log_incomplete: false }
+  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+    if (!url.startsWith(list)) return Response.json([])
+    assert.equal(options.method, 'GET')
+    reads.push(url)
+    if (url === list) return Response.json(data)
+    if (url === second) return Response.json(blockedDetail())
+    assert.equal(url, first)
+    return Response.json(detail)
+  })
+  const { page, browser, fire } = await mountMonitor(t, 'fixture')
+  await act(async () => {
+    browser.location.hash = '#swe-daily'
+    browser.dispatchEvent(new Event('hashchange'))
+  })
+  assert.deepEqual(reads, [list, first])
+  const currentLink = () => page.one('a', '查看运行监测').attributes.get('href')
+  assert.equal(currentLink(), '#request=' + task.request_id)
+
+  data.items = [blocked, task]
+  await fire(page.one('button', '刷新任务'))
+  const picker = page.all('select').find(node => node.attributes.get('aria-label') === '选择开发任务')
+  assert.ok(picker)
+  assert.deepEqual(picker.all('option').map(option => option.attributes.get('value')),
+    [blocked.request_id, task.request_id])
+  assert.equal(currentLink(), '#request=' + task.request_id)
+  assert.match(page.textContent, /总 Token1,243/)
+  assert.deepEqual(reads.slice(2).sort(), [list, first].sort())
+})
+
+test('下拉切换显示四页签，隔离旧明细并在刷新时保留选择', async t => {
   const reads: string[] = []
   const report: DailyReport = { items: [task, blocked], skipped: 0, log_incomplete: false }
   const first = '/api/daily/' + task.request_id
@@ -166,18 +225,23 @@ test('点击任务展示四页签，快速换任务隔离旧明细，读取失�
     return Response.json(useFuture ? { ...detail, task: { ...task, revision: task.revision + 1 } } : detail)
   })
   const { page, browser, fire } = await mountMonitor(t, 'fixture')
-  // 浏览器可以为滚动返回 Promise。卸载任务明细时不能把它当作 effect 清理函数。
+  // 下拉与详情相邻，切换任务时应保留焦点且无需自动滚动。
   const scroll = t.mock.method(Object.getPrototypeOf(page), 'scrollIntoView', () => Promise.resolve())
+  async function pick(id: string) {
+    const field = page.all('select').find(node => node.attributes.get('aria-label') === '选择开发任务')
+    assert.ok(field)
+    field.value = id
+    await fire(field, 'change')
+  }
   await act(async () => {
     browser.location.hash = '#swe-daily'
     browser.dispatchEvent(new Event('hashchange'))
   })
-  assert.deepEqual(reads, ['/api/daily'])
-  await fire(page.one('button', '更新列表提示'))
+  assert.deepEqual(reads, ['/api/daily', first])
   assert.match(page.textContent, /正在读取任务明细/)
-  await fire(page.one('button', '核对受阻任务'))
-  assert.ok(scroll.mock.callCount() >= 2)
-  assert.equal(page.one('button', '核对受阻任务').attributes.get('aria-pressed'), 'true')
+  await pick(blocked.request_id)
+  assert.equal(scroll.mock.callCount(), 0)
+  assert.equal(page.one('a', '查看运行监测').attributes.get('href'), '#request=' + blocked.request_id)
   assert.match(page.textContent, /未收到合规的执行回执/)
   assert.ok(resolveFirst)
   assert.ok((aborted as AbortSignal | null)?.aborted)
@@ -186,9 +250,13 @@ test('点击任务展示四页签，快速换任务隔离旧明细，读取失�
   assert.doesNotMatch(page.textContent, /79.2%/)
   await fire(page.one('button', '交付验收'))
   assert.match(page.textContent, /未记录可核实的验收回执/)
+  await fire(page.one('button', '刷新任务'))
+  assert.equal(page.one('a', '查看运行监测').attributes.get('href'), '#request=' + blocked.request_id)
+  assert.match(page.textContent, /未记录可核实的验收回执/)
+  assert.deepEqual(reads.slice(3).sort(), ['/api/daily', second].sort())
 
   fail = true
-  await fire(page.one('button', '更新列表提示'))
+  await pick(task.request_id)
   assert.match(page.textContent, /任务明细读取失败/)
   assert.doesNotMatch(page.textContent, /私有模拟错误|未记录可核实的验收回执/)
   fail = false
@@ -207,6 +275,7 @@ test('点击任务展示四页签，快速换任务隔离旧明细，读取失�
   await fire(page.one('button', '刷新任务'))
   assert.match(page.textContent, /任务版本已更新，请刷新任务/)
   assert.doesNotMatch(page.textContent, /验收条件数|已核对子任务/)
-  assert.deepEqual(reads.slice(0, 4), ['/api/daily', first, second, first])
-  assert.deepEqual(reads.slice(4).sort(), ['/api/daily', first, '/api/daily', first].sort())
+  assert.deepEqual(reads.slice(0, 3), ['/api/daily', first, second])
+  assert.equal(reads[5], first)
+  assert.deepEqual(reads.slice(6).sort(), ['/api/daily', first, '/api/daily', first].sort())
 })

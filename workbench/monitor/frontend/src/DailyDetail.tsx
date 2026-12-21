@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { Fragment, useCallback, useState, type ReactNode } from 'react'
 import { BookOpen, CheckCircle2, ChartNoAxesCombined, LayoutList, ExternalLink } from 'lucide-react'
 import { readDailyDetail, type DailyCall, type DailyDetailData } from './daily-detail'
 import type { DailyTask } from './daily-report'
@@ -226,23 +226,21 @@ function Delivery({ detail }: { detail: DailyDetailData }) {
 
 export function DailyDetail({ task, refreshKey }: { task: DailyTask; refreshKey: string }) {
   const [view, setView] = useState<typeof views[number][0]>('overview')
-  const region = useRef<HTMLElement>(null)
   const read = useCallback((signal: AbortSignal) => readDailyDetail(task.request_id, signal), [task.request_id])
   const { data, failed, loading } = useTaskRead(read, 0, refreshKey)
   const mismatched = data != null && data.task.revision !== task.revision
   const detail = mismatched ? undefined : data
-  useEffect(() => {
-    region.current?.scrollIntoView({ block: 'nearest' })
-  }, [])
-  return <section className="panel swe-canvas daily-detail" id="daily-selection" ref={region} aria-label="所选任务">
-    <div className="row daily-detail-heading">
-      <div><h2>{task.summary ?? '开发任务明细'}</h2><small>#{task.request_id.slice(0, 8)} · 版本 {task.revision}</small></div>
-      <a href={requestHash(task.request_id)} className="outline"><ExternalLink size={14} />查看运行监测</a>
+  return <section className="panel swe-canvas daily-detail" id="daily-selection" aria-label="所选任务">
+    <div className="daily-detail-toolbar">
+      <nav className="swe-nav daily-views" aria-label="所选任务视图">
+        {views.map(([key, label, Icon]) => <button type="button" key={key} aria-pressed={key === view}
+          onClick={() => setView(key)}><Icon size={15} />{label}</button>)}
+      </nav>
+      <div className="row daily-detail-links">
+        <small><code title={task.request_id}>#{task.request_id.slice(0, 8)}</code> · 版本 {task.revision}</small>
+        <a href={requestHash(task.request_id)} className="outline"><ExternalLink size={14} />查看运行监测</a>
+      </div>
     </div>
-    <nav className="daily-views" aria-label="所选任务视图">
-      {views.map(([key, label, Icon]) => <button type="button" key={key} aria-pressed={key === view}
-        onClick={() => setView(key)}><Icon size={15} />{label}</button>)}
-    </nav>
     {mismatched && <p className="daily-detail-summary" role="status">任务版本已更新，请刷新任务。</p>}
     {failed && <p className="daily-detail-summary" role="alert">
       任务明细读取失败。{detail && '保留上次读取的同版本结果。'}
