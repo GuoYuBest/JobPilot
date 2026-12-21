@@ -92,6 +92,7 @@ def test_isolated_codex_batch_and_local_sdk(
             "--ignore-user-config",
             "read-only",
             "shell_tool",
+            "view_image",
             "apps",
             "hooks",
             "multi_agent",

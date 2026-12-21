@@ -107,12 +107,17 @@ class ReviewSource:
     case_review: str | None
 
 
+def _has_reviews(db: sqlite3.Connection) -> bool:
+    return (
+        db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reviews'").fetchone()
+        is not None
+    )
+
+
 def _load_source(db: sqlite3.Connection, alias: str) -> ReviewSource:
     runs = []
     history: dict[str, list[tuple[str, str]]] = {}
-    has_reviews = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reviews'"
-    ).fetchone()
+    has_reviews = _has_reviews(db)
     for run, resume, metadata, outcome in db.execute(
         "SELECT run, resume, metadata, outcome FROM runs WHERE alias=? ORDER BY started_at, rowid",
         (alias,),
@@ -226,12 +231,20 @@ class SampleStore:
         with _lock, self._transaction() as db:
             return self._prune(db, retention_days)
 
-    def review_sources(self, retention_days: int, run: str | None = None) -> Iterator[ReviewSource]:
+    def review_sources(
+        self, retention_days: int, run: str | None = None, *, reviewed_only: bool = False
+    ) -> Iterator[ReviewSource]:
         """按请求取一致快照。解析、审核和输出在锁外完成。"""
         with _lock, self._transaction(write=False) as db:
+            if reviewed_only and not _has_reviews(db):
+                return
             if run is not None:
                 _check_id(run)
                 aliases = db.execute("SELECT alias FROM runs WHERE run=?", (run,)).fetchall()
+            elif reviewed_only:
+                aliases = db.execute(
+                    "SELECT DISTINCT alias FROM reviews JOIN runs USING(run)"
+                ).fetchall()
             else:
                 aliases = db.execute("SELECT DISTINCT alias FROM runs").fetchall()
         for (alias,) in aliases:
@@ -240,7 +253,8 @@ class SampleStore:
                 if not self._current(db, alias, retention_days):
                     continue
                 snapshot = _load_source(db, alias)
-            yield snapshot
+            if not reviewed_only or snapshot.history:
+                yield snapshot
 
     @staticmethod
     def _current(db: sqlite3.Connection, alias: str, retention_days: int) -> bool:

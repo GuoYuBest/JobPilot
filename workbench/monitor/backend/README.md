@@ -27,6 +27,14 @@ POST `/api/cases/review` 限 32 KiB，按[严格契约](../../capture/cases.py)�
 
 仅 `codex.requested` 和 `gemma.requested` 可附带 [model 和 model_source](../../logger/event_labels.py)。`requested` 表示明确下发的型号，`configured` 表示 Codex 本机配置预期。两者均不能证明服务端最终执行版本。历史记录缺少字段、型号不可信或来源不匹配时省略字段对并保留事件。两种后端共用 `turn.started`、`turn.completed` 和 `turn.failed`。
 
+## 通用训练集导出
+
+[数据集接口](dataset_api.py)只允许本机同源操作，独立日志服务禁用。GET `/api/cases/dataset` 读取全库来源计数、缺口、排除量、主题、生成状态和版本。POST 同路径只接受 `{"action":"generate"}`，由后台线程调用一次受限 Codex。仅在用户点击后生成，页面轮询只读。POST `/api/cases/dataset/download` 只接受 version（64 位小写十六进制），返回 UTF-8 JSONL，逐行仅含 messages。两个请求均限 512 字节。
+
+[来源归并](dataset_sources.py)复用案例汇总和脱敏事件。每个案例的每类问题至多计一次，各类有交集。排除已忽略或无法分类的记录。采集有缺口时仍统计明确的事件，提示来源不全，不推断缺失部分。评测只贡献固定技术类别计数。原文、身份、题号、日志和哈希均不进入生成提示。按所有来源和补充事件的本地摘要，在当前项目知识目录 datasets 下独占创建回执。来源变化后须手动生成新版。并发操作冲突返回 409，来源或回执不可核实返回 503。空结果、失败和未知结果均不自动重试。下载时重查当前来源、版本、样本结构和脱敏限制。
+
+[生成器](../../knowledge/dataset_generator.py)复用 LangChain PromptTemplate、RunnableLambda、受限评阅入口和当前 Gemma 定位、交接补查、阅读及交接选材提示。通用解析器不能核实引文唯一性、编号范围或类别归属，故在本机逐项检查并去重。每类最多合成一题，每次最多 12 题。合成结果未经语义审核，独立于真实纠正、知识检索和训练。见[接口回归](../../../tests/test_case_dataset.py)与[合成样本校验](../../../tests/test_dataset_generator.py)。
+
 ## 训练样本
 
 [桌面旁路](../../capture/README.md#桌面旁路采集)仅在 B 环节补证后出现。列表项、详情和审核回执增加 `origin="desktop"`，详情 `source.metadata.source` 为 `desktop`，`source.feedback.desktop` 返回使用编号、候选外标记与三项自报证据。工作台原契约不带这些新增字段。只有成功的桌面定位可以保留原答提案，独立核验要求不变。浏览器不能发起采集或补录。

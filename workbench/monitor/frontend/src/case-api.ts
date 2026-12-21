@@ -29,7 +29,7 @@ export type CaseDetail = CaseSummary & {
 }
 type CaseList = { items: CaseSummary[]; invalid: number; incomplete?: boolean }
 const text = (v: unknown) => typeof v === 'string' && !!v.trim()
-const date = (v: unknown) => typeof v === 'string' && /^\d{4}-\d\d-\d\dT/.test(v) && Number.isFinite(Date.parse(v))
+export const caseDate = (v: unknown) => typeof v === 'string' && /^\d{4}-\d\d-\d\dT/.test(v) && Number.isFinite(Date.parse(v))
 const nullable = (v: unknown) => v === null || text(v)
 const sampleId = (v: unknown) => typeof v === 'string' && /^[a-f0-9]{32}\.[a-f0-9]{32}$/.test(v)
 const line = (v: unknown, max = 500) => validText(v, max) && !/[\r\n]/.test(v)
@@ -49,7 +49,7 @@ function matchesOrigin(v: Record<string, unknown>) {
 function isSummary(v: unknown): v is CaseSummary {
   return isObject(v) && matchesOrigin(v)
     && typeof v.version === 'string' && /^[a-f0-9]{64}$/.test(v.version)
-    && (date(v.time) || (v.origin === 'evaluation' && v.time === null)) && text(v.title) && text(v.stage)
+    && (caseDate(v.time) || (v.origin === 'evaluation' && v.time === null)) && text(v.title) && text(v.stage)
     && typeof v.status === 'string' && caseStates.some(status => status === v.status)
     && typeof v.rag === 'boolean' && typeof v.gemma === 'boolean' && count(v.event_count)
 }
@@ -63,7 +63,7 @@ function isDraft(v: unknown): v is CaseDraft {
 }
 
 function isEvent(v: unknown): v is CaseEvent {
-  return isObject(v) && (v.time === null || date(v.time)) && text(v.event) && text(v.message)
+  return isObject(v) && (v.time === null || caseDate(v.time)) && text(v.event) && text(v.message)
     && nullable(v.stage) && nullable(v.role) && nullable(v.model)
     && (v.elapsed_ms === null || (typeof v.elapsed_ms === 'number' && Number.isFinite(v.elapsed_ms) && v.elapsed_ms >= 0))
 }

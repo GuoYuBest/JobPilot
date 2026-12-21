@@ -24,6 +24,7 @@ from workbench.logger.llm_log import get_llm_log_directory
 from .assist_api import ASSIST_PATH, create_assist_router
 from .candidate_api import CANDIDATE_ROUTES, create_candidate_router
 from .case_api import CASE_ROUTES, create_case_router
+from .dataset_api import DATASET_ROUTES, create_dataset_router
 from .event_feed import EventFeed
 from .gemma_api import GEMMA_PATH, GemmaDashboard, read_gemma_dashboard
 from .knowledge_api import KNOWLEDGE_ROUTES, create_knowledge_router
@@ -51,6 +52,7 @@ _JSON_ROUTES = (
     *KNOWLEDGE_ROUTES,
     *CANDIDATE_ROUTES,
     *CASE_ROUTES,
+    *DATASET_ROUTES,
     *QUIZ_ROUTES,
     ASSIST_PATH,
     GEMMA_PATH,
@@ -195,6 +197,9 @@ def create_app(
     )
     app.include_router(
         create_case_router(directory=directory if use_workspace else None, reports=reports)
+    )
+    app.include_router(
+        create_dataset_router(directory=directory if use_workspace else None, reports=reports)
     )
 
     @app.get(SWE_PATH)

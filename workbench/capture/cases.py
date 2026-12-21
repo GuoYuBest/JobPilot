@@ -17,7 +17,7 @@ from .candidate_review import Review, ReviewConflictError, _identity, source_ver
 from .candidate_sources import _row
 from .candidates import CandidateId, CandidateNotFoundError, InvalidReviewError, _reviews
 from .case_events import Incident, Row, collect_events
-from .desktop_source import _Hash, _Input, check_text
+from .desktop_source import DesktopError, _Hash, _Input, check_text
 from .sample_store import ReviewSource, SampleStore, open_samples
 
 type _Line = Annotated[
@@ -263,7 +263,17 @@ def _load_case(store: SampleStore, snapshot: ReviewSource, days: int) -> _Case |
     return case
 
 
-def list_cases() -> Row:
+def desktop_categories(meta: Row, outcome: Row) -> set[str]:
+    """只采用已核实的桌面报告类别，不解析错误说明。"""
+    data = meta if meta["source"] == "desktop_report" else outcome
+    return {
+        category
+        for error in data.get("errors", [])
+        if (category := DesktopError.model_validate(error).category)
+    }
+
+
+def list_cases(*, include_events: bool = False) -> Row:
     days = get_development_settings().capture.retention_days
     items = []
     invalid = 0
@@ -271,7 +281,20 @@ def list_cases() -> Row:
         for snapshot in store.review_sources(days):
             try:
                 if case := _load_case(store, snapshot, days):
-                    items.append(case.render(detail=False))
+                    row = case.render(detail=False)
+                    if include_events:
+                        row["events"] = [asdict(event) for event in case.events]
+                        if row["origin"] == "desktop":
+                            row["categories"] = sorted(
+                                {
+                                    key
+                                    for run in snapshot.runs
+                                    for key in desktop_categories(
+                                        _row(run.metadata), _row(run.outcome or "{}")
+                                    )
+                                }
+                            )
+                    items.append(row)
             except ReviewConflictError:
                 raise
             except (ValueError, TypeError, LookupError, RecursionError, OverflowError):

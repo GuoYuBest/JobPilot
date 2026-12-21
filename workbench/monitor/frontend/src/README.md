@@ -14,7 +14,9 @@
 
 RAG 效果、知识库、RAG 检索和错误案例库不依赖实时日志。在 [Monitor](Monitor.tsx) 进入 `#rag-effects`、`#knowledge`、`#rag` 或 `#cases` 时，[useEvents](use-events.ts) 释放或跳过 SSE，避免长连接占用同源请求名额。此时隐藏实时状态和接收控制，其他页面仍遵循用户的暂停选择。
 
-[错误案例库](ErrorCases.tsx)在 `#cases` 按需加载，只读展示异常记录。复用 `useTaskRead`、[请求链接](request-link.ts)、阶段名称和耗时格式。列表只读摘要，点选后才获取详情。[案例接口](case-api.ts)复用同源 JSON 请求、取消信号与字段检查，保留既有响应契约校验。页面只调用列表和详情接口，详情过期或读取失败时不沿用旧记录。见[模拟回归](error-cases.test.ts)。
+[错误案例库](ErrorCases.tsx)在 `#cases` 按需加载，只读展示异常记录。复用 `useTaskRead`、[请求链接](request-link.ts)、阶段名称和耗时格式。列表只读摘要，点选后才获取详情。[案例接口](case-api.ts)复用同源 JSON 请求、取消信号与字段检查，保留既有响应契约校验。详情过期或读取失败时不沿用旧记录。见[模拟回归](error-cases.test.ts)。
+
+[错误案例训练集](CaseDataset.tsx)和[样式](case-dataset.css)供案例库及训练样本页共用。[客户端](case-dataset.ts)复用同源 `request`、`caseDate`、`count` 和 `isObject` 校验 [API](../../backend/dataset_api.py)。`useTaskRead` 进入时读取 `GET /api/cases/dataset`，生成中每三秒查询，离开时取消。仅案例库显式点击可向同一路径 POST 固定生成动作。失败只复查状态，不重发。下载向 `/api/cases/dataset/download` 提交完整版本。JSON 客户端不能处理原始文件，使用同源 `fetch` 读取非空 NDJSON Blob，复用[题库下载](question-bank.ts)的对象 URL 创建和释放。LangChain 提示词及模型接口不处理浏览器下载和轮询，模型调用仅在服务端进行。见[契约与交互测试](case-dataset.test.ts)。
 
 训练样本按后端记录的失败原因区分答复达到长度上限、空白答复、意外工具调用或推理内容等情况。配置模型不代表实际答复来源。无法核实响应模型或没有收到答复时，页面只允许查看或拒绝，后端仍需[校验纠正资格](../../../capture/candidate_answers.py)。已收到的空白答复可纠正。
 

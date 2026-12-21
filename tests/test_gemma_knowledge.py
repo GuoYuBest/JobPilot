@@ -3,27 +3,40 @@
 import json
 from collections import Counter
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, patch
 
 import httpx
 import pytest
+import test_candidate_review as cli
+import test_capture_desktop as desk
+import test_development as dev
 from langchain_core.messages import HumanMessage, SystemMessage
 from test_candidate_answers import _candidate, _reject
+from test_capture_desktop import model as model
 from test_capture_history import _invoke, _read_records, _respond, _seed
 from test_capture_history import store as store
 from test_capture_material import Records, _answer
 from test_capture_material import client as client
 from test_capture_material import records as records
+from test_capture_retrieval import _reply
+from test_capture_workflow import cli_fixture as cli_fixture
+from test_capture_workflow import samples as samples
 
 from backend.config.settings import GemmaStages
 from workbench.agents import Role
+from workbench.agents.role_agents import invoke_role
 from workbench.capture import decisions, session
 from workbench.capture.candidate_answers import validate_answer
 from workbench.context.context_store import ContextStore
-from workbench.knowledge import gemma, sources
+from workbench.knowledge import corrections, gemma, procedures, sources
 from workbench.models import material_selection, query_features
 from workbench.models.codex_workspace import CHILD_MARKER
 from workbench.models.gemma_client import _request_gemma
+from workbench.workflow.confirm_delivery import confirm_delivery
+from workbench.workflow.delivery import DeliveryReceipt
+from workbench.workflow.entry import ChatRequest, get_development_task, run_development
+from workbench.workflow.intent import role_dispatch
 
 _QUERY = "核对 pytest 失败节点与异常位置"
 _PREFIX = "【Gemma 经验 v1/K11】"
@@ -165,3 +178,133 @@ def test_exclusions_and_desktop(
         assert select("核对 read_batch 参数").startswith("【Gemma 经验 v1/K12】")
         assert gemma.select_reference("i", "", [_QUERY], scope.request_id, desktop=True) == ""
         catalog.assert_called_once()
+
+
+@pytest.mark.parametrize("original", ["[]", "[1]", "invalid"])
+def test_desktop_correction_scope_and_revoke(model: Mock, original: str) -> None:
+    model.return_value = _reply(original)
+    batch = desk._start()
+    key = desk._call("finish", batch)["id"]
+    [row] = cli._call("list")["items"]
+    if original == "[1]":
+        cli._call(
+            "propose",
+            key,
+            body={**cli._PROPOSE, "version": row["version"], "answer": "[ 1 ]"},
+            deny=True,
+        )
+    pending = cli._call("propose", key, body={**cli._PROPOSE, "version": row["version"]})
+
+    def lookup(task: str = "核查扣款登记 charge_card 的重复扣款", request: str = "f" * 32) -> str:
+        return gemma.select_reference("b", task, [], request, desktop=True)
+
+    assert not lookup()
+    approved = cli._call("verify", key, body={**cli._PASS, "version": pending["version"]})
+    if original == "[1]":
+        assert not lookup()
+        return
+    code = "R1" if original == "[]" else "R4"
+    prompt = lookup()
+    assert prompt.startswith(f"【Gemma 经验 v1/{code}】") and "charge_card" not in prompt
+    if original == "[]":
+        followup = {**desk._TASK, "task": "核查扣款登记 charge_card 的重复扣款"}
+        desk._call("start", followup)
+        system, user = model.call_args.args[0]
+        assert system.text.startswith(prompt) and "charge_card" not in system.text
+        assert json.loads(user.text)["task"] == followup["task"]
+    assert not lookup(request=batch["request_id"])
+    assert not lookup("核查日志异常")
+    assert not lookup("核查日志异常，排除扣款登记 charge_card 的重复扣款")
+    with patch.object(gemma, "is_request_tracked", return_value=True):
+        assert not gemma.select_reference("c", str(desk._TASK["task"]), [], "f" * 32, desktop=False)
+    with patch.object(gemma, "in_evaluation", return_value=True):
+        assert not lookup()
+    with patch.object(procedures, "evaluation_counts", return_value=(Counter(), 0)):
+        [lesson] = [e for e in sources.catalog()[0] if key in e.source]
+        assert lesson.origin == "procedure" and code in lesson.title
+        assert "charge_card" not in lesson.model_dump_json() and "T-01" not in lesson.evidence
+        cli._call(
+            "reject",
+            key,
+            body={"version": approved["version"], "reviewer": "丙", "reason": "证据变更"},
+        )
+        assert not lookup() and not any(key in e.source for e in sources.catalog()[0])
+
+
+def test_workbench_requires_delivery_and_current_verification(
+    samples: Path, cli_fixture: Mock, client: Mock
+) -> None:
+    dev._set_replies(
+        cli_fixture,
+        dev._decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(dev._DOCUMENT),
+        dev._development_plan(dev._BACKEND_TASK),
+        dev._completed("完成"),
+        dev._PASSED,
+        dev._AUDIT,
+    )
+    topic = "购物车重复扣款处理"
+
+    def simulate(*args: Any, **kwargs: Any) -> str:
+        if kwargs.get("phase") == "task":
+            material_selection.select_material("read", [topic], Mock())
+        return invoke_role(*args, **kwargs)
+
+    with (
+        session.development_cli(),
+        patch.object(role_dispatch, "invoke_role", side_effect=simulate),
+    ):
+        result = run_development(ChatRequest(text=topic), execute=True)
+    assert result.status == "routed" and result.request_id
+    task = get_development_task(result.request_id)
+    assert task and not task.delivery
+
+    def lookup() -> str:
+        with patch.object(gemma, "is_request_tracked", return_value=True):
+            return gemma.select_reference("g", "", [topic], "f" * 32, desktop=False)
+
+    def verify() -> None:
+        draft = cli._propose()
+        cli._call("verify", draft["id"], body={**cli._PASS, "version": draft["version"]})
+
+    verify()
+    assert not lookup()
+    receipt = DeliveryReceipt(revision=task.revision, commit_id="b" * 40, checked_ids=(1, 2))
+    with patch("workbench.workflow.confirm_delivery._check_commit"):
+        confirm_delivery(result.request_id, receipt)
+    assert not lookup()
+    verify()
+    assert lookup().startswith("【Gemma 经验 v1/R1】")
+    with patch("workbench.workflow.task_store.read_task_snapshot", return_value=None):
+        assert not lookup()
+
+
+@pytest.mark.parametrize(
+    ("original", "corrected", "code"),
+    [
+        ("[1,2]", "[2, 1]", None),
+        ("[1,2]", "[1]", "R2"),
+        ("[1]", "[2]", "R3"),
+        ('{"planning":[1],"review":[]}', '{"planning":[],"review":[1]}', "R3"),
+    ],
+)
+def test_classify_selection(original: str, corrected: str, code: str | None) -> None:
+    review = Mock()
+    review.item.candidate = {"stage": "de"}
+    review.item.result = {"status": "success"}
+    review.item.original = original
+    review.proposal.answer = corrected
+    assert corrections.classify(review) == code
+
+
+def test_conflicting_corrections_and_allowed_summary_template() -> None:
+    with (
+        patch.object(gemma, "is_request_tracked", return_value=True),
+        patch.object(sources, "match_corrections", return_value={"R1", "R2"}) as matches,
+    ):
+        assert not gemma.select_reference("b", _QUERY, [], "a" * 32, desktop=False)
+        matches.return_value = {"R5"}
+        prefix = gemma.select_reference("i", "", [_QUERY], "a" * 32, desktop=False)
+    assert prefix.startswith("【Gemma 经验 v1/R5】")
+    assert gemma.matches_summary(prefix + "原文", "原文")
+    assert not gemma.matches_summary(gemma._prefix("R1", "summary") + "原文", "原文")

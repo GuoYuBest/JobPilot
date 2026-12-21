@@ -10,8 +10,9 @@ from workbench.agents import Role
 from workbench.logger import is_request_tracked
 from workbench.logger.llm_log import current_call
 from workbench.models.codex_workspace import CHILD_MARKER, in_evaluation
-from workbench.retrieval.section_retriever import _extract_query_terms, _extract_terms
+from workbench.retrieval.section_retriever import _extract_terms
 
+from . import corrections
 from .procedures import BY_KEY
 
 
@@ -71,12 +72,15 @@ _TEMPLATE = PromptTemplate.from_template(
 
 
 def _prefix(key: str, action: str) -> str:
-    return _TEMPLATE.format(key=key, action=_ACTIONS[action], focus=_CUES[key].focus)
+    cue = _CUES[key] if key in _CUES else corrections.METHODS[key]
+    return _TEMPLATE.format(key=key, action=_ACTIONS[action], focus=cue.focus)
 
 
 def matches_summary(text: str, expected: str) -> bool:
     """允许历史原模板和逐字匹配的摘要参考，不依赖当前是否仍可检索该经验。"""
-    return text == expected or any(text == _prefix(key, "summary") + expected for key in _CUES)
+    return text == expected or any(
+        text == _prefix(key, "summary") + expected for key in (*_CUES, "R5")
+    )
 
 
 def select_reference(
@@ -105,8 +109,13 @@ def select_reference(
     else:
         text = subject
         action = "locate" if stage in ("b", "c", "d") else "select"
-    terms, excluded = _extract_query_terms(text[:16000])
-    terms -= excluded
+    # 审核模块也需要校验旧提示。只有真实检索才加载依赖审核模块的来源目录。
+    from . import sources
+
+    terms = corrections.topic_terms(text)
+    corrected = sources.match_corrections(stage, request, terms)
+    if corrected:
+        return _prefix(next(iter(corrected)), action) if len(corrected) == 1 else ""
     matches = [
         key
         for key, cue in _CUES.items()
@@ -117,9 +126,6 @@ def select_reference(
     ]
     if len(matches) != 1:
         return ""
-    # 审核模块也需要校验旧提示。只有真实检索才加载依赖审核模块的来源目录。
-    from . import sources
-
     key = matches[0]
     origin = "procedure" if key in BY_KEY else "guide"
     entries, _ = sources.catalog()

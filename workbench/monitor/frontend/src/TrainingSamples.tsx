@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { ArrowUpRight, ChevronRight, FileCheck2, RefreshCw, ShieldCheck } from 'lucide-react'
 import { loadCandidate, loadCandidates, type CandidateSummary } from './candidate-api'
+import { CaseDataset, useCaseDataset } from './CaseDataset'
 import { stageKeys, stages } from './model-settings'
 import { useTaskRead } from './use-task-read'
 import { SampleReview } from './SampleReview'
@@ -61,6 +62,7 @@ function SampleDetail({ item, onSaving, onSaved }: {
 
 export default function TrainingSamples() {
   const { data, loading, failed, refresh } = useTaskRead(loadCandidates, 0, 'datasets')
+  const dataset = useCaseDataset()
   const [state, setState] = useState('all')
   const [stage, setStage] = useState('')
   const [signal, setSignal] = useState('')
@@ -89,10 +91,11 @@ export default function TrainingSamples() {
         <h1>训练样本</h1>
         <p>查看本机 Gemma 的原始答复，提交答案并由另一人核验。审核通过后不会自动训练。</p>
       </div>
-      <button className="outline" disabled={loading || saving} onClick={() => { select(); refresh() }}>
+      <button className="outline" disabled={loading || saving || !!dataset.busy} onClick={() => { select(); refresh(); dataset.refresh() }}>
         <RefreshCw size={15} />刷新列表
       </button>
     </div>
+    <CaseDataset state={dataset} />
     {notice && <div role="status" className="sample-notice">{notice}</div>}
     {loading ? <div role="status">正在读取样本列表…</div>
       : failed || !data ? <div role="alert">训练样本读取失败，请检查本机服务后刷新列表。</div>

@@ -21,7 +21,7 @@ from test_capture_desktop import model as model
 from workbench.capture import desktop
 from workbench.evaluation import issue_store
 from workbench.evaluation.issue_records import Finding, Timeline
-from workbench.monitor.backend import case_history
+from workbench.monitor.backend import case_history, dataset_sources
 from workbench.monitor.backend.swe_api import REPORT_NAME, attach_assistance
 
 _RID = "7" * 32
@@ -52,6 +52,25 @@ def _write(directory: Path, *rows: dict[str, object]) -> None:
     (directory / "llm.jsonl").write_text(
         "".join(json.dumps(r) + "\n" for r in rows), encoding="utf8"
     )
+
+
+def test_dataset_preserves_explicit_categories(tmp_path: Path, model: Mock, path: Path) -> None:
+    desk._call(
+        "report",
+        {
+            "task": "修复表单",
+            "real_task": True,
+            "errors": [{"stage": "development", "message": "模拟异常", "category": "batch_read"}],
+        },
+    )
+    event = issues._EVENT.model_copy(
+        update={"event": "tool.failed", "tool": "verify_python", "reason": "代码检查未通过"}
+    )
+    issue_store.save_case(issues._case(result="error", timeline=Timeline(events=(event,))))
+    data = dataset_sources.inventory(tmp_path, tmp_path)
+    assert data.excluded == 0 and data.topics == {"batch_read": 1, "python_check": 1}
+    assert "categories" not in str(case_history.read_history(tmp_path))
+    model.assert_not_called()
 
 
 def _report(directory: Path, **case: Any) -> None:

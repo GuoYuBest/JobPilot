@@ -6,8 +6,9 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from langchain_text_splitters import ExperimentalMarkdownSyntaxTextSplitter
 from pydantic import BaseModel, ConfigDict
@@ -15,9 +16,12 @@ from pydantic import BaseModel, ConfigDict
 from backend.config import get_development_settings
 from workbench.capture import cases, sample_store
 from workbench.capture.candidate_sources import _row
-from workbench.capture.desktop_source import DesktopError, check_text
+from workbench.capture.desktop_source import check_text
 
-from . import procedures
+from . import corrections, procedures
+
+if TYPE_CHECKING:
+    from workbench.workflow.task_store import DevelopmentTask
 
 ROOT = Path(__file__).resolve().parents[2]
 _GUIDE = Path(__file__).with_name("lessons.md")
@@ -140,19 +144,24 @@ def _guides() -> tuple[list[Entry], int]:
     return list(entries.values()), skipped
 
 
-def _repairs(request: str, version: str, delivery: dict[str, object]) -> Iterator[Entry | None]:
+def _confirmed_task(request: str, delivery: dict[str, object]) -> "DevelopmentTask | None":
     from workbench.workflow.task_store import read_task_snapshot
 
     task = read_task_snapshot(request)
     if not task or task.is_evaluation or not task.delivery or task.request_id != request:
-        return
+        return None
     receipt = task.delivery
     if delivery != receipt.model_dump(
         mode="json", include={"revision", "commit_id", "checked_ids"}
     ):
-        return
+        return None
+    return task
+
+
+def _repairs(task: "DevelopmentTask", version: str) -> Iterator[Entry | None]:
+    request, receipt = task.request_id, task.delivery
     plan = task.state.breakdown
-    if not plan:
+    if not receipt or not plan:
         return
     for n, batch in enumerate(task.state.batches, 1):
         for number, fix in zip(batch.finding.repair_ids(plan), batch.fixes, strict=True):
@@ -185,10 +194,8 @@ def _categories(snapshot: sample_store.ReviewSource) -> set[str]:
         meta = _row(run.metadata)
         outcome = _row(run.outcome or "{}")
         if meta["source"] in ("desktop_report", "desktop"):
-            data = meta if meta["source"] == "desktop_report" else outcome
-            for error in data.get("errors", []):
-                category = DesktopError.model_validate(error).category
-                keys.update(m.key for m in procedures.METHODS if m.name == category)
+            categories = cases.desktop_categories(meta, outcome)
+            keys.update(m.key for m in procedures.METHODS if m.name in categories)
         else:
             incidents = outcome.get("incidents")
             if not incidents or incidents["gap"]:
@@ -207,14 +214,60 @@ def _categories(snapshot: sample_store.ReviewSource) -> set[str]:
     return keys
 
 
+@dataclass(frozen=True, repr=False)
+class _Correction:
+    entry: Entry
+    request: str
+    code: str
+    stage: str
+    terms: set[str]
+
+
+def _corrections(case: cases._Case, request: str, revision: str) -> Iterator[_Correction]:
+    for review in case.reviews.values():
+        item = review.item
+        if item.request_id != request or not cases._eligible(review):
+            continue
+        code = corrections.classify(review)
+        if not code:
+            continue
+        stage = item.candidate["stage"]
+        text = (
+            " ".join(item.candidate["candidates"])
+            if stage in ("g", "h", "i")
+            else item.candidate.get("subject")
+        )
+        if not isinstance(text, str) or len(terms := corrections.topic_terms(text)) < 2:
+            continue
+        method = corrections.METHODS[code]
+        desktop = item.metadata["source"] == "desktop"
+        entry = _entry(
+            "procedure",
+            item.key,
+            review.version,
+            f"Gemma {stage.upper()} · {method.name} · {code}",
+            f"同类任务请核对{method.focus}。",
+            ("桌面" if desktop else "工作台") + " · 样本 " + item.key,
+            revision,
+            ("桌面已补证" if desktop else "工作台已确认交付") + "，该次纠正已独立核验。",
+            "仅供其他请求的同环节、相似主题参考，尚未验证提示效果。",
+        )
+        yield _Correction(entry, request, code, stage, terms)
+
+
 def _daily(
     store: sample_store.SampleStore,
     snapshot: sample_store.ReviewSource,
     days: int,
-    counts: Counter[str],
-) -> Iterator[Entry | None]:
+    counts: Counter[str] | None,
+) -> Iterator[Entry | _Correction | None]:
     last = _row(snapshot.runs[-1].outcome or "{}")
     confirmed = last.get("status") == "delivery_confirmed"
+    if counts is None:
+        if snapshot.case_review or not (confirmed or last.get("status") == "desktop_completed"):
+            return
+        if confirmed and not _row(snapshot.runs[0].outcome or "{}").get("incidents"):
+            return
     # 不为导入规则触发旧日志回查、创建归档或读取未完成任务。
     if not snapshot.case_review and not confirmed:
         status = last.get("status")
@@ -222,7 +275,7 @@ def _daily(
             if not _row(snapshot.runs[0].outcome or "{}").get("incidents"):
                 return
         elif status != "desktop_reported" and not (
-            status == "desktop_completed" and last.get("errors")
+            status == "desktop_completed" and (last.get("errors") or snapshot.history)
         ):
             return
     case = cases._load_case(store, snapshot, days)
@@ -248,10 +301,54 @@ def _daily(
                 d.limits,
             )
         return
-    if not any(e.event == "capture.gap" for e in case.events):
-        counts.update(_categories(snapshot))
+    task = None
     if confirmed and meta["version"] == 2 and isinstance(last.get("delivery"), dict):
-        yield from _repairs(request, case.version, last["delivery"])
+        task = _confirmed_task(request, last["delivery"])
+        if task and counts is not None:
+            yield from _repairs(task, case.version)
+    if counts is not None and not any(e.event == "capture.gap" for e in case.events):
+        counts.update(_categories(snapshot))
+    if task and task.delivery:
+        # confirm_delivery 只绑定回执，没有调用或日志处理器。开发批次仍须逐一核实。
+        final = snapshot.runs[-1]
+        if (
+            final.resume
+            and not final.records
+            and last.get("incidents") in ({"events": [], "gap": True}, {"events": [], "gap": False})
+            and all(
+                (_row(run.outcome or "{}").get("incidents") or {}).get("gap") is False
+                for run in snapshot.runs[:-1]
+            )
+        ):
+            yield from _corrections(case, request, task.delivery.commit_id)
+    elif meta["source"] == "desktop" and last["status"] == "desktop_completed":
+        yield from _corrections(case, request, meta["revision"])
+
+
+def match_corrections(stage: str, request: str, terms: set[str]) -> set[str]:
+    """复用当前快照重放审核。只读取有审核历史的请求，不缓存可撤回的结论。"""
+    settings = get_development_settings().capture
+    matches: set[str] = set()
+    if len(terms) < 2 or not settings.enabled or not sample_store._get_sample_path().exists():
+        return matches
+    days = settings.retention_days
+    with sample_store.open_samples() as store:
+        for snapshot in store.review_sources(days, reviewed_only=True):
+            try:
+                items = list(_daily(store, snapshot, days, None))
+            except (ValueError, LookupError, TypeError, OverflowError, RecursionError):
+                continue
+            for item in items:
+                if (
+                    not isinstance(item, _Correction)
+                    or item.request == request
+                    or item.stage != stage
+                ):
+                    continue
+                common = len(item.terms & terms)
+                if common >= 2 and 3 * common >= len(item.terms) + len(terms):
+                    matches.add(item.code)
+    return matches
 
 
 def _procedures(daily: Counter[str], experiments: Counter[str]) -> Iterator[Entry]:
@@ -284,6 +381,8 @@ def catalog() -> tuple[list[Entry], int]:
                     for item in list(_daily(store, snapshot, settings.retention_days, daily)):
                         if item is None:
                             skipped += 1
+                        elif isinstance(item, _Correction):
+                            entries.append(item.entry)
                         else:
                             entries.append(item)
                 except (ValueError, LookupError, TypeError, OverflowError, RecursionError):
@@ -295,5 +394,7 @@ def catalog() -> tuple[list[Entry], int]:
     unique: dict[str, Entry] = {}
     for entry in entries:
         key = re.sub(r"\s+", "", entry.passage).casefold()
+        if entry.origin == "procedure":
+            key = entry.id
         unique.setdefault(key, entry)
     return list(unique.values()), skipped

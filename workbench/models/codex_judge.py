@@ -17,6 +17,7 @@ from .swe_driver import CODEX_EFFORT_OPTION
 
 _DISABLED_FEATURES = (
     "shell_tool",
+    "view_image",
     "apps",
     "plugins",
     "multi_agent",

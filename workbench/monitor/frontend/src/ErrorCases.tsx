@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
-import { ArrowUpRight, ChevronRight, FileSearch, ListFilter, RefreshCw, Search } from 'lucide-react'
+import { ArrowUpRight, ChevronRight, FileSearch, ListFilter, RefreshCw, Search, Sparkles } from 'lucide-react'
+import { CaseDataset, useCaseDataset } from './CaseDataset'
 import { loadCase, loadCases, type CaseSummary } from './case-api'
 import { phaseNames } from './dispatch'
 import { duration, roles } from './labels'
@@ -69,6 +70,7 @@ function Preview({ row, select }: { row: CaseSummary; select: () => void }) {
 
 export default function ErrorCases() {
   const { data, failed, loading, refresh } = useTaskRead(loadCases, 0, 'cases')
+  const dataset = useCaseDataset()
   const [origin, setOrigin] = useState('')
   const [query, setQuery] = useState('')
   const [id, setId] = useState('')
@@ -90,10 +92,18 @@ export default function ErrorCases() {
         <h1>错误案例库</h1>
         <p>查看工作台、桌面 Codex、代码评测和运行日志中的异常记录。</p>
       </div>
-      <button className="outline" disabled={loading} onClick={() => { setId(''); refresh() }}>
-        <RefreshCw size={15} />刷新列表
-      </button>
+      <div className="case-heading">
+        <button className="outline" disabled={loading || !!dataset.busy}
+          onClick={() => { setId(''); refresh(); dataset.refresh() }}>
+          <RefreshCw size={15} />刷新列表
+        </button>
+        <button className="case-primary" disabled={loading || failed || !dataset.canGenerate}
+          aria-describedby="dataset-scope" onClick={() => dataset.run('generate')}>
+          <Sparkles size={15} />Codex 生成训练集
+        </button>
+      </div>
     </div>
+    <CaseDataset state={dataset} fromCases />
     {loading ? <p role="status">正在读取案例列表…</p>
       : failed || !data ? <p role="alert">读取案例列表失败，请刷新核对。</p> : <>
         {data.invalid > 0 && <div role="alert">已跳过 {data.invalid} 条无法核实的记录，当前列表可能不完整。</div>}

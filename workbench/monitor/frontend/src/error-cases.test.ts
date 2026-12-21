@@ -213,7 +213,7 @@ test('按题号、轮次和来源筛选，缺失部分证据仍展示有效记�
   const items = [row, log, evaluation, desktopLog]
   const reads: string[] = []
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
-    if (!path.startsWith('/api/cases')) return Response.json([])
+    if (!path.startsWith('/api/cases') || (path === '/api/cases/dataset' && init.method === 'GET')) return Response.json([])
     reads.push(path)
     if (path === '/api/cases') return Response.json({ items, incomplete: true, invalid: 1 })
     const entry = items.find(item => item.id === JSON.parse(String(init.body)).id)
@@ -263,7 +263,7 @@ test('只显示错误记录、原请求和事件时间线，历史分析及产�
   const calls: string[] = []
   let current: CaseDetail = { ...complete, revision: '1'.repeat(40), build: '3'.repeat(16) }
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
-    if (!path.startsWith('/api/cases')) return Response.json([])
+    if (!path.startsWith('/api/cases') || (path === '/api/cases/dataset' && init.method === 'GET')) return Response.json([])
     calls.push(init.method + ' ' + path)
     if (path === '/api/cases') return Response.json({ invalid: 0, items: [ready] })
     return Response.json(current)

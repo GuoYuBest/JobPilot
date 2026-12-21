@@ -63,7 +63,11 @@ export function exportExamples(questions: Question[]) {
 
 export function downloadText(filename: string, text: string) {
   const type = filename.endsWith('.csv') ? 'text/csv;charset=utf-8' : 'application/x-ndjson'
-  const url = URL.createObjectURL(new Blob([text], { type }))
+  downloadBlob(filename, new Blob([text], { type }))
+}
+
+export function downloadBlob(filename: string, blob: Blob) {
+  const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
   link.download = filename

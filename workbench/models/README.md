@@ -93,7 +93,7 @@ SWE 默认使用校准模型与固定低档。仅新工作台作答可显式选�
 
 已知实现并需要查调用方时，优先一次 `inspect_code`。只需查单个 Python 标识符时，先用 `search_code(symbol=true)` 获取定义、引用和测试线索。字面检索可按完整标识符匹配，或逐对指定检索词与范围，按需取邻行。复用 LangChain 的 `SystemMessage` 和 `get_buffer_string` 组装输入。`Runnable.batch` 无法合并模型已发出的多个工具请求，因此在发出前提示角色选择[组合工具](../tools/README.md#标准工具)。[离线回归](../../tests/test_development.py)核对指令与角色范围，实际调用次数以评测为准。
 
-[本机摘要](local_summary.py)只用于上下文压缩。[只读裁判](codex_judge.py)用于经确认的[答题评审](../monitor/README.md#codex-评审)，不取得开发角色的权限。
+[本机摘要](local_summary.py)只用于上下文压缩。[只读裁判](codex_judge.py)用于经确认的[答题评审](../monitor/README.md#codex-评审)和[通用训练样本构造](../knowledge/dataset_generator.py)，不取得开发角色的权限。两者均使用临时目录、只读沙箱、禁用工具和独立输出约束。生成候选仅发送固定技术分类及聚合数量，复用 LangChain 的 PromptTemplate、RunnableLambda 和现有候选选择模板。通用结构化解析器无法判断引文能否唯一定位到本题候选或旧版文件是否被更改，宿主据此重建编号和消息并拒绝不符项。见[生成器回归](../../tests/test_dataset_generator.py)。
 
 本机 `codex-cli 0.179.0-alpha.5.1` 的 `app-server generate-json-schema --experimental` 中，`thread/compact/start` 只接收线程编号，`thread/revert` 回退到指定轮次前，未见运行中按条替换已签收工具正文的接口。调用前的 LangChain 消息裁剪也无法更新 CLI 内部历史。因此在[发送新回执前](../tools/README.md#检索命中后自动阅读)消除重复，不回退会话或改写已签收证据。
 

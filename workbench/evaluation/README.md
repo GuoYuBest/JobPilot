@@ -1,6 +1,6 @@
 # 评测系统
 
-[read_issue_history](issue_store.py)只读返回逐条校验的复盘与跳过数量，供[错误案例库](../monitor/backend/case_history.py)与既有代码评测报告及日志合并。无需重跑评测，题面、参考答案与复盘原文不进入案例或日常样本。
+[read_issue_history](issue_store.py)只读返回逐条校验的复盘、筛选决定与跳过数量，供[错误案例库](../monitor/backend/case_history.py)与既有代码评测报告及日志合并。统计通用训练集来源时，已忽略的复盘连同同请求日志一并排除，筛选变化会使旧下载失效。无需重跑评测，题面、参考答案与复盘原文不进入案例或日常样本。
 
 ## 工作台评测回归
 

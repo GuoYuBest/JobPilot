@@ -15,7 +15,7 @@ from fastapi import HTTPException
 from workbench.capture.candidates import CandidateNotFoundError
 from workbench.capture.case_events import Incident, Row, monitor_incident
 from workbench.capture.cases import CaseDetail, list_cases, process_case
-from workbench.evaluation.issue_records import IssueCase
+from workbench.evaluation.issue_records import Decision, IssueCase
 from workbench.evaluation.issue_store import read_issue_history
 from workbench.logger.llm_log import is_incident
 
@@ -150,6 +150,7 @@ class _Trial:
     result: Outcome | None = None
     issue: IssueCase | None = None
     base: str | None = None
+    decision: Decision = "pending"
 
     def attach(self, trace: _Trace) -> None:
         if self.issue:
@@ -269,7 +270,7 @@ def _trials(directory: Path, reports: Path | None) -> tuple[list[_Trial], bool]:
     try:
         issues, skipped = read_issue_history()
         incomplete |= bool(skipped)
-        for issue in issues:
+        for issue, decision in issues:
             key = issue.round_id, issue.case, "platform"
             trial = trials.setdefault(key, _Trial(*key, issue.request_id))
             if trial.request and trial.request != issue.request_id:
@@ -277,6 +278,7 @@ def _trials(directory: Path, reports: Path | None) -> tuple[list[_Trial], bool]:
                 continue
             trial.request = issue.request_id
             trial.issue = issue
+            trial.decision = decision
     except (sqlite3.Error, OSError, ValueError, RuntimeError):
         incomplete = True
     return list(trials.values()), incomplete
@@ -303,7 +305,11 @@ def _supplement(detail: Row, log: _Trace | None) -> Row:
 
 
 def read_history(
-    directory: Path, case_id: str | None = None, *, reports: Path | None = None
+    directory: Path,
+    case_id: str | None = None,
+    *,
+    reports: Path | None = None,
+    include_events: bool = False,
 ) -> Row:
     """列表与详情都读取同一组来源。只转换固定标签，读操作不生成样本。"""
     trials, incomplete = _trials(directory, reports)
@@ -327,9 +333,20 @@ def read_history(
         trace = logs.pop(key, _Trace(trial.request, trial.created))
         trial.attach(trace)
         if trace.events:
-            records.append(_render(key, trace, trial))
+            record = _render(key, trace, trial)
+            if include_events and trial.issue:
+                record["status"] = "dismissed" if trial.decision == "dismiss" else trial.decision
+                # 仅在本机统计路径保留结构化工具原因，不改变原始案例及页面契约。
+                failures: dict[str, list[tuple[str | None, str]]] = {}
+                for e in trial.issue.timeline.events:
+                    if e.event == "tool.failed" and e.reason:
+                        failures.setdefault(e.timestamp.isoformat(), []).append((e.tool, e.reason))
+                for event in record["events"]:
+                    if event["event"] == "tool.failed" and (matches := failures.get(event["time"])):
+                        event["failure"] = matches.pop()
+            records.append(record)
     try:
-        daily = list_cases()
+        daily = list_cases(include_events=True) if include_events else list_cases()
     except (sqlite3.Error, OSError, RuntimeError):
         if not records and not any(t.events for t in logs.values()):
             raise
@@ -345,7 +362,9 @@ def read_history(
         log = logs.pop(key, None)
         if log and log.events:
             try:
-                detail = _supplement(process_case(CaseDetail(id=row["id"])), log)
+                detail = _supplement(
+                    row if include_events else process_case(CaseDetail(id=row["id"])), log
+                )
             except (CandidateNotFoundError, ValueError, sqlite3.Error, OSError, RuntimeError):
                 incomplete = True
                 logs[key] = log
@@ -365,7 +384,8 @@ def read_history(
             {
                 k: v
                 for k, v in record.items()
-                if k
+                if (include_events and k == "events")
+                or k
                 not in {
                     "events",
                     "outcome",
