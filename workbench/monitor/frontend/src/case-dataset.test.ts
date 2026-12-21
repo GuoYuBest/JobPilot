@@ -63,9 +63,9 @@ test('同源读写仅携带固定动作或完整版本，校验来源、主题�
 })
 
 async function open(t: TestContext, initial: Dataset) {
-  const state = { data: initial, reject: false, conflict: false, reads: 0, posts: [] as unknown[] }
+  const state = { data: initial, list: { invalid: 0, incomplete: false }, reject: false, conflict: false, reads: 0, posts: [] as unknown[] }
   t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
-    if (url === '/api/cases') return Response.json({ invalid: 0, items: [] })
+    if (url === '/api/cases') return Response.json({ ...state.list, items: [] })
     if (url === '/api/candidates') return Response.json({ invalid_requests: 0, count: 0, items: [] })
     if (!url.startsWith(path)) return Response.json([])
     if (options.method === 'GET') {
@@ -93,6 +93,35 @@ async function open(t: TestContext, initial: Dataset) {
   const click = (label: string, n = 1) => ui.fire(main().one('button', label), 'click', n)
   return { main, click, state, go, browser: ui.browser }
 }
+
+test('案例页仅保留一条来源提醒，不重复统计，训练样本页仍独立提示', async t => {
+  const { main, click, state, go } = await open(t, idle)
+  function warning() {
+    const notes = main().all('div').filter(n => n.attributes.get('role') === 'note')
+    assert.equal(notes.length, 1)
+    assert.equal(notes[0].attributes.get('class'), 'case-source-warning')
+    assert.equal(main().textContent.match(/来源不完整/g)?.length, 1)
+    return notes[0].textContent
+  }
+  assert.match(warning(), /训练集.*1 条/)
+  state.list = { invalid: 1, incomplete: true }
+  await click('刷新列表')
+  assert.deepEqual(warning().match(/\d+ 条/g), ['1 条'])
+  state.list.invalid = 2
+  await click('刷新列表')
+  assert.match(warning(), /已跳过 2 条.*训练集.*1 条/s)
+  state.data = { ...idle, invalid: 0, incomplete: false }
+  state.list.invalid = 0
+  await click('刷新列表')
+  assert.match(warning(), /来源不完整/)
+  state.list.incomplete = false
+  await click('刷新列表')
+  assert.doesNotMatch(main().textContent, /来源不完整/)
+  state.data = idle
+  await go('#datasets')
+  assert.match(main().textContent, /来源不完整.*无法核实 1 条/s)
+  assert.deepEqual(state.posts, [])
+})
 
 test('全库生成防重复，轮询和切换页面仅 GET，按最新版本下载原始文件，过期拒绝旧版', async t => {
   const { main, click, state, go, browser } = await open(t, idle)

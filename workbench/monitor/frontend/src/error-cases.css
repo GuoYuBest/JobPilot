@@ -13,6 +13,18 @@
 }
 .error-cases [role="alert"] { color: var(--red); }
 .error-cases [role="status"] { color: var(--green); }
+.case-source-warning {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--amber-bg);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.case-source-warning svg { flex: none; color: var(--amber); }
 .error-cases h2 { white-space: normal; font-size: 17px; }
 .error-cases a {
   display: inline-flex;

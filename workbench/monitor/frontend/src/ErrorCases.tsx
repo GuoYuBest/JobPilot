@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { ArrowUpRight, ChevronRight, FileSearch, ListFilter, RefreshCw, Search, Sparkles } from 'lucide-react'
+import { ArrowUpRight, FileSearch, ListFilter, RefreshCw, Search, Sparkles, TriangleAlert } from 'lucide-react'
 import { CaseDataset, useCaseDataset } from './CaseDataset'
 import { loadCase, loadCases, type CaseSummary } from './case-api'
 import { phaseNames } from './dispatch'
@@ -58,13 +58,18 @@ function CaseEvents({ row }: { row: CaseSummary }) {
   </>
 }
 
-function Preview({ row, select }: { row: CaseSummary; select: () => void }) {
-  return <div className="case-preview">
-    <div className="case-illustration"><FileSearch size={30} /></div>
-    <small>{origins[row.origin]} · {stageName(row.stage)} · {row.event_count} 条事件</small>
-    <h2>{row.title}</h2>
-    <p>{row.round_id ? '评测轮次 · ' + row.round_id : '查看事件时间线和版本信息。'}</p>
-    <button className="case-primary" onClick={select}>查看案例<ChevronRight size={16} /></button>
+type SourceStatus = { incomplete?: boolean; invalid: number }
+
+function SourceWarning({ list, dataset }: { list?: SourceStatus; dataset?: SourceStatus }) {
+  const skipped = list?.invalid ?? 0
+  const unverified = dataset?.invalid ?? 0
+  if (!list?.incomplete && !dataset?.incomplete && !skipped && !unverified) return null
+  return <div className="case-source-warning" role="note">
+    <TriangleAlert size={16} aria-hidden="true" />
+    <span>来源不完整，仅展示和统计可核实的记录。
+      {skipped > 0 && `列表已跳过 ${skipped} 条无法核实的记录。`}
+      {unverified > 0 && unverified !== skipped && `训练集统计中有 ${unverified} 条记录无法核实。`}
+    </span>
   </div>
 }
 
@@ -104,10 +109,9 @@ export default function ErrorCases() {
       </div>
     </div>
     <CaseDataset state={dataset} fromCases />
+    <SourceWarning list={loading || failed ? undefined : data} dataset={dataset.data} />
     {loading ? <p role="status">正在读取案例列表…</p>
-      : failed || !data ? <p role="alert">读取案例列表失败，请刷新核对。</p> : <>
-        {data.invalid > 0 && <div role="alert">已跳过 {data.invalid} 条无法核实的记录，当前列表可能不完整。</div>}
-        {data.incomplete && <div role="alert">部分来源缺失或有无法读取的记录，已展示可核实的部分。</div>}
+      : failed || !data ? <p role="alert">读取案例列表失败，请刷新核对。</p> :
         <section className="case-board">
           <div className="case-toolbar">
             <strong>{search || origin ? '匹配 ' + visible.length + ' 条，共 ' + data.items.length + ' 条' : '共 ' + data.items.length + ' 条记录'}</strong>
@@ -134,7 +138,10 @@ export default function ErrorCases() {
             </div>
             {selected ? <article key={selected.id + selected.version} className="case-detail">
               <CaseEvents row={selected} />
-            </article> : <Preview row={visible[0]} select={() => setId(visible[0].id)} />}
+            </article> : <div className="case-preview">
+              <div className="case-illustration"><FileSearch size={30} aria-hidden="true" /></div>
+              <h2>请选择左侧案例查看详情</h2>
+            </div>}
           </div> : <div className="case-preview">
             <div className="case-illustration"><ListFilter size={30} /></div>
             {data.items.length ? <>
@@ -145,7 +152,6 @@ export default function ErrorCases() {
               <p>采集到异常后，记录会显示在这里。</p>
             </>}
           </div>}
-        </section>
-      </>}
+        </section>}
   </main>
 }

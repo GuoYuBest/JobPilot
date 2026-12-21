@@ -91,7 +91,7 @@ export function CaseDataset({ state, fromCases = false }: {
     {error === 'generate' && <div role="alert">提交结果未知，未自动重发。请刷新列表核对。</div>}
     {error === 'download' && <div role="alert">下载失败，请核对最新状态和版本。</div>}
     {data && <>
-      {(data.incomplete || data.invalid > 0) && <div role="alert">来源不完整，仅统计可读取的案例。
+      {!fromCases && (data.incomplete || data.invalid > 0) && <div role="alert">来源不完整，仅统计可读取的案例。
         {data.invalid > 0 && '无法核实 ' + data.invalid + ' 条记录。'}</div>}
       {data.status === 'running' && <div>自动查询进度，重新打开页面可继续查看。</div>}
       {['unknown', 'failed', 'empty'].includes(data.status) && <div>{data.message} 同一版本不会重复生成。</div>}

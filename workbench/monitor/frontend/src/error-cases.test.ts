@@ -124,12 +124,13 @@ async function open(t: TestContext) {
   })
   const main = () => ui.page.all('main').find(m => m.attributes.get('class') === 'error-cases')!
   const click = (label: string, times = 1) => ui.fire(main().one('button', label), 'click', times)
+  const selectCase = (item: CaseSummary) => ui.fire(main().all('button').find(b => b.textContent.includes(item.title))!)
   async function fill(index: number, value: string, tag = 'input') {
     const field = main().all(tag)[index]
     field.value = value
     await ui.fire(field, tag === 'select' ? 'change' : 'input')
   }
-  return { ...ui, main, click, fill }
+  return { ...ui, main, click, fill, selectCase }
 }
 
 test('案例按需刷新，切入释放 SSE，直接打开不建立连接，切出保留手动暂停选择', async t => {
@@ -158,7 +159,7 @@ test('案例按需刷新，切入释放 SSE，直接打开不建立连接，切�
   assert.match(header().textContent, /继续接收/)
 })
 
-test('从知识与训练打开案例，首条只读摘要，筛选切换和刷新隔离旧证据', async t => {
+test('首次进入和筛选后提示选择，点选才读取详情，切换和刷新隔离旧证据', async t => {
   const desktop: CaseSummary = { ...row, id: '2'.repeat(32), origin: 'desktop', title: '模拟桌面异常' }
   let result: unknown = { items: [row, desktop], invalid: 1 }
   let resolve!: (reply: Response) => void
@@ -170,22 +171,29 @@ test('从知识与训练打开案例，首条只读摘要，筛选切换和刷�
     if (JSON.parse(String(init.body)).id === row.id) return new Promise<Response>(done => { resolve = done })
     return Response.json({ ...detail, ...desktop, events: [{ ...detail.events[0], message: '模拟桌面事件' }] })
   })
-  const { page, main, click, fill, fire } = await open(t)
+  const { page, main, click, fill, selectCase } = await open(t)
   assert.equal(page.one('a', '错误案例库').attributes.get('aria-current'), 'page')
   assert.equal(document.title, '错误案例库 · JobPilot')
   assert.equal(reads, 0)
   assert.match(main().textContent, /已跳过 1 条.*共 2 条记录.*模拟 CLI 超时/s)
-  await click('查看案例')
-  await fire(main().all('button').find(b => b.textContent.includes(desktop.title))!)
+  assert.match(main().textContent, /请选择左侧案例查看详情/)
+  assert.doesNotMatch(main().textContent, /查看案例/)
+  assert.equal(main().textContent.split(row.title).length, 2)
+  assert.equal(main().all('article').length, 0)
+  await selectCase(row)
+  await selectCase(desktop)
   await act(async () => resolve(Response.json(detail)))
   assert.match(main().textContent, /模拟桌面事件/)
+  assert.doesNotMatch(main().textContent, /请选择左侧案例查看详情/)
   assert.doesNotMatch(main().textContent, /private|查看原请求/)
   await fill(0, 'workbench', 'select')
   assert.doesNotMatch(main().textContent, /模拟桌面/)
   assert.match(main().textContent, /匹配 1 条，共 2 条/)
+  assert.match(main().textContent, /请选择左侧案例查看详情/)
   await fill(0, '不存在')
   await click('清除筛选')
   assert.match(main().textContent, /模拟桌面/)
+  assert.match(main().textContent, /请选择左侧案例查看详情/)
   result = { items: [], invalid: 0 }
   await click('刷新列表')
   assert.match(main().textContent, /还没有错误案例/)
@@ -203,9 +211,9 @@ test('独立评测缺少轮次时间时列表与详情都展示时间未知', as
     if (path === '/api/cases/detail') return Response.json({ ...detail, ...entry, samples: [] })
     return Response.json([])
   })
-  const { main, click } = await open(t)
+  const { main, selectCase } = await open(t)
   assert.equal(main().one('time').textContent, '时间未知')
-  await click('查看案例')
+  await selectCase(entry)
   assert.match(main().one('article').textContent, /评测 · 代码评测 · 时间未知/)
 })
 
@@ -219,8 +227,9 @@ test('按题号、轮次和来源筛选，缺失部分证据仍展示有效记�
     const entry = items.find(item => item.id === JSON.parse(String(init.body)).id)
     return Response.json({ ...detail, ...entry, samples: [] })
   })
-  const { main, fill, click } = await open(t)
-  assert.match(main().textContent, /已跳过 1 条.*部分来源缺失或有无法读取的记录，已展示可核实的部分。.*共 4 条记录/s)
+  const { main, fill, selectCase } = await open(t)
+  assert.match(main().textContent, /已跳过 1 条.*共 4 条记录/s)
+  assert.match(main().textContent, /来源不完整/)
   assert.match(main().textContent, /评测.*JP-005.*mock-round-27/s)
   assert.deepEqual(main().one('select').all('option').map(o => o.textContent), ['全部来源', '工作台', '桌面开发', '评测', '运行日志'])
   for (const search of ['jp-005', 'ROUND-27']) {
@@ -229,16 +238,16 @@ test('按题号、轮次和来源筛选，缺失部分证据仍展示有效记�
   }
   await fill(0, '')
   await fill(0, 'evaluation', 'select')
-  await click('查看案例')
+  await selectCase(evaluation)
   assert.match(main().one('article').textContent, /JP-005.*评测轮次 · mock-round-27.*请求编号未记录/s)
   assert.doesNotMatch(main().textContent, /查看原请求/)
   assert.equal(main().one('a', '代码评测').attributes.get('href'), '#swe')
   await fill(0, 'monitor', 'select')
-  await click('查看案例')
+  await selectCase(log)
   assert.equal(main().one('a', '查看原请求').attributes.get('href'), '#request=mock-task')
   assert.doesNotMatch(main().one('article').textContent, /JP-005|mock-round-27/)
   await fill(0, 'desktop', 'select')
-  await click('查看案例')
+  await selectCase(desktopLog)
   assert.match(main().one('article').textContent, /模拟桌面故障.*请求编号未记录/s)
   assert.equal(main().one('article').all('a').length, 0)
   assert.deepEqual(reads, ['/api/cases', ...Array(3).fill('/api/cases/detail')])
@@ -252,8 +261,8 @@ test('历史来源变化仅提示记录已变化，保留事件数量和普通�
     if (path === '/api/cases/detail') return Response.json({ ...detail, ...summary, events: [...detail.events, stale] })
     return Response.json([])
   })
-  const { main, click } = await open(t)
-  await click('查看案例')
+  const { main, selectCase } = await open(t)
+  await selectCase(summary)
   assert.equal(main().all('li').length, 2)
   assert.match(main().textContent, /事件记录 · 2 条.*<img src="private">超时.*来源记录已变化.*case\.stale/s)
   assert.doesNotMatch(main().textContent, /样本审核|原转换失效|重新分析/)
@@ -268,8 +277,8 @@ test('只显示错误记录、原请求和事件时间线，历史分析及产�
     if (path === '/api/cases') return Response.json({ invalid: 0, items: [ready] })
     return Response.json(current)
   })
-  const { main, click } = await open(t)
-  await click('查看案例')
+  const { main, click, selectCase } = await open(t)
+  await selectCase(ready)
   assert.equal(main().one('a', '查看原请求').attributes.get('href'), '#request=mock-task')
   assert.equal(main().all('img').length, 0)
   assert.match(main().textContent, /请求编号mock-task.*源码版本1{40}.*构建标识3{16}.*事件记录 · 1 条.*时间未知.*private.*1.23 s/s)
@@ -280,7 +289,9 @@ test('只显示错误记录、原请求和事件时间线，历史分析及产�
   assert.equal(main().all('select').length, 1)
   current = { ...current, version: row.version }
   await click('刷新列表')
-  await click('查看案例')
+  assert.match(main().textContent, /请选择左侧案例查看详情/)
+  assert.equal(main().all('article').length, 0)
+  await selectCase(ready)
   assert.match(main().textContent, /案例已变化或无法读取/)
   assert.doesNotMatch(main().textContent, /private|查看原请求/)
   assert.deepEqual(calls, ['GET /api/cases', 'POST /api/cases/detail', 'GET /api/cases', 'POST /api/cases/detail'])

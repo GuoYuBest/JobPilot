@@ -8,13 +8,13 @@
 
 已核对 LangChain Core 1.9.5 的 `BaseRetriever`、`BaseLoader`、`BaseDocumentTransformer`、`ChatPromptTemplate`、`BaseChatModel`、`Runnable.with_listeners` 与 LangSmith `Run.latency`，以及 `HTMLHeaderTextSplitter`、`RecursiveCharacterTextSplitter`、`ChatOllama` 和 `QdrantVectorStore`。这些 Python 接口不负责浏览器的目录筛选、导航或证据展示。检索与排序保留在服务端，前端复用 React 和现有图标，不新增依赖。
 
-错误案例的评测编号以 `e-` 开头，轮次复用[代码评测的 isId](swe-report.ts) 校验。运行日志与无采集批次的桌面故障编号以 `l-` 开头。这两种前缀的详情须没有训练样本、审核记录或转换结果。缺失请求编号时不构造链接。按题号搜索匹配标题，按轮次搜索匹配 `round_id`。列表的 `incomplete` 单独提示证据缺口，不计作无效记录数。
+错误案例的评测编号以 `e-` 开头，轮次复用[代码评测的 isId](swe-report.ts) 校验。运行日志与无采集批次的桌面故障编号以 `l-` 开头。这两种前缀的详情须没有训练样本、审核记录或转换结果。缺失请求编号时不构造链接。按题号搜索匹配标题，按轮次搜索匹配 `round_id`。案例库将列表与训练集的来源缺口合并为一条黄色提醒。相同的无效记录数只显示一次，两个读数不相加。请求失败仍单独提示。
 
 [RAG 效果](RagEffects.tsx)复用[评测面板、指标卡和耗时格式](EvaluationParts.tsx)、[百分比](evaluation.ts)及 `useTaskRead`。进入页面或手动刷新时，[统计接口](rag-effects.ts)通过同源 `request` 读取 `GET /api/rag/effects`，用 `isObject`、`count` 校验查询总量、反馈、分组与各指标分母。窗口切换只读取同一快照。失败时不保留旧结果，任务历史缺失时仍显示查询记录。LangChain 的 `Runnable.with_listeners` 和 LangSmith 的 `Run.latency` 不负责展示请求级统计或核实任务分组，浏览器只渲染[后端观察统计](../../backend/rag_effects.py)，不执行检索或模型调用。见[组件与契约回归](rag-effects.test.ts)和[统计口径](../README.md#rag-效果)。
 
 RAG 效果、知识库、RAG 检索和错误案例库不依赖实时日志。在 [Monitor](Monitor.tsx) 进入 `#rag-effects`、`#knowledge`、`#rag` 或 `#cases` 时，[useEvents](use-events.ts) 释放或跳过 SSE，避免长连接占用同源请求名额。此时隐藏实时状态和接收控制，其他页面仍遵循用户的暂停选择。
 
-[错误案例库](ErrorCases.tsx)在 `#cases` 按需加载，只读展示异常记录。复用 `useTaskRead`、[请求链接](request-link.ts)、阶段名称和耗时格式。列表只读摘要，点选后才获取详情。[案例接口](case-api.ts)复用同源 JSON 请求、取消信号与字段检查，保留既有响应契约校验。详情过期或读取失败时不沿用旧记录。见[模拟回归](error-cases.test.ts)。
+[错误案例库](ErrorCases.tsx)在 `#cases` 按需加载，只读展示异常记录。复用 `useTaskRead`、[请求链接](request-link.ts)、阶段名称和耗时格式。首次进入、刷新和更改筛选后不预选案例，点击左侧列表项才获取详情。[案例接口](case-api.ts)复用同源 JSON 请求、取消信号与字段检查，保留既有响应契约校验。详情过期或读取失败时不沿用旧记录。见[模拟回归](error-cases.test.ts)。
 
 [错误案例训练集](CaseDataset.tsx)和[样式](case-dataset.css)供案例库及训练样本页共用。[客户端](case-dataset.ts)复用同源 `request`、`caseDate`、`count` 和 `isObject` 校验 [API](../../backend/dataset_api.py)。`useTaskRead` 进入时读取 `GET /api/cases/dataset`，生成中每三秒查询，离开时取消。仅案例库显式点击可向同一路径 POST 固定生成动作。失败只复查状态，不重发。下载向 `/api/cases/dataset/download` 提交完整版本。JSON 客户端不能处理原始文件，使用同源 `fetch` 读取非空 NDJSON Blob，复用[题库下载](question-bank.ts)的对象 URL 创建和释放。LangChain 提示词及模型接口不处理浏览器下载和轮询，模型调用仅在服务端进行。见[契约与交互测试](case-dataset.test.ts)。
 
