@@ -348,18 +348,29 @@ def _diagnose_error(message: str) -> str:
     return name if name in _CASE_ERRORS | _ENV_ERRORS else "未定位"
 
 
-def _failure_hint(message: str, report: str, *, is_single: bool) -> str:
-    """多项失败时，短摘要也必须能独立核对提示类别。"""
-    if report and not (
-        message == report or report.endswith("...") and message.startswith(report[:-3])
-    ):
+def _matches_report(message: str, report: str) -> bool:
+    return (
+        not report
+        or message == report
+        or (report.endswith("...") and message.startswith(report[:-3]))
+    )
+
+
+def _failure_category(message: str, report: str, *, is_single: bool) -> str:
+    """多项失败时，短摘要也必须能独立核对提示类别。只输出固定类别。"""
+    if not _matches_report(message, report):
         return ""
     name, sep, _ = message.partition(":")
     if sep and name in _SQLITE_HINTS and (is_single or report.startswith(name + ":")):
-        return f"（排查提示 {name}）"
+        return name
     prefix = "Failed: DID NOT RAISE "
     if message.startswith(prefix) and (is_single or report.startswith(prefix)):
-        return "（排查提示 未抛出预期异常）"
+        return "未抛出预期异常"
+    category = _diagnose_error(message).partition(" ")[0]
+    if category != "未定位" and (
+        is_single or category == _diagnose_error(report).partition(" ")[0]
+    ):
+        return category
     return ""
 
 
@@ -372,20 +383,27 @@ def _failure_detail(root: Path, targets: list[str], lines: list[str], summary: s
         return summary
     start = summaries[0]
     nodes = []
-    reports = {}
+    reports = []
+    parameters: dict[str, set[str]] = {}
     ambiguous = set()
     for row in lines[start + 1 : -1]:
-        if not (match := re.fullmatch(r"(FAILED|ERROR) (tests/[\w./:]+)(\[.*\])?(?: - .*)?", row)):
+        match = re.fullmatch(r"(FAILED|ERROR) (tests/[\w./:]+)(\[.*?\])?(?: - (.*))?", row)
+        if not match:
             continue
         node = match[2]
         if not is_test_target(node) or not any(
             node == t or node.startswith(t + "::") for t in targets
         ):
             continue
-        if node in nodes or match[3] or match[1] != "FAILED":
+        if match[1] != "FAILED" or node in nodes and not (match[3] and node in parameters):
             ambiguous.add(node)
+        if suffix := match[3]:
+            seen = parameters.setdefault(node, set())
+            if suffix in seen or "] - " in (match[4] or ""):
+                ambiguous.add(node)
+            seen.add(suffix)
         nodes.append(node)
-        reports[node] = row.partition(" - ")[2]
+        reports.append(match[4] or "")
         if len(nodes) > 10:
             return _limit_lines("\n".join([summary, *nodes[:10], "… [truncated]"]), 4000)
     if not nodes:
@@ -400,8 +418,8 @@ def _failure_detail(root: Path, targets: list[str], lines: list[str], summary: s
     # pytest 的行级回溯与 FAILED 摘要均按失败记录顺序输出。相互调用的
     # 两个测试可以各有唯一帧，但帧的来源恰好相反，故还须核对总数与次序。
     locations = [
-        location
-        for row in trace
+        (offset, location)
+        for offset, row in enumerate(trace)
         if (location := re.fullmatch(r"(.+\.py):([1-9]\d{0,6}): (.+)", row))
     ]
     failure_count = sum(row.startswith("FAILED ") for row in lines[start + 1 : -1])
@@ -409,7 +427,7 @@ def _failure_detail(root: Path, targets: list[str], lines: list[str], summary: s
         len(locations) == len(nodes) == failure_count
         and summary.partition(",")[0] == f"{failure_count} failed"
     )
-    frames: dict[str, list[tuple[int, int, str]]] = {}
+    frames: dict[str, dict[int, tuple[int, str]]] = {}
     entries = {}
     for path in {node.partition("::")[0] for node in nodes}:
         try:
@@ -422,28 +440,51 @@ def _failure_detail(root: Path, targets: list[str], lines: list[str], summary: s
             if symbol := symbols.get(file + ":" + case.replace("::", ".")):
                 local[node] = symbol
                 entries[node] = symbol.start
-        for position, location in enumerate(locations, 1):
+        for position, (_, location) in enumerate(locations, 1):
             if root / location[1].replace("\\", "/") != root / path:
                 continue
             number = int(location[2])
             for node, symbol in local.items():
                 if symbol.start <= number <= symbol.end:
-                    frames.setdefault(node, []).append((position, number, location[3]))
+                    frames.setdefault(node, {})[position] = number, location[3]
+    # 参数 ID 不进入回执。整组的每一帧都须属于同一测试，且不能借用其他用例的帧。
+    for node in parameters:
+        positions = {i for i, name in enumerate(nodes, 1) if name == node}
+        if not is_complete or frames.get(node, {}).keys() != positions:
+            ambiguous.add(node)
+            continue
+        for i in positions:
+            offset, location = locations[i - 1]
+            # pytest 可在 E 行与回溯之间插入缩进的断言解释，不输出这些原文。
+            begin = locations[i - 2][0] + 1 if i > 1 else 0
+            if (
+                begin >= offset
+                or trace[begin] != "E   " + location[3]
+                or any(not row.startswith("    ") for row in trace[begin + 1 : offset])
+                or not _matches_report(location[3], reports[i - 1])
+            ):
+                ambiguous.add(node)
+                break
     details = []
     for index, node in enumerate(nodes, 1):
-        matches = frames.get(node, [])
-        if node in ambiguous or len(matches) > 1:
+        matches = frames.get(node, {})
+        if node in ambiguous or node not in parameters and len(matches) > 1:
             details.append(f"[{index}] ? 未定位")
-        elif not matches or not is_complete or matches[0][0] != index:
+        elif index not in matches or not is_complete:
             hint = ""
             if errors and node in entries:
                 hint = f"（排查入口 L{entries[node]}，非出错行）"
             details.append(f"[{index}] ? 未定位{hint}")
         else:
-            _, number, message = matches[0]
+            number, message = matches[index]
+            category = _failure_category(message, reports[index - 1], is_single=len(nodes) == 1)
+            if node in parameters:
+                hint = f"参数化排查 L{number}" + (f" {category}" if category else "")
+                details.append(f"[{index}] ? 未定位（{hint}）")
+                continue
             diagnosis = _diagnose_error(message)
-            if message in errors and diagnosis == "未定位":
-                diagnosis += _failure_hint(message, reports[node], is_single=len(nodes) == 1)
+            if message in errors and diagnosis == "未定位" and category:
+                diagnosis += f"（排查提示 {category}）"
             details.append(f"[{index}] L{number} {diagnosis}")
     return _limit_lines("\n".join([summary, *nodes, *details]), 4000)
 

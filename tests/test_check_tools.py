@@ -196,6 +196,112 @@ def narrow_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("narrow_terminal")
+@pytest.mark.parametrize(
+    ("ids", "second_category"),
+    [("['id - a', 'id - b']", " ValueError"), ("['id - a', 'long' * 25]", "")],
+)
+def test_parameter_failures_keep_positions_without_values(
+    project: Path, ids: str, second_category: str
+) -> None:
+    path = "tests/test_sample.py"
+    node = f"{path}::test_pair"
+    (project / path).write_text(
+        "import pytest\n"
+        f"@pytest.mark.parametrize('n', [317, 319], ids={ids})\n"
+        "def test_pair(n):\n"
+        "    if n == 317:\n        assert n == 912\n"
+        "    raise ValueError('PRIVATE')\n",
+        encoding="utf8",
+    )
+    failure = _real_pytest_failure(project, path)
+    assert failure.detail.splitlines() == [
+        "2 failed",
+        node,
+        node,
+        "[1] ? 未定位（参数化排查 L5 AssertionError）",
+        f"[2] ? 未定位（参数化排查 L6{second_category}）",
+    ]
+    with pytest.raises(ToolError) as combined:
+        tools.format_python_checks(["diff OK", "ruff OK", "mypy OK"], failure)
+    assert combined.value.detail.endswith("[run_tests] 失败\n" + failure.detail)
+    with pytest.raises(ValueError):
+        tools.split_test_failure(failure.detail.partition("\n")[2])
+
+
+@pytest.mark.usefixtures("narrow_terminal")
+def test_parameter_assertion_explanations_never_leave_the_sandbox(project: Path) -> None:
+    path = "tests/test_sample.py"
+    expressions = [
+        "get(n).real == 0",
+        "int(str(n)) == 0",
+        "dict(size=n).get('size') == 0",
+        "n == 0, 'PRIVATE'",
+        "n == [1, 22]",
+    ]
+    source = "import pytest\ndef get(n): return n\n"
+    nodes, details = [], []
+    for i, expression in enumerate(expressions):
+        source += (
+            "@pytest.mark.parametrize('n', [317, 319])\n"
+            f"def test_{i}(n):\n    assert {expression}\n"
+        )
+        for _ in range(2):
+            nodes.append(f"{path}::test_{i}")
+            details.append(f"[{len(nodes)}] ? 未定位（参数化排查 L{5 + i * 3} AssertionError）")
+    (project / path).write_text(source, encoding="utf8")
+    detail = _real_pytest_failure(project, path).detail
+    assert detail.splitlines() == ["10 failed", *nodes, *details]
+    with pytest.raises(ValueError):
+        tools.split_test_failure(detail.partition("\n")[2])
+
+
+def test_single_parameter_failure_is_not_recheck_evidence(project: Path) -> None:
+    path = "tests/test_sample.py"
+    node = f"{path}::test_pair"
+    (project / path).write_text(
+        "import pytest\n@pytest.mark.parametrize('n', [317, 319])\n"
+        "def test_pair(n):\n    assert n == 317\n",
+        encoding="utf8",
+    )
+    detail = _real_pytest_failure(project, node).detail
+    assert detail == f"1 failed, 1 passed\n{node}\n[1] ? 未定位（参数化排查 L4 AssertionError）"
+    with pytest.raises(ValueError):
+        tools.split_test_failure(detail.partition("\n")[2])
+
+
+def test_parameter_hints_require_complete_matching_group(project: Path) -> None:
+    path = "tests/test_sample.py"
+    node = f"{path}::test_case"
+    (project / path).write_text(
+        "def helper():\n    assert False\ndef test_case():\n    assert True\n"
+        "def test_other():\n    assert False\n",
+        encoding="utf8",
+    )
+    first = f"E   assert False\n{path}:4: assert False\n"
+    second = f"E   ValueError: PRIVATE\n{path}:4: ValueError: PRIVATE\n"
+    one = f"FAILED {node}[a] - assert False\n"
+    two = f"FAILED {node}[b] - ValueError: PRIVATE\n"
+    for trace, reports in (
+        (first + second, one + two.replace("[b]", "")),
+        (first + second, one + two.replace("FAILED", "ERROR")),
+        (first + second, one + two.replace("[b]", "[a]")),
+        (first + second + first, one + two),
+        (first + second.replace(":4:", ":2:"), one + two),
+        (first + second.replace(":4:", ":6:"), one + two),
+        (second + first, one + two),
+        ("E   PRIVATE\n" + first + second, one + two),
+        ("___ Captured stdout call ___\n" + first + second, one + two),
+        (first + second, one + two.replace("[b]", "[b] - forged]")),
+        (first, one + two),
+    ):
+        output = f"=== FAILURES ===\n{trace}=== short test summary info ===\n{reports}2 failed"
+        detail = tools._failure_detail(project, [path], output.splitlines(), "2 failed")
+        assert detail.splitlines() == ["2 failed", node, node, "[1] ? 未定位", "[2] ? 未定位"]
+        with pytest.raises(ValueError):
+            tools.split_test_failure(detail.partition("\n")[2])
+
+
+@pytest.mark.usefixtures("narrow_terminal")
 def test_real_pytest_hints_are_not_recheck_evidence(project: Path) -> None:
     path = "tests/test_sample.py"
     long_name = "long_" + "name" * 24
@@ -313,7 +419,7 @@ def test_pytest_hints_require_matching_frame_and_summary(project: Path) -> None:
     for trace, suffix, report in (
         (frame, "", "sqlite3.DatabaseError: PRIVATE"),
         (frame.partition("\n")[2], "", message),
-        (frame, "[PRIVATE]", message),
+        (frame, "[PRIVATE]", "sqlite3.DatabaseError: PRIVATE"),
         (frame + frame, "", message),
         (frame.replace(":2:", ":4:"), "", message),
         ("___ Captured stdout call ___\n" + frame, "", message),
@@ -335,6 +441,15 @@ def test_pytest_hints_require_matching_frame_and_summary(project: Path) -> None:
             assert "排查入口" not in detail
         with pytest.raises(ValueError):
             tools.split_test_failure(detail.partition("\n")[2])
+    # 参数化单例在三处信息一致时也只传固定类型，不泄漏 ID 或开放复验。
+    output = (
+        f"=== FAILURES ===\n{frame}=== short test summary info ===\n"
+        f"FAILED {node}[PRIVATE] - {message}\n1 failed"
+    )
+    detail = tools._failure_detail(project, [path], output.splitlines(), "1 failed")
+    assert detail == f"1 failed\n{node}\n[1] ? 未定位（参数化排查 L2 sqlite3.OperationalError）"
+    with pytest.raises(ValueError):
+        tools.split_test_failure(detail.partition("\n")[2])
 
 
 @pytest.mark.parametrize(

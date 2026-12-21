@@ -103,6 +103,7 @@ def test_role_instructions_fit_actual_inputs_and_permissions() -> None:
         (Role.TEST_ENGINEER, "test", True),
         (Role.CODE_REVIEWER, "review", False),
         (Role.BACKEND_DEVELOPER, "task", False),
+        (Role.BACKEND_DEVELOPER, "task", True),
         (Role.FRONTEND_DEVELOPER, "task", True),
         (Role.BACKEND_DEVELOPER, "repair", True),
     ):
@@ -137,6 +138,12 @@ def test_role_instructions_fit_actual_inputs_and_permissions() -> None:
         )
         assert "结束所有原生 shell 命令" not in warm_rules
         for contract in (rules, warm_rules):
+            assert ("新增需逐项复验的场景用独立测试函数" in contract) == (
+                writable and role is Role.BACKEND_DEVELOPER
+            )
+            if writable and role is Role.BACKEND_DEVELOPER:
+                assert "参数化失败提示仅供排查" in contract
+                assert "勿为复验改写既有测试" in contract
             assert ("能共同验收则合并" in contract) == (
                 writable and role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER)
             )

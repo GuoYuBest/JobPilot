@@ -365,21 +365,24 @@ def _patch_source(session: _Session, *paths: str, key: str = "source") -> None:
 
 
 @pytest.mark.parametrize("combined", [True, False])
-def test_diagnostic_hint_cannot_clear_unknown_failure(combined: bool) -> None:
+@pytest.mark.parametrize("parameterized", [True, False])
+def test_diagnostic_hint_cannot_clear_unknown_failure(combined: bool, parameterized: bool) -> None:
     def execute(session: _Session) -> None:
-        message = "sqlite3.OperationalError: PRIVATE"
+        message = "assert True is None" if parameterized else "sqlite3.OperationalError: PRIVATE"
+        suffix = "[PRIVATE]" if parameterized else ""
         lines = [
             "=== FAILURES ===",
             f"E   {message}",
             f"{_FILE}:2: {message}",
             "=== short test summary info ===",
-            f"FAILED {_NODE} - {message}",
+            f"FAILED {_NODE}{suffix} - {message}",
             "1 failed",
         ]
         source = "def test_private():\n    pass\n"
         with patch.object(check_tools, "read_text", return_value=source):
             detail = check_tools._failure_detail(session.cwd, [_NODE], lines, lines[-1])
-        assert "sqlite3.OperationalError" in detail and "PRIVATE" not in detail
+        assert "PRIVATE" not in detail and "True" not in detail
+        assert ("AssertionError" if parameterized else "sqlite3.OperationalError") in detail
         _failure(session, detail, combined=combined)
         _patch_source(session, _SOURCE)
         _python_check(session, path=_SOURCE, tests=[_FILE, _NODE])

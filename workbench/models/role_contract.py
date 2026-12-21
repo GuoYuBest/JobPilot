@@ -207,6 +207,11 @@ def _evidence_rules(
         if role is Role.BACKEND_DEVELOPER or phase == "test":
             instructions += "后端须在最后一次改动后用 verify_python 或 run_tests 验证。"
         if role is Role.BACKEND_DEVELOPER:
+            if phase in ("task", "repair"):
+                instructions += (
+                    "新增需逐项复验的场景用独立测试函数。参数化失败提示仅供排查，"
+                    "不能用作复验证据，勿为复验改写既有测试。"
+                )
             instructions += (
                 "若复现已定位的断言失败，仅修补原范围内生产源码，勿改测试或穿插命令。"
                 "用 verify_python 覆盖原源码、原测试目标并显式列出每个失败节点。"
