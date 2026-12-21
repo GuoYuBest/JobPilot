@@ -33,6 +33,7 @@ from workbench.workflow.intent.task_state import MonitoringInterruptedError, che
 
 _FILE = "tests/test_demo.py"
 _NODE = _FILE + "::test_private"
+_SOURCE = "backend/jobs/job_store.py"
 _ROLE = Role.TEST_ENGINEER
 _BACKEND = Role.BACKEND_DEVELOPER
 _DIFF = f"git diff --check OK (1). {check_tools._SCOPE}"
@@ -268,13 +269,11 @@ def _failure(
     overrides: dict[str, object] | None = None,
 ) -> None:
     name = "verify_python" if combined else "run_tests"
-    args: dict[str, object] = {"path": _FILE, "tests": _NODE} if combined else {"path": _NODE}
+    args: dict[str, object] = {"path": _SOURCE, "tests": _NODE} if combined else {"path": _NODE}
     if combined:
         error = ToolError("check_failed", summary, exit_code)
         with pytest.raises(ToolError) as caught:
-            check_tools.format_python_checks(
-                ["git diff --check OK (1)", "ruff OK", "mypy OK"], error
-            )
+            check_tools.format_python_checks([_DIFF, "ruff OK", "mypy OK"], error)
         summary = caught.value.detail
     reply = agent_tools._result(summary, "check_failed", exit_code)
     with patch.object(agent_tools, "call_tool", return_value=reply):
@@ -335,9 +334,6 @@ def _python_check(
         _invoke_once(session, "verify_python", {"path": path, "tests": tests}, **overrides)
 
 
-_SOURCE = "backend/jobs/job_store.py"
-
-
 def _assertion_failure(
     session: _Session, *, combined: bool, node: str = _NODE, signed: bool = True
 ) -> None:
@@ -366,6 +362,32 @@ def _patch_source(session: _Session, *paths: str, key: str = "source") -> None:
     _event(session, "item/started", item=item)
     edits = [{"path": path, "kind": {"type": "update"}, "diff": "-a\n+b"} for path in paths]
     _event(session, "item/completed", item=dict(item, status="completed", changes=edits))
+
+
+@pytest.mark.parametrize("combined", [True, False])
+def test_diagnostic_hint_cannot_clear_unknown_failure(combined: bool) -> None:
+    def execute(session: _Session) -> None:
+        message = "sqlite3.OperationalError: PRIVATE"
+        lines = [
+            "=== FAILURES ===",
+            f"E   {message}",
+            f"{_FILE}:2: {message}",
+            "=== short test summary info ===",
+            f"FAILED {_NODE} - {message}",
+            "1 failed",
+        ]
+        source = "def test_private():\n    pass\n"
+        with patch.object(check_tools, "read_text", return_value=source):
+            detail = check_tools._failure_detail(session.cwd, [_NODE], lines, lines[-1])
+        assert "sqlite3.OperationalError" in detail and "PRIVATE" not in detail
+        _failure(session, detail, combined=combined)
+        _patch_source(session, _SOURCE)
+        _python_check(session, path=_SOURCE, tests=[_FILE, _NODE])
+
+    result = _run(execute, role=_BACKEND)
+    assert result and not result.is_confirmed and not result.has_verified
+    with pytest.raises(ValueError, match="签收未确认"):
+        check_verification(result, _BACKEND, None, _REPORT)
 
 
 @pytest.mark.parametrize("combined", [True, False])

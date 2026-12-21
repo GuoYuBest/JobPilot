@@ -34,7 +34,7 @@ from workbench.models import fork_warmup, swe_driver
 from workbench.models.codex_workspace import codex_command, evaluation_workspace
 from workbench.models.role_contract import build_role_contract
 from workbench.models.swe_driver import _Session
-from workbench.tools import agent_tools, tool_cache
+from workbench.tools import agent_tools, check_tools, tool_cache
 from workbench.tools.agent_tools import resolve_fork_tool, tool_specs
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.workflow.intent import ExecutionReport, ReviewReport, TaskBreakdown
@@ -311,7 +311,11 @@ def _stream_reply(index: int, program: str = "") -> bytes:
 
 @contextmanager
 def _serve_probe(
-    *, replies_count: int = 0, programs: tuple[str, ...] = (), reply_indices: tuple[int, ...] = ()
+    *,
+    replies_count: int = 0,
+    programs: tuple[str, ...] = (),
+    reply_indices: tuple[int, ...] = (),
+    markers: tuple[str, ...] = (),
 ) -> Iterator[tuple[HTTPServer, Queue[dict[str, bytes]]]]:
     if os.getenv("JOBPILOT_CACHE_PROBE") != "1":
         pytest.skip("需显式开启本机 CLI 对照")
@@ -339,7 +343,7 @@ def _serve_probe(
                     output = str(last.get("output", ""))
                     snapshot = {
                         "call": _digest(last.get("call_id")),
-                        "markers": _digest([marker for marker in _MARKERS if marker in output]),
+                        "markers": _digest([marker for marker in markers if marker in output]),
                     }
                 else:
                     snapshot = _summarize(body)
@@ -374,10 +378,10 @@ _MARKERS = ("alpha_begin", "alpha_end", "beta_begin", "beta_end", "?? a.py")
 
 @contextmanager
 def _tool_probe(
-    tmp_path: Path, programs: tuple[str, ...], *, warm: bool
+    tmp_path: Path, programs: tuple[str, ...], *, warm: bool, markers: tuple[str, ...] = _MARKERS
 ) -> Iterator[tuple[HTTPServer, Queue[dict[str, bytes]]]]:
     with (
-        _serve_probe(programs=("",) * int(warm) + programs) as probe,
+        _serve_probe(programs=("",) * int(warm) + programs, markers=markers) as probe,
         patch.object(swe_driver, "gettempdir", return_value=str(tmp_path)),
         patch.object(swe_driver, "is_request_tracked", return_value=True),
         patch.object(swe_driver, "check_cancellation"),
@@ -392,42 +396,62 @@ def _tool_probe(
         yield probe
 
 
-def test_cli_waits_for_long_verification_in_one_cell(tmp_path: Path) -> None:
-    """模拟端按角色指令调用一次工具。检查真实 CLI 下一次请求已拿到结果。"""
+@pytest.mark.parametrize(("warm", "failed"), [(True, False), (False, True), (True, True)])
+def test_cli_delivers_verification_in_one_cell(tmp_path: Path, warm: bool, failed: bool) -> None:
+    """真实 CLI 收到长验证结果或失败回执后，下一次请求须包含对应标记。"""
     role = Role.BACKEND_DEVELOPER
     rules, schema_text = build_role_contract(
         role,
         "task",
         can_write=True,
         standard_tools=True,
-        fork=True,
-        warm=True,
+        fork=warm,
+        warm=warm,
         single_development=True,
     )
     pragma = '// @exec: {"yield_time_ms": 120000}'
     assert pragma in rules
-    program = (
-        f"{pragma}\n"
-        'text(await tools.jobpilot__role_action({action:"verify_python",'
-        'args:{path:"a.py",tests:"tests/test_demo.py"}}))'
+    args = '{path:"a.py",tests:"tests/test_demo.py"}'
+    call = f"verify_python({args})"
+    if warm:
+        call = 'role_action({action:"verify_python",args:' + args + "})"
+    program = f"{pragma}\ntext(await tools.jobpilot__{call})"
+    markers: tuple[str, ...] = (
+        "check_failed",
+        "[run_tests] 失败",
+        "test_demo.py::test_alpha",
+        "L12 AssertionError",
     )
+    if not failed:
+        markers = ("[run_tests] 完成 1 passed",)
 
-    def verify(*args: object, **kwargs: object) -> dict[str, object]:
-        assert args[2:4] == (True, "verify_python")
+    def verify(executable: str, root: Path, name: str, values: object) -> dict[str, object]:
+        if name != "run_tests":
+            return agent_tools._result(
+                {
+                    "verify_python": f"git diff --check OK (1). {check_tools._SCOPE}",
+                    "run_lint": "ruff OK",
+                    "type_check": "mypy OK",
+                }[name]
+            )
+        if failed:
+            detail = "1 failed\ntests/test_demo.py::test_alpha\n[1] L12 AssertionError"
+            return agent_tools._result(detail, "check_failed", 1)
         time.sleep(34)  # 跨过 CLI 默认等待时间，不启动实际验证进程。
-        return agent_tools._result(_MARKERS[0])
+        return agent_tools._result("tests/test_demo.py: 1 passed")
 
     shared = "shared instructions"
     env = _probe_env(tmp_path)
     with (
-        _tool_probe(tmp_path, (program, ""), warm=True) as (server, incoming),
-        patch.object(agent_tools, "call_tool", side_effect=verify) as check,
+        _tool_probe(tmp_path, (program, ""), warm=warm, markers=markers) as (server, incoming),
+        patch.object(agent_tools, "_run_check", side_effect=verify) as check,
     ):
-        root, command = _probe_command(server, False)
-        fork_warmup.warm_workbench(
-            command, root, env, shared, root_chars=4, instruction_chars=5, timeout=15
-        )
-        incoming.get_nowait()
+        if warm:
+            root, command = _probe_command(server, False)
+            fork_warmup.warm_workbench(
+                command, root, env, shared, root_chars=4, instruction_chars=5, timeout=15
+            )
+            incoming.get_nowait()
         root, command = _probe_command(server, True)
         schema = tmp_path / "schema.json"
         schema.write_text(schema_text, encoding="utf8")
@@ -444,11 +468,16 @@ def test_cli_waits_for_long_verification_in_one_cell(tmp_path: Path) -> None:
             timeout=60,
             meter=start_meter(role.value, prompt),
         )
-        check.assert_called_once()
+        assert [step.args[2] for step in check.call_args_list] == [
+            "verify_python",
+            "run_lint",
+            "type_check",
+            "run_tests",
+        ]
         incoming.get_nowait()
         result = incoming.get_nowait()
-        assert result["call"] == _digest("call_1")
-        assert result["markers"] == _digest(_MARKERS[:1])
+        assert result["call"] == _digest(f"call_{int(warm)}")
+        assert result["markers"] == _digest(markers)
         assert incoming.empty()
 
 

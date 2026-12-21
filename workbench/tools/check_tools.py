@@ -322,6 +322,12 @@ _ENV_ERRORS = {
     "ConnectionError",
     "MemoryError",
 }
+_SQLITE_HINTS = {
+    "sqlite3.OperationalError",
+    "sqlite3.IntegrityError",
+    "sqlite3.ProgrammingError",
+    "sqlite3.DatabaseError",
+}
 _OPERATOR = r"(?:==|!=|<=|>=|<|>|is not|is|not in|in)"
 _CONSTANT = r"(?:None|False|True)"
 _ASSERTION = re.compile(rf"(?:{_CONSTANT} {_OPERATOR} {_CONSTANT}|{_OPERATOR} 未成立)")
@@ -342,6 +348,21 @@ def _diagnose_error(message: str) -> str:
     return name if name in _CASE_ERRORS | _ENV_ERRORS else "未定位"
 
 
+def _failure_hint(message: str, report: str, *, is_single: bool) -> str:
+    """多项失败时，短摘要也必须能独立核对提示类别。"""
+    if report and not (
+        message == report or report.endswith("...") and message.startswith(report[:-3])
+    ):
+        return ""
+    name, sep, _ = message.partition(":")
+    if sep and name in _SQLITE_HINTS and (is_single or report.startswith(name + ":")):
+        return f"（排查提示 {name}）"
+    prefix = "Failed: DID NOT RAISE "
+    if message.startswith(prefix) and (is_single or report.startswith(prefix)):
+        return "（排查提示 未抛出预期异常）"
+    return ""
+
+
 def _failure_detail(root: Path, targets: list[str], lines: list[str], summary: str) -> str:
     # pytest 的短摘要会按终端宽度裁剪。类型、行号只取本次目标函数内唯一的 traceback 帧。
     summaries = [
@@ -351,6 +372,7 @@ def _failure_detail(root: Path, targets: list[str], lines: list[str], summary: s
         return summary
     start = summaries[0]
     nodes = []
+    reports = {}
     ambiguous = set()
     for row in lines[start + 1 : -1]:
         if not (match := re.fullmatch(r"(FAILED|ERROR) (tests/[\w./:]+)(\[.*\])?(?: - .*)?", row)):
@@ -363,37 +385,65 @@ def _failure_detail(root: Path, targets: list[str], lines: list[str], summary: s
         if node in nodes or match[3] or match[1] != "FAILED":
             ambiguous.add(node)
         nodes.append(node)
+        reports[node] = row.partition(" - ")[2]
         if len(nodes) > 10:
             return _limit_lines("\n".join([summary, *nodes[:10], "… [truncated]"]), 4000)
     if not nodes:
         return summary
     sections = [i for i, line in enumerate(lines[:start]) if re.fullmatch(r"=+ FAILURES =+", line)]
     trace = lines[sections[0] + 1 : start] if len(sections) == 1 else []
-    frames: dict[str, list[tuple[int, str]]] = {}
+    for i, row in enumerate(trace):
+        if re.fullmatch(r"=+ .+ =+|_+ Captured .+ _+", row):
+            trace = trace[:i]
+            break
+    errors = {row[4:] for row in trace if row.startswith("E   ")}
+    # pytest 的行级回溯与 FAILED 摘要均按失败记录顺序输出。相互调用的
+    # 两个测试可以各有唯一帧，但帧的来源恰好相反，故还须核对总数与次序。
+    locations = [
+        location
+        for row in trace
+        if (location := re.fullmatch(r"(.+\.py):([1-9]\d{0,6}): (.+)", row))
+    ]
+    failure_count = sum(row.startswith("FAILED ") for row in lines[start + 1 : -1])
+    is_complete = (
+        len(locations) == len(nodes) == failure_count
+        and summary.partition(",")[0] == f"{failure_count} failed"
+    )
+    frames: dict[str, list[tuple[int, int, str]]] = {}
+    entries = {}
     for path in {node.partition("::")[0] for node in nodes}:
         try:
             symbols = parse_symbols(path, read_text(root, path))
         except (OSError, ToolError, SyntaxError, ValueError, RecursionError):
             continue
-        for row in trace:
-            if re.fullmatch(r"=+ .+ =+|_+ Captured .+ _+", row):
-                break
-            location = re.fullmatch(r"(.+\.py):([1-9]\d{0,6}): (.+)", row)
-            if not location or root / location[1].replace("\\", "/") != root / path:
+        local = {}
+        for node in nodes:
+            file, _, case = node.partition("::")
+            if symbol := symbols.get(file + ":" + case.replace("::", ".")):
+                local[node] = symbol
+                entries[node] = symbol.start
+        for position, location in enumerate(locations, 1):
+            if root / location[1].replace("\\", "/") != root / path:
                 continue
             number = int(location[2])
-            for node in nodes:
-                file, _, case = node.partition("::")
-                symbol = symbols.get(file + ":" + case.replace("::", "."))
-                if symbol and symbol.start <= number <= symbol.end:
-                    frames.setdefault(node, []).append((number, _diagnose_error(location[3])))
+            for node, symbol in local.items():
+                if symbol.start <= number <= symbol.end:
+                    frames.setdefault(node, []).append((position, number, location[3]))
     details = []
     for index, node in enumerate(nodes, 1):
         matches = frames.get(node, [])
-        if node in ambiguous or len(matches) != 1:
+        if node in ambiguous or len(matches) > 1:
             details.append(f"[{index}] ? 未定位")
+        elif not matches or not is_complete or matches[0][0] != index:
+            hint = ""
+            if errors and node in entries:
+                hint = f"（排查入口 L{entries[node]}，非出错行）"
+            details.append(f"[{index}] ? 未定位{hint}")
         else:
-            number, diagnosis = matches[0]
+            _, number, message = matches[0]
+            diagnosis = _diagnose_error(message)
+            if message in errors and diagnosis == "未定位":
+                diagnosis += _failure_hint(message, reports[node], is_single=len(nodes) == 1)
             details.append(f"[{index}] L{number} {diagnosis}")
     return _limit_lines("\n".join([summary, *nodes, *details]), 4000)
 
