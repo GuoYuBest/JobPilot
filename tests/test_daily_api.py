@@ -156,13 +156,45 @@ def test_delivery_requires_receipt(client: TestClient) -> None:
         )
     )
     _insert(state)
-    _insert(state, confirmed=True)
+    request_id = _insert(state, confirmed=True)
     response = client.get(_PATH)
     confirmed, pending = response.json()["items"]
     assert confirmed["phase"] == "delivery" and confirmed["evidence"] == "confirmed"
     assert confirmed["commit_id"] == "a" * 40
     assert pending["evidence"] == "pending" and pending["commit_id"] is None
     assert "private" not in response.text
+    detail = client.get(f"{_PATH}/{request_id}")
+    assert detail.status_code == 200 and "private" not in detail.text
+    body = detail.json()
+    assert body["task"] == confirmed and body["task"]["usage"] is None
+    assert body["log_incomplete"]
+    assert body["acceptance"]["checked_ids"] == [1, 2]
+    assert [row["kind"] for row in body["acceptance"]["checks"]] == [
+        "development",
+        "test",
+        "review",
+    ]
+    assert body["acceptance"]["checks"][1]["verified_tests"] is None
+
+
+def test_detail_scope(client: TestClient, tmp_path: Path) -> None:
+    missing = f"{_PATH}/{uuid4().hex}"
+    assert client.get(missing).status_code == 404
+    assert client.get(missing, headers={"sec-fetch-site": "none"}).status_code == 403
+    assert client.get(missing, headers={"origin": "https://example.org"}).status_code == 403
+    assert client.get(missing + "?q=1").status_code == 400
+    assert client.get(missing + "/").status_code == 404
+    assert client.post(missing, headers={"origin": _ORIGIN}, json={}).status_code == 405
+    assert not (tmp_path / "db").exists()
+    with open_task_store():
+        evaluation_id = _insert(_stopped(), evaluation=True)
+        rid = _insert(_stopped())
+    assert client.get(f"{_PATH}/{evaluation_id}").status_code == 404
+    body = client.get(f"{_PATH}/{rid}").json()
+    assert body["stop_reason"] == "invalid_receipt"
+    assert body["task"]["commit_id"] is None and body["acceptance"]["checked_ids"] == []
+    with TestClient(create_app(log_directory=tmp_path), base_url=_ORIGIN, headers=_HEADERS) as api:
+        assert api.get(f"{_PATH}/{rid}").status_code == 503
 
 
 @pytest.mark.parametrize(("cache", "expected"), [(3, 5), (0, 2), (None, None), (7, None)])
@@ -236,9 +268,74 @@ def test_whole_call_missing_cannot_look_complete(client: TestClient, tmp_path: P
     item = report["items"][0]
     assert not report["log_incomplete"] and item["status"] == "blocked"
     assert item["usage"]["input_tokens"] == 10
+    details = client.get(f"{_PATH}/{rid}").json()
+    assert details["task"] == item and details["tools"] == []
+    assert [call["input_tokens"] for call in details["calls"]] == [5, 5]
+    assert [call["first_input_tokens"] for call in details["calls"]] == [None, None]
     path.write_text(intent + finish, encoding="utf8")
     report = client.get(_PATH).json()
     assert report["log_incomplete"] and report["items"][0]["usage"]["input_tokens"] is None
+    details = client.get(f"{_PATH}/{rid}").json()
+    assert details["log_incomplete"]
+    assert [call["input_tokens"] for call in details["calls"]] == [5, None]
+
+
+def test_detail_associates_tools_and_trusted_first_response(
+    client: TestClient, tmp_path: Path
+) -> None:
+    call_id = uuid4().hex
+    run = DispatchRun(
+        role=Role.PROJECT_MANAGER,
+        phase="document",
+        task_id=None,
+        model=None,
+        effort=None,
+        escalated=False,
+        context_chars=None,
+        reused_reads=None,
+        eligible_reads=None,
+        agent_call_id=call_id,
+    )
+    rid = _insert(TaskState(status="blocked", decision=_stopped().decision, dispatch_runs=(run,)))
+    role = {"role": run.role, "agent_call_id": call_id}
+    tool = dict(**role, tool="command_execution", tool_name="rg", item_id="item_1")
+    events = (
+        _event("request.started", rid)
+        + _event("intent.started", rid)
+        + _event("turn.started", rid)
+        + _event("turn.completed", rid, input_tokens=9, cached_input_tokens=2, output_tokens=3)
+        + _event("agent.started", rid, **role)
+        + _event("turn.started", rid, **role)
+        + _event("tool.started", rid, **tool)
+        + _event("tool.failed", "another-request", **tool, elapsed_ms=999)
+        + _event("tool.failed", rid, **tool, elapsed_ms=140)
+        + _event(
+            "turn.completed",
+            rid,
+            **role,
+            input_tokens=20,
+            cached_input_tokens=10,
+            output_tokens=3,
+            first_input_tokens=6,
+            first_cached_input_tokens=3,
+            responses=2,
+        )
+        + _event("chain.completed", rid, **role, elapsed_ms=500)
+        + _event("request.finished", rid, status="blocked", elapsed_ms=800)
+    )
+    (tmp_path / "llm.jsonl").write_text(events, encoding="utf8")
+    body = client.get(f"{_PATH}/{rid}").json()
+    observed = body["calls"][1]
+    assert (observed["input_tokens"], observed["first_input_tokens"], observed["responses"]) == (
+        20,
+        6,
+        2,
+    )
+    assert observed["run"]["phase"] == "document" and observed["elapsed_ms"] == 500
+    assert body["task"]["usage"]["tool_failures"] == 1
+    assert len(body["tools"]) == 1
+    assert body["tools"][0]["agent_call_id"] == call_id and body["tools"][0]["elapsed_ms"] == 140
+    assert body["tools"][0]["phase"] == "document" and body["tools"][0]["failed"] == 1
 
 
 def test_history_damage_and_rotation_preserve_tasks(

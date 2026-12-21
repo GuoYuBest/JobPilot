@@ -46,8 +46,10 @@ def _columns(db: sqlite3.Connection) -> set[str]:
     return {row[1] for row in db.execute("PRAGMA table_info(usage)")}
 
 
-def observations(since: float) -> Iterator[sqlite3.Row]:
+def observations(since: float, *, owners: Sequence[str] | None = None) -> Iterator[sqlite3.Row]:
     """旧回执的耗时保留为空，查看统计不建库、不迁移、不清理。"""
+    if owners is not None and not owners:
+        return
     with _lock:
         path = _path(create=False)
         if not path.exists():
@@ -58,13 +60,15 @@ def observations(since: float) -> Iterator[sqlite3.Row]:
             columns = _columns(db)
             timing = "latency_ms" if "latency_ms" in columns else "NULL AS latency_ms"
             trigger = "trigger_kind" if "trigger_kind" in columns else "NULL AS trigger_kind"
+            owner_filter = " AND owner IN (" + ",".join("?" for _ in owners) + ")" if owners else ""
             yield from db.execute(
                 "SELECT owner, created, versions, provided, result, selected, vote, "
                 + timing
                 + ", "
                 + trigger
-                + " FROM usage WHERE created>=?",
-                (since,),
+                + " FROM usage WHERE created>=?"
+                + owner_filter,
+                (since, *(owners or ())),
             )
 
 

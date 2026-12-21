@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 from collections import Counter
+from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -11,17 +12,23 @@ from unittest.mock import ANY, Mock, call, patch
 
 import pytest
 
-from backend.config import DevelopmentSettings, GemmaStages
+from backend.config import DevelopmentLogSettings, DevelopmentSettings, GemmaStages
 from workbench.agents import Role
 from workbench.capture import session as capture_session
 from workbench.knowledge import runtime, sources, usage
-from workbench.logger import request_context
+from workbench.logger import (
+    agent_call_context,
+    configure_llm_logging,
+    request_context,
+    shutdown_llm_logging,
+)
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_usage import TurnMeter, measure_trial, start_meter
 from workbench.models import codex_process, swe_driver
 from workbench.models.codex_workspace import codex_command, evaluation_workspace
 from workbench.models.native_usage import NativeUsage
 from workbench.models.swe_driver import PlanningStep, _Session, run_metered
+from workbench.monitor.backend.monitor_events import MonitorEvent
 from workbench.retrieval.project_ranking import retrieval_session
 from workbench.tools import agent_tools, search_delivery, tool_cache
 from workbench.tools.continuation import read_session
@@ -1436,6 +1443,74 @@ def test_incomplete_turn_cannot_publish_totals(fault: str) -> None:
             notify("turn/completed", turn={"id": "ok", "status": "completed"})
             assert "input_tokens" not in log.call_args.kwargs
         assert session.usage == {} and not session.meter.is_complete
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "malformed_last", "mismatched_totals", "evaluation"])
+def test_first_response_usage_is_written_only_for_reliable_daily_turns(
+    tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    role = Role.PROJECT_MANAGER
+    root = tmp_path.resolve()
+    monkeypatch.setattr("workbench.models.codex_workspace._PROJECT_ROOT", root)
+    evaluation = mode == "evaluation"
+
+    def notify(method: str, **values: object) -> None:
+        params = dict(threadId="t", turnId="r", **values)
+        session.receive(json.dumps(dict(method=method, params=params)).encode())
+
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    try:
+        with (
+            evaluation_workspace("gpt-test") if evaluation else nullcontext(root) as workspace,
+            request_context("a" * 32) as request,
+            agent_call_context(request, role) as agent,
+        ):
+            session = _reader(workspace, role, evaluation=evaluation)
+            notify("turn/started", turn={"id": "r"})
+            first = dict(inputTokens=20, cachedInputTokens=4, outputTokens=6)
+            later = dict(inputTokens=14, cachedInputTokens=8, outputTokens=7)
+            total = {key: first[key] + later[key] for key in first}
+            notify("thread/tokenUsage/updated", tokenUsage=dict(total=first, last=first))
+            # 重复的累计值是状态通知，不能再计一次响应。
+            notify("thread/tokenUsage/updated", tokenUsage=dict(total=first, last=first))
+            if mode == "malformed_last":
+                later["cachedInputTokens"] += 1
+            notify("thread/tokenUsage/updated", tokenUsage=dict(total=total, last=later))
+            if mode == "mismatched_totals":
+                session.usage["input_tokens"] += 1
+            notify("turn/completed", turn={"id": "r", "status": "completed"})
+    finally:
+        shutdown_llm_logging()
+
+    rows = [json.loads(line) for line in (tmp_path / "llm.jsonl").read_text("utf8").splitlines()]
+    [completed] = [row for row in rows if row["event"] == "turn.completed"]
+    event = MonitorEvent.model_validate_json(json.dumps(completed))
+    assert event.request_id == request and event.agent_call_id == agent
+    assert event.input_tokens == (35 if mode == "mismatched_totals" else 34)
+    assert event.cached_input_tokens == 12 and event.output_tokens == 13
+    keys = ("first_input_tokens", "first_cached_input_tokens", "responses")
+    if mode == "ordinary":
+        assert tuple(completed[key] for key in keys) == (20, 4, 2)
+        assert (event.first_input_tokens, event.first_cached_input_tokens, event.responses) == (
+            20,
+            4,
+            2,
+        )
+        for broken in (
+            dict(first_input_tokens=35),
+            dict(first_input_tokens="private"),
+            dict(first_cached_input_tokens=True),
+            dict(first_cached_input_tokens=13),
+            dict(responses=1),
+            dict(responses=0),
+            dict(responses=2**53),
+            dict(event="chain.completed"),
+        ):
+            projected = MonitorEvent.model_validate_json(json.dumps(completed | broken))
+            assert projected.input_tokens == 34
+            assert all(getattr(projected, key) is None for key in keys)
+    else:
+        assert not any(key in completed for key in keys)
 
 
 _FAKE_SERVER = """

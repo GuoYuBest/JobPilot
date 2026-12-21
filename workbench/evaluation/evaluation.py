@@ -1,6 +1,7 @@
 """按开发请求累计指标。只处理白名单事件，不保存事件正文或工具参数。"""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
@@ -38,6 +39,16 @@ class ToolUsage(Measurements):
     reasons: dict[str, int] = Field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class ToolObservation:
+    """已配对的工具结果。未确认时可能只有开始事件。"""
+
+    name: str
+    status: Literal["success", "failed", "pending"]
+    event: MonitorEvent
+    opened: MonitorEvent | None = None
+
+
 class DeliveryEvidence(Measurements):
     status: EvidenceGap | Literal["missing", "unavailable", "log", "pending", "confirmed"]
     revision: int | None = None
@@ -67,13 +78,16 @@ class RequestScore(Measurements):
 class _Request:
     """首次开始到最近一次恢复的全过程。调用编号只在当前角色的当前轮内有效。"""
 
-    def __init__(self, start: MonitorEvent) -> None:
+    def __init__(
+        self, start: MonitorEvent, observe_tool: Callable[[ToolObservation], None] | None
+    ) -> None:
         self.score = RequestScore(
             request_id=start.request_id, started=start.timestamp, build_id=start.build_id
         )
         self._roles: dict[str, RoleUsage] = {}
         self._tools: dict[str, ToolUsage] = {}
         self._pending: dict[tuple[str, str], MonitorEvent] = {}
+        self._observe_tool = observe_tool
         self._last_failure: tuple[str, str, str] | None = None
         self._resumed = False
         self._active_role: Role | None = None
@@ -123,6 +137,7 @@ class _Request:
         previous = self._pending.pop(key, None)
         if previous and (
             event.event == "tool.started"
+            or previous.agent_call_id != event.agent_call_id
             or any(
                 a and b and a != b
                 for a, b in (
@@ -132,7 +147,7 @@ class _Request:
                 )
             )
         ):
-            self._tool_usage(previous, None).pending += 1
+            self._tool_pending(previous)
             previous = None
         if event.event == "tool.started":
             self._pending[key] = event
@@ -140,6 +155,7 @@ class _Request:
         group = self._tool_usage(event, previous)
         failure = None
         if event.event == "tool.failed" or event.exit_code:
+            status: Literal["success", "failed", "pending"] = "failed"
             group.failed += 1
             reason = event.failure_reason or "原因未识别"
             group.reasons[reason] = group.reasons.get(reason, 0) + 1
@@ -148,10 +164,14 @@ class _Request:
             if failure == self._last_failure:
                 group.repeated += 1
         elif event.event == "tool.completed":
+            status = "success"
             group.success += 1
         else:
+            status = "pending"
             group.pending += 1
         self._last_failure = failure
+        if self._observe_tool is not None:
+            self._observe_tool(ToolObservation(group.name, status, event, previous))
 
     def _tool_usage(self, event: MonitorEvent, previous: MonitorEvent | None) -> ToolUsage:
         name = (
@@ -166,8 +186,14 @@ class _Request:
     def _flush(self, owner: str | None = None) -> None:
         for key in list(self._pending):
             if owner is None or owner == key[0]:
-                self._tool_usage(self._pending.pop(key), None).pending += 1
+                self._tool_pending(self._pending.pop(key))
         self._last_failure = None
+
+    def _tool_pending(self, event: MonitorEvent) -> None:
+        group = self._tool_usage(event, None)
+        group.pending += 1
+        if self._observe_tool is not None:
+            self._observe_tool(ToolObservation(group.name, "pending", event))
 
     def add(self, event: MonitorEvent) -> None:
         score = self.score
@@ -249,7 +275,11 @@ class _Request:
         return score
 
 
-def measure(events: Iterable[MonitorEvent | None]) -> tuple[list[RequestScore], int, int]:
+def measure(
+    events: Iterable[MonitorEvent | None],
+    *,
+    observe_tool: Callable[[ToolObservation], None] | None = None,
+) -> tuple[list[RequestScore], int, int]:
     """缺开头的历史片段和格式异常单列，禁止据此覆盖以前已入库的完整结果。"""
     requests: dict[str, _Request] = {}
     fragments: set[str] = set()
@@ -264,7 +294,7 @@ def measure(events: Iterable[MonitorEvent | None]) -> tuple[list[RequestScore], 
                 # 同一编号出现两个开始事件时无法安全拼接。
                 fragments.add(key)
                 continue
-            requests[key] = _Request(event)
+            requests[key] = _Request(event, observe_tool)
         if key not in requests:
             fragments.add(key)
         elif key not in fragments:

@@ -136,6 +136,11 @@ class TaskView(BaseModel):
     decision_token: str | None
 
 
+def public_dispatch_run(run: DispatchRun) -> DispatchRun:
+    """只交付已有的运行统计。执行凭据由宿主用于验收核对。"""
+    return run.model_copy(update={"standard_tools": None, "proof": None})
+
+
 class DecisionReceipt(BaseModel):
     request_id: str
     revision: int
@@ -235,10 +240,7 @@ def create_task_router() -> APIRouter:
                 receipts=tuple(_iter_receipts(state)),
                 defect_batches=tuple(_iter_defect_batches(state)),
                 dispatch=state.breakdown.dispatch if state.breakdown else None,
-                dispatch_runs=tuple(
-                    run.model_copy(update={"standard_tools": None, "proof": None})
-                    for run in state.dispatch_runs
-                ),
+                dispatch_runs=tuple(map(public_dispatch_run, state.dispatch_runs)),
                 tasks=tuple(
                     PlannedTask(id=number, **item.model_dump(by_alias=True, exclude={"case_ids"}))
                     for number, item in enumerate(state.breakdown.tasks, 1)

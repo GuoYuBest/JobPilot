@@ -175,6 +175,9 @@ class MonitorEvent(BaseModel):
     cache_write_input_tokens: Counter | None = None
     output_tokens: Counter | None = None
     reasoning_output_tokens: Counter | None = None
+    first_input_tokens: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
+    first_cached_input_tokens: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
+    responses: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
     gemma_tokens: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
     before_tokens: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
     after_tokens: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -207,6 +210,36 @@ class MonitorEvent(BaseModel):
         ):
             object.__setattr__(self, "model", None)
             object.__setattr__(self, "model_source", None)
+        first, first_cached, responses = (
+            self.first_input_tokens,
+            self.first_cached_input_tokens,
+            self.responses,
+        )
+        if first is None and first_cached is None and responses is None:
+            return
+        inputs, cached = self.input_tokens, self.cached_input_tokens
+        if (
+            self.event != "turn.completed"
+            or inputs is None
+            or cached is None
+            or self.output_tokens is None
+            or first is None
+            or first_cached is None
+            or responses is None
+            or not 1 <= responses <= inputs + self.output_tokens
+            or not 0 <= first_cached <= first <= inputs
+            or not 0 <= cached - first_cached <= inputs - first
+            or (responses == 1 and (first != inputs or first_cached != cached))
+        ):
+            # 明细缺失或矛盾时只清除新增字段，原有轮次计量仍可读。
+            object.__setattr__(self, "first_input_tokens", None)
+            object.__setattr__(self, "first_cached_input_tokens", None)
+            object.__setattr__(self, "responses", None)
+
+    @field_validator("first_input_tokens", "first_cached_input_tokens", "responses", mode="before")
+    @classmethod
+    def filter_response_usage(cls, value: object) -> int | None:
+        return value if type(value) is int and 0 <= value < 2**53 else None
 
     @field_validator("event")
     @classmethod

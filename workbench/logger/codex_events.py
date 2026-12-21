@@ -2,12 +2,14 @@
 
 import json
 import logging
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import TypedDict
 
 from .command_labels import parse_command
 from .event_labels import TOOL_TYPES, classify_tool_failure, extract_tool_name
 from .llm_log import ITEM_ID_PATTERN, log_event
+from .swe_usage import Sample
 from .tool_names import dynamic_failure_reason
 
 _TOKEN_FIELDS = (
@@ -64,17 +66,12 @@ class CodexEvents:
         elif kind == "turn.started":
             log_event("turn.started", "Codex 开始处理", role=self.role)
         elif kind == "turn.completed":
-            self.has_completed = True
             usage = event.get("usage", {})
             if not isinstance(usage, dict):
                 self._warn_invalid()
                 usage = {}
-            counts = {
-                key: count
-                for key in _TOKEN_FIELDS
-                if type(count := usage.get(key)) is int and 0 <= count < 2**63
-            }
-            log_event("turn.completed", "Codex 本轮结束", role=self.role, exc_info=False, **counts)
+            self.complete_turn(usage)
+            return
         elif kind == "turn.failed":
             self.has_failed = True
             log_event("turn.failed", "Codex 本轮失败", level=logging.ERROR, role=self.role)
@@ -91,6 +88,30 @@ class CodexEvents:
                 log_event(
                     "codex.warning", "Codex 报告非致命错误", level=logging.WARNING, role=self.role
                 )
+        self.event_count += 1
+
+    def complete_turn(self, usage: Mapping[str, object], *, samples: Sequence[Sample] = ()) -> None:
+        """仅信任宿主传入的逐响应样本，CLI JSON 只提供原有轮次总量。"""
+        counts = {
+            key: count
+            for key in _TOKEN_FIELDS
+            if type(count := usage.get(key)) is int and 0 <= count < 2**63
+        }
+        if samples:
+            totals = {
+                "input_tokens": sum(sample.input_tokens for sample in samples),
+                "cached_input_tokens": sum(sample.cached_input_tokens for sample in samples),
+                "output_tokens": sum(sample.output_tokens for sample in samples),
+            }
+            if all(counts.get(key) == value and value < 2**53 for key, value in totals.items()):
+                first = samples[0]
+                counts.update(
+                    first_input_tokens=first.input_tokens,
+                    first_cached_input_tokens=first.cached_input_tokens,
+                    responses=len(samples),
+                )
+        self.has_completed = True
+        log_event("turn.completed", "Codex 本轮结束", role=self.role, exc_info=False, **counts)
         self.event_count += 1
 
     def _log_tool(self, kind: str, tool: str, item: dict[str, object]) -> None:

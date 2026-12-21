@@ -20,11 +20,13 @@ from backend.config import get_development_settings
 from workbench.evaluation.evaluation_store import EvaluationReport, evaluate_history
 from workbench.evaluation.question_bank import QuestionBank, read_question_bank
 from workbench.logger.llm_log import get_llm_log_directory
+from workbench.workflow.task_store import TASK_ID_PATTERN
 
 from .assist_api import ASSIST_PATH, create_assist_router
 from .candidate_api import CANDIDATE_ROUTES, create_candidate_router
 from .case_api import CASE_ROUTES, create_case_router
 from .daily_api import DAILY_PATH, DailyReport, read_daily
+from .daily_detail import DailyDetail, read_daily_detail
 from .dataset_api import DATASET_ROUTES, create_dataset_router
 from .event_feed import EventFeed
 from .gemma_api import GEMMA_PATH, GemmaDashboard, read_gemma_dashboard
@@ -49,6 +51,8 @@ _HOST = re.compile(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", re.IGNORECASE)
 _STATIC_PATH = re.compile(r"/(?:index\.html|mark\.svg|assets/[\w.-]+\.(?:js|css|svg|woff2?))?")
 _POLL_SECONDS = 1.0
 _logger = logging.getLogger("uvicorn.monitor")
+_DAILY_DETAIL_ROUTE = DAILY_PATH + "/{request_id}"
+_DAILY_DETAIL_PATH = re.compile(rf"{DAILY_PATH}/{TASK_ID_PATTERN}")
 _JSON_ROUTES = (
     COMPARISON_PATH,
     DAILY_PATH,
@@ -73,7 +77,8 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
     fetch_site = request.headers.get("sec-fetch-site", "none")
     path = request.scope["path"]
     route = path.rstrip("/")
-    is_json_api = path in _JSON_ROUTES
+    is_daily_detail = _DAILY_DETAIL_PATH.fullmatch(path) is not None
+    is_json_api = path in _JSON_ROUTES or is_daily_detail
     if not is_json_api and route not in (
         "/api/events",
         "/api/stream",
@@ -85,6 +90,8 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
     accepts_json = is_task or is_json_api
     if is_task:
         route = "/api/tasks/decisions" if path.endswith("/decisions") else "/api/tasks"
+    elif is_daily_detail:
+        route = _DAILY_DETAIL_ROUTE
     # 允许从聊天链接打开首页，跨站请求不能直接读取日志或静态资源。
     is_navigation = (
         path in ("/", "/index.html")
@@ -186,6 +193,19 @@ def create_app(
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
             _logger.error("日常开发统计不可用 | type=%s", type(error).__name__)
             raise HTTPException(503, "无法读取日常开发记录，请检查本机任务库。") from None
+
+    @app.get(_DAILY_DETAIL_ROUTE)
+    def get_daily_detail(request_id: str) -> DailyDetail:
+        if not use_workspace:
+            raise HTTPException(503, "独立日志服务不访问日常开发任务。")
+        try:
+            detail = read_daily_detail(directory, request_id)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            _logger.error("日常开发详情不可用 | type=%s", type(error).__name__)
+            raise HTTPException(503, "无法读取日常开发详情，请检查本机任务库。") from None
+        if detail is None:
+            raise HTTPException(404, "没有该日常开发任务。")
+        return detail
 
     @app.get("/api/rag/effects")
     def get_rag_effects() -> Effects:

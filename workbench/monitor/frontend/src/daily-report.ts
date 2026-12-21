@@ -33,7 +33,7 @@ function isUsage(value: unknown): value is DailyUsage {
     && (output_tokens === null || count(output_tokens)) && count(tool_failures)
 }
 
-function isDailyTask(value: unknown): value is DailyTask {
+export function isDailyTask(value: unknown): value is DailyTask {
   if (!isObject(value) || Object.keys(value).length !== 9) return false
   const { request_id, summary, status, phase, revision, repair_rounds, evidence, commit_id, usage } = value
   if (!isTaskKey(request_id) || !(summary === null || validText(summary, 240))

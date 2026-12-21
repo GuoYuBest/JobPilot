@@ -186,6 +186,7 @@ _METRICS = {
     "before_tokens",
     "after_tokens",
 }
+_RESPONSE_METRICS = {"first_input_tokens", "first_cached_input_tokens", "responses"}
 EVENT_LABELS: dict[str, set[str] | frozenset[str]] = {
     "entry": {"chat", "manual"},
     "intent": {"discussion", "draft", "execution", "clarify", "unsupported"},
@@ -454,6 +455,13 @@ def log_event(
         data.update(model=model, model_source=source)
     for key, value in fields.items():
         if key in _METRICS and type(value) in (int, float, bool):
+            data[key] = value
+        elif (
+            event == "turn.completed"
+            and key in _RESPONSE_METRICS
+            and type(value) is int
+            and 0 <= value < 2**53
+        ):
             data[key] = value
         elif isinstance(value, str):
             if key == "role" and isinstance(value, StrEnum):

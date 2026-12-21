@@ -109,6 +109,9 @@ def test_turn_usage_is_limited_to_known_non_negative_integers() -> None:
                     "output_tokens": True,
                     "reasoning_output_tokens": -1,
                     "cache_write_input_tokens": 1.25,
+                    "first_input_tokens": 10,
+                    "first_cached_input_tokens": 1,
+                    "responses": 5,
                     "private": 42,
                 },
             )
@@ -121,6 +124,9 @@ def test_turn_usage_is_limited_to_known_non_negative_integers() -> None:
     assert log.call_args.kwargs["input_tokens"] == 123
     assert log.call_args.kwargs["cached_input_tokens"] == 0
     assert {"output_tokens", "reasoning_output_tokens", "cache_write_input_tokens"}.isdisjoint(
+        log.call_args.kwargs
+    )
+    assert {"first_input_tokens", "first_cached_input_tokens", "responses"}.isdisjoint(
         log.call_args.kwargs
     )
     assert "private" not in str(log.call_args_list)

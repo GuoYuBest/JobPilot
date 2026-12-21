@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react'
-import { ExternalLink, RefreshCw, Search } from 'lucide-react'
+import { ChevronRight, ExternalLink, RefreshCw, Search } from 'lucide-react'
+import { DailyDetail } from './DailyDetail'
 import { readDaily, type DailyTask } from './daily-report'
 import { evidenceLabels } from './evaluation'
 import { stamp, time } from './EvaluationParts'
@@ -8,18 +9,20 @@ import { requestHash } from './request-link'
 import { taskPhases, taskStatuses } from './task-api'
 import { useTaskRead } from './use-task-read'
 
-function TaskRow({ task }: { task: DailyTask }) {
+function TaskRow({ task, selected, select }: { task: DailyTask; selected: boolean; select: () => void }) {
   const { request_id: id, usage, evidence, commit_id: commit, status } = task
   const total = usage?.input_tokens != null && usage.output_tokens != null
     ? usage.input_tokens + usage.output_tokens : undefined
   const uncached = usage?.input_tokens != null && usage.cached_input_tokens != null
     ? usage.input_tokens - usage.cached_input_tokens : undefined
-  return <tr>
+  return <tr data-selected={selected || undefined}>
     <th scope="row">
-      <a href={requestHash(id)} title={task.summary ?? id}>
-        <span>{task.summary || '查看开发请求'}</span><ExternalLink size={14} />
-      </a>
-      <small><code title={id}>#{id.slice(0, 8)}</code> · {usage ? stamp(usage.started) : '时间未记录'}</small>
+      <button type="button" className="daily-pick" aria-pressed={selected}
+        aria-controls={selected ? 'daily-selection' : undefined} title={task.summary ?? id} onClick={select}>
+        <span>{task.summary || '开发任务 #' + id.slice(0, 8)}</span><ChevronRight size={15} />
+      </button>
+      <small><a href={requestHash(id)} title={id}><code>#{id.slice(0, 8)}</code><ExternalLink size={11} /></a>
+        {' · '}{usage ? stamp(usage.started) : '时间未记录'}</small>
     </th>
     <td>
       <strong data-state={evidence === 'confirmed' ? 'confirmed' : status}>
@@ -42,19 +45,26 @@ export function DailyPanel({ heading }: { heading: ReactNode }) {
   const { data, loading, failed, refresh } = useTaskRead(readDaily, 0, '')
   const [query, setQuery] = useState('')
   const [state, setState] = useState('')
+  const [selected, setSelected] = useState<string>()
+  const [refreshIndex, setRefreshIndex] = useState(0)
   const items = data?.items ?? []
   const term = query.trim().replace(/^#/, '').toLowerCase()
   const rows = items.filter(t => (!state || (t.evidence === 'confirmed' ? 'confirmed' : t.status) === state)
     && (!term || t.request_id.includes(term) || t.commit_id?.includes(term) || t.summary?.toLowerCase().includes(term)))
   const delivered = items.filter(t => t.evidence === 'confirmed').length
+  const task = rows.find(row => row.request_id === selected)
+  function refreshAll() {
+    refresh()
+    setRefreshIndex(index => index + 1)
+  }
   return <main className="swe" aria-label="代码评测">
     <div className="summary">
       {heading}
-      <button type="button" className="outline" disabled={loading} onClick={refresh}>
+      <button type="button" className="outline" disabled={loading} onClick={refreshAll}>
         <RefreshCw size={14} />刷新任务
       </button>
     </div>
-    <div className="row swe-meta">展示有可核验任务快照的工作台日常开发请求。点击任务查看运行记录，结果不计入 SWE 对比。</div>
+    <div className="row swe-meta">选择一条日常开发任务，查看它的用量和交付证据。</div>
     {failed && <div role="alert" className="notice">日常开发任务读取失败。{data && '下方保留上次读取的结果。'}</div>}
     {!data && !failed && <p className="swe-blank" role="status">正在读取日常开发任务…</p>}
     {data && <section className="panel swe-canvas swe-stages daily-tasks" aria-label="日常开发任务">
@@ -75,7 +85,8 @@ export function DailyPanel({ heading }: { heading: ReactNode }) {
           <th>任务与开始时间</th><th>任务状态与交付证据</th><th>耗时</th><th>总 Token</th>
           <th>缓存输入</th><th>非缓存输入</th><th>输出</th><th>工具失败</th><th>返修轮数</th>
         </tr></thead>
-        <tbody>{rows.map(task => <TaskRow key={task.request_id} task={task} />)}</tbody>
+        <tbody>{rows.map(row => <TaskRow key={row.request_id} task={row}
+          selected={row.request_id === selected} select={() => setSelected(row.request_id)} />)}</tbody>
       </table></div> : <p className="swe-blank" role="status">{items.length ? '没有符合筛选条件的任务' : '暂无可核实的日常开发任务'}</p>}
       <div className="swe-notes">
         <p>用量按现有日志统计，缓存输入已计入总 Token。缺失数据用「—」表示。返修轮数按任务记录统计。</p>
@@ -83,5 +94,6 @@ export function DailyPanel({ heading }: { heading: ReactNode }) {
         {data.log_incomplete && <p role="status">监测日志不完整，部分用量可能缺失。</p>}
       </div>
     </section>}
+    {task && <DailyDetail key={task.request_id + '/' + task.revision} task={task} refreshKey={String(refreshIndex)} />}
   </main>
 }

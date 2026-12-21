@@ -12,10 +12,11 @@ from pydantic import AwareDatetime, Field
 from workbench.agents import Role
 from workbench.evaluation.evaluation import Measurements, RequestScore, measure
 from workbench.workflow.delivery import EvidenceGap, delivery_gap
+from workbench.workflow.intent.dispatch import DispatchRun
 from workbench.workflow.intent.intent_router import match_roles
 from workbench.workflow.intent.task_state import TaskPhase, TaskStatus
 from workbench.workflow.intent.work_plan import DEVELOPERS
-from workbench.workflow.task_store import TASK_ID_PATTERN, read_task_snapshots
+from workbench.workflow.task_store import TASK_ID_PATTERN, DevelopmentTask, read_task_snapshots
 
 from .event_feed import iter_history
 from .monitor_events import MonitorEvent
@@ -52,6 +53,26 @@ class DailyReport(Measurements):
     log_incomplete: bool = False
 
 
+def describe_daily_task(task: DevelopmentTask) -> DailyTask | None:
+    state = task.state
+    if (
+        task.is_evaluation
+        or not state.decision
+        or not DEVELOPERS.intersection(match_roles(state.decision))
+    ):
+        return None
+    return DailyTask(
+        request_id=task.request_id,
+        summary=task.summary[:240] if task.summary else None,
+        status=state.status,
+        phase=state.phase,
+        revision=task.revision,
+        repair_rounds=state.repair_rounds,
+        evidence="confirmed" if task.delivery else delivery_gap(state) or "pending",
+        commit_id=task.delivery.commit_id if task.delivery else None,
+    )
+
+
 def _add(total: int | None, value: int | None) -> int | None:
     if total is None or value is None or total + value > 2**53 - 1:
         return None
@@ -59,7 +80,7 @@ def _add(total: int | None, value: int | None) -> int | None:
 
 
 @dataclass
-class _Tokens:
+class DailyTokens:
     """measure 只保留已上报的合计。分项另核对调度记录、各调用轮次及字段缺报。"""
 
     scheduled: list[_Call]
@@ -69,6 +90,10 @@ class _Tokens:
     inputs: int | None = 0
     cached: int | None = 0
     outputs: int | None = 0
+
+    @classmethod
+    def for_runs(cls, runs: tuple[DispatchRun, ...]) -> "DailyTokens":
+        return cls([(run.role, run.agent_call_id) for run in runs])
 
     def observe(self, event: MonitorEvent) -> None:
         key = (event.role, event.agent_call_id)
@@ -108,7 +133,7 @@ class _Tokens:
         )
 
 
-def _history(directory: Path, tokens: dict[str, _Tokens]) -> Iterator[MonitorEvent | None]:
+def _history(directory: Path, tokens: dict[str, DailyTokens]) -> Iterator[MonitorEvent | None]:
     for event in iter_history(directory):
         if event is None:
             yield None
@@ -119,33 +144,15 @@ def _history(directory: Path, tokens: dict[str, _Tokens]) -> Iterator[MonitorEve
 
 def read_daily(directory: Path) -> DailyReport:
     report = DailyReport(items=[], skipped=0)
-    tokens: dict[str, _Tokens] = {}
+    tokens: dict[str, DailyTokens] = {}
     for task in read_task_snapshots():
         if task is None:
             report.skipped += 1
             continue
-        state = task.state
-        if (
-            task.is_evaluation
-            or not state.decision
-            or not DEVELOPERS.intersection(match_roles(state.decision))
-        ):
+        if (item := describe_daily_task(task)) is None:
             continue
-        report.items.append(
-            DailyTask(
-                request_id=task.request_id,
-                summary=task.summary[:240] if task.summary else None,
-                status=state.status,
-                phase=state.phase,
-                revision=task.revision,
-                repair_rounds=state.repair_rounds,
-                evidence="confirmed" if task.delivery else delivery_gap(state) or "pending",
-                commit_id=task.delivery.commit_id if task.delivery else None,
-            )
-        )
-        tokens[task.request_id] = _Tokens(
-            [(run.role, run.agent_call_id) for run in state.dispatch_runs]
-        )
+        report.items.append(item)
+        tokens[task.request_id] = DailyTokens.for_runs(task.state.dispatch_runs)
     if not tokens:
         return report
     try:

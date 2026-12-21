@@ -548,7 +548,16 @@ class _Session:
                 self.usage["cache_write_input_tokens"] = self.meter.cache_write_input_tokens
             if self.native:
                 self.native.finish(self.usage)
-            self.events.handle_line(_encode(type="turn.completed", usage=self.usage))
+            has_response_usage = (
+                not self.evaluation
+                and bool(self.tools)
+                and self.meter.is_complete
+                and self.meter.has_reliable_first
+                and self.meter.has_reliable_trace
+            )
+            self.events.complete_turn(
+                self.usage, samples=self.meter.samples if has_response_usage else ()
+            )
         elif method == "error":
             if params.get("willRetry") is False:
                 self.events.handle_line(_encode(type="turn.failed"))

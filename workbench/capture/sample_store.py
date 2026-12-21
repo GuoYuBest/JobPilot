@@ -163,16 +163,22 @@ def _reader(path: Path) -> Iterator[sqlite3.Connection]:
             yield db
 
 
-def observation_sources(days: int) -> Iterator[ReviewSource | None]:
+def observation_sources(
+    days: int, *, request_alias: str | None = None
+) -> Iterator[ReviewSource | None]:
     """按请求读取已收尾快照，损坏编号占一个缺口。解析及聚合在事务外进行。"""
+    if request_alias is not None:
+        _check_id(request_alias)
     path = _checked_path(create=False)
     if not path.exists():
         return
     with _reader(path) as db:
         aliases = db.execute(
-            "SELECT alias FROM runs GROUP BY alias "
+            "SELECT alias FROM runs "
+            + ("WHERE alias=? " if request_alias is not None else "")
+            + "GROUP BY alias "
             "HAVING MAX(updated_at)>? AND COUNT(outcome)=COUNT(*)",
-            (_cutoff(days),),
+            (*((request_alias,) if request_alias is not None else ()), _cutoff(days)),
         ).fetchall()
     for (alias,) in aliases:
         try:
