@@ -106,6 +106,7 @@ class IntentRouter:
         context: ProjectContext | None = None,
         role_models: Mapping[Role, BaseChatModel] | None = None,
         allow_execution: bool = False,
+        verify_frontend: bool = False,
         execution_roles: frozenset[Role] | None = None,
         plan_execution: bool = False,
         prepare_only: bool = False,
@@ -236,6 +237,7 @@ class IntentRouter:
             context=context,
             recorder=recorder if should_plan else None,
             prepare_only=prepare_only,
+            verify_frontend=allow_execution is True and verify_frontend is True,
         )
         return _dispatch_roles(dispatch, DevelopmentFlow(request_id) if should_plan else None)
 

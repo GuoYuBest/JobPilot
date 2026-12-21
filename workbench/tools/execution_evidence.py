@@ -28,7 +28,7 @@ from .tool_reply import ToolBody, decode_reply
 from .tool_scope import SECRET_LINE, ToolError, _allowed, normalize_path
 
 _TESTS = {"run_tests", "verify_python"}
-_CHECKS = _TESTS | {"check_diff", "type_check", "run_lint"}
+_CHECKS = _TESTS | {"check_diff", "type_check", "run_lint", "verify_frontend"}
 _GIT = {"git_diff", "git_status"}
 _MAX_HUNKS = 3
 type _Recheck = Callable[[list[tuple[str, object]]], Iterator[ToolBody]]
@@ -75,6 +75,7 @@ class VerificationEvidence(BaseModel):
     changes: NonNegativeInt = 0
     diff_read: bool = False
     review_complete: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    frontend_passed: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     verified_targets: tuple[str, ...] = ()
     changed_paths: tuple[str, ...] = ()
     head_hunks: tuple[str, ...] = Field(
@@ -95,6 +96,7 @@ class VerificationEvidence(BaseModel):
                 raise ValueError("差异定位必须属于本轮已核实文件")
         if (
             (self.review_complete and (not self.is_confirmed or not self.diff_read))
+            or (self.frontend_passed and (not self.is_confirmed or self.failed))
             or bool(self.tests_passed) != bool(self.verified_targets)
             or self.tests_passed < len(self.verified_targets)
             or (self.failed and self.tests_passed)
@@ -317,6 +319,7 @@ class _Turn:
         self.passed = self.failed = self.changes = 0
         self.diff_read = self.finished = False
         self.review_complete: bool | None = None
+        self.frontend_passed: bool | None = None
         self.is_confirmed = True
         self.has_test_failure = False
 
@@ -327,6 +330,8 @@ class _Turn:
     def observe_native(self, item: dict[str, Any], completed: bool) -> None:
         # shell 无法证明只读。开始和结束均隔断先前验证，重叠的测试也不能算通过。
         self.passed = 0
+        if self.frontend_passed is not None:
+            self.frontend_passed = False
         self.has_test_failure = False
         for failure in self.source_failures:
             failure.is_rechecked = False
@@ -486,7 +491,11 @@ class _Turn:
         # 以宿主实际执行时序归属验证。稍后到达的完成事件只确认，不得恢复旧证据。
         digest = sha256(reply["contentItems"][0]["text"].encode()).digest()
         self.pending[key] = reply["success"], digest
-        if name in _TESTS:
+        if name == "verify_frontend":
+            # 签收沿用同一摘要。前端成功不能增加 pytest 计数或抵扣先前失败。
+            self.frontend_passed = body.status == "ok" and not self.active
+            self.failed += int(body.status == "error")
+        elif name in _TESTS:
             try:
                 self._record_test(name, arguments, body)
             except (ToolError, ValueError, TypeError, KeyError):
@@ -562,12 +571,16 @@ class _Turn:
             head_hunks=self.head_hunks,
             diff_read=self.diff_read,
             review_complete=self.review_complete,
+            frontend_passed=self.frontend_passed and not failed,
         )
 
 
 class _Stage:
-    def __init__(self, role: Role | None, development: tuple[VerificationEvidence, ...]) -> None:
+    def __init__(
+        self, role: Role | None, development: tuple[VerificationEvidence, ...], frontend: bool
+    ) -> None:
         self.role = role
+        self.frontend = frontend
         self.expected = frozenset(path for proof in development for path in proof.changed_paths)
         self.development = development
         self.request_id = get_request_id()
@@ -592,11 +605,31 @@ def current_role() -> Role | None:
     return stage.role if stage is not None and not stage.closed else None
 
 
+def can_verify_frontend() -> bool:
+    """只认可调度器在本次请求的当前计划项中核准的前端验证。"""
+    from workbench.models.codex_workspace import in_evaluation
+    from workbench.models.swe_driver import fork_enabled
+
+    stage = _stage.get()
+    return (
+        stage is not None
+        and not stage.closed
+        and stage.frontend
+        and stage.role in (Role.FRONTEND_DEVELOPER, Role.TEST_ENGINEER)
+        and is_current_request(stage.request_id)
+        and not in_evaluation()
+        and not fork_enabled()
+    )
+
+
 @contextmanager
 def collect_evidence(
-    role: Role | None = None, *, development: tuple[VerificationEvidence, ...] = ()
+    role: Role | None = None,
+    *,
+    development: tuple[VerificationEvidence, ...] = (),
+    frontend: bool = False,
 ) -> Iterator[_Stage]:
-    stage = _Stage(role, development)
+    stage = _Stage(role, development, frontend)
     token = _stage.set(stage)
     try:
         yield stage

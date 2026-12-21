@@ -2,7 +2,11 @@
 
 ## 受限环境验证
 
-Windows 工作台角色在已授权范围内检查前端。Node 24 默认按文件启动测试进程，若沙箱无法创建子进程管道，可在本目录做以下诊断。仅获准指定用例时不得扩跑全量。
+当前 Windows x64 工作台标准工具通道可使用 [verify_frontend](../../tools/README.md#监测台前端验证)。Node 24 默认测试器可能无法在受限环境建立子进程管道。验证进程改为每个文件单独启动 Node，逐份核对 JUnit 计数和零跳过，再由本地 tsc 核实严格检查覆盖源码和构建脚本。
+
+[构建脚本](verify-build.ts)使用 Vite 7.3.5 的生产构建接口，关闭写盘并核对 HTML 和入口资源。Windows 由 [Python](../../tools/frontend_build.py) 在同一沙箱建立匿名管道连接 esbuild 0.27.7，只在初始化期间匹配该版本的固定启动参数，随即恢复 Node 原接口。脚本按 LF 校验摘要。当前无链接、无自定义构建配置、无 public 目录，启用 Windows 保留路径解析。变更脚本或升级工具链须复核版本、摘要和产物一致性。核对时按 UTF-8 文件名排序，依次拼接相对路径、零字节和内容的 SHA-256 原始摘要，再计算整体 SHA-256。
+
+仅在没有该工具的通道且已获准全量验证时，可在本目录做以下诊断。仅获准指定用例时不得扩跑全量。工具失败后不改用诊断抵扣。
 
 ```powershell
 node --experimental-strip-types --test --test-isolation=none src/*.test.ts

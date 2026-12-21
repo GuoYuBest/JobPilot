@@ -163,19 +163,25 @@ LangChain 的 StructuredTool 回调看不到 CLI 原生补丁及宿主签收，�
 
 [开发配置](../../backend/config/README.md)启用后，普通工作台和 SWE 工作台由[适配器](../models/codex_model.py)在同一次角色调用中使用 [App Server](../models/swe_driver.py)。在本机 codex-cli 0.178.0-alpha.5 验证了实验协议 `thread/start.dynamicTools`，用 `jobpilot` 命名空间接收 `item/tool/call`。不部署 MCP 服务，不改全局配置。普通工作台保留模型配置，SWE 默认核验校准模型。两者均核验固定的 `low` 档位。协议、监测或回执不匹配即停止，不自动重发。
 
-标准工具共 19 项。每个角色只注册下列子集，调用也按这份名单校验。共同的五项为 `search_files`、`search_code`、`inspect_code`、`read_batch`、`git_status`。差异检查指 `git_diff`、`check_diff`。Python 验证指 `run_tests`、`run_lint`、`type_check`、`verify_python`，仅在有执行权限时提供。
+标准工具共 20 项。每个角色只注册下列子集，调用也按这份名单校验。共同的五项为 `search_files`、`search_code`、`inspect_code`、`read_batch`、`git_status`。差异检查指 `git_diff`、`check_diff`。Python 验证指 `run_tests`、`run_lint`、`type_check`、`verify_python`，仅在有执行权限时提供。
 
 | 角色 | 共同工具以外的能力 | 最多项数 |
 |---|---|---|
 | 项目经理 | `find_symbol` | 6 |
 | 后端开发 | 差异检查、Python 验证、`find_references` | 12 |
-| 前端开发 | 差异检查、`check_path` | 8 |
-| 测试工程师 | 差异检查、Python 验证 | 11 |
+| 前端开发 | 差异检查、`check_path`、有条件的 `verify_frontend` | 9 |
+| 测试工程师 | 差异检查、Python 验证、有条件的 `verify_frontend` | 12 |
 | 代码审查 | 差异检查、`find_references` | 8 |
 
 [工具注册](agent_tools.py)先过滤角色及写权限，再把共同五项放在前面。其余已授权工具使用 `deferLoading=true`，模型可以通过 Code Mode 的 `ALL_TOOLS` 发现并在同次调用中使用。保留工具定义、参数校验、监测和独立验证。LangChain 的 StructuredTool 负责执行，无法指定 CLI 如何呈现动态工具。[注册测试](../../tests/test_agent_tools.py)核对五个角色的共同定义与专属名单，[协议测试](../../tests/test_swe_driver.py)核对延后呈现的验证工具仍须经过原授权与回执检查。
 
 本机 codex-cli 0.178.0-alpha.5 的离线对照使用空临时配置、虚构输入和本机模拟 Responses 服务。仅调整注册顺序时，CLI 在工具说明中按名称重新排序。延后呈现专属定义后，五个角色请求的首项工具定义相同。逐角色模拟一次专属调用并核对返回、工具名单及原协议编号。升级后可用 `app-server generate-json-schema --experimental` 检查 `DynamicToolNamespaceTool` 是否仍支持此字段，并复测。只比较内存中的工具及消息内容，不持久化原始请求。输入长度和公共前缀均不代表实际缓存命中，复测看同题 `cache_calls` 的首响输入与命中、后续轮数和最终判分。
+
+### 监测台前端验证
+
+`verify_frontend()` 仅用于[入口明确授权全量验证](../workflow/README.md#标准工具)的监测台前端开发、返修及覆盖对应验收编号的独测。宿主逐步核对当前请求、角色、计划项、执行权与监测，排除只读、分叉、独占定位和评测。调用者不能指定路径、命令、环境、步骤或用例。仅授权个别用例时不得调用。复用 StructuredTool、Pydantic、现有验证沙箱和签收校验。LangChain 回调无法核实进程隔离、工具链和实际构建产物。
+
+[固定入口](frontend_check.py)按顺序在独立沙箱中执行[逐文件测试、严格类型检查](frontend_tests.py)和[内存构建](frontend_build.py)。各步前后核对前端文件内容、依赖文件大小和修改时间，排除顶层 dist，拒绝链接跳转和不支持的配置。依赖仍以受信本机安装为前提。只签收同一版本的三步摘要，遇失败、取消或结果不明即停，不重发。详见[环境限制](../monitor/frontend/README.md#受限环境验证)及[入口测试](../../tests/test_frontend_check.py)。
 
 ### 截断与续读
 

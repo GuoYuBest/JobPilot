@@ -144,6 +144,7 @@ def _dispatch_request(
     store: ContextStore | None,
     agent: AgentProvider = "codex",
     capture: CaptureSession | None = None,
+    verify_frontend: bool = False,
 ) -> RouteResult:
     chat = text if isinstance(text, ChatRequest) else None
     current_text = text if isinstance(text, str) else text.text
@@ -247,6 +248,7 @@ def _dispatch_request(
             else ProjectContext(workbench=True),
             role_models=service.models,
             allow_execution=can_execute,
+            verify_frontend=verify_frontend,
             execution_roles=execution_roles,
             plan_execution=chat is not None or in_evaluation(),
             prepare_only=prepare_only,
@@ -258,11 +260,18 @@ def run_development(
     text: str | ChatRequest,
     *,
     execute: bool = False,
+    verify_frontend: bool = False,
     agent: AgentProvider | None = None,
     test_targets: tuple[str, ...] = (),
 ) -> RouteResult:
     """仅供本机开发。对话中的执行任务通过本轮授权检查后自动编排。"""
-    return _run_development(text, execute=execute, agent=agent, test_targets=test_targets)
+    return _run_development(
+        text,
+        execute=execute,
+        verify_frontend=verify_frontend,
+        agent=agent,
+        test_targets=test_targets,
+    )
 
 
 def decide_development_task(
@@ -349,6 +358,7 @@ def _run_development(
     text: str | ChatRequest,
     *,
     execute: bool,
+    verify_frontend: bool = False,
     session: TaskSession | None = None,
     agent: AgentProvider | None = None,
     test_targets: tuple[str, ...] = (),
@@ -376,6 +386,7 @@ def _run_development(
         started=started,
         settings=settings,
         execute=execute,
+        verify_frontend=verify_frontend,
         session=session,
         agent=agent,
         test_targets=test_targets,
@@ -392,6 +403,7 @@ def _run_request(
     started: float,
     settings: DevelopmentSettings,
     execute: bool,
+    verify_frontend: bool,
     session: TaskSession | None,
     agent: AgentProvider,
     test_targets: tuple[str, ...],
@@ -421,6 +433,21 @@ def _run_request(
             is_gp = bind_gp_request(text, request_id, agent, execute=execute)
             if agent not in ("gemma", "codex"):
                 result = RouteResult(status="unavailable", message="不支持的 Agent。")
+            elif verify_frontend is not False and not (
+                verify_frontend is True
+                and execute is True
+                and agent == "codex"
+                and settings.standard_tools
+                and settings.allow_writes
+                and session is None
+                and not in_evaluation()
+                and not is_gp
+                and not test_targets
+            ):
+                result = RouteResult(
+                    status="unavailable",
+                    message="前端全量验证仅限已授权执行且使用标准工具的新 Codex 开发请求。",
+                )
             elif (
                 type(test_targets) is not tuple
                 or bool(test_targets) != (agent == "gemma" and execute is True and not is_gp)
@@ -455,6 +482,7 @@ def _run_request(
                         text,
                         request_id,
                         execute=execute,
+                        verify_frontend=verify_frontend,
                         session=session,
                         settings=settings,
                         store=store,

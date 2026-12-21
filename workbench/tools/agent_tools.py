@@ -22,7 +22,7 @@ from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, ValidationError, create_model
 
 from workbench.agents import ROLE_REGISTRY, Role
-from workbench.logger import log_event
+from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.logger.tool_names import TOOL_SUBTYPES
 
 from . import (
@@ -35,10 +35,18 @@ from . import (
     tool_cache,
 )
 from .continuation import Pending, current_reads
-from .execution_evidence import current_role
+from .execution_evidence import can_verify_frontend, current_role
+from .frontend_check import verify_frontend
 from .read_delivery import classify_followups, deliver_read
 from .read_pages import capture_pages, truncate_search
-from .tool_reply import TRUNCATION_MARKER, batch_texts, decode_reply, get_text_limit, parse_replies
+from .tool_reply import (
+    FRONTEND_STEPS,
+    TRUNCATION_MARKER,
+    batch_texts,
+    decode_reply,
+    get_text_limit,
+    parse_replies,
+)
 from .tool_scope import (
     ToolError,
     check_path,
@@ -102,6 +110,7 @@ _TOOLS: dict[Callable[..., str], str] = {
     check_tools.run_lint: "Ruff 只查1至8个 Python 文件。",
     check_tools.type_check: "mypy 查1至8个 Python 文件。",
     check_tools.verify_python: "全局空白、path 的 Ruff+mypy、tests 的 pytest，失败即停。",
+    verify_frontend: "无参数。仅监测台前端全量隔离测试、严格类型、Vite 内存生产构建，失败即停。",
     source_tools.find_symbol: "定位 Python 定义和行号。可限文件或目录。",
     source_tools.find_references: "查 Python 符号的静态引用，动态绑定需补查。",
     check_path: "探测文件或目录可见性。",
@@ -111,18 +120,19 @@ _TOOLS: dict[Callable[..., str], str] = {
     source_tools.read_docs: "按 Markdown 标题读取章节。",
     source_tools.get_dependencies: "查 Python 符号的直接静态依赖。",
 }
-_VERIFY = {"run_tests", "run_lint", "type_check", "verify_python"}
+_PYTHON_CHECKS = {"run_tests", "run_lint", "type_check", "verify_python"}
+_VERIFY = _PYTHON_CHECKS | {"verify_frontend"}
 _STOP_ERRORS = frozenset({"timeout", "unavailable", "internal_error"})
 _SHARED = {"search_files", "search_code", "inspect_code", "read_batch", "git_status"}
 _DIFF = {"git_diff", "check_diff"}
 _ROLES = {
     Role.PROJECT_MANAGER: _SHARED | {"find_symbol"},
-    Role.BACKEND_DEVELOPER: _SHARED | _DIFF | _VERIFY | {"find_references"},
-    Role.FRONTEND_DEVELOPER: _SHARED | _DIFF | {"check_path"},
+    Role.BACKEND_DEVELOPER: _SHARED | _DIFF | _PYTHON_CHECKS | {"find_references"},
+    Role.FRONTEND_DEVELOPER: _SHARED | _DIFF | {"check_path", "verify_frontend"},
     Role.TEST_ENGINEER: _SHARED | _DIFF | _VERIFY,
     Role.CODE_REVIEWER: _SHARED | _DIFF | {"find_references"},
 }
-_FORK_ACTIONS = set().union(*_ROLES.values()) - _SHARED
+_FORK_ACTIONS = set().union(*_ROLES.values()) - _SHARED - {"verify_frontend"}
 _CACHEABLE = {fn.__name__ for fn in _TOOLS if fn.__module__ == source_tools.__name__} | {
     search_code.__name__
 }
@@ -140,7 +150,7 @@ def _contracts() -> dict[str, type[BaseModel]]:
                 ... if value.default is inspect.Parameter.empty else value.default,
             )
             for key, value in params.items()
-            if key != "root"
+            if key != "root" and not (fn is verify_frontend and key == "step")
         }
         schemas[fn.__name__] = create_model(
             fn.__name__,
@@ -158,6 +168,18 @@ def is_verification(name: str) -> bool:
     return name in _VERIFY
 
 
+def allows_frontend_check(can_write: bool, role: Role | None) -> bool:
+    return (
+        can_write is True
+        and role is not None
+        and role is current_role()
+        and ROLE_REGISTRY[role].can_execute
+        and evidence_scope.current_evidence() is None
+        and can_verify_frontend()
+        and is_request_tracked(get_request_id())
+    )
+
+
 def _can_register(name: str, can_write: bool, role: Role | None) -> bool:
     if evidence_scope.current_evidence() is not None and (
         role is None or name not in evidence_gate.ALLOWED_TOOLS
@@ -165,6 +187,8 @@ def _can_register(name: str, can_write: bool, role: Role | None) -> bool:
         return False
     if role is not None and name not in _ROLES[role]:
         return False
+    if name == "verify_frontend":
+        return allows_frontend_check(can_write, role)
     return not is_verification(name) or (
         can_write and (role is None or ROLE_REGISTRY[role].can_execute)
     )
@@ -327,13 +351,20 @@ def _result(
     }
 
 
-def _execute(root: Path, can_write: bool, name: str, arguments: object) -> dict[str, object]:
+def _execute(
+    root: Path, can_write: bool, name: str, arguments: object, *, frontend_step: str | None = None
+) -> dict[str, object]:
     try:
         values = _validate(name, arguments, can_write)
         fn = next(f for f in _TOOLS if f.__name__ == name)
+        bound = partial(fn, root)
+        if fn is verify_frontend:
+            if frontend_step not in FRONTEND_STEPS:
+                raise ToolError("access_denied")
+            bound = partial(fn, root, step=frontend_step)
         with tracing_context(enabled=False):
             tool = StructuredTool.from_function(
-                func=partial(fn, root),
+                func=bound,
                 name=name,
                 description=_TOOLS[fn],
                 args_schema=_contracts()[name],
@@ -528,7 +559,18 @@ def _run_jobs(root: Path, verify: bool, jobs: list[dict[str, Any]]) -> list[dict
             if len(jobs) != 1 or not is_verification(jobs[0]["name"]):
                 raise ValueError("验证必须独立执行")
             with select_cache(jobs[0].get("type_cache")):
-                return [{"reply": _execute(root, True, jobs[0]["name"], jobs[0]["arguments"])}]
+                job = jobs[0]
+                return [
+                    {
+                        "reply": _execute(
+                            root,
+                            True,
+                            job["name"],
+                            job["arguments"],
+                            frontend_step=job.get("frontend_step"),
+                        )
+                    }
+                ]
         return _run_reads(root, jobs)
 
 
@@ -843,11 +885,43 @@ def call_tool(
         values = _validate(name, arguments, can_write)
     except ToolError as exc:
         return _result(exc.detail, exc.code)
+    if name == "verify_frontend":
+        if (
+            guard is None
+            or root != Path(__file__).resolve().parents[2]
+            or not _can_register(name, can_write, current_role())
+        ):
+            return _result(error="access_denied")
+        return _verify_frontend(executable, root, guard)
     if name == "verify_python":
         if guard is None:
             return _result(error="access_denied")
         return _verify_python(executable, root, values, guard)
     return _run_check(executable, root, name, values)
+
+
+def _verify_frontend(executable: str, root: Path, guard: Callable[[], None]) -> _Reply:
+    """各步使用不同的受限进程。只合并同一版本、完整通过的三份证据。"""
+    summaries = []
+    source = None
+    for step in FRONTEND_STEPS:
+        guard()
+        if not _can_register("verify_frontend", True, current_role()):
+            return _result(error="access_denied")
+        job = {"name": "verify_frontend", "arguments": {}, "frontend_step": step}
+        reply = _sandbox(executable, root, True, [job])[0]["reply"]
+        guard()
+        body = decode_reply("verify_frontend", reply, frontend_step=step)
+        if body.error:
+            reason = "未通过" if body.error == "check_failed" else "未能核实"
+            summaries.append(f"{step} {reason}，后续步骤未执行。")
+            return _result("\n".join(summaries), body.error, body.exit_code)
+        summary, _, digest = body.text.partition("\nsource=")
+        if source is not None and source != digest:
+            return _result("前端验证期间输入已变化", "internal_error")
+        source = digest
+        summaries.append(summary)
+    return _result("\n".join(summaries))
 
 
 def _run_check(executable: str, root: Path, name: str, args: dict[str, Any]) -> _Reply:

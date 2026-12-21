@@ -41,6 +41,11 @@ def main() -> int:
     )
     parser.add_argument("--execute", action="store_true", help="本次明确授权执行项目改动")
     parser.add_argument(
+        "--verify-frontend",
+        action="store_true",
+        help="另授权本次监测台前端全量验证，须配合 --execute",
+    )
+    parser.add_argument(
         "--codex-rag", action="store_true", help="仅为本次 Codex 开发执行按需检索开发知识"
     )
     parser.add_argument("--chat", action="store_true", help="读取 Codex 对话的 JSON 需求和相关上文")
@@ -67,6 +72,7 @@ def main() -> int:
                 result = run_development(
                     text,
                     execute=args.execute,
+                    verify_frontend=args.verify_frontend,
                     agent=args.agent,
                     test_targets=tuple(args.test_target),
                 )

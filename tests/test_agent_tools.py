@@ -53,7 +53,8 @@ def test_tools_available_only_with_their_contract() -> None:
     for can_write in (False, True):
         namespace: dict[str, Any] = tool_specs(can_write)[0]
         assert namespace["name"] == "jobpilot" and namespace["type"] == "namespace"
-        expected = set(TOOL_SUBTYPES)
+        # 全量前端验证还须有当前请求中绑定的计划项，无角色时不能注册。
+        expected = set(TOOL_SUBTYPES) - {"verify_frontend"}
         if not can_write:
             expected -= {"run_tests", "run_lint", "type_check", "verify_python"}
         assert {t["name"] for t in namespace["tools"]} == expected

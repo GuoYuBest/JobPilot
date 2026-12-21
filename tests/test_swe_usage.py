@@ -702,7 +702,7 @@ def test_standard_dynamic_stages_and_failures(tmp_path: Path) -> None:
     _record_stages(receipt, [meter], tmp_path)
     assert receipt.tool_trace and receipt.tool_counts
     counts = receipt.tool_counts
-    assert (counts.total, counts.search, counts.read, counts.verify) == (19, 5, 10, 5)
+    assert (counts.total, counts.search, counts.read, counts.verify) == (20, 5, 10, 6)
     response = receipt.tool_trace[0].responses[0]
     assert response.stage == "mixed"
     for name, reading in zip(TOOL_SUBTYPES, response.tools, strict=True):

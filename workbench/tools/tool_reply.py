@@ -17,7 +17,29 @@ TEXT_LIMIT = 4000
 SEARCH_LIMIT = 6000
 BATCH_LIMIT = 8000
 TRUNCATION_MARKER = re.compile(r"(?m)^(?:\[\d+ truncated\]|… \[truncated\])")
-_CHECKS = {"check_diff", "run_tests", "run_lint", "type_check", "verify_python"}
+_CHECKS = {"check_diff", "run_tests", "run_lint", "type_check", "verify_python", "verify_frontend"}
+FRONTEND_STEPS = {
+    "tests": r"Node OK: ([1-9][0-9]*) files, ([1-9][0-9]*) passed",
+    "types": r"tsc OK",
+    "build": (
+        r"Vite OK: (?P<assets>[1-9][0-9]{0,8}) assets, "
+        r"(?P<size>[1-9][0-9]{0,15}) bytes, sha256=[a-f0-9]{64}"
+    ),
+}
+
+
+def _check_frontend(text: str, step: str | None) -> None:
+    if step is None:
+        pattern = "\n".join(FRONTEND_STEPS.values())
+    elif step in FRONTEND_STEPS:
+        pattern = FRONTEND_STEPS[step] + r"\nsource=[a-f0-9]{64}"
+    else:
+        raise ValueError
+    match = re.fullmatch(pattern, text)
+    if not match or (step in (None, "tests") and int(match[1]) > int(match[2])):
+        raise ValueError
+    if step in (None, "build") and not 2 <= int(match["assets"]) <= int(match["size"]):
+        raise ValueError
 
 
 def get_text_limit(name: str) -> int:
@@ -146,13 +168,15 @@ def _validate_body(name: str, reply: _Reply, body: ToolBody) -> None:
             raise ValueError
 
 
-def decode_reply(name: str, reply: dict[str, Any]) -> ToolBody:
+def decode_reply(name: str, reply: dict[str, Any], *, frontend_step: str | None = None) -> ToolBody:
     """取出已核对工具状态的正文，不让底层反序列化错误泄漏正文。"""
     try:
         envelope = _Reply.model_validate(reply)
         data = json.loads(envelope.blocks[0].text, object_pairs_hook=_parse_fields)
         body = ToolBody.model_validate(data)
         _validate_body(name, envelope, body)
+        if name == "verify_frontend" and envelope.success:
+            _check_frontend(body.text, frontend_step)
         return body
     except (ValueError, RecursionError):
         raise ValueError("工具回执无效") from None
@@ -198,7 +222,11 @@ def _validate_item(job: dict[str, Any], item: dict[str, Any], cacheable: Collect
         if keys not in ({"reply"}, {"reply", "stamp"}, {"reply", "stamp", "parts"}):
             raise ValueError
         # 只读预检只执行 check_diff。汇总回执才可能包含 pytest 零退出码失败。
-        body = decode_reply("check_diff" if name == "verify_python" else name, item["reply"])
+        body = decode_reply(
+            "check_diff" if name == "verify_python" else name,
+            item["reply"],
+            frontend_step=job.get("frontend_step"),
+        )
         # 续读编号只由角色宿主生成，不允许沙箱自带编号、路径或补查指令。
         if body.model_fields_set & {"gaps", "next_reads"}:
             raise ValueError

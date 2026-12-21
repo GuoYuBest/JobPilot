@@ -6,14 +6,30 @@ from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import Mock, patch
 
 import pytest
 from pydantic import ValidationError
-from test_development import _completed
+from test_development import (
+    _AUDIT,
+    _BACKEND_TASK,
+    _DOCUMENT,
+    _PASSED,
+    _completed,
+    _decision,
+    _defects,
+    _development_plan,
+    _plan,
+    _set_replies,
+    _tested,
+)
+from test_development import cli as cli
 from test_swe_driver import _handshake, _invoke_once
 
+from backend.config import get_development_settings
 from workbench.agents import Role
+from workbench.agents.role_agents import invoke_role
 from workbench.logger import request_context
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_usage import TurnMeter
@@ -24,18 +40,26 @@ from workbench.tools import agent_tools, check_tools
 from workbench.tools.execution_evidence import (
     VerificationEvidence,
     bind_evidence,
+    can_verify_frontend,
     collect_evidence,
 )
 from workbench.tools.tool_reply import ToolBody, decode_reply
 from workbench.tools.tool_scope import ToolError
-from workbench.workflow.intent import ExecutionReport
-from workbench.workflow.intent.task_state import MonitoringInterruptedError, check_verification
+from workbench.workflow.entry import ChatRequest, get_development_task, run_development
+from workbench.workflow.intent import ExecutionReport, role_dispatch
+from workbench.workflow.intent.task_state import (
+    MonitoringInterruptedError,
+    check_verification,
+    covers_frontend,
+)
+from workbench.workflow.intent.work_plan import TaskBreakdown
 
 _FILE = "tests/test_demo.py"
 _NODE = _FILE + "::test_private"
 _SOURCE = "backend/jobs/job_store.py"
 _ROLE = Role.TEST_ENGINEER
 _BACKEND = Role.BACKEND_DEVELOPER
+_FRONTEND = Role.FRONTEND_DEVELOPER
 _DIFF = f"git diff --check OK (1). {check_tools._SCOPE}"
 _MYPY = f"{_FILE}:3 [assignment]"
 _REPORT = ExecutionReport.model_validate_json(_completed("完成"))
@@ -217,7 +241,11 @@ def _event(session: _Session, method: str, **params: object) -> None:
 
 
 def _run(
-    action: Callable[[_Session], object], *, standard_tools: bool = True, role: Role = _ROLE
+    action: Callable[[_Session], object],
+    *,
+    standard_tools: bool = True,
+    role: Role = _ROLE,
+    frontend: bool = False,
 ) -> VerificationEvidence | None:
     root, command = codex_command("codex", True)
 
@@ -232,11 +260,12 @@ def _run(
 
     with (
         request_context(),
-        collect_evidence(role) as stage,
+        collect_evidence(role, frontend=frontend) as stage,
         patch.object(swe_driver, "_open_child"),
         patch.object(swe_driver, "_exchange", exchange),
         patch.object(swe_driver, "_finish"),
         patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(agent_tools, "is_request_tracked", return_value=True),
         patch("workbench.logger.codex_events.log_event"),
     ):
         swe_driver.run_metered(
@@ -258,6 +287,18 @@ def _verify(session: _Session, **overrides: object) -> None:
     reply = agent_tools._result(f"{_NODE}: 3 passed")
     with patch.object(agent_tools, "call_tool", return_value=reply):
         _invoke_once(session, "run_tests", {"path": _NODE}, **overrides)
+
+
+def _verify_frontend(session: _Session, *, failed: bool = False, tampered: bool = False) -> None:
+    text = "Node OK: 2 files, 9 passed\ntsc OK\nVite OK: 3 assets, 512 bytes, sha256=" + "a" * 64
+    reply = (
+        agent_tools._result("测试失败", "check_failed", 1) if failed else agent_tools._result(text)
+    )
+    overrides: dict[str, object] = {"status": "failed" if failed else "completed"}
+    if tampered:
+        overrides["contentItems"] = agent_tools._result(text.replace("512", "513"))["contentItems"]
+    with patch.object(agent_tools, "call_tool", return_value=reply):
+        _invoke_once(session, "verify_frontend", {}, **overrides)
 
 
 def _failure(
@@ -819,9 +860,177 @@ def test_isolated_request_and_role_binding(tmp_path: Path) -> None:
     assert results == [VerificationEvidence(is_confirmed=False, failed=1), VerificationEvidence()]
 
 
+@pytest.mark.parametrize("mode", ["frontend", "standalone", "discussion"])
+def test_dispatch_binds_frontend_only_while_executing_the_right_step(
+    cli: Mock, mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_development_settings().model_copy(update={"standard_tools": True})
+    monkeypatch.setattr("backend.config._development", settings)
+    observed = []
+
+    def observe(*args: Any, **kwargs: Any) -> str:
+        allowed = can_verify_frontend()
+        role = kwargs["execution_role"]
+        specs = agent_tools.tool_specs(True, role)[0]["tools"]
+        assert isinstance(specs, list)
+        assert any(item["name"] == "verify_frontend" for item in specs) is allowed
+        if not allowed and role in (_FRONTEND, _ROLE):
+            root = Path(__file__).resolve().parents[1]
+            with patch.object(agent_tools, "_sandbox") as worker:
+                reply = agent_tools.call_tool(
+                    "codex", root, True, "verify_frontend", {}, guard=Mock()
+                )
+                assert decode_reply("verify_frontend", reply).error == "access_denied"
+                worker.assert_not_called()
+        observed.append((kwargs["phase"], allowed))
+        return invoke_role(*args, **kwargs)
+
+    expected: list[tuple[str | None, bool]] = [("document", False), ("breakdown", False)]
+    if mode == "frontend":
+        front_replies = (
+            _decision("execution", _FRONTEND),
+            json.dumps(_DOCUMENT),
+            _development_plan({**_BACKEND_TASK, "role": _FRONTEND}),
+            _completed("开发"),
+            _defects(1),
+            _completed("修复"),
+            _PASSED,
+            _AUDIT,
+        )
+        _set_replies(cli, *front_replies, *front_replies)
+        expected.extend(
+            [("task", True), ("test", True), ("repair", True), ("test", True), ("review", False)]
+        )
+    elif mode == "standalone":
+        _set_replies(
+            cli,
+            _decision("execution", _ROLE),
+            json.dumps(_DOCUMENT),
+            _plan({**_BACKEND_TASK, "role": _ROLE}),
+            _tested("独立验证"),
+        )
+        expected.append(("task", False))
+    else:
+        _set_replies(cli, _decision("discussion", _FRONTEND), "仅讨论")
+        expected = [(None, False)]
+    with (
+        patch.object(role_dispatch, "invoke_role", observe),
+        patch("workbench.models.codex_process.run_metered", side_effect=cli),
+    ):
+        if mode == "frontend":
+            authorized = run_development(
+                "修改岗位筛选页面并全量验证", execute=True, verify_frontend=True
+            )
+            assert authorized.status == "routed" and authorized.request_id and observed == expected
+            task = get_development_task(authorized.request_id)
+            assert task and "verify_frontend" not in task.model_dump_json()
+            observed.clear()
+            expected = [(phase, False) for phase, _ in expected]
+            result = run_development("修改岗位筛选页面，仅运行指定用例", execute=True)
+            assert result.request_id != authorized.request_id
+        else:
+            result = run_development(
+                ChatRequest(text="岗位筛选页面"),
+                execute=mode != "discussion",
+                verify_frontend=mode == "standalone",
+            )
+    assert result.status == "routed" and observed == expected
+    assert not can_verify_frontend()
+
+
+def test_frontend_scope_requires_current_authorized_role_and_cases() -> None:
+    front = {**_BACKEND_TASK, "role": _FRONTEND.value, "case_ids": [1, 3]}
+    test = {**_BACKEND_TASK, "role": _ROLE.value, "dependsOn": [1, 2]}
+    plan = TaskBreakdown.model_validate_json(
+        _plan(
+            front,
+            {**_BACKEND_TASK, "case_ids": [2]},
+            {**test, "case_ids": [2]},
+            {**test, "title": "前端验收", "case_ids": [1, 3]},
+        )
+    )
+    assert [covers_frontend(plan, i) for i in plan.task_order] == [True, False, False, True]
+    assert not covers_frontend(None, 1) and not covers_frontend(plan, None)
+    assert not covers_frontend(
+        TaskBreakdown.model_validate_json(_plan({**test, "dependsOn": []})), 1
+    )
+    with collect_evidence(_FRONTEND, frontend=True):
+        assert not can_verify_frontend()
+    with request_context():
+        for role in (None, _BACKEND, Role.PROJECT_MANAGER, Role.CODE_REVIEWER):
+            with collect_evidence(role, frontend=True):
+                assert not can_verify_frontend()
+        for role in (_FRONTEND, _ROLE):
+            with collect_evidence(role):
+                assert not can_verify_frontend()
+            with collect_evidence(role, frontend=True):
+                assert can_verify_frontend()
+                with request_context():
+                    assert not can_verify_frontend()
+                with patch("workbench.models.codex_workspace.in_evaluation", return_value=True):
+                    assert not can_verify_frontend()
+                with patch.object(swe_driver, "fork_enabled", return_value=True):
+                    assert not can_verify_frontend()
+            assert not can_verify_frontend()
+
+
+def test_frontend_receipt_never_replaces_backend_test_evidence() -> None:
+    assert "frontend_passed" not in VerificationEvidence().model_dump()
+    proof = _run(_verify_frontend, role=_FRONTEND, frontend=True)
+    assert proof and proof.frontend_passed and proof.is_confirmed
+    assert not proof.has_verified and not proof.tests_passed and not proof.verified_targets
+    check_verification(proof, _FRONTEND, None, _REPORT)
+    with pytest.raises(ValueError, match="后端"):
+        check_verification(proof, _BACKEND, None, _REPORT)
+
+    def combined(session: _Session) -> None:
+        _verify_frontend(session)
+        _verify(session)
+
+    mixed = _run(combined, frontend=True)
+    assert mixed and mixed.frontend_passed and mixed.has_verified and mixed.tests_passed == 3
+
+    def failed_python(session: _Session) -> None:
+        _failure(session)
+        _verify_frontend(session)
+
+    unresolved = _run(failed_python, frontend=True)
+    assert unresolved and unresolved.has_test_failure and unresolved.failed == 1
+    assert not unresolved.has_verified and not unresolved.verified_targets
+
+
+@pytest.mark.parametrize("scenario", ["error", "tamper", "fileChange", "commandExecution"])
+def test_frontend_must_have_a_current_confirmed_success(scenario: str) -> None:
+    def execute(session: _Session) -> None:
+        if scenario == "error":
+            _verify_frontend(session, failed=True)
+            _verify_frontend(session)
+        elif scenario == "tamper":
+            _verify_frontend(session, tampered=True)
+        else:
+            receive = session.receive
+
+            def delayed(line: bytes) -> None:
+                if json.loads(line).get("method") == "item/completed":
+                    with patch.object(session, "receive", receive):
+                        _edit(session, scenario)
+                receive(line)
+
+            with patch.object(session, "receive", delayed):
+                _verify_frontend(session)
+
+    proof = _run(execute, role=_FRONTEND, frontend=True)
+    assert proof and not proof.frontend_passed
+    assert proof.is_confirmed == (scenario != "tamper")
+    with pytest.raises(ValueError):
+        check_verification(proof, _FRONTEND, None, _REPORT)
+
+
 @pytest.mark.parametrize(
     "fields",
     [
+        dict(frontend_passed=True, failed=1),
+        dict(frontend_passed=True, is_confirmed=False),
         dict(tests_passed=1),
         dict(tests_passed=1, verified_targets=(_NODE,)),
         dict(tests_passed=1, verified_targets=("tests/test_swe_hidden.py",)),

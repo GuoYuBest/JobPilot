@@ -6,7 +6,7 @@ from pydantic import BaseModel
 
 from workbench.agents import Role
 from workbench.agents.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
-from workbench.tools.agent_tools import fork_tool_hint
+from workbench.tools.agent_tools import allows_frontend_check, fork_tool_hint
 from workbench.tools.evidence_scope import current_evidence
 from workbench.workflow.intent import ExecutionReport, ReviewReport, TaskBreakdown
 from workbench.workflow.intent.execution_report import StandaloneTestReport
@@ -88,9 +88,20 @@ def _tool_rules(
             "若仍运行，只用 functions.wait 等待原 cell_id，保留各段输出，勿重启。"
             "遵守原超时、取消和监测中断的停止条件。"
         )
+    managed_frontend = (
+        standard_tools and not warm and not fork and allows_frontend_check(can_write, role)
+    )
+    if managed_frontend:
+        instructions += (
+            "本项涉及监测台且获准全量验证时，原生命令和修改结束后调用无参 verify_frontend()。"
+            "按文件隔离跑全部前端测试、严格类型检查和 Vite 内存生产构建，不发布。"
+            "核对三步回执。仅限指定用例时禁用，失败或受阻不重发，勿改用其他命令抵扣。"
+            f"在 functions.exec 首行用 {_EXEC_WAIT_HEADER}，未结束只等原 cell_id。"
+        )
     if os.name == "nt" and can_write and not warm and current_evidence() is None:
         if (
-            not fork
+            not managed_frontend
+            and not fork
             and not in_evaluation()
             and (
                 (role is Role.FRONTEND_DEVELOPER and phase in ("task", "repair"))

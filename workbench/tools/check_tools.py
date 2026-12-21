@@ -35,7 +35,9 @@ _CHECK_LABELS = ("预检及 check_diff", "run_lint", "type_check", "run_tests")
 _MAX_LOCATIONS = 12
 
 
-def _execute(root: Path, args: list[str], *, git: bool) -> tuple[int, str]:
+def _execute(
+    root: Path, args: list[str], *, git: bool, timeout_seconds: float | None = None
+) -> tuple[int, str]:
     env = {
         key: value
         for key, value in os.environ.items()
@@ -46,6 +48,8 @@ def _execute(root: Path, args: list[str], *, git: bool) -> tuple[int, str]:
         GIT_TERMINAL_PROMPT="0",
         PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
     )
+    if Path(args[0]).stem.lower() == "node":
+        env = {key: value for key, value in env.items() if not key.upper().startswith("NODE_")}
     try:
         with subprocess.Popen(
             args,
@@ -59,7 +63,9 @@ def _execute(root: Path, args: list[str], *, git: bool) -> tuple[int, str]:
             try:
                 assert child.stdout is not None
                 os.set_blocking(child.stdout.fileno(), False)
-                deadline = monotonic() + (15 if git else 90)
+                deadline = monotonic() + (
+                    timeout_seconds if timeout_seconds is not None else (15 if git else 90)
+                )
                 output = bytearray()
                 while True:
                     if monotonic() >= deadline:

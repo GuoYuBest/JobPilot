@@ -35,6 +35,7 @@ from .task_state import (
     TaskRecorder,
     TaskState,
     check_verification,
+    covers_frontend,
 )
 from .work_plan import DEVELOPERS, IndependentTestReport, ReviewReport, TaskBreakdown
 
@@ -110,6 +111,7 @@ class RoleDispatch:
     context: ProjectContext | None
     recorder: TaskRecorder | None
     prepare_only: bool
+    verify_frontend: bool = False
     state: TaskState = field(init=False)
     optional: frozenset[Role] = field(init=False)
     has_started_execution: bool = field(init=False)
@@ -195,6 +197,10 @@ class RoleDispatch:
         )
         number = self.state.task_id
         plan = self.state.breakdown
+        # prepare_input 已核对 ready、当前任务及其角色阶段，额外限制到有前端覆盖的项。
+        can_verify_frontend = (
+            self.verify_frontend is True and can_execute and covers_frontend(plan, number)
+        )
         effort = prior = None
         if plan:
             repairs = 0
@@ -225,7 +231,9 @@ class RoleDispatch:
         interrupted = None
         try:
             with (
-                collect_evidence(role, development=development) as stage,
+                collect_evidence(
+                    role, development=development, frontend=can_verify_frontend
+                ) as stage,
                 read_session() as reads,
                 capture_reads(phase, number, self.state.repair_rounds),
             ):

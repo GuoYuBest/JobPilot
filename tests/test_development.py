@@ -1727,8 +1727,61 @@ def test_cli_reads_utf8_and_emits_one_json_result(
     assert "请修改页面" in cli.call_args.kwargs["input"].decode("utf-8")
 
 
-def test_cli_rejects_abbreviated_authorization(cli: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sys, "argv", ["workbench.workflow.entry", "--e"])
+@pytest.mark.parametrize("granted", [False, True])
+def test_cli_frontend_scope_is_independent_of_request_text(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], granted: bool
+) -> None:
+    from workbench.workflow.intent import RouteResult
+
+    args = ["workbench.workflow", "--execute"]
+    if granted:
+        args.append("--verify-frontend")
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"--verify-frontend")))
+    with patch(
+        "workbench.workflow.__main__.run_development",
+        return_value=RouteResult(status="unavailable", message="模拟入口"),
+    ) as run:
+        assert main() == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "unavailable"
+    assert run.call_args.args == ("--verify-frontend",)
+    assert run.call_args.kwargs["verify_frontend"] is granted
+    cli.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "mode", ["read", "number", "target", "gemma", "disabled", "readonly", "evaluation", "child"]
+)
+def test_frontend_grant_rejects_incompatible_requests_before_routing(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    settings = get_development_settings().model_copy(
+        update={"standard_tools": mode != "disabled", "allow_writes": mode != "readonly"}
+    )
+    monkeypatch.setattr("backend.config._development", settings)
+    if mode == "evaluation":
+        monkeypatch.setattr("workbench.workflow.entry.in_evaluation", lambda: True)
+    if mode == "child":
+        monkeypatch.setenv("JOBPILOT_CODEX_CHILD", "1")
+    grant: Any = 1 if mode == "number" else True
+    with patch("workbench.workflow.entry._get_service") as service:
+        result = run_development(
+            "修改前端",
+            execute=mode != "read",
+            agent="gemma" if mode == "gemma" else "codex",
+            verify_frontend=grant,
+            test_targets=("tests/test_example.py",) if mode == "target" else (),
+        )
+    assert result.status == "unavailable"
+    service.assert_not_called()
+    cli.assert_not_called()
+
+
+@pytest.mark.parametrize("option", ["--e", "--verify-front"])
+def test_cli_rejects_abbreviated_authorization(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, option: str
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["workbench.workflow.entry", option])
     with pytest.raises(SystemExit) as caught:
         main()
     assert caught.value.code == 2

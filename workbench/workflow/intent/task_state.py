@@ -23,6 +23,19 @@ type Step = Literal["task", "test", "repair", "review"]
 type Report = ExecutionReport | ReviewReport
 
 
+def covers_frontend(plan: TaskBreakdown | None, number: int | None) -> bool:
+    """独测项都依赖全部开发项，实际覆盖范围只能看本项的验收编号。"""
+    if plan is None or number is None or not 1 <= number <= len(plan.tasks):
+        return False
+    task = plan.tasks[number - 1]
+    if task.role == Role.FRONTEND_DEVELOPER:
+        return True
+    return task.role == Role.TEST_ENGINEER and any(
+        item.role == Role.FRONTEND_DEVELOPER and not set(item.case_ids).isdisjoint(task.case_ids)
+        for item in plan.tasks
+    )
+
+
 def check_verification(
     proof: VerificationEvidence,
     role: Role,
@@ -36,6 +49,8 @@ def check_verification(
         return
     if not proof.is_confirmed:
         raise ValueError("执行证据签收未确认")
+    if report.status == "completed" and proof.frontend_passed is False:
+        raise ValueError("前端验证未通过或当前版本缺少有效证据")
     if role == Role.CODE_REVIEWER and (
         not proof.diff_read
         or not (proof.review_complete or (persisted and proof.review_complete is None))
@@ -253,6 +268,8 @@ class TaskState(BaseModel):
             if number != run.task_id or role != run.role or phase != run.phase:
                 raise ValueError("执行证据与调度顺序不一致")
             if run.proof is not None:
+                if run.proof.frontend_passed is not None and not covers_frontend(plan, number):
+                    raise ValueError("前端验证证据与计划项不一致")
                 check_verification(run.proof, role, plan, report, persisted=True)
         if next(receipts, None) is not None:
             raise ValueError("执行回执缺少调用记录")
