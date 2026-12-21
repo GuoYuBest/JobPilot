@@ -189,7 +189,8 @@ def test_handoff_empty_choice_respects_restored_fields(
         ("[1,1]", "duplicate"),
         ("[2]", "range"),
         ("[0]", "range"),
-        ("", "response"),
+        ("", "empty"),
+        (" \t\n", "empty"),
         (None, "service"),
     ],
 )
@@ -216,6 +217,37 @@ def test_failed_selection_never_prepares(
         assert failure["messages"][-1] == {"role": "assistant", "content": reply}
 
 
+@pytest.mark.parametrize(
+    ("metadata", "extra", "reason"),
+    [
+        ({"model": None}, {}, "model"),
+        ({"model_name": "private-model", "done_reason": "length"}, {}, "model"),
+        ({"done_reason": "length"}, {}, "truncated"),
+        ({"done_reason": "load"}, {}, "response"),
+        ({}, {"tool_calls": ["private-command"]}, "unexpected"),
+        ({}, {"reasoning_content": "private-thought"}, "unexpected"),
+    ],
+)
+def test_response_failures_keep_only_text_and_category(
+    client: Mock,
+    records: Records,
+    metadata: dict[str, object],
+    extra: dict[str, object],
+    reason: str,
+) -> None:
+    reply = _answer(" ")
+    reply.response_metadata.update(metadata)
+    reply.additional_kwargs.update(extra)
+    client.return_value = reply
+    with pytest.raises(UnconfirmedResultError):
+        material_selection.select_material("handoff", ["first"], Mock())
+    client.assert_called_once()
+    _, failure = records
+    assert failure["reason"] == reason and failure["tokens"] == 15
+    assert failure["messages"][-1] == {"role": "assistant", "content": " "}
+    assert "private-" not in str(records)
+
+
 def test_guard_still_stops_before_call_or_after_selection(client: Mock, records: Records) -> None:
     reply = agent_tools._result(_DIFF)
     for effects in ([TaskCancelledError], [None, TaskCancelledError]):
@@ -223,6 +255,28 @@ def test_guard_still_stops_before_call_or_after_selection(client: Mock, records:
             compact_reply(Path.cwd(), "git_diff", {}, reply, Mock(side_effect=effects))
         assert client.call_count == len(effects) - 1
     assert [record["event"] for record in records] == ["candidate", "result"]
+
+
+@pytest.mark.parametrize("nested", ["selection", "keywords"])
+def test_nested_model_call_cannot_append_to_outer_decision(
+    client: Mock, records: Records, nested: str
+) -> None:
+    def respond(*args: object, **kwargs: object) -> AIMessage:
+        if client.call_count == 1:
+            assert current() is None
+            if nested == "selection":
+                assert query_features.select_candidates("inner-task", ["inner-target"]) == (1,)
+            else:
+                assert len(query_features.extract_features("inner-task")) == 3
+            return _answer("[]")
+        return _answer("[1]" if nested == "selection" else '["Alpha","Beta","Gamma"]')
+
+    client.side_effect = respond
+    assert material_selection.select_material("read", ["outer"], Mock()) == ()
+    assert client.call_count == 2
+    _, result = records
+    assert len(result["messages"]) == 3
+    assert "inner-" not in str(records) and result["messages"][-1]["content"] == "[]"
 
 
 def test_disabled_capture_preserves_compaction(client: Mock) -> None:

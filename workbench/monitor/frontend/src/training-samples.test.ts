@@ -135,6 +135,36 @@ test('原文按需查看，纠正、核验、撤销按版本重读，历史通�
   assert.doesNotMatch(panel()?.textContent ?? '', /材料正文/)
 })
 
+test('按响应原因提示，模型身份存疑时即使有答复和提案也只能查看或拒绝', async t => {
+  const row = { ...sample('1'), signals: ['failed'] }
+  let current = detail(row, '[1]')
+  current.source.result.reason = 'model'
+  current.history.push({ current_source: true, review: {
+    action: 'propose', version, author: '甲', answer: '[]', reason: '模拟纠正',
+  } })
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path === '/api/candidates') return Response.json({ count: 1, items: [row], invalid_requests: 0 })
+    return Response.json(path.endsWith('/detail') ? current : [])
+  })
+  const { panel, click } = await open(t)
+  await click('11111111')
+  assert.match(panel().textContent, /无法核实响应模型.*仅可查看或拒绝.*\[1\].*确认拒绝/s)
+  assert.doesNotMatch(panel().textContent, /Gemma 原始答复|待核验的纠正答案|保存纠正|提交核验/)
+  for (const [reason, answer, label] of [
+    ['truncated', '[', '答复达到长度上限'],
+    ['empty', ' ', '空白答复'],
+    ['unexpected', '[]', '响应包含非预期工具调用或推理内容'],
+    ['response', '[]', '响应异常'],
+  ]) {
+    current = detail(row, answer)
+    current.source.result.reason = reason
+    await click('刷新列表')
+    await click('11111111')
+    assert.ok(panel().textContent.includes('调用失败 · ' + label))
+    assert.match(panel().textContent, /保存纠正/)
+  }
+})
+
 test('切换样本时晚到的原文和失败响应均不可写，过期版本不得套用草稿', async t => {
   const a = sample('1')
   const b = sample('2', 'd')

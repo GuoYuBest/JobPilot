@@ -15,6 +15,7 @@ from pydantic import Field, TypeAdapter
 from backend.config.settings import GemmaStages
 from workbench.capture import decisions
 from workbench.logger import log_event
+from workbench.logger.event_labels import MATERIAL_FAILURES
 from workbench.logger.swe_tools import estimate_output_tokens
 from workbench.tools.tool_scope import redact_source
 
@@ -80,6 +81,7 @@ def select_material(
     guard()
     started = perf_counter()
     ok = False
+    trace: decisions.Decision | None = None
     try:
         stage: decisions.Stage = "h" if kind == "handoff" else "g"
         with decisions.decision(stage, previews, kind=kind, originals=parts) as trace:
@@ -95,10 +97,14 @@ def select_material(
     except Exception:
         raise UnconfirmedResultError("本机 Gemma 选材未确认，已停止交付。") from None
     finally:
+        reason = trace.progress.reason if trace else "unknown"
         log_event(
             _EVENTS[kind],
             "本机材料选择",
             status="completed" if ok else "failed",
+            failure_reason=None
+            if ok
+            else MATERIAL_FAILURES.get(reason, MATERIAL_FAILURES["unknown"]),
             level=logging.INFO if ok else logging.ERROR,
             elapsed_ms=round((perf_counter() - started) * 1000),
             gemma_tokens=usage[0] if usage else None,

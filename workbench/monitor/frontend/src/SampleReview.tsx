@@ -3,6 +3,8 @@ import { InvalidReviewError, reviewCandidate, type CandidateDetail, type ReviewA
 
 const reasons: Record<string, string> = {
   preflight: '调用前检查失败', service: '模型服务异常', response: '响应异常', json: 'JSON 格式错误',
+  model: '无法核实响应模型，仅可查看或拒绝此样本。', truncated: '答复达到长度上限',
+  empty: '空白答复', unexpected: '响应包含非预期工具调用或推理内容',
   duplicate: '编号重复', range: '编号越界', schema: '输出不符合约束', unknown: '原因未知',
 }
 const results = { passed: '通过', failed: '未通过', unknown: '暂无法判断' }
@@ -23,13 +25,13 @@ function Evidence({ detail }: { detail: CandidateDetail }) {
   const { candidates, originals, ...context } = candidate
   const { messages: _, ...outcome } = result
   return <>
-    <p>{detail.model} · 请求 {request_id}</p>
+    <p>配置模型 {detail.model} · 请求 {request_id}</p>
     {result.status === 'failed' &&
       <p className="sample-failure">调用失败 · {reasons[result.reason ?? 'unknown'] ?? '原因未知'}</p>}
     <details><summary>系统提示</summary><pre>{system.content}</pre></details>
     <h3>原始输入</h3>
     <pre>{input.content}</pre>
-    <h3>Gemma 原始答复</h3>
+    <h3>原始答复</h3>
     {!answer ? <p>未收到答复，无法提交纠正或核验。</p> : <>
       {!answer.content.trim() && <p>收到空白答复（{answer.content.length} 个字符）</p>}
       <pre>{answer.content}</pre>
@@ -118,8 +120,10 @@ export function SampleReview({ detail, onSaving, onSaved }: {
   detail: CandidateDetail; onSaving: (value: boolean) => void; onSaved: (message: string) => void
 }) {
   const proposal = [...detail.history].reverse().find(h => h.current_source && h.review.action === 'propose')?.review
+  const { result } = detail.source
+  const canReview = result.messages.length === 3 && result.reason !== 'model'
   const modes: Mode[] = []
-  if (detail.source.result.messages.length === 3 && detail.state !== 'approved') {
+  if (canReview && detail.state !== 'approved') {
     if (detail.state === 'pending' && proposal?.action === 'propose') modes.push('verify')
     modes.push('propose')
   }
@@ -151,7 +155,7 @@ export function SampleReview({ detail, onSaving, onSaved }: {
 
   return <>
     <Evidence detail={detail} />
-    {proposal?.action === 'propose' && detail.state !== 'rejected' && <section className="sample-proposal">
+    {canReview && proposal?.action === 'propose' && detail.state !== 'rejected' && <section className="sample-proposal">
       <h3>{detail.state === 'approved' ? '已通过的纠正答案' : '待核验的纠正答案'} · {proposal.author}</h3>
       <pre>{proposal.answer}</pre>
       <h3>纠正依据</h3><pre>{proposal.reason}</pre>

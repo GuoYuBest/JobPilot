@@ -54,7 +54,9 @@ def _call(*args: str, body: object = None, deny: bool = False) -> dict[str, Any]
     return data
 
 
-def _capture(reply: str | None, *, resume: bool = False, excluded: bool = False) -> None:
+def _capture(
+    reply: str | None, *, resume: bool = False, excluded: bool = False, wrong_model: bool = False
+) -> None:
     with (
         request_context(_RID),
         development_cli(),
@@ -75,7 +77,9 @@ def _capture(reply: str | None, *, resume: bool = False, excluded: bool = False)
             invoke.return_value = AIMessage(
                 content=reply,
                 response_metadata={
-                    "model": get_assist_llm("retrieval").require_gemma(),
+                    "model": "private-model"
+                    if wrong_model
+                    else get_assist_llm("retrieval").require_gemma(),
                     "done": True,
                     "done_reason": "stop",
                 },
@@ -84,7 +88,7 @@ def _capture(reply: str | None, *, resume: bool = False, excluded: bool = False)
         def select() -> None:
             material_selection.select_material("read", ["private-input"], lambda: None)
 
-        if reply is None or reply.strip() != "[]":
+        if wrong_model or reply is None or reply.strip() != "[]":
             with pytest.raises(UnconfirmedResultError):
                 select()
             scope.finalize("error", None, 0)
@@ -160,6 +164,22 @@ def test_review_actual_gemma_capture_and_corrected_messages(path: Path) -> None:
     with closing(sqlite3.connect(path)) as db:
         assert not db.execute("SELECT * FROM reviews").fetchall()
     assert _call("list")["count"] == 0
+
+
+def test_wrong_model_reply_is_visible_but_only_rejection_is_allowed(path: Path) -> None:
+    _capture("[]", wrong_model=True)
+    [item] = _call("list")["items"]
+    key, version = item["id"], item["version"]
+    detail = _call("show", key)
+    result = detail["source"]["result"]
+    assert result["reason"] == "model" and result["messages"][-1]["content"] == "[]"
+    assert "private-model" not in str(detail)
+    _call("propose", key, body={**_PROPOSE, "version": version}, deny=True)
+    _call("verify", key, body={**_PASS, "version": version}, deny=True)
+    _call("show", key, "--messages", deny=True)
+    rejected = _call("reject", key, body={"reviewer": "乙", "version": version, "reason": "无归属"})
+    assert rejected["state"] == "rejected"
+    _call("propose", key, body={**_PROPOSE, "version": rejected["version"]}, deny=True)
 
 
 def test_failed_unknown_and_stale_approval(path: Path) -> None:

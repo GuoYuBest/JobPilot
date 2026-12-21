@@ -45,6 +45,16 @@ _START = _event("request.started", build_id=_BUILD)
 _END = _event("request.finished", status="routed")
 
 
+def test_selection_failure_reason_survives_without_tool_attribution() -> None:
+    legacy = _event("material.read", status="failed")
+    current = _event("material.read", status="failed", failure_reason="JSON 格式错误")
+    result = build_timeline(_task(), [_START, legacy, current, _END], _BUILD)
+    assert not result.gaps
+    old, new, _ = result.events
+    assert old.reason is None
+    assert new.reason == "JSON 格式错误" and new.tool is None and new.event == "material.read"
+
+
 def test_repeated_failures_and_rereads_preserve_order(completed_state: TaskState) -> None:
     run = completed_state.dispatch_runs[5]
     meta = {"agent_call_id": run.agent_call_id, "role": run.role}

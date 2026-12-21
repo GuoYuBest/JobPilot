@@ -6,9 +6,13 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+from test_capture_material import _answer
 
 from backend.config import DevelopmentLogSettings
+from backend.config.settings import CaptureSettings
 from workbench.agents.handoff_summary import compact_handoff
+from workbench.capture import decisions, sample_store
+from workbench.capture.session import capture_request, development_cli
 from workbench.evaluation.material_eval import (
     _evaluate,
     _fact_retention,
@@ -16,8 +20,14 @@ from workbench.evaluation.material_eval import (
     _retained,
     material_cases,
 )
-from workbench.logger import configure_llm_logging, shutdown_llm_logging
-from workbench.models.material_selection import material_stages, select_material, use_gemma_material
+from workbench.logger import configure_llm_logging, request_context, shutdown_llm_logging
+from workbench.models import query_features
+from workbench.models.material_selection import (
+    MaterialKind,
+    material_stages,
+    select_material,
+    use_gemma_material,
+)
 from workbench.monitor.backend.monitor_events import MonitorEvent
 from workbench.workflow.intent.task_state import (
     MonitoringInterruptedError,
@@ -94,9 +104,78 @@ def test_material_errors_and_credentials_never_enter_logs(tmp_path: Path) -> Non
         assert "private-error" not in str(error.value)
         line = (tmp_path / "llm.jsonl").read_text("utf8")
         assert "private-" not in line
-        assert MonitorEvent.model_validate_json(line).status == "failed"
+        event = MonitorEvent.model_validate_json(line)
+        assert event.status == "failed" and event.failure_reason == "调用前检查失败"
     finally:
         shutdown_llm_logging()
+
+
+@pytest.mark.parametrize(
+    ("kind", "reply", "reason"),
+    [
+        ("read", "private-bad-json", "JSON 格式错误"),
+        ("read", "[0]", "编号越界"),
+        ("diff", "[2]", "编号越界"),
+        ("test", "[1,1]", "编号重复"),
+        ("handoff", "[true]", "输出不符合约束"),
+        ("read", None, "模型调用未取得响应"),
+        ("read", "  ", "空白答复"),
+        ("read", "[]", None),
+    ],
+)
+@pytest.mark.parametrize("excluded", [True, False])
+def test_material_diagnostics_without_sample_capture(
+    tmp_path: Path, kind: MaterialKind, reply: str | None, reason: str | None, excluded: bool
+) -> None:
+    # 模拟评测排除或日常停采。两种情况都不得转存任何模型消息。
+    request = "d" * 32
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    try:
+        with (
+            request_context(request),
+            development_cli(),
+            capture_request(
+                CaptureSettings(enabled=excluded), request, resume=False, excluded=excluded
+            ) as scope,
+            patch.object(sample_store, "open_samples") as store,
+            patch.object(decisions, "convert_to_openai_messages") as convert,
+            patch.object(query_features, "_open_client") as client,
+        ):
+            assert scope is None
+            invoke = client.return_value.__enter__.return_value.invoke
+            if reply is None:
+                invoke.side_effect = TimeoutError("private-error")
+            else:
+                invoke.return_value = _answer(reply)
+            if reason:
+                with pytest.raises(UnconfirmedResultError):
+                    select_material(kind, ["private-candidate"], Mock())
+            else:
+                assert select_material(kind, ["private-candidate"], Mock()) == ()
+            invoke.assert_called_once()
+            convert.assert_not_called()
+            store.assert_not_called()
+    finally:
+        shutdown_llm_logging()
+    [line] = (tmp_path / "llm.jsonl").read_text("utf8").splitlines()
+    assert "private" not in line
+    event = MonitorEvent.model_validate_json(line)
+    assert event.request_id == request and event.event == f"material.{kind}"
+    assert event.failure_reason == reason
+    assert event.status == ("failed" if reason else "completed")
+    assert event.gemma_tokens == (15 if reply is not None else None)
+
+
+def test_disabled_decision_retains_no_input_schema_or_reply() -> None:
+    def invoke() -> None:
+        decisions.invoking([], {"private": True})
+        decisions.received(_answer("private"))
+
+    with decisions.decision("g", ["private"]) as item:
+        decisions.isolated(invoke)
+        decisions.isolated(decisions.check, "schema")
+    assert item.key is None and item.progress.reason == "response"
+    assert not item.progress.messages and item.progress.schema is None
 
 
 def test_synthetic_grading_requires_calls_and_facts(tmp_path: Path) -> None:

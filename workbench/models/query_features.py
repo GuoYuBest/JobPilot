@@ -4,7 +4,7 @@ import json
 import re
 from collections.abc import Callable, Container, Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from typing import Annotated
 
 from langchain_core.globals import get_debug, get_verbose
@@ -224,9 +224,19 @@ def _invoke_gemma(
     bounded = settings.model_copy(update={"timeout_seconds": min(15, settings.timeout_seconds)})
     with _open_client(bounded) as client:
         result = _request_gemma(client, messages, settings.num_ctx, schema, _OUTPUT_TOKENS)
-    if not isinstance(result, AIMessage):
-        raise ValueError
-    # 无效答复同样有成本。只向调用方传递已上报的数字，不传消息或原始元数据。
+        if not isinstance(result, AIMessage):
+            raise ValueError
+        total = _reported_tokens(result)
+        decisions.check("response", tokens=total)
+        # 在计量回调或客户端关闭可能失败前核实来源。无效答复同样有成本。
+        try:
+            return _read_gemma_text(result, name)
+        finally:
+            if record_tokens is not None and total is not None:
+                Context().run(record_tokens, total)
+
+
+def _reported_tokens(result: AIMessage) -> int | None:
     usage = result.usage_metadata
     metadata = result.response_metadata
     for inputs, outputs in (
@@ -234,11 +244,8 @@ def _invoke_gemma(
         (metadata.get("prompt_eval_count"), metadata.get("eval_count")),
     ):
         if type(inputs) is int and type(outputs) is int and min(inputs, outputs) >= 0:
-            decisions.check("response", tokens=inputs + outputs)
-            if record_tokens is not None:
-                record_tokens(inputs + outputs)
-            break
-    return _read_gemma_text(result, name)
+            return inputs + outputs
+    return None
 
 
 def _extract(
@@ -270,7 +277,8 @@ def extract_features(
     with measure_attempt("keywords" if for_code else None, record_tokens) as record:
         try:
             if not for_code:
-                return decisions.isolated(_extract, text, for_code, record)
+                # 非代码扩词没有采集决策，嵌套调用时也不能继承其他决策的记录。
+                return Context().run(_extract, text, for_code, record)
             with decisions.decision("a", subject=text) as trace:
                 terms = decisions.isolated(_extract, text, for_code, record)
                 trace.choose(outputs=terms)

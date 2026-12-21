@@ -91,6 +91,8 @@ def _check_change(original: str, answer: str) -> None:
 
 def validate_answer(item: Candidate, answer: str) -> None:
     """只接受有实际答复的可回查修正。失败不将模型消息或输入正文带进错误。"""
+    if item.result.get("reason") == "model":
+        raise ValueError("无法核实答复所属模型，仅可查看或拒绝")
     try:
         original = item.original
         if original is None or not answer.strip() or original.strip() == answer.strip():

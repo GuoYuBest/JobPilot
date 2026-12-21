@@ -238,7 +238,12 @@ class MonitorEvent(BaseModel):
     def validate_label(cls, value: str | None, info: ValidationInfo) -> str | None:
         event = info.data.get("event", "")
         if value is None or is_event_label(
-            event, info.field_name or "", value, info.data.get("tool"), info.data.get("tool_name")
+            event,
+            info.field_name or "",
+            value,
+            info.data.get("tool"),
+            info.data.get("tool_name"),
+            info.data.get("status"),
         ):
             return value
         raise ValueError("开发事件标签不在白名单中")

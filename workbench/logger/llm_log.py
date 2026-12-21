@@ -24,6 +24,7 @@ from pydantic import StringConstraints
 from .command_labels import is_command_action
 from .event_labels import (
     FAILURE_REASONS,
+    MATERIAL_FAILURES,
     TOOL_TYPES,
     is_model_label,
     is_request_summary,
@@ -100,7 +101,7 @@ EVENT_LABELS: dict[str, set[str] | frozenset[str]] = {
 
 
 def is_event_label(
-    event: str, key: str, value: str, tool: object, tool_name: object = None
+    event: str, key: str, value: str, tool: object, tool_name: object = None, status: object = None
 ) -> bool:
     """写入和读取都校验标签与其所属事件，防止自由文本通过新增字段进入监测台。"""
     if key == "build_id":
@@ -116,6 +117,8 @@ def is_event_label(
             and is_command_action(tool_name, value)
         )
     if key == "failure_reason":
+        if event in ("material.read", "material.diff", "material.test", "material.handoff"):
+            return status == "failed" and value in MATERIAL_FAILURES.values()
         return (
             event == "tool.failed"
             and isinstance(tool, str)
@@ -335,7 +338,9 @@ def log_event(
                 data[key] = value.value
             elif key == "item_id" and ITEM_ID_PATTERN.fullmatch(value):
                 data[key] = value
-            elif is_event_label(event, key, value, fields.get("tool"), fields.get("tool_name")):
+            elif is_event_label(
+                event, key, value, fields.get("tool"), fields.get("tool_name"), fields.get("status")
+            ):
                 data[key] = value
     if exc_info and (error := sys.exception()) is not None:
         data["error_type"] = type(error).__name__

@@ -279,6 +279,22 @@ _NO_MATCH = "检索无匹配"
 _UNKNOWN_FAILURE = "原因未识别"
 FAILURE_REASONS = frozenset((*_FAILURE_PATTERNS, _INTERRUPTED, _NO_MATCH, _UNKNOWN_FAILURE))
 
+# 只描述宿主观察到的失败环节，不传模型文本、服务错误或实际返回的型号。
+MATERIAL_FAILURES = {
+    "preflight": "调用前检查失败",
+    "service": "模型调用未取得响应",
+    "response": "响应校验失败",
+    "model": "响应模型身份无法核实",
+    "truncated": "答复达到长度上限",
+    "empty": "空白答复",
+    "unexpected": "响应含非预期工具调用或推理内容",
+    "json": "JSON 格式错误",
+    "duplicate": "编号重复",
+    "range": "编号越界",
+    "schema": "输出不符合约束",
+    "unknown": "选材失败原因未知",
+}
+
 # git diff --check 可在同一行列出多项诊断。只认完整的文件、行号和固定诊断格式。
 _GIT_SPACE = (
     r"(?:trailing whitespace|space before tab in indent|new blank line at eof|"

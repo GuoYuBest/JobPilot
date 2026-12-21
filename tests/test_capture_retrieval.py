@@ -7,6 +7,9 @@ from unittest.mock import Mock, patch
 
 import pytest
 from langchain_core.messages import AIMessage
+from test_gemma_client import _LOCAL as _ROLE_MODEL
+from test_gemma_client import _MESSAGES as _ROLE_MESSAGES
+from test_gemma_client import send as send
 
 from backend.config.settings import CaptureSettings, GemmaStages, LlmSettings
 from workbench.agents import Role
@@ -19,6 +22,7 @@ from workbench.context.code_map import (
 )
 from workbench.logger import request_context
 from workbench.models import query_features
+from workbench.models.gemma_client import invoke_gemma, open_gemma_client
 from workbench.models.material_selection import use_gemma_material
 from workbench.retrieval.code_index import parse_symbols
 from workbench.retrieval.code_search import code_guidance
@@ -217,6 +221,74 @@ def test_call_failures_keep_cost_and_reason(
         assert len(messages) == 2 and "private" not in str(events)
     assert failure["tokens"] == (None if reason == "service" else 24)
     assert tokens == ([] if reason == "service" else [24])
+
+
+@pytest.mark.parametrize("failure", ["close", "callback"])
+def test_missing_identity_survives_secondary_failures(events: Events, failure: str) -> None:
+    reply = _reply("[1]")
+    del reply.response_metadata["model"]
+    record = Mock()
+    with patch.object(query_features, "_open_client") as opened:
+        client = opened.return_value
+        client.__enter__.return_value.invoke.return_value = reply
+        if failure == "close":
+            client.__exit__.side_effect = RuntimeError("private-close")
+        else:
+            record.side_effect = RuntimeError("private-callback")
+        with pytest.raises(RuntimeError, match="本机候选选择失败"):
+            query_features.select_candidates(_TASK, [_FILE, _OTHER], record_tokens=record)
+    client.__enter__.return_value.invoke.assert_called_once()
+    record.assert_called_once_with(24)
+    _, result = events
+    assert result["reason"] == "model" and result["tokens"] == 24
+    assert "private-" not in str(events)
+
+
+def test_nested_usage_callback_does_not_overwrite_identity_failure(
+    events: Events, model: Mock
+) -> None:
+    reply = _reply("[1]")
+    del reply.response_metadata["model"]
+    model.side_effect = [reply, _reply('["Alpha","Beta","Gamma"]')]
+
+    def record(count: int) -> None:
+        assert count == 24
+        query_features.extract_features("inner-private")
+
+    with pytest.raises(RuntimeError, match="本机候选选择失败"):
+        query_features.select_candidates(_TASK, [_FILE], record_tokens=record)
+    assert model.call_count == 2
+    _, result = events
+    assert result["reason"] == "model" and "inner-private" not in str(events)
+
+
+@pytest.mark.parametrize("inside_callback", [False, True])
+def test_nested_local_role_cannot_overwrite_capture(
+    events: Events, model: Mock, send: Mock, inside_callback: bool
+) -> None:
+    outer = _reply("[1]")
+    del outer.response_metadata["model"]
+
+    def nested() -> None:
+        with open_gemma_client(_ROLE_MODEL) as client:
+            invoke_gemma(client, _ROLE_MODEL, _ROLE_MESSAGES, schema=None, output_limit=48)
+
+    def invoke(*args: object, **kwargs: object) -> AIMessage:
+        if not inside_callback:
+            nested()
+            raise TimeoutError
+        return outer
+
+    model.side_effect = invoke
+    with pytest.raises(RuntimeError, match="本机候选选择失败"):
+        query_features.select_candidates(
+            _TASK, [_FILE], record_tokens=(lambda _: nested()) if inside_callback else None
+        )
+    send.assert_called_once()
+    _, result = events
+    assert result["reason"] == ("model" if inside_callback else "service")
+    assert result["tokens"] == (24 if inside_callback else None)
+    assert "private" not in str(events)
 
 
 def test_preflight_no_model_and_isolated_context(events: Events, model: Mock) -> None:

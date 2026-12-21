@@ -93,19 +93,31 @@ def _request_gemma(
 
 def _read_gemma_text(result: AIMessage, name: str) -> str:
     meta = result.response_metadata
+    # 先核实来源，即使答复还存在截断等问题，也不能归入配置模型的纠正样本。
+    if meta.get("model") != name or meta.get("model_name", name) != name:
+        decisions.check("model")
+        raise ValueError
+    if meta.get("done_reason") == "length":
+        decisions.check("truncated")
+        raise ValueError
     if (
         type(result) is not AIMessage
-        or meta.get("model") != name
-        or meta.get("model_name", name) != name
         or meta.get("done") is not True
         or meta.get("done_reason") != "stop"
-        or result.tool_calls
+    ):
+        raise ValueError
+    if (
+        result.tool_calls
         or result.invalid_tool_calls
         or result.additional_kwargs.get("tool_calls")
         or result.additional_kwargs.get("reasoning_content")
-        or not isinstance(result.content, str)
-        or not result.content.strip()
     ):
+        decisions.check("unexpected")
+        raise ValueError
+    if not isinstance(result.content, str):
+        raise ValueError
+    if not result.content.strip():
+        decisions.check("empty")
         raise ValueError
     return result.content
 
@@ -148,14 +160,17 @@ def invoke_gemma(
             raise ValueError
         if type(output_limit) is not int or not 0 < output_limit < settings.num_ctx:
             raise ValueError
-        result = decisions.isolated(
-            _request_gemma, client, messages, settings.num_ctx, schema, output_limit
-        )
-        _read_gemma_text(result, name)
-        _check_usage(result, settings.num_ctx, output_limit)
-        if result.usage_metadata:
-            decisions.check("response", tokens=result.usage_metadata["total_tokens"])
-        return result
+
+        def request_checked() -> AIMessage:
+            # 校验与计量也必须在本次请求的隔离上下文内，避免改写外层失败类别。
+            result = _request_gemma(client, messages, settings.num_ctx, schema, output_limit)
+            _read_gemma_text(result, name)
+            _check_usage(result, settings.num_ctx, output_limit)
+            if result.usage_metadata:
+                decisions.check("response", tokens=result.usage_metadata["total_tokens"])
+            return result
+
+        return decisions.isolated(request_checked)
     except Exception:
         pass
     raise RuntimeError("本机 Gemma 调用失败或响应不完整")

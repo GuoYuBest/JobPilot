@@ -9,6 +9,7 @@ from contextvars import copy_context
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
+from typing import get_args
 from unittest.mock import patch
 from uuid import UUID
 
@@ -17,6 +18,7 @@ import pytest
 from backend import logger as business
 from backend.config import DevelopmentLogSettings, LoggingSettings
 from workbench.agents import Role
+from workbench.capture.decisions import Reason
 from workbench.logger import (
     agent_call_context,
     configure_llm_logging,
@@ -25,6 +27,7 @@ from workbench.logger import (
     request_context,
     shutdown_llm_logging,
 )
+from workbench.logger.event_labels import MATERIAL_FAILURES
 from workbench.monitor.backend.monitor_events import MonitorEvent
 
 
@@ -37,6 +40,29 @@ def _reset_logging() -> Iterator[None]:
 
 def _read_events(directory: Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in (directory / "llm.jsonl").read_text("utf-8").splitlines()]
+
+
+def test_material_reasons_are_scoped_to_failed_selections(tmp_path: Path) -> None:
+    assert set(MATERIAL_FAILURES) == set(get_args(Reason.__value__))
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    for label in MATERIAL_FAILURES.values():
+        log_event("material.read", "模拟选材", status="failed", failure_reason=label)
+    rows = _read_events(tmp_path)
+    assert [
+        MonitorEvent.model_validate_json(json.dumps(row)).failure_reason for row in rows
+    ] == list(MATERIAL_FAILURES.values())
+    label = "编号重复"
+    log_event("material.read", "模拟选材", status="completed", failure_reason=label)
+    log_event("material.diff", "模拟选材", failure_reason=label)
+    log_event("material.test", "模拟选材", status="failed", failure_reason="private")
+    log_event("material.reread", "模拟重读", status="failed", failure_reason=label)
+    log_event("tool.failed", "模拟工具", tool="command_execution", failure_reason=label)
+    invalid = _read_events(tmp_path)[len(rows) :]
+    assert len(invalid) == 5
+    for row, reason in zip(invalid, (label, label, "private", label, label), strict=True):
+        assert "failure_reason" not in row
+        with pytest.raises(ValueError, match="白名单"):
+            MonitorEvent.model_validate_json(json.dumps({**row, "failure_reason": reason}))
 
 
 def test_agent_call_id_is_host_owned_and_expires_with_context(tmp_path: Path) -> None:

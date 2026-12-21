@@ -21,7 +21,18 @@ from .session import CaptureSession, alias, current
 type Stage = Literal["a", "b", "c", "d", "e", "de", "f", "g", "h", "i"]
 type Kind = Literal["read", "diff", "test", "handoff"]
 type Reason = Literal[
-    "preflight", "service", "response", "json", "duplicate", "range", "schema", "unknown"
+    "preflight",
+    "service",
+    "response",
+    "model",
+    "truncated",
+    "empty",
+    "unexpected",
+    "json",
+    "duplicate",
+    "range",
+    "schema",
+    "unknown",
 ]
 type Use = Literal["applied", "unused", "delivered", "reread", "rejected", "prepared", "reused"]
 type Skip = Literal[
@@ -34,6 +45,7 @@ NO_OPTIONS: Final[Skip] = "no_candidates"
 
 @dataclass(repr=False)
 class _Progress:
+    capture_text: bool = False
     invoked: bool = False
     reason: Reason = "preflight"
     tokens: int | None = None
@@ -49,7 +61,8 @@ _latest = ContextVar[dict[str, tuple[str, str]] | None]("capture_last", default=
 def isolated[**P, T](fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
     """保留原 Context 隔离，禁止将会话、回调或请求信息带入模型调用。"""
     ctx = Context()
-    if progress := _progress.get():
+    # 只允许本次首次调用继承决策。模型或计量回调内的重入不能续写外层答复。
+    if (progress := _progress.get()) and not progress.invoked:
         ctx.run(_progress.set, progress)
     return ctx.run(fn, *args, **kwargs)
 
@@ -60,7 +73,7 @@ def invoking(
     if progress := _progress.get():
         progress.invoked = True
         progress.reason = "service"
-        if messages is not None:
+        if progress.capture_text and messages is not None:
             try:
                 # 白名单只保留实际文本及角色，不转存调用元数据、参数或凭据。
                 for message in convert_to_openai_messages(messages):
@@ -78,7 +91,11 @@ def received(result: object) -> None:
     """在解析、校验和去除首尾空白之前保存实际文本，异常消息不当作答复。"""
     if progress := _progress.get():
         progress.reason = "response"
-        if isinstance(result, AIMessage) and isinstance(result.content, str):
+        if (
+            progress.capture_text
+            and isinstance(result, AIMessage)
+            and isinstance(result.content, str)
+        ):
             progress.messages.append({"role": "assistant", "content": result.content})
 
 
@@ -142,20 +159,22 @@ class Decision:
 
 
 def _finish(
-    scope: CaptureSession, item: Decision, start: float, error: BaseException | None
+    scope: CaptureSession | None, item: Decision, start: float, error: BaseException | None
 ) -> None:
+    progress = item.progress
     try:
-        progress = item.progress
+        if isinstance(error, ValidationError) and progress.reason == "schema":
+            kinds = {e["type"] for e in error.errors(include_input=False, include_context=False)}
+            if "json_invalid" in kinds:
+                progress.reason = "json"
+            elif kinds & {"less_than_equal", "greater_than_equal"}:
+                progress.reason = "range"
+        if not scope:
+            return
         if progress.incomplete:
             scope.warn()
             return
         reason = progress.reason
-        if isinstance(error, ValidationError) and reason == "schema":
-            kinds = {e["type"] for e in error.errors(include_input=False, include_context=False)}
-            if "json_invalid" in kinds:
-                reason = "json"
-            elif kinds & {"less_than_equal", "greater_than_equal"}:
-                reason = "range"
         success = item.selected is not None and error is None
         scope.append(
             json.dumps(
@@ -181,7 +200,8 @@ def _finish(
             )
         )
     except Exception:
-        scope.warn()
+        if scope:
+            scope.warn()
 
 
 @contextmanager
@@ -196,34 +216,34 @@ def decision(
 ) -> Iterator[Decision]:
     item = Decision()
     scope = _enabled(stage)
-    if not scope:
-        yield item
-        return
-    try:
-        item.key = uuid4().hex
-        model = get_assist_llm("summary" if stage == "i" else "retrieval").require_gemma()
-        scope.append(
-            json.dumps(
-                {
-                    "event": "candidate",
-                    "decision": item.key,
-                    "stage": stage,
-                    "model": model,
-                    "kind": kind if kind in get_args(Kind.__value__) else None,
-                    "subject": subject or None,
-                    "candidates": list(candidates),
-                    **({"originals": list(originals)} if originals is not None else {}),
-                    "lengths": [len(value) for value in candidates],
-                    **({"provided": _ids(provided)} if provided else {}),
-                    "label": "unverified",
-                    **_actor(),
-                }
+    if scope:
+        item.progress.capture_text = True
+        try:
+            item.key = uuid4().hex
+            model = get_assist_llm("summary" if stage == "i" else "retrieval").require_gemma()
+            scope.append(
+                json.dumps(
+                    {
+                        "event": "candidate",
+                        "decision": item.key,
+                        "stage": stage,
+                        "model": model,
+                        "kind": kind if kind in get_args(Kind.__value__) else None,
+                        "subject": subject or None,
+                        "candidates": list(candidates),
+                        **({"originals": list(originals)} if originals is not None else {}),
+                        "lengths": [len(value) for value in candidates],
+                        **({"provided": _ids(provided)} if provided else {}),
+                        "label": "unverified",
+                        **_actor(),
+                    }
+                )
             )
-        )
-        _latest.set({**(_latest.get() or {}), stage: (scope.run, item.key)})
-    except Exception:
-        scope.warn()
-    token = _progress.set(item.progress)
+            _latest.set({**(_latest.get() or {}), stage: (scope.run, item.key)})
+        except Exception:
+            scope.warn()
+    # 未授权的内层决策必须屏蔽外层进度。G/H 停采时仅跟踪选材失败类别和计量。
+    token = _progress.set(item.progress if scope or stage in ("g", "h") else None)
     start = perf_counter()
     try:
         yield item

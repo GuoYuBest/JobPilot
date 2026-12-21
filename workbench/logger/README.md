@@ -55,7 +55,8 @@ Get-Content -LiteralPath $log -Encoding UTF8 | ConvertFrom-Json |
 | Agent 生命周期 | 只根据 `agent.started` 的 `role` 确认实际调用。`agent.created` 和 `agent.reused` 只表示实例已准备好。多角色请求会先准备所有实例，再逐一调用 |
 | 模型 | `codex.requested` 和 `gemma.requested` 可带 `model` 与 `model_source`，前者还记录请求的 `sandbox`。`turn.completed` 记录已上报的 Token 用量。`model.completed` 和 `chain.completed` 分别给出模型与包含该模型的链耗时，两者有重叠 |
 | 工具 | `tool` 给出类型，`tool_name` 是可识别的工具名，`tool_action` 是可识别的命令操作。按请求、角色和可用的 `item_id` 对照 `tool.started`、`tool.completed`、`tool.failed`、`tool.unconfirmed`。部分工具只上报结束事件，结果未确认时不能推断成功 |
-| 失败原因 | 仅 `tool.failed` 记录 `failure_reason`。例如 `tool_name=uv`、`tool_action=uv run python -m pytest`、`failure_reason=权限不足`。按 [rg 退出码约定](https://github.com/BurntSushi/ripgrep/blob/master/crates/core/flags/doc/template.rg.1)，仅对明确的单条 `rg`、退出码 1、汇总输出确认为空且无错误信息的事件标记「检索无匹配」。沿用 CLI 事件解析和命令词表，LangChain 回调无法获知子命令退出原因。保留原始失败事件，证据不足时写入「原因未识别」，旧记录不补写 |
+| 工具失败原因 | `tool.failed` 记录 `failure_reason`。例如 `tool_name=uv`、`tool_action=uv run python -m pytest`、`failure_reason=权限不足`。按 [rg 退出码约定](https://github.com/BurntSushi/ripgrep/blob/master/crates/core/flags/doc/template.rg.1)，仅对明确的单条 `rg`、退出码 1、汇总输出确认为空且无错误信息的事件标记「检索无匹配」。沿用 CLI 事件解析和命令词表，LangChain 回调无法获知子命令退出原因。保留原始失败事件，证据不足时写入「原因未识别」，旧记录不补写 |
+| Gemma 选材失败原因 | 仅 `material.read/diff/test/handoff` 且 `status=failed` 可携带选材专用的 `failure_reason`。写入和读取共用[固定词表](event_labels.py)。[宿主校验](../models/README.md#强制选材)提供原因，不读取模型或工具原文。选材失败不计作工具失败。旧事件不补写 |
 | 执行监测 | 在监测台事件日志中筛选 `execution.silent` 可查看静默告警。等级为 WARNING，`elapsed_ms` 为本段静默时长，每段只记录一次。进程仍在观察中。`stream.failed` 表示执行通道故障，`turn.failed` 表示本轮执行失败 |
 | 结果 | `execution.report` 是角色回执。`request.finished` 包含总耗时和[路由状态](../workflow/intent/README.md#结果与边界)。个别工具失败可能被后续操作解决，角色报告完成后仍需核对实际改动和测试 |
 | 原任务暂停与恢复 | `request.paused` 表示等待用户确认。`request.resumed` 使用原编号建立本次监测，不再重复 `request.started`。耗时按本次调用计算，日志不接收问题、答复或完整[任务快照](../workflow/README.md#原任务恢复) |

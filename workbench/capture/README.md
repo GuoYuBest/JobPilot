@@ -39,6 +39,10 @@
 
 ### 查看和纠正
 
+选材出错时，先在[开发日志](../logger/README.md)按请求核对 G/H 的固定失败类别。评测和关闭采集的请求只保留这类诊断与原有运行指标，不转换或保存样本消息。失败类别沿用宿主已有校验，LangChain 的模型回调无法判断答复编号是否属于本轮候选。中断、未确认或采集不完整的请求继续排除在审核之外。
+
+日常 A–I 的 `source.result.reason` 将模型身份无法核实（`model`）、明确达到长度上限（`truncated`）、空白答复（`empty`）、夹带工具调用或推理内容（`unexpected`）分开。只保留本来可采集的文本，不写工具参数或推理元数据。身份核对优先，无法核实的答复即使有原文也仅可查看或拒绝。实际返回的空白文本可纠正。旧 `response` 缺少细分证据，不能据此断定具体原因。
+
 在项目根目录运行。用返回的 `id` 替换示例编号。列表只给摘要，支持按阶段或状态筛选，D/E 联合调用记为 `de`。有失败、重读或返修线索的排在前面。列表的 `invalid_requests` 单列解析失败或关联冲突的请求数，未结束和正常排除的请求不计入。
 
 ```powershell
@@ -97,6 +101,8 @@ uv run --locked python -m workbench.capture.candidates show $id --messages
 按请求最近活动时间保留 1 至 365 天，每次开批清理到期请求，跳过本进程活动批次。跨进程按最后写入时间判断。关闭后没有定时清理。受信本机维护时，在无活动任务时使用 `with open_samples() as store`，按需调用 `store.prune(retention_days)` 或 `store.delete(alias(request_id))`。两者均返回删除的请求数。后者级联清除该请求全部批次和记录，活动写入无法恢复已删除批次。不会删除原任务、历史或开发日志。
 
 ## 复用与验证
+
+[选材失败](../../tests/test_material_selection.py)在评测排除、关闭采集时仍可按类别复盘，不保存样本消息。[事件](../../tests/test_llm_logger.py)只允许固定类别与匹配的失败事件，[时间线](../../tests/test_issue_timeline.py)不推测旧记录的原因。嵌套调用不得把未授权的输入和答复追加到外层决策。
 
 [纠正答复校验](candidate_answers.py)复用 [检索输出约束](../models/query_features.py)、[材料编号](../models/material_selection.py)、[重复键检测](../monitor/backend/json_body.py)和[历史模板及 XML 预算](../context/context_compression.py)。LangChain 消息已在采集时转换，审核直接保留原有角色及文本。通用 JSON 解析器可能补齐截断内容，不能替代实际阶段的严格校验。文档加载、HTML 转换、切分、检索、模型调用与回调都不能证明来源、人工验证或事务版本。复用 SampleStore 的 SQLite 连接与事务，写入前重新核对同一请求的原记录和审核历史，防止并发改判。
 
