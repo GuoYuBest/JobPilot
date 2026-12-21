@@ -78,6 +78,8 @@ print(router.route("请设计一个品牌 Logo").message)
 
 ### 项目经理分派
 
+共享的 [CodeLocation](execution_report.py) 沿用原校验顺序和限制，以 Pydantic 自定义错误区分 `location_range`（缺起始行或倒序）、`location_path`（仓库路径）、`location_symbol`（标识符）和 `location_interface`（空白或不可打印的接口说明）。普通字段错误仍按原路径报告，例如接口占位词先被 `Evidence` 拒绝。LangChain 回调无法区分校验器内的分支，诊断只读取错误类别和位置。无效定位导致整份回执停止，不删除或重排条目。
+
 需求分析、文档定稿和任务拆分的 Pydantic 校验失败时，入口和日志可展示首项脱敏诊断。复用 `ValidationError.errors` 和 Pydantic Core 的 `PydanticCustomError`，后者用于区分验收覆盖不足和条件重复，避免解析异常正文。模型调用、存储等环节的异常不推断为回执字段错误。无效回执仍在原任务停止，不重试、不改派。
 
 离线回归用 `uv run --locked pytest tests/test_development.py tests/test_dispatch_context.py tests/test_dispatch_monitor.py tests/test_reasoning_config.py workbench/tests/test_retriever.py -k "not swe and not evaluation"`。模拟角色绑定、档位与位置选择、契约模式隔离、监测中断和检索回退。

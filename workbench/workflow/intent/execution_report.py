@@ -5,6 +5,7 @@ from pathlib import PureWindowsPath
 from typing import Annotated, Any, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic_core import PydanticCustomError
 
 _REPORT_CONFIG = ConfigDict(
     extra="forbid", hide_input_in_errors=True, str_strip_whitespace=True, str_min_length=1
@@ -86,22 +87,22 @@ class CodeLocation(BaseModel):
     @model_validator(mode="after")
     def _validate_location(self) -> Self:
         if self.end_line is not None and (self.line is None or self.line > self.end_line):
-            raise ValueError("代码位置须从有效起始行开始且行号不能倒序")
+            raise PydanticCustomError("location_range", "代码位置须从有效起始行开始且行号不能倒序")
         if any(
             not re.fullmatch(r"\w[\w.-]*", part)
             or part.endswith(".")
             or PureWindowsPath(part).is_reserved()
             for part in self.path.split("/")
         ):
-            raise ValueError("代码位置须使用仓库相对路径")
+            raise PydanticCustomError("location_path", "代码位置须使用仓库相对路径")
         if not all(part.isidentifier() for part in self.symbol.split(".")):
-            raise ValueError("代码符号须为标识符或点分限定名")
+            raise PydanticCustomError("location_symbol", "代码符号须为标识符或点分限定名")
         if self.interface is not None and (
             not self.interface.isprintable()
             or not self.interface
             or self.interface.strip() != self.interface
         ):
-            raise ValueError("接口说明须为非空单行文本")
+            raise PydanticCustomError("location_interface", "接口说明须为非空单行文本")
         return self
 
 

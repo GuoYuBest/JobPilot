@@ -18,6 +18,8 @@ G 工具精简后，`material.reread`（源码）和 `material.diff_reread`（�
 
 仅 `agent.plan.failed` 可附带 `plan_issue`。复用 Pydantic 的首条校验错误和事件标签校验，`plan_issue.py` 仅放行固定阶段、已知字段路径和错误类别。数组下标从 0 开始，额外字段统一为“未知字段”。LangChain 回调只能观察模型调用，无法定位随后发生的业务校验失败。禁止记录输入、错误正文或自定义上下文。
 
+需求分析和文档定稿的顶层 `locations[N]` 可附四种定位错误类别，分别对应行号范围、相对路径、代码符号和单行接口。写入与读取共用同一白名单。旧记录中的 `value_error` 保留原义，不能还原具体原因。
+
 ## 查看一次调用
 
 在同一 `request_id` 内用 `agent_call_id` 区分同角色的多次调用。宿主每次生成 32 位小写十六进制编号，沿用 LangChain 监听器记录链与模型。链的 `run_id` 不覆盖外层回执校验，故[日志入口](llm_log.py)用 `ContextVar` 将同一请求、角色的调用事件关联到回执，忽略外部编号。分类、角色创建和流程进度不带此字段。旧事件缺号时保留原状。见[隔离测试](../../tests/test_llm_logger.py)。

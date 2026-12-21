@@ -11,6 +11,9 @@ _TYPES = frozenset(
     "literal_error enum int_type tuple_type too_short too_long greater_than_equal "
     "less_than_equal model_type value_error acceptance_coverage duplicate_condition invalid".split()
 )
+_LOCATION_TYPES = frozenset(
+    {"location_range", "location_path", "location_symbol", "location_interface"}
+)
 _INDEX = r"\[(?:0|[1-9][0-9]{0,2})\]"
 _FIELD = re.compile(
     r"整体|未知字段|verdict|goal|scope|questions|reverse|counterexample|conflict|feasibility|"
@@ -23,13 +26,21 @@ _FIELD = re.compile(
 )
 
 
+def _is_allowed_type(check: str, path: str, kind: str) -> bool:
+    return kind in _TYPES or (
+        kind in _LOCATION_TYPES
+        and check in ("需求分析", "文档定稿")
+        and re.fullmatch(rf"locations{_INDEX}", path) is not None
+    )
+
+
 def is_plan_issue(value: str) -> bool:
     parts = value.split(" · ")
     return (
         len(parts) == 3
         and parts[0] in get_args(PlanCheck.__value__)
         and _FIELD.fullmatch(parts[1]) is not None
-        and parts[2] in _TYPES
+        and _is_allowed_type(*parts)
     )
 
 
@@ -53,4 +64,6 @@ def plan_issue(check: PlanCheck, error: ValidationError) -> str:
         path = "未知字段"
     if not path and kind in ("acceptance_coverage", "duplicate_condition"):
         path = "acceptance"
-    return f"{check} · {path or '整体'} · {kind if kind in _TYPES else 'invalid'}"
+    if not _is_allowed_type(check, path, kind):
+        kind = "invalid"
+    return f"{check} · {path or '整体'} · {kind}"

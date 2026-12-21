@@ -164,6 +164,13 @@ def test_verified_locations_only_requested_in_feasibility() -> None:
     assert "可复用能力、可行性与缺口" in field and "本轮核实" in field
     assert "相对路径#完整标题" in field and "不为交接另查" in field
     assert "仓库相对路径和符号" in field and "按需附调用方、测试位置或行号" in field
+    assert "path 用 / 分隔，不带 ./、行号或锚点" in field
+    assert "symbol 只填标识符或点分限定名，不含括号、空格或测试描述" in field
+    assert "没有可核实的符号时省略该条" in field and "没有填 []" in field
+    assert "line、end_line 为正整数或 null，结束行不得早于起始行" in field
+    assert "单行时 end_line 填 null，未知行号两者填 null" in field
+    assert "interface 仅填无首尾空白的单行接口约束，未知填 null，不填空串或占位词" in field
+    assert "分派仅引用实际列出的序号" in field
     assert "定位去重，仅供核对" in field and "禁写命令、原文或猜测" in field
     for other in (before, after, TASK_BREAKDOWN_RULES, *ROLE_PROMPTS.values()):
         assert "仓库相对路径和符号" not in other

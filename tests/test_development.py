@@ -4696,6 +4696,14 @@ def test_resume_checks_settings_recursion_and_the_exact_question(
     assert cli.call_count == 1 and get_development_task(task.request_id) == task
 
 
+def _plan_with_location(**change: object) -> str:
+    locations = [
+        {**_LOCATION, "kind": "实现", "end_line": None},
+        {**_LOCATION, "kind": "调用", "line": 51, "end_line": 55, **change},
+    ]
+    return json.dumps({**_DOCUMENT, "locations": locations})
+
+
 @pytest.mark.parametrize(
     ("responses", "issue"),
     [
@@ -4723,6 +4731,23 @@ def test_resume_checks_settings_recursion_and_the_exact_question(
         (
             [json.dumps({**_DOCUMENT, "private-key\nrole": "private-value"})],
             "需求分析 · 未知字段 · extra_forbidden",
+        ),
+        ([_plan_with_location(end_line=50)], "需求分析 · locations[1] · location_range"),
+        (
+            [_plan_with_location(path=r"src\private-city.py")],
+            "需求分析 · locations[1] · location_path",
+        ),
+        (
+            [_plan_with_location(symbol="private_method()")],
+            "需求分析 · locations[1] · location_symbol",
+        ),
+        (
+            [_plan_with_location(interface="private-first\nsecond")],
+            "需求分析 · locations[1] · location_interface",
+        ),
+        (
+            [_plan_with_location(interface="TODO")],
+            "需求分析 · locations[1].interface · value_error",
         ),
         ([json.dumps({**_DOCUMENT, "feasibility": ""})], "文档定稿 · 整体 · value_error"),
         (
@@ -4787,7 +4812,8 @@ def test_invalid_workflow_never_starts_writes(
     assert failure.level == "ERROR" and failure.plan_issue == issue
     assert "plan_issue" not in failure.model_dump()
     raw = (tmp_path / "llm.jsonl").read_text("utf-8")
-    assert "private-" not in raw + result.message + update[2].model_dump_json()
+    public = raw + result.message + update[2].model_dump_json()
+    assert all(marker not in public for marker in ("private-", "private_method", "TODO"))
     if issue:
         assert failure.model_dump()["message"].endswith(issue) and issue in result.message
     else:
@@ -4820,9 +4846,24 @@ def test_plan_issues_exclude_unrelated_validation_errors(cli: Mock, tmp_path: Pa
     assert failure.plan_issue is None
 
 
-def test_plan_issues_require_a_known_label_and_event(tmp_path: Path) -> None:
-    issue = "需求分析 · acceptance[0].expected · missing"
-    forged = "需求分析 · private-field · missing"
+@pytest.mark.parametrize(
+    ("issue", "forged"),
+    [
+        ("需求分析 · acceptance[0].expected · missing", "需求分析 · private-field · missing"),
+        ("需求分析 · locations[1] · value_error", "任务拆分 · locations[1] · location_symbol"),
+        (
+            "文档定稿 · locations[1] · location_symbol",
+            "文档定稿 · locations[1].symbol · location_symbol",
+        ),
+        (
+            "需求分析 · locations[0] · location_path",
+            "需求分析 · single_delivery.dispatch.assignments[0].locations[0] · location_path",
+        ),
+    ],
+)
+def test_plan_issues_require_a_known_label_and_event(
+    tmp_path: Path, issue: str, forged: str
+) -> None:
     configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
     try:
         log_event("agent.plan.failed", "旧记录")
