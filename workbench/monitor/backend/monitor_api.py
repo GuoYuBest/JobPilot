@@ -22,6 +22,7 @@ from workbench.evaluation.question_bank import QuestionBank, read_question_bank
 from workbench.logger.llm_log import get_llm_log_directory
 
 from .assist_api import ASSIST_PATH, create_assist_router
+from .candidate_api import CANDIDATE_ROUTES, create_candidate_router
 from .event_feed import EventFeed
 from .gemma_api import GEMMA_PATH, GemmaDashboard, read_gemma_dashboard
 from .model_settings_api import MODEL_SETTINGS_PATH, create_model_settings_router
@@ -42,6 +43,15 @@ _HOST = re.compile(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", re.IGNORECASE)
 _STATIC_PATH = re.compile(r"/(?:index\.html|mark\.svg|assets/[\w.-]+\.(?:js|css|svg|woff2?))?")
 _POLL_SECONDS = 1.0
 _logger = logging.getLogger("uvicorn.monitor")
+_JSON_ROUTES = (
+    *CANDIDATE_ROUTES,
+    *QUIZ_ROUTES,
+    ASSIST_PATH,
+    GEMMA_PATH,
+    MODEL_SETTINGS_PATH,
+    SWE_PATH,
+    SWE_HISTORY_PATH,
+)
 
 
 async def _check_access(request: Request, call_next: RequestResponseEndpoint) -> Response:
@@ -51,13 +61,7 @@ async def _check_access(request: Request, call_next: RequestResponseEndpoint) ->
     fetch_site = request.headers.get("sec-fetch-site", "none")
     path = request.scope["path"]
     route = path.rstrip("/")
-    is_json_api = path in QUIZ_ROUTES or path in (
-        ASSIST_PATH,
-        GEMMA_PATH,
-        MODEL_SETTINGS_PATH,
-        SWE_PATH,
-        SWE_HISTORY_PATH,
-    )
+    is_json_api = path in _JSON_ROUTES
     if not is_json_api and route not in (
         "/api/events",
         "/api/stream",
@@ -135,7 +139,7 @@ def create_app(
     should_stop: Callable[[], bool] | None = None,
 ) -> FastAPI:
     """共享只读事件窗口，人工操作由可信开发入口处理。"""
-    include_tasks = log_directory is None
+    use_workspace = log_directory is None
     if log_directory is None:
         log_directory = get_llm_log_directory(get_development_settings().logging)
     static = static_directory or Path(__file__).resolve().parents[1] / "frontend" / "dist"
@@ -144,6 +148,7 @@ def create_app(
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     app.middleware("http")(_check_access)
     app.include_router(create_task_router())
+    app.include_router(create_candidate_router(enabled=use_workspace))
     app.include_router(create_assist_router())
     app.include_router(create_model_settings_router())
     app.include_router(create_quiz_router(directory))
@@ -162,14 +167,14 @@ def create_app(
     @app.get("/api/evaluation")
     def get_evaluation() -> EvaluationReport:
         try:
-            return evaluate_history(directory, include_tasks=include_tasks)
+            return evaluate_history(directory, include_tasks=use_workspace)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
             _logger.error("本地评测不可用 | type=%s", type(error).__name__)
             raise HTTPException(503, "无法核实评测数据，请检查本地日志与评测库。") from None
 
     # 注入独立日志的测试服务不能读到真实工作区的评测结果。
     reports = (
-        (Path(__file__).resolve().parents[3] if include_tasks else directory) / "output" / "tests"
+        (Path(__file__).resolve().parents[3] if use_workspace else directory) / "output" / "tests"
     )
 
     @app.get(SWE_PATH)

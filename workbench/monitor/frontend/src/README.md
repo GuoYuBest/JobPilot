@@ -1,5 +1,7 @@
 # 监测页面源码
 
+[训练样本](TrainingSamples.tsx)按需加载，复用设置的 A–I 名称和 useTaskRead 单次读取。左侧筛选本地摘要。[单条审核](SampleReview.tsx)以编号和版本隔离表单，原文仅作文本显示，不写浏览器存储。[候选客户端](candidate-api.ts)复用 JSON 请求与取消信号，补充响应结构、版本和审核回执校验。错误只用固定提示，413、422 可编辑，其余提交异常需重新读取。见[契约测试](candidate-api.test.ts)与[页面测试](training-samples.test.ts)。
+
 [辅助测试集对比](GemmaAssist.tsx)逐行显示测试集编号和名称。[前端校验](gemma-assist.ts)按[辅助报告契约](../../backend/assist_report.py)校验 `offline.assist`，检查卷别、组序、分母和用量。沿用只读刷新、完整编号选轮、`ratio`、`formatCount` 与 `duration`。旧响应没有辅助卷时仍能显示独立报告。选轮使用 React 本地状态，不发起模型请求。见[契约与组件测试](gemma-report.test.ts)。
 
 [三方对照](gemma-compare.ts)校验 `offline.compare` 及共同排除项，复用原有分组、分数和用量校验。对照卷单列尝试数，核算平均耗时时保留不计分项。三列按完整编号选轮、按组别对齐，[逐题表](GemmaCases.tsx)只对齐同范围同角色的结果，旧单路汇总不补明细。[模拟对照](gemma-demo.ts)复用分组和渲染路径，在内存生成两轮独立样例，不读取实测。Python LangChain 模型、文档、检索与耗时回调不参与前端展示。见[模拟数据测试](gemma-demo.test.ts)。

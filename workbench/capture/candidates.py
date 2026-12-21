@@ -2,19 +2,38 @@
 
 import argparse
 import json
-import re
 import sqlite3
 import sys
 from collections.abc import Iterator
 from dataclasses import asdict
-from typing import get_args
+from typing import Annotated, get_args
+
+from pydantic import Field, TypeAdapter
 
 from backend.config import get_development_settings
 
-from .candidate_review import Review, State, load_review, parse_action, source_version
+from .candidate_review import (
+    Action,
+    Review,
+    ReviewConflictError,
+    State,
+    load_review,
+    parse_action,
+    source_version,
+)
 from .candidate_sources import project_candidates
 from .decisions import Stage
 from .sample_store import ReviewSource, SampleStore, open_samples
+
+type CandidateId = Annotated[str, Field(pattern=r"^[a-f0-9]{32}\.[a-f0-9]{32}$")]
+
+
+class CandidateNotFoundError(LookupError):
+    """没有仍在保留期内且可审核的对应记录。"""
+
+
+class InvalidReviewError(ValueError):
+    """纠正或核验未满足原始决策的要求。"""
 
 
 def _reviews(snapshot: ReviewSource) -> Iterator[Review]:
@@ -25,53 +44,60 @@ def _reviews(snapshot: ReviewSource) -> Iterator[Review]:
             yield load_review(item, source, snapshot)
 
 
-def _list(store: SampleStore, days: int, args: argparse.Namespace) -> dict[str, object]:
+def list_candidates(*, stage: Stage | None = None, state: State | None = None) -> dict[str, object]:
+    days = get_development_settings().capture.retention_days
     rows = []
     skipped = 0
-    for snapshot in store.review_sources(days):
-        try:
-            selected = [
-                review.summary()
-                for review in _reviews(snapshot)
-                if (not args.state or args.state == review.state)
-                and (not args.stage or args.stage == review.item.candidate["stage"])
-            ]
-        except (ValueError, TypeError, KeyError, RecursionError):
-            skipped += 1
-            continue
-        rows.extend(selected)
+    with open_samples() as store:
+        for snapshot in store.review_sources(days):
+            try:
+                selected = [
+                    review.summary()
+                    for review in _reviews(snapshot)
+                    if (not state or state == review.state)
+                    and (not stage or stage == review.item.candidate["stage"])
+                ]
+            except (ValueError, TypeError, KeyError, RecursionError):
+                skipped += 1
+                continue
+            rows.extend(selected)
     rows.sort(key=lambda row: (not row["signals"], str(row["id"])))
     return {"count": len(rows), "invalid_requests": skipped, "items": rows}
 
 
-def _run(args: argparse.Namespace) -> dict[str, object]:
+def _save_review(
+    store: SampleStore, snapshot: ReviewSource, review: Review, action: Action, days: int
+) -> dict[str, object]:
+    try:
+        review.apply(action)
+    except ReviewConflictError:
+        raise
+    except ValueError as error:
+        raise InvalidReviewError from error
+    item = review.item
+    try:
+        store.append_review(
+            snapshot, item.run, item.decision, review.source, action.model_dump_json(), days
+        )
+    except ValueError as error:
+        raise ReviewConflictError("审核快照已变化") from error
+    return review.summary()
+
+
+def process_candidate(
+    candidate_id: CandidateId, *, action: Action | None = None, messages: bool = False
+) -> dict[str, object]:
+    """CLI 和本机页面共用同一快照与审核事务。纠正对话仅由 CLI 显式请求。"""
     days = get_development_settings().capture.retention_days
-    if args.action == "list":
-        with open_samples() as store:
-            return _list(store, days, args)
-    if not re.fullmatch(r"[a-f0-9]{32}\.[a-f0-9]{32}", args.id):
-        raise ValueError("候选编号无效")
-    action = None
-    if args.action != "show":
-        action = parse_action(args.action, sys.stdin.read().removeprefix("\ufeff"))
     with open_samples() as store:
-        for snapshot in store.review_sources(days, args.id.split(".")[0]):
+        for snapshot in store.review_sources(days, candidate_id.split(".")[0]):
             for review in _reviews(snapshot):
                 item = review.item
-                if item.key != args.id:
+                if item.key != candidate_id:
                     continue
                 if action is not None:
-                    review.apply(action)
-                    store.append_review(
-                        snapshot,
-                        item.run,
-                        item.decision,
-                        review.source,
-                        action.model_dump_json(),
-                        days,
-                    )
-                    return review.summary()
-                if args.messages:
+                    return _save_review(store, snapshot, review, action, days)
+                if messages:
                     return review.messages()
                 return {
                     **review.summary(),
@@ -81,7 +107,17 @@ def _run(args: argparse.Namespace) -> dict[str, object]:
                         for source, raw in snapshot.history.get(item.key, [])
                     ],
                 }
-    raise LookupError("无可审核候选")
+    raise CandidateNotFoundError("无可审核候选")
+
+
+def _run(args: argparse.Namespace) -> dict[str, object]:
+    if args.action == "list":
+        return list_candidates(state=args.state, stage=args.stage)
+    candidate_id = TypeAdapter(CandidateId).validate_python(args.id)
+    if args.action == "show":
+        return process_candidate(candidate_id, messages=args.messages)
+    action = parse_action(args.action, sys.stdin.read().removeprefix("\ufeff"))
+    return process_candidate(candidate_id, action=action)
 
 
 def main() -> None:

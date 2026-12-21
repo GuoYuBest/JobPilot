@@ -19,6 +19,10 @@ type _Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=
 type _Person = Annotated[_Text, Field(max_length=80)]
 
 
+class ReviewConflictError(ValueError):
+    """当前版本或审核状态不允许所请求的操作。"""
+
+
 class _Input(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
     version: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -53,8 +57,8 @@ class Rejection(_Input):
     reason: _Text
 
 
-type Action = Proposal | Verification | Rejection
-_ACTION = TypeAdapter(Annotated[Action, Field(discriminator="action")])
+type Action = Annotated[Proposal | Verification | Rejection, Field(discriminator="action")]
+_ACTION = TypeAdapter(Action)
 
 
 def parse_action(action: str, text: str) -> Action:
@@ -87,21 +91,21 @@ class Review:
 
     def apply(self, action: Action) -> None:
         if action.version != self.version:
-            raise ValueError("审核版本已变化")
+            raise ReviewConflictError("审核版本已变化")
         if isinstance(action, Rejection):
             if self.state == "rejected":
-                raise ValueError("已经拒绝")
+                raise ReviewConflictError("已经拒绝")
             self.state = "rejected"
         elif isinstance(action, Proposal):
             if self.state == "approved":
-                raise ValueError("已通过的答复须先撤销")
+                raise ReviewConflictError("已通过的答复须先撤销")
             validate_answer(self.item, action.answer)
             self.proposal = action
             self.verification = None
             self.state = "pending"
         else:
             if not self.proposal or self.state != "pending":
-                raise ValueError("没有待核验的纠正答复")
+                raise ReviewConflictError("没有待核验的纠正答复")
             if _identity(action.reviewer) == _identity(self.proposal.author):
                 raise ValueError("提案人与核验人须不同")
             self.verification = action

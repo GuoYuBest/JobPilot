@@ -5,7 +5,7 @@ import {
 } from 'lucide-react'
 
 type LivePage = {
-  view: 'todos' | 'assist' | 'monitor' | 'overview' | 'questions' | 'quiz' | 'swe' | 'gemma' | 'experiments' | 'compare' | 'settings'
+  view: 'todos' | 'assist' | 'monitor' | 'overview' | 'questions' | 'quiz' | 'swe' | 'gemma' | 'experiments' | 'compare' | 'settings' | 'datasets'
   href: string
   label: string
 }
@@ -72,7 +72,7 @@ const sections: Section[] = [
       planned('#knowledge', '知识库', '整理项目文档、开发规范和已验证的解决方案。'),
       planned('#rag', 'RAG 检索', '检索项目资料，查看召回片段、排序结果和原文出处。'),
       planned('#cases', '经验库', '归档已验证的纠错案例，按问题原因和解决方法检索。'),
-      planned('#datasets', '训练数据集', '整理正反例，追溯样本来源，区分训练集和独立评测集。'),
+      { href: '#datasets', view: 'datasets', label: '训练样本' },
       planned('#training', '模型训练', '记录本地模型的微调任务、数据集版本和评测结果。'),
     ],
   },

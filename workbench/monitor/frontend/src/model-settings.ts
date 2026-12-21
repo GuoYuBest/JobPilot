@@ -3,6 +3,17 @@ import { isObject } from './workflow.ts'
 
 export const stageKeys = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'] as const
 export type StageKey = typeof stageKeys[number]
+export const stages: Record<StageKey, [string, string]> = {
+  a: ['需求语义检索', '从需求中提取并扩展检索词'],
+  b: ['代码精准定位', '定位目标函数、类或接口'],
+  c: ['搜索结果精简', '筛选较长的多文件搜索结果'],
+  d: ['关联代码选取', '选取调用方、依赖和相关测试'],
+  e: ['多角色选材', '按各角色的职责选择代码证据'],
+  f: ['交接补全', '从候选中补选交接遗漏的证据'],
+  g: ['工具结果精简', '精简补读、差异和成功测试回执'],
+  h: ['角色交接压缩', '精简角色间传递的技术说明'],
+  i: ['历史上下文压缩', '为可追溯的历史对话生成摘要'],
+}
 type GemmaStages = Record<StageKey, boolean>
 
 export type ModelChoice = {

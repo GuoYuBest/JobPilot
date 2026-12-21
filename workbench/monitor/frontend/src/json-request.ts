@@ -7,6 +7,7 @@ export function validText(value: unknown, max: number): value is string {
 export async function request<T>(
   path: string, validate: (data: unknown, status: number) => data is T, signal: AbortSignal, body?: unknown,
   unavailable = body === undefined ? '读取失败，请检查本机服务。' : '操作结果未知，请刷新核对后再操作。',
+  rejected?: (status: number) => Error,
 ): Promise<T> {
   const write = body !== undefined
   let response: Response
@@ -16,11 +17,12 @@ export async function request<T>(
       signal, mode: 'same-origin', cache: 'no-store', redirect: 'error', method: write ? 'POST' : 'GET',
       ...write && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
     })
-    data = await response.json()
+    if (response.ok || !rejected) data = await response.json()
   } catch {
     throw new Error(unavailable)
   }
   if (!response.ok) {
+    if (rejected) throw rejected(response.status)
     if (isObject(data) && validText(data.detail, 256)) throw new Error(data.detail)
     throw new Error(unavailable)
   }

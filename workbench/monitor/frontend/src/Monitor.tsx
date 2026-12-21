@@ -33,6 +33,9 @@ import { useTaskRead } from './use-task-read'
 import type { Workflow } from './workflow'
 import mark from '../mark.svg'
 
+const TrainingSamples = lazy(() => import('./TrainingSamples').catch(() => ({
+  default: () => <main role="alert">训练样本页面加载失败，请刷新浏览器。</main>,
+})))
 const ModelSettings = lazy(() => import('./ModelSettings').catch(() => ({
   default: () => <main role="alert">系统设置加载失败，请刷新浏览器。</main>,
 })))
@@ -298,6 +301,11 @@ export function Monitor() {
       <SectionNavigation page={page} monitorHref={monitorHref} />
       {view === 'planned' && <PlannedPanel page={page} monitorHref={monitorHref} />}
       {view === 'todos' && <TodoList />}
+      {view === 'datasets' && (
+        <Suspense fallback={<main role="status">正在加载训练样本…</main>}>
+          <TrainingSamples />
+        </Suspense>
+      )}
       {view === 'settings' && (
         <Suspense fallback={<main className="model-settings" role="status">正在加载系统设置…</main>}>
           <ModelSettings onSaved={setModelVersion} />

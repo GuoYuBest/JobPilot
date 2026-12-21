@@ -1,10 +1,21 @@
 # 本地监控 API
 
-`capture.failed` 沿用监测事件白名单，只展示固定告警。监测接口不读取[独立样本库](../../capture/README.md)。
+`capture.failed` 沿用监测事件白名单，只展示固定告警。事件与评测接口不读取[独立样本库](../../capture/README.md)。
 
-[材料精简](../../models/README.md#强制选材)的 `material.*` 事件复用现有 MonitorEvent 数值字段与固定消息白名单。模型调用有耗时，文本计量有前后估算值。另有 `material.reread` 和 `material.diff_reread` 标记源码或差异精简后的同参同文重查，用原精简签收的角色调用编号和工具序号关联，附完整回执估算量，不计入模型调用或 C 搜索重查。详见[开发日志](../../logger/README.md)。不向页面传输候选和结果正文。
+[材料精简](../../models/README.md#强制选材)的 `material.*` 事件复用现有 MonitorEvent 数值字段与固定消息白名单。模型调用有耗时，文本计量有前后估算值。另有 `material.reread` 和 `material.diff_reread` 标记源码或差异精简后的同参同文重查，用原精简签收的角色调用编号和工具序号关联，附完整回执估算量，不计入模型调用或 C 搜索重查。详见[开发日志](../../logger/README.md)。事件不向页面传输候选和结果正文。
 
 仅 `codex.requested` 和 `gemma.requested` 可附带 [model 和 model_source](../../logger/event_labels.py)。`requested` 表示明确下发的型号，`configured` 表示 Codex 本机配置预期。两者均不能证明服务端最终执行版本。历史记录缺少字段、型号不可信或来源不匹配时省略字段对并保留事件。两种后端共用 `turn.started`、`turn.completed` 和 `turn.failed`。
+
+## 训练样本
+
+[审核接口](candidate_api.py)复用本机同源门禁、禁缓存响应、严格 JSON 请求体与线程池。注入独立日志目录时禁用。与 [CLI](../../capture/candidates.py) 共用 list_candidates、process_candidate、审核校验和写入前的来源及版本比对。LangChain 的模型和工具回调不负责任务来源、独立审核或 SQLite 事务，无需调用模型。
+
+- `GET /api/candidates` 同 CLI list，返回摘要、数量和无效请求计数。无查询参数。
+- `POST /api/candidates/detail` 仅收 id，最多 1 KiB。同 CLI show，仅此接口返回单条原文与历史。
+- `POST /api/candidates/review` 最多 1 MiB。提交 id、action 和[对应 CLI 字段](../../capture/README.md#训练候选审核)，包括当前 version，均在同一 JSON 对象。只返回已更新的摘要。
+- 正常均返回 200。404 无有效候选，409 版本或状态冲突，413 超限，422 审核资料无效，503 服务不可用或读写未确认。错误只返回固定 detail。参见[隔离联测](../../../tests/test_candidate_api.py)。
+
+## 事件与任务
 
 服务在[监测入口](../README.md)启动，仅供本机同源浏览器访问[开发日志](../../logger/README.md)、[前端构建产物](../frontend/README.md)和原任务。事件接口只读。人工决定交给[可信开发入口](../../workflow/README.md#原任务恢复)校验及调度，页面不能直接访问 CLI、模型、工具或数据库。
 
