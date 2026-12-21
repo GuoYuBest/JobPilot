@@ -1,5 +1,7 @@
 # 监测页面源码
 
+[返修历史测试数据](task-fixtures.ts)用标准 `structuredClone` 复制计划。浅拷贝会让测试修改共享任务和依赖，导致同一进程中的后续用例读取到错误状态。[流程回归](execution-flow.test.ts)核对各次调用与原计划相互独立。该测试数据不进入产品运行流程。
+
 [RAG 定位对比](RagComparison.tsx)复用 Gemma 对照样式、`ratio`、`duration`、`formatCount`，用独立的 `useTaskRead` 和同源 `request` 读取 `GET /api/rag/comparison`。[对比契约](rag-comparison.ts)复用 `count`、`isObject` 和 `isGemmaModel`，仅同模型、同样本组且后端配对摘要一致的轮次进入对照列。LangChain 的提示、文档加载与解析切分、检索、模型和回调接口均不参与浏览器的历史汇总展示。Gemma 历史检索报告没有这组提示送达及配对摘要，故分开校验。见[切换和失败隔离回归](rag-comparison.test.ts)。
 
 [知识接口](knowledge-api.ts)用现有来源映射识别 `procedure`，供[知识库与试搜](KnowledgePanel.tsx)展示「自动提炼」及来源筛选。分类和验证依据由后端提供，页面不根据标题或关键词推断。见[知识回归](knowledge.test.ts)。

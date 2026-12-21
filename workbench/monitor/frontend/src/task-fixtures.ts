@@ -65,7 +65,7 @@ export const plan: TaskView = {
 // 首测退回，复测通过后才第一次审查。审查再次退回，第二轮修复后通过。
 export function repairHistory() {
   const task: TaskView = {
-    ...plan, revision: 26, phase: 'delivery', status: 'completed', completed_ids: [2, 1],
+    ...structuredClone(plan), revision: 26, phase: 'delivery', status: 'completed', completed_ids: [2, 1],
     task_id: null, repair_rounds: 2, question: null, actions: [], decision_token: null,
     defect_batches: [
       { test_id: 1, target_ids: [2], pending_ids: [] },

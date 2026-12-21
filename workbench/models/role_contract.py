@@ -17,6 +17,8 @@ from workbench.workflow.intent.work_plan import (
     RequirementAnalysis,
 )
 
+from .codex_workspace import in_evaluation
+
 REPORT_FINISH = (
     "不单独播报计划或进度。工具返回后证据齐全且无待办，或须停止时，"
     "直接返回一份完整 JSON，简述逐项依据和未完成项，勿重复查询。"
@@ -87,6 +89,22 @@ def _tool_rules(
             "遵守原超时、取消和监测中断的停止条件。"
         )
     if os.name == "nt" and can_write and not warm and current_evidence() is None:
+        if (
+            not fork
+            and not in_evaluation()
+            and (
+                (role is Role.FRONTEND_DEVELOPER and phase in ("task", "repair"))
+                or (role is Role.TEST_ENGINEER and phase in ("task", "test"))
+            )
+        ):
+            instructions += (
+                "涉及监测台前端时仅在授权范围内验证。Windows 沙箱管道受限时，"
+                "在 workbench/monitor/frontend 用 node --experimental-strip-types --test "
+                "--test-isolation=none src/*.test.ts 做单进程全量，限定用例时不可扩跑。"
+                "用 node node_modules/typescript/bin/tsc --noEmit 查类型。"
+                "分别核对退出码、用例数和失败数。单进程不替代交付隔离测试或 Vite 构建，"
+                "必要检查遇 EPERM 报 blocked，勿提权或重试。混合任务先做前端再取后端最终证据。"
+            )
         if not can_verify_python and role is not Role.FRONTEND_DEVELOPER:
             instructions += (
                 "优先用 uv run --locked --no-cache 配合 python -m pytest "

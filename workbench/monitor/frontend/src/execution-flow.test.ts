@@ -168,6 +168,18 @@ test('已保存的旧调用不被滞后流程点亮，实时节点跨签收保�
   assert.equal(executionFlow(ended, workflow, task).stages.find(s => s.id === flow.current?.id)?.state, 'success')
 })
 
+test('修改返修任务、依赖和定位时不影响原计划或另一份返修记录', () => {
+  const original = structuredClone(plan)
+  const first = repairHistory().task
+  const second = repairHistory().task
+  first.tasks.push({ ...first.tasks[1], id: 3 })
+  first.tasks[0].dependsOn.push(3)
+  first.dispatch!.assignments[0].locations.push(2)
+  assert.deepEqual(plan, original)
+  assert.deepEqual(second.tasks, original.tasks)
+  assert.deepEqual(second.dispatch, original.dispatch)
+})
+
 test('同角色多任务首测与首次开发分别按原编号判断，不能把第一次执行标成复测', () => {
   const { task } = repairHistory()
   task.tasks.push({ ...task.tasks[0], id: 3 }, { ...task.tasks[1], id: 4 })

@@ -1,5 +1,9 @@
 """检查角色提示中的自检边界与交接证据要求。"""
 
+from types import SimpleNamespace
+
+import pytest
+
 from workbench.agents.prompts.project_manager import REQUIREMENT_RULES
 from workbench.agents.prompts.shared_rules import (
     CODE_QUALITY_RULES,
@@ -93,6 +97,48 @@ def test_verified_workbench_rules_only_reduce_repeated_shared_instructions() -> 
         ):
             assert role_instructions(role, phase, workbench_rules=other) == original
         assert role_instructions(role, None, workbench_rules=rules) == role_instructions(role, None)
+
+
+@pytest.mark.parametrize(
+    "restriction", [None, "posix", "read_only", "warm", "fork", "evaluation", "exclusive"]
+)
+def test_windows_frontend_checks_require_an_authorized_stage(
+    monkeypatch: pytest.MonkeyPatch, restriction: str | None
+) -> None:
+    from workbench.models import role_contract
+
+    platform = "posix" if restriction == "posix" else "nt"
+    monkeypatch.setattr(role_contract, "os", SimpleNamespace(name=platform))
+    monkeypatch.setattr(role_contract, "in_evaluation", lambda: restriction == "evaluation")
+    evidence = object() if restriction == "exclusive" else None
+    monkeypatch.setattr(role_contract, "current_evidence", lambda: evidence)
+    for role, phase, is_eligible in (
+        (Role.FRONTEND_DEVELOPER, "task", True),
+        (Role.FRONTEND_DEVELOPER, "repair", True),
+        (Role.TEST_ENGINEER, "task", True),
+        (Role.TEST_ENGINEER, "test", True),
+        (Role.FRONTEND_DEVELOPER, "test", False),
+        (Role.FRONTEND_DEVELOPER, None, False),
+        (Role.TEST_ENGINEER, "repair", False),
+        (Role.BACKEND_DEVELOPER, "task", False),
+        (Role.PROJECT_MANAGER, "document", False),
+        (Role.CODE_REVIEWER, "review", False),
+    ):
+        rules, _ = role_contract.build_role_contract(
+            role,
+            phase,
+            can_write=restriction != "read_only",
+            standard_tools=True,
+            fork=restriction == "fork",
+            warm=restriction == "warm",
+            single_development=True,
+        )
+        is_expected = is_eligible and restriction is None
+        assert rules.count("--test-isolation=none") == int(is_expected), (role, phase)
+        if is_expected:
+            assert "仅在授权范围内" in rules and "tsc --noEmit" in rules
+            assert "不替代交付隔离测试或 Vite 构建" in rules
+            assert "EPERM 报 blocked" in rules
 
 
 def test_role_instructions_fit_actual_inputs_and_permissions() -> None:
