@@ -6,9 +6,12 @@ import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 from time import time
+
+from .candidate_records import SourceRun
 
 _lock = Lock()
 _connection: sqlite3.Connection | None = None
@@ -84,27 +87,62 @@ def _check_id(value: str) -> None:
         raise ValueError("样本编号无效")
 
 
+def _cutoff(retention_days: int) -> float:
+    if type(retention_days) is not int or not 1 <= retention_days <= 365:
+        raise ValueError("样本保留天数无效")
+    return time() - retention_days * 86400
+
+
+@dataclass(frozen=True, repr=False)
+class ReviewSource:
+    runs: list[SourceRun]
+    history: dict[str, list[tuple[str, str]]]
+
+
+def _load_source(db: sqlite3.Connection, alias: str) -> ReviewSource:
+    runs = []
+    history: dict[str, list[tuple[str, str]]] = {}
+    has_reviews = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reviews'"
+    ).fetchone()
+    for run, resume, metadata, outcome in db.execute(
+        "SELECT run, resume, metadata, outcome FROM runs WHERE alias=? ORDER BY started_at, rowid",
+        (alias,),
+    ):
+        _check_id(run)
+        if resume not in (0, 1):
+            raise ValueError("恢复标志无效")
+        records = db.execute("SELECT record FROM records WHERE run=? ORDER BY id", (run,))
+        runs.append(
+            SourceRun(run, alias, bool(resume), metadata, outcome, tuple(r[0] for r in records))
+        )
+        if has_reviews:
+            for decision, source, action in db.execute(
+                "SELECT decision, source, action FROM reviews WHERE run=? ORDER BY id", (run,)
+            ):
+                history.setdefault(f"{run}.{decision}", []).append((source, action))
+    return ReviewSource(runs, history)
+
+
 class SampleStore:
     def __init__(self) -> None:
         self._active: dict[str, str] = {}
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    def _transaction(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
         # 调用方持锁到提交后再更新活动批次，避免回滚时两者不一致。
         if self not in _users or _connection is None:
             raise RuntimeError("样本库未打开")
         with _connection as db:
-            db.execute("BEGIN IMMEDIATE")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
 
     @staticmethod
     def _prune(db: sqlite3.Connection, retention_days: int) -> int:
-        if type(retention_days) is not int or not 1 <= retention_days <= 365:
-            raise ValueError("样本保留天数无效")
         active = {alias for user in _users for alias in user._active.values()}
         expired = db.execute(
             "SELECT alias FROM runs GROUP BY alias HAVING MAX(updated_at) <= ?",
-            (time() - retention_days * 86400,),
+            (_cutoff(retention_days),),
         )
         targets = [(alias,) for (alias,) in expired if alias not in active]
         db.executemany("DELETE FROM runs WHERE alias = ?", targets)
@@ -175,3 +213,59 @@ class SampleStore:
         """手动清理到期的非活动请求，返回删除的请求数。"""
         with _lock, self._transaction() as db:
             return self._prune(db, retention_days)
+
+    def review_sources(self, retention_days: int, run: str | None = None) -> Iterator[ReviewSource]:
+        """按请求取一致快照。解析、审核和输出在锁外完成。"""
+        with _lock, self._transaction(write=False) as db:
+            if run is not None:
+                _check_id(run)
+                aliases = db.execute("SELECT alias FROM runs WHERE run=?", (run,)).fetchall()
+            else:
+                aliases = db.execute("SELECT DISTINCT alias FROM runs").fetchall()
+        for (alias,) in aliases:
+            with _lock, self._transaction(write=False) as db:
+                _check_id(alias)
+                if not self._current(db, alias, retention_days):
+                    continue
+                snapshot = _load_source(db, alias)
+            yield snapshot
+
+    @staticmethod
+    def _current(db: sqlite3.Connection, alias: str, retention_days: int) -> bool:
+        return bool(
+            db.execute(
+                "SELECT 1 FROM runs WHERE alias=? GROUP BY alias "
+                "HAVING MAX(updated_at)>? AND COUNT(outcome)=COUNT(*)",
+                (alias, _cutoff(retention_days)),
+            ).fetchone()
+        )
+
+    def append_review(
+        self,
+        snapshot: ReviewSource,
+        run: str,
+        decision: str,
+        source: str,
+        action: str,
+        retention_days: int,
+    ) -> None:
+        """写入前在同一事务内重查所有批次和审核，防止恢复或并发改判。"""
+        _check_id(decision)
+        if not any(batch.run == run for batch in snapshot.runs):
+            raise ValueError("审核批次不符")
+        alias = snapshot.runs[0].alias
+        with _lock, self._transaction() as db:
+            if not self._current(db, alias, retention_days) or _load_source(db, alias) != snapshot:
+                raise ValueError("审核资料已变化")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS reviews (
+                    id INTEGER PRIMARY KEY,
+                    run TEXT NOT NULL REFERENCES runs(run) ON DELETE CASCADE,
+                    decision TEXT NOT NULL, source TEXT NOT NULL, action TEXT NOT NULL
+                ) STRICT
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS reviews_by_run ON reviews(run)")
+            db.execute(
+                "INSERT INTO reviews(run, decision, source, action) VALUES(?,?,?,?)",
+                (run, decision, source, action),
+            )

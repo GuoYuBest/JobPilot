@@ -289,6 +289,22 @@ def _validate_picks(picks: tuple[int, ...], allowed: Container[int]) -> None:
         raise ValueError
 
 
+def _selection_schema(size: int) -> dict[str, object]:
+    schema = _PICKS.json_schema()
+    schema["items"]["maximum"] = size
+    schema["uniqueItems"] = True
+    return schema
+
+
+def _role_schema(allowed: list[int]) -> dict[str, object]:
+    schema = _RoleExtras.model_json_schema()
+    for field in schema["properties"].values():
+        field["items"]["enum"] = allowed
+        field["maxItems"] = min(field["maxItems"], len(allowed))
+        field["uniqueItems"] = True
+    return schema
+
+
 def _select(
     prompt: ChatPromptTemplate,
     text: str,
@@ -297,10 +313,7 @@ def _select(
 ) -> tuple[int, ...]:
     rows = [{"id": i, "symbol": symbol} for i, symbol in enumerate(candidates, 1)]
     data = json.dumps({"task": text, "candidates": rows}, ensure_ascii=False)
-    schema = _PICKS.json_schema()
-    schema["items"]["maximum"] = len(rows)
-    schema["uniqueItems"] = True
-    content = _invoke_gemma(prompt, data, schema, record_tokens)
+    content = _invoke_gemma(prompt, data, _selection_schema(len(rows)), record_tokens)
     decisions.check("schema")
     picks = _PICKS.validate_json(content, strict=True)
     _validate_picks(picks, range(1, len(rows) + 1))
@@ -385,11 +398,7 @@ def select_role_cards(
     data = json.dumps(
         {"task": task, "provided": provided, "candidates": candidates}, ensure_ascii=False
     )
-    schema = _RoleExtras.model_json_schema()
-    for field in schema["properties"].values():
-        field["items"]["enum"] = allowed
-        field["maxItems"] = min(field["maxItems"], len(allowed))
-        field["uniqueItems"] = True
+    schema = _role_schema(allowed)
     with measure_attempt("locate", record_tokens) as record:
         try:
             with decisions.decision(

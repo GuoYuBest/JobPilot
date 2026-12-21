@@ -18,7 +18,7 @@
 | [evaluation/](evaluation/README.md) | 评测系统。管理评测数据、运行和判分，比较代码检索质量、任务通过率、耗时与 Token 用量。 |
 | [config/](config/README.md) | 工作台配置。说明模型、检索、工具、监测及日志的配置来源和校验入口。 |
 | [logger/](logger/README.md) | 开发日志。按请求关联角色、模型与工具事件，记录结果类别、耗时和脱敏异常。 |
-| [capture/](capture/README.md) | 默认开启的本机 Gemma 决策采集，关联补读、回执和返修，保留待核验的原文样本。 |
+| [capture/](capture/README.md) | 默认开启的本机 Gemma 决策采集，关联补读、回执和返修，保留原文并支持逐条纠正和独立核验。 |
 | [tests/](tests/README.md) | 工作台测试。存放检索和模型等模块的离线测试。流程、日志和监测等回归见[项目测试](../tests/README.md)。 |
 | [docs/](docs/README.md) | 工作台文档。存放跨模块设计、接口约定与迁移说明。 |
 
