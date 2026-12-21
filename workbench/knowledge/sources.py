@@ -27,6 +27,9 @@ ROOT = Path(__file__).resolve().parents[2]
 _GUIDE = Path(__file__).with_name("lessons.md")
 # 逐条固定经复核的规范化内容，工作树的文档变更不能自行扩充引用范围。
 _REVIEWED = {
+    "同一开发项多次退回时过早收录修复经验": (
+        "dac5209bcb5e8c9318cc19fe835e4bc95ee83a3b3e692b313c3042aa1f70ff04"
+    ),
     "浏览器连接占满，列表读取超时": (
         "f15f116b8d70487e4a8c38e754730ae7940fe58c8d04f7d7a33f23dfeb0a6ffa"
     ),
