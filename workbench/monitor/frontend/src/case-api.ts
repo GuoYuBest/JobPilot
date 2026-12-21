@@ -3,12 +3,10 @@ import { isRequestId } from './request-link.ts'
 import { count } from './swe-cache.ts'
 import { isObject } from './workflow.ts'
 
-export const caseStates = {
-  pending: '待分析', observing: '观察中', review: '待核验', ready: '可取用', dismissed: '已忽略',
-}
+const caseStates = ['pending', 'observing', 'review', 'ready', 'dismissed'] as const
 export type CaseSummary = {
   id: string; version: string; request_id: string; origin: 'workbench' | 'desktop'
-  time: string; title: string; stage: string; status: keyof typeof caseStates
+  time: string; title: string; stage: string; status: typeof caseStates[number]
   rag: boolean; gemma: boolean; event_count: number
 }
 export type CaseDraft = {
@@ -28,11 +26,6 @@ export type CaseDetail = CaseSummary & {
   rag_document: string | null; training_json: string | null
 }
 type CaseList = { items: CaseSummary[]; invalid: number }
-export type CaseAction =
-  | { action: 'save'; draft: CaseDraft }
-  | { action: 'approve'; reviewer: string; verification: string; independent: true; real_task: true }
-  | { action: 'dismiss'; reviewer: string; verification: string }
-
 const text = (v: unknown) => typeof v === 'string' && !!v.trim()
 const date = (v: unknown) => typeof v === 'string' && /^\d{4}-\d\d-\d\dT/.test(v) && Number.isFinite(Date.parse(v))
 const nullable = (v: unknown) => v === null || text(v)
@@ -44,7 +37,7 @@ function isSummary(v: unknown): v is CaseSummary {
     && typeof v.version === 'string' && /^[a-f0-9]{64}$/.test(v.version)
     && typeof v.request_id === 'string' && isRequestId(v.request_id)
     && (v.origin === 'workbench' || v.origin === 'desktop') && date(v.time) && text(v.title) && text(v.stage)
-    && typeof v.status === 'string' && Object.hasOwn(caseStates, v.status)
+    && typeof v.status === 'string' && caseStates.some(status => status === v.status)
     && typeof v.rag === 'boolean' && typeof v.gemma === 'boolean' && count(v.event_count)
 }
 
@@ -108,25 +101,4 @@ export function loadCase(row: CaseSummary, signal: AbortSignal): Promise<CaseDet
     && v.title === row.title && v.stage === row.stage && v.time === row.time && v.event_count === row.event_count
     && v.rag === row.rag && v.gemma === row.gemma,
   signal, { id: row.id }, unavailable, readError)
-}
-
-export class CaseInputError extends Error {}
-
-function reviewError(status: number) {
-  if (status === 413 || status === 422) return new CaseInputError('请核对字段长度、敏感内容、样本资格与核验人。')
-  if (status === 400 || status === 409) return new Error('案例或审核条件已变化，请刷新核对。')
-  return new Error('审核结果未知，请刷新核对后再操作。')
-}
-
-export function reviewCase(row: CaseDetail, action: CaseAction, signal: AbortSignal): Promise<CaseDetail> {
-  const { id, version } = row
-  return request('/api/cases/review', (v, status): v is CaseDetail => {
-    if (status !== 200 || !isDetail(v, row) || v.version === version) return false
-    const draft = action.action === 'save' ? action.draft : row.draft
-    if (draft === null ? v.draft !== null
-      : (Object.keys(draft) as (keyof CaseDraft)[]).some(key => v.draft?.[key] !== draft[key])) return false
-    if (action.action === 'save') return v.status === (action.draft.rag || action.draft.sample_id ? 'review' : 'observing')
-    return v.status === (action.action === 'approve' ? 'ready' : 'dismissed')
-      && v.reviewer === action.reviewer && v.verification === action.verification
-  }, signal, { id, version, ...action }, undefined, reviewError)
 }

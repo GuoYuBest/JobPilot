@@ -5,7 +5,7 @@
   padding: 26px clamp(24px, 4vw, 68px);
   gap: 18px;
 }
-.error-cases p, .case-note {
+.error-cases p {
   color: var(--sub);
   margin: 4px 0 0;
   font-size: 13px;
@@ -25,7 +25,7 @@
 }
 .error-cases a:hover { text-decoration: underline; }
 .error-cases :disabled { cursor: default; opacity: .6; }
-.case-heading, .case-toolbar, .case-toolbar > div, .case-note, .case-actions, .case-search {
+.case-heading, .case-toolbar, .case-search {
   display: flex;
   gap: 10px;
   align-items: center;
@@ -42,29 +42,14 @@
   border-radius: 13px;
   box-shadow: var(--shadow);
 }
-.case-board:has(.case-detail), .case-board:has(.case-list button:nth-child(5)) { flex: 1; max-height: none; }
+.case-board:has(.case-trace li:nth-child(6)), .case-board:has(.case-list button:nth-child(5)) { flex: 1; max-height: none; }
 .case-toolbar {
   padding: 0 22px;
   border-bottom: 1px solid var(--line);
   flex-wrap: wrap;
   row-gap: 0;
 }
-.case-toolbar > div { gap: 20px; margin-right: auto; }
-.case-toolbar button {
-  padding: 19px 0 17px;
-  border-bottom: 2px solid transparent;
-  font-weight: 600;
-  color: var(--sub);
-}
-.case-toolbar button span {
-  padding: 1px 6px;
-  font-size: 12px;
-  border-radius: 6px;
-  background: var(--hover);
-}
-.case-toolbar button[aria-pressed=true] { border-color: var(--primary); }
-.case-toolbar button[aria-pressed=true], .case-toolbar button:hover { color: var(--primary); }
-.case-toolbar button[aria-pressed=true] span { background: var(--accent); }
+.case-toolbar > strong { margin-right: auto; }
 .case-search {
   gap: 7px;
   border: 1px solid var(--border);
@@ -93,25 +78,12 @@
   padding: 18px 20px;
   border-bottom: 1px solid var(--line);
 }
-.case-list button:hover, .case-actions button:hover { background: var(--soft); }
+.case-list button:hover { background: var(--soft); }
 .case-list button[aria-pressed=true] {
   box-shadow: inset 3px 0 var(--primary);
   background: var(--selected);
 }
 .error-cases small, .error-cases time { font-size: 12px; color: var(--sub); }
-.case-status {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--sub);
-  background: var(--hover);
-  border-radius: 6px;
-  padding: 2px 8px;
-  white-space: nowrap;
-}
-.case-status.pending { background: var(--amber-bg); color: var(--amber); }
-.case-status.observing { background: var(--blue-bg); color: var(--blue); }
-.case-status.review, .case-illustration { background: var(--accent); color: var(--primary); }
-.case-status.ready { background: var(--green-bg); color: var(--green); }
 .case-preview {
   display: flex;
   flex: 1;
@@ -123,6 +95,8 @@
   padding: 34px;
 }
 .case-illustration {
+  background: var(--accent);
+  color: var(--primary);
   display: grid;
   place-items: center;
   width: 62px;
@@ -131,24 +105,16 @@
   margin-bottom: 10px;
 }
 .case-preview button { margin-top: 10px; }
-.case-note {
-  padding: 12px 20px;
-  background: var(--soft);
-  border-top: 1px solid var(--line);
-  font-size: 12px;
-  margin: 0;
-}
-.case-note svg { color: var(--green); }
 .case-detail { padding: 22px 26px 26px; }
 .case-detail details { font-size: 13px; color: var(--sub); margin: 8px 0; }
 .case-detail summary { cursor: pointer; }
-.case-detail section, .case-detail fieldset {
+.case-trace {
   margin: 18px 0 0;
   padding: 18px 0 0;
   border: 0;
   border-top: 1px solid var(--line);
 }
-.case-trace ol { margin: 10px 0 0; padding: 0; max-height: 255px; overflow: auto; }
+.case-trace ol { margin: 10px 0 0; padding: 0; }
 .case-trace li {
   display: grid;
   grid-template-columns: 110px minmax(0, 1fr);
@@ -167,40 +133,12 @@
   font-size: 13px;
   border-radius: 8px;
 }
-.case-fields div { display: contents; }
 .case-fields dt { color: var(--sub); }
-.case-detail fieldset { min-width: 0; display: grid; gap: 12px; }
-.case-detail fieldset > p { margin: 0; }
-.case-detail fieldset h3 { margin-top: 4px; }
-.case-actions button, .case-primary, .case-danger {
-  justify-self: start;
+.case-primary {
   border-radius: 7px;
   padding: 7px 14px;
   font-weight: 600;
+  background: #6151da;
+  color: white;
 }
-.case-actions button[aria-pressed=true] { background: var(--accent); color: var(--primary); }
-.case-primary { background: #6151da; color: white; }
-.case-danger { background: #bf3446; color: white; }
-.case-primary:enabled:hover, .case-danger:enabled:hover { filter: brightness(1.1); }
-.case-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 18px; }
-.case-grid small { margin-left: 7px; }
-.case-detail input[type=checkbox] { accent-color: var(--primary); vertical-align: middle; margin: 0 6px 0 0; }
-.case-detail input:not([type=checkbox]), .case-detail select {
-  display: block;
-  width: 100%;
-  margin-top: 6px;
-  padding: 8px 10px;
-  border-radius: 7px;
-  border: 1px solid var(--border);
-  background: var(--card);
-  outline-color: var(--primary);
-}
-.case-detail pre {
-  white-space: pre-wrap;
-  max-height: 275px;
-  overflow: auto;
-  font: 13px/1.65 var(--mono);
-  background: var(--soft);
-  border-radius: 8px;
-  padding: 14px;
-}
+.case-primary:hover { filter: brightness(1.1); }
