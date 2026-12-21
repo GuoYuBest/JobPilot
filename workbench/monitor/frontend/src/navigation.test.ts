@@ -57,7 +57,6 @@ test('规划入口只展示说明，跨组切换保留请求，刷新可直达�
     ['Agent 管理', '工作流', '#workflows'],
     ['Agent 管理', 'MCP 工具', '#mcp'],
     ['Agent 管理', 'Skills 技能库', '#skills'],
-    ['知识与训练', '模型训练', '#training'],
   ]) {
     await navigate(hash)
     const panel = checkPlan(label)
@@ -67,7 +66,11 @@ test('规划入口只展示说明，跨组切换保留请求，刷新可直达�
     assert.equal(link.attributes.get('href'), hash)
     assert.equal(link.attributes.get('aria-current'), 'page')
     assert.match(link.attributes.get('title') ?? '', /规划中/)
+    if (hash === '#logs') assert.match(secondary(group).textContent, /3 项规划中/)
+    if (hash === '#agents') assert.match(secondary(group).textContent, /全部规划中/)
   }
+  await navigate('#training')
+  checkPlan('模型训练')
   assert.equal(reads.length, 0)
   await navigate('#settings')
   assert.equal(settings?.attributes.get('aria-current'), 'page')
@@ -86,6 +89,34 @@ test('规划入口只展示说明，跨组切换保留请求，刷新可直达�
   await navigate('#agents&request=fixture')
   assert.ok(ui.page.one('h2', '请求链接无效'))
   assert.equal(ui.page.all('main').length, 1)
+})
+
+test('知识与训练仅列三项，旧链接刷新后保留分组且不选中二级项', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json([]))
+  const ui = await mountMonitor(t, 'fixture')
+  const { primary, secondary, navigate } = navigation(ui)
+  const visible = [['知识库', '#knowledge'], ['错误案例库', '#cases'], ['训练样本', '#datasets']]
+  function check(current?: string) {
+    assert.equal(primary().one('a', '知识与训练').attributes.get('aria-current'), 'true')
+    const nav = secondary('知识与训练')
+    assert.doesNotMatch(nav.textContent, /规划中/)
+    const links = nav.all('a')
+    assert.deepEqual(links.map(a => [a.textContent, a.attributes.get('href')]), visible)
+    for (const link of links) {
+      assert.equal(link.attributes.get('aria-current'), link.attributes.get('href') === current ? 'page' : undefined)
+    }
+  }
+  for (const [, hash] of visible) {
+    await navigate(hash)
+    check(hash)
+  }
+  for (const [label, hash] of [['RAG 检索', '#rag'], ['模型训练', '#training']]) {
+    await navigate(hash)
+    check()
+    await ui.refresh()
+    assert.equal(document.title, label + ' · JobPilot')
+    check()
+  }
 })
 
 test('质量评测分组切页复用记录，保留实验选择、暂停状态和请求定位', async (t) => {

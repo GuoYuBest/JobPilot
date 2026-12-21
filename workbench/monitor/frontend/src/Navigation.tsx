@@ -114,10 +114,11 @@ export function SettingsLink({ page }: { page: Page }) {
 export function SectionNavigation({ page, monitorHref }: NavProps) {
   const section = sections.find(section => section.pages.includes(page))
   if (!section) return null
-  const count = section.pages.filter(item => item.view === 'planned').length
-  const allPlanned = count === section.pages.length
+  const visible = section.pages.filter(item => item.href !== '#rag' && item.href !== '#training')
+  const count = visible.filter(item => item.view === 'planned').length
+  const allPlanned = count === visible.length
   return <nav className="section-tabs" aria-label={section.label + '导航'}>
-    {section.pages.map(item => {
+    {visible.map(item => {
       const preview = item.view === 'planned'
       return <a key={item.href} href={item === monitor ? monitorHref : item.href}
         title={preview ? item.label + '（规划中）' : undefined}
