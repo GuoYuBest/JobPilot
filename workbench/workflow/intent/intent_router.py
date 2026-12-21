@@ -7,11 +7,12 @@ from typing import Literal
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
-from pydantic import BaseModel, ConfigDict, Field, InstanceOf, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, InstanceOf, TypeAdapter, ValidationError
 
 from workbench.agents import ROLE_REGISTRY, Role
 from workbench.context.project_context import ProjectContext
 from workbench.logger import get_request_id, is_request_tracked, log_event
+from workbench.logger.plan_issue import PlanCheck, plan_issue
 from workbench.logger.workflow_progress import Note
 
 from .development_flow import DevelopmentFlow
@@ -267,14 +268,17 @@ def _prepare_plan(dispatch: RoleDispatch, flow: DevelopmentFlow) -> Stop | None:
 
     document = saved.document
     optional = dispatch.optional
+    check: PlanCheck | None = None
     try:
         plan = None
         if document is None or document.verdict != "ready":
             flow.start_analysis(prepare_only=dispatch.prepare_only)
-            analysis = RequirementAnalysis.model_validate_json(
-                dispatch.invoke(Role.PROJECT_MANAGER, "document")
-            )
+            reply = dispatch.invoke(Role.PROJECT_MANAGER, "document")
+            check = "需求分析"
+            analysis = RequirementAnalysis.model_validate_json(reply)
+            check = "文档定稿"
             document = analysis.to_document()
+            check = None
             clarify = document.verdict == "clarify"
             dispatch.save(
                 document=document,
@@ -291,13 +295,16 @@ def _prepare_plan(dispatch: RoleDispatch, flow: DevelopmentFlow) -> Stop | None:
                 )
                 return ("clarify" if clarify else "unavailable"), document.questions
             if not dispatch.prepare_only and saved.document is None and analysis.single_delivery:
+                check = "任务拆分"
                 plan = TaskBreakdown.from_single_delivery(
                     document, analysis.single_delivery, roles, optional
                 )
+                check = None
         if plan is None:
-            plan = TaskBreakdown.model_validate_json(
-                dispatch.invoke(Role.PROJECT_MANAGER, "breakdown")
-            )
+            reply = dispatch.invoke(Role.PROJECT_MANAGER, "breakdown")
+            check = "任务拆分"
+            plan = TaskBreakdown.model_validate_json(reply)
+            check = None
             if not plan.matches_roles(roles, optional):
                 raise ValueError("计划与本轮角色范围或独立测试顺序不一致")
 
@@ -314,17 +321,20 @@ def _prepare_plan(dispatch: RoleDispatch, flow: DevelopmentFlow) -> Stop | None:
         )
         flow.record_plan(plan, needs_review=needs_review)
         return ("clarify", question) if question else None
-    except ValueError:
+    except ValueError as error:
+        issue = plan_issue(check, error) if check and isinstance(error, ValidationError) else None
         log_event(
             "agent.plan.failed",
             "需求文档、任务或角色不合规",
             role=Role.PROJECT_MANAGER,
+            plan_issue=issue,
             level=logging.ERROR,
             exc_info=True,
         )
         flow.stop("failed", Note.INVALID)
         dispatch.save(status="unconfirmed", stop_reason="invalid_receipt")
-        return "error", "需求文档、验证依据、角色或任务依赖无效，未启动开发。"
+        message = "需求文档、验证依据、角色或任务依赖无效，未启动开发。"
+        return "error", message + (f"首项校验错误（下标从 0 开始）{issue}。" if issue else "")
 
 
 def _dispatch_roles(dispatch: RoleDispatch, flow: DevelopmentFlow | None) -> RouteResult:

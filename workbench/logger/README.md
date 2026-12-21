@@ -16,6 +16,8 @@ G 工具精简后，`material.reread`（源码）和 `material.diff_reread`（�
 
 [命令标签](command_labels.py)只识别命令位置的固定操作。日志继续限制为前三个不同操作，SWE 计量用 `command_actions` 在相同的输入长度和安全边界内核对全部可识别操作，避免遗漏复合命令中的后续类别。仅 SWE 显式请求 `read_kinds` 时，复用同一词法分析识别 `Get-Content`、`cat` 的首个直接文件参数，按固定文件名或后缀返回类别。动态表达式、通配符和无法判断的文件只计普通读取。识别固定位置的 uv 离线选项、Python 解释器开关、pytest 和 unittest 模块、暂存区差异检查及 Ruff 格式检查。日志不增加字段，不保留文件名、路径和参数。LangChain 回调无法提供 CLI 命令内部的动作分类。
 
+仅 `agent.plan.failed` 可附带 `plan_issue`。复用 Pydantic 的首条校验错误和事件标签校验，`plan_issue.py` 仅放行固定阶段、已知字段路径和错误类别。数组下标从 0 开始，额外字段统一为“未知字段”。LangChain 回调只能观察模型调用，无法定位随后发生的业务校验失败。禁止记录输入、错误正文或自定义上下文。
+
 ## 查看一次调用
 
 在同一 `request_id` 内用 `agent_call_id` 区分同角色的多次调用。宿主每次生成 32 位小写十六进制编号，沿用 LangChain 监听器记录链与模型。链的 `run_id` 不覆盖外层回执校验，故[日志入口](llm_log.py)用 `ContextVar` 将同一请求、角色的调用事件关联到回执，忽略外部编号。分类、角色创建和流程进度不带此字段。旧事件缺号时保留原状。见[隔离测试](../../tests/test_llm_logger.py)。

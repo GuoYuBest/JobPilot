@@ -30,6 +30,7 @@ from .event_labels import (
     is_request_summary,
     is_tool_name,
 )
+from .plan_issue import is_plan_issue
 from .tool_names import DYNAMIC_FAILURE_REASONS, TOOL_SUBTYPES
 from .workflow_progress import WorkflowProgress
 
@@ -212,6 +213,8 @@ def is_event_label(
         return event == "request.started" and re.fullmatch(r"[0-9a-f]{16}", value) is not None
     if key == "request_summary":
         return event == "request.started" and is_request_summary(value)
+    if key == "plan_issue":
+        return event == "agent.plan.failed" and is_plan_issue(value)
     if key == "tool_name":
         return event in _TOOL_EVENTS and is_tool_name(tool, value)
     if key == "tool_action":

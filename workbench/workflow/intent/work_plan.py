@@ -7,6 +7,7 @@ from heapq import heappop, heappush
 from typing import Annotated, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic_core import PydanticCustomError
 
 from workbench.agents import Role
 from workbench.logger.workflow_progress import MAX_TASKS
@@ -47,9 +48,11 @@ def _validate_cases(cases: tuple[AcceptanceCase, ...], *, is_ready: bool) -> Non
     if is_ready:
         kinds = {case.kind for case in cases}
         if "normal" not in kinds or not kinds.intersection({"boundary", "failure"}):
-            raise ValueError("需求须覆盖正常场景及至少一种边界或失败场景")
+            raise PydanticCustomError(
+                "acceptance_coverage", "需求须覆盖正常场景及至少一种边界或失败场景"
+            )
     if len({case.when for case in cases}) != len(cases):
-        raise ValueError("相同条件须合并预期结果，存在冲突时先澄清")
+        raise PydanticCustomError("duplicate_condition", "相同条件须合并预期结果，存在冲突时先澄清")
 
 
 def _render_cases(cases: tuple[AcceptanceCase, ...]) -> str:

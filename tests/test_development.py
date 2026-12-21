@@ -52,7 +52,7 @@ from workbench.context.project_context import (
     load_project_documents,
 )
 from workbench.evaluation.evaluation_store import evaluate_history
-from workbench.logger import configure_llm_logging, shutdown_llm_logging
+from workbench.logger import configure_llm_logging, log_event, shutdown_llm_logging
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.event_labels import is_request_summary, summarize_request
 from workbench.logger.llm_log import _EventFile
@@ -4697,45 +4697,85 @@ def test_resume_checks_settings_recursion_and_the_exact_question(
 
 
 @pytest.mark.parametrize(
-    "responses",
+    ("responses", "issue"),
     [
-        ['{"goal":"private-plan"'],
-        [json.dumps({**_DOCUMENT, "acceptance": _CASES[:1]})],
-        [json.dumps({**_DOCUMENT, "acceptance": "private-只有一句笼统的验收描述"})],
-        [json.dumps({**_DOCUMENT, "feasibility": ""})],
-        [json.dumps(_DOCUMENT), _plan()],
-        [json.dumps(_DOCUMENT), _plan(_BACKEND_TASK)],
-        [
-            json.dumps(_DOCUMENT),
-            _plan(
-                {**_BACKEND_TASK, "role": "test_engineer"},
-                {**_BACKEND_TASK, "dependsOn": [1]},
-            ),
-        ],
-        [json.dumps(_DOCUMENT), _plan({**_BACKEND_TASK, "role": "test_engineer"})],
-        [json.dumps(_DOCUMENT), _plan({**_BACKEND_TASK, "role": "project_manager"})],
-        [json.dumps(_DOCUMENT), _plan(_BACKEND_TASK, {**_BACKEND_TASK, "role": "code_reviewer"})],
-        [json.dumps(_DOCUMENT), _plan({**_BACKEND_TASK, "execute": True})],
-        [json.dumps(_DOCUMENT), _plan({**_BACKEND_TASK, "dependsOn": [1]})],
-        # 合并后留下的失效编号、重复前置和环必须在首次开发调用前拒绝。
-        [json.dumps(_DOCUMENT), _development_plan({**_BACKEND_TASK, "dependsOn": [3]})],
-        [
-            json.dumps(_DOCUMENT),
-            _development_plan(
-                _BACKEND_TASK, {**_BACKEND_TASK, "title": "配置", "dependsOn": [1, 1]}
-            ),
-        ],
-        [
-            json.dumps(_DOCUMENT),
-            _development_plan(
-                {**_BACKEND_TASK, "dependsOn": [2]},
-                {**_BACKEND_TASK, "title": "配置", "dependsOn": [1]},
-            ),
+        (['{"goal":"private-plan"'], "需求分析 · 整体 · json_invalid"),
+        (
+            [json.dumps({**_DOCUMENT, "acceptance": _CASES[:1]})],
+            "需求分析 · acceptance · acceptance_coverage",
+        ),
+        (
+            [json.dumps({**_DOCUMENT, "acceptance": [*_CASES, _CASES[0]]})],
+            "需求分析 · acceptance · duplicate_condition",
+        ),
+        (
+            [json.dumps({**_DOCUMENT, "acceptance": "private-只有一句笼统的验收描述"})],
+            "需求分析 · acceptance · tuple_type",
+        ),
+        (
+            [
+                json.dumps(
+                    {**_DOCUMENT, "acceptance": [{"kind": "normal", "when": "private-first"}, {}]}
+                )
+            ],
+            "需求分析 · acceptance[0].expected · missing",
+        ),
+        (
+            [json.dumps({**_DOCUMENT, "private-key\nrole": "private-value"})],
+            "需求分析 · 未知字段 · extra_forbidden",
+        ),
+        ([json.dumps({**_DOCUMENT, "feasibility": ""})], "文档定稿 · 整体 · value_error"),
+        (
+            [
+                json.dumps(
+                    {
+                        **_DOCUMENT,
+                        "single_delivery": {
+                            "role": "backend_developer",
+                            "priority": "P1",
+                            "dispatch": make_dispatch(1, 2),
+                        },
+                    }
+                )
+            ],
+            "任务拆分 · 整体 · value_error",
+        ),
+        ([json.dumps(_DOCUMENT), _plan()], "任务拆分 · dispatch.assignments · too_short"),
+        (
+            [json.dumps(_DOCUMENT), _plan({**_BACKEND_TASK, "role": "private-role"})],
+            "任务拆分 · tasks[0].role · enum",
+        ),
+        (
+            [json.dumps(_DOCUMENT), _plan({**_BACKEND_TASK, "execute": True})],
+            "任务拆分 · 未知字段 · extra_forbidden",
+        ),
+        # 已通过结构校验，但计划不匹配本次授权。不得错误归因为回执字段。
+        ([json.dumps(_DOCUMENT), _plan({**_BACKEND_TASK, "role": "test_engineer"})], None),
+        *[
+            ([json.dumps(_DOCUMENT), plan], "任务拆分 · 整体 · value_error")
+            for plan in (
+                _plan(_BACKEND_TASK),
+                _plan(
+                    {**_BACKEND_TASK, "role": "test_engineer"}, {**_BACKEND_TASK, "dependsOn": [1]}
+                ),
+                _plan({**_BACKEND_TASK, "role": "project_manager"}),
+                _plan(_BACKEND_TASK, {**_BACKEND_TASK, "role": "code_reviewer"}),
+                _plan({**_BACKEND_TASK, "dependsOn": [1]}),
+                # 合并后留下的失效编号、重复前置和环必须在首次开发调用前拒绝。
+                _development_plan({**_BACKEND_TASK, "dependsOn": [3]}),
+                _development_plan(
+                    _BACKEND_TASK, {**_BACKEND_TASK, "title": "配置", "dependsOn": [1, 1]}
+                ),
+                _development_plan(
+                    {**_BACKEND_TASK, "dependsOn": [2]},
+                    {**_BACKEND_TASK, "title": "配置", "dependsOn": [1]},
+                ),
+            )
         ],
     ],
 )
 def test_invalid_workflow_never_starts_writes(
-    cli: Mock, tmp_path: Path, responses: list[str]
+    cli: Mock, tmp_path: Path, responses: list[str], issue: str | None
 ) -> None:
     _set_replies(cli, _decision("execution", Role.BACKEND_DEVELOPER), *responses)
     result = run_development(ChatRequest(text="请修改接口"), execute=True)
@@ -4743,8 +4783,66 @@ def test_invalid_workflow_never_starts_writes(
     _assert_permissions(cli, ["read-only"] * (len(responses) + 1))
     update = EventFeed(tmp_path).read()
     assert update and not update[2].skipped and update[2].workflows
-    assert any(e.event == "agent.plan.failed" and e.level == "ERROR" for e in update[2].events)
-    assert "private-" not in result.message + update[2].model_dump_json()
+    [failure] = [e for e in update[2].events if e.event == "agent.plan.failed"]
+    assert failure.level == "ERROR" and failure.plan_issue == issue
+    assert "plan_issue" not in failure.model_dump()
+    raw = (tmp_path / "llm.jsonl").read_text("utf-8")
+    assert "private-" not in raw + result.message + update[2].model_dump_json()
+    if issue:
+        assert failure.model_dump()["message"].endswith(issue) and issue in result.message
+    else:
+        assert "首项校验错误" not in result.message and "plan_issue" not in raw
+    assert result.request_id
+    saved = get_development_task(result.request_id)
+    assert (
+        saved
+        and saved.state.status == "unconfirmed"
+        and saved.state.stop_reason == "invalid_receipt"
+    )
+
+
+def test_plan_issues_exclude_unrelated_validation_errors(cli: Mock, tmp_path: Path) -> None:
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+    )
+    with pytest.raises(ValidationError) as unrelated:
+        RequirementAnalysis.model_validate_json("private-invalid")
+    with patch.object(TaskBreakdown, "check_coverage", side_effect=unrelated.value):
+        result = run_development(ChatRequest(text="请修改接口"), execute=True)
+    assert result.status == "error" and "首项校验错误" not in result.message
+    _assert_permissions(cli, ["read-only"] * 3)
+    update = EventFeed(tmp_path).read()
+    assert update and not update[2].skipped
+    [failure] = [e for e in update[2].events if e.event == "agent.plan.failed"]
+    assert failure.plan_issue is None
+
+
+def test_plan_issues_require_a_known_label_and_event(tmp_path: Path) -> None:
+    issue = "需求分析 · acceptance[0].expected · missing"
+    forged = "需求分析 · private-field · missing"
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    try:
+        log_event("agent.plan.failed", "旧记录")
+        log_event("agent.plan.failed", "无效字段", plan_issue=forged)
+        log_event("agent.started", "无关事件", plan_issue=issue)
+    finally:
+        shutdown_llm_logging()
+    log = tmp_path / "llm.jsonl"
+    raw = log.read_text("utf-8")
+    assert "plan_issue" not in raw and "private-" not in raw
+    old, invalid, unrelated = map(json.loads, raw.splitlines())
+    with log.open("a", encoding="utf-8") as stream:
+        for event, label in ((old, issue), (invalid, forged), (unrelated, issue)):
+            stream.write(json.dumps({**event, "plan_issue": label}) + "\n")
+    update = EventFeed(tmp_path).read()
+    assert update and update[2].skipped == 2
+    first, second, third, last = update[2].events
+    assert first.model_dump()["message"] == second.model_dump()["message"]
+    assert last.model_dump()["message"] == first.model_dump()["message"] + " · " + issue
+    assert all(e.plan_issue is None for e in (first, second, third))
 
 
 @pytest.mark.parametrize(

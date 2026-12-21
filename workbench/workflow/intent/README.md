@@ -78,6 +78,8 @@ print(router.route("请设计一个品牌 Logo").message)
 
 ### 项目经理分派
 
+需求分析、文档定稿和任务拆分的 Pydantic 校验失败时，入口和日志可展示首项脱敏诊断。复用 `ValidationError.errors` 和 Pydantic Core 的 `PydanticCustomError`，后者用于区分验收覆盖不足和条件重复，避免解析异常正文。模型调用、存储等环节的异常不推断为回执字段错误。无效回执仍在原任务停止，不重试、不改派。
+
 离线回归用 `uv run --locked pytest tests/test_development.py tests/test_dispatch_context.py tests/test_dispatch_monitor.py tests/test_reasoning_config.py workbench/tests/test_retriever.py -k "not swe and not evaluation"`。模拟角色绑定、档位与位置选择、契约模式隔离、监测中断和检索回退。
 
 [角色调度](role_dispatch.py)按请求管理角色绑定和回执。路由器仍提前核对全部候选的能力和模型配置。可选开发角色只在计划选中后绑定，执行首项前核对所有选中角色。未选中的候选不会创建 Agent。单项和多项计划共用确认步骤，恢复直接使用原计划。
