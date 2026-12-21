@@ -54,7 +54,7 @@ _ROLE_RULES = {
         "成败均停本次临时服务并确认端口释放。",
     ),
     "开发 Agent 入口": (
-        "3731a34cbc72bfb56221e48b7c0fa1051783bd91d5066b90047de81df359a618",
+        "6a77824b93ed93abfc9bdadb474ae0ff02784b91649d1c52536885576af27bf0",
         "本角色仅处理已分配的任务，禁止再分派、调用开发入口、提交或推送。"
         "保持 development.auto_route=false。"
         "向主 Codex 报告真实错误，子 Agent 不自行采集或上报案例。"

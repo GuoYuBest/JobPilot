@@ -1,6 +1,6 @@
 # 工作流编排
 
-本机 CLI 在日常开发调用内开启[开发知识](../knowledge/README.md)上下文，分派按单次角色调用记录提供情况和回执，检索失败不改变原流程。交付确认后符合条件的返修可在后续检索时自动收录。
+本机 CLI 默认关闭 Codex 的[开发知识](../knowledge/README.md)检索。只有在本次已授权的 Codex 开发执行中显式加 `--codex-rag`，前后端开发与返修角色才可按需检索。按角色记录提供情况和回执，检索失败不改变原流程。原有采集、错误记录和交付确认后的经验沉淀独立生效。
 
 [可选采集](../capture/README.md)只在受监测的本机开发入口和已登记的原任务中生效。沿用角色调用编号与任务库的回执配对，最终监测和历史保存检查后记录入口状态。取消和交付确认以原操作写入成功为准。
 
@@ -147,6 +147,10 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 ```
 
 若本次明确要求实际操作，在上述命令末尾加 `--execute` 并传入具体任务。宿主应通过标准输入提供原文，禁止将用户文本拼接成 shell 命令。Python 调用使用同一入口。
+
+已授权执行时可按需组合 `--execute --codex-rag`。本次 Agent 由 `--agent` 或开发配置决定。`--codex-rag` 不切换模型、不授予执行权限，对 Gemma、只读调用、独立测试、审查和评测不生效。请求正文不会开启检索，切换请求或恢复任务不会继承开关。
+
+[命令行入口](__main__.py)复用 `argparse` 的完整选项校验和 `development_knowledge` 的单次上下文，现有 `development_cli` 仍仅由实际 CLI 宿主绑定。LangChain 的检索与角色回调不能核验命令行选择或授予可信采集身份。见[离线回归](../../tests/test_knowledge.py)。
 
 ```python
 from workbench.workflow.entry import run_development

@@ -8,7 +8,7 @@ from typing import Any
 
 from langchain_core.globals import get_debug, get_verbose
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langsmith import tracing_context
 
 from backend.config.settings import LlmSettings
@@ -78,6 +78,19 @@ def _request_gemma(
     output_limit: int,
 ) -> AIMessage:
     with tracing_context(enabled=False):
+        if (
+            (prefix := decisions.pending_reference())
+            and len(messages) == 2
+            and isinstance(messages[0], SystemMessage)
+            and isinstance(messages[1], HumanMessage)
+            and isinstance(messages[0].content, str)
+            and isinstance(messages[1].content, str)
+        ):
+            # 历史消息已转成 XML，按最终发送字节判断。不得为参考挤掉正文或输出预算。
+            system = prefix + messages[0].content
+            size = len(system.encode()) + len(messages[1].content.encode())
+            if size + 256 + output_limit <= num_ctx:
+                messages = [messages[0].model_copy(update={"content": system}), messages[1]]
         decisions.invoking(messages, schema)
         result = client.invoke(
             messages,

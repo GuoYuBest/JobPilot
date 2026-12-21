@@ -4,6 +4,7 @@ import json
 import re
 
 from workbench.context.context_compression import _GEMMA_PROMPT, _count_body
+from workbench.knowledge.gemma import matches_summary
 from workbench.models import material_selection, query_features
 from workbench.monitor.backend.json_body import parse_unique_json
 
@@ -75,7 +76,7 @@ def _check_summary(item: Candidate, answer: str) -> None:
         raise ValueError
     limit = int(match[1])
     expected = _GEMMA_PROMPT.format_messages(history=[], limit=limit)[0].text
-    if text != expected or _count_body(answer.strip()) > limit:
+    if not matches_summary(text, expected) or _count_body(answer.strip()) > limit:
         raise ValueError
 
 

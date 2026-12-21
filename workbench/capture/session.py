@@ -72,6 +72,7 @@ class CaptureSession:
     run: str = field(default_factory=lambda: uuid4().hex)
     resources: ExitStack = field(default_factory=ExitStack)
     store: sample_store.SampleStore | None = None
+    desktop: bool = False
     failed: bool = False
     outcome: str = '{"status":"interrupted","label":"unverified"}'
 
@@ -192,7 +193,7 @@ def desktop_capture(
     """桌面旁路独占一个不可恢复的批次，不借用工作台 CLI 的来源。"""
     if not is_current_request(request_id) or _active.get() or not settings.enabled:
         raise ValueError("旁路请求上下文不符")
-    scope = CaptureSession(settings, request_id)
+    scope = CaptureSession(settings, request_id, desktop=True)
     token = _active.set(scope)
     try:
         store = scope.resources.enter_context(sample_store.open_samples())

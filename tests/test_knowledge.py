@@ -1,6 +1,9 @@
 """临时 Qdrant、模拟开发入口和本机 Web 验证，不触碰真实任务、模型或样本。"""
 
+import io
 import json
+import runpy
+import sys
 from contextlib import closing
 from pathlib import Path
 from typing import override
@@ -28,9 +31,11 @@ from workbench.knowledge import runtime, search, sources, usage
 from workbench.knowledge.__main__ import execute
 from workbench.monitor.backend.monitor_api import create_app
 from workbench.monitor.backend.rag_effects import read_effects
+from workbench.workflow import __main__ as workflow_cli
 from workbench.workflow.confirm_delivery import confirm_delivery
 from workbench.workflow.delivery import DeliveryReceipt
 from workbench.workflow.entry import ChatRequest, get_development_task, run_development
+from workbench.workflow.intent import RouteResult
 
 
 class _Local(Embeddings):
@@ -173,6 +178,82 @@ def test_desktop_feedback_is_scoped_and_versioned(
     monkeypatch.setenv("JOBPILOT_CODEX_CHILD", "1")
     with pytest.raises(ValueError):
         execute({"action": "search", "query": q})
+
+
+@pytest.mark.parametrize(("opt_in", "host"), [(False, True), (True, True), (True, False)])
+def test_codex_rag_cli_scope(
+    samples: Path, cli_fixture: Mock, monkeypatch: pytest.MonkeyPatch, opt_in: bool, host: bool
+) -> None:
+    dev._set_replies(
+        cli_fixture,
+        dev._decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(dev._DOCUMENT),
+        dev._development_plan(dev._BACKEND_TASK),
+        dev._completed("完成"),
+        dev._PASSED,
+        dev._AUDIT,
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["workflow", "--execute", *(["--codex-rag"] if opt_in else [])]
+    )
+    text = "浏览器连接占满，列表读取超时 --codex-rag"
+    monkeypatch.setattr(sys, "stdin", Mock(buffer=io.BytesIO(text.encode())))
+    output = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", Mock(buffer=output))
+    with patch.object(search, "timed_read", wraps=search.timed_read) as read:
+        if host:
+            with pytest.raises(SystemExit) as exit_code:
+                runpy.run_path(workflow_cli.__file__, run_name="__main__")
+            assert exit_code.value.code == 0
+        else:
+            assert workflow_cli.main() == 0
+    assert json.loads(output.getvalue())["status"] == "routed"
+    assert samples.exists() is host
+    assert read.call_count == int(opt_in and host)
+    prompts = [c.kwargs["input"].decode() for c in cli_fixture.call_args_list]
+    assert [i for i, p in enumerate(prompts) if "历史开发参考" in p] == (
+        [3] if opt_in and host else []
+    )
+    assert not runtime._enabled.get()
+
+
+@pytest.mark.parametrize(
+    ("arguments", "provider", "evaluation", "enabled"),
+    [
+        ([], "codex", False, False),
+        (["--execute", "--agent", "gemma"], "codex", False, False),
+        (["--execute"], "gemma", False, False),
+        (["--execute", "--agent", "codex"], "gemma", False, True),
+        (["--execute"], "codex", True, False),
+        (["--execute", "--test-target", "tests/test_knowledge.py"], "codex", False, False),
+    ],
+)
+def test_codex_rag_does_not_change_authorization(
+    cli_fixture: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: list[str],
+    provider: str,
+    evaluation: bool,
+    enabled: bool,
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["workflow", "--codex-rag", *arguments])
+    monkeypatch.setattr(sys, "stdin", Mock(buffer=io.BytesIO(b"task")))
+    monkeypatch.setattr(sys, "stdout", Mock(buffer=io.BytesIO()))
+    settings = get_development_settings().model_copy(update={"agent_provider": provider})
+    with (
+        patch.object(workflow_cli, "get_development_settings", return_value=settings),
+        patch.object(workflow_cli, "in_evaluation", return_value=evaluation),
+        patch.object(
+            workflow_cli, "development_knowledge", wraps=runtime.development_knowledge
+        ) as rag,
+        patch.object(workflow_cli, "run_development") as run,
+    ):
+        run.return_value = RouteResult(status="unsupported", message="模拟路由")
+        assert workflow_cli.main() == 0
+    assert rag.call_count == int(enabled)
+    assert run.call_args.kwargs["execute"] == ("--execute" in arguments)
+    assert run.call_args.kwargs["agent"] == (arguments[-1] if "--agent" in arguments else None)
+    cli_fixture.assert_not_called()
 
 
 def test_verified_repair_enters_later_development(samples: Path, cli_fixture: Mock) -> None:

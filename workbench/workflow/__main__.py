@@ -3,12 +3,14 @@
 import argparse
 import os
 import sys
+from contextlib import nullcontext
 
 from pydantic import ValidationError
 
 from backend.config import get_development_settings
 from workbench.capture.session import development_cli
 from workbench.knowledge.runtime import development_knowledge
+from workbench.models.codex_workspace import in_evaluation
 from workbench.workflow.entry import ChatRequest, run_development
 from workbench.workflow.intent import RouteResult
 
@@ -38,6 +40,9 @@ def main() -> int:
         help="Gemma 本轮授权的测试文件或节点，可重复指定",
     )
     parser.add_argument("--execute", action="store_true", help="本次明确授权执行项目改动")
+    parser.add_argument(
+        "--codex-rag", action="store_true", help="仅为本次 Codex 开发执行按需检索开发知识"
+    )
     parser.add_argument("--chat", action="store_true", help="读取 Codex 对话的 JSON 需求和相关上文")
     args = parser.parse_args()
     try:
@@ -51,9 +56,20 @@ def main() -> int:
         result = RouteResult(status="error", message="开发入口初始化失败，请检查配置和输入。")
     else:
         try:
-            result = run_development(
-                text, execute=args.execute, agent=args.agent, test_targets=tuple(args.test_target)
+            use_knowledge = (
+                args.codex_rag
+                and args.execute
+                and not args.test_target
+                and not in_evaluation()
+                and (args.agent or get_development_settings().agent_provider) == "codex"
             )
+            with development_knowledge() if use_knowledge else nullcontext():
+                result = run_development(
+                    text,
+                    execute=args.execute,
+                    agent=args.agent,
+                    test_targets=tuple(args.test_target),
+                )
         except (OSError, ValueError):
             result = RouteResult(status="error", message="开发入口初始化失败，请检查配置和日志。")
     sys.stdout.buffer.write((result.model_dump_json() + "\n").encode("utf-8"))
@@ -61,5 +77,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    with development_cli(), development_knowledge():
+    with development_cli():
         raise SystemExit(main())

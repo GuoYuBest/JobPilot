@@ -45,6 +45,7 @@ NO_OPTIONS: Final[Skip] = "no_candidates"
 
 @dataclass(repr=False)
 class _Progress:
+    reference: str = ""
     capture_text: bool = False
     invoked: bool = False
     reason: Reason = "preflight"
@@ -65,6 +66,12 @@ def isolated[**P, T](fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T
     if (progress := _progress.get()) and not progress.invoked:
         ctx.run(_progress.set, progress)
     return ctx.run(fn, *args, **kwargs)
+
+
+def pending_reference() -> str:
+    """一次调用只允许借用当前决策的提示，不把宿主会话带入模型上下文。"""
+    progress = _progress.get()
+    return progress.reference if progress and not progress.invoked else ""
 
 
 def invoking(
@@ -242,6 +249,17 @@ def decision(
             _latest.set({**(_latest.get() or {}), stage: (scope.run, item.key)})
         except Exception:
             scope.warn()
+        if not scope.failed and stage != "a":
+            try:
+                from workbench.knowledge.gemma import select_reference
+
+                item.progress.reference = select_reference(
+                    stage, subject, candidates, scope.request_id, desktop=scope.desktop
+                )
+            except Exception:
+                from workbench.knowledge.runtime import _warn
+
+                _warn()
     # 未授权的内层决策必须屏蔽外层进度。G/H 停采时仅跟踪选材失败类别和计量。
     token = _progress.set(item.progress if scope or stage in ("g", "h") else None)
     start = perf_counter()
