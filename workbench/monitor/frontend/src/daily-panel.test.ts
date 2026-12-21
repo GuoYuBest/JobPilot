@@ -5,6 +5,12 @@ import { isDailyDetail, type DailyDetailData } from './daily-detail.ts'
 import { mountMonitor } from './monitor-test-page.ts'
 import type { DailyReport, DailyTask } from './daily-report.ts'
 
+function tableFor(page: Awaited<ReturnType<typeof mountMonitor>>['page'], label: string) {
+  const tables = page.all('table').filter(table => table.attributes.get('aria-label') === label)
+  assert.equal(tables.length, 1, `应有一个 ${label} 表格`)
+  return tables[0]
+}
+
 const task: DailyTask = {
   request_id: 'a'.repeat(32), summary: '更新列表提示', status: 'completed', phase: 'delivery',
   revision: 12, evidence: 'confirmed', commit_id: 'b'.repeat(40), repair_rounds: 0,
@@ -49,14 +55,23 @@ test('日常任务默认选择最新记录，可按状态和提交筛选，刷�
     return field
   }
   assert.equal(page.one('a', '查看运行监测').attributes.get('href'), '#request=' + task.request_id)
-  assert.equal(page.all('table').length, 0)
+  const toolbar = page.all('section').find(node => node.attributes.get('aria-label') === '日常开发任务')
+  assert.ok(toolbar)
+  assert.equal(toolbar.all('table').length, 0)
   assert.match(page.textContent, /3 份任务快照无法核实来源.*监测日志不完整/s)
   const [first, second] = picker().all('option')
   assert.equal(first.attributes.get('value'), task.request_id)
   assert.match(first.textContent, /已核验交付.*#aaaaaaaa.*更新列表提示/s)
   assert.match(second.textContent, /时间未记录.*当前步骤待核实.*#cccccccc/s)
   assert.doesNotMatch(second.textContent, /已核验交付/)
-  assert.match(page.textContent, /总耗时2 分 5 秒总 Token1,243输入 Token1,200缓存输入950非缓存输入250输出 Token43/)
+  const overview = tableFor(page, '任务概览')
+  const metrics = overview.one('thead').all('th').map(cell => cell.textContent)
+  for (const metric of [/总耗时/, /总 Token/, /^输入/, /^缓存输入/, /^非缓存输入/, /^输出/]) {
+    assert.ok(metrics.some(label => metric.test(label)), String(metric))
+  }
+  for (const value of ['2 分 5 秒', '1,243', '1,200', '950', '250', '43']) {
+    assert.ok(overview.one('tbody').all('td').some(cell => cell.textContent === value), value)
+  }
   assert.deepEqual(reads, ['/api/daily', firstUrl])
   const select = page.all('select').find(node => node.attributes.get('aria-label') === '筛选任务状态')
   assert.ok(select)
@@ -195,15 +210,41 @@ test('刷新后新增排在前面的任务时仍保留默认选中的详情', as
   assert.deepEqual(picker.all('option').map(option => option.attributes.get('value')),
     [blocked.request_id, task.request_id])
   assert.equal(currentLink(), '#request=' + task.request_id)
-  assert.match(page.textContent, /总 Token1,243/)
+  assert.match(tableFor(page, '任务概览').one('tbody').textContent, /1,243/)
   assert.deepEqual(reads.slice(2).sort(), [list, first].sort())
 })
 
-test('下拉切换显示四页签，隔离旧明细并在刷新时保留选择', async t => {
+test('单任务表格连续展示，定位时保留其他表与任务隔离', async t => {
   const reads: string[] = []
   const report: DailyReport = { items: [task, blocked], skipped: 0, log_incomplete: false }
   const first = '/api/daily/' + task.request_id
   const second = '/api/daily/' + blocked.request_id
+  const firstCall = detail.calls[0]
+  const callId = 'e'.repeat(32)
+  const complete: DailyDetailData = {
+    ...detail,
+    calls: [{
+      ...firstCall,
+      run: firstCall.run && {
+        ...firstCall.run,
+        tool_timings: {
+          read_batches: 1, read_ms: 12, preflight_calls: 0, preflight_ms: 0, lint_calls: 1, lint_ms: 15,
+          typecheck_calls: 0, typecheck_ms: 0, tests_calls: 0, tests_ms: 0,
+        },
+      },
+      output_tokens: 33,
+    }, {
+      ...firstCall,
+      run: firstCall.run && { ...firstCall.run, task_id: 3, agent_call_id: callId },
+      elapsed_ms: 2000, responses: null, input_tokens: null, cached_input_tokens: null,
+      output_tokens: null, first_input_tokens: null, first_cached_input_tokens: null,
+    }],
+    tools: [
+      ...detail.tools,
+      { ...detail.tools[0], name: 'inspect_code', agent_call_id: callId, success: 5, failed: 0, reasons: {} },
+      { ...detail.tools[0], name: 'git_diff', role: 'test_engineer', success: 7, failed: 0, reasons: {} },
+    ],
+  }
   let resolveFirst: ((value: Response) => void) | undefined
   let aborted: AbortSignal | null = null
   let requestsToFirst = 0
@@ -222,11 +263,16 @@ test('下拉切换显示四页签，隔离旧明细并在刷新时保留选择',
       return new Promise<Response>(resolve => { resolveFirst = resolve })
     }
     if (fail) return Response.json({ detail: '私有模拟错误' }, { status: 503 })
-    return Response.json(useFuture ? { ...detail, task: { ...task, revision: task.revision + 1 } } : detail)
+    return Response.json(useFuture ? { ...complete, task: { ...task, revision: task.revision + 1 } } : complete)
   })
   const { page, browser, fire } = await mountMonitor(t, 'fixture')
   // 下拉与详情相邻，切换任务时应保留焦点且无需自动滚动。
-  const scroll = t.mock.method(Object.getPrototypeOf(page), 'scrollIntoView', () => Promise.resolve())
+  const prototype = Object.getPrototypeOf(page) as Pick<typeof page, 'scrollIntoView'>
+  const scroll = t.mock.method(prototype, 'scrollIntoView', () => Promise.resolve())
+  t.mock.method(document, 'getElementById', (id: string) => {
+    const section = page.all('section').find(node => node.attributes.get('id') === id)
+    return section ? section as unknown as HTMLElement : null
+  })
   async function pick(id: string) {
     const field = page.all('select').find(node => node.attributes.get('aria-label') === '选择开发任务')
     assert.ok(field)
@@ -250,6 +296,7 @@ test('下拉切换显示四页签，隔离旧明细并在刷新时保留选择',
   assert.doesNotMatch(page.textContent, /79.2%/)
   await fire(page.one('button', '交付验收'))
   assert.match(page.textContent, /未记录可核实的验收回执/)
+  assert.match(tableFor(page, '阶段与角色用量').one('tbody').textContent, /未记录可核实的阶段用量/)
   await fire(page.one('button', '刷新任务'))
   assert.equal(page.one('a', '查看运行监测').attributes.get('href'), '#request=' + blocked.request_id)
   assert.match(page.textContent, /未记录可核实的验收回执/)
@@ -261,15 +308,51 @@ test('下拉切换显示四页签，隔离旧明细并在刷新时保留选择',
   assert.doesNotMatch(page.textContent, /私有模拟错误|未记录可核实的验收回执/)
   fail = false
   await fire(page.one('button', '刷新任务'))
-  assert.match(page.textContent, /79.2%.*工具路径无效/s)
+  const overview = tableFor(page, '任务概览')
+  const usage = tableFor(page, '阶段与角色用量')
+  const gemma = tableFor(page, 'Gemma 调用小计')
+  const rag = tableFor(page, '开发知识检索统计')
+  const delivery = tableFor(page, '交付结果')
+  assert.deepEqual(page.all('section').map(node => node.attributes.get('id')).filter(id => id?.startsWith('daily-') && id !== 'daily-selection'),
+    ['daily-overview', 'daily-usage', 'daily-assist', 'daily-rag', 'daily-delivery'])
+  assert.match(overview.one('tbody').textContent, /79.2%/)
+  const heading = usage.one('thead').all('th').map(cell => cell.textContent)
+  const toolColumn = heading.indexOf('已记录工具') - 1
+  assert.ok(toolColumn >= 0)
+  const stages = usage.one('tbody').all('tr')
+  assert.equal(stages.length, complete.calls.length)
+  assert.ok(stages.every(row => row.all('td').length === heading.length - 1))
+  assert.deepEqual(stages.map(row => row.all('td')[toolColumn].textContent), ['3', '5'])
+  assert.match(stages[0].textContent, /79.2%.*101.*149.*1,233/s)
+  assert.match(usage.one('tfoot').textContent, /全程合计.*2 分 5 秒.*1,243/s)
+  const diagnostics = page.all('details').find(node => node.all('summary').some(s => s.textContent === '搜读与验证计时'))
+  assert.ok(diagnostics)
+  assert.equal(diagnostics.attributes.has('open'), false)
+  assert.equal(diagnostics.one('table'), tableFor(page, '搜读与验证计时'))
+  assert.match(diagnostics.one('tbody').one('tr').textContent, /子任务 1.*只读批次 1 次 \/ 12 ms.*Ruff 1 次 \/ 15 ms/s)
+  assert.doesNotMatch(usage.textContent, /Ruff|验证与读取计时/)
+  assert.match(gemma.one('tbody').textContent, /1 \/ 0.*100.0%.*201 \/ 0/s)
+  assert.deepEqual(rag.one('tbody').all('td').slice(0, 5).map(cell => cell.textContent),
+    ['1', '0', '0', '未记录', '1'])
+  assert.match(tableFor(page, '工具调用明细').textContent, /read_batch.*工具路径无效 × 2/s)
+  assert.match(tableFor(page, 'Gemma 辅助记录').textContent, /237 → 174.*未命中/s)
+  assert.match(tableFor(page, 'Gemma 辅助记录').textContent, /采集批次开始.*角色交接压缩 · 条件不符/s)
+  assert.match(tableFor(page, '开发知识检索记录').textContent, /未命中/)
+  assert.match(delivery.one('thead').textContent, /验收条件数.*最近一轮核实的改动文件数.*已核对子任务/s)
+  assert.equal(delivery.one('tbody').all('td').at(-1)?.textContent, '1、2')
+  assert.match(tableFor(page, '逐步验收结果').textContent, /测试回执.*24通过/s)
+  const readsBeforeNav = reads.length
   await fire(page.one('button', '用量明细'))
-  assert.match(page.textContent, /首响非缓存.*101.*149.*read_batch.*工具路径无效 × 2/s)
   await fire(page.one('button', '辅助记录'))
-  assert.match(page.textContent, /已记录模型调用 1 次 · 失败 0 次 · Token 201/)
-  assert.match(page.textContent, /237 → 174.*未命中.*已记录检索 1 次 · 命中 0 次 · 提供 0 次/s)
-  assert.match(page.textContent, /采集批次开始.*角色交接压缩 · 条件不符/s)
   await fire(page.one('button', '交付验收'))
-  assert.match(page.textContent, /验收条件数3.*最近一轮核实的改动文件数2.*已核对子任务 1、2.*测试回执.*24通过/s)
+  assert.deepEqual(scroll.mock.calls.map(call => (call.this as typeof page).attributes.get('id')),
+    ['daily-delivery', 'daily-usage', 'daily-assist', 'daily-delivery'])
+  assert.equal(reads.length, readsBeforeNav)
+  assert.equal(tableFor(page, '任务概览'), overview)
+  assert.equal(tableFor(page, '阶段与角色用量'), usage)
+  assert.equal(tableFor(page, 'Gemma 调用小计'), gemma)
+  assert.equal(tableFor(page, '开发知识检索统计'), rag)
+  assert.equal(tableFor(page, '交付结果'), delivery)
   assert.equal(page.one('a', '查看运行监测').attributes.get('href'), '#request=' + task.request_id)
   useFuture = true
   await fire(page.one('button', '刷新任务'))
