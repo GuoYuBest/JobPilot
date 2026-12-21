@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,8 @@ import pytest
 
 from backend.config import DevelopmentSettings, GemmaStages
 from workbench.agents import Role
+from workbench.capture import session as capture_session
+from workbench.knowledge import runtime, sources, usage
 from workbench.logger import request_context
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_usage import TurnMeter, measure_trial, start_meter
@@ -588,6 +591,62 @@ def _invoke_once(
     item.update(overrides)
     session.receive(json.dumps(dict(method="item/completed", params=params)).encode())
     return result
+
+
+@pytest.mark.parametrize("name", ["run_tests", "verify_python", "read_batch"])
+@pytest.mark.parametrize("mode", ["provide", "tamper", "off", "withdrawn"])
+def test_failure_lookup_is_bound_to_original_reply(name: str, mode: str) -> None:
+    from contextlib import nullcontext
+
+    request = "a" * 32
+    reading = name == "read_batch"
+    original: dict[str, Any] = (
+        agent_tools._result(error="invalid_arguments")
+        if reading
+        else agent_tools._result("1 failed", "check_failed", 1)
+    )
+    args: dict[str, object] = {"items": []} if reading else {"path": "tests/test_sample.py"}
+    if name == "verify_python":
+        args = {"path": "sample.py", "tests": "tests/test_sample.py"}
+    entries = list(sources._procedures(Counter({"K11": 1, "K12": 1}), Counter()))
+    with (
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(runtime, "is_request_tracked", return_value=True),
+        patch.object(capture_session, "current", return_value=Mock(request_id=request)),
+        patch.object(
+            sources, "catalog", return_value=([] if mode == "withdrawn" else entries, 0)
+        ) as read,
+        patch.object(usage, "record") as record,
+        patch.object(agent_tools, "call_tool", return_value=original),
+        patch.object(agent_tools, "call_read_batch", return_value=[original]),
+        runtime.development_knowledge() if mode != "off" else nullcontext(),
+        runtime.track_role(request, "b" * 32) as role,
+    ):
+        role.items = ()
+        session = _reader(sources.ROOT, Role.BACKEND_DEVELOPER, can_write=True, evaluation=False)
+        session.evidence = Mock()
+        if mode == "tamper":
+            with pytest.raises(ValueError, match="遇错参考"):
+                _invoke_once(
+                    session, name, args, status="failed", contentItems=original["contentItems"]
+                )
+            session.evidence.confirm.assert_not_called()
+        else:
+            reply = _invoke_once(session, name, args, status="failed")
+            body = json.loads(reply["contentItems"][0]["text"])
+            if mode == "provide":
+                assert ("K12" if reading else "K11") in body.pop("reference")
+            assert body == json.loads(original["contentItems"][0]["text"])
+            confirmed = session.evidence.confirm.call_args.args[0]
+            assert confirmed["contentItems"] == original["contentItems"]
+            assert _invoke_once(session, name, args, status="failed") == original
+        assert read.call_count == int(mode != "off")
+    assert record.call_args_list[0].kwargs["trigger"] == "start"
+    if mode == "off":
+        assert record.call_count == 1
+    else:
+        assert record.call_count == 2 and record.call_args.kwargs["trigger"] == "failure"
+        assert record.call_args.kwargs["provided"] is (mode == "provide")
 
 
 @pytest.mark.parametrize("name", ["search_code", "inspect_code"])

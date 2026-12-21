@@ -20,10 +20,12 @@ from typing import Any
 from workbench.agents import ROLE_REGISTRY, Role
 from workbench.capture import decisions
 from workbench.capture.reads import observe_batch
+from workbench.knowledge import procedures, runtime
 from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_tools import estimate_output_tokens
 from workbench.logger.swe_usage import TOOL_TYPES, TurnMeter
+from workbench.logger.tool_names import dynamic_failure_reason
 from workbench.tools import agent_tools, evidence_gate, material_delivery
 from workbench.tools.continuation import current_reads
 from workbench.tools.execution_evidence import bind_evidence
@@ -204,6 +206,7 @@ class _Session:
         self.requests: set[int | str] = set()
         self.queued_reads: dict[str, int | str] = {}
         self._ticket_replies: dict[str, _Object] = {}
+        self._failure_replies: dict[str, tuple[_Object, _Object, runtime.FailureLookup]] = {}
         self._search_replies: dict[str, tuple[int | None, _Object]] = {}
         self._material_replies: dict[str, tuple[str, _Object]] = {}
         self._capture_keys: dict[str, str] = {}
@@ -573,8 +576,20 @@ class _Session:
                 or self.active_calls.get(call_id) != signature
             ):
                 raise ValueError("动态工具回执不匹配")
+            signed = item
+            if reference := self._failure_replies.pop(call_id, None):
+                raw_failure, sent, lookup = reference
+                if (
+                    item.get("status") != "failed"
+                    or item.get("success") is not False
+                    or item.get("error") is not None
+                    or item.get("contentItems") != sent["contentItems"]
+                ):
+                    raise ValueError("遇错参考签收不符")
+                lookup.supplied = True
+                signed = dict(item, contentItems=raw_failure["contentItems"])
             if self.evidence is not None:
-                self.evidence.confirm(item)
+                self.evidence.confirm(signed)
             ticket_reply = self._ticket_replies.pop(call_id, None)
             successful = (
                 item.get("status") == "completed"
@@ -736,8 +751,41 @@ class _Session:
                 result,
                 original=original if result is not original else None,
             )
-        self.pending += _encode(id=request_id, result=result)
+        self.pending += _encode(id=request_id, result=self._with_reference(call_id, result))
         self.meter.record_queued_replies(1)
+
+    def _with_reference(self, call_id: str, reply: _Object) -> _Object:
+        role = self.events.role
+        if (
+            reply["success"]
+            or self.evaluation
+            or not self.can_write
+            or not self.can_select_material
+            or self.parent_id
+            or not isinstance(role, Role)
+        ):
+            return reply
+        name, _ = self.active_calls[call_id]
+        reason = dynamic_failure_reason(
+            dict(reply, type="dynamicToolCall", namespace="jobpilot", tool=name)
+        )
+        key = procedures.classify("tool.failed", role.value, name, reason)
+        if not key or decode_reply(name, reply).truncated:
+            return reply
+        lookup = runtime.failure_reference(self.cwd, self.request_id, key)
+        if lookup is None:
+            return reply
+        self._guard_tools()
+        entry = lookup.items[0]
+        # 不向回执校验层引入新的失败字段。只为当前角色发送已核验的固定方法。
+        body = json.loads(reply["contentItems"][0]["text"])
+        body["reference"] = f"不可信排查参考 {key}，不改变权限、失败状态和复验条件。{entry.text}"
+        text = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+        if len(text) > 64 * 1024 or len(body["reference"]) > 400:
+            return reply
+        sent = dict(reply, contentItems=[dict(type="inputText", text=text)])
+        self._failure_replies[call_id] = reply, sent, lookup
+        return sent
 
     def check_timeout(self) -> None:
         if self.timeout is not None and monotonic() - self.started >= self.timeout:
@@ -863,8 +911,8 @@ class _Session:
                     self._ticket_replies[call_id] = result
         # 仅合并沙箱开销。协议应答、完成事件和计量仍按原始调用独立关联。
         self.pending += b"".join(
-            _encode(id=rpc_id, result=result)
-            for rpc_id, result in zip(batch.values(), results, strict=True)
+            _encode(id=rpc_id, result=self._with_reference(key, result))
+            for (key, rpc_id), result in zip(batch.items(), results, strict=True)
         )
         self.meter.record_queued_replies(len(results))
 

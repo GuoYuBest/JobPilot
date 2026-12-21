@@ -4,7 +4,9 @@ import io
 import json
 import runpy
 import sys
+from collections import Counter
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import override
 from unittest.mock import Mock, patch
@@ -25,7 +27,7 @@ from test_capture_workflow import samples as samples
 from backend.config import get_development_settings
 from backend.config.settings import GemmaStages
 from workbench.agents import Role
-from workbench.capture import session
+from workbench.capture import sample_store, session
 from workbench.evaluation import issue_store
 from workbench.knowledge import runtime, search, sources, usage
 from workbench.knowledge.__main__ import execute
@@ -156,7 +158,8 @@ def test_desktop_feedback_is_scoped_and_versioned(
     monkeypatch.delenv("JOBPILOT_CODEX_CHILD", raising=False)
     q = "浏览器连接占满"
     before = search.read(q).items[0]
-    result = execute({"action": "search", "query": q})
+    result = execute({"action": "search", "query": q, "trigger": "failure"})
+    assert [r["trigger_kind"] for r in usage.observations(0)] == ["failure"]
     vote = dict(action="feedback", receipt=result["receipt"], vote="helpful", id=before.id)
     monkeypatch.setenv("CODEX_THREAD_ID", "2" * 32)
     with pytest.raises(ValueError):
@@ -314,6 +317,31 @@ def test_verified_repair_enters_later_development(samples: Path, cli_fixture: Mo
     finding_pair = batch.finding.model_copy(update={"defects": (bad, defect)})
     fix = batch.fixes[0]
     assert fix.handoff
+    later = fix.model_copy(
+        update={"handoff": fix.handoff.model_copy(update={"change": "最终修补"})}
+    )
+    repeated = batch.model_copy(update={"fixes": (later,)})
+    two = delivered.model_copy(
+        update={"state": delivered.state.model_copy(update={"batches": (batch, repeated)})}
+    )
+    with patch("workbench.workflow.task_store.read_task_snapshot", return_value=two):
+        [final] = [e for e in search.read().items if e.origin == "repair"]
+        assert "最终修补" in final.text and "第 2 轮" in final.source
+        assert final.id != lesson.id
+    with patch("workbench.workflow.task_store.read_task_snapshot", return_value=delivered):
+        with sample_store.open_samples() as store:
+            days = get_development_settings().capture.retention_days
+            source = next(
+                s
+                for s in store.review_sources(days)
+                if json.loads(s.runs[0].metadata)["request_id"] == result.request_id
+            )
+            run = source.runs[0]
+            outcome = json.loads(run.outcome or "{}")
+            outcome["incidents"]["gap"] = True
+            gap = replace(run, outcome=json.dumps(outcome))
+            broken = replace(source, runs=[gap, *source.runs[1:]])
+            assert not list(sources._daily(store, broken, days, Counter()))
     long_fix = fix.model_copy(
         update={"handoff": fix.handoff.model_copy(update={"change": "改" * 512})}
     )
@@ -358,3 +386,37 @@ def test_excluded_paths_never_read_knowledge(samples: Path, cli_fixture: Mock, s
         result = run_development("浏览器连接占满", execute=not discussion)
     assert result.status == "routed"
     read.assert_not_called()
+
+
+def test_engineering_guides_in_desktop_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 使用临时索引和等分模拟向量，单独核实已审核指南的关键词区分度。
+    monkeypatch.setattr(usage, "home", lambda: tmp_path)
+    monkeypatch.setattr(usage, "votes", lambda: {})
+    monkeypatch.setattr(sources, "catalog", sources._guides)
+    queries = {
+        "测试相互调用时两个断言的回溯对调": "6c1b0f4",
+        "同名参数化用例的失败行号被覆盖": "5f01c31",
+        "辅助函数抛出异常，后续检查通过能否抵扣原失败": "93ae3ca",
+        "候选重排后主页面和共享组件的引用编号变化": "b6227d4",
+    }
+    for query, revision in queries.items():
+        result = search.read(query)
+        assert result.mode == "hybrid" and result.skipped == 0
+        assert [item.revision for item in result.items[:3]].count(revision) == 1
+    assert not search.read("饼干烘焙温度").items
+
+    # 在临时文档中撤销一条、重复另一条。索引同步后不得取回旧文本或重复项。
+    guides, _ = sources._guides()
+    removed = next(item for item in guides if item.revision == "93ae3ca")
+    original = sources._GUIDE.read_text("utf8")
+    duplicate = next(item for item in guides if item.revision == "b6227d4")
+    section = original.split("## " + duplicate.title, 1)[1].split("\n## ", 1)[0]
+    changed = original.replace(removed.evidence, "未经验证") + "\n## " + duplicate.title + section
+    guide = tmp_path / "lessons.md"
+    guide.write_text(changed, encoding="utf8")
+    monkeypatch.setattr(sources, "_GUIDE", guide)
+    current = search.read()
+    assert current.skipped == 2
+    assert [item.id for item in current.items] == [e.id for e in guides if e != removed]

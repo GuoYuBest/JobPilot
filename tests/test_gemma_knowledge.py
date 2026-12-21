@@ -52,6 +52,49 @@ def catalog(monkeypatch: pytest.MonkeyPatch) -> Mock:
     return read
 
 
+@pytest.mark.parametrize(
+    ("query", "code"),
+    [
+        ("pytest 交叉调用出现断言异常", "G6"),
+        ("pytest 参数化失败没有行号", "G7"),
+        ("测试辅助函数异常未定位", "G8"),
+        ("跨组件定位漏掉主定义", "G9"),
+    ],
+)
+def test_guide_precedence_and_withdrawal(
+    records: Records, client: Mock, catalog: Mock, query: str, code: str
+) -> None:
+    guides, skipped = sources._guides()
+    assert not skipped
+    client.return_value = _answer("[1]")
+    catalog.return_value[0].extend(guides)
+    query_features.select_candidates(query, ["alpha", "beta"])
+    sent = client.call_args.args[0][0].text
+    assert sent.startswith(f"【Gemma 经验 v1/{code}】")
+    catalog.return_value = ([], 0)
+    query_features.select_candidates(query, ["alpha", "beta"])
+    assert not client.call_args.args[0][0].text.startswith("【Gemma 经验")
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "辅助函数异常未定位",
+        "参数化页面定位",
+        "相互调用的回溯",
+        "不涉及测试，辅助函数异常未定位",
+        "参数化行号，不涉及 pytest",
+    ],
+)
+def test_empty_topic_does_not_match_unrelated_code(
+    records: Records, client: Mock, catalog: Mock, query: str
+) -> None:
+    catalog.return_value[0].extend(sources._guides()[0])
+    client.return_value = _answer("[1]")
+    query_features.select_candidates(query, ["alpha", "beta"])
+    assert not client.call_args.args[0][0].text.startswith("【Gemma 经验")
+
+
 def test_lookup_sends_real_messages_once(records: Records, client: Mock, catalog: Mock) -> None:
     client.return_value = _answer("[1]")
     assert query_features.select_candidates(_QUERY, ["alpha", "beta"]) == (1,)

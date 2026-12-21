@@ -6,8 +6,9 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from time import perf_counter
 from typing import TYPE_CHECKING
 
 from workbench.capture import session
@@ -29,6 +30,13 @@ def development_knowledge() -> Iterator[None]:
 
 
 @dataclass
+class FailureLookup:
+    items: tuple["Entry", ...]
+    latency_ms: float
+    supplied: bool = False
+
+
+@dataclass
 class _Call:
     owner: str
     items: tuple["Entry", ...] | None = None
@@ -36,6 +44,7 @@ class _Call:
     lesson: str = ""
     completed: bool = False
     latency_ms: float | None = None
+    failures: dict[str, FailureLookup | None] = field(default_factory=dict)
 
 
 _call = ContextVar[_Call | None]("knowledge_role", default=None)
@@ -53,16 +62,20 @@ def track_role(request: str, call_id: str) -> Iterator[_Call]:
         yield state
     finally:
         _call.reset(token)
-        if state.items is not None:
+        lookups: tuple[_Call | FailureLookup | None, ...] = (state, *state.failures.values())
+        for lookup in lookups:
+            if lookup is None or lookup.items is None:
+                continue
             try:
                 from . import usage
 
                 usage.record(
                     state.owner,
-                    state.items,
-                    provided=state.supplied,
+                    lookup.items,
+                    provided=lookup.supplied,
                     result="completed" if state.completed else "failed",
-                    latency_ms=state.latency_ms,
+                    latency_ms=lookup.latency_ms,
+                    trigger="start" if lookup is state else "failure",
                 )
             except Exception:
                 _warn()
@@ -74,6 +87,45 @@ def current_reference() -> str:
         state.supplied = True
         return state.lesson
     return ""
+
+
+def failure_reference(root: Path, request: str, key: str) -> FailureLookup | None:
+    """仅使用宿主工具名和固定错误码，按当前有效方法编号精确检索。"""
+    state = _call.get()
+    if not _enabled.get() or state is None or state.items is None:
+        return None
+    from workbench.models.codex_workspace import CHILD_MARKER, in_evaluation
+
+    from . import procedures, sources
+
+    scope = session.current()
+    if (
+        CHILD_MARKER in os.environ
+        or in_evaluation()
+        or root != sources.ROOT
+        or not scope
+        or scope.request_id != request
+        or not is_request_tracked(request)
+    ):
+        return None
+    if key in state.failures or key not in procedures.BY_KEY:
+        return None
+    state.failures[key] = None
+    started = perf_counter()
+    try:
+        identity = sources.digest("procedure", key)[:32]
+        hits = tuple(
+            e for e in sources.catalog()[0] if e.origin == "procedure" and e.id == identity
+        )
+        lookup = FailureLookup(hits, (perf_counter() - started) * 1000)
+        state.failures[key] = lookup
+        if len(hits) == 1 and not (
+            state.supplied and any(hit.id == identity for hit in state.items)
+        ):
+            return lookup
+    except Exception:
+        _warn()
+    return None
 
 
 def reference(text: str, material: dict[str, object] | None, root: Path) -> None:

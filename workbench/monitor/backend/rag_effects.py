@@ -38,6 +38,7 @@ class _Observation(BaseModel):
     selected: _Version | None
     vote: Literal["helpful", "unhelpful", "unused"] | None
     latency_ms: float | None = Field(ge=0, le=2**53 - 1)
+    trigger_kind: usage.Trigger | None = None
 
     @model_validator(mode="after")
     def check_usage(self) -> "_Observation":
@@ -164,7 +165,11 @@ class _Task:
 
 
 def _task(
-    score: RequestScore, trace: _Trace, receipts: dict[str, _Observation], now: float
+    score: RequestScore,
+    trace: _Trace,
+    receipts: dict[str, _Observation],
+    now: float,
+    followups: dict[str, list[_Observation]],
 ) -> _Task | None:
     if (
         score.intent != "execution"
@@ -181,6 +186,7 @@ def _task(
     if not first or first not in receipts or len(calls) != len(set(calls)):
         return None
     linked = [receipts[c] for c in calls if c in receipts]
+    linked.extend(row for c in calls if c in receipts for row in followups.get(c, ()))
     # 日志时间向下截断到毫秒，回执为浮点秒。
     if any(not start <= r.created < trace.finished + 0.001 for r in linked):
         return None
@@ -239,8 +245,14 @@ def _task(
 
 def _history(directory: Path, rows: list[_Observation], now: float) -> tuple[list[_Task], int]:
     # 历史回执已有调用摘要。仅在内存中用日志复算，不引入明文标识或新关联表。
-    counts = Counter(r.owner for r in rows if r.result)
-    receipts = {r.owner: r for r in rows if r.result and counts[r.owner] == 1}
+    # 只有调用前的回执可决定首次提供分组。遇错时同一角色可以另有检索。
+    initial = [r for r in rows if r.result and r.trigger_kind != "failure"]
+    counts = Counter(r.owner for r in initial)
+    receipts = {r.owner: r for r in initial if counts[r.owner] == 1}
+    followups: dict[str, list[_Observation]] = {}
+    for row in rows:
+        if row.result and row.trigger_kind == "failure":
+            followups.setdefault(row.owner, []).append(row)
     if not receipts:
         return [], 0
     traces: dict[str, _Trace] = {}
@@ -259,7 +271,7 @@ def _history(directory: Path, rows: list[_Observation], now: float) -> tuple[lis
     tasks = []
     for score in scores:
         try:
-            task = _task(score, traces[score.request_id], receipts, now)
+            task = _task(score, traces[score.request_id], receipts, now, followups)
         except (ValueError, RecursionError):
             invalid += 1
             continue

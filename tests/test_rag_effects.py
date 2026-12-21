@@ -2,11 +2,12 @@
 
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from time import time
 from unittest.mock import Mock, patch
 
+import pytest
 import test_development as dev
 from fastapi.testclient import TestClient
 from test_candidate_api import _HEADERS, _ORIGIN
@@ -19,12 +20,55 @@ from test_knowledge import model as model
 
 from workbench.agents import Role
 from workbench.capture import session
+from workbench.evaluation.evaluation import measure
 from workbench.knowledge import runtime, sources, usage
+from workbench.monitor.backend.event_feed import iter_history
 from workbench.monitor.backend.monitor_api import create_app
 from workbench.monitor.backend.rag_effects import read_effects
 from workbench.workflow.entry import ChatRequest, run_development
 
 _URL = "/api/rag/effects"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("repeat", [False, True])
+def test_compare_isolated_development(
+    samples: Path, cli_fixture: Mock, model: _Local, enabled: bool, repeat: bool
+) -> None:
+    """每次全新库和脚本化角色，比较实际提示交付与统计边界，不拟合模型收益。"""
+    symptom = "测试辅助函数抛出异常，只有排查入口和未确认的复验凭证"
+    if repeat:
+        symptom = "同名的参数化测试失败后行号丢失"
+    repair = (dev._defects(1, review=True), dev._completed("已处理"), dev._PASSED)
+    dev._set_replies(
+        cli_fixture,
+        dev._decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(dev._DOCUMENT),
+        dev._development_plan(dev._BACKEND_TASK),
+        dev._completed("初版"),
+        dev._PASSED,
+        *(repair * 2 if repeat else ()),
+        dev._AUDIT,
+    )
+    with session.development_cli(), runtime.development_knowledge() if enabled else nullcontext():
+        result = run_development(ChatRequest(text=symptom), execute=True)
+    assert result.status == "routed"
+    first = cli_fixture.call_args_list[3].kwargs["input"].decode()
+    assert ("历史开发参考" in first) is enabled
+    scores, invalid, fragments = measure(iter_history(samples.parent))
+    assert not invalid and not fragments
+    [score] = scores
+    assert score.first_pass is (not repeat) and score.repairs == (2 if repeat else 0)
+    window = read_effects(samples.parent).windows[0]
+    assert window.all.tasks == int(enabled)
+    if enabled:
+        assert window.provided.tasks == 1 and not window.unlinked
+        assert window.all.first_pass.value == int(not repeat)
+        assert window.all.recurrence.value == (1 if repeat else None)
+        assert window.all.tokens.value is None
+    else:
+        assert not window.workbench.queries
+    print("scripted", enabled, repeat, score.first_pass, score.repairs, score.elapsed_ms)
 
 
 def test_scope_and_missing_storage(client: TestClient, path: Path) -> None:
@@ -83,7 +127,7 @@ def test_legacy_feedback_windows_and_read_only_refresh(client: TestClient, path:
     usage.record(session.alias("separate"), [guide], provided=False, result="completed")
     with closing(sqlite3.connect(db_path)) as db, db:
         db.execute(
-            "INSERT INTO usage VALUES(?,?,?,'private',0,NULL,NULL,NULL,NULL)",
+            "INSERT INTO usage(id,owner,created,versions,provided) VALUES(?,?,?,'private',0)",
             ("bad", owner, time()),
         )
     before = db_path.read_bytes()
@@ -206,6 +250,14 @@ def test_lost_first_developer_never_reassigns_group(
         db.execute("UPDATE usage SET provided=0 WHERE rowid=(SELECT min(rowid) FROM usage)")
     before = read_effects(directory).windows[0]
     assert before.not_provided.tasks == 1 and before.workbench.provided == 1
+    # 第一位开发者在中途取得参考，不能移入首次提供组，也不能让原记录失配。
+    with closing(sqlite3.connect(usage.home() / "usage.sqlite3")) as db, db:
+        db.execute("""INSERT INTO usage(id,owner,created,versions,provided,result,trigger_kind)
+            SELECT 'during',owner,created,versions,1,result,'failure' FROM usage
+            ORDER BY rowid LIMIT 1""")
+    during = read_effects(directory).windows[0]
+    assert during.not_provided.tasks == 1 and during.provided.tasks == 0
+    assert during.workbench.provided == 2 and during.unlinked == 0
     logfile = directory / "llm.jsonl"
     events = [json.loads(line) for line in logfile.read_text("utf8").splitlines()]
     logfile.write_text(
@@ -217,4 +269,4 @@ def test_lost_first_developer_never_reassigns_group(
         "utf8",
     )
     after = read_effects(directory).windows[0]
-    assert not after.all.tasks and not after.provided.tasks and after.unlinked == 2
+    assert not after.all.tasks and not after.provided.tasks and after.unlinked == 3

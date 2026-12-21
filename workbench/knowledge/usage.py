@@ -7,6 +7,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import RLock
 from time import time
+from typing import Literal
 from uuid import uuid4
 
 from backend.config import get_development_settings
@@ -15,6 +16,7 @@ from workbench.capture import sample_store
 from .sources import Entry
 
 _lock = RLock()
+type Trigger = Literal["manual", "start", "failure"]
 
 
 def home(*, create: bool = True) -> Path:
@@ -40,8 +42,8 @@ def _path(*, create: bool) -> Path:
     return path
 
 
-def _has_latency(db: sqlite3.Connection) -> bool:
-    return any(row[1] == "latency_ms" for row in db.execute("PRAGMA table_info(usage)"))
+def _columns(db: sqlite3.Connection) -> set[str]:
+    return {row[1] for row in db.execute("PRAGMA table_info(usage)")}
 
 
 def observations(since: float) -> Iterator[sqlite3.Row]:
@@ -53,10 +55,14 @@ def observations(since: float) -> Iterator[sqlite3.Row]:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             db.row_factory = sqlite3.Row
-            timing = "latency_ms" if _has_latency(db) else "NULL AS latency_ms"
+            columns = _columns(db)
+            timing = "latency_ms" if "latency_ms" in columns else "NULL AS latency_ms"
+            trigger = "trigger_kind" if "trigger_kind" in columns else "NULL AS trigger_kind"
             yield from db.execute(
                 "SELECT owner, created, versions, provided, result, selected, vote, "
                 + timing
+                + ", "
+                + trigger
                 + " FROM usage WHERE created>=?",
                 (since,),
             )
@@ -74,8 +80,11 @@ def _store() -> Iterator[sqlite3.Connection]:
                 versions TEXT NOT NULL,
                 provided INTEGER NOT NULL, result TEXT, selected TEXT, vote TEXT,
                 latency_ms REAL)""")
-            if not _has_latency(db):
+            columns = _columns(db)
+            if "latency_ms" not in columns:
                 db.execute("ALTER TABLE usage ADD COLUMN latency_ms REAL")
+            if "trigger_kind" not in columns:
+                db.execute("ALTER TABLE usage ADD COLUMN trigger_kind TEXT")
             days = get_development_settings().capture.retention_days
             db.execute("DELETE FROM usage WHERE created<?", (time() - days * 86400,))
             yield db
@@ -88,14 +97,24 @@ def record(
     provided: bool,
     result: str | None = None,
     latency_ms: float | None = None,
+    trigger: Trigger = "manual",
 ) -> str:
     receipt = uuid4().hex
     versions = json.dumps({item.id: item.version for item in items})
     with _store() as db:
         db.execute(
-            "INSERT INTO usage(id,owner,created,versions,provided,result,latency_ms) "
-            "VALUES(?,?,?,?,?,?,?)",
-            (receipt, owner, time(), versions, int(provided and bool(items)), result, latency_ms),
+            "INSERT INTO usage(id,owner,created,versions,provided,result,latency_ms,trigger_kind) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                receipt,
+                owner,
+                time(),
+                versions,
+                int(provided and bool(items)),
+                result,
+                latency_ms,
+                trigger,
+            ),
         )
     return receipt
 

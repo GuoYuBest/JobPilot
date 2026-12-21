@@ -60,6 +60,26 @@ _CUES = {
         ("只读", "页面 文案 表单"),
         "只读限制、残留交互与历史提示",
     ),
+    "G6": _Cue(
+        "pytest 交叉调用导致断言错位",
+        ("pytest", "交叉调用 相互调用", "断言 回溯"),
+        "失败节点数、回溯次序与对应测试函数范围",
+    ),
+    "G7": _Cue(
+        "参数化测试丢失失败行号",
+        ("pytest", "参数化 parametrize", "行号 摘要 定位"),
+        "参数化失败顺序、整组回溯和逐项短摘要",
+    ),
+    "G8": _Cue(
+        "测试函数外异常与未确认的复验凭证",
+        ("pytest", "辅助函数 函数外", "未定位 异常 签收"),
+        "测试入口与实际出错行的区别、异常类别和签收状态",
+    ),
+    "G9": _Cue(
+        "跨组件定位纠正漏掉主定义",
+        ("主定义", "跨组件 跨文件", "定位 纠正"),
+        "业务对象和当前候选中的组件直接引用关系",
+    ),
 }
 _ACTIONS = {
     "locate": "仅在符合本轮定位目标时，优先看能直接证明下列内容的候选",
@@ -155,14 +175,31 @@ def select_reference(
     )
     if corrected:
         return _prefix(next(iter(corrected)), action) if len(corrected) == 1 else ""
+    # 通用分词会移除“测试”。只对测试指南归一化这个主题，仍按原规则排除否定词。
+    topic = text[:16000].replace("不涉及", "不包含")
+    if "不涉及" in text:
+        terms = corrections.topic_terms(topic)
+    test_terms = (
+        corrections.topic_terms(topic.replace("测试", " pytest ")) if "测试" in topic else terms
+    )
+
+    def matches_topic(group: str, available: set[str]) -> bool:
+        for word in group.split():
+            required = _extract_terms(word, expand_context=False)
+            if required and required <= available:
+                return True
+        return False
+
     matches = [
         key
         for key, cue in _CUES.items()
         if all(
-            any(_extract_terms(word, expand_context=False) <= terms for word in group.split())
+            matches_topic(group, test_terms if key in ("G6", "G7", "G8") else terms)
             for group in cue.topics
         )
     ]
+    if "K11" in matches and any(code in matches for code in ("G6", "G7", "G8")):
+        matches.remove("K11")
     if len(matches) != 1:
         return ""
     key = matches[0]

@@ -22,6 +22,7 @@ class _Command(BaseModel):
 class _Lookup(_Command):
     action: Literal["search"]
     query: str = Field(min_length=1, max_length=200)
+    trigger: usage.Trigger = "manual"
 
 
 class _Vote(_Command):
@@ -40,7 +41,9 @@ def execute(data: object) -> dict[str, object]:
 
         result, latency_ms = timed_read(command.query)
         offered = result.items[:3]
-        receipt = usage.record(owner, offered, provided=True, latency_ms=latency_ms)
+        receipt = usage.record(
+            owner, offered, provided=True, latency_ms=latency_ms, trigger=command.trigger
+        )
         return {
             "receipt": receipt,
             "mode": result.mode,

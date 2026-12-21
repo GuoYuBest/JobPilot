@@ -42,6 +42,16 @@ _REVIEWED = {
     "只读页面残留分析操作提示": (
         "6659736aafc5d8a167d725332449c8dcfc330625874ede4a11cd4f6b4b18082f"
     ),
+    "pytest 交叉调用导致断言错位": (
+        "caf3e5304a5a6fb38027c32b3bd198966c71552854ff8a3d230b37dd9832fc57"
+    ),
+    "参数化测试丢失失败行号": ("e619650e83ba4158ac377f2c9738c809ecd91da0b6b6a8d3c2dd9473869280d1"),
+    "测试函数外异常与未确认的复验凭证": (
+        "b16dffe5af244a1ae1000cf65b5bd0acf1b109e4fbee041f2abd6da0ac9e3548"
+    ),
+    "跨组件定位纠正漏掉主定义": (
+        "09857d16d81a09e8ee1ed9bd21a211fb19ba18c703debdbea7ba019eb69c0115"
+    ),
 }
 _BLOCKED = re.compile(
     r"(?i)(?:[\w.-]+@|[a-z]:[/\\]|[/\\]users[/\\]|[a-z0-9_-]{32,}|[<>]|"
@@ -163,8 +173,16 @@ def _repairs(task: "DevelopmentTask", version: str) -> Iterator[Entry | None]:
     plan = task.state.breakdown
     if not receipt or not plan:
         return
+    # 同一开发项再次被退回时，之前的修补尚不足以证明问题解决。
+    latest = {
+        number: n
+        for n, batch in enumerate(task.state.batches, 1)
+        for number in batch.finding.repair_ids(plan)
+    }
     for n, batch in enumerate(task.state.batches, 1):
         for number, fix in zip(batch.finding.repair_ids(plan), batch.fixes, strict=True):
+            if latest[number] != n:
+                continue
             handoff = fix.handoff
             if not handoff or not handoff.passed or not handoff.root_cause:
                 continue
@@ -316,15 +334,14 @@ def _daily(
     task = None
     if confirmed and meta["version"] == 2 and isinstance(last.get("delivery"), dict):
         task = _confirmed_task(request, last["delivery"])
-        if task and counts is not None:
-            yield from _repairs(task, case.version)
     if counts is not None and not any(e.event == "capture.gap" for e in case.events):
         counts.update(_categories(snapshot))
     if task and task.delivery:
         # confirm_delivery 只绑定回执，没有调用或日志处理器。开发批次仍须逐一核实。
         final = snapshot.runs[-1]
         if (
-            final.resume
+            len(snapshot.runs) > 1
+            and final.resume
             and not final.records
             and last.get("incidents") in ({"events": [], "gap": True}, {"events": [], "gap": False})
             and all(
@@ -332,6 +349,8 @@ def _daily(
                 for run in snapshot.runs[:-1]
             )
         ):
+            if counts is not None:
+                yield from _repairs(task, case.version)
             yield from _corrections(case, request, task.delivery.commit_id)
     elif meta["source"] == "desktop" and last["status"] == "desktop_completed":
         yield from _corrections(case, request, meta["revision"])
