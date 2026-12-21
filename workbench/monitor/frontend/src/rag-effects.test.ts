@@ -10,9 +10,33 @@ const noQueries = {
 }
 const missing = { value: null, n: 0 }
 const noTasks = { tasks: 0, first_pass: missing, recurrence: missing, repairs: missing, elapsed_ms: missing, tokens: missing }
+const noCalls = { calls: 0, reviewed: 0, corrected: 0, correction_rate: null }
+const noGemma: Period['gemma'] = {
+  unavailable: false, invalid: 0,
+  rows: (['a', 'b', 'c', 'd', 'e', 'de', 'f', 'g', 'h', 'i', 'desktop_b'] as const).map(stage => ({
+    stage, legacy: 0, skipped: 0, errors: 0, queries: 0, matched: 0, provided: 0, failed: 0, adopted: 0,
+    feedback: 0, hit_rate: null, adoption_rate: null, with_hint: noCalls, without_hint: noCalls,
+  })),
+}
+const expansion = {
+  ...noGemma.rows[0], legacy: 1, skipped: 2, errors: 3, queries: 10, matched: 6, provided: 5, failed: 2,
+  adopted: 2, feedback: 3, hit_rate: 0.6, adoption_rate: 2 / 3,
+  with_hint: { calls: 5, reviewed: 2, corrected: 1, correction_rate: 0.2 },
+  without_hint: { ...noCalls, calls: 4 },
+}
+const gemma = {
+  unavailable: false, invalid: 1, rows: noGemma.rows.map(row => {
+    if (row.stage === 'a') return expansion
+    if (row.stage === 'h') return { ...expansion, stage: row.stage, adopted: 0, adoption_rate: 0 }
+    if (row.stage === 'desktop_b') return {
+      ...row, queries: 4, matched: 0, hit_rate: 0, without_hint: { calls: 4, reviewed: 1, corrected: 0, correction_rate: 0 },
+    }
+    return row
+  }),
+}
 const empty: Period = {
   days: 7, desktop: noQueries, workbench: noQueries, total: noQueries,
-  all: noTasks, provided: noTasks, not_provided: noTasks, unlinked: 0,
+  all: noTasks, provided: noTasks, not_provided: noTasks, unlinked: 0, gemma: noGemma,
 }
 const desktop = {
   queries: 5, matched: 4, provided: 4, feedback: 3, adopted: 2, helpful: 1, unhelpful: 1,
@@ -33,8 +57,10 @@ const all = {
   tasks: 2, first_pass: { value: 0.5, n: 2 }, recurrence: zero, repairs: { value: 0.5, n: 2 },
   elapsed_ms: { value: 90000, n: 2 }, tokens: { value: 1200, n: 1 },
 }
-const period: Period = { days: 30, desktop, workbench, total, all, provided, not_provided: other, unlinked: 1 }
+const period: Period = { days: 30, desktop, workbench, total, all, provided, not_provided: other, unlinked: 1, gemma }
 const report = { generated_at: '2026-02-01T11:22:33.001234Z', windows: [period, empty], invalid: 2, history_unavailable: false }
+const legacy = { ...period, gemma: undefined }
+const legacyEmpty = { ...empty, gemma: undefined }
 
 test('校验 RAG 效果的时间、计数、分母、来源与分组，缺证据时不能以零冒充', async t => {
   let body: unknown
@@ -43,7 +69,22 @@ test('校验 RAG 效果的时间、计数、分母、来源与分组，缺证据
   for (const change of [
     { generated_at: '2026-02-01' }, { history_unavailable: 1 }, { invalid: -1 },
     { windows: [] }, { windows: [empty, period] }, { windows: [empty, empty] },
+    { windows: [legacy, empty] }, { windows: [period, legacyEmpty] },
+    { windows: [{ ...legacy, days: 0 }] }, { windows: [{ ...legacy, unknown: 1 }] },
+    { windows: [{ ...legacy, total: noQueries }] },
     ...[
+      { gemma: null }, { gemma: { ...gemma, unavailable: true } }, { gemma: { ...gemma, rows: [] } },
+      { gemma: { ...gemma, invalid: -1 } }, { gemma: { unavailable: true, invalid: 1, rows: [] } },
+      { gemma: { ...gemma, rows: [...gemma.rows.slice(0, -1), { ...expansion, stage: 'desktop_b' }] } },
+      ...[
+        { stage: 'b' }, { stage: 'A' }, { skipped: -1 }, { legacy: 1.5 }, { errors: null }, { failed: 8 },
+        { hit_rate: 0 }, { adoption_rate: null }, { adopted: 4 }, { feedback: 6 }, { matched: 0 },
+        { without_hint: { ...expansion.without_hint, correction_rate: 0 } },
+        { without_hint: { ...expansion.without_hint, calls: 5 } },
+        { with_hint: { ...expansion.with_hint, correction_rate: 0.5 } },
+        { with_hint: { ...expansion.with_hint, reviewed: 6 } },
+        { with_hint: { ...expansion.with_hint, corrected: 3, correction_rate: 0.6 } },
+      ].map(change => ({ gemma: { ...gemma, rows: [{ ...expansion, ...change }, ...gemma.rows.slice(1)] } })),
       { days: 0 }, { unlinked: 6 }, { all: { ...all, tasks: 3 } },
       { total: { ...total, hit_rate: 0.3 } }, { total: { ...total, provided: 4 } },
       { workbench: { ...workbench, latency_ms: null } }, { desktop: { ...desktop, timed: -1 } },
@@ -56,6 +97,26 @@ test('校验 RAG 效果的时间、计数、分母、来源与分组，缺证据
   }
 })
 
+test('旧服务保留原有窗口和统计，提示重启，服务更新后刷新恢复 Gemma 数据', async t => {
+  let updated = false
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path === '/api/rag/comparison') return Response.json({ runs: [], limited: false, skipped: 0 })
+    if (path !== '/api/rag/effects') return Response.json([])
+    return Response.json(updated ? report : { ...report, windows: [legacy, legacyEmpty] })
+  })
+  const { page, browser, refresh, fire } = await mountMonitor(t, 'fixture')
+  browser.location.hash = '#rag-effects'
+  await refresh()
+  assert.match(page.textContent, /检索命中率70.0%.*工作台开发结果.*当前服务尚未提供 Gemma 统计，请重启工作台服务。/)
+  assert.doesNotMatch(page.textContent, /统计读取失败|带提示结果采纳率/)
+  await fire(page.one('button', '近 7 天'))
+  assert.match(page.textContent, /本期暂无开发查询记录.*当前服务尚未提供 Gemma 统计/)
+  updated = true
+  await fire(page.one('button', '刷新统计'))
+  assert.match(page.textContent, /本期没有可统计的 Gemma 经验查询/)
+  assert.doesNotMatch(page.textContent, /请重启工作台服务/)
+})
+
 test('质量评测下按需汇总，窗口切换不发请求，按明确反馈和有效任务分别展示观察统计', async t => {
   const calls: RequestInit[] = []
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
@@ -64,7 +125,8 @@ test('质量评测下按需汇总，窗口切换不发请求，按明确反馈�
     calls.push(init)
     if (calls.length === 2) return Response.json({ detail: '内部错误示例' }, { status: 503 })
     if (calls.length === 3) return Response.json({
-      ...report, history_unavailable: true, windows: [{ ...empty, desktop, total: desktop }],
+      ...report, history_unavailable: true,
+      windows: [{ ...empty, desktop, total: desktop, gemma: { unavailable: true, invalid: 0, rows: [] } }],
     })
     return Response.json(report)
   })
@@ -94,15 +156,32 @@ test('质量评测下按需汇总，窗口切换不发请求，按明确反馈�
     ['1,200', '1,200', '—'],
   ])
   assert.deepEqual(taskRows[1].all('small').map(cell => cell.textContent), ['1 个', '0 个', '1 个'])
+  const gemmaRows = (label: string) => main().all('table').find(el => el.attributes.get('aria-label') === label)!
+    .one('tbody').all('tr').map(tr => tr.all('td').map(td => td.textContent))
+  const rows = gemmaRows('Gemma 命中与纠错')
+  assert.equal(rows.length, 11)
+  assert.deepEqual(rows[0], ['A需求语义检索', '60.0%命中 6 / 10 次', '5', '66.7%采纳 2 / 3 次反馈', '20纠正 1 / 5 次 · 核验 2', '—纠正 — / 4 次 · 核验 0'])
+  assert.equal(rows[5][0], 'D/E联合选材')
+  assert.equal(rows[8][3], '不计采纳')
+  assert.equal(rows[10][3], '不计采纳')
+  assert.equal(rows[10][5], '0纠正 0 / 4 次 · 核验 1')
+  assert.match(main().textContent, /已排除 1 个样本记录异常的请求.*精简副本生成率 0.0%.*无法推断实际错误率/)
+  await click('记录覆盖')
+  assert.deepEqual(gemmaRows('Gemma 记录覆盖')[0], ['A需求语义检索', '1', '2', '3', '10', '1', '2'])
+  await click('命中与纠错')
   await click('近 7 天')
   assert.equal(main().one('button', '近 7 天').attributes.get('aria-pressed'), 'true')
   assert.match(main().textContent, /检索命中率—.*本期暂无开发查询记录.*本期没有可核实/)
+  assert.match(main().textContent, /本期没有可统计的 Gemma 经验查询/)
+  assert.equal(gemmaRows('Gemma 命中与纠错')[0][1], '—')
   assert.equal(calls.length, 1)
   await click('刷新统计')
   assert.match(main().textContent, /读取失败/)
   assert.doesNotMatch(main().textContent, /内部错误示例|暂无开发查询|检索命中率/)
   await click('刷新统计')
   assert.match(main().textContent, /检索命中率80.0%.*任务历史不可用/)
+  assert.match(main().textContent, /Gemma 样本暂时无法读取/)
+  assert.doesNotMatch(main().textContent, /带提示结果采纳率/)
   assert.doesNotMatch(main().all('table')[1].textContent, /0 个/)
   const previous = streams.length
   await refresh()

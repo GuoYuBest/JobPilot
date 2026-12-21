@@ -14,6 +14,8 @@
 
 [RAG 效果](RagEffects.tsx)复用[评测面板、指标卡和耗时格式](EvaluationParts.tsx)、[百分比](evaluation.ts)及 `useTaskRead`。进入页面或手动刷新时，[统计接口](rag-effects.ts)通过同源 `request` 读取 `GET /api/rag/effects`，用 `isObject`、`count` 校验查询总量、反馈、分组与各指标分母。窗口切换只读取同一快照。失败时不保留旧结果，任务历史缺失时仍显示查询记录。LangChain 的 `Runnable.with_listeners` 和 LangSmith 的 `Run.latency` 不负责展示请求级统计或核实任务分组，浏览器只渲染[后端观察统计](../../backend/rag_effects.py)，不执行检索或模型调用。见[组件与契约回归](rag-effects.test.ts)和[统计口径](../README.md#rag-效果)。
 
+同一份周期快照中的 Gemma 统计沿用[辅助环节名称](model-settings.ts)、`Panel` 和现有比例校验。严格核对[分环节统计](../../backend/gemma_effects.py)的顺序、分母和缺失值，D/E 联合调用与桌面 B 单列。切换「命中与纠错」和「记录覆盖」只更新本地视图。样本不可用时保留其他有效面板。仅所有周期均无 `gemma` 且原契约完整时兼容旧版服务，明确提示重启。LangChain 的模型回调无法证明程序采纳或人工核验，界面仅展示后端已关联的证据。
+
 RAG 效果、知识库、RAG 检索和错误案例库不依赖实时日志。在 [Monitor](Monitor.tsx) 进入 `#rag-effects`、`#knowledge`、`#rag` 或 `#cases` 时，[useEvents](use-events.ts) 释放或跳过 SSE，避免长连接占用同源请求名额。此时隐藏实时状态和接收控制，其他页面仍遵循用户的暂停选择。
 
 [错误案例库](ErrorCases.tsx)在 `#cases` 按需加载，只读展示异常记录。复用 `useTaskRead`、[请求链接](request-link.ts)、阶段名称和耗时格式。首次进入、刷新和更改筛选后不预选案例，点击左侧列表项才获取详情。[案例接口](case-api.ts)复用同源 JSON 请求、取消信号与字段检查，保留既有响应契约校验。详情过期或读取失败时不沿用旧记录。见[模拟回归](error-cases.test.ts)。

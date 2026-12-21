@@ -35,13 +35,30 @@
 }
 .rag-legend span::before { content: ''; width: 8px; height: 8px; border-radius: 50%; }
 .rag-legend b { color: var(--ink); font-size: 14px; }
-.rag-effects > .eval-panel :is(th, td):last-child {
+.rag-effects .rag-tasks :is(th, td):last-child {
   text-align: left;
   color: var(--sub);
   font-size: 12px;
   white-space: normal;
 }
-.rag-effects .eval-panel td small { color: var(--sub); font-size: 12px; margin-left: 14px; display: inline-block; min-width: 32px; }
+.rag-effects .rag-tasks td small { color: var(--sub); font-size: 12px; margin-left: 14px; display: inline-block; min-width: 32px; }
+.rag-effects .rag-stages { max-height: none; font-variant-numeric: tabular-nums; }
+.rag-stages :is(td, th) { padding: 9px 14px; }
+.rag-stages td b {
+  display: inline-block;
+  min-width: 34px;
+  text-align: center;
+  margin-right: 9px;
+  padding: 3px 5px;
+  border-radius: 5px;
+  background: var(--accent);
+  color: var(--primary);
+  font-size: 12px;
+}
+.rag-stages tr:last-child td { border-top: 2px solid var(--border); }
+.rag-stages tr:last-child b { color: var(--blue); background: var(--blue-bg); }
+.rag-stages td small { display: block; margin-top: 2px; color: var(--sub); font-size: 12px; }
+.rag-stage-notes { display: grid; gap: 4px; line-height: 1.5; }
 .rag-effects .rag-replay { padding: 0; }
 .rag-replay .panel-bar { height: auto; gap: 10px; flex-wrap: wrap; }
 .rag-replay select:disabled { cursor: default; }

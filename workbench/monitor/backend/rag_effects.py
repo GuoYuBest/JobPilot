@@ -20,6 +20,7 @@ from workbench.workflow.delivery import delivery_gap
 from workbench.workflow.task_store import read_task_snapshot
 
 from .event_feed import iter_history
+from .gemma_effects import GemmaEffects, read_gemma_effects
 from .json_body import parse_unique_json
 from .monitor_events import MonitorEvent
 
@@ -84,6 +85,7 @@ class Tasks(Measurements):
 
 class Window(Measurements):
     days: int
+    gemma: GemmaEffects
     desktop: Queries
     workbench: Queries
     total: Queries
@@ -295,13 +297,16 @@ def _tasks(rows: list[_Task]) -> Tasks:
     )
 
 
-def _window(days: int, now: float, rows: list[_Observation], tasks: list[_Task]) -> Window:
+def _window(
+    days: int, now: float, rows: list[_Observation], tasks: list[_Task], gemma: GemmaEffects
+) -> Window:
     since = now - days * 86400
     queries = [r for r in rows if r.created >= since]
     workbench = [r for r in queries if r.result]
     active = [t for t in tasks if t.started >= since]
     return Window(
         days=days,
+        gemma=gemma,
         desktop=_queries([r for r in queries if not r.result]),
         workbench=_queries(workbench),
         total=_queries(queries),
@@ -336,9 +341,10 @@ def read_effects(directory: Path) -> Effects:
     except (OSError, sqlite3.Error, RuntimeError):
         tasks = []
         unavailable = True
+    gemma = read_gemma_effects(periods, stamp)
     return Effects(
         generated_at=now,
-        windows=[_window(d, stamp, rows, tasks) for d in periods],
+        windows=[_window(d, stamp, rows, tasks, gemma[d]) for d in periods],
         invalid=invalid,
         history_unavailable=unavailable,
     )

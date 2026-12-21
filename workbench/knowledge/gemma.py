@@ -82,6 +82,7 @@ _CUES = {
     ),
 }
 _ACTIONS = {
+    "expand": "扩词只依据本轮正向目标，不照抄提示中的词。按原格式输出前核对",
     "locate": "仅在符合本轮定位目标时，优先看能直接证明下列内容的候选",
     "select": "仅在符合本轮选材要求时，注意保留涉及下列内容的原始证据",
     "summary": "仅当历史原文明示时，保留下列要点和否定条件，禁止补写经验",
@@ -98,6 +99,31 @@ def _prefix(key: str, action: str) -> str:
     return _TEMPLATE.format(key=code, action=_ACTIONS[action], focus=focus)
 
 
+def _action(stage: str) -> str:
+    if stage == "a":
+        return "expand"
+    if stage == "i":
+        return "summary"
+    return "locate" if stage in ("b", "c", "d") else "select"
+
+
+def _reference_keys(stage: str) -> tuple[str, ...]:
+    if stage == "a":
+        return (*_CUES, "R6")
+    if stage == "i":
+        return (*_CUES, "R5")
+    keys = (*_CUES, "R1", "R2", "R3", "R4")
+    if stage == "b":
+        return (*keys, "R1:display", "R3:entry", "R1:entry", "R3:display")
+    return keys
+
+
+def has_reference(stage: str, text: str) -> bool:
+    """只认可该环节已知的完整固定提示，与来源当前是否撤回无关。"""
+    action = _action(stage)
+    return any(text.startswith(_prefix(key, action)) for key in _reference_keys(stage))
+
+
 def is_definition_message(text: str) -> bool:
     """旧快照没有提示类型标记，只认可实际主定义模板和已知定位前缀。"""
     from workbench.models.query_features import _DEFINITION_PROMPT
@@ -106,26 +132,31 @@ def is_definition_message(text: str) -> bool:
     if not text.endswith(base):
         return False
     prefix = text.removesuffix(base)
-    return not prefix or any(
-        prefix == _prefix(key, "locate")
-        for key in (
-            *_CUES,
-            "R1",
-            "R2",
-            "R3",
-            "R4",
-            "R1:display",
-            "R3:entry",
-            "R1:entry",
-            "R3:display",
-        )
-    )
+    return not prefix or any(prefix == _prefix(key, "locate") for key in _reference_keys("b"))
 
 
 def matches_summary(text: str, expected: str) -> bool:
     """允许历史原模板和逐字匹配的摘要参考，不依赖当前是否仍可检索该经验。"""
     return text == expected or any(
-        text == _prefix(key, "summary") + expected for key in (*_CUES, "R5")
+        text == _prefix(key, "summary") + expected for key in _reference_keys("i")
+    )
+
+
+def is_eligible(stage: str, request: str, *, desktop: bool) -> bool:
+    """判断当前辅助决策能否引用经验，未获准的调用不计作检索。"""
+    if (
+        stage not in ("a", "b", "c", "d", "e", "de", "f", "g", "h", "i")
+        or CHILD_MARKER in os.environ
+        or in_evaluation()
+        or (desktop and stage != "b")
+        or (not desktop and not is_request_tracked(request))
+    ):
+        return False
+    call = current_call()
+    return not call or call[0] in (
+        Role.PROJECT_MANAGER,
+        Role.BACKEND_DEVELOPER,
+        Role.FRONTEND_DEVELOPER,
     )
 
 
@@ -138,29 +169,15 @@ def select_reference(
     desktop: bool,
     definitions: bool = False,
 ) -> str:
-    if (
-        stage not in ("b", "c", "d", "e", "de", "f", "g", "h", "i")
-        or CHILD_MARKER in os.environ
-        or in_evaluation()
-        or (desktop and stage != "b")
-        or (not desktop and not is_request_tracked(request))
-    ):
+    if not is_eligible(stage, request, desktop=desktop):
         return ""
-    call = current_call()
-    if call and call[0] not in (
-        Role.PROJECT_MANAGER,
-        Role.BACKEND_DEVELOPER,
-        Role.FRONTEND_DEVELOPER,
-    ):
-        return ""
+    action = _action(stage)
     if stage in ("g", "h", "i"):
         if not candidates:
             return ""
         text = " ".join(candidates)
-        action = "summary" if stage == "i" else "select"
     else:
         text = subject
-        action = "locate" if stage in ("b", "c", "d") else "select"
     # 审核模块也需要校验旧提示。只有真实检索才加载依赖审核模块的来源目录。
     from . import sources
 

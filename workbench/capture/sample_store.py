@@ -6,7 +6,7 @@ import os
 import re
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
@@ -25,11 +25,12 @@ def _get_sample_path() -> Path:
     return Path.home() / ".jobpilot" / "capture" / f"{workspace}.sqlite3"
 
 
-def _connect() -> sqlite3.Connection:
+def _checked_path(*, create: bool) -> Path:
     path = _get_sample_path()
     if path.parent.resolve() != path.parent.absolute():
         raise OSError("样本目录不允许重定向")
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if create:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     for suffix in ("", "-journal", "-wal", "-shm"):
         target = path.with_name(path.name + suffix)
         if (
@@ -38,6 +39,11 @@ def _connect() -> sqlite3.Connection:
             or (target.exists() and (not target.is_file() or target.stat().st_nlink != 1))
         ):
             raise OSError("样本库需要独立文件")
+    return path
+
+
+def _connect() -> sqlite3.Connection:
+    path = _checked_path(create=True)
     db = sqlite3.connect(path, timeout=0.05, check_same_thread=False)
     try:
         db.execute("PRAGMA trusted_schema = OFF")
@@ -139,6 +145,46 @@ def _load_source(db: sqlite3.Connection, alias: str) -> ReviewSource:
         (runs[0].run,),
     ).fetchone()
     return ReviewSource(runs, history, started, archive, review)
+
+
+@contextmanager
+def _reader(path: Path) -> Iterator[sqlite3.Connection]:
+    """沿用活动连接。没有活动连接时只读打开，不初始化、迁移或清理。"""
+    with _lock:
+        source = (
+            nullcontext(_connection)
+            if _connection is not None
+            else closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2))
+        )
+        with source as db, db:
+            if _connection is None:
+                db.execute("PRAGMA trusted_schema = OFF")
+            db.execute("BEGIN")
+            yield db
+
+
+def observation_sources(days: int) -> Iterator[ReviewSource | None]:
+    """按请求读取已收尾快照，损坏编号占一个缺口。解析及聚合在事务外进行。"""
+    path = _checked_path(create=False)
+    if not path.exists():
+        return
+    with _reader(path) as db:
+        aliases = db.execute(
+            "SELECT alias FROM runs GROUP BY alias "
+            "HAVING MAX(updated_at)>? AND COUNT(outcome)=COUNT(*)",
+            (_cutoff(days),),
+        ).fetchall()
+    for (alias,) in aliases:
+        try:
+            _check_id(alias)
+            with _reader(path) as db:
+                if not SampleStore._current(db, alias, days):
+                    continue
+                snapshot = _load_source(db, alias)
+        except (ValueError, TypeError):
+            yield None
+            continue
+        yield snapshot
 
 
 class SampleStore:

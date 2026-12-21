@@ -24,6 +24,7 @@ from test_capture_retrieval import _reply
 from test_capture_workflow import cli_fixture as cli_fixture
 from test_capture_workflow import samples as samples
 
+from backend.config import get_assist_llm
 from backend.config.settings import GemmaStages
 from workbench.agents import Role
 from workbench.agents.role_agents import invoke_role
@@ -93,6 +94,77 @@ def test_empty_topic_does_not_match_unrelated_code(
     client.return_value = _answer("[1]")
     query_features.select_candidates(query, ["alpha", "beta"])
     assert not client.call_args.args[0][0].text.startswith("【Gemma 经验")
+
+
+def test_expansion_uses_only_current_terms_and_keeps_schema(
+    records: Records, client: Mock, catalog: Mock
+) -> None:
+    query = _QUERY + "，排除私有入口"
+    client.return_value = _answer('["traceback","Traceback"]')
+    assert query_features.extract_features(query, for_code=True) == ("traceback",)
+    system, user = client.call_args.args[0]
+    base = query_features._CODE_PROMPT.format_messages(text=query)
+    assert system.text == gemma._prefix("K11", "expand") + base[0].text
+    assert "扩词" in system.text and query not in system.text
+    assert user.text == query
+    item = _candidate(records)
+    assert item.candidate["stage"] == "a" and item.result["lookup"] == "provided"
+    assert item.result["schema"] == query_features._CODE_TERMS.json_schema()
+    assert item.result["messages"][0]["content"] == system.text
+    validate_answer(item, '["traceback","error_line"]')
+    _reject(item, '["git"]', '["foo.py"]', "[1]")
+    client.return_value = _answer("[1]")
+    with pytest.raises(RuntimeError):
+        query_features.extract_features(query, for_code=True)
+    assert records[-1]["reason"] == "schema" and client.call_count == 2
+
+
+def test_expansion_skips_unapproved_and_falls_back_without_retry(
+    records: Records, client: Mock, catalog: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = query_features._CODE_PROMPT.format_messages(text=_QUERY)
+
+    def expand(text: str = _QUERY) -> None:
+        assert query_features.extract_features(text, for_code=True) == ()
+        assert client.call_args.args[0][0].text == base[0].text
+
+    expand("核实购物车重复扣款")
+    assert records[-1]["lookup"] == "miss"
+    with patch.object(gemma, "in_evaluation", return_value=True):
+        expand()
+    with patch.object(gemma, "current_call", return_value=(Role.CODE_REVIEWER, "x")):
+        expand()
+    with patch.object(gemma, "is_request_tracked", return_value=False):
+        expand()
+    scope = session.current()
+    assert scope
+    with patch.object(scope, "desktop", True):
+        expand()
+    assert all(event["lookup"] == "skipped" for event in records[3::2])
+    catalog.assert_not_called()
+    catalog.side_effect = OSError
+    expand()
+    assert records[-1]["lookup"] == "error"
+    stages = scope.settings.stages.model_copy(update={"a": False})
+    monkeypatch.setattr(scope, "settings", scope.settings.model_copy(update={"stages": stages}))
+    expand()
+    client.return_value = _answer('["traceback","line","error"]')
+    assert query_features.extract_features(_QUERY) == ("traceback", "line", "error")
+    assert client.call_args.args[0] == query_features._PROMPT.format_messages(text=_QUERY)
+    assert len(records) == 12 and client.call_count == 8
+    catalog.assert_called_once()
+
+
+def test_expansion_budget_preserves_whole_task(
+    records: Records, client: Mock, catalog: Mock
+) -> None:
+    base = query_features._CODE_PROMPT.format_messages(text=_QUERY)
+    size = sum(len(m.text.encode()) for m in base) + 256 + query_features._OUTPUT_TOKENS
+    settings = get_assist_llm("retrieval").model_copy(update={"num_ctx": size})
+    with patch.object(query_features, "get_assist_llm", return_value=settings):
+        query_features.extract_features(_QUERY, for_code=True)
+    client.assert_called_once()
+    assert client.call_args.args[0] == base and records[-1]["lookup"] == "matched"
 
 
 def test_lookup_sends_real_messages_once(records: Records, client: Mock, catalog: Mock) -> None:
@@ -275,8 +347,11 @@ def test_desktop_correction_scope_and_revoke(model: Mock, original: str) -> None
         assert not lookup() and not any(key in e.source for e in sources.catalog()[0])
 
 
+@pytest.mark.parametrize(
+    ("stage", "answer", "code"), [("g", "[1]", "R1"), ("a", '["cart_fee"]', "R6")]
+)
 def test_workbench_requires_delivery_and_current_verification(
-    samples: Path, cli_fixture: Mock, client: Mock
+    samples: Path, cli_fixture: Mock, client: Mock, stage: str, answer: str, code: str
 ) -> None:
     dev._set_replies(
         cli_fixture,
@@ -291,7 +366,10 @@ def test_workbench_requires_delivery_and_current_verification(
 
     def simulate(*args: Any, **kwargs: Any) -> str:
         if kwargs.get("phase") == "task":
-            material_selection.select_material("read", [topic], Mock())
+            if stage == "a":
+                query_features.extract_features(topic, for_code=True)
+            else:
+                material_selection.select_material("read", [topic], Mock())
         return invoke_role(*args, **kwargs)
 
     with (
@@ -303,13 +381,18 @@ def test_workbench_requires_delivery_and_current_verification(
     task = get_development_task(result.request_id)
     assert task and not task.delivery
 
-    def lookup() -> str:
+    def lookup(request: str = "f" * 32) -> str:
         with patch.object(gemma, "is_request_tracked", return_value=True):
-            return gemma.select_reference("g", "", [topic], "f" * 32, desktop=False)
+            return gemma.select_reference(
+                stage, topic, [topic] if stage == "g" else [], request, desktop=False
+            )
 
-    def verify() -> None:
-        draft = cli._propose()
-        cli._call("verify", draft["id"], body={**cli._PASS, "version": draft["version"]})
+    def verify() -> dict[str, Any]:
+        [row] = cli._call("list", "--stage", stage, "--state", "pending")["items"]
+        draft = cli._call(
+            "propose", row["id"], body={**cli._PROPOSE, "version": row["version"], "answer": answer}
+        )
+        return cli._call("verify", draft["id"], body={**cli._PASS, "version": draft["version"]})
 
     verify()
     assert not lookup()
@@ -317,10 +400,40 @@ def test_workbench_requires_delivery_and_current_verification(
     with patch("workbench.workflow.confirm_delivery._check_commit"):
         confirm_delivery(result.request_id, receipt)
     assert not lookup()
-    verify()
-    assert lookup().startswith("【Gemma 经验 v1/R1】")
+    approved = verify()
+    hint = lookup()
+    assert hint.startswith(f"【Gemma 经验 v1/{code}】")
+    assert topic not in hint and "cart_fee" not in hint
+    assert not lookup(result.request_id)
     with patch("workbench.workflow.task_store.read_task_snapshot", return_value=None):
         assert not lookup()
+    cli._call(
+        "reject",
+        approved["id"],
+        body={"version": approved["version"], "reviewer": "丙", "reason": "证据变更"},
+    )
+    assert not lookup()
+
+
+@pytest.mark.parametrize(
+    ("original", "reason", "code"),
+    [
+        ('["CART","fee","Fee"]', None, None),
+        ('["Cart"]', None, "R6"),
+        ("[1]", "schema", "R6"),
+        ("broken", "json", "R6"),
+        ("broken", "response", None),
+        ("[", "truncated", None),
+        (None, "service", None),
+    ],
+)
+def test_classify_expansion(original: str | None, reason: str | None, code: str | None) -> None:
+    review = Mock()
+    review.item.candidate = {"stage": "a"}
+    review.item.result = {"status": "failed" if reason else "success", "reason": reason}
+    review.item.original = original
+    review.proposal.answer = '["fee","cart"]'
+    assert corrections.classify(review) == code
 
 
 @pytest.mark.parametrize(

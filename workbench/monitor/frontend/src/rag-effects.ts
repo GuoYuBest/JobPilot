@@ -1,18 +1,28 @@
 import { request } from './json-request.ts'
+import { stageKeys } from './model-settings.ts'
 import { count } from './swe-cache.ts'
 import { isObject } from './workflow.ts'
 
 const queryCounts = ['queries', 'matched', 'provided', 'feedback', 'adopted', 'helpful', 'unhelpful', 'timed'] as const
 const taskMetrics = ['first_pass', 'recurrence', 'repairs', 'elapsed_ms', 'tokens'] as const
+const gemmaStages = [...stageKeys.slice(0, 5), 'de', ...stageKeys.slice(5), 'desktop_b'] as const
 
 type Queries = Record<typeof queryCounts[number], number> & {
   hit_rate: number | null; adoption_rate: number | null; latency_ms: number | null
 }
 export type Metric = { value: number | null; n: number }
 type Tasks = Record<typeof taskMetrics[number], Metric> & { tasks: number }
+export type CorrectionGroup = {
+  calls: number; reviewed: number; corrected: number; correction_rate: number | null
+}
+type GemmaRow = Pick<Queries, 'queries' | 'matched' | 'provided' | 'feedback' | 'adopted' | 'hit_rate' | 'adoption_rate'> & {
+  stage: typeof gemmaStages[number]; legacy: number; skipped: number; errors: number; failed: number
+  with_hint: CorrectionGroup; without_hint: CorrectionGroup
+}
+type GemmaStats = { unavailable: boolean; invalid: number; rows: GemmaRow[] }
 export type Period = {
   days: number; desktop: Queries; workbench: Queries; total: Queries
-  all: Tasks; provided: Tasks; not_provided: Tasks; unlinked: number
+  all: Tasks; provided: Tasks; not_provided: Tasks; unlinked: number; gemma?: GemmaStats
 }
 type Report = { generated_at: string; windows: Period[]; invalid: number; history_unavailable: boolean }
 
@@ -48,8 +58,33 @@ function validTasks(row: unknown): row is Tasks {
   })
 }
 
-function validPeriod(row: unknown): row is Period {
-  if (!isObject(row) || Object.keys(row).length !== 8 || !count(row.days) || !row.days || !count(row.unlinked)) return false
+function validGroup(group: unknown, calls: number): group is CorrectionGroup {
+  if (!isObject(group) || Object.keys(group).length !== 4 || group.calls !== calls) return false
+  const { reviewed, corrected, correction_rate } = group
+  return count(reviewed) && reviewed <= calls && count(corrected) && corrected <= reviewed
+    && rate(correction_rate, corrected, reviewed ? calls : 0)
+}
+
+function validGemma(data: unknown): data is GemmaStats {
+  if (!isObject(data) || Object.keys(data).length !== 3 || typeof data.unavailable !== 'boolean'
+    || !count(data.invalid) || !Array.isArray(data.rows)) return false
+  if (data.unavailable) return data.invalid === 0 && data.rows.length === 0
+  return data.rows.length === gemmaStages.length && data.rows.every((row, index) => {
+    if (!isObject(row) || Object.keys(row).length !== 14 || row.stage !== gemmaStages[index]) return false
+    const { queries, matched, provided, failed, feedback, adopted } = row
+    return count(row.legacy) && count(row.skipped) && count(row.errors)
+      && count(queries) && count(matched) && matched <= queries && count(provided) && provided <= matched
+      && count(failed) && failed <= queries && count(feedback) && feedback <= Math.min(provided, queries - failed)
+      && (row.stage !== 'desktop_b' || feedback === 0) && count(adopted) && adopted <= feedback
+      && rate(row.hit_rate, matched, queries) && rate(row.adoption_rate, adopted, feedback)
+      && validGroup(row.with_hint, provided) && validGroup(row.without_hint, queries - matched)
+  })
+}
+
+function validPeriod(row: unknown, hasGemma: boolean): row is Period {
+  if (!isObject(row) || !count(row.days) || !row.days || !count(row.unlinked)) return false
+  if (Object.hasOwn(row, 'gemma') !== hasGemma || Object.keys(row).length !== (hasGemma ? 9 : 8)
+    || (hasGemma && !validGemma(row.gemma))) return false
   const { desktop, workbench, total, all, provided, not_provided } = row
   return validQueries(desktop) && validQueries(workbench) && validQueries(total) && !workbench.feedback
     && queryCounts.every(key => desktop[key] + workbench[key] === total[key])
@@ -63,7 +98,8 @@ function validReport(data: unknown, status: number): data is Report {
     || !count(data.invalid) || typeof data.history_unavailable !== 'boolean'
     || typeof data.generated_at !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)$/.test(data.generated_at)
     || !Number.isFinite(Date.parse(data.generated_at)) || !Array.isArray(data.windows) || !data.windows.length) return false
-  return data.windows.every((row, i, rows) => validPeriod(row) && (!i || row.days < rows[i - 1].days))
+  const hasGemma = isObject(data.windows[0]) && Object.hasOwn(data.windows[0], 'gemma')
+  return data.windows.every((row, i, rows) => validPeriod(row, hasGemma) && (!i || row.days < rows[i - 1].days))
 }
 
 export function loadEffects(signal: AbortSignal) {

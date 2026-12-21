@@ -24,6 +24,7 @@ METHODS = {
     "R3": Method("选错或分组偏差", "候选所属职责、调用方向及其与当前目标的对应关系"),
     "R4": Method("答复格式异常", "有效候选编号、允许的分组和输出格式限制"),
     "R5": Method("摘要纠正", "原始限制、已验证结果、未完成项和待确认事项的区别"),
+    "R6": Method("扩词纠正", "业务对象与标识符是否对应、是否排除了否定目标及词表格式是否合规"),
 }
 
 # 只输出固定的职责关系。历史和当前的符号名、引用编号均只在本机比对。
@@ -191,11 +192,20 @@ def _picks(answer: str) -> set[tuple[str, int]]:
 
 
 def classify(review: "Review") -> str | None:
-    """仅比较同一份候选的编号和分组，不从评语猜测错因。"""
+    """按同一调用的输出契约比较纠正内容，不从评语猜测错因。"""
     item = review.item
     original = item.original
-    if original is None or not review.proposal or item.candidate["stage"] == "a":
+    if original is None or not review.proposal:
         return None
+    if item.candidate["stage"] == "a":
+        if item.result["status"] == "failed":
+            return "R6" if item.result.get("reason") in ("json", "schema") else None
+        # 与实际扩词一致，词序、大小写和重复次数不改变检索词集。
+        from workbench.models.query_features import _CODE_TERMS
+
+        prior = _CODE_TERMS.validate_json(original, strict=True)
+        revised = _CODE_TERMS.validate_json(review.proposal.answer, strict=True)
+        return "R6" if set(map(str.casefold, prior)) != set(map(str.casefold, revised)) else None
     if item.candidate["stage"] == "i":
         return "R5"
     if item.result["status"] == "failed":

@@ -46,6 +46,7 @@ NO_OPTIONS: Final[Skip] = "no_candidates"
 @dataclass(repr=False)
 class _Progress:
     reference: str = ""
+    lookup: Literal["skipped", "error", "miss", "matched", "provided"] = "skipped"
     capture_text: bool = False
     invoked: bool = False
     reason: Reason = "preflight"
@@ -89,6 +90,10 @@ def invoking(
                     progress.messages.append(
                         {"role": message["role"], "content": message["content"]}
                     )
+                if progress.reference and progress.messages[0]["content"].startswith(
+                    progress.reference
+                ):
+                    progress.lookup = "provided"
                 progress.schema = schema
             except Exception:
                 progress.incomplete = True
@@ -189,6 +194,7 @@ def _finish(
                     "event": "result",
                     "decision": item.key,
                     "called": progress.invoked,
+                    "lookup": progress.lookup,
                     "status": "success" if success else "failed",
                     "reason": None
                     if success
@@ -250,19 +256,22 @@ def decision(
             _latest.set({**(_latest.get() or {}), stage: (scope.run, item.key)})
         except Exception:
             scope.warn()
-        if not scope.failed and stage != "a":
+        if not scope.failed:
             try:
-                from workbench.knowledge.gemma import select_reference
+                from workbench.knowledge.gemma import is_eligible, select_reference
 
-                item.progress.reference = select_reference(
-                    stage,
-                    subject,
-                    candidates,
-                    scope.request_id,
-                    desktop=scope.desktop,
-                    definitions=definitions,
-                )
+                if is_eligible(stage, scope.request_id, desktop=scope.desktop):
+                    item.progress.reference = select_reference(
+                        stage,
+                        subject,
+                        candidates,
+                        scope.request_id,
+                        desktop=scope.desktop,
+                        definitions=definitions,
+                    )
+                    item.progress.lookup = "matched" if item.progress.reference else "miss"
             except Exception:
+                item.progress.lookup = "error"
                 from workbench.knowledge.runtime import _warn
 
                 _warn()
