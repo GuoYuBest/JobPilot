@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -328,6 +329,7 @@ _SQLITE_HINTS = {
     "sqlite3.ProgrammingError",
     "sqlite3.DatabaseError",
 }
+_BATCH_HINT = "本批未定位回溯类别（不归因到用例）"
 _OPERATOR = r"(?:==|!=|<=|>=|<|>|is not|is|not in|in)"
 _CONSTANT = r"(?:None|False|True)"
 _ASSERTION = re.compile(rf"(?:{_CONSTANT} {_OPERATOR} {_CONSTANT}|{_OPERATOR} 未成立)")
@@ -372,6 +374,32 @@ def _failure_category(message: str, report: str, *, is_single: bool) -> str:
     ):
         return category
     return ""
+
+
+def _verified_frames(
+    trace: list[str], locations: list[tuple[int, re.Match[str]]], reports: list[str]
+) -> set[int]:
+    """逐项核对 E 行、缩进的断言解释、回溯及对应短摘要，不向外传递原文。"""
+    begin = 0
+    verified = set()
+    for i, (offset, location) in enumerate(locations, 1):
+        if (
+            begin < offset
+            and trace[begin] == "E   " + location[3]
+            and all(row.startswith("    ") for row in trace[begin + 1 : offset])
+            and _matches_report(location[3], reports[i - 1])
+        ):
+            verified.add(i)
+        begin = offset + 1
+    return verified
+
+
+def _batch_category(message: str) -> str:
+    """仅汇总固定类型，不使用环境错误、参数值、比较关系或错误正文。"""
+    if message.startswith("pydantic_core._pydantic_core.ValidationError:"):
+        return "ValidationError"
+    category = _failure_category(message, "", is_single=True)
+    return category if category in _CASE_ERRORS or category in _SQLITE_HINTS else ""
 
 
 def _failure_detail(root: Path, targets: list[str], lines: list[str], summary: str) -> str:
@@ -427,8 +455,15 @@ def _failure_detail(root: Path, targets: list[str], lines: list[str], summary: s
         len(locations) == len(nodes) == failure_count
         and summary.partition(",")[0] == f"{failure_count} failed"
     )
+    verified = _verified_frames(trace, locations, reports) if is_complete else set()
     frames: dict[str, dict[int, tuple[int, str]]] = {}
     entries = {}
+    # 未索引的测试文件无法排除另一个用例，不能为核查汇总追加读取。
+    test_positions = {
+        i
+        for i, (_, location) in enumerate(locations, 1)
+        if Path(location[1].replace("\\", "/")).name.startswith("test_")
+    }
     for path in {node.partition("::")[0] for node in nodes}:
         try:
             symbols = parse_symbols(path, read_text(root, path))
@@ -444,27 +479,24 @@ def _failure_detail(root: Path, targets: list[str], lines: list[str], summary: s
             if root / location[1].replace("\\", "/") != root / path:
                 continue
             number = int(location[2])
+            owners = [
+                key.partition(":")[2].split(".")[-1]
+                for key, symbol in symbols.items()
+                if symbol.start <= number <= symbol.end
+            ]
+            if owners and not any(name.startswith("test") for name in owners):
+                test_positions.discard(position)
             for node, symbol in local.items():
                 if symbol.start <= number <= symbol.end:
                     frames.setdefault(node, {})[position] = number, location[3]
+                    test_positions.add(position)
     # 参数 ID 不进入回执。整组的每一帧都须属于同一测试，且不能借用其他用例的帧。
     for node in parameters:
         positions = {i for i, name in enumerate(nodes, 1) if name == node}
-        if not is_complete or frames.get(node, {}).keys() != positions:
+        if not positions <= verified or frames.get(node, {}).keys() != positions:
             ambiguous.add(node)
-            continue
-        for i in positions:
-            offset, location = locations[i - 1]
-            # pytest 可在 E 行与回溯之间插入缩进的断言解释，不输出这些原文。
-            begin = locations[i - 2][0] + 1 if i > 1 else 0
-            if (
-                begin >= offset
-                or trace[begin] != "E   " + location[3]
-                or any(not row.startswith("    ") for row in trace[begin + 1 : offset])
-                or not _matches_report(location[3], reports[i - 1])
-            ):
-                ambiguous.add(node)
-                break
+    can_count = len(verified) == len(nodes) and locations[-1][0] + 1 == len(trace)
+    counts: Counter[str] = Counter()
     details = []
     for index, node in enumerate(nodes, 1):
         matches = frames.get(node, {})
@@ -474,6 +506,9 @@ def _failure_detail(root: Path, targets: list[str], lines: list[str], summary: s
             hint = ""
             if errors and node in entries:
                 hint = f"（排查入口 L{entries[node]}，非出错行）"
+                if can_count and not matches and index not in test_positions:
+                    if category := _batch_category(locations[index - 1][1][3]):
+                        counts[category] += 1
             details.append(f"[{index}] ? 未定位{hint}")
         else:
             number, message = matches[index]
@@ -486,7 +521,14 @@ def _failure_detail(root: Path, targets: list[str], lines: list[str], summary: s
             if message in errors and diagnosis == "未定位" and category:
                 diagnosis += f"（排查提示 {category}）"
             details.append(f"[{index}] L{number} {diagnosis}")
-    return _limit_lines("\n".join([summary, *nodes, *details]), 4000)
+    result = "\n".join([summary, *nodes, *details])
+    if counts:
+        extra = (
+            "\n" + _BATCH_HINT + " " + "、".join(f"{k} × {v}" for k, v in sorted(counts.items()))
+        )
+        if len(result) + len(extra) <= 4000:
+            return result + extra
+    return _limit_lines(result, 4000)
 
 
 def split_test_failure(text: str) -> tuple[list[str], bool]:
@@ -618,7 +660,11 @@ def format_python_checks(completed: list[str], failure: ToolError | None = None)
     summary = _check_summary(completed)
     if failure is not None:
         if failure.detail:
-            summary += "\n" + _limit_lines(failure.detail, 4000 - len(summary) - 1)
+            budget = 4000 - len(summary) - 1
+            detail = failure.detail
+            if len(detail) > budget and len(completed) == len(_CHECK_LABELS) - 1:
+                detail = detail.partition("\n" + _BATCH_HINT)[0]
+            summary += "\n" + _limit_lines(detail, budget)
         raise ToolError(failure.code, summary, failure.exit_code) from failure
     return summary
 

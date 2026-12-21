@@ -365,22 +365,27 @@ def _patch_source(session: _Session, *paths: str, key: str = "source") -> None:
 
 
 @pytest.mark.parametrize("combined", [True, False])
-@pytest.mark.parametrize("parameterized", [True, False])
-def test_diagnostic_hint_cannot_clear_unknown_failure(combined: bool, parameterized: bool) -> None:
+@pytest.mark.parametrize("scenario", ["parameterized", "direct", "helper"])
+def test_diagnostic_hint_cannot_clear_unknown_failure(combined: bool, scenario: str) -> None:
     def execute(session: _Session) -> None:
+        parameterized = scenario == "parameterized"
         message = "assert True is None" if parameterized else "sqlite3.OperationalError: PRIVATE"
         suffix = "[PRIVATE]" if parameterized else ""
+        path = _SOURCE if scenario == "helper" else _FILE
         lines = [
             "=== FAILURES ===",
             f"E   {message}",
-            f"{_FILE}:2: {message}",
+            f"{path}:2: {message}",
             "=== short test summary info ===",
             f"FAILED {_NODE}{suffix} - {message}",
             "1 failed",
         ]
         source = "def test_private():\n    pass\n"
-        with patch.object(check_tools, "read_text", return_value=source):
+        with patch.object(check_tools, "read_text", return_value=source) as read:
             detail = check_tools._failure_detail(session.cwd, [_NODE], lines, lines[-1])
+        read.assert_called_once_with(session.cwd, _FILE)
+        if scenario == "helper":
+            assert _SOURCE not in detail and "非出错行" in detail
         assert "PRIVATE" not in detail and "True" not in detail
         assert ("AssertionError" if parameterized else "sqlite3.OperationalError") in detail
         _failure(session, detail, combined=combined)

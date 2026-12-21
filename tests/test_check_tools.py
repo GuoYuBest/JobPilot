@@ -325,6 +325,7 @@ def test_real_pytest_hints_are_not_recheck_evidence(project: Path) -> None:
         "[2] L8 未定位（排查提示 sqlite3.OperationalError）",
         "[3] L10 未定位（排查提示 未抛出预期异常）",
         "[4] L13 未定位",
+        "本批未定位回溯类别（不归因到用例） ValueError × 1",
     ]
     with pytest.raises(ToolError) as combined:
         tools.format_python_checks(["diff OK", "ruff OK", "mypy OK"], failure)
@@ -338,6 +339,68 @@ def test_real_pytest_hints_are_not_recheck_evidence(project: Path) -> None:
     assert single == f"1 failed\n{nodes[-1]}\n[1] L13 未定位（排查提示 sqlite3.IntegrityError）"
     with pytest.raises(ValueError):
         tools.split_test_failure(single.partition("\n")[2])
+
+
+@pytest.mark.usefixtures("narrow_terminal")
+def test_unlocated_failures_only_summarize_approved_categories(project: Path) -> None:
+    path = "tests/test_sample.py"
+    source = (
+        "from pydantic import BaseModel\nimport sqlite3\n"
+        "class Model(BaseModel):\n    quantity: int\n"
+        "def validate():\n    Model.model_validate({'quantity': 'PRIVATE'})\n"
+        "def query():\n    sqlite3.connect(':memory:').execute('select * from PRIVATE')\n"
+        "def compare():\n    assert 812 == 403\n"
+        "def denied():\n    raise PermissionError('PRIVATE')\n"
+        "def unknown():\n    raise RuntimeError('PRIVATE')\n"
+    )
+    names = ["validate", "query", "compare", "denied", "unknown", "query"]
+    for i, name in enumerate(names):
+        source += f"def test_{i}():\n    {name}()\n"
+    (project / path).write_text(source, encoding="utf8")
+    failure = _real_pytest_failure(project, path)
+    details = [f"[{i + 1}] ? 未定位（排查入口 L{15 + i * 2}，非出错行）" for i in range(len(names))]
+    assert failure.detail.splitlines() == [
+        "6 failed",
+        *(f"{path}::test_{i}" for i in range(len(names))),
+        *details,
+        "本批未定位回溯类别（不归因到用例） AssertionError × 1、ValidationError × 1、"
+        "sqlite3.OperationalError × 2",
+    ]
+    with pytest.raises(ValueError):
+        tools.split_test_failure(failure.detail.partition("\n")[2])
+    # 组合回执只剩下原详情的空间时，整行舍弃可选汇总。
+    completed = ["diff OK", "ruff OK", "mypy OK"]
+    base, _, hint = failure.detail.rpartition("\n")
+    budget = 4000 - len(tools._check_summary(completed)) - 1
+    padded = base.ljust(budget)
+    with pytest.raises(ToolError) as combined:
+        tools.format_python_checks(completed, ToolError("check_failed", padded + "\n" + hint, 1))
+    assert combined.value.detail.endswith(padded)
+
+
+def test_unlocated_failure_summary_excludes_unverified_traces(project: Path) -> None:
+    path = "tests/test_sample.py"
+    node = f"{path}::test_case"
+    (project / path).write_text("def test_case():\n    pass\n", encoding="utf8")
+    message = "ValueError: PRIVATE"
+    frame = f"E   {message}\nbackend/helper.py:4: {message}\n"
+    for trace, suffix, report in (
+        (frame, "[PRIVATE]", message),
+        (frame, "", "KeyError: PRIVATE"),
+        (frame.replace("E   Value", "E   Key"), "", message),
+        (frame + "E   PRIVATE\n", "", message),
+        (frame + frame, "", message),
+        (frame.replace("backend/helper.py", "tests/test_other.py"), "", message),
+        ("___ Captured stdout call ___\n" + frame, "", message),
+    ):
+        output = (
+            f"=== FAILURES ===\n{trace}=== short test summary info ===\n"
+            f"FAILED {node}{suffix} - {report}\n1 failed"
+        )
+        detail = tools._failure_detail(project, [path], output.splitlines(), "1 failed")
+        assert "未定位" in detail and "本批" not in detail and "PRIVATE" not in detail
+        with pytest.raises(ValueError):
+            tools.split_test_failure(detail.partition("\n")[2])
 
 
 @pytest.mark.usefixtures("narrow_terminal")
