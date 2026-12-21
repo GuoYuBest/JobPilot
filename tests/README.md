@@ -2,8 +2,6 @@
 
 [工作台分派、评测、错误案例与候选联测](workbench-cases.md)
 
-[数据库测试](test_qdrant_store.py)使用 Qdrant 内存集合、临时磁盘及 LangChain 模拟嵌入，无需服务或密钥。
-
 [工具](../workbench/workflow/README.md#固定组合与复用边界)离线回归用 `uv run --locked pytest tests -k tool`。
 
 ## 测试临时目录
@@ -14,43 +12,13 @@ Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。
 
 禁止在项目根目录创建随机测试目录。请省略 `--basetemp`。旧命令指定根目录下的 `jobpilot-tests-*`、`jobpilot-pytest-*`、`pytest-of-*` 或其子目录时，未创建的目标自动改用本次隔离目录，已存在的目标会中止测试，防止 pytest 清空原文件。其他显式临时路径仍由 pytest 管理。需要保留报告时使用 `uv run --locked pytest --junitxml=output/tests/result.xml`，并发运行使用不同文件名。
 
-## 岗位收集、HTML 解析与向量检索
+## 共享模块
 
-[HTML 解析测试](test_html_parser.py)使用虚构页面验证正文清洗、章节和列表、Markdown、JSON-LD 优先级、损坏数据、空正文、来源校验、并发隔离及日志脱敏。运行 `uv run --locked pytest tests/test_html_parser.py tests/test_job_retrieval.py tests/test_settings.py tests/test_logger.py`。解析器通过不代表已完成真实网站采集或向量入库。
-
-[岗位解析测试](test_job_parser.py)验证[招聘岗位解析](../backend/job_parser/README.md)的字段证据、缺失与冲突、薪资范围、经验标签和专项要求分离、多岗位隔离、损坏数据、并发和日志脱敏。运行 `uv run --locked pytest tests/test_job_parser.py tests/test_html_parser.py tests/test_logger.py tests/test_settings.py tests/test_job_retrieval.py`。虚构页面仅验证解析阶段，J01–J05 的完整收集流程仍待验收。
-
-[岗位管理存储测试](test_job_store.py)使用虚构岗位和临时 SQLite 文件验证独立进程读取、证据保留、入口归属变更、并发冲突、整批回滚、提交中断和日志脱敏。运行 `uv run --locked pytest tests/test_job_store.py tests/test_settings.py tests/test_job_parser.py tests/test_logger.py tests/test_job_retrieval.py`。独立进程还核对登录过期后仍生效的关闭证据及其快照编号。
-
-[岗位导入测试](test_job_import.py)用虚构 HTML 和本地 SQLite 验证 J02、J03 的后端行为，包括四来源三岗位、编号隔离、官方详情关联、疑似重复、重新发布、迟到快照、字段证据、身份冲突、并发和日志脱敏。另核对重新发布后的关闭依据，在临时库用 SQLite 触发器模拟疑似关系写入失败，重开检查回滚范围与历史保护。
-
-[来源核验测试](test_job_availability.py)使用虚构岗位和临时 SQLite 文件验证 J04 后端判断、核验顺序、明确重新开放、失败与未找到的区别、冲突回滚及日志脱敏。运行 `uv run --locked pytest tests/test_job_availability.py tests/test_job_import.py tests/test_job_store.py`。未覆盖网页展示、渠道批次统计或真实平台。
-
-[岗位拆分测试](test_job_split.py)使用虚构岗位和临时 SQLite 文件，验证多入口拆分、重开后追溯、核验隔离、身份歧义、并发冲突、失败回滚、提交结果待核实、日志脱敏和版本升级。运行 `uv run --locked pytest tests/test_job_split.py tests/test_job_availability.py tests/test_job_import.py tests/test_job_store.py`。未覆盖网页或投递防重。
-
-[岗位管理后端离线验收](acceptance.md#岗位管理后端离线验收)运行 `uv run --locked pytest tests/test_job_store.py tests/test_job_import.py tests/test_job_availability.py tests/test_job_split.py tests/test_job_retrieval.py tests/test_embedding.py tests/test_qdrant_store.py tests/test_qdrant_connection.py tests/test_settings.py tests/test_job_parser.py tests/test_html_parser.py tests/test_logger.py`。为补充同一标准岗位关联多个快照的场景，导入测试复用 [JobRetriever](../backend/retrieval/README.md) 和 LangChain 的 `DeterministicFakeEmbedding`，用 [open_store](../backend/database/README.md) 打开临时本地 Qdrant 集合。检查导入后集合仍为空，再按快照 UUID 显式新增两份文档，验证重复写入保护，重开后核对独立召回和城市过滤。模拟向量仅验证检索契约，未评估真实模型效果。
-
-[嵌入测试](test_embedding.py)用模拟模型与本机构造的分词器验证查询前缀、截断边界、输出校验、并发复用、释放、异常恢复和脱敏。[岗位检索测试](test_job_retrieval.py)用模拟向量及真实本地 Qdrant 验证条件新增、复合过滤、排序、阈值、召回数量、异常与损坏快照。
-
-[解析岗位分段入库](../backend/retrieval/README.md#解析岗位分段入库)运行 `uv run --locked pytest tests/test_embedding.py tests/test_job_retrieval.py tests/test_qdrant_store.py tests/test_qdrant_connection.py tests/test_settings.py tests/test_job_parser.py tests/test_html_parser.py tests/test_logger.py`。虚构 HTML 配合模拟嵌入验证旧配置默认值、切分参数校验、无重叠拼接、重叠区间回查、快照原文无重复、WordPiece 词边界、512 token 预算、尾段检索、列表隔离、冲突和异常脱敏。Qdrant 内存与临时磁盘测试验证每个快照只占一个名额、并发条件新增、逐行回读、模式冲突与重开。该组测试不加载真实模型，真实 GPU 需另用模块示例验证。
+[嵌入测试](test_embedding.py)使用模拟模型和本地分词器，验证设备选择、分段与原文偏移、512 token 边界、超长输入推理前拒绝、并发及释放。运行 `uv run --locked pytest tests/test_embedding.py tests/test_settings.py tests/test_logger.py`。
 
 [本机大模型测试](test_local_llm.py)使用虚构输入与模拟响应。运行 `uv run --locked pytest tests/test_local_llm.py tests/test_settings.py tests/test_logger.py -rs`，核对普通、流式与结构化输出、取消与中断、配置限制、并发释放和日志隔离。官方集成的 HTTP 契约用例必须在装有 `langchain-ollama` 的环境中通过，跳过时该项未验证。真实模型、GPU 和 BGE 共存的检查步骤见[本机大语言模型](../backend/llm/README.md#验证)。
 
-在仓库根目录运行 `uv run --locked pytest tests/test_embedding.py tests/test_job_retrieval.py tests/test_settings.py`。以下用例无需模型缓存或实际 GPU。
-
-| 验证范围 | 前置条件与操作 | 通过标准 |
-| --- | --- | --- |
-| 推理设备 | 模拟 CUDA 可用、不可用、检测异常和模型实际落在 CPU 上，另显式选择 CPU | 默认使用 CUDA，不可用或设备不匹配时明确失败。CPU 配置可单独加载，不复用活动的 CUDA 模型 |
-| 嵌入长度 | 模拟分词器每字一个 token，分别将岗位标题、换行、描述或查询指令、查询连同首尾标记凑到 512，再多加一字 | 512 可入库或检索。513 在推理前拒绝，不写入、不查询数据库 |
-| 模型释放 | 阻塞一次推理，同时退出最后一个模型上下文 | 退出等待该次推理返回，旧句柄随即失效，模拟模型只推理一次 |
-| J01 的城市过滤 | 本地集合混入异地岗位、其他模型及非岗位记录，按深圳检索，默认取一条后再扩大数量 | 先过滤再按相似度取结果，未配置默认数量时要求显式传入正整数 |
-| 并发与超时 | 四个线程新增同一岗位。另分别模拟未确认写入、写入后回读超时和查询超时 | 并发仅一次写入成功。超时均抛错且不重试，回读超时后仍能按 ID 查到已写入岗位 |
-
-准备[本机缓存](../backend/embedding/README.md)后，可在项目根目录运行 `uv run --locked python -m tests.check_job_retrieval`。验收 GPU 时须确认脚本报告已核对设备类型 `cuda`，并完成实际入库和检索。该[独立脚本](check_job_retrieval.py)使用本机实际模型、内存集合和 12 个虚构岗位，检查空集合与三座城市过滤，并对 8 个预设查询分别报告首位和前三命中数。排序未命中会逐条列出，退出码不代表全部首位命中。样本不代表真实招聘数据的效果，也未覆盖完整的 J01 岗位收集流程。
-
-## 后端配置、连接和日志
-
-[配置读取测试](test_settings.py)验证空值、带 BOM 的 UTF-8 配置、相对路径、网址和数值约束。[连接测试](test_qdrant_connection.py)验证本地持久化、召回数量、单例复用、冲突隔离和异常恢复。服务端连接和版本信息使用模拟数据，数据库测试覆盖条件写入的最低版本及写入、删除未获确认的情况。
+[配置读取测试](test_settings.py)验证空值、带 BOM 的 UTF-8 配置、相对路径、网址和数值约束，拒绝已拆出的求职业务字段。
 
 [日志测试](test_logger.py)验证五种等级、请求隔离、配置单例、跨天轮转、过期清理和故障降级。用仅提供 `latency` 作为耗时来源的运行记录检查毫秒换算，并验证控制台和文件均不会输出测试中的独立令牌、联系方式、验证码或检索正文。
 
@@ -128,16 +96,6 @@ Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。
 
 复用 LangChain `create_agent`、`with_listeners` 和模拟 CLI。预设回复无法核对沙箱参数及写入中断，故以临时文件标记和调用次数排查重跑。用 `doRollover()` 移除临时归档后验证断点恢复和脱敏。不覆盖真实模型、沙箱授权或浏览器。
 
-## 业务验收清单
-
-[业务验收清单](acceptance.md)记录产品行为和岗位管理后端的离线验收范围。完整业务场景仍需单独验证。
-
-| 场景 | 验证重点 |
-| --- | --- |
-| J01–J05 岗位收集 | 检索、去重、冲突与来源异常 |
-| G01–G04 问候词生成 | 事实依据、草稿隔离、版本变化与模型故障 |
-| A01–A09 一键投递 | 清单确认、并发防重、回执核对与中断恢复 |
-
 ## 通用测试边界
 
-测试使用虚构岗位、测试简历、可控的模型响应和模拟渠道。验证投递流程时检查模拟渠道实际收到的请求及次数，禁止联系真实招聘方。测试结果须区分已通过、失败与未执行。
+测试使用虚构数据、可控的模型响应和模拟渠道。核对模拟请求及次数，禁止真实外发。测试结果须区分已通过、失败和未执行。

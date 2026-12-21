@@ -11,16 +11,16 @@ from backend.config import get_settings
 from backend.logger import get_logger, log_operation, request_context
 
 settings = get_settings()
-logger = get_logger("jobs")
+logger = get_logger("records")
 with request_context():
-    with log_operation(logger, "演示岗位统计") as stats:
+    with log_operation(logger, "演示记录统计") as stats:
         stats["记录数"] = 0
 ```
 
 示例日志如下。
 
 ```text
-2026-12-16 08:00:00 | INFO | jobs | request_id=demo | 演示岗位统计完成 | 记录数=0 | 耗时 0.12 ms
+2026-12-16 08:00:00 | INFO | records | request_id=demo | 演示记录统计完成 | 记录数=0 | 耗时 0.12 ms
 ```
 
 | 等级 | 使用场景 |
@@ -43,9 +43,9 @@ with request_context():
 
 ## LangChain 与隐私
 
-[LangChain 运行监听器](langchain_listener.py)通过 [Runnable.with_listeners](https://reference.langchain.com/python/langchain-core/runnables/base/Runnable/with_listeners) 接收运行记录，直接将 `run.latency` 从秒换算为毫秒。将 `on_end`、`on_error` 绑定到 `log_run` 即可。数据库的 `store.as_retriever(embeddings)` 已绑定回调，同一次检索禁止再套用 `log_operation` 计时。
+[LangChain 运行监听器](langchain_listener.py)通过 [Runnable.with_listeners](https://reference.langchain.com/python/langchain-core/runnables/base/Runnable/with_listeners) 接收运行记录，直接将 `run.latency` 从秒换算为毫秒。将 `on_end`、`on_error` 绑定到 `log_run` 即可。
 
-[岗位检索](../retrieval/README.md)仅在已绑定该回调的同步 `invoke` 内使用 `use_error_listener()`。这段调用内嵌入成功仍记录推理耗时，异常交由检索监听器统一记录，避免输出两份调用栈。作用域通过 `ContextVar` 隔离。直接调用[本机嵌入](../embedding/README.md)仍由 `log_operation` 记录加载、推理及异常。
+仅在已绑定该回调的同步 `invoke` 内使用 `use_error_listener()`。这段调用内嵌入成功仍记录推理耗时，异常交由检索监听器统一记录，避免输出两份调用栈。作用域通过 `ContextVar` 隔离。直接调用[本机嵌入](../embedding/README.md)仍由 `log_operation` 记录加载、推理及异常。
 
 只记录操作类型、结果、计数与耗时。异常栈保留文件名、行号、函数名和异常类型，省略异常原文、源码与局部变量。禁止传入用户正文、模型输入输出、原始请求、凭据和数据库载荷。
 

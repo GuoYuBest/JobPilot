@@ -2,7 +2,7 @@
 
 [工作台本机 Agent](../../workbench/workflow/README.md#本机-gemma) 通过 `get_local_llm()` 复用进程里的模型配置快照，直接读取 `llm.model`、`llm.base_url` 和 `llm.timeout_seconds`，不读取辅助任务覆盖值，也不初始化业务日志。角色和分类的窗口由 `development.gemma_num_ctx` 指定，默认 32768，允许 4096 至 131072 的整数。它只覆盖本次 Agent 调用，不更改检索或业务的 `llm.num_ctx`。
 
-在 [settings.json](settings.json) 中填写配置。暂未确定的单值用 `null`，网站列表用 `[]`。可逐项填写，无需先选定所有模型和网站。
+在 [settings.json](settings.json) 中填写配置。求职业务已拆出，配置不再接受顶层 `jobs`、`crawler`、`retrieval` 和 `qdrant`，辅助模型的 `assistance.retrieval` 与开发检索参数保持独立。
 
 | 字段 | 含义 | 填写规则 |
 | --- | --- | --- |
@@ -10,19 +10,12 @@
 | `logging.level` | 最低日志等级 | 留空跟随环境，也可填 DEBUG、INFO、WARNING、ERROR 或 CRITICAL |
 | `logging.directory` | 日志目录 | 留空使用 `~/.jobpilot/logs` |
 | `logging.retention_days` | 日志保留天数 | 正整数，默认 30，含当天 |
-| `jobs.path` | [岗位管理](../jobs/README.md)的本地 SQLite 文件路径 | 旧配置缺省或留空时使用 `~/.jobpilot/jobs.sqlite3`。打开岗位库时才创建文件，与向量库分开 |
-| `qdrant.path` | 本地 Qdrant 数据目录 | 与 `qdrant.url` 二选一，建议放在源码目录外 |
-| `qdrant.url` | 独立 Qdrant 服务地址 | HTTP 或 HTTPS 地址，包含实际端口 |
-| `qdrant.collection` | 向量集合名称 | 英文字母、数字、下划线或连字符 |
-| `qdrant.is_multivector` | 每个点是否保存多个向量 | 可选布尔值，默认 `false`。使用[解析岗位分段入库](../retrieval/README.md#解析岗位分段入库)时设为 `true` 并选择专用新集合。已有集合不能直接切换模式 |
-| `crawler.sites` | 计划采集的招聘网站 | HTTP 或 HTTPS 网址组成的数组 |
-| `retrieval.top_k` | 未指定 `limit` 时的召回数量 | 仓库配置为 10。正整数，留空时需在检索时传入 `limit` |
 | `embedding.model` | 文本向量模型名称 | 本机模块使用 `BAAI/bge-small-zh-v1.5` |
-| `embedding.device` | 岗位与查询的向量推理设备 | 默认 `"cuda"`，需要可用的 NVIDIA 显卡和 CUDA 版 PyTorch。仅在明确设置 `"cpu"` 时使用 CPU |
+| `embedding.device` | 文档与查询的向量推理设备 | 默认 `"cuda"`，需要可用的 NVIDIA 显卡和 CUDA 版 PyTorch。仅在明确设置 `"cpu"` 时使用 CPU |
 | `embedding.path` | Hugging Face Hub 缓存根目录 | 留空使用本机默认缓存，详见[离线准备](../embedding/README.md) |
 | `embedding.base_url` | 预留推理服务地址 | 本机嵌入要求留空，填写后拒绝加载 |
-| `embedding.dimension` | 向量维度 | 本机模型为 512。Qdrant 使用同一值，单独使用数据库时可填其他正整数 |
-| `embedding.chunk_size` | [解析岗位分段入库](../retrieval/README.md#解析岗位分段入库)的单段正文上限 | BGE token 数，严格正整数，默认 384。标题、章节名和特殊标记另计，整段最多 512 个 token |
+| `embedding.dimension` | 向量维度 | 本机模型为 512 |
+| `embedding.chunk_size` | [嵌入切分](../embedding/README.md#文档切分)的单段正文上限 | BGE token 数，严格正整数，默认 384。标题、章节名和特殊标记另计，整段最多 512 个 token |
 | `embedding.chunk_overlap` | 同一章节相邻片段的目标重叠量 | BGE token 数，默认 48。须为整数且满足 `0 ≤ chunk_overlap < chunk_size`，设为 0 关闭重叠 |
 | `llm.model` | Ollama 模型标识 | 保留原版 `gemma4:12b` 供答题评测和可选的本机主 Agent 使用。开发默认由 Codex 负责，详见[项目规则](../../AGENTS.md#开发-agent-入口) |
 | `llm.path` | 预留本地路径 | Ollama 要求为 `null` |
@@ -36,8 +29,6 @@
 旧配置可继续读取已有的模型名、路径及地址，缺少大语言模型的三个数值字段时使用默认值。缺少模型名、服务地址或部署方式不兼容时，[open_llm](../llm/README.md) 在创建客户端前拒绝调用。客户端不使用环境中的代理或默认服务地址。
 
 Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在目录为基准。账号、密钥和会话凭据不得写入配置文件或网址。
-
-[SourceUrl](settings.py) 供 [HTML 解析](../parser/README.md)和[岗位快照](../retrieval/README.md)共用，在 `WebUrl` 基础上拒绝查询参数和片段。此约束仅用于公开来源，现有服务配置保持原校验规则。
 
 ## 本地辅助任务
 
@@ -62,7 +53,7 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 
 ## 开发专用 Codex
 
-`development` 只供[开发入口](../../workbench/workflow/README.md)使用，复用本机 Codex 登录状态，独立于求职业务的 `llm` 和 `embedding`。读取配置不会启动 Codex。
+`development` 只供[开发入口](../../workbench/workflow/README.md)使用，复用本机 Codex 登录状态，独立于顶层的 `llm` 和 `embedding`。读取配置不会启动 Codex。
 
 | 字段 | 仓库配置 | 含义 |
 | --- | --- | --- |
@@ -115,16 +106,15 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 from backend.config import get_settings
 
 settings = get_settings()
-print(settings.retrieval.top_k)
-print(settings.crawler.sites)
+print(settings.embedding.device)
 ```
 
-业务代码统一调用 [get_settings()](__init__.py)。首次调用读取完整配置并初始化[业务日志](../logger/README.md)，后续调用共享同一个只读实例。修改文件后重启进程生效。初始化失败后可修正文件再试。
+完整配置通过 [get_settings()](__init__.py)。首次调用读取完整配置并初始化[后端日志](../logger/README.md)，后续调用共享同一个只读实例。修改文件后重启进程生效。初始化失败后可修正文件再试。
 
 开发工具调用 [get_development_settings()](__init__.py) 获取进程内共享的开发配置。首次调用时如已有完整配置，直接复用其中的 `development`。单独启动时通过 Pydantic 只校验 `development` 节，忽略其他顶层模块，仍严格拒绝开发配置中的未知字段。读取开发配置不会导入或初始化业务日志，也不会创建文件。[开发 LLM 日志](../../workbench/logger/README.md)使用独立的 `development.logging`，不继承顶层 `logging` 的等级、目录或保留策略。
 
-需要单独校验文件时使用 [load_settings(path)](settings.py)，它每次读取新的配置快照，默认不创建日志文件，也不会替换进程正在使用的配置。字段拼写错误、数值无效或本地与远程数据库地址冲突时会报错。
+需要单独校验文件时使用 [load_settings(path)](settings.py)，它每次读取新的配置快照，默认不创建日志文件，也不会替换进程正在使用的配置。字段拼写错误、数值无效或服务地址包含凭据时会报错。
 
-配置通过 Pydantic 的 `model_validate_json`、`HttpUrl` 和严格正整数约束校验，拒绝用布尔值或小数充当召回数量。读取时使用 `utf-8-sig` 兼容 Windows 写入的 BOM，并传入配置文件所在目录解析相对路径。首次加载由进程内的锁保护，避免并发请求重复初始化日志。
+配置通过 Pydantic 的 `model_validate_json`、`HttpUrl` 和严格正整数约束校验，拒绝用布尔值或小数充当正整数。读取时使用 `utf-8-sig` 兼容 Windows 写入的 BOM，并传入配置文件所在目录解析相对路径。首次加载由进程内的锁保护，避免并发请求重复初始化日志。
 
-读取配置不会连接数据库、创建数据目录、发起采集或加载模型。[数据库模块](../database/README.md)在调用 `open_store` 时检查所需配置。[本机嵌入](../embedding/README.md)在调用 `open_embeddings` 时检查所选模型、设备、维度与缓存。旧配置缺少 `embedding.device` 时使用 `"cuda"`，显式填写 `null` 或 `"auto"` 会在读取配置时被拒绝。
+读取配置不会连接数据库、创建数据目录、发起采集或加载模型。[本机嵌入](../embedding/README.md)在调用 `open_embeddings` 时检查所选模型、设备、维度与缓存。旧配置缺少 `embedding.device` 时使用 `"cuda"`，显式填写 `null` 或 `"auto"` 会在读取配置时被拒绝。

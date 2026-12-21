@@ -1,4 +1,4 @@
-"""读取并校验后端配置，不初始化数据库、爬虫或模型。"""
+"""读取并校验后端配置，不初始化数据库或模型。"""
 
 import logging
 import os
@@ -36,22 +36,8 @@ def _validate_url_without_credentials(url: HttpUrl) -> HttpUrl:
     return url
 
 
-def _validate_source_url(url: HttpUrl) -> HttpUrl:
-    if url.query is not None or url.fragment is not None:
-        raise ValueError("请使用不含查询参数和片段的公开来源链接")
-    return url
-
-
-def validate_collection_name(name: str) -> str:
-    """配置文件和直接构造的数据库实例共用集合名规则。"""
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
-        raise ValueError("集合名只允许英文字母、数字、下划线和连字符")
-    return name
-
-
 type LocalPath = Annotated[Path, BeforeValidator(_resolve_local_path)]
 type WebUrl = Annotated[HttpUrl, AfterValidator(_validate_url_without_credentials)]
-type SourceUrl = Annotated[WebUrl, AfterValidator(_validate_source_url)]
 type Count = Annotated[int, Field(strict=True, gt=0)]
 type TimeoutSeconds = Annotated[Count, Field(le=86_400)]
 type CodexModel = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")]
@@ -81,31 +67,6 @@ class LoggingSettings(_Section):
     @property
     def effective_level(self) -> str:
         return self.level or ("DEBUG" if self.environment == "development" else "INFO")
-
-
-class QdrantSettings(_Section):
-    path: LocalPath | None = None
-    url: WebUrl | None = None
-    collection: Annotated[str, AfterValidator(validate_collection_name)] | None = None
-    is_multivector: StrictBool = False
-
-    @model_validator(mode="after")
-    def check_location(self) -> Self:
-        if self.path is not None and self.url is not None:
-            raise ValueError("qdrant.path 和 qdrant.url 只能填写一项")
-        return self
-
-
-class JobsSettings(_Section):
-    path: LocalPath | None = None
-
-
-class CrawlerSettings(_Section):
-    sites: tuple[WebUrl, ...] = ()
-
-
-class RetrievalSettings(_Section):
-    top_k: Count | None = None
 
 
 class ModelSettings(_Section):
@@ -342,10 +303,6 @@ class _DevelopmentFile(_Section):
 class Settings(_DevelopmentFile, LocalModels):
     model_config = ConfigDict(extra="forbid")
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
-    qdrant: QdrantSettings = Field(default_factory=QdrantSettings)
-    jobs: JobsSettings = Field(default_factory=JobsSettings)
-    crawler: CrawlerSettings = Field(default_factory=CrawlerSettings)
-    retrieval: RetrievalSettings = Field(default_factory=RetrievalSettings)
     embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
 
 

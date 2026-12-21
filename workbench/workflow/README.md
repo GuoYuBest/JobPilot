@@ -208,7 +208,7 @@ print(result.status, result.roles, result.message)
 
 数据库包含原话、必要上文、澄清记录、需求文档、计划和完整回执，以明文存于本机用户目录。仅在可信账号下使用，不传入秘密或个人资料，不将快照导出至日志、静态资源或普通监测接口。日志清理不会删除任务。未配置自动清理。
 
-锁定的 LangGraph 1.3.3 的 `interrupt` 和 `Command(resume=...)` 会从节点开头重新执行，不能单独保护外部写入。随锁安装的 `langgraph-checkpoint` 4.4.0 提供 `InMemorySaver`，重启后数据丢失，未安装或锁定 SQLite 检查点扩展。现有[业务数据库](../../backend/jobs/README.md)绑定业务表和业务日志。开发入口仅用标准库 `sqlite3` 补充独立的版本检查和持久化，沿用[编排与回执校验](intent/README.md#自动开发流程)，不新增模型调用或依赖。
+锁定的 LangGraph 1.3.3 的 `interrupt` 和 `Command(resume=...)` 会从节点开头重新执行，不能单独保护外部写入。随锁安装的 `langgraph-checkpoint` 4.4.0 提供 `InMemorySaver`，重启后数据丢失，未安装或锁定 SQLite 检查点扩展。开发入口仅用标准库 `sqlite3` 补充独立的版本检查和持久化，沿用[编排与回执校验](intent/README.md#自动开发流程)，不新增模型调用或依赖。
 
 用 `uv run --locked pytest tests/test_task_store.py tests/test_development.py tests/test_monitor_api.py tests/test_task_decisions.py` 验证独立进程退出、模拟角色恢复、并发确认、取消、回执保存失败、监测隔离和权限限制。测试不访问真实模型或外部平台。
 

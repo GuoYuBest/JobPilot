@@ -9,12 +9,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
-from langchain_core.documents import Document
-from langchain_core.embeddings import DeterministicFakeEmbedding
 
 import backend.config as config
-from backend.config import LoggingSettings, Settings, get_settings, load_settings
-from backend.database import open_store
+from backend.config import LoggingSettings, get_settings, load_settings
 from backend.logger import (
     configure_logging,
     get_logger,
@@ -240,41 +237,3 @@ def test_startup_shares_configuration_and_recovers_from_errors(
     assert get_logger("config") is get_logger("config")
     output = (tmp_path / "logs" / "jobpilot.log").read_text("utf-8")
     assert output.count("配置加载完成") == 1
-
-
-def test_database_and_langchain_log_only_operational_data(log_file: Path) -> None:
-    settings = Settings.model_validate(
-        {
-            "qdrant": {"path": log_file.parent / "local", "collection": "private_collection"},
-            "embedding": {"dimension": 3},
-            "retrieval": {"top_k": 1},
-        }
-    )
-    with request_context("request-1"), open_store(settings) as store:
-        store.add(1, [1.0, 0.0, 0.0], {"text": "private-payload"})
-        store.update(1, [0.0, 1.0, 0.0], {"text": "private-update"})
-        assert store.get(1)
-        assert store.search([0.0, 1.0, 0.0])
-        store.scroll()
-        store.delete(1)
-        with pytest.raises(KeyError):
-            store.update(1, [0.0, 1.0, 0.0], {})
-
-        embeddings = DeterministicFakeEmbedding(size=3)
-        store.as_langchain(embeddings).add_documents(
-            [Document(page_content="private-doc"), Document(page_content="private-other")]
-        )
-        hits = store.as_retriever(embeddings).invoke("private-query")
-        assert len(hits) == 1
-        with pytest.raises(ValueError):
-            store.as_retriever(DeterministicFakeEmbedding(size=2)).invoke("private-query")
-    output = log_file.read_text("utf-8")
-    assert "private" not in output and str(log_file.parent) not in output
-    assert output.count("查询向量完成") == 1
-    assert output.count("ERROR") == 1
-    assert "WARNING" in output and "更新向量失败" in output
-    for action in ["新增向量", "更新向量", "删除向量", "分页查询", "向量检索", "文档检索"]:
-        assert f"{action}完成" in output
-    assert "文档检索完成 | 命中数=1" in output
-    assert "文档检索失败" in output
-    assert all("request_id=request-1" in line for line in output.splitlines() if " | " in line)

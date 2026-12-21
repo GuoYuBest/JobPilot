@@ -1,6 +1,6 @@
 # 本机文本嵌入
 
-[open_embeddings](bge_embeddings.py) 提供 LangChain `Embeddings` 接口，默认在 NVIDIA GPU 上运行中文模型 [BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5)。面向中文岗位标题和短描述，输出 512 维单位向量。岗位检索用法见[检索模块](../retrieval/README.md)。
+[open_embeddings](bge_embeddings.py) 提供 LangChain `Embeddings` 接口，默认在 NVIDIA GPU 上运行中文模型 [BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5)，输出 512 维单位向量。
 
 ## 离线准备与调用
 
@@ -25,7 +25,7 @@ with request_context(), open_embeddings(get_settings()) as embeddings:
 
 ## 文档切分
 
-[岗位检索器](../retrieval/README.md#解析岗位分段入库)按职责、要求分别调用 `split_document_with_offsets(text, prefix=...)`，返回每段的 `(原文字符起点, 正文片段)`。只需要片段时仍可调用 `split_document(text, prefix=...)`。前缀包含标题和章节名，以换行结束。返回的片段不含前缀。开启重叠后，使用原始章节保存快照，不能直接拼接片段。
+调用 `split_document_with_offsets(text, prefix=...)`，返回每段的 `(原文字符起点, 正文片段)`。只需要片段时仍可调用 `split_document(text, prefix=...)`。前缀包含标题和章节名，以换行结束。返回的片段不含前缀。开启重叠后，使用原始章节保存快照，不能直接拼接片段。
 
 [配置](../config/README.md)中的 `embedding.chunk_size` 和 `embedding.chunk_overlap` 均按正文的 BGE token 数计，默认 384 和 48。每段正文上限取配置值与 512 扣除前缀和特殊标记后余量的较小值。相邻片段最多重叠配置量，余量过小时重叠最多为正文上限减一。优先在换行、中文句末标点处分段，整词对齐时按需减少重叠，保证下一段至少增加一个完整词。前缀过长、一个完整词超出正文上限或正文没有有效 token 时抛出 `ValueError`。分段不做推理。调用方为每段加回相同前缀后，一批调用 `embed_documents`，保留整批长度预检。
 
@@ -33,9 +33,9 @@ with request_context(), open_embeddings(get_settings()) as embeddings:
 
 ## 复用与校验
 
-- 加载时先用 `torch.cuda.is_available()` 检查所请求的 CUDA，再通过 `HuggingFaceEmbeddings.model_kwargs` 传入设备。官方集成不公开实际设备，加载后核对其 `_client.device.type`。Sentence Transformers 的 `encode` 默认沿用模型设备，岗位文档和查询共用该模型。只切换设备无需重建岗位集合。
+- 加载时先用 `torch.cuda.is_available()` 检查所请求的 CUDA，再通过 `HuggingFaceEmbeddings.model_kwargs` 传入设备。官方集成不公开实际设备，加载后核对其 `_client.device.type`。Sentence Transformers 的 `encode` 默认沿用模型设备，文档和查询共用该模型。
 - 官方集成的 `encode_kwargs` 和 `query_encode_kwargs` 启用归一化，查询额外添加“为这个句子生成表示以用于检索相关文章：”。调用方传原始文本。文档不加指令。
 - Sentence Transformers 默认截断超长文本。锁定的 LangChain 集成未公开分词器，预检从 `_client` 复制模型实际加载的 Tokenizers 分词器，保留大小写规则，单独关闭截断和填充。按官方集成的换行处理方式，连同查询前缀和特殊符号计算长度。升级依赖时应重验该接口。超过 512 个 token、空白或非字符串输入抛出 `ValueError`，整批在推理前拒绝，空列表返回空列表。
 - 推理失败、条数不符、向量维度错误、非实数、非有限值、零向量或未归一化均抛出 `RuntimeError`。与 Qdrant 共用[向量校验](../vector_validation.py)。`Embeddings` 无独立的 Runnable 生命周期回调，加载和推理用[统一日志](../logger/README.md)计时，记录事件、数量和耗时，加载成功时记录是否使用 CUDA。
 
-[离线测试](../../tests/test_embedding.py)使用模拟模型。真实缓存和检索排序用[独立脚本](../../tests/check_job_retrieval.py)检查。
+[离线测试](../../tests/test_embedding.py)使用模拟模型。真实设备和缓存需另行验证。

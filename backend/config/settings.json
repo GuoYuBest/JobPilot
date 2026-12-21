@@ -5,20 +5,6 @@
     "directory": null,
     "retention_days": 30
   },
-  "qdrant": {
-    "path": null,
-    "url": null,
-    "collection": null
-  },
-  "jobs": {
-    "path": null
-  },
-  "crawler": {
-    "sites": []
-  },
-  "retrieval": {
-    "top_k": 10
-  },
   "embedding": {
     "model": "BAAI/bge-small-zh-v1.5",
     "device": "cuda",

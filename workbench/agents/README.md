@@ -87,7 +87,7 @@ from workbench.context.project_context import ProjectContext
 
 model = FakeListChatModel(responses=["模拟审查意见"])
 reviewer = get_agent(Role.CODE_REVIEWER, model)
-context = ProjectContext(root=Path.cwd(), modules=("backend/database", "backend/logger"))
+context = ProjectContext(root=Path.cwd(), modules=("backend/config", "backend/logger"))
 result = reviewer.invoke(
     {"messages": [{"role": "user", "content": "根据现有说明，列出数据库日志审查要点。"}]},
     context=context,

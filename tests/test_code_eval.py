@@ -3,6 +3,7 @@
 import json
 import re
 import socket
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -25,6 +26,7 @@ from workbench.evaluation.code_cases import (
 )
 from workbench.evaluation.code_eval import Choice, Prediction, Selection, _predict, score_batch
 from workbench.evaluation.langsmith_eval import local_client
+from workbench.tools.file_snapshot import read_snapshot
 from workbench.workflow.intent.work_plan import RequirementDocument
 
 
@@ -100,6 +102,55 @@ def test_ast_source_boundary_and_decorators(
             code_cases._source_index(invalid)
     with pytest.raises(ValueError):
         load_bank("../other")
+
+
+def test_backend_bank_uses_only_fixed_history() -> None:
+    with patch.object(code_cases, "read_snapshot", wraps=read_snapshot) as read:
+        bank, _ = load_bank("backend")
+    assert {key.partition(":")[0] for key in bank.symbols} == code_cases._BACKEND_PATHS
+    assert [call.args[0].name for call in read.call_args_list] == ["code-backend.json"]
+    with patch.object(subprocess, "run", side_effect=AssertionError("历史越界")):
+        for path in ("backend/config/settings.py", "workbench/example.py", "../backend/x.py"):
+            with pytest.raises(ValueError):
+                code_cases._source_index(path, is_backend_bank=True)
+        load_bank("monitor")
+        load_bank("workflow")
+
+
+def test_backend_bank_rejects_repository_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GIT_DIR", "other")
+    with (
+        patch.object(subprocess, "run", side_effect=AssertionError("跨仓读取")),
+        pytest.raises(ValueError, match="Git 历史"),
+    ):
+        load_bank("backend")
+
+
+def test_backend_bank_missing_history_never_reads_worktree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    missing = "0" * 40
+    monkeypatch.setattr(code_cases, "_BACKEND_COMMIT", missing)
+    with (
+        patch.object(code_cases, "read_snapshot", wraps=read_snapshot) as read,
+        pytest.raises(ValueError, match=missing),
+    ):
+        load_bank("backend")
+    assert read.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "raw", [pytest.param(b"\xff", id="encoding"), pytest.param(bytes(1024**2 + 1), id="size")]
+)
+def test_backend_bank_rejects_invalid_blob(raw: bytes) -> None:
+    with (
+        patch.object(subprocess, "run", return_value=Mock(stdout=raw)) as run,
+        pytest.raises(ValueError, match="Git 历史"),
+    ):
+        load_bank("backend")
+    args = run.call_args.args[0]
+    assert "--no-lazy-fetch" in args and "--no-replace-objects" in args
+    assert args[-1].startswith("5c461c7a2f3ec4bc795d7a5297549d14d0bdfd8f:")
 
 
 def test_bank_rejects_unknown_answer_and_duplicate_ids() -> None:

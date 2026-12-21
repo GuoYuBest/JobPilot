@@ -97,6 +97,31 @@ def test_invalid_project_documents_never_reach_model(
         invoke.assert_not_called()
 
 
+@pytest.fixture
+def mixed_context(tmp_path: Path) -> ProjectContext:
+    """给真实工作台资料添加虚构业务章节，验证混合项目的排除和交叉引用。"""
+    root = tmp_path / "mixed"
+    (root / "tests").mkdir(parents=True)
+    project = Path(__file__).resolve().parents[1]
+    for path in ("AGENTS.md", "ARCHITECTURE.md", "tests/README.md", "tests/acceptance.md"):
+        text = (project / path).read_text(encoding="utf-8-sig")
+        if path == "tests/README.md":
+            text += (
+                "\n## 业务验收清单\n\n| 编号 | 主题 |\n| --- | --- |\n"
+                "| J01 | 岗位收集 |\n| G01–G02 | 问候词 |\n| A01 | 一键投递 |\n"
+            )
+        elif path == "tests/acceptance.md":
+            text = text.replace(
+                "## 开发上下文离线验收",
+                "## 岗位收集\n| J01 | 模拟岗位 |\n\n"
+                "## 问候词\n| G01 | 草稿一 |\n| G02 | 草稿二 |\n\n"
+                "## 一键投递\n| A01 | 模拟回执 |\n\n## 开发上下文离线验收",
+            )
+            text += "\n## 渠道验收记录\n\n模拟渠道\n"
+        (root / path).write_text(text, encoding="utf-8", newline="\n")
+    return ProjectContext(root=root)
+
+
 @pytest.mark.parametrize(
     "query",
     [
@@ -122,8 +147,10 @@ def test_invalid_project_documents_never_reach_model(
         "上下文压缩不使用向量库，不增加检索模型调用。",
     ],
 )
-def test_context_task_keeps_complete_acceptance_and_dependencies(query: str) -> None:
-    context = ProjectContext()
+def test_context_task_keeps_complete_acceptance_and_dependencies(
+    query: str, mixed_context: ProjectContext
+) -> None:
+    context = mixed_context
     docs = load_project_context(Role.TEST_ENGINEER, context, query=query)
     rules = (context.root / "AGENTS.md").read_bytes().decode("utf-8-sig")
     cases = (context.root / "tests/acceptance.md").read_bytes().decode("utf-8-sig")
@@ -148,9 +175,11 @@ def test_context_task_keeps_complete_acceptance_and_dependencies(query: str) -> 
         "不需要加载岗位、问候和投递等无关章节",
     ],
 )
-def test_exclusion_only_keeps_unnamed_chapters(tmp_path: Path, query: str) -> None:
+def test_exclusion_only_keeps_unnamed_chapters(
+    tmp_path: Path, query: str, mixed_context: ProjectContext
+) -> None:
     # 没有正向主题时不能推断其他章节也无关，例如业务验收清单和渠道验收记录。
-    context = ProjectContext()
+    context = mixed_context
     docs = load_project_context(Role.TEST_ENGINEER, context, query=query)
     for heading in ("岗位收集", "问候词", "一键投递"):
         assert f"## {heading}" not in docs
@@ -183,8 +212,10 @@ def test_exclusion_only_keeps_unnamed_chapters(tmp_path: Path, query: str) -> No
         "问候词不再加载",
     ],
 )
-def test_single_exclusion_keeps_other_acceptance_sections(query: str) -> None:
-    context = ProjectContext()
+def test_single_exclusion_keeps_other_acceptance_sections(
+    query: str, mixed_context: ProjectContext
+) -> None:
+    context = mixed_context
     docs = load_project_context(Role.TEST_ENGINEER, context, query=query)
     cases = (context.root / "tests/acceptance.md").read_bytes().decode("utf-8-sig")
     expected = cases[: cases.index("## 问候词")] + cases[cases.index("## 一键投递") :]
@@ -192,8 +223,10 @@ def test_single_exclusion_keeps_other_acceptance_sections(query: str) -> None:
 
 
 @pytest.mark.parametrize("reference", ["G01", "G02", "[清单](acceptance.md#问候词)"])
-def test_case_reference_does_not_expand_other_rows_of_overview(reference: str) -> None:
-    context = ProjectContext()
+def test_case_reference_does_not_expand_other_rows_of_overview(
+    reference: str, mixed_context: ProjectContext
+) -> None:
+    context = mixed_context
     query = f"核对上下文压缩，保留 {reference}，排除岗位收集和一键投递"
     docs = load_project_context(Role.TEST_ENGINEER, context, query=query)
     cases = (context.root / "tests/acceptance.md").read_bytes().decode("utf-8-sig")

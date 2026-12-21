@@ -1,6 +1,9 @@
 """从项目内固定题库提取真实 Python 定义，标准答案只由评分端使用。"""
 
+import os
 import re
+import shutil
+import subprocess
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal, Self
@@ -11,9 +14,28 @@ from workbench.retrieval.code_index import Symbol as Symbol
 from workbench.retrieval.code_index import parse_symbols
 from workbench.retrieval.project_ranking import _bm25, _words
 from workbench.tools.file_snapshot import read_snapshot
+from workbench.tools.tool_scope import ToolError, require_repository
 
 _ROOT = Path(__file__).resolve().parents[2]
 BANKS = ("monitor", "workflow", "backend")
+_BACKEND_COMMIT = "5c461c7a2f3ec4bc795d7a5297549d14d0bdfd8f"
+# 题库内容不能扩大历史读取范围。
+_BACKEND_PATHS = frozenset(
+    {
+        "backend/database/qdrant_store.py",
+        "backend/embedding/bge_embeddings.py",
+        "backend/job_parser/job_parser.py",
+        "backend/job_parser/job_sections.py",
+        "backend/jobs/job_availability.py",
+        "backend/jobs/job_history.py",
+        "backend/jobs/job_split.py",
+        "backend/jobs/job_store.py",
+        "backend/jobs/job_transaction.py",
+        "backend/parser/html_parser.py",
+        "backend/parser/json_ld.py",
+        "backend/retrieval/job_retriever.py",
+    }
+)
 
 
 class _Record(BaseModel):
@@ -56,10 +78,46 @@ class Bank(BaseModel):
         return self
 
 
-def _source_index(path: str) -> dict[str, Symbol]:
+def _read_backend_source(path: str) -> str:
+    if path not in _BACKEND_PATHS:
+        raise ValueError("超出业务后端题库的历史源码范围")
+    try:
+        require_repository(_ROOT)
+        git = shutil.which("git")
+        if not git or Path(git).resolve().is_relative_to(_ROOT):
+            raise OSError
+        raw = subprocess.run(
+            [
+                git,
+                "--git-dir=.git",
+                "--no-lazy-fetch",
+                "--no-replace-objects",
+                "cat-file",
+                "blob",
+                f"{_BACKEND_COMMIT}:{path}",
+            ],
+            cwd=_ROOT,
+            env={k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+            check=True,
+        ).stdout
+        if len(raw) > 1024**2:
+            raise OSError
+        return raw.decode("utf-8-sig")
+    except (OSError, ToolError, subprocess.SubprocessError, UnicodeError):
+        raise ValueError(f"业务后端题库需要本仓 Git 历史 {_BACKEND_COMMIT}") from None
+
+
+def _source_index(path: str, *, is_backend_bank: bool = False) -> dict[str, Symbol]:
     if not re.fullmatch(r"(?:workbench|backend)/(?:\w+/)*\w+\.py", path, re.ASCII):
         raise ValueError("仅限仓库内指定的 Python 源码")
-    source = read_snapshot(_ROOT / path, 1024**2).decode("utf-8-sig")
+    source = (
+        _read_backend_source(path)
+        if is_backend_bank
+        else read_snapshot(_ROOT / path, 1024**2).decode("utf-8-sig")
+    )
     return parse_symbols(path, source)
 
 
@@ -73,7 +131,7 @@ def load_bank(name: str) -> tuple[Bank, list[Symbol]]:
     keys = sorted(bank.symbols, key=lambda key: sha256(key.encode()).digest())
     index = {}
     for path in sorted({key.partition(":")[0] for key in keys}):
-        index.update(_source_index(path))
+        index.update(_source_index(path, is_backend_bank=name == "backend"))
     if any(k not in index or any(k.startswith(p + ".") for p in keys) for k in keys):
         raise ValueError(f"{name} 题库符号不存在、重复定义或范围重叠")
     return bank, [index[key] for key in keys]

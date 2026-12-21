@@ -2445,8 +2445,8 @@ def test_independent_context_test_fits_original_budget_with_complete_contract(
     goal = "上下文压缩"
     acceptance = "验证 C01–C09，保留关联验收和原文"
     if exclusion:
-        # 固定虚构原文随请求实际传入。修复前同一输入在独立测试发送前已超预算。
-        text += "甲" * 2712
+        # 求职文档拆出后全文变短，增加两组共用的虚构原文，保留全文超预算反例。
+        text += "甲" * 4800
         acceptance += "，" + exclusion
     scenarios = [
         {"kind": "normal", "when": "按需检索", "expected": acceptance},
@@ -2489,7 +2489,7 @@ def test_independent_context_test_fits_original_budget_with_complete_contract(
     )
     if exclusion:
         cases = (context.root / "tests/acceptance.md").read_bytes().decode("utf-8-sig")
-        required = cases[cases.index("## 开发上下文离线验收") : cases.index("## 渠道验收记录")]
+        required = cases[cases.index("## 开发上下文离线验收") :]
         assert escape(required) in prompt and prompt.count(acceptance) == 2
         assert "## 问候词" not in selected
         assert "## 一键投递" not in selected
