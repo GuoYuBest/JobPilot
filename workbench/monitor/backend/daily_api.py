@@ -1,0 +1,168 @@
+"""只读展示本工作区的开发任务及可核对的监测用量。"""
+
+import logging
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+from pydantic import AwareDatetime, Field
+
+from workbench.agents import Role
+from workbench.evaluation.evaluation import Measurements, RequestScore, measure
+from workbench.workflow.delivery import EvidenceGap, delivery_gap
+from workbench.workflow.intent.intent_router import match_roles
+from workbench.workflow.intent.task_state import TaskPhase, TaskStatus
+from workbench.workflow.intent.work_plan import DEVELOPERS
+from workbench.workflow.task_store import TASK_ID_PATTERN, read_task_snapshots
+
+from .event_feed import iter_history
+from .monitor_events import MonitorEvent
+
+DAILY_PATH = "/api/daily"
+_logger = logging.getLogger("uvicorn.monitor")
+type _Call = tuple[Role | None, str | None]
+
+
+class DailyUsage(Measurements):
+    started: AwareDatetime
+    elapsed_ms: float | None
+    input_tokens: int | None
+    cached_input_tokens: int | None
+    output_tokens: int | None
+    tool_failures: int
+
+
+class DailyTask(Measurements):
+    request_id: str = Field(pattern=f"^{TASK_ID_PATTERN}$")
+    summary: str | None = Field(min_length=1, max_length=240)
+    status: TaskStatus
+    phase: TaskPhase
+    revision: int
+    repair_rounds: int
+    evidence: Literal["confirmed", "pending"] | EvidenceGap
+    commit_id: str | None
+    usage: DailyUsage | None = None
+
+
+class DailyReport(Measurements):
+    items: list[DailyTask]
+    skipped: int
+    log_incomplete: bool = False
+
+
+def _add(total: int | None, value: int | None) -> int | None:
+    if total is None or value is None or total + value > 2**53 - 1:
+        return None
+    return total + value
+
+
+@dataclass
+class _Tokens:
+    """measure 只保留已上报的合计。分项另核对调度记录、各调用轮次及字段缺报。"""
+
+    scheduled: list[_Call]
+    calls: list[_Call] = field(default_factory=list)
+    pending: Counter[_Call] = field(default_factory=Counter)
+    incomplete: bool = False
+    inputs: int | None = 0
+    cached: int | None = 0
+    outputs: int | None = 0
+
+    def observe(self, event: MonitorEvent) -> None:
+        key = (event.role, event.agent_call_id)
+        if event.event == "agent.started":
+            self.calls.append(key)
+        elif event.event == "turn.started":
+            self.pending[key] += 1
+        elif event.event == "turn.failed":
+            self.incomplete = True
+        elif event.event == "turn.completed":
+            if self.pending[key] <= 0:
+                self.incomplete = True
+            self.pending[key] -= 1
+            self.inputs = _add(self.inputs, event.input_tokens)
+            self.outputs = _add(self.outputs, event.output_tokens)
+            self.cached = _add(self.cached, event.cached_input_tokens)
+            if (event.cached_input_tokens or 0) > (event.input_tokens or 0):
+                self.cached = None
+
+    def usage(self, score: RequestScore) -> DailyUsage:
+        complete = (
+            not self.incomplete
+            and self.calls == self.scheduled
+            and all(call for _, call in self.scheduled)
+            and set(self.pending) == {*self.scheduled, (None, None)}
+            and not any(self.pending.values())
+            and any(role.role == "intent" and role.calls for role in score.roles)
+            and all(role.turns >= role.calls for role in score.roles)
+        )
+        return DailyUsage(
+            started=score.started,
+            elapsed_ms=score.elapsed_ms,
+            input_tokens=self.inputs if complete else None,
+            cached_input_tokens=self.cached if complete and self.inputs is not None else None,
+            output_tokens=self.outputs if complete else None,
+            tool_failures=sum(tool.failed for tool in score.tools),
+        )
+
+
+def _history(directory: Path, tokens: dict[str, _Tokens]) -> Iterator[MonitorEvent | None]:
+    for event in iter_history(directory):
+        if event is None:
+            yield None
+        elif event.request_id in tokens:
+            tokens[event.request_id].observe(event)
+            yield event
+
+
+def read_daily(directory: Path) -> DailyReport:
+    report = DailyReport(items=[], skipped=0)
+    tokens: dict[str, _Tokens] = {}
+    for task in read_task_snapshots():
+        if task is None:
+            report.skipped += 1
+            continue
+        state = task.state
+        if (
+            task.is_evaluation
+            or not state.decision
+            or not DEVELOPERS.intersection(match_roles(state.decision))
+        ):
+            continue
+        report.items.append(
+            DailyTask(
+                request_id=task.request_id,
+                summary=task.summary[:240] if task.summary else None,
+                status=state.status,
+                phase=state.phase,
+                revision=task.revision,
+                repair_rounds=state.repair_rounds,
+                evidence="confirmed" if task.delivery else delivery_gap(state) or "pending",
+                commit_id=task.delivery.commit_id if task.delivery else None,
+            )
+        )
+        tokens[task.request_id] = _Tokens(
+            [(run.role, run.agent_call_id) for run in state.dispatch_runs]
+        )
+    if not tokens:
+        return report
+    try:
+        scores, invalid, fragments = measure(_history(directory, tokens))
+    except (OSError, ValueError, OverflowError) as error:
+        _logger.warning("日常开发日志不可用 | type=%s", type(error).__name__)
+        report.log_incomplete = True
+        return report
+    usage = {score.request_id: tokens[score.request_id].usage(score) for score in scores}
+    report.log_incomplete = bool(invalid or fragments)
+    for item in report.items:
+        item.usage = usage.get(item.request_id)
+        if item.usage is None or None in (
+            item.usage.elapsed_ms,
+            item.usage.input_tokens,
+            item.usage.cached_input_tokens,
+            item.usage.output_tokens,
+        ):
+            report.log_incomplete = True
+    return report

@@ -151,6 +151,14 @@ POST `/api/cases/review` 限 32 KiB，按[严格契约](../../capture/cases.py)�
 
 [本机答题器](../../evaluation/quiz_eval.py)使用 LangChain 的本机模型接口及 LangSmith 的 `Example`、`Client.evaluate`，只向本机模型提供题面。LangSmith 的 `upload_csv` 和 `create_examples` 要求服务端写入，LangChain 的 `BaseLoader`、`BaseDocumentTransformer`、`TextSplitter` 和 `BaseRetriever` 不负责样例与答案的一一对应和数据库版本事务。导入用标准库 `csv`、`json` 与 Pydantic 完成，接口耗时沿用监测中间件。见[离线接口测试](../../../tests/test_quiz_api.py)。
 
+## 日常开发
+
+主工作区只接受本机同源、无参数的 `GET /api/daily`。[日常开发接口](daily_api.py)从[只读任务快照](../../workflow/README.md#原任务恢复)按创建倒序读取记录。复用 `match_roles` 与 `DEVELOPERS` 筛选已识别前后端开发目标的非评测任务，含需求文档阶段停止的任务。排除单独测试、未识别目标及独立评测。桌面 Codex 直接开发没有这类任务快照。接口不启动角色，不生成或改写 SWE 报告。
+
+返回 `items`、无法校验的快照数 `skipped`（含无法判断来源的旧记录）和日志缺项提示 `log_incomplete`。每项仅提供编号、意图摘要前 240 字、状态、阶段、版本、返修轮数、交付证据、确认提交号及日志用量。无摘要返回 `null`，不回退到用户原话。`evidence` 复用 `delivery_gap` 指明首个证据缺口，证据齐全后，待入口确认显示 `pending`，已有有效确认显示 `confirmed`。任务库不可读或使用独立日志服务返回 503。
+
+用量按请求编号复用 `iter_history` 的字段白名单和 `measure` 的开始时间、耗时及已记录工具失败次数。合计值不能还原输入、缓存和输出分项，因此在同一次扫描中核对调度、轮次和各字段。调度或轮次不符时 Token 未知，某一项缺报时该项未知，输入缺失或缓存超过输入时缓存未知。缓存包含在输入中。日志缺失、轮转中断、损坏或缺项会提示，缺少可靠开始事件的任务保留快照并返回 `usage: null`。这些观测值仅覆盖现存记录。LangChain 的运行回调无法补齐历史字段，此接口不触发模型或回调。[虚构数据验证](../../../tests/test_daily_api.py)。
+
 ## 代码评测报告
 
 JP 工作台结果中的可选 `rag_learning: true` 标识单列的学习实验。它随原报告保存，即使辅助归档缺失，页面仍隔离该轮次。直连和 GP 不接受此标记。辅助归档与标记不符时不补入，学习实验不匹配普通 Gemma 基线。知识库与试搜的 `origin` 另支持 `procedure`，只提供[通用方法及请求数](../../knowledge/README.md#从错误自动提炼)。

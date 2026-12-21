@@ -25,6 +25,8 @@ const monitor: LivePage = { href: '#', view: 'monitor', label: 'Agent 监测台'
 const overview: LivePage = { href: '#evaluation', view: 'overview', label: '质量概览' }
 const questions: LivePage = { href: '#questions', view: 'questions', label: '评测题库' }
 const experiments: LivePage = { href: '#experiments', view: 'experiments', label: '评测实验' }
+const swe: LivePage = { href: '#swe', view: 'swe', label: '代码评测' }
+const daily = { ...swe, href: '#swe-daily' }
 
 function planned(href: string, label: string, description: string, related?: LivePage): PlannedPage {
   return { view: 'planned', href, label, description, related }
@@ -51,7 +53,7 @@ const sections: Section[] = [
   {
     label: '质量评测', icon: ChartColumn, pages: [
       overview, questions, { href: '#quiz', view: 'quiz', label: '答题评测' },
-      { href: '#swe', view: 'swe', label: '代码评测' },
+      swe,
       { href: '#gemma', view: 'gemma', label: 'Gemma 评测' },
       { href: '#rag-effects', view: 'rag-effects', label: 'RAG 效果' },
       planned('#scoring', '评分规则', '管理评测指标、判分条件和通过标准。已有实验的判定结果可在评测实验中查看。', experiments),
@@ -80,7 +82,7 @@ const sections: Section[] = [
   },
 ]
 const settings: LivePage = { href: '#settings', view: 'settings', label: '系统设置' }
-const pages = [...sections.flatMap(section => section.pages), settings]
+const pages = [...sections.flatMap(section => section.pages), settings, daily]
 
 export function currentPage(): Page {
   // 未识别的片段由监测台继续校验，不能把损坏的请求链接当成最新请求。
@@ -91,6 +93,7 @@ export function currentPage(): Page {
 type NavProps = { page: Page; monitorHref: string }
 
 export function MainNavigation({ page, monitorHref }: NavProps) {
+  if (page === daily) page = swe
   return <nav className="monitor-tabs" aria-label="主导航">
     {sections.map(({ label, icon: Icon, pages }) => {
       const first = pages[0]
@@ -112,6 +115,7 @@ export function SettingsLink({ page }: { page: Page }) {
 }
 
 export function SectionNavigation({ page, monitorHref }: NavProps) {
+  if (page === daily) page = swe
   const section = sections.find(section => section.pages.includes(page))
   if (!section) return null
   const visible = section.pages.filter(item => item.href !== '#rag' && item.href !== '#training')

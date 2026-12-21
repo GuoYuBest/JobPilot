@@ -6,6 +6,22 @@
   overflow-wrap: anywhere;
 }
 .swe > .summary { margin-top: 22px; }
+.swe-views {
+  display: inline-flex;
+  padding: 3px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+.swe-views a {
+  padding: 5px 13px;
+  border-radius: 6px;
+  font-weight: 500;
+  text-decoration: none;
+  color: var(--sub);
+}
+.swe-views a:hover { color: var(--primary); }
+.swe-views a[aria-current] { color: var(--primary); background: var(--accent); font-weight: 600; }
 .swe .row { flex-wrap: wrap; }
 .swe-change { white-space: nowrap; }
 .swe-change svg { vertical-align: -0.14em; width: 1em; height: 1em; }
@@ -130,6 +146,29 @@
 .swe-stages > .swe-scroll > table > :is(thead, tbody, tfoot) > tr > :last-child { padding-right: 16px; }
 .swe-stages .swe-notes { padding: 10px 18px; font-size: 12px; }
 .swe-scroll { overflow-x: auto; }
+.daily-filters { padding: 16px 18px; color: var(--sub); border-bottom: 1px solid var(--line); }
+.daily-filters h2 { padding: 0; color: var(--ink); display: flex; align-items: center; gap: 8px; }
+.daily-filters select { margin-left: auto; max-width: 170px; }
+.daily-filters .search { width: 240px; }
+.swe .daily-tasks :is(td, th) { padding: 14px 12px; font-size: 13px; vertical-align: middle; }
+.swe .daily-tasks :is(td, th):is(:first-child, :nth-child(2)) { text-align: left; }
+.swe .daily-tasks th:first-child { width: 30%; padding-left: 18px; }
+.swe .daily-tasks th[scope="row"] { min-width: 265px; white-space: normal; }
+.daily-tasks th a { display: flex; gap: 6px; color: var(--primary); text-decoration: none; align-items: baseline; }
+.daily-tasks th a:hover { text-decoration: underline; }
+.daily-tasks th svg { flex: none; }
+.daily-tasks th a span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  line-height: 1.6;
+}
+.daily-tasks small { display: block; margin-top: 5px; color: var(--sub); font-size: 12px; font-weight: 400; }
+.daily-tasks strong { font-weight: 600; color: var(--ink); }
+.daily-tasks strong[data-state="confirmed"] { color: var(--green); }
+.daily-tasks strong:is([data-state="failed"], [data-state="blocked"]) { color: var(--red); }
+.daily-tasks .swe-notes { line-height: 1.8; }
 .swe-stages table { width: 100%; border-collapse: collapse; white-space: nowrap; }
 .swe-stages colgroup + colgroup { border-left: 1px solid var(--line); }
 .swe-stages :is(th, td) {

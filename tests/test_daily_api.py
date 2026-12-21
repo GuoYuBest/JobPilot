@@ -1,0 +1,274 @@
+"""用虚构快照和监测事件核对只读日常开发视图。"""
+
+import hashlib
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from test_development import (
+    _AUDIT,
+    _BACKEND_TASK,
+    _DOCUMENT,
+    _PASSED,
+    _completed,
+    _decision,
+    _development_plan,
+)
+from test_evaluation import _event
+
+from workbench.agents import Role
+from workbench.monitor.backend.monitor_api import create_app
+from workbench.workflow.chat_request import ChatRequest
+from workbench.workflow.delivery import DeliveryReceipt
+from workbench.workflow.intent.dispatch import DispatchRun
+from workbench.workflow.intent.intent_recognition import IntentDecision
+from workbench.workflow.intent.task_state import TaskState
+from workbench.workflow.intent.work_plan import RequirementAnalysis
+from workbench.workflow.task_store import DevelopmentTask, lock_task_store, open_task_store
+
+_ORIGIN = "http://127.0.0.1:8765"
+_HEADERS = {"sec-fetch-site": "same-origin"}
+_PATH = "/api/daily"
+
+
+@pytest.fixture
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    monkeypatch.setattr("workbench.workflow.task_store._get_task_path", lambda: tmp_path / "db")
+    monkeypatch.setattr(
+        "workbench.monitor.backend.monitor_api.get_llm_log_directory", lambda _: tmp_path
+    )
+    with TestClient(create_app(), base_url=_ORIGIN, headers=_HEADERS) as monitor:
+        yield monitor
+
+
+def _insert(state: TaskState, *, evaluation: bool = False, confirmed: bool = False) -> str:
+    task = DevelopmentTask(
+        request_id=uuid4().hex,
+        revision=2,
+        request=ChatRequest(text="private-original"),
+        is_evaluation=evaluation,
+        state=state,
+        delivery=DeliveryReceipt(revision=1, commit_id="a" * 40, checked_ids=(1, 2))
+        if confirmed
+        else None,
+    )
+    payload = task.model_dump_json()
+    with lock_task_store() as db:
+        db.execute(
+            "INSERT INTO tasks VALUES (?,?,?,?)",
+            (task.request_id, 2, payload, hashlib.sha256(payload.encode()).digest()),
+        )
+    return task.request_id
+
+
+def _stopped(role: Role = Role.FRONTEND_DEVELOPER, summary: str = "") -> TaskState:
+    decision = IntentDecision.model_validate_json(_decision("execution", role))
+    decision.summary = summary
+    return TaskState(
+        status="unconfirmed", stop_reason="invalid_receipt", decision=decision, dispatch_runs=()
+    )
+
+
+def test_read_scope_no_side_effects(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert client.get(_PATH).json() == {"items": [], "skipped": 0, "log_incomplete": False}
+    assert not (tmp_path / "db").exists()
+    assert client.get(_PATH, headers={"sec-fetch-site": "none"}).status_code == 403
+    assert client.get(_PATH, headers={"origin": "https://example.org"}).status_code == 403
+    assert client.get(_PATH + "?limit=1").status_code == 400
+    assert client.post(_PATH, headers={"origin": _ORIGIN}, json={}).status_code == 405
+    (tmp_path / "db").write_bytes(b"private-not-a-db")
+    response = client.get(_PATH)
+    assert response.status_code == 503 and "private" not in response.text
+    deny = Mock(side_effect=AssertionError("独立日志服务不能读取任务"))
+    monkeypatch.setattr("workbench.monitor.backend.monitor_api.read_daily", deny)
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN, headers=_HEADERS) as isolated:
+        assert isolated.get(_PATH).status_code == 503
+    deny.assert_not_called()
+
+
+def test_history_filter_privacy_and_bad_rows(client: TestClient, tmp_path: Path) -> None:
+    first = _insert(_stopped())
+    _insert(_stopped(), evaluation=True)
+    _insert(_stopped(Role.TEST_ENGINEER))
+    _insert(TaskState(dispatch_runs=()))
+    unmatched = _stopped()
+    assert unmatched.decision
+    unmatched.decision.targets[0].capability = "unknown"
+    _insert(unmatched)
+    with lock_task_store() as db:
+        db.execute("INSERT INTO tasks VALUES (?, 1, 'private', X'00')", (uuid4().hex,))
+        db.execute("INSERT INTO tasks VALUES (?, 1, CAST(X'80' AS TEXT), X'00')", (uuid4().hex,))
+        legacy = json.loads(
+            db.execute("SELECT snapshot FROM tasks WHERE request_id=?", (first,)).fetchone()[0]
+        )
+        legacy.pop("schema_version")
+        legacy["state"].pop("dispatch_runs")
+        legacy["request_id"] = uuid4().hex
+        payload = json.dumps(legacy)
+        db.execute(
+            "INSERT INTO tasks VALUES (?, 2, ?, ?)",
+            (legacy["request_id"], payload, hashlib.sha256(payload.encode()).digest()),
+        )
+    with open_task_store():
+        last = _insert(_stopped(Role.BACKEND_DEVELOPER, "🌲" * 241))
+        before = (tmp_path / "db").read_bytes()
+        response = client.get(_PATH)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert (tmp_path / "db").read_bytes() == before
+    report = response.json()
+    assert report["skipped"] == 3 and report["log_incomplete"]
+    newest, oldest = report["items"]
+    assert newest["request_id"] == last and newest["summary"] == "🌲" * 240
+    assert oldest == {
+        "request_id": first,
+        "summary": None,
+        "status": "unconfirmed",
+        "phase": "document",
+        "revision": 2,
+        "repair_rounds": 0,
+        "evidence": "plan",
+        "commit_id": None,
+        "usage": None,
+    }
+    assert "private" not in response.text
+
+
+def test_delivery_requires_receipt(client: TestClient) -> None:
+    state = TaskState.model_validate_json(
+        json.dumps(
+            {
+                "status": "completed",
+                "decision": json.loads(_decision("execution", Role.BACKEND_DEVELOPER)),
+                "document": RequirementAnalysis.model_validate_json(json.dumps(_DOCUMENT))
+                .to_document()
+                .model_dump(),
+                "breakdown": json.loads(_development_plan(_BACKEND_TASK)),
+                "dispatch_runs": [],
+                "reports": [json.loads(_completed("private-report")), json.loads(_PASSED)],
+                "review": json.loads(_AUDIT),
+            }
+        )
+    )
+    _insert(state)
+    _insert(state, confirmed=True)
+    response = client.get(_PATH)
+    confirmed, pending = response.json()["items"]
+    assert confirmed["phase"] == "delivery" and confirmed["evidence"] == "confirmed"
+    assert confirmed["commit_id"] == "a" * 40
+    assert pending["evidence"] == "pending" and pending["commit_id"] is None
+    assert "private" not in response.text
+
+
+@pytest.mark.parametrize(("cache", "expected"), [(3, 5), (0, 2), (None, None), (7, None)])
+def test_usage_observed_only(
+    client: TestClient, tmp_path: Path, cache: int | None, expected: int | None
+) -> None:
+    rid = _insert(_stopped())
+    path = tmp_path / "llm.jsonl"
+    events = (
+        _event("request.started", rid)
+        + _event("intent.started", rid)
+        + _event("turn.started", rid)
+        + _event("turn.completed", rid, input_tokens=9, cached_input_tokens=2, output_tokens=3)
+        + _event("turn.started", rid)
+        + _event("tool.failed", rid, tool="command_execution", tool_name="rg", item_id="item_1")
+        + _event("turn.completed", rid, input_tokens=6, cached_input_tokens=cache, output_tokens=7)
+        + _event("request.finished", rid, status="failed", elapsed_ms=234.5)
+    )
+    path.write_text(events, encoding="utf8")
+    response = client.get(_PATH)
+    report = response.json()
+    assert report["log_incomplete"] == (expected is None)
+    assert report["items"][0]["usage"] == {
+        "started": "2026-12-16T23:59:58+08:00",
+        "elapsed_ms": 234.5,
+        "input_tokens": 15,
+        "cached_input_tokens": expected,
+        "output_tokens": 10,
+        "tool_failures": 1,
+    }
+    assert "PRIVATE" not in response.text
+
+
+def test_whole_call_missing_cannot_look_complete(client: TestClient, tmp_path: Path) -> None:
+    run = DispatchRun(
+        role=Role.PROJECT_MANAGER,
+        phase="document",
+        task_id=None,
+        model=None,
+        effort=None,
+        escalated=False,
+        context_chars=None,
+        reused_reads=None,
+        eligible_reads=None,
+        agent_call_id=uuid4().hex,
+    )
+    rid = _insert(
+        TaskState(
+            status="blocked",
+            decision=_stopped().decision,
+            dispatch_runs=(run,),
+        )
+    )
+    path = tmp_path / "llm.jsonl"
+    usage = {"input_tokens": 5, "output_tokens": 2, "cached_input_tokens": 0}
+    role = {"role": run.role, "agent_call_id": run.agent_call_id}
+    intent = (
+        _event("request.started", rid)
+        + _event("intent.started", rid)
+        + _event("turn.started", rid)
+        + _event("turn.completed", rid, **usage)
+    )
+    events = (
+        _event("agent.started", rid, **role)
+        + _event("turn.started", rid, **role)
+        + _event("turn.completed", rid, **role, **usage)
+    )
+    finish = _event("request.finished", rid, status="blocked", elapsed_ms=10)
+    path.write_text(intent + events + finish, encoding="utf8")
+    report = client.get(_PATH).json()
+    item = report["items"][0]
+    assert not report["log_incomplete"] and item["status"] == "blocked"
+    assert item["usage"]["input_tokens"] == 10
+    path.write_text(intent + finish, encoding="utf8")
+    report = client.get(_PATH).json()
+    assert report["log_incomplete"] and report["items"][0]["usage"]["input_tokens"] is None
+
+
+def test_history_damage_and_rotation_preserve_tasks(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rid = _insert(_stopped())
+    path = tmp_path / "llm.jsonl"
+    start = _event("request.started", rid)
+    path.write_text(
+        start
+        + _event("intent.started", rid)
+        + _event("turn.started", rid)
+        + "bad\n"
+        + _event("turn.completed", rid, output_tokens=2),
+        encoding="utf8",
+    )
+    report = client.get(_PATH).json()
+    usage = report["items"][0]["usage"]
+    assert report["log_incomplete"] and usage["elapsed_ms"] is None
+    assert usage["input_tokens"] is usage["cached_input_tokens"] is None
+    assert usage["output_tokens"] == 2
+    for events in (start + start, _event("request.finished", rid)):
+        path.write_text(events, encoding="utf8")
+        report = client.get(_PATH).json()
+        assert report["log_incomplete"] and report["items"][0]["usage"] is None
+    monkeypatch.setattr(
+        "workbench.monitor.backend.daily_api.iter_history", Mock(side_effect=OSError("private"))
+    )
+    response = client.get(_PATH)
+    assert "private" not in response.text
+    report = response.json()
+    assert report["log_incomplete"] and report["items"][0]["request_id"] == rid
+    assert report["items"][0]["usage"] is None

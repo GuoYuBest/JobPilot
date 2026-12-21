@@ -177,20 +177,45 @@ def get_development_task(request_id: str) -> DevelopmentTask | None:
     return _decode_task(request_id, *row) if row else None
 
 
-def read_task_snapshot(request_id: str) -> DevelopmentTask | None:
+@contextmanager
+def _read_connection() -> Iterator[sqlite3.Connection | None]:
     """统计和调用守卫只读已有任务，禁止创建目录、数据库或表。"""
-    _check_request_id(request_id)
     with _lock:
         if _connection is not None:
-            row = _fetch_task(_connection, request_id)
-        else:
-            path = _get_task_path()
-            _check_task_path(path)
-            if not path.exists():
-                return None
-            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-                row = _fetch_task(db, request_id)
+            yield _connection
+            return
+        path = _get_task_path()
+        _check_task_path(path)
+        if not path.exists():
+            yield None
+            return
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            yield db
+
+
+def read_task_snapshot(request_id: str) -> DevelopmentTask | None:
+    _check_request_id(request_id)
+    with _read_connection() as db:
+        row = _fetch_task(db, request_id) if db is not None else None
     return _decode_task(request_id, *row) if row else None
+
+
+def read_task_snapshots() -> Iterator[DevelopmentTask | None]:
+    """按创建倒序只读全量快照。坏行逐条返回 None，数据库故障仍向上报告。"""
+    with _read_connection() as db:
+        if db is None:
+            return
+        # 在锁外逐条解码，单行 UTF-8 损坏也不阻止其他任务读取。
+        rows = db.execute(
+            "SELECT CAST(request_id AS BLOB), revision, CAST(snapshot AS BLOB), digest "
+            "FROM tasks ORDER BY rowid DESC"
+        ).fetchall()
+    for key, revision, snapshot, digest in rows:
+        try:
+            task = _decode_task(key.decode(), revision, snapshot.decode(), digest)
+        except (ValueError, RecursionError):
+            task = None
+        yield task
 
 
 def _decode_task(request_id: str, revision: int, snapshot: str, digest: bytes) -> DevelopmentTask:

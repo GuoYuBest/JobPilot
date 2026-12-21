@@ -199,7 +199,7 @@ export function Monitor() {
   const { view } = page
   const knowledge = view === 'knowledge' || view === 'rag'
   const onDemand = knowledge ? '知识按需读取' : view === 'cases' ? '案例按需刷新'
-    : view === 'rag-effects' ? '统计按需刷新' : ''
+    : view === 'rag-effects' || page.href === '#swe-daily' ? '统计按需刷新' : ''
   const { traces, connection, paused, setPaused, reconnect, data } = useEvents(!!onDemand)
   const monitoring = view === 'monitor'
   const panel = monitoring ? '' : view === 'todos' ? ' show-todos' : ' show-page'
@@ -359,7 +359,7 @@ export function Monitor() {
       )}
       {view === 'swe' && (
         <Suspense fallback={<main role="status">正在加载代码评测…</main>}>
-          <SwePanel />
+          <SwePanel daily={page.href === '#swe-daily'} />
         </Suspense>
       )}
       {view === 'gemma' && (

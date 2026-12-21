@@ -4,6 +4,10 @@
 
 [工作台分派、错误案例与 Gemma 候选验收](workbench-cases.md)
 
+## 日常开发记录
+
+从代码评测切换到[日常开发](../workbench/monitor/frontend/README.md#代码评测)，覆盖已交付、受阻、待核实、无日志和损坏快照。核对提交号、用量和请求链接，缓存输入只计算一次。切换筛选、刷新失败和返回自建 SWE 后不得混入其他视图的记录、启动任务或改写历史。见[接口测试](test_daily_api.py)和[页面测试](../workbench/monitor/frontend/src/daily-panel.test.ts)。
+
 ## 自建 SWE 评测
 
 [JP 复盘与精简验收](../workbench/evaluation/README.md#工作台评测回归)核对失败留存、补判去重、训练隔离和关键行遗漏。重读按份去重、逐次扣费。证据不足显示未知，复盘不重跑。

@@ -16,6 +16,7 @@ import { useTaskRead } from './use-task-read'
 import { gpTotals } from './swe-gp'
 import { SweAssist } from './SweAssist'
 import { SweRag } from './SweRag'
+import { DailyPanel } from './DailyPanel'
 import { GpUsage, GpDiagnosis, GpTools, type GpEntry } from './GpUsage'
 import './swe-panel.css'
 
@@ -618,8 +619,8 @@ function Comparison({ reports, picks, setPicks }: ComparisonProps) {
   </section>
 }
 
-export default function SwePanel() {
-  const { data, failed, loading, refresh } = useTaskRead(readSwe, 0, '')
+export default function SwePanel({ daily }: { daily: boolean }) {
+  const { data, failed, loading, refresh } = useTaskRead(readSwe, 0, '', daily)
   const [selection, setSelection] = useState(readPicks)
   const [storageFailed, setStorageFailed] = useState(false)
   const reports = data?.reports ?? []
@@ -639,12 +640,20 @@ export default function SwePanel() {
   }
   useEffect(() => {
     const previous = document.title
-    document.title = '代码评测 · JobPilot'
+    document.title = daily ? '日常开发 · 代码评测 · JobPilot' : '代码评测 · JobPilot'
     return () => { document.title = previous }
-  }, [])
+  }, [daily])
+  const heading = <div className="row">
+    <h1>代码评测</h1>
+    <nav className="swe-views" aria-label="代码评测视图">
+      <a href="#swe" aria-current={!daily ? 'page' : undefined}>自建 SWE</a>
+      <a href="#swe-daily" aria-current={daily ? 'page' : undefined}>日常开发</a>
+    </nav>
+  </div>
+  if (daily) return <DailyPanel heading={heading} />
   return <main className="swe" aria-label="代码评测">
     <div className="summary">
-      <div className="row"><h1>代码评测</h1><span className="counter">自建 SWE</span></div>
+      {heading}
       <div className="row">
         {latest && <button type="button" className="outline" disabled={loading}
           onClick={() => select({ left: gpBaseline(reports, latest), right: latest.id })}>最新 Gemma</button>}

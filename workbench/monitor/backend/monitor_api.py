@@ -24,6 +24,7 @@ from workbench.logger.llm_log import get_llm_log_directory
 from .assist_api import ASSIST_PATH, create_assist_router
 from .candidate_api import CANDIDATE_ROUTES, create_candidate_router
 from .case_api import CASE_ROUTES, create_case_router
+from .daily_api import DAILY_PATH, DailyReport, read_daily
 from .dataset_api import DATASET_ROUTES, create_dataset_router
 from .event_feed import EventFeed
 from .gemma_api import GEMMA_PATH, GemmaDashboard, read_gemma_dashboard
@@ -50,6 +51,7 @@ _POLL_SECONDS = 1.0
 _logger = logging.getLogger("uvicorn.monitor")
 _JSON_ROUTES = (
     COMPARISON_PATH,
+    DAILY_PATH,
     "/api/rag/effects",
     *KNOWLEDGE_ROUTES,
     *CANDIDATE_ROUTES,
@@ -174,6 +176,16 @@ def create_app(
         update = feed.read()
         assert update is not None
         return update[2]
+
+    @app.get(DAILY_PATH)
+    def get_daily() -> DailyReport:
+        if not use_workspace:
+            raise HTTPException(503, "独立日志服务不访问日常开发任务。")
+        try:
+            return read_daily(directory)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            _logger.error("日常开发统计不可用 | type=%s", type(error).__name__)
+            raise HTTPException(503, "无法读取日常开发记录，请检查本机任务库。") from None
 
     @app.get("/api/rag/effects")
     def get_rag_effects() -> Effects:
