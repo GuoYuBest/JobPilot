@@ -110,10 +110,13 @@ def test_only_explicit_python_targets_and_no_argument_files(project: Path) -> No
 
 def test_verification_only_reports_approved_diagnostics(project: Path) -> None:
     node = "tests/test_sample.py::Suite::test_case"
-    with patch.object(tools, "_python", return_value=(0, "PRIVATE\n1 passed in 0.3s")) as run:
+    output = f"PRIVATE\n=== short test summary info ===\nPASSED {node}\n1 passed in 0.3s"
+    with patch.object(tools, "_python", return_value=(0, output)) as run:
         assert tools.run_tests(project, node) == f"{node}: 1 passed"
         assert tools.run_tests(project, node.replace("/", "\\")) == f"{node}: 1 passed"
         assert run.call_args.args[-2:] == ("--", node)
+        assert "-rfEp" in run.call_args.args
+        assert "--show-capture=no" in run.call_args.args
     for code, report in (
         (1, "FAILED tests/test_sample.py::test_bad - PRIVATE\n1 failed in 0.1s"),
         (0, "1 skipped in 0.1s"),
@@ -138,6 +141,117 @@ def test_verification_only_reports_approved_diagnostics(project: Path) -> None:
             method(project, path)
         assert label in err.value.detail and "PRIVATE" not in err.value.detail
         assert err.value.exit_code == 1
+
+
+def test_explicit_test_node_requires_matching_passed_line(project: Path) -> None:
+    node = "tests/test_sample.py::test_case"
+    for prefix in ("", f"=== short test summary info ===\nPASSED {node}_other\n"):
+        with (
+            patch.object(tools, "_python", return_value=(0, prefix + "1 passed")),
+            pytest.raises(ToolError, match="check_failed"),
+        ):
+            tools.run_tests(project, node)
+
+
+def test_real_pytest_diagnostics_keep_only_approved_facts(project: Path) -> None:
+    path = "tests/test_sample.py"
+    (project / path).write_text(
+        "def test_numeric():\n    assert 321 == 123\n"
+        "def test_boolean():\n    assert None is False\n"
+        "def test_message():\n    assert 'PRIVATE' == 'SECRET'\n"
+        "def test_error():\n    raise ValueError('PRIVATE')\n",
+        encoding="utf8",
+    )
+
+    def run(root: Path, *args: str) -> tuple[int, str]:
+        return tools._execute(root, [sys.executable, "-I", "-B", "-m", *args], git=False)
+
+    with patch.object(tools, "_python", side_effect=run), pytest.raises(ToolError) as caught:
+        tools.run_tests(project, path)
+    detail = caught.value.detail
+    nodes = [f"{path}::test_{name}" for name in ("numeric", "boolean", "message", "error")]
+    assert detail.splitlines() == [
+        "4 failed",
+        *nodes,
+        "[1] L2 AssertionError == 未成立",
+        "[2] L4 AssertionError None is False",
+        "[3] L6 AssertionError",
+        "[4] L8 ValueError",
+    ]
+    assert tools.split_test_failure(detail.partition("\n")[2]) == (nodes, False)
+    with patch.object(tools, "_python", side_effect=run), pytest.raises(ToolError) as caught:
+        tools.run_tests(project, nodes[:2])
+    assert tools.split_test_failure(caught.value.detail.partition("\n")[2]) == (nodes[:2], True)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "message", "label"),
+    [
+        ("", "PermissionError: PRIVATE", "L2 PermissionError"),
+        ("", "UnknownError: PRIVATE", "L2 未定位"),
+        ("[PRIVATE]", "assert 2 == 3", "? 未定位"),
+        ("", "assert True\ntests/test_sample.py:2: assert True", "? 未定位"),
+    ],
+)
+def test_pytest_ambiguous_and_environment_failures(
+    project: Path, suffix: str, message: str, label: str
+) -> None:
+    path = "tests/test_sample.py"
+    node = path + "::test_case"
+    (project / path).write_text("def test_case():\n    assert False\n", encoding="utf8")
+    report = (
+        f"=== FAILURES ===\n{path}:2: {message}\n=== short test summary info ===\n"
+        f"FAILED {node}{suffix} - PRIVATE\n1 failed"
+    )
+    with (
+        patch.object(tools, "_python", return_value=(1, report)),
+        pytest.raises(ToolError) as caught,
+    ):
+        tools.run_tests(project, path)
+    assert caught.value.detail == f"1 failed\n{node}\n[1] {label}"
+    with pytest.raises(ValueError):
+        tools.split_test_failure(caught.value.detail.partition("\n")[2])
+
+
+def test_rejects_unverified_or_arbitrary_diagnostic_lines() -> None:
+    node = "tests/test_sample.py::test_case"
+    assert tools.split_test_failure(node) == ([node], False)
+    for extra in (
+        "[1] L0 AssertionError",
+        "[1] L8 AssertionError PRIVATE",
+        "[1] L3 ValueError == 未成立",
+        "[2] L4 AssertionError",
+        "[1] L2 AssertionError\n[2] L3 AssertionError",
+        f"{node}\n[1] L2 AssertionError\n[2] L3 AssertionError",
+    ):
+        with pytest.raises(ValueError):
+            tools.split_test_failure(node + "\n" + extra)
+
+
+def test_diagnostics_ignore_untrusted_sections_and_mismatched_frames(project: Path) -> None:
+    path = "tests/test_sample.py"
+    (project / path).write_text(
+        "def test_one():\n    assert 1 == 2\ndef test_two():\n    assert 2 == 3\n",
+        encoding="utf8",
+    )
+    footer = f"=== short test summary info ===\nFAILED {path}::test_one\n1 failed"
+    frame = f"{path}:2: assert 1 == 2\n"
+    for prefix in (
+        frame,
+        frame + "=== FAILURES ===\n",
+        "=== FAILURES ===\n___ Captured stdout call ___\n" + frame,
+        "=== FAILURES ===\n=== warnings summary ===\n" + frame,
+        f"=== FAILURES ===\n{path}:4: assert 2 == 3\n",
+        "=== FAILURES ===\n" + frame + "=== short test summary info ===\n",
+    ):
+        with (
+            patch.object(tools, "_python", return_value=(1, prefix + footer)),
+            pytest.raises(ToolError) as caught,
+        ):
+            tools.run_tests(project, path)
+        assert "AssertionError" not in caught.value.detail
+        with pytest.raises(ValueError):
+            tools.split_test_failure(caught.value.detail.partition("\n")[2])
 
 
 def test_combined_diff_preserves_both_sections_and_truncation(project: Path) -> None:

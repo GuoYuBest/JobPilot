@@ -1,5 +1,7 @@
 # 任务上下文
 
+后端开发首轮沿用 [源码摘录](source_context.py) 的 1,800 字符上限、变动优先、脱敏和补读提示。普通及独占路径对已选长定义优先保留绑定调用、紧邻的条件以及测试调用两侧最近的可见断言。独占多主定义按 [Symbol](../retrieval/code_index.py) 的直接调用和成员绑定定位关联代码，短主定义剩余额度可补齐前面类的字段，方法仍标省略。LangChain 通用切分器无法判断绑定关系与字段边界。只使用本角色已核实的当前快照，不新增读取、跨角色正文缓存或模型调用。见[普通角色](../../tests/test_dispatch_context.py)和[多主定义](../../tests/test_primary_excerpts.py)回归。
+
 [选材专项](../evaluation/README.md#gemma-选材专项)与实际角色输入共用 [collect_evidence](role_evidence.py) 和 [render_role_evidence](source_context.py)。专项只组装指定角色摘录，不触发工具授权、交接写入或 Codex 调用。
 
 长关联定义没有变动焦点时，审查摘录为已绑定调用保留前一行条件，测试角色在用例中优先保留调用及前后的断言。变动焦点和可展示的调用优先，沿用原有字符上限、整行脱敏、省略区间和补读提示。复用 Python 词法过滤和符号索引，LangChain 的通用文本切分不能识别当前目标的绑定调用。见[角色摘录回归](../../tests/test_role_evidence.py)。

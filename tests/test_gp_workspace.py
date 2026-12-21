@@ -186,6 +186,19 @@ def test_limit_probe_keeps_original_patch_and_checks_all_cases(root: Path) -> No
         call.return_value = agent_tools._result("1 failed, 3 passed", "check_failed", 1)
         with pytest.raises(GPTestFailure):
             workspace.verify_limit(probe)
+        node = "tests/test_gp_run.py::test_sdk_7_padded_64"
+        summary = f"1 failed, 3 passed\n{node}"
+        call.return_value = agent_tools._result(
+            summary + "\n[1] L2 PermissionError", "check_failed", 1
+        )
+        with pytest.raises(RuntimeError, match="未能确认完整测试结果"):
+            workspace.verify_limit(probe)
+        call.return_value = agent_tools._result(
+            summary + "\n[1] L2 AssertionError", "check_failed", 1
+        )
+        with pytest.raises(GPTestFailure) as failure:
+            workspace.verify_limit(probe)
+        assert str(failure.value) == summary
         call.side_effect = RuntimeError("cancel")
         with pytest.raises(RuntimeError, match="cancel"):
             workspace.verify_limit(probe)

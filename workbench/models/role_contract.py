@@ -152,6 +152,7 @@ def _report_rules(
                 "本次为独立测试，须自行实际运行，不能沿用开发自检结论。"
                 "仅全部通过填 completed、passed=true，其余情况 passed=false。"
                 "确认代码缺陷时也必须提交测试入口和复用依据。"
+                "defects 的 evidence 简述失败节点、可核实位置和差异，环境异常或未知不算缺陷。"
                 "不得修复开发代码、跳过用例或放宽断言。"
             ) + _FINDINGS
         elif phase == "repair":
@@ -205,6 +206,12 @@ def _evidence_rules(
             instructions += "head_hunks 为该项相对 HEAD 的部分差异区间，须复核。"
         if role is Role.BACKEND_DEVELOPER or phase == "test":
             instructions += "后端须在最后一次改动后用 verify_python 或 run_tests 验证。"
+        if role is Role.BACKEND_DEVELOPER:
+            instructions += (
+                "若复现已定位的断言失败，仅修补原范围内生产源码，勿改测试或穿插命令。"
+                "用 verify_python 覆盖原源码、原测试目标并显式列出每个失败节点。"
+                "verification 对比仍失败、新失败及逐项通过，未复测不得称已修复。"
+            )
         if phase == "review":
             instructions += (
                 "先发 git_diff(include_status=true)，截断时逐文件补齐差异。"

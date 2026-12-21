@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, model_validat
 
 from workbench.agents import Role
 from workbench.logger import get_request_id, is_current_request, log_event
+from workbench.retrieval.index import _is_test
 
 from .check_tools import (
     format_python_checks,
@@ -21,6 +22,7 @@ from .check_tools import (
     is_test_target,
     iter_check_targets,
     source_failure_paths,
+    split_test_failure,
 )
 from .tool_reply import ToolBody, decode_reply
 from .tool_scope import SECRET_LINE, ToolError, _allowed, normalize_path
@@ -116,7 +118,7 @@ class VerificationEvidence(BaseModel):
         )
 
 
-def _test_outcome(name: str, targets: list[str], body: ToolBody) -> tuple[int, set[str]]:
+def _test_outcome(name: str, targets: list[str], body: ToolBody) -> tuple[int, set[str], set[str]]:
     """返回全通过计数与文件，或已核准的用例失败。其他结果均不能作为缺陷依据。"""
     files = {target.partition("::")[0] for target in targets}
     if not all(map(_is_safe_path, files)):
@@ -137,7 +139,8 @@ def _test_outcome(name: str, targets: list[str], body: ToolBody) -> tuple[int, s
             raise ValueError
         text = text[len(prefix) :]
     if failed:
-        summary, *nodes = text.split("\n")
+        summary, _, detail = text.partition("\n")
+        nodes, can_recheck = split_test_failure(detail)
         failures = re.fullmatch(r"([1-9][0-9]{0,5}) failed(?:, [1-9][0-9]{0,5} passed)?", summary)
         if (
             body.error != "check_failed"
@@ -152,11 +155,12 @@ def _test_outcome(name: str, targets: list[str], body: ToolBody) -> tuple[int, s
             )
         ):
             raise ValueError
-        return 0, set()
+        # 节点最多展示十个。仅完整且逐条定位的断言可在本轮追踪修补。
+        return 0, set(), set(nodes) if can_recheck and len(nodes) == int(failures[1]) else set()
     count = re.fullmatch(r"([1-9][0-9]{0,5}) passed", text)
     if not count or int(count[1]) < len(files):
         raise ValueError
-    return int(count[1]), files
+    return int(count[1]), files, set()
 
 
 @dataclass
@@ -166,6 +170,30 @@ class _SourceFailure:
     diagnostics: set[str]
     is_patched: bool = False
     is_rechecked: bool = False
+
+
+@dataclass
+class _TestFailure:
+    sources: set[str]
+    tests: set[str]
+    patches: set[str]
+    is_rechecked: bool = False
+
+
+def _is_source_patch(name: str, edit: dict[str, Any]) -> bool:
+    kind = edit.get("kind")
+    return (
+        name.startswith(("backend/", "workbench/"))
+        and name.endswith(".py")
+        and not _is_test(name.casefold())
+        and Path(name).name.casefold() != "conftest.py"
+        and _is_safe_path(name)
+        and isinstance(kind, dict)
+        and kind.get("type") == "update"
+        and not any(value is not None for key, value in kind.items() if key != "type")
+        and isinstance(edit.get("diff"), str)
+        and bool(edit["diff"].strip())
+    )
 
 
 class _Review:
@@ -279,6 +307,7 @@ class _Turn:
         self.review = _Review() if role == Role.CODE_REVIEWER else None
         self.expected: frozenset[str] = frozenset()
         self.source_failures: list[_SourceFailure] = []
+        self.test_failures: list[_TestFailure] = []
         self.pending: dict[str, tuple[bool, bytes]] = {}
         self.active: dict[str, str] = {}
         self.edited: set[str] = set()
@@ -301,6 +330,11 @@ class _Turn:
         self.has_test_failure = False
         for failure in self.source_failures:
             failure.is_rechecked = False
+        # 放弃抵扣资格不会扣减 failed。未签收、命令或改动越界均保留原失败。
+        if self.pending or item["type"] != "fileChange":
+            self.test_failures.clear()
+        for previous in self.test_failures:
+            previous.is_rechecked = False
         self.verified.clear()
         self.visible.clear()
         self.head_hunks = ()
@@ -327,6 +361,7 @@ class _Turn:
                 self._mark_unknown()
                 return
             self.changes += 1
+            patches = set()
             for edit in edits:
                 if isinstance(edit, dict) and isinstance(path := edit.get("path"), str):
                     try:
@@ -335,9 +370,15 @@ class _Turn:
                         continue
                     if _is_safe_path(name):
                         self.edited.add(name)
+                        if self.test_failures and _is_source_patch(name, edit):
+                            patches.add(name)
                         for failure in self.source_failures:
                             if name in failure.diagnostics:
                                 failure.is_patched = True
+            if len(patches) != len(edits):
+                self.test_failures.clear()
+            for previous in self.test_failures:
+                previous.patches.update(patches)
 
     def _record_test(self, name: str, arguments: dict[str, Any], body: ToolBody) -> None:
         combined = name == "verify_python"
@@ -355,15 +396,33 @@ class _Turn:
                     self.source_failures.append(_SourceFailure(sources, set(targets), paths))
                     self.failed += 1
                     return
-        count, files = _test_outcome(name, targets, body)
+        count, files, assertions = _test_outcome(name, targets, body)
+        checked = not combined or has_diff_receipt(body.text)
         if not count:
             self.has_test_failure = True
             self.failed += 1
+            if (
+                assertions
+                and checked
+                and not self.active
+                and self.role == Role.BACKEND_DEVELOPER
+                and all(map(_is_safe_path, sources))
+            ):
+                self.test_failures.append(_TestFailure(sources, set(targets) | assertions, set()))
             return
         self.passed += count
         self.verified.update(files)
         # 原约束保留到轮末。签收只核实身份，不能让迟到的成功覆盖后续修改。
         if sources:
+            if checked:
+                for previous in self.test_failures:
+                    if (
+                        previous.patches
+                        and (not previous.sources or previous.patches <= previous.sources)
+                        and previous.sources | previous.patches <= sources
+                        and previous.tests.issubset(targets)
+                    ):
+                        previous.is_rechecked = True
             for failure in self.source_failures:
                 if (
                     failure.is_patched
@@ -492,6 +551,7 @@ class _Turn:
         if not self.is_confirmed:
             return VerificationEvidence(is_confirmed=False, failed=self.failed)
         failed = self.failed - sum(failure.is_rechecked for failure in self.source_failures)
+        failed -= sum(failure.is_rechecked for failure in self.test_failures)
         return VerificationEvidence(
             has_test_failure=self.has_test_failure,
             tests_passed=0 if failed else self.passed,

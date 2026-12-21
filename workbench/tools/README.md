@@ -1,5 +1,11 @@
 # 工具管理
 
+## 测试失败与修补复验
+
+[run_tests](check_tools.py) 在沙箱内复用 pytest 短摘要、行级回溯和 [Python 符号索引](../retrieval/code_index.py)，核对获准测试文件中对应函数的位置。失败节点保留原行，按序号附行号和白名单类型。断言只附安全比较关系或布尔、空值，不输出任意值、参数、异常正文和绝对路径。参数化、歧义或缺少可靠位置时不猜测。环境异常和未定位诊断不能证明缺陷。[组合检查](agent_tools.py)保留首个失败，[GP](gp_workspace.py) 仅传递原节点摘要。LangChain 工具回调无法核对 pytest 目标和原生补丁签收。
+
+[验证证据](execution_evidence.py)仅为同轮后端开发追踪已签收且逐项定位的断言失败。只允许更新原范围内的生产 Python 源码，修改测试、穿插命令、补丁身份不明或签收缺失都不能解除失败。须在修改后完整通过 `verify_python`，覆盖原组合源码、补丁源码、原测试目标并显式列出各失败节点，最多八项目标。单节点同样核对 pytest 的逐项通过记录。后续改动使复验失效，多次失败逐笔核对。不会自动重跑或改写首次失败事件，独立测试、审查与返修上限不变。见[脱敏与定位](../../tests/test_check_tools.py)、[签收和复验](../../tests/test_execution_evidence.py)。
+
 [本机采集](../capture/README.md)按调用复用 [首包与搜读计量](read_metrics.py)。仅保存汇总计数，沿用工具权限、结果校验与覆盖分类。完整重查须另由 CLI 确认。
 
 ## 独占定位的补读范围
@@ -226,7 +232,7 @@ LangChain 的 StructuredTool 回调看不到 CLI 原生补丁及宿主签收，�
 - 查找实现时可用 `search_code(query="def run", path="workbench", context_lines=2)`。前后各取 0 至 5 行，默认 0。命中行号后用冒号，邻行用短横线，重叠行不重复。沿用扫描预算和原行号，锁文件不扩展邻行。LangChain 的 PythonCodeTextSplitter 按语法切分，不能直接给出精确的命中行窗口。
 - `search_code` 和 `inspect_code` 的字面检索默认仍在所有指定路径查全部词。需要分范围时，例如 `inspect_code(query=["Run", "prompt_version"], path=["workbench/evaluation", "tests"], paired=true, whole_word=true, items=["workbench/evaluation/quiz_models.py:Run"])`。按等长数组逐对查，最多 8 对，合并返回命中行。各对没有单独的空结果或完成标记，截断时须补查。交叠范围只扫描一次，`items` 单独核验。缓存保留词与路径的对应关系。整词模式用标准库 `re.escape` 匹配字面量，要求两侧均无 Unicode 单词字符（含下划线）。两项开关均不能与 `symbol=true` 合用。
 - 字面检索和组合搜读对同文件多行只写一次路径，包括未达预算的短结果。保留原行号、命中与邻行标记。路径触发脱敏时保留逐行遮盖。`read_batch` 和 `inspect_code` 在分配预算后，若同一快照前段已完整展示某项的连续编号行，则该项可简写为 `[3 ok]` 和 `L2-7 见[2]`。整文件、带定位提示的读取、遮盖行、未展示或部分重叠的区间不作简写。每项仍独立校验并保留空项、错误和截断状态。复用 StructuredTool、清单、快照及分段预算。LangChain 的 `BaseRetriever.invoke` 不提供逐词路径授权和原行号，`PythonCodeTextSplitter` 无法判断同一快照在截断后实际展示的行，`Runnable.batch` 也不能合并已经发出的请求。见[搜读对照和遮盖](../../tests/test_agent_tools.py)、[整词和范围](../../tests/test_source_tools.py)、[缓存隔离](../../tests/test_tool_cache.py)。
-- [验证工具](check_tools.py)的 `path` 接受单值或 1 至 8 项数组。pytest 限测试文件或节点，Ruff、mypy 限 Python 文件。逐项校验整批后按规范路径去重，同类目标用一个进程，整批沿用 90 秒与 512 KiB 输出限制。需要隔离的目标分开调用。多目标 pytest 复用锁定版的重叠选择器处理，并用 `-rfEp` 短摘要核对通过数和每个目标的通过记录。缺少证据或某一目标全部跳过均报失败。单目标沿用原摘要规则。
+- [验证工具](check_tools.py)的 `path` 接受单值或 1 至 8 项数组。pytest 限测试文件或节点，Ruff、mypy 限 Python 文件。逐项校验整批后按规范路径去重，同类目标用一个进程，整批沿用 90 秒与 512 KiB 输出限制。需要隔离的目标分开调用。多目标 pytest 复用锁定版的重叠选择器处理。多目标和单个显式节点均用 `-rfEp` 短摘要核对通过数和每个目标的通过记录。缺少证据或某一目标全部跳过均报失败。单个整文件沿用原摘要规则。
 - [角色指令](../models/codex_model.py)提示同一角色避免重复查询未变的内容，截断或证据不足时补查。独立测试、审查仍各自核验。一次多目标请求只产生一次实际工具调用，仍按原工具名计量。LangChain `Runnable.batch` 默认并发执行多次调用，无法合并进程的启动和检查开销，因此把已核验的目标作为一次 `StructuredTool` 调用的参数。
 - `search_code` 的 query、path 各可传单值或最多 8 项，按单行字面量取并集。路径支持文件、目录、清单内的 glob。标准库 fnmatchcase 逐段匹配，`*` 不跨目录，`**` 匹配零层或多层目录。`search_files` 的无目录模式在各层匹配文件名。兼容反斜杠及库内绝对路径。合法未命中返回空，显式读取缺失文件或越界仍报错。
 - `read_batch` 的 items 按序接受 1 至 8 项，如 `a.py:Run`、`a.py:2-8`、`README.md#启动` 或完整文件名。单次复用同文件快照与 AST。单项出错保留其余片段并报告失败。已获准读取的起始行越界时附带文件行数。正文含标签最多 8000 字符，按段动态分配并保留完整行，超限时见[截断与续读](#截断与续读)。常见凭据行会遮盖，不能以此授权处理敏感材料。

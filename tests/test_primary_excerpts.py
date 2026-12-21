@@ -7,8 +7,8 @@ import pytest
 
 from workbench.agents import Role
 from workbench.context import role_evidence
-from workbench.context.source_context import build_source_context
-from workbench.retrieval.code_index import Symbol
+from workbench.context.source_context import build_source_context, render_role_evidence
+from workbench.retrieval.code_index import Symbol, parse_symbols
 from workbench.tools.evidence_scope import use_evidence
 from workbench.tools.retrieval_scope import SourceEvidence
 
@@ -24,6 +24,90 @@ _PRIMARY = (
     _definition("workbench/archive.py", "trim", 108),
 )
 _HIDDEN = Symbol("workbench/invoice.py:extra", 120, 120, 'def extra(): return "private"', "")
+
+
+@pytest.mark.parametrize("target", [0, 1])
+def test_backend_follows_bound_alias_to_either_primary(target: int) -> None:
+    save = Symbol("workbench/bill.py:save", 1, 1, "def save(): pass", "")
+    load = Symbol("workbench/books.py:load", 1, 1, "def load(): pass", "")
+    name = (save, load)[target].name
+    caller = Symbol(
+        "workbench/main.py:submit",
+        1,
+        68,
+        "def submit():\n" + "    prepare()\n" * 65 + "    if ready:\n        return lookup()",
+        "",
+        call_lines=((name, 68),),
+    )
+    case = Symbol(
+        "tests/test_book.py:test_load",
+        1,
+        115,
+        "def test_load():\n    assert before.valid\n    assert private == 'PROTECTED'\n"
+        + "    prepare()\n" * 55
+        + "    current = lookup()\n"
+        + "    cleanup()\n" * 55
+        + "    assert current.valid",
+        "",
+        call_lines=((name, 59),),
+    )
+    evidence = SourceEvidence(excerpts=(save, load, caller, case))
+    coverage: list[tuple[str, int, int, str]] = []
+    text = render_role_evidence(
+        evidence,
+        "task",
+        Role.BACKEND_DEVELOPER,
+        hints={},
+        rows={},
+        primary_count=2,
+        limit=800,
+        coverage=coverage,
+    )
+    assert len(text) <= 800 and "PROTECTED" not in text and "private" not in text
+    assert [entry[-1] for entry in coverage] == ["full", "full", "partial", "partial"]
+    assert "def save()" in text and "def load()" in text
+    assert "67:     if ready:\n68:         return lookup()" in text
+    assert "2:     assert before.valid" in text and "59:     current = lookup()" in text
+    assert "115:     assert current.valid" in text and "代码3,4未完整展示" in text
+    changed = render_role_evidence(
+        evidence,
+        "repair",
+        Role.BACKEND_DEVELOPER,
+        hints={case.name: (90, "")},
+        rows={},
+        primary_count=2,
+        limit=800,
+    )
+    assert "90:     cleanup()" in changed and "PROTECTED" not in changed
+
+
+def test_spare_room_completes_fields_without_hiding_other_primary_or_gaps() -> None:
+    path = "workbench/book.py"
+    code = (
+        "class Ledger:\n"
+        + "".join(f"    entry_{n}: int = 0\n" for n in range(16))
+        + "    net: int\n    def compute(self):\n        return self.net\n\ndef save(): pass"
+    )
+
+    def render(source: str, limit: int) -> str:
+        symbols = parse_symbols(path, source)
+        evidence = SourceEvidence(excerpts=(symbols[path + ":Ledger"], symbols[path + ":save"]))
+        return render_role_evidence(
+            evidence,
+            "task",
+            Role.BACKEND_DEVELOPER,
+            hints={},
+            rows={},
+            primary_count=2,
+            limit=limit,
+        )
+
+    text = render(code, 720)
+    assert len(text) <= 720 and "18:     net: int\n… 省略 L19-20" in text
+    assert "代码1未完整展示" in text and "22: def save()" in text
+    assert "net: int" not in render(code, 540)
+    masked = render(code.replace("entry_1: int = 0", "entry_1: str = 'PRIVATE'"), 720)
+    assert "PRIVATE" not in masked and "net: int" not in masked and "def save()" in masked
 
 
 @pytest.mark.parametrize("role", list(Role))

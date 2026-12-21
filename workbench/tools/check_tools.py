@@ -10,11 +10,14 @@ from contextvars import ContextVar
 from pathlib import Path
 from time import monotonic, sleep
 
+from workbench.retrieval.code_index import parse_symbols
+
 from .tool_scope import (
     PRIVATE_KEY,
     ToolError,
     list_sources,
     normalize_path,
+    read_text,
     require_repository,
     require_source,
 )
@@ -299,9 +302,132 @@ def _check_passed_targets(lines: list[str], targets: list[str], summary: str) ->
             raise ToolError("check_failed", f"{target}: 无通过记录。{summary}", 0)
 
 
+_CASE_ERRORS = {
+    "AssertionError",
+    "ValueError",
+    "KeyError",
+    "TypeError",
+    "IndexError",
+    "AttributeError",
+    "ValidationError",
+    "ZeroDivisionError",
+}
+_ENV_ERRORS = {
+    "PermissionError",
+    "FileNotFoundError",
+    "ModuleNotFoundError",
+    "ImportError",
+    "TimeoutError",
+    "OSError",
+    "ConnectionError",
+    "MemoryError",
+}
+_OPERATOR = r"(?:==|!=|<=|>=|<|>|is not|is|not in|in)"
+_CONSTANT = r"(?:None|False|True)"
+_ASSERTION = re.compile(rf"(?:{_CONSTANT} {_OPERATOR} {_CONSTANT}|{_OPERATOR} 未成立)")
+
+
+def _diagnose_error(message: str) -> str:
+    """只输出固定类型、失败的比较关系以及布尔值或空值，不返回表达式和异常正文。"""
+    name = message.partition(":")[0]
+    if message.startswith(("assert ", "AssertionError: assert ")):
+        expression = message.removeprefix("AssertionError: ").removeprefix("assert ")
+        if _ASSERTION.fullmatch(expression):
+            return "AssertionError " + expression
+        if match := re.fullmatch(
+            rf"(?:-?\d+|{_CONSTANT}) ({_OPERATOR}) (?:-?\d+|{_CONSTANT})", expression
+        ):
+            return f"AssertionError {match[1]} 未成立"
+        return "AssertionError"
+    return name if name in _CASE_ERRORS | _ENV_ERRORS else "未定位"
+
+
+def _failure_detail(root: Path, targets: list[str], lines: list[str], summary: str) -> str:
+    # pytest 的短摘要会按终端宽度裁剪。类型、行号只取本次目标函数内唯一的 traceback 帧。
+    summaries = [
+        i for i, line in enumerate(lines) if re.fullmatch(r"=+ short test summary info =+", line)
+    ]
+    if len(summaries) != 1:
+        return summary
+    start = summaries[0]
+    nodes = []
+    ambiguous = set()
+    for row in lines[start + 1 : -1]:
+        if not (match := re.fullmatch(r"(FAILED|ERROR) (tests/[\w./:]+)(\[.*\])?(?: - .*)?", row)):
+            continue
+        node = match[2]
+        if not is_test_target(node) or not any(
+            node == t or node.startswith(t + "::") for t in targets
+        ):
+            continue
+        if node in nodes or match[3] or match[1] != "FAILED":
+            ambiguous.add(node)
+        nodes.append(node)
+        if len(nodes) > 10:
+            return _limit_lines("\n".join([summary, *nodes[:10], "… [truncated]"]), 4000)
+    if not nodes:
+        return summary
+    sections = [i for i, line in enumerate(lines[:start]) if re.fullmatch(r"=+ FAILURES =+", line)]
+    trace = lines[sections[0] + 1 : start] if len(sections) == 1 else []
+    frames: dict[str, list[tuple[int, str]]] = {}
+    for path in {node.partition("::")[0] for node in nodes}:
+        try:
+            symbols = parse_symbols(path, read_text(root, path))
+        except (OSError, ToolError, SyntaxError, ValueError, RecursionError):
+            continue
+        for row in trace:
+            if re.fullmatch(r"=+ .+ =+|_+ Captured .+ _+", row):
+                break
+            location = re.fullmatch(r"(.+\.py):([1-9]\d{0,6}): (.+)", row)
+            if not location or root / location[1].replace("\\", "/") != root / path:
+                continue
+            number = int(location[2])
+            for node in nodes:
+                file, _, case = node.partition("::")
+                symbol = symbols.get(file + ":" + case.replace("::", "."))
+                if symbol and symbol.start <= number <= symbol.end:
+                    frames.setdefault(node, []).append((number, _diagnose_error(location[3])))
+    details = []
+    for index, node in enumerate(nodes, 1):
+        matches = frames.get(node, [])
+        if node in ambiguous or len(matches) != 1:
+            details.append(f"[{index}] ? 未定位")
+        else:
+            number, diagnosis = matches[0]
+            details.append(f"[{index}] L{number} {diagnosis}")
+    return _limit_lines("\n".join([summary, *nodes, *details]), 4000)
+
+
+def split_test_failure(text: str) -> tuple[list[str], bool]:
+    """校验失败摘要之后的行。无诊断不能抵扣，环境异常或无法确认的诊断不能据以返修。"""
+    rows = text.split("\n")
+    start = next((i for i, row in enumerate(rows) if row.startswith("[")), len(rows))
+    nodes, details = rows[:start], rows[start:]
+    if not 1 <= len(nodes) <= 10 or not all(
+        "::" in node and is_test_target(node) for node in nodes
+    ):
+        raise ValueError
+    if not details:
+        return nodes, False
+    if len(nodes) != len(set(nodes)):
+        raise ValueError
+    only_assertions = True
+    for index, row in enumerate(details, 1):
+        match = re.fullmatch(rf"\[{index}\] L[1-9][0-9]{{0,6}} ([A-Za-z]+)(?: (.+))?", row)
+        if not match or match[1] not in _CASE_ERRORS:
+            raise ValueError
+        if match[2] and (match[1] != "AssertionError" or not _ASSERTION.fullmatch(match[2])):
+            raise ValueError
+        only_assertions &= match[1] == "AssertionError"
+    if len(details) != len(nodes):
+        raise ValueError
+    return nodes, only_assertions
+
+
 def run_tests(root: Path, path: str | list[str]) -> str:
     """一次运行指定测试文件或其中的类、方法，不执行目录或自选命令。"""
     targets = _resolve_targets(root, path, is_test=True)
+    should_check_targets = len(targets) > 1 or "::" in targets[0]
     # 锁定的 pytest 以父选择器收集重叠目标。仍须逐个核实原始目标。
     code, output = _python(
         root,
@@ -310,20 +436,18 @@ def run_tests(root: Path, path: str | list[str]) -> str:
         "-p",
         "no:cacheprovider",
         "--tb=line",
+        "--show-capture=no",
         "--color=no",
         "--override-ini=addopts=",
-        *(["-rfEp"] if len(targets) > 1 else []),
+        *(["-rfEp"] if should_check_targets else []),
         "--",
         *targets,
     )
     lines = output.rstrip().splitlines()
     summary = ", ".join(_SUMMARY.findall(lines[-1])) if lines else ""
     if code or not re.search(r"\b[1-9]\d* passed\b", summary):
-        failed = [
-            m[1] for line in lines if (m := re.match(r"^(?:FAILED|ERROR) (tests/[\w./:]+)", line))
-        ]
-        raise ToolError("check_failed", "\n".join([summary, *failed[:10]]).strip(), code)
-    if len(targets) > 1:
+        raise ToolError("check_failed", _failure_detail(root, targets, lines, summary), code)
+    if should_check_targets:
         _check_passed_targets(lines, targets, summary)
     return f"{', '.join(targets)}: {summary}"
 

@@ -335,6 +335,118 @@ def _python_check(
         _invoke_once(session, "verify_python", {"path": path, "tests": tests}, **overrides)
 
 
+_SOURCE = "backend/jobs/job_store.py"
+
+
+def _assertion_failure(
+    session: _Session, *, combined: bool, node: str = _NODE, signed: bool = True
+) -> None:
+    message = f"1 failed, 2 passed\n{node}\n[1] L2 AssertionError"
+    if combined:
+        with pytest.raises(ToolError) as caught:
+            check_tools.format_python_checks(
+                [_DIFF, "ruff OK", "mypy OK"], ToolError("check_failed", message, 1)
+            )
+        message = caught.value.detail
+    args: dict[str, object] = {"path": _SOURCE, "tests": _FILE} if combined else {"path": _FILE}
+    reply = agent_tools._result(message, "check_failed", 1)
+    overrides: dict[str, object] = {} if signed else {"contentItems": []}
+    with patch.object(agent_tools, "call_tool", return_value=reply):
+        _invoke_once(
+            session,
+            "verify_python" if combined else "run_tests",
+            args,
+            status="failed",
+            **overrides,
+        )
+
+
+def _patch_source(session: _Session, *paths: str, key: str = "source") -> None:
+    item = dict(id=key, type="fileChange", status="inProgress")
+    _event(session, "item/started", item=item)
+    edits = [{"path": path, "kind": {"type": "update"}, "diff": "-a\n+b"} for path in paths]
+    _event(session, "item/completed", item=dict(item, status="completed", changes=edits))
+
+
+@pytest.mark.parametrize("combined", [True, False])
+def test_only_source_fix_with_signed_node_recheck_can_resolve_assertion(combined: bool) -> None:
+    def execute(session: _Session) -> None:
+        _assertion_failure(session, combined=combined)
+        _patch_source(session, _SOURCE)
+        _python_check(session, path=_SOURCE, tests=[_FILE, _NODE])
+
+    result = _run(execute, role=_BACKEND)
+    assert result == VerificationEvidence(changes=1, tests_passed=3, verified_targets=(_FILE,))
+    check_verification(result, _BACKEND, None, _REPORT)
+    assert "test_private" not in result.model_dump_json()
+    independent = _run(execute)
+    assert independent and independent.failed == 1 and not independent.has_verified
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "no_patch",
+        "mixed",
+        "config",
+        "unknown_path",
+        "shell",
+        "other_source",
+        "missing_source",
+        "no_node",
+        "no_file",
+        "unsigned_failure",
+        "unsigned_pass",
+        "late_edit",
+        "no_precheck",
+        "new_failure",
+        "no_diagnosis",
+        "environment",
+    ],
+)
+def test_unresolved_assertions_cannot_be_cleared_by_later_success(scenario: str) -> None:
+    def execute(session: _Session) -> None:
+        if scenario == "environment":
+            _failure(session, f"1 failed\n{_NODE}\n[1] L2 PermissionError")
+        elif scenario == "no_diagnosis":
+            _failure(session)
+        else:
+            _assertion_failure(session, combined=True, signed=scenario != "unsigned_failure")
+        if scenario == "shell":
+            _edit(session, "commandExecution")
+        other = "backend/jobs/job_import.py"
+        if scenario != "no_patch":
+            paths = {
+                "mixed": (_SOURCE, _FILE),
+                "config": (_SOURCE, "backend/conftest.py"),
+                "unknown_path": (_SOURCE, "../unknown.py"),
+                "other_source": (other,),
+            }.get(scenario, (_SOURCE,))
+            _patch_source(session, *paths)
+        if scenario == "new_failure":
+            _assertion_failure(session, combined=True, node=_FILE + "::test_new")
+            _patch_source(session, _SOURCE, key="second")
+        _python_check(
+            session,
+            path=other if scenario == "missing_source" else [_SOURCE, other],
+            tests=_FILE
+            if scenario == "no_node"
+            else _NODE
+            if scenario == "no_file"
+            else [_FILE, _NODE],
+            is_signed=scenario != "unsigned_pass",
+            precheck="unknown" if scenario == "no_precheck" else _DIFF,
+        )
+        if scenario == "late_edit":
+            _patch_source(session, _SOURCE, key="later")
+            _verify(session)
+
+    result = _run(execute, role=_BACKEND)
+    assert result and result.failed and not result.has_verified
+    if scenario in {"unsigned_failure", "unsigned_pass", "environment"}:
+        assert not result.is_confirmed and not result.has_test_failure
+
+
 @pytest.mark.parametrize("is_lint", [True, False])
 def test_backend_static_failure_recovers_after_patch_and_full_check(is_lint: bool) -> None:
     def execute(session: _Session) -> None:

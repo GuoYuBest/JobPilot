@@ -565,7 +565,11 @@ def test_point_batches_filter_only_requested_paths_without_narrowing_preflight(r
     ]
     with (
         patch.object(tool_scope, "_is_file", wraps=tool_scope._is_file) as checked,
-        patch.object(check_tools, "_python", return_value=(0, "1 passed")) as python,
+        patch.object(
+            check_tools,
+            "_python",
+            return_value=(0, f"=== short test summary info ===\nPASSED {test}\n1 passed"),
+        ) as python,
     ):
         result = agent_tools._run_jobs(repo, False, jobs)
         assert all(item["reply"]["success"] for item in result)

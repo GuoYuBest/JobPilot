@@ -155,6 +155,44 @@ def test_developer_fits_dependency_caller_and_complete_case_in_first_read(tmp_pa
         assert len(long_case) <= 1800
 
 
+def test_backend_first_context_includes_guard_and_case_assertions(tmp_path: Path) -> None:
+    caller = "workbench/context/shop.py"
+    sources = {
+        "workbench/context/cards.py": "def charge(n): return n + 1",
+        caller: (
+            "from .cards import charge as apply_fee\ndef sell(n):\n"
+            + "    n += 1\n" * 100
+            + "    if n > 0:\n        return apply_fee(n)\n"
+        ),
+        "tests/test_cards.py": (
+            "from workbench.context.cards import charge\ndef test_card():\n    n = 0\n"
+            + "    n += 1\n" * 100
+            + "    assert n == 100\n    assert 'private fixture'\n    total = charge(n)\n"
+            + "    total += 1\n" * 100
+            + "    assert total == 201\n"
+        ),
+    }
+    with (
+        retrieval_session("定位 charge 函数", "static"),
+        patch.object(retrieval_scope, "load_sources", return_value=sources),
+        patch.object(retrieval_scope, "log_event"),
+    ):
+        text = build_source_context(tmp_path, "task", role=Role.BACKEND_DEVELOPER)
+        assert len(text) <= 1800 and "省略 L" in text and "private fixture" not in text
+        assert "def charge(n)" in text and "104:         return apply_fee(n)" in text
+        assert "106:     total = charge(n)" in text
+        expected = (
+            "103:     if n > 0:",
+            "104:     assert n == 100",
+            "207:     assert total == 201",
+        )
+        assert [row for row in expected if row not in text] == []
+        sources[caller] = sources[caller].replace("n += 1", "n += 5", 1)
+        review = build_source_context(tmp_path, "review", role=Role.CODE_REVIEWER)
+        assert "较开发前快照" in review and "3:     n += 5" in review
+        assert len(review) <= 1800 and "private fixture" not in review
+
+
 def test_handoff_reuses_coordinates_and_keeps_short_target_intact(tmp_path: Path) -> None:
     path = "workbench/context/cards.py"
     sources = {

@@ -117,6 +117,8 @@ def test_role_instructions_fit_actual_inputs_and_permissions() -> None:
         )
         assert ("defects[].task_id 取自 development[].id" in rules) == (phase in ("test", "review"))
         assert ("status=defects" in rules) == (phase in ("test", "review"))
+        assert ("环境异常或未知不算缺陷" in rules) == (phase == "test")
+        assert ("显式列出每个失败节点" in rules) == (writable and role is Role.BACKEND_DEVELOPER)
         assert ("修改用原生补丁" in rules) == (
             writable and role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER)
         )

@@ -12,6 +12,7 @@ from workbench.models.codex_workspace import evaluation_root
 from workbench.retrieval.code_index import parse_symbols
 
 from . import agent_tools
+from .check_tools import split_test_failure
 from .file_snapshot import read_snapshot
 from .tool_reply import decode_reply
 from .tool_scope import require_repository
@@ -570,7 +571,15 @@ class GPWorkspace:
                     r"[1-9]\d* failed(?:, [1-9]\d* passed)?", body.text.partition("\n")[0]
                 ):
                     raise RuntimeError("沙箱未能确认完整测试结果")
-                raise GPTestFailure(body.text)
+                summary, _, details = body.text.partition("\n")
+                if details:
+                    try:
+                        nodes, _ = split_test_failure(details)
+                    except ValueError:
+                        raise RuntimeError("沙箱未能确认完整测试结果") from None
+                    # GP 的边界辅助只接收节点，不接受诊断提示。
+                    raise GPTestFailure("\n".join([summary, *nodes]))
+                raise GPTestFailure(summary)
         raise RuntimeError("沙箱未能确认完整测试结果")
 
     def diff(self) -> str:

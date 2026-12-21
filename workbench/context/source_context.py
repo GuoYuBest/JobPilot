@@ -340,9 +340,15 @@ def _excerpt(
             window = max(symbol.start, focus - 3)
         elif anchor:
             # 审查时带上调用前的条件。用例可能先断言再直接调用，也可能在调用后才断言。
-            window = anchor - 1 if role is Role.CODE_REVIEWER else anchor
+            window = anchor
+            if role is Role.CODE_REVIEWER or (
+                role is Role.BACKEND_DEVELOPER
+                and anchor > symbol.start
+                and lines[anchor - symbol.start - 1].lstrip().startswith(("if ", "elif ", "else:"))
+            ):
+                window -= 1
             if (
-                role is Role.TEST_ENGINEER
+                role in (Role.TEST_ENGINEER, Role.BACKEND_DEVELOPER)
                 and _is_test(symbol.name.partition(":")[0])
                 and is_test_case(symbol)
             ):
@@ -353,6 +359,12 @@ def _excerpt(
                     and row_text.lstrip().startswith("assert ")
                     and redact_source(row_text) == row_text
                 }
+                if role is Role.BACKEND_DEVELOPER:
+                    # 避免无关的前置断言占满预算，只留调用两侧最近的可见断言。
+                    assertions = {
+                        max((n for n in assertions if n < anchor), default=0),
+                        min((n for n in assertions if n > anchor), default=0),
+                    } - {0}
         elif occurrence:
             window = occurrence
     last_assertion = max(assertions, default=0)
@@ -473,7 +485,11 @@ def _body_reserve(
 ) -> int:
     """按带行号的正文长度预留空间，短定义用实际长度，长定义只留重点窗口。"""
     path = symbol.name.partition(":")[0]
-    is_case = role is Role.TEST_ENGINEER and _is_test(path) and is_test_case(symbol)
+    is_case = (
+        role in (Role.TEST_ENGINEER, Role.BACKEND_DEVELOPER)
+        and _is_test(path)
+        and is_test_case(symbol)
+    )
     has_focus = symbol.name in hints or symbol.call_line(primary) is not None
     ceiling = 470 if is_case else 360 if has_focus else 300
     if len(symbol.code) < ceiling:
@@ -553,8 +569,24 @@ def render_role_evidence(
     parts = [notice]
     covered: set[str] = set()
     pending: _Coverage = []
+    # 多个主定义的调用方可能只绑定后一个。沿用已选顺序，先看直接调用，再看成员操作。
+    targets = [primary] * len(selected)
+    if primary_count > 1 and role is Role.BACKEND_DEVELOPER:
+        for i, symbol in enumerate(selected[primary_count:], primary_count):
+            targets[i] = next(
+                (
+                    name
+                    for sites in (symbol.call_lines, symbol.member_lines)
+                    for name, _ in sites
+                    if name in names[:primary_count]
+                ),
+                primary,
+            )
     reserves = [_PRIMARY_RESERVE] * primary_count
-    reserves.extend(_body_reserve(s, role, primary, hints) for s in selected[primary_count:])
+    reserves.extend(
+        _body_reserve(s, role, targets[i], hints)
+        for i, s in enumerate(selected[primary_count:], primary_count)
+    )
     # 优先保证主定义正文。小预算宁可省掉补读建议，也不能挤掉必要证据。
     plan_size = len(plan_reads(phase, (), frozenset(), names, exclusive=True)) + 1
     if remaining <= plan_size + primary_budget:
@@ -576,7 +608,7 @@ def render_role_evidence(
                 symbol,
                 cap,
                 focus,
-                None if required else primary,
+                None if required else targets[i],
                 change,
                 heading,
                 complete_limit=cap,
@@ -601,6 +633,22 @@ def render_role_evidence(
         remaining -= len(parts[-1]) - len(heading)
     if remaining < 0:
         return ""
+    # 后面的短主定义用不完平分额度时，允许先前的类补齐字段。不得挤掉补读提示或变动依据。
+    if role is Role.BACKEND_DEVELOPER and remaining > plan_size:
+        for i, symbol in enumerate(selected[: primary_count - 1]):
+            if (
+                symbol.fields_end is None
+                or symbol.name in covered
+                or symbol.name in hints
+                or symbol.name.partition(":")[0] in rows
+            ):
+                continue
+            original = parts[i + 1]
+            cap = len(original) + remaining - plan_size
+            block = _field_block(symbol, headings[i], cap)
+            if block and _visible_rows(original) < _visible_rows(block):
+                parts[i + 1] = block
+                remaining -= len(block) - len(original)
     if coverage is not None:
         coverage.extend(pending)
     plan = plan_reads(phase, (), frozenset(covered), names, exclusive=True)
@@ -772,6 +820,7 @@ def build_source_context(
                     complete_limit=min(full_cap + extra, available),
                     allow_blank_lines=is_planning_or_development,
                     allow_config_hint=is_planning_or_development,
+                    role=role if role is Role.BACKEND_DEVELOPER else None,
                 )
                 if not complete and symbol.end - symbol.start >= 40:
                     center = focus or symbol.call_line(target)
