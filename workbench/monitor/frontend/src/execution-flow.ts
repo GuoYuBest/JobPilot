@@ -4,7 +4,7 @@ import type { TaskView } from './task-api.ts'
 import { buildTraces, type AgentCall, type Step, type Trace } from './trace.ts'
 import type { StageKey, Workflow } from './workflow.ts'
 
-export type FlowStep = Step & { activity?: 'live' | 'stale'; run?: TaskView['dispatch_runs'][number] }
+export type FlowStep = Step & { activity?: 'live' | 'stale' | 'observed'; run?: TaskView['dispatch_runs'][number] }
 export const stride = 194
 export type Positions = Record<string, XYPosition>
 
@@ -42,6 +42,22 @@ export type ExecutionFlow = {
   returns: { source: string; target: string }[]
 }
 
+export function recentTaskActivity(task: TaskView, trace?: Trace) {
+  if (!trace || trace.id !== task.request_id || trace.status || trace.state !== 'running'
+    || task.status !== 'unconfirmed' || (task.stop_reason && task.stop_reason !== 'unknown_result')) return
+  return trace.calls.find(call => call.id === task.recent_call && call.state === 'running')
+}
+
+export function persistedTrace(trace: Trace, task?: TaskView): Trace {
+  const status = task?.status
+  const state = status === 'completed' ? 'success'
+    : status === 'failed' ? 'failed'
+    : status && ['blocked', 'waiting_confirmation', 'cancel_requested', 'cancelled'].includes(status) ? 'blocked'
+    : 'unknown'
+  return { ...trace, status, state,
+    steps: trace.steps.map(step => step.kind === 'result' ? { ...step, state } : step) }
+}
+
 // 日志窗口和任务快照可以分别缺失。仅用当前请求内的宿主编号关联，不按角色顺序补配。
 function linkCalls(trace: Trace, task?: TaskView) {
   const calls = new Map<string, ExecutionFlow['calls'][number]>()
@@ -73,15 +89,30 @@ function stageKeys(step: Step): StageKey[] {
 }
 
 // 阶段依据跟随选中的角色，不另画一条流程，也不据此授予执行权限。
-export function stepEvidence(step: Step, trace: Trace, workflow?: Workflow | null) {
+export function stepEvidence(step: Step, trace: Trace, workflow?: Workflow | null, task?: TaskView) {
   // 流程快照只有最近一轮，不能用它覆盖历史调用的独立结果。
   if (step.call) return []
   const keys = stageKeys(step)
   if (!keys.length) return []
   return developmentProgress(trace, workflow).filter(s => keys.includes(s.key) && s.label !== '未记录')
+    .map(stage => {
+      if (task?.recent_call === undefined) return stage
+      if (stage.key === 'delivery') {
+        return task.delivery_commit ? { ...stage, state: 'success' as const, label: '已核验交付', detail: '' }
+          : { ...stage, state: 'unknown' as const,
+            label: task.status === 'completed' ? '待交付核验' : '未确认', detail: '' }
+      }
+      return stage.state === 'running'
+        ? { ...stage, state: 'unknown' as const, label: '待核实', detail: '尚无当前步骤的可核实活动。' }
+        : stage
+    })
 }
 
 function currentId(trace: Trace, calls: LinkedCall[], workflow?: Workflow, task?: TaskView) {
+  if (task?.recent_call !== undefined) {
+    const activity = recentTaskActivity(task, trace)
+    return activity && 'call-' + activity.id
+  }
   if (trace.status || (trace.state !== 'running' && !trace.idleSince)) return
   if (task && task.status !== 'unconfirmed' && task.status !== 'ready') return
   if (task?.stop_reason && task.stop_reason !== 'unknown_result') return
@@ -224,10 +255,11 @@ function callStages(calls: LinkedCall[], trace: Trace, roles: Step[], task?: Tas
 
 // 无编号请求沿用角色聚合和回向箭头；有编号时按实际调用拆分，未执行的角色保留计划位置。
 export function executionFlow(
-  trace: Trace, snapshot?: Workflow | null, saved?: TaskView, connected = true,
+  observed: Trace, snapshot?: Workflow | null, saved?: TaskView, connected = true,
 ): ExecutionFlow {
-  const workflow = snapshot?.request_id === trace.id ? snapshot : undefined
-  const task = saved?.request_id === trace.id ? saved : undefined
+  const workflow = snapshot?.request_id === observed.id ? snapshot : undefined
+  const task = saved?.request_id === observed.id ? saved : undefined
+  const trace = task?.recent_call === undefined ? observed : persistedTrace(observed, task)
   const steps = trace.steps.filter(s => s.kind !== 'tool')
   const agents = new Map(steps.filter(s => s.kind === 'agent').map(s => [s.id, s]))
   const roles = new Set<string>()
@@ -252,9 +284,10 @@ export function executionFlow(
     ...(calls.length ? callStages(calls, trace, orderedAgents, task) : orderedAgents),
     ...steps.filter(s => (s.kind === 'agent' && !s.role) || s.kind === 'result'),
   ]
-  const id = connected ? currentId(trace, calls, workflow, task) : undefined
+  const id = connected ? currentId(observed, calls, workflow, task) : undefined
   const stages: FlowStep[] = orderedSteps.map(step => {
     if (step.id === id && !['failed', 'blocked'].includes(step.state)) {
+      if (task?.recent_call !== undefined) return { ...step, activity: 'observed', state: 'unknown' }
       return trace.idleSince
         ? { ...step, activity: 'stale', state: 'unknown' }
         : { ...step, activity: 'live', state: 'running' }
@@ -277,11 +310,13 @@ export function executionFlow(
   }
   const owners = new Map(calls.flatMap(c => c.activity?.tools.map(t => [t.id, 'call-' + c.id] as const) ?? []))
   const tools = trace.steps.filter(step => step.kind === 'tool').map(step => {
-    if (!calls.length) return step
+    if (!calls.length) return task?.recent_call !== undefined && step.state === 'running'
+      ? { ...step, state: 'unknown' as const } : step
     const previous = step.parentId ?? (step.role ? 'agent-' + step.role : undefined)
     const parentId = owners.get(step.id) ?? (!step.agentCallId && previous && rank.has(previous)
       ? previous : undefined)
-    return { ...step, parentId, state: step.state === 'running' && parentId !== id ? 'unknown' as const : step.state }
+    return { ...step, parentId, state: step.state === 'running' && (parentId !== id || task?.recent_call !== undefined)
+      ? 'unknown' as const : step.state }
   })
   return { stages, steps: [...stages, ...tools], calls, current: stages.find(s => s.activity), returns: [...links.values()] }
 }

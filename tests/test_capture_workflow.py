@@ -28,6 +28,8 @@ from workbench.agents.role_agents import invoke_role
 from workbench.capture import decisions, sample_store
 from workbench.capture.reads import observe_batch
 from workbench.capture.session import development_cli
+from workbench.evaluation.evaluation_store import evaluate_history
+from workbench.logger import shutdown_llm_logging
 from workbench.tools.agent_tools import _result
 from workbench.tools.read_metrics import current_read_requests
 from workbench.workflow.confirm_delivery import confirm_delivery
@@ -126,6 +128,67 @@ def test_review_repair_and_role_read_coverage(samples: Path, cli_fixture: Mock) 
     assert len(confirmed) == 1 and confirmed[0]["status"] == "delivery_confirmed"
     assert confirmed[0]["delivery"]["commit_id"] == receipt.commit_id
     assert confirmed[0]["label"] == "unverified" and not confirmed[0]["feedback"]["receipts"]
+
+
+@pytest.mark.parametrize("damaged_history", [False, True])
+def test_delivery_ignores_report_storage_but_not_current_receipts(
+    samples: Path, cli_fixture: Mock, damaged_history: bool
+) -> None:
+    _set_replies(
+        cli_fixture,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("模拟开发"),
+        _PASSED,
+        _AUDIT,
+    )
+    result = run_development("模拟开发接口", execute=True)
+    assert result.status == "routed" and result.request_id
+    task = get_development_task(result.request_id)
+    assert task is not None
+    receipt = DeliveryReceipt(revision=task.revision, commit_id="b" * 40, checked_ids=(1, 2))
+    directory = samples.parent
+    audit_file = directory / "llm.jsonl"
+    audit = audit_file.read_bytes()
+    report_file = directory / "evaluation.sqlite3"
+    if damaged_history:
+        # 已有通过统计也不能补齐当前审批所缺监测凭据。
+        report = evaluate_history(directory, include_tasks=True)
+        assert report.requests[0].delivery and report.requests[0].delivery.status == "pending"
+        rows = [json.loads(line) for line in audit.splitlines()]
+        final = rows[-1]
+        resumed = final | {"event": "request.resumed", "authorized": True, "message": "继续开发"}
+        audit_file.write_bytes(audit + json.dumps(resumed).encode() + b"\n")
+        with patch("workbench.workflow.confirm_delivery._check_commit") as commit:
+            with pytest.raises(ValueError, match="监测依据"):
+                confirm_delivery(result.request_id, receipt)
+            # 即使首尾完整，也不借其他调用的审查完成事件补证。
+            (review,) = [
+                row
+                for row in rows
+                if row["event"] == "execution.report" and row.get("role") == "code_reviewer"
+            ]
+            review["agent_call_id"] = "f" * 32
+            audit_file.write_bytes(b"".join(json.dumps(row).encode() + b"\n" for row in rows))
+            with pytest.raises(ValueError, match="监测依据"):
+                confirm_delivery(result.request_id, receipt)
+            commit.assert_not_called()
+        audit_file.write_bytes(audit)
+        report_file.write_bytes(b"damaged")
+    with patch("workbench.workflow.confirm_delivery._check_commit"):
+        confirm_delivery(result.request_id, receipt)
+    saved = get_development_task(result.request_id)
+    assert saved and saved.delivery == receipt
+    if damaged_history:
+        assert report_file.read_bytes() == b"damaged"
+    else:
+        assert not report_file.exists()
+        evaluate_history(directory, include_tasks=True)
+        shutdown_llm_logging()
+        audit_file.unlink()
+        (row,) = evaluate_history(directory, include_tasks=True).requests
+        assert row.delivery and row.delivery.status == "confirmed"
 
 
 def test_only_previously_captured_request_can_record_cancel(

@@ -1,6 +1,10 @@
 """JobPilot 后端配置入口。"""
 
-from threading import Lock
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from threading import RLock
 
 from .model_preferences import (
     ModelPreferences,
@@ -34,6 +38,7 @@ __all__ = [
     "DevelopmentContextSettings",
     "DevelopmentLogSettings",
     "DevelopmentSettings",
+    "DevelopmentSnapshot",
     "GemmaStages",
     "LoggingSettings",
     "ModelPreferences",
@@ -41,6 +46,7 @@ __all__ = [
     "ReasoningEffort",
     "ReasoningSettings",
     "Settings",
+    "capture_development_snapshot",
     "get_assist_llm",
     "get_development_settings",
     "get_local_llm",
@@ -48,12 +54,24 @@ __all__ = [
     "load_settings",
     "read_model_preferences",
     "save_model_preferences",
+    "use_development_snapshot",
 ]
 
-_lock = Lock()
+_lock = RLock()
 _active: Settings | None = None
 _development: DevelopmentSettings | None = None
 _local_models: LocalModels | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DevelopmentSnapshot:
+    development: DevelopmentSettings
+    local_models: LocalModels | None
+
+
+_snapshot: ContextVar[DevelopmentSnapshot | None] = ContextVar(
+    "development_settings_snapshot", default=None
+)
 
 
 def save_model_preferences(
@@ -97,6 +115,11 @@ def save_model_preferences(
 def _get_local_models() -> LocalModels:
     """Web 辅助与只读历史摘要共享任务映射，首次使用时才加载。"""
     global _local_models
+    snapshot = _snapshot.get()
+    if snapshot is not None:
+        if snapshot.local_models is None:
+            raise ValueError("本次请求的辅助模型配置不可用")
+        return snapshot.local_models
     with _lock:
         if _local_models is None:
             _local_models = _active if _active is not None else load_local_models()
@@ -115,12 +138,35 @@ def get_assist_llm(task: AssistTask) -> LlmSettings:
 def get_development_settings() -> DevelopmentSettings:
     """复用已有配置，单独启动开发工具时不初始化业务服务及其日志。"""
     global _development
+    snapshot = _snapshot.get()
+    if snapshot is not None:
+        return snapshot.development
     with _lock:
         if _development is None:
             if _active is not None:
                 return _active.development
             _development = load_development_settings()
         return _development
+
+
+def capture_development_snapshot() -> DevelopmentSnapshot:
+    """同时固定开发设置与辅助模型，保留辅助配置的按需错误语义。"""
+    with _lock:
+        development = get_development_settings()
+        try:
+            models = _get_local_models()
+        except (OSError, ValueError):
+            models = None
+        return DevelopmentSnapshot(development, models)
+
+
+@contextmanager
+def use_development_snapshot(snapshot: DevelopmentSnapshot) -> Iterator[None]:
+    token = _snapshot.set(snapshot)
+    try:
+        yield
+    finally:
+        _snapshot.reset(token)
 
 
 def get_settings() -> Settings:

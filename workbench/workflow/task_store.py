@@ -76,6 +76,17 @@ class DecisionRecord(BaseModel):
     authorized: bool = False
 
 
+class ExecutionHandoff(BaseModel):
+    """受理时写入原任务，执行宿主按同一版本领取一次。"""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid", hide_input_in_errors=True)
+    accepted_revision: int = Field(ge=2)
+    accepted_at: AwareDatetime
+    authorized: bool
+    claimed_at: AwareDatetime | None = None
+    deferred: bool = False
+
+
 class DevelopmentTask(BaseModel):
     """仅供可信宿主核对，包含原话和完整回执，禁止直接发送至日志或监测接口。"""
 
@@ -94,6 +105,9 @@ class DevelopmentTask(BaseModel):
     state: TaskState = Field(default_factory=lambda: TaskState(dispatch_runs=()))
     delivery: DeliveryReceipt | None = None
     repair_origin: RepairOrigin | None = Field(default=None, exclude_if=lambda value: value is None)
+    execution_handoff: ExecutionHandoff | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("schema_version")
     @classmethod
@@ -134,6 +148,30 @@ class DevelopmentTask(BaseModel):
             or self.state.decision.targets != [_repair_target()]
         ):
             raise ValueError("关联修复范围、来源或角色无效")
+        return self
+
+    @model_validator(mode="after")
+    def validate_handoff(self) -> Self:
+        handoff = self.execution_handoff
+        if handoff is None:
+            return self
+        latest = next((item for item in reversed(self.timeline) if item.action == "confirm"), None)
+        if (
+            latest is None
+            or latest.expected_revision + 1 != handoff.accepted_revision
+            or latest.timestamp != handoff.accepted_at
+            or latest.authorized != handoff.authorized
+            or self.revision < handoff.accepted_revision
+            or (handoff.deferred and self.revision <= handoff.accepted_revision)
+            or (
+                handoff.claimed_at is not None
+                and (
+                    self.revision <= handoff.accepted_revision
+                    or handoff.claimed_at < handoff.accepted_at
+                )
+            )
+        ):
+            raise ValueError("执行接手凭据与确认版本不符")
         return self
 
 
@@ -320,17 +358,20 @@ def read_task_snapshots() -> Iterator[DevelopmentTask | None]:
         yield snapshot if isinstance(snapshot, DevelopmentTask) else None
 
 
-def read_classified_task_snapshots() -> Iterator[
-    DevelopmentTask | Literal["legacy_missing_dispatch"] | None
-]:
+def read_classified_task_snapshots(
+    *, limit: int | None = None
+) -> Iterator[DevelopmentTask | Literal["legacy_missing_dispatch"] | None]:
     """统计可识别的旧格式缺项。其它无法读取的快照仍返回 None。"""
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("记录上限必须是正整数")
     with read_task_store() as db:
         if db is None:
             return
         # 在锁外逐条解码，单行 UTF-8 损坏也不阻止其他任务读取。
         rows = db.execute(
             "SELECT CAST(request_id AS BLOB), revision, CAST(snapshot AS BLOB), digest "
-            "FROM tasks ORDER BY rowid DESC"
+            "FROM tasks ORDER BY rowid DESC LIMIT ?",
+            (limit if limit is not None else -1,),
         ).fetchall()
     for key, revision, snapshot, digest in rows:
         try:
@@ -370,7 +411,7 @@ def _decode_task(request_id: str, revision: int, snapshot: str, digest: bytes) -
         fields = record.model_fields_set
         if record is task:
             # 旧快照可以缺少格式标记和来源。普通任务没有关联修复元数据。
-            fields = fields | {"schema_version", "source", "repair_origin"}
+            fields = fields | {"schema_version", "source", "repair_origin", "execution_handoff"}
         if fields != type(record).model_fields.keys():
             raise ValueError("开发任务快照字段不完整")
     if "history" not in task.request.model_fields_set:
@@ -382,7 +423,9 @@ def _decode_task(request_id: str, revision: int, snapshot: str, digest: bytes) -
 
 def read_task_summaries() -> tuple[dict[str, str], int]:
     """批量核对近期快照。个别损坏不影响其余摘要，存储故障仍向调用方报告。"""
-    with lock_task_store() as db:
+    with read_task_store() as db:
+        if db is None:
+            return {}, 0
         rows = db.execute(
             "SELECT request_id, revision, snapshot, digest FROM tasks "
             "ORDER BY rowid DESC LIMIT 4000"
@@ -402,7 +445,9 @@ def read_task_summaries() -> tuple[dict[str, str], int]:
 
 def list_development_task_ids() -> tuple[str, ...]:
     """按创建时间从新到旧枚举编号，日志过期后仍可定位原任务。"""
-    with lock_task_store() as db:
+    with read_task_store() as db:
+        if db is None:
+            return ()
         return tuple(
             row[0] for row in db.execute("SELECT request_id FROM tasks ORDER BY rowid DESC")
         )
@@ -455,8 +500,44 @@ class TaskSession:
         ):
             raise TaskConflictError("任务不在可恢复位置")
         self._write(
-            self.state.model_copy(update={"status": "ready", "question": None}), messages, record
+            self.state.model_copy(update={"status": "ready", "question": None}),
+            messages,
+            record,
+            execution_handoff=(
+                ExecutionHandoff(
+                    accepted_revision=expected_revision + 1,
+                    accepted_at=record.timestamp,
+                    authorized=record.authorized,
+                )
+                if record
+                else None
+            ),
         )
+
+    def claim_execution(self, accepted_revision: int) -> None:
+        handoff = self.task.execution_handoff
+        if (
+            self.task.revision != accepted_revision
+            or self.state.status != "ready"
+            or handoff is None
+            or handoff.accepted_revision != accepted_revision
+            or handoff.claimed_at is not None
+        ):
+            raise TaskConflictError("执行接手已领取、取消或版本过期")
+        claimed = handoff.model_copy(
+            update={"claimed_at": max(datetime.now(UTC), handoff.accepted_at)}
+        )
+        self._write(self.state, self.task.clarifications, execution_handoff=claimed)
+
+    def defer_execution(self) -> None:
+        """终止本轮领取，保留经过核实的断点供再次确认。"""
+        handoff = self.task.execution_handoff
+        if self.state.status == "ready" and handoff is not None and not handoff.deferred:
+            self._write(
+                self.state,
+                self.task.clarifications,
+                execution_handoff=handoff.model_copy(update={"deferred": True}),
+            )
 
     def apply_decision(self, record: DecisionRecord, clarification: str | None) -> None:
         """操作记录与状态共用一次条件写入，补充只暂存到当前问题。"""
@@ -541,6 +622,7 @@ class TaskSession:
         pending: str | None = None,
         *,
         delivery: DeliveryReceipt | None = None,
+        execution_handoff: ExecutionHandoff | None = None,
     ) -> None:
         if self.task.delivery is not None:
             raise TaskConflictError("原任务已确认交付")
@@ -558,6 +640,7 @@ class TaskSession:
             state=state,
             delivery=delivery,
             repair_origin=self.task.repair_origin,
+            execution_handoff=execution_handoff or self.task.execution_handoff,
         )
         snapshot = updated.model_dump_json(by_alias=True)
         # model_copy 不校验更新字段。写入前使用与重启读取完全相同的契约。

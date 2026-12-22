@@ -356,7 +356,7 @@ def test_verified_repair_enters_later_development(samples: Path, cli_fixture: Mo
             outcome["incidents"]["gap"] = True
             gap = replace(run, outcome=json.dumps(outcome))
             broken = replace(source, runs=[gap, *source.runs[1:]])
-            assert not list(sources._daily(store, broken, days, Counter()))
+            assert not list(sources._daily(broken, days, Counter()))
     long_fix = fix.model_copy(
         update={"handoff": fix.handoff.model_copy(update={"change": "改" * 512})}
     )

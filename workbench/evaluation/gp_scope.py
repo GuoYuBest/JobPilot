@@ -6,6 +6,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from workbench.agents import Role
+from workbench.models.agent_runtime import EvaluationPolicy, evaluation_policy
 from workbench.models.codex_workspace import evaluation_root
 from workbench.tools.gp_workspace import GPWorkspace
 from workbench.tools.retrieval_scope import public_task_scope
@@ -44,7 +46,20 @@ def gp_trial(
         assist_padding and (task != GP_LIMIT_TASK or provider != "gemma")
     ):
         raise ValueError("空白断言辅助仅适用于 GP-002 工作台 Gemma")
-    with public_task_scope(root, task.prompt, task.requirement, task.production_paths):
+    from .gp_agent import run_gp_role
+
+    policy = EvaluationPolicy(
+        root=root,
+        roles=frozenset({Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER}),
+        bind=lambda text, request, agent, execute: bind_gp_request(
+            text, request, agent, execute=execute
+        ),
+        run_local=run_gp_role,
+    )
+    with (
+        public_task_scope(root, task.prompt, task.requirement, task.production_paths),
+        evaluation_policy(policy),
+    ):
         scope = _Scope(root, provider, task)
         if assist_padding:
             scope.diagnostics.developer_padding_fixes = 0

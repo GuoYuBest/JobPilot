@@ -313,7 +313,6 @@ def _corrections(case: cases._Case, request: str, revision: str) -> Iterator[_Co
 
 
 def _daily(
-    store: sample_store.SampleStore,
     snapshot: sample_store.ReviewSource,
     days: int,
     counts: Counter[str] | None,
@@ -335,7 +334,7 @@ def _daily(
             status == "desktop_completed" and (last.get("errors") or snapshot.history)
         ):
             return
-    case = cases._load_case(store, snapshot, days)
+    case = cases._load_case(snapshot)
     if not case:
         return
     meta = json.loads(snapshot.runs[0].metadata)
@@ -395,29 +394,26 @@ def match_corrections(
     """复用当前快照重放审核。只读取有审核历史的请求，不缓存可撤回的结论。"""
     settings = get_development_settings().capture
     matches: set[str] = set()
-    if len(terms) < 2 or not settings.enabled or not sample_store._get_sample_path().exists():
+    if len(terms) < 2 or not settings.enabled:
         return matches
     days = settings.retention_days
-    with sample_store.open_samples() as store:
-        for snapshot in store.review_sources(days, reviewed_only=True):
-            try:
-                items = list(_daily(store, snapshot, days, None))
-            except (ValueError, LookupError, TypeError, OverflowError, RecursionError):
+    for snapshot in sample_store.observation_sources(days, reviewed_only=True):
+        if snapshot is None:
+            continue
+        try:
+            items = list(_daily(snapshot, days, None))
+        except (ValueError, LookupError, TypeError, OverflowError, RecursionError):
+            continue
+        for item in items:
+            if not isinstance(item, _Correction) or item.request == request or item.stage != stage:
                 continue
-            for item in items:
-                if (
-                    not isinstance(item, _Correction)
-                    or item.request == request
-                    or item.stage != stage
-                ):
-                    continue
-                common = len(item.terms & terms)
-                if common < 2:
-                    continue
-                if definitions and item.pattern and item.pattern.matches(subject, candidates):
-                    matches.add(f"{item.code}:{item.pattern.kind}")
-                elif 3 * common >= len(item.terms) + len(terms):
-                    matches.add(item.code)
+            common = len(item.terms & terms)
+            if common < 2:
+                continue
+            if definitions and item.pattern and item.pattern.matches(subject, candidates):
+                matches.add(f"{item.code}:{item.pattern.kind}")
+            elif 3 * common >= len(item.terms) + len(terms):
+                matches.add(item.code)
     return matches
 
 
@@ -444,20 +440,21 @@ def catalog() -> tuple[list[Entry], int]:
     settings = get_development_settings().capture
     enabled = settings.enabled and any(settings.stages.model_dump().values())
     daily: Counter[str] = Counter()
-    if enabled and sample_store._get_sample_path().exists():
-        with sample_store.open_samples() as store:
-            for snapshot in store.review_sources(settings.retention_days):
-                try:
-                    for item in list(_daily(store, snapshot, settings.retention_days, daily)):
-                        if item is None:
-                            skipped += 1
-                        elif isinstance(item, _Correction):
-                            entries.append(item.entry)
-                        else:
-                            entries.append(item)
-                except (ValueError, LookupError, TypeError, OverflowError, RecursionError):
-                    skipped += 1
     if enabled:
+        for snapshot in sample_store.observation_sources(settings.retention_days):
+            if snapshot is None:
+                skipped += 1
+                continue
+            try:
+                for item in list(_daily(snapshot, settings.retention_days, daily)):
+                    if item is None:
+                        skipped += 1
+                    elif isinstance(item, _Correction):
+                        entries.append(item.entry)
+                    else:
+                        entries.append(item)
+            except (ValueError, LookupError, TypeError, OverflowError, RecursionError):
+                skipped += 1
         experiments, invalid = procedures.evaluation_counts()
         skipped += invalid
         entries.extend(_procedures(daily, experiments))

@@ -13,7 +13,13 @@ from time import perf_counter
 from langchain_core.globals import get_debug, get_verbose
 from langsmith import tracing_context
 
-from backend.config import DevelopmentSettings, get_development_settings
+from backend.config import (
+    DevelopmentSettings,
+    DevelopmentSnapshot,
+    capture_development_snapshot,
+    get_development_settings,
+    use_development_snapshot,
+)
 from workbench.agents import ROLE_REGISTRY, Role
 from workbench.capture.session import CaptureSession, capture_request
 from workbench.context.context_session import (
@@ -23,7 +29,6 @@ from workbench.context.context_session import (
 )
 from workbench.context.context_store import ContextStore
 from workbench.context.project_context import ProjectContext
-from workbench.evaluation.gp_scope import bind_gp_request, gp_root
 from workbench.logger import (
     configure_llm_logging,
     is_current_request,
@@ -32,7 +37,13 @@ from workbench.logger import (
     request_context,
 )
 from workbench.logger.retrieval_metrics import measure_retrieval
-from workbench.models.agent_runtime import AgentModel, AgentProvider, agent_session
+from workbench.models.agent_runtime import (
+    AgentModel,
+    AgentProvider,
+    EvaluationPolicy,
+    agent_session,
+    bind_evaluation_request,
+)
 from workbench.models.codex_workspace import (
     CHILD_MARKER,
     current_evaluation,
@@ -47,8 +58,10 @@ from workbench.tools.tool_cache import tool_session
 from workbench.workflow.intent import RouteResult, get_router
 from workbench.workflow.intent.task_state import (
     ReceiptTrackingError,
+    StopReason,
     TaskCancelledError,
     TaskPersistenceError,
+    WorkspaceBusyError,
 )
 
 from .chat_request import ChatRequest
@@ -59,6 +72,7 @@ from .task_decisions import (
     DecisionDeniedError,
     TaskDecision,
     apply_task_decision,
+    check_execution_handoff,
     check_resume_config,
     is_initial_linked_planning,
     validate_linked_repair,
@@ -69,9 +83,11 @@ from .task_store import (
     TaskSession,
     get_development_task,
     list_development_task_ids,
+    lock_task_store,
     open_task_store,
     read_task_snapshot,
 )
+from .workspace_write import workspace_write
 
 __all__ = [
     "ChatRequest",
@@ -88,22 +104,20 @@ _lock = Lock()
 
 
 class _DevelopmentService:
-    def __init__(self, settings: DevelopmentSettings) -> None:
+    def __init__(self) -> None:
         # 执行可能有副作用，不能使用进程中其他模块配置的全局推理缓存。
-        self.router = get_router(AgentModel(settings=settings, cache=False))
-        self.models = {
-            role: AgentModel(settings=settings, role=role, cache=False) for role in ROLE_REGISTRY
-        }
+        self.router = get_router(AgentModel(cache=False))
+        self.models = {role: AgentModel(role=role, cache=False) for role in ROLE_REGISTRY}
 
 
 _service: _DevelopmentService | None = None
 
 
-def _get_service(settings: DevelopmentSettings) -> _DevelopmentService:
+def _get_service() -> _DevelopmentService:
     global _service
     with _lock:
         if _service is None:
-            _service = _DevelopmentService(settings)
+            _service = _DevelopmentService()
         return _service
 
 
@@ -118,6 +132,7 @@ def _dispatch_request(
     agent: AgentProvider = "codex",
     capture: CaptureSession | None = None,
     verify_frontend: bool = False,
+    trial: EvaluationPolicy | None = None,
 ) -> RouteResult:
     is_manual_resume = bool(session and session.task.revision and session.task.source == "manual")
     chat = text if isinstance(text, ChatRequest) and not is_manual_resume else None
@@ -139,12 +154,11 @@ def _dispatch_request(
         log_event("request.blocked", "开发入口未启用或拒绝递归调用", level=logging.WARNING)
         return RouteResult(status="unavailable", message="开发调用已关闭或禁止递归调用。")
     is_local = agent == "gemma"
-    is_gp = gp_root(request_id, agent) is not None
-    if is_gp and not (
+    if trial is not None and not (
         settings.standard_tools and settings.allow_writes and session and not session.task.revision
     ):
-        return RouteResult(status="unavailable", message="GP 需要新评测副本、标准工具及执行授权。")
-    if is_local and (chat or (in_evaluation() and not is_gp) or not settings.standard_tools):
+        return RouteResult(status="unavailable", message="评测执行需要新副本、标准工具及执行授权。")
+    if is_local and (chat or (in_evaluation() and trial is None) or not settings.standard_tools):
         return RouteResult(
             status="unavailable", message="本机 Gemma 仅支持启用标准工具的手动入口。"
         )
@@ -173,7 +187,7 @@ def _dispatch_request(
             message = "关联修复的原任务或案例无法再次核实，未启动角色。"
             log_event("request.repair.blocked", message, level=logging.WARNING)
             return RouteResult(status="unavailable", message=message)
-    service = _get_service(settings)
+    service = _get_service()
     if chat and store:
         messages = load_chat_history(
             store, chat, request_id, is_resume=bool(session and session.task.revision)
@@ -185,8 +199,7 @@ def _dispatch_request(
         if not current_text.strip() and session.task.clarifications:
             current_text = messages.pop().text
     can_execute = execute is True and settings.allow_writes
-    backend_settings = service.models[Role.BACKEND_DEVELOPER].settings
-    if capture and not is_gp and not is_local and is_request_tracked(request_id):
+    if capture and trial is None and not is_local and is_request_tracked(request_id):
         capture.begin(
             resume=bool(
                 session and session.task.revision and not is_initial_linked_planning(session.task)
@@ -198,49 +211,48 @@ def _dispatch_request(
     retrieval = settings.project_retrieval if is_request_tracked(request_id) else "rules"
     root = evaluation_root()
     evaluation = current_evaluation()
+    context = ProjectContext(root=root, workbench=True) if root else ProjectContext(workbench=True)
     execution_roles = None
-    if is_gp:
-        execution_roles = frozenset({Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER})
+    if trial is not None:
+        execution_roles = trial.roles
     elif is_local:
         execution_roles = frozenset({Role.TEST_ENGINEER})
     with (
         open_task_store() if session and can_execute else nullcontext(),
         tool_session() if settings.standard_tools else nullcontext(),
         retrieval_session(
-            current_text, "static" if is_local or is_gp else retrieval, settings.gemma_stages
+            current_text,
+            "static" if is_local or trial is not None else retrieval,
+            settings.gemma_stages,
         ),
         use_gemma_material(
             settings.standard_tools
             and retrieval == "gemma_code"
-            and not (is_local or is_gp)
+            and not (is_local or trial is not None)
             and (evaluation is None or evaluation.runtime_policy),
             settings.gemma_stages,
         ),
         measure_retrieval()
         if retrieval == "gemma_code"
         and settings.gemma_stages.has_retrieval
-        and not (is_local or is_gp or in_evaluation())
+        and not (is_local or in_evaluation())
         else nullcontext(),
     ):
         return service.router.route(
             current_text,
             history=messages,
-            context=ProjectContext(root=root, workbench=True)
-            if root
-            else ProjectContext(workbench=True),
+            context=context,
             role_models=service.models,
             allow_execution=can_execute,
             verify_frontend=verify_frontend,
-            managed_preflight=(
-                not is_local
-                and settings.standard_tools
-                and backend_settings.standard_tools
-                and backend_settings.allow_writes
-            ),
+            managed_preflight=(not is_local and settings.standard_tools and settings.allow_writes),
             execution_roles=execution_roles,
             plan_execution=chat is not None or is_manual_resume or in_evaluation(),
             prepare_only=prepare_only,
             recorder=session,
+            execution_guard=partial(workspace_write, context.root, request_id)
+            if can_execute
+            else None,
         )
 
 
@@ -269,12 +281,44 @@ def decide_development_task(
     session = apply_task_decision(task, decision)
     if decision.action != "confirm":
         return session.task, None
-    return session.task, partial(
-        _run_development,
-        task.request,
-        execute=decision.authorize_execution is True,
-        session=session,
-    )
+    return session.task, partial(_run_confirmed, session.request_id, session.task.revision)
+
+
+def _run_confirmed(request_id: str, accepted_revision: int) -> RouteResult:
+    """后台续接通过原任务版本领取，闭包只携带编号和接受版本。"""
+    session = None
+    try:
+        task = read_task_snapshot(request_id)
+        if task is None or task.revision != accepted_revision or task.state.status != "ready":
+            raise TaskConflictError("确认已领取、取消或过期")
+        session = TaskSession(task)
+        snapshot = capture_development_snapshot()
+        try:
+            execute = check_execution_handoff(task, snapshot.development)
+        except (TaskConflictError, DecisionDeniedError):
+            session.save(status="blocked")
+            raise
+        session.claim_execution(accepted_revision)
+    except (
+        TaskConflictError,
+        TaskPersistenceError,
+        DecisionDeniedError,
+        ValueError,
+        OSError,
+        sqlite3.Error,
+    ):
+        if session is not None and session.task.repair_origin is not None:
+            with request_context(request_id):
+                log_event(
+                    "request.repair.blocked", "关联修复的原任务或案例无法再次核实，未启动角色。"
+                )
+        return RouteResult(
+            status="unavailable",
+            message="原确认已领取、取消或无法核实，未启动角色。",
+            request_id=request_id,
+            monitor_url=get_monitor_url(request_id),
+        )
+    return _run_development(task.request, execute=execute, session=session, snapshot=snapshot)
 
 
 def resume_development(
@@ -291,6 +335,12 @@ def resume_development(
         task = read_task_snapshot(request_id)
         if task is None or task.is_evaluation:
             return RouteResult(status="unavailable", message="开发任务不存在。")
+        if (
+            task.state.status == "ready"
+            and task.execution_handoff is not None
+            and not task.execution_handoff.deferred
+        ):
+            raise TaskConflictError("该版本已有执行接手凭据")
         if task.source == "manual":
             if clarification is not None:
                 raise DecisionDeniedError("手动任务执行确认不能同时补充说明。")
@@ -302,6 +352,7 @@ def resume_development(
                     action="confirm", expected_revision=expected_revision, authorize_execution=True
                 ),
             )
+            return _run_confirmed(session.request_id, session.task.revision)
         else:
             check_resume_config(task, get_development_settings(), execute=True)
             session = TaskSession(task)
@@ -331,15 +382,60 @@ def _record_result(session: TaskSession, result: RouteResult) -> None:
     elif result.status == "error":
         if session.state.status != "unconfirmed" or not session.state.stop_reason:
             session.save(status="unconfirmed", question=None, stop_reason="unknown_result")
-    elif result.status == "routed" and result.intent == "execution":
-        session.save(status="completed")
-    else:
+    elif result.status != "routed" or result.intent != "execution":
         session.save(status="blocked")
 
 
 def _report_context_failure() -> str:
     log_event("request.failed", "开发会话读写失败", level=logging.ERROR, exc_info=True)
     return "会话上下文读写失败。请核查原文、工作区和已存回执，勿自动重试。"
+
+
+def _mark_completion_failed(session: TaskSession | None, reason: StopReason) -> None:
+    if session is None or not session.task.revision:
+        return
+    try:
+        task = read_task_snapshot(session.request_id)
+        if task is not None:
+            session.task = task
+            if task.state.status in ("ready", "unconfirmed"):
+                session.save(status="unconfirmed", stop_reason=reason)
+    except (TaskPersistenceError, ValueError, OSError, sqlite3.Error):
+        log_event("request.failed", "执行收尾后任务状态保存失败", level=logging.ERROR)
+
+
+class _CompletionTrackingError(RuntimeError):
+    """成功结束事件未签收，事务应回滚。"""
+
+
+def _finish_execution(
+    session: TaskSession | None,
+    store: ContextStore | None,
+    request_id: str,
+    result: RouteResult,
+    started: float,
+) -> None:
+    def checkpoint() -> None:
+        if session and session.task.revision:
+            session.save(status="completed")
+        _log_request_end(result, "routed", started)
+        if not is_request_tracked(request_id):
+            raise _CompletionTrackingError("未确认成功结束事件")
+
+    original = session.task if session is not None else None
+    try:
+        if store:
+            save_chat_reply(store, request_id, result.message, before_commit=checkpoint)
+        elif session and session.task.revision:
+            with lock_task_store() as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                checkpoint()
+        else:
+            checkpoint()
+    except Exception:
+        if session is not None and original is not None:
+            session.task = original
+        raise
 
 
 def _log_request_end(
@@ -362,10 +458,13 @@ def _run_development(
     session: TaskSession | None = None,
     agent: AgentProvider | None = None,
     test_targets: tuple[str, ...] = (),
+    snapshot: DevelopmentSnapshot | None = None,
 ) -> RouteResult:
     started = perf_counter()
     try:
-        settings = get_development_settings()
+        if snapshot is None:
+            snapshot = capture_development_snapshot()
+        settings = snapshot.development
         configure_llm_logging(settings.logging)
     except (OSError, ValueError):
         with request_context(session.request_id if session else None) as request_id:
@@ -384,7 +483,7 @@ def _run_development(
         _run_request,
         text,
         started=started,
-        settings=settings,
+        snapshot=snapshot,
         execute=execute,
         verify_frontend=verify_frontend,
         session=session,
@@ -401,7 +500,7 @@ def _run_request(
     text: str | ChatRequest,
     *,
     started: float,
-    settings: DevelopmentSettings,
+    snapshot: DevelopmentSnapshot,
     execute: bool,
     verify_frontend: bool,
     session: TaskSession | None,
@@ -409,7 +508,9 @@ def _run_request(
     test_targets: tuple[str, ...],
 ) -> RouteResult:
     original_id = session.request_id if session else None
+    settings = snapshot.development
     with (
+        use_development_snapshot(snapshot),
         request_context(original_id) as request_id,
         tracing_context(enabled=False),
         capture_request(
@@ -430,7 +531,7 @@ def _run_request(
         result: RouteResult | None = None
         store: ContextStore | None = None
         try:
-            is_gp = bind_gp_request(text, request_id, agent, execute=execute)
+            trial = bind_evaluation_request(text, request_id, agent, execute)
             if agent not in ("gemma", "codex"):
                 result = RouteResult(status="unavailable", message="不支持的 Agent。")
             elif verify_frontend is not False and not (
@@ -441,7 +542,7 @@ def _run_request(
                 and settings.allow_writes
                 and session is None
                 and not in_evaluation()
-                and not is_gp
+                and trial is None
                 and not test_targets
             ):
                 result = RouteResult(
@@ -450,7 +551,7 @@ def _run_request(
                 )
             elif (
                 type(test_targets) is not tuple
-                or bool(test_targets) != (agent == "gemma" and execute is True and not is_gp)
+                or bool(test_targets) != (agent == "gemma" and execute is True and trial is None)
                 or len(test_targets) > 8
                 or any(type(item) is not str or not is_test_target(item) for item in test_targets)
                 or len(set(test_targets)) != len(test_targets)
@@ -468,7 +569,7 @@ def _run_request(
                         text = text.model_copy(update={"session_id": None})
                 if (
                     session is None
-                    and (agent == "codex" or is_gp)
+                    and (agent == "codex" or trial is not None)
                     and (isinstance(text, ChatRequest) or execute is True)
                 ):
                     request = text if isinstance(text, ChatRequest) else ChatRequest(text=text)
@@ -480,7 +581,7 @@ def _run_request(
                             is_evaluation=in_evaluation(),
                         )
                     )
-                with agent_session(agent, request_id, test_targets):
+                with agent_session(agent, request_id, test_targets, settings, trial):
                     result = _dispatch_request(
                         text,
                         request_id,
@@ -491,6 +592,7 @@ def _run_request(
                         store=store,
                         agent=agent,
                         capture=capture,
+                        trial=trial,
                     )
                 if session:
                     _record_result(session, result)
@@ -503,6 +605,20 @@ def _run_request(
                         )
                 if store and result.status == "routed" and result.intent != "execution":
                     save_chat_reply(store, request_id, result.message)
+        except WorkspaceBusyError:
+            try:
+                if session:
+                    session.defer_execution()
+            except (TaskConflictError, OSError, sqlite3.Error, ValueError):
+                log_event("request.failed", "工作区占用状态保存失败", level=logging.ERROR)
+            log_event(
+                "request.blocked", "工作区已有受管操作，未启动执行角色", level=logging.WARNING
+            )
+            result = RouteResult(
+                status="unavailable",
+                intent="execution",
+                message="工作区已有受管操作或待核实占用，未启动执行角色。",
+            )
         except TaskCancelledError:
             result = RouteResult(
                 status="unavailable", message="已取消后续步骤，已执行的操作和回执保留，请核查。"
@@ -536,9 +652,10 @@ def _run_request(
             )
             if has_execution_reply and not is_request_tracked(request_id):
                 status = "error"
-            _log_request_end(
-                result, status, started, is_paused=session is not None and status == "clarify"
-            )
+            if not has_execution_reply or status != "routed":
+                _log_request_end(
+                    result, status, started, is_paused=session is not None and status == "clarify"
+                )
         message = result.message
         if execute is True and status == "routed" and not has_execution_reply:
             message = f"本次只获得了只读答复，未执行工作区操作。\n{message}"
@@ -548,26 +665,28 @@ def _run_request(
             if has_execution_reply:
                 warning += "执行结果待核实，勿自动重试。"
                 status = "error"
-                if session and session.state.status == "completed":
-                    try:
-                        session.save(status="unconfirmed", stop_reason="monitor_interrupted")
-                    except TaskPersistenceError:
-                        log_event(
-                            "request.failed",
-                            "监测中断后任务状态保存失败",
-                            level=logging.ERROR,
-                            exc_info=True,
-                        )
-                        warning += "无法确认任务库状态。"
+                _mark_completion_failed(session, "monitor_interrupted")
             message = f"{warning}\n{message}"
-        elif store and has_execution_reply and status == "routed":
-            # 结束事件确认前只保留任务回执，避免并发会话提前读到待核实的执行答复。
+        elif has_execution_reply and status == "routed":
             try:
-                save_chat_reply(store, request_id, result.message)
+                _finish_execution(session, store, request_id, result, started)
+            except _CompletionTrackingError:
+                status = "error"
+                message = f"本次监测记录可能缺失。执行结果待核实，勿自动重试。\n{message}"
+                _mark_completion_failed(session, "monitor_interrupted")
+            except TaskCancelledError:
+                status = "unavailable"
+                message = "已取消后续步骤，已执行的操作和回执保留，请核查。"
+                _mark_completion_failed(session, "unknown_result")
+                _log_request_end(result, status, started)
             except ContextPersistenceError:
                 status = "error"
                 message = f"{_report_context_failure()}\n{message}"
-                # 监测台取最后一条结束状态。仅更正结果，不重试答复写入或执行。
+                _mark_completion_failed(session, "unknown_result")
+                _log_request_end(result, status, started)
+            except (OSError, TaskPersistenceError, sqlite3.Error):
+                status = "error"
+                message = f"任务完成状态待核实。请核查原任务，勿自动重试。\n{message}"
                 _log_request_end(result, status, started)
         if capture:
             capture.finalize(status, session.state if session else None, start)

@@ -8,6 +8,7 @@ export async function request<T>(
   path: string, validate: (data: unknown, status: number) => data is T, signal: AbortSignal, body?: unknown,
   unavailable = body === undefined ? '读取失败，请检查本机服务。' : '操作结果未知，请刷新核对后再操作。',
   rejected?: (status: number) => Error,
+  accept?: string,
 ): Promise<T> {
   const write = body !== undefined
   let response: Response
@@ -15,7 +16,10 @@ export async function request<T>(
   try {
     response = await fetch(path, {
       signal, mode: 'same-origin', cache: 'no-store', redirect: 'error', method: write ? 'POST' : 'GET',
-      ...write && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+      ...write && { body: JSON.stringify(body) },
+      ...((write || accept) && {
+        headers: { ...write && { 'Content-Type': 'application/json' }, ...accept && { Accept: accept } },
+      }),
     })
     if (response.ok || !rejected) data = await response.json()
   } catch {

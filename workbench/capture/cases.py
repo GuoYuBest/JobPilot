@@ -18,7 +18,7 @@ from .candidate_sources import _row
 from .candidates import CandidateId, CandidateNotFoundError, InvalidReviewError, _reviews
 from .case_events import Incident, Row, collect_events, draft_failure, repair_assessment
 from .desktop_source import DesktopError, _Hash, _Input, check_text
-from .sample_store import ReviewSource, SampleStore, open_samples
+from .sample_store import ReviewSource, observation_sources, open_samples
 
 type _Line = Annotated[
     str, StringConstraints(strip_whitespace=True, max_length=500), AfterValidator(check_text)
@@ -117,6 +117,7 @@ def _eligible(review: Review) -> bool:
 @dataclass
 class _Case:
     snapshot: ReviewSource
+    archive: str | None
     reviews: dict[str, Review]
     events: list[Incident]
     basis: str
@@ -143,7 +144,7 @@ class _Case:
                 raise ValueError("需要本请求已核验的纠正答复")
             self.reviews[key].messages()
 
-    def apply(self, store: SampleStore, days: int, action: Action) -> None:
+    def apply(self, days: int, action: Action) -> None:
         if (
             action.version != self.version
             or (isinstance(action, _Approve) and self.status != "review")
@@ -163,10 +164,11 @@ class _Case:
             raise InvalidReviewError from exc
         raw = saved.model_dump_json()
         try:
-            store.save_case(self.snapshot, days, archive=self.snapshot.archive, review=raw)
+            with open_samples() as store:
+                store.save_case(self.snapshot, days, archive=self.archive, review=raw)
         except ValueError as exc:
             raise ReviewConflictError from exc
-        self.snapshot = replace(self.snapshot, case_review=raw)
+        self.snapshot = replace(self.snapshot, archive=self.archive, case_review=raw)
         self.saved = saved
         self.events = [e for e in self.events if e.event != "case.stale"]
 
@@ -241,7 +243,7 @@ class _Case:
         )
 
 
-def _load_case(store: SampleStore, snapshot: ReviewSource, days: int) -> _Case | None:
+def _load_case(snapshot: ReviewSource) -> _Case | None:
     meta = _row(snapshot.runs[0].metadata)
     if meta["version"] == 1:
         return None
@@ -249,7 +251,7 @@ def _load_case(store: SampleStore, snapshot: ReviewSource, days: int) -> _Case |
         if meta.get(key) is not None and not re.fullmatch(pattern, meta[key]):
             raise ValueError("来源版本无效")
     reviews = {review.item.key: review for review in _reviews(snapshot)}
-    snapshot, events = collect_events(store, snapshot, list(reviews.values()), days)
+    archive, events = collect_events(snapshot, list(reviews.values()))
     if not events:
         return None
     basis = _digest(
@@ -259,7 +261,7 @@ def _load_case(store: SampleStore, snapshot: ReviewSource, days: int) -> _Case |
             [asdict(e) for e in events],
         )
     )
-    case = _Case(snapshot, reviews, events, basis, None)
+    case = _Case(snapshot, archive, reviews, events, basis, None)
     if snapshot.case_review:
         saved = _Decision.model_validate(parse_unique_json(snapshot.case_review))
         if saved.basis == basis:
@@ -284,28 +286,28 @@ def list_cases(*, include_events: bool = False) -> Row:
     days = get_development_settings().capture.retention_days
     items = []
     invalid = 0
-    with open_samples() as store:
-        for snapshot in store.review_sources(days):
-            try:
-                if case := _load_case(store, snapshot, days):
-                    row = case.render(detail=False)
-                    if include_events:
-                        row["events"] = [asdict(event) for event in case.events]
-                        if row["origin"] == "desktop":
-                            row["categories"] = sorted(
-                                {
-                                    key
-                                    for run in snapshot.runs
-                                    for key in desktop_categories(
-                                        _row(run.metadata), _row(run.outcome or "{}")
-                                    )
-                                }
-                            )
-                    items.append(row)
-            except ReviewConflictError:
-                raise
-            except (ValueError, TypeError, LookupError, RecursionError, OverflowError):
-                invalid += 1
+    for snapshot in observation_sources(days):
+        if snapshot is None:
+            invalid += 1
+            continue
+        try:
+            if case := _load_case(snapshot):
+                row = case.render(detail=False)
+                if include_events:
+                    row["events"] = [asdict(event) for event in case.events]
+                    if row["origin"] == "desktop":
+                        row["categories"] = sorted(
+                            {
+                                key
+                                for run in snapshot.runs
+                                for key in desktop_categories(
+                                    _row(run.metadata), _row(run.outcome or "{}")
+                                )
+                            }
+                        )
+                items.append(row)
+        except (ValueError, TypeError, LookupError, RecursionError, OverflowError):
+            invalid += 1
     items.sort(key=lambda row: row["time"], reverse=True)
     return {"items": items, "invalid": invalid}
 
@@ -313,13 +315,12 @@ def list_cases(*, include_events: bool = False) -> Row:
 def process_case(body: CaseDetail | CaseAction) -> Row:
     days = get_development_settings().capture.retention_days
     command = body.root if isinstance(body, CaseAction) else body
-    with open_samples() as store:
-        for snapshot in store.review_sources(days, command.id):
-            if snapshot.runs[0].run != command.id:
-                break
-            case = _load_case(store, snapshot, days)
-            if case:
-                if isinstance(body, CaseAction):
-                    case.apply(store, days, body.root)
-                return case.render(detail=True)
+    for snapshot in observation_sources(days, run=command.id):
+        if snapshot is None:
+            raise ValueError("案例来源损坏")
+        if snapshot.runs[0].run != command.id or not (case := _load_case(snapshot)):
+            break
+        if isinstance(body, CaseAction):
+            case.apply(days, body.root)
+        return case.render(detail=True)
     raise CandidateNotFoundError

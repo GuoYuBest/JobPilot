@@ -111,6 +111,10 @@ class MonitoringInterruptedError(OSError):
     """执行通道中断，不能确认当前步骤或继续调用。"""
 
 
+class WorkspaceBusyError(RuntimeError):
+    """该工作区已有执行占用，本次未启动写入或验证。"""
+
+
 class ModelInputError(RuntimeError):
     """发送前拒绝目标输入。只允许宿主提供可展示的固定说明，不含模型或异常原文。"""
 

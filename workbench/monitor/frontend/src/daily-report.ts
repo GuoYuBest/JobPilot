@@ -49,20 +49,46 @@ export type DesktopTask = {
   delivery: DesktopDelivery | null
 }
 
-type DesktopReport = {
-  items: DesktopDelivery[]
-  tasks?: DesktopTask[]
+type DesktopStatus = {
   skipped: number
   unavailable: boolean
 }
 
-export type DailyReport = {
-  items: DailyTask[]
+type DesktopReport = DesktopStatus & {
+  items: DesktopDelivery[]
+  tasks?: DesktopTask[]
+}
+
+type DailyStatus = {
   skipped: number
   legacy_missing_dispatch?: number
   log_incomplete: boolean
+}
+
+export type DailyReport = DailyStatus & {
+  items: DailyTask[]
   desktop?: DesktopReport
 }
+
+type ActivityStatus = keyof typeof taskStatuses | 'confirmed' | 'desktop-started' | 'desktop-delivered'
+type ActivityFields = {
+  id: string
+  status: ActivityStatus
+  summary: string | null
+  started_at: string | null
+  elapsed_ms: number | null
+  commit_id: string | null
+  usage: DailyUsage | null
+}
+export type DailyActivity = ActivityFields & (
+  { source: 'workbench'; record: DailyTask } |
+  { source: 'desktop'; record: DesktopTask | DesktopDelivery }
+)
+type DailyActivityReport = DailyStatus & {
+  activity: DailyActivity[]
+  desktop?: DesktopStatus
+}
+const dailyActivityType = 'application/vnd.jobpilot.daily+json'
 
 const isTimestamp = (value: unknown): value is string =>
   typeof value === 'string' && caseDate(value) && /(Z|[+-]\d\d:\d\d)$/.test(value)
@@ -140,6 +166,89 @@ export function isDailyReport(data: unknown, status = 200): data is DailyReport 
   return true
 }
 
-export function readDaily(signal: AbortSignal): Promise<DailyReport> {
-  return request('/api/daily', isDailyReport, signal)
+function workbenchActivity(record: DailyTask): DailyActivity {
+  return {
+    source: 'workbench', id: record.request_id, record,
+    status: record.evidence === 'confirmed' ? 'confirmed' : record.status,
+    summary: record.summary, started_at: record.usage?.started ?? null,
+    elapsed_ms: record.usage?.elapsed_ms ?? null, commit_id: record.commit_id, usage: record.usage,
+  }
+}
+
+function desktopActivity(record: DesktopTask | DesktopDelivery): DailyActivity {
+  if ('task_id' in record) {
+    return {
+      source: 'desktop', id: record.task_id, record,
+      status: record.status === 'started' ? 'desktop-started'
+        : record.status === 'completed' ? 'desktop-delivered' : record.status,
+      summary: record.summary, started_at: record.started_at,
+      elapsed_ms: record.elapsed_ms, commit_id: record.delivery?.commit_id ?? null, usage: null,
+    }
+  }
+  return {
+    source: 'desktop', id: record.commit_id, record, status: 'desktop-delivered',
+    summary: record.summary, started_at: null, elapsed_ms: null, commit_id: record.commit_id, usage: null,
+  }
+}
+
+function isDailyActivity(value: unknown): value is DailyActivity {
+  if (!isObject(value) || Object.keys(value).length !== 9) return false
+  const record = value.record
+  const usage = value.usage
+  const expected = value.source === 'workbench' && isDailyTask(record) ? workbenchActivity(record)
+    : value.source === 'desktop' && (isDesktopTask(record) || isDesktopDelivery(record))
+      ? desktopActivity(record) : undefined
+  return !!expected && value.id === expected.id && value.status === expected.status
+    && value.summary === expected.summary && value.started_at === expected.started_at
+    && value.elapsed_ms === expected.elapsed_ms && value.commit_id === expected.commit_id
+    && (expected.usage === null ? usage === null
+      : isUsage(usage) && Object.entries(expected.usage).every(([key, metric]) =>
+        usage[key as keyof DailyUsage] === metric))
+}
+
+export function activityKey(item: DailyActivity) {
+  if (item.source === 'workbench') return item.id
+  return 'task_id' in item.record ? 'desktop-task:' + item.id : 'desktop:' + item.id
+}
+
+function isDailyActivityReport(data: unknown, status: number): data is DailyActivityReport {
+  if (status !== 200 || !isObject(data) || !Array.isArray(data.activity)
+    || !data.activity.every(isDailyActivity) || !count(data.skipped)
+    || typeof data.log_incomplete !== 'boolean') return false
+  const hasDesktop = Object.hasOwn(data, 'desktop')
+  const hasLegacy = Object.hasOwn(data, 'legacy_missing_dispatch')
+  if (Object.keys(data).length !== 3 + Number(hasDesktop) + Number(hasLegacy)
+    || (hasDesktop && (!isObject(data.desktop) || Object.keys(data.desktop).length !== 2
+      || !count(data.desktop.skipped) || typeof data.desktop.unavailable !== 'boolean'))
+    || (hasLegacy && (!isTaskId(data.legacy_missing_dispatch) || data.legacy_missing_dispatch > data.skipped))) return false
+  return new Set(data.activity.map(activityKey)).size === data.activity.length
+}
+
+function isDailyResponse(value: unknown, status: number): value is DailyReport | DailyActivityReport {
+  return isDailyActivityReport(value, status) || isDailyReport(value, status)
+}
+
+function activityTime(item: DailyActivity) {
+  const timestamp = 'recorded_at' in item.record ? item.record.recorded_at : item.started_at
+  return timestamp ? Date.parse(timestamp) : -Infinity
+}
+
+export function newestActivity(items: DailyActivity[]) {
+  const first = items[0]
+  if (!first || first.source === 'workbench') return first
+  const workbench = items.find(item => item.source === 'workbench')
+  return workbench && activityTime(workbench) > activityTime(first) ? workbench : first
+}
+
+export async function readDaily(signal: AbortSignal): Promise<DailyActivityReport> {
+  const report = await request('/api/daily', isDailyResponse, signal, undefined, undefined, undefined, dailyActivityType)
+  if ('activity' in report) return report
+  // 旧服务不识别 Accept。沿用原记录与时间口径，仍从同一次响应读取。
+  const { items, desktop, ...status } = report
+  const desktopActivityRows = [
+    ...(desktop?.tasks ?? []).map(desktopActivity),
+    ...(desktop?.items ?? []).map(desktopActivity),
+  ]
+  desktopActivityRows.sort((a, b) => activityTime(b) - activityTime(a))
+  return { ...status, activity: [...desktopActivityRows, ...items.map(workbenchActivity)], desktop }
 }

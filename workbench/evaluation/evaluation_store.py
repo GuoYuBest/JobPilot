@@ -12,7 +12,9 @@ from typing import Literal, Self
 from pydantic import AwareDatetime, Field, StrictBool, model_validator
 
 from workbench.monitor.backend.event_feed import iter_history
+from workbench.monitor.backend.monitor_events import MonitorEvent
 from workbench.workflow.delivery import delivery_gap
+from workbench.workflow.delivery_monitor import DeliveryMonitor
 from workbench.workflow.task_store import (
     TASK_ID_PATTERN,
     get_development_task,
@@ -147,7 +149,19 @@ def save_langsmith_run(directory: Path, result: LangSmithRun) -> None:
         )
 
 
-def _attach_delivery(rows: list[RequestScore]) -> None:
+def _delivery_history(
+    directory: Path, monitors: dict[str, DeliveryMonitor]
+) -> Iterator[MonitorEvent | None]:
+    for event in iter_history(directory):
+        if event is not None and event.request_id != "-":
+            monitor = monitors.get(event.request_id)
+            if monitor is None:
+                monitor = monitors[event.request_id] = DeliveryMonitor()
+            monitor.add(event)
+        yield event
+
+
+def _attach_delivery(rows: list[RequestScore], monitors: dict[str, DeliveryMonitor]) -> None:
     """仅关联本项目原任务，评测库不复制回执或保存可能过期的交付结论。"""
     candidates = [r for r in rows if r.intent == "execution" and r.developer]
     if not candidates:
@@ -164,13 +178,10 @@ def _attach_delivery(rows: list[RequestScore]) -> None:
                     task = get_development_task(row.request_id)
                 except ValueError:
                     continue
-                if not task:
+                if not task or task.is_evaluation:
                     row.delivery = DeliveryEvidence(status="missing")
                     continue
-                gap = delivery_gap(task.state)
-                if gap or row.outcome != "verified":
-                    row.delivery = DeliveryEvidence(status=gap or "log", revision=task.revision)
-                elif receipt := task.delivery:
+                if receipt := task.delivery:
                     row.delivery = DeliveryEvidence(
                         status="confirmed",
                         revision=task.revision,
@@ -178,7 +189,13 @@ def _attach_delivery(rows: list[RequestScore]) -> None:
                         confirmed_at=receipt.confirmed_at,
                     )
                 else:
-                    row.delivery = DeliveryEvidence(status="pending", revision=task.revision)
+                    gap = delivery_gap(task.state)
+                    monitor = monitors.get(task.request_id)
+                    row.delivery = DeliveryEvidence(
+                        status=gap
+                        or ("pending" if monitor and monitor.matches(task.state) else "log"),
+                        revision=task.revision,
+                    )
     except (OSError, sqlite3.Error):
         # 任务库故障不应抹去可读取的历史，受影响的请求保持不可核实。
         return
@@ -187,7 +204,11 @@ def _attach_delivery(rows: list[RequestScore]) -> None:
 def evaluate_history(directory: Path, *, include_tasks: bool = False) -> EvaluationReport:
     """刷新时重算仍有起点的请求。过期归档不删除历史，短片段不能回退已有进度。"""
     with _LOCK:
-        scores, skipped, fragments = measure(iter_history(directory))
+        monitors: dict[str, DeliveryMonitor] = {}
+        events = (
+            _delivery_history(directory, monitors) if include_tasks else iter_history(directory)
+        )
+        scores, skipped, fragments = measure(events)
         with _store(directory) as db:
             db.executemany(
                 """INSERT INTO measurements VALUES(?,?,?,?)
@@ -220,7 +241,7 @@ def evaluate_history(directory: Path, *, include_tasks: bool = False) -> Evaluat
                 )
             ]
         if include_tasks:
-            _attach_delivery(rows)
+            _attach_delivery(rows, monitors)
         return EvaluationReport(
             refreshed=datetime.now(UTC),
             skipped=skipped,

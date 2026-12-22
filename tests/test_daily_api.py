@@ -3,7 +3,7 @@
 import hashlib
 import json
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
@@ -23,7 +23,10 @@ from test_evaluation import _event
 
 from workbench.agents import Role
 from workbench.agents.role_agents import RolePhase
+from workbench.monitor.backend.daily_api import DAILY_ACTIVITY_TYPE
 from workbench.monitor.backend.monitor_api import create_app
+from workbench.monitor.backend.monitor_events import MonitorEvent
+from workbench.monitor.backend.task_api import recent_task_call
 from workbench.tools.execution_evidence import VerificationEvidence
 from workbench.workflow.chat_request import ChatRequest
 from workbench.workflow.delivery import DeliveryReceipt
@@ -99,6 +102,12 @@ def test_read_scope_no_side_effects(
 ) -> None:
     assert client.get(_PATH).json() == {"items": [], "skipped": 0, "log_incomplete": False}
     assert not (tmp_path / "db").exists()
+    assert client.get(_PATH, headers={"accept": DAILY_ACTIVITY_TYPE}).json() == {
+        "activity": [],
+        "skipped": 0,
+        "log_incomplete": False,
+    }
+    assert not (tmp_path / "db").exists()
     assert client.get(_PATH, headers={"sec-fetch-site": "none"}).status_code == 403
     assert client.get(_PATH, headers={"origin": "https://example.org"}).status_code == 403
     assert client.get(_PATH + "?limit=1").status_code == 400
@@ -111,6 +120,36 @@ def test_read_scope_no_side_effects(
     with TestClient(create_app(tmp_path), base_url=_ORIGIN, headers=_HEADERS) as isolated:
         assert isolated.get(_PATH).status_code == 503
     deny.assert_not_called()
+
+
+def test_daily_activity_keeps_same_id_separate_and_usage_unknown(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request_id = _insert(_stopped(summary="工作台任务"))
+    _insert(_stopped(), evaluation=True)
+    desktop = DesktopTask(
+        task_id=request_id,
+        summary="桌面任务",
+        status="started",
+        started_at=datetime.now(UTC),
+        finished_at=None,
+        elapsed_ms=None,
+        delivery=None,
+    )
+    monkeypatch.setattr(
+        "workbench.monitor.backend.daily_api.read_desktop_activity", lambda: ([], [desktop], 0)
+    )
+    before = (tmp_path / "db").read_bytes()
+    response = client.get(_PATH, headers={"accept": DAILY_ACTIVITY_TYPE})
+    assert response.status_code == 200 and response.headers["vary"] == "Accept"
+    rows = response.json()["activity"]
+    assert [(row["source"], row["id"], row["status"]) for row in rows] == [
+        ("desktop", request_id, "desktop-started"),
+        ("workbench", request_id, "unconfirmed"),
+    ]
+    assert all(row["usage"] is None and row["commit_id"] is None for row in rows)
+    assert rows[0]["record"]["task_id"] == rows[1]["record"]["request_id"] == request_id
+    assert (tmp_path / "db").read_bytes() == before
 
 
 def test_history_filter_privacy_and_bad_rows(client: TestClient, tmp_path: Path) -> None:
@@ -211,6 +250,60 @@ def _backend_state(plan: str) -> TaskState:
         breakdown=TaskBreakdown.model_validate_json(plan),
         dispatch_runs=(),
     )
+
+
+def test_current_task_activity_requires_fresh_unsaved_call_with_boundary(
+    client: TestClient, tmp_path: Path
+) -> None:
+    state = _backend_state(_development_plan(_BACKEND_TASK)).model_copy(
+        update={"status": "unconfirmed"}
+    )
+    request_id = _insert(state)
+    saved, *_ = read_task_snapshots()
+    assert saved
+    call_id = uuid4().hex
+    now = datetime.now(UTC)
+    start = _event(
+        "request.started", request_id, timestamp=(now - timedelta(seconds=2)).isoformat()
+    )
+    call = _event(
+        "agent.started",
+        request_id,
+        role=Role.BACKEND_DEVELOPER,
+        agent_call_id=call_id,
+        timestamp=(now - timedelta(seconds=1)).isoformat(),
+    )
+    events = tuple(MonitorEvent.model_validate_json(row) for row in (start, call))
+    path = tmp_path / "llm.jsonl"
+    path.write_text(start + call, encoding="utf-8")
+    task_path = f"/api/tasks/{request_id}"
+    assert recent_task_call(saved, events[1:], now) is None
+    assert recent_task_call(saved, (*events, events[1]), now) is None
+    alert = events[1].model_copy(
+        update={"event": "execution.silent", "timestamp": now + timedelta(minutes=5)}
+    )
+    assert recent_task_call(saved, (*events, alert), alert.timestamp) is None
+    # 监测宿主重建后仍能看到近期日志，该线索没有证明原执行进程的存活。
+    with TestClient(create_app(), base_url=_ORIGIN, headers=_HEADERS) as restarted:
+        view = restarted.get(task_path).json()
+        assert view["status"] == "unconfirmed" and view["recent_call"] == call_id
+        history = restarted.get(
+            "/api/tasks/summaries", headers={"accept": "application/vnd.jobpilot.task-history+json"}
+        )
+        assert history.status_code == 200
+        assert history.json()["states"][request_id] == {
+            "revision": 2,
+            "status": "unconfirmed",
+            "delivered": False,
+        }
+    path.write_text(
+        start
+        + call
+        + _event("request.finished", request_id, status="routed", timestamp=now.isoformat()),
+        encoding="utf-8",
+    )
+    result = client.get(task_path).json()
+    assert result["status"] == "unconfirmed" and result["recent_call"] is None
 
 
 def _run(role: Role, phase: RolePhase, number: int, proof: VerificationEvidence) -> DispatchRun:

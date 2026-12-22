@@ -12,10 +12,13 @@ import {
 import { StatusIcon } from './FlowPanel'
 import { duration, entryName, matchesRequest, resultTitle, stateText, title } from './labels'
 import type { HistoryEntry } from './request-link'
-import type { Trace } from './trace'
+import { taskStatuses, type TaskHistoryStatus } from './task-api'
+import type { State, Trace } from './trace'
 
 type Props = {
   traces: HistoryEntry[]
+  taskIds?: ReadonlySet<string>
+  taskStates?: ReadonlyMap<string, TaskHistoryStatus>
   count: number
   truncated: boolean
   current?: string
@@ -24,7 +27,15 @@ type Props = {
   close: () => void
 }
 
-export function History({ traces, count, truncated, current, pinned, select, close }: Props) {
+function taskState(record?: TaskHistoryStatus): { state: State; label: string } {
+  const status = record?.status
+  const state = status === 'completed' ? 'success' : status === 'failed' ? 'failed'
+    : status && ['blocked', 'waiting_confirmation', 'cancel_requested', 'cancelled'].includes(status) ? 'blocked'
+    : 'unknown'
+  return { state, label: record?.delivered ? '已核验交付' : status ? taskStatuses[status] : '原任务状态待核实' }
+}
+
+export function History({ traces, taskIds, taskStates, count, truncated, current, pinned, select, close }: Props) {
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('')
   const selected = useRef<HTMLButtonElement>(null)
@@ -32,15 +43,20 @@ export function History({ traces, count, truncated, current, pinned, select, clo
     selected.current?.scrollIntoView({ block: 'nearest' })
   }, [current, pinned])
   const search = query.trim().toLowerCase().replace(/^#/, '')
+  function persisted(id: string) {
+    const status = taskStates?.get(id)
+    return status || taskIds?.has(id) ? taskState(status) : undefined
+  }
   const matches = traces.filter((t) => {
-    if (!('events' in t)) return !status &&
+    const known = persisted(t.id)
+    if (!('events' in t)) return (!status || known?.state === status) &&
       ('已保存任务 ' + t.id + ' ' + (t.originalSummary ?? '')).toLowerCase().includes(search)
     return (
       matchesRequest(t, search) &&
       (!status ||
         (status === 'errors'
           ? t.events.some((e) => ['ERROR', 'CRITICAL'].includes(e.level))
-          : t.state === status))
+          : (known?.state ?? t.state) === status))
     )
   })
   function clear() {
@@ -104,6 +120,7 @@ export function History({ traces, count, truncated, current, pinned, select, clo
       <div className="history-list" key={query + status}>
         {matches.map((trace, i) => {
           const previous = matches[i - 1]
+          const known = persisted(trace.id)
           if (!('events' in trace)) {
             return (
               <div key={trace.id}>
@@ -113,11 +130,11 @@ export function History({ traces, count, truncated, current, pinned, select, clo
                   ref={trace.id === current ? selected : undefined}
                   aria-current={trace.id === current}
                   onClick={() => select(trace.id)}
-                  title={[trace.originalSummary, trace.id].filter(Boolean).join(' · ')}
+                  title={[trace.originalSummary, trace.id, known?.label].filter(Boolean).join(' · ')}
                 >
-                  <FileText size={16} />
+                  {known ? <StatusIcon state={known.state} label={known.label} /> : <FileText size={16} />}
                   <strong>{trace.originalSummary ?? '已保存任务'}</strong>
-                  <small>#{trace.id.slice(0, 8)}</small>
+                  <small>#{trace.id.slice(0, 8)}{known && ' · ' + known.label}</small>
                 </button>
               </div>
             )
@@ -135,15 +152,15 @@ export function History({ traces, count, truncated, current, pinned, select, clo
                 ref={trace.id === current ? selected : undefined}
                 aria-current={trace.id === current}
                 onClick={() => select(trace.id)}
-                title={[title(trace), trace.id, resultTitle(trace), entryName(trace.entry)].join(' · ')}
+                title={[title(trace), trace.id, known?.label ?? resultTitle(trace), entryName(trace.entry)].join(' · ')}
               >
-                <StatusIcon state={trace.state} />
+                <StatusIcon state={known?.state ?? trace.state} label={known?.label} />
                 <strong>{title(trace)}</strong>
                 <time>{trace.startedAt.slice(11, 19)}</time>
                 <small>
                   {EntryIcon && <EntryIcon aria-label={entryName(trace.entry)} size={14} />}#
                   {trace.id.slice(0, 8)} <span>·</span>{' '}
-                  {trace.status === 'waiting_confirmation' || trace.status === 'cancel_requested'
+                  {known ? known.label : trace.status === 'waiting_confirmation' || trace.status === 'cancel_requested'
                     ? resultTitle(trace)
                     : duration(trace.elapsedMs)}
                 </small>

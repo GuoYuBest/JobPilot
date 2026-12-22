@@ -90,6 +90,43 @@ async function openTask(t: TestContext, view: TaskView, readStatus = 200, header
   return { ...ui, api, posts, reads, panel, button, timeline, authorize, checkHistory }
 }
 
+test('历史筛选与主状态尊重持久任务，旧结束日志不能把待核实画成完成', async t => {
+  t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    if (path === '/api/tasks') return Response.json([id])
+    if (path === '/api/tasks/summaries') {
+      assert.equal(new Headers(options.headers).get('Accept'), 'application/vnd.jobpilot.task-history+json')
+      return Response.json({
+        summaries: { [id]: '已保存待核实任务' },
+        states: { [id]: { revision: unconfirmed.revision, status: 'unconfirmed', delivered: false } },
+      })
+    }
+    assert.equal(path, detail)
+    return Response.json({ ...unconfirmed, recent_call: null })
+  })
+  const { page, pushEvents, fire } = await mountMonitor(t, id)
+  const logRows = [id, other].flatMap(request_id => {
+    const event = { request_id, timestamp, level: 'INFO', message: '虚构日志' }
+    return [
+      { ...event, event: 'request.started' },
+      { ...event, event: 'request.finished', status: 'routed' },
+    ]
+  })
+  await pushEvents(logRows)
+  const list = () => page.one('aside')
+  const rows = () => list().all('button').filter(node => node.attributes.has('aria-current'))
+  assert.equal(rows().length, 2)
+  assert.match(rows().find(node => node.attributes.get('aria-current') === 'true')!.textContent, /当前步骤待核实/)
+  const filter = list().one('select')
+  filter.value = 'success'
+  await fire(filter, 'change')
+  assert.equal(rows().length, 1)
+  assert.match(rows()[0].attributes.get('title') ?? '', new RegExp(other))
+  filter.value = 'unknown'
+  await fire(filter, 'change')
+  assert.equal(rows().length, 1)
+  assert.match(rows()[0].textContent, /当前步骤待核实/)
+})
+
 test('等待澄清时展示问题和选项，补充保存后刷新只恢复原任务', async (t) => {
   const { api, fire, refresh, panel, button, posts, checkHistory } = await openTask(t, waiting)
   assert.equal(panel().one('h2').textContent, '等待用户确认')

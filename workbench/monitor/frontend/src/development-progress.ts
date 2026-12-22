@@ -18,8 +18,8 @@ export function planRows(task: TaskView, live?: Workflow | null): NonNullable<Wo
       if (task.stop_reason && task.stop_reason !== 'unknown_result')
         return { ...item, status: 'unknown', summary: stopReasons[task.stop_reason] }
       if (task.status === 'unconfirmed') {
-        const running = active?.role === item.role && active.priority === item.priority &&
-          active.dependsOn.join() === item.dependsOn.join()
+        const running = task.recent_call === undefined && active?.role === item.role &&
+          active.priority === item.priority && active.dependsOn.join() === item.dependsOn.join()
         return running
           ? { ...item, status: 'running', summary: '等待本轮完成回执' }
           : { ...item, status: 'unknown', summary: '尚无本轮完成回执' }

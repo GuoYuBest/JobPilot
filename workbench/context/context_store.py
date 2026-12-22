@@ -1,7 +1,7 @@
 """可信宿主的会话原文、摘要来源和已确认的调用关系。无模型调用或执行权限。"""
 
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Literal
@@ -127,7 +127,9 @@ class ContextStore(BaseModel):
     model_config = _CONFIG
     session_id: ContextId
 
-    def save_messages(self, messages: Sequence[ContextMessage]) -> None:
+    def save_messages(
+        self, messages: Sequence[ContextMessage], *, before_commit: Callable[[], None] | None = None
+    ) -> None:
         """按传入顺序追加原文。重复编号或中途失败时整批回滚。"""
         batch = tuple(ContextMessage.model_validate(item) for item in messages)
         if not batch:
@@ -147,6 +149,8 @@ class ContextStore(BaseModel):
                 ),
                 len(batch),
             )
+            if before_commit is not None:
+                before_commit()
 
     def save_summary(self, summary: ContextSummary, *, message_ids: Sequence[str] = ()) -> None:
         """只接受下一版本，来源必须有同会话原文或已存在的父摘要。"""

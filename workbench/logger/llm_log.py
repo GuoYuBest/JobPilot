@@ -361,7 +361,7 @@ class _EventFile(TimedRotatingFileHandler):
         trace = _request.get()
         event = record.__dict__.get("llm_event", {}).get("event", "")
         if trace and (
-            event in ("request.started", "request.resumed")
+            event in ("request.started", "request.confirmed", "request.resumed")
             or (trace.request_id == "-" and event.startswith("desktop."))
         ):
             trace.handler = self

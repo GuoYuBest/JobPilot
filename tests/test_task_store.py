@@ -18,6 +18,7 @@ from workbench.workflow.entry import (
     list_development_task_ids,
 )
 from workbench.workflow.intent.task_state import TaskPersistenceError
+from workbench.workflow.request_summaries import read_request_summaries
 from workbench.workflow.task_store import (
     DecisionRecord,
     TaskConflictError,
@@ -46,6 +47,27 @@ def _replace_snapshot(request_id: str, data: dict[str, object]) -> None:
             "UPDATE tasks SET snapshot=?, digest=? WHERE request_id=?",
             (snapshot, hashlib.sha256(snapshot.encode()).digest(), request_id),
         )
+
+
+def test_execution_handoff_is_durable_single_claim(task_path: Path) -> None:
+    session = TaskSession(_new_task())
+    session.save(status="waiting_confirmation", question="范围是什么？")
+    revision = session.task.revision
+    session.apply_decision(
+        DecisionRecord(action="confirm", expected_revision=revision), "仅演示接口"
+    )
+    accepted = read_task_snapshot(session.request_id)
+    assert accepted and accepted.revision == revision + 1
+    assert accepted.execution_handoff and accepted.execution_handoff.claimed_at is None
+    worker = TaskSession(accepted)
+    worker.claim_execution(accepted.revision)
+    claimed = read_task_snapshot(session.request_id)
+    assert claimed and claimed.revision == accepted.revision + 1
+    assert claimed.execution_handoff and claimed.execution_handoff.claimed_at
+    assert claimed.clarifications == accepted.clarifications
+    with pytest.raises(TaskConflictError):
+        TaskSession(accepted).claim_execution(accepted.revision)
+    assert read_task_snapshot(session.request_id) == claimed
 
 
 def test_legacy_snapshot_upgrades_only_on_next_write(task_path: Path) -> None:
@@ -110,6 +132,9 @@ def test_read_snapshot_never_initializes_storage(task_path: Path) -> None:
     with pytest.raises(ValueError):
         read_task_snapshot("../other")
     assert read_task_snapshot(task.request_id) is None
+    assert not list_development_task_ids()
+    assert read_task_summaries() == ({}, 0)
+    assert read_request_summaries() == {}
     assert not task_path.exists()
     with open_task_store() as db:
         with patch("sqlite3.connect") as connect:

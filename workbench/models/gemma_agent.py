@@ -23,7 +23,7 @@ from workbench.logger import is_request_tracked, log_event
 from workbench.tools.gemma_tools import GemmaTools
 from workbench.workflow.intent.execution_report import StandaloneTestReport
 from workbench.workflow.intent.intent_recognition import IntentDecision
-from workbench.workflow.intent.output_schema import render_output_schema
+from workbench.workflow.intent.output_schema import render_output_schema, render_role_schema
 from workbench.workflow.intent.task_state import (
     ModelInputError,
     MonitoringInterruptedError,
@@ -52,7 +52,7 @@ def _guard(request_id: str) -> None:
 
 def _step_schema(tools: GemmaTools, can_verify: bool) -> dict[str, Any]:
     answer = (
-        json.loads(render_output_schema(StandaloneTestReport)) if can_verify else {"type": "string"}
+        json.loads(render_role_schema(StandaloneTestReport)) if can_verify else {"type": "string"}
     )
     definitions = answer.pop("$defs", {})
     return {
@@ -73,7 +73,7 @@ def _instructions(tools: GemmaTools, can_verify: bool) -> str:
     scope = (
         "只允许执行本次明确要求的测试。answer 的 args 填完整执行回执，handoff 填 null。"
         "只有真实验证成功才可报 completed，并填写 reuse_review。受阻报 blocked，失败报 failed。"
-        + render_output_schema(StandaloneTestReport)
+        + render_role_schema(StandaloneTestReport)
         if can_verify
         else "仅分析或提供草稿，不执行测试，不修改文件。answer 的 args 是中文答复字符串。"
     )

@@ -25,7 +25,14 @@ from workbench.workflow.task_store import TASK_ID_PATTERN
 from .assist_api import ASSIST_PATH, create_assist_router
 from .candidate_api import CANDIDATE_ROUTES, create_candidate_router
 from .case_api import CASE_ROUTES, create_case_router
-from .daily_api import DAILY_PATH, DailyReport, read_daily
+from .daily_api import (
+    DAILY_ACTIVITY_TYPE,
+    DAILY_PATH,
+    DailyActivityReport,
+    DailyReport,
+    project_daily_activity,
+    read_daily,
+)
 from .daily_detail import DailyDetail, read_daily_detail
 from .dataset_api import DATASET_ROUTES, create_dataset_router
 from .event_feed import EventFeed
@@ -166,7 +173,7 @@ def create_app(
     feed = EventFeed(directory)
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     app.middleware("http")(_check_access)
-    app.include_router(create_task_router())
+    app.include_router(create_task_router(feed if use_workspace else None))
     app.include_router(create_knowledge_router(enabled=use_workspace))
     app.include_router(create_candidate_router(enabled=use_workspace))
     app.include_router(create_assist_router())
@@ -185,11 +192,17 @@ def create_app(
         return update[2]
 
     @app.get(DAILY_PATH)
-    def get_daily() -> DailyReport:
+    def get_daily(request: Request, response: Response) -> DailyReport | DailyActivityReport:
         if not use_workspace:
             raise HTTPException(503, "独立日志服务不访问日常开发任务。")
         try:
-            return read_daily(directory)
+            report = read_daily(directory)
+            response.headers["Vary"] = "Accept"
+            return (
+                project_daily_activity(report)
+                if request.headers.get("accept") == DAILY_ACTIVITY_TYPE
+                else report
+            )
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
             _logger.error("日常开发统计不可用 | type=%s", type(error).__name__)
             raise HTTPException(503, "无法读取日常开发记录，请检查本机任务库。") from None

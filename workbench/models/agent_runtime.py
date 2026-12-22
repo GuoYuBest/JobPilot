@@ -1,9 +1,10 @@
 """工作台共用一个 LangChain 入口，运行后端仅由本次宿主请求选择。"""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import cached_property
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, override
 
 from langchain_core.callbacks import CallbackManagerForLLMRun
@@ -18,20 +19,73 @@ from workbench.agents import Role
 from workbench.logger import is_current_request
 
 from .codex_model import CodexChatModel
-from .codex_workspace import in_evaluation
+from .codex_workspace import evaluation_root, in_evaluation
 from .gemma_agent import run_gemma
 
-_active: ContextVar[tuple[AgentProvider, str, tuple[str, ...]]] = ContextVar("jobpilot_agent")
+
+@dataclass(frozen=True, slots=True)
+class EvaluationPolicy:
+    """由隔离评测入口提供的角色范围及调用约束。"""
+
+    root: Path
+    roles: frozenset[Role]
+    bind: Callable[[object, str, AgentProvider, bool], bool]
+    run_local: Callable[[DevelopmentSettings, Role | None, str, list[BaseMessage]], ChatResult]
+
+
+_evaluation_policy: ContextVar[EvaluationPolicy | None] = ContextVar(
+    "evaluation_execution_policy", default=None
+)
+
+
+@contextmanager
+def evaluation_policy(policy: EvaluationPolicy) -> Iterator[None]:
+    if _evaluation_policy.get() is not None:
+        raise ValueError("同一评测上下文只能绑定一种执行策略")
+    token = _evaluation_policy.set(policy)
+    try:
+        yield
+    finally:
+        _evaluation_policy.reset(token)
+
+
+def bind_evaluation_request(
+    text: object, request_id: str, provider: AgentProvider, execute: bool
+) -> EvaluationPolicy | None:
+    policy = _evaluation_policy.get()
+    if policy is not None and (
+        policy.root != evaluation_root()
+        or not is_current_request(request_id)
+        or not policy.bind(text, request_id, provider, execute)
+    ):
+        raise ValueError("无法核对本次评测执行策略")
+    return policy
+
+
+@dataclass(frozen=True, slots=True)
+class _AgentRequest:
+    provider: AgentProvider
+    request_id: str
+    test_targets: tuple[str, ...]
+    settings: DevelopmentSettings
+    trial: EvaluationPolicy | None
+
+
+_active: ContextVar[_AgentRequest] = ContextVar("jobpilot_agent")
 
 
 @contextmanager
 def agent_session(
-    provider: AgentProvider, request_id: str, test_targets: tuple[str, ...]
+    provider: AgentProvider,
+    request_id: str,
+    test_targets: tuple[str, ...],
+    settings: DevelopmentSettings,
+    trial: EvaluationPolicy | None,
 ) -> Iterator[None]:
     """跨分类和角色绑定同一后端。丢失上下文时禁止回落到默认模型。"""
     if provider not in ("codex", "gemma") or not is_current_request(request_id):
         raise ValueError("Agent 请求无效")
-    token = _active.set((provider, request_id, test_targets))
+    token = _active.set(_AgentRequest(provider, request_id, test_targets, settings, trial))
     try:
         yield
     finally:
@@ -41,12 +95,7 @@ def agent_session(
 class AgentModel(BaseChatModel):
     """分类器和每个角色各绑定一个实例。只在外层生成 LangChain 调用事件。"""
 
-    settings: DevelopmentSettings
     role: Role | None = None
-
-    @cached_property
-    def codex(self) -> CodexChatModel:
-        return CodexChatModel(settings=self.settings, role=self.role, cache=False)
 
     @property
     @override
@@ -61,16 +110,23 @@ class AgentModel(BaseChatModel):
         run_manager: CallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
-        provider, request_id, test_targets = _active.get()
+        request = _active.get()
+        request_id = request.request_id
         config = ensure_config().get("configurable", {})
         if request_id != config.get("jobpilot_request_id") or not is_current_request(request_id):
             raise RuntimeError("Agent 请求编号不一致")
-        if provider == "codex":
-            return self.codex._generate(messages, stop, run_manager, **kwargs)
+        if request.provider == "codex":
+            model = CodexChatModel(settings=request.settings, role=self.role, cache=False)
+            return model._generate(messages, stop, run_manager, **kwargs)
         if stop or kwargs or self.cache is not False:
             raise ValueError("不支持的本机 Agent 参数")
         if in_evaluation():
-            from workbench.evaluation.gp_agent import run_gp_role
-
-            return run_gp_role(self.settings, self.role, request_id, messages)
-        return run_gemma(self.settings, self.role, request_id, messages, test_targets)
+            trial = request.trial
+            if (
+                trial is None
+                or trial is not _evaluation_policy.get()
+                or trial.root != evaluation_root()
+            ):
+                raise ValueError("当前评测未提供本机角色调用")
+            return trial.run_local(request.settings, self.role, request_id, messages)
+        return run_gemma(request.settings, self.role, request_id, messages, request.test_targets)

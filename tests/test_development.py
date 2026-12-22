@@ -4,14 +4,15 @@ import io
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from itertools import pairwise
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, Event, Lock
 from typing import Any, BinaryIO
 from unittest.mock import Mock, patch
 from xml.sax.saxutils import escape
@@ -82,6 +83,7 @@ from workbench.workflow.intent.development_flow import DevelopmentFlow
 from workbench.workflow.intent.execution_report import StandaloneTestReport
 from workbench.workflow.intent.intent_recognition import Intent, IntentDecision, Target
 from workbench.workflow.intent.output_schema import render_output_schema
+from workbench.workflow.intent.role_dispatch import read_report
 from workbench.workflow.intent.task_state import MonitoringInterruptedError, Step
 from workbench.workflow.intent.work_plan import (
     IndependentTestReport,
@@ -90,7 +92,13 @@ from workbench.workflow.intent.work_plan import (
 )
 from workbench.workflow.request_summaries import read_request_summaries, save_request_summary
 from workbench.workflow.task_decisions import TaskDecision, apply_task_decision
-from workbench.workflow.task_store import TaskConflictError, TaskSession, open_task_store
+from workbench.workflow.task_store import (
+    DecisionRecord,
+    TaskConflictError,
+    TaskSession,
+    open_task_store,
+)
+from workbench.workflow.workspace_write import release_stopped_workspace, workspace_write
 
 _CHECK = {
     "source": "langchain",
@@ -2210,7 +2218,7 @@ def test_chat_context_write_failure_stops_and_never_replays(
 
 @pytest.mark.parametrize("is_interrupted", [False, True], ids=["completed", "monitor-lost"])
 def test_chat_history_requires_confirmed_execution(
-    cli: Mock, chat_store: ContextStore, is_interrupted: bool
+    cli: Mock, chat_store: ContextStore, is_interrupted: bool, tmp_path: Path
 ) -> None:
     """结束事件写入失败时保留任务证据，但不能把待核实结果带到下一轮。"""
     emit = _EventFile.emit
@@ -2218,7 +2226,20 @@ def test_chat_history_requires_confirmed_execution(
 
     def emit_event(handler: _EventFile, record: logging.LogRecord) -> None:
         if record.__dict__["llm_event"]["event"] == "request.finished":
-            visible_at_finish.append([m.role for m in chat_store.list_messages()])
+            # 模拟其他进程的读取。未提交的答复必须不可见。
+            with closing(
+                sqlite3.connect((tmp_path / "tasks.db").as_uri() + "?mode=ro", uri=True)
+            ) as db:
+                visible_at_finish.append(
+                    [
+                        row[0]
+                        for row in db.execute(
+                            "SELECT role FROM context_messages "
+                            "WHERE session_id=? ORDER BY sequence",
+                            (chat_store.session_id,),
+                        )
+                    ]
+                )
             if is_interrupted:
                 handler.handleError(record)
                 return
@@ -2259,6 +2280,80 @@ def test_chat_history_requires_confirmed_execution(
     prompts = [call.kwargs["input"] for call in cli.call_args_list[6:]]
     counts = [(p.count(b"private-change"), p.count(b"private-receipt")) for p in prompts]
     assert counts == ([(0, 0)] * 2 if is_interrupted else [(1, 1)] * 2)
+
+
+def test_delivery_cannot_be_confirmed_during_chat_reply_save(
+    cli: Mock, chat_store: ContextStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_after_receipt(
+        store: ContextStore, request_id: str, reply: str, *, before_commit: object
+    ) -> None:
+        task = get_development_task(request_id)
+        assert task and task.state.status == "ready"
+        receipt = DeliveryReceipt(
+            revision=task.revision, commit_id="b" * 40, checked_ids=task.state.completed_ids
+        )
+        with patch("workbench.workflow.confirm_delivery._check_commit") as check:
+            with pytest.raises(ValueError):
+                confirm_delivery(request_id, receipt)
+            check.assert_not_called()
+        raise ContextPersistenceError("模拟会话答复中断")
+
+    monkeypatch.setattr("workbench.workflow.entry.save_chat_reply", fail_after_receipt)
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("模拟改动"),
+        _PASSED,
+        _AUDIT,
+    )
+    result = run_development(
+        ChatRequest(text="修改模拟接口", session_id=chat_store.session_id), execute=True
+    )
+    assert result.status == "error" and result.request_id
+    task = get_development_task(result.request_id)
+    assert task and task.state.stop_reason == "unknown_result" and task.delivery is None
+    assert [message.role for message in chat_store.list_messages()] == ["user"]
+
+
+def test_cancel_at_completion_rolls_back_chat_reply(
+    cli: Mock, chat_store: ContextStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def cancel_then_save(
+        store: ContextStore, request_id: str, reply: str, *, before_commit: Callable[[], None]
+    ) -> None:
+        task = get_development_task(request_id)
+        assert task and task.state.status == "ready" and task.state.review
+        apply_task_decision(task, TaskDecision(action="cancel", expected_revision=task.revision))
+        save_chat_reply(store, request_id, reply, before_commit=before_commit)
+
+    monkeypatch.setattr("workbench.workflow.entry.save_chat_reply", cancel_then_save)
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("模拟改动"),
+        _PASSED,
+        _AUDIT,
+    )
+    capture = Mock()
+    with patch("workbench.workflow.entry.capture_request", return_value=nullcontext(capture)):
+        result = run_development(
+            ChatRequest(text="修改模拟接口", session_id=chat_store.session_id), execute=True
+        )
+    assert result.status == "unavailable" and "已取消" in result.message and result.request_id
+    task = get_development_task(result.request_id)
+    assert task and task.state.status == "cancelled" and task.state.review and not task.delivery
+    assert capture.finalize.call_args.args[:2] == ("unavailable", task.state)
+    assert [message.role for message in chat_store.list_messages()] == ["user"]
+    assert cli.call_count == 6
+    events = EventFeed(tmp_path).read()
+    assert events and not any(
+        row.event == "request.finished" and row.status == "routed" for row in events[2].events
+    )
 
 
 def test_chat_context_reopens_in_new_process_with_source_ids(
@@ -4749,6 +4844,33 @@ def test_resume_rebuilds_reports_after_restart_without_replaying_completed_tasks
     assert cli.call_count == 3
 
 
+def test_verified_handoff_release_resumes_the_original_ready_checkpoint(
+    cli: Mock, interrupted_task: DevelopmentTask
+) -> None:
+    session = TaskSession(interrupted_task)
+    request_id = session.request_id
+    session.apply_decision(
+        DecisionRecord(action="confirm", expected_revision=session.task.revision, authorized=True),
+        None,
+    )
+    session.claim_execution(session.task.revision)
+    claimed = session.task
+    assert resume_development(
+        request_id, expected_revision=claimed.revision, execute=True
+    ).status == ("unavailable")
+    cli.assert_not_called()
+    assert release_stopped_workspace(ProjectContext(workbench=True).root, request_id)
+    released = get_development_task(request_id)
+    assert released and released.revision > claimed.revision and released.state == claimed.state
+
+    _set_replies(cli, _completed("第二项完成"), _PASSED, _AUDIT)
+    result = resume_development(request_id, expected_revision=released.revision, execute=True)
+    assert result.status == "routed" and result.request_id == request_id
+    assert cli.call_count == 3
+    done = get_development_task(request_id)
+    assert done and done.state.reports[0] == interrupted_task.state.reports[0]
+
+
 def test_web_resumes_only_pending_work_after_log_rotation(
     cli: Mock, tmp_path: Path, interrupted_task: DevelopmentTask, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -4964,13 +5086,16 @@ def test_final_checkpoint_failure_retains_receipts_without_announcing_success(
         _PASSED,
         _AUDIT,
     )
-    result = run_development(ChatRequest(text="请调整接口"), execute=True)
+    capture = Mock()
+    with patch("workbench.workflow.entry.capture_request", return_value=nullcontext(capture)):
+        result = run_development(ChatRequest(text="请调整接口"), execute=True)
     assert result.request_id and result.status == "error" and "勿自动重试" in result.message
     assert "完成接口" in result.message and result.reuse_reviews
     task = get_development_task(result.request_id)
     assert task and task.state.completed_ids == (1, 2) and task.state.review
     assert task.state.status == ("unconfirmed" if failure == "monitor" else "ready")
     assert task.state.phase == "delivery"
+    assert capture.finalize.call_args.args[:2] == ("error", task.state)
     events = EventFeed(tmp_path).read()
     assert events and not any(
         e.event == "request.finished" and e.status == "routed" for e in events[2].events
@@ -5803,10 +5928,19 @@ def test_planning_never_uses_a_replacement_log_destination(cli: Mock, tmp_path: 
 
 
 def test_concurrent_chats_keep_documents_and_task_status_separate(
-    cli: Mock, tmp_path: Path
+    cli: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     barrier = Barrier(2)
     goals = {"private-a": "检查日志", "private-b": "检查接口"}
+    serial = Lock()
+
+    @contextmanager
+    def guard(root: Path, request_id: str) -> Iterator[None]:
+        # 保留并发规划，两轮执行分别进入真实工作区保护。
+        with serial, workspace_write(root, request_id):
+            yield
+
+    monkeypatch.setattr("workbench.workflow.entry.workspace_write", guard)
 
     def respond(args: list[str], **kwargs: object) -> None:
         prompt = kwargs["input"]
@@ -5855,6 +5989,52 @@ def test_concurrent_chats_keep_documents_and_task_status_separate(
         assert row.tasks and row.tasks[0].status == (
             "completed" if key == "private-a" else "blocked"
         )
+
+
+def test_busy_workspace_keeps_plan_and_launches_no_writer(cli: Mock) -> None:
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+    )
+    with workspace_write(ProjectContext(workbench=True).root, "a" * 32):
+        result = run_development(ChatRequest(text="修改模拟接口"), execute=True)
+    assert result.status == "unavailable" and result.request_id
+    _assert_permissions(cli, ["read-only"] * 3)
+    task = get_development_task(result.request_id)
+    assert task and task.state.status == "ready" and task.state.breakdown and not task.state.reports
+
+
+def test_wire_rule_change_keeps_persisted_task(cli: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+    reply = _completed("已修改模拟接口")
+    _set_replies(
+        cli,
+        _decision("execution", Role.BACKEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        reply,
+        _PASSED,
+        _AUDIT,
+    )
+    result = run_development(ChatRequest(text="修改模拟接口"), execute=True)
+    assert result.request_id and result.status == "routed"
+    saved = get_development_task(result.request_id)
+    assert saved and saved.state.reports
+
+    class ReportWithVersion(ExecutionReport):
+        response_version: int
+
+    monkeypatch.setattr(
+        "workbench.workflow.intent.output_schema.role_output_type",
+        lambda contract: ReportWithVersion if contract is ExecutionReport else contract,
+    )
+    assert read_report(reply, Role.BACKEND_DEVELOPER) is None
+    accepted = read_report(
+        json.dumps({**json.loads(reply), "response_version": 2}), Role.BACKEND_DEVELOPER
+    )
+    assert accepted == saved.state.reports[0] and type(accepted) is ExecutionReport
+    assert get_development_task(result.request_id) == saved
 
 
 def test_failed_progress_write_stops_before_next_task(

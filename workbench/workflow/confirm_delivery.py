@@ -8,11 +8,12 @@ from pathlib import Path
 
 from backend.config import get_development_settings
 from workbench.capture.session import capture_request
-from workbench.evaluation.evaluation_store import evaluate_history
 from workbench.logger import request_context
 from workbench.logger.llm_log import get_llm_log_directory
 from workbench.models.codex_workspace import CHILD_MARKER
-from workbench.workflow.delivery import DeliveryReceipt
+from workbench.monitor.backend.event_feed import iter_history
+from workbench.workflow.delivery import DeliveryReceipt, delivery_gap
+from workbench.workflow.delivery_monitor import DeliveryMonitor
 from workbench.workflow.task_store import TaskConflictError, TaskSession, get_development_task
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -49,12 +50,16 @@ def confirm_delivery(request_id: str, receipt: DeliveryReceipt) -> None:
     task = get_development_task(request_id)
     if task is None or task.revision != receipt.revision or task.delivery:
         raise TaskConflictError("任务版本不匹配或已确认")
+    if task.is_evaluation or delivery_gap(task.state) is not None:
+        raise ValueError("缺少完整的开发、测试或只读审查依据")
     settings = get_development_settings()
     directory = get_llm_log_directory(settings.logging)
-    report = evaluate_history(directory, include_tasks=True)
-    evidence = next((r.delivery for r in report.requests if r.request_id == request_id), None)
-    if not evidence or evidence.status != "pending" or evidence.revision != receipt.revision:
-        raise ValueError("缺少完整的开发、测试、只读审查或监测依据")
+    monitor = DeliveryMonitor()
+    for event in iter_history(directory):
+        if event is not None and event.request_id == request_id:
+            monitor.add(event)
+    if not monitor.matches(task.state):
+        raise ValueError("缺少与原任务有效回执匹配的监测依据")
     _check_commit(receipt.commit_id)
     TaskSession(task).confirm_delivery(receipt)
     if settings.capture.enabled and not task.is_evaluation:
@@ -95,7 +100,7 @@ def main() -> int:
     except (OSError, sqlite3.Error, subprocess.SubprocessError):
         print("交付记录无法核实。请检查入口权限、本机任务库和 Git，勿自动重试。")
         return 1
-    print("已保存入口交付确认。请刷新质量评测核对。")
+    print("已保存入口交付确认。请刷新原任务核对。")
     return 0
 
 

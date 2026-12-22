@@ -31,7 +31,7 @@ from workbench.workflow.intent.execution_report import (
     ReuseReview,
 )
 from workbench.workflow.intent.intent_recognition import INTENT_FORMAT_SUFFIX, IntentDecision
-from workbench.workflow.intent.output_schema import render_output_schema
+from workbench.workflow.intent.output_schema import parse_role_output, render_role_schema
 from workbench.workflow.intent.task_state import ModelInputError
 from workbench.workflow.intent.work_plan import (
     IndependentTestReport,
@@ -386,7 +386,7 @@ def run_gp_role(
     with open_gemma_client(model) as client:
 
         def ask[T: BaseModel](contract: type[T], instruction: str, data: str = "") -> T:
-            schema = json.loads(render_output_schema(contract, mode="validation"))
+            schema = json.loads(render_role_schema(contract, mode="validation"))
             if contract is IntentDecision:
                 targets = schema["properties"]["targets"]
                 targets["maxItems"] = 2
@@ -445,7 +445,7 @@ def run_gp_role(
                     answer.usage_metadata["input_tokens"],
                     (perf_counter() - started) * 1000,
                 )
-            return contract.model_validate_json(answer.text)
+            return parse_role_output(contract, answer.text)
 
         result: BaseModel
         if role is None:

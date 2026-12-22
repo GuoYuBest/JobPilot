@@ -30,7 +30,9 @@ from test_development import cli as cli
 from backend.config import get_development_settings
 from workbench.agents import Role
 from workbench.capture import sample_store
+from workbench.context.project_context import ProjectContext
 from workbench.logger.llm_log import _EventFile
+from workbench.monitor.backend.event_feed import EventFeed
 from workbench.monitor.backend.monitor_api import create_app
 from workbench.workflow import repair_entry
 from workbench.workflow.confirm_delivery import confirm_delivery
@@ -45,6 +47,7 @@ from workbench.workflow.task_store import (
     list_development_task_ids,
     read_task_snapshot,
 )
+from workbench.workflow.workspace_write import release_stopped_workspace
 
 
 @pytest.fixture
@@ -355,6 +358,37 @@ def test_linked_start_confirmation_cannot_be_accepted_twice(
     plan_only()
     assert read_task_snapshot(child.request_id) == cancelled
     cli.assert_not_called()
+
+
+def test_linked_unclaimed_recovery_rechecks_original_plan_without_second_start(
+    case: tuple[DevelopmentTask, dict[str, Any]], cli: Mock, tmp_path: Path
+) -> None:
+    source, evidence = case
+    child, _ = _create(source, evidence)
+    pending, abandoned = decide_development_task(
+        child,
+        TaskDecision(action="confirm", expected_revision=child.revision, authorize_execution=False),
+    )
+    assert abandoned and pending.execution_handoff and pending.execution_handoff.claimed_at is None
+    assert release_stopped_workspace(ProjectContext(workbench=True).root, child.request_id)
+    deferred = read_task_snapshot(child.request_id)
+    assert deferred and deferred.revision > pending.revision
+    assert abandoned().status == "unavailable"
+    cli.assert_not_called()
+
+    _set_replies(cli, json.dumps(_DOCUMENT), _development_plan(_BACKEND_TASK))
+    _, planning = decide_development_task(
+        deferred,
+        TaskDecision(
+            action="confirm", expected_revision=deferred.revision, authorize_execution=False
+        ),
+    )
+    assert planning and planning().status == "clarify"
+    _assert_permissions(cli, ["read-only", "read-only"])
+    events = EventFeed(tmp_path).read()
+    assert events
+    starts = [event for event in events[2].events if event.event == "request.started"]
+    assert [event.request_id for event in starts] == [child.request_id]
 
 
 @pytest.mark.parametrize("failed_event", ["request.started", "request.confirmed"])

@@ -501,6 +501,7 @@ def test_mid_task_failure_survives_log_rotation(path: Path, signal: str) -> None
                 )
                 assert row["stage"] == "intent"
             db.execute("UPDATE runs SET outcome=?", (json.dumps(outcome),))
+        original_db = path.read_bytes()
         legacy = cases.list_cases()
         assert [r["title"] for r in legacy["items"]] == [r["title"] for r in new["items"]]
         if signal != "ordinary":
@@ -511,8 +512,36 @@ def test_mid_task_failure_survives_log_rotation(path: Path, signal: str) -> None
                 assert draft["impact"] == "待核实"
             else:
                 assert draft is None
-    with patch.object(case_events, "iter_history", side_effect=AssertionError):
-        assert cases.list_cases() == legacy
+        assert path.read_bytes() == original_db
+        if signal != "ordinary":
+            saved = cases.process_case(
+                cases.CaseAction.model_validate(
+                    {
+                        "id": detail["id"],
+                        "action": "save",
+                        "version": detail["version"],
+                        "draft": _DRAFT,
+                    }
+                )
+            )
+            assert saved["events"] == detail["events"]
+    if signal != "ordinary":
+        with patch.object(case_events, "iter_history", side_effect=AssertionError):
+            reread = cases.process_case(cases.CaseDetail(id=saved["id"]))
+            assert reread == saved
+
+
+def test_case_reads_never_initialize_or_migrate_sample_storage(path: Path) -> None:
+    assert cases.list_cases() == {"items": [], "invalid": 0}
+    assert not path.exists()
+    cli._capture(None)
+    [row] = cases.list_cases()["items"]
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DROP TABLE case_files")
+    original_db = path.read_bytes()
+    assert cases.list_cases()["items"] == [row]
+    assert cases.process_case(cases.CaseDetail(id=row["id"]))["version"] == row["version"]
+    assert path.read_bytes() == original_db
 
 
 def test_bad_source_does_not_hide_valid_case(client: TestClient, path: Path) -> None:

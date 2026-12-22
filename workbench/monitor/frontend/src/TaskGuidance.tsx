@@ -24,7 +24,13 @@ function nextStep(task: TaskView, notice: string | null | undefined, connected: 
   }
   if (task.status === 'unconfirmed') return notice ?? '等待当前步骤返回结果，无需重复操作。'
   if (!connected) return '实时状态不可用，请先重新读取任务，核对版本和人工操作时间线。'
-  if (task.status === 'ready') return '等待进度更新。若长时间未变化，请先核对原进程和人工操作时间线，勿重复确认。'
+  if (task.status === 'ready') {
+    if (task.execution_handoff?.deferred)
+      return '本轮因工作区占用未启动。请确认工作区已可用，再核对当前任务版本并确认。'
+    if (task.execution_handoff && !task.execution_handoff.claimed_at)
+      return '确认已保存，执行端尚未接手。请核对人工操作时间线，勿重复确认。'
+    return '等待进度更新。若长时间未变化，请先核对原进程和人工操作时间线，勿重复确认。'
+  }
   if (!task.actions.includes('confirm')) return '当前页面不能确认继续，请通过原入口核对处理方式。'
   if (task.requires_execution_authorization)
     return '核对需求、子任务和授权范围。仅在同意执行时勾选授权并确认。'

@@ -28,6 +28,7 @@ from workbench.tools.tool_cache import (
 from .dispatch import DispatchRun
 from .execution_report import ExecutionReport, StandaloneTestReport
 from .intent_recognition import IntentDecision
+from .output_schema import parse_role_output
 from .role_inputs import prepare_input
 from .task_state import (
     ReceiptTrackingError,
@@ -57,7 +58,7 @@ def read_report(
                 issue = "assignment"
                 raise ValueError("验证缺少原计划")
             schema = IndependentTestReport if step == "test" else ReviewReport
-            report = schema.model_validate_json(reply)
+            report = parse_role_output(schema, reply)
             issue = "assignment"
             report.repair_ids(plan)
         else:
@@ -66,7 +67,7 @@ def read_report(
                 if role is Role.TEST_ENGINEER and step == "task"
                 else ExecutionReport
             )
-            report = contract.model_validate_json(reply)
+            report = parse_role_output(contract, reply)
             if role in DEVELOPERS:
                 issue = "development"
                 report.check_development(is_repair=step == "repair")

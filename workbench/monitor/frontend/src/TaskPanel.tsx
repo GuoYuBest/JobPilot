@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ClipboardList, RefreshCw } from 'lucide-react'
+import { recentTaskActivity } from './execution-flow'
 import { roleList } from './labels'
 import { requestHash } from './request-link'
 import { TaskGuidance } from './TaskGuidance'
@@ -156,7 +157,9 @@ function receiptNotice(task: TaskView, trace?: Trace) {
     return step + ' 尚无本轮完成回执。最后活动于 ' + time +
       '，已超过 5 分钟没有新进展。请核对原进程和工作区，勿重复执行。'
   }
-  if (trace?.state === 'running') return null
+  if (task.recent_call !== undefined && recentTaskActivity(task, trace))
+    return '已观测到近期调用，当前步骤的执行结果待核实。'
+  if (task.recent_call === undefined && trace?.state === 'running') return null
   return step + ' 的执行结果尚未确认。请核对原任务和工作区，勿重复执行。'
 }
 
@@ -192,7 +195,8 @@ export function TaskPanel({ id, connection, pin, trace, children, snapshot }: Pr
   const [confirmedRevision, setConfirmedRevision] = useState<number>()
   const busy = useRef(false)
   // 202 后短暂的 ready 仍可能允许 confirm，不能让连续点击再次启动规划。
-  const confirming = task?.status === 'ready' && task.revision === confirmedRevision
+  const confirming = task?.status === 'ready' &&
+    (task.execution_handoff ? !task.execution_handoff.deferred : task.revision === confirmedRevision)
   const unconfirmed = task?.status === 'unconfirmed' && !failed
   const notice = unconfirmed
     ? receiptNotice(task, connection === 'connected' && trace?.id === id ? trace : undefined)
@@ -231,7 +235,10 @@ export function TaskPanel({ id, connection, pin, trace, children, snapshot }: Pr
       <div className="progress-heading">
         <h2>
           <ClipboardList />
-          {task?.delivery_commit
+          {failed ? '原任务状态待核实' : task?.execution_handoff && task.status === 'ready'
+            ? task.execution_handoff.deferred ? '等待重新确认执行'
+              : task.execution_handoff.claimed_at ? '已接手，结果待核实' : '已受理，等待接手'
+            : task?.delivery_commit
             ? '已核验交付 · ' + task.delivery_commit.slice(0, 8)
             : task?.status === 'waiting_confirmation' && task.stop_reason === 'repair_limit' ? '等待人工介入'
             : notice === null ? '等待当前步骤回执' : task ? taskStatuses[task.status] : '原任务进度'}

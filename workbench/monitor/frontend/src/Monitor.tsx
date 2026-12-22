@@ -17,13 +17,13 @@ import { History } from './History'
 import { ModelBadge } from './ModelBadge'
 import { currentPage, MainNavigation, PlannedPanel, SectionNavigation, SettingsLink } from './Navigation'
 import { usePlanDetails } from './PlanDetails'
-import { executionFlow } from './execution-flow'
+import { executionFlow, persistedTrace } from './execution-flow'
 import { CopyId, Details, Metrics, Quality, RequestOverview, StatePill } from './Details'
 import FlowPanel from './FlowPanel'
 import { LogPanel, allLogs, type LogFilter } from './LogPanel'
 import { entryName, exportLog } from './labels'
 import { mergeHistory, readRequestPin, requestHash, selectTrace } from './request-link'
-import { readTaskIds, readTaskSummaries, type TaskView } from './task-api'
+import { readTaskHistory, readTaskIds, type TaskView } from './task-api'
 import { TaskPanel, useTaskSnapshot } from './TaskPanel'
 import { TodoList } from './TodoList'
 import { revealFromLog, type GroupModes } from './tool-groups'
@@ -76,9 +76,11 @@ function RequestContent({ id, connection, hidden, pin, indexNotice, ...props }: 
 }) {
   const { trace, hasTask, workflow } = props
   const snapshot = useTaskSnapshot(id, connection, hidden || !hasTask, trace, workflow)
-  const task = hasTask ? snapshot.data : undefined
-  const flowTrace = trace ?? (task?.dispatch_runs.some(run => run.agent_call_id) ? emptyTrace(id) : undefined)
-  const connected = connection === 'connected' && (!hasTask || !snapshot.failed)
+  const task = hasTask && snapshot.data?.request_id === id ? snapshot.data : undefined
+  const knownTrace = trace ?? (task?.dispatch_runs.some(run => run.agent_call_id) ? emptyTrace(id) : undefined)
+  const connected = connection === 'connected' && (!hasTask || (!!task && !snapshot.failed))
+  const flowTrace = hasTask && (!task || snapshot.failed) && knownTrace
+    ? persistedTrace(knownTrace) : knownTrace
   let readNotice = indexNotice
   if (hasTask) {
     readNotice = snapshot.failed ? '任务读取失败，当前内容可能不完整。'
@@ -86,7 +88,7 @@ function RequestContent({ id, connection, hidden, pin, indexNotice, ...props }: 
   }
   const plan = usePlanDetails({
     task, workflow, readNotice, idleSince: trace?.idleSince,
-    live: connected && (trace?.state === 'running' || !!trace?.idleSince),
+    live: connected && task?.recent_call === undefined && (trace?.state === 'running' || !!trace?.idleSince),
   })
   return <>
     {hasTask && <TaskPanel id={id} connection={connection} trace={trace} pin={pin} snapshot={snapshot}>
@@ -94,7 +96,7 @@ function RequestContent({ id, connection, hidden, pin, indexNotice, ...props }: 
     </TaskPanel>}
     {flowTrace ? <RequestView {...props}
       trace={task?.summary ? { ...flowTrace, originalSummary: task.summary } : flowTrace}
-      pin={pin} task={task} connected={connected}>
+      pin={pin} task={snapshot.failed ? undefined : task} connected={connected}>
       {plan}
     </RequestView> :
       <div className="notice">当前日志窗口没有此任务的事件，仅显示已保存的任务资料。</div>}
@@ -109,7 +111,7 @@ function RequestView({ trace, traces, workflow, task, connected, pin, children }
   const [filters, setFilters] = useState(allLogs)
   const [expanded, setExpanded] = useState(false)
   const flow = executionFlow(trace, workflow, task, connected)
-  const view = { ...trace, steps: flow.steps }
+  const view = { ...(task?.recent_call === undefined ? trace : persistedTrace(trace, task)), steps: flow.steps }
   const hasEvents = trace.events.length > 0
   const selected = flow.steps.find(s => s.id === active)
     ?? flow.current
@@ -213,11 +215,12 @@ export function Monitor() {
   const recentPause = traces[0]?.status === 'waiting_confirmation' ? traces[0].id : ''
   const refreshKey = [connection, traces.length, recentPause, data.workflows.size].join(':')
   const index = useTaskRead(readTaskIds, 15000, refreshKey, !monitoring)
-  const summaries = useTaskRead(readTaskSummaries, 15000, refreshKey, !monitoring)
-  const history = mergeHistory(traces, index.data ?? new Set(), summaries.data)
+  const summaries = useTaskRead(readTaskHistory, 15000, refreshKey, !monitoring)
+  const taskIds = new Set([...(index.data ?? []), ...(summaries.data?.states?.keys() ?? [])])
+  const history = mergeHistory(traces, taskIds, summaries.data?.summaries)
   const current = selectTrace(history, pinned)
   const trace = current && 'events' in current ? current : undefined
-  const hasTask = current && index.data?.has(current.id)
+  const hasTask = current && taskIds.has(current.id)
   const workflow = trace ? data.workflows.get(trace.id) : undefined
   function selectRequest(id?: string) {
     const url = new URL(window.location.href)
@@ -376,6 +379,8 @@ export function Monitor() {
       {drawer && <button className="backdrop" aria-label="收起请求历史" onClick={() => setDrawer(false)} />}
       <History
         traces={history}
+        taskIds={summaries.data?.states || !summaries.data || summaries.failed ? taskIds : undefined}
+        taskStates={summaries.failed ? undefined : summaries.data?.states}
         count={data.events.length}
         truncated={data.truncated}
         current={current?.id}
@@ -424,7 +429,7 @@ export function Monitor() {
               )}
             </div>
             <RequestContent
-              id={current.id} trace={trace} traces={traces} workflow={workflow}
+              key={current.id} id={current.id} trace={trace} traces={traces} workflow={workflow}
               hasTask={!!hasTask} connection={connection} hidden={!monitoring}
               indexNotice={index.failed ? '任务列表读取失败，当前内容可能不完整。'
                 : !index.data && index.loading ? '正在读取任务列表…' : undefined}

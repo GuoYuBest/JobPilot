@@ -18,12 +18,39 @@ test('只读日常任务，空报告与读取失败、残缺响应分开处理',
   let response = Response.json(empty)
   t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
     assert.equal(path, '/api/daily')
-    assert.deepEqual(options, { signal, method: 'GET', mode: 'same-origin', cache: 'no-store', redirect: 'error' })
+    assert.deepEqual(options, { signal, method: 'GET', mode: 'same-origin', cache: 'no-store', redirect: 'error',
+      headers: { Accept: 'application/vnd.jobpilot.daily+json' } })
     return response
   })
-  assert.deepEqual(await readDaily(signal), empty)
+  assert.equal((await readDaily(signal)).activity.length, 0)
   for (response of [Response.json(empty, { status: 500 }), Response.json(empty, { status: 206 }),
     Response.json({ items: [] }), new Response('invalid')]) await assert.rejects(readDaily(signal))
+})
+
+test('统一查询接受来源明确的同号记录，拒绝错配编号、状态和伪造桌面用量', async t => {
+  const desktop = {
+    task_id: id, summary: '桌面记录', status: 'started', started_at: timestamp,
+    finished_at: null, elapsed_ms: null, delivery: null,
+  }
+  const workbench = {
+    source: 'workbench', id, status: 'confirmed', started_at: timestamp,
+    elapsed_ms: usage.elapsed_ms, summary: task.summary, commit_id: task.commit_id, usage, record: task,
+  }
+  const desktopRow = {
+    source: 'desktop', id, status: 'desktop-started', started_at: timestamp,
+    elapsed_ms: null, summary: desktop.summary, commit_id: null, usage: null, record: desktop,
+  }
+  let payload: { activity: unknown[]; skipped: number; log_incomplete: boolean } = {
+    activity: [workbench, desktopRow], skipped: 0, log_incomplete: false,
+  }
+  t.mock.method(globalThis, 'fetch', async () => Response.json(payload))
+  const signal = new AbortController().signal
+  assert.deepEqual((await readDaily(signal)).activity, payload.activity)
+  for (const wrong of [{ ...desktopRow, usage }, { ...desktopRow, status: 'confirmed' },
+    { ...desktopRow, id: other }, workbench]) {
+    payload = { ...payload, activity: [workbench, wrong] }
+    await assert.rejects(readDaily(signal))
+  }
 })
 
 test('同一任务只统计一次，保留日志缺失、跳过和未确认状态', () => {

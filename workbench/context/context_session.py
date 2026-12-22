@@ -1,6 +1,6 @@
 """开发对话只复用本轮开始前已经完整答复的历史。"""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from langchain_core.messages import (
     AIMessage,
@@ -10,7 +10,7 @@ from langchain_core.messages import (
 )
 
 from workbench.workflow.chat_request import ChatRequest
-from workbench.workflow.intent.task_state import TaskPersistenceError
+from workbench.workflow.intent.task_state import TaskCancelledError, TaskPersistenceError
 from workbench.workflow.task_store import TaskConflictError
 
 from .context_store import ContextMessage, ContextStore
@@ -86,7 +86,13 @@ def load_chat_history(
     return history
 
 
-def save_chat_reply(store: ContextStore, request_id: str, reply: str) -> None:
+def save_chat_reply(
+    store: ContextStore,
+    request_id: str,
+    reply: str,
+    *,
+    before_commit: Callable[[], None] | None = None,
+) -> None:
     """仅保存宿主已确认的最终答复，不保存分类输出、工具事件和内部任务材料。"""
     try:
         store.save_messages(
@@ -97,7 +103,10 @@ def save_chat_reply(store: ContextStore, request_id: str, reply: str) -> None:
                     role="assistant",
                     content=reply,
                 )
-            ]
+            ],
+            before_commit=before_commit,
         )
+    except TaskCancelledError:
+        raise
     except (TaskConflictError, TaskPersistenceError, ValueError) as error:
         raise ContextPersistenceError("开发会话答复保存结果待核实") from error

@@ -10,7 +10,7 @@ from workbench.tools.agent_tools import allows_frontend_check, fork_tool_hint
 from workbench.tools.evidence_scope import current_evidence
 from workbench.workflow.intent import ExecutionReport, ReviewReport, TaskBreakdown
 from workbench.workflow.intent.execution_report import StandaloneTestReport
-from workbench.workflow.intent.output_schema import render_output_schema
+from workbench.workflow.intent.output_schema import render_role_schema
 from workbench.workflow.intent.work_plan import (
     DEVELOPERS,
     IndependentTestReport,
@@ -431,5 +431,5 @@ def build_role_contract(
     if output_model is not None:
         if not warm:
             instructions += REPORT_FINISH
-        return instructions, render_output_schema(output_model)
+        return instructions, render_role_schema(output_model)
     return instructions, ""

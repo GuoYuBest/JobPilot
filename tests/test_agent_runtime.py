@@ -14,8 +14,13 @@ from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tracers.context import collect_runs
 
-from backend.config import DevelopmentLogSettings, DevelopmentSettings, get_development_settings
-from backend.config.settings import LlmSettings
+from backend.config import (
+    DevelopmentLogSettings,
+    DevelopmentSettings,
+    get_assist_llm,
+    get_development_settings,
+)
+from backend.config.settings import LlmSettings, LocalModels
 from workbench.agents import ROLE_REGISTRY, Role
 from workbench.logger import shutdown_llm_logging
 from workbench.models.codex_model import CodexChatModel
@@ -260,7 +265,7 @@ def test_gemma_default_does_not_grant_chat_or_execution(
 
 
 def test_unreadable_defaults_do_not_start_an_agent(local: Mock) -> None:
-    with patch("workbench.workflow.entry.get_development_settings", side_effect=ValueError):
+    with patch("workbench.workflow.entry.capture_development_snapshot", side_effect=ValueError):
         result = run_development("只读")
     assert result.status == "error" and result.request_id and result.monitor_url
     local.invoke.assert_not_called()
@@ -284,6 +289,39 @@ def test_changed_preference_applies_only_to_next_request(
         local.invoke.assert_not_called()
         assert run_development("再次审查").message == "新请求"
     assert local.invoke.call_count == 2
+
+
+def test_role_adapters_follow_the_snapshot_at_request_start(
+    local: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = get_development_settings()
+    updated = original.model_copy(update={"project_retrieval": "static"})
+    models = LocalModels.model_validate(
+        {
+            "llm": {"model": "gemma4:12b", "base_url": "http://127.0.0.1:11434"},
+            "assistance": {"default_model": "gemma4:12b"},
+        }
+    )
+    selected = models.model_copy(
+        update={"assistance": models.assistance.model_copy(update={"default_model": "gemma3:4b"})}
+    )
+    monkeypatch.setattr("backend.config._local_models", models)
+    observed: list[tuple[DevelopmentSettings, str | None]] = []
+
+    def generate(model: CodexChatModel, *args: object, **kwargs: object) -> ChatResult:
+        observed.append((model.settings, get_assist_llm("retrieval").model))
+        if model.role is None:
+            monkeypatch.setattr("backend.config._development", updated)
+            monkeypatch.setattr("backend.config._local_models", selected)
+            message = _reply(_decision(Role.CODE_REVIEWER))
+        else:
+            message = AIMessage(content="核对完成")
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+    with patch.object(CodexChatModel, "_generate", new=generate):
+        assert run_development("先检查日志").status == "routed"
+        assert run_development("再检查配置").status == "routed"
+    assert observed == [(original, "gemma4:12b")] * 2 + [(updated, "gemma3:4b")] * 2
 
 
 @pytest.mark.parametrize("gemma_default", [False, True])

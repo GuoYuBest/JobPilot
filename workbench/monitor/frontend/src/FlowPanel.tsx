@@ -77,6 +77,7 @@ type GroupProps = Props & { group: ToolGroup; compactTitle?: string; display: Di
 type GroupNode = Node<GroupProps, 'tools'>
 
 function captionFor(step: FlowStep, trace: Trace) {
+  if (step.activity === 'observed') return '近期调用 · 结果待核实'
   if (step.activity === 'stale') return '待核实 · 暂无新进展'
   if (step.activity === 'live') return '正在执行'
   if (!step.call && !step.events.length) return '计划参与 · 未见调用'
@@ -456,7 +457,7 @@ export default function FlowPanel({ flow, modes, change, ...props }: FlowProps) 
         {flow.current && (
           <button className={'flow-current ' + flow.current.activity}
             title={`跟随当前步骤 · ${stepTitle(flow.current)}`} onClick={() => props.select('')} aria-live="polite">
-            {flow.current.activity === 'live' ? '当前' : '待核实'} · {stepTitle(flow.current)}
+            {flow.current.activity === 'live' ? '当前' : flow.current.activity === 'observed' ? '近期调用' : '待核实'} · {stepTitle(flow.current)}
           </button>
         )}
         <div className="row">

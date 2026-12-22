@@ -1,7 +1,7 @@
 """只从本机日常采集请求提取故障证据。旧请求按可信来源回查白名单事件。"""
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import TypeAdapter
@@ -21,10 +21,10 @@ from workbench.monitor.backend.event_feed import iter_history
 from workbench.monitor.backend.monitor_events import MonitorEvent
 from workbench.workflow.intent.work_plan import CodeDefect
 
-from .candidate_review import Review, ReviewConflictError
+from .candidate_review import Review
 from .candidate_sources import _actor, _check_source, _row, report_source
 from .desktop_source import DesktopErrors, check_text
-from .sample_store import ReviewSource, SampleStore
+from .sample_store import ReviewSource
 
 type Row = dict[str, Any]
 type RepairAssessment = Literal["evidence_pending", "business_defect", "workbench_blocker"]
@@ -298,8 +298,10 @@ def _receipts(outcome: Row, *, terminal_only: bool = False) -> list[Incident]:
 
 
 def collect_events(
-    store: SampleStore, snapshot: ReviewSource, reviews: list[Review], days: int
-) -> tuple[ReviewSource, list[Incident]]:
+    snapshot: ReviewSource, reviews: list[Review]
+) -> tuple[str | None, list[Incident]]:
+    """重建旧批次证据供当次读取。有效归档由案例审核写入。"""
+    archive = snapshot.archive
     events: list[Incident] = []
     gap = False
     for index, run in enumerate(snapshot.runs):
@@ -312,7 +314,7 @@ def collect_events(
             continue
         if meta["source"] == "desktop":
             if not reviews:
-                return snapshot, []
+                return archive, []
             if "errors" in outcome:
                 errors = TypeAdapter(DesktopErrors).validate_python(outcome["errors"], strict=True)
                 events.extend(Incident("desktop.reported", e.message, e.stage) for e in errors)
@@ -333,17 +335,12 @@ def collect_events(
             "cancelled",
             "cancel_requested",
         ):
-            return snapshot, []
+            return archive, []
         data = outcome.get("incidents")
         if data is None and index == 0:
-            if snapshot.archive is None:
+            if archive is None:
                 archive = _legacy(meta)
-                try:
-                    store.save_case(snapshot, days, archive=archive, review=snapshot.case_review)
-                except ValueError as exc:
-                    raise ReviewConflictError from exc
-                snapshot = replace(snapshot, archive=archive)
-            data = _row(snapshot.archive or "")
+            data = _row(archive)
         if data is None:
             gap = True
         else:
@@ -394,4 +391,4 @@ def collect_events(
             )
     if events and gap:
         events.append(Incident("capture.gap", "历史或截断记录，部分过程可能缺失"))
-    return snapshot, events
+    return archive, events

@@ -212,7 +212,7 @@ export function Details({ trace, step, select, seeLogs, workflow, task }: {
   select: (step: Step) => void
   trace: Trace; step: FlowStep; seeLogs: () => void; workflow?: Workflow | null; task?: TaskView
 }) {
-  const evidence = stepEvidence(step, trace, workflow)
+  const evidence = stepEvidence(step, trace, workflow, task)
   const single = step.kind === 'agent' && !!step.agentCallId
   const parent = step.kind === 'tool' ? toolParent(step, trace) : undefined
   const events = step.events

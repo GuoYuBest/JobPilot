@@ -28,6 +28,7 @@ from .event_feed import iter_history
 from .monitor_events import MonitorEvent
 
 DAILY_PATH = "/api/daily"
+DAILY_ACTIVITY_TYPE = "application/vnd.jobpilot.daily+json"
 _logger = logging.getLogger("uvicorn.monitor")
 type _Call = tuple[Role | None, str | None]
 
@@ -53,19 +54,115 @@ class DailyTask(Measurements):
     usage: DailyUsage | None = None
 
 
-class DesktopReport(Measurements):
-    items: list[DesktopDelivery] = Field(default_factory=list)
-    tasks: list[DesktopTask] = Field(default_factory=list, exclude_if=lambda tasks: not tasks)
+class DesktopStatus(Measurements):
     skipped: int = 0
     unavailable: bool = False
 
 
-class DailyReport(Measurements):
-    items: list[DailyTask]
+class DesktopReport(DesktopStatus):
+    items: list[DesktopDelivery] = Field(default_factory=list)
+    tasks: list[DesktopTask] = Field(default_factory=list, exclude_if=lambda tasks: not tasks)
+
+
+class DailyStatus(Measurements):
     skipped: int
     legacy_missing_dispatch: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
     log_incomplete: bool = False
+
+
+class DailyReport(DailyStatus):
+    items: list[DailyTask]
     desktop: DesktopReport | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class DailyActivity(Measurements):
+    source: Literal["workbench", "desktop"]
+    id: str
+    status: TaskStatus | Literal["confirmed", "desktop-started", "desktop-delivered"]
+    summary: str | None
+    started_at: AwareDatetime | None
+    elapsed_ms: float | None
+    commit_id: str | None
+    usage: DailyUsage | None
+    record: DailyTask | DesktopTask | DesktopDelivery
+
+
+class DailyActivityReport(DailyStatus):
+    activity: list[DailyActivity]
+    desktop: DesktopStatus | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+def project_daily_activity(report: DailyReport) -> DailyActivityReport:
+    desktop = report.desktop
+    activity = [
+        DailyActivity(
+            source="workbench",
+            id=task.request_id,
+            status="confirmed" if task.evidence == "confirmed" else task.status,
+            summary=task.summary,
+            started_at=task.usage.started if task.usage else None,
+            elapsed_ms=task.usage.elapsed_ms if task.usage else None,
+            commit_id=task.commit_id,
+            usage=task.usage,
+            record=task,
+        )
+        for task in report.items
+    ]
+    if desktop:
+        activity.extend(
+            DailyActivity(
+                source="desktop",
+                id=task.task_id,
+                status=(
+                    "desktop-started"
+                    if task.status == "started"
+                    else "desktop-delivered"
+                    if task.status == "completed"
+                    else task.status
+                ),
+                summary=task.summary,
+                started_at=task.started_at,
+                elapsed_ms=task.elapsed_ms,
+                commit_id=task.delivery.commit_id if task.delivery else None,
+                usage=None,
+                record=task,
+            )
+            for task in desktop.tasks
+        )
+        activity.extend(
+            DailyActivity(
+                source="desktop",
+                id=delivery.commit_id,
+                status="desktop-delivered",
+                summary=delivery.summary,
+                started_at=None,
+                elapsed_ms=None,
+                commit_id=delivery.commit_id,
+                usage=None,
+                record=delivery,
+            )
+            for delivery in desktop.items
+        )
+    activity.sort(
+        key=lambda row: (
+            row.record.recorded_at.timestamp()
+            if isinstance(row.record, DesktopDelivery)
+            else row.started_at.timestamp()
+            if row.started_at
+            else float("-inf"),
+            row.source == "desktop",
+        ),
+        reverse=True,
+    )
+    return DailyActivityReport(
+        activity=activity,
+        skipped=report.skipped,
+        legacy_missing_dispatch=report.legacy_missing_dispatch,
+        log_incomplete=report.log_incomplete,
+        desktop=DesktopStatus(skipped=desktop.skipped, unavailable=desktop.unavailable)
+        if desktop
+        else None,
+    )
 
 
 def _read_desktop_report() -> DesktopReport | None:

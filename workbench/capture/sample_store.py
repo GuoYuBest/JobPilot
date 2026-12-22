@@ -140,10 +140,16 @@ def _load_source(db: sqlite3.Connection, alias: str) -> ReviewSource:
                 "SELECT decision, source, action FROM reviews WHERE run=? ORDER BY id", (run,)
             ):
                 history.setdefault(f"{run}.{decision}", []).append((source, action))
-    started, archive, review = db.execute(
-        "SELECT started_at,archive,review FROM runs LEFT JOIN case_files USING(run) WHERE run=?",
-        (runs[0].run,),
-    ).fetchone()
+    started = db.execute("SELECT started_at FROM runs WHERE run=?", (runs[0].run,)).fetchone()[0]
+    archive = review = None
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='case_files'"
+    ).fetchone():
+        saved = db.execute(
+            "SELECT archive,review FROM case_files WHERE run=?", (runs[0].run,)
+        ).fetchone()
+        if saved is not None:
+            archive, review = saved
     return ReviewSource(runs, history, started, archive, review)
 
 
@@ -164,18 +170,38 @@ def _reader(path: Path) -> Iterator[sqlite3.Connection]:
 
 
 def observation_sources(
-    days: int, *, request_alias: str | None = None
+    days: int,
+    *,
+    request_alias: str | None = None,
+    run: str | None = None,
+    reviewed_only: bool = False,
 ) -> Iterator[ReviewSource | None]:
     """按请求读取已收尾快照，损坏编号占一个缺口。解析及聚合在事务外进行。"""
+    if run is not None:
+        _check_id(run)
+        if request_alias is not None:
+            raise ValueError("只接受一种来源编号")
     if request_alias is not None:
         _check_id(request_alias)
     path = _checked_path(create=False)
     if not path.exists():
         return
     with _reader(path) as db:
+        if reviewed_only and not _has_reviews(db):
+            return
+        if run is not None:
+            row = db.execute("SELECT alias FROM runs WHERE run=?", (run,)).fetchone()
+            if row is None:
+                return
+            (request_alias,) = row
         aliases = db.execute(
-            "SELECT alias FROM runs "
-            + ("WHERE alias=? " if request_alias is not None else "")
+            "SELECT alias FROM runs WHERE TRUE "
+            + ("AND alias=? " if request_alias is not None else "")
+            + (
+                "AND alias IN (SELECT runs.alias FROM reviews JOIN runs USING(run)) "
+                if reviewed_only
+                else ""
+            )
             + "GROUP BY alias "
             "HAVING MAX(updated_at)>? AND COUNT(outcome)=COUNT(*)",
             (*((request_alias,) if request_alias is not None else ()), _cutoff(days)),
@@ -190,7 +216,8 @@ def observation_sources(
         except (ValueError, TypeError):
             yield None
             continue
-        yield snapshot
+        if not reviewed_only or snapshot.history:
+            yield snapshot
 
 
 class SampleStore:

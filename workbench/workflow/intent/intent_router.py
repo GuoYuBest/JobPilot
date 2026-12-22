@@ -1,7 +1,8 @@
 """校验全部候选角色后独立调用，任何角色都不作为默认接收者。"""
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack
 from threading import Lock
 from typing import Literal
 
@@ -18,6 +19,7 @@ from workbench.logger.workflow_progress import Note
 from .development_flow import DevelopmentFlow
 from .execution_report import ExecutionReport, ReuseReview
 from .intent_recognition import Intent, IntentDecision, build_recognizer, recognize_intent
+from .output_schema import parse_role_output
 from .plan_execution import Stop, run_plan
 from .role_dispatch import RoleDispatch
 from .task_state import (
@@ -29,6 +31,7 @@ from .task_state import (
     TaskPersistenceError,
     TaskRecorder,
     UnconfirmedResultError,
+    WorkspaceBusyError,
 )
 from .work_plan import (
     DEVELOPERS,
@@ -112,6 +115,7 @@ class IntentRouter:
         plan_execution: bool = False,
         prepare_only: bool = False,
         recorder: TaskRecorder | None = None,
+        execution_guard: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> RouteResult:
         """处理一条用户消息。历史属于当前请求，不写入单例。"""
         if not text.strip():
@@ -242,7 +246,9 @@ class IntentRouter:
             verify_frontend=allow_execution is True and verify_frontend is True,
             managed_preflight=managed_preflight is True,
         )
-        return _dispatch_roles(dispatch, DevelopmentFlow(request_id) if should_plan else None)
+        return _dispatch_roles(
+            dispatch, DevelopmentFlow(request_id) if should_plan else None, execution_guard
+        )
 
 
 def _collect_review(reviews: dict[Role, ReuseReview], role: Role, review: ReuseReview) -> None:
@@ -280,7 +286,7 @@ def _prepare_plan(dispatch: RoleDispatch, flow: DevelopmentFlow) -> Stop | None:
             flow.start_analysis(prepare_only=dispatch.prepare_only)
             reply = dispatch.invoke(Role.PROJECT_MANAGER, "document")
             check = "需求分析"
-            analysis = RequirementAnalysis.model_validate_json(reply)
+            analysis = parse_role_output(RequirementAnalysis, reply)
             check = "文档定稿"
             document = analysis.to_document()
             check = None
@@ -308,7 +314,7 @@ def _prepare_plan(dispatch: RoleDispatch, flow: DevelopmentFlow) -> Stop | None:
         if plan is None:
             reply = dispatch.invoke(Role.PROJECT_MANAGER, "breakdown")
             check = "任务拆分"
-            plan = TaskBreakdown.model_validate_json(reply)
+            plan = parse_role_output(TaskBreakdown, reply)
             check = None
             if not plan.matches_roles(roles, optional):
                 raise ValueError("计划与本轮角色范围或独立测试顺序不一致")
@@ -342,7 +348,11 @@ def _prepare_plan(dispatch: RoleDispatch, flow: DevelopmentFlow) -> Stop | None:
         return "error", message + (f"首项校验错误（下标从 0 开始）{issue}。" if issue else "")
 
 
-def _dispatch_roles(dispatch: RoleDispatch, flow: DevelopmentFlow | None) -> RouteResult:
+def _dispatch_roles(
+    dispatch: RoleDispatch,
+    flow: DevelopmentFlow | None,
+    execution_guard: Callable[[], AbstractContextManager[None]] | None = None,
+) -> RouteResult:
     """有计划的开发按依赖推进，讨论、草案和直接测试保留原有答复契约。"""
     intent = dispatch.decision.intent
     roles = dispatch.roles
@@ -368,53 +378,10 @@ def _dispatch_roles(dispatch: RoleDispatch, flow: DevelopmentFlow | None) -> Rou
         )
 
     try:
-        dispatch.bind(role for role in dispatch.models if role not in dispatch.optional)
-        if flow is not None:
-            stopped = _prepare_plan(dispatch, flow)
-            if stopped:
-                return finish(*stopped)
-            plan = dispatch.state.breakdown
-            assert plan is not None
-            dispatch.bind(task.role for task in plan.tasks)
-
-            def collect(number: int | None, report: Report) -> None:
-                role = plan.tasks[number - 1].role if number else Role.CODE_REVIEWER
-                label = f"T{number} · {role.value}" if number else role.value
-                replies.append(f"【{label}】\n{report.message}")
-                if (
-                    isinstance(report, ExecutionReport | IndependentTestReport)
-                    and report.reuse_review
-                ):
-                    _collect_review(reviews, role, report.reuse_review)
-
-            stopped = run_plan(dispatch, flow, collect)
-            if stopped:
-                return finish(*stopped)
-        else:
-            for role in roles:
-                if intent == "execution":
-                    receipt = dispatch.invoke_report(role)
-                    if not isinstance(receipt, ExecutionReport):
-                        return finish(
-                            "error",
-                            f"【{role.value}】\n执行回执或复用依据无效。{_EXECUTION_UNCONFIRMED}",
-                        )
-                    reply = receipt.message
-                    if receipt.reuse_review is not None:
-                        _collect_review(reviews, role, receipt.reuse_review)
-                    if receipt.status != "completed":
-                        return finish(
-                            "unavailable" if receipt.status == "blocked" else "error",
-                            f"【{role.value}】\n{reply}",
-                        )
-                else:
-                    reply = dispatch.invoke(role)
-                if not reply.strip():
-                    return finish("error", "角色答复不完整。")
-                replies.append(f"【{role.value}】\n{reply}" if len(roles) > 1 else reply)
-                if intent == "execution" and not is_request_tracked(request_id):
-                    log_event("request.tracking.failed", "执行期间监测中断", level=logging.ERROR)
-                    return finish("error", _EXECUTION_UNCONFIRMED)
+        with ExitStack() as stack:
+            return _run_roles(dispatch, flow, stack, execution_guard, finish, replies, reviews)
+    except WorkspaceBusyError:
+        raise
     except TaskCancelledError:
         if flow is not None and recorder is not None:
             flow.cancel(recorder.state)
@@ -442,6 +409,66 @@ def _dispatch_roles(dispatch: RoleDispatch, flow: DevelopmentFlow | None) -> Rou
         if isinstance(error, UnconfirmedResultError):
             return finish("error", "角色或摘要调用结果未确认，勿自动重试。")
         return finish("error", "角色调用失败，未获得完整答复。")
+
+
+def _run_roles(
+    dispatch: RoleDispatch,
+    flow: DevelopmentFlow | None,
+    stack: ExitStack,
+    execution_guard: Callable[[], AbstractContextManager[None]] | None,
+    finish: Callable[..., RouteResult],
+    replies: list[str],
+    reviews: dict[Role, ReuseReview],
+) -> RouteResult:
+    intent = dispatch.decision.intent
+    roles = dispatch.roles
+    dispatch.bind(role for role in dispatch.models if role not in dispatch.optional)
+    if flow is not None:
+        stopped = _prepare_plan(dispatch, flow)
+        if stopped:
+            return finish(*stopped)
+    if intent == "execution" and execution_guard is not None:
+        stack.enter_context(execution_guard())
+    if flow is not None:
+        plan = dispatch.state.breakdown
+        assert plan is not None
+        dispatch.bind(task.role for task in plan.tasks)
+
+        def collect(number: int | None, report: Report) -> None:
+            role = plan.tasks[number - 1].role if number else Role.CODE_REVIEWER
+            label = f"T{number} · {role.value}" if number else role.value
+            replies.append(f"【{label}】\n{report.message}")
+            if isinstance(report, ExecutionReport | IndependentTestReport) and report.reuse_review:
+                _collect_review(reviews, role, report.reuse_review)
+
+        stopped = run_plan(dispatch, flow, collect)
+        if stopped:
+            return finish(*stopped)
+    else:
+        for role in roles:
+            if intent == "execution":
+                receipt = dispatch.invoke_report(role)
+                if not isinstance(receipt, ExecutionReport):
+                    return finish(
+                        "error",
+                        f"【{role.value}】\n执行回执或复用依据无效。{_EXECUTION_UNCONFIRMED}",
+                    )
+                reply = receipt.message
+                if receipt.reuse_review is not None:
+                    _collect_review(reviews, role, receipt.reuse_review)
+                if receipt.status != "completed":
+                    return finish(
+                        "unavailable" if receipt.status == "blocked" else "error",
+                        f"【{role.value}】\n{reply}",
+                    )
+            else:
+                reply = dispatch.invoke(role)
+            if not reply.strip():
+                return finish("error", "角色答复不完整。")
+            replies.append(f"【{role.value}】\n{reply}" if len(roles) > 1 else reply)
+            if intent == "execution" and not is_request_tracked(dispatch.request_id):
+                log_event("request.tracking.failed", "执行期间监测中断", level=logging.ERROR)
+                return finish("error", _EXECUTION_UNCONFIRMED)
     log_event("intent.routed", "意图路由完成", role_count=len(roles), intent=intent)
     return finish("routed")
 

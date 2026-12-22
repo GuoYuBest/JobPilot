@@ -168,6 +168,25 @@ test('已保存的旧调用不被滞后流程点亮，实时节点跨签收保�
   assert.equal(executionFlow(ended, workflow, task).stages.find(s => s.id === flow.current?.id)?.state, 'success')
 })
 
+test('持久任务的待核实和取消优先于旧日志，近期调用只能用于定位', () => {
+  const call = { ...dev, agent_call_id: other }
+  const [live] = buildTraces([start, call], now)
+  const task = { ...plan, status: 'unconfirmed' as const, recent_call: other }
+  const recent = executionFlow(live, workflow, task)
+  assert.equal(recent.current?.agentCallId, other)
+  assert.equal(recent.current?.activity, 'observed')
+  assert.equal(recent.current?.state, 'unknown')
+  assert.ok(!recent.stages.some(step => step.state === 'running'))
+  assert.equal(executionFlow(live, workflow, { ...task, recent_call: id }).current, undefined)
+  assert.equal(executionFlow(live, workflow, { ...task, recent_call: null }).current, undefined)
+  const [old] = buildTraces([start, call, event('request.finished', undefined, 'routed')], now)
+  const done = executionFlow(old, workflow, task)
+  assert.equal(done.current, undefined)
+  assert.equal(done.stages.find(step => step.kind === 'result')?.state, 'unknown')
+  const cancelled = executionFlow(old, workflow, { ...task, status: 'cancel_requested', recent_call: null })
+  assert.equal(cancelled.stages.find(step => step.kind === 'result')?.state, 'blocked')
+})
+
 test('修改返修任务、依赖和定位时不影响原计划或另一份返修记录', () => {
   const original = structuredClone(plan)
   const first = repairHistory().task

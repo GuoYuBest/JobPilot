@@ -81,6 +81,14 @@ export type TaskView = {
   actions: DecisionAction[]
   requires_execution_authorization: boolean
   decision_token: string | null
+  recent_call?: string | null
+  execution_handoff?: {
+    accepted_revision: number
+    authorized: boolean
+    accepted_at: string
+    claimed_at: string | null
+    deferred: boolean
+  }
 }
 
 export function isTaskKey(id: unknown): id is string {
@@ -89,6 +97,18 @@ export function isTaskKey(id: unknown): id is string {
 
 function isAction(value: unknown): value is DecisionAction {
   return typeof value === 'string' && Object.hasOwn(actionNames, value)
+}
+
+function validHandoff(value: unknown, revision: number) {
+  if (value === undefined) return true
+  if (!isObject(value)) return false
+  const { accepted_revision, authorized, accepted_at, claimed_at, deferred } = value
+  return isTaskId(accepted_revision) && accepted_revision <= revision &&
+    typeof deferred === 'boolean' &&
+    typeof authorized === 'boolean' && typeof accepted_at === 'string' &&
+    Number.isFinite(Date.parse(accepted_at)) &&
+    (claimed_at === null || (typeof claimed_at === 'string' &&
+      Date.parse(claimed_at) >= Date.parse(accepted_at)))
 }
 
 function isReceipt(value: unknown, ids: Set<number>): value is TaskReceipt {
@@ -208,6 +228,10 @@ function isTaskView(value: unknown, id: string): value is TaskView {
       : isDispatchPlan(value.dispatch, ids, developerIds.size > 0)) &&
     validPreflightChecks(value.preflight_checks, developerIds) &&
     Array.isArray(value.dispatch_runs) && value.dispatch_runs.every(run => isDispatchRun(run, ids)) &&
+    validHandoff(value.execution_handoff, revision) &&
+    (value.recent_call === undefined || value.recent_call === null ||
+      (status === 'unconfirmed' && isTaskKey(value.recent_call) &&
+        value.dispatch_runs.every(run => run.agent_call_id !== value.recent_call))) &&
     Array.isArray(value.receipts) && value.receipts.every(row => isReceipt(row, ids)) &&
     validCallLinks(value.dispatch_runs, value.receipts) &&
     validBatches(value.defect_batches, tasks, value.repair_rounds, task_id, completed_ids,
@@ -253,6 +277,10 @@ export async function readTaskSummaries(signal: AbortSignal): Promise<Map<string
   const response = await fetch('/api/tasks/summaries', { ...readOptions, signal })
   if (response.status !== 200) throw Error()
   const data: unknown = await response.json()
+  return summaryMap(data)
+}
+
+function summaryMap(data: unknown) {
   if (!isObject(data)) throw Error()
   const summaries = new Map<string, string>()
   for (const [id, text] of Object.entries(data)) {
@@ -260,6 +288,36 @@ export async function readTaskSummaries(signal: AbortSignal): Promise<Map<string
     summaries.set(id, text)
   }
   return summaries
+}
+
+export type TaskHistoryStatus = {
+  revision: number
+  status: keyof typeof taskStatuses
+  delivered: boolean
+}
+
+export async function readTaskHistory(signal: AbortSignal): Promise<{
+  summaries: ReadonlyMap<string, string>
+  states?: ReadonlyMap<string, TaskHistoryStatus>
+}> {
+  const response = await fetch('/api/tasks/summaries', {
+    ...readOptions, signal, headers: { Accept: 'application/vnd.jobpilot.task-history+json' },
+  })
+  if (response.status !== 200) throw Error()
+  const data: unknown = await response.json()
+  if (!isObject(data) || !Object.hasOwn(data, 'states')) return { summaries: summaryMap(data) }
+  if (Object.keys(data).length !== 2 || !isObject(data.states)) throw Error()
+  const states = new Map<string, TaskHistoryStatus>()
+  for (const [id, record] of Object.entries(data.states)) {
+    if (!isTaskKey(id) || !isObject(record) || Object.keys(record).length !== 3
+      || !isTaskId(record.revision) || typeof record.status !== 'string'
+      || !Object.hasOwn(taskStatuses, record.status) || typeof record.delivered !== 'boolean'
+      || (record.delivered && record.status !== 'completed')) throw Error()
+    states.set(id, {
+      revision: record.revision, status: record.status as TaskHistoryStatus['status'], delivered: record.delivered,
+    })
+  }
+  return { summaries: summaryMap(data.summaries), states }
 }
 
 export class TaskReadError extends Error {

@@ -10,6 +10,7 @@ from backend.config import DevelopmentSettings, get_development_settings
 from workbench.agents import ROLE_REGISTRY
 from workbench.capture.session import capture_request
 from workbench.logger import configure_llm_logging, is_request_tracked, log_event, request_context
+from workbench.logger.llm_log import get_llm_log_directory
 from workbench.models.codex_workspace import CHILD_MARKER
 from workbench.workflow.intent.intent_router import match_roles
 from workbench.workflow.intent.task_state import TaskPersistenceError
@@ -66,13 +67,14 @@ def is_initial_linked_planning(task: DevelopmentTask) -> bool:
     """关联任务首次只读确认后、首个角色调用前的快照。"""
     return (
         task.repair_origin is not None
-        and task.revision == 2
         and task.state.status == "ready"
         and task.state.breakdown is None
-        and len(task.timeline) == 1
+        and not task.state.dispatch_runs
+        and bool(task.timeline)
         and task.timeline[0].action == "confirm"
         and task.timeline[0].expected_revision == 1
         and not task.timeline[0].authorized
+        and all(item.action == "confirm" and not item.authorized for item in task.timeline)
     )
 
 
@@ -86,7 +88,19 @@ def get_decision_actions(task: DevelopmentTask) -> tuple[DecisionAction, ...]:
         )
     if task.state.needs_intervention and task.state.status == "waiting_confirmation":
         return ("cancel",)
+    if (
+        task.state.status == "ready"
+        and task.execution_handoff is not None
+        and not task.execution_handoff.deferred
+    ):
+        return ("cancel",)
     if task.state.breakdown is None:
+        if (
+            task.state.status == "ready"
+            and task.execution_handoff is not None
+            and task.execution_handoff.deferred
+        ):
+            return ("confirm", "cancel")
         if task.repair_origin is not None and (
             task.state.status == "waiting_confirmation"
             or (task.state.status == "ready" and task.timeline)
@@ -150,6 +164,17 @@ def validate_linked_repair(task: DevelopmentTask) -> None:
     validate_repair_case(origin)
 
 
+def check_execution_handoff(task: DevelopmentTask, settings: DevelopmentSettings) -> bool:
+    """重新核对确认后可能变化的条件，返回早已记录的当次授权。"""
+    handoff = task.execution_handoff
+    if handoff is None or handoff.claimed_at is not None or task.is_evaluation:
+        raise TaskConflictError("找不到尚未领取的确认")
+    check_resume_config(task, settings, execute=handoff.authorized)
+    _check_scope(task, execute=handoff.authorized)
+    validate_linked_repair(task)
+    return handoff.authorized
+
+
 def _require_linked_monitoring(session: TaskSession) -> None:
     if not is_request_tracked(session.request_id):
         try:
@@ -157,6 +182,18 @@ def _require_linked_monitoring(session: TaskSession) -> None:
         except TaskPersistenceError as error:
             raise OSError("关联修复监测中断，停止状态待核实") from error
         raise OSError("关联修复监测中断，未启动角色")
+
+
+def _has_recorded_start(task: DevelopmentTask, settings: DevelopmentSettings) -> bool:
+    from workbench.monitor.backend.event_feed import iter_history
+
+    directory = get_llm_log_directory(settings.logging)
+    return any(
+        event is not None
+        and event.request_id == task.request_id
+        and event.event == "request.started"
+        for event in iter_history(directory)
+    )
 
 
 def apply_task_decision(task: DevelopmentTask, decision: TaskDecision) -> TaskSession:
@@ -186,7 +223,7 @@ def apply_task_decision(task: DevelopmentTask, decision: TaskDecision) -> TaskSe
         elapsed_ms = round((perf_counter() - started) * 1000, 2)
         if decision.action == "confirm":
             is_linked_start = is_initial_linked_planning(session.task)
-            if is_linked_start:
+            if is_linked_start and (not task.timeline or not _has_recorded_start(task, settings)):
                 log_request_start(task.request.text, execute=False, entry="manual")
                 _require_linked_monitoring(session)
             log_event(
