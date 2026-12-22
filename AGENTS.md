@@ -2,6 +2,8 @@
 
 Codex 直接处理需求（含讨论和方案评估）须先按[需求规则](.agents/rules/03-requirements.md)核实现状再建议，证据不足不得定论。
 
+开发、验证和协作一律沿用项目现有工作区，主 Codex 和子 Agent 均禁止新建 Git worktree。
+
 仅 Codex 直接开发须先读[协作流程](.agents/README.md)。开发前须读并遵守[工作台](workbench/ARCHITECTURE.md)或[其余模块](ARCHITECTURE.md)的架构和安全约束，跨模块均读。先读目标目录 README.md 和相关[验收场景](tests/acceptance.md)。缺资料须说明影响，不得声称已查。
 
 获准进行 [JP-001](workbench/evaluation/README.md#jp-001-独占定位实验) 整题验证时，只跑 Gemma 独占组。默认组或直连组须用户明确要求才运行。优先比较历次独占组，已有默认组仅作历史参考，注明版本差异。
