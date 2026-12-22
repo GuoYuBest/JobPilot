@@ -84,7 +84,11 @@ def test_requires_same_origin_and_current_task_token(
     path = f"/api/tasks/{task.request_id}"
     endpoint = path + "/decisions"
     payload = {"action": "cancel", "expected_revision": task.revision}
-    assert client.get(path).status_code == 403
+    for site in ({}, {"Sec-Fetch-Site": "cross-site"}):
+        refused = client.get(path, headers=site)
+        assert refused.status_code == 403
+        assert "preflight_checks" not in refused.json()
+    assert client.get(path, headers=_SITE).json()["preflight_checks"] == []
     assert client.get("/api/tasks", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
     headers = _headers(client, path)
     for name in headers:

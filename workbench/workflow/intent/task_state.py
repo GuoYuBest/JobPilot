@@ -215,13 +215,13 @@ class TaskState(BaseModel):
             and self.document.preflight_cases.intersection(plan.tasks[number - 1].case_ids)
         )
 
-    def missing_preflight_ids(self) -> tuple[int, ...]:
+    def missing_preflight_ids(self, *, include_interrupted_prefix: bool = False) -> tuple[int, ...]:
         plan = self.breakdown
         if not plan or not self.document or not self.document.preflight_cases:
             return ()
         verified = {
             run.task_id
-            for run in self.receipt_runs()
+            for run in self.receipt_runs(include_interrupted_prefix=include_interrupted_prefix)
             if run.phase == "task" and run.proof and run.proof.preflight_verified
         }
         return tuple(

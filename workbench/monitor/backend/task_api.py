@@ -107,6 +107,11 @@ def _iter_receipts(state: TaskState) -> Iterator[TaskReceipt]:
             cycle += 1
 
 
+class PreflightCheck(BaseModel):
+    task_id: int
+    verified: bool
+
+
 class TaskView(BaseModel):
     """本机页面可核对任务摘要与子任务回执，不返回对话历史或完整快照。"""
 
@@ -128,6 +133,7 @@ class TaskView(BaseModel):
     tasks: tuple[PlannedTask, ...]
     dispatch: DispatchPlan | None
     dispatch_runs: tuple[DispatchRun, ...]
+    preflight_checks: tuple[PreflightCheck, ...]
     summary: str | None
     receipts: tuple[TaskReceipt, ...]
     defect_batches: tuple[DefectBatch, ...] = Field(max_length=MAX_REPAIR_ROUNDS + 1)
@@ -213,6 +219,8 @@ def create_task_router() -> APIRouter:
             state = task.state
             actions = get_decision_actions(task)
             document = state.document
+            plan = state.breakdown
+            missing_preflight = set(state.missing_preflight_ids(include_interrupted_prefix=True))
             return TaskView(
                 request_id=task.request_id,
                 revision=task.revision,
@@ -241,6 +249,11 @@ def create_task_router() -> APIRouter:
                 defect_batches=tuple(_iter_defect_batches(state)),
                 dispatch=state.breakdown.dispatch if state.breakdown else None,
                 dispatch_runs=tuple(map(public_dispatch_run, state.dispatch_runs)),
+                preflight_checks=tuple(
+                    PreflightCheck(task_id=number, verified=number not in missing_preflight)
+                    for number in (plan.developer_ids if plan else ())
+                    if state.requires_preflight(number)
+                ),
                 tasks=tuple(
                     PlannedTask(id=number, **item.model_dump(by_alias=True, exclude={"case_ids"}))
                     for number, item in enumerate(state.breakdown.tasks, 1)

@@ -278,7 +278,8 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 | `dispatch` | 项目经理建议。含难度 `difficulty`、风险 `risk`、分工依据 `reason`、建议策略 `strategy` 和分配项 `assignments`。每项按 `task_id` 提供建议推理档位 `effort` 和上下文定位编号 `locations`，0 号任务指只读审查。仅未生成计划时为 `null`，纯测试计划同样须有建议 |
 | `dispatch_runs` | 按保存顺序返回角色 `role`、阶段 `phase`、原编号 `task_id`、实际调用模型 `model`、档位 `effort`、修复时是否升级 `escalated`、输入上下文字符数 `context_chars`、完整命中数 `reused_reads` 和有效搜读数 `eligible_reads`。可选明细见下文。需求文档、拆分和审查的任务编号为 `null`。可空指标未知时为 `null`，没有记录时为 `[]` |
 | `task_id`、`completed_ids`、`repair_rounds` | 下一项编号或 `null`、已完成编号和全任务修复计数。取消和人工确认不消耗修复次数 |
-| `stop_reason` | 正常时为 `null`。运行异常或受阻为 `agent_error`，监测中断为 `monitor_interrupted`，无效回执为 `invalid_receipt`，未取得可核实结果（含调用中）为 `unknown_result`，用尽三轮仍有缺陷为 `repair_limit` |
+| `preflight_checks` | 按计划顺序列出需要开工核验的开发项，每项仅含 `task_id` 和 `verified`。仅有可核实的首次开发开工签收时为 `true`。后续调用中断或取消时，仅保留中断前已配对的回执证据。旧计划、未定稿及无核验要求时返回 `[]`。读取不授予执行权限 |
+| `stop_reason` | 正常时为 `null`。运行异常或受阻为 `agent_error`，监测中断为 `monitor_interrupted`，无效回执为 `invalid_receipt`，未取得可核实结果（含调用中）为 `unknown_result`，用尽三轮仍有缺陷为 `repair_limit`，宿主无法核验开工时序为 `preflight_unverified` |
 | `timeline` | 按提交顺序保存的人工操作，每项含 `action`、`expected_revision`、`timestamp` 和 `authorized`。操作记录不授予权限 |
 | `actions`、`requires_execution_authorization`、`decision_token` | 当前状态允许的操作、确认时是否需明确授权执行、绑定当前来源及完整快照的令牌。无可用操作时为 `[]`、`false`、`null`。不得因需要授权就默认勾选 |
 

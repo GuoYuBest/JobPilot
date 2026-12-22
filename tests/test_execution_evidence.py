@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from test_development import (
     _AUDIT,
@@ -37,6 +38,7 @@ from workbench.logger.swe_usage import TurnMeter
 from workbench.models import swe_driver
 from workbench.models.codex_workspace import codex_command
 from workbench.models.swe_driver import _Session
+from workbench.monitor.backend.monitor_api import create_app
 from workbench.tools import agent_tools, check_tools
 from workbench.tools.execution_evidence import (
     VerificationEvidence,
@@ -600,6 +602,19 @@ def test_host_preflight_gate_keeps_independent_business_receipts(
     assert state.status == ("blocked" if is_blocked else "completed")
     assert state.reports[-1].status == "completed"
     assert next(run for run in state.receipt_runs() if run.phase == "test").proof == proof
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8765") as client:
+        response = client.get(
+            f"/api/tasks/{result.request_id}", headers={"Sec-Fetch-Site": "same-origin"}
+        )
+    assert response.status_code == 200
+    detail = response.json()
+    assert detail["preflight_checks"] == (
+        [{"task_id": 1, "verified": scenario == "verified"}] if marked else []
+    )
+    assert all(
+        "proof" not in run and "standard_tools" not in run for run in detail["dispatch_runs"]
+    )
+    assert get_development_task(result.request_id) == task
     prompts = [call.kwargs["input"].decode() for call in cli.call_args_list]
     assert ('"requires_preflight":true' in prompts[3]) is marked
     assert '"requires_preflight":true' not in prompts[4]
@@ -616,6 +631,45 @@ def test_host_preflight_gate_keeps_independent_business_receipts(
         assert resumed.status == "unavailable"
         assert get_development_task(result.request_id) == task
         assert "宿主无法核实开工测试" in (tmp_path / "llm.jsonl").read_text(encoding="utf8")
+
+
+def test_task_detail_keeps_signed_preflight_when_test_receipt_is_missing(
+    cli: Mock, tmp_path: Path
+) -> None:
+    document = {
+        **_DOCUMENT,
+        "acceptance": [{**_CASES[0], "requires_preflight": True}, *_CASES[1:]],
+    }
+    _set_replies(
+        cli,
+        _decision("execution", _BACKEND),
+        json.dumps(document),
+        _development_plan(_BACKEND_TASK),
+        _completed("开发完毕"),
+        "没有合规的独立测试回执",
+    )
+    proof = VerificationEvidence(tests_passed=1, verified_targets=(_FILE,))
+    development = proof.model_copy(update={"preflight_verified": True})
+    with patch(
+        "workbench.tools.execution_evidence._Stage.snapshot", side_effect=[development, proof]
+    ):
+        result = run_development(ChatRequest(text="按城市筛选岗位"), execute=True)
+    assert result.request_id and result.status == "error"
+    task = get_development_task(result.request_id)
+    assert task is not None
+    state = task.state
+    assert state.status == "unconfirmed" and state.stop_reason == "invalid_receipt"
+    assert state.dispatch_runs[-1].phase == "test" and state.dispatch_runs[-1].proof == proof
+    assert state.receipt_runs() == () and state.missing_preflight_ids() == (1,)
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8765") as client:
+        response = client.get(
+            f"/api/tasks/{result.request_id}", headers={"Sec-Fetch-Site": "same-origin"}
+        )
+    assert response.status_code == 200
+    detail = response.json()
+    assert detail["preflight_checks"] == [{"task_id": 1, "verified": True}]
+    assert all(receipt["kind"] == "development" for receipt in detail["receipts"])
+    assert detail["actions"] == ["cancel"] and get_development_task(result.request_id) == task
 
 
 @pytest.mark.parametrize("combined", [True, False])
