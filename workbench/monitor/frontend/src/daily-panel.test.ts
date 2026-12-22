@@ -92,6 +92,12 @@ test('日常任务默认选择最新记录，可按状态和提交筛选，刷�
   await fire(search, 'input')
   assert.equal(picker().attributes.has('disabled'), false)
   assert.equal(page.one('a', '查看运行监测').attributes.get('href'), '#request=' + task.request_id)
+  for (const query of [task.request_id, '#aaaaaaaa', task.summary!, 'bbbbbbb']) {
+    search.value = query
+    await fire(search, 'input')
+    assert.deepEqual(picker().all('option').map(option => option.attributes.get('value')), [task.request_id])
+  }
+  assert.deepEqual(reads, ['/api/daily', firstUrl, firstUrl])
   failed = true
   await fire(page.one('button', '刷新任务'))
   assert.match(page.textContent, /读取失败.*保留上次读取的结果.*更新列表提示.*1,243/s)
@@ -114,6 +120,63 @@ const blocked: DailyTask = {
   ...task, request_id: 'c'.repeat(32), summary: '核对受阻任务', status: 'blocked',
   phase: 'task', revision: 5, evidence: 'development', commit_id: null, repair_rounds: 0, usage: null,
 }
+
+test('监测链接精确筛选工作台任务并保留地址和状态', async t => {
+  const list = '/api/daily'
+  const target = { ...blocked, request_id: task.request_id.slice(0, -1) + 'b' }
+  const hash = '#request=' + target.request_id
+  const missing = '#request=' + 'd'.repeat(32)
+  const external = 'https://example.test/' + hash
+  const malformed = '#request&foo=bar'
+  const reads: string[] = []
+  const data: DailyReport = {
+    items: [{ ...task, summary: [hash, missing, external, malformed.slice(1)].join(' ') }, target],
+    skipped: 0, log_incomplete: false,
+  }
+  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+    if (!url.startsWith(list)) return Response.json([])
+    reads.push(url)
+    assert.equal(options.method, 'GET')
+    if (url === list) return Response.json(data)
+    if (url === list + '/' + task.request_id) return Response.json(detail)
+    assert.equal(url, list + '/' + target.request_id)
+    return Response.json({ ...blockedDetail(), task: target })
+  })
+  const { page, browser, fire } = await mountMonitor(t, 'fixture')
+  await act(async () => {
+    browser.location.hash = '#swe-daily'
+    browser.dispatchEvent(new Event('hashchange'))
+  })
+  const address = browser.location.href
+  const search = page.all('input').find(node => node.attributes.get('aria-label') === '搜索日常开发任务')
+  const picker = page.all('select').find(node => node.attributes.get('aria-label') === '选择开发任务')
+  const state = page.all('select').find(node => node.attributes.get('aria-label') === '筛选任务状态')
+  assert.ok(search && picker && state)
+  const query = async (value: string) => {
+    search.value = value
+    await fire(search, 'input')
+    assert.equal(browser.location.href, address)
+    return picker.all('option').map(option => option.attributes.get('value'))
+  }
+  const entry = browser.location.origin + browser.location.pathname
+  assert.deepEqual(await query(entry + hash), [target.request_id])
+  assert.deepEqual(await query(hash), [target.request_id])
+  const expectedReads = [list, list + '/' + task.request_id, list + '/' + target.request_id]
+  assert.deepEqual(reads, expectedReads)
+  for (const value of [missing, external, entry + 'other' + hash, entry, entry + '#swe-daily',
+    hash + '&request=' + task.request_id, '#request=%zz', '#request=short', malformed]) {
+    await query(value)
+    assert.ok(picker.attributes.has('disabled'), value)
+    assert.match(page.textContent, /没有符合筛选条件的任务/)
+    assert.deepEqual(reads, expectedReads)
+  }
+  state.value = 'confirmed'
+  await fire(state, 'change')
+  await query(hash)
+  assert.ok(picker.attributes.has('disabled'))
+  assert.deepEqual(reads, expectedReads)
+})
+
 const timestamp = '2026-01-01T00:00:00Z'
 const detail: DailyDetailData = {
   task, log_incomplete: false, stop_reason: null,

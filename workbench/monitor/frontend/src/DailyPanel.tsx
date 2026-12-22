@@ -5,13 +5,27 @@ import { DesktopDelivery } from './DesktopDelivery'
 import { readDaily, type DailyTask, type DesktopDelivery as DesktopRecord } from './daily-report'
 import { evidenceLabels } from './evaluation'
 import { stamp } from './EvaluationParts'
-import { taskStatuses } from './task-api'
+import { readRequestPin } from './request-link'
+import { isTaskKey, taskStatuses } from './task-api'
 import { useTaskRead } from './use-task-read'
 
 type DailyChoice = DailyTask | DesktopRecord
 
 const isWorkbench = (item: DailyChoice): item is DailyTask => 'request_id' in item
 const choiceKey = (item: DailyChoice) => isWorkbench(item) ? item.request_id : `desktop:${item.commit_id}`
+
+// undefined 保留普通搜索，null 表示链接查询无匹配。
+function readSearchRequest(query: string): string | null | undefined {
+  let hash = query
+  if (!/^#request(?:[=&]|$)/i.test(query)) {
+    if (!/^(?:[a-z][a-z\d+.-]*:\/\/|https?:|\/\/)/i.test(query)) return undefined
+    const url = URL.parse(query)
+    if (!url || url.origin !== window.location.origin || url.pathname !== window.location.pathname) return null
+    hash = url.hash
+  }
+  const id = readRequestPin(hash)
+  return isTaskKey(id) ? id : null
+}
 
 function taskLabel(task: DailyChoice) {
   const chars = Array.from(task.summary ?? '开发任务')
@@ -36,10 +50,14 @@ export function DailyPanel({ heading }: { heading: ReactNode }) {
   const [refreshIndex, setRefreshIndex] = useState(0)
   const items = data?.items ?? []
   const desktop = data?.desktop
-  const term = query.trim().replace(/^#/, '').toLowerCase()
+  const search = query.trim()
+  const request = readSearchRequest(search)
+  const term = search.replace(/^#/, '').toLowerCase()
   const rows = items.filter(t => (!state || (t.evidence === 'confirmed' ? 'confirmed' : t.status) === state)
-    && (!term || t.request_id.includes(term) || t.commit_id?.includes(term) || t.summary?.toLowerCase().includes(term)))
-  const registered = (desktop?.items ?? []).filter(item => (!state || state === 'desktop-delivered')
+    && (request === undefined
+      ? !term || t.request_id.includes(term) || t.commit_id?.includes(term) || t.summary?.toLowerCase().includes(term)
+      : t.request_id === request))
+  const registered = (desktop?.items ?? []).filter(item => request === undefined && (!state || state === 'desktop-delivered')
     && (!term || item.commit_id.includes(term) || item.summary.toLowerCase().includes(term)))
   const choices: DailyChoice[] = [...registered, ...rows]
   const latestRun = rows[0]?.usage?.started
@@ -85,7 +103,7 @@ export function DailyPanel({ heading }: { heading: ReactNode }) {
             <option value={key} key={key}>{label}</option>)}
         </select>
         <label className="search"><Search size={16} /><input type="search" aria-label="搜索日常开发任务"
-          placeholder="任务摘要、请求编号或提交" value={query} onChange={e => setQuery(e.target.value)} /></label>
+          placeholder="任务摘要、请求编号、提交或监测链接" value={query} onChange={e => setQuery(e.target.value)} /></label>
       </div>
     </section>}
     {task && (isWorkbench(task)
