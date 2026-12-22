@@ -72,6 +72,7 @@ class ToolBody(_Record):
     status: Literal["ok", "empty", "error"]
     text: str = Field(max_length=BATCH_LIMIT)
     truncated: bool
+    review_bundle: bool | None = None
     gaps: list[ReadGap] | None = Field(default=None, min_length=1, max_length=8)
     next_reads: list[NextRead] | None = Field(default=None, min_length=1, max_length=8)
     error: str | None = None
@@ -128,8 +129,19 @@ def _parse_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
-def _validate_body(name: str, reply: _Reply, body: ToolBody) -> None:
+def _validate_body(name: str, reply: _Reply, body: ToolBody, *, allow_review_bundle: bool) -> None:
     limit = get_text_limit(name)
+    if "review_bundle" in body.model_fields_set:
+        if (
+            not allow_review_bundle
+            or name != "git_diff"
+            or body.review_bundle is not True
+            or not reply.success
+            or body.status != "ok"
+            or body.truncated
+        ):
+            raise ValueError
+        limit = BATCH_LIMIT
     if len(body.text) > limit:
         raise ValueError
     if body.model_fields_set & {"gaps", "next_reads"}:
@@ -168,13 +180,19 @@ def _validate_body(name: str, reply: _Reply, body: ToolBody) -> None:
             raise ValueError
 
 
-def decode_reply(name: str, reply: dict[str, Any], *, frontend_step: str | None = None) -> ToolBody:
+def decode_reply(
+    name: str,
+    reply: dict[str, Any],
+    *,
+    frontend_step: str | None = None,
+    allow_review_bundle: bool = False,
+) -> ToolBody:
     """取出已核对工具状态的正文，不让底层反序列化错误泄漏正文。"""
     try:
         envelope = _Reply.model_validate(reply)
         data = json.loads(envelope.blocks[0].text, object_pairs_hook=_parse_fields)
         body = ToolBody.model_validate(data)
-        _validate_body(name, envelope, body)
+        _validate_body(name, envelope, body, allow_review_bundle=allow_review_bundle)
         if name == "verify_frontend" and envelope.success:
             _check_frontend(body.text, frontend_step)
         return body

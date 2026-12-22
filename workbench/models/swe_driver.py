@@ -837,6 +837,31 @@ class _Session:
             for (name, _), reply in zip(group, replies, strict=True):
                 yield decode_reply(name, reply)
 
+    def _expand_review_diffs(self, calls: list[tuple[str, object]], results: list[_Object]) -> None:
+        if (
+            self.evaluation
+            or self.can_write
+            or self.events.role is not Role.CODE_REVIEWER
+            or self.evidence is None
+        ):
+            return
+        expanded: dict[str, _Object] = {}
+        for index, ((name, args), reply) in enumerate(zip(calls, results, strict=True)):
+            if (
+                name != "git_diff"
+                or not isinstance(args, dict)
+                or args.get("include_status") is not True
+                or args.get("path", "") != ""
+            ):
+                continue
+            # 同批重复读取共享同份原文，仍按各自动态调用编号精确签收。
+            key = reply["contentItems"][0]["text"]
+            if key not in expanded:
+                expanded[key] = self.evidence.expand_review_diff(
+                    reply, self.recheck_review, max_files=agent_tools.MAX_READ_BATCH_SIZE - 1
+                )
+            results[index] = expanded[key]
+
     def flush_reads(self) -> None:
         if not self.queued_reads:
             return
@@ -908,6 +933,7 @@ class _Session:
             sample.record(self.cwd, self.events.role, calls, results)
         elif not self.evaluation and isinstance(self.events.role, Role):
             observe_batch(self.cwd, self.events.role, calls, results)
+        self._expand_review_diffs(calls, results)
         # CLI 完成事件不能证明模型看到了正文。按最终交付内容登记证据。
         if self.evidence is not None:
             self.evidence.record_batch(

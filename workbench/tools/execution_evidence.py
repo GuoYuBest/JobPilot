@@ -24,7 +24,7 @@ from .check_tools import (
     source_failure_paths,
     split_test_failure,
 )
-from .tool_reply import ToolBody, decode_reply
+from .tool_reply import BATCH_LIMIT, ToolBody, decode_reply
 from .tool_scope import SECRET_LINE, ToolError, _allowed, normalize_path
 
 _TESTS = {"run_tests", "verify_python"}
@@ -217,17 +217,66 @@ class _Review:
         self.files.clear()
         self.has_global_diff = False
 
-    def _status(self, text: str) -> None:
+    @staticmethod
+    def _manifest(text: str) -> tuple[set[str], set[str]] | None:
         tracked, added = set[str](), set[str]()
         for row in text.split("\n"):
             if not re.fullmatch(r"(?:[ MADTC]{2}|\?\?) .+", row) or not _is_safe_path(row[3:]):
-                self._clear()
-                return
+                return None
             (added if row.startswith("??") else tracked).add(row[3:])
+        return tracked, added
+
+    def _status(self, text: str) -> None:
+        manifest = self._manifest(text)
+        if manifest is None:
+            self._clear()
+            return
         if text != self.status:
             self._clear()
             self.status = text
-            self.tracked, self.added = tracked, added
+            self.tracked, self.added = manifest
+
+    @staticmethod
+    def _blocks(text: str) -> Iterator[tuple[str, str]]:
+        # 只识别行首 Git 头和真实差异块，源码行带有空格或 +/- 前缀。
+        for block in re.split(r"(?m)(?=^diff --git )", text):
+            match = re.match(r"diff --git a/(\S+) b/\1\n", block)
+            if match and re.search(r"(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", block):
+                yield match[1], block
+
+    def expand_diff(self, body: ToolBody, recheck: _Recheck, *, max_files: int) -> str | None:
+        """补齐合并读取的截断差异，保留逐文件原文以供实际签收。"""
+        header = "[git_status]\n"
+        status, separator, _ = body.text.removeprefix(header).partition("\n[git_diff]\n")
+        if (
+            body.status != "ok"
+            or not body.truncated
+            or "[redacted]" in body.text
+            or not body.text.startswith(header)
+            or not separator
+            or (manifest := self._manifest(status)) is None
+        ):
+            return None
+        paths = sorted(manifest[0])
+        if not 1 <= len(paths) <= max_files:
+            return None
+        calls: list[tuple[str, object]] = [("git_diff", {"path": path}) for path in paths]
+        # 只在读取差异后复查一次状态，避免同批状态缓存掩盖清单变化。
+        calls.append(("git_status", {}))
+        *diffs, current = recheck(calls)
+        if current.status != "ok" or current.truncated or current.text != status:
+            return None
+        for path, diff in zip(paths, diffs, strict=True):
+            if (
+                diff.status != "ok"
+                or diff.truncated
+                or "[redacted]" in diff.text
+                or not diff.text.endswith("\n")
+                or list(self._blocks(diff.text)) != [(path, diff.text)]
+            ):
+                return None
+        text = header + status + separator + "".join(diff.text for diff in diffs)
+        return text if len(text) <= BATCH_LIMIT else None
 
     def record(self, name: str, args: dict[str, Any], body: ToolBody) -> None:
         if not isinstance(args, dict) or not isinstance(args.get("path", ""), str):
@@ -259,16 +308,9 @@ class _Review:
             self.diffs.pop(path, None)
         if not complete:
             return
-        # 只识别行首 Git 头和真实差异块，源码行带有空格或 +/- 前缀。
-        for block in re.split(r"(?m)(?=^diff --git )", text):
-            match = re.match(r"diff --git a/(\S+) b/\1\n", block)
-            if (
-                match
-                and match[1] in self.tracked
-                and (not path or match[1] == path)
-                and re.search(r"(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", block)
-            ):
-                self.diffs[match[1]] = sha256(block.encode()).digest()
+        for changed, block in self._blocks(text):
+            if changed in self.tracked and (not path or changed == path):
+                self.diffs[changed] = sha256(block.encode()).digest()
 
     def covers(self, expected: frozenset[str], recheck: _Recheck) -> bool:
         if not self.status or not expected <= self.tracked | self.added:
@@ -457,6 +499,22 @@ class _Turn:
             original = original_diffs.get(key) if original_diffs else None
             self.record(key, name, args, reply, original=original)
 
+    def expand_review_diff(
+        self, reply: dict[str, Any], recheck: _Recheck, *, max_files: int
+    ) -> dict[str, Any]:
+        if self.review is None:
+            return reply
+        body = decode_reply("git_diff", reply)
+        if (text := self.review.expand_diff(body, recheck, max_files=max_files)) is None:
+            return reply
+        bundle = ToolBody(status="ok", text=text, truncated=False, review_bundle=True)
+        return {
+            "success": True,
+            "contentItems": [
+                {"type": "inputText", "text": bundle.model_dump_json(exclude_unset=True)}
+            ],
+        }
+
     def record(
         self,
         key: str,
@@ -468,7 +526,16 @@ class _Turn:
     ) -> None:
         if name not in _CHECKS and name not in _GIT and not (self.review and name == "read_batch"):
             return
-        body = decode_reply(name, reply)
+        body = decode_reply(
+            name,
+            reply,
+            allow_review_bundle=(
+                self.review is not None
+                and isinstance(arguments, dict)
+                and arguments.get("include_status") is True
+                and arguments.get("path", "") == ""
+            ),
+        )
         # 宿主用沙箱原件核验测试目标和差异坐标，签收摘要仍绑定实际交付的 JSON。
         # 审查必须亲自收到完整变更，永远不能用被省略的材料补签。
         if original is not None:

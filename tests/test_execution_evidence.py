@@ -235,6 +235,62 @@ def test_review_can_complete_a_truncated_global_diff_per_file() -> None:
         check_verification(VerificationEvidence(diff_read=True), Role.CODE_REVIEWER, None, _REPORT)
 
 
+@pytest.mark.parametrize(
+    "mode",
+    ["complete", "manifest", "missing", "redacted", "wrong_path", "single_limit", "total_limit"],
+)
+def test_review_bundle_keeps_original_receipt_until_complete(mode: str, tmp_path: Path) -> None:
+    from workbench.tools.execution_evidence import _Turn
+
+    paths = [f"tests/test_bundle_{index}.py" for index in range(3)]
+    status = "\n".join(f" M {path}" for path in paths)
+    header = f"[git_status]\n{status}\n[git_diff]\n"
+    args = {"include_status": True}
+    reply = agent_tools._result(header + "… [truncated]", name="git_diff")
+    length = 2800 if mode == "total_limit" else 1600
+    diffs = {
+        path: f"diff --git a/{path} b/{path}\n@@ -1 +1 @@\n-old\n+{'x' * length}\n"
+        for path in paths
+    }
+    issue = {
+        "missing": "",
+        "redacted": diffs[paths[0]].replace("old", "[redacted]"),
+        "wrong_path": diffs[paths[1]],
+        "single_limit": diffs[paths[0]].replace("old", "x" * 4000),
+    }
+    if mode in issue:
+        diffs[paths[0]] = issue[mode]
+
+    def read(calls: list[tuple[str, object]]) -> Iterator[ToolBody]:
+        assert calls == [*(("git_diff", {"path": path}) for path in paths), ("git_status", {})]
+        for path in paths:
+            yield decode_reply("git_diff", agent_tools._result(diffs[path], name="git_diff"))
+        final_status = status.replace(" M ", "M  ") if mode == "manifest" else status
+        yield ToolBody(status="ok", text=final_status, truncated=False)
+
+    turn = _Turn(tmp_path, Role.CODE_REVIEWER)
+    bundle = turn.expand_review_diff(reply, read, max_files=3)
+    if mode != "complete":
+        assert bundle is reply
+        return
+    assert bundle is not reply
+    with pytest.raises(ValueError, match="工具回执无效"):
+        decode_reply("git_diff", bundle)
+    assert decode_reply("git_diff", bundle, allow_review_bundle=True).text == header + "".join(
+        diffs.values()
+    )
+    tester = _Turn(tmp_path, Role.TEST_ENGINEER)
+    with pytest.raises(ValueError, match="工具回执无效"):
+        tester.record("test", "git_diff", args, bundle)
+    with pytest.raises(ValueError, match="工具回执无效"):
+        turn.record("path", "git_diff", {**args, "path": paths[0]}, bundle)
+    turn.record("review", "git_diff", args, bundle)
+    # 原来被截断的回执同样使用本轮编号，仍不能替代真正交付的正文。
+    turn.confirm(dict(id="review", status="completed", **reply))
+    turn.finish(lambda _: pytest.fail("不得补签"))
+    assert not turn.snapshot().is_confirmed
+
+
 def _event(session: _Session, method: str, **params: object) -> None:
     data = dict(method=method, params=dict(threadId="t", turnId="r", **params))
     session.receive(json.dumps(data).encode())

@@ -955,6 +955,66 @@ def test_review_added_file_in_read_batch(mode: str) -> None:
         assert proof.diff_read and proof.review_complete is (mode != "separate")
 
 
+@pytest.mark.parametrize("mode", ["complete", "stale", "evaluation", "tester"])
+def test_review_host_expands_truncated_diff_for_the_same_tool_calls(mode: str) -> None:
+    role = Role.TEST_ENGINEER if mode == "tester" else Role.CODE_REVIEWER
+    upgraded = mode in {"complete", "stale"}
+    with (
+        evaluation_workspace("gpt-test") as root,
+        request_context("a" * 32),
+        collect_evidence(role) as stage,
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)),
+    ):
+
+        def git(*args: str) -> None:
+            subprocess.run(["git", *args], cwd=root, check=True)
+
+        git("init", "-q")
+        paths = [f"tests/test_bundle_{index}.py" for index in range(3)]
+        (root / "tests").mkdir()
+        for path in paths:
+            (root / path).write_bytes(b"value = 'old'\n")
+        git("add", "--", *paths)
+        git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "base")
+        for path in paths:
+            (root / path).write_bytes(b"value = '" + b"x" * 1600 + b"'\n")
+
+        session = _reader(root, role, evaluation=mode == "evaluation")
+        args: dict[str, object] = {"include_status": True}
+        queued = [_queue_tool(session, "git_diff", args) for _ in range(2)]
+        with patch.object(
+            agent_tools, "recheck_review_batch", wraps=agent_tools.recheck_review_batch
+        ) as read:
+            session.flush_reads()
+        assert read.call_count == int(upgraded)
+        if upgraded:
+            assert read.call_args.args[-1] == (
+                *(("git_diff", {"path": path}) for path in paths),
+                ("git_status", {}),
+            )
+        replies = [json.loads(line) for line in session.pending.splitlines()]
+        session.pending = b""
+        for (index, params), reply in zip(queued, replies, strict=True):
+            assert reply["id"] == index
+            body = decode_reply("git_diff", reply["result"], allow_review_bundle=upgraded)
+            assert body.truncated is not upgraded
+            if upgraded:
+                assert body.review_bundle is True
+                assert all(f"diff --git a/{path} b/{path}\n" in body.text for path in paths)
+                assert 4000 < len(body.text) <= 8000
+            params["item"].update(reply["result"], status="completed")
+            session.receive(json.dumps(dict(method="item/completed", params=params)).encode())
+        if mode == "stale":
+            # 状态仍同为已修改文件，正文变化仍不能沿用这份已签收的证据。
+            (root / paths[-1]).write_bytes(b"value = 'stale'\n")
+        assert session.evidence is not None
+        session.evidence.finish(session.recheck_review)
+    proof = stage.snapshot()
+    assert proof is not None and proof.is_confirmed and proof.diff_read
+    assert proof.review_complete is (None if mode == "tester" else mode == "complete")
+
+
 @pytest.mark.parametrize("mode", ["read", "verify", "between", "unknown"])
 def test_cancel_fences_dynamic_tools_without_finishing_the_turn(mode: str) -> None:
     task = task_store.TaskSession(
