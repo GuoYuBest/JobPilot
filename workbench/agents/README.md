@@ -165,7 +165,9 @@ LangChain `dynamic_prompt` 复用现有项目资料区，`RecursiveCharacterText
 
 ## 开发角色的上下文与授权
 
-[路由器](../workflow/intent/intent_router.py)核验角色、阶段和本轮授权后，通过 [invoke_role](role_agents.py) 单独调用每个角色。langchain-core 1.9.5 的 `with_listeners` 合并配置时会再次读取外层链，可能覆盖传给 `invoke` 的请求编号、阶段或执行角色。因此每次使用 `set_config_context` 只传这三项，保留 Agent 自身的日志监听器。只读调用的执行角色为空。历史、摘要和任务材料都不能设置这些值。
+[路由器](../workflow/intent/intent_router.py)核验角色、阶段和本轮授权后，通过 [invoke_role](role_agents.py) 单独调用每个角色。langchain-core 1.9.5 的 `with_listeners` 合并配置时会再次读取外层链，可能覆盖传给 `invoke` 的请求编号、阶段或执行角色。每次通过 `set_config_context` 重新绑定本轮角色配置，保留 Agent 自身的日志监听器。只读调用的执行角色为空。历史、摘要和任务材料都不能设置这些值。
+
+项目经理定稿和拆分时，[Codex 角色契约](../models/role_contract.py)区分宿主已核验的本轮执行授权和当前角色的只读职责。授权提示取自路由器核验的本轮宿主授权，澄清后的只读规划使用仅规划提示。该状态复用每次调用的 `set_config_context`，只用于生成这两个阶段的提示。写入、测试和工具权限仍由各阶段的宿主检查独立决定。
 
 每次调用用独立的 `InputAgentState` 复制历史消息，保留可信来源编号。当前任务材料作为参考消息排在历史之后，本轮原话始终是末条用户消息。继续使用 LangChain 1.7.0 的 `create_agent` 和 `dynamic_prompt` 读取当前角色的项目资料。直接在 Agent 上添加 `SummarizationMiddleware.before_model` 无法计入后续拼入的系统消息、权限说明和回执契约。开发模型统一在[最终输入](../context/README.md#最终输入与摘要使用记录)上调用 `prepare_context`，按每个角色的实际输入分别判断是否压缩。只压缩能回查的历史前缀，保留项目规则、澄清、验收条件和当前需求原文。关闭配置时沿用原始输入。其他通用聊天模型不自动接入开发上下文库。
 

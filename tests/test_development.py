@@ -1222,11 +1222,16 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role,
         ]
     else:
         _assert_permissions(cli, ["read-only", "workspace-write"])
-    for (args,), options in cli.call_args_list:
+    for index, ((args,), options) in enumerate(cli.call_args_list):
         assert args[1] == "exec" and "--model" not in args and "-m" not in args
         assert options["env"]["JOBPILOT_CODEX_CHILD"] == "1"
         sent = options["input"].decode("utf-8")
         assert text in sent
+        is_planning = is_development and index in (1, 2)
+        assert ("宿主已核验本轮请求的执行授权。" in sent) is is_planning
+        assert ("当前项目经理只读规划，禁止改动文件或运行测试。" in sent) is is_planning
+        if is_planning:
+            assert "本次只读，仅作分析或提供草案" not in sent
         is_authorized = args[args.index("--sandbox") + 1] == "workspace-write"
         assert ("宿主已授权本轮以本角色执行。" in sent) is is_authorized
     prompt = cli.call_args_list[3 if is_development else 1].kwargs["input"].decode("utf-8")
@@ -4463,7 +4468,12 @@ def test_web_decisions_plan_then_authorize_the_same_task_once(
         )
         assert response.status_code == 202
         _assert_permissions(cli, ["read-only"] * (3 if stage == "intent" else 2))
-        assert all(answer in call.kwargs["input"].decode() for call in cli.call_args_list)
+        prompts = [call.kwargs["input"].decode() for call in cli.call_args_list]
+        assert all(answer in prompt for prompt in prompts)
+        for prompt in prompts[-2:]:
+            assert "宿主本轮仅允许规划。" in prompt
+            assert "当前项目经理只读规划，禁止改动文件或运行测试。" in prompt
+            assert "宿主已核验本轮请求的执行授权。" not in prompt
         plan = client.get(path).json()
         assert plan["status"] == "waiting_confirmation" and plan["requires_execution_authorization"]
         assert plan["tasks"][1]["role"] == "test_engineer" and "三轮" in plan["question"]

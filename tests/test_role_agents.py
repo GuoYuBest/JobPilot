@@ -9,6 +9,7 @@ from langchain.agents import create_agent
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, get_buffer_string
+from langchain_core.runnables.config import ensure_config, set_config_context
 
 import workbench.agents.role_agents as role_agents
 from backend.config import DevelopmentLogSettings
@@ -90,23 +91,32 @@ def test_same_manager_agent_switches_phases_without_leaking_into_discussion(
     agent = get_agent(role, model)
     context = ProjectContext(root=tmp_path)
     phases: tuple[role_agents.RolePhase | None, ...] = ("document", "breakdown", None)
-    for phase in phases:
-        role_agents.invoke_role(
-            agent,
-            text="分析示例需求",
-            history=[],
-            material={"document": {"goal": "样例"}} if phase == "breakdown" else None,
-            context=context,
-            request_id="a" * 32,
-            phase=phase,
-            execution_role=None,
-        )
-        [[system, *_]] = started.call_args.args[1]
-        assert system.content.count("独立项目约束") == 1
-        expected = role_instructions(role, phase)
-        assert system.content.endswith(expected)
-        assert system.content.count(CODE_QUALITY_RULES) == 1
-        assert system.additional_kwargs[role_agents.ROLE_CHARS] == len(expected)
+    key = "jobpilot_planning_execution_authorized"
+    grants: list[object] = []
+    started.side_effect = lambda *args, **kwargs: grants.append(
+        ensure_config()["configurable"][key]
+    )
+    with set_config_context({"configurable": {key: True}}) as parent:
+        for phase in phases:
+            parent.run(
+                role_agents.invoke_role,
+                agent,
+                text="分析示例需求",
+                history=[],
+                material={"document": {"goal": "样例"}} if phase == "breakdown" else None,
+                context=context,
+                request_id="a" * 32,
+                phase=phase,
+                execution_role=None,
+                planning_execution_authorized=phase == "document",
+            )
+            [[system, *_]] = started.call_args.args[1]
+            assert system.content.count("独立项目约束") == 1
+            expected = role_instructions(role, phase)
+            assert system.content.endswith(expected)
+            assert system.content.count(CODE_QUALITY_RULES) == 1
+            assert system.additional_kwargs[role_agents.ROLE_CHARS] == len(expected)
+    assert grants == [True, False, False]
 
 
 @pytest.mark.parametrize("workbench", [False, True])

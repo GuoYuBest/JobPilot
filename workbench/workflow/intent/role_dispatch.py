@@ -118,6 +118,7 @@ class RoleDispatch:
     context: ProjectContext | None
     recorder: TaskRecorder | None
     prepare_only: bool
+    planning_execution_authorized: bool = False
     verify_frontend: bool = False
     state: TaskState = field(init=False)
     optional: frozenset[Role] = field(init=False)
@@ -253,6 +254,11 @@ class RoleDispatch:
                     request_id=self.request_id,
                     phase=phase,
                     execution_role=role if can_execute else None,
+                    planning_execution_authorized=(
+                        self.planning_execution_authorized
+                        and role is Role.PROJECT_MANAGER
+                        and phase in ("document", "breakdown")
+                    ),
                     effort=effort,
                     metrics=metrics,
                     case_ids=self.state.document.case_ids

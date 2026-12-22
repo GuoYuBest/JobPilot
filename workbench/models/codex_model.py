@@ -388,6 +388,9 @@ class CodexChatModel(BaseChatModel):
                 fork=fork,
                 warm=warm,
                 single_development=config.get("jobpilot_single_development") is True,
+                planning_execution_authorized=(
+                    config.get("jobpilot_planning_execution_authorized") is True
+                ),
                 evidence_fields=config.get("jobpilot_evidence_fields", frozenset()),
             )
             if config.get("jobpilot_has_material") is True:

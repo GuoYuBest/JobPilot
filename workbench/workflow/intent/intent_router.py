@@ -237,6 +237,7 @@ class IntentRouter:
             context=context,
             recorder=recorder if should_plan else None,
             prepare_only=prepare_only,
+            planning_execution_authorized=allow_execution is True and intent == "execution",
             verify_frontend=allow_execution is True and verify_frontend is True,
         )
         return _dispatch_roles(dispatch, DevelopmentFlow(request_id) if should_plan else None)

@@ -47,20 +47,38 @@ def _can_use_managed_tests(role: Role, standard_tools: bool) -> bool:
 
 
 def _tool_rules(
-    role: Role, phase: str | None, can_write: bool, standard_tools: bool, fork: bool, warm: bool
+    role: Role,
+    phase: str | None,
+    can_write: bool,
+    standard_tools: bool,
+    fork: bool,
+    warm: bool,
+    *,
+    planning_execution_authorized: bool,
 ) -> str:
-    instructions = (
-        "宿主已授权本轮以本角色执行。请在本轮任务范围内按角色职责实际修改或测试。"
-        "遇只读限制说明原因和建议，不绕过。"
-        "实际完成填 completed，缺权限或前置条件填 blocked，失败填 failed。"
-        "message 简述改动、验证和未完成项。completed 的 reuse_review.checks 逐项填来源、"
-        "具体接口、取舍、理由及真实位置或测试证据。LangChain 及集成用 source=langchain，"
-        "langchain_not_applicable_reason 填 null。确不适用则说明原因，"
-        "仍列已核项目、标准库或依赖接口。"
-        "受阻或失败且依据不足时 reuse_review 填 null。"
-        if can_write
-        else "本次只读，仅作分析或提供草案，禁止改动文件或运行测试。"
-    )
+    if role is Role.PROJECT_MANAGER and phase in ("document", "breakdown"):
+        instructions = (
+            "宿主已核验本轮请求的执行授权。后续角色由宿主按计划核验各自权限。"
+            if planning_execution_authorized
+            else "宿主本轮仅允许规划。开始执行前须由宿主重新核验授权。"
+        )
+        instructions += (
+            "当前项目经理只读规划，禁止改动文件或运行测试。"
+            "只读职责本身不构成需求阻断，按本阶段契约核实资料、可行性和实际冲突。"
+        )
+    elif can_write:
+        instructions = (
+            "宿主已授权本轮以本角色执行。请在本轮任务范围内按角色职责实际修改或测试。"
+            "遇只读限制说明原因和建议，不绕过。"
+            "实际完成填 completed，缺权限或前置条件填 blocked，失败填 failed。"
+            "message 简述改动、验证和未完成项。completed 的 reuse_review.checks 逐项填来源、"
+            "具体接口、取舍、理由及真实位置或测试证据。LangChain 及集成用 source=langchain，"
+            "langchain_not_applicable_reason 填 null。确不适用则说明原因，"
+            "仍列已核项目、标准库或依赖接口。"
+            "受阻或失败且依据不足时 reuse_review 填 null。"
+        )
+    else:
+        instructions = "本次只读，仅作分析或提供草案，禁止改动文件或运行测试。"
 
     if can_write and role is Role.TEST_ENGINEER:
         instructions += "测试的复用依据可列测试入口及结果。"
@@ -297,10 +315,19 @@ def build_role_contract(
     fork: bool,
     warm: bool,
     single_development: bool,
+    planning_execution_authorized: bool = False,
     evidence_fields: frozenset[str] = frozenset(),
 ) -> tuple[str, str]:
     """返回本次阶段指令和输出契约。无结构化回执时契约为空。"""
-    instructions = _tool_rules(role, phase, can_write, standard_tools, fork, warm)
+    instructions = _tool_rules(
+        role,
+        phase,
+        can_write,
+        standard_tools,
+        fork,
+        warm,
+        planning_execution_authorized=planning_execution_authorized,
+    )
     report_rules, output_model = _report_rules(role, phase, can_write)
     instructions += report_rules
     if can_write or phase in ("review", "document"):
