@@ -134,6 +134,8 @@ Codex 标准工具通道的执行记录随 `dispatch_runs` 和回执原子保存
 
 ### 独立测试、只读审查与修复
 
+关联 `requires_preflight` 案例的开发项以原任务回执顺序核对首次开发的开工签收。独测按案例验证当前可观察的业务结果。各独测通过后，入口在开始审查前另行核对[开工时序证据](../../tools/README.md#角色执行证据)。缺证据时保存原任务的 `preflight_unverified`，独测回执仍可核对，审查停止。返修凭据不能替代首轮签收，已有无标记计划继续沿用原契约。原编号恢复仍核对任务状态、版本、配置及本次授权。
+
 [IndependentTestReport 和 ReviewReport](work_plan.py) 使用 `completed`、`defects`、`blocked`、`failed`。独立测试还须有布尔值 `passed`，仅实际测试全部通过时允许 `completed` 和 `passed=true`。测试通过或确认缺陷时必须提供 `reuse_review`。单独运行测试、开发和修复仍使用普通执行回执。审查员不运行测试或修改代码。
 
 仅 `defects` 接受非空 `defects` 数组，每次最多 32 项。每项提供原开发子任务整数 `task_id`、问题 `problem` 和定位或复现依据 `evidence`，后两项各最多 1024 字。归属无效、混入测试编号或附加命令字段时整份拒绝。角色由宿主按原计划决定，禁止按回执新增操作范围。

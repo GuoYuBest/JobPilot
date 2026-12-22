@@ -76,6 +76,7 @@ class VerificationEvidence(BaseModel):
     diff_read: bool = False
     review_complete: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     frontend_passed: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    preflight_verified: bool = Field(default=False, exclude_if=lambda value: not value)
     verified_targets: tuple[str, ...] = ()
     changed_paths: tuple[str, ...] = ()
     head_hunks: tuple[str, ...] = Field(
@@ -102,6 +103,7 @@ class VerificationEvidence(BaseModel):
             or (self.failed and self.tests_passed)
             or (self.has_test_failure and not self.failed)
             or (not self.is_confirmed and (self.tests_passed or self.has_test_failure))
+            or (self.preflight_verified and not self.is_confirmed)
             or (self.changed_paths and not self.changes)
             or any(not is_test_target(p) for p in self.verified_targets)
             or any(not _is_safe_path(p) for p in self.verified_targets + self.changed_paths)
@@ -345,7 +347,7 @@ class _Review:
 class _Turn:
     """每个已绑定的会话只由 App Server 收包循环顺序写入。"""
 
-    def __init__(self, root: Path, role: Role) -> None:
+    def __init__(self, root: Path, role: Role, *, preflight: bool = False) -> None:
         self.root = root
         self.role = role
         self.review = _Review() if role == Role.CODE_REVIEWER else None
@@ -364,6 +366,9 @@ class _Turn:
         self.frontend_passed: bool | None = None
         self.is_confirmed = True
         self.has_test_failure = False
+        self.preflight_verified = False
+        self._preflight_open = preflight and role == Role.BACKEND_DEVELOPER
+        self._preflight_receipts: set[str] = set()
 
     def _mark_unknown(self) -> None:
         self.is_confirmed = False
@@ -389,6 +394,8 @@ class _Turn:
         if self.review:
             self.review = _Review()
         key, kind = item.get("id"), item["type"]
+        if kind != "fileChange":
+            self._preflight_open = False
         if not isinstance(key, str) or not key.strip():
             self._mark_unknown()
         elif not completed:
@@ -405,10 +412,12 @@ class _Turn:
         elif kind == "fileChange":
             edits = item.get("changes")
             if not isinstance(edits, list) or not edits:
+                self._preflight_open = False
                 self._mark_unknown()
                 return
             self.changes += 1
             patches = set()
+            test_edits = 0
             for edit in edits:
                 if isinstance(edit, dict) and isinstance(path := edit.get("path"), str):
                     try:
@@ -416,18 +425,28 @@ class _Turn:
                     except ToolError:
                         continue
                     if _is_safe_path(name):
+                        kind_data = edit.get("kind")
+                        if (
+                            name.startswith("tests/")
+                            and isinstance(kind_data, dict)
+                            and kind_data.get("type") in ("add", "delete", "update")
+                            and all(v is None for k, v in kind_data.items() if k != "type")
+                        ):
+                            test_edits += 1
                         self.edited.add(name)
                         if self.test_failures and _is_source_patch(name, edit):
                             patches.add(name)
                         for failure in self.source_failures:
                             if name in failure.diagnostics:
                                 failure.is_patched = True
+            if test_edits != len(edits):
+                self._preflight_open = False
             if len(patches) != len(edits):
                 self.test_failures.clear()
             for previous in self.test_failures:
                 previous.patches.update(patches)
 
-    def _record_test(self, name: str, arguments: dict[str, Any], body: ToolBody) -> None:
+    def _record_test(self, key: str, name: str, arguments: dict[str, Any], body: ToolBody) -> None:
         combined = name == "verify_python"
         targets = list(
             iter_check_targets(self.root, arguments["tests" if combined else "path"], is_test=True)
@@ -444,6 +463,15 @@ class _Turn:
                     self.failed += 1
                     return
         count, files, assertions = _test_outcome(name, targets, body)
+        if (
+            self._preflight_open
+            and not self.active
+            and name == "run_tests"
+            and len(targets) == 1
+            and "::" in targets[0]
+            and (count > 0 or assertions == {targets[0]})
+        ):
+            self._preflight_receipts.add(key)
         checked = not combined or has_diff_receipt(body.text)
         if not count:
             self.has_test_failure = True
@@ -564,7 +592,7 @@ class _Turn:
             self.failed += int(body.status == "error")
         elif name in _TESTS:
             try:
-                self._record_test(name, arguments, body)
+                self._record_test(key, name, arguments, body)
             except (ToolError, ValueError, TypeError, KeyError):
                 self._mark_unknown()
         elif body.status == "error":
@@ -598,6 +626,8 @@ class _Turn:
         pending = self.pending.pop(item["id"], None)
         if pending is None:
             return
+        preflight = item["id"] in self._preflight_receipts
+        self._preflight_receipts.discard(item["id"])
         success, digest = pending
         blocks = item.get("contentItems")
         if not (
@@ -615,6 +645,8 @@ class _Turn:
             self.failed += int(success)
             self.diff_read = False
             self.visible.clear()
+        elif preflight and self._preflight_open and not self.active:
+            self.preflight_verified = True
 
     def finish(self, recheck: _Recheck) -> None:
         if self.review and self.is_confirmed and not self.active and not self.pending:
@@ -639,15 +671,21 @@ class _Turn:
             diff_read=self.diff_read,
             review_complete=self.review_complete,
             frontend_passed=self.frontend_passed and not failed,
+            preflight_verified=self.preflight_verified,
         )
 
 
 class _Stage:
     def __init__(
-        self, role: Role | None, development: tuple[VerificationEvidence, ...], frontend: bool
+        self,
+        role: Role | None,
+        development: tuple[VerificationEvidence, ...],
+        frontend: bool,
+        preflight: bool,
     ) -> None:
         self.role = role
         self.frontend = frontend
+        self.preflight = preflight
         self.expected = frozenset(path for proof in development for path in proof.changed_paths)
         self.development = development
         self.request_id = get_request_id()
@@ -695,8 +733,9 @@ def collect_evidence(
     *,
     development: tuple[VerificationEvidence, ...] = (),
     frontend: bool = False,
+    preflight: bool = False,
 ) -> Iterator[_Stage]:
-    stage = _Stage(role, development, frontend)
+    stage = _Stage(role, development, frontend, preflight)
     token = _stage.set(stage)
     try:
         yield stage
@@ -745,6 +784,6 @@ def bind_evidence(request_id: str, role: Role | None, root: Path) -> _Turn | Non
             or (stage.role is not None and stage.role is not role)
         ):
             raise ValueError("角色执行证据与请求不符")
-        stage.turn = _Turn(root, role)
+        stage.turn = _Turn(root, role, preflight=stage.preflight)
         stage.turn.expected = stage.expected
         return stage.turn

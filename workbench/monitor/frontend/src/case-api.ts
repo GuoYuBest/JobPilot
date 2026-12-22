@@ -19,6 +19,15 @@ type CaseEvent = {
   time: string | null; event: string; message: string; stage: string | null
   role: string | null; model: string | null; elapsed_ms: number | null
 }
+type FailureDraft = {
+  symptom: string
+  evidence: Pick<CaseEvent, 'event' | 'stage' | 'time' | 'role'>
+  impact: string
+  root_cause: '待核实'
+  fix: '待核实'
+  retest: '待核实'
+  evidence_gap: boolean
+}
 type CaseSample = {
   id: string; stage: string; model: string; state: 'pending' | 'approved' | 'rejected'; eligible: boolean
 }
@@ -26,6 +35,7 @@ export type CaseDetail = CaseSummary & {
   revision: string | null; build: string | null; outcome: string; events: CaseEvent[]
   samples: CaseSample[]; draft: CaseDraft | null; reviewer: string | null; verification: string | null
   rag_document: string | null; training_json: string | null
+  auto_draft?: FailureDraft | null
 }
 type CaseList = { items: CaseSummary[]; invalid: number; incomplete?: boolean }
 const text = (v: unknown) => typeof v === 'string' && !!v.trim()
@@ -74,9 +84,18 @@ function isSample(v: unknown): v is CaseSample {
     && typeof v.eligible === 'boolean' && (!v.eligible || v.state === 'approved')
 }
 
+function isFailureDraft(v: unknown, events: CaseEvent[]): v is FailureDraft {
+  if (!isObject(v) || Object.keys(v).length !== 7 || !line(v.symptom) || !line(v.impact)
+    || v.root_cause !== '待核实' || v.fix !== '待核实' || v.retest !== '待核实'
+    || typeof v.evidence_gap !== 'boolean' || !isObject(v.evidence)) return false
+  const { event, time, stage, role } = v.evidence
+  return Object.keys(v.evidence).length === 4 && events.some(e =>
+    event === e.event && time === e.time && stage === e.stage && role === e.role)
+}
+
 function isDetail(v: unknown, row: CaseSummary): v is CaseDetail {
   if (!isObject(v)) return false
-  const { build, revision, outcome, events, samples, draft, reviewer, verification, rag_document, training_json } = v
+  const { build, revision, outcome, events, samples, draft, reviewer, verification, rag_document, training_json, auto_draft } = v
   if (!isSummary(v) || v.id !== row.id || v.request_id !== row.request_id || v.origin !== row.origin || v.round_id !== row.round_id
     || !nullable(build) || !nullable(revision) || !text(outcome)
     || !Array.isArray(events) || events.length !== v.event_count || !events.every(isEvent)
@@ -85,7 +104,9 @@ function isDetail(v: unknown, row: CaseSummary): v is CaseDetail {
   if (v.id.startsWith('l-') || v.id.startsWith('e-')) {
     return !samples.length && draft === null && reviewer === null && verification === null
       && rag_document === null && training_json === null
+      && (auto_draft === undefined || auto_draft === null)
   }
+  if (auto_draft !== undefined && auto_draft !== null && !isFailureDraft(auto_draft, events)) return false
   const { status } = v
   if (status === 'ready' || status === 'dismissed') {
     if (!line(reviewer, 80) || !line(verification)) return false

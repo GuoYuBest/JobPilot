@@ -73,6 +73,11 @@ def run_plan(
         role, step = state.next_assignment()
         number = state.task_id
         if number is None:
+            if missing := state.missing_preflight_ids():
+                dispatch.save(status="blocked", stop_reason="preflight_unverified")
+                flow.block_review()
+                targets = "、".join(f"T{i}" for i in missing)
+                return "unavailable", f"{Note.PREFLIGHT_UNVERIFIED} 缺少证据的开发项为 {targets}。"
             flow.start_review()
         else:
             flow.start_task(number)

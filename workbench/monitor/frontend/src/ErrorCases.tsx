@@ -12,7 +12,7 @@ import './error-cases.css'
 
 const origins = { workbench: '工作台', desktop: '桌面开发', evaluation: '评测', monitor: '运行日志' }
 const phases: Record<string, string> = {
-  ...phaseNames, ...stageNames, unknown: '环节未知', de: 'D/E 联合选材', evaluation: '代码评测',
+  ...phaseNames, ...stageNames, unknown: '环节未知', preflight: '审查前核验', de: 'D/E 联合选材', evaluation: '代码评测',
 }
 const stamp = new Intl.DateTimeFormat('zh-CN', {
   month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
@@ -28,6 +28,7 @@ function CaseEvents({ row }: { row: CaseSummary }) {
   const { data, loading, failed } = useTaskRead(read, 0, row.id)
   if (loading) return <p role="status">正在读取事件记录…</p>
   if (failed || !data) return <p role="alert">案例已变化或无法读取，请刷新列表核对。</p>
+  const draft = data.auto_draft
   return <>
     <h2>{row.title}</h2>
     <p>{origins[row.origin]} · {stageName(row.stage)} · {row.time ? new Date(row.time).toLocaleString('zh-CN') : '时间未知'}
@@ -43,6 +44,21 @@ function CaseEvents({ row }: { row: CaseSummary }) {
         <dt>原始结果</dt><dd>{data.outcome}</dd>
       </dl>
     </details>
+    {draft && <details open>
+      <summary>自动复盘草稿 · 待核验</summary>
+      <dl className="case-fields">
+        <dt>失败阶段</dt><dd>{stageName(draft.evidence.stage ?? 'unknown')}</dd>
+        <dt>现象</dt><dd>{draft.symptom}</dd>
+        <dt>证据</dt><dd>{[draft.evidence.event, draft.evidence.time,
+          draft.evidence.role && (Object.hasOwn(roles, draft.evidence.role)
+            ? roles[draft.evidence.role] : draft.evidence.role)].filter(Boolean).join(' · ')}</dd>
+        <dt>影响</dt><dd>{draft.impact}</dd>
+        <dt>根因</dt><dd>{draft.root_cause}</dd>
+        <dt>修正</dt><dd>{draft.fix}</dd>
+        <dt>复验</dt><dd>{draft.retest}</dd>
+      </dl>
+      {draft.evidence_gap && <p>已存证据可能缺少部分过程。</p>}
+    </details>}
     <section className="case-trace">
       <h3>事件记录 · {row.event_count} 条</h3>
       {!row.event_count && <p>没有记录到事件。</p>}

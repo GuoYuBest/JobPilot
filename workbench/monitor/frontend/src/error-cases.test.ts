@@ -22,6 +22,12 @@ const detail: CaseDetail = {
   ],
   draft: null, reviewer: null, verification: null, rag_document: null, training_json: null,
 }
+const autoDraft: NonNullable<CaseDetail['auto_draft']> = {
+  symptom: '仅确认执行异常', evidence: {
+    event: detail.events[0].event, time: null, stage: 'unknown', role: 'backend_developer',
+  },
+  impact: '任务受阻', root_cause: '待核实', fix: '待核实', retest: '待核实', evidence_gap: true,
+}
 const draft: CaseDraft = {
   author: '甲', symptom: row.title, cause: '模拟原因', fix: '模拟修复', evidence: '模拟依据', limits: '测试环境',
   sample_id: sampleId, rag: true, real_task: true,
@@ -67,6 +73,7 @@ test('校验新来源、编号前缀和轮次，拒绝将评测和日志记录�
     for (const bad of [
       { samples: detail.samples }, { draft }, { reviewer: '乙' }, { verification: '证据' },
       { training_json: '{}' }, { rag_document: '资料' }, { round_id: 'another-round' },
+      { auto_draft: autoDraft },
     ]) {
       data = { ...record, ...bad }
       await assert.rejects(loadCase(sample, signal), /刷新/)
@@ -91,6 +98,12 @@ test('案例仅请求列表和详情，保留已有记录的版本、来源和�
   assert.deepEqual(requests, [
     ['/api/cases', 'GET', undefined], ['/api/cases/detail', 'POST', { id: row.id }],
   ])
+  data = { ...detail, auto_draft: autoDraft }
+  assert.deepEqual(await loadCase(row, signal), data)
+  for (const bad of [{ root_cause: '猜测' }, { evidence: { ...autoDraft.evidence, event: 'other' } }]) {
+    data = { ...detail, auto_draft: { ...autoDraft, ...bad } }
+    await assert.rejects(loadCase(row, signal), /刷新/)
+  }
   for (const bad of [[row, row], [detail], [{ ...row, id: 'bad' }], [{ ...row, request_id: '-' }]]) {
     data = { invalid: 0, items: bad }
     await assert.rejects(loadCases(signal), /刷新/)
@@ -114,6 +127,23 @@ test('案例仅请求列表和详情，保留已有记录的版本、来源和�
       return true
     })
   }
+})
+
+test('自动草稿展示脱敏现象及证据缺口，浏览不提交审核', async t => {
+  const paths: string[] = []
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    paths.push(path)
+    if (path === '/api/cases') return Response.json({ invalid: 0, items: [row] })
+    if (path === '/api/cases/detail') return Response.json({ ...detail, auto_draft: autoDraft })
+    return Response.json([])
+  })
+  const { main, selectCase } = await open(t)
+  await selectCase(row)
+  const article = main().one('article')
+  assert.match(article.textContent, /自动复盘草稿 · 待核验.*失败阶段.*仅确认执行异常.*mock\.error.*任务受阻.*根因待核实修正待核实复验待核实/s)
+  assert.match(article.textContent, /已存证据可能缺少部分过程/)
+  assert.equal(article.all('form').length, 0)
+  assert.ok(!paths.includes('/api/cases/review'))
 })
 
 async function open(t: TestContext) {

@@ -115,6 +115,7 @@ class TaskInput(_Input):
 
 class DevelopmentInput(TaskInput):
     dependencies: list[_Dependency] = Field(default_factory=list)
+    requires_preflight: bool = False
 
 
 class RepairInput(DevelopmentInput):

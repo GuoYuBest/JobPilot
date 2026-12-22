@@ -241,7 +241,15 @@ class RoleDispatch:
         try:
             with (
                 collect_evidence(
-                    role, development=development, frontend=can_verify_frontend
+                    role,
+                    development=development,
+                    frontend=can_verify_frontend,
+                    preflight=(
+                        can_execute
+                        and phase == "task"
+                        and number is not None
+                        and self.state.requires_preflight(number)
+                    ),
                 ) as stage,
                 read_session() as reads,
                 capture_reads(phase, number, self.state.repair_rounds),

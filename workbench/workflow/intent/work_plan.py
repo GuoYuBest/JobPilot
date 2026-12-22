@@ -35,10 +35,11 @@ class PlanLocation(CodeLocation):
 class AcceptanceCase(BaseModel):
     """需求中的可观察行为，不包含执行指令或权限。"""
 
-    model_config = ConfigDict(**_CONFIG, str_min_length=1)
+    model_config = ConfigDict(**_CONFIG, str_min_length=1, json_schema_extra=require_output_fields)
     kind: Literal["normal", "boundary", "failure"]
     when: Evidence
     expected: Evidence
+    requires_preflight: bool = Field(default_factory=bool, exclude_if=lambda value: not value)
 
 
 _CASE_LABELS = {"normal": "正常", "boundary": "边界", "failure": "失败"}
@@ -90,6 +91,10 @@ class RequirementDocument(_RequirementFields[str]):
     @property
     def case_ids(self) -> tuple[int, ...]:
         return tuple(range(1, len(self.cases) + 1))
+
+    @property
+    def preflight_cases(self) -> frozenset[int]:
+        return frozenset(i for i, case in enumerate(self.cases, 1) if case.requires_preflight)
 
     def location_hints(self) -> tuple[str, tuple[PlanLocation, ...]]:
         """旧定位要么保留整组原序号，要么保留原文。不能因坏行或重复项挪动编号。"""

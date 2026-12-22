@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from test_development import (
     _AUDIT,
     _BACKEND_TASK,
+    _CASES,
     _DOCUMENT,
     _PASSED,
     _completed,
@@ -45,7 +46,12 @@ from workbench.tools.execution_evidence import (
 )
 from workbench.tools.tool_reply import ToolBody, decode_reply
 from workbench.tools.tool_scope import ToolError
-from workbench.workflow.entry import ChatRequest, get_development_task, run_development
+from workbench.workflow.entry import (
+    ChatRequest,
+    get_development_task,
+    resume_development,
+    run_development,
+)
 from workbench.workflow.intent import ExecutionReport, role_dispatch
 from workbench.workflow.intent.task_state import (
     MonitoringInterruptedError,
@@ -302,6 +308,7 @@ def _run(
     standard_tools: bool = True,
     role: Role = _ROLE,
     frontend: bool = False,
+    preflight: bool = False,
 ) -> VerificationEvidence | None:
     root, command = codex_command("codex", True)
 
@@ -316,7 +323,7 @@ def _run(
 
     with (
         request_context(),
-        collect_evidence(role, frontend=frontend) as stage,
+        collect_evidence(role, frontend=frontend, preflight=preflight) as stage,
         patch.object(swe_driver, "_open_child"),
         patch.object(swe_driver, "_exchange", exchange),
         patch.object(swe_driver, "_finish"),
@@ -459,6 +466,148 @@ def _patch_source(session: _Session, *paths: str, key: str = "source") -> None:
     _event(session, "item/started", item=item)
     edits = [{"path": path, "kind": {"type": "update"}, "diff": "-a\n+b"} for path in paths]
     _event(session, "item/completed", item=dict(item, status="completed", changes=edits))
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("before", True),
+        ("fixture", True),
+        ("assertion", True),
+        ("after", False),
+        ("mixed_patch", False),
+        ("overlap", False),
+        ("unconfirmed", False),
+        ("tool_failure", False),
+        ("shell", False),
+    ],
+)
+def test_preflight_uses_signed_test_before_first_production_patch(
+    scenario: str, expected: bool
+) -> None:
+    def exercise(session: _Session) -> None:
+        if scenario == "after":
+            _patch_source(session, _SOURCE, key="early")
+        elif scenario == "fixture":
+            _patch_source(session, _FILE, key="fixture")
+        elif scenario == "mixed_patch":
+            _patch_source(session, _FILE, _SOURCE, key="mixed")
+        elif scenario == "shell":
+            item = dict(id="shell", type="commandExecution", status="inProgress")
+            _event(session, "item/started", item=item)
+            _event(session, "item/completed", item=dict(item, status="completed"))
+        elif scenario == "overlap":
+            item = dict(id="early", type="fileChange", status="inProgress")
+            _event(session, "item/started", item=item)
+        if scenario == "assertion":
+            _failure(session, f"1 failed\n{_NODE}\n[1] L2 AssertionError")
+        elif scenario == "tool_failure":
+            _failure(session, "fixture unavailable")
+        else:
+            reply = agent_tools._result(f"{_NODE}: 1 passed")
+            override = {"contentItems": agent_tools._result("different")["contentItems"]}
+            with patch.object(agent_tools, "call_tool", return_value=reply):
+                _invoke_once(
+                    session,
+                    "run_tests",
+                    {"path": _NODE},
+                    **(override if scenario == "unconfirmed" else {}),
+                )
+        if scenario == "overlap":
+            _event(
+                session,
+                "item/completed",
+                item={
+                    **item,
+                    "status": "completed",
+                    "changes": [{"path": _SOURCE, "kind": {"type": "update"}, "diff": "-a\n+b"}],
+                },
+            )
+        _patch_source(session, _SOURCE)
+        _verify(session)
+
+    proof = _run(exercise, role=_BACKEND, preflight=True)
+    assert proof is not None and proof.preflight_verified is expected
+
+
+def test_late_preflight_signature_cannot_reorder_the_patch() -> None:
+    from workbench.tools.execution_evidence import _Turn
+
+    turn = _Turn(Path.cwd(), _BACKEND, preflight=True)
+    reply = agent_tools._result(f"{_NODE}: 1 passed")
+    turn.record("test", "run_tests", {"path": _NODE}, reply)
+    patch_item = {"id": "patch", "type": "fileChange", "status": "inProgress"}
+    turn.observe_native(patch_item, False)
+    turn.observe_native(
+        {
+            **patch_item,
+            "status": "completed",
+            "changes": [{"path": _SOURCE, "kind": {"type": "update"}, "diff": "-a\n+b"}],
+        },
+        True,
+    )
+    turn.confirm(dict(id="test", status="completed", **reply))
+    turn.finish(lambda _: pytest.fail("不得补签"))
+    assert turn.snapshot().is_confirmed and not turn.snapshot().preflight_verified
+
+
+@pytest.mark.parametrize("scenario", ["verified", "missing", "nonstandard", "legacy"])
+def test_host_preflight_gate_keeps_independent_business_receipts(
+    cli: Mock, tmp_path: Path, scenario: str
+) -> None:
+    marked = scenario != "legacy"
+    document = {
+        **_DOCUMENT,
+        "acceptance": (
+            [{**_CASES[0], "requires_preflight": True}, *_CASES[1:]] if marked else _CASES
+        ),
+    }
+    _set_replies(
+        cli,
+        _decision("execution", _BACKEND),
+        json.dumps(document),
+        _development_plan(_BACKEND_TASK),
+        _completed("开发完毕", verification="声称已按顺序运行开工测试"),
+        _PASSED,
+        _AUDIT,
+    )
+    proof = VerificationEvidence(tests_passed=1, verified_targets=(_FILE,))
+    development = (
+        None
+        if scenario == "nonstandard"
+        else proof.model_copy(update={"preflight_verified": scenario == "verified"})
+    )
+    review = VerificationEvidence(diff_read=True, review_complete=True)
+    with patch(
+        "workbench.tools.execution_evidence._Stage.snapshot",
+        side_effect=[development, proof, review],
+    ):
+        result = run_development(ChatRequest(text="按城市筛选岗位"), execute=True)
+    assert result.request_id
+    task = get_development_task(result.request_id)
+    assert task is not None
+    state = task.state
+    is_blocked = scenario in ("missing", "nonstandard")
+    assert result.status == ("unavailable" if is_blocked else "routed")
+    assert state.status == ("blocked" if is_blocked else "completed")
+    assert state.reports[-1].status == "completed"
+    assert next(run for run in state.receipt_runs() if run.phase == "test").proof == proof
+    prompts = [call.kwargs["input"].decode() for call in cli.call_args_list]
+    assert ('"requires_preflight":true' in prompts[3]) is marked
+    assert '"requires_preflight":true' not in prompts[4]
+    assert "独测无需取得这些宿主记录" in prompts[4]
+    assert len(prompts) == (5 if is_blocked else 6)
+    if is_blocked:
+        assert state.review is None and state.stop_reason == "preflight_unverified"
+        assert state.receipt_runs()[-1].phase == "test"
+        with pytest.MonkeyPatch.context() as guard:
+            guard.setattr(cli, "side_effect", AssertionError("不得续跑受阻任务"))
+            resumed = resume_development(
+                result.request_id, expected_revision=task.revision, execute=True
+            )
+        assert resumed.status == "unavailable"
+        assert get_development_task(result.request_id) == task
+        assert "宿主无法核实开工测试" in (tmp_path / "llm.jsonl").read_text(encoding="utf8")
 
 
 @pytest.mark.parametrize("combined", [True, False])

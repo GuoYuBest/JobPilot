@@ -343,6 +343,14 @@ def build_role_contract(
     report_rules, output_model = _report_rules(role, phase, can_write)
     instructions += report_rules
     if standard_tools and not (fork or warm or in_evaluation()):
+        if role is Role.PROJECT_MANAGER and phase == "document" and planning_development:
+            instructions += (
+                "业务验收涉及跨环境运行、执行身份、权限或特定夹具时，"
+                "将对应业务案例的 requires_preflight 填 true，其余填 false。"
+                "在 when 和 expected 中只写可观察的业务条件及结果。"
+                "原编号续跑、回执、角色调用顺序和开工时序由宿主核对，"
+                "不要写成业务独测的通过条件。标记不授予执行权限。"
+            )
         if role is Role.PROJECT_MANAGER and planning_execution_authorized and planning_development:
             if phase == "document":
                 instructions += (
@@ -357,12 +365,21 @@ def build_role_contract(
                     f"{_PREFLIGHT_SCOPE}在对应开发项 acceptance 和案例引用中"
                     "保留已定稿的运行入口、身份与权限、夹具前提及可观察结果，勿扩大授权。"
                 )
+        if role is Role.PROJECT_MANAGER and phase == "breakdown" and planning_development:
+            instructions += (
+                "拆分沿用原业务案例编号；宿主另核对首轮时序、续跑和回执顺序。"
+                "独测项只验当前可见的业务条件及结果，勿将宿主记录列为其通过条件。"
+            )
         elif can_write and phase == "task" and role in DEVELOPERS:
             instructions += _PREFLIGHT_DEVELOPMENT
             instructions += (
                 "后端用 run_tests 的 path 指定一个已获准的测试节点。"
                 if role is Role.BACKEND_DEVELOPER
                 else "前端没有已获准的单节点验证入口时填 blocked 并说明缺口，勿用全量验证代替。"
+            )
+            instructions += (
+                "交接中的 requires_preflight=true 表示已确认的开工要求，"
+                "宿主核验托管测试回执与首个生产补丁的顺序。"
             )
     if can_write or phase in ("review", "document"):
         instructions += _evidence_rules(role, phase, standard_tools, evidence_fields)
@@ -400,6 +417,9 @@ def build_role_contract(
             instructions += (
                 f"{status_instruction} 纳入未跟踪测试。逐点复用已有用例，"
                 "仅明确要求或覆盖不足时按授权补齐。"
+                "核验当前可见的业务行为并报告业务覆盖缺口。"
+                "原编号续跑、开工测试与补丁时序、角色回执及调用顺序由宿主核对，"
+                "独测无需取得这些宿主记录即可据实报告业务验证结果。"
             )
             if single_development:
                 instructions += "单个开发项先一起核对全部验收点，再集中运行。"

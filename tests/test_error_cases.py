@@ -169,6 +169,90 @@ def test_observe_and_rag(client: TestClient, path: Path) -> None:
         assert not db.execute("SELECT * FROM case_files").fetchall()
 
 
+def test_host_failure_draft_keeps_original_case_and_does_not_infer_fix(
+    client: TestClient, path: Path
+) -> None:
+    client.headers.update(_HEADERS)
+    cli._capture(None)
+    [original] = client.get(_LIST).json()["items"]
+    cli._capture(None, resume=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        (raw,) = db.execute("SELECT outcome FROM runs WHERE resume=1").fetchone()
+        outcome = json.loads(raw) | {
+            "status": "unavailable",
+            "task_status": "blocked",
+            "stop_reason": "preflight_unverified",
+            "feedback": {
+                "receipts": [
+                    {
+                        "phase": "test",
+                        "role": "test_engineer",
+                        "status": "completed",
+                        "passed": True,
+                        "proof": {"is_confirmed": True, "tests_passed": 19},
+                        "message": "private-unverified-conclusion",
+                    }
+                ],
+                "corrections": [],
+            },
+        }
+        db.execute("UPDATE runs SET outcome=? WHERE resume=1", (json.dumps(outcome),))
+    [row] = client.get(_LIST).json()["items"]
+    assert row["id"] == original["id"] and row["request_id"] == cli._RID
+    detail = client.post(_DETAIL, json={"id": row["id"]}).json()
+    assert client.post(_DETAIL, json={"id": row["id"]}).json() == detail
+    assert "private" not in str(detail)
+    auto = detail["auto_draft"]
+    assert auto == {
+        "symptom": "宿主未能核实开工测试与首处生产改动的先后",
+        "evidence": {
+            "event": "capture.preflight_unverified",
+            "stage": "preflight",
+            "time": None,
+            "role": None,
+        },
+        "impact": "任务受阻",
+        "root_cause": "待核实",
+        "fix": "待核实",
+        "retest": "待核实",
+        "evidence_gap": True,
+    }
+    assert any(
+        all(event[k] == v for k, v in auto["evidence"].items()) for event in detail["events"]
+    )
+    assert detail["status"] == "pending" and detail["draft"] is None
+    assert detail["training_json"] is None and detail["rag_document"] is None
+    _edit(client, row, _APPROVE, 409)
+    assert not any(entry.origin in ("case", "repair") for entry in catalog()[0])
+    assert cli._call("list", "--state", "approved")["count"] == 0
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT COUNT(*) FROM case_files").fetchone() == (0,)
+
+
+def test_proposed_gemma_correction_alone_does_not_create_failure_draft(client: TestClient) -> None:
+    client.headers.update(_HEADERS)
+    cli._capture("[]")
+    assert client.get(_LIST).json() == {"items": [], "invalid": 0}
+    cli._propose()
+    [row] = client.get(_LIST).json()["items"]
+    detail = client.post(_DETAIL, json={"id": row["id"]}).json()
+    assert [event["event"] for event in detail["events"] if event["event"] != "capture.gap"] == [
+        "gemma.correction"
+    ]
+    assert detail["auto_draft"] is None
+
+
+def test_old_unverified_source_does_not_create_case(client: TestClient, path: Path) -> None:
+    client.headers.update(_HEADERS)
+    cli._capture(None)
+    [row] = client.get(_LIST).json()["items"]
+    with closing(sqlite3.connect(path)) as db, db:
+        (raw,) = db.execute("SELECT metadata FROM runs").fetchone()
+        db.execute("UPDATE runs SET metadata=?", (json.dumps(json.loads(raw) | {"version": 1}),))
+    assert client.get(_LIST).json() == {"items": [], "invalid": 0}
+    assert client.post(_DETAIL, json={"id": row["id"]}).status_code == 404
+
+
 def test_daily_workbench_procedure_from_structured_events(path: Path) -> None:
     configure_llm_logging(DevelopmentLogSettings(directory=path.parent))
     try:
@@ -243,6 +327,14 @@ def test_mid_task_failure_survives_log_rotation(path: Path, signal: str) -> None
             db.execute("UPDATE runs SET outcome=?", (json.dumps(outcome),))
         legacy = cases.list_cases()
         assert [r["title"] for r in legacy["items"]] == [r["title"] for r in new["items"]]
+        if signal != "ordinary":
+            detail = cases.process_case(cases.CaseDetail(id=legacy["items"][0]["id"]))
+            draft = detail["auto_draft"]
+            if signal == "timeout":
+                assert draft["evidence"]["event"] == "codex.timeout" and draft["evidence_gap"]
+                assert draft["impact"] == "待核实"
+            else:
+                assert draft is None
     with patch.object(case_events, "iter_history", side_effect=AssertionError):
         assert cases.list_cases() == legacy
 
@@ -297,6 +389,8 @@ def test_desktop_report_is_not_a_model_call(model: Mock) -> None:
     assert "模拟开发测试失败" not in str(item)
     detail = cases.process_case(cases.CaseDetail(id=item["id"]))
     assert detail["events"][0]["message"] == error["message"]
+    assert detail["auto_draft"]["evidence"]["stage"] == "test"
+    assert error["message"] not in str(detail["auto_draft"])
     assert not model.called and cli._call("list")["count"] == 0
     model.return_value = _reply("[1]")
     finish = desk._start()

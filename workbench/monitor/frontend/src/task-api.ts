@@ -26,6 +26,7 @@ export const stopReasons = {
   invalid_receipt: '未收到合规的执行回执',
   unknown_result: '角色执行结果未确认',
   repair_limit: '已达到三轮修复上限',
+  preflight_unverified: '宿主无法核实开工测试时序，独测回执已保留',
 }
 export type DecisionAction = keyof typeof actionNames
 export const receiptKinds = {

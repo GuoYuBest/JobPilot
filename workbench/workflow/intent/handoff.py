@@ -237,6 +237,8 @@ def project_material(state: TaskState) -> dict[str, object]:
     material.update(id=number, task=task_data)
     if task.role in DEVELOPERS:
         _add_development_context(material, state, plan, number, latest)
+        if not state.pending_fixes and state.requires_preflight(number):
+            material["requires_preflight"] = True
     if state.pending_fixes:
         material["round"] = state.repair_rounds + 1
         material["defects"] = [

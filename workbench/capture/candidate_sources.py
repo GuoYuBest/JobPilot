@@ -239,7 +239,7 @@ def _project(runs: list[SourceRun]) -> list[Candidate]:
             or outcome.get("task_status")
             not in (None, "completed", "ready", "blocked", "failed", "waiting_confirmation")
             or outcome.get("stop_reason")
-            not in (None, "invalid_receipt", "agent_error", "repair_limit")
+            not in (None, "invalid_receipt", "agent_error", "repair_limit", "preflight_unverified")
         ):
             return []
         outcomes[run.run] = {k: v for k, v in outcome.items() if k not in ("feedback", "incidents")}

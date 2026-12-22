@@ -156,6 +156,10 @@ class DevelopmentFlow:
         self._set_stage("review", "running")
         self._publish()
 
+    def block_review(self) -> None:
+        self._stage = "review"
+        self.stop("blocked", Note.PREFLIGHT_UNVERIFIED)
+
     def complete_review(self) -> None:
         self._set_stage("review", "completed", Note.REVIEWED)
         self._publish()

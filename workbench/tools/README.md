@@ -144,6 +144,8 @@ LangChain 的 `render_text_description_and_args` 接收完整工具实例，无�
 
 ## 角色执行证据
 
+首次后端开发关联明确标记的开工验收时，[宿主证据](execution_evidence.py)核对单个托管 `run_tests` 节点的已签收结果。成功或能定位到该节点的业务断言失败均可作为开工证据。先完成且明确只在 `tests/` 内的测试或夹具补丁可以前置。生产修改、无法归类的改动、原生命令或与验证重叠的修改都不能证明开工顺序。仅保存核验标记，节点的业务相关性由角色核对。没有托管单节点测试或签收证据时，其开工顺序待核实。
+
 本轮可见改动路径可附最多三处相对 HEAD 的 `head_hunks` 差异定位，详见[角色交接](../workflow/intent/README.md#角色输入与验证证据)。
 
 [collect_evidence(role)](execution_evidence.py) 按本轮请求和角色隔离。只允许绑定一个实际使用标准工具的 [App Server 会话](../models/swe_driver.py)。退出后 `snapshot()` 返回冻结的 `VerificationEvidence`。未绑定时返回 `None`，包括非标准通道、纯模拟答复和另有验证规则的 Gemma。已绑定但没有完整结果时不能证明通过。

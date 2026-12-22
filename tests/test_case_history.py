@@ -127,6 +127,7 @@ def test_archive_trace_and_issue_merge(client: TestClient, tmp_path: Path) -> No
     events = [e["event"] for e in data["events"]]
     assert events.count("tool.failed") == 2 and "issue.failure" in events
     assert not data["samples"] and not data["training_json"] and not data["rag_document"]
+    assert data.get("auto_draft") is None
     response = client.post(
         _LIST + "/review",
         headers=_HEADERS,
@@ -188,12 +189,14 @@ def test_standalone_log_interrupted_and_unknown(client: TestClient, tmp_path: Pa
     assert len({r["id"] for r in data["items"]}) == 4
     [bound] = [r for r in data["items"] if r["request_id"]]
     assert bound["stage"] == "intent" and bound["origin"] == "monitor"
-    assert _get(client, bound["id"])["outcome"] == "unknown"
+    detail = _get(client, bound["id"])
+    assert detail["outcome"] == "unknown" and detail.get("auto_draft") is None
 
 
 def test_daily_case_preserves_id_and_adds_missing_event(client: TestClient, tmp_path: Path) -> None:
     cli._capture(None)
     [daily] = _get(client)["items"]
+    original_draft = _get(client, daily["id"])["auto_draft"]
     _write(tmp_path, _event("codex.warning", cli._RID))
     [row] = _get(client)["items"]
     assert row["id"] == daily["id"] and row["origin"] == "workbench"
@@ -201,6 +204,7 @@ def test_daily_case_preserves_id_and_adds_missing_event(client: TestClient, tmp_
     assert row["event_count"] == daily["event_count"] + 1
     detail = _get(client, row["id"])
     assert row["version"] == detail["version"] and detail["events"][0]["event"] == "codex.warning"
+    assert detail["auto_draft"] == original_draft
     with patch.object(case_history, "iter_history", side_effect=OSError):
         data = _get(client)
         assert data["incomplete"] and data["items"] == [daily]

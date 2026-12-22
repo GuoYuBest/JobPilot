@@ -81,7 +81,12 @@ type TaskStatus = Literal[
 ]
 type TaskPhase = Literal["intent", "document", "breakdown", "task", "review", "delivery"]
 type StopReason = Literal[
-    "agent_error", "monitor_interrupted", "invalid_receipt", "unknown_result", "repair_limit"
+    "agent_error",
+    "monitor_interrupted",
+    "invalid_receipt",
+    "unknown_result",
+    "repair_limit",
+    "preflight_unverified",
 ]
 
 
@@ -201,6 +206,28 @@ class TaskState(BaseModel):
                 return run.proof
         return None
 
+    def requires_preflight(self, number: int) -> bool:
+        plan = self.breakdown
+        return bool(
+            plan
+            and self.document
+            and number in plan.developer_ids
+            and self.document.preflight_cases.intersection(plan.tasks[number - 1].case_ids)
+        )
+
+    def missing_preflight_ids(self) -> tuple[int, ...]:
+        plan = self.breakdown
+        if not plan or not self.document or not self.document.preflight_cases:
+            return ()
+        verified = {
+            run.task_id
+            for run in self.receipt_runs()
+            if run.phase == "task" and run.proof and run.proof.preflight_verified
+        }
+        return tuple(
+            i for i in plan.developer_ids if i not in verified and self.requires_preflight(i)
+        )
+
     def changed_paths(self, number: int) -> tuple[str, ...]:
         proof = self.development_evidence(number)
         return proof.changed_paths if proof else ()
@@ -279,6 +306,10 @@ class TaskState(BaseModel):
             if number != run.task_id or role != run.role or phase != run.phase:
                 raise ValueError("执行证据与调度顺序不一致")
             if run.proof is not None:
+                if run.proof.preflight_verified and (
+                    phase != "task" or number is None or not self.requires_preflight(number)
+                ):
+                    raise ValueError("开工证据必须对应首次开发项")
                 if run.proof.frontend_passed is not None and not covers_frontend(plan, number):
                     raise ValueError("前端验证证据与计划项不一致")
                 check_verification(run.proof, role, plan, report, persisted=True)
@@ -404,6 +435,8 @@ class TaskState(BaseModel):
             raise ValueError("有停止原因时不得继续")
         if self.review is not None and (self.breakdown is None or self.task_id is not None):
             raise ValueError("任务未完成，不能审查")
+        if self.review is not None and self.missing_preflight_ids():
+            raise ValueError("审查缺少首次开发的开工时序证据")
         if (
             self.status == "waiting_confirmation"
             and not self.needs_intervention

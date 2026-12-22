@@ -13,6 +13,7 @@ from workbench.logger.llm_log import (
     INCIDENT_LIMIT,
     IncidentBuffer,
     get_llm_log_directory,
+    is_failure_event,
     is_incident,
 )
 from workbench.monitor.backend.event_feed import iter_history
@@ -35,6 +36,57 @@ class Incident:
     role: str | None = None
     model: str | None = None
     elapsed_ms: float | None = None
+
+
+_DRAFT_SYMPTOMS = {
+    "capture.preflight_unverified": "宿主未能核实开工测试与首处生产改动的先后",
+    "capture.failure": "开发请求报告失败、受阻或服务不可用",
+    "desktop.reported": "桌面 Codex 报告本阶段发生错误",
+    "execution.report": "执行回执报告失败或受阻",
+    "request.finished": "开发请求结束时报告异常",
+}
+
+
+def draft_failure(events: list[Incident], outcome: Row) -> Row | None:
+    """从已校验的案例来源生成待核验草稿。证据位置不依赖事件展示顺序。"""
+    failure = next(
+        (event for event in events if event.event == "capture.preflight_unverified"),
+        None,
+    )
+    if failure is None:
+        failure = next(
+            (
+                event
+                for event in events
+                if event.event in _DRAFT_SYMPTOMS
+                or event.event in ("codex.timeout", "gemma.failure", "tool.unconfirmed")
+                or is_failure_event(event.event, "INFO", None)
+            ),
+            None,
+        )
+    if failure is None:
+        return None
+    # 桌面报告的说明为自由文本，固定现象仅确认曾有报告。其他事件已使用白名单说明。
+    task_status = outcome.get("task_status")
+    impact = {
+        "blocked": "任务受阻",
+        "failed": "任务失败",
+        "unconfirmed": "当前步骤结果待核实",
+    }.get(task_status if isinstance(task_status, str) else "", "待核实")
+    return {
+        "symptom": _DRAFT_SYMPTOMS.get(failure.event, failure.message),
+        "evidence": {
+            "event": failure.event,
+            "stage": failure.stage,
+            "time": failure.time,
+            "role": failure.role,
+        },
+        "impact": impact,
+        "root_cause": "待核实",
+        "fix": "待核实",
+        "retest": "待核实",
+        "evidence_gap": any(event.event == "capture.gap" for event in events),
+    }
 
 
 def _legacy(meta: Row) -> str:
@@ -193,9 +245,21 @@ def collect_events(
             gap |= data["gap"]
         events.extend(_receipts(outcome))
         if (
+            status == "unavailable"
+            and outcome.get("task_status") == "blocked"
+            and outcome.get("stop_reason") == "preflight_unverified"
+        ):
+            events.append(
+                Incident(
+                    "capture.preflight_unverified",
+                    _DRAFT_SYMPTOMS["capture.preflight_unverified"],
+                    "preflight",
+                )
+            )
+        elif (
             status in ("unavailable", "error")
             or outcome.get("task_status") in ("blocked", "failed")
-            or outcome.get("stop_reason")
+            or outcome.get("stop_reason") == "repair_limit"
         ):
             events.append(Incident("capture.failure", "开发请求失败、受阻或服务不可用"))
     for review in reviews:
