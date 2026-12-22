@@ -40,7 +40,7 @@ def _failure() -> Timeline:
     [
         ("Gemma 选材无响应", "Gemma 选材无响应时核验实际推理", "根因待核实"),
         ("畸形监测链接误入普通搜索", "畸形监测链接误入普通搜索时的回归检查", "修复结论待核实"),
-        ("返修工具完成但回执被拒", "返修工具完成但回执被拒时核对签收证据", "校验项待核实"),
+        ("返修工具完成但回执被拒", "返修工具完成但回执被拒时核对签收证据", "未通过的原因待核实"),
     ],
 )
 def test_reviewed_diagnostic_guides_are_searchable(query: str, title: str, limit: str) -> None:

@@ -68,7 +68,7 @@ _REVIEWED = {
         "b8ff45a51e9fb83faa1f13744546eeba17826d1f310ab881bc2fe6fb72f157e5"
     ),
     "返修工具完成但回执被拒时核对签收证据": (
-        "ccc67940d64e945c887f49c6119d8dd66a931db2f23bae7319fc16e202654c47"
+        "df3c4d5ee9a2c23c01e6a16155744dcfe35446ab8bbc1067f8ced09482aa7dcf"
     ),
 }
 _BLOCKED = re.compile(

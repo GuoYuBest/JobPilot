@@ -25,6 +25,7 @@ from .command_labels import is_command_action
 from .event_labels import (
     FAILURE_REASONS,
     MATERIAL_FAILURES,
+    RECEIPT_ISSUES,
     TOOL_TYPES,
     is_model_label,
     is_request_summary,
@@ -216,6 +217,10 @@ def is_event_label(
         return event == "request.started" and is_request_summary(value)
     if key == "plan_issue":
         return event == "agent.plan.failed" and is_plan_issue(value)
+    if key == "receipt_issue":
+        return event in ("execution.invalid", "agent.review.invalid") and value in (
+            RECEIPT_ISSUES.values()
+        )
     if key == "tool_name":
         return event in _TOOL_EVENTS and is_tool_name(tool, value)
     if key == "tool_action":

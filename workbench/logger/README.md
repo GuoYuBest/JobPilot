@@ -58,7 +58,7 @@ $log = Join-Path $HOME '.jobpilot\development\llm.jsonl'
 $last = Get-Content -LiteralPath $log -Encoding UTF8 -Tail 1 | ConvertFrom-Json
 Get-Content -LiteralPath $log -Encoding UTF8 | ConvertFrom-Json |
     Where-Object request_id -EQ $last.request_id |
-    Format-Table timestamp, event, role, tool_name, tool_action, item_id, exit_code, failure_reason
+    Format-Table timestamp, event, role, tool_name, tool_action, item_id, exit_code, failure_reason, receipt_issue
 ```
 
 | 观察点 | 事件与判断 |
@@ -71,6 +71,7 @@ Get-Content -LiteralPath $log -Encoding UTF8 | ConvertFrom-Json |
 | Gemma 选材失败原因 | 仅 `material.read/diff/test/handoff` 且 `status=failed` 可携带选材专用的 `failure_reason`。写入和读取共用[固定词表](event_labels.py)。[宿主校验](../models/README.md#强制选材)提供原因，不读取模型或工具原文。选材失败不计作工具失败。旧事件不补写 |
 | 执行监测 | 在监测台事件日志中筛选 `execution.silent` 可查看静默告警。等级为 WARNING，`elapsed_ms` 为本段静默时长，每段只记录一次。进程仍在观察中。`stream.failed` 表示执行通道故障，`turn.failed` 表示本轮执行失败 |
 | 结果 | `execution.report` 是角色回执。`request.finished` 包含总耗时和[路由状态](../workflow/intent/README.md#结果与边界)。个别工具失败可能被后续操作解决，角色报告完成后仍需核对实际改动和测试 |
+| 回执拒绝 | `execution.invalid` 或 `agent.review.invalid` 可带 `receipt_issue`，标明首个失败环节。固定类别区分回执格式或字段、原计划或缺陷归属、开发自检或返修依据、宿主验证凭据。日志只记录脱敏类别与调用栈，历史事件缺字段时沿用通用提示 |
 | 原任务暂停与恢复 | `request.paused` 表示等待用户确认。`request.resumed` 使用原编号建立本次监测，不再重复 `request.started`。耗时按本次调用计算，日志不接收问题、答复或完整[任务快照](../workflow/README.md#原任务恢复) |
 | 原任务人工决定 | `request.supplemented`、`request.confirmed` 和 `request.cancelled` 分别记录补充、确认和取消后续步骤。确认事件的 `authorized` 区分只读规划和明确授权执行。日志不含补充正文或令牌，持久化操作顺序以任务库为准 |
 | 开发验证 | `agent.defects` 仅在校验缺陷证据字段及原开发编号后记录。`agent.defects.repeated` 表示本批至少一项与本请求历史中的开发项编号和问题描述完全相同，每批最多记一次。`agent.repair.completed` 表示本轮全部修复回执收齐，仍待复测。`agent.repair.limit` 表示三轮后仍有缺陷。角色生命周期无法提供这些业务结论，日志只写固定说明，不记录交接、缺陷正文或修复指令 |

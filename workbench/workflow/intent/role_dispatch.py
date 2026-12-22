@@ -14,6 +14,7 @@ from workbench.context.project_context import ProjectContext
 from workbench.knowledge.runtime import track_role
 from workbench.knowledge.trial import record_adoption, track_development
 from workbench.logger import AgentCallId, agent_call_context, is_request_tracked, log_event
+from workbench.logger.event_labels import RECEIPT_ISSUES
 from workbench.tools.continuation import read_session
 from workbench.tools.execution_evidence import VerificationEvidence, collect_evidence
 from workbench.tools.tool_cache import (
@@ -49,12 +50,15 @@ def read_report(
 ) -> Report | None:
     """只有独立测试和只读审查接受结构化缺陷，普通失败一律停止。"""
     report: Report
+    issue = "schema"
     try:
         if step in ("test", "review"):
             if plan is None:
+                issue = "assignment"
                 raise ValueError("验证缺少原计划")
             schema = IndependentTestReport if step == "test" else ReviewReport
             report = schema.model_validate_json(reply)
+            issue = "assignment"
             report.repair_ids(plan)
         else:
             contract = (
@@ -64,14 +68,17 @@ def read_report(
             )
             report = contract.model_validate_json(reply)
             if role in DEVELOPERS:
+                issue = "development"
                 report.check_development(is_repair=step == "repair")
         if proof is not None:
+            issue = "proof"
             check_verification(proof, role, plan, report)
     except ValueError:
         log_event(
             "agent.review.invalid" if step == "review" else "execution.invalid",
             "角色回执或缺陷归属无效",
             role=role,
+            receipt_issue=RECEIPT_ISSUES[issue],
             level=logging.ERROR,
             exc_info=True,
         )

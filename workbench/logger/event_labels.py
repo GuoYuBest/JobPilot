@@ -295,6 +295,14 @@ MATERIAL_FAILURES = {
     "unknown": "选材失败原因未知",
 }
 
+RECEIPT_ISSUES = {
+    "schema": "回执格式或字段无效",
+    "assignment": "原计划或缺陷归属无效",
+    "development": "开发自检或返修依据无效",
+    "proof": "宿主验证凭据无效",
+}
+
+
 # git diff --check 可在同一行列出多项诊断。只认完整的文件、行号和固定诊断格式。
 _GIT_SPACE = (
     r"(?:trailing whitespace|space before tab in indent|new blank line at eof|"

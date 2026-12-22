@@ -18,6 +18,7 @@ import pytest
 from backend import logger as business
 from backend.config import DevelopmentLogSettings, LoggingSettings
 from workbench.agents import Role
+from workbench.capture.case_events import monitor_incident
 from workbench.capture.decisions import Reason
 from workbench.logger import (
     agent_call_context,
@@ -27,7 +28,7 @@ from workbench.logger import (
     request_context,
     shutdown_llm_logging,
 )
-from workbench.logger.event_labels import MATERIAL_FAILURES
+from workbench.logger.event_labels import MATERIAL_FAILURES, RECEIPT_ISSUES
 from workbench.monitor.backend.monitor_events import MonitorEvent
 
 
@@ -63,6 +64,52 @@ def test_material_reasons_are_scoped_to_failed_selections(tmp_path: Path) -> Non
         assert "failure_reason" not in row
         with pytest.raises(ValueError, match="白名单"):
             MonitorEvent.model_validate_json(json.dumps({**row, "failure_reason": reason}))
+
+
+def test_receipt_issues_use_fixed_labels_in_logs_and_monitor_messages(tmp_path: Path) -> None:
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    for label in RECEIPT_ISSUES.values():
+        log_event("execution.invalid", "模拟无效回执", level=logging.ERROR, receipt_issue=label)
+        log_event("agent.review.invalid", "模拟无效审查", level=logging.ERROR, receipt_issue=label)
+
+    rows = _read_events(tmp_path)
+    labels = [label for label in RECEIPT_ISSUES.values() for _ in range(2)]
+    assert [row["receipt_issue"] for row in rows] == labels
+    for row, label in zip(rows, labels, strict=True):
+        event = MonitorEvent.model_validate_json(json.dumps(row))
+        projected = event.model_dump()
+        assert event.receipt_issue == label
+        assert projected["message"].endswith(" · " + label)
+        assert monitor_incident(event).message == projected["message"]
+        assert "receipt_issue" not in projected
+
+
+def test_receipt_issues_reject_other_events_and_free_text(tmp_path: Path) -> None:
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    private = "private-receipt-value"
+    issue = RECEIPT_ISSUES["proof"]
+    log_event("execution.invalid", "模拟无效回执", level=logging.ERROR, receipt_issue=private)
+    log_event(
+        "tool.failed",
+        "模拟工具失败",
+        level=logging.ERROR,
+        tool="command_execution",
+        failure_reason="权限不足",
+        receipt_issue=issue,
+    )
+    log_event("agent.review.invalid", "模拟历史审查", level=logging.ERROR)
+
+    invalid, wrong_event, legacy = _read_events(tmp_path)
+    assert all("receipt_issue" not in row for row in (invalid, wrong_event, legacy))
+    assert private not in (tmp_path / "llm.jsonl").read_text("utf-8")
+    for row, label in ((invalid, private), (wrong_event, issue)):
+        with pytest.raises(ValueError, match="白名单"):
+            MonitorEvent.model_validate_json(json.dumps({**row, "receipt_issue": label}))
+    assert MonitorEvent.model_validate_json(json.dumps(wrong_event)).failure_reason == "权限不足"
+    assert (
+        MonitorEvent.model_validate_json(json.dumps(legacy)).model_dump()["message"]
+        == "只读审查回执无效，请先核查已有改动"
+    )
 
 
 def test_agent_call_id_is_host_owned_and_expires_with_context(tmp_path: Path) -> None:

@@ -52,7 +52,7 @@ from workbench.context.project_context import (
     load_project_documents,
 )
 from workbench.evaluation.evaluation_store import evaluate_history
-from workbench.logger import configure_llm_logging, log_event, shutdown_llm_logging
+from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.event_labels import is_request_summary, summarize_request
 from workbench.logger.llm_log import _EventFile
@@ -82,7 +82,7 @@ from workbench.workflow.intent.development_flow import DevelopmentFlow
 from workbench.workflow.intent.execution_report import StandaloneTestReport
 from workbench.workflow.intent.intent_recognition import Intent, IntentDecision, Target
 from workbench.workflow.intent.output_schema import render_output_schema
-from workbench.workflow.intent.task_state import MonitoringInterruptedError
+from workbench.workflow.intent.task_state import MonitoringInterruptedError, Step
 from workbench.workflow.intent.work_plan import (
     IndependentTestReport,
     RequirementAnalysis,
@@ -3717,6 +3717,64 @@ def test_defect_cannot_authorize_repair_without_confirmed_evidence() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("role", "step", "reply", "has_plan", "issue"),
+    [
+        (Role.FRONTEND_DEVELOPER, "repair", "private-invalid-json", True, "回执格式或字段无效"),
+        (
+            Role.FRONTEND_DEVELOPER,
+            "repair",
+            _completed("private-repair", root_cause=None),
+            True,
+            "开发自检或返修依据无效",
+        ),
+        (
+            Role.FRONTEND_DEVELOPER,
+            "repair",
+            _completed("private-repair", passed=False),
+            True,
+            "开发自检或返修依据无效",
+        ),
+        (
+            Role.FRONTEND_DEVELOPER,
+            "repair",
+            _completed("private-repair"),
+            True,
+            "宿主验证凭据无效",
+        ),
+        (Role.TEST_ENGINEER, "test", "private-invalid-json", False, "原计划或缺陷归属无效"),
+        (Role.CODE_REVIEWER, "review", _defects(2, review=True), True, "原计划或缺陷归属无效"),
+    ],
+)
+def test_invalid_receipt_logs_only_first_failed_check(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    role: Role,
+    step: Step,
+    reply: str,
+    has_plan: bool,
+    issue: str,
+) -> None:
+    from workbench.tools.execution_evidence import VerificationEvidence
+    from workbench.workflow.intent.role_dispatch import read_report
+
+    plan = TaskBreakdown.model_validate_json(_development_plan(_BACKEND_TASK)) if has_plan else None
+    proof = VerificationEvidence(frontend_passed=False)
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    try:
+        with request_context() as request_id:
+            assert read_report(reply, role, step, plan, proof) is None
+    finally:
+        shutdown_llm_logging()
+    logs = (tmp_path / "llm.jsonl").read_text("utf-8")
+    (row,) = [json.loads(line) for line in logs.splitlines()]
+    assert row["event"] == ("agent.review.invalid" if step == "review" else "execution.invalid")
+    assert row["level"] == "ERROR" and row["request_id"] == request_id
+    assert row["role"] == role and row["receipt_issue"] == issue
+    console = capsys.readouterr().err
+    assert issue in console and "private-" not in logs + console
+
+
 def test_dispatch_selects_optional_roles_locations_and_repair_effort(
     cli: Mock, tmp_path: Path
 ) -> None:
@@ -5485,6 +5543,12 @@ def test_repair_exception_stops_without_charging_a_round(
             saved.state.interrupted_report and saved.state.interrupted_report.message == "修复完成"
         )
     assert not saved.state.batches[0].fixes or failure == "blocked"
+    if failure in ("invalid", "no_cause"):
+        logs = (tmp_path / "llm.jsonl").read_text("utf-8")
+        rows = [json.loads(line) for line in logs.splitlines()]
+        assert [row["receipt_issue"] for row in rows if row["event"] == "execution.invalid"] == [
+            "回执格式或字段无效" if failure == "invalid" else "开发自检或返修依据无效"
+        ]
     assert _read_task_view(tmp_path, result.request_id)["defect_batches"] == [
         {"test_id": 2, "target_ids": [1], "pending_ids": [1]}
     ]
