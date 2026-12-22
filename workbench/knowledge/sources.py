@@ -27,6 +27,9 @@ ROOT = Path(__file__).resolve().parents[2]
 _GUIDE = Path(__file__).with_name("lessons.md")
 # 逐条固定经复核的规范化内容，工作树的文档变更不能自行扩充引用范围。
 _REVIEWED = {
+    "辅助告警误改已完成的流程节点": (
+        "c98d38dbf29b22ff3dcf797335c9aa7a0d1d5c2a4915f334af4b4344a82d324d"
+    ),
     "任务明细切换时因滚动返回值导致白屏": (
         "6fcc15bdef696e4461f17cdbb22423aa0b59a9dcdcaa55321e739bac719d43f1"
     ),

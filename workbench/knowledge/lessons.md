@@ -1,5 +1,12 @@
 # 开发经验
 
+## 辅助告警误改已完成的流程节点
+原因是按失败事件名更新流程状态时，缺少角色归属的知识检索警告被归到意图节点。处理方法是将已知非阻断辅助告警排除出流程节点投影，保留请求日志，用真实事件顺序回放核对意图节点与请求终态。
+workbench/monitor/frontend/src/trace.ts
+f08150b70513b7056097ab8f447ed7d441c663b2
+workbench/monitor/frontend/src/trace.test.ts 所在独立测试共 303 项通过。只读审查已核对该提交的源码 L230-L295。
+适用于辅助告警有独立语义的监测入口，实际阶段失败及整单失败仍由对应执行记录判定
+
 ## 任务明细切换时因滚动返回值导致白屏
 原因是React effect 隐式返回 scrollIntoView 的 Promise，组件卸载时将其当作清理函数。处理方法是用块体调用 scrollIntoView 并让 effect 不返回值。模拟滚动返回 Promise，复验切换任务时卸载旧详情及中止旧请求。
 workbench/monitor/frontend/src/DailyDetail.tsx
