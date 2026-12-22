@@ -183,15 +183,22 @@ def _call_detail(
     if not events:
         return row
     started = "intent.started" if key == (None, None) else "agent.started"
-    chains = [e for e in events if e.event in ("chain.completed", "chain.failed")]
-    if sum(e.event == started for e in events) != 1:
+    starts = [index for index, event in enumerate(events) if event.event == started]
+    if len(starts) != 1:
         return row
-    if len(chains) == 1:
-        row.elapsed_ms = chains[0].elapsed_ms
-    turns = [e for e in events if e.event.startswith("turn.")]
-    if not turns or [e.event for e in turns] != ["turn.started", "turn.completed"] * (
-        len(turns) // 2
-    ):
+    start = starts[0]
+    chains = [
+        index
+        for index, event in enumerate(events)
+        if event.event in ("chain.completed", "chain.failed")
+    ]
+    if len(chains) == 1 and chains[0] > start:
+        row.elapsed_ms = events[chains[0]].elapsed_ms
+    turn_indices = [index for index, event in enumerate(events) if event.event.startswith("turn.")]
+    if not turn_indices or turn_indices[0] <= start:
+        return row
+    turns = [events[index] for index in turn_indices]
+    if [e.event for e in turns] != ["turn.started", "turn.completed"] * (len(turns) // 2):
         return row
     completed = turns[1::2]
     if len(completed) > 1:
@@ -337,7 +344,10 @@ def _read_log(
         _logger.warning("日常开发详情日志不可用 | type=%s", type(error).__name__)
         return [], [], True
     if not scores:
-        return [], [], True
+        # 有开始事件仍无法聚合时，保留对重复或错序日志的保护。
+        if any(event.event == "request.started" for event in events):
+            return [], [], True
+        return [event for event in events if event.agent_call_id is not None], [], True
     item.usage = usage = tokens.usage(scores[0])
     incomplete = (
         bool(invalid or fragments)
@@ -361,9 +371,9 @@ def read_daily_detail(directory: Path, request_id: str) -> DailyDetail | None:
         or ("unknown_result" if state.status in ("unconfirmed", "cancel_requested") else None),
         calls=_call_details(task, events),
         tools=tools,
-        assistance=read_assistance(task, events),
+        assistance=read_assistance(task, events if item.usage is not None else []),
         acceptance=_acceptance(task),
-        plan_issue=_read_plan_issue(task, events),
+        plan_issue=_read_plan_issue(task, events if item.usage is not None else []),
         current_task_id=state.task_id
         if state.status in ("blocked", "failed", "unconfirmed")
         else None,

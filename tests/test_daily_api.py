@@ -550,6 +550,65 @@ def test_whole_call_missing_cannot_look_complete(client: TestClient, tmp_path: P
     assert [call["input_tokens"] for call in details["calls"]] == [5, None]
 
 
+def test_detail_retains_role_usage_after_request_start_rotates(
+    client: TestClient, tmp_path: Path
+) -> None:
+    run = DispatchRun(
+        role=Role.PROJECT_MANAGER,
+        phase="document",
+        task_id=None,
+        model=None,
+        effort=None,
+        escalated=False,
+        context_chars=None,
+        reused_reads=None,
+        eligible_reads=None,
+        agent_call_id=uuid4().hex,
+    )
+    rid = _insert(TaskState(status="blocked", decision=_stopped().decision, dispatch_runs=(run,)))
+    role = {"role": run.role, "agent_call_id": run.agent_call_id}
+    request_start = _event("request.started", rid)
+    start = _event("agent.started", rid, **role)
+    elapsed = _event("chain.completed", rid, elapsed_ms=500, **role)
+    turns = _event("turn.started", rid, **role) + _event(
+        "turn.completed", rid, input_tokens=20, cached_input_tokens=6, output_tokens=2, **role
+    )
+    noise = ""
+    for other in (
+        {**role, "agent_call_id": uuid4().hex},
+        {**role, "role": Role.BACKEND_DEVELOPER},
+    ):
+        noise += _event("agent.started", rid, **other)
+        noise += _event("chain.completed", rid, elapsed_ms=999, **other)
+        noise += _event("turn.started", rid, **other)
+        noise += _event("turn.completed", rid, input_tokens=99, **other)
+    for events, expected in (
+        (start + elapsed + turns, (500, 20, 6, 2)),
+        (elapsed + turns, (None, None, None, None)),
+        (start + turns, (None, 20, 6, 2)),
+        (
+            start + elapsed + _event("turn.completed", rid, input_tokens=20, **role),
+            (500, None, None, None),
+        ),
+        (request_start * 2 + start + elapsed + turns, (None, None, None, None)),
+        (start + request_start + elapsed + turns, (None, None, None, None)),
+        (elapsed + start + turns, (None, 20, 6, 2)),
+        (turns + start + elapsed, (500, None, None, None)),
+    ):
+        (tmp_path / "llm.jsonl").write_text(events + noise, encoding="utf8")
+        response = client.get(f"{_PATH}/{rid}")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["task"]["usage"] is None and body["log_incomplete"] is True
+        call = body["calls"][1]
+        assert (
+            call["elapsed_ms"],
+            call["input_tokens"],
+            call["cached_input_tokens"],
+            call["output_tokens"],
+        ) == expected
+
+
 def test_detail_associates_tools_and_trusted_first_response(
     client: TestClient, tmp_path: Path
 ) -> None:
