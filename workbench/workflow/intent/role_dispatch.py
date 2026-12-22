@@ -194,6 +194,7 @@ class RoleDispatch:
     def _invoke(self, role: Role, phase: RolePhase | None, call_id: AgentCallId) -> str:
         material = prepare_input(self.state, role, phase, self.roles, self.optional)
         execution = self.decision.intent == "execution"
+        is_planning = role is Role.PROJECT_MANAGER and phase in ("document", "breakdown")
         if execution and not is_request_tracked(self.request_id):
             log_event("request.tracking.failed", "调用前监测中断", level=logging.ERROR)
             raise RuntimeError("无法核对执行监测")
@@ -255,10 +256,9 @@ class RoleDispatch:
                     phase=phase,
                     execution_role=role if can_execute else None,
                     planning_execution_authorized=(
-                        self.planning_execution_authorized
-                        and role is Role.PROJECT_MANAGER
-                        and phase in ("document", "breakdown")
+                        self.planning_execution_authorized and is_planning
                     ),
+                    planning_development=is_planning and not DEVELOPERS.isdisjoint(self.roles),
                     effort=effort,
                     metrics=metrics,
                     case_ids=self.state.document.case_ids

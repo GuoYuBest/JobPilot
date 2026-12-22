@@ -180,7 +180,9 @@ def test_real_pytest_diagnostics_keep_only_approved_facts(project: Path) -> None
 
 def _real_pytest_failure(project: Path, target: str | list[str]) -> ToolError:
     def run(root: Path, *args: str) -> tuple[int, str]:
-        return tools._execute(root, [sys.executable, "-I", "-B", "-m", *args], git=False)
+        return tools._execute(
+            root, [sys.executable, "-I", "-B", "-X", "utf8", "-m", *args], git=False
+        )
 
     with patch.object(tools, "_python", side_effect=run), pytest.raises(ToolError) as caught:
         tools.run_tests(project, target)
@@ -339,6 +341,133 @@ def test_real_pytest_hints_are_not_recheck_evidence(project: Path) -> None:
     assert single == f"1 failed\n{nodes[-1]}\n[1] L13 未定位（排查提示 sqlite3.IntegrityError）"
     with pytest.raises(ValueError):
         tools.split_test_failure(single.partition("\n")[2])
+
+
+@pytest.mark.parametrize(
+    ("test_body", "name", "entry"),
+    [
+        ("def test_case():\n    denied()\n", "test_case", 3),
+        (
+            "class TestGroup:\n    def test_case(self):\n        denied()\n",
+            "TestGroup::test_case",
+            4,
+        ),
+    ],
+)
+def test_exact_pytest_node_keeps_unlocated_environment_category(
+    project: Path, test_body: str, name: str, entry: int
+) -> None:
+    path = "tests/test_sample.py"
+    (project / path).write_text(
+        "def denied():\n    raise PermissionError('PRIVATE')\n" + test_body, encoding="utf8"
+    )
+    node = f"{path}::{name}"
+    failure = _real_pytest_failure(project, node)
+    assert failure.detail == (
+        f"1 failed\n{node}\n[1] ? 未定位（排查入口 L{entry}，非出错行，环境异常 PermissionError）"
+    )
+    with pytest.raises(ValueError):
+        tools.split_test_failure(failure.detail.partition("\n")[2])
+    by_file = _real_pytest_failure(project, path)
+    assert by_file.detail == f"1 failed\n{node}\n[1] ? 未定位（排查入口 L{entry}，非出错行）"
+
+
+def test_exact_pytest_environment_hint_requires_complete_matching_evidence(project: Path) -> None:
+    path = "tests/test_sample.py"
+    node = f"{path}::test_case"
+    (project / path).write_text("def test_case():\n    pass\n", encoding="utf8")
+    message = "PermissionError: PRIVATE"
+    frame = f"E   {message}\nbackend/helper.py:4: {message}\n"
+    cropped = (
+        f"=== FAILURES ===\n{frame}=== short test summary info ===\n"
+        f"FAILED {node} - PermissionError: PRI...\n1 failed"
+    )
+    assert tools._failure_detail(project, [node], cropped.splitlines(), "1 failed") == (
+        f"1 failed\n{node}\n[1] ? 未定位（排查入口 L1，非出错行，环境异常 PermissionError）"
+    )
+    other = "tests/test_other.py::test_other"
+    for targets, trace, outcome, report, summary in (
+        ([node, other], frame, f"FAILED {node}", message, "1 failed"),
+        ([node], frame, f"FAILED {node}[PRIVATE]", message, "1 failed"),
+        ([node], frame, f"ERROR {node}", message, "1 error"),
+        ([node], frame, f"ERROR {other}\nFAILED {node}", message, "1 failed"),
+        ([node], frame, f"FAILED {node}", "", "1 failed"),
+        ([node], frame, f"FAILED {node}", "PermissionError...", "1 failed"),
+        ([node], frame, f"FAILED {node}", "PermissionErro...", "1 failed"),
+        ([node], frame, f"FAILED {node}", "PermissionError: OTHER...", "1 failed"),
+        (
+            [node],
+            frame.replace("PRIVATE", "PRI..."),
+            f"FAILED {node}",
+            "PermissionError: PRI...",
+            "1 failed",
+        ),
+        ([node], frame, f"FAILED {node}", "FileNotFoundError: PRIVATE", "1 failed"),
+        ([node], frame.split("\n", 1)[1], f"FAILED {node}", message, "1 failed"),
+        ([node], frame + "E   PRIVATE\n", f"FAILED {node}", message, "1 failed"),
+        ([node], frame + frame, f"FAILED {node}", message, "1 failed"),
+        (
+            [node],
+            frame.replace("backend/helper.py", "tests/test_other.py"),
+            f"FAILED {node}",
+            message,
+            "1 failed",
+        ),
+    ):
+        output = (
+            f"=== FAILURES ===\n{trace}=== short test summary info ===\n"
+            f"{outcome} - {report}\n{summary}"
+        )
+        detail = tools._failure_detail(project, targets, output.splitlines(), summary)
+        assert "未定位" in detail
+        assert "PermissionError" not in detail and "PRIVATE" not in detail
+
+
+def test_desktop_preflight_distinguishes_test_identity_from_old_behavior(project: Path) -> None:
+    path = "tests/test_sample.py"
+    node = f"{path}::test_elapsed"
+    repository = Path(__file__).resolve().parents[1]
+    (project / "pytest.ini").write_text("[pytest]\n", encoding="utf8")
+    source = f"""\
+import sys
+from datetime import timedelta
+from pathlib import Path
+from uuid import uuid4
+
+sys.path.insert(0, {str(repository)!r})
+from backend.config.settings import DevelopmentSettings
+from workbench.models.codex_workspace import CHILD_MARKER
+from workbench.workflow import desktop_delivery, task_store
+
+
+def test_elapsed(monkeypatch):
+    root = Path.cwd().resolve()
+    monkeypatch.setattr(desktop_delivery, '_ROOT', root)
+    monkeypatch.setattr(desktop_delivery, 'get_development_settings',
+                        lambda: DevelopmentSettings(enabled=True))
+    monkeypatch.setattr(task_store, '_get_task_path', lambda: root / 'fixture.sqlite3')
+    monkeypatch.setenv(CHILD_MARKER, '1')
+    monkeypatch.setenv('CODEX_THREAD_ID', uuid4().hex)
+    # DESKTOP_FIXTURE
+    desktop_delivery.start_desktop_task(desktop_delivery.DesktopTaskStart(
+        task_id=uuid4().hex, summary='Synthetic fixture', real_task=True))
+    assert int(timedelta(milliseconds=1001).total_seconds() * 1000) == 1001
+"""
+    test_file = project / path
+    test_file.write_text(source, encoding="utf8")
+    denied = _real_pytest_failure(project, node).detail
+    assert "PermissionError" in denied and "非出错行" in denied, denied
+    assert not (project / "fixture.sqlite3").exists()
+    with pytest.raises(ValueError):
+        tools.split_test_failure(denied.partition("\n")[2])
+
+    test_file.write_text(
+        source.replace("# DESKTOP_FIXTURE", "monkeypatch.delenv(CHILD_MARKER)"), encoding="utf8"
+    )
+    baseline = _real_pytest_failure(project, node).detail
+    assert "AssertionError == 未成立" in baseline and "PermissionError" not in baseline, baseline
+    assert (project / "fixture.sqlite3").is_file()
+    assert tools.split_test_failure(baseline.partition("\n")[2]) == ([node], True)
 
 
 @pytest.mark.usefixtures("narrow_terminal")

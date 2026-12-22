@@ -1,8 +1,11 @@
 """检查角色提示中的自检边界与交接证据要求。"""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.runnables.config import ensure_config
 
 from workbench.agents.prompts.project_manager import REQUIREMENT_RULES
 from workbench.agents.prompts.shared_rules import (
@@ -12,6 +15,8 @@ from workbench.agents.prompts.shared_rules import (
 )
 from workbench.agents.role_prompts import Role, role_instructions
 from workbench.context.project_context import ProjectContext, load_project_documents
+from workbench.workflow.intent import role_dispatch
+from workbench.workflow.intent.intent_recognition import IntentDecision, Target
 
 
 def test_refactoring_stays_within_authorized_role_and_scope() -> None:
@@ -205,3 +210,138 @@ def test_role_instructions_fit_actual_inputs_and_permissions() -> None:
             assert "handoff 填 null" in rules and "head_hunks" not in rules
         if phase == "review":
             assert "reuse_review" not in rules + schema and "git_diff" in rules
+
+
+@pytest.mark.parametrize(
+    "role,phase,can_write,planning_authorized,kind",
+    [
+        (Role.PROJECT_MANAGER, "document", False, True, "document"),
+        (Role.PROJECT_MANAGER, "breakdown", False, True, "breakdown"),
+        (Role.PROJECT_MANAGER, "document", False, False, None),
+        (Role.PROJECT_MANAGER, "breakdown", False, False, None),
+        (Role.PROJECT_MANAGER, None, False, True, None),
+        (Role.BACKEND_DEVELOPER, "task", True, False, "backend"),
+        (Role.FRONTEND_DEVELOPER, "task", True, False, "frontend"),
+        (Role.BACKEND_DEVELOPER, "task", False, False, None),
+        (Role.BACKEND_DEVELOPER, None, True, False, None),
+        (Role.BACKEND_DEVELOPER, "repair", True, False, None),
+        (Role.TEST_ENGINEER, "task", True, False, None),
+        (Role.TEST_ENGINEER, "test", True, False, None),
+        (Role.CODE_REVIEWER, "review", False, False, None),
+    ],
+)
+@pytest.mark.parametrize("mode", ["standard", "no_standard_tools", "evaluation", "fork", "warm"])
+def test_preflight_only_applies_to_authorized_daily_workbench_stages(
+    monkeypatch: pytest.MonkeyPatch,
+    role: Role,
+    phase: str | None,
+    can_write: bool,
+    planning_authorized: bool,
+    kind: str | None,
+    mode: str,
+) -> None:
+    from workbench.models import role_contract
+
+    monkeypatch.setattr(role_contract, "in_evaluation", lambda: mode == "evaluation")
+    rules, schema = role_contract.build_role_contract(
+        role,
+        phase,
+        can_write=can_write,
+        standard_tools=mode != "no_standard_tools",
+        fork=mode == "fork",
+        warm=mode == "warm",
+        single_development=True,
+        planning_execution_authorized=planning_authorized,
+        planning_development=role is Role.PROJECT_MANAGER,
+    )
+    _, original_schema = role_contract.build_role_contract(
+        role,
+        phase,
+        can_write=can_write,
+        standard_tools=False,
+        fork=False,
+        warm=False,
+        single_development=True,
+        planning_execution_authorized=planning_authorized,
+        planning_development=role is Role.PROJECT_MANAGER,
+    )
+    assert schema == original_schema
+    if mode != "standard":
+        kind = None
+    assert rules.count("仅当本项业务验收依赖跨环境运行、执行身份、权限或特定测试夹具时") == int(
+        kind is not None
+    )
+    if role is Role.PROJECT_MANAGER and phase in ("document", "breakdown"):
+        assert "当前项目经理只读规划，禁止改动文件或运行测试" in rules
+    if kind == "document":
+        assert "在 feasibility 记录核实的实际运行入口、夹具位置和改动前的业务现象" in rules
+        assert "验收 when 写明所需环境、执行身份、权限及夹具前提" in rules
+        assert "在 expected 写明可观察的验收结果" in rules
+    elif kind == "breakdown":
+        assert "在对应开发项 acceptance 和案例引用中保留已定稿的运行入口" in rules
+    elif kind in ("backend", "frontend"):
+        assert "改动生产实现前必须实跑一个已获准的最小节点" in rules
+        assert "可先写最小回归测试或夹具" in rules
+        assert "权限、初始化、工具异常或定位不足时停止" in rules
+        assert "不据此断言旧业务行为" in rules
+        assert "handoff.verification 记录同轮实测节点、结果及核实位置" in rules
+        assert "受阻或失败时在 message 写已核实部分和缺口" in rules
+        assert "最后一次改动后的自检或独立测试" in rules
+        if kind == "backend":
+            assert "用 run_tests 的 path 指定一个已获准的测试节点" in rules
+        else:
+            assert "没有已获准的单节点验证入口时填 blocked" in rules
+            assert "勿用全量验证代替" in rules
+
+
+@pytest.mark.parametrize("has_developer", [True, False])
+def test_manager_preflight_requires_a_matched_development_role(
+    monkeypatch: pytest.MonkeyPatch, has_developer: bool
+) -> None:
+    from workbench.models.role_contract import build_role_contract
+    from workbench.workflow.intent.intent_router import match_roles
+
+    manager = Role.PROJECT_MANAGER
+    targets = [Target(role=Role.TEST_ENGINEER, capability="testing", optional=False)]
+    if has_developer:
+        targets.append(Target(role=Role.BACKEND_DEVELOPER, capability="backend", optional=False))
+    decision = IntentDecision(intent="execution", summary="示例请求", targets=targets)
+    roles = match_roles(decision)
+    dispatch = role_dispatch.RoleDispatch(
+        decision=decision,
+        roles=roles,
+        request_id="b" * 32,
+        models={},
+        text="执行示例请求",
+        history=(),
+        context=None,
+        recorder=None,
+        prepare_only=False,
+        planning_execution_authorized=True,
+    )
+
+    def model(state: dict[str, object], *, context: ProjectContext | None) -> dict[str, object]:
+        assert state["messages"] == [HumanMessage(content=dispatch.text)]
+        config = ensure_config()["configurable"]
+        assert config["jobpilot_execution_role"] is None
+        assert config["jobpilot_planning_execution_authorized"] is True
+        assert config["jobpilot_planning_development"] is has_developer
+        rules, _ = build_role_contract(
+            manager,
+            config["jobpilot_phase"],
+            can_write=False,
+            standard_tools=True,
+            fork=False,
+            warm=False,
+            single_development=True,
+            planning_execution_authorized=config["jobpilot_planning_execution_authorized"],
+            planning_development=config["jobpilot_planning_development"],
+        )
+        return {"messages": [AIMessage(content=rules)]}
+
+    monkeypatch.setattr(role_dispatch, "is_request_tracked", lambda _: True)
+    dispatch._agents[manager] = Mock(invoke=model)
+    rules = dispatch.invoke(manager, "document")
+    assert "宿主已核验本轮请求的执行授权" in rules
+    assert "当前项目经理只读规划，禁止改动文件或运行测试" in rules
+    assert ("在 feasibility 记录核实的实际运行入口" in rules) is has_developer

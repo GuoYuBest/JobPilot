@@ -174,6 +174,7 @@ def invoke_role(
     phase: RolePhase | None,
     execution_role: Role | None,
     planning_execution_authorized: bool = False,
+    planning_development: bool = False,
     effort: str | None = None,
     metrics: dict[str, object] | None = None,
     case_ids: tuple[int, ...] = (),
@@ -232,6 +233,7 @@ def invoke_role(
                 else (),
                 "jobpilot_execution_role": execution_role,
                 "jobpilot_planning_execution_authorized": planning_execution_authorized,
+                "jobpilot_planning_development": planning_development,
                 "jobpilot_single_development": isinstance(development, list)
                 and len(development) == 1,
             }

@@ -409,7 +409,7 @@ def _batch_category(message: str) -> str:
 
 
 def _failure_detail(root: Path, targets: list[str], lines: list[str], summary: str) -> str:
-    # pytest 的短摘要会按终端宽度裁剪。类型、行号只取本次目标函数内唯一的 traceback 帧。
+    # pytest 的短摘要会按终端宽度裁剪。出错行只取本次目标函数内的回溯帧。
     summaries = [
         i for i, line in enumerate(lines) if re.fullmatch(r"=+ short test summary info =+", line)
     ]
@@ -511,10 +511,22 @@ def _failure_detail(root: Path, targets: list[str], lines: list[str], summary: s
         elif index not in matches or not is_complete:
             hint = ""
             if errors and node in entries:
-                hint = f"（排查入口 L{entries[node]}，非出错行）"
+                entry = f"排查入口 L{entries[node]}，非出错行"
                 if can_count and not matches and index not in test_positions:
-                    if category := _batch_category(locations[index - 1][1][3]):
+                    message = locations[index - 1][1][3]
+                    if category := _batch_category(message):
                         counts[category] += 1
+                    elif (
+                        targets == nodes == [node]
+                        and node not in parameters
+                        and summary == "1 failed"
+                        and start + 3 == len(lines)
+                        and not message.endswith("...")
+                    ):
+                        category = _failure_category(message, reports[index - 1], is_single=False)
+                        if category in _ENV_ERRORS:
+                            entry += f"，环境异常 {category}"
+                hint = f"（{entry}）"
             details.append(f"[{index}] ? 未定位{hint}")
         else:
             number, message = matches[index]

@@ -40,6 +40,17 @@ _SHELL_WAIT = (
     f"{_EXEC_WAIT_HEADER}，同单元对运行中的 session_id 用 write_stdin 空输入等候，"
     "保留各段输出，勿短轮询或重启。遵守原超时和停止条件。"
 )
+_PREFLIGHT_SCOPE = "仅当本项业务验收依赖跨环境运行、执行身份、权限或特定测试夹具时，"
+_PREFLIGHT_DEVELOPMENT = (
+    f"{_PREFLIGHT_SCOPE}先做开工前最小验证。核实本轮环境及触发条件，"
+    "可先写最小回归测试或夹具，改动生产实现前必须实跑一个已获准的最小节点。"
+    "以实际到达的业务断言核对改动前的现象，符合已核实的旧行为才可继续，包括预期的断言失败。"
+    "权限、初始化、工具异常或定位不足时停止，不修改生产实现，不据此断言旧业务行为。"
+    "缺少前置条件或可运行入口填 blocked，执行失败填 failed。"
+    "用 handoff.verification 记录同轮实测节点、结果及核实位置，"
+    "受阻或失败时在 message 写已核实部分和缺口。"
+    "开工检查不能代替最后一次改动后的自检或独立测试。"
+)
 
 
 def _can_use_managed_tests(role: Role, standard_tools: bool) -> bool:
@@ -316,6 +327,7 @@ def build_role_contract(
     warm: bool,
     single_development: bool,
     planning_execution_authorized: bool = False,
+    planning_development: bool = False,
     evidence_fields: frozenset[str] = frozenset(),
 ) -> tuple[str, str]:
     """返回本次阶段指令和输出契约。无结构化回执时契约为空。"""
@@ -330,6 +342,28 @@ def build_role_contract(
     )
     report_rules, output_model = _report_rules(role, phase, can_write)
     instructions += report_rules
+    if standard_tools and not (fork or warm or in_evaluation()):
+        if role is Role.PROJECT_MANAGER and planning_execution_authorized and planning_development:
+            if phase == "document":
+                instructions += (
+                    f"{_PREFLIGHT_SCOPE}在 feasibility 记录核实的实际运行入口、"
+                    "夹具位置和改动前的业务现象，"
+                    "在验收 when 写明所需环境、执行身份、权限及夹具前提，"
+                    "在 expected 写明可观察的验收结果。"
+                    "仅只读核实，不运行测试，未知项标明缺口。"
+                )
+            elif phase == "breakdown":
+                instructions += (
+                    f"{_PREFLIGHT_SCOPE}在对应开发项 acceptance 和案例引用中"
+                    "保留已定稿的运行入口、身份与权限、夹具前提及可观察结果，勿扩大授权。"
+                )
+        elif can_write and phase == "task" and role in DEVELOPERS:
+            instructions += _PREFLIGHT_DEVELOPMENT
+            instructions += (
+                "后端用 run_tests 的 path 指定一个已获准的测试节点。"
+                if role is Role.BACKEND_DEVELOPER
+                else "前端没有已获准的单节点验证入口时填 blocked 并说明缺口，勿用全量验证代替。"
+            )
     if can_write or phase in ("review", "document"):
         instructions += _evidence_rules(role, phase, standard_tools, evidence_fields)
     if (

@@ -391,6 +391,7 @@ class CodexChatModel(BaseChatModel):
                 planning_execution_authorized=(
                     config.get("jobpilot_planning_execution_authorized") is True
                 ),
+                planning_development=config.get("jobpilot_planning_development") is True,
                 evidence_fields=config.get("jobpilot_evidence_fields", frozenset()),
             )
             if config.get("jobpilot_has_material") is True:
