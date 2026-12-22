@@ -130,7 +130,7 @@ test('监测链接精确筛选工作台任务并保留地址和状态', async t 
   const malformed = '#request&foo=bar'
   const reads: string[] = []
   const data: DailyReport = {
-    items: [{ ...task, summary: [hash, missing, external, malformed.slice(1)].join(' ') }, target],
+    items: [{ ...task, summary: [hash, missing, external, malformed.slice(1), '/docs/setup'].join(' ') }, target],
     skipped: 0, log_incomplete: false,
   }
   t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
@@ -159,22 +159,31 @@ test('监测链接精确筛选工作台任务并保留地址和状态', async t 
     return picker.all('option').map(option => option.attributes.get('value'))
   }
   const entry = browser.location.origin + browser.location.pathname
-  assert.deepEqual(await query(entry + hash), [target.request_id])
-  assert.deepEqual(await query(hash), [target.request_id])
+  assert.equal(browser.location.pathname, '/')
+  assert.equal(page.one('a', '查看运行监测').attributes.get('href'), '#request=' + task.request_id)
+  assert.deepEqual(await query('/' + hash), [target.request_id])
+  assert.equal(page.one('a', '查看运行监测').attributes.get('href'), hash)
   const expectedReads = [list, list + '/' + task.request_id, list + '/' + target.request_id]
   assert.deepEqual(reads, expectedReads)
-  for (const value of [missing, external, entry + 'other' + hash, entry, entry + '#swe-daily',
-    hash + '&request=' + task.request_id, '#request=%zz', '#request=short', malformed]) {
+  assert.deepEqual(await query(entry + hash), [target.request_id])
+  assert.deepEqual(await query(hash), [target.request_id])
+  assert.deepEqual(reads, expectedReads)
+  for (const value of ['/' + missing, external, '/other' + hash, entry + 'other' + hash, entry, entry + '#swe-daily',
+    '/' + hash + '&request=' + task.request_id, '/#request=%zz', '#request=short', malformed]) {
     await query(value)
     assert.ok(picker.attributes.has('disabled'), value)
     assert.match(page.textContent, /没有符合筛选条件的任务/)
+    assert.equal(page.all('a').some(link => link.textContent === '查看运行监测'), false, value)
     assert.deepEqual(reads, expectedReads)
   }
   state.value = 'confirmed'
   await fire(state, 'change')
-  await query(hash)
+  await query('/' + hash)
   assert.ok(picker.attributes.has('disabled'))
+  assert.match(page.textContent, /没有符合筛选条件的任务/)
+  assert.equal(page.all('a').some(link => link.textContent === '查看运行监测'), false)
   assert.deepEqual(reads, expectedReads)
+  assert.deepEqual(await query('/docs/setup'), [task.request_id])
 })
 
 const timestamp = '2026-01-01T00:00:00Z'

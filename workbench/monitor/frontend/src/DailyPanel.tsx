@@ -18,8 +18,9 @@ const choiceKey = (item: DailyChoice) => isWorkbench(item) ? item.request_id : `
 function readSearchRequest(query: string): string | null | undefined {
   let hash = query
   if (!/^#request(?:[=&]|$)/i.test(query)) {
-    if (!/^(?:[a-z][a-z\d+.-]*:\/\/|https?:|\/\/)/i.test(query)) return undefined
-    const url = URL.parse(query)
+    const isRootRelativeRequest = /^\/(?!\/)[^#]*#request(?:[=&]|$)/i.test(query)
+    if (!isRootRelativeRequest && !/^(?:[a-z][a-z\d+.-]*:\/\/|https?:|\/\/)/i.test(query)) return undefined
+    const url = URL.parse(query, isRootRelativeRequest ? window.location.origin : undefined)
     if (!url || url.origin !== window.location.origin || url.pathname !== window.location.pathname) return null
     hash = url.hash
   }
