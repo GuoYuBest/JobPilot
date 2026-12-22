@@ -27,6 +27,9 @@ ROOT = Path(__file__).resolve().parents[2]
 _GUIDE = Path(__file__).with_name("lessons.md")
 # 逐条固定经复核的规范化内容，工作树的文档变更不能自行扩充引用范围。
 _REVIEWED = {
+    "审查整体差异截断后缺少完整凭据": (
+        "93b085253cdd376f1edb4fc4d18d4b37d2a6a341ccb96ec71dcde617a6d6e9e8"
+    ),
     "项目经理将角色只读误判为整单无授权": (
         "8f7affb3bcdab396ef73ebe4385db0a2608d162be8aa19257897e8cdc3850c1e"
     ),
