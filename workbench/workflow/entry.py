@@ -1,14 +1,12 @@
 """本机开发入口。当前需求和指代上文与宿主的单次授权分开传递。"""
 
-import hashlib
 import logging
 import os
 import sqlite3
 from collections.abc import Callable
 from contextlib import nullcontext
 from contextvars import Context
-from functools import cache, partial
-from pathlib import Path
+from functools import partial
 from threading import Lock
 from time import perf_counter
 
@@ -33,7 +31,6 @@ from workbench.logger import (
     log_event,
     request_context,
 )
-from workbench.logger.event_labels import summarize_request
 from workbench.logger.retrieval_metrics import measure_retrieval
 from workbench.models.agent_runtime import AgentModel, AgentProvider, agent_session
 from workbench.models.codex_workspace import (
@@ -55,12 +52,15 @@ from workbench.workflow.intent.task_state import (
 )
 
 from .chat_request import ChatRequest
+from .request_logging import development_build_id as development_build_id
+from .request_logging import log_request_start
 from .request_summaries import save_request_summary
 from .task_decisions import (
     DecisionDeniedError,
     TaskDecision,
     apply_task_decision,
     check_resume_config,
+    is_initial_linked_planning,
     validate_linked_repair,
 )
 from .task_store import (
@@ -107,40 +107,6 @@ def _get_service(settings: DevelopmentSettings) -> _DevelopmentService:
         return _service
 
 
-@cache
-def development_build_id() -> str | None:
-    """只标识宿主开发代码和角色提示词，不读取凭据、项目资料或用户配置。"""
-    root = Path(__file__).resolve().parents[1]
-    digest = hashlib.sha256()
-    try:
-        for folder in (
-            "capture",
-            "workflow",
-            "workflow/intent",
-            "agents",
-            "agents/prompts",
-            "models",
-            "tools",
-            "context",
-            "config",
-            "retrieval",
-            "logger",
-        ):
-            sources = sorted(
-                p for p in (root / folder).iterdir() if p.suffix in {".py", ".ts", ".sql"}
-            )
-            if not sources:
-                return None
-            for path in sources:
-                if path.is_symlink() or not path.resolve().is_relative_to(root):
-                    return None
-                digest.update(path.relative_to(root).as_posix().encode())
-                digest.update(hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).digest())
-    except OSError:
-        return None
-    return digest.hexdigest()[:16]
-
-
 def _dispatch_request(
     text: str | ChatRequest,
     request_id: str,
@@ -163,13 +129,11 @@ def _dispatch_request(
     if session and session.task.revision:
         log_event("request.resumed", "开发任务继续", authorized=execute is True)
     else:
-        log_event(
-            "request.started",
-            "开发请求开始",
-            authorized=execute is True,
+        log_request_start(
+            current_text,
+            execute=execute,
             entry="chat" if chat else "manual",
-            build_id=development_build_id(),
-            request_summary=summarize_request(current_text, previous_request=previous_request),
+            previous_request=previous_request,
         )
     if CHILD_MARKER in os.environ or not settings.enabled:
         log_event("request.blocked", "开发入口未启用或拒绝递归调用", level=logging.WARNING)
@@ -224,7 +188,9 @@ def _dispatch_request(
     backend_settings = service.models[Role.BACKEND_DEVELOPER].settings
     if capture and not is_gp and not is_local and is_request_tracked(request_id):
         capture.begin(
-            resume=bool(session and session.task.revision),
+            resume=bool(
+                session and session.task.revision and not is_initial_linked_planning(session.task)
+            ),
             chat=chat is not None,
             build=development_build_id(),
             task=current_text,

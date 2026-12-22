@@ -6,7 +6,7 @@ import sys
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -230,7 +230,7 @@ def test_repeat_has_same_cancelled_task_and_cannot_claim_another_case(repair_db:
     ],
 )
 def test_untrusted_or_unconfirmed_origin_cannot_reserve(
-    repair_db: Path, source_options: dict
+    repair_db: Path, source_options: dict[str, Any]
 ) -> None:
     original = _original(**source_options)
     with pytest.raises(TaskConflictError):
@@ -279,17 +279,32 @@ def test_confirmation_checks_case_and_source_and_cannot_skip_planning(
     assert claimed.repair_origin == origin
     assert claimed.revision == child.revision + 1 and claimed.state.status == "ready"
     assert claimed.timeline[-1].authorized is False and claimed.state.dispatch_runs == ()
-    other = TaskSession(original)
-    other.save()
-    with pytest.raises(TaskConflictError, match="原任务版本"):
-        apply_task_decision(
-            claimed, decision.model_copy(update={"expected_revision": claimed.revision})
-        )
     cancelled = apply_task_decision(
         claimed, TaskDecision(action="cancel", expected_revision=claimed.revision)
     )
     assert cancelled.state.status == "cancelled"
-    assert read_task_snapshot(original.request_id) == other.task
+    assert read_task_snapshot(original.request_id) == original
+
+
+def test_first_confirmation_rejects_stale_source(
+    repair_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = _original()
+    child, _ = reserve_repair_task(_origin(original), _GOAL)
+    verify_case = Mock()
+    monkeypatch.setattr("workbench.workflow.repair_entry.validate_repair_case", verify_case)
+    updated_source = TaskSession(original)
+    updated_source.save()
+    with pytest.raises(TaskConflictError, match="原任务版本"):
+        apply_task_decision(
+            child,
+            TaskDecision(
+                action="confirm", expected_revision=child.revision, authorize_execution=False
+            ),
+        )
+    verify_case.assert_not_called()
+    assert read_task_snapshot(child.request_id) == child
+    assert read_task_snapshot(original.request_id) == updated_source.task
 
 
 def test_linked_scope_cannot_be_reclassified_or_accept_free_text(repair_db: Path) -> None:

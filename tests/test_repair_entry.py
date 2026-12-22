@@ -1,7 +1,10 @@
 """关联修复的版本、授权和规划路径，使用隔离任务库及模拟角色。"""
 
 import json
+import logging
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -10,6 +13,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 from test_development import (
+    _AUDIT,
     _BACKEND_TASK,
     _CASES,
     _DOCUMENT,
@@ -25,8 +29,12 @@ from test_development import cli as cli
 
 from backend.config import get_development_settings
 from workbench.agents import Role
+from workbench.capture import sample_store
+from workbench.logger.llm_log import _EventFile
 from workbench.monitor.backend.monitor_api import create_app
 from workbench.workflow import repair_entry
+from workbench.workflow.confirm_delivery import confirm_delivery
+from workbench.workflow.delivery import DeliveryReceipt
 from workbench.workflow.entry import ChatRequest, DevelopmentTask, decide_development_task
 from workbench.workflow.intent.intent_recognition import IntentDecision
 from workbench.workflow.intent.work_plan import RequirementAnalysis, TaskBreakdown
@@ -40,9 +48,13 @@ from workbench.workflow.task_store import (
 
 
 @pytest.fixture
-def case(cli: Mock, monkeypatch: pytest.MonkeyPatch) -> tuple[DevelopmentTask, dict[str, Any]]:
+def case(
+    cli: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[DevelopmentTask, dict[str, Any]]:
     settings = get_development_settings().model_copy(update={"auto_route": False})
     monkeypatch.setattr("backend.config._development", settings)
+    monkeypatch.setattr(sample_store, "_get_sample_path", lambda: tmp_path / "samples.db")
+    monkeypatch.setattr("workbench.capture.session._revision", lambda: None)
     source = TaskSession(
         DevelopmentTask(
             request_id=uuid4().hex, request=ChatRequest(text="模拟原前端开发"), source="manual"
@@ -242,6 +254,149 @@ def test_case_withdrawn_after_confirmation_blocks_background_dispatch(
         event["request_id"] == child.request_id and event["event"] == "request.repair.blocked"
         for event in events
     )
+
+
+def test_linked_repair_has_own_start_sample_and_delivery(
+    case: tuple[DevelopmentTask, dict[str, Any]],
+    cli: Mock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, evidence = case
+    samples = tmp_path / "samples.db"
+    monkeypatch.setattr("workbench.workflow.confirm_delivery._check_commit", Mock())
+    child, _ = _create(source, evidence)
+    _set_replies(
+        cli,
+        json.dumps(_DOCUMENT),
+        _development_plan(_BACKEND_TASK),
+        _completed("私有初版"),
+        _defects(1),
+        _completed("私有修复"),
+        _PASSED,
+        _AUDIT,
+    )
+    _, plan_only = decide_development_task(
+        child,
+        TaskDecision(action="confirm", expected_revision=child.revision, authorize_execution=False),
+    )
+    assert plan_only is not None and plan_only().status == "clarify"
+    planned = read_task_snapshot(child.request_id)
+    assert planned and planned.state.breakdown
+    _, execute = decide_development_task(
+        planned,
+        TaskDecision(
+            action="confirm", expected_revision=planned.revision, authorize_execution=True
+        ),
+    )
+    assert execute is not None and execute().status == "routed"
+    completed = read_task_snapshot(child.request_id)
+    assert (
+        completed and completed.state.status == "completed" and completed.state.repair_rounds == 1
+    )
+    receipt = DeliveryReceipt(revision=completed.revision, commit_id="b" * 40, checked_ids=(1, 2))
+
+    with TestClient(
+        create_app(),
+        base_url="http://127.0.0.1:8765",
+        headers={"sec-fetch-site": "same-origin"},
+    ) as monitor:
+        events = [
+            event
+            for event in monitor.get("/api/events").json()["events"]
+            if event["request_id"] == child.request_id
+        ]
+        assert [event["event"] for event in events[:3]] == [
+            "request.started",
+            "request.confirmed",
+            "request.resumed",
+        ]
+        assert sum(event["event"] == "request.started" for event in events) == 1
+        assert events[0]["entry"] == "manual" and events[0]["authorized"] is False
+        (before,) = monitor.get("/api/evaluation").json()["requests"]
+        assert (
+            before["request_id"] == child.request_id and before["delivery"]["status"] == "pending"
+        )
+        confirm_delivery(child.request_id, receipt)
+        (after,) = monitor.get("/api/evaluation").json()["requests"]
+        assert after["delivery"]["status"] == "confirmed"
+        assert after["delivery"]["commit_id"] == receipt.commit_id
+    with closing(sqlite3.connect(samples)) as db:
+        runs = db.execute("SELECT resume, metadata, outcome FROM runs ORDER BY rowid").fetchall()
+    assert [(row[0], json.loads(row[1])["source"]) for row in runs] == [
+        (0, "manual"),
+        (1, "resume"),
+        (1, "resume"),
+    ]
+    assert all(json.loads(row[1])["request_id"] == child.request_id for row in runs)
+    assert json.loads(runs[-1][2])["status"] == "delivery_confirmed"
+    assert read_task_snapshot(source.request_id) == source
+
+
+def test_linked_start_confirmation_cannot_be_accepted_twice(
+    case: tuple[DevelopmentTask, dict[str, Any]], cli: Mock
+) -> None:
+    source, evidence = case
+    child, _ = _create(source, evidence)
+    decision = TaskDecision(
+        action="confirm", expected_revision=child.revision, authorize_execution=False
+    )
+    pending, plan_only = decide_development_task(child, decision)
+    assert plan_only is not None and pending.state.status == "ready"
+    with pytest.raises(TaskConflictError):
+        decide_development_task(
+            pending, decision.model_copy(update={"expected_revision": pending.revision})
+        )
+    assert read_task_snapshot(child.request_id) == pending
+    cancelled, continuation = decide_development_task(
+        pending, TaskDecision(action="cancel", expected_revision=pending.revision)
+    )
+    assert continuation is None and cancelled.state.status == "cancelled"
+    plan_only()
+    assert read_task_snapshot(child.request_id) == cancelled
+    cli.assert_not_called()
+
+
+@pytest.mark.parametrize("failed_event", ["request.started", "request.confirmed"])
+def test_linked_start_without_monitoring_does_not_schedule_roles(
+    case: tuple[DevelopmentTask, dict[str, Any]],
+    cli: Mock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_event: str,
+) -> None:
+    source, evidence = case
+    child, _ = _create(source, evidence)
+    emit = _EventFile.emit
+
+    def fail_event(handler: _EventFile, record: logging.LogRecord) -> None:
+        if record.__dict__["llm_event"]["event"] == failed_event:
+            handler.handleError(record)
+            return
+        emit(handler, record)
+
+    monkeypatch.setattr(_EventFile, "emit", fail_event)
+    path = f"/api/tasks/{child.request_id}"
+    origin = "http://127.0.0.1:8765"
+    with TestClient(
+        create_app(tmp_path), base_url=origin, headers={"Sec-Fetch-Site": "same-origin"}
+    ) as monitor:
+        token = monitor.get(path).json()["decision_token"]
+        response = monitor.post(
+            path + "/decisions",
+            headers={"Origin": origin, "X-JobPilot-Decision": token},
+            json={
+                "action": "confirm",
+                "expected_revision": child.revision,
+                "authorize_execution": False,
+            },
+        )
+        assert response.status_code == 503
+    stopped = read_task_snapshot(child.request_id)
+    assert stopped and stopped.state.status == "unconfirmed"
+    assert stopped.state.stop_reason == "monitor_interrupted" and stopped.state.dispatch_runs == ()
+    assert read_task_snapshot(source.request_id) == source
+    cli.assert_not_called()
 
 
 def test_linked_task_uses_one_shared_three_round_limit_for_test_and_review(

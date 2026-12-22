@@ -9,10 +9,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from backend.config import DevelopmentSettings, get_development_settings
 from workbench.agents import ROLE_REGISTRY
 from workbench.capture.session import capture_request
-from workbench.logger import configure_llm_logging, log_event, request_context
+from workbench.logger import configure_llm_logging, is_request_tracked, log_event, request_context
 from workbench.models.codex_workspace import CHILD_MARKER
 from workbench.workflow.intent.intent_router import match_roles
+from workbench.workflow.intent.task_state import TaskPersistenceError
 
+from .request_logging import log_request_start
 from .task_store import (
     DecisionAction,
     DecisionRecord,
@@ -60,6 +62,20 @@ class TaskDecision(BaseModel):
         return self
 
 
+def is_initial_linked_planning(task: DevelopmentTask) -> bool:
+    """关联任务首次只读确认后、首个角色调用前的快照。"""
+    return (
+        task.repair_origin is not None
+        and task.revision == 2
+        and task.state.status == "ready"
+        and task.state.breakdown is None
+        and len(task.timeline) == 1
+        and task.timeline[0].action == "confirm"
+        and task.timeline[0].expected_revision == 1
+        and not task.timeline[0].authorized
+    )
+
+
 def get_decision_actions(task: DevelopmentTask) -> tuple[DecisionAction, ...]:
     """仅描述当前位置，实际操作仍须独立核验宿主配置与版本。"""
     if task.is_evaluation:
@@ -70,10 +86,14 @@ def get_decision_actions(task: DevelopmentTask) -> tuple[DecisionAction, ...]:
         )
     if task.state.needs_intervention and task.state.status == "waiting_confirmation":
         return ("cancel",)
-    if task.state.status == "waiting_confirmation" and task.state.breakdown is None:
-        if task.repair_origin is not None:
+    if task.state.breakdown is None:
+        if task.repair_origin is not None and (
+            task.state.status == "waiting_confirmation"
+            or (task.state.status == "ready" and task.timeline)
+        ):
             return ("cancel",)
-        return ("confirm", "supplement", "cancel")
+        if task.state.status == "waiting_confirmation":
+            return ("confirm", "supplement", "cancel")
     if task.state.status in ("waiting_confirmation", "ready"):
         return ("confirm", "cancel")
     if task.state.status == "unconfirmed":
@@ -130,6 +150,15 @@ def validate_linked_repair(task: DevelopmentTask) -> None:
     validate_repair_case(origin)
 
 
+def _require_linked_monitoring(session: TaskSession) -> None:
+    if not is_request_tracked(session.request_id):
+        try:
+            session.save(status="unconfirmed", question=None, stop_reason="monitor_interrupted")
+        except TaskPersistenceError as error:
+            raise OSError("关联修复监测中断，停止状态待核实") from error
+        raise OSError("关联修复监测中断，未启动角色")
+
+
 def apply_task_decision(task: DevelopmentTask, decision: TaskDecision) -> TaskSession:
     """可信入口只接收本机读出的快照。条件写入成功前不调度任何角色。"""
     started = perf_counter()
@@ -156,9 +185,15 @@ def apply_task_decision(task: DevelopmentTask, decision: TaskDecision) -> TaskSe
         session.apply_decision(record, decision.clarification)
         elapsed_ms = round((perf_counter() - started) * 1000, 2)
         if decision.action == "confirm":
+            is_linked_start = is_initial_linked_planning(session.task)
+            if is_linked_start:
+                log_request_start(task.request.text, execute=False, entry="manual")
+                _require_linked_monitoring(session)
             log_event(
                 "request.confirmed", "已确认当前任务", authorized=execute, elapsed_ms=elapsed_ms
             )
+            if is_linked_start:
+                _require_linked_monitoring(session)
         elif decision.action == "supplement":
             log_event("request.supplemented", "已保存补充说明", elapsed_ms=elapsed_ms)
         else:
