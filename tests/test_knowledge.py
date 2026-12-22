@@ -5,7 +5,7 @@ import json
 import runpy
 import sys
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import override
@@ -183,9 +183,23 @@ def test_desktop_feedback_is_scoped_and_versioned(
         execute({"action": "search", "query": q})
 
 
-@pytest.mark.parametrize(("opt_in", "host"), [(False, True), (True, True), (True, False)])
+@pytest.mark.parametrize(
+    ("flag", "host", "has_hit"),
+    [
+        (None, True, True),
+        ("--codex-rag", True, True),
+        ("--no-codex-rag", True, True),
+        (None, False, True),
+        (None, True, False),
+    ],
+)
 def test_codex_rag_cli_scope(
-    samples: Path, cli_fixture: Mock, monkeypatch: pytest.MonkeyPatch, opt_in: bool, host: bool
+    samples: Path,
+    cli_fixture: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    flag: str | None,
+    host: bool,
+    has_hit: bool,
 ) -> None:
     dev._set_replies(
         cli_fixture,
@@ -196,14 +210,14 @@ def test_codex_rag_cli_scope(
         dev._PASSED,
         dev._AUDIT,
     )
-    monkeypatch.setattr(
-        sys, "argv", ["workflow", "--execute", *(["--codex-rag"] if opt_in else [])]
-    )
+    monkeypatch.setattr(sys, "argv", ["workflow", "--execute", *([flag] if flag else [])])
     text = "浏览器连接占满，列表读取超时 --codex-rag"
     monkeypatch.setattr(sys, "stdin", Mock(buffer=io.BytesIO(text.encode())))
     output = io.BytesIO()
     monkeypatch.setattr(sys, "stdout", Mock(buffer=output))
     with patch.object(search, "timed_read", wraps=search.timed_read) as read:
+        if not has_hit:
+            read.return_value = search.Results(items=[], skipped=0, mode="empty"), 0.0
         if host:
             with pytest.raises(SystemExit) as exit_code:
                 runpy.run_path(workflow_cli.__file__, run_name="__main__")
@@ -212,10 +226,11 @@ def test_codex_rag_cli_scope(
             assert workflow_cli.main() == 0
     assert json.loads(output.getvalue())["status"] == "routed"
     assert samples.exists() is host
-    assert read.call_count == int(opt_in and host)
+    searched = host and flag != "--no-codex-rag"
+    assert read.call_count == int(searched)
     prompts = [c.kwargs["input"].decode() for c in cli_fixture.call_args_list]
     assert [i for i, p in enumerate(prompts) if "历史开发参考" in p] == (
-        [3] if opt_in and host else []
+        [3] if searched and has_hit else []
     )
     assert not runtime._enabled.get()
 
@@ -239,7 +254,7 @@ def test_codex_rag_does_not_change_authorization(
     evaluation: bool,
     enabled: bool,
 ) -> None:
-    monkeypatch.setattr(sys, "argv", ["workflow", "--codex-rag", *arguments])
+    monkeypatch.setattr(sys, "argv", ["workflow", *arguments])
     monkeypatch.setattr(sys, "stdin", Mock(buffer=io.BytesIO(b"task")))
     monkeypatch.setattr(sys, "stdout", Mock(buffer=io.BytesIO()))
     settings = get_development_settings().model_copy(update={"agent_provider": provider})
@@ -358,7 +373,7 @@ def test_verified_repair_enters_later_development(samples: Path, cli_fixture: Mo
         assert not any(e.origin == "repair" for e in search.read().items)
 
 
-@pytest.mark.parametrize("source", ["evaluation", "disabled", "discussion"])
+@pytest.mark.parametrize("source", ["evaluation", "programmatic", "discussion"])
 def test_excluded_paths_never_read_knowledge(samples: Path, cli_fixture: Mock, source: str) -> None:
     discussion = source == "discussion"
     dev._set_replies(
@@ -378,10 +393,9 @@ def test_excluded_paths_never_read_knowledge(samples: Path, cli_fixture: Mock, s
     )
     with (
         session.development_cli(),
-        runtime.development_knowledge(),
+        nullcontext() if source == "programmatic" else runtime.development_knowledge(),
         patch.object(search, "read") as read,
         patch("workbench.workflow.entry.in_evaluation", return_value=source == "evaluation"),
-        patch.object(runtime, "_enabled", Mock(get=lambda: source != "disabled")),
     ):
         result = run_development("浏览器连接占满", execute=not discussion)
     assert result.status == "routed"

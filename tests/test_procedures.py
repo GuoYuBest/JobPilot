@@ -14,7 +14,7 @@ from workbench.evaluation import issue_store, swe_eval, swe_trial
 from workbench.evaluation.issue_records import Finding, Timeline
 from workbench.evaluation.swe_dataset import TASKS
 from workbench.evaluation.trial_metrics import TrialMetrics
-from workbench.knowledge import procedures, sources, trial
+from workbench.knowledge import procedures, search, sources, trial, usage
 from workbench.monitor.backend.swe_api import SweReport, attach_assistance
 
 
@@ -33,6 +33,27 @@ def _failure() -> Timeline:
     return Timeline(
         events=(event, event), findings=(Finding(source="failure", message="private-answer"),)
     )
+
+
+@pytest.mark.parametrize(
+    ("query", "title", "limit"),
+    [
+        ("Gemma 选材无响应", "Gemma 选材无响应时核验实际推理", "根因待核实"),
+        ("畸形监测链接误入普通搜索", "畸形监测链接误入普通搜索时的回归检查", "修复结论待核实"),
+        ("返修工具完成但回执被拒", "返修工具完成但回执被拒时核对签收证据", "校验项待核实"),
+    ],
+)
+def test_reviewed_diagnostic_guides_are_searchable(query: str, title: str, limit: str) -> None:
+    with (
+        patch.object(sources, "catalog", sources._guides),
+        patch.object(search, "_vectors", return_value={}),
+        patch.object(usage, "votes", return_value={}),
+    ):
+        result = search.read(query)
+    assert result.skipped == 0
+    hit = result.items[0]
+    assert (hit.title, hit.origin, hit.revision) == (title, "guide", "0964578")
+    assert limit in hit.limits
 
 
 def test_activate_and_withdraw_without_prompt_or_answer(database: Path) -> None:

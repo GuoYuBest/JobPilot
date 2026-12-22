@@ -46,7 +46,10 @@ def main() -> int:
         help="另授权本次监测台前端全量验证，须配合 --execute",
     )
     parser.add_argument(
-        "--codex-rag", action="store_true", help="仅为本次 Codex 开发执行按需检索开发知识"
+        "--codex-rag",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="已授权的 Codex 开发默认按需检索开发知识，使用 --no-codex-rag 可关闭本次检索",
     )
     parser.add_argument("--chat", action="store_true", help="读取 Codex 对话的 JSON 需求和相关上文")
     args = parser.parse_args()
