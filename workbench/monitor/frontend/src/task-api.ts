@@ -59,6 +59,7 @@ export type TaskView = {
   receipts: TaskReceipt[]
   dispatch: DispatchPlan | null
   dispatch_runs: DispatchRun[]
+  preflight_checks?: { task_id: number; verified: boolean }[]
   revision: number
   status: keyof typeof taskStatuses
   phase: keyof typeof taskPhases
@@ -150,6 +151,13 @@ function isDecisionRecord(value: unknown): value is DecisionRecord {
   )
 }
 
+function validPreflightChecks(value: unknown, developerIds: Set<number>) {
+  return value === undefined || (Array.isArray(value) && value.every((check) =>
+    isObject(check) && Object.keys(check).length === 2 && isTaskId(check.task_id) &&
+    developerIds.has(check.task_id) && typeof check.verified === 'boolean',
+  ) && new Set(value.map(check => check.task_id)).size === value.length)
+}
+
 // 决策只绑定完整编号与本次快照。日志里的角色、状态和摘要均不参与授权。
 function isTaskView(value: unknown, id: string): value is TaskView {
   if (!isObject(value) || value.request_id !== id) return false
@@ -187,12 +195,14 @@ function isTaskView(value: unknown, id: string): value is TaskView {
   )
     return false
   const ids = new Set(tasks.map((task) => task.id))
+  const developerIds = new Set(tasks.filter(task =>
+    task.role === 'frontend_developer' || task.role === 'backend_developer').map(task => task.id))
   return (
     (value.summary === null || typeof value.summary === 'string') &&
     (tasks.length === 0
       ? value.dispatch === null
-      : isDispatchPlan(value.dispatch, ids, tasks.some(task =>
-          task.role === 'frontend_developer' || task.role === 'backend_developer'))) &&
+      : isDispatchPlan(value.dispatch, ids, developerIds.size > 0)) &&
+    validPreflightChecks(value.preflight_checks, developerIds) &&
     Array.isArray(value.dispatch_runs) && value.dispatch_runs.every(run => isDispatchRun(run, ids)) &&
     Array.isArray(value.receipts) && value.receipts.every(row => isReceipt(row, ids)) &&
     validCallLinks(value.dispatch_runs, value.receipts) &&

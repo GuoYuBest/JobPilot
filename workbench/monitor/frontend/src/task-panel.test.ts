@@ -593,6 +593,31 @@ test('已分派评测按原编号展示各轮回执正文，换版后不残留�
   assert.equal(posts.length, 0)
 })
 
+test('宿主开工核验随原任务更新，独测通过仍在测试回执中', async (t) => {
+  const view: TaskView = {
+    ...unconfirmed, status: 'blocked', stop_reason: 'preflight_unverified',
+    actions: [], decision_token: null, completed_ids: [2, 1], task_id: null,
+    receipts: [{ task_id: 1, kind: 'test', round: 0, message: '业务独测通过' }],
+    preflight_checks: [{ task_id: 2, verified: false }],
+  }
+  const { panel, api, refresh, posts } = await openTask(t, view)
+  const rows = () => panel().all('details').find(item => item.attributes.get('id') === 'plan-tasks')!.all('li')
+  assert.match(rows()[0].textContent, /测试回执.*业务独测通过/s)
+  assert.doesNotMatch(rows()[0].textContent, /宿主开工核验/)
+  assert.match(rows()[1].textContent, /宿主开工核验\s*待核实/)
+  assert.doesNotMatch(rows()[1].textContent, /业务独测通过/)
+
+  api.view = { ...view, revision: 12, preflight_checks: [{ task_id: 2, verified: true }] }
+  await refresh()
+  assert.match(rows()[1].textContent, /宿主开工核验\s*已核验/)
+  assert.doesNotMatch(rows()[1].textContent, /宿主开工核验\s*待核实/)
+  api.view = { ...view, revision: 13, preflight_checks: [] }
+  await refresh()
+  assert.doesNotMatch(panel().textContent, /宿主开工核验/)
+  assert.match(rows()[0].textContent, /业务独测通过/)
+  assert.equal(posts.length, 0)
+})
+
 test('同一任务退出和重返日志窗口时保留各自的展开状态', async (t) => {
   const { page, panel, pushWorkflow } = await openTask(t, unconfirmed)
   await pushWorkflow({ request_id: id, stages: [] }, true)

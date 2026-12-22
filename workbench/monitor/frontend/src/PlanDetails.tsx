@@ -27,12 +27,14 @@ function Subtasks({
   tasks,
   receipts,
   dispatch,
+  preflightChecks,
   idleSince,
   label = '子任务执行顺序',
 }: {
   tasks: NonNullable<Workflow['tasks']>
   receipts?: TaskView['receipts']
   dispatch?: TaskView['dispatch']
+  preflightChecks?: TaskView['preflight_checks']
   idleSince?: string
   label?: string
 }) {
@@ -41,6 +43,7 @@ function Subtasks({
       {tasks.map((task) => {
         const progress = visibleResult(task.status, task.summary, idleSince)
         const reports = receipts?.filter(row => row.task_id === task.id) ?? []
+        const preflight = preflightChecks?.find(check => check.task_id === task.id)
         return <li key={task.id}>
           <strong>T{task.id}</strong>
           <span className="counter">{task.priority}</span>
@@ -48,6 +51,9 @@ function Subtasks({
             <strong>{task.title}</strong>
             {dispatch && <div><ProposedEffort plan={dispatch} id={task.id} /></div>}
             <div className="task-checks"><span>验收标准</span><div>{task.acceptance}</div></div>
+            {preflight && <div className="task-checks">
+              <span>宿主开工核验</span><div>{preflight.verified ? '已核验' : '待核实'}</div>
+            </div>}
             {reports.map((report, index) => (
               <div className="task-receipt" key={index}>
                 <strong>{receiptKinds[report.kind]}{report.round > 0 && ' · 第 ' + report.round + ' 轮'}</strong>
@@ -105,6 +111,7 @@ export function usePlanDetails({ task, workflow, idleSince, live, readNotice }: 
       {task && <DispatchDetails task={task} />}
       {rows.length > 0 ? <>
         <Subtasks tasks={rows} receipts={task?.receipts} dispatch={task?.dispatch} idleSince={idleSince}
+          preflightChecks={task?.preflight_checks}
           label={task ? '按原编号排列的子任务与回执' : undefined} />
         {task && <p>完成数以当前版本保存的回执为准。任务变化时自动更新。</p>}
       </> : !notice && <p>暂无子任务。</p>}

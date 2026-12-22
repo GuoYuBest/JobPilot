@@ -17,6 +17,25 @@ import { buildTraces, type LogEvent } from './trace.ts'
 
 const signal = new AbortController().signal
 
+test('开工核验只接受当前开发项的唯一布尔状态，旧接口仍可读', async (t) => {
+  let checks: unknown
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ ...plan, preflight_checks: checks }))
+  assert.equal((await readTask(id, signal)).preflight_checks, undefined)
+
+  for (const valid of [[], [{ task_id: 2, verified: false }], [{ task_id: 2, verified: true }]]) {
+    checks = valid
+    const task = await readTask(id, signal)
+    assert.deepEqual(task.preflight_checks, valid)
+    assert.deepEqual(makeDecision(task, 'confirm', '', true), makeDecision(plan, 'confirm', '', true))
+  }
+  for (const invalid of [null, [{ task_id: 1, verified: true }], [{ task_id: 3, verified: true }],
+    [{ task_id: 2, verified: 'true' }], [{ task_id: 2, verified: true, proof: {} }],
+    [{ task_id: 2, verified: true }, { task_id: 2, verified: false }]]) {
+    checks = invalid
+    await assert.rejects(readTask(id, signal))
+  }
+})
+
 test('拒绝错位的调度建议和不可信的读取计数，建议不参与授权', async (t) => {
   const dispatch = plan.dispatch!
   const { assignments } = dispatch
