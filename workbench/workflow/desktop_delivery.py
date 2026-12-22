@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -38,6 +39,7 @@ from .task_store import (
 
 _ROOT = Path(__file__).resolve().parents[2]
 _MAX_BYTES = 8192
+_COMMIT_ID_PATTERN = r"[0-9a-f]{40}"
 _DESKTOP_MODEL = ConfigDict(frozen=True, strict=True, extra="forbid", hide_input_in_errors=True)
 type _Count = Annotated[int, Field(ge=1, le=2**53 - 1)]
 type _TaskId = Annotated[str, Field(pattern=f"^{TASK_ID_PATTERN}$")]
@@ -63,7 +65,7 @@ def _validate_summary(value: str) -> str:
 class _DeliveryEvidence(BaseModel):
     model_config = _DESKTOP_MODEL
 
-    commit_id: str = Field(pattern=r"^[0-9a-f]{40}$")
+    commit_id: str = Field(pattern=f"^{_COMMIT_ID_PATTERN}$")
     summary: str = Field(min_length=1, max_length=240)
     python_tests: _Count | None = None
     frontend_tests: _Count | None = None
@@ -212,13 +214,27 @@ def read_desktop_deliveries() -> tuple[list[DesktopDelivery], int]:
         return _read_deliveries(db) if db is not None else ([], 0)
 
 
-def _decode_task(row: _TaskRow, delivery: DesktopDelivery | None) -> DesktopTask:
+def _decode_task(
+    row: _TaskRow, delivery: DesktopDelivery | None, *, allow_unconfirmed_delivery: bool = False
+) -> DesktopTask:
     if UUID(row.owner.decode()).hex.encode() != row.owner:
         raise ValueError("桌面任务的会话编号无效")
-    if (delivery.commit_id.encode() if delivery else None) != row.commit_id:
-        raise ValueError("桌面任务的交付记录缺失或不符")
+    if delivery is not None and delivery.commit_id.encode() != row.commit_id:
+        raise ValueError("桌面任务的交付记录不符")
+    status = row.status.decode()
     started = datetime.fromisoformat(row.started_at.decode())
     finished = datetime.fromisoformat(row.finished_at.decode()) if row.finished_at else None
+    if (
+        allow_unconfirmed_delivery
+        and status == "completed"
+        and (delivery is None or delivery.recorded_at != finished)
+    ):
+        if row.commit_id is None or not re.fullmatch(_COMMIT_ID_PATTERN, row.commit_id.decode()):
+            raise ValueError("桌面任务的交付编号无效")
+        status = "unconfirmed"
+        delivery = None
+    elif delivery is None and row.commit_id is not None:
+        raise ValueError("桌面任务的交付记录缺失")
     elapsed_ms = None
     if finished is not None and started.tzinfo is not None and finished.tzinfo is not None:
         delta = finished - started
@@ -228,7 +244,7 @@ def _decode_task(row: _TaskRow, delivery: DesktopDelivery | None) -> DesktopTask
         {
             "task_id": row.task_id.decode(),
             "summary": row.summary.decode(),
-            "status": row.status.decode(),
+            "status": status,
             "started_at": started,
             "finished_at": finished,
             "elapsed_ms": elapsed_ms,
@@ -251,7 +267,7 @@ def _read_activity(
         try:
             row = _TaskRow(*values)
             delivery = by_commit.get(row.commit_id) if row.commit_id is not None else None
-            task = _decode_task(row, delivery)
+            task = _decode_task(row, delivery, allow_unconfirmed_delivery=True)
         except (ValueError, RecursionError):
             skipped += 1
             continue

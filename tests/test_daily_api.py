@@ -27,7 +27,14 @@ from workbench.monitor.backend.monitor_api import create_app
 from workbench.tools.execution_evidence import VerificationEvidence
 from workbench.workflow.chat_request import ChatRequest
 from workbench.workflow.delivery import DeliveryReceipt
-from workbench.workflow.desktop_delivery import DesktopDelivery, DesktopTask
+from workbench.workflow.desktop_delivery import (
+    DesktopDelivery,
+    DesktopRegistration,
+    DesktopTask,
+    DesktopTaskStart,
+    record_desktop_delivery,
+    start_desktop_task,
+)
 from workbench.workflow.intent.dispatch import DispatchRun
 from workbench.workflow.intent.execution_report import ExecutionReport
 from workbench.workflow.intent.intent_recognition import IntentDecision
@@ -366,6 +373,47 @@ def test_desktop_task_without_delivery_is_visible(
         "skipped": 0,
         "unavailable": False,
     }
+
+
+def test_daily_keeps_desktop_task_when_delivery_digest_is_invalid(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = uuid4().hex
+    monkeypatch.setattr("workbench.workflow.desktop_delivery._require_desktop", lambda: owner)
+    monkeypatch.setattr("workbench.workflow.desktop_delivery._check_commit", lambda _: None)
+    task_id = uuid4().hex
+    opened, _ = start_desktop_task(
+        DesktopTaskStart(task_id=task_id, summary="虚构开发任务", real_task=True)
+    )
+    receipt, _ = record_desktop_delivery(
+        DesktopRegistration(
+            task_id=task_id,
+            commit_id="b" * 40,
+            summary="虚构独测通过",
+            real_task=True,
+            python_tests=12,
+            review_passed=True,
+        )
+    )
+    with lock_task_store() as db:
+        db.execute(
+            "UPDATE desktop_deliveries SET digest=X'00' WHERE commit_id=?", (receipt.commit_id,)
+        )
+    before = (tmp_path / "db").read_bytes()
+    response = client.get(_PATH)
+    assert response.status_code == 200
+    desktop = response.json()["desktop"]
+    assert desktop["items"] == [] and desktop["skipped"] == 1
+    (row,) = desktop["tasks"]
+    assert row["task_id"] == task_id and row["status"] == "unconfirmed"
+    assert (
+        row["summary"] == opened.summary
+        and row["started_at"] == opened.model_dump(mode="json")["started_at"]
+    )
+    assert row["finished_at"] == receipt.model_dump(mode="json")["recorded_at"]
+    assert row["elapsed_ms"] is not None and row["delivery"] is None
+    assert receipt.commit_id not in response.text and owner not in response.text
+    assert (tmp_path / "db").read_bytes() == before
 
 
 def test_cancelled_workbench_task_keeps_elapsed_without_finish_event(

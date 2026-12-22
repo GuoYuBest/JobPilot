@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -380,6 +381,54 @@ def test_bad_task_does_not_hide_valid_legacy_receipt(commit: str) -> None:
     receipt, _ = record_desktop_delivery(_registration(commit, task_id=request.task_id))
     with open_task_store() as db:
         db.execute("UPDATE desktop_tasks SET finished_at = 'invalid'")
+    assert read_desktop_activity() == ([receipt], [], 1)
+
+
+@pytest.mark.parametrize(
+    ("broken_receipt", "skipped", "keeps_legacy"),
+    [("missing", 0, False), ("digest", 1, False), ("timestamp", 0, True)],
+)
+def test_task_remains_visible_when_delivery_cannot_be_verified(
+    commit: str, broken_receipt: str, skipped: int, keeps_legacy: bool
+) -> None:
+    request = _task_start()
+    start_desktop_task(request)
+    registration = _registration(commit, task_id=request.task_id)
+    receipt, _ = record_desktop_delivery(registration)
+    _, [completed], _ = read_desktop_activity()
+    with open_task_store() as db:
+        if broken_receipt == "missing":
+            db.execute("DELETE FROM desktop_deliveries")
+        elif broken_receipt == "digest":
+            db.execute("UPDATE desktop_deliveries SET digest = ?", (b"invalid",))
+        else:
+            db.execute(
+                "UPDATE desktop_tasks SET finished_at = ?",
+                ((receipt.recorded_at + timedelta(seconds=1)).isoformat(),),
+            )
+    before = read_desktop_deliveries()
+    legacy, [pending], actual_skipped = read_desktop_activity()
+    assert actual_skipped == skipped
+    assert legacy == ([receipt] if keeps_legacy else [])
+    assert pending.status == "unconfirmed" and pending.delivery is None
+    assert pending.task_id == completed.task_id and pending.summary == completed.summary
+    assert pending.started_at == completed.started_at
+    assert pending.finished_at is not None and pending.elapsed_ms is not None
+    if broken_receipt != "timestamp":
+        assert pending.finished_at == completed.finished_at
+        assert pending.elapsed_ms == completed.elapsed_ms
+    with pytest.raises(sqlite3.DatabaseError):
+        record_desktop_delivery(registration)
+    assert read_desktop_deliveries() == before
+    assert read_desktop_activity() == (legacy, [pending], actual_skipped)
+
+
+def test_invalid_task_commit_does_not_become_unconfirmed(commit: str) -> None:
+    request = _task_start()
+    start_desktop_task(request)
+    receipt, _ = record_desktop_delivery(_registration(commit, task_id=request.task_id))
+    with open_task_store() as db:
+        db.execute("UPDATE desktop_tasks SET commit_id = 'invalid'")
     assert read_desktop_activity() == ([receipt], [], 1)
 
 
