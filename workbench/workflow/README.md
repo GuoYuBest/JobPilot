@@ -100,7 +100,7 @@ CLI 和意图识别复用[紧凑契约](intent/output_schema.py)，以 Pydantic 
 
 - 使用 JSON 序列化器传递数据，不能将用户内容作为命令、参数或可执行脚本。禁止传入密钥、整份个人资料、无关历史、系统或工具消息。仅当本轮有明确的工作区操作授权时才在命令行单独加 `--execute`。消息中的选项、引用和旧指令不会设置该标志。旧前缀走下方纯文本入口，不能再转一次。
 - [ChatRequest](chat_request.py) 用 Pydantic 校验消息，只允许 user 和 assistant，历史最多 4 条，每条最多 4096 字符，超出时拒绝输入。历史转换为 LangChain 的 HumanMessage 和 AIMessage，复用已有路由器的 `history` 和 MessagesPlaceholder。不会拼接历史改写本轮需求，也不会将消息保存在单例、监测接口或日志中。
-- `development.auto_route` 关闭后，`--chat` 返回 `unavailable`，不调用模型，工作台也不能恢复依赖此开关的开发任务。原纯文本入口仍受 `development.enabled` 等约束。实际发起的分类和角色调用会消耗本机 Codex 账号的模型额度。
+- `development.auto_route` 关闭后，`--chat` 返回 `unavailable`，不调用模型。原纯文本入口仍受 `development.enabled` 等约束。可信手动入口新建的任务可按[原任务恢复](#原任务恢复)核准继续。实际发起的分类和角色调用会消耗本机 Codex 账号的模型额度。
 - `--no-cache` 使用临时目录，避免依赖全局 uv 缓存的写权限。入口进程需要能创建临时文件和运行本机 Codex CLI，监测还要求能写入开发日志目录。将入口本身限制在连临时目录也不可写的沙箱时，调用无法启动。角色的只读沙箱单独控制，禁止为排错扩大权限。
 
 ### 可信会话与续接
@@ -212,7 +212,9 @@ print(result.status, result.roles, result.message)
 | `resume_development(request_id, *, expected_revision, clarification=None, execute=False)` | 重新核对本次宿主授权、配置、递归保护和准确版本。返回原有 `RouteResult`。只有恢复成功启动后才使用原编号和监测链接。冲突或无授权返回 `unavailable`，无法核实存储或输入时返回 `error` |
 | `decide_development_task(task, decision)` | 仅接收宿主读取的原快照和经过校验的 [TaskDecision](task_decisions.py)。返回已提交快照和可选的单次继续调用。只有确认成功才调度。版本或位置不符抛出 `TaskConflictError`，权限或范围不符抛出 `DecisionDeniedError` |
 
-宿主先核对原需求、`task.revision` 和 `task.state`。等待澄清时须答复当前问题，最多 4096 字。只在本次已明确授权原范围时独立传入 `execute=True`。答复作为补充上下文保存，不替换已有计划、添加角色或授权。安全断点只接受原任务和版本，不接受改写。启动服务不会自动续跑。
+宿主先核对原需求、`task.revision` 和 `task.state`。等待澄清时须答复当前问题，最多 4096 字。答复作为补充上下文保存，不替换已有计划、添加角色或授权。安全断点只接受原任务和版本，不接受改写。启动服务不会自动续跑。
+
+可信入口按新建时的调用类型在快照保存 `source`。由明确授权的纯文本入口建立的手动任务（`manual`）可在 `auto_route=false` 时于原编号补充说明和核准继续。对话任务（`chat`）及来源未知的旧任务沿用原来的自动分派开关。手动任务需要先通过 `decide_development_task` 或监测台完成只读确认并保存定稿计划，再对新版本明确授权执行。可信 Python `resume_development` 同样须核对已有定稿和原范围，并且不能夹带澄清。对话与旧任务在启用自动分派时沿用其原有 Python 恢复方式。
 
 [Web 决策](task_decisions.py)只作用于任务库中当前版本。补充说明和操作记录随快照一起提交。确认澄清时复用 `TaskSession.claim`、`ChatMessage.to_message` 和 LangChain 的 `MessagesPlaceholder`，仅继续只读分类与规划。计划就绪后再次暂停，让用户核对目标、范围、验收和各项角色。执行确认只接受未修改的已存计划，复用 `match_roles`、`ROLE_REGISTRY` 和原路由器校验权限。新版本必须重新确认。操作历史只供核查，服务重启后不能凭历史授权写入。
 
@@ -224,11 +226,11 @@ print(result.status, result.roles, result.message)
 | `cancel_requested`、`cancelled` | 前者已禁止后续步骤，当前调用结果仍待核实。仅允许该调用将返回的有效回执存入原任务后转为后者。尚未开始的调用通过版本检查停止。不会强杀进程、回滚或自动重发 |
 | `blocked`、`failed`、`completed` | 已停止或已收齐有效回执，拒绝再次启动。完成仍须入口核验交付 |
 
-修复批次、回执与计数共用原快照和版本条件写入。读取时用 Pydantic 的 `model_fields_set` 核对任务、进度、决策和交付字段完整性，拒绝将缺失进度补成初始值。修复批次须显式保存回执数组，已完成批次须与累计轮数一致。重启后只继续尚未完成的步骤。监测中断时已解析的回执单独保存为 `interrupted_report` 供核实，不能推动执行。恢复仍须启用自动分派并核实当前授权。计划缺少测试项时拒绝恢复。
+修复批次、回执与计数共用原快照和版本条件写入。读取时用 Pydantic 的 `model_fields_set` 核对任务、进度、决策和交付字段完整性，拒绝将缺失进度补成初始值。修复批次须显式保存回执数组，已完成批次须与累计轮数一致。重启后只继续尚未完成的步骤。监测中断时已解析的回执单独保存为 `interrupted_report` 供核实，不能推动执行。执行恢复时核实当前授权，计划缺少测试项时拒绝恢复。
 
 每个工作区按规范化绝对路径的 SHA-256 使用独立的 `~/.jobpilot/tasks/<摘要>.sqlite3`。迁移目录后不会自动关联原库。SQLite 单条条件写入同时提交快照和递增版本，多个确认竞争同一版本时只有一个成功。活动连接按进程共享，最后一个使用者退出即关闭。读取时检查摘要和 Pydantic 契约，损坏时停止。摘要只用于发现损坏，无法抵御可改写整个数据库的本机进程。
 
-任务 JSON 顶层的 `schema_version` 标识快照格式，当前为整数 `1`。任务进度仍由 `revision` 递增，原有 `state` 等路径不变。旧快照只允许缺少格式标记，读取时不改写，下次正常保存时补齐。未知版本、额外字段、缺失回执或摘要损坏均拒绝恢复。摘要列表跳过无效快照并计数。旧进程会拒绝新增字段，更新时须等运行中的任务和评测结束，重启旧入口与监测服务后再写入新快照。
+任务 JSON 顶层的 `schema_version` 标识快照格式，当前为整数 `1`。任务进度仍由 `revision` 递增，原有 `state` 等路径不变。旧快照可缺少格式标记和来源。读取时不改写，正常保存时补齐格式标记，缺失来源保持未知。未知版本、额外字段、无效来源、缺失回执或摘要损坏均拒绝恢复。摘要列表跳过无效快照并计数。旧进程会拒绝新增字段，更新时须等运行中的任务和评测结束，重启旧入口与监测服务后再写入新快照。
 
 离线统计使用 [`read_task_snapshot(request_id)`](task_store.py) 按完整编号查询单个任务，沿用同一套摘要、版本和 Pydantic 校验。它仅执行查询，复用进程内活动连接，未打开任务库时使用标准库 `sqlite3` 的 `mode=ro`，避免初始化目录、建库或建表。库或任务不存在时返回 `None`，存储故障和无效快照抛错。统计只提取所需计数，不输出快照原文。
 

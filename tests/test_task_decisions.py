@@ -5,6 +5,7 @@ import json
 import logging
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Literal
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -22,6 +23,7 @@ from workbench.workflow.entry import (
     TaskDecision,
     decide_development_task,
     get_development_task,
+    resume_development,
 )
 from workbench.workflow.intent import RequirementDocument, TaskBreakdown, WorkTask
 from workbench.workflow.intent.dispatch import DispatchPlan
@@ -56,10 +58,12 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClie
         service.assert_not_called()
 
 
-def _waiting_session() -> TaskSession:
+def _waiting_session(*, source: Literal["manual", "chat"] | None = None) -> TaskSession:
     session = TaskSession(
         DevelopmentTask(
-            request_id=uuid4().hex, request=ChatRequest(text="private-original 修改演示字段")
+            request_id=uuid4().hex,
+            request=ChatRequest(text="private-original 修改演示字段"),
+            source=source,
         )
     )
     session.save(status="waiting_confirmation", question="选择日期还是城市？")
@@ -125,6 +129,7 @@ def test_requires_same_origin_and_current_task_token(
         {"action": "confirm", "authorize_execution": True, "execute": True},
         {"action": "confirm", "authorize_execution": True, "request_id": uuid4().hex},
         {"action": "confirm", "authorize_execution": True, "command": "private"},
+        {"action": "confirm", "authorize_execution": True, "source": "manual"},
         {"action": "confirm"},
         {"action": "new"},
     ],
@@ -194,8 +199,10 @@ def _prepare_plan(
     role: Role = Role.BACKEND_DEVELOPER,
     capability: str = "backend",
     planned_role: Role = Role.BACKEND_DEVELOPER,
+    *,
+    source: Literal["manual", "chat"] | None = None,
 ) -> TaskSession:
-    session = _waiting_session()
+    session = _waiting_session(source=source)
     session.save(
         decision=IntentDecision(
             intent="execution",
@@ -235,6 +242,29 @@ def _prepare_plan(
         question="确认执行？",
     )
     return session
+
+
+@pytest.mark.parametrize("source", [None, "chat"])
+def test_closed_auto_route_denies_non_manual_plans(
+    client: TestClient, source: Literal["chat"] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task = _prepare_plan(source=source).task
+    path = f"/api/tasks/{task.request_id}"
+    headers = _headers(client, path)
+    monkeypatch.setattr(
+        "backend.config._development",
+        DevelopmentSettings(enabled=True, auto_route=False, allow_writes=True),
+    )
+    confirm = {
+        "action": "confirm",
+        "expected_revision": task.revision,
+        "authorize_execution": True,
+    }
+    response = client.post(path + "/decisions", headers=headers, json=confirm)
+    assert response.status_code == 403
+    refused = resume_development(task.request_id, expected_revision=task.revision, execute=True)
+    assert refused.status == "unavailable" and "当前配置不允许继续" in refused.message
+    assert get_development_task(task.request_id) == task
 
 
 def test_changed_scope_rejects_old_token_even_with_current_revision(client: TestClient) -> None:

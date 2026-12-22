@@ -53,6 +53,7 @@ def test_legacy_snapshot_upgrades_only_on_next_write(task_path: Path) -> None:
     session.save(status="waiting_confirmation", question="哪个字段？")
     data = session.task.model_dump(mode="json", by_alias=True)
     assert data.pop("schema_version") == 1
+    assert "source" not in data
     _replace_snapshot(session.request_id, data)
     original = task_path.read_bytes()
     restored = get_development_task(session.request_id)
@@ -60,12 +61,13 @@ def test_legacy_snapshot_upgrades_only_on_next_write(task_path: Path) -> None:
     assert read_task_summaries() == ({}, 0)
     assert task_path.read_bytes() == original
     assert restored is not None
+    assert restored.source is None
     TaskSession(restored).claim(restored.revision, "城市")
     with open_task_store() as db:
         assert db.execute(
             "SELECT revision, json_extract(snapshot, '$.schema_version'), "
-            "json_extract(snapshot, '$.state.status') FROM tasks"
-        ).fetchone() == (2, 1, "ready")
+            "json_extract(snapshot, '$.state.status'), json_type(snapshot, '$.source') FROM tasks"
+        ).fetchone() == (2, 1, "ready", None)
 
 
 @pytest.mark.parametrize("version", [2, -1, 1.0, True, None, "1"])
@@ -87,13 +89,15 @@ def test_reject_unknown_snapshot_version_even_with_valid_digest(
     assert task_path.read_bytes() == original
 
 
-@pytest.mark.parametrize("damage", ["missing", "unknown"])
+@pytest.mark.parametrize("damage", ["missing", "unknown", "bad_source"])
 def test_reject_malformed_legacy_snapshot(task_path: Path, damage: str) -> None:
     session = TaskSession(_new_task())
     session.save(status="ready")
     data = session.task.model_dump(mode="json", by_alias=True, exclude={"schema_version"})
     if damage == "missing":
         del data["is_evaluation"]
+    elif damage == "bad_source":
+        data["source"] = "other"
     else:
         data["unexpected"] = True
     _replace_snapshot(session.request_id, data)

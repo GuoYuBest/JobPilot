@@ -56,7 +56,12 @@ from workbench.workflow.intent.task_state import (
 
 from .chat_request import ChatRequest
 from .request_summaries import save_request_summary
-from .task_decisions import TaskDecision, apply_task_decision
+from .task_decisions import (
+    DecisionDeniedError,
+    TaskDecision,
+    apply_task_decision,
+    check_resume_config,
+)
 from .task_store import (
     DevelopmentTask,
     TaskConflictError,
@@ -64,6 +69,7 @@ from .task_store import (
     get_development_task,
     list_development_task_ids,
     open_task_store,
+    read_task_snapshot,
 )
 
 __all__ = [
@@ -146,7 +152,8 @@ def _dispatch_request(
     capture: CaptureSession | None = None,
     verify_frontend: bool = False,
 ) -> RouteResult:
-    chat = text if isinstance(text, ChatRequest) else None
+    is_manual_resume = bool(session and session.task.revision and session.task.source == "manual")
+    chat = text if isinstance(text, ChatRequest) and not is_manual_resume else None
     current_text = text if isinstance(text, str) else text.text
     history = chat.history if chat else ()
     previous_request = next(
@@ -250,7 +257,7 @@ def _dispatch_request(
             allow_execution=can_execute,
             verify_frontend=verify_frontend,
             execution_roles=execution_roles,
-            plan_execution=chat is not None or in_evaluation(),
+            plan_execution=chat is not None or is_manual_resume or in_evaluation(),
             prepare_only=prepare_only,
             recorder=session,
         )
@@ -300,14 +307,26 @@ def resume_development(
     if execute is not True or CHILD_MARKER in os.environ:
         return RouteResult(status="unavailable", message="恢复开发任务需要宿主本次明确授权。")
     try:
-        settings = get_development_settings()
-        if not (settings.enabled and settings.auto_route and settings.allow_writes):
-            return RouteResult(status="unavailable", message="当前配置不允许恢复执行。")
-        task = get_development_task(request_id)
+        task = read_task_snapshot(request_id)
         if task is None or task.is_evaluation:
             return RouteResult(status="unavailable", message="开发任务不存在。")
-        session = TaskSession(task)
-        session.claim(expected_revision, clarification)
+        if task.source == "manual":
+            if clarification is not None:
+                raise DecisionDeniedError("手动任务执行确认不能同时补充说明。")
+            if type(expected_revision) is not int or task.revision != expected_revision:
+                raise TaskConflictError("任务版本已变化")
+            session = apply_task_decision(
+                task,
+                TaskDecision(
+                    action="confirm", expected_revision=expected_revision, authorize_execution=True
+                ),
+            )
+        else:
+            check_resume_config(task, get_development_settings(), execute=True)
+            session = TaskSession(task)
+            session.claim(expected_revision, clarification)
+    except DecisionDeniedError as error:
+        return RouteResult(status="unavailable", message=str(error))
     except TaskConflictError:
         return RouteResult(
             status="unavailable", message="版本、答复或暂停位置不匹配，请核对原任务，勿自动重试。"
@@ -474,7 +493,10 @@ def _run_request(
                     request = text if isinstance(text, ChatRequest) else ChatRequest(text=text)
                     session = TaskSession(
                         DevelopmentTask(
-                            request_id=request_id, request=request, is_evaluation=in_evaluation()
+                            request_id=request_id,
+                            request=request,
+                            source="chat" if isinstance(text, ChatRequest) else "manual",
+                            is_evaluation=in_evaluation(),
                         )
                     )
                 with agent_session(agent, request_id, test_targets):

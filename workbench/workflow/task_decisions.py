@@ -6,7 +6,7 @@ from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from backend.config import get_development_settings
+from backend.config import DevelopmentSettings, get_development_settings
 from workbench.agents import ROLE_REGISTRY
 from workbench.capture.session import capture_request
 from workbench.logger import configure_llm_logging, log_event, request_context
@@ -77,7 +77,20 @@ def get_decision_actions(task: DevelopmentTask) -> tuple[DecisionAction, ...]:
     return ()
 
 
+def check_resume_config(
+    task: DevelopmentTask, settings: DevelopmentSettings, *, execute: bool
+) -> None:
+    """自动分派关闭时，只允许继续由可信手动入口新建的原任务。"""
+    if (
+        not settings.enabled
+        or (not settings.auto_route and task.source != "manual")
+        or (execute and not settings.allow_writes)
+    ):
+        raise DecisionDeniedError("当前配置不允许继续")
+
+
 def _check_scope(task: DevelopmentTask, *, execute: bool) -> None:
+    """只读确认用于完善计划，执行确认须核对已有定稿与角色范围。"""
     state = task.state
     plan = state.breakdown
     if execute != (plan is not None):
@@ -113,12 +126,7 @@ def apply_task_decision(task: DevelopmentTask, decision: TaskDecision) -> TaskSe
     settings = get_development_settings()
     execute = decision.authorize_execution is True
     if decision.action == "confirm":
-        if (
-            not settings.enabled
-            or not settings.auto_route
-            or (execute and not settings.allow_writes)
-        ):
-            raise DecisionDeniedError("当前配置不允许继续")
+        check_resume_config(task, settings, execute=execute)
         _check_scope(task, execute=execute)
     session = TaskSession(task)
     with request_context(task.request_id):

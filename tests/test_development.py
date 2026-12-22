@@ -4405,9 +4405,25 @@ def test_resume_clarification_uses_one_request_and_fresh_authorization(
     assert "private-" not in logs + snapshot[2].model_dump_json()
 
 
-@pytest.mark.parametrize("stage", ["intent", "document"])
+@pytest.mark.parametrize(
+    "stage,source,via,auto_route",
+    [
+        ("intent", "chat", "web", True),
+        ("document", "chat", "web", True),
+        ("intent", "manual", "web", False),
+        ("document", "manual", "host", False),
+        ("document", "manual", "host", True),
+    ],
+)
 def test_web_decisions_plan_then_authorize_the_same_task_once(
-    cli: Mock, tmp_path: Path, capsys: pytest.CaptureFixture[str], stage: str
+    cli: Mock,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    source: str,
+    via: str,
+    auto_route: bool,
 ) -> None:
     question = "private-question 修改哪个接口？"
     answer = "private-answer 仅岗位筛选"
@@ -4418,11 +4434,28 @@ def test_web_decisions_plan_then_authorize_the_same_task_once(
         _set_replies(
             cli, decision, json.dumps({**_DOCUMENT, "verdict": "clarify", "questions": question})
         )
-    result = run_development(
-        ChatRequest(text="private-original 修改接口"), execute=stage == "document"
-    )
+    text = "private-original 修改接口"
+    if source == "manual":
+        settings = get_development_settings().model_copy(update={"auto_route": auto_route})
+        monkeypatch.setattr("backend.config._development", settings)
+        result = run_development(text, execute=True)
+    else:
+        result = run_development(ChatRequest(text=text), execute=stage == "document")
     assert result.status == "clarify" and result.request_id
+    original = get_development_task(result.request_id)
+    assert original and original.source == source
     cli.reset_mock()
+    if source == "manual":
+        for clarification in (None, answer):
+            denied = resume_development(
+                original.request_id,
+                expected_revision=original.revision,
+                clarification=clarification,
+                execute=True,
+            )
+            assert denied.status == "unavailable"
+        assert get_development_task(original.request_id) == original
+        cli.assert_not_called()
     origin = "http://127.0.0.1:8765"
     headers = {"Origin": origin, "Sec-Fetch-Site": "same-origin"}
     path = f"/api/tasks/{result.request_id}"
@@ -4451,6 +4484,19 @@ def test_web_decisions_plan_then_authorize_the_same_task_once(
         assert waiting["pending_clarification"] == answer
         assert [item["action"] for item in waiting["timeline"]] == ["supplement"]
         assert not waiting["requires_execution_authorization"]
+        if source == "manual":
+            premature = client.post(
+                path + "/decisions",
+                headers={"X-JobPilot-Decision": waiting["decision_token"]},
+                json={
+                    "action": "confirm",
+                    "expected_revision": waiting["revision"],
+                    "authorize_execution": True,
+                },
+            )
+            assert premature.status_code == 403
+            assert client.get(path).json()["revision"] == waiting["revision"]
+            cli.assert_not_called()
         _set_replies(
             cli,
             *([decision] if stage == "intent" else []),
@@ -4469,7 +4515,7 @@ def test_web_decisions_plan_then_authorize_the_same_task_once(
         assert response.status_code == 202
         _assert_permissions(cli, ["read-only"] * (3 if stage == "intent" else 2))
         prompts = [call.kwargs["input"].decode() for call in cli.call_args_list]
-        assert all(answer in prompt for prompt in prompts)
+        assert all(answer in prompt and text in prompt for prompt in prompts)
         for prompt in prompts[-2:]:
             assert "宿主本轮仅允许规划。" in prompt
             assert "当前项目经理只读规划，禁止改动文件或运行测试。" in prompt
@@ -4497,9 +4543,28 @@ def test_web_decisions_plan_then_authorize_the_same_task_once(
                 },
             ).status_code
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(confirm) for _ in range(2)]
-            assert sorted(f.result(timeout=15) for f in futures) == [202, 409]
+        if via == "web":
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(confirm) for _ in range(2)]
+                assert sorted(f.result(timeout=15) for f in futures) == [202, 409]
+        else:
+            for revision, clarification in (
+                (waiting["revision"], None),
+                (plan["revision"], answer),
+            ):
+                refused = resume_development(
+                    original.request_id,
+                    expected_revision=revision,
+                    clarification=clarification,
+                    execute=True,
+                )
+                assert refused.status == "unavailable"
+            cli.assert_not_called()
+            resumed = resume_development(
+                original.request_id, expected_revision=plan["revision"], execute=True
+            )
+            assert resumed.status == "routed" and resumed.intent == "execution"
+            assert resumed.request_id == original.request_id
         _assert_permissions(cli, ["workspace-write", "workspace-write", "read-only"])
         done = client.get(path).json()
         assert done["status"] == "completed" and done["completed_ids"] == [1, 2]
@@ -4510,6 +4575,8 @@ def test_web_decisions_plan_then_authorize_the_same_task_once(
             ("confirm", True),
         ]
         assert client.get("/api/tasks").json() == [result.request_id]
+        saved = get_development_task(original.request_id)
+        assert saved and saved.source == source
         assert done["summary"] == "分类摘要"
         development, test, review = done["dispatch_runs"][-3:]
         assert len({run["agent_call_id"] for run in (development, test, review)}) == 3

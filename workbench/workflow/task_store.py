@@ -63,6 +63,9 @@ class DevelopmentTask(BaseModel):
     request_id: str = Field(pattern=f"^{TASK_ID_PATTERN}$")
     revision: int = Field(default=0, ge=0)
     request: ChatRequest
+    source: Literal["manual", "chat"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     is_evaluation: bool = False
     clarifications: tuple[ChatMessage, ...] = ()
     pending_clarification: str | None = Field(default=None, min_length=1, max_length=4096)
@@ -255,8 +258,8 @@ def _decode_task(request_id: str, revision: int, snapshot: str, digest: bytes) -
             continue
         fields = record.model_fields_set
         if record is task:
-            # 早期快照只允许缺少格式标记，其余字段仍须完整匹配。
-            fields = fields | {"schema_version"}
+            # 旧快照可以缺少格式标记和来源。未知来源不获得手动恢复资格。
+            fields = fields | {"schema_version", "source"}
         if fields != type(record).model_fields.keys():
             raise ValueError("开发任务快照字段不完整")
     if "history" not in task.request.model_fields_set:
@@ -436,6 +439,7 @@ class TaskSession:
             request_id=self.request_id,
             revision=revision + 1,
             request=self.task.request,
+            source=self.task.source,
             is_evaluation=self.task.is_evaluation,
             clarifications=messages,
             pending_clarification=pending,
