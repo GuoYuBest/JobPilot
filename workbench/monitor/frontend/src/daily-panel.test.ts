@@ -27,7 +27,7 @@ test('日常任务默认选择最新记录，可按状态和提交筛选，刷�
     items: [task, {
       ...task, request_id: 'c'.repeat(32), status: 'unconfirmed', phase: 'document',
       evidence: 'plan', summary: null, commit_id: null, usage: null,
-    }], skipped: 3, log_incomplete: true,
+    }], skipped: 3, legacy_missing_dispatch: 2, log_incomplete: true,
   }
   let failed = false
   t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
@@ -58,7 +58,8 @@ test('日常任务默认选择最新记录，可按状态和提交筛选，刷�
   const toolbar = page.all('section').find(node => node.attributes.get('aria-label') === '日常开发任务')
   assert.ok(toolbar)
   assert.equal(toolbar.all('table').length, 0)
-  assert.match(page.textContent, /3 份任务快照无法核实来源.*监测日志不完整/s)
+  assert.match(page.textContent, /2 份旧版任务快照未记录调用历史.*1 份任务快照无法核实.*监测日志不完整/s)
+  assert.doesNotMatch(page.textContent, /3 份任务快照无法核实/)
   const [first, second] = picker().all('option')
   assert.equal(first.attributes.get('value'), task.request_id)
   assert.match(first.textContent, /已核验交付.*#aaaaaaaa.*更新列表提示/s)
@@ -163,6 +164,27 @@ function blockedDetail(): DailyDetailData {
     },
   }
 }
+
+const caseLinks = [1, 2, 3].map(case_id => ({ case_id, development_ids: [1], test_ids: [2] }))
+
+test('验收案例需对应原文档编号，停止位置只能来自停止的子任务阶段', () => {
+  const withLinks = (value: unknown) => ({ ...detail, acceptance: { ...detail.acceptance, case_links: value } })
+  assert.ok(isDailyDetail(withLinks(caseLinks)))
+  for (const links of [
+    [], caseLinks.slice(1), [caseLinks[0], caseLinks[0], caseLinks[2]],
+    [...caseLinks.slice(1), { ...caseLinks[0], case_id: 4 }],
+    [{ ...caseLinks[0], development_ids: [1, 1] }, ...caseLinks.slice(1)],
+    [{ ...caseLinks[0], test_ids: [1] }, ...caseLinks.slice(1)],
+    [{ ...caseLinks[0], test_ids: [0] }, ...caseLinks.slice(1)],
+    [{ ...caseLinks[0], expected: '禁止传输的案例正文' }, ...caseLinks.slice(1)],
+  ]) assert.ok(!isDailyDetail(withLinks(links)))
+
+  assert.ok(isDailyDetail({ ...blockedDetail(), current_task_id: 1 }))
+  assert.ok(isDailyDetail({ ...blockedDetail(), task: { ...blocked, status: 'unconfirmed' }, current_task_id: 2 }))
+  assert.ok(!isDailyDetail({ ...blockedDetail(), current_task_id: 0 }))
+  assert.ok(!isDailyDetail({ ...blockedDetail(), task: { ...blocked, phase: 'document' }, current_task_id: 1 }))
+  assert.ok(!isDailyDetail({ ...detail, current_task_id: 1 }))
+})
 
 test('日常明细拒绝错配角色、用量、检索证据与交付凭据', () => {
   assert.ok(isDailyDetail(detail))
@@ -288,6 +310,7 @@ test('单任务表格连续展示，定位时保留其他表与任务隔离', as
   const callId = 'e'.repeat(32)
   const complete: DailyDetailData = {
     ...detail,
+    acceptance: { ...detail.acceptance, case_links: caseLinks },
     calls: [{
       ...firstCall,
       run: firstCall.run && {
@@ -320,7 +343,7 @@ test('单任务表格连续展示，定位时保留其他表与任务隔离', as
     assert.equal(options.method, 'GET')
     reads.push(url)
     if (url === '/api/daily') return Response.json(report)
-    if (url === second) return Response.json(blockedDetail())
+    if (url === second) return Response.json({ ...blockedDetail(), current_task_id: 1 })
     assert.equal(url, first)
     requestsToFirst++
     if (requestsToFirst === 1) {
@@ -354,6 +377,7 @@ test('单任务表格连续展示，定位时保留其他表与任务隔离', as
   assert.equal(scroll.mock.callCount(), 0)
   assert.equal(page.one('a', '查看运行监测').attributes.get('href'), '#request=' + blocked.request_id)
   assert.match(page.textContent, /未收到合规的执行回执/)
+  assert.match(page.textContent, /当前子任务\s*1/)
   assert.match(page.textContent, /回执校验\s*未记录/)
   assert.ok(resolveFirst)
   assert.ok((aborted as AbortSignal | null)?.aborted)
@@ -362,6 +386,7 @@ test('单任务表格连续展示，定位时保留其他表与任务隔离', as
   assert.doesNotMatch(page.textContent, /79.2%/)
   await fire(page.one('button', '交付验收'))
   assert.match(page.textContent, /未记录可核实的验收回执/)
+  assert.match(page.textContent, /未记录验收案例与子任务的关联/)
   assert.match(tableFor(page, '阶段与角色用量').one('tbody').textContent, /未记录可核实的阶段用量/)
   await fire(page.one('button', '刷新任务'))
   assert.equal(page.one('a', '查看运行监测').attributes.get('href'), '#request=' + blocked.request_id)
@@ -406,6 +431,12 @@ test('单任务表格连续展示，定位时保留其他表与任务隔离', as
   assert.match(tableFor(page, '开发知识检索记录').textContent, /未命中/)
   assert.match(delivery.one('thead').textContent, /验收条件数.*最近一轮核实的改动文件数.*已核对子任务/s)
   assert.equal(delivery.one('tbody').all('td').at(-1)?.textContent, '1、2')
+  assert.equal(delivery.one('code').attributes.get('title'), task.commit_id)
+  const links = tableFor(page, '验收案例关联')
+  assert.deepEqual(links.one('tbody').all('tr').map(row => [row.one('th').textContent,
+    ...row.all('td').map(cell => cell.textContent)]), [['1', '1', '2'], ['2', '1', '2'], ['3', '1', '2']])
+  assert.doesNotMatch(links.textContent, /通过/)
+  assert.doesNotMatch(page.textContent, /当前子任务/)
   assert.match(tableFor(page, '逐步验收结果').textContent, /测试回执.*24通过/s)
   const readsBeforeNav = reads.length
   await fire(page.one('button', '用量明细'))

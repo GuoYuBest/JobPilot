@@ -202,6 +202,14 @@ def read_task_snapshot(request_id: str) -> DevelopmentTask | None:
 
 def read_task_snapshots() -> Iterator[DevelopmentTask | None]:
     """按创建倒序只读全量快照。坏行逐条返回 None，数据库故障仍向上报告。"""
+    for snapshot in read_classified_task_snapshots():
+        yield snapshot if isinstance(snapshot, DevelopmentTask) else None
+
+
+def read_classified_task_snapshots() -> Iterator[
+    DevelopmentTask | Literal["legacy_missing_dispatch"] | None
+]:
+    """统计可识别的旧格式缺项。其它无法读取的快照仍返回 None。"""
     with read_task_store() as db:
         if db is None:
             return
@@ -212,10 +220,11 @@ def read_task_snapshots() -> Iterator[DevelopmentTask | None]:
         ).fetchall()
     for key, revision, snapshot, digest in rows:
         try:
-            task = _decode_task(key.decode(), revision, snapshot.decode(), digest)
+            yield _decode_task(key.decode(), revision, snapshot.decode(), digest)
+        except MissingDispatchHistoryError:
+            yield "legacy_missing_dispatch"
         except (ValueError, RecursionError):
-            task = None
-        yield task
+            yield None
 
 
 def _decode_task(request_id: str, revision: int, snapshot: str, digest: bytes) -> DevelopmentTask:

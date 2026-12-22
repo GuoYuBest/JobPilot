@@ -191,7 +191,7 @@ print(result.status, result.roles, result.message)
 
 ## 原任务恢复
 
-统计入口 `read_task_snapshot` 与 `read_task_snapshots` 共用[任务库](task_store.py)的活动连接或 SQLite 只读连接，库不存在时返回空，不创建文件、表或目录。全量读取按创建倒序，不沿用近期摘要的条数上限。锁外逐行复用 `_decode_task` 核对摘要、版本、结构、索引及交付回执。无法核验的行返回 `None` 供[日常开发](../monitor/backend/README.md#日常开发)单列计数，存储故障继续上报。此路径不降级解析旧快照，不用日志补造任务，也不授予执行权限。
+统计入口 `read_task_snapshot` 与 `read_task_snapshots` 共用[任务库](task_store.py)的活动连接或 SQLite 只读连接，库不存在时返回空，不创建文件、表或目录。全量读取按创建倒序，不沿用近期摘要的条数上限。锁外逐行复用 `_decode_task` 核对摘要、版本、结构、索引及交付回执。无法核验的行默认返回 `None`，存储故障继续上报。[日常开发](../monitor/backend/README.md#日常开发)额外统计已识别为缺少调度记录的无版本快照。兼容性诊断只供读取统计，历史任务仍按原校验规则核对恢复资格。
 
 仅可信本机 Python 宿主可调用下列接口。对话执行、待澄清的对话及显式纯文本开发请求使用[任务库](task_store.py)。纯文本单独测试和普通只读讨论不保存执行计划。原有 `ChatRequest` 不接受任务编号、版本或执行参数。
 

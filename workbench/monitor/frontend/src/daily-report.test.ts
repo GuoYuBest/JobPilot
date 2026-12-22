@@ -40,6 +40,15 @@ test('同一任务只统计一次，保留日志缺失、跳过和未确认状�
   ]) assert.ok(!accepts(patch))
 })
 
+test('旧版缺调用历史的计数只能是跳过总数中的正整数', () => {
+  const report = { ...empty, skipped: 3 }
+  assert.ok(isDailyReport(report))
+  assert.ok(isDailyReport({ ...report, legacy_missing_dispatch: 3 }))
+  for (const value of [0, -1, 1.5, 4, '2', null, undefined, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.ok(!isDailyReport({ ...report, legacy_missing_dispatch: value }))
+  }
+})
+
 test('仅完成交付核验阶段且有完整提交编号的确认记录可显示为已交付', () => {
   for (const evidence of ['plan', 'development', 'repair', 'testing', 'review', 'task']) {
     assert.ok(accepts({ status: 'failed', phase: 'task', evidence, commit_id: null }))

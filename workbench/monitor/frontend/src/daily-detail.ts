@@ -69,11 +69,18 @@ type CheckRow = {
   frontend_passed: boolean | null
 }
 
+type CaseLink = {
+  case_id: number
+  development_ids: number[]
+  test_ids: number[]
+}
+
 export type DailyDetailData = {
   task: DailyTask
   log_incomplete: boolean
   stop_reason: keyof typeof stopReasons | null
   plan_issue?: string
+  current_task_id?: number
   calls: DailyCall[]
   tools: DailyTool[]
   assistance: { gemma: GemmaRow[]; rag: RagRow[]; gemma_incomplete: boolean; rag_incomplete: boolean }
@@ -83,6 +90,7 @@ export type DailyDetailData = {
     checks: CheckRow[]
     checked_ids: number[]
     confirmed_at: string | null
+    case_links?: CaseLink[]
   }
 }
 
@@ -154,21 +162,44 @@ function isCheck(value: unknown): value is CheckRow {
     && count(value.round) && value.round <= 3 && counter(value.verified_tests) && flag(value.frontend_passed)
 }
 
+function isCaseLink(value: unknown): value is CaseLink {
+  return size(value, 3) && isTaskId(value.case_id)
+    && Array.isArray(value.development_ids) && value.development_ids.every(isTaskId)
+    && Array.isArray(value.test_ids) && value.test_ids.every(isTaskId)
+    && value.development_ids.length + value.test_ids.length > 0
+    && new Set(value.development_ids).size === value.development_ids.length
+    && new Set(value.test_ids).size === value.test_ids.length
+}
+
+function validCaseLinks(value: unknown, criteriaCount: unknown): boolean {
+  if (!Array.isArray(value) || value.length === 0 || value.length !== criteriaCount || !value.every(isCaseLink)) return false
+  const caseIds = new Set(value.map(link => link.case_id))
+  const developerIds = new Set(value.flatMap(link => link.development_ids))
+  return caseIds.size === value.length && value.every(link => link.case_id <= value.length
+    && link.test_ids.every(id => !developerIds.has(id)))
+}
+
 export function isDailyDetail(value: unknown, status = 200): value is DailyDetailData {
   if (status !== 200 || !isObject(value) || !isDailyTask(value.task) || typeof value.log_incomplete !== 'boolean'
     || (value.stop_reason !== null && !oneOf(value.stop_reason, stopReasons))
     || !Array.isArray(value.calls) || !value.calls.every(isCall)
     || !Array.isArray(value.tools) || !value.tools.every(isTool)) return false
   const hasPlanIssue = Object.hasOwn(value, 'plan_issue')
-  if (Object.keys(value).length !== (hasPlanIssue ? 8 : 7) || (hasPlanIssue && (
+  const hasCurrentTask = Object.hasOwn(value, 'current_task_id')
+  if (Object.keys(value).length !== 7 + Number(hasPlanIssue) + Number(hasCurrentTask) || (hasPlanIssue && (
     value.stop_reason !== 'invalid_receipt' || !label(value.plan_issue, 160) || !planIssue.test(value.plan_issue)
-  ))) return false
+  )) || (hasCurrentTask && (!isTaskId(value.current_task_id) || value.task.phase !== 'task'
+    || !['blocked', 'failed', 'unconfirmed'].includes(value.task.status)))) return false
   const { assistance, acceptance } = value
   if (!size(assistance, 4) || typeof assistance.gemma_incomplete !== 'boolean'
     || typeof assistance.rag_incomplete !== 'boolean'
     || !Array.isArray(assistance.gemma) || !assistance.gemma.every(isGemma)
     || !Array.isArray(assistance.rag) || !assistance.rag.every(isRag)) return false
-  if (!size(acceptance, 5) || !counter(acceptance.criteria_count) || !counter(acceptance.changed_count)
+  if (!isObject(acceptance)) return false
+  const hasCaseLinks = Object.hasOwn(acceptance, 'case_links')
+  if (Object.keys(acceptance).length !== 5 + Number(hasCaseLinks)
+    || (hasCaseLinks && !validCaseLinks(acceptance.case_links, acceptance.criteria_count))
+    || !counter(acceptance.criteria_count) || !counter(acceptance.changed_count)
     || !Array.isArray(acceptance.checks) || !acceptance.checks.every(isCheck)
     || !Array.isArray(acceptance.checked_ids) || !acceptance.checked_ids.every(isTaskId)
     || new Set(acceptance.checked_ids).size !== acceptance.checked_ids.length) return false

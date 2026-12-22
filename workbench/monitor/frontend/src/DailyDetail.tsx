@@ -59,6 +59,7 @@ function Overview({ detail }: { detail: DailyDetailData }) {
     </DailyTable>
     <div className="swe-notes daily-fieldset">
       {usage && <p>开始时间　{stamp(usage.started)}</p>}
+      {detail.current_task_id !== undefined && <p><b>当前子任务</b>　{detail.current_task_id}</p>}
       {stop && <p><b>停止原因</b>　{stopReasons[stop]}</p>}
       {stop === 'invalid_receipt' && <p><b>回执校验</b>　{detail.plan_issue
         ? <><code>{detail.plan_issue}</code><span>（下标从 0 开始）</span></> : missing}</p>}
@@ -155,7 +156,8 @@ const checkStatuses = { completed: '已完成', blocked: '受阻', failed: '失�
 
 function Delivery({ detail }: { detail: DailyDetailData }) {
   const { task, acceptance, stop_reason: stop } = detail
-  const { criteria_count: criteria, checked_ids: checked, changed_count: changed, confirmed_at: confirmed, checks } = acceptance
+  const { criteria_count: criteria, checked_ids: checked, changed_count: changed, confirmed_at: confirmed,
+    checks, case_links: caseLinks } = acceptance
   return <section id="daily-delivery" className="panel swe-canvas swe-stages daily-section" aria-label="交付验收">
     <div className="row"><h2><CheckCircle2 size={17} />交付验收</h2></div>
     <DailyTable label="交付结果" columns={['交付证据', '验收条件数', '最近一轮核实的改动文件数', '交付提交', '确认时间', '已核对子任务']}>
@@ -168,6 +170,14 @@ function Delivery({ detail }: { detail: DailyDetailData }) {
         <td>{checked.length > 0 ? checked.join('、') : missing}</td>
       </tr>
     </DailyTable>
+    <h3>验收案例与计划子任务</h3>
+    {caseLinks ? <DailyTable label="验收案例关联" columns={['验收案例', '开发子任务', '独立测试子任务']}>
+      {caseLinks.map(link => <tr key={link.case_id}>
+        <th scope="row">{link.case_id}</th>
+        <td>{link.development_ids.join('、') || missing}</td>
+        <td>{link.test_ids.join('、') || missing}</td>
+      </tr>)}
+    </DailyTable> : <p className="swe-notes">未记录验收案例与子任务的关联。</p>}
     <h3>验收回执</h3>
     {checks.length ? <DailyTable label="逐步验收结果" columns={[
       '环节', '子任务', '轮次', '结果', '已验证测试数', '前端验证',

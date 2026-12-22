@@ -22,15 +22,27 @@ from test_development import (
 from test_evaluation import _event
 
 from workbench.agents import Role
+from workbench.agents.role_agents import RolePhase
 from workbench.monitor.backend.monitor_api import create_app
+from workbench.tools.execution_evidence import VerificationEvidence
 from workbench.workflow.chat_request import ChatRequest
 from workbench.workflow.delivery import DeliveryReceipt
 from workbench.workflow.desktop_delivery import DesktopDelivery
 from workbench.workflow.intent.dispatch import DispatchRun
+from workbench.workflow.intent.execution_report import ExecutionReport
 from workbench.workflow.intent.intent_recognition import IntentDecision
 from workbench.workflow.intent.task_state import TaskState
-from workbench.workflow.intent.work_plan import RequirementAnalysis
-from workbench.workflow.task_store import DevelopmentTask, lock_task_store, open_task_store
+from workbench.workflow.intent.work_plan import (
+    IndependentTestReport,
+    RequirementAnalysis,
+    TaskBreakdown,
+)
+from workbench.workflow.task_store import (
+    DevelopmentTask,
+    lock_task_store,
+    open_task_store,
+    read_task_snapshots,
+)
 
 _ORIGIN = "http://127.0.0.1:8765"
 _HEADERS = {"sec-fetch-site": "same-origin"}
@@ -125,6 +137,8 @@ def test_history_filter_privacy_and_bad_rows(client: TestClient, tmp_path: Path)
     assert (tmp_path / "db").read_bytes() == before
     report = response.json()
     assert report["skipped"] == 3 and report["log_incomplete"]
+    assert report["legacy_missing_dispatch"] == 1
+    assert list(read_task_snapshots()).count(None) == 3
     newest, oldest = report["items"]
     assert newest["request_id"] == last and newest["summary"] == "🌲" * 240
     assert oldest == {
@@ -171,12 +185,111 @@ def test_delivery_requires_receipt(client: TestClient) -> None:
     assert body["task"] == confirmed and body["task"]["usage"] is None
     assert body["log_incomplete"]
     assert body["acceptance"]["checked_ids"] == [1, 2]
+    assert body["acceptance"]["case_links"] == [
+        {"case_id": number, "development_ids": [1], "test_ids": [2]} for number in range(1, 4)
+    ]
+    assert "指定城市" not in detail.text and "current_task_id" not in body
     assert [row["kind"] for row in body["acceptance"]["checks"]] == [
         "development",
         "test",
         "review",
     ]
     assert body["acceptance"]["checks"][1]["verified_tests"] is None
+
+
+def _backend_state(plan: str) -> TaskState:
+    return TaskState(
+        decision=_stopped(Role.BACKEND_DEVELOPER).decision,
+        document=RequirementAnalysis.model_validate_json(json.dumps(_DOCUMENT)).to_document(),
+        breakdown=TaskBreakdown.model_validate_json(plan),
+        dispatch_runs=(),
+    )
+
+
+def _run(role: Role, phase: RolePhase, number: int, proof: VerificationEvidence) -> DispatchRun:
+    return DispatchRun(
+        role=role,
+        phase=phase,
+        task_id=number,
+        model=None,
+        effort=None,
+        escalated=False,
+        context_chars=None,
+        reused_reads=None,
+        eligible_reads=None,
+        agent_call_id=uuid4().hex,
+        standard_tools=True,
+        proof=proof,
+    )
+
+
+def test_blocked_task_maps_only_planned_case_assignments(client: TestClient) -> None:
+    state = _backend_state(
+        _development_plan(
+            {**_BACKEND_TASK, "case_ids": [1, 3]},
+            {**_BACKEND_TASK, "title": "第二项实现", "case_ids": [2]},
+        )
+    )
+    rid = _insert(state.model_copy(update={"status": "blocked", "stop_reason": "agent_error"}))
+    body = client.get(f"{_PATH}/{rid}").json()
+    assert body["task"]["status"] == "blocked" and body["task"]["phase"] == "task"
+    assert body["current_task_id"] == 1 and body["stop_reason"] == "agent_error"
+    assert body["task"]["commit_id"] is None and body["acceptance"]["checks"] == []
+    assert body["acceptance"]["case_links"] == [
+        {"case_id": 1, "development_ids": [1], "test_ids": [3]},
+        {"case_id": 2, "development_ids": [2], "test_ids": [3]},
+        {"case_id": 3, "development_ids": [1], "test_ids": [3]},
+    ]
+
+
+def test_interrupted_task_keeps_only_evidence_with_saved_receipts(client: TestClient) -> None:
+    state = _backend_state(_development_plan(_BACKEND_TASK))
+    development = _run(
+        Role.BACKEND_DEVELOPER,
+        "task",
+        1,
+        VerificationEvidence(
+            changes=1,
+            changed_paths=("backend/private_existing.py",),
+            tests_passed=2,
+            verified_targets=("tests/test_private_existing.py",),
+        ),
+    )
+    test = _run(
+        Role.TEST_ENGINEER,
+        "test",
+        2,
+        VerificationEvidence(tests_passed=50, verified_targets=("tests/test_private_latest.py",)),
+    )
+    extra = _run(
+        Role.BACKEND_DEVELOPER,
+        "task",
+        1,
+        VerificationEvidence(
+            changes=2, changed_paths=("backend/private_a.py", "backend/private_b.py")
+        ),
+    )
+    state = state.model_copy(
+        update={
+            "status": "unconfirmed",
+            "stop_reason": "monitor_interrupted",
+            "dispatch_runs": (development, test, extra),
+            "reports": (ExecutionReport.model_validate_json(_completed("private-report")),),
+            "interrupted_report": IndependentTestReport.model_validate_json(_PASSED),
+        }
+    )
+    assert state.receipt_runs() == ()
+    assert state.receipt_runs(include_interrupted_prefix=True) == (development,)
+    wrong_order = state.model_copy(update={"dispatch_runs": (test, development, extra)})
+    assert wrong_order.receipt_runs(include_interrupted_prefix=True) == ()
+    rid = _insert(state)
+    response = client.get(f"{_PATH}/{rid}")
+    body = response.json()
+    assert response.status_code == 200 and "private" not in response.text
+    assert body["task"]["status"] == "unconfirmed" and body["task"]["commit_id"] is None
+    assert body["current_task_id"] == 2 and body["stop_reason"] == "monitor_interrupted"
+    assert body["acceptance"]["checked_ids"] == [] and body["acceptance"]["changed_count"] == 1
+    assert [row["verified_tests"] for row in body["acceptance"]["checks"]] == [2]
 
 
 def test_detail_scope(client: TestClient, tmp_path: Path) -> None:
@@ -195,6 +308,7 @@ def test_detail_scope(client: TestClient, tmp_path: Path) -> None:
     body = client.get(f"{_PATH}/{rid}").json()
     assert body["stop_reason"] == "invalid_receipt"
     assert body["task"]["commit_id"] is None and body["acceptance"]["checked_ids"] == []
+    assert "current_task_id" not in body and "case_links" not in body["acceptance"]
     with TestClient(create_app(log_directory=tmp_path), base_url=_ORIGIN, headers=_HEADERS) as api:
         assert api.get(f"{_PATH}/{rid}").status_code == 503
 

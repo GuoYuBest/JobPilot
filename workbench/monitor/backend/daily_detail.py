@@ -13,7 +13,7 @@ from workbench.agents.role_agents import RolePhase
 from workbench.evaluation.evaluation import Measurements, ToolObservation, measure
 from workbench.logger import AgentCallId
 from workbench.workflow.intent.dispatch import DispatchRun
-from workbench.workflow.intent.task_state import StopReason
+from workbench.workflow.intent.task_state import StopReason, TaskState
 from workbench.workflow.intent.work_plan import IndependentTestReport
 from workbench.workflow.task_store import DevelopmentTask, read_task_snapshot
 
@@ -61,12 +61,19 @@ class DailyCheck(Measurements):
     frontend_passed: bool | None
 
 
+class DailyCaseLink(Measurements):
+    case_id: int = Field(gt=0)
+    development_ids: tuple[int, ...]
+    test_ids: tuple[int, ...]
+
+
 class DailyAcceptance(Measurements):
     checks: list[DailyCheck]
     checked_ids: tuple[int, ...]
     confirmed_at: AwareDatetime | None
     criteria_count: int | None
     changed_count: int | None
+    case_links: tuple[DailyCaseLink, ...] = Field(default=(), exclude_if=lambda value: not value)
 
 
 class DailyDetail(Measurements):
@@ -78,6 +85,7 @@ class DailyDetail(Measurements):
     assistance: DailyAssistance
     acceptance: DailyAcceptance
     plan_issue: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    current_task_id: int | None = Field(default=None, gt=0, exclude_if=lambda value: value is None)
 
 
 def _read_plan_issue(task: DevelopmentTask, events: Sequence[MonitorEvent]) -> str | None:
@@ -93,10 +101,30 @@ def _read_plan_issue(task: DevelopmentTask, events: Sequence[MonitorEvent]) -> s
     return issue
 
 
+def _case_links(state: TaskState) -> tuple[DailyCaseLink, ...]:
+    document = state.document
+    plan = state.breakdown
+    if document is None or plan is None:
+        return ()
+    return tuple(
+        DailyCaseLink(
+            case_id=case,
+            development_ids=tuple(
+                number for number in plan.developer_ids if case in plan.tasks[number - 1].case_ids
+            ),
+            test_ids=tuple(
+                number for number in plan.test_ids if case in plan.tasks[number - 1].case_ids
+            ),
+        )
+        for case in document.case_ids
+    )
+
+
 def _acceptance(task: DevelopmentTask) -> DailyAcceptance:
     state = task.state
     checks: list[DailyCheck] = []
-    paired = iter(state.receipt_runs())
+    runs = state.receipt_runs(include_interrupted_prefix=True)
+    paired = iter(runs)
     round_number = 0
     for number, report in state.saved_reports():
         run = next(paired, None)
@@ -122,9 +150,12 @@ def _acceptance(task: DevelopmentTask) -> DailyAcceptance:
             round_number += 1
     count: int | None = None
     if state.breakdown and state.breakdown.developer_ids:
+        development_proofs = {
+            run.task_id: run.proof for run in runs if run.phase in ("task", "repair")
+        }
         paths: set[str] = set()
         for number in state.breakdown.developer_ids:
-            evidence = state.development_evidence(number)
+            evidence = development_proofs.get(number)
             if (
                 not evidence
                 or not evidence.is_confirmed
@@ -141,6 +172,7 @@ def _acceptance(task: DevelopmentTask) -> DailyAcceptance:
         confirmed_at=task.delivery.confirmed_at if task.delivery else None,
         criteria_count=len(document.cases) if document and document.cases else None,
         changed_count=count,
+        case_links=_case_links(state),
     )
 
 
@@ -321,14 +353,18 @@ def read_daily_detail(directory: Path, request_id: str) -> DailyDetail | None:
     if task is None or (item := describe_daily_task(task)) is None:
         return None
     events, tools, incomplete = _read_log(directory, task, item)
+    state = task.state
     return DailyDetail(
         task=item,
         log_incomplete=incomplete,
-        stop_reason=task.state.stop_reason
-        or ("unknown_result" if task.state.status in ("unconfirmed", "cancel_requested") else None),
+        stop_reason=state.stop_reason
+        or ("unknown_result" if state.status in ("unconfirmed", "cancel_requested") else None),
         calls=_call_details(task, events),
         tools=tools,
         assistance=read_assistance(task, events),
         acceptance=_acceptance(task),
         plan_issue=_read_plan_issue(task, events),
+        current_task_id=state.task_id
+        if state.status in ("blocked", "failed", "unconfirmed")
+        else None,
     )

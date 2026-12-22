@@ -239,8 +239,8 @@ class TaskState(BaseModel):
                 developed.add(number)
             yield number, role, phase, report
 
-    def receipt_runs(self) -> tuple[DispatchRun, ...]:
-        """仅完整一一匹配时可给回执附调用编号，缺失或有额外调用时不推断。"""
+    def receipt_runs(self, *, include_interrupted_prefix: bool = False) -> tuple[DispatchRun, ...]:
+        """默认仅完整匹配时附调用编号。监测可读取中断前已保存的完整回执前缀。"""
         if not self.breakdown:
             return ()
         runs = tuple(
@@ -249,6 +249,12 @@ class TaskState(BaseModel):
         expected = tuple(
             (number, role, phase) for number, role, phase, _ in self._receipt_steps(self.breakdown)
         )
+        if include_interrupted_prefix and self.status in (
+            "unconfirmed",
+            "cancel_requested",
+            "cancelled",
+        ):
+            runs = runs[: len(expected)]
         return runs if tuple((run.task_id, run.role, run.phase) for run in runs) == expected else ()
 
     def _check_proofs(self, plan: TaskBreakdown) -> None:

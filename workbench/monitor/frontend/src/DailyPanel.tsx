@@ -49,6 +49,8 @@ export function DailyPanel({ heading }: { heading: ReactNode }) {
   const task = choices.find(item => choiceKey(item) === selected) ?? newest
   const empty = items.length || desktop?.items.length ? '没有符合筛选条件的任务' : '暂无可核实的日常开发任务'
   const selectedKey = task ? choiceKey(task) : ''
+  const legacy = data?.legacy_missing_dispatch ?? 0
+  const otherSkipped = (data?.skipped ?? 0) - legacy
   const hasNotes = data && (data.skipped > 0 || data.log_incomplete || desktop?.unavailable || !!desktop?.skipped)
   function refreshAll() {
     if (task) setSelected(selectedKey)
@@ -91,7 +93,8 @@ export function DailyPanel({ heading }: { heading: ReactNode }) {
       : <DesktopDelivery key={selectedKey} receipt={task} />)}
     {data && !task && <p className="panel swe-blank" role="status">{empty}</p>}
     {hasNotes && <div className="swe-notes daily-notes" role="status">
-      {data.skipped > 0 && <span>另有 {data.skipped} 份任务快照无法核实来源，未计入日常任务。</span>}
+      {legacy > 0 && <span>另有 {legacy} 份旧版任务快照未记录调用历史，未计入日常任务。</span>}
+      {otherSkipped > 0 && <span>另有 {otherSkipped} 份任务快照无法核实，未计入日常任务。</span>}
       {data.log_incomplete && <span>监测日志不完整，部分用量可能缺失。</span>}
       {desktop?.unavailable && <span>桌面交付记录暂不可读。</span>}
       {!!desktop?.skipped && <span>另有 {desktop.skipped} 条桌面交付记录无法核实来源。</span>}

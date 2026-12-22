@@ -36,6 +36,7 @@ type DesktopReport = { items: DesktopDelivery[]; skipped: number; unavailable: b
 export type DailyReport = {
   items: DailyTask[]
   skipped: number
+  legacy_missing_dispatch?: number
   log_incomplete: boolean
   desktop?: DesktopReport
 }
@@ -84,7 +85,10 @@ export function isDailyReport(data: unknown, status = 200): data is DailyReport 
   if (status !== 200 || !isObject(data) || !Array.isArray(data.items)
     || !count(data.skipped) || typeof data.log_incomplete !== 'boolean') return false
   const hasDesktop = Object.hasOwn(data, 'desktop')
-  if (Object.keys(data).length !== (hasDesktop ? 4 : 3) || (hasDesktop && !isDesktopReport(data.desktop))) return false
+  const hasLegacy = Object.hasOwn(data, 'legacy_missing_dispatch')
+  if (Object.keys(data).length !== 3 + Number(hasDesktop) + Number(hasLegacy)
+    || (hasDesktop && !isDesktopReport(data.desktop))
+    || (hasLegacy && (!isTaskId(data.legacy_missing_dispatch) || data.legacy_missing_dispatch > data.skipped))) return false
   const ids = new Set<string>()
   for (const item of data.items) {
     if (!isDailyTask(item) || ids.has(item.request_id)) return false

@@ -18,7 +18,11 @@ from workbench.workflow.intent.dispatch import DispatchRun
 from workbench.workflow.intent.intent_router import match_roles
 from workbench.workflow.intent.task_state import TaskPhase, TaskStatus
 from workbench.workflow.intent.work_plan import DEVELOPERS
-from workbench.workflow.task_store import TASK_ID_PATTERN, DevelopmentTask, read_task_snapshots
+from workbench.workflow.task_store import (
+    TASK_ID_PATTERN,
+    DevelopmentTask,
+    read_classified_task_snapshots,
+)
 
 from .event_feed import iter_history
 from .monitor_events import MonitorEvent
@@ -58,6 +62,7 @@ class DesktopReport(Measurements):
 class DailyReport(Measurements):
     items: list[DailyTask]
     skipped: int
+    legacy_missing_dispatch: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
     log_incomplete: bool = False
     desktop: DesktopReport | None = Field(default=None, exclude_if=lambda value: value is None)
 
@@ -163,9 +168,11 @@ def _history(directory: Path, tokens: dict[str, DailyTokens]) -> Iterator[Monito
 def read_daily(directory: Path) -> DailyReport:
     report = DailyReport(items=[], skipped=0, desktop=_read_desktop_report())
     tokens: dict[str, DailyTokens] = {}
-    for task in read_task_snapshots():
-        if task is None:
+    for task in read_classified_task_snapshots():
+        if not isinstance(task, DevelopmentTask):
             report.skipped += 1
+            if task == "legacy_missing_dispatch":
+                report.legacy_missing_dispatch += 1
             continue
         if (item := describe_daily_task(task)) is None:
             continue
