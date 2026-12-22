@@ -236,6 +236,8 @@ function buildSteps(trace: Trace, now: number) {
   const pending = new Map<string, Map<string, Step>>()
   const unfinished = trace.state === 'running' ? 'running' : 'unknown'
   for (const row of trace.events) {
+    // 开发知识检索降级仍显示在请求日志中，流程节点只反映自身执行状态。
+    if (row.event === 'knowledge.failed') continue
     const kind = stageKind(row)
     const callId = row.agent_call_id
     const owner = toolOwner(row.role)

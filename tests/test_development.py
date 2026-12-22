@@ -1752,6 +1752,45 @@ def test_cli_frontend_scope_is_independent_of_request_text(
     cli.assert_not_called()
 
 
+@pytest.mark.parametrize("granted", [False, True])
+def test_frontend_terminal_validation_sequence_reaches_authorized_roles(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, granted: bool
+) -> None:
+    settings = get_development_settings().model_copy(update={"standard_tools": True})
+    monkeypatch.setattr("backend.config._development", settings)
+    _set_replies(
+        cli,
+        _decision("execution", Role.FRONTEND_DEVELOPER),
+        json.dumps(_DOCUMENT),
+        _development_plan({**_BACKEND_TASK, "role": Role.FRONTEND_DEVELOPER}),
+        _completed("前端开发完成"),
+        _defects(1),
+        _completed("前端修复完成"),
+        _PASSED,
+        _AUDIT,
+    )
+    with patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver:
+        result = run_development("修改页面并核对验收用例", execute=True, verify_frontend=granted)
+
+    assert result.status == "routed"
+    assert [call.kwargs["events"].role for call in driver.call_args_list] == [
+        Role.PROJECT_MANAGER,
+        Role.PROJECT_MANAGER,
+        Role.FRONTEND_DEVELOPER,
+        Role.TEST_ENGINEER,
+        Role.FRONTEND_DEVELOPER,
+        Role.TEST_ENGINEER,
+        Role.CODE_REVIEWER,
+    ]
+    sequence = "先调用托管 check_diff()，通过后调用无参 verify_frontend()。"
+    for index, call in enumerate(driver.call_args_list):
+        prompt = call.kwargs["prompt"].decode("utf-8")
+        can_verify = granted and index in (2, 3, 4, 5)
+        assert (sequence in prompt) is can_verify
+        assert ("原生 git diff --check 也会清空验证凭据" in prompt) is can_verify
+        assert ("后续只用托管 git_diff(include_status=true)" in prompt) is can_verify
+
+
 @pytest.mark.parametrize(
     "mode", ["read", "number", "target", "gemma", "disabled", "readonly", "evaluation", "child"]
 )

@@ -361,6 +361,38 @@ test('链完成无法单独确认执行结果，失败和受限以角色回执�
   assert.equal(partial.steps[0].state, 'unknown')
 })
 
+test('开发知识告警保持在请求日志中，意图成功与执行失败分别显示', () => {
+  const warning = row('knowledge.failed', 3, { level: 'WARNING' })
+  const [trace] = buildTraces([
+    row('request.started', 0),
+    row('intent.started', 1),
+    row('intent.matched', 2, frontend),
+    warning,
+    row('agent.started', 4, frontend),
+    row('execution.invalid', 5, { ...frontend, level: 'ERROR' }),
+    row('request.finished', 6, { intent: 'execution', status: 'error' }),
+  ])
+
+  assert.deepEqual(trace.candidateRoles, [frontend.role])
+  assert.deepEqual(trace.steps.map(({ kind, state }) => [kind, state]), [
+    ['request', 'success'], ['intent', 'success'], ['agent', 'failed'], ['result', 'failed'],
+  ])
+  assert.strictEqual(trace.events[3], warning)
+  assert.ok(trace.steps.every(step => !step.events.includes(warning)))
+})
+
+test('意图链实际失败时仍显示失败', () => {
+  const [trace] = buildTraces([
+    row('request.started', 0),
+    row('intent.started', 1),
+    row('chain.failed', 2, { stage: 'intent', level: 'ERROR' }),
+    row('request.finished', 3, { status: 'error' }),
+  ])
+
+  assert.equal(trace.steps.find(step => step.kind === 'intent')?.state, 'failed')
+  assert.equal(trace.steps.find(step => step.kind === 'result')?.state, 'failed')
+})
+
 test('残缺片段保留可见证据，区分无用量与零用量，独立事件不合并', () => {
   assert.deepEqual(buildTraces([]), [])
   const [partial, fragment, standalone] = buildTraces(

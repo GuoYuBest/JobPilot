@@ -94,9 +94,13 @@ def _tool_rules(
     )
     if managed_frontend:
         instructions += (
-            "本项涉及监测台且获准全量验证时，原生命令和修改结束后调用无参 verify_frontend()。"
+            "本项获准监测台全量验证。先完成所有修改、原生命令和适用的 Python 检查。"
+            "先调用托管 check_diff()，通过后调用无参 verify_frontend()。"
             "按文件隔离跑全部前端测试、严格类型检查和 Vite 内存生产构建，不发布。"
             "核对三步回执。仅限指定用例时禁用，失败或受阻不重发，勿改用其他命令抵扣。"
+            "验证后原生 git diff --check 也会清空验证凭据。"
+            "后续只用托管 git_diff(include_status=true) 和必要的 read_batch 核对差异与文件，"
+            "核对后直接返回回执。"
             f"在 functions.exec 首行用 {_EXEC_WAIT_HEADER}，未结束只等原 cell_id。"
         )
     if os.name == "nt" and can_write and not warm and current_evidence() is None:
