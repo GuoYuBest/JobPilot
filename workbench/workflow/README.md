@@ -181,6 +181,14 @@ print(result.status, result.roles, result.message)
 
 浏览器不能调用 CLI、模型或设置角色权限。
 
+## 桌面任务统计
+
+桌面 Codex 实际执行日常开发时，主入口在第一次分派写入或更改文件前执行 `uv run --locked python -X utf8 -m workbench.workflow.desktop_delivery start`。标准输入为脱敏的单行 JSON，字段为 `task_id`（用 `uuid4().hex` 或 PowerShell 的 `[guid]::NewGuid().ToString('N')` 生成）、`summary`、`real_task=true`。保存回执中的原编号。同一次任务继续时沿用该编号。开始时间由登记程序记录，与工作台或 Gemma 样本采集开关独立。工作台任务、讨论、单独测试及评测不使用此入口。
+
+成功时在[交付登记](#桌面交付登记)中附上 `task_id`，一起保存验证证据与结束时间。已确认失败、取消或结果不明时，以 `uv run --locked python -X utf8 -m workbench.workflow.desktop_delivery finish` 接收 `task_id` 和 `status`（`failed`、`cancelled` 或 `unconfirmed`）。登记程序按本机线程核对原记录，重复提交相同证据不会增加任务。桌面进程突然退出时可能拿不到结束回执，已建档任务继续显示为「未记录结束」。任务耗时是建档到收尾的墙钟时间，包含等待。桌面当前缺少可核实的任务级模型用量，页面标记为「未记录」。
+
+本地登记复用任务库连接、SQLite 事务、Pydantic 契约及脱敏摘要校验。LangChain 的模型生命周期回调无法观察桌面宿主的模型请求，也无法核验桌面任务的结束或 Git 交付。[测试](../../tests/test_desktop_delivery.py)使用隔离任务库和虚构数据。
+
 ## 桌面交付登记
 
 桌面 Codex 直接完成真实日常代码任务时，主 Codex 在独立测试、只读审查和本地提交完成后，通过 [desktop_delivery.py](desktop_delivery.py) 登记本轮交付。只有可信本机桌面入口可以登记。记录绑定当前非空 HEAD，依赖主入口如实核对独测计数及只读审查，登记程序本身不运行测试、模型或工作台。

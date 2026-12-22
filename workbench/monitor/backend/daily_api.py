@@ -5,6 +5,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
@@ -13,8 +14,7 @@ from pydantic import AwareDatetime, Field
 from workbench.agents import Role
 from workbench.evaluation.evaluation import Measurements, RequestScore, measure
 from workbench.workflow.delivery import EvidenceGap, delivery_gap
-from workbench.workflow.desktop_delivery import DesktopDelivery, read_desktop_deliveries
-from workbench.workflow.intent.dispatch import DispatchRun
+from workbench.workflow.desktop_delivery import DesktopDelivery, DesktopTask, read_desktop_activity
 from workbench.workflow.intent.intent_router import match_roles
 from workbench.workflow.intent.task_state import TaskPhase, TaskStatus
 from workbench.workflow.intent.work_plan import DEVELOPERS
@@ -55,6 +55,7 @@ class DailyTask(Measurements):
 
 class DesktopReport(Measurements):
     items: list[DesktopDelivery] = Field(default_factory=list)
+    tasks: list[DesktopTask] = Field(default_factory=list, exclude_if=lambda tasks: not tasks)
     skipped: int = 0
     unavailable: bool = False
 
@@ -69,11 +70,13 @@ class DailyReport(Measurements):
 
 def _read_desktop_report() -> DesktopReport | None:
     try:
-        items, skipped = read_desktop_deliveries()
+        items, tasks, skipped = read_desktop_activity()
     except (OSError, sqlite3.Error) as error:
         _logger.warning("桌面交付登记不可用 | type=%s", type(error).__name__)
         return DesktopReport(unavailable=True)
-    return DesktopReport(items=items, skipped=skipped) if items or skipped else None
+    if not (items or tasks or skipped):
+        return None
+    return DesktopReport(items=items, tasks=tasks, skipped=skipped)
 
 
 def describe_daily_task(task: DevelopmentTask) -> DailyTask | None:
@@ -107,6 +110,8 @@ class DailyTokens:
     """measure 只保留已上报的合计。分项另核对调度记录、各调用轮次及字段缺报。"""
 
     scheduled: list[_Call]
+    is_cancelled: bool = False
+    cancelled_at: datetime | None = None
     calls: list[_Call] = field(default_factory=list)
     pending: Counter[_Call] = field(default_factory=Counter)
     incomplete: bool = False
@@ -115,11 +120,16 @@ class DailyTokens:
     outputs: int | None = 0
 
     @classmethod
-    def for_runs(cls, runs: tuple[DispatchRun, ...]) -> "DailyTokens":
-        return cls([(run.role, run.agent_call_id) for run in runs])
+    def for_task(cls, task: DevelopmentTask) -> "DailyTokens":
+        return cls(
+            [(run.role, run.agent_call_id) for run in task.state.dispatch_runs],
+            is_cancelled=task.state.status == "cancelled",
+        )
 
     def observe(self, event: MonitorEvent) -> None:
         key = (event.role, event.agent_call_id)
+        if event.event == "request.cancelled" and self.is_cancelled:
+            self.cancelled_at = event.timestamp
         if event.event == "agent.started":
             self.calls.append(key)
         elif event.event == "turn.started":
@@ -146,9 +156,16 @@ class DailyTokens:
             and any(role.role == "intent" and role.calls for role in score.roles)
             and all(role.turns >= role.calls for role in score.roles)
         )
+        elapsed_ms = score.elapsed_ms
+        if (
+            elapsed_ms is None
+            and self.cancelled_at is not None
+            and self.cancelled_at >= score.started
+        ):
+            elapsed_ms = (self.cancelled_at - score.started).total_seconds() * 1000
         return DailyUsage(
             started=score.started,
-            elapsed_ms=score.elapsed_ms,
+            elapsed_ms=elapsed_ms,
             input_tokens=self.inputs if complete else None,
             cached_input_tokens=self.cached if complete and self.inputs is not None else None,
             output_tokens=self.outputs if complete else None,
@@ -177,7 +194,7 @@ def read_daily(directory: Path) -> DailyReport:
         if (item := describe_daily_task(task)) is None:
             continue
         report.items.append(item)
-        tokens[task.request_id] = DailyTokens.for_runs(task.state.dispatch_runs)
+        tokens[task.request_id] = DailyTokens.for_task(task)
     if not tokens:
         return report
     try:

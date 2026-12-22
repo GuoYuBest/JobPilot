@@ -310,7 +310,7 @@ def _read_log(
     directory: Path, task: DevelopmentTask, item: DailyTask
 ) -> tuple[list[MonitorEvent], list[DailyTool], bool]:
     runs = task.state.dispatch_runs
-    tokens = DailyTokens.for_runs(runs)
+    tokens = DailyTokens.for_task(task)
     counts = Counter((run.role, run.agent_call_id) for run in runs)
     phases: dict[_CallKey, RolePhase] = {
         (run.role, run.agent_call_id): run.phase

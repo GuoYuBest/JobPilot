@@ -2,17 +2,25 @@ import { useState, type ReactNode } from 'react'
 import { RefreshCw, Search } from 'lucide-react'
 import { DailyDetail } from './DailyDetail'
 import { DesktopDelivery } from './DesktopDelivery'
-import { readDaily, type DailyTask, type DesktopDelivery as DesktopRecord } from './daily-report'
+import { desktopTaskStatuses, readDaily, type DailyTask, type DesktopDelivery as DesktopRecord, type DesktopTask } from './daily-report'
 import { evidenceLabels } from './evaluation'
 import { stamp } from './EvaluationParts'
 import { readRequestPin } from './request-link'
 import { isTaskKey, taskStatuses } from './task-api'
 import { useTaskRead } from './use-task-read'
 
-type DailyChoice = DailyTask | DesktopRecord
+type DailyChoice = DailyTask | DesktopTask | DesktopRecord
 
 const isWorkbench = (item: DailyChoice): item is DailyTask => 'request_id' in item
-const choiceKey = (item: DailyChoice) => isWorkbench(item) ? item.request_id : `desktop:${item.commit_id}`
+
+function choiceKey(item: DailyChoice) {
+  if (isWorkbench(item)) return item.request_id
+  return 'task_id' in item ? `desktop-task:${item.task_id}` : `desktop:${item.commit_id}`
+}
+
+function desktopTime(item: DesktopTask | DesktopRecord) {
+  return Date.parse('task_id' in item ? item.started_at : item.recorded_at)
+}
 
 // undefined 保留普通搜索，null 表示链接查询无匹配。
 function readSearchRequest(query: string): string | null | undefined {
@@ -32,6 +40,12 @@ function taskLabel(task: DailyChoice) {
   const chars = Array.from(task.summary ?? '开发任务')
   const summary = chars.length > 56 ? chars.slice(0, 56).join('') + '…' : chars.join('')
   if (!isWorkbench(task)) {
+    if ('task_id' in task) {
+      return [
+        stamp(task.started_at), '桌面 Codex', desktopTaskStatuses[task.status],
+        '#' + task.task_id.slice(0, 8), summary,
+      ].join(' · ')
+    }
     return [stamp(task.recorded_at), '桌面 Codex', task.commit_id.slice(0, 8), summary].join(' · ')
   }
   return [
@@ -60,13 +74,22 @@ export function DailyPanel({ heading }: { heading: ReactNode }) {
       : t.request_id === request))
   const registered = (desktop?.items ?? []).filter(item => request === undefined && (!state || state === 'desktop-delivered')
     && (!term || item.commit_id.includes(term) || item.summary.toLowerCase().includes(term)))
-  const choices: DailyChoice[] = [...registered, ...rows]
+  const desktopTasks = (desktop?.tasks ?? []).filter(item => {
+    const status = item.status === 'started' ? 'desktop-started'
+      : item.status === 'completed' ? 'desktop-delivered' : item.status
+    return request === undefined && (!state || status === state)
+      && (!term || item.task_id.includes(term) || item.summary.toLowerCase().includes(term)
+        || item.delivery?.commit_id.includes(term))
+  })
+  const desktopChoices = [...desktopTasks, ...registered].sort((a, b) => desktopTime(b) - desktopTime(a))
+  const choices: DailyChoice[] = [...desktopChoices, ...rows]
   const latestRun = rows[0]?.usage?.started
-  const latestDelivery = registered[0]
-  const newest = latestDelivery && (!latestRun || Date.parse(latestDelivery.recorded_at) >= Date.parse(latestRun))
-    ? latestDelivery : rows[0]
+  const latestDesktop = desktopChoices[0]
+  const newest = latestDesktop && (!latestRun || desktopTime(latestDesktop) >= Date.parse(latestRun))
+    ? latestDesktop : rows[0]
   const task = choices.find(item => choiceKey(item) === selected) ?? newest
-  const empty = items.length || desktop?.items.length ? '没有符合筛选条件的任务' : '暂无可核实的日常开发任务'
+  const empty = items.length || desktop?.items.length || desktop?.tasks?.length
+    ? '没有符合筛选条件的任务' : '暂无可核实的日常开发任务'
   const selectedKey = task ? choiceKey(task) : ''
   const legacy = data?.legacy_missing_dispatch ?? 0
   const otherSkipped = (data?.skipped ?? 0) - legacy
@@ -100,23 +123,24 @@ export function DailyPanel({ heading }: { heading: ReactNode }) {
           <option value="">全部状态</option>
           <option value="confirmed">工作台已核验交付</option>
           <option value="desktop-delivered">桌面交付已登记</option>
+          <option value="desktop-started">桌面已建档，未记录结束</option>
           {Object.entries(taskStatuses).map(([key, label]) =>
             <option value={key} key={key}>{label}</option>)}
         </select>
         <label className="search"><Search size={16} /><input type="search" aria-label="搜索日常开发任务"
-          placeholder="任务摘要、请求编号、提交或监测链接" value={query} onChange={e => setQuery(e.target.value)} /></label>
+          placeholder="任务摘要、任务编号、提交或监测链接" value={query} onChange={e => setQuery(e.target.value)} /></label>
       </div>
     </section>}
     {task && (isWorkbench(task)
       ? <DailyDetail key={task.request_id + '/' + task.revision} task={task} refreshKey={String(refreshIndex)} />
-      : <DesktopDelivery key={selectedKey} receipt={task} />)}
+      : <DesktopDelivery key={selectedKey} record={task} />)}
     {data && !task && <p className="panel swe-blank" role="status">{empty}</p>}
     {hasNotes && <div className="swe-notes daily-notes" role="status">
       {legacy > 0 && <span>另有 {legacy} 份旧版任务快照未记录调用历史，未计入日常任务。</span>}
       {otherSkipped > 0 && <span>另有 {otherSkipped} 份任务快照无法核实，未计入日常任务。</span>}
       {data.log_incomplete && <span>监测日志不完整，部分用量可能缺失。</span>}
-      {desktop?.unavailable && <span>桌面交付记录暂不可读。</span>}
-      {!!desktop?.skipped && <span>另有 {desktop.skipped} 条桌面交付记录无法核实来源。</span>}
+      {desktop?.unavailable && <span>桌面开发记录暂不可读。</span>}
+      {!!desktop?.skipped && <span>另有 {desktop.skipped} 条桌面开发记录无法核实来源。</span>}
     </div>}
   </main>
 }

@@ -27,7 +27,7 @@ from workbench.monitor.backend.monitor_api import create_app
 from workbench.tools.execution_evidence import VerificationEvidence
 from workbench.workflow.chat_request import ChatRequest
 from workbench.workflow.delivery import DeliveryReceipt
-from workbench.workflow.desktop_delivery import DesktopDelivery
+from workbench.workflow.desktop_delivery import DesktopDelivery, DesktopTask
 from workbench.workflow.intent.dispatch import DispatchRun
 from workbench.workflow.intent.execution_report import ExecutionReport
 from workbench.workflow.intent.intent_recognition import IntentDecision
@@ -326,8 +326,8 @@ def test_desktop_deliveries_are_separate_and_optional(
         browser_verified=None,
         review_passed=True,
     )
-    read = Mock(return_value=([delivery], 1))
-    monkeypatch.setattr("workbench.monitor.backend.daily_api.read_desktop_deliveries", read)
+    read = Mock(return_value=([delivery], [], 1))
+    monkeypatch.setattr("workbench.monitor.backend.daily_api.read_desktop_activity", read)
     report = client.get(_PATH).json()
     assert report["desktop"] == {
         "items": [delivery.model_dump(mode="json")],
@@ -341,6 +341,51 @@ def test_desktop_deliveries_are_separate_and_optional(
     assert response.status_code == 200 and "private record" not in response.text
     assert response.json()["desktop"] == {"items": [], "skipped": 0, "unavailable": True}
     assert response.json()["items"] == report["items"]
+
+
+def test_desktop_task_without_delivery_is_visible(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task = DesktopTask(
+        task_id=uuid4().hex,
+        summary="虚构取消任务",
+        status="cancelled",
+        started_at=datetime(2026, 1, 1, tzinfo=UTC),
+        finished_at=datetime(2026, 1, 1, 0, 0, 3, tzinfo=UTC),
+        elapsed_ms=3000,
+        delivery=None,
+    )
+    monkeypatch.setattr(
+        "workbench.monitor.backend.daily_api.read_desktop_activity", lambda: ([], [task], 0)
+    )
+    response = client.get(_PATH)
+    assert response.status_code == 200
+    assert response.json()["desktop"] == {
+        "items": [],
+        "tasks": [task.model_dump(mode="json")],
+        "skipped": 0,
+        "unavailable": False,
+    }
+
+
+def test_cancelled_workbench_task_keeps_elapsed_without_finish_event(
+    client: TestClient, tmp_path: Path
+) -> None:
+    cancelled = _insert(_stopped().model_copy(update={"status": "cancelled", "stop_reason": None}))
+    requested = _insert(_stopped().model_copy(update={"status": "cancel_requested"}))
+    log = tmp_path / "llm.jsonl"
+    log.write_text(
+        "".join(
+            _event("request.started", task)
+            + _event("request.cancelled", task, timestamp="2026-12-17T00:00:03+08:00", elapsed_ms=4)
+            for task in (cancelled, requested)
+        ),
+        encoding="utf-8",
+    )
+    items = {item["request_id"]: item for item in client.get(_PATH).json()["items"]}
+    assert items[cancelled]["usage"]["elapsed_ms"] == 5000
+    assert items[requested]["usage"]["elapsed_ms"] is None
+    assert client.get(f"{_PATH}/{cancelled}").json()["task"] == items[cancelled]
 
 
 def test_plan_issue_shows_only_latest_whitelisted_planning_failure(

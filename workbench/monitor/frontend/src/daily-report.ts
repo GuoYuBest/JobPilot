@@ -31,7 +31,30 @@ export type DesktopDelivery = {
   review_passed: true
 }
 
-type DesktopReport = { items: DesktopDelivery[]; skipped: number; unavailable: boolean }
+export const desktopTaskStatuses = {
+  started: '已建档，未记录结束',
+  completed: '桌面交付已登记',
+  failed: taskStatuses.failed,
+  cancelled: taskStatuses.cancelled,
+  unconfirmed: '结果待核实',
+}
+
+export type DesktopTask = {
+  task_id: string
+  summary: string
+  status: keyof typeof desktopTaskStatuses
+  started_at: string
+  finished_at: string | null
+  elapsed_ms: number | null
+  delivery: DesktopDelivery | null
+}
+
+type DesktopReport = {
+  items: DesktopDelivery[]
+  tasks?: DesktopTask[]
+  skipped: number
+  unavailable: boolean
+}
 
 export type DailyReport = {
   items: DailyTask[]
@@ -41,11 +64,17 @@ export type DailyReport = {
   desktop?: DesktopReport
 }
 
+const isTimestamp = (value: unknown): value is string =>
+  typeof value === 'string' && caseDate(value) && /(Z|[+-]\d\d:\d\d)$/.test(value)
+const isElapsed = (value: unknown): value is number | null =>
+  value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0)
+const isDesktopSummary = (value: unknown): value is string =>
+  validText(value, 240) && !/[\x00-\x1f\x7f]/.test(value)
+
 function isUsage(value: unknown): value is DailyUsage {
   if (!isObject(value) || Object.keys(value).length !== 6) return false
   const { started, elapsed_ms, input_tokens, cached_input_tokens, output_tokens, tool_failures } = value
-  return typeof started === 'string' && caseDate(started) && /(Z|[+-]\d\d:\d\d)$/.test(started)
-    && (elapsed_ms === null || (typeof elapsed_ms === 'number' && Number.isFinite(elapsed_ms) && elapsed_ms >= 0))
+  return isTimestamp(started) && isElapsed(elapsed_ms)
     && (input_tokens === null || count(input_tokens))
     && (cached_input_tokens === null || (count(cached_input_tokens) && input_tokens !== null && cached_input_tokens <= input_tokens))
     && (output_tokens === null || count(output_tokens)) && count(tool_failures)
@@ -68,17 +97,31 @@ function isDesktopDelivery(value: unknown): value is DesktopDelivery {
   const { commit_id, summary, recorded_at, python_tests, frontend_tests, browser_verified, review_passed } = value
   const knownTests = (tests: unknown) => tests === null || (count(tests) && tests > 0)
   return typeof commit_id === 'string' && /^[0-9a-f]{40}$/.test(commit_id)
-    && validText(summary, 240) && !/[\x00-\x1f\x7f]/.test(summary)
-    && typeof recorded_at === 'string' && caseDate(recorded_at) && /(Z|[+-]\d\d:\d\d)$/.test(recorded_at)
+    && isDesktopSummary(summary) && isTimestamp(recorded_at)
     && knownTests(python_tests) && knownTests(frontend_tests)
     && (browser_verified === null || browser_verified === true) && review_passed === true
     && (python_tests !== null || frontend_tests !== null || browser_verified === true)
 }
 
+function isDesktopTask(value: unknown): value is DesktopTask {
+  if (!isObject(value) || Object.keys(value).length !== 7) return false
+  const { task_id, summary, status, started_at, finished_at, elapsed_ms, delivery } = value
+  if (!isTaskKey(task_id) || !isDesktopSummary(summary) || !isTimestamp(started_at)
+    || (elapsed_ms !== null && !count(elapsed_ms))
+    || typeof status !== 'string' || !Object.hasOwn(desktopTaskStatuses, status)) return false
+  if (status === 'started') return finished_at === null && elapsed_ms === null && delivery === null
+  return isTimestamp(finished_at)
+    && (status === 'completed' ? isDesktopDelivery(delivery) && delivery.recorded_at === finished_at : delivery === null)
+}
+
 function isDesktopReport(value: unknown): value is DesktopReport {
-  return isObject(value) && Object.keys(value).length === 3 && count(value.skipped)
-    && typeof value.unavailable === 'boolean' && Array.isArray(value.items) && value.items.every(isDesktopDelivery)
-    && new Set(value.items.map(item => item.commit_id)).size === value.items.length
+  if (!isObject(value) || !count(value.skipped) || typeof value.unavailable !== 'boolean'
+    || !Array.isArray(value.items) || !value.items.every(isDesktopDelivery)
+    || new Set(value.items.map(item => item.commit_id)).size !== value.items.length) return false
+  const hasTasks = Object.hasOwn(value, 'tasks')
+  return Object.keys(value).length === 3 + Number(hasTasks)
+    && (!hasTasks || (Array.isArray(value.tasks) && value.tasks.every(isDesktopTask)
+      && new Set(value.tasks.map(task => task.task_id)).size === value.tasks.length))
 }
 
 export function isDailyReport(data: unknown, status = 200): data is DailyReport {

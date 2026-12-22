@@ -8,6 +8,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 import pytest
@@ -30,9 +31,14 @@ from workbench.workflow.chat_request import ChatRequest
 from workbench.workflow.delivery import DeliveryReceipt
 from workbench.workflow.desktop_delivery import (
     DesktopRegistration,
+    DesktopTaskFinish,
+    DesktopTaskStart,
+    finish_desktop_task,
     main,
+    read_desktop_activity,
     read_desktop_deliveries,
     record_desktop_delivery,
+    start_desktop_task,
 )
 from workbench.workflow.intent.task_state import TaskState
 from workbench.workflow.intent.work_plan import RequirementAnalysis
@@ -274,3 +280,131 @@ def test_damaged_duplicate_cannot_be_replaced(commit: str) -> None:
     with pytest.raises(sqlite3.DatabaseError):
         record_desktop_delivery(request)
     assert read_desktop_deliveries() == ([], 1)
+
+
+def _task_start(task_id: str | None = None) -> DesktopTaskStart:
+    return DesktopTaskStart(task_id=task_id or uuid4().hex, summary="调整加载", real_task=True)
+
+
+def test_desktop_activity_read_leaves_legacy_database_untouched(task_path: Path) -> None:
+    assert read_desktop_activity() == ([], [], 0)
+    assert not task_path.exists()
+    with open_task_store():
+        baseline = task_path.read_bytes()
+        assert read_desktop_activity() == ([], [], 0)
+    assert task_path.read_bytes() == baseline
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled", "unconfirmed"])
+def test_desktop_open_and_non_delivery_end_are_idempotent(
+    commit: str, status: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _task_start()
+    second = _task_start()
+    started, is_new = start_desktop_task(first)
+    assert is_new
+    assert started.started_at and started.finished_at is None and started.elapsed_ms is None
+    assert started.status == "started"
+    assert start_desktop_task(first) == (started, False)
+    separate, _ = start_desktop_task(second)
+    assert read_desktop_activity() == ([], [separate, started], 0)
+
+    end = DesktopTaskFinish.model_validate({"task_id": first.task_id, "status": status})
+    with monkeypatch.context() as guard:
+        guard.setenv("CODEX_THREAD_ID", uuid4().hex)
+        with pytest.raises(TaskConflictError):
+            start_desktop_task(first)
+        with pytest.raises(TaskConflictError):
+            finish_desktop_task(end)
+    with pytest.raises(TaskConflictError):
+        start_desktop_task(
+            DesktopTaskStart(task_id=first.task_id, summary="改变摘要", real_task=True)
+        )
+
+    ended, is_new = finish_desktop_task(end)
+    assert is_new and ended.status == status
+    assert ended.finished_at is not None and ended.elapsed_ms is not None
+    assert ended.started_at == started.started_at
+    assert ended.delivery is None
+    assert finish_desktop_task(end) == (ended, False)
+    assert start_desktop_task(first) == (ended, False)
+    another_status: Literal["failed", "cancelled"] = (
+        "failed" if status == "cancelled" else "cancelled"
+    )
+    with pytest.raises(TaskConflictError):
+        finish_desktop_task(DesktopTaskFinish(task_id=first.task_id, status=another_status))
+    with pytest.raises(TaskConflictError):
+        record_desktop_delivery(_registration(commit, task_id=first.task_id))
+    assert read_desktop_activity() == ([], [separate, ended], 0)
+
+
+def test_success_requires_same_task_and_keeps_only_one_display_record(commit: str) -> None:
+    first = _task_start()
+    second = _task_start()
+    registration = _registration(commit, task_id=first.task_id)
+    with pytest.raises(TaskConflictError):
+        record_desktop_delivery(registration)
+    first_task, _ = start_desktop_task(first)
+    second_task, _ = start_desktop_task(second)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        original, duplicate = executor.map(record_desktop_delivery, (registration, registration))
+    assert {original[1], duplicate[1]} == {True, False}
+    receipt = original[0]
+    with pytest.raises(TaskConflictError):
+        record_desktop_delivery(_registration(commit, task_id=second.task_id))
+    legacy, tasks, skipped = read_desktop_activity()
+    assert (legacy, skipped) == ([], 0)
+    assert tasks[0] == second_task
+    completed = tasks[1]
+    assert completed.delivery == receipt and completed.status == "completed"
+    assert completed.started_at == first_task.started_at
+    assert completed.finished_at == receipt.recorded_at and completed.elapsed_ms is not None
+    assert read_desktop_deliveries() == ([receipt], 0)
+
+
+def test_success_rolls_back_delivery_if_task_update_fails(commit: str) -> None:
+    request = _task_start()
+    task, _ = start_desktop_task(request)
+    with open_task_store() as db:
+        db.execute("""CREATE TRIGGER reject_finish BEFORE UPDATE ON desktop_tasks
+            BEGIN SELECT RAISE(ABORT, 'fixture'); END""")
+    with pytest.raises(sqlite3.IntegrityError):
+        record_desktop_delivery(_registration(commit, task_id=request.task_id))
+    assert read_desktop_activity() == ([], [task], 0)
+    assert read_desktop_deliveries() == ([], 0)
+
+
+def test_bad_task_does_not_hide_valid_legacy_receipt(commit: str) -> None:
+    request = _task_start()
+    start_desktop_task(request)
+    receipt, _ = record_desktop_delivery(_registration(commit, task_id=request.task_id))
+    with open_task_store() as db:
+        db.execute("UPDATE desktop_tasks SET finished_at = 'invalid'")
+    assert read_desktop_activity() == ([receipt], [], 1)
+
+
+def test_cli_starts_and_finishes_with_no_commit_or_user_supplied_usage(
+    commit: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    request = _task_start()
+    monkeypatch.setattr(sys, "argv", ["desktop_delivery", "start"])
+    monkeypatch.setattr(
+        sys, "stdin", io.TextIOWrapper(io.BytesIO(request.model_dump_json().encode("utf-8")))
+    )
+    assert main() == 0
+    response = json.loads(capsys.readouterr().out)
+    assert response["status"] == "recorded" and response["task"]["status"] == "started"
+    assert response["task"]["task_id"] == request.task_id
+    assert "owner" not in response["task"]
+    monkeypatch.setattr(sys, "argv", ["desktop_delivery", "finish"])
+    end = {"task_id": request.task_id, "status": "cancelled"}
+    monkeypatch.setattr(
+        sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(end | {"input_tokens": 123}).encode()))
+    )
+    assert main() == 1
+    assert json.loads(capsys.readouterr().out) == {"status": "rejected"}
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(end).encode())))
+    assert main() == 0
+    response = json.loads(capsys.readouterr().out)
+    assert response["status"] == "recorded" and response["task"]["status"] == "cancelled"
+    assert read_desktop_deliveries() == ([], 0)

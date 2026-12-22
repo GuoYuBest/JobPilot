@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { act } from 'react'
 import { isDailyDetail, type DailyDetailData } from './daily-detail.ts'
 import { mountMonitor } from './monitor-test-page.ts'
-import type { DailyReport, DailyTask } from './daily-report.ts'
+import { isDailyReport, type DailyReport, type DailyTask, type DesktopTask } from './daily-report.ts'
 
 function tableFor(page: Awaited<ReturnType<typeof mountMonitor>>['page'], label: string) {
   const tables = page.all('table').filter(table => table.attributes.get('aria-label') === label)
@@ -309,7 +309,9 @@ test('桌面交付按提交显示登记证据，来源过滤不请求工作台�
   assert.deepEqual(overview.one('tbody').one('tr').all('td').map(cell => cell.textContent),
     ['2', '未记录', '已登记通过', '已登记通过'])
   assert.equal(overview.one('code').attributes.get('title'), receipt.commit_id)
-  assert.doesNotMatch(page.textContent, /查看运行监测|总 Token/)
+  assert.doesNotMatch(page.textContent, /查看运行监测/)
+  assert.deepEqual(tableFor(page, '桌面任务统计').one('tbody').all('td').map(cell => cell.textContent),
+    ['未记录', '未记录', '未记录', '未记录', '未记录'])
 
   const state = page.all('select').find(node => node.attributes.get('aria-label') === '筛选任务状态')
   assert.ok(state)
@@ -336,6 +338,88 @@ test('桌面交付按提交显示登记证据，来源过滤不请求工作台�
   await fire(page.one('button', '刷新任务'))
   assert.deepEqual(reads, ['/api/daily', first, second, '/api/daily'])
   assert.ok(tableFor(page, '桌面交付登记'))
+})
+
+const desktopFailed: DesktopTask = {
+  task_id: 'f'.repeat(32), summary: '桌面校验未通过', status: 'failed',
+  started_at: '2026-01-03T00:00:00Z', finished_at: '2026-01-03T00:02:05Z',
+  elapsed_ms: 125000, delivery: null,
+}
+const desktopStarted: DesktopTask = {
+  ...desktopFailed, task_id: 'd'.repeat(32), summary: '桌面后续开发', status: 'started',
+  started_at: '2026-01-04T00:00:00Z', finished_at: null, elapsed_ms: null,
+}
+const desktopCompleted: DesktopTask = {
+  ...desktopFailed, task_id: 'c'.repeat(32), summary: '桌面修复完成', status: 'completed',
+  delivery: {
+    commit_id: '1'.repeat(40), summary: '桌面修复完成', recorded_at: desktopFailed.finished_at!,
+    python_tests: null, frontend_tests: 42, browser_verified: null, review_passed: true,
+  },
+}
+
+test('桌面任务按编号与状态查询，未结束、失败与已交付都有统计', async t => {
+  const reads: string[] = []
+  const data: DailyReport = {
+    items: [task], skipped: 0, log_incomplete: false,
+    desktop: { tasks: [desktopCompleted, desktopFailed, desktopStarted], items: [], skipped: 0, unavailable: false },
+  }
+  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+    if (!url.startsWith('/api/daily')) return Response.json([])
+    reads.push(url)
+    assert.equal(options.method, 'GET')
+    assert.equal(url, '/api/daily')
+    return Response.json(data)
+  })
+  const { page, browser, fire } = await mountMonitor(t, 'fixture')
+  await act(async () => {
+    browser.location.hash = '#swe-daily'
+    browser.dispatchEvent(new Event('hashchange'))
+  })
+  const picker = page.all('select').find(node => node.attributes.get('aria-label') === '选择开发任务')
+  const state = page.all('select').find(node => node.attributes.get('aria-label') === '筛选任务状态')
+  const search = page.all('input').find(node => node.attributes.get('aria-label') === '搜索日常开发任务')
+  assert.ok(picker && search && state)
+  const stats = () => tableFor(page, '桌面任务统计').one('tbody').all('td').map(cell => cell.textContent)
+  assert.match(page.textContent, /已建档，未记录结束/)
+  assert.deepEqual(stats().filter((_, index) => index !== 1),
+    [desktopStarted.task_id, '未记录', '未记录', '未记录'])
+  assert.equal(page.all('a').some(link => link.textContent === '查看运行监测'), false)
+
+  state.value = 'failed'
+  await fire(state, 'change')
+  search.value = desktopFailed.task_id
+  await fire(search, 'input')
+  assert.deepEqual(picker.all('option').map(option => option.attributes.get('value')), [`desktop-task:${desktopFailed.task_id}`])
+  assert.deepEqual(stats().slice(-2), ['2 分 5 秒', '未记录'])
+  assert.equal(page.all('table').some(table => table.attributes.get('aria-label') === '桌面交付登记'), false)
+
+  state.value = 'desktop-delivered'
+  await fire(state, 'change')
+  search.value = desktopCompleted.delivery!.commit_id
+  await fire(search, 'input')
+  assert.deepEqual(picker.all('option').map(option => option.attributes.get('value')), [`desktop-task:${desktopCompleted.task_id}`])
+  assert.equal(tableFor(page, '桌面交付登记').one('code').attributes.get('title'), desktopCompleted.delivery!.commit_id)
+
+  await fire(page.one('button', '刷新任务'))
+  assert.deepEqual(reads, ['/api/daily', '/api/daily'])
+  assert.equal(stats()[0], desktopCompleted.task_id)
+})
+
+test('桌面任务契约拒绝重复编号、未结束时间冲突和无证据交付', () => {
+  const report = (tasks: unknown[]) => ({
+    items: [], skipped: 0, log_incomplete: false, desktop: { items: [], skipped: 0, unavailable: false, tasks },
+  })
+  assert.equal(isDailyReport(report([desktopStarted, desktopCompleted, desktopFailed, {
+    ...desktopFailed, task_id: 'a'.repeat(32), status: 'cancelled',
+  }])), true)
+  for (const tasks of [
+    [desktopStarted, desktopStarted],
+    [{ ...desktopStarted, elapsed_ms: 0 }],
+    [{ ...desktopStarted, finished_at: desktopFailed.finished_at }],
+    [{ ...desktopFailed, started_at: '2026-01-03T00:00:00' }],
+    [{ ...desktopFailed, status: 'completed' }],
+    [{ ...desktopCompleted, status: 'cancelled' }],
+  ]) assert.equal(isDailyReport(report(tasks)), false)
 })
 
 test('刷新后新增排在前面的任务时仍保留默认选中的详情', async t => {
