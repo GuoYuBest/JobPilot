@@ -242,6 +242,65 @@ def test_proposed_gemma_correction_alone_does_not_create_failure_draft(client: T
     assert detail["auto_draft"] is None
 
 
+@pytest.mark.parametrize("has_terminal_receipt", [True, False])
+def test_draft_prefers_current_stop_over_earlier_tool_failure(
+    client: TestClient, path: Path, has_terminal_receipt: bool
+) -> None:
+    client.headers.update(_HEADERS)
+    cli._capture(None)
+    cli._capture(None, resume=True)
+    earlier = {
+        "status": "routed",
+        "incidents": {
+            "events": [
+                {
+                    "timestamp": "2026-01-01T12:00:00Z",
+                    "level": "WARNING",
+                    "event": "retrieval.skip_search_failed",
+                    "request_id": cli._RID,
+                }
+            ],
+            "gap": False,
+        },
+        "feedback": {
+            "corrections": [],
+            "receipts": [{"phase": "task", "role": "backend_developer", "status": "failed"}],
+        },
+    }
+    terminal = {
+        "phase": "test",
+        "role": "test_engineer",
+        "status": "blocked",
+        "message": "private-unverified-conclusion",
+    }
+    current = {
+        "status": "unavailable",
+        "task_status": "blocked",
+        "incidents": {"events": [], "gap": False},
+        "feedback": {
+            "corrections": [],
+            "receipts": [terminal] if has_terminal_receipt else [],
+        },
+    }
+    with closing(sqlite3.connect(path)) as db, db:
+        for resumed, fields in enumerate((earlier, current)):
+            (raw,) = db.execute("SELECT outcome FROM runs WHERE resume=?", (resumed,)).fetchone()
+            updated = json.dumps(json.loads(raw) | fields)
+            db.execute("UPDATE runs SET outcome=? WHERE resume=?", (updated, resumed))
+    [row] = client.get(_LIST).json()["items"]
+    detail = client.post(_DETAIL, json={"id": row["id"]}).json()
+    draft = detail["auto_draft"]
+    assert detail["request_id"] == cli._RID and detail["status"] == "pending"
+    assert detail["rag_document"] is None and detail["training_json"] is None
+    assert any(event["event"] == "retrieval.skip_search_failed" for event in detail["events"])
+    assert draft["evidence"]["event"] == (
+        "receipt.failed" if has_terminal_receipt else "capture.failure"
+    )
+    assert draft["evidence"]["stage"] == ("test" if has_terminal_receipt else None)
+    assert draft["impact"] == "任务受阻" and draft["root_cause"] == "待核实"
+    assert "private" not in str(draft)
+
+
 def test_old_unverified_source_does_not_create_case(client: TestClient, path: Path) -> None:
     client.headers.update(_HEADERS)
     cli._capture(None)

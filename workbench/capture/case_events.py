@@ -53,6 +53,12 @@ def draft_failure(events: list[Incident], outcome: Row) -> Row | None:
         (event for event in events if event.event == "capture.preflight_unverified"),
         None,
     )
+    if failure is None and _request_failed(outcome):
+        # 已结束请求应先显示本段停止依据。此前的工具异常继续留在事件列表。
+        terminal = _receipts(outcome, terminal_only=True)
+        failure = next(reversed(terminal), None) or next(
+            (event for event in reversed(events) if event.event == "capture.failure"), None
+        )
     if failure is None:
         failure = next(
             (
@@ -159,7 +165,15 @@ def monitor_incident(item: MonitorEvent, prior: MonitorEvent | None = None) -> I
     )
 
 
-def _receipts(outcome: Row) -> list[Incident]:
+def _request_failed(outcome: Row) -> bool:
+    return (
+        outcome["status"] in ("unavailable", "error")
+        or outcome.get("task_status") in ("blocked", "failed")
+        or outcome.get("stop_reason") == "repair_limit"
+    )
+
+
+def _receipts(outcome: Row, *, terminal_only: bool = False) -> list[Incident]:
     events = []
     feedback = outcome.get("feedback")
     if feedback is not None and not isinstance(feedback, dict):
@@ -170,6 +184,8 @@ def _receipts(outcome: Row) -> list[Incident]:
         ):
             raise ValueError("回执类型无效")
         proof = receipt.get("proof") or {}
+        if terminal_only and receipt["status"] not in ("failed", "blocked"):
+            continue
         if (
             receipt["status"] in ("failed", "blocked", "defects")
             or receipt.get("passed") is False
@@ -256,11 +272,7 @@ def collect_events(
                     "preflight",
                 )
             )
-        elif (
-            status in ("unavailable", "error")
-            or outcome.get("task_status") in ("blocked", "failed")
-            or outcome.get("stop_reason") == "repair_limit"
-        ):
+        elif _request_failed(outcome):
             events.append(Incident("capture.failure", "开发请求失败、受阻或服务不可用"))
     for review in reviews:
         item = review.item
