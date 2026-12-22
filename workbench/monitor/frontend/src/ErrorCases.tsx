@@ -34,6 +34,7 @@ function CaseEvents({ row }: { row: CaseSummary }) {
     <h2>{row.title}</h2>
     <p>{origins[row.origin]} · {stageName(row.stage)} · {row.time ? new Date(row.time).toLocaleString('zh-CN') : '时间未知'}
       {row.origin !== 'desktop' && row.request_id && <a href={requestHash(row.request_id)}>查看原请求<ArrowUpRight size={14} /></a>}
+      {data.repair_request_id && <a href={requestHash(data.repair_request_id)}>查看关联修复任务<ArrowUpRight size={14} /></a>}
       {row.origin === 'evaluation' && <a href="#swe">代码评测<ArrowUpRight size={14} /></a>}
     </p>
     {row.round_id && <p>评测轮次 · {row.round_id}</p>}

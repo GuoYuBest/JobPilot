@@ -20,6 +20,8 @@ from .task_store import (
     TaskConflictError,
     TaskSession,
     get_development_task,
+    read_task_snapshot,
+    validate_repair_source,
 )
 
 
@@ -69,6 +71,8 @@ def get_decision_actions(task: DevelopmentTask) -> tuple[DecisionAction, ...]:
     if task.state.needs_intervention and task.state.status == "waiting_confirmation":
         return ("cancel",)
     if task.state.status == "waiting_confirmation" and task.state.breakdown is None:
+        if task.repair_origin is not None:
+            return ("cancel",)
         return ("confirm", "supplement", "cancel")
     if task.state.status in ("waiting_confirmation", "ready"):
         return ("confirm", "cancel")
@@ -112,6 +116,20 @@ def _check_scope(task: DevelopmentTask, *, execute: bool) -> None:
         raise DecisionDeniedError("无法核实当前任务范围")
 
 
+def validate_linked_repair(task: DevelopmentTask) -> None:
+    """确认和实际启动共用同一份关联来源校验。"""
+    origin = task.repair_origin
+    if origin is None:
+        return
+    from .repair_entry import validate_repair_case
+
+    source = read_task_snapshot(origin.request_id)
+    if source is None:
+        raise TaskConflictError("关联修复的原任务不存在")
+    validate_repair_source(source, origin)
+    validate_repair_case(origin)
+
+
 def apply_task_decision(task: DevelopmentTask, decision: TaskDecision) -> TaskSession:
     """可信入口只接收本机读出的快照。条件写入成功前不调度任何角色。"""
     started = perf_counter()
@@ -128,6 +146,7 @@ def apply_task_decision(task: DevelopmentTask, decision: TaskDecision) -> TaskSe
     if decision.action == "confirm":
         check_resume_config(task, settings, execute=execute)
         _check_scope(task, execute=execute)
+        validate_linked_repair(task)
     session = TaskSession(task)
     with request_context(task.request_id):
         configure_llm_logging(settings.logging)

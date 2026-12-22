@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
 from typing import Literal, Self
+from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import (
     AwareDatetime,
@@ -22,6 +23,8 @@ from pydantic import (
     model_validator,
 )
 
+from workbench.agents import ROLE_REGISTRY, Role
+from workbench.workflow.intent.intent_recognition import IntentDecision, Target
 from workbench.workflow.intent.task_state import TaskCancelledError, TaskPersistenceError, TaskState
 
 from .chat_request import ChatMessage, ChatRequest
@@ -43,6 +46,24 @@ class MissingDispatchHistoryError(ValueError):
 
 
 type DecisionAction = Literal["confirm", "supplement", "cancel"]
+
+_REPAIR_SUMMARY = "修复工作台前端开工签收能力缺口"
+
+
+class RepairOrigin(BaseModel):
+    """关联任务固定绑定已经核实的案例及原开发任务版本。"""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid", hide_input_in_errors=True)
+    request_id: str = Field(pattern=f"^{TASK_ID_PATTERN}$")
+    revision: int = Field(ge=1, le=2**53 - 1)
+    case_id: str = Field(pattern=f"^{TASK_ID_PATTERN}$")
+    case_version: str = Field(pattern=r"^[0-9a-f]{64}$")
+    scope: Literal["frontend_preflight"]
+
+
+def _repair_target() -> Target:
+    role = Role.BACKEND_DEVELOPER
+    return Target(role=role.value, capability=ROLE_REGISTRY[role].capability, optional=False)
 
 
 class DecisionRecord(BaseModel):
@@ -72,6 +93,7 @@ class DevelopmentTask(BaseModel):
     timeline: tuple[DecisionRecord, ...] = ()
     state: TaskState = Field(default_factory=lambda: TaskState(dispatch_runs=()))
     delivery: DeliveryReceipt | None = None
+    repair_origin: RepairOrigin | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("schema_version")
     @classmethod
@@ -96,6 +118,22 @@ class DevelopmentTask(BaseModel):
             or tuple(sorted(self.delivery.checked_ids)) != tuple(sorted(self.state.completed_ids))
         ):
             raise ValueError("交付确认与任务版本、计划或回执不符")
+        return self
+
+    @model_validator(mode="after")
+    def validate_repair_origin(self) -> Self:
+        origin = self.repair_origin
+        if origin is not None and (
+            self.request_id != repair_task_id(origin.request_id)
+            or self.request_id == origin.request_id
+            or self.source != "manual"
+            or self.is_evaluation
+            or self.request.history
+            or self.request.session_id is not None
+            or not self.state.decision
+            or self.state.decision.targets != [_repair_target()]
+        ):
+            raise ValueError("关联修复范围、来源或角色无效")
         return self
 
 
@@ -203,6 +241,79 @@ def read_task_snapshot(request_id: str) -> DevelopmentTask | None:
     return _decode_task(request_id, *row) if row else None
 
 
+def repair_task_id(request_id: str) -> str:
+    """同一原任务始终指向同一关联编号。"""
+    _check_request_id(request_id)
+    return uuid5(NAMESPACE_URL, f"jobpilot.local/workbench/repair/{request_id}").hex
+
+
+def read_repair_task(request_id: str) -> DevelopmentTask | None:
+    task = read_task_snapshot(repair_task_id(request_id))
+    if task is not None and (not task.repair_origin or task.repair_origin.request_id != request_id):
+        raise ValueError("关联修复编号与来源不符")
+    return task
+
+
+def validate_repair_source(task: DevelopmentTask, origin: RepairOrigin) -> None:
+    """复核原任务版本，限定到宿主确认的前端开工签收缺口。"""
+    state = task.state
+    plan = state.breakdown
+    if (
+        task.request_id != origin.request_id
+        or task.revision != origin.revision
+        or task.source not in ("manual", "chat")
+        or task.is_evaluation
+        or task.repair_origin is not None
+        or state.status != "blocked"
+        or state.stop_reason != "preflight_unsupported"
+        or not plan
+        or not any(
+            plan.tasks[number - 1].role is Role.FRONTEND_DEVELOPER
+            and state.requires_preflight(number)
+            for number in plan.developer_ids[len(state.reports) :]
+        )
+    ):
+        raise TaskConflictError("原任务版本、状态或待签收的前端开发项不符")
+
+
+def reserve_repair_task(origin: RepairOrigin, text: str) -> tuple[DevelopmentTask, bool]:
+    """在同一事务中复核来源并保留唯一待定稿任务。"""
+    from workbench.models.codex_workspace import CHILD_MARKER
+
+    if CHILD_MARKER in os.environ:
+        raise TaskConflictError("子角色不能创建关联修复任务")
+    if not text.strip():
+        raise ValueError("修复范围不能为空")
+    request_id = repair_task_id(origin.request_id)
+    with lock_task_store() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        source = _fetch_task(db, origin.request_id)
+        if source is None:
+            raise TaskConflictError("原任务不存在")
+        validate_repair_source(_decode_task(origin.request_id, *source), origin)
+        if row := _fetch_task(db, request_id):
+            existing = _decode_task(request_id, *row)
+            if existing.repair_origin != origin:
+                raise TaskConflictError("原任务已有不同来源版本的关联修复任务")
+            return existing, False
+        session = TaskSession(
+            DevelopmentTask(
+                request_id=request_id,
+                request=ChatRequest(text=text),
+                source="manual",
+                repair_origin=origin,
+                state=TaskState(
+                    dispatch_runs=(),
+                    decision=IntentDecision(
+                        intent="execution", summary=_REPAIR_SUMMARY, targets=[_repair_target()]
+                    ),
+                ),
+            )
+        )
+        session.save()
+        return session.task, True
+
+
 def read_task_snapshots() -> Iterator[DevelopmentTask | None]:
     """按创建倒序只读全量快照。坏行逐条返回 None，数据库故障仍向上报告。"""
     for snapshot in read_classified_task_snapshots():
@@ -258,8 +369,8 @@ def _decode_task(request_id: str, revision: int, snapshot: str, digest: bytes) -
             continue
         fields = record.model_fields_set
         if record is task:
-            # 旧快照可以缺少格式标记和来源。未知来源不获得手动恢复资格。
-            fields = fields | {"schema_version", "source"}
+            # 旧快照可以缺少格式标记和来源。普通任务没有关联修复元数据。
+            fields = fields | {"schema_version", "source", "repair_origin"}
         if fields != type(record).model_fields.keys():
             raise ValueError("开发任务快照字段不完整")
     if "history" not in task.request.model_fields_set:
@@ -446,6 +557,7 @@ class TaskSession:
             timeline=(*self.task.timeline, record) if record else self.task.timeline,
             state=state,
             delivery=delivery,
+            repair_origin=self.task.repair_origin,
         )
         snapshot = updated.model_dump_json(by_alias=True)
         # model_copy 不校验更新字段。写入前使用与重启读取完全相同的契约。

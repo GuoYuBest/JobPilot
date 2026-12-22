@@ -41,6 +41,7 @@ _MESSAGES = {
     "request.cancelled": "已取消后续步骤，保留已有结果",
     "request.workflow": "开发流程进度更新",
     "request.blocked": "开发入口或自动分派未启用，或调用被递归保护拦截",
+    "request.repair.blocked": "关联修复的原任务或案例无法再次核实，未启动角色",
     "request.tracking.failed": "请求编号或开发日志无法核对，已停止分派",
     "request.summary.failed": "请求摘要保存失败",
     "request.failed": "开发入口处理失败",

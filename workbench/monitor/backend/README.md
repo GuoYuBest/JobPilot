@@ -40,6 +40,8 @@
 
 工作台失败草稿可附只读 `repair_assessment`。`business_defect` 表示当前配对的独测或审查回执确认缺陷，且原任务已达到返修上限。`workbench_blocker` 依据宿主明确记录的签收能力冲突。`evidence_pending` 表示还需核实，包含原任务结果未知的情况。该字段仅说明处理方向，不创建或续跑任务，也不改变审核、资料取用及训练资格。
 
+当前工作台案例详情可附 `repair_request_id`，仅展示由[可信入口](../../workflow/README.md#建立关联修复任务)已经登记并与同一原请求、案例编号匹配的关联任务。关联任务的详情可附 `repair_source_request_id` 返回原请求。页面只读取和定位已有记录，仍通过原任务决策接口完成只读定稿和当前版本的执行授权。
+
 [历史汇总](case_history.py)复用 iter_history、MonitorEvent、read_swe_history 和 read_issue_history，按原请求合并，缺失请求时分开保留各轮次、题号与执行组，匿名日志按事件分列。来源不全时返回 incomplete，单次请求最多展示 512 条监测及评测事件，超限提示缺口。日志 l- 和评测 e- 编号仅供查询，时间或原请求可能为空。只读投影不加入样本、复盘或 RAG，不复制评测原文。LangChain Core 1.9.5 的回调不覆盖离线归档和宿主错误，沿用现有 Pydantic 校验和标准库计数，不新增模型调用。
 
 POST `/api/cases/review` 限 32 KiB，按[严格契约](../../capture/cases.py)提交 id、version 与 save、approve 或 dismiss。保存覆盖此前核验，独立核验后可取用，忽略或撤销须说明理由。不存在或过期返回 404，版本或状态冲突 409，证据或操作不合规 422，读写异常 503。结果不明先刷新核对。页面不可新建来源、指定日志、写入索引或发起训练。[联测](../../../tests/test_error_cases.py)核对隔离、并发版本及撤销。

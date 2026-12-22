@@ -73,7 +73,7 @@ test('校验新来源、编号前缀和轮次，拒绝将评测和日志记录�
     for (const bad of [
       { samples: detail.samples }, { draft }, { reviewer: '乙' }, { verification: '证据' },
       { training_json: '{}' }, { rag_document: '资料' }, { round_id: 'another-round' },
-      { auto_draft: autoDraft }, { repair_assessment: 'evidence_pending' },
+      { auto_draft: autoDraft }, { repair_assessment: 'evidence_pending' }, { repair_request_id: '9'.repeat(32) },
     ]) {
       data = { ...record, ...bad }
       await assert.rejects(loadCase(sample, signal), /刷新/)
@@ -103,6 +103,14 @@ test('案例仅请求列表和详情，保留已有记录的版本、来源和�
   for (const repair_assessment of ['evidence_pending', 'business_defect', 'workbench_blocker']) {
     data = { ...detail, auto_draft: autoDraft, repair_assessment }
     assert.deepEqual(await loadCase(row, signal), data)
+  }
+  const original = { ...row, request_id: '1'.repeat(32) }
+  const linkedDetail = { ...detail, ...original, repair_request_id: '9'.repeat(32) }
+  data = linkedDetail
+  assert.deepEqual(await loadCase(original, signal), data)
+  for (const repair_request_id of [original.request_id, '#request=' + linkedDetail.repair_request_id, null]) {
+    data = { ...linkedDetail, repair_request_id }
+    await assert.rejects(loadCase(original, signal), /刷新/)
   }
   for (const bad of [
     { ...detail, auto_draft: autoDraft, repair_assessment: 'unexpected' },
@@ -144,22 +152,26 @@ test('案例仅请求列表和详情，保留已有记录的版本、来源和�
 test('自动草稿展示脱敏现象及证据缺口，浏览不提交审核', async t => {
   const paths: string[] = []
   const stage = 'preflight_admission'
+  const original = { ...row, request_id: '1'.repeat(32) }
+  const repairId = '9'.repeat(32)
   t.mock.method(globalThis, 'fetch', async (path: string) => {
     paths.push(path)
-    if (path === '/api/cases') return Response.json({ invalid: 0, items: [row] })
+    if (path === '/api/cases') return Response.json({ invalid: 0, items: [original] })
     if (path === '/api/cases/detail') return Response.json({
-      ...detail, events: [{ ...detail.events[0], stage }],
+      ...detail, ...original, events: [{ ...detail.events[0], stage }],
       auto_draft: { ...autoDraft, evidence: { ...autoDraft.evidence, stage } },
-      repair_assessment: 'workbench_blocker',
+      repair_assessment: 'workbench_blocker', repair_request_id: repairId,
     })
     return Response.json([])
   })
   const { main, selectCase } = await open(t)
-  await selectCase(row)
+  await selectCase(original)
   const article = main().one('article')
   assert.match(article.textContent, /自动复盘草稿 · 待核验.*失败阶段开工前核验.*仅确认执行异常.*mock\.error.*任务受阻.*根因待核实修正待核实复验待核实/s)
   assert.match(article.textContent, /已存证据可能缺少部分过程/)
   assert.match(article.textContent, /处理方向工作台开工签收能力不足/)
+  assert.equal(article.one('a', '查看关联修复任务').attributes.get('href'), '#request=' + repairId)
+  assert.equal(article.one('a', '查看原请求').attributes.get('href'), '#request=' + original.request_id)
   assert.equal(article.all('form').length, 0)
   assert.ok(!paths.includes('/api/cases/review'))
 })

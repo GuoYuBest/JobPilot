@@ -247,6 +247,13 @@ test('仅命中角色但无执行权限时不生成 Agent，入口拦截时不�
     disabled.steps.map((s) => s.kind),
     ['request', 'result'],
   )
+  const [repairBlocked] = buildTraces([
+    row('request.resumed', 0),
+    row('request.repair.blocked', 1),
+    row('request.finished', 2, { status: 'unavailable' }),
+  ])
+  assert.equal(repairBlocked.state, 'blocked')
+  assert.deepEqual(repairBlocked.calledRoles, [])
 })
 
 test('多角色中断时按开始处理的顺序去重，排除仅创建、复用及仅有工具记录的角色', () => {

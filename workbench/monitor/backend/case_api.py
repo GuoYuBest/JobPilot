@@ -1,6 +1,7 @@
 """本机开发错误复盘。浏览器不能创建来源、指定路径或更改采集。"""
 
 import logging
+import re
 import sqlite3
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from starlette.concurrency import run_in_threadpool
 from workbench.capture.candidate_review import ReviewConflictError
 from workbench.capture.candidates import CandidateNotFoundError, InvalidReviewError
 from workbench.capture.cases import CaseAction, process_case
+from workbench.workflow.task_store import TASK_ID_PATTERN, read_repair_task
 
 from .case_history import read_history
 from .json_body import read_json_body
@@ -28,6 +30,29 @@ class _Lookup(BaseModel):
     id: str = Field(pattern=r"^(?:[el]-)?[a-f0-9]{32}$")
 
 
+def _linked_repair_id(detail: dict[str, object]) -> str | None:
+    request_id = detail.get("request_id")
+    if (
+        detail.get("origin") != "workbench"
+        or not isinstance(request_id, str)
+        or not re.fullmatch(TASK_ID_PATTERN, request_id)
+    ):
+        return None
+    try:
+        task = read_repair_task(request_id)
+    except (ValueError, OSError, sqlite3.Error) as error:
+        _logger.warning("关联修复任务无法读取 | type=%s", type(error).__name__)
+        return None
+    if (
+        task is not None
+        and (origin := task.repair_origin) is not None
+        and origin.request_id == request_id
+        and origin.case_id == detail.get("id")
+    ):
+        return task.request_id
+    return None
+
+
 def _respond(
     directory: Path | None, reports: Path, body: _Lookup | CaseAction | None = None
 ) -> JSONResponse:
@@ -36,7 +61,10 @@ def _respond(
     try:
         if isinstance(body, CaseAction):
             return JSONResponse(process_case(body))
-        return JSONResponse(read_history(directory, body.id if body else None, reports=reports))
+        data = read_history(directory, body.id if body else None, reports=reports)
+        if body is not None and (repair_id := _linked_repair_id(data)) is not None:
+            data = {**data, "repair_request_id": repair_id}
+        return JSONResponse(data)
     except CandidateNotFoundError:
         raise HTTPException(404, "案例不存在或已过期。") from None
     except ReviewConflictError:

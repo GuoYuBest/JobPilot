@@ -117,7 +117,8 @@ function RequestView({ trace, traces, workflow, task, connected, pin, children }
     ?? flow.stages.find(s => s.kind === 'intent')
     ?? flow.steps[0]
   const failure = trace.events.find(e => [
-    'agent.plan.failed', 'request.tracking.failed', 'request.failed', 'request.blocked', 'router.failed',
+    'agent.plan.failed', 'request.tracking.failed', 'request.failed', 'request.blocked',
+    'request.repair.blocked', 'router.failed',
   ].includes(e.event))
   function showLogs(filter: LogFilter) {
     setFilters(filter)

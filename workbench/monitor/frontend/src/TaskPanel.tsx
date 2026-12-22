@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ClipboardList, RefreshCw } from 'lucide-react'
 import { roleList } from './labels'
+import { requestHash } from './request-link'
 import { TaskGuidance } from './TaskGuidance'
 import {
   actionNames,
@@ -267,6 +268,9 @@ export function TaskPanel({ id, connection, pin, trace, children, snapshot }: Pr
       )}
       {task && (
         <>
+          {task.repair_source_request_id && (
+            <p className="task-text"><a href={requestHash(task.repair_source_request_id)}>查看修复来源任务</a></p>
+          )}
           {!trace && task.summary && (
             <div className="task-text"><strong>请求摘要</strong>{'\n'}{task.summary}</div>
           )}

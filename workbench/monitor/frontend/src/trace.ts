@@ -152,7 +152,7 @@ function updateStage(step: Step, row: LogEvent, trace: Trace) {
     else if (step.state !== 'failed' && step.state !== 'blocked') step.state = 'unknown'
   } else if (
     /^intent\.(unsupported|clarify|blocked|unavailable)$/.test(row.event) ||
-    row.event === 'request.blocked'
+    row.event === 'request.blocked' || row.event === 'request.repair.blocked'
   ) {
     step.state = 'blocked'
   } else if (

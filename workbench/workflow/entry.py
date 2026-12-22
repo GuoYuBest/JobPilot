@@ -61,6 +61,7 @@ from .task_decisions import (
     TaskDecision,
     apply_task_decision,
     check_resume_config,
+    validate_linked_repair,
 )
 from .task_store import (
     DevelopmentTask,
@@ -201,6 +202,13 @@ def _dispatch_request(
             status="unavailable",
             message="无法记录本次执行，未调用模型。请检查开发日志目录和 INFO 等级。",
         )
+    if session and session.task.repair_origin:
+        try:
+            validate_linked_repair(session.task)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError, LookupError, TypeError):
+            message = "关联修复的原任务或案例无法再次核实，未启动角色。"
+            log_event("request.repair.blocked", message, level=logging.WARNING)
+            return RouteResult(status="unavailable", message=message)
     service = _get_service(settings)
     if chat and store:
         messages = load_chat_history(

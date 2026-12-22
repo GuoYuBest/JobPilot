@@ -56,6 +56,7 @@ export type DefectBatch = {
 }
 export type TaskView = {
   request_id: string
+  repair_source_request_id?: string
   summary: string | null
   receipts: TaskReceipt[]
   dispatch: DispatchPlan | null
@@ -164,6 +165,8 @@ function isTaskView(value: unknown, id: string): value is TaskView {
   if (!isObject(value) || value.request_id !== id) return false
   const { revision, status, phase, actions, tasks, timeline, question, completed_ids, task_id } = value
   if (
+    (value.repair_source_request_id !== undefined &&
+      (!isTaskKey(value.repair_source_request_id) || value.repair_source_request_id === id)) ||
     !isTaskId(revision) ||
     typeof status !== 'string' ||
     !Object.hasOwn(taskStatuses, status) ||

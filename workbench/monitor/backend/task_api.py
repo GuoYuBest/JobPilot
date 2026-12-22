@@ -140,6 +140,9 @@ class TaskView(BaseModel):
     actions: tuple[DecisionAction, ...]
     requires_execution_authorization: bool
     decision_token: str | None
+    repair_source_request_id: str | None = Field(
+        default=None, pattern=rf"^{TASK_ID_PATTERN}$", exclude_if=lambda value: value is None
+    )
 
 
 def public_dispatch_run(run: DispatchRun) -> DispatchRun:
@@ -263,6 +266,9 @@ def create_task_router() -> APIRouter:
                 actions=actions,
                 requires_execution_authorization="confirm" in actions and bool(state.breakdown),
                 decision_token=sign(request, task) if actions else None,
+                repair_source_request_id=task.repair_origin.request_id
+                if task.repair_origin
+                else None,
             )
 
     @router.post("/{request_id}/decisions")

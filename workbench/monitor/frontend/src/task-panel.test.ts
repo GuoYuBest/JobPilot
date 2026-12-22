@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { act } from 'react'
 import { mountMonitor } from './monitor-test-page.ts'
-import type { TaskView } from './task-api.ts'
+import { readTask, type TaskView } from './task-api.ts'
 import { blockedReview, id, measuredHistory, other, plan, repairHistory, timestamp, waiting } from './task-fixtures.ts'
 import type { Workflow } from './workflow.ts'
 
@@ -126,6 +126,29 @@ test('等待澄清时展示问题和选项，补充保存后刷新只恢复原�
   assert.match(panel().one('ol').textContent, /第 2 版补充说明/)
   assert.equal(panel().one('textarea').value, '')
   assert.equal(button('确认并继续').attributes.has('disabled'), false)
+})
+
+test('已创建的关联修复显示来源且首次确认只请求规划', async t => {
+  const ready: TaskView = { ...waiting, revision: 1, status: 'ready', question: null,
+    summary: '修复工作台前端开工签收能力缺口', repair_source_request_id: other, actions: ['confirm', 'cancel'] }
+  const { api, panel, fire, button, posts } = await openTask(t, ready)
+  assert.equal(panel().one('a', '查看修复来源任务').attributes.get('href'), '#request=' + other)
+  assert.equal(posts.length, 0)
+  assert.equal(panel().all('input').length, 0)
+  api.reply = async () => accepted(2)
+  await fire(button('确认并继续'))
+  assert.deepEqual(posts.map(post => post.body), [{ action: 'confirm', expected_revision: 1, authorize_execution: false }])
+})
+
+test('任务详情接受旧数据并拒绝自身或非完整编号作为修复来源', async t => {
+  let data: unknown = waiting
+  t.mock.method(globalThis, 'fetch', async () => Response.json(data))
+  const signal = new AbortController().signal
+  assert.deepEqual(await readTask(id, signal), waiting)
+  for (const repair_source_request_id of [id, '#request=' + other, null]) {
+    data = { ...waiting, repair_source_request_id }
+    await assert.rejects(readTask(id, signal))
+  }
 })
 
 test('已保存答复只能确认只读规划，连续点击和 202 后的同版本都不能再次确认', async (t) => {
