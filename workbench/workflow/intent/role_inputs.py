@@ -129,8 +129,21 @@ class IndependentTestInput(TaskInput):
 
 class _TestEvidence(_Input):
     id: PositiveInt
-    verified_targets: tuple[str, ...]
-    tests_passed: PositiveInt
+    verified_targets: tuple[str, ...] = ()
+    tests_passed: PositiveInt | None = None
+    frontend_passed: bool | None = None
+
+    @model_validator(mode="after")
+    def check_evidence(self) -> Self:
+        has_python = not self.model_fields_set.isdisjoint(("verified_targets", "tests_passed"))
+        has_frontend = "frontend_passed" in self.model_fields_set
+        if (
+            (has_python and not (self.verified_targets and self.tests_passed))
+            or (has_frontend and self.frontend_passed is not True)
+            or not (has_python or has_frontend)
+        ):
+            raise ValueError("审查交接至少需要一种已签收的独立测试凭据")
+        return self
 
 
 class ReviewInput(_Input):

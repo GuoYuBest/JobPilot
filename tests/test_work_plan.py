@@ -313,6 +313,39 @@ def test_only_current_evidence_selects_reading_hints() -> None:
 
 
 @pytest.mark.parametrize(
+    "invalid",
+    [
+        {},
+        {"frontend_passed": False},
+        {"frontend_passed": None},
+        {"frontend_passed": 1},
+        {"verified_targets": ("tests/test_search.py",)},
+        {"tests_passed": 1},
+        {"tests_passed": 1, "frontend_passed": True},
+        {"tests_passed": 1, "verified_targets": ()},
+    ],
+)
+def test_review_rejects_incomplete_tool_evidence(invalid: dict[str, object]) -> None:
+    document, _ = _execution_document(RequirementDocument.model_validate_json(_document()), {})
+    with pytest.raises(ValidationError) as error:
+        ReviewInput.model_validate(
+            {
+                "document": document,
+                "development": [
+                    {
+                        "id": 1,
+                        "title": "筛选",
+                        "acceptance_ref": "document.acceptance",
+                        "role": Role.FRONTEND_DEVELOPER,
+                    }
+                ],
+                "verification": [{"id": 2, **invalid}],
+            }
+        )
+    assert all(item["loc"][0] == "verification" for item in error.value.errors())
+
+
+@pytest.mark.parametrize(
     "suffix",
     [
         "现有文字中提到 实现|src/filter.py|Filter",

@@ -3571,6 +3571,79 @@ def test_chat_uses_one_document_and_ordered_subtasks_under_one_request(
     assert "演示数据已有城市字段" not in logs
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("repaired", [False, True])
+def test_confirmed_frontend_test_evidence_reaches_the_review_prompt(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, mixed: bool, repaired: bool
+) -> None:
+    from workbench.tools.execution_evidence import VerificationEvidence
+
+    settings = get_development_settings().model_copy(update={"standard_tools": True})
+    monkeypatch.setattr("backend.config._development", settings)
+    frontend = {**_BACKEND_TASK, "role": Role.FRONTEND_DEVELOPER, "title": "改进列表展示"}
+    tasks = (_BACKEND_TASK, frontend) if mixed else (frontend,)
+    roles = (
+        (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER) if mixed else (Role.FRONTEND_DEVELOPER,)
+    )
+    python = VerificationEvidence(tests_passed=3, verified_targets=("tests/test_filter.py",))
+    frontend_proof = VerificationEvidence(frontend_passed=True)
+    test = python.model_copy(update={"frontend_passed": True}) if mixed else frontend_proof
+    review = VerificationEvidence(diff_read=True, review_complete=True)
+    repair_replies = [_completed("修正改动"), _PASSED, _AUDIT] if repaired else []
+    repair_proofs = (
+        [python, python if mixed else VerificationEvidence(), review] if repaired else []
+    )
+    _set_replies(
+        cli,
+        _decision("execution", *roles),
+        json.dumps(_DOCUMENT),
+        _development_plan(*tasks),
+        *(_completed("改动完成") for _ in tasks),
+        _PASSED,
+        _defects(1, review=True) if repaired else _AUDIT,
+        *repair_replies,
+    )
+    with (
+        patch("workbench.models.codex_process.run_metered", side_effect=cli),
+        patch(
+            "workbench.tools.execution_evidence._Stage.snapshot",
+            side_effect=[
+                *([python] if mixed else []),
+                frontend_proof,
+                test,
+                review,
+                *repair_proofs,
+            ],
+        ),
+    ):
+        result = run_development("按城市筛选岗位", execute=True, verify_frontend=True)
+
+    assert result.status == "routed", result.message
+    first_review = 4 + len(tasks)
+    permissions = ["read-only"] * 3 + ["workspace-write"] * (len(tasks) + 1) + ["read-only"]
+    if repaired:
+        permissions.extend(("workspace-write", "workspace-write", "read-only"))
+    _assert_permissions(cli, permissions)
+    prompts = [
+        call.kwargs.get("prompt", call.kwargs.get("input")).decode() for call in cli.call_args_list
+    ]
+    expected: dict[str, object] = {"id": len(tasks) + 1}
+    if mixed:
+        expected.update(verified_targets=python.verified_targets, tests_passed=python.tests_passed)
+    expected["frontend_passed"] = True
+    payload = json.dumps([expected], separators=(",", ":"))
+    assert '"verification":' + payload in prompts[first_review]
+    assert "frontend_passed=true 表示" in prompts[first_review]
+    assert all('"frontend_passed"' not in prompt for prompt in prompts[:first_review])
+    if repaired:
+        assert all('"frontend_passed"' not in prompt for prompt in prompts[first_review + 1 :])
+        del expected["frontend_passed"]
+        if mixed:
+            assert '"verification":' + json.dumps([expected], separators=(",", ":")) in prompts[-1]
+        else:
+            assert '"verification"' not in prompts[-1]
+
+
 def test_host_proofs_are_scoped_to_latest_repair_and_current_tests(
     cli: Mock, tmp_path: Path
 ) -> None:
@@ -3638,7 +3711,10 @@ def test_host_proofs_are_scoped_to_latest_repair_and_current_tests(
     assert all("backend/new.py:9-12" in prompts[i] for i in (6, 7))
     assert all("backend/old.py:3-7" not in prompts[i] for i in (6, 7))
     assert "test_private_old" in prompts[4] and "test_private_old" not in prompts[7]
-    assert "test_private_new" in prompts[7] and '"tests_passed":4' in prompts[7]
+    assert (
+        '"verification":[{"id":2,"verified_targets":["tests/test_private_new.py"],"tests_passed":4}]'
+        in prompts[7]
+    )
     assert '"case_ids":[2]' in prompts[5] and "private-bug-0" in prompts[5]
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8765") as client:
         response = client.get(

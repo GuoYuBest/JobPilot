@@ -259,7 +259,11 @@ def _evidence_rules(
             )
             instructions += "。" if exclusive else "，多词合搜，兼读用 inspect_code。"
             if "verification" in fields:
-                instructions += "verification 仅是本轮测试记录。"
+                instructions += (
+                    "verification 是宿主已签收的本轮独测凭据，id 对应独立测试项。"
+                    "frontend_passed=true 表示前端全量测试、类型检查及生产构建均已签收通过。"
+                    "据此核对测试结果，仍须独立核查当前差异及用例覆盖。"
+                )
         if role in DEVELOPERS:
             instructions += (
                 "补丁前核实改动处原文、接口、依赖和用例，勿拼接省略片段。"

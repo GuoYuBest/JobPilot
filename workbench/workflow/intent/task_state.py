@@ -206,19 +206,24 @@ class TaskState(BaseModel):
         return proof.changed_paths if proof else ()
 
     def test_evidence(self) -> list[dict[str, object]]:
-        """只给审查提供本轮独立测试的实际入口与通过数，不传模型判断。"""
+        """只给审查提供当前轮独立测试中宿主已签收的凭据。"""
         records: list[dict[str, object]] = []
         for run in reversed(self.dispatch_runs):
             if run.phase != "test":
                 break
-            if run.proof and run.proof.has_verified:
-                records.append(
-                    {
-                        "id": run.task_id,
-                        "verified_targets": run.proof.verified_targets,
-                        "tests_passed": run.proof.tests_passed,
-                    }
+            proof = run.proof
+            if proof is None or not proof.is_confirmed:
+                continue
+            record: dict[str, object] = {}
+            if proof.has_verified:
+                record.update(
+                    verified_targets=proof.verified_targets,
+                    tests_passed=proof.tests_passed,
                 )
+            if proof.frontend_passed is True:
+                record["frontend_passed"] = True
+            if record:
+                records.append({"id": run.task_id, **record})
         return records[::-1]
 
     def _receipt_steps(
