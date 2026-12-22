@@ -71,6 +71,14 @@ _MYPY = f"{_FILE}:3 [assignment]"
 _REPORT = ExecutionReport.model_validate_json(_completed("完成"))
 
 
+@pytest.fixture(autouse=True)
+def isolate_task_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 模拟协议仍执行宿主取消检查，不能读取桌面的真实任务库。
+    monkeypatch.setattr(
+        "workbench.workflow.task_store._get_task_path", lambda: tmp_path / "tasks.sqlite3"
+    )
+
+
 def _review(
     *calls: tuple[str, Mapping[str, object], str], root: Path | None = None
 ) -> VerificationEvidence:
