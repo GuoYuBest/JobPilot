@@ -16,7 +16,7 @@ from workbench.monitor.backend.json_body import parse_unique_json
 from .candidate_review import Review, ReviewConflictError, _identity, source_version
 from .candidate_sources import _row
 from .candidates import CandidateId, CandidateNotFoundError, InvalidReviewError, _reviews
-from .case_events import Incident, Row, collect_events, draft_failure
+from .case_events import Incident, Row, collect_events, draft_failure, repair_assessment
 from .desktop_source import DesktopError, _Hash, _Input, check_text
 from .sample_store import ReviewSource, SampleStore, open_samples
 
@@ -211,6 +211,11 @@ class _Case:
             if draft.sample_id:
                 training = json.dumps(self.reviews[draft.sample_id].messages(), ensure_ascii=False)
         outcome = _row(self.snapshot.runs[-1].outcome or "")
+        auto_draft = draft_failure(self.events, outcome)
+        if active and row["origin"] == "workbench" and auto_draft is not None:
+            assessment = repair_assessment(outcome)
+            if assessment is not None:
+                row["repair_assessment"] = assessment
         return dict(
             **row,
             revision=meta.get("revision"),
@@ -228,7 +233,7 @@ class _Case:
                 for r in self.reviews.values()
             ],
             draft=draft.model_dump() if draft else None,
-            auto_draft=draft_failure(self.events, outcome),
+            auto_draft=auto_draft,
             reviewer=decision.reviewer if decision else None,
             verification=decision.verification if decision else None,
             rag_document=document,

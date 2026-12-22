@@ -618,6 +618,17 @@ test('宿主开工核验随原任务更新，独测通过仍在测试回执中',
   assert.equal(posts.length, 0)
 })
 
+test('开工签收能力不足时提示停止，未显示独测回执', async (t) => {
+  const view: TaskView = {
+    ...unconfirmed, status: 'blocked', stop_reason: 'preflight_unsupported',
+    actions: [], decision_token: null, completed_ids: [], receipts: [],
+  }
+  const { panel, posts } = await openTask(t, view)
+  assert.match(panel().textContent, /当前角色或工具通道无法签收开工测试/)
+  assert.doesNotMatch(panel().textContent, /独测回执已保留/)
+  assert.equal(posts.length, 0)
+})
+
 test('同一任务退出和重返日志窗口时保留各自的展开状态', async (t) => {
   const { page, panel, pushWorkflow } = await openTask(t, unconfirmed)
   await pushWorkflow({ request_id: id, stages: [] }, true)

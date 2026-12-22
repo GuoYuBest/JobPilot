@@ -221,12 +221,129 @@ def test_host_failure_draft_keeps_original_case_and_does_not_infer_fix(
         all(event[k] == v for k, v in auto["evidence"].items()) for event in detail["events"]
     )
     assert detail["status"] == "pending" and detail["draft"] is None
+    assert detail["repair_assessment"] == "evidence_pending"
     assert detail["training_json"] is None and detail["rag_document"] is None
     _edit(client, row, _APPROVE, 409)
     assert not any(entry.origin in ("case", "repair") for entry in catalog()[0])
     assert cli._call("list", "--state", "approved")["count"] == 0
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("SELECT COUNT(*) FROM case_files").fetchone() == (0,)
+
+
+def test_assessment_reports_confirmed_preflight_blocker_without_changing_case(
+    client: TestClient, path: Path
+) -> None:
+    client.headers.update(_HEADERS)
+    cli._capture(None)
+    [original] = client.get(_LIST).json()["items"]
+    cli._capture(None, resume=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        (raw,) = db.execute("SELECT outcome FROM runs WHERE resume=1").fetchone()
+        outcome = json.loads(raw) | {
+            "status": "unavailable",
+            "task_status": "blocked",
+            "stop_reason": "preflight_unsupported",
+        }
+        db.execute("UPDATE runs SET outcome=? WHERE resume=1", (json.dumps(outcome),))
+    [row] = client.get(_LIST).json()["items"]
+    assert row["id"] == original["id"] and row["request_id"] == cli._RID
+    detail = client.post(_DETAIL, json={"id": row["id"]}).json()
+    assert client.post(_DETAIL, json={"id": row["id"]}).json() == detail
+    assert detail["status"] == "pending" and detail["draft"] is None
+    assert detail["repair_assessment"] == "workbench_blocker"
+    assert detail["auto_draft"]["evidence"]["event"] == "capture.preflight_unsupported"
+    assert detail["auto_draft"]["evidence"]["stage"] == "preflight_admission"
+    assert detail["auto_draft"]["root_cause"] == "待核实"
+    assert detail["training_json"] is None and detail["rag_document"] is None
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute(
+            "SELECT COUNT(*) FROM case_files WHERE review IS NOT NULL"
+        ).fetchone() == (0,)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("test_failure_proof", "business_defect"),
+        ("test_verified_proof", "business_defect"),
+        ("review", "business_defect"),
+        ("unsigned_test", "evidence_pending"),
+        ("unconfirmed", "evidence_pending"),
+        ("unmatched", "evidence_pending"),
+        ("wrong_target", "evidence_pending"),
+        ("missing_evidence", "evidence_pending"),
+        ("later_failure", "evidence_pending"),
+        ("unknown_result", "evidence_pending"),
+        ("invalid_receipt", "evidence_pending"),
+        ("monitor_interrupted", "evidence_pending"),
+        ("completed", None),
+    ],
+)
+def test_assessment_requires_current_paired_defect_finding(
+    client: TestClient, path: Path, case: str, expected: str | None
+) -> None:
+    client.headers.update(_HEADERS)
+    cli._capture(None)
+    call = "d" * 32
+    proof = {
+        "is_confirmed": case != "unconfirmed",
+        "diff_read": True,
+        "review_complete": True,
+        "has_test_failure": case not in ("review", "unsigned_test", "test_verified_proof"),
+        "has_verified": case == "test_verified_proof",
+    }
+    finding: dict[str, Any] = {
+        "call": alias(call),
+        "agent_call_id": call,
+        "task_id": None if case == "review" else 2,
+        "role": "code_reviewer" if case == "review" else "test_engineer",
+        "phase": "review" if case == "review" else "test",
+        "status": "defects",
+        "proof": proof,
+        "review": "defects" if case == "review" else None,
+        "passed": False,
+        "defects": [
+            {
+                "task_id": 2 if case == "wrong_target" else 1,
+                "problem": "模拟缺陷",
+                "evidence": "" if case == "missing_evidence" else "定位到原开发项",
+            }
+        ],
+    }
+    outcome: dict[str, Any] = {
+        "status": "clarify",
+        "task_status": "waiting_confirmation",
+        "stop_reason": "repair_limit",
+        "feedback": {
+            "receipts_matched": case != "unmatched",
+            "receipts": [finding],
+            "corrections": [],
+        },
+    }
+    if case in ("unknown_result", "invalid_receipt", "monitor_interrupted"):
+        outcome.update(status="error", task_status="unconfirmed", stop_reason=case)
+    elif case == "later_failure":
+        later_call = "e" * 32
+        outcome["feedback"]["receipts"].append(
+            finding
+            | {
+                "status": "failed",
+                "agent_call_id": later_call,
+                "call": alias(later_call),
+            }
+        )
+    elif case == "completed":
+        outcome.update(status="routed", task_status="completed", stop_reason=None)
+    with closing(sqlite3.connect(path)) as db, db:
+        (raw,) = db.execute("SELECT outcome FROM runs").fetchone()
+        db.execute("UPDATE runs SET outcome=?", (json.dumps(json.loads(raw) | outcome),))
+    [row] = client.get(_LIST).json()["items"]
+    detail = client.post(_DETAIL, json={"id": row["id"]}).json()
+    assert detail.get("repair_assessment") == expected
+    if expected is None:
+        assert "repair_assessment" not in detail
+    assert detail["auto_draft"]["root_cause"] == "待核实"
+    assert "定位到原开发项" not in str(detail) and "模拟缺陷" not in str(detail)
 
 
 def test_proposed_gemma_correction_alone_does_not_create_failure_draft(client: TestClient) -> None:

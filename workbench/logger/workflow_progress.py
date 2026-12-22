@@ -59,6 +59,7 @@ class Note(StrEnum):
     REVIEWED = "只读审查已返回，未报告阻断问题。"
     REPAIR = "已确认代码缺陷，按原任务修复后重新测试和审查。"
     REPAIR_LIMIT = "三轮修复后仍有代码缺陷，需要人工介入。"
+    PREFLIGHT_UNSUPPORTED = "当前角色或工具通道无法签收开工测试，未启动后续执行角色。"
     PREFLIGHT_UNVERIFIED = "宿主无法核实开工测试早于首个生产补丁，已保留独测回执并停止审查。"
     AWAITING = "等待入口核验实际改动、测试和提交，尚无交付记录。"
 

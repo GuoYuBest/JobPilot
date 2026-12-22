@@ -6,6 +6,7 @@ from typing import Literal
 
 from workbench.logger import is_request_tracked, log_event
 from workbench.logger.workflow_progress import Note
+from workbench.tools.execution_evidence import supports_preflight
 
 from .development_flow import DevelopmentFlow
 from .role_dispatch import RoleDispatch
@@ -69,6 +70,18 @@ def run_plan(
     assert plan is not None
     for number, prior in state.saved_reports():
         collect(number, prior)
+    # 只核对尚未执行的首次开发项，不改变已保存的开发和返修依据。
+    unsupported = tuple(
+        number
+        for number in plan.developer_ids[len(state.reports) :]
+        if state.requires_preflight(number)
+        and not (dispatch.managed_preflight and supports_preflight(plan.tasks[number - 1].role))
+    )
+    if unsupported:
+        dispatch.save(status="blocked", stop_reason="preflight_unsupported")
+        flow.block_preflight()
+        targets = "、".join(f"T{i}" for i in unsupported)
+        return "unavailable", f"{Note.PREFLIGHT_UNSUPPORTED} 涉及开发项 {targets}。"
     while state.phase != "delivery":
         role, step = state.next_assignment()
         number = state.task_id

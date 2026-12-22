@@ -73,7 +73,7 @@ test('校验新来源、编号前缀和轮次，拒绝将评测和日志记录�
     for (const bad of [
       { samples: detail.samples }, { draft }, { reviewer: '乙' }, { verification: '证据' },
       { training_json: '{}' }, { rag_document: '资料' }, { round_id: 'another-round' },
-      { auto_draft: autoDraft },
+      { auto_draft: autoDraft }, { repair_assessment: 'evidence_pending' },
     ]) {
       data = { ...record, ...bad }
       await assert.rejects(loadCase(sample, signal), /刷新/)
@@ -100,6 +100,18 @@ test('案例仅请求列表和详情，保留已有记录的版本、来源和�
   ])
   data = { ...detail, auto_draft: autoDraft }
   assert.deepEqual(await loadCase(row, signal), data)
+  for (const repair_assessment of ['evidence_pending', 'business_defect', 'workbench_blocker']) {
+    data = { ...detail, auto_draft: autoDraft, repair_assessment }
+    assert.deepEqual(await loadCase(row, signal), data)
+  }
+  for (const bad of [
+    { ...detail, auto_draft: autoDraft, repair_assessment: 'unexpected' },
+    { ...detail, repair_assessment: 'evidence_pending' },
+    { ...detail, auto_draft: autoDraft, repair_assessment: null },
+  ]) {
+    data = bad
+    await assert.rejects(loadCase(row, signal), /刷新/)
+  }
   for (const bad of [{ root_cause: '猜测' }, { evidence: { ...autoDraft.evidence, event: 'other' } }]) {
     data = { ...detail, auto_draft: { ...autoDraft, ...bad } }
     await assert.rejects(loadCase(row, signal), /刷新/)
@@ -131,17 +143,23 @@ test('案例仅请求列表和详情，保留已有记录的版本、来源和�
 
 test('自动草稿展示脱敏现象及证据缺口，浏览不提交审核', async t => {
   const paths: string[] = []
+  const stage = 'preflight_admission'
   t.mock.method(globalThis, 'fetch', async (path: string) => {
     paths.push(path)
     if (path === '/api/cases') return Response.json({ invalid: 0, items: [row] })
-    if (path === '/api/cases/detail') return Response.json({ ...detail, auto_draft: autoDraft })
+    if (path === '/api/cases/detail') return Response.json({
+      ...detail, events: [{ ...detail.events[0], stage }],
+      auto_draft: { ...autoDraft, evidence: { ...autoDraft.evidence, stage } },
+      repair_assessment: 'workbench_blocker',
+    })
     return Response.json([])
   })
   const { main, selectCase } = await open(t)
   await selectCase(row)
   const article = main().one('article')
-  assert.match(article.textContent, /自动复盘草稿 · 待核验.*失败阶段.*仅确认执行异常.*mock\.error.*任务受阻.*根因待核实修正待核实复验待核实/s)
+  assert.match(article.textContent, /自动复盘草稿 · 待核验.*失败阶段开工前核验.*仅确认执行异常.*mock\.error.*任务受阻.*根因待核实修正待核实复验待核实/s)
   assert.match(article.textContent, /已存证据可能缺少部分过程/)
+  assert.match(article.textContent, /处理方向工作台开工签收能力不足/)
   assert.equal(article.all('form').length, 0)
   assert.ok(!paths.includes('/api/cases/review'))
 })

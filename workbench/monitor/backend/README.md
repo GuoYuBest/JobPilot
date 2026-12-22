@@ -38,6 +38,8 @@
 
 存在可核实的日常失败时，详情中的 `auto_draft` 基于同一案例已存证据返回待核验草稿。草稿的 `evidence` 通过事件类型、阶段、时间和角色关联同一详情里的证据，列表顺序或外部日志补充不影响定位。`evidence_gap` 提示旧版或截断证据可能不全。草稿不改变案例版本、人工 `draft` 或审核状态，无法用于审核或转换。独立日志和评测没有该字段。
 
+工作台失败草稿可附只读 `repair_assessment`。`business_defect` 表示当前配对的独测或审查回执确认缺陷，且原任务已达到返修上限。`workbench_blocker` 依据宿主明确记录的签收能力冲突。`evidence_pending` 表示还需核实，包含原任务结果未知的情况。该字段仅说明处理方向，不创建或续跑任务，也不改变审核、资料取用及训练资格。
+
 [历史汇总](case_history.py)复用 iter_history、MonitorEvent、read_swe_history 和 read_issue_history，按原请求合并，缺失请求时分开保留各轮次、题号与执行组，匿名日志按事件分列。来源不全时返回 incomplete，单次请求最多展示 512 条监测及评测事件，超限提示缺口。日志 l- 和评测 e- 编号仅供查询，时间或原请求可能为空。只读投影不加入样本、复盘或 RAG，不复制评测原文。LangChain Core 1.9.5 的回调不覆盖离线归档和宿主错误，沿用现有 Pydantic 校验和标准库计数，不新增模型调用。
 
 POST `/api/cases/review` 限 32 KiB，按[严格契约](../../capture/cases.py)提交 id、version 与 save、approve 或 dismiss。保存覆盖此前核验，独立核验后可取用，忽略或撤销须说明理由。不存在或过期返回 404，版本或状态冲突 409，证据或操作不合规 422，读写异常 503。结果不明先刷新核对。页面不可新建来源、指定日志、写入索引或发起训练。[联测](../../../tests/test_error_cases.py)核对隔离、并发版本及撤销。
@@ -279,7 +281,7 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 | `dispatch_runs` | 按保存顺序返回角色 `role`、阶段 `phase`、原编号 `task_id`、实际调用模型 `model`、档位 `effort`、修复时是否升级 `escalated`、输入上下文字符数 `context_chars`、完整命中数 `reused_reads` 和有效搜读数 `eligible_reads`。可选明细见下文。需求文档、拆分和审查的任务编号为 `null`。可空指标未知时为 `null`，没有记录时为 `[]` |
 | `task_id`、`completed_ids`、`repair_rounds` | 下一项编号或 `null`、已完成编号和全任务修复计数。取消和人工确认不消耗修复次数 |
 | `preflight_checks` | 按计划顺序列出需要开工核验的开发项，每项仅含 `task_id` 和 `verified`。仅有可核实的首次开发开工签收时为 `true`。后续调用中断或取消时，仅保留中断前已配对的回执证据。旧计划、未定稿及无核验要求时返回 `[]`。读取不授予执行权限 |
-| `stop_reason` | 正常时为 `null`。运行异常或受阻为 `agent_error`，监测中断为 `monitor_interrupted`，无效回执为 `invalid_receipt`，未取得可核实结果（含调用中）为 `unknown_result`，用尽三轮仍有缺陷为 `repair_limit`，宿主无法核验开工时序为 `preflight_unverified` |
+| `stop_reason` | 正常时为 `null`。运行异常或受阻为 `agent_error`，监测中断为 `monitor_interrupted`，无效回执为 `invalid_receipt`，未取得可核实结果（含调用中）为 `unknown_result`，用尽三轮仍有缺陷为 `repair_limit`。开发前已确定缺少开工签收能力为 `preflight_unsupported`，已经执行后仍无法核验开工时序为 `preflight_unverified` |
 | `timeline` | 按提交顺序保存的人工操作，每项含 `action`、`expected_revision`、`timestamp` 和 `authorized`。操作记录不授予权限 |
 | `actions`、`requires_execution_authorization`、`decision_token` | 当前状态允许的操作、确认时是否需明确授权执行、绑定当前来源及完整快照的令牌。无可用操作时为 `[]`、`false`、`null`。不得因需要授权就默认勾选 |
 

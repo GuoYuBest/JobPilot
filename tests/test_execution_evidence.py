@@ -18,6 +18,7 @@ from test_development import (
     _CASES,
     _DOCUMENT,
     _PASSED,
+    _assert_permissions,
     _completed,
     _decision,
     _defects,
@@ -51,6 +52,7 @@ from workbench.tools.tool_scope import ToolError
 from workbench.workflow.entry import (
     ChatRequest,
     get_development_task,
+    list_development_task_ids,
     resume_development,
     run_development,
 )
@@ -563,8 +565,10 @@ def test_late_preflight_signature_cannot_reorder_the_patch() -> None:
 
 @pytest.mark.parametrize("scenario", ["verified", "missing", "nonstandard", "legacy"])
 def test_host_preflight_gate_keeps_independent_business_receipts(
-    cli: Mock, tmp_path: Path, scenario: str
+    cli: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
+    settings = get_development_settings().model_copy(update={"standard_tools": True})
+    monkeypatch.setattr("backend.config._development", settings)
     marked = scenario != "legacy"
     document = {
         **_DOCUMENT,
@@ -588,9 +592,12 @@ def test_host_preflight_gate_keeps_independent_business_receipts(
         else proof.model_copy(update={"preflight_verified": scenario == "verified"})
     )
     review = VerificationEvidence(diff_read=True, review_complete=True)
-    with patch(
-        "workbench.tools.execution_evidence._Stage.snapshot",
-        side_effect=[development, proof, review],
+    with (
+        patch("workbench.models.codex_process.run_metered", side_effect=cli),
+        patch(
+            "workbench.tools.execution_evidence._Stage.snapshot",
+            side_effect=[development, proof, review],
+        ),
     ):
         result = run_development(ChatRequest(text="按城市筛选岗位"), execute=True)
     assert result.request_id
@@ -615,7 +622,9 @@ def test_host_preflight_gate_keeps_independent_business_receipts(
         "proof" not in run and "standard_tools" not in run for run in detail["dispatch_runs"]
     )
     assert get_development_task(result.request_id) == task
-    prompts = [call.kwargs["input"].decode() for call in cli.call_args_list]
+    prompts = [
+        call.kwargs.get("prompt", call.kwargs.get("input")).decode() for call in cli.call_args_list
+    ]
     assert ('"requires_preflight":true' in prompts[3]) is marked
     assert '"requires_preflight":true' not in prompts[4]
     assert "独测无需取得这些宿主记录" in prompts[4]
@@ -633,9 +642,75 @@ def test_host_preflight_gate_keeps_independent_business_receipts(
         assert "宿主无法核实开工测试" in (tmp_path / "llm.jsonl").read_text(encoding="utf8")
 
 
-def test_task_detail_keeps_signed_preflight_when_test_receipt_is_missing(
-    cli: Mock, tmp_path: Path
+@pytest.mark.parametrize(
+    ("roles", "standard_tools", "saved_plan", "unsupported"),
+    [
+        ((_FRONTEND,), True, False, "T1"),
+        ((_BACKEND,), False, False, "T1"),
+        ((_BACKEND, _FRONTEND), True, False, "T2"),
+        ((_FRONTEND,), True, True, "T1"),
+    ],
+)
+def test_unsupported_preflight_stops_before_any_write_role(
+    cli: Mock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    roles: tuple[Role, ...],
+    standard_tools: bool,
+    saved_plan: bool,
+    unsupported: str,
 ) -> None:
+    settings = get_development_settings().model_copy(update={"standard_tools": standard_tools})
+    monkeypatch.setattr("backend.config._development", settings)
+    document = {
+        **_DOCUMENT,
+        "acceptance": [{**_CASES[0], "requires_preflight": True}, *_CASES[1:]],
+    }
+    _set_replies(
+        cli,
+        _decision("execution", *roles),
+        json.dumps(document),
+        _development_plan(*({**_BACKEND_TASK, "role": role} for role in roles)),
+    )
+    with patch("workbench.models.codex_process.run_metered", side_effect=cli):
+        if saved_plan:
+            with (
+                patch("workbench.workflow.intent.intent_router.run_plan", side_effect=SystemExit),
+                pytest.raises(SystemExit),
+            ):
+                run_development(ChatRequest(text="按城市筛选岗位"), execute=True)
+            (request_id,) = list_development_task_ids()
+            pending = get_development_task(request_id)
+            assert pending and pending.state.status == "ready" and pending.state.breakdown
+            cli.reset_mock()
+            result = resume_development(
+                request_id, expected_revision=pending.revision, execute=True
+            )
+            cli.assert_not_called()
+            assert result.request_id == request_id
+        else:
+            result = run_development(ChatRequest(text="按城市筛选岗位"), execute=True)
+            _assert_permissions(cli, ["read-only"] * 3)
+
+    assert result.status == "unavailable" and result.request_id
+    assert "无法签收开工测试" in result.message and f"开发项 {unsupported}。" in result.message
+    stopped = get_development_task(result.request_id)
+    assert stopped and stopped.state.status == "blocked"
+    assert stopped.state.stop_reason == "preflight_unsupported"
+    assert not stopped.state.reports and stopped.state.repair_rounds == 0
+    assert {run.phase for run in stopped.state.dispatch_runs} <= {"document", "breakdown"}
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8765") as client:
+        detail = client.get(
+            f"/api/tasks/{result.request_id}", headers={"Sec-Fetch-Site": "same-origin"}
+        ).json()
+    assert detail["stop_reason"] == "preflight_unsupported" and detail["actions"] == []
+
+
+def test_task_detail_keeps_signed_preflight_when_test_receipt_is_missing(
+    cli: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_development_settings().model_copy(update={"standard_tools": True})
+    monkeypatch.setattr("backend.config._development", settings)
     document = {
         **_DOCUMENT,
         "acceptance": [{**_CASES[0], "requires_preflight": True}, *_CASES[1:]],
@@ -650,8 +725,11 @@ def test_task_detail_keeps_signed_preflight_when_test_receipt_is_missing(
     )
     proof = VerificationEvidence(tests_passed=1, verified_targets=(_FILE,))
     development = proof.model_copy(update={"preflight_verified": True})
-    with patch(
-        "workbench.tools.execution_evidence._Stage.snapshot", side_effect=[development, proof]
+    with (
+        patch("workbench.models.codex_process.run_metered", side_effect=cli),
+        patch(
+            "workbench.tools.execution_evidence._Stage.snapshot", side_effect=[development, proof]
+        ),
     ):
         result = run_development(ChatRequest(text="按城市筛选岗位"), execute=True)
     assert result.request_id and result.status == "error"

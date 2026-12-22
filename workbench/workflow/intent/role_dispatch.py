@@ -120,6 +120,7 @@ class RoleDispatch:
     prepare_only: bool
     planning_execution_authorized: bool = False
     verify_frontend: bool = False
+    managed_preflight: bool = False
     state: TaskState = field(init=False)
     optional: frozenset[Role] = field(init=False)
     has_started_execution: bool = field(init=False)

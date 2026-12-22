@@ -5,6 +5,11 @@ import { isId as isRoundId } from './swe-report.ts'
 import { isObject } from './workflow.ts'
 
 const caseStates = ['pending', 'observing', 'review', 'ready', 'dismissed'] as const
+export const repairAssessments = {
+  evidence_pending: '还需核实原任务的改动和回执。',
+  business_defect: '已确认代码缺陷。原任务已达返修上限，需人工处理。',
+  workbench_blocker: '工作台开工签收能力不足。需先核查并修正工作台。',
+} as const
 export type CaseSummary = {
   id: string; version: string; request_id: string | null; round_id?: string
   origin: 'workbench' | 'desktop' | 'evaluation' | 'monitor'
@@ -36,6 +41,7 @@ export type CaseDetail = CaseSummary & {
   samples: CaseSample[]; draft: CaseDraft | null; reviewer: string | null; verification: string | null
   rag_document: string | null; training_json: string | null
   auto_draft?: FailureDraft | null
+  repair_assessment?: keyof typeof repairAssessments
 }
 type CaseList = { items: CaseSummary[]; invalid: number; incomplete?: boolean }
 const text = (v: unknown) => typeof v === 'string' && !!v.trim()
@@ -95,12 +101,15 @@ function isFailureDraft(v: unknown, events: CaseEvent[]): v is FailureDraft {
 
 function isDetail(v: unknown, row: CaseSummary): v is CaseDetail {
   if (!isObject(v)) return false
-  const { build, revision, outcome, events, samples, draft, reviewer, verification, rag_document, training_json, auto_draft } = v
+  const { build, revision, outcome, events, samples, draft, reviewer, verification,
+    rag_document, training_json, auto_draft, repair_assessment } = v
   if (!isSummary(v) || v.id !== row.id || v.request_id !== row.request_id || v.origin !== row.origin || v.round_id !== row.round_id
     || !nullable(build) || !nullable(revision) || !text(outcome)
     || !Array.isArray(events) || events.length !== v.event_count || !events.every(isEvent)
     || !Array.isArray(samples) || !samples.every(isSample) || new Set(samples.map(s => s.id)).size !== samples.length
     || !(draft === null || isDraft(draft))) return false
+  if (repair_assessment !== undefined && (v.origin !== 'workbench' || auto_draft == null
+    || typeof repair_assessment !== 'string' || !Object.hasOwn(repairAssessments, repair_assessment))) return false
   if (v.id.startsWith('l-') || v.id.startsWith('e-')) {
     return !samples.length && draft === null && reviewer === null && verification === null
       && rag_document === null && training_json === null

@@ -344,6 +344,11 @@ class _Review:
         return False
 
 
+def supports_preflight(role: Role) -> bool:
+    """标准工具通道目前只给后端开发签收开工用例。"""
+    return role == Role.BACKEND_DEVELOPER
+
+
 class _Turn:
     """每个已绑定的会话只由 App Server 收包循环顺序写入。"""
 
@@ -367,7 +372,7 @@ class _Turn:
         self.is_confirmed = True
         self.has_test_failure = False
         self.preflight_verified = False
-        self._preflight_open = preflight and role == Role.BACKEND_DEVELOPER
+        self._preflight_open = preflight and supports_preflight(role)
         self._preflight_receipts: set[str] = set()
 
     def _mark_unknown(self) -> None:

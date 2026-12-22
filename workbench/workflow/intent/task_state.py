@@ -86,6 +86,7 @@ type StopReason = Literal[
     "invalid_receipt",
     "unknown_result",
     "repair_limit",
+    "preflight_unsupported",
     "preflight_unverified",
 ]
 

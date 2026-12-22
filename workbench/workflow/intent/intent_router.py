@@ -107,6 +107,7 @@ class IntentRouter:
         role_models: Mapping[Role, BaseChatModel] | None = None,
         allow_execution: bool = False,
         verify_frontend: bool = False,
+        managed_preflight: bool = False,
         execution_roles: frozenset[Role] | None = None,
         plan_execution: bool = False,
         prepare_only: bool = False,
@@ -239,6 +240,7 @@ class IntentRouter:
             prepare_only=prepare_only,
             planning_execution_authorized=allow_execution is True and intent == "execution",
             verify_frontend=allow_execution is True and verify_frontend is True,
+            managed_preflight=managed_preflight is True,
         )
         return _dispatch_roles(dispatch, DevelopmentFlow(request_id) if should_plan else None)
 

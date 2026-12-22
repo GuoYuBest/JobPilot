@@ -213,6 +213,7 @@ def _dispatch_request(
         if not current_text.strip() and session.task.clarifications:
             current_text = messages.pop().text
     can_execute = execute is True and settings.allow_writes
+    backend_settings = service.models[Role.BACKEND_DEVELOPER].settings
     if capture and not is_gp and not is_local and is_request_tracked(request_id):
         capture.begin(
             resume=bool(session and session.task.revision),
@@ -256,6 +257,12 @@ def _dispatch_request(
             role_models=service.models,
             allow_execution=can_execute,
             verify_frontend=verify_frontend,
+            managed_preflight=(
+                not is_local
+                and settings.standard_tools
+                and backend_settings.standard_tools
+                and backend_settings.allow_writes
+            ),
             execution_roles=execution_roles,
             plan_execution=chat is not None or is_manual_resume or in_evaluation(),
             prepare_only=prepare_only,

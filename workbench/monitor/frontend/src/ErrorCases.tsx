@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { ArrowUpRight, FileSearch, ListFilter, RefreshCw, Search, Sparkles, TriangleAlert } from 'lucide-react'
 import { CaseDataset, useCaseDataset } from './CaseDataset'
-import { loadCase, loadCases, type CaseSummary } from './case-api'
+import { loadCase, loadCases, repairAssessments, type CaseSummary } from './case-api'
 import { phaseNames } from './dispatch'
 import { duration, roles } from './labels'
 import { stages, type StageKey } from './model-settings'
@@ -12,7 +12,8 @@ import './error-cases.css'
 
 const origins = { workbench: '工作台', desktop: '桌面开发', evaluation: '评测', monitor: '运行日志' }
 const phases: Record<string, string> = {
-  ...phaseNames, ...stageNames, unknown: '环节未知', preflight: '审查前核验', de: 'D/E 联合选材', evaluation: '代码评测',
+  ...phaseNames, ...stageNames, unknown: '环节未知', preflight: '审查前核验',
+  preflight_admission: '开工前核验', de: 'D/E 联合选材', evaluation: '代码评测',
 }
 const stamp = new Intl.DateTimeFormat('zh-CN', {
   month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
@@ -56,6 +57,7 @@ function CaseEvents({ row }: { row: CaseSummary }) {
         <dt>根因</dt><dd>{draft.root_cause}</dd>
         <dt>修正</dt><dd>{draft.fix}</dd>
         <dt>复验</dt><dd>{draft.retest}</dd>
+        {data.repair_assessment && <><dt>处理方向</dt><dd>{repairAssessments[data.repair_assessment]}</dd></>}
       </dl>
       {draft.evidence_gap && <p>已存证据可能缺少部分过程。</p>}
     </details>}
