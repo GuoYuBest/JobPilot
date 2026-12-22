@@ -8,7 +8,7 @@ import re
 import sqlite3
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple, Self
 from uuid import UUID
@@ -238,8 +238,8 @@ def _decode_task(
     elapsed_ms = None
     if finished is not None and started.tzinfo is not None and finished.tzinfo is not None:
         delta = finished - started
-        if delta.total_seconds() >= 0:
-            elapsed_ms = int(delta.total_seconds() * 1000)
+        if delta >= timedelta(0):
+            elapsed_ms = delta // timedelta(milliseconds=1)
     return DesktopTask.model_validate(
         {
             "task_id": row.task_id.decode(),

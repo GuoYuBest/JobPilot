@@ -287,6 +287,47 @@ def _task_start(task_id: str | None = None) -> DesktopTaskStart:
     return DesktopTaskStart(task_id=task_id or uuid4().hex, summary="调整加载", real_task=True)
 
 
+def _assert_persisted_elapsed(
+    task_path: Path, monkeypatch: pytest.MonkeyPatch, delta: timedelta, expected: int | None
+) -> None:
+    monkeypatch.setenv("CODEX_THREAD_ID", uuid4().hex)
+    started, _ = start_desktop_task(_task_start())
+    assert started.started_at is not None
+    assert read_desktop_activity() == ([], [started], 0)
+    assert started.status == "started" and started.elapsed_ms is None
+    finished_at = started.started_at + delta
+    with sqlite3.connect(task_path) as db:
+        db.execute(
+            "UPDATE desktop_tasks SET status = 'failed', finished_at = ? WHERE task_id = ?",
+            (finished_at.isoformat(), started.task_id),
+        )
+    deliveries, tasks, damaged = read_desktop_activity()
+    assert deliveries == [] and damaged == 0
+    (task,) = tasks
+    assert task.task_id == started.task_id and task.status == "failed"
+    assert task.elapsed_ms == expected
+
+
+def test_desktop_elapsed_exact_ms(task_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _assert_persisted_elapsed(task_path, monkeypatch, timedelta(milliseconds=1001), 1001)
+
+
+def test_desktop_elapsed_fraction_floors(task_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _assert_persisted_elapsed(task_path, monkeypatch, timedelta(microseconds=1_001_900), 1001)
+
+
+def test_desktop_elapsed_below_one_ms(task_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _assert_persisted_elapsed(task_path, monkeypatch, timedelta(microseconds=999), 0)
+
+
+def test_desktop_elapsed_zero(task_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _assert_persisted_elapsed(task_path, monkeypatch, timedelta(0), 0)
+
+
+def test_desktop_elapsed_clock_rollback(task_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _assert_persisted_elapsed(task_path, monkeypatch, timedelta(microseconds=-1), None)
+
+
 def test_desktop_activity_read_leaves_legacy_database_untouched(task_path: Path) -> None:
     assert read_desktop_activity() == ([], [], 0)
     assert not task_path.exists()
