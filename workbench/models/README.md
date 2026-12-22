@@ -1,5 +1,7 @@
 # 模型接入
 
+[Codex 模型适配器](codex_model.py)复用带本轮角色和阶段的 LangChain 调用配置核对执行权限。已核准写权限时，[角色契约](role_contract.py)通过现有系统消息明确告知本轮授权及任务范围。沙箱和工具仍由宿主校验，角色继续沿用原 Pydantic 回执。项目资料和历史信息不能授权。见[最终调用回归](../../tests/test_development.py)。
+
 日常监测台前端任务在[角色契约](role_contract.py)中按实际工具注册条件提示已授权的开发、返修与独测角色使用 `verify_frontend()`。复用 LangChain 消息装配，排除只读、预热、评测、分叉与独占定位调用。模型回调无法确认测试进程和构建结果，须核对三步回执。未提供该工具的 Windows 通道沿用[受限环境诊断](../monitor/frontend/README.md#受限环境验证)。
 
 [代码定位](query_features.py)在选定 LangChain 聊天模板后，将是否使用主定义模板传给本轮采集上下文。普通筛选、唯一点名和其他环节不借用[跨文件定位方法](../knowledge/README.md#gemma-按需引用)。沿用现有消息格式、输出校验及预算检查。

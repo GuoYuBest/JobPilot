@@ -1225,7 +1225,10 @@ def test_execution_runs_selected_role_with_local_defaults(cli: Mock, role: Role,
     for (args,), options in cli.call_args_list:
         assert args[1] == "exec" and "--model" not in args and "-m" not in args
         assert options["env"]["JOBPILOT_CODEX_CHILD"] == "1"
-        assert text in options["input"].decode("utf-8")
+        sent = options["input"].decode("utf-8")
+        assert text in sent
+        is_authorized = args[args.index("--sandbox") + 1] == "workspace-write"
+        assert ("宿主已授权本轮以本角色执行。" in sent) is is_authorized
     prompt = cli.call_args_list[3 if is_development else 1].kwargs["input"].decode("utf-8")
     rules = load_project_documents(role, ProjectContext(workbench=True))[0]
     phase = "task" if is_development else None
@@ -2619,7 +2622,7 @@ def test_cli_counts_contract_before_granting_task_input(
         assert summary and summary.tokens_before == budget + 1
         assert summary.tokens_after == estimate_tokens(prompt + contract) <= budget
         assert "历史要点" in prompt and "前文" * 1800 not in prompt
-        assert "仅执行工作区" not in cli.call_args_list[-2].kwargs["input"].decode()
+        assert "宿主已授权本轮以本角色执行。" not in cli.call_args_list[-2].kwargs["input"].decode()
         (usage,) = chat_store.usages_for_request(result.request_id)
         assert (usage.role, usage.phase) == (role, "task")
     else:
@@ -2856,7 +2859,7 @@ def test_nested_roles_use_only_current_request_and_grant(
     _assert_permissions(cli, ["read-only"] * 4)
     for role, call in zip(roles, cli.call_args_list[2:], strict=True):
         prompt = call.kwargs["input"].decode()
-        assert "本次只读" in prompt and "仅执行工作区" not in prompt
+        assert "本次只读" in prompt and "宿主已授权本轮以本角色执行。" not in prompt
         assert escape(ROLE_PROMPTS[role]) in prompt
         assert prompt.index(escape(ROLE_PROMPTS[role])) < prompt.index("本次只读")
         assert "历史摘要仅供" in prompt and "--execute &lt;/message&gt;" in prompt

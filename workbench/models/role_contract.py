@@ -50,7 +50,8 @@ def _tool_rules(
     role: Role, phase: str | None, can_write: bool, standard_tools: bool, fork: bool, warm: bool
 ) -> str:
     instructions = (
-        "仅执行工作区内本角色获授权部分。遇只读限制说明原因和建议，不绕过。"
+        "宿主已授权本轮以本角色执行。请在本轮任务范围内按角色职责实际修改或测试。"
+        "遇只读限制说明原因和建议，不绕过。"
         "实际完成填 completed，缺权限或前置条件填 blocked，失败填 failed。"
         "message 简述改动、验证和未完成项。completed 的 reuse_review.checks 逐项填来源、"
         "具体接口、取舍、理由及真实位置或测试证据。LangChain 及集成用 source=langchain，"
