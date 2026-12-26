@@ -27,6 +27,15 @@ from workbench.agents.role_prompts import role_instructions
 from workbench.context.project_context import ProjectContext
 from workbench.logger import configure_llm_logging, shutdown_llm_logging
 
+_BACKEND_REUSE_MARKERS = (
+    "首个补丁前，按本轮涉及的能力查调用方和现有适配器",
+    "pyproject.toml 和 uv.lock",
+    "实际后端支持 with_structured_output",
+    "比较输入输出、异常、权限、副作用和依赖",
+    "reuse_review.checks 记录具体接口和版本",
+    "可核对的调用点或测试证据",
+)
+
 _ROLE_EXPECTATIONS = {
     "project_manager": ("项目经理", "优先级"),
     "backend_developer": ("后端开发工程师", "单例"),
@@ -284,6 +293,8 @@ def test_role_rules_apply_once_without_jobpilot_documents(
         assert "核对的接口" in prompt and "验证依据" in prompt
     if role == Role.BACKEND_DEVELOPER:
         assert "必须优先核对 LangChain" in prompt and "未安装、未核实和能力不足" in prompt
+    for marker in _BACKEND_REUSE_MARKERS:
+        assert prompt.count(marker) == int(role == Role.BACKEND_DEVELOPER)
     if role == Role.CODE_REVIEWER:
         assert "核实复用记录" not in prompt
         assert "根据锁定版本、实现、调用方和测试独立核查复用" in prompt
@@ -330,6 +341,8 @@ def test_compact_workbench_message_keeps_quality_rules_once(
     assert WORKBENCH_RULES[COMMON_RULES] in instructions
     assert CODE_QUALITY_RULES in instructions
     assert system.content.count(CODE_QUALITY_RULES) == 1
+    for marker in _BACKEND_REUSE_MARKERS:
+        assert instructions.count(marker) == int(role == Role.BACKEND_DEVELOPER)
     sections = ("【职责】", "【核查】", "【交付】")
     for prompt in (instructions, ROLE_PROMPTS[role]):
         assert all(prompt.count(section) == 1 for section in sections)
