@@ -69,6 +69,7 @@ def test_reject_invalid_reasoning_config(config: dict[str, str]) -> None:
 @pytest.mark.parametrize(
     ("role", "phase", "granted", "requested", "expected_model"),
     [
+        (Role.PROJECT_MANAGER, None, False, None, "base"),
         (Role.PROJECT_MANAGER, "document", False, "high", "planner"),
         (Role.PROJECT_MANAGER, "breakdown", False, None, "planner"),
         (Role.BACKEND_DEVELOPER, "task", True, "xhigh", "expert"),
@@ -151,7 +152,7 @@ def test_role_command_and_metrics(
             log_event("request.started", "开发请求开始", authorized=True, entry="manual")
             transport = (
                 standard
-                if settings.standard_tools or mode != "regular"
+                if mode != "regular" or (role is not None and (phase or settings.standard_tools))
                 else execute
                 if granted
                 else run
@@ -187,7 +188,8 @@ def test_role_command_and_metrics(
         else []
     )
     flags = [item for item in command if item.startswith("model_reasoning_effort=")]
-    assert flags == ['model_reasoning_effort="low"']
+    effort = "high" if mode == "regular" and role is not None else "low"
+    assert flags == [f'model_reasoning_effort="{effort}"']
     assert command[command.index(flags[0]) - 1] == "-c"
     if settings.standard_tools:
         assert "虚构片段" in prompt
@@ -195,6 +197,6 @@ def test_role_command_and_metrics(
         assert sum(len(call.args[0]) == 3 for call in render.call_args_list) == 1
     assert metrics == {
         "model": expected_model,
-        "effort": "low",
+        "effort": effort,
         "context_chars": len(prompt),
     }

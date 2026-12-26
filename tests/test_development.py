@@ -4132,12 +4132,12 @@ def test_dispatch_selects_optional_roles_locations_and_repair_effort(
     plan = task.state.breakdown
     assert plan and plan.dispatch and plan.dispatch.requested_effort(1, 1) == "medium"
     assert [(r.phase, r.effort, r.escalated) for r in runs] == [
-        ("document", "low", False),
-        ("task", "low", False),
-        ("test", "low", False),
-        ("repair", "low", False),
-        ("test", "low", False),
-        ("review", "low", False),
+        ("document", "high", False),
+        ("task", "high", False),
+        ("test", "high", False),
+        ("repair", "high", False),
+        ("test", "high", False),
+        ("review", "high", False),
     ]
     assert all(run.role != frontend for run in runs)
     update = EventFeed(tmp_path).read()

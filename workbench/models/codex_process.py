@@ -19,7 +19,7 @@ from .codex_workspace import build_child_environment, configured_codex_model, cu
 from .event_stream import read_event_stream
 from .execution_monitor import run_execution
 from .role_thread import NativeRoleThread
-from .swe_driver import CODEX_EFFORT, PlanningStep, run_metered
+from .swe_driver import CODEX_EFFORT, PlanningStep, codex_effort, run_metered
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,7 +89,9 @@ class CodexCall:
             events = CodexEvents(role)
             payload = prompt.encode("utf-8")
             if metrics is not None:
-                metrics.update(model=model, effort=CODEX_EFFORT, context_chars=len(prompt))
+                metrics.update(
+                    model=model, effort=codex_effort(self.native_role), context_chars=len(prompt)
+                )
             env = build_child_environment()
             thread_result = None
             try:

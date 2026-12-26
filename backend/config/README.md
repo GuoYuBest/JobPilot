@@ -70,8 +70,8 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | `development.intent_model` | `null` | Codex 的最终意图分类模型，留空采用 CLI 默认值。仅在 `summary_provider` 为 `codex` 时也用于[历史摘要](../../workbench/workflow/README.md#最终输入与摘要使用记录) |
 | `development.role_model` | `null` | 角色调用模型，留空跟随 Codex 默认模型 |
 | `development.reasoning.planning` | `"medium"` | 项目经理分析需求、拆分任务时用于选模的建议档位。设为 `null` 时沿用角色模型 |
-| `development.reasoning.maximum` | `"high"` | 规划和分派选模时的建议档位上限。工作台发出的 Codex 请求固定使用 `low`，含高风险任务与返修 |
-| `development.reasoning.low`、`medium`、`high`、`xhigh` | 均为 `null` | 由本机指定各档模型标识，未指定的档位回退到 `role_model`。所选模型须支持 `low`。角色只能建议档位，不能指定模型或改变权限 |
+| `development.reasoning.maximum` | `"high"` | 规划和分派选模时的建议档位上限。日常工作台的五个 Codex 角色统一使用 `high`，分类、摘要和独立评测使用 `low` |
+| `development.reasoning.low`、`medium`、`high`、`xhigh` | 均为 `null` | 由本机指定各档模型标识，未指定的档位回退到 `role_model`。日常角色所选模型须支持 `high`，用于独立评测的模型须支持 `low`。角色只能建议档位，不能指定模型或改变权限 |
 | `development.judge_model` | `null` | [开放题裁判](../../workbench/monitor/README.md#codex-评审)独立选择 Codex 模型。留空时读取 CLI 当前配置组或顶层的 `model`，无法核实时停止。不会改变本机答题模型 |
 | `development.timeout_seconds` | `300` | 单次分类或只读角色调用的总时限，取 1 至 86400 的整数秒 |
 | `development.execution_silence_warning_seconds` | `300` | 已授权执行连续多久未收到有效 CLI 事件时发出一次告警，取 1 至 86400 的整数秒。恢复活动后重新计时，静默不会中止执行 |

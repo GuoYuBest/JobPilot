@@ -59,6 +59,16 @@ def _is_full_reply(body: ToolBody) -> bool:
 CODEX_EFFORT = "low"
 CODEX_EFFORT_OPTION = f'model_reasoning_effort="{CODEX_EFFORT}"'
 
+
+def codex_effort(native_role: bool) -> str:
+    """日常工作台角色固定使用高档，其余 Codex 调用沿用低档。"""
+    return "high" if native_role else CODEX_EFFORT
+
+
+def codex_effort_option(native_role: bool) -> str:
+    return f'model_reasoning_effort="{codex_effort(native_role)}"'
+
+
 _READ_WINDOW_SECONDS = 0.040
 _WARM_TOOL_FLAGS = ("--disable", "shell_tool")
 _TURN_START_REQUEST = 3
@@ -149,8 +159,9 @@ class _Session:
                 options[flag] = value
             else:
                 raise ValueError("不支持的 SWE 参数")
-        if evaluation_effort != CODEX_EFFORT or efforts != [CODEX_EFFORT_OPTION]:
-            raise ValueError("Codex 推理档位必须唯一指定为 low")
+        self.effort = codex_effort(native_role)
+        if evaluation_effort != CODEX_EFFORT or efforts != [codex_effort_option(native_role)]:
+            raise ValueError(f"Codex 推理档位必须唯一指定为 {self.effort}")
         self.cwd = cwd
         self.evaluation = evaluation
         self.can_filter_search = standard_tools is True and (not evaluation or runtime_root == cwd)
@@ -257,7 +268,7 @@ class _Session:
         self.shared = shared
         self.turn: _Object = {
             "input": [{"type": "text", "text": text[len(shared) :], "text_elements": []}],
-            "effort": CODEX_EFFORT,
+            "effort": self.effort,
         }
         if not is_parent and "--output-schema" in options:
             self.turn["outputSchema"] = json.loads(Path(options["--output-schema"]).read_bytes())
@@ -377,8 +388,8 @@ class _Session:
             )
             self.pending_id = 2
         elif self.pending_id == 2:
-            if result.get("reasoningEffort") != CODEX_EFFORT:
-                raise ValueError("无法确认 Codex 推理档位为 low")
+            if result.get("reasoningEffort") != self.effort:
+                raise ValueError(f"无法确认 Codex 推理档位为 {self.effort}")
             sandbox = result["sandbox"]
             expected_ephemeral = not (self.is_parent or self.resume_source or self.role_thread)
             if (

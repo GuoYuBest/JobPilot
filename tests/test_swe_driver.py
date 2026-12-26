@@ -72,6 +72,7 @@ _NATIVE_THREAD_ID = "019a93a2-0000-7000-8000-000000000001"
 def _native_handshake(root: Path, *, ephemeral: bool = False, write: bool = True) -> dict[str, Any]:
     return dict(
         _handshake(root, write),
+        reasoningEffort="high",
         modelProvider="test",
         thread=dict(
             ephemeral=ephemeral,
@@ -92,7 +93,7 @@ def _native_session(
     standard_tools: bool = False,
     write: bool = True,
 ) -> _Session:
-    _, command = codex_command("codex", write)
+    _, command = codex_command("codex", write, native_role=True)
     return _Session(
         [*command, "-"],
         root,
@@ -142,6 +143,7 @@ def test_workbench_role_requires_ephemeral_thread(
     monkeypatch.setattr(swe_driver, "is_request_tracked", lambda _: True)
     with request_context("a" * 32), collect_evidence(Role.BACKEND_DEVELOPER):
         session = _native_session(tmp_path, None, standard_tools=standard_tools)
+        assert session.args.count('model_reasoning_effort="high"') == 1
         _respond_to_session(session, 1, {})
         request = json.loads(session.pending.splitlines()[-1])
         assert request["method"] == "thread/start" and request["params"]["ephemeral"] is True
@@ -152,6 +154,7 @@ def test_workbench_role_requires_ephemeral_thread(
             assert b"turn/start" not in session.pending
             return
         _respond_to_session(session, 2, _native_handshake(tmp_path, ephemeral=True))
+        assert json.loads(session.pending.splitlines()[-1])["params"]["effort"] == "high"
         _complete_native_turn(session, 1)
         assert session.events.has_completed and session.thread_usage is None
 
@@ -430,6 +433,8 @@ def test_native_role_resume_blocks_over_budget_history_before_opening_process(
 
 def test_runtime_policy_may_select_a_model_but_cannot_override_low() -> None:
     with evaluation_workspace("gpt-test", runtime_policy=True) as root:
+        with pytest.raises(ValueError, match="日常角色推理档位"):
+            codex_command("codex", False, native_role=True)
         cmd = codex_command("codex", False)[1]
         assert "--model" not in cmd
         cmd.extend(["--model", "gpt-test", "-"])
@@ -461,10 +466,14 @@ def test_command_requires_exactly_one_low_effort_option() -> None:
                 _Session([*invalid, "-"], root, b"prompt", CodexEvents(None), TurnMeter())
 
 
-@pytest.mark.parametrize("evaluation", [False, True])
-@pytest.mark.parametrize("effort", ["medium", "high", None, "missing"])
-def test_unconfirmed_effort_blocks_turn(evaluation: bool, effort: str | None) -> None:
-    root, cmd = codex_command("codex", False)
+@pytest.mark.parametrize(
+    ("evaluation", "native_role"), [(True, False), (False, False), (False, True)]
+)
+@pytest.mark.parametrize("effort", ["medium", "other", None, "missing"])
+def test_unconfirmed_effort_blocks_turn(
+    evaluation: bool, native_role: bool, effort: str | None
+) -> None:
+    root, cmd = codex_command("codex", False, native_role=native_role)
     role = Role.CODE_REVIEWER
     session = _Session(
         [*cmd, "--model", "gpt-test", "-"],
@@ -474,14 +483,17 @@ def test_unconfirmed_effort_blocks_turn(evaluation: bool, effort: str | None) ->
         TurnMeter(role.value),
         standard_tools=True,
         evaluation=evaluation,
+        native_role=native_role,
     )
     session.receive(b'{"id":1,"result":{}}')
     handshake = _handshake(root, False)
     if effort == "missing":
         del handshake["reasoningEffort"]
     else:
-        handshake["reasoningEffort"] = effort
-    with pytest.raises(ValueError, match="推理档位"):
+        opposite_effort = "low" if native_role else "high"
+        handshake["reasoningEffort"] = opposite_effort if effort == "other" else effort
+    expected_effort = "high" if native_role else "low"
+    with pytest.raises(ValueError, match=f"推理档位为 {expected_effort}$"):
         session.receive(json.dumps(dict(id=2, result=handshake)).encode())
     assert b"turn/start" not in session.pending
 

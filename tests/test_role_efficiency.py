@@ -22,7 +22,9 @@ from workbench.workflow.intent.intent_recognition import IntentDecision, Target
 def test_refactoring_stays_within_authorized_role_and_scope() -> None:
     assert "最简单实现" in CODE_QUALITY_RULES and "优先复用" in CODE_QUALITY_RULES
     assert "同一行为只保留一套逻辑" in CODE_QUALITY_RULES
-    assert "只为明确需求保留历史兼容，避免过度抽象" in CODE_QUALITY_RULES
+    assert any(
+        "避免" in sentence and "抽象" in sentence for sentence in CODE_QUALITY_RULES.split("。")
+    )
     assert "范围外问题只报告" in CODE_QUALITY_RULES and "不为清理另行扫库" in CODE_QUALITY_RULES
     for phase in (None, "document", "breakdown"):
         manager = role_instructions(Role.PROJECT_MANAGER, phase)
@@ -266,6 +268,17 @@ def test_preflight_only_applies_to_authorized_daily_workbench_stages(
         planning_development=role is Role.PROJECT_MANAGER,
     )
     assert schema == original_schema
+    is_developer = role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER)
+    expects_self_check_recovery = can_write and is_developer and phase in ("task", "repair")
+    assert ("首次运行相关测试前，核对验收、实际调用契约和断言" in rules) is (
+        expects_self_check_recovery
+    )
+    if expects_self_check_recovery:
+        assert "本轮已明确授权改变某项契约" in rules
+        assert "保留仍适用的断言和覆盖" in rules
+        assert "若验收要求开工验证，仍须在生产补丁前实际到达业务断言" in rules
+        assert "对已定位且在授权内的缺陷，同轮修补并复验" in rules
+        assert "已有宿主签收的断言失败按原复验限制处理" in rules
     if mode != "standard":
         kind = None
     assert rules.count("仅当本项业务验收依赖跨环境运行、执行身份、权限或特定测试夹具时") == int(

@@ -320,13 +320,6 @@ class CodexChatModel(BaseChatModel):
                 or (phase == "repair" and role in DEVELOPERS)
             )
         )
-        # 启用受管权限配置时，单独设置 --sandbox 可能仍沿用默认的只读权限。
-        root, command = codex_command(executable, can_write)
-        # 只压缩子进程技能清单的公共路径，不更改技能、全局规则或直连评测。
-        command.extend(["--enable", "compress_skill_paths"])
-        # 纯文本分类和摘要无需看图或休眠。SWE 工作台只需等待正在进行的命令。
-        if role is None or evaluation is not None:
-            command.extend(["--disable", "sleep_tool"])
         original_system = (
             messages[0]
             if role is not None and messages and isinstance(messages[0], SystemMessage)
@@ -344,6 +337,13 @@ class CodexChatModel(BaseChatModel):
         ):
             raise MonitoringInterruptedError("无法核实原生角色会话调用范围")
         native_role = is_workbench_role and evaluation is None
+        # 启用受管权限配置时，单独设置 --sandbox 可能仍沿用默认的只读权限。
+        root, command = codex_command(executable, can_write, native_role=native_role)
+        # 只压缩子进程技能清单的公共路径，不更改技能、全局规则或直连评测。
+        command.extend(["--enable", "compress_skill_paths"])
+        # 纯文本分类和摘要无需看图或休眠。SWE 工作台只需等待正在进行的命令。
+        if role is None or evaluation is not None:
+            command.extend(["--disable", "sleep_tool"])
         standard_tools = (
             self.settings.standard_tools and is_workbench_role and is_request_tracked(request_id)
         )

@@ -486,6 +486,7 @@ def _patch_source(session: _Session, *paths: str, key: str = "source") -> None:
         ("before", True),
         ("fixture", True),
         ("assertion", True),
+        ("fixture_then_assertion", True),
         ("after", False),
         ("mixed_patch", False),
         ("overlap", False),
@@ -500,7 +501,7 @@ def test_preflight_uses_signed_test_before_first_production_patch(
     def exercise(session: _Session) -> None:
         if scenario == "after":
             _patch_source(session, _SOURCE, key="early")
-        elif scenario == "fixture":
+        elif scenario in ("fixture", "fixture_then_assertion"):
             _patch_source(session, _FILE, key="fixture")
         elif scenario == "mixed_patch":
             _patch_source(session, _FILE, _SOURCE, key="mixed")
@@ -511,7 +512,7 @@ def test_preflight_uses_signed_test_before_first_production_patch(
         elif scenario == "overlap":
             item = dict(id="early", type="fileChange", status="inProgress")
             _event(session, "item/started", item=item)
-        if scenario == "assertion":
+        if scenario in ("assertion", "fixture_then_assertion"):
             _failure(session, f"1 failed\n{_NODE}\n[1] L2 AssertionError")
         elif scenario == "tool_failure":
             _failure(session, "fixture unavailable")
@@ -540,6 +541,8 @@ def test_preflight_uses_signed_test_before_first_production_patch(
 
     proof = _run(exercise, role=_BACKEND, preflight=True)
     assert proof is not None and proof.preflight_verified is expected
+    if scenario == "fixture_then_assertion":
+        assert proof.is_confirmed
 
 
 def test_late_preflight_signature_cannot_reorder_the_patch() -> None:
