@@ -13,6 +13,7 @@ from workbench.workflow.intent.execution_report import StandaloneTestReport
 from workbench.workflow.intent.output_schema import render_role_schema
 from workbench.workflow.intent.work_plan import (
     DEVELOPERS,
+    DailyRequirementAnalysis,
     IndependentTestReport,
     RequirementAnalysis,
 )
@@ -40,9 +41,9 @@ _SHELL_WAIT = (
     f"{_EXEC_WAIT_HEADER}，同单元对运行中的 session_id 用 write_stdin 空输入等候，"
     "保留各段输出，勿短轮询或重启。遵守原超时和停止条件。"
 )
-_PREFLIGHT_SCOPE = "仅当本项业务验收依赖跨环境运行、执行身份、权限或特定测试夹具时，"
+_PREFLIGHT_SCOPE = "仅当必须在改动生产实现前核实跨环境、执行身份、权限或测试夹具所影响的旧行为时，"
 _PREFLIGHT_DEVELOPMENT = (
-    f"{_PREFLIGHT_SCOPE}先做开工前最小验证。核实本轮环境及触发条件，"
+    "仅当交接中的 requires_preflight=true 时，先做开工前最小验证。核实本轮环境及触发条件，"
     "可先写最小回归测试或夹具，改动生产实现前必须实跑一个已获准的最小节点。"
     "以实际到达的业务断言核对改动前的现象，符合已核实的旧行为才可继续，包括预期的断言失败。"
     "权限、初始化、工具异常或定位不足时停止，不修改生产实现，不据此断言旧业务行为。"
@@ -383,9 +384,13 @@ def build_role_contract(
     instructions += report_rules
     if standard_tools and not (fork or warm or in_evaluation()):
         if role is Role.PROJECT_MANAGER and phase == "document" and planning_development:
+            output_model = DailyRequirementAnalysis
             instructions += (
-                "业务验收涉及跨环境运行、执行身份、权限或特定夹具时，"
+                "只有必须在修改生产实现前核实旧行为时才需要开工签收，"
                 "将对应业务案例的 requires_preflight 填 true，其余填 false。"
+                "由入口宿主在构建后完成的桌面浏览器点击等检查填 verification_phase=host_delivery，"
+                "并将 requires_preflight 填 false；其他案例的 verification_phase 填 null。"
+                "交付时验收仍须执行并核实，不代替独立测试或审查。"
                 "在 when 和 expected 中只写可观察的业务条件及结果。"
                 "原编号续跑、回执、角色调用顺序和开工时序由宿主核对，"
                 "不要写成业务独测的通过条件。标记不授予执行权限。"
@@ -408,6 +413,9 @@ def build_role_contract(
             instructions += (
                 "拆分沿用原业务案例编号；宿主另核对首轮时序、续跑和回执顺序。"
                 "独测项只验当前可见的业务条件及结果，勿将宿主记录列为其通过条件。"
+                "返工时依据 preflight_case_ids 和各项 case_ids 找到实际要求开工签收的案例。"
+                "host_delivery_case_ids 标记的案例仍保留在开发、独测的覆盖中，"
+                "角色实跑范围内的测试和构建。现场验收由入口宿主在构建后完成，勿设为开工或独测前置。"
             )
         elif can_write and phase == "task" and role in DEVELOPERS:
             instructions += _PREFLIGHT_DEVELOPMENT

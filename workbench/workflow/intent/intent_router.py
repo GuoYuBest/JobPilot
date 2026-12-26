@@ -307,7 +307,10 @@ def _prepare_plan(dispatch: RoleDispatch, flow: DevelopmentFlow) -> Stop | None:
             check = "需求分析"
             analysis = parse_role_output(RequirementAnalysis, reply)
             check = "文档定稿"
-            document = analysis.to_document()
+            document = analysis.to_document(
+                allow_host_delivery=dispatch.managed_preflight
+                and not (dispatch.recorder and dispatch.recorder.is_evaluation)
+            )
             check = None
             clarify = document.verdict == "clarify"
             dispatch.save(

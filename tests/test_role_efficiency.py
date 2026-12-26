@@ -306,7 +306,10 @@ def test_preflight_only_applies_to_authorized_daily_workbench_stages(
         planning_execution_authorized=planning_authorized,
         planning_development=role is Role.PROJECT_MANAGER,
     )
-    assert schema == original_schema
+    daily_document = mode == "standard" and role is Role.PROJECT_MANAGER and phase == "document"
+    assert (schema != original_schema) is daily_document
+    assert ('"verification_phase"' in schema) is daily_document
+    assert ("verification_phase=host_delivery" in rules) is daily_document
     is_developer = role in (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER)
     expects_self_check_recovery = can_write and is_developer and phase in ("task", "repair")
     assert ("首次运行相关测试前，核对验收、实际调用契约和断言" in rules) is (
@@ -320,9 +323,10 @@ def test_preflight_only_applies_to_authorized_daily_workbench_stages(
         assert "已有宿主签收的断言失败按原复验限制处理" in rules
     if mode != "standard":
         kind = None
-    assert rules.count("仅当本项业务验收依赖跨环境运行、执行身份、权限或特定测试夹具时") == int(
-        kind is not None
-    )
+    assert (
+        "仅当必须在改动生产实现前核实跨环境、执行身份、权限或测试夹具所影响的旧行为时" in rules
+    ) is (kind in ("document", "breakdown"))
+    assert ("仅当交接中的 requires_preflight=true 时" in rules) is (kind in ("backend", "frontend"))
     if role is Role.PROJECT_MANAGER and phase in ("document", "breakdown"):
         assert "当前项目经理只读规划，禁止改动文件或运行测试" in rules
     if kind == "document":

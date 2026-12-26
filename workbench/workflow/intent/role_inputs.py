@@ -27,6 +27,8 @@ class BreakdownInput(AnalysisInput):
     document: RequirementDocument
     plan_rework: PlanRework | None = None
     preflight_roles: tuple[Role, ...] = ()
+    preflight_case_ids: tuple[PositiveInt, ...] = ()
+    host_delivery_case_ids: tuple[PositiveInt, ...] = ()
 
 
 class _Hint(_Input):
@@ -193,6 +195,8 @@ def prepare_input(
             preflight_roles=tuple(candidate for candidate in roles if supports_preflight(candidate))
             if revising
             else (),
+            preflight_case_ids=tuple(sorted(state.document.preflight_cases)) if revising else (),
+            host_delivery_case_ids=state.document.host_delivery_cases,
         ).model_dump(by_alias=True, exclude={"document": {"cases"}}, exclude_defaults=True)
     if (role, phase) != state.next_assignment() or (
         role != Role.CODE_REVIEWER and role not in roles

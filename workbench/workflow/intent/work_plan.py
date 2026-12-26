@@ -7,6 +7,7 @@ from heapq import heappop, heappush
 from typing import Annotated, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
 
 from workbench.agents import Role
@@ -40,6 +41,17 @@ class AcceptanceCase(BaseModel):
     when: Evidence
     expected: Evidence
     requires_preflight: bool = Field(default_factory=bool, exclude_if=lambda value: not value)
+    verification_phase: SkipJsonSchema[Literal["host_delivery"] | None] = Field(
+        default_factory=lambda: None, exclude_if=lambda value: value is None
+    )
+
+
+class _DailyAcceptanceCase(AcceptanceCase):
+    """日常受管开发可显式把构建后的现场检查交给宿主。"""
+
+    verification_phase: Literal["host_delivery"] | None = Field(
+        default_factory=lambda: None, exclude_if=lambda value: value is None
+    )
 
 
 _CASE_LABELS = {"normal": "正常", "boundary": "边界", "failure": "失败"}
@@ -96,6 +108,12 @@ class RequirementDocument(_RequirementFields[str]):
     def preflight_cases(self) -> frozenset[int]:
         return frozenset(i for i, case in enumerate(self.cases, 1) if case.requires_preflight)
 
+    @property
+    def host_delivery_cases(self) -> tuple[int, ...]:
+        return tuple(
+            i for i, case in enumerate(self.cases, 1) if case.verification_phase == "host_delivery"
+        )
+
     def location_hints(self) -> tuple[str, tuple[PlanLocation, ...]]:
         """旧定位要么保留整组原序号，要么保留原文。不能因坏行或重复项挪动编号。"""
         text = self.feasibility
@@ -137,6 +155,8 @@ class RequirementDocument(_RequirementFields[str]):
             _validate_cases(self.cases, is_ready=self.verdict == "ready")
             if _render_cases(self.cases) != self.acceptance:
                 raise ValueError("验收案例与原文编号不一致")
+            if any(case.verification_phase and case.requires_preflight for case in self.cases):
+                raise ValueError("交付时验收的案例不能同时要求开工签收")
         if self.verdict != "ready":
             if not self.questions:
                 raise ValueError("请列出待澄清或阻塞事项")
@@ -174,12 +194,28 @@ class RequirementAnalysis(_RequirementFields[tuple[AcceptanceCase, ...]]):
         _validate_cases(self.acceptance, is_ready=self.verdict == "ready")
         return self
 
-    def to_document(self) -> RequirementDocument:
+    def to_document(self, *, allow_host_delivery: bool = False) -> RequirementDocument:
         """所有新分析一律保留案例边界，旧任务直接加载定稿文档。"""
         fields = self.model_dump(exclude={"acceptance", "single_delivery"})
         fields["acceptance"] = _render_cases(self.acceptance)
-        fields["cases"] = self.acceptance
+        cases = []
+        for case in self.acceptance:
+            if case.verification_phase:
+                timing = (
+                    {"requires_preflight": False}
+                    if allow_host_delivery
+                    else {"verification_phase": None}
+                )
+                case = case.model_copy(update=timing)
+            cases.append(case)
+        fields["cases"] = tuple(cases)
         return RequirementDocument.model_validate(fields)
+
+
+class DailyRequirementAnalysis(RequirementAnalysis):
+    """只在日常受管规划的模型契约中暴露交付时序字段。"""
+
+    acceptance: tuple[_DailyAcceptanceCase, ...]
 
 
 def _check_case_ids(numbers: tuple[int, ...]) -> tuple[int, ...]:

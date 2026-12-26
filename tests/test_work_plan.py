@@ -18,7 +18,11 @@ from workbench.workflow.intent.handoff import (
 )
 from workbench.workflow.intent.role_inputs import IndependentTestInput, ReviewInput, prepare_input
 from workbench.workflow.intent.task_state import TaskState
-from workbench.workflow.intent.work_plan import RequirementAnalysis, ReviewReport
+from workbench.workflow.intent.work_plan import (
+    DailyRequirementAnalysis,
+    RequirementAnalysis,
+    ReviewReport,
+)
 
 _TASK: dict[str, object] = {
     "title": "检查演示页面",
@@ -740,9 +744,29 @@ def test_analysis_schema_requires_every_field_and_rejects_unknown_keys() -> None
         {"type": "null"},
     ]
     assert schema["properties"]["acceptance"]["type"] == "array"
+    assert "verification_phase" not in schema["$defs"]["AcceptanceCase"]["properties"]
+    daily_schema = DailyRequirementAnalysis.model_json_schema(mode="serialization")
+    assert "verification_phase" in daily_schema["$defs"]["_DailyAcceptanceCase"]["required"]
     assert RequirementDocument.model_json_schema()["properties"]["acceptance"]["type"] == "string"
     with pytest.raises(ValidationError, match="single_delivery"):
         RequirementAnalysis.model_validate_json(_document(acceptance=[_NORMAL, _BOUNDARY]))
+
+
+def test_default_analysis_retains_preflight_for_unexpected_host_delivery_marker() -> None:
+    payload = json.loads(_document())
+    payload["single_delivery"] = None
+    payload["acceptance"] = [
+        _NORMAL,
+        {**_BOUNDARY, "requires_preflight": True, "verification_phase": "host_delivery"},
+    ]
+    analysis = RequirementAnalysis.model_validate_json(json.dumps(payload))
+    legacy = analysis.to_document()
+    corrected = analysis.to_document(allow_host_delivery=True)
+    assert legacy.preflight_cases == {2}
+    assert not legacy.host_delivery_cases
+    assert not corrected.preflight_cases and corrected.host_delivery_cases == (2,)
+    assert legacy.acceptance == corrected.acceptance
+    assert analysis.acceptance[1].requires_preflight is True
 
 
 @pytest.mark.parametrize("fields", [{}, {"dispatch": None}, {"dispatch": {}}])

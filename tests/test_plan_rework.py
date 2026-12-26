@@ -153,6 +153,8 @@ def test_managed_preflight_reworks_only_unstarted_tasks(
         None,
     )
     assert "read-only" in cli.call_args_list[4].args[0]
+    rework_input = cli.call_args_list[4].kwargs["prompt"].decode()
+    assert '"preflight_case_ids":[2]' in rework_input
 
     if response == "feasible":
         assert result.status == "routed" and state.status == "completed"
@@ -228,6 +230,76 @@ def test_fresh_request_reassigns_preflight_before_first_write(
         "test",
         "review",
     ]
+
+
+@pytest.mark.parametrize("host_delivery", [True, False])
+def test_frontend_host_delivery_keeps_case_coverage_and_corrects_only_explicit_timing(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, host_delivery: bool
+) -> None:
+    settings = get_development_settings().model_copy(update={"standard_tools": True})
+    monkeypatch.setattr("backend.config._development", settings)
+    desktop_case = {
+        **_CASES[1],
+        "when": "构建后由宿主在桌面页面点击验收回执",
+        "expected": "滚动到同一任务的正确回执行",
+        "requires_preflight": True,
+    }
+    if host_delivery:
+        desktop_case["verification_phase"] = "host_delivery"
+    document = {**_DOCUMENT, "acceptance": [_CASES[0], desktop_case, _CASES[2]]}
+    _set_replies(
+        cli,
+        _decision("execution", _FRONTEND),
+        json.dumps(document),
+        _development_plan(_FRONTEND_TASK),
+        _completed("前端验证通过，现场验收由入口核对"),
+        _PASSED,
+        _AUDIT,
+    )
+    with (
+        patch("workbench.models.codex_process.run_metered", side_effect=cli),
+        patch(
+            "workbench.tools.execution_evidence._Stage.snapshot",
+            side_effect=[
+                VerificationEvidence(frontend_passed=True),
+                VerificationEvidence(frontend_passed=True),
+                VerificationEvidence(diff_read=True, review_complete=True),
+            ],
+        ),
+    ):
+        result = run_development(
+            ChatRequest(text="完善验收回执跳转，构建后由宿主在桌面验收"),
+            execute=True,
+            verify_frontend=True,
+        )
+
+    assert result.request_id is not None
+    task = get_development_task(result.request_id)
+    assert task and task.state.document and task.state.breakdown
+    assert task.state.document.case_ids == (1, 2, 3)
+    assert [item.case_ids for item in task.state.breakdown.tasks] == [(1, 2, 3), (1, 2, 3)]
+    assert task.state.document.cases[1].when == desktop_case["when"]
+    assert task.state.document.cases[1].expected == desktop_case["expected"]
+    breakdown_input = cli.call_args_list[2].kwargs["prompt"].decode()
+    if host_delivery:
+        assert result.status == "routed"
+        assert task.state.document.host_delivery_cases == (2,)
+        assert not task.state.document.preflight_cases
+        assert '"host_delivery_case_ids":[2]' in breakdown_input
+        assert [run.phase for run in task.state.dispatch_runs] == [
+            "document",
+            "breakdown",
+            "task",
+            "test",
+            "review",
+        ]
+        assert task.delivery is None
+    else:
+        assert result.status == "unavailable" and task.state.stop_reason == "preflight_unsupported"
+        assert task.state.document.preflight_cases == {2}
+        assert not task.state.document.host_delivery_cases
+        assert '"host_delivery_case_ids"' not in breakdown_input
+        assert cli.call_count == 3
 
 
 def test_confirmed_plan_does_not_rework_or_start_roles(
