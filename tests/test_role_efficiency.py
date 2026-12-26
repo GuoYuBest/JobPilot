@@ -215,6 +215,45 @@ def test_role_instructions_fit_actual_inputs_and_permissions() -> None:
 
 
 @pytest.mark.parametrize(
+    ("role", "phase", "writable", "is_evaluation", "expected"),
+    [
+        (Role.TEST_ENGINEER, "test", True, False, True),
+        (Role.TEST_ENGINEER, "test", True, True, False),
+        (Role.TEST_ENGINEER, "test", False, False, False),
+        (Role.TEST_ENGINEER, "task", True, False, False),
+        (Role.BACKEND_DEVELOPER, "repair", True, False, False),
+        (Role.CODE_REVIEWER, "review", False, False, False),
+    ],
+)
+def test_missing_required_regression_is_attributable_only_in_daily_independent_test(
+    monkeypatch: pytest.MonkeyPatch,
+    role: Role,
+    phase: str,
+    writable: bool,
+    is_evaluation: bool,
+    expected: bool,
+) -> None:
+    from workbench.models import role_contract
+
+    monkeypatch.setattr(role_contract, "in_evaluation", lambda: is_evaluation)
+    rules, _ = role_contract.build_role_contract(
+        role,
+        phase,
+        can_write=writable,
+        standard_tools=True,
+        fork=False,
+        warm=False,
+        single_development=True,
+    )
+    assert ("本轮必验项缺少用例或关键断言" in rules) is expected
+    if expected:
+        assert "status=defects、passed=false" in rules
+        assert "原 task_id 和关联 case_ids" in rules
+        assert "缺失的断言及预期结果，勿编造失败节点" in rules
+        assert "尚未核实覆盖、归属不明或缺少外部执行条件时，不适用此规则" in rules
+
+
+@pytest.mark.parametrize(
     "role,phase,can_write,planning_authorized,kind",
     [
         (Role.PROJECT_MANAGER, "document", False, True, "document"),
