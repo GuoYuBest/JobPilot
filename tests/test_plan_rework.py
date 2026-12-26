@@ -11,6 +11,7 @@ from test_development import (
     _CASES,
     _DOCUMENT,
     _PASSED,
+    _assert_permissions,
     _completed,
     _decision,
     _development_plan,
@@ -230,6 +231,109 @@ def test_fresh_request_reassigns_preflight_before_first_write(
         "test",
         "review",
     ]
+
+
+@pytest.mark.parametrize("scenario", ("coverage", "roles", "repeated", "malformed", "unmanaged"))
+def test_initial_breakdown_corrects_only_a_parsed_plan_once(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    settings = get_development_settings().model_copy(
+        update={"standard_tools": scenario != "unmanaged"}
+    )
+    monkeypatch.setattr("backend.config._development", settings)
+    incomplete = _development_plan({**_BACKEND_TASK, "case_ids": [1, 2]})
+    valid = _development_plan(_BACKEND_TASK)
+    _set_replies(
+        cli,
+        _decision("execution", _BACKEND),
+        json.dumps(_DOCUMENT),
+        {"roles": _development_plan(_FRONTEND_TASK), "malformed": "{"}.get(scenario, incomplete),
+        incomplete if scenario == "repeated" else valid,
+        _completed("按已核验案例开发"),
+        _PASSED,
+        _AUDIT,
+    )
+    python = VerificationEvidence(tests_passed=1, verified_targets=("tests/test_demo.py",))
+    with (
+        patch("workbench.models.codex_process.run_metered", side_effect=cli),
+        patch(
+            "workbench.tools.execution_evidence._Stage.snapshot",
+            side_effect=[
+                python,
+                python,
+                VerificationEvidence(diff_read=True, review_complete=True),
+            ],
+        ),
+    ):
+        result = run_development(ChatRequest(text="按验收案例调整实现"), execute=True)
+
+    assert result.request_id
+    task = get_development_task(result.request_id)
+    assert task is not None and task.state.document is not None
+    assert task.state.document.case_ids == (1, 2, 3)
+    assert task.state.repair_rounds == 0
+    assert task.state.plan_rework is None
+    runs = task.state.dispatch_runs
+    corrected = scenario not in ("malformed", "unmanaged")
+    if corrected:
+        assert [(run.role, run.phase, run.task_id) for run in runs[:3]] == [
+            (Role.PROJECT_MANAGER, "document", None),
+            (Role.PROJECT_MANAGER, "breakdown", None),
+            (Role.PROJECT_MANAGER, "breakdown", None),
+        ]
+        prompt = cli.call_args_list[3].kwargs["prompt"].decode()
+        assert '"breakdown_correction":{' in prompt
+        assert '"case_ids":[1,2,3]' in prompt
+        assert '"roles":["backend_developer","test_engineer"]' in prompt
+        assert ("纠正分派角色" if scenario == "roles" else "纠正验收案例覆盖") in prompt
+
+    if scenario in ("coverage", "roles"):
+        _assert_permissions(cli, ["read-only"] * 4 + ["workspace-write"] * 2 + ["read-only"])
+        assert (result.status, task.state.status) == ("routed", "completed")
+        assert task.state.breakdown and task.state.breakdown.tasks[0].case_ids == (1, 2, 3)
+        assert [(run.phase, run.task_id) for run in runs[3:]] == [
+            ("task", 1),
+            ("test", 2),
+            ("review", None),
+        ]
+    else:
+        _assert_permissions(cli, ["read-only"] * (4 if corrected else 3))
+        assert result.status == "error" and task.state.stop_reason == "invalid_receipt"
+        assert not task.state.breakdown and not task.state.reports
+        assert [run.phase for run in runs] == (
+            ["document", "breakdown"] + (["breakdown"] if corrected else [])
+        )
+
+
+def test_initial_breakdown_correction_preserves_first_run_before_interruption(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_development_settings().model_copy(update={"standard_tools": True})
+    monkeypatch.setattr("backend.config._development", settings)
+    invalid = _development_plan({**_BACKEND_TASK, "case_ids": [1, 2]})
+    _set_replies(cli, _decision("execution", _BACKEND), json.dumps(_DOCUMENT), invalid)
+    reply = cli.side_effect
+
+    def interrupt(*args: object, **kwargs: object) -> object:
+        if cli.call_count == 4:
+            (request_id,) = list_development_task_ids()
+            task = get_development_task(request_id)
+            assert task is not None and task.state.status == "unconfirmed"
+            assert [run.phase for run in task.state.dispatch_runs] == ["document", "breakdown"]
+            raise SystemExit
+        return reply(*args, **kwargs)
+
+    cli.side_effect = interrupt
+    with patch("workbench.models.codex_process.run_metered", side_effect=cli):
+        with pytest.raises(SystemExit):
+            run_development(ChatRequest(text="按验收案例调整实现"), execute=True)
+        (request_id,) = list_development_task_ids()
+        task = get_development_task(request_id)
+        assert task is not None and task.state.status == "unconfirmed"
+        resumed = resume_development(request_id, expected_revision=task.revision, execute=True)
+
+    assert resumed.status == "unavailable" and cli.call_count == 4
+    _assert_permissions(cli, ["read-only"] * 4)
 
 
 @pytest.mark.parametrize("host_delivery", [True, False])

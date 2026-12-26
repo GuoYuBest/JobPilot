@@ -23,6 +23,7 @@ from .intent_recognition import Intent, IntentDecision, Target, build_recognizer
 from .output_schema import parse_role_output
 from .plan_execution import Stop, run_plan
 from .role_dispatch import RoleDispatch
+from .role_inputs import BreakdownCorrection, BreakdownCorrectionReason
 from .task_state import (
     ModelInputError,
     MonitoringInterruptedError,
@@ -285,6 +286,44 @@ def _collect_review(reviews: dict[Role, ReuseReview], role: Role, review: ReuseR
     )
 
 
+def _breakdown_correction(
+    plan: TaskBreakdown, document: RequirementDocument, dispatch: RoleDispatch
+) -> BreakdownCorrection | None:
+    """仅传递宿主的角色和验收约束，不转发被拒绝的模型输出。"""
+    reason: BreakdownCorrectionReason
+    if not plan.matches_roles(dispatch.roles, dispatch.optional):
+        reason = "纠正分派角色，遵守以下原授权角色范围"
+    else:
+        try:
+            plan.check_coverage(document)
+        except ValueError:
+            reason = "纠正验收案例覆盖及文档定位编号"
+        else:
+            return None
+    return BreakdownCorrection(
+        reason=reason,
+        case_ids=document.case_ids,
+        location_count=len(document.location_hints()[1]),
+    )
+
+
+def _can_correct_breakdown(dispatch: RoleDispatch) -> bool:
+    """只允许有原执行授权的日常开发在首次拆分后只读修订一次。"""
+    recorder = dispatch.recorder
+    return (
+        recorder is not None
+        and dispatch.managed_preflight
+        and dispatch.planning_execution_authorized
+        and not dispatch.prepare_only
+        and not recorder.is_evaluation
+        and not recorder.has_execution_handoff
+        and not dispatch.has_started_execution
+        and bool(DEVELOPERS.intersection(dispatch.roles))
+        and not any(run.phase == "breakdown" for run in dispatch.state.dispatch_runs)
+        and is_request_tracked(dispatch.request_id)
+    )
+
+
 def _prepare_plan(dispatch: RoleDispatch, flow: DevelopmentFlow) -> Stop | None:
     """恢复、单项交付与再次拆分共用计划检查和确认步骤。"""
     saved = dispatch.state
@@ -338,10 +377,24 @@ def _prepare_plan(dispatch: RoleDispatch, flow: DevelopmentFlow) -> Stop | None:
             check = "任务拆分"
             plan = parse_role_output(TaskBreakdown, reply)
             check = None
-            if not plan.matches_roles(roles, optional):
-                raise ValueError("计划与本轮角色范围或独立测试顺序不一致")
-
-        plan.check_coverage(document)
+            correction = _breakdown_correction(plan, document, dispatch)
+            if correction is not None and _can_correct_breakdown(dispatch):
+                # 先保存首次调用。中断时仍是待核实，不能把这次机会误当成未执行。
+                dispatch.save(status="unconfirmed")
+                log_event(
+                    "agent.plan.correcting", "项目经理只读修订初始拆分", role=Role.PROJECT_MANAGER
+                )
+                reply = dispatch.invoke(
+                    Role.PROJECT_MANAGER, "breakdown", breakdown_correction=correction
+                )
+                check = "任务拆分"
+                plan = parse_role_output(TaskBreakdown, reply)
+                check = None
+                correction = _breakdown_correction(plan, document, dispatch)
+            if correction is not None:
+                raise ValueError(correction.reason)
+        else:
+            plan.check_coverage(document)
         question = None
         if dispatch.prepare_only:
             question = "请核对目标、范围、验收条件和执行角色，是否授权按此计划执行？"

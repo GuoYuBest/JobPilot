@@ -23,12 +23,26 @@ class AnalysisInput(_Input):
     optional: tuple[Role, ...] = ()
 
 
+type BreakdownCorrectionReason = Literal[
+    "纠正分派角色，遵守以下原授权角色范围", "纠正验收案例覆盖及文档定位编号"
+]
+
+
+class BreakdownCorrection(_Input):
+    """初始拆分校验未通过时，仅回传宿主确认的约束。"""
+
+    reason: BreakdownCorrectionReason
+    case_ids: tuple[PositiveInt, ...]
+    location_count: int = Field(ge=0)
+
+
 class BreakdownInput(AnalysisInput):
     document: RequirementDocument
     plan_rework: PlanRework | None = None
     preflight_roles: tuple[Role, ...] = ()
     preflight_case_ids: tuple[PositiveInt, ...] = ()
     host_delivery_case_ids: tuple[PositiveInt, ...] = ()
+    breakdown_correction: BreakdownCorrection | None = None
 
 
 class _Hint(_Input):
@@ -164,8 +178,17 @@ def prepare_input(
     phase: RolePhase | None,
     roles: tuple[Role, ...],
     optional: frozenset[Role],
+    *,
+    breakdown_correction: BreakdownCorrection | None = None,
 ) -> dict[str, object] | None:
     """只允许调用方指定角色与阶段，输入从本轮状态重新投影，不接收外部字典。"""
+    if breakdown_correction is not None and (
+        role is not Role.PROJECT_MANAGER
+        or phase != "breakdown"
+        or state.status != "unconfirmed"
+        or state.breakdown is not None
+    ):
+        raise ValueError("仅允许项目经理修订尚未定稿的拆分")
     if phase is None:
         if state.breakdown:
             raise ValueError("已有计划不允许直接调用")
@@ -195,8 +218,11 @@ def prepare_input(
             preflight_roles=tuple(candidate for candidate in roles if supports_preflight(candidate))
             if revising
             else (),
-            preflight_case_ids=tuple(sorted(state.document.preflight_cases)) if revising else (),
+            preflight_case_ids=tuple(sorted(state.document.preflight_cases))
+            if revising or breakdown_correction is not None
+            else (),
             host_delivery_case_ids=state.document.host_delivery_cases,
+            breakdown_correction=breakdown_correction,
         ).model_dump(by_alias=True, exclude={"document": {"cases"}}, exclude_defaults=True)
     if (role, phase) != state.next_assignment() or (
         role != Role.CODE_REVIEWER and role not in roles

@@ -30,7 +30,7 @@ from .dispatch import DispatchRun
 from .execution_report import ExecutionReport, StandaloneTestReport
 from .intent_recognition import IntentDecision
 from .output_schema import parse_role_output
-from .role_inputs import prepare_input
+from .role_inputs import BreakdownCorrection, prepare_input
 from .task_state import (
     ReceiptTrackingError,
     Report,
@@ -163,9 +163,11 @@ class RoleDispatch:
         self,
         role: Role,
         phase: RolePhase | None = None,
+        *,
+        breakdown_correction: BreakdownCorrection | None = None,
     ) -> str:
         with agent_call_context(self.request_id, role) as call_id:
-            reply = self._invoke(role, phase, call_id)
+            reply = self._invoke(role, phase, call_id, breakdown_correction=breakdown_correction)
             if phase is None and not reply.strip():
                 log_event("agent.empty", "角色未返回有效文本", level=logging.ERROR, role=role)
             return reply
@@ -195,8 +197,22 @@ class RoleDispatch:
                         report = report.model_copy(update={"message": message})
                 return report
 
-    def _invoke(self, role: Role, phase: RolePhase | None, call_id: AgentCallId) -> str:
-        material = prepare_input(self.state, role, phase, self.roles, self.optional)
+    def _invoke(
+        self,
+        role: Role,
+        phase: RolePhase | None,
+        call_id: AgentCallId,
+        *,
+        breakdown_correction: BreakdownCorrection | None = None,
+    ) -> str:
+        material = prepare_input(
+            self.state,
+            role,
+            phase,
+            self.roles,
+            self.optional,
+            breakdown_correction=breakdown_correction,
+        )
         if (
             self.host_planning is not None
             and role is Role.PROJECT_MANAGER
