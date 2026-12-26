@@ -59,7 +59,7 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | --- | --- | --- |
 | `development.enabled` | `true` | 允许调用本机 Codex |
 | `development.agent_provider` | `"codex"` | 工作台角色使用 Codex。加载旧配置时将 `"gemma"` 兼容为 `"codex"`，保留文件原值；独立 GP 实验通过其专用入口选择后端 |
-| `development.auto_route` | `false` | 工作台建设期间由 Codex 直接开发。此开关控制对话自动分派，以及对话来源和来源未知的旧任务能否恢复。已保存可信手动来源的任务按[原任务恢复规则](../../workbench/workflow/README.md#原任务恢复)核对版本、配置和本轮授权 |
+| `development.auto_route` | `true` | 桌面 Codex 对话默认转交项目经理。此开关也控制对话来源和来源未知的旧任务能否按原编号恢复。恢复仍须按[原任务规则](../../workbench/workflow/README.md#原任务恢复)核对原状态、版本、配置和本轮授权 |
 | `development.standard_tools` | 仓库为 `true`，缺省为 `false` | 为已监测的工作台角色开启[标准工具](../../workbench/workflow/README.md#标准工具)。按角色及阶段注册。Python 验证限获执行权限的后端开发和测试，[监测台前端验证](../../workbench/tools/README.md#监测台前端验证)限对应前端开发、返修和独测。分类、摘要和直连不注册 |
 | `development.project_retrieval` | 仓库用 `gemma_code`，旧配置缺省为 `rules` | 控制[开发角色的资料排序](../../workbench/agents/README.md#工作台本地排序)。`rules` 用标题规则，`static` 用原文 BM25 和限定范围的静态定位，不调用模型。`gemma_code` 在多个候选需要筛选时使用本机 Gemma，初步定位每次调度至多一轮，可包含提词和坐标推荐。精确命中跳过初步推理。受监测的标准工具请求还默认启用[关联选材与交接补选](../../workbench/retrieval/README.md#工作台接入)、长搜索筛选及[强制精简与可信历史摘要](../../workbench/models/README.md#强制选材)。可选的 `gemma` 加本机提词及 BM25，`hybrid` 再加 BGE，`rerank` 再加交叉编码器。四种模型模式沿用 `assistance.retrieval` 的本机模型映射，仅接受 Gemma |
 | `development.codex_executable` | `"codex"` | PATH 中的可执行文件名或绝对路径，如 `C:/Program Files/Codex/codex.exe`。Windows 使用原生程序，禁止命令脚本、额外引号或参数 |

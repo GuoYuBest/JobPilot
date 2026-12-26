@@ -33,7 +33,7 @@
   },
   "development": {
     "enabled": true,
-    "auto_route": false,
+    "auto_route": true,
     "agent_provider": "codex",
     "project_retrieval": "gemma_code",
     "capture": {
