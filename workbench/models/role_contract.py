@@ -308,6 +308,12 @@ def _evidence_rules(
                 "独立核查覆盖。同轮核对差异和已知独立缺口"
             )
             instructions += "。" if exclusive else "，多词合搜，兼读用 inspect_code。"
+            if not in_evaluation():
+                instructions += (
+                    "单文件差异仍截断时，用 git_diff(path=该文件, page_start=0) 读取首段，"
+                    "后续以页头 digest 作为 page_digest、end 作为 page_start，串行读到 end=total。"
+                    "分页时省略 include_status，摘要不符则从状态清单重新核对。"
+                )
             if "verification" in fields:
                 instructions += (
                     "verification 是宿主已签收的本轮独测凭据，id 对应独立测试项。"

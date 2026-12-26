@@ -196,6 +196,7 @@ def test_fork_routes_only_current_role_actions(role: Role, can_write: bool) -> N
     allowed = {tool["name"] for tool in namespace["tools"]}
     hint = fork_tool_hint(role, can_write)
     assert "role_action(" in hint
+    assert "page_start" not in hint and "page_digest" not in hint
     assert ("path 仅单文件字符串" in hint) == ("git_diff" in allowed)
     samples: dict[str, dict[str, object]] = {
         "find_symbol": {"symbol": "Visible", "path": ["src", "tests"]},

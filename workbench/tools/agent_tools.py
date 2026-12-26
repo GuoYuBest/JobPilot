@@ -125,6 +125,7 @@ _VERIFY = _PYTHON_CHECKS | {"verify_frontend"}
 _STOP_ERRORS = frozenset({"timeout", "unavailable", "internal_error"})
 _SHARED = {"search_files", "search_code", "inspect_code", "read_batch", "git_status"}
 _DIFF = {"git_diff", "check_diff"}
+_REVIEW_PAGE_FIELDS = ("page_start", "page_digest")
 _ROLES = {
     Role.PROJECT_MANAGER: _SHARED | {"find_symbol"},
     Role.BACKEND_DEVELOPER: _SHARED | _DIFF | _PYTHON_CHECKS | {"find_references"},
@@ -205,22 +206,30 @@ def _namespace(tools: list[dict[str, object]]) -> list[dict[str, object]]:
     ]
 
 
-def _spec(name: str, description: str) -> dict[str, object]:
+def _spec(name: str, description: str, *, review_diff_pages: bool = False) -> dict[str, object]:
     schema = _contracts()[name].model_json_schema()
     schema.pop("title", None)
+    if name == "git_diff":
+        if review_diff_pages:
+            description += "单文件差异截断时，可指定 page_start 和 page_digest 逐页读取。"
+        else:
+            for field in _REVIEW_PAGE_FIELDS:
+                schema["properties"].pop(field, None)
     for field in schema["properties"].values():
         field.pop("title", None)
     return dict(type="function", name=name, description=description, inputSchema=schema)
 
 
-def tool_specs(can_write: bool, role: Role | None = None) -> list[dict[str, object]]:
+def tool_specs(
+    can_write: bool, role: Role | None = None, *, review_diff_pages: bool = False
+) -> list[dict[str, object]]:
     """注册本角色、本轮已获授权的工具。"""
     tools = []
     for fn, desc in _TOOLS.items():
         name = fn.__name__
         if not _can_register(name, can_write, role):
             continue
-        spec = _spec(name, desc)
+        spec = _spec(name, desc, review_diff_pages=review_diff_pages)
         if role is not None and name not in _SHARED:
             # 保留完整注册契约和单次 RPC。仅延后呈现角色专属定义，不共享权限或回执。
             spec["deferLoading"] = True
@@ -277,7 +286,9 @@ def fork_tool_hint(role: Role, can_write: bool) -> str:
             continue
         fields = _contracts()[name].model_fields
         params = ",".join(
-            key if field.is_required() else key + "?" for key, field in fields.items()
+            key if field.is_required() else key + "?"
+            for key, field in fields.items()
+            if name != "git_diff" or key not in _REVIEW_PAGE_FIELDS
         )
         description = desc if name in _VERIFY | _DIFF else ""
         actions.append(f"{name}({params}){description}")
@@ -322,6 +333,8 @@ def _validate(name: str, arguments: object, can_write: bool) -> dict[str, Any]:
             raise ToolError("invalid_arguments")
         if name == "inspect_code" and len(values["items"]) > 7:
             raise ToolError("invalid_arguments")
+        if name == "git_diff" and values["page_start"] is None and not values["page_digest"]:
+            del values["page_start"], values["page_digest"]
         return values
     except ValidationError as exc:
         raise ToolError("invalid_arguments") from exc

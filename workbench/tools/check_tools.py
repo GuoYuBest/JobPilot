@@ -8,17 +8,21 @@ from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep
 
 from workbench.retrieval.code_index import parse_symbols
 
+from .tool_reply import TRUNCATION_MARKER
 from .tool_scope import (
     PRIVATE_KEY,
     ToolError,
     list_sources,
     normalize_path,
     read_text,
+    redact_source,
     require_repository,
     require_source,
 )
@@ -33,6 +37,35 @@ _SCOPE = "仅检查现存、已跟踪且在允许范围内的源码与 HEAD 的�
 _NO_DIFF = f"范围内无改动，未执行 git diff --check。{_SCOPE}"
 _CHECK_LABELS = ("预检及 check_diff", "run_lint", "type_check", "run_tests")
 _MAX_LOCATIONS = 12
+_DIFF_PAGE_CHARS = 3800
+_DIFF_MAX_CHARS = 64_000
+_DIFF_DIGEST = re.compile(r"[0-9a-f]{64}")
+_DIFF_PAGE_HEADER = re.compile(r"\[git_diff_page ([0-9a-f]{64}) (\d{1,5}) (\d{1,5}) (\d{1,5})\]")
+_DIFF_HUNK = re.compile(r"(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class DiffPage:
+    digest: str
+    start: int
+    end: int
+    total: int
+    text: str
+
+
+def parse_diff_page(text: str) -> DiffPage | None:
+    """识别沙箱发出的单文件差异页，按半开字符区间核对长度。"""
+    header, separator, payload = text.partition("\n")
+    match = _DIFF_PAGE_HEADER.fullmatch(header)
+    if not separator or match is None:
+        return None
+    start, end, total = (int(match[i]) for i in (2, 3, 4))
+    if not (
+        0 <= start < end <= total <= _DIFF_MAX_CHARS
+        and end - start == len(payload) <= _DIFF_PAGE_CHARS
+    ):
+        return None
+    return DiffPage(match[1], start, end, total, payload)
 
 
 def _execute(
@@ -205,8 +238,61 @@ def _limit_lines(text: str, budget: int) -> str:
     return text[:end] + marker
 
 
-def git_diff(root: Path, path: str = "", include_status: bool = False) -> str:
+def _git_diff_page(root: Path, path: str, start: int, expected_digest: str) -> str:
+    if (
+        type(start) is not int
+        or not 0 <= start < _DIFF_MAX_CHARS
+        or (not expected_digest and start != 0)
+        or (expected_digest and not _DIFF_DIGEST.fullmatch(expected_digest))
+    ):
+        raise ToolError("invalid_arguments", "续读须使用上一页的结束位置和整份差异摘要。")
+    if not path or normalize_path(root, path) != path or any(char.isspace() for char in path):
+        raise ToolError("invalid_path", "分页须指定规范的单个仓库相对文件路径。")
+    require_source(root, path)
+    _git(root, "ls-files", "--error-unmatch", "--", path)
+    diff = _diff(root, path, check=False)
+    if len(diff) > _DIFF_MAX_CHARS:
+        raise ToolError("output_limit", "当前文件差异超过完整分页上限。")
+    if not diff:
+        if expected_digest:
+            raise ToolError("invalid_arguments", "差异已变化，请重新核对清单和第一页。")
+        return ""
+    if "[redacted]" in diff or redact_source(diff) != diff:
+        raise ToolError("access_denied", "差异内容无法完整、安全地分页。")
+    if (
+        not diff.startswith(f"diff --git a/{path} b/{path}\n")
+        or "\ndiff --git " in diff
+        or not diff.endswith("\n")
+        or "\ufffd" in diff
+        or not _DIFF_HUNK.search(diff)
+    ):
+        raise ToolError("unsupported_file", "分页仅支持可核对的单文件文本差异。")
+    digest = sha256(diff.encode()).hexdigest()
+    if expected_digest and expected_digest != digest:
+        raise ToolError("invalid_arguments", "差异已变化，请重新核对清单和第一页。")
+    if start >= len(diff):
+        raise ToolError("out_of_range", "分页起点超出当前差异范围。")
+    end = min(start + _DIFF_PAGE_CHARS, len(diff))
+    if diff[end - 1] != "\n" and TRUNCATION_MARKER.match(diff[end:]):
+        end -= 1
+    return f"[git_diff_page {digest} {start} {end} {len(diff)}]\n" + diff[start:end]
+
+
+def git_diff(
+    root: Path,
+    path: str = "",
+    include_status: bool = False,
+    *,
+    page_start: int | None = None,
+    page_digest: str = "",
+) -> str:
     """可附全局可见状态。path 只限定已跟踪源码的差异范围。"""
+    if page_start is not None:
+        if include_status:
+            raise ToolError("invalid_arguments", "分页时不能附带全局变更清单。")
+        return _git_diff_page(root, path, page_start, page_digest)
+    if page_digest:
+        raise ToolError("invalid_arguments", "差异摘要仅用于分页。")
     if not include_status:
         return _diff(root, path, check=False)
     changes = _changes(root)

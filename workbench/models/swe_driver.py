@@ -193,11 +193,20 @@ class _Session:
         self.request_id = get_request_id()
         self.tools: list[dict[str, object]] = []
         self.evidence = None
+        self.review_diff_pages = (
+            self.native_role
+            and not self.evaluation
+            and not self.can_write
+            and standard_tools
+            and events.role is Role.CODE_REVIEWER
+        )
         turn_tools: list[dict[str, object]] = []
         if standard_tools is True and isinstance(events.role, Role):
             if self.can_write and not ROLE_REGISTRY[events.role].can_execute:
                 raise ValueError("角色与工具权限不符")
-            turn_tools = agent_tools.tool_specs(self.can_write, role=events.role)
+            turn_tools = agent_tools.tool_specs(
+                self.can_write, role=events.role, review_diff_pages=self.review_diff_pages
+            )
             self.tools = turn_tools
             self.evidence = bind_evidence(self.request_id, events.role, cwd)
         self.tool_names = {
@@ -840,6 +849,17 @@ class _Session:
         self.call_ids.add(call_id)
         if not agent_tools.is_verification(name):
             self._guard_tools()
+            args = params["arguments"]
+            if (
+                name == "git_diff"
+                and isinstance(args, dict)
+                and (args.get("page_start") is not None or args.get("page_digest"))
+                and (not self.review_diff_pages or self.evidence is None)
+            ):
+                result = agent_tools._result(error="access_denied", name=name)
+                self.pending += _encode(id=request_id, result=result)
+                self.meter.record_queued_replies(1)
+                return
             if not self.queued_reads:
                 self.flush_at = monotonic() + _READ_WINDOW_SECONDS
             self.queued_reads[call_id] = request_id

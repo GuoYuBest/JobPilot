@@ -859,6 +859,45 @@ def _invoke_once(
     return result
 
 
+@pytest.mark.parametrize("mode", ["review", "developer", "evaluation"])
+def test_paged_diff_only_reaches_sandbox_in_daily_read_only_review(mode: str) -> None:
+    root, _ = codex_command("codex", False)
+    args = {"path": "tests/test_sample.py", "page_start": 0}
+    reply = agent_tools._result("sandbox diff page", name="git_diff")
+    role = Role.BACKEND_DEVELOPER if mode == "developer" else Role.CODE_REVIEWER
+    with (
+        evaluation_workspace("gpt-test") if mode == "evaluation" else nullcontext(root),
+        request_context("a" * 32),
+        collect_evidence(role),
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(agent_tools, "call_read_batch", return_value=[reply]) as sandbox,
+    ):
+        root, _ = codex_command("codex", False)
+        if mode == "evaluation":
+            session = _reader(root, role)
+        else:
+            session = _native_session(
+                root, role=role, standard_tools=True, write=mode == "developer"
+            )
+            _respond_to_session(session, 1, {})
+            _respond_to_session(
+                session, 2, _native_handshake(root, ephemeral=True, write=mode == "developer")
+            )
+            _respond_to_session(session, 3, {"turn": {"id": "test-turn"}})
+            session.pending = b""
+        spec = next(
+            tool for group in session.tools for tool in group["tools"] if tool["name"] == "git_diff"
+        )
+        assert ("page_start" in spec["inputSchema"]["properties"]) is (mode == "review")
+        if mode == "review":
+            assert _invoke_once(session, "git_diff", args) == reply
+            sandbox.assert_called_once()
+        else:
+            denied = _invoke_once(session, "git_diff", args, status="failed")
+            assert decode_reply("git_diff", denied).error == "access_denied"
+            sandbox.assert_not_called()
+
+
 @pytest.mark.parametrize("name", ["run_tests", "verify_python", "read_batch"])
 @pytest.mark.parametrize("mode", ["provide", "tamper", "off", "withdrawn"])
 def test_failure_lookup_is_bound_to_original_reply(name: str, mode: str) -> None:

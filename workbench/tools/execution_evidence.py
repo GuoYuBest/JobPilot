@@ -21,6 +21,7 @@ from .check_tools import (
     has_diff_receipt,
     is_test_target,
     iter_check_targets,
+    parse_diff_page,
     source_failure_paths,
     split_test_failure,
 )
@@ -201,6 +202,15 @@ def _is_source_patch(name: str, edit: dict[str, Any]) -> bool:
     )
 
 
+@dataclass
+class _ReviewPages:
+    path: str
+    digest: str
+    total: int
+    end: int
+    parts: list[str]
+
+
 class _Review:
     """只核对沙箱可见改动。清单、正文回执均来自当前只读审查。"""
 
@@ -209,6 +219,8 @@ class _Review:
         self.tracked: set[str] = set()
         self.added: set[str] = set()
         self.diffs: dict[str, bytes] = {}
+        self.paged: dict[str, tuple[str, int]] = {}
+        self.pending_page: _ReviewPages | None = None
         self.files: dict[str, bytes] = {}
         self.has_global_diff = False
 
@@ -217,6 +229,8 @@ class _Review:
         self.tracked.clear()
         self.added.clear()
         self.diffs.clear()
+        self.paged.clear()
+        self.pending_page = None
         self.files.clear()
         self.has_global_diff = False
 
@@ -307,13 +321,55 @@ class _Review:
         if not path:
             self.has_global_diff = complete
             self.diffs.clear()
+            self.paged.clear()
+            self.pending_page = None
         else:
             self.diffs.pop(path, None)
+            self.paged.pop(path, None)
+            if self.pending_page and self.pending_page.path == path:
+                self.pending_page = None
         if not complete:
             return
         for changed, block in self._blocks(text):
             if changed in self.tracked and (not path or changed == path):
                 self.diffs[changed] = sha256(block.encode()).digest()
+
+    def confirm_page(self, args: dict[str, Any], body: ToolBody) -> None:
+        """只拼接当前清单下、以相同摘要顺序签收的单文件差异。"""
+        path, start = args.get("path"), args.get("page_start")
+        chain, self.pending_page = self.pending_page, None
+        if not isinstance(path, str) or path not in self.tracked:
+            return
+        self.diffs.pop(path, None)
+        self.paged.pop(path, None)
+        page = parse_diff_page(body.text) if body.status == "ok" and not body.truncated else None
+        if (
+            page is None
+            or "[redacted]" in body.text
+            or type(start) is not int
+            or start != page.start
+            or ((start or args.get("page_digest")) and args.get("page_digest") != page.digest)
+        ):
+            return
+        if start == 0:
+            chain = _ReviewPages(path, page.digest, page.total, 0, [])
+        if chain is None or (chain.path, chain.digest, chain.total, chain.end) != (
+            path,
+            page.digest,
+            page.total,
+            page.start,
+        ):
+            return
+        chain.parts.append(page.text)
+        chain.end = page.end
+        if page.end < page.total:
+            self.pending_page = chain
+            return
+        text = "".join(chain.parts)
+        digest = sha256(text.encode())
+        if digest.hexdigest() == page.digest and list(self._blocks(text)) == [(path, text)]:
+            self.diffs[path] = digest.digest()
+            self.paged[path] = (page.digest, page.total)
 
     def covers(self, expected: frozenset[str], recheck: _Recheck) -> bool:
         if not self.status or not expected <= self.tracked | self.added:
@@ -325,20 +381,46 @@ class _Review:
         else:
             # 只有原覆盖齐全才能复核。按文件比对，避免完整差异超出单次工具上限。
             calls: list[tuple[str, object]] = [("git_status", {})]
-            calls.extend(("git_diff", {"path": path}) for path in self.diffs)
+            for path in self.diffs:
+                page_args = (
+                    {"page_start": 0, "page_digest": self.paged[path][0]}
+                    if path in self.paged
+                    else {}
+                )
+                calls.append(("git_diff", {"path": path, **page_args}))
             calls.extend(("read_batch", {"items": [path]}) for path in self.files)
-            digests = [
-                sha256(self.status.encode()).digest(),
-                *self.diffs.values(),
-                *self.files.values(),
+            status_digest = sha256(self.status.encode()).digest()
+            digests = [status_digest, *self.diffs.values(), *self.files.values()]
+            pages = [
+                None,
+                *(self.paged.get(path) for path in self.diffs),
+                *([None] * len(self.files)),
             ]
-            for body, digest in zip(recheck(calls), digests, strict=True):
+            for body, digest, paged in zip(recheck(calls), digests, pages, strict=True):
                 if body.status == "error" or body.truncated or "[redacted]" in body.text:
                     log_event(
                         "agent.review.unavailable", "审查无法复核变更", role=Role.CODE_REVIEWER
                     )
                     return False
-                if sha256(body.text.encode()).digest() != digest:
+                if paged is None:
+                    matches = sha256(body.text.encode()).digest() == digest
+                else:
+                    page = parse_diff_page(body.text)
+                    matches = page is not None and (page.start, page.digest, page.total) == (
+                        0,
+                        *paged,
+                    )
+                if not matches:
+                    log_event("agent.review.stale", "审查清单或文件已变化", role=Role.CODE_REVIEWER)
+                    return False
+            if self.paged:
+                # 差异和状态同批会共享状态快照，末次检查须在另一沙箱批次独立执行。
+                (last_status,) = recheck([("git_status", {})])
+                if (
+                    last_status.status != "ok"
+                    or last_status.truncated
+                    or last_status.text != self.status
+                ):
                     log_event("agent.review.stale", "审查清单或文件已变化", role=Role.CODE_REVIEWER)
                     return False
             return True
@@ -377,6 +459,7 @@ class _Turn:
         self._preflight_receipts: set[str] = set()
         self._rejected_check_input = False
         self._unverified_edit = False
+        self._review_pages: dict[str, tuple[str, dict[str, Any], ToolBody]] = {}
 
     def _mark_unknown(self) -> None:
         self.is_confirmed = False
@@ -590,7 +673,14 @@ class _Turn:
                 raise ValueError("精简回执与原始证据不符")
             body = source
         if self.review and name in (*_GIT, "read_batch"):
-            self.review.record(name, arguments, body)
+            if (
+                name == "git_diff"
+                and isinstance(arguments, dict)
+                and arguments.get("page_start") is not None
+            ):
+                self._review_pages[key] = self.review.status, arguments, body
+            else:
+                self.review.record(name, arguments, body)
         if body.truncated and name in _CHECKS:
             self._mark_unknown()
             return
@@ -645,6 +735,7 @@ class _Turn:
 
     def confirm(self, item: dict[str, Any]) -> None:
         pending = self.pending.pop(item["id"], None)
+        review_page = self._review_pages.pop(item["id"], None)
         if pending is None:
             return
         preflight = item["id"] in self._preflight_receipts
@@ -667,6 +758,10 @@ class _Turn:
             self.diff_read = False
             self.visible.clear()
         else:
+            if review_page is not None and self.review:
+                status, args, body = review_page
+                if status == self.review.status:
+                    self.review.confirm_page(args, body)
             if rejected_input is not None:
                 self._rejected_check_input = rejected_input
                 if rejected_input:

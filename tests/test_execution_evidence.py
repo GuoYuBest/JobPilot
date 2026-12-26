@@ -1541,3 +1541,68 @@ def test_frontend_must_have_a_current_confirmed_success(scenario: str) -> None:
 def test_reject_fabricated_persisted_fields(fields: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         VerificationEvidence.model_validate(fields)
+
+
+@pytest.mark.parametrize("case", ["complete", "missing", "tampered", "stale", "manifest"])
+def test_review_requires_signed_pages_and_current_full_digest(case: str) -> None:
+    from workbench.tools.execution_evidence import _Turn
+
+    root = Path.cwd()
+    diff = (
+        f"diff --git a/{_FILE} b/{_FILE}\n@@ -1 +1,102 @@\n pass\n" + ("+" + "a" * 93 + "\n") * 102
+    )
+    status = f" M {_FILE}"
+    turn = _Turn(root, Role.CODE_REVIEWER)
+    recheck_calls: list[list[tuple[str, object]]] = []
+
+    def read(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "git_status":
+            return agent_tools._result(status, name=name)
+        try:
+            return agent_tools._result(check_tools.git_diff(root, **args), name=name)
+        except ToolError as error:
+            return agent_tools._result(error.detail, error.code, name=name)
+
+    def sign(key: str, name: str, args: dict[str, Any], reply: dict[str, Any]) -> None:
+        turn.record(key, name, args, reply)
+        acknowledged = reply if case != "tampered" or key != "1" else agent_tools._result("changed")
+        turn.confirm(
+            dict(id=key, status="completed" if reply["success"] else "failed", **acknowledged)
+        )
+
+    def recheck(calls: list[tuple[str, object]]) -> Iterator[ToolBody]:
+        nonlocal status
+        recheck_calls.append(calls)
+        for name, args in calls:
+            assert isinstance(args, dict)
+            yield decode_reply(name, read(name, args))
+        if case == "manifest" and len(recheck_calls) == 1:
+            status += "\n M tests/test_other.py"
+
+    with (
+        patch.object(check_tools, "require_source"),
+        patch.object(check_tools, "_git", return_value=_FILE),
+        patch.object(check_tools, "_diff", return_value=diff) as raw,
+    ):
+        sign("status", "git_status", {}, read("git_status", {}))
+        args: dict[str, Any] = {"path": _FILE, "page_start": 0}
+        for i in range(5):
+            reply = read("git_diff", args)
+            page = check_tools.parse_diff_page(decode_reply("git_diff", reply).text)
+            assert page is not None
+            if case != "missing" or i != 1:
+                sign(str(i), "git_diff", args, reply)
+            if page.end == page.total:
+                break
+            args = dict(path=_FILE, page_start=page.end, page_digest=page.digest)
+        assert page.end == page.total and i >= 2
+        if case == "stale":
+            raw.return_value = diff.replace(" pass\n", " changed\n")
+        turn.finish(recheck)
+
+    proof = turn.snapshot()
+    assert bool(proof.review_complete) is (case == "complete")
+    assert proof.is_confirmed is (case != "tampered")
+    if case in ("complete", "manifest"):
+        assert [name for name, _ in recheck_calls[0]] == ["git_status", "git_diff"]
+        assert recheck_calls[1:] == [[("git_status", {})]]

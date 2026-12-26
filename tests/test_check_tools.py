@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -74,6 +75,89 @@ def test_git_limits_status_and_diff_to_visible_sources(project: Path) -> None:
     for unsafe in ("secrets.txt", "../README.md", ":(glob)*", "--stat"):
         with pytest.raises(ToolError):
             tools.git_diff(project, unsafe)
+
+
+def test_long_git_diff_pages_preserve_text_and_digest(project: Path) -> None:
+    path = "tests/test_sample.py"
+    # 超长单行同时跨越多字节字符，分割后仍须原样拼回。
+    (project / path).write_bytes(('x = "' + "例🐈" * 4900 + '"\r\n').encode())
+    full = tools.git_diff(project, path)
+    assert len(full) > 9_700
+    digest = sha256(full.encode()).hexdigest()
+    parts: list[str] = []
+    start = 0
+    while start < len(full):
+        reply = tools.git_diff(project, path, page_start=start, page_digest=digest if start else "")
+        assert len(reply) <= 4000
+        page = tools.parse_diff_page(reply)
+        assert page and (page.start, page.total, page.digest) == (start, len(full), digest)
+        parts.append(page.text)
+        start = page.end
+    assert len(parts) >= 3 and "".join(parts) == full
+    first = tools.git_diff(project, path, page_start=0)
+    assert tools.git_diff(project, path, page_start=0, page_digest=digest) == first
+    assert tools.parse_diff_page(first + "extra") is None
+    for bad in (f"[git_diff_page {digest} 1 0 8]\n", f"[git_diff_page {digest} 0 9 8]\n123456789"):
+        assert tools.parse_diff_page(bad) is None
+    with pytest.raises(ToolError, match="out_of_range"):
+        tools.git_diff(project, path, page_start=start, page_digest=digest)
+
+
+@pytest.mark.parametrize("marker", ["… [truncated]", "[1 truncated]"])
+def test_page_boundary_preserves_literal_truncation_markers(project: Path, marker: str) -> None:
+    path = "tests/test_sample.py"
+    header = f"diff --git a/{path} b/{path}\n@@ -1 +1 @@\n-old\n+"
+    diff = header.ljust(3800, "x") + marker + "\n"
+    with patch.object(tools, "_diff", return_value=diff):
+        first = tools.parse_diff_page(tools.git_diff(project, path, page_start=0))
+        assert first
+        text = tools.git_diff(project, path, page_start=first.end, page_digest=first.digest)
+    reply = agent_tools._result(text, name="git_diff")
+    body = agent_tools.decode_reply("git_diff", reply)
+    last = tools.parse_diff_page(body.text)
+    assert not body.truncated and last and first.text + last.text == diff
+
+
+def test_git_diff_pages_require_same_snapshot_even_on_first_page(project: Path) -> None:
+    path = "tests/test_sample.py"
+    file = project / path
+    file.write_text("# " + "a" * 4500 + "\n", encoding="utf8")
+    page = tools.parse_diff_page(tools.git_diff(project, path, page_start=0))
+    assert page and page.end < page.total
+    for replacement in ("# " + "b" * 4500 + "\n", "x = 1\n"):
+        file.write_text(replacement, encoding="utf8")
+        for start in (0, page.end):
+            with pytest.raises(ToolError, match="invalid_arguments"):
+                tools.git_diff(project, path, page_start=start, page_digest=page.digest)
+
+
+def test_git_diff_pages_reject_sensitive_content_in_a_later_page(project: Path) -> None:
+    path = "tests/test_sample.py"
+    fake_value = "fixture-value"
+    (project / path).write_text(
+        "# " + "a" * 4500 + f'\napi_key = "{fake_value}"\n', encoding="utf8"
+    )
+    with pytest.raises(ToolError, match="access_denied") as error:
+        tools.git_diff(project, path, page_start=0)
+    assert fake_value not in error.value.detail
+
+
+def test_git_diff_pages_only_allow_one_tracked_safe_text_file(project: Path) -> None:
+    path = "tests/test_sample.py"
+    (project / "tests/test_new.py").write_text("x = 3\n", encoding="utf8")
+    for target in ("", "tests/test_new.py", "../x.py", "secrets.txt", "tests/*.py"):
+        with pytest.raises(ToolError):
+            tools.git_diff(project, target, page_start=0)
+    with pytest.raises(ToolError, match="invalid_arguments"):
+        tools.git_diff(project, path, include_status=True, page_start=0)
+    with pytest.raises(ToolError, match="invalid_arguments"):
+        tools.git_diff(project, path, page_start=1)
+    (project / path).write_bytes(b"\x00binary")
+    with pytest.raises(ToolError, match="unsupported_file"):
+        tools.git_diff(project, path, page_start=0)
+    (project / path).write_text("# " + "a" * 65_000 + "\n", encoding="utf8")
+    with pytest.raises(ToolError, match="output_limit"):
+        tools.git_diff(project, path, page_start=0)
 
 
 def test_check_preserves_whitespace_policy_and_redacts_source(project: Path) -> None:
