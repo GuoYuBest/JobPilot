@@ -91,6 +91,12 @@ def _tool_rules(
     else:
         instructions = "本次只读，仅作分析或提供草案，禁止改动文件或运行测试。"
 
+    if phase is not None and not in_evaluation():
+        instructions += (
+            "在本阶段回执的现有说明字段中记录发现的问题、实际影响和可核查的证据位置。"
+            "已处理的问题也简述结果。证据不足注明未知。"
+            "已有工具或宿主记录时引用该记录，不复述原始命令、输出或敏感内容。"
+        )
     if can_write and role is Role.TEST_ENGINEER:
         instructions += "测试的复用依据可列测试入口及结果。"
     if fork:

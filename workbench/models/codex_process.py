@@ -52,6 +52,7 @@ class CodexCall:
         is_summarizer = phase == "summary"
         workspace = current_evaluation()
         evaluation = workspace is not None
+        phased_role = self.native_role and phase is not None
         if role_thread is not None:
             if not self.native_role or evaluation or not is_request_tracked(request_id):
                 raise MonitoringInterruptedError("无法核实原生角色会话授权及监测")
@@ -97,7 +98,7 @@ class CodexCall:
                 ) and not is_request_tracked(request_id):
                     log_event("request.tracking.failed", "开发流程监测中断", level=logging.ERROR)
                     raise MonitoringInterruptedError("无法核对本次开发流程记录")
-                if evaluation or standard_tools or role_thread is not None:
+                if evaluation or standard_tools or phased_role or role_thread is not None:
                     planning = None
                     if (
                         role is Role.PROJECT_MANAGER
@@ -189,4 +190,6 @@ class CodexCall:
                 raise UnconfirmedResultError("无法核实原生角色会话结果")
             check_cancellation(request_id, in_flight=True)
             role_thread.confirm(*thread_result)
+        elif phased_role:
+            check_cancellation(request_id, in_flight=True)
         return answer

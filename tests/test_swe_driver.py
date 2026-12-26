@@ -134,6 +134,29 @@ def _complete_native_turn(session: _Session, number: int) -> None:
 
 
 @pytest.mark.parametrize("standard_tools", (False, True))
+@pytest.mark.parametrize("ephemeral", (False, True))
+def test_workbench_role_requires_ephemeral_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, standard_tools: bool, ephemeral: bool
+) -> None:
+    monkeypatch.setattr("workbench.models.codex_workspace._PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(swe_driver, "is_request_tracked", lambda _: True)
+    with request_context("a" * 32), collect_evidence(Role.BACKEND_DEVELOPER):
+        session = _native_session(tmp_path, None, standard_tools=standard_tools)
+        _respond_to_session(session, 1, {})
+        request = json.loads(session.pending.splitlines()[-1])
+        assert request["method"] == "thread/start" and request["params"]["ephemeral"] is True
+        assert ("dynamicTools" in request["params"]) is standard_tools
+        if not ephemeral:
+            with pytest.raises(ValueError, match="权限隔离"):
+                _respond_to_session(session, 2, _native_handshake(tmp_path))
+            assert b"turn/start" not in session.pending
+            return
+        _respond_to_session(session, 2, _native_handshake(tmp_path, ephemeral=True))
+        _complete_native_turn(session, 1)
+        assert session.events.has_completed and session.thread_usage is None
+
+
+@pytest.mark.parametrize("standard_tools", (False, True))
 def test_native_role_start_and_resume_keep_authority_and_count_current_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, standard_tools: bool
 ) -> None:
@@ -283,15 +306,17 @@ def test_native_role_resume_rejects_changed_scope_and_never_starts_turn(
 
 @pytest.mark.parametrize("moment", ("handshake", "write"))
 @pytest.mark.parametrize("cancelled", (False, True))
+@pytest.mark.parametrize("temporary", (False, True))
 def test_native_role_rechecks_request_before_sending_turn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str, cancelled: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str, cancelled: bool, temporary: bool
 ) -> None:
     monkeypatch.setattr("workbench.models.codex_workspace._PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(swe_driver, "is_request_tracked", lambda _: True)
-    session = _native_session(tmp_path, NativeRoleThread())
+    session = _native_session(tmp_path, None if temporary else NativeRoleThread())
+    handshake = _native_handshake(tmp_path, ephemeral=temporary)
     _respond_to_session(session, 1, {})
     if moment == "write":
-        _respond_to_session(session, 2, _native_handshake(tmp_path))
+        _respond_to_session(session, 2, handshake)
         assert b"turn/start" in session.pending
     failure = TaskCancelledError if cancelled else MonitoringInterruptedError
     child = Mock()
@@ -304,7 +329,7 @@ def test_native_role_rechecks_request_before_sending_turn(
         pytest.raises(failure),
     ):
         if moment == "handshake":
-            _respond_to_session(session, 2, _native_handshake(tmp_path))
+            _respond_to_session(session, 2, handshake)
         else:
             swe_driver._exchange(child, session, 3, 3)
     if moment == "handshake":
@@ -312,6 +337,55 @@ def test_native_role_rechecks_request_before_sending_turn(
     child.stdin.write.assert_not_called()
     if cancelled:
         check.assert_called_once_with(session.request_id, in_flight=True)
+
+
+@pytest.mark.parametrize("standard_tools", (False, True))
+def test_workbench_temporary_role_rechecks_cancellation_after_answer(
+    tmp_path: Path, standard_tools: bool
+) -> None:
+    pending = codex_process.CodexCall(
+        settings=DevelopmentSettings(),
+        request_id="a" * 32,
+        root=tmp_path,
+        role=Role.BACKEND_DEVELOPER,
+        phase="task",
+        can_write=True,
+        standard_tools=standard_tools,
+        summarized=False,
+        native_role=True,
+    )
+
+    def complete(command: list[str], **_kwargs: object) -> None:
+        Path(command[command.index("--output-last-message") + 1]).write_text(
+            "done", encoding="utf-8"
+        )
+
+    with (
+        patch.object(codex_process, "is_request_tracked", return_value=True),
+        patch.object(codex_process, "build_child_environment", return_value={}),
+        patch.object(codex_process, "run_metered", side_effect=complete) as metered,
+        patch.object(
+            codex_process, "check_cancellation", side_effect=[None, TaskCancelledError]
+        ) as cancel,
+        pytest.raises(TaskCancelledError),
+    ):
+        pending.invoke(
+            ["codex"],
+            prompt="action",
+            schema_text="",
+            shared="",
+            model="gpt-test",
+            parts=None,
+            metrics=None,
+        )
+    metered.assert_called_once()
+    assert metered.call_args.kwargs["native_role"] is True
+    assert metered.call_args.kwargs["role_thread"] is None
+    assert metered.call_args.kwargs["standard_tools"] is standard_tools
+    assert cancel.call_args_list == [
+        call(pending.request_id),
+        call(pending.request_id, in_flight=True),
+    ]
 
 
 def test_native_role_resume_blocks_over_budget_history_before_opening_process(

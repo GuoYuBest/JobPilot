@@ -347,7 +347,7 @@ class CodexChatModel(BaseChatModel):
         standard_tools = (
             self.settings.standard_tools and is_workbench_role and is_request_tracked(request_id)
         )
-        if native_role and not standard_tools and role_thread is None:
+        if native_role and phase is None and not standard_tools and role_thread is None:
             command.extend(["--disable", "multi_agent_v2", "-c", "agents.enabled=false"])
         if standard_tools and evaluation is None:
             command.extend(["-c", "sandbox_workspace_write.network_access=false"])

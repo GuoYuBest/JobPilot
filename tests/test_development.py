@@ -15,7 +15,6 @@ from pathlib import Path
 from threading import Barrier, Event, Lock
 from typing import Any, BinaryIO
 from unittest.mock import Mock, patch
-from uuid import uuid4
 from xml.sax.saxutils import escape
 
 import pytest
@@ -65,7 +64,6 @@ from workbench.models.codex_model import CodexChatModel
 from workbench.models.codex_workspace import codex_command, evaluation_workspace
 from workbench.models.execution_monitor import run_execution
 from workbench.models.role_contract import build_role_contract
-from workbench.models.role_thread import NativeRoleThread, NativeThreadUsage
 from workbench.models.swe_driver import fork_session
 from workbench.monitor.backend.event_feed import EventFeed
 from workbench.monitor.backend.monitor_api import create_app
@@ -84,6 +82,7 @@ from workbench.workflow.entry import (
 )
 from workbench.workflow.intent import ExecutionReport, RequirementDocument, TaskBreakdown
 from workbench.workflow.intent.development_flow import DevelopmentFlow
+from workbench.workflow.intent.dispatch import RoleThreadReceipt
 from workbench.workflow.intent.execution_report import StandaloneTestReport
 from workbench.workflow.intent.intent_recognition import Intent, IntentDecision, Target
 from workbench.workflow.intent.output_schema import render_output_schema
@@ -179,26 +178,12 @@ def _decision(intent: Intent, *roles: Role) -> str:
 def _set_replies(cli: Mock, *replies: str) -> None:
     responses = iter(replies)
 
-    def respond(
-        args: list[str], **kwargs: object
-    ) -> subprocess.CompletedProcess[bytes] | tuple[str, str, NativeThreadUsage]:
+    def respond(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
         output = Path(args[args.index("--output-last-message") + 1])
         output.write_text(next(responses), encoding="utf-8")
-        if isinstance(thread := kwargs.get("role_thread"), NativeRoleThread):
-            return _thread_receipt(thread)
         return subprocess.CompletedProcess(args, 0)
 
     cli.side_effect = respond
-
-
-def _thread_receipt(role_thread: NativeRoleThread) -> tuple[str, str, NativeThreadUsage]:
-    return (
-        role_thread.resume_thread_id or str(uuid4()),
-        "a" * 64,
-        NativeThreadUsage(
-            input_tokens=16, output_tokens=4, cached_input_tokens=0, context_tokens=20
-        ),
-    )
 
 
 def test_readonly_summary_is_separate_from_tasks_and_logs(
@@ -419,18 +404,17 @@ def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mock]:
 
         execute.side_effect = simulate_execution
 
-        def simulate_role_thread(
-            args: list[str], *, prompt: bytes, role_thread: NativeRoleThread, **kwargs: Any
-        ) -> tuple[str, str, NativeThreadUsage] | None:
+        def simulate_metered(
+            args: list[str], *, prompt: bytes, role_thread: object = None, **kwargs: Any
+        ) -> None:
+            assert role_thread is None
+            assert args[1:3] == ["exec", "--ephemeral"]
             stream = io.BytesIO()
             run(args, input=prompt, cwd=kwargs["cwd"], env=kwargs["env"], stdout=stream)
             for line in stream.getvalue().splitlines():
                 kwargs["events"].handle_line(line)
-            if not kwargs["events"].has_failed:
-                return _thread_receipt(role_thread)
-            return None
 
-        metered.side_effect = simulate_role_thread
+        metered.side_effect = simulate_metered
         try:
             yield run
         finally:
@@ -873,6 +857,7 @@ def test_workbench_native_tools_are_scoped_to_roles(
         active = not evaluation or index > 0
         assert call.kwargs["evaluation"] is evaluation
         assert call.kwargs["standard_tools"] is active
+        assert call.kwargs["role_thread"] is None
         assert ("--enable", "compress_skill_paths") in pairwise(call.args[0])
         prompt = call.kwargs["prompt"].decode()
         role = call.kwargs["events"].role
@@ -5841,10 +5826,12 @@ def test_limit_past_descriptions_but_keep_current_defects_complete(cli: Mock) ->
     assert "private-proof-1" in prompt
 
 
+@pytest.mark.parametrize("legacy_thread", (False, True))
 def test_restart_between_repairs_preserves_evidence_and_skips_completed_fixes(
     cli: Mock,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    legacy_thread: bool,
 ) -> None:
     _set_replies(
         cli,
@@ -5858,10 +5845,19 @@ def test_restart_between_repairs_preserves_evidence_and_skips_completed_fixes(
         _completed("已修第一项", locations=[{**_LOCATION, "path": "src/current.py", "line": None}]),
     )
     original = TaskSession.save
+    old_receipt = (
+        RoleThreadReceipt(thread_id="019a93a2-0000-7000-8000-000000000001", authority="a" * 64)
+        if legacy_thread
+        else None
+    )
 
     def save_then_stop(self: TaskSession, **changes: object) -> None:
         original(self, **changes)
         if self.state.pending_fixes == (2,):
+            if old_receipt is not None:
+                runs = self.state.dispatch_runs
+                previous = runs[-1].model_copy(update={"role_thread": old_receipt})
+                original(self, dispatch_runs=(*runs[:-1], previous))
             raise SystemExit
 
     with monkeypatch.context() as scope, pytest.raises(SystemExit):
@@ -5871,6 +5867,7 @@ def test_restart_between_repairs_preserves_evidence_and_skips_completed_fixes(
     saved = get_development_task(request_id)
     assert saved and saved.state.status == "ready" and saved.state.task_id == 2
     assert saved.state.repair_rounds == 0 and saved.state.completed_ids == (1,)
+    assert saved.state.dispatch_runs[-1].role_thread == old_receipt
     assert _read_task_view(tmp_path, request_id)["defect_batches"] == [
         {"test_id": None, "target_ids": [1, 2], "pending_ids": [2]}
     ]
@@ -5889,28 +5886,22 @@ def test_restart_between_repairs_preserves_evidence_and_skips_completed_fixes(
     done = get_development_task(request_id)
     assert done and done.state.repair_rounds == 1 and done.state.status == "completed"
     runs = done.state.dispatch_runs
-    by_task = [
-        [
-            run.role_thread
-            for run in runs
-            if run.task_id == number and run.phase in ("task", "repair")
-        ]
-        for number in (1, 2)
-    ]
-    first = by_task[0][0]
-    assert first is not None and by_task == [[first, first], [first, first]]
-    threads_by_role: dict[Role, set[str]] = {}
-    for run in runs:
-        assert run.role_thread is not None
-        threads_by_role.setdefault(run.role, set()).add(run.role_thread.thread_id)
-    assert set(threads_by_role) == {
+    assert runs[: len(saved.state.dispatch_runs)] == saved.state.dispatch_runs
+    assert [run.role_thread for run in runs if run.role_thread] == (
+        [old_receipt] if old_receipt else []
+    )
+    assert {run.role for run in runs} == {
         Role.PROJECT_MANAGER,
         Role.BACKEND_DEVELOPER,
         Role.TEST_ENGINEER,
         Role.CODE_REVIEWER,
     }
-    assert all(len(threads) == 1 for threads in threads_by_role.values())
-    assert len(set().union(*threads_by_role.values())) == len(threads_by_role)
+    assert [(run.phase, run.task_id) for run in runs if run.role is Role.BACKEND_DEVELOPER] == [
+        ("task", 1),
+        ("task", 2),
+        ("repair", 1),
+        ("repair", 2),
+    ]
     assert len({run.agent_call_id for run in runs}) == len(runs)
     assert all(
         "role_thread" not in run for run in _read_task_view(tmp_path, request_id)["dispatch_runs"]

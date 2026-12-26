@@ -173,6 +173,20 @@ print(result.status, result.roles, result.message)
 
 浏览器不能调用 CLI、模型或设置角色权限。
 
+## 结案与问题复盘
+
+入口主 Codex 在用户原聊天发开工和结案消息。工作台角色使用临时 Codex 会话，任务状态、工具事件和回执继续按原请求编号保存。确认、取消和恢复沿用原编号。已有桌面聊天由用户按需管理。
+
+项目经理、开发、测试和审查在各自阶段回执中记录问题、影响及证据位置。工具异常和可归属的缺陷沿用现有日志、阶段回执与[错误案例](../capture/README.md#错误案例)，避免重复记录和传递原始输出。计划拆分之前先确定验收所依赖的共享前置项，按真实依赖执行。
+
+成功时，入口先核对独测、审查和实际改动，在本地提交后[确认交付](../monitor/README.md#确认交付)。明确失败、阻断或取消时保留已有结果。随后入口可对已结案的原请求发起一次项目经理只读复盘。
+
+```powershell
+uv run --locked python -m workbench.workflow.retrospective --request <原工作台请求编号> --revision <核对的版本>
+```
+
+复盘只向项目经理提供原任务的可核对状态和脱敏事件，在独立临时目录运行且禁用工具。结果给出工程修复、RAG 或微调候选建议。入口核对来源后按现有流程处理，保留[项目知识审核](../knowledge/README.md#来源和更新)及[训练样本独立审核](../capture/README.md#训练候选审核)。没有足够依据时保留待核实状态。复盘报告不改变交付状态或执行授权。
+
 ## 桌面任务统计
 
 桌面 Codex 实际执行日常开发时，主入口在第一次分派写入或更改文件前执行 `uv run --locked python -X utf8 -m workbench.workflow.desktop_delivery start`。标准输入为脱敏的单行 JSON，字段为 `task_id`（用 `uuid4().hex` 或 PowerShell 的 `[guid]::NewGuid().ToString('N')` 生成）、`summary`、`real_task=true`。保存回执中的原编号。同一次任务继续时沿用该编号。开始时间由登记程序记录，与工作台或 Gemma 样本采集开关独立。工作台任务、讨论、单独测试及评测不使用此入口。
