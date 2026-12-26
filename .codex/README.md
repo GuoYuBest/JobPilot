@@ -2,6 +2,8 @@
 
 仅服务于本机 `D:\JobPilot` 的直接开发。仅在用户明确要方案、阶段计划、优化做法或修复后的下一步建议时加入自动检查。其他情况仍遵循[先核实项目现状再建议的规则](../.agents/rules/03-requirements.md)。系统托管命令在所有项目都会启动，工作台子进程和其他目录在解析输入前退出。
 
+本目录另有可显式选择的 [Pilot 原生子 Agent 试用入口](agents/README.md)，由桌面 Codex 按角色分工和回执协调开发。
+
 ## 触发和验证
 
 [事件配置](managed-hooks.json)使用 [Codex 命令 Hooks](https://developers.openai.com/codex/hooks/)。[检查脚本](plan_guard.py)仅用隔离 Python 标准库。LangChain Core 1.9.5 的 BaseCallbackHandler.on_tool_end 收不到直接 Codex 的宿主事件。托管脚本不能导入用户可写仓库的快照工具，因此独立检查文件边界、大小、文件身份和内容。
