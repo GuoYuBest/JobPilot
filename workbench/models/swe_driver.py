@@ -64,8 +64,8 @@ CODEX_EFFORT_OPTION = f'model_reasoning_effort="{CODEX_EFFORT}"'
 
 
 def codex_effort(native_role: bool) -> str:
-    """日常工作台角色固定使用高档，其余 Codex 调用沿用低档。"""
-    return "high" if native_role else CODEX_EFFORT
+    """日常工作台角色固定使用中档，其余 Codex 调用沿用低档。"""
+    return "medium" if native_role else CODEX_EFFORT
 
 
 def codex_effort_option(native_role: bool) -> str:

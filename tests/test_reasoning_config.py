@@ -188,7 +188,7 @@ def test_role_command_and_metrics(
         else []
     )
     flags = [item for item in command if item.startswith("model_reasoning_effort=")]
-    effort = "high" if mode == "regular" and role is not None else "low"
+    effort = "medium" if mode == "regular" and role is not None else "low"
     assert flags == [f'model_reasoning_effort="{effort}"']
     assert command[command.index(flags[0]) - 1] == "-c"
     if settings.standard_tools:

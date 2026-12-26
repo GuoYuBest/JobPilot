@@ -71,7 +71,7 @@ _NATIVE_THREAD_ID = "019a93a2-0000-7000-8000-000000000001"
 def _native_handshake(root: Path, *, ephemeral: bool = False, write: bool = True) -> dict[str, Any]:
     return dict(
         _handshake(root, write),
-        reasoningEffort="high",
+        reasoningEffort="medium",
         modelProvider="test",
         thread=dict(
             ephemeral=ephemeral,
@@ -167,7 +167,7 @@ def test_workbench_role_requires_ephemeral_thread(
     monkeypatch.setattr(swe_driver, "is_request_tracked", lambda _: True)
     with request_context("a" * 32), collect_evidence(Role.BACKEND_DEVELOPER):
         session = _native_session(tmp_path, standard_tools=standard_tools)
-        assert session.args.count('model_reasoning_effort="high"') == 1
+        assert session.args.count('model_reasoning_effort="medium"') == 1
         _respond_to_session(session, 1, {})
         request = json.loads(session.pending.splitlines()[-1])
         assert request["method"] == "thread/start" and request["params"]["ephemeral"] is True
@@ -178,7 +178,7 @@ def test_workbench_role_requires_ephemeral_thread(
             assert b"turn/start" not in session.pending
             return
         _respond_to_session(session, 2, _native_handshake(tmp_path, ephemeral=True))
-        assert json.loads(session.pending.splitlines()[-1])["params"]["effort"] == "high"
+        assert json.loads(session.pending.splitlines()[-1])["params"]["effort"] == "medium"
         _complete_native_turn(session, 1)
         assert session.events.has_completed
 
@@ -346,7 +346,7 @@ def test_command_requires_exactly_one_low_effort_option() -> None:
 @pytest.mark.parametrize(
     ("evaluation", "native_role"), [(True, False), (False, False), (False, True)]
 )
-@pytest.mark.parametrize("effort", ["medium", "other", None, "missing"])
+@pytest.mark.parametrize("effort", ["high", "other", None, "missing"])
 def test_unconfirmed_effort_blocks_turn(
     evaluation: bool, native_role: bool, effort: str | None
 ) -> None:
@@ -367,9 +367,9 @@ def test_unconfirmed_effort_blocks_turn(
     if effort == "missing":
         del handshake["reasoningEffort"]
     else:
-        opposite_effort = "low" if native_role else "high"
+        opposite_effort = "low" if native_role else "medium"
         handshake["reasoningEffort"] = opposite_effort if effort == "other" else effort
-    expected_effort = "high" if native_role else "low"
+    expected_effort = "medium" if native_role else "low"
     with pytest.raises(ValueError, match=f"推理档位为 {expected_effort}$"):
         session.receive(json.dumps(dict(id=2, result=handshake)).encode())
     assert b"turn/start" not in session.pending

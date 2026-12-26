@@ -54,7 +54,7 @@
     "standard_tools": true,
     "codex_executable": "codex",
     "intent_model": null,
-    "role_model": null,
+    "role_model": "gpt-6.2-sol",
     "judge_model": null,
     "timeout_seconds": 300,
     "execution_silence_warning_seconds": 300,

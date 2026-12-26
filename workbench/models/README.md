@@ -87,7 +87,7 @@ LangChain `Runnable.batch` 无法证明开发变更归属或跨次工具权限�
 
 角色实例复用 LangChain 的 `ensure_config()` 读取本次调用的 `configurable`，不把分派状态写入共享模型。`DevelopmentSettings.resolve_role` 继续按[本机配置](../../backend/config/README.md#开发专用-codex)校验规划和角色建议，应用上限并选模型。建议只影响选模。
 
-日常工作台的五个 Codex 角色固定使用 `high`，覆盖讨论、规划、开发、返修、测试和审查。分类、摘要和独立评测沿用 `low`。复用 [codex_command](codex_workspace.py) 传入一次 `model_reasoning_effort`，[App Server](swe_driver.py) 在 `turn/start` 指定同一档，握手档位缺失或不符时在发起推理前停止。[独立裁判](codex_judge.py)也使用 CLI 参数指定低档。LangChain 的调用配置无法控制外部进程的推理档位。见[协议回归](../../tests/test_swe_driver.py)。
+日常工作台的五个 Codex 角色固定使用 `medium`，覆盖讨论、规划、开发、返修、测试和审查。分类、摘要和独立评测沿用 `low`。复用 [codex_command](codex_workspace.py) 传入一次 `model_reasoning_effort`，[App Server](swe_driver.py) 在 `turn/start` 指定同一档，握手档位缺失或不符时在发起推理前停止。[独立裁判](codex_judge.py)也使用 CLI 参数指定低档。LangChain 的调用配置无法控制外部进程的推理档位。见[协议回归](../../tests/test_swe_driver.py)。
 
 [原生多 Agent 计量](native_usage.py)仅供 [JP-001 显式直连](../evaluation/README.md#jp-001-原生多-agent-直连)。在独立临时进程内核对唯一根请求和两条单轮子线程的起止、轮次和可用的父子关系。CLI 可能不发送子线程元数据，此时依据专用进程及线程生命周期关联。仅主线程完成可结束作答。复用 TurnMeter 分线程计量，LangChain 的 UsageMetadataCallbackHandler 与 Runnable.with_listeners 无法观察 CLI 内部交错的线程和工具通知。
 
