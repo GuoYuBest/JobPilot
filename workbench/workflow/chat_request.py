@@ -6,6 +6,16 @@ from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import BaseModel, ConfigDict, Field
 
 ContextId = Annotated[str, Field(strict=True, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$")]
+PlanningNote = Annotated[str, Field(min_length=1, max_length=512)]
+
+
+class HostPlanningMaterial(BaseModel):
+    """本机宿主在本轮核对的规划资料，凭据以事项编号关联。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, hide_input_in_errors=True)
+    completed_items: dict[ContextId, PlanningNote] = Field(max_length=8, repr=False)
+    evidence: dict[ContextId, PlanningNote] = Field(max_length=8, repr=False)
+    pending_items: tuple[PlanningNote, ...] = Field(max_length=8, repr=False)
 
 
 class ChatMessage(BaseModel):
@@ -33,12 +43,24 @@ class ChatRequest(_ChatPayload):
     """可信宿主构造的请求。会话编号独立于用户消息、请求编号和授权。"""
 
     session_id: ContextId | None = Field(default=None, repr=False, exclude_if=lambda v: v is None)
+    host_planning: HostPlanningMaterial | None = Field(
+        default=None, repr=False, exclude_if=lambda value: value is None
+    )
 
     @classmethod
-    def from_host(cls, payload: str, *, session_id: str | None) -> "ChatRequest":
-        """先校验不可信的 JSON 消息，再绑定宿主确认的会话。"""
+    def from_host(
+        cls, payload: str, *, session_id: str | None, planning_json: str | None = None
+    ) -> "ChatRequest":
+        """独立校验消息与宿主元数据。"""
         chat = _ChatPayload.model_validate_json(payload)
-        return cls(text=chat.text, history=chat.history, session_id=session_id)
+        planning = (
+            HostPlanningMaterial.model_validate_json(planning_json)
+            if planning_json is not None
+            else None
+        )
+        return cls(
+            text=chat.text, history=chat.history, session_id=session_id, host_planning=planning
+        )
 
     def get_history(self) -> list[HumanMessage | AIMessage]:
         return [item.to_message() for item in self.history]

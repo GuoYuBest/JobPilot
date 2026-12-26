@@ -16,6 +16,7 @@ from workbench.workflow.intent import RouteResult
 
 
 def _read_chat(payload: str) -> ChatRequest:
+    planning_json = os.environ.pop("JOBPILOT_HOST_PLANNING_JSON", None)
     session_id = os.environ.get("CODEX_THREAD_ID")
     if session_id is not None:
         try:
@@ -23,7 +24,7 @@ def _read_chat(payload: str) -> ChatRequest:
                 session_id = None
         except (OSError, ValueError) as error:
             raise OSError("开发配置加载失败") from error
-    return ChatRequest.from_host(payload, session_id=session_id)
+    return ChatRequest.from_host(payload, session_id=session_id, planning_json=planning_json)
 
 
 def main() -> int:
@@ -57,7 +58,7 @@ def main() -> int:
     except UnicodeDecodeError:
         result = RouteResult(status="error", message="请使用 UTF-8 编码输入开发需求。")
     except ValidationError:
-        result = RouteResult(status="error", message="对话输入或宿主会话标识格式无效。")
+        result = RouteResult(status="error", message="对话输入或宿主元数据格式无效。")
     except OSError:
         result = RouteResult(status="error", message="开发入口初始化失败，请检查配置和输入。")
     else:

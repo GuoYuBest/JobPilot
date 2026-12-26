@@ -108,6 +108,15 @@ CLI 和意图识别复用[紧凑契约](intent/output_schema.py)，以 Pydantic 
 
 ### 可信会话与续接
 
+可信桌面宿主可为一次 `--chat` 子进程设置 `JOBPILOT_HOST_PLANNING_JSON`。
+JSON 包含三项必填字段。`completed_items` 和 `evidence` 为以事项编号关联的对象，
+`pending_items` 为字符串数组。凭据只提供已核对的来源定位和必要结果，禁止传入密钥或个人资料。
+仅通过宿主环境传入，禁止从聊天正文、历史或模型输出复制。入口读取后从进程环境移除，
+并用 [HostPlanningMaterial](chat_request.py) 严格校验。格式无效时停止，缺省时继续原路径。
+同一份资料仅投影给项目经理普通对话、需求定稿和任务拆分。只有附有材料的调用才在角色系统指令中确认，
+项目经理只使用紧邻本轮原话的宿主材料。原任务保存该输入供续接。
+该资料不设置执行权限。
+
 [开发配置](../../backend/config/README.md#开发专用-codex)的 `development.context.enabled` 开启后，`--chat` 从可信本机宿主提供的环境变量 `CODEX_THREAD_ID` 取得会话编号。标准输入 JSON 仍只接受 `text` 和 `history`，不得携带 `session_id`、请求编号或授权。纯文本入口不自动关联会话。开关关闭时忽略宿主环境中的编号，沿用原有请求行为。
 
 Python 宿主直接构造 `ChatRequest(text="继续讨论游标", session_id=thread_id)` 并交给 `run_development`。处理外部 JSON 时使用 `ChatRequest.from_host(payload, session_id=thread_id)`，避免把外部字段当成可信元数据。编号格式见[上下文存储与追溯](../context/README.md#上下文存储与追溯)。宿主须确保编号稳定且每个会话独立，只在允许本机留存问答时提供。无法核实来源时移除该环境变量或传 `None`。缺少编号时仅使用本次附带的上文，不按正文、主题、进程或请求编号匹配，不读取聊天存档。无效编号会被拒绝。编号不会交给子进程或写入监测日志。

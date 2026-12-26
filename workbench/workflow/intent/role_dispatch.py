@@ -24,6 +24,7 @@ from workbench.tools.tool_cache import (
     read_stats,
     tool_timings,
 )
+from workbench.workflow.chat_request import HostPlanningMaterial
 
 from .dispatch import DispatchRun
 from .execution_report import ExecutionReport, StandaloneTestReport
@@ -119,6 +120,7 @@ class RoleDispatch:
     context: ProjectContext | None
     recorder: TaskRecorder | None
     prepare_only: bool
+    host_planning: HostPlanningMaterial | None = None
     planning_execution_authorized: bool = False
     verify_frontend: bool = False
     managed_preflight: bool = False
@@ -195,6 +197,12 @@ class RoleDispatch:
 
     def _invoke(self, role: Role, phase: RolePhase | None, call_id: AgentCallId) -> str:
         material = prepare_input(self.state, role, phase, self.roles, self.optional)
+        if (
+            self.host_planning is not None
+            and role is Role.PROJECT_MANAGER
+            and phase in (None, "document", "breakdown")
+        ):
+            material = {**(material or {}), "host_planning": self.host_planning.model_dump()}
         execution = self.decision.intent == "execution"
         is_planning = role is Role.PROJECT_MANAGER and phase in ("document", "breakdown")
         if execution and not is_request_tracked(self.request_id):

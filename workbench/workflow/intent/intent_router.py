@@ -15,6 +15,7 @@ from workbench.context.project_context import ProjectContext
 from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.logger.plan_issue import PlanCheck, plan_issue
 from workbench.logger.workflow_progress import Note
+from workbench.workflow.chat_request import HostPlanningMaterial
 
 from .development_flow import DevelopmentFlow
 from .execution_report import ExecutionReport, ReuseReview
@@ -116,6 +117,7 @@ class IntentRouter:
         prepare_only: bool = False,
         project_manager_mode: Literal["discussion", "classify"] | None = None,
         recorder: TaskRecorder | None = None,
+        host_planning: HostPlanningMaterial | None = None,
         execution_guard: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> RouteResult:
         """处理一条用户消息。历史属于当前请求，不写入单例。"""
@@ -257,6 +259,7 @@ class IntentRouter:
             history=previous,
             context=context,
             recorder=recorder if should_plan else None,
+            host_planning=host_planning,
             prepare_only=prepare_only,
             planning_execution_authorized=allow_execution is True and intent == "execution",
             verify_frontend=allow_execution is True and verify_frontend is True,

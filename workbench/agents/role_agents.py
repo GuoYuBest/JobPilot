@@ -96,7 +96,8 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
             test_constraints=context.test_constraints if isinstance(context, _TaskContext) else "",
         )
         prefix = PROJECT_NOTICE + rules
-        phase = ensure_config().get("configurable", {}).get("jobpilot_phase")
+        configurable = ensure_config().get("configurable", {})
+        phase = configurable.get("jobpilot_phase")
         instructions = role_instructions(
             role, phase, workbench_rules=rules if context.workbench else ""
         )
@@ -116,6 +117,8 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
                 "不改读根架构。"
                 "通用测试与验收资料仅按所附章节或相关用例定向核实，不整篇读取混合资料。"
             )
+        if role is Role.PROJECT_MANAGER and configurable.get("jobpilot_has_host_planning") is True:
+            instructions += "\n宿主已为本轮附上可信规划资料。"
         system = SystemMessage(
             content=_SYSTEM_PROMPT.format(
                 documents="\n\n".join((prefix, *references)), instructions=instructions
@@ -223,6 +226,7 @@ def invoke_role(
                 "jobpilot_request_id": request_id,
                 "jobpilot_phase": phase,
                 "jobpilot_has_material": material is not None,
+                "jobpilot_has_host_planning": material is not None and "host_planning" in material,
                 "jobpilot_evidence_fields": _evidence_fields(material),
                 "jobpilot_case_ids": case_ids,
                 "jobpilot_effort": effort,

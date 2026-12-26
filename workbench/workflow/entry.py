@@ -252,6 +252,7 @@ def _dispatch_request(
             if project_manager_first
             else None,
             recorder=session,
+            host_planning=chat.host_planning if chat else None,
             execution_guard=partial(workspace_write, context.root, request_id)
             if can_execute
             else None,

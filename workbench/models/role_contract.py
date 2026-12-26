@@ -206,6 +206,9 @@ def _report_rules(
             "只读核对本轮需求、相关改动及验收依据。审查运行失败填 failed，"
             "缺少核对条件填 blocked，审查完成且未发现阻断问题才填 completed。"
             "message 说明范围、证据和风险。"
+            "以下例外优先于缺陷填报规则：任何有证据的阻断问题无法核实 task_id 时，"
+            "即使另有已归属缺陷，也填 status=blocked、defects=[]。"
+            "message 保留可核对的证据、阻断原因和影响。禁止猜测任务编号。"
         ) + _FINDINGS
     elif can_write and phase in ("task", "test", "repair"):
         instructions += "仅处理本轮任务材料指定的单个子任务。与本轮原话冲突或越权须返回 blocked。"
