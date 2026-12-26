@@ -61,7 +61,10 @@ def select_material(
     kind: MaterialKind, parts: list[str], guard: Callable[[], None]
 ) -> tuple[int, ...]:
     """拒绝越界、重复、截断或无效答复。调用前后均检查宿主状态。"""
-    from workbench.workflow.intent.task_state import UnconfirmedResultError
+    from workbench.workflow.intent.task_state import (
+        InvalidMaterialSelectionError,
+        UnconfirmedResultError,
+    )
 
     from .query_features import _invoke_gemma, _validate_picks
 
@@ -82,6 +85,7 @@ def select_material(
     started = perf_counter()
     ok = False
     trace: decisions.Decision | None = None
+    invalid_reply: ValueError | None = None
     try:
         stage: decisions.Stage = "h" if kind == "handoff" else "g"
         with decisions.decision(stage, previews, kind=kind, originals=parts) as trace:
@@ -89,12 +93,18 @@ def select_material(
                 _invoke_gemma, _PROMPT, text, _IDS.json_schema(), usage.append
             )
             decisions.check("schema", tokens=usage[0] if usage else None)
-            ids = tuple(_IDS.validate_json(answer, strict=True))
-            _validate_picks(ids, range(1, len(parts) + 1))
+            try:
+                ids = tuple(_IDS.validate_json(answer, strict=True))
+                _validate_picks(ids, range(1, len(parts) + 1))
+            except ValueError as error:
+                invalid_reply = error
+                raise
             trace.choose(ids)
             ok = True
             return ids
-    except Exception:
+    except Exception as error:
+        if kind != "handoff" and error is invalid_reply:
+            raise InvalidMaterialSelectionError("本机 Gemma 选材未通过编号校验。") from None
         raise UnconfirmedResultError("本机 Gemma 选材未确认，已停止交付。") from None
     finally:
         reason = trace.progress.reason if trace else "unknown"

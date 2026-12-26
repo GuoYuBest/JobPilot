@@ -1,20 +1,21 @@
 """在模拟 App Server 中核对最终交付、同参重查和原件证据。"""
 
-import json
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
-from test_swe_driver import _invoke_once, _reader
+from test_swe_driver import _invoke_once, _reader, _start_reader
 
 from backend.config import GemmaStages
 from workbench.agents import Role
 from workbench.logger import request_context
+from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_tools import estimate_output_tokens
+from workbench.logger.swe_usage import TurnMeter
 from workbench.models import material_selection, query_features, swe_driver
-from workbench.models.codex_workspace import evaluation_workspace
+from workbench.models.codex_workspace import codex_command, evaluation_workspace
 from workbench.tools import agent_tools
 from workbench.tools.execution_evidence import collect_evidence
 from workbench.tools.material_delivery import compact_reply
@@ -274,16 +275,86 @@ def test_errors_and_unavailable_evidence_never_become_success(gemma: Mock) -> No
     gemma.assert_not_called()
 
 
-@pytest.mark.parametrize("fault", ["model", "cancel", "monitor"])
+@pytest.mark.parametrize(("answer", "reason"), [("[24]", "编号越界"), ("{", "JSON 格式错误")])
+def test_invalid_selection_delivers_original_read_without_claiming_compaction(
+    gemma: Mock, answer: str, reason: str
+) -> None:
+    gemma.return_value = answer
+    original = agent_tools._result(_DIFF, name="git_diff")
+    with (
+        evaluation_workspace("gpt-test") as root,
+        patch.object(agent_tools, "call_read_batch", return_value=[original]) as tool,
+        patch.object(material_selection, "log_event") as log,
+        patch.object(material_selection, "record_delivery") as delivered,
+    ):
+        session = _reader(root, Role.BACKEND_DEVELOPER, evaluation=False)
+        assert _invoke_once(session, "git_diff", {"include_status": True}) == original
+    tool.assert_called_once()
+    gemma.assert_called_once()
+    delivered.assert_not_called()
+    log.assert_called_once()
+    assert log.call_args.args[0] == "material.diff"
+    assert log.call_args.kwargs["status"] == "failed"
+    assert log.call_args.kwargs["failure_reason"] == reason
+
+
+def test_invalid_selection_does_not_rerun_or_discard_confirmed_test(gemma: Mock) -> None:
+    gemma.return_value = "[7]"
+    original = agent_tools._result(_COUNT)
+    with (
+        evaluation_workspace("gpt-test") as root,
+        collect_evidence(Role.TEST_ENGINEER) as stage,
+        patch.object(agent_tools, "call_tool", return_value=original) as tool,
+        patch.object(material_selection, "record_delivery") as delivered,
+    ):
+        session = _reader(root, Role.TEST_ENGINEER, evaluation=False, can_write=True)
+        assert _invoke_once(session, "run_tests", {"path": _TESTS}) == original
+        assert session.evidence
+        session.evidence.finish(session.recheck_review)
+    proof = stage.snapshot()
+    assert proof and proof.has_verified and proof.tests_passed == 6
+    tool.assert_called_once()
+    gemma.assert_called_once()
+    delivered.assert_not_called()
+
+
+def test_invalid_selection_still_stops_runtime_policy_evaluation(gemma: Mock) -> None:
+    gemma.return_value = "[24]"
+    original = agent_tools._result(_DIFF, name="git_diff")
+    with (
+        evaluation_workspace("gpt-test", runtime_policy=True) as root,
+        patch.object(agent_tools, "call_read_batch", return_value=[original]) as tool,
+    ):
+        _, command = codex_command("codex", False)
+        session = swe_driver._Session(
+            [*command, "--model", "gpt-test", "-"],
+            root,
+            b"prompt",
+            CodexEvents(Role.BACKEND_DEVELOPER),
+            TurnMeter(),
+            standard_tools=True,
+            runtime_root=root,
+        )
+        _start_reader(session, False)
+        with pytest.raises(UnconfirmedResultError):
+            _invoke_once(session, "git_diff", {"include_status": True})
+        assert not session.pending
+    tool.assert_called_once()
+    gemma.assert_called_once()
+
+
+@pytest.mark.parametrize("fault", ["service", "cancel", "monitor"])
 def test_failed_selection_stops_before_enqueue_and_never_reexecutes_tests(
     gemma: Mock, fault: str
 ) -> None:
     def answer(*args: object) -> str:
+        if fault == "service":
+            raise TimeoutError
         if fault == "cancel":
             cancelled.side_effect = TaskCancelledError("cancel")
         elif fault == "monitor":
             tracked.return_value = False
-        return json.dumps([999] if fault == "model" else [1])
+        return "[7]"
 
     gemma.side_effect = answer
     with (

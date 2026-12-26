@@ -123,6 +123,10 @@ class UnconfirmedResultError(RuntimeError):
     """角色可能已执行，但没有可核验的输出。"""
 
 
+class InvalidMaterialSelectionError(UnconfirmedResultError):
+    """本机选材取得答复，但答复未通过原文编号校验。"""
+
+
 class RepairBatch(BaseModel):
     """一次明确的缺陷结论及其修复回执。上限后的最后一批只保留证据。"""
 

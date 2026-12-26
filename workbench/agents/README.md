@@ -134,7 +134,7 @@ print(result["messages"][-1].content)
 
 仅已记录的开发请求按[开发配置](../../backend/config/README.md)启用[本地排序](../retrieval/project_ranking.py)。直接加载资料或未启用本地排序时按标题筛选。排序不能删减根规则。用户明确给出 `workbench/monitor/backend/` 或 `workbench/monitor/frontend/` 路径且未同时提及业务目录或业务主题时，跳过同名的默认业务模块说明。显式指定的模块始终核验，不按用户文本补开文件。
 
-仓库启用 `gemma_code`，[角色选材](../retrieval/README.md#工作台接入)复用当前代码索引。该模式与 `static` 的文档均使用第 2 步原话排序，跳过提词与语义模型。[静态定位](../retrieval/code_search.py)只在工作台需求分析、执行、修复、测试和审查时提供最多三个不重叠的候选坐标。当前原话须在正向操作分句点名 Git 跟踪的相对路径。范围限 `workbench/monitor`、`workbench/monitor/backend`、`workbench/agents`、`workbench/workflow/intent`、`workbench/logger`、`workbench/workflow` 各目录直属 Python 文件，排除否定目标。最多四份，每份 256 KiB。历史、交接、模型输出及 import 均不能指定读取文件。每次复核[快照](../tools/file_snapshot.py)，仅在同一次调度内按路径和内容摘要复用解析结果。
+仓库使用 `static`。启用 `gemma_code` 时，[角色选材](../retrieval/README.md#工作台接入)复用当前代码索引。两种模式均使用第 2 步的原话为文档排序，跳过提词与语义模型。[静态定位](../retrieval/code_search.py)只在工作台需求分析、执行、修复、测试和审查时提供最多三个不重叠的候选坐标。当前原话须在正向操作分句点名 Git 跟踪的相对路径。范围限 `workbench/monitor`、`workbench/monitor/backend`、`workbench/agents`、`workbench/workflow/intent`、`workbench/logger`、`workbench/workflow` 各目录直属 Python 文件，排除否定目标。最多四份，每份 256 KiB。历史、交接、模型输出及 import 均不能指定读取文件。每次复核[快照](../tools/file_snapshot.py)，仅在同一次调度内按路径和内容摘要复用解析结果。
 
 角色入口复用现有项目资料区，`RecursiveCharacterTextSplitter` 和文档检索器不能解析 Python 作用域。[静态索引](../retrieval/code_index.py)使用标准库 AST 与相对导入解析，保留装饰器和限定名。基于源码词项 BM25、精确符号和标识符匹配排序，对候选内的一跳引用及有词项证据的调用方加权。静态引用可能漏掉动态分派或误判运行时绑定。未命中、文件不可用或索引失败时保留角色原有核查手段。日志只记固定事件及耗时，提示只增加坐标及核实说明。不得据此删减验收或扩大授权。见[索引](../../tests/test_code_index.py)和[角色提示测试](../../tests/test_code_search.py)。
 

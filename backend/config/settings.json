@@ -35,7 +35,7 @@
     "enabled": true,
     "auto_route": true,
     "agent_provider": "codex",
-    "project_retrieval": "gemma_code",
+    "project_retrieval": "static",
     "capture": {
       "enabled": true,
       "stages": {
@@ -70,6 +70,17 @@
       "directory": null,
       "level": "INFO",
       "backup_count": 14
+    },
+    "gemma_stages": {
+      "a": false,
+      "b": false,
+      "c": false,
+      "d": false,
+      "e": false,
+      "f": false,
+      "g": false,
+      "h": false,
+      "i": false
     }
   }
 }

@@ -33,7 +33,10 @@ from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.read_metrics import current_read_requests
 from workbench.tools.search_delivery import filter_search_results
 from workbench.tools.tool_reply import ToolBody, decode_reply
-from workbench.workflow.intent.task_state import MonitoringInterruptedError
+from workbench.workflow.intent.task_state import (
+    InvalidMaterialSelectionError,
+    MonitoringInterruptedError,
+)
 from workbench.workflow.task_store import check_cancellation
 
 from . import material_selection
@@ -915,7 +918,12 @@ class _Session:
         ):
             return reply
         previous = decisions.latest("g")
-        result = material_delivery.compact_reply(self.cwd, name, args, reply, self._guard_tools)
+        try:
+            result = material_delivery.compact_reply(self.cwd, name, args, reply, self._guard_tools)
+        except InvalidMaterialSelectionError:
+            if self.evaluation:
+                raise
+            return reply
         if result is not reply:
             if (selected := decisions.latest("g")) and selected != previous:
                 self._capture_keys[key] = selected
