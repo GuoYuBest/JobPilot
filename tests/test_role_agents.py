@@ -123,6 +123,10 @@ def test_same_manager_agent_switches_phases_without_leaking_into_discussion(
             expected = role_instructions(role, phase)
             assert system.content.endswith(expected)
             assert system.content.count(CODE_QUALITY_RULES) == 1
+            facts_rule = (
+                "必须以已核实的事实为依据提出建议，禁止编造，无法核实且不知道时直说不知道。"
+            )
+            assert system.content.count(facts_rule) == 1
             assert system.additional_kwargs[role_agents.ROLE_CHARS] == len(expected)
     assert grants == [True, False, False]
 
@@ -277,6 +281,11 @@ def test_role_rules_apply_once_without_jobpilot_documents(
     assert prompt.count(ROLE_PROMPTS[role]) == 1
     assert prompt.count(COMMON_RULES) == 1
     assert prompt.count(CODE_QUALITY_RULES) == 1
+    assert "默认保留现有调用方依赖的行为、接口契约和错误语义。" in prompt
+    assert (
+        "仅当本轮授权明确涵盖相关变更时，"
+        "才可在授权范围内调整，其他调用方依赖的行为、契约和错误语义仍须保留。" in prompt
+    )
     has_development_rules = role in (
         Role.FRONTEND_DEVELOPER,
         Role.BACKEND_DEVELOPER,
@@ -341,6 +350,11 @@ def test_compact_workbench_message_keeps_quality_rules_once(
     assert WORKBENCH_RULES[COMMON_RULES] in instructions
     assert CODE_QUALITY_RULES in instructions
     assert system.content.count(CODE_QUALITY_RULES) == 1
+    assert "默认保留现有调用方依赖的行为、接口契约和错误语义。" in instructions
+    assert (
+        "仅当本轮授权明确涵盖相关变更时，"
+        "才可在授权范围内调整，其他调用方依赖的行为、契约和错误语义仍须保留。" in instructions
+    )
     for marker in _BACKEND_REUSE_MARKERS:
         assert instructions.count(marker) == int(role == Role.BACKEND_DEVELOPER)
     sections = ("【职责】", "【核查】", "【交付】")
