@@ -11,6 +11,7 @@ from workbench.tools.evidence_scope import current_evidence
 from workbench.workflow.intent import ExecutionReport, ReviewReport, TaskBreakdown
 from workbench.workflow.intent.execution_report import StandaloneTestReport
 from workbench.workflow.intent.output_schema import render_role_schema
+from workbench.workflow.intent.simple_plan import SimplePlan
 from workbench.workflow.intent.work_plan import (
     DEVELOPERS,
     DailyRequirementAnalysis,
@@ -368,6 +369,7 @@ def build_role_contract(
     single_development: bool,
     planning_execution_authorized: bool = False,
     planning_development: bool = False,
+    simple_planning: bool = False,
     evidence_fields: frozenset[str] = frozenset(),
 ) -> tuple[str, str]:
     """返回本次阶段指令和输出契约。无结构化回执时契约为空。"""
@@ -380,6 +382,32 @@ def build_role_contract(
         warm,
         planning_execution_authorized=planning_execution_authorized,
     )
+    if simple_planning:
+        if (
+            role is not Role.PROJECT_MANAGER
+            or phase != "document"
+            or can_write
+            or fork
+            or warm
+            or in_evaluation()
+        ):
+            raise ValueError("仅日常只读项目经理可使用最小规划契约")
+        instructions += (
+            "在本轮一次返回 JSON。实际开发或测试填 intent=execution，"
+            "用户只讨论或要草案分别填 discussion、draft，缺少关键输入填 clarify，"
+            "超出角色职责填 unsupported。message 写简要答复或具体澄清问题。"
+            "非执行时 analysis、breakdown 均填 null。执行时 analysis 填已核实需求，"
+            "verdict=ready、questions 为空、single_delivery=null。"
+            "短写范围、依据、反例和可观察验收。验收案例至少一项正常及一项边界或失败。"
+            "只有改生产实现前必须验证旧行为时标 requires_preflight=true；"
+            "构建后的宿主验收用 verification_phase=host_delivery 且 requires_preflight=false。"
+            "不确定且没有可信依据时填 clarify。"
+            "breakdown 按宿主可用角色安排。开发任务写开发角色，独测依赖全部开发项。"
+            "仅测试时只列测试项。所有开发项与所有测试项分别合计覆盖原案例编号。"
+            "dispatch.assignments 为每项工作各设一个序号；存在开发项时另外设只读审查编号 0。"
+            "任务数量和依赖按最少可交付项确定。不得授予权限或直接执行。"
+        )
+        return instructions + REPORT_FINISH, render_role_schema(SimplePlan)
     report_rules, output_model = _report_rules(role, phase, can_write)
     instructions += report_rules
     if standard_tools and not (fork or warm or in_evaluation()):

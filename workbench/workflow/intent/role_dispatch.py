@@ -165,9 +165,16 @@ class RoleDispatch:
         phase: RolePhase | None = None,
         *,
         breakdown_correction: BreakdownCorrection | None = None,
+        simple_planning: bool = False,
     ) -> str:
         with agent_call_context(self.request_id, role) as call_id:
-            reply = self._invoke(role, phase, call_id, breakdown_correction=breakdown_correction)
+            reply = self._invoke(
+                role,
+                phase,
+                call_id,
+                breakdown_correction=breakdown_correction,
+                simple_planning=simple_planning,
+            )
             if phase is None and not reply.strip():
                 log_event("agent.empty", "角色未返回有效文本", level=logging.ERROR, role=role)
             return reply
@@ -204,6 +211,7 @@ class RoleDispatch:
         call_id: AgentCallId,
         *,
         breakdown_correction: BreakdownCorrection | None = None,
+        simple_planning: bool = False,
     ) -> str:
         material = prepare_input(
             self.state,
@@ -212,6 +220,7 @@ class RoleDispatch:
             self.roles,
             self.optional,
             breakdown_correction=breakdown_correction,
+            simple_planning=simple_planning,
         )
         if (
             self.host_planning is not None
@@ -293,6 +302,7 @@ class RoleDispatch:
                         self.planning_execution_authorized and is_planning
                     ),
                     planning_development=is_planning and not DEVELOPERS.isdisjoint(self.roles),
+                    simple_planning=simple_planning,
                     effort=effort,
                     metrics=metrics,
                     case_ids=self.state.document.case_ids

@@ -172,6 +172,17 @@ print(result.status, result.roles, result.message)
 
 ## 对话自动开发
 
+### 最小 Codex 线路
+
+新建日常需求可用 `uv run --locked --no-cache python -m workbench.workflow --simple-chat --execute`。
+标准输入仍是一份 UTF-8 JSON，包含 `text` 和可选的 `history`。入口只让项目经理在一次只读
+Codex 调用里判断意图并给出带验收条件的任务计划。不传 `--execute` 时只给项目经理答复权限。
+
+宿主校验分工、授权、依赖、案例覆盖、前置签收和监测后，沿用本机 Codex 角色执行。
+有开发任务时仍由独立测试与只读审查验收；只要求测试时只分派测试角色。规划或证据不合规时保留
+原编号并停止。最小入口使用静态项目资料，普通 `--chat`、纯文本调用和既有任务恢复沿用各自入口。
+参见[入口回归](../../tests/test_simple_chat.py)。
+
 在 Codex 中直接说明要做的改动。入口以 `--chat` 接收本轮原话和必要上文。[监测台](../monitor/backend/README.md#原任务人工决策)按原编号接收人工决定，不提供任意计划编辑或手动关联入口。无需复制 JSON、确认每个子任务或为同一轮重新分类。
 
 1. 入口独立核对本轮授权。对话或纯文本入口收到 `--execute`（Python 中为 `execute=True`），且配置允许写入、意图为 `execution`、候选角色均可执行、本轮日志可用时，开发请求才进入[自动开发流程](intent/README.md#自动开发流程)。纯文本开发请求同样需要项目经理、测试和审查模型，会增加调用次数。讨论、草案及纯文本单独测试保留按角色答复方式。

@@ -50,11 +50,13 @@ def main() -> int:
         default=True,
         help="已授权的 Codex 开发默认按需检索开发知识，使用 --no-codex-rag 可关闭本次检索",
     )
-    parser.add_argument("--chat", action="store_true", help="读取 Codex 对话的 JSON 需求和相关上文")
+    chat = parser.add_mutually_exclusive_group()
+    chat.add_argument("--chat", action="store_true", help="读取 Codex 对话的 JSON 需求和相关上文")
+    chat.add_argument("--simple-chat", action="store_true", help="由项目经理一次理解并规划新对话")
     args = parser.parse_args()
     try:
         payload = sys.stdin.buffer.read().decode("utf-8-sig")
-        text = _read_chat(payload) if args.chat else payload
+        text = _read_chat(payload) if args.chat or args.simple_chat else payload
     except UnicodeDecodeError:
         result = RouteResult(status="error", message="请使用 UTF-8 编码输入开发需求。")
     except ValidationError:
@@ -65,6 +67,7 @@ def main() -> int:
         try:
             use_knowledge = (
                 args.codex_rag
+                and not args.simple_chat
                 and args.execute
                 and not args.test_target
                 and not in_evaluation()
@@ -78,6 +81,7 @@ def main() -> int:
                     agent=args.agent,
                     test_targets=tuple(args.test_target),
                     project_manager_first=args.chat,
+                    simple_chat=args.simple_chat,
                 )
         except (OSError, ValueError):
             result = RouteResult(status="error", message="开发入口初始化失败，请检查配置和日志。")

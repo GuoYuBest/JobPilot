@@ -132,6 +132,7 @@ def _dispatch_request(
     verify_frontend: bool = False,
     trial: EvaluationPolicy | None = None,
     project_manager_first: bool = False,
+    simple_chat: bool = False,
 ) -> RouteResult:
     is_manual_resume = bool(session and session.task.revision and session.task.source == "manual")
     chat = text if isinstance(text, ChatRequest) and not is_manual_resume else None
@@ -153,6 +154,16 @@ def _dispatch_request(
         log_event("request.blocked", "开发入口未启用或拒绝递归调用", level=logging.WARNING)
         return RouteResult(status="unavailable", message="开发调用已关闭或禁止递归调用。")
     is_local = agent == "gemma"
+    if simple_chat and (
+        chat is None
+        or not project_manager_first
+        or session is None
+        or session.task.revision
+        or trial is not None
+        or in_evaluation()
+        or is_local
+    ):
+        return RouteResult(status="unavailable", message="最小线路仅接受新建的日常 Codex 对话。")
     if trial is not None and not (
         settings.standard_tools and settings.allow_writes and session and not session.task.revision
     ):
@@ -207,7 +218,13 @@ def _dispatch_request(
             build=development_build_id(),
             task=current_text,
         )
-    retrieval = settings.project_retrieval if is_request_tracked(request_id) else "rules"
+    retrieval = (
+        "static"
+        if simple_chat
+        else settings.project_retrieval
+        if is_request_tracked(request_id)
+        else "rules"
+    )
     root = evaluation_root()
     evaluation = current_evaluation()
     context = ProjectContext(root=root, workbench=True) if root else ProjectContext(workbench=True)
@@ -251,6 +268,7 @@ def _dispatch_request(
             project_manager_mode=("discussion" if execute is False else "classify")
             if project_manager_first
             else None,
+            simple_chat=simple_chat,
             recorder=session,
             host_planning=chat.host_planning if chat else None,
             execution_guard=partial(workspace_write, context.root, request_id)
@@ -267,8 +285,9 @@ def run_development(
     agent: AgentProvider | None = None,
     test_targets: tuple[str, ...] = (),
     project_manager_first: bool = False,
+    simple_chat: bool = False,
 ) -> RouteResult:
-    """仅供本机开发。桌面入口可指定由项目经理首接新对话。"""
+    """仅供本机开发。最小线路只用于新建的日常 Codex JSON 对话。"""
     return _run_development(
         text,
         execute=execute,
@@ -276,6 +295,7 @@ def run_development(
         agent=agent,
         test_targets=test_targets,
         project_manager_first=project_manager_first,
+        simple_chat=simple_chat,
     )
 
 
@@ -465,6 +485,7 @@ def _run_development(
     test_targets: tuple[str, ...] = (),
     snapshot: DevelopmentSnapshot | None = None,
     project_manager_first: bool = False,
+    simple_chat: bool = False,
 ) -> RouteResult:
     started = perf_counter()
     try:
@@ -496,6 +517,7 @@ def _run_development(
         agent=agent,
         test_targets=test_targets,
         project_manager_first=project_manager_first,
+        simple_chat=simple_chat,
     )
     return request()
 
@@ -511,11 +533,12 @@ def _run_request(
     agent: AgentProvider,
     test_targets: tuple[str, ...],
     project_manager_first: bool = False,
+    simple_chat: bool = False,
 ) -> RouteResult:
     original_id = session.request_id if session else None
     settings = snapshot.development
     desktop_chat = (
-        project_manager_first is True
+        (project_manager_first is True or simple_chat is True)
         and isinstance(text, ChatRequest)
         and session is None
         and not in_evaluation()
@@ -604,6 +627,7 @@ def _run_request(
                         capture=capture,
                         trial=trial,
                         project_manager_first=desktop_chat,
+                        simple_chat=simple_chat,
                     )
                 if session:
                     _record_result(session, result)

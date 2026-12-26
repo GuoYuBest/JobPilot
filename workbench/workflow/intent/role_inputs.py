@@ -180,8 +180,20 @@ def prepare_input(
     optional: frozenset[Role],
     *,
     breakdown_correction: BreakdownCorrection | None = None,
+    simple_planning: bool = False,
 ) -> dict[str, object] | None:
     """只允许调用方指定角色与阶段，输入从本轮状态重新投影，不接收外部字典。"""
+    if simple_planning:
+        if (
+            role is not Role.PROJECT_MANAGER
+            or phase != "document"
+            or state.status != "ready"
+            or state.phase != "intent"
+            or state.dispatch_runs
+            or breakdown_correction is not None
+        ):
+            raise ValueError("最小规划只允许项目经理接收新的原任务")
+        return AnalysisInput(roles=roles).model_dump(exclude_defaults=True)
     if breakdown_correction is not None and (
         role is not Role.PROJECT_MANAGER
         or phase != "breakdown"

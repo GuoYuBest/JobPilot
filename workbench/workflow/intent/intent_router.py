@@ -24,6 +24,7 @@ from .output_schema import parse_role_output
 from .plan_execution import Stop, run_plan
 from .role_dispatch import RoleDispatch
 from .role_inputs import BreakdownCorrection, BreakdownCorrectionReason
+from .simple_plan import SimplePlan
 from .task_state import (
     ModelInputError,
     MonitoringInterruptedError,
@@ -117,6 +118,7 @@ class IntentRouter:
         plan_execution: bool = False,
         prepare_only: bool = False,
         project_manager_mode: Literal["discussion", "classify"] | None = None,
+        simple_chat: bool = False,
         recorder: TaskRecorder | None = None,
         host_planning: HostPlanningMaterial | None = None,
         execution_guard: Callable[[], AbstractContextManager[None]] | None = None,
@@ -145,6 +147,54 @@ class IntentRouter:
         ):
             return RouteResult(status="unavailable", message="无法核对当前开发任务。")
         decision = recorder.state.decision if recorder else None
+        simple_plan = None
+        if simple_chat and project_manager_mode == "classify":
+            if not (
+                allow_execution
+                and decision is None
+                and recorder
+                and not prepare_only
+                and not recorder.is_evaluation
+                and not recorder.has_execution_handoff
+                and plan_execution
+                and models
+                and Role.PROJECT_MANAGER in models
+                and is_request_tracked(request_id)
+            ):
+                return RouteResult(
+                    status="unavailable", message="最小执行线路缺少有效授权、角色或监测。"
+                )
+            launch = RoleDispatch(
+                decision=IntentDecision(intent="discussion", summary="", targets=[]),
+                roles=tuple(
+                    role
+                    for role in models
+                    if ROLE_REGISTRY[role].can_execute
+                    and (execution_roles is None or role in execution_roles)
+                ),
+                request_id=request_id,
+                models=models,
+                text=text,
+                history=previous,
+                context=context,
+                recorder=recorder,
+                host_planning=host_planning,
+                prepare_only=False,
+                planning_execution_authorized=True,
+            )
+            planned = _ask_simple_manager(launch)
+            if isinstance(planned, RouteResult):
+                return planned
+            simple_plan = planned
+            assert planned.breakdown is not None
+            decision = IntentDecision(
+                intent="execution",
+                summary=planned.message,
+                targets=[
+                    Target(role=role, capability=ROLE_REGISTRY[role].capability, optional=False)
+                    for role in dict.fromkeys(item.role for item in planned.breakdown.tasks)
+                ],
+            )
         if (
             decision is None
             and project_manager_mode == "discussion"
@@ -250,7 +300,30 @@ class IntentRouter:
                 message="无法核对本次 JobPilot 请求编号与开发日志，未调用任何角色。",
             )
         if should_plan and recorder and recorder.state.decision is None:
-            recorder.save(status="ready", decision=decision)
+            if simple_plan is None:
+                recorder.save(status="ready", decision=decision)
+            else:
+                assert simple_plan.analysis is not None and simple_plan.breakdown is not None
+                try:
+                    document = simple_plan.analysis.to_document(
+                        allow_host_delivery=managed_preflight
+                    )
+                    if not simple_plan.breakdown.matches_roles(roles):
+                        raise ValueError("计划角色不匹配")
+                    simple_plan.breakdown.check_coverage(document)
+                except ValueError:
+                    recorder.save(status="unconfirmed", stop_reason="invalid_receipt")
+                    return RouteResult(
+                        status="error",
+                        intent=intent,
+                        message="项目经理的计划未通过校验，未启动执行角色。",
+                    )
+                recorder.save(
+                    status="ready",
+                    decision=decision,
+                    document=document,
+                    breakdown=simple_plan.breakdown,
+                )
         dispatch = RoleDispatch(
             decision=decision,
             roles=roles,
@@ -269,6 +342,42 @@ class IntentRouter:
         return _dispatch_roles(
             dispatch, DevelopmentFlow(request_id) if should_plan else None, execution_guard
         )
+
+
+def _ask_simple_manager(dispatch: RoleDispatch) -> SimplePlan | RouteResult:
+    """单次只读规划，完成记录先于任何后续角色选择落盘。"""
+    try:
+        dispatch.bind((Role.PROJECT_MANAGER,))
+        reply = dispatch.invoke(Role.PROJECT_MANAGER, "document", simple_planning=True)
+    except TaskPersistenceError:
+        raise
+    except Exception as error:
+        reason: StopReason = "agent_error"
+        if isinstance(error, MonitoringInterruptedError) or not is_request_tracked(
+            dispatch.request_id
+        ):
+            reason = "monitor_interrupted"
+        elif isinstance(error, UnconfirmedResultError):
+            reason = "unknown_result"
+        dispatch.save(status="unconfirmed", stop_reason=reason)
+        return RouteResult(status="error", message="项目经理规划中断，未启动执行角色。")
+    if not is_request_tracked(dispatch.request_id):
+        dispatch.save(status="unconfirmed", stop_reason="monitor_interrupted")
+        return RouteResult(status="error", message="项目经理规划监测中断，未启动执行角色。")
+    try:
+        result = parse_role_output(SimplePlan, reply)
+    except ValueError:
+        dispatch.save(status="unconfirmed", stop_reason="invalid_receipt")
+        return RouteResult(status="error", message="项目经理答复未通过校验，未启动执行角色。")
+    dispatch.save(status="unconfirmed")
+    if result.intent == "execution":
+        return result
+    status: Literal["clarify", "unsupported", "routed"] = (
+        "clarify"
+        if result.intent == "clarify"
+        else ("unsupported" if result.intent == "unsupported" else "routed")
+    )
+    return RouteResult(status=status, intent=result.intent, message=result.message)
 
 
 def _collect_review(reviews: dict[Role, ReuseReview], role: Role, review: ReuseReview) -> None:

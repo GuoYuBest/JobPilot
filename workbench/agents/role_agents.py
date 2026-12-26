@@ -99,7 +99,10 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
         configurable = ensure_config().get("configurable", {})
         phase = configurable.get("jobpilot_phase")
         instructions = role_instructions(
-            role, phase, workbench_rules=rules if context.workbench else ""
+            role,
+            phase,
+            workbench_rules=rules if context.workbench else "",
+            simple_planning=configurable.get("jobpilot_simple_planning") is True,
         )
         if context.workbench:
             if role in (Role.FRONTEND_DEVELOPER, Role.BACKEND_DEVELOPER) and (
@@ -183,6 +186,7 @@ def invoke_role(
     execution_role: Role | None,
     planning_execution_authorized: bool = False,
     planning_development: bool = False,
+    simple_planning: bool = False,
     effort: str | None = None,
     metrics: dict[str, object] | None = None,
     case_ids: tuple[int, ...] = (),
@@ -240,6 +244,7 @@ def invoke_role(
                 "jobpilot_execution_role": execution_role,
                 "jobpilot_planning_execution_authorized": planning_execution_authorized,
                 "jobpilot_planning_development": planning_development,
+                "jobpilot_simple_planning": simple_planning,
                 "jobpilot_single_development": isinstance(development, list)
                 and len(development) == 1,
             }

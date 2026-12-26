@@ -38,6 +38,13 @@ PROJECT_MANAGER_PROMPT = (
 )
 
 # 结构化规划的字段、验收和调度约束由适配器在对应阶段追加。
+SIMPLE_PLANNING_PROMPT = (
+    f"【职责】你是项目经理。{_LIMITS}\n"
+    f"【核查】{_FACTS}{_HOST_PLANNING}"
+    "仅核实理解本轮需求和分派所需的事项，保留原话限制。\n"
+    "【交付】一次返回本轮意图和答复；确须执行时同时给出简明的需求验收和任务分工。"
+)
+
 DOCUMENT_PROMPT = (
     f"【职责】你是项目经理。{_LIMITS}\n"
     f"【核查】{_FACTS}{_HOST_PLANNING}依据本轮原话和项目现状核实影响范围与依赖。"

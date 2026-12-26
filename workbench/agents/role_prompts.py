@@ -9,7 +9,12 @@ from types import MappingProxyType
 from .prompts.backend_developer import BACKEND_DEVELOPER_PROMPT
 from .prompts.code_reviewer import CODE_REVIEWER_PROMPT
 from .prompts.frontend_developer import FRONTEND_DEVELOPER_PROMPT
-from .prompts.project_manager import BREAKDOWN_PROMPT, DOCUMENT_PROMPT, PROJECT_MANAGER_PROMPT
+from .prompts.project_manager import (
+    BREAKDOWN_PROMPT,
+    DOCUMENT_PROMPT,
+    PROJECT_MANAGER_PROMPT,
+    SIMPLE_PLANNING_PROMPT,
+)
 from .prompts.shared_rules import (
     CODE_QUALITY_RULES,
     COMMON_RULES,
@@ -94,12 +99,14 @@ ROLE_PROMPTS: Mapping[Role, str] = MappingProxyType(
 _RULE_COVERAGE_SHA256 = "895fbbedd08071cf022c9fd2c55c96d8bc6fe43bc6a58548e0479d14c36a1f58"
 
 
-def role_instructions(role: Role, phase: str | None, *, workbench_rules: str = "") -> str:
+def role_instructions(
+    role: Role, phase: str | None, *, workbench_rules: str = "", simple_planning: bool = False
+) -> str:
     """按宿主阶段选用指令，仅在根规则已完整覆盖时缩短重复的共享段。"""
     prompt = ROLE_PROMPTS[role]
     if role is Role.PROJECT_MANAGER:
         if phase == "document":
-            prompt = _compose_prompt(DOCUMENT_PROMPT)
+            prompt = _compose_prompt(SIMPLE_PLANNING_PROMPT if simple_planning else DOCUMENT_PROMPT)
         elif phase == "breakdown":
             prompt = _compose_prompt(BREAKDOWN_PROMPT)
     if phase not in ("document", "breakdown", "task", "repair", "test", "review"):
