@@ -158,6 +158,25 @@ def test_development_recovery_rechecks_monitoring_and_cancellation(
         assert not session.pending
 
 
+def test_read_only_review_recovery_keeps_original_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("workbench.models.codex_workspace._PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr("workbench.models.swe_driver.os.set_blocking", Mock())
+    monkeypatch.setattr(swe_driver, "monotonic", lambda: 61.0)
+    with request_context("a" * 32):
+        session = _native_session(
+            tmp_path, role=Role.CODE_REVIEWER, standard_tools=True, write=False
+        )
+        session.started = 1.0
+        session.timeout = 60
+        session.recovering_development = True
+        child = Mock()
+        with pytest.raises(subprocess.TimeoutExpired):
+            swe_driver._exchange(child, session, warning_seconds=10, timeout=60)
+        child.stdout.read.assert_not_called()
+
+
 @pytest.mark.parametrize("standard_tools", (False, True))
 @pytest.mark.parametrize("ephemeral", (False, True))
 def test_workbench_role_requires_ephemeral_thread(

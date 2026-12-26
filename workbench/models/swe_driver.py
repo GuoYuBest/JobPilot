@@ -40,6 +40,7 @@ from workbench.workflow.intent.task_state import (
     InvalidMaterialSelectionError,
     MonitoringInterruptedError,
 )
+from workbench.workflow.intent.work_plan import ReviewReport
 from workbench.workflow.task_store import check_cancellation
 
 from . import material_selection
@@ -323,12 +324,11 @@ class _Session:
         self._start_turn(5)
 
     def start_development_recovery(self, budget_tokens: int | None) -> bool:
-        """在同一存活线程内处理已核实的开发缺口，最终回执仍由原流程校验。"""
+        """在同一存活线程内处理已核实的证据缺口，最终回执仍由原流程校验。"""
         if (
             budget_tokens is None
             or not self.native_role
             or self.evaluation
-            or not self.can_write
             or not self.events.has_completed
             or self.events.has_failed
             or self.evidence is None
@@ -341,18 +341,40 @@ class _Session:
             or (context_tokens := self.meter.context_tokens) is None
         ):
             return False
-        try:
-            report = parse_role_output(ExecutionReport, self.reply)
-        except ValueError:
+        if context_tokens >= budget_tokens:
             return False
-        hint = self.evidence.recovery_hint(claimed_complete=report.status == "completed")
-        if hint is None:
+        if self.review_diff_pages:
+            try:
+                review = parse_role_output(ReviewReport, self.reply)
+            except ValueError:
+                return False
+            if review.status != "completed":
+                return False
+            self._guard_tools()
+            paths = self.evidence.review_recovery_paths(self.recheck_review)
+            if not paths:
+                return False
+            instruction = (
+                "当前完整审查回执缺少以下文件的签收差异。留在本次只读审查，保留已签收的资料，"
+                "只补清单内文件。用 git_diff(path=文件, page_start=0)，逐文件使用 page_digest 和"
+                "上一页 end 串行续读到 total，再按原契约提交回执。不能完整阅读时据实返回 blocked。"
+                + json.dumps(paths, ensure_ascii=False)
+            )
+        elif self.can_write:
+            try:
+                report = parse_role_output(ExecutionReport, self.reply)
+            except ValueError:
+                return False
+            hint = self.evidence.recovery_hint(claimed_complete=report.status == "completed")
+            if hint is None:
+                return False
+            instruction = (
+                "在本开发项当前状态继续一次。"
+                + hint
+                + "保留已完成改动和原授权，不从头重跑。必须实际复验；仍受阻就据实返回回执。"
+            )
+        else:
             return False
-        instruction = (
-            "在本开发项当前状态继续一次。"
-            + hint
-            + "保留已完成改动和原授权，不从头重跑。必须实际复验；仍受阻就据实返回回执。"
-        )
         if context_tokens + estimate_tokens(instruction) > budget_tokens:
             return False
         meter = TurnMeter(self.meter.role)
@@ -364,7 +386,10 @@ class _Session:
         self._start_turn(_RECOVERY_TURN_REQUEST)
         self.recovering_development = True
         self.events.has_completed = False
-        log_event("execution.recovery", "开发角色继续处理已核实的问题", role=self.events.role)
+        if self.review_diff_pages:
+            log_event("execution.recovery", "审查角色补读已核实的差异缺口", role=self.events.role)
+        else:
+            log_event("execution.recovery", "开发角色继续处理已核实的问题", role=self.events.role)
         return True
 
     def _respond(self, message: _Object) -> None:
@@ -1098,8 +1123,10 @@ def _exchange(
     os.set_blocking(source.fileno(), False)
     os.set_blocking(target.fileno(), False)
     entries, lines = session.entries, session.lines
-    session.started = last = monotonic()
-    session.timeout = timeout
+    last = monotonic()
+    if not (session.review_diff_pages and session.recovering_development):
+        session.started = last
+        session.timeout = timeout
     has_warned = False
     while not session.events.has_completed and not session.parent_ready:
         session.check_timeout()

@@ -127,9 +127,14 @@ class CodexCall:
                             self.settings.context.budget_tokens
                             if phased_role
                             and standard_tools
-                            and can_write
-                            and role in DEVELOPERS
-                            and phase in ("task", "repair")
+                            and (
+                                (can_write and role in DEVELOPERS and phase in ("task", "repair"))
+                                or (
+                                    not can_write
+                                    and role is Role.CODE_REVIEWER
+                                    and phase == "review"
+                                )
+                            )
                             else None
                         ),
                         meter=start_meter(

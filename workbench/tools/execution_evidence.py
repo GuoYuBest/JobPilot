@@ -33,6 +33,7 @@ _CHECKS = _TESTS | {"check_diff", "type_check", "run_lint", "verify_frontend"}
 _GIT = {"git_diff", "git_status"}
 _REJECTED_CHECK_INPUT = {"invalid_arguments", "invalid_path", "invalid_test"}
 _MAX_HUNKS = 3
+_MAX_REVIEW_RECOVERY_PATHS = 16
 type _Recheck = Callable[[list[tuple[str, object]]], Iterator[ToolBody]]
 
 
@@ -211,6 +212,13 @@ class _ReviewPages:
     parts: list[str]
 
 
+@dataclass(frozen=True, slots=True)
+class _ReviewRecovery:
+    status: str
+    diffs: dict[str, bytes]
+    files: dict[str, bytes]
+
+
 class _Review:
     """只核对沙箱可见改动。清单、正文回执均来自当前只读审查。"""
 
@@ -379,52 +387,80 @@ class _Review:
         elif not self.added <= self.files.keys():
             log_event("agent.review.added", "审查缺少新增文件全文", role=Role.CODE_REVIEWER)
         else:
-            # 只有原覆盖齐全才能复核。按文件比对，避免完整差异超出单次工具上限。
-            calls: list[tuple[str, object]] = [("git_status", {})]
-            for path in self.diffs:
-                page_args = (
-                    {"page_start": 0, "page_digest": self.paged[path][0]}
-                    if path in self.paged
-                    else {}
-                )
-                calls.append(("git_diff", {"path": path, **page_args}))
-            calls.extend(("read_batch", {"items": [path]}) for path in self.files)
-            status_digest = sha256(self.status.encode()).digest()
-            digests = [status_digest, *self.diffs.values(), *self.files.values()]
-            pages = [
-                None,
-                *(self.paged.get(path) for path in self.diffs),
-                *([None] * len(self.files)),
-            ]
-            for body, digest, paged in zip(recheck(calls), digests, pages, strict=True):
-                if body.status == "error" or body.truncated or "[redacted]" in body.text:
-                    log_event(
-                        "agent.review.unavailable", "审查无法复核变更", role=Role.CODE_REVIEWER
-                    )
-                    return False
-                if paged is None:
-                    matches = sha256(body.text.encode()).digest() == digest
-                else:
-                    page = parse_diff_page(body.text)
-                    matches = page is not None and (page.start, page.digest, page.total) == (
-                        0,
-                        *paged,
-                    )
-                if not matches:
-                    log_event("agent.review.stale", "审查清单或文件已变化", role=Role.CODE_REVIEWER)
-                    return False
-            if self.paged:
-                # 差异和状态同批会共享状态快照，末次检查须在另一沙箱批次独立执行。
-                (last_status,) = recheck([("git_status", {})])
-                if (
-                    last_status.status != "ok"
-                    or last_status.truncated
-                    or last_status.text != self.status
-                ):
-                    log_event("agent.review.stale", "审查清单或文件已变化", role=Role.CODE_REVIEWER)
-                    return False
-            return True
+            return self._matches_current(recheck) and (
+                not self.paged or self._status_current(recheck)
+            )
         return False
+
+    def _matches_current(self, recheck: _Recheck) -> bool:
+        # 按文件比对，避免完整差异超出单次工具上限。
+        calls: list[tuple[str, object]] = [("git_status", {})]
+        for path in self.diffs:
+            page_args = (
+                {"page_start": 0, "page_digest": self.paged[path][0]} if path in self.paged else {}
+            )
+            calls.append(("git_diff", {"path": path, **page_args}))
+        calls.extend(("read_batch", {"items": [path]}) for path in self.files)
+        digests = [
+            sha256(self.status.encode()).digest(),
+            *self.diffs.values(),
+            *self.files.values(),
+        ]
+        pages = [None, *(self.paged.get(path) for path in self.diffs), *([None] * len(self.files))]
+        for body, digest, paged in zip(recheck(calls), digests, pages, strict=True):
+            if body.status == "error" or body.truncated or "[redacted]" in body.text:
+                log_event("agent.review.unavailable", "审查无法复核变更", role=Role.CODE_REVIEWER)
+                return False
+            if paged is None:
+                matches = sha256(body.text.encode()).digest() == digest
+            else:
+                page = parse_diff_page(body.text)
+                matches = page is not None and (page.start, page.digest, page.total) == (0, *paged)
+            if not matches:
+                log_event("agent.review.stale", "审查清单或文件已变化", role=Role.CODE_REVIEWER)
+                return False
+        return True
+
+    def _status_current(self, recheck: _Recheck) -> bool:
+        # 同批会共享状态快照，末次检查须在另一沙箱批次独立执行。
+        (current,) = recheck([("git_status", {})])
+        if current.status == "ok" and not current.truncated and current.text == self.status:
+            return True
+        log_event("agent.review.stale", "审查清单或文件已变化", role=Role.CODE_REVIEWER)
+        return False
+
+    def prepare_recovery(
+        self, expected: frozenset[str], recheck: _Recheck
+    ) -> tuple[tuple[str, ...], _ReviewRecovery] | None:
+        missing = tuple(sorted(self.tracked - self.diffs.keys()))
+        if (
+            not self.status
+            or not expected <= self.tracked | self.added
+            or not self.added <= self.files.keys()
+            or not 1 <= len(missing) <= _MAX_REVIEW_RECOVERY_PATHS
+            or not self._matches_current(recheck)
+        ):
+            return None
+        calls: list[tuple[str, object]] = [
+            ("git_diff", {"path": p, "page_start": 0}) for p in missing
+        ]
+        diff_digests = self.diffs.copy()
+        for path, body in zip(missing, recheck(calls), strict=True):
+            page = (
+                parse_diff_page(body.text)
+                if body.status == "ok" and not body.truncated and "[redacted]" not in body.text
+                else None
+            )
+            if (
+                page is None
+                or page.start != 0
+                or not page.text.startswith(f"diff --git a/{path} b/{path}\n")
+            ):
+                return None
+            diff_digests[path] = bytes.fromhex(page.digest)
+        if not self._status_current(recheck):
+            return None
+        return missing, _ReviewRecovery(self.status, diff_digests, self.files.copy())
 
 
 def supports_preflight(role: Role) -> bool:
@@ -460,6 +496,7 @@ class _Turn:
         self._rejected_check_input = False
         self._unverified_edit = False
         self._review_pages: dict[str, tuple[str, dict[str, Any], ToolBody]] = {}
+        self._review_recovery: _ReviewRecovery | None = None
 
     def _mark_unknown(self) -> None:
         self.is_confirmed = False
@@ -799,9 +836,37 @@ class _Turn:
             return "本轮已有改动，但当前版本缺少通过的测试。核对实际差异并补做最终检查。"
         return None
 
+    def review_recovery_paths(self, recheck: _Recheck) -> tuple[str, ...]:
+        """只识别已签收清单中的差异缺口，宿主预读不计作模型覆盖。"""
+        if (
+            self.review is None
+            or self._review_recovery is not None
+            or not self.is_confirmed
+            or not self.diff_read
+            or self.active
+            or self.pending
+            or self.finished
+        ):
+            return ()
+        if prepared := self.review.prepare_recovery(self.expected, recheck):
+            paths, self._review_recovery = prepared
+            return paths
+        return ()
+
     def finish(self, recheck: _Recheck) -> None:
         if self.review and self.is_confirmed and not self.active and not self.pending:
-            self.review_complete = self.review.covers(self.expected, recheck)
+            recovery = self._review_recovery
+            if recovery is not None and (
+                recovery.status != self.review.status
+                or recovery.diffs != self.review.diffs
+                or recovery.files != self.review.files
+            ):
+                log_event(
+                    "agent.review.recovery_incomplete", "补读后审查覆盖仍无法核实", role=self.role
+                )
+                self.review_complete = False
+            else:
+                self.review_complete = self.review.covers(self.expected, recheck)
         self.finished = True
 
     def snapshot(self) -> VerificationEvidence:

@@ -4,6 +4,7 @@ import json
 import subprocess
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from pathlib import Path
 from threading import Barrier
 from typing import Any
@@ -993,6 +994,139 @@ def test_managed_developer_can_recover_in_one_live_thread(tmp_path: Path, case: 
     assert proof and proof.has_verified is (case in ("assertion", "input", "complete"))
     if case == "unknown":
         assert not proof.is_confirmed
+
+
+@pytest.mark.parametrize(
+    "case", ["missing", "incomplete", "stale", "changed", "blocked", "invalid", "unknown", "budget"]
+)
+def test_managed_review_recovers_only_signed_missing_diffs(tmp_path: Path, case: str) -> None:
+    role = Role.CODE_REVIEWER
+    root, command = codex_command("codex", False, native_role=True)
+    schema = tmp_path / "schema.json"
+    schema.write_text("{}", encoding="utf8")
+    output = tmp_path / "reply.json"
+    status = f" M {_FILE}\n M {_SOURCE}"
+    current = {
+        _FILE: _PATCH,
+        _SOURCE: f"diff --git a/{_SOURCE} b/{_SOURCE}\n@@ -1 +1,100 @@\n"
+        + ("+" + "x" * 46 + "\n") * 100,
+    }
+    exchanges: list[tuple[object, _Session]] = []
+
+    def read(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "git_status":
+            return agent_tools._result(status, name=name)
+        if args.get("include_status"):
+            return agent_tools._result(
+                f"[git_status]\n{status}\n[git_diff]\n… [truncated]", name=name
+            )
+        diff = current[args["path"]]
+        if (start := args.get("page_start")) is not None:
+            digest = sha256(diff.encode()).hexdigest()
+            assert args.get("page_digest", digest) == digest
+            end = min(start + 3800, len(diff))
+            diff = f"[git_diff_page {digest} {start} {end} {len(diff)}]\n" + diff[start:end]
+        return agent_tools._result(diff, name=name)
+
+    def batch(*args: Any) -> list[dict[str, Any]]:
+        return [read(name, parameters) for name, parameters in args[-1]]
+
+    def exchange(child: object, session: _Session, *args: object) -> None:
+        exchanges.append((child, session))
+        first = len(exchanges) == 1
+        if first:
+            session.receive(b'{"id":1,"result":{}}')
+            session.receive(
+                json.dumps(
+                    dict(id=2, result=_native_handshake(root, ephemeral=True, write=False))
+                ).encode()
+            )
+        request = json.loads(session.pending)
+        assert request["method"] == "turn/start"
+        assert request["params"]["threadId"] == session.thread_id
+        turn_id = "initial" if first else "continue"
+        session.receive(
+            json.dumps(dict(id=request["id"], result={"turn": {"id": turn_id}})).encode()
+        )
+        session.pending = b""
+        _event(session, "turn/started", turn={"id": turn_id})
+        if first:
+            _invoke_once(session, "git_diff", {"include_status": True})
+            overrides: dict[str, Any] = {"contentItems": []} if case == "unknown" else {}
+            _invoke_once(session, "git_diff", {"path": _FILE}, **overrides)
+            if case == "stale":
+                current[_FILE] = _PATCH.replace("+new", "+edited")
+        else:
+            instruction = request["params"]["input"][0]["text"]
+            assert _SOURCE in instruction and _FILE not in instruction
+            assert not session.can_write
+            if case == "changed":
+                current[_SOURCE] = current[_SOURCE].replace("x" * 46, "y" * 46)
+            page_args: dict[str, Any] = {"path": _SOURCE, "page_start": 0}
+            while True:
+                result = _invoke_once(session, "git_diff", page_args)
+                page = check_tools.parse_diff_page(decode_reply("git_diff", result).text)
+                assert page is not None
+                if page.end == page.total or case == "incomplete":
+                    break
+                page_args.update(page_start=page.end, page_digest=page.digest)
+        last = dict(inputTokens=35, cachedInputTokens=2, outputTokens=8, reasoningOutputTokens=3)
+        total = {key: value * len(exchanges) for key, value in last.items()}
+        _event(session, "thread/tokenUsage/updated", tokenUsage={"total": total, "last": last})
+        text = json.dumps(
+            dict(
+                status="blocked" if case == "blocked" else "completed", message=turn_id, defects=[]
+            )
+        )
+        _event(
+            session,
+            "item/completed",
+            item=dict(
+                type="agentMessage",
+                id=f"message-{turn_id}",
+                phase="final_answer",
+                text="invalid" if case == "invalid" else text,
+            ),
+        )
+        _event(session, "turn/completed", turn={"id": turn_id, "status": "completed"})
+
+    with (
+        request_context(),
+        collect_evidence(role) as stage,
+        patch.object(swe_driver, "_open_child") as opened,
+        patch.object(swe_driver, "_exchange", exchange),
+        patch.object(swe_driver, "_finish") as finish,
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(agent_tools, "is_request_tracked", return_value=True),
+        patch.object(agent_tools, "call_read_batch", side_effect=batch),
+        patch.object(agent_tools, "recheck_review_batch", side_effect=batch),
+        patch("workbench.logger.codex_events.log_event"),
+    ):
+        swe_driver.run_metered(
+            [*command, "--output-schema", str(schema), "--output-last-message", str(output), "-"],
+            prompt=b"fake",
+            cwd=root,
+            env={},
+            events=CodexEvents(role),
+            warning_seconds=10,
+            timeout=60,
+            meter=TurnMeter(role.value),
+            standard_tools=True,
+            evaluation=False,
+            native_role=True,
+            development_recovery_budget=1 if case == "budget" else 1000,
+        )
+
+    continues = case in ("missing", "incomplete", "changed")
+    assert len(exchanges) == 1 + continues
+    assert all(child is exchanges[0][0] and s is exchanges[0][1] for child, s in exchanges)
+    opened.assert_called_once()
+    finish.assert_called_once()
+    proof = stage.snapshot()
+    assert proof and proof.review_complete is (None if case == "unknown" else case == "missing")
+    assert proof.is_confirmed is (case != "unknown")
+    if continues:
+        assert json.loads(output.read_text("utf8"))["message"] == "continue"
 
 
 @pytest.mark.parametrize(
