@@ -885,9 +885,12 @@ def test_paged_diff_only_reaches_sandbox_in_daily_read_only_review(mode: str) ->
             )
             _respond_to_session(session, 3, {"turn": {"id": "test-turn"}})
             session.pending = b""
-        spec = next(
-            tool for group in session.tools for tool in group["tools"] if tool["name"] == "git_diff"
-        )
+        tools = []
+        for group in session.tools:
+            entries = group["tools"]
+            assert isinstance(entries, list)
+            tools.extend(entries)
+        spec = next(tool for tool in tools if tool["name"] == "git_diff")
         assert ("page_start" in spec["inputSchema"]["properties"]) is (mode == "review")
         if mode == "review":
             assert _invoke_once(session, "git_diff", args) == reply

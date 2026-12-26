@@ -412,6 +412,9 @@ def _decode_task(request_id: str, revision: int, snapshot: str, digest: bytes) -
         if record is task:
             # 旧快照可以缺少格式标记和来源。普通任务没有关联修复元数据。
             fields = fields | {"schema_version", "source", "repair_origin", "execution_handoff"}
+        elif record is task.state:
+            # 增加计划返工之前的快照没有返工记录。
+            fields = fields | {"plan_rework"}
         if fields != type(record).model_fields.keys():
             raise ValueError("开发任务快照字段不完整")
     if "history" not in task.request.model_fields_set:
@@ -466,6 +469,14 @@ class TaskSession:
     @property
     def state(self) -> TaskState:
         return self.task.state
+
+    @property
+    def is_evaluation(self) -> bool:
+        return self.task.is_evaluation
+
+    @property
+    def has_execution_handoff(self) -> bool:
+        return self.task.execution_handoff is not None
 
     def claim(
         self,

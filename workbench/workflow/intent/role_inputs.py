@@ -6,10 +6,11 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 
 from workbench.agents import Role
 from workbench.agents.role_agents import RolePhase
+from workbench.tools.execution_evidence import supports_preflight
 
 from .execution_report import CallSite, validate_call_sites
 from .handoff import project_material
-from .task_state import TaskState
+from .task_state import PlanRework, TaskState
 from .work_plan import DEVELOPERS, CodeDefect, Priority, RequirementDocument
 
 
@@ -24,6 +25,8 @@ class AnalysisInput(_Input):
 
 class BreakdownInput(AnalysisInput):
     document: RequirementDocument
+    plan_rework: PlanRework | None = None
+    preflight_roles: tuple[Role, ...] = ()
 
 
 class _Hint(_Input):
@@ -166,7 +169,15 @@ def prepare_input(
             raise ValueError("已有计划不允许直接调用")
         return None
     if phase in ("document", "breakdown"):
-        if role != Role.PROJECT_MANAGER or phase != state.phase:
+        rework = state.plan_rework
+        revising = (
+            phase == "breakdown"
+            and state.status == "ready"
+            and rework is not None
+            and rework.original == state.breakdown
+            and rework.completed_ids == state.completed_ids
+        )
+        if role != Role.PROJECT_MANAGER or (phase != state.phase and not revising):
             raise ValueError("规划阶段不符")
         candidates = tuple(r for r in roles if r in optional)
         if phase == "document":
@@ -174,9 +185,15 @@ def prepare_input(
                 return None
             return AnalysisInput(roles=roles, optional=candidates).model_dump()
         assert state.document is not None
-        return BreakdownInput(roles=roles, optional=candidates, document=state.document).model_dump(
-            exclude={"document": {"cases"}}, exclude_defaults=True
-        )
+        return BreakdownInput(
+            roles=roles,
+            optional=candidates,
+            document=state.document,
+            plan_rework=rework if revising else None,
+            preflight_roles=tuple(candidate for candidate in roles if supports_preflight(candidate))
+            if revising
+            else (),
+        ).model_dump(by_alias=True, exclude={"document": {"cases"}}, exclude_defaults=True)
     if (role, phase) != state.next_assignment() or (
         role != Role.CODE_REVIEWER and role not in roles
     ):

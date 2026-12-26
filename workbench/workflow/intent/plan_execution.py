@@ -4,13 +4,15 @@ import logging
 from collections.abc import Callable
 from typing import Literal
 
+from workbench.agents import Role
 from workbench.logger import is_request_tracked, log_event
 from workbench.logger.workflow_progress import Note
 from workbench.tools.execution_evidence import supports_preflight
 
 from .development_flow import DevelopmentFlow
+from .output_schema import parse_role_output
 from .role_dispatch import RoleDispatch
-from .task_state import RepairBatch, Report, Step, TaskState
+from .task_state import MonitoringInterruptedError, PlanRework, RepairBatch, Report, Step, TaskState
 from .work_plan import (
     MAX_REPAIR_ROUNDS,
     IndependentTestReport,
@@ -19,6 +21,66 @@ from .work_plan import (
 )
 
 type Stop = tuple[Literal["error", "unavailable", "clarify"], str]
+
+
+def _unsupported_preflight(state: TaskState, plan: TaskBreakdown, managed: bool) -> tuple[int, ...]:
+    # 只核对尚未执行的首次开发项，不改变已保存的开发和返修依据。
+    return tuple(
+        number
+        for number in plan.developer_ids[len(state.reports) :]
+        if state.requires_preflight(number, plan=plan)
+        and not (managed and supports_preflight(plan.tasks[number - 1].role))
+    )
+
+
+def _revise_preflight(
+    dispatch: RoleDispatch, flow: DevelopmentFlow, plan: TaskBreakdown, unsupported: tuple[int, ...]
+) -> bool:
+    """仅将已核实的开工能力冲突退回只读规划，且只接受未开工后缀的改派。"""
+    state = dispatch.state
+    if (
+        state.plan_rework is not None
+        or state.batches
+        or state.status != "ready"
+        or state.document is None
+        or not dispatch.recorder
+        or dispatch.prepare_only
+        or not dispatch.planning_execution_authorized
+        or not dispatch.managed_preflight
+        or dispatch.recorder.is_evaluation
+        or dispatch.recorder.has_execution_handoff
+        or not any(supports_preflight(role) for role in dispatch.roles)
+    ):
+        return False
+    runs = state.receipt_runs()
+    if len(runs) != len(state.reports) or any(
+        run.proof is None or not run.proof.is_confirmed for run in runs
+    ):
+        return False
+    rework = PlanRework(
+        original=plan, completed_ids=state.completed_ids, unsupported_ids=unsupported
+    )
+    dispatch.save(plan_rework=rework)
+    flow.start_plan_rework()
+    reply = dispatch.invoke(Role.PROJECT_MANAGER, "breakdown")
+    if not is_request_tracked(dispatch.request_id):
+        raise MonitoringInterruptedError("计划返工后无法核对执行监测")
+    try:
+        proposal = parse_role_output(TaskBreakdown, reply)
+        proposal.check_coverage(state.document)
+        rework.check_checkpoint(proposal)
+        if not proposal.matches_roles(dispatch.roles, dispatch.optional) or _unsupported_preflight(
+            state, proposal, dispatch.managed_preflight
+        ):
+            raise ValueError("返工计划超出授权或仍缺少开工签收能力")
+    except ValueError:
+        log_event("agent.plan.rework_rejected", "返工计划未通过宿主校验", level=logging.WARNING)
+        return False
+    dispatch.bind(task.role for task in proposal.tasks)
+    dispatch.save(status="ready", breakdown=proposal)
+    flow.restore(dispatch.state, needs_review=True)
+    log_event("agent.plan.reworked", "已按原任务更新待执行计划")
+    return True
 
 
 def _changes(
@@ -70,14 +132,12 @@ def run_plan(
     assert plan is not None
     for number, prior in state.saved_reports():
         collect(number, prior)
-    # 只核对尚未执行的首次开发项，不改变已保存的开发和返修依据。
-    unsupported = tuple(
-        number
-        for number in plan.developer_ids[len(state.reports) :]
-        if state.requires_preflight(number)
-        and not (dispatch.managed_preflight and supports_preflight(plan.tasks[number - 1].role))
-    )
-    if unsupported:
+    unsupported = _unsupported_preflight(state, plan, dispatch.managed_preflight)
+    if unsupported and _revise_preflight(dispatch, flow, plan, unsupported):
+        state = dispatch.state
+        assert state.breakdown is not None
+        plan = state.breakdown
+    elif unsupported:
         dispatch.save(status="blocked", stop_reason="preflight_unsupported")
         flow.block_preflight()
         targets = "、".join(f"T{i}" for i in unsupported)

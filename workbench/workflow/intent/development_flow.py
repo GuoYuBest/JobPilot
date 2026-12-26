@@ -104,6 +104,7 @@ class DevelopmentFlow:
         self._publish()
 
     def record_plan(self, plan: TaskBreakdown, *, needs_review: bool) -> None:
+        self._tasks.clear()
         for number in plan.task_order:
             task = plan.tasks[number - 1]
             self._tasks[number] = TaskProgress[Role](
@@ -159,6 +160,11 @@ class DevelopmentFlow:
     def block_preflight(self) -> None:
         self._stage = "development"
         self.stop("blocked", Note.PREFLIGHT_UNSUPPORTED)
+
+    def start_plan_rework(self) -> None:
+        self._stage = "breakdown"
+        self._set_stage("breakdown", "running")
+        self._publish()
 
     def block_review(self) -> None:
         self._stage = "review"

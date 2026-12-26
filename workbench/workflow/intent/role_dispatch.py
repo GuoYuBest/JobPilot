@@ -206,14 +206,14 @@ class RoleDispatch:
             and role in self.roles
             and phase in (None, "task", "test", "repair")
         )
-        number = self.state.task_id
+        number = None if is_planning else self.state.task_id
         plan = self.state.breakdown
         # prepare_input 已核对 ready、当前任务及其角色阶段，额外限制到有前端覆盖的项。
         can_verify_frontend = (
             self.verify_frontend is True and can_execute and covers_frontend(plan, number)
         )
         effort = prior = None
-        if plan:
+        if plan and not is_planning:
             repairs = 0
             if phase == "repair":
                 repairs = sum(number in b.finding.repair_ids(plan) for b in self.state.batches)
@@ -292,7 +292,7 @@ class RoleDispatch:
                 before,
                 read_counts(),
                 prior,
-                stage.snapshot() if plan else None,
+                stage.snapshot() if plan and not is_planning else None,
                 agent_call_id=call_id,
                 read_stats=stats_after.delta(stats_before) if stats_after is not None else None,
                 read_quality=quality_after.delta(quality_before)

@@ -156,6 +156,31 @@ class RepairBatch(BaseModel):
             fix.check_development(is_repair=True)
 
 
+class PlanRework(BaseModel):
+    """一次开工能力改派。历史计划和已验收前缀随原任务保存。"""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid", hide_input_in_errors=True)
+    original: TaskBreakdown
+    completed_ids: tuple[int, ...]
+    unsupported_ids: tuple[int, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def check_original(self) -> Self:
+        if self.original.developer_ids[: len(self.completed_ids)] != self.completed_ids or not (
+            set(self.unsupported_ids) <= set(self.original.developer_ids[len(self.completed_ids) :])
+        ):
+            raise ValueError("计划返工须沿用已完成前缀及待开工开发项")
+        return self
+
+    def check_checkpoint(self, proposal: TaskBreakdown) -> None:
+        if proposal.developer_ids[: len(self.completed_ids)] != self.completed_ids or any(
+            proposal.tasks[number - 1] != self.original.tasks[number - 1]
+            or proposal.dispatch.assignment(number) != self.original.dispatch.assignment(number)
+            for number in self.completed_ids
+        ):
+            raise ValueError("计划返工不能修改已核实的任务及指派")
+
+
 class TaskState(BaseModel):
     """按实际调度顺序存放回执，暂停位置由已验证的前缀唯一确定。"""
 
@@ -172,6 +197,7 @@ class TaskState(BaseModel):
     batches: tuple[RepairBatch, ...] = Field(default=(), max_length=MAX_REPAIR_ROUNDS + 1)
     stop_reason: StopReason | None = None
     interrupted_report: ExecutionReport | IndependentTestReport | ReviewReport | None = None
+    plan_rework: PlanRework | None = None
 
     def next_assignment(self) -> tuple[Role, Step]:
         """只从当前回执前缀决定角色和阶段。"""
@@ -215,8 +241,8 @@ class TaskState(BaseModel):
                 return run.proof
         return None
 
-    def requires_preflight(self, number: int) -> bool:
-        plan = self.breakdown
+    def requires_preflight(self, number: int, *, plan: TaskBreakdown | None = None) -> bool:
+        plan = plan or self.breakdown
         return bool(
             plan
             and self.document
@@ -419,6 +445,14 @@ class TaskState(BaseModel):
         if plan:
             assert self.document is not None
             plan.check_coverage(self.document)
+            if self.plan_rework:
+                self.plan_rework.original.check_coverage(self.document)
+                self.plan_rework.check_checkpoint(plan)
+                prefix = self.reports[: len(self.plan_rework.completed_ids)]
+                if len(prefix) != len(self.plan_rework.completed_ids) or any(
+                    report.status != "completed" for report in prefix
+                ):
+                    raise ValueError("计划返工缺少原完成回执")
             if any(run.proof for run in self.dispatch_runs):
                 self._check_proofs(plan)
             for number, report in zip(plan.task_order, self.reports, strict=False):
@@ -429,6 +463,8 @@ class TaskState(BaseModel):
                         raise ValueError("开发后的测试须提交独立测试回执")
                 elif not plan.developer_ids or number not in plan.test_ids:
                     raise ValueError("独立测试回执与任务不符")
+        elif self.plan_rework:
+            raise ValueError("计划返工缺少原计划")
         if self.batches:
             self._check_repairs()
         elif self.repair_rounds:
@@ -498,5 +534,11 @@ class TaskRecorder(Protocol):
 
     @property
     def state(self) -> TaskState: ...
+
+    @property
+    def is_evaluation(self) -> bool: ...
+
+    @property
+    def has_execution_handoff(self) -> bool: ...
 
     def save(self, **changes: object) -> None: ...

@@ -671,11 +671,14 @@ def test_unsupported_preflight_stops_before_any_write_role(
         **_DOCUMENT,
         "acceptance": [{**_CASES[0], "requires_preflight": True}, *_CASES[1:]],
     }
+    plan = _development_plan(*({**_BACKEND_TASK, "role": role} for role in roles))
+    rework_replies = (plan,) if roles == (_BACKEND, _FRONTEND) else ()
     _set_replies(
         cli,
         _decision("execution", *roles),
         json.dumps(document),
-        _development_plan(*({**_BACKEND_TASK, "role": role} for role in roles)),
+        plan,
+        *rework_replies,
     )
     with patch("workbench.models.codex_process.run_metered", side_effect=cli):
         if saved_plan:
@@ -695,13 +698,14 @@ def test_unsupported_preflight_stops_before_any_write_role(
             assert result.request_id == request_id
         else:
             result = run_development(ChatRequest(text="按城市筛选岗位"), execute=True)
-            _assert_permissions(cli, ["read-only"] * 3)
+            _assert_permissions(cli, ["read-only"] * (3 + len(rework_replies)))
 
     assert result.status == "unavailable" and result.request_id
     assert "无法签收开工测试" in result.message and f"开发项 {unsupported}。" in result.message
     stopped = get_development_task(result.request_id)
     assert stopped and stopped.state.status == "blocked"
     assert stopped.state.stop_reason == "preflight_unsupported"
+    assert (stopped.state.plan_rework is not None) is bool(rework_replies)
     assert not stopped.state.reports and stopped.state.repair_rounds == 0
     assert {run.phase for run in stopped.state.dispatch_runs} <= {"document", "breakdown"}
     with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8765") as client:
@@ -709,6 +713,49 @@ def test_unsupported_preflight_stops_before_any_write_role(
             f"/api/tasks/{result.request_id}", headers={"Sec-Fetch-Site": "same-origin"}
         ).json()
     assert detail["stop_reason"] == "preflight_unsupported" and detail["actions"] == []
+
+
+def test_unsupported_remaining_preflight_preserves_saved_development_receipt(cli: Mock) -> None:
+    document = {
+        **_DOCUMENT,
+        "acceptance": [_CASES[0], {**_CASES[1], "requires_preflight": True}, *_CASES[2:]],
+    }
+    _set_replies(
+        cli,
+        _decision("execution", _BACKEND, _FRONTEND),
+        json.dumps(document),
+        _development_plan(
+            {**_BACKEND_TASK, "case_ids": [1]},
+            {
+                **_BACKEND_TASK,
+                "role": _FRONTEND,
+                "case_ids": list(range(2, len(_CASES) + 1)),
+                "dependsOn": [1],
+            },
+        ),
+    )
+
+    def checkpoint(dispatch: role_dispatch.RoleDispatch, *_: object) -> None:
+        dispatch.save(reports=(_REPORT,))
+        raise SystemExit
+
+    with patch("workbench.models.codex_process.run_metered", side_effect=cli):
+        with (
+            patch("workbench.workflow.intent.intent_router.run_plan", side_effect=checkpoint),
+            pytest.raises(SystemExit),
+        ):
+            run_development(ChatRequest(text="模拟误派后续验收"), execute=True)
+        (request_id,) = list_development_task_ids()
+        pending = get_development_task(request_id)
+        assert pending and pending.state.completed_ids == (1,)
+        cli.reset_mock()
+        result = resume_development(request_id, expected_revision=pending.revision, execute=True)
+
+    assert result.status == "unavailable" and result.request_id == request_id
+    stopped = get_development_task(request_id)
+    assert stopped and stopped.state.stop_reason == "preflight_unsupported"
+    assert stopped.state.reports == (_REPORT,) and stopped.state.completed_ids == (1,)
+    cli.assert_not_called()
 
 
 def test_task_detail_keeps_signed_preflight_when_test_receipt_is_missing(
@@ -813,7 +860,7 @@ def test_rejected_check_input_can_be_corrected_only_with_matching_receipt(signed
     def execute(session: _Session) -> None:
         _verify(session)
         reply = agent_tools._result(error="invalid_test")
-        overrides = {} if signed else {"contentItems": []}
+        overrides: dict[str, Any] = {} if signed else {"contentItems": []}
         with patch.object(agent_tools, "call_tool", return_value=reply):
             _invoke_once(session, "run_tests", {"path": "wrong"}, status="failed", **overrides)
         assert session.evidence is not None
@@ -1595,7 +1642,7 @@ def test_review_requires_signed_pages_and_current_full_digest(case: str) -> None
             if page.end == page.total:
                 break
             args = dict(path=_FILE, page_start=page.end, page_digest=page.digest)
-        assert page.end == page.total and i >= 2
+        assert page is not None and page.end == page.total and i >= 2
         if case == "stale":
             raw.return_value = diff.replace(" pass\n", " changed\n")
         turn.finish(recheck)

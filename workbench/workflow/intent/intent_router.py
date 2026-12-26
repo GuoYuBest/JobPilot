@@ -451,7 +451,9 @@ def _run_roles(
         dispatch.bind(task.role for task in plan.tasks)
 
         def collect(number: int | None, report: Report) -> None:
-            role = plan.tasks[number - 1].role if number else Role.CODE_REVIEWER
+            active_plan = dispatch.state.breakdown
+            assert active_plan is not None
+            role = active_plan.tasks[number - 1].role if number else Role.CODE_REVIEWER
             label = f"T{number} · {role.value}" if number else role.value
             replies.append(f"【{label}】\n{report.message}")
             if isinstance(report, ExecutionReport | IndependentTestReport) and report.reuse_review:
