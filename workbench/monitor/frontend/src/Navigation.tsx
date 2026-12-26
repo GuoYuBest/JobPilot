@@ -6,7 +6,7 @@ import {
 
 type LivePage = {
   view: 'todos' | 'assist' | 'monitor' | 'overview' | 'questions' | 'quiz' | 'swe' | 'gemma' | 'rag-effects'
-    | 'experiments' | 'compare' | 'settings' | 'cases' | 'datasets' | 'knowledge' | 'rag'
+    | 'experiments' | 'compare' | 'settings' | 'cases' | 'datasets' | 'knowledge' | 'rag' | 'roles'
   href: string
   label: string
 }
@@ -63,7 +63,7 @@ const sections: Section[] = [
   },
   {
     label: 'Agent 管理', icon: Bot, pages: [
-      planned('#agents', '角色管理', '查看各个 Agent 的职责、可用工具和操作权限。'),
+      { href: '#agents', view: 'roles', label: '角色管理' },
       planned('#models', '模型配置', '为不同角色配置模型、推理强度和上下文预算。'),
       planned('#prompts', '提示词', '管理角色提示词的版本，比较改动并回退到已验证的版本。'),
       planned('#workflows', '工作流', '配置任务分派、测试、审查和返工流程。'),

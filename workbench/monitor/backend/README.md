@@ -82,6 +82,10 @@ POST `/api/cases/review` 限 32 KiB，按[严格契约](../../capture/cases.py)�
 - `monitor_events.py` 通过 Pydantic 严格校验时间戳、级别、请求编号、角色、工具类型及指标。复用角色枚举、开发日志的条目编号规则和[标签校验](../../logger/llm_log.py)。`message` 由事件对应的固定中文说明、已验证的摘要或操作标签、失败原因重建。文件中的原始文案、命令、路径、参数、堆栈及额外字段不会返回。
 - 运行监测与质量概览共用 [MonitorEvent](monitor_events.py) 的事件白名单。检索词提取、检索降级、语义与精排模型加载及评分、请求摘要保存失败只展示固定文案和已校验的事件字段。新增日志类型时须同步登记并验证实时窗口和历史读取。未知事件仍计入跳过数。
 
+## 角色管理
+
+`GET /api/roles` 复用本机同源访问校验，从[角色注册表](../../agents/README.md#角色注册)返回 `{id, name, description, can_execute}` 数组。`can_execute` 表示角色具备执行能力，实际执行仍需当轮宿主授权。接口只读且不接受查询参数，响应不包含提示词或内部工具权限。见[监测接口回归](../../../tests/test_monitor_api.py)。
+
 ## Gemma 评测
 
 [排序统计](gemma_reports.py)在各组得分中提供 `ranking_cases`、`recall_at_5`、`rerank_recall_at_5` 和 `mrr`。仅返回可核实指标。新轮次复核名次范围、去重、命中数和静态前三项。旧轮次须核对本地固定题库 SHA-256、题号、目标数和实际主定义命中后才复算 MRR。初排重放附档 `output/tests/initial-<题库与源码联合摘要>.json` 限 128 KiB，包含 `snapshot` 与按题号列出的前五个原始限定名 `initial`。校验摘要、同一题集、静态主定义前缀、截断状态及清单范围后标注 `initial_replayed`。缺失或损坏时保留原报告，初排缺测。接口不运行检索或模型，也不暴露候选。见[检索评分与用例](../../../tests/test_gemma_reports.py)。

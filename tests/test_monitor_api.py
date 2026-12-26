@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from starlette.types import Message, Scope
 
 from backend.config import DevelopmentLogSettings, DevelopmentSettings
-from workbench.agents import Role
+from workbench.agents import ROLE_REGISTRY, Role
 from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
 from workbench.logger.codex_events import CodexEvents
 from workbench.monitor.backend.event_feed import EventFeed, iter_history
@@ -408,6 +408,63 @@ def test_monitor_keeps_development_recovery_bound_to_role_call() -> None:
     )
     assert row.role is Role.BACKEND_DEVELOPER and row.agent_call_id == call_id
     assert row.model_dump()["message"] == "开发角色继续处理已核实的问题"
+
+
+def test_roles_expose_only_public_registry_fields(tmp_path: Path) -> None:
+    expected = {
+        Role.PROJECT_MANAGER: ("项目经理", False),
+        Role.BACKEND_DEVELOPER: ("后端开发工程师", True),
+        Role.FRONTEND_DEVELOPER: ("前端开发工程师", True),
+        Role.TEST_ENGINEER: ("测试工程师", True),
+        Role.CODE_REVIEWER: ("代码审查员", False),
+    }
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
+        response = client.get("/api/roles", headers={"Sec-Fetch-Site": "same-origin"})
+
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    rows = response.json()
+    assert len(rows) == len(ROLE_REGISTRY)
+    assert {row["id"] for row in rows} == {role.value for role in ROLE_REGISTRY}
+    for row in rows:
+        role = Role(row["id"])
+        name, can_execute = expected[role]
+        assert row == {
+            "id": role.value,
+            "name": name,
+            "description": ROLE_REGISTRY[role].description,
+            "can_execute": can_execute,
+        }
+        assert row["can_execute"] is can_execute
+
+
+def test_roles_reject_cross_origin_access(tmp_path: Path) -> None:
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
+        response = client.get(
+            "/api/roles",
+            headers={"Origin": "http://127.0.0.1:9999", "Sec-Fetch-Site": "cross-site"},
+        )
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "仅支持本机同源访问"}
+
+
+def test_roles_reject_query_parameters(tmp_path: Path) -> None:
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
+        response = client.get("/api/roles?role=unknown", headers={"Sec-Fetch-Site": "same-origin"})
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "接口不接收查询参数"}
+
+
+def test_roles_reject_same_origin_post(tmp_path: Path) -> None:
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
+        response = client.post(
+            "/api/roles", json={}, headers={"Origin": _ORIGIN, "Sec-Fetch-Site": "same-origin"}
+        )
+
+    assert response.status_code == 405
+    assert response.json() == {"detail": "Method Not Allowed"}
 
 
 def test_only_local_read_only_access(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

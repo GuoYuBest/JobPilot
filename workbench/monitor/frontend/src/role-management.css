@@ -1,0 +1,40 @@
+.role-management {
+  grid-row: 3;
+  width: min(100%, 1100px);
+  margin-inline: auto;
+  padding-block-start: 28px;
+}
+.role-list table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+.role-list :is(th, td) {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+.role-list thead {
+  color: var(--sub);
+  background: var(--selected);
+}
+.role-list tbody tr:last-child > * {
+  border-bottom: 0;
+}
+.role-list th:first-child,
+.role-list :is(th, td):last-child {
+  width: 1%;
+  white-space: nowrap;
+}
+.role-list td {
+  color: var(--sub);
+  overflow-wrap: anywhere;
+}
+.role-message {
+  margin: 0;
+  padding: 22px;
+  color: var(--sub);
+}
+.role-message p {
+  margin: 0 0 12px;
+}

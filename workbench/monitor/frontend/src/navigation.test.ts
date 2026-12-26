@@ -5,6 +5,11 @@ import { mountMonitor } from './monitor-test-page.ts'
 
 function navigation({ page, browser }: Awaited<ReturnType<typeof mountMonitor>>) {
   const primary = () => page.one('header').one('nav')
+  const rolePage = () => {
+    const main = page.all('main').find(node => node.attributes.get('aria-labelledby') === 'role-management-title')
+    assert.ok(main, '应显示角色管理主区域')
+    return main
+  }
   const secondary = (group: string) => {
     const nav = page.all('nav').find(item => item.attributes.get('aria-label') === group + '导航')
     assert.ok(nav, group + '应显示二级导航')
@@ -16,7 +21,7 @@ function navigation({ page, browser }: Awaited<ReturnType<typeof mountMonitor>>)
       browser.dispatchEvent(new Event('hashchange'))
     })
   }
-  return { primary, secondary, navigate }
+  return { primary, secondary, navigate, rolePage }
 }
 
 test('规划入口只展示说明，跨组切换保留请求，刷新可直达且不接管错误片段', async (t) => {
@@ -26,7 +31,7 @@ test('规划入口只展示说明，跨组切换保留请求，刷新可直达�
     return Response.json([])
   })
   const ui = await mountMonitor(t, 'fixture')
-  const { primary, secondary, navigate } = navigation(ui)
+  const { primary, secondary, navigate, rolePage } = navigation(ui)
   const checkPlan = (label: string) => {
     const panel = ui.page.all('main').find(main => main.attributes.get('class')?.split(' ').includes('planned'))
     assert.ok(panel)
@@ -51,7 +56,6 @@ test('规划入口只展示说明，跨组切换保留请求，刷新可直达�
     ['工作台', '人工确认', '#approvals'],
     ['工作台', '交付记录', '#deliveries'],
     ['质量评测', '评分规则', '#scoring'],
-    ['Agent 管理', '角色管理', '#agents'],
     ['Agent 管理', '模型配置', '#models'],
     ['Agent 管理', '提示词', '#prompts'],
     ['Agent 管理', '工作流', '#workflows'],
@@ -67,7 +71,6 @@ test('规划入口只展示说明，跨组切换保留请求，刷新可直达�
     assert.equal(link.attributes.get('aria-current'), 'page')
     assert.match(link.attributes.get('title') ?? '', /规划中/)
     if (hash === '#logs') assert.match(secondary(group).textContent, /3 项规划中/)
-    if (hash === '#agents') assert.match(secondary(group).textContent, /全部规划中/)
   }
   await navigate('#training')
   checkPlan('模型训练')
@@ -84,11 +87,52 @@ test('规划入口只展示说明，跨组切换保留请求，刷新可直达�
   ui.browser.location.hash = '#agents'
   reads.length = 0
   await ui.refresh()
-  checkPlan('角色管理')
-  assert.equal(reads.length, 0)
+  assert.ok(ui.page.one('h1', '角色管理'))
+  assert.equal(document.title, '角色管理 · JobPilot')
+  assert.deepEqual(reads, ['/api/roles'])
+  assert.match(rolePage().textContent, /暂无已注册的 Agent 角色/)
   await navigate('#agents&request=fixture')
   assert.ok(ui.page.one('h2', '请求链接无效'))
   assert.equal(ui.page.all('main').length, 1)
+})
+
+test('角色管理只读展示服务端清单，读取失败后可重试', async t => {
+  const roles = [
+    { id: 'reader', name: '模拟审查角色', description: '审查实现并报告问题', can_execute: false },
+    { id: 'writer', name: '模拟开发角色', description: '实现并验证改动', can_execute: true },
+  ]
+  let finishRead: (response: Response) => void = () => assert.fail('应启动角色列表请求')
+  let reads = 0
+  t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    if (path !== '/api/roles') return Response.json([])
+    reads += 1
+    assert.equal(options.method, 'GET')
+    assert.equal(options.mode, 'same-origin')
+    return new Promise<Response>(resolve => { finishRead = resolve })
+  })
+  const ui = await mountMonitor(t, 'fixture')
+  const { primary, secondary, navigate, rolePage } = navigation(ui)
+  await navigate('#agents')
+  assert.match(rolePage().textContent, /正在读取角色列表/)
+  assert.equal(primary().one('a', 'Agent 管理').attributes.get('aria-current'), 'true')
+  const nav = secondary('Agent 管理')
+  assert.equal(nav.one('a', '角色管理').attributes.get('aria-current'), 'page')
+  assert.equal(nav.one('a', '角色管理').attributes.get('aria-description'), undefined)
+  assert.match(nav.textContent, /5 项规划中/)
+  await act(async () => finishRead(Response.json({ detail: '模拟服务异常' }, { status: 503 })))
+  assert.match(rolePage().textContent, /角色列表读取失败/)
+  assert.equal(rolePage().all('table').length, 0)
+  await ui.fire(rolePage().one('button', '重试'))
+  assert.match(rolePage().textContent, /正在读取角色列表/)
+  await act(async () => finishRead(Response.json([roles[0], roles[0]])))
+  assert.match(rolePage().textContent, /角色列表读取失败/)
+  await ui.fire(rolePage().one('button', '重试'))
+  await act(async () => finishRead(Response.json(roles)))
+  assert.deepEqual(rolePage().one('table').one('tbody').all('tr').map(row => row.textContent), [
+    '模拟审查角色审查实现并报告问题只读', '模拟开发角色实现并验证改动授权后可执行',
+  ])
+  assert.equal(rolePage().all('button').length, 0)
+  assert.equal(reads, 3)
 })
 
 test('知识与训练仅列三项，旧链接刷新后保留分组且不选中二级项', async t => {

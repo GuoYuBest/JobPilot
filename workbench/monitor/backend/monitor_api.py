@@ -13,10 +13,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import RequestResponseEndpoint
 
 from backend.config import get_development_settings
+from workbench.agents import ROLE_REGISTRY, Role
 from workbench.evaluation.evaluation_store import EvaluationReport, evaluate_history
 from workbench.evaluation.question_bank import QuestionBank, read_question_bank
 from workbench.logger.llm_log import get_llm_log_directory
@@ -60,9 +62,11 @@ _POLL_SECONDS = 1.0
 _logger = logging.getLogger("uvicorn.monitor")
 _DAILY_DETAIL_ROUTE = DAILY_PATH + "/{request_id}"
 _DAILY_DETAIL_PATH = re.compile(rf"{DAILY_PATH}/{TASK_ID_PATTERN}")
+_ROLES_PATH = "/api/roles"
 _JSON_ROUTES = (
     COMPARISON_PATH,
     DAILY_PATH,
+    _ROLES_PATH,
     "/api/rag/effects",
     *KNOWLEDGE_ROUTES,
     *CANDIDATE_ROUTES,
@@ -75,6 +79,13 @@ _JSON_ROUTES = (
     SWE_PATH,
     SWE_HISTORY_PATH,
 )
+
+
+class _PublicRole(BaseModel):
+    id: Role
+    name: str
+    description: str
+    can_execute: bool
 
 
 async def _check_access(request: Request, call_next: RequestResponseEndpoint) -> Response:
@@ -184,6 +195,18 @@ def create_app(
     async def invalid_input(request: Request, error: RequestValidationError) -> Response:
         # FastAPI 默认的校验错误含 input，不能回显补充说明或未授权参数。
         return JSONResponse({"detail": "请核对操作、版本和必填字段"}, status_code=422)
+
+    @app.get(_ROLES_PATH)
+    def get_roles() -> list[_PublicRole]:
+        return [
+            _PublicRole(
+                id=role,
+                name=definition.name,
+                description=definition.description,
+                can_execute=definition.can_execute,
+            )
+            for role, definition in ROLE_REGISTRY.items()
+        ]
 
     @app.get("/api/events", response_model_exclude_none=True)
     def get_events() -> EventBatch:

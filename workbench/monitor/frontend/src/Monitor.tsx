@@ -17,6 +17,7 @@ import { History } from './History'
 import { ModelBadge } from './ModelBadge'
 import { currentPage, MainNavigation, PlannedPanel, SectionNavigation, SettingsLink } from './Navigation'
 import { usePlanDetails } from './PlanDetails'
+import { RoleManagement } from './RoleManagement'
 import { executionFlow, persistedTrace } from './execution-flow'
 import { CopyId, Details, Metrics, Quality, RequestOverview, StatePill } from './Details'
 import FlowPanel from './FlowPanel'
@@ -321,6 +322,7 @@ export function Monitor() {
       <SectionNavigation page={page} monitorHref={monitorHref} />
       {view === 'planned' && <PlannedPanel page={page} monitorHref={monitorHref} />}
       {view === 'todos' && <TodoList />}
+      {view === 'roles' && <RoleManagement />}
       {knowledge && (
         <Suspense fallback={<main role="status">正在加载{page.label}…</main>}>
           <KnowledgePanel key={view} search={view === 'rag'} />

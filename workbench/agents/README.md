@@ -38,7 +38,7 @@
 
 只读注册表 `ROLE_REGISTRY` 以 `Role` 为键。[意图路由](../workflow/intent/README.md)使用角色标识、`capability` 和 `description` 判断职责范围。完整的 `prompt` 由对应 Agent 使用，`ROLE_PROMPTS` 从注册表生成。能力标识不授予工具权限。
 
-新增角色时，在 [prompts/](prompts/README.md) 编写专属指令，在[角色配置](role_prompts.py)中增加 `Role` 成员和对应的 `RoleDefinition`，写明能力标识、适用范围和明确的职责边界。同步更新角色测试和说明，重启进程后路由即可读取新角色，无需额外维护角色清单。
+新增角色时，在 [prompts/](prompts/README.md) 编写专属指令，在[角色配置](role_prompts.py)中增加 `Role` 成员和对应的 `RoleDefinition`，写明能力标识、中文名称 `name`、适用范围和明确的职责边界。同步更新角色测试和说明。路由和[角色管理接口](../monitor/backend/README.md#角色管理)在进程重启后从同一注册表读取角色。
 
 ## 离线调用
 

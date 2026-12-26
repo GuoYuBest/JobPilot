@@ -38,11 +38,12 @@ class Role(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class RoleDefinition:
-    """能力标识和职责简介供意图识别使用，完整提示词仅供对应角色使用。"""
+    """集中定义角色的公开信息和内部路由及提示配置。"""
 
     prompt: str = field(repr=False)
     capability: str
     description: str
+    name: str
     can_execute: bool = False
 
 
@@ -56,6 +57,7 @@ ROLE_REGISTRY: Mapping[Role, RoleDefinition] = MappingProxyType(
         Role.PROJECT_MANAGER: RoleDefinition(
             prompt=_compose_prompt(PROJECT_MANAGER_PROMPT),
             capability="requirements",
+            name="项目经理",
             description="项目经理负责软件需求分析、拆分、优先级和验收标准，不接收无法归类的请求。",
         ),
         Role.BACKEND_DEVELOPER: RoleDefinition(
@@ -63,6 +65,7 @@ ROLE_REGISTRY: Mapping[Role, RoleDefinition] = MappingProxyType(
                 BACKEND_DEVELOPER_PROMPT, DEVELOPMENT_RULES, LOGGING_RULES, VERIFICATION_RULES
             ),
             capability="backend",
+            name="后端开发工程师",
             description="后端开发工程师负责服务接口、业务逻辑、数据库和模型集成的设计与实现。",
             can_execute=True,
         ),
@@ -71,12 +74,14 @@ ROLE_REGISTRY: Mapping[Role, RoleDefinition] = MappingProxyType(
                 FRONTEND_DEVELOPER_PROMPT, DEVELOPMENT_RULES, VERIFICATION_RULES
             ),
             capability="frontend",
+            name="前端开发工程师",
             description="前端开发工程师负责网页、组件、交互和接口对接，不承接 Logo 等品牌设计。",
             can_execute=True,
         ),
         Role.TEST_ENGINEER: RoleDefinition(
             prompt=_compose_prompt(TEST_ENGINEER_PROMPT, LOGGING_RULES, VERIFICATION_RULES),
             capability="testing",
+            name="测试工程师",
             description="测试工程师负责测试方案、用例、测试代码和测试执行，根据记录分析缺陷。",
             can_execute=True,
         ),
@@ -85,6 +90,7 @@ ROLE_REGISTRY: Mapping[Role, RoleDefinition] = MappingProxyType(
                 CODE_REVIEWER_PROMPT, DEVELOPMENT_RULES, LOGGING_RULES, VERIFICATION_RULES
             ),
             capability="review",
+            name="代码审查员",
             description="代码审查员只读审查提供的代码和改动，指出质量、规范与回归风险。",
         ),
     }
