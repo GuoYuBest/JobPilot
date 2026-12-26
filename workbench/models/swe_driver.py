@@ -20,6 +20,7 @@ from typing import Any
 from workbench.agents import ROLE_REGISTRY, Role
 from workbench.capture import decisions
 from workbench.capture.reads import observe_batch
+from workbench.context.context_compression import estimate_tokens
 from workbench.knowledge import procedures, runtime
 from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.logger.codex_events import CodexEvents
@@ -33,6 +34,8 @@ from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.read_metrics import current_read_requests
 from workbench.tools.search_delivery import filter_search_results
 from workbench.tools.tool_reply import ToolBody, decode_reply
+from workbench.workflow.intent.execution_report import ExecutionReport
+from workbench.workflow.intent.output_schema import parse_role_output
 from workbench.workflow.intent.task_state import (
     InvalidMaterialSelectionError,
     MonitoringInterruptedError,
@@ -42,7 +45,7 @@ from workbench.workflow.task_store import check_cancellation
 from . import material_selection
 from .event_stream import READ_SIZE, EventLines
 from .native_usage import NativeUsage
-from .role_thread import NativeRoleThread, NativeThreadUsage, check_thread_id
+from .role_thread import check_thread_id
 
 type _Object = dict[str, Any]
 
@@ -72,6 +75,7 @@ def codex_effort_option(native_role: bool) -> str:
 _READ_WINDOW_SECONDS = 0.040
 _WARM_TOOL_FLAGS = ("--disable", "shell_tool")
 _TURN_START_REQUEST = 3
+_RECOVERY_TURN_REQUEST = 6
 
 _PROFILES = {
     "read-only": (":read-only", "readOnly"),
@@ -119,7 +123,6 @@ class _Session:
         evaluation_effort: str | None = CODEX_EFFORT,
         is_parent: bool = False,
         native_role: bool = False,
-        role_thread: NativeRoleThread | None = None,
     ) -> None:
         # 只消费宿主 codex_command 生成的参数，拒绝不认识的新开关。
         if (
@@ -133,13 +136,7 @@ class _Session:
             if evaluation or is_parent or not isinstance(events.role, Role):
                 raise ValueError("原生角色会话仅限工作台生产角色")
             self.args.extend(("--disable", "multi_agent_v2", "-c", "agents.enabled=false"))
-        elif role_thread is not None:
-            raise ValueError("缺少原生角色会话入口")
         self.native_role = native_role
-        self.role_thread = role_thread
-        self.thread_authority = ""
-        self.thread_usage: NativeThreadUsage | None = None
-        self.thread_totals: _Object = {}
         self.is_parent = is_parent
         self.parent_ready = False
         self.parent_id = ""
@@ -202,12 +199,6 @@ class _Session:
                 raise ValueError("角色与工具权限不符")
             turn_tools = agent_tools.tool_specs(self.can_write, role=events.role)
             self.tools = turn_tools
-            # The App Server retains registrations on resume. Only the current
-            # turn's allowlist below can dispatch a tool.
-            if role_thread and role_thread.register_frontend_check:
-                self.tools = agent_tools.tool_specs(
-                    self.can_write, role=events.role, register_frontend_check=True
-                )
             self.evidence = bind_evidence(self.request_id, events.role, cwd)
         self.tool_names = {
             tool["name"]
@@ -280,15 +271,7 @@ class _Session:
         self.usage: _Object = {}
         self.previous_turn = ""
         self.previous_usage: _Object = {}
-        if role_thread and (usage := role_thread.resume_usage) is not None:
-            meter.resume_counts(
-                (usage.input_tokens, usage.cached_input_tokens, usage.output_tokens),
-                usage.cache_write_input_tokens,
-                usage.cache_write_input_tokens or 0,
-            )
-            self.previous_usage = usage.model_dump(
-                exclude={"context_tokens", "cache_write_input_tokens"}, exclude_none=True
-            )
+        self.recovering_development = False
         self.entries: deque[bytes] = deque()
         self.lines = EventLines(self.entries.append)
         self.items: dict[str, int] = {}
@@ -330,6 +313,51 @@ class _Session:
         self.entries, self.lines = previous.entries, previous.lines
         self._start_turn(5)
 
+    def start_development_recovery(self, budget_tokens: int | None) -> bool:
+        """在同一存活线程内处理已核实的开发缺口，最终回执仍由原流程校验。"""
+        if (
+            budget_tokens is None
+            or not self.native_role
+            or self.evaluation
+            or not self.can_write
+            or not self.events.has_completed
+            or self.events.has_failed
+            or self.evidence is None
+            or self.pending_id
+            or self.pending
+            or self.queued_reads
+            or self.previous_turn
+            or not self.turn_id
+            or not self.usage
+            or (context_tokens := self.meter.context_tokens) is None
+        ):
+            return False
+        try:
+            report = parse_role_output(ExecutionReport, self.reply)
+        except ValueError:
+            return False
+        hint = self.evidence.recovery_hint(claimed_complete=report.status == "completed")
+        if hint is None:
+            return False
+        instruction = (
+            "在本开发项当前状态继续一次。"
+            + hint
+            + "保留已完成改动和原授权，不从头重跑。必须实际复验；仍受阻就据实返回回执。"
+        )
+        if context_tokens + estimate_tokens(instruction) > budget_tokens:
+            return False
+        meter = TurnMeter(self.meter.role)
+        meter.resume_from(self.meter)
+        self.previous_turn, self.previous_usage = self.turn_id, self.usage
+        self.turn_id, self.reply, self.usage = "", "", {}
+        self.meter = meter
+        self.turn["input"] = [{"type": "text", "text": instruction, "text_elements": []}]
+        self._start_turn(_RECOVERY_TURN_REQUEST)
+        self.recovering_development = True
+        self.events.has_completed = False
+        log_event("execution.recovery", "开发角色继续处理已核实的问题", role=self.events.role)
+        return True
+
     def _respond(self, message: _Object) -> None:
         if (
             type(message.get("id")) is not int
@@ -344,12 +372,7 @@ class _Session:
         if self.pending_id == 1:
             options: _Object = {}
             method = "thread/start"
-            if self.role_thread and self.role_thread.resume_thread_id is not None:
-                if not self.previous_usage:
-                    raise ValueError("无法核实上一轮原生会话的上下文及用量")
-                method = "thread/resume"
-                options.update(threadId=self.role_thread.resume_thread_id, excludeTurns=True)
-            elif self.parent_id:
+            if self.parent_id:
                 method = "thread/fork"
                 options.update(
                     threadId=self.parent_id, path=str(self.history_path), excludeTurns=True
@@ -374,7 +397,7 @@ class _Session:
                     raise ValueError("预热来源未核实")
                 method = "thread/resume"
             elif method != "thread/resume":
-                options["ephemeral"] = not self.is_parent and self.role_thread is None
+                options["ephemeral"] = not self.is_parent
             self.pending = _encode(method="initialized") + _encode(
                 id=2,
                 method=method,
@@ -391,7 +414,7 @@ class _Session:
             if result.get("reasoningEffort") != self.effort:
                 raise ValueError(f"无法确认 Codex 推理档位为 {self.effort}")
             sandbox = result["sandbox"]
-            expected_ephemeral = not (self.is_parent or self.resume_source or self.role_thread)
+            expected_ephemeral = not (self.is_parent or self.resume_source)
             if (
                 result["activePermissionProfile"]["id"] != self.profile
                 or result["approvalPolicy"] != "never"
@@ -469,54 +492,8 @@ class _Session:
             or thread.get("attachedToThreadId") is not None
             or not isinstance(provider, str)
             or not provider.strip()
-            or (self.role_thread is not None and thread["turns"] != [])
         ):
             raise ValueError("无法核实原生角色会话身份或空闲状态")
-        source = self.role_thread
-        if source is not None:
-            model = result["model"]
-            self.thread_authority = self._role_authority(model, provider, self.tools)
-            if source.resume_thread_id is None:
-                return
-            if source.resume_thread_id != self.thread_id:
-                raise ValueError("原生角色会话编号或角色权限已变化")
-            if source.resume_authority == self.thread_authority:
-                return
-            role = self.events.role
-            if (
-                not source.register_frontend_check
-                and self.tools
-                and self.can_write
-                and isinstance(role, Role)
-                and role in (Role.FRONTEND_DEVELOPER, Role.TEST_ENGINEER)
-            ):
-                # Older receipts did not identify the registered frontend tool.
-                # Match its exact original fingerprint without changing turn permissions.
-                registered = agent_tools.tool_specs(
-                    self.can_write, role=role, register_frontend_check=True
-                )
-                authority = self._role_authority(model, provider, registered)
-                if source.resume_authority == authority:
-                    self.tools = registered
-                    self.thread_authority = authority
-                    source.register_frontend_check = True
-                    return
-            raise ValueError("原生角色会话编号或角色权限已变化")
-
-    def _role_authority(self, model: str, provider: str, tools: list[dict[str, object]]) -> str:
-        return sha256(
-            _encode(
-                thread_id=self.thread_id,
-                request_id=self.request_id,
-                role=self.events.role,
-                cwd=str(self.cwd),
-                model=model,
-                provider=provider,
-                profile=self.profile,
-                arguments=self.args,
-                tools=tools,
-            )
-        ).hexdigest()
 
     def _check_turn(self, turn_id: str) -> None:
         if (
@@ -569,13 +546,16 @@ class _Session:
             return
         if (
             method == "thread/tokenUsage/updated"
-            and self.role_thread is not None
-            and self.role_thread.resume_thread_id is not None
-            and not self.turn_id
-            and self._matches_previous_usage(params)
+            and self.recovering_development
+            and params.get("turnId") == self.previous_turn
         ):
-            # App Server 重开后可先广播刚恢复的历史用量。不得把旧轮次绑定为新轮次。
-            return
+            total = params.get("tokenUsage", {}).get("total")
+            if isinstance(total, dict) and all(
+                type(total.get(key)) is int and total[key] == self.previous_usage[field]
+                for key, field in _FIELDS.items()
+                if field in self.previous_usage
+            ):
+                return
         if method == "model/rerouted":
             raise ValueError("评测模型发生改派")
         if (self.pending_id == 4 or self.is_parent) and method in (
@@ -650,8 +630,6 @@ class _Session:
                 and total["inputTokens"] > 0
                 and total["cachedInputTokens"] <= total["inputTokens"]
             ):
-                if self.role_thread is not None:
-                    self.thread_totals = total
                 self.usage = {
                     snake: total[key] - self.previous_usage.get(snake, 0)
                     for key, snake in _FIELDS.items()
@@ -677,18 +655,6 @@ class _Session:
                 self.usage = {}
             elif self.meter.cache_write_input_tokens is not None:
                 self.usage["cache_write_input_tokens"] = self.meter.cache_write_input_tokens
-            if (
-                self.role_thread is not None
-                and (context_tokens := self.meter.context_tokens) is not None
-            ):
-                self.thread_usage = NativeThreadUsage(
-                    input_tokens=self.thread_totals["inputTokens"],
-                    cached_input_tokens=self.thread_totals["cachedInputTokens"],
-                    output_tokens=self.thread_totals["outputTokens"],
-                    context_tokens=context_tokens,
-                    reasoning_output_tokens=self.thread_totals.get("reasoningOutputTokens"),
-                    cache_write_input_tokens=self.thread_totals.get("cacheWriteInputTokens"),
-                )
             if self.native:
                 self.native.finish(self.usage)
             has_response_usage = (
@@ -706,15 +672,6 @@ class _Session:
                 self.events.handle_line(_encode(type="turn.failed"))
                 raise RuntimeError("Codex 本轮失败")
             self.events.handle_line(_encode(type="error"))
-
-    def _matches_previous_usage(self, params: _Object) -> bool:
-        usage = params.get("tokenUsage")
-        total = usage.get("total") if isinstance(usage, dict) else None
-        return isinstance(total, dict) and all(
-            type(total.get(key)) is int and total[key] == self.previous_usage[field]
-            for key, field in _FIELDS.items()
-            if field in self.previous_usage
-        )
 
     def _track_call(self, params: _Object, completed: bool) -> None:
         item = params["item"]
@@ -1152,7 +1109,10 @@ def _exchange(
         if session.queued_reads and monotonic() >= session.flush_at:
             session.flush_reads()
         if session.pending:
-            if session.native_role and session.pending_id == _TURN_START_REQUEST:
+            if session.native_role and session.pending_id in (
+                _TURN_START_REQUEST,
+                _RECOVERY_TURN_REQUEST,
+            ):
                 session._guard_request()
             written = target.write(session.pending)
             if written:
@@ -1397,9 +1357,9 @@ def run_metered(
     runtime_root: Path | None = None,
     evaluation_effort: str | None = CODEX_EFFORT,
     native_role: bool = False,
-    role_thread: NativeRoleThread | None = None,
-) -> tuple[str, str, NativeThreadUsage | None] | None:
-    """单次发送。持久角色只在完成退出及证据检查后返回线程身份。"""
+    development_recovery_budget: int | None = None,
+) -> None:
+    """运行一次已授权的 App Server 调用。"""
     try:
         session = _Session(
             command,
@@ -1413,7 +1373,6 @@ def run_metered(
             runtime_root=runtime_root,
             evaluation_effort=evaluation_effort,
             native_role=native_role,
-            role_thread=role_thread,
         )
         plans = _PLANS.get() if evaluation else None
         source = _SOURCE.get() if evaluation and events.role is not None else None
@@ -1450,6 +1409,8 @@ def run_metered(
                     session.inherit_usage(source.baseline)
                 child = _open_child(stack, session, env)
             _exchange(child, session, warning_seconds, timeout)
+            if session.start_development_recovery(development_recovery_budget):
+                _exchange(child, session, warning_seconds, timeout)
             if (
                 plans is not None
                 and planning
@@ -1470,11 +1431,6 @@ def run_metered(
                 fp.write(session.reply)
         if session.evidence is not None and events.has_completed and not events.has_failed:
             session.evidence.finish(session.recheck_review)
-        if role_thread is not None and events.has_completed and not events.has_failed:
-            if not session.reply.strip() or not session.turn_id or not session.thread_authority:
-                raise ValueError("原生角色会话的结果无法核实")
-            return session.thread_id, session.thread_authority, session.thread_usage
-        return None
     except (OSError, ValueError, KeyError, AttributeError, TypeError, RecursionError):
         log_event("stream.failed", "执行通道中断", role=events.role, level=logging.ERROR)
         raise MonitoringInterruptedError("执行通道中断") from None

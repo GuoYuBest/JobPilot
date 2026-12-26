@@ -30,6 +30,7 @@ from .tool_scope import SECRET_LINE, ToolError, _allowed, normalize_path
 _TESTS = {"run_tests", "verify_python"}
 _CHECKS = _TESTS | {"check_diff", "type_check", "run_lint", "verify_frontend"}
 _GIT = {"git_diff", "git_status"}
+_REJECTED_CHECK_INPUT = {"invalid_arguments", "invalid_path", "invalid_test"}
 _MAX_HUNKS = 3
 type _Recheck = Callable[[list[tuple[str, object]]], Iterator[ToolBody]]
 
@@ -359,7 +360,7 @@ class _Turn:
         self.expected: frozenset[str] = frozenset()
         self.source_failures: list[_SourceFailure] = []
         self.test_failures: list[_TestFailure] = []
-        self.pending: dict[str, tuple[bool, bytes]] = {}
+        self.pending: dict[str, tuple[bool, bytes, bool | None]] = {}
         self.active: dict[str, str] = {}
         self.edited: set[str] = set()
         self.visible: set[str] = set()
@@ -374,6 +375,8 @@ class _Turn:
         self.preflight_verified = False
         self._preflight_open = preflight and supports_preflight(role)
         self._preflight_receipts: set[str] = set()
+        self._rejected_check_input = False
+        self._unverified_edit = False
 
     def _mark_unknown(self) -> None:
         self.is_confirmed = False
@@ -423,6 +426,7 @@ class _Turn:
             self.changes += 1
             patches = set()
             test_edits = 0
+            known_edits = 0
             for edit in edits:
                 if isinstance(edit, dict) and isinstance(path := edit.get("path"), str):
                     try:
@@ -432,12 +436,12 @@ class _Turn:
                     if _is_safe_path(name):
                         kind_data = edit.get("kind")
                         if (
-                            name.startswith("tests/")
-                            and isinstance(kind_data, dict)
+                            isinstance(kind_data, dict)
                             and kind_data.get("type") in ("add", "delete", "update")
                             and all(v is None for k, v in kind_data.items() if k != "type")
                         ):
-                            test_edits += 1
+                            known_edits += 1
+                            test_edits += int(name.startswith("tests/"))
                         self.edited.add(name)
                         if self.test_failures and _is_source_patch(name, edit):
                             patches.add(name)
@@ -446,6 +450,8 @@ class _Turn:
                                 failure.is_patched = True
             if test_edits != len(edits):
                 self._preflight_open = False
+            if known_edits != len(edits):
+                self._unverified_edit = True
             if len(patches) != len(edits):
                 self.test_failures.clear()
             for previous in self.test_failures:
@@ -590,7 +596,17 @@ class _Turn:
             return
         # 以宿主实际执行时序归属验证。稍后到达的完成事件只确认，不得恢复旧证据。
         digest = sha256(reply["contentItems"][0]["text"].encode()).digest()
-        self.pending[key] = reply["success"], digest
+        rejected_input = None
+        if self.role == Role.BACKEND_DEVELOPER and name in _TESTS:
+            rejected_input = (
+                body.error in _REJECTED_CHECK_INPUT
+                and body.exit_code is None
+                and (name == "run_tests" or not has_diff_receipt(body.text))
+            )
+        self.pending[key] = reply["success"], digest, rejected_input
+        if rejected_input:
+            # 这些检查在启动命令前就拒绝了输入。保留回显签收，不把它当成 pytest 失败。
+            return
         if name == "verify_frontend":
             # 签收沿用同一摘要。前端成功不能增加 pytest 计数或抵扣先前失败。
             self.frontend_passed = body.status == "ok" and not self.active
@@ -633,7 +649,7 @@ class _Turn:
             return
         preflight = item["id"] in self._preflight_receipts
         self._preflight_receipts.discard(item["id"])
-        success, digest = pending
+        success, digest, rejected_input = pending
         blocks = item.get("contentItems")
         if not (
             item.get("status") == ("completed" if success else "failed")
@@ -650,8 +666,43 @@ class _Turn:
             self.failed += int(success)
             self.diff_read = False
             self.visible.clear()
-        elif preflight and self._preflight_open and not self.active:
-            self.preflight_verified = True
+        else:
+            if rejected_input is not None:
+                self._rejected_check_input = rejected_input
+                if rejected_input:
+                    self.passed = 0
+                    self.verified.clear()
+            if preflight and self._preflight_open and not self.active:
+                self.preflight_verified = True
+
+    def recovery_hint(self, *, claimed_complete: bool) -> str | None:
+        """只根据本次已签收的动作判断能否补做，不生成或重置验证证据。"""
+        if not self.is_confirmed or self.pending or self.active or self._unverified_edit:
+            return None
+        if self.role == Role.FRONTEND_DEVELOPER:
+            if (
+                claimed_complete
+                and self.edited
+                and self.frontend_passed is False
+                and not self.failed
+            ):
+                return "前端验证已失效。核对当前差异，重做本轮已获准的检查。"
+            return None
+        if self.role != Role.BACKEND_DEVELOPER:
+            return None
+        unresolved = self.failed - sum(failure.is_rechecked for failure in self.source_failures)
+        unresolved -= sum(failure.is_rechecked for failure in self.test_failures)
+        repairable = sum(not failure.is_rechecked for failure in self.source_failures)
+        repairable += sum(not failure.is_rechecked for failure in self.test_failures)
+        if unresolved:
+            if unresolved == repairable:
+                return "已有可定位的检查失败。按上轮诊断修补本项源码，然后逐项复验。"
+            return None
+        if self._rejected_check_input and not self.passed:
+            return "检查输入已在执行前被拒绝。核对工具参数和授权目标后运行必要检查。"
+        if claimed_complete and self.edited and not self.passed:
+            return "本轮已有改动，但当前版本缺少通过的测试。核对实际差异并补做最终检查。"
+        return None
 
     def finish(self, recheck: _Recheck) -> None:
         if self.review and self.is_confirmed and not self.active and not self.pending:

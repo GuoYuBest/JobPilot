@@ -33,7 +33,6 @@ from workbench.logger.swe_usage import TurnMeter, measure_trial, start_meter
 from workbench.models import fork_warmup, swe_driver
 from workbench.models.codex_workspace import codex_command, evaluation_workspace
 from workbench.models.role_contract import build_role_contract
-from workbench.models.role_thread import NativeRoleThread, NativeThreadUsage
 from workbench.models.swe_driver import _Session
 from workbench.tools import agent_tools, check_tools, tool_cache
 from workbench.tools.agent_tools import resolve_fork_tool, tool_specs
@@ -395,52 +394,6 @@ def _tool_probe(
         swe_driver.fork_session(warm=True) if warm else nullcontext(),
     ):
         yield probe
-
-
-def test_native_resume_restores_dynamic_tool_on_reopened_app_server(tmp_path: Path) -> None:
-    """独立启停两个真实 App Server 进程，模型与工具材料均为本地模拟。"""
-    marker = "native_resume_fixture"
-    programs = ("", 'text(await tools.jobpilot__read_batch({items:["native.py"]}))', "")
-    with (
-        _tool_probe(tmp_path, programs, warm=False, markers=(marker,)) as (server, incoming),
-        patch.object(agent_tools, "_sandbox", side_effect=lambda _, *a: agent_tools._run_jobs(*a)),
-    ):
-        root, command = _probe_command(server, False)
-        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-        (root / "native.py").write_text(f"{marker} = 1\n", encoding="utf8")
-        role = Role.CODE_REVIEWER
-
-        def call(
-            source: NativeRoleThread, prompt: bytes
-        ) -> tuple[str, str, NativeThreadUsage | None]:
-            result = swe_driver.run_metered(
-                command,
-                cwd=root,
-                env=_probe_env(tmp_path),
-                events=CodexEvents(role),
-                prompt=prompt,
-                standard_tools=True,
-                warning_seconds=10,
-                timeout=20,
-                meter=TurnMeter(role.value),
-                evaluation=False,
-                native_role=True,
-                role_thread=source,
-            )
-            assert result is not None
-            return result
-
-        opened = call(NativeRoleThread(), b"First role turn")
-        assert opened[2] is not None and opened[2].input_tokens == 5000
-        continued = call(NativeRoleThread(*opened), b"Follow up with local evidence")
-        assert continued[:2] == opened[:2]
-        assert continued[2] is not None and continued[2].input_tokens == 15200
-        incoming.get_nowait()
-        incoming.get_nowait()
-        last = incoming.get_nowait()
-        assert last["call"] == _digest("call_1")
-        assert last["markers"] == _digest([marker])
-        assert incoming.empty()
 
 
 @pytest.mark.parametrize(("warm", "failed"), [(True, False), (False, True), (True, True)])

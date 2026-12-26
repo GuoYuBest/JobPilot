@@ -27,7 +27,6 @@ from workbench.knowledge.runtime import current_reference, reference
 from workbench.knowledge.trial import trial_reference
 from workbench.logger import log_chain_end, log_chain_start, log_event
 from workbench.models.material_selection import material_stages
-from workbench.models.role_thread import NativeRoleThread
 from workbench.retrieval.code_search import code_guidance
 from workbench.tools.evidence_scope import current_evidence
 from workbench.tools.retrieval_scope import expand_file_candidates
@@ -184,7 +183,6 @@ def invoke_role(
     effort: str | None = None,
     metrics: dict[str, object] | None = None,
     case_ids: tuple[int, ...] = (),
-    native_thread: NativeRoleThread | None = None,
 ) -> str:
     """按路由核准的单次权限调用角色。完整输入由模型适配器在动态提示词就绪后核算。"""
     messages: list[MessageLikeRepresentation] = [item.model_copy() for item in history]
@@ -240,7 +238,6 @@ def invoke_role(
                 "jobpilot_planning_development": planning_development,
                 "jobpilot_single_development": isinstance(development, list)
                 and len(development) == 1,
-                **({"jobpilot_native_role_thread": native_thread} if native_thread else {}),
             }
         }
     ) as current:

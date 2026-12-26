@@ -401,6 +401,15 @@ def test_monitor_rebuilds_execution_messages(event: str, level: str, message: st
     assert row.model_dump()["message"] == message and "PRIVATE" not in row.model_dump_json()
 
 
+def test_monitor_keeps_development_recovery_bound_to_role_call() -> None:
+    call_id = "c" * 32
+    row = MonitorEvent.model_validate_json(
+        _line("execution.recovery", role="backend_developer", agent_call_id=call_id)
+    )
+    assert row.role is Role.BACKEND_DEVELOPER and row.agent_call_id == call_id
+    assert row.model_dump()["message"] == "开发角色继续处理已核实的问题"
+
+
 def test_only_local_read_only_access(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     dist = tmp_path / "dist"
     dist.mkdir()

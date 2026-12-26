@@ -213,21 +213,12 @@ def _spec(name: str, description: str) -> dict[str, object]:
     return dict(type="function", name=name, description=description, inputSchema=schema)
 
 
-def tool_specs(
-    can_write: bool, role: Role | None = None, *, register_frontend_check: bool = False
-) -> list[dict[str, object]]:
-    """Session registration can retain a previously authorized frontend tool definition."""
+def tool_specs(can_write: bool, role: Role | None = None) -> list[dict[str, object]]:
+    """注册本角色、本轮已获授权的工具。"""
     tools = []
     for fn, desc in _TOOLS.items():
         name = fn.__name__
-        keep_frontend_spec = (
-            name == "verify_frontend"
-            and register_frontend_check
-            and can_write
-            and role in (Role.FRONTEND_DEVELOPER, Role.TEST_ENGINEER)
-            and evidence_scope.current_evidence() is None
-        )
-        if not keep_frontend_spec and not _can_register(name, can_write, role):
+        if not _can_register(name, can_write, role):
             continue
         spec = _spec(name, desc)
         if role is not None and name not in _SHARED:

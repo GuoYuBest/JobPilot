@@ -131,6 +131,7 @@ _MESSAGES = {
     "tool.failed": "工具调用失败",
     "tool.unconfirmed": "工具调用结束，结果未确认",
     "execution.report": "角色执行回执",
+    "execution.recovery": "开发角色继续处理已核实的问题",
     "execution.silent": "执行暂无新事件，继续观察",
     "execution.invalid": "角色执行回执无效",
 }

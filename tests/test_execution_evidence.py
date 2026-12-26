@@ -28,7 +28,7 @@ from test_development import (
     _tested,
 )
 from test_development import cli as cli
-from test_swe_driver import _handshake, _invoke_once
+from test_swe_driver import _handshake, _invoke_once, _native_handshake
 
 from backend.config import get_development_settings
 from workbench.agents import Role
@@ -310,7 +310,9 @@ def test_review_bundle_keeps_original_receipt_until_complete(mode: str, tmp_path
 
 
 def _event(session: _Session, method: str, **params: object) -> None:
-    data = dict(method=method, params=dict(threadId="t", turnId="r", **params))
+    data = dict(
+        method=method, params=dict(threadId=session.thread_id, turnId=session.turn_id, **params)
+    )
     session.receive(json.dumps(data).encode())
 
 
@@ -791,8 +793,12 @@ def test_diagnostic_hint_cannot_clear_unknown_failure(combined: bool, scenario: 
 def test_only_source_fix_with_signed_node_recheck_can_resolve_assertion(combined: bool) -> None:
     def execute(session: _Session) -> None:
         _assertion_failure(session, combined=combined)
+        assert session.evidence is not None
+        hint = session.evidence.recovery_hint(claimed_complete=False)
+        assert (hint is not None) == (session.evidence.role == _BACKEND)
         _patch_source(session, _SOURCE)
         _python_check(session, path=_SOURCE, tests=[_FILE, _NODE])
+        assert session.evidence.recovery_hint(claimed_complete=True) is None
 
     result = _run(execute, role=_BACKEND)
     assert result == VerificationEvidence(changes=1, tests_passed=3, verified_targets=(_FILE,))
@@ -800,6 +806,146 @@ def test_only_source_fix_with_signed_node_recheck_can_resolve_assertion(combined
     assert "test_private" not in result.model_dump_json()
     independent = _run(execute)
     assert independent and independent.failed == 1 and not independent.has_verified
+
+
+@pytest.mark.parametrize("signed", [True, False])
+def test_rejected_check_input_can_be_corrected_only_with_matching_receipt(signed: bool) -> None:
+    def execute(session: _Session) -> None:
+        _verify(session)
+        reply = agent_tools._result(error="invalid_test")
+        overrides = {} if signed else {"contentItems": []}
+        with patch.object(agent_tools, "call_tool", return_value=reply):
+            _invoke_once(session, "run_tests", {"path": "wrong"}, status="failed", **overrides)
+        assert session.evidence is not None
+        hint = session.evidence.recovery_hint(claimed_complete=False)
+        assert (hint is not None) is signed
+        _python_check(session)
+        assert session.evidence.recovery_hint(claimed_complete=True) is None
+
+    result = _run(execute, role=_BACKEND)
+    assert result and result.has_verified is signed
+
+
+def test_missing_final_check_requires_confirmed_changes_and_completion_claim() -> None:
+    def execute(session: _Session) -> None:
+        assert session.evidence is not None
+        assert session.evidence.recovery_hint(claimed_complete=True) is None
+        _patch_source(session, _SOURCE)
+        assert session.evidence.recovery_hint(claimed_complete=False) is None
+        assert session.evidence.recovery_hint(claimed_complete=True) is not None
+
+    result = _run(execute, role=_BACKEND)
+    assert result and result.is_confirmed and not result.has_verified
+
+
+@pytest.mark.parametrize(
+    "case", ["assertion", "input", "exhausted", "unknown", "unverified_edit", "complete", "budget"]
+)
+def test_managed_developer_can_recover_in_one_live_thread(tmp_path: Path, case: str) -> None:
+    root, command = codex_command("codex", True, native_role=True)
+    output = tmp_path / "reply.json"
+    exchanges: list[tuple[object, _Session]] = []
+
+    def respond(session: _Session, number: int, result: dict[str, Any]) -> None:
+        session.receive(json.dumps(dict(id=number, result=result)).encode())
+
+    def exchange(child: object, session: _Session, *args: object) -> None:
+        exchanges.append((child, session))
+        first = len(exchanges) == 1
+        last = dict(inputTokens=35, cachedInputTokens=2, outputTokens=8, reasoningOutputTokens=3)
+        if first:
+            respond(session, 1, {})
+            respond(session, 2, _native_handshake(root, ephemeral=True))
+        request = json.loads(session.pending)
+        assert request["method"] == "turn/start"
+        assert request["params"]["threadId"] == session.thread_id
+        assert request["params"]["outputSchema"] == {}
+        turn_id = "initial" if first else "continue"
+        respond(session, request["id"], {"turn": {"id": turn_id}})
+        session.pending = b""
+        if not first:
+            session.receive(
+                json.dumps(
+                    dict(
+                        method="thread/tokenUsage/updated",
+                        params=dict(
+                            threadId=session.thread_id,
+                            turnId="initial",
+                            tokenUsage={"total": last},
+                        ),
+                    )
+                ).encode()
+            )
+        _event(session, "turn/started", turn={"id": turn_id})
+        if first and case == "input":
+            with patch.object(
+                agent_tools, "call_tool", return_value=agent_tools._result(error="invalid_test")
+            ):
+                _invoke_once(session, "run_tests", {"path": "wrong"}, status="failed")
+        elif first and case == "unknown":
+            _verify(session, contentItems=[])
+        elif first and case == "unverified_edit":
+            _patch_source(session, _SOURCE, "../out_of_scope.py")
+        elif case == "exhausted" or (first and case in ("assertion", "budget")):
+            _assertion_failure(session, combined=True)
+        else:
+            if case == "assertion":
+                _patch_source(session, _SOURCE)
+            _python_check(session, path=_SOURCE, tests=[_FILE, _NODE])
+        total = {key: value * len(exchanges) for key, value in last.items()}
+        _event(session, "thread/tokenUsage/updated", tokenUsage={"total": total, "last": last})
+        _event(
+            session,
+            "item/completed",
+            item=dict(
+                type="agentMessage",
+                id=f"message-{turn_id}",
+                phase="final_answer",
+                text=_completed(turn_id),
+            ),
+        )
+        _event(session, "turn/completed", turn={"id": turn_id, "status": "completed"})
+
+    schema = tmp_path / "schema.json"
+    schema.write_text("{}", encoding="utf8")
+    with (
+        request_context(),
+        collect_evidence(_BACKEND) as stage,
+        patch.object(swe_driver, "_open_child") as opened,
+        patch.object(swe_driver, "_exchange", exchange),
+        patch.object(swe_driver, "_finish") as finish,
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(agent_tools, "is_request_tracked", return_value=True),
+        patch("workbench.logger.codex_events.log_event"),
+    ):
+        swe_driver.run_metered(
+            [*command, "--output-schema", str(schema), "--output-last-message", str(output), "-"],
+            prompt=b"fake",
+            cwd=root,
+            env={},
+            events=CodexEvents(_BACKEND),
+            warning_seconds=10,
+            timeout=None,
+            meter=TurnMeter(_BACKEND.value),
+            standard_tools=True,
+            evaluation=False,
+            native_role=True,
+            development_recovery_budget=1 if case == "budget" else 500,
+        )
+    continues = case in ("assertion", "input", "exhausted")
+    assert len(exchanges) == 1 + continues
+    assert all(
+        child is exchanges[0][0] and session is exchanges[0][1] for child, session in exchanges
+    )
+    opened.assert_called_once()
+    finish.assert_called_once()
+    assert json.loads(output.read_text("utf8"))["message"] == (
+        "continue" if continues else "initial"
+    )
+    proof = stage.snapshot()
+    assert proof and proof.has_verified is (case in ("assertion", "input", "complete"))
+    if case == "unknown":
+        assert not proof.is_confirmed
 
 
 @pytest.mark.parametrize(

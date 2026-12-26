@@ -404,10 +404,7 @@ def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mock]:
 
         execute.side_effect = simulate_execution
 
-        def simulate_metered(
-            args: list[str], *, prompt: bytes, role_thread: object = None, **kwargs: Any
-        ) -> None:
-            assert role_thread is None
+        def simulate_metered(args: list[str], *, prompt: bytes, **kwargs: Any) -> None:
             assert args[1:3] == ["exec", "--ephemeral"]
             stream = io.BytesIO()
             run(args, input=prompt, cwd=kwargs["cwd"], env=kwargs["env"], stdout=stream)
@@ -857,7 +854,6 @@ def test_workbench_native_tools_are_scoped_to_roles(
         active = not evaluation or index > 0
         assert call.kwargs["evaluation"] is evaluation
         assert call.kwargs["standard_tools"] is active
-        assert call.kwargs["role_thread"] is None
         assert ("--enable", "compress_skill_paths") in pairwise(call.args[0])
         prompt = call.kwargs["prompt"].decode()
         role = call.kwargs["events"].role
