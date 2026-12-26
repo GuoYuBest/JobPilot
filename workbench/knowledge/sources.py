@@ -27,6 +27,15 @@ ROOT = Path(__file__).resolve().parents[2]
 _GUIDE = Path(__file__).with_name("lessons.md")
 # 逐条固定经复核的规范化内容，工作树的文档变更不能自行扩充引用范围。
 _REVIEWED = {
+    "交付凭据异常导致桌面任务从列表消失": (
+        "821a7010a0005914df293b6fc8f2793d397d57b888d8f571feedfd8966c1460c"
+    ),
+    "刷新日常任务后列表首条变化导致详情跳转": (
+        "9e5358a4d615fade457f82e08c9968fc5798783c5073ba86b38f67d84d030f6a"
+    ),
+    "复盘草稿将早期工具异常误作本轮停止原因": (
+        "fdda26330715bf8d0a6521de133f15a941478e1bc35966e6d39b875cdd0ed327"
+    ),
     "审查整体差异截断后缺少完整凭据": (
         "93b085253cdd376f1edb4fc4d18d4b37d2a6a341ccb96ec71dcde617a6d6e9e8"
     ),
