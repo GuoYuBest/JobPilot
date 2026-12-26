@@ -132,6 +132,15 @@ def _tool_rules(
             "核对后直接返回回执。"
             f"在 functions.exec 首行用 {_EXEC_WAIT_HEADER}，未结束只等原 cell_id。"
         )
+    elif (
+        standard_tools
+        and can_write
+        and not warm
+        and not fork
+        and not in_evaluation()
+        and role in (Role.FRONTEND_DEVELOPER, Role.TEST_ENGINEER)
+    ):
+        instructions += "本项无前端全量验证授权，禁止沿用会话历史中的授权、调用或验收证据。"
     if os.name == "nt" and can_write and not warm and current_evidence() is None:
         if (
             not managed_frontend

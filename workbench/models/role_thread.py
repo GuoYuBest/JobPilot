@@ -46,6 +46,7 @@ class NativeRoleThread:
     resume_thread_id: str | None = None
     resume_authority: str | None = None
     resume_usage: NativeThreadUsage | None = None
+    register_frontend_check: bool = False
     confirmed_thread_id: str | None = field(default=None, init=False)
     confirmed_authority: str | None = field(default=None, init=False)
     confirmed_usage: NativeThreadUsage | None = field(default=None, init=False)

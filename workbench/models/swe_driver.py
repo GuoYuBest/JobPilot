@@ -185,14 +185,22 @@ class _Session:
         self.request_id = get_request_id()
         self.tools: list[dict[str, object]] = []
         self.evidence = None
+        turn_tools: list[dict[str, object]] = []
         if standard_tools is True and isinstance(events.role, Role):
             if self.can_write and not ROLE_REGISTRY[events.role].can_execute:
                 raise ValueError("角色与工具权限不符")
-            self.tools = agent_tools.tool_specs(self.can_write, role=events.role)
+            turn_tools = agent_tools.tool_specs(self.can_write, role=events.role)
+            self.tools = turn_tools
+            # The App Server retains registrations on resume. Only the current
+            # turn's allowlist below can dispatch a tool.
+            if role_thread and role_thread.register_frontend_check:
+                self.tools = agent_tools.tool_specs(
+                    self.can_write, role=events.role, register_frontend_check=True
+                )
             self.evidence = bind_evidence(self.request_id, events.role, cwd)
         self.tool_names = {
             tool["name"]
-            for group in self.tools
+            for group in turn_tools
             if group.get("name") == "jobpilot" and isinstance(entries := group.get("tools"), list)
             for tool in entries
         }
@@ -455,24 +463,49 @@ class _Session:
             raise ValueError("无法核实原生角色会话身份或空闲状态")
         source = self.role_thread
         if source is not None:
-            self.thread_authority = sha256(
-                _encode(
-                    thread_id=self.thread_id,
-                    request_id=self.request_id,
-                    role=self.events.role,
-                    cwd=str(self.cwd),
-                    model=result["model"],
-                    provider=provider,
-                    profile=self.profile,
-                    arguments=self.args,
-                    tools=self.tools,
-                )
-            ).hexdigest()
-            if source.resume_thread_id is not None and (
-                source.resume_thread_id != self.thread_id
-                or source.resume_authority != self.thread_authority
-            ):
+            model = result["model"]
+            self.thread_authority = self._role_authority(model, provider, self.tools)
+            if source.resume_thread_id is None:
+                return
+            if source.resume_thread_id != self.thread_id:
                 raise ValueError("原生角色会话编号或角色权限已变化")
+            if source.resume_authority == self.thread_authority:
+                return
+            role = self.events.role
+            if (
+                not source.register_frontend_check
+                and self.tools
+                and self.can_write
+                and isinstance(role, Role)
+                and role in (Role.FRONTEND_DEVELOPER, Role.TEST_ENGINEER)
+            ):
+                # Older receipts did not identify the registered frontend tool.
+                # Match its exact original fingerprint without changing turn permissions.
+                registered = agent_tools.tool_specs(
+                    self.can_write, role=role, register_frontend_check=True
+                )
+                authority = self._role_authority(model, provider, registered)
+                if source.resume_authority == authority:
+                    self.tools = registered
+                    self.thread_authority = authority
+                    source.register_frontend_check = True
+                    return
+            raise ValueError("原生角色会话编号或角色权限已变化")
+
+    def _role_authority(self, model: str, provider: str, tools: list[dict[str, object]]) -> str:
+        return sha256(
+            _encode(
+                thread_id=self.thread_id,
+                request_id=self.request_id,
+                role=self.events.role,
+                cwd=str(self.cwd),
+                model=model,
+                provider=provider,
+                profile=self.profile,
+                arguments=self.args,
+                tools=tools,
+            )
+        ).hexdigest()
 
     def _check_turn(self, turn_id: str) -> None:
         if (

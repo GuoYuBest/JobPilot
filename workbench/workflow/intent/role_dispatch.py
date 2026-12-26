@@ -207,21 +207,29 @@ class RoleDispatch:
             runs = self.state.dispatch_runs if self.state.document is not None else ()
         else:
             runs = self.state.receipt_runs()
-        number = self.state.task_id
+        plan = self.state.breakdown
+        register_frontend = (
+            self.verify_frontend
+            and role in (Role.FRONTEND_DEVELOPER, Role.TEST_ENGINEER)
+            and plan is not None
+            and any(
+                item.role is role and covers_frontend(plan, number)
+                for number, item in enumerate(plan.tasks, 1)
+            )
+        )
         for run in reversed(runs):
-            if (
-                run.role is role
-                and run.task_id == number
-                and (run.phase in ("document", "breakdown")) == planning
-            ):
+            if run.role is role and (run.phase in ("document", "breakdown")) == planning:
                 if receipt := run.role_thread:
                     return NativeRoleThread(
                         resume_thread_id=receipt.thread_id,
                         resume_authority=receipt.authority,
                         resume_usage=receipt.usage,
+                        register_frontend_check=(
+                            register_frontend or receipt.register_frontend_check
+                        ),
                     )
                 break
-        return NativeRoleThread()
+        return NativeRoleThread(register_frontend_check=register_frontend)
 
     def _invoke(self, role: Role, phase: RolePhase | None, call_id: AgentCallId) -> str:
         material = prepare_input(self.state, role, phase, self.roles, self.optional)
@@ -341,6 +349,7 @@ class RoleDispatch:
                     thread_id=native_thread.confirmed_thread_id,
                     authority=native_thread.confirmed_authority,
                     usage=native_thread.confirmed_usage,
+                    register_frontend_check=native_thread.register_frontend_check,
                 )
                 if native_thread
                 and native_thread.confirmed_thread_id

@@ -61,6 +61,7 @@ class RoleThreadReceipt(BaseModel):
     thread_id: str = Field(pattern=r"^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
     authority: str = Field(pattern=r"^[a-f0-9]{64}$")
     usage: NativeThreadUsage | None = None
+    register_frontend_check: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class DispatchRun(BaseModel):

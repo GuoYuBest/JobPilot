@@ -5897,9 +5897,21 @@ def test_restart_between_repairs_preserves_evidence_and_skips_completed_fixes(
         ]
         for number in (1, 2)
     ]
-    first, second = (group[0] for group in by_task)
-    assert first is not None and second is not None and first.thread_id != second.thread_id
-    assert by_task == [[first, first], [second, second]]
+    first = by_task[0][0]
+    assert first is not None and by_task == [[first, first], [first, first]]
+    threads_by_role: dict[Role, set[str]] = {}
+    for run in runs:
+        assert run.role_thread is not None
+        threads_by_role.setdefault(run.role, set()).add(run.role_thread.thread_id)
+    assert set(threads_by_role) == {
+        Role.PROJECT_MANAGER,
+        Role.BACKEND_DEVELOPER,
+        Role.TEST_ENGINEER,
+        Role.CODE_REVIEWER,
+    }
+    assert all(len(threads) == 1 for threads in threads_by_role.values())
+    assert len(set().union(*threads_by_role.values())) == len(threads_by_role)
+    assert len({run.agent_call_id for run in runs}) == len(runs)
     assert all(
         "role_thread" not in run for run in _read_task_view(tmp_path, request_id)["dispatch_runs"]
     )

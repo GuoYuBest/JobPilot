@@ -38,7 +38,9 @@ import {
   X,
 } from 'lucide-react'
 import { clockTime, duration, roleName, stepCaption, stepTitle, stateText, toolCaller } from './labels'
-import { spaceColumns, stride, type ExecutionFlow, type FlowStep, type Positions } from './execution-flow'
+import {
+  spaceColumns, stageColumns, stride, type ExecutionFlow, type FlowColumn, type FlowStep, type Positions,
+} from './execution-flow'
 import {
   groupTools,
   previewSize,
@@ -71,7 +73,9 @@ export function StepIcon({ step }: { step: Step }) {
 
 type Props = { trace: Trace; selected: Step; select: (id: string) => void }
 type StageNode = Node<{
-  step: FlowStep; caption: string; active: boolean; order: number; select: () => void
+  steps: { step: FlowStep; caption: string; active: boolean }[]
+  order: number
+  select: Props['select']
 }, 'stage'>
 type GroupProps = Props & { group: ToolGroup; compactTitle?: string; display: Display; change: (mode: Display) => void }
 type GroupNode = Node<GroupProps, 'tools'>
@@ -85,41 +89,102 @@ function captionFor(step: FlowStep, trace: Trace) {
 }
 
 function Stage({ data }: NodeProps<StageNode>) {
-  const { step, caption, active, select } = data
-  const time = step.kind === 'request' ? step.startedAt.slice(11, 19) : duration(step.elapsedMs)
-  const status = step.kind === 'request' || step.kind === 'intent' ? stateText[step.state] : undefined
-  const description = [stepTitle(step), status, caption, time, step.agentCallId].filter(Boolean).join(' · ')
+  const { steps, select } = data
   return (
     <>
       <Handle type="target" id="in" position={Position.Left} />
       <Handle type="source" id="return" position={Position.Top} style={{ left: '38%' }} />
       <Handle type="target" id="retry" position={Position.Top} style={{ left: '62%' }} />
-      <button
-        type="button"
-        className={`stage ${step.kind} ${step.state} ${active ? 'active' : ''} ${step.activity ?? ''}`}
-        onClick={select}
-        aria-pressed={active}
-        aria-current={step.activity === 'live' ? 'step' : undefined}
-        title={description}
-        aria-label={description}
-      >
-        <span className="stage-top">
-          <StepIcon step={step} />
-          <span className="stage-time">{time}</span>
-          <StatusIcon state={step.state} label={step.call ? caption : undefined} />
-        </span>
-        <strong>
-          <span className="node-order">{String(data.order).padStart(2, '0')}</span>
-          <span>{step.call ? roleName(step.role) : stepTitle(step)}</span>
-        </strong>
-        {step.call && <span className="call-round">{step.call.label}</span>}
-        <small>
-          <span>{caption}</span>
-        </small>
-      </button>
+      {steps.length === 1
+        ? <SingleStage {...steps[0]} order={data.order} select={select} />
+        : <AgentStage {...data} />}
       <Handle type="source" id="next" position={Position.Right} />
       <Handle type="source" id="tools" position={Position.Bottom} />
     </>
+  )
+}
+
+function SingleStage({ step, caption, active, order, select }: StageNode['data']['steps'][number] & {
+  order: number; select: Props['select']
+}) {
+  const time = step.kind === 'request' ? step.startedAt.slice(11, 19) : duration(step.elapsedMs)
+  const status = step.kind === 'request' || step.kind === 'intent' ? stateText[step.state] : undefined
+  const description = [stepTitle(step), status, caption, time, step.agentCallId].filter(Boolean).join(' · ')
+  return (
+    <button
+      type="button"
+      className={`stage ${step.kind} ${step.state} ${active ? 'active' : ''} ${step.activity ?? ''}`}
+      onClick={() => select(step.id)}
+      aria-pressed={active}
+      aria-current={step.activity === 'live' ? 'step' : undefined}
+      title={description}
+      aria-label={description}
+    >
+      <span className="stage-top">
+        <StepIcon step={step} />
+        <span className="stage-time">{time}</span>
+        <StatusIcon state={step.state} label={step.call ? caption : undefined} />
+      </span>
+      <strong>
+        <span className="node-order">{String(order).padStart(2, '0')}</span>
+        <span>{step.call ? roleName(step.role) : stepTitle(step)}</span>
+      </strong>
+      {step.call && <span className="call-round">{step.call.label}</span>}
+      <small>
+        <span>{caption}</span>
+      </small>
+    </button>
+  )
+}
+
+function AgentStage({ steps, order, select }: StageNode['data']) {
+  const first = steps[0].step
+  const role = roleName(first.role)
+  const activity = steps.find(({ step }) => step.activity)?.step.activity
+  const activeRow = useRef<HTMLButtonElement>(null)
+  const list = useRef<HTMLDivElement>(null)
+  const selectedId = steps.find(({ active }) => active)?.step.id
+  useEffect(() => {
+    const row = activeRow.current
+    const container = list.current
+    if (!row || !container) return
+    const visibleBottom = container.scrollTop + container.clientHeight
+    if (row.offsetTop < container.scrollTop) container.scrollTop = row.offsetTop
+    else if (row.offsetTop + row.offsetHeight > visibleBottom) {
+      container.scrollTop = row.offsetTop + row.offsetHeight - container.clientHeight
+    }
+  }, [selectedId])
+  return (
+    <div className={`stage agent agent-stage ${selectedId ? 'active' : ''} ${activity ?? ''}`} role="group" aria-label={role}>
+      <div className="agent-stage-title">
+        <StepIcon step={first} />
+        <strong>
+          <span className="node-order">{String(order).padStart(2, '0')}</span>
+          <span>{role}</span>
+        </strong>
+      </div>
+      <div className="agent-stage-steps nowheel" ref={list}>
+        {steps.map(({ step, caption, active }) => {
+          const label = step.call?.label ?? stepTitle(step)
+          const time = duration(step.elapsedMs)
+          const description = [role, label, caption, time, step.agentCallId].filter(Boolean).join(' · ')
+          return (
+            <button
+              type="button" className={`agent-stage-step nodrag ${step.state}`} key={step.id}
+              ref={active ? activeRow : undefined}
+              aria-label={description} title={description} aria-pressed={active}
+              aria-current={step.activity === 'live' ? 'step' : undefined}
+              onClick={() => select(step.id)}
+            >
+              <span className="agent-stage-label">{label}</span>
+              <StatusIcon state={step.state} label={caption} />
+              <small>{caption}</small>
+              <span className="stage-time">{time}</span>
+            </button>
+          )
+        })}
+      </div>
+    </div>
   )
 }
 
@@ -221,36 +286,42 @@ function ToolBranch({ data }: NodeProps<GroupNode>) {
 const nodeTypes = { stage: Stage, tools: ToolBranch }
 const fit = { padding: { x: '4%', top: '44px', bottom: '48px' }, maxZoom: 1.25 } as const
 const width = 144
+const singleStageHeight = 116
+const maxAgentRows = 4
 
-function layout({ trace, selected, select }: Props, groups: GroupProps[], flow: ExecutionFlow, positions: Positions) {
-  const { stages } = flow
+function layout(
+  { trace, selected, select }: Props, groups: GroupProps[], flow: ExecutionFlow,
+  columns: FlowColumn[], positions: Positions,
+) {
+  const stageIndices = new Map(columns.flatMap((column, i) => column.steps.map(step => [step.id, i] as const)))
   const nodes: (StageNode | GroupNode)[] = []
   const edges: Edge[] = []
-  stages.forEach((step, i) => {
-    const position = positions[step.id]
+  let maxHeight = 0
+  columns.forEach(({ id, steps }, i) => {
+    const position = positions[id]
+    const height = steps.length === 1 ? singleStageHeight : 58 + 42 * Math.min(steps.length, maxAgentRows)
+    maxHeight = Math.max(maxHeight, height)
     nodes.push({
-      id: step.id,
+      id,
       type: 'stage',
       position,
       width,
-      height: 116,
+      height,
       // 受控节点随事件更新重建。传入卡片的已知尺寸，保留 React Flow 的连接端点。
-      measured: { width, height: 116 },
+      measured: { width, height },
       data: {
-        step,
         order: i + 1,
-        caption: captionFor(step, trace),
-        active: selected.id === step.id,
-        select: () => select(step.id),
+        steps: steps.map(step => ({ step, caption: captionFor(step, trace), active: selected.id === step.id })),
+        select,
       },
     })
     if (i > 0) {
       const previous = nodes[i - 1]
-      const color = step.activity === 'live' ? 'var(--primary)' : 'var(--edge)'
+      const color = steps.some(step => step.activity === 'live') ? 'var(--primary)' : 'var(--edge)'
       edges.push({
-        id: previous.id + '->' + step.id,
+        id: previous.id + '->' + id,
         source: previous.id,
-        target: step.id,
+        target: id,
         sourceHandle: 'next',
         targetHandle: 'in',
         type: 'smoothstep',
@@ -259,36 +330,41 @@ function layout({ trace, selected, select }: Props, groups: GroupProps[], flow: 
       })
     }
   })
-  for (const { source, target } of flow.returns) {
+  for (const link of flow.returns) {
+    const source = columns[stageIndices.get(link.source) ?? -1]?.id
+    const target = columns[stageIndices.get(link.target) ?? -1]?.id
+    if (!source || !target || source === target) continue
     edges.push({
-      id: 'return:' + source + '->' + target, source, target,
+      id: 'return:' + link.source + '->' + link.target, source, target,
       sourceHandle: 'return', targetHandle: 'retry', type: 'smoothstep',
       style: { stroke: 'var(--amber)', strokeWidth: 2, strokeDasharray: '5 4' },
       markerEnd: { type: MarkerType.ArrowClosed, color: 'var(--amber)', width: 13, height: 13 },
     })
   }
   // 工具只按所属阶段占一列。限制可见行高，展开全部时在组内滚动，画布不随调用数增长。
-  if (!groups.length) return { nodes, edges }
+  if (!groups.length) return { nodes, edges, stageIndices }
   const gap = 14
-  const span = (stages.length - 1) * stride + width
-  const columns = groups.map((data) => {
-    const index = nodes.findIndex((n) => n.id === data.group.parentId)
+  const span = (columns.length - 1) * stride + width
+  const toolColumns = groups.map((data) => {
+    const parentId = data.group.parentId
+    const index = parentId ? stageIndices.get(parentId) ?? -1 : -1
     const parent = nodes[index]
-    const call = stages[index]?.call
+    const call = columns[index]?.steps.find(step => step.id === parentId)?.call
     return {
       data: call ? { ...data, compactTitle: String(index + 1).padStart(2, '0') + ' · ' + call.label } : data,
       center: parent ? index * stride + width / 2 : span / 2,
       offsetX: parent ? parent.position.x - index * stride : 0,
       offsetY: parent?.position.y ?? 0,
+      source: parent?.id,
       width: data.display === 'closed' ? 180 : 324,
     }
   }).sort((a, b) => a.center - b.center)
-  const total = columns.reduce((sum, col) => sum + col.width + gap, -gap)
-  const center = columns.reduce((sum, col) => sum + col.center, 0) / columns.length
+  const total = toolColumns.reduce((sum, col) => sum + col.width + gap, -gap)
+  const center = toolColumns.reduce((sum, col) => sum + col.center, 0) / toolColumns.length
   let x = total > span ? (span - total) / 2 : Math.max(0, Math.min(span - total, center - total / 2))
   // 多轮调用中有些阶段没有工具。保留这些空列，避免把工具移到其他轮次下方。
   if (flow.calls.length) x = -Infinity
-  for (const { data, width: columnWidth, center, offsetX, offsetY } of columns) {
+  for (const { data, width: columnWidth, center, offsetX, offsetY, source } of toolColumns) {
     const { group, display } = data
     if (flow.calls.length) x = Math.max(x, center - columnWidth / 2)
     const count = group.tools.length
@@ -297,7 +373,7 @@ function layout({ trace, selected, select }: Props, groups: GroupProps[], flow: 
     nodes.push({
       id: group.id,
       type: 'tools',
-      position: { x: x + offsetX, y: stages.length ? 150 + offsetY : 0 },
+      position: { x: x + offsetX, y: columns.length ? maxHeight + 34 + offsetY : 0 },
       draggable: false,
       width: columnWidth,
       height,
@@ -305,10 +381,10 @@ function layout({ trace, selected, select }: Props, groups: GroupProps[], flow: 
       data,
     })
     x += columnWidth + gap
-    if (group.parentId) {
+    if (source) {
       edges.push({
         id: 'child-' + group.id,
-        source: group.parentId,
+        source,
         sourceHandle: 'tools',
         target: group.id,
         type: 'smoothstep',
@@ -316,7 +392,7 @@ function layout({ trace, selected, select }: Props, groups: GroupProps[], flow: 
       })
     }
   }
-  return { nodes, edges }
+  return { nodes, edges, stageIndices }
 }
 
 function ZoomControls({ layoutKey, focus, reset }: { layoutKey: string; focus?: string; reset: () => void }) {
@@ -370,14 +446,16 @@ function ZoomControls({ layoutKey, focus, reset }: { layoutKey: string; focus?: 
 function Canvas({ groups, flow, positions, move, ...props }: Props & {
   groups: GroupProps[]; flow: ExecutionFlow; positions: Positions; move: (positions: Positions) => void
 }) {
-  const ids = flow.stages.map(s => s.id)
-  const { nodes, edges } = layout(props, groups, flow, spaceColumns(ids, positions))
+  const columns = stageColumns(flow.stages)
+  const ids = columns.map(column => column.id)
+  const { nodes, edges, stageIndices } = layout(props, groups, flow, columns, spaceColumns(ids, positions))
   const origin = useRef<Positions | null>(null)
   const [reset, setReset] = useState(0)
   const layoutKey = reset + nodes.map((n) => [n.id, n.width, n.height].join(':')).join('|')
   const selected = props.selected
   const focus = selected.kind === 'tool'
-    ? groups.find(({ group }) => group.tools.includes(selected))?.group.id : selected.id
+    ? groups.find(({ group }) => group.tools.includes(selected))?.group.id
+    : columns[stageIndices.get(selected.id) ?? -1]?.id
   function onNodesChange(changes: NodeChange[]) {
     for (const change of changes) {
       if (change.type !== 'position' || !change.position || !ids.includes(change.id)) continue

@@ -5,8 +5,25 @@ import { buildTraces, type AgentCall, type Step, type Trace } from './trace.ts'
 import type { StageKey, Workflow } from './workflow.ts'
 
 export type FlowStep = Step & { activity?: 'live' | 'stale' | 'observed'; run?: TaskView['dispatch_runs'][number] }
+export type FlowColumn = { id: string; steps: FlowStep[] }
 export const stride = 194
 export type Positions = Record<string, XYPosition>
+
+// 只在画布合并相邻编号调用。详情、回执、时间线和工具归属仍使用各自的编号。
+export function stageColumns(stages: readonly FlowStep[]): FlowColumn[] {
+  const columns: FlowColumn[] = []
+  for (const step of stages) {
+    const column = columns.at(-1)
+    const first = column?.steps[0]
+    if (column && first?.agentCallId && step.agentCallId
+      && first.kind === 'agent' && step.kind === 'agent' && step.role && first.role === step.role) {
+      column.steps.push(step)
+    } else {
+      columns.push({ id: step.id, steps: [step] })
+    }
+  }
+  return columns
+}
 
 // 拖动位置不决定业务顺序。给相邻列的卡片、箭头和工具分支留出最小间距。
 export function spaceColumns(ids: string[], positions: Positions, anchor?: string): Positions {

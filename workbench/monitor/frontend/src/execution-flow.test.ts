@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { executionFlow, spaceColumns, stepEvidence, stride } from './execution-flow.ts'
+import { executionFlow, spaceColumns, stageColumns, stepEvidence, stride, type FlowStep } from './execution-flow.ts'
 import { id, other, plan, repairHistory, waiting } from './task-fixtures.ts'
 import { buildTraces, emptyTrace, type LogEvent } from './trace.ts'
 import type { Workflow } from './workflow.ts'
@@ -78,6 +78,45 @@ test('等待执行授权时纯快照可确认规划成果，免拆分时不补�
   const single = { ...plan, dispatch_runs: [documentRun] }
   const stages = executionFlow(emptyTrace(id), undefined, single).stages
   assert.deepEqual(stages.filter(s => s.role === manager.role).map(s => s.call?.result), ['文档已保存'])
+})
+
+test('流程图把需求文档与任务拆分归入一张卡，保留每次调用的状态和选择编号', () => {
+  const callId = breakdownRun.agent_call_id
+  const fault = { ...event('chain.failed', manager.role), agent_call_id: callId }
+  const [trace] = buildTraces([start, { ...manager, agent_call_id: callId }, fault], now)
+  const { stages, steps } = executionFlow(trace, undefined, planned)
+  const calls = stages.filter(step => step.role === manager.role)
+  const card = stageColumns(stages).find(column => column.id === calls[0].id)
+  assert.deepEqual(card?.steps.map(step => [step.id, step.call?.label, step.state]), [
+    [calls[0].id, '需求文档', 'success'],
+    [calls[1].id, '任务拆分', 'failed'],
+  ])
+  assert.ok(card?.steps.every(step => steps.find(source => source.id === step.id) === step))
+  assert.equal(stageColumns(stages.filter(step => step.id !== calls[1].id))
+    .find(column => column.steps[0] === calls[0])?.id, card?.id)
+})
+
+test('同角色相邻开发项合列，按角色切换分段，旧记录与计划节点仍单独展示', () => {
+  function phase(id: string, role: string, agentCallId?: string): FlowStep {
+    return { id, kind: 'agent', role, agentCallId, startedAt: '', events: [], state: 'unknown' }
+  }
+  const stages = [
+    phase('backend-old', 'backend_developer'),
+    phase('backend-1', 'backend_developer', '1'),
+    phase('backend-2', 'backend_developer', '2'),
+    phase('test-1', 'test_engineer', '3'),
+    phase('backend-repair', 'backend_developer', '4'),
+    phase('review-planned', 'code_reviewer'),
+  ]
+  const grouped = stageColumns(stages)
+  assert.deepEqual(grouped.map(({ id, steps }) => [id, steps.map(step => step.id)]), [
+    ['backend-old', ['backend-old']],
+    ['backend-1', ['backend-1', 'backend-2']],
+    ['test-1', ['test-1']],
+    ['backend-repair', ['backend-repair']],
+    ['review-planned', ['review-planned']],
+  ])
+  assert.deepEqual(grouped.flatMap(column => column.steps), stages)
 })
 
 test('阶段未推进或成果缺失，不能靠调用记录确认文档或计划', () => {

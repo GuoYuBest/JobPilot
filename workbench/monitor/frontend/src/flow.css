@@ -181,6 +181,66 @@
   font-weight: 500;
   color: var(--sub);
 }
+.agent-stage {
+  gap: 5px;
+}
+.agent-stage-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.agent-stage-title .step-icon {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+}
+.agent-stage-steps {
+  position: relative;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.agent-stage-step {
+  width: 100%;
+  height: 42px;
+  padding: 3px 2px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 4px;
+  border-top: 1px solid var(--border);
+  text-align: left;
+}
+.agent-stage-step .status-icon,
+.agent-stage-step .stage-time {
+  justify-self: end;
+}
+.agent-stage-step .stage-time {
+  font-size: 10px;
+  white-space: nowrap;
+}
+.agent-stage-label,
+.agent-stage .agent-stage-step small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-stage-label {
+  font-size: 12px;
+  font-weight: 600;
+}
+.agent-stage-step[aria-pressed='true'],
+.agent-stage-step:hover {
+  background: var(--hover);
+}
+.agent-stage-step:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+.agent-stage-step.failed small {
+  color: var(--red);
+}
 .call-identity {
   flex-wrap: wrap;
 }

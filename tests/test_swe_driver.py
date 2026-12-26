@@ -183,6 +183,71 @@ def test_native_role_start_and_resume_keep_authority_and_count_current_turn(
 
 
 @pytest.mark.parametrize(
+    ("first_allowed", "legacy_receipt"), [(False, False), (True, False), (True, True)]
+)
+def test_native_tester_reuses_thread_when_frontend_verification_scope_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_allowed: bool, legacy_receipt: bool
+) -> None:
+    monkeypatch.setattr("workbench.models.codex_workspace._PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(swe_driver, "is_request_tracked", lambda _: True)
+    monkeypatch.setattr(agent_tools, "is_request_tracked", lambda _: True)
+    role = Role.TEST_ENGINEER
+    request = "a" * 32
+    with request_context(request), collect_evidence(role, frontend=first_allowed):
+        first = _native_session(
+            tmp_path,
+            NativeRoleThread(register_frontend_check=not legacy_receipt),
+            role=role,
+            standard_tools=True,
+        )
+        _respond_to_session(first, 1, {})
+        sent = json.loads(first.pending.splitlines()[-1])
+        assert any(
+            tool["name"] == "verify_frontend" for tool in sent["params"]["dynamicTools"][0]["tools"]
+        )
+        assert ("verify_frontend" in first.tool_names) is first_allowed
+        _respond_to_session(first, 2, _native_handshake(tmp_path))
+        _complete_native_turn(first, 1)
+
+    source = NativeRoleThread(
+        _NATIVE_THREAD_ID,
+        first.thread_authority,
+        first.thread_usage,
+        register_frontend_check=not legacy_receipt,
+    )
+    with request_context(request), collect_evidence(role, frontend=not first_allowed):
+        resumed = _native_session(tmp_path, source, role=role, standard_tools=True)
+        _respond_to_session(resumed, 1, {})
+        sent = json.loads(resumed.pending.splitlines()[-1])
+        assert sent["method"] == "thread/resume" and "dynamicTools" not in sent["params"]
+        _respond_to_session(resumed, 2, _native_handshake(tmp_path))
+        assert resumed.thread_authority == first.thread_authority
+        assert source.register_frontend_check
+        assert ("verify_frontend" in resumed.tool_names) is not first_allowed
+        if first_allowed:
+            _respond_to_session(resumed, 3, {"turn": {"id": "turn-2"}})
+            _notify_session(resumed, "turn/started", turn={"id": "turn-2"})
+            with (
+                patch.object(agent_tools, "call_tool") as tool,
+                pytest.raises(ValueError, match="动态工具事件不匹配"),
+            ):
+                _notify_session(
+                    resumed,
+                    "item/started",
+                    turnId="turn-2",
+                    item=dict(
+                        type="dynamicToolCall",
+                        namespace="jobpilot",
+                        id="frontend-check",
+                        tool="verify_frontend",
+                        arguments={},
+                        status="inProgress",
+                    ),
+                )
+            tool.assert_not_called()
+
+
+@pytest.mark.parametrize(
     "fault", ("thread", "request", "role", "provider", "active", "tools", "ephemeral")
 )
 def test_native_role_resume_rejects_changed_scope_and_never_starts_turn(
