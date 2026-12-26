@@ -1,4 +1,4 @@
-"""校验全部候选角色后独立调用，任何角色都不作为默认接收者。"""
+"""校验候选角色，按入口和本轮授权处理对话或执行。"""
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
@@ -18,7 +18,7 @@ from workbench.logger.workflow_progress import Note
 
 from .development_flow import DevelopmentFlow
 from .execution_report import ExecutionReport, ReuseReview
-from .intent_recognition import Intent, IntentDecision, build_recognizer, recognize_intent
+from .intent_recognition import Intent, IntentDecision, Target, build_recognizer, recognize_intent
 from .output_schema import parse_role_output
 from .plan_execution import Stop, run_plan
 from .role_dispatch import RoleDispatch
@@ -114,6 +114,7 @@ class IntentRouter:
         execution_roles: frozenset[Role] | None = None,
         plan_execution: bool = False,
         prepare_only: bool = False,
+        project_manager_mode: Literal["discussion", "classify"] | None = None,
         recorder: TaskRecorder | None = None,
         execution_guard: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> RouteResult:
@@ -141,6 +142,19 @@ class IntentRouter:
         ):
             return RouteResult(status="unavailable", message="无法核对当前开发任务。")
         decision = recorder.state.decision if recorder else None
+        if (
+            decision is None
+            and project_manager_mode == "discussion"
+            and not (allow_execution or prepare_only)
+        ):
+            role = Role.PROJECT_MANAGER
+            decision = IntentDecision(
+                intent="discussion",
+                summary="项目经理对话",
+                targets=[
+                    Target(role=role, capability=ROLE_REGISTRY[role].capability, optional=False)
+                ],
+            )
         if decision is None:
             if recorder and plan_execution is True and (allow_execution is True or prepare_only):
                 recorder.save(status="unconfirmed")
@@ -179,6 +193,8 @@ class IntentRouter:
             )
         if prepare_only and intent != "execution":
             return RouteResult(status="unavailable", intent=intent, message="未识别到开发需求。")
+        if project_manager_mode is not None and intent in ("discussion", "draft"):
+            roles = (Role.PROJECT_MANAGER,)
         for role in roles:
             log_event("intent.matched", "已匹配候选角色", intent=intent, role=role)
         if intent == "execution" and (

@@ -34,10 +34,9 @@ Codex 直接处理需求（含讨论和方案评估）须先按[需求规则](.a
 
 - 桌面主 Codex 在真实日常开发前和首遇不同故障时，按[开发知识](workbench/knowledge/README.md#codex-主动检索)主动检索脱敏问题，有命中时收尾如实反馈。修复提交后按[经验生成入口](workbench/knowledge/README.md#记录已解决的故障)自动提炼有独测和审查依据的通用经验。排除讨论、单独测试、评测及衍生内容、子 Agent 和敏感资料。检索失败不阻塞开发、不重发。
 
-- **当前由 Codex 直接完成全部开发**，含工作台建设、讨论、测试和审查。日常任务不转交 JobPilot，保持[开发配置](backend/config/README.md#开发专用-codex)的 `development.auto_route=false`。
-- 默认由 Codex 原生子 Agent 分工，避免并改同一文件。不可拆分的小改动和讨论直接处理。主 Codex 集成、核对复用、验证并本地提交。前后端完成后独立测试，通过后只读审查。直接开发无工作台任务、回执、监测链接或交付确认。
+- **桌面 Codex 项目聊天默认由 JobPilot 项目经理对接。** 对本项目无前缀的新需求、讨论、开发和测试，入口沿用[对话入口](workbench/workflow/README.md#在-codex-中使用)转交一次。在项目根目录通过 `uv run --locked --no-cache python -m workbench.workflow --chat` 接收 UTF-8 JSON，仅在原话指代不清时附必要相关上文。用[开发配置](backend/config/README.md#开发专用-codex)的 `development.auto_route` 控制入口。入口将项目经理答复或可信宿主的阻断原因准确带回原聊天。单纯致谢或无操作内容的应答不启动任务。
+- 用户明确指定 Codex 直连，或者需要修复或切换这个分派入口自身时，由桌面 Codex 直接处理。按[直接开发流程](.agents/README.md)安排分工、独测和只读审查，主 Codex 集成、验证并本地提交。原编号任务的答复、确认、取消和交付继续走对应的原任务入口。
 - 桌面主 Codex 仅在真实、授权、可脱敏的工作台日常代码开发中按[旁路规则](workbench/capture/README.md#桌面旁路采集)自动采集。任何改动前 start，独测审查后原编号 finish。排除子 Agent、讨论、单独测试、评测及衍生、来源不明或禁用。失败不阻塞、不重试，交付说明待审情况。禁回填、利用模型选择、自动通过或训练。
-- 等 Codex 完成工作台建设、用户明确要求切换时，再同步更新本节和开发配置。此前仅在用户明确要求验证工作台入口时按指定范围调用，保留原任务状态和授权检查，禁止自动恢复或重派已取消的任务。
 
 - 主 Codex 自动按[错误案例规则](workbench/capture/README.md#错误案例)记录本项目 Codex、工作台真实错误，含子 Agent 返回及已修复的失败，无需人处理。已记录的不重报。其余随 finish 或 report 脱敏记录，无可靠收尾时立即用 incident。禁读聊天存档、抄原文、推断根因或重试。
 

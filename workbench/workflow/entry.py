@@ -131,6 +131,7 @@ def _dispatch_request(
     capture: CaptureSession | None = None,
     verify_frontend: bool = False,
     trial: EvaluationPolicy | None = None,
+    project_manager_first: bool = False,
 ) -> RouteResult:
     is_manual_resume = bool(session and session.task.revision and session.task.source == "manual")
     chat = text if isinstance(text, ChatRequest) and not is_manual_resume else None
@@ -247,6 +248,9 @@ def _dispatch_request(
             execution_roles=execution_roles,
             plan_execution=chat is not None or is_manual_resume or in_evaluation(),
             prepare_only=prepare_only,
+            project_manager_mode=("discussion" if execute is False else "classify")
+            if project_manager_first
+            else None,
             recorder=session,
             execution_guard=partial(workspace_write, context.root, request_id)
             if can_execute
@@ -261,14 +265,16 @@ def run_development(
     verify_frontend: bool = False,
     agent: AgentProvider | None = None,
     test_targets: tuple[str, ...] = (),
+    project_manager_first: bool = False,
 ) -> RouteResult:
-    """仅供本机开发。对话中的执行任务通过本轮授权检查后自动编排。"""
+    """仅供本机开发。桌面入口可指定由项目经理首接新对话。"""
     return _run_development(
         text,
         execute=execute,
         verify_frontend=verify_frontend,
         agent=agent,
         test_targets=test_targets,
+        project_manager_first=project_manager_first,
     )
 
 
@@ -457,6 +463,7 @@ def _run_development(
     agent: AgentProvider | None = None,
     test_targets: tuple[str, ...] = (),
     snapshot: DevelopmentSnapshot | None = None,
+    project_manager_first: bool = False,
 ) -> RouteResult:
     started = perf_counter()
     try:
@@ -487,6 +494,7 @@ def _run_development(
         session=session,
         agent=agent,
         test_targets=test_targets,
+        project_manager_first=project_manager_first,
     )
     return request()
 
@@ -501,9 +509,16 @@ def _run_request(
     session: TaskSession | None,
     agent: AgentProvider,
     test_targets: tuple[str, ...],
+    project_manager_first: bool = False,
 ) -> RouteResult:
     original_id = session.request_id if session else None
     settings = snapshot.development
+    desktop_chat = (
+        project_manager_first is True
+        and isinstance(text, ChatRequest)
+        and session is None
+        and not in_evaluation()
+    )
     with (
         use_development_snapshot(snapshot),
         request_context(original_id) as request_id,
@@ -514,7 +529,8 @@ def _run_request(
             resume=session is not None,
             excluded=agent != "codex"
             or in_evaluation()
-            or bool(session and session.task.is_evaluation),
+            or bool(session and session.task.is_evaluation)
+            or (desktop_chat and execute is False),
         ) as capture,
     ):
         start = len(session.state.dispatch_runs) if capture and session else 0
@@ -586,6 +602,7 @@ def _run_request(
                         agent=agent,
                         capture=capture,
                         trial=trial,
+                        project_manager_first=desktop_chat,
                     )
                 if session:
                     _record_result(session, result)

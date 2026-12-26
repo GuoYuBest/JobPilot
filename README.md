@@ -66,7 +66,7 @@ uv run --locked --no-cache python -m workbench.evaluation.benchmark --langsmith
 
 ### 接入真实 Agent
 
-日常开发由桌面 Codex 直接完成，仓库配置保持 `development.auto_route=false`。显式使用工作台时，通过 `uv run --locked python -m workbench.workflow` 接收任务，默认只读。五个角色沿用本机 Codex CLI 登录，由工作台建立原生会话。配置本机 Ollama 后可使用 Gemma 辅助。实际执行由宿主核对本轮授权。[工作流入口](workbench/workflow/README.md#直接调用) · [本机 Gemma](workbench/workflow/README.md#本机-gemma)
+在 Codex 桌面项目聊天直接说明 JobPilot 需求，默认由工作台项目经理对接。项目经理梳理需求和分工，实际执行由宿主核对本轮授权。五个角色沿用本机 Codex CLI 登录，由工作台建立原生会话。配置本机 Ollama 后可使用 Gemma 辅助。[工作流入口](workbench/workflow/README.md#在-codex-中使用) · [本机 Gemma](workbench/workflow/README.md#本机-gemma)
 
 ## 项目架构
 

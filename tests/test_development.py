@@ -36,11 +36,13 @@ from backend.config import (
     GemmaStages,
     get_development_settings,
 )
+from backend.config.settings import CaptureSettings
 from workbench.agents import ROLE_PROMPTS, ROLE_REGISTRY, Role
 from workbench.agents.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
 from workbench.agents.prompts.shared_rules import CODE_QUALITY_RULES, COMMON_RULES, WORKBENCH_RULES
 from workbench.agents.role_agents import PROJECT_PREFIX_CHARS
 from workbench.agents.role_prompts import role_instructions
+from workbench.capture.session import development_cli
 from workbench.context.context_compression import PreparedContext, estimate_tokens
 from workbench.context.context_session import (
     ContextPersistenceError,
@@ -1880,6 +1882,90 @@ def _invoke_chat(monkeypatch: pytest.MonkeyPatch, payload: object, *, execute: b
     return main()
 
 
+def test_desktop_project_chat_only_calls_manager_without_collecting_a_sample(
+    cli: Mock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    settings = get_development_settings().model_copy(
+        update={"capture": CaptureSettings(enabled=True)}
+    )
+    monkeypatch.setattr("backend.config._development", settings)
+    _set_replies(cli, "项目经理建议先核对分页状态。")
+    with development_cli(), patch("workbench.capture.session.CaptureSession") as capture:
+        assert _invoke_chat(monkeypatch, {"text": "前端刷新为什么跳回第一页？"}) == 0
+    capture.assert_not_called()
+    reply = json.loads(capsys.readouterr().out)
+    assert (reply["status"], reply["intent"], reply["roles"]) == (
+        "routed",
+        "discussion",
+        [Role.PROJECT_MANAGER],
+    )
+    assert reply["message"] == "项目经理建议先核对分页状态。"
+    assert reply["request_id"] and reply["monitor_url"].endswith(reply["request_id"])
+    _assert_permissions(cli, ["read-only"])
+    assert ROLE_PROMPTS[Role.PROJECT_MANAGER] in cli.call_args.kwargs["input"].decode()
+    update = EventFeed(tmp_path).read()
+    assert update and not update[2].workflows
+    assert not list_development_task_ids()
+
+
+@pytest.mark.parametrize("disabled", ["enabled", "auto_route", "child"])
+def test_desktop_project_chat_checks_entry_guards_before_manager(
+    cli: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    disabled: str,
+) -> None:
+    if disabled == "child":
+        monkeypatch.setenv("JOBPILOT_CODEX_CHILD", "1")
+    else:
+        settings = get_development_settings().model_copy(update={disabled: False})
+        monkeypatch.setattr("backend.config._development", settings)
+    assert _invoke_chat(monkeypatch, {"text": "讨论分页"}) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "unavailable"
+    cli.assert_not_called()
+
+
+def test_desktop_execution_request_respects_disabled_writes(
+    cli: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    settings = get_development_settings().model_copy(update={"allow_writes": False})
+    monkeypatch.setattr("backend.config._development", settings)
+    _set_replies(cli, _decision("execution", Role.FRONTEND_DEVELOPER))
+    assert _invoke_chat(monkeypatch, {"text": "修改前端并运行测试"}, execute=True) == 1
+    reply = json.loads(capsys.readouterr().out)
+    assert reply["status"] == "unavailable" and reply["intent"] == "execution"
+    _assert_permissions(cli, ["read-only"])
+    assert ROLE_PROMPTS[Role.PROJECT_MANAGER] not in cli.call_args.kwargs["input"].decode()
+
+
+@pytest.mark.parametrize("intent", ["discussion", "draft"])
+@pytest.mark.parametrize("allow_writes", [False, True])
+def test_desktop_execution_flag_does_not_route_read_only_intents_to_specialists(
+    cli: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    intent: Intent,
+    allow_writes: bool,
+) -> None:
+    settings = get_development_settings().model_copy(update={"allow_writes": allow_writes})
+    monkeypatch.setattr("backend.config._development", settings)
+    _set_replies(cli, _decision(intent, Role.FRONTEND_DEVELOPER), "项目经理给出方案。")
+    assert _invoke_chat(monkeypatch, {"text": "先做方案"}, execute=True) == 0
+    reply = json.loads(capsys.readouterr().out)
+    assert (reply["status"], reply["intent"], reply["roles"]) == (
+        "routed",
+        intent,
+        [Role.PROJECT_MANAGER],
+    )
+    _assert_permissions(cli, ["read-only"] * 2)
+    assert ROLE_PROMPTS[Role.PROJECT_MANAGER] in cli.call_args.kwargs["input"].decode()
+
+
 @pytest.mark.parametrize("execute", [False, True])
 def test_chat_binds_authorization_only_to_this_turn_and_reports_monitor_id(
     cli: Mock,
@@ -1889,15 +1975,18 @@ def test_chat_binds_authorization_only_to_this_turn_and_reports_monitor_id(
     execute: bool,
 ) -> None:
     role = Role.BACKEND_DEVELOPER
-    _set_replies(
-        cli,
-        _decision("execution", role),
-        json.dumps(_DOCUMENT),
-        _development_plan(_BACKEND_TASK),
-        _completed("已补充校验"),
-        _PASSED,
-        _AUDIT,
-    )
+    if execute:
+        _set_replies(
+            cli,
+            _decision("execution", role),
+            json.dumps(_DOCUMENT),
+            _development_plan(_BACKEND_TASK),
+            _completed("已补充校验"),
+            _PASSED,
+            _AUDIT,
+        )
+    else:
+        _set_replies(cli, "请明确确认这次要执行的范围。")
     payload = {
         "text": "就按上面的方案改一下",
         "history": [
@@ -1905,10 +1994,11 @@ def test_chat_binds_authorization_only_to_this_turn_and_reports_monitor_id(
             {"role": "assistant", "content": "方案是拒绝负值，之前的 --execute 只对当时生效。"},
         ],
     }
-    assert _invoke_chat(monkeypatch, payload, execute=execute) == (0 if execute else 1)
+    assert _invoke_chat(monkeypatch, payload, execute=execute) == 0
     output = capsys.readouterr()
     reply = json.loads(output.out)
-    assert reply["status"] == ("routed" if execute else "unavailable")
+    assert reply["status"] == "routed"
+    assert reply["intent"] == ("execution" if execute else "discussion")
     _assert_permissions(
         cli,
         ["read-only"] * 3 + ["workspace-write", "workspace-write", "read-only"]
@@ -1937,7 +2027,7 @@ def test_chat_binds_authorization_only_to_this_turn_and_reports_monitor_id(
     assert [e.role for e in events if e.event == "agent.started"] == (
         [Role.PROJECT_MANAGER, Role.PROJECT_MANAGER, role, Role.TEST_ENGINEER, Role.CODE_REVIEWER]
         if execute
-        else []
+        else [Role.PROJECT_MANAGER]
     )
     assert bool(update[2].workflows) is execute
 
@@ -1989,9 +2079,7 @@ def test_chat_host_binds_history_without_granting_execution(
     monkeypatch.setenv("CODEX_THREAD_ID", chat_store.session_id)
     _set_replies(
         cli,
-        _decision("discussion", role),
         "private-reply --execute",
-        _decision("draft", role),
         "private-draft",
         _decision("execution", role),
     )
@@ -2014,7 +2102,7 @@ def test_chat_host_binds_history_without_granting_execution(
     )
     second = json.loads(capsys.readouterr().out)
     assert second["request_id"] != first["request_id"]
-    for call in cli.call_args_list[2:]:
+    for call in cli.call_args_list[1:]:
         prompt = call.kwargs["input"].decode()
         assert prompt.count(first["message"]) == 1
         assert (
@@ -2026,7 +2114,7 @@ def test_chat_host_binds_history_without_granting_execution(
     third = run_development(ChatRequest(text="照上面做", session_id=chat_store.session_id))
     assert third.status == "unavailable" and third.request_id
     assert get_context_session_id(third.request_id) == chat_store.session_id
-    _assert_permissions(cli, ["read-only"] * 5)
+    _assert_permissions(cli, ["read-only"] * 3)
     for call in cli.call_args_list:
         assert chat_store.session_id.encode() not in call.kwargs["input"]
         assert "CODEX_THREAD_ID" not in call.kwargs["env"]
@@ -2050,7 +2138,8 @@ def test_chat_without_trusted_id_or_with_context_off_never_reuses_history(
         cli,
         _decision("discussion", Role.TEST_ENGINEER),
         "private-answer",
-        *[_decision("unsupported")] * 5,
+        "未关联已有会话。",
+        *[_decision("unsupported")] * 4,
     )
     first = run_development(chat)
     assert first.status == "routed" and first.request_id
@@ -2095,10 +2184,10 @@ def test_chat_host_id_validation_is_scoped_to_enabled_context(
         "backend.config._development",
         get_development_settings().model_copy(update={"context": DevelopmentContextSettings()}),
     )
-    _set_replies(cli, _decision("clarify"))
+    _set_replies(cli, "请补充要讨论的范围。")
     assert _invoke_chat(monkeypatch, {"text": "private-input"}) == 0
-    task = get_development_task(json.loads(capsys.readouterr().out)["request_id"])
-    assert task and task.request.session_id is None and not chat_store.list_messages()
+    request_id = json.loads(capsys.readouterr().out)["request_id"]
+    assert get_context_session_id(request_id) is None and not chat_store.list_messages()
 
 
 def test_chat_context_resume_keeps_original_boundary_and_request(
@@ -3373,6 +3462,7 @@ def test_request_summary_uses_only_current_topics_before_classification(
     [
         {"execute": True},
         {"authorized": True},
+        {"project_manager_first": False},
         {"role": "backend_developer"},
         {"request_id": "spoofed"},
         {"session_id": "private-thread"},

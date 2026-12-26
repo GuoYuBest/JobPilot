@@ -10,6 +10,8 @@
 
 [调度](test_development.py)、[档位](test_reasoning_config.py)、[定位复用](test_dispatch_context.py)、[监测](test_dispatch_monitor.py)见[离线回归](../workbench/workflow/intent/README.md#项目经理分派)。
 
+桌面默认入口验收分两步。CLI 离线回归用模拟 Codex 提交无前缀、带前端指代及含旧授权的对话，要求只调用项目经理一次、零写入权限、有效请求编号和监测链接、没有训练样本。再以明确的单次执行授权验证原规划、分派及验收顺序。桌面宿主验收在原 JobPilot 项目聊天提交一条真实只读需求，无须键入前缀或手动运行 CLI，核对项目经理的真实答复、匹配编号和零写入角色调用。离线结果与桌面宿主验收分别报告。
+
 [原生会话](test_swe_driver.py)验证新建、重开进程按实际编号续接、沙箱和工作区核对、异常终止和用量对账。[工作流回归](test_development.py)在同一请求安排同角色的两项开发并中断返修，核对恢复后只执行剩余返修，两个开发项分别续接，监测接口不返回续接凭据。使用虚构任务和模拟模型。
 
 [静态定位](test_code_search.py)、[索引](test_code_index.py)、[核分](test_code_eval.py)离线验证。

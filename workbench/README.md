@@ -4,7 +4,7 @@
 
 在项目根目录运行 `uv sync --locked` 同步 Python 依赖。按[启动说明](monitor/README.md#启动)构建桌面页面并启动 `uv run --locked python -m workbench.monitor`，浏览器访问 [本机工作台](http://127.0.0.1:8765/)。启动页面不会分派开发任务。
 
-[工作流入口](workflow/README.md#在-codex-中使用)使用 `python -m workbench.workflow`，只在明确授权的范围内调用。日常开发由 Codex 直接完成，保留 `development.auto_route=false`。
+[桌面聊天入口](workflow/README.md#在-codex-中使用)使用 `python -m workbench.workflow --chat` 将需求交给项目经理。实际执行须在本轮明确授权，宿主按计划安排开发、独立测试和只读审查。
 
 | 目录 | 职责 |
 | --- | --- |

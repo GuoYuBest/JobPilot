@@ -91,7 +91,7 @@ ROLE_PROMPTS: Mapping[Role, str] = MappingProxyType(
 
 
 # 前言原样保留。核对所有精简章节和通用指令原文，防止将新要求误判为已有内容。
-_RULE_COVERAGE_SHA256 = "5797cd45cb68e209984c36e3440b4263b9de261bc1e9de2b054edc05ccbd42c7"
+_RULE_COVERAGE_SHA256 = "be847e9848a9ad8d50c51791493742c997c62916e223fdc7d6dd09a12d9ed3d2"
 
 
 def role_instructions(role: Role, phase: str | None, *, workbench_rules: str = "") -> str:

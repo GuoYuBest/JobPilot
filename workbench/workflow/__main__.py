@@ -76,6 +76,7 @@ def main() -> int:
                     verify_frontend=args.verify_frontend,
                     agent=args.agent,
                     test_targets=tuple(args.test_target),
+                    project_manager_first=args.chat,
                 )
         except (OSError, ValueError):
             result = RouteResult(status="error", message="开发入口初始化失败，请检查配置和日志。")
