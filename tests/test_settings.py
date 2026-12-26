@@ -170,7 +170,7 @@ def test_model_preferences_persist_and_update_new_calls_only(
     source = _write_settings(
         tmp_path,
         {
-            "development": {"enabled": True},
+            "development": {"enabled": True, "agent_provider": "gemma"},
             "llm": {"model": "gemma4:12b", "base_url": "http://127.0.0.1:11434"},
             "assistance": {"summary": "custom:1b"},
             "embedding": {"path": "相对路径"},
@@ -186,7 +186,7 @@ def test_model_preferences_persist_and_update_new_calls_only(
     monkeypatch.setattr(config, "_active", load_settings(source))
     assert before.agent_provider == "codex" and before.assistant_model == before.gemma_model
     switched = config.save_model_preferences(
-        agent_provider="gemma",
+        agent_provider="codex",
         assistant_model=before.assistant_model,
         gemma_stages=GemmaStages.all_disabled(),
         revision=before.revision,
@@ -195,7 +195,7 @@ def test_model_preferences_persist_and_update_new_calls_only(
     assert config.get_settings().assistance.default_model is None
     assert config.get_assist_llm("intent") is local
     saved = config.save_model_preferences(
-        agent_provider="gemma",
+        agent_provider="codex",
         assistant_model="demo:3b",
         gemma_stages=GemmaStages.all_disabled(),
         revision=switched.revision,
@@ -203,13 +203,14 @@ def test_model_preferences_persist_and_update_new_calls_only(
     assert saved == config.read_model_preferences()
     assert saved.revision != before.revision
     assert original.agent_provider == "codex" and local.model == "gemma4:12b"
-    assert get_development_settings().agent_provider == "gemma"
+    assert get_development_settings().agent_provider == "codex"
     assert get_development_settings() == load_development_settings()
     assert config.get_local_llm().model == "gemma4:12b"
     assert config.get_assist_llm("intent").model == "demo:3b"
     assert config.get_assist_llm("summary").model == "custom:1b"
     assert config.get_settings() == load_settings(source)
     assert json.loads(source.read_bytes())["embedding"]["path"] == "相对路径"
+    assert json.loads(source.read_bytes())["development"]["agent_provider"] == "gemma"
     with pytest.raises(config.ModelPreferencesConflictError):
         config.save_model_preferences(
             agent_provider="codex",
@@ -220,13 +221,13 @@ def test_model_preferences_persist_and_update_new_calls_only(
     with patch.object(Path, "replace", side_effect=PermissionError), pytest.raises(PermissionError):
         config.save_model_preferences(
             agent_provider="codex",
-            assistant_model="demo:3b",
+            assistant_model="fixture:4b",
             gemma_stages=GemmaStages.all_disabled(),
             revision=saved.revision,
         )
     assert list(tmp_path.iterdir()) == [source]
     assert config.read_model_preferences() == saved
-    assert get_development_settings().agent_provider == "gemma"
+    assert get_development_settings().agent_provider == "codex"
 
 
 @pytest.mark.parametrize("mode", ["static", "rules", "hybrid"])

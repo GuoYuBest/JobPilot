@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  Circle, CircleAlert, CircleCheck, CircleCheckBig, Cpu, LoaderCircle, RefreshCw, Save, Terminal,
+  CircleAlert, CircleCheckBig, LoaderCircle, RefreshCw, Save,
 } from 'lucide-react'
 import {
   isGemmaModel, readSettings, sameStages, saveSettings, stageKeys, stages,
@@ -83,7 +83,6 @@ function StageOptions({ config, choice, disabled, onChange }: OptionsProps) {
 }
 
 function ModelOptions({ config, choice, disabled, onChange }: OptionsProps) {
-  const unavailable = gemmaUnavailable(config, config.gemma_model)
   const models = config.ollama_available ? config.models : []
   const current = config.assistant_model
   const missing = current && !models.includes(current)
@@ -92,27 +91,7 @@ function ModelOptions({ config, choice, disabled, onChange }: OptionsProps) {
   return <>
     <section aria-labelledby="agent-label">
       <h2 id="agent-label">主 Agent</h2>
-      <p>选择工作台处理新请求时默认使用的 Agent。</p>
-      <div className="agent-choices">
-        {(['codex', 'gemma'] as const).map(provider => {
-          const gemma = provider === 'gemma'
-          const active = choice.agent_provider === provider
-          const Icon = gemma ? Cpu : Terminal
-          const Indicator = active ? CircleCheck : Circle
-          return <button key={provider} type="button" aria-pressed={active}
-            disabled={disabled || (gemma && !!unavailable && config.agent_provider !== 'gemma')}
-            onClick={() => onChange({ ...choice, agent_provider: provider })}>
-            <span className="agent-icon"><Icon size={21} /></span>
-            <span>
-              <strong>{gemma ? '本机 Gemma' : 'Codex CLI'}</strong>
-              {gemma && config.gemma_model && <code>{config.gemma_model}</code>}
-              <small>{gemma ? '仅支持只读和受控测试' : '支持开发、测试和代码审查'}</small>
-              {gemma && unavailable && <small className="model-warning">{unavailable}</small>}
-            </span>
-            <Indicator className="agent-selection" size={19} aria-hidden="true" />
-          </button>
-        })}
-      </div>
+      <p>工作台的五个角色使用 Codex。</p>
     </section>
     <section aria-labelledby="assistant-label">
       <div className="summary">
@@ -151,7 +130,7 @@ export default function ModelSettings({ onSaved }: { onSaved: (revision: string)
   const pending = useRef<AbortController | null>(null)
   const config = saved ?? read.data
   const choice = draft ?? config
-  const changed = choice?.agent_provider !== config?.agent_provider || choice?.assistant_model !== config?.assistant_model
+  const changed = choice?.assistant_model !== config?.assistant_model
     || (config && choice && !sameStages(choice.gemma_stages, config.gemma_stages))
   const invalidStages = config && choice && stageKeys.some(key => choice.gemma_stages[key] && !canEnable(config, choice, key))
   useEffect(() => {

@@ -2,13 +2,12 @@
 
 import logging
 from time import monotonic
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.config import (
-    AgentProvider,
     GemmaStages,
     ModelPreferences,
     ModelPreferencesConflictError,
@@ -29,7 +28,7 @@ _logger = logging.getLogger("uvicorn.monitor")
 class _Selection(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
 
-    agent_provider: AgentProvider
+    agent_provider: Literal["codex"]
     assistant_model: LocalModel | None
     gemma_stages: GemmaStages
     revision: str = Field(pattern="^[0-9a-f]{64}$")
@@ -81,16 +80,13 @@ def _resolve_settings(selection: _Selection | None = None) -> _ModelSettings:
         if selection is None:
             return settings
         is_new_assistant = selection.assistant_model != current.assistant_model
-        is_new_gemma = selection.agent_provider == "gemma" and current.agent_provider != "gemma"
         changed_models = _changed_models(current, selection)
         if is_new_assistant and selection.assistant_model is None:
             raise HTTPException(422, "请选择本机辅助模型。")
-        if not is_available and (is_new_assistant or is_new_gemma or changed_models):
+        if not is_available and (is_new_assistant or changed_models):
             raise HTTPException(503, "无法核实本机模型清单，请检查 Ollama。")
         if is_new_assistant and selection.assistant_model not in models:
             raise HTTPException(422, "所选辅助模型不在本机对话模型清单中。")
-        if is_new_gemma and current.gemma_model not in models:
-            raise HTTPException(422, "配置的 Gemma 不在本机对话模型清单中。")
         for model in changed_models:
             try:
                 get_local_llm().model_copy(update={"model": model}).require_gemma()

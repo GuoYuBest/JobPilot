@@ -104,18 +104,21 @@ class TurnMeter:
     def resume_from(self, previous: "TurnMeter") -> None:
         """只复制同角色上一轮或公共预热的数值基线，不继承工具、内容或响应计时。"""
         if (
-            (self.role != previous.role and previous.role != "warmup")
-            or previous.context_tokens is None
-            or not self.is_valid
-            or self._total != (0, 0, 0)
-            or self._seen
-            or self._pending
-        ):
+            self.role != previous.role and previous.role != "warmup"
+        ) or previous.context_tokens is None:
             raise ValueError("无法核实同角色上一轮用量或本轮已开始")
-        self._total = previous._total
-        self._prior_inputs = previous._total[0]
-        self._prior_writes = previous._reported_writes
-        self._last_writes = previous._last_writes
+        self.resume_counts(previous._total, previous._reported_writes, previous._last_writes)
+
+    def resume_counts(
+        self, totals: tuple[int, int, int], cache_writes: int | None, min_cache_writes: int = 0
+    ) -> None:
+        """仅在新轮次装入由宿主核实的历史累计数值。"""
+        if not self.is_valid or self._total != (0, 0, 0) or self._seen or self._pending:
+            raise ValueError("无法核实同角色上一轮用量或本轮已开始")
+        self._total = totals
+        self._prior_inputs = totals[0]
+        self._prior_writes = cache_writes
+        self._last_writes = min_cache_writes
 
     def _observe_tool(self, item: dict[str, Any], completed: bool) -> None:
         kind = item.get("type")

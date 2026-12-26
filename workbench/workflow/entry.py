@@ -5,7 +5,6 @@ import os
 import sqlite3
 from collections.abc import Callable
 from contextlib import nullcontext
-from contextvars import Context
 from functools import partial
 from threading import Lock
 from time import perf_counter
@@ -53,7 +52,6 @@ from workbench.models.codex_workspace import (
 from workbench.models.material_selection import use_gemma_material
 from workbench.monitor import get_monitor_url
 from workbench.retrieval.project_ranking import retrieval_session
-from workbench.tools.check_tools import is_test_target
 from workbench.tools.tool_cache import tool_session
 from workbench.workflow.intent import RouteResult, get_router
 from workbench.workflow.intent.task_state import (
@@ -477,8 +475,8 @@ def _run_development(
                 monitor_url=get_monitor_url(request_id),
             )
     if agent is None:
-        # 已保存的普通任务和 SWE 固定使用 Codex。GP 评测显式指定本轮后端。
-        agent = "codex" if session or in_evaluation() else settings.agent_provider
+        # 普通任务固定使用 Codex。GP 评测显式指定本轮后端。
+        agent = "codex"
     request = partial(
         _run_request,
         text,
@@ -490,9 +488,6 @@ def _run_development(
         agent=agent,
         test_targets=test_targets,
     )
-    if agent == "gemma" and isinstance(text, str) and not in_evaluation():
-        # 仅一次性本机请求脱离宿主的 LangChain 跟踪器。评测必须保留原上下文。
-        return Context().run(request)
     return request()
 
 
@@ -534,6 +529,10 @@ def _run_request(
             trial = bind_evaluation_request(text, request_id, agent, execute)
             if agent not in ("gemma", "codex"):
                 result = RouteResult(status="unavailable", message="不支持的 Agent。")
+            elif agent == "gemma" and trial is None:
+                result = RouteResult(
+                    status="unavailable", message="工作台使用 Codex，Gemma 用于辅助。"
+                )
             elif verify_frontend is not False and not (
                 verify_frontend is True
                 and execute is True
@@ -549,16 +548,10 @@ def _run_request(
                     status="unavailable",
                     message="前端全量验证仅限已授权执行且使用标准工具的新 Codex 开发请求。",
                 )
-            elif (
-                type(test_targets) is not tuple
-                or bool(test_targets) != (agent == "gemma" and execute is True and trial is None)
-                or len(test_targets) > 8
-                or any(type(item) is not str or not is_test_target(item) for item in test_targets)
-                or len(set(test_targets)) != len(test_targets)
-            ):
+            elif type(test_targets) is not tuple or test_targets:
                 result = RouteResult(
                     status="unavailable",
-                    message="Gemma 测试需 1 至 8 个不同的 --test-target。",
+                    message="工作台已停用 Gemma 主角色的单次测试入口。",
                 )
             else:
                 if isinstance(text, ChatRequest) and text.session_id is not None:

@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from threading import RLock
+from typing import Literal
 
 from .model_preferences import (
     ModelPreferences,
@@ -76,7 +77,7 @@ _snapshot: ContextVar[DevelopmentSnapshot | None] = ContextVar(
 
 def save_model_preferences(
     *,
-    agent_provider: AgentProvider,
+    agent_provider: Literal["codex"],
     assistant_model: str | None,
     gemma_stages: GemmaStages,
     revision: str,

@@ -182,7 +182,7 @@ class TaskView(BaseModel):
 
 def public_dispatch_run(run: DispatchRun) -> DispatchRun:
     """只交付已有的运行统计。执行凭据由宿主用于验收核对。"""
-    return run.model_copy(update={"standard_tools": None, "proof": None})
+    return run.model_copy(update={"standard_tools": None, "proof": None, "role_thread": None})
 
 
 def recent_task_call(

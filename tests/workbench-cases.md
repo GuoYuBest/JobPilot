@@ -10,6 +10,8 @@
 
 [调度](test_development.py)、[档位](test_reasoning_config.py)、[定位复用](test_dispatch_context.py)、[监测](test_dispatch_monitor.py)见[离线回归](../workbench/workflow/intent/README.md#项目经理分派)。
 
+[原生会话](test_swe_driver.py)验证新建、重开进程按实际编号续接、沙箱和工作区核对、异常终止和用量对账。[工作流回归](test_development.py)在同一请求安排同角色的两项开发并中断返修，核对恢复后只执行剩余返修，两个开发项分别续接，监测接口不返回续接凭据。使用虚构任务和模拟模型。
+
 [静态定位](test_code_search.py)、[索引](test_code_index.py)、[核分](test_code_eval.py)离线验证。
 
 [SWE、JP 精简与复盘、GP-002 回归](../workbench/evaluation/README.md#工作台评测回归)使用模拟数据，真实 CLI 回环须显式启用。

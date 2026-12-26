@@ -15,6 +15,7 @@ from workbench.knowledge.runtime import track_role
 from workbench.knowledge.trial import record_adoption, track_development
 from workbench.logger import AgentCallId, agent_call_context, is_request_tracked, log_event
 from workbench.logger.event_labels import RECEIPT_ISSUES
+from workbench.models.role_thread import NativeRoleThread
 from workbench.tools.continuation import read_session
 from workbench.tools.execution_evidence import VerificationEvidence, collect_evidence
 from workbench.tools.tool_cache import (
@@ -25,7 +26,7 @@ from workbench.tools.tool_cache import (
     tool_timings,
 )
 
-from .dispatch import DispatchRun
+from .dispatch import DispatchRun, RoleThreadReceipt
 from .execution_report import ExecutionReport, StandaloneTestReport
 from .intent_recognition import IntentDecision
 from .output_schema import parse_role_output
@@ -149,7 +150,10 @@ class RoleDispatch:
     def save(self, **changes: object) -> None:
         """正常、无效和中断回执共用一个落盘点。无记录器时也推进同一个任务状态。"""
         if self._pending is not None:
-            changes["dispatch_runs"] = (*self.state.dispatch_runs, self._pending)
+            run = self._pending
+            if changes.get("status") in ("unconfirmed", "cancelled", "cancel_requested"):
+                run = run.model_copy(update={"role_thread": None})
+            changes["dispatch_runs"] = (*self.state.dispatch_runs, run)
         if self.recorder:
             self.recorder.save(**changes)
             self.state = self.recorder.state
@@ -192,6 +196,32 @@ class RoleDispatch:
                     if message != report.message:
                         report = report.model_copy(update={"message": message})
                 return report
+
+    def _open_role_thread(self, role: Role, phase: RolePhase | None) -> NativeRoleThread | None:
+        from workbench.models.codex_workspace import in_evaluation
+
+        if self.recorder is None or phase is None or in_evaluation():
+            return None
+        planning = phase in ("document", "breakdown")
+        if planning:
+            runs = self.state.dispatch_runs if self.state.document is not None else ()
+        else:
+            runs = self.state.receipt_runs()
+        number = self.state.task_id
+        for run in reversed(runs):
+            if (
+                run.role is role
+                and run.task_id == number
+                and (run.phase in ("document", "breakdown")) == planning
+            ):
+                if receipt := run.role_thread:
+                    return NativeRoleThread(
+                        resume_thread_id=receipt.thread_id,
+                        resume_authority=receipt.authority,
+                        resume_usage=receipt.usage,
+                    )
+                break
+        return NativeRoleThread()
 
     def _invoke(self, role: Role, phase: RolePhase | None, call_id: AgentCallId) -> str:
         material = prepare_input(self.state, role, phase, self.roles, self.optional)
@@ -240,6 +270,7 @@ class RoleDispatch:
                 if (proof := self.state.development_evidence(task_id)) is not None
             )
         interrupted = None
+        native_thread = self._open_role_thread(role, phase)
         try:
             with (
                 collect_evidence(
@@ -271,6 +302,7 @@ class RoleDispatch:
                     planning_development=is_planning and not DEVELOPERS.isdisjoint(self.roles),
                     effort=effort,
                     metrics=metrics,
+                    **({"native_thread": native_thread} if native_thread else {}),
                     case_ids=self.state.document.case_ids
                     if phase == "breakdown" and self.state.document
                     else (),
@@ -304,6 +336,16 @@ class RoleDispatch:
                 read_followup=reads.followup_counts() if recovery_after is not None else None,
                 tool_timings=timings_after.delta(timings_before)
                 if timings_after is not None
+                else None,
+                role_thread=RoleThreadReceipt(
+                    thread_id=native_thread.confirmed_thread_id,
+                    authority=native_thread.confirmed_authority,
+                    usage=native_thread.confirmed_usage,
+                )
+                if native_thread
+                and native_thread.confirmed_thread_id
+                and native_thread.confirmed_authority
+                and interrupted is None
                 else None,
             )
         if interrupted:

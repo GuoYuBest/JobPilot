@@ -9,6 +9,7 @@ from workbench.agents import Role
 from workbench.agents.role_agents import RolePhase
 from workbench.logger import AgentCallId
 from workbench.logger.workflow_progress import MAX_TASKS
+from workbench.models.role_thread import NativeThreadUsage
 from workbench.tools.continuation import ReadFollowup
 from workbench.tools.execution_evidence import VerificationEvidence
 from workbench.tools.tool_cache import ReadQuality, ReadRecovery, ReadStats, ToolTimings
@@ -53,6 +54,15 @@ class DispatchPlan(BaseModel):
         return REASONING_EFFORTS[min(base + repairs, len(REASONING_EFFORTS) - 1)]
 
 
+class RoleThreadReceipt(BaseModel):
+    """由工作台宿主保存的续接凭据，仅用于原任务的角色调用。"""
+
+    model_config = _CONFIG
+    thread_id: str = Field(pattern=r"^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
+    authority: str = Field(pattern=r"^[a-f0-9]{64}$")
+    usage: NativeThreadUsage | None = None
+
+
 class DispatchRun(BaseModel):
     """仅记录宿主观测值。未知值不计作零，也不影响执行授权。"""
 
@@ -74,6 +84,9 @@ class DispatchRun(BaseModel):
     tool_timings: ToolTimings | None = Field(default=None, exclude_if=lambda value: value is None)
     standard_tools: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     proof: VerificationEvidence | None = Field(default=None, exclude_if=lambda value: value is None)
+    role_thread: RoleThreadReceipt | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def check_source(self) -> Self:
@@ -141,11 +154,13 @@ class DispatchRun(BaseModel):
         read_recovery: ReadRecovery | None = None,
         read_followup: ReadFollowup | None = None,
         agent_call_id: AgentCallId | None = None,
+        role_thread: RoleThreadReceipt | None = None,
     ) -> Self:
         model, effort, chars = (metrics.get(key) for key in ("model", "effort", "context_chars"))
         return cls(
             role=role,
             agent_call_id=agent_call_id,
+            role_thread=role_thread,
             standard_tools=proof is not None,
             proof=proof,
             read_stats=read_stats,

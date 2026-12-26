@@ -66,7 +66,7 @@ uv run --locked --no-cache python -m workbench.evaluation.benchmark --langsmith
 
 ### 接入真实 Agent
 
-日常开发由桌面 Codex 直接完成，仓库配置保持 `development.auto_route=false`。显式使用工作台时，通过 `uv run --locked python -m workbench.workflow` 接收任务，默认只读。Codex 模式沿用本机 CLI 登录，配置本机 Ollama 后可用 Gemma 辅助检索或作为手动只读入口的主 Agent。实际执行由宿主核对本轮授权。[工作流入口](workbench/workflow/README.md#直接调用) · [本机 Gemma](workbench/workflow/README.md#本机-gemma)
+日常开发由桌面 Codex 直接完成，仓库配置保持 `development.auto_route=false`。显式使用工作台时，通过 `uv run --locked python -m workbench.workflow` 接收任务，默认只读。五个角色沿用本机 Codex CLI 登录，由工作台建立原生会话。配置本机 Ollama 后可使用 Gemma 辅助。实际执行由宿主核对本轮授权。[工作流入口](workbench/workflow/README.md#直接调用) · [本机 Gemma](workbench/workflow/README.md#本机-gemma)
 
 ## 项目架构
 
@@ -88,7 +88,7 @@ flowchart LR
 | 模块 | 实现与职责 |
 | --- | --- |
 | [监测台](workbench/monitor/README.md) | React、TypeScript 和 React Flow 展示请求、执行图及节点明细。FastAPI 提供同源 API，通过 SSE 推送开发事件。 |
-| [工作流](workbench/workflow/README.md)与[角色](workbench/agents/README.md) | Python 宿主负责授权、依赖顺序和任务状态。同一工作区的受管写入串行。LangChain 负责角色提示、模型适配和调用编排，Pydantic 校验结构化计划和回执。 |
+| [工作流](workbench/workflow/README.md)与[角色](workbench/agents/README.md) | Python 宿主负责授权、依赖顺序和任务状态。同一工作区的受管写入串行。复用 LangChain Core 组装角色输入和记录调用，Codex 建立原生会话，Pydantic 校验结构化计划和回执。 |
 | [工具](workbench/tools/README.md)、[检索](workbench/retrieval/README.md)与[上下文](workbench/context/README.md) | 宿主限制文件和工具范围，按当前源码版本定位定义与相关测试。上下文按请求和角色组织，交接只附本阶段所需资料。 |
 | [知识库](workbench/knowledge/README.md)与[样本采集](workbench/capture/README.md) | 项目指南与已审核经验保留来源、版本、验证依据和适用条件。知识库支持关键词与本机向量检索，向量索引由 Qdrant 管理。待审核样本有单独入口。 |
 | [评测](workbench/evaluation/README.md) | 维护题库、独立运行、判分和报告。SWE 在隔离副本上验收候选补丁，隐藏检查与作答输入隔离。 |

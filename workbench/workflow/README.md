@@ -12,9 +12,9 @@
 
 本机监测台从任务快照读取原意图摘要和角色回执。没有快照的只读请求由 [request_summaries.py](request_summaries.py) 复用任务库连接单独保留最近 4000 条非空路由摘要。沿用 LangChain 返回的结构化摘要，不再生成或改写，无需加载网页、切分或检索文档。写入异常只记固定告警，不影响执行状态。原文不进入事件日志或导出。
 
-自建 [SWE 评测](../evaluation/README.md#自建-swe-代码评测)复用本机 CLI、LangChain 角色和执行监测。仅在上下文内将工作目录绑定到宿主新建的临时副本。评测标记随任务保存，常规恢复、Web 确认及正式交付均不可使用该任务。仅当 Codex 已核实副本读取受限，且原任务仍在拆分前等待澄清时，才可对同一题、同组的 run 命令附加 `--resume-access 请求编号 版本`。按原记录核验、重建副本、补充只读信息，继续时仍须显式授权。不改变日常自动分派配置。
+自建 [SWE 评测](../evaluation/README.md#自建-swe-代码评测)复用本机 CLI、角色调用和执行监测。仅在上下文内将工作目录绑定到宿主新建的临时副本。评测标记随任务保存，常规恢复、Web 确认及正式交付均不可使用该任务。仅当 Codex 已核实副本读取受限，且原任务仍在拆分前等待澄清时，才可对同一题、同组的 run 命令附加 `--resume-access 请求编号 版本`。按原记录核验、重建副本、补充只读信息，继续时仍须显式授权。不改变日常自动分派配置。
 
-本目录通过[统一 Agent 接口](../models/agent_runtime.py)将 Codex CLI 和本机 Gemma 接入 [LangChain 意图路由](intent/README.md)和[开发角色](../agents/README.md)。开发入口仅供可信开发者在本地仓库使用，不向 Web 用户、外部平台或业务模型开放。
+本目录通过[统一模型接口](../models/agent_runtime.py)将 Codex 接入[意图路由](intent/README.md)和[开发角色](../agents/README.md)，本机 Gemma 提供辅助。开发入口仅供可信开发者在本地仓库使用，不向 Web 用户、外部平台或业务模型开放。
 
 本机[答题评测](../monitor/README.md#codex-评审)经确认可调用[只读裁判](../models/codex_judge.py)。复用模型适配器的配置解析、可执行文件检查、子进程环境及事件流。裁判无需开发角色、项目资料或续接会话，故在空临时目录独立运行，显式固定模型并忽略用户配置。设置只读沙箱，关闭 shell 工具、搜索、应用、MCP、钩子、多 Agent、记忆、插件、浏览器、电脑操作和图像生成。材料只走标准输入，输出受 JSON Schema 约束。出现工具事件、超时、失败或缺少完成回执均停止，不自动重发。
 
@@ -124,20 +124,9 @@ Python 宿主直接构造 `ChatRequest(text="继续讨论游标", session_id=thr
 
 [GP-001](../evaluation/README.md#gp-001-双模型评测) 和 [GP-002](../evaluation/README.md#gp-002-工作台评测) 通过 `gp_trial` 绑定一次完整题面、模型、临时副本和请求编号。只有该入口可以在新评测会话中让 Gemma 执行受限的后端开发和测试，沿用工作台的需求、拆分、执行、审查和交付门槛。普通手动入口、已保存的任务和其他 SWE 题不继承此授权。
 
-在仓库根目录用 PowerShell 7 运行只读示例。首次使用前确认 `ollama list` 中已有配置的模型，当前为 `gemma4:12b`。
+普通请求的分类和五个工作台角色都使用 Codex。本机 Gemma 仍可参与[检索、选材与上下文压缩](../../backend/config/README.md#本地辅助任务)。旧版 `development.agent_provider="gemma"` 读取为 Codex。普通请求显式使用 `--agent gemma` 或 Python 的 `agent="gemma"` 时，在启动模型前返回 `unavailable`。已有任务继续按原编号和已核准的授权恢复。
 
-```powershell
-$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-'请后端工程师只读分析 workbench/context/context_compression.py 的 estimate_tokens，先用 read_batch 读取该函数。' | uv run --locked python -m workbench.workflow --agent gemma
-```
-
-普通新请求在入口读取一次 [`development.agent_provider`](../../backend/config/README.md)，默认值为 `codex`。命令行 `--agent codex`、`--agent gemma` 或 Python `run_development(text, agent="gemma")` 的显式选择只覆盖本次请求。分类和角色共用已有的 `agent_session` 与 LangChain `AgentModel`，切换偏好不改变进行中的请求。原有 Codex 任务恢复时仍核验原任务和本次授权。SWE 独立副本使用 Codex，GP 按评测指定的后端运行。
-
-模型选择与授权独立。Gemma 使用本机 Ollama 推理、静态检索和已有的 Codex CLI 沙箱工具，需要本机可用的沙箱、开发监测、`development.enabled` 及 `standard_tools`。默认选中 Gemma 后，`--chat` 或 Python `ChatRequest` 仍会被拒绝。范围不支持、模型或工具不可用时停止，不自动切换后端。Python 入口仍返回 `RouteResult`。
-
-五个角色都可以在职责内讨论和起草。仅在明确授权单独测试时，宿主追加 `--execute --test-target tests/test_example.py::test_one`，以本次实际授权的文件或节点替换示例。可重复指定 1 至 8 个不同目标，Python 使用 `execute=True, test_targets=("tests/test_example.py::test_one",)`。工具只接受清单内尚未运行的目标，全部通过才能报完成。仍须 `allow_writes`、执行意图和测试角色同时成立。拒绝开发写入和混合执行。按 `request_id` 核对监测事件、实际测试范围和回执。手动 Gemma 请求只保留监测记录和非空摘要，不产生可恢复的开发计划。暂不接入 `--chat`、任务恢复和 SWE 评测，不改变 `auto_route`。
-
-离线回归运行 `uv run --locked pytest tests/test_agent_runtime.py tests/test_gemma_client.py tests/test_gemma_tools.py tests/test_development.py`。模型和沙箱使用模拟数据。
+离线回归运行 `uv run --locked pytest tests/test_agent_runtime.py tests/test_gp_agent.py tests/test_gemma_client.py tests/test_gemma_tools.py`。模型和沙箱使用模拟数据。
 
 ## 直接调用
 

@@ -240,7 +240,7 @@ def test_codex_rag_cli_scope(
     [
         ([], "codex", False, False),
         (["--execute", "--agent", "gemma"], "codex", False, False),
-        (["--execute"], "gemma", False, False),
+        (["--execute"], "gemma", False, True),
         (["--execute", "--agent", "codex"], "gemma", False, True),
         (["--execute"], "codex", True, False),
         (["--execute", "--test-target", "tests/test_knowledge.py"], "codex", False, False),

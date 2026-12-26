@@ -18,6 +18,7 @@ from workbench.workflow.task_store import check_cancellation
 from .codex_workspace import build_child_environment, configured_codex_model, current_evaluation
 from .event_stream import read_event_stream
 from .execution_monitor import run_execution
+from .role_thread import NativeRoleThread
 from .swe_driver import CODEX_EFFORT, PlanningStep, run_metered
 
 
@@ -31,6 +32,7 @@ class CodexCall:
     can_write: bool
     standard_tools: bool
     summarized: bool
+    native_role: bool = False
 
     def invoke(
         self,
@@ -42,6 +44,7 @@ class CodexCall:
         model: str | None,
         parts: dict[str, int] | None,
         metrics: dict[str, object] | None,
+        role_thread: NativeRoleThread | None = None,
     ) -> str:
         request_id, root = self.request_id, self.root
         role, phase = self.role, self.phase
@@ -49,6 +52,15 @@ class CodexCall:
         is_summarizer = phase == "summary"
         workspace = current_evaluation()
         evaluation = workspace is not None
+        if role_thread is not None:
+            if not self.native_role or evaluation or not is_request_tracked(request_id):
+                raise MonitoringInterruptedError("无法核实原生角色会话授权及监测")
+            if role_thread.resume_thread_id is not None and (
+                role_thread.resume_usage is None
+                or role_thread.resume_usage.context_tokens + estimate_tokens(prompt + schema_text)
+                > self.settings.context.budget_tokens
+            ):
+                raise MonitoringInterruptedError("原生会话上下文缺少已核实用量或超过预算")
         with TemporaryDirectory(prefix="jobpilot-codex-") as directory:
             output = Path(directory) / "reply.txt"
             if schema_text:
@@ -78,13 +90,14 @@ class CodexCall:
             if metrics is not None:
                 metrics.update(model=model, effort=CODEX_EFFORT, context_chars=len(prompt))
             env = build_child_environment()
+            thread_result = None
             try:
                 if (
                     phase or can_write or self.summarized or standard_tools
                 ) and not is_request_tracked(request_id):
                     log_event("request.tracking.failed", "开发流程监测中断", level=logging.ERROR)
                     raise MonitoringInterruptedError("无法核对本次开发流程记录")
-                if evaluation or standard_tools:
+                if evaluation or standard_tools or role_thread is not None:
                     planning = None
                     if (
                         role is Role.PROJECT_MANAGER
@@ -99,10 +112,12 @@ class CodexCall:
                             estimate_tokens(prompt + schema_text),
                             self.settings.context.budget_tokens,
                         )
-                    run_metered(
+                    thread_result = run_metered(
                         command,
                         standard_tools=standard_tools,
                         evaluation=evaluation,
+                        native_role=self.native_role,
+                        role_thread=role_thread,
                         runtime_root=(
                             workspace.root
                             if workspace and workspace.runtime_policy and standard_tools
@@ -169,4 +184,9 @@ class CodexCall:
                 raise UnconfirmedResultError("无法核实角色答复") from error
         if not answer:
             raise UnconfirmedResultError("Codex CLI 未返回答复")
+        if role_thread is not None:
+            if thread_result is None:
+                raise UnconfirmedResultError("无法核实原生角色会话结果")
+            check_cancellation(request_id, in_flight=True)
+            role_thread.confirm(*thread_result)
         return answer

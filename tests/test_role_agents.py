@@ -5,7 +5,6 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
-from langchain.agents import create_agent
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, get_buffer_string
@@ -466,7 +465,9 @@ def test_concurrent_task_selection_ignores_history_and_reloads_chapters(
 def test_concurrent_initialization_shares_only_the_same_role_and_model() -> None:
     model = FakeListChatModel(responses=["ok"])
     with (
-        patch.object(role_agents, "create_agent", wraps=create_agent) as create,
+        patch.object(
+            role_agents, "_create_role_agent", wraps=role_agents._create_role_agent
+        ) as create,
         ThreadPoolExecutor(max_workers=4) as pool,
     ):
         agents = list(pool.map(lambda _: get_agent("project_manager", model), range(12)))
@@ -479,7 +480,7 @@ def test_concurrent_initialization_shares_only_the_same_role_and_model() -> None
 
 
 def test_invalid_role_or_model_is_rejected_before_initialization() -> None:
-    with patch.object(role_agents, "create_agent") as create:
+    with patch.object(role_agents, "_create_role_agent") as create:
         with pytest.raises(ValueError):
             get_agent("unknown", FakeListChatModel(responses=["ok"]))
         with pytest.raises(TypeError):

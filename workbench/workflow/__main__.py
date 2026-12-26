@@ -30,14 +30,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="将标准输入中的开发请求交给工作台 Agent", allow_abbrev=False
     )
-    parser.add_argument(
-        "--agent", choices=("codex", "gemma"), help="本次覆盖 development.agent_provider"
-    )
+    parser.add_argument("--agent", choices=("codex", "gemma"), help=argparse.SUPPRESS)
     parser.add_argument(
         "--test-target",
         action="append",
         default=[],
-        help="Gemma 本轮授权的测试文件或节点，可重复指定",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument("--execute", action="store_true", help="本次明确授权执行项目改动")
     parser.add_argument(
@@ -69,7 +67,7 @@ def main() -> int:
                 and args.execute
                 and not args.test_target
                 and not in_evaluation()
-                and (args.agent or get_development_settings().agent_provider) == "codex"
+                and args.agent in (None, "codex")
             )
             with development_knowledge() if use_knowledge else nullcontext():
                 result = run_development(

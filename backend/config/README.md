@@ -17,7 +17,7 @@
 | `embedding.dimension` | 向量维度 | 本机模型为 512 |
 | `embedding.chunk_size` | [嵌入切分](../embedding/README.md#文档切分)的单段正文上限 | BGE token 数，严格正整数，默认 384。标题、章节名和特殊标记另计，整段最多 512 个 token |
 | `embedding.chunk_overlap` | 同一章节相邻片段的目标重叠量 | BGE token 数，默认 48。须为整数且满足 `0 ≤ chunk_overlap < chunk_size`，设为 0 关闭重叠 |
-| `llm.model` | Ollama 模型标识 | 保留原版 `gemma4:12b` 供答题评测和可选的本机主 Agent 使用。开发默认由 Codex 负责，详见[项目规则](../../AGENTS.md#开发-agent-入口) |
+| `llm.model` | Ollama 模型标识 | 保留原版 `gemma4:12b` 供答题评测和独立 GP 实验使用。开发默认由 Codex 负责，详见[项目规则](../../AGENTS.md#开发-agent-入口) |
 | `llm.path` | 预留本地路径 | Ollama 要求为 `null` |
 | `llm.base_url` | 本机服务根地址 | 仓库配置为 `http://127.0.0.1:11434`。只接受 HTTP 回环地址 `127.0.0.1`、`localhost`、`[::1]`，不附带路径、查询参数或片段 |
 | `llm.temperature` | 采样温度 | 0 至 2 的有限数值，默认 0.2 |
@@ -32,11 +32,11 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 
 ## 本地辅助任务
 
-[系统设置](http://127.0.0.1:8765/#settings)可以选择主 Agent 和默认辅助模型。辅助任务优先使用各自的覆盖值，另依次取 `assistance.default_model` 和 `llm.model`。例如设置 `assistance.summary` 只覆盖摘要。主 Agent 的本机 Gemma 和答题评测仍读取 `llm.model`，不受辅助模型选择影响。
+[系统设置](http://127.0.0.1:8765/#settings)可以选择默认辅助模型。辅助任务优先使用各自的覆盖值，另依次取 `assistance.default_model` 和 `llm.model`。例如设置 `assistance.summary` 只覆盖摘要。独立 GP 实验中的本机 Gemma 和答题评测仍读取 `llm.model`，不受辅助模型选择影响。
 
 仓库将 `assistance.default_model` 设为本机微调版 `gemma4:12b-qlora-v3`。六类 Web 辅助任务和已勾选的 A–I 环节默认使用此模型。要切回原版，在系统设置的「辅助模型」中选择 `gemma4:12b` 并保存。新请求随即生效，单独指定的型号不变。
 
-页面可修改 [settings.json](settings.json) 中的 `development.agent_provider`、`assistance.default_model` 和「Gemma 辅助环节」。仓库默认全选 A–I。各项可单独勾选，取消后该环节走原有默认流程。选择有变动时，保存任一勾选使用 `gemma_code`，全部取消使用 `static`。只改模型时保留原检索策略。A–H 的型号优先取 `assistance.retrieval`，I 优先取 `assistance.summary`，未指定时沿用辅助默认模型或 `llm.model`。环节选择不调整执行授权、推理强度和主角色。
+页面可修改 [settings.json](settings.json) 中的 `assistance.default_model` 和「Gemma 辅助环节」。仓库默认全选 A–I。各项可单独勾选，取消后该环节走原有默认流程。选择有变动时，保存任一勾选使用 `gemma_code`，全部取消使用 `static`。只改模型时保留原检索策略。A–H 的型号优先取 `assistance.retrieval`，I 优先取 `assistance.summary`，未指定时沿用辅助默认模型或 `llm.model`。环节选择不调整执行授权、推理强度和主角色。
 
 [配置写入](model_preferences.py)复用 Pydantic 校验、进程锁及同目录原子替换，按文件版本拒绝过期保存，保留其他字段和相对路径。保存后监测进程更新只读快照，新工作台进程读取新值，在途调用保留原快照。其他已启动进程及手动编辑文件仍需重启加载。LangChain 的模型选择不负责本地配置持久化或并发校验。
 
@@ -58,7 +58,7 @@ Windows 路径建议用正斜杠。相对路径以所读取的 JSON 文件所在
 | 字段 | 仓库配置 | 含义 |
 | --- | --- | --- |
 | `development.enabled` | `true` | 允许调用本机 Codex |
-| `development.agent_provider` | `"codex"` | 新请求默认用 Codex CLI，可选 `"gemma"` 用于本机只读和受控测试。单次显式选择优先，不改变授权或专用评测 |
+| `development.agent_provider` | `"codex"` | 工作台角色使用 Codex。加载旧配置时将 `"gemma"` 兼容为 `"codex"`，保留文件原值；独立 GP 实验通过其专用入口选择后端 |
 | `development.auto_route` | `false` | 工作台建设期间由 Codex 直接开发。此开关控制对话自动分派，以及对话来源和来源未知的旧任务能否恢复。已保存可信手动来源的任务按[原任务恢复规则](../../workbench/workflow/README.md#原任务恢复)核对版本、配置和本轮授权 |
 | `development.standard_tools` | 仓库为 `true`，缺省为 `false` | 为已监测的工作台角色开启[标准工具](../../workbench/workflow/README.md#标准工具)。按角色及阶段注册。Python 验证限获执行权限的后端开发和测试，[监测台前端验证](../../workbench/tools/README.md#监测台前端验证)限对应前端开发、返修和独测。分类、摘要和直连不注册 |
 | `development.project_retrieval` | 仓库用 `gemma_code`，旧配置缺省为 `rules` | 控制[开发角色的资料排序](../../workbench/agents/README.md#工作台本地排序)。`rules` 用标题规则，`static` 用原文 BM25 和限定范围的静态定位，不调用模型。`gemma_code` 在多个候选需要筛选时使用本机 Gemma，初步定位每次调度至多一轮，可包含提词和坐标推荐。精确命中跳过初步推理。受监测的标准工具请求还默认启用[关联选材与交接补选](../../workbench/retrieval/README.md#工作台接入)、长搜索筛选及[强制精简与可信历史摘要](../../workbench/models/README.md#强制选材)。可选的 `gemma` 加本机提词及 BM25，`hybrid` 再加 BGE，`rerank` 再加交叉编码器。四种模型模式沿用 `assistance.retrieval` 的本机模型映射，仅接受 Gemma |

@@ -65,6 +65,7 @@ from .local_summary import open_local_summary
 from .material_selection import material_stages
 from .role_contract import REPORT_FINISH, build_role_contract
 from .role_reads import read_changes
+from .role_thread import NativeRoleThread
 from .swe_driver import (
     fork_enabled,
     needs_code_map,
@@ -331,12 +332,23 @@ class CodexChatModel(BaseChatModel):
             if role is not None and messages and isinstance(messages[0], SystemMessage)
             else None
         )
-        standard_tools = (
-            self.settings.standard_tools
-            and original_system is not None
+        is_workbench_role = (
+            original_system is not None
             and original_system.additional_kwargs.get(WORKBENCH_SCOPE) is True
-            and is_request_tracked(request_id)
         )
+        role_thread = None if self.is_summarizer else config.get("jobpilot_native_role_thread")
+        if role_thread is not None and (
+            not isinstance(role_thread, NativeRoleThread)
+            or not is_workbench_role
+            or evaluation is not None
+        ):
+            raise MonitoringInterruptedError("无法核实原生角色会话调用范围")
+        native_role = is_workbench_role and evaluation is None
+        standard_tools = (
+            self.settings.standard_tools and is_workbench_role and is_request_tracked(request_id)
+        )
+        if native_role and not standard_tools and role_thread is None:
+            command.extend(["--disable", "multi_agent_v2", "-c", "agents.enabled=false"])
         if standard_tools and evaluation is None:
             command.extend(["-c", "sandbox_workspace_write.network_access=false"])
         fork = evaluation is not None and fork_enabled() and role is not None
@@ -602,6 +614,7 @@ class CodexChatModel(BaseChatModel):
             can_write=can_write,
             standard_tools=standard_tools,
             summarized=summary_id is not None,
+            native_role=native_role,
         )
         answer = call.invoke(
             command,
@@ -611,6 +624,7 @@ class CodexChatModel(BaseChatModel):
             model=model,
             parts=parts,
             metrics=metrics if isinstance(metrics, dict) else None,
+            role_thread=role_thread,
         )
         if evaluation and can_write and role in DEVELOPERS and summary_id is None:
             confirm_delivery(request_id, role, phase, prompt)

@@ -86,7 +86,7 @@ print(router.route("请设计一个品牌 Logo").message)
 
 [角色调度](role_dispatch.py)按请求管理角色绑定和回执。路由器仍提前核对全部候选的能力和模型配置。可选开发角色只在计划选中后绑定，执行首项前核对所有选中角色。未选中的候选不会创建 Agent。单项和多项计划共用确认步骤，恢复直接使用原计划。
 
-角色调用前先把当前版本标为未确认。正常返回、回执无效和追溯中断都将当次可核实的计量与处理结果一并保存，不单独推进版本。LangChain 的 `create_agent` 和 `set_config_context` 继续负责调用及权限隔离。回调无法替代任务库的版本检查和取消处理。只对固定 Pydantic 契约用标准库 `lru_cache` 按模型类和生成模式复用 [JSON 结构](output_schema.py)，不缓存角色输入或答复。
+角色调用前先把当前版本标为未确认。正常返回、回执无效和追溯中断都将当次可核实的计量与处理结果一并保存。已签收的规划或执行回执可同时保存原生 Codex 续接凭据，监测接口只返回运行统计。复用 LangChain Core 的 `RunnableLambda` 和 `set_config_context` 执行角色调用及隔离本轮权限。回调无法替代任务库的版本检查和取消处理。只对固定 Pydantic 契约用标准库 `lru_cache` 按模型类和生成模式复用 [JSON 结构](output_schema.py)，不缓存角色输入或答复。
 
 识别阶段的 `targets[].optional` 仅用于范围明确、参与必要性待核实的开发角色，缺省为必需。同一角色重复出现时必需优先。项目经理从核准候选中选择，只有带[调度方案](dispatch.py)的计划可省去可选开发角色，必须保留至少一个开发角色及全部验收要求。仅测试的请求不得增加开发人员。恢复和交付复用同一校验。
 
@@ -158,7 +158,7 @@ Codex 标准工具通道的执行记录随 `dispatch_runs` 和回执原子保存
 
 锁定的 LangChain 1.7.0 `ModelRetryMiddleware`、`ToolRetryMiddleware` 和 LangGraph 1.3.3 `RetryPolicy` 会重试失败调用，不能按已确认的代码缺陷退回原开发项。这里复用已有 LangChain 角色调用、生命周期监听器和 [TaskSession](../task_store.py) 条件写入，只补充回执约束、缺陷批次及调度。验证见[模拟开发流程](../../../tests/test_development.py)。
 
-复用 LangChain 的 `ChatPromptTemplate`、`MessagesPlaceholder`、`create_agent`、`configurable` 和生命周期监听器。CLI 模型未实现 `bind_tools`，无法直接使用 `BaseChatModel.with_structured_output`。沿用 `--output-schema` 和 Pydantic 完整 JSON 校验，避免宽松解析补齐截断答复。锁定版 `TodoListMiddleware` 的待办仅含内容与状态，`HumanInTheLoopMiddleware` 处理模型工具审批，两者均不能校验项目角色、依赖、回执和宿主授权。这里处理对话和结构化数据，无新增文件加载、HTML 转换、切分、检索或第三方模型接入。
+复用 LangChain Core 的 `ChatPromptTemplate`、`MessagesPlaceholder`、`RunnableLambda`、`configurable` 和生命周期监听器。CLI 模型未实现 `bind_tools`，无法直接使用 `BaseChatModel.with_structured_output`。沿用 Codex 输出结构和 Pydantic 完整 JSON 校验，避免宽松解析补齐截断答复。锁定版 `TodoListMiddleware` 的待办仅含内容与状态，`HumanInTheLoopMiddleware` 处理模型工具审批，两者均不能校验项目角色、依赖、回执和宿主授权。
 
 ### 原任务的暂停位置
 

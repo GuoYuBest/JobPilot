@@ -27,6 +27,7 @@ from workbench.logger.swe_usage import TurnMeter, measure_trial, start_meter
 from workbench.models import codex_process, swe_driver
 from workbench.models.codex_workspace import codex_command, evaluation_workspace
 from workbench.models.native_usage import NativeUsage
+from workbench.models.role_thread import NativeRoleThread, NativeThreadUsage
 from workbench.models.swe_driver import PlanningStep, _Session, run_metered
 from workbench.monitor.backend.monitor_events import MonitorEvent
 from workbench.retrieval.project_ranking import retrieval_session
@@ -63,6 +64,229 @@ def _handshake(root: Path, write: bool = True) -> dict[str, object]:
         "thread": {"ephemeral": True, "id": "t"},
         "sandbox": {"type": "workspaceWrite" if write else "readOnly", "networkAccess": False},
     }
+
+
+_NATIVE_THREAD_ID = "019a93a2-0000-7000-8000-000000000001"
+
+
+def _native_handshake(root: Path, *, ephemeral: bool = False, write: bool = True) -> dict[str, Any]:
+    return dict(
+        _handshake(root, write),
+        modelProvider="test",
+        thread=dict(
+            ephemeral=ephemeral,
+            id=_NATIVE_THREAD_ID,
+            status={"type": "idle"},
+            cwd=str(root),
+            canAcceptDirectInput=True,
+            turns=[],
+        ),
+    )
+
+
+def _native_session(
+    root: Path,
+    thread: NativeRoleThread | None,
+    *,
+    role: Role = Role.BACKEND_DEVELOPER,
+    standard_tools: bool = False,
+    write: bool = True,
+) -> _Session:
+    _, command = codex_command("codex", write)
+    return _Session(
+        [*command, "-"],
+        root,
+        b"prompt",
+        CodexEvents(role),
+        TurnMeter(role.value),
+        native_role=True,
+        role_thread=thread,
+        standard_tools=standard_tools,
+        evaluation=False,
+    )
+
+
+def _respond_to_session(session: _Session, number: int, result: dict[str, Any]) -> None:
+    session.receive(json.dumps(dict(id=number, result=result)).encode())
+
+
+def _notify_session(session: _Session, method: str, **params: Any) -> None:
+    session.receive(
+        json.dumps(dict(method=method, params=dict(threadId=_NATIVE_THREAD_ID, **params))).encode()
+    )
+
+
+def _complete_native_turn(session: _Session, number: int) -> None:
+    turn_id = f"turn-{number}"
+    _respond_to_session(session, 3, {"turn": {"id": turn_id}})
+    _notify_session(session, "turn/started", turn={"id": turn_id})
+    last = dict(inputTokens=35, cachedInputTokens=2, outputTokens=8, reasoningOutputTokens=3)
+    total = {key: value * number for key, value in last.items()}
+    _notify_session(
+        session,
+        "thread/tokenUsage/updated",
+        turnId=turn_id,
+        tokenUsage={"total": total, "last": last},
+    )
+    item = dict(type="agentMessage", id="finish", text="ok", phase="final_answer")
+    _notify_session(session, "item/completed", turnId=turn_id, item=item)
+    _notify_session(session, "turn/completed", turn={"id": turn_id, "status": "completed"})
+
+
+@pytest.mark.parametrize("standard_tools", (False, True))
+def test_native_role_start_and_resume_keep_authority_and_count_current_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, standard_tools: bool
+) -> None:
+    monkeypatch.setattr("workbench.models.codex_workspace._PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(swe_driver, "is_request_tracked", lambda _: True)
+    with request_context("a" * 32), collect_evidence(Role.BACKEND_DEVELOPER):
+        first = _native_session(tmp_path, NativeRoleThread(), standard_tools=standard_tools)
+        _respond_to_session(first, 1, {})
+        request = json.loads(first.pending.splitlines()[-1])
+        assert request["method"] == "thread/start"
+        assert request["params"]["ephemeral"] is False
+        assert ("dynamicTools" in request["params"]) is standard_tools
+        assert first.args[first.args.index("multi_agent_v2") - 1] == "--disable"
+        assert "agents.enabled=false" in first.args
+        _respond_to_session(first, 2, _native_handshake(tmp_path))
+        _complete_native_turn(first, 1)
+        assert first.events.has_completed
+        assert first.thread_usage == NativeThreadUsage(
+            input_tokens=35,
+            cached_input_tokens=2,
+            output_tokens=8,
+            context_tokens=43,
+            reasoning_output_tokens=3,
+        )
+
+    source = NativeRoleThread(_NATIVE_THREAD_ID, first.thread_authority, first.thread_usage)
+    with request_context("a" * 32), collect_evidence(Role.BACKEND_DEVELOPER):
+        resumed = _native_session(tmp_path, source, standard_tools=standard_tools)
+        _respond_to_session(resumed, 1, {})
+        request = json.loads(resumed.pending.splitlines()[-1])
+        assert request["method"] == "thread/resume"
+        assert request["params"]["threadId"] == _NATIVE_THREAD_ID
+        assert request["params"]["excludeTurns"] is True
+        assert set(request["params"]).isdisjoint({"history", "path", "dynamicTools"})
+        _respond_to_session(resumed, 2, _native_handshake(tmp_path))
+        previous = dict(
+            inputTokens=35, cachedInputTokens=2, outputTokens=8, reasoningOutputTokens=3
+        )
+        _notify_session(
+            resumed, "thread/tokenUsage/updated", turnId="turn-1", tokenUsage={"total": previous}
+        )
+        assert not resumed.turn_id
+        _complete_native_turn(resumed, 2)
+        assert resumed.events.has_completed
+        assert resumed.usage == first.usage
+        assert resumed.thread_usage is not None and resumed.thread_usage.input_tokens == 70
+
+
+@pytest.mark.parametrize(
+    "fault", ("thread", "request", "role", "provider", "active", "tools", "ephemeral")
+)
+def test_native_role_resume_rejects_changed_scope_and_never_starts_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    monkeypatch.setattr("workbench.models.codex_workspace._PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(swe_driver, "is_request_tracked", lambda _: True)
+    with request_context("a" * 32), collect_evidence(Role.BACKEND_DEVELOPER):
+        first = _native_session(tmp_path, NativeRoleThread())
+        _respond_to_session(first, 1, {})
+        _respond_to_session(first, 2, _native_handshake(tmp_path))
+        _complete_native_turn(first, 1)
+    source = NativeRoleThread(_NATIVE_THREAD_ID, first.thread_authority, first.thread_usage)
+    role = Role.FRONTEND_DEVELOPER if fault == "role" else Role.BACKEND_DEVELOPER
+    request_id = "b" * 32 if fault == "request" else first.request_id
+    monkeypatch.setattr(swe_driver, "get_request_id", lambda: request_id)
+    with request_context(request_id), collect_evidence(role):
+        resumed = _native_session(tmp_path, source, role=role, standard_tools=(fault == "tools"))
+        assert (resumed.request_id == first.request_id) is (fault != "request")
+        _respond_to_session(resumed, 1, {})
+        handshake = _native_handshake(tmp_path, ephemeral=(fault == "ephemeral"))
+        if fault == "thread":
+            handshake["thread"]["id"] = _NATIVE_THREAD_ID[:-1] + "2"
+        elif fault == "active":
+            handshake["thread"]["status"] = {"type": "active", "activeFlags": []}
+        elif fault == "provider":
+            handshake["modelProvider"] = "other"
+        with pytest.raises(ValueError, match="会话|隔离"):
+            _respond_to_session(resumed, 2, handshake)
+        assert b"turn/start" not in resumed.pending
+        assert source.confirmed_thread_id is None
+
+
+@pytest.mark.parametrize("moment", ("handshake", "write"))
+@pytest.mark.parametrize("cancelled", (False, True))
+def test_native_role_rechecks_request_before_sending_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str, cancelled: bool
+) -> None:
+    monkeypatch.setattr("workbench.models.codex_workspace._PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(swe_driver, "is_request_tracked", lambda _: True)
+    session = _native_session(tmp_path, NativeRoleThread())
+    _respond_to_session(session, 1, {})
+    if moment == "write":
+        _respond_to_session(session, 2, _native_handshake(tmp_path))
+        assert b"turn/start" in session.pending
+    failure = TaskCancelledError if cancelled else MonitoringInterruptedError
+    child = Mock()
+    child.poll.return_value = None
+    child.stdout.read.return_value = None
+    with (
+        patch.object(swe_driver, "is_request_tracked", return_value=cancelled),
+        patch.object(swe_driver, "check_cancellation", side_effect=TaskCancelledError) as check,
+        patch("workbench.models.swe_driver.os.set_blocking"),
+        pytest.raises(failure),
+    ):
+        if moment == "handshake":
+            _respond_to_session(session, 2, _native_handshake(tmp_path))
+        else:
+            swe_driver._exchange(child, session, 3, 3)
+    if moment == "handshake":
+        assert b"turn/start" not in session.pending
+    child.stdin.write.assert_not_called()
+    if cancelled:
+        check.assert_called_once_with(session.request_id, in_flight=True)
+
+
+def test_native_role_resume_blocks_over_budget_history_before_opening_process(
+    tmp_path: Path,
+) -> None:
+    binding = NativeRoleThread(
+        _NATIVE_THREAD_ID,
+        "d" * 64,
+        NativeThreadUsage(
+            input_tokens=32_000, cached_input_tokens=0, output_tokens=1, context_tokens=32_000
+        ),
+    )
+    pending = codex_process.CodexCall(
+        settings=DevelopmentSettings(),
+        request_id="a" * 32,
+        root=tmp_path,
+        role=Role.BACKEND_DEVELOPER,
+        phase="repair",
+        can_write=True,
+        standard_tools=True,
+        summarized=False,
+        native_role=True,
+    )
+    with (
+        patch.object(codex_process, "is_request_tracked", return_value=True),
+        patch.object(codex_process, "run_metered") as launch,
+        pytest.raises(MonitoringInterruptedError, match="超过预算"),
+    ):
+        pending.invoke(
+            ["codex"],
+            prompt="follow up",
+            schema_text="",
+            shared="",
+            model=None,
+            parts=None,
+            metrics=None,
+            role_thread=binding,
+        )
+    launch.assert_not_called()
+    assert binding.confirmed_thread_id is None
 
 
 def test_runtime_policy_may_select_a_model_but_cannot_override_low() -> None:

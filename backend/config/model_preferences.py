@@ -4,11 +4,12 @@ import json
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
 from . import settings
-from .settings import AgentProvider, GemmaStages, LocalModel, Settings
+from .settings import GemmaStages, LocalModel, Settings
 
 
 class ModelPreferencesConflictError(ValueError):
@@ -18,7 +19,7 @@ class ModelPreferencesConflictError(ValueError):
 class ModelPreferences(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
-    agent_provider: AgentProvider
+    agent_provider: Literal["codex"]
     assistant_model: LocalModel | None
     gemma_model: LocalModel | None
     gemma_stages: GemmaStages
@@ -57,12 +58,14 @@ def read_model_preferences() -> ModelPreferences:
 
 def write_model_preferences(
     *,
-    agent_provider: AgentProvider,
+    agent_provider: Literal["codex"],
     assistant_model: str | None,
     gemma_stages: GemmaStages,
     revision: str,
 ) -> tuple[ModelPreferences, Settings]:
     """锁内原子替换，返回页面有效值和校验过的配置，保留继承语义。"""
+    if agent_provider != "codex":
+        raise ValueError("工作台主角色使用 Codex")
     if not isinstance(gemma_stages, GemmaStages):
         raise ValueError("请提供完整的 Gemma 辅助环节选择")
     path = settings._DEFAULT_FILE
@@ -70,15 +73,9 @@ def write_model_preferences(
     current, config = _parse_preferences(raw)
     if current.revision != revision:
         raise ModelPreferencesConflictError
-    if (
-        agent_provider == current.agent_provider
-        and assistant_model == current.assistant_model
-        and gemma_stages == current.gemma_stages
-    ):
+    if assistant_model == current.assistant_model and gemma_stages == current.gemma_stages:
         return current, config
     doc = json.loads(raw)
-    if agent_provider != current.agent_provider:
-        doc.setdefault("development", {})["agent_provider"] = agent_provider
     if gemma_stages != current.gemma_stages:
         development = doc.setdefault("development", {})
         flags = gemma_stages.model_dump()

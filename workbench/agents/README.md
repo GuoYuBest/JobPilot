@@ -18,11 +18,11 @@
 
 ## 角色与提示词
 
-[prompts/](prompts/README.md) 分别维护五份专属提示词和共享规则。[角色配置](role_prompts.py)按职责选取共享规则，例如 `ROLE_PROMPTS[Role.PROJECT_MANAGER]` 只包含项目经理的专属指令和公共规则。调用时，LangChain 的 `dynamic_prompt` 中间件将本次读取的项目资料拼入同一条系统消息。修改项目文档后，再次调用已有 Agent 即可生效。
+[prompts/](prompts/README.md) 分别维护五份专属提示词和共享规则。[角色配置](role_prompts.py)按职责选取共享规则，例如 `ROLE_PROMPTS[Role.PROJECT_MANAGER]` 只包含项目经理的专属指令和公共规则。调用时，角色调用入口将本次读取的项目资料拼入同一条系统消息。修改项目文档后，再次调用已有 Agent 即可生效。
 
 为便于复用相同的输入前缀，[角色调用](role_agents.py)用 langchain-core 1.9.5 的 `PromptTemplate` 先放资料权限说明、项目规则和本次选中的其余文档。标明资料结束后，依次放公共规则、角色指令及适用的专用规则。文档作为参数原样填入，花括号不会被解释为模板。各角色仍按职责检索，所选文档可能不同，不为增加公共前缀而扩大读取范围。模板不保存本次资料或模型答复。[模拟测试](../../tests/test_role_agents.py)验证五个角色在资料相同时共享前缀，实际缓存命中以模型上报为准。
 
-`dynamic_prompt` 返回一条 `SystemMessage`。公共段只含资料权限说明及带来源的根目录 `AGENTS.md`，截至本次发送的规则末尾。[资料读取](../context/project_context.py)在同一次读取中按文件保留边界，避免正文里的标题或分隔符改变分段。模板不提供来源位置，因此将公共段转义前的字符数写入 `additional_kwargs["jobpilot_project_prefix_chars"]`，供模型适配器定位。该数字不进入 XML 正文，不赋予项目资料任何权限。架构章节、模块资料和任务指令仍按本次调用处理。
+角色入口生成一条 `SystemMessage`。公共段只含资料权限说明及带来源的根目录 `AGENTS.md`，截至本次发送的规则末尾。[资料读取](../context/project_context.py)在同一次读取中按文件保留边界，避免正文里的标题或分隔符改变分段。模板不提供来源位置，因此将公共段转义前的字符数写入 `additional_kwargs["jobpilot_project_prefix_chars"]`，供模型适配器定位。该数字不进入 XML 正文，不赋予项目资料任何权限。架构章节、模块资料和任务指令仍按本次调用处理。
 
 通用角色保留完整根规则，工作台使用[按来源核验的角色版](#工作台资料隔离)。公共段开头的 `PROJECT_NOTICE` 供[模型适配器](../workflow/README.md#项目规则去重)与本次工作目录下的规则一起核对。角色材料和用户消息不能指定 CLI 的加载选项。
 
@@ -60,7 +60,7 @@ print(result["messages"][-1].content)
 
 [角色资料组装](role_agents.py)仅为显式开启[评测经验](../knowledge/README.md#代码评测隔离)的当前开发或返修角色附上命中参考。沿用系统消息资料区和预算，是否送达另由模型入口核实。
 
-工作台角色组装时由 `dynamic_prompt` 启用 `include_missing_notice`。仅当本轮需要读取工作台架构、且 `Path.stat` 确认文件不存在时，才在检索后的参考资料段说明缺失及处理要求。此提示计入 `reference_chars`，不改变根规则。未选中、空文件或检索未命中不能证明文件缺失。非文件、权限或读取异常仍报错。LangChain 的 `Document` 和 `BaseRetriever` 只处理已加载的内容，无法区分这些文件状态。见[开发入口测试](../../tests/test_development.py)。
+工作台角色组装时由角色入口启用 `include_missing_notice`。仅当本轮需要读取工作台架构、且 `Path.stat` 确认文件不存在时，才在检索后的参考资料段说明缺失及处理要求。此提示计入 `reference_chars`，不改变根规则。未选中、空文件或检索未命中不能证明文件缺失。非文件、权限或读取异常仍报错。LangChain 的 `Document` 和 `BaseRetriever` 只处理已加载的内容，无法区分这些文件状态。见[开发入口测试](../../tests/test_development.py)。
 
 开发入口固定传入 `ProjectContext(workbench=True)`。五个角色只接收通用根规则、可用的[工作台架构](../ARCHITECTURE.md)及职责所需的通用测试与验收章节。缺少独立架构时不回退到根架构。当前项目显式模块须经宿主核准并位于 `workbench/` 下。原话、历史、角色线索和本地排序均不能扩大资料来源。
 
@@ -136,7 +136,7 @@ print(result["messages"][-1].content)
 
 仓库启用 `gemma_code`，[角色选材](../retrieval/README.md#工作台接入)复用当前代码索引。该模式与 `static` 的文档均使用第 2 步原话排序，跳过提词与语义模型。[静态定位](../retrieval/code_search.py)只在工作台需求分析、执行、修复、测试和审查时提供最多三个不重叠的候选坐标。当前原话须在正向操作分句点名 Git 跟踪的相对路径。范围限 `workbench/monitor`、`workbench/monitor/backend`、`workbench/agents`、`workbench/workflow/intent`、`workbench/logger`、`workbench/workflow` 各目录直属 Python 文件，排除否定目标。最多四份，每份 256 KiB。历史、交接、模型输出及 import 均不能指定读取文件。每次复核[快照](../tools/file_snapshot.py)，仅在同一次调度内按路径和内容摘要复用解析结果。
 
-LangChain `dynamic_prompt` 复用现有项目资料区，`RecursiveCharacterTextSplitter` 和文档检索器不能解析 Python 作用域。[静态索引](../retrieval/code_index.py)使用标准库 AST 与相对导入解析，保留装饰器和限定名。基于源码词项 BM25、精确符号和标识符匹配排序，对候选内的一跳引用及有词项证据的调用方加权。静态引用可能漏掉动态分派或误判运行时绑定。未命中、文件不可用或索引失败时保留角色原有核查手段。日志只记固定事件及耗时，提示只增加坐标及核实说明。不得据此删减验收或扩大授权。见[索引](../../tests/test_code_index.py)和[角色提示测试](../../tests/test_code_search.py)。
+角色入口复用现有项目资料区，`RecursiveCharacterTextSplitter` 和文档检索器不能解析 Python 作用域。[静态索引](../retrieval/code_index.py)使用标准库 AST 与相对导入解析，保留装饰器和限定名。基于源码词项 BM25、精确符号和标识符匹配排序，对候选内的一跳引用及有词项证据的调用方加权。静态引用可能漏掉动态分派或误判运行时绑定。未命中、文件不可用或索引失败时保留角色原有核查手段。日志只记固定事件及耗时，提示只增加坐标及核实说明。不得据此删减验收或扩大授权。见[索引](../../tests/test_code_index.py)和[角色提示测试](../../tests/test_code_search.py)。
 
 `gemma_code` 勾选 B 后，在相同的授权范围内按 AST、BM25 和一跳引用选出最多 8 个有匹配证据且范围不重叠的符号。此阶段放宽静态排序的相对分数门槛，保留正分要求。仅向[本机 Gemma](../models/query_features.py)提供本轮原话、限定名、类型或形参和候选内引用编号，省去函数体、注释、历史及角色答复。模型只能在候选中推荐最多 3 个互异编号。程序用 Pydantic 严格校验完整 JSON 整数数组和编号范围，映射回可信符号及行号。不会用模型文字打开文件或发起操作。
 
@@ -169,7 +169,7 @@ LangChain `dynamic_prompt` 复用现有项目资料区，`RecursiveCharacterText
 
 项目经理定稿和拆分时，[Codex 角色契约](../models/role_contract.py)区分宿主已核验的本轮执行授权和当前角色的只读职责。授权提示取自路由器核验的本轮宿主授权，澄清后的只读规划使用仅规划提示。该状态复用每次调用的 `set_config_context`，只用于生成这两个阶段的提示。写入、测试和工具权限仍由各阶段的宿主检查独立决定。
 
-每次调用用独立的 `InputAgentState` 复制历史消息，保留可信来源编号。当前任务材料作为参考消息排在历史之后，本轮原话始终是末条用户消息。继续使用 LangChain 1.7.0 的 `create_agent` 和 `dynamic_prompt` 读取当前角色的项目资料。直接在 Agent 上添加 `SummarizationMiddleware.before_model` 无法计入后续拼入的系统消息、权限说明和回执契约。开发模型统一在[最终输入](../context/README.md#最终输入与摘要使用记录)上调用 `prepare_context`，按每个角色的实际输入分别判断是否压缩。只压缩能回查的历史前缀，保留项目规则、澄清、验收条件和当前需求原文。关闭配置时沿用原始输入。其他通用聊天模型不自动接入开发上下文库。
+每次调用独立复制历史消息，保留可信来源编号。当前任务材料作为参考消息排在历史之后，本轮原话始终是末条用户消息。角色入口复用 LangChain Core 1.9.5 的 `RunnableLambda` 和消息类型，读取项目资料后直接调用绑定的模型。工作台角色会话由 Codex App Server 创建。直接在 Agent 上添加 `SummarizationMiddleware.before_model` 无法计入后续拼入的系统消息、权限说明和回执契约。开发模型统一在[最终输入](../context/README.md#最终输入与摘要使用记录)上调用 `prepare_context`，按每个角色的实际输入分别判断是否压缩。只压缩能回查的历史前缀，保留项目规则、澄清、验收条件和当前需求原文。关闭配置时沿用原始输入。其他通用聊天模型不自动接入开发上下文库。
 
 调用获得非空答复后，可在[会话库](../context/README.md#上下文存储与追溯)通过 `usages_for_request` 按角色和阶段查看实际使用记录。普通角色阶段为 `role`，规划、执行、验证和修复沿用各自阶段。相同摘要由不同角色或同一角色多次使用时，各次调用都可独立回查。预算、摘要或持久化失败会停止流程，保留已有回执。结果未确认时禁止重跑。模拟覆盖见[开发入口测试](../../tests/test_development.py)。
 
@@ -177,7 +177,7 @@ LangChain `dynamic_prompt` 复用现有项目资料区，`RecursiveCharacterText
 
 独立测试调用通过 LangChain 的 `set_config_context` 传入 `jobpilot_single_development`。仅当宿主在本步提供的 `development` 列表恰有一个开发项时置真。该值每次调用重新计算，只供 [CLI 适配器](../models/codex_model.py)选择验证指引，不从用户原话、历史或项目资料推断，不影响权限或验收标准。
 
-- [get_agent](role_agents.py) 接受 `Role` 成员或上表的调用标识。首次使用时通过 LangChain 的 `create_agent` 创建角色，使用 `with_listeners` 接入[开发 LLM 日志](../logger/README.md)。Pydantic 校验请求上下文，项目代码只负责选择文档、限制读取范围和管理角色实例。
+- [get_agent](role_agents.py) 接受 `Role` 成员或上表的调用标识。首次使用时绑定角色提示和模型，使用 LangChain Core 的 `with_listeners` 接入[开发 LLM 日志](../logger/README.md)。Pydantic 校验请求上下文，项目代码只负责选择文档、限制读取范围和管理角色实例。
 - 模块用锁保证同一进程内每个角色只初始化一次。不同角色可以共享模型，也可以分别使用不同模型。重复获取同一角色时须传入首次绑定的模型对象，换用其他对象会抛出 `ValueError`。
 - 模块不在单例中保存项目文档或会话历史。对话只接受用户消息和助手历史消息，调用方按需提供代码片段与验证记录。项目资料会随系统消息交给所选模型，只能使用获准提供给该模型的资料。禁止从用户输入直接构造项目路径。
 - 各角色独立调用，项目经理只建议分工。通用 Agent 不绑定文件或命令工具。[开发入口](../workflow/README.md)注入本机 Codex CLI 聊天模型。只有前端、后端和测试角色设置了 `can_execute=True`，还需要本次授权、执行意图和允许写入的开发配置。新角色默认只读，角色提示词不能授予执行权限。

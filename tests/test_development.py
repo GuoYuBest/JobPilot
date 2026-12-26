@@ -1,4 +1,4 @@
-"""通过真实路由和 LangChain Agent 验证开发入口，仅替换本机 CLI。"""
+"""通过真实角色路由和提示组装验证开发入口，仅替换本机 Codex。"""
 
 import io
 import json
@@ -15,6 +15,7 @@ from pathlib import Path
 from threading import Barrier, Event, Lock
 from typing import Any, BinaryIO
 from unittest.mock import Mock, patch
+from uuid import uuid4
 from xml.sax.saxutils import escape
 
 import pytest
@@ -62,6 +63,7 @@ from workbench.models.codex_model import CodexChatModel
 from workbench.models.codex_workspace import codex_command, evaluation_workspace
 from workbench.models.execution_monitor import run_execution
 from workbench.models.role_contract import build_role_contract
+from workbench.models.role_thread import NativeRoleThread, NativeThreadUsage
 from workbench.models.swe_driver import fork_session
 from workbench.monitor.backend.event_feed import EventFeed
 from workbench.monitor.backend.monitor_api import create_app
@@ -175,12 +177,26 @@ def _decision(intent: Intent, *roles: Role) -> str:
 def _set_replies(cli: Mock, *replies: str) -> None:
     responses = iter(replies)
 
-    def respond(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+    def respond(
+        args: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[bytes] | tuple[str, str, NativeThreadUsage]:
         output = Path(args[args.index("--output-last-message") + 1])
         output.write_text(next(responses), encoding="utf-8")
+        if isinstance(thread := kwargs.get("role_thread"), NativeRoleThread):
+            return _thread_receipt(thread)
         return subprocess.CompletedProcess(args, 0)
 
     cli.side_effect = respond
+
+
+def _thread_receipt(role_thread: NativeRoleThread) -> tuple[str, str, NativeThreadUsage]:
+    return (
+        role_thread.resume_thread_id or str(uuid4()),
+        "a" * 64,
+        NativeThreadUsage(
+            input_tokens=16, output_tokens=4, cached_input_tokens=0, context_tokens=20
+        ),
+    )
 
 
 def test_readonly_summary_is_separate_from_tasks_and_logs(
@@ -371,6 +387,7 @@ def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mock]:
         patch("workbench.models.codex_workspace.shutil.which", return_value=sys.executable),
         patch("workbench.models.codex_process.subprocess.run") as run,
         patch("workbench.models.codex_process.run_execution") as execute,
+        patch("workbench.models.codex_process.run_metered") as metered,
     ):
 
         def simulate_execution(
@@ -399,6 +416,19 @@ def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mock]:
             )
 
         execute.side_effect = simulate_execution
+
+        def simulate_role_thread(
+            args: list[str], *, prompt: bytes, role_thread: NativeRoleThread, **kwargs: Any
+        ) -> tuple[str, str, NativeThreadUsage] | None:
+            stream = io.BytesIO()
+            run(args, input=prompt, cwd=kwargs["cwd"], env=kwargs["env"], stdout=stream)
+            for line in stream.getvalue().splitlines():
+                kwargs["events"].handle_line(line)
+            if not kwargs["events"].has_failed:
+                return _thread_receipt(role_thread)
+            return None
+
+        metered.side_effect = simulate_role_thread
         try:
             yield run
         finally:
@@ -442,10 +472,8 @@ def test_cli_keeps_complete_root_rules_once_in_role_input(
         _PASSED,
         _AUDIT,
     )
-    with patch("workbench.models.codex_process.run_metered") as driver:
-        result = run_development("新增筛选", execute=True)
-        assert result.status == "routed" and result.request_id
-        driver.assert_not_called()
+    result = run_development("新增筛选", execute=True)
+    assert result.status == "routed" and result.request_id
     task = get_development_task(result.request_id)
     assert task and not task.is_evaluation
     _assert_permissions(cli, ["read-only"] * 3 + ["workspace-write"] * 2 + ["read-only"])
@@ -5770,6 +5798,21 @@ def test_restart_between_repairs_preserves_evidence_and_skips_completed_fixes(
     _assert_permissions(cli, ["workspace-write", "workspace-write", "read-only"])
     done = get_development_task(request_id)
     assert done and done.state.repair_rounds == 1 and done.state.status == "completed"
+    runs = done.state.dispatch_runs
+    by_task = [
+        [
+            run.role_thread
+            for run in runs
+            if run.task_id == number and run.phase in ("task", "repair")
+        ]
+        for number in (1, 2)
+    ]
+    first, second = (group[0] for group in by_task)
+    assert first is not None and second is not None and first.thread_id != second.thread_id
+    assert by_task == [[first, first], [second, second]]
+    assert all(
+        "role_thread" not in run for run in _read_task_view(tmp_path, request_id)["dispatch_runs"]
+    )
 
 
 @pytest.mark.parametrize(

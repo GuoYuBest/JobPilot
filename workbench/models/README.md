@@ -2,6 +2,8 @@
 
 [Codex 模型适配器](codex_model.py)复用带本轮角色和阶段的 LangChain 调用配置核对执行权限。已核准写权限时，[角色契约](role_contract.py)通过现有系统消息明确告知本轮授权及任务范围。沙箱和工具仍由宿主校验，角色继续沿用原 Pydantic 回执。项目资料和历史信息不能授权。见[最终调用回归](../../tests/test_development.py)。
 
+工作台五个角色直接调用 Codex。已记录任务中的规划、开发、独立测试和审查以 [App Server](swe_driver.py) 创建持久原生会话。Codex 在本机保存线程历史，JobPilot 在任务快照里只保存宿主核对过的续接凭据和用量基准。新请求、其他角色和同角色的其他开发项各自创建线程。只有同一原任务和同一角色子项的历史签收凭据才能发起续接，续接前复核有效工作区、模型、沙箱和工具配置，预算不足或身份、结果无法核实时停止。未记录的调用使用临时线程。普通 `codex exec` 支持新建会话，现有受控动态工具通过 App Server 注册和派发，因此记录任务沿用这条协议。LangChain Core 继续提供消息、模板、上下文和调用回调。
+
 日常监测台前端任务在[角色契约](role_contract.py)中按实际工具注册条件提示已授权的开发、返修与独测角色安排验证顺序。完成修改、原生命令和适用的 Python 检查后，先用标准工具 `check_diff()` 检查空白，再用 `verify_frontend()` 收齐测试、类型检查和构建回执。后续用标准工具 `git_diff()` 和必要的 `read_batch` 复核。即使原生 `git diff --check` 也会使前端验证凭据失效。复用 LangChain 消息装配和宿主原有凭据校验，提示限于获准全量验证的标准工具调用。未提供该工具的 Windows 通道沿用[受限环境诊断](../monitor/frontend/README.md#受限环境验证)。
 
 [代码定位](query_features.py)在选定 LangChain 聊天模板后，将是否使用主定义模板传给本轮采集上下文。普通筛选、唯一点名和其他环节不借用[跨文件定位方法](../knowledge/README.md#gemma-按需引用)。沿用现有消息格式、输出校验及预算检查。
@@ -40,7 +42,7 @@ JP-001 独占选材复用一次角色选择调用，按测试路径和用例名�
 
 Codex 和 Gemma 在发起动态工具前均核对监测与[原任务取消状态](../workflow/task_store.py)。Codex 还在只读批次执行前和组合验证的各个子步骤间核对。App Server 在途时只读任务快照，取消后不再发起下一步，保留待核实状态。工具异常或未知结果优先报告，不能由同时发生的取消掩盖。LangChain 工具回调不掌握 SQLite 的任务版本或沙箱子步骤，复用宿主守卫和现有快照校验。见[动态工具回归](../../tests/test_swe_driver.py)和[Gemma 工具回归](../../tests/test_gemma_tools.py)。
 
-[AgentModel](agent_runtime.py) 复用 LangChain 的 `BaseChatModel`、`ensure_config`、现有意图链与 `create_agent` 角色图。宿主用 `agent_session` 把后端绑定到当前请求编号，跨线程或请求不匹配时停止。分类和各角色分别复用实例。外层统一执行回调，Codex 复用原生成逻辑，不额外启动一层链。
+[AgentModel](agent_runtime.py) 复用 LangChain Core 的 `BaseChatModel`、`ensure_config`、现有意图链与角色 `RunnableLambda`。宿主用 `agent_session` 把后端绑定到当前请求编号，跨线程或请求不匹配时停止。分类和各角色分别复用实例。外层统一执行回调，Codex 复用原生成逻辑。
 
 [Gemma 运行循环](gemma_agent.py)用 `ChatOllama` 的 `format` 限定每轮只能答复或选择一个已注册工具，复用现有角色工具的 JSON Schema 和 `IntentDecision`。原生 `bind_tools` 允许返回多次调用，无法替代逐次授权、预算及验证证据检查。分类禁用工具。每个角色最多四次工具调用，重复动作、预算不足、监测中断或未知结果立即停止。工具结果只作资料，模型不能补授权。上下文按 UTF-8 字节保守估计，预留模板与生成空间，沿用工作台输入预算，不做隐式截断或远端摘要。
 

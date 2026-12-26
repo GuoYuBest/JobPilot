@@ -32,7 +32,7 @@ _CURRENT = ModelPreferences(
     revision="a" * 64,
 )
 _REQUEST = {
-    "agent_provider": "gemma",
+    "agent_provider": "codex",
     "assistant_model": "local:small",
     "gemma_stages": _OFF,
     "revision": "a" * 64,
@@ -102,10 +102,10 @@ def test_late_catalog_cannot_commit_after_timeout(
 
 
 @pytest.mark.parametrize("assistant", [None, "old"])
-def test_offline_allows_return_to_codex_without_changing_assistant(
+def test_offline_allows_saving_without_changing_assistant(
     client: TestClient, store: Mock, assistant: str | None
 ) -> None:
-    current = _CURRENT.model_copy(update={"assistant_model": assistant, "agent_provider": "gemma"})
+    current = _CURRENT.model_copy(update={"assistant_model": assistant})
     store.read.return_value = current
     store.catalog.side_effect = LlmUnavailableError("private")
     offline = {"models": [], "ollama_available": False}
@@ -262,12 +262,11 @@ def test_disable_retrieval_offline(client: TestClient, store: Mock) -> None:
 @pytest.mark.parametrize(
     ("options", "models", "status"),
     [
-        ({"assistant_model": "old"}, None, 503),
-        ({"agent_provider": "codex"}, None, 503),
-        ({"assistant_model": "old"}, [], 422),
-        ({"agent_provider": "codex"}, [_GEMMA], 422),
+        ({"assistant_model": _GEMMA}, None, 503),
+        ({}, None, 503),
+        ({"assistant_model": _GEMMA}, [], 422),
+        ({}, [_GEMMA], 422),
         ({"assistant_model": None}, _MODELS, 422),
-        ({}, ["local:small"], 422),
     ],
 )
 def test_recheck_before_write(
@@ -293,22 +292,14 @@ def test_no_gemma_config_and_no_installed_models(client: TestClient, store: Mock
     store.catalog.return_value = []
     result = client.get(_PATH, headers=_HEADERS).json()
     assert result["models"] == [] and result["ollama_available"] and result["gemma_model"] is None
-    store.catalog.return_value = _MODELS
+    store.catalog.return_value = [_GEMMA]
     assert client.post(_PATH, headers=_HEADERS, json=_REQUEST).status_code == 422
     store.save.assert_not_called()
 
 
-@pytest.mark.parametrize("is_gemma", [True, False])
-def test_only_new_selections_must_be_installed(
-    client: TestClient, store: Mock, is_gemma: bool
-) -> None:
-    if is_gemma:
-        store.read.return_value = _CURRENT.model_copy(update={"agent_provider": "gemma"})
-        body = _REQUEST
-        store.catalog.return_value = ["local:small"]
-    else:
-        body = _REQUEST | {"assistant_model": "old"}
-        store.catalog.return_value = [_GEMMA]
+def test_only_new_selections_must_be_installed(client: TestClient, store: Mock) -> None:
+    body = _REQUEST | {"assistant_model": "old"}
+    store.catalog.return_value = [_GEMMA]
     store.save.return_value = ModelPreferences.model_validate(
         _CURRENT.model_dump() | body | {"revision": "f" * 64}
     )
@@ -347,6 +338,7 @@ def test_forbid_extra_fields_and_invalid_input(client: TestClient, store: Mock) 
     for body in (
         {},
         _REQUEST | {"agent_provider": "other"},
+        _REQUEST | {"agent_provider": "gemma"},
         _REQUEST | {"revision": "A" * 64},
         _REQUEST | {"assistant_model": "private:cloud"},
         _REQUEST | {"assistant_model": True},

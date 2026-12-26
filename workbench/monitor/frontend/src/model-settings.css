@@ -21,69 +21,10 @@
 .settings-actions {
   border-top: 1px solid var(--line);
 }
-.agent-choices {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
-  margin-top: 12px;
-}
-.agent-choices button {
-  padding: 14px 16px;
-  gap: 14px;
-  justify-content: flex-start;
-  align-items: flex-start;
-  text-align: left;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-}
-.agent-choices button:hover:enabled {
-  border-color: var(--ring);
-  background: var(--soft);
-}
-.agent-icon {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 42px;
-  height: 42px;
-  color: var(--sub);
-  background: var(--hover);
-  border-radius: 10px;
-}
-.agent-choices strong {
-  font-size: 15px;
-}
 .model-settings code {
   color: var(--sub);
   font: 12px var(--mono);
   overflow-wrap: anywhere;
-}
-.agent-choices code {
-  margin-left: 9px;
-}
-.agent-choices small {
-  display: block;
-  margin-top: 4px;
-  font-size: 13px;
-  color: var(--sub);
-}
-.agent-selection {
-  margin: 2px 0 0 auto;
-  color: var(--border);
-}
-.agent-choices button[aria-pressed=true],
-.agent-choices button[aria-pressed=true]:hover {
-  border-color: var(--primary);
-  box-shadow: inset 0 0 0 .5px var(--primary);
-  background: var(--selected);
-}
-.agent-choices [aria-pressed=true] .agent-icon {
-  color: var(--primary);
-  background: var(--accent);
-}
-.agent-choices [aria-pressed=true] .agent-selection {
-  fill: var(--primary);
-  color: var(--card);
 }
 .model-availability,
 .settings-actions,

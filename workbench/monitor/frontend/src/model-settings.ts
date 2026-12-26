@@ -17,11 +17,11 @@ export const stages: Record<StageKey, [string, string]> = {
 type GemmaStages = Record<StageKey, boolean>
 
 export type ModelChoice = {
-  agent_provider: 'codex' | 'gemma'
   assistant_model: string | null
   gemma_stages: GemmaStages
 }
 export type Settings = ModelChoice & {
+  agent_provider: 'codex'
   gemma_model: string | null
   retrieval_override: string | null
   summary_override: string | null
@@ -52,7 +52,7 @@ export function sameStages(a: GemmaStages, b: GemmaStages) {
 
 function isSettings(data: unknown, status: number): data is Settings {
   return status === 200 && isObject(data)
-    && (data.agent_provider === 'codex' || data.agent_provider === 'gemma')
+    && data.agent_provider === 'codex'
     && (data.gemma_model === null || isGemmaModel(data.gemma_model))
     && isStages(data.gemma_stages)
     && (data.retrieval_override === null || localModel(data.retrieval_override))
@@ -69,9 +69,9 @@ export function readSettings(signal: AbortSignal) {
 }
 
 export function saveSettings(choice: ModelChoice, revision: string, signal: AbortSignal) {
-  const { agent_provider, assistant_model, gemma_stages } = choice
+  const { assistant_model, gemma_stages } = choice
   return request(path, (data, status): data is Settings => {
-    return isSettings(data, status) && data.agent_provider === agent_provider
+    return isSettings(data, status)
       && data.assistant_model === assistant_model && sameStages(data.gemma_stages, gemma_stages)
-  }, signal, { agent_provider, assistant_model, gemma_stages, revision })
+  }, signal, { agent_provider: 'codex', assistant_model, gemma_stages, revision })
 }

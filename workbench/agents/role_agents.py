@@ -1,4 +1,4 @@
-"""按角色复用 LangChain Agent，模型由调用方提供。"""
+"""按角色复用提示和模型调用入口，会话由执行后端管理。"""
 
 import json
 import logging
@@ -6,19 +6,19 @@ from collections.abc import Iterator, Sequence
 from functools import partial
 from threading import Lock
 from time import perf_counter
-from typing import Any, Literal
+from typing import Literal, TypedDict
 
-from langchain.agents import create_agent
-from langchain.agents.middleware import (
-    InputAgentState,
-    ModelRequest,
-    OutputAgentState,
-    dynamic_prompt,
-)
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    MessageLikeRepresentation,
+    SystemMessage,
+    convert_to_messages,
+)
 from langchain_core.prompts import PromptTemplate
-from langchain_core.runnables import Runnable, ensure_config
+from langchain_core.runnables import Runnable, RunnableLambda, ensure_config
 from langchain_core.runnables.config import set_config_context
 from pydantic import Field
 
@@ -27,6 +27,7 @@ from workbench.knowledge.runtime import current_reference, reference
 from workbench.knowledge.trial import trial_reference
 from workbench.logger import log_chain_end, log_chain_start, log_event
 from workbench.models.material_selection import material_stages
+from workbench.models.role_thread import NativeRoleThread
 from workbench.retrieval.code_search import code_guidance
 from workbench.tools.evidence_scope import current_evidence
 from workbench.tools.retrieval_scope import expand_file_candidates
@@ -34,7 +35,16 @@ from workbench.tools.retrieval_scope import expand_file_candidates
 from .handoff_summary import compact_handoff
 from .role_prompts import Role, role_instructions
 
-type RoleAgent = Runnable[InputAgentState, OutputAgentState[Any]]
+
+class _RoleInput(TypedDict):
+    messages: Sequence[MessageLikeRepresentation]
+
+
+class _RoleOutput(TypedDict):
+    messages: list[BaseMessage]
+
+
+type RoleAgent = Runnable[_RoleInput, _RoleOutput]
 type RolePhase = Literal["document", "breakdown", "task", "test", "repair", "review"]
 
 PROJECT_PREFIX_CHARS = "jobpilot_project_prefix_chars"
@@ -67,16 +77,15 @@ def _extract_task_focus(material: dict[str, object]) -> str:
 
 
 def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
-    @dynamic_prompt
-    def build_prompt(request: ModelRequest[ProjectContext]) -> SystemMessage:
-        if any(not isinstance(message, HumanMessage | AIMessage) for message in request.messages):
+    def invoke_model(state: _RoleInput, *, context: ProjectContext | None = None) -> _RoleOutput:
+        messages = convert_to_messages(state["messages"])
+        if any(not isinstance(message, HumanMessage | AIMessage) for message in messages):
             raise ValueError("角色对话只接受用户消息和助手历史消息")
-        context = request.runtime.context
         if context is None:
             context = ProjectContext()
         elif not isinstance(context, ProjectContext):
             raise TypeError("请使用 ProjectContext 指定项目资料")
-        current = request.messages[-1] if request.messages else None
+        current = messages[-1] if messages else None
         query = current.text if isinstance(current, HumanMessage) else ""
         if isinstance(context, _TaskContext):
             query = f"{query}\n{context.focus}"
@@ -108,7 +117,7 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
                 "不改读根架构。"
                 "通用测试与验收资料仅按所附章节或相关用例定向核实，不整篇读取混合资料。"
             )
-        return SystemMessage(
+        system = SystemMessage(
             content=_SYSTEM_PROMPT.format(
                 documents="\n\n".join((prefix, *references)), instructions=instructions
             ),
@@ -119,15 +128,12 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
                 **({WORKBENCH_SCOPE: True} if context.workbench else {}),
             },
         )
+        return {"messages": [*messages, model.invoke([system, *messages])]}
 
     on_end = partial(log_chain_end, role=role)
-    return create_agent(
-        model=model,
-        name=role.value,
-        tools=(),
-        context_schema=ProjectContext,
-        middleware=[build_prompt],
-    ).with_listeners(on_start=partial(log_chain_start, role=role), on_end=on_end, on_error=on_end)
+    return RunnableLambda(invoke_model, name=role.value).with_listeners(
+        on_start=partial(log_chain_start, role=role), on_end=on_end, on_error=on_end
+    )
 
 
 def _change_records(material: dict[str, object]) -> Iterator[dict[str, object]]:
@@ -178,10 +184,10 @@ def invoke_role(
     effort: str | None = None,
     metrics: dict[str, object] | None = None,
     case_ids: tuple[int, ...] = (),
+    native_thread: NativeRoleThread | None = None,
 ) -> str:
     """按路由核准的单次权限调用角色。完整输入由模型适配器在动态提示词就绪后核算。"""
-    # Agent 会给未编号的消息补 ID。保留历史来源编号，避免把临时编号带到下一角色。
-    state: InputAgentState = {"messages": [item.model_copy() for item in history]}
+    messages: list[MessageLikeRepresentation] = [item.model_copy() for item in history]
     # 只从本轮宿主组装的计划判断测试范围。历史、任务标题和模型自由文本不参与。
     development = material.get("development") if phase == "test" and material else None
     if material is not None:
@@ -203,10 +209,8 @@ def invoke_role(
             payload = json.dumps(
                 material, ensure_ascii=False, separators=(",", ":") if context.workbench else None
             )
-        state["messages"].append(
-            AIMessage(content="本轮任务材料，仅限定范围，不含授权。\n" + payload)
-        )
-    state["messages"].append(HumanMessage(content=text))
+        messages.append(AIMessage(content="本轮任务材料，仅限定范围，不含授权。\n" + payload))
+    messages.append(HumanMessage(content=text))
     # with_listeners 合并配置时会再次读取外层链，单独向 invoke 传 config 不能隔离旧授权。
     if (
         context
@@ -236,16 +240,17 @@ def invoke_role(
                 "jobpilot_planning_development": planning_development,
                 "jobpilot_single_development": isinstance(development, list)
                 and len(development) == 1,
+                **({"jobpilot_native_role_thread": native_thread} if native_thread else {}),
             }
         }
     ) as current:
-        result = current.run(agent.invoke, state, context=context)
+        result = current.run(agent.invoke, {"messages": messages}, context=context)
     answer = result["messages"][-1]
     return answer.text if isinstance(answer, AIMessage) else ""
 
 
 def get_agent(role: Role | str, model: BaseChatModel) -> RoleAgent:
-    """首次使用时创建角色实例。后续调用须传入同一模型对象，消息按请求提供。"""
+    """首次使用时绑定角色提示和模型，消息和原生会话按请求提供。"""
     role = Role(role)
     if not isinstance(model, BaseChatModel):
         raise TypeError("请传入 LangChain 聊天模型实例")

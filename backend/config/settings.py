@@ -243,7 +243,7 @@ class DevelopmentSettings(_Section):
 
     enabled: StrictBool = False
     auto_route: StrictBool = False
-    agent_provider: AgentProvider = "codex"
+    agent_provider: Literal["codex"] = "codex"
     gemma_num_ctx: Annotated[Count, Field(ge=4096, le=131072)] = 32768
     project_retrieval: Literal["rules", "static", "gemma_code", "gemma", "hybrid", "rerank"] = (
         "rules"
@@ -261,6 +261,12 @@ class DevelopmentSettings(_Section):
     allow_writes: StrictBool = False
     logging: DevelopmentLogSettings = Field(default_factory=DevelopmentLogSettings)
     context: DevelopmentContextSettings = Field(default_factory=DevelopmentContextSettings)
+
+    @field_validator("agent_provider", mode="before")
+    @classmethod
+    def _migrate_agent_provider(cls, value: object) -> object:
+        """读取旧版 Gemma 主角色偏好时使用当前运行后端。"""
+        return "codex" if value == "gemma" else value
 
     def resolve_role(
         self, effort: str | None = None, *, planning: bool = False
