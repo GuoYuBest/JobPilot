@@ -58,12 +58,13 @@ from workbench.workflow.entry import (
     run_development,
 )
 from workbench.workflow.intent import ExecutionReport, role_dispatch
+from workbench.workflow.intent.output_schema import parse_role_output
 from workbench.workflow.intent.task_state import (
     MonitoringInterruptedError,
     check_verification,
     covers_frontend,
 )
-from workbench.workflow.intent.work_plan import TaskBreakdown
+from workbench.workflow.intent.work_plan import IndependentTestReport, TaskBreakdown
 
 _FILE = "tests/test_demo.py"
 _NODE = _FILE + "::test_private"
@@ -994,6 +995,149 @@ def test_managed_developer_can_recover_in_one_live_thread(tmp_path: Path, case: 
     assert proof and proof.has_verified is (case in ("assertion", "input", "complete"))
     if case == "unknown":
         assert not proof.is_confirmed
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "malformed",
+        "valid",
+        "blocked",
+        "defects",
+        "contradictory",
+        "standalone",
+        "unknown",
+        "stale",
+        "missing_frontend",
+        "missing_python",
+        "budget",
+        "extra_tool",
+        "still_invalid",
+        "changed_conclusion",
+    ],
+)
+def test_independent_test_can_correct_only_completed_receipt_format(
+    tmp_path: Path, case: str
+) -> None:
+    root, command = codex_command("codex", True, native_role=True)
+    schema = tmp_path / "schema.json"
+    schema.write_text("{}", encoding="utf8")
+    output = tmp_path / "reply.json"
+    invalid = {**json.loads(_PASSED), "reuse_review": {"unexpected": "private-original-value"}}
+    original = {
+        "valid": _PASSED,
+        "blocked": json.dumps(
+            {**json.loads(_PASSED), "status": "blocked", "passed": False, "reuse_review": None}
+        ),
+        "defects": _defects(1),
+        "contradictory": json.dumps({**invalid, "passed": False}),
+    }.get(case, json.dumps(invalid))
+    correction = {
+        "still_invalid": original,
+        "changed_conclusion": _defects(1),
+    }.get(case, _PASSED)
+    if case == "changed_conclusion":
+        assert parse_role_output(IndependentTestReport, correction).status == "defects"
+    exchanges: list[tuple[object, _Session]] = []
+
+    def exchange(child: object, session: _Session, *args: object) -> None:
+        exchanges.append((child, session))
+        first = len(exchanges) == 1
+        if first:
+            session.receive(b'{"id":1,"result":{}}')
+            result = _native_handshake(root, ephemeral=True)
+            session.receive(json.dumps(dict(id=2, result=result)).encode())
+        request = json.loads(session.pending)
+        parameters = request["params"]
+        assert request["method"] == "turn/start"
+        assert parameters["threadId"] == session.thread_id
+        assert parameters["outputSchema"] == {}
+        if not first:
+            assert parameters["permissions"] == ":read-only"
+            instruction = parameters["input"][0]["text"]
+            assert "reuse_review" in instruction
+            assert "private-original-value" not in instruction
+        turn_id = "initial" if first else "continue"
+        response = {"id": request["id"], "result": {"turn": {"id": turn_id}}}
+        session.receive(json.dumps(response).encode())
+        session.pending = b""
+        _event(session, "turn/started", turn={"id": turn_id})
+        if first:
+            if case != "missing_python":
+                _verify(session, **({"contentItems": []} if case == "unknown" else {}))
+            if case != "missing_frontend":
+                _verify_frontend(session)
+            if case == "stale":
+                _patch_source(session, _SOURCE)
+        elif case == "extra_tool":
+            _invoke_once(session, "run_tests", {"path": _NODE})
+        last = dict(inputTokens=35, cachedInputTokens=2, outputTokens=8, reasoningOutputTokens=3)
+        total = {name: value * len(exchanges) for name, value in last.items()}
+        _event(session, "thread/tokenUsage/updated", tokenUsage={"total": total, "last": last})
+        _event(
+            session,
+            "item/completed",
+            item=dict(
+                type="agentMessage",
+                id=f"message-{turn_id}",
+                phase="final_answer",
+                text=original if first else correction,
+            ),
+        )
+        _event(session, "turn/completed", turn={"id": turn_id, "status": "completed"})
+
+    def run() -> None:
+        swe_driver.run_metered(
+            [*command, "--output-schema", str(schema), "--output-last-message", str(output), "-"],
+            prompt=b"fake",
+            cwd=root,
+            env={},
+            events=CodexEvents(_ROLE),
+            warning_seconds=10,
+            timeout=None,
+            meter=TurnMeter(_ROLE.value),
+            standard_tools=True,
+            evaluation=False,
+            native_role=True,
+            development_recovery_budget=1 if case == "budget" else 1000,
+            test_receipt_recovery=case != "standalone",
+        )
+
+    with (
+        request_context(),
+        collect_evidence(_ROLE, frontend=True) as stage,
+        patch.object(swe_driver, "_open_child") as opened,
+        patch.object(swe_driver, "_exchange", exchange),
+        patch.object(swe_driver, "_finish"),
+        patch.object(swe_driver, "is_request_tracked", return_value=True),
+        patch.object(agent_tools, "is_request_tracked", return_value=True),
+        patch("workbench.logger.codex_events.log_event"),
+    ):
+        if case == "extra_tool":
+            with pytest.raises(MonitoringInterruptedError):
+                run()
+        else:
+            run()
+    continues = case in ("malformed", "extra_tool", "still_invalid", "changed_conclusion")
+    assert len(exchanges) == 1 + continues
+    assert all(
+        child is exchanges[0][0] and session is exchanges[0][1] for child, session in exchanges
+    )
+    opened.assert_called_once()
+    proof = stage.snapshot()
+    assert proof is not None
+    if case == "extra_tool":
+        assert not output.exists() and not proof.is_confirmed
+    else:
+        reply = output.read_text("utf8")
+        assert reply == (_PASSED if case == "malformed" else original)
+        if case == "malformed":
+            assert proof.tests_passed == 3 and proof.frontend_passed is True
+            assert parse_role_output(IndependentTestReport, reply).passed
+        elif case in ("still_invalid", "changed_conclusion"):
+            assert proof.tests_passed == 3 and proof.frontend_passed is True
+            with pytest.raises(ValidationError):
+                parse_role_output(IndependentTestReport, reply)
 
 
 @pytest.mark.parametrize(

@@ -17,6 +17,8 @@ from tempfile import TemporaryDirectory, gettempdir
 from time import monotonic, sleep
 from typing import Any
 
+from pydantic import ValidationError
+
 from workbench.agents import ROLE_REGISTRY, Role
 from workbench.capture import decisions
 from workbench.capture.reads import observe_batch
@@ -29,7 +31,7 @@ from workbench.logger.swe_usage import TOOL_TYPES, TurnMeter
 from workbench.logger.tool_names import dynamic_failure_reason
 from workbench.tools import agent_tools, evidence_gate, material_delivery
 from workbench.tools.continuation import current_reads
-from workbench.tools.execution_evidence import bind_evidence
+from workbench.tools.execution_evidence import bind_evidence, can_verify_frontend
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.read_metrics import current_read_requests
 from workbench.tools.search_delivery import filter_search_results
@@ -40,7 +42,7 @@ from workbench.workflow.intent.task_state import (
     InvalidMaterialSelectionError,
     MonitoringInterruptedError,
 )
-from workbench.workflow.intent.work_plan import ReviewReport
+from workbench.workflow.intent.work_plan import IndependentTestReport, ReviewReport
 from workbench.workflow.task_store import check_cancellation
 
 from . import material_selection
@@ -98,6 +100,40 @@ def _check_tool_outcome(name: str, reply: _Object) -> None:
 
 def _encode(**message: object) -> bytes:
     return json.dumps(message, ensure_ascii=False).encode() + b"\n"
+
+
+def _test_receipt_field(reply: str) -> str | None:
+    """只选择已声称完成但未通过格式校验的回执，不回显错误输入。"""
+    try:
+        claimed = json.loads(reply)
+    except ValueError:
+        return None
+    if (
+        not isinstance(claimed, dict)
+        or claimed.get("status") != "completed"
+        or claimed.get("passed") is False
+        or claimed.get("defects")
+    ):
+        return None
+    try:
+        parse_role_output(IndependentTestReport, reply)
+    except ValidationError as error:
+        location = error.errors(include_url=False, include_context=False, include_input=False)[0][
+            "loc"
+        ]
+        if location and location[0] in IndependentTestReport.model_fields:
+            return str(location[0])
+        return "回执整体"
+    return None
+
+
+def _corrected_test_receipt(reply: str, original: str) -> str:
+    """只接受格式有效且结论相同的更正，原回执仍不满足宿主校验。"""
+    try:
+        report = parse_role_output(IndependentTestReport, reply)
+    except ValidationError:
+        return original
+    return reply if report.status == "completed" else original
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -282,6 +318,7 @@ class _Session:
         self.previous_turn = ""
         self.previous_usage: _Object = {}
         self.recovering_development = False
+        self.test_receipt_before_correction: str | None = None
         self.entries: deque[bytes] = deque()
         self.lines = EventLines(self.entries.append)
         self.items: dict[str, int] = {}
@@ -323,7 +360,9 @@ class _Session:
         self.entries, self.lines = previous.entries, previous.lines
         self._start_turn(5)
 
-    def start_development_recovery(self, budget_tokens: int | None) -> bool:
+    def start_development_recovery(
+        self, budget_tokens: int | None, *, test_receipt_recovery: bool = False
+    ) -> bool:
         """在同一存活线程内处理已核实的证据缺口，最终回执仍由原流程校验。"""
         if (
             budget_tokens is None
@@ -343,7 +382,22 @@ class _Session:
             return False
         if context_tokens >= budget_tokens:
             return False
-        if self.review_diff_pages:
+        correcting_test_receipt = (
+            test_receipt_recovery and self.events.role is Role.TEST_ENGINEER and self.can_write
+        )
+        if correcting_test_receipt:
+            if not self.evidence.can_reformat_test_receipt(require_frontend=can_verify_frontend()):
+                return False
+            field = _test_receipt_field(self.reply)
+            if field is None:
+                return False
+            self._guard_tools()
+            instruction = (
+                f"本轮独测回执的 {field} 未通过输出契约校验。"
+                "只根据本轮已签收的检查、现场所见和原任务要求重新填写原结构化回执。"
+                "保持真实验证结论，勿编造依据。不要调用工具、重跑检查或修改文件。"
+            )
+        elif self.review_diff_pages:
             try:
                 review = parse_role_output(ReviewReport, self.reply)
             except ValueError:
@@ -380,13 +434,18 @@ class _Session:
         meter = TurnMeter(self.meter.role)
         meter.resume_from(self.meter)
         self.previous_turn, self.previous_usage = self.turn_id, self.usage
+        if correcting_test_receipt:
+            self.turn["permissions"] = ":read-only"
+            self.test_receipt_before_correction = self.reply
         self.turn_id, self.reply, self.usage = "", "", {}
         self.meter = meter
         self.turn["input"] = [{"type": "text", "text": instruction, "text_elements": []}]
         self._start_turn(_RECOVERY_TURN_REQUEST)
         self.recovering_development = True
         self.events.has_completed = False
-        if self.review_diff_pages:
+        if correcting_test_receipt:
+            log_event("execution.recovery", "独立测试角色更正回执格式", role=self.events.role)
+        elif self.review_diff_pages:
             log_event("execution.recovery", "审查角色补读已核实的差异缺口", role=self.events.role)
         else:
             log_event("execution.recovery", "开发角色继续处理已核实的问题", role=self.events.role)
@@ -550,7 +609,9 @@ class _Session:
             and kind == "agentMessage"
             and item.get("phase") in ("final_answer", None)
         ):
-            self.reply = item["text"]
+            reply = item["text"]
+            original = self.test_receipt_before_correction
+            self.reply = reply if original is None else _corrected_test_receipt(reply, original)
         if kind not in TOOL_TYPES:
             return
         # 沿用现有 CLI 的事件字段及脱敏工具分类，不持久化原始工具调用。
@@ -608,6 +669,12 @@ class _Session:
         ):
             self._check_turn(params.get("turnId", ""))
         if method in ("thread/tokenUsage/updated", "item/started", "item/completed"):
+            if (
+                self.test_receipt_before_correction is not None
+                and method.startswith("item/")
+                and params["item"].get("type") not in ("agentMessage", "reasoning", "userMessage")
+            ):
+                raise ValueError("独立测试回执更正期间收到工具事件")
             if self.scope is not None and method.startswith("item/"):
                 item = params["item"]
                 if item["type"] in {
@@ -835,6 +902,8 @@ class _Session:
                     break
 
     def _call_tool(self, message: _Object) -> None:
+        if self.test_receipt_before_correction is not None:
+            raise ValueError("独立测试回执更正不允许调用工具")
         params = message.get("params")
         request_id = message.get("id")
         if (
@@ -1124,7 +1193,10 @@ def _exchange(
     os.set_blocking(target.fileno(), False)
     entries, lines = session.entries, session.lines
     last = monotonic()
-    if not (session.review_diff_pages and session.recovering_development):
+    if not (
+        session.recovering_development
+        and (session.review_diff_pages or session.test_receipt_before_correction is not None)
+    ):
         session.started = last
         session.timeout = timeout
     has_warned = False
@@ -1405,6 +1477,7 @@ def run_metered(
     evaluation_effort: str | None = CODEX_EFFORT,
     native_role: bool = False,
     development_recovery_budget: int | None = None,
+    test_receipt_recovery: bool = False,
 ) -> None:
     """运行一次已授权的 App Server 调用。"""
     try:
@@ -1456,7 +1529,9 @@ def run_metered(
                     session.inherit_usage(source.baseline)
                 child = _open_child(stack, session, env)
             _exchange(child, session, warning_seconds, timeout)
-            if session.start_development_recovery(development_recovery_budget):
+            if session.start_development_recovery(
+                development_recovery_budget, test_receipt_recovery=test_receipt_recovery
+            ):
                 _exchange(child, session, warning_seconds, timeout)
             if (
                 plans is not None

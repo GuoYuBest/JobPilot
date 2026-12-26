@@ -853,6 +853,25 @@ class _Turn:
             return paths
         return ()
 
+    def can_reformat_test_receipt(self, *, require_frontend: bool) -> bool:
+        """只复用本轮未被后续操作失效的通过证据，不以回执正文确定结果。"""
+        return (
+            self.role is Role.TEST_ENGINEER
+            and self.is_confirmed
+            and self.passed > 0
+            and bool(self.verified)
+            and (not require_frontend or self.frontend_passed is True)
+            and self.frontend_passed is not False
+            and not self.failed
+            and not self.has_test_failure
+            and not self.active
+            and not self.pending
+            and not self.finished
+            and not self.changes
+            and not self._rejected_check_input
+            and not self._unverified_edit
+        )
+
     def finish(self, recheck: _Recheck) -> None:
         if self.review and self.is_confirmed and not self.active and not self.pending:
             recovery = self._review_recovery

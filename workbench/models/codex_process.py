@@ -52,6 +52,14 @@ class CodexCall:
         workspace = current_evaluation()
         evaluation = workspace is not None
         phased_role = self.native_role and phase is not None
+        test_receipt_recovery = (
+            phased_role
+            and standard_tools
+            and can_write
+            and role is Role.TEST_ENGINEER
+            and phase == "test"
+            and not evaluation
+        )
         with TemporaryDirectory(prefix="jobpilot-codex-") as directory:
             output = Path(directory) / "reply.txt"
             if schema_text:
@@ -128,7 +136,10 @@ class CodexCall:
                             if phased_role
                             and standard_tools
                             and (
-                                (can_write and role in DEVELOPERS and phase in ("task", "repair"))
+                                test_receipt_recovery
+                                or (
+                                    can_write and role in DEVELOPERS and phase in ("task", "repair")
+                                )
                                 or (
                                     not can_write
                                     and role is Role.CODE_REVIEWER
@@ -137,6 +148,7 @@ class CodexCall:
                             )
                             else None
                         ),
+                        test_receipt_recovery=test_receipt_recovery,
                         meter=start_meter(
                             role.value if role else ("unknown" if is_summarizer else "intent"),
                             prompt,
