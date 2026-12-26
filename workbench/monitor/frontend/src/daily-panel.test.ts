@@ -466,7 +466,16 @@ test('单任务表格连续展示，定位时保留其他表与任务隔离', as
   const callId = 'e'.repeat(32)
   const complete: DailyDetailData = {
     ...detail,
-    acceptance: { ...detail.acceptance, case_links: caseLinks },
+    acceptance: {
+      ...detail.acceptance,
+      case_links: caseLinks.map(link => ({ ...link, development_ids: [1, 3] })),
+      checks: [
+        { ...detail.acceptance.checks[0], task_id: 1, kind: 'development', verified_tests: null, frontend_passed: null },
+        { ...detail.acceptance.checks[0], task_id: 1, kind: 'repair', round: 1, status: 'failed', verified_tests: null, frontend_passed: null },
+        ...detail.acceptance.checks,
+        { ...detail.acceptance.checks[0], round: 1 },
+      ],
+    },
     calls: [{
       ...firstCall,
       run: firstCall.run && {
@@ -489,9 +498,20 @@ test('单任务表格连续展示，定位时保留其他表与任务隔离', as
       { ...detail.tools[0], name: 'git_diff', role: 'test_engineer', success: 7, failed: 0, reasons: {} },
     ],
   }
+  const blockedWithoutReceipts = { ...blockedDetail(), current_task_id: 1 }
+  const blockedWithReceipts: DailyDetailData = {
+    ...blockedWithoutReceipts,
+    acceptance: {
+      ...blockedWithoutReceipts.acceptance,
+      criteria_count: 1,
+      case_links: caseLinks.slice(0, 1),
+      checks: [{ ...detail.acceptance.checks[0], verified_tests: 7 }, complete.acceptance.checks[0]],
+    },
+  }
   let resolveFirst: ((value: Response) => void) | undefined
   let aborted: AbortSignal | null = null
   let requestsToFirst = 0
+  let showBlockedReceipts = true
   let fail = false
   let useFuture = false
   t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
@@ -499,7 +519,7 @@ test('单任务表格连续展示，定位时保留其他表与任务隔离', as
     assert.equal(options.method, 'GET')
     reads.push(url)
     if (url === '/api/daily') return Response.json(report)
-    if (url === second) return Response.json({ ...blockedDetail(), current_task_id: 1 })
+    if (url === second) return Response.json(showBlockedReceipts ? blockedWithReceipts : blockedWithoutReceipts)
     assert.equal(url, first)
     requestsToFirst++
     if (requestsToFirst === 1) {
@@ -514,8 +534,8 @@ test('单任务表格连续展示，定位时保留其他表与任务隔离', as
   const prototype = Object.getPrototypeOf(page) as Pick<typeof page, 'scrollIntoView'>
   const scroll = t.mock.method(prototype, 'scrollIntoView', () => Promise.resolve())
   t.mock.method(document, 'getElementById', (id: string) => {
-    const section = page.all('section').find(node => node.attributes.get('id') === id)
-    return section ? section as unknown as HTMLElement : null
+    const target = [...page.all('section'), ...page.all('tr')].find(node => node.attributes.get('id') === id)
+    return target ? target as unknown as HTMLElement : null
   })
   async function pick(id: string) {
     const field = page.all('select').find(node => node.attributes.get('aria-label') === '选择开发任务')
@@ -537,16 +557,32 @@ test('单任务表格连续展示，定位时保留其他表与任务隔离', as
   assert.match(page.textContent, /回执校验\s*未记录/)
   assert.ok(resolveFirst)
   assert.ok((aborted as AbortSignal | null)?.aborted)
-  await act(async () => resolveFirst?.(Response.json(detail)))
+  async function checkBlockedReceiptLinks() {
+    assert.equal(page.one('a', '查看运行监测').attributes.get('href'), '#request=' + blocked.request_id)
+    const [development, independentTest] = tableFor(page, '验收案例关联').one('tbody').one('tr').all('td')
+    const [testReceipt, developmentReceipt] = tableFor(page, '逐步验收结果').one('tbody').all('tr')
+    assert.equal(testReceipt.all('td')[3].textContent, '7')
+    const readsBeforeClick = [...reads]
+    const scrollsBeforeClick = scroll.mock.callCount()
+    await fire(development.one('button'))
+    await fire(independentTest.one('button'))
+    assert.equal(scroll.mock.callCount(), scrollsBeforeClick + 2)
+    assert.equal(scroll.mock.calls.at(-2)?.this, developmentReceipt)
+    assert.equal(scroll.mock.calls.at(-1)?.this, testReceipt)
+    assert.deepEqual(reads, readsBeforeClick)
+  }
+  await checkBlockedReceiptLinks()
+  await act(async () => resolveFirst?.(Response.json(complete)))
+  await checkBlockedReceiptLinks()
   assert.match(page.textContent, /未收到合规的执行回执/)
   assert.doesNotMatch(page.textContent, /79.2%/)
   await fire(page.one('button', '交付验收'))
-  assert.match(page.textContent, /未记录可核实的验收回执/)
-  assert.match(page.textContent, /未记录验收案例与子任务的关联/)
   assert.match(tableFor(page, '阶段与角色用量').one('tbody').textContent, /未记录可核实的阶段用量/)
+  showBlockedReceipts = false
   await fire(page.one('button', '刷新任务'))
   assert.equal(page.one('a', '查看运行监测').attributes.get('href'), '#request=' + blocked.request_id)
   assert.match(page.textContent, /未记录可核实的验收回执/)
+  assert.match(page.textContent, /未记录验收案例与子任务的关联/)
   assert.deepEqual(reads.slice(3).sort(), ['/api/daily', second].sort())
 
   fail = true
@@ -588,9 +624,33 @@ test('单任务表格连续展示，定位时保留其他表与任务隔离', as
   assert.match(delivery.one('thead').textContent, /验收条件数.*最近一轮核实的改动文件数.*已核对子任务/s)
   assert.equal(delivery.one('tbody').all('td').at(-1)?.textContent, '1、2')
   assert.equal(delivery.one('code').attributes.get('title'), task.commit_id)
+  const deliveryEvidence = delivery.one('tbody').textContent
   const links = tableFor(page, '验收案例关联')
-  assert.deepEqual(links.one('tbody').all('tr').map(row => [row.one('th').textContent,
-    ...row.all('td').map(cell => cell.textContent)]), [['1', '1', '2'], ['2', '1', '2'], ['3', '1', '2']])
+  const caseRows = links.one('tbody').all('tr')
+  assert.deepEqual(caseRows.map(row => row.one('th').textContent), ['1', '2', '3'])
+  const receiptRows = tableFor(page, '逐步验收结果').one('tbody').all('tr')
+  const readsBeforeReceipts = [...reads]
+  const routeBeforeReceipts = page.one('a', '查看运行监测').attributes.get('href')
+  for (const row of caseRows) {
+    const [developmentCell, testCell] = row.all('td')
+    assert.match(developmentCell.textContent, /、3$/)
+    assert.equal(developmentCell.all('button').length, 2)
+    assert.equal(testCell.all('button').length, 2)
+    const buttons = [...developmentCell.all('button'), ...testCell.all('button')]
+    for (const [index, button] of buttons.entries()) {
+      const receipt = receiptRows[index]
+      const [taskId, round] = receipt.all('td').map(cell => cell.textContent)
+      assert.equal(button.textContent, `${taskId} · ${receipt.one('th').textContent} · 第 ${round} 轮`)
+      await fire(button)
+      assert.equal(scroll.mock.calls.at(-1)?.this, receipt)
+      const currentDelivery = tableFor(page, '交付结果')
+      assert.equal(currentDelivery.one('tbody').textContent, deliveryEvidence)
+      assert.equal(currentDelivery.one('code').attributes.get('title'), task.commit_id)
+    }
+  }
+  assert.deepEqual(reads, readsBeforeReceipts)
+  assert.equal(page.one('a', '查看运行监测').attributes.get('href'), routeBeforeReceipts)
+  assert.match(receiptRows[1].textContent, /失败/)
   assert.doesNotMatch(links.textContent, /通过/)
   assert.doesNotMatch(page.textContent, /当前子任务/)
   assert.match(tableFor(page, '逐步验收结果').textContent, /测试回执.*24通过/s)
@@ -598,7 +658,9 @@ test('单任务表格连续展示，定位时保留其他表与任务隔离', as
   await fire(page.one('button', '用量明细'))
   await fire(page.one('button', '辅助记录'))
   await fire(page.one('button', '交付验收'))
-  assert.deepEqual(scroll.mock.calls.map(call => (call.this as typeof page).attributes.get('id')),
+  const sectionScrolls = scroll.mock.calls.map(call => (call.this as typeof page).attributes.get('id'))
+    .filter(id => !id?.startsWith('daily-receipt-'))
+  assert.deepEqual(sectionScrolls,
     ['daily-delivery', 'daily-usage', 'daily-assist', 'daily-delivery'])
   assert.equal(reads.length, readsBeforeNav)
   assert.equal(tableFor(page, '任务概览'), overview)
@@ -614,4 +676,14 @@ test('单任务表格连续展示，定位时保留其他表与任务隔离', as
   assert.deepEqual(reads.slice(0, 3), ['/api/daily', first, second])
   assert.equal(reads[5], first)
   assert.deepEqual(reads.slice(6).sort(), ['/api/daily', first, '/api/daily', first].sort())
+  assert.doesNotMatch(page.textContent, /验收案例关联|逐步验收结果/)
+  useFuture = false
+  await fire(page.one('button', '刷新任务'))
+  fail = true
+  await fire(page.one('button', '刷新任务'))
+  assert.match(page.textContent, /保留上次读取的同版本结果/)
+  const retainedReceipt = tableFor(page, '逐步验收结果').one('tbody').all('tr')[0]
+  const retainedButton = tableFor(page, '验收案例关联').all('button')[0]
+  await fire(retainedButton)
+  assert.equal(scroll.mock.calls.at(-1)?.this, retainedReceipt)
 })

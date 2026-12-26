@@ -158,6 +158,20 @@ function Delivery({ detail }: { detail: DailyDetailData }) {
   const { task, acceptance, stop_reason: stop } = detail
   const { criteria_count: criteria, checked_ids: checked, changed_count: changed, confirmed_at: confirmed,
     checks, case_links: caseLinks } = acceptance
+  function renderReceiptLinks(ids: number[], column: 'development' | 'test') {
+    return ids.length ? ids.map((id, position) => {
+      const links = checks.map((check, index) => {
+        if (check.task_id !== id || (column === 'test' ? check.kind !== 'test' :
+          check.kind !== 'development' && check.kind !== 'repair')) return null
+        const target = `daily-receipt-${index}`
+        return <button key={target} type="button" className="outline" aria-controls={target}
+          onClick={() => document.getElementById(target)?.scrollIntoView({ block: 'center' })}>
+          {id} · {receiptKinds[check.kind]} · 第 {check.round} 轮
+        </button>
+      }).filter(link => link !== null)
+      return <span key={id}>{position > 0 && '、'}{links.length ? links : id}</span>
+    }) : missing
+  }
   return <section id="daily-delivery" className="panel swe-canvas swe-stages daily-section" aria-label="交付验收">
     <div className="row"><h2><CheckCircle2 size={17} />交付验收</h2></div>
     <DailyTable label="交付结果" columns={['交付证据', '验收条件数', '最近一轮核实的改动文件数', '交付提交', '确认时间', '已核对子任务']}>
@@ -174,14 +188,14 @@ function Delivery({ detail }: { detail: DailyDetailData }) {
     {caseLinks ? <DailyTable label="验收案例关联" columns={['验收案例', '开发子任务', '独立测试子任务']}>
       {caseLinks.map(link => <tr key={link.case_id}>
         <th scope="row">{link.case_id}</th>
-        <td>{link.development_ids.join('、') || missing}</td>
-        <td>{link.test_ids.join('、') || missing}</td>
+        <td>{renderReceiptLinks(link.development_ids, 'development')}</td>
+        <td>{renderReceiptLinks(link.test_ids, 'test')}</td>
       </tr>)}
     </DailyTable> : <p className="swe-notes">未记录验收案例与子任务的关联。</p>}
     <h3>验收回执</h3>
     {checks.length ? <DailyTable label="逐步验收结果" columns={[
       '环节', '子任务', '轮次', '结果', '已验证测试数', '前端验证',
-    ]}>{checks.map((check, index) => <tr key={index}>
+    ]}>{checks.map((check, index) => <tr key={index} id={`daily-receipt-${index}`}>
       <th scope="row">{receiptKinds[check.kind]}</th><td>{check.task_id ?? '—'}</td>
       <td>{check.round}</td><td>{checkStatuses[check.status]}</td>
       <td>{amount(check.verified_tests)}</td>
