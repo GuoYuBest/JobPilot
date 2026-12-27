@@ -222,22 +222,22 @@ export function logSource(e: LogEvent) {
   if (e.role) return roleName(e.role)
   return '系统'
 }
-export function logMessage(e: LogEvent, trace: Trace, owner?: Step) {
+export function logMessage(e: LogEvent, trace?: Trace, owner?: Step) {
   const pilotLabel = pilotEventName(e.event)
   if (pilotLabel) return pilotLabel
   const role = e.role ? roleName(e.role) : '角色未记录'
   const intent = e.intent ? intentName(e.intent) : '意图未记录'
   switch (e.event) {
     case 'request.started':
-      if (trace.originalSummary) return '请求开始 · 请求摘要 ' + trace.originalSummary
+      if (trace?.originalSummary) return '请求开始 · 请求摘要 ' + trace.originalSummary
       return '请求开始 · ' + (e.request_summary ? '脱敏摘要 ' + e.request_summary : '未记录摘要')
     case 'intent.matched':
       return intent + ' · 候选角色 ' + role
     case 'intent.routed':
-      return intent + ' · 分派完成 · 实际调用 ' + roleList(trace.calledRoles)
+      return intent + ' · 分派完成 · 实际调用 ' + roleList(trace?.calledRoles ?? [])
     case 'request.finished': {
-      const request = trace.pilot ? '总控调用' : e.intent && e.intent !== e.status ? intent + '请求' : '请求'
-      return request + '结束 · ' + statusName(e.status) + ' · 实际调用 ' + roleList(trace.calledRoles)
+      const request = trace?.pilot ? '总控调用' : e.intent && e.intent !== e.status ? intent + '请求' : '请求'
+      return request + '结束 · ' + statusName(e.status) + ' · 实际调用 ' + roleList(trace?.calledRoles ?? [])
     }
     case 'agent.created':
       return '已创建实例 · ' + role

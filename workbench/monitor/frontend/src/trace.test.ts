@@ -400,9 +400,9 @@ test('意图链实际失败时仍显示失败', () => {
   assert.equal(trace.steps.find(step => step.kind === 'result')?.state, 'failed')
 })
 
-test('残缺片段保留可见证据，区分无用量与零用量，独立事件不合并', () => {
+test('有编号的残缺请求保留证据，无编号事件不参与请求投影', () => {
   assert.deepEqual(buildTraces([]), [])
-  const [partial, fragment, standalone] = buildTraces(
+  const result = buildTraces(
     [
       row('config.failed', 0, { request_id: '-' }),
       row('agent.created', 0, { ...frontend, request_id: '-' }),
@@ -411,9 +411,9 @@ test('残缺片段保留可见证据，区分无用量与零用量，独立事�
     ],
     base + 3,
   )
-  assert.notEqual(fragment.id, standalone.id)
-  assert.equal(fragment.events.length, 1)
-  assert.equal(standalone.events.length, 1)
+  assert.equal(result.length, 1)
+  const [partial] = result
+  assert.equal(partial.events.length, 2)
   assert.equal(partial.state, 'unknown')
   assert.deepEqual(
     partial.steps.map((s) => s.kind),

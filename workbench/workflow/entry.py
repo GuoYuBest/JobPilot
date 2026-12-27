@@ -3,6 +3,7 @@
 import os
 from asyncio import CancelledError
 from collections.abc import Callable
+from sqlite3 import Error as SQLiteError
 from subprocess import TimeoutExpired
 from threading import Lock
 from time import perf_counter
@@ -42,10 +43,20 @@ from workbench.workflow.intent.task_state import (
 )
 
 from .chat_request import ChatRequest
+from .pilot_submissions import (
+    PilotSubmission,
+    get_pilot_owner,
+    read_pilot_submission,
+    record_pilot_planning_status,
+    require_pilot_submission_owner,
+    reserve_pilot_submission,
+    validate_submission_id,
+)
 from .request_logging import development_build_id as development_build_id
 from .task_decisions import DecisionDeniedError, TaskDecision
 from .task_store import (
     DevelopmentTask,
+    TaskConflictError,
     TaskSession,
     get_development_task,
     list_development_task_ids,
@@ -54,9 +65,11 @@ from .task_store import (
 __all__ = [
     "ChatRequest",
     "DevelopmentTask",
+    "PilotSubmission",
     "TaskDecision",
     "begin_pilot_planning",
     "decide_development_task",
+    "find_pilot_submission",
     "get_development_task",
     "list_development_task_ids",
     "record_pilot_codex_stage",
@@ -94,11 +107,39 @@ def run_pilot(text: str, *, task_id: str) -> PilotDecision:
     return _invoke_pilot(text, task_id=task_id)
 
 
-def begin_pilot_planning(text: str, *, task_id: str) -> PilotDecision:
-    """以宿主新建的 UUID 同时关联原生规划任务和两次 Pilot 调用。"""
+def begin_pilot_planning(
+    text: str, *, task_id: str, submission_id: str
+) -> PilotDecision | PilotSubmission:
+    """仅首次登记启动规划，重复提交只返回原任务查询凭据。"""
     if not isinstance(task_id, str) or not PILOT_REQUEST_ID.fullmatch(task_id):
         raise ValueError("原生规划需使用宿主新建的 UUID 编号")
-    return _invoke_pilot(text, task_id=task_id, planning_request_id=task_id)
+    validate_submission_id(submission_id)
+    snapshot = _validate_pilot_call(text)
+    owner = get_pilot_owner()
+    existing = reserve_pilot_submission(owner, submission_id, task_id)
+    if existing is not None:
+        return existing
+    try:
+        decision = _invoke_pilot(
+            text, task_id=task_id, planning_request_id=task_id, snapshot=snapshot
+        )
+    except (MonitoringInterruptedError, TaskCancelledError, UnconfirmedResultError, TimeoutExpired):
+        raise
+    except Exception as error:
+        try:
+            record_pilot_planning_status(owner, task_id, "failed")
+        except (OSError, SQLiteError, TaskConflictError):
+            error.add_note("Pilot 规划失败状态未确认登记")
+        raise
+    record_pilot_planning_status(owner, task_id, "decision_recorded")
+    return decision
+
+
+def find_pilot_submission(*, submission_id: str) -> PilotSubmission | None:
+    """只读查询原会话登记，缺失返回空且不启动模型。"""
+    _require_pilot_host()
+    validate_submission_id(submission_id)
+    return read_pilot_submission(get_pilot_owner(), submission_id)
 
 
 def review_pilot_manager(
@@ -116,6 +157,7 @@ def review_pilot_manager(
     ):
         raise ValueError("须提供本轮 Pilot 的规划决定")
     _require_pilot_host()
+    require_pilot_submission_owner(dispatch.task_id)
     if manager_outcome is not None and (
         report is not None or manager_outcome not in ("failed", "interrupted")
     ):
@@ -174,6 +216,7 @@ def record_pilot_codex_stage(
         raise ValueError("桌面 Codex 须核对同次规划复核和本轮开发授权")
     if status not in ("started", "completed", "blocked", "failed", "interrupted"):
         raise ValueError("未知的桌面 Codex 阶段状态")
+    require_pilot_submission_owner(decision.task_id)
     configure_llm_logging(capture_development_snapshot().development.logging)
     log_pilot_stage(f"pilot.codex.{status}", request_id=decision.task_id)
 
@@ -181,6 +224,19 @@ def record_pilot_codex_stage(
 def _require_pilot_host() -> None:
     if CHILD_MARKER in os.environ or in_evaluation():
         raise RuntimeError("Pilot 仅供日常工作台显式调用")
+
+
+def _validate_pilot_call(text: str) -> DevelopmentSnapshot:
+    if not isinstance(text, str) or not 1 <= len(text) <= 16_384 or not text.strip():
+        raise ValueError("Pilot 输入须为 1 至 16384 字符的非空文本")
+    _require_pilot_host()
+    if get_debug() or get_verbose():
+        raise RuntimeError("Pilot 调用前须关闭 LangChain 调试输出")
+
+    snapshot = capture_development_snapshot()
+    if not snapshot.development.enabled:
+        raise RuntimeError("工作台开发调用未启用")
+    return snapshot
 
 
 def _invoke_pilot(
@@ -191,21 +247,15 @@ def _invoke_pilot(
     manager: PilotManagerReport | None = None,
     manager_outcome: _ManagerOutcome | None = None,
     allowed_actions: frozenset[str] | None = None,
+    snapshot: DevelopmentSnapshot | None = None,
 ) -> PilotDecision:
-    if not isinstance(text, str) or not 1 <= len(text) <= 16_384 or not text.strip():
-        raise ValueError("Pilot 输入须为 1 至 16384 字符的非空文本")
+    if snapshot is None:
+        snapshot = _validate_pilot_call(text)
     try:
         task_id = _PILOT_TASK_ID.validate_python(task_id)
     except ValidationError:
         raise ValueError("Pilot 任务编号无效") from None
-    _require_pilot_host()
-    if get_debug() or get_verbose():
-        raise RuntimeError("Pilot 调用前须关闭 LangChain 调试输出")
-
-    snapshot = capture_development_snapshot()
     settings = snapshot.development
-    if not settings.enabled:
-        raise RuntimeError("工作台开发调用未启用")
     configure_llm_logging(settings.logging)
     started = perf_counter()
     is_review = allowed_actions is not None

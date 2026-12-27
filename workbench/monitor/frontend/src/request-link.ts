@@ -17,8 +17,7 @@ export function readRequestPin(hash: string): RequestPin {
 }
 
 export function requestHash(id?: string): string {
-  // 独立事件的内部编号只在当前窗口有效。
-  return id && !id.startsWith('fragment:') ? '#request=' + encodeURIComponent(id) : ''
+  return id && isRequestId(id) ? '#request=' + encodeURIComponent(id) : ''
 }
 
 export type HistoryEntry = Trace | { id: string; originalSummary?: string }

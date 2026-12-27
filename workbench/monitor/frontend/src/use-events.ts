@@ -68,11 +68,12 @@ export function useEvents(suspended: boolean) {
   }, [inactive, revision])
 
   const traces = useMemo(() => buildTraces(window.events, now), [window.events, now])
+  const unassignedEvents = useMemo(() => window.events.filter(row => row.request_id === '-'), [window.events])
   const running = traces.some((t) => t.state === 'running')
   useEffect(() => {
     if (!running || inactive) return
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
   }, [running, inactive])
-  return { traces, connection, paused, setPaused, reconnect, data: window }
+  return { traces, unassignedEvents, connection, paused, setPaused, reconnect, data: window }
 }

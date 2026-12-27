@@ -1069,6 +1069,15 @@ dialog {
   border-radius: 14px;
   border: 1px solid var(--line);
 }
+.unassigned-logs {
+  width: min(900px, 90vw);
+  max-width: none;
+  height: min(560px, 80vh);
+}
+.unassigned-logs .logs {
+  height: 100%;
+  border: 0;
+}
 dialog::backdrop,
 .backdrop {
   background: #0a102950;

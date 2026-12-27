@@ -380,11 +380,11 @@ function summarize(id: string, events: LogEvent[], now: number): Trace {
 /** 保留原始事件对象和同一毫秒内的写入顺序，最近有活动的请求排在最前。 */
 export function buildTraces(events: LogEvent[], now = Date.now()): Trace[] {
   const groups = new Map<string, LogEvent[]>()
-  const sorted = events.map((row) => ({ row, time: Date.parse(row.timestamp) }))
+  const sorted = events.filter(row => row.request_id !== '-')
+    .map((row) => ({ row, time: Date.parse(row.timestamp) }))
   sorted.sort((left, right) => left.time - right.time)
-  sorted.forEach(({ row }, index) => {
-    // 独立调用没有请求上下文，不能把所有短横线记录合并成一个虚构任务。
-    const id = row.request_id === '-' ? 'fragment:' + row.timestamp + ':' + index : row.request_id
+  sorted.forEach(({ row }) => {
+    const id = row.request_id
     const group = groups.get(id) ?? []
     group.push(row)
     groups.delete(id)

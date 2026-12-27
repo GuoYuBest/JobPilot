@@ -25,6 +25,8 @@ type Props = {
   pinned: boolean
   select: (id?: string) => void
   close: () => void
+  unassignedCount: number
+  openUnassigned: () => void
 }
 
 function taskState(record?: TaskHistoryStatus): { state: State; label: string } {
@@ -35,7 +37,8 @@ function taskState(record?: TaskHistoryStatus): { state: State; label: string } 
   return { state, label: record?.delivered ? '已核验交付' : status ? taskStatuses[status] : '原任务状态待核实' }
 }
 
-export function History({ traces, taskIds, taskStates, count, truncated, current, pinned, select, close }: Props) {
+export function History({ traces, taskIds, taskStates, count, truncated, current, pinned, select, close,
+  unassignedCount, openUnassigned }: Props) {
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('')
   const selected = useRef<HTMLButtonElement>(null)
@@ -111,6 +114,9 @@ export function History({ traces, taskIds, taskStates, count, truncated, current
             </select>
           </label>
         </div>
+        <button className="scope" aria-haspopup="dialog" onClick={openUnassigned}>
+          无编号事件 <span className="counter">{unassignedCount}</span>
+        </button>
         {status && (
           <button className="scope" onClick={() => setStatus('')}>
             {status === 'errors' ? '含错误日志' : stateText[status as Trace['state']]} <X size={13} />

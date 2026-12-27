@@ -1,0 +1,130 @@
+"""按可信桌面会话登记 Pilot 的首次提交。"""
+
+import os
+import sqlite3
+from typing import Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict
+
+from workbench.logger.llm_log import PILOT_REQUEST_ID
+from workbench.monitor import get_monitor_url
+
+from .task_store import TaskConflictError, lock_task_store, read_task_store
+
+type PlanningStatus = Literal["unconfirmed", "decision_recorded", "failed"]
+
+
+class PilotSubmission(BaseModel):
+    """已有提交的查询凭据，不携带可再次派发的决定。"""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    task_id: str
+    planning_status: PlanningStatus
+    monitor_url: str
+
+
+def get_pilot_owner() -> str:
+    """从桌面宿主环境取得可信会话标识。"""
+    try:
+        return UUID(os.environ.get("CODEX_THREAD_ID", "")).hex
+    except ValueError:
+        raise PermissionError("无法核对桌面会话") from None
+
+
+def validate_submission_id(submission_id: str) -> None:
+    if not isinstance(submission_id, str) or not PILOT_REQUEST_ID.fullmatch(submission_id):
+        raise ValueError("需提供首次提交的完整 UUID 编号")
+
+
+def _has_submissions(db: sqlite3.Connection) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_submissions'"
+        ).fetchone()
+        is not None
+    )
+
+
+def _find_submission(
+    db: sqlite3.Connection, owner: str, submission_id: str
+) -> PilotSubmission | None:
+    row = db.execute(
+        "SELECT task_id, planning_status FROM pilot_submissions WHERE owner=? AND submission_id=?",
+        (owner, submission_id),
+    ).fetchone()
+    if row is None:
+        return None
+    task_id, planning_status = row
+    monitor_url = get_monitor_url(task_id)
+    if monitor_url is None:
+        raise sqlite3.DatabaseError("无法核实已登记的 Pilot 任务编号")
+    return PilotSubmission(
+        task_id=task_id, planning_status=planning_status, monitor_url=monitor_url
+    )
+
+
+def read_pilot_submission(owner: str, submission_id: str) -> PilotSubmission | None:
+    with read_task_store() as db:
+        if db is None or not _has_submissions(db):
+            return None
+        return _find_submission(db, owner, submission_id)
+
+
+def reserve_pilot_submission(
+    owner: str, submission_id: str, task_id: str
+) -> PilotSubmission | None:
+    """返回原登记，或者在事务提交后把首次规划权交给当前调用方。"""
+    with lock_task_store() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS pilot_submissions (
+            task_id TEXT PRIMARY KEY NOT NULL,
+            owner TEXT NOT NULL,
+            submission_id TEXT NOT NULL,
+            planning_status TEXT NOT NULL
+                CHECK(planning_status IN ('unconfirmed', 'decision_recorded', 'failed')),
+            UNIQUE(owner, submission_id)
+        ) STRICT""")
+        existing = _find_submission(db, owner, submission_id)
+        if existing is not None:
+            return existing
+        if (
+            db.execute(
+                "SELECT 1 FROM pilot_submissions WHERE task_id=? "
+                "UNION ALL SELECT 1 FROM tasks WHERE request_id=?",
+                (task_id, task_id),
+            ).fetchone()
+            is not None
+        ):
+            raise TaskConflictError("Pilot 任务编号已被使用")
+        db.execute(
+            "INSERT INTO pilot_submissions VALUES (?, ?, ?, 'unconfirmed')",
+            (task_id, owner, submission_id),
+        )
+    return None
+
+
+def record_pilot_planning_status(
+    owner: str, task_id: str, status: Literal["decision_recorded", "failed"]
+) -> None:
+    with lock_task_store() as db:
+        updated = db.execute(
+            "UPDATE pilot_submissions SET planning_status=? "
+            "WHERE owner=? AND task_id=? AND planning_status='unconfirmed'",
+            (status, owner, task_id),
+        )
+        if updated.rowcount != 1:
+            raise TaskConflictError("无法核实原 Pilot 规划登记")
+
+
+def require_pilot_submission_owner(task_id: str) -> None:
+    """核对新登记的归属，保留部署前任务的阶段记录入口。"""
+    with read_task_store() as db:
+        if db is None or not _has_submissions(db):
+            return
+        row = db.execute(
+            "SELECT owner FROM pilot_submissions WHERE task_id=?", (task_id,)
+        ).fetchone()
+        if row is not None and row != (get_pilot_owner(),):
+            raise PermissionError("无法核对原 Pilot 任务归属")

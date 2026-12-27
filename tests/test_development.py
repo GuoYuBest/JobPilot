@@ -3,11 +3,13 @@
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Iterator
 from itertools import pairwise
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Any, Literal
 from unittest.mock import Mock, patch
 
@@ -43,9 +45,11 @@ from workbench.monitor.backend.monitor_api import create_app
 from workbench.workflow.entry import (
     ChatRequest,
     DevelopmentTask,
+    PilotSubmission,
     _run_development,
     begin_pilot_planning,
     decide_development_task,
+    find_pilot_submission,
     record_pilot_codex_stage,
     resume_development,
     review_pilot_manager,
@@ -67,6 +71,7 @@ from workbench.workflow.intent.work_plan import (
     ReviewReport,
 )
 from workbench.workflow.task_decisions import DecisionDeniedError, TaskDecision
+from workbench.workflow.task_store import TaskConflictError
 
 _CHECK = {
     "source": "langchain",
@@ -326,6 +331,7 @@ def cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Mock]:
         "workbench.workflow.task_store._get_task_path", lambda: tmp_path / "tasks.db"
     )
     monkeypatch.delenv("JOBPILOT_CODEX_CHILD", raising=False)
+    monkeypatch.setenv("CODEX_THREAD_ID", "e" * 32)
     with (
         patch("workbench.models.codex_workspace.shutil.which", return_value=sys.executable),
         patch("workbench.models.codex_process.subprocess.run") as run,
@@ -446,6 +452,7 @@ def test_pilot_rejects_empty_input_before_codex(cli: Mock) -> None:
 
 
 _NATIVE_PLAN_ID = "a" * 32
+_NATIVE_SUBMISSION_ID = "b" * 32
 
 
 def _native_plan(task_id: str = _NATIVE_PLAN_ID) -> str:
@@ -460,8 +467,231 @@ def _native_plan(task_id: str = _NATIVE_PLAN_ID) -> str:
     )
 
 
-def _pilot_answer(action: str) -> str:
-    return json.dumps({"task_id": _NATIVE_PLAN_ID, "action": action, "reason": "模拟"})
+def _pilot_answer(action: str, task_id: str = _NATIVE_PLAN_ID) -> str:
+    return json.dumps({"task_id": task_id, "action": action, "reason": "模拟"})
+
+
+def _begin_native_plan() -> PilotDecision:
+    decision = begin_pilot_planning(
+        "模拟目标", task_id=_NATIVE_PLAN_ID, submission_id=_NATIVE_SUBMISSION_ID
+    )
+    assert isinstance(decision, PilotDecision)
+    return decision
+
+
+def test_pilot_submission_reuses_old_number_and_only_new_submission_plans(
+    cli: Mock, tmp_path: Path
+) -> None:
+    new_task_id = "c" * 32
+    _set_replies(cli, _pilot_answer("plan"), _pilot_answer("plan", new_task_id))
+    assert find_pilot_submission(submission_id=_NATIVE_SUBMISSION_ID) is None
+    assert not (tmp_path / "tasks.db").exists()
+    with patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver:
+        assert _begin_native_plan().action == "plan"
+        duplicate = begin_pilot_planning(
+            "补充原目标", task_id=new_task_id, submission_id=_NATIVE_SUBMISSION_ID
+        )
+        assert isinstance(duplicate, PilotSubmission)
+        assert duplicate.task_id == _NATIVE_PLAN_ID
+        assert duplicate.planning_status == "decision_recorded"
+        assert duplicate.monitor_url == f"http://127.0.0.1:8765/#request={_NATIVE_PLAN_ID}"
+        assert duplicate == find_pilot_submission(submission_id=_NATIVE_SUBMISSION_ID)
+        new_plan = begin_pilot_planning("模拟目标", task_id=new_task_id, submission_id="d" * 32)
+        assert isinstance(new_plan, PilotDecision)
+        assert new_plan.task_id == new_task_id
+
+    assert driver.call_count == 2
+    rows = [json.loads(line) for line in (tmp_path / "llm.jsonl").read_text("utf-8").splitlines()]
+    assert [row["request_id"] for row in rows if row["event"] == "request.started"] == [
+        _NATIVE_PLAN_ID,
+        new_task_id,
+    ]
+    assert "补充原目标" not in json.dumps(rows, ensure_ascii=False)
+
+
+def test_pilot_submission_conflicts_do_not_reveal_original_owner(
+    cli: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_replies(cli, _pilot_answer("plan"))
+    with patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver:
+        original = _begin_native_plan()
+        with pytest.raises(TaskConflictError, match="编号已被使用"):
+            begin_pilot_planning("新范围", task_id=_NATIVE_PLAN_ID, submission_id="d" * 32)
+        monkeypatch.setenv("CODEX_THREAD_ID", "f" * 32)
+        assert find_pilot_submission(submission_id=_NATIVE_SUBMISSION_ID) is None
+        with pytest.raises(TaskConflictError, match="编号已被使用"):
+            _begin_native_plan()
+        with pytest.raises(PermissionError, match="归属"):
+            review_pilot_manager("模拟", dispatch=original, report=_native_plan())
+        with pytest.raises(PermissionError, match="归属"):
+            record_pilot_codex_stage(
+                decision=original.model_copy(update={"action": "finish"}),
+                status="started",
+                authorized=True,
+            )
+    driver.assert_called_once()
+
+
+def test_pilot_submission_preflight_creates_no_reservation(
+    cli: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ValueError, match="首次提交"):
+        begin_pilot_planning("模拟目标", task_id=_NATIVE_PLAN_ID, submission_id="")
+    with pytest.raises(ValueError, match="Pilot 输入"):
+        begin_pilot_planning("  ", task_id=_NATIVE_PLAN_ID, submission_id=_NATIVE_SUBMISSION_ID)
+    with monkeypatch.context() as env:
+        env.setenv("JOBPILOT_CODEX_CHILD", "1")
+        with pytest.raises(RuntimeError, match="显式调用"):
+            _begin_native_plan()
+    monkeypatch.delenv("CODEX_THREAD_ID")
+    with pytest.raises(PermissionError, match="桌面会话"):
+        _begin_native_plan()
+    cli.assert_not_called()
+    assert not (tmp_path / "tasks.db").exists()
+
+
+def test_pilot_submission_blocks_model_when_registration_fails(cli: Mock) -> None:
+    with (
+        patch(
+            "workbench.workflow.pilot_submissions.lock_task_store",
+            side_effect=sqlite3.OperationalError("模拟数据库占用"),
+        ),
+        pytest.raises(sqlite3.OperationalError, match="数据库占用"),
+    ):
+        _begin_native_plan()
+    cli.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_status"),
+    [
+        (ValueError("模拟已知失败"), "failed"),
+        (UnconfirmedResultError("模拟未确认"), "unconfirmed"),
+    ],
+)
+def test_pilot_submission_keeps_failed_or_unknown_start(
+    cli: Mock, error: Exception, expected_status: str, tmp_path: Path
+) -> None:
+    with patch("workbench.workflow.entry.invoke_role", side_effect=error) as invoke:
+        with pytest.raises(type(error)):
+            _begin_native_plan()
+        existing = begin_pilot_planning(
+            "模拟目标", task_id="c" * 32, submission_id=_NATIVE_SUBMISSION_ID
+        )
+        invoke.assert_called_once()
+    assert isinstance(existing, PilotSubmission)
+    assert existing.task_id == _NATIVE_PLAN_ID
+    assert existing.planning_status == expected_status
+    rows = [json.loads(line) for line in (tmp_path / "llm.jsonl").read_text("utf-8").splitlines()]
+    assert [row["request_id"] for row in rows if row["event"] == "request.started"] == [
+        _NATIVE_PLAN_ID
+    ]
+    cli.assert_not_called()
+
+
+_PILOT_SUBMISSION_PROCESS = """import os
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from backend.config import DevelopmentSettings
+from workbench.agents.pilot import PilotDecision
+from workbench.workflow.entry import begin_pilot_planning
+
+db, ready = map(Path, sys.argv[1:3])
+task_id, submission_id, mode = sys.argv[3:]
+
+def invoke(*args, **kwargs):
+    if mode == "duplicate":
+        raise AssertionError("duplicate started planning")
+    if mode == "crash":
+        os._exit(13)
+    ready.touch()
+    assert sys.stdin.buffer.read(1) == b"x"
+    return PilotDecision(task_id=task_id, action="plan", reason="simulated")
+
+with (
+    patch("backend.config._development", DevelopmentSettings(enabled=True)),
+    patch("workbench.workflow.task_store._get_task_path", return_value=db),
+    patch("workbench.workflow.entry._invoke_pilot", side_effect=invoke),
+):
+    result = begin_pilot_planning("simulated", task_id=task_id, submission_id=submission_id)
+    print(result.model_dump_json())
+"""
+
+
+def _pilot_process_command(tmp_path: Path, task_id: str, mode: str) -> list[str]:
+    return [
+        sys.executable,
+        "-X",
+        "utf8",
+        "-c",
+        _PILOT_SUBMISSION_PROCESS,
+        str(tmp_path / "tasks.db"),
+        str(tmp_path / "planning"),
+        task_id,
+        _NATIVE_SUBMISSION_ID,
+        mode,
+    ]
+
+
+def _isolated_pilot_env() -> dict[str, str]:
+    env = {
+        name: os.environ[name]
+        for name in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR")
+        if name in os.environ
+    }
+    return {**env, "CODEX_THREAD_ID": "e" * 32}
+
+
+def _read_duplicate_process(tmp_path: Path) -> PilotSubmission:
+    process = subprocess.run(
+        _pilot_process_command(tmp_path, "c" * 32, "duplicate"),
+        env=_isolated_pilot_env(),
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    return PilotSubmission.model_validate_json(process.stdout)
+
+
+def test_pilot_submission_concurrent_process_does_not_redispatch(tmp_path: Path) -> None:
+    with subprocess.Popen(
+        _pilot_process_command(tmp_path, _NATIVE_PLAN_ID, "wait"),
+        env=_isolated_pilot_env(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as first:
+        try:
+            deadline = monotonic() + 30
+            while not (tmp_path / "planning").is_file():
+                assert first.poll() is None and monotonic() < deadline
+                sleep(0.02)
+            duplicate = _read_duplicate_process(tmp_path)
+            assert duplicate.task_id == _NATIVE_PLAN_ID
+            assert duplicate.planning_status == "unconfirmed"
+            stdout, _ = first.communicate(input=b"x", timeout=30)
+            assert first.returncode == 0
+            assert PilotDecision.model_validate_json(stdout).action == "plan"
+        finally:
+            if first.poll() is None:
+                first.kill()
+    assert _read_duplicate_process(tmp_path).planning_status == "decision_recorded"
+
+
+def test_pilot_submission_survives_process_exit_before_first_event(tmp_path: Path) -> None:
+    first = subprocess.run(
+        _pilot_process_command(tmp_path, _NATIVE_PLAN_ID, "crash"),
+        env=_isolated_pilot_env(),
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    assert first.returncode == 13
+    assert not (tmp_path / "llm.jsonl").exists()
+    duplicate = _read_duplicate_process(tmp_path)
+    assert duplicate.task_id == _NATIVE_PLAN_ID
+    assert duplicate.planning_status == "unconfirmed"
 
 
 def test_pilot_reviews_native_manager_without_dispatching(cli: Mock, tmp_path: Path) -> None:
@@ -471,7 +701,7 @@ def test_pilot_reviews_native_manager_without_dispatching(cli: Mock, tmp_path: P
         _pilot_answer("finish"),
     )
     with patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver:
-        initial = begin_pilot_planning("模拟目标", task_id=_NATIVE_PLAN_ID)
+        initial = _begin_native_plan()
         decision = review_pilot_manager("模拟目标", dispatch=initial, report=_native_plan())
 
     assert decision.task_id == initial.task_id and decision.action == "finish"
@@ -510,7 +740,7 @@ def test_pilot_does_not_review_unmatched_or_invalid_handoff(
 ) -> None:
     _set_replies(cli, _pilot_answer(action))
     with patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver:
-        initial = begin_pilot_planning("模拟目标", task_id=_NATIVE_PLAN_ID)
+        initial = _begin_native_plan()
         with pytest.raises(ValueError):
             review_pilot_manager("模拟目标", dispatch=initial, report=report)
     driver.assert_called_once()
@@ -534,7 +764,7 @@ def test_pilot_manager_review_rejects_out_of_stage_actions(
         _pilot_answer(final_action),
     )
     with patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver:
-        initial = begin_pilot_planning("模拟目标", task_id=_NATIVE_PLAN_ID)
+        initial = _begin_native_plan()
         with pytest.raises(ValueError, match="与当前阶段不符"):
             review_pilot_manager("模拟目标", dispatch=initial, report=report)
     assert driver.call_count == 2
@@ -552,7 +782,7 @@ def test_pilot_records_interruption_without_confirming_plan(cli: Mock, tmp_path:
         ),
         pytest.raises(MonitoringInterruptedError),
     ):
-        begin_pilot_planning("模拟目标", task_id=_NATIVE_PLAN_ID)
+        _begin_native_plan()
     log_text = (tmp_path / "llm.jsonl").read_text("utf-8")
     assert "pilot.plan.interrupted" in log_text
     assert "pilot.plan.dispatched" not in log_text
@@ -565,7 +795,7 @@ def test_pilot_records_known_native_manager_outcome(
 ) -> None:
     _set_replies(cli, _pilot_answer("plan"), _pilot_answer("stop"))
     with patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver:
-        initial = begin_pilot_planning("模拟目标", task_id=_NATIVE_PLAN_ID)
+        initial = _begin_native_plan()
         with pytest.raises(ValueError, match="无规划回执"):
             review_pilot_manager(
                 "模拟目标", dispatch=initial, report=_native_plan(), manager_outcome=manager_outcome
@@ -620,7 +850,9 @@ from workbench.agents.pilot import PilotDecision
 from workbench.workflow.entry import record_pilot_codex_stage
 settings = DevelopmentSettings(logging=DevelopmentLogSettings(directory=Path(sys.argv[1])))
 decision = PilotDecision.model_validate_json(sys.argv[2])
-with patch('backend.config._development', settings):
+db = Path(sys.argv[1]) / 'tasks.db'
+with (patch('backend.config._development', settings),
+      patch('workbench.workflow.task_store._get_task_path', return_value=db)):
     record_pilot_codex_stage(decision=decision, status='started', authorized=True)
     record_pilot_codex_stage(decision=decision, status='blocked', authorized=True)
 """,

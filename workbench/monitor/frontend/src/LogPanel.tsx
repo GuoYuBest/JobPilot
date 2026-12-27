@@ -16,24 +16,34 @@ export type LogFilter = { level: string; query: string; scope?: string }
 export const allLogs: LogFilter = { level: '', query: '' }
 
 type Props = {
-  trace: Trace
   filters: LogFilter
   setFilters: (filters: LogFilter) => void
+} & ({
+  trace: Trace
   select: (step: Step) => void
   expanded: boolean
   setExpanded: (value: boolean) => void
-}
+  events?: never
+  close?: never
+} | {
+  events: readonly LogEvent[]
+  close: () => void
+  trace?: never
+  select?: never
+  expanded?: never
+  setExpanded?: never
+})
 
-export function LogPanel({ trace, filters, setFilters, select, expanded, setExpanded }: Props) {
+export function LogPanel({ trace, events, filters, setFilters, select, expanded, setExpanded, close }: Props) {
   const { query, level, scope } = filters
   const search = query.trim().toLowerCase()
   const [openRow, setOpenRow] = useState<LogEvent>()
-  const selected = trace.steps.find((s) => s.id === scope)
-  const owners = new Map(trace.steps.flatMap((s) => s.events.map((e) => [e, s] as const)))
+  const selected = trace?.steps.find((s) => s.id === scope)
+  const owners = new Map(trace?.steps.flatMap((s) => s.events.map((e) => [e, s] as const)))
   function inScope(s?: Step) {
     return !scope || s?.id === scope || s?.parentId === scope
   }
-  const rows = trace.events
+  const rows = (trace?.events ?? events ?? [])
     .map((event, index) => {
       const owner = owners.get(event)
       return { event, index, owner, message: logMessage(event, trace, owner), facts: logFacts(event) }
@@ -45,11 +55,11 @@ export function LogPanel({ trace, filters, setFilters, select, expanded, setExpa
         matchesLog(e, message, facts, search),
     )
   return (
-    <section className={'panel logs' + (expanded ? ' expanded' : '')} id="events">
+    <section className={'panel logs' + (expanded ? ' expanded' : '')} id={trace ? 'events' : undefined}>
       <div className="panel-bar">
         <h2>
           <TerminalSquare />
-          事件日志 <span className="counter">{rows.length}</span>
+          {trace ? '事件日志' : '无编号事件'} <span className="counter">{rows.length}</span>
         </h2>
         <div className="row log-filters">
           {scope && (
@@ -87,24 +97,25 @@ export function LogPanel({ trace, filters, setFilters, select, expanded, setExpa
             </select>
             <ChevronDown size={14} />
           </label>
-          <button
+          {setExpanded && <button
             className="icon-button"
             aria-label={expanded ? '收起日志' : '展开日志'}
             title={expanded ? '收起日志' : '展开日志'}
             onClick={() => setExpanded(!expanded)}
           >
             {expanded ? <Minimize2 /> : <Maximize2 />}
-          </button>
+          </button>}
+          {close && <button className="icon-button" aria-label="关闭无编号事件" onClick={close}><X /></button>}
         </div>
       </div>
       <div className="log-scroll" key={[query, level, scope].join('|')}>
         {rows.length === 0 ? (
           <div className="empty">
             <FileSearch />
-            <p>没有匹配的日志</p>
-            <button className="link" onClick={() => setFilters(allLogs)}>
+            <p>{!trace && !events?.length ? '暂无无编号事件' : '没有匹配的日志'}</p>
+            {(trace || query || level || scope) && <button className="link" onClick={() => setFilters(allLogs)}>
               清除筛选
-            </button>
+            </button>}
           </div>
         ) : (
           <table className="event-table">
@@ -121,7 +132,7 @@ export function LogPanel({ trace, filters, setFilters, select, expanded, setExpa
               {rows.reverse().map(({ event: e, message, facts, index, owner }) => {
                 const toggle = () => {
                   setOpenRow(openRow === e ? undefined : e)
-                  if (owner) select(owner)
+                  if (owner) select?.(owner)
                 }
                 return (
                   <tr

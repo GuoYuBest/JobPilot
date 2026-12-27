@@ -266,7 +266,7 @@ export function Monitor() {
   const knowledge = view === 'knowledge' || view === 'rag'
   const onDemand = knowledge ? '知识按需读取' : view === 'cases' ? '案例按需刷新'
     : view === 'rag-effects' || page.href === '#swe-daily' ? '统计按需刷新' : ''
-  const { traces, connection, paused, setPaused, reconnect, data } = useEvents(!!onDemand)
+  const { traces, unassignedEvents, connection, paused, setPaused, reconnect, data } = useEvents(!!onDemand)
   const monitoring = view === 'monitor'
   const panel = monitoring ? '' : view === 'todos' ? ' show-todos' : ' show-page'
   const [pinned, setPinned] = useState(() => readRequestPin(monitoring ? window.location.hash : ''))
@@ -275,6 +275,12 @@ export function Monitor() {
   const [dark, setDark] = useState(readTheme)
   const [modelVersion, setModelVersion] = useState('')
   const help = useRef<HTMLDialogElement>(null)
+  const unassigned = useRef<HTMLDialogElement>(null)
+  const [showUnassigned, setShowUnassigned] = useState(false)
+  const [unassignedFilters, setUnassignedFilters] = useState(allLogs)
+  useEffect(() => {
+    if (showUnassigned) unassigned.current?.showModal()
+  }, [showUnassigned])
   const recentPause = traces[0]?.status === 'waiting_confirmation' ? traces[0].id : ''
   const refreshKey = [connection, traces.length, recentPause, data.workflows.size].join(':')
   const index = useTaskRead(readTaskIds, 15000, refreshKey, !monitoring)
@@ -488,6 +494,8 @@ export function Monitor() {
         pinned={pinned !== undefined}
         select={selectRequest}
         close={() => setDrawer(false)}
+        unassignedCount={unassignedEvents.length}
+        openUnassigned={() => setShowUnassigned(true)}
       /></DockPanel>
       <main className="request-main" key={current?.id}>
         {current ? (
@@ -533,6 +541,11 @@ export function Monitor() {
           </div></>
         )}
       </main></DockWorkspace>
+      <dialog className="unassigned-logs" ref={unassigned} aria-label="无编号事件"
+        onClose={() => setShowUnassigned(false)}>
+        {showUnassigned && <LogPanel events={unassignedEvents} filters={unassignedFilters}
+          setFilters={setUnassignedFilters} close={() => unassigned.current?.close()} />}
+      </dialog>
       <dialog ref={help} aria-label="使用说明">
         <div className="panel-bar">
           <h2>监测台使用说明</h2>

@@ -18,7 +18,7 @@
 
 范围明确、已获本轮修改授权的新开发任务先经过下列规划流程。使用 `Pilot 规划 ` 时，宿主只汇报规划和缺口。
 
-1. 生成新的 `uuid4().hex` 作为任务编号。只有 [`begin_pilot_planning(text, task_id=task_id)`](../workflow/entry.py) 返回同一编号且动作是 `plan`，才继续委派。
+1. 首次接受这项工作时，宿主为该次提交生成 `uuid4().hex`，将它与本聊天中的发起请求绑定并保留为 `submission_id`。只有明确的新工作生成新标识。补充、重复提交和结果未确认时沿用该标识，不能确认原标识时先核对原任务。调用 [`begin_pilot_planning(text, task_id=task_id, submission_id=submission_id)`](../workflow/entry.py)，其中 `task_id` 是拟分配的任务 UUID。仅首次调用返回同一编号和 `plan` 决策时继续委派。收到 `PilotSubmission` 重复提交回执时，用其中的原编号查状态，不再派发。只需查询时，调用 `find_pilot_submission(submission_id=submission_id)`。
 2. 确认能按名选择 `pilot_manager`。只启动这一名子 Agent，记录角色和调用编号，提供原任务编号、目标、范围和必要的已核实资料。子 Agent 继承父会话权限，包括完全访问。角色配置关闭 Shell、应用、插件、记忆和权限请求工具，规划职责禁止写入和外部操作。宿主只交付规划所需资料。完全访问会话下，这些职责约束由角色配置和指令实现，文件系统沙箱本身不限写入。
 3. 项目经理先理解本轮请求，区分讨论、索要方案和明确要求执行，提取目标、交付物和限制，并保留用户对同一任务的最新修订。提交前核对用户要求的覆盖、步骤依赖和可验证的验收条件，用现有资料修正可解决的缺口，自检通过后返回 `ready`。会改变交付且需用户决定的歧义返回 `clarify`，缺少关键前置条件时返回 `blocked`。`summary` 说明意图及需求，`steps` 按依赖排列任务，`acceptance` 给出验收条件和验证方式。
 4. 宿主确认回执来自本轮原生调用，将首个 Pilot 决策对象和原生子 Agent 最终 JSON 原文交给 `review_pilot_manager(text, dispatch=dispatch, report=report)`。总控 Agent 做最终复核，仅对同编号的有效回执返回适用的 `finish`、`clarify` 或 `stop`。
