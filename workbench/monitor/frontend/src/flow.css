@@ -58,6 +58,96 @@
   color: var(--amber);
   background: var(--amber-bg);
 }
+.pilot-flow {
+  flex: 1;
+  padding: 22px;
+  overflow: auto;
+  background: var(--canvas);
+}
+.pilot-flow.timeline-heading {
+  flex: none;
+  padding-bottom: 12px;
+}
+.pilot-overview {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 20px;
+  flex-wrap: wrap;
+  min-height: 54px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid var(--primary);
+  border-radius: 10px;
+  background: var(--card);
+}
+.pilot-overview-title,
+.pilot-overview-status,
+.pilot-stage-top,
+.pilot-stage-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pilot-overview-status {
+  flex-wrap: wrap;
+  color: var(--sub);
+  font-size: 12px;
+}
+.pilot-stages {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(124px, 1fr));
+  gap: 20px;
+  margin: 24px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.pilot-stages:has(.pilot-stage.codex) {
+  grid-template-columns: repeat(4, minmax(124px, 1fr));
+}
+.pilot-stage {
+  position: relative;
+  display: grid;
+  align-content: start;
+  gap: 9px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+}
+.pilot-stage[aria-current='step'] {
+  border-color: var(--tone);
+}
+.pilot-stage + .pilot-stage::before,
+.pilot-stage + .pilot-stage::after {
+  position: absolute;
+  content: '';
+  top: 50%;
+}
+.pilot-stage + .pilot-stage::before {
+  right: 100%;
+  width: 21px;
+  border-top: 1px solid var(--muted);
+}
+.pilot-stage + .pilot-stage::after {
+  right: calc(100% + 1px);
+  width: 6px;
+  height: 6px;
+  border: solid var(--muted);
+  border-width: 1px 1px 0 0;
+  transform: translateY(-50%) rotate(45deg);
+}
+.pilot-stage-top {
+  justify-content: space-between;
+}
+.pilot-stage time,
+.pilot-stage-status {
+  color: var(--sub);
+  font-size: 12px;
+}
+.pilot-stage-status {
+  align-items: start;
+}
 .node-evidence {
   display: contents;
 }

@@ -18,6 +18,8 @@ from workbench.logger.event_labels import is_model_label
 from workbench.logger.llm_log import (
     DESKTOP_FAILURES,
     ITEM_ID_PATTERN,
+    PILOT_REQUEST_ID,
+    PILOT_STAGE_MESSAGES,
     REQUEST_ID_PATTERN,
     is_agent_call_event,
     is_event_label,
@@ -29,6 +31,7 @@ _MESSAGES = {
     "knowledge.failed": "开发知识不可用，保留原任务流程",
     "knowledge.unavailable": "向量检索不可用，使用关键词",
     **dict(DESKTOP_FAILURES.values()),
+    **PILOT_STAGE_MESSAGES,
     **{event: SKIP_MESSAGES[reason] for event, reason in SKIP_EVENTS.items()},
     "log.unavailable": "开发日志文件不可用",
     "config.failed": "开发配置加载失败",
@@ -246,9 +249,13 @@ class MonitorEvent(BaseModel):
 
     @field_validator("event")
     @classmethod
-    def validate_event(cls, value: str) -> str:
+    def validate_event(cls, value: str, info: ValidationInfo) -> str:
         if value not in _MESSAGES:
             raise ValueError("事件类型不在白名单中")
+        if value in PILOT_STAGE_MESSAGES and not PILOT_REQUEST_ID.fullmatch(
+            info.data.get("request_id", "")
+        ):
+            raise ValueError("总控阶段事件需使用本轮规划编号")
         return value
 
     @field_validator("progress")

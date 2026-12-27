@@ -32,13 +32,13 @@ test('执行图按调用与计划顺序展示全部角色，计划节点不虚�
     event('agent.created','test_engineer'), manager, dev], now)
   const original = JSON.stringify(trace)
   const flow = executionFlow(trace, workflow)
-  assert.deepEqual(flow.stages.map(s => s.id), ['request','intent','agent-project_manager',
+  assert.deepEqual(flow.stages.map(s => s.id), ['request','agent-project_manager',
     'agent-frontend_developer','agent-test_engineer','agent-code_reviewer'])
   assert.deepEqual(flow.stages.filter(s => s.state === 'running').map(s => s.role), ['frontend_developer'])
   assert.equal(flow.current?.activity, 'live')
   assert.equal(flow.stages.at(-1)?.calledAt, undefined)
   assert.deepEqual(flow.stages.at(-1)?.events, [])
-  assert.equal(stepEvidence(flow.stages[2], trace, workflow).find(s => s.key === 'document')?.label, '已完成')
+  assert.equal(stepEvidence(flow.stages[1], trace, workflow).find(s => s.key === 'document')?.label, '已完成')
   assert.equal(JSON.stringify(trace), original)
 })
 
@@ -328,8 +328,20 @@ test('不按候选角色创建实际调用，不复用其他请求的计划和�
   const [trace] = buildTraces([start, event('intent.matched', 'frontend_developer'),
     event('intent.blocked'),event('request.finished',undefined,'unavailable')],now)
   const flow = executionFlow(trace,{...workflow, request_id: other},{...plan, request_id: other})
-  assert.deepEqual(flow.stages.map(s => s.kind), ['request','intent','result'])
+  assert.deepEqual(flow.stages.map(s => s.kind), ['request','result'])
   assert.equal(flow.current, undefined)
+})
+
+test('旧意图识别不占流程节点，识别事件和独立工具仍可核对', () => {
+  const intent = { ...event('intent.matched', 'frontend_developer'), stage: 'intent' }
+  const tool = { ...event('tool.started'), stage: 'intent', item_id: 'item_0', tool: 'command_execution' }
+  const [trace] = buildTraces([start, intent, tool], now)
+  const flow = executionFlow(trace)
+  assert.ok(trace.events.includes(intent))
+  assert.ok(trace.steps.some(step => step.kind === 'intent'))
+  assert.ok(!flow.steps.some(step => step.kind === 'intent'))
+  assert.ok(flow.steps.some(step => step.kind === 'tool' && !step.parentId && step.events.includes(tool)))
+  assert.notEqual(flow.current?.id, 'intent')
 })
 
 test('左右拖过相邻角色时保持先后顺序和分支间距，刷新保留坐标，不修改快照', () => {

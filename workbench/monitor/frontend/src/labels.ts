@@ -1,4 +1,5 @@
 import type { LogEvent, State, Step, Trace } from './trace'
+import { pilotEventName } from './pilot-progress.ts'
 
 export const roles: Record<string, string> = {
   backend_developer: '后端开发',
@@ -6,6 +7,8 @@ export const roles: Record<string, string> = {
   project_manager: '项目经理',
   test_engineer: '测试工程师',
   code_reviewer: '代码审查',
+  pilot: '总控 Agent',
+  pilot_manager: '项目经理',
 }
 const intents: Record<string, string> = {
   execution: '执行',
@@ -106,6 +109,7 @@ export function title(t: Trace) {
   return t.intent === 'unsupported' ? '未匹配角色' : intentName(t.intent)
 }
 export function resultTitle(t: Trace) {
+  if (t.pilot) return t.pilot.label
   if (t.state === 'blocked') return statusName(t.status)
   return stateText[t.state]
 }
@@ -147,13 +151,14 @@ export function toolCaller(step: Step, trace?: Trace) {
   const parent = toolParent(step, trace)
   if (parent) return stepTitle(parent)
   if (step.role) return roleName(step.role)
-  return step.parentId === 'intent' ? '意图识别' : '调用方未记录'
+  return step.parentId === 'intent' || step.events.some(event => event.stage === 'intent')
+    ? '意图识别' : '调用方未记录'
 }
 export function matchesRequest(t: Trace, search: string) {
   if (!search) return true
   const fields = [
     t.id, title(t), t.intent, intentName(t.intent), t.startedAt, t.entry, entryName(t.entry), resultTitle(t),
-    ...t.roles, ...t.roles.map(roleName),
+    ...t.roles, ...t.roles.map(roleName), ...(t.pilot?.stages.flatMap(stage => stage.event ? [stage.name, stage.label] : []) ?? []),
   ]
   if (fields.join(' ').toLowerCase().includes(search)) return true
   return t.steps.some((step) => {
@@ -199,6 +204,7 @@ export function stepCaption(step: Step, trace: Trace) {
   }
 }
 export function logSource(e: LogEvent) {
+  if (pilotEventName(e.event)) return roleName('pilot')
   if (e.event === 'request.started') return entryName(e.entry)
   if (e.event.startsWith('tool.')) return '工具'
   if (e.event.startsWith('codex.')) return 'Codex CLI'
@@ -210,6 +216,8 @@ export function logSource(e: LogEvent) {
   return '系统'
 }
 export function logMessage(e: LogEvent, trace: Trace, owner?: Step) {
+  const pilotLabel = pilotEventName(e.event)
+  if (pilotLabel) return pilotLabel
   const role = e.role ? roleName(e.role) : '角色未记录'
   const intent = e.intent ? intentName(e.intent) : '意图未记录'
   switch (e.event) {
@@ -221,7 +229,7 @@ export function logMessage(e: LogEvent, trace: Trace, owner?: Step) {
     case 'intent.routed':
       return intent + ' · 分派完成 · 实际调用 ' + roleList(trace.calledRoles)
     case 'request.finished': {
-      const request = e.intent && e.intent !== e.status ? intent + '请求' : '请求'
+      const request = trace.pilot ? '总控调用' : e.intent && e.intent !== e.status ? intent + '请求' : '请求'
       return request + '结束 · ' + statusName(e.status) + ' · 实际调用 ' + roleList(trace.calledRoles)
     }
     case 'agent.created':

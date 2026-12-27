@@ -47,7 +47,7 @@ ROLE_REGISTRY: Mapping[Role, RoleDefinition] = MappingProxyType(
         Role.PILOT: RoleDefinition(
             prompt="\n\n".join((COMMON_RULES, CODE_QUALITY_RULES, PILOT_PROMPT)),
             capability="coordination",
-            name="主 Agent（Pilot）",
+            name="总控 Agent",
             description="根据宿主提供的任务状态与已核实证据，给出只读流程建议。",
         ),
     }

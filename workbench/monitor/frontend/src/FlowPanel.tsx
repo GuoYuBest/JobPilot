@@ -50,6 +50,7 @@ import {
   type ToolGroup,
 } from './tool-groups'
 import type { State, Step, Trace } from './trace'
+import type { PilotProgress } from './pilot-progress'
 
 export function StatusIcon({ state, label }: { state: State; label?: string }) {
   const Icon = { success: Check, blocked: ShieldMinus, failed: X, unknown: CircleDashed, running: Activity }[
@@ -496,18 +497,58 @@ function Canvas({ groups, flow, positions, move, ...props }: Props & {
   )
 }
 
-type FlowProps = Props & { flow: ExecutionFlow; modes: GroupModes; change: (id: string, mode: Display) => void }
+type FlowProps = Omit<Props, 'selected'> & {
+  selected?: Step; flow: ExecutionFlow; modes: GroupModes; change: (id: string, mode: Display) => void
+}
+
+const pilotStageIcons = { plan: Send, manager: Bot, review: FileCheck2, codex: Terminal }
+
+function PilotFlow({ progress, timeline }: { progress: PilotProgress; timeline: boolean }) {
+  const { state, label, current, stages } = progress
+  return (
+    <div className={'pilot-flow' + (timeline ? ' timeline-heading' : '')}>
+      <div className={`pilot-overview ${state}`} aria-label="总控进度">
+        <div className="pilot-overview-title">
+          <span className="step-icon"><Activity size={19} /></span>
+          <strong>{roleName('pilot')}</strong>
+        </div>
+        <div className="pilot-overview-status" aria-live="polite">
+          <span>{current.name}</span>
+          <span className={`pill ${state}`}><StatusIcon state={state} label={label} />{label}</span>
+        </div>
+      </div>
+      <ol className="pilot-stages" aria-label="执行阶段">
+        {stages.map(stage => {
+          const Icon = pilotStageIcons[stage.key]
+          return <li key={stage.key} className={`pilot-stage ${stage.key} ${stage.state}`}
+            aria-current={stage.key === current.key ? 'step' : undefined}>
+            <div className="pilot-stage-top">
+              <span className="step-icon"><Icon size={17} /></span>
+              {stage.event && <time dateTime={stage.event.timestamp}>{clockTime(stage.event.timestamp)}</time>}
+            </div>
+            <strong>{stage.name}</strong>
+            <div className="pilot-stage-status">
+              <StatusIcon state={stage.state} label={stage.label} />
+              <span>{stage.label}</span>
+            </div>
+          </li>
+        })}
+      </ol>
+    </div>
+  )
+}
 
 export default function FlowPanel({ flow, modes, change, ...props }: FlowProps) {
   const { trace, selected } = props
   const [positions, move] = useState<Positions>({})
   const groups = useMemo(() => groupTools(trace.steps), [trace])
-  const cards: GroupProps[] = groups.map((group) => ({
-    ...props,
+  const rowProps = selected && { ...props, selected }
+  const cards: GroupProps[] = rowProps ? groups.map((group) => ({
+    ...rowProps,
     group,
     display: modes[group.id] ?? 'closed',
     change: (mode) => change(group.id, mode),
-  }))
+  })) : []
   const [narrow, setNarrow] = useState(() => window.matchMedia('(max-width: 660px)').matches)
   const [preferTimeline, setTimeline] = useState<boolean>()
   const timeline = preferTimeline ?? narrow
@@ -532,7 +573,7 @@ export default function FlowPanel({ flow, modes, change, ...props }: FlowProps) 
           <Workflow />
           执行流程
         </h2>
-        {flow.current && (
+        {flow.current && !trace.pilot && (
           <button className={'flow-current ' + flow.current.activity}
             title={`跟随当前步骤 · ${stepTitle(flow.current)}`} onClick={() => props.select('')} aria-live="polite">
             {flow.current.activity === 'live' ? '当前' : flow.current.activity === 'observed' ? '近期调用' : '待核实'} · {stepTitle(flow.current)}
@@ -557,23 +598,28 @@ export default function FlowPanel({ flow, modes, change, ...props }: FlowProps) 
           </button>
         </div>
       </div>
+      {trace.pilot && <PilotFlow progress={trace.pilot} timeline={timeline} />}
       {timeline ? (
         <div className="timeline">
-          {flow.stages.map(step => (
-            <div key={step.id}>
-              <StepRow step={step} {...props} />
-              {cards.filter(card => card.group.parentId === step.id).map(card =>
-                <ToolCalls key={card.group.id} {...card} />)}
-            </div>
-          ))}
-          {cards.filter(card => !card.group.parentId).map(card => <ToolCalls key={card.group.id} {...card} />)}
+          {!rowProps && <p className="notice">未见可展示的调用，详情可在事件日志中核对。</p>}
+          {rowProps && <>
+            {flow.stages.map(step => (
+              <div key={step.id}>
+                <StepRow step={step} {...rowProps} />
+                {cards.filter(card => card.group.parentId === step.id).map(card =>
+                  <ToolCalls key={card.group.id} {...card} />)}
+              </div>
+            ))}
+            {cards.filter(card => !card.group.parentId).map(card => <ToolCalls key={card.group.id} {...card} />)}
+          </>}
         </div>
-      ) : (
+      ) : !trace.pilot && (
         <div className="graph-wrap">
-          <Canvas groups={cards} flow={flow} positions={positions} move={move} {...props} />
+          {rowProps ? <Canvas groups={cards} flow={flow} positions={positions} move={move} {...rowProps} /> :
+            <p className="notice">未见可展示的流程节点，详情可在事件日志中核对。</p>}
         </div>
       )}
-      {expanded && (
+      {expanded && selected && (!trace.pilot || timeline) && (
         <div className="focus-caption">
           <ListTree size={15} />
           {stepTitle(selected)} · {captionFor(selected, trace)} · {duration(selected.elapsedMs)}

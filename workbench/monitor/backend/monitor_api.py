@@ -101,7 +101,7 @@ def _read_pilot_manager() -> _PublicRole:
         raise HTTPException(503, "无法读取原生项目经理角色注册") from None
     return _PublicRole(
         id="pilot_manager",
-        name="Pilot 项目经理",
+        name="项目经理",
         description=description,
         can_execute=False,
     )

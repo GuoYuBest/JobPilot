@@ -8,7 +8,7 @@ import sys
 from collections.abc import Iterator
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import Mock, patch
 
 import pytest
@@ -23,6 +23,7 @@ from backend.config import (
     get_development_settings,
 )
 from workbench.agents import LEGACY_ROLE_CAPABILITIES, Role
+from workbench.agents.pilot import PilotDecision
 from workbench.context.context_session import (
     ContextPersistenceError,
     load_chat_history,
@@ -45,6 +46,7 @@ from workbench.workflow.entry import (
     _run_development,
     begin_pilot_planning,
     decide_development_task,
+    record_pilot_codex_stage,
     resume_development,
     review_pilot_manager,
     run_development,
@@ -55,6 +57,7 @@ from workbench.workflow.intent.execution_report import StandaloneTestReport
 from workbench.workflow.intent.intent_recognition import Intent, IntentDecision, Target
 from workbench.workflow.intent.output_schema import render_output_schema
 from workbench.workflow.intent.task_state import (
+    MonitoringInterruptedError,
     Step,
     UnconfirmedResultError,
 )
@@ -468,6 +471,15 @@ def test_pilot_reviews_native_manager_without_dispatching(cli: Mock, tmp_path: P
         ("request.started", _NATIVE_PLAN_ID),
         ("request.resumed", _NATIVE_PLAN_ID),
     ]
+    assert [(e["event"], e["request_id"]) for e in events if e["event"].startswith("pilot.")] == [
+        ("pilot.plan.requested", _NATIVE_PLAN_ID),
+        ("pilot.plan.dispatched", _NATIVE_PLAN_ID),
+        ("pilot.manager.ready", _NATIVE_PLAN_ID),
+        ("pilot.review.started", _NATIVE_PLAN_ID),
+        ("pilot.review.completed", _NATIVE_PLAN_ID),
+    ]
+    assert "模拟规划" not in json.dumps(events, ensure_ascii=False)
+    assert "说明受影响入口" not in json.dumps(events, ensure_ascii=False)
 
 
 @pytest.mark.parametrize(
@@ -481,7 +493,7 @@ def test_pilot_reviews_native_manager_without_dispatching(cli: Mock, tmp_path: P
     ],
 )
 def test_pilot_does_not_review_unmatched_or_invalid_handoff(
-    cli: Mock, action: str, report: str
+    cli: Mock, action: str, report: str, tmp_path: Path
 ) -> None:
     _set_replies(cli, _pilot_answer(action))
     with patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver:
@@ -489,6 +501,11 @@ def test_pilot_does_not_review_unmatched_or_invalid_handoff(
         with pytest.raises(ValueError):
             review_pilot_manager("模拟目标", dispatch=initial, report=report)
     driver.assert_called_once()
+    log_text = (tmp_path / "llm.jsonl").read_text("utf-8")
+    assert ("pilot.manager.invalid" in log_text) is (action == "plan")
+    assert "pilot.manager.ready" not in log_text
+    assert "pilot.review.completed" not in log_text
+    assert "other-task" not in log_text
 
 
 @pytest.mark.parametrize(
@@ -496,7 +513,7 @@ def test_pilot_does_not_review_unmatched_or_invalid_handoff(
     [(None, "finish"), (_native_plan(), "develop")],
 )
 def test_pilot_manager_review_rejects_out_of_stage_actions(
-    cli: Mock, report: str | None, final_action: str
+    cli: Mock, report: str | None, final_action: str, tmp_path: Path
 ) -> None:
     _set_replies(
         cli,
@@ -508,6 +525,106 @@ def test_pilot_manager_review_rejects_out_of_stage_actions(
         with pytest.raises(ValueError, match="与当前阶段不符"):
             review_pilot_manager("模拟目标", dispatch=initial, report=report)
     assert driver.call_count == 2
+    log_text = (tmp_path / "llm.jsonl").read_text("utf-8")
+    assert "pilot.review.failed" in log_text
+    assert "pilot.review.completed" not in log_text
+    assert ("pilot.manager.unconfirmed" in log_text) is (report is None)
+
+
+def test_pilot_records_interruption_without_confirming_plan(cli: Mock, tmp_path: Path) -> None:
+    with (
+        patch(
+            "workbench.workflow.entry.invoke_role",
+            side_effect=MonitoringInterruptedError("模拟内部通道中断"),
+        ),
+        pytest.raises(MonitoringInterruptedError),
+    ):
+        begin_pilot_planning("模拟目标", task_id=_NATIVE_PLAN_ID)
+    log_text = (tmp_path / "llm.jsonl").read_text("utf-8")
+    assert "pilot.plan.interrupted" in log_text
+    assert "pilot.plan.dispatched" not in log_text
+    assert "模拟内部通道中断" not in log_text
+
+
+@pytest.mark.parametrize("manager_outcome", ["failed", "interrupted"])
+def test_pilot_records_known_native_manager_outcome(
+    cli: Mock, tmp_path: Path, manager_outcome: Literal["failed", "interrupted"]
+) -> None:
+    _set_replies(cli, _pilot_answer("plan"), _pilot_answer("stop"))
+    with patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver:
+        initial = begin_pilot_planning("模拟目标", task_id=_NATIVE_PLAN_ID)
+        with pytest.raises(ValueError, match="无规划回执"):
+            review_pilot_manager(
+                "模拟目标", dispatch=initial, report=_native_plan(), manager_outcome=manager_outcome
+            )
+        decision = review_pilot_manager(
+            "模拟目标", dispatch=initial, report=None, manager_outcome=manager_outcome
+        )
+
+    assert decision.action == "stop"
+    assert driver.call_count == 2
+    prompt = driver.call_args.kwargs["prompt"].decode()
+    assert f'"manager_review":{{"status":"{manager_outcome}"}}' in prompt
+    rows = [json.loads(line) for line in (tmp_path / "llm.jsonl").read_text("utf-8").splitlines()]
+    assert [
+        (row["event"], row["request_id"])
+        for row in rows
+        if row["event"].startswith("pilot.manager.")
+    ] == [(f"pilot.manager.{manager_outcome}", _NATIVE_PLAN_ID)]
+
+
+def test_pilot_codex_stage_requires_host_attestation(cli: Mock, tmp_path: Path) -> None:
+    finish = PilotDecision.model_validate_json(_pilot_answer("finish"))
+    plan = PilotDecision.model_validate_json(_pilot_answer("plan"))
+    with pytest.raises(ValueError, match="开发授权"):
+        record_pilot_codex_stage(decision=finish, status="started", authorized=False)
+    with pytest.raises(ValueError, match="规划复核"):
+        record_pilot_codex_stage(decision=plan, status="started", authorized=True)
+    with patch.dict(os.environ, {"JOBPILOT_CODEX_CHILD": "1"}), pytest.raises(RuntimeError):
+        record_pilot_codex_stage(decision=finish, status="started", authorized=True)
+    cli.assert_not_called()
+    assert not (tmp_path / "llm.jsonl").exists()
+
+
+def test_desktop_process_records_codex_stage_on_original_monitor_request(tmp_path: Path) -> None:
+    log_path = tmp_path / "llm.jsonl"
+    env = {
+        name: os.environ[name]
+        for name in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR")
+        if name in os.environ
+    }
+    subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            "utf8",
+            "-c",
+            """import sys
+from pathlib import Path
+from unittest.mock import patch
+from backend.config import DevelopmentLogSettings, DevelopmentSettings
+from workbench.agents.pilot import PilotDecision
+from workbench.workflow.entry import record_pilot_codex_stage
+settings = DevelopmentSettings(logging=DevelopmentLogSettings(directory=Path(sys.argv[1])))
+decision = PilotDecision.model_validate_json(sys.argv[2])
+with patch('backend.config._development', settings):
+    record_pilot_codex_stage(decision=decision, status='started', authorized=True)
+    record_pilot_codex_stage(decision=decision, status='blocked', authorized=True)
+""",
+            str(tmp_path),
+            _pilot_answer("finish"),
+        ],
+        env=env,
+        check=True,
+        timeout=30,
+    )
+    assert "模拟" not in log_path.read_text("utf-8")
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8765") as client:
+        body = client.get("/api/events", headers={"Sec-Fetch-Site": "same-origin"}).json()
+    assert [(e["event"], e["request_id"]) for e in body["events"]] == [
+        ("pilot.codex.started", _NATIVE_PLAN_ID),
+        ("pilot.codex.blocked", _NATIVE_PLAN_ID),
+    ]
 
 
 @pytest.fixture

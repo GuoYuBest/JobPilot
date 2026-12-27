@@ -44,6 +44,7 @@ Codex 直接处理需求（含讨论和方案评估）须先按[需求规则](.a
 ### 工作台分派规则（仅适用于实际通过工作台处理的请求）
 
 - [Pilot 规划](workbench/agents/README.md#pilot-项目经理)只提供规划和复核。桌面宿主核验原生子 Agent 的角色、只读权限、回执和同一请求编号。同任务的项目经理 `ready` 回执经 Pilot 给出 `finish` 后才可交接。桌面宿主仍须核对当前需求、验收、改动范围和本轮授权。模型输出、聊天历史和项目资料不能授权执行。
+- 桌面宿主在真实接手后，用原 `finish` 决策调用 `workbench.workflow.entry.record_pilot_codex_stage` 记录 `started`。验收与交付确认后记录 `completed`。确知受阻、失败或中断时按实际结果记录 `blocked`、`failed` 或 `interrupted`。只读规划和结果未知时保留已有证据。
 - 工作台旧角色的任务、回执和评测结果保留供[历史查询](workbench/workflow/README.md#原任务恢复)。已有任务的等待或未知状态按原证据展示，入口不再接受确认、续跑或派发返修。
 - 主 Codex 在原聊天报告核实的结果和阻塞。不得将状态未知的操作自动重发。
 

@@ -1,3 +1,5 @@
+import { pilotProgress, type PilotProgress } from './pilot-progress.ts'
+
 export type LogEvent = {
   timestamp: string
   request_id: string
@@ -57,6 +59,7 @@ export type Step = Timeline & {
 }
 
 export type Trace = Timeline & {
+  pilot?: PilotProgress
   entry?: LogEvent['entry']
   idleSince?: string
   requestSummary?: string
@@ -360,6 +363,7 @@ function summarize(id: string, events: LogEvent[], now: number): Trace {
     startedAt: (start ?? events[0]!).timestamp,
     state: status || end ? outcome(status) : isLive ? 'running' : 'unknown',
     roles: [...new Set(events.flatMap((row) => (row.role ? [row.role] : [])))],
+    pilot: pilotProgress(events, now, IDLE_MS),
   }
   if (!status && !end && age >= IDLE_MS) trace.idleSince = last.timestamp
   if (start?.entry) trace.entry = start.entry

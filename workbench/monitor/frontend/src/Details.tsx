@@ -75,9 +75,9 @@ export function CopyId({ id, label = '请求 ID' }: { id: string; label?: string
 
 export function StatePill({ trace }: { trace: Trace }) {
   return (
-    <span className={'pill ' + trace.state}>
+    <span className={'pill ' + (trace.pilot?.state ?? trace.state)}>
       <i />
-      {trace.status === 'routed' ? statusName(trace.status) : resultTitle(trace)}
+      {trace.status === 'routed' && !trace.pilot ? statusName(trace.status) : resultTitle(trace)}
     </span>
   )
 }
@@ -89,18 +89,20 @@ export function RequestOverview({ trace }: { trace: Trace }) {
         <dt>{trace.originalSummary ? '请求摘要' : '日志摘要'}</dt>
         <dd>{trace.originalSummary ?? trace.requestSummary ?? '未记录'}</dd>
       </div>
-      <div>
-        <dt>意图</dt>
-        <dd>{trace.intent ? intentName(trace.intent) : '未记录'}</dd>
-      </div>
-      <div>
-        <dt>候选角色</dt>
-        <dd>{roleList(trace.candidateRoles)}</dd>
-      </div>
-      <div>
-        <dt>实际调用</dt>
-        <dd>{roleList(trace.calledRoles)}</dd>
-      </div>
+      {!trace.pilot && <>
+        <div>
+          <dt>意图</dt>
+          <dd>{trace.intent ? intentName(trace.intent) : '未记录'}</dd>
+        </div>
+        <div>
+          <dt>候选角色</dt>
+          <dd>{roleList(trace.candidateRoles)}</dd>
+        </div>
+        <div>
+          <dt>实际调用</dt>
+          <dd>{roleList(trace.calledRoles)}</dd>
+        </div>
+      </>}
       {trace.toolCount > 0 && (
         <div>
           <dt>工具</dt>

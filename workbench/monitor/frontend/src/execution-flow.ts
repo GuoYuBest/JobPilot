@@ -297,7 +297,7 @@ export function executionFlow(
   })
   const calls = linkCalls(trace, task)
   const orderedSteps = [
-    ...steps.filter(s => s.kind === 'request' || s.kind === 'intent'),
+    ...steps.filter(s => s.kind === 'request'),
     ...(calls.length ? callStages(calls, trace, orderedAgents, task) : orderedAgents),
     ...steps.filter(s => (s.kind === 'agent' && !s.role) || s.kind === 'result'),
   ]
@@ -327,8 +327,11 @@ export function executionFlow(
   }
   const owners = new Map(calls.flatMap(c => c.activity?.tools.map(t => [t.id, 'call-' + c.id] as const) ?? []))
   const tools = trace.steps.filter(step => step.kind === 'tool').map(step => {
-    if (!calls.length) return task?.recent_call !== undefined && step.state === 'running'
-      ? { ...step, state: 'unknown' as const } : step
+    if (!calls.length) {
+      const parentId = step.parentId === 'intent' ? undefined : step.parentId
+      const state = task?.recent_call !== undefined && step.state === 'running' ? 'unknown' : step.state
+      return { ...step, parentId, state }
+    }
     const previous = step.parentId ?? (step.role ? 'agent-' + step.role : undefined)
     const parentId = owners.get(step.id) ?? (!step.agentCallId && previous && rank.has(previous)
       ? previous : undefined)

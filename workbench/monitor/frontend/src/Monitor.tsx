@@ -117,7 +117,6 @@ function RequestView({ trace, traces, workflow, task, connected, pin, children }
   const selected = flow.steps.find(s => s.id === active)
     ?? flow.current
     ?? flow.stages.find(s => s.calledAt || s.agentCallId)
-    ?? flow.stages.find(s => s.kind === 'intent')
     ?? flow.steps[0]
   const failure = trace.events.find(e => [
     'agent.plan.failed', 'request.tracking.failed', 'request.failed', 'request.blocked',
@@ -158,8 +157,8 @@ function RequestView({ trace, traces, workflow, task, connected, pin, children }
           modes={modes}
           change={(id, mode) => setModes((current) => ({ ...current, [id]: mode }))}
         />
-        <Details workflow={workflow} task={task} trace={view} step={selected} select={showStep}
-          seeLogs={() => showLogs({ ...allLogs, scope: selected.id })} />
+        {selected && <Details workflow={workflow} task={task} trace={view} step={selected} select={showStep}
+          seeLogs={() => showLogs({ ...allLogs, scope: selected.id })} />}
       </div>
       <section className="panel plan-details" aria-label={task ? '任务明细' : '计划摘要'}
         onFocus={pin} onPointerDown={pin}>

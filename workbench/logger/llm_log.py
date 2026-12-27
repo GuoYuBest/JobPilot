@@ -51,6 +51,36 @@ DESKTOP_FAILURES: dict[str, tuple[LiteralString, LiteralString]] = {
     "delivery": ("desktop.delivery.failed", "桌面 Codex 交付失败"),
 }
 
+PILOT_REQUEST_ID = re.compile(r"[0-9a-f]{32}")
+PILOT_STAGE_MESSAGES: dict[LiteralString, LiteralString] = {
+    "pilot.plan.requested": "总控 Agent 开始判断规划",
+    "pilot.plan.dispatched": "总控 Agent 同意委派项目经理",
+    "pilot.plan.clarify": "总控 Agent 需要澄清需求",
+    "pilot.plan.blocked": "总控 Agent 未批准规划委派",
+    "pilot.plan.failed": "总控 Agent 规划判断失败",
+    "pilot.plan.interrupted": "总控 Agent 规划判断中断",
+    "pilot.plan.unconfirmed": "总控 Agent 规划判断待核实",
+    "pilot.manager.ready": "已校验项目经理的需求分析与任务拆分",
+    "pilot.manager.clarify": "项目经理回执需要澄清需求",
+    "pilot.manager.blocked": "项目经理回执说明规划受阻",
+    "pilot.manager.failed": "项目经理运行失败",
+    "pilot.manager.interrupted": "项目经理运行中断",
+    "pilot.manager.unconfirmed": "项目经理回执未确认",
+    "pilot.manager.invalid": "项目经理回执校验失败",
+    "pilot.review.started": "总控 Agent 开始复核规划",
+    "pilot.review.completed": "总控 Agent 复核通过",
+    "pilot.review.clarify": "总控 Agent 复核后需要澄清需求",
+    "pilot.review.stopped": "总控 Agent 复核后停止交接",
+    "pilot.review.failed": "总控 Agent 规划复核失败",
+    "pilot.review.interrupted": "总控 Agent 规划复核中断",
+    "pilot.review.unconfirmed": "总控 Agent 规划复核待核实",
+    "pilot.codex.started": "原聊天的 Codex 已接手开发",
+    "pilot.codex.completed": "原聊天的 Codex 已完成开发和交付验证",
+    "pilot.codex.blocked": "原聊天的 Codex 开发受阻",
+    "pilot.codex.failed": "原聊天的 Codex 开发失败",
+    "pilot.codex.interrupted": "原聊天的 Codex 开发中断",
+}
+
 
 @dataclass(slots=True)
 class IncidentBuffer:
@@ -84,6 +114,7 @@ class _RequestTrace:
     request_id: str
     handler: _EventFile | None = None
     incidents: IncidentBuffer = field(default_factory=IncidentBuffer)
+    standalone_event: str | None = None
 
 
 def is_failure_event(event: str, level: str, status: object) -> bool:
@@ -362,7 +393,7 @@ class _EventFile(TimedRotatingFileHandler):
         event = record.__dict__.get("llm_event", {}).get("event", "")
         if trace and (
             event in ("request.started", "request.confirmed", "request.resumed")
-            or (trace.request_id == "-" and event.startswith("desktop."))
+            or event == trace.standalone_event
         ):
             trace.handler = self
         super().emit(record)
@@ -431,16 +462,39 @@ def configure_llm_logging(settings: DevelopmentLogSettings) -> None:
 def log_desktop_failure(kind: str) -> str:
     """确认无工作台请求的桌面事件写入文件，不为其创建分派编号。"""
     event, message = DESKTOP_FAILURES[kind]
-    trace = _RequestTrace("-")
+    _write_standalone_event("-", event, message, logging.ERROR)
+    return event
+
+
+def log_pilot_stage(event: LiteralString, *, request_id: str | None = None) -> None:
+    """仅写固定阶段事件，独立的宿主回执须确认写入原编号。"""
+    if not PILOT_REQUEST_ID.fullmatch(request_id if request_id is not None else get_request_id()):
+        raise ValueError("总控阶段事件需使用本轮规划编号")
+    message = PILOT_STAGE_MESSAGES[event]
+    if event.endswith((".failed", ".invalid")):
+        level = logging.ERROR
+    elif event.endswith((".interrupted", ".unconfirmed", ".blocked", ".stopped")):
+        level = logging.WARNING
+    else:
+        level = logging.INFO
+    if request_id is None:
+        log_event(event, message, level=level)
+    else:
+        _write_standalone_event(request_id, event, message, level)
+
+
+def _write_standalone_event(
+    request_id: str, event: LiteralString, message: LiteralString, level: int
+) -> None:
+    trace = _RequestTrace(request_id, standalone_event=event)
     token = _request.set(trace)
     try:
         with _lock:
-            log_event(event, message, level=logging.ERROR)
+            log_event(event, message, level=level)
             if trace.handler is None or trace.handler not in _logger.handlers:
-                raise RuntimeError("未确认桌面错误写入")
+                raise RuntimeError("未确认独立开发事件写入")
     finally:
         _request.reset(token)
-    return event
 
 
 def log_event(

@@ -419,12 +419,12 @@ def test_roles_expose_only_public_registry_fields(tmp_path: Path) -> None:
     pilot, manager = response.json()
     assert pilot == {
         "id": "pilot",
-        "name": "主 Agent（Pilot）",
+        "name": "总控 Agent",
         "description": ROLE_REGISTRY[Role.PILOT].description,
         "can_execute": False,
     }
     assert set(manager) == set(pilot)
-    assert manager["id"] == "pilot_manager" and manager["name"] == "Pilot 项目经理"
+    assert manager["id"] == "pilot_manager" and manager["name"] == "项目经理"
     assert manager["description"] and manager["can_execute"] is False
 
 

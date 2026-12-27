@@ -56,7 +56,7 @@ export function History({ traces, taskIds, taskStates, count, truncated, current
       (!status ||
         (status === 'errors'
           ? t.events.some((e) => ['ERROR', 'CRITICAL'].includes(e.level))
-          : (known?.state ?? t.state) === status))
+          : (known?.state ?? t.pilot?.state ?? t.state) === status))
     )
   })
   function clear() {
@@ -154,13 +154,14 @@ export function History({ traces, taskIds, taskStates, count, truncated, current
                 onClick={() => select(trace.id)}
                 title={[title(trace), trace.id, known?.label ?? resultTitle(trace), entryName(trace.entry)].join(' · ')}
               >
-                <StatusIcon state={known?.state ?? trace.state} label={known?.label} />
+                <StatusIcon state={known?.state ?? trace.pilot?.state ?? trace.state}
+                  label={known?.label ?? trace.pilot?.label} />
                 <strong>{title(trace)}</strong>
                 <time>{trace.startedAt.slice(11, 19)}</time>
                 <small>
                   {EntryIcon && <EntryIcon aria-label={entryName(trace.entry)} size={14} />}#
                   {trace.id.slice(0, 8)} <span>·</span>{' '}
-                  {known ? known.label : trace.status === 'waiting_confirmation' || trace.status === 'cancel_requested'
+                  {known ? known.label : trace.pilot || trace.status === 'waiting_confirmation' || trace.status === 'cancel_requested'
                     ? resultTitle(trace)
                     : duration(trace.elapsedMs)}
                 </small>
