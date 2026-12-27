@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Background,
   Handle,
@@ -63,7 +63,7 @@ export function StatusIcon({ state, label }: { state: State; label?: string }) {
   )
 }
 
-export function StepIcon({ step }: { step: Step }) {
+export function StepIcon({ step }: { step: Pick<Step, 'kind'> }) {
   const Icon = { request: Send, intent: Sparkles, agent: Bot, tool: Terminal, result: FileCheck2 }[step.kind]
   return (
     <span className={'step-icon ' + step.kind}>
@@ -105,6 +105,25 @@ function Stage({ data }: NodeProps<StageNode>) {
   )
 }
 
+function StageCardContent({ kind, state, title, order, caption, time, callLabel, statusLabel }: {
+  kind: Step['kind']; state: State; title: string; order: number; caption: string; time?: ReactNode
+  callLabel?: string; statusLabel?: string
+}) {
+  return <>
+    <span className="stage-top">
+      <StepIcon step={{ kind }} />
+      <span className="stage-time">{time}</span>
+      <StatusIcon state={state} label={statusLabel} />
+    </span>
+    <strong>
+      <span className="node-order">{String(order).padStart(2, '0')}</span>
+      <span>{title}</span>
+    </strong>
+    {callLabel && <span className="call-round">{callLabel}</span>}
+    <small><span>{caption}</span></small>
+  </>
+}
+
 function SingleStage({ step, caption, active, order, select }: StageNode['data']['steps'][number] & {
   order: number; select: Props['select']
 }) {
@@ -121,19 +140,9 @@ function SingleStage({ step, caption, active, order, select }: StageNode['data']
       title={description}
       aria-label={description}
     >
-      <span className="stage-top">
-        <StepIcon step={step} />
-        <span className="stage-time">{time}</span>
-        <StatusIcon state={step.state} label={step.call ? caption : undefined} />
-      </span>
-      <strong>
-        <span className="node-order">{String(order).padStart(2, '0')}</span>
-        <span>{step.call ? roleName(step.role) : stepTitle(step)}</span>
-      </strong>
-      {step.call && <span className="call-round">{step.call.label}</span>}
-      <small>
-        <span>{caption}</span>
-      </small>
+      <StageCardContent kind={step.kind} state={step.state} title={step.call ? roleName(step.role) : stepTitle(step)}
+        order={order} caption={caption} time={time} callLabel={step.call?.label}
+        statusLabel={step.call ? caption : undefined} />
     </button>
   )
 }
@@ -499,12 +508,17 @@ function Canvas({ groups, flow, positions, move, ...props }: Props & {
 
 type FlowProps = Omit<Props, 'selected'> & {
   selected?: Step; flow: ExecutionFlow; modes: GroupModes; change: (id: string, mode: Display) => void
+  showPilotLogs: (stage: PilotProgress['current']['key']) => void
 }
 
-const pilotStageIcons = { plan: Send, manager: Bot, review: FileCheck2, codex: Terminal }
+const pilotStageKinds = { plan: 'request', manager: 'agent', review: 'result', codex: 'tool' } as const
 
-function PilotFlow({ progress, timeline }: { progress: PilotProgress; timeline: boolean }) {
+function PilotFlow({ progress, timeline, showPilotLogs }: {
+  progress: PilotProgress; timeline: boolean; showPilotLogs: FlowProps['showPilotLogs']
+}) {
   const { state, label, current, stages } = progress
+  const [selected, select] = useState<PilotProgress['current']['key']>()
+  const active = stages.some(stage => stage.key === selected && stage.event) ? selected : current.key
   return (
     <div className={'pilot-flow' + (timeline ? ' timeline-heading' : '')}>
       <div className={`pilot-overview ${state}`} aria-label="总控进度">
@@ -517,28 +531,32 @@ function PilotFlow({ progress, timeline }: { progress: PilotProgress; timeline: 
           <span className={`pill ${state}`}><StatusIcon state={state} label={label} />{label}</span>
         </div>
       </div>
-      <ol className="pilot-stages" aria-label="执行阶段">
-        {stages.map(stage => {
-          const Icon = pilotStageIcons[stage.key]
-          return <li key={stage.key} className={`pilot-stage ${stage.key} ${stage.state}`}
-            aria-current={stage.key === current.key ? 'step' : undefined}>
-            <div className="pilot-stage-top">
-              <span className="step-icon"><Icon size={17} /></span>
-              {stage.event && <time dateTime={stage.event.timestamp}>{clockTime(stage.event.timestamp)}</time>}
-            </div>
-            <strong>{stage.name}</strong>
-            <div className="pilot-stage-status">
-              <StatusIcon state={stage.state} label={stage.label} />
-              <span>{stage.label}</span>
-            </div>
-          </li>
-        })}
-      </ol>
+      <div className="pilot-canvas">
+        <ol className="pilot-stages" aria-label="执行阶段">
+          {stages.map((stage, index) => {
+            const kind = pilotStageKinds[stage.key]
+            const isActive = stage.key === active
+            const className = `stage ${kind} ${stage.state}${isActive ? ' active' : ''}`
+            const timestamp = stage.event?.timestamp
+            const card = <StageCardContent kind={kind} state={stage.state} title={stage.name} order={index + 1}
+              caption={stage.label} statusLabel={stage.label} time={timestamp && <time dateTime={timestamp} title={clockTime(timestamp)}>
+                {clockTime(timestamp).slice(0, 8)}
+              </time>} />
+            return <li key={stage.key} className="pilot-stage" aria-current={stage.key === current.key ? 'step' : undefined}>
+              {stage.event ? <button type="button" className={className} aria-pressed={isActive}
+                aria-label={`${stage.name} · ${stage.label} · 查看阶段日志`} onClick={() => {
+                  select(stage.key)
+                  showPilotLogs(stage.key)
+                }}>{card}</button> : <div className={className}>{card}</div>}
+            </li>
+          })}
+        </ol>
+      </div>
     </div>
   )
 }
 
-export default function FlowPanel({ flow, modes, change, ...props }: FlowProps) {
+export default function FlowPanel({ flow, modes, change, showPilotLogs, ...props }: FlowProps) {
   const { trace, selected } = props
   const [positions, move] = useState<Positions>({})
   const groups = useMemo(() => groupTools(trace.steps), [trace])
@@ -598,7 +616,7 @@ export default function FlowPanel({ flow, modes, change, ...props }: FlowProps) 
           </button>
         </div>
       </div>
-      {trace.pilot && <PilotFlow progress={trace.pilot} timeline={timeline} />}
+      {trace.pilot && <PilotFlow progress={trace.pilot} timeline={timeline} showPilotLogs={showPilotLogs} />}
       {timeline ? (
         <div className="timeline">
           {!rowProps && <p className="notice">未见可展示的调用，详情可在事件日志中核对。</p>}

@@ -60,13 +60,13 @@
 }
 .pilot-flow {
   flex: 1;
-  padding: 22px;
-  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   background: var(--canvas);
 }
 .pilot-flow.timeline-heading {
   flex: none;
-  padding-bottom: 12px;
 }
 .pilot-overview {
   display: flex;
@@ -75,6 +75,7 @@
   gap: 12px 20px;
   flex-wrap: wrap;
   min-height: 54px;
+  margin: 16px 18px 0;
   padding: 10px 14px;
   border: 1px solid var(--border);
   border-inline-start: 3px solid var(--primary);
@@ -82,9 +83,7 @@
   background: var(--card);
 }
 .pilot-overview-title,
-.pilot-overview-status,
-.pilot-stage-top,
-.pilot-stage-status {
+.pilot-overview-status {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -94,29 +93,45 @@
   color: var(--sub);
   font-size: 12px;
 }
+.pilot-canvas {
+  --pilot-stage-gap: 60px;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: safe center;
+  min-height: 0;
+  overflow: auto;
+  padding: 24px 22px;
+  background-image: radial-gradient(circle, var(--dot) 0.55px, transparent 0.65px);
+  background-size: 16px 16px;
+}
 .pilot-stages {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(124px, 1fr));
-  gap: 20px;
-  margin: 24px 0 0;
+  display: flex;
+  width: max-content;
+  gap: var(--pilot-stage-gap);
+  margin: 0 auto;
   padding: 0;
   list-style: none;
 }
-.pilot-stages:has(.pilot-stage.codex) {
-  grid-template-columns: repeat(4, minmax(124px, 1fr));
-}
 .pilot-stage {
   position: relative;
-  display: grid;
-  align-content: start;
-  gap: 9px;
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--card);
+  width: 176px;
+  height: 140px;
 }
-.pilot-stage[aria-current='step'] {
-  border-color: var(--tone);
+.pilot-stage .stage {
+  cursor: default;
+  padding: 12px 13px;
+  gap: 5px;
+}
+.pilot-stage button.stage {
+  cursor: pointer;
+}
+.pilot-stage .stage-top .step-icon {
+  width: 36px;
+  height: 36px;
+}
+.pilot-stage .stage strong {
+  font-size: 16px;
 }
 .pilot-stage + .pilot-stage::before,
 .pilot-stage + .pilot-stage::after {
@@ -125,28 +140,17 @@
   top: 50%;
 }
 .pilot-stage + .pilot-stage::before {
-  right: 100%;
-  width: 21px;
-  border-top: 1px solid var(--muted);
+  right: calc(100% + 8px);
+  width: calc(var(--pilot-stage-gap) - 10px);
+  border-top: 2px solid var(--edge);
+  transform: translateY(-50%);
 }
 .pilot-stage + .pilot-stage::after {
-  right: calc(100% + 1px);
-  width: 6px;
-  height: 6px;
-  border: solid var(--muted);
-  border-width: 1px 1px 0 0;
-  transform: translateY(-50%) rotate(45deg);
-}
-.pilot-stage-top {
-  justify-content: space-between;
-}
-.pilot-stage time,
-.pilot-stage-status {
-  color: var(--sub);
-  font-size: 12px;
-}
-.pilot-stage-status {
-  align-items: start;
+  right: calc(100% + 2px);
+  border: 7px solid transparent;
+  border-right: 0;
+  border-left-color: var(--edge);
+  transform: translateY(-50%);
 }
 .node-evidence {
   display: contents;

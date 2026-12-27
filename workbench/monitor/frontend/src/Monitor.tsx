@@ -154,6 +154,7 @@ function RequestView({ trace, traces, workflow, task, connected, pin, children }
           trace={view}
           selected={selected}
           select={select}
+          showPilotLogs={(stage) => setFilters({ ...allLogs, query: `pilot.${stage}.` })}
           modes={modes}
           change={(id, mode) => setModes((current) => ({ ...current, [id]: mode }))}
         />

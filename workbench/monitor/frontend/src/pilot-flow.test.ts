@@ -118,16 +118,32 @@ test('停止复核时总控保留已观察到的项目经理问题，直连失�
 test('监测页在流程图和时间线展示同一项目经理阶段，整单状态和历史同步', async t => {
   t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
   const { page, pushEvents, fire } = await mountMonitor(t, id)
-  await pushEvents([start, event('intent.matched', { role: 'frontend_developer' }),
-    event('agent.started', { role: 'pilot' }), finishCall, dispatched, ready, reviewed])
   const stages = () => page.all('ol').find(item => item.attributes.get('aria-label') === '执行阶段')!
   const status = () => page.all('div').find(item => item.attributes.get('aria-label') === '总控进度')!
   const flow = () => page.all('section').find(item => item.attributes.get('class')?.includes('flow-panel'))!
   const history = () => page.one('aside').all('button').find(item => item.attributes.get('aria-current') === 'true')!
   const badge = () => page.all('span').find(node => node.textContent === '规划已复核' &&
     node.attributes.get('class') === 'pill unknown')
-  assert.deepEqual(stages().all('strong').map(item => item.textContent), ['接收与分派', '项目经理', '规划复核'])
+  await pushEvents([start, finishCall])
+  assert.equal(stages().all('button').length, 0)
+  assert.equal(stages().all('time').length, 0)
+  assert.match(stages().textContent, /未见项目经理回执/)
+  await pushEvents([start, event('intent.matched', { role: 'frontend_developer' }),
+    event('agent.started', { role: 'pilot' }), finishCall, dispatched, ready, reviewed])
+  await fire(page.one('button', '流程图'))
+  assert.deepEqual(stages().all('strong').map(item => item.textContent), ['01接收与分派', '02项目经理', '03规划复核'])
   assert.match(stages().textContent, /项目经理需求分析和任务拆分已确认/)
+  const manager = () => stages().all('button')[1]
+  assert.match(manager().attributes.get('class') ?? '', /^stage agent success$/)
+  assert.equal(manager().one('time').textContent, ready.timestamp.slice(11, 19))
+  assert.match(manager().all('span').find(node => node.attributes.get('class')?.includes('status-icon'))
+    ?.attributes.get('class') ?? '', /status-icon success/)
+  await fire(manager())
+  assert.equal(manager().attributes.get('aria-pressed'), 'true')
+  assert.match(manager().attributes.get('class') ?? '', /\bactive\b/)
+  const logs = page.all('section').find(node => node.attributes.get('id') === 'events')!
+  assert.match(logs.one('table').textContent, /pilot\.manager\.ready/)
+  assert.doesNotMatch(logs.one('table').textContent, /pilot\.review\.completed/)
   assert.match(status().textContent, /总控 Agent规划复核规划已复核/)
   assert.match(history().textContent, /规划已复核/)
   assert.ok(badge())
