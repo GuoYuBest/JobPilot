@@ -512,6 +512,7 @@ type FlowProps = Omit<Props, 'selected'> & {
 }
 
 const pilotStageKinds = { plan: 'request', manager: 'agent', review: 'result', codex: 'tool' } as const
+const managerReceipts = ['pilot.manager.ready', 'pilot.manager.clarify', 'pilot.manager.blocked']
 
 function PilotFlow({ progress, timeline, showPilotLogs }: {
   progress: PilotProgress; timeline: boolean; showPilotLogs: FlowProps['showPilotLogs']
@@ -519,6 +520,16 @@ function PilotFlow({ progress, timeline, showPilotLogs }: {
   const { state, label, current, stages } = progress
   const [selected, select] = useState<PilotProgress['current']['key']>()
   const active = stages.some(stage => stage.key === selected && stage.event) ? selected : current.key
+  const review = stages.find(stage => stage.key === 'review')
+  const reviewStatus = review?.event && (
+    <button type="button" className={`pill ${review.state}`} aria-pressed={selected === 'review'}
+      aria-label={`规划复核 · ${review.label} · 查看阶段日志`} onClick={() => {
+        select('review')
+        showPilotLogs('review')
+      }}>
+      <StatusIcon state={review.state} label={review.label} />{review.label}
+    </button>
+  )
   return (
     <div className={'pilot-flow' + (timeline ? ' timeline-heading' : '')}>
       <div className={`pilot-overview ${state}`} aria-label="总控进度">
@@ -528,21 +539,30 @@ function PilotFlow({ progress, timeline, showPilotLogs }: {
         </div>
         <div className="pilot-overview-status" aria-live="polite">
           <span>{current.name}</span>
-          <span className={`pill ${state}`}><StatusIcon state={state} label={label} />{label}</span>
+          {current.key === 'review' ? reviewStatus : (
+            <>
+              <span className={`pill ${state}`}><StatusIcon state={state} label={label} />{label}</span>
+              {reviewStatus}
+            </>
+          )}
         </div>
       </div>
       <div className="pilot-canvas">
         <ol className="pilot-stages" aria-label="执行阶段">
-          {stages.map((stage, index) => {
+          {stages.filter(stage => stage.key !== 'review').map((stage, index) => {
             const kind = pilotStageKinds[stage.key]
             const isActive = stage.key === active
             const className = `stage ${kind} ${stage.state}${isActive ? ' active' : ''}`
             const timestamp = stage.event?.timestamp
+            const returned = stage.key === 'manager' && managerReceipts.includes(stage.event?.event ?? '')
             const card = <StageCardContent kind={kind} state={stage.state} title={stage.name} order={index + 1}
               caption={stage.label} statusLabel={stage.label} time={timestamp && <time dateTime={timestamp} title={clockTime(timestamp)}>
                 {clockTime(timestamp).slice(0, 8)}
               </time>} />
-            return <li key={stage.key} className="pilot-stage" aria-current={stage.key === current.key ? 'step' : undefined}>
+            return <li key={stage.key} className={`pilot-stage pilot-stage-${stage.key}`}
+              aria-current={stage.key === current.key ? 'step' : undefined}>
+              {returned && <span className="pilot-connector up" aria-hidden="true" />}
+              {stage.key === 'codex' && <span className="pilot-connector down" aria-hidden="true" />}
               {stage.event ? <button type="button" className={className} aria-pressed={isActive}
                 aria-label={`${stage.name} · ${stage.label} · 查看阶段日志`} onClick={() => {
                   select(stage.key)

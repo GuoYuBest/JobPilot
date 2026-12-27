@@ -60,9 +60,12 @@
 }
 .pilot-flow {
   flex: 1;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: minmax(min-content, 1fr);
+  grid-template-rows: auto minmax(216px, 1fr);
+  min-width: 0;
   min-height: 0;
+  overflow: auto;
   background: var(--canvas);
 }
 .pilot-flow.timeline-heading {
@@ -93,15 +96,13 @@
   color: var(--sub);
   font-size: 12px;
 }
+.pilot-overview-status button {
+  cursor: pointer;
+}
 .pilot-canvas {
   --pilot-stage-gap: 60px;
-  flex: 1;
   display: flex;
-  flex-direction: column;
-  justify-content: safe center;
-  min-height: 0;
-  overflow: auto;
-  padding: 24px 22px;
+  padding-inline: 18px;
   background-image: radial-gradient(circle, var(--dot) 0.55px, transparent 0.65px);
   background-size: 16px 16px;
 }
@@ -115,10 +116,12 @@
 }
 .pilot-stage {
   position: relative;
+  display: grid;
+  grid-template-rows: minmax(38px, 1fr) 140px minmax(38px, 1fr);
   width: 176px;
-  height: 140px;
 }
 .pilot-stage .stage {
+  grid-row: 2;
   cursor: default;
   padding: 12px 13px;
   gap: 5px;
@@ -133,24 +136,48 @@
 .pilot-stage .stage strong {
   font-size: 16px;
 }
-.pilot-stage + .pilot-stage::before,
-.pilot-stage + .pilot-stage::after {
+.pilot-stage-manager::before,
+.pilot-stage-manager::after {
   position: absolute;
   content: '';
   top: 50%;
 }
-.pilot-stage + .pilot-stage::before {
+.pilot-stage-manager::before {
   right: calc(100% + 8px);
   width: calc(var(--pilot-stage-gap) - 10px);
   border-top: 2px solid var(--edge);
   transform: translateY(-50%);
 }
-.pilot-stage + .pilot-stage::after {
+.pilot-stage-manager::after {
   right: calc(100% + 2px);
   border: 7px solid transparent;
   border-right: 0;
   border-left-color: var(--edge);
   transform: translateY(-50%);
+}
+.pilot-connector {
+  position: relative;
+  grid-row: 1;
+  justify-self: center;
+  width: 2px;
+  background: var(--edge);
+}
+.pilot-connector::after {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  content: '';
+  border: 6px solid transparent;
+}
+.pilot-connector.up::after {
+  top: 0;
+  border-top: 0;
+  border-bottom-color: var(--edge);
+}
+.pilot-connector.down::after {
+  bottom: 0;
+  border-bottom: 0;
+  border-top-color: var(--edge);
 }
 .node-evidence {
   display: contents;

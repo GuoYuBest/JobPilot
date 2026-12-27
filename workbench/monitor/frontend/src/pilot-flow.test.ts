@@ -124,14 +124,21 @@ test('监测页在流程图和时间线展示同一项目经理阶段，整单�
   const history = () => page.one('aside').all('button').find(item => item.attributes.get('aria-current') === 'true')!
   const badge = () => page.all('span').find(node => node.textContent === '规划已复核' &&
     node.attributes.get('class') === 'pill unknown')
-  await pushEvents([start, finishCall])
+  const links = () => stages().all('span')
+    .map(node => node.attributes.get('class'))
+    .filter(className => className?.startsWith('pilot-connector'))
+  const labels = () => stages().all('strong').map(item => item.textContent)
+  await pushEvents([start, finishCall, { ...ready, request_id: other }, { ...accepted, request_id: other }])
   assert.equal(stages().all('button').length, 0)
   assert.equal(stages().all('time').length, 0)
   assert.match(stages().textContent, /未见项目经理回执/)
+  assert.deepEqual(links(), [])
+  assert.deepEqual(labels(), ['01接收与分派', '02项目经理'])
   await pushEvents([start, event('intent.matched', { role: 'frontend_developer' }),
     event('agent.started', { role: 'pilot' }), finishCall, dispatched, ready, reviewed])
   await fire(page.one('button', '流程图'))
-  assert.deepEqual(stages().all('strong').map(item => item.textContent), ['01接收与分派', '02项目经理', '03规划复核'])
+  assert.deepEqual(labels(), ['01接收与分派', '02项目经理'])
+  assert.deepEqual(links(), ['pilot-connector up'])
   assert.match(stages().textContent, /项目经理需求分析和任务拆分已确认/)
   const manager = () => stages().all('button')[1]
   assert.match(manager().attributes.get('class') ?? '', /^stage agent success$/)
@@ -145,14 +152,38 @@ test('监测页在流程图和时间线展示同一项目经理阶段，整单�
   assert.match(logs.one('table').textContent, /pilot\.manager\.ready/)
   assert.doesNotMatch(logs.one('table').textContent, /pilot\.review\.completed/)
   assert.match(status().textContent, /总控 Agent规划复核规划已复核/)
+  assert.equal(status().textContent.match(/规划已复核/g)?.length, 1)
+  await fire(status().one('button', '规划已复核'))
+  assert.match(logs.one('table').textContent, /pilot\.review\.completed/)
+  assert.doesNotMatch(logs.one('table').textContent, /pilot\.manager\.ready/)
   assert.match(history().textContent, /规划已复核/)
   assert.ok(badge())
   assert.doesNotMatch(flow().textContent, /意图识别/)
   await fire(page.one('button', '时间线'))
   assert.match(stages().textContent, /项目经理需求分析和任务拆分已确认/)
+  assert.deepEqual(labels(), ['01接收与分派', '02项目经理'])
+  assert.deepEqual(links(), ['pilot-connector up'])
   assert.doesNotMatch(flow().textContent, /意图识别/)
   await pushEvents([accepted, event('pilot.codex.interrupted')], true)
   assert.match(status().textContent, /Codex 开发中断/)
+  assert.match(status().textContent, /规划已复核/)
+  assert.deepEqual(labels(), ['01接收与分派', '02项目经理', '03Codex 直连'])
+  assert.deepEqual(links(), ['pilot-connector up', 'pilot-connector down'])
   assert.match(stages().textContent, /Codex 直连Codex 开发中断/)
   assert.match(history().textContent, /Codex 开发中断/)
+})
+
+test('总控只为有效项目经理回执显示回交连线，并保留停止复核的日志入口', async t => {
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  const { page, pushEvents, fire } = await mountMonitor(t, id)
+  const status = () => page.all('div').find(item => item.attributes.get('aria-label') === '总控进度')!
+  const stages = () => page.all('ol').find(item => item.attributes.get('aria-label') === '执行阶段')!
+  for (const [outcome, returned] of [['invalid', false], ['unconfirmed', false], ['blocked', true]] as const) {
+    await pushEvents([start, dispatched, event(`pilot.manager.${outcome}`), event('pilot.review.stopped')])
+    assert.equal(stages().all('span').some(node => node.attributes.get('class') === 'pilot-connector up'), returned)
+    assert.equal(stages().all('li').length, 2)
+    await fire(status().one('button', '复核已停止'))
+    const logs = page.all('section').find(node => node.attributes.get('id') === 'events')!
+    assert.match(logs.one('table').textContent, /pilot\.review\.stopped/)
+  }
 })
