@@ -395,7 +395,10 @@ def test_pilot_uses_only_the_readonly_codex_role(cli: Mock, tmp_path: Path) -> N
     assert driver.call_args.kwargs["native_role"] is True
     assert driver.call_args.kwargs["standard_tools"] is False
     assert driver.call_args.kwargs["events"].role is Role.PILOT
-    assert task_id in driver.call_args.kwargs["prompt"].decode()
+    prompt = driver.call_args.kwargs["prompt"].decode()
+    markdown = Path(__file__).parents[1] / "workbench/agents/prompts/pilot.md"
+    assert markdown.read_text(encoding="utf-8").removesuffix("\n") in prompt
+    assert task_id in prompt
     assert not (tmp_path / "tasks.db").exists()
 
 

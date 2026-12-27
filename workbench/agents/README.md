@@ -14,13 +14,13 @@
 
 ## Pilot 项目经理
 
-[pilot-manager.toml](pilot-manager.toml) 保存原生子 Agent 的提示词和能力限制。[PilotManagerReport](pilot_manager.py) 校验其规划回执。[项目级 Codex 配置](../../.codex/config.toml) 将角色名 `pilot_manager` 注册到这份定义。
+[项目经理提示词](prompts/pilot-manager.md)由[同步命令](prompts/README.md#维护方式)写入 [pilot-manager.toml](pilot-manager.toml)。该配置还保存原生角色的能力限制。[PilotManagerReport](pilot_manager.py) 校验规划回执。[项目级 Codex 配置](../../.codex/config.toml) 将角色名 `pilot_manager` 注册到这份定义。
 
 范围明确、已获本轮修改授权的新开发任务先经过下列规划流程。使用 `Pilot 规划 ` 时，宿主只汇报规划和缺口。
 
 1. 生成新的 `uuid4().hex` 作为任务编号。只有 [`begin_pilot_planning(text, task_id=task_id)`](../workflow/entry.py) 返回同一编号且动作是 `plan`，才继续委派。
 2. 核对原生调用环境具有实际只读权限且无对外操作工具，并确认能按名选择 `pilot_manager`。符合条件时只启动这一名子 Agent，记录角色和调用编号，提供原任务编号、目标、范围和必要的已核实资料。子 Agent 继承父会话权限，角色配置另关闭 Shell、应用、插件、记忆和权限请求工具。
-3. 项目经理提交前核对用户要求的覆盖、步骤依赖和可验证的验收条件，用现有资料修正可解决的缺口，自检通过后返回 `ready`。仍需要用户澄清时返回 `clarify`，缺少关键前置条件时返回 `blocked`。`summary` 对应需求说明，`steps` 对应按依赖排列的开发任务，`acceptance` 对应验收条件和验证方式。
+3. 项目经理先理解本轮请求，区分讨论、索要方案和明确要求执行，提取目标、交付物和限制，并保留用户对同一任务的最新修订。提交前核对用户要求的覆盖、步骤依赖和可验证的验收条件，用现有资料修正可解决的缺口，自检通过后返回 `ready`。会改变交付且需用户决定的歧义返回 `clarify`，缺少关键前置条件时返回 `blocked`。`summary` 说明意图及需求，`steps` 按依赖排列任务，`acceptance` 给出验收条件和验证方式。
 4. 宿主确认回执来自本轮原生调用，将首个 Pilot 决策对象和原生子 Agent 最终 JSON 原文交给 `review_pilot_manager(text, dispatch=dispatch, report=report)`。总控 Agent 做最终复核，仅对同编号的有效回执返回适用的 `finish`、`clarify` 或 `stop`。
 5. 对项目经理 `ready` 且 Pilot `finish` 的结果，桌面主 Codex 在原聊天接手。它对照用户原话核实需求文档、拆分、当前实现和验证点，并核对本轮明确的开发授权，然后按[直接开发流程](../../.agents/README.md)实施、独立测试和只读审查。若本轮仅获准规划、范围发生变化或有阻断缺口，则先汇报，等待所需澄清或授权。
 
