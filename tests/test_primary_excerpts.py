@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from workbench.agents import ROUTABLE_ROLES, Role
+from workbench.agents import LEGACY_ROLES, Role
 from workbench.context import role_evidence
 from workbench.context.source_context import build_source_context, render_role_evidence
 from workbench.retrieval.code_index import Symbol, parse_symbols
@@ -110,7 +110,7 @@ def test_spare_room_completes_fields_without_hiding_other_primary_or_gaps() -> N
     assert "PRIVATE" not in masked and "net: int" not in masked and "def save()" in masked
 
 
-@pytest.mark.parametrize("role", ROUTABLE_ROLES)
+@pytest.mark.parametrize("role", LEGACY_ROLES)
 @pytest.mark.parametrize("limit", [600, 3000])
 def test_each_primary_has_numbered_source(tmp_path: Path, role: Role, limit: int) -> None:
     source = SourceEvidence(excerpts=(*_PRIMARY, _HIDDEN))

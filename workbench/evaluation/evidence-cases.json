@@ -201,19 +201,19 @@
   },
   {
     "id": "C07",
-    "task": "在 workbench/agents/role_agents.py 中，定位 invoke_role 角色调用入口，并选择同一项目经理切换阶段后讨论指令不泄漏的回归用例。",
+    "task": "在 workbench/agents/role_agents.py 中，定位 invoke_role 角色调用入口，并选择验证试用输入的原文保留及仅在工作台压缩 JSON 交接的回归用例。",
     "role": "testing",
     "primary": "workbench/agents/role_agents.py:invoke_role",
-    "anchor": "assert system.content.endswith(expected)",
-    "related": "tests/test_role_agents.py:test_same_manager_agent_switches_phases_without_leaking_into_discussion"
+    "anchor": "assert json.loads(payload) == material",
+    "related": "tests/test_role_agents.py:test_role_material_preserves_text_and_only_compacts_workbench_json"
   },
   {
     "id": "C08",
-    "task": "在 workbench/workflow/task_store.py 中，定位只读任务快照且不创建数据库的函数，审查取消检查在命令已开始 in_flight 时如何调用它。",
+    "task": "在 workbench/workflow/task_store.py 中，定位只读任务快照且不创建数据库的函数，审查监测台历史任务详情如何调用它。",
     "role": "review",
     "primary": "workbench/workflow/task_store.py:read_task_snapshot",
     "anchor": "task = read_task_snapshot(request_id)",
-    "related": "workbench/workflow/task_store.py:check_cancellation"
+    "related": "workbench/monitor/backend/task_api.py:_load_task"
   },
   {
     "id": "C09",
@@ -241,11 +241,11 @@
   },
   {
     "id": "C12",
-    "task": "在 workbench/logger/event_labels.py 中，定位校验日志 model_source 和模型名称组合的函数，复核覆盖写入与读取双方校验的公开回归用例。",
+    "task": "在 workbench/logger/event_labels.py 中，定位校验日志 model_source 和模型名称组合的函数，复核读取模型对照归档时怎样验证 Codex 模型名称。",
     "role": "review",
     "primary": "workbench/logger/event_labels.py:is_model_label",
-    "anchor": "display = MonitorEvent.model_validate_json(raw)",
-    "related": "tests/test_llm_logger.py:test_model_labels_are_verified_on_write_and_read"
+    "anchor": "is_model_label(\"codex.requested\", meta.codex, \"configured\")",
+    "related": "workbench/monitor/backend/compare_report.py:read_comparison"
   },
   {
     "id": "D01",
@@ -291,10 +291,10 @@
   },
   {
     "id": "D07",
-    "task": "在 workbench/agents/role_agents.py 中，定位构建 LangChain 角色实例的工厂函数，找到动态提示 middleware 的注册点。",
+    "task": "在 workbench/agents/role_agents.py 中，定位构建 LangChain 角色实例的工厂函数，找到组装系统消息并调用模型的位置。",
     "role": "development",
     "primary": "workbench/agents/role_agents.py:_create_role_agent",
-    "anchor": "middleware=[build_prompt]"
+    "anchor": "model.invoke([system, *messages])"
   },
   {
     "id": "D08",

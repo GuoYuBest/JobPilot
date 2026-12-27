@@ -9,7 +9,7 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from backend.config import get_development_settings
-from workbench.agents import ROUTABLE_ROLES
+from workbench.agents import LEGACY_ROLES
 from workbench.knowledge.trial import Observation, RagAssist, Trial, describe, knowledge_version
 from workbench.logger import AgentCallId
 from workbench.logger.retrieval_metrics import Decision, SkipReason, Stage
@@ -362,7 +362,7 @@ class TrialMetrics(_Record):
         if self.evidence_denials is not None and (
             not exclusive
             or not self.request_id
-            or not self.evidence_denials.keys() <= {role.value for role in ROUTABLE_ROLES}
+            or not self.evidence_denials.keys() <= {role.value for role in LEGACY_ROLES}
             or any(
                 not counts or not counts.keys() <= DENIALS
                 for counts in self.evidence_denials.values()
@@ -374,7 +374,7 @@ class TrialMetrics(_Record):
             or self.conditions.mode == "resume"
             or not self.conditions.standard_tools
             or not self.request_id
-            or not self.read_requests.keys() <= {role.value for role in ROUTABLE_ROLES}
+            or not self.read_requests.keys() <= {role.value for role in LEGACY_ROLES}
         ):
             raise ValueError("搜读统计缺少对应的工作台作答")
         if self.source_coverage is not None:
@@ -385,7 +385,7 @@ class TrialMetrics(_Record):
                 or self.conditions.policy != "runtime"
                 or self.conditions.mode not in ("standard", "gemma_only")
                 or not self.conditions.standard_tools
-                or not self.source_coverage.keys() <= {role.value for role in ROUTABLE_ROLES}
+                or not self.source_coverage.keys() <= {role.value for role in LEGACY_ROLES}
             ):
                 raise ValueError("首轮源码统计缺少对应的实际策略作答")
             for role, counts in self.source_coverage.items():

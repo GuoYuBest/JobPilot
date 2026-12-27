@@ -7,7 +7,6 @@ from dispatch_cases import make_dispatch
 from pydantic import ValidationError
 
 from workbench.agents import Role
-from workbench.agents.prompts.project_manager import REQUIREMENT_RULES
 from workbench.agents.role_agents import _evidence_fields, _location_items
 from workbench.workflow.intent import RequirementDocument, TaskBreakdown
 from workbench.workflow.intent.execution_report import DevelopmentHandoff, ExecutionReport
@@ -16,6 +15,7 @@ from workbench.workflow.intent.handoff import (
     _add_locations,
     _execution_document,
 )
+from workbench.workflow.intent.legacy_plan_rules import REQUIREMENT_RULES
 from workbench.workflow.intent.role_inputs import IndependentTestInput, ReviewInput, prepare_input
 from workbench.workflow.intent.task_state import TaskState
 from workbench.workflow.intent.work_plan import (

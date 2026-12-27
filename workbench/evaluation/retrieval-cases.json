@@ -220,23 +220,23 @@
   },
   {
     "id": "R05",
-    "question": "定位 delivery_gap，核查开发任务的交付校验调用方，以及验证只能确认一次的测试。",
+    "question": "定位 read_task_snapshot，核查监测台历史任务详情的调用方，以及验证读取不初始化存储的测试。",
     "expected": [
-      "workbench/workflow/delivery.py:delivery_gap"
+      "workbench/workflow/task_store.py:read_task_snapshot"
     ],
-    "reason": "任务验证交付缺口，测试覆盖回执、提交和重复确认。",
-    "caller": "workbench/workflow/task_store.py:DevelopmentTask.validate_delivery",
-    "test": "tests/test_development.py:test_delivery_requires_complete_receipts_current_commit_and_one_confirmation"
+    "reason": "监测台加载历史任务快照，测试确认只读路径不主动创建存储。",
+    "caller": "workbench/monitor/backend/task_api.py:_load_task",
+    "test": "tests/test_task_store.py:test_read_snapshot_never_initializes_storage"
   },
   {
     "id": "R06",
-    "question": "查找 invoke_role、意图路由的角色分派调用方和防止项目经理跨阶段泄漏的测试。",
+    "question": "查找 invoke_role、Pilot 请求调用方与角色交接材料保持原文的用例。",
     "expected": [
       "workbench/agents/role_agents.py:invoke_role"
     ],
-    "reason": "分派时调用角色，同一项目经理实例切换阶段应隔离资料。",
-    "caller": "workbench/workflow/intent/role_dispatch.py:RoleDispatch._invoke",
-    "test": "tests/test_role_agents.py:test_same_manager_agent_switches_phases_without_leaking_into_discussion"
+    "reason": "Pilot 复用角色调用入口，交接测试核对材料字段和原文。",
+    "caller": "workbench/workflow/entry.py:_invoke_pilot",
+    "test": "tests/test_role_agents.py:test_role_material_preserves_text_and_only_compacts_workbench_json"
   },
   {
     "id": "N01",

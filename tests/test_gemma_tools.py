@@ -29,14 +29,20 @@ def test_catalog_never_expands_role_permissions(
         test_targets=("tests/test_example.py",) if can_verify else (),
         guard=Mock(),
     )
-    expected = _READ if role == Role.PROJECT_MANAGER else _READ | _DIFF
+    if role is Role.PILOT:
+        expected: set[str] = set()
+    elif role is Role.PROJECT_MANAGER:
+        expected = _READ
+    else:
+        expected = _READ | _DIFF
     if can_verify and role is Role.TEST_ENGINEER:
         expected = expected | {"run_tests"}
     assert set(tools.names) == expected
-    assert "read_batch(items)" in tools.catalog and "inspect_code(query,items," in tools.catalog
+    assert ("read_batch(items)" in tools.catalog) is bool(expected)
+    assert ("inspect_code(query,items," in tools.catalog) is bool(expected)
     assert "verify_python" not in tools.catalog
     with patch.object(agent_tools, "call_tool") as invoke:
-        for name in (_VERIFY | _DIFF | {"shell", "file_change", "role_action"}) - expected:
+        for name in (_READ | _VERIFY | _DIFF | {"shell", "file_change", "role_action"}) - expected:
             with pytest.raises(ValueError, match="未授权"):
                 tools.invoke(name, {})
     invoke.assert_not_called()

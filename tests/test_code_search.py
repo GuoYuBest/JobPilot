@@ -433,10 +433,10 @@ def test_no_stale_hint_after_link_or_index_failure(workspace: Path) -> None:
         assert "private" not in str(event.mock_calls) and _PATH not in str(event.mock_calls)
 
 
-def test_prompt_coordinates_only_in_workbench(workspace: Path) -> None:
+def test_pilot_prompt_ignores_the_retired_workflow_coordinates(workspace: Path) -> None:
     observer = BaseCallbackHandler()
     model = FakeListChatModel(responses=["完成"], callbacks=[observer])
-    agent = role_agents._create_role_agent(Role.PROJECT_MANAGER, model)
+    agent = role_agents._create_role_agent(Role.PILOT, model)
     with (
         patch.object(observer, "on_chat_model_start") as started,
         retrieval_session(_QUERY, "static"),
@@ -449,16 +449,13 @@ def test_prompt_coordinates_only_in_workbench(workspace: Path) -> None:
                 material=None,
                 context=ProjectContext(root=workspace, workbench=active),
                 request_id="a" * 32,
-                phase="document",
+                phase=None,
                 execution_role=None,
             )
             [[system, *_]] = started.call_args.args[1]
-            assert ("Invoice.amount L2-3" in system.content) is active
+            assert "Invoice.amount L2-3" not in system.content
             assert "private-source" not in system.content
-            assert (
-                "静态定位"
-                not in system.content[: system.additional_kwargs[role_agents.PROJECT_PREFIX_CHARS]]
-            )
+            assert "静态定位" not in system.content
 
 
 def test_follow_up_uses_current_selection_and_keeps_changed_line_until_review(

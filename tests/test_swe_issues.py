@@ -3,7 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 from test_capture_feedback import completed_state as completed_state
@@ -146,12 +146,11 @@ def test_metrics_archive_and_legacy_read_only(
     assert not issue_store.issue_path().exists()
 
 
-def test_automatic_pending_grade_and_manual_replay(
+def test_historical_pending_grade_and_manual_replay(
     folder: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    with patch.object(swe_eval, "attempt", side_effect=lambda *a, **kw: _write(folder)) as attempt:
-        _run(folder)
-    attempt.assert_called_once()
+    _write(folder)
+    _cli("sync", folder.name)
     [(record, decision)] = issue_store.list_cases()
     assert decision == "pending" and record.result == "pending"
     assert any(
@@ -182,36 +181,34 @@ def test_automatic_pending_grade_and_manual_replay(
     attempt.assert_not_called()
 
 
-def test_failure_after_receipt_cannot_hide_original_error(folder: Path) -> None:
-    def fail(*args: object, **kwargs: object) -> None:
-        _write(folder)
-        raise RuntimeError("original")
-
+def test_platform_run_cannot_reuse_existing_receipt(folder: Path) -> None:
+    _write(folder)
+    receipt = folder / f"{_TASK.id}-platform/receipt.json"
+    before = receipt.read_bytes()
     with (
-        patch.object(swe_eval, "attempt", side_effect=fail),
-        pytest.raises(RuntimeError, match="original"),
-    ):
-        _run(folder)
-    assert len(issue_store.list_cases()) == 1
-    with (
-        patch.object(swe_eval, "attempt", side_effect=FileExistsError),
+        patch.object(swe_eval, "attempt") as attempt,
         patch.object(swe_eval, "collect_issues") as collect,
-        pytest.raises(FileExistsError),
+        pytest.raises(SystemExit) as rejected,
     ):
         _run(folder)
+    assert rejected.value.code == 2
+    attempt.assert_not_called()
     collect.assert_not_called()
+    assert receipt.read_bytes() == before and not issue_store.issue_path().exists()
 
 
-def test_collection_failure_is_visible_and_does_not_rerun(
+def test_historical_collection_failure_is_visible_and_does_not_rerun(
     folder: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    attempt = Mock(side_effect=lambda *a, **kw: _write(folder))
+    _write(folder)
     with (
-        patch.object(swe_eval, "attempt", attempt),
+        patch.object(swe_eval, "attempt") as attempt,
         patch.object(swe_issues, "save_case", side_effect=OSError("private-error")),
+        pytest.raises(SystemExit) as failed,
     ):
-        _run(folder)
-    attempt.assert_called_once()
+        _cli("sync", folder.name)
+    assert failed.value.code == 1
+    attempt.assert_not_called()
     err = capsys.readouterr().err
     assert "未采集" in err and "private-error" not in err
     assert (folder / f"{_TASK.id}-platform/receipt.json").is_file()

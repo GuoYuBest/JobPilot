@@ -8,7 +8,7 @@ from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
-from unittest.mock import ANY, Mock, call, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -27,7 +27,7 @@ from workbench.logger.swe_usage import TurnMeter, measure_trial, start_meter
 from workbench.models import codex_process, swe_driver
 from workbench.models.codex_workspace import codex_command, evaluation_workspace
 from workbench.models.native_usage import NativeUsage
-from workbench.models.swe_driver import PlanningStep, _Session, run_metered
+from workbench.models.swe_driver import _Session, run_metered
 from workbench.monitor.backend.monitor_events import MonitorEvent
 from workbench.retrieval.project_ranking import retrieval_session
 from workbench.tools import agent_tools, search_delivery, tool_cache
@@ -530,59 +530,6 @@ notify("thread/tokenUsage/updated",tokenUsage={"total":{
 notify("turn/completed",turn={"id":"r","status":"completed"})
 assert not sys.stdin.read()
 """
-
-
-def test_workbench_protocol_batches_reads_separately_before_and_after_verification() -> None:
-    root, command = codex_command("codex", True)
-    handshake = _handshake(root)
-    spawn = subprocess.Popen
-    role = Role.BACKEND_DEVELOPER
-    meter = TurnMeter(role.value)
-    tools = Mock()
-    with (
-        patch("workbench.logger.codex_events.log_event") as log,
-        patch("workbench.models.swe_driver.subprocess.Popen") as popen,
-        patch("workbench.tools.agent_tools.call_tool", tools.verify),
-        patch("workbench.tools.agent_tools.call_read_batch", tools.batch),
-        patch("workbench.models.swe_driver.is_request_tracked", return_value=True),
-    ):
-        popen.side_effect = lambda argv, **kw: spawn(
-            # 与实际 CLI 一样按 UTF-8 解码工具契约，不能依赖 Windows 默认代码页。
-            [sys.executable, "-X", "utf8", "-u", "-c", _DYNAMIC_SERVER, json.dumps(handshake)],
-            **kw,
-        )
-        tools.verify.side_effect = lambda *a, **kw: dict(
-            success=True, contentItems=[dict(type="inputText", text=a[3] * 1000)]
-        )
-        tools.batch.side_effect = lambda *a: [
-            agent_tools._result(error="invalid_arguments")
-            if i == 3
-            else dict(success=True, contentItems=[dict(type="inputText", text=name * 1000)])
-            for i, (name, _) in enumerate(a[2])
-        ]
-        run_metered(
-            [*command, "-"],
-            prompt=b"workbench",
-            cwd=root,
-            env={},
-            events=CodexEvents(role),
-            warning_seconds=8,
-            timeout=10,
-            meter=meter,
-            standard_tools=True,
-            evaluation=False,
-        )
-        read = ("read_batch", {"items": ["private.py"]})
-        search = ("search_code", {"query": "private"})
-        assert tools.mock_calls == [
-            call.batch("codex", root, [read, search, read, search]),
-            call.verify("codex", root, True, "run_lint", {"path": "private.py"}, guard=ANY),
-            call.batch("codex", root, [search, read]),
-        ]
-        assert meter.tool_counts and meter.tool_counts["total"] == 7
-        assert [tool.status for tool in meter.response_tools[0]].count("failed") == 1
-        assert "private.py" not in str(log.call_args_list)
-        assert "read_batch" * 2 not in str(log.call_args_list)
 
 
 def _dynamic_call(session: _Session, rpc_id: int = 0, **kv: object) -> None:
@@ -1100,87 +1047,6 @@ def _long_search_result() -> dict[str, object]:
     return agent_tools._result(text, name="search_code")
 
 
-@pytest.mark.parametrize("mode", ["fixed", "runtime", "mismatch"])
-def test_only_runtime_workspace_filters_search_results(mode: str, tmp_path: Path) -> None:
-    name = "search_code"
-    args: dict[str, object] = {"query": "lookup"}
-    original = _long_search_result()
-
-    def exchange(_: object, session: _Session, *args_unused: object) -> None:
-        assert session.evaluation
-        _start_reader(session, False)
-        first = _invoke_once(session, name, args)
-        if mode == "runtime":
-            assert decode_reply(name, first).truncated
-        else:
-            assert first == original
-        assert _invoke_once(session, name, args) == original
-        session.reply = "ok"
-
-    with (
-        evaluation_workspace("gpt-test", runtime_policy=mode != "fixed") as root,
-        measure_trial(),
-        measure_read_requests() as reads,
-        retrieval_session("定位查询函数", "gemma_code"),
-        patch.object(codex_process, "is_request_tracked", return_value=True),
-        patch.object(swe_driver, "is_request_tracked", return_value=True),
-        patch.object(swe_driver, "_open_child"),
-        patch.object(swe_driver, "_finish"),
-        patch.object(swe_driver, "_exchange", side_effect=exchange),
-        patch.object(search_delivery, "has_public_paths", return_value=True),
-        patch.object(search_delivery, "select_candidates", return_value=(1,)) as select,
-        patch.object(agent_tools, "call_read_batch", side_effect=lambda *_: [original]),
-        patch.object(swe_driver, "log_event") as log,
-    ):
-        command = codex_command("codex", False)[1]
-        if mode != "fixed":
-            command.extend(["--model", "gpt-test"])
-        if mode == "mismatch":
-            root = tmp_path
-            command[command.index("--cd") + 1] = str(root)
-        if mode == "runtime":
-            # 仅处于运行策略副本中，未由宿主绑定筛选根目录的评测会话仍保留原回执。
-            unbound = _Session(
-                [*command, "-"],
-                root,
-                b"prompt",
-                CodexEvents(Role.PROJECT_MANAGER),
-                TurnMeter(),
-                standard_tools=True,
-            )
-            _start_reader(unbound, False)
-            assert _invoke_once(unbound, name, args) == original
-            select.assert_not_called()
-        caller = codex_process.CodexCall(
-            DevelopmentSettings(standard_tools=True),
-            "a" * 32,
-            root,
-            Role.PROJECT_MANAGER,
-            phase="document",
-            can_write=False,
-            standard_tools=True,
-            summarized=False,
-        )
-        assert (
-            caller.invoke(
-                command,
-                prompt="定位查询函数",
-                schema_text="",
-                shared="",
-                model="gpt-test",
-                parts=None,
-                metrics=None,
-            )
-            == "ok"
-        )
-        expected = ["retrieval.delivered", "retrieval.reread"] if mode == "runtime" else []
-        assert [c.args[0] for c in log.call_args_list] == expected
-        assert select.call_count == int(mode == "runtime")
-        profile = reads.snapshot()[Role.PROJECT_MANAGER]
-        assert profile.gaps == ({"search": 1} if mode == "runtime" else {})
-        assert profile.tools == {"search_code": 3 if mode == "runtime" else 2}
-
-
 @pytest.mark.parametrize("echo", [True, False])
 def test_search_metrics_need_original_echo_before_new_query(echo: bool) -> None:
     name = "search_code"
@@ -1654,77 +1520,6 @@ assert not sys.stdin.read()
 """
 
 
-@pytest.mark.parametrize("change", ["none", "budget", "request", "rules", "role", "pause"])
-def test_planning_reuses_only_matching_read_only_session(tmp_path: Path, change: str) -> None:
-    spawn = subprocess.Popen
-    children: list[subprocess.Popen[bytes]] = []
-    manager = Role.PROJECT_MANAGER
-    commands = [["document", "breakdown"]] if change == "none" else [["document"], ["breakdown"]]
-    shared = "private rules"
-    with (
-        patch("workbench.logger.codex_events.log_event") as log,
-        patch("workbench.models.swe_driver.subprocess.Popen") as popen,
-        evaluation_workspace("gpt-test") as root,
-    ):
-        for i, phase in enumerate(["document", "breakdown"]):
-            if i and change == "pause":
-                break
-            if i and change == "rules":
-                shared = "changed rules"
-            role = Role.CODE_REVIEWER if i and change == "role" else manager
-            data = [
-                sys.executable,
-                "-u",
-                "-c",
-                _PLANNING_SERVER,
-                json.dumps(_handshake(root, False)),
-                shared,
-            ]
-
-            def launch(
-                args: list[str], *, program: list[str] = data, **kw: Any
-            ) -> subprocess.Popen[bytes]:
-                child = spawn([*program, *commands[len(children)]], **kw)
-                children.append(child)
-                return child
-
-            popen.side_effect = launch
-            path = tmp_path / phase
-            schema = tmp_path / (phase + ".json")
-            schema.write_text(json.dumps(dict(title=phase)))
-            command = codex_command("codex", False)[1]
-            command.extend(
-                ["--output-last-message", str(path), "--output-schema", str(schema), "-"]
-            )
-            step = PlanningStep(
-                "other" if change == "request" and i else "test",
-                phase,
-                100,
-                203 if change == "budget" else 204,
-            )
-            meter = TurnMeter(role.value)
-            run_metered(
-                command,
-                cwd=root,
-                env={},
-                events=CodexEvents(role),
-                prompt=(shared + phase).encode(),
-                shared=shared,
-                warning_seconds=8,
-                timeout=10,
-                meter=meter,
-                planning=step if role is manager else None,
-            )
-            assert path.read_text() == phase + " done"
-            assert meter.is_complete and len(meter.samples) == 1
-            assert meter.samples[0].input_tokens == 100 and meter.cache_write_input_tokens == 3
-            assert log.call_args.kwargs["input_tokens"] == 100
-            assert log.call_args.kwargs["cache_write_input_tokens"] == 3
-        assert popen.call_count == (1 if change in ("none", "pause") else 2)
-        assert "private rules" not in str(log.call_args_list)
-    assert all(child.returncode == 0 for child in children)
-
-
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -2024,3 +1819,26 @@ def test_confirmed_failures_are_distinct_from_missing_receipts() -> None:
     )
     with pytest.raises(ValueError):
         swe_driver._check_tool_outcome("git_diff", dict(success=False, contentItems=[]))
+
+
+@pytest.mark.parametrize("role", [role for role in Role if role is not Role.PILOT])
+@pytest.mark.parametrize("standard_tools", [True, False])
+def test_retired_role_cannot_open_app_server(
+    tmp_path: Path, role: Role, standard_tools: bool
+) -> None:
+    with (
+        patch("workbench.models.swe_driver._open_child") as open_child,
+        pytest.raises(ValueError, match="旧工作台角色已退役"),
+    ):
+        run_metered(
+            [],
+            prompt=b"fixture",
+            cwd=tmp_path,
+            env={},
+            events=CodexEvents(role),
+            warning_seconds=5,
+            timeout=10,
+            meter=TurnMeter(),
+            standard_tools=standard_tools,
+        )
+    open_child.assert_not_called()

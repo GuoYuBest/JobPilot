@@ -90,6 +90,18 @@ async function openTask(t: TestContext, view: TaskView, readStatus = 200, header
   return { ...ui, api, posts, reads, panel, button, timeline, authorize, checkHistory }
 }
 
+for (const view of [waiting, { ...plan, status: 'ready', question: null } as const, unconfirmed]) {
+  test(`历史任务 ${view.status} 只显示核对提示`, async t => {
+    const { panel, posts } = await openTask(t, {
+      ...view, actions: [], decision_token: null, requires_execution_authorization: false,
+    })
+    assert.match(panel().textContent, /此任务仅供历史核对/)
+    assert.doesNotMatch(panel().textContent, /等待当前步骤|等待进度更新|通过原入口/)
+    assert.equal(panel().all('fieldset').length, 0)
+    assert.equal(posts.length, 0)
+  })
+}
+
 test('历史筛选与主状态尊重持久任务，旧结束日志不能把待核实画成完成', async t => {
   t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
     if (path === '/api/tasks') return Response.json([id])

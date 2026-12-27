@@ -11,7 +11,6 @@ import httpx
 import pytest
 import test_candidate_review as cli
 import test_capture_desktop as desk
-import test_development as dev
 from langchain_core.messages import HumanMessage, SystemMessage
 from test_candidate_answers import _candidate, _reject
 from test_capture_desktop import model as model
@@ -27,7 +26,6 @@ from test_capture_workflow import samples as samples
 from backend.config import get_assist_llm
 from backend.config.settings import GemmaStages
 from workbench.agents import Role
-from workbench.agents.role_agents import invoke_role
 from workbench.capture import decisions, desktop, session
 from workbench.capture.candidate_answers import validate_answer
 from workbench.context.context_store import ContextStore
@@ -35,10 +33,6 @@ from workbench.knowledge import corrections, gemma, procedures, sources
 from workbench.models import material_selection, query_features
 from workbench.models.codex_workspace import CHILD_MARKER
 from workbench.models.gemma_client import _request_gemma
-from workbench.workflow.confirm_delivery import confirm_delivery
-from workbench.workflow.delivery import DeliveryReceipt
-from workbench.workflow.entry import ChatRequest, get_development_task, run_development
-from workbench.workflow.intent import role_dispatch
 
 _QUERY = "核对 pytest 失败节点与异常位置"
 _PREFIX = "【Gemma 经验 v1/K11】"
@@ -345,74 +339,6 @@ def test_desktop_correction_scope_and_revoke(model: Mock, original: str) -> None
             body={"version": approved["version"], "reviewer": "丙", "reason": "证据变更"},
         )
         assert not lookup() and not any(key in e.source for e in sources.catalog()[0])
-
-
-@pytest.mark.parametrize(
-    ("stage", "answer", "code"), [("g", "[1]", "R1"), ("a", '["cart_fee"]', "R6")]
-)
-def test_workbench_requires_delivery_and_current_verification(
-    samples: Path, cli_fixture: Mock, client: Mock, stage: str, answer: str, code: str
-) -> None:
-    dev._set_replies(
-        cli_fixture,
-        dev._decision("execution", Role.BACKEND_DEVELOPER),
-        json.dumps(dev._DOCUMENT),
-        dev._development_plan(dev._BACKEND_TASK),
-        dev._completed("完成"),
-        dev._PASSED,
-        dev._AUDIT,
-    )
-    topic = "购物车重复扣款处理"
-
-    def simulate(*args: Any, **kwargs: Any) -> str:
-        if kwargs.get("phase") == "task":
-            if stage == "a":
-                query_features.extract_features(topic, for_code=True)
-            else:
-                material_selection.select_material("read", [topic], Mock())
-        return invoke_role(*args, **kwargs)
-
-    with (
-        session.development_cli(),
-        patch.object(role_dispatch, "invoke_role", side_effect=simulate),
-    ):
-        result = run_development(ChatRequest(text=topic), execute=True)
-    assert result.status == "routed" and result.request_id
-    task = get_development_task(result.request_id)
-    assert task and not task.delivery
-
-    def lookup(request: str = "f" * 32) -> str:
-        with patch.object(gemma, "is_request_tracked", return_value=True):
-            return gemma.select_reference(
-                stage, topic, [topic] if stage == "g" else [], request, desktop=False
-            )
-
-    def verify() -> dict[str, Any]:
-        [row] = cli._call("list", "--stage", stage, "--state", "pending")["items"]
-        draft = cli._call(
-            "propose", row["id"], body={**cli._PROPOSE, "version": row["version"], "answer": answer}
-        )
-        return cli._call("verify", draft["id"], body={**cli._PASS, "version": draft["version"]})
-
-    verify()
-    assert not lookup()
-    receipt = DeliveryReceipt(revision=task.revision, commit_id="b" * 40, checked_ids=(1, 2))
-    with patch("workbench.workflow.confirm_delivery._check_commit"):
-        confirm_delivery(result.request_id, receipt)
-    assert not lookup()
-    approved = verify()
-    hint = lookup()
-    assert hint.startswith(f"【Gemma 经验 v1/{code}】")
-    assert topic not in hint and "cart_fee" not in hint
-    assert not lookup(result.request_id)
-    with patch("workbench.workflow.task_store.read_task_snapshot", return_value=None):
-        assert not lookup()
-    cli._call(
-        "reject",
-        approved["id"],
-        body={"version": approved["version"], "reviewer": "丙", "reason": "证据变更"},
-    )
-    assert not lookup()
 
 
 @pytest.mark.parametrize(

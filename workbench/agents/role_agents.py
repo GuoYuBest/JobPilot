@@ -32,7 +32,7 @@ from workbench.tools.evidence_scope import current_evidence
 from workbench.tools.retrieval_scope import expand_file_candidates
 
 from .handoff_summary import compact_handoff
-from .role_prompts import Role, role_instructions
+from .role_prompts import ROLE_PROMPTS, Role
 
 
 class _RoleInput(TypedDict):
@@ -98,12 +98,7 @@ def _create_role_agent(role: Role, model: BaseChatModel) -> RoleAgent:
         prefix = PROJECT_NOTICE + rules
         configurable = ensure_config().get("configurable", {})
         phase = configurable.get("jobpilot_phase")
-        instructions = role_instructions(
-            role,
-            phase,
-            workbench_rules=rules if context.workbench else "",
-            simple_planning=configurable.get("jobpilot_simple_planning") is True,
-        )
+        instructions = ROLE_PROMPTS[role]
         if context.workbench:
             if role in (Role.FRONTEND_DEVELOPER, Role.BACKEND_DEVELOPER) and (
                 lesson := current_reference()
@@ -258,6 +253,8 @@ def invoke_role(
 def get_agent(role: Role | str, model: BaseChatModel) -> RoleAgent:
     """首次使用时绑定角色提示和模型，消息和原生会话按请求提供。"""
     role = Role(role)
+    if role not in ROLE_PROMPTS:
+        raise ValueError("旧工作台角色已退役")
     if not isinstance(model, BaseChatModel):
         raise TypeError("请传入 LangChain 聊天模型实例")
 

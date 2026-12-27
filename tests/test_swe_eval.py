@@ -8,31 +8,21 @@ from unittest.mock import patch
 
 import pytest
 
-import workbench.workflow.entry as development
 from backend.config import DevelopmentSettings
 from workbench.agents import Role
-from workbench.context.source_context import build_source_context
 from workbench.evaluation import swe_eval, swe_trial
 from workbench.evaluation.swe_dataset import TASKS, extract_patch
 from workbench.evaluation.trial_metrics import TrialMetrics
-from workbench.logger.swe_usage import start_meter
+from workbench.logger.swe_usage import measure_trial, start_meter
 from workbench.models import swe_driver
 from workbench.models.codex_workspace import (
     codex_command,
-    evaluation_root,
     evaluation_workspace,
     in_evaluation,
 )
 from workbench.monitor.backend.swe_api import read_swe, read_swe_history
-from workbench.retrieval.project_ranking import retrieval_session
-from workbench.tools import agent_tools, retrieval_scope, search_delivery
-from workbench.tools.evidence_scope import current_evidence
-from workbench.tools.read_metrics import current_read_requests
-from workbench.tools.tool_reply import decode_reply
-from workbench.workflow.entry import ChatRequest, DevelopmentTask
-from workbench.workflow.intent import RouteResult
-from workbench.workflow.task_decisions import get_decision_actions
-from workbench.workflow.task_store import TaskSession
+from workbench.tools import agent_tools
+from workbench.tools.read_metrics import measure_read_requests
 
 _TASK = TASKS[0]
 _BASE = "1" * 40
@@ -70,37 +60,6 @@ def test_workspace_layout_requires_new_calibration(tmp_path: Path) -> None:
         pytest.raises(ValueError, match="补丁超出范围"),
     ):
         extract_patch(tmp_path, _TASK)
-
-
-def test_manual_evaluation_rechecks_original_plan() -> None:
-    current = DevelopmentTask(
-        request_id=_RID, request=ChatRequest(text=_TASK.prompt), revision=4, is_evaluation=True
-    )
-    settings = DevelopmentSettings(enabled=True, auto_route=False, allow_writes=True)
-    with (
-        patch.object(development, "_get_service") as service,
-        patch.object(development, "is_request_tracked", return_value=True),
-        patch.object(development, "open_task_store"),
-        patch.object(development, "log_event"),
-    ):
-
-        def invoke() -> RouteResult:
-            return development._dispatch_request(
-                _TASK.prompt,
-                _RID,
-                execute=True,
-                session=TaskSession(current),
-                settings=settings,
-                store=None,
-            )
-
-        assert invoke().status == "unavailable"
-        service.assert_not_called()
-        with evaluation_workspace(_MODEL) as root:
-            invoke()
-        options = service.return_value.router.route.call_args.kwargs
-        assert options["context"].root == root
-        assert options["plan_execution"] and options["recorder"].task == current
 
 
 def test_sandbox_scoped_to_independent_copy() -> None:
@@ -270,33 +229,24 @@ def prepared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_read_requests_archive_is_bound_and_rejects_free_text(
     prepared: Path, enabled: bool
 ) -> None:
-    def respond(text: str, *, execute: bool) -> RouteResult:
-        root = evaluation_root()
-        reads = current_read_requests()
-        assert root and execute and text == _TASK.prompt
-        if enabled:
-            assert reads
-            reads.record(
-                root,
+    with patch(
+        "workbench.evaluation.trial_metrics.get_development_settings",
+        return_value=DevelopmentSettings(standard_tools=enabled),
+    ):
+        archived = TrialMetrics.start(prepared, _TASK.id, "standard", False)
+    archived.request_id = _RID
+    dest = prepared / "JP-001-platform"
+    dest.mkdir()
+    if enabled:
+        with measure_read_requests() as sample:
+            sample.record(
+                prepared,
                 Role.TEST_ENGINEER,
                 [("read_batch", {"items": ["tests/test_example.py"]})],
                 [agent_tools._result("restricted", "access_denied", name="read_batch")],
             )
-        else:
-            assert reads is None
-        return RouteResult(status="clarify", message="等待", request_id=_RID)
-
-    with (
-        patch(
-            "workbench.evaluation.trial_metrics.get_development_settings",
-            return_value=DevelopmentSettings(standard_tools=enabled),
-        ),
-        patch.object(swe_trial, "run_development", side_effect=respond),
-        patch.object(swe_trial, "_tokens", return_value=(None, None)),
-        patch.object(swe_trial, "get_development_task", return_value=None),
-    ):
-        swe_trial.attempt(_TASK, _BASE, _MODEL, "platform", prepared / "JP-001-platform")
-    assert current_read_requests() is None
+            archived.read_requests = sample.snapshot()
+    (dest / "metrics.json").write_text(archived.model_dump_json(), encoding="utf8")
     record = TrialMetrics.load(prepared, _TASK.id, _RID)
     assert record
     if not enabled:
@@ -318,83 +268,6 @@ def test_read_requests_archive_is_bound_and_rejects_free_text(
         assert before in raw
         with pytest.raises(ValueError):
             TrialMetrics.model_validate_json(raw.replace(before, after))
-
-
-def test_runtime_search_checks_the_request_but_ranks_the_whole_prompt(prepared: Path) -> None:
-    target = _TASK.production_paths[0]
-    other = "workbench/tools/other.py"
-    original = agent_tools._result(
-        f"{target}:1: class Run:\n{other}:2: Run()" + "x" * 2600, name="search_code"
-    )
-
-    def respond(text: str, *, execute: bool) -> RouteResult:
-        root = evaluation_root()
-        assert root and text == _TASK.prompt and execute
-        assert retrieval_scope.resolve_discovery_query(root.parent, text) is None
-        assert retrieval_scope.resolve_discovery_query(root, "定位 Run 类") is None
-        assert retrieval_scope.resolve_discovery_query(root, text) == (text, [target])
-        replies = [original]
-        with retrieval_session(text, "gemma_code"):
-            search_delivery.filter_search_results(
-                root,
-                Role.BACKEND_DEVELOPER,
-                [("search_code", {"query": "Run"})],
-                replies,
-                lambda: None,
-            )
-            assert decode_reply("search_code", replies[0]).truncated
-            assert select.call_args.args[0] == text
-        return RouteResult(status="error", message="模拟结束")
-
-    with (
-        patch.object(swe_trial, "run_development", side_effect=respond) as run,
-        patch.object(retrieval_scope, "_catalog", return_value=[target, other]),
-        patch.object(search_delivery, "select_candidates", return_value=(1,)) as select,
-    ):
-        swe_trial.attempt(
-            _TASK, _BASE, _MODEL, "platform", prepared / "JP-001-platform", runtime_policy=True
-        )
-        run.assert_called_once()
-        select.assert_called_once()
-    assert retrieval_scope.resolve_discovery_query(prepared, "定位 Run 类") == ("定位 Run 类", [])
-    assert retrieval_scope.resolve_discovery_query(prepared, _TASK.prompt) is None
-
-
-def test_platform_search_uses_public_fields_only_in_the_current_copy(prepared: Path) -> None:
-    sources = {
-        _TASK.production_paths[0]: "class Run:\n    version = 1\n",
-        "workbench/monitor/backend/store.py": (
-            "from .quiz_models import Run\ndef save(): return Run()"
-        ),
-        "tests/test_model.py": (
-            "from workbench.monitor.backend.quiz_models import Run\ndef test_run(): Run()"
-        ),
-    }
-
-    def respond(text: str, *, execute: bool) -> RouteResult:
-        root = evaluation_root()
-        assert root and text == _TASK.prompt and execute
-        with retrieval_session(text, "gemma_code"):
-            assert not build_source_context(root.parent, "task", role=Role.BACKEND_DEVELOPER)
-            context = build_source_context(root, "task", role=Role.BACKEND_DEVELOPER)
-            assert "class Run:" in context and "def save(): return Run()" in context
-            assert "def test_run(): Run()" in context
-            assert _TASK.suite not in context and _TASK.reference not in context
-        return RouteResult(status="error", message="模拟结束")
-
-    with (
-        patch.object(swe_trial, "run_development", side_effect=respond) as run,
-        patch.object(retrieval_scope, "_catalog", return_value=list(sources)),
-        patch.object(retrieval_scope, "load_sources", return_value=sources) as load,
-        patch.object(retrieval_scope, "log_event"),
-        patch("workbench.models.gemma.GemmaSession.keywords", side_effect=AssertionError),
-    ):
-        swe_trial.attempt(_TASK, _BASE, _MODEL, "platform", prepared / "JP-001-platform")
-        run.assert_called_once()
-        assert load.call_count == 2
-        with retrieval_session(_TASK.prompt, "static"):
-            assert not build_source_context(prepared, "task", role=Role.BACKEND_DEVELOPER)
-            assert load.call_count == 2
 
 
 @pytest.mark.parametrize(
@@ -444,22 +317,31 @@ def test_both_arms_publish_the_same_tool_metrics(prepared: Path) -> None:
             meter.observe("thread/tokenUsage/updated", {"tokenUsage": {"total": total}})
         return 4000, 400
 
-    def respond(text: str, *, execute: bool) -> RouteResult:
+    old_dest = prepared / "JP-001-platform"
+    old_dest.mkdir()
+    old_receipt = swe_trial.TrialReceipt(
+        status="blocked",
+        reason="历史工作台回执",
+        elapsed_ms=5000,
+        input_tokens=4000,
+        output_tokens=400,
+        fixed=None,
+        retained=None,
+        request_id=_RID,
+    )
+    with measure_trial() as meters:
         collect("backend_developer")
-        return RouteResult(status="clarify", message="等待", request_id=_RID)
-
+        swe_trial._record_stages(old_receipt, meters, old_dest)
+    (old_dest / "receipt.json").write_text(old_receipt.model_dump_json(), encoding="utf8")
     with (
         patch.object(swe_trial, "_direct", side_effect=lambda *_: collect("direct")),
         patch.object(swe_trial, "extract_patch", return_value=b"patch"),
-        patch.object(swe_trial, "run_development", side_effect=respond),
-        patch.object(swe_trial, "_tokens", return_value=(4000, 400)),
-        patch.object(swe_trial, "get_development_task", return_value=None),
         patch.object(swe_eval, "checks", return_value={"fix": True, "keep": True}),
     ):
-        for arm in ("direct", "platform"):
-            dest = prepared / ("JP-001-" + arm)
-            swe_trial.attempt(_TASK, _BASE, _MODEL, arm, dest)
-            assert (dest / "receipt.json").stat().st_size > 65536
+        dest = prepared / "JP-001-direct"
+        swe_trial.attempt(_TASK, _BASE, _MODEL, "direct", dest)
+        assert (dest / "receipt.json").stat().st_size > 65536
+        assert (old_dest / "receipt.json").stat().st_size > 65536
         report = swe_eval.publish(prepared, prepared / "logs")
         row = report.cases[0]
         assert row.direct and row.direct.tool_trace and row.platform and row.platform.tool_trace
@@ -520,267 +402,46 @@ def test_archive_rejects_invalid_arguments(args: list[str]) -> None:
 
 
 @pytest.mark.parametrize(
-    "mode", ["--fork", "--warm-fork", "--warm-fork --code-map", "--runtime-policy"]
-)
-@pytest.mark.parametrize(
-    "args",
+    "legacy_flags",
     [
-        ["prepare"],
-        ["grade", "--execute"],
-        ["archive"],
-        ["run", "--case", _TASK.id, "--arm", "direct", "--execute"],
-        ["run", "--case", _TASK.id, "--arm", "platform"],
-        ["run", "--case", _TASK.id, "--arm", "platform", "--execute", "--resume-access", _RID, "1"],
-        ["run", "--arm", "platform", "--execute", "--fork", "--warm-fork"],
+        ["--arm", "platform"],
+        ["--arm", "platform", "--resume-access", _RID, "1"],
+        ["--arm", "direct", "--runtime-policy"],
+        ["--arm", "direct", "--fork"],
     ],
 )
-def test_modes_only_for_new_workbench_trial(args: list[str], mode: str) -> None:
+def test_legacy_swe_cli_rejects_before_reading_or_launching(
+    tmp_path: Path, legacy_flags: list[str]
+) -> None:
     with (
-        patch("sys.argv", ["swe_eval", args[0], "swe-test", *args[1:], *mode.split()]),
-        pytest.raises(SystemExit) as caught,
-    ):
-        swe_eval.main()
-    assert caught.value.code == 2
-
-
-@pytest.mark.parametrize("other", ["--fork", "--warm-fork", "--code-map"])
-def test_runtime_policy_requires_independent_trial(prepared: Path, other: str) -> None:
-    args = ["swe_eval", "run", prepared.name, "--case", _TASK.id, "--arm", "platform", "--execute"]
-    with (
-        patch("sys.argv", [*args, "--runtime-policy", other]),
-        patch.object(swe_eval, "_OUTPUT", prepared.parent),
+        patch(
+            "sys.argv",
+            ["swe_eval", "run", "swe-test", "--case", _TASK.id, "--execute", *legacy_flags],
+        ),
+        patch.object(swe_eval, "_OUTPUT", tmp_path),
+        patch.object(swe_eval, "_read") as read,
         patch.object(swe_eval, "attempt") as attempt,
-        pytest.raises(SystemExit) as caught,
+        pytest.raises(SystemExit) as error,
     ):
-        swe_eval.main()
-    assert caught.value.code == 2
-    attempt.assert_not_called()
-
-
-def test_force_gemma_requires_exclusive_and_all_stages(prepared: Path) -> None:
-    args = ["swe_eval", "run", prepared.name, "--case", _TASK.id, "--arm", "platform", "--execute"]
-    args.extend(["--runtime-policy", "--force-gemma"])
-    dest = prepared / "JP-001-platform"
-    with patch("sys.argv", args), pytest.raises(SystemExit) as error:
         swe_eval.main()
     assert error.value.code == 2
-    with pytest.raises(ValueError, match="独占"):
-        swe_trial.attempt(
-            _TASK, _BASE, _MODEL, "platform", dest, runtime_policy=True, force_gemma=True
-        )
-    settings = DevelopmentSettings(standard_tools=True, project_retrieval="gemma_code")
-    for stage in "abcdefghi":
-        stages = settings.gemma_stages.model_copy(update={stage: False})
-        disabled = settings.model_copy(update={"gemma_stages": stages})
-        with (
-            patch.object(swe_trial, "get_development_settings", return_value=disabled),
-            pytest.raises(ValueError, match="须开启"),
-        ):
-            swe_trial.attempt(
-                _TASK,
-                _BASE,
-                _MODEL,
-                "platform",
-                dest,
-                runtime_policy=True,
-                gemma_only=True,
-                force_gemma=True,
-            )
-    assert not dest.exists()
-
-
-@pytest.mark.parametrize("forced", [False, True])
-def test_gemma_trigger_is_scoped_and_archived(prepared: Path, forced: bool) -> None:
-    args = ["swe_eval", "run", prepared.name, "--case", _TASK.id, "--arm", "platform", "--execute"]
-    args.extend(["--runtime-policy", "--gemma-only"])
-    if forced:
-        args.append("--force-gemma")
-    settings = DevelopmentSettings(standard_tools=True, project_retrieval="gemma_code")
-
-    def respond(text: str, *, execute: bool) -> RouteResult:
-        scope = current_evidence()
-        assert scope and scope.force_gemma is forced and execute and text == _TASK.prompt
-        return RouteResult(status="clarify", message="等待", request_id=_RID)
-
-    with (
-        patch("sys.argv", args),
-        patch.object(swe_eval, "_OUTPUT", prepared.parent),
-        patch.object(swe_trial, "get_development_settings", return_value=settings),
-        patch("workbench.evaluation.trial_metrics.get_development_settings", return_value=settings),
-        patch.object(swe_trial, "run_development", side_effect=respond) as run,
-        patch.object(swe_trial, "_tokens", return_value=(None, None)),
-        patch.object(swe_trial, "get_development_task", return_value=None),
-    ):
-        swe_eval.main()
-    run.assert_called_once()
-    assert current_evidence() is None
-    record = TrialMetrics.load(prepared, _TASK.id, _RID)
-    assert record and record.conditions.force_gemma is forced
-    assert ("force_gemma" in record.conditions.model_dump()) is forced
-    if forced:
-        raw = record.model_dump()
-        raw["conditions"]["mode"] = "standard"
-        with pytest.raises(ValueError, match="独占"):
-            TrialMetrics.model_validate(raw)
-
-
-@pytest.mark.parametrize("fork", [False, True])
-def test_code_map_requires_warm_fork(prepared: Path, fork: bool) -> None:
-    args = ["swe_eval", "run", prepared.name, "--case", _TASK.id, "--arm", "platform", "--execute"]
-    if fork:
-        args.append("--fork")
-    dest = prepared / f"{_TASK.id}-platform"
-    with (
-        patch("sys.argv", [*args, "--code-map"]),
-        patch.object(swe_eval, "_OUTPUT", prepared.parent),
-        patch.object(swe_eval, "attempt") as attempt,
-        pytest.raises(SystemExit) as caught,
-    ):
-        swe_eval.main()
-    assert caught.value.code == 2
+    read.assert_not_called()
     attempt.assert_not_called()
-    with pytest.raises(ValueError, match="预热分叉"):
-        swe_trial.attempt(_TASK, _BASE, _MODEL, "platform", dest, fork=fork, code_map=True)
-    assert not dest.exists()
+    assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize(
-    "mode", ["", "--fork", "--warm-fork", "--warm-fork --code-map", "--runtime-policy"]
-)
-def test_workbench_fork_modes_and_warmup_usage(prepared: Path, mode: str) -> None:
-    roles = ["intent", "project_manager"]
-    if "--warm-fork" in mode:
-        roles.insert(1, "warmup")
-    if "--code-map" in mode:
-        roles.insert(1, "warmup")
-    args = ["swe_eval", "run", prepared.name, "--case", _TASK.id, "--arm", "platform", "--execute"]
-    args.extend(mode.split())
-
-    def respond(text: str, *, execute: bool) -> RouteResult:
-        for i, role in enumerate(roles):
-            meter = start_meter(role, text)
-            total = dict(inputTokens=24, cachedInputTokens=i * 6, outputTokens=3)
-            meter.observe("thread/tokenUsage/updated", {"tokenUsage": {"total": total}})
-        return RouteResult(status="clarify", message="等待", request_id=_RID)
-
-    dest = prepared / f"{_TASK.id}-platform"
+def test_legacy_swe_callable_rejects_before_creating_run(tmp_path: Path) -> None:
     with (
-        patch("sys.argv", args),
-        patch.object(swe_eval, "_OUTPUT", prepared.parent),
-        patch.object(swe_eval, "attempt", wraps=swe_trial.attempt) as attempt,
-        patch.object(swe_trial, "fork_session", autospec=True) as scope,
-        patch.object(swe_trial, "run_development", side_effect=respond),
-        patch.object(swe_trial, "_tokens", return_value=(24 * len(roles), 3 * len(roles))),
-        patch.object(swe_trial, "get_development_task", return_value=None),
+        patch.object(swe_trial, "base_commit") as base,
+        patch.object(swe_trial, "evaluation_workspace") as workspace,
+        pytest.raises(ValueError, match="SWE 运行和续跑已退役"),
     ):
-        swe_eval.main()
-        if mode == "--runtime-policy":
-            assert attempt.call_args.kwargs["runtime_policy"] is True
-            scope.assert_not_called()
-        elif "--code-map" in mode:
-            assert attempt.call_args.kwargs["code_map"] is True
-            scope.assert_called_once_with(warm=True, code_map=True)
-        elif mode:
-            assert "code_map" not in attempt.call_args.kwargs
-            scope.assert_called_once_with(warm=mode == "--warm-fork")
-        else:
-            scope.assert_not_called()
-    report = swe_eval.publish(prepared, prepared / "logs")
-    assert report.model == (
-        f"runtime[{_TASK.id}] / base={_MODEL}" if mode == "--runtime-policy" else _MODEL
-    )
-    assert swe_eval._read(prepared)[0].model == _MODEL
-    side = report.cases[0].platform
-    assert side and side.cache_calls and side.tool_trace and side.stages
-    assert [row.role for row in side.cache_calls] == [row.role for row in side.tool_trace] == roles
-    assert [row.first_cached_input_tokens for row in side.cache_calls] == [
-        i * 6 for i in range(len(roles))
-    ]
-    assert side.input_tokens == 24 * len(roles)
-    assert side.output_tokens == 3 * len(roles)
-    assert side.stages[0].responses == len(roles)
-    assert side.stages[0].cached_input_tokens == sum(i * 6 for i in range(len(roles)))
-    assert json.loads((dest / "usage.json").read_bytes()) == [
-        [row.responses[0].model_dump(exclude={"tools"})] for row in side.tool_trace
-    ]
-    assert read_swe_history(prepared / "logs").reports == [report]
-
-
-def test_no_replay_on_pause(prepared: Path) -> None:
-    current = DevelopmentTask(
-        request_id=_RID, request=ChatRequest(text=_TASK.prompt), is_evaluation=True
-    )
-    assert "confirm" not in get_decision_actions(current)
-    with (
-        patch.object(
-            swe_trial,
-            "run_development",
-            return_value=RouteResult(status="clarify", message="等待", request_id=_RID),
-        ) as run,
-        patch.object(swe_trial, "_tokens", return_value=(None, None)),
-        patch.object(swe_trial, "get_development_task", return_value=current),
-    ):
-        outcome = swe_trial.attempt(_TASK, _BASE, _MODEL, "platform", prepared / "JP-001-platform")
-        run.assert_called_once_with(_TASK.prompt, execute=True)
-        assert outcome.status == "blocked"
-        with evaluation_workspace(_MODEL) as root, pytest.raises(ValueError):
-            swe_trial._resume_access(_TASK, root, _RID, 1)
-    with patch.object(swe_eval, "checks") as check:
-        score = swe_eval.publish(prepared, prepared / "logs").cases[0].platform
-        assert score and score.status == "blocked" and score.request_id == _RID
-        check.assert_not_called()
-
-
-@pytest.mark.parametrize("unwritable", [False, True])
-def test_context_counts_stay_in_trial_directory(
-    prepared: Path, unwritable: bool, capsys: pytest.CaptureFixture[str]
-) -> None:
-    dest = prepared / "JP-001-platform"
-    parts = dict(
-        root_chars=0,
-        reference_chars=0,
-        role_chars=0,
-        instructions_chars=0,
-        task_chars=len(_TASK.prompt),
-        envelope_chars=0,
-        schema_chars=50,
-    )
-
-    def respond(text: str, *, execute: bool) -> RouteResult:
-        if unwritable:
-            (dest / "context.json").mkdir()
-            (dest / "activity.json").mkdir()
-        meter = start_meter("intent", text, parts=parts)
-        meter.observe("item/completed", {"item": dict(type="commandExecution", id="private-id")})
-        total = dict(inputTokens=24, cachedInputTokens=8, outputTokens=3)
-        meter.observe("thread/tokenUsage/updated", {"tokenUsage": {"total": total}})
-        return RouteResult(status="clarify", message="等待", request_id=_RID)
-
-    with (
-        patch.object(swe_trial, "run_development", side_effect=respond),
-        patch.object(swe_trial, "_tokens", return_value=(24, 3)),
-        patch.object(swe_trial, "get_development_task", return_value=None),
-    ):
-        swe_trial.attempt(_TASK, _BASE, _MODEL, "platform", dest)
-    if unwritable:
-        errors = capsys.readouterr().err
-        assert "首轮上下文明细未能完整写入" in errors
-        assert "响应活动明细未能完整写入" in errors
-    else:
-        assert json.loads((dest / "context.json").read_text(encoding="utf8")) == [parts]
-        activity = json.loads((dest / "activity.json").read_text(encoding="utf8"))
-        assert activity[0][0]["completed_commands"] == 1
-        assert activity[0][0]["pending_commands"] == 0
-    with patch.object(swe_eval, "checks") as check:
-        report = swe_eval.publish(prepared, prepared / "logs")
-        check.assert_not_called()
-    assert report.cases[0].platform and report.cases[0].platform.cache_calls
-    assert "schema_chars" not in report.model_dump_json()
-    assert "schema_chars" not in (dest / "receipt.json").read_text(encoding="utf8")
-    assert not (prepared / "logs" / "context.json").exists()
-    assert "pending_commands" not in report.model_dump_json()
-    assert "pending_commands" not in (dest / "receipt.json").read_text(encoding="utf8")
-    assert not (prepared / "logs" / "activity.json").exists()
+        swe_trial.attempt(
+            _TASK, _BASE, _MODEL, "platform", tmp_path / "platform", resume_access=(_RID, 1)
+        )
+    base.assert_not_called()
+    workspace.assert_not_called()
+    assert not list(tmp_path.iterdir())
 
 
 def test_failed_run_and_tampered_dataset(prepared: Path) -> None:

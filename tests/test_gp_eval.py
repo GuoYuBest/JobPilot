@@ -3,6 +3,7 @@
 import json
 from contextlib import nullcontext
 from contextvars import copy_context
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -13,7 +14,6 @@ from workbench.agents import Role
 from workbench.evaluation import gp_eval, gp_scope
 from workbench.evaluation.gp_case import GP_LIMIT_TASK, GP_TASK
 from workbench.logger.swe_usage import TurnMeter
-from workbench.workflow.entry import ChatRequest
 
 _NAME = "gp-001-sample"
 _RID = "a" * 32
@@ -37,13 +37,10 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gp_eval, "calibrate_gp", lambda *, task: {"new": False, "original": True})
     monkeypatch.setattr(gp_eval, "development_build_id", lambda: "mock")
     monkeypatch.setattr(gp_eval, "configured_codex_model", lambda: "remote")
-    monkeypatch.setattr(
-        gp_eval, "get_local_llm", lambda: SimpleNamespace(require_ollama=lambda: "local")
-    )
     monkeypatch.setattr(gp_eval, "get_development_settings", lambda: SimpleNamespace(logging=None))
     monkeypatch.setattr(gp_eval, "get_llm_log_directory", lambda _: tmp_path)
     monkeypatch.setattr(gp_eval, "iter_history", lambda _: iter(()))
-    for name in ("run_development", "gp_checks", "get_development_task", "prepare", "command"):
+    for name in ("gp_checks", "get_development_task", "prepare", "command", "_direct"):
         monkeypatch.setattr(gp_eval, name, Mock(side_effect=AssertionError(name)))
 
 
@@ -129,75 +126,67 @@ def test_rejects_changed_materials_and_directory_traversal(tmp_path: Path) -> No
     (tmp_path / _NAME / "baseline.json").write_bytes(b"{}")
     for action, extra in (("run", ["--execute"]), ("grade", [])):
         with pytest.raises(ValueError):
-            _main(action, "--agent", "gemma", *extra)
+            _main(action, "--agent", "direct", *extra)
 
 
 @pytest.fixture
 def trial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     _main("prepare")
-    result = SimpleNamespace(
-        request_id=_RID, status="routed", intent="execution", breakdown=True, reuse_reviews=True
-    )
-    task = SimpleNamespace(
-        request_id=_RID,
-        is_evaluation=True,
-        request=ChatRequest(text=GP_TASK.prompt),
-        state=SimpleNamespace(dispatch_runs=(), repair_rounds=0),
-    )
-
-    def respond(text: str, *, agent: str, execute: bool) -> SimpleNamespace:
-        assert gp_scope.bind_gp_request(text, _RID, agent, execute=execute)
-        assert gp_scope.gp_root(_RID, agent) == tmp_path / "copy"
-        return result
-
+    task = SimpleNamespace(state=SimpleNamespace(dispatch_runs=()))
     monkeypatch.setattr(gp_eval, "prepare", Mock())
-    monkeypatch.setattr(gp_eval, "delivery_gap", Mock(return_value=None))
     monkeypatch.setattr(gp_eval, "get_development_task", Mock(return_value=task))
-    monkeypatch.setattr(gp_eval, "run_development", Mock(side_effect=respond))
     monkeypatch.setattr(gp_eval, "extract_patch", Mock(return_value=b"candidate"))
     monkeypatch.setattr(gp_eval, "command", Mock(return_value=b"test"))
-    return SimpleNamespace(folder=tmp_path / _NAME, result=result, task=task)
+    monkeypatch.setattr(gp_eval, "_direct", Mock(return_value=(50, 2)))
+    return SimpleNamespace(folder=tmp_path / _NAME, task=task)
 
 
-@pytest.mark.parametrize(("provider", "model"), [("gemma", "local"), ("codex", "remote")])
+def _saved_old_attempt(folder: Path, **fields: object) -> Path:
+    dest = folder / "gemma"
+    dest.mkdir()
+    patch = b"candidate"
+    (dest / "candidate.patch").write_bytes(patch)
+    data = {
+        "task_id": GP_TASK.id,
+        "side": "gemma",
+        "status": "pending",
+        "request_id": _RID,
+        "model": "local",
+        "reason": "等待验收",
+        "elapsed_ms": None,
+        "input_tokens": None,
+        "output_tokens": None,
+        "stages": [],
+        "patch_sha256": sha256(patch).hexdigest(),
+        **fields,
+    }
+    (dest / "receipt.json").write_text(json.dumps(data), encoding="utf8")
+    return dest
+
+
 @pytest.mark.parametrize("passed", [True, False])
-def test_once_per_side_then_separate_grade(
-    trial: SimpleNamespace, provider: str, model: str, passed: bool
+def test_existing_workbench_patch_can_receive_separate_grade(
+    trial: SimpleNamespace, passed: bool
 ) -> None:
-    dest = trial.folder / provider
-    with patch.object(gp_eval, "_publish") as publish:
-        _main("run", "--agent", provider, "--execute")
-        publish.assert_not_called()
-    with pytest.raises(FileExistsError):
-        _main("run", "--agent", provider, "--execute")
-    assert not (dest / "checks.json").exists()
+    dest = _saved_old_attempt(trial.folder)
     receipt = dest / "receipt.json"
-    data = json.loads(receipt.read_bytes())
-    assert data["model"] == model and data["request_id"] == _RID
-    assert data["input_tokens"] is None and data["output_tokens"] is None
-    assert data["status"] == "pending"
-    assert (dest / "public-tests.patch").read_bytes() == b"test"
     scores = {"original": passed, "new": True}
     with (
         patch.object(gp_eval, "gp_checks", return_value=scores) as checks,
         patch.object(gp_eval, "_publish") as publish,
     ):
-        _main("grade", "--agent", provider)
-        if provider == "gemma":
-            publish.assert_called_once_with(trial.folder, GP_TASK)
-        else:
-            publish.assert_not_called()
+        _main("grade", "--agent", "gemma")
+    publish.assert_called_once_with(trial.folder, GP_TASK)
     checks.assert_called_once_with(b"candidate", task=GP_TASK)
     assert json.loads((dest / "checks.json").read_bytes()) == scores
     assert json.loads(receipt.read_bytes())["status"] == ("resolved" if passed else "unresolved")
     with pytest.raises(ValueError):
-        _main("grade", "--agent", provider)
+        _main("grade", "--agent", "gemma")
 
 
 def test_pending_attempts_cannot_form_a_report(trial: SimpleNamespace) -> None:
-    with patch.object(gp_eval, "_direct", return_value=(50, 2)):
-        for provider in ("gemma", "direct"):
-            _main("run", "--agent", provider, "--execute")
+    _saved_old_attempt(trial.folder)
+    _main("run", "--agent", "direct", "--execute")
     with pytest.raises(ValueError):
         _main("report")
     assert not list(trial.folder.glob("*.md"))
@@ -205,8 +194,7 @@ def test_pending_attempts_cannot_form_a_report(trial: SimpleNamespace) -> None:
 
 @pytest.mark.parametrize("fault", ["existing_checks", "blocked", "no_request", "wrong_side"])
 def test_grade_requires_ungraded_pending_receipt(trial: SimpleNamespace, fault: str) -> None:
-    _main("run", "--agent", "gemma", "--execute")
-    dest = trial.folder / "gemma"
+    dest = _saved_old_attempt(trial.folder)
     receipt = dest / "receipt.json"
     checks = dest / "checks.json"
     if fault == "existing_checks":
@@ -230,70 +218,39 @@ def test_grade_requires_ungraded_pending_receipt(trial: SimpleNamespace, fault: 
         assert not checks.exists()
 
 
-@pytest.mark.parametrize("wrong_id", [None, _OTHER])
-def test_unknown_request_is_never_looked_up(trial: SimpleNamespace, wrong_id: str | None) -> None:
-    trial.result.request_id = wrong_id
-    with patch.object(gp_eval, "get_development_task") as lookup:
-        _main("run", "--agent", "gemma", "--execute")
-    lookup.assert_not_called()
-    data = json.loads((trial.folder / "gemma/receipt.json").read_bytes())
-    assert data["request_id"] is None and "patch_sha256" not in data
-
-
-def test_matching_id_without_binding_is_not_delivery(trial: SimpleNamespace) -> None:
+@pytest.mark.parametrize("provider", ["codex", "gemma"])
+def test_old_gp_side_never_creates_a_run(tmp_path: Path, provider: gp_eval.Side) -> None:
     with (
-        patch.object(gp_eval, "run_development", return_value=trial.result),
-        patch.object(gp_eval, "get_development_task") as lookup,
+        patch.object(gp_eval, "configured_codex_model") as model,
+        patch.object(gp_eval, "evaluation_workspace") as workspace,
+        pytest.raises(ValueError, match="GP 运行已退役"),
     ):
-        _main("run", "--agent", "codex", "--execute")
-    lookup.assert_not_called()
-    data = json.loads((trial.folder / "codex/receipt.json").read_bytes())
-    assert data["request_id"] is None and "patch_sha256" not in data
+        gp_eval._attempt(tmp_path, provider, GP_TASK)
+    model.assert_not_called()
+    workspace.assert_not_called()
+    assert not (tmp_path / provider).exists()
 
-
-@pytest.mark.parametrize(
-    "fault",
-    ["wrong_task", "scope", "prompt", "intent", "review", "paused", "gap", "empty", "tests"],
-)
-def test_no_gradeable_patch_without_delivery(trial: SimpleNamespace, fault: str) -> None:
-    if fault == "wrong_task":
-        trial.task.request_id = _OTHER
-    if fault == "scope":
-        trial.task.is_evaluation = False
-    if fault == "prompt":
-        trial.task.request = ChatRequest(text="其他任务")
-    if fault == "intent":
-        trial.result.intent = "discussion"
-    if fault == "review":
-        trial.result.reuse_reviews = None
-    if fault == "paused":
-        trial.result.status = "clarify"
-    with (
-        patch.object(gp_eval, "delivery_gap", return_value="missing" if fault == "gap" else None),
-        patch.object(gp_eval, "extract_patch", return_value=b"" if fault == "empty" else b"code"),
-        patch.object(gp_eval, "command", return_value=b"" if fault == "tests" else b"test"),
-    ):
-        _main("run", "--agent", "codex", "--execute")
-    dest = trial.folder / "codex"
-    assert not (dest / "candidate.patch").exists()
-    assert "patch_sha256" not in json.loads((dest / "receipt.json").read_bytes())
+    with patch.object(gp_eval, "_attempt") as launch, pytest.raises(SystemExit) as error:
+        _main("run", "--agent", provider, "--execute")
+    assert error.value.code == 2
+    launch.assert_not_called()
+    assert not (tmp_path / _NAME).exists()
 
 
 def test_unconfirmed_result_saves_only_safe_error_receipt(trial: SimpleNamespace) -> None:
     with patch.object(gp_eval, "extract_patch", side_effect=ValueError("synthetic_private")):
         with pytest.raises(ValueError, match="synthetic_private"):
-            _main("run", "--agent", "gemma", "--execute")
-    raw = (trial.folder / "gemma/receipt.json").read_bytes()
+            _main("run", "--agent", "direct", "--execute")
+    raw = (trial.folder / "direct/receipt.json").read_bytes()
     data = json.loads(raw)
-    assert data["status"] == "error" and data["request_id"] == _RID
+    assert data["status"] == "error" and data["request_id"] is None
     assert b"synthetic_private" not in raw and "patch_sha256" not in data
     with pytest.raises(FileExistsError):
-        _main("run", "--agent", "gemma", "--execute")
+        _main("run", "--agent", "direct", "--execute")
 
 
 def test_grade_rejects_tampering_and_changed_suite(trial: SimpleNamespace) -> None:
-    _main("run", "--agent", "gemma", "--execute")
-    dest = trial.folder / "gemma"
+    dest = _saved_old_attempt(trial.folder)
     with patch.object(gp_eval, "gp_checks", return_value={"changed": True}):
         with pytest.raises(ValueError):
             _main("grade", "--agent", "gemma")
@@ -303,19 +260,19 @@ def test_grade_rejects_tampering_and_changed_suite(trial: SimpleNamespace) -> No
     assert not (dest / "checks.json").exists()
 
 
-@pytest.mark.parametrize("provider", ["direct", "gemma"])
 @pytest.mark.parametrize("started", [True, False])
 def test_elapsed_only_counts_started_calls_even_on_failure(
-    trial: SimpleNamespace, provider: str, started: bool
+    trial: SimpleNamespace, started: bool
 ) -> None:
-    target = "_direct" if provider == "direct" else "run_development"
     with (
         patch.object(gp_eval, "perf_counter", side_effect=[2.0, 2.125]) as clock,
-        patch.object(gp_eval, target if started else "prepare", side_effect=RuntimeError("异常")),
+        patch.object(
+            gp_eval, "_direct" if started else "prepare", side_effect=RuntimeError("异常")
+        ),
         pytest.raises(RuntimeError, match="异常"),
     ):
-        _main("run", "--agent", provider, "--execute")
-    data = json.loads((trial.folder / provider / "receipt.json").read_bytes())
+        _main("run", "--agent", "direct", "--execute")
+    data = json.loads((trial.folder / "direct/receipt.json").read_bytes())
     assert data["status"] == "error" and data["stages"] == []
     assert data["elapsed_ms"] == (125 if started else None)
     assert clock.call_count == (2 if started else 0)
@@ -354,14 +311,13 @@ def test_stages_require_complete_chains_matching_dispatch(
     if fault == "no_end":
         agent.pop()
     with patch.object(gp_eval, "iter_history", return_value=intent + agent):
-        _main("run", "--agent", "gemma", "--execute")
-    data = json.loads((trial.folder / "gemma/receipt.json").read_bytes())
+        stages = gp_eval._stages(_RID, "gemma", [])
     if fault == "none":
-        assert [row["phase"] for row in data["stages"]] == ["intent", "test"]
-        assert data["input_tokens"] == 24 and data["output_tokens"] == 6
+        assert [row["phase"] for row in stages] == ["intent", "test"]
+        assert sum(row["input_tokens"] for row in stages) == 24
+        assert sum(row["output_tokens"] for row in stages) == 6
     else:
-        assert data["stages"] == []
-        assert data["input_tokens"] is None and data["output_tokens"] is None
+        assert stages == []
 
 
 @pytest.mark.parametrize("fault", ["no_start", "no_end", "failed", "swapped", "chain_failed"])
@@ -379,22 +335,11 @@ def test_incomplete_turns_cannot_form_totals(trial: SimpleNamespace, fault: str)
             "failed": [start, end],
             "swapped": [end, start],
         }[fault]
+    assert trial.task.state.dispatch_runs == ()
     with patch.object(gp_eval, "iter_history", return_value=events):
-        _main("run", "--agent", "gemma", "--execute")
-    data = json.loads((trial.folder / "gemma/receipt.json").read_bytes())
-    assert data["input_tokens"] is None and data["output_tokens"] is None
-    assert data["stages"][0]["responses"] is None
-
-
-def test_missing_task_cannot_confirm_full_coverage(trial: SimpleNamespace) -> None:
-    with (
-        patch.object(gp_eval, "get_development_task", return_value=None),
-        patch.object(gp_eval, "iter_history", return_value=_chain()),
-    ):
-        _main("run", "--agent", "gemma", "--execute")
-    data = json.loads((trial.folder / "gemma/receipt.json").read_bytes())
-    assert data["status"] == "blocked" and data["stages"] == []
-    assert data["input_tokens"] is None and data["output_tokens"] is None
+        (stage,) = gp_eval._stages(_RID, "gemma", [])
+    assert stage["input_tokens"] is None and stage["output_tokens"] is None
+    assert stage["responses"] is None
 
 
 def test_stages_do_not_mix_requests_or_guess_cache_when_usage_differs() -> None:
@@ -435,7 +380,6 @@ def test_direct_uses_jp_runner_without_workbench(trial: SimpleNamespace) -> None
     dest = trial.folder / "direct"
     with (
         patch.object(gp_eval, "_direct", return_value=(50, 2)) as direct,
-        patch.object(gp_eval, "run_development", side_effect=AssertionError("禁止工作台分派")),
     ):
         _main("run", "--agent", "direct", "--execute")
     direct.assert_called_once_with(GP_TASK, trial.folder.parent / "copy")
@@ -491,45 +435,8 @@ def test_padding_assist_is_scoped_to_gp002_gemma(tmp_path: Path) -> None:
             pytest.fail("不允许其他题目或模型开启辅助")
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_assist_initializes_separate_counters_and_preserves_receipt(
-    trial: SimpleNamespace, enabled: bool
-) -> None:
-    name = "gp-002-assist"
-    _main("prepare", name=name)
-    trial.task.request = ChatRequest(text=GP_LIMIT_TASK.prompt)
-    result: SimpleNamespace = trial.result
-
-    def respond(text: str, *, agent: str, execute: bool) -> SimpleNamespace:
-        assert gp_scope.bind_gp_request(text, _RID, agent, execute=execute)
-        stats = gp_scope.limit_scope(_RID).diagnostics
-        assert (
-            stats.developer_padding_fixes == stats.tester_padding_fixes == (0 if enabled else None)
-        )
-        if enabled:
-            stats.developer_padding_fixes = 2
-        return result
-
-    with patch.object(gp_eval, "run_development", side_effect=respond):
-        _main(
-            "run",
-            "--agent",
-            "gemma",
-            "--execute",
-            *(["--assist-padding"] if enabled else []),
-            name=name,
-        )
-    path = trial.folder.parent / name / "gemma/receipt.json"
-    stats = json.loads(path.read_bytes())["diagnostics"]
-    assert stats["developer_padding_fixes"] == (2 if enabled else None)
-    assert stats["tester_padding_fixes"] == (0 if enabled else None)
-    with pytest.raises(ValueError):
-        gp_scope.limit_scope(_RID)
-
-
 def test_other_case_cannot_be_graded(trial: SimpleNamespace) -> None:
-    _main("run", "--agent", "gemma", "--execute")
-    path = trial.folder / "gemma/receipt.json"
+    path = _saved_old_attempt(trial.folder) / "receipt.json"
     value = json.loads(path.read_bytes())
     value["task_id"] = GP_LIMIT_TASK.id
     path.write_text(json.dumps(value), encoding="utf8")
@@ -552,7 +459,6 @@ def test_limit_direct_with_jp_meter(trial: SimpleNamespace) -> None:
     _main("prepare", name=name)
     with (
         patch.object(gp_eval, "_direct", side_effect=direct),
-        patch.object(gp_eval, "run_development", side_effect=AssertionError("禁止分派")),
     ):
         _main("run", "--agent", "direct", "--execute", name=name)
     dest = trial.folder.parent / name / "direct"
@@ -565,18 +471,20 @@ def test_limit_direct_with_jp_meter(trial: SimpleNamespace) -> None:
     check.assert_called_once_with(b"candidate", task=GP_LIMIT_TASK)
 
 
-def test_unconfirmed_assist_is_labelled_without_inventing_counts(trial: SimpleNamespace) -> None:
+def test_historical_unconfirmed_assist_is_labelled_without_inventing_counts(
+    trial: SimpleNamespace,
+) -> None:
     name = "gp-002-unconfirmed"
     _main("prepare", name=name)
-    with (
-        patch.object(gp_eval, "run_development", return_value=SimpleNamespace(request_id=None)),
-        patch.object(gp_eval, "_publish") as publish,
-    ):
-        _main("run", "--agent", "gemma", "--execute", "--assist-padding", name=name)
     folder = trial.folder.parent / name
-    publish.assert_called_once_with(folder, GP_LIMIT_TASK)
-    data = json.loads((folder / "gemma/receipt.json").read_bytes())
-    assert data["status"] == "error" and data["assist_padding"] and "diagnostics" not in data
+    _saved_old_attempt(
+        folder,
+        task_id=GP_LIMIT_TASK.id,
+        status="error",
+        request_id=None,
+        patch_sha256=None,
+        assist_padding=True,
+    )
     _main("report", name=name)
     report = (folder / "report.md").read_text(encoding="utf8")
     assert "不计为 Gemma 独立完成" in report and "空白断言修正次数 · 开发 | —" in report

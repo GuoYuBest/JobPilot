@@ -6,11 +6,11 @@ from pydantic import BaseModel
 
 from workbench.agents import Role
 from workbench.agents.pilot import PilotDecision
-from workbench.agents.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
 from workbench.tools.agent_tools import allows_frontend_check, fork_tool_hint
 from workbench.tools.evidence_scope import current_evidence
 from workbench.workflow.intent import ExecutionReport, ReviewReport, TaskBreakdown
 from workbench.workflow.intent.execution_report import StandaloneTestReport
+from workbench.workflow.intent.legacy_plan_rules import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
 from workbench.workflow.intent.output_schema import render_role_schema
 from workbench.workflow.intent.simple_plan import SimplePlan
 from workbench.workflow.intent.work_plan import (

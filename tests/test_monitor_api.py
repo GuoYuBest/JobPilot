@@ -411,32 +411,39 @@ def test_monitor_keeps_development_recovery_bound_to_role_call() -> None:
 
 
 def test_roles_expose_only_public_registry_fields(tmp_path: Path) -> None:
-    expected = {
-        Role.PROJECT_MANAGER: ("项目经理", False),
-        Role.BACKEND_DEVELOPER: ("后端开发工程师", True),
-        Role.FRONTEND_DEVELOPER: ("前端开发工程师", True),
-        Role.TEST_ENGINEER: ("测试工程师", True),
-        Role.CODE_REVIEWER: ("代码审查员", False),
-        Role.PILOT: ("主 Agent（Pilot）", False),
-    }
     with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
         response = client.get("/api/roles", headers={"Sec-Fetch-Site": "same-origin"})
 
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == "no-store"
-    rows = response.json()
-    assert len(rows) == len(ROLE_REGISTRY)
-    assert {row["id"] for row in rows} == {role.value for role in ROLE_REGISTRY}
-    for row in rows:
-        role = Role(row["id"])
-        name, can_execute = expected[role]
-        assert row == {
-            "id": role.value,
-            "name": name,
-            "description": ROLE_REGISTRY[role].description,
-            "can_execute": can_execute,
-        }
-        assert row["can_execute"] is can_execute
+    pilot, manager = response.json()
+    assert pilot == {
+        "id": "pilot",
+        "name": "主 Agent（Pilot）",
+        "description": ROLE_REGISTRY[Role.PILOT].description,
+        "can_execute": False,
+    }
+    assert set(manager) == set(pilot)
+    assert manager["id"] == "pilot_manager" and manager["name"] == "Pilot 项目经理"
+    assert manager["description"] and manager["can_execute"] is False
+
+
+def test_roles_read_the_native_description_from_project_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text(
+        "[agents.pilot_manager]\n"
+        'description = "指定的只读规划职责"\n'
+        'config_file = "private.toml"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("workbench.monitor.backend.monitor_api._CODEX_CONFIG", config)
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
+        response = client.get("/api/roles", headers={"Sec-Fetch-Site": "same-origin"})
+    assert response.status_code == 200
+    assert response.json()[-1]["description"] == "指定的只读规划职责"
+    assert "private.toml" not in response.text
 
 
 def test_roles_reject_cross_origin_access(tmp_path: Path) -> None:

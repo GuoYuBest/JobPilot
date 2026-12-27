@@ -4,16 +4,16 @@
 
 在项目根目录运行 `uv sync --locked` 同步 Python 依赖。按[启动说明](monitor/README.md#启动)构建桌面页面并启动 `uv run --locked python -m workbench.monitor`，浏览器访问 [本机工作台](http://127.0.0.1:8765/)。启动页面不会分派开发任务。
 
-[桌面聊天入口](workflow/README.md#在-codex-中使用)使用 `python -m workbench.workflow --chat` 将需求交给项目经理。实际执行须在本轮明确授权，宿主按计划安排开发、独立测试和只读审查。
+桌面 Codex 用 `Pilot 规划 ` 发起只读规划。旧工作台自动开发与续跑已退役，监测台继续展示历史记录。 [桌面聊天入口](workflow/README.md#在-codex-中使用)
 
 | 目录 | 职责 |
 | --- | --- |
 | [knowledge/](knowledge/README.md) | 汇总经验证的开发经验，维护本机检索索引和使用回执。 |
-| [agents/](agents/README.md) | 开发角色。维护项目经理、前端开发、后端开发、测试工程师和代码审查员的职责、提示词与注册信息。 |
+| [agents/](agents/README.md) | Pilot 和原生项目经理的职责、角色定义与回执契约。 |
 | [retrieval/](retrieval/README.md) | 代码检索。在授权范围内定位实现、接口、直接调用方和相关测试，标出同名定义和缺失证据。 |
 | [context/](context/README.md) | 任务上下文。按任务、角色权限和文件版本组织检索结果与交接资料，控制输入预算。 |
 | [tools/](tools/README.md) | 工具管理。定义工具参数、授权检查、执行与结果校验，合并可独立完成的只读查询。 |
-| [workflow/](workflow/README.md) | 工作流编排。管理任务路由、角色顺序、人工决策、取消和恢复。 |
+| [workflow/](workflow/README.md) | Pilot 规划入口、复核与旧任务历史查询。 |
 | [models/](models/README.md) | 模型接入。集中管理工作台的模型客户端、调用和结构化输出，区分模型不可用、响应无效和有效空结果。 |
 | [monitor/](monitor/README.md) | 监测台。提供桌面浏览器界面和配套 API，展示任务进度、工具事件和评测结果。 |
 | [evaluation/](evaluation/README.md) | 评测系统。管理评测数据、运行和判分，比较代码检索质量、任务通过率、耗时与 Token 用量。 |

@@ -58,30 +58,22 @@ uv run --locked python -m workbench.monitor
 
 1. **看一条任务的执行记录。** 用 [Agent 监测台截图](#agent-监测台)讲解请求历史、角色节点和工具回执。本机已有工作台请求时，在[监测台](http://127.0.0.1:8765/)选择一条记录，切换「流程图」与「时间线」，再点击角色节点查看用量。全新环境用截图讲解这一步。
 2. **比较代码检索方案。** 在 [Gemma 评测](http://127.0.0.1:8765/#gemma)打开「模拟对照」，切换任一列的检索日志，再选择「仅看通过率」。观察汇总数值和各题组的变化。初次安装即可体验。
-3. **生成可回查的工作流报告。** 在另一个终端运行下方命令，再打开[评测实验](http://127.0.0.1:8765/#experiments)，刷新并查看「LangSmith 本地评测」。报告列出 12 个场景的断言和 17 个预期状态分支。这项实验在本机使用模拟角色执行，报告写入本机评测库。[离线评测说明](workbench/monitor/README.md#langsmith-本地评测)
-
-```powershell
-uv run --locked --no-cache python -m workbench.evaluation.benchmark --langsmith
-```
+3. **查看历史工作流报告。** 在[评测实验](http://127.0.0.1:8765/#experiments)打开「LangSmith 本地评测」，查看已有轮次的场景、状态分支和断言结果。
 
 ### 接入真实 Agent
 
-在 Codex 桌面项目聊天直接说明 JobPilot 需求，默认由工作台项目经理对接。项目经理梳理需求和分工，实际执行由宿主核对本轮授权。五个角色沿用本机 Codex CLI 登录，由工作台建立原生会话。配置本机 Ollama 后可使用 Gemma 辅助。[工作流入口](workbench/workflow/README.md#在-codex-中使用) · [本机 Gemma](workbench/workflow/README.md#本机-gemma)
+在 JobPilot 的 Codex 项目聊天中用 `Pilot 规划 ` 发起只读规划。Pilot 根据本轮目标委派原生项目经理并复核规划。实际开发走桌面 Codex 直接开发流程，旧工作台任务与评测结果可在监测台查询。 [工作流入口](workbench/workflow/README.md#在-codex-中使用)
 
 ## 项目架构
 
 ```mermaid
 flowchart LR
-    request["显式工作台请求"] --> workflow["Python 工作流<br/>意图识别、授权与调度"]
-    workflow --> roles["LangChain 开发角色"]
-    roles --> runtime["模型适配<br/>Codex CLI / Ollama Gemma"]
-    roles --> tools["工具宿主<br/>代码检索与上下文"]
-    roles -->|按需查询| knowledge["开发知识库"]
-    workflow --> records["SQLite 任务快照<br/>JSONL 脱敏事件"]
-    roles --> records
+    request["桌面 Codex 规划请求"] --> pilot["Pilot<br/>规划决定和复核"]
+    pilot -->|同一任务回执| host["桌面宿主"]
+    host --> manager["原生 Pilot 项目经理"]
+    pilot --> records["历史 SQLite 快照<br/>JSONL 监测事件"]
     browser["桌面浏览器<br/>React / TypeScript"] --> monitor["FastAPI 监测服务"]
     monitor -->|读取| records
-    monitor -->|人工决策关联原任务| records
     monitor -->|读取| evaluation["离线评测归档"]
 ```
 
@@ -94,7 +86,7 @@ flowchart LR
 | [评测](workbench/evaluation/README.md) | 维护题库、独立运行、判分和报告。SWE 在隔离副本上验收候选补丁，隐藏检查与作答输入隔离。 |
 | [共享后端](backend/README.md) | 提供配置、应用日志、本机 BGE 向量编码和 Ollama 模型访问。工作台开发事件使用独立的日志入口。 |
 
-任务快照保存计划、版本和回执，脱敏事件用于回放角色与工具调用。遇到监测中断或结果待核实时，工作流暂停调度，恢复时重新核对原任务、当前版本和授权。详细设计见[工作台架构](workbench/ARCHITECTURE.md)与[共享模块架构](ARCHITECTURE.md)。
+历史任务快照保存计划、版本和回执，脱敏事件用于回放角色与工具调用。Pilot 规划和复核使用同一监测请求编号。详细设计见[工作台架构](workbench/ARCHITECTURE.md)与[共享模块架构](ARCHITECTURE.md)。
 
 ## 验证与评测
 

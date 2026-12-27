@@ -262,28 +262,32 @@ def test_definition_query_skips_semantic_search_for_references(
     scores.assert_not_called()
 
 
-def test_manager_uses_named_file_callback(repo: Path, scores: Mock, model: Mock) -> None:
+def test_readonly_pilot_does_not_use_the_named_file_callback(
+    repo: Path, scores: Mock, model: Mock
+) -> None:
     observer = BaseCallbackHandler()
     fake = FakeListChatModel(responses=["完成"], callbacks=[observer])
-    manager = role_agents._create_role_agent(Role.PROJECT_MANAGER, fake)
+    pilot = role_agents._create_role_agent(Role.PILOT, fake)
     with (
         patch.object(observer, "on_chat_model_start") as started,
         retrieval_session(_TASK, "gemma_code"),
     ):
         role_agents.invoke_role(
-            manager,
+            pilot,
             text=_TASK,
             history=[],
             material=None,
             context=ProjectContext(root=repo, workbench=True),
             request_id="a" * 32,
-            phase="document",
+            phase=None,
             execution_role=None,
         )
         [[system, *_]] = started.call_args.args[1]
-        assert f"{_FILE}:settle L11-13" in system.content and "private-body" not in system.content
-    scores.assert_called_once()
-    model.assert_called_once()
+        assert (
+            f"{_FILE}:settle L11-13" not in system.content and "private-body" not in system.content
+        )
+    scores.assert_not_called()
+    model.assert_not_called()
 
 
 def test_presearch_recovers_when_no_early_hint(repo: Path, scores: Mock, model: Mock) -> None:

@@ -33,7 +33,7 @@
   },
   "development": {
     "enabled": true,
-    "auto_route": true,
+    "auto_route": false,
     "agent_provider": "codex",
     "project_retrieval": "static",
     "capture": {

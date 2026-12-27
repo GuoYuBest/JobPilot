@@ -29,7 +29,7 @@
     "workbench/models/query_features.py:extract_features",
     "workbench/agents/role_agents.py:_create_role_agent",
     "workbench/agents/role_agents.py:_extract_task_focus",
-    "workbench/agents/role_prompts.py:role_instructions",
+    "workbench/workflow/entry.py:_invoke_pilot",
     "workbench/context/workbench_docs.py:_compact_role_rules",
     "workbench/context/workbench_docs.py:scope_document"
   ],
@@ -110,12 +110,12 @@
     },
     {
       "id": "W09",
-      "question": "项目经理在分析需求和拆分任务时应获得不同的指令。只定位从运行配置读取当前阶段并组装系统消息的角色构建函数，以及依据角色与阶段选择提示词的函数。",
+      "question": "定位工作台 Pilot 的两个函数：一个校验任务编号、建立只读模型调用并校验回执，另一个构建角色 Runnable，在模型调用前合并项目资料和角色指令。",
       "expected": [
         "workbench/agents/role_agents.py:_create_role_agent",
-        "workbench/agents/role_prompts.py:role_instructions"
+        "workbench/workflow/entry.py:_invoke_pilot"
       ],
-      "reason": "动态提示在创建角色时定义，读取阶段并调用指令选择函数。后者仅为项目经理的文档和拆分阶段选择专属指令。"
+      "reason": "Pilot 的只读入口校验任务编号与结构化回执；角色构建函数在模型调用前拼接独立的项目资料与角色指令。"
     },
     {
       "id": "W10",

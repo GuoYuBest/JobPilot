@@ -11,7 +11,7 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
 
-from backend.config import get_development_settings, get_local_llm
+from backend.config import get_development_settings
 from workbench.logger.llm_log import get_llm_log_directory
 from workbench.logger.swe_usage import TurnMeter, measure_trial
 from workbench.models.agent_runtime import AgentProvider
@@ -19,16 +19,10 @@ from workbench.models.codex_workspace import configured_codex_model, evaluation_
 from workbench.monitor.backend.event_feed import iter_history
 from workbench.monitor.backend.monitor_events import MonitorEvent
 from workbench.tools.file_snapshot import read_snapshot
-from workbench.workflow.delivery import delivery_gap
-from workbench.workflow.entry import (
-    ChatRequest,
-    development_build_id,
-    get_development_task,
-    run_development,
-)
+from workbench.workflow.request_logging import development_build_id
+from workbench.workflow.task_store import get_development_task
 
 from .gp_case import GP_LIMIT_TASK, GP_TASK, calibrate_gp, gp_checks, gp_materials
-from .gp_scope import gp_root, gp_trial, limit_scope
 from .swe_dataset import DOCUMENT_REVISION, Task, base_commit, command, extract_patch, prepare
 from .swe_trial import TrialReceipt, _direct, _record_stages
 
@@ -150,8 +144,10 @@ def _time_call(result: dict[str, Any]) -> Iterator[None]:
 
 
 def _attempt(folder: Path, provider: Side, case: Task, *, assist_padding: bool = False) -> None:
+    if provider != "direct" or assist_padding:
+        raise ValueError("旧工作台角色的 GP 运行已退役")
     dest = folder / provider
-    model = get_local_llm().require_ollama() if provider == "gemma" else configured_codex_model()
+    model = configured_codex_model()
     dest.mkdir()
     result: dict[str, Any] = dict(
         model=model,
@@ -166,83 +162,43 @@ def _attempt(folder: Path, provider: Side, case: Task, *, assist_padding: bool =
         output_tokens=None,
         build=development_build_id(),
     )
-    if assist_padding:
-        result["assist_padding"] = True
     try:
         with evaluation_workspace(model) as root:
             prepare(root, base_commit(case), case)
             print(case.id, provider, model, "ready", flush=True)
-            if provider == "direct":
-                result["reason"] = "直连调用未确认"
-                with measure_trial() as meters, _time_call(result):
-                    inputs, outputs = _direct(case, root)
-                row = dict(
-                    role="direct",
-                    phase="direct",
+            result["reason"] = "直连调用未确认"
+            with measure_trial() as meters, _time_call(result):
+                inputs, outputs = _direct(case, root)
+            row = dict(
+                role="direct",
+                phase="direct",
+                elapsed_ms=result["elapsed_ms"],
+                input_tokens=inputs,
+                output_tokens=outputs,
+            )
+            if len(meters) == 1 and meters[0].role == "direct":
+                _add_counters(row, meters[0])
+                # 沿用 JP 的逐响应白名单统计，不保存命令或工具正文。
+                trace = TrialReceipt(
+                    status="error",
+                    reason="仅供计量",
                     elapsed_ms=result["elapsed_ms"],
                     input_tokens=inputs,
                     output_tokens=outputs,
+                    fixed=None,
+                    retained=None,
+                    request_id=None,
                 )
-                if len(meters) == 1 and meters[0].role == "direct":
-                    _add_counters(row, meters[0])
-                    # 沿用 JP 的逐响应白名单统计，不保存命令或工具正文。
-                    trace = TrialReceipt(
-                        status="error",
-                        reason="仅供计量",
-                        elapsed_ms=result["elapsed_ms"],
-                        input_tokens=inputs,
-                        output_tokens=outputs,
-                        fixed=None,
-                        retained=None,
-                        request_id=None,
+                _record_stages(trace, meters, dest)
+                if trace.stages:
+                    _save(
+                        dest / "metrics.json",
+                        trace.model_dump(
+                            mode="json",
+                            include={"stages", "tool_counts", "cache_calls", "tool_trace"},
+                        ),
                     )
-                    _record_stages(trace, meters, dest)
-                    if trace.stages:
-                        _save(
-                            dest / "metrics.json",
-                            trace.model_dump(
-                                mode="json",
-                                include={"stages", "tool_counts", "cache_calls", "tool_trace"},
-                            ),
-                        )
-                result.update(input_tokens=inputs, output_tokens=outputs, stages=[row])
-            else:
-                result["reason"] = "未取得完整工作台回执"
-                with (
-                    measure_trial() as meters,
-                    gp_trial(root, provider, case, assist_padding=assist_padding),
-                ):
-                    with _time_call(result):
-                        reply = run_development(case.prompt, agent=provider, execute=True)
-                    rid = reply.request_id
-                    if not rid or gp_root(rid, provider) != root:
-                        return
-                    if case == GP_LIMIT_TASK and provider == "gemma":
-                        result["diagnostics"] = limit_scope(rid).diagnostics.model_dump()
-                        result["engineering"] = limit_scope(rid).cost.model_dump()
-                result["request_id"] = rid
-                print(rid, reply.status, reply.intent, flush=True)
-                task = get_development_task(rid)
-                rows = _stages(rid, provider, meters) if task and task.request_id == rid else []
-                result["stages"] = rows
-                for key in ("input_tokens", "output_tokens"):
-                    if rows and all(r[key] is not None for r in rows):
-                        result[key] = sum(r[key] for r in rows)
-                if not (
-                    task
-                    and task.request_id == rid
-                    and task.is_evaluation
-                    and task.request == ChatRequest(text=case.prompt)
-                    and reply.status == "routed"
-                    and reply.intent == "execution"
-                    and reply.breakdown
-                    and reply.reuse_reviews
-                    and delivery_gap(task.state) is None
-                ):
-                    result["status"] = "error" if reply.status == "error" else "blocked"
-                    result["reason"] = f"工作台未交付，状态 {reply.status}，未重派"
-                    return
-                result["repair_rounds"] = task.state.repair_rounds
+            result.update(input_tokens=inputs, output_tokens=outputs, stages=[row])
             result["reason"] = "补丁未通过范围核验"
             patch = extract_patch(root, case)
             tests = command(root, "git", "diff", "--cached", "--no-ext-diff", "HEAD", "--", "tests")
@@ -299,17 +255,14 @@ def main() -> None:
     parser.add_argument("name")
     parser.add_argument("--agent", choices=("direct", "codex", "gemma"))
     parser.add_argument("--execute", action="store_true")
-    parser.add_argument("--assist-padding", action="store_true", help="启用 GP-002 空白断言辅助")
     args = parser.parse_args()
     if not re.fullmatch(r"gp-00[12]-[a-z0-9-]{1,48}", args.name):
         parser.error("轮次必须以 gp-001- 或 gp-002- 开头")
+    if args.action == "run" and args.agent not in (None, "direct"):
+        parser.error("旧工作台角色的 GP 运行已退役")
     case = GP_LIMIT_TASK if args.name.startswith("gp-002-") else GP_TASK
     if case == GP_LIMIT_TASK and args.agent == "codex":
-        parser.error("GP-002 使用 direct 直连或 gemma 工作台")
-    if args.assist_padding and (
-        case != GP_LIMIT_TASK or args.action != "run" or args.agent != "gemma" or not args.execute
-    ):
-        parser.error("--assist-padding 仅允许 GP-002 run --agent gemma --execute")
+        parser.error("GP-002 没有 Codex 工作台评测侧")
     if (args.action in ("run", "grade")) != bool(args.agent) or args.execute != (
         args.action == "run"
     ):
@@ -341,11 +294,10 @@ def main() -> None:
     ):
         raise ValueError("轮次与校准材料不符")
     if args.action == "run":
-        Context().run(_attempt, folder, args.agent, case, assist_padding=args.assist_padding)
-        if args.agent != "codex":
-            receipt = json.loads(read_snapshot(folder / args.agent / "receipt.json", 1024**2))
-            if receipt["status"] in ("blocked", "error"):
-                _publish(folder, case)
+        Context().run(_attempt, folder, args.agent, case)
+        receipt = json.loads(read_snapshot(folder / args.agent / "receipt.json", 1024**2))
+        if receipt["status"] in ("blocked", "error"):
+            _publish(folder, case)
     elif args.action == "grade":
         _grade(folder, args.agent, json.loads(raw), case)
         if args.agent != "codex":

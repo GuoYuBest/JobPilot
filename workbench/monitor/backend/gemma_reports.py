@@ -13,7 +13,12 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from workbench.evaluation.code_eval import _summary
 from workbench.evaluation.evidence_report import EvidenceReport
-from workbench.evaluation.retrieval_eval import matching_ranks, ranking_bank, snapshot_digest
+from workbench.evaluation.retrieval_eval import (
+    historical_ranking_banks,
+    matching_ranks,
+    ranking_bank,
+    snapshot_digest,
+)
 from workbench.logger.event_labels import is_model_label
 from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.retrieval_scope import is_public_source
@@ -512,14 +517,17 @@ def read_gemma_reports(directory: Path) -> GemmaReports:
         return GemmaReports(unavailable=True)
     if len(files) > _MAX_REPORTS:
         result.limited = True
-    try:
-        bank = (
-            ranking_bank()
-            if any(p.parent.name.startswith("retrieval-") for _, p in files)
-            else None
-        )
-    except (ValueError, RuntimeError, OSError):
-        bank = None
+    banks: dict[str, dict[str, list[str]]] = {}
+    if any(p.parent.name.startswith("retrieval-") for _, p in files):
+        try:
+            banks.update(historical_ranking_banks())
+        except (ValueError, RuntimeError, OSError):
+            pass
+        try:
+            current_id, current_expected = ranking_bank()
+            banks[current_id] = current_expected
+        except (ValueError, RuntimeError, OSError):
+            pass
     for modified, path in sorted(files, reverse=True)[:_MAX_REPORTS]:
         try:
             timestamp = datetime.fromtimestamp(modified / 10**9, UTC).isoformat()
@@ -541,8 +549,16 @@ def read_gemma_reports(directory: Path) -> GemmaReports:
                 result.evidence.append(evidence)
             elif path.name == "metrics.json":
                 result.delivery.append(_read_delivery(data, name, timestamp))
-            elif report := _read_retrieval(data, name, timestamp, directory, bank):
-                result.retrieval.append(report)
+            else:
+                bank_id = data.get("bank_sha256") if isinstance(data, dict) else None
+                expected = banks.get(bank_id) if isinstance(bank_id, str) else None
+                bank = (
+                    (bank_id, expected)
+                    if isinstance(bank_id, str) and expected is not None
+                    else None
+                )
+                if report := _read_retrieval(data, name, timestamp, directory, bank):
+                    result.retrieval.append(report)
         except (OSError, RuntimeError, ValueError, OverflowError):
             result.skipped += 1
     result.evidence.sort(key=lambda r: datetime.fromisoformat(r.timestamp), reverse=True)

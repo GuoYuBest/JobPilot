@@ -7,9 +7,10 @@ from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
+from typing import Annotated
 from uuid import uuid4
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from backend.config import get_assist_llm
 from workbench.evaluation.code_cases import Search
@@ -26,6 +27,7 @@ from workbench.tools.retrieval_scope import load_sources
 
 _ROOT = Path(__file__).resolve().parents[2]
 _BANK = Path(__file__).with_name("retrieval-cases.json")
+_RANKING_HISTORY = Path(__file__).with_name("retrieval-ranking-history.json")
 
 
 class Case(Search):
@@ -115,6 +117,21 @@ def ranking_bank() -> tuple[str, dict[str, list[str]]]:
     if len(expected) != len(cases) or any(len(set(v)) != len(v) for v in expected.values()):
         raise ValueError("排序题库包含重复项")
     return sha256(raw).hexdigest(), expected
+
+
+class _RankingHistory(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    bank_sha256: list[Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]]
+    expected: dict[str, list[str]]
+
+
+def historical_ranking_banks() -> dict[str, dict[str, list[str]]]:
+    """只为已冻结题库的原始指纹恢复主定义答案。"""
+    raw = read_snapshot(_RANKING_HISTORY, 128 * 1024).decode("utf-8")
+    record = _RankingHistory.model_validate(parse_unique_json(raw))
+    if not record.expected or any(len(set(v)) != len(v) for v in record.expected.values()):
+        raise ValueError("历史排序答案为空或包含重复项")
+    return dict.fromkeys(record.bank_sha256, record.expected)
 
 
 def matching_ranks(names: tuple[str, ...], expected: list[str]) -> list[int]:

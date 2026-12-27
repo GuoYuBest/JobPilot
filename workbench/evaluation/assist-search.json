@@ -103,7 +103,7 @@
   },
   {
     "id": "C06",
-    "task": "查找项目经理进入拆分阶段后切换角色提示词的代码。",
+    "task": "查找协调角色提示词如何由公共规则、质量规则和 Pilot 专用指令拼接。",
     "tool": "inspect_code",
     "query": "prompt",
     "context_lines": 0,
@@ -112,6 +112,7 @@
       "workbench/agents/role_prompts.py",
       "workbench/context/context_compression.py",
       "workbench/context/role_evidence.py",
+      "workbench/models/codex_model.py",
       "workbench/models/codex_process.py",
       "workbench/models/fork_warmup.py"
     ],
@@ -119,7 +120,7 @@
       "workbench/agents/role_prompts.py"
     ],
     "anchors": [
-      "prompt = _compose_prompt(BREAKDOWN_PROMPT)"
+      "prompt=\"\\n\\n\".join((COMMON_RULES, CODE_QUALITY_RULES, PILOT_PROMPT))"
     ]
   },
   {
@@ -411,44 +412,46 @@
   },
   {
     "id": "C21",
-    "task": "核对交付确认命令如何校验回执版本以及已有交付状态。",
+    "task": "核对历史开发任务快照如何校验交付回执关联的任务版本。",
     "tool": "search_code",
     "query": "delivery",
     "context_lines": 2,
     "paths": [
+      "workbench/monitor/backend/daily_api.py",
       "workbench/monitor/backend/task_api.py",
-      "workbench/workflow/confirm_delivery.py",
+      "workbench/workflow/delivery.py",
       "workbench/workflow/intent/development_flow.py",
-      "workbench/workflow/intent/task_state.py",
-      "workbench/workflow/intent/work_plan.py"
+      "workbench/workflow/task_store.py"
     ],
     "expected": [
-      "workbench/workflow/confirm_delivery.py"
+      "workbench/workflow/task_store.py"
     ],
     "anchors": [
-      "task.revision != receipt.revision"
+      "self.delivery.revision + 1 != self.revision"
     ]
   },
   {
     "id": "C22",
-    "task": "检查任务接口按可执行动作签发决策凭证和工作流应用人工决策的两处代码。",
+    "task": "检查历史任务详情如何表示没有决策凭证，以及旧工作流人工决策入口的位置。",
     "tool": "inspect_code",
     "query": "decision",
     "context_lines": 0,
     "paths": [
       "workbench/monitor/backend/task_api.py",
+      "workbench/tools/retrieval_scope.py",
       "workbench/workflow/entry.py",
       "workbench/workflow/intent/intent_router.py",
       "workbench/workflow/intent/role_dispatch.py",
       "workbench/workflow/intent/task_state.py",
-      "workbench/workflow/task_decisions.py"
+      "workbench/workflow/task_decisions.py",
+      "workbench/workflow/task_store.py"
     ],
     "expected": [
       "workbench/monitor/backend/task_api.py",
       "workbench/workflow/task_decisions.py"
     ],
     "anchors": [
-      "decision_token=sign",
+      "decision_token=None",
       "def apply_task_decision"
     ]
   },
@@ -604,12 +607,12 @@
     "context_lines": 0,
     "paths": [
       "workbench/monitor/backend/assist_api.py",
+      "workbench/monitor/backend/candidate_api.py",
       "workbench/monitor/backend/model_settings_api.py",
       "workbench/monitor/backend/monitor_api.py",
       "workbench/monitor/backend/monitor_events.py",
       "workbench/monitor/backend/quiz_api.py",
       "workbench/monitor/backend/task_api.py",
-      "workbench/workflow/entry.py",
       "workbench/workflow/intent/intent_router.py"
     ],
     "expected": [

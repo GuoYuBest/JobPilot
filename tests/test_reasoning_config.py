@@ -12,10 +12,9 @@ from langchain_core.runnables.config import set_config_context
 from pydantic import ValidationError
 
 from backend.config import DevelopmentLogSettings, DevelopmentSettings, ReasoningSettings
-from workbench.agents import Role
+from workbench.agents import ROLE_PROMPTS, Role
 from workbench.agents.prompts.shared_rules import CODE_QUALITY_RULES, COMMON_RULES, WORKBENCH_RULES
 from workbench.agents.role_agents import PROJECT_PREFIX_CHARS, WORKBENCH_SCOPE
-from workbench.agents.role_prompts import role_instructions
 from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
 from workbench.logger.swe_usage import measure_trial
 from workbench.models.codex_model import CodexChatModel, _split_warm_rules
@@ -27,8 +26,8 @@ def test_warm_rules_match_only_fixed_role_prefix(common: str) -> None:
     expected = f"{common}\n\n{CODE_QUALITY_RULES}\n\n"
     # 资料中的相同文本不可充当角色边界。
     document = expected + "虚构项目文档，角色材料。"
-    for role in Role:
-        instructions = role_instructions(role, "task")
+    for role in ROLE_PROMPTS:
+        instructions = ROLE_PROMPTS[role]
         assert instructions.startswith(COMMON_RULES)
         instructions = common + instructions[len(COMMON_RULES) :]
         body = document + instructions
@@ -69,16 +68,6 @@ def test_reject_invalid_reasoning_config(config: dict[str, str]) -> None:
 @pytest.mark.parametrize(
     ("role", "phase", "granted", "requested", "expected_model"),
     [
-        (Role.PROJECT_MANAGER, None, False, None, "base"),
-        (Role.PROJECT_MANAGER, "document", False, "high", "planner"),
-        (Role.PROJECT_MANAGER, "breakdown", False, None, "planner"),
-        (Role.BACKEND_DEVELOPER, "task", True, "xhigh", "expert"),
-        (Role.BACKEND_DEVELOPER, "repair", True, "medium", "planner"),
-        (Role.FRONTEND_DEVELOPER, "repair", True, "high", "expert"),
-        (Role.TEST_ENGINEER, "test", True, "low", "base"),
-        (Role.CODE_REVIEWER, "review", False, "high", "expert"),
-        (Role.BACKEND_DEVELOPER, "task", True, None, "base"),
-        (Role.BACKEND_DEVELOPER, "task", False, "high", "base"),
         (None, None, False, "high", "classifier"),
     ],
 )

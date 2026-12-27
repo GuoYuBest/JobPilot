@@ -282,6 +282,8 @@ class CodexChatModel(BaseChatModel):
         run_manager: CallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
+        if self.role is not None and self.role not in ROLE_REGISTRY:
+            raise ValueError("旧工作台角色已退役")
         if stop:
             raise ValueError("Codex CLI 不支持 stop 参数")
         if not self.settings.enabled or CHILD_MARKER in os.environ:

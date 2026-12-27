@@ -1,8 +1,5 @@
 """工作台主角色后端与单次请求配置。所有外部模型调用均使用模拟。"""
 
-import io
-import json
-import sys
 from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -18,21 +15,10 @@ from backend.config import (
     get_development_settings,
 )
 from backend.config.settings import LocalModels
-from workbench.agents import ROLE_REGISTRY, Role
+from workbench.agents import Role
 from workbench.logger import shutdown_llm_logging
 from workbench.models.codex_model import CodexChatModel
-from workbench.workflow import __main__ as cli
-from workbench.workflow.entry import ChatRequest, run_development
-
-
-def _decision(role: Role) -> AIMessage:
-    decision = dict(
-        intent="discussion",
-        summary="模拟需求",
-        targets=[dict(role=role.value, capability=ROLE_REGISTRY[role].capability, optional=False)],
-        question=None,
-    )
-    return AIMessage(content=json.dumps(decision, ensure_ascii=False))
+from workbench.workflow.entry import ChatRequest, run_development, run_pilot
 
 
 @pytest.fixture
@@ -44,7 +30,6 @@ def local(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Mock]:
         logging=DevelopmentLogSettings(directory=tmp_path),
     )
     monkeypatch.setattr("backend.config._development", settings)
-    monkeypatch.setattr("workbench.workflow.intent.intent_router._router", None)
     monkeypatch.setattr("workbench.workflow.entry._service", None)
     monkeypatch.setattr("workbench.agents.role_agents._agents", {})
     monkeypatch.setattr(
@@ -53,7 +38,6 @@ def local(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Mock]:
     monkeypatch.setattr(
         "workbench.workflow.task_store._get_task_path", lambda: tmp_path / "tasks.db"
     )
-    monkeypatch.setattr("workbench.workflow.entry.save_request_summary", Mock())
     monkeypatch.delenv("JOBPILOT_CODEX_CHILD", raising=False)
     with (
         patch("workbench.models.agent_runtime.run_gemma", side_effect=AssertionError) as gemma,
@@ -64,25 +48,6 @@ def local(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Mock]:
             gemma.assert_not_called()
         finally:
             shutdown_llm_logging()
-
-
-@pytest.mark.parametrize(
-    "role", [role for role, entry in ROLE_REGISTRY.items() if entry.is_routable]
-)
-def test_legacy_preference_routes_all_roles_to_codex(
-    local: Mock, monkeypatch: pytest.MonkeyPatch, role: Role
-) -> None:
-    settings = DevelopmentSettings.model_validate(
-        get_development_settings().model_dump() | {"agent_provider": "gemma"}
-    )
-    monkeypatch.setattr("backend.config._development", settings)
-    local.side_effect = [
-        ChatResult(generations=[ChatGeneration(message=message)])
-        for message in (_decision(role), AIMessage(content="模拟答复"))
-    ]
-    result = run_development("只读分析")
-    assert (result.status, result.roles, result.message) == ("routed", (role,), "模拟答复")
-    assert local.call_count == 2
 
 
 @pytest.mark.parametrize(
@@ -99,24 +64,7 @@ def test_reject_gemma_role_before_model(
 ) -> None:
     result = run_development(text, agent="gemma", execute=execute, test_targets=targets)
     assert result.status == "unavailable"
-    assert result.request_id and result.monitor_url
-    local.assert_not_called()
-
-
-def test_unreadable_defaults_do_not_start_an_agent(local: Mock) -> None:
-    with patch("workbench.workflow.entry.capture_development_snapshot", side_effect=ValueError):
-        result = run_development("只读")
-    assert result.status == "error" and result.request_id and result.monitor_url
-    local.assert_not_called()
-
-
-def test_cli_rejects_gemma_role(local: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sys, "argv", ["workflow", "--agent", "gemma"])
-    output = io.BytesIO()
-    monkeypatch.setattr(sys, "stdin", Mock(buffer=io.BytesIO(b"review")))
-    monkeypatch.setattr(sys, "stdout", Mock(buffer=output))
-    assert cli.main() == 1
-    assert json.loads(output.getvalue())["status"] == "unavailable"
+    assert result.request_id is None and result.monitor_url is None
     local.assert_not_called()
 
 
@@ -139,15 +87,23 @@ def test_role_adapters_follow_the_snapshot_at_request_start(
 
     def generate(model: CodexChatModel, *args: object, **kwargs: object) -> ChatResult:
         observed.append((model.settings, get_assist_llm("retrieval").model))
-        if model.role is None:
-            monkeypatch.setattr("backend.config._development", updated)
-            monkeypatch.setattr("backend.config._local_models", selected)
-            message = _decision(Role.CODE_REVIEWER)
-        else:
-            message = AIMessage(content="核对完成")
+        assert model.role is Role.PILOT
+        monkeypatch.setattr("backend.config._development", updated)
+        monkeypatch.setattr("backend.config._local_models", selected)
+        message = AIMessage(content='{"task_id":"test-pilot","action":"stop","reason":"模拟复核"}')
         return ChatResult(generations=[ChatGeneration(message=message)])
 
     with patch.object(CodexChatModel, "_generate", new=generate):
-        assert run_development("先检查日志").status == "routed"
-        assert run_development("再检查配置").status == "routed"
-    assert observed == [(original, "gemma4:12b")] * 2 + [(updated, "gemma3:4b")] * 2
+        assert run_pilot("先检查日志", task_id="test-pilot").action == "stop"
+        assert run_pilot("再检查配置", task_id="test-pilot").action == "stop"
+
+    assert observed == [(original, "gemma4:12b"), (updated, "gemma3:4b")]
+
+
+def test_unreadable_defaults_do_not_start_pilot(local: Mock) -> None:
+    with (
+        patch("workbench.workflow.entry.capture_development_snapshot", side_effect=ValueError),
+        pytest.raises(ValueError),
+    ):
+        run_pilot("只读检查", task_id="test-pilot")
+    local.assert_not_called()

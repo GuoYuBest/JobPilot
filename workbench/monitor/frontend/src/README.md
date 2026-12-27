@@ -110,21 +110,18 @@ RAG 效果、知识库、RAG 检索和错误案例库不依赖实时日志。在
 
 已核对 LangChain 1.7.0 的 `TodoListMiddleware`。其 `write_todos` 工具用模型生成的计划替换当前列表，只含内容和状态。跨请求的人工问题清单需要分类、优先级及独立持久化，在前端复用 React、原生 dialog、Web Storage 和现有图标。无新增依赖、提示词、文档处理、检索、模型调用或计时回调。[测试](todos.test.ts)覆盖排序筛选、无效数据、本地更改合并、写入失败、旧版本编辑和请求切换。
 
-## 原任务与人工决定
+## 原任务历史
 
 [任务提示](TaskGuidance.tsx) 只读取同版 [TaskView](task-api.ts)。`defect_batches` 为必填数组，按宿主顺序验证测试来源、开发目标、已完成修复轮数和待修编号。批次下标对应退回回执的 `round`。测试按测试编号匹配，审查按整组目标核对，重复的审查说明只显示一次。缺失或冲突时提示无法核实。原文仅作纯文本，页面不读取内部缺陷对象，也不从日志、工具失败或回执措辞推断退回。复用任务快照和操作权限，不增加请求或模型调用。LangChain 运行回调不提供原任务的修复批次或授权状态。见[接口反例](task-api.test.ts)和[组件回归](task-panel.test.ts)。
 
-- [task-api.ts](task-api.ts) 使用浏览器 `fetch` 同源读取 [任务列表、详情与决定回执](../../backend/README.md#原任务人工决策)，禁止缓存和重定向。沿用 [workflow.ts](workflow.ts) 的角色、任务字段和依赖引用校验，额外核对任务库的 32 位十六进制编号、版本、可用操作、可空字段、授权要求和时间线。浏览器不计算执行顺序或授予角色权限。
-- [Monitor.tsx](Monitor.tsx) 在执行流程及节点详情之后、事件日志之前挂载 [PlanDetails.tsx](PlanDetails.tsx)。没有流程图的历史任务由 [TaskPanel.tsx](TaskPanel.tsx) 在原任务内展示。展示同版快照的目标、范围、验收和原编号子任务。按编号关联 `receipts`，分轮次以纯文本呈现角色回执。没有原任务时保留日志摘要。两项标签常驻，空列表不计算完成比例。复用 `useTaskRead` 区分加载、失败和空结果。原任务待授权时自动展开。
+- [task-api.ts](task-api.ts) 使用浏览器 `fetch` 同源读取 [任务列表和详情](../../backend/README.md#原任务历史)，禁止缓存和重定向。沿用 [workflow.ts](workflow.ts) 的角色、任务字段和依赖引用校验，额外核对任务库的 32 位十六进制编号、版本、可空字段和时间线。
+- [Monitor.tsx](Monitor.tsx) 在执行流程及节点详情之后、事件日志之前挂载 [PlanDetails.tsx](PlanDetails.tsx)。没有流程图的历史任务由 [TaskPanel.tsx](TaskPanel.tsx) 展示同版快照的目标、范围、验收和原编号子任务。按编号关联 `receipts`，分轮次以纯文本呈现角色回执。没有原任务时保留日志摘要。复用 `useTaskRead` 区分加载、失败和空结果。
 - [development-progress.ts](development-progress.ts) 的 `planRows` 只用原任务 `completed_ids` 标记已保存的完成回执。实时记录中的请求、当前编号、角色、依赖和优先级一致时才显示运行提示。静默超时、已知停止原因、读取失败和连接中断时不推断运行或完成。
-- [use-task-read.ts](use-task-read.ts) 用 `AbortController` 丢弃旧读取。定期刷新编号索引，当前请求流程对象或请求状态变化时立即重读详情，拒绝版本回退。保留活动任务的定时核对，终态停止轮询。切换请求按编号重建面板，换版本清空答复草稿，令牌变化后重新勾选授权。刷新或连接恢复只读原任务。暂停事件流不会暂停任务。
-- 表单只提交当前版本的允许操作。令牌仅放在同源 POST 的 `X-JobPilot-Decision` 头。提交期间禁用按钮，确认返回 202 后重新核对进度。失败时不回显原始错误，版本冲突、网络中断或回执不符时只重读，绝不重发。人工时间线来自任务库，事件日志仍由 `exportLog` 仅导出 `trace.events`。
+- [use-task-read.ts](use-task-read.ts) 用 `AbortController` 丢弃旧读取。定期刷新编号索引，当前请求流程对象或请求状态变化时立即重读详情，拒绝版本回退。人工时间线来自任务库，事件日志仍由 `exportLog` 仅导出 `trace.events`。
 
-核对过 LangChain 1.7.0 的 `HumanInTheLoopMiddleware` 和 LangGraph 1.3.3 的 `interrupt`。它们分别处理模型工具审批和图节点暂停恢复，均不提供本机任务版本、同源令牌或浏览器操作界面。沿用后端已有监听器和耗时，页面只渲染 API 纯文本，无提示词编排、文档加载、HTML 解析、转换、切分、检索或模型调用。没有新增依赖。
+[接口测试](task-api.test.ts)和[历史任务组件测试](task-panel.test.ts)共用[虚构快照](task-fixtures.ts)。在前端目录运行 `npm test`，核对历史任务没有操作控件、等待和就绪状态只提供历史核对提示，以及刷新前后的回执、依赖、修复轮次和人工时间线。
 
-[接口测试](task-api.test.ts)和[人工决策组件测试](task-panel.test.ts)共用[虚构快照](task-fixtures.ts)。在前端目录运行 `npm test`，核对请求字段、同源令牌、错误提示、历史去重和回执隔离。组件测试从原链接进入，连续点击补充或确认，检查只发一次决定。核对只读确认与执行授权、过期版本和令牌、取消时当前步骤待核实、断线后手动重读，以及刷新前后的历史条数、依赖、修复轮次和人工时间线。
-
-Node 的类型擦除不支持 TSX，也没有浏览器 DOM。[测试页面](monitor-test-page.ts)用已锁定的 TypeScript `transpileModule` 和 Node `registerHooks` 临时加载组件，用 React `act` 和 React DOM `createRoot` 挂载 `Monitor`。测试模拟节点、日志快照、流程增量与 `fetch`，刷新通过卸载后按原链接重新挂载模拟。测试结束恢复全局对象。未连接真实服务，不验证样式、键盘焦点和浏览器刷新行为。桌面操作见[在原任务上答复](../README.md#在原任务上答复)。
+Node 的类型擦除不支持 TSX，也没有浏览器 DOM。[测试页面](monitor-test-page.ts)用已锁定的 TypeScript `transpileModule` 和 Node `registerHooks` 临时加载组件，用 React `act` 和 React DOM `createRoot` 挂载 `Monitor`。测试模拟节点、日志快照、流程增量与 `fetch`，刷新通过卸载后按原链接重新挂载模拟。测试结束恢复全局对象。未连接真实服务，不验证样式、键盘焦点和浏览器刷新行为。桌面操作见[查阅旧任务](../README.md#查阅旧任务)。
 
 ## 流程数据契约
 

@@ -100,8 +100,8 @@
     "task": "在 workbench/workflow/request_summaries.py 中，定位只读请求摘要的读取入口 read_request_summaries。规划时确认列表接口合并任务摘要的入口，开发时核对数据库加锁位置，测试时找出读取空摘要的现有断言。",
     "role": "development",
     "primary": "workbench/workflow/request_summaries.py:read_request_summaries",
-    "related": "workbench/workflow/task_store.py:lock_task_store",
-    "anchor": "with open_task_store() as db, _lock"
+    "related": "workbench/workflow/task_store.py:read_task_store",
+    "anchor": "with _lock:"
   },
   {
     "id": "C14",
@@ -116,7 +116,7 @@
     "task": "在 workbench/workflow/request_summaries.py 中，定位只读请求摘要的读取入口 read_request_summaries。规划时确认列表接口合并任务摘要的入口，开发时核对数据库加锁位置，测试时找出读取空摘要的现有断言。",
     "role": "testing",
     "primary": "workbench/workflow/request_summaries.py:read_request_summaries",
-    "related": "tests/test_development.py:test_readonly_summary_is_separate_from_tasks_and_logs",
+    "related": "tests/test_task_store.py:test_read_snapshot_never_initializes_storage",
     "anchor": "assert read_request_summaries() == {}"
   },
   {
@@ -145,7 +145,7 @@
   },
   {
     "id": "C19",
-    "task": "在 workbench/workflow/task_store.py 中，定位 TaskSession.save 的状态持久化入口。开发时追踪路由结果写入前的监测检查，审查取消冲突时的相邻版本约束，测试时核对旧快照只读阶段保持原样的用例。",
+    "task": "在 workbench/workflow/task_store.py 中，定位 TaskSession.save 的状态持久化入口。开发时追踪取消检查触发的最终状态写入，审查取消冲突时的相邻版本约束，测试时核对旧快照只读阶段保持原样的用例。",
     "role": "review",
     "primary": "workbench/workflow/task_store.py:TaskSession.save",
     "related": "workbench/workflow/task_store.py:TaskSession._check_cancellation",
@@ -153,19 +153,19 @@
   },
   {
     "id": "C20",
-    "task": "在 workbench/workflow/task_store.py 中，定位 TaskSession.save 的状态持久化入口。开发时追踪路由结果写入前的监测检查，审查取消冲突时的相邻版本约束，测试时核对旧快照只读阶段保持原样的用例。",
+    "task": "在 workbench/workflow/task_store.py 中，定位 TaskSession.save 的状态持久化入口。开发时追踪取消检查触发的最终状态写入，审查取消冲突时的相邻版本约束，测试时核对旧快照只读阶段保持原样的用例。",
     "role": "development",
     "primary": "workbench/workflow/task_store.py:TaskSession.save",
-    "related": "workbench/workflow/entry.py:_record_result",
-    "anchor": "if not is_request_tracked(session.request_id)"
+    "related": "workbench/workflow/task_store.py:check_cancellation",
+    "anchor": "TaskSession(task).save(status=\"cancelled\")"
   },
   {
     "id": "C21",
-    "task": "在 workbench/workflow/task_store.py 中，定位 TaskSession.save 的状态持久化入口。开发时追踪路由结果写入前的监测检查，审查取消冲突时的相邻版本约束，测试时核对旧快照只读阶段保持原样的用例。",
+    "task": "在 workbench/workflow/task_store.py 中，定位 TaskSession.save 的状态持久化入口。开发时追踪取消检查触发的最终状态写入，审查取消冲突时的相邻版本约束，测试时核对旧快照只读阶段保持原样的用例。",
     "role": "testing",
     "primary": "workbench/workflow/task_store.py:TaskSession.save",
-    "related": "tests/test_task_store.py:test_legacy_snapshot_upgrades_only_on_next_write",
-    "anchor": "assert task_path.read_bytes() == original"
+    "related": "tests/test_task_decisions.py:test_missing_dispatch_history_returns_read_failure_without_changing_snapshot",
+    "anchor": "assert db.execute(\"SELECT revision, snapshot, digest FROM tasks\").fetchone()"
   },
   {
     "id": "C22",

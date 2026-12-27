@@ -239,7 +239,7 @@ class _Session:
         )
         turn_tools: list[dict[str, object]] = []
         if standard_tools is True and isinstance(events.role, Role):
-            if self.can_write and not ROLE_REGISTRY[events.role].can_execute:
+            if self.can_write and not agent_tools.allows_role_verification(events.role):
                 raise ValueError("角色与工具权限不符")
             turn_tools = agent_tools.tool_specs(
                 self.can_write, role=events.role, review_diff_pages=self.review_diff_pages
@@ -1480,6 +1480,8 @@ def run_metered(
     test_receipt_recovery: bool = False,
 ) -> None:
     """运行一次已授权的 App Server 调用。"""
+    if isinstance(events.role, Role) and events.role not in ROLE_REGISTRY:
+        raise ValueError("旧工作台角色已退役")
     try:
         session = _Session(
             command,

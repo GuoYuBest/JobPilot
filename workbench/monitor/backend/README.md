@@ -84,7 +84,7 @@ POST `/api/cases/review` 限 32 KiB，按[严格契约](../../capture/cases.py)�
 
 ## 角色管理
 
-`GET /api/roles` 复用本机同源访问校验，从[角色注册表](../../agents/README.md#角色注册)返回 `{id, name, description, can_execute}` 数组。`can_execute` 表示角色具备执行能力，实际执行仍需当轮宿主授权。接口只读且不接受查询参数，响应不包含提示词或内部工具权限。见[监测接口回归](../../../tests/test_monitor_api.py)。
+`GET /api/roles` 复用本机同源访问校验，按 `{id, name, description, can_execute}` 返回当前主 Agent Pilot 与原生 Pilot 项目经理。原生项目经理的描述取自[项目 Codex 注册](../../../.codex/config.toml)。两个角色的 `can_execute` 均为 `false`。接口只读且不接受查询参数，响应不包含提示词或内部工具权限。见[监测接口回归](../../../tests/test_monitor_api.py)。
 
 ## Gemma 评测
 
@@ -264,27 +264,27 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 
 默认监测服务读取 [原任务快照](../../workflow/task_store.py)，按编号为开发请求附加 `delivery`，仅含首个证据缺口或确认状态、任务版本和可选提交编号、确认时间。缺快照、损坏、记录不完整、待核验和已核验分开展示。自定义日志目录不自动关联本机任务。原任务详情仅增加可空 `delivery_commit`，没有交付写接口。任务库保留完整依据，统计库不复制任务内容。
 
-## 原任务人工决策
+<a id="原任务人工决策"></a>
+
+## 原任务历史
 
 监测页面以原任务状态、阶段和已完成项为准。返回的 `recent_call` 只在原任务仍等待回执、能从同一 [事件窗口](event_feed.py) 核对当前轮启动与角色且五分钟内有实际活动时提供调用编号。该编号仅定位近期调用，执行结果仍待核实。已有回执、停止、取消、缺少起点或日志损坏均清空近期调用线索。`execution_handoff` 按当前原任务记录显示接受、接手和占用退回。
 
 历史列表发送 `Accept: application/vnd.jobpilot.task-history+json` 时，摘要接口在同一次只读快照扫描中附上最近 4000 个原任务的版本、状态和交付确认标记。有任务编号但无可核实快照时显示待核实。纯日志请求沿用事件状态。旧客户端收到原摘要字典。
 
-[任务接口](task_api.py)与事件流同端口。所有请求须由本机页面同源发起，携带浏览器生成的 `Sec-Fetch-Site: same-origin`。POST 另需同源 `Origin`、`Content-Type: application/json` 和单个 `X-JobPilot-Decision` 请求头，值取自当前详情的 `decision_token`。不接受表单、跨站请求、查询参数或旧版本。服务仅供可信本机单用户使用，没有账号登录。能伪造浏览器请求头并读取本机接口的其他进程仍属于信任边界内，禁止共享端口。
-
-自动分派关闭时，可信纯文本入口新建的手动任务仍可按原编号补充澄清、只读规划并核准执行。执行确认必须绑定重新读取的定稿计划版本。对话任务和来源未知的旧任务不能确认继续，仍可按状态保存补充或取消。来源由[可信入口](../../workflow/README.md#原任务恢复)写入快照，Web 请求与响应均不含该字段。
+[任务接口](task_api.py)与事件流同端口。所有请求须由本机页面同源发起，携带浏览器生成的 `Sec-Fetch-Site: same-origin`。接口不接受跨站请求或查询参数。服务仅供可信本机单用户使用，禁止共享端口。
 
 | 路由 | 成功响应 |
 | --- | --- |
 | `GET /api/tasks` | 按创建顺序从新到旧返回完整编号的 JSON 数组。空库为 `[]`。按编号与日志历史合并，日志轮转不影响定位 |
 | `GET /api/tasks/summaries` | 返回按请求编号索引的原摘要。各读取最近 4000 条请求摘要和任务快照，同编号优先任务摘要。个别损坏快照跳过并记录数量，存储不可用返回 503 |
 | `GET /api/tasks/{request_id}` | 返回下表中的 `TaskView`。编号为 32 位小写十六进制字符串 |
-| `POST /api/tasks/{request_id}/decisions` | 返回 `request_id`、新 `revision`、`action` 和提交瞬间的 `status`。补充、取消返回 200。确认返回 202，仅表示已受理，后台结果须重新读取原任务 |
+| `POST /api/tasks/{request_id}/decisions` | 旧路径返回 410，只提示入口已退役。不会读取任务、变更快照或调度角色 |
 
 | 详情字段 | 含义 |
 | --- | --- |
 | `request_id`、`revision`、`status`、`phase` | 原编号、整份快照的递增版本、[任务状态](../../workflow/README.md#原任务恢复)及阶段。阶段为 `intent`、`document`、`breakdown`、`task`、`review` 或 `delivery` |
-| `question`、`pending_clarification` | 当前问题及待确认的补充，无内容时为 `null`。展示为纯文本 |
+| `question`、`pending_clarification` | 保存时的问题以纯文本显示。已停用补充，`pending_clarification` 固定为 `null` |
 | `goal`、`scope`、`acceptance`、`tasks` | 用户核对的目标、范围、验收条件和原编号顺序的任务。每项含 `id`、`title`、`role`、`priority`、`dependsOn`、`acceptance`。未生成时前三项为 `null`、任务为空数组 |
 | `summary` | 原意图摘要，缺失时返回 `null`。不以用户输入替代摘要 |
 | `receipts` | 按调度顺序列出子任务编号 `task_id`、阶段 `kind`、轮次 `round` 和已保存的回执正文 `message`。首次开发、测试为第 0 轮，修复与重测为第 1 至 3 轮。阶段为 `development`、`test`、`repair` 或 `review`，总审查只关联明确指出缺陷的子任务。监测中断待核实的回执不作为已确认的进度 |
@@ -295,7 +295,7 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 | `preflight_checks` | 按计划顺序列出需要开工核验的开发项，每项仅含 `task_id` 和 `verified`。仅有可核实的首次开发开工签收时为 `true`。后续调用中断或取消时，仅保留中断前已配对的回执证据。旧计划、未定稿及无核验要求时返回 `[]`。读取不授予执行权限 |
 | `stop_reason` | 正常时为 `null`。运行异常或受阻为 `agent_error`，监测中断为 `monitor_interrupted`，无效回执为 `invalid_receipt`，未取得可核实结果（含调用中）为 `unknown_result`，用尽三轮仍有缺陷为 `repair_limit`。开发前已确定缺少开工签收能力为 `preflight_unsupported`，已经执行后仍无法核验开工时序为 `preflight_unverified` |
 | `timeline` | 按提交顺序保存的人工操作，每项含 `action`、`expected_revision`、`timestamp` 和 `authorized`。操作记录不授予权限 |
-| `actions`、`requires_execution_authorization`、`decision_token` | 当前状态允许的操作、确认时是否需明确授权执行、绑定当前来源及完整快照的令牌。无可用操作时为 `[]`、`false`、`null`。不得因需要授权就默认勾选 |
+| `actions`、`requires_execution_authorization`、`decision_token` | 兼容历史页面的固定值 `[]`、`false`、`null`。原任务只供核对 |
 
 每条调用可附五组由宿主统计的非负整数，未记录时省略该组。历史任务无需迁移。只展示已保存的统计，不返回验证证据、文件名或工具参数。复用 [DispatchRun](../../workflow/intent/dispatch.py) 和 [工具计量](../../tools/tool_cache.py)，LangChain 回调与链耗时无法区分沙箱批次、缓存回放及验证子步骤。
 
@@ -309,9 +309,9 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
   - `opened/closed` 统计角色内发放和成功消费的续读区间数。一次精准续读可把原区间拆为多个新缺口。同批共用编号只计一次。差值只反映未通过续读入口补齐的区间，不能判定证据缺失。见[计数、兼容和快照回归](../../../tests/test_dispatch_monitor.py)。
 - `tool_timings` 的 `read_batches` 和 `read_ms` 按只读批次统计。`preflight/lint/typecheck/tests` 分别用 `_calls`、`_ms` 表示执行次数和累计等待毫秒数。未执行的步骤耗时为零。并发时不得以各步相加代替全程墙钟耗时。
 
-所有任务详情顶层字段均须返回。任务详情和决策接口只读取当前格式。快照缺少必需调度记录字段、计划缺少调度建议或回执不合规时返回 503，保留原数据，不转换格式、补写记录或重放角色。
+任务详情只读取当前可核对的快照格式。快照缺少必需调度记录字段、计划缺少调度建议或回执不合规时返回 503，保留原数据，不转换格式、补写记录或重放角色。
 
-仅详情 GET 对通过摘要和索引核对、缺少版本及 `state.dispatch_runs` 的快照，在 503 附 `X-JobPilot-Snapshot: missing-dispatch-history`。该标记只说明缺项，不能认定其他字段完整。读取失败仅写服务诊断，避免给原任务新增执行失败事件。决策接口仍按原规则拒绝。
+仅详情 GET 对通过摘要和索引核对、缺少版本及 `state.dispatch_runs` 的快照，在 503 附 `X-JobPilot-Snapshot: missing-dispatch-history`。该标记只说明缺项，不能认定其他字段完整。读取失败仅写服务诊断，避免给原任务新增执行失败事件。
 
 事件、`dispatch_runs` 和可核对的 `receipts` 可带同一 `agent_call_id`（32 位小写十六进制）。[任务接口](task_api.py) 复用 [TaskState](../../workflow/intent/task_state.py) 的回执顺序、角色、阶段与任务编号校验，排除规划调用后须完整对应。一次审查退回多项时共用调用编号。旧数据、调用与回执不齐时不强配。LangChain 的运行树不含宿主签收结果，调用编号不参与授权。
 
@@ -319,21 +319,7 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 
 调度详情直接复用任务快照中的 [DispatchPlan 和 DispatchRun](../../workflow/intent/dispatch.py)。LangChain 的 `BaseCallbackHandler` 只观察调用生命周期，无法还原已保存的角色分配与工具命中计数。接口仅读取，不额外调用模型、记录日志或增加授权字段。验证见[虚构快照测试](../../../tests/test_dispatch_monitor.py)。
 
-每次 POST 只发一个对象，必须包含 `action` 和当前 `expected_revision`（正整数）。不接受额外字段、执行命令、角色或权限配置。
-
-| 操作 | 其他字段与行为 |
-| --- | --- |
-| `supplement` 补充说明 | 必填非空 `clarification`。按行追加到当前问题，合计最多 4096 字。保存后仍等待确认，不调用模型或写入工作区 |
-| `confirm` 确认并继续 | 必填严格布尔值 `authorize_execution`。尚无计划时仅允许 `false`，有问题时须提供非空 `clarification` 或使用已保存的补充，两者不可同时传入。只读规划完成后展示计划并等待授权。已有计划时仅接受用户核对本版范围、角色并明确同意后的 `true`，禁止夹带正文 |
-| `cancel` 取消任务 | 无其他字段。立即停止启动后续步骤。已占用步骤保留待核实状态，收到有效回执后保存。取消不代表回滚 |
-
-复用原任务状态、固定进度说明和决策令牌。原状态无法区分代码缺陷与运行故障，故额外返回 `stop_reason`。三轮后仍有缺陷时，`waiting_confirmation` 的问题指明验证阶段、原开发项和人工介入要求，`actions` 仅允许取消。确认返回 409。计划未覆盖独立测试或无法核实测试通过时拒绝授权，返回 403。
-
-状态码 400 表示带查询参数，403 表示来源、令牌、配置、角色或范围不允许，404 表示编号不存在或路径不合法，409 表示版本、答复、总长度或状态冲突，415 表示媒体类型不支持，422 表示请求字段不合法，503 表示存储或快照无法核实。有效任务路由的错误使用 JSON 字段 `detail`，非法路径沿用静态入口的 404。遇到冲突、连接中断、服务重启或结果未知时先重新读取，禁止自动重发。刷新详情不会调度角色。
-
-令牌复用标准库 `secrets.token_bytes`、`hmac.digest` 与 `compare_digest`，重启后旧令牌失效。版本与操作时间线通过任务库的条件更新一并提交。FastAPI 的 `BackgroundTasks.add_task` 只负责在响应后运行通过校验的继续调用，进程退出不重放。LangChain 1.7.0 的 `HumanInTheLoopMiddleware` 审批模型工具调用，无法核验本机来源、任务范围和快照版本。LangGraph 1.3.3 的 `interrupt` 会从节点开头重入。这里使用原任务的安全断点，沿用已有 LangChain 调用、回调与耗时，不新增加载、HTML 处理、切分、检索或模型集成。
-
-摘要与子任务回执仅供本机同源页面阅读，禁止写入浏览器持久存储、日志或导出。不返回历史对话、整份快照、内部交接字段或复用审查记录。任务列表沿用原字段，过滤案例编号映射和标准工具执行证据。复用任务库的摘要校验、Pydantic 快照和[调度回执顺序](../../workflow/intent/task_state.py)，按原编号和轮次显示，无需用模型重新生成。操作事件 `request.supplemented`、`request.confirmed`、`request.cancelled` 仅附固定说明及必要统计，使用同一编号。验证见[决策接口测试](../../../tests/test_task_decisions.py)与[开发入口测试](../../../tests/test_development.py)。
+状态码 400 表示带查询参数，403 表示同源核对失败，404 表示编号不存在或路径不合法，410 表示入口已退役，503 表示存储或快照无法核实。有效任务路由的错误使用 JSON 字段 `detail`。摘要与子任务回执仅供本机同源页面阅读，禁止写入浏览器持久存储、日志或导出。接口复用任务库摘要核对、Pydantic 快照和[调度回执顺序](../../workflow/intent/task_state.py)，按原编号和轮次显示。验证见[历史接口测试](../../../tests/test_task_decisions.py)和[关联修复回归](../../../tests/test_repair_monitor.py)。
 
 ## 事件接口
 

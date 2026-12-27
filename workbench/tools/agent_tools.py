@@ -21,7 +21,7 @@ from langchain_core.utils.function_calling import convert_to_openai_function
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, ValidationError, create_model
 
-from workbench.agents import ROLE_REGISTRY, Role
+from workbench.agents import Role
 from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.logger.tool_names import TOOL_SUBTYPES
 
@@ -133,6 +133,9 @@ _ROLES = {
     Role.TEST_ENGINEER: _SHARED | _DIFF | _VERIFY,
     Role.CODE_REVIEWER: _SHARED | _DIFF | {"find_references"},
 }
+_VERIFICATION_ROLES = frozenset(
+    (Role.BACKEND_DEVELOPER, Role.FRONTEND_DEVELOPER, Role.TEST_ENGINEER)
+)
 _FORK_ACTIONS = set().union(*_ROLES.values()) - _SHARED - {"verify_frontend"}
 _CACHEABLE = {fn.__name__ for fn in _TOOLS if fn.__module__ == source_tools.__name__} | {
     search_code.__name__
@@ -169,12 +172,17 @@ def is_verification(name: str) -> bool:
     return name in _VERIFY
 
 
+def allows_role_verification(role: Role) -> bool:
+    """核对工具协议中的角色限制。角色启动由调用入口单独限制。"""
+    return role in _VERIFICATION_ROLES
+
+
 def allows_frontend_check(can_write: bool, role: Role | None) -> bool:
     return (
         can_write is True
         and role is not None
         and role is current_role()
-        and ROLE_REGISTRY[role].can_execute
+        and allows_role_verification(role)
         and evidence_scope.current_evidence() is None
         and can_verify_frontend()
         and is_request_tracked(get_request_id())
@@ -191,7 +199,7 @@ def _can_register(name: str, can_write: bool, role: Role | None) -> bool:
     if name == "verify_frontend":
         return allows_frontend_check(can_write, role)
     return not is_verification(name) or (
-        can_write and (role is None or ROLE_REGISTRY[role].can_execute)
+        can_write and (role is None or allows_role_verification(role))
     )
 
 

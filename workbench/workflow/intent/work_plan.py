@@ -10,7 +10,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, WithJsonSchem
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
 
-from workbench.agents import ROUTABLE_ROLES, Role
+from workbench.agents import LEGACY_ROLES, Role
 from workbench.logger.workflow_progress import MAX_TASKS
 
 from .dispatch import DispatchPlan
@@ -237,7 +237,7 @@ class WorkTask(BaseModel):
         json_schema_extra=require_output_fields,
     )
     title: str
-    role: Annotated[Role, WithJsonSchema({"type": "string", "enum": list(ROUTABLE_ROLES)})]
+    role: Annotated[Role, WithJsonSchema({"type": "string", "enum": list(LEGACY_ROLES)})]
     priority: Priority
     depends_on: tuple[int, ...] = Field(alias="dependsOn")
     acceptance: str

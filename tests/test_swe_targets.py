@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from workbench.agents import Role
+from workbench.agents import LEGACY_ROLES, Role
 from workbench.context import code_map, role_evidence
 from workbench.context.context_compression import ContextCompressionError
 from workbench.context.source_context import build_source_context
@@ -35,7 +35,9 @@ def sources(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     monkeypatch.setattr(role_evidence, "_guard_selection", lambda _: None)
     monkeypatch.setattr(role_evidence, "load_sources", lambda *a, **kw: files.copy())
     monkeypatch.setattr(role_evidence, "rank_file_candidates", lambda _, items: items)
-    monkeypatch.setattr(code_map, "select_role_evidence", Mock(return_value={r: () for r in Role}))
+    monkeypatch.setattr(
+        code_map, "select_role_evidence", Mock(return_value={r: () for r in LEGACY_ROLES})
+    )
     return files
 
 

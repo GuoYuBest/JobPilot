@@ -22,6 +22,8 @@ function nextStep(task: TaskView, notice: string | null | undefined, connected: 
     const reason = task.stop_reason ? stopReasons[task.stop_reason] : '任务未继续'
     return reason + '。请先核对该阶段的回执、相关日志和工作区，勿重复执行。'
   }
+  if (!task.actions.length && ['waiting_confirmation', 'ready', 'unconfirmed'].includes(task.status))
+    return '此任务仅供历史核对。请查阅已有回执和日志。'
   if (task.status === 'unconfirmed') return notice ?? '等待当前步骤返回结果，无需重复操作。'
   if (!connected) return '实时状态不可用，请先重新读取任务，核对版本和人工操作时间线。'
   if (task.status === 'ready') {

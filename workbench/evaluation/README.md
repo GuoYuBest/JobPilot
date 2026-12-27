@@ -1,5 +1,9 @@
 # 评测系统
 
+> 旧角色运行已退役，包括 SWE 工作台组、GP Codex/Gemma 工作台组及旧工作流基准。下文涉及这些运行分支的参数仅供核对历史报告。既有结果可查询，独立直连、已存补丁判分与历史归档仍可使用。
+
+[历史排序答案](retrieval-ranking-history.json)冻结旧独立检索题库的主定义及原始指纹。监测台按报告保存的题库指纹选择答案，用于核对历史排名和初排指标。
+
 [read_issue_history](issue_store.py)只读返回逐条校验的复盘、筛选决定与跳过数量，供[错误案例库](../monitor/backend/case_history.py)与既有代码评测报告及日志合并。统计通用训练集来源时，已忽略的复盘连同同请求日志一并排除，筛选变化会使旧下载失效。无需重跑评测，题面、参考答案与复盘原文不进入案例或日常样本。
 
 ## 工作台评测回归
@@ -22,7 +26,7 @@ JP 工作台评测在新回执写入和成绩发布后自动收集[复盘线索]
 
 G/H 选材失败沿用监测事件的 `failure_reason` 写入时间线的 `reason`，与工具失败分开。没有细分证据的旧记录保留空值。此路径不读取日常样本库。
 
-工作台 JP-001～005 默认启用独立复盘。[命令入口](swe_eval.py)在 `run --arm platform` 的新作答回执落盘后收集，异常退出时也检查本次已写出的回执。`grade` 成功发布后按原请求补齐成绩。不采集直连、GP 或日常任务。准备、查看历史和离线比较不写库。未取得可核实的评测请求时不会生成替代编号。采集失败在终端单独提示，不改变原作答和评分。
+旧工作台 JP-001～005 的独立复盘随原作答请求归档。只读查询使用已保存的回执和问题记录，`grade` 允许核验已经保存的候选补丁。
 
 本机位置为 `~/.jobpilot/evaluation-issues/<工作区摘要>/issues.sqlite3`。按轮次、题号及请求去重，每个请求一条[时间线](issue_timeline.py)。完全正常且无复盘线索的请求不新建记录。保留工具失败、后续修改与验证、审查或测试缺陷、修复说明、回执异常，以及精简后同参数重读原文等事件。重读仅代表复盘线索，工具完成也不能替代最终验收。角色的缺陷、证据和失败说明按快照原文在本机明文保存，属于待核实资料。库中不复制完整提示词、工具参数或返回正文、补丁、隐藏测试和参考答案。与[日常采集](../capture/README.md)和训练目录隔离，筛选标记没有训练、导出或再次执行权限。
 
@@ -101,7 +105,7 @@ P03 改写为去掉路径的 T01，P02、B07 与留出题命中相同符号，�
 
 前后对照使用同起点、同模型、同策略的独立新轮次，基线不传 RAG 开关。先核回执和补丁可信性再判分。比较同一角色的同类工具失败、送达、明确采纳及整题验收。缺失事件或中途停止不能算避免复发。一次对照不足以证明稳定收益。
 
-新 JP 工作台作答可在已授权的 `run --arm platform --runtime-policy` 参数中显式加 `--rag`，兼容 `--gemma-only`。JP-001 沿用独占定位限制。默认关闭，不支持直连、分叉、续答、GP 或非 Codex 主模型。归档、验收和查看报告不触发检索。只检索[固定经验](../knowledge/README.md#代码评测隔离)，不接入日常知识库或提供代码定位。该开关本身不授予执行权限。
+历史 JP 工作台报告中的 RAG 辅助来源为[固定经验](../knowledge/README.md#代码评测隔离)。归档、验收和查询只使用已保存的相关证据。
 
 [单次作答](swe_trial.py)在获准的开发和返修调用中分别计量。沿用 [metrics.json](trial_metrics.py)，`conditions.rag` 为冻结版本摘要或 `off`，老记录缺省表示未知。比较基线须同条件。附加统计按摘要核对轮次、题号、组别、请求、构建、起点与参考版本、策略和记录，逐项核对角色调用编号、阶段和顺序。未确认的送达不计入估算，验收通过不证明经验有效。独立核验见[离线回归](../../tests/test_swe_rag.py)。
 
@@ -283,9 +287,7 @@ JP-001～005 的作答路径均使用 [工作台源码范围](../config/source_p
 
 ```powershell
 uv run --locked python -m workbench.evaluation.swe_eval prepare swe-demo
-uv run --locked python -m workbench.evaluation.swe_eval run swe-demo --case JP-001 --arm platform --runtime-policy --gemma-only --execute
-# 另获整题授权且 A–I 全开时，可指定其他题号并强制提取关键词
-uv run --locked python -m workbench.evaluation.swe_eval run swe-demo --case JP-002 --arm platform --runtime-policy --gemma-only --force-gemma --execute
+uv run --locked python -m workbench.evaluation.swe_eval run swe-demo --case JP-001 --arm direct --execute
 ```
 
 先核实本轮执行回执和候选补丁，确认补丁可信后再单独判分。
@@ -304,7 +306,7 @@ uv run --locked python -m workbench.evaluation.swe_eval grade swe-demo --execute
 
 ### 工作台评测选项
 
-试验跨角色缓存时，仅在新一轮 `run ... --arm platform --execute` 末尾选择一种[工作台分叉](#工作台分叉)模式。默认不分叉，直连或恢复均不支持这两个选项。
+历史跨角色缓存报告使用[工作台分叉](#工作台分叉)的旧计量口径，独立直连样本单列。
 
 - `--fork` 只注入公共资料，不增加模型预热轮次。
 - `--warm-fork` 在分叉前增加一次只读父会话推理。父子会话均关闭通用 shell，按原授权保留标准工具和原生补丁。需要额外脚本的任务可能受限。报告单列公共预热（`warmup`），其响应、耗时与用量计入全程。各角色沿用同一父轮的累计用量基线，分别核算增量。
@@ -397,7 +399,6 @@ uv run --locked python -m workbench.evaluation.gp_eval archive gp-002-example
 ```powershell
 uv run --locked python -m workbench.evaluation.gp_eval prepare gp-001-example
 uv run --locked python -m workbench.evaluation.gp_eval run gp-001-example --agent direct --execute
-uv run --locked python -m workbench.evaluation.gp_eval run gp-001-example --agent gemma --execute
 ```
 
 先核对 `output/tests/gp-001-example/` 各侧回执、生产补丁和测试补丁，确认生产代码可安全执行。仅对已交付且待验收的一侧运行 grade。grade 会在独立环境执行候选生产补丁，禁止直接对未核查的外来补丁运行。阻塞或失败的一侧保留缺测。两侧都有最终回执后运行 report。
@@ -426,12 +427,9 @@ uv run --locked python -m workbench.evaluation.gp_eval report gp-001-example
 - [工程计量](gp_cost.py)写入 Gemma 的 `receipt.json` 中的 `engineering` 和本地 `report.md`。以完成的模型响应为单位，记录实际输入、调用墙钟耗时及此前响应输入中出现过的完整行字符数。LangChain `count_tokens_approximately` 按默认比例估算重复行，扣除空消息开销。包括必要的规则与上下文，不能当作缓存命中或可节约 Token。角色内多次调用按阶段汇总。只在请求内比较行和目录指纹、初版选材路径，持久化计数，不写指纹或正文。旧回执无此段时不补估。
 - 目录检索、复核后复用次数、跨角色重复选材与工具批次分别统计。工具耗时含失败，返回字节仅计成功的文本。LangChain 的模型用量回调不提供行重复、材料版本、跨角色选择和宿主工具字节数。GP 固定副本与生产搜读权限不同，[标准工具](../tools/README.md#标准工具)须另跑 `uv run --locked pytest tests/test_tool_cache.py`。两条路径不能相互推算整题节约量。
 
-```powershell
-uv run --locked python -m workbench.evaluation.gp_eval prepare gp-002-example
-uv run --locked python -m workbench.evaluation.gp_eval run gp-002-example --agent gemma --execute
-```
+GP-002 的 Gemma 工作台作答命令已退役。以下辅助条件用于解读已归档的报告。
 
-**可选的空白断言辅助**仅供明确授权的 GP-002 Gemma 辅助轮次使用。给上方 `run` 追加 `--assist-padding`，默认关闭。Codex 编写的本地规则只修正 `padded` 输入的错误预期，去空白后合法时比较去空白后的值，越界和空串应拒绝。无额外模型调用。开发须先执行原始方案，只有沙箱明确失败且节点名匹配的断言才可修正，保留全部输入、其他断言和生产补丁，在原三次自检额度内重测。测试角色仍先自己设计方案，执行前按相同规则核对。报告分开统计两角色的辅助修正条数，辅助轮次不计算直连比率，不能计为 Gemma 独立通过。
+旧 GP-002 Gemma 辅助报告使用 `--assist-padding` 标识**空白断言辅助**，历史默认关闭。Codex 编写的本地规则只修正 `padded` 输入的错误预期，去空白后合法时比较去空白后的值，越界和空串应拒绝。无额外模型调用。开发须先执行原始方案，只有沙箱明确失败且节点名匹配的断言才可修正，保留全部输入、其他断言和生产补丁，在原三次自检额度内重测。测试角色仍先自己设计方案，执行前按相同规则核对。报告分开统计两角色的辅助修正条数，辅助轮次不计算直连比率，不能计为 Gemma 独立通过。
 
 按[双模型评测](#gp-001-双模型评测)相同规则核查两份补丁。只在工作台完整交付且人工核查通过后判分。异常或阻塞时仅生成报告并保留缺测。
 

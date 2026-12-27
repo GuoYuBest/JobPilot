@@ -588,7 +588,9 @@ def test_old_rankings_require_matching_evidence(
     supplement.write_text(json.dumps({"snapshot": digest, "initial": {"A1": [name]}}))
     missing = read_gemma_reports(tmp_path).retrieval[0]
     assert missing.gemma.mrr is missing.gemma.recall_at_5 is None
-    monkeypatch.setattr(gemma_reports, "ranking_bank", lambda: (data["bank_sha256"], answers))
+    monkeypatch.setattr(
+        gemma_reports, "historical_ranking_banks", lambda: {data["bank_sha256"]: answers}
+    )
     score = read_gemma_reports(tmp_path).retrieval[0].gemma
     assert score.mrr == 1 and score.initial_replayed and score.recall_at_5 == 0.5
     for snapshot, initial in [(digest, ["wrong"]), ("2" * 64, [name]), (digest, [name, name])]:

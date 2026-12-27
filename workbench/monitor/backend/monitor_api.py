@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 import sqlite3
+import tomllib
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from time import perf_counter
@@ -18,7 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import RequestResponseEndpoint
 
 from backend.config import get_development_settings
-from workbench.agents import ROLE_REGISTRY, Role
+from workbench.agents import ROLE_REGISTRY
 from workbench.evaluation.evaluation_store import EvaluationReport, evaluate_history
 from workbench.evaluation.question_bank import QuestionBank, read_question_bank
 from workbench.logger.llm_log import get_llm_log_directory
@@ -63,6 +64,7 @@ _logger = logging.getLogger("uvicorn.monitor")
 _DAILY_DETAIL_ROUTE = DAILY_PATH + "/{request_id}"
 _DAILY_DETAIL_PATH = re.compile(rf"{DAILY_PATH}/{TASK_ID_PATTERN}")
 _ROLES_PATH = "/api/roles"
+_CODEX_CONFIG = Path(__file__).resolve().parents[3] / ".codex" / "config.toml"
 _JSON_ROUTES = (
     COMPARISON_PATH,
     DAILY_PATH,
@@ -82,10 +84,27 @@ _JSON_ROUTES = (
 
 
 class _PublicRole(BaseModel):
-    id: Role
+    id: str
     name: str
     description: str
     can_execute: bool
+
+
+def _read_pilot_manager() -> _PublicRole:
+    """角色目录只投影原生注册的公开描述。"""
+    try:
+        with _CODEX_CONFIG.open("rb") as handle:
+            description = tomllib.load(handle)["agents"]["pilot_manager"]["description"]
+        if not isinstance(description, str) or not description.strip():
+            raise ValueError("项目经理角色缺少描述")
+    except (OSError, KeyError, ValueError, TypeError):
+        raise HTTPException(503, "无法读取原生项目经理角色注册") from None
+    return _PublicRole(
+        id="pilot_manager",
+        name="Pilot 项目经理",
+        description=description,
+        can_execute=False,
+    )
 
 
 async def _check_access(request: Request, call_next: RequestResponseEndpoint) -> Response:
@@ -175,7 +194,7 @@ def create_app(
     *,
     should_stop: Callable[[], bool] | None = None,
 ) -> FastAPI:
-    """共享只读事件窗口，人工操作由可信开发入口处理。"""
+    """共享只读事件窗口和历史任务。"""
     use_workspace = log_directory is None
     if log_directory is None:
         log_directory = get_llm_log_directory(get_development_settings().logging)
@@ -198,15 +217,17 @@ def create_app(
 
     @app.get(_ROLES_PATH)
     def get_roles() -> list[_PublicRole]:
-        return [
+        roles = [
             _PublicRole(
-                id=role,
+                id=role.value,
                 name=definition.name,
                 description=definition.description,
                 can_execute=definition.can_execute,
             )
             for role, definition in ROLE_REGISTRY.items()
         ]
+        roles.append(_read_pilot_manager())
+        return roles
 
     @app.get("/api/events", response_model_exclude_none=True)
     def get_events() -> EventBatch:

@@ -2,37 +2,32 @@
 
 import sys
 from contextlib import nullcontext
-from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import ValidationError
 
-from backend.config import DevelopmentSettings, get_development_settings
-from workbench.agents import Role, role_agents
+from backend.config import DevelopmentSettings
+from workbench.agents import Role
 from workbench.context import role_evidence as evidence
 from workbench.context.context_compression import (
     ChangeRead,
     ContextCompressionError,
     fit_role_material,
 )
-from workbench.context.project_context import ProjectContext
 from workbench.context.source_context import build_source_context, render_role_evidence
 from workbench.evaluation import swe_archive, swe_compare, swe_eval, swe_trial, trial_metrics
 from workbench.evaluation.swe_dataset import TASKS, Task
 from workbench.logger import retrieval_metrics
-from workbench.models import codex_model, query_features
-from workbench.models.codex_process import CodexCall
-from workbench.models.codex_workspace import evaluation_workspace
+from workbench.models import query_features
 from workbench.retrieval import semantic_rank
 from workbench.retrieval.code_index import Symbol
 from workbench.retrieval.project_ranking import retrieval_session
 from workbench.tools.evidence_gate import ReadGate
-from workbench.tools.evidence_scope import current_evidence, use_evidence
-from workbench.tools.read_metrics import current_read_requests, measure_read_requests
+from workbench.tools.evidence_scope import use_evidence
+from workbench.tools.read_metrics import measure_read_requests
 from workbench.tools.retrieval_scope import SourceEvidence, runtime_task_scope
 from workbench.workflow.intent.task_state import MonitoringInterruptedError, TaskCancelledError
 
@@ -64,92 +59,6 @@ def model_calls(monkeypatch: pytest.MonkeyPatch) -> Mock:
     monkeypatch.setattr(query_features, "_invoke_gemma", calls)
     monkeypatch.setattr(evidence, "load_sources", lambda *a, **kw: {_FILE: _SOURCE})
     return calls
-
-
-def test_prompt_selection_once_per_trial_and_current_source_per_role(model_calls: Mock) -> None:
-    settings = get_development_settings().model_copy(
-        update={
-            "enabled": True,
-            "agent_provider": "codex",
-            "standard_tools": True,
-            "project_retrieval": "gemma_code",
-        }
-    )
-    settings = settings.model_copy(
-        update={"context": settings.context.model_copy(update={"enabled": False})}
-    )
-    sources = {_FILE: _SOURCE}
-    with (
-        evaluation_workspace("gpt-test", runtime_policy=True) as root,
-        use_evidence(root, _TASK, _TASK) as scope,
-        retrieval_session(_TASK, "gemma_code"),
-        runtime_task_scope(root, _TASK, _TASK),
-        patch.object(evidence, "load_sources", side_effect=lambda *a, **kw: sources.copy()),
-        patch.object(role_agents, "load_project_documents", return_value=["项目规则", "测试说明"]),
-        patch.object(role_agents, "code_guidance", side_effect=AssertionError),
-        patch.object(codex_model, "is_current_request", return_value=True),
-        patch.object(codex_model, "is_request_tracked", return_value=True),
-        patch.object(codex_model, "resolve_codex_cli", return_value="codex"),
-        patch.object(CodexCall, "invoke", return_value="ok") as invoke,
-        measure_read_requests(track_coverage=True) as sample,
-    ):
-        stages: tuple[tuple[role_agents.RolePhase, Role], ...] = (
-            ("document", _PM),
-            ("breakdown", _PM),
-            ("task", Role.BACKEND_DEVELOPER),
-            ("test", Role.TEST_ENGINEER),
-            ("review", Role.CODE_REVIEWER),
-        )
-        for phase, role in stages:
-            if phase == "test":
-                sources[_FILE] = "\n" + _SOURCE.replace("count: int", "count: float")
-            model = codex_model.CodexChatModel(settings=settings, role=role, cache=False)
-            role_agents.invoke_role(
-                role_agents._create_role_agent(role, model),
-                text=_TASK,
-                history=[],
-                material=None,
-                context=ProjectContext(root=root, workbench=True),
-                request_id="test",
-                phase=phase,
-                execution_role=role if phase in ("task", "test") else None,
-            )
-            prompt = invoke.call_args.kwargs["prompt"]
-            assert all(
-                x not in prompt
-                for x in ("search_code", "inspect_code", "find_symbol", "find_references")
-            )
-            assert ("class Invoice" in prompt) == (phase != "breakdown")
-            if phase == "breakdown":
-                continue
-            assert ("def store" in prompt) == (phase != "task")
-            assert (_FILE + ":store" in scope.known) == (phase != "task")
-            if phase in ("test", "review"):
-                assert "Invoice L2-3" in prompt and "count: float" in prompt
-                assert "count: int" not in prompt
-        assert model_calls.call_count == 2
-        assert len(invoke.call_args_list) == 5
-        assert sample.coverage()[_DEV.value].initial == {"full": 1}
-        assert sample.coverage()[_PM.value].initial == {"full": 2}
-        assert sample.coverage()[Role.TEST_ENGINEER.value].requests == {}
-        with (
-            patch.object(codex_model, "build_source_context", return_value=""),
-            pytest.raises(ContextCompressionError),
-        ):
-            role_agents.invoke_role(
-                role_agents._create_role_agent(
-                    _PM, codex_model.CodexChatModel(settings=settings, role=_PM, cache=False)
-                ),
-                text=_TASK,
-                history=[],
-                material=None,
-                context=ProjectContext(root=root, workbench=True),
-                request_id="test",
-                phase="document",
-                execution_role=None,
-            )
-        assert invoke.call_count == 5
-    assert current_evidence() is None
 
 
 def test_exclusive_coverage_matches_current_numbered_material(tmp_path: Path) -> None:
@@ -493,86 +402,56 @@ def test_changes_alone_cannot_replace_required_evidence(source: str) -> None:
 
 @pytest.mark.parametrize("task", TASKS, ids=lambda task: task.id)
 @pytest.mark.parametrize("forced", [False, True])
-def test_experiment_is_opt_in_and_archives_only_reasons(
+def test_reads_historical_exclusive_conditions_and_denial_reasons(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, task: Task, forced: bool
 ) -> None:
+    request_id = "a" * 32
     dest = tmp_path / f"{task.id}-platform"
     settings = DevelopmentSettings(standard_tools=True, project_retrieval="gemma_code")
-    monkeypatch.setattr(swe_trial, "get_development_settings", lambda: settings)
     monkeypatch.setattr(trial_metrics, "get_development_settings", lambda: settings)
-    monkeypatch.setattr(swe_trial, "base_commit", lambda _: "base")
-    monkeypatch.setattr(swe_trial, "prepare", lambda *_: None)
-    monkeypatch.setattr(swe_trial, "get_development_task", lambda _: None)
-    monkeypatch.setattr(swe_trial, "_tokens", lambda *_: (0, 0))
-
-    def run(prompt: str, *, execute: bool) -> SimpleNamespace:
-        scope = current_evidence()
-        assert (
-            scope
-            and scope.prompt == prompt == task.prompt
-            and scope.change_request == task.change_request
-            and scope.force_gemma is forced
-            and scope.production_paths == (task.production_paths if task.id != "JP-001" else ())
-            and execute
-        )
-        assert scope.reference_path == (
-            "workbench/monitor/backend/quiz_api.py" if task.id == "JP-002" else None
-        )
-        reads = current_read_requests()
-        assert reads and reads.track_coverage
-        reads.start_context(_PM, [(_LOAD, 1, 2, "full")])
-        scope.record_denial(_PM, "unlisted_symbol")
-        return SimpleNamespace(request_id="rid", intent="execution", roles=[], status="blocked")
-
-    monkeypatch.setattr(swe_trial, "run_development", run)
     original = settings
     digest = trial_metrics.Conditions.capture("gemma_only", True).settings_digest
     for field in ("b", "d", "e", "f"):
         stages = original.gemma_stages.model_copy(update={field: False})
         settings = original.model_copy(update={"gemma_stages": stages})
         assert trial_metrics.Conditions.capture("gemma_only", True).settings_digest != digest
-        with pytest.raises(ValueError, match="须开启"):
-            swe_trial.attempt(
-                task, "base", "gpt-test", "platform", dest, runtime_policy=True, gemma_only=True
-            )
-        assert not dest.exists()
     settings = original
-    with pytest.raises(ValueError):
-        swe_trial.attempt(task, "base", "gpt-test", "platform", dest, gemma_only=True)
-    for changed in (
-        replace(task, requirement=task.requirement + " 加读任意文件"),
-        replace(task, files=(*task.files, "other.py")),
-    ):
-        with pytest.raises(ValueError, match="未知评测输入"):
-            swe_trial.attempt(
-                changed, "base", "gpt-test", "platform", dest, runtime_policy=True, gemma_only=True
-            )
-    assert not dest.exists()
-    outcome = swe_trial.attempt(
-        task,
-        "base",
-        "gpt-test",
-        "platform",
-        dest,
-        runtime_policy=True,
-        gemma_only=True,
-        force_gemma=forced,
+
+    archive = trial_metrics.TrialMetrics.start(
+        tmp_path, task.id, "gemma_only", True, force_gemma=forced
     )
-    assert outcome.status == "blocked" and current_evidence() is None
-    archive = trial_metrics.TrialMetrics.load(tmp_path, task.id, "rid")
-    assert archive and archive.conditions.mode == "gemma_only"
-    assert archive.conditions.force_gemma is forced
-    assert archive.source_coverage and archive.source_coverage[_PM].initial == {"full": 1}
+    archive.request_id = request_id
+    with measure_read_requests(track_coverage=True) as reads:
+        reads.start_context(_PM, [(_LOAD, 1, 2, "full")])
+        archive.source_coverage = reads.coverage() or None
+    archive.evidence_denials = {_PM.value: {"unlisted_symbol": 1}}
+    dest.mkdir()
+    (dest / "metrics.json").write_text(archive.model_dump_json(), encoding="utf8")
+
+    record = trial_metrics.TrialMetrics.load(tmp_path, task.id, request_id)
+    assert record and record.conditions.mode == "gemma_only"
+    assert record.conditions.force_gemma is forced
+    assert record.source_coverage and record.source_coverage[_PM].initial == {"full": 1}
     with pytest.raises(ValidationError, match="独占定位与评测条件不一致"):
-        trial_metrics.TrialMetrics.model_validate({**archive.model_dump(), "case": "JP-006"})
-    assert archive.evidence_denials == {_PM.value: {"unlisted_symbol": 1}}
-    row = swe_archive.Sample(tmp_path.name, outcome, archive, (), None, 0, 0)
+        trial_metrics.TrialMetrics.model_validate({**record.model_dump(), "case": "JP-006"})
+    assert record.evidence_denials == {_PM.value: {"unlisted_symbol": 1}}
+    outcome = swe_trial.TrialReceipt(
+        status="blocked",
+        reason="历史样本",
+        elapsed_ms=0,
+        input_tokens=None,
+        output_tokens=None,
+        request_id=request_id,
+        fixed=None,
+        retained=None,
+    )
+    row = swe_archive.Sample(tmp_path.name, outcome, record, (), None, 0, 0)
     assert "unlisted_symbol 1" in "\n".join(swe_compare._role_reads([row]))
-    bad = archive.model_dump()
+    bad = record.model_dump()
     bad["evidence_denials"] = {_PM.value: {"raw path": 1}}
     with pytest.raises(ValidationError):
         trial_metrics.TrialMetrics.model_validate(bad)
-    bad = archive.model_dump()
+    bad = record.model_dump()
     bad["conditions"]["mode"] = "standard"
     with pytest.raises(ValidationError):
         trial_metrics.TrialMetrics.model_validate(bad)
@@ -599,7 +478,7 @@ def test_cli_rejects_unbound_experiment(args: str, monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.parametrize("task", TASKS[1:], ids=lambda task: task.id)
-def test_cli_forces_exclusive_for_frozen_workbench_cases(
+def test_cli_rejects_retired_exclusive_for_frozen_workbench_cases(
     task: Task, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     args = ["swe_eval", "run", "swe-sample", "--case", task.id, "--arm", "platform"]
@@ -607,20 +486,9 @@ def test_cli_forces_exclusive_for_frozen_workbench_cases(
     attempt = Mock()
     monkeypatch.setattr(sys, "argv", args)
     monkeypatch.setattr(swe_eval, "_OUTPUT", tmp_path)
-    monkeypatch.setattr(swe_eval, "_read", lambda _: (SimpleNamespace(model="gpt-test"), None))
-    monkeypatch.setattr(swe_eval, "base_commit", lambda _: "base")
     monkeypatch.setattr(swe_eval, "attempt", attempt)
-    swe_eval.main()
-    attempt.assert_called_once_with(
-        task,
-        "base",
-        "gpt-test",
-        "platform",
-        tmp_path / "swe-sample" / f"{task.id}-platform",
-        resume_access=None,
-        fork=False,
-        warm_fork=False,
-        runtime_policy=True,
-        gemma_only=True,
-        force_gemma=True,
-    )
+    with pytest.raises(SystemExit) as error:
+        swe_eval.main()
+    assert error.value.code == 2
+    attempt.assert_not_called()
+    assert not list(tmp_path.iterdir())

@@ -80,7 +80,7 @@ def test_invalid_project_documents_never_reach_model(
 ) -> None:
     monkeypatch.setattr("workbench.agents.role_agents._agents", {})
     model = FakeListChatModel(responses=["无调用预期"])
-    agent = get_agent(Role.CODE_REVIEWER, model)
+    agent = get_agent(Role.PILOT, model)
     rules = tmp_path / "AGENTS.md"
     with patch.object(FakeListChatModel, "invoke") as invoke:
         for text, modules in (

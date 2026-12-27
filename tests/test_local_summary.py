@@ -253,10 +253,7 @@ def _workbench(role: Role | None = None) -> CodexChatModel:
     )
 
 
-@pytest.mark.parametrize("tools", [True, False])
-def test_required_summary_keeps_current_material_and_source_selection(
-    store: ContextStore, tools: bool
-) -> None:
+def test_required_summary_keeps_current_material(store: ContextStore) -> None:
     messages = _short_messages(store)
     request_id = get_request_id()
     calls: list[str] = []
@@ -272,8 +269,6 @@ def test_required_summary_keeps_current_material_and_source_selection(
         patch("workbench.models.local_summary.get_assist_llm", return_value=_GEMMA),
         patch.object(httpx.Client, "send", autospec=True, side_effect=send),
         patch("workbench.models.codex_model.resolve_codex_cli", return_value="codex"),
-        patch("workbench.models.codex_model.read_changes", return_value=None),
-        patch("workbench.models.codex_model.build_source_context", return_value="private-源码"),
         patch("workbench.models.codex_model.CodexCall.invoke", return_value="答复") as cli,
     ):
         with use_gemma_material(True, GemmaStages.all_enabled().model_copy(update={"i": False})):
@@ -281,35 +276,23 @@ def test_required_summary_keeps_current_material_and_source_selection(
                 messages, prefix="", schema_text="", request_id=request_id
             )
         assert baseline.summary_id is None and not calls
-        stages = GemmaStages.all_disabled().model_copy(update={"i": True, "g": tools})
-        with use_gemma_material(True, stages):
-            with set_config_context(
-                {"configurable": {"jobpilot_request_id": request_id}}
-            ) as context:
-                context.run(_workbench().invoke, messages)
-            with set_config_context(
-                {"configurable": {"jobpilot_request_id": request_id, "jobpilot_phase": "task"}}
-            ) as context:
-                context.run(_workbench(Role.BACKEND_DEVELOPER).invoke, messages)
+        stages = GemmaStages.all_disabled().model_copy(update={"i": True})
+        with (
+            use_gemma_material(True, stages),
+            set_config_context({"configurable": {"jobpilot_request_id": request_id}}) as context,
+        ):
+            context.run(_workbench().invoke, messages)
     assert len(calls) == 1 and "private-旧授权" in calls[0] and "private-历史" in calls[0]
     assert "private-本轮" not in calls[0] and _CURRENT not in calls[0]
-    assert cli.call_count == 2
-    for call in cli.call_args_list:
-        prompt = call.kwargs["prompt"]
-        assert (
-            "private-摘要" in prompt
-            and "private-历史" not in prompt
-            and "private-旧授权" not in prompt
-        )
-        assert (
-            _CURRENT in prompt and "private-本轮任务材料" in prompt and "private-本轮澄清" in prompt
-        )
-    assert "private-源码" in cli.call_args.kwargs["prompt"]
-    assert ("同参重读" in cli.call_args.kwargs["prompt"]) == tools
+    cli.assert_called_once()
+    prompt = cli.call_args.kwargs["prompt"]
+    assert "private-摘要" in prompt
+    assert "private-历史" not in prompt and "private-旧授权" not in prompt
+    assert _CURRENT in prompt and "private-本轮任务材料" in prompt and "private-本轮澄清" in prompt
     summary = store.get_summary()
     assert summary and summary.model == _GEMMA.model
     assert store.messages_for_summary(summary.summary_id) == store.list_messages()[:2]
-    assert [u.phase for u in store.usages_for_summary(summary.summary_id)] == ["intent", "task"]
+    assert [u.phase for u in store.usages_for_summary(summary.summary_id)] == ["intent"]
 
 
 def test_required_summary_rejects_mixed_lineage_and_rebuilds(store: ContextStore) -> None:

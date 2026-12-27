@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from backend.config import DevelopmentLogSettings
+from backend.config import DevelopmentLogSettings, DevelopmentSettings
 from workbench.agents import Role
 from workbench.evaluation import swe_trial
 from workbench.evaluation.trial_metrics import AssistUsage, TrialMetrics, trial_usage
@@ -754,11 +754,13 @@ def _benefit_round(
     dest = folder / f"{case}-platform"
     dest.mkdir(parents=True)
     rid = ("b" if exclusive else "a") * 32
-    metrics = TrialMetrics.start(folder, case, "gemma_only" if exclusive else "standard", True)
+    settings = DevelopmentSettings(project_retrieval="gemma_code", standard_tools=True)
+    with patch(
+        "workbench.evaluation.trial_metrics.get_development_settings", return_value=settings
+    ):
+        metrics = TrialMetrics.start(folder, case, "gemma_only" if exclusive else "standard", True)
     metrics.request_id = rid
     metrics.build = "0" * 16
-    metrics.conditions.retrieval = "gemma_code"
-    metrics.conditions.standard_tools = True
     metrics.gemma_usage = AssistUsage.model_validate(
         {
             "stages": [

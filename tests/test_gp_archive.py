@@ -77,7 +77,7 @@ def test_current_and_archive_cli_add_only_missing_arm(folder: Path, tmp_path: Pa
         patch.object(gp_eval, "_identity", return_value=_IDENTITY),
         patch.object(gp_eval, "base_commit", return_value=_IDENTITY["base"]),
         patch.object(gp_eval, "get_llm_log_directory", return_value=directory),
-        patch.object(gp_eval, "run_development", side_effect=AssertionError),
+        patch.object(gp_eval, "_attempt", side_effect=AssertionError),
         patch.object(gp_eval, "gp_checks", side_effect=AssertionError),
     ):
         for action in ("report", "archive", "archive"):

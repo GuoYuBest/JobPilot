@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from workbench.agents import Role
+from workbench.agents import LEGACY_ROLES, Role
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_usage import TurnMeter
 from workbench.models.codex_workspace import codex_command, evaluation_workspace
@@ -35,7 +35,7 @@ def test_gate_is_runtime_only_and_roles_keep_original_permissions() -> None:
         default = codex_command("codex", False)[1]
         assert "shell_tool" not in default and "view_image" not in default
         with _scope(root):
-            for role in [None, *Role]:
+            for role in (None, *LEGACY_ROLES):
                 writable = role in (
                     Role.BACKEND_DEVELOPER,
                     Role.FRONTEND_DEVELOPER,
@@ -67,6 +67,16 @@ def test_gate_is_runtime_only_and_roles_keep_original_permissions() -> None:
                 assert session.tool_names == expected
             with pytest.raises(ValueError, match="工具或证据"):
                 _Session(command, root, b"x", CodexEvents(Role.PROJECT_MANAGER), TurnMeter())
+            with pytest.raises(ValueError, match="工具或证据"):
+                _Session(
+                    [*codex_command("codex", False)[1], "--model", "gpt-test", "-"],
+                    root,
+                    b"x",
+                    CodexEvents(Role.PILOT),
+                    TurnMeter(),
+                    standard_tools=True,
+                    runtime_root=root,
+                )
             with pytest.raises(ValueError, match="工具或证据"):
                 _Session(
                     [*default, "--model", "gpt-test", "-"],

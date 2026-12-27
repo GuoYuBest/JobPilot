@@ -1,16 +1,13 @@
-"""在本机可信宿主核对案例并登记关联的工作台修复任务。"""
+"""查看旧工作台案例关联修复的历史资料。"""
 
 import argparse
 import json
-import os
 import sqlite3
 from typing import Final, Literal
 
-from backend.config import get_development_settings
 from workbench.capture.candidate_review import ReviewConflictError
 from workbench.capture.candidates import CandidateNotFoundError
 from workbench.capture.cases import CaseDetail, process_case
-from workbench.models.codex_workspace import CHILD_MARKER
 from workbench.monitor import get_monitor_url
 
 from .task_decisions import DecisionDeniedError
@@ -20,7 +17,6 @@ from .task_store import (
     TaskConflictError,
     read_repair_task,
     read_task_snapshot,
-    reserve_repair_task,
     validate_repair_source,
 )
 
@@ -30,11 +26,6 @@ _BOUNDARY = "仅限工作台后端的前端验证工具、执行证据、调度�
 _VERIFICATION = (
     "用模拟角色和隔离任务库验证首个补丁前取得已授权的前端定向测试签收，"
     "过期、缺失或迟到的凭据仍阻止交付，独测和只读审查仍按原顺序"
-)
-_REPAIR_REQUEST = (
-    f"请实施工作台后端修复。目标：{_GOAL}。范围：{_BOUNDARY}。"
-    f"验收：{_VERIFICATION}。复用现有计划、受管工具权限和宿主签收。"
-    "保留原故障任务及已有修改，禁止重新执行原任务、扩大前端验证授权、推送或变更自动分派。"
 )
 
 
@@ -113,21 +104,8 @@ def preview_repair(case_id: str) -> dict[str, object]:
 def create_repair(
     case_id: str, case_version: str, source_revision: int, scope: Literal["frontend_preflight"]
 ) -> tuple[DevelopmentTask, bool]:
-    """由可信入口保存待规划任务。执行权由现有当前计划的人工确认授予。"""
-    settings = get_development_settings()
-    if CHILD_MARKER in os.environ or not settings.enabled or not settings.allow_writes:
-        raise DecisionDeniedError("当前入口或开发配置不允许登记修复任务")
-    request_id, version = _read_case(case_id)
-    if case_version != version:
-        raise TaskConflictError("原案例版本已变化，请重新预览")
-    origin = RepairOrigin(
-        request_id=request_id,
-        revision=source_revision,
-        case_id=case_id,
-        case_version=case_version,
-        scope=scope,
-    )
-    return reserve_repair_task(origin, _REPAIR_REQUEST)
+    """报告旧修复任务登记入口已退役。"""
+    raise DecisionDeniedError("旧工作台修复任务登记入口已退役。")
 
 
 def main() -> int:
@@ -135,7 +113,7 @@ def main() -> int:
     commands = parser.add_subparsers(dest="action", required=True)
     preview = commands.add_parser("preview", help="查看当前案例与固定修复范围", allow_abbrev=False)
     preview.add_argument("--case", required=True)
-    create = commands.add_parser("create", help="登记已确认的修复任务", allow_abbrev=False)
+    create = commands.add_parser("create", help="旧修复登记命令已退役", allow_abbrev=False)
     create.add_argument("--case", required=True)
     create.add_argument("--case-version", required=True)
     create.add_argument("--source-revision", required=True, type=int)
@@ -146,14 +124,7 @@ def main() -> int:
         if args.action == "preview":
             result = {"status": "preview", **preview_repair(args.case)}
         else:
-            repair, created = create_repair(
-                args.case, args.case_version, args.source_revision, args.scope
-            )
-            assert repair.repair_origin is not None
-            result = {
-                "status": "created" if created else "existing",
-                **_describe(repair.repair_origin, repair),
-            }
+            result = {"status": "unavailable", "message": "旧工作台修复任务登记入口已退役。"}
     except TaskConflictError:
         result = {"status": "conflict", "message": "来源、版本或关联已变化，请先重新核对。"}
     except DecisionDeniedError:
@@ -161,7 +132,7 @@ def main() -> int:
     except (OSError, sqlite3.Error, RuntimeError, LookupError, ValueError):
         result = {"status": "unconfirmed", "message": "无法核实当前记录，请先回查，勿自动重发。"}
     print(json.dumps(result, ensure_ascii=True))
-    return 0 if result["status"] in ("preview", "created", "existing") else 1
+    return 0 if result["status"] == "preview" else 1
 
 
 if __name__ == "__main__":

@@ -371,7 +371,8 @@ def test_dispatch_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
         ]
         assert view["dispatch_runs"][0]["context_chars"] is None
         assert view["dispatch_runs"][0]["reused_reads"] == 0
-        assert view["requires_execution_authorization"] and view["completed_ids"] == []
+        assert view["completed_ids"] == [] and view["actions"] == []
+        assert not view["requires_execution_authorization"] and view["decision_token"] is None
 
         def invalid_run(phase: str, number: int | None) -> str:
             data = session.task.model_dump(mode="json", by_alias=True)
@@ -395,16 +396,14 @@ def test_dispatch_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
             digest = hashlib.sha256(snapshot.encode()).digest()
             with open_task_store() as db:
                 db.execute("UPDATE tasks SET snapshot = ?, digest = ?", (snapshot, digest))
-                for result in (
-                    client.get(path),
-                    client.post(
-                        path + "/decisions",
-                        headers={"X-JobPilot-Decision": view["decision_token"]},
-                        json={"action": "cancel", "expected_revision": view["revision"]},
-                    ),
-                ):
-                    assert result.status_code == 503 and "快照格式" in result.json()["detail"]
-                    assert "private-" not in result.text
+                result = client.get(path)
+                assert result.status_code == 503 and "快照格式" in result.json()["detail"]
+                assert "private-" not in result.text
+                retired = client.post(
+                    path + "/decisions",
+                    json={"action": "cancel", "expected_revision": view["revision"]},
+                )
+                assert retired.status_code == 410 and "private-" not in retired.text
                 assert db.execute("SELECT revision, snapshot, digest FROM tasks").fetchall() == [
                     (view["revision"], snapshot, digest)
                 ]

@@ -1,27 +1,16 @@
-"""离线工作流基准，仅可信本地命令可启动。复用现有模拟角色、工具与验收断言。"""
+"""旧工作台工作流基准的历史样本定义。"""
 
 import argparse
-from datetime import UTC, datetime
-from importlib.metadata import version as package_version
 from pathlib import Path
-from time import perf_counter
 
 import pytest
-from langsmith import tracing_context
 
-from backend.config import get_development_settings
 from workbench.evaluation.evaluation_store import (
     BenchmarkGroup,
-    BenchmarkRun,
     Branch,
-    LangSmithRun,
     WorkflowSample,
-    save_benchmark,
-    save_langsmith_run,
 )
-from workbench.logger.llm_log import get_llm_log_directory
 from workbench.monitor.backend.event_feed import iter_history
-from workbench.workflow.entry import development_build_id
 
 # 每个场景计一次，其所有参数分支都通过才算通过。变更样本或预期时升级套件版本。
 _SUITE = "workflow-v1"
@@ -150,47 +139,9 @@ class _Results:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--langsmith", action="store_true", help="仅在本地评测工作流状态与断言")
-    args = parser.parse_args(argv)
-    directory = get_llm_log_directory(get_development_settings().logging)
-    source = Path(__file__).resolve().parents[2] / "tests" / "test_development.py"
-    targets = [f"{source}::test_{case}" for cases in _CASES.values() for case in cases]
-    results = _Results(collect_states=args.langsmith)
-    started = datetime.now(UTC)
-    version = development_build_id()
-    start = perf_counter()
-    with tracing_context(enabled=False):
-        code = pytest.main(
-            ["--disable-plugin-autoload", "-q", "--tb=short", "--show-capture=no", *targets],
-            plugins=[results],
-        )
-    if code not in (pytest.ExitCode.OK, pytest.ExitCode.TESTS_FAILED):
-        return int(code)
-    if args.langsmith:
-        from .langsmith_eval import evaluate_cases
-
-        scores = evaluate_cases(_SUITE, results.samples())
-        experiment = LangSmithRun(
-            suite=_SUITE,
-            started=started,
-            build_id=version,
-            sdk_version=package_version("langsmith"),
-            elapsed_ms=round((perf_counter() - start) * 1000, 2),
-            cases=scores,
-        )
-        save_langsmith_run(directory, experiment)
-        print(experiment.model_dump_json())
-        return int(bool(code) or any(not (row.assertions and row.matched) for row in scores))
-    run = BenchmarkRun(
-        suite=_SUITE,
-        started=started,
-        build_id=version,
-        elapsed_ms=round((perf_counter() - start) * 1000, 2),
-        groups=results.groups(),
-    )
-    save_benchmark(directory, run)
-    print(run.model_dump_json())
-    return int(bool(code) or any(group.passed != group.total for group in run.groups))
+    parser.add_argument("--langsmith", action="store_true", help=argparse.SUPPRESS)
+    parser.parse_args(argv)
+    parser.error("旧工作台工作流基准已退役，历史结果仍可查询")
 
 
 if __name__ == "__main__":

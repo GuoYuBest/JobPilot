@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from workbench.agents import ROUTABLE_ROLES, Role
+from workbench.agents import LEGACY_ROLES, Role
 from workbench.logger.tool_names import TOOL_SUBTYPES
 from workbench.tools import agent_tools, check_tools, tool_cache, tool_scope
 from workbench.tools.agent_tools import (
@@ -155,7 +155,7 @@ def test_role_contracts_share_ordered_prefix_without_widening_access(can_write: 
     }
     # 同名工具的说明、参数、字段顺序都必须一致，仅比较字典相等无法发现顺序漂移。
     definitions: dict[str, str] = {}
-    for role in ROUTABLE_ROLES:
+    for role in LEGACY_ROLES:
         namespace: dict[str, Any] = tool_specs(can_write, role)[0]
         assert [spec["name"] for spec in namespace["tools"]] == expected[role]
         assert [
@@ -184,13 +184,13 @@ def test_fork_parent_only_registers_common_reads_and_role_action() -> None:
     args = schema["properties"]["args"]
     assert not args["additionalProperties"]
     assert set(args["properties"]) == {"path", "symbol", "include_status", "tests"}
-    for role in ROUTABLE_ROLES:
+    for role in LEGACY_ROLES:
         original: dict[str, Any] = tool_specs(False, role)[0]
         assert common == [tool for tool in original["tools"] if not tool.get("deferLoading")]
 
 
 @pytest.mark.parametrize("can_write", [False, True])
-@pytest.mark.parametrize("role", ROUTABLE_ROLES)
+@pytest.mark.parametrize("role", LEGACY_ROLES)
 def test_fork_routes_only_current_role_actions(role: Role, can_write: bool) -> None:
     namespace: dict[str, Any] = tool_specs(can_write, role)[0]
     allowed = {tool["name"] for tool in namespace["tools"]}

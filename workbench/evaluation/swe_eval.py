@@ -28,7 +28,7 @@ from .swe_archive import OUTPUT as _OUTPUT
 from .swe_archive import read_trial_receipt
 from .swe_dataset import DOCUMENT_REVISION, HIDDEN_CHECKS, TASKS, Task, base_commit, checks
 from .swe_issues import collect_issues
-from .swe_trial import RECEIPT_BYTES, Arm, TrialReceipt, attempt, omit_tool_subtypes
+from .swe_trial import Arm, TrialReceipt, attempt, omit_tool_subtypes
 
 _ERRORS = (ValueError, OSError, RuntimeError, subprocess.SubprocessError)
 
@@ -226,58 +226,16 @@ def main() -> None:
     parser.add_argument("action", choices=["prepare", "run", "grade", "archive"])
     parser.add_argument("round_id")
     parser.add_argument("--case", choices=[t.id for t in TASKS])
-    parser.add_argument("--arm", choices=["direct", "platform"])
+    parser.add_argument("--arm", choices=["direct"])
     parser.add_argument("--execute", action="store_true")
-    forks = parser.add_mutually_exclusive_group()
-    forks.add_argument(
-        "--native-agents", action="store_true", help="JP-001 直连使用原生主线程和两个子线程"
-    )
-    forks.add_argument(
-        "--runtime-policy", action="store_true", help="按本机配置和调度计划选模型，推理固定 low"
-    )
-    forks.add_argument("--fork", action="store_true", help="工作台从本轮公共资料派生独立临时会话")
-    forks.add_argument("--warm-fork", action="store_true", help="工作台先额外推理一次，再分叉")
     parser.add_argument(
-        "--code-map", action="store_true", help="仅配合 --warm-fork，额外调用一次 Codex 梳理代码"
+        "--native-agents", action="store_true", help="JP-001 直连使用 Codex 原生子 Agent"
     )
-    parser.add_argument(
-        "--gemma-only", action="store_true", help="JP 评测仅由 Gemma 和混合检索定位代码"
-    )
-    parser.add_argument(
-        "--force-gemma", action="store_true", help="独占组 A–I 全开时，强制在定位前提取关键词"
-    )
-    parser.add_argument(
-        "--rag", action="store_true", help="新 JP 工作台实际策略作答检索冻结工程经验"
-    )
-    parser.add_argument(
-        "--rag-learning", action="store_true", help="配合 --rag 运行独立的通用错误经验实验"
-    )
-    parser.add_argument("--resume-access", metavar=("REQUEST_ID", "REVISION"), nargs=2)
     args = parser.parse_args()
-    if args.rag_learning and not args.rag:
-        parser.error("--rag-learning 仅在显式 --rag 实验启用")
-    if args.rag and (
-        not args.runtime_policy or not args.case or not args.execute or args.fork or args.warm_fork
-    ):
-        parser.error("--rag 仅用于显式执行的新 JP 工作台实际策略作答")
-    if args.force_gemma and not args.gemma_only:
-        parser.error("--force-gemma 只能配合 --gemma-only 使用")
-    if args.gemma_only and (not args.runtime_policy or not args.case or not args.execute):
-        parser.error("--gemma-only 仅用于显式执行的 JP 工作台实际策略作答")
     if args.native_agents and (
-        args.action != "run"
-        or args.arm != "direct"
-        or args.case != "JP-001"
-        or not args.execute
-        or args.resume_access
+        args.action != "run" or args.arm != "direct" or args.case != "JP-001" or not args.execute
     ):
         parser.error("原生多 Agent 仅限新 JP-001 直连作答并显式执行")
-    if args.code_map and not args.warm_fork:
-        parser.error("--code-map 只能配合 --warm-fork 使用")
-    if (args.fork or args.warm_fork or args.runtime_policy) and (
-        args.action != "run" or args.arm != "platform" or args.resume_access
-    ):
-        parser.error("分叉或实际调度策略仅用于新工作台作答")
     if not ROUND_ID.fullmatch(args.round_id):
         parser.error("使用 swe- 开头的英文小写轮次编号")
     folder = _OUTPUT / args.round_id
@@ -287,7 +245,7 @@ def main() -> None:
         folder.mkdir(parents=True)
         calibrate(folder, configured_codex_model())
     elif args.action == "archive":
-        if args.execute or args.case or args.arm or args.resume_access:
+        if args.execute or args.case or args.arm:
             parser.error("归档只接收已核实的轮次编号")
         archive(folder, get_llm_log_directory(get_development_settings().logging))
     elif args.action == "grade":
@@ -303,51 +261,9 @@ def main() -> None:
         data, _ = _read(folder)
         task = next(t for t in TASKS if t.id == args.case)
         dest = folder / (task.id + "-" + args.arm)
-        resume = None
-        if args.resume_access:
-            rid, rev = args.resume_access
-            last = TrialReceipt.model_validate_json(
-                read_snapshot(dest / "receipt.json", RECEIPT_BYTES)
-            )
-            if (
-                args.arm != "platform"
-                or last.runtime_policy
-                or last.status != "blocked"
-                or last.request_id != rid
-            ):
-                parser.error("不匹配原受阻请求")
-            resume = (rid, int(rev))
-            dest = dest / "continuation"
-        modes = {"fork": args.fork, "warm_fork": args.warm_fork}
-        if args.native_agents:
-            modes["native_agents"] = True
-        if args.code_map:
-            modes["code_map"] = True
-        if args.runtime_policy:
-            modes["runtime_policy"] = True
-        if args.rag:
-            modes["rag"] = True
-        if args.rag_learning:
-            modes["rag_learning"] = True
-        if args.gemma_only:
-            modes["gemma_only"] = True
-        if args.force_gemma:
-            modes["force_gemma"] = True
-        # attempt 异常退出也可能已经落盘。拒绝复用旧目录时不能误采旧回执。
-        fresh = args.arm == "platform" and not dest.exists()
-        try:
-            result = attempt(
-                task,
-                base_commit(task),
-                data.model,
-                args.arm,
-                dest,
-                resume_access=resume,
-                **modes,
-            )
-        finally:
-            if fresh and (dest / "receipt.json").is_file():
-                collect_issues(folder, task)
+        result = attempt(
+            task, base_commit(task), data.model, args.arm, dest, native_agents=args.native_agents
+        )
         print(result.reason)
     print(folder)
 

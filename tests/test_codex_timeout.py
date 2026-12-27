@@ -1,4 +1,4 @@
-"""核对分类和只读调用的时限，仅当次获授权的角色改用执行监测。"""
+"""核对现有只读调用时限，并验证旧角色的模型入口已关闭。"""
 
 import subprocess
 import sys
@@ -7,11 +7,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables.config import set_config_context
 
 from backend.config import DevelopmentLogSettings, DevelopmentSettings
-from workbench.agents import Role
+from workbench.agents import LEGACY_ROLES, Role
+from workbench.agents.role_agents import WORKBENCH_SCOPE
 from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
 from workbench.models.codex_model import CodexChatModel
 from workbench.models.codex_workspace import CHILD_MARKER
@@ -28,71 +29,63 @@ def tracked_request(tmp_path: Path) -> Iterator[str]:
         shutdown_llm_logging()
 
 
-@pytest.mark.parametrize(
-    ("role", "granted", "allow_writes", "expected_seconds"),
-    [
-        (None, None, True, 45),
-        (Role.BACKEND_DEVELOPER, None, True, 45),
-        (Role.BACKEND_DEVELOPER, Role.TEST_ENGINEER, True, 45),
-        (Role.CODE_REVIEWER, Role.CODE_REVIEWER, True, 45),
-        (Role.BACKEND_DEVELOPER, Role.BACKEND_DEVELOPER, False, 45),
-        (Role.BACKEND_DEVELOPER, Role.BACKEND_DEVELOPER, True, None),
-    ],
-)
-def test_timeout_follows_current_write_permission(
+@pytest.mark.parametrize("role", [None, Role.PILOT])
+@pytest.mark.parametrize("allow_writes", [False, True])
+def test_timeout_applies_to_the_readonly_transport(
     monkeypatch: pytest.MonkeyPatch,
     tracked_request: str,
     role: Role | None,
-    granted: Role | None,
     allow_writes: bool,
-    expected_seconds: int | None,
 ) -> None:
-    settings = DevelopmentSettings(
-        enabled=True,
-        allow_writes=allow_writes,
-        timeout_seconds=45,
-        execution_silence_warning_seconds=120,
-    )
+    monkeypatch.delenv(CHILD_MARKER, raising=False)
+    settings = DevelopmentSettings(enabled=True, allow_writes=allow_writes, timeout_seconds=45)
     model = CodexChatModel(settings=settings, role=role, cache=False)
+    messages = [
+        SystemMessage(content="模拟工作台规则", additional_kwargs={WORKBENCH_SCOPE: True}),
+        HumanMessage(content="模拟请求"),
+    ]
     with (
         patch("workbench.models.codex_workspace.shutil.which", return_value=sys.executable),
         patch("workbench.models.codex_process.subprocess.run") as run,
         patch("workbench.models.codex_process.run_execution") as execute,
-        set_config_context(
-            {
-                "configurable": {
-                    "jobpilot_execution_role": granted,
-                    "jobpilot_request_id": tracked_request,
-                }
-            }
-        ) as context,
+        patch("workbench.models.codex_process.run_metered") as metered,
+        set_config_context({"configurable": {"jobpilot_request_id": tracked_request}}) as context,
     ):
-        monkeypatch.delenv(CHILD_MARKER, raising=False)
-        if expected_seconds is None:
-            execute.side_effect = RuntimeError("模拟失败")
-            with pytest.raises(RuntimeError, match="模拟失败"):
-                context.run(model._generate, [HumanMessage(content="模拟请求")])
-            run.assert_not_called()
-            execute.assert_called_once()
-            assert execute.call_args.kwargs["warning_seconds"] == 120
-            assert "timeout" not in execute.call_args.kwargs
-            return
-        run.side_effect = subprocess.TimeoutExpired("mock", expected_seconds)
+        transport, bypassed = (metered, run) if role is Role.PILOT else (run, metered)
+        transport.side_effect = subprocess.TimeoutExpired("mock", 45)
         with pytest.raises(subprocess.TimeoutExpired):
-            context.run(model._generate, [HumanMessage(content="模拟请求")])
-        run.assert_called_once()
+            context.run(model._generate, messages)
+        transport.assert_called_once()
+        bypassed.assert_not_called()
         execute.assert_not_called()
-        assert run.call_args.kwargs["timeout"] == expected_seconds
+        command = transport.call_args.args[0]
+        assert command[command.index("--sandbox") + 1] == "read-only"
+        assert transport.call_args.kwargs["timeout"] == 45
+
+
+@pytest.mark.parametrize("role", LEGACY_ROLES)
+def test_retired_role_cannot_launch_cli_with_a_fresh_grant(
+    monkeypatch: pytest.MonkeyPatch, tracked_request: str, role: Role
+) -> None:
+    monkeypatch.delenv(CHILD_MARKER, raising=False)
+    model = CodexChatModel(settings=DevelopmentSettings(enabled=True, allow_writes=True), role=role)
+    config = {"jobpilot_execution_role": role, "jobpilot_request_id": tracked_request}
+    with (
+        patch("workbench.models.codex_workspace.shutil.which") as resolve,
+        set_config_context({"configurable": config}) as context,
+        pytest.raises(ValueError, match="已退役"),
+    ):
+        context.run(model._generate, [HumanMessage(content="模拟旧角色执行")])
+    resolve.assert_not_called()
 
 
 @pytest.mark.parametrize("supplied_id", [None, "-", "different"])
-def test_role_grant_without_matching_request_cannot_launch_cli(
+def test_pilot_without_matching_request_cannot_launch_cli(
     monkeypatch: pytest.MonkeyPatch, tracked_request: str, supplied_id: str | None
 ) -> None:
     monkeypatch.delenv(CHILD_MARKER, raising=False)
-    role = Role.BACKEND_DEVELOPER
-    model = CodexChatModel(settings=DevelopmentSettings(enabled=True, allow_writes=True), role=role)
-    config = {"jobpilot_execution_role": role, "jobpilot_request_id": supplied_id}
+    model = CodexChatModel(settings=DevelopmentSettings(enabled=True), role=Role.PILOT)
+    config = {"jobpilot_request_id": supplied_id}
     with (
         patch("workbench.models.codex_process.subprocess.run") as run,
         patch("workbench.models.codex_process.run_execution") as execute,

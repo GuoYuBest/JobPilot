@@ -110,6 +110,8 @@ class AgentModel(BaseChatModel):
         run_manager: CallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
+        if self.role is not None and self.role is not Role.PILOT:
+            raise ValueError("旧工作台角色已退役")
         request = _active.get()
         request_id = request.request_id
         config = ensure_config().get("configurable", {})

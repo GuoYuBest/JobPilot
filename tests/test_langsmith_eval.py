@@ -15,7 +15,6 @@ from workbench.evaluation.evaluation_store import (
     CaseScore,
     LangSmithRun,
     WorkflowSample,
-    evaluate_history,
     save_langsmith_run,
 )
 from workbench.evaluation.langsmith_eval import evaluate_cases
@@ -85,30 +84,22 @@ def test_incomplete_sdk_results_do_not_create_success(
         return [] if error == "absent" else [result] * (2 if error == "repeat" else 1)
 
     monkeypatch.setattr(Client, "evaluate", incomplete)
-    monkeypatch.setattr(benchmark, "get_llm_log_directory", lambda _: tmp_path)
-    monkeypatch.setattr(benchmark._Results, "samples", lambda _: [_sample()])
-    monkeypatch.setattr(pytest, "main", Mock(return_value=pytest.ExitCode.OK))
     with pytest.raises(ValueError, match="本地评测"):
-        benchmark.main(["--langsmith"])
+        evaluate_cases("workflow-v1", [_sample()])
     assert not (tmp_path / "evaluation.sqlite3").exists()
 
 
-def test_failed_evaluation_is_kept_separate_from_benchmarks(
+def test_legacy_workflow_benchmark_cannot_be_started(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(benchmark, "get_llm_log_directory", lambda _: tmp_path)
-    monkeypatch.setattr(benchmark._Results, "samples", lambda _: [_sample(observed=[])])
-    runner = Mock(return_value=pytest.ExitCode.OK)
+    monkeypatch.chdir(tmp_path)
+    runner = Mock(side_effect=AssertionError("不应启动旧工作流"))
     monkeypatch.setattr(pytest, "main", runner)
-    assert benchmark.main(["--langsmith"]) == 1
-    runner.assert_called_once()
-    report = evaluate_history(tmp_path)
-    assert not report.benchmarks and not report.requests
-    (experiment,) = report.langsmith_runs
-    assert not experiment.cases[0].matched and experiment.cases[0].assertions
-    runner.return_value = pytest.ExitCode.INTERRUPTED
-    assert benchmark.main(["--langsmith"]) == int(pytest.ExitCode.INTERRUPTED)
-    assert evaluate_history(tmp_path).langsmith_runs == [experiment]
+    with pytest.raises(SystemExit) as error:
+        benchmark.main(["--langsmith"])
+    assert error.value.code == 2
+    runner.assert_not_called()
+    assert not list(tmp_path.iterdir())
 
 
 def test_experiments_are_read_only_and_persist_across_refresh(tmp_path: Path) -> None:

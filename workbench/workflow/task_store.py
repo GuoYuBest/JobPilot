@@ -23,8 +23,8 @@ from pydantic import (
     model_validator,
 )
 
-from workbench.agents import ROLE_REGISTRY, Role
-from workbench.workflow.intent.intent_recognition import IntentDecision, Target
+from workbench.agents import LEGACY_ROLE_CAPABILITIES, Role
+from workbench.workflow.intent.intent_recognition import Target
 from workbench.workflow.intent.task_state import TaskCancelledError, TaskPersistenceError, TaskState
 
 from .chat_request import ChatMessage, ChatRequest
@@ -63,7 +63,7 @@ class RepairOrigin(BaseModel):
 
 def _repair_target() -> Target:
     role = Role.BACKEND_DEVELOPER
-    return Target(role=role.value, capability=ROLE_REGISTRY[role].capability, optional=False)
+    return Target(role=role.value, capability=LEGACY_ROLE_CAPABILITIES[role], optional=False)
 
 
 class DecisionRecord(BaseModel):
@@ -314,42 +314,9 @@ def validate_repair_source(task: DevelopmentTask, origin: RepairOrigin) -> None:
         raise TaskConflictError("原任务版本、状态或待签收的前端开发项不符")
 
 
-def reserve_repair_task(origin: RepairOrigin, text: str) -> tuple[DevelopmentTask, bool]:
-    """在同一事务中复核来源并保留唯一待定稿任务。"""
-    from workbench.models.codex_workspace import CHILD_MARKER
-
-    if CHILD_MARKER in os.environ:
-        raise TaskConflictError("子角色不能创建关联修复任务")
-    if not text.strip():
-        raise ValueError("修复范围不能为空")
-    request_id = repair_task_id(origin.request_id)
-    with lock_task_store() as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        source = _fetch_task(db, origin.request_id)
-        if source is None:
-            raise TaskConflictError("原任务不存在")
-        validate_repair_source(_decode_task(origin.request_id, *source), origin)
-        if row := _fetch_task(db, request_id):
-            existing = _decode_task(request_id, *row)
-            if existing.repair_origin != origin:
-                raise TaskConflictError("原任务已有不同来源版本的关联修复任务")
-            return existing, False
-        session = TaskSession(
-            DevelopmentTask(
-                request_id=request_id,
-                request=ChatRequest(text=text),
-                source="manual",
-                repair_origin=origin,
-                state=TaskState(
-                    dispatch_runs=(),
-                    decision=IntentDecision(
-                        intent="execution", summary=_REPAIR_SUMMARY, targets=[_repair_target()]
-                    ),
-                ),
-            )
-        )
-        session.save()
-        return session.task, True
+def reserve_repair_task(_origin: RepairOrigin, _text: str) -> tuple[DevelopmentTask, bool]:
+    """拒绝使用旧的关联修复写入入口。"""
+    raise TaskConflictError("旧工作台修复任务登记入口已退役。")
 
 
 def read_task_snapshots() -> Iterator[DevelopmentTask | None]:
