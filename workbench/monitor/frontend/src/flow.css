@@ -99,12 +99,107 @@
 .pilot-overview-status button {
   cursor: pointer;
 }
+.pilot-canvas,
+.workflow-overview {
+  background-image: radial-gradient(circle, var(--dot) 0.55px, transparent 0.65px);
+  background-size: 16px 16px;
+}
 .pilot-canvas {
   --pilot-stage-gap: 60px;
   display: flex;
   padding-inline: 18px;
-  background-image: radial-gradient(circle, var(--dot) 0.55px, transparent 0.65px);
-  background-size: 16px 16px;
+}
+.workflow-overview {
+  --role-width: 140px;
+  --role-gap: 34px;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 20px 24px 28px;
+  overflow: auto;
+  background-color: var(--canvas);
+}
+.workflow-overview figcaption {
+  color: var(--sub);
+  font-size: 12px;
+}
+.workflow-diagram {
+  width: max-content;
+  margin: auto;
+  padding: 24px 0 14px;
+}
+.workflow-roles {
+  display: flex;
+  gap: var(--role-gap);
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.workflow-role {
+  position: relative;
+  width: var(--role-width);
+  height: 86px;
+}
+.workflow-role .workflow-node {
+  justify-content: center;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 10px 13px;
+  cursor: default;
+}
+.workflow-role .workflow-node:hover {
+  border-color: var(--border);
+}
+.workflow-role:first-child .workflow-node {
+  border-color: color-mix(in srgb, var(--primary) 52%, var(--border));
+}
+.workflow-forward {
+  position: absolute;
+  top: 50%;
+  left: calc(100% + 4px);
+  width: calc(var(--role-gap) - 8px);
+  border-top: 2px solid var(--edge);
+  transform: translateY(-50%);
+}
+.workflow-forward::after,
+.workflow-return::before {
+  position: absolute;
+  content: '';
+  border: 5px solid transparent;
+}
+.workflow-forward::after {
+  right: -1px;
+  top: -6px;
+  border-right: 0;
+  border-left-color: var(--edge);
+}
+.workflow-return {
+  position: relative;
+  height: 54px;
+  margin-inline: calc(var(--role-width) / 2);
+  border: 2px solid var(--primary);
+  border-top: 0;
+  border-radius: 0 0 12px 12px;
+}
+.workflow-return::before {
+  top: -1px;
+  left: -6px;
+  border-top: 0;
+  border-bottom-color: var(--primary);
+}
+.workflow-return span {
+  position: absolute;
+  bottom: -10px;
+  left: 50%;
+  padding: 1px 9px;
+  transform: translateX(-50%);
+  color: var(--primary);
+  background: var(--canvas);
+  font-size: 12px;
+  white-space: nowrap;
 }
 .pilot-stages {
   display: flex;

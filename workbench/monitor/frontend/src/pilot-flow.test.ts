@@ -115,6 +115,53 @@ test('停止复核时总控保留已观察到的项目经理问题，直连失�
   }
 })
 
+test('整体流程展示独立的四角色闭环，可切回实际请求流程图和时间线', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  const { page, pushEvents, fire } = await mountMonitor(t, id)
+  const stages = () => page.all('ol').find(item => item.attributes.get('aria-label') === '执行阶段')
+  const overview = () => page.all('figure').find(item => item.attributes.get('aria-label') === '整体流程画布')
+  await pushEvents([start, dispatched, ready, reviewed, accepted, finished])
+  assert.equal(overview(), undefined)
+  assert.match(stages()!.textContent, /Codex 开发已完成/)
+  const manager = () => stages()!.all('button').find(item => item.attributes.get('class')?.startsWith('stage agent'))!
+  const logs = () => page.all('section').find(node => node.attributes.get('id') === 'events')!.one('table')
+  await fire(page.one('button', '流程图'))
+  await fire(manager())
+  assert.equal(manager().attributes.get('aria-pressed'), 'true')
+  assert.match(logs().textContent, /pilot\.manager\.ready/)
+  assert.doesNotMatch(logs().textContent, /pilot\.review\.completed/)
+  const requestCount = fetch.mock.callCount()
+
+  await fire(page.one('button', '整体流程'))
+  const canvas = overview()!
+  assert.equal(page.one('button', '整体流程').attributes.get('aria-pressed'), 'true')
+  assert.equal(stages(), undefined)
+  assert.equal(canvas.one('figcaption').textContent, '静态流程示意')
+  assert.deepEqual(canvas.all('li').map(node => node.one('strong').textContent), [
+    '总控 Agent', '项目经理 Agent', '开发 Agent', '测试 Agent',
+  ])
+  assert.deepEqual(canvas.all('span').filter(node => node.attributes.get('role') === 'img')
+    .map(node => node.attributes.get('aria-label')), [
+    '总控 Agent → 项目经理 Agent', '项目经理 Agent → 开发 Agent', '开发 Agent → 测试 Agent',
+  ])
+  assert.equal(canvas.all('div').find(node => node.attributes.get('role') === 'img')?.attributes.get('aria-label'),
+    '测试 Agent → 总控 Agent，测试结果回传')
+  assert.equal(canvas.all('button').length, 0)
+  assert.equal(canvas.all('time').length, 0)
+
+  await fire(page.one('button', '流程图'))
+  assert.equal(overview(), undefined)
+  assert.match(stages()!.textContent, /Codex 开发已完成/)
+  assert.equal(manager().attributes.get('aria-pressed'), 'true')
+  assert.match(logs().textContent, /pilot\.manager\.ready/)
+  assert.doesNotMatch(logs().textContent, /pilot\.review\.completed/)
+  await fire(page.one('button', '时间线'))
+  assert.equal(overview(), undefined)
+  assert.match(stages()!.textContent, /Codex 开发已完成/)
+  assert.equal(window.location.hash, `#request=${id}`)
+  assert.equal(fetch.mock.callCount(), requestCount)
+})
+
 test('监测页在流程图和时间线展示同一项目经理阶段，整单状态和历史同步', async t => {
   t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
   const { page, pushEvents, fire } = await mountMonitor(t, id)
