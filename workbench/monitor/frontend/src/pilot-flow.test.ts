@@ -128,11 +128,13 @@ test('监测页在流程图和时间线展示同一项目经理阶段，整单�
     .map(node => node.attributes.get('class'))
     .filter(className => className?.startsWith('pilot-connector'))
   const labels = () => stages().all('strong').map(item => item.textContent)
+  const actions = () => stages().all('button').filter(item => item.attributes.get('class')?.startsWith('pilot-action'))
   await pushEvents([start, finishCall, { ...ready, request_id: other }, { ...accepted, request_id: other }])
   assert.equal(stages().all('button').length, 0)
   assert.equal(stages().all('time').length, 0)
   assert.match(stages().textContent, /未见项目经理回执/)
   assert.deepEqual(links(), [])
+  assert.deepEqual(actions(), [])
   assert.deepEqual(labels(), ['01接收与分派', '02项目经理'])
   await pushEvents([start, event('intent.matched', { role: 'frontend_developer' }),
     event('agent.started', { role: 'pilot' }), finishCall, dispatched, ready, reviewed])
@@ -140,7 +142,8 @@ test('监测页在流程图和时间线展示同一项目经理阶段，整单�
   assert.deepEqual(labels(), ['01接收与分派', '02项目经理'])
   assert.deepEqual(links(), ['pilot-connector up'])
   assert.match(stages().textContent, /项目经理需求分析和任务拆分已确认/)
-  const manager = () => stages().all('button')[1]
+  assert.deepEqual(actions().map(item => item.textContent), ['总控复核规划规划已复核'])
+  const manager = () => stages().all('button').find(item => item.attributes.get('class')?.startsWith('stage agent'))!
   assert.match(manager().attributes.get('class') ?? '', /^stage agent success$/)
   assert.equal(manager().one('time').textContent, ready.timestamp.slice(11, 19))
   assert.match(manager().all('span').find(node => node.attributes.get('class')?.includes('status-icon'))
@@ -153,7 +156,7 @@ test('监测页在流程图和时间线展示同一项目经理阶段，整单�
   assert.doesNotMatch(logs.one('table').textContent, /pilot\.review\.completed/)
   assert.match(status().textContent, /总控 Agent规划复核规划已复核/)
   assert.equal(status().textContent.match(/规划已复核/g)?.length, 1)
-  await fire(status().one('button', '规划已复核'))
+  await fire(actions()[0])
   assert.match(logs.one('table').textContent, /pilot\.review\.completed/)
   assert.doesNotMatch(logs.one('table').textContent, /pilot\.manager\.ready/)
   assert.match(history().textContent, /规划已复核/)
@@ -171,6 +174,12 @@ test('监测页在流程图和时间线展示同一项目经理阶段，整单�
   assert.deepEqual(links(), ['pilot-connector up', 'pilot-connector down'])
   assert.match(stages().textContent, /Codex 直连Codex 开发中断/)
   assert.match(history().textContent, /Codex 开发中断/)
+  assert.deepEqual(actions().map(item => item.textContent), [
+    '总控复核规划规划已复核', '交接给 Codex 直连桌面宿主已确认接手',
+  ])
+  await fire(actions()[1])
+  assert.match(logs.one('table').textContent, /pilot\.codex\.started/)
+  assert.doesNotMatch(logs.one('table').textContent, /pilot\.review\.completed/)
 })
 
 test('总控只为有效项目经理回执显示回交连线，并保留停止复核的日志入口', async t => {
@@ -178,10 +187,16 @@ test('总控只为有效项目经理回执显示回交连线，并保留停止�
   const { page, pushEvents, fire } = await mountMonitor(t, id)
   const status = () => page.all('div').find(item => item.attributes.get('aria-label') === '总控进度')!
   const stages = () => page.all('ol').find(item => item.attributes.get('aria-label') === '执行阶段')!
+  const actions = () => stages().all('button').filter(item => item.attributes.get('class')?.startsWith('pilot-action'))
+  await pushEvents([start, dispatched, ready])
+  assert.deepEqual(actions().map(item => item.textContent), ['收到项目经理回执未见复核记录'])
+  await pushEvents([start, dispatched, ready, event('pilot.review.failed')])
+  assert.deepEqual(actions().map(item => item.textContent), ['总控复核规划复核失败'])
   for (const [outcome, returned] of [['invalid', false], ['unconfirmed', false], ['blocked', true]] as const) {
     await pushEvents([start, dispatched, event(`pilot.manager.${outcome}`), event('pilot.review.stopped')])
     assert.equal(stages().all('span').some(node => node.attributes.get('class') === 'pilot-connector up'), returned)
     assert.equal(stages().all('li').length, 2)
+    assert.deepEqual(actions().map(item => item.textContent), ['总控复核规划复核已停止'])
     await fire(status().one('button', '复核已停止'))
     const logs = page.all('section').find(node => node.attributes.get('id') === 'events')!
     assert.match(logs.one('table').textContent, /pilot\.review\.stopped/)

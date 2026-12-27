@@ -520,7 +520,20 @@ function PilotFlow({ progress, timeline, showPilotLogs }: {
   const { state, label, current, stages } = progress
   const [selected, select] = useState<PilotProgress['current']['key']>()
   const active = stages.some(stage => stage.key === selected && stage.event) ? selected : current.key
+  const manager = stages.find(stage => stage.key === 'manager')
+  const returned = managerReceipts.includes(manager?.event?.event ?? '')
   const review = stages.find(stage => stage.key === 'review')
+  const reviewAction = review?.event
+    ? { title: '总控复核规划', detail: review.label, state: review.state, logs: 'review' as const }
+    : undefined
+  const actions = {
+    plan: undefined,
+    review: undefined,
+    manager: reviewAction ?? (returned ? {
+      title: '收到项目经理回执', detail: '未见复核记录', state: 'unknown', logs: 'manager',
+    } : undefined),
+    codex: { title: '交接给 Codex 直连', detail: '桌面宿主已确认接手', state: 'success', logs: 'codex' },
+  } as const
   const reviewStatus = review?.event && (
     <button type="button" className={`pill ${review.state}`} aria-pressed={selected === 'review'}
       aria-label={`规划复核 · ${review.label} · 查看阶段日志`} onClick={() => {
@@ -554,15 +567,23 @@ function PilotFlow({ progress, timeline, showPilotLogs }: {
             const isActive = stage.key === active
             const className = `stage ${kind} ${stage.state}${isActive ? ' active' : ''}`
             const timestamp = stage.event?.timestamp
-            const returned = stage.key === 'manager' && managerReceipts.includes(stage.event?.event ?? '')
+            const action = actions[stage.key]
             const card = <StageCardContent kind={kind} state={stage.state} title={stage.name} order={index + 1}
               caption={stage.label} statusLabel={stage.label} time={timestamp && <time dateTime={timestamp} title={clockTime(timestamp)}>
                 {clockTime(timestamp).slice(0, 8)}
               </time>} />
             return <li key={stage.key} className={`pilot-stage pilot-stage-${stage.key}`}
               aria-current={stage.key === current.key ? 'step' : undefined}>
-              {returned && <span className="pilot-connector up" aria-hidden="true" />}
+              {stage.key === 'manager' && returned && <span className="pilot-connector up" aria-hidden="true" />}
               {stage.key === 'codex' && <span className="pilot-connector down" aria-hidden="true" />}
+              {action && <button type="button" className={`pilot-action ${action.state}`}
+                aria-label={`${action.title} · ${action.detail} · 查看动作日志`} onClick={() => {
+                  select(action.logs)
+                  showPilotLogs(action.logs)
+                }}>
+                <b>{action.title}</b>
+                <span><StatusIcon state={action.state} />{action.detail}</span>
+              </button>}
               {stage.event ? <button type="button" className={className} aria-pressed={isActive}
                 aria-label={`${stage.name} · ${stage.label} · 查看阶段日志`} onClick={() => {
                   select(stage.key)
