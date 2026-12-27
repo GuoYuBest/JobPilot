@@ -64,7 +64,11 @@ class TestNode extends EventTarget {
   nodeValue = ''
   value = ''
   checked = false
-  style = {}
+  style = {
+    setProperty(name: string, value: string) {
+      Reflect.set(this, name, value)
+    },
+  }
   children: TestNode[] = []
   attributes = new Map<string, string>()
   constructor(tag: string) {

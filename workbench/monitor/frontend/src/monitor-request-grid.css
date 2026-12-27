@@ -1,0 +1,117 @@
+.dock-request-top {
+  grid-area: top;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+}
+.dock-request-panels {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(270px, 34%);
+  grid-template-rows: minmax(345px, auto) auto;
+  gap: 12px;
+}
+.dock-summary-line,
+.dock-request-heading {
+  min-width: 0;
+}
+.dock-request-heading:not(:empty) {
+  display: grid;
+  gap: 8px;
+}
+.dock-request-heading .summary {
+  flex-wrap: wrap;
+}
+.dock-request-heading .summary > .row:first-child {
+  min-width: 0;
+}
+.dock-request-heading h1 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dock-detail {
+  min-width: 0;
+  min-height: 0;
+}
+.dock-request-panels > [data-dock-panel='logs'] > .panel {
+  grid-column: 1 / -1;
+}
+.dock-request-panels .logs:not(.expanded) {
+  min-height: 165px;
+}
+.dock-detail-tabs {
+  align-self: stretch;
+  flex: none;
+  margin: 10px 12px;
+}
+.dock-detail-tabs button {
+  flex: 1;
+  min-width: 0;
+  padding-inline: 4px;
+}
+.dock-detail > .details {
+  flex: 1;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.dock-detail > .details > .panel-bar {
+  display: none;
+}
+.dock-plan {
+  overflow: auto;
+  padding: 0 12px 12px;
+}
+.dock-plan[data-tab='request'] > #plan-tasks,
+.dock-plan[data-tab='receipt'] > #plan-document,
+.dock-plan[hidden] {
+  display: none;
+}
+.dock-plan .subtasks li {
+  overflow-wrap: anywhere;
+}
+@media (min-width: 1131px) {
+  .monitor-dock[data-enabled='true'] .dock-request-panels {
+    display: contents;
+  }
+  .monitor-dock[data-enabled='true'] .dock-summary-line {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(315px, 38%) auto;
+    align-items: center;
+    gap: 12px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--card);
+    padding: 8px 12px;
+  }
+  .monitor-dock[data-enabled='true'] .dock-summary-line .metrics {
+    gap: 0;
+  }
+  .monitor-dock[data-enabled='true'] .dock-summary-line .metrics > * {
+    border: 0;
+    border-left: 1px solid var(--line);
+    border-radius: 0;
+    box-shadow: none;
+    background: transparent;
+    padding: 1px 9px;
+    gap: 4px;
+    font-size: 11px;
+  }
+  .monitor-dock[data-enabled='true'] .dock-summary-line .metrics strong {
+    font-size: 17px;
+  }
+  .monitor-dock[data-enabled='true'] .dock-summary-line .metrics small {
+    font-size: 11px;
+  }
+  .monitor-dock[data-enabled='true'] .dock-summary-line .metric-icon {
+    display: none;
+  }
+  .monitor-dock[data-enabled='true'] .dock-detail {
+    height: 100%;
+  }
+}
+@media (max-width: 870px) {
+  .dock-request-panels {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

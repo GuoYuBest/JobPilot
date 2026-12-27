@@ -345,12 +345,12 @@ test('原任务记录的停止原因优先于通用提示，重读不重试执�
 type PageNode = Awaited<ReturnType<typeof mountMonitor>>['page']
 
 function planAfterFlow(page: PageNode) {
-  const blocks = page.one('main').children
-  const index = blocks.findIndex(block => block.all('h2').some(title => title.textContent === '执行流程'))
-  assert.ok(index >= 0)
-  const details = blocks[index + 1]
+  const panels = page.one('main').all('div')
+  const detailPanel = panels.find(block => block.attributes.get('data-dock-panel') === 'detail')!
+  const details = detailPanel.all('section').find(block => block.attributes.get('class') === 'plan-details dock-plan')!
   assert.deepEqual(details.all('details').map(section => section.attributes.get('id')), ['plan-document', 'plan-tasks'])
-  assert.equal(blocks[index + 2].attributes.get('id'), 'events')
+  const logPanel = panels.find(block => block.attributes.get('data-dock-panel') === 'logs')!
+  assert.equal(logPanel.one('section').attributes.get('id'), 'events')
   return details
 }
 

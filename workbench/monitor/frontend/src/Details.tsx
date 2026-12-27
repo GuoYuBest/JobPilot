@@ -210,9 +210,10 @@ export function Metrics({ trace, onErrors }: { trace: Trace; onErrors: () => voi
   )
 }
 
-export function Details({ trace, step, select, seeLogs, workflow, task }: {
+export function Details({ trace, step, select, seeLogs, workflow, task, openPlan = showPlan }: {
   select: (step: Step) => void
   trace: Trace; step: FlowStep; seeLogs: () => void; workflow?: Workflow | null; task?: TaskView
+  openPlan?: typeof showPlan
 }) {
   const evidence = stepEvidence(step, trace, workflow, task)
   const single = step.kind === 'agent' && !!step.agentCallId
@@ -430,8 +431,8 @@ export function Details({ trace, step, select, seeLogs, workflow, task }: {
       </div>
       {step.kind === 'agent' && (
         <div className="plan-links">
-          <button className="link" onClick={() => showPlan('plan-document')}>需求文档</button>
-          <button className="link" onClick={() => showPlan('plan-tasks')}>子任务与回执</button>
+          <button className="link" onClick={() => openPlan('plan-document')}>需求文档</button>
+          <button className="link" onClick={() => openPlan('plan-tasks')}>子任务与回执</button>
         </div>
       )}
       <button className="related" onClick={seeLogs} disabled={!events.length && !tools.length}>

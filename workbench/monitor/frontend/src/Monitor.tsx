@@ -16,11 +16,14 @@ import {
 import { History } from './History'
 import { ModelBadge } from './ModelBadge'
 import { currentPage, MainNavigation, PlannedPanel, SectionNavigation, SettingsLink } from './Navigation'
-import { usePlanDetails } from './PlanDetails'
+import { showPlan, usePlanDetails } from './PlanDetails'
 import { RoleManagement } from './RoleManagement'
 import { executionFlow, persistedTrace } from './execution-flow'
 import { CopyId, Details, Metrics, Quality, RequestOverview, StatePill } from './Details'
 import FlowPanel from './FlowPanel'
+import { DockPanel, DockReset, DockWorkspace } from './MonitorDock'
+import { PilotRoleDetails } from './PilotRoleDetails'
+import type { PilotProgress } from './pilot-progress'
 import { LogPanel, allLogs, type LogFilter } from './LogPanel'
 import { entryName, exportLog } from './labels'
 import { mergeHistory, readRequestPin, requestHash, selectTrace } from './request-link'
@@ -32,6 +35,7 @@ import { emptyTrace, type Step, type Trace } from './trace'
 import { useEvents } from './use-events'
 import { useTaskRead } from './use-task-read'
 import type { Workflow } from './workflow'
+import './monitor-request-grid.css'
 import mark from '../mark.svg'
 
 const RagEffects = lazy(() => import('./RagEffects').catch(() => ({
@@ -72,8 +76,8 @@ type RequestProps = {
   trace?: Trace; traces: Trace[]; workflow?: Workflow | null; hasTask: boolean
 }
 
-function RequestContent({ id, connection, hidden, pin, indexNotice, ...props }: RequestProps & {
-  id: string; connection: string; hidden: boolean; pin: () => void; indexNotice?: string
+function RequestContent({ id, connection, hidden, pin, indexNotice, header, ...props }: RequestProps & {
+  id: string; connection: string; hidden: boolean; pin: () => void; indexNotice?: string; header: ReactNode
 }) {
   const { trace, hasTask, workflow } = props
   const snapshot = useTaskSnapshot(id, connection, hidden || !hasTask, trace, workflow)
@@ -91,26 +95,34 @@ function RequestContent({ id, connection, hidden, pin, indexNotice, ...props }: 
     task, workflow, readNotice, idleSince: trace?.idleSince,
     live: connected && task?.recent_call === undefined && (trace?.state === 'running' || !!trace?.idleSince),
   })
-  return <>
-    {hasTask && <TaskPanel id={id} connection={connection} trace={trace} pin={pin} snapshot={snapshot}>
+  const taskPanel = hasTask && <TaskPanel id={id} connection={connection} trace={trace} pin={pin} snapshot={snapshot}>
       {!flowTrace && plan}
-    </TaskPanel>}
-    {flowTrace ? <RequestView {...props}
+    </TaskPanel>
+  return flowTrace ? <RequestView {...props}
       trace={task?.summary ? { ...flowTrace, originalSummary: task.summary } : flowTrace}
-      pin={pin} task={snapshot.failed ? undefined : task} connected={connected}>
+      pin={pin} task={snapshot.failed ? undefined : task} connected={connected} header={header} taskPanel={taskPanel}>
       {plan}
-    </RequestView> :
-      <div className="notice">当前日志窗口没有此任务的事件，仅显示已保存的任务资料。</div>}
+    </RequestView> : <>
+      {header}
+      {taskPanel}
+      <div className="notice">当前日志窗口没有此任务的事件，仅显示已保存的任务资料。</div>
   </>
 }
 
-function RequestView({ trace, traces, workflow, task, connected, pin, children }: RequestProps & {
-  trace: Trace; task?: TaskView; connected: boolean; pin: () => void; children: ReactNode
+type DetailTab = 'node' | 'request' | 'receipt'
+type PlanSection = Parameters<typeof showPlan>[0]
+type PilotStage = PilotProgress['current']['key']
+
+function RequestView({ trace, traces, workflow, task, connected, pin, header, taskPanel, children }: RequestProps & {
+  trace: Trace; task?: TaskView; connected: boolean; pin: () => void; header: ReactNode; taskPanel: ReactNode; children: ReactNode
 }) {
   const [active, select] = useState<string>()
   const [modes, setModes] = useState<GroupModes>({})
   const [filters, setFilters] = useState(allLogs)
   const [expanded, setExpanded] = useState(false)
+  const [tab, setTab] = useState<DetailTab>(task?.requires_execution_authorization ? 'request' : 'node')
+  const [planLink, setPlanLink] = useState<{ id: PlanSection }>()
+  const [pilotStage, setPilotStage] = useState<PilotStage>()
   const flow = executionFlow(trace, workflow, task, connected)
   const view = { ...(task?.recent_call === undefined ? trace : persistedTrace(trace, task)), steps: flow.steps }
   const hasEvents = trace.events.length > 0
@@ -118,6 +130,9 @@ function RequestView({ trace, traces, workflow, task, connected, pin, children }
     ?? flow.current
     ?? flow.stages.find(s => s.calledAt || s.agentCallId)
     ?? flow.steps[0]
+  const pilot = view.pilot
+  const shownStage = pilotStage ?? pilot?.current.key
+  const pilotDetail = pilot && shownStage && (pilotStage || !active)
   const failure = trace.events.find(e => [
     'agent.plan.failed', 'request.tracking.failed', 'request.failed', 'request.blocked',
     'request.repair.blocked', 'router.failed',
@@ -131,8 +146,22 @@ function RequestView({ trace, traces, workflow, task, connected, pin, children }
   }
   function showStep(step: Step) {
     select(step.id)
+    setPilotStage(undefined)
+    setTab('node')
     setModes((current) => revealFromLog(current, step))
   }
+  function selectStage(stage: PilotStage) {
+    setPilotStage(stage)
+    setTab('node')
+    setFilters({ ...allLogs, query: `pilot.${stage}.` })
+  }
+  function openPlan(id: PlanSection) {
+    setTab(id === 'plan-document' ? 'request' : 'receipt')
+    setPlanLink({ id })
+  }
+  useEffect(() => {
+    if (planLink) showPlan(planLink.id)
+  }, [planLink])
   useEffect(() => {
     const escape = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setExpanded(false)
@@ -142,37 +171,70 @@ function RequestView({ trace, traces, workflow, task, connected, pin, children }
   }, [])
   return (
     <>
+      <div className="dock-request-top">
+      <div className="dock-summary-line">
+        {header}
+        {hasEvents && <Metrics trace={trace} onErrors={() => showLogs({ level: 'errors', query: '' })} />}
+        <DockReset />
+      </div>
+      {taskPanel}
       {hasEvents ? <RequestOverview trace={trace} /> :
         <div className="notice">当前日志窗口没有此任务的事件，流程仅展示已保存的调用和计划。</div>}
       {failure && <div className="notice" role="status">{failure.message}</div>}
       {workflow === null && <div className="notice" role="status">流程数据无效，当前仅显示可核对的记录。</div>}
-      {hasEvents && <Metrics trace={trace} onErrors={() => showLogs({ level: 'errors', query: '' })} />}
       {hasEvents && <Quality key={trace.id} trace={trace} traces={traces} />}
-      <div className={flow.calls.length ? 'workspace with-calls' : 'workspace'}>
+      </div>
+      <div className="dock-request-panels">
+      <DockPanel panel="flow">
         <FlowPanel
           flow={flow}
           trace={view}
           selected={selected}
-          select={select}
-          showPilotLogs={(stage) => setFilters({ ...allLogs, query: `pilot.${stage}.` })}
+          select={(id) => {
+            select(id)
+            setPilotStage(undefined)
+            setTab('node')
+          }}
+          showPilotLogs={selectStage}
           modes={modes}
           change={(id, mode) => setModes((current) => ({ ...current, [id]: mode }))}
         />
-        {selected && <Details workflow={workflow} task={task} trace={view} step={selected} select={showStep}
-          seeLogs={() => showLogs({ ...allLogs, scope: selected.id })} />}
-      </div>
-      <section className="panel plan-details" aria-label={task ? '任务明细' : '计划摘要'}
-        onFocus={pin} onPointerDown={pin}>
-        {children}
-      </section>
-      {hasEvents && <LogPanel
+      </DockPanel>
+      <DockPanel panel="detail">
+        <section className="panel dock-detail">
+          <div className="panel-bar dock-detail-bar">
+            <h2>详情</h2>
+          </div>
+          <div className="switch dock-detail-tabs" role="group" aria-label="详情视图">
+            <button type="button" aria-pressed={tab === 'node'} onClick={() => setTab('node')}>节点</button>
+            <button type="button" aria-pressed={tab === 'request'} onClick={() => setTab('request')}>请求与需求</button>
+            <button type="button" title="子任务与回执" aria-pressed={tab === 'receipt'} onClick={() => setTab('receipt')}>回执</button>
+          </div>
+          {tab === 'node' && (pilotDetail
+            ? <PilotRoleDetails progress={pilot} stage={shownStage}
+                seeLogs={() => showLogs({ ...allLogs, query: `pilot.${shownStage}.` })} />
+            : selected
+              ? <Details workflow={workflow} task={task} trace={view} step={selected} select={showStep}
+                  openPlan={openPlan} seeLogs={() => showLogs({ ...allLogs, scope: selected.id })} />
+              : <p className="notice">当前请求尚无节点详情。</p>)}
+          <section className="plan-details dock-plan" aria-label={task ? '任务明细' : '计划摘要'}
+            data-tab={tab} hidden={tab === 'node'} onFocus={pin} onPointerDown={pin}>
+            {children}
+          </section>
+        </section>
+      </DockPanel>
+      <DockPanel panel="logs">
+        {hasEvents ? <LogPanel
         trace={view}
         filters={filters}
         setFilters={setFilters}
         select={showStep}
         expanded={expanded}
         setExpanded={setExpanded}
-      />}
+        /> : <section className="panel logs"><div className="panel-bar"><h2>事件日志</h2></div>
+          <p className="notice">当前窗口没有此请求的事件。</p></section>}
+      </DockPanel>
+      </div>
     </>
   )
 }
@@ -265,6 +327,42 @@ export function Monitor() {
     window.addEventListener('keydown', escape)
     return () => window.removeEventListener('keydown', escape)
   }, [])
+  const requestNotices = <>
+    {notice}
+    {summaries.failed && <div className="notice" role="status">
+      暂时无法更新历史摘要，已保存的任务仍可单独查看。
+    </div>}
+    {index.failed && (
+      <div className="notice row" role="alert">
+        任务列表读取失败，当前历史可能不完整。
+        <button className="link" disabled={index.loading} onClick={index.refresh}>重新读取列表</button>
+      </div>
+    )}
+  </>
+  const requestHeader = current && <div className="dock-request-heading">
+    {requestNotices}
+    <div className="summary">
+      <div className="row">
+        <h1 title={current.originalSummary}>{current.originalSummary ?? '请求详情'}</h1>
+        <CopyId id={current.id} />
+        {trace && !hasTask && <StatePill trace={trace} />}
+        {trace?.entry && <span className="counter secondary">{entryName(trace.entry)}</span>}
+      </div>
+      {trace && (
+        <div className="row">
+          <time title={trace.startedAt}>
+            <CalendarDays size={15} />
+            {trace.startedAt.slice(0, 19).replace('T', ' ')}
+          </time>
+          <button className="outline" onClick={() => exportLog(trace)}
+            aria-label="导出日志" title="导出当前请求的脱敏日志">
+            <Download size={15} />
+            <span>导出日志</span>
+          </button>
+        </div>
+      )}
+    </div>
+  </div>
   return (
     <div className={'app' + (dark ? ' dark' : '') + (drawer ? ' drawer' : '') + panel}>
       <header>
@@ -379,7 +477,8 @@ export function Monitor() {
         </Suspense>
       )}
       {drawer && <button className="backdrop" aria-label="收起请求历史" onClick={() => setDrawer(false)} />}
-      <History
+      <DockWorkspace enabled={monitoring && !!trace} hidden={!monitoring}>
+      <DockPanel panel="history"><History
         traces={history}
         taskIds={summaries.data?.states || !summaries.data || summaries.failed ? taskIds : undefined}
         taskStates={summaries.failed ? undefined : summaries.data?.states}
@@ -389,50 +488,13 @@ export function Monitor() {
         pinned={pinned !== undefined}
         select={selectRequest}
         close={() => setDrawer(false)}
-      />
+      /></DockPanel>
       <main className="request-main" key={current?.id}>
-        {notice}
-        {summaries.failed && <div className="notice" role="status">
-          暂时无法更新历史摘要，已保存的任务仍可单独查看。
-        </div>}
-        {index.failed && (
-          <div className="notice row" role="alert">
-            任务列表读取失败，当前历史可能不完整。
-            <button className="link" disabled={index.loading} onClick={index.refresh}>
-              重新读取列表
-            </button>
-          </div>
-        )}
         {current ? (
           <>
-            <div className="summary">
-              <div className="row">
-                <h1>请求详情</h1>
-                <CopyId id={current.id} />
-                {trace && !hasTask && <StatePill trace={trace} />}
-                {trace?.entry && <span className="counter secondary">{entryName(trace.entry)}</span>}
-              </div>
-              {trace && (
-                <div className="row">
-                  <time title={trace.startedAt}>
-                    <CalendarDays size={15} />
-                    {trace.startedAt.slice(0, 19).replace('T', ' ')}
-                  </time>
-                  <button
-                    className="outline"
-                    onClick={() => exportLog(trace)}
-                    aria-label="导出日志"
-                    title="导出当前请求的脱敏日志"
-                  >
-                    <Download size={15} />
-                    <span>导出日志</span>
-                  </button>
-                </div>
-              )}
-            </div>
             <RequestContent
               key={current.id} id={current.id} trace={trace} traces={traces} workflow={workflow}
-              hasTask={!!hasTask} connection={connection} hidden={!monitoring}
+              hasTask={!!hasTask} connection={connection} hidden={!monitoring} header={requestHeader}
               indexNotice={index.failed ? '任务列表读取失败，当前内容可能不完整。'
                 : !index.data && index.loading ? '正在读取任务列表…' : undefined}
               pin={() => {
@@ -442,7 +504,7 @@ export function Monitor() {
           </>
         ) : pinned === null ||
           (pinned !== undefined && connection === 'connected' && !unavailable && index.data) ? (
-          <div className="empty" role="status">
+          <>{requestNotices}<div className="empty" role="status">
             <FileClock size={36} />
             <h2>{pinned === null ? '请求链接无效' : '任务列表和当前日志窗口内未找到此请求'}</h2>
             <p>{pinned === null ? '请检查链接中的请求编号。' : '请核对完整编号，或等待新的日志事件。'}</p>
@@ -450,9 +512,9 @@ export function Monitor() {
               <Radio size={15} />
               返回最新请求
             </button>
-          </div>
+          </div></>
         ) : (
-          <div className="empty">
+          <>{requestNotices}<div className="empty">
             <FileClock size={36} />
             <h2>
               {index.loading
@@ -468,9 +530,9 @@ export function Monitor() {
               <RefreshCw size={15} />
               重新连接
             </button>
-          </div>
+          </div></>
         )}
-      </main>
+      </main></DockWorkspace>
       <dialog ref={help} aria-label="使用说明">
         <div className="panel-bar">
           <h2>监测台使用说明</h2>
@@ -493,7 +555,7 @@ export function Monitor() {
           <h3>在运行监测中跟踪执行流程</h3>
           <p>
             这里只显示经 JobPilot 开发入口处理的请求。当前执行的节点会发光。点选角色查看阶段依据，拖动卡片调整位置，按序号和箭头核对先后。
-            在执行流程下方展开「需求文档」和「子任务与回执」，核对本次计划与进展。
+            在详情区切换「请求与需求」或「回执」，核对本次计划与进展。拖动面板标题栏可以换位，拖动分隔线可以调整尺寸。
             仅有日志时，未记录的环节保持未知。角色已回执不代表测试通过或完成交付。
           </p>
           <h3>查看一次开发请求</h3>

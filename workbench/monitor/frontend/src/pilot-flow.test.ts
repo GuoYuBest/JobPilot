@@ -198,3 +198,23 @@ test('真实请求的连线只展示有据的交接和中断，详情不混入�
   assert.equal(panel()!.all('li').length, 1)
   assert.equal(panel()!.one('time').textContent, clockTime(interrupted.timestamp))
 })
+
+test('真实 Pilot 节点切换专属详情，完成事件不能补出独立测试和提交', async t => {
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  const { page, pushEvents, fire } = await mountMonitor(t, id)
+  await pushEvents([start, dispatched, ready, reviewed, accepted, finished])
+  const detail = () => page.all('div').find(item => item.attributes.get('class') === 'pilot-role-details')!
+  const card = (name: string) => page.all('button').find(item =>
+    item.attributes.get('aria-label')?.startsWith(name + ' ·') &&
+    item.attributes.get('aria-label')?.includes('查看阶段日志'))!
+
+  await fire(page.one('button', '请求与需求'))
+  await fire(card('总控 Agent'))
+  assert.match(detail().textContent, /调度与复核.*委派对象.*项目经理 Agent/)
+  assert.doesNotMatch(detail().textContent, /独立测试明细/)
+  await fire(card('项目经理 Agent'))
+  assert.match(detail().textContent, /需求与任务拆分.*任务拆分阶段日志未记录/)
+  await fire(card('Codex 直连'))
+  assert.match(detail().textContent, /实施与交付.*Codex 开发已完成/)
+  assert.match(detail().textContent, /独立测试明细阶段日志未记录.*提交版本阶段日志未记录/)
+})
