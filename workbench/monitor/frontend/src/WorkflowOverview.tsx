@@ -2,6 +2,7 @@ import { Activity, Bot, FileCheck2, Terminal } from 'lucide-react'
 import { useRef, useState, type MouseEvent } from 'react'
 
 import WorkflowEdgeDetails, { type WorkflowEdgeDetail } from './WorkflowEdgeDetails'
+import WorkflowViewport from './WorkflowViewport'
 
 const roles = [
   { name: '总控 Agent', icon: Activity, kind: 'supervisor' },
@@ -71,7 +72,7 @@ export default function WorkflowOverview() {
         <span>静态流程示意 · 多次中断示例</span>
         <span className="workflow-example-status">第 3 次中断后 · 暂停，等待核查</span>
       </figcaption>
-      <div className="workflow-diagram">
+      <WorkflowViewport diagramClassName="workflow-diagram">
         <div className="workflow-interruptions">
           {edge(report, 'workflow-interruption workflow-report', true)}
           {edge(recovery, 'workflow-interruption workflow-recovery', true)}
@@ -89,7 +90,7 @@ export default function WorkflowOverview() {
           })}
         </ol>
         {edge(result, 'workflow-return', true)}
-      </div>
+      </WorkflowViewport>
       {selected && <WorkflowEdgeDetails detail={{ ...selected, example: true }} onClose={() => {
         setSelected(null)
         selectedButton.current?.focus()

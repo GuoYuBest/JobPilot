@@ -515,9 +515,11 @@ type FlowProps = Omit<Props, 'selected'> & {
 
 export default function FlowPanel({ flow, modes, change, showPilotLogs, ...props }: FlowProps) {
   const { trace, selected } = props
-  const [selectedPilotStage, setSelectedPilotStage] = useState<PilotProgress['current']['key']>()
+  const [pilotSelection, setPilotSelection] =
+    useState<{ requestId: string; stage: PilotProgress['current']['key'] }>()
+  const selectedPilotStage = pilotSelection?.requestId === trace.id ? pilotSelection.stage : undefined
   function selectPilotStage(stage: PilotProgress['current']['key']) {
-    setSelectedPilotStage(stage)
+    setPilotSelection({ requestId: trace.id, stage })
     showPilotLogs(stage)
   }
   const [positions, move] = useState<Positions>({})
@@ -570,8 +572,8 @@ export default function FlowPanel({ flow, modes, change, showPilotLogs, ...props
           </button>
         </div>
       </div>
-      {overview ? <WorkflowOverview /> : trace.pilot ? (
-        <PilotRequestFlow progress={trace.pilot} selected={selectedPilotStage} onSelect={selectPilotStage} />
+      {overview ? <WorkflowOverview key={trace.id} /> : trace.pilot ? (
+        <PilotRequestFlow key={trace.id} progress={trace.pilot} selected={selectedPilotStage} onSelect={selectPilotStage} />
       ) : (
         <div className="graph-wrap">
           {rowProps ? <Canvas groups={cards} flow={flow} positions={positions} move={move} {...rowProps} /> :

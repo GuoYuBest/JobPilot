@@ -90,8 +90,35 @@
 }
 .workflow-diagram {
   width: max-content;
-  margin: auto;
-  padding: 24px 0 14px;
+  padding: 8px 0;
+}
+.workflow-viewport-frame {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 210px;
+}
+.workflow-viewport {
+  position: relative;
+  flex: 1;
+  overflow: clip;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.workflow-viewport.dragging,
+.workflow-viewport.dragging *,
+.workflow-viewport.dragging button.workflow-node {
+  cursor: grabbing;
+}
+.workflow-viewport-content {
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: max-content;
+  transform-origin: top left;
+}
+.workflow-viewport-controls {
+  align-self: flex-start;
 }
 .workflow-edge {
   padding: 0;
@@ -311,18 +338,21 @@
 .graph-wrap .react-flow__attribution a {
   color: inherit;
 }
-.graph-wrap .react-flow__panel.zoom {
+.graph-wrap .react-flow__panel.zoom,
+.workflow-viewport-controls {
   display: flex;
   gap: 1px;
   font-size: 12px;
   align-items: center;
-  margin: 12px;
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: 8px;
   box-shadow: 0 2px 6px #162f570a;
   overflow: hidden;
   color: var(--sub);
+}
+.graph-wrap .react-flow__panel.zoom {
+  margin: 12px;
 }
 .zoom button {
   width: 30px;
