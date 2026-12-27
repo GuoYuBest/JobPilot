@@ -62,7 +62,7 @@ uv run --locked python -m workbench.monitor
 
 ### 接入真实 Agent
 
-在 JobPilot 的 Codex 项目聊天中用 `Pilot 规划 ` 发起只读规划。Pilot 根据本轮目标委派原生项目经理并复核规划。实际开发走桌面 Codex 直接开发流程，旧工作台任务与评测结果可在监测台查询。 [工作流入口](workbench/workflow/README.md#在-codex-中使用)
+在 JobPilot 的 Codex 项目聊天中直接提出范围明确的开发任务。Pilot 委派原生项目经理完成需求分析和任务拆分，复核后由同一聊天的 Codex 接手开发。用 `Pilot 规划 ` 可以只获取规划。旧工作台任务与评测结果可在监测台查询。 [工作流入口](workbench/workflow/README.md#在-codex-中使用)
 
 ## 项目架构
 
