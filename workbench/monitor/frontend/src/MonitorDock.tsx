@@ -4,6 +4,8 @@ import {
   type PointerEvent as ReactPointerEvent, type ReactNode,
 } from 'react'
 import { GripVertical } from 'lucide-react'
+import { clearMonitorPreference, readMonitorPreference, writeMonitorPreference } from './monitor-storage'
+import { isObject } from './workflow'
 import './monitor-dock.css'
 
 type PanelName = 'history' | 'flow' | 'detail' | 'logs'
@@ -11,21 +13,47 @@ type Slot = 'left' | 'center' | 'right' | 'bottom'
 type Divider = Exclude<Slot, 'center'>
 type Positions = Record<PanelName, Slot>
 type Sizes = Record<Divider, number>
+type DockLayout = { positions: Positions; sizes: Sizes }
 type Drag = { panel: PanelName; id: number; x: number; y: number; moved: boolean }
 type Resize = { slot: Divider; id: number; origin: number; size: number }
 
 const defaultPositions: Positions = { history: 'left', flow: 'center', detail: 'right', logs: 'bottom' }
 const defaultSizes: Sizes = { left: 232, right: 306, bottom: 224 }
+const defaultLayout: DockLayout = { positions: defaultPositions, sizes: defaultSizes }
 const minimum: Sizes = { left: 170, right: 210, bottom: 140 }
+const maximumSize = 16384
+const storageKey = 'jobpilot.monitor.dock.v1'
 const panels: Record<PanelName, string> = { history: '请求历史', flow: '执行流程', detail: '详情', logs: '事件日志' }
 const slots: Record<Slot, string> = { left: '左侧', center: '中央', right: '右侧', bottom: '底部' }
 const dividerLabels: Record<Divider, string> = { left: '调整左侧宽度', right: '调整右侧宽度', bottom: '调整底部高度' }
 const dividers = ['left', 'right', 'bottom'] as const
 const slotNames = ['left', 'center', 'right', 'bottom'] as const
+const panelNames = ['history', 'flow', 'detail', 'logs'] as const
 const headingSelector = '.panel-bar, .history-head h2, .dock-detail-bar, .dock-grip'
 const controlSelector = 'button:not(.dock-grip), input, select, textarea, a, summary'
 const inBox = (box: DOMRect, x: number, y: number) => x >= box.left && x <= box.right
   && y >= box.top && y <= box.bottom
+
+function validPositions(value: unknown): value is Positions {
+  if (!isObject(value) || Object.keys(value).length !== panelNames.length) return false
+  const positions = panelNames.map(panel => value[panel])
+  return slotNames.every(slot => positions.includes(slot))
+}
+
+function validSizes(value: unknown): value is Sizes {
+  if (!isObject(value)) return false
+  return dividers.every(slot => {
+    const size = value[slot]
+    return typeof size === 'number' && Number.isFinite(size) && size >= minimum[slot] && size <= maximumSize
+  })
+}
+
+function readLayout(): DockLayout {
+  const saved = readMonitorPreference(storageKey)
+  if (!isObject(saved) || !validPositions(saved.positions) || !validSizes(saved.sizes)) return defaultLayout
+  const { left, right, bottom } = saved.sizes
+  return { positions: saved.positions, sizes: { left, right, bottom } }
+}
 
 const DockContext = createContext<{
   enabled: boolean
@@ -39,25 +67,36 @@ export function DockWorkspace({ enabled, hidden, children }: { enabled: boolean;
   const drag = useRef<Drag | null>(null)
   const resize = useRef<Resize | null>(null)
   const suppressClick = useRef(false)
-  const [positions, setPositions] = useState(defaultPositions)
-  const [sizes, setSizes] = useState(defaultSizes)
+  const [layout, setLayout] = useState(readLayout)
+  const { positions, sizes } = layout
+  const savedLayout = useRef(layout)
   const [source, setSource] = useState<PanelName>()
   const [target, setTarget] = useState<Slot>()
   const [guides, setGuides] = useState(false)
   const [resizing, setResizing] = useState<Divider>()
   const [bounds, setBounds] = useState({ actual: defaultSizes, limits: defaultSizes })
 
+  useEffect(() => {
+    if (resizing || savedLayout.current === layout) return
+    if (layout === defaultLayout) clearMonitorPreference(storageKey)
+    else writeMonitorPreference(storageKey, layout)
+    savedLayout.current = layout
+  }, [layout, resizing])
+
   function dock(panel: PanelName, slot: Slot) {
-    setPositions(current => {
-      const occupant = (Object.keys(current) as PanelName[]).find(key => current[key] === slot)
+    setLayout(current => {
+      const occupant = panelNames.find(key => current.positions[key] === slot)
       if (!occupant || occupant === panel) return current
-      return { ...current, [panel]: slot, [occupant]: current[panel] }
+      return {
+        ...current,
+        positions: { ...current.positions, [panel]: slot, [occupant]: current.positions[panel] },
+      }
     })
   }
 
   function reset() {
-    setPositions(defaultPositions)
-    setSizes(defaultSizes)
+    if (layout === defaultLayout) clearMonitorPreference(storageKey)
+    else setLayout(defaultLayout)
   }
 
   function slotElement(slot: Slot) {
@@ -102,8 +141,10 @@ export function DockWorkspace({ enabled, hidden, children }: { enabled: boolean;
     const max = slot === 'bottom'
       ? panel.offsetHeight + Math.max(0, center.offsetHeight - 295)
       : panel.offsetWidth + Math.max(0, center.offsetWidth - 350)
-    const size = Math.round(Math.max(minimum[slot], Math.min(max, value)))
-    setSizes(previous => previous[slot] === size ? previous : { ...previous, [slot]: size })
+    const size = Math.round(Math.max(minimum[slot], Math.min(maximumSize, max, value)))
+    setLayout(current => current.sizes[slot] === size ? current : {
+      ...current, sizes: { ...current.sizes, [slot]: size },
+    })
   }
 
   function findDestination(panel: PanelName, x: number, y: number) {

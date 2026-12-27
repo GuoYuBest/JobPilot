@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import {
   Background,
   Handle,
@@ -13,6 +13,7 @@ import {
   type Node,
   type NodeProps,
   type NodeChange,
+  type Viewport,
 } from '@xyflow/react'
 import {
   Activity,
@@ -53,6 +54,9 @@ import type { State, Step, Trace } from './trace'
 import type { PilotProgress } from './pilot-progress'
 import PilotRequestFlow from './PilotRequestFlow'
 import WorkflowOverview from './WorkflowOverview'
+import { isRequestId } from './request-link'
+import { clearMonitorPreference, readMonitorPreference, writeMonitorPreference } from './monitor-storage'
+import { isObject } from './workflow'
 
 export function StatusIcon({ state, label }: { state: State; label?: string }) {
   const Icon = { success: Check, blocked: ShieldMinus, failed: X, unknown: CircleDashed, running: Activity }[
@@ -407,14 +411,31 @@ function layout(
   return { nodes, edges, stageIndices }
 }
 
-function ZoomControls({ layoutKey, focus, reset }: { layoutKey: string; focus?: string; reset: () => void }) {
+const minZoom = 0.25
+const maxZoom = 2
+const maxViewportOffset = 100_000
+
+function isLegacyViewport(value: unknown): value is Viewport {
+  if (!isObject(value)) return false
+  const { x, y, zoom } = value
+  return typeof x === 'number' && Math.abs(x) <= maxViewportOffset &&
+    typeof y === 'number' && Math.abs(y) <= maxViewportOffset &&
+    typeof zoom === 'number' && zoom >= minZoom && zoom <= maxZoom
+}
+
+function ZoomControls({ layoutKey, focus, manual, saveViewport, clearViewport, reset }: {
+  layoutKey: string; focus?: string; manual: RefObject<boolean>;
+  saveViewport: (viewport: Viewport) => void; clearViewport: () => void; reset: () => void
+}) {
   const { zoomIn, zoomOut, fitView, getNodes, getNodesBounds, getViewport } = useReactFlow()
   const { zoom } = useViewport()
   const viewportWidth = useStore((s) => s.width)
   const viewportHeight = useStore((s) => s.height)
   const previous = useRef('')
+  const zoomAction = useRef(0)
   useEffect(() => {
     const frame = requestAnimationFrame(() => {
+      if (manual.current) return
       const key = layoutKey + ':' + viewportWidth + ':' + viewportHeight
       const sameLayout = previous.current === key
       previous.current = key
@@ -435,20 +456,28 @@ function ZoomControls({ layoutKey, focus, reset }: { layoutKey: string; focus?: 
       void fitView({ ...fit, nodes: nearby, minZoom: 0.9, maxZoom: 1 })
     })
     return () => cancelAnimationFrame(frame)
-  }, [viewportWidth, viewportHeight, fitView, getNodes, getNodesBounds, getViewport, layoutKey, focus])
+  }, [viewportWidth, viewportHeight, fitView, getNodes, getNodesBounds, getViewport, layoutKey, focus, manual])
+  async function zoomManually(changeZoom: () => Promise<boolean>) {
+    const action = ++zoomAction.current
+    if (await changeZoom() && action === zoomAction.current) saveViewport(getViewport())
+  }
+  function restoreViewport() {
+    zoomAction.current++
+    clearViewport()
+  }
   return (
     <Panel position="bottom-left" className="zoom">
-      <button title="缩小" aria-label="缩小" onClick={() => void zoomOut()}>
+      <button title="缩小" aria-label="缩小" onClick={() => void zoomManually(zoomOut)}>
         <Minus size={15} />
       </button>
       <span>{Math.round(zoom * 100)}%</span>
-      <button title="放大" aria-label="放大" onClick={() => void zoomIn()}>
+      <button title="放大" aria-label="放大" onClick={() => void zoomManually(zoomIn)}>
         <Plus size={15} />
       </button>
-      <button title="适应画布" aria-label="适应画布" onClick={() => void fitView(fit)}>
+      <button title="适应画布" aria-label="适应画布" onClick={() => { restoreViewport(); void fitView(fit) }}>
         <Scan size={16} />
       </button>
-      <button title="恢复节点布局" aria-label="恢复节点布局" onClick={reset}>
+      <button title="恢复节点布局" aria-label="恢复节点布局" onClick={() => { restoreViewport(); reset() }}>
         <RotateCcw size={15} />
       </button>
     </Panel>
@@ -463,6 +492,13 @@ function Canvas({ groups, flow, positions, move, ...props }: Props & {
   const { nodes, edges, stageIndices } = layout(props, groups, flow, columns, spaceColumns(ids, positions))
   const origin = useRef<Positions | null>(null)
   const [reset, setReset] = useState(0)
+  const viewportKey = isRequestId(props.trace.id) ? `jobpilot.monitor.viewport.v1.legacy.${props.trace.id}` : undefined
+  const [initialViewport] = useState(() => {
+    const saved = viewportKey && readMonitorPreference(viewportKey)
+    return isLegacyViewport(saved) ? { x: saved.x, y: saved.y, zoom: saved.zoom } : undefined
+  })
+  const manual = useRef(initialViewport !== undefined)
+  const viewportMoved = useRef(false)
   const layoutKey = reset + nodes.map((n) => [n.id, n.width, n.height].join(':')).join('|')
   const selected = props.selected
   const focus = selected.kind === 'tool'
@@ -474,6 +510,17 @@ function Canvas({ groups, flow, positions, move, ...props }: Props & {
       const start = origin.current ?? positions
       move(spaceColumns(ids, { ...start, [change.id]: change.position }, change.id))
     }
+  }
+  function saveViewport(viewport: Viewport) {
+    manual.current = true
+    if (!viewportKey) return
+    if (isLegacyViewport(viewport)) writeMonitorPreference(viewportKey, viewport)
+    else clearMonitorPreference(viewportKey)
+  }
+  function clearViewport() {
+    manual.current = false
+    viewportMoved.current = false
+    if (viewportKey) clearMonitorPreference(viewportKey)
   }
   return (
     <ReactFlow
@@ -492,9 +539,19 @@ function Canvas({ groups, flow, positions, move, ...props }: Props & {
       nodesFocusable={false}
       edgesFocusable={false}
       deleteKeyCode={null}
-      minZoom={0.25}
-      maxZoom={2}
-      fitView
+      minZoom={minZoom}
+      maxZoom={maxZoom}
+      defaultViewport={initialViewport}
+      onMove={(event) => {
+        if (!event) return
+        manual.current = true
+        viewportMoved.current = true
+      }}
+      onMoveEnd={(event, viewport) => {
+        if (event && viewportMoved.current) saveViewport(viewport)
+        viewportMoved.current = false
+      }}
+      fitView={!initialViewport}
       fitViewOptions={fit}
       zoomOnScroll={false}
       panOnDrag
@@ -503,6 +560,7 @@ function Canvas({ groups, flow, positions, move, ...props }: Props & {
     >
       <Background color="var(--dot)" gap={16} size={1.1} />
       <ZoomControls layoutKey={layoutKey} focus={flow.calls.length ? focus : undefined}
+        manual={manual} saveViewport={saveViewport} clearViewport={clearViewport}
         reset={() => { move({}); setReset(n => n + 1) }} />
     </ReactFlow>
   )
@@ -531,7 +589,15 @@ export default function FlowPanel({ flow, modes, change, showPilotLogs, ...props
     display: modes[group.id] ?? 'closed',
     change: (mode) => change(group.id, mode),
   })) : []
-  const [overview, setOverview] = useState(false)
+  const viewModeKey = isRequestId(trace.id) ? `jobpilot.monitor.view.v1.${trace.id}` : undefined
+  const [overview, setOverview] = useState(() =>
+    !!viewModeKey && readMonitorPreference(viewModeKey) === 'overview')
+  function selectView(isOverview: boolean) {
+    setOverview(isOverview)
+    if (!viewModeKey) return
+    if (isOverview) writeMonitorPreference(viewModeKey, 'overview')
+    else clearMonitorPreference(viewModeKey)
+  }
   const [expanded, setExpanded] = useState(false)
   useEffect(() => {
     const keyDown = (e: KeyboardEvent) => {
@@ -555,10 +621,10 @@ export default function FlowPanel({ flow, modes, change, showPilotLogs, ...props
         )}
         <div className="row">
           <div className="switch">
-            <button onClick={() => setOverview(false)} aria-pressed={!overview}>
+            <button onClick={() => selectView(false)} aria-pressed={!overview}>
               流程图
             </button>
-            <button onClick={() => setOverview(true)} aria-pressed={overview}>
+            <button onClick={() => selectView(true)} aria-pressed={overview}>
               整体流程
             </button>
           </div>
@@ -572,11 +638,12 @@ export default function FlowPanel({ flow, modes, change, showPilotLogs, ...props
           </button>
         </div>
       </div>
-      {overview ? <WorkflowOverview key={trace.id} /> : trace.pilot ? (
-        <PilotRequestFlow key={trace.id} progress={trace.pilot} selected={selectedPilotStage} onSelect={selectPilotStage} />
+      {overview ? <WorkflowOverview key={trace.id} requestId={trace.id} /> : trace.pilot ? (
+        <PilotRequestFlow key={trace.id} requestId={trace.id} progress={trace.pilot}
+          selected={selectedPilotStage} onSelect={selectPilotStage} />
       ) : (
         <div className="graph-wrap">
-          {rowProps ? <Canvas groups={cards} flow={flow} positions={positions} move={move} {...rowProps} /> :
+          {rowProps ? <Canvas key={trace.id} groups={cards} flow={flow} positions={positions} move={move} {...rowProps} /> :
             <p className="notice">未见可展示的流程节点，详情可在事件日志中核对。</p>}
         </div>
       )}

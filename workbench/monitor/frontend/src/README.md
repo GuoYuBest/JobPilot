@@ -104,6 +104,8 @@ RAG 效果、知识库、RAG 检索和错误案例库不依赖实时日志。在
 两张流程图共用 [WorkflowViewport.tsx](WorkflowViewport.tsx)。浏览器指针捕获区分整图拖动和点击，滚轮以指针位置为中心缩放，按钮可缩放或适应画布。卡片、连线及其事件保留在原来的 HTML 和 SVG 中，详情留在视口外，切换请求或视图重建视口。历史执行图复用的 React Flow 12.12.1 以节点数据计算视图边界，这两张图直接使用已有 HTML 和 SVG 布局以保留标签、点击区域与键盘操作。LangChain 接口不参与浏览器缩放或布局。见[视口回归](workflow-viewport.test.ts)和[桌面操作](../README.md#查看执行流程)。
 
 [MonitorDock.tsx](MonitorDock.tsx) 用 CSS Grid 保存四个停靠区的位置和尺寸，浏览器指针事件负责分隔线、停靠预览和换位。布局宿主高于以请求编号为键的详情组件，切换请求时保留布局与历史筛选。[PilotRoleDetails.tsx](PilotRoleDetails.tsx) 复用已按请求投影的阶段证据。右侧继续复用原节点详情、需求文档和任务回执。
+
+[monitor-storage.ts](monitor-storage.ts) 封装布局和画布偏好的浏览器本机读写。面板布局在同一监测台共享，手动视口按有效请求编号及图类型隔离。组件校验保存值，缺失或无效时使用原有默认尺寸及适应逻辑。两类复位分别清除面板布局和当前画布的手动视口。沿用浏览器 Web Storage 和 React Flow 的视口接口，无新增任务同步接口。
 - [quality.ts](quality.ts) 复用配对后的工具节点和脱敏事件，按角色、工具统计已确认结果，并计算首次退回后的模型用量及可见请求的首轮通过率。不会重复累计链耗时或缓存子项。[测试](quality.test.ts)覆盖未确认结果、旧记录、复测和不完整窗口。
 
 ## 问题清单

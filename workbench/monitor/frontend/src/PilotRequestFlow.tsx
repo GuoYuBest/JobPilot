@@ -92,7 +92,8 @@ function requestEdges({ events, stages }: PilotProgress): FlowEdge[] {
   return edges
 }
 
-export default function PilotRequestFlow({ progress, selected, onSelect }: {
+export default function PilotRequestFlow({ requestId, progress, selected, onSelect }: {
+  requestId: string
   progress: PilotProgress
   selected?: StageKey
   onSelect: (stage: StageKey) => void
@@ -117,7 +118,8 @@ export default function PilotRequestFlow({ progress, selected, onSelect }: {
           aria-pressed={selected === 'review'} aria-label={`${review.label} · 查看规划复核日志`}
           onClick={() => onSelect('review')}>{review.label}</button>}
       </figcaption>
-      <WorkflowViewport diagramClassName="pilot-request-diagram" diagramStyle={{ width }}>
+      <WorkflowViewport diagramClassName="pilot-request-diagram" diagramStyle={{ width }}
+        requestId={requestId} viewKind="pilot">
         <svg className="pilot-request-edges" width={width} height={268} aria-hidden="true">
           <defs>
             <marker id={arrow} markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto"

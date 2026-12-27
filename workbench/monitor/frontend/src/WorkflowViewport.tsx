@@ -2,6 +2,8 @@ import { Minus, Plus, Scan } from 'lucide-react'
 import {
   useCallback, useLayoutEffect, useRef, useState, type CSSProperties, type FocusEvent, type PointerEvent, type ReactNode,
 } from 'react'
+import { clearMonitorPreference, readMonitorPreference, writeMonitorPreference } from './monitor-storage'
+import { isRequestId } from './request-link'
 
 type View = { x: number; y: number; scale: number }
 type Drag = { id: number; x: number; y: number; origin: View }
@@ -11,19 +13,48 @@ const maxScale = 2
 const zoomStep = 1.25
 const dragThreshold = 4
 const fitPadding = 14
+const maxOffset = 100_000
+const initialView: View = { x: 0, y: 0, scale: 1 }
 
-export default function WorkflowViewport({ children, diagramClassName, diagramStyle }: {
+function readView(key?: string): View {
+  const value = key ? readMonitorPreference(key) : undefined
+  if (!value || typeof value !== 'object' || !('x' in value) || !('y' in value) || !('scale' in value)) {
+    return initialView
+  }
+  const { x, y, scale } = value
+  if (typeof x !== 'number' || !Number.isFinite(x) || Math.abs(x) > maxOffset ||
+      typeof y !== 'number' || !Number.isFinite(y) || Math.abs(y) > maxOffset ||
+      typeof scale !== 'number' || !Number.isFinite(scale) || scale < minScale || scale > maxScale) {
+    return initialView
+  }
+  return { x, y, scale }
+}
+
+export default function WorkflowViewport({ children, diagramClassName, diagramStyle, requestId, viewKind }: {
   children: ReactNode
   diagramClassName: string
   diagramStyle?: CSSProperties
+  requestId: string
+  viewKind: 'pilot' | 'overview'
 }) {
+  const storageKey = isRequestId(requestId) ? `jobpilot.monitor.viewport.v1.${viewKind}.${requestId}` : undefined
   const viewport = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
   const gesture = useRef<Drag | null>(null)
   const dragged = useRef(false)
-  const hasManualView = useRef(false)
   const [isDragging, setIsDragging] = useState(false)
-  const [view, setView] = useState<View>({ x: 0, y: 0, scale: 1 })
+  const [view, setView] = useState(() => readView(storageKey))
+  const currentView = useRef(view)
+  const hasManualView = useRef(view !== initialView)
+
+  const changeView = useCallback((nextView: View) => {
+    currentView.current = nextView
+    setView(nextView)
+  }, [])
+
+  const saveView = useCallback(() => {
+    if (storageKey) writeMonitorPreference(storageKey, currentView.current)
+  }, [storageKey])
 
   const fit = useCallback(() => {
     const bounds = viewport.current
@@ -34,23 +65,28 @@ export default function WorkflowViewport({ children, diagramClassName, diagramSt
     const scale = Math.max(minScale, Math.min(1,
       (bounds.clientWidth - 2 * fitPadding) / offsetWidth,
       (bounds.clientHeight - 2 * fitPadding) / offsetHeight))
-    hasManualView.current = false
-    setView({
+    changeView({
       scale,
       x: (bounds.clientWidth - offsetWidth * scale) / 2,
       y: (bounds.clientHeight - offsetHeight * scale) / 2,
     })
-  }, [])
+  }, [changeView])
+
+  function resetToFit() {
+    hasManualView.current = false
+    if (storageKey) clearMonitorPreference(storageKey)
+    fit()
+  }
 
   const zoomAt = useCallback((x: number, y: number, factor: number) => {
+    const current = currentView.current
+    const scale = Math.max(minScale, Math.min(maxScale, current.scale * factor))
+    if (scale === current.scale) return
     hasManualView.current = true
-    setView(current => {
-      const scale = Math.max(minScale, Math.min(maxScale, current.scale * factor))
-      if (scale === current.scale) return current
-      const ratio = scale / current.scale
-      return { scale, x: x - (x - current.x) * ratio, y: y - (y - current.y) * ratio }
-    })
-  }, [])
+    const ratio = scale / current.scale
+    changeView({ scale, x: x - (x - current.x) * ratio, y: y - (y - current.y) * ratio })
+    saveView()
+  }, [changeView, saveView])
 
   useLayoutEffect(() => {
     const bounds = viewport.current
@@ -79,7 +115,7 @@ export default function WorkflowViewport({ children, diagramClassName, diagramSt
         hasManualView.current = true
         setIsDragging(true)
       }
-      setView({ ...drag.origin, x: drag.origin.x + dx, y: drag.origin.y + dy })
+      changeView({ ...drag.origin, x: drag.origin.x + dx, y: drag.origin.y + dy })
     }
 
     const endDrag = (event: globalThis.PointerEvent) => {
@@ -89,11 +125,12 @@ export default function WorkflowViewport({ children, diagramClassName, diagramSt
       if (event.target === bounds) endDrag(event)
     }
     const resetDrag = () => {
+      if (gesture.current && dragged.current) saveView()
       gesture.current = null
       setIsDragging(false)
     }
 
-    fit()
+    if (!hasManualView.current) fit()
     const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(() => {
       if (!hasManualView.current) fit()
     })
@@ -115,12 +152,12 @@ export default function WorkflowViewport({ children, diagramClassName, diagramSt
       window.removeEventListener('blur', resetDrag)
       gesture.current = null
     }
-  }, [fit, zoomAt])
+  }, [changeView, fit, saveView, zoomAt])
 
   function beginDrag(event: PointerEvent<HTMLDivElement>) {
     if (event.button !== 0 || !event.isPrimary || gesture.current) return
     dragged.current = false
-    gesture.current = { id: event.pointerId, x: event.clientX, y: event.clientY, origin: view }
+    gesture.current = { id: event.pointerId, x: event.clientX, y: event.clientY, origin: currentView.current }
   }
 
   function zoomCenter(factor: number) {
@@ -138,7 +175,8 @@ export default function WorkflowViewport({ children, diagramClassName, diagramSt
       ? (bounds.top + bounds.bottom - item.top - item.bottom) / 2 : 0
     if (!x && !y) return
     hasManualView.current = true
-    setView(current => ({ ...current, x: current.x + x, y: current.y + y }))
+    const current = currentView.current
+    changeView({ ...current, x: current.x + x, y: current.y + y })
   }
 
   return <div className="workflow-viewport-frame">
@@ -163,7 +201,7 @@ export default function WorkflowViewport({ children, diagramClassName, diagramSt
       <button type="button" title="放大" aria-label="放大" onClick={() => zoomCenter(zoomStep)}>
         <Plus size={15} aria-hidden="true" />
       </button>
-      <button type="button" title="适应画布" aria-label="适应画布" onClick={fit}>
+      <button type="button" title="适应画布" aria-label="适应画布" onClick={resetToFit}>
         <Scan size={16} aria-hidden="true" />
       </button>
     </div>

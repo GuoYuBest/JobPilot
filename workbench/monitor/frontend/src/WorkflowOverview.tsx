@@ -46,7 +46,7 @@ const result: WorkflowEdgeDetail = {
   entries: [{ title: '测试结束后回传', detail: '测试 Agent 将通过项、失败项和相关证据交给总控 Agent，由总控决定交付或返修。' }],
 }
 
-export default function WorkflowOverview() {
+export default function WorkflowOverview({ requestId }: { requestId: string }) {
   const [selected, setSelected] = useState<WorkflowEdgeDetail | null>(null)
   const selectedButton = useRef<HTMLButtonElement>(null)
 
@@ -72,7 +72,7 @@ export default function WorkflowOverview() {
         <span>静态流程示意 · 多次中断示例</span>
         <span className="workflow-example-status">第 3 次中断后 · 暂停，等待核查</span>
       </figcaption>
-      <WorkflowViewport diagramClassName="workflow-diagram">
+      <WorkflowViewport diagramClassName="workflow-diagram" requestId={requestId} viewKind="overview">
         <div className="workflow-interruptions">
           {edge(report, 'workflow-interruption workflow-report', true)}
           {edge(recovery, 'workflow-interruption workflow-recovery', true)}
