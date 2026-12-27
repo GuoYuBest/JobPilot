@@ -98,6 +98,8 @@ RAG 效果、知识库、RAG 检索和错误案例库不依赖实时日志。在
 - `tool-groups.ts` 在 `trace.ts` 配对后按所属阶段分组，截断窗口中缺少上级阶段的工具按调用方分开。React Flow 负责画布，分组和预览共用于流程图和时间线，避免把数十次调用平铺到一排。
 - `trace.test.ts`、`labels.test.ts` 和 `tool-groups.test.ts` 用虚构事件覆盖多角色中断、工具配对、窗口滚动、中文文案、搜索、分组展开、日志定位与旧数据。
 - [FlowPanel.tsx](FlowPanel.tsx) 绘制可拖动的执行图和时间线，并提供「整体流程」视图。[WorkflowOverview.tsx](WorkflowOverview.tsx) 复用节点卡片、图标和点阵样式，以静态连线展示总控、项目经理、开发、测试及测试结果回传。React Flow 的节点交互和 LangChain 的提示、加载、切分、检索、模型及回调均不参与静态总览。切换和真实请求隔离见 [流程回归](pilot-flow.test.ts)。[Details.tsx](Details.tsx) 展示指标、选中节点和阶段依据。`LogPanel.tsx` 支持日志筛选和展开。样式按基础界面、流程画布和响应式布局拆分。
+
+整体流程在角色卡片上方用两条虚线示意开发 Agent 三次向总控上报中断、总控两次下发恢复指令，第三次中断后暂停等待核查。次数和状态是静态示例。
 - [quality.ts](quality.ts) 复用配对后的工具节点和脱敏事件，按角色、工具统计已确认结果，并计算首次退回后的模型用量及可见请求的首轮通过率。不会重复累计链耗时或缓存子项。[测试](quality.test.ts)覆盖未确认结果、旧记录、复测和不完整窗口。
 
 ## 问题清单

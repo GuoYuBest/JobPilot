@@ -10,8 +10,21 @@ const roles = [
 export default function WorkflowOverview() {
   return (
     <figure className="workflow-overview" aria-label="整体流程画布">
-      <figcaption>静态流程示意</figcaption>
+      <figcaption>
+        <span>静态流程示意 · 多次中断示例</span>
+        <span className="workflow-example-status">第 3 次中断后 · 暂停，等待核查</span>
+      </figcaption>
       <div className="workflow-diagram">
+        <div className="workflow-interruptions">
+          <div className="workflow-interruption workflow-report" role="img"
+            aria-label="开发 Agent → 总控 Agent，中断上报 ×3">
+            <span>中断上报 ×3</span>
+          </div>
+          <div className="workflow-interruption workflow-recovery" role="img"
+            aria-label="总控 Agent → 开发 Agent，下发恢复指令 ×2">
+            <span>下发恢复指令 ×2</span>
+          </div>
+        </div>
         <ol className="workflow-roles">
           {roles.map(({ name, icon: Icon, kind }, index) => {
             const next = roles[index + 1]

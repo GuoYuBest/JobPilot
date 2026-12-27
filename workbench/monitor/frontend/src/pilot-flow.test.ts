@@ -136,7 +136,8 @@ test('整体流程展示独立的四角色闭环，可切回实际请求流程�
   const canvas = overview()!
   assert.equal(page.one('button', '整体流程').attributes.get('aria-pressed'), 'true')
   assert.equal(stages(), undefined)
-  assert.equal(canvas.one('figcaption').textContent, '静态流程示意')
+  assert.match(canvas.one('figcaption').textContent, /静态流程示意 · 多次中断示例/)
+  assert.match(canvas.one('figcaption').textContent, /第 3 次中断后 · 暂停，等待核查/)
   assert.deepEqual(canvas.all('li').map(node => node.one('strong').textContent), [
     '总控 Agent', '项目经理 Agent', '开发 Agent', '测试 Agent',
   ])
@@ -144,8 +145,12 @@ test('整体流程展示独立的四角色闭环，可切回实际请求流程�
     .map(node => node.attributes.get('aria-label')), [
     '总控 Agent → 项目经理 Agent', '项目经理 Agent → 开发 Agent', '开发 Agent → 测试 Agent',
   ])
-  assert.equal(canvas.all('div').find(node => node.attributes.get('role') === 'img')?.attributes.get('aria-label'),
-    '测试 Agent → 总控 Agent，测试结果回传')
+  assert.deepEqual(canvas.all('div').filter(node => node.attributes.get('role') === 'img')
+    .map(node => [node.attributes.get('aria-label'), node.textContent]), [
+    ['开发 Agent → 总控 Agent，中断上报 ×3', '中断上报 ×3'],
+    ['总控 Agent → 开发 Agent，下发恢复指令 ×2', '下发恢复指令 ×2'],
+    ['测试 Agent → 总控 Agent，测试结果回传', '测试结果回传'],
+  ])
   assert.equal(canvas.all('button').length, 0)
   assert.equal(canvas.all('time').length, 0)
 

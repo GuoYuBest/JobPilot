@@ -123,13 +123,50 @@
   background-color: var(--canvas);
 }
 .workflow-overview figcaption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
   color: var(--sub);
   font-size: 12px;
+}
+.workflow-example-status {
+  padding: 2px 8px;
+  border-radius: 5px;
+  color: var(--amber);
+  background: var(--amber-bg);
 }
 .workflow-diagram {
   width: max-content;
   margin: auto;
   padding: 24px 0 14px;
+}
+.workflow-interruptions {
+  position: relative;
+  width: calc(3 * var(--role-width) + 2 * var(--role-gap));
+  height: 90px;
+}
+.workflow-interruption {
+  position: absolute;
+  bottom: 0;
+  inset-inline: var(--anchor);
+  border: 2px dashed currentColor;
+  border-bottom: 0;
+  border-radius: 12px 12px 0 0;
+}
+.workflow-report {
+  --anchor: calc(var(--role-width) / 2 - 13px);
+  height: 76px;
+  color: var(--amber);
+}
+.workflow-recovery {
+  --anchor: calc(var(--role-width) / 2 + 13px);
+  height: 40px;
+  color: var(--primary);
+}
+.workflow-interruption span {
+  top: 0;
+  transform: translate(-50%, -50%);
 }
 .workflow-roles {
   display: flex;
@@ -165,7 +202,8 @@
   transform: translateY(-50%);
 }
 .workflow-forward::after,
-.workflow-return::before {
+.workflow-return::before,
+.workflow-interruption::after {
   position: absolute;
   content: '';
   border: 5px solid transparent;
@@ -175,6 +213,17 @@
   top: -6px;
   border-right: 0;
   border-left-color: var(--edge);
+}
+.workflow-interruption::after {
+  bottom: -1px;
+  border-bottom: 0;
+  border-top-color: currentColor;
+}
+.workflow-report::after {
+  left: -6px;
+}
+.workflow-recovery::after {
+  right: -6px;
 }
 .workflow-return {
   position: relative;
@@ -190,16 +239,19 @@
   border-top: 0;
   border-bottom-color: var(--primary);
 }
-.workflow-return span {
+.workflow-return span,
+.workflow-interruption span {
   position: absolute;
-  bottom: -10px;
   left: 50%;
   padding: 1px 9px;
-  transform: translateX(-50%);
-  color: var(--primary);
   background: var(--canvas);
   font-size: 12px;
   white-space: nowrap;
+}
+.workflow-return span {
+  bottom: -10px;
+  transform: translateX(-50%);
+  color: var(--primary);
 }
 .pilot-stages {
   display: flex;
