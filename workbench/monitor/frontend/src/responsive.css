@@ -201,13 +201,6 @@
   .panel.expanded {
     inset: 6px;
   }
-  .timeline {
-    padding: 6px;
-  }
-  .timeline button {
-    padding: 10px 7px;
-    gap: 7px;
-  }
 }
 @media (max-width: 780px) {
   .log-filters {
@@ -252,19 +245,6 @@
   td:nth-child(n + 4) {
     grid-column: 1/-1;
     min-width: 0;
-  }
-}
-@media (max-width: 480px) {
-  .timeline button {
-    display: grid;
-    grid-template-columns: 16px minmax(0, 1fr) auto;
-    text-align: left;
-  }
-  .timeline .status-icon {
-    grid-area: 1/1;
-  }
-  .timeline .timeline-label {
-    grid-area: 2/2/3/4;
   }
 }
 @media (max-width: 400px) {

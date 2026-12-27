@@ -9,8 +9,27 @@ import type { Workflow } from './workflow.ts'
 // 组件可能在切换页签后才加载。仅在本次测试期间补齐 TSX、无扩展名引用和静态资源。
 async function loadMonitor(t: TestContext) {
   const source = new URL('.', import.meta.url).href
+  // 在 Node 中保留真实节点组件，画布布局和缩放由浏览器验证。
+  const flowFixture = 'data:text/javascript,' + encodeURIComponent(`
+    import { createElement } from ${JSON.stringify(import.meta.resolve('react'))}
+    export const MarkerType = { ArrowClosed: 'arrowclosed' }
+    export const Position = { Left: 'left', Right: 'right', Top: 'top', Bottom: 'bottom' }
+    export const Background = () => null
+    export const Handle = () => null
+    export const Panel = () => null
+    export const useReactFlow = () => ({})
+    export const useViewport = () => ({ zoom: 1 })
+    export const useStore = () => 0
+    export function ReactFlow({ nodes, nodeTypes }) {
+      return createElement('div', null, nodes.map(({ id, type, data }) =>
+        createElement(nodeTypes[type], { key: id, data })))
+    }
+  `)
   const hooks = registerHooks({
     resolve(name, context, next) {
+      if (name === '@xyflow/react' && context.parentURL === source + 'FlowPanel.tsx') {
+        return next(flowFixture)
+      }
       if (name.startsWith('./') && context.parentURL?.startsWith(source)) {
         for (const suffix of ['.ts', '.tsx']) {
           if (existsSync(new URL(name + suffix, context.parentURL))) return next(name + suffix)
@@ -88,6 +107,7 @@ class TestNode extends EventTarget {
     this.children.splice(index, 1)
   }
   scrollIntoView() {}
+  focus() {}
   all(tag: string): TestNode[] {
     return this.children.flatMap((child) => [
       ...(child.tagName === tag.toUpperCase() ? [child] : []),
@@ -114,7 +134,6 @@ export async function mountMonitor(t: TestContext, id: string) {
     location: new URL('http://localhost/#request=' + id),
     HTMLIFrameElement: class {},
     confirm: (): boolean => true,
-    // 使用静态时间线，避免 Node 下挂载需要浏览器布局的流程画布。
     matchMedia: () => Object.assign(new EventTarget(), { matches: true }),
     setTimeout,
     clearTimeout,

@@ -479,14 +479,20 @@ test('独立提出的测试请求由测试角色执行，task 阶段显示为测
   assert.deepEqual(record.all('td').map(cell => cell.textContent), ['T2 · 测试', '测试工程师', 'fixture', 'low', '40', '1 / 2'])
 })
 
-test('仅快照也有分轮时间线，选中修复后日志增量与轮转不串到别的调用', async (t) => {
+function isCallNode(node: { attributes: Map<string, string> }) {
+  const className = node.attributes.get('class') ?? ''
+  return className.startsWith('stage agent ') || className.startsWith('agent-stage-step ')
+}
+
+
+test('仅快照也有分轮流程图，选中修复后日志增量与轮转不串到别的调用', async (t) => {
   const { task, events } = repairHistory()
   const { page, fire, pushEvents, posts } = await openTask(t, task)
   const repairId = task.dispatch_runs[4].agent_call_id!
   const button = () => page.all('button').find(node =>
-    node.attributes.get('class')?.startsWith('step-row') && node.textContent.includes('第1轮修复'))!
+    isCallNode(node) && node.textContent.includes('第1轮修复'))!
   assert.match(page.textContent, /流程仅展示已保存的调用/)
-  assert.equal(page.all('button').filter(n => n.attributes.get('class')?.startsWith('step-row')).length, 10)
+  assert.equal(page.all('button').filter(n => isCallNode(n)).length, 10)
   await fire(button())
   assert.match(page.one('h3', '前端开发 · T2 · 第1轮修复').textContent, /第1轮修复/)
   const logs = () => page.all('button').find(node => node.textContent.trim() === '查看相关日志')!
@@ -511,8 +517,8 @@ test('单项计划的需求文档有快照即显示已保存，日志到达后�
   const { page, fire, pushEvents, posts } = await openTask(t, {
     ...task, dispatch_runs: runs,
   })
-  const rows = () => page.all('button').filter(n => n.attributes.get('class')?.startsWith('step-row'))
-  const manager = () => rows().filter(n => n.one('strong').textContent.startsWith('项目经理'))
+  const rows = () => page.all('button').filter(n => isCallNode(n))
+  const manager = () => rows().filter(n => n.attributes.get('aria-label')?.startsWith('项目经理 ·'))
   assert.equal(manager().length, 1)
   assert.match(manager()[0].textContent, /需求文档.*文档已保存/)
   await fire(manager()[0])
@@ -530,7 +536,7 @@ test('按次查看用量和重叠耗时，工具可往返原调用，切换修�
   const { page, fire, pushEvents, posts } = await openTask(t, task)
   const details = () => page.all('section').find(n => n.attributes.get('class') === 'panel details')!
   const repair = (n: number) => page.all('button').find(node =>
-    node.attributes.get('class')?.startsWith('step-row') && node.textContent.includes('第' + n + '轮修复'))!
+    isCallNode(node) && node.textContent.includes('第' + n + '轮修复'))!
   await fire(repair(1))
   assert.match(details().textContent, /仅有任务快照.*没有本次调用的 Token/)
   await fire(details().one('button', '耗时'))

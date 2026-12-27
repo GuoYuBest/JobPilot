@@ -51,6 +51,7 @@ import {
 } from './tool-groups'
 import type { State, Step, Trace } from './trace'
 import type { PilotProgress } from './pilot-progress'
+import PilotRequestFlow from './PilotRequestFlow'
 import WorkflowOverview from './WorkflowOverview'
 
 export function StatusIcon({ state, label }: { state: State; label?: string }) {
@@ -512,84 +513,6 @@ type FlowProps = Omit<Props, 'selected'> & {
   showPilotLogs: (stage: PilotProgress['current']['key']) => void
 }
 
-const pilotStageKinds = { plan: 'request', manager: 'agent', review: 'result', codex: 'tool' } as const
-const managerReceipts = ['pilot.manager.ready', 'pilot.manager.clarify', 'pilot.manager.blocked']
-
-function PilotFlow({ progress, timeline, selected, onSelect }: {
-  progress: PilotProgress; timeline: boolean; selected?: PilotProgress['current']['key']; onSelect: FlowProps['showPilotLogs']
-}) {
-  const { state, label, current, stages } = progress
-  const active = stages.some(stage => stage.key === selected && stage.event) ? selected : current.key
-  const manager = stages.find(stage => stage.key === 'manager')
-  const returned = managerReceipts.includes(manager?.event?.event ?? '')
-  const review = stages.find(stage => stage.key === 'review')
-  const reviewAction = review?.event
-    ? { title: '总控复核规划', detail: review.label, state: review.state, logs: 'review' as const }
-    : undefined
-  const actions = {
-    plan: undefined,
-    review: undefined,
-    manager: reviewAction ?? (returned ? {
-      title: '收到项目经理回执', detail: '未见复核记录', state: 'unknown', logs: 'manager',
-    } : undefined),
-    codex: { title: '交接给 Codex 直连', detail: '桌面宿主已确认接手', state: 'success', logs: 'codex' },
-  } as const
-  const reviewStatus = review?.event && (
-    <button type="button" className={`pill ${review.state}`} aria-pressed={selected === 'review'}
-      aria-label={`规划复核 · ${review.label} · 查看阶段日志`} onClick={() => onSelect('review')}>
-      <StatusIcon state={review.state} label={review.label} />{review.label}
-    </button>
-  )
-  return (
-    <div className={'pilot-flow' + (timeline ? ' timeline-heading' : '')}>
-      <div className={`pilot-overview ${state}`} aria-label="总控进度">
-        <div className="pilot-overview-title">
-          <span className="step-icon"><Activity size={19} /></span>
-          <strong>{roleName('pilot')}</strong>
-        </div>
-        <div className="pilot-overview-status" aria-live="polite">
-          <span>{current.name}</span>
-          {current.key === 'review' ? reviewStatus : (
-            <>
-              <span className={`pill ${state}`}><StatusIcon state={state} label={label} />{label}</span>
-              {reviewStatus}
-            </>
-          )}
-        </div>
-      </div>
-      <div className="pilot-canvas">
-        <ol className="pilot-stages" aria-label="执行阶段">
-          {stages.filter(stage => stage.key !== 'review').map((stage, index) => {
-            const kind = pilotStageKinds[stage.key]
-            const isActive = stage.key === active
-            const className = `stage ${kind} ${stage.state}${isActive ? ' active' : ''}`
-            const timestamp = stage.event?.timestamp
-            const action = actions[stage.key]
-            const card = <StageCardContent kind={kind} state={stage.state} title={stage.name} order={index + 1}
-              caption={stage.label} statusLabel={stage.label} time={timestamp && <time dateTime={timestamp} title={clockTime(timestamp)}>
-                {clockTime(timestamp).slice(0, 8)}
-              </time>} />
-            return <li key={stage.key} className={`pilot-stage pilot-stage-${stage.key}`}
-              aria-current={stage.key === current.key ? 'step' : undefined}>
-              {stage.key === 'manager' && returned && <span className="pilot-connector up" aria-hidden="true" />}
-              {stage.key === 'codex' && <span className="pilot-connector down" aria-hidden="true" />}
-              {action && <button type="button" className={`pilot-action ${action.state}`}
-                aria-label={`${action.title} · ${action.detail} · 查看动作日志`} onClick={() => onSelect(action.logs)}>
-                <b>{action.title}</b>
-                <span><StatusIcon state={action.state} />{action.detail}</span>
-              </button>}
-              {stage.event ? <button type="button" className={className} aria-pressed={isActive}
-                aria-label={`${stage.name} · ${stage.label} · 查看阶段日志`} onClick={() => onSelect(stage.key)}>
-                {card}
-              </button> : <div className={className}>{card}</div>}
-            </li>
-          })}
-        </ol>
-      </div>
-    </div>
-  )
-}
-
 export default function FlowPanel({ flow, modes, change, showPilotLogs, ...props }: FlowProps) {
   const { trace, selected } = props
   const [selectedPilotStage, setSelectedPilotStage] = useState<PilotProgress['current']['key']>()
@@ -606,17 +529,7 @@ export default function FlowPanel({ flow, modes, change, showPilotLogs, ...props
     display: modes[group.id] ?? 'closed',
     change: (mode) => change(group.id, mode),
   })) : []
-  const [narrow, setNarrow] = useState(() => window.matchMedia('(max-width: 660px)').matches)
-  const [preferredView, setView] = useState<'graph' | 'timeline' | 'overview'>()
-  const view = preferredView ?? (narrow ? 'timeline' : 'graph')
-  const timeline = view === 'timeline'
-  const overview = view === 'overview'
-  useEffect(() => {
-    const media = window.matchMedia('(max-width: 660px)')
-    const resize = () => setNarrow(media.matches)
-    media.addEventListener('change', resize)
-    return () => media.removeEventListener('change', resize)
-  }, [])
+  const [overview, setOverview] = useState(false)
   const [expanded, setExpanded] = useState(false)
   useEffect(() => {
     const keyDown = (e: KeyboardEvent) => {
@@ -640,13 +553,10 @@ export default function FlowPanel({ flow, modes, change, showPilotLogs, ...props
         )}
         <div className="row">
           <div className="switch">
-            <button onClick={() => setView('graph')} aria-pressed={view === 'graph'}>
+            <button onClick={() => setOverview(false)} aria-pressed={!overview}>
               流程图
             </button>
-            <button onClick={() => setView('timeline')} aria-pressed={timeline}>
-              时间线
-            </button>
-            <button onClick={() => setView('overview')} aria-pressed={overview}>
+            <button onClick={() => setOverview(true)} aria-pressed={overview}>
               整体流程
             </button>
           </div>
@@ -660,29 +570,15 @@ export default function FlowPanel({ flow, modes, change, showPilotLogs, ...props
           </button>
         </div>
       </div>
-      {!overview && trace.pilot && <PilotFlow progress={trace.pilot} timeline={timeline}
-        selected={selectedPilotStage} onSelect={selectPilotStage} />}
-      {overview ? <WorkflowOverview /> : timeline ? (
-        <div className="timeline">
-          {!rowProps && <p className="notice">未见可展示的调用，详情可在事件日志中核对。</p>}
-          {rowProps && <>
-            {flow.stages.map(step => (
-              <div key={step.id}>
-                <StepRow step={step} {...rowProps} />
-                {cards.filter(card => card.group.parentId === step.id).map(card =>
-                  <ToolCalls key={card.group.id} {...card} />)}
-              </div>
-            ))}
-            {cards.filter(card => !card.group.parentId).map(card => <ToolCalls key={card.group.id} {...card} />)}
-          </>}
-        </div>
-      ) : !trace.pilot && (
+      {overview ? <WorkflowOverview /> : trace.pilot ? (
+        <PilotRequestFlow progress={trace.pilot} selected={selectedPilotStage} onSelect={selectPilotStage} />
+      ) : (
         <div className="graph-wrap">
           {rowProps ? <Canvas groups={cards} flow={flow} positions={positions} move={move} {...rowProps} /> :
             <p className="notice">未见可展示的流程节点，详情可在事件日志中核对。</p>}
         </div>
       )}
-      {!overview && expanded && selected && (!trace.pilot || timeline) && (
+      {!overview && expanded && selected && !trace.pilot && (
         <div className="focus-caption">
           <ListTree size={15} />
           {stepTitle(selected)} · {captionFor(selected, trace)} · {duration(selected.elapsedMs)}

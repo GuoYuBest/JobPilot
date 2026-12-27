@@ -1,0 +1,104 @@
+.pilot-request-flow figcaption button {
+  cursor: pointer;
+}
+
+.pilot-request-diagram {
+  position: relative;
+  flex: none;
+  min-height: 268px;
+  margin: auto;
+}
+
+.pilot-request-roles,
+.pilot-request-edges {
+  position: absolute;
+  left: 0;
+}
+
+.pilot-request-roles {
+  pointer-events: none;
+}
+
+.pilot-request-roles .workflow-node {
+  pointer-events: auto;
+}
+
+.pilot-request-roles .stage-top {
+  width: 100%;
+}
+
+.pilot-request-roles button.workflow-node {
+  cursor: pointer;
+}
+
+.pilot-request-roles button.workflow-node:hover,
+.pilot-request-roles button.workflow-node.active {
+  border-color: var(--primary);
+}
+
+.pilot-request-edges {
+  top: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.pilot-request-edge {
+  color: var(--primary);
+}
+
+.pilot-request-edge.warning {
+  color: var(--amber);
+}
+
+.pilot-request-edge > path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+}
+
+.pilot-request-edge.warning > path {
+  stroke-dasharray: 6 4;
+}
+
+.pilot-request-edge > .pilot-edge-hit {
+  stroke: transparent;
+  stroke-width: 16;
+  stroke-dasharray: none;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+
+.pilot-request-edge.selected > path:first-child,
+.pilot-request-edge:hover > path:first-child {
+  stroke-width: 3;
+}
+
+.pilot-edge-label {
+  position: absolute;
+  padding: 2px 8px;
+  color: var(--primary);
+  background: var(--canvas);
+  font-size: 12px;
+  white-space: nowrap;
+  transform: translate(-50%, -50%);
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.pilot-edge-label.warning {
+  color: var(--amber);
+}
+
+.pilot-edge-label:hover,
+.pilot-edge-label[aria-pressed='true'] {
+  background: var(--accent);
+}
+
+.pilot-edge-label.warning:hover,
+.pilot-edge-label.warning[aria-pressed='true'] {
+  background: var(--amber-bg);
+}
+
+.pilot-request-flow > .workflow-edge-details {
+  flex: none;
+}

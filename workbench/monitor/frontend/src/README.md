@@ -95,11 +95,11 @@ RAG 效果、知识库、RAG 检索和错误案例库不依赖实时日志。在
 - `trace.ts` 排除静默告警后计算最后活动时间，同一角色再次启动即等待新回执。`development-progress.ts` 的 `visibleResult` 统一阶段与子任务的静默展示，不修改快照或导出内容。`TaskPanel.tsx` 区分已知停止原因、近期活动和结果待核实，`unknown_result` 本身不能确认进程已停止。
 - `trace.ts` 按请求编号汇总，从 `request.started` 读取日志摘要和来源。`request-link.ts` 按完整编号关联同源摘要，历史搜索和展示优先使用原文，保留原事件用于导出。`chat` 表示 Codex 对话，`manual` 表示直接调用，缺失时显示未标注。`candidateRoles` 和 `calledRoles` 按首次出现的顺序去重。所有出现过的角色用于搜索。
 - `labels.ts` 复用[监测 API](../../backend/README.md)校验过的字段和固定文案。页面优先展示 `tool_action`，其次为 `tool_name` 和工具类型。用 `trace.ts` 的配对结果在同请求、角色、轮次和编号内补全名称和操作。名称、操作或类型冲突时分开显示。没有编号时仅按类型配对，同类并发可能不准确。失败原因 `failure_reason` 仅展示在失败结果上。展示和搜索不会改写接口事件或导出内容，也不从文案推断需求和命令。
-- `tool-groups.ts` 在 `trace.ts` 配对后按所属阶段分组，截断窗口中缺少上级阶段的工具按调用方分开。React Flow 负责画布，分组和预览共用于流程图和时间线，避免把数十次调用平铺到一排。
+- `tool-groups.ts` 在 `trace.ts` 配对后按所属阶段分组，截断窗口中缺少上级阶段的工具按调用方分开。历史执行图使用 React Flow 展示这些分组及预览。
 - `trace.test.ts`、`labels.test.ts` 和 `tool-groups.test.ts` 用虚构事件覆盖多角色中断、工具配对、窗口滚动、中文文案、搜索、分组展开、日志定位与旧数据。
-- [FlowPanel.tsx](FlowPanel.tsx) 绘制可拖动的执行图和时间线，并提供「整体流程」视图。[WorkflowOverview.tsx](WorkflowOverview.tsx) 复用节点卡片、图标和点阵样式，以静态连线展示总控、项目经理、开发、测试及测试结果回传。React Flow 的节点交互和 LangChain 的提示、加载、切分、检索、模型及回调均不参与静态总览。切换和真实请求隔离见 [流程回归](pilot-flow.test.ts)。[Details.tsx](Details.tsx) 展示指标、选中节点和阶段依据。`LogPanel.tsx` 支持日志筛选和展开。样式按基础界面、流程画布和响应式布局拆分。
+- [FlowPanel.tsx](FlowPanel.tsx) 提供「流程图」和「整体流程」。[PilotRequestFlow.tsx](PilotRequestFlow.tsx) 依同请求的有效阶段事件绘制角色和连线，[WorkflowOverview.tsx](WorkflowOverview.tsx) 用相同卡片样式展示四角色示例。两者共用 [WorkflowEdgeDetails.tsx](WorkflowEdgeDetails.tsx)，真实连线只显示对应事件的角色、时间和状态，示例详情单独标明来源。React Flow 继续用于历史执行图，LangChain 不参与界面绘制及交互。切换和数据隔离见 [流程回归](pilot-flow.test.ts)。[Details.tsx](Details.tsx) 展示指标、选中节点和阶段依据。`LogPanel.tsx` 支持日志筛选和展开。
 
-整体流程在角色卡片上方用两条虚线示意开发 Agent 三次向总控上报中断、总控两次下发恢复指令，第三次中断后暂停等待核查。次数和状态是静态示例。
+整体流程在角色卡片上方用两条虚线示意开发 Agent 三次向总控上报中断、总控两次下发恢复指令，第三次中断后暂停等待核查。每条示例连线可点击查看交接内容。
 - [quality.ts](quality.ts) 复用配对后的工具节点和脱敏事件，按角色、工具统计已确认结果，并计算首次退回后的模型用量及可见请求的首轮通过率。不会重复累计链耗时或缓存子项。[测试](quality.test.ts)覆盖未确认结果、旧记录、复测和不完整窗口。
 
 ## 问题清单
@@ -129,7 +129,7 @@ Node 的类型擦除不支持 TSX，也没有浏览器 DOM。[测试页面](moni
 
 [dispatch.ts](dispatch.ts) 复用任务编号、角色表和对象校验，核对调度建议与实际记录。[DispatchDetails.tsx](DispatchDetails.tsx) 在子任务区域展示原任务快照的建议与调用指标，独立于事件日志。未生成计划时调度建议为 `null`，已生成计划须有建议。实际调用列表可为空，两项字段都须提供。页面直接按原文换行显示验收条件。调度字段不参与页面决策请求，验证见[接口测试](task-api.test.ts)和[组件测试](task-panel.test.ts)。
 
-[execution-flow.ts](execution-flow.ts) 将同一请求的事件、流程和原任务汇总到一组节点。请求视图与任务面板共享 `useTaskSnapshot`，不额外轮询。带编号的调用以保存顺序为准，实时记录以同一编号衔接。修复批次取自对应回执，按原测试项和审查调用分别判断复测与复审。角色报告完成与任务签收分开，单凭回执正文不推断结果。无编号旧记录按角色聚合并保留回向连线。计划项不补造事件、时间或回执。流程图与时间线省略意图识别节点，相关原始事件、工具、统计和导出仍可查。见[流程回归](execution-flow.test.ts)和[页面交互回归](task-panel.test.ts)。
+[execution-flow.ts](execution-flow.ts) 将同一请求的事件、流程和原任务汇总到一组节点。请求视图与任务面板共享 `useTaskSnapshot`，不额外轮询。带编号的调用以保存顺序为准，实时记录以同一编号衔接。修复批次取自对应回执，按原测试项和审查调用分别判断复测与复审。角色报告完成与任务签收分开，单凭回执正文不推断结果。无编号旧记录按角色聚合并保留回向连线。计划项不补造事件、时间或回执。流程图省略意图识别节点，相关原始事件、工具、统计和导出仍可查。见[流程回归](execution-flow.test.ts)和[页面交互回归](task-panel.test.ts)。
 
 [pilot-progress.ts](pilot-progress.ts) 复用 `buildTraces` 的请求归属与事件顺序，为总控视图、详情徽章及历史筛选提供同一个状态。项目经理和规划复核使用固定阶段事件，直连须有同请求的复核通过与接手证据。总控单次调用结束只保留在调用和日志视图。状态投影不需要 LangChain 模型或回调，由 [Pilot 流程回归](pilot-flow.test.ts)检查回执缺失、异号、阶段顺序、错误与中断。
 

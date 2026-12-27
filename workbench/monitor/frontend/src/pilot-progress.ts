@@ -12,7 +12,7 @@ const stageLabels: Record<StageKey, string> = {
 
 type StageStatus = { state: State; label: string }
 type PilotStage = StageStatus & { key: StageKey; name: string; event?: LogEvent }
-export type PilotProgress = StageStatus & { stages: PilotStage[]; current: PilotStage }
+export type PilotProgress = StageStatus & { stages: PilotStage[]; current: PilotStage; events: readonly LogEvent[] }
 
 const statuses: ReadonlyMap<string, readonly [StageKey, State, string]> = new Map([
   ['pilot.plan.requested', ['plan', 'running', '已开始规划']],
@@ -63,6 +63,7 @@ export function pilotEventName(event: string) {
 
 export function pilotProgress(events: LogEvent[], now: number, idleMs: number): PilotProgress | undefined {
   const observed = new Map<StageKey, PilotStage>()
+  const acceptedEvents: LogEvent[] = []
   let isPilot = false
   let latest: PilotStage | undefined
   for (const event of events) {
@@ -84,6 +85,7 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
     const isStale = state === 'running' && !(age >= 0 && age < idleMs)
     latest = { key, name: stageLabels[key], state: isStale ? 'unknown' : state, label: isStale ? stale[key] : label, event }
     observed.set(key, latest)
+    acceptedEvents.push(event)
   }
   if (!isPilot) return
 
@@ -98,7 +100,7 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
   if (current.state === 'success' && current.key !== 'codex') {
     const next = current.key === 'plan' ? stageLabels.manager : stageLabels.review
     const label = current.key === 'review' ? current.label : `等待${next}`
-    return { stages, current, state: 'unknown', label }
+    return { stages, current, state: 'unknown', label, events: acceptedEvents }
   }
-  return { stages, current, state: current.state, label: latest ? current.label : '流程未确认' }
+  return { stages, current, state: current.state, label: latest ? current.label : '流程未确认', events: acceptedEvents }
 }
