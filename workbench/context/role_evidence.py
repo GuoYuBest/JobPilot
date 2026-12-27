@@ -6,7 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
 
-from workbench.agents import Role
+from workbench.agents import ROUTABLE_ROLES, Role
 from workbench.logger import get_request_id, is_request_tracked, log_event
 from workbench.models.query_features import extract_features, select_candidates
 from workbench.retrieval.code_index import Symbol
@@ -168,7 +168,7 @@ def _select(
     _guard_selection(request_id)
     choices = select_role_evidence(task, candidates)
     _guard_selection(request_id)
-    if set(choices) != set(Role):
+    if set(choices) != set(ROUTABLE_ROLES):
         raise ValueError("角色选材不完整")
     _verify_snapshot(scope.root, sources)
     if scope.reference_path:

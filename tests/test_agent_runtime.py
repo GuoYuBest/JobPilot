@@ -66,7 +66,9 @@ def local(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Mock]:
             shutdown_llm_logging()
 
 
-@pytest.mark.parametrize("role", list(Role))
+@pytest.mark.parametrize(
+    "role", [role for role, entry in ROLE_REGISTRY.items() if entry.is_routable]
+)
 def test_legacy_preference_routes_all_roles_to_codex(
     local: Mock, monkeypatch: pytest.MonkeyPatch, role: Role
 ) -> None:

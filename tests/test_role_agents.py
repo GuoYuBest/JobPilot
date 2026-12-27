@@ -12,7 +12,7 @@ from langchain_core.runnables.config import ensure_config, set_config_context
 
 import workbench.agents.role_agents as role_agents
 from backend.config import DevelopmentLogSettings
-from workbench.agents import ROLE_PROMPTS, Role
+from workbench.agents import ROLE_PROMPTS, ROUTABLE_ROLES, Role
 from workbench.agents.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
 from workbench.agents.prompts.shared_rules import (
     CODE_QUALITY_RULES,
@@ -42,6 +42,7 @@ _ROLE_EXPECTATIONS = {
     "frontend_developer": ("前端开发工程师", "响应式"),
     "test_engineer": ("测试工程师", "复现步骤"),
     "code_reviewer": ("代码审查员", "只读"),
+    "pilot": ("主 Agent", "只读"),
 }
 
 
@@ -58,10 +59,10 @@ def observed_model() -> Iterator[tuple[FakeListChatModel, Mock]]:
         yield model, started
 
 
-def test_role_catalog_has_five_distinct_prompts() -> None:
+def test_role_catalog_has_distinct_prompts() -> None:
     assert not isinstance(ROLE_PROMPTS, MutableMapping)
     assert set(Role) == set(ROLE_PROMPTS) == set(_ROLE_EXPECTATIONS)
-    assert len(set(ROLE_PROMPTS.values())) == 5
+    assert len(set(ROLE_PROMPTS.values())) == len(_ROLE_EXPECTATIONS)
     for role, prompt in ROLE_PROMPTS.items():
         title, focus = _ROLE_EXPECTATIONS[role]
         assert title in prompt and focus in prompt
@@ -266,7 +267,7 @@ def test_project_boundary_comes_from_files_not_message_or_document_markers(
         )
 
 
-@pytest.mark.parametrize("role", list(Role))
+@pytest.mark.parametrize("role", ROUTABLE_ROLES)
 def test_role_rules_apply_once_without_jobpilot_documents(
     role: Role, tmp_path: Path, observed_model: tuple[FakeListChatModel, Mock]
 ) -> None:

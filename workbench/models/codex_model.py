@@ -328,18 +328,44 @@ class CodexChatModel(BaseChatModel):
             original_system is not None
             and original_system.additional_kwargs.get(WORKBENCH_SCOPE) is True
         )
+        is_pilot = role is Role.PILOT
+        if is_pilot and (
+            not is_workbench_role
+            or evaluation is not None
+            or granted is not None
+            or phase is not None
+        ):
+            raise ValueError("Pilot 仅接受工作台显式只读调用")
         native_role = is_workbench_role and evaluation is None
         # 启用受管权限配置时，单独设置 --sandbox 可能仍沿用默认的只读权限。
         root, command = codex_command(executable, can_write, native_role=native_role)
         # 只压缩子进程技能清单的公共路径，不更改技能、全局规则或直连评测。
         command.extend(["--enable", "compress_skill_paths"])
         # 纯文本分类和摘要无需看图或休眠。SWE 工作台只需等待正在进行的命令。
-        if role is None or evaluation is not None:
+        if role is None or evaluation is not None or is_pilot:
             command.extend(["--disable", "sleep_tool"])
         standard_tools = (
-            self.settings.standard_tools and is_workbench_role and is_request_tracked(request_id)
+            not is_pilot
+            and self.settings.standard_tools
+            and is_workbench_role
+            and is_request_tracked(request_id)
         )
-        if native_role and phase is None and not standard_tools:
+        if is_pilot:
+            command.extend(["-c", "mcp_servers={}"])
+            for feature in (
+                "shell_tool",
+                "view_image",
+                "plugins",
+                "hooks",
+                "memories",
+                "browser_use",
+                "browser_use_external",
+                "computer_use",
+                "image_generation",
+                "request_permissions_tool",
+            ):
+                command.extend(["--disable", feature])
+        elif native_role and phase is None and not standard_tools:
             command.extend(["--disable", "multi_agent_v2", "-c", "agents.enabled=false"])
         if standard_tools and evaluation is None:
             command.extend(["-c", "sandbox_workspace_write.network_access=false"])
@@ -435,7 +461,7 @@ class CodexChatModel(BaseChatModel):
                 )
             if not fork:
                 common += _DEFERRED_TOOLS
-        elif os.name == "nt" and role is not None:
+        elif os.name == "nt" and role is not None and not is_pilot:
             common += _WINDOWS_READ
         if warm:
             common += "有回执契约的子角色须遵守以下规则。" + REPORT_FINISH
@@ -471,7 +497,7 @@ class CodexChatModel(BaseChatModel):
         summary_id = None
         summary_decisions: tuple[str, ...] = ()
         usage = None
-        if self.settings.context.enabled:
+        if self.settings.context.enabled and not is_pilot:
             prepared = self._prepare_input(
                 messages, prefix=prefix, schema_text=schema_text, request_id=request_id
             )
@@ -489,6 +515,11 @@ class CodexChatModel(BaseChatModel):
                 )
         else:
             prompt = prefix + get_buffer_string(messages, format="xml")
+            if is_pilot and self.settings.context.enabled:
+                tokens = estimate_tokens(prompt + schema_text)
+                if self.settings.context.should_summarize(tokens):
+                    raise ContextCompressionError("Pilot 输入超出本轮预算，已停止发送")
+                metadata["estimated_input_tokens"] = tokens
         if fork and needs_code_map():
             if (
                 role is not Role.PROJECT_MANAGER

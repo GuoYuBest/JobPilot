@@ -11,7 +11,7 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from backend.config.settings import LlmSettings
-from workbench.agents import Role
+from workbench.agents import ROUTABLE_ROLES, Role
 from workbench.context.code_map import select_handoff_evidence, select_role_evidence
 from workbench.context.role_evidence import _candidates
 from workbench.logger import retrieval_metrics
@@ -221,7 +221,7 @@ def test_only_primary_skips_role_inference_after_validation(
 ) -> None:
     invoke = Mock(side_effect=AssertionError)
     monkeypatch.setattr(query_features, "_invoke_gemma", invoke)
-    assert select_role_evidence(_TASK, _CANDIDATES[:1]) == {role: () for role in Role}
+    assert select_role_evidence(_TASK, _CANDIDATES[:1]) == {role: () for role in ROUTABLE_ROLES}
     for task in (" ", "x" * 4097, _TASK + " password=example"):
         with pytest.raises(ValueError):
             select_role_evidence(task, _CANDIDATES[:1])
@@ -279,7 +279,7 @@ def test_shared_check_can_use_the_same_dependency_across_roles(
     answer = '{"planning":[3],"development":[3],"testing":[3],"review":[3]}'
     with _metered_reply(monkeypatch, answer) as invoke:
         result = select_role_evidence(task, _CANDIDATES)
-    assert result == {role: (3,) for role in Role}
+    assert result == {role: (3,) for role in ROUTABLE_ROLES}
     system, data = invoke.call_args.args[0]
     assert "shared question" in system.text and "explicit check" in system.text
     assert json.loads(data.text)["task"] == task

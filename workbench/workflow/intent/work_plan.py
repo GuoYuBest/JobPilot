@@ -6,11 +6,11 @@ from graphlib import CycleError, TopologicalSorter
 from heapq import heappop, heappush
 from typing import Annotated, Literal, Self
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, WithJsonSchema, model_validator
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
 
-from workbench.agents import Role
+from workbench.agents import ROUTABLE_ROLES, Role
 from workbench.logger.workflow_progress import MAX_TASKS
 
 from .dispatch import DispatchPlan
@@ -237,7 +237,7 @@ class WorkTask(BaseModel):
         json_schema_extra=require_output_fields,
     )
     title: str
-    role: Role
+    role: Annotated[Role, WithJsonSchema({"type": "string", "enum": list(ROUTABLE_ROLES)})]
     priority: Priority
     depends_on: tuple[int, ...] = Field(alias="dependsOn")
     acceptance: str

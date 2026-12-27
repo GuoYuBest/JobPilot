@@ -186,7 +186,7 @@ def _can_register(name: str, can_write: bool, role: Role | None) -> bool:
         role is None or name not in evidence_gate.ALLOWED_TOOLS
     ):
         return False
-    if role is not None and name not in _ROLES[role]:
+    if role is not None and name not in _ROLES.get(role, ()):
         return False
     if name == "verify_frontend":
         return allows_frontend_check(can_write, role)

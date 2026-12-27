@@ -79,7 +79,7 @@ def match_roles(decision: IntentDecision) -> tuple[Role, ...]:
         except ValueError:
             return ()
         entry = ROLE_REGISTRY.get(role)
-        if entry is None or entry.capability != target.capability:
+        if entry is None or not entry.is_routable or entry.capability != target.capability:
             return ()
         roles[role] = None
     if decision.intent == "execution" and DEVELOPERS.intersection(roles):

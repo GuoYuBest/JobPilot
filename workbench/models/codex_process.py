@@ -52,6 +52,7 @@ class CodexCall:
         workspace = current_evaluation()
         evaluation = workspace is not None
         phased_role = self.native_role and phase is not None
+        is_pilot = self.native_role and role is Role.PILOT
         test_receipt_recovery = (
             phased_role
             and standard_tools
@@ -93,11 +94,11 @@ class CodexCall:
             env = build_child_environment()
             try:
                 if (
-                    phase or can_write or self.summarized or standard_tools
+                    phase or can_write or self.summarized or standard_tools or is_pilot
                 ) and not is_request_tracked(request_id):
                     log_event("request.tracking.failed", "开发流程监测中断", level=logging.ERROR)
                     raise MonitoringInterruptedError("无法核对本次开发流程记录")
-                if evaluation or standard_tools or phased_role:
+                if evaluation or standard_tools or phased_role or is_pilot:
                     planning = None
                     if (
                         role is Role.PROJECT_MANAGER
@@ -201,6 +202,6 @@ class CodexCall:
                 raise UnconfirmedResultError("无法核实角色答复") from error
         if not answer:
             raise UnconfirmedResultError("Codex CLI 未返回答复")
-        if phased_role:
+        if phased_role or is_pilot:
             check_cancellation(request_id, in_flight=True)
         return answer

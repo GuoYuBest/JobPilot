@@ -341,7 +341,7 @@ class RoleSelection:
         stages = material_stages()
         if not stages.e:
             shared = select_related_evidence(task, self.cards)
-            return dict.fromkeys(Role, shared)
+            return dict.fromkeys(_ROLE_ORDER, shared)
         cards = self.cards
         if not stages.d:
             # 只开 E 时不得让模型扩展静态选材。保留前端仅有坐标的候选。
@@ -480,7 +480,7 @@ def _prepare_evidence(
 
         def static_pool() -> set[str]:
             allowed = {m.name for m in result.matches if m.name not in symbols}
-            for current in Role:
+            for current in _ROLE_ORDER:
                 evidence = _static_evidence(result, symbols, sources, budget, current, frozenset())
                 allowed.update(s.name for s in evidence.excerpts)
                 if evidence.extra_case:
@@ -660,6 +660,7 @@ def discover_code(
         ranking is None
         or ranking.mode not in ("static", "gemma_code")
         or not isinstance(role, Role)
+        or role is Role.PILOT
         or phase not in ("document", "task", "test", "review", "repair")
     ):
         return SourceEvidence()
@@ -737,13 +738,15 @@ def discover_code(
             retriever = CodeRetriever(sources, allow_file_expansion=first is None)
             if enabled and skip is None and paths and retriever.has_named_target(task, paths):
                 skip = "index_exact"
-            request = RetrievalRequest(
-                role=role.value,
-                task=task,
-                scope=tuple(sources),
-                use_gemma=enabled and skip is None,
-                expand_keywords=ranking.stages.a,
-                select_definitions=ranking.stages.b,
+            request = RetrievalRequest.model_validate(
+                {
+                    "role": role.value,
+                    "task": task,
+                    "scope": tuple(sources),
+                    "use_gemma": enabled and skip is None,
+                    "expand_keywords": ranking.stages.a,
+                    "select_definitions": ranking.stages.b,
+                }
             )
             if request.use_gemma:
                 # 异常或快照失效时不重试。仅确认未调用且快照稳定后才可交给点名定位。

@@ -18,7 +18,7 @@
 
 ## 角色与提示词
 
-[prompts/](prompts/README.md) 分别维护五份专属提示词和共享规则。[角色配置](role_prompts.py)按职责选取共享规则，例如 `ROLE_PROMPTS[Role.PROJECT_MANAGER]` 只包含项目经理的专属指令和公共规则。调用时，角色调用入口将本次读取的项目资料拼入同一条系统消息。修改项目文档后，再次调用已有 Agent 即可生效。
+[prompts/](prompts/README.md) 维护各角色的专属提示词和共享规则。[角色配置](role_prompts.py)按职责选取共享规则，例如 `ROLE_PROMPTS[Role.PROJECT_MANAGER]` 只包含项目经理的专属指令和公共规则。调用时，角色调用入口将本次读取的项目资料拼入同一条系统消息。修改项目文档后，再次调用已有 Agent 即可生效。
 
 为便于复用相同的输入前缀，[角色调用](role_agents.py)用 langchain-core 1.9.5 的 `PromptTemplate` 先放资料权限说明、项目规则和本次选中的其余文档。标明资料结束后，依次放公共规则、角色指令及适用的专用规则。文档作为参数原样填入，花括号不会被解释为模板。各角色仍按职责检索，所选文档可能不同，不为增加公共前缀而扩大读取范围。模板不保存本次资料或模型答复。[模拟测试](../../tests/test_role_agents.py)验证五个角色在资料相同时共享前缀，实际缓存命中以模型上报为准。
 
@@ -33,12 +33,19 @@
 | 前端开发工程师 | `frontend_developer` | `frontend` | 设计页面交互和接口对接，检查加载、空结果、异常和重试状态 |
 | 测试工程师 | `test_engineer` | `testing` | 独立设计测试用例，报告执行情况和缺陷复现步骤 |
 | 代码审查员 | `code_reviewer` | `review` | 只读审查给定改动，按影响列出问题、位置、证据和修复建议 |
+| 主 Agent（Pilot） | `pilot` | `coordination` | 根据宿主提供的目标、阶段、回执和异常建议下一步，仅允许宿主显式调用 |
 
 ## 角色注册
 
 只读注册表 `ROLE_REGISTRY` 以 `Role` 为键。[意图路由](../workflow/intent/README.md)使用角色标识、`capability` 和 `description` 判断职责范围。完整的 `prompt` 由对应 Agent 使用，`ROLE_PROMPTS` 从注册表生成。能力标识不授予工具权限。
 
 新增角色时，在 [prompts/](prompts/README.md) 编写专属指令，在[角色配置](role_prompts.py)中增加 `Role` 成员和对应的 `RoleDefinition`，写明能力标识、中文名称 `name`、适用范围和明确的职责边界。同步更新角色测试和说明。路由和[角色管理接口](../monitor/backend/README.md#角色管理)在进程重启后从同一注册表读取角色。
+
+## 主 Agent
+
+宿主通过 [`run_pilot(text, task_id=...)`](../workflow/entry.py) 单独调用 Pilot。输入是本轮目标和已核实的阶段材料，返回包含 `task_id`、`action`、`reason` 的[决策建议](pilot.py)。调用沿用角色的 LangChain 提示模板、Codex 适配器和只读权限，以及适配器对 Pydantic 输出契约的现有校验。编号用于核对回执归属。结果未知、工具失败或执行中断应建议暂停并保留现有证据。
+
+Pilot 暂处于单角色阶段。宿主调用可返回建议，暂不执行建议或接收旧流程的自动回执。角色管理会列出 Pilot，普通意图路由、原任务恢复和独立评测仍使用原有角色范围。
 
 ## 离线调用
 

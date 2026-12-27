@@ -9,6 +9,7 @@ from types import MappingProxyType
 from .prompts.backend_developer import BACKEND_DEVELOPER_PROMPT
 from .prompts.code_reviewer import CODE_REVIEWER_PROMPT
 from .prompts.frontend_developer import FRONTEND_DEVELOPER_PROMPT
+from .prompts.pilot import PILOT_PROMPT
 from .prompts.project_manager import (
     BREAKDOWN_PROMPT,
     DOCUMENT_PROMPT,
@@ -34,6 +35,7 @@ class Role(StrEnum):
     FRONTEND_DEVELOPER = "frontend_developer"
     TEST_ENGINEER = "test_engineer"
     CODE_REVIEWER = "code_reviewer"
+    PILOT = "pilot"
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +47,7 @@ class RoleDefinition:
     description: str
     name: str
     can_execute: bool = False
+    is_routable: bool = True
 
 
 def _compose_prompt(instructions: str, *rules: str) -> str:
@@ -93,12 +96,20 @@ ROLE_REGISTRY: Mapping[Role, RoleDefinition] = MappingProxyType(
             name="代码审查员",
             description="代码审查员只读审查提供的代码和改动，指出质量、规范与回归风险。",
         ),
+        Role.PILOT: RoleDefinition(
+            prompt=_compose_prompt(PILOT_PROMPT),
+            capability="coordination",
+            name="主 Agent（Pilot）",
+            description="根据宿主提供的任务状态与已核实证据，给出只读流程建议。",
+            is_routable=False,
+        ),
     }
 )
 
 ROLE_PROMPTS: Mapping[Role, str] = MappingProxyType(
     {role: definition.prompt for role, definition in ROLE_REGISTRY.items()}
 )
+ROUTABLE_ROLES = tuple(role for role, definition in ROLE_REGISTRY.items() if definition.is_routable)
 
 
 # 前言原样保留。核对所有精简章节和通用指令原文，防止将新要求误判为已有内容。

@@ -5,6 +5,7 @@ import os
 from pydantic import BaseModel
 
 from workbench.agents import Role
+from workbench.agents.pilot import PilotDecision
 from workbench.agents.prompts.project_manager import REQUIREMENT_RULES, TASK_BREAKDOWN_RULES
 from workbench.tools.agent_tools import allows_frontend_check, fork_tool_hint
 from workbench.tools.evidence_scope import current_evidence
@@ -373,6 +374,25 @@ def build_role_contract(
     evidence_fields: frozenset[str] = frozenset(),
 ) -> tuple[str, str]:
     """返回本次阶段指令和输出契约。无结构化回执时契约为空。"""
+    if role is Role.PILOT:
+        if (
+            phase is not None
+            or can_write
+            or standard_tools
+            or fork
+            or warm
+            or single_development
+            or planning_execution_authorized
+            or planning_development
+            or simple_planning
+            or in_evaluation()
+        ):
+            raise ValueError("Pilot 仅接受独立的只读决策调用")
+        return (
+            "本轮只根据所附目标和状态提议下一步。如实回传材料中的 task_id。"
+            "仅返回符合契约的单个 JSON 对象。禁止执行动作、调用工具或分派角色。",
+            render_role_schema(PilotDecision),
+        )
     instructions = _tool_rules(
         role,
         phase,

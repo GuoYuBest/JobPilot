@@ -79,8 +79,13 @@ def build_recognizer(model: BaseChatModel) -> Runnable[dict[str, Any], IntentDec
         f"{role.value} | {entry.capability} | {'可执行' if entry.can_execute else '只读'} | "
         f"{entry.description}"
         for role, entry in ROLE_REGISTRY.items()
+        if entry.is_routable
     )
-    executors = "、".join(role.value for role, entry in ROLE_REGISTRY.items() if entry.can_execute)
+    executors = "、".join(
+        role.value
+        for role, entry in ROLE_REGISTRY.items()
+        if entry.is_routable and entry.can_execute
+    )
     instructions = ""
     try:
         structured = model.with_structured_output(IntentDecision)

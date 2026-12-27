@@ -11,6 +11,7 @@ from time import perf_counter
 
 from langchain_core.globals import get_debug, get_verbose
 from langsmith import tracing_context
+from pydantic import TypeAdapter, ValidationError
 
 from backend.config import (
     DevelopmentSettings,
@@ -20,6 +21,8 @@ from backend.config import (
     use_development_snapshot,
 )
 from workbench.agents import ROLE_REGISTRY, Role
+from workbench.agents.pilot import PilotDecision, PilotTaskId
+from workbench.agents.role_agents import get_agent, invoke_role
 from workbench.capture.session import CaptureSession, capture_request
 from workbench.context.context_session import (
     ContextPersistenceError,
@@ -29,6 +32,7 @@ from workbench.context.context_session import (
 from workbench.context.context_store import ContextStore
 from workbench.context.project_context import ProjectContext
 from workbench.logger import (
+    agent_call_context,
     configure_llm_logging,
     is_current_request,
     is_request_tracked,
@@ -54,11 +58,14 @@ from workbench.monitor import get_monitor_url
 from workbench.retrieval.project_ranking import retrieval_session
 from workbench.tools.tool_cache import tool_session
 from workbench.workflow.intent import RouteResult, get_router
+from workbench.workflow.intent.output_schema import parse_role_output
 from workbench.workflow.intent.task_state import (
+    MonitoringInterruptedError,
     ReceiptTrackingError,
     StopReason,
     TaskCancelledError,
     TaskPersistenceError,
+    UnconfirmedResultError,
     WorkspaceBusyError,
 )
 
@@ -96,9 +103,11 @@ __all__ = [
     "list_development_task_ids",
     "resume_development",
     "run_development",
+    "run_pilot",
 ]
 
 _lock = Lock()
+_PILOT_TASK_ID = TypeAdapter(PilotTaskId)
 
 
 class _DevelopmentService:
@@ -297,6 +306,67 @@ def run_development(
         project_manager_first=project_manager_first,
         simple_chat=simple_chat,
     )
+
+
+def run_pilot(text: str, *, task_id: str) -> PilotDecision:
+    """显式请求 Pilot 给出只读决策建议，宿主不执行建议中的动作。"""
+    if not isinstance(text, str) or not 1 <= len(text) <= 16_384 or not text.strip():
+        raise ValueError("Pilot 输入须为 1 至 16384 字符的非空文本")
+    try:
+        task_id = _PILOT_TASK_ID.validate_python(task_id)
+    except ValidationError:
+        raise ValueError("Pilot 任务编号无效") from None
+    if CHILD_MARKER in os.environ or in_evaluation():
+        raise RuntimeError("Pilot 仅供日常工作台显式调用")
+    if get_debug() or get_verbose():
+        raise RuntimeError("Pilot 调用前须关闭 LangChain 调试输出")
+
+    snapshot = capture_development_snapshot()
+    settings = snapshot.development
+    if not settings.enabled:
+        raise RuntimeError("工作台开发调用未启用")
+    configure_llm_logging(settings.logging)
+    started = perf_counter()
+    with (
+        use_development_snapshot(snapshot),
+        request_context() as request_id,
+        tracing_context(enabled=False),
+        use_gemma_material(False),
+    ):
+        log_event("request.started", "Pilot 只读请求开始", authorized=False, role=Role.PILOT)
+        status = "error"
+        try:
+            if not is_request_tracked(request_id):
+                raise MonitoringInterruptedError("无法记录本次 Pilot 调用")
+            with (
+                agent_session("codex", request_id, (), settings, None),
+                agent_call_context(request_id, Role.PILOT),
+            ):
+                pilot = get_agent(Role.PILOT, _get_service().models[Role.PILOT])
+                reply = invoke_role(
+                    pilot,
+                    text=text,
+                    history=(),
+                    material={"task_id": task_id},
+                    context=ProjectContext(workbench=True),
+                    request_id=request_id,
+                    phase=None,
+                    execution_role=None,
+                )
+            if not is_request_tracked(request_id):
+                raise MonitoringInterruptedError("无法核实本次 Pilot 调用记录")
+            if not reply.strip():
+                raise UnconfirmedResultError("Pilot 未返回决策回执")
+            try:
+                decision = parse_role_output(PilotDecision, reply)
+            except ValidationError:
+                raise ValueError("Pilot 决策回执格式无效") from None
+            if decision.task_id != task_id:
+                raise ValueError("Pilot 决策回执的任务编号不一致")
+            status = "completed"
+            return decision
+        finally:
+            _log_request_end(None, status, started)
 
 
 def decide_development_task(

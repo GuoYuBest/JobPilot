@@ -417,6 +417,7 @@ def test_roles_expose_only_public_registry_fields(tmp_path: Path) -> None:
         Role.FRONTEND_DEVELOPER: ("前端开发工程师", True),
         Role.TEST_ENGINEER: ("测试工程师", True),
         Role.CODE_REVIEWER: ("代码审查员", False),
+        Role.PILOT: ("主 Agent（Pilot）", False),
     }
     with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
         response = client.get("/api/roles", headers={"Sec-Fetch-Site": "same-origin"})

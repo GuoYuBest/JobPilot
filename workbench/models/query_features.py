@@ -13,7 +13,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from backend.config import get_assist_llm
-from workbench.agents.role_prompts import Role
+from workbench.agents.role_prompts import ROUTABLE_ROLES, Role
 from workbench.capture import decisions
 from workbench.logger.retrieval_metrics import measure_attempt
 
@@ -404,7 +404,7 @@ def select_role_cards(
         raise ValueError("缺少已定位的主定义")
     if not allowed:
         decisions.skip(stage, decisions.NO_OPTIONS)
-        return {role: () for role in Role}
+        return dict.fromkeys(ROUTABLE_ROLES, ())
     data = json.dumps(
         {"task": task, "provided": provided, "candidates": candidates}, ensure_ascii=False
     )

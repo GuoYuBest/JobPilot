@@ -28,6 +28,17 @@ _BACKEND = ("backend_developer", "backend")
 _FRONTEND = ("frontend_developer", "frontend")
 
 
+@pytest.mark.parametrize("intent", ["discussion", "execution"])
+def test_normal_router_rejects_internal_pilot(
+    observed_model: tuple[FakeListChatModel, Mock], intent: str
+) -> None:
+    model, started = observed_model
+    model.responses = [_decision(intent, ("pilot", "coordination"))]
+    result = get_router(model).route("模拟请求", allow_execution=True)
+    assert result.roles == () and result.status != "routed"
+    assert started.call_count == 1
+
+
 def _decision(intent: str, *targets: tuple[str, str], question: str | None = None) -> str:
     return json.dumps(
         {
@@ -117,6 +128,9 @@ def test_multiple_roles_run_once_in_first_seen_order(
     assert catalog.endswith(INTENT_FORMAT_SUFFIX) and catalog.count(schema) == 1
     assert INTENT_FORMAT_SUFFIX.endswith(schema)
     for role, definition in ROLE_REGISTRY.items():
+        if not definition.is_routable:
+            assert f"{role.value} | {definition.capability} | " not in catalog
+            continue
         scope = "可执行" if definition.can_execute else "只读"
         assert f"{role.value} | {definition.capability} | {scope} | " in catalog
         assert definition.description in catalog and definition.prompt not in catalog

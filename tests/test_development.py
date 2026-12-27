@@ -79,6 +79,7 @@ from workbench.workflow.entry import (
     list_development_task_ids,
     resume_development,
     run_development,
+    run_pilot,
 )
 from workbench.workflow.intent import ExecutionReport, RequirementDocument, TaskBreakdown
 from workbench.workflow.intent.development_flow import DevelopmentFlow
@@ -87,7 +88,11 @@ from workbench.workflow.intent.execution_report import StandaloneTestReport
 from workbench.workflow.intent.intent_recognition import Intent, IntentDecision, Target
 from workbench.workflow.intent.output_schema import render_output_schema
 from workbench.workflow.intent.role_dispatch import read_report
-from workbench.workflow.intent.task_state import MonitoringInterruptedError, Step
+from workbench.workflow.intent.task_state import (
+    MonitoringInterruptedError,
+    Step,
+    UnconfirmedResultError,
+)
 from workbench.workflow.intent.work_plan import (
     IndependentTestReport,
     RequirementAnalysis,
@@ -424,6 +429,61 @@ def _project_doc_limits(args: list[str]) -> list[str]:
         for flag, value in pairwise(args)
         if flag == "-c" and value.startswith("project_doc_max_bytes=")
     ]
+
+
+def test_pilot_uses_only_the_readonly_codex_role(cli: Mock, tmp_path: Path) -> None:
+    task_id = "pilot-test-001"
+    _set_replies(cli, json.dumps({"task_id": task_id, "action": "stop", "reason": "执行结果未知"}))
+    with patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver:
+        decision = run_pilot("模拟角色中断。执行结果未知。", task_id=task_id)
+
+    assert (decision.task_id, decision.action) == (task_id, "stop")
+    driver.assert_called_once()
+    [command] = driver.call_args.args
+    assert ("--sandbox", "read-only") in pairwise(command)
+    assert ("--disable", "shell_tool") in pairwise(command)
+    assert ("--disable", "multi_agent") in pairwise(command)
+    assert ("-c", "mcp_servers={}") in pairwise(command)
+    assert "--output-schema" in command
+    assert driver.call_args.kwargs["native_role"] is True
+    assert driver.call_args.kwargs["standard_tools"] is False
+    assert driver.call_args.kwargs["events"].role is Role.PILOT
+    assert task_id in driver.call_args.kwargs["prompt"].decode()
+    assert not (tmp_path / "tasks.db").exists()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{"task_id":"other-task","action":"plan","reason":"范围明确"}',
+        '{"task_id":"pilot-test-001","action":"dispatch","reason":"范围明确"}',
+        '{"task_id":"pilot-test-001","action":"plan","reason":"好","execute":true}',
+    ],
+)
+def test_pilot_rejects_invalid_decision(cli: Mock, reply: str) -> None:
+    _set_replies(cli, reply)
+    with (
+        patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver,
+        pytest.raises(ValueError),
+    ):
+        run_pilot("模拟规划", task_id="pilot-test-001")
+    driver.assert_called_once()
+
+
+def test_pilot_distinguishes_missing_reply(cli: Mock) -> None:
+    _set_replies(cli, "")
+    with (
+        patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver,
+        pytest.raises(UnconfirmedResultError),
+    ):
+        run_pilot("模拟规划", task_id="pilot-test-001")
+    driver.assert_called_once()
+
+
+def test_pilot_rejects_empty_input_before_codex(cli: Mock) -> None:
+    with pytest.raises(ValueError):
+        run_pilot("  ", task_id="pilot-test-001")
+    cli.assert_not_called()
 
 
 @pytest.fixture
@@ -1070,7 +1130,7 @@ def test_swe_warmup_precedes_planning_and_excludes_private_messages(
     assert "直接返回一份完整 JSON" in shared and "next_reads" in shared
     common = WORKBENCH_RULES[COMMON_RULES] if is_compact else COMMON_RULES
     assert common in shared and CODE_QUALITY_RULES in shared
-    assert {c.kwargs["events"].role for c in cli.call_args_list[1:]} == set(Role)
+    assert {c.kwargs["events"].role for c in cli.call_args_list[1:]} == set(Role) - {Role.PILOT}
     assert "已知独立读查在同次 functions.exec" in shared
     _check_tool_output_prompt(shared, active=True)
     _check_verification_wait(shared, managed=False)
@@ -5569,6 +5629,7 @@ def _plan_with_location(**change: object) -> str:
                     {**_BACKEND_TASK, "role": "test_engineer"}, {**_BACKEND_TASK, "dependsOn": [1]}
                 ),
                 _plan({**_BACKEND_TASK, "role": "project_manager"}),
+                _plan({**_BACKEND_TASK, "role": "pilot"}),
                 _plan(_BACKEND_TASK, {**_BACKEND_TASK, "role": "code_reviewer"}),
                 _plan({**_BACKEND_TASK, "dependsOn": [1]}),
                 # 合并后留下的失效编号、重复前置和环必须在首次开发调用前拒绝。
