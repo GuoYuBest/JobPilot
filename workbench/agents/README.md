@@ -20,8 +20,9 @@
 
 1. 生成新的 `uuid4().hex` 作为任务编号。只有 [`begin_pilot_planning(text, task_id=task_id)`](../workflow/entry.py) 返回同一编号且动作是 `plan`，才继续委派。
 2. 核对原生调用环境具有实际只读权限且无对外操作工具，并确认能按名选择 `pilot_manager`。符合条件时只启动这一名子 Agent，记录角色和调用编号，提供原任务编号、目标、范围和必要的已核实资料。子 Agent 继承父会话权限，角色配置另关闭 Shell、应用、插件、记忆和权限请求工具。
-3. 确认回执来自该调用后，将首个 Pilot 决策对象和原生子 Agent 最终 JSON 原文交给 `review_pilot_manager(text, dispatch=dispatch, report=report)`。`summary` 对应需求文档，`steps` 对应按依赖排列的开发任务，`acceptance` 对应验收条件和验证方式。Pilot 仅对同编号的有效回执返回适用的 `finish`、`clarify` 或 `stop`。
-4. 对项目经理 `ready` 且 Pilot `finish` 的结果，桌面主 Codex 在原聊天接手。它对照用户原话核实需求文档、拆分、当前实现和验证点，并核对本轮明确的开发授权，然后按[直接开发流程](../../.agents/README.md)实施、独立测试和只读审查。若本轮仅获准规划、范围发生变化或有阻断缺口，则先汇报，等待所需澄清或授权。
+3. 项目经理提交前核对用户要求的覆盖、步骤依赖和可验证的验收条件，用现有资料修正可解决的缺口，自检通过后返回 `ready`。仍需要用户澄清时返回 `clarify`，缺少关键前置条件时返回 `blocked`。`summary` 对应需求说明，`steps` 对应按依赖排列的开发任务，`acceptance` 对应验收条件和验证方式。
+4. 宿主确认回执来自本轮原生调用，将首个 Pilot 决策对象和原生子 Agent 最终 JSON 原文交给 `review_pilot_manager(text, dispatch=dispatch, report=report)`。总控 Agent 做最终复核，仅对同编号的有效回执返回适用的 `finish`、`clarify` 或 `stop`。
+5. 对项目经理 `ready` 且 Pilot `finish` 的结果，桌面主 Codex 在原聊天接手。它对照用户原话核实需求文档、拆分、当前实现和验证点，并核对本轮明确的开发授权，然后按[直接开发流程](../../.agents/README.md)实施、独立测试和只读审查。若本轮仅获准规划、范围发生变化或有阻断缺口，则先汇报，等待所需澄清或授权。
 
 原生角色不可用、权限或身份不明、回执缺失或结果未知时，停止派发并保留已核实状态，以 `report=None` 告知 Pilot。原调用结果未知时禁止重发。两次 Pilot 调用沿用同一个监测请求编号。`finish` 表示规划复核完成，实际开发由桌面主 Codex 负责。
 
