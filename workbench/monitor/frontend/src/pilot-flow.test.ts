@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { act } from 'react'
 import { clockTime, resultTitle, roleName, sandboxName } from './labels.ts'
 import { mountMonitor } from './monitor-test-page.ts'
 import { id, other, timestamp } from './task-fixtures.ts'
@@ -127,7 +128,8 @@ test('整体流程各条连线可查看示例详情，切回实际流程保留�
   const fetch = t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
   const { page, pushEvents, fire } = await mountMonitor(t, id)
   const overview = () => page.all('figure').find(item => item.attributes.get('aria-label') === '整体流程画布')
-  const panel = () => page.all('section').find(item => item.attributes.get('aria-label') === '连线详情')
+  const details = () => page.all('section').find(item => item.attributes.get('class') === 'panel dock-detail')!
+  const panel = () => details().all('section').find(item => item.attributes.get('aria-label') === '连线详情')
   const manager = () => page.all('button').find(item =>
     item.attributes.get('aria-label')?.startsWith('项目经理 Agent ·'))!
   const logs = () => page.all('section').find(node => node.attributes.get('id') === 'events')!.one('table')
@@ -136,6 +138,7 @@ test('整体流程各条连线可查看示例详情，切回实际流程保留�
   await fire(page.one('button', '开发结果回传'))
   assert.match(panel()!.textContent, /Codex 直连 → 总控 Agent.*Codex 开发已完成/)
   await fire(manager())
+  assert.equal(panel(), undefined)
   assert.equal(manager().attributes.get('aria-pressed'), 'true')
   assert.match(logs().textContent, /pilot\.manager\.ready/)
   assert.doesNotMatch(logs().textContent, /pilot\.review\.completed/)
@@ -157,18 +160,83 @@ test('整体流程各条连线可查看示例详情，切回实际流程保留�
     await fire(edge)
     assert.equal(canvas.one('button', label).attributes.get('aria-expanded'), 'true')
     assert.match(panel()!.textContent, /示例数据/)
+    assert.ok(!canvas.all('section').includes(panel()!))
     assert.equal(panel()!.all('li').length, count)
     assert.equal(panel()!.all('time').length, 0)
   }
   await fire(panel()!.one('button'))
   assert.equal(panel(), undefined)
+  await fire(canvas.one('button', '传递规划'))
   await fire(page.one('button', '流程图'))
   assert.equal(overview(), undefined)
+  assert.equal(panel(), undefined)
   assert.equal(manager().attributes.get('aria-pressed'), 'true')
   assert.match(logs().textContent, /pilot\.manager\.ready/)
   assert.ok(page.all('button').every(item => item.textContent !== '时间线'))
   assert.equal(window.location.hash, `#request=${id}`)
   assert.equal(fetch.mock.callCount(), requestCount)
+})
+
+test('真实连线只刷新右栏，保留当前画布与日志筛选，并读取同一连线的最新记录', async t => {
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  const { page, browser, pushEvents, fire } = await mountMonitor(t, id)
+  const details = () => page.all('section').find(item => item.attributes.get('class') === 'panel dock-detail')!
+  const edgeDetails = () => details().all('section').find(item => item.attributes.get('aria-label') === '连线详情')
+  const figure = () => page.all('figure').find(item => item.attributes.get('aria-label') === '请求执行流程')!
+  const viewport = () => figure().all('div').find(item => item.attributes.get('class') === 'workflow-viewport')!
+  const content = () => viewport().all('div').find(item => item.attributes.get('class') === 'workflow-viewport-content')!
+  const transform = () => Reflect.get(content().style, 'transform')
+  const logs = () => page.all('section').find(node => node.attributes.get('id') === 'events')!.one('table')
+  await pushEvents([start, dispatched, ready])
+  await fire(figure().all('button').find(item => item.attributes.get('aria-label')?.startsWith('项目经理 Agent ·'))!)
+  const canvas = viewport()
+  const diagram = content()
+  const scroll = t.mock.method(Object.getPrototypeOf(canvas), 'scrollIntoView')
+  Object.assign(canvas, { clientWidth: 480, clientHeight: 320 })
+  await fire(figure().all('button').find(item => item.attributes.get('aria-label') === '放大')!)
+  const zoomedTransform = transform()
+  assert.equal(zoomedTransform, 'translate(-60px, -40px) scale(1.25)')
+
+  await fire(details().one('button', '请求与需求'))
+  await fire(figure().one('button', '回传需求分析'))
+  assert.equal(details().one('button', '节点').attributes.get('aria-pressed'), 'true')
+  assert.equal(edgeDetails()!.one('h3').textContent, '回传需求分析')
+  await pushEvents([reviewed, accepted, finished], true)
+  assert.equal(edgeDetails()!.one('h3').textContent, '回传与复核')
+  assert.match(edgeDetails()!.textContent, /规划已复核/)
+
+  for (const [label, evidence] of [
+    ['分派需求', '已同意规划'],
+    ['交接给 Codex 直连', 'Codex 已接手'],
+    ['开发结果回传', 'Codex 开发已完成'],
+  ]) {
+    await fire(details().one('button', '回执'))
+    await fire(figure().one('button', label))
+    assert.equal(details().one('button', '节点').attributes.get('aria-pressed'), 'true')
+    assert.equal(edgeDetails()!.one('h3').textContent, label)
+    assert.ok(edgeDetails()!.textContent.includes(evidence))
+    assert.ok(!figure().all('section').includes(edgeDetails()!))
+    assert.equal(viewport(), canvas)
+    assert.equal(content(), diagram)
+    assert.equal(transform(), zoomedTransform)
+    assert.match(logs().textContent, /pilot\.manager\.ready/)
+    assert.doesNotMatch(logs().textContent, /pilot\.review\.completed/)
+  }
+  assert.equal(scroll.mock.callCount(), 0)
+
+  // The selected result can disappear when the incoming log window changes.
+  await pushEvents([start, dispatched, ready])
+  assert.equal(edgeDetails(), undefined)
+  await pushEvents([reviewed, accepted, finished], true)
+  assert.equal(edgeDetails(), undefined)
+  const dispatchPath = figure().all('path').find(item => item.attributes.get('class') === 'pilot-edge-hit')!
+  await fire(dispatchPath)
+  assert.equal(edgeDetails()!.one('h3').textContent, '分派需求')
+  await act(() => {
+    browser.location.hash = 'request=' + other
+    browser.dispatchEvent(new Event('hashchange'))
+  })
+  assert.ok(!page.all('section').some(item => item.attributes.get('aria-label') === '连线详情'))
 })
 
 test('真实请求的连线只展示有据的交接和中断，详情不混入示例', async t => {

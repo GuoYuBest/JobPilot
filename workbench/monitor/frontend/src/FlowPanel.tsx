@@ -52,7 +52,8 @@ import {
 } from './tool-groups'
 import type { State, Step, Trace } from './trace'
 import type { PilotProgress } from './pilot-progress'
-import PilotRequestFlow from './PilotRequestFlow'
+import PilotRequestFlow, { type PilotRequestEdge } from './PilotRequestFlow'
+import type { WorkflowEdgeSelection } from './WorkflowEdgeDetails'
 import WorkflowOverview from './WorkflowOverview'
 import { isRequestId } from './request-link'
 import { clearMonitorPreference, readMonitorPreference, writeMonitorPreference } from './monitor-storage'
@@ -569,9 +570,13 @@ function Canvas({ groups, flow, positions, move, ...props }: Props & {
 type FlowProps = Omit<Props, 'selected'> & {
   selected?: Step; flow: ExecutionFlow; modes: GroupModes; change: (id: string, mode: Display) => void
   showPilotLogs: (stage: PilotProgress['current']['key']) => void
+  pilotEdges: readonly PilotRequestEdge[]
+  edgeSelection?: WorkflowEdgeSelection
+  selectEdge: (selection?: WorkflowEdgeSelection) => void
 }
 
-export default function FlowPanel({ flow, modes, change, showPilotLogs, ...props }: FlowProps) {
+export default function FlowPanel({ flow, modes, change, showPilotLogs, pilotEdges, edgeSelection, selectEdge,
+  ...props }: FlowProps) {
   const { trace, selected } = props
   const [pilotSelection, setPilotSelection] =
     useState<{ requestId: string; stage: PilotProgress['current']['key'] }>()
@@ -593,10 +598,18 @@ export default function FlowPanel({ flow, modes, change, showPilotLogs, ...props
   const [overview, setOverview] = useState(() =>
     !!viewModeKey && readMonitorPreference(viewModeKey) === 'overview')
   function selectView(isOverview: boolean) {
+    if (isOverview === overview) return
     setOverview(isOverview)
+    selectEdge()
     if (!viewModeKey) return
     if (isOverview) writeMonitorPreference(viewModeKey, 'overview')
     else clearMonitorPreference(viewModeKey)
+  }
+  function edgeControls(view: WorkflowEdgeSelection['view']) {
+    return {
+      selectedEdgeId: edgeSelection?.view === view ? edgeSelection.id : undefined,
+      onSelectEdge: (id: string) => selectEdge({ view, id }),
+    }
   }
   const [expanded, setExpanded] = useState(false)
   useEffect(() => {
@@ -638,9 +651,9 @@ export default function FlowPanel({ flow, modes, change, showPilotLogs, ...props
           </button>
         </div>
       </div>
-      {overview ? <WorkflowOverview key={trace.id} requestId={trace.id} /> : trace.pilot ? (
+      {overview ? <WorkflowOverview key={trace.id} requestId={trace.id} {...edgeControls('overview')} /> : trace.pilot ? (
         <PilotRequestFlow key={trace.id} requestId={trace.id} progress={trace.pilot}
-          selected={selectedPilotStage} onSelect={selectPilotStage} />
+          edges={pilotEdges} selected={selectedPilotStage} onSelect={selectPilotStage} {...edgeControls('pilot')} />
       ) : (
         <div className="graph-wrap">
           {rowProps ? <Canvas key={trace.id} groups={cards} flow={flow} positions={positions} move={move} {...rowProps} /> :

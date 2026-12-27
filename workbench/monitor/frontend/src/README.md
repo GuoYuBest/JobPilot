@@ -97,7 +97,7 @@ RAG 效果、知识库、RAG 检索和错误案例库不依赖实时日志。在
 - `labels.ts` 复用[监测 API](../../backend/README.md)校验过的字段和固定文案。页面优先展示 `tool_action`，其次为 `tool_name` 和工具类型。用 `trace.ts` 的配对结果在同请求、角色、轮次和编号内补全名称和操作。名称、操作或类型冲突时分开显示。没有编号时仅按类型配对，同类并发可能不准确。失败原因 `failure_reason` 仅展示在失败结果上。展示和搜索不会改写接口事件或导出内容，也不从文案推断需求和命令。
 - `tool-groups.ts` 在 `trace.ts` 配对后按所属阶段分组，截断窗口中缺少上级阶段的工具按调用方分开。历史执行图使用 React Flow 展示这些分组及预览。
 - `trace.test.ts`、`labels.test.ts` 和 `tool-groups.test.ts` 用虚构事件覆盖多角色中断、工具配对、窗口滚动、中文文案、搜索、分组展开、日志定位与旧数据。
-- [FlowPanel.tsx](FlowPanel.tsx) 提供「流程图」和「整体流程」。[PilotRequestFlow.tsx](PilotRequestFlow.tsx) 依同请求的有效阶段事件绘制角色和连线，[WorkflowOverview.tsx](WorkflowOverview.tsx) 用相同卡片样式展示四角色示例。两者共用 [WorkflowEdgeDetails.tsx](WorkflowEdgeDetails.tsx)，真实连线只显示对应事件的角色、时间和状态，示例详情单独标明来源。React Flow 继续用于历史执行图，LangChain 不参与界面绘制及交互。切换和数据隔离见 [流程回归](pilot-flow.test.ts)。[Details.tsx](Details.tsx) 展示指标、选中节点和阶段依据。`LogPanel.tsx` 支持日志筛选和展开。
+- [FlowPanel.tsx](FlowPanel.tsx) 提供「流程图」和「整体流程」。[PilotRequestFlow.tsx](PilotRequestFlow.tsx) 依同请求的有效阶段事件绘制角色和连线，[WorkflowOverview.tsx](WorkflowOverview.tsx) 用相同卡片样式展示四角色示例。两种图的连线详情统一由右栏的 [WorkflowEdgeDetails.tsx](WorkflowEdgeDetails.tsx) 展示，真实连线只显示对应事件的角色、时间和状态，示例详情单独标明来源。React Flow 继续用于历史执行图，LangChain 不参与界面绘制及交互。切换和数据隔离见 [流程回归](pilot-flow.test.ts)。[Details.tsx](Details.tsx) 展示指标、选中节点和阶段依据。`LogPanel.tsx` 支持日志筛选和展开。
 
 整体流程在角色卡片上方用两条虚线示意开发 Agent 三次向总控上报中断、总控两次下发恢复指令，第三次中断后暂停等待核查。每条示例连线可点击查看交接内容。
 

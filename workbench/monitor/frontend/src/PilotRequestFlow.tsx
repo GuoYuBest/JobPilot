@@ -1,16 +1,15 @@
-import { useId, useRef, useState } from 'react'
+import { useId } from 'react'
 import { Activity, Bot, Terminal } from 'lucide-react'
 
 import { clockTime, roleName } from './labels'
 import { pilotEventName } from './pilot-progress'
 import type { PilotProgress } from './pilot-progress'
 import type { LogEvent } from './trace'
-import WorkflowEdgeDetails from './WorkflowEdgeDetails'
-import type { WorkflowEdgeDetail } from './WorkflowEdgeDetails'
+import type { WorkflowEdgeControls, WorkflowEdgeDetail } from './WorkflowEdgeDetails'
 import WorkflowViewport from './WorkflowViewport'
 
 type StageKey = PilotProgress['current']['key']
-type FlowEdge = WorkflowEdgeDetail & {
+export type PilotRequestEdge = WorkflowEdgeDetail & {
   id: string
   path: string
   x: number
@@ -35,11 +34,11 @@ const eventEntry = (event: LogEvent) => ({
   timestamp: event.timestamp,
 })
 
-function requestEdges({ events, stages }: PilotProgress): FlowEdge[] {
+export function buildPilotRequestEdges({ events, stages }: PilotProgress): PilotRequestEdge[] {
   const controller = roles[0].name
   const manager = roles[1].name
   const codex = roles[2].name
-  const edges: FlowEdge[] = []
+  const edges: PilotRequestEdge[] = []
   const dispatches = events.filter(event => event.event === 'pilot.plan.dispatched')
   if (dispatches.length) {
     edges.push({
@@ -92,20 +91,18 @@ function requestEdges({ events, stages }: PilotProgress): FlowEdge[] {
   return edges
 }
 
-export default function PilotRequestFlow({ requestId, progress, selected, onSelect }: {
+export default function PilotRequestFlow({ requestId, progress, edges, selected, onSelect,
+  selectedEdgeId, onSelectEdge }: WorkflowEdgeControls & {
   requestId: string
   progress: PilotProgress
+  edges: readonly PilotRequestEdge[]
   selected?: StageKey
   onSelect: (stage: StageKey) => void
 }) {
-  const [selectedEdge, setSelectedEdge] = useState<string>()
-  const selectedEdgeButton = useRef<HTMLButtonElement>(null)
   const arrow = useId()
   const { stages, current, state, label } = progress
   const review = stages.find(stage => stage.key === 'review')
   const stageRoles = stages.filter(stage => stage.key !== 'review')
-  const edges = requestEdges(progress)
-  const edgeDetail = edges.find(edge => edge.id === selectedEdge)
   const width = roleWidth + roleStep * (stageRoles.length - 1)
   const active = stages.some(stage => stage.key === selected && stage.event) ? selected : current.key
 
@@ -128,17 +125,16 @@ export default function PilotRequestFlow({ requestId, progress, selected, onSele
             </marker>
           </defs>
           {edges.map(edge => <g key={edge.id}
-            className={`pilot-request-edge${edge.warning ? ' warning' : ''}${edge.id === selectedEdge ? ' selected' : ''}`}>
+            className={`pilot-request-edge${edge.warning ? ' warning' : ''}${edge.id === selectedEdgeId ? ' selected' : ''}`}>
             <path d={edge.path} markerEnd={`url(#${arrow})`} />
-            <path className="pilot-edge-hit" d={edge.path} onClick={() => setSelectedEdge(edge.id)} />
+            <path className="pilot-edge-hit" d={edge.path} onClick={() => onSelectEdge(edge.id)} />
           </g>)}
         </svg>
         {edges.map(edge => <button type="button" key={edge.id}
-          ref={edge.id === selectedEdge ? selectedEdgeButton : undefined}
           className={`pilot-edge-label${edge.warning ? ' warning' : ''}`}
           style={{ left: edge.x, top: edge.y }}
           aria-label={`${edge.from} → ${edge.to} · ${edge.label}`}
-          aria-pressed={edge.id === selectedEdge} onClick={() => setSelectedEdge(edge.id)}>{edge.label}</button>)}
+          aria-pressed={edge.id === selectedEdgeId} onClick={() => onSelectEdge(edge.id)}>{edge.label}</button>)}
         <ol className="workflow-roles pilot-request-roles" aria-label="执行角色"
           style={{ top: rowTop, gap: roleStep - roleWidth }}>
           {stageRoles.map((stage, index) => {
@@ -163,10 +159,6 @@ export default function PilotRequestFlow({ requestId, progress, selected, onSele
           })}
         </ol>
       </WorkflowViewport>
-      {edgeDetail && <WorkflowEdgeDetails detail={edgeDetail} onClose={() => {
-        selectedEdgeButton.current?.focus()
-        setSelectedEdge(undefined)
-      }} />}
     </figure>
   )
 }

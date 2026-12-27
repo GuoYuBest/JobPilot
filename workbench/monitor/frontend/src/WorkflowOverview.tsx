@@ -1,7 +1,5 @@
 import { Activity, Bot, FileCheck2, Terminal } from 'lucide-react'
-import { useRef, useState, type MouseEvent } from 'react'
-
-import WorkflowEdgeDetails, { type WorkflowEdgeDetail } from './WorkflowEdgeDetails'
+import type { WorkflowEdgeControls, WorkflowEdgeDetail } from './WorkflowEdgeDetails'
 import WorkflowViewport from './WorkflowViewport'
 
 const roles = [
@@ -12,51 +10,51 @@ const roles = [
 ]
 
 const [supervisor, manager, developer, tester] = roles.map(({ name }) => name)
-const handoffs: readonly WorkflowEdgeDetail[] = [
+type OverviewEdge = WorkflowEdgeDetail & { id: string }
+
+const handoffs: readonly OverviewEdge[] = [
   {
-    label: '分派需求', from: supervisor, to: manager,
+    id: 'dispatch', label: '分派需求', from: supervisor, to: manager,
     entries: [{ title: '交接用户需求', detail: '总控 Agent 将用户目标、任务范围和验收要求交给项目经理 Agent。' }],
   },
   {
-    label: '传递规划', from: manager, to: developer,
+    id: 'plan', label: '传递规划', from: manager, to: developer,
     entries: [{ title: '交接开发计划', detail: '项目经理 Agent 提交需求说明、任务拆分和验收标准。' }],
   },
   {
-    label: '交付测试', from: developer, to: tester,
+    id: 'delivery', label: '交付测试', from: developer, to: tester,
     entries: [{ title: '交接开发结果', detail: '开发 Agent 提交变更内容、自检结果和需要验证的场景。' }],
   },
 ]
-const report: WorkflowEdgeDetail = {
-  label: '中断上报 ×3', from: developer, to: supervisor,
+const report: OverviewEdge = {
+  id: 'report', label: '中断上报 ×3', from: developer, to: supervisor,
   entries: [
     { title: '第 1 次上报 · 构建失败', detail: '开发 Agent 说明失败位置和已完成的步骤。' },
     { title: '第 2 次上报 · 回归验证失败', detail: '开发 Agent 回传失败的检查项及其影响。' },
     { title: '第 3 次上报 · 验证再次中断', detail: '总控 Agent 暂停该任务，等待核查。' },
   ],
 }
-const recovery: WorkflowEdgeDetail = {
-  label: '下发恢复指令 ×2', from: supervisor, to: developer,
+const recovery: OverviewEdge = {
+  id: 'recovery', label: '下发恢复指令 ×2', from: supervisor, to: developer,
   entries: [
     { title: '第 1 次指令 · 修复构建', detail: '根据构建报告修复问题，在失败步骤重新验证。' },
     { title: '第 2 次指令 · 修复回归问题', detail: '检查失败场景，修正后重跑受影响的检查。' },
   ],
 }
-const result: WorkflowEdgeDetail = {
-  label: '测试结果回传', from: tester, to: supervisor,
+const result: OverviewEdge = {
+  id: 'result', label: '测试结果回传', from: tester, to: supervisor,
   entries: [{ title: '测试结束后回传', detail: '测试 Agent 将通过项、失败项和相关证据交给总控 Agent，由总控决定交付或返修。' }],
 }
 
-export default function WorkflowOverview({ requestId }: { requestId: string }) {
-  const [selected, setSelected] = useState<WorkflowEdgeDetail | null>(null)
-  const selectedButton = useRef<HTMLButtonElement>(null)
+export const workflowOverviewEdges: readonly OverviewEdge[] = [...handoffs, report, recovery, result]
 
-  const edge = (detail: WorkflowEdgeDetail, kind: string, hasTurns = false) => (
+export default function WorkflowOverview({ requestId, selectedEdgeId, onSelectEdge }: WorkflowEdgeControls & {
+  requestId: string
+}) {
+  const edge = (detail: OverviewEdge, kind: string, hasTurns = false) => (
     <button type="button" className={`workflow-edge ${kind}`}
-      aria-label={`${detail.from} → ${detail.to}，${detail.label}`} aria-expanded={selected === detail}
-      onClick={(event: MouseEvent<HTMLButtonElement>) => {
-        selectedButton.current = event.currentTarget
-        setSelected(detail)
-      }}>
+      aria-label={`${detail.from} → ${detail.to}，${detail.label}`} aria-expanded={selectedEdgeId === detail.id}
+      onClick={() => onSelectEdge(detail.id)}>
       <span className="workflow-edge-hit workflow-edge-horizontal" aria-hidden="true" />
       {hasTurns && <>
         <span className="workflow-edge-hit workflow-edge-left" aria-hidden="true" />
@@ -91,10 +89,6 @@ export default function WorkflowOverview({ requestId }: { requestId: string }) {
         </ol>
         {edge(result, 'workflow-return', true)}
       </WorkflowViewport>
-      {selected && <WorkflowEdgeDetails detail={{ ...selected, example: true }} onClose={() => {
-        setSelected(null)
-        selectedButton.current?.focus()
-      }} />}
     </figure>
   )
 }

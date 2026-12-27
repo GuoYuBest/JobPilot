@@ -1,5 +1,4 @@
 import { X } from 'lucide-react'
-import { useEffect, useRef } from 'react'
 
 import { clockTime } from './labels'
 
@@ -11,17 +10,22 @@ export type WorkflowEdgeDetail = {
   example?: boolean
 }
 
+export type WorkflowEdgeSelection = {
+  view: 'pilot' | 'overview'
+  id: string
+}
+
+export type WorkflowEdgeControls = {
+  selectedEdgeId?: string
+  onSelectEdge: (id: string) => void
+}
+
 export default function WorkflowEdgeDetails({ detail, onClose }: {
   detail: WorkflowEdgeDetail
   onClose: () => void
 }) {
-  const panel = useRef<HTMLElement>(null)
-  useEffect(() => {
-    panel.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }, [detail.label])
-
   return (
-    <section ref={panel} className="workflow-edge-details" aria-label="连线详情" aria-live="polite">
+    <section className="workflow-edge-details" aria-label="连线详情" aria-live="polite">
       <header>
         <div>
           <h3>{detail.label}</h3>

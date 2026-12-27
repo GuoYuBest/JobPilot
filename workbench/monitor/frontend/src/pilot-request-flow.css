@@ -98,7 +98,3 @@
 .pilot-edge-label.warning[aria-pressed='true'] {
   background: var(--amber-bg);
 }
-
-.pilot-request-flow > .workflow-edge-details {
-  flex: none;
-}

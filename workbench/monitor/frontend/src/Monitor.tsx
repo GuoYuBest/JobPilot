@@ -22,7 +22,10 @@ import { executionFlow, persistedTrace } from './execution-flow'
 import { CopyId, Details, Metrics, Quality, RequestOverview, StatePill } from './Details'
 import FlowPanel from './FlowPanel'
 import { DockPanel, DockReset, DockWorkspace } from './MonitorDock'
+import { buildPilotRequestEdges } from './PilotRequestFlow'
 import { PilotRoleDetails } from './PilotRoleDetails'
+import WorkflowEdgeDetails, { type WorkflowEdgeSelection } from './WorkflowEdgeDetails'
+import { workflowOverviewEdges } from './WorkflowOverview'
 import type { PilotProgress } from './pilot-progress'
 import { LogPanel, allLogs, type LogFilter } from './LogPanel'
 import { entryName, exportLog } from './labels'
@@ -123,6 +126,8 @@ function RequestView({ trace, traces, workflow, task, connected, pin, header, ta
   const [tab, setTab] = useState<DetailTab>(task?.requires_execution_authorization ? 'request' : 'node')
   const [planLink, setPlanLink] = useState<{ id: PlanSection }>()
   const [pilotStage, setPilotStage] = useState<PilotStage>()
+  const [edgeSelection, setEdgeSelection] = useState<WorkflowEdgeSelection>()
+  const nodeTab = useRef<HTMLButtonElement>(null)
   const flow = executionFlow(trace, workflow, task, connected)
   const view = { ...(task?.recent_call === undefined ? trace : persistedTrace(trace, task)), steps: flow.steps }
   const hasEvents = trace.events.length > 0
@@ -131,6 +136,10 @@ function RequestView({ trace, traces, workflow, task, connected, pin, header, ta
     ?? flow.stages.find(s => s.calledAt || s.agentCallId)
     ?? flow.steps[0]
   const pilot = view.pilot
+  const pilotEdges = pilot ? buildPilotRequestEdges(pilot) : []
+  const edgeDetail = edgeSelection && (edgeSelection.view === 'overview' ? workflowOverviewEdges : pilotEdges)
+    .find(edge => edge.id === edgeSelection.id)
+  const lostEdge = !!edgeSelection && !edgeDetail
   const shownStage = pilotStage ?? pilot?.current.key
   const pilotDetail = pilot && shownStage && (pilotStage || !active)
   const failure = trace.events.find(e => [
@@ -147,13 +156,19 @@ function RequestView({ trace, traces, workflow, task, connected, pin, header, ta
   function showStep(step: Step) {
     select(step.id)
     setPilotStage(undefined)
+    setEdgeSelection(undefined)
     setTab('node')
     setModes((current) => revealFromLog(current, step))
   }
   function selectStage(stage: PilotStage) {
     setPilotStage(stage)
+    setEdgeSelection(undefined)
     setTab('node')
     setFilters({ ...allLogs, query: `pilot.${stage}.` })
+  }
+  function selectEdge(selection?: WorkflowEdgeSelection) {
+    setEdgeSelection(selection)
+    if (selection) setTab('node')
   }
   function openPlan(id: PlanSection) {
     setTab(id === 'plan-document' ? 'request' : 'receipt')
@@ -162,6 +177,9 @@ function RequestView({ trace, traces, workflow, task, connected, pin, header, ta
   useEffect(() => {
     if (planLink) showPlan(planLink.id)
   }, [planLink])
+  useEffect(() => {
+    if (lostEdge) setEdgeSelection(undefined)
+  }, [lostEdge])
   useEffect(() => {
     const escape = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setExpanded(false)
@@ -193,9 +211,13 @@ function RequestView({ trace, traces, workflow, task, connected, pin, header, ta
           select={(id) => {
             select(id)
             setPilotStage(undefined)
+            setEdgeSelection(undefined)
             setTab('node')
           }}
           showPilotLogs={selectStage}
+          pilotEdges={pilotEdges}
+          edgeSelection={edgeDetail ? edgeSelection : undefined}
+          selectEdge={selectEdge}
           modes={modes}
           change={(id, mode) => setModes((current) => ({ ...current, [id]: mode }))}
         />
@@ -206,11 +228,17 @@ function RequestView({ trace, traces, workflow, task, connected, pin, header, ta
             <h2>详情</h2>
           </div>
           <div className="switch dock-detail-tabs" role="group" aria-label="详情视图">
-            <button type="button" aria-pressed={tab === 'node'} onClick={() => setTab('node')}>节点</button>
+            <button type="button" ref={nodeTab} aria-pressed={tab === 'node'} onClick={() => setTab('node')}>节点</button>
             <button type="button" aria-pressed={tab === 'request'} onClick={() => setTab('request')}>请求与需求</button>
             <button type="button" title="子任务与回执" aria-pressed={tab === 'receipt'} onClick={() => setTab('receipt')}>回执</button>
           </div>
-          {tab === 'node' && (pilotDetail
+          {tab === 'node' && (edgeDetail
+            ? <WorkflowEdgeDetails detail={{ ...edgeDetail, example: edgeSelection?.view === 'overview' }}
+                onClose={() => {
+                  setEdgeSelection(undefined)
+                  nodeTab.current?.focus({ preventScroll: true })
+                }} />
+            : pilotDetail
             ? <PilotRoleDetails progress={pilot} stage={shownStage}
                 seeLogs={() => showLogs({ ...allLogs, query: `pilot.${shownStage}.` })} />
             : selected
