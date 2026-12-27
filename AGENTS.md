@@ -8,7 +8,7 @@ Codex 直接处理需求（含讨论和方案评估）须先按[需求规则](.a
 
 获准进行 [JP-001](workbench/evaluation/README.md#jp-001-独占定位实验) 整题验证时，只跑 Gemma 独占组。默认组或直连组须用户明确要求才运行。优先比较历次独占组，已有默认组仅作历史参考，注明版本差异。
 
-桌面 Codex 直接收到用户以 `Pilot 规划 ` 开头的新任务时，按 [Pilot 项目经理流程](.codex/agents/README.md)办理本轮只读规划。只有 Pilot 建议规划时才启动原生项目经理子 Agent，回执交回 Pilot 后在原聊天汇报。已有任务及其他请求沿用原入口。
+桌面 Codex 直接收到用户以 `Pilot 规划 ` 开头的新任务时，按 [Pilot 项目经理流程](workbench/agents/README.md#pilot-项目经理)办理本轮只读规划。只有 Pilot 建议规划时才启动原生项目经理子 Agent，回执交回 Pilot 后在原聊天汇报。已有任务及其他请求沿用原入口。
 
 ## 技术栈与职责
 
