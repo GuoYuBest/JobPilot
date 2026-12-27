@@ -1,3 +1,3 @@
 [agents.pilot_manager]
-description = "JobPilot 由主 Agent Pilot 委派的只读项目经理，整理范围、步骤与验收条件。"
+description = "JobPilot 由主 Agent Pilot 委派的项目经理，整理范围、步骤与验收条件。"
 config_file = "../workbench/agents/pilot-manager.toml"

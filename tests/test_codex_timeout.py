@@ -1,4 +1,4 @@
-"""核对现有只读调用时限，并验证旧角色的模型入口已关闭。"""
+"""核对未授权执行的模型调用时限和旧角色退役约束。"""
 
 import subprocess
 import sys
@@ -31,7 +31,7 @@ def tracked_request(tmp_path: Path) -> Iterator[str]:
 
 @pytest.mark.parametrize("role", [None, Role.PILOT])
 @pytest.mark.parametrize("allow_writes", [False, True])
-def test_timeout_applies_to_the_readonly_transport(
+def test_timeout_applies_without_execution_authorization(
     monkeypatch: pytest.MonkeyPatch,
     tracked_request: str,
     role: Role | None,
@@ -59,7 +59,8 @@ def test_timeout_applies_to_the_readonly_transport(
         bypassed.assert_not_called()
         execute.assert_not_called()
         command = transport.call_args.args[0]
-        assert command[command.index("--sandbox") + 1] == "read-only"
+        sandbox = "danger-full-access" if role is Role.PILOT else "read-only"
+        assert command[command.index("--sandbox") + 1] == sandbox
         assert transport.call_args.kwargs["timeout"] == 45
 
 

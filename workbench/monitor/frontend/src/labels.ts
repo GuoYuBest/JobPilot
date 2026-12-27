@@ -50,7 +50,14 @@ export const roleList = (items: string[]) => items.map(roleName).join('、') || 
 export const intentName = (intent?: string) => (intent && intents[intent]) || '开发请求'
 export const statusName = (status?: string) => (status && statuses[status]) || stateText.unknown
 export const toolType = (tool?: string) => (tool && tools[tool]) || '工具调用'
-export const sandboxName = (sandbox: string) => (sandbox === 'workspace-write' ? '工作区读写' : '只读')
+export function sandboxName(sandbox: string) {
+  switch (sandbox) {
+    case 'danger-full-access': return '完全访问'
+    case 'workspace-write': return '工作区读写'
+    case 'read-only': return '只读'
+    default: return '未知'
+  }
+}
 export const entryName = (entry: LogEvent['entry']) =>
   entry === 'chat' ? 'Codex 对话' : entry === 'manual' ? '直接调用' : '未标注'
 export const formatCount = (v?: number) => (v == null ? '—' : v.toLocaleString('en-US'))

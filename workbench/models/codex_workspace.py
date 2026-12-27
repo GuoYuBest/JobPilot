@@ -17,7 +17,13 @@ from backend.config import DevelopmentSettings
 from backend.config.settings import CodexModel
 from workbench.tools.evidence_gate import check_workspace
 
-from .swe_driver import codex_effort_option, fork_enabled, planning_session
+from .swe_driver import (
+    PILOT_PERMISSION_PROFILE,
+    PILOT_SANDBOX_MODE,
+    codex_effort_option,
+    fork_enabled,
+    planning_session,
+)
 
 CHILD_MARKER = "JOBPILOT_CODEX_CHILD"
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -81,16 +87,26 @@ def evaluation_root() -> Path | None:
 
 
 def codex_command(
-    executable: str, can_write: bool, *, native_agents: bool = False, native_role: bool = False
+    executable: str,
+    can_write: bool,
+    *,
+    native_agents: bool = False,
+    native_role: bool = False,
+    pilot: bool = False,
 ) -> tuple[Path, list[str]]:
-    """共用 CLI 沙箱和工具限制。评测两组附加相同的隔离选项。"""
+    """共用 CLI 沙箱和工具限制，单独配置 Pilot 的会话权限。"""
     evaluation = _EVALUATION.get()
     if native_role and evaluation:
         raise ValueError("日常角色推理档位不能用于独立评测")
+    if pilot and (not native_role or can_write):
+        raise ValueError("Pilot 仅支持无执行授权的日常角色会话")
     root = evaluation.root if evaluation else _PROJECT_ROOT
-    sandbox, profile = (
-        ("workspace-write", ":workspace") if can_write else ("read-only", ":read-only")
-    )
+    if pilot:
+        sandbox, profile = PILOT_SANDBOX_MODE, PILOT_PERMISSION_PROFILE
+    else:
+        sandbox, profile = (
+            ("workspace-write", ":workspace") if can_write else ("read-only", ":read-only")
+        )
     command = [
         executable,
         "exec",

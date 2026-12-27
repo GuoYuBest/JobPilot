@@ -91,7 +91,7 @@ def _native_session(
     standard_tools: bool = False,
     write: bool = True,
 ) -> _Session:
-    _, command = codex_command("codex", write, native_role=True)
+    _, command = codex_command("codex", write, native_role=True, pilot=role is Role.PILOT)
     return _Session(
         [*command, "-"],
         root,
@@ -200,6 +200,92 @@ def test_workbench_role_requires_ephemeral_thread(
         assert json.loads(session.pending.splitlines()[-1])["params"]["effort"] == "medium"
         _complete_native_turn(session, 1)
         assert session.events.has_completed
+
+
+@pytest.mark.parametrize("fault", (None, "profile", "sandbox"))
+def test_pilot_validates_full_access_handshake_without_registering_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str | None
+) -> None:
+    monkeypatch.setattr("workbench.models.codex_workspace._PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(swe_driver, "is_request_tracked", lambda _: True)
+    with request_context("a" * 32):
+        session = _native_session(tmp_path, role=Role.PILOT, write=False)
+        _respond_to_session(session, 1, {})
+        request = json.loads(session.pending.splitlines()[-1])
+        assert request["method"] == "config/read"
+        _respond_to_session(
+            session, 7, {"config": {"mcp_servers": {"example": {"enabled": False}}}}
+        )
+        request = json.loads(session.pending.splitlines()[-1])
+        assert request["method"] == "thread/start"
+        assert request["params"]["permissions"] == ":danger-full-access"
+        assert "dynamicTools" not in request["params"]
+        assert not session.can_write
+
+        result = _native_handshake(tmp_path, ephemeral=True, write=False)
+        if fault != "profile":
+            result["activePermissionProfile"] = {"id": ":danger-full-access"}
+        if fault != "sandbox":
+            result["sandbox"] = {"type": "dangerFullAccess"}
+        if fault is not None:
+            with pytest.raises(ValueError, match="权限隔离"):
+                _respond_to_session(session, 2, result)
+            assert b"turn/start" not in session.pending
+        else:
+            _respond_to_session(session, 2, result)
+            assert b"turn/start" in session.pending
+
+
+@pytest.mark.parametrize("config", ({}, {"config": {"mcp_servers": {"example": {}}}}))
+def test_pilot_rejects_unconfirmed_mcp_config_before_thread_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: dict[str, Any]
+) -> None:
+    monkeypatch.setattr("workbench.models.codex_workspace._PROJECT_ROOT", tmp_path)
+    session = _native_session(tmp_path, role=Role.PILOT, write=False)
+    _respond_to_session(session, 1, {})
+    with pytest.raises(ValueError, match="MCP"):
+        _respond_to_session(session, 7, config)
+    assert b"thread/start" not in session.pending
+
+
+def test_pilot_disables_all_configured_mcp_servers_before_start(tmp_path: Path) -> None:
+    result = Mock(stdout=b'[{"name":"sample-id","enabled":true},{"name":"off","enabled":false}]')
+    with patch.object(swe_driver.subprocess, "run", return_value=result) as run:
+        assert swe_driver._pilot_mcp_overrides(
+            ["codex", "app-server", "--stdio"], tmp_path, {}, 45
+        ) == [
+            "-c",
+            "mcp_servers.sample-id.enabled=false",
+            "-c",
+            "mcp_servers.off.enabled=false",
+        ]
+        run.assert_called_once_with(
+            ["codex", "mcp", "list", "--json"],
+            cwd=tmp_path,
+            env={},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=45,
+            check=True,
+        )
+
+
+def test_full_access_profile_rejects_legacy_roles_and_evaluation() -> None:
+    root, command = codex_command("codex", False, native_role=True, pilot=True)
+    role = Role.BACKEND_DEVELOPER
+    with pytest.raises(ValueError, match="仅限"):
+        _Session(
+            [*command, "-"],
+            root,
+            b"prompt",
+            CodexEvents(role),
+            TurnMeter(role.value),
+            evaluation=False,
+            native_role=True,
+        )
+    with evaluation_workspace("gpt-test"), pytest.raises(ValueError, match="独立评测"):
+        codex_command("codex", False, native_role=True, pilot=True)
 
 
 @pytest.mark.parametrize("is_authorized", (False, True))

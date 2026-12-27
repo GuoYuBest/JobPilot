@@ -337,10 +337,12 @@ class CodexChatModel(BaseChatModel):
             or granted is not None
             or phase is not None
         ):
-            raise ValueError("Pilot 仅接受工作台显式只读调用")
+            raise ValueError("Pilot 仅接受工作台显式规划调用")
         native_role = is_workbench_role and evaluation is None
         # 启用受管权限配置时，单独设置 --sandbox 可能仍沿用默认的只读权限。
-        root, command = codex_command(executable, can_write, native_role=native_role)
+        root, command = codex_command(
+            executable, can_write, native_role=native_role, pilot=is_pilot
+        )
         # 只压缩子进程技能清单的公共路径，不更改技能、全局规则或直连评测。
         command.extend(["--enable", "compress_skill_paths"])
         # 纯文本分类和摘要无需看图或休眠。SWE 工作台只需等待正在进行的命令。
@@ -365,6 +367,7 @@ class CodexChatModel(BaseChatModel):
                 "computer_use",
                 "image_generation",
                 "request_permissions_tool",
+                "skill_mcp_dependency_install",
             ):
                 command.extend(["--disable", feature])
         elif native_role and phase is None and not standard_tools:

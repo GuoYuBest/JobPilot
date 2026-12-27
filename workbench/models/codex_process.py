@@ -19,7 +19,7 @@ from workbench.workflow.task_store import check_cancellation
 from .codex_workspace import build_child_environment, configured_codex_model, current_evaluation
 from .event_stream import read_event_stream
 from .execution_monitor import run_execution
-from .swe_driver import CODEX_EFFORT, PlanningStep, codex_effort, run_metered
+from .swe_driver import CODEX_EFFORT, PILOT_SANDBOX_MODE, PlanningStep, codex_effort, run_metered
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +53,9 @@ class CodexCall:
         evaluation = workspace is not None
         phased_role = self.native_role and phase is not None
         is_pilot = self.native_role and role is Role.PILOT
+        sandbox = "workspace-write" if can_write else "read-only"
+        if is_pilot:
+            sandbox = PILOT_SANDBOX_MODE
         test_receipt_recovery = (
             phased_role
             and standard_tools
@@ -82,7 +85,7 @@ class CodexCall:
                 model_source="requested" if model is not None else "configured",
                 stage=None if is_summarizer else ("agent" if role else "intent"),
                 role=role,
-                sandbox="workspace-write" if can_write else "read-only",
+                sandbox=sandbox,
             )
             command.extend(["--output-last-message", str(output), "-"])
             events = CodexEvents(role)

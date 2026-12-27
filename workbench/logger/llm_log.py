@@ -232,7 +232,7 @@ EVENT_LABELS: dict[str, set[str] | frozenset[str]] = {
         "failed",
         "completed",
     },
-    "sandbox": {"workspace-write", "read-only"},
+    "sandbox": {"workspace-write", "read-only", "danger-full-access"},
     "stage": {"intent", "agent"},
     "tool": TOOL_TYPES,
 }

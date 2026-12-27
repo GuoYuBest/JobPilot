@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { clockTime, resultTitle, roleName } from './labels.ts'
+import { clockTime, resultTitle, roleName, sandboxName } from './labels.ts'
 import { mountMonitor } from './monitor-test-page.ts'
 import { id, other, timestamp } from './task-fixtures.ts'
 import { buildTraces, type LogEvent } from './trace.ts'
@@ -17,6 +17,13 @@ const reviewed = event('pilot.review.completed')
 const accepted = event('pilot.codex.started')
 const finished = event('pilot.codex.completed')
 const now = Date.parse(timestamp)
+
+test('完全访问、历史沙箱和未知权限使用可区分的标签', () => {
+  assert.equal(sandboxName('danger-full-access'), '完全访问')
+  assert.equal(sandboxName('workspace-write'), '工作区读写')
+  assert.equal(sandboxName('read-only'), '只读')
+  assert.equal(sandboxName('unrecognized'), '未知')
+})
 
 test('未见阶段记录的历史总控调用不会被标记为整单完成', () => {
   const [trace] = buildTraces([start, event('agent.started', { role: 'pilot' }), finishCall,

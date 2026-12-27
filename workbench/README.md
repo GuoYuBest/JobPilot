@@ -4,7 +4,7 @@
 
 在项目根目录运行 `uv sync --locked` 同步 Python 依赖。按[启动说明](monitor/README.md#启动)构建桌面页面并启动 `uv run --locked python -m workbench.monitor`，浏览器访问 [本机工作台](http://127.0.0.1:8765/)。启动页面不会分派开发任务。
 
-桌面 Codex 用 `Pilot 规划 ` 发起只读规划。旧工作台自动开发与续跑已退役，监测台继续展示历史记录。 [桌面聊天入口](workflow/README.md#在-codex-中使用)
+桌面 Codex 用 `Pilot 规划 ` 发起规划并汇报结果。旧工作台自动开发与续跑已退役，监测台继续展示历史记录。 [桌面聊天入口](workflow/README.md#在-codex-中使用)
 
 | 目录 | 职责 |
 | --- | --- |

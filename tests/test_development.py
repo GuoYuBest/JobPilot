@@ -1,4 +1,4 @@
-"""模拟 Pilot 传输层，核验只读规划与旧记录契约。"""
+"""模拟 Pilot 传输层，核验规划权限与旧记录契约。"""
 
 import io
 import json
@@ -232,7 +232,11 @@ def _read_options(cli: Mock, option: str) -> list[str]:
 
 def _assert_permissions(cli: Mock, modes: list[str]) -> None:
     assert _read_options(cli, "--sandbox") == modes
-    profiles = {"read-only": ":read-only", "workspace-write": ":workspace"}
+    profiles = {
+        "read-only": ":read-only",
+        "workspace-write": ":workspace",
+        "danger-full-access": ":danger-full-access",
+    }
     for call, mode in zip(cli.call_args_list, modes, strict=True):
         overrides = [
             value
@@ -378,7 +382,7 @@ def _project_doc_limits(args: list[str]) -> list[str]:
     ]
 
 
-def test_pilot_uses_only_the_readonly_codex_role(cli: Mock, tmp_path: Path) -> None:
+def test_pilot_uses_full_access_without_execution_authorization(cli: Mock, tmp_path: Path) -> None:
     task_id = "pilot-test-001"
     _set_replies(cli, json.dumps({"task_id": task_id, "action": "stop", "reason": "执行结果未知"}))
     with patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver:
@@ -387,19 +391,24 @@ def test_pilot_uses_only_the_readonly_codex_role(cli: Mock, tmp_path: Path) -> N
     assert (decision.task_id, decision.action) == (task_id, "stop")
     driver.assert_called_once()
     [command] = driver.call_args.args
-    assert ("--sandbox", "read-only") in pairwise(command)
+    _assert_permissions(driver, ["danger-full-access"])
     assert ("--disable", "shell_tool") in pairwise(command)
     assert ("--disable", "multi_agent") in pairwise(command)
     assert ("-c", "mcp_servers={}") in pairwise(command)
     assert "--output-schema" in command
     assert driver.call_args.kwargs["native_role"] is True
     assert driver.call_args.kwargs["standard_tools"] is False
+    assert driver.call_args.kwargs["timeout"] > 0
     assert driver.call_args.kwargs["events"].role is Role.PILOT
     prompt = driver.call_args.kwargs["prompt"].decode()
     markdown = Path(__file__).parents[1] / "workbench/agents/prompts/pilot.md"
     assert markdown.read_text(encoding="utf-8").removesuffix("\n") in prompt
     assert task_id in prompt
     assert not (tmp_path / "tasks.db").exists()
+    events = [json.loads(line) for line in (tmp_path / "llm.jsonl").read_text("utf-8").splitlines()]
+    assert [e.get("sandbox") for e in events if e["event"] == "codex.requested"] == [
+        "danger-full-access"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -466,6 +475,7 @@ def test_pilot_reviews_native_manager_without_dispatching(cli: Mock, tmp_path: P
         decision = review_pilot_manager("模拟目标", dispatch=initial, report=_native_plan())
 
     assert decision.task_id == initial.task_id and decision.action == "finish"
+    _assert_permissions(driver, ["danger-full-access"] * 2)
     assert [call.kwargs["events"].role for call in driver.call_args_list] == [Role.PILOT] * 2
     assert "manager_review" in driver.call_args.kwargs["prompt"].decode()
     events = [json.loads(line) for line in (tmp_path / "llm.jsonl").read_text("utf-8").splitlines()]

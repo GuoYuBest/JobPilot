@@ -64,6 +64,8 @@ def _is_full_reply(body: ToolBody) -> bool:
 
 CODEX_EFFORT = "low"
 CODEX_EFFORT_OPTION = f'model_reasoning_effort="{CODEX_EFFORT}"'
+PILOT_SANDBOX_MODE = "danger-full-access"
+PILOT_PERMISSION_PROFILE = ":danger-full-access"
 
 
 def codex_effort(native_role: bool) -> str:
@@ -79,10 +81,12 @@ _READ_WINDOW_SECONDS = 0.040
 _WARM_TOOL_FLAGS = ("--disable", "shell_tool")
 _TURN_START_REQUEST = 3
 _RECOVERY_TURN_REQUEST = 6
+_PILOT_CONFIG_REQUEST = 7
 
 _PROFILES = {
     "read-only": (":read-only", "readOnly"),
     "workspace-write": (":workspace", "workspaceWrite"),
+    PILOT_SANDBOX_MODE: (PILOT_PERMISSION_PROFILE, "dangerFullAccess"),
 }
 _FIELDS = {
     "inputTokens": "input_tokens",
@@ -209,6 +213,9 @@ class _Session:
         if evaluation and not self.model:
             raise ValueError("评测必须指定模型")
         self.profile, self.sandbox = _PROFILES[options["--sandbox"]]
+        is_pilot = native_role and events.role is Role.PILOT
+        if (self.profile == PILOT_PERMISSION_PROFILE) != is_pilot or (is_pilot and standard_tools):
+            raise ValueError("完全访问的会话仅限不带执行工具的 Pilot")
         if Path(options["--cd"]) != cwd or f'default_permissions="{self.profile}"' not in self.args:
             raise ValueError("评测副本或权限不一致")
         self.can_write = self.profile == ":workspace"
@@ -462,7 +469,24 @@ class _Session:
         ):
             raise ValueError("评测协议请求或应答异常")
         result = message["result"]
-        if self.pending_id == 1:
+        if self.pending_id == 1 and self.profile == PILOT_PERMISSION_PROFILE:
+            self.pending = _encode(method="initialized") + _encode(
+                id=_PILOT_CONFIG_REQUEST,
+                method="config/read",
+                params={"cwd": str(self.cwd), "includeLayers": False},
+            )
+            self.pending_id = _PILOT_CONFIG_REQUEST
+            return
+        if self.pending_id in (1, _PILOT_CONFIG_REQUEST):
+            initialized = _encode(method="initialized") if self.pending_id == 1 else b""
+            if self.pending_id == _PILOT_CONFIG_REQUEST:
+                config = result.get("config")
+                servers = config.get("mcp_servers", {}) if isinstance(config, dict) else None
+                if not isinstance(servers, dict) or any(
+                    not isinstance(server, dict) or server.get("enabled") is not False
+                    for server in servers.values()
+                ):
+                    raise ValueError("无法核实 Pilot 已停用所有 MCP 服务")
             options: _Object = {}
             method = "thread/start"
             if self.parent_id:
@@ -491,7 +515,7 @@ class _Session:
                 method = "thread/resume"
             elif method != "thread/resume":
                 options["ephemeral"] = not self.is_parent
-            self.pending = _encode(method="initialized") + _encode(
+            self.pending = initialized + _encode(
                 id=2,
                 method=method,
                 params={
@@ -1459,6 +1483,36 @@ def prepare_fork(session: _Session, warning_seconds: int, timeout: int | None) -
     session.parent_id, session.history_path = source.thread_id, source.history
 
 
+def _pilot_mcp_overrides(
+    args: list[str], cwd: Path, env: dict[str, str], timeout: int | None
+) -> list[str]:
+    try:
+        result = subprocess.run(
+            [args[0], *args[3:], "mcp", "list", "--json"],
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=True,
+        )
+        servers = json.loads(result.stdout)
+        if not isinstance(servers, list):
+            raise ValueError
+        overrides: list[str] = []
+        for server in servers:
+            if not isinstance(server, dict) or not isinstance(server.get("enabled"), bool):
+                raise ValueError
+            name = server.get("name")
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise ValueError
+            overrides.extend(("-c", f"mcp_servers.{name}.enabled=false"))
+        return overrides
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ValueError("无法核实 Pilot 的 MCP 服务配置") from None
+
+
 def run_metered(
     command: list[str],
     *,
@@ -1496,6 +1550,8 @@ def run_metered(
             evaluation_effort=evaluation_effort,
             native_role=native_role,
         )
+        if session.profile == PILOT_PERMISSION_PROFILE:
+            session.args.extend(_pilot_mcp_overrides(session.args, cwd, env, timeout))
         plans = _PLANS.get() if evaluation else None
         source = _SOURCE.get() if evaluation and events.role is not None else None
         if source is not None:

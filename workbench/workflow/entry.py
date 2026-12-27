@@ -90,7 +90,7 @@ def _get_service() -> _DevelopmentService:
 
 
 def run_pilot(text: str, *, task_id: str) -> PilotDecision:
-    """显式请求 Pilot 给出只读决策建议，宿主不执行建议中的动作。"""
+    """显式请求 Pilot 给出决策建议，宿主不执行建议中的动作。"""
     return _invoke_pilot(text, task_id=task_id)
 
 
@@ -217,12 +217,12 @@ def _invoke_pilot(
         use_gemma_material(False),
     ):
         if is_review:
-            log_event("request.resumed", "Pilot 只读规划复核", authorized=False, role=Role.PILOT)
+            log_event("request.resumed", "Pilot 规划复核", authorized=False, role=Role.PILOT)
             manager_status = manager.status if manager else manager_outcome or "unconfirmed"
             log_pilot_stage(f"pilot.manager.{manager_status}")
             log_pilot_stage("pilot.review.started")
         else:
-            log_event("request.started", "Pilot 只读请求开始", authorized=False, role=Role.PILOT)
+            log_event("request.started", "Pilot 规划请求开始", authorized=False, role=Role.PILOT)
             if planning_request_id is not None:
                 log_pilot_stage("pilot.plan.requested")
         status = "error"
@@ -279,7 +279,7 @@ def _invoke_pilot(
                 log_pilot_stage(f"{stage}.{stage_result}")
             log_event(
                 "request.finished",
-                "Pilot 只读请求结束",
+                "Pilot 规划请求结束",
                 status=status,
                 elapsed_ms=round((perf_counter() - started) * 1000, 2),
             )
