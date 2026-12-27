@@ -45,7 +45,7 @@
 
 宿主通过 [`run_pilot(text, task_id=...)`](../workflow/entry.py) 单独调用 Pilot。输入是本轮目标和已核实的阶段材料，返回包含 `task_id`、`action`、`reason` 的[决策建议](pilot.py)。调用沿用角色的 LangChain 提示模板、Codex 适配器和只读权限，以及适配器对 Pydantic 输出契约的现有校验。编号用于核对回执归属。结果未知、工具失败或执行中断应建议暂停并保留现有证据。
 
-Pilot 暂处于单角色阶段。宿主调用可返回建议，暂不执行建议或接收旧流程的自动回执。角色管理会列出 Pilot，普通意图路由、原任务恢复和独立评测仍使用原有角色范围。
+单独调用 Pilot 只返回建议。另有一条由桌面宿主持有的[原生项目经理规划流程](../../.codex/agents/README.md)。Pilot 决定是否规划，桌面宿主按名启动原生子 Agent，收到回执后使用 [`review_pilot_manager`](../workflow/entry.py) 校验编号并提交 Pilot 复核。该流程止于规划，普通意图路由、原任务恢复和独立评测沿用原有角色范围。
 
 ## 离线调用
 

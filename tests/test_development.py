@@ -75,9 +75,11 @@ from workbench.workflow.delivery import DeliveryReceipt, delivery_gap
 from workbench.workflow.entry import (
     ChatRequest,
     DevelopmentTask,
+    begin_pilot_planning,
     get_development_task,
     list_development_task_ids,
     resume_development,
+    review_pilot_manager,
     run_development,
     run_pilot,
 )
@@ -484,6 +486,86 @@ def test_pilot_rejects_empty_input_before_codex(cli: Mock) -> None:
     with pytest.raises(ValueError):
         run_pilot("  ", task_id="pilot-test-001")
     cli.assert_not_called()
+
+
+_NATIVE_PLAN_ID = "a" * 32
+
+
+def _native_plan(task_id: str = _NATIVE_PLAN_ID) -> str:
+    return json.dumps(
+        {
+            "task_id": task_id,
+            "status": "ready",
+            "summary": "模拟规划",
+            "steps": ["核对影响范围"],
+            "acceptance": ["说明受影响入口"],
+        }
+    )
+
+
+def _pilot_answer(action: str) -> str:
+    return json.dumps({"task_id": _NATIVE_PLAN_ID, "action": action, "reason": "模拟"})
+
+
+def test_pilot_reviews_native_manager_without_dispatching(cli: Mock, tmp_path: Path) -> None:
+    _set_replies(
+        cli,
+        _pilot_answer("plan"),
+        _pilot_answer("finish"),
+    )
+    with patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver:
+        initial = begin_pilot_planning("模拟目标", task_id=_NATIVE_PLAN_ID)
+        decision = review_pilot_manager("模拟目标", dispatch=initial, report=_native_plan())
+
+    assert decision.task_id == initial.task_id and decision.action == "finish"
+    assert [call.kwargs["events"].role for call in driver.call_args_list] == [Role.PILOT] * 2
+    assert "manager_review" in driver.call_args.kwargs["prompt"].decode()
+    events = [json.loads(line) for line in (tmp_path / "llm.jsonl").read_text("utf-8").splitlines()]
+    flow_events = [e for e in events if e.get("event") in ("request.started", "request.resumed")]
+    assert [(e["event"], e["request_id"]) for e in flow_events] == [
+        ("request.started", _NATIVE_PLAN_ID),
+        ("request.resumed", _NATIVE_PLAN_ID),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("action", "report"),
+    [
+        ("stop", _native_plan()),
+        ("plan", _native_plan("other-task")),
+        ("plan", "{}"),
+        ("plan", json.dumps({**json.loads(_native_plan()), "steps": []})),
+        ("plan", json.dumps({**json.loads(_native_plan()), "summary": "第一行\n第二行"})),
+    ],
+)
+def test_pilot_does_not_review_unmatched_or_invalid_handoff(
+    cli: Mock, action: str, report: str
+) -> None:
+    _set_replies(cli, _pilot_answer(action))
+    with patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver:
+        initial = begin_pilot_planning("模拟目标", task_id=_NATIVE_PLAN_ID)
+        with pytest.raises(ValueError):
+            review_pilot_manager("模拟目标", dispatch=initial, report=report)
+    driver.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("report", "final_action"),
+    [(None, "finish"), (_native_plan(), "develop")],
+)
+def test_pilot_manager_review_rejects_out_of_stage_actions(
+    cli: Mock, report: str | None, final_action: str
+) -> None:
+    _set_replies(
+        cli,
+        _pilot_answer("plan"),
+        _pilot_answer(final_action),
+    )
+    with patch("workbench.models.codex_process.run_metered", side_effect=cli) as driver:
+        initial = begin_pilot_planning("模拟目标", task_id=_NATIVE_PLAN_ID)
+        with pytest.raises(ValueError, match="与当前阶段不符"):
+            review_pilot_manager("模拟目标", dispatch=initial, report=report)
+    assert driver.call_count == 2
 
 
 @pytest.fixture

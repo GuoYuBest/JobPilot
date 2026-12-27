@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import sqlite3
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -22,6 +23,7 @@ from backend.config import (
 )
 from workbench.agents import ROLE_REGISTRY, Role
 from workbench.agents.pilot import PilotDecision, PilotTaskId
+from workbench.agents.pilot_manager import PilotManagerReport
 from workbench.agents.role_agents import get_agent, invoke_role
 from workbench.capture.session import CaptureSession, capture_request
 from workbench.context.context_session import (
@@ -95,6 +97,7 @@ from .task_store import (
 from .workspace_write import workspace_write
 
 __all__ = [
+    "begin_pilot_planning",
     "ChatRequest",
     "DevelopmentTask",
     "TaskDecision",
@@ -102,12 +105,14 @@ __all__ = [
     "get_development_task",
     "list_development_task_ids",
     "resume_development",
+    "review_pilot_manager",
     "run_development",
     "run_pilot",
 ]
 
 _lock = Lock()
 _PILOT_TASK_ID = TypeAdapter(PilotTaskId)
+_PILOT_PLANNING_ID = re.compile(r"[0-9a-f]{32}")
 
 
 class _DevelopmentService:
@@ -310,6 +315,61 @@ def run_development(
 
 def run_pilot(text: str, *, task_id: str) -> PilotDecision:
     """显式请求 Pilot 给出只读决策建议，宿主不执行建议中的动作。"""
+    return _invoke_pilot(text, task_id=task_id)
+
+
+def begin_pilot_planning(text: str, *, task_id: str) -> PilotDecision:
+    """以宿主新建的 UUID 同时关联原生规划任务和两次 Pilot 调用。"""
+    if not isinstance(task_id, str) or not _PILOT_PLANNING_ID.fullmatch(task_id):
+        raise ValueError("原生规划需使用宿主新建的 UUID 编号")
+    return _invoke_pilot(text, task_id=task_id, planning_request_id=task_id)
+
+
+def review_pilot_manager(
+    text: str, *, dispatch: PilotDecision, report: str | None
+) -> PilotDecision:
+    """在桌面宿主核对原生子线程后，请 Pilot 评阅同一任务的规划回执。"""
+    if (
+        not isinstance(dispatch, PilotDecision)
+        or dispatch.action != "plan"
+        or not _PILOT_PLANNING_ID.fullmatch(dispatch.task_id)
+    ):
+        raise ValueError("须提供本轮 Pilot 的规划决定")
+    if report is None:
+        manager = None
+    else:
+        if not isinstance(report, str) or len(report) > 16_384:
+            raise ValueError("项目经理规划回执格式无效")
+        try:
+            manager = parse_role_output(PilotManagerReport, report)
+        except ValidationError:
+            raise ValueError("项目经理规划回执格式无效") from None
+        if manager.task_id != dispatch.task_id:
+            raise ValueError("项目经理规划回执的任务编号不一致")
+
+    allowed = {"stop"}
+    if manager is not None:
+        if manager.status in ("ready", "clarify"):
+            allowed.add("clarify")
+        if manager.status == "ready":
+            allowed.add("finish")
+    return _invoke_pilot(
+        text,
+        task_id=dispatch.task_id,
+        planning_request_id=dispatch.task_id,
+        manager_material=manager.model_dump(mode="json") if manager else {"status": "unavailable"},
+        allowed_actions=frozenset(allowed),
+    )
+
+
+def _invoke_pilot(
+    text: str,
+    *,
+    task_id: str,
+    planning_request_id: str | None = None,
+    manager_material: dict[str, object] | None = None,
+    allowed_actions: frozenset[str] | None = None,
+) -> PilotDecision:
     if not isinstance(text, str) or not 1 <= len(text) <= 16_384 or not text.strip():
         raise ValueError("Pilot 输入须为 1 至 16384 字符的非空文本")
     try:
@@ -329,11 +389,14 @@ def run_pilot(text: str, *, task_id: str) -> PilotDecision:
     started = perf_counter()
     with (
         use_development_snapshot(snapshot),
-        request_context() as request_id,
+        request_context(planning_request_id) as request_id,
         tracing_context(enabled=False),
         use_gemma_material(False),
     ):
-        log_event("request.started", "Pilot 只读请求开始", authorized=False, role=Role.PILOT)
+        if manager_material is None:
+            log_event("request.started", "Pilot 只读请求开始", authorized=False, role=Role.PILOT)
+        else:
+            log_event("request.resumed", "Pilot 只读规划复核", authorized=False, role=Role.PILOT)
         status = "error"
         try:
             if not is_request_tracked(request_id):
@@ -343,11 +406,14 @@ def run_pilot(text: str, *, task_id: str) -> PilotDecision:
                 agent_call_context(request_id, Role.PILOT),
             ):
                 pilot = get_agent(Role.PILOT, _get_service().models[Role.PILOT])
+                material: dict[str, object] = {"task_id": task_id}
+                if manager_material is not None:
+                    material["manager_review"] = manager_material
                 reply = invoke_role(
                     pilot,
                     text=text,
                     history=(),
-                    material={"task_id": task_id},
+                    material=material,
                     context=ProjectContext(workbench=True),
                     request_id=request_id,
                     phase=None,
@@ -363,6 +429,8 @@ def run_pilot(text: str, *, task_id: str) -> PilotDecision:
                 raise ValueError("Pilot 决策回执格式无效") from None
             if decision.task_id != task_id:
                 raise ValueError("Pilot 决策回执的任务编号不一致")
+            if allowed_actions is not None and decision.action not in allowed_actions:
+                raise ValueError("Pilot 的规划复核动作与当前阶段不符")
             status = "completed"
             return decision
         finally:
