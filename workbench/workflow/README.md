@@ -50,20 +50,34 @@
 
 ### 可信桌面验收编排
 
-使用工作台原生开发时，原宿主签收开发 `ready` 后启动一次：
+使用工作台原生开发时，原宿主签收开发 `ready` 后，可在同一个宿主进程启动测试角色、收集固定检查结果并签收原回执：
 
 ```powershell
-uv run --locked python -X utf8 -m workbench.workflow.pilot_quality_bridge
+uv run --locked python -X utf8 -m workbench.workflow.pilot_quality_bridge --native-tester
 ```
 
 该进程由原桌面宿主独占标准输入输出。每条消息是以换行结束的一个 JSON 对象。首条输入包括原 `developer_run`、按批准顺序列出的 `checks`（每项含 `check_id`、`operation`、`targets`），以及宿主已核实的 `authorized`、`tester_available`、`developer_available` 三项布尔凭据。
+
+`--native-tester` 下，宿主核实真实测试角色后才激活信箱。临时 App Server 退出后，编排关闭检查会话，使用同一测试调用的原始回执和逐项结果签收，并从任务库读回状态。宿主收到 `verify_defect` 或 `launch_repair` 时仍按下述协议处理。独测结果未知时回查原调用和工作区占用。
+
+省略该选项时，使用由外部桌面宿主启动测试 Agent 的标准输入输出协议：
 
 1. 收到 `launch_tester` 或 `launch_repair`，用桌面原生角色入口按名启动对应角色。把编排给出的当次 `run` 和测试信箱名，或缺陷和允许写入路径，随已批准任务材料一同传给角色。
 2. 核实原生角色和调用后发送 `{"event":"started","call_id":"<当次调用>","origin_verified":true}`。编排签收阶段，测试时激活信箱，然后回 `started_ack`。核实同一角色的原始回执和进程退出后发送 `{"event":"returned","call_id":"<当次调用>","origin_verified":true,"execution_stopped":true,"report":"<原始回执>"}`。
 3. 收到 `verify_defect` 时，只核实已失败的检查是否指向原授权内、当前候选上的真实代码缺陷。回复 `{"event":"diagnosis","call_id":"<失败独测调用>","defect":{"check_id":"<失败检查>","path":"<仓库相对路径>","summary":"<脱敏单行诊断>"}}`，证据不足时回复 `defect:null`。确认缺陷后，编排自行向总控请求决定，获准才发出下一轮 `launch_repair`。
 4. 收到 `finished` 后读取状态。独测通过时继续只读审查。总控停止、额度耗尽或证据不足时在原编号报告。连接中断或角色结果未知时只回查当前状态，已认领的原生调用不能重发。
 
-Python 宿主可用 [`run_pilot_quality_loop`](pilot_quality.py) 提供相同的原生句柄回调。协议不执行 Shell 或派发具名 Agent，桌面宿主继续核实真实角色与进程。该入口处理当前候选，历史无清单的失败回执仍供查询。
+Python 宿主可用 [`run_pilot_quality_loop`](pilot_quality.py) 提供相同的原生句柄回调。选用 `--native-tester` 时复用现有固定检查会话、Pydantic 回执校验和任务库签收，LangChain 的模型回调无法核实 Codex 子线程身份和进程退出。该入口处理当前候选，历史无清单的失败回执仍供查询。
+
+### 原生角色运行与计量
+
+原聊天的可信宿主可用 [`run_pilot_native_role`](pilot_native_run.py) 启动一个临时 App Server 并观测同号的单个角色。`stage="manager"` 传入首次规划的 `dispatch`。`stage="developer"` 或 `stage="tester"` 传入已经认领的 `run`。宿主核实用户授权后传 `authorized=True`，并在 `message` 中提供本轮任务材料。开发路径和测试候选标识取自原认领。每次认领只派发一次，结果不明时回查原记录。
+
+项目经理使用只读配置并禁用 Shell。开发和独测的临时运行入口默认限于工作区，显式传入 `permission_profile=":danger-full-access"` 需要本轮完全访问授权。协调进程继承同一个权限配置。`--native-tester` 使用默认工作区权限。可信宿主须有角色的实时事件来源才能记录原生指标。复用 Codex CLI 的 MCP 禁用参数，在 App Server 回读核实 MCP 状态、实际权限和沙箱类型。
+
+该调用在实际子线程和角色校验后同步执行一次 `on_started`。宿主在回调中记录实际启动，测试阶段随后激活信箱。成功返回子角色原始回执文本，此时已观察到子轮结束且 App Server 正常退出。宿主仍需核对回执、子进程退出和后续验收再独立签收。`PilotNativeRunError` 表示现场或结果仍需核实，保留原认领和工作区占用。
+
+入口复用 Codex CLI 环境、`EventLines` 有界 JSONL、`TurnMeter` 累计去重和 `ToolReading` 固定工具分类。校验角色时仅从同一临时进程读取当前子线程元数据。未使用聊天存档或轮次历史。LangChain 回调看不到原生子线程的身份、工具和实际用量通知。日志只保留[白名单计量](../logger/README.md)，独测信箱中的实际检查只用于既有验收证据。
 
 ### 原生独测检查会话
 
@@ -71,6 +85,7 @@ Python 宿主可用 [`run_pilot_quality_loop`](pilot_quality.py) 提供相同的
 
 ```python
 from workbench.workflow.entry import claim_pilot_tester, record_pilot_tester_stage
+from workbench.workflow.pilot_native_run import run_pilot_native_role
 from workbench.workflow.pilot_test_checks import PilotApprovedCheck, open_pilot_test_checks
 
 checks = (
@@ -84,10 +99,21 @@ test_run = claim_pilot_tester(
     role_available=True,
 )
 with open_pilot_test_checks(test_run, checks) as session:
-    # 宿主通过原生协作入口启动并核实测试角色，提供 test_run 和 session.name。
-    record_pilot_tester_stage(run=test_run, status="started")
-    session.activate()
-    # 宿主从原生句柄取得原始回执，并核实测试角色及其子进程已退出。
+
+    def on_started() -> None:
+        record_pilot_tester_stage(run=test_run, status="started")
+        session.activate()
+
+    report = run_pilot_native_role(
+        test_run.task_id,
+        stage="tester",
+        run=test_run,
+        authorized=True,
+        message=f"检查会话 {session.name}。按批准的检查 ID 各执行一次并回报实际结果。",
+        on_started=on_started,
+        timeout_seconds=600,
+    )
+# 由宿主核对原始回执状态 status、所有检查结果及进程退出证据后签收。
 record_pilot_tester_stage(
     run=test_run,
     status=status,

@@ -1,15 +1,18 @@
 """可信桌面宿主通过标准输入输出驱动原生验收及同号返修。"""
 
+import argparse
 import json
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Annotated, Literal, TextIO
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from workbench.monitor.backend.json_body import parse_unique_json
 
+from .intent.task_state import UnconfirmedResultError
 from .pilot_developer import PilotDeveloperRun
+from .pilot_native_run import PilotNativeRunError, run_pilot_native_role
 from .pilot_quality import PilotDefect, pilot_quality_repair_paths, run_pilot_quality_loop
 from .pilot_submissions import require_pilot_host
 from .pilot_test_checks import PilotApprovedCheck
@@ -109,7 +112,21 @@ class _Host:
         )
 
 
-def serve_pilot_quality(source: TextIO, target: TextIO) -> None:
+def _run_native_tester(run: PilotTesterRun, mailbox: str, on_started: Callable[[], None]) -> str:
+    try:
+        return run_pilot_native_role(
+            run.task_id,
+            stage="tester",
+            run=run,
+            authorized=True,
+            message=f"本次获批准的独测检查会话名是 {mailbox}。按角色规则执行绑定的检查。",
+            on_started=on_started,
+        )
+    except PilotNativeRunError:
+        raise UnconfirmedResultError("原生测试调用结果待核实") from None
+
+
+def serve_pilot_quality(source: TextIO, target: TextIO, *, native_tester: bool = False) -> None:
     """连接限定于原桌面宿主，角色报告和工具输出不写协议日志。"""
     require_pilot_host()
     host = _Host(source, target)
@@ -122,7 +139,7 @@ def serve_pilot_quality(source: TextIO, target: TextIO) -> None:
         authorized=request.authorized,
         tester_available=request.tester_available,
         developer_available=request.developer_available,
-        run_tester=host.test,
+        run_tester=_run_native_tester if native_tester else host.test,
         run_repair=host.repair,
         diagnose_failure=host.diagnose,
     )
@@ -134,9 +151,12 @@ def serve_pilot_quality(source: TextIO, target: TextIO) -> None:
     )
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--native-tester", action="store_true", help="由当前宿主直接运行独测")
+    args = parser.parse_args(argv)
     try:
-        serve_pilot_quality(sys.stdin, sys.stdout)
+        serve_pilot_quality(sys.stdin, sys.stdout, native_tester=args.native_tester)
     except Exception:
         # 未知状态由原宿主查证。保留 DB 中已签收的阶段，不输出诊断输入或回执。
         print("Pilot 验收编排停止，请按原任务查询当前状态", file=sys.stderr)
