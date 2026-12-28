@@ -1,4 +1,4 @@
-import { Activity, Bot, ClipboardCheck, ListFilter, Terminal } from 'lucide-react'
+import { Activity, Bot, ClipboardCheck, Terminal } from 'lucide-react'
 import { clockTime, roleName } from './labels'
 import { pilotRoundEvents } from './pilot-progress'
 import type { PilotProgress } from './pilot-progress'
@@ -67,10 +67,9 @@ function roleEvidence(progress: PilotProgress, stage: StageKey): DetailRow[] {
   ]
 }
 
-export function PilotRoleDetails({ progress, stage, seeLogs }: {
+export function PilotRoleDetails({ progress, stage }: {
   progress: PilotProgress
   stage: StageKey
-  seeLogs: () => void
 }) {
   const { name, topic, icon: Icon, kind } = roleDetails[stage]
   const current = progress.stages.find(item => item.key === stage)
@@ -92,9 +91,6 @@ export function PilotRoleDetails({ progress, stage, seeLogs }: {
           </div>
         ))}
       </dl>
-      <button type="button" className="outline row" onClick={seeLogs}>
-        <ListFilter size={15} aria-hidden="true" />查看此节点日志
-      </button>
     </div>
   )
 }

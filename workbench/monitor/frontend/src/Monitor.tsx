@@ -236,8 +236,7 @@ function RequestView({ trace, traces, workflow, task, connected, pin, notices, t
                   nodeTab.current?.focus({ preventScroll: true })
                 }} />
             : pilotDetail
-            ? <PilotRoleDetails progress={pilot} stage={shownStage}
-                seeLogs={() => showLogs({ ...allLogs, query: `pilot.${shownStage}.` })} />
+            ? <PilotRoleDetails progress={pilot} stage={shownStage} />
             : selected
               ? <Details workflow={workflow} task={task} trace={view} step={selected} select={showStep}
                   openPlan={openPlan} seeLogs={() => showLogs({ ...allLogs, scope: selected.id })} />
