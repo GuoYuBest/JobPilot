@@ -4,7 +4,7 @@
 
 ## 角色注册
 
-`ROLE_REGISTRY` 只注册 Pilot。原生项目经理和开发 Agent 由[项目 Codex 配置](../../.codex/config.toml)按名加载。测试 Agent 由可信宿主使用下述固定启动参数注册。「Agent 管理」展示角色公开信息。旧角色编号与能力标识用于核对历史记录。
+`ROLE_REGISTRY` 只注册 Pilot。原生项目经理、开发和测试 Agent 由[项目 Codex 配置](../../.codex/config.toml)按名加载。「Agent 管理」展示角色公开信息。宿主实际可用的角色以当前会话的启动验证为准。旧角色编号与能力标识用于核对历史记录。
 
 ## 主 Agent
 
@@ -37,7 +37,7 @@
 
 ## 测试 Agent
 
-可信宿主启动支持原生协作的会话时，将 [`pilot_tester_role_args()`](pilot_tester.py) 返回的固定参数项直接传入宿主参数列表。函数从 [pilot-tester.toml](pilot-tester.toml) 读取公开描述，并以其绝对路径设置 `agents.pilot_tester.config_file`。宿主需实际核对带这两个 `-c` 参数的会话能按名选择 `pilot_tester`。既有默认桌面会话没有这项注册。角色配置继承实际会话沙箱，测试职责要求只读被测源码。
+项目 Codex 配置从 [pilot-tester.toml](pilot-tester.toml) 加载测试角色。需要显式传入启动参数的可信宿主可沿用 [`pilot_tester_role_args()`](pilot_tester.py) 读取同一角色定义。宿主必须实际核对当前会话能够按名启动 `pilot_tester` 和 `pilot_developer`。若既有会话无法识别角色，先核对加载了本项目配置的会话，保留原任务状态。角色配置继承实际会话沙箱，测试职责要求只读被测源码。
 
 原生开发完成后，按[可信桌面验收编排](../workflow/README.md#可信桌面验收编排)连贯执行首次独测、总控复核和同号返修。以下阶段接口供独立核对和故障排查。
 

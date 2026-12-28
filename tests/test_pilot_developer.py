@@ -14,7 +14,11 @@ import pytest
 
 from backend.config import DevelopmentLogSettings, DevelopmentSettings
 from workbench.agents.pilot import PilotDecision
-from workbench.agents.pilot_tester import PilotTestResult, pilot_tester_role_args
+from workbench.agents.pilot_tester import (
+    PilotTestResult,
+    pilot_tester_description,
+    pilot_tester_role_args,
+)
 from workbench.logger import shutdown_llm_logging
 from workbench.workflow.entry import (
     PilotDeveloperRun,
@@ -232,6 +236,21 @@ def test_native_tester_uses_fixed_role_overrides() -> None:
     source = tomllib.loads(configured_file.read_text("utf-8"))
     assert description_data == {"agents": {"pilot_tester": {"description": source["description"]}}}
     assert not any(source["features"].values())
+
+
+def test_project_codex_registers_both_execution_roles() -> None:
+    root = Path(__file__).resolve().parents[1]
+    project_config = root / ".codex/config.toml"
+    roles = tomllib.loads(project_config.read_text("utf-8"))["agents"]
+    for role, filename in (
+        ("pilot_developer", "pilot-developer.toml"),
+        ("pilot_tester", "pilot-tester.toml"),
+    ):
+        agent = roles[role]
+        definition = (project_config.parent / agent["config_file"]).resolve()
+        assert definition == root / "workbench/agents" / filename
+        assert tomllib.loads(definition.read_text("utf-8"))["developer_instructions"].strip()
+    assert roles["pilot_tester"]["description"] == pilot_tester_description()
 
 
 def test_developer_claim_refuses_missing_and_unmatched_review(

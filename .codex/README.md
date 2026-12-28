@@ -2,7 +2,7 @@
 
 仅服务于本机 `D:\JobPilot` 的直接开发。仅在用户明确要方案、阶段计划、优化做法或修复后的下一步建议时加入自动检查。其他情况仍遵循[先核实项目现状再建议的规则](../.agents/rules/03-requirements.md)。系统托管命令在所有项目都会启动，工作台子进程和其他目录在解析输入前退出。
 
-[项目级 Codex 配置](config.toml)注册 [Pilot 项目经理](../workbench/agents/README.md#pilot-项目经理)，角色定义和回执契约由工作台 Agent 目录维护。
+[项目级 Codex 配置](config.toml)注册 [Pilot 项目经理](../workbench/agents/README.md#pilot-项目经理)、开发 Agent 和测试 Agent。角色定义和回执契约由工作台 Agent 目录维护。工作台正式认领前，原桌面宿主须核实当前会话已经加载项目配置，并能按角色名启动。
 
 ## 触发和验证
 

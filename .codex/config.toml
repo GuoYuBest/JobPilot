@@ -5,3 +5,7 @@ config_file = "../workbench/agents/pilot-manager.toml"
 [agents.pilot_developer]
 description = "JobPilot 开发 Agent，执行已复核且获授权的计划，修改代码、自检并回传证据。"
 config_file = "../workbench/agents/pilot-developer.toml"
+
+[agents.pilot_tester]
+description = "在原任务编号下对指定候选版本独立执行宿主批准的检查并回传结果。"
+config_file = "../workbench/agents/pilot-tester.toml"
