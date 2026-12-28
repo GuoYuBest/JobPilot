@@ -69,12 +69,9 @@ export function CopyId({ id, label = '请求 ID' }: { id: string; label?: string
 }
 
 export function RequestOverview({ trace }: { trace: Trace }) {
+  if (trace.pilot && trace.toolCount === 0) return null
   return (
     <dl className="request-facts" aria-label="请求概览">
-      <div>
-        <dt>{trace.originalSummary ? '请求摘要' : '日志摘要'}</dt>
-        <dd>{trace.originalSummary ?? trace.requestSummary ?? '未记录'}</dd>
-      </div>
       {!trace.pilot && <>
         <div>
           <dt>意图</dt>

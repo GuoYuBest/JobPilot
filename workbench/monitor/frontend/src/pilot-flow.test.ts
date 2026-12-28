@@ -204,6 +204,9 @@ test('真实独测节点展示原请求回传、右栏详情及阶段日志', as
     item.attributes.get('aria-label')?.startsWith('测试 Agent ·'))
   await pushEvents([start, dispatched, ready, reviewed, developerClaimed, developerStarted, developerReady])
   assert.equal(node(), undefined)
+  const top = page.one('main').all('div').find(item => item.attributes.get('class') === 'dock-request-top')!
+  assert.equal(top.all('dl').some(item => item.attributes.get('aria-label') === '请求概览'), false)
+  assert.doesNotMatch(top.textContent, /日志摘要/)
   await pushEvents([testerClaimed, testerStarted, testerPassed], true)
   assert.match(node()!.textContent, /独测已通过，待只读审查/)
   assert.match(page.one('aside').textContent, /请求历史 1/)
@@ -260,7 +263,9 @@ test('请求历史按卡片显示有据的统计，详情保留复制、布局�
   const main = page.one('main')
   const top = main.all('div').find(node => node.attributes.get('class') === 'dock-request-top')!
   assert.equal(top.all('h1').length, 0)
-  assert.ok(top.all('dl').some(node => node.attributes.get('aria-label') === '请求概览'))
+  const overview = top.all('dl').find(node => node.attributes.get('aria-label') === '请求概览')!
+  assert.deepEqual(overview.all('dt').map(node => node.textContent), ['工具'])
+  assert.doesNotMatch(top.textContent, /日志摘要|请求摘要|检查请求统计/)
   assert.ok(top.all('div').every(node => !node.attributes.get('class')?.includes('dock-summary-line')))
   const detailBar = main.all('div').find(node => node.attributes.get('class') === 'panel-bar dock-detail-bar')!
   const removeItem = t.mock.fn()
@@ -296,6 +301,19 @@ test('请求历史按卡片显示有据的统计，详情保留复制、布局�
   await fire(card(summaries[old]))
   assert.equal(copy()?.attributes.get('title'), old)
   assert.match(page.one('main').textContent, /当前日志窗口没有此任务的事件/)
+  assert.match(page.one('main').textContent, /请求摘要\s*旧任务/)
+})
+
+test('非 Pilot 请求的摘要只在请求节点详情显示，顶部保留意图和角色信息', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json([]))
+  const { page, pushEvents } = await mountMonitor(t, id)
+  await pushEvents([event('request.started', { request_summary: '查看已记录的摘要' })])
+  const top = page.one('main').all('div').find(item => item.attributes.get('class') === 'dock-request-top')!
+  const overview = top.all('dl').find(item => item.attributes.get('aria-label') === '请求概览')!
+  assert.deepEqual(overview.all('dt').map(item => item.textContent), ['意图', '候选角色', '实际调用'])
+  assert.doesNotMatch(top.textContent, /日志摘要|查看已记录的摘要/)
+  const details = page.one('main').all('section').find(item => item.attributes.get('class') === 'panel details')!
+  assert.match(details.textContent, /日志摘要\s*查看已记录的摘要/)
 })
 
 test('同号原生角色计量保留真实零、累计一次并标记历史缺测', () => {
