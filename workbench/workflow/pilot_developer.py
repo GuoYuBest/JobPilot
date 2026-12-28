@@ -299,6 +299,7 @@ def record_pilot_developer_stage(
     commit_id: str | None = None,
 ) -> None:
     """只由原宿主按已核实的子角色状态、独立验收和交付记录推进。"""
+    from .pilot_repair import sign_pilot_repair_candidate
     from .pilot_review import verify_review_before_delivery
     from .pilot_tester import verify_tester_before_developer_transition
 
@@ -347,6 +348,11 @@ def record_pilot_developer_stage(
         ).fetchone()
         if writer != (run.task_id,):
             raise TaskConflictError("无法核实开发 Agent 的工作区占用")
+        final_paths = None
+        if status == "ready" and parsed is not None:
+            final_paths = sign_pilot_repair_candidate(db, run, stored[2], allowed_paths, changed)
+            if final_paths is None:
+                final_paths = parsed.changed_paths
         if commit_id is not None:
             verified_paths = _verify_delivery_commit(stored[2], commit_id)
             reported = _checked_paths(_PATHS.validate_json(stored[3], strict=True))
@@ -362,9 +368,7 @@ def record_pilot_developer_stage(
             (
                 status,
                 commit_id,
-                _PATHS.dump_json(parsed.changed_paths).decode()
-                if status == "ready" and parsed is not None
-                else None,
+                _PATHS.dump_json(final_paths).decode() if final_paths is not None else None,
                 run.task_id,
             ),
         )

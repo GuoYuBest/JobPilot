@@ -162,7 +162,39 @@ def _check_file(root: Path, name: str) -> None:
         raise ValueError("测试候选只接受普通文件")
 
 
-def _candidate_tree(baseline: str, reported: str) -> str:
+def _candidate_tree(
+    db: sqlite3.Connection,
+    task_id: PilotRunId,
+    call_id: PilotRunId,
+    baseline: str,
+    reported: str,
+) -> str:
+    """按被核对的开发调用选择候选规则，包括作为下一轮返修起点时。"""
+    from .pilot_repair import _has_repairs
+
+    repair = None
+    if _has_repairs(db):
+        repair = db.execute(
+            "SELECT allowed_paths FROM pilot_repair_runs "
+            "WHERE task_id=? AND repair_call_id=? AND state='claimed'",
+            (task_id, call_id),
+        ).fetchone()
+    allowed = (
+        developer._checked_paths(developer._PATHS.validate_json(repair[0], strict=True))
+        if repair is not None
+        else None
+    )
+    paths = developer._checked_paths(developer._PATHS.validate_json(reported, strict=True))
+    tree, _ = _snapshot_candidate(baseline, expected_paths=paths, allowed_paths=allowed)
+    return tree
+
+
+def _snapshot_candidate(
+    baseline: str,
+    *,
+    expected_paths: frozenset[str] | None = None,
+    allowed_paths: frozenset[str] | None = None,
+) -> tuple[str, frozenset[str]]:
     root = developer._ROOT
     git_dir = root / ".git"
     if (
@@ -172,10 +204,6 @@ def _candidate_tree(baseline: str, reported: str) -> str:
         or developer._current_commit() != baseline
     ):
         raise ValueError("测试候选须位于原仓库与开发基线")
-    paths = developer._checked_paths(developer._PATHS.validate_json(reported, strict=True))
-    if not paths:
-        raise ValueError("测试候选缺少开发变更")
-    names = sorted(paths)
     repo = ("--git-dir", str(git_dir), "--work-tree", str(root), "--literal-pathspecs")
     # 清除仓库过滤器命令，避免 Git 比对工作树时执行外部过滤器。
     filters = _git_commit(
@@ -213,6 +241,21 @@ def _candidate_tree(baseline: str, reported: str) -> str:
                 raise ValueError("无法核实原仓库的测试候选")
             return result.stdout
 
+        read_git("read-tree", baseline, temporary=True)
+        tracked = read_git(*_DIFF, "--name-only", "-z", baseline, "--", temporary=True)
+        staged = read_git(*_DIFF, "--cached", "--name-only", "-z", baseline, "--")
+        others = read_git("ls-files", "--others", "--exclude-standard", "-z", temporary=True)
+        paths = _git_paths(tracked) | _git_paths(others)
+        observed_paths = paths | _git_paths(staged)
+        if allowed_paths is None:
+            paths = observed_paths
+        elif not observed_paths <= allowed_paths:
+            raise ValueError("返修候选包含核准范围外的文件")
+        if expected_paths is not None and paths != expected_paths:
+            raise ValueError("工作树变更范围与开发回执不符")
+        if not paths:
+            raise ValueError("测试候选缺少开发变更")
+        names = sorted(paths)
         for name in names:
             _check_file(root, name)
         attributes = read_git("check-attr", "-z", "filter", "--", *names).split(b"\0")
@@ -221,18 +264,27 @@ def _candidate_tree(baseline: str, reported: str) -> str:
         original = read_git("ls-tree", "-z", baseline, "--", *names)
         if any(not item.startswith(b"100") for item in original.split(b"\0") if item):
             raise ValueError("测试候选基线包含不支持的 Git 文件类型")
-        read_git("read-tree", baseline, temporary=True)
-        tracked = read_git(*_DIFF, "--name-only", "-z", baseline, "--", temporary=True)
-        staged = read_git(*_DIFF, "--cached", "--name-only", "-z", baseline, "--")
-        others = read_git("ls-files", "--others", "--exclude-standard", "-z", temporary=True)
-        if _git_paths(tracked) | _git_paths(staged) | _git_paths(others) != paths:
-            raise ValueError("工作树变更范围与开发回执不符")
         read_git("add", "-A", "--", *names, temporary=True)
         tree = _TREE.validate_python(read_git("write-tree", temporary=True).decode("ascii").strip())
         changed = read_git(*_DIFF, "--name-only", "-z", baseline, tree, "--", temporary=True)
         if _git_paths(changed) != paths or developer._current_commit() != baseline:
             raise ValueError("测试候选树与开发回执或基线不符")
-        return tree
+        return tree, paths
+
+
+def _changed_tree_paths(before: PilotCandidateTree, after: PilotCandidateTree) -> frozenset[str]:
+    result = _git_commit(
+        *_DIFF,
+        "--name-only",
+        "-z",
+        _TREE.validate_python(before),
+        _TREE.validate_python(after),
+        "--",
+        root=developer._ROOT,
+    )
+    if result.returncode:
+        raise ValueError("无法核实返修候选树的变更路径")
+    return _git_paths(result.stdout)
 
 
 def claim_pilot_tester(
@@ -273,7 +325,9 @@ def claim_pilot_tester(
             task_id=developer_run.task_id,
             developer_call_id=developer_run.call_id,
             call_id=uuid4().hex,
-            candidate_tree=_candidate_tree(baseline, reported),
+            candidate_tree=_candidate_tree(
+                db, developer_run.task_id, developer_run.call_id, baseline, reported
+            ),
             check_ids=check_ids,
         )
         require_pilot_repair_checks(db, developer_run, check_ids, run.candidate_tree)
@@ -316,7 +370,10 @@ def verify_pilot_tester_candidate(
         if db is None or stored is None or stored.run != run or stored.state != state:
             raise TaskConflictError("无法核实原测试 Agent 调用或阶段")
         baseline, reported = _ready_development(db, run.task_id, run.developer_call_id)
-        if _candidate_tree(baseline, reported) != run.candidate_tree:
+        if (
+            _candidate_tree(db, run.task_id, run.developer_call_id, baseline, reported)
+            != run.candidate_tree
+        ):
             raise ValueError("测试候选内容已变化")
 
 
@@ -395,7 +452,8 @@ def record_pilot_tester_stage(
             raise TaskConflictError("测试 Agent 原调用尚未核实启动")
         if (
             status in ("started", "passed")
-            and _candidate_tree(baseline, reported) != run.candidate_tree
+            and _candidate_tree(db, run.task_id, run.developer_call_id, baseline, reported)
+            != run.candidate_tree
         ):
             raise ValueError("测试候选内容已变化")
         db.execute(

@@ -158,7 +158,10 @@ def _verify_defect(
 
 def _verify_tested_tree(db: sqlite3.Connection, run: PilotTesterRun) -> None:
     baseline, reported = _ready_development(db, run.task_id, run.developer_call_id)
-    if _candidate_tree(baseline, reported) != run.candidate_tree:
+    if (
+        _candidate_tree(db, run.task_id, run.developer_call_id, baseline, reported)
+        != run.candidate_tree
+    ):
         raise TaskConflictError("工作树与已独测的候选不一致")
 
 
@@ -197,7 +200,8 @@ def pilot_quality_repair_paths(run: developer.PilotDeveloperRun) -> tuple[str, .
         ):
             raise PermissionError("无法核实原生返修调用归属")
         row = db.execute(
-            "SELECT d.allowed_paths, d.baseline_commit, r.reported_paths, r.reviewed_tree "
+            "SELECT d.allowed_paths, d.baseline_commit, r.reported_paths, r.reviewed_tree, "
+            "r.developer_call_id "
             "FROM pilot_developer_runs d "
             "JOIN pilot_repair_runs r ON r.task_id=d.task_id AND r.repair_call_id=d.call_id "
             "WHERE d.task_id=? AND d.call_id=? AND d.state='claimed' AND r.state='claimed'",
@@ -209,9 +213,10 @@ def pilot_quality_repair_paths(run: developer.PilotDeveloperRun) -> tuple[str, .
         ).fetchone()
         if row is None or writer != (run.task_id,) or developer._current_commit() != row[1]:
             raise TaskConflictError("无法核实返修认领、工作区占用或 Git 基线")
-        if _candidate_tree(row[1], row[2]) != row[3]:
+        allowed, baseline, reported, reviewed_tree, source_call_id = row
+        if _candidate_tree(db, run.task_id, source_call_id, baseline, reported) != reviewed_tree:
             raise TaskConflictError("待返修的工作树与总控复核的候选不一致")
-        paths = developer._checked_paths(developer._PATHS.validate_json(row[0], strict=True))
+        paths = developer._checked_paths(developer._PATHS.validate_json(allowed, strict=True))
     if not paths:
         raise TaskConflictError("原生返修缺少已核实的写入清单")
     return tuple(sorted(paths))
@@ -272,7 +277,7 @@ def run_pilot_quality_loop(
                     if db is None:
                         raise TaskConflictError("无法读取原开发调用")
                     baseline, reported = _ready_development(db, task_id, current.call_id)
-                    _candidate_tree(baseline, reported)
+                    _candidate_tree(db, task_id, current.call_id, baseline, reported)
                 if preflight_tester() is not True:
                     return PilotQualityResult("preflight_blocked", current, None)
             try:

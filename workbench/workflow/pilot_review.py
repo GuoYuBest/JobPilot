@@ -184,7 +184,8 @@ def _verify_candidate(db: sqlite3.Connection, run: PilotReviewRun) -> tuple[str,
         or test.run.call_id != run.test_call_id
         or test.run.developer_call_id != run.developer_call_id
         or test.run.candidate_tree != run.candidate_tree
-        or _candidate_tree(baseline, reported) != run.candidate_tree
+        or _candidate_tree(db, run.task_id, run.developer_call_id, baseline, reported)
+        != run.candidate_tree
     ):
         raise TaskConflictError("只读审查须对应当前已经通过独测的候选")
     return baseline, developer._PATHS.validate_json(reported, strict=True)

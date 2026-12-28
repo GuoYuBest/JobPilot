@@ -384,6 +384,12 @@ def test_tester_requires_same_ready_developer_and_checks_candidate_scope(
     with pytest.raises(ValueError, match="范围"):
         _claim_test(run)
     (developer_project / _PATH).write_text("approved", encoding="utf-8")
+    _git(developer_project, "add", "--", _PATH)
+    (developer_project / _PATH).write_text("before", encoding="utf-8")
+    with pytest.raises(ValueError, match="候选树与开发回执"):
+        _claim_test(run)
+    _git(developer_project, "restore", "--staged", "--", _PATH)
+    (developer_project / _PATH).write_text("approved", encoding="utf-8")
     unrelated = developer_project / "other.md"
     unrelated.write_text("outside approval", encoding="utf-8")
     with pytest.raises(ValueError, match="范围"):

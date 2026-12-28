@@ -11,14 +11,18 @@ from unittest.mock import Mock
 import pytest
 from test_pilot_developer import (
     _CHECKS,
+    _MANAGER,
     _OTHER,
     _PATH,
     _TASK_ID,
+    _approve,
     _claim_test,
     _commit_file,
     _complete,
+    _git,
     _pass_test,
     _ready_test_worktree,
+    _receipt,
     _status,
     _test_report,
 )
@@ -28,6 +32,7 @@ from workbench.agents.pilot import PilotDecision
 from workbench.agents.pilot_tester import PilotTestResult
 from workbench.workflow import entry
 from workbench.workflow.pilot_developer import PilotDeveloperRun
+from workbench.workflow.pilot_quality import pilot_quality_repair_paths
 from workbench.workflow.pilot_repair import PilotRepairLimitError
 from workbench.workflow.pilot_review import (
     PilotAuditDefect,
@@ -103,6 +108,187 @@ def _publish_repair(root: Path, run: PilotDeveloperRun, fixed_text: str) -> None
     entry.record_pilot_developer_stage(run=run, status="started")
     (root / _PATH).write_text(fixed_text, encoding="utf-8")
     _status(run, "ready")
+
+
+def _ready_repair(run: PilotDeveloperRun, paths: tuple[str, ...]) -> None:
+    entry.record_pilot_developer_stage(
+        run=run, status="ready", execution_stopped=True, report=_receipt(run, changed_paths=paths)
+    )
+
+
+def _start_multi_file_repair(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    allowed: tuple[str, ...],
+    initial: tuple[str, ...],
+) -> PilotDeveloperRun:
+    first = entry.claim_pilot_developer(
+        decision=_approve(),
+        manager_report=_MANAGER,
+        authorized=True,
+        role_available=True,
+        allowed_paths=allowed,
+    )
+    entry.record_pilot_developer_stage(run=first, status="started")
+    for path in initial:
+        (root / path).write_text(f"first candidate for {path}", encoding="utf-8")
+    _ready_repair(first, initial)
+    test = _claim_test(first)
+    _register_checks(root, test)
+    entry.record_pilot_tester_stage(run=test, status="started")
+    _record_failed(test)
+    monkeypatch.setattr(entry, "_invoke_pilot", Mock(return_value=_REPAIR))
+    assert _review(test) == _REPAIR
+    repair = _claim_repair(test)
+    entry.record_pilot_developer_stage(run=repair, status="started")
+    return repair
+
+
+@pytest.mark.parametrize("legacy_receipt", [False, True])
+def test_repair_signs_complete_candidate_from_round_receipt(
+    developer_project: Path, monkeypatch: pytest.MonkeyPatch, *, legacy_receipt: bool
+) -> None:
+    paths = (_PATH, *(f"file-{number:02}.md" for number in range(27)))
+    repair = _start_multi_file_repair(developer_project, monkeypatch, allowed=paths, initial=paths)
+    # Simulate the repair table created by a previous release.
+    with lock_task_store() as db, db:
+        db.execute("ALTER TABLE pilot_repair_runs DROP COLUMN ready_candidate_tree")
+    edited = paths[:3]
+    for path in edited:
+        (developer_project / path).write_text(f"repaired {path}", encoding="utf-8")
+    staged_before = _git(developer_project, "ls-files", "--stage")
+    _ready_repair(repair, paths if legacy_receipt else edited)
+
+    changed = developer_project / edited[0]
+    content = changed.read_bytes()
+    changed.write_bytes(b"drift after ready")
+    with pytest.raises(ValueError, match="候选树与已签收"):
+        _claim_test(repair)
+    changed.write_bytes(content)
+    retest = _claim_test(repair)
+    assert set(
+        _git(developer_project, "diff", "--name-only", "HEAD", retest.candidate_tree).splitlines()
+    ) == set(paths)
+    assert _git(developer_project, "ls-files", "--stage") == staged_before
+    (history,) = entry.find_pilot_repair_history(task_id=repair.task_id)
+    assert history.repair_call_id == repair.call_id
+    assert history.test_run.candidate_tree != retest.candidate_tree
+
+
+@pytest.mark.parametrize("has_ready_column", [False, True])
+def test_repair_blocks_legacy_ready_without_signed_tree(
+    developer_project: Path, monkeypatch: pytest.MonkeyPatch, *, has_ready_column: bool
+) -> None:
+    repair = _start_multi_file_repair(
+        developer_project, monkeypatch, allowed=(_PATH,), initial=(_PATH,)
+    )
+    changed = developer_project / _PATH
+    signed_content = "signed repair contents"
+    changed.write_text(signed_content, encoding="utf-8")
+    _ready_repair(repair, (_PATH,))
+
+    # Simulate a pre-upgrade receipt before and after the schema update.
+    with lock_task_store() as db, db:
+        if has_ready_column:
+            db.execute("UPDATE pilot_repair_runs SET ready_candidate_tree=NULL")
+        else:
+            db.execute("ALTER TABLE pilot_repair_runs DROP COLUMN ready_candidate_tree")
+    history = entry.find_pilot_repair_history(task_id=repair.task_id)
+    for contents in ("same paths with different contents", signed_content):
+        changed.write_text(contents, encoding="utf-8")
+        with pytest.raises(TaskConflictError, match="缺少签收候选树"):
+            _claim_test(repair)
+        assert entry.find_pilot_tester_run(task_id=repair.task_id) is None
+        assert entry.find_pilot_repair_history(task_id=repair.task_id) == history
+
+
+def test_repair_signs_net_paths_after_revert_delete_rename_and_add(
+    developer_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _commit_file(developer_project, "delete.md", "delete me")
+    _commit_file(developer_project, "old.md", "rename me")
+    paths = (_PATH, "keep.md", "delete.md", "old.md", "new.md", "add.md")
+    repair = _start_multi_file_repair(
+        developer_project, monkeypatch, allowed=paths, initial=(_PATH, "keep.md")
+    )
+    _git(developer_project, "add", "--", _PATH)
+    staged_before = _git(developer_project, "ls-files", "--stage")
+    (developer_project / _PATH).write_text("before", encoding="utf-8")
+    (developer_project / "delete.md").unlink()
+    (developer_project / "old.md").rename(developer_project / "new.md")
+    (developer_project / "add.md").write_text("added in repair", encoding="utf-8")
+    round_paths = (_PATH, "delete.md", "old.md", "new.md", "add.md")
+    with pytest.raises(ValueError, match="实际变更范围"):
+        _ready_repair(repair, (_PATH, "delete.md", "new.md", "add.md"))
+
+    extra = developer_project / "unapproved.md"
+    extra.write_text("unapproved repair", encoding="utf-8")
+    with pytest.raises(ValueError, match="核准范围外"):
+        _ready_repair(repair, round_paths)
+    _git(developer_project, "add", "--", extra.name)
+    extra.unlink()
+    with pytest.raises(ValueError, match="核准范围外"):
+        _ready_repair(repair, round_paths)
+    _git(developer_project, "restore", "--staged", "--", extra.name)
+    with pytest.raises(TaskConflictError, match="开发待验收"):
+        _claim_test(repair)
+
+    _ready_repair(repair, round_paths)
+    extra.write_text("unapproved staged after ready", encoding="utf-8")
+    _git(developer_project, "add", "--", extra.name)
+    extra.unlink()
+    with pytest.raises(ValueError, match="核准范围外"):
+        _claim_test(repair)
+    _git(developer_project, "restore", "--staged", "--", extra.name)
+    index = developer_project / ".git/index"
+    index_before = index.read_bytes()
+    retest = _claim_test(repair)
+    assert set(
+        _git(
+            developer_project, "diff", "--no-renames", "--name-only", "HEAD", retest.candidate_tree
+        ).splitlines()
+    ) == set(paths) - {_PATH}
+    _register_checks(developer_project, retest)
+    entry.record_pilot_tester_stage(run=retest, status="started")
+    _pass_test(retest)
+    review, created = claim_pilot_review(retest)
+    assert created
+    record_pilot_review_started(review.run)
+    outcome = record_pilot_review_returned(
+        review.run,
+        _audit_report(review.run, status="defects", summary="keep.md | 需进一步修订"),
+    )
+    assert outcome.defect is not None
+    decision = entry.review_pilot_audit_defect(
+        test_run=retest, review_run=review.run, authorized=True, execution_stopped=True
+    )
+    second_repair = _claim_repair(retest, decision)
+    assert pilot_quality_repair_paths(second_repair) == tuple(sorted(paths))
+    entry.record_pilot_developer_stage(run=second_repair, status="started")
+    (developer_project / "keep.md").write_text("second repair", encoding="utf-8")
+    _ready_repair(second_repair, ("keep.md",))
+    second_retest = _claim_test(second_repair)
+    assert second_retest.candidate_tree != retest.candidate_tree
+    assert index.read_bytes() == index_before
+    assert _git(developer_project, "ls-files", "--stage") == staged_before
+
+
+def test_repair_keeps_started_with_empty_candidate_or_changed_baseline(
+    developer_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repair = _start_multi_file_repair(
+        developer_project, monkeypatch, allowed=(_PATH,), initial=(_PATH,)
+    )
+    (developer_project / _PATH).write_text("before", encoding="utf-8")
+    with pytest.raises(ValueError, match="缺少开发变更"):
+        _ready_repair(repair, (_PATH,))
+    _git(developer_project, "commit", "--allow-empty", "-m", "baseline changed")
+    (developer_project / _PATH).write_text("repaired", encoding="utf-8")
+    with pytest.raises(ValueError, match="开发基线"):
+        _ready_repair(repair, (_PATH,))
+    with pytest.raises(TaskConflictError, match="开发待验收"):
+        _claim_test(repair)
 
 
 def _audit_report(run: PilotReviewRun, *, status: str, summary: str) -> str:
@@ -530,9 +716,9 @@ def test_pilot_reservation_blocks_concurrent_decisions_and_unchanged_retest(
         assert review.result(timeout=10) == _REPAIR
     invoke.assert_called_once()
     fixed = _claim_repair(run)
-    _publish_repair(developer_project, fixed, "candidate")
+    entry.record_pilot_developer_stage(run=fixed, status="started")
     with pytest.raises(ValueError, match="失败版本相同"):
-        _claim_test(fixed)
+        _ready_repair(fixed, (_PATH,))
 
 
 def test_pilot_requires_original_owner_review_and_candidate(

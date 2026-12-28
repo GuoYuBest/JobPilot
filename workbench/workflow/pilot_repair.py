@@ -27,8 +27,10 @@ from .pilot_tester import (
     PilotTesterRun,
     PilotTesterSnapshot,
     _candidate_tree,
+    _changed_tree_paths,
     _read_run,
     _ready_development,
+    _snapshot_candidate,
     require_pilot_tester,
 )
 from .task_store import TaskConflictError, lock_task_store, read_task_store
@@ -97,19 +99,23 @@ def _create_repairs(db: sqlite3.Connection) -> None:
         decision_digest BLOB,
         repair_call_id TEXT UNIQUE,
         audit_call_id TEXT,
+        ready_candidate_tree TEXT,
         state TEXT NOT NULL CHECK(state IN ('reserved', 'approved', 'stopped', 'claimed')),
         CHECK((state='reserved') = (decision_digest IS NULL)),
         CHECK((state='claimed') = (repair_call_id IS NOT NULL)),
         PRIMARY KEY(task_id, round_number)
     ) STRICT""")
-    if not _has_audit_column(db):
+    if not _has_repair_column(db, "audit_call_id"):
         db.execute("ALTER TABLE pilot_repair_runs ADD COLUMN audit_call_id TEXT")
+    if not _has_repair_column(db, "ready_candidate_tree"):
+        db.execute("ALTER TABLE pilot_repair_runs ADD COLUMN ready_candidate_tree TEXT")
 
 
-def _has_audit_column(db: sqlite3.Connection) -> bool:
+def _has_repair_column(db: sqlite3.Connection, name: str) -> bool:
     return (
         db.execute(
-            "SELECT 1 FROM pragma_table_info('pilot_repair_runs') WHERE name='audit_call_id'"
+            "SELECT 1 FROM pragma_table_info('pilot_repair_runs') WHERE name=?",
+            (name,),
         ).fetchone()
         is not None
     )
@@ -200,7 +206,9 @@ def reserve_pilot_repair(
         if previous_state not in (None, "claimed"):
             raise TaskConflictError("上一轮返修决定未完成或总控已经停止")
         require_pilot_check_manifest(db, test_run.task_id)
-        reviewed_tree = _candidate_tree(baseline, reported)
+        reviewed_tree = _candidate_tree(
+            db, test_run.task_id, test_run.developer_call_id, baseline, reported
+        )
         if (
             require_failed_candidate or audit_run is not None
         ) and reviewed_tree != test_run.candidate_tree:
@@ -325,7 +333,10 @@ def claim_pilot_repair(
             decision is not None and record[4] != developer._digest(decision)
         ):
             raise TaskConflictError("缺少已核实的同轮总控返修决定")
-        if _candidate_tree(baseline, reported) != record[0]:
+        if (
+            _candidate_tree(db, test_run.task_id, test_run.developer_call_id, baseline, reported)
+            != record[0]
+        ):
             raise TaskConflictError("工作区候选在总控复核期间发生变化")
         db.execute(
             "DELETE FROM pilot_tester_runs WHERE task_id=? AND call_id=?",
@@ -345,26 +356,68 @@ def claim_pilot_repair(
     return run
 
 
+def sign_pilot_repair_candidate(
+    db: sqlite3.Connection,
+    run: developer.PilotDeveloperRun,
+    baseline: str,
+    allowed_paths: frozenset[str],
+    reported_paths: frozenset[str],
+) -> tuple[str, ...] | None:
+    """同一签收事务内将返修回执与实际变更、最终候选绑定。"""
+    if not _has_repairs(db):
+        return None
+    row = db.execute(
+        "SELECT reviewed_tree, candidate_tree FROM pilot_repair_runs "
+        "WHERE task_id=? AND repair_call_id=? AND state='claimed'",
+        (run.task_id, run.call_id),
+    ).fetchone()
+    if row is None:
+        return None
+    reviewed_tree, failed_tree = row
+    tree, paths = _snapshot_candidate(baseline, allowed_paths=allowed_paths)
+    if tree in (reviewed_tree, failed_tree):
+        raise ValueError("返修签收候选与返修起点或上轮失败版本相同")
+    round_paths = _changed_tree_paths(reviewed_tree, tree)
+    if not round_paths <= allowed_paths:
+        raise ValueError("本轮返修包含核准范围外的文件")
+    if reported_paths not in (round_paths, paths):
+        raise ValueError("返修回执与本轮或原基线的实际变更范围不符")
+    _create_repairs(db)
+    db.execute(
+        "UPDATE pilot_repair_runs SET ready_candidate_tree=? WHERE task_id=? AND repair_call_id=?",
+        (tree, run.task_id, run.call_id),
+    )
+    return tuple(sorted(paths))
+
+
 def require_pilot_repair_checks(
     db: sqlite3.Connection,
     developer_run: developer.PilotDeveloperRun,
     check_ids: PilotCheckIds,
     candidate_tree: PilotCandidateTree,
 ) -> None:
-    """返修复验同一组检查，并验证候选已与本次失败版本不同。"""
+    """返修复验须使用同一组检查及已签收的新候选。"""
     if not _has_repairs(db):
         return
+    ready_column = (
+        "ready_candidate_tree" if _has_repair_column(db, "ready_candidate_tree") else "NULL"
+    )
     row = db.execute(
-        "SELECT check_ids, candidate_tree FROM pilot_repair_runs "
+        f"SELECT check_ids, candidate_tree, {ready_column} FROM pilot_repair_runs "
         "WHERE task_id=? AND repair_call_id=?",
         (developer_run.task_id, developer_run.call_id),
     ).fetchone()
     if row is None:
         return
-    if _IDS.validate_json(row[0], strict=True) != check_ids:
+    previous_check_ids, failed_tree, ready_tree = row
+    if ready_tree is None:
+        raise TaskConflictError("返修复验缺少签收候选树，无法核实原签收版本")
+    if _IDS.validate_json(previous_check_ids, strict=True) != check_ids:
         raise ValueError("返修复验须沿用上一轮已批准的完整检查清单")
-    if row[1] == candidate_tree:
+    if failed_tree == candidate_tree:
         raise ValueError("返修复验候选与上轮失败版本相同")
+    if ready_tree != candidate_tree:
+        raise ValueError("返修复验候选树与已签收的候选不一致")
 
 
 def is_last_pilot_repair(db: sqlite3.Connection, run: developer.PilotDeveloperRun) -> bool:
@@ -389,7 +442,7 @@ def find_pilot_repair_history(*, task_id: str) -> tuple[PilotRepairRecord, ...]:
     with read_task_store() as db:
         if db is None or not has_recorded_submission(db, task_id, owner) or not _has_repairs(db):
             return ()
-        audit_column = "audit_call_id" if _has_audit_column(db) else "NULL"
+        audit_column = "audit_call_id" if _has_repair_column(db, "audit_call_id") else "NULL"
         rows = db.execute(
             "SELECT round_number, state, test_call_id, developer_call_id, candidate_tree, "
             f"check_ids, results, repair_call_id, {audit_column} FROM pilot_repair_runs "
