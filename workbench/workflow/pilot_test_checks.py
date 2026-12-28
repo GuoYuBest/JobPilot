@@ -1,0 +1,420 @@
+"""宿主独测会话与只投递固定检查 ID 的角色入口。"""
+
+import os
+import re
+import stat
+import sys
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack, contextmanager
+from contextvars import copy_context
+from dataclasses import dataclass
+from pathlib import Path
+from subprocess import SubprocessError
+from threading import Event, Lock, Thread
+from time import monotonic, sleep
+from typing import Literal
+from uuid import uuid4
+
+from workbench.agents.pilot_tester import PilotTestResult
+from workbench.tools import check_tools
+from workbench.tools.frontend_check import verify_frontend
+from workbench.tools.tool_reply import _check_frontend
+from workbench.tools.tool_scope import ToolError
+
+from . import pilot_developer
+from .confirm_delivery import _git_commit
+from .pilot_submissions import get_pilot_owner, require_pilot_host
+from .pilot_tester import PilotTesterRun, verify_pilot_tester_candidate
+
+type CheckOperation = Literal[
+    "pytest", "ruff", "mypy", "frontend_tests", "frontend_types", "frontend_build"
+]
+type Outcome = Literal["passed", "failed", "unverified"]
+_OUTCOMES: tuple[Outcome, ...] = ("passed", "failed", "unverified")
+_SESSION = re.compile(r"pilot-checks-[0-9a-f]{32}")
+_CHECK_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
+_PYTHON = {
+    "pytest": check_tools.run_tests,
+    "ruff": check_tools.run_lint,
+    "mypy": check_tools.type_check,
+}
+_FRONTEND = {"frontend_tests": "tests", "frontend_types": "types", "frontend_build": "build"}
+_POLL_SECONDS = 0.05
+_REPLY_SECONDS = 240
+_SESSION_SECONDS = 3600
+_MAX_MAILBOX_ENTRIES = 160
+_SESSION_LOCK = Lock()
+_OPEN_RUNS: set[str] = set()
+
+
+@dataclass(frozen=True, slots=True)
+class PilotApprovedCheck:
+    """由宿主指定一次检查的 ID、固定操作与精确 Python 目标。"""
+
+    check_id: str
+    operation: CheckOperation
+    targets: tuple[str, ...] = ()
+
+
+def _plain_directory(info: os.stat_result) -> bool:
+    return stat.S_ISDIR(info.st_mode) and not (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+@contextmanager
+def _open_directory(path: Path, parent: int | None = None) -> Iterator[int | None]:
+    if sys.platform == "win32":
+        # 保持目录句柄且不分享删除权，文件操作期间父目录不能被重命名或替换。
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = (
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        )
+        create.restype = wintypes.HANDLE
+        close = kernel.CloseHandle
+        close.argtypes = (wintypes.HANDLE,)
+        close.restype = wintypes.BOOL
+        share_read_and_write = 0x1 | 0x2
+        open_existing = 3
+        open_directory_without_following = 0x02000000 | 0x00200000
+        handle = create(
+            str(path),
+            0,
+            share_read_and_write,
+            None,
+            open_existing,
+            open_directory_without_following,
+            None,
+        )
+        if handle is None or handle == ctypes.c_void_p(-1).value:
+            raise OSError("检查信箱目录不可用")
+        try:
+            if not _plain_directory(path.lstat()) or path.resolve() != path:
+                raise OSError("检查信箱目录无效")
+            yield None
+        finally:
+            close(handle)
+        return
+
+    descriptor = os.open(
+        path if parent is None else path.name,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+        dir_fd=parent,
+    )
+    try:
+        if not _plain_directory(os.fstat(descriptor)) or path.resolve() != path:
+            raise OSError("检查信箱目录无效")
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def _mailbox_parent(root: Path, *, create: bool = False) -> Iterator[tuple[Path, int | None]]:
+    with ExitStack() as stack:
+        directory = root
+        descriptor = stack.enter_context(_open_directory(directory))
+        for name in ("output", "temp"):
+            directory /= name
+            if create:
+                try:
+                    os.mkdir(directory if descriptor is None else name, dir_fd=descriptor)
+                except FileExistsError:
+                    pass
+            descriptor = stack.enter_context(_open_directory(directory, descriptor))
+        yield directory, descriptor
+
+
+def _marker(path: Path, descriptor: int | None, name: str) -> bool:
+    try:
+        info = os.stat(
+            path / name if descriptor is None else name, dir_fd=descriptor, follow_symlinks=False
+        )
+    except FileNotFoundError:
+        return False
+    valid = (
+        stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 1
+        and info.st_size == 0
+        and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+    return valid and (descriptor is not None or (path / name).resolve(strict=True).name == name)
+
+
+def _write_marker(path: Path, descriptor: int | None, name: str) -> None:
+    os.close(
+        os.open(
+            path / name if descriptor is None else name,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            mode=0o600,
+            dir_fd=descriptor,
+        )
+    )
+
+
+def _clean_mailbox(path: Path, parent: int | None, identity: os.stat_result) -> None:
+    try:
+        with _open_directory(path, parent) as descriptor:
+            info = path.lstat() if descriptor is None else os.fstat(descriptor)
+            if not os.path.samestat(info, identity):
+                raise OSError
+            with os.scandir(path if descriptor is None else descriptor) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= _MAX_MAILBOX_ENTRIES:
+                        raise OSError
+                    os.unlink(
+                        path / entry.name if descriptor is None else entry.name, dir_fd=descriptor
+                    )
+        item = path if parent is None else path.name
+        if not os.path.samestat(os.stat(item, dir_fd=parent, follow_symlinks=False), identity):
+            raise OSError
+        os.rmdir(item, dir_fd=parent)
+    except OSError:
+        raise OSError("检查信箱未能安全清理") from None
+
+
+def _validate_checks(
+    root: Path, run: PilotTesterRun, checks: Sequence[PilotApprovedCheck]
+) -> tuple[PilotApprovedCheck, ...]:
+    approved = tuple(checks)
+    ids = tuple(check.check_id for check in approved)
+    if ids != run.check_ids or len(set(ids)) != len(ids):
+        raise ValueError("检查清单须与原调用的批准编号及顺序一致")
+    for check in approved:
+        if not _CHECK_ID.fullmatch(check.check_id) or not isinstance(check.targets, tuple):
+            raise ValueError("批准检查格式无效")
+        if check.operation in _PYTHON:
+            try:
+                targets = tuple(
+                    check_tools.iter_check_targets(
+                        root, list(check.targets), is_test=check.operation == "pytest"
+                    )
+                )
+            except ToolError:
+                raise ValueError("批准检查目标无效") from None
+            if targets != check.targets:
+                raise ValueError("批准检查须指定规范、无重复的目标")
+        elif check.operation not in _FRONTEND or check.targets:
+            raise ValueError("批准检查操作或目标无效")
+    return approved
+
+
+def _execute_check(root: Path, check: PilotApprovedCheck) -> Outcome:
+    try:
+        if step := _FRONTEND.get(check.operation):
+            _check_frontend(verify_frontend(root, step=step), step)
+            return "passed"
+        reply = _PYTHON[check.operation](root, list(check.targets))
+        targets = ", ".join(check.targets)
+        if check.operation == "pytest":
+            summary = reply.removeprefix(f"{targets}: ")
+            # 只有通过计数才足以证明整项覆盖，混合跳过、xfailed、xpassed 及 deselect 均不足。
+            return (
+                "passed"
+                if re.fullmatch(r"[1-9][0-9]* passed", summary) and summary != reply
+                else "unverified"
+            )
+        return "passed" if reply == f"{check.operation} OK: {targets}" else "unverified"
+    except ToolError as error:
+        failure_codes = (1, 2) if check.operation == "frontend_types" else (1,)
+        if error.code != "check_failed" or error.exit_code not in failure_codes:
+            return "unverified"
+        if check.operation == "pytest":
+            summary = error.detail.partition("\n")[0]
+            return "failed" if re.search(r"\b[1-9][0-9]* failed\b", summary) else "unverified"
+        if error.detail == "Node 测试未全部执行并通过":
+            return "unverified"
+        return "failed" if error.detail.strip() else "unverified"
+    except (OSError, ValueError, SubprocessError):
+        return "unverified"
+
+
+class PilotTestCheckSession:
+    """由宿主创建、激活和同步关闭的检查会话。"""
+
+    def __init__(
+        self,
+        run: PilotTesterRun,
+        owner: str,
+        checks: tuple[PilotApprovedCheck, ...],
+        root: Path,
+        path: Path,
+        descriptor: int | None,
+    ) -> None:
+        self._run = run
+        self._owner = owner
+        self._checks = checks
+        self._root = root
+        self._path = path
+        self._descriptor = descriptor
+        self._stop = Event()
+        self._worker: Thread | None = None
+        self._closed = False
+        self._results: dict[str, PilotTestResult] = {}
+
+    @property
+    def name(self) -> str:
+        return self._path.name
+
+    def activate(self) -> None:
+        """在原生角色确已启动且宿主记账后开放请求。"""
+        if self._worker is not None or self._closed:
+            raise RuntimeError("检查会话已激活或关闭")
+        verify_pilot_tester_candidate(self._run, owner=self._owner, state="started")
+        worker = Thread(target=copy_context().run, args=(self._serve,), name="pilot-test-checks")
+        worker.start()
+        self._worker = worker
+
+    def _serve(self) -> None:
+        deadline = monotonic() + _SESSION_SECONDS
+        while not self._stop.is_set() and monotonic() < deadline:
+            for check in self._checks:
+                if self._stop.is_set() or monotonic() >= deadline:
+                    return
+                if check.check_id in self._results:
+                    continue
+                key = check.check_id.encode("ascii").hex()
+                try:
+                    if not _marker(self._path, self._descriptor, f"request-{key}"):
+                        continue
+                except OSError:
+                    return
+                outcome: Outcome = "unverified"
+                candidate_valid = False
+                try:
+                    verify_pilot_tester_candidate(self._run, owner=self._owner, state="started")
+                    if self._stop.is_set():
+                        return
+                    outcome = _execute_check(self._root, check)
+                    verify_pilot_tester_candidate(self._run, owner=self._owner, state="started")
+                    candidate_valid = True
+                except Exception:
+                    # 线程边界不输出工具、Git 或数据库异常正文。
+                    outcome = "unverified"
+                self._results[check.check_id] = PilotTestResult(
+                    check_id=check.check_id,
+                    outcome=outcome,
+                )
+                try:
+                    _write_marker(self._path, self._descriptor, f"reply-{key}-{outcome}")
+                except OSError:
+                    # 等待方可回报缺证据，回显冲突不能改写宿主结果。
+                    pass
+                if not candidate_valid or len(self._results) == len(self._checks):
+                    return
+            self._stop.wait(_POLL_SECONDS)
+
+    def _close(self) -> None:
+        self._stop.set()
+        if self._worker is not None:
+            self._worker.join()
+        self._closed = True
+
+    @property
+    def verified_results(self) -> tuple[PilotTestResult, ...]:
+        """会话结束后供原宿主记录阶段的有序、实际逐项结果。"""
+        if not self._closed:
+            raise RuntimeError("须先同步关闭检查会话")
+        return tuple(
+            self._results[check.check_id]
+            for check in self._checks
+            if check.check_id in self._results
+        )
+
+
+@contextmanager
+def open_pilot_test_checks(
+    run: PilotTesterRun, checks: Sequence[PilotApprovedCheck]
+) -> Iterator[PilotTestCheckSession]:
+    """可信宿主在认领后、启动角色前创建一次本机信箱。"""
+    require_pilot_host()
+    owner = get_pilot_owner()
+    verify_pilot_tester_candidate(run, owner=owner, state="claimed")
+    root = pilot_developer._ROOT
+    approved = _validate_checks(root, run, checks)
+    with _SESSION_LOCK:
+        if run.task_id in _OPEN_RUNS:
+            raise RuntimeError("原任务已打开检查会话")
+        _OPEN_RUNS.add(run.task_id)
+    try:
+        with _prepare_session(run, owner, root, approved) as session:
+            yield session
+    finally:
+        with _SESSION_LOCK:
+            _OPEN_RUNS.remove(run.task_id)
+
+
+@contextmanager
+def _prepare_session(
+    run: PilotTesterRun,
+    owner: str,
+    root: Path,
+    approved: tuple[PilotApprovedCheck, ...],
+) -> Iterator[PilotTestCheckSession]:
+    name = f"pilot-checks-{uuid4().hex}"
+    ignored = _git_commit("check-ignore", "-q", "--", f"output/temp/{name}/request", root=root)
+    if ignored.returncode != 0:
+        raise ValueError("检查信箱必须位于项目忽略目录")
+    with _mailbox_parent(root, create=True) as (parent, descriptor):
+        path = parent / name
+        item = path if descriptor is None else name
+        os.mkdir(item, mode=0o700, dir_fd=descriptor)
+        identity = os.stat(item, dir_fd=descriptor, follow_symlinks=False)
+        try:
+            with _open_directory(path, descriptor) as mailbox_fd:
+                info = path.lstat() if mailbox_fd is None else os.fstat(mailbox_fd)
+                if not os.path.samestat(info, identity):
+                    raise OSError("检查信箱目录已变化")
+                session = PilotTestCheckSession(run, owner, approved, root, path, mailbox_fd)
+                try:
+                    yield session
+                finally:
+                    session._close()
+        finally:
+            _clean_mailbox(path, descriptor, identity)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """只接收会话名和检查 ID，输出观察到的固定结果。"""
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) != 2 or not _SESSION.fullmatch(args[0]) or not _CHECK_ID.fullmatch(args[1]):
+        print("invalid_request")
+        return 2
+    name, check_id = args
+    key = check_id.encode("ascii").hex()
+    try:
+        with _mailbox_parent(pilot_developer._ROOT) as (parent, parent_fd):
+            path = parent / name
+            with _open_directory(path, parent_fd) as descriptor:
+                _write_marker(path, descriptor, f"request-{key}")
+                deadline = monotonic() + _REPLY_SECONDS
+                while monotonic() < deadline:
+                    replies = [
+                        outcome
+                        for outcome in _OUTCOMES
+                        if _marker(path, descriptor, f"reply-{key}-{outcome}")
+                    ]
+                    if len(replies) == 1:
+                        print(replies[0])
+                        return 0
+                    if replies:
+                        break
+                    sleep(_POLL_SECONDS)
+    except OSError:
+        pass
+    print("unverified")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

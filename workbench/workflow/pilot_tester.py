@@ -301,6 +301,22 @@ def find_pilot_tester_run(*, task_id: str) -> PilotTesterSnapshot | None:
         return _read_run(db, task_id)
 
 
+def verify_pilot_tester_candidate(
+    run: PilotTesterRun, *, owner: str, state: Literal["claimed", "started"]
+) -> None:
+    """供原宿主在准备信箱及每项检查前后验证当前调用与工作树。"""
+    require_pilot_host()
+    if get_pilot_owner() != owner:
+        raise PermissionError("无法核实原测试宿主")
+    with read_task_store() as db:
+        stored = _read_run(db, run.task_id) if db is not None else None
+        if db is None or stored is None or stored.run != run or stored.state != state:
+            raise TaskConflictError("无法核实原测试 Agent 调用或阶段")
+        baseline, reported = _ready_development(db, run.task_id, run.developer_call_id)
+        if _candidate_tree(baseline, reported) != run.candidate_tree:
+            raise ValueError("测试候选内容已变化")
+
+
 def _verify_report(
     run: PilotTesterRun,
     status: TesterStage,

@@ -40,6 +40,45 @@
 
 独测回执复用 Pydantic 和角色解析，校验三个编号、候选树、检查 ID 及宿主核对的实际逐项结果。模型回调只观察 Pilot 调用，无法核实原生子角色。阶段日志只保存 `pilot.developer.*`、`pilot.tester.*` 的固定词表及原任务编号，草稿、命令、输出、检查明细和模型回执原文不进入日志。可信宿主通过查询入口回读实际独测状态和逐项结果。
 
+### 原生独测检查会话
+
+原聊天的可信宿主从 [pilot_test_checks.py](pilot_test_checks.py) 导入 `PilotApprovedCheck` 和 `open_pilot_test_checks`。在一个持续运行的宿主进程内认领、准备、启动、等待和结束会话。调用顺序如下。
+
+```python
+from workbench.workflow.entry import claim_pilot_tester, record_pilot_tester_stage
+from workbench.workflow.pilot_test_checks import PilotApprovedCheck, open_pilot_test_checks
+
+checks = (
+    PilotApprovedCheck("python", "pytest", ("tests/test_pilot_test_checks.py",)),
+    PilotApprovedCheck("lint", "ruff", ("workbench/workflow/pilot_test_checks.py",)),
+)
+test_run = claim_pilot_tester(
+    developer_run=developer_run,
+    check_ids=tuple(check.check_id for check in checks),
+    authorized=True,
+    role_available=True,
+)
+with open_pilot_test_checks(test_run, checks) as session:
+    # 宿主通过原生协作入口启动并核实测试角色，提供 test_run 和 session.name。
+    record_pilot_tester_stage(run=test_run, status="started")
+    session.activate()
+    # 宿主从原生句柄取得原始回执，并核实测试角色及其子进程已退出。
+record_pilot_tester_stage(
+    run=test_run,
+    status=status,
+    report=report,
+    execution_stopped=True,
+    report_origin_verified=True,
+    verified_results=session.verified_results,
+)
+```
+
+批准清单与认领的检查 ID 顺序一致。固定操作 `pytest`、`ruff`、`mypy` 分别复用 [run_tests、run_lint 和 type_check](../tools/check_tools.py)，目标为一到八个规范的仓库相对文件或受支持的 pytest 节点。固定操作 `frontend_tests`、`frontend_types`、`frontend_build` 各复用 [verify_frontend](../tools/frontend_check.py) 的相应阶段，无目标参数。只批准必要的操作和目标。pytest 整项只有通过计数方可通过，混合跳过或预期失败记未验证，已核实的测试失败记失败。工具不可用、超时及缺少证据记未验证。
+
+信箱位于忽略的 `output/temp/pilot-checks-<随机编号>/`，每次认领使用本次新建目录。固定名称的空请求文件和空回显文件分别供角色投递和读取。宿主按批准清单逐项消费一次，并在运行每项检查前后核实原宿主、运行阶段、原调用及未提交工作树候选。CLI 仅接受会话名和检查 ID，等待限时 240 秒，宿主激活后最多接收一小时的请求。关闭会话停止接收，等待在途检查退回，再清理本次目录。检查工具继续负责各自子进程的超时。异常目录内容导致无法安全清理时以固定异常报告。
+
+回显仅帮助角色撰写回执。原宿主只把从本次内存会话取得的 `session.verified_results` 交给记账入口，并保留原生角色及退出校验。角色报告和信箱均不能生成宿主结果。既有宿主已核实的历史逐项结果继续按原 API 签收。LangChain 调用、结构化工具和回调不承担本机文件信箱、独测进程或证据仲裁。
+
 ### 入口确认交付
 
 已保存的旧任务交付凭据继续用于历史核验。桌面直接开发使用本页的交付登记。
