@@ -83,6 +83,10 @@ const sections: Section[] = [
 ]
 const settings: LivePage = { href: '#settings', view: 'settings', label: '系统设置' }
 const pages = [...sections.flatMap(section => section.pages), settings, daily]
+const hiddenSectionLinks = new Set([
+  '#models', '#prompts', '#workflows', '#mcp', '#skills',
+  '#rag', '#training',
+])
 
 export function currentPage(): Page {
   // 未识别的片段由监测台继续校验，不能把损坏的请求链接当成最新请求。
@@ -118,7 +122,7 @@ export function SectionNavigation({ page }: { page: Page }) {
   if (page === daily) page = swe
   const section = sections.find(section => section.pages.includes(page))
   if (!section || section.pages[0] === monitor) return null
-  const visible = section.pages.filter(item => item.href !== '#rag' && item.href !== '#training')
+  const visible = section.pages.filter(item => !hiddenSectionLinks.has(item.href))
   const count = visible.filter(item => item.view === 'planned').length
   const allPlanned = count === visible.length
   return <nav className="section-tabs" aria-label={section.label + '导航'}>

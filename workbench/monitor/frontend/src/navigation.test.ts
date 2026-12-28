@@ -70,11 +70,17 @@ test('规划入口只展示说明，跨组切换保留请求，刷新可直达�
     assert.equal(primary().one('a', group).attributes.get('aria-current'), 'true')
     if (group === '运行监测') {
       assert.equal(findSecondary(group), undefined)
+    } else if (group === 'Agent 管理') {
+      const nav = secondary(group)
+      assert.deepEqual(nav.all('a').map(link => link.attributes.get('href')), ['#agents'])
+      assert.equal(nav.one('a', '角色管理').attributes.get('aria-current'), undefined)
+      assert.doesNotMatch(nav.textContent, /规划中/)
     } else {
       const link = secondary(group).one('a', label)
       assert.equal(link.attributes.get('href'), hash)
       assert.equal(link.attributes.get('aria-current'), 'page')
       assert.match(link.attributes.get('title') ?? '', /规划中/)
+      assert.match(secondary(group).textContent, group === '工作台' ? /3 项规划中/ : /1 项规划中/)
     }
   }
   await navigate('#training')
@@ -123,9 +129,10 @@ test('角色管理只读展示服务端清单，读取失败后可重试', async
   assert.match(rolePage().textContent, /正在读取角色列表/)
   assert.equal(primary().one('a', 'Agent 管理').attributes.get('aria-current'), 'true')
   const nav = secondary('Agent 管理')
+  assert.deepEqual(nav.all('a').map(link => link.attributes.get('href')), ['#agents'])
   assert.equal(nav.one('a', '角色管理').attributes.get('aria-current'), 'page')
   assert.equal(nav.one('a', '角色管理').attributes.get('aria-description'), undefined)
-  assert.match(nav.textContent, /5 项规划中/)
+  assert.doesNotMatch(nav.textContent, /规划中/)
   await act(async () => finishRead(Response.json({ detail: '模拟服务异常' }, { status: 503 })))
   assert.match(rolePage().textContent, /角色列表读取失败/)
   assert.equal(rolePage().all('table').length, 0)
