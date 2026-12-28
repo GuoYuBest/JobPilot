@@ -406,6 +406,7 @@ test('同一请求按首次和返修分别累加，重复事件只计入各自�
 })
 
 test('开发 Agent 在原请求内显示接手和待验收，回传与交付继续使用右栏详情', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now })
   t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
   const { page, pushEvents, fire } = await mountMonitor(t, id)
   const node = () => page.all('button').find(item => item.attributes.get('aria-label')?.startsWith('开发 Agent ·')
@@ -415,10 +416,21 @@ test('开发 Agent 在原请求内显示接手和待验收，回传与交付继�
   const logs = () => page.all('section').find(item => item.attributes.get('id') === 'events')!.one('table')
   await pushEvents([start, dispatched, ready, reviewed, developerClaimed])
   assert.match(node().textContent, /等待确认接手/)
+  assert.doesNotMatch(node().attributes.get('class') ?? '', /\blive\b/)
   assert.match(page.one('aside').textContent, /请求历史 1/)
   assert.match(detail().textContent, /开发接手未确认/)
 
-  await pushEvents([developerStarted, developerReady], true)
+  await pushEvents([developerStarted], true)
+  assert.match(node().attributes.get('class') ?? '', /\blive\b/)
+  const manager = () => page.all('button').find(item => item.attributes.get('aria-label')?.startsWith('项目经理 Agent ·')
+    && item.attributes.get('aria-label')?.endsWith('查看阶段日志'))!
+  await fire(manager())
+  assert.equal(manager().attributes.get('aria-pressed'), 'true')
+  assert.doesNotMatch(manager().attributes.get('class') ?? '', /\blive\b/)
+  assert.match(node().attributes.get('class') ?? '', /\blive\b/)
+
+  await pushEvents([developerReady], true)
+  assert.doesNotMatch(node().attributes.get('class') ?? '', /\blive\b/)
   await fire(node())
   assert.match(detail().textContent, /代码实施与自检.*自检已回传，待独立验收/)
   assert.doesNotMatch(detail().textContent, /开发已交付|Codex 直连/)
@@ -441,10 +453,13 @@ test('规划调用已结束后，开发接手静默超时仍更新为结果未�
   const { page, pushEvents } = await mountMonitor(t, id)
   await pushEvents([start, dispatched, ready, reviewed, finishCall, developerClaimed, developerStarted])
   const progress = () => page.one('figure').one('figcaption').textContent
+  const node = () => page.all('button').find(item => item.attributes.get('aria-label')?.startsWith('开发 Agent ·'))!
   assert.match(progress(), /开发 Agent 已接手/)
   assert.doesNotMatch(progress(), /结果未确认/)
+  assert.match(node().attributes.get('class') ?? '', /\blive\b/)
   await act(() => t.mock.timers.tick(300_000))
   assert.match(progress(), /开发 Agent 已接手，结果未确认/)
+  assert.doesNotMatch(node().attributes.get('class') ?? '', /\blive\b/)
 })
 
 test('停止复核时总控保留已观察到的项目经理问题，直连失败、受阻与中断单独归类', () => {

@@ -173,7 +173,8 @@ export default function PilotRequestFlow({ requestId, progress, edges, selected,
             const { icon: Icon, kind } = roles[stage.key]
             const name = stage.key === 'plan' || stage.key === 'manager' ? roles[stage.key].name : stage.name
             const timestamp = stage.event?.timestamp
-            const className = `stage workflow-node ${stage.state}${stage.key === active ? ' active' : ''}`
+            const live = stage.event && stage.state === 'running' ? ' live' : ''
+            const className = `stage workflow-node ${stage.state}${live}${stage.key === active ? ' active' : ''}`
             const card = <>
               <span className="stage-top">
                 <span className={`step-icon ${kind}`}><Icon size={19} aria-hidden="true" /></span>
