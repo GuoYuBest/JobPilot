@@ -49,6 +49,13 @@ from .pilot_developer import (
     reserve_direct_route,
     save_pilot_developer_review,
 )
+from .pilot_repair import (
+    PilotRepairReview,
+    find_pilot_repair_history,
+    record_pilot_repair_decision,
+    reserve_pilot_repair,
+)
+from .pilot_repair import claim_pilot_repair as _claim_pilot_repair
 from .pilot_submissions import (
     PilotSubmission,
     get_pilot_owner,
@@ -86,9 +93,11 @@ __all__ = [
     "TaskDecision",
     "begin_pilot_planning",
     "claim_pilot_developer",
+    "claim_pilot_repair",
     "claim_pilot_tester",
     "decide_development_task",
     "find_pilot_developer_run",
+    "find_pilot_repair_history",
     "find_pilot_submission",
     "find_pilot_tester_run",
     "get_development_task",
@@ -98,6 +107,7 @@ __all__ = [
     "record_pilot_tester_stage",
     "resume_development",
     "review_pilot_manager",
+    "review_pilot_test_failure",
     "run_development",
     "run_pilot",
 ]
@@ -213,6 +223,53 @@ def review_pilot_manager(
     return decision
 
 
+def review_pilot_test_failure(
+    *,
+    test_run: PilotTesterRun,
+    diagnosis: str,
+    authorized: bool,
+    execution_stopped: bool,
+) -> PilotDecision:
+    """原宿主确认有代码缺陷后，只让总控评阅这次失败一次。"""
+    snapshot = _validate_pilot_call(diagnosis)
+    review = reserve_pilot_repair(
+        test_run, diagnosis=diagnosis, authorized=authorized, execution_stopped=execution_stopped
+    )
+    decision = _invoke_pilot(
+        "根据本轮独测失败和宿主核实的缺陷判断是否返修。缺陷证据不足时停止。",
+        task_id=test_run.task_id,
+        planning_request_id=test_run.task_id,
+        allowed_actions=frozenset({"repair", "stop"}),
+        repair=review,
+        snapshot=snapshot,
+    )
+    record_pilot_repair_decision(review, decision)
+    if decision.action == "stop":
+        log_pilot_stage("pilot.repair.stopped", request_id=test_run.task_id)
+    return decision
+
+
+def claim_pilot_repair(
+    *,
+    test_run: PilotTesterRun,
+    authorized: bool,
+    role_available: bool,
+    decision: PilotDecision | None = None,
+) -> PilotDeveloperRun:
+    """认领同任务的一轮返修，真正启动角色仍由原宿主核实。"""
+    configure_llm_logging(capture_development_snapshot().development.logging)
+    run = _claim_pilot_repair(
+        decision=decision, test_run=test_run, authorized=authorized, role_available=role_available
+    )
+    history = find_pilot_repair_history(task_id=run.task_id)
+    round_number = next(item.round_number for item in history if item.repair_call_id == run.call_id)
+    event = ("pilot.repair.1.claimed", "pilot.repair.2.claimed", "pilot.repair.3.claimed")[
+        round_number - 1
+    ]
+    log_pilot_stage(event, request_id=run.task_id)
+    return run
+
+
 def _parse_pilot_manager(report: str | None, task_id: str) -> PilotManagerReport | None:
     if report is None:
         return None
@@ -268,6 +325,7 @@ def _invoke_pilot(
     manager: PilotManagerReport | None = None,
     manager_outcome: _ManagerOutcome | None = None,
     allowed_actions: frozenset[str] | None = None,
+    repair: PilotRepairReview | None = None,
     snapshot: DevelopmentSnapshot | None = None,
 ) -> PilotDecision:
     if snapshot is None:
@@ -279,7 +337,7 @@ def _invoke_pilot(
     settings = snapshot.development
     configure_llm_logging(settings.logging)
     started = perf_counter()
-    is_review = allowed_actions is not None
+    is_review = allowed_actions is not None and repair is None
     stage = "pilot.review" if is_review else "pilot.plan"
     with (
         use_development_snapshot(snapshot),
@@ -287,7 +345,10 @@ def _invoke_pilot(
         tracing_context(enabled=False),
         use_gemma_material(False),
     ):
-        if is_review:
+        if repair is not None:
+            log_event("request.resumed", "Pilot 独测失败复核", authorized=False, role=Role.PILOT)
+            log_pilot_stage("pilot.repair.reviewing")
+        elif is_review:
             log_event("request.resumed", "Pilot 规划复核", authorized=False, role=Role.PILOT)
             manager_status = manager.status if manager else manager_outcome or "unconfirmed"
             log_pilot_stage(f"pilot.manager.{manager_status}")
@@ -313,6 +374,12 @@ def _invoke_pilot(
                         if manager
                         else {"status": manager_outcome or "unavailable"}
                     )
+                if repair is not None:
+                    material["repair_review"] = {
+                        "round": repair.round_number,
+                        "failed_check_ids": repair.failed_check_ids,
+                        "verified_defect": repair.diagnosis,
+                    }
                 reply = invoke_role(
                     pilot,
                     text=text,
@@ -334,9 +401,10 @@ def _invoke_pilot(
             if decision.task_id != task_id:
                 raise ValueError("Pilot 决策回执的任务编号不一致")
             if allowed_actions is not None and decision.action not in allowed_actions:
-                raise ValueError("Pilot 的规划复核动作与当前阶段不符")
+                raise ValueError("Pilot 的复核动作与当前阶段不符")
             if planning_request_id is not None:
-                _log_pilot_decision(decision, is_review=is_review)
+                if repair is None:
+                    _log_pilot_decision(decision, is_review=is_review)
                 if not is_request_tracked(request_id):
                     raise MonitoringInterruptedError("无法核实本次 Pilot 决策记录")
             status = "completed"
@@ -348,11 +416,11 @@ def _invoke_pilot(
             stage_result = "unconfirmed"
             raise
         finally:
-            if planning_request_id is not None and status != "completed":
+            if planning_request_id is not None and repair is None and status != "completed":
                 log_pilot_stage(f"{stage}.{stage_result}")
             log_event(
                 "request.finished",
-                "Pilot 规划请求结束",
+                "Pilot 独测失败复核结束" if repair is not None else "Pilot 规划请求结束",
                 status=status,
                 elapsed_ms=round((perf_counter() - started) * 1000, 2),
             )

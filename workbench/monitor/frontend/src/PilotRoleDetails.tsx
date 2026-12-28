@@ -1,5 +1,6 @@
 import { Activity, Bot, ClipboardCheck, ListFilter, Terminal } from 'lucide-react'
 import { clockTime, roleName } from './labels'
+import { pilotRoundEvents } from './pilot-progress'
 import type { PilotProgress } from './pilot-progress'
 import './pilot-role-details.css'
 
@@ -26,8 +27,9 @@ function roleEvidence(progress: PilotProgress, stage: StageKey): DetailRow[] {
     const entry = progress.stages.find(stage => stage.key === key)
     return { title, value: entry?.label ?? '未记录', timestamp: entry?.event?.timestamp }
   }
-  const codexHandoff = progress.events.find(event => event.event === 'pilot.codex.started')
-  const developerHandoff = progress.events.find(event => event.event === 'pilot.developer.started')
+  const roundEvents = pilotRoundEvents(progress)
+  const codexHandoff = roundEvents.find(event => event.event === 'pilot.codex.started')
+  const developerHandoff = roundEvents.find(event => event.event === 'pilot.developer.started')
   if (stage === 'manager') return [
     status('manager', '规划回执'),
     { title: '需求文档', value: '阶段日志未记录' },
@@ -40,7 +42,7 @@ function roleEvidence(progress: PilotProgress, stage: StageKey): DetailRow[] {
     { title: '提交版本', value: '阶段日志未记录' },
   ]
   if (stage === 'developer') {
-    const receipt = progress.events.find(event => event.event === 'pilot.developer.ready')
+    const receipt = roundEvents.find(event => event.event === 'pilot.developer.ready')
     return [
       { title: '开发接手', value: developerHandoff ? '开发 Agent 已接手' : '未确认', timestamp: developerHandoff?.timestamp },
       { title: '开发自检', value: receipt ? '自检已回传' : '未记录', timestamp: receipt?.timestamp },
@@ -48,7 +50,7 @@ function roleEvidence(progress: PilotProgress, stage: StageKey): DetailRow[] {
     ]
   }
   if (stage === 'tester') {
-    const handoff = progress.events.find(event => event.event === 'pilot.tester.started')
+    const handoff = roundEvents.find(event => event.event === 'pilot.tester.started')
     return [
       { title: '原任务接手', value: handoff ? '测试 Agent 已接手' : '未确认', timestamp: handoff?.timestamp },
       status('tester', '独测结果'),

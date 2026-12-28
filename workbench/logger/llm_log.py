@@ -92,6 +92,12 @@ PILOT_STAGE_MESSAGES: dict[LiteralString, LiteralString] = {
     "pilot.tester.failed": "独立测试失败",
     "pilot.tester.blocked": "独立测试受阻",
     "pilot.tester.interrupted": "独立测试已中断",
+    "pilot.repair.reviewing": "总控 Agent 正在核对独测失败",
+    "pilot.repair.stopped": "总控 Agent 已停止自动返修",
+    "pilot.repair.exhausted": "三轮返修后独测仍失败，等待人工处理",
+    "pilot.repair.1.claimed": "开发 Agent 已认领第 1 轮返修",
+    "pilot.repair.2.claimed": "开发 Agent 已认领第 2 轮返修",
+    "pilot.repair.3.claimed": "开发 Agent 已认领第 3 轮返修",
 }
 
 
@@ -486,7 +492,7 @@ def log_pilot_stage(event: LiteralString, *, request_id: str | None = None) -> N
     message = PILOT_STAGE_MESSAGES[event]
     if event.endswith((".failed", ".invalid")):
         level = logging.ERROR
-    elif event.endswith((".interrupted", ".unconfirmed", ".blocked", ".stopped")):
+    elif event.endswith((".interrupted", ".unconfirmed", ".blocked", ".stopped", ".exhausted")):
         level = logging.WARNING
     else:
         level = logging.INFO

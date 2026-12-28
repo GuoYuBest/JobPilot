@@ -243,6 +243,8 @@ def claim_pilot_tester(
     role_available: bool,
 ) -> PilotTesterRun:
     """原宿主核对独立角色和检查授权后认领一次，工作区仍由原任务占用。"""
+    from .pilot_repair import require_pilot_repair_checks
+
     require_pilot_host()
     if (
         authorized is not True
@@ -274,6 +276,7 @@ def claim_pilot_tester(
             candidate_tree=_candidate_tree(baseline, reported),
             check_ids=check_ids,
         )
+        require_pilot_repair_checks(db, developer_run, check_ids, run.candidate_tree)
         db.execute(
             "UPDATE pilot_tester_runs SET call_id=?, candidate_tree=?, check_ids=?, "
             "state='claimed' WHERE task_id=? AND developer_call_id=?",
@@ -365,6 +368,8 @@ def record_pilot_tester_stage(
     verified_results: tuple[PilotTestResult, ...] | None = None,
 ) -> None:
     """独立测试宿主按原生句柄、实际逐项工具证据及已退出状态记账。"""
+    from .pilot_repair import is_last_pilot_repair
+
     require_pilot_host()
     if not isinstance(run, PilotTesterRun) or status not in _TRANSITIONS:
         raise ValueError("测试 Agent 阶段回执无效")
@@ -402,7 +407,16 @@ def record_pilot_tester_stage(
                 run.call_id,
             ),
         )
+        exhausted = (
+            status == "failed"
+            and any(item.outcome == "failed" for item in results or ())
+            and is_last_pilot_repair(
+                db, developer.PilotDeveloperRun(task_id=run.task_id, call_id=run.developer_call_id)
+            )
+        )
     log_pilot_stage(f"pilot.tester.{status}", request_id=run.task_id)
+    if exhausted:
+        log_pilot_stage("pilot.repair.exhausted", request_id=run.task_id)
 
 
 def verify_tester_before_developer_transition(

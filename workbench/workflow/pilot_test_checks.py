@@ -1,7 +1,10 @@
 """宿主独测会话与只投递固定检查 ID 的角色入口。"""
 
+import hashlib
+import json
 import os
 import re
+import sqlite3
 import stat
 import sys
 from collections.abc import Iterator, Sequence
@@ -24,7 +27,8 @@ from workbench.tools.tool_scope import ToolError
 from . import pilot_developer
 from .confirm_delivery import _git_commit
 from .pilot_submissions import get_pilot_owner, require_pilot_host
-from .pilot_tester import PilotTesterRun, verify_pilot_tester_candidate
+from .pilot_tester import PilotTesterRun, _read_run, verify_pilot_tester_candidate
+from .task_store import TaskConflictError, lock_task_store
 
 type CheckOperation = Literal[
     "pytest", "ruff", "mypy", "frontend_tests", "frontend_types", "frontend_build"
@@ -54,6 +58,43 @@ class PilotApprovedCheck:
     check_id: str
     operation: CheckOperation
     targets: tuple[str, ...] = ()
+
+
+def require_pilot_check_manifest(db: sqlite3.Connection, task_id: str) -> None:
+    """返修只接收首次独测时已锁定实际操作和目标的请求。"""
+    table = db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_test_check_manifests'"
+    ).fetchone()
+    if (
+        table is None
+        or db.execute(
+            "SELECT 1 FROM pilot_test_check_manifests WHERE task_id=?", (task_id,)
+        ).fetchone()
+        is None
+    ):
+        raise TaskConflictError("缺少原独测的固定检查清单，无法核实返修复验范围")
+
+
+def _bind_approved_checks(run: PilotTesterRun, approved: tuple[PilotApprovedCheck, ...]) -> None:
+    canonical = [(check.check_id, check.operation, check.targets) for check in approved]
+    digest = hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode()).digest()
+    with lock_task_store() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        active = _read_run(db, run.task_id)
+        if active is None or active.run != run or active.state != "claimed":
+            raise TaskConflictError("固定检查清单须关联当前已认领的独测")
+        db.execute("""CREATE TABLE IF NOT EXISTS pilot_test_check_manifests (
+            task_id TEXT PRIMARY KEY NOT NULL REFERENCES pilot_submissions(task_id),
+            digest BLOB NOT NULL
+        ) STRICT""")
+        db.execute(
+            "INSERT INTO pilot_test_check_manifests VALUES (?, ?) ON CONFLICT(task_id) DO NOTHING",
+            (run.task_id, digest),
+        )
+        if db.execute(
+            "SELECT digest FROM pilot_test_check_manifests WHERE task_id=?", (run.task_id,)
+        ).fetchone() != (digest,):
+            raise TaskConflictError("复验的检查编号、操作或目标与首次独测不一致")
 
 
 def _plain_directory(info: os.stat_result) -> bool:
@@ -347,6 +388,7 @@ def open_pilot_test_checks(
             raise RuntimeError("原任务已打开检查会话")
         _OPEN_RUNS.add(run.task_id)
     try:
+        _bind_approved_checks(run, approved)
         with _prepare_session(run, owner, root, approved) as session:
             yield session
     finally:

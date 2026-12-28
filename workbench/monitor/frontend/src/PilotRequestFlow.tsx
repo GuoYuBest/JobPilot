@@ -2,7 +2,7 @@ import { useId } from 'react'
 import { Activity, Bot, ClipboardCheck, Terminal } from 'lucide-react'
 
 import { clockTime, roleName } from './labels'
-import { pilotEventName } from './pilot-progress'
+import { pilotEventName, pilotRoundEvents } from './pilot-progress'
 import type { PilotProgress } from './pilot-progress'
 import type { LogEvent } from './trace'
 import type { WorkflowEdgeControls, WorkflowEdgeDetail } from './WorkflowEdgeDetails'
@@ -38,7 +38,8 @@ const eventEntry = (event: LogEvent) => ({
   timestamp: event.timestamp,
 })
 
-export function buildPilotRequestEdges({ events, stages }: PilotProgress): PilotRequestEdge[] {
+export function buildPilotRequestEdges(progress: PilotProgress): PilotRequestEdge[] {
+  const { events, stages, repairClaim } = progress
   const controller = roles.plan.name
   const manager = roles.manager.name
   const edges: PilotRequestEdge[] = []
@@ -68,7 +69,9 @@ export function buildPilotRequestEdges({ events, stages }: PilotProgress): Pilot
 
   const execution = stages.find(stage => stage.key === 'developer' || stage.key === 'codex')
   if (!execution) return edges
-  const executionEvents = events.filter(event => event.event.startsWith(`pilot.${execution.key}.`))
+  const roundEvents = pilotRoundEvents(progress)
+  const executionEvents = roundEvents.filter(event => event === repairClaim ||
+    event.event.startsWith(`pilot.${execution.key}.`))
   const handoff = executionEvents.filter(event => event.event.endsWith('.claimed') || event.event.endsWith('.started'))
   const started = handoff.some(event => event.event.endsWith('.started'))
   if (handoff.length) {
@@ -100,7 +103,7 @@ export function buildPilotRequestEdges({ events, stages }: PilotProgress): Pilot
   }
   const tester = stages.find(stage => stage.key === 'tester')
   if (tester?.event) {
-    const testerEvents = events.filter(event => event.event.startsWith('pilot.tester.'))
+    const testerEvents = roundEvents.filter(event => event.event.startsWith('pilot.tester.'))
     const testHandoff = testerEvents.filter(event => event.event.endsWith('.claimed') || event.event.endsWith('.started'))
     edges.push({
       id: 'test-handoff', label: '候选交接', from: execution.name, to: tester.name,
@@ -127,7 +130,7 @@ export default function PilotRequestFlow({ requestId, progress, edges, selected,
   onSelect: (stage: StageKey) => void
 }) {
   const arrow = useId()
-  const { stages, current, state, label } = progress
+  const { stages, current, state, label, repairRound } = progress
   const review = stages.find(stage => stage.key === 'review')
   const stageRoles = stages.filter(stage => stage.key !== 'review')
   const width = roleWidth + roleStep * (stageRoles.length - 1)
@@ -139,6 +142,7 @@ export default function PilotRequestFlow({ requestId, progress, edges, selected,
       <figcaption>
         <span>总控进度</span>
         <span className={`pill ${state}`} aria-live="polite">{label}</span>
+        {repairRound > 0 && <span className="pill">第 {repairRound} 轮返修</span>}
         {review?.event && <button type="button" className={`pill ${review.state}`}
           aria-pressed={selected === 'review'} aria-label={`${review.label} · 查看规划复核日志`}
           onClick={() => onSelect('review')}>{review.label}</button>}

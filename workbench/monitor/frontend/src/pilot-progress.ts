@@ -14,7 +14,22 @@ const stageLabels: Record<StageKey, string> = {
 
 type StageStatus = { state: State; label: string }
 type PilotStage = StageStatus & { key: StageKey; name: string; event?: LogEvent }
-export type PilotProgress = StageStatus & { stages: PilotStage[]; current: PilotStage; events: readonly LogEvent[] }
+export type PilotProgress = StageStatus & {
+  stages: PilotStage[]
+  current: PilotStage
+  events: readonly LogEvent[]
+  repairRound: number
+  repairClaim?: LogEvent
+}
+
+const repairClaims: ReadonlyMap<string, number> = new Map([
+  ['pilot.repair.1.claimed', 1],
+  ['pilot.repair.2.claimed', 2],
+  ['pilot.repair.3.claimed', 3],
+])
+const repairReview = 'pilot.repair.reviewing'
+const repairStop = 'pilot.repair.stopped'
+const repairExhausted = 'pilot.repair.exhausted'
 
 const statuses: ReadonlyMap<string, readonly [StageKey, State, string]> = new Map([
   ['pilot.plan.requested', ['plan', 'running', '已开始规划']],
@@ -95,8 +110,17 @@ const stale: Record<StageKey, string> = {
 }
 
 export function pilotEventName(event: string) {
+  const round = repairClaims.get(event)
+  if (round) return `开发 Agent · 已认领第 ${round} 轮返修`
+  if (event === repairReview) return '总控 Agent · 核对独测失败'
+  if (event === repairStop) return '总控 Agent · 已停止自动返修'
+  if (event === repairExhausted) return '总控 Agent · 三轮返修后独测仍失败'
   const status = statuses.get(event)
   if (status) return stageLabels[status[0]] + ' · ' + status[2]
+}
+
+export function pilotRoundEvents({ events, repairClaim }: PilotProgress): readonly LogEvent[] {
+  return repairClaim ? events.slice(events.indexOf(repairClaim)) : events
 }
 
 export function pilotProgress(events: LogEvent[], now: number, idleMs: number): PilotProgress | undefined {
@@ -104,16 +128,40 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
   const acceptedEvents: LogEvent[] = []
   let isPilot = false
   let latest: PilotStage | undefined
+  let repairRound = 0
+  let repairClaim: LogEvent | undefined
+  let repairControl: LogEvent | undefined
   for (const event of events) {
     if (event.role === 'pilot') isPilot = true
+    const activeDeveloper = observed.get('developer')?.event
+    const developerEvent = repairClaim && activeDeveloper === repairClaim ? 'pilot.developer.claimed' : activeDeveloper?.event
+    const testerEvent = observed.get('tester')?.event?.event
+    const nextRound = repairClaims.get(event.event)
+    if (nextRound || event.event === repairReview || event.event === repairStop || event.event === repairExhausted) {
+      if (developerEvent !== 'pilot.developer.ready' || testerEvent !== 'pilot.tester.failed' ||
+        repairControl?.event === repairStop || repairControl?.event === repairExhausted) continue
+      if (nextRound) {
+        if (nextRound !== repairRound + 1) continue
+        repairRound = nextRound
+        repairClaim = event
+        repairControl = undefined
+        latest = { key: 'developer', name: stageLabels.developer, state: 'unknown', label: '返修已认领，等待确认接手', event }
+        observed.set('developer', latest)
+        observed.delete('tester')
+      } else {
+        if (repairControl?.event === event.event ||
+          (event.event === repairExhausted) !== (repairRound === repairClaims.size)) continue
+        repairControl = event
+      }
+      acceptedEvents.push(event)
+      continue
+    }
     const status = statuses.get(event.event)
     if (!status) continue
     const [key, state, label] = status
     if (key !== 'tester') isPilot = true
     if (event.event === 'pilot.review.completed' && observed.get('manager')?.state !== 'success') continue
     const codexEvent = observed.get('codex')?.event?.event
-    const developerEvent = observed.get('developer')?.event?.event
-    const testerEvent = observed.get('tester')?.event?.event
     if (key === 'codex') {
       if (developerEvent || observed.get('review')?.state !== 'success' ||
         (state === 'running' ? codexEvent !== undefined : codexEvent !== 'pilot.codex.started')) continue
@@ -147,13 +195,22 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
   const manager = observed.get('manager')
   const current = latest?.event?.event === 'pilot.review.stopped' && manager && manager.state !== 'success'
     ? manager : latest ?? stages[0]
+  const progress = { stages, current, events: acceptedEvents, repairRound, repairClaim }
+  if (repairControl && current.event?.event === 'pilot.tester.failed') {
+    if (repairControl.event === repairExhausted)
+      return { ...progress, state: 'blocked', label: '三轮返修后独测仍失败，等待人工处理' }
+    if (repairControl.event === repairStop) return { ...progress, state: 'blocked', label: '总控已停止返修' }
+    const age = now - Date.parse(repairControl.timestamp)
+    if (age >= 0 && age < idleMs) return { ...progress, state: 'running', label: '总控正在核对独测失败' }
+    return { ...progress, state: 'unknown', label: '返修决定未确认' }
+  }
   if (current.key === 'tester' && current.state === 'success') {
-    return { stages, current, state: 'unknown', label: current.label, events: acceptedEvents }
+    return { ...progress, state: 'unknown', label: current.label }
   }
   if (current.state === 'success' && current.key !== 'codex' && current.key !== 'developer') {
     const next = current.key === 'plan' ? stageLabels.manager : stageLabels.review
     const label = current.key === 'review' ? current.label : `等待${next}`
-    return { stages, current, state: 'unknown', label, events: acceptedEvents }
+    return { ...progress, state: 'unknown', label }
   }
-  return { stages, current, state: current.state, label: latest ? current.label : '流程未确认', events: acceptedEvents }
+  return { ...progress, state: current.state, label: latest ? current.label : '流程未确认' }
 }
