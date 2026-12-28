@@ -27,6 +27,9 @@ ROOT = Path(__file__).resolve().parents[2]
 _GUIDE = Path(__file__).with_name("lessons.md")
 # 逐条固定经复核的规范化内容，工作树的文档变更不能自行扩充引用范围。
 _REVIEWED = {
+    "返修候选净差异与暂存授权分别核对": (
+        "c384eadb81045499314d9b8d177869a20ba2db6ffc1c93845ef8831b83daf15b"
+    ),
     "交付凭据异常导致桌面任务从列表消失": (
         "821a7010a0005914df293b6fc8f2793d397d57b888d8f571feedfd8966c1460c"
     ),
