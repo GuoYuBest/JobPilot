@@ -7,7 +7,7 @@ import re
 import sqlite3
 import stat
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass
@@ -35,7 +35,7 @@ type CheckOperation = Literal[
 ]
 type Outcome = Literal["passed", "failed", "unverified"]
 _OUTCOMES: tuple[Outcome, ...] = ("passed", "failed", "unverified")
-_SESSION = re.compile(r"pilot-checks-[0-9a-f]{32}")
+_SESSION = re.compile(r"pilot-(checks|sandbox)-[0-9a-f]{32}")
 _CHECK_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
 _PYTHON = {
     "pytest": check_tools.run_tests,
@@ -49,6 +49,16 @@ _SESSION_SECONDS = 3600
 _MAX_MAILBOX_ENTRIES = 160
 _SESSION_LOCK = Lock()
 _OPEN_RUNS: set[str] = set()
+PILOT_CHECK_COMMAND = (
+    "uv",
+    "run",
+    "--locked",
+    "--no-cache",
+    "--no-sync",
+    "python",
+    "-m",
+    "workbench.workflow.pilot_test_checks",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,11 +194,13 @@ def _open_directory(path: Path, parent: int | None = None) -> Iterator[int | Non
 
 
 @contextmanager
-def _mailbox_parent(root: Path, *, create: bool = False) -> Iterator[tuple[Path, int | None]]:
+def _mailbox_parent(
+    root: Path, *, sandbox: bool = False, create: bool = False
+) -> Iterator[tuple[Path, int | None]]:
     with ExitStack() as stack:
         directory = root
         descriptor = stack.enter_context(_open_directory(directory))
-        for name in ("output", "temp"):
+        for name in ("output", "tests" if sandbox else "temp"):
             directory /= name
             if create:
                 try:
@@ -398,7 +410,7 @@ class PilotTestCheckSession:
 
 @contextmanager
 def open_pilot_test_checks(
-    run: PilotTesterRun, checks: Sequence[PilotApprovedCheck]
+    run: PilotTesterRun, checks: Sequence[PilotApprovedCheck], *, sandbox_mailbox: bool = False
 ) -> Iterator[PilotTestCheckSession]:
     """可信宿主在认领后、启动角色前创建一次本机信箱。"""
     require_pilot_host()
@@ -412,11 +424,37 @@ def open_pilot_test_checks(
         _OPEN_RUNS.add(run.task_id)
     try:
         _bind_approved_checks(run, approved)
-        with _prepare_session(run, owner, root, approved) as session:
+        with _prepare_session(run, owner, root, approved, sandbox=sandbox_mailbox) as session:
             yield session
     finally:
         with _SESSION_LOCK:
             _OPEN_RUNS.remove(run.task_id)
+
+
+@contextmanager
+def _create_mailbox(root: Path, *, sandbox: bool) -> Iterator[tuple[Path, int | None]]:
+    prefix, directory = ("sandbox", "tests") if sandbox else ("checks", "temp")
+    name = f"pilot-{prefix}-{uuid4().hex}"
+    ignored = _git_commit(
+        "check-ignore", "-q", "--", f"output/{directory}/{name}/request", root=root
+    )
+    if ignored.returncode != 0:
+        raise ValueError("检查信箱必须位于项目忽略目录")
+    with _mailbox_parent(root, sandbox=sandbox, create=True) as (parent, descriptor):
+        path = parent / name
+        item = path if descriptor is None else name
+        # The native Windows restricted token needs the existing workspace ACL inheritance.
+        mode = 0o777 if sandbox and sys.platform == "win32" else 0o700
+        os.mkdir(item, mode=mode, dir_fd=descriptor)
+        identity = os.stat(item, dir_fd=descriptor, follow_symlinks=False)
+        try:
+            with _open_directory(path, descriptor) as mailbox_fd:
+                info = path.lstat() if mailbox_fd is None else os.fstat(mailbox_fd)
+                if not os.path.samestat(info, identity):
+                    raise OSError("检查信箱目录已变化")
+                yield path, mailbox_fd
+        finally:
+            _clean_mailbox(path, descriptor, identity)
 
 
 @contextmanager
@@ -425,40 +463,43 @@ def _prepare_session(
     owner: str,
     root: Path,
     approved: tuple[PilotApprovedCheck, ...],
+    *,
+    sandbox: bool,
 ) -> Iterator[PilotTestCheckSession]:
-    name = f"pilot-checks-{uuid4().hex}"
-    ignored = _git_commit("check-ignore", "-q", "--", f"output/temp/{name}/request", root=root)
-    if ignored.returncode != 0:
-        raise ValueError("检查信箱必须位于项目忽略目录")
-    with _mailbox_parent(root, create=True) as (parent, descriptor):
-        path = parent / name
-        item = path if descriptor is None else name
-        os.mkdir(item, mode=0o700, dir_fd=descriptor)
-        identity = os.stat(item, dir_fd=descriptor, follow_symlinks=False)
+    with _create_mailbox(root, sandbox=sandbox) as (path, descriptor):
+        session = PilotTestCheckSession(run, owner, approved, root, path, descriptor)
         try:
-            with _open_directory(path, descriptor) as mailbox_fd:
-                info = path.lstat() if mailbox_fd is None else os.fstat(mailbox_fd)
-                if not os.path.samestat(info, identity):
-                    raise OSError("检查信箱目录已变化")
-                session = PilotTestCheckSession(run, owner, approved, root, path, mailbox_fd)
-                try:
-                    yield session
-                finally:
-                    session._close()
+            yield session
         finally:
-            _clean_mailbox(path, descriptor, identity)
+            session._close()
+
+
+def probe_pilot_check_mailbox(root: Path, run_probe: Callable[[str, str], bool]) -> bool:
+    """验证固定检查入口可以写入和读回信箱。探针不关联任务或检查结果。"""
+    check_id = "preflight"
+    key = check_id.encode("ascii").hex()
+    with _create_mailbox(root, sandbox=True) as (path, descriptor):
+        _write_marker(path, descriptor, f"reply-{key}-passed")
+        return run_probe(path.name, check_id) and _marker(path, descriptor, f"request-{key}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """只接收会话名和检查 ID，输出观察到的固定结果。"""
     args = sys.argv[1:] if argv is None else argv
-    if len(args) != 2 or not _SESSION.fullmatch(args[0]) or not _CHECK_ID.fullmatch(args[1]):
+    if (
+        len(args) != 2
+        or not (session := _SESSION.fullmatch(args[0]))
+        or not _CHECK_ID.fullmatch(args[1])
+    ):
         print("invalid_request")
         return 2
     name, check_id = args
     key = check_id.encode("ascii").hex()
     try:
-        with _mailbox_parent(pilot_developer._ROOT) as (parent, parent_fd):
+        with _mailbox_parent(pilot_developer._ROOT, sandbox=session.group(1) == "sandbox") as (
+            parent,
+            parent_fd,
+        ):
             path = parent / name
             with _open_directory(path, parent_fd) as descriptor:
                 _write_marker(path, descriptor, f"request-{key}")

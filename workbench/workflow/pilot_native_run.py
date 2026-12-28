@@ -2,8 +2,10 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable
 from contextlib import suppress
 from math import ceil
@@ -16,6 +18,7 @@ from backend.config import get_development_settings
 from workbench.agents.pilot import PilotDecision
 from workbench.agents.pilot_tester import pilot_tester_role_args
 from workbench.logger import configure_llm_logging
+from workbench.logger.command_labels import _unwrap_shell
 from workbench.logger.llm_log import PilotNativeStage, log_pilot_native_metrics
 from workbench.logger.swe_tools import TOOL_TYPES, ToolReading, ToolStatus
 from workbench.logger.swe_usage import TurnMeter
@@ -26,21 +29,36 @@ from workbench.models.codex_workspace import (
 )
 from workbench.models.event_stream import READ_SIZE, EventLines
 from workbench.models.swe_driver import PILOT_PERMISSION_PROFILE, _pilot_mcp_overrides
+from workbench.monitor.backend.json_body import parse_unique_json
 
 from . import pilot_developer as developer
+from .confirm_delivery import _git_commit
 from .pilot_repair import find_pilot_repair_history
+from .pilot_review import PilotReviewRun, verify_pilot_review_candidate
 from .pilot_submissions import (
     get_pilot_owner,
     has_recorded_submission,
     require_pilot_host,
     validate_submission_id,
 )
+from .pilot_test_checks import PILOT_CHECK_COMMAND, probe_pilot_check_mailbox
 from .pilot_tester import PilotTesterRun, verify_pilot_tester_candidate
 from .task_store import read_task_store
 from .workspace_write import workspace_scope
 
 _ROOT = Path(__file__).resolve().parents[2]
-_ROLES = {"manager": "pilot_manager", "developer": "pilot_developer", "tester": "pilot_tester"}
+type _RoleStage = PilotNativeStage | Literal["reviewer"]
+type _RoleRun = developer.PilotDeveloperRun | PilotTesterRun | PilotReviewRun
+_ROLES = {
+    "manager": "pilot_manager",
+    "developer": "pilot_developer",
+    "tester": "pilot_tester",
+    "reviewer": "pilot_reviewer",
+}
+_WORKSPACE_PROFILE = ":workspace"
+_LOCAL_ONLY = "sandbox_workspace_write.network_access=false"
+_REVIEWER_FILE = _ROOT / "workbench" / "agents" / "pilot-reviewer.toml"
+_PREFLIGHT_SECONDS = 20
 _SANDBOX_TYPES = {
     ":read-only": "readOnly",
     ":workspace": "workspaceWrite",
@@ -66,6 +84,47 @@ class PilotNativeRunError(RuntimeError):
     """协议或结束状态无法核实。原宿主应保留原任务占用并核对现场。"""
 
 
+def preflight_pilot_tester() -> bool:
+    """认领前用相同工作区沙箱和固定入口核对信箱读写，不启动模型。"""
+    require_pilot_host()
+    settings = get_development_settings()
+    if not settings.enabled:
+        return False
+    try:
+        executable = resolve_codex_cli(settings)
+        env = build_child_environment()
+
+        def run_probe(name: str, check_id: str) -> bool:
+            completed = subprocess.run(
+                [
+                    executable,
+                    "sandbox",
+                    "-P",
+                    _WORKSPACE_PROFILE,
+                    "-C",
+                    str(_ROOT),
+                    "-c",
+                    _LOCAL_ONLY,
+                    "--",
+                    *PILOT_CHECK_COMMAND,
+                    name,
+                    check_id,
+                ],
+                cwd=_ROOT,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=_PREFLIGHT_SECONDS,
+                check=False,
+            )
+            return completed.returncode == 0 and completed.stdout.strip() == b"passed"
+
+        return probe_pilot_check_mailbox(_ROOT, run_probe)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def _obj(value: object) -> _Object:
     return value if isinstance(value, dict) else {}
 
@@ -78,6 +137,27 @@ def _id(value: object) -> str:
 
 def _raw_report(value: object) -> str | None:
     return value if isinstance(value, str) and value.strip() and len(value) <= _MAX_REPORT else None
+
+
+def _observed_review_diff(item: _Object, expected: str) -> bool:
+    if (
+        item.get("type") != "commandExecution"
+        or item.get("status") != "completed"
+        or type(item.get("exitCode")) is not int
+        or item["exitCode"] != 0
+        or not isinstance(item.get("cwd"), str)
+        or Path(item["cwd"]) != _ROOT
+        or not isinstance(item.get("command"), str)
+        or len(item["command"]) > 4096
+        or not isinstance(item.get("aggregatedOutput"), str)
+        or "diff --git " not in item["aggregatedOutput"]
+    ):
+        return False
+    try:
+        _, body = _unwrap_shell(item["command"].strip())
+    except ValueError:
+        return False
+    return re.sub(r"[ \t]+", " ", body.strip(" \t")) == expected
 
 
 class _ChildTurn:
@@ -201,7 +281,13 @@ class _ChildTurn:
 
 class _Session:
     def __init__(
-        self, stage: PilotNativeStage, profile: str, message: str, on_started: Callable[[], None]
+        self,
+        stage: _RoleStage,
+        profile: str,
+        message: str,
+        on_started: Callable[[], None],
+        *,
+        review_command: str | None = None,
     ) -> None:
         self.role = _ROLES[stage]
         self.profile, self.message, self.on_started = profile, message, on_started
@@ -214,6 +300,8 @@ class _Session:
         self.spawn_id = ""
         self.waited_report: tuple[str, str] | None = None
         self.error: Exception | None = None
+        self.review_command = review_command
+        self.review_diff_read = False
         self.lines = EventLines(self.receive)
         self.send(
             "initialize",
@@ -381,6 +469,10 @@ class _Session:
             self.send("thread/read", {"threadId": key, "includeTurns": False}, 5)
         elif self.turn is not None:
             self.turn.observe(method, params, when_ns, bound=self.bound)
+            if self.review_command and self.bound and method == "item/completed":
+                self.review_diff_read |= _observed_review_diff(
+                    _obj(params.get("item")), self.review_command
+                )
         else:
             raise PilotNativeRunError("原生子角色计量早于轮次启动")
 
@@ -446,10 +538,19 @@ class _Session:
         if not self.done or not self.turn or self.turn.status != "completed":
             raise PilotNativeRunError("未核实原生子角色完成")
         if self.turn.final is not None:
-            return self.turn.final[1]
-        if self.waited_report is not None and self.waited_report[0] == self.child:
-            return self.waited_report[1]
-        raise PilotNativeRunError("未获得匹配子角色的实际最终回执")
+            report = self.turn.final[1]
+        elif self.waited_report is not None and self.waited_report[0] == self.child:
+            report = self.waited_report[1]
+        else:
+            raise PilotNativeRunError("未获得匹配子角色的实际最终回执")
+        if self.review_command and not self.review_diff_read:
+            try:
+                blocked = _obj(parse_unique_json(report)).get("status") == "blocked"
+            except (ValueError, RecursionError):
+                blocked = False
+            if not blocked:
+                raise PilotNativeRunError("未核实只读审查角色读取原候选的 Git 差异")
+        return report
 
 
 def _exchange(child: subprocess.Popen[bytes], session: _Session, timeout_seconds: float) -> None:
@@ -502,8 +603,8 @@ def _native_round(run: developer.PilotDeveloperRun | PilotTesterRun | None) -> i
 
 def _approved_context(
     task_id: str,
-    stage: PilotNativeStage,
-    run: developer.PilotDeveloperRun | PilotTesterRun | None,
+    stage: _RoleStage,
+    run: _RoleRun | None,
     dispatch: PilotDecision | None,
 ) -> _Object:
     owner = get_pilot_owner()
@@ -546,17 +647,43 @@ def _approved_context(
         ):
             verify_pilot_tester_candidate(run, owner=owner, state="claimed")
             return run.model_dump()
+        elif (
+            stage == "reviewer"
+            and dispatch is None
+            and isinstance(run, PilotReviewRun)
+            and run.task_id == task_id
+        ):
+            baseline, reviewed_paths = verify_pilot_review_candidate(run, state="claimed")
+            path = _REVIEWER_FILE.relative_to(_ROOT).as_posix()
+            try:
+                source = _git_commit("show", f"{baseline}:{path}", root=_ROOT)
+                if source.returncode or _REVIEWER_FILE.resolve(strict=True) != _REVIEWER_FILE:
+                    raise OSError
+                current = tomllib.loads(_REVIEWER_FILE.read_text("utf-8"))
+                original = tomllib.loads(source.stdout.decode("utf-8"))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                raise PilotNativeRunError("无法核实基线的只读审查角色配置") from None
+            if current != original:
+                raise PilotNativeRunError("候选包含未生效的只读审查角色配置")
+            return run.model_dump() | {
+                "baseline_commit": baseline,
+                "changed_paths": reviewed_paths,
+                "immutable_diff_command": (
+                    "git --no-pager --no-replace-objects diff --no-ext-diff --no-textconv "
+                    f"{baseline} {run.candidate_tree}"
+                ),
+            }
     raise PermissionError("缺少本轮同号的原生角色派发或认领凭据")
 
 
 def run_pilot_native_role(
     task_id: str,
     *,
-    stage: PilotNativeStage,
+    stage: _RoleStage,
     message: str,
     authorized: bool,
     on_started: Callable[[], None],
-    run: developer.PilotDeveloperRun | PilotTesterRun | None = None,
+    run: _RoleRun | None = None,
     dispatch: PilotDecision | None = None,
     permission_profile: Literal[":danger-full-access"] | None = None,
     timeout_seconds: float = 600,
@@ -569,7 +696,7 @@ def run_pilot_native_role(
         or stage not in _ROLES
         or (
             permission_profile is not None
-            and (permission_profile != PILOT_PERMISSION_PROFILE or stage == "manager")
+            and (permission_profile != PILOT_PERMISSION_PROFILE or stage in ("manager", "reviewer"))
         )
         or not callable(on_started)
         or not isinstance(message, str)
@@ -583,13 +710,15 @@ def run_pilot_native_role(
         raise PilotNativeRunError("本宿主已有原生运行待完成")
     try:
         context = _approved_context(task_id, stage, run, dispatch)
-        round_number = _native_round(run)
+        round_number = 0 if isinstance(run, PilotReviewRun) else _native_round(run)
         settings = get_development_settings()
         if not settings.enabled:
             raise PermissionError("工作台开发调用未启用")
         configure_llm_logging(settings.logging)
         executable = resolve_codex_cli(settings)
-        profile = permission_profile or (":read-only" if stage == "manager" else ":workspace")
+        profile = permission_profile or (
+            ":read-only" if stage in ("manager", "reviewer") else _WORKSPACE_PROFILE
+        )
         prompt = (
             f"你是协调进程。只通过原生 spawn_agent 启动一名 {_ROLES[stage]}，"
             "agent_type 必须精确匹配，"
@@ -600,7 +729,9 @@ def run_pilot_native_role(
             + "\n原始任务材料\n"
             + message
         )
-        session = _Session(stage, profile, prompt, on_started)
+        session = _Session(
+            stage, profile, prompt, on_started, review_command=context.get("immutable_diff_command")
+        )
         args = [
             executable,
             "app-server",
@@ -620,7 +751,7 @@ def run_pilot_native_role(
             "-c",
             'approval_policy="never"',
             "-c",
-            "sandbox_workspace_write.network_access=false",
+            _LOCAL_ONLY,
             "-c",
             f'shell_environment_policy.set.{CHILD_MARKER}="1"',
         ]
@@ -639,6 +770,17 @@ def run_pilot_native_role(
             args.extend(("--disable", "shell_tool"))
         if stage == "tester":
             args.extend(pilot_tester_role_args())
+        elif stage == "reviewer":
+            with _REVIEWER_FILE.open("rb") as role_file:
+                description = json.dumps(tomllib.load(role_file)["description"], ensure_ascii=False)
+            args.extend(
+                (
+                    "-c",
+                    f"agents.pilot_reviewer.description={description}",
+                    "-c",
+                    f"agents.pilot_reviewer.config_file={json.dumps(_REVIEWER_FILE.as_posix())}",
+                )
+            )
         clean_finish = False
         try:
             env = build_child_environment()
@@ -664,7 +806,7 @@ def run_pilot_native_role(
         except (OSError, subprocess.SubprocessError):
             raise PilotNativeRunError("无法核实原生进程运行或退出") from None
         finally:
-            if session.bound and session.turn is not None:
+            if stage != "reviewer" and session.bound and session.turn is not None:
                 metrics = session.turn.metrics(clean_finish=clean_finish)
                 metrics["native_round"] = round_number
                 try:

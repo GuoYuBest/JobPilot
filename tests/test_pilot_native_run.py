@@ -2,16 +2,18 @@
 
 import json
 import subprocess
+import tomllib
 from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
 from workbench.workflow import pilot_native_run as native
 from workbench.workflow.pilot_developer import PilotDeveloperRun
+from workbench.workflow.pilot_test_checks import PILOT_CHECK_COMMAND
 from workbench.workflow.pilot_tester import PilotTesterRun
 
 
@@ -27,8 +29,25 @@ def _notice(session: native._Session, method: str, **params: Any) -> None:
     _send(session, method=method, params=params)
 
 
-def _start(callback: Callable[[], None] = lambda: None) -> native._Session:
-    s = native._Session("tester", ":workspace", "approved message", callback)
+_REVIEW_COMMAND = (
+    f"git --no-pager --no-replace-objects diff --no-ext-diff --no-textconv {'a' * 40} {'b' * 40}"
+)
+
+
+def _start(
+    callback: Callable[[], None] = lambda: None,
+    *,
+    stage: Literal["tester", "reviewer"] = "tester",
+) -> native._Session:
+    reviewer = stage == "reviewer"
+    profile = ":read-only" if reviewer else ":workspace"
+    s = native._Session(
+        stage,
+        profile,
+        "approved message",
+        callback,
+        review_command=_REVIEW_COMMAND if reviewer else None,
+    )
     _reply(s, 1)
     _reply(s, 2, config={})
     _reply(
@@ -38,8 +57,8 @@ def _start(callback: Callable[[], None] = lambda: None) -> native._Session:
         cwd=str(native._ROOT),
         runtimeWorkspaceRoots=[str(native._ROOT)],
         approvalPolicy="never",
-        activePermissionProfile={"id": ":workspace"},
-        sandbox={"type": "workspaceWrite"},
+        activePermissionProfile={"id": profile},
+        sandbox={"type": "readOnly" if reviewer else "workspaceWrite"},
     )
     _notice(s, "turn/started", threadId="root", turn={"id": "root-turn"})
     _reply(s, 4, turn={"id": "root-turn"})
@@ -59,9 +78,7 @@ def _bind(s: native._Session, *, role: str = "pilot_tester", parent: str = "root
             "parentThreadId": parent,
             "agentRole": role,
             "source": {
-                "subAgent": {
-                    "thread_spawn": {"parent_thread_id": "root", "agent_role": "pilot_tester"}
-                }
+                "subAgent": {"thread_spawn": {"parent_thread_id": "root", "agent_role": s.role}}
             },
         },
     )
@@ -101,6 +118,59 @@ def _finish(s: native._Session) -> None:
     _notice(s, "turn/completed", threadId="child", turn={"id": "child-turn", "status": "completed"})
     _notice(s, "turn/completed", threadId="root", turn={"id": "root-turn", "status": "completed"})
     assert s.error is None
+
+
+@pytest.mark.parametrize(
+    ("command", "code", "output", "status", "accepted"),
+    [
+        (_REVIEW_COMMAND, 0, "diff --git a/a b/a", "passed", True),
+        (
+            f'powershell.exe -NoProfile -Command "{_REVIEW_COMMAND}"',
+            0,
+            "diff --git a/a b/a",
+            "defects",
+            True,
+        ),
+        (_REVIEW_COMMAND, 1, "diff --git a/a b/a", "passed", False),
+        (_REVIEW_COMMAND, 0, "", "passed", False),
+        (_REVIEW_COMMAND + " | Out-Null", 0, "diff --git a/a b/a", "passed", False),
+        (_REVIEW_COMMAND.replace("b" * 40, "c" * 40), 0, "diff --git a/a b/a", "passed", False),
+        ("", 0, "", "blocked", True),
+        ("", 0, "", "defects", False),
+    ],
+)
+def test_reviewer_verdict_requires_immutable_diff_from_bound_child(
+    command: str, code: int, output: str, status: str, accepted: bool
+) -> None:
+    s = _start(stage="reviewer")
+    _bind(s, role="pilot_reviewer")
+    if command:
+        _item(
+            s,
+            "item/completed",
+            id="diff",
+            type="commandExecution",
+            command=command,
+            status="completed",
+            cwd=str(native._ROOT),
+            exitCode=code,
+            aggregatedOutput=output,
+        )
+    report = json.dumps({"status": status})
+    _item(
+        s,
+        "item/completed",
+        id="report",
+        type="agentMessage",
+        phase="final_answer",
+        text=report,
+    )
+    _finish(s)
+    if accepted:
+        assert s.report() == report
+    else:
+        with pytest.raises(native.PilotNativeRunError, match="读取原候选"):
+            s.report()
 
 
 def test_live_child_binding_ignores_root_usage_and_deduplicates_totals_and_tools() -> None:
@@ -375,16 +445,92 @@ def test_launch_disables_inherited_mcp_using_actual_environment(
         )
 
 
-def test_manager_never_accepts_full_access(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("stage", ["manager", "reviewer"])
+def test_read_only_roles_never_accept_full_access(
+    monkeypatch: pytest.MonkeyPatch, stage: Literal["manager", "reviewer"]
+) -> None:
     monkeypatch.setattr(native, "require_pilot_host", lambda: None)
     with pytest.raises(ValueError, match="缺少有效授权"):
         native.run_pilot_native_role(
             "a" * 32,
-            stage="manager",
+            stage=stage,
             message="任务",
             authorized=True,
             on_started=lambda: None,
             permission_profile=":danger-full-access",
+        )
+
+
+@pytest.mark.parametrize("mode", ["passed", "failed", "timeout"])
+def test_tester_preflight_uses_identical_sandbox_and_approved_command(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    role_file = native._ROOT / "workbench/agents/pilot-tester.toml"
+    role = tomllib.loads(role_file.read_text(encoding="utf-8"))
+    assert " ".join(PILOT_CHECK_COMMAND) in role["developer_instructions"]
+
+    def probe(root: Path, command: Callable[[str, str], bool]) -> bool:
+        assert root == native._ROOT
+        return command("pilot-sandbox-" + "a" * 32, "preflight")
+
+    def execute(args: list[str], **options: Any) -> subprocess.CompletedProcess[bytes]:
+        assert args == [
+            "fake-codex",
+            "sandbox",
+            "-P",
+            ":workspace",
+            "-C",
+            str(native._ROOT),
+            "-c",
+            "sandbox_workspace_write.network_access=false",
+            "--",
+            *PILOT_CHECK_COMMAND,
+            "pilot-sandbox-" + "a" * 32,
+            "preflight",
+        ]
+        assert options["env"] == {"JOBPILOT_CODEX_CHILD": "1"}
+        assert options["stdin"] == options["stderr"] == subprocess.DEVNULL
+        assert options["timeout"] == 20
+        if mode == "timeout":
+            raise subprocess.TimeoutExpired(args, 20)
+        return subprocess.CompletedProcess(args, 0 if mode == "passed" else 2, b"passed\r\n")
+
+    monkeypatch.setattr(native, "require_pilot_host", lambda: None)
+    monkeypatch.setattr(native, "get_development_settings", lambda: SimpleNamespace(enabled=True))
+    monkeypatch.setattr(native, "resolve_codex_cli", lambda _: "fake-codex")
+    monkeypatch.setattr(native, "build_child_environment", lambda: {"JOBPILOT_CODEX_CHILD": "1"})
+    monkeypatch.setattr(native, "probe_pilot_check_mailbox", probe)
+    monkeypatch.setattr(subprocess, "run", execute)
+    assert native.preflight_pilot_tester() is (mode == "passed")
+
+
+def test_reviewer_starts_in_read_only_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    def open_process(args: list[str], **options: Any) -> nullcontext[SimpleNamespace]:
+        assert (
+            f"agents.pilot_reviewer.config_file={json.dumps(native._REVIEWER_FILE.as_posix())}"
+            in args
+        )
+        assert "sandbox_workspace_write.network_access=false" in args
+        return nullcontext(SimpleNamespace(poll=lambda: 0))
+
+    def exchange(child: Any, session: native._Session, timeout: float) -> None:
+        assert session.profile == ":read-only" and session.role == "pilot_reviewer"
+        raise native.PilotNativeRunError("verified reviewer setup")
+
+    monkeypatch.setattr(native, "require_pilot_host", lambda: None)
+    monkeypatch.setattr(native, "_approved_context", lambda *args: {})
+    monkeypatch.setattr(
+        native, "get_development_settings", lambda: SimpleNamespace(enabled=True, logging=None)
+    )
+    monkeypatch.setattr(native, "configure_llm_logging", lambda _: None)
+    monkeypatch.setattr(native, "resolve_codex_cli", lambda _: "fake-codex")
+    monkeypatch.setattr(native, "build_child_environment", dict)
+    monkeypatch.setattr(native, "_pilot_mcp_overrides", lambda *args: [])
+    monkeypatch.setattr(subprocess, "Popen", open_process)
+    monkeypatch.setattr(native, "_exchange", exchange)
+    with pytest.raises(native.PilotNativeRunError, match="verified reviewer setup"):
+        native.run_pilot_native_role(
+            "a" * 32, stage="reviewer", message="任务", authorized=True, on_started=lambda: None
         )
 
 

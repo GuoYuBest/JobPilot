@@ -9,3 +9,7 @@ config_file = "../workbench/agents/pilot-developer.toml"
 [agents.pilot_tester]
 description = "在原任务编号下对指定候选版本独立执行宿主批准的检查并回传结果。"
 config_file = "../workbench/agents/pilot-tester.toml"
+
+[agents.pilot_reviewer]
+description = "独立只读核对同号已独测候选的实际改动及交付证据。"
+config_file = "../workbench/agents/pilot-reviewer.toml"

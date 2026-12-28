@@ -1,16 +1,16 @@
 # 工作台 Agent
 
-本目录维护 Pilot 的运行角色，以及原生项目经理、开发和测试 Agent 的定义与回执契约。五个旧工作台角色已退役。
+本目录维护 Pilot 的运行角色，以及原生项目经理、开发、测试和只读审查 Agent 的定义与回执契约。五个旧工作台角色已退役。
 
 ## 角色注册
 
-`ROLE_REGISTRY` 只注册 Pilot。原生项目经理、开发和测试 Agent 由[项目 Codex 配置](../../.codex/config.toml)按名加载。「Agent 管理」展示角色公开信息。宿主实际可用的角色以当前会话的启动验证为准。旧角色编号与能力标识用于核对历史记录。
+`ROLE_REGISTRY` 只注册 Pilot。其余原生角色由[项目 Codex 配置](../../.codex/config.toml)按名加载。「Agent 管理」展示角色公开信息。宿主实际可用的角色以当前会话的启动验证为准。旧角色编号与能力标识用于核对历史记录。
 
 ## 主 Agent
 
 宿主通过 [`run_pilot(text, task_id=...)`](../workflow/entry.py) 单独调用 Pilot。输入是本轮目标和已核实的阶段材料，返回包含 `task_id`、`action`、`reason` 的[决策建议](pilot.py)。调用沿用角色的 LangChain 提示模板、Codex 适配器和 Pydantic 输出校验。Codex 适配器使用 `:danger-full-access`，继续禁用 Shell 和外部操作工具。编号用于核对回执归属。结果未知、工具失败或执行中断应建议暂停并保留现有证据。
 
-单独调用 Pilot 只返回建议。桌面宿主可使用下面的原生项目经理规划流程提交回执。普通意图路由、原任务恢复和独立评测沿用原有角色范围。
+单独调用 Pilot 时返回决策建议。开发回执已签收后，可信桌面宿主可调用 [Pilot 验收工作流](../workflow/README.md#可信桌面验收编排)，由 LangChain 编排固定检查和独立只读审查。普通意图路由、原任务恢复和独立评测沿用原有角色范围。
 
 ## Pilot 项目经理
 
@@ -39,7 +39,7 @@
 
 项目 Codex 配置从 [pilot-tester.toml](pilot-tester.toml) 加载测试角色。需要显式传入启动参数的可信宿主可沿用 [`pilot_tester_role_args()`](pilot_tester.py) 读取同一角色定义。宿主必须实际核对当前会话能够按名启动 `pilot_tester` 和 `pilot_developer`。若既有会话无法识别角色，先核对加载了本项目配置的会话，保留原任务状态。角色配置继承实际会话沙箱，测试职责要求只读被测源码。
 
-原生开发完成后，按[可信桌面验收编排](../workflow/README.md#可信桌面验收编排)使用 `--native-tester`。该进程会同时持有固定检查会话和真实测试角色的回执，并把逐项结果签收到原任务。总控复核和同号返修沿用现有协议。以下阶段接口供独立核对和故障排查。
+原生开发完成后，按[可信桌面验收编排](../workflow/README.md#可信桌面验收编排)使用 `--pilot-workflow`。该进程会同时持有固定检查会话和真实测试角色的回执，并把逐项结果签收到原任务。独测通过后启动 `pilot_reviewer`。总控复核和同号返修沿用现有协议。以下阶段接口供独立核对和故障排查。
 
 1. 开发 `ready` 且开发进程退出后，原聊天宿主核对本轮获批准的检查、独立角色和当前 Git 差异。给每项检查稳定的 `check_id`，通过 [`claim_pilot_tester(developer_run=run, check_ids=ids, authorized=True, role_available=True)`](../workflow/entry.py) 认领并获得原任务编号、开发调用编号、测试调用编号和候选树。保持原任务占用。已认领或结果未知时用 `find_pilot_tester_run(task_id=...)` 回查。
 2. 原宿主按[检查会话入口](../workflow/README.md#原生独测检查会话)配置批准的检查。按名启动一名未参与实现的 `pilot_tester`，传入认领数据、会话名、检查 ID 和验收标准。用实际原生句柄确认启动后记录 `record_pilot_tester_stage(run=test_run, status="started")`，再激活会话。角色在项目根目录逐项运行固定 CLI，按实际回显报告结果。候选来自当前未提交工作树。
@@ -47,6 +47,10 @@
 4. 确认独测失败且缺陷可定位到原授权路径时，由原宿主按[同号独测返修](../workflow/README.md#同号独测返修)交总控复核。批准后用新开发调用处理同一个任务，再按原检查清单独测。通过即结束返修，同一任务最多三轮。
 
 原生角色计量要求宿主能核对当前角色的实时事件。项目中的[临时运行与计量入口](../workflow/README.md#原生角色运行与计量)可用于授权联调。测试角色首次通过绑定校验时，由宿主回调登记 `started` 并激活固定检查会话。
+
+## 独立只读审查 Agent
+
+Pilot 在核实独测通过后启动 [`pilot_reviewer`](pilot-reviewer.toml)。临时会话使用只读沙箱，输入绑定已通过独测的 Git 树、开发基线和本轮批准的审查范围。通过和缺陷回执须有真实审查角色成功读取该基线到候选树的固定 Git 差异事件。原任务继续沿用既有交付核验。
 
 ## 工作台资料隔离
 

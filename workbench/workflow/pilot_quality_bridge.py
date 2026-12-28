@@ -6,7 +6,7 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import Annotated, Literal, TextIO
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from workbench.monitor.backend.json_body import parse_unique_json
 
@@ -17,6 +17,7 @@ from .pilot_quality import PilotDefect, pilot_quality_repair_paths, run_pilot_qu
 from .pilot_submissions import require_pilot_host
 from .pilot_test_checks import PilotApprovedCheck
 from .pilot_tester import PilotTesterRun, PilotTesterSnapshot
+from .pilot_workflow import run_pilot_workflow
 
 _MAX_LINE = 32_768
 
@@ -29,6 +30,12 @@ class _Start(BaseModel):
     authorized: Literal[True]
     tester_available: Literal[True]
     developer_available: Literal[True]
+
+
+class _WorkflowStart(_Start):
+    review_scope: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)
+    ]
 
 
 class PilotQualityProtocolError(RuntimeError):
@@ -126,12 +133,36 @@ def _run_native_tester(run: PilotTesterRun, mailbox: str, on_started: Callable[[
         raise UnconfirmedResultError("原生测试调用结果待核实") from None
 
 
-def serve_pilot_quality(source: TextIO, target: TextIO, *, native_tester: bool = False) -> None:
+def serve_pilot_quality(
+    source: TextIO, target: TextIO, *, native_tester: bool = False, pilot_workflow: bool = False
+) -> None:
     """连接限定于原桌面宿主，角色报告和工具输出不写协议日志。"""
     require_pilot_host()
     host = _Host(source, target)
     start = host.read_line()
     parse_unique_json(start)
+    if pilot_workflow:
+        workflow_request = _WorkflowStart.model_validate_json(start)
+        workflow = run_pilot_workflow(
+            developer_run=workflow_request.developer_run,
+            checks=workflow_request.checks,
+            authorized=workflow_request.authorized,
+            tester_available=workflow_request.tester_available,
+            developer_available=workflow_request.developer_available,
+            review_scope=workflow_request.review_scope,
+            run_tester=_run_native_tester,
+            run_repair=host.repair,
+            diagnose_failure=host.diagnose,
+        )
+        quality = workflow.quality
+        host.emit(
+            "finished",
+            status=workflow.status,
+            developer_run=quality.developer_run.model_dump(),
+            test_run=quality.test_run.model_dump() if quality.test_run else None,
+            review=workflow.review.model_dump() if workflow.review else None,
+        )
+        return
     request = _Start.model_validate_json(start)
     result = run_pilot_quality_loop(
         developer_run=request.developer_run,
@@ -142,6 +173,7 @@ def serve_pilot_quality(source: TextIO, target: TextIO, *, native_tester: bool =
         run_tester=_run_native_tester if native_tester else host.test,
         run_repair=host.repair,
         diagnose_failure=host.diagnose,
+        sandbox_mailbox=native_tester,
     )
     host.emit(
         "finished",
@@ -153,10 +185,19 @@ def serve_pilot_quality(source: TextIO, target: TextIO, *, native_tester: bool =
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--native-tester", action="store_true", help="由当前宿主直接运行独测")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--native-tester", action="store_true", help="由当前宿主直接运行独测")
+    modes.add_argument(
+        "--pilot-workflow", action="store_true", help="由 Pilot 推进预检、独测与只读审查"
+    )
     args = parser.parse_args(argv)
     try:
-        serve_pilot_quality(sys.stdin, sys.stdout, native_tester=args.native_tester)
+        serve_pilot_quality(
+            sys.stdin,
+            sys.stdout,
+            native_tester=args.native_tester,
+            pilot_workflow=args.pilot_workflow,
+        )
     except Exception:
         # 未知状态由原宿主查证。保留 DB 中已签收的阶段，不输出诊断输入或回执。
         print("Pilot 验收编排停止，请按原任务查询当前状态", file=sys.stderr)

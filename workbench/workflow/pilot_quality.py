@@ -22,6 +22,7 @@ from .workspace_write import workspace_scope
 
 type PilotQualityStatus = Literal[
     "passed_waiting_review",
+    "preflight_blocked",
     "stopped",
     "needs_diagnosis",
     "blocked",
@@ -60,6 +61,8 @@ def _test_candidate(
     developer_run: developer.PilotDeveloperRun,
     checks: tuple[PilotApprovedCheck, ...],
     run_tester: _Tester,
+    *,
+    sandbox_mailbox: bool,
 ) -> PilotTesterSnapshot:
     from . import entry
 
@@ -71,7 +74,12 @@ def _test_candidate(
         authorized=True,
         role_available=True,
     )
-    with open_pilot_test_checks(test_run, checks) as session:
+    mailbox = (
+        open_pilot_test_checks(test_run, checks, sandbox_mailbox=True)
+        if sandbox_mailbox
+        else open_pilot_test_checks(test_run, checks)
+    )
+    with mailbox as session:
 
         def started() -> None:
             entry.record_pilot_tester_stage(run=test_run, status="started")
@@ -216,6 +224,8 @@ def run_pilot_quality_loop(
     run_tester: _Tester,
     run_repair: _Repair,
     diagnose_failure: _Diagnose,
+    preflight_tester: Callable[[], bool] | None = None,
+    sandbox_mailbox: bool = False,
 ) -> PilotQualityResult:
     """可信宿主接手整轮质量流程，原生回调核实角色、启动、回执来源和实际退出。
 
@@ -228,8 +238,10 @@ def run_pilot_quality_loop(
     require_pilot_host()
     if authorized is not True or tester_available is not True or developer_available is not True:
         raise PermissionError("须先核实本轮质量交接授权和两种原生角色可用")
-    if not isinstance(developer_run, developer.PilotDeveloperRun) or not all(
-        callable(callback) for callback in (run_tester, run_repair, diagnose_failure)
+    if (
+        not isinstance(developer_run, developer.PilotDeveloperRun)
+        or not all(callable(callback) for callback in (run_tester, run_repair, diagnose_failure))
+        or (preflight_tester is not None and not callable(preflight_tester))
     ):
         raise ValueError("质量交接须提供原开发调用和可信宿主回调")
     approved_checks = tuple(checks)
@@ -247,8 +259,23 @@ def run_pilot_quality_loop(
     while True:
         snapshot = entry.find_pilot_tester_run(task_id=task_id)
         if snapshot is None:
+            if preflight_tester is not None:
+                _validate_checks(
+                    developer._ROOT,
+                    tuple(check.check_id for check in approved_checks),
+                    approved_checks,
+                )
+                with read_task_store() as db:
+                    if db is None:
+                        raise TaskConflictError("无法读取原开发调用")
+                    baseline, reported = _ready_development(db, task_id, current.call_id)
+                    _candidate_tree(baseline, reported)
+                if preflight_tester() is not True:
+                    return PilotQualityResult("preflight_blocked", current, None)
             try:
-                snapshot = _test_candidate(current, approved_checks, run_tester)
+                snapshot = _test_candidate(
+                    current, approved_checks, run_tester, sandbox_mailbox=sandbox_mailbox
+                )
             except _UNCERTAIN:
                 pending = entry.find_pilot_tester_run(task_id=task_id)
                 return PilotQualityResult("unknown", current, pending.run if pending else None)

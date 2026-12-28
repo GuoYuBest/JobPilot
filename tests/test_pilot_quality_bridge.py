@@ -160,7 +160,7 @@ def test_native_tester_cli_signs_only_host_evidence_and_never_relaunches(
     capsys: pytest.CaptureFixture[str],
     scenario: str,
 ) -> None:
-    (developer_project / ".git/info/exclude").write_text("/output/temp/*\n", encoding="utf-8")
+    (developer_project / ".git/info/exclude").write_text("/output/tests/*\n", encoding="utf-8")
     developer = _ready_test_worktree(developer_project)
     target = "tests/test_example.py"
     initial = {
@@ -190,7 +190,7 @@ def test_native_tester_cli_signs_only_host_evidence_and_never_relaunches(
         assert run.developer_call_id == developer.call_id
         assert run.check_ids == ("python",)
         assert stage == "tester" and authorized is True
-        (mailbox,) = (developer_project / "output/temp").glob("pilot-checks-*")
+        (mailbox,) = (developer_project / "output/tests").glob("pilot-sandbox-*")
         assert mailbox.name in message
         calls.append(run)
         on_started()

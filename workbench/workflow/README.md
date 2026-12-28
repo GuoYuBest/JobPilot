@@ -50,6 +50,22 @@
 
 ### 可信桌面验收编排
 
+原宿主签收开发 `ready` 后，可以交由 Pilot 推进独测与只读审查：
+
+```powershell
+uv run --locked python -X utf8 -m workbench.workflow.pilot_quality_bridge --pilot-workflow
+```
+
+首条 JSON 沿用本节的开发调用、检查清单和宿主凭据，另提供 `review_scope`，填写本轮已核实的目标及审查验收条件。Pilot 通过 LangChain Core 的 `RunnableLambda` 和 `RunnableBranch` 调用现有质量循环，只有已签收的同号独测通过才能推进到独立只读审查。正常阶段推进沿用任务库与候选校验，需要判断是否返修时继续使用现有 Pilot 决策入口。
+
+- 原生测试尚未认领时，先用相同工作区沙箱和固定检查入口探测信箱写入与回显。测试命令使用已准备的锁定环境，关闭用户缓存和依赖同步。预检受阻返回 `preflight_blocked`，并在原请求日志记录固定原因。
+- 通过独测后，在原任务下认领并启动专用只读审查角色。审查绑定开发调用、测试调用和候选树。只有核实角色启动才登记接手，原回执核实且候选一致后才签收。认领或运行结果未知时，重复调用回查原记录，禁止重派。
+- `finished` 的 `review` 包含原审查调用与状态。原宿主可用 [`find_pilot_review`](pilot_review.py) 只读回查。已认领审查的交付还须有同一受测候选的已签收审查通过状态，实际提交仍由原宿主验证并登记。
+
+从 [CLI 回归](../../tests/test_pilot_workflow.py) 核对预检、独测证据、审查签收与重复调用。LangChain 负责编排步骤。原生 App Server、Pydantic、固定工具和 SQLite 继续核实实际权限、证据和状态。
+
+#### 兼容的验收入口
+
 使用工作台原生开发时，原宿主签收开发 `ready` 后，可在同一个宿主进程启动测试角色、收集固定检查结果并签收原回执：
 
 ```powershell
@@ -71,7 +87,7 @@ Python 宿主可用 [`run_pilot_quality_loop`](pilot_quality.py) 提供相同的
 
 ### 原生角色运行与计量
 
-原聊天的可信宿主可用 [`run_pilot_native_role`](pilot_native_run.py) 启动一个临时 App Server 并观测同号的单个角色。`stage="manager"` 传入首次规划的 `dispatch`。`stage="developer"` 或 `stage="tester"` 传入已经认领的 `run`。宿主核实用户授权后传 `authorized=True`，并在 `message` 中提供本轮任务材料。开发路径和测试候选标识取自原认领。每次认领只派发一次，结果不明时回查原记录。
+原聊天的可信宿主可用 [`run_pilot_native_role`](pilot_native_run.py) 启动一个临时 App Server 并观测同号的单个角色。`stage="manager"` 传入首次规划的 `dispatch`。`stage="developer"`、`stage="tester"` 或 `stage="reviewer"` 传入已经认领的 `run`。宿主核实用户授权后传 `authorized=True`，并在 `message` 中提供本轮任务材料。开发路径和候选标识取自原认领。审查在只读沙箱运行，通过或缺陷回执须有固定候选差异的成功读取证据。每次认领只派发一次，结果不明时回查原记录。
 
 项目经理使用只读配置并禁用 Shell。开发和独测的临时运行入口默认限于工作区，显式传入 `permission_profile=":danger-full-access"` 需要本轮完全访问授权。协调进程继承同一个权限配置。`--native-tester` 使用默认工作区权限。可信宿主须有角色的实时事件来源才能记录原生指标。复用 Codex CLI 的 MCP 禁用参数，在 App Server 回读核实 MCP 状态、实际权限和沙箱类型。
 
@@ -98,7 +114,7 @@ test_run = claim_pilot_tester(
     authorized=True,
     role_available=True,
 )
-with open_pilot_test_checks(test_run, checks) as session:
+with open_pilot_test_checks(test_run, checks, sandbox_mailbox=True) as session:
 
     def on_started() -> None:
         record_pilot_tester_stage(run=test_run, status="started")
@@ -126,7 +142,7 @@ record_pilot_tester_stage(
 
 批准清单与认领的检查 ID 顺序一致。固定操作 `pytest`、`ruff`、`mypy` 分别复用 [run_tests、run_lint 和 type_check](../tools/check_tools.py)，目标为一到八个规范的仓库相对文件或受支持的 pytest 节点。固定操作 `frontend_tests`、`frontend_types`、`frontend_build` 各复用 [verify_frontend](../tools/frontend_check.py) 的相应阶段，无目标参数。只批准必要的操作和目标。pytest 整项只有通过计数方可通过，混合跳过或预期失败记未验证，已核实的测试失败记失败。工具不可用、超时及缺少证据记未验证。
 
-信箱位于忽略的 `output/temp/pilot-checks-<随机编号>/`，每次认领使用本次新建目录。固定名称的空请求文件和空回显文件分别供角色投递和读取。宿主按批准清单逐项消费一次，并在运行每项检查前后核实原宿主、运行阶段、原调用及未提交工作树候选。CLI 仅接受会话名和检查 ID，等待限时 240 秒，宿主激活后最多接收一小时的请求。关闭会话停止接收，等待在途检查退回，再清理本次目录。检查工具继续负责各自子进程的超时。异常目录内容导致无法安全清理时以固定异常报告。
+工作区沙箱通过既有 `output/tests/pilot-sandbox-<随机编号>/` 使用继承权限的临时信箱。外部宿主持有的检查会话使用 `output/temp/pilot-checks-<随机编号>/`。固定名称的空请求文件和空回显文件分别供角色投递和读取。宿主按批准清单逐项消费一次，并在运行每项检查前后核实原宿主、运行阶段、原调用及未提交工作树候选。CLI 仅接受会话名和检查 ID，等待限时 240 秒，宿主激活后最多接收一小时的请求。关闭会话停止接收，等待在途检查退回，再清理本次目录。检查工具继续负责各自子进程的超时。异常目录内容导致无法安全清理时以固定异常报告。
 
 回显仅帮助角色撰写回执。原宿主只把从本次内存会话取得的 `session.verified_results` 交给记账入口，并保留原生角色及退出校验。角色报告和信箱均不能生成宿主结果。既有宿主已核实的历史逐项结果继续按原 API 签收。LangChain 调用、结构化工具和回调不承担本机文件信箱、独测进程或证据仲裁。
 

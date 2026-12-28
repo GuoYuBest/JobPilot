@@ -299,6 +299,7 @@ def record_pilot_developer_stage(
     commit_id: str | None = None,
 ) -> None:
     """只由原宿主按已核实的子角色状态、独立验收和交付记录推进。"""
+    from .pilot_review import verify_review_before_delivery
     from .pilot_tester import verify_tester_before_developer_transition
 
     require_pilot_host()
@@ -353,6 +354,8 @@ def record_pilot_developer_stage(
                 raise ValueError("交付提交范围与已签收的开发回执不符")
         if status not in ("started", "ready"):
             verify_tester_before_developer_transition(db, run, commit_id)
+        if status == "completed":
+            verify_review_before_delivery(db, run)
         db.execute(
             "UPDATE pilot_developer_runs SET state=?, commit_id=?, "
             "reported_paths=coalesce(?, reported_paths) WHERE task_id=?",

@@ -33,7 +33,9 @@ _CHECK = checks.PilotApprovedCheck("python", "pytest", (_TEST,))
 
 @pytest.fixture
 def run(developer_project: Path) -> PilotTesterRun:
-    (developer_project / ".git/info/exclude").write_text("/output/temp/*\n", encoding="utf-8")
+    (developer_project / ".git/info/exclude").write_text(
+        "/output/temp/*\n/output/tests/*\n", encoding="utf-8"
+    )
     developer = _ready_test_worktree(developer_project)
     return claim_pilot_tester(
         developer_run=developer, check_ids=("python",), authorized=True, role_available=True
@@ -55,11 +57,38 @@ def _record_passed(run: PilotTesterRun, session: checks.PilotTestCheckSession) -
     )
 
 
+@pytest.mark.parametrize("claim_without_request", [False, True])
+def test_preflight_probes_real_mailbox_with_no_task_or_check_execution(
+    developer_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    claim_without_request: bool,
+) -> None:
+    (developer_project / ".git/info/exclude").write_text("/output/tests/*\n", encoding="utf-8")
+    directories: list[Path] = []
+
+    def run_probe(name: str, check_id: str) -> bool:
+        directories.append(developer_project / "output/tests" / name)
+        if claim_without_request:
+            return True
+        result = checks.main((name, check_id))
+        assert capsys.readouterr().out == "passed\n"
+        return result == 0
+
+    monkeypatch.setitem(checks._PYTHON, "pytest", lambda *args: pytest.fail("预检执行了真实检查"))
+    assert (
+        checks.probe_pilot_check_mailbox(developer_project, run_probe) is not claim_without_request
+    )
+    assert len(directories) == 1 and not directories[0].exists()
+
+
+@pytest.mark.parametrize("sandbox_mailbox", [False, True])
 def test_approved_cli_request_is_checked_once_and_supplies_stage_evidence(
     developer_project: Path,
     run: PilotTesterRun,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    sandbox_mailbox: bool,
 ) -> None:
     executions = []
 
@@ -69,8 +98,11 @@ def test_approved_cli_request_is_checked_once_and_supplies_stage_evidence(
 
     monkeypatch.setitem(checks._PYTHON, "pytest", pytest_passed)
     assert _git(developer_project, "rev-parse", "HEAD^{tree}") != run.candidate_tree
-    with checks.open_pilot_test_checks(run, (_CHECK,)) as session:
-        directory = _mailbox(developer_project, session)
+    with checks.open_pilot_test_checks(run, (_CHECK,), sandbox_mailbox=sandbox_mailbox) as session:
+        directory = (
+            developer_project / "output" / ("tests" if sandbox_mailbox else "temp") / session.name
+        )
+        assert directory.is_dir()
         with pytest.raises(TaskConflictError):
             session.activate()
         with pytest.raises(RuntimeError):
