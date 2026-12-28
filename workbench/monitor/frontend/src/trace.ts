@@ -31,6 +31,29 @@ export type LogEvent = {
   reasoning_output_tokens?: number
   cache_write_input_tokens?: number
   role_count?: number
+  tool_count?: number
+  failed_tool_count?: number
+  native_complete?: boolean
+  native_round?: number
+}
+
+const nativeEvents = {
+  'pilot.native.manager.metrics': 'manager',
+  'pilot.native.developer.metrics': 'developer',
+  'pilot.native.tester.metrics': 'tester',
+} as const
+
+export function nativeStage(event: string) {
+  if (Object.hasOwn(nativeEvents, event)) return nativeEvents[event as keyof typeof nativeEvents]
+}
+
+type NativeStage = typeof nativeEvents[keyof typeof nativeEvents]
+type NativeSlot = `${number}:${NativeStage}`
+type PilotMetrics = {
+  stages: { stage: NativeStage; round: number; row?: LogEvent }[]
+  nativeElapsedMs?: number
+  toolCount?: number
+  partial: boolean
 }
 
 export type State = 'success' | 'running' | 'failed' | 'blocked' | 'unknown'
@@ -60,6 +83,7 @@ export type Step = Timeline & {
 
 export type Trace = Timeline & {
   pilot?: PilotProgress
+  pilotMetrics?: PilotMetrics
   entry?: LogEvent['entry']
   idleSince?: string
   requestSummary?: string
@@ -231,6 +255,7 @@ function recordTool(trace: Trace, row: LogEvent, pending: Map<string, Step>, ids
 }
 
 function buildSteps(trace: Trace, now: number) {
+  const isPilot = !!trace.pilot || trace.events.some(row => nativeStage(row.event))
   const stages = new Map<string, Step>()
   const calls = new Map<string, AgentCall>()
   const conflicts = new Set<string>()
@@ -240,7 +265,7 @@ function buildSteps(trace: Trace, now: number) {
   const unfinished = trace.state === 'running' ? 'running' : 'unknown'
   for (const row of trace.events) {
     // 开发知识检索降级仍显示在请求日志中，流程节点只反映自身执行状态。
-    if (row.event === 'knowledge.failed') continue
+    if (row.event === 'knowledge.failed' || nativeStage(row.event)) continue
     const kind = stageKind(row)
     const callId = row.agent_call_id
     const owner = toolOwner(row.role)
@@ -293,7 +318,7 @@ function buildSteps(trace: Trace, now: number) {
     }
     if (row.event === 'turn.completed') {
       addUsage(step, row)
-      addUsage(trace, row)
+      if (!isPilot || !row.role || row.role === 'pilot') addUsage(trace, row)
     }
     updateStage(step, row, trace)
   }
@@ -312,6 +337,77 @@ function buildSteps(trace: Trace, now: number) {
     if (step.state !== 'running') continue
     step.elapsedMs ??= interval(step.calledAt ?? step.startedAt, now)
   }
+}
+
+function addPilotMetrics(trace: Trace) {
+  const expected = new Map<NativeSlot, { stage: NativeStage; round: number }>()
+  const measurements = new Map<NativeSlot, LogEvent | undefined>()
+  const accepted = new Set(trace.pilot?.events)
+  let round = 0
+  let uncertainClaim = false
+  let invalidMeasurement = false
+  const fields = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'elapsed_ms',
+    'tool_count', 'failed_tool_count', 'native_complete'] as const
+  const expect = (stage: NativeStage) => expected.set(`${round}:${stage}`, { stage, round })
+  for (const row of trace.events) {
+    const claim = /^pilot\.repair\.([123])\.claimed$/.exec(row.event)
+    if (claim) {
+      // 只有流程投影已经接受的认领证据才能把后续同名阶段归入新轮次。
+      const claimedRound = Number(claim[1])
+      if (claimedRound === round + 1 && accepted.has(row)) {
+        round = claimedRound
+        uncertainClaim = false
+        expect('developer')
+      } else if (claimedRound > round) {
+        uncertainClaim = true
+        invalidMeasurement = true
+      }
+      continue
+    }
+    if ((!round && !uncertainClaim) || accepted.has(row)) {
+      if (!round && (row.event === 'pilot.plan.dispatched' || row.event.startsWith('pilot.manager.')))
+        expect('manager')
+      if (row.event.startsWith('pilot.developer.')) expect('developer')
+      if (row.event.startsWith('pilot.tester.')) expect('tester')
+    }
+    const stage = nativeStage(row.event)
+    if (!stage) continue
+    const measuredRound = row.native_round === undefined ? 0 : row.native_round
+    const slot: NativeSlot = `${round}:${stage}`
+    if (uncertainClaim || measuredRound !== round || (round && (stage === 'manager' || !expected.has(slot)))) {
+      invalidMeasurement = true
+      continue
+    }
+    expect(stage)
+    const prior = measurements.get(slot)
+    if (!measurements.has(slot)) measurements.set(slot, row)
+    else if (prior && fields.some(field => prior[field] !== row[field])) measurements.set(slot, undefined)
+  }
+  if (!trace.pilot && !expected.size && !invalidMeasurement) return
+  const stages = [...expected].map(([slot, reference]) => ({ ...reference, row: measurements.get(slot) }))
+  const hasRequestStart = trace.events.some(row => row.event === 'request.started')
+  const hasUnmeasuredDirectRun = trace.events.some(row => row.event.startsWith('pilot.codex.'))
+  // Pilot 自身禁用执行工具。只有受监测的原生阶段全部齐全、且无旧直连分支时，
+  // 才依据请求终态确认没有记录到的总控工具确实为零。
+  const hasMeasuredZero = hasRequestStart && trace.toolCount === 0 && stages.length > 0 &&
+    trace.events.some(row => row.event === 'request.finished') &&
+    !hasUnmeasuredDirectRun &&
+    stages.every(({ row }) => row?.native_complete === true)
+  const metrics: PilotMetrics = {
+    stages,
+    toolCount: trace.toolCount || (hasMeasuredZero ? 0 : undefined),
+    partial: invalidMeasurement || trace.inputTokens === undefined || trace.outputTokens === undefined ||
+      (!trace.toolCount && !hasMeasuredZero) || !hasRequestStart || hasUnmeasuredDirectRun,
+  }
+  for (const { row } of stages) {
+    if (row?.native_complete !== true) metrics.partial = true
+    if (!row) continue
+    addUsage(trace, row)
+    if (row.tool_count !== undefined) metrics.toolCount = (metrics.toolCount ?? 0) + row.tool_count
+    if (row.elapsed_ms !== undefined) metrics.nativeElapsedMs = (metrics.nativeElapsedMs ?? 0) + row.elapsed_ms
+  }
+  if (metrics.partial && metrics.toolCount === 0) metrics.toolCount = undefined
+  trace.pilotMetrics = metrics
 }
 
 // 仅剩任务快照时提供空事件窗口。不能把已保存的调用合成为日志或当前进度。
@@ -374,6 +470,7 @@ function summarize(id: string, events: LogEvent[], now: number): Trace {
   else if (active && (end || isLive))
     trace.elapsedMs = interval(active.timestamp, end ? Date.parse(end.timestamp) : now)
   buildSteps(trace, now)
+  addPilotMetrics(trace)
   return trace
 }
 

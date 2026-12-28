@@ -14,6 +14,7 @@ from backend.config import DevelopmentLogSettings, DevelopmentSettings
 from workbench.agents import ROLE_REGISTRY, Role
 from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
 from workbench.logger.codex_events import CodexEvents
+from workbench.logger.llm_log import log_pilot_native_metrics
 from workbench.monitor.backend.event_feed import EventFeed, iter_history
 from workbench.monitor.backend.monitor_api import create_app
 from workbench.monitor.backend.monitor_events import MonitorEvent
@@ -103,6 +104,78 @@ def test_native_developer_and_tester_stage_events_expose_only_fixed_messages(
     ]
     assert body["events"][2]["message"] == "开发 Agent 已回传，等待独立验收"
     assert body["events"][-1]["message"] == "独立测试已通过，等待只读审查"
+
+
+def test_native_metrics_whitelist_at_write_and_monitor_boundaries(tmp_path: Path) -> None:
+    request_id = "a" * 32
+    metrics = dict(
+        input_tokens=0,
+        cached_input_tokens=0,
+        output_tokens=0,
+        elapsed_ms=0,
+        tool_count=0,
+        failed_tool_count=0,
+        native_complete=True,
+    )
+    private = {
+        "command": "private command",
+        "stdout": "private output",
+        "prompt": "private prompt",
+        "role": "pilot",
+        "item_id": "item_123",
+        "file_count": 12,
+    }
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    try:
+        log_pilot_native_metrics(request_id, "manager", {**metrics, **private})
+    finally:
+        shutdown_llm_logging()
+    active = tmp_path / "llm.jsonl"
+    logged = json.loads(active.read_bytes())
+    assert {key: logged[key] for key in metrics} == metrics
+    assert set(logged) == {"event", "request_id", "timestamp", "level", "message", *metrics}
+    with active.open("ab") as writer:
+        writer.write(
+            _line(
+                "pilot.native.tester.metrics",
+                request_id=request_id,
+                native_round=2,
+                **metrics,
+                **private,
+            )
+        )
+        writer.write(
+            _line(
+                "pilot.native.developer.metrics",
+                request_id=request_id,
+                input_tokens=3,
+                cached_input_tokens=4,
+                output_tokens=0,
+                elapsed_ms=20,
+                tool_count=-1,
+                native_complete=True,
+            )
+        )
+        writer.write(_line("pilot.native.manager.metrics", request_id="bad-request", **metrics))
+        writer.write(
+            _line("pilot.native.tester.metrics", request_id=request_id, native_round=4, **metrics)
+        )
+        writer.write(_line("turn.completed", request_id=request_id, native_round=2, **metrics))
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
+        body = client.get("/api/events").json()
+    assert body["skipped"] == 2
+    events = {row["event"]: row for row in body["events"]}
+    for event in ("pilot.native.manager.metrics", "pilot.native.tester.metrics"):
+        row = events[event]
+        assert {key: row[key] for key in metrics} == metrics
+        assert all(row.get(key) is None for key in private)
+    partial = events["pilot.native.developer.metrics"]
+    assert partial["native_complete"] is False and partial["elapsed_ms"] == 20
+    assert partial.get("input_tokens") is None and partial.get("tool_count") is None
+    assert events["pilot.native.tester.metrics"]["native_round"] == 2
+    assert "native_round" not in events["pilot.native.manager.metrics"]
+    assert "tool_count" not in events["turn.completed"]
+    assert "native_round" not in events["turn.completed"]
 
 
 def test_workflow_rejects_raw_text_bad_references_and_forged_identity(tmp_path: Path) -> None:

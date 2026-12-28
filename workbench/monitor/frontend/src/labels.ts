@@ -1,5 +1,6 @@
 import type { LogEvent, State, Step, Trace } from './trace'
 import { pilotEventName } from './pilot-progress.ts'
+import { nativeStage } from './trace.ts'
 
 export const roles: Record<string, string> = {
   backend_developer: '后端开发',
@@ -102,6 +103,9 @@ export function duration(ms?: number) {
   if (ms == null) return '—'
   if (ms < 1000) return (ms >= 100 ? Math.round(ms) : Number(ms.toFixed(2))) + ' ms'
   return (ms / 1000).toFixed(2) + ' s'
+}
+export function nativeStageName(stage: NonNullable<ReturnType<typeof nativeStage>>) {
+  return { manager: '原生项目经理', developer: '原生开发', tester: '原生独测' }[stage]
 }
 export function tokens(item: Step | Trace) {
   return item.inputTokens == null && item.outputTokens == null
@@ -211,6 +215,8 @@ export function stepCaption(step: Step, trace: Trace) {
   }
 }
 export function logSource(e: LogEvent) {
+  const stage = nativeStage(e.event)
+  if (stage) return nativeStageName(stage)
   if (pilotEventName(e.event)) return roleName('pilot')
   if (e.event === 'request.started') return entryName(e.entry)
   if (e.event.startsWith('tool.')) return '工具'
@@ -263,6 +269,8 @@ export function logMessage(e: LogEvent, trace?: Trace, owner?: Step) {
 }
 export function logFacts(e: LogEvent) {
   return [
+    e.native_round && nativeStage(e.event) && `第 ${e.native_round} 轮返修`,
+    e.native_complete != null && (e.native_complete ? '计量已记' : '部分计量'),
     e.authorized != null && (e.authorized ? '已授权执行' : '未授权执行'),
     modelName(e) && (e.model_source === 'configured' ? '配置 ' : '模型 ') + e.model,
     e.sandbox && sandboxName(e.sandbox),
@@ -271,7 +279,10 @@ export function logFacts(e: LogEvent) {
     e.item_id,
     e.elapsed_ms != null && duration(e.elapsed_ms),
     e.input_tokens != null && '输入 ' + formatCount(e.input_tokens),
+    e.cached_input_tokens != null && nativeStage(e.event) && '缓存输入 ' + formatCount(e.cached_input_tokens),
     e.output_tokens != null && '输出 ' + formatCount(e.output_tokens),
+    e.tool_count != null && '工具 ' + formatCount(e.tool_count),
+    e.failed_tool_count != null && '工具失败 ' + formatCount(e.failed_tool_count),
   ]
     .filter(Boolean)
     .join(' · ')

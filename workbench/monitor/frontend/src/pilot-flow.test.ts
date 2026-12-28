@@ -248,7 +248,7 @@ test('请求历史按卡片显示有据的统计，详情保留复制、布局�
   const card = (title: string) => history.all('button').find(node => node.attributes.get('title')?.startsWith(title))!
   const metrics = (title: string) => card(title).all('span')
     .find(node => node.attributes.get('class') === 'history-metrics')?.children.map(item => item.textContent)
-  assert.deepEqual(metrics(summaries[id]), ['耗时 0 ms', '0 Token', '工具 1 次'])
+  assert.deepEqual(metrics(summaries[id]), ['耗时 0 ms', '0 Token', '工具 1 次', '部分计量'])
   assert.deepEqual(metrics(summaries[other]), ['耗时 —', '— Token', '工具 0 次'])
   assert.equal(metrics(summaries[old]), undefined)
   assert.equal(card(summaries[id]).one('time').textContent, '00:00:00')
@@ -292,10 +292,99 @@ test('请求历史按卡片显示有据的统计，详情保留复制、布局�
     { ...finishCall, ...resumed, timestamp: '2026-01-01T00:02:02Z', elapsed_ms: 2000 },
   ], true)
   assert.deepEqual(metrics(summaries[other]), ['耗时 2.00 s', '1,024 Token', '工具 0 次'])
-  assert.deepEqual(metrics(summaries[id]), ['耗时 0 ms', '0 Token', '工具 1 次'])
+  assert.deepEqual(metrics(summaries[id]), ['耗时 0 ms', '0 Token', '工具 1 次', '部分计量'])
   await fire(card(summaries[old]))
   assert.equal(copy()?.attributes.get('title'), old)
   assert.match(page.one('main').textContent, /当前日志窗口没有此任务的事件/)
+})
+
+test('同号原生角色计量保留真实零、累计一次并标记历史缺测', () => {
+  const manager = event('pilot.native.manager.metrics', { input_tokens: 20, cached_input_tokens: 6,
+    output_tokens: 3, elapsed_ms: 80, tool_count: 1, failed_tool_count: 1, native_complete: true })
+  const developer = event('pilot.native.developer.metrics', { input_tokens: 0, cached_input_tokens: 0,
+    output_tokens: 0, elapsed_ms: 0, tool_count: 0, failed_tool_count: 0, native_complete: true })
+  const tester = event('pilot.native.tester.metrics', { elapsed_ms: 10, native_complete: false })
+  const traces = buildTraces([start, dispatched, ready, reviewed, developerClaimed, developerStarted,
+    developerReady, testerClaimed, testerStarted, testerPassed, manager, manager, developer, tester,
+    { ...manager, request_id: other }, event('turn.completed', { role: 'pilot',
+      input_tokens: 10, cached_input_tokens: 2, output_tokens: 5 }),
+    event('turn.completed', { role: 'another', input_tokens: 500, output_tokens: 40 }),
+    { ...finishCall, elapsed_ms: 60 }], now)
+  const trace = traces.find(item => item.id === id)!
+  assert.equal(trace.inputTokens, 30)
+  assert.equal(trace.cachedInputTokens, 8)
+  assert.equal(trace.outputTokens, 8)
+  assert.equal(trace.elapsedMs, 60)
+  assert.equal(trace.pilotMetrics?.nativeElapsedMs, 90)
+  assert.equal(trace.pilotMetrics?.toolCount, 1)
+  assert.equal(trace.pilotMetrics?.stages.find(item => item.stage === 'developer')?.row?.tool_count, 0)
+  assert.equal(trace.pilotMetrics?.partial, true)
+  const [historical] = buildTraces([start, dispatched, ready, finishCall], now)
+  assert.equal(historical.pilotMetrics?.toolCount, undefined)
+  assert.equal(historical.pilotMetrics?.partial, true)
+})
+
+test('原生阶段计量齐全时，请求可以有已确认的零次工具调用', () => {
+  const zero = { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, elapsed_ms: 10,
+    tool_count: 0, failed_tool_count: 0, native_complete: true }
+  const events = [start, dispatched, ready, reviewed, developerClaimed, developerStarted,
+    developerReady, testerClaimed, testerStarted, testerPassed, finishCall,
+    event('pilot.native.manager.metrics', zero), event('pilot.native.developer.metrics', zero),
+    event('pilot.native.tester.metrics', zero),
+    event('turn.completed', { role: 'pilot', input_tokens: 10, output_tokens: 5 })]
+  const [complete] = buildTraces(events, now)
+  assert.equal(complete.pilotMetrics?.toolCount, 0)
+  assert.equal(complete.pilotMetrics?.partial, false)
+  const [withUnmeasuredDirectRun] = buildTraces([...events, event('pilot.codex.started')], now)
+  assert.equal(withUnmeasuredDirectRun.pilotMetrics?.toolCount, undefined)
+  assert.equal(withUnmeasuredDirectRun.pilotMetrics?.partial, true)
+  const [withObservedTool] = buildTraces([
+    ...events, event('pilot.codex.started'), event('tool.started', { tool: 'shell' }),
+  ], now)
+  assert.equal(withObservedTool.pilotMetrics?.toolCount, 1)
+  assert.equal(withObservedTool.pilotMetrics?.partial, true)
+})
+
+test('同一请求按首次和返修分别累加，重复事件只计入各自轮次一次', () => {
+  const usage = { input_tokens: 10, cached_input_tokens: 5, output_tokens: 2, elapsed_ms: 40,
+    tool_count: 1, failed_tool_count: 0, native_complete: true }
+  const repairDeveloper = event('pilot.native.developer.metrics', { ...usage, native_round: 1 })
+  const repairTester = event('pilot.native.tester.metrics', { ...usage, native_round: 1,
+    input_tokens: 18, output_tokens: 3, elapsed_ms: 45, tool_count: 2 })
+  const repairClaimed = event('pilot.repair.1.claimed')
+  const initial = [start, dispatched, event('pilot.native.manager.metrics', usage), ready, reviewed,
+    developerClaimed, developerStarted, event('pilot.native.developer.metrics', usage), developerReady,
+    testerClaimed, testerStarted, event('pilot.native.tester.metrics', usage), event('pilot.tester.failed'),
+    event('turn.completed', { role: 'pilot', input_tokens: 4, cached_input_tokens: 0, output_tokens: 1 })]
+  const repair = [repairClaimed, { ...repairClaimed }, developerStarted, repairDeveloper, { ...repairDeveloper },
+    developerReady, testerClaimed, testerStarted, repairTester, testerPassed, finishCall]
+  const [complete] = buildTraces([...initial, ...repair], now)
+  assert.equal(complete.pilot?.repairRound, 1)
+  assert.equal(complete.inputTokens, 62)
+  assert.equal(complete.outputTokens, 12)
+  assert.equal(complete.cachedInputTokens, 25)
+  assert.equal(complete.pilotMetrics?.toolCount, 6)
+  assert.equal(complete.pilotMetrics?.nativeElapsedMs, 205)
+  assert.equal(complete.pilotMetrics?.partial, false)
+
+  const [initialOnly] = buildTraces([...initial, ...repair.filter(row => row.native_round !== 1)], now)
+  assert.equal(initialOnly.pilotMetrics?.toolCount, 3)
+  assert.equal(initialOnly.pilotMetrics?.nativeElapsedMs, 120)
+  assert.equal(initialOnly.pilotMetrics?.partial, true)
+  assert.deepEqual(initialOnly.pilotMetrics?.stages.filter(item => item.round === 1)
+    .map(item => [item.stage, item.row]), [['developer', undefined], ['tester', undefined]])
+
+  const conflict = { ...repairDeveloper, input_tokens: 100 }
+  const [conflicting] = buildTraces([
+    ...initial, repairClaimed, developerStarted, repairDeveloper, conflict, { ...repairDeveloper },
+    { ...repairTester, native_round: 2 }, developerReady, testerClaimed, testerStarted, repairTester,
+    testerPassed, finishCall,
+  ], now)
+  assert.equal(conflicting.inputTokens, 52)
+  assert.equal(conflicting.outputTokens, 10)
+  assert.equal(conflicting.pilotMetrics?.toolCount, 5)
+  assert.equal(conflicting.pilotMetrics?.nativeElapsedMs, 165)
+  assert.equal(conflicting.pilotMetrics?.partial, true)
 })
 
 test('开发 Agent 在原请求内显示接手和待验收，回传与交付继续使用右栏详情', async t => {

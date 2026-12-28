@@ -18,9 +18,13 @@ from workbench.logger.event_labels import is_model_label
 from workbench.logger.llm_log import (
     DESKTOP_FAILURES,
     ITEM_ID_PATTERN,
+    PILOT_NATIVE_COUNTERS,
+    PILOT_NATIVE_FIELDS,
+    PILOT_NATIVE_MESSAGES,
     PILOT_REQUEST_ID,
     PILOT_STAGE_MESSAGES,
     REQUEST_ID_PATTERN,
+    checked_pilot_native_metrics,
     is_agent_call_event,
     is_event_label,
 )
@@ -32,6 +36,7 @@ _MESSAGES = {
     "knowledge.unavailable": "向量检索不可用，使用关键词",
     **dict(DESKTOP_FAILURES.values()),
     **PILOT_STAGE_MESSAGES,
+    **PILOT_NATIVE_MESSAGES,
     **{event: SKIP_MESSAGES[reason] for event, reason in SKIP_EVENTS.items()},
     "log.unavailable": "开发日志文件不可用",
     "config.failed": "开发配置加载失败",
@@ -187,6 +192,38 @@ class MonitorEvent(BaseModel):
     gemma_tokens: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
     before_tokens: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
     after_tokens: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
+    tool_count: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
+    failed_tool_count: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
+    native_complete: bool | None = Field(default=None, exclude_if=lambda v: v is None)
+    native_round: int | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @field_validator(
+        "input_tokens",
+        "cached_input_tokens",
+        "output_tokens",
+        "elapsed_ms",
+        "tool_count",
+        "failed_tool_count",
+        "native_complete",
+        "native_round",
+        mode="before",
+    )
+    @classmethod
+    def limit_native_metrics(cls, value: object, info: ValidationInfo) -> object:
+        name = info.field_name
+        if info.data.get("event") in PILOT_NATIVE_MESSAGES:
+            if name == "native_complete":
+                return value is True
+            if name == "native_round":
+                if value is not None and (type(value) is not int or not 0 <= value <= 3):
+                    raise ValueError("原生计量轮次无效")
+                return value
+            if name in PILOT_NATIVE_COUNTERS and type(value) is int and 0 <= value < 2**53:
+                return value
+            return None
+        if name in ("tool_count", "failed_tool_count", "native_complete", "native_round"):
+            return None
+        return value
 
     @field_validator("agent_call_id")
     @classmethod
@@ -210,6 +247,16 @@ class MonitorEvent(BaseModel):
 
     @override
     def model_post_init(self, context: object) -> None:
+        if self.event in PILOT_NATIVE_MESSAGES:
+            fields = {name: getattr(self, name) for name in PILOT_NATIVE_FIELDS}
+            # 既有耗时字段在 API 上为浮点数，原生入口只接受整数毫秒。
+            if self.elapsed_ms is not None:
+                fields["elapsed_ms"] = int(self.elapsed_ms)
+            checked = checked_pilot_native_metrics(fields)
+            fixed = {"event", "request_id", "timestamp", "level"}
+            for name in type(self).model_fields.keys() - fixed:
+                object.__setattr__(self, name, checked.get(name))
+            return
         # 旧日志可能含同名的自由文本。仅在构造时清除不可信字段对，保留可靠事件和指标。
         if (self.model is not None or self.model_source is not None) and not is_model_label(
             self.event, self.model, self.model_source
@@ -252,9 +299,9 @@ class MonitorEvent(BaseModel):
     def validate_event(cls, value: str, info: ValidationInfo) -> str:
         if value not in _MESSAGES:
             raise ValueError("事件类型不在白名单中")
-        if value in PILOT_STAGE_MESSAGES and not PILOT_REQUEST_ID.fullmatch(
-            info.data.get("request_id", "")
-        ):
+        if (
+            value in PILOT_STAGE_MESSAGES or value in PILOT_NATIVE_MESSAGES
+        ) and not PILOT_REQUEST_ID.fullmatch(info.data.get("request_id", "")):
             raise ValueError("总控阶段事件需使用本轮规划编号")
         return value
 

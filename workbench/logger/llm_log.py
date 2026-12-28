@@ -16,7 +16,7 @@ from enum import StrEnum
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from threading import RLock
-from typing import TYPE_CHECKING, Annotated, Any, LiteralString, override
+from typing import TYPE_CHECKING, Annotated, Any, Literal, LiteralString, override
 from uuid import uuid4
 
 from pydantic import StringConstraints
@@ -52,6 +52,24 @@ DESKTOP_FAILURES: dict[str, tuple[LiteralString, LiteralString]] = {
 }
 
 PILOT_REQUEST_ID = re.compile(r"[0-9a-f]{32}")
+type PilotNativeStage = Literal["manager", "developer", "tester"]
+PILOT_NATIVE_EVENTS: dict[PilotNativeStage, tuple[LiteralString, LiteralString]] = {
+    "manager": ("pilot.native.manager.metrics", "已记录原生项目经理计量"),
+    "developer": ("pilot.native.developer.metrics", "已记录原生开发计量"),
+    "tester": ("pilot.native.tester.metrics", "已记录原生独测计量"),
+}
+PILOT_NATIVE_MESSAGES = dict(PILOT_NATIVE_EVENTS.values())
+PILOT_NATIVE_COUNTERS = frozenset(
+    {
+        "input_tokens",
+        "cached_input_tokens",
+        "output_tokens",
+        "elapsed_ms",
+        "tool_count",
+        "failed_tool_count",
+    }
+)
+PILOT_NATIVE_FIELDS = PILOT_NATIVE_COUNTERS | {"native_complete", "native_round"}
 PILOT_STAGE_MESSAGES: dict[LiteralString, LiteralString] = {
     "pilot.plan.requested": "总控 Agent 开始判断规划",
     "pilot.plan.dispatched": "总控 Agent 同意委派项目经理",
@@ -503,17 +521,60 @@ def log_pilot_stage(event: LiteralString, *, request_id: str | None = None) -> N
 
 
 def _write_standalone_event(
-    request_id: str, event: LiteralString, message: LiteralString, level: int
+    request_id: str,
+    event: LiteralString,
+    message: LiteralString,
+    level: int,
+    **fields: int | bool,
 ) -> None:
     trace = _RequestTrace(request_id, standalone_event=event)
     token = _request.set(trace)
     try:
         with _lock:
-            log_event(event, message, level=level)
+            log_event(event, message, level=level, exc_info=False, **fields)
             if trace.handler is None or trace.handler not in _logger.handlers:
                 raise RuntimeError("未确认独立开发事件写入")
     finally:
         _request.reset(token)
+
+
+def checked_pilot_native_metrics(fields: dict[str, object]) -> dict[str, int | bool]:
+    """只保留固定的计量字段。相互依赖的数字必须同时通过校验。"""
+    data: dict[str, int | bool] = {}
+    round_number = fields.get("native_round")
+    if round_number is not None and (type(round_number) is not int or not 0 <= round_number <= 3):
+        return {"native_complete": False}
+    for name in PILOT_NATIVE_COUNTERS:
+        value = fields.get(name)
+        if type(value) is int and 0 <= value < 2**53:
+            data[name] = value
+    token_fields = {"input_tokens", "cached_input_tokens", "output_tokens"}
+    if (
+        not token_fields <= data.keys()
+        or data["cached_input_tokens"] > data["input_tokens"]
+        or data["input_tokens"] + data["output_tokens"] >= 2**53
+    ):
+        for name in token_fields:
+            data.pop(name, None)
+    if data.get("failed_tool_count", 0) > data.get("tool_count", -1):
+        data.pop("failed_tool_count", None)
+    data["native_complete"] = (
+        fields.get("native_complete") is True and data.keys() == PILOT_NATIVE_COUNTERS
+    )
+    if type(round_number) is int:
+        data["native_round"] = round_number
+    return data
+
+
+def log_pilot_native_metrics(
+    task_id: str, stage: PilotNativeStage, metrics: dict[str, object]
+) -> None:
+    if not PILOT_REQUEST_ID.fullmatch(task_id):
+        raise ValueError("原生计量需使用本轮规划编号")
+    event, message = PILOT_NATIVE_EVENTS[stage]
+    _write_standalone_event(
+        task_id, event, message, logging.INFO, **checked_pilot_native_metrics(metrics)
+    )
 
 
 def log_event(
@@ -527,12 +588,21 @@ def log_event(
     """事件名和中文说明只能使用代码常量。动态值仅允许已知标识和数值。"""
     if not _logger.isEnabledFor(level):
         return
+    if event in PILOT_NATIVE_MESSAGES:
+        # 即使调用通用日志入口，原生计量也只有这一套固定字段和说明。
+        if not PILOT_REQUEST_ID.fullmatch(get_request_id()):
+            return
+        message = PILOT_NATIVE_MESSAGES[event]
+        exc_info = False
+        fields = dict(checked_pilot_native_metrics(dict(fields)))
     data: dict[str, object] = {}
     model, source = fields.pop("model", None), fields.pop("model_source", None)
     if is_model_label(event, model, source):
         data.update(model=model, model_source=source)
     for key, value in fields.items():
-        if key in _METRICS and type(value) in (int, float, bool):
+        if event in PILOT_NATIVE_MESSAGES and key in PILOT_NATIVE_FIELDS:
+            data[key] = value
+        elif key in _METRICS and type(value) in (int, float, bool):
             data[key] = value
         elif (
             event == "turn.completed"

@@ -79,6 +79,12 @@ Get-Content -LiteralPath $log -Encoding UTF8 | ConvertFrom-Json |
 
 [SWE 计量](swe_usage.py)按会话累计用量，原生多 Agent 共用 ResponseClock 以相邻有效用量通知切分时间，重复通知不重置时间。LangChain 运行回调没有这些进程内的响应边界。[工具计量](swe_tools.py)根据工具事件分类。口径见[响应计量](../evaluation/README.md#swe-响应计量)。
 
+`pilot.native.manager.metrics`、`pilot.native.developer.metrics`、`pilot.native.tester.metrics` 各对应一个经过原宿主核对的原生角色。事件使用原 `request_id`，计入同一子轮次的最新累计输入、缓存输入、输出 Token，按工具条目编号计调用及已核实的失败次数，耗时取子轮次开始至结束。缓存输入已包含在输入量内。固定检查信箱的宿主执行与角色发出的 CLI 调用共享一次工具计数口径。无充分证据的字段留空，零计量可保留。`native_complete` 表示本次观察齐全。写入和监测 API 按相同的固定指标交叉校验。
+
+`native_round` 由宿主从原认领绑定，首次调用为 0，返修为 1 至 3。旧指标无此字段时按首次记录解释。同一任务下按角色和返修轮次对照已核实的阶段证据去重，缺测轮次保留部分计量状态。
+
+历史卡片同号汇总 Pilot 的轮次用量与原生指标，保留原请求耗时并独立显示已测原生耗时之和。缺失角色或指标时标为部分计量，悬停可看已记录、部分与未记录的原生阶段。
+
 ## 开发流程统计
 
 仅 `request.started` 接受 `build_id`。写入和读取时均只允许 16 位小写十六进制字符，来源见[开发入口](../workflow/README.md#请求追踪与交付)。[本地评测](../monitor/backend/README.md#质量评测接口)沿用现有链、角色、工具和轮次事件，旧请求缺少标识时保持未知。日志轮转不删除已汇总的本地统计。

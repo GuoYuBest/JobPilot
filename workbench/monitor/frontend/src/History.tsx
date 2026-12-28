@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react'
 import { StatusIcon } from './FlowPanel'
-import { duration, entryName, formatCount, matchesRequest, resultTitle, stateText, title, tokens } from './labels'
+import { duration, entryName, formatCount, matchesRequest, nativeStageName, resultTitle, stateText, title, tokens } from './labels'
 import type { HistoryEntry } from './request-link'
 import { taskStatuses, type TaskHistoryStatus } from './task-api'
 import type { State, Trace } from './trace'
@@ -150,6 +150,13 @@ export function History({ traces, taskIds, taskStates, count, truncated, current
             trace.entry === 'chat' ? MessageSquare : trace.entry === 'manual' ? Terminal : null
           const stateLabel = known?.label ?? (trace.pilot || trace.status === 'waiting_confirmation' ||
             trace.status === 'cancel_requested' ? resultTitle(trace) : undefined)
+          const metrics = trace.pilotMetrics
+          const nativeDetails = metrics && metrics.stages.map(({ stage, round, row }) =>
+            (round ? `第 ${round} 轮返修 · ` : '') + nativeStageName(stage) + ' · ' +
+            (row?.native_complete ? '已记' : row ? '部分' : '未记录') +
+            (row ? ` · ${duration(row.elapsed_ms)} · ${formatCount(row.input_tokens === undefined ||
+              row.output_tokens === undefined ? undefined : row.input_tokens + row.output_tokens)} Token` +
+              ` · 工具 ${formatCount(row.tool_count)}` : '')).join('\n')
           return (
             <div key={trace.id}>
               {(!previous || !('events' in previous) || previous.startedAt.slice(0, 10) !== day) && (
@@ -170,10 +177,12 @@ export function History({ traces, taskIds, taskStates, count, truncated, current
                   {EntryIcon && <EntryIcon aria-label={entryName(trace.entry)} size={14} />}#
                   {trace.id.slice(0, 8)}{stateLabel && <> <span>·</span> {stateLabel}</>}
                 </small>
-                <span className="history-metrics">
+                <span className="history-metrics" title={nativeDetails || undefined}>
                   <span>耗时 {duration(trace.elapsedMs)}</span>
                   <span>{formatCount(tokens(trace))} Token</span>
-                  <span>工具 {formatCount(trace.toolCount)} 次</span>
+                  <span>工具 {formatCount(metrics ? metrics.toolCount : trace.toolCount)} 次</span>
+                  {metrics?.nativeElapsedMs !== undefined && <span>原生 {duration(metrics.nativeElapsedMs)}</span>}
+                  {metrics?.partial && <span>部分计量</span>}
                 </span>
               </button>
             </div>
