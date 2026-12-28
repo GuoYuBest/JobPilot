@@ -48,6 +48,23 @@
 
 整个任务首次开发以外最多认领三轮返修。通过即进入只读审查和受测版本的交付校验。第三轮仍失败则记录额度耗尽，等待人工处理。返修复用原生开发和测试的宿主交接，以及既有的候选树和 SQLite 事务。检查清单首次打开信箱时存规范摘要，早期只有检查编号的失败记录保留供查询。
 
+### 可信桌面验收编排
+
+使用工作台原生开发时，原宿主签收开发 `ready` 后启动一次：
+
+```powershell
+uv run --locked python -X utf8 -m workbench.workflow.pilot_quality_bridge
+```
+
+该进程由原桌面宿主独占标准输入输出。每条消息是以换行结束的一个 JSON 对象。首条输入包括原 `developer_run`、按批准顺序列出的 `checks`（每项含 `check_id`、`operation`、`targets`），以及宿主已核实的 `authorized`、`tester_available`、`developer_available` 三项布尔凭据。
+
+1. 收到 `launch_tester` 或 `launch_repair`，用桌面原生角色入口按名启动对应角色。把编排给出的当次 `run` 和测试信箱名，或缺陷和允许写入路径，随已批准任务材料一同传给角色。
+2. 核实原生角色和调用后发送 `{"event":"started","call_id":"<当次调用>","origin_verified":true}`。编排签收阶段，测试时激活信箱，然后回 `started_ack`。核实同一角色的原始回执和进程退出后发送 `{"event":"returned","call_id":"<当次调用>","origin_verified":true,"execution_stopped":true,"report":"<原始回执>"}`。
+3. 收到 `verify_defect` 时，只核实已失败的检查是否指向原授权内、当前候选上的真实代码缺陷。回复 `{"event":"diagnosis","call_id":"<失败独测调用>","defect":{"check_id":"<失败检查>","path":"<仓库相对路径>","summary":"<脱敏单行诊断>"}}`，证据不足时回复 `defect:null`。确认缺陷后，编排自行向总控请求决定，获准才发出下一轮 `launch_repair`。
+4. 收到 `finished` 后读取状态。独测通过时继续只读审查。总控停止、额度耗尽或证据不足时在原编号报告。连接中断或角色结果未知时只回查当前状态，已认领的原生调用不能重发。
+
+Python 宿主可用 [`run_pilot_quality_loop`](pilot_quality.py) 提供相同的原生句柄回调。协议不执行 Shell 或派发具名 Agent，桌面宿主继续核实真实角色与进程。该入口处理当前候选，历史无清单的失败回执仍供查询。
+
 ### 原生独测检查会话
 
 原聊天的可信宿主从 [pilot_test_checks.py](pilot_test_checks.py) 导入 `PilotApprovedCheck` 和 `open_pilot_test_checks`。在一个持续运行的宿主进程内认领、准备、启动、等待和结束会话。调用顺序如下。

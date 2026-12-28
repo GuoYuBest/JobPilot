@@ -1,0 +1,148 @@
+"""可信桌面宿主通过标准输入输出驱动原生验收及同号返修。"""
+
+import json
+import sys
+from collections.abc import Callable
+from typing import Annotated, Literal, TextIO
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from workbench.monitor.backend.json_body import parse_unique_json
+
+from .pilot_developer import PilotDeveloperRun
+from .pilot_quality import PilotDefect, pilot_quality_repair_paths, run_pilot_quality_loop
+from .pilot_submissions import require_pilot_host
+from .pilot_test_checks import PilotApprovedCheck
+from .pilot_tester import PilotTesterRun, PilotTesterSnapshot
+
+_MAX_LINE = 32_768
+
+
+class _Start(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    developer_run: PilotDeveloperRun
+    checks: Annotated[tuple[PilotApprovedCheck, ...], Field(min_length=1, max_length=32)]
+    authorized: Literal[True]
+    tester_available: Literal[True]
+    developer_available: Literal[True]
+
+
+class PilotQualityProtocolError(RuntimeError):
+    """宿主连接或角色运行结果未核实，保留当前阶段。"""
+
+
+class _Host:
+    def __init__(self, source: TextIO, target: TextIO) -> None:
+        self.source = source
+        self.target = target
+
+    def read_line(self) -> str:
+        line = self.source.readline(_MAX_LINE + 1)
+        if len(line) > _MAX_LINE or not line.endswith("\n"):
+            raise PilotQualityProtocolError("原宿主回执中断或超过长度限制")
+        return line
+
+    def emit(self, event: str, **data: object) -> None:
+        self.target.write(json.dumps({"event": event, **data}, ensure_ascii=False) + "\n")
+        self.target.flush()
+
+    def receive(self, event: str, call_id: str, *, keys: set[str]) -> dict[str, object]:
+        reply = parse_unique_json(self.read_line())
+        if (
+            not isinstance(reply, dict)
+            or reply.keys() != {"event", "call_id"} | keys
+            or reply.get("event") != event
+            or reply.get("call_id") != call_id
+        ):
+            raise PilotQualityProtocolError("无法核实原生角色的当前交接回执")
+        return reply
+
+    def receipt(self, call_id: str, on_started: Callable[[], None]) -> str:
+        started = self.receive("started", call_id, keys={"origin_verified"})
+        if started["origin_verified"] is not True:
+            raise PilotQualityProtocolError("未核实原生角色启动")
+        on_started()
+        self.emit("started_ack", call_id=call_id)
+        returned = self.receive(
+            "returned", call_id, keys={"origin_verified", "execution_stopped", "report"}
+        )
+        report = returned["report"]
+        if (
+            returned["origin_verified"] is not True
+            or returned["execution_stopped"] is not True
+            or not isinstance(report, str)
+            or not report
+        ):
+            raise PilotQualityProtocolError("未核实原生回执来源或角色退出")
+        return report
+
+    def test(self, run: PilotTesterRun, mailbox: str, on_started: Callable[[], None]) -> str:
+        self.emit("launch_tester", run=run.model_dump(), mailbox=mailbox)
+        return self.receipt(run.call_id, on_started)
+
+    def repair(
+        self, run: PilotDeveloperRun, defect: PilotDefect, on_started: Callable[[], None]
+    ) -> str:
+        self.emit(
+            "launch_repair",
+            run=run.model_dump(),
+            allowed_paths=pilot_quality_repair_paths(run),
+            defect={"check_id": defect.check_id, "path": defect.path, "summary": defect.summary},
+        )
+        return self.receipt(run.call_id, on_started)
+
+    def diagnose(self, snapshot: PilotTesterSnapshot) -> PilotDefect | None:
+        self.emit("verify_defect", attempt=snapshot.model_dump())
+        reply = self.receive("diagnosis", snapshot.run.call_id, keys={"defect"})
+        defect = reply["defect"]
+        if defect is None:
+            return None
+        if (
+            not isinstance(defect, dict)
+            or defect.keys() != {"check_id", "path", "summary"}
+            or not all(isinstance(value, str) for value in defect.values())
+        ):
+            raise PilotQualityProtocolError("缺少可信的缺陷核实回执")
+        return PilotDefect(
+            check_id=defect["check_id"], path=defect["path"], summary=defect["summary"]
+        )
+
+
+def serve_pilot_quality(source: TextIO, target: TextIO) -> None:
+    """连接限定于原桌面宿主，角色报告和工具输出不写协议日志。"""
+    require_pilot_host()
+    host = _Host(source, target)
+    start = host.read_line()
+    parse_unique_json(start)
+    request = _Start.model_validate_json(start)
+    result = run_pilot_quality_loop(
+        developer_run=request.developer_run,
+        checks=request.checks,
+        authorized=request.authorized,
+        tester_available=request.tester_available,
+        developer_available=request.developer_available,
+        run_tester=host.test,
+        run_repair=host.repair,
+        diagnose_failure=host.diagnose,
+    )
+    host.emit(
+        "finished",
+        status=result.status,
+        developer_run=result.developer_run.model_dump(),
+        test_run=result.test_run.model_dump() if result.test_run else None,
+    )
+
+
+def main() -> int:
+    try:
+        serve_pilot_quality(sys.stdin, sys.stdout)
+    except Exception:
+        # 未知状态由原宿主查证。保留 DB 中已签收的阶段，不输出诊断输入或回执。
+        print("Pilot 验收编排停止，请按原任务查询当前状态", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

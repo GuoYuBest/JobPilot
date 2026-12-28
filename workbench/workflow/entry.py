@@ -229,11 +229,16 @@ def review_pilot_test_failure(
     diagnosis: str,
     authorized: bool,
     execution_stopped: bool,
+    require_failed_candidate: bool = False,
 ) -> PilotDecision:
     """原宿主确认有代码缺陷后，只让总控评阅这次失败一次。"""
     snapshot = _validate_pilot_call(diagnosis)
     review = reserve_pilot_repair(
-        test_run, diagnosis=diagnosis, authorized=authorized, execution_stopped=execution_stopped
+        test_run,
+        diagnosis=diagnosis,
+        authorized=authorized,
+        execution_stopped=execution_stopped,
+        require_failed_candidate=require_failed_candidate,
     )
     decision = _invoke_pilot(
         "根据本轮独测失败和宿主核实的缺陷判断是否返修。缺陷证据不足时停止。",

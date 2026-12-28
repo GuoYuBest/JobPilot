@@ -39,6 +39,8 @@
 
 可信宿主启动支持原生协作的会话时，将 [`pilot_tester_role_args()`](pilot_tester.py) 返回的固定参数项直接传入宿主参数列表。函数从 [pilot-tester.toml](pilot-tester.toml) 读取公开描述，并以其绝对路径设置 `agents.pilot_tester.config_file`。宿主需实际核对带这两个 `-c` 参数的会话能按名选择 `pilot_tester`。既有默认桌面会话没有这项注册。角色配置继承实际会话沙箱，测试职责要求只读被测源码。
 
+原生开发完成后，按[可信桌面验收编排](../workflow/README.md#可信桌面验收编排)连贯执行首次独测、总控复核和同号返修。以下阶段接口供独立核对和故障排查。
+
 1. 开发 `ready` 且开发进程退出后，原聊天宿主核对本轮获批准的检查、独立角色和当前 Git 差异。给每项检查稳定的 `check_id`，通过 [`claim_pilot_tester(developer_run=run, check_ids=ids, authorized=True, role_available=True)`](../workflow/entry.py) 认领并获得原任务编号、开发调用编号、测试调用编号和候选树。保持原任务占用。已认领或结果未知时用 `find_pilot_tester_run(task_id=...)` 回查。
 2. 原宿主按[检查会话入口](../workflow/README.md#原生独测检查会话)配置批准的检查。按名启动一名未参与实现的 `pilot_tester`，传入认领数据、会话名、检查 ID 和验收标准。用实际原生句柄确认启动后记录 `record_pilot_tester_stage(run=test_run, status="started")`，再激活会话。角色在项目根目录逐项运行固定 CLI，按实际回显报告结果。候选来自当前未提交工作树。
 3. 原宿主从原生句柄核对真实角色、原始 JSON 和子进程退出，关闭检查会话并等待执行结束。通过 `record_pilot_tester_stage` 传入状态、原始 `report`、`execution_stopped=True`、`report_origin_verified=True` 和 `session.verified_results`。报告无法核实、检查缺项或失败时不得进入审查交付。确认停止且缺可信回执时可登记 `failed` 或 `interrupted`，结果未知则保留占用和原调用。通过后进入独立只读审查。

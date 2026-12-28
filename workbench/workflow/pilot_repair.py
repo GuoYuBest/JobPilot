@@ -121,6 +121,7 @@ def reserve_pilot_repair(
     diagnosis: str,
     authorized: bool,
     execution_stopped: bool,
+    require_failed_candidate: bool = False,
 ) -> PilotRepairReview:
     """在咨询总控前唯一登记一次，调用结果未知时保留登记。"""
     from .pilot_test_checks import require_pilot_check_manifest
@@ -161,6 +162,8 @@ def reserve_pilot_repair(
             raise TaskConflictError("上一轮返修决定未完成或总控已经停止")
         require_pilot_check_manifest(db, test_run.task_id)
         reviewed_tree = _candidate_tree(baseline, reported)
+        if require_failed_candidate and reviewed_tree != test_run.candidate_tree:
+            raise TaskConflictError("自动返修候选与已失败的受测版本不一致")
         review = PilotRepairReview(
             test_run=test_run,
             round_number=previous_round + 1,

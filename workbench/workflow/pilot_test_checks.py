@@ -26,9 +26,9 @@ from workbench.tools.tool_scope import ToolError
 
 from . import pilot_developer
 from .confirm_delivery import _git_commit
-from .pilot_submissions import get_pilot_owner, require_pilot_host
+from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
 from .pilot_tester import PilotTesterRun, _read_run, verify_pilot_tester_candidate
-from .task_store import TaskConflictError, lock_task_store
+from .task_store import TaskConflictError, lock_task_store, read_task_store
 
 type CheckOperation = Literal[
     "pytest", "ruff", "mypy", "frontend_tests", "frontend_types", "frontend_build"
@@ -75,9 +75,35 @@ def require_pilot_check_manifest(db: sqlite3.Connection, task_id: str) -> None:
         raise TaskConflictError("缺少原独测的固定检查清单，无法核实返修复验范围")
 
 
-def _bind_approved_checks(run: PilotTesterRun, approved: tuple[PilotApprovedCheck, ...]) -> None:
+def _check_manifest(approved: tuple[PilotApprovedCheck, ...]) -> bytes:
     canonical = [(check.check_id, check.operation, check.targets) for check in approved]
-    digest = hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode()).digest()
+    return hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode()).digest()
+
+
+def _require_matching_manifest(db: sqlite3.Connection, task_id: str, digest: bytes) -> None:
+    if db.execute(
+        "SELECT digest FROM pilot_test_check_manifests WHERE task_id=?", (task_id,)
+    ).fetchone() != (digest,):
+        raise TaskConflictError("复验的检查编号、操作或目标与首次独测不一致")
+
+
+def verify_pilot_check_plan(run: PilotTesterRun, checks: Sequence[PilotApprovedCheck]) -> None:
+    """同号返修开工前再次确认原宿主和固定检查计划，纯读取。"""
+    require_pilot_host()
+    owner = get_pilot_owner()
+    with read_task_store() as db:
+        if db is None or not has_recorded_submission(db, run.task_id, owner):
+            raise PermissionError("无法确认原独测宿主")
+        active = _read_run(db, run.task_id)
+        if active is None or active.run != run or active.state not in ("failed", "passed"):
+            raise TaskConflictError("无法核对当前的独测回执")
+        require_pilot_check_manifest(db, run.task_id)
+        approved = _validate_checks(pilot_developer._ROOT, run.check_ids, checks)
+        _require_matching_manifest(db, run.task_id, _check_manifest(approved))
+
+
+def _bind_approved_checks(run: PilotTesterRun, approved: tuple[PilotApprovedCheck, ...]) -> None:
+    digest = _check_manifest(approved)
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         active = _read_run(db, run.task_id)
@@ -91,10 +117,7 @@ def _bind_approved_checks(run: PilotTesterRun, approved: tuple[PilotApprovedChec
             "INSERT INTO pilot_test_check_manifests VALUES (?, ?) ON CONFLICT(task_id) DO NOTHING",
             (run.task_id, digest),
         )
-        if db.execute(
-            "SELECT digest FROM pilot_test_check_manifests WHERE task_id=?", (run.task_id,)
-        ).fetchone() != (digest,):
-            raise TaskConflictError("复验的检查编号、操作或目标与首次独测不一致")
+        _require_matching_manifest(db, run.task_id, digest)
 
 
 def _plain_directory(info: os.stat_result) -> bool:
@@ -225,11 +248,11 @@ def _clean_mailbox(path: Path, parent: int | None, identity: os.stat_result) -> 
 
 
 def _validate_checks(
-    root: Path, run: PilotTesterRun, checks: Sequence[PilotApprovedCheck]
+    root: Path, check_ids: tuple[str, ...], checks: Sequence[PilotApprovedCheck]
 ) -> tuple[PilotApprovedCheck, ...]:
     approved = tuple(checks)
     ids = tuple(check.check_id for check in approved)
-    if ids != run.check_ids or len(set(ids)) != len(ids):
+    if ids != check_ids or len(set(ids)) != len(ids):
         raise ValueError("检查清单须与原调用的批准编号及顺序一致")
     for check in approved:
         if not _CHECK_ID.fullmatch(check.check_id) or not isinstance(check.targets, tuple):
@@ -382,7 +405,7 @@ def open_pilot_test_checks(
     owner = get_pilot_owner()
     verify_pilot_tester_candidate(run, owner=owner, state="claimed")
     root = pilot_developer._ROOT
-    approved = _validate_checks(root, run, checks)
+    approved = _validate_checks(root, run.check_ids, checks)
     with _SESSION_LOCK:
         if run.task_id in _OPEN_RUNS:
             raise RuntimeError("原任务已打开检查会话")
