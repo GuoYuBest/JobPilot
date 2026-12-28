@@ -8,6 +8,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict
 
 from workbench.logger.llm_log import PILOT_REQUEST_ID
+from workbench.models.codex_workspace import CHILD_MARKER, in_evaluation
 from workbench.monitor import get_monitor_url
 
 from .task_store import TaskConflictError, lock_task_store, read_task_store
@@ -23,6 +24,11 @@ class PilotSubmission(BaseModel):
     task_id: str
     planning_status: PlanningStatus
     monitor_url: str
+
+
+def require_pilot_host() -> None:
+    if CHILD_MARKER in os.environ or in_evaluation():
+        raise RuntimeError("Pilot 仅供日常工作台显式调用")
 
 
 def get_pilot_owner() -> str:
@@ -42,6 +48,18 @@ def _has_submissions(db: sqlite3.Connection) -> bool:
     return (
         db.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_submissions'"
+        ).fetchone()
+        is not None
+    )
+
+
+def has_recorded_submission(db: sqlite3.Connection, task_id: str, owner: str) -> bool:
+    return (
+        _has_submissions(db)
+        and db.execute(
+            "SELECT 1 FROM pilot_submissions WHERE task_id=? AND owner=? "
+            "AND planning_status='decision_recorded'",
+            (task_id, owner),
         ).fetchone()
         is not None
     )

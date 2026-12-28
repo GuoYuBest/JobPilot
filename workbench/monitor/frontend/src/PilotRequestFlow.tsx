@@ -17,11 +17,14 @@ export type PilotRequestEdge = WorkflowEdgeDetail & {
   warning?: boolean
 }
 
-const roles = [
-  { key: 'plan', name: roleName('pilot'), icon: Activity, kind: 'supervisor' },
-  { key: 'manager', name: '项目经理 Agent', icon: Bot, kind: 'agent' },
-  { key: 'codex', name: 'Codex 直连', icon: Terminal, kind: 'tool' },
-] as const
+const controllerRole = { name: roleName('pilot'), icon: Activity, kind: 'supervisor' } as const
+const roles = {
+  plan: controllerRole,
+  review: controllerRole,
+  manager: { name: '项目经理 Agent', icon: Bot, kind: 'agent' },
+  codex: { icon: Terminal, kind: 'tool' },
+  developer: { icon: Terminal, kind: 'agent' },
+} as const
 
 const roleWidth = 160
 const roleStep = 280
@@ -35,9 +38,8 @@ const eventEntry = (event: LogEvent) => ({
 })
 
 export function buildPilotRequestEdges({ events, stages }: PilotProgress): PilotRequestEdge[] {
-  const controller = roles[0].name
-  const manager = roles[1].name
-  const codex = roles[2].name
+  const controller = roles.plan.name
+  const manager = roles.manager.name
   const edges: PilotRequestEdge[] = []
   const dispatches = events.filter(event => event.event === 'pilot.plan.dispatched')
   if (dispatches.length) {
@@ -63,28 +65,35 @@ export function buildPilotRequestEdges({ events, stages }: PilotProgress): Pilot
     }
   }
 
-  const handoff = events.find(event => event.event === 'pilot.codex.started')
-  if (handoff) {
+  const execution = stages.find(stage => stage.key === 'developer' || stage.key === 'codex')
+  if (!execution) return edges
+  const executionEvents = events.filter(event => event.event.startsWith(`pilot.${execution.key}.`))
+  const handoff = executionEvents.filter(event => event.event.endsWith('.claimed') || event.event.endsWith('.started'))
+  const started = handoff.some(event => event.event.endsWith('.started'))
+  if (handoff.length) {
     edges.push({
-      id: 'handoff', label: '交接给 Codex 直连', from: controller, to: codex,
-      entries: [eventEntry(handoff)],
+      id: 'handoff', label: started ? `交接给 ${execution.name}` : '已认领待确认', from: controller, to: execution.name,
+      entries: handoff.map(eventEntry),
       path: 'M80 72 V34 Q80 24 90 24 H630 Q640 24 640 34 V71', x: 360, y: 24,
     })
   }
 
-  const codexResult = stages.find(stage => stage.key === 'codex')?.event
+  const result = execution.event
   const resultLabels: Readonly<Record<string, string>> = {
     'pilot.codex.completed': '开发结果回传',
-    'pilot.codex.interrupted': '中断上报',
-    'pilot.codex.failed': '失败上报',
-    'pilot.codex.blocked': '受阻上报',
+    'pilot.developer.ready': '开发回执待验收',
+    'pilot.developer.completed': '开发交付已核验',
+    [`pilot.${execution.key}.interrupted`]: '中断上报',
+    [`pilot.${execution.key}.failed`]: '失败上报',
+    [`pilot.${execution.key}.blocked`]: '受阻上报',
   }
-  const resultLabel = codexResult && resultLabels[codexResult.event]
-  if (codexResult && resultLabel) {
-    const warning = codexResult.event !== 'pilot.codex.completed'
+  const resultLabel = result && resultLabels[result.event]
+  if (result && resultLabel) {
+    const warning = execution.state === 'failed' || execution.state === 'blocked'
     edges.push({
-      id: 'codex-report', label: resultLabel, from: codex, to: controller, warning,
-      entries: [{ ...eventEntry(codexResult), detail: warning ? '阶段日志仅记录状态和时间。' : undefined }],
+      id: 'codex-report', label: resultLabel, from: execution.name, to: controller, warning,
+      entries: executionEvents.filter(event => event === result || event.event === 'pilot.developer.ready')
+        .map(event => ({ ...eventEntry(event), detail: warning && event === result ? '阶段日志仅记录状态和时间。' : undefined })),
       path: 'M640 176 V236 Q640 246 630 246 H62 Q52 246 52 236 V177', x: 346, y: 246,
     })
   }
@@ -137,8 +146,9 @@ export default function PilotRequestFlow({ requestId, progress, edges, selected,
           aria-pressed={edge.id === selectedEdgeId} onClick={() => onSelectEdge(edge.id)}>{edge.label}</button>)}
         <ol className="workflow-roles pilot-request-roles" aria-label="执行角色"
           style={{ top: rowTop, gap: roleStep - roleWidth }}>
-          {stageRoles.map((stage, index) => {
-            const { name, icon: Icon, kind } = roles[index]
+          {stageRoles.map(stage => {
+            const { icon: Icon, kind } = roles[stage.key]
+            const name = stage.key === 'plan' || stage.key === 'manager' ? roles[stage.key].name : stage.name
             const timestamp = stage.event?.timestamp
             const className = `stage workflow-node ${stage.state}${stage.key === active ? ' active' : ''}`
             const card = <>

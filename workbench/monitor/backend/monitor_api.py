@@ -90,21 +90,25 @@ class _PublicRole(BaseModel):
     can_execute: bool
 
 
-def _read_pilot_manager() -> _PublicRole:
+def _read_native_roles() -> list[_PublicRole]:
     """角色目录只投影原生注册的公开描述。"""
     try:
         with _CODEX_CONFIG.open("rb") as handle:
-            description = tomllib.load(handle)["agents"]["pilot_manager"]["description"]
-        if not isinstance(description, str) or not description.strip():
-            raise ValueError("项目经理角色缺少描述")
+            registrations = tomllib.load(handle)["agents"]
+        roles = []
+        for role_id, name, can_execute in (
+            ("pilot_manager", "项目经理", False),
+            ("pilot_developer", "开发 Agent", True),
+        ):
+            description = registrations[role_id]["description"]
+            if not isinstance(description, str) or not description.strip():
+                raise ValueError("原生角色缺少描述")
+            roles.append(
+                _PublicRole(id=role_id, name=name, description=description, can_execute=can_execute)
+            )
     except (OSError, KeyError, ValueError, TypeError):
-        raise HTTPException(503, "无法读取原生项目经理角色注册") from None
-    return _PublicRole(
-        id="pilot_manager",
-        name="项目经理",
-        description=description,
-        can_execute=False,
-    )
+        raise HTTPException(503, "无法读取原生角色注册") from None
+    return roles
 
 
 async def _check_access(request: Request, call_next: RequestResponseEndpoint) -> Response:
@@ -226,7 +230,7 @@ def create_app(
             )
             for role, definition in ROLE_REGISTRY.items()
         ]
-        roles.append(_read_pilot_manager())
+        roles.extend(_read_native_roles())
         return roles
 
     @app.get("/api/events", response_model_exclude_none=True)

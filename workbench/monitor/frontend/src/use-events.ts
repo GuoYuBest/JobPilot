@@ -69,7 +69,7 @@ export function useEvents(suspended: boolean) {
 
   const traces = useMemo(() => buildTraces(window.events, now), [window.events, now])
   const unassignedEvents = useMemo(() => window.events.filter(row => row.request_id === '-'), [window.events])
-  const running = traces.some((t) => t.state === 'running')
+  const running = traces.some((t) => t.state === 'running' || t.pilot?.state === 'running')
   useEffect(() => {
     if (!running || inactive) return
     const timer = setInterval(() => setNow(Date.now()), 1000)

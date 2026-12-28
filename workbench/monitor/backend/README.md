@@ -81,7 +81,7 @@ POST `/api/cases/review` 限 32 KiB，按[严格契约](../../capture/cases.py)�
 - 入口只监听 IPv4 回环地址，接受 `localhost` 或 `127.0.0.1` 的 Host。拒绝跨源浏览器请求。只开放页面、构建资源和下列接口。访问日志只记固定路由类别、状态码和响应头耗时。本机其他进程也能读取接口，请勿反向代理或共享端口。
 - `monitor_events.py` 通过 Pydantic 严格校验时间戳、级别、请求编号、角色、工具类型及指标。复用角色枚举、开发日志的条目编号规则和[标签校验](../../logger/llm_log.py)。`message` 由事件对应的固定中文说明、已验证的摘要或操作标签、失败原因重建。文件中的原始文案、命令、路径、参数、堆栈及额外字段不会返回。
 - 运行监测与质量概览共用 [MonitorEvent](monitor_events.py) 的事件白名单。检索词提取、检索降级、语义与精排模型加载及评分、请求摘要保存失败只展示固定文案和已校验的事件字段。新增日志类型时须同步登记并验证实时窗口和历史读取。未知事件仍计入跳过数。
-- 总控流程使用 `pilot.plan.*`、`pilot.manager.*`、`pilot.review.*` 和 `pilot.codex.*` 固定事件，仅按同一规划 UUID 关联。项目经理回执不会生成旧角色调用。独立的桌面 Codex 阶段来源见[请求追踪](../../workflow/README.md#请求追踪与交付)。普通 `request.finished` 仍只说明该次调用已经结束。历史缺少阶段证据时不补写。
+- 总控流程使用 `pilot.plan.*`、`pilot.manager.*`、`pilot.review.*`、`pilot.developer.*` 和 `pilot.codex.*` 固定事件，仅按同一规划 UUID 关联。项目经理及开发 Agent 回执不会生成旧角色调用。开发 Agent 自检回执只进入待验收，直连阶段仍从原事件读取。见[请求追踪](../../workflow/README.md#请求追踪与交付)。普通 `request.finished` 只说明该次调用已经结束。历史缺少阶段证据时不补写。
 
 ## 角色管理
 

@@ -26,6 +26,24 @@ def test_registered_manager_loads_synced_prompt() -> None:
     assert sync_pilot_manager.main(["--check"]) == 0
 
 
+def test_registered_developer_loads_scoped_execution_prompt() -> None:
+    project_config = _ROOT / ".codex" / "config.toml"
+    roles = tomllib.loads(project_config.read_text(encoding="utf-8"))["agents"]
+    role_file = (project_config.parent / roles["pilot_developer"]["config_file"]).resolve()
+    assert role_file == _ROOT / "workbench" / "agents" / "pilot-developer.toml"
+    role = tomllib.loads(role_file.read_text(encoding="utf-8"))
+    assert role["features"] == {
+        "apps": False,
+        "plugins": False,
+        "memories": False,
+        "request_permissions_tool": False,
+    }
+    prompt = role["developer_instructions"]
+    fields = ("task_id", "call_id", "changed_paths", "checks", "reuse_review")
+    assert all(field in prompt for field in fields)
+    assert "自检不能代替独立测试与只读审查" in prompt
+
+
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 def test_manager_prompt_drift_check_is_read_only_and_sync_is_idempotent(
     tmp_path: Path,

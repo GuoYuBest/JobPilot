@@ -12,7 +12,7 @@ from . import task_store
 from .intent.task_state import WorkspaceBusyError
 
 
-def _scope(root: Path) -> str:
+def workspace_scope(root: Path) -> str:
     return hashlib.sha256(os.path.normcase(str(root.resolve(strict=True))).encode()).hexdigest()
 
 
@@ -38,19 +38,10 @@ def _lock_workspace(scope: str) -> Iterator[None]:
 def workspace_write(root: Path, request_id: str) -> Iterator[None]:
     """占用整个开发、独测与审查区间，数据库事务只用于声明和释放。"""
     task_store._check_request_id(request_id)
-    scope = _scope(root)
+    scope = workspace_scope(root)
     with _lock_workspace(scope):
         with task_store.lock_task_store() as db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS workspace_writers ("
-                "scope TEXT PRIMARY KEY, request_id TEXT NOT NULL) STRICT"
-            )
-            inserted = db.execute(
-                "INSERT INTO workspace_writers VALUES (?, ?) ON CONFLICT(scope) DO NOTHING",
-                (scope, request_id),
-            )
-            if inserted.rowcount != 1:
-                raise WorkspaceBusyError("工作区有尚未核实的执行占用")
+            reserve_workspace_writer(db, scope, request_id)
         try:
             yield
         finally:
@@ -61,10 +52,27 @@ def workspace_write(root: Path, request_id: str) -> Iterator[None]:
                 )
 
 
+def reserve_workspace_writer(db: sqlite3.Connection, scope: str, request_id: str) -> None:
+    """与调用方共用任务库事务，确保认领与占用同时提交。"""
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS workspace_writers ("
+        "scope TEXT PRIMARY KEY, request_id TEXT NOT NULL) STRICT"
+    )
+    inserted = db.execute(
+        "INSERT INTO workspace_writers VALUES (?, ?) ON CONFLICT(scope) DO NOTHING",
+        (scope, request_id),
+    )
+    if inserted.rowcount != 1:
+        raise WorkspaceBusyError("工作区有尚未核实的执行占用")
+
+
 def release_stopped_workspace(root: Path, request_id: str) -> bool:
     """可信人工核实原宿主及其子进程已退出后，按原编号释放占用。"""
+    from .pilot_developer import stop_pilot_developer_on_release
+
+    stopped_developer = False
     task_store._check_request_id(request_id)
-    scope = _scope(root)
+    scope = workspace_scope(root)
     with _lock_workspace(scope), task_store.lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         table = db.execute(
@@ -87,11 +95,19 @@ def release_stopped_workspace(root: Path, request_id: str) -> bool:
                 task_store.TaskSession(task).defer_execution()
                 released = True
         if owner is not None:
+            stopped_developer = stop_pilot_developer_on_release(db, request_id)
             db.execute(
                 "DELETE FROM workspace_writers WHERE scope=? AND request_id=?", (scope, request_id)
             )
             released = True
-        return released
+    if stopped_developer:
+        from backend.config import get_development_settings
+        from workbench.logger import configure_llm_logging
+        from workbench.logger.llm_log import log_pilot_stage
+
+        configure_llm_logging(get_development_settings().logging)
+        log_pilot_stage("pilot.developer.interrupted", request_id=request_id)
+    return released
 
 
 def main() -> int:

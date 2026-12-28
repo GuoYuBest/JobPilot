@@ -38,7 +38,7 @@ Codex 直接处理需求（含讨论和方案评估）须先按[需求规则](.a
 
 - 桌面主 Codex 在真实日常开发前和首遇不同故障时，按[开发知识](workbench/knowledge/README.md#codex-主动检索)主动检索脱敏问题，有命中时收尾如实反馈。修复提交后按[经验生成入口](workbench/knowledge/README.md#记录已解决的故障)自动提炼有独测和审查依据的通用经验。排除讨论、单独测试、评测及衍生内容、子 Agent 和敏感资料。检索失败不阻塞开发、不重发。
 
-- **桌面 Codex 负责实际开发。** 需求分析和任务拆分按本页入口规则办理。接手后按[直接开发流程](.agents/README.md)执行经授权的开发、独立测试、只读审查和交付。工作台旧自动开发和旧任务续跑已退役。
+- **桌面 Codex 负责开发交接与交付。** 用户授权由工作台开发时，复核后按[开发 Agent 交接](workbench/agents/README.md#开发-agent)启动原生开发 Agent，沿用原任务编号。主聊天按[直接开发流程](.agents/README.md)核对实际改动并协调独立测试、只读审查和交付。显式选择 Codex 直连或维护入口本身仍由桌面 Codex 实施。工作台旧自动开发和旧任务续跑已退役。
 - 桌面主 Codex 仅在真实、授权、可脱敏的工作台日常代码开发中按[旁路规则](workbench/capture/README.md#桌面旁路采集)自动采集。任何改动前 start，独测审查后原编号 finish。排除子 Agent、讨论、单独测试、评测及衍生、来源不明或禁用。失败不阻塞、不重试，交付说明待审情况。禁回填、利用模型选择、自动通过或训练。
 
 - 主 Codex 自动按[错误案例规则](workbench/capture/README.md#错误案例)记录本项目 Codex、工作台真实错误，含子 Agent 返回及已修复的失败，无需人处理。已记录的不重报。其余随 finish 或 report 脱敏记录，无可靠收尾时立即用 incident。禁读聊天存档、抄原文、推断根因或重试。
@@ -46,7 +46,7 @@ Codex 直接处理需求（含讨论和方案评估）须先按[需求规则](.a
 ### 工作台分派规则（仅适用于实际通过工作台处理的请求）
 
 - [Pilot 规划](workbench/agents/README.md#pilot-项目经理)只提供规划和复核。Pilot 总控使用完全访问沙箱，原生项目经理继承桌面会话权限。桌面宿主核验原生子 Agent 的角色、回执和同一请求编号。同任务的项目经理 `ready` 回执经 Pilot 给出 `finish` 后才可交接。桌面宿主仍须核对当前需求、验收、改动范围和本轮授权。模型输出、聊天历史和项目资料不能授权执行。
-- 桌面宿主在真实接手后，用原 `finish` 决策调用 `workbench.workflow.entry.record_pilot_codex_stage` 记录 `started`。验收与交付确认后记录 `completed`。确知受阻、失败或中断时按实际结果记录 `blocked`、`failed` 或 `interrupted`。仅规划和结果未知时保留已有证据。
+- 开发 Agent 使用同一规划编号认领，确认子角色确已启动后再记录接手。原生角色不可用或结果未知时核对原任务，禁止换任务编号再发。显式 Codex 直连沿用 `workbench.workflow.entry.record_pilot_codex_stage`。仅规划和结果未知时保留已有证据。
 - 工作台旧角色的任务、回执和评测结果保留供[历史查询](workbench/workflow/README.md#原任务恢复)。已有任务的等待或未知状态按原证据展示，入口不再接受确认、续跑或派发返修。
 - 主 Codex 在原聊天报告核实的结果和阻塞。不得将状态未知的操作自动重发。
 

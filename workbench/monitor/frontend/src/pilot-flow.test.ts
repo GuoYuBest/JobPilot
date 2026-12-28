@@ -17,6 +17,10 @@ const ready = event('pilot.manager.ready')
 const reviewed = event('pilot.review.completed')
 const accepted = event('pilot.codex.started')
 const finished = event('pilot.codex.completed')
+const developerClaimed = event('pilot.developer.claimed')
+const developerStarted = event('pilot.developer.started')
+const developerReady = event('pilot.developer.ready')
+const developerCompleted = event('pilot.developer.completed')
 const now = Date.parse(timestamp)
 
 test('完全访问、历史沙箱和未知权限使用可区分的标签', () => {
@@ -97,6 +101,106 @@ test('同一请求的明确终态不被重复开始或相冲突的终态覆盖',
   assert.equal(trace.pilot?.stages[3].event, failed)
   assert.equal(trace.pilot?.state, 'failed')
   assert.ok(trace.events.includes(finished))
+})
+
+test('开发 Agent 按已认领、启动、待验收和已交付的同号证据推进', () => {
+  const planning = [start, dispatched, ready, reviewed]
+  const progressions = [
+    [[developerClaimed], 'unknown', '开发已认领，等待确认接手'],
+    [[developerClaimed, developerStarted], 'running', '开发 Agent 已接手'],
+    [[developerClaimed, developerStarted, developerReady], 'unknown', '自检已回传，待独立验收'],
+    [[developerClaimed, developerStarted, developerReady, developerCompleted], 'success', '开发已交付'],
+  ] as const
+  for (const [events, state, label] of progressions) {
+    const [trace] = buildTraces([...planning, ...events, finishCall], now)
+    assert.equal(trace.pilot?.state, state)
+    assert.equal(trace.pilot?.current.key, 'developer')
+    assert.equal(resultTitle(trace), label)
+  }
+
+  const [stale] = buildTraces([...planning, developerClaimed, developerStarted], now + 300_000)
+  assert.equal(stale.pilot?.state, 'unknown')
+  assert.equal(resultTitle(stale), '开发 Agent 已接手，结果未确认')
+
+  for (const badChain of [
+    [developerStarted, developerReady, developerCompleted],
+    [developerClaimed, developerReady, developerCompleted],
+    [developerClaimed, developerStarted, developerCompleted],
+  ]) {
+    const [trace] = buildTraces([...planning, ...badChain], now)
+    assert.notEqual(trace.pilot?.state, 'success')
+    assert.ok(trace.events.includes(developerCompleted))
+  }
+  const [withoutReview] = buildTraces([start, dispatched, ready, developerClaimed, developerStarted], now)
+  assert.equal(withoutReview.pilot?.stages.some(stage => stage.key === 'developer'), false)
+  const wrongId = { ...developerReady, request_id: other }
+  const own = buildTraces([...planning, developerClaimed, developerStarted, wrongId, developerCompleted], now)
+    .find(trace => trace.id === id)
+  assert.equal(own?.pilot?.current.event, developerStarted)
+})
+
+test('开发 Agent 的异常保持原结果，直连和开发 Agent 记录不能互相补齐', () => {
+  const planning = [start, dispatched, ready, reviewed]
+  const endings = [
+    [[developerClaimed], 'pilot.developer.interrupted', 'failed'],
+    [[developerClaimed, developerStarted], 'pilot.developer.blocked', 'blocked'],
+    [[developerClaimed, developerStarted, developerReady], 'pilot.developer.failed', 'failed'],
+  ] as const
+  for (const [events, name, state] of endings) {
+    const finalEvent = event(name)
+    const [trace] = buildTraces([...planning, ...events, finalEvent,
+      developerClaimed, developerStarted, developerReady, developerCompleted], now)
+    assert.equal(trace.pilot?.state, state)
+    assert.equal(trace.pilot?.current.event, finalEvent)
+  }
+  const [native] = buildTraces([...planning, developerClaimed, developerStarted, accepted, finished], now)
+  assert.equal(native.pilot?.current.event, developerStarted)
+  assert.ok(native.pilot?.events.every(event => !event.event.startsWith('pilot.codex.')))
+  const [direct] = buildTraces([...planning, accepted, developerClaimed, developerStarted, developerReady, developerCompleted, finished], now)
+  assert.equal(direct.pilot?.current.event, finished)
+  assert.ok(direct.pilot?.events.every(event => !event.event.startsWith('pilot.developer.')))
+})
+
+test('开发 Agent 在原请求内显示接手和待验收，回传与交付继续使用右栏详情', async t => {
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  const { page, pushEvents, fire } = await mountMonitor(t, id)
+  const node = () => page.all('button').find(item => item.attributes.get('aria-label')?.startsWith('开发 Agent ·')
+    && item.attributes.get('aria-label')?.endsWith('查看阶段日志'))!
+  const detail = () => page.all('div').find(item => item.attributes.get('class') === 'pilot-role-details')!
+  const edges = () => page.all('section').find(item => item.attributes.get('aria-label') === '连线详情')!
+  const logs = () => page.all('section').find(item => item.attributes.get('id') === 'events')!.one('table')
+  await pushEvents([start, dispatched, ready, reviewed, developerClaimed])
+  assert.match(node().textContent, /等待确认接手/)
+  assert.match(page.one('aside').textContent, /请求历史 1/)
+  assert.match(detail().textContent, /开发接手未确认/)
+
+  await pushEvents([developerStarted, developerReady], true)
+  await fire(node())
+  assert.match(detail().textContent, /代码实施与自检.*自检已回传，待独立验收/)
+  assert.doesNotMatch(detail().textContent, /开发已交付|Codex 直连/)
+  assert.match(logs().textContent, /pilot\.developer\.ready/)
+  assert.doesNotMatch(logs().textContent, /pilot\.review\.completed/)
+  await fire(page.one('button', '交接给 开发 Agent'))
+  assert.match(edges().textContent, /总控 Agent → 开发 Agent.*开发 Agent 已接手/)
+  await fire(page.one('button', '开发回执待验收'))
+  assert.match(edges().textContent, /开发 Agent → 总控 Agent.*待独立验收/)
+
+  await pushEvents([developerCompleted], true)
+  assert.match(edges().textContent, /开发交付已核验.*待独立验收.*开发已交付/)
+  assert.match(page.one('aside').textContent, /开发已交付/)
+  assert.match(page.one('aside').textContent, /请求历史 1/)
+})
+
+test('规划调用已结束后，开发接手静默超时仍更新为结果未确认', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now })
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  const { page, pushEvents } = await mountMonitor(t, id)
+  await pushEvents([start, dispatched, ready, reviewed, finishCall, developerClaimed, developerStarted])
+  const progress = () => page.one('figure').one('figcaption').textContent
+  assert.match(progress(), /开发 Agent 已接手/)
+  assert.doesNotMatch(progress(), /结果未确认/)
+  await act(() => t.mock.timers.tick(300_000))
+  assert.match(progress(), /开发 Agent 已接手，结果未确认/)
 })
 
 test('停止复核时总控保留已观察到的项目经理问题，直连失败、受阻与中断单独归类', () => {

@@ -2,7 +2,7 @@
 
 ## 在 Codex 中使用
 
-范围明确且本轮已授权修改的新任务，按 [Pilot 项目经理流程](../agents/README.md#pilot-项目经理)先做需求分析、任务拆分和规划复核，再由原聊天中的 Codex 直接开发。用 `Pilot 规划 ` 发起规划时，只汇报结果。
+范围明确且本轮已授权修改的新任务，按 [Pilot 项目经理流程](../agents/README.md#pilot-项目经理)先做需求分析、任务拆分和规划复核。用户选择工作台开发时，原聊天宿主按[开发 Agent 交接](../agents/README.md#开发-agent)启动开发角色并负责验收。用 `Pilot 规划 ` 发起规划时，只汇报结果。
 
 ## 原任务恢复
 
@@ -29,6 +29,10 @@
 没有规划回执且宿主已确认原生项目经理失败或中断时，可分别以 `manager_outcome="failed"` 或 `manager_outcome="interrupted"` 随 `report=None` 调用 `review_pilot_manager`。运行结果未知时省略此字段。总控仅收到固定状态，只有停止交接这一项复核动作可用。
 
 可信桌面宿主完成用户授权、版本、范围和原聊天的核对并实际接手后，调用 [`record_pilot_codex_stage(decision=decision, status="started", authorized=True)`](entry.py)，其中 `decision` 是本轮复核原样返回的 `PilotDecision`。完成现有开发交付验证后记录 `completed`，确知受阻、失败或中断分别记录 `blocked`、`failed`、`interrupted`。仅规划、未实际接手或结果未知时保留已有事件。入口只接受固定状态和同轮规划编号，由原聊天宿主验证事件来源和授权，无浏览器写入入口。结束记录须结合原编号的复核通过和接手记录理解，日志缺失时不补写。
+
+原生开发 Agent 的开工入口只接受当前本机桌面会话、真实通过的本轮规划及宿主本次确认的授权与写入清单。认领与写入占用通过既有任务库和 SQLite 事务同时登记。宿主跨调用持有占用，直到有退出证据和适用的验收结果。未知时保留认领和占用。原宿主和子进程已停止时可按[现有人工释放入口](workspace_write.py)核实并释放占用，原次认领仍保留。工作区内直接文件权限依赖实际桌面沙箱。
+
+原生回执复用 Pydantic 验证和现有角色回执解析。宿主核对同一原生调用、Git 差异和测试审查证据。记录 `claimed`、`started`、`ready` 和终态时只写 `pilot.developer.*` 的固定阶段日志。`ready` 表示自检回执已核对，`completed` 需要独立测试和只读审查通过及当前有效提交。LangChain 继续用于 Pilot 规划调用及计量；模型回调无法确认桌面原生子角色的派发、独测、审查或 Git 提交。
 
 沿用 Pydantic 回执解析、LangChain 调用监听器和开发日志文件写入回执。模型回调只能观察模型调用，无法核实原生角色回执归属或桌面 Codex 是否接手，因此在宿主确认处补充阶段事件。仅写固定词表和关联编号，规划内容、回执原文和授权材料不进入日志。
 

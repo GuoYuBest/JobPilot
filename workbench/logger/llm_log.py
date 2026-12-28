@@ -79,6 +79,13 @@ PILOT_STAGE_MESSAGES: dict[LiteralString, LiteralString] = {
     "pilot.codex.blocked": "原聊天的 Codex 开发受阻",
     "pilot.codex.failed": "原聊天的 Codex 开发失败",
     "pilot.codex.interrupted": "原聊天的 Codex 开发中断",
+    "pilot.developer.claimed": "开发 Agent 已认领，启动待核实",
+    "pilot.developer.started": "开发 Agent 已接手开发",
+    "pilot.developer.ready": "开发 Agent 已回传，等待独立验收",
+    "pilot.developer.completed": "开发 Agent 交付已验收",
+    "pilot.developer.blocked": "开发 Agent 开发受阻",
+    "pilot.developer.failed": "开发 Agent 开发或验收失败",
+    "pilot.developer.interrupted": "开发 Agent 开发中断",
 }
 
 

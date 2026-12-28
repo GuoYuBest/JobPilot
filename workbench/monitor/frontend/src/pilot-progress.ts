@@ -1,13 +1,14 @@
 import type { LogEvent, State } from './trace'
 
 const planningStages = ['plan', 'manager', 'review'] as const
-type StageKey = typeof planningStages[number] | 'codex'
+type StageKey = typeof planningStages[number] | 'codex' | 'developer'
 
 const stageLabels: Record<StageKey, string> = {
   plan: '接收与分派',
   manager: '项目经理',
   review: '规划复核',
   codex: 'Codex 直连',
+  developer: '开发 Agent',
 }
 
 type StageStatus = { state: State; label: string }
@@ -41,6 +42,24 @@ const statuses: ReadonlyMap<string, readonly [StageKey, State, string]> = new Ma
   ['pilot.codex.blocked', ['codex', 'blocked', 'Codex 开发受阻']],
   ['pilot.codex.failed', ['codex', 'failed', 'Codex 开发失败']],
   ['pilot.codex.interrupted', ['codex', 'failed', 'Codex 开发中断']],
+  ['pilot.developer.claimed', ['developer', 'unknown', '开发已认领，等待确认接手']],
+  ['pilot.developer.started', ['developer', 'running', '开发 Agent 已接手']],
+  ['pilot.developer.ready', ['developer', 'unknown', '自检已回传，待独立验收']],
+  ['pilot.developer.completed', ['developer', 'success', '开发已交付']],
+  ['pilot.developer.blocked', ['developer', 'blocked', '开发 Agent 受阻']],
+  ['pilot.developer.failed', ['developer', 'failed', '开发 Agent 执行失败']],
+  ['pilot.developer.interrupted', ['developer', 'failed', '开发 Agent 已中断']],
+])
+
+const developerActive = ['pilot.developer.claimed', 'pilot.developer.started', 'pilot.developer.ready'] as const
+const developerPredecessors = new Map<string, readonly (string | undefined)[]>([
+  ['pilot.developer.claimed', [undefined]],
+  ['pilot.developer.started', ['pilot.developer.claimed']],
+  ['pilot.developer.ready', ['pilot.developer.started']],
+  ['pilot.developer.completed', ['pilot.developer.ready']],
+  ['pilot.developer.blocked', ['pilot.developer.started']],
+  ['pilot.developer.failed', developerActive],
+  ['pilot.developer.interrupted', developerActive],
 ])
 
 const waiting = {
@@ -54,6 +73,7 @@ const stale: Record<StageKey, string> = {
   manager: waiting.manager,
   review: '已开始复核，结果未确认',
   codex: 'Codex 已接手，结果未确认',
+  developer: '开发 Agent 已接手，结果未确认',
 }
 
 export function pilotEventName(event: string) {
@@ -74,10 +94,14 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
     const [key, state, label] = status
     if (event.event === 'pilot.review.completed' && observed.get('manager')?.state !== 'success') continue
     const codexEvent = observed.get('codex')?.event?.event
+    const developerEvent = observed.get('developer')?.event?.event
     if (key === 'codex') {
-      if (observed.get('review')?.state !== 'success' ||
+      if (developerEvent || observed.get('review')?.state !== 'success' ||
         (state === 'running' ? codexEvent !== undefined : codexEvent !== 'pilot.codex.started')) continue
-    } else if (codexEvent) {
+    } else if (key === 'developer') {
+      if (codexEvent || observed.get('review')?.state !== 'success' ||
+        !developerPredecessors.get(event.event)?.includes(developerEvent)) continue
+    } else if (codexEvent || developerEvent) {
       continue
     }
     if (key === 'manager') observed.delete('review')
@@ -92,12 +116,12 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
   const stages: PilotStage[] = planningStages.map(key => observed.get(key) ?? {
     key, name: stageLabels[key], state: 'unknown', label: waiting[key],
   })
-  const codex = observed.get('codex')
-  if (codex) stages.push(codex)
+  const execution = observed.get('developer') ?? observed.get('codex')
+  if (execution) stages.push(execution)
   const manager = observed.get('manager')
   const current = latest?.event?.event === 'pilot.review.stopped' && manager && manager.state !== 'success'
     ? manager : latest ?? stages[0]
-  if (current.state === 'success' && current.key !== 'codex') {
+  if (current.state === 'success' && current.key !== 'codex' && current.key !== 'developer') {
     const next = current.key === 'plan' ? stageLabels.manager : stageLabels.review
     const label = current.key === 'review' ? current.label : `等待${next}`
     return { stages, current, state: 'unknown', label, events: acceptedEvents }

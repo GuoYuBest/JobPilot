@@ -11,6 +11,7 @@ const roleDetails = {
   review: controller,
   manager: { name: '项目经理 Agent', topic: '需求与任务拆分', icon: Bot, kind: 'agent' },
   codex: { name: 'Codex 直连', topic: '实施与交付', icon: Terminal, kind: 'tool' },
+  developer: { name: '开发 Agent', topic: '代码实施与自检', icon: Terminal, kind: 'agent' },
 } satisfies Record<StageKey, typeof controller>
 
 type DetailRow = {
@@ -24,24 +25,34 @@ function roleEvidence(progress: PilotProgress, stage: StageKey): DetailRow[] {
     const entry = progress.stages.find(stage => stage.key === key)
     return { title, value: entry?.label ?? '未记录', timestamp: entry?.event?.timestamp }
   }
-  const handoff = progress.events.find(event => event.event === 'pilot.codex.started')
+  const codexHandoff = progress.events.find(event => event.event === 'pilot.codex.started')
+  const developerHandoff = progress.events.find(event => event.event === 'pilot.developer.started')
   if (stage === 'manager') return [
     status('manager', '规划回执'),
     { title: '需求文档', value: '阶段日志未记录' },
     { title: '任务拆分', value: '阶段日志未记录' },
   ]
   if (stage === 'codex') return [
-    { title: '原聊天接手', value: handoff ? 'Codex 已接手' : '未记录', timestamp: handoff?.timestamp },
+    { title: '原聊天接手', value: codexHandoff ? 'Codex 已接手' : '未记录', timestamp: codexHandoff?.timestamp },
     status('codex', '交付状态'),
     { title: '独立测试明细', value: '阶段日志未记录' },
     { title: '提交版本', value: '阶段日志未记录' },
   ]
+  if (stage === 'developer') {
+    const receipt = progress.events.find(event => event.event === 'pilot.developer.ready')
+    return [
+      { title: '开发接手', value: developerHandoff ? '开发 Agent 已接手' : '未确认', timestamp: developerHandoff?.timestamp },
+      { title: '开发自检', value: receipt ? '自检已回传' : '未记录', timestamp: receipt?.timestamp },
+      status('developer', '当前进度'),
+    ]
+  }
   const plan = progress.stages.find(item => item.key === 'plan')
   return [
     status('plan', '调度决策'),
     { title: '委派对象', value: plan?.event?.event === 'pilot.plan.dispatched' ? roleDetails.manager.name : '未记录' },
     status('review', '规划复核'),
-    { title: '交接对象', value: handoff ? roleDetails.codex.name : '未记录', timestamp: handoff?.timestamp },
+    { title: '交接对象', value: developerHandoff ? roleDetails.developer.name : codexHandoff ? roleDetails.codex.name : '未记录',
+      timestamp: developerHandoff?.timestamp ?? codexHandoff?.timestamp },
   ]
 }
 

@@ -1,10 +1,10 @@
 # 工作台 Agent
 
-本目录维护 Pilot 的运行角色、原生项目经理定义和回执契约。项目经理、前后端开发、测试与审查五个旧工作台角色已退役。
+本目录维护 Pilot 的运行角色，以及原生项目经理和开发 Agent 的定义与回执契约。五个旧工作台角色已退役。
 
 ## 角色注册
 
-`ROLE_REGISTRY` 只注册 Pilot。原生项目经理由项目 Codex 配置按名加载，监测台角色列表同时显示两者的只读信息。旧角色编号与能力标识用于核对历史记录。
+`ROLE_REGISTRY` 只注册 Pilot。原生项目经理和开发 Agent 由[项目 Codex 配置](../../.codex/config.toml)按名加载，「Agent 管理」展示角色公开信息。旧角色编号与能力标识用于核对历史记录。
 
 ## 主 Agent
 
@@ -22,9 +22,18 @@
 2. 确认能按名选择 `pilot_manager`。只启动这一名子 Agent，记录角色和调用编号，提供原任务编号、目标、范围和必要的已核实资料。子 Agent 继承父会话权限，包括完全访问。角色配置关闭 Shell、应用、插件、记忆和权限请求工具，规划职责禁止写入和外部操作。宿主只交付规划所需资料。完全访问会话下，这些职责约束由角色配置和指令实现，文件系统沙箱本身不限写入。
 3. 项目经理先理解本轮请求，区分讨论、索要方案和明确要求执行，提取目标、交付物和限制，并保留用户对同一任务的最新修订。提交前核对用户要求的覆盖、步骤依赖和可验证的验收条件，用现有资料修正可解决的缺口，自检通过后返回 `ready`。会改变交付且需用户决定的歧义返回 `clarify`，缺少关键前置条件时返回 `blocked`。`summary` 说明意图及需求，`steps` 按依赖排列任务，`acceptance` 给出验收条件和验证方式。
 4. 宿主确认回执来自本轮原生调用，将首个 Pilot 决策对象和原生子 Agent 最终 JSON 原文交给 `review_pilot_manager(text, dispatch=dispatch, report=report)`。总控 Agent 做最终复核，仅对同编号的有效回执返回适用的 `finish`、`clarify` 或 `stop`。
-5. 对项目经理 `ready` 且 Pilot `finish` 的结果，桌面主 Codex 在原聊天接手。它对照用户原话核实需求文档、拆分、当前实现和验证点，并核对本轮明确的开发授权，然后按[直接开发流程](../../.agents/README.md)实施、独立测试和只读审查。若本轮仅获准规划、范围发生变化或有阻断缺口，则先汇报，等待所需澄清或授权。
+5. 对项目经理 `ready` 且 Pilot `finish` 的结果，桌面主 Codex 对照用户原话核对计划、改动范围、当前版本和本轮授权。使用工作台开发时按下列流程交接。若本轮仅获准规划、范围发生变化或有阻断缺口，则先汇报。
 
-原生角色不可用、身份不明、回执缺失或结果未知时，停止派发并保留已核实状态，以 `report=None` 告知 Pilot。原调用结果未知时禁止重发。两次 Pilot 调用沿用同一个监测请求编号。`finish` 表示规划复核完成，实际开发由桌面主 Codex 负责。
+项目经理不可用、身份不明、回执缺失或结果未知时，停止派发并保留已核实状态，以 `report=None` 告知 Pilot。原调用结果未知时禁止重发。两次 Pilot 调用沿用同一个监测请求编号。`finish` 表示规划复核完成。
+
+## 开发 Agent
+
+桌面宿主通过原生协作工具选择 [`pilot_developer`](pilot-developer.toml)。先核对角色可选、用户本轮授权和已有工作区差异，列出本任务可写的具体仓库相对路径。无法按名选择时先报告受阻。角色沿用当前桌面沙箱；单独定义的职责和工具开关不能将完全访问会话变成文件系统隔离。
+
+1. 用原复核决定和本轮实际项目经理回执调用 [`claim_pilot_developer(decision=decision, manager_report=report, authorized=True, role_available=True, allowed_paths=paths)`](../workflow/entry.py)。仅承认本轮真实审批和原桌面会话。返回的 `run.task_id` 与 `run.call_id` 关联唯一一次开发调用。监测状态为已认领、启动待核实。
+2. 用原生工具按名启动一名 `pilot_developer`。交付已核实的目标、步骤、验收条件、允许修改的路径与两个编号。保存原生调用句柄，确认原生角色确实启动后用 [`record_pilot_developer_stage(run=run, status="started")`](../workflow/entry.py) 登记。工具结果未知时查原句柄和原状态，保留占用，不重复派发。需要回查关联编号时可用 `find_pilot_developer_run(task_id=...)`。
+3. 拿到该调用实际返回的 JSON 后核对两个编号、返回角色、自检和[复用记录](../workflow/intent/README.md#执行回执)，并查看真实 Git 差异。确认子角色停止且与授权范围一致后，将原回执传给 `record_pilot_developer_stage(run=run, status=回执状态, report=原JSON, execution_stopped=True)`。自检通过的 `ready` 仅进入待验收。结果无从确认则保留原状态。已核实退出但没有可信回执的调用，可按证据登记失败或中断。
+4. 主聊天另请独立测试者验证，测试通过后由另一人只读审查。主聊天核对交付内容、提交和证据后登记 `status="completed"`，提供 `execution_stopped=True`、`independent_tests_passed=True`、`review_passed=True` 和实际的 `commit_id`。早于此功能的请求继续按原直连事件显示。
 
 ## 工作台资料隔离
 

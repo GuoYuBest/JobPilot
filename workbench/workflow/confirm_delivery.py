@@ -13,27 +13,23 @@ _RETIRED = "旧工作台交付确认已退役。已有凭据仍可查询。"
 _ROOT = Path(__file__).resolve().parents[2]
 
 
-def _check_commit(commit_id: str) -> None:
+def _git_commit(*args: str, root: Path | None = None) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "--no-pager", "--no-replace-objects", *args],
+        cwd=_ROOT if root is None else root,
+        capture_output=True,
+        timeout=10,
+        check=False,
+        env={key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")},
+    )
+
+
+def _check_commit(commit_id: str, *, root: Path | None = None) -> None:
     """只核实提交身份与非空改动。实际范围和逐项验收由入口核查。"""
-
-    def git(*args: str) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.run(
-            ["git", "--no-pager", "--no-replace-objects", *args],
-            cwd=_ROOT,
-            capture_output=True,
-            timeout=10,
-            check=False,
-            env={
-                key: value
-                for key, value in os.environ.items()
-                if not key.upper().startswith("GIT_")
-            },
-        )
-
-    head = git("rev-parse", "--verify", "HEAD^{commit}")
+    head = _git_commit("rev-parse", "--verify", "HEAD^{commit}", root=root)
     if head.returncode or head.stdout.strip() != commit_id.encode("ascii"):
         raise ValueError("提交与当前项目不符")
-    diff = git("diff-tree", "--root", "--quiet", "--exit-code", commit_id)
+    diff = _git_commit("diff-tree", "--root", "--quiet", "--exit-code", commit_id, root=root)
     if diff.returncode != 1:
         raise ValueError("无法确认该提交包含改动")
 

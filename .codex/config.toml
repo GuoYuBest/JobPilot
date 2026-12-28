@@ -1,3 +1,7 @@
 [agents.pilot_manager]
 description = "JobPilot 由主 Agent Pilot 委派的项目经理，整理范围、步骤与验收条件。"
 config_file = "../workbench/agents/pilot-manager.toml"
+
+[agents.pilot_developer]
+description = "JobPilot 开发 Agent，执行已复核且获授权的计划，修改代码、自检并回传证据。"
+config_file = "../workbench/agents/pilot-developer.toml"

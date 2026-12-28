@@ -1,6 +1,5 @@
 """工作台 Pilot 入口及旧任务的历史读取兼容接口。"""
 
-import os
 from asyncio import CancelledError
 from collections.abc import Callable
 from sqlite3 import Error as SQLiteError
@@ -32,7 +31,6 @@ from workbench.logger import (
 )
 from workbench.logger.llm_log import PILOT_REQUEST_ID, log_pilot_stage
 from workbench.models.agent_runtime import AgentModel, AgentProvider, agent_session
-from workbench.models.codex_workspace import CHILD_MARKER, in_evaluation
 from workbench.models.material_selection import use_gemma_material
 from workbench.workflow.intent import RouteResult
 from workbench.workflow.intent.output_schema import parse_role_output
@@ -43,11 +41,20 @@ from workbench.workflow.intent.task_state import (
 )
 
 from .chat_request import ChatRequest
+from .pilot_developer import (
+    PilotDeveloperRun,
+    claim_pilot_developer,
+    find_pilot_developer_run,
+    record_pilot_developer_stage,
+    reserve_direct_route,
+    save_pilot_developer_review,
+)
 from .pilot_submissions import (
     PilotSubmission,
     get_pilot_owner,
     read_pilot_submission,
     record_pilot_planning_status,
+    require_pilot_host,
     require_pilot_submission_owner,
     reserve_pilot_submission,
     validate_submission_id,
@@ -65,14 +72,18 @@ from .task_store import (
 __all__ = [
     "ChatRequest",
     "DevelopmentTask",
+    "PilotDeveloperRun",
     "PilotSubmission",
     "TaskDecision",
     "begin_pilot_planning",
+    "claim_pilot_developer",
     "decide_development_task",
+    "find_pilot_developer_run",
     "find_pilot_submission",
     "get_development_task",
     "list_development_task_ids",
     "record_pilot_codex_stage",
+    "record_pilot_developer_stage",
     "resume_development",
     "review_pilot_manager",
     "run_development",
@@ -137,7 +148,7 @@ def begin_pilot_planning(
 
 def find_pilot_submission(*, submission_id: str) -> PilotSubmission | None:
     """只读查询原会话登记，缺失返回空且不启动模型。"""
-    _require_pilot_host()
+    require_pilot_host()
     validate_submission_id(submission_id)
     return read_pilot_submission(get_pilot_owner(), submission_id)
 
@@ -156,7 +167,7 @@ def review_pilot_manager(
         or not PILOT_REQUEST_ID.fullmatch(dispatch.task_id)
     ):
         raise ValueError("须提供本轮 Pilot 的规划决定")
-    _require_pilot_host()
+    require_pilot_host()
     require_pilot_submission_owner(dispatch.task_id)
     if manager_outcome is not None and (
         report is not None or manager_outcome not in ("failed", "interrupted")
@@ -178,7 +189,7 @@ def review_pilot_manager(
             allowed.add("clarify")
         if manager.status == "ready":
             allowed.add("finish")
-    return _invoke_pilot(
+    decision = _invoke_pilot(
         text,
         task_id=dispatch.task_id,
         planning_request_id=dispatch.task_id,
@@ -186,6 +197,8 @@ def review_pilot_manager(
         manager_outcome=manager_outcome,
         allowed_actions=frozenset(allowed),
     )
+    save_pilot_developer_review(decision, manager)
+    return decision
 
 
 def _parse_pilot_manager(report: str | None, task_id: str) -> PilotManagerReport | None:
@@ -206,7 +219,7 @@ def record_pilot_codex_stage(
     *, decision: PilotDecision, status: _CodexStage, authorized: bool
 ) -> None:
     """由核对本轮写入授权且已实际接手的原聊天桌面宿主记录当前阶段。"""
-    _require_pilot_host()
+    require_pilot_host()
     if (
         not isinstance(decision, PilotDecision)
         or decision.action != "finish"
@@ -217,19 +230,15 @@ def record_pilot_codex_stage(
     if status not in ("started", "completed", "blocked", "failed", "interrupted"):
         raise ValueError("未知的桌面 Codex 阶段状态")
     require_pilot_submission_owner(decision.task_id)
+    reserve_direct_route(decision.task_id, starts=status == "started")
     configure_llm_logging(capture_development_snapshot().development.logging)
     log_pilot_stage(f"pilot.codex.{status}", request_id=decision.task_id)
-
-
-def _require_pilot_host() -> None:
-    if CHILD_MARKER in os.environ or in_evaluation():
-        raise RuntimeError("Pilot 仅供日常工作台显式调用")
 
 
 def _validate_pilot_call(text: str) -> DevelopmentSnapshot:
     if not isinstance(text, str) or not 1 <= len(text) <= 16_384 or not text.strip():
         raise ValueError("Pilot 输入须为 1 至 16384 字符的非空文本")
-    _require_pilot_host()
+    require_pilot_host()
     if get_debug() or get_verbose():
         raise RuntimeError("Pilot 调用前须关闭 LangChain 调试输出")
 
@@ -316,6 +325,8 @@ def _invoke_pilot(
                 raise ValueError("Pilot 的规划复核动作与当前阶段不符")
             if planning_request_id is not None:
                 _log_pilot_decision(decision, is_review=is_review)
+                if not is_request_tracked(request_id):
+                    raise MonitoringInterruptedError("无法核实本次 Pilot 决策记录")
             status = "completed"
             return decision
         except (MonitoringInterruptedError, TaskCancelledError, CancelledError, KeyboardInterrupt):
