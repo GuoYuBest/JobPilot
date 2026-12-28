@@ -20,6 +20,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from backend.config import get_development_settings
 from workbench.agents import ROLE_REGISTRY
+from workbench.agents.pilot_tester import pilot_tester_description
 from workbench.evaluation.evaluation_store import EvaluationReport, evaluate_history
 from workbench.evaluation.question_bank import QuestionBank, read_question_bank
 from workbench.logger.llm_log import get_llm_log_directory
@@ -106,6 +107,14 @@ def _read_native_roles() -> list[_PublicRole]:
             roles.append(
                 _PublicRole(id=role_id, name=name, description=description, can_execute=can_execute)
             )
+        roles.append(
+            _PublicRole(
+                id="pilot_tester",
+                name="测试 Agent",
+                description=pilot_tester_description(),
+                can_execute=True,
+            )
+        )
     except (OSError, KeyError, ValueError, TypeError):
         raise HTTPException(503, "无法读取原生角色注册") from None
     return roles

@@ -1,4 +1,4 @@
-import { Activity, Bot, ListFilter, Terminal } from 'lucide-react'
+import { Activity, Bot, ClipboardCheck, ListFilter, Terminal } from 'lucide-react'
 import { clockTime, roleName } from './labels'
 import type { PilotProgress } from './pilot-progress'
 import './pilot-role-details.css'
@@ -12,6 +12,7 @@ const roleDetails = {
   manager: { name: '项目经理 Agent', topic: '需求与任务拆分', icon: Bot, kind: 'agent' },
   codex: { name: 'Codex 直连', topic: '实施与交付', icon: Terminal, kind: 'tool' },
   developer: { name: '开发 Agent', topic: '代码实施与自检', icon: Terminal, kind: 'agent' },
+  tester: { name: '测试 Agent', topic: '候选版本独立验证', icon: ClipboardCheck, kind: 'agent' },
 } satisfies Record<StageKey, typeof controller>
 
 type DetailRow = {
@@ -44,6 +45,14 @@ function roleEvidence(progress: PilotProgress, stage: StageKey): DetailRow[] {
       { title: '开发接手', value: developerHandoff ? '开发 Agent 已接手' : '未确认', timestamp: developerHandoff?.timestamp },
       { title: '开发自检', value: receipt ? '自检已回传' : '未记录', timestamp: receipt?.timestamp },
       status('developer', '当前进度'),
+    ]
+  }
+  if (stage === 'tester') {
+    const handoff = progress.events.find(event => event.event === 'pilot.tester.started')
+    return [
+      { title: '原任务接手', value: handoff ? '测试 Agent 已接手' : '未确认', timestamp: handoff?.timestamp },
+      status('tester', '独测结果'),
+      { title: '逐项检查', value: '由原聊天宿主核对' },
     ]
   }
   const plan = progress.stages.find(item => item.key === 'plan')

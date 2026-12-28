@@ -203,6 +203,8 @@ def claim_pilot_developer(
     allowed_paths: tuple[str, ...],
 ) -> PilotDeveloperRun:
     """先认领一次并保留写入占用，宿主收到回执后方可派发已核实角色。"""
+    from .pilot_tester import require_pilot_tester
+
     require_pilot_host()
     if (
         authorized is not True
@@ -250,6 +252,7 @@ def claim_pilot_developer(
         if updated.rowcount != 1:
             raise TaskConflictError("开发 Agent 缺少已核实的复核，或任务已接手")
         reserve_workspace_writer(db, scope, run.task_id)
+        require_pilot_tester(db, run)
     log_pilot_stage("pilot.developer.claimed", request_id=run.task_id)
     return run
 
@@ -296,6 +299,8 @@ def record_pilot_developer_stage(
     commit_id: str | None = None,
 ) -> None:
     """只由原宿主按已核实的子角色状态、独立验收和交付记录推进。"""
+    from .pilot_tester import verify_tester_before_developer_transition
+
     require_pilot_host()
     if not isinstance(run, PilotDeveloperRun) or status not in _TRANSITIONS:
         raise ValueError("开发 Agent 阶段回执无效")
@@ -346,6 +351,8 @@ def record_pilot_developer_stage(
             reported = _checked_paths(_PATHS.validate_json(stored[3], strict=True))
             if verified_paths != reported or not verified_paths <= allowed_paths:
                 raise ValueError("交付提交范围与已签收的开发回执不符")
+        if status not in ("started", "ready"):
+            verify_tester_before_developer_transition(db, run, commit_id)
         db.execute(
             "UPDATE pilot_developer_runs SET state=?, commit_id=?, "
             "reported_paths=coalesce(?, reported_paths) WHERE task_id=?",

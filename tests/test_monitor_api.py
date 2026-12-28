@@ -75,24 +75,34 @@ def test_workflows_are_request_scoped_and_separate_from_exportable_events(tmp_pa
     assert second["request_id"] == "task-10" and second["tasks"][0]["status"] == "running"
 
 
-def test_native_developer_stage_events_expose_only_fixed_messages(tmp_path: Path) -> None:
+def test_native_developer_and_tester_stage_events_expose_only_fixed_messages(
+    tmp_path: Path,
+) -> None:
     task_id = "a" * 32
     (tmp_path / "llm.jsonl").write_bytes(
         _line("pilot.developer.claimed", request_id=task_id)
         + _line("pilot.developer.started", request_id=task_id)
         + _line("pilot.developer.ready", request_id=task_id, message="internal text")
+        + _line("pilot.tester.claimed", request_id=task_id)
+        + _line("pilot.tester.started", request_id=task_id)
+        + _line("pilot.tester.passed", request_id=task_id, message="private check output")
+        + _line("pilot.tester.passed", request_id="bad-request")
         + _line("pilot.developer.completed", request_id="bad-request")
     )
     with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
         body = client.get("/api/events").json()
-    assert body["skipped"] == 1
+    assert body["skipped"] == 2
     assert {row["request_id"] for row in body["events"]} == {task_id}
     assert [row["event"] for row in body["events"]] == [
         "pilot.developer.claimed",
         "pilot.developer.started",
         "pilot.developer.ready",
+        "pilot.tester.claimed",
+        "pilot.tester.started",
+        "pilot.tester.passed",
     ]
-    assert body["events"][-1]["message"] == "开发 Agent 已回传，等待独立验收"
+    assert body["events"][2]["message"] == "开发 Agent 已回传，等待独立验收"
+    assert body["events"][-1]["message"] == "独立测试已通过，等待只读审查"
 
 
 def test_workflow_rejects_raw_text_bad_references_and_forged_identity(tmp_path: Path) -> None:
@@ -436,7 +446,7 @@ def test_roles_expose_only_public_registry_fields(tmp_path: Path) -> None:
 
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == "no-store"
-    pilot, manager, developer = response.json()
+    pilot, manager, developer, tester = response.json()
     assert pilot == {
         "id": "pilot",
         "name": "总控 Agent",
@@ -449,6 +459,9 @@ def test_roles_expose_only_public_registry_fields(tmp_path: Path) -> None:
     assert set(developer) == set(pilot)
     assert developer["id"] == "pilot_developer" and developer["name"] == "开发 Agent"
     assert developer["description"] and developer["can_execute"] is True
+    assert set(tester) == set(pilot)
+    assert tester["id"] == "pilot_tester" and tester["name"] == "测试 Agent"
+    assert tester["description"] and tester["can_execute"] is True
 
 
 def test_roles_read_the_native_description_from_project_registration(
@@ -465,15 +478,23 @@ def test_roles_read_the_native_description_from_project_registration(
         encoding="utf-8",
     )
     monkeypatch.setattr("workbench.monitor.backend.monitor_api._CODEX_CONFIG", config)
+    tester_config = tmp_path / "pilot-tester.toml"
+    tester_config.write_text(
+        'description = "指定的独立测试职责"\ndeveloper_instructions = "private instruction"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("workbench.agents.pilot_tester._ROLE_FILE", tester_config)
     with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
         response = client.get("/api/roles", headers={"Sec-Fetch-Site": "same-origin"})
     assert response.status_code == 200
     assert [role["description"] for role in response.json()[1:]] == [
         "指定的只读规划职责",
         "指定的开发职责",
+        "指定的独立测试职责",
     ]
     assert "private.toml" not in response.text
     assert "private-developer.toml" not in response.text
+    assert "private instruction" not in response.text
 
 
 def test_roles_reject_cross_origin_access(tmp_path: Path) -> None:

@@ -59,6 +59,13 @@ from .pilot_submissions import (
     reserve_pilot_submission,
     validate_submission_id,
 )
+from .pilot_tester import (
+    PilotTesterRun,
+    PilotTesterSnapshot,
+    claim_pilot_tester,
+    find_pilot_tester_run,
+    record_pilot_tester_stage,
+)
 from .request_logging import development_build_id as development_build_id
 from .task_decisions import DecisionDeniedError, TaskDecision
 from .task_store import (
@@ -74,16 +81,21 @@ __all__ = [
     "DevelopmentTask",
     "PilotDeveloperRun",
     "PilotSubmission",
+    "PilotTesterRun",
+    "PilotTesterSnapshot",
     "TaskDecision",
     "begin_pilot_planning",
     "claim_pilot_developer",
+    "claim_pilot_tester",
     "decide_development_task",
     "find_pilot_developer_run",
     "find_pilot_submission",
+    "find_pilot_tester_run",
     "get_development_task",
     "list_development_task_ids",
     "record_pilot_codex_stage",
     "record_pilot_developer_stage",
+    "record_pilot_tester_stage",
     "resume_development",
     "review_pilot_manager",
     "run_development",

@@ -69,8 +69,10 @@ def reserve_workspace_writer(db: sqlite3.Connection, scope: str, request_id: str
 def release_stopped_workspace(root: Path, request_id: str) -> bool:
     """可信人工核实原宿主及其子进程已退出后，按原编号释放占用。"""
     from .pilot_developer import stop_pilot_developer_on_release
+    from .pilot_tester import stop_pilot_tester_on_release
 
     stopped_developer = False
+    stopped_tester = False
     task_store._check_request_id(request_id)
     scope = workspace_scope(root)
     with _lock_workspace(scope), task_store.lock_task_store() as db, db:
@@ -96,6 +98,8 @@ def release_stopped_workspace(root: Path, request_id: str) -> bool:
                 released = True
         if owner is not None:
             stopped_developer = stop_pilot_developer_on_release(db, request_id)
+            if stopped_developer:
+                stopped_tester = stop_pilot_tester_on_release(db, request_id)
             db.execute(
                 "DELETE FROM workspace_writers WHERE scope=? AND request_id=?", (scope, request_id)
             )
@@ -106,6 +110,8 @@ def release_stopped_workspace(root: Path, request_id: str) -> bool:
         from workbench.logger.llm_log import log_pilot_stage
 
         configure_llm_logging(get_development_settings().logging)
+        if stopped_tester:
+            log_pilot_stage("pilot.tester.interrupted", request_id=request_id)
         log_pilot_stage("pilot.developer.interrupted", request_id=request_id)
     return released
 

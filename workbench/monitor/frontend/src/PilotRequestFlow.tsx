@@ -1,5 +1,5 @@
 import { useId } from 'react'
-import { Activity, Bot, Terminal } from 'lucide-react'
+import { Activity, Bot, ClipboardCheck, Terminal } from 'lucide-react'
 
 import { clockTime, roleName } from './labels'
 import { pilotEventName } from './pilot-progress'
@@ -24,6 +24,7 @@ const roles = {
   manager: { name: '项目经理 Agent', icon: Bot, kind: 'agent' },
   codex: { icon: Terminal, kind: 'tool' },
   developer: { icon: Terminal, kind: 'agent' },
+  tester: { icon: ClipboardCheck, kind: 'agent' },
 } as const
 
 const roleWidth = 160
@@ -97,6 +98,23 @@ export function buildPilotRequestEdges({ events, stages }: PilotProgress): Pilot
       path: 'M640 176 V236 Q640 246 630 246 H62 Q52 246 52 236 V177', x: 346, y: 246,
     })
   }
+  const tester = stages.find(stage => stage.key === 'tester')
+  if (tester?.event) {
+    const testerEvents = events.filter(event => event.event.startsWith('pilot.tester.'))
+    const testHandoff = testerEvents.filter(event => event.event.endsWith('.claimed') || event.event.endsWith('.started'))
+    edges.push({
+      id: 'test-handoff', label: '候选交接', from: execution.name, to: tester.name,
+      entries: testHandoff.map(eventEntry), path: 'M724 124 H836', x: 780, y: 124,
+    })
+    if (!testHandoff.includes(tester.event)) {
+      edges.push({
+        id: 'test-report', label: '独测结果回传', from: tester.name, to: controller,
+        warning: tester.state === 'failed' || tester.state === 'blocked',
+        entries: [tester.event].map(eventEntry),
+        path: 'M920 176 V268 Q920 278 910 278 H36 Q26 278 26 268 V177', x: 473, y: 278,
+      })
+    }
+  }
   return edges
 }
 
@@ -113,6 +131,7 @@ export default function PilotRequestFlow({ requestId, progress, edges, selected,
   const review = stages.find(stage => stage.key === 'review')
   const stageRoles = stages.filter(stage => stage.key !== 'review')
   const width = roleWidth + roleStep * (stageRoles.length - 1)
+  const height = stageRoles.some(stage => stage.key === 'tester') ? 304 : 268
   const active = stages.some(stage => stage.key === selected && stage.event) ? selected : current.key
 
   return (
@@ -124,9 +143,9 @@ export default function PilotRequestFlow({ requestId, progress, edges, selected,
           aria-pressed={selected === 'review'} aria-label={`${review.label} · 查看规划复核日志`}
           onClick={() => onSelect('review')}>{review.label}</button>}
       </figcaption>
-      <WorkflowViewport diagramClassName="pilot-request-diagram" diagramStyle={{ width }}
+      <WorkflowViewport diagramClassName="pilot-request-diagram" diagramStyle={{ width, height }}
         requestId={requestId} viewKind="pilot">
-        <svg className="pilot-request-edges" width={width} height={268} aria-hidden="true">
+        <svg className="pilot-request-edges" width={width} height={height} aria-hidden="true">
           <defs>
             <marker id={arrow} markerWidth="7" markerHeight="8" refX="6" refY="4" orient="auto"
               markerUnits="userSpaceOnUse">

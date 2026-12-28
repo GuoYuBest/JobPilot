@@ -86,6 +86,12 @@ PILOT_STAGE_MESSAGES: dict[LiteralString, LiteralString] = {
     "pilot.developer.blocked": "开发 Agent 开发受阻",
     "pilot.developer.failed": "开发 Agent 开发或验收失败",
     "pilot.developer.interrupted": "开发 Agent 开发中断",
+    "pilot.tester.claimed": "测试 Agent 已认领，启动待核实",
+    "pilot.tester.started": "测试 Agent 已接手独立测试",
+    "pilot.tester.passed": "独立测试已通过，等待只读审查",
+    "pilot.tester.failed": "独立测试失败",
+    "pilot.tester.blocked": "独立测试受阻",
+    "pilot.tester.interrupted": "独立测试已中断",
 }
 
 

@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
@@ -13,13 +14,18 @@ import pytest
 
 from backend.config import DevelopmentLogSettings, DevelopmentSettings
 from workbench.agents.pilot import PilotDecision
+from workbench.agents.pilot_tester import PilotTestResult, pilot_tester_role_args
 from workbench.logger import shutdown_llm_logging
 from workbench.workflow.entry import (
     PilotDeveloperRun,
+    PilotTesterRun,
     claim_pilot_developer,
+    claim_pilot_tester,
     find_pilot_developer_run,
+    find_pilot_tester_run,
     record_pilot_codex_stage,
     record_pilot_developer_stage,
+    record_pilot_tester_stage,
     review_pilot_manager,
 )
 from workbench.workflow.intent.task_state import WorkspaceBusyError
@@ -27,7 +33,7 @@ from workbench.workflow.pilot_submissions import (
     record_pilot_planning_status,
     reserve_pilot_submission,
 )
-from workbench.workflow.task_store import TaskConflictError
+from workbench.workflow.task_store import TaskConflictError, lock_task_store
 from workbench.workflow.workspace_write import release_stopped_workspace, workspace_write
 
 _TASK_ID = "a" * 32
@@ -35,6 +41,7 @@ _SUBMISSION = "b" * 32
 _OTHER = "c" * 32
 _OWNER = "d" * 32
 _PATH = "README.md"
+_CHECKS = ("python", "frontend")
 _FINISH = PilotDecision(task_id=_TASK_ID, action="finish", reason="模拟规划通过")
 _DISPATCH = PilotDecision(task_id=_TASK_ID, action="plan", reason="模拟分派")
 _MANAGER = json.dumps(
@@ -171,6 +178,62 @@ def _complete(run: PilotDeveloperRun, commit_id: str) -> None:
     )
 
 
+def _claim_test(run: PilotDeveloperRun) -> PilotTesterRun:
+    return claim_pilot_tester(
+        developer_run=run, check_ids=_CHECKS, authorized=True, role_available=True
+    )
+
+
+def _checks(
+    *, outcome: Literal["passed", "failed", "unverified"] = "passed"
+) -> tuple[PilotTestResult, ...]:
+    return tuple(PilotTestResult(check_id=name, outcome=outcome) for name in _CHECKS)
+
+
+def _test_report(run: PilotTesterRun, **updates: object) -> str:
+    return json.dumps(
+        {
+            **run.model_dump(mode="json", exclude={"check_ids"}),
+            "status": "passed",
+            "results": [item.model_dump() for item in _checks()],
+            **updates,
+        }
+    )
+
+
+def _pass_test(run: PilotTesterRun) -> None:
+    record_pilot_tester_stage(
+        run=run,
+        status="passed",
+        execution_stopped=True,
+        report_origin_verified=True,
+        report=_test_report(run),
+        verified_results=_checks(),
+    )
+
+
+def _ready_test_worktree(root: Path) -> PilotDeveloperRun:
+    run = _claim(_approve())
+    record_pilot_developer_stage(run=run, status="started")
+    (root / _PATH).write_text("candidate", encoding="utf-8")
+    _status(run, "ready")
+    return run
+
+
+def test_native_tester_uses_fixed_role_overrides() -> None:
+    flag, description, second_flag, configuration = pilot_tester_role_args()
+    assert flag == second_flag == "-c"
+    description_data = tomllib.loads(description)
+    configured_file = Path(tomllib.loads(configuration)["agents"]["pilot_tester"]["config_file"])
+    assert (
+        configured_file
+        == Path(__file__).resolve().parents[1] / "workbench/agents/pilot-tester.toml"
+    )
+    source = tomllib.loads(configured_file.read_text("utf-8"))
+    assert description_data == {"agents": {"pilot_tester": {"description": source["description"]}}}
+    assert not any(source["features"].values())
+
+
 def test_developer_claim_refuses_missing_and_unmatched_review(
     developer_project: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -238,6 +301,16 @@ def test_developer_receipt_and_delivery_need_actual_stage_and_new_commit(
     base = _git(developer_project, "rev-parse", "HEAD")
     with pytest.raises(ValueError, match="新|本次任务"):
         _complete(run, base)
+    (developer_project / _PATH).write_text("staged-only version", encoding="utf-8")
+    _git(developer_project, "add", "--", _PATH)
+    (developer_project / _PATH).write_text("after", encoding="utf-8")
+    before_index = (developer_project / ".git/index").read_bytes()
+    tester = _claim_test(run)
+    record_pilot_tester_stage(run=tester, status="started")
+    _pass_test(tester)
+    assert (developer_project / ".git/index").read_bytes() == before_index
+    snapshot = find_pilot_tester_run(task_id=_TASK_ID)
+    assert snapshot is not None and snapshot.state == "passed" and snapshot.results == _checks()
     new_commit = _commit_file(developer_project, _PATH, "after")
     with pytest.raises(ValueError, match="独立"):
         record_pilot_developer_stage(
@@ -256,11 +329,209 @@ def test_developer_receipt_and_delivery_need_actual_stage_and_new_commit(
     log_text = (tmp_path / "llm.jsonl").read_text("utf-8")
     rows = [json.loads(line) for line in log_text.splitlines()]
     assert [(row["request_id"], row["event"]) for row in rows] == [
-        (_TASK_ID, f"pilot.developer.{stage}")
-        for stage in ("claimed", "started", "ready", "completed")
+        (_TASK_ID, f"pilot.{stage}")
+        for stage in (
+            "developer.claimed",
+            "developer.started",
+            "developer.ready",
+            "tester.claimed",
+            "tester.started",
+            "tester.passed",
+            "developer.completed",
+        )
     ]
     assert run.call_id not in log_text
+    assert tester.call_id not in log_text and tester.candidate_tree not in log_text
     assert "模拟回执原文" not in log_text
+
+
+def test_tester_requires_same_ready_developer_and_checks_candidate_scope(
+    developer_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _claim(_approve())
+    with pytest.raises(TaskConflictError, match="待验收"):
+        _claim_test(run)
+    record_pilot_developer_stage(run=run, status="started")
+    with pytest.raises(TaskConflictError, match="待验收"):
+        _claim_test(run)
+    _status(run, "ready")
+    with pytest.raises(TaskConflictError, match="待验收"):
+        _claim_test(run.model_copy(update={"call_id": _OTHER}))
+    with monkeypatch.context() as env:
+        env.setenv("CODEX_THREAD_ID", _OTHER)
+        with pytest.raises(PermissionError, match="归属"):
+            _claim_test(run)
+    with pytest.raises(ValueError, match="范围"):
+        _claim_test(run)
+    (developer_project / _PATH).write_text("approved", encoding="utf-8")
+    unrelated = developer_project / "other.md"
+    unrelated.write_text("outside approval", encoding="utf-8")
+    with pytest.raises(ValueError, match="范围"):
+        _claim_test(run)
+    _git(developer_project, "add", "--", unrelated.name)
+    unrelated.unlink()
+    with pytest.raises(ValueError, match="范围"):
+        _claim_test(run)
+    _git(developer_project, "restore", "--staged", "--", unrelated.name)
+    tester = _claim_test(run)
+    with pytest.raises(TaskConflictError, match="已认领"):
+        _claim_test(run)
+    claimed = find_pilot_tester_run(task_id=run.task_id)
+    assert claimed is not None and claimed.run == tester
+    with pytest.raises(TaskConflictError, match="测试"):
+        _status(run, "failed")
+    with pytest.raises(WorkspaceBusyError), workspace_write(developer_project, _OTHER):
+        pytest.fail("测试认领与原开发任务共用工作区占用")
+    assert release_stopped_workspace(developer_project, _TASK_ID)
+    snapshot = find_pilot_tester_run(task_id=_TASK_ID)
+    assert snapshot is not None and snapshot.state == "interrupted"
+    with workspace_write(developer_project, _OTHER):
+        pass
+
+
+def test_tester_cannot_pass_without_exact_started_verified_checks(developer_project: Path) -> None:
+    developer = _ready_test_worktree(developer_project)
+    run = _claim_test(developer)
+    with pytest.raises(TaskConflictError, match="阶段"):
+        _pass_test(run)
+    record_pilot_tester_stage(run=run, status="started")
+    for updates in (
+        {"task_id": _OTHER},
+        {"call_id": _OTHER},
+        {"developer_call_id": _OTHER},
+        {"candidate_tree": "c" * 40},
+        {"results": [{"check_id": "python", "outcome": "passed"}]},
+        {"results": [{"check_id": "outside", "outcome": "passed"}]},
+        {"results": [item.model_dump() for item in _checks(outcome="failed")]},
+        {"results": [item.model_dump() for item in _checks(outcome="unverified")]},
+    ):
+        with pytest.raises(ValueError):
+            record_pilot_tester_stage(
+                run=run,
+                status="passed",
+                execution_stopped=True,
+                report_origin_verified=True,
+                report=_test_report(run, **updates),
+                verified_results=_checks(),
+            )
+    with pytest.raises(ValueError, match="回执"):
+        record_pilot_tester_stage(run=run, status="passed", execution_stopped=True)
+    with pytest.raises(ValueError, match="来源"):
+        record_pilot_tester_stage(
+            run=run,
+            status="passed",
+            execution_stopped=True,
+            report=_test_report(run),
+            verified_results=_checks(),
+        )
+    with pytest.raises(ValueError, match="逐项"):
+        record_pilot_tester_stage(
+            run=run,
+            status="passed",
+            execution_stopped=True,
+            report=_test_report(run),
+            report_origin_verified=True,
+            verified_results=_checks(outcome="unverified"),
+        )
+    failed = _checks(outcome="failed")
+    record_pilot_tester_stage(
+        run=run,
+        status="failed",
+        execution_stopped=True,
+        report_origin_verified=True,
+        report=_test_report(run, status="failed", results=[item.model_dump() for item in failed]),
+        verified_results=failed,
+    )
+    snapshot = find_pilot_tester_run(task_id=_TASK_ID)
+    assert snapshot is not None and snapshot.state == "failed" and snapshot.results == failed
+    commit = _commit_file(developer_project, _PATH, "candidate")
+    with pytest.raises(ValueError, match="独立测试"):
+        _complete(developer, commit)
+
+
+def test_tester_rechecks_changed_content_at_start_pass_and_delivery(
+    developer_project: Path,
+) -> None:
+    developer = _ready_test_worktree(developer_project)
+    run = _claim_test(developer)
+    file = developer_project / _PATH
+    file.write_text("different", encoding="utf-8")
+    with pytest.raises(ValueError, match="候选内容"):
+        record_pilot_tester_stage(run=run, status="started")
+    file.write_text("candidate", encoding="utf-8")
+    record_pilot_tester_stage(run=run, status="started")
+    file.write_text("different", encoding="utf-8")
+    with pytest.raises(ValueError, match="候选内容"):
+        _pass_test(run)
+    file.write_text("candidate", encoding="utf-8")
+    _pass_test(run)
+    wrong = _commit_file(developer_project, _PATH, "unverified version")
+    with pytest.raises(ValueError, match="候选树"):
+        _complete(developer, wrong)
+
+
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_new_developer_requires_tester_while_legacy_ready_can_opt_in(
+    developer_project: Path,
+    *,
+    opt_in: bool,
+) -> None:
+    base = _git(developer_project, "rev-parse", "HEAD")
+    developer = _ready_test_worktree(developer_project)
+    commit = _commit_file(developer_project, _PATH, "candidate")
+    with pytest.raises(ValueError, match="同号原生独立测试"):
+        _complete(developer, commit)
+    # Simulate an existing ready row from before the tester table was introduced.
+    with lock_task_store() as db:
+        db.execute("DELETE FROM pilot_tester_runs WHERE task_id=?", (_TASK_ID,))
+    if opt_in:
+        _git(developer_project, "reset", "--mixed", base)
+        tester = _claim_test(developer)
+        record_pilot_tester_stage(run=tester, status="started")
+        _pass_test(tester)
+        commit = _commit_file(developer_project, _PATH, "candidate")
+    _complete(developer, commit)
+
+
+def test_tester_can_bind_deleted_and_untracked_files_and_record_blocked(
+    developer_project: Path,
+) -> None:
+    run = claim_pilot_developer(
+        decision=_approve(),
+        manager_report=_MANAGER,
+        authorized=True,
+        role_available=True,
+        allowed_paths=(_PATH, "replacement.md"),
+    )
+    record_pilot_developer_stage(run=run, status="started")
+    (developer_project / _PATH).unlink()
+    (developer_project / "replacement.md").write_text("new", encoding="utf-8")
+    record_pilot_developer_stage(
+        run=run,
+        status="ready",
+        execution_stopped=True,
+        report=_receipt(run, changed_paths=[_PATH, "replacement.md"]),
+    )
+    tester = _claim_test(run)
+    record_pilot_tester_stage(run=tester, status="started")
+    checks = _checks(outcome="unverified")
+    record_pilot_tester_stage(
+        run=tester,
+        status="blocked",
+        execution_stopped=True,
+        report_origin_verified=True,
+        report=_test_report(
+            tester, status="blocked", results=[item.model_dump() for item in checks]
+        ),
+        verified_results=checks,
+    )
+    snapshot = find_pilot_tester_run(task_id=_TASK_ID)
+    assert snapshot is not None and snapshot.state == "blocked" and snapshot.results == checks
+    _git(developer_project, "add", "-A")
+    _git(developer_project, "commit", "-m", "fixture")
+    with pytest.raises(ValueError, match="独立测试"):
+        _complete(run, _git(developer_project, "rev-parse", "HEAD"))
 
 
 def test_developer_rejects_delivery_of_unreported_files(developer_project: Path) -> None:

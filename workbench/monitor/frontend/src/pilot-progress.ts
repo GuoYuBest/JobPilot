@@ -1,7 +1,7 @@
 import type { LogEvent, State } from './trace'
 
 const planningStages = ['plan', 'manager', 'review'] as const
-type StageKey = typeof planningStages[number] | 'codex' | 'developer'
+type StageKey = typeof planningStages[number] | 'codex' | 'developer' | 'tester'
 
 const stageLabels: Record<StageKey, string> = {
   plan: '接收与分派',
@@ -9,6 +9,7 @@ const stageLabels: Record<StageKey, string> = {
   review: '规划复核',
   codex: 'Codex 直连',
   developer: '开发 Agent',
+  tester: '测试 Agent',
 }
 
 type StageStatus = { state: State; label: string }
@@ -49,6 +50,22 @@ const statuses: ReadonlyMap<string, readonly [StageKey, State, string]> = new Ma
   ['pilot.developer.blocked', ['developer', 'blocked', '开发 Agent 受阻']],
   ['pilot.developer.failed', ['developer', 'failed', '开发 Agent 执行失败']],
   ['pilot.developer.interrupted', ['developer', 'failed', '开发 Agent 已中断']],
+  ['pilot.tester.claimed', ['tester', 'unknown', '独测已认领，等待确认接手']],
+  ['pilot.tester.started', ['tester', 'running', '正在独立测试']],
+  ['pilot.tester.passed', ['tester', 'success', '独测已通过，待只读审查']],
+  ['pilot.tester.failed', ['tester', 'failed', '独立测试失败']],
+  ['pilot.tester.blocked', ['tester', 'blocked', '独立测试受阻']],
+  ['pilot.tester.interrupted', ['tester', 'failed', '独立测试已中断']],
+])
+
+const testerActive = ['pilot.tester.claimed', 'pilot.tester.started'] as const
+const testerPredecessors = new Map<string, readonly (string | undefined)[]>([
+  ['pilot.tester.claimed', [undefined]],
+  ['pilot.tester.started', ['pilot.tester.claimed']],
+  ['pilot.tester.passed', ['pilot.tester.started']],
+  ['pilot.tester.failed', testerActive],
+  ['pilot.tester.blocked', ['pilot.tester.started']],
+  ['pilot.tester.interrupted', testerActive],
 ])
 
 const developerActive = ['pilot.developer.claimed', 'pilot.developer.started', 'pilot.developer.ready'] as const
@@ -74,6 +91,7 @@ const stale: Record<StageKey, string> = {
   review: '已开始复核，结果未确认',
   codex: 'Codex 已接手，结果未确认',
   developer: '开发 Agent 已接手，结果未确认',
+  tester: '独测已开始，结果未确认',
 }
 
 export function pilotEventName(event: string) {
@@ -90,17 +108,23 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
     if (event.role === 'pilot') isPilot = true
     const status = statuses.get(event.event)
     if (!status) continue
-    isPilot = true
     const [key, state, label] = status
+    if (key !== 'tester') isPilot = true
     if (event.event === 'pilot.review.completed' && observed.get('manager')?.state !== 'success') continue
     const codexEvent = observed.get('codex')?.event?.event
     const developerEvent = observed.get('developer')?.event?.event
+    const testerEvent = observed.get('tester')?.event?.event
     if (key === 'codex') {
       if (developerEvent || observed.get('review')?.state !== 'success' ||
         (state === 'running' ? codexEvent !== undefined : codexEvent !== 'pilot.codex.started')) continue
     } else if (key === 'developer') {
       if (codexEvent || observed.get('review')?.state !== 'success' ||
         !developerPredecessors.get(event.event)?.includes(developerEvent)) continue
+      if (testerEvent === 'pilot.tester.claimed' || testerEvent === 'pilot.tester.started') continue
+      if (event.event === 'pilot.developer.completed' && testerEvent && testerEvent !== 'pilot.tester.passed') continue
+    } else if (key === 'tester') {
+      if (developerEvent !== 'pilot.developer.ready' ||
+        !testerPredecessors.get(event.event)?.includes(testerEvent)) continue
     } else if (codexEvent || developerEvent) {
       continue
     }
@@ -118,9 +142,14 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
   })
   const execution = observed.get('developer') ?? observed.get('codex')
   if (execution) stages.push(execution)
+  const tester = observed.get('tester')
+  if (tester) stages.push(tester)
   const manager = observed.get('manager')
   const current = latest?.event?.event === 'pilot.review.stopped' && manager && manager.state !== 'success'
     ? manager : latest ?? stages[0]
+  if (current.key === 'tester' && current.state === 'success') {
+    return { stages, current, state: 'unknown', label: current.label, events: acceptedEvents }
+  }
   if (current.state === 'success' && current.key !== 'codex' && current.key !== 'developer') {
     const next = current.key === 'plan' ? stageLabels.manager : stageLabels.review
     const label = current.key === 'review' ? current.label : `等待${next}`

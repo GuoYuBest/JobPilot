@@ -13,14 +13,22 @@ _RETIRED = "旧工作台交付确认已退役。已有凭据仍可查询。"
 _ROOT = Path(__file__).resolve().parents[2]
 
 
-def _git_commit(*args: str, root: Path | None = None) -> subprocess.CompletedProcess[bytes]:
+def _git_commit(
+    *args: str, root: Path | None = None, index_file: Path | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+    if index_file is not None:
+        if not index_file.is_absolute():
+            raise ValueError("临时 Git 索引须使用绝对路径")
+        env["GIT_INDEX_FILE"] = str(index_file)
     return subprocess.run(
-        ["git", "--no-pager", "--no-replace-objects", *args],
+        ["git", "--no-pager", "--no-replace-objects", "-c", "core.fsmonitor=false", *args],
         cwd=_ROOT if root is None else root,
         capture_output=True,
         timeout=10,
         check=False,
-        env={key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")},
+        env=env,
     )
 
 

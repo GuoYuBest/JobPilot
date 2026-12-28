@@ -21,6 +21,9 @@ const developerClaimed = event('pilot.developer.claimed')
 const developerStarted = event('pilot.developer.started')
 const developerReady = event('pilot.developer.ready')
 const developerCompleted = event('pilot.developer.completed')
+const testerClaimed = event('pilot.tester.claimed')
+const testerStarted = event('pilot.tester.started')
+const testerPassed = event('pilot.tester.passed')
 const now = Date.parse(timestamp)
 
 test('完全访问、历史沙箱和未知权限使用可区分的标签', () => {
@@ -159,6 +162,60 @@ test('开发 Agent 的异常保持原结果，直连和开发 Agent 记录不能
   const [direct] = buildTraces([...planning, accepted, developerClaimed, developerStarted, developerReady, developerCompleted, finished], now)
   assert.equal(direct.pilot?.current.event, finished)
   assert.ok(direct.pilot?.events.every(event => !event.event.startsWith('pilot.developer.')))
+})
+
+test('独测节点接受同号且有开发回执的测试链，历史开发不补独测事件', () => {
+  const planning = [start, dispatched, ready, reviewed]
+  const inDevelopment = [...planning, developerClaimed, developerStarted]
+  const awaiting = [...inDevelopment, developerReady]
+  for (const events of [
+    [...inDevelopment, testerClaimed, testerStarted, testerPassed, developerReady],
+    [...awaiting, testerStarted, testerPassed],
+    [...awaiting, { ...testerClaimed, request_id: other }, testerStarted, testerPassed],
+    [...planning, accepted, testerClaimed, testerStarted, testerPassed, finished],
+    [...awaiting, developerCompleted, testerClaimed, testerStarted, testerPassed],
+  ]) {
+    const trace = buildTraces(events, now).find(trace => trace.id === id)
+    assert.equal(trace?.pilot?.stages.some(stage => stage.key === 'tester'), false)
+  }
+  const [claimed] = buildTraces([...awaiting, testerClaimed, testerPassed, developerCompleted], now)
+  assert.equal(claimed.pilot?.current.event, testerClaimed)
+  const [stale] = buildTraces([...awaiting, testerClaimed, testerStarted], now + 300_000)
+  assert.equal(resultTitle(stale), '独测已开始，结果未确认')
+  const [passed] = buildTraces([...awaiting, testerClaimed, testerStarted, testerPassed], now)
+  assert.equal(passed.pilot?.current.event, testerPassed)
+  assert.equal(passed.pilot?.state, 'unknown')
+  assert.equal(resultTitle(passed), '独测已通过，待只读审查')
+  const [completed] = buildTraces([...awaiting, testerClaimed, testerStarted, testerPassed, developerCompleted], now)
+  assert.equal(completed.pilot?.state, 'success')
+  assert.equal(completed.pilot?.current.event, developerCompleted)
+  for (const [outcome, state] of [['failed', 'failed'], ['blocked', 'blocked'], ['interrupted', 'failed']]) {
+    const terminal = event(`pilot.tester.${outcome}`)
+    const [trace] = buildTraces([...awaiting, testerClaimed, testerStarted, terminal, testerPassed, developerCompleted], now)
+    assert.equal(trace.pilot?.current.event, terminal)
+    assert.equal(trace.pilot?.state, state)
+  }
+})
+
+test('真实独测节点展示原请求回传、右栏详情及阶段日志', async t => {
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  const { page, pushEvents, fire } = await mountMonitor(t, id)
+  const node = () => page.all('button').find(item =>
+    item.attributes.get('aria-label')?.startsWith('测试 Agent ·'))
+  await pushEvents([start, dispatched, ready, reviewed, developerClaimed, developerStarted, developerReady])
+  assert.equal(node(), undefined)
+  await pushEvents([testerClaimed, testerStarted, testerPassed], true)
+  assert.match(node()!.textContent, /独测已通过，待只读审查/)
+  assert.match(page.one('aside').textContent, /请求历史 1/)
+  await fire(node()!)
+  const detail = page.all('div').find(item => item.attributes.get('class') === 'pilot-role-details')!
+  assert.match(detail.textContent, /候选版本独立验证.*原任务接手.*测试 Agent 已接手/)
+  const logs = page.all('section').find(item => item.attributes.get('id') === 'events')!.one('table')
+  assert.match(logs.textContent, /pilot\.tester\.passed/)
+  assert.doesNotMatch(logs.textContent, /pilot\.developer\.ready/)
+  await fire(page.one('button', '独测结果回传'))
+  const edges = page.all('section').find(item => item.attributes.get('aria-label') === '连线详情')!
+  assert.match(edges.textContent, /测试 Agent → 总控 Agent.*独测已通过，待只读审查/)
 })
 
 test('请求详情标题保留请求信息，不显示开始时间或导出日志', async t => {

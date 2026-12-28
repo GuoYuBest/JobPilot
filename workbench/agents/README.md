@@ -1,10 +1,10 @@
 # 工作台 Agent
 
-本目录维护 Pilot 的运行角色，以及原生项目经理和开发 Agent 的定义与回执契约。五个旧工作台角色已退役。
+本目录维护 Pilot 的运行角色，以及原生项目经理、开发和测试 Agent 的定义与回执契约。五个旧工作台角色已退役。
 
 ## 角色注册
 
-`ROLE_REGISTRY` 只注册 Pilot。原生项目经理和开发 Agent 由[项目 Codex 配置](../../.codex/config.toml)按名加载，「Agent 管理」展示角色公开信息。旧角色编号与能力标识用于核对历史记录。
+`ROLE_REGISTRY` 只注册 Pilot。原生项目经理和开发 Agent 由[项目 Codex 配置](../../.codex/config.toml)按名加载。测试 Agent 由可信宿主使用下述固定启动参数注册。「Agent 管理」展示角色公开信息。旧角色编号与能力标识用于核对历史记录。
 
 ## 主 Agent
 
@@ -33,7 +33,15 @@
 1. 用原复核决定和本轮实际项目经理回执调用 [`claim_pilot_developer(decision=decision, manager_report=report, authorized=True, role_available=True, allowed_paths=paths)`](../workflow/entry.py)。仅承认本轮真实审批和原桌面会话。返回的 `run.task_id` 与 `run.call_id` 关联唯一一次开发调用。监测状态为已认领、启动待核实。
 2. 用原生工具按名启动一名 `pilot_developer`。交付已核实的目标、步骤、验收条件、允许修改的路径与两个编号。保存原生调用句柄，确认原生角色确实启动后用 [`record_pilot_developer_stage(run=run, status="started")`](../workflow/entry.py) 登记。工具结果未知时查原句柄和原状态，保留占用，不重复派发。需要回查关联编号时可用 `find_pilot_developer_run(task_id=...)`。
 3. 拿到该调用实际返回的 JSON 后核对两个编号、返回角色、自检和[复用记录](../workflow/intent/README.md#执行回执)，并查看真实 Git 差异。确认子角色停止且与授权范围一致后，将原回执传给 `record_pilot_developer_stage(run=run, status=回执状态, report=原JSON, execution_stopped=True)`。自检通过的 `ready` 仅进入待验收。结果无从确认则保留原状态。已核实退出但没有可信回执的调用，可按证据登记失败或中断。
-4. 主聊天另请独立测试者验证，测试通过后由另一人只读审查。主聊天核对交付内容、提交和证据后登记 `status="completed"`，提供 `execution_stopped=True`、`independent_tests_passed=True`、`review_passed=True` 和实际的 `commit_id`。早于此功能的请求继续按原直连事件显示。
+4. 主聊天按下述流程交给原生测试角色。通过后由另一人只读审查。主聊天核对交付内容、提交和证据后登记 `status="completed"`，提供 `execution_stopped=True`、`independent_tests_passed=True`、`review_passed=True` 和实际的 `commit_id`。新认领的任务还要求任务库中有通过的独测回执，交付提交树须与测试候选树相同。
+
+## 测试 Agent
+
+可信宿主启动支持原生协作的会话时，将 [`pilot_tester_role_args()`](pilot_tester.py) 返回的固定参数项直接传入宿主参数列表。函数从 [pilot-tester.toml](pilot-tester.toml) 读取公开描述，并以其绝对路径设置 `agents.pilot_tester.config_file`。宿主需实际核对带这两个 `-c` 参数的会话能按名选择 `pilot_tester`。既有默认桌面会话没有这项注册。角色配置继承实际会话沙箱，测试职责要求只读被测源码。
+
+1. 开发 `ready` 且开发进程退出后，原聊天宿主核对本轮获批准的检查、独立角色和当前 Git 差异。给每项检查稳定的 `check_id`，通过 [`claim_pilot_tester(developer_run=run, check_ids=ids, authorized=True, role_available=True)`](../workflow/entry.py) 认领并获得原任务编号、开发调用编号、测试调用编号和候选树。保持原任务占用。已认领或结果未知时用 `find_pilot_tester_run(task_id=...)` 回查。
+2. 由宿主按名启动一名未参与实现的 `pilot_tester`，传入认领数据及获批准的检查入口和标准。用实际原生句柄确认启动后记录 `record_pilot_tester_stage(run=test_run, status="started")`。检查复用现有 [pytest 工具](../tools/check_tools.py)和[前端验证工具](../tools/frontend_check.py)，或原宿主批准的项目测试入口。角色独立逐项记录运行结果。
+3. 原宿主从原生句柄核对真实角色、原始 JSON 和子进程退出，并核对每个获批检查的实际运行入口、目标、结果与未验证项。通过 `record_pilot_tester_stage` 传入状态、原始 `report`、`execution_stopped=True`、`report_origin_verified=True`，及按独立工具证据整理的 `verified_results`（一组 `PilotTestResult`）。报告无法核实、检查缺项或失败时不得进入审查交付。确认停止且缺可信回执时可登记 `failed` 或 `interrupted`，结果未知则保留占用和原调用。通过后进入独立只读审查。
 
 ## 工作台资料隔离
 

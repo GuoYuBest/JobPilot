@@ -85,7 +85,9 @@ POST `/api/cases/review` 限 32 KiB，按[严格契约](../../capture/cases.py)�
 
 ## 角色管理
 
-`GET /api/roles` 复用本机同源访问校验，按 `{id, name, description, can_execute}` 返回当前主 Agent Pilot 与原生 Pilot 项目经理。原生项目经理的描述取自[项目 Codex 注册](../../../.codex/config.toml)。两个角色的 `can_execute` 均为 `false`。接口只读且不接受查询参数，响应不包含提示词或内部工具权限。见[监测接口回归](../../../tests/test_monitor_api.py)。
+`GET /api/roles` 复用本机同源访问校验，按 `{id, name, description, can_execute}` 返回 Pilot、原生项目经理、开发 Agent 和测试 Agent。项目经理和开发 Agent 的公开描述来自[项目 Codex 注册](../../../.codex/config.toml)。测试 Agent 的公开描述来自与宿主注册参数共用的[固定 TOML](../../agents/pilot-tester.toml)。开发和测试角色的 `can_execute` 分别表示执行开发和测试的职责，角色的实际可选及权限由宿主核实。接口只读且不接受查询参数，响应不包含提示词或工具权限。见[监测接口回归](../../../tests/test_monitor_api.py)。
+
+同号原生测试阶段复用现有事件白名单，`pilot.tester.*` 只返回固定状态文案和时间。真实请求画布在有效开发回执之后凭测试认领和阶段事件展示测试节点。通过显示待只读审查，缺少终态显示未确认。
 
 ## Gemma 评测
 
