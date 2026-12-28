@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react'
 import { StatusIcon } from './FlowPanel'
-import { duration, entryName, matchesRequest, resultTitle, stateText, title } from './labels'
+import { duration, entryName, formatCount, matchesRequest, resultTitle, stateText, title, tokens } from './labels'
 import type { HistoryEntry } from './request-link'
 import { taskStatuses, type TaskHistoryStatus } from './task-api'
 import type { State, Trace } from './trace'
@@ -148,6 +148,8 @@ export function History({ traces, taskIds, taskStates, count, truncated, current
           const day = trace.startedAt.slice(0, 10)
           const EntryIcon =
             trace.entry === 'chat' ? MessageSquare : trace.entry === 'manual' ? Terminal : null
+          const stateLabel = known?.label ?? (trace.pilot || trace.status === 'waiting_confirmation' ||
+            trace.status === 'cancel_requested' ? resultTitle(trace) : undefined)
           return (
             <div key={trace.id}>
               {(!previous || !('events' in previous) || previous.startedAt.slice(0, 10) !== day) && (
@@ -166,11 +168,13 @@ export function History({ traces, taskIds, taskStates, count, truncated, current
                 <time>{trace.startedAt.slice(11, 19)}</time>
                 <small>
                   {EntryIcon && <EntryIcon aria-label={entryName(trace.entry)} size={14} />}#
-                  {trace.id.slice(0, 8)} <span>·</span>{' '}
-                  {known ? known.label : trace.pilot || trace.status === 'waiting_confirmation' || trace.status === 'cancel_requested'
-                    ? resultTitle(trace)
-                    : duration(trace.elapsedMs)}
+                  {trace.id.slice(0, 8)}{stateLabel && <> <span>·</span> {stateLabel}</>}
                 </small>
+                <span className="history-metrics">
+                  <span>耗时 {duration(trace.elapsedMs)}</span>
+                  <span>{formatCount(tokens(trace))} Token</span>
+                  <span>工具 {formatCount(trace.toolCount)} 次</span>
+                </span>
               </button>
             </div>
           )

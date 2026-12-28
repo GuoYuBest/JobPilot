@@ -17,7 +17,7 @@ import { currentPage, MainNavigation, PlannedPanel, SectionNavigation, SettingsL
 import { showPlan, usePlanDetails } from './PlanDetails'
 import { RoleManagement } from './RoleManagement'
 import { executionFlow, persistedTrace } from './execution-flow'
-import { CopyId, Details, Metrics, Quality, RequestOverview, StatePill } from './Details'
+import { CopyId, Details, Quality, RequestOverview } from './Details'
 import FlowPanel from './FlowPanel'
 import { DockPanel, DockReset, DockWorkspace } from './MonitorDock'
 import { buildPilotRequestEdges } from './PilotRequestFlow'
@@ -26,7 +26,6 @@ import WorkflowEdgeDetails, { type WorkflowEdgeSelection } from './WorkflowEdgeD
 import { workflowOverviewEdges } from './WorkflowOverview'
 import type { PilotProgress } from './pilot-progress'
 import { LogPanel, allLogs, type LogFilter } from './LogPanel'
-import { entryName } from './labels'
 import { mergeHistory, readRequestPin, requestHash, selectTrace } from './request-link'
 import { readTaskHistory, readTaskIds, type TaskView } from './task-api'
 import { TaskPanel, useTaskSnapshot } from './TaskPanel'
@@ -77,8 +76,8 @@ type RequestProps = {
   trace?: Trace; traces: Trace[]; workflow?: Workflow | null; hasTask: boolean
 }
 
-function RequestContent({ id, connection, hidden, pin, indexNotice, header, ...props }: RequestProps & {
-  id: string; connection: string; hidden: boolean; pin: () => void; indexNotice?: string; header: ReactNode
+function RequestContent({ id, connection, hidden, pin, indexNotice, notices, ...props }: RequestProps & {
+  id: string; connection: string; hidden: boolean; pin: () => void; indexNotice?: string; notices: ReactNode
 }) {
   const { trace, hasTask, workflow } = props
   const snapshot = useTaskSnapshot(id, connection, hidden || !hasTask, trace, workflow)
@@ -97,14 +96,17 @@ function RequestContent({ id, connection, hidden, pin, indexNotice, header, ...p
     live: connected && task?.recent_call === undefined && (trace?.state === 'running' || !!trace?.idleSince),
   })
   const taskPanel = hasTask && <TaskPanel id={id} connection={connection} trace={trace} pin={pin} snapshot={snapshot}>
-      {!flowTrace && plan}
+      {!flowTrace && <>
+        <CopyId id={id} />
+        {plan}
+      </>}
     </TaskPanel>
   return flowTrace ? <RequestView {...props}
       trace={task?.summary ? { ...flowTrace, originalSummary: task.summary } : flowTrace}
-      pin={pin} task={snapshot.failed ? undefined : task} connected={connected} header={header} taskPanel={taskPanel}>
+      pin={pin} task={snapshot.failed ? undefined : task} connected={connected} notices={notices} taskPanel={taskPanel}>
       {plan}
     </RequestView> : <>
-      {header}
+      {notices}
       {taskPanel}
       <div className="notice">当前日志窗口没有此任务的事件，仅显示已保存的任务资料。</div>
   </>
@@ -114,8 +116,8 @@ type DetailTab = 'node' | 'request' | 'receipt'
 type PlanSection = Parameters<typeof showPlan>[0]
 type PilotStage = PilotProgress['current']['key']
 
-function RequestView({ trace, traces, workflow, task, connected, pin, header, taskPanel, children }: RequestProps & {
-  trace: Trace; task?: TaskView; connected: boolean; pin: () => void; header: ReactNode; taskPanel: ReactNode; children: ReactNode
+function RequestView({ trace, traces, workflow, task, connected, pin, notices, taskPanel, children }: RequestProps & {
+  trace: Trace; task?: TaskView; connected: boolean; pin: () => void; notices: ReactNode; taskPanel: ReactNode; children: ReactNode
 }) {
   const [active, select] = useState<string>()
   const [modes, setModes] = useState<GroupModes>({})
@@ -188,11 +190,7 @@ function RequestView({ trace, traces, workflow, task, connected, pin, header, ta
   return (
     <>
       <div className="dock-request-top">
-      <div className="dock-summary-line">
-        {header}
-        {hasEvents && <Metrics trace={trace} onErrors={() => showLogs({ level: 'errors', query: '' })} />}
-        <DockReset />
-      </div>
+      {notices}
       {taskPanel}
       {hasEvents ? <RequestOverview trace={trace} /> :
         <div className="notice">当前日志窗口没有此任务的事件，流程仅展示已保存的调用和计划。</div>}
@@ -224,6 +222,7 @@ function RequestView({ trace, traces, workflow, task, connected, pin, header, ta
         <section className="panel dock-detail">
           <div className="panel-bar dock-detail-bar">
             <h2>详情</h2>
+            <DockReset />
           </div>
           <div className="switch dock-detail-tabs" role="group" aria-label="详情视图">
             <button type="button" ref={nodeTab} aria-pressed={tab === 'node'} onClick={() => setTab('node')}>节点</button>
@@ -245,6 +244,7 @@ function RequestView({ trace, traces, workflow, task, connected, pin, header, ta
               : <p className="notice">当前请求尚无节点详情。</p>)}
           <section className="plan-details dock-plan" aria-label={task ? '任务明细' : '计划摘要'}
             data-tab={tab} hidden={tab === 'node'} onFocus={pin} onPointerDown={pin}>
+            {tab === 'request' && <CopyId id={trace.id} />}
             {children}
           </section>
         </section>
@@ -371,17 +371,6 @@ export function Monitor() {
       </div>
     )}
   </>
-  const requestHeader = current && <div className="dock-request-heading">
-    {requestNotices}
-    <div className="summary">
-      <div className="row">
-        <h1 title={current.originalSummary}>{current.originalSummary ?? '请求详情'}</h1>
-        <CopyId id={current.id} />
-        {trace && !hasTask && <StatePill trace={trace} />}
-        {trace?.entry && <span className="counter secondary">{entryName(trace.entry)}</span>}
-      </div>
-    </div>
-  </div>
   return (
     <div className={'app' + (dark ? ' dark' : '') + (drawer ? ' drawer' : '') + panel}>
       <header>
@@ -515,7 +504,7 @@ export function Monitor() {
           <>
             <RequestContent
               key={current.id} id={current.id} trace={trace} traces={traces} workflow={workflow}
-              hasTask={!!hasTask} connection={connection} hidden={!monitoring} header={requestHeader}
+              hasTask={!!hasTask} connection={connection} hidden={!monitoring} notices={requestNotices}
               indexNotice={index.failed ? '任务列表读取失败，当前内容可能不完整。'
                 : !index.data && index.loading ? '正在读取任务列表…' : undefined}
               pin={() => {

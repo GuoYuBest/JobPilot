@@ -1,14 +1,9 @@
 import {
   ArrowDownToLine,
-  ChevronRight,
-  CircleAlert,
-  Clock3,
-  Coins,
   Copy,
   Check,
   FileText,
   ListChecks,
-  Wrench,
 } from 'lucide-react'
 import { useState } from 'react'
 import { CallDetails } from './CallDetails'
@@ -70,15 +65,6 @@ export function CopyId({ id, label = '请求 ID' }: { id: string; label?: string
       <span aria-live="polite">{state || '#' + id.slice(0, 8)}</span>
       {state === '已复制' ? <Check size={14} /> : <Copy size={14} />}
     </button>
-  )
-}
-
-export function StatePill({ trace }: { trace: Trace }) {
-  return (
-    <span className={'pill ' + (trace.pilot?.state ?? trace.state)}>
-      <i />
-      {trace.status === 'routed' && !trace.pilot ? statusName(trace.status) : resultTitle(trace)}
-    </span>
   )
 }
 
@@ -156,57 +142,6 @@ export function Quality({ trace, traces }: { trace: Trace; traces: Trace[] }) {
         <p>当前日志窗口 · 开发首轮通过 {first.passed}/{first.total}（{ratio(first.passed, first.total)}）。仅统计有开始记录且已退回或审查通过的开发请求。</p>
       )}
     </details>
-  )
-}
-
-export function Metrics({ trace, onErrors }: { trace: Trace; onErrors: () => void }) {
-  const errors = trace.events.filter((e) => ['ERROR', 'CRITICAL'].includes(e.level)).length
-  return (
-    <div className="metrics">
-      <section>
-        <span className="metric-icon violet">
-          <Clock3 />
-        </span>
-        <div>
-          <span>{trace.events.some((e) => e.event === 'request.resumed') ? '本次调用耗时' : '总耗时'}</span>
-          <strong>
-            {duration(trace.elapsedMs).split(' ')[0]} <small>{duration(trace.elapsedMs).split(' ')[1]}</small>
-          </strong>
-        </div>
-      </section>
-      <section title={`输入 ${formatCount(trace.inputTokens)}，输出 ${formatCount(trace.outputTokens)}`}>
-        <span className="metric-icon blue">
-          <Coins />
-        </span>
-        <div>
-          <span>Token 用量</span>
-          <strong>{formatCount(tokens(trace))}</strong>
-        </div>
-      </section>
-      <section title={'其中 ' + trace.failedTools + ' 次工具调用失败'}>
-        <span className="metric-icon teal">
-          <Wrench />
-        </span>
-        <div>
-          <span>工具调用</span>
-          <strong>
-            {trace.toolCount} <small>次</small>
-          </strong>
-        </div>
-      </section>
-      <button type="button" onClick={onErrors} title="点击查看错误日志">
-        <span className="metric-icon red">
-          <CircleAlert />
-        </span>
-        <div>
-          <span>错误日志</span>
-          <strong className={errors ? 'danger-text' : ''}>
-            {errors} <small>条</small>
-          </strong>
-        </div>
-        <ChevronRight size={16} />
-      </button>
-    </div>
   )
 }
 

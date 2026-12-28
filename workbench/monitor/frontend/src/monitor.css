@@ -486,7 +486,7 @@ input::placeholder {
   border-radius: 9px;
   display: grid;
   align-items: center;
-  grid-template-columns: 16px 1fr auto;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
   gap: 5px 8px;
   margin-bottom: 3px;
 }
@@ -521,6 +521,18 @@ input::placeholder {
 }
 .history-item small svg {
   float: right;
+}
+.history-metrics {
+  grid-column: 1/-1;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 2px 7px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.history-metrics > span {
+  white-space: nowrap;
 }
 footer {
   gap: 7px;

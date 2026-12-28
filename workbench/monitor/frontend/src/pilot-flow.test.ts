@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { act } from 'react'
 import { clockTime, resultTitle, roleName, sandboxName } from './labels.ts'
 import { mountMonitor } from './monitor-test-page.ts'
-import { id, other, timestamp } from './task-fixtures.ts'
+import { id, other, timestamp, waiting } from './task-fixtures.ts'
 import { buildTraces, type LogEvent } from './trace.ts'
 
 function event(event: string, extras: Partial<LogEvent> = {}): LogEvent {
@@ -218,21 +218,84 @@ test('真实独测节点展示原请求回传、右栏详情及阶段日志', as
   assert.match(edges.textContent, /测试 Agent → 总控 Agent.*独测已通过，待只读审查/)
 })
 
-test('请求详情标题保留请求信息，不显示开始时间或导出日志', async t => {
-  const title = '检查监测台标题'
-  t.mock.method(globalThis, 'fetch', async (path: string) =>
-    Response.json(path === '/api/tasks' ? [] : { [id]: title }))
-  const { page, pushEvents } = await mountMonitor(t, id)
-  await pushEvents([{ ...start, entry: 'chat' }, dispatched, ready, reviewed, finishCall])
+test('请求历史按卡片显示有据的统计，详情保留复制、布局复位和日志筛选', async t => {
+  const old = 'c'.repeat(32)
+  const summaries = { [id]: '检查请求统计', [other]: '部分日志', [old]: '旧任务' }
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path === '/api/tasks') return Response.json([old])
+    if (path === '/api/tasks/summaries') return Response.json(summaries)
+    assert.equal(path, '/api/tasks/' + old)
+    return Response.json({ ...waiting, request_id: old, summary: summaries[old] })
+  })
+  const { page, browser, pushEvents, fire } = await mountMonitor(t, id)
+  Object.assign(browser, {
+    history: {
+      replaceState: (_: unknown, __: string, url: URL) => {
+        browser.location.href = url.href
+      },
+    },
+  })
+  await pushEvents([
+    { ...start, entry: 'chat' }, dispatched, ready, reviewed,
+    event('turn.completed', { input_tokens: 0, output_tokens: 0 }),
+    event('tool.started', { item_id: 'fixture-tool' }),
+    event('tool.failed', { item_id: 'fixture-tool', level: 'ERROR' }),
+    { ...finishCall, elapsed_ms: 0 },
+    { ...finishCall, request_id: other, timestamp: '2026-01-01T00:01:15Z' },
+  ])
 
-  const heading = page.all('div').find(item => item.attributes.get('class') === 'dock-request-heading')
-  assert.ok(heading)
-  assert.equal(heading.one('h1').textContent, title)
-  assert.match(heading.textContent, /规划已复核.*Codex 对话/)
-  const buttons = heading.all('button')
-  assert.equal(buttons.find(item => item.attributes.get('aria-label') === '复制请求 ID')?.attributes.get('title'), id)
-  assert.equal(heading.all('time').length, 0)
-  assert.ok(buttons.every(item => item.attributes.get('aria-label') !== '导出日志' && item.textContent !== '导出日志'))
+  const history = page.one('aside')
+  const card = (title: string) => history.all('button').find(node => node.attributes.get('title')?.startsWith(title))!
+  const metrics = (title: string) => card(title).all('span')
+    .find(node => node.attributes.get('class') === 'history-metrics')?.children.map(item => item.textContent)
+  assert.deepEqual(metrics(summaries[id]), ['耗时 0 ms', '0 Token', '工具 1 次'])
+  assert.deepEqual(metrics(summaries[other]), ['耗时 —', '— Token', '工具 0 次'])
+  assert.equal(metrics(summaries[old]), undefined)
+  assert.equal(card(summaries[id]).one('time').textContent, '00:00:00')
+  assert.equal(card(summaries[other]).one('time').textContent, '00:01:15')
+  assert.equal(card(summaries[old]).all('time').length, 0)
+  assert.match(card(summaries[id]).one('small').textContent, /#aaaaaaaa.*规划已复核/)
+  assert.equal(card(summaries[other]).one('small').textContent, '#bbbbbbbb')
+
+  const main = page.one('main')
+  const top = main.all('div').find(node => node.attributes.get('class') === 'dock-request-top')!
+  assert.equal(top.all('h1').length, 0)
+  assert.ok(top.all('dl').some(node => node.attributes.get('aria-label') === '请求概览'))
+  assert.ok(top.all('div').every(node => !node.attributes.get('class')?.includes('dock-summary-line')))
+  const detailBar = main.all('div').find(node => node.attributes.get('class') === 'panel-bar dock-detail-bar')!
+  const removeItem = t.mock.fn()
+  Object.assign(localStorage, { removeItem })
+  await fire(detailBar.one('button', '恢复默认布局'))
+  assert.equal(removeItem.mock.callCount(), 1)
+  const copy = () => page.one('main').all('button').find(node => node.attributes.get('aria-label') === '复制请求 ID')
+  await fire(main.one('button', '请求与需求'))
+  assert.equal(copy()?.attributes.get('title'), id)
+
+  const logs = main.all('section').find(item => item.attributes.get('id') === 'events')!
+  const logLevel = logs.one('select')
+  logLevel.value = 'errors'
+  await fire(logLevel, 'change')
+  assert.equal(logs.one('tbody').all('tr').length, 1)
+  assert.match(logs.one('tbody').textContent, /tool\.failed/)
+
+  const stateFilter = history.one('select')
+  stateFilter.value = 'errors'
+  await fire(stateFilter, 'change')
+  assert.equal(history.all('button').filter(node => node.attributes.has('aria-current')).length, 1)
+  await fire(history.all('button').find(node => node.textContent.trim() === '含错误日志')!)
+  await fire(card(summaries[other]))
+  assert.equal(card(summaries[other]).attributes.get('aria-current'), 'true')
+  const resumed = { request_id: other, timestamp: '2026-01-01T00:02:00Z' }
+  await pushEvents([
+    event('request.resumed', resumed),
+    event('turn.completed', { ...resumed, input_tokens: 1000, output_tokens: 24 }),
+    { ...finishCall, ...resumed, timestamp: '2026-01-01T00:02:02Z', elapsed_ms: 2000 },
+  ], true)
+  assert.deepEqual(metrics(summaries[other]), ['耗时 2.00 s', '1,024 Token', '工具 0 次'])
+  assert.deepEqual(metrics(summaries[id]), ['耗时 0 ms', '0 Token', '工具 1 次'])
+  await fire(card(summaries[old]))
+  assert.equal(copy()?.attributes.get('title'), old)
+  assert.match(page.one('main').textContent, /当前日志窗口没有此任务的事件/)
 })
 
 test('开发 Agent 在原请求内显示接手和待验收，回传与交付继续使用右栏详情', async t => {
