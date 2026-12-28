@@ -296,7 +296,7 @@ export function Monitor() {
     : view === 'rag-effects' || page.href === '#swe-daily' ? '统计按需刷新' : ''
   const { traces, unassignedEvents, connection, paused, setPaused, reconnect, data } = useEvents(!!onDemand)
   const monitoring = view === 'monitor'
-  const panel = monitoring ? '' : view === 'todos' ? ' show-todos' : ' show-page'
+  const panel = monitoring ? ' show-monitor' : view === 'todos' ? ' show-todos' : ' show-page'
   const [pinned, setPinned] = useState(() => readRequestPin(monitoring ? window.location.hash : ''))
   const monitorHref = requestHash(pinned ?? undefined) || '#'
   const [drawer, setDrawer] = useState(false)
@@ -451,7 +451,7 @@ export function Monitor() {
           {dark ? <Sun /> : <Moon />}
         </button>
       </header>
-      <SectionNavigation page={page} monitorHref={monitorHref} />
+      <SectionNavigation page={page} />
       {view === 'planned' && <PlannedPanel page={page} monitorHref={monitorHref} />}
       {view === 'todos' && <TodoList />}
       {view === 'roles' && <RoleManagement />}

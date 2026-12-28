@@ -118,6 +118,9 @@ time {
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
 }
+.app.show-monitor {
+  grid-template-rows: var(--header) minmax(0, 1fr);
+}
 .app.dark {
   color-scheme: dark;
   --bg: #10131e;

@@ -10,8 +10,10 @@ function navigation({ page, browser }: Awaited<ReturnType<typeof mountMonitor>>)
     assert.ok(main, '应显示角色管理主区域')
     return main
   }
+  const findSecondary = (group: string) =>
+    page.all('nav').find(item => item.attributes.get('aria-label') === group + '导航')
   const secondary = (group: string) => {
-    const nav = page.all('nav').find(item => item.attributes.get('aria-label') === group + '导航')
+    const nav = findSecondary(group)
     assert.ok(nav, group + '应显示二级导航')
     return nav
   }
@@ -21,7 +23,7 @@ function navigation({ page, browser }: Awaited<ReturnType<typeof mountMonitor>>)
       browser.dispatchEvent(new Event('hashchange'))
     })
   }
-  return { primary, secondary, navigate, rolePage }
+  return { primary, findSecondary, secondary, navigate, rolePage }
 }
 
 test('规划入口只展示说明，跨组切换保留请求，刷新可直达且不接管错误片段', async (t) => {
@@ -31,7 +33,7 @@ test('规划入口只展示说明，跨组切换保留请求，刷新可直达�
     return Response.json([])
   })
   const ui = await mountMonitor(t, 'fixture')
-  const { primary, secondary, navigate, rolePage } = navigation(ui)
+  const { primary, findSecondary, secondary, navigate, rolePage } = navigation(ui)
   const checkPlan = (label: string) => {
     const panel = ui.page.all('main').find(main => main.attributes.get('class')?.split(' ').includes('planned'))
     assert.ok(panel)
@@ -66,11 +68,14 @@ test('规划入口只展示说明，跨组切换保留请求，刷新可直达�
     const panel = checkPlan(label)
     if (hash === '#logs') assert.equal(panel.one('a').attributes.get('href'), '#request=fixture')
     assert.equal(primary().one('a', group).attributes.get('aria-current'), 'true')
-    const link = secondary(group).one('a', label)
-    assert.equal(link.attributes.get('href'), hash)
-    assert.equal(link.attributes.get('aria-current'), 'page')
-    assert.match(link.attributes.get('title') ?? '', /规划中/)
-    if (hash === '#logs') assert.match(secondary(group).textContent, /3 项规划中/)
+    if (group === '运行监测') {
+      assert.equal(findSecondary(group), undefined)
+    } else {
+      const link = secondary(group).one('a', label)
+      assert.equal(link.attributes.get('href'), hash)
+      assert.equal(link.attributes.get('aria-current'), 'page')
+      assert.match(link.attributes.get('title') ?? '', /规划中/)
+    }
   }
   await navigate('#training')
   checkPlan('模型训练')
@@ -82,7 +87,9 @@ test('规划入口只展示说明，跨组切换保留请求，刷新可直达�
   assert.equal(primary().one('a', '运行监测').attributes.get('href'), '#request=fixture')
   assert.deepEqual(reads, ['/api/model-settings'])
   await navigate('#request=fixture')
-  assert.equal(secondary('运行监测').one('a', 'Agent 监测台').attributes.get('href'), '#request=fixture')
+  assert.equal(findSecondary('运行监测'), undefined)
+  assert.equal(primary().one('a', '运行监测').attributes.get('href'), '#request=fixture')
+  assert.equal(primary().one('a', '运行监测').attributes.get('aria-current'), 'page')
   assert.ok(reads.includes('/api/tasks'))
   ui.browser.location.hash = '#agents'
   reads.length = 0

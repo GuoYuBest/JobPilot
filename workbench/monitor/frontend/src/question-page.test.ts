@@ -77,8 +77,8 @@ test('题库直达仅加载中文题库，按样例编号切换答案，返回�
   await navigate(pin)
   assert.doesNotMatch(page.textContent, /任务列表读取失败/)
   const monitoring = page.all('nav').find(nav => nav.attributes.get('aria-label') === '运行监测导航')
-  assert.equal(monitoring?.one('a', 'Agent 监测台').attributes.get('aria-current'), 'page')
-  assert.equal(monitoring?.one('a', 'Agent 监测台').attributes.get('href'), pin)
+  assert.equal(monitoring, undefined)
+  assert.equal(primary().one('a', '运行监测').attributes.get('href'), pin)
   assert.equal(primary().one('a', '运行监测').attributes.get('aria-current'), 'page')
   browser.location.hash = '#questions'
   calls.length = 0
