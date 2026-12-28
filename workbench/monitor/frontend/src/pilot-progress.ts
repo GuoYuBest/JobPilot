@@ -30,6 +30,13 @@ const repairClaims: ReadonlyMap<string, number> = new Map([
 const repairReview = 'pilot.repair.reviewing'
 const repairStop = 'pilot.repair.stopped'
 const repairExhausted = 'pilot.repair.exhausted'
+const auditStatuses = new Map<string, StageStatus & { after?: string }>([
+  ['pilot.audit.claimed', { state: 'unknown', label: '只读审查已认领，等待确认接手' }],
+  ['pilot.audit.started', { state: 'running', label: '正在只读审查', after: 'pilot.audit.claimed' }],
+  ['pilot.audit.passed', { state: 'unknown', label: '只读审查已通过，待交付', after: 'pilot.audit.started' }],
+  ['pilot.audit.blocked', { state: 'blocked', label: '只读审查受阻', after: 'pilot.audit.started' }],
+  ['pilot.audit.defects', { state: 'failed', label: '只读审查发现缺陷', after: 'pilot.audit.started' }],
+])
 
 const statuses: ReadonlyMap<string, readonly [StageKey, State, string]> = new Map([
   ['pilot.plan.requested', ['plan', 'running', '已开始规划']],
@@ -112,9 +119,11 @@ const stale: Record<StageKey, string> = {
 export function pilotEventName(event: string) {
   const round = repairClaims.get(event)
   if (round) return `开发 Agent · 已认领第 ${round} 轮返修`
-  if (event === repairReview) return '总控 Agent · 核对独测失败'
+  if (event === repairReview) return '总控 Agent · 核对返修依据'
   if (event === repairStop) return '总控 Agent · 已停止自动返修'
-  if (event === repairExhausted) return '总控 Agent · 三轮返修后独测仍失败'
+  if (event === repairExhausted) return '总控 Agent · 三轮返修额度已用尽'
+  const audit = auditStatuses.get(event)
+  if (audit) return audit.label
   const status = statuses.get(event)
   if (status) return stageLabels[status[0]] + ' · ' + status[2]
 }
@@ -131,20 +140,34 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
   let repairRound = 0
   let repairClaim: LogEvent | undefined
   let repairControl: LogEvent | undefined
+  let audit: LogEvent | undefined
+  let auditRequired = false
   for (const event of events) {
     if (event.role === 'pilot') isPilot = true
     const activeDeveloper = observed.get('developer')?.event
     const developerEvent = repairClaim && activeDeveloper === repairClaim ? 'pilot.developer.claimed' : activeDeveloper?.event
     const testerEvent = observed.get('tester')?.event?.event
+    const nextAudit = auditStatuses.get(event.event)
+    if (nextAudit) {
+      if (developerEvent === 'pilot.developer.ready' && testerEvent === 'pilot.tester.passed' &&
+        nextAudit.after === audit?.event) {
+        audit = event
+        auditRequired = true
+        acceptedEvents.push(event)
+      }
+      continue
+    }
     const nextRound = repairClaims.get(event.event)
     if (nextRound || event.event === repairReview || event.event === repairStop || event.event === repairExhausted) {
-      if (developerEvent !== 'pilot.developer.ready' || testerEvent !== 'pilot.tester.failed' ||
+      if (developerEvent !== 'pilot.developer.ready' ||
+        (testerEvent !== 'pilot.tester.failed' && audit?.event !== 'pilot.audit.defects') ||
         repairControl?.event === repairStop || repairControl?.event === repairExhausted) continue
       if (nextRound) {
         if (nextRound !== repairRound + 1) continue
         repairRound = nextRound
         repairClaim = event
         repairControl = undefined
+        audit = undefined
         latest = { key: 'developer', name: stageLabels.developer, state: 'unknown', label: '返修已认领，等待确认接手', event }
         observed.set('developer', latest)
         observed.delete('tester')
@@ -169,7 +192,8 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
       if (codexEvent || observed.get('review')?.state !== 'success' ||
         !developerPredecessors.get(event.event)?.includes(developerEvent)) continue
       if (testerEvent === 'pilot.tester.claimed' || testerEvent === 'pilot.tester.started') continue
-      if (event.event === 'pilot.developer.completed' && testerEvent && testerEvent !== 'pilot.tester.passed') continue
+      if (event.event === 'pilot.developer.completed' &&
+        ((testerEvent && testerEvent !== 'pilot.tester.passed') || (auditRequired && audit?.event !== 'pilot.audit.passed'))) continue
     } else if (key === 'tester') {
       if (developerEvent !== 'pilot.developer.ready' ||
         !testerPredecessors.get(event.event)?.includes(testerEvent)) continue
@@ -196,13 +220,24 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
   const current = latest?.event?.event === 'pilot.review.stopped' && manager && manager.state !== 'success'
     ? manager : latest ?? stages[0]
   const progress = { stages, current, events: acceptedEvents, repairRound, repairClaim }
-  if (repairControl && current.event?.event === 'pilot.tester.failed') {
+  if (repairControl && current.key === 'tester') {
+    const auditFailed = audit?.event === 'pilot.audit.defects'
     if (repairControl.event === repairExhausted)
-      return { ...progress, state: 'blocked', label: '三轮返修后独测仍失败，等待人工处理' }
+      return { ...progress, state: 'blocked', label: auditFailed
+        ? '三轮返修后审查仍发现缺陷，等待人工处理' : '三轮返修后独测仍失败，等待人工处理' }
     if (repairControl.event === repairStop) return { ...progress, state: 'blocked', label: '总控已停止返修' }
     const age = now - Date.parse(repairControl.timestamp)
-    if (age >= 0 && age < idleMs) return { ...progress, state: 'running', label: '总控正在核对独测失败' }
+    if (age >= 0 && age < idleMs) return { ...progress, state: 'running', label: auditFailed
+      ? '总控正在核对审查缺陷' : '总控正在核对独测失败' }
     return { ...progress, state: 'unknown', label: '返修决定未确认' }
+  }
+  const auditStatus = audit && auditStatuses.get(audit.event)
+  if (audit && auditStatus && current.key === 'tester') {
+    const age = now - Date.parse(audit.timestamp)
+    if (audit.event === 'pilot.audit.started' && !(age >= 0 && age < idleMs)) {
+      return { ...progress, state: 'unknown', label: '只读审查结果未确认' }
+    }
+    return { ...progress, state: auditStatus.state, label: auditStatus.label }
   }
   if (current.key === 'tester' && current.state === 'success') {
     return { ...progress, state: 'unknown', label: current.label }

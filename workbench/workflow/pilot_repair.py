@@ -1,19 +1,25 @@
-"""保存原生独测失败证据并登记同一任务的有限返修。"""
+"""保全验收缺陷的证据并登记同一任务的有限返修。"""
 
 import sqlite3
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.config import get_development_settings
 from workbench.agents.pilot import PilotDecision
 from workbench.agents.pilot_developer import PilotRunId
-from workbench.agents.pilot_tester import PilotCandidateTree, PilotCheckIds, PilotTestResult
+from workbench.agents.pilot_tester import (
+    PilotCandidateTree,
+    PilotCheckId,
+    PilotCheckIds,
+    PilotTestResult,
+)
 from workbench.logger.llm_log import PILOT_REQUEST_ID
 
 from . import pilot_developer as developer
 from .intent.work_plan import MAX_REPAIR_ROUNDS
+from .pilot_review import PilotAuditDefect, PilotReviewRun, _get_review, require_pilot_audit_defect
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
 from .pilot_tester import (
     _IDS,
@@ -42,12 +48,19 @@ class PilotRepairReview(BaseModel):
     model_config = _CONFIG
     test_run: PilotTesterRun
     round_number: _RoundNumber
-    failed_check_ids: PilotCheckIds
+    failed_check_ids: tuple[PilotCheckId, ...] = Field(max_length=32)
     diagnosis: str = Field(min_length=1, max_length=512)
+    audit_run: PilotReviewRun | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def check_defect_source(self) -> Self:
+        if bool(self.failed_check_ids) == (self.audit_run is not None):
+            raise ValueError("返修依据须来自独测失败或只读审查缺陷")
+        return self
 
 
 class PilotRepairRecord(BaseModel):
-    """已确认失败的原始测试凭据，以及对应返修的登记状态。"""
+    """原测试凭据、可选审查调用及对应的返修登记状态。"""
 
     model_config = _CONFIG
     test_run: PilotTesterRun
@@ -55,6 +68,7 @@ class PilotRepairRecord(BaseModel):
     state: _RepairState
     results: tuple[PilotTestResult, ...]
     repair_call_id: PilotRunId | None
+    audit_call_id: PilotRunId | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 def _has_repairs(db: sqlite3.Connection) -> bool:
@@ -82,22 +96,36 @@ def _create_repairs(db: sqlite3.Connection) -> None:
         review_digest BLOB NOT NULL,
         decision_digest BLOB,
         repair_call_id TEXT UNIQUE,
+        audit_call_id TEXT,
         state TEXT NOT NULL CHECK(state IN ('reserved', 'approved', 'stopped', 'claimed')),
         CHECK((state='reserved') = (decision_digest IS NULL)),
         CHECK((state='claimed') = (repair_call_id IS NOT NULL)),
         PRIMARY KEY(task_id, round_number)
     ) STRICT""")
+    if not _has_audit_column(db):
+        db.execute("ALTER TABLE pilot_repair_runs ADD COLUMN audit_call_id TEXT")
 
 
-def _read_failure(
-    db: sqlite3.Connection, test_run: PilotTesterRun
-) -> tuple[PilotTesterSnapshot, str, str, str]:
+def _has_audit_column(db: sqlite3.Connection) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM pragma_table_info('pilot_repair_runs') WHERE name='audit_call_id'"
+        ).fetchone()
+        is not None
+    )
+
+
+def _read_repair_candidate(
+    db: sqlite3.Connection,
+    test_run: PilotTesterRun,
+    audit_run: PilotReviewRun | None = None,
+) -> tuple[PilotTesterSnapshot, str, str, str, PilotAuditDefect | None]:
     baseline, reported = _ready_development(db, test_run.task_id, test_run.developer_call_id)
     snapshot = _read_run(db, test_run.task_id)
-    if (
-        snapshot is None
-        or snapshot.run != test_run
-        or snapshot.state != "failed"
+    if snapshot is None or snapshot.run != test_run:
+        raise TaskConflictError("返修须有原候选的测试回执")
+    if audit_run is None and (
+        snapshot.state != "failed"
         or not any(item.outcome == "failed" for item in snapshot.results or ())
     ):
         raise TaskConflictError("返修只接受原候选已签收且有失败检查的独测回执")
@@ -112,16 +140,18 @@ def _read_failure(
     reported_paths = developer._checked_paths(developer._PATHS.validate_json(reported, strict=True))
     if not reported_paths or not reported_paths <= authorized_paths:
         raise TaskConflictError("返修候选超出原开发回执或原授权范围")
-    return snapshot, baseline, reported, allowed
+    defect = require_pilot_audit_defect(db, test_run, audit_run) if audit_run else None
+    return snapshot, baseline, reported, allowed, defect
 
 
 def reserve_pilot_repair(
     test_run: PilotTesterRun,
     *,
-    diagnosis: str,
+    diagnosis: str | None = None,
     authorized: bool,
     execution_stopped: bool,
     require_failed_candidate: bool = False,
+    audit_run: PilotReviewRun | None = None,
 ) -> PilotRepairReview:
     """在咨询总控前唯一登记一次，调用结果未知时保留登记。"""
     from .pilot_test_checks import require_pilot_check_manifest
@@ -129,19 +159,28 @@ def reserve_pilot_repair(
     require_pilot_host()
     if authorized is not True or execution_stopped is not True:
         raise PermissionError("须先核实本轮返修授权和原 Agent 进程已退出")
-    if (
-        not isinstance(test_run, PilotTesterRun)
-        or not isinstance(diagnosis, str)
-        or not 1 <= len(diagnosis) <= 512
-        or diagnosis != diagnosis.strip()
-        or diagnosis.splitlines() != [diagnosis]
-    ):
-        raise ValueError("须提供原测试调用和一行可定位的脱敏缺陷说明")
+    if not isinstance(test_run, PilotTesterRun):
+        raise ValueError("须提供原测试调用")
+    if audit_run is None:
+        if (
+            not isinstance(diagnosis, str)
+            or not 1 <= len(diagnosis) <= 512
+            or diagnosis != diagnosis.strip()
+            or diagnosis.splitlines() != [diagnosis]
+        ):
+            raise ValueError("须提供一行可定位的脱敏缺陷说明")
+    elif not isinstance(audit_run, PilotReviewRun) or diagnosis is not None:
+        raise ValueError("审查返修须使用已签收的原审查缺陷说明")
     if not get_development_settings().enabled:
         raise PermissionError("工作台开发调用未启用")
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
-        snapshot, baseline, reported, allowed = _read_failure(db, test_run)
+        snapshot, baseline, reported, allowed, defect = _read_repair_candidate(
+            db, test_run, audit_run
+        )
+        if defect is not None:
+            diagnosis = f"{defect.path} | {defect.summary}"
+        assert diagnosis is not None  # 独测诊断或审查证据已核实。
         _create_repairs(db)
         if (
             db.execute(
@@ -150,7 +189,7 @@ def reserve_pilot_repair(
             ).fetchone()
             is not None
         ):
-            raise TaskConflictError("本次独测失败已有返修登记，请回查原回执")
+            raise TaskConflictError("本轮验收缺陷已有返修登记，请回查原回执")
         previous_round, previous_state = db.execute(
             "SELECT round_number, state FROM pilot_repair_runs "
             "WHERE task_id=? ORDER BY round_number DESC LIMIT 1",
@@ -162,7 +201,9 @@ def reserve_pilot_repair(
             raise TaskConflictError("上一轮返修决定未完成或总控已经停止")
         require_pilot_check_manifest(db, test_run.task_id)
         reviewed_tree = _candidate_tree(baseline, reported)
-        if require_failed_candidate and reviewed_tree != test_run.candidate_tree:
+        if (
+            require_failed_candidate or audit_run is not None
+        ) and reviewed_tree != test_run.candidate_tree:
             raise TaskConflictError("自动返修候选与已失败的受测版本不一致")
         review = PilotRepairReview(
             test_run=test_run,
@@ -171,12 +212,13 @@ def reserve_pilot_repair(
                 item.check_id for item in snapshot.results or () if item.outcome == "failed"
             ),
             diagnosis=diagnosis,
+            audit_run=audit_run,
         )
         db.execute(
             "INSERT INTO pilot_repair_runs (task_id, round_number, test_call_id, "
             "developer_call_id, candidate_tree, check_ids, results, baseline_commit, "
-            "allowed_paths, reported_paths, reviewed_tree, review_digest, state) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved')",
+            "allowed_paths, reported_paths, reviewed_tree, review_digest, audit_call_id, state) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved')",
             (
                 test_run.task_id,
                 review.round_number,
@@ -190,6 +232,7 @@ def reserve_pilot_repair(
                 reported,
                 reviewed_tree,
                 developer._digest(review),
+                audit_run.call_id if audit_run else None,
             ),
         )
     return review
@@ -207,7 +250,7 @@ def record_pilot_repair_decision(review: PilotRepairReview, decision: PilotDecis
         raise ValueError("总控返修决定或所属任务不符")
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
-        _read_failure(db, review.test_run)
+        _read_repair_candidate(db, review.test_run, review.audit_run)
         if not _has_repairs(db):
             raise TaskConflictError("找不到本次独测的返修登记")
         updated = db.execute(
@@ -251,21 +294,35 @@ def claim_pilot_repair(
     run = developer.PilotDeveloperRun(task_id=test_run.task_id, call_id=uuid4().hex)
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
-        _, baseline, reported, allowed = _read_failure(db, test_run)
-        record = (
-            db.execute(
-                "SELECT reviewed_tree, baseline_commit, allowed_paths, reported_paths, "
-                "decision_digest FROM pilot_repair_runs WHERE task_id=? AND test_call_id=? "
-                "AND state='approved'",
-                (test_run.task_id, test_run.call_id),
-            ).fetchone()
-            if _has_repairs(db)
+        if not _has_repairs(db):
+            raise TaskConflictError("缺少已核实的同轮总控返修决定")
+        _create_repairs(db)
+        record = db.execute(
+            "SELECT reviewed_tree, baseline_commit, allowed_paths, reported_paths, "
+            "decision_digest, audit_call_id FROM pilot_repair_runs "
+            "WHERE task_id=? AND test_call_id=? AND state='approved'",
+            (test_run.task_id, test_run.call_id),
+        ).fetchone()
+        if record is None:
+            raise TaskConflictError("缺少已核实的同轮总控返修决定")
+        audit = (
+            _get_review(
+                db,
+                test_run.task_id,
+                call_id=record[5],
+            )
+            if record[5] is not None
             else None
         )
-        if (
-            record is None
-            or record[1:4] != (baseline, allowed, reported)
-            or (decision is not None and record[4] != developer._digest(decision))
+        if record[5] is not None and audit is None:
+            raise TaskConflictError("无法核实原审查缺陷的返修依据")
+        _, baseline, reported, allowed, _ = _read_repair_candidate(
+            db,
+            test_run,
+            audit.run if audit else None,
+        )
+        if record[1:4] != (baseline, allowed, reported) or (
+            decision is not None and record[4] != developer._digest(decision)
         ):
             raise TaskConflictError("缺少已核实的同轮总控返修决定")
         if _candidate_tree(baseline, reported) != record[0]:
@@ -324,7 +381,7 @@ def is_last_pilot_repair(db: sqlite3.Connection, run: developer.PilotDeveloperRu
 
 
 def find_pilot_repair_history(*, task_id: str) -> tuple[PilotRepairRecord, ...]:
-    """按原任务只读查询，留存失败证据和每轮调用关联。"""
+    """按原任务只读查询，留存验收证据和每轮调用关联。"""
     require_pilot_host()
     if not isinstance(task_id, str) or not PILOT_REQUEST_ID.fullmatch(task_id):
         raise ValueError("须提供完整的工作台任务编号")
@@ -332,9 +389,10 @@ def find_pilot_repair_history(*, task_id: str) -> tuple[PilotRepairRecord, ...]:
     with read_task_store() as db:
         if db is None or not has_recorded_submission(db, task_id, owner) or not _has_repairs(db):
             return ()
+        audit_column = "audit_call_id" if _has_audit_column(db) else "NULL"
         rows = db.execute(
             "SELECT round_number, state, test_call_id, developer_call_id, candidate_tree, "
-            "check_ids, results, repair_call_id FROM pilot_repair_runs "
+            f"check_ids, results, repair_call_id, {audit_column} FROM pilot_repair_runs "
             "WHERE task_id=? ORDER BY round_number",
             (task_id,),
         ).fetchall()
@@ -351,6 +409,7 @@ def find_pilot_repair_history(*, task_id: str) -> tuple[PilotRepairRecord, ...]:
             state=state,
             results=_RESULTS.validate_json(results, strict=True),
             repair_call_id=repair_call_id,
+            audit_call_id=audit_call_id,
         )
         for (
             round_number,
@@ -361,5 +420,6 @@ def find_pilot_repair_history(*, task_id: str) -> tuple[PilotRepairRecord, ...]:
             check_ids,
             results,
             repair_call_id,
+            audit_call_id,
         ) in rows
     )

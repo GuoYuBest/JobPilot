@@ -4,7 +4,7 @@ import sqlite3
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 from backend.config import get_development_settings
 from workbench.agents.pilot_developer import PilotRunId
@@ -12,11 +12,13 @@ from workbench.agents.pilot_tester import PilotCandidateTree
 from workbench.logger import configure_llm_logging
 from workbench.logger.llm_log import log_pilot_stage
 from workbench.monitor.backend.json_body import parse_unique_json
+from workbench.tools.tool_scope import redact_source
 
 from . import pilot_developer as developer
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
 from .pilot_tester import PilotTesterRun, _candidate_tree, _read_run, _ready_development
 from .task_store import TaskConflictError, lock_task_store, read_task_store
+from .workspace_write import workspace_scope
 
 type PilotReviewOutcome = Literal["passed", "blocked", "defects"]
 type _ReviewState = Literal["claimed", "started", "passed", "blocked", "defects"]
@@ -33,10 +35,19 @@ class PilotReviewRun(BaseModel):
     candidate_tree: PilotCandidateTree
 
 
+class PilotAuditDefect(BaseModel):
+    """已核对受审候选范围的缺陷位置和脱敏说明。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, hide_input_in_errors=True)
+    path: str
+    summary: str
+
+
 class PilotReviewSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     run: PilotReviewRun
     state: _ReviewState
+    defect: PilotAuditDefect | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class _Report(PilotReviewRun):
@@ -51,19 +62,70 @@ class _Report(PilotReviewRun):
         return value
 
 
-def _get_review(db: sqlite3.Connection, task_id: str) -> PilotReviewSnapshot | None:
-    if (
+def _ensure_review_history(db: sqlite3.Connection) -> None:
+    if _has_review_history(db):
+        return
+    db.execute("""CREATE TABLE pilot_audit_history (
+        sequence INTEGER PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES pilot_developer_runs(task_id),
+        developer_call_id TEXT NOT NULL,
+        test_call_id TEXT NOT NULL UNIQUE,
+        call_id TEXT NOT NULL UNIQUE,
+        candidate_tree TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('claimed', 'started', 'passed', 'blocked', 'defects')),
+        defect TEXT CHECK(defect IS NULL OR state='defects')
+    ) STRICT""")
+    db.execute("CREATE INDEX pilot_audit_task ON pilot_audit_history(task_id)")
+    if _has_legacy_reviews(db):
+        db.execute(
+            "INSERT INTO pilot_audit_history "
+            "(task_id, developer_call_id, test_call_id, call_id, candidate_tree, state, defect) "
+            "SELECT task_id, developer_call_id, test_call_id, call_id, candidate_tree, state, NULL "
+            "FROM pilot_audit_runs"
+        )
+
+
+def _has_review_history(db: sqlite3.Connection) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_audit_history'"
+        ).fetchone()
+        is not None
+    )
+
+
+def _has_legacy_reviews(db: sqlite3.Connection) -> bool:
+    return (
         db.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_audit_runs'"
         ).fetchone()
-        is None
-    ):
-        return None
-    row = db.execute(
-        "SELECT developer_call_id, test_call_id, call_id, candidate_tree, state "
-        "FROM pilot_audit_runs WHERE task_id=?",
-        (task_id,),
-    ).fetchone()
+        is not None
+    )
+
+
+def _get_review(
+    db: sqlite3.Connection,
+    task_id: str,
+    *,
+    call_id: str | None = None,
+    test_call_id: str | None = None,
+) -> PilotReviewSnapshot | None:
+    args = (task_id, call_id, call_id, test_call_id, test_call_id)
+    row = None
+    if _has_review_history(db):
+        row = db.execute(
+            "SELECT developer_call_id, test_call_id, call_id, candidate_tree, state, defect "
+            "FROM pilot_audit_history WHERE task_id=? AND (? IS NULL OR call_id=?) "
+            "AND (? IS NULL OR test_call_id=?) ORDER BY sequence DESC LIMIT 1",
+            args,
+        ).fetchone()
+    elif _has_legacy_reviews(db):
+        row = db.execute(
+            "SELECT developer_call_id, test_call_id, call_id, candidate_tree, state, NULL "
+            "FROM pilot_audit_runs WHERE task_id=? AND (? IS NULL OR call_id=?) "
+            "AND (? IS NULL OR test_call_id=?)",
+            args,
+        ).fetchone()
     if row is None:
         return None
     return PilotReviewSnapshot(
@@ -75,17 +137,42 @@ def _get_review(db: sqlite3.Connection, task_id: str) -> PilotReviewSnapshot | N
             candidate_tree=row[3],
         ),
         state=row[4],
+        defect=PilotAuditDefect.model_validate_json(row[5]) if row[5] is not None else None,
     )
 
 
-def find_pilot_review(task_id: str) -> PilotReviewSnapshot | None:
-    """回查原宿主保存的审查状态。"""
+def find_pilot_review(task_id: str, *, call_id: str | None = None) -> PilotReviewSnapshot | None:
+    """回查原宿主保存的最新审查状态，或按调用编号读取某轮记录。"""
     require_pilot_host()
     owner = get_pilot_owner()
     with read_task_store() as db:
         if db is None or not has_recorded_submission(db, task_id, owner):
             return None
-        return _get_review(db, task_id)
+        return _get_review(db, task_id, call_id=call_id)
+
+
+def require_pilot_workflow_review(run: developer.PilotDeveloperRun) -> None:
+    """工作流接手后，后续候选不能通过手工入口跳过只读审查。"""
+    require_pilot_host()
+    with lock_task_store() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if not has_recorded_submission(
+            db, run.task_id, get_pilot_owner()
+        ) or not developer._has_runs(db):
+            raise PermissionError("无法核实原开发任务归属")
+        if db.execute(
+            "SELECT 1 FROM pilot_developer_runs WHERE task_id=? AND call_id=? "
+            "AND state IN ('claimed', 'started', 'ready')",
+            (run.task_id, run.call_id),
+        ).fetchone() is None or db.execute(
+            "SELECT request_id FROM workspace_writers WHERE scope=?",
+            (workspace_scope(developer._ROOT),),
+        ).fetchone() != (run.task_id,):
+            raise TaskConflictError("无法核实工作流接手的当前开发调用和写入占用")
+        db.execute("""CREATE TABLE IF NOT EXISTS pilot_audit_requirements (
+            task_id TEXT PRIMARY KEY NOT NULL REFERENCES pilot_developer_runs(task_id)
+        ) STRICT""")
+        db.execute("INSERT OR IGNORE INTO pilot_audit_requirements VALUES (?)", (run.task_id,))
 
 
 def _verify_candidate(db: sqlite3.Connection, run: PilotReviewRun) -> tuple[str, tuple[str, ...]]:
@@ -117,23 +204,16 @@ def claim_pilot_review(test: PilotTesterRun) -> tuple[PilotReviewSnapshot, bool]
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         _verify_candidate(db, run)
-        existing = _get_review(db, run.task_id)
+        _ensure_review_history(db)
+        existing = _get_review(db, run.task_id, test_call_id=run.test_call_id)
         if existing is not None:
             if existing.run != run.model_copy(update={"call_id": existing.run.call_id}):
                 raise TaskConflictError("只读审查已绑定其他候选")
             return existing, False
-        db.execute("""CREATE TABLE IF NOT EXISTS pilot_audit_runs (
-            task_id TEXT PRIMARY KEY NOT NULL REFERENCES pilot_developer_runs(task_id),
-            developer_call_id TEXT NOT NULL,
-            test_call_id TEXT NOT NULL UNIQUE,
-            call_id TEXT NOT NULL UNIQUE,
-            candidate_tree TEXT NOT NULL,
-            state TEXT NOT NULL CHECK(state IN (
-                'claimed', 'started', 'passed', 'blocked', 'defects'
-            ))
-        ) STRICT""")
         db.execute(
-            "INSERT INTO pilot_audit_runs VALUES (?, ?, ?, ?, ?, 'claimed')",
+            "INSERT INTO pilot_audit_history "
+            "(task_id, developer_call_id, test_call_id, call_id, candidate_tree, state) "
+            "VALUES (?, ?, ?, ?, ?, 'claimed')",
             (run.task_id, run.developer_call_id, run.test_call_id, run.call_id, run.candidate_tree),
         )
     log_pilot_stage("pilot.audit.claimed", request_id=run.task_id)
@@ -144,7 +224,7 @@ def _verify_stage(
     db: sqlite3.Connection, run: PilotReviewRun, state: Literal["claimed", "started"]
 ) -> tuple[str, tuple[str, ...]]:
     candidate = _verify_candidate(db, run)
-    stored = _get_review(db, run.task_id)
+    stored = _get_review(db, run.task_id, call_id=run.call_id)
     if stored != PilotReviewSnapshot(run=run, state=state):
         raise TaskConflictError("无法核实原只读审查调用或阶段")
     return candidate
@@ -167,12 +247,15 @@ def record_pilot_review_started(run: PilotReviewRun) -> None:
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         _verify_stage(db, run, "claimed")
-        db.execute("UPDATE pilot_audit_runs SET state='started' WHERE call_id=?", (run.call_id,))
+        _ensure_review_history(db)
+        db.execute("UPDATE pilot_audit_history SET state='started' WHERE call_id=?", (run.call_id,))
     log_pilot_stage("pilot.audit.started", request_id=run.task_id)
 
 
 def record_pilot_review_returned(run: PilotReviewRun, report: str) -> PilotReviewSnapshot:
     """签收已经核实角色来源且退出的原始回执。"""
+    from .pilot_repair import is_last_pilot_repair
+
     require_pilot_host()
     if not isinstance(report, str) or len(report) > 4096:
         raise ValueError("只读审查回执格式无效")
@@ -182,12 +265,59 @@ def record_pilot_review_returned(run: PilotReviewRun, report: str) -> PilotRevie
         raise ValueError("只读审查回执与原调用不一致")
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
-        _verify_stage(db, run, "started")
+        _, reported = _verify_stage(db, run, "started")
+        defect = _defect_from_report(parsed, reported)
+        _ensure_review_history(db)
         db.execute(
-            "UPDATE pilot_audit_runs SET state=? WHERE call_id=?", (parsed.status, run.call_id)
+            "UPDATE pilot_audit_history SET state=?, defect=? WHERE call_id=?",
+            (parsed.status, defect.model_dump_json() if defect else None, run.call_id),
+        )
+        exhausted = defect is not None and is_last_pilot_repair(
+            db,
+            developer.PilotDeveloperRun(task_id=run.task_id, call_id=run.developer_call_id),
         )
     log_pilot_stage(f"pilot.audit.{parsed.status}", request_id=run.task_id)
-    return PilotReviewSnapshot(run=run, state=parsed.status)
+    if exhausted:
+        log_pilot_stage("pilot.repair.exhausted", request_id=run.task_id)
+    return PilotReviewSnapshot(run=run, state=parsed.status, defect=defect)
+
+
+def _defect_from_report(report: _Report, paths: tuple[str, ...]) -> PilotAuditDefect | None:
+    if report.status != "defects":
+        return None
+    path, separator, summary = report.summary.partition(" | ")
+    if (
+        not separator
+        or path not in paths
+        or not summary
+        or summary != summary.strip()
+        or " | " in summary
+        or not report.summary.isprintable()
+        or redact_source(report.summary) != report.summary
+    ):
+        return None
+    return PilotAuditDefect(path=path, summary=summary)
+
+
+def require_pilot_audit_defect(
+    db: sqlite3.Connection, test_run: PilotTesterRun, review_run: PilotReviewRun
+) -> PilotAuditDefect:
+    """校验原审查回执与独测、候选和当前写入授权一致。"""
+    stored = _get_review(db, test_run.task_id, call_id=review_run.call_id)
+    if (
+        stored is None
+        or stored.run != review_run
+        or stored.state != "defects"
+        or stored.defect is None
+        or review_run.test_call_id != test_run.call_id
+        or review_run.developer_call_id != test_run.developer_call_id
+        or review_run.candidate_tree != test_run.candidate_tree
+    ):
+        raise TaskConflictError("返修须有同轮已核实且可定位的只读审查缺陷")
+    _, reported = _verify_candidate(db, review_run)
+    if stored.defect.path not in reported:
+        raise TaskConflictError("审查缺陷路径不在受审候选范围内")
+    return stored.defect
 
 
 def verify_review_before_delivery(
@@ -196,12 +326,24 @@ def verify_review_before_delivery(
     """已进入 Pilot 审查的任务须有受测候选对应的通过回执。"""
     review = _get_review(db, developer_run.task_id)
     if review is None:
+        if (
+            db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_audit_requirements'"
+            ).fetchone()
+            is not None
+            and db.execute(
+                "SELECT 1 FROM pilot_audit_requirements WHERE task_id=?", (developer_run.task_id,)
+            ).fetchone()
+            is not None
+        ):
+            raise TaskConflictError("工作流交付须有当前候选的只读审查通过回执")
         return
     if review.state != "passed" or review.run.developer_call_id != developer_run.call_id:
         raise TaskConflictError("须有原候选的独立只读审查通过回执")
     test = _read_run(db, developer_run.task_id)
     if (
         test is None
+        or test.state != "passed"
         or test.run.call_id != review.run.test_call_id
         or test.run.candidate_tree != review.run.candidate_tree
     ):

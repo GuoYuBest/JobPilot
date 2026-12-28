@@ -17,6 +17,11 @@ function event(name: string, offset = 0, requestId = id): LogEvent {
 
 const testFailed = event('pilot.tester.failed')
 const testPassed = event('pilot.tester.passed')
+const auditClaimed = event('pilot.audit.claimed')
+const auditStarted = event('pilot.audit.started')
+const auditDefects = event('pilot.audit.defects')
+const auditPassed = event('pilot.audit.passed')
+const failedAudit = [auditClaimed, auditStarted, auditDefects]
 const review = event('pilot.repair.reviewing')
 const stop = event('pilot.repair.stopped')
 const exhausted = event('pilot.repair.exhausted')
@@ -94,6 +99,37 @@ test('总控判断待核实、停止和三轮耗尽均保留原失败节点', ()
   assert.equal(retry.current.event, testFailed)
   assert.equal(retry.label, '三轮返修后独测仍失败，等待人工处理')
   assert.equal(retry.events.filter(item => item === testFailed).length, 4)
+})
+
+test('审查缺陷触发同号返修，保留独测通过及旧审查并展示本轮进度', () => {
+  const beforeAudit = [...initial, testPassed]
+  assert.equal(progress([...beforeAudit, auditDefects, first]).repairRound, 0)
+  assert.equal(progress([...beforeAudit, auditClaimed, auditStarted], startedAt + 300_000).label,
+    '只读审查结果未确认')
+  const failed = [...beforeAudit, ...failedAudit]
+  assert.equal(progress(failed).label, '只读审查发现缺陷')
+  assert.equal(progress([...failed, review]).label, '总控正在核对审查缺陷')
+  assert.equal(progress([...failed, stop, first]).label, '总控已停止返修')
+  const rechecked = [...failed, review, first, ...afterClaim(testPassed)]
+  assert.equal(progress([...rechecked, auditDefects, second]).repairRound, 1)
+  const delivered = event('pilot.developer.completed')
+  assert.ok(!progress([...rechecked, delivered]).events.includes(delivered))
+  const done = progress([...rechecked, auditClaimed, auditStarted, auditPassed])
+  assert.equal(done.repairRound, 1)
+  assert.equal(done.label, '只读审查已通过，待交付')
+  assert.equal(done.current.event, testPassed)
+  assert.ok(done.events.includes(auditDefects))
+  assert.ok(!pilotRoundEvents(done).includes(auditDefects))
+  assert.equal(progress([...rechecked, auditClaimed, auditStarted, auditPassed, delivered]).state, 'success')
+})
+
+test('独测和审查缺陷交替使用同一个三轮返修计数', () => {
+  const retry = progress([...initial, testPassed, ...failedAudit, first,
+    ...afterClaim(testFailed), second, ...afterClaim(testPassed), ...failedAudit, third,
+    ...afterClaim(testPassed), ...failedAudit, exhausted, event('pilot.repair.4.claimed')])
+  assert.equal(retry.repairRound, 3)
+  assert.equal(retry.label, '三轮返修后审查仍发现缺陷，等待人工处理')
+  assert.equal(retry.current.event, testPassed)
 })
 
 test('返修流程图沿用一条请求历史，右侧使用本轮开发和独测回执', async t => {

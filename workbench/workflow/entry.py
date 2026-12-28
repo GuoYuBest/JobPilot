@@ -56,6 +56,7 @@ from .pilot_repair import (
     reserve_pilot_repair,
 )
 from .pilot_repair import claim_pilot_repair as _claim_pilot_repair
+from .pilot_review import PilotReviewRun
 from .pilot_submissions import (
     PilotSubmission,
     get_pilot_owner,
@@ -106,6 +107,7 @@ __all__ = [
     "record_pilot_developer_stage",
     "record_pilot_tester_stage",
     "resume_development",
+    "review_pilot_audit_defect",
     "review_pilot_manager",
     "review_pilot_test_failure",
     "run_development",
@@ -240,17 +242,43 @@ def review_pilot_test_failure(
         execution_stopped=execution_stopped,
         require_failed_candidate=require_failed_candidate,
     )
+    return _decide_pilot_repair(review, snapshot)
+
+
+def review_pilot_audit_defect(
+    *,
+    test_run: PilotTesterRun,
+    review_run: PilotReviewRun,
+    authorized: bool,
+    execution_stopped: bool,
+) -> PilotDecision:
+    """就原候选已签收且可定位的独立审查缺陷咨询 Pilot。"""
+    snapshot = _validate_pilot_call("核对只读审查缺陷")
+    if not isinstance(review_run, PilotReviewRun):
+        raise ValueError("须提供原只读审查调用")
+    review = reserve_pilot_repair(
+        test_run,
+        authorized=authorized,
+        execution_stopped=execution_stopped,
+        audit_run=review_run,
+    )
+    return _decide_pilot_repair(review, snapshot)
+
+
+def _decide_pilot_repair(review: PilotRepairReview, snapshot: DevelopmentSnapshot) -> PilotDecision:
+    task_id = review.test_run.task_id
+    source = "只读审查" if review.audit_run else "独测失败"
     decision = _invoke_pilot(
-        "根据本轮独测失败和宿主核实的缺陷判断是否返修。缺陷证据不足时停止。",
-        task_id=test_run.task_id,
-        planning_request_id=test_run.task_id,
+        f"根据本轮{source}和宿主核实的缺陷判断是否返修。缺陷证据不足时停止。",
+        task_id=task_id,
+        planning_request_id=task_id,
         allowed_actions=frozenset({"repair", "stop"}),
         repair=review,
         snapshot=snapshot,
     )
     record_pilot_repair_decision(review, decision)
     if decision.action == "stop":
-        log_pilot_stage("pilot.repair.stopped", request_id=test_run.task_id)
+        log_pilot_stage("pilot.repair.stopped", request_id=task_id)
     return decision
 
 
@@ -351,7 +379,7 @@ def _invoke_pilot(
         use_gemma_material(False),
     ):
         if repair is not None:
-            log_event("request.resumed", "Pilot 独测失败复核", authorized=False, role=Role.PILOT)
+            log_event("request.resumed", "Pilot 返修复核", authorized=False, role=Role.PILOT)
             log_pilot_stage("pilot.repair.reviewing")
         elif is_review:
             log_event("request.resumed", "Pilot 规划复核", authorized=False, role=Role.PILOT)
@@ -380,11 +408,14 @@ def _invoke_pilot(
                         else {"status": manager_outcome or "unavailable"}
                     )
                 if repair is not None:
-                    material["repair_review"] = {
+                    repair_material: dict[str, object] = {
                         "round": repair.round_number,
                         "failed_check_ids": repair.failed_check_ids,
                         "verified_defect": repair.diagnosis,
                     }
+                    if repair.audit_run is not None:
+                        repair_material["audit_call_id"] = repair.audit_run.call_id
+                    material["repair_review"] = repair_material
                 reply = invoke_role(
                     pilot,
                     text=text,

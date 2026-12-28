@@ -29,9 +29,19 @@ from workbench.agents.pilot_tester import PilotTestResult
 from workbench.workflow import entry
 from workbench.workflow.pilot_developer import PilotDeveloperRun
 from workbench.workflow.pilot_repair import PilotRepairLimitError
+from workbench.workflow.pilot_review import (
+    PilotAuditDefect,
+    PilotReviewRun,
+    claim_pilot_review,
+    find_pilot_review,
+    record_pilot_review_returned,
+    record_pilot_review_started,
+    require_pilot_workflow_review,
+    verify_review_before_delivery,
+)
 from workbench.workflow.pilot_test_checks import PilotApprovedCheck, open_pilot_test_checks
 from workbench.workflow.pilot_tester import PilotTesterRun
-from workbench.workflow.task_store import TaskConflictError
+from workbench.workflow.task_store import TaskConflictError, lock_task_store
 
 _REPAIR = PilotDecision(task_id=_TASK_ID, action="repair", reason="模拟，总控批准返修")
 _STOP = PilotDecision(task_id=_TASK_ID, action="stop", reason="模拟，总控决定停止")
@@ -93,6 +103,211 @@ def _publish_repair(root: Path, run: PilotDeveloperRun, fixed_text: str) -> None
     entry.record_pilot_developer_stage(run=run, status="started")
     (root / _PATH).write_text(fixed_text, encoding="utf-8")
     _status(run, "ready")
+
+
+def _audit_report(run: PilotReviewRun, *, status: str, summary: str) -> str:
+    return json.dumps({**run.model_dump(), "status": status, "summary": summary})
+
+
+def test_audit_defect_repair_keeps_original_pass_and_requires_new_review(
+    developer_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test = _first_test(developer_project)
+    _pass_test(test)
+    original = PilotDeveloperRun(task_id=test.task_id, call_id=test.developer_call_id)
+    require_pilot_workflow_review(original)
+    with lock_task_store() as db, pytest.raises(TaskConflictError, match="只读审查"):
+        verify_review_before_delivery(db, original)
+    review, created = claim_pilot_review(test)
+    assert created
+    record_pilot_review_started(review.run)
+    issued_summary = "输入边界为空时提前退出，遗漏结果持久化"
+    old_review = record_pilot_review_returned(
+        review.run,
+        _audit_report(review.run, status="defects", summary=f"{_PATH} | {issued_summary}"),
+    )
+    assert old_review.defect == PilotAuditDefect(path=_PATH, summary=issued_summary)
+    with pytest.raises(TaskConflictError):
+        _review(test)
+    invoke = Mock(return_value=_REPAIR)
+    monkeypatch.setattr(entry, "_invoke_pilot", invoke)
+    with pytest.raises(TaskConflictError):
+        entry.review_pilot_audit_defect(
+            test_run=test,
+            review_run=review.run.model_copy(update={"call_id": "4" * 32}),
+            authorized=True,
+            execution_stopped=True,
+        )
+    invoke.assert_not_called()
+    assert (
+        entry.review_pilot_audit_defect(
+            test_run=test,
+            review_run=review.run,
+            authorized=True,
+            execution_stopped=True,
+        )
+        == _REPAIR
+    )
+    invoke.assert_called_once()
+    evidence = invoke.call_args.kwargs["repair"]
+    assert evidence.audit_run == review.run
+    assert evidence.failed_check_ids == ()
+    assert evidence.diagnosis == f"{_PATH} | {issued_summary}"
+    original_test = entry.find_pilot_tester_run(task_id=test.task_id)
+    assert original_test is not None and original_test.state == "passed"
+    with pytest.raises(TaskConflictError):
+        entry.review_pilot_audit_defect(
+            test_run=test,
+            review_run=review.run,
+            authorized=True,
+            execution_stopped=True,
+        )
+    invoke.assert_called_once()
+
+    fixed = entry.claim_pilot_repair(test_run=test, authorized=True, role_available=True)
+    _publish_repair(developer_project, fixed, "new independently verifiable revision")
+    retest = _claim_test(fixed)
+    assert retest.task_id == test.task_id
+    assert retest.check_ids == test.check_ids
+    assert retest.candidate_tree != test.candidate_tree
+    _register_checks(developer_project, retest)
+    entry.record_pilot_tester_stage(run=retest, status="started")
+    _pass_test(retest)
+    with lock_task_store() as db, pytest.raises(TaskConflictError, match="只读审查"):
+        verify_review_before_delivery(db, fixed)
+    fresh, created = claim_pilot_review(retest)
+    assert created and fresh.run != old_review.run
+    record_pilot_review_started(fresh.run)
+    passed = record_pilot_review_returned(
+        fresh.run,
+        _audit_report(fresh.run, status="passed", summary="修订版本审查通过"),
+    )
+    with lock_task_store() as db:
+        verify_review_before_delivery(db, fixed)
+    assert find_pilot_review(test.task_id) == passed
+    assert find_pilot_review(test.task_id, call_id=old_review.run.call_id) == old_review
+    (archived,) = entry.find_pilot_repair_history(task_id=test.task_id)
+    assert archived.audit_call_id == old_review.run.call_id
+    assert archived.test_run == test
+    assert len(archived.results) == len(test.check_ids)
+    assert all(item.outcome == "passed" for item in archived.results)
+    assert issued_summary not in (tmp_path / "llm.jsonl").read_text("utf-8")
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "既有自由文本未定位到候选文件",
+        f"{_OTHER} | 路径超出已审查变更",
+        f"{_PATH} |   ",
+        f"{_PATH} | 缺少边界检查 | 多个字段",
+        f"{_PATH} | 有疑似凭证：api_key=fake_dummy_only",
+    ],
+)
+def test_unverified_audit_defect_keeps_status_and_never_opens_repair(
+    developer_project: Path, monkeypatch: pytest.MonkeyPatch, summary: str
+) -> None:
+    test = _first_test(developer_project)
+    _pass_test(test)
+    review, _ = claim_pilot_review(test)
+    record_pilot_review_started(review.run)
+    result = record_pilot_review_returned(
+        review.run,
+        _audit_report(review.run, status="defects", summary=summary),
+    )
+    assert result.state == "defects" and result.defect is None
+    invoke = Mock(return_value=_REPAIR)
+    monkeypatch.setattr(entry, "_invoke_pilot", invoke)
+    with pytest.raises(TaskConflictError):
+        entry.review_pilot_audit_defect(
+            test_run=test,
+            review_run=review.run,
+            authorized=True,
+            execution_stopped=True,
+        )
+    invoke.assert_not_called()
+    assert not entry.find_pilot_repair_history(task_id=test.task_id)
+
+
+def test_legacy_review_remains_queryable_after_history_is_initialized(
+    developer_project: Path,
+) -> None:
+    test = _first_test(developer_project)
+    _pass_test(test)
+    call_id = "4" * 32
+    with lock_task_store() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE pilot_audit_runs (
+            task_id TEXT PRIMARY KEY NOT NULL REFERENCES pilot_developer_runs(task_id),
+            developer_call_id TEXT NOT NULL,
+            test_call_id TEXT NOT NULL UNIQUE,
+            call_id TEXT NOT NULL UNIQUE,
+            candidate_tree TEXT NOT NULL,
+            state TEXT NOT NULL
+        ) STRICT""")
+        db.execute(
+            "INSERT INTO pilot_audit_runs VALUES (?, ?, ?, ?, ?, 'started')",
+            (test.task_id, test.developer_call_id, test.call_id, call_id, test.candidate_tree),
+        )
+    legacy = find_pilot_review(test.task_id)
+    assert legacy is not None and legacy.state == "started" and legacy.defect is None
+    assert legacy.run.call_id == call_id
+
+    receipt = _audit_report(legacy.run, status="defects", summary="旧版缺陷无定位证据")
+    reviewed = record_pilot_review_returned(legacy.run, receipt)
+    assert reviewed.state == "defects" and reviewed.defect is None
+    assert claim_pilot_review(test) == (reviewed, False)
+    assert find_pilot_review(test.task_id, call_id=call_id) == reviewed
+
+
+def test_audit_and_test_failures_share_one_repair_limit(
+    developer_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    invoke = Mock(return_value=_REPAIR)
+    monkeypatch.setattr(entry, "_invoke_pilot", invoke)
+    test = _first_test(developer_project)
+    for round_number in range(4):
+        if round_number == 1:
+            _record_failed(test)
+            assert _review(test) == _REPAIR
+        else:
+            _pass_test(test)
+            review, _ = claim_pilot_review(test)
+            record_pilot_review_started(review.run)
+            receipt = _audit_report(
+                review.run,
+                status="defects",
+                summary=f"{_PATH} | 仍可复现的边界错误",
+            )
+            record_pilot_review_returned(review.run, receipt)
+            exhausted = round_number == 3
+            with pytest.raises(PilotRepairLimitError) if exhausted else nullcontext():
+                assert (
+                    entry.review_pilot_audit_defect(
+                        test_run=test,
+                        review_run=review.run,
+                        authorized=True,
+                        execution_stopped=True,
+                    )
+                    == _REPAIR
+                )
+            if exhausted:
+                with pytest.raises(TaskConflictError):
+                    record_pilot_review_returned(review.run, receipt)
+                break
+        fixed = _claim_repair(test)
+        _publish_repair(developer_project, fixed, f"repair round {round_number + 1}")
+        test = _claim_test(fixed)
+        _register_checks(developer_project, test)
+        entry.record_pilot_tester_stage(run=test, status="started")
+    assert invoke.call_count == 3
+    history = entry.find_pilot_repair_history(task_id=test.task_id)
+    assert [record.round_number for record in history] == [1, 2, 3]
+    assert [record.audit_call_id is not None for record in history] == [True, False, True]
+    raw_events = (tmp_path / "llm.jsonl").read_text("utf-8")
+    assert [json.loads(line)["event"] for line in raw_events.splitlines()].count(
+        "pilot.repair.exhausted"
+    ) == 1
 
 
 @pytest.mark.parametrize("verified_delivery", [True, False])

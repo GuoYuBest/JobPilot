@@ -28,6 +28,7 @@ type PilotQualityStatus = Literal[
     "blocked",
     "unknown",
     "failed",
+    "interrupted",
     "exhausted",
 ]
 
@@ -161,8 +162,10 @@ def _verify_tested_tree(db: sqlite3.Connection, run: PilotTesterRun) -> None:
         raise TaskConflictError("工作树与已独测的候选不一致")
 
 
-def _repair_candidate(
-    run: developer.PilotDeveloperRun, defect: PilotDefect, run_repair: _Repair
+def _repair_candidate[Defect](
+    run: developer.PilotDeveloperRun,
+    defect: Defect,
+    run_repair: Callable[[developer.PilotDeveloperRun, Defect, _OnStarted], str],
 ) -> Literal["ready", "blocked", "failed"]:
     from . import entry
 
