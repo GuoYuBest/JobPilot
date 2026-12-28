@@ -1,8 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
-  CalendarDays,
   CircleHelp,
-  Download,
   FileClock,
   Menu,
   Moon,
@@ -28,7 +26,7 @@ import WorkflowEdgeDetails, { type WorkflowEdgeSelection } from './WorkflowEdgeD
 import { workflowOverviewEdges } from './WorkflowOverview'
 import type { PilotProgress } from './pilot-progress'
 import { LogPanel, allLogs, type LogFilter } from './LogPanel'
-import { entryName, exportLog } from './labels'
+import { entryName } from './labels'
 import { mergeHistory, readRequestPin, requestHash, selectTrace } from './request-link'
 import { readTaskHistory, readTaskIds, type TaskView } from './task-api'
 import { TaskPanel, useTaskSnapshot } from './TaskPanel'
@@ -382,19 +380,6 @@ export function Monitor() {
         {trace && !hasTask && <StatePill trace={trace} />}
         {trace?.entry && <span className="counter secondary">{entryName(trace.entry)}</span>}
       </div>
-      {trace && (
-        <div className="row">
-          <time title={trace.startedAt}>
-            <CalendarDays size={15} />
-            {trace.startedAt.slice(0, 19).replace('T', ' ')}
-          </time>
-          <button className="outline" onClick={() => exportLog(trace)}
-            aria-label="导出日志" title="导出当前请求的脱敏日志">
-            <Download size={15} />
-            <span>导出日志</span>
-          </button>
-        </div>
-      )}
     </div>
   </div>
   return (

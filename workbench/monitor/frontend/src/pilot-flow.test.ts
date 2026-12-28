@@ -161,6 +161,23 @@ test('开发 Agent 的异常保持原结果，直连和开发 Agent 记录不能
   assert.ok(direct.pilot?.events.every(event => !event.event.startsWith('pilot.developer.')))
 })
 
+test('请求详情标题保留请求信息，不显示开始时间或导出日志', async t => {
+  const title = '检查监测台标题'
+  t.mock.method(globalThis, 'fetch', async (path: string) =>
+    Response.json(path === '/api/tasks' ? [] : { [id]: title }))
+  const { page, pushEvents } = await mountMonitor(t, id)
+  await pushEvents([{ ...start, entry: 'chat' }, dispatched, ready, reviewed, finishCall])
+
+  const heading = page.all('div').find(item => item.attributes.get('class') === 'dock-request-heading')
+  assert.ok(heading)
+  assert.equal(heading.one('h1').textContent, title)
+  assert.match(heading.textContent, /规划已复核.*Codex 对话/)
+  const buttons = heading.all('button')
+  assert.equal(buttons.find(item => item.attributes.get('aria-label') === '复制请求 ID')?.attributes.get('title'), id)
+  assert.equal(heading.all('time').length, 0)
+  assert.ok(buttons.every(item => item.attributes.get('aria-label') !== '导出日志' && item.textContent !== '导出日志'))
+})
+
 test('开发 Agent 在原请求内显示接手和待验收，回传与交付继续使用右栏详情', async t => {
   t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
   const { page, pushEvents, fire } = await mountMonitor(t, id)
