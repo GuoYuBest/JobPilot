@@ -20,11 +20,13 @@ from workbench.agents.pilot_tester import (
     pilot_tester_role_args,
 )
 from workbench.logger import shutdown_llm_logging
+from workbench.workflow import pilot_developer
 from workbench.workflow.entry import (
     PilotDeveloperRun,
     PilotDevelopmentHandoff,
     PilotTesterRun,
     claim_pilot_developer,
+    claim_pilot_repair,
     claim_pilot_tester,
     find_pilot_developer_run,
     find_pilot_tester_run,
@@ -32,6 +34,7 @@ from workbench.workflow.entry import (
     record_pilot_developer_stage,
     record_pilot_tester_stage,
     review_pilot_manager,
+    review_pilot_test_failure,
     verify_pilot_developer_launch,
 )
 from workbench.workflow.intent.task_state import WorkspaceBusyError
@@ -40,6 +43,7 @@ from workbench.workflow.pilot_submissions import (
     record_pilot_planning_status,
     reserve_pilot_submission,
 )
+from workbench.workflow.pilot_test_checks import PilotApprovedCheck, open_pilot_test_checks
 from workbench.workflow.task_store import TaskConflictError, lock_task_store
 from workbench.workflow.workspace_write import release_stopped_workspace, workspace_write
 
@@ -131,6 +135,7 @@ def _claim(
     authorized: bool = True,
     role_available: bool = True,
     manager_report: str = _MANAGER,
+    handoff: PilotDevelopmentHandoff | None = None,
 ) -> PilotDeveloperRun:
     return claim_pilot_developer(
         decision=decision,
@@ -138,7 +143,7 @@ def _claim(
         authorized=authorized,
         role_available=role_available,
         allowed_paths=(_PATH,),
-        handoff=_handoff(),
+        handoff=_handoff() if handoff is None else handoff,
     )
 
 
@@ -691,6 +696,136 @@ def test_developer_launch_and_started_reject_drift_after_claim(
         writer = db.execute("SELECT request_id FROM workspace_writers").fetchone()
     assert stage == ("claimed",)
     assert writer == (_OTHER if drift == "lease" else run.task_id,)
+
+
+@pytest.mark.parametrize("drift", ("entry_missing", "caller_directory", "caller_link"))
+def test_first_developer_rechecks_entry_and_caller_outside_write_scope(
+    developer_project: Path, drift: str
+) -> None:
+    _commit_file(developer_project, "entry.py", "entry")
+    head = _commit_file(developer_project, "caller.py", "caller")
+    handoff = _handoff().model_copy(
+        update={"entry_paths": ("entry.py",), "caller_paths": ("caller.py",)}
+    )
+    run = _claim(_approve(), handoff=handoff)
+    assert verify_pilot_developer_launch(run=run, authorized=True) == (_PATH,)
+
+    target = developer_project / ("entry.py" if drift == "entry_missing" else "caller.py")
+    target.unlink()
+    if drift == "caller_directory":
+        target.mkdir()
+    elif drift == "caller_link":
+        external_reference = developer_project.parent / "link-target.py"
+        external_reference.write_text("replacement", encoding="utf-8")
+        os.link(external_reference, target)
+
+    assert _current_commit() == head
+    with pytest.raises(ValueError, match="实际入口或调用方"):
+        verify_pilot_developer_launch(run=run, authorized=True)
+    with pytest.raises(ValueError, match="实际入口或调用方"):
+        record_pilot_developer_stage(run=run, status="started")
+    with lock_task_store() as db:
+        assert db.execute("SELECT state FROM pilot_developer_runs").fetchone() == ("claimed",)
+        assert db.execute("SELECT request_id FROM workspace_writers").fetchone() == (run.task_id,)
+        assert db.execute(
+            "SELECT call_id, entry_paths, caller_paths FROM pilot_developer_handoffs"
+        ).fetchone() == (run.call_id, '["entry.py"]', '["caller.py"]')
+
+    if drift == "caller_directory":
+        target.rmdir()
+    elif drift == "caller_link":
+        target.unlink()
+    target.write_text("restored", encoding="utf-8")
+    record_pilot_developer_stage(run=run, status="started")
+
+
+def test_older_developer_claim_can_start_without_handoff_table(developer_project: Path) -> None:
+    _commit_file(developer_project, "entry.py", "entry")
+    handoff = _handoff().model_copy(update={"entry_paths": ("entry.py",)})
+    run = _claim(_approve(), handoff=handoff)
+    with lock_task_store() as db:
+        db.execute("DROP TABLE pilot_developer_handoffs")
+    (developer_project / "entry.py").unlink()
+    assert verify_pilot_developer_launch(run=run, authorized=True) == (_PATH,)
+    record_pilot_developer_stage(run=run, status="started")
+
+
+def test_repair_can_start_after_original_entry_removed_within_scope(
+    developer_project: Path,
+) -> None:
+    (developer_project / ".git/info/exclude").write_text("/output/temp/*\n", encoding="utf-8")
+    first = _claim(_approve())
+    record_pilot_developer_stage(run=first, status="started")
+    (developer_project / _PATH).unlink()
+    _status(first, "ready")
+    test = _claim_test(first)
+    approved = (
+        PilotApprovedCheck(_CHECKS[0], "frontend_tests"),
+        PilotApprovedCheck(_CHECKS[1], "frontend_types"),
+    )
+    with open_pilot_test_checks(test, approved):
+        pass
+    record_pilot_tester_stage(run=test, status="started")
+    failed = _checks(outcome="failed")
+    record_pilot_tester_stage(
+        run=test,
+        status="failed",
+        report=_test_report(
+            test, status="failed", results=[result.model_dump() for result in failed]
+        ),
+        execution_stopped=True,
+        report_origin_verified=True,
+        verified_results=failed,
+    )
+    decision = PilotDecision(task_id=first.task_id, action="repair", reason="模拟受控返修")
+    with patch("workbench.workflow.entry._invoke_pilot", return_value=decision):
+        review_pilot_test_failure(
+            test_run=test, diagnosis="模拟入口缺失缺陷", execution_stopped=True, authorized=True
+        )
+    repair = claim_pilot_repair(
+        test_run=test, decision=decision, authorized=True, role_available=True
+    )
+
+    assert repair.call_id != first.call_id
+    assert verify_pilot_developer_launch(run=repair, authorized=True) == (_PATH,)
+    record_pilot_developer_stage(run=repair, status="started")
+    with lock_task_store() as db:
+        assert db.execute("SELECT call_id FROM pilot_developer_handoffs").fetchone() == (
+            first.call_id,
+        )
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_initial_gate_rejects_reference_lost_before_reservation(
+    developer_project: Path, monkeypatch: pytest.MonkeyPatch, direct: bool
+) -> None:
+    _commit_file(developer_project, "caller.py", "caller")
+    handoff = _handoff().model_copy(update={"caller_paths": ("caller.py",)})
+    decision = _approve()
+    verify_head = pilot_developer._verify_handoff_head
+
+    def lose_caller(baseline: str) -> None:
+        verify_head(baseline)
+        (developer_project / "caller.py").unlink()
+
+    with monkeypatch.context() as timing:
+        timing.setattr(pilot_developer, "_verify_handoff_head", lose_caller)
+        with pytest.raises(ValueError, match="实际入口或调用方"):
+            if direct:
+                _direct(decision, handoff)
+            else:
+                _claim(decision, handoff=handoff)
+    assert find_pilot_developer_run(task_id=_TASK_ID) is None
+    with lock_task_store() as db:
+        assert db.execute("SELECT state FROM pilot_developer_runs").fetchone() == ("approved",)
+        assert (
+            db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name='pilot_developer_handoffs'"
+            ).fetchone()
+            is None
+        )
+    with workspace_write(developer_project, _OTHER):
+        pass
 
 
 def test_developer_cannot_claim_after_original_direct_route(developer_project: Path) -> None:

@@ -24,6 +24,7 @@ from test_pilot_developer import developer_project as developer_project
 from test_pilot_repair import _REPAIR, _STOP
 
 from workbench.agents.pilot_tester import PilotTestResult
+from workbench.tools.check_tools import DEFAULT_PYTHON_CHECK_TIMEOUT_SECONDS
 from workbench.workflow import entry, pilot_workflow
 from workbench.workflow import pilot_quality_bridge as bridge
 from workbench.workflow import pilot_test_checks as checks
@@ -282,7 +283,13 @@ def test_pilot_dispatches_review_after_durable_test_and_never_redelivers(
         assert _SCOPE in message and "fixed" in message
         persisted = entry.find_pilot_tester_run(task_id=task_id)
         assert persisted is not None and persisted.state == "passed"
-        assert persisted.results == (PilotTestResult(check_id="fixed", outcome="passed"),)
+        assert persisted.results == (
+            PilotTestResult(
+                check_id="fixed",
+                outcome="passed",
+                timeout_seconds=DEFAULT_PYTHON_CHECK_TIMEOUT_SECONDS,
+            ),
+        )
         assert persisted.run.call_id == run.test_call_id
         assert persisted.run.developer_call_id == run.developer_call_id == ready.call_id
         assert persisted.run.candidate_tree == run.candidate_tree
@@ -567,14 +574,15 @@ def test_pilot_workflow_repairs_review_defect_via_single_line_cli(
     repair_runs: list[PilotDeveloperRun] = []
     summary = "首页缺失导航链接，进入示例页面后无法返回"
     repair_evidence: list[dict[str, str]] = []
-    check_outcomes = iter(
+    outcomes: tuple[checks.Outcome, ...] = (
         ("passed", "failed", "passed", "passed") if scenario == "mixed_budget" else ("passed",) * 2
     )
+    check_outcomes = iter(outcomes)
 
-    def execute(project: Path, check: checks.PilotApprovedCheck) -> str:
+    def execute(project: Path, check: checks.PilotApprovedCheck) -> PilotTestResult:
         assert project == developer_project
         assert check.targets == (_TARGET,) and check.check_id == "fixed"
-        return next(check_outcomes)
+        return PilotTestResult(check_id=check.check_id, outcome=next(check_outcomes))
 
     def test_or_repair(
         task_id: str,

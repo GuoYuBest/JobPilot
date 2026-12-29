@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -40,7 +41,7 @@ from workbench.models.swe_driver import PILOT_PERMISSION_PROFILE, _pilot_mcp_ove
 from workbench.monitor.backend.json_body import parse_unique_json
 
 from . import pilot_developer as developer
-from .confirm_delivery import _git_commit
+from .confirm_delivery import _git_commit, _resolve_git
 from .pilot_repair import find_pilot_repair_history
 from .pilot_review import PilotReviewRun, find_pilot_review, verify_pilot_review_candidate
 from .pilot_submissions import (
@@ -88,9 +89,13 @@ _NON_TOOLS = {"userMessage", "agentMessage", "reasoning", "plan", "contextCompac
 _NATIVE_READING_TYPES = {"imageView", "imageGeneration", "sleep"}
 _TOKEN_FIELDS = ("inputTokens", "cachedInputTokens", "outputTokens", "totalTokens")
 _MAX_REPORT = 16_384
-_MAX_RECOVERY_BYTES = 16_384
+_SMALL_REVIEW_BYTES = 16 * 1024
+_MAX_REVIEW_BYTES = 192 * 1024
 _MAX_SEGMENT_BYTES = 2560
 _MAX_REVIEW_SEGMENTS = 16
+_MAX_LARGE_SEGMENT_BYTES = 8192
+_MAX_LARGE_REVIEW_SEGMENTS = 32
+_MAX_REVIEW_OUTPUT_TOKENS = 100_000
 _REVIEW_SEGMENT_SCRIPT = (
     "import subprocess, sys; "
     "patch = subprocess.run(sys.argv[3:], stdout=subprocess.PIPE, check=True).stdout; "
@@ -266,13 +271,13 @@ class PilotReviewEvidence:
     @property
     def output_token_budget(self) -> int:
         # UTF-8 字节数给出保守的补丁 token 上界，另留工具包装余量。
-        return len(self.patch.encode("utf-8")) + 1024
+        return min(_MAX_REVIEW_OUTPUT_TOKENS, len(self.patch.encode("utf-8")) + 1024)
 
 
 def _complete_review_patch(baseline: str, tree: str) -> str | None:
     try:
         result = _git_commit("diff", "--no-ext-diff", "--no-textconv", baseline, tree, root=_ROOT)
-        if result.returncode or result.stderr or not 0 < len(result.stdout) <= _MAX_RECOVERY_BYTES:
+        if result.returncode or result.stderr or not 0 < len(result.stdout) <= _MAX_REVIEW_BYTES:
             return None
         patch = result.stdout.decode("utf-8")
     except (OSError, UnicodeError, subprocess.SubprocessError):
@@ -280,8 +285,34 @@ def _complete_review_patch(baseline: str, tree: str) -> str | None:
     return patch if patch.startswith("diff --git ") else None
 
 
-def _review_segments(command: str, patch: str) -> dict[str, str] | None:
+def _immutable_review_diff(baseline: str, tree: str) -> str:
+    executable = _resolve_git(_ROOT).as_posix()
+    if os.name == "nt":
+        executable = "& '" + executable.replace("'", "''") + "'"
+    else:
+        executable = shlex.quote(executable)
+    return (
+        f"{executable} --no-pager --no-replace-objects diff --no-ext-diff --no-textconv "
+        f"{baseline} {tree}"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _ReviewSegments:
+    command_template: str
+    byte_ranges: tuple[tuple[int, int], ...]
+    commands: dict[str, str] = dataclass_field(repr=False)
+
+
+def _review_segments(command: str, patch: str) -> _ReviewSegments | None:
     """在 Windows 宿主预先固定每条分段读取命令和应返回的完整内容。"""
+    patch_bytes = len(patch.encode("utf-8"))
+    if not 0 < patch_bytes <= _MAX_REVIEW_BYTES:
+        return None
+    if patch_bytes > _SMALL_REVIEW_BYTES:
+        max_segment_bytes, max_segments = _MAX_LARGE_SEGMENT_BYTES, _MAX_LARGE_REVIEW_SEGMENTS
+    else:
+        max_segment_bytes, max_segments = _MAX_SEGMENT_BYTES, _MAX_REVIEW_SEGMENTS
     normalized = patch.replace("\r\n", "\n")
     if not normalized.endswith("\n") or any(char in normalized for char in "\r\0\x1b"):
         return None
@@ -290,26 +321,33 @@ def _review_segments(command: str, patch: str) -> dict[str, str] | None:
     size = 0
     for line in normalized[:-1].split("\n"):
         line_size = len(line.encode("utf-8")) + 1
-        if line_size > _MAX_SEGMENT_BYTES:
+        if line_size > max_segment_bytes:
             return None
-        if size + line_size > _MAX_SEGMENT_BYTES:
+        if size + line_size > max_segment_bytes:
             bounds.append(offset)
             size = 0
         size += line_size
         offset += line_size
     bounds.append(offset)
-    if len(bounds) - 1 > _MAX_REVIEW_SEGMENTS:
+    if len(bounds) - 1 > max_segments:
         return None
     data = normalized.encode("utf-8")
     # 使用宿主解释器且禁用候选导入。真实只读沙箱支持 Python 的重定向，
     # PowerShell 直接捕获 Git 进程的输出则会被管道权限拦截。
     python = Path(sys.executable).resolve().as_posix().replace("'", "''")
-    return {
-        f"& '{python}' -I -S -c '{_REVIEW_SEGMENT_SCRIPT}' {start} {end} {command}": (
-            data[start:end].decode("utf-8")
-        )
-        for start, end in zip(bounds[:-1], bounds[1:], strict=True)
-    }
+    git_arguments = command.removeprefix("& ")
+    template = f"& '{python}' -I -S -c '{_REVIEW_SEGMENT_SCRIPT}' __START__ __END__ {git_arguments}"
+    byte_ranges = tuple(zip(bounds[:-1], bounds[1:], strict=True))
+    return _ReviewSegments(
+        template,
+        byte_ranges,
+        {
+            template.replace(" __START__ __END__ ", f" {start} {end} ", 1): data[start:end].decode(
+                "utf-8"
+            )
+            for start, end in byte_ranges
+        },
+    )
 
 
 def preflight_pilot_tester() -> bool:
@@ -519,6 +557,7 @@ class _Session:
         review_command: str | None = None,
         review_patch: str | None = None,
         recovery_segments: dict[str, str] | None = None,
+        allow_review_prefix: bool = False,
         expected_model: str | None = None,
         expected_effort: str | None = None,
     ) -> None:
@@ -538,12 +577,12 @@ class _Session:
         self.expected_role_file: Path | None = None
         self.expected_parent_model: str | None = None
         self.review_command = review_command
-        self.review_diff_read = False
         self.review_patch = review_patch
         self.review_output_incomplete = False
         self.review_output_complete = False
         self.recovery_segments = recovery_segments or {}
         self.recovery_segments_seen: set[str] = set()
+        self.allow_review_prefix = allow_review_prefix
         self.lines = EventLines(self.receive)
         self.send(
             "initialize",
@@ -733,20 +772,30 @@ class _Session:
             raise PilotNativeRunError("原生子角色计量早于轮次启动")
 
     def observe_review_output(self, item: _Object) -> None:
-        if not self.bound or not self.review_command:
+        if not self.bound or not self.review_command or self.review_patch is None:
             return
         observed = _review_command_output(item)
         if observed is None:
             return
         command, output = observed
-        if command == self.review_command and "diff --git " in output:
-            self.review_diff_read = True
-            if self.review_patch is not None:
-                expected = self.review_patch.replace("\r\n", "\n")
-                self.review_output_complete |= output == expected
-                self.review_output_incomplete |= output != expected and expected.startswith(output)
-        elif self.review_output_complete and self.recovery_segments.get(command) == output:
+        if command == self.review_command:
+            expected = self.review_patch.replace("\r\n", "\n")
+            self.review_output_complete |= output == expected
+            self.review_output_incomplete |= (
+                output != expected
+                and output.startswith("diff --git ")
+                and expected.startswith(output)
+            )
+        elif self.has_review_aggregate and self.recovery_segments.get(command) == output:
             self.recovery_segments_seen.add(command)
+
+    @property
+    def has_review_aggregate(self) -> bool:
+        return self.review_output_complete or (
+            self.allow_review_prefix
+            and bool(self.recovery_segments)
+            and self.review_output_incomplete
+        )
 
     def observe_root(self, method: str, params: _Object) -> None:
         if method in ("turn/started", "turn/completed"):
@@ -816,14 +865,8 @@ class _Session:
         else:
             raise PilotNativeRunError("未获得匹配子角色的实际最终回执")
         if self.review_command and (
-            not self.review_diff_read
-            or self.review_output_incomplete
-            and not self.review_output_complete
-            or self.recovery_segments
-            and not (
-                self.review_output_complete
-                and self.recovery_segments_seen == self.recovery_segments.keys()
-            )
+            not self.has_review_aggregate
+            or self.recovery_segments_seen != self.recovery_segments.keys()
         ):
             try:
                 blocked = _obj(parse_unique_json(report)).get("status") == "blocked"
@@ -934,10 +977,7 @@ def _approved_context(
             return run.model_dump() | {
                 "baseline_commit": baseline,
                 "changed_paths": reviewed_paths,
-                "immutable_diff_command": (
-                    "git --no-pager --no-replace-objects diff --no-ext-diff --no-textconv "
-                    f"{baseline} {run.candidate_tree}"
-                ),
+                "immutable_diff_command": _immutable_review_diff(baseline, run.candidate_tree),
             }
     raise PermissionError("缺少本轮同号的原生角色派发或认领凭据")
 
@@ -1013,12 +1053,20 @@ def run_pilot_native_role(
         )
         patch = None
         segments = None
+        is_large_review = False
         recovery_note = ""
-        if isinstance(run, PilotReviewRun) and (
-            on_truncated_review is not None or review_recovery is not None
-        ):
+        if isinstance(run, PilotReviewRun):
             patch = _complete_review_patch(context["baseline_commit"], run.candidate_tree)
-            if patch is not None and os.name == "nt":
+            is_large_review = patch is not None and len(patch.encode("utf-8")) > _SMALL_REVIEW_BYTES
+            if (
+                patch is not None
+                and os.name == "nt"
+                and (
+                    is_large_review
+                    or on_truncated_review is not None
+                    or review_recovery is not None
+                )
+            ):
                 segments = _review_segments(context["immutable_diff_command"], patch)
             if review_recovery is not None:
                 claim = find_pilot_review(run.task_id, call_id=run.call_id)
@@ -1033,7 +1081,28 @@ def run_pilot_native_role(
                     or run.call_id == review_recovery.run.call_id
                 ):
                     raise PilotNativeRunError("续审完整取证与原候选不一致")
-                context["recovery_read_commands"] = list(segments)
+            if patch is None or (is_large_review and segments is None):
+                patch = None
+                context["review_evidence_unavailable"] = True
+            elif is_large_review and segments is not None:
+                context["review_diff_segments"] = {
+                    "command_template": segments.command_template,
+                    "byte_ranges": segments.byte_ranges,
+                }
+                recovery_note = (
+                    "\n大型候选的只读取证。先原样单独运行 immutable_diff_command。"
+                    "固定命令须成功。若只显示前段，继续按下述固定分段补齐完整证据。"
+                    "依次将 review_diff_segments.command_template 中的 __START__ __END__ "
+                    "替换为 byte_ranges 的一对十进制字节边界，以单个空格分隔，其余字符保持原样。"
+                    "逐条单独执行全部分段。"
+                    "工具支持时每条使用 max_output_tokens=12000 和 login=false。"
+                    "同一轮已完整读到的分段无需重读，只补齐仍缺失或截断的分段。"
+                    "新角色须重新从 Git 覆盖全部分段，不沿用其他角色读过的序号。"
+                    "这些命令只读相同 Git 树的固定字节区间，不运行候选代码。"
+                    "任一分段无法完整读取时按实际原因返回 blocked。"
+                )
+            elif review_recovery is not None and segments is not None:
+                context["recovery_read_commands"] = list(segments.commands)
                 recovery_note = (
                     "\n同候选续审的只读取证顺序。先原样单独运行 immutable_diff_command。"
                     "随后逐条单独执行 recovery_read_commands 中的所有宿主固定分段读取命令。"
@@ -1074,7 +1143,12 @@ def run_pilot_native_role(
             started,
             review_command=context.get("immutable_diff_command"),
             review_patch=patch,
-            recovery_segments=segments if review_recovery is not None else None,
+            recovery_segments=(
+                segments.commands
+                if segments is not None and (is_large_review or review_recovery is not None)
+                else None
+            ),
+            allow_review_prefix=is_large_review,
             expected_model=role_settings.model
             if configured and role_settings is not None
             else None,
@@ -1184,6 +1258,10 @@ def run_pilot_native_role(
                 and patch is not None
                 and segments is not None
                 and (session.review_output_incomplete or session.review_output_complete)
+                and (
+                    not is_large_review
+                    or session.recovery_segments_seen != segments.commands.keys()
+                )
             ):
                 returned = _obj(parse_unique_json(report))
                 if (

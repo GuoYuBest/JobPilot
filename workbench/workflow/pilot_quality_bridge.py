@@ -17,11 +17,16 @@ from .pilot_native_run import (
     require_unconfigured_native_launch,
     run_pilot_native_role,
 )
-from .pilot_quality import PilotDefect, pilot_quality_repair_paths, run_pilot_quality_loop
+from .pilot_quality import (
+    PilotDefect,
+    PilotQualityResult,
+    pilot_quality_repair_paths,
+    run_pilot_quality_loop,
+)
 from .pilot_review import PilotAuditDefect, PilotReviewRetry
 from .pilot_submissions import require_pilot_host
 from .pilot_test_checks import PilotApprovedCheck
-from .pilot_tester import PilotTesterRun, PilotTesterSnapshot
+from .pilot_tester import PilotTesterRun, PilotTesterSnapshot, PilotTestRetry
 from .pilot_workflow import run_pilot_workflow
 
 _MAX_LINE = 32_768
@@ -35,6 +40,7 @@ class _Start(BaseModel):
     authorized: Literal[True]
     tester_available: Literal[True]
     developer_available: Literal[True]
+    test_retry: PilotTestRetry | None = None
 
 
 class _WorkflowStart(_Start):
@@ -173,6 +179,12 @@ def _run_native_repair(
         raise UnconfirmedResultError("原生返修调用结果待核实") from None
 
 
+def _test_evidence(result: PilotQualityResult) -> dict[str, object]:
+    if result.status not in ("blocked", "preflight_blocked") or result.test_results is None:
+        return {}
+    return {"test_results": [item.model_dump(exclude_none=True) for item in result.test_results]}
+
+
 def serve_pilot_quality(
     source: TextIO, target: TextIO, *, native_tester: bool = False, pilot_workflow: bool = False
 ) -> None:
@@ -191,6 +203,7 @@ def serve_pilot_quality(
             developer_available=workflow_request.developer_available,
             review_scope=workflow_request.review_scope,
             review_retry=workflow_request.review_retry,
+            test_retry=workflow_request.test_retry,
             run_tester=_run_native_tester,
             run_repair=_run_native_repair,
             run_audit_repair=_run_native_repair,
@@ -203,6 +216,7 @@ def serve_pilot_quality(
             developer_run=quality.developer_run.model_dump(),
             test_run=quality.test_run.model_dump() if quality.test_run else None,
             review=workflow.review.model_dump(exclude={"defect"}) if workflow.review else None,
+            **_test_evidence(quality),
         )
         return
     request = _Start.model_validate_json(start)
@@ -219,12 +233,14 @@ def serve_pilot_quality(
         run_repair=host.repair,
         diagnose_failure=host.diagnose,
         sandbox_mailbox=native_tester,
+        test_retry=request.test_retry,
     )
     host.emit(
         "finished",
         status=result.status,
         developer_run=result.developer_run.model_dump(),
         test_run=result.test_run.model_dump() if result.test_run else None,
+        **_test_evidence(result),
     )
 
 

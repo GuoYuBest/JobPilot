@@ -45,6 +45,7 @@ from .pilot_review import (
 )
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
 from .pilot_test_checks import PilotApprovedCheck, verify_pilot_check_plan
+from .pilot_tester import PilotTestRetry
 from .task_store import TaskConflictError, read_task_store
 
 type _AuditRepair = Callable[[PilotDeveloperRun, PilotAuditDefect, _OnStarted], str]
@@ -239,6 +240,7 @@ def run_pilot_workflow(
     diagnose_failure: _Diagnose,
     preflight_tester: Callable[[], bool] | None = None,
     review_retry: PilotReviewRetry | None = None,
+    test_retry: PilotTestRetry | None = None,
 ) -> PilotWorkflowResult:
     """从可信宿主签收的开发回执推进验收，审查缺陷进入同号返修。"""
     require_pilot_host()
@@ -249,6 +251,10 @@ def run_pilot_workflow(
     if not isinstance(developer_run, PilotDeveloperRun) or not callable(run_audit_repair):
         raise ValueError("须提供原开发调用及可信审查返修执行器")
     current, state = _current_workflow_run(developer_run)
+    if test_retry is not None and (
+        not isinstance(test_retry, PilotTestRetry) or review_retry is not None or state != "ready"
+    ):
+        raise TaskConflictError("续测须对应待验收的原开发调用，且不能同时续审")
     if review_retry is not None and (
         not isinstance(review_retry, PilotReviewRetry) or state != "ready"
     ):
@@ -265,12 +271,14 @@ def run_pilot_workflow(
     preflight = preflight_pilot_tester if preflight_tester is None else preflight_tester
 
     def quality(run: PilotDeveloperRun) -> PilotQualityResult:
+        nonlocal test_retry
         if review_retry is not None:
             tested = entry.find_pilot_tester_run(task_id=run.task_id)
             if tested is None or tested.state != "passed":
                 raise TaskConflictError("续审须对应已通过的原独测，不重新派发独测")
             verify_pilot_check_plan(tested.run, checks)
             return PilotQualityResult("passed_waiting_review", run, tested.run)
+        retry, test_retry = test_retry, None
         result = run_pilot_quality_loop(
             developer_run=run,
             checks=checks,
@@ -282,6 +290,7 @@ def run_pilot_workflow(
             diagnose_failure=diagnose_failure,
             preflight_tester=preflight,
             sandbox_mailbox=True,
+            test_retry=retry,
         )
         if result.status == "preflight_blocked":
             log_pilot_stage("pilot.workflow.preflight.blocked", request_id=run.task_id)

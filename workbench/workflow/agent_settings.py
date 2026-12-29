@@ -108,15 +108,28 @@ def save_agent_settings(
     return updated
 
 
-def freeze_task_agent_settings(db: sqlite3.Connection, task_id: str) -> None:
-    """由首次提交事务调用。重复提交和历史任务不重新冻结。"""
-    snapshot = _current(db)
+def verify_agent_settings(snapshot: TaskAgentSettings) -> None:
+    """首次登记前核实保存的显式配置，调用方不能持有任务库写锁。"""
+    from workbench.models.codex_catalog import require_agent_effort
+
     maximum = REASONING_EFFORTS.index(get_development_settings().reasoning.maximum)
-    if any(
-        settings.effort is not None and REASONING_EFFORTS.index(settings.effort) > maximum
-        for settings in snapshot.roles.values()
-    ):
-        raise TaskConflictError("保存的推理档位超过当前上限，请重新设置或恢复默认。")
+    for role, settings in snapshot.roles.items():
+        if settings.effort is None or settings.model is None:
+            continue
+        if REASONING_EFFORTS.index(settings.effort) > maximum:
+            raise TaskConflictError(f"{role} 保存的推理档位超过当前上限，请重新设置或恢复默认。")
+        try:
+            require_agent_effort(role, settings.model, settings.effort)
+        except ValueError as error:
+            raise ValueError(f"{role} 推理设置不可用。{error}。请重新设置或恢复默认。") from None
+
+
+def freeze_task_agent_settings(
+    db: sqlite3.Connection, task_id: str, *, verified_snapshot: TaskAgentSettings
+) -> None:
+    """在首次登记事务内比较全量设置，仅冻结已在锁外核实的版本。"""
+    if _current(db) != verified_snapshot:
+        raise TaskConflictError("角色配置在提交期间已变化，请检查后使用原提交编号再试。")
     db.execute(
         """CREATE TABLE IF NOT EXISTS pilot_agent_settings (
             task_id TEXT PRIMARY KEY NOT NULL REFERENCES pilot_submissions(task_id),
@@ -125,7 +138,7 @@ def freeze_task_agent_settings(db: sqlite3.Connection, task_id: str) -> None:
     )
     db.execute(
         "INSERT INTO pilot_agent_settings VALUES (?, ?)",
-        (task_id, snapshot.model_dump_json()),
+        (task_id, verified_snapshot.model_dump_json()),
     )
 
 

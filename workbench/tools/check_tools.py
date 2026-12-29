@@ -29,6 +29,7 @@ from .tool_scope import (
 from .type_cache import cache_options
 
 _MAX_OUTPUT = 512 * 1024
+DEFAULT_PYTHON_CHECK_TIMEOUT_SECONDS = 90
 _TEST = re.compile(r"tests/(?:[a-zA-Z_]\w*/)*test_\w+\.py(?:::[a-zA-Z_]\w*){0,2}", re.ASCII)
 _SUMMARY = re.compile(r"\b\d+ (?:passed|failed|skipped|xfailed|xpassed|errors?|deselected)\b")
 _LOCATION = re.compile(r"^([\w./\\-]+\.py:\d+(?::\d+)?): (.+)$")
@@ -42,6 +43,10 @@ _DIFF_MAX_CHARS = 64_000
 _DIFF_DIGEST = re.compile(r"[0-9a-f]{64}")
 _DIFF_PAGE_HEADER = re.compile(r"\[git_diff_page ([0-9a-f]{64}) (\d{1,5}) (\d{1,5}) (\d{1,5})\]")
 _DIFF_HUNK = re.compile(r"(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+
+
+class CheckStreamError(ToolError):
+    """检查已启动，但读取结果流时中断。"""
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -97,7 +102,9 @@ def _execute(
                 assert child.stdout is not None
                 os.set_blocking(child.stdout.fileno(), False)
                 deadline = monotonic() + (
-                    timeout_seconds if timeout_seconds is not None else (15 if git else 90)
+                    timeout_seconds
+                    if timeout_seconds is not None
+                    else (15 if git else DEFAULT_PYTHON_CHECK_TIMEOUT_SECONDS)
                 )
                 output = bytearray()
                 while True:
@@ -113,6 +120,8 @@ def _execute(
                         return code, output.decode("utf-8", errors="replace")
                     else:
                         sleep(0.01)
+            except OSError as exc:
+                raise CheckStreamError("unavailable") from exc
             finally:
                 if child.poll() is None:
                     child.kill()
@@ -313,6 +322,19 @@ def check_diff(root: Path, path: str = "") -> str:
     return _diff(root, path, check=True)
 
 
+_python_check_timeout: ContextVar[int | None] = ContextVar("python_check_timeout", default=None)
+
+
+@contextmanager
+def use_host_python_check_timeout(timeout_seconds: int | None) -> Iterator[None]:
+    """仅用于已核验检查信箱，普通角色工具仍使用原有入参和默认预算。"""
+    token = _python_check_timeout.set(timeout_seconds)
+    try:
+        yield
+    finally:
+        _python_check_timeout.reset(token)
+
+
 def _python(root: Path, *args: str) -> tuple[int, str]:
     bindir = root / ".venv" / ("Scripts" if os.name == "nt" else "bin")
     python = bindir / ("python.exe" if os.name == "nt" else "python")
@@ -322,7 +344,11 @@ def _python(root: Path, *args: str) -> tuple[int, str]:
         or (os.name == "nt" and python.resolve() != python)
     ):
         raise ToolError("unavailable")
-    return _execute(root, [str(python), "-I", "-B", "-X", "utf8", "-m", *args], git=False)
+    command = [str(python), "-I", "-B", "-X", "utf8", "-m", *args]
+    timeout_seconds = _python_check_timeout.get()
+    if timeout_seconds is not None:
+        return _execute(root, command, git=False, timeout_seconds=timeout_seconds)
+    return _execute(root, command, git=False)
 
 
 def is_test_target(path: str) -> bool:
@@ -707,7 +733,13 @@ def _check_source(root: Path, path: str | list[str], *args: str) -> str:
 def run_lint(root: Path, path: str | list[str]) -> str:
     """一次对指定文件执行只检查的 Ruff 命令。"""
     return _check_source(
-        root, path, "ruff", "check", "--no-cache", "--no-fix", "--output-format=concise"
+        root,
+        path,
+        "ruff",
+        "check",
+        "--no-cache",
+        "--no-fix",
+        "--output-format=concise",
     )
 
 

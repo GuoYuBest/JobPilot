@@ -188,14 +188,14 @@ def reserve_direct_route(
         # 旧宿主的事件兼容不登记认领或写入凭据。
         return
     require_pilot_write_access(get_development_settings())
-    baseline, paths = _verify_handoff(decision, manager, handoff)
+    handoff = _verify_handoff(decision, manager, handoff)
     assert manager is not None
     owner = get_pilot_owner()
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         if not has_recorded_submission(db, task_id, owner) or not _has_runs(db):
             raise TaskConflictError("无法核实本轮 Pilot 提交与规划复核")
-        _verify_handoff_head(baseline)
+        _verify_handoff_paths(handoff)
         has_writers = db.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_writers'"
         ).fetchone()
@@ -210,8 +210,8 @@ def reserve_direct_route(
             "UPDATE pilot_developer_runs SET state='direct', allowed_paths=?, baseline_commit=? "
             "WHERE task_id=? AND state='approved' AND decision_digest=? AND manager_digest=?",
             (
-                _PATHS.dump_json(paths).decode(),
-                baseline,
+                _PATHS.dump_json(handoff.allowed_paths).decode(),
+                handoff.baseline_commit,
                 task_id,
                 _digest(decision),
                 _digest(manager),
@@ -270,7 +270,7 @@ def _verify_handoff(
     decision: PilotDecision,
     manager: PilotManagerReport | None,
     handoff: PilotDevelopmentHandoff | None,
-) -> tuple[str, tuple[str, ...]]:
+) -> PilotDevelopmentHandoff:
     if isinstance(handoff, PilotDevelopmentHandoff):
         handoff = PilotDevelopmentHandoff.model_validate(handoff)
     if (
@@ -282,13 +282,47 @@ def _verify_handoff(
         or handoff.acceptance != manager.acceptance
     ):
         raise ValueError("须提供本轮已复核的目标、范围和验收交接依据")
+    return handoff
+
+
+def _verify_handoff_references(entry_paths: tuple[str, ...], caller_paths: tuple[str, ...]) -> None:
+    if not entry_paths or not caller_paths:
+        raise ValueError("开发交接缺少实际入口或调用方")
+    message = "无法核实开发交接中的实际入口或调用方为现有普通文件"
+    try:
+        references = _checked_launch_paths(entry_paths) | _checked_launch_paths(caller_paths)
+        missing = any(not (_ROOT / path).is_file() for path in references)
+    except (OSError, ValueError):
+        raise ValueError(message) from None
+    if missing:
+        raise ValueError(message)
+
+
+def _verify_handoff_paths(handoff: PilotDevelopmentHandoff) -> None:
+    _verify_handoff_head(handoff.baseline_commit)
     _checked_launch_paths(handoff.allowed_paths)
-    references = _checked_launch_paths(handoff.entry_paths) | _checked_launch_paths(
-        handoff.caller_paths
+    _verify_handoff_references(handoff.entry_paths, handoff.caller_paths)
+
+
+def _record_handoff_references(
+    db: sqlite3.Connection, run: PilotDeveloperRun, handoff: PilotDevelopmentHandoff
+) -> None:
+    # 同号返修会替换当前调用号，原交接仍只绑定首次调用。
+    db.execute("""CREATE TABLE IF NOT EXISTS pilot_developer_handoffs (
+        task_id TEXT PRIMARY KEY NOT NULL REFERENCES pilot_developer_runs(task_id),
+        call_id TEXT NOT NULL UNIQUE,
+        entry_paths TEXT NOT NULL,
+        caller_paths TEXT NOT NULL
+    ) STRICT""")
+    db.execute(
+        "INSERT INTO pilot_developer_handoffs VALUES (?, ?, ?, ?)",
+        (
+            run.task_id,
+            run.call_id,
+            _PATHS.dump_json(handoff.entry_paths).decode(),
+            _PATHS.dump_json(handoff.caller_paths).decode(),
+        ),
     )
-    if any(not (_ROOT / path).is_file() for path in references):
-        raise ValueError("无法核实开工交接中的实际入口或调用方")
-    return handoff.baseline_commit, handoff.allowed_paths
 
 
 def parse_pilot_developer_plan(report: str) -> PilotManagerReport:
@@ -352,8 +386,8 @@ def claim_pilot_developer(
     owner = get_pilot_owner()
     settings = get_development_settings()
     require_pilot_write_access(settings)
-    baseline, approved_paths = _verify_handoff(decision, manager, handoff)
-    if allowed_paths != approved_paths:
+    handoff = _verify_handoff(decision, manager, handoff)
+    if allowed_paths != handoff.allowed_paths:
         raise PermissionError("开发认领的文件与宿主核准范围不符")
     configure_llm_logging(settings.logging)
     run = PilotDeveloperRun(task_id=decision.task_id, call_id=uuid4().hex)
@@ -362,7 +396,7 @@ def claim_pilot_developer(
         db.execute("BEGIN IMMEDIATE")
         if not has_recorded_submission(db, run.task_id, owner) or not _has_runs(db):
             raise PermissionError("无法核实本轮工作台复核和任务归属")
-        _verify_handoff_head(baseline)
+        _verify_handoff_paths(handoff)
         updated = db.execute(
             "UPDATE pilot_developer_runs SET state='claimed', call_id=?, allowed_paths=?, "
             "baseline_commit=? WHERE task_id=? AND state='approved' "
@@ -370,7 +404,7 @@ def claim_pilot_developer(
             (
                 run.call_id,
                 _PATHS.dump_json(allowed_paths).decode(),
-                baseline,
+                handoff.baseline_commit,
                 run.task_id,
                 _digest(decision),
                 _digest(manager),
@@ -378,6 +412,7 @@ def claim_pilot_developer(
         )
         if updated.rowcount != 1:
             raise TaskConflictError("开发 Agent 缺少已核实的复核，或任务已接手")
+        _record_handoff_references(db, run, handoff)
         reserve_workspace_writer(db, scope, run.task_id)
         require_pilot_tester(db, run)
     log_pilot_stage("pilot.developer.claimed", request_id=run.task_id)
@@ -401,13 +436,13 @@ def find_pilot_developer_run(*, task_id: str) -> PilotDeveloperRun | None:
 
 
 def _require_developer_stage(
-    db: sqlite3.Connection | None,
+    db: sqlite3.Connection,
     run: PilotDeveloperRun,
     owner: str,
     scope: str,
     states: tuple[str, ...],
 ) -> tuple[str, str, str, str | None]:
-    if db is None or not has_recorded_submission(db, run.task_id, owner) or not _has_runs(db):
+    if not has_recorded_submission(db, run.task_id, owner) or not _has_runs(db):
         raise PermissionError("无法核实原开发 Agent 任务归属")
     row: tuple[str, str, str, str | None] | None = db.execute(
         "SELECT state, allowed_paths, baseline_commit, reported_paths "
@@ -424,11 +459,26 @@ def _require_developer_stage(
     return row
 
 
-def _verify_launch_paths(paths_json: str, baseline_commit: str) -> frozenset[str]:
+def _verify_launch_paths(
+    db: sqlite3.Connection, run: PilotDeveloperRun, paths_json: str, baseline_commit: str
+) -> frozenset[str]:
     _verify_handoff_head(baseline_commit)
     paths = _checked_launch_paths(_PATHS.validate_json(paths_json, strict=True))
     if not paths:
         raise TaskConflictError("无法核实开发 Agent 的核准路径")
+    if db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_developer_handoffs'"
+    ).fetchone():
+        handoff = db.execute(
+            "SELECT entry_paths, caller_paths FROM pilot_developer_handoffs "
+            "WHERE task_id=? AND call_id=?",
+            (run.task_id, run.call_id),
+        ).fetchone()
+        if handoff is not None:
+            _verify_handoff_references(
+                _PATHS.validate_json(handoff[0], strict=True),
+                _PATHS.validate_json(handoff[1], strict=True),
+            )
     return paths
 
 
@@ -441,8 +491,10 @@ def verify_pilot_developer_launch(*, run: PilotDeveloperRun, authorized: bool) -
     owner = get_pilot_owner()
     scope = workspace_scope(_ROOT)
     with read_task_store() as db:
+        if db is None:
+            raise PermissionError("无法核实原开发 Agent 任务归属")
         _, paths_json, baseline, _ = _require_developer_stage(db, run, owner, scope, ("claimed",))
-        return tuple(sorted(_verify_launch_paths(paths_json, baseline)))
+        return tuple(sorted(_verify_launch_paths(db, run, paths_json, baseline)))
 
 
 def _parse_report(
@@ -514,7 +566,7 @@ def record_pilot_developer_stage(
         if parsed is not None and stage != "started":
             raise TaskConflictError("开发 Agent 原调用尚未核实启动")
         allowed_paths = (
-            _verify_launch_paths(paths_json, baseline)
+            _verify_launch_paths(db, run, paths_json, baseline)
             if status == "started"
             else _checked_paths(_PATHS.validate_json(paths_json, strict=True))
         )

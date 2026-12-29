@@ -14,6 +14,7 @@ from test_pilot_developer import _ready_test_worktree, _test_report
 from test_pilot_developer import developer_project as developer_project
 
 from workbench.agents.pilot_tester import PilotTestResult
+from workbench.tools.check_tools import DEFAULT_PYTHON_CHECK_TIMEOUT_SECONDS
 from workbench.workflow import entry
 from workbench.workflow import pilot_quality_bridge as bridge
 from workbench.workflow import pilot_test_checks as checks
@@ -215,7 +216,9 @@ def test_native_tester_cli_signs_only_host_evidence_and_never_relaunches(
     if scenario == "passed":
         assert exit_code == 0
         assert json.loads(capture.out)["status"] == "passed_waiting_review"
-        assert snapshot.state == "passed" and snapshot.results == (passed,)
+        assert snapshot.state == "passed" and snapshot.results == (
+            passed.model_copy(update={"timeout_seconds": DEFAULT_PYTHON_CHECK_TIMEOUT_SECONDS}),
+        )
         assert executions == [[target]]
     else:
         assert snapshot.state == "started" and snapshot.results is None

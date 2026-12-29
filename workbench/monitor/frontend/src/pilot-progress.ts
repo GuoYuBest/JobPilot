@@ -74,6 +74,7 @@ const statuses: ReadonlyMap<string, readonly [StageKey, State, string]> = new Ma
   ['pilot.developer.failed', ['developer', 'failed', '开发 Agent 执行失败']],
   ['pilot.developer.interrupted', ['developer', 'failed', '开发 Agent 已中断']],
   ['pilot.tester.claimed', ['tester', 'unknown', '独测已认领，等待确认接手']],
+  ['pilot.tester.retry_claimed', ['tester', 'unknown', '同候选续测已认领，等待确认接手']],
   ['pilot.tester.started', ['tester', 'running', '正在独立测试']],
   ['pilot.tester.passed', ['tester', 'success', '独测已通过，待只读审查']],
   ['pilot.tester.failed', ['tester', 'failed', '独立测试失败']],
@@ -81,10 +82,11 @@ const statuses: ReadonlyMap<string, readonly [StageKey, State, string]> = new Ma
   ['pilot.tester.interrupted', ['tester', 'failed', '独立测试已中断']],
 ])
 
-const testerActive = ['pilot.tester.claimed', 'pilot.tester.started'] as const
+const testerActive = ['pilot.tester.claimed', 'pilot.tester.retry_claimed', 'pilot.tester.started'] as const
 const testerPredecessors = new Map<string, readonly (string | undefined)[]>([
   ['pilot.tester.claimed', [undefined]],
-  ['pilot.tester.started', ['pilot.tester.claimed']],
+  ['pilot.tester.retry_claimed', ['pilot.tester.blocked']],
+  ['pilot.tester.started', ['pilot.tester.claimed', 'pilot.tester.retry_claimed']],
   ['pilot.tester.passed', ['pilot.tester.started']],
   ['pilot.tester.failed', testerActive],
   ['pilot.tester.blocked', ['pilot.tester.started']],
@@ -143,6 +145,7 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
   let repairControl: LogEvent | undefined
   let audit: LogEvent | undefined
   let auditRequired = false
+  let testerRetried = false
   for (const event of events) {
     if (event.role === 'pilot') isPilot = true
     const activeDeveloper = observed.get('developer')?.event
@@ -172,6 +175,7 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
         latest = { key: 'developer', name: stageLabels.developer, state: 'unknown', label: '返修已认领，等待确认接手', event }
         observed.set('developer', latest)
         observed.delete('tester')
+        testerRetried = false
       } else {
         if (repairControl?.event === event.event ||
           (event.event === repairExhausted) !== (repairRound === repairClaims.size)) continue
@@ -192,12 +196,16 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
     } else if (key === 'developer') {
       if (codexEvent || observed.get('review')?.state !== 'success' ||
         !developerPredecessors.get(event.event)?.includes(developerEvent)) continue
-      if (testerEvent === 'pilot.tester.claimed' || testerEvent === 'pilot.tester.started') continue
+      if (testerActive.some(active => active === testerEvent)) continue
       if (event.event === 'pilot.developer.completed' &&
         ((testerEvent && testerEvent !== 'pilot.tester.passed') || (auditRequired && audit?.event !== 'pilot.audit.passed'))) continue
     } else if (key === 'tester') {
       if (developerEvent !== 'pilot.developer.ready' ||
         !testerPredecessors.get(event.event)?.includes(testerEvent)) continue
+      if (event.event === 'pilot.tester.retry_claimed') {
+        if (testerRetried) continue
+        testerRetried = true
+      }
     } else if (codexEvent || developerEvent) {
       continue
     }

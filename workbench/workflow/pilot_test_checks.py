@@ -18,7 +18,7 @@ from time import monotonic, sleep
 from typing import Literal
 from uuid import uuid4
 
-from workbench.agents.pilot_tester import PilotTestResult
+from workbench.agents.pilot_tester import PilotTestReason, PilotTestResult
 from workbench.tools import check_tools
 from workbench.tools.frontend_check import verify_frontend
 from workbench.tools.tool_reply import _check_frontend
@@ -27,7 +27,13 @@ from workbench.tools.tool_scope import ToolError
 from . import pilot_developer
 from .confirm_delivery import _git_commit
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
-from .pilot_tester import PilotTesterRun, _read_run, verify_pilot_tester_candidate
+from .pilot_tester import (
+    PilotTesterRun,
+    PilotTesterSnapshot,
+    _read_run,
+    read_pilot_test_retry,
+    verify_pilot_tester_candidate,
+)
 from .task_store import TaskConflictError, lock_task_store, read_task_store
 
 type CheckOperation = Literal[
@@ -45,6 +51,7 @@ _PYTHON = {
 _FRONTEND = {"frontend_tests": "tests", "frontend_types": "types", "frontend_build": "build"}
 _POLL_SECONDS = 0.05
 _REPLY_SECONDS = 240
+_MAX_CHECK_TIMEOUT_SECONDS = 220
 _SESSION_SECONDS = 3600
 _MAX_MAILBOX_ENTRIES = 160
 _SESSION_LOCK = Lock()
@@ -68,26 +75,33 @@ class PilotApprovedCheck:
     check_id: str
     operation: CheckOperation
     targets: tuple[str, ...] = ()
+    timeout_seconds: int | None = None
+    before_tester_claim: bool = False
+
+
+def _stored_check_manifest(db: sqlite3.Connection, task_id: str) -> tuple[bytes] | None:
+    table = db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_test_check_manifests'"
+    ).fetchone()
+    if table is None:
+        return None
+    row: tuple[bytes] | None = db.execute(
+        "SELECT digest FROM pilot_test_check_manifests WHERE task_id=?", (task_id,)
+    ).fetchone()
+    return row
 
 
 def require_pilot_check_manifest(db: sqlite3.Connection, task_id: str) -> None:
     """返修只接收首次独测时已锁定实际操作和目标的请求。"""
-    table = db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_test_check_manifests'"
-    ).fetchone()
-    if (
-        table is None
-        or db.execute(
-            "SELECT 1 FROM pilot_test_check_manifests WHERE task_id=?", (task_id,)
-        ).fetchone()
-        is None
-    ):
+    if _stored_check_manifest(db, task_id) is None:
         raise TaskConflictError("缺少原独测的固定检查清单，无法核实返修复验范围")
 
 
 def _check_manifest(approved: tuple[PilotApprovedCheck, ...]) -> bytes:
     canonical = [(check.check_id, check.operation, check.targets) for check in approved]
-    return hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode()).digest()
+    early_checks = [check.check_id for check in approved if check.before_tester_claim]
+    manifest = (canonical, early_checks) if early_checks else canonical
+    return hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).digest()
 
 
 def _require_matching_manifest(db: sqlite3.Connection, task_id: str, digest: bytes) -> None:
@@ -95,6 +109,68 @@ def _require_matching_manifest(db: sqlite3.Connection, task_id: str, digest: byt
         "SELECT digest FROM pilot_test_check_manifests WHERE task_id=?", (task_id,)
     ).fetchone() != (digest,):
         raise TaskConflictError("复验的检查编号、操作或目标与首次独测不一致")
+
+
+def verify_preflight_check_plan(
+    db: sqlite3.Connection, task_id: str, checks: tuple[PilotApprovedCheck, ...]
+) -> None:
+    original = _stored_check_manifest(db, task_id)
+    if original is not None and original != (_check_manifest(checks),):
+        raise TaskConflictError("认领前检查与原任务的固定检查清单不一致")
+
+
+def _effective_timeout(check: PilotApprovedCheck) -> int | None:
+    if check.operation not in _PYTHON:
+        return None
+    return (
+        check_tools.DEFAULT_PYTHON_CHECK_TIMEOUT_SECONDS
+        if check.timeout_seconds is None
+        else check.timeout_seconds
+    )
+
+
+def _retry_budget_digest(approved: tuple[PilotApprovedCheck, ...]) -> bytes:
+    budgets = [_effective_timeout(check) for check in approved]
+    return hashlib.sha256(_check_manifest(approved) + json.dumps(budgets).encode()).digest()
+
+
+def verify_pilot_test_retry_plan(
+    db: sqlite3.Connection,
+    previous: PilotTesterSnapshot,
+    checks: Sequence[PilotApprovedCheck],
+) -> bytes:
+    """核实原完整范围及每项预算并封存本次续测执行参数。"""
+    if previous.state != "blocked" or previous.results is None:
+        raise TaskConflictError("须提供受阻独测的完整实际逐项结果")
+    approved = _validate_checks(pilot_developer._ROOT, previous.run.check_ids, checks)
+    require_pilot_check_manifest(db, previous.run.task_id)
+    _require_matching_manifest(db, previous.run.task_id, _check_manifest(approved))
+    results = {result.check_id: result for result in previous.results}
+    if len(previous.results) != len(approved) or results.keys() != set(previous.run.check_ids):
+        raise TaskConflictError("原独测缺少完整逐项证据")
+    has_retry = False
+    for check in approved:
+        result = results[check.check_id]
+        timeout = _effective_timeout(check)
+        if result.outcome == "failed":
+            raise TaskConflictError("原独测有已确认失败，应按代码缺陷处理")
+        if result.outcome == "unverified":
+            has_retry = True
+            if result.reason == "timeout":
+                if (
+                    timeout is None
+                    or result.timeout_seconds is None
+                    or timeout <= result.timeout_seconds
+                ):
+                    raise TaskConflictError("超时检查须核实更高的批准时限")
+                continue
+            if result.reason not in ("tool_unavailable", "stream_interrupted"):
+                raise TaskConflictError("原检查缺少可续测的技术诊断")
+        if timeout != result.timeout_seconds:
+            raise TaskConflictError("仅已超时的检查可以提高批准时限")
+    if not has_retry:
+        raise TaskConflictError("原独测没有可续测的受阻检查")
+    return _retry_budget_digest(approved)
 
 
 def verify_pilot_check_plan(run: PilotTesterRun, checks: Sequence[PilotApprovedCheck]) -> None:
@@ -266,9 +342,26 @@ def _validate_checks(
     ids = tuple(check.check_id for check in approved)
     if ids != check_ids or len(set(ids)) != len(ids):
         raise ValueError("检查清单须与原调用的批准编号及顺序一致")
+    if sum(check.before_tester_claim is True for check in approved) > 3:
+        raise ValueError("正式认领前最多执行三个已批准的关键检查")
     for check in approved:
         if not _CHECK_ID.fullmatch(check.check_id) or not isinstance(check.targets, tuple):
             raise ValueError("批准检查格式无效")
+        if check.timeout_seconds is not None and (
+            check.operation not in _PYTHON
+            or type(check.timeout_seconds) is not int
+            or not 1 <= check.timeout_seconds <= _MAX_CHECK_TIMEOUT_SECONDS
+        ):
+            raise ValueError("只可为固定 Python 检查批准 1 至 220 秒的时限")
+        if type(check.before_tester_claim) is not bool or (
+            check.before_tester_claim
+            and (
+                check.operation != "pytest"
+                or len(check.targets) != 1
+                or "::" not in check.targets[0]
+            )
+        ):
+            raise ValueError("认领前检查须使用已批准的单个 pytest 用例")
         if check.operation in _PYTHON:
             try:
                 targets = tuple(
@@ -285,34 +378,62 @@ def _validate_checks(
     return approved
 
 
-def _execute_check(root: Path, check: PilotApprovedCheck) -> Outcome:
-    try:
-        if step := _FRONTEND.get(check.operation):
-            _check_frontend(verify_frontend(root, step=step), step)
-            return "passed"
+def _check_outcome(root: Path, check: PilotApprovedCheck) -> Outcome:
+    if step := _FRONTEND.get(check.operation):
+        _check_frontend(verify_frontend(root, step=step), step)
+        return "passed"
+    with check_tools.use_host_python_check_timeout(check.timeout_seconds):
         reply = _PYTHON[check.operation](root, list(check.targets))
-        targets = ", ".join(check.targets)
-        if check.operation == "pytest":
-            summary = reply.removeprefix(f"{targets}: ")
-            # 只有通过计数才足以证明整项覆盖，混合跳过、xfailed、xpassed 及 deselect 均不足。
-            return (
-                "passed"
-                if re.fullmatch(r"[1-9][0-9]* passed", summary) and summary != reply
-                else "unverified"
-            )
-        return "passed" if reply == f"{check.operation} OK: {targets}" else "unverified"
+    targets = ", ".join(check.targets)
+    if check.operation == "pytest":
+        prefix = f"{targets}: "
+        # 混合跳过、xfailed、xpassed 和 deselect 均无法证明整项覆盖。
+        return (
+            "passed"
+            if reply.startswith(prefix)
+            and re.fullmatch(r"[1-9][0-9]* passed", reply[len(prefix) :])
+            else "unverified"
+        )
+    return "passed" if reply == f"{check.operation} OK: {targets}" else "unverified"
+
+
+def _fixed_tool_failure(
+    check: PilotApprovedCheck, error: ToolError
+) -> tuple[Outcome, PilotTestReason | None]:
+    if isinstance(error, check_tools.CheckStreamError):
+        return "unverified", "stream_interrupted"
+    if error.code == "timeout":
+        return "unverified", "timeout"
+    if error.code == "unavailable":
+        return "unverified", "tool_unavailable"
+    failure_codes = (1, 2) if check.operation == "frontend_types" else (1,)
+    if error.code != "check_failed" or error.exit_code not in failure_codes:
+        return "unverified", "evidence_unavailable"
+    if check.operation == "pytest":
+        summary = error.detail.partition("\n")[0]
+        if re.search(r"\b[1-9][0-9]* failed\b", summary):
+            return "failed", None
+    elif error.detail.strip() and error.detail != "Node 测试未全部执行并通过":
+        return "failed", None
+    return "unverified", "evidence_unavailable"
+
+
+def _execute_check(root: Path, check: PilotApprovedCheck) -> PilotTestResult:
+    reason: PilotTestReason | None = None
+    try:
+        outcome = _check_outcome(root, check)
+        if outcome == "unverified":
+            reason = "evidence_unavailable"
     except ToolError as error:
-        failure_codes = (1, 2) if check.operation == "frontend_types" else (1,)
-        if error.code != "check_failed" or error.exit_code not in failure_codes:
-            return "unverified"
-        if check.operation == "pytest":
-            summary = error.detail.partition("\n")[0]
-            return "failed" if re.search(r"\b[1-9][0-9]* failed\b", summary) else "unverified"
-        if error.detail == "Node 测试未全部执行并通过":
-            return "unverified"
-        return "failed" if error.detail.strip() else "unverified"
+        outcome, reason = _fixed_tool_failure(check, error)
     except (OSError, ValueError, SubprocessError):
-        return "unverified"
+        outcome, reason = "unverified", "evidence_unavailable"
+    return PilotTestResult(
+        check_id=check.check_id,
+        outcome=outcome,
+        reason=reason,
+        timeout_seconds=_effective_timeout(check),
+    )
 
 
 class PilotTestCheckSession:
@@ -326,6 +447,7 @@ class PilotTestCheckSession:
         root: Path,
         path: Path,
         descriptor: int | None,
+        carried: dict[str, PilotTestResult],
     ) -> None:
         self._run = run
         self._owner = owner
@@ -333,6 +455,7 @@ class PilotTestCheckSession:
         self._root = root
         self._path = path
         self._descriptor = descriptor
+        self._carried = carried
         self._stop = Event()
         self._worker: Thread | None = None
         self._closed = False
@@ -365,24 +488,26 @@ class PilotTestCheckSession:
                         continue
                 except OSError:
                     return
-                outcome: Outcome = "unverified"
                 candidate_valid = False
                 try:
                     verify_pilot_tester_candidate(self._run, owner=self._owner, state="started")
                     if self._stop.is_set():
                         return
-                    outcome = _execute_check(self._root, check)
+                    result = self._carried.get(check.check_id)
+                    if result is None:
+                        result = _execute_check(self._root, check)
                     verify_pilot_tester_candidate(self._run, owner=self._owner, state="started")
                     candidate_valid = True
                 except Exception:
                     # 线程边界不输出工具、Git 或数据库异常正文。
-                    outcome = "unverified"
-                self._results[check.check_id] = PilotTestResult(
-                    check_id=check.check_id,
-                    outcome=outcome,
-                )
+                    result = PilotTestResult(
+                        check_id=check.check_id,
+                        outcome="unverified",
+                        reason="evidence_unavailable",
+                    )
+                self._results[check.check_id] = result
                 try:
-                    _write_marker(self._path, self._descriptor, f"reply-{key}-{outcome}")
+                    _write_marker(self._path, self._descriptor, f"reply-{key}-{result.outcome}")
                 except OSError:
                     # 等待方可回报缺证据，回显冲突不能改写宿主结果。
                     pass
@@ -418,13 +543,23 @@ def open_pilot_test_checks(
     verify_pilot_tester_candidate(run, owner=owner, state="claimed")
     root = pilot_developer._ROOT
     approved = _validate_checks(root, run.check_ids, checks)
+    carried: dict[str, PilotTestResult] = {}
+    if (retry := read_pilot_test_retry(run)) is not None:
+        original, digest = retry
+        if digest != _retry_budget_digest(approved) or original.results is None:
+            raise TaskConflictError("续测清单或预算与已认领的续测不符")
+        carried = {
+            result.check_id: result for result in original.results if result.outcome == "passed"
+        }
     with _SESSION_LOCK:
         if run.task_id in _OPEN_RUNS:
             raise RuntimeError("原任务已打开检查会话")
         _OPEN_RUNS.add(run.task_id)
     try:
         _bind_approved_checks(run, approved)
-        with _prepare_session(run, owner, root, approved, sandbox=sandbox_mailbox) as session:
+        with _prepare_session(
+            run, owner, root, approved, carried, sandbox=sandbox_mailbox
+        ) as session:
             yield session
     finally:
         with _SESSION_LOCK:
@@ -463,11 +598,12 @@ def _prepare_session(
     owner: str,
     root: Path,
     approved: tuple[PilotApprovedCheck, ...],
+    carried: dict[str, PilotTestResult],
     *,
     sandbox: bool,
 ) -> Iterator[PilotTestCheckSession]:
     with _create_mailbox(root, sandbox=sandbox) as (path, descriptor):
-        session = PilotTestCheckSession(run, owner, approved, root, path, descriptor)
+        session = PilotTestCheckSession(run, owner, approved, root, path, descriptor, carried)
         try:
             yield session
         finally:

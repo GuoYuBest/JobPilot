@@ -63,6 +63,21 @@ test('返修认领在原任务保留失败证据并重置当前独测，复测�
   assert.equal(passed.events.includes(second), false)
 })
 
+test('同候选技术续测通过后进入原任务审查与交付', () => {
+  const blocked = event('pilot.tester.blocked')
+  const retry = event('pilot.tester.retry_claimed')
+  const completed = event('pilot.developer.completed')
+  const verified = progress([...initial, blocked, retry, event('pilot.tester.started'),
+    testPassed, auditClaimed, auditStarted, auditPassed, completed])
+  assert.equal(verified.current.event, completed)
+  assert.equal(verified.repairRound, 0)
+  assert.ok(verified.events.includes(blocked))
+  const repeated = progress([...initial, blocked, retry, event('pilot.tester.started'), blocked, retry])
+  assert.equal(repeated.current.event, blocked)
+  assert.equal(repeated.events.filter(item => item === retry).length, 1)
+  assert.equal(progress([...initial, retry]).events.includes(retry), false)
+})
+
 test('监测忽略缺证、异号、跳轮和重复认领，受阻不得当作失败进入返修', () => {
   const cases: LogEvent[][] = [
     [...initial, first],

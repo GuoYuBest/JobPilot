@@ -4,14 +4,14 @@ import json
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
+from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
 
 from backend.config import DevelopmentSettings, DevelopmentSnapshot, use_development_snapshot
 from backend.config.settings import ReasoningSettings
-from workbench.models import codex_workspace
+from workbench.models import codex_catalog, codex_workspace
 from workbench.models.codex_catalog import effective_agent_model
 from workbench.monitor.backend import monitor_api
 from workbench.workflow import pilot_submissions, task_store
@@ -98,30 +98,45 @@ def test_snapshots_pin_revision_and_keep_historical_defaults(
         get_task_agent_settings(_SECOND)
 
 
-def test_concurrent_save_and_submit_capture_one_complete_revision(database: Path) -> None:
-    barrier = Barrier(3)
+@pytest.mark.parametrize("submit_while_waiting", [False, True])
+def test_concurrent_save_cannot_freeze_an_unverified_revision(
+    database: Path, monkeypatch: pytest.MonkeyPatch, submit_while_waiting: bool
+) -> None:
+    save_agent_settings("pilot", RoleSettings(effort="high", model=_MODEL), revision=0)
+    checking = Event()
+    release = Event()
 
-    def submit() -> None:
-        barrier.wait(timeout=5)
-        assert reserve_pilot_submission(_OWNER, _SUBMISSION, _FIRST) is None
+    def options(role: str) -> tuple[str | None, tuple[str, ...]]:
+        assert role == "pilot"
+        checking.set()
+        assert release.wait(timeout=10)
+        return (_MODEL, ()) if submit_while_waiting else (_MODEL, ("high",))
 
-    def save() -> None:
-        barrier.wait(timeout=5)
-        save_agent_settings("pilot", RoleSettings(effort="high", model=_MODEL), revision=0)
-
+    monkeypatch.setattr(codex_catalog, "agent_effort_options", options)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        submitted = pool.submit(submit)
-        saved = pool.submit(save)
-        barrier.wait(timeout=5)
-        submitted.result(timeout=12)
-        saved.result(timeout=12)
-    frozen = get_task_agent_settings(_FIRST)
-    assert frozen is not None
-    assert (frozen.revision, frozen.for_role("pilot").effort) in ((0, None), (1, "high"))
-    assert read_agent_settings().revision == 1
-    with pytest.raises(task_store.TaskConflictError, match="版本已变化"):
-        save_agent_settings("pilot", RoleSettings(), revision=0)
-    assert read_agent_settings().for_role("pilot").effort == "high"
+        submitted = pool.submit(reserve_pilot_submission, _OWNER, _SUBMISSION, _FIRST)
+        try:
+            assert checking.wait(timeout=8)
+            # A separate writer must finish while the external catalog check is paused.
+            saving = pool.submit(save_agent_settings, "pilot", RoleSettings(), revision=1)
+            changed = saving.result(timeout=5)
+            assert changed.revision == 2
+            if submit_while_waiting:
+                winner = pool.submit(reserve_pilot_submission, _OWNER, _SUBMISSION, _SECOND)
+                assert winner.result(timeout=5) is None
+        finally:
+            release.set()
+        if submit_while_waiting:
+            duplicate = submitted.result(timeout=8)
+            assert duplicate is not None and duplicate.task_id == _SECOND
+            assert get_task_agent_settings(_SECOND) == changed
+        else:
+            with pytest.raises(task_store.TaskConflictError, match="提交期间已变化"):
+                submitted.result(timeout=8)
+            assert read_pilot_submission(_OWNER, _SUBMISSION) is None
+            assert reserve_pilot_submission(_OWNER, _SUBMISSION, _SECOND) is None
+            assert get_task_agent_settings(_SECOND) == changed
+    assert get_task_agent_settings(_FIRST) is None
 
 
 def test_legacy_snapshot_uses_default_reviewer_without_rewriting_record(database: Path) -> None:
@@ -234,10 +249,12 @@ def test_effective_model_and_supported_efforts_follow_each_role(
         ).status_code
         == 409
     )
-    assert reserve_pilot_submission(_OWNER, _OTHER_SUBMISSION, _SECOND) is None
+    with pytest.raises(ValueError, match="pilot 推理设置不可用.*当前模型"):
+        reserve_pilot_submission(_OWNER, _OTHER_SUBMISSION, _SECOND)
     original = get_task_agent_settings(_FIRST)
     assert original is not None
-    assert get_task_agent_settings(_SECOND) == original
+    assert read_pilot_submission(_OWNER, _OTHER_SUBMISSION) is None
+    assert get_task_agent_settings(_SECOND) is None
     assert original.for_role("pilot") == RoleSettings(effort="high", model=pilot_model)
     reset = client.post(
         _PATH,
@@ -300,9 +317,11 @@ def test_native_role_definition_controls_available_efforts_and_frozen_model(
     )
     with pytest.raises(ValueError, match="当前模型"):
         codex_catalog.require_agent_effort(role, "fixture-manager", "high")
-    assert reserve_pilot_submission(_OWNER, _OTHER_SUBMISSION, _SECOND) is None
+    with pytest.raises(ValueError, match="pilot_manager 推理设置不可用.*当前模型"):
+        reserve_pilot_submission(_OWNER, _OTHER_SUBMISSION, _SECOND)
+    assert read_pilot_submission(_OWNER, _OTHER_SUBMISSION) is None
     assert get_task_agent_settings(_FIRST) == frozen
-    assert get_task_agent_settings(_SECOND) == frozen
+    assert get_task_agent_settings(_SECOND) is None
 
     replacement.write_text("model = false\n", encoding="utf-8")
     updated = client.get(_PATH, headers=_HEADERS).json()["capabilities"]
@@ -347,9 +366,11 @@ def test_native_inherited_project_model_is_saved_and_frozen(
     inherited_model = "fixture-next"
     with pytest.raises(ValueError, match="当前模型"):
         codex_catalog.require_agent_effort(role, "fixture-project", "high")
-    assert reserve_pilot_submission(_OWNER, _OTHER_SUBMISSION, _SECOND) is None
+    with pytest.raises(ValueError, match="pilot_developer 推理设置不可用.*当前模型"):
+        reserve_pilot_submission(_OWNER, _OTHER_SUBMISSION, _SECOND)
+    assert read_pilot_submission(_OWNER, _OTHER_SUBMISSION) is None
     assert get_task_agent_settings(_FIRST) == frozen
-    assert get_task_agent_settings(_SECOND) == frozen
+    assert get_task_agent_settings(_SECOND) is None
 
 
 def test_lowered_maximum_rejects_new_submission_without_changing_existing_snapshot(
@@ -377,8 +398,10 @@ def test_catalog_effort_removed_keeps_frozen_values_and_allows_recovery(
     current = client.get(_PATH, headers=_HEADERS).json()
     assert current["capabilities"]["pilot_manager"] == {"model": _MODEL, "efforts": ["low"]}
     assert current["roles"]["pilot_manager"] == {"model": _MODEL, "effort": "high"}
-    assert reserve_pilot_submission(_OWNER, _OTHER_SUBMISSION, _SECOND) is None
-    assert get_task_agent_settings(_SECOND) == frozen
+    with pytest.raises(ValueError, match="pilot_manager 推理设置不可用.*模型和策略支持"):
+        reserve_pilot_submission(_OWNER, _OTHER_SUBMISSION, _SECOND)
+    assert read_pilot_submission(_OWNER, _OTHER_SUBMISSION) is None
+    assert get_task_agent_settings(_SECOND) is None
     repeated = reserve_pilot_submission(_OWNER, _SUBMISSION, _SECOND)
     assert repeated is not None and repeated.task_id == _FIRST
     assert get_task_agent_settings(_FIRST) == frozen

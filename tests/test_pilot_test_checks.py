@@ -16,6 +16,7 @@ from test_pilot_developer import (
 )
 from test_pilot_developer import developer_project as developer_project
 
+from workbench.tools import check_tools
 from workbench.tools.tool_scope import ToolError
 from workbench.workflow import pilot_developer
 from workbench.workflow import pilot_test_checks as checks
@@ -25,6 +26,7 @@ from workbench.workflow.entry import (
     find_pilot_tester_run,
     record_pilot_tester_stage,
 )
+from workbench.workflow.pilot_tester import PilotTestRetry, claim_pilot_test_retry
 from workbench.workflow.task_store import TaskConflictError
 
 _TEST = "tests/test_example.py"
@@ -253,17 +255,19 @@ def test_cli_rejects_redirected_mailbox_parent(
 
 
 @pytest.mark.parametrize(
-    ("reply", "outcome"),
+    ("reply", "outcome", "reason"),
     [
-        (f"{_TEST}: 1 passed, 1 skipped", "unverified"),
-        (f"{_TEST}: 1 passed, 1 xfailed", "unverified"),
-        (f"{_TEST}: 1 passed, 1 xpassed", "unverified"),
-        (f"{_TEST}: 1 passed, 1 deselected", "unverified"),
-        ("", "unverified"),
-        (ToolError("check_failed", "1 failed, 1 skipped", 1), "failed"),
-        (ToolError("check_failed", "1 error", 2), "unverified"),
-        (ToolError("check_failed", "1 skipped", 0), "unverified"),
-        (ToolError("timeout"), "unverified"),
+        (f"{_TEST}: 1 passed, 1 skipped", "unverified", "evidence_unavailable"),
+        (f"{_TEST}: 1 passed, 1 xfailed", "unverified", "evidence_unavailable"),
+        (f"{_TEST}: 1 passed, 1 xpassed", "unverified", "evidence_unavailable"),
+        (f"{_TEST}: 1 passed, 1 deselected", "unverified", "evidence_unavailable"),
+        ("", "unverified", "evidence_unavailable"),
+        (ToolError("check_failed", "1 failed, 1 skipped", 1), "failed", None),
+        (ToolError("check_failed", "1 error", 2), "unverified", "evidence_unavailable"),
+        (ToolError("check_failed", "1 skipped", 0), "unverified", "evidence_unavailable"),
+        (ToolError("timeout"), "unverified", "timeout"),
+        (ToolError("unavailable"), "unverified", "tool_unavailable"),
+        (check_tools.CheckStreamError("unavailable"), "unverified", "stream_interrupted"),
     ],
 )
 def test_pytest_outcomes_are_classified_from_fixed_tool_results(
@@ -271,6 +275,7 @@ def test_pytest_outcomes_are_classified_from_fixed_tool_results(
     monkeypatch: pytest.MonkeyPatch,
     reply: str | ToolError,
     outcome: str,
+    reason: str | None,
 ) -> None:
     def execute(root: Path, targets: list[str]) -> str:
         if isinstance(reply, ToolError):
@@ -278,7 +283,129 @@ def test_pytest_outcomes_are_classified_from_fixed_tool_results(
         return reply
 
     monkeypatch.setitem(checks._PYTHON, "pytest", execute)
-    assert checks._execute_check(tmp_path, _CHECK) == outcome
+    result = checks._execute_check(tmp_path, _CHECK)
+    assert result.outcome == outcome and result.reason == reason
+    assert result.timeout_seconds == check_tools.DEFAULT_PYTHON_CHECK_TIMEOUT_SECONDS
+
+
+def test_approved_timeout_reaches_the_fixed_python_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    path.parent.mkdir(parents=True)
+    path.touch()
+    monkeypatch.setattr(check_tools, "require_source", lambda *_: None)
+
+    budgets = []
+
+    def execute(
+        root: Path, command: list[str], *, git: bool, timeout_seconds: int | None = None
+    ) -> tuple[int, str]:
+        assert root == tmp_path and not git
+        assert command[0] == str(path) and command[-1] == _TEST
+        budgets.append(timeout_seconds)
+        raise ToolError("timeout")
+
+    monkeypatch.setattr(check_tools, "_execute", execute)
+    check = checks.PilotApprovedCheck("python", "pytest", (_TEST,), timeout_seconds=210)
+    result = checks._execute_check(tmp_path, check)
+    assert result.outcome == "unverified" and result.reason == "timeout"
+    assert result.timeout_seconds == 210
+    checks._execute_check(tmp_path, _CHECK)
+    assert budgets == [210, None]
+
+
+def test_technical_retry_replays_four_passes_and_only_executes_the_timed_out_check(
+    developer_project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (developer_project / ".git/info/exclude").write_text("/output/temp/*\n", encoding="utf-8")
+    developer = _ready_test_worktree(developer_project)
+    approved = tuple(
+        checks.PilotApprovedCheck(f"case{index}", "pytest", (f"{_TEST}::test_case{index}",))
+        for index in range(5)
+    )
+    original = claim_pilot_tester(
+        developer_run=developer,
+        check_ids=tuple(check.check_id for check in approved),
+        authorized=True,
+        role_available=True,
+    )
+    targets_run = []
+
+    def fake_pytest(root: Path, targets: list[str]) -> str:
+        assert root == developer_project
+        targets_run.append(tuple(targets))
+        if tuple(targets) == approved[-1].targets and len(targets_run) == len(approved):
+            raise ToolError("timeout")
+        return f"{targets[0]}: 1 passed"
+
+    monkeypatch.setitem(checks._PYTHON, "pytest", fake_pytest)
+
+    def run_mailbox(
+        run: PilotTesterRun, plan: tuple[checks.PilotApprovedCheck, ...], expected_last: str
+    ) -> checks.PilotTestCheckSession:
+        with checks.open_pilot_test_checks(run, plan) as session:
+            record_pilot_tester_stage(run=run, status="started")
+            session.activate()
+            for check in plan:
+                expected = expected_last if check is plan[-1] else "passed"
+                assert checks.main((session.name, check.check_id)) == 0
+                assert capsys.readouterr().out == f"{expected}\n"
+        return session
+
+    original_session = run_mailbox(original, approved, "unverified")
+    original_results = original_session.verified_results
+    record_pilot_tester_stage(
+        run=original,
+        status="blocked",
+        report=_test_report(
+            original,
+            status="blocked",
+            results=[item.model_dump(include={"check_id", "outcome"}) for item in original_results],
+        ),
+        execution_stopped=True,
+        report_origin_verified=True,
+        verified_results=original_results,
+    )
+    assert original_results[-1].reason == "timeout"
+    retry_checks = (
+        *approved[:-1],
+        checks.PilotApprovedCheck(
+            approved[-1].check_id, "pytest", approved[-1].targets, timeout_seconds=180
+        ),
+    )
+    retry = claim_pilot_test_retry(
+        developer_run=developer,
+        checks=retry_checks,
+        retry=PilotTestRetry(
+            blocked_call_id=original.call_id, execution_stopped=True, recovery_verified=True
+        ),
+        authorized=True,
+        role_available=True,
+    )
+    with (
+        pytest.raises(TaskConflictError, match="已认领"),
+        checks.open_pilot_test_checks(retry, approved),
+    ):
+        pytest.fail("不得用未批准的较低预算启动续测信箱")
+
+    resumed = run_mailbox(retry, retry_checks, "passed").verified_results
+    assert resumed[:-1] == original_results[:-1]
+    assert resumed[-1].outcome == "passed" and resumed[-1].timeout_seconds == 180
+    assert targets_run == [check.targets for check in approved] + [approved[-1].targets]
+
+
+@pytest.mark.parametrize("timeout_seconds", [0, True, 221])
+def test_rejects_unapproved_python_check_timeouts(tmp_path: Path, timeout_seconds: int) -> None:
+    check = checks.PilotApprovedCheck("python", "pytest", (_TEST,), timeout_seconds=timeout_seconds)
+    with pytest.raises(ValueError, match="批准"):
+        checks._validate_checks(tmp_path, (check.check_id,), (check,))
+
+
+def test_rejects_custom_budget_for_a_frontend_check(tmp_path: Path) -> None:
+    check = checks.PilotApprovedCheck("frontend", "frontend_tests", timeout_seconds=100)
+    with pytest.raises(ValueError, match="固定 Python"):
+        checks._validate_checks(tmp_path, (check.check_id,), (check,))
 
 
 @pytest.mark.parametrize("expected_step", ["tests", "types", "build"])
@@ -306,7 +433,9 @@ def test_frontend_check_uses_only_fixed_step(
 
     monkeypatch.setattr(checks, "verify_frontend", execute)
     check = checks.PilotApprovedCheck("frontend", operations[expected_step])
-    assert checks._execute_check(tmp_path, check) == "passed"
+    result = checks._execute_check(tmp_path, check)
+    assert result.outcome == "passed"
+    assert result.timeout_seconds is None
 
 
 def test_frontend_type_diagnostic_is_failed(
@@ -317,4 +446,4 @@ def test_frontend_type_diagnostic_is_failed(
 
     monkeypatch.setattr(checks, "verify_frontend", execute)
     check = checks.PilotApprovedCheck("frontend", "frontend_types")
-    assert checks._execute_check(tmp_path, check) == "failed"
+    assert checks._execute_check(tmp_path, check).outcome == "failed"

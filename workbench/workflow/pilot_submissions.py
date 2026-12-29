@@ -11,7 +11,11 @@ from workbench.logger.llm_log import PILOT_REQUEST_ID
 from workbench.models.codex_workspace import CHILD_MARKER, in_evaluation
 from workbench.monitor import get_monitor_url
 
-from .agent_settings import freeze_task_agent_settings
+from .agent_settings import (
+    freeze_task_agent_settings,
+    read_agent_settings,
+    verify_agent_settings,
+)
 from .task_store import TaskConflictError, lock_task_store, read_task_store
 
 type PlanningStatus = Literal["unconfirmed", "decision_recorded", "failed"]
@@ -95,6 +99,18 @@ def reserve_pilot_submission(
     owner: str, submission_id: str, task_id: str
 ) -> PilotSubmission | None:
     """返回原登记，或者在事务提交后把首次规划权交给当前调用方。"""
+    existing = read_pilot_submission(owner, submission_id)
+    if existing is not None:
+        return existing
+    snapshot = read_agent_settings()
+    try:
+        verify_agent_settings(snapshot)
+    except (TaskConflictError, ValueError):
+        # 目录探测期间另一调用可能已完成同一登记。
+        existing = read_pilot_submission(owner, submission_id)
+        if existing is not None:
+            return existing
+        raise
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("""CREATE TABLE IF NOT EXISTS pilot_submissions (
@@ -121,7 +137,7 @@ def reserve_pilot_submission(
             "INSERT INTO pilot_submissions VALUES (?, ?, ?, 'unconfirmed')",
             (task_id, owner, submission_id),
         )
-        freeze_task_agent_settings(db, task_id)
+        freeze_task_agent_settings(db, task_id, verified_snapshot=snapshot)
     return None
 
 

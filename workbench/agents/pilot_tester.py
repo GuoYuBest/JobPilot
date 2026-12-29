@@ -36,10 +36,28 @@ def pilot_tester_role_args() -> tuple[str, str, str, str]:
     )
 
 
-class PilotTestResult(BaseModel):
+class PilotTestOutcome(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True, hide_input_in_errors=True)
     check_id: PilotCheckId
     outcome: Literal["passed", "failed", "unverified"]
+
+
+type PilotTestReason = Literal[
+    "timeout", "tool_unavailable", "stream_interrupted", "evidence_unavailable"
+]
+
+
+class PilotTestResult(PilotTestOutcome):
+    """可信宿主记录的实际结果及固定诊断。"""
+
+    reason: PilotTestReason | None = Field(default=None, exclude_if=lambda value: value is None)
+    timeout_seconds: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def check_reason(self) -> Self:
+        if self.reason is not None and self.outcome != "unverified":
+            raise ValueError("技术诊断须对应未验证的检查")
+        return self
 
 
 class PilotTesterReport(BaseModel):
@@ -49,7 +67,7 @@ class PilotTesterReport(BaseModel):
     call_id: PilotRunId
     candidate_tree: PilotCandidateTree
     status: Literal["passed", "failed", "blocked"]
-    results: tuple[PilotTestResult, ...] = Field(max_length=32)
+    results: tuple[PilotTestOutcome, ...] = Field(max_length=32)
 
     @model_validator(mode="after")
     def check_results(self) -> Self:

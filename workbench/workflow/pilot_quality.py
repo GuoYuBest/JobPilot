@@ -7,7 +7,7 @@ from subprocess import TimeoutExpired
 from typing import Literal
 
 from workbench.agents.pilot_developer import PilotDeveloperReport
-from workbench.agents.pilot_tester import PilotTesterReport
+from workbench.agents.pilot_tester import PilotTesterReport, PilotTestResult
 
 from . import pilot_developer as developer
 from .intent.output_schema import parse_role_output
@@ -15,8 +15,22 @@ from .intent.task_state import MonitoringInterruptedError, UnconfirmedResultErro
 from .intent.work_plan import MAX_REPAIR_ROUNDS
 from .pilot_repair import PilotRepairLimitError, PilotRepairRecord, PilotRepairReview, _has_repairs
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
-from .pilot_test_checks import PilotApprovedCheck, _validate_checks, open_pilot_test_checks
-from .pilot_tester import PilotTesterRun, PilotTesterSnapshot, _candidate_tree, _ready_development
+from .pilot_test_checks import (
+    PilotApprovedCheck,
+    _execute_check,
+    _validate_checks,
+    open_pilot_test_checks,
+    verify_preflight_check_plan,
+)
+from .pilot_tester import (
+    PilotTesterRun,
+    PilotTesterSnapshot,
+    PilotTestRetry,
+    _candidate_tree,
+    _configure_test_launch,
+    _ready_development,
+    claim_pilot_test_retry,
+)
 from .task_store import TaskConflictError, read_task_store
 
 type PilotQualityStatus = Literal[
@@ -48,6 +62,7 @@ class PilotQualityResult:
     status: PilotQualityStatus
     developer_run: developer.PilotDeveloperRun
     test_run: PilotTesterRun | None
+    test_results: tuple[PilotTestResult, ...] | None = None
 
 
 type _OnStarted = Callable[[], None]
@@ -63,17 +78,29 @@ def _test_candidate(
     run_tester: _Tester,
     *,
     sandbox_mailbox: bool,
+    retry: PilotTestRetry | None = None,
+    preflight_tree: str | None = None,
 ) -> PilotTesterSnapshot:
     from . import entry
 
     check_ids = tuple(check.check_id for check in checks)
     _validate_checks(developer._ROOT, check_ids, checks)
-    test_run = entry.claim_pilot_tester(
-        developer_run=developer_run,
-        check_ids=check_ids,
-        authorized=True,
-        role_available=True,
-    )
+    if retry is None:
+        test_run = entry.claim_pilot_tester(
+            developer_run=developer_run,
+            check_ids=check_ids,
+            authorized=True,
+            role_available=True,
+            preflight_tree=preflight_tree,
+        )
+    else:
+        test_run = claim_pilot_test_retry(
+            developer_run=developer_run,
+            checks=checks,
+            retry=retry,
+            authorized=True,
+            role_available=True,
+        )
     mailbox = (
         open_pilot_test_checks(test_run, checks, sandbox_mailbox=True)
         if sandbox_mailbox
@@ -224,6 +251,7 @@ def run_pilot_quality_loop(
     diagnose_failure: _Diagnose,
     preflight_tester: Callable[[], bool] | None = None,
     sandbox_mailbox: bool = False,
+    test_retry: PilotTestRetry | None = None,
 ) -> PilotQualityResult:
     """可信宿主接手整轮质量流程，原生回调核实角色、启动、回执来源和实际退出。
 
@@ -240,6 +268,7 @@ def run_pilot_quality_loop(
         not isinstance(developer_run, developer.PilotDeveloperRun)
         or not all(callable(callback) for callback in (run_tester, run_repair, diagnose_failure))
         or (preflight_tester is not None and not callable(preflight_tester))
+        or (test_retry is not None and not isinstance(test_retry, PilotTestRetry))
     ):
         raise ValueError("质量交接须提供原开发调用和可信宿主回调")
     approved_checks = tuple(checks)
@@ -256,8 +285,14 @@ def run_pilot_quality_loop(
 
     while True:
         snapshot = entry.find_pilot_tester_run(task_id=task_id)
-        if snapshot is None:
-            if preflight_tester is not None:
+        if snapshot is None or test_retry is not None:
+            preflight_tree = None
+            early_checks = (
+                tuple(check for check in approved_checks if check.before_tester_claim)
+                if snapshot is None
+                else ()
+            )
+            if preflight_tester is not None or early_checks:
                 _validate_checks(
                     developer._ROOT,
                     tuple(check.check_id for check in approved_checks),
@@ -267,12 +302,36 @@ def run_pilot_quality_loop(
                     if db is None:
                         raise TaskConflictError("无法读取原开发调用")
                     baseline, reported = _ready_development(db, task_id, current.call_id)
-                    _candidate_tree(db, task_id, current.call_id, baseline, reported)
-                if preflight_tester() is not True:
+                    tree = _candidate_tree(db, task_id, current.call_id, baseline, reported)
+                    if early_checks:
+                        verify_preflight_check_plan(db, task_id, approved_checks)
+                if preflight_tester is not None and preflight_tester() is not True:
                     return PilotQualityResult("preflight_blocked", current, None)
+                if early_checks:
+                    _configure_test_launch()
+                    results = tuple(
+                        _execute_check(developer._ROOT, check) for check in early_checks
+                    )
+                    with read_task_store() as db:
+                        if db is None:
+                            raise TaskConflictError("无法核实前置检查后的候选")
+                        if (
+                            _candidate_tree(db, task_id, current.call_id, baseline, reported)
+                            != tree
+                        ):
+                            raise TaskConflictError("候选在前置检查期间变化")
+                    if any(result.outcome != "passed" for result in results):
+                        return PilotQualityResult("preflight_blocked", current, None, results)
+                    preflight_tree = tree
             try:
+                retry, test_retry = test_retry, None
                 snapshot = _test_candidate(
-                    current, approved_checks, run_tester, sandbox_mailbox=sandbox_mailbox
+                    current,
+                    approved_checks,
+                    run_tester,
+                    sandbox_mailbox=sandbox_mailbox,
+                    retry=retry,
+                    preflight_tree=preflight_tree,
                 )
             except _UNCERTAIN:
                 pending = entry.find_pilot_tester_run(task_id=task_id)
@@ -291,7 +350,7 @@ def run_pilot_quality_loop(
             return PilotQualityResult("passed_waiting_review", current, test_run)
         if snapshot.state != "failed":
             status: PilotQualityStatus = "blocked" if snapshot.state == "blocked" else "failed"
-            return PilotQualityResult(status, current, test_run)
+            return PilotQualityResult(status, current, test_run, snapshot.results)
         if not any(item.outcome == "failed" for item in snapshot.results or ()):
             return PilotQualityResult("failed", current, test_run)
 

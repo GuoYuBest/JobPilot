@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from subprocess import TimeoutExpired
 from unittest.mock import Mock
@@ -19,7 +20,8 @@ from test_pilot_repair import (
 )
 
 from backend.config import get_development_settings
-from workbench.workflow import entry, pilot_developer
+from workbench.agents.pilot_tester import PilotTestResult
+from workbench.workflow import entry, pilot_developer, pilot_quality, pilot_tester
 from workbench.workflow import pilot_test_checks as mailbox
 from workbench.workflow.intent.task_state import UnconfirmedResultError
 from workbench.workflow.pilot_developer import PilotDeveloperRun
@@ -29,8 +31,8 @@ from workbench.workflow.pilot_quality import (
     _repair_candidate,
     run_pilot_quality_loop,
 )
-from workbench.workflow.pilot_tester import PilotTesterRun, PilotTesterSnapshot
-from workbench.workflow.task_store import TaskConflictError
+from workbench.workflow.pilot_tester import PilotTesterRun, PilotTesterSnapshot, PilotTestRetry
+from workbench.workflow.task_store import TaskConflictError, lock_task_store
 
 _DEFECT = PilotDefect(
     check_id=_CHECKS[0],
@@ -94,12 +96,21 @@ def _repair_executor(root: Path) -> Mock:
     return Mock(side_effect=run)
 
 
+def _mock_outcomes(monkeypatch: pytest.MonkeyPatch, execute: Mock) -> None:
+    def checked(root: Path, check: mailbox.PilotApprovedCheck) -> PilotTestResult:
+        outcome = execute(root, check)
+        return PilotTestResult(check_id=check.check_id, outcome=outcome)
+
+    monkeypatch.setattr(mailbox, "_execute_check", checked)
+
+
 def _run_quality(
     ready: PilotDeveloperRun,
     *,
     tester: Mock,
     repair: Mock,
     diagnosis: Mock,
+    test_retry: PilotTestRetry | None = None,
 ) -> PilotQualityResult:
     return run_pilot_quality_loop(
         developer_run=ready,
@@ -110,6 +121,7 @@ def _run_quality(
         run_tester=tester,
         run_repair=repair,
         diagnose_failure=diagnosis,
+        test_retry=test_retry,
     )
 
 
@@ -135,6 +147,147 @@ def test_external_repair_rechecks_write_access_before_dispatch(
     assert entry.find_pilot_repair_history(task_id=repair.task_id)[-1].state == "claimed"
 
 
+def test_technical_retry_runs_only_blocked_check_on_same_candidate(
+    ready: PilotDeveloperRun, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    checked: list[str] = []
+
+    def execute(_root: Path, check: mailbox.PilotApprovedCheck) -> PilotTestResult:
+        checked.append(check.check_id)
+        if check.check_id == _CHECKS[1] and len(checked) == 2:
+            return PilotTestResult(
+                check_id=check.check_id, outcome="unverified", reason="tool_unavailable"
+            )
+        return PilotTestResult(check_id=check.check_id, outcome="passed")
+
+    monkeypatch.setattr(mailbox, "_execute_check", execute)
+    tester = _test_executor(capsys)
+    repair = Mock()
+    diagnosis = Mock()
+    blocked = _run_quality(ready, tester=tester, repair=repair, diagnosis=diagnosis)
+    assert blocked.status == "blocked" and blocked.test_run is not None
+
+    retry = PilotTestRetry(
+        blocked_call_id=blocked.test_run.call_id, execution_stopped=True, recovery_verified=True
+    )
+    resumed = _run_quality(
+        ready, tester=tester, repair=repair, diagnosis=diagnosis, test_retry=retry
+    )
+    assert resumed.status == "passed_waiting_review" and resumed.test_run is not None
+    assert resumed.test_run.candidate_tree == blocked.test_run.candidate_tree
+    assert resumed.test_run.call_id != blocked.test_run.call_id
+    assert checked == [*_CHECKS, _CHECKS[1]]
+    assert tester.call_count == 2
+    repair.assert_not_called()
+    diagnosis.assert_not_called()
+
+
+@pytest.mark.parametrize("passes", [True, False])
+def test_approved_acceptance_runs_before_formal_claim(
+    ready: PilotDeveloperRun,
+    passes: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    early = mailbox.PilotApprovedCheck(
+        _CHECKS[0], "pytest", ("tests/test_case.py::test_acceptance",), before_tester_claim=True
+    )
+    outcome = PilotTestResult(check_id=early.check_id, outcome="passed" if passes else "failed")
+
+    def preflight(_root: Path, check: mailbox.PilotApprovedCheck) -> PilotTestResult:
+        assert check == early and entry.find_pilot_tester_run(task_id=ready.task_id) is None
+        return outcome
+
+    monkeypatch.setattr(pilot_quality, "_execute_check", preflight)
+    formal = Mock(
+        side_effect=lambda _root, check: PilotTestResult(check_id=check.check_id, outcome="passed")
+    )
+    monkeypatch.setattr(mailbox, "_execute_check", formal)
+    tester = _test_executor(capsys)
+
+    def run(checks: tuple[mailbox.PilotApprovedCheck, ...]) -> PilotQualityResult:
+        return run_pilot_quality_loop(
+            developer_run=ready,
+            authorized=True,
+            tester_available=True,
+            developer_available=True,
+            run_tester=tester,
+            run_repair=Mock(),
+            diagnose_failure=Mock(),
+            checks=checks,
+        )
+
+    with pytest.raises(ValueError, match="单个 pytest 用例"):
+        run((replace(early, targets=("tests/test_case.py",)),))
+    result = run((early, _APPROVED_CHECKS[1]))
+    if passes:
+        assert result.status == "passed_waiting_review"
+        assert formal.call_count == 2
+        tester.assert_called_once()
+    else:
+        assert result.status == "preflight_blocked" and result.test_results == (outcome,)
+        assert entry.find_pilot_tester_run(task_id=ready.task_id) is None
+        tester.assert_not_called()
+        formal.assert_not_called()
+
+
+def test_early_checks_cannot_expand_an_existing_formal_check_plan(
+    ready: PilotDeveloperRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with lock_task_store() as db, db:
+        db.execute("CREATE TABLE pilot_test_check_manifests (task_id TEXT, digest BLOB) STRICT")
+        db.execute(
+            "INSERT INTO pilot_test_check_manifests VALUES (?, ?)",
+            (ready.task_id, mailbox._check_manifest(_APPROVED_CHECKS)),
+        )
+    execute = Mock()
+    launch = Mock()
+    monkeypatch.setattr(pilot_quality, "_execute_check", execute)
+    substitute = mailbox.PilotApprovedCheck(
+        _CHECKS[0], "pytest", ("tests/test_case.py::test_acceptance",), before_tester_claim=True
+    )
+    with pytest.raises(TaskConflictError, match="固定检查清单"):
+        run_pilot_quality_loop(
+            developer_run=ready,
+            authorized=True,
+            tester_available=True,
+            developer_available=True,
+            run_tester=launch,
+            run_repair=Mock(),
+            diagnose_failure=Mock(),
+            checks=(substitute, _APPROVED_CHECKS[1]),
+        )
+    execute.assert_not_called()
+    launch.assert_not_called()
+
+
+def test_early_checks_require_development_to_remain_enabled(
+    ready: PilotDeveloperRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_development_settings().model_copy(update={"enabled": False})
+    monkeypatch.setattr(pilot_tester, "get_development_settings", lambda: settings)
+    execute = Mock()
+    tester = Mock()
+    monkeypatch.setattr(pilot_quality, "_execute_check", execute)
+    early = mailbox.PilotApprovedCheck(
+        _CHECKS[0], "pytest", ("tests/test_case.py::test_acceptance",), before_tester_claim=True
+    )
+    with pytest.raises(PermissionError, match="工作台开发调用未启用"):
+        run_pilot_quality_loop(
+            developer_run=ready,
+            authorized=True,
+            tester_available=True,
+            developer_available=True,
+            run_tester=tester,
+            run_repair=Mock(),
+            diagnose_failure=Mock(),
+            checks=(early, _APPROVED_CHECKS[1]),
+        )
+    execute.assert_not_called()
+    tester.assert_not_called()
+    assert entry.find_pilot_tester_run(task_id=ready.task_id) is None
+
+
 def test_verified_failure_runs_same_task_repair_and_stops_at_readonly_review(
     developer_project: Path,
     ready: PilotDeveloperRun,
@@ -143,7 +296,7 @@ def test_verified_failure_runs_same_task_repair_and_stops_at_readonly_review(
     tmp_path: Path,
 ) -> None:
     checks = Mock(side_effect=("failed", "passed", "passed", "passed"))
-    monkeypatch.setattr(mailbox, "_execute_check", checks)
+    _mock_outcomes(monkeypatch, checks)
     pilot = Mock(return_value=_REPAIR)
     monkeypatch.setattr(entry, "_invoke_pilot", pilot)
     tester = _test_executor(capsys)
@@ -186,7 +339,7 @@ def test_three_verified_repairs_exhaust_budget_without_a_fourth_pilot_call(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(mailbox, "_execute_check", Mock(side_effect=("failed", "passed") * 4))
+    _mock_outcomes(monkeypatch, Mock(side_effect=("failed", "passed") * 4))
     pilot = Mock(return_value=_REPAIR)
     monkeypatch.setattr(entry, "_invoke_pilot", pilot)
     tester = _test_executor(capsys)
@@ -225,7 +378,7 @@ def test_insufficient_or_unauthorized_defect_evidence_cannot_reach_pilot(
     defect: PilotDefect | None,
     expected: str,
 ) -> None:
-    monkeypatch.setattr(mailbox, "_execute_check", Mock(side_effect=outcomes))
+    _mock_outcomes(monkeypatch, Mock(side_effect=outcomes))
     pilot, repair = Mock(), Mock()
     monkeypatch.setattr(entry, "_invoke_pilot", pilot)
 
@@ -253,7 +406,7 @@ def test_diagnosis_must_match_a_real_failed_check_and_an_authorized_path(
     defect: PilotDefect,
     error: type[Exception],
 ) -> None:
-    monkeypatch.setattr(mailbox, "_execute_check", Mock(side_effect=("failed", "passed")))
+    _mock_outcomes(monkeypatch, Mock(side_effect=("failed", "passed")))
     pilot, repair = Mock(), Mock()
     monkeypatch.setattr(entry, "_invoke_pilot", pilot)
 
@@ -271,7 +424,7 @@ def test_pilot_stop_preserves_failed_receipt_without_launching_developer(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(mailbox, "_execute_check", Mock(side_effect=("failed", "passed")))
+    _mock_outcomes(monkeypatch, Mock(side_effect=("failed", "passed")))
     pilot = Mock(return_value=_STOP)
     monkeypatch.setattr(entry, "_invoke_pilot", pilot)
     repair = Mock()
@@ -297,7 +450,7 @@ def test_unknown_pilot_outcome_keeps_reservation_and_refuses_to_dispatch_again(
     capsys: pytest.CaptureFixture[str],
     error: Exception,
 ) -> None:
-    monkeypatch.setattr(mailbox, "_execute_check", Mock(side_effect=("failed", "passed")))
+    _mock_outcomes(monkeypatch, Mock(side_effect=("failed", "passed")))
     pilot = Mock(side_effect=error)
     monkeypatch.setattr(entry, "_invoke_pilot", pilot)
     tester, repair = _test_executor(capsys), Mock()
@@ -322,7 +475,7 @@ def test_worktree_change_after_test_disallows_automatic_repair(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(mailbox, "_execute_check", Mock(side_effect=("failed", "passed")))
+    _mock_outcomes(monkeypatch, Mock(side_effect=("failed", "passed")))
     pilot, repair = Mock(), Mock()
     monkeypatch.setattr(entry, "_invoke_pilot", pilot)
 
@@ -348,7 +501,7 @@ def test_wrong_native_report_cannot_prompt_pilot_or_relaunch_active_tester(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(mailbox, "_execute_check", Mock(side_effect=("failed", "passed")))
+    _mock_outcomes(monkeypatch, Mock(side_effect=("failed", "passed")))
     pilot, repair, diagnosis = Mock(), Mock(), Mock()
     monkeypatch.setattr(entry, "_invoke_pilot", pilot)
     tester = _test_executor(capsys, reported_call=_OTHER)

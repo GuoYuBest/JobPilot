@@ -1,6 +1,8 @@
 """真实 App Server 消息结构的离线协议回归。"""
 
 import json
+import os
+import shutil
 import subprocess
 import tomllib
 from collections.abc import Callable
@@ -18,12 +20,14 @@ from test_pilot_developer import developer_project as developer_project
 from workbench.logger import llm_log
 from workbench.models import codex_catalog
 from workbench.models.codex_workspace import read_native_role_definition
-from workbench.workflow import pilot_developer, pilot_quality_bridge, task_store
+from workbench.workflow import confirm_delivery, pilot_developer, pilot_quality_bridge, task_store
 from workbench.workflow import pilot_native_run as native
 from workbench.workflow.agent_settings import (
     RoleSettings,
     freeze_task_agent_settings,
+    read_agent_settings,
     save_agent_settings,
+    verify_agent_settings,
 )
 from workbench.workflow.pilot_developer import PilotDeveloperRun
 from workbench.workflow.pilot_review import PilotReviewRun
@@ -321,10 +325,12 @@ def test_tester_start_persistence_requires_verified_configured_launch(
             save_agent_settings(
                 "pilot_tester", RoleSettings(model="gpt-test", effort="high"), revision=0
             )
+        snapshot = read_agent_settings()
+        verify_agent_settings(snapshot)
         with task_store.lock_task_store() as db, db:
             db.execute("DELETE FROM pilot_agent_settings WHERE task_id=?", (run.task_id,))
             if mode == "configured":
-                freeze_task_agent_settings(db, run.task_id)
+                freeze_task_agent_settings(db, run.task_id, verified_snapshot=snapshot)
 
     if mode == "configured":
         foreign_id = "f" * 32
@@ -423,6 +429,7 @@ def _finish(s: native._Session) -> None:
         ),
         (_REVIEW_COMMAND, 1, "diff --git a/a b/a", "passed", False),
         (_REVIEW_COMMAND, 0, "", "passed", False),
+        (_REVIEW_COMMAND, 0, "diff --git a/a b/a\nforged", "passed", False),
         (_REVIEW_COMMAND + " | Out-Null", 0, "diff --git a/a b/a", "passed", False),
         (_REVIEW_COMMAND.replace("b" * 40, "c" * 40), 0, "diff --git a/a b/a", "passed", False),
         ("", 0, "", "blocked", True),
@@ -433,6 +440,7 @@ def test_reviewer_verdict_requires_immutable_diff_from_bound_child(
     command: str, code: int, output: str, status: str, accepted: bool
 ) -> None:
     s = _start(stage="reviewer")
+    s.review_patch = "diff --git a/a b/a"
     _bind(s, role="pilot_reviewer")
     if command:
         _item(
@@ -967,20 +975,29 @@ def test_native_developer_context_uses_the_shared_launch_gate(
 
 
 @pytest.mark.parametrize(
-    ("output_complete", "segments_sent", "should_accept"),
+    ("is_large", "aggregate", "segments_sent", "should_accept"),
     [
-        (False, "complete", False),
-        (True, "missing", False),
-        (True, "duplicate", False),
-        (True, "wrong_output", False),
-        (True, "wrong_cwd", False),
-        (True, "wrong_command", False),
-        (True, "wrong_exit_code", False),
-        (True, "complete", True),
+        (False, "prefix", "complete", False),
+        (False, "complete", "missing", False),
+        (False, "complete", "duplicate", False),
+        (False, "complete", "wrong_output", False),
+        (False, "complete", "wrong_cwd", False),
+        (False, "complete", "wrong_command", False),
+        (False, "complete", "wrong_exit_code", False),
+        (False, "complete", "complete", True),
+        (True, "wrong_output", "complete", False),
+        (True, "wrong_command", "complete", False),
+        (True, "prefix", "missing", False),
+        (True, "prefix", "early", False),
+        (True, "prefix", "root", False),
+        (True, "prefix", "wrong_output", False),
+        (True, "prefix", "incremental", True),
+        (True, "prefix", "complete", True),
     ],
 )
 def test_reviewer_recovery_requires_exact_full_bound_evidence(
-    output_complete: bool,
+    is_large: bool,
+    aggregate: str,
     segments_sent: str,
     should_accept: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -989,10 +1006,24 @@ def test_reviewer_recovery_requires_exact_full_bound_evidence(
     patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+candidate\n"
     monkeypatch.setattr(native, "_MAX_SEGMENT_BYTES", 36)
     segments = native._review_segments(_REVIEW_COMMAND, patch)
-    assert segments is not None and len(segments) == 2
+    assert segments is not None and len(segments.commands) == 2
     session.review_patch = patch
-    session.recovery_segments = segments
+    session.recovery_segments = segments.commands
+    session.allow_review_prefix = is_large
     _bind(session, role="pilot_reviewer")
+    first, second = segments.commands.items()
+    if segments_sent == "early":
+        _item(
+            session,
+            "item/completed",
+            id="too-early",
+            type="commandExecution",
+            status="completed",
+            cwd=str(native._ROOT),
+            exitCode=0,
+            command=second[0],
+            aggregatedOutput=second[1],
+        )
     _item(
         session,
         "item/completed",
@@ -1009,19 +1040,23 @@ def test_reviewer_recovery_requires_exact_full_bound_evidence(
         status="completed",
         cwd=str(native._ROOT),
         exitCode=0,
-        command=_REVIEW_COMMAND,
-        aggregatedOutput=(
-            native._POWERSHELL_LOGIN_DIAGNOSTIC + patch if output_complete else patch[:23]
-        ),
+        command=_REVIEW_COMMAND + " | Out-Null"
+        if aggregate == "wrong_command"
+        else _REVIEW_COMMAND,
+        aggregatedOutput={
+            "complete": native._POWERSHELL_LOGIN_DIAGNOSTIC + patch,
+            "prefix": patch[:23],
+            "wrong_output": patch[:20] + "forged",
+            "wrong_command": patch,
+        }[aggregate],
     )
-    first, second = segments.items()
     if segments_sent == "duplicate":
         second = first
     for index, (command, output) in enumerate((first, second)):
         if index == 1:
-            if segments_sent == "missing":
+            if segments_sent in ("missing", "early", "root"):
                 continue
-            if segments_sent == "wrong_output":
+            if segments_sent in ("wrong_output", "incremental"):
                 output = output[:-2]
             if segments_sent == "wrong_command":
                 command += " | Out-Null"
@@ -1040,6 +1075,29 @@ def test_reviewer_recovery_requires_exact_full_bound_evidence(
             command=f'powershell.exe -NoProfile -Command "{command}"',
             aggregatedOutput=output.replace("\n", "\r\n"),
         )
+    if segments_sent == "incremental":
+        assert session.recovery_segments_seen == {first[0]}
+        _item(
+            session,
+            "item/completed",
+            id="segment-1-retry",
+            type="commandExecution",
+            status="completed",
+            cwd=str(native._ROOT),
+            exitCode=0,
+            command=second[0],
+            aggregatedOutput=second[1],
+        )
+    if segments_sent == "root":
+        # The coordinator's forwarded claims cannot fill the gap in the child turn.
+        _item(
+            session,
+            "item/completed",
+            root=True,
+            id="forwarded",
+            type="userMessage",
+            content=[{"type": "text", "text": f"{second[0]}\n{second[1]}"}],
+        )
     _item(
         session,
         "item/completed",
@@ -1049,8 +1107,8 @@ def test_reviewer_recovery_requires_exact_full_bound_evidence(
         text='{"status":"passed"}',
     )
     _finish(session)
-    assert session.review_output_complete is output_complete
-    assert session.review_output_incomplete is not output_complete
+    assert session.review_output_complete is (aggregate == "complete")
+    assert session.review_output_incomplete is (aggregate == "prefix")
     if should_accept:
         assert session.report() == '{"status":"passed"}'
     else:
@@ -1063,9 +1121,11 @@ def test_reviewer_segments_use_complete_utf8_lines(monkeypatch: pytest.MonkeyPat
     patch = "diff\n中文\n\nsecond line\n"
     segments = native._review_segments(_REVIEW_COMMAND, patch)
     assert segments is not None
-    assert tuple(segments.values()) == ("diff\n中文\n\n", "second line\n")
+    assert tuple(segments.commands.values()) == ("diff\n中文\n\n", "second line\n")
+    assert segments.byte_ranges == ((0, 13), (13, 25))
     assert [
-        command.removesuffix(f" {_REVIEW_COMMAND}").rsplit("' ", 1)[1] for command in segments
+        command.removesuffix(f" {_REVIEW_COMMAND}").rsplit("' ", 1)[1]
+        for command in segments.commands
     ] == [
         "0 13",
         "13 25",
@@ -1076,7 +1136,68 @@ def test_reviewer_segments_use_complete_utf8_lines(monkeypatch: pytest.MonkeyPat
     assert native._review_segments(_REVIEW_COMMAND, patch) is None
 
 
-@pytest.mark.parametrize("size", [100, 16_384, 16_385])
+@pytest.mark.parametrize("size", [160 * 1024, 192 * 1024])
+def test_large_review_budget_and_segments_cover_exact_utf8_patch(size: int) -> None:
+    header = "diff --git a/a b/a\n"
+    line = "+" + "中文" * 100 + "x" * 422 + "\n"
+    count, rest = divmod(size - len(header.encode("utf-8")), len(line.encode("utf-8")))
+    patch = header + line * count + "x" * (rest - 1) + "\n"
+    segments = native._review_segments(_REVIEW_COMMAND, patch)
+
+    assert segments is not None
+    assert 1 < len(segments.commands) <= 32
+    assert segments.byte_ranges[0][0] == 0 and segments.byte_ranges[-1][1] == size
+    for (start, end), (command, output) in zip(
+        segments.byte_ranges, segments.commands.items(), strict=True
+    ):
+        assert end - start <= 8192
+        assert command == segments.command_template.replace(
+            " __START__ __END__ ", f" {start} {end} "
+        )
+        assert output.encode("utf-8") == patch.encode("utf-8")[start:end]
+    assert "".join(segments.commands.values()) == patch
+    review = Mock()
+    assert native.PilotReviewEvidence(review, patch).output_token_budget == 100_000
+
+
+def test_review_diff_uses_only_git_outside_repository(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repository = tmp_path / "candidate"
+    repository.mkdir()
+    candidate_git = repository / "git.exe"
+    candidate_git.touch()
+    monkeypatch.setattr(native, "_ROOT", repository)
+    monkeypatch.setattr(shutil, "which", lambda _name: str(candidate_git))
+    with pytest.raises(FileNotFoundError, match="仓库外"):
+        native._immutable_review_diff("a" * 40, "b" * 40)
+    with pytest.raises(FileNotFoundError, match="仓库外"):
+        confirm_delivery._git_commit("status", root=repository)
+
+    tool_dir = tmp_path / "Git Tools"
+    tool_dir.mkdir()
+    trusted_git = tool_dir / "git.exe"
+    trusted_git.touch()
+    monkeypatch.setattr(shutil, "which", lambda _name: str(trusted_git))
+    command = native._immutable_review_diff("a" * 40, "b" * 40)
+    assert trusted_git.resolve().as_posix() in command
+    plan = native._review_segments(command, "diff --git a/fixture b/fixture\n")
+    assert plan is not None and trusted_git.resolve().as_posix() in plan.command_template
+    if os.name == "nt":
+        assert command.startswith("& '")
+        assert f"__START__ __END__ '{trusted_git.resolve().as_posix()}'" in plan.command_template
+
+
+def test_large_review_rejects_an_oversized_line_or_excess_segments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    header = "diff --git a/a b/a\n"
+    assert native._review_segments(_REVIEW_COMMAND, header + ("x" * 8192 + "\n") * 3) is None
+    monkeypatch.setattr(native, "_MAX_LARGE_REVIEW_SEGMENTS", 2)
+    assert native._review_segments(_REVIEW_COMMAND, header + "short\n" * 4000) is None
+
+
+@pytest.mark.parametrize("size", [100, 16_384, 16_385, 160 * 1024, 192 * 1024, 192 * 1024 + 1])
 def test_recovery_material_has_a_utf8_byte_limit(
     size: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1085,7 +1206,7 @@ def test_recovery_material_has_a_utf8_byte_limit(
     read = Mock(return_value=SimpleNamespace(returncode=0, stdout=data, stderr=b""))
     monkeypatch.setattr(native, "_git_commit", read)
     patch = native._complete_review_patch("a" * 40, "b" * 40)
-    if size <= 16_384:
+    if size <= 192 * 1024:
         assert patch == data.decode("utf-8")
     else:
         assert patch is None
