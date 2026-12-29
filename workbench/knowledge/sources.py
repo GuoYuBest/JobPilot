@@ -27,6 +27,9 @@ ROOT = Path(__file__).resolve().parents[2]
 _GUIDE = Path(__file__).with_name("lessons.md")
 # 逐条固定经复核的规范化内容，工作树的文档变更不能自行扩充引用范围。
 _REVIEWED = {
+    "审查输出截断后续审须传递工具预算": (
+        "3fa8d9a7774778873a40e6d15831e93a4c8bc614cfe0e2ea7a3727481a049dcc"
+    ),
     "返修候选净差异与暂存授权分别核对": (
         "c384eadb81045499314d9b8d177869a20ba2db6ffc1c93845ef8831b83daf15b"
     ),
