@@ -70,6 +70,17 @@ PILOT_NATIVE_COUNTERS = frozenset(
     }
 )
 PILOT_NATIVE_FIELDS = PILOT_NATIVE_COUNTERS | {"native_complete", "native_round"}
+PILOT_ROLE_SETTINGS_EVENT = "pilot.role.settings"
+PILOT_ROLE_SETTINGS_MESSAGE = "已记录角色运行配置"
+PILOT_SETTINGS_ROLES = {
+    "pilot": "总控 Agent",
+    "pilot_manager": "项目经理",
+    "pilot_developer": "开发 Agent",
+    "pilot_tester": "测试 Agent",
+    "pilot_reviewer": "只读审查 Agent",
+}
+PILOT_SETTINGS_EFFORTS = {"low": "低", "medium": "中", "high": "高"}
+PILOT_ROLE_SETTINGS_FIELDS = frozenset({"settings_role", "settings_revision", "settings_effort"})
 PILOT_STAGE_MESSAGES: dict[LiteralString, LiteralString] = {
     "pilot.plan.requested": "总控 Agent 开始判断规划",
     "pilot.plan.dispatched": "总控 Agent 同意委派项目经理",
@@ -532,7 +543,7 @@ def _write_standalone_event(
     event: LiteralString,
     message: LiteralString,
     level: int,
-    **fields: int | bool,
+    **fields: int | bool | str,
 ) -> None:
     trace = _RequestTrace(request_id, standalone_event=event)
     token = _request.set(trace)
@@ -584,6 +595,37 @@ def log_pilot_native_metrics(
     )
 
 
+def checked_pilot_role_settings(fields: dict[str, object]) -> dict[str, int | str]:
+    """只保留版本、受信角色和握手确认的档位。"""
+    role, revision, effort = (
+        fields.get("settings_role"),
+        fields.get("settings_revision"),
+        fields.get("settings_effort"),
+    )
+    if (
+        type(role) is not str
+        or role not in PILOT_SETTINGS_ROLES
+        or type(revision) is not int
+        or not 0 <= revision < 2**53
+        or type(effort) is not str
+        or effort not in PILOT_SETTINGS_EFFORTS
+    ):
+        raise ValueError("角色运行配置证据无效")
+    return {"settings_role": role, "settings_revision": revision, "settings_effort": effort}
+
+
+def log_pilot_role_settings(request_id: str, role: str, revision: int, effort: str) -> None:
+    """记录可信运行入口核实的角色、配置版本和档位。"""
+    if not PILOT_REQUEST_ID.fullmatch(request_id):
+        raise ValueError("角色运行配置需使用本轮规划编号")
+    data = checked_pilot_role_settings(
+        {"settings_role": role, "settings_revision": revision, "settings_effort": effort}
+    )
+    _write_standalone_event(
+        request_id, PILOT_ROLE_SETTINGS_EVENT, PILOT_ROLE_SETTINGS_MESSAGE, logging.INFO, **data
+    )
+
+
 def log_event(
     event: LiteralString,
     message: LiteralString,
@@ -602,12 +644,20 @@ def log_event(
         message = PILOT_NATIVE_MESSAGES[event]
         exc_info = False
         fields = dict(checked_pilot_native_metrics(dict(fields)))
+    elif event == PILOT_ROLE_SETTINGS_EVENT:
+        if not PILOT_REQUEST_ID.fullmatch(get_request_id()):
+            return
+        message = PILOT_ROLE_SETTINGS_MESSAGE
+        exc_info = False
+        fields = dict(checked_pilot_role_settings(dict(fields)))
     data: dict[str, object] = {}
     model, source = fields.pop("model", None), fields.pop("model_source", None)
     if is_model_label(event, model, source):
         data.update(model=model, model_source=source)
     for key, value in fields.items():
         if event in PILOT_NATIVE_MESSAGES and key in PILOT_NATIVE_FIELDS:
+            data[key] = value
+        elif event == PILOT_ROLE_SETTINGS_EVENT and key in PILOT_ROLE_SETTINGS_FIELDS:
             data[key] = value
         elif key in _METRICS and type(value) in (int, float, bool):
             data[key] = value

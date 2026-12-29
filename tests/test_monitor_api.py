@@ -519,7 +519,7 @@ def test_roles_expose_only_public_registry_fields(tmp_path: Path) -> None:
 
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == "no-store"
-    pilot, manager, developer, tester = response.json()
+    pilot, manager, developer, tester, reviewer = response.json()
     assert pilot == {
         "id": "pilot",
         "name": "总控 Agent",
@@ -535,6 +535,9 @@ def test_roles_expose_only_public_registry_fields(tmp_path: Path) -> None:
     assert set(tester) == set(pilot)
     assert tester["id"] == "pilot_tester" and tester["name"] == "测试 Agent"
     assert tester["description"] and tester["can_execute"] is True
+    assert set(reviewer) == set(pilot)
+    assert reviewer["id"] == "pilot_reviewer" and reviewer["name"] == "只读审查 Agent"
+    assert reviewer["description"] and reviewer["can_execute"] is False
 
 
 def test_roles_read_the_native_description_from_project_registration(
@@ -547,7 +550,10 @@ def test_roles_read_the_native_description_from_project_registration(
         'config_file = "private.toml"\n'
         "[agents.pilot_developer]\n"
         'description = "指定的开发职责"\n'
-        'config_file = "private-developer.toml"\n',
+        'config_file = "private-developer.toml"\n'
+        "[agents.pilot_reviewer]\n"
+        'description = "指定的只读审查职责"\n'
+        'config_file = "private-reviewer.toml"\n',
         encoding="utf-8",
     )
     monkeypatch.setattr("workbench.monitor.backend.monitor_api._CODEX_CONFIG", config)
@@ -564,6 +570,7 @@ def test_roles_read_the_native_description_from_project_registration(
         "指定的只读规划职责",
         "指定的开发职责",
         "指定的独立测试职责",
+        "指定的只读审查职责",
     ]
     assert "private.toml" not in response.text
     assert "private-developer.toml" not in response.text

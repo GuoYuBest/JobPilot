@@ -2,7 +2,7 @@
 
 [请求历史](History.tsx)在每张有日志的卡片里、时间下方右对齐显示耗时、Token 和工具调用次数。沿用该请求的 `Trace.elapsedMs`、`tokens(trace)`、`Trace.toolCount` 和 [现有格式化函数](labels.ts)。缺失的耗时和 Token 显示破折号，零值照常显示，日志窗口外的任务仅显示已保存的信息。窄栏按整项换行。详情标题栏的「恢复默认布局」复用 [DockReset](MonitorDock.tsx)，复制请求编号可在「请求与需求」或原任务面板中使用，错误筛选仍在事件日志中。直接展示已有日志投影，无需额外读取或 LangChain 回调。见[页面回归](pilot-flow.test.ts)。
 
-[角色管理](RoleManagement.tsx)进入 `#agents` 时复用同源 `request` 和 `useTaskRead` 读取角色注册表的公开字段，离开时取消在途请求，失败后可手动重试。表格展示名称、职责和执行权限。[导航回归](navigation.test.ts)核对刷新直达、空列表和异常响应。该页面只展示服务端角色元数据，LangChain 提示词、检索、模型和回调接口不参与展示。
+[角色管理](RoleManagement.tsx)进入 `#agents` 时复用同源 `request` 和 `useTaskRead` 读取角色注册表的公开字段，离开时取消在途请求，失败后可手动重试。表格展示名称、职责和执行权限。打开角色的[推理强度设置](RoleSettings.tsx)后读取当前档位和服务端核实的选项，可保存已验证的档位或恢复默认。保存带原配置版本和当前模型，回执与提交内容匹配后才提示成功。配置冲突或结果无法确认时，重新读取服务端状态后才能编辑。保存后的配置供新任务使用。只读审查 Agent 的设置入口沿用已有只读权限。[导航回归](navigation.test.ts)核对刷新直达、空列表和异常响应，[设置回归](agent-settings.test.ts)核对逐角色保存、读取、档位不可用、冲突和回执校验。浏览器复用现有请求与 React 状态，实际模型能力及任务配置由后端核验。
 
 [返修历史测试数据](task-fixtures.ts)用标准 `structuredClone` 复制计划。浅拷贝会让测试修改共享任务和依赖，导致同一进程中的后续用例读取到错误状态。[流程回归](execution-flow.test.ts)核对各次调用与原计划相互独立。该测试数据不进入产品运行流程。
 

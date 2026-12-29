@@ -12,6 +12,7 @@ from workbench.context.context_compression import estimate_tokens
 from workbench.logger import is_request_tracked, log_event
 from workbench.logger.codex_events import CodexEvents
 from workbench.logger.swe_usage import TurnMeter, start_meter
+from workbench.workflow.agent_settings import RoleEffort
 from workbench.workflow.intent.task_state import MonitoringInterruptedError, UnconfirmedResultError
 from workbench.workflow.intent.work_plan import DEVELOPERS
 from workbench.workflow.task_store import check_cancellation
@@ -19,7 +20,13 @@ from workbench.workflow.task_store import check_cancellation
 from .codex_workspace import build_child_environment, configured_codex_model, current_evaluation
 from .event_stream import read_event_stream
 from .execution_monitor import run_execution
-from .swe_driver import CODEX_EFFORT, PILOT_SANDBOX_MODE, PlanningStep, codex_effort, run_metered
+from .swe_driver import (
+    CODEX_EFFORT,
+    PILOT_SANDBOX_MODE,
+    PlanningStep,
+    codex_effort,
+    run_metered,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +40,7 @@ class CodexCall:
     standard_tools: bool
     summarized: bool
     native_role: bool = False
+    pilot_effort: RoleEffort | None = None
 
     def invoke(
         self,
@@ -92,7 +100,9 @@ class CodexCall:
             payload = prompt.encode("utf-8")
             if metrics is not None:
                 metrics.update(
-                    model=model, effort=codex_effort(self.native_role), context_chars=len(prompt)
+                    model=model,
+                    effort=codex_effort(self.native_role, self.pilot_effort),
+                    context_chars=len(prompt),
                 )
             env = build_child_environment()
             try:
@@ -121,6 +131,7 @@ class CodexCall:
                         standard_tools=standard_tools,
                         evaluation=evaluation,
                         native_role=self.native_role,
+                        pilot_effort=self.pilot_effort,
                         runtime_root=(
                             workspace.root
                             if workspace and workspace.runtime_policy and standard_tools

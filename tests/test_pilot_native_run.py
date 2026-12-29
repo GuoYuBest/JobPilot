@@ -5,18 +5,34 @@ import subprocess
 import tomllib
 from collections.abc import Callable
 from contextlib import nullcontext
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
 from unittest.mock import Mock
 
 import pytest
+from test_pilot_developer import _claim_test, _ready_test_worktree
+from test_pilot_developer import developer_project as developer_project
 
-from workbench.workflow import pilot_developer
+from workbench.logger import llm_log
+from workbench.models import codex_catalog
+from workbench.models.codex_workspace import read_native_role_definition
+from workbench.workflow import pilot_developer, pilot_quality_bridge, task_store
 from workbench.workflow import pilot_native_run as native
+from workbench.workflow.agent_settings import (
+    RoleSettings,
+    freeze_task_agent_settings,
+    save_agent_settings,
+)
 from workbench.workflow.pilot_developer import PilotDeveloperRun
+from workbench.workflow.pilot_review import PilotReviewRun
 from workbench.workflow.pilot_test_checks import PILOT_CHECK_COMMAND
-from workbench.workflow.pilot_tester import PilotTesterRun
+from workbench.workflow.pilot_tester import (
+    PilotTesterRun,
+    find_pilot_tester_run,
+    record_pilot_tester_stage,
+)
 
 
 def _send(session: native._Session, **event: Any) -> None:
@@ -40,6 +56,8 @@ def _start(
     callback: Callable[[], None] = lambda: None,
     *,
     stage: Literal["tester", "reviewer"] = "tester",
+    expected_model: str | None = None,
+    expected_effort: str | None = None,
 ) -> native._Session:
     reviewer = stage == "reviewer"
     profile = ":read-only" if reviewer else ":workspace"
@@ -49,6 +67,8 @@ def _start(
         "approved message",
         callback,
         review_command=_REVIEW_COMMAND if reviewer else None,
+        expected_model=expected_model,
+        expected_effort=expected_effort,
     )
     _reply(s, 1)
     _reply(s, 2, config={})
@@ -71,7 +91,14 @@ def _start(
     return s
 
 
-def _bind(s: native._Session, *, role: str = "pilot_tester", parent: str = "root") -> None:
+def _bind(
+    s: native._Session,
+    *,
+    role: str = "pilot_tester",
+    parent: str = "root",
+    model: str | None = None,
+    effort: str | None = None,
+) -> None:
     _reply(
         s,
         5,
@@ -79,11 +106,272 @@ def _bind(s: native._Session, *, role: str = "pilot_tester", parent: str = "root
             "id": "child",
             "parentThreadId": parent,
             "agentRole": role,
+            "model": model,
+            "reasoningEffort": effort,
             "source": {
                 "subAgent": {"thread_spawn": {"parent_thread_id": "root", "agent_role": s.role}}
             },
         },
     )
+
+
+@pytest.mark.parametrize(
+    ("model", "effort", "accepted"),
+    [
+        ("gpt-test", "high", True),
+        ("gpt-other", "high", False),
+        ("gpt-test", "low", False),
+        ("gpt-test", None, False),
+    ],
+)
+def test_settings_require_the_bound_childs_verified_model_and_effort(
+    model: str, effort: str | None, accepted: bool
+) -> None:
+    calls: list[bool] = []
+    session = _start(lambda: calls.append(True), expected_model="gpt-test", expected_effort="high")
+    _bind(session, model=model, effort=effort)
+    assert session.bound is accepted
+    assert calls == ([True] if accepted else [])
+    assert isinstance(session.error, native.PilotNativeRunError) is not accepted
+
+
+def test_settings_require_temporary_role_registration_before_thread_start(tmp_path: Path) -> None:
+    session = native._Session("tester", ":workspace", "approved material", lambda: None)
+    session.expected_role_file = tmp_path / "pilot-tester.toml"
+    _reply(session, 1)
+    _reply(session, 2, config={"agents": {"pilot_tester": {"config_file": "other.toml"}}})
+    assert isinstance(session.error, native.PilotNativeRunError)
+    assert not session.root
+
+
+@pytest.mark.parametrize("stage", ["manager", "developer", "tester", "reviewer"])
+def test_temporary_role_preserves_original_instructions_and_features(
+    stage: Literal["manager", "developer", "tester", "reviewer"], tmp_path: Path
+) -> None:
+    original_file, before = read_native_role_definition(f"pilot_{stage}")
+    original = original_file.read_bytes()
+    override, inherits_model = native._write_role_override(
+        stage,
+        RoleSettings(model="gpt-test", effort="high"),
+        tmp_path,
+    )
+    after = tomllib.loads(override.read_text(encoding="utf-8"))
+    assert override.parent == tmp_path
+    assert original_file.read_bytes() == original
+    assert inherits_model
+    assert after.pop("model_reasoning_effort") == "high"
+    assert after == before
+
+
+def test_unverified_manual_role_cannot_sign_configured_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        native,
+        "_task_role_settings",
+        lambda *args: (7, RoleSettings(model="gpt-test", effort="high")),
+    )
+    with pytest.raises(PermissionError):
+        native.require_verified_native_launch("a" * 32, "developer", "b" * 32)
+    token = native._VERIFIED_ROLE_LAUNCH.set(("a" * 32, "developer", "b" * 32))
+    try:
+        native.require_verified_native_launch("a" * 32, "developer", "b" * 32)
+        with pytest.raises(PermissionError):
+            native.require_verified_native_launch("a" * 32, "developer", "c" * 32)
+    finally:
+        native._VERIFIED_ROLE_LAUNCH.reset(token)
+
+
+def test_raw_bridge_rejects_configured_tester_before_start_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        native,
+        "_task_role_settings",
+        lambda *args: (7, RoleSettings(model="gpt-test", effort="high")),
+    )
+    transcript = StringIO()
+    host = pilot_quality_bridge._Host(StringIO(), transcript)
+    tester = PilotTesterRun(
+        task_id="a" * 32,
+        call_id="b" * 32,
+        developer_call_id="c" * 32,
+        candidate_tree="d" * 40,
+        check_ids=("fixed",),
+    )
+    with pytest.raises(PermissionError):
+        host.test(tester, "unused", lambda: pytest.fail("定制角色不得走外部启动"))
+    assert transcript.getvalue() == ""
+
+
+def test_configured_reviewer_uses_verified_child_and_removes_temp_definition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = PilotReviewRun(
+        task_id="a" * 32,
+        call_id="b" * 32,
+        developer_call_id="c" * 32,
+        test_call_id="d" * 32,
+        candidate_tree="b" * 40,
+    )
+    original = native._REVIEWER_FILE.read_bytes()
+    evidence: list[tuple[object, ...]] = []
+    files: list[Path] = []
+    settings = RoleSettings(model="gpt-test", effort="high")
+
+    def open_process(args: list[str], **kwargs: Any) -> nullcontext[SimpleNamespace]:
+        prefix = "agents.pilot_reviewer.config_file="
+        (setting,) = [option for option in args if option.startswith(prefix)]
+        assert all(
+            index + 1 < len(args) and "=" in args[index + 1]
+            for index, option in enumerate(args)
+            if option == "-c"
+        )
+        temporary = Path(json.loads(setting[len(prefix) :]))
+        files.append(temporary)
+        configured = tomllib.loads(temporary.read_text(encoding="utf-8"))
+        assert configured == tomllib.loads(original.decode()) | {"model_reasoning_effort": "high"}
+        assert temporary != native._REVIEWER_FILE
+        return nullcontext(SimpleNamespace(poll=lambda: 0))
+
+    def exchange(child: Any, session: native._Session, timeout: float) -> None:
+        _reply(session, 1)
+        _reply(session, 2, config={"agents": {"pilot_reviewer": {"config_file": str(files[-1])}}})
+        _reply(
+            session,
+            3,
+            thread={"id": "root", "ephemeral": True},
+            cwd=str(native._ROOT),
+            runtimeWorkspaceRoots=[str(native._ROOT)],
+            approvalPolicy="never",
+            activePermissionProfile={"id": ":read-only"},
+            sandbox={"type": "readOnly"},
+            model="gpt-test",
+        )
+        _notice(session, "turn/started", threadId="root", turn={"id": "root-turn"})
+        _reply(session, 4, turn={"id": "root-turn"})
+        _notice(
+            session,
+            "turn/started",
+            threadId="child",
+            turn={"id": "child-turn", "rootTurnId": "root-turn"},
+        )
+        _bind(session, role="pilot_reviewer", model="gpt-test", effort="high")
+        _item(
+            session,
+            "item/completed",
+            id="report",
+            type="agentMessage",
+            phase="final_answer",
+            text='{"status":"blocked"}',
+        )
+        _finish(session)
+
+    def on_started() -> None:
+        native.require_verified_native_launch(run.task_id, "reviewer", run.call_id)
+        evidence.append(("started",))
+
+    monkeypatch.setattr(native, "require_pilot_host", lambda: None)
+    monkeypatch.setattr(
+        native,
+        "_approved_context",
+        lambda *args: {"baseline_commit": "a" * 40, "immutable_diff_command": _REVIEW_COMMAND},
+    )
+    monkeypatch.setattr(native, "_complete_review_patch", lambda *args: None)
+    monkeypatch.setattr(native, "_task_role_settings", lambda *args: (7, settings))
+    monkeypatch.setattr(codex_catalog, "agent_effort_options", lambda _: ("gpt-test", ("high",)))
+    monkeypatch.setattr(
+        native, "get_development_settings", lambda: SimpleNamespace(enabled=True, logging=None)
+    )
+    monkeypatch.setattr(native, "configure_llm_logging", lambda _: None)
+    monkeypatch.setattr(native, "resolve_codex_cli", lambda _: "fake-codex")
+    monkeypatch.setattr(native, "build_child_environment", dict)
+    monkeypatch.setattr(native, "_pilot_mcp_overrides", lambda *args: [])
+    monkeypatch.setattr(llm_log, "log_pilot_role_settings", lambda *args: evidence.append(args))
+    monkeypatch.setattr(subprocess, "Popen", open_process)
+    monkeypatch.setattr(native, "_exchange", exchange)
+    assert (
+        native.run_pilot_native_role(
+            run.task_id,
+            stage="reviewer",
+            message="虚构审查",
+            authorized=True,
+            on_started=on_started,
+            run=run,
+            on_truncated_review=lambda _: None,
+        )
+        == '{"status":"blocked"}'
+    )
+    assert evidence == [("started",), (run.task_id, "pilot_reviewer", 7, "high")]
+    assert not files[0].exists()
+    assert native._REVIEWER_FILE.read_bytes() == original
+
+
+@pytest.mark.parametrize("mode", ["configured", "default", "historical"])
+def test_tester_start_persistence_requires_verified_configured_launch(
+    developer_project: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    developer_run = _ready_test_worktree(developer_project)
+    run = _claim_test(developer_run)
+    if mode != "default":
+        if mode == "configured":
+            monkeypatch.setattr(
+                codex_catalog, "agent_effort_options", lambda _: ("gpt-test", ("high",))
+            )
+            save_agent_settings(
+                "pilot_tester", RoleSettings(model="gpt-test", effort="high"), revision=0
+            )
+        with task_store.lock_task_store() as db, db:
+            db.execute("DELETE FROM pilot_agent_settings WHERE task_id=?", (run.task_id,))
+            if mode == "configured":
+                freeze_task_agent_settings(db, run.task_id)
+
+    if mode == "configured":
+        foreign_id = "f" * 32
+        rejected: tuple[tuple[str, native._RoleStage, str] | None, ...] = (
+            None,
+            (foreign_id, "tester", run.call_id),
+            (run.task_id, "developer", run.call_id),
+            (run.task_id, "tester", foreign_id),
+        )
+        for evidence in rejected:
+            token = native._VERIFIED_ROLE_LAUNCH.set(evidence)
+            try:
+                with pytest.raises(PermissionError, match="须用可信原生入口"):
+                    record_pilot_tester_stage(run=run, status="started")
+            finally:
+                native._VERIFIED_ROLE_LAUNCH.reset(token)
+            claimed = find_pilot_tester_run(task_id=run.task_id)
+            assert claimed is not None and claimed.run == run and claimed.state == "claimed"
+
+    evidence = (run.task_id, "tester", run.call_id) if mode == "configured" else None
+    token = native._VERIFIED_ROLE_LAUNCH.set(evidence)
+    try:
+        record_pilot_tester_stage(run=run, status="started")
+    finally:
+        native._VERIFIED_ROLE_LAUNCH.reset(token)
+    started = find_pilot_tester_run(task_id=run.task_id)
+    assert started is not None and started.run == run and started.state == "started"
+
+
+def test_bundled_catalog_uses_exact_model_and_ordinary_effort() -> None:
+    catalog = json.dumps(
+        {
+            "models": [
+                {"slug": "gpt-other", "supported_reasoning_levels": [{"effort": "medium"}]},
+                {
+                    "slug": "gpt-test",
+                    "supported_reasoning_levels": [
+                        {"effort": "high"},
+                        {"effort": "ultra"},
+                        {"effort": "low"},
+                    ],
+                },
+            ]
+        }
+    ).encode()
+    assert codex_catalog._bundled_efforts(catalog, "gpt-test") == ("low", "high")
+    assert codex_catalog._bundled_efforts(catalog, "gpt") == ()
 
 
 def _usage(

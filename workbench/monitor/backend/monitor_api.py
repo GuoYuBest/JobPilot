@@ -26,6 +26,7 @@ from workbench.evaluation.question_bank import QuestionBank, read_question_bank
 from workbench.logger.llm_log import get_llm_log_directory
 from workbench.workflow.task_store import TASK_ID_PATTERN
 
+from .agent_settings_api import AGENT_SETTINGS_PATH, create_agent_settings_router
 from .assist_api import ASSIST_PATH, create_assist_router
 from .candidate_api import CANDIDATE_ROUTES, create_candidate_router
 from .case_api import CASE_ROUTES, create_case_router
@@ -70,6 +71,7 @@ _JSON_ROUTES = (
     COMPARISON_PATH,
     DAILY_PATH,
     _ROLES_PATH,
+    AGENT_SETTINGS_PATH,
     "/api/rag/effects",
     *KNOWLEDGE_ROUTES,
     *CANDIDATE_ROUTES,
@@ -100,21 +102,19 @@ def _read_native_roles() -> list[_PublicRole]:
         for role_id, name, can_execute in (
             ("pilot_manager", "项目经理", False),
             ("pilot_developer", "开发 Agent", True),
+            ("pilot_tester", "测试 Agent", True),
+            ("pilot_reviewer", "只读审查 Agent", False),
         ):
-            description = registrations[role_id]["description"]
+            description = (
+                pilot_tester_description()
+                if role_id == "pilot_tester"
+                else registrations[role_id]["description"]
+            )
             if not isinstance(description, str) or not description.strip():
                 raise ValueError("原生角色缺少描述")
             roles.append(
                 _PublicRole(id=role_id, name=name, description=description, can_execute=can_execute)
             )
-        roles.append(
-            _PublicRole(
-                id="pilot_tester",
-                name="测试 Agent",
-                description=pilot_tester_description(),
-                can_execute=True,
-            )
-        )
     except (OSError, KeyError, ValueError, TypeError):
         raise HTTPException(503, "无法读取原生角色注册") from None
     return roles
@@ -217,6 +217,7 @@ def create_app(
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     app.middleware("http")(_check_access)
     app.include_router(create_task_router(feed if use_workspace else None))
+    app.include_router(create_agent_settings_router(enabled=use_workspace))
     app.include_router(create_knowledge_router(enabled=use_workspace))
     app.include_router(create_candidate_router(enabled=use_workspace))
     app.include_router(create_assist_router())

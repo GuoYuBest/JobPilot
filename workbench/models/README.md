@@ -89,7 +89,7 @@ LangChain `Runnable.batch` 无法证明开发变更归属或跨次工具权限�
 
 角色实例复用 LangChain 的 `ensure_config()` 读取本次调用的 `configurable`，不把分派状态写入共享模型。`DevelopmentSettings.resolve_role` 继续按[本机配置](../../backend/config/README.md#开发专用-codex)校验规划和角色建议，应用上限并选模型。建议只影响选模。
 
-日常工作台的五个 Codex 角色固定使用 `medium`，覆盖讨论、规划、开发、返修、测试和审查。分类、摘要和独立评测沿用 `low`。复用 [codex_command](codex_workspace.py) 传入一次 `model_reasoning_effort`，[App Server](swe_driver.py) 在 `turn/start` 指定同一档，握手档位缺失或不符时在发起推理前停止。[独立裁判](codex_judge.py)也使用 CLI 参数指定低档。LangChain 的调用配置无法控制外部进程的推理档位。见[协议回归](../../tests/test_swe_driver.py)。
+已登记工作台任务可为总控、原生项目经理、开发、独测及只读审查冻结推理档位。可选档位由[本机 Codex 目录](codex_catalog.py)中的模型能力与工作台策略上限共同确定。总控保持原有模型选择，复用 [codex_command](codex_workspace.py) 传入唯一档位，并由 [App Server](swe_driver.py) 核对模型、握手档位及本轮启动参数。定制的原生子角色经[可信宿主](../workflow/pilot_native_run.py)加载临时角色定义，宿主在签收开始前核对实际子线程的模型、档位及身份。采用默认配置的角色沿用现有启动策略，分类、摘要和独立评测保持 `low`。LangChain 负责调用上下文，外部推理档位和生效证据由 Codex 协议校验。见[总控回归](../../tests/test_reasoning_config.py)和[原生回归](../../tests/test_pilot_native_run.py)。
 
 [原生多 Agent 计量](native_usage.py)仅供 [JP-001 显式直连](../evaluation/README.md#jp-001-原生多-agent-直连)。在独立临时进程内核对唯一根请求和两条单轮子线程的起止、轮次和可用的父子关系。CLI 可能不发送子线程元数据，此时依据专用进程及线程生命周期关联。仅主线程完成可结束作答。复用 TurnMeter 分线程计量，LangChain 的 UsageMetadataCallbackHandler 与 Runnable.with_listeners 无法观察 CLI 内部交错的线程和工具通知。
 

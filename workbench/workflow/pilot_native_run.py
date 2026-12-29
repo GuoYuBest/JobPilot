@@ -1,5 +1,7 @@
 """可信桌面宿主在单个临时 App Server 中启动、核对并计量一名原生角色。"""
 
+from __future__ import annotations
+
 import json
 import os
 import re
@@ -7,14 +9,17 @@ import subprocess
 import sys
 import tomllib
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import ExitStack, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
+from hashlib import sha256
 from math import ceil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Lock
 from time import monotonic, monotonic_ns, sleep
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from backend.config import get_development_settings
 from workbench.agents.pilot import PilotDecision
@@ -27,6 +32,7 @@ from workbench.logger.swe_usage import TurnMeter
 from workbench.models.codex_workspace import (
     CHILD_MARKER,
     build_child_environment,
+    read_native_role_definition,
     resolve_codex_cli,
 )
 from workbench.models.event_stream import READ_SIZE, EventLines
@@ -45,12 +51,15 @@ from .pilot_submissions import (
 )
 from .pilot_test_checks import PILOT_CHECK_COMMAND, probe_pilot_check_mailbox
 from .pilot_tester import PilotTesterRun, verify_pilot_tester_candidate
-from .task_store import read_task_store
+from .task_store import lock_task_store, read_task_store
+
+if TYPE_CHECKING:
+    from .agent_settings import RoleId, RoleSettings
 
 _ROOT = Path(__file__).resolve().parents[2]
 type _RoleStage = PilotNativeStage | Literal["reviewer"]
 type _RoleRun = developer.PilotDeveloperRun | PilotTesterRun | PilotReviewRun
-_ROLES = {
+_ROLES: dict[_RoleStage, RoleId] = {
     "manager": "pilot_manager",
     "developer": "pilot_developer",
     "tester": "pilot_tester",
@@ -59,6 +68,9 @@ _ROLES = {
 _WORKSPACE_PROFILE = ":workspace"
 _LOCAL_ONLY = "sandbox_workspace_write.network_access=false"
 _REVIEWER_FILE = _ROOT / "workbench" / "agents" / "pilot-reviewer.toml"
+_VERIFIED_ROLE_LAUNCH: ContextVar[tuple[str, _RoleStage, str] | None] = ContextVar(
+    "pilot_verified_role_launch", default=None
+)
 _PREFLIGHT_SECONDS = 20
 _SANDBOX_TYPES = {
     ":read-only": "readOnly",
@@ -97,6 +109,151 @@ type _Object = dict[str, Any]
 
 class PilotNativeRunError(RuntimeError):
     """协议或结束状态无法核实。原宿主应保留原任务占用并核对现场。"""
+
+
+def _task_role_settings(task_id: str, stage: _RoleStage) -> tuple[int | None, RoleSettings | None]:
+    from .agent_settings import get_task_agent_settings
+
+    snapshot = get_task_agent_settings(task_id)
+    if snapshot is None:
+        return None, None
+    return snapshot.revision, snapshot.for_role(_ROLES[stage])
+
+
+def _has_overrides(settings: RoleSettings | None) -> bool:
+    return settings is not None and settings.effort is not None
+
+
+def require_unconfigured_native_launch(task_id: str, stage: _RoleStage) -> None:
+    """Raw desktop launches cannot apply a frozen role override."""
+    if _has_overrides(_task_role_settings(task_id, stage)[1]):
+        raise PermissionError("原任务已定制该角色，须由可信原生入口启动并核实配置")
+
+
+def require_verified_native_launch(task_id: str, stage: _RoleStage, call_id: str) -> None:
+    """Configured roles only accept starts signed by the binding runner."""
+    if _has_overrides(_task_role_settings(task_id, stage)[1]) and _VERIFIED_ROLE_LAUNCH.get() != (
+        task_id,
+        stage,
+        call_id,
+    ):
+        raise PermissionError("原任务已定制该角色，须用可信原生入口启动并核实配置")
+
+
+def verify_pilot_manager_settings(task_id: str, report: str | None) -> None:
+    """Bind a configured planning receipt to the exact output from the verified child."""
+    if not report or not _has_overrides(_task_role_settings(task_id, "manager")[1]):
+        return
+    with read_task_store() as db:
+        row = None
+        if (
+            db is not None
+            and db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' "
+                "AND name='pilot_manager_settings_receipts'"
+            ).fetchone()
+        ):
+            row = db.execute(
+                "SELECT digest FROM pilot_manager_settings_receipts WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+    if row != (sha256(report.strip().encode()).digest(),):
+        raise PermissionError("原项目经理已定制，须由可信原生入口核实启动配置及同轮回执")
+
+
+def _reserve_manager_settings(task_id: str) -> None:
+    with lock_task_store() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS pilot_manager_settings_receipts ("
+            "task_id TEXT PRIMARY KEY REFERENCES pilot_submissions(task_id), digest BLOB) STRICT"
+        )
+        if (
+            db.execute(
+                "INSERT INTO pilot_manager_settings_receipts (task_id) VALUES (?) "
+                "ON CONFLICT(task_id) DO NOTHING",
+                (task_id,),
+            ).rowcount
+            != 1
+        ):
+            raise PilotNativeRunError("已受理定制项目经理，须核对原调用")
+
+
+def _release_unstarted_manager_settings(task_id: str) -> None:
+    with lock_task_store() as db:
+        if (
+            db.execute(
+                "DELETE FROM pilot_manager_settings_receipts WHERE task_id=? AND digest IS NULL",
+                (task_id,),
+            ).rowcount
+            != 1
+        ):
+            raise PilotNativeRunError("无法核实未启动的定制项目经理占用")
+
+
+def _confirm_manager_settings(task_id: str, report: str) -> None:
+    with lock_task_store() as db, db:
+        if (
+            db.execute(
+                "UPDATE pilot_manager_settings_receipts SET digest=? "
+                "WHERE task_id=? AND digest IS NULL",
+                (sha256(report.strip().encode()).digest(), task_id),
+            ).rowcount
+            != 1
+        ):
+            raise PilotNativeRunError("无法签收定制项目经理回执")
+
+
+def _toml_string(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _write_role_override(
+    stage: _RoleStage, settings: RoleSettings, directory: Path
+) -> tuple[Path, bool]:
+    """Render a temporary copy of the role definition, preserving its feature settings."""
+    try:
+        if stage == "reviewer":
+            source = _REVIEWER_FILE
+            with source.open("rb") as handle:
+                baseline = tomllib.load(handle)
+        else:
+            source, baseline = read_native_role_definition(_ROLES[stage])
+    except (OSError, ValueError):
+        raise PilotNativeRunError("无法核实原生角色模板") from None
+    fields = baseline.copy()
+    features = fields.pop("features", {})
+    instructions = fields.get("developer_instructions")
+    allowed_fields = {"description", "developer_instructions", "model", "model_reasoning_effort"}
+    if (
+        not isinstance(instructions, str)
+        or fields.keys() - allowed_fields
+        or any(not isinstance(value, str) for value in fields.values())
+        or not isinstance(features, dict)
+        or any(
+            not re.fullmatch(r"[a-zA-Z0-9_-]+", key) or type(value) is not bool
+            for key, value in features.items()
+        )
+    ):
+        raise PilotNativeRunError("原生角色模板无法安全应用配置")
+    inherits_model = "model" not in fields
+    if settings.effort is not None:
+        if settings.model is None:
+            raise PilotNativeRunError("无法核实保存的原生模型型号")
+        if not inherits_model and fields["model"] != settings.model:
+            raise PilotNativeRunError("原生角色模型与任务冻结的模型不匹配")
+        fields["model_reasoning_effort"] = settings.effort
+    lines = [f"{key} = {_toml_string(value)}" for key, value in fields.items()]
+    if "features" in baseline:
+        lines.append("[features]")
+        lines.extend(f"{key} = {str(value).lower()}" for key, value in features.items())
+        fields["features"] = features
+    rendered = "\n".join(lines) + "\n"
+    if tomllib.loads(rendered) != fields:
+        raise PilotNativeRunError("无法核实临时角色配置")
+    target = directory / source.name
+    target.write_text(rendered, encoding="utf-8")
+    return target, inherits_model
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,6 +519,8 @@ class _Session:
         review_command: str | None = None,
         review_patch: str | None = None,
         recovery_segments: dict[str, str] | None = None,
+        expected_model: str | None = None,
+        expected_effort: str | None = None,
     ) -> None:
         self.role = _ROLES[stage]
         self.profile, self.message, self.on_started = profile, message, on_started
@@ -374,6 +533,10 @@ class _Session:
         self.spawn_id = ""
         self.waited_report: tuple[str, str] | None = None
         self.error: Exception | None = None
+        self.expected_model = expected_model
+        self.expected_effort = expected_effort
+        self.expected_role_file: Path | None = None
+        self.expected_parent_model: str | None = None
         self.review_command = review_command
         self.review_diff_read = False
         self.review_patch = review_patch
@@ -440,6 +603,11 @@ class _Session:
                 or any(_obj(server).get("enabled") is not False for server in servers.values())
             ):
                 raise PilotNativeRunError("无法确认已停用原生会话的 MCP 服务")
+            if self.expected_role_file is not None:
+                registrations = _obj(cfg.get("agents"))
+                role_file = _obj(registrations.get(self.role)).get("config_file")
+                if not isinstance(role_file, str) or Path(role_file) != self.expected_role_file:
+                    raise PilotNativeRunError("原生会话没有注册已冻结的角色配置")
             self.send(
                 "thread/start",
                 {
@@ -473,6 +641,10 @@ class _Session:
                 or sandbox.get("writableRoots")
             ):
                 raise PilotNativeRunError("无法确认原生临时根会话或权限配置")
+            if self.expected_parent_model is not None and result.get("model") != (
+                self.expected_parent_model
+            ):
+                raise PilotNativeRunError("原生会话继承的模型与任务冻结的模型不匹配")
             self.root = root
             self.send(
                 "turn/start",
@@ -499,6 +671,13 @@ class _Session:
                 or origin.get("agent_role") != self.role
             ):
                 raise PilotNativeRunError("原生子角色的实际角色或父线程不匹配")
+            if (
+                self.expected_model is not None
+                and thread.get("model") != self.expected_model
+                or self.expected_effort is not None
+                and thread.get("reasoningEffort") != self.expected_effort
+            ):
+                raise PilotNativeRunError("无法核实原生子角色应用了冻结的模型和推理强度")
             self.bound = True
             self.on_started()
 
@@ -808,6 +987,19 @@ def run_pilot_native_role(
         raise PilotNativeRunError("本宿主已有原生运行待完成")
     try:
         context = _approved_context(task_id, stage, run, dispatch)
+        revision, role_settings = _task_role_settings(task_id, stage)
+        configured = _has_overrides(role_settings)
+        if (
+            role_settings is not None
+            and role_settings.model is not None
+            and role_settings.effort is not None
+        ):
+            from workbench.models.codex_catalog import require_agent_effort
+
+            try:
+                require_agent_effort(_ROLES[stage], role_settings.model, role_settings.effort)
+            except ValueError as error:
+                raise PilotNativeRunError(str(error)) from None
         round_number = 0 if isinstance(run, PilotReviewRun) else _native_round(run)
         settings = get_development_settings()
         if not settings.enabled:
@@ -854,7 +1046,8 @@ def run_pilot_native_role(
         prompt = (
             f"你是协调进程。只通过原生 spawn_agent 启动一名 {_ROLES[stage]}，"
             "agent_type 必须精确匹配，"
-            "不得 fork 上下文。把以下宿主核准编号、范围及原始任务材料完整交给子角色。"
+            "不得 fork 上下文或指定 model、reasoning_effort。"
+            "把以下宿主核准编号、范围及原始任务材料完整交给子角色。"
             "只通过原生 wait 等待同一个子角色结束，超时继续等该子角色。禁止自行执行、再次委派、"
             "通知、查阅、调用其他工具或修改子角色回执。子角色结束后简短确认。\n"
             + json.dumps(context, ensure_ascii=False)
@@ -862,14 +1055,32 @@ def run_pilot_native_role(
             + message
             + recovery_note
         )
+
+        def started() -> None:
+            token = _VERIFIED_ROLE_LAUNCH.set((task_id, stage, run.call_id if run else ""))
+            try:
+                on_started()
+            finally:
+                _VERIFIED_ROLE_LAUNCH.reset(token)
+            if revision is not None and session.expected_effort is not None:
+                from workbench.logger.llm_log import log_pilot_role_settings
+
+                log_pilot_role_settings(task_id, session.role, revision, session.expected_effort)
+
         session = _Session(
             stage,
             profile,
             prompt,
-            on_started,
+            started,
             review_command=context.get("immutable_diff_command"),
             review_patch=patch,
             recovery_segments=segments if review_recovery is not None else None,
+            expected_model=role_settings.model
+            if configured and role_settings is not None
+            else None,
+            expected_effort=role_settings.effort
+            if configured and role_settings is not None
+            else None,
         )
         args = [
             executable,
@@ -908,31 +1119,55 @@ def run_pilot_native_role(
         if stage == "manager":
             args.extend(("--disable", "shell_tool"))
         if stage == "tester":
-            args.extend(pilot_tester_role_args())
+            tester_args = pilot_tester_role_args()
+            args.extend(tester_args[:2] if configured else tester_args)
         elif stage == "reviewer":
             with _REVIEWER_FILE.open("rb") as role_file:
                 description = json.dumps(tomllib.load(role_file)["description"], ensure_ascii=False)
-            args.extend(
-                (
-                    "-c",
-                    f"agents.pilot_reviewer.description={description}",
-                    "-c",
-                    f"agents.pilot_reviewer.config_file={json.dumps(_REVIEWER_FILE.as_posix())}",
+            args.extend(("-c", f"agents.pilot_reviewer.description={description}"))
+            if not configured:
+                args.extend(
+                    (
+                        "-c",
+                        f"agents.pilot_reviewer.config_file={json.dumps(_REVIEWER_FILE.as_posix())}",
+                    )
                 )
-            )
+        should_reserve_manager = configured and stage == "manager"
         clean_finish = False
         try:
-            env = build_child_environment()
-            args.extend(_pilot_mcp_overrides(args, _ROOT, env, ceil(timeout_seconds)))
-            with subprocess.Popen(
-                args,
-                cwd=_ROOT,
-                env=env,
-                bufsize=0,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-            ) as child:
+            with ExitStack() as resources:
+                if configured and role_settings is not None:
+                    temp = resources.enter_context(TemporaryDirectory(prefix="jobpilot-role-"))
+                    override_file, inherits_model = _write_role_override(
+                        stage, role_settings, Path(temp)
+                    )
+                    session.expected_role_file = override_file
+                    if inherits_model:
+                        session.expected_parent_model = role_settings.model
+                    config_file = _toml_string(override_file.as_posix())
+                    args.extend(("-c", f"agents.{session.role}.config_file={config_file}"))
+                env = build_child_environment()
+                args.extend(_pilot_mcp_overrides(args, _ROOT, env, ceil(timeout_seconds)))
+                if should_reserve_manager:
+                    _reserve_manager_settings(task_id)
+                try:
+                    process = subprocess.Popen(
+                        args,
+                        cwd=_ROOT,
+                        env=env,
+                        bufsize=0,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except OSError:
+                    if should_reserve_manager:
+                        _release_unstarted_manager_settings(task_id)
+                        raise PilotNativeRunError(
+                            "定制项目经理原生进程创建失败，可用原任务重试"
+                        ) from None
+                    raise
+                child = resources.enter_context(process)
                 try:
                     _exchange(child, session, timeout_seconds)
                 finally:
@@ -940,6 +1175,8 @@ def run_pilot_native_role(
                         child.kill()
                         child.wait()
             report = session.report()
+            if should_reserve_manager:
+                _confirm_manager_settings(task_id, report)
             clean_finish = True
             if (
                 on_truncated_review is not None

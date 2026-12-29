@@ -478,6 +478,10 @@ def record_pilot_developer_stage(
     require_pilot_host()
     if not isinstance(run, PilotDeveloperRun) or status not in _TRANSITIONS:
         raise ValueError("开发 Agent 阶段回执无效")
+    if status == "started":
+        from .pilot_native_run import require_verified_native_launch
+
+        require_verified_native_launch(run.task_id, "developer", run.call_id)
     if status != "started" and execution_stopped is not True:
         raise ValueError("须先核实开发 Agent 及其写入操作已结束")
     if report is None and status in ("ready", "blocked"):

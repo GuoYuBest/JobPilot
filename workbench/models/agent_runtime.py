@@ -17,6 +17,7 @@ from backend.config import AgentProvider as AgentProvider
 from backend.config import DevelopmentSettings
 from workbench.agents import Role
 from workbench.logger import is_current_request
+from workbench.workflow.agent_settings import RoleEffort
 
 from .codex_model import CodexChatModel
 from .codex_workspace import evaluation_root, in_evaluation
@@ -63,12 +64,22 @@ def bind_evaluation_request(
 
 
 @dataclass(frozen=True, slots=True)
+class PilotConfiguration:
+    """本轮可信宿主提供的任务配置，不含提示词正文。"""
+
+    revision: int
+    effort: RoleEffort | None
+    model: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class _AgentRequest:
     provider: AgentProvider
     request_id: str
     test_targets: tuple[str, ...]
     settings: DevelopmentSettings
     trial: EvaluationPolicy | None
+    pilot_configuration: PilotConfiguration | None
 
 
 _active: ContextVar[_AgentRequest] = ContextVar("jobpilot_agent")
@@ -81,11 +92,17 @@ def agent_session(
     test_targets: tuple[str, ...],
     settings: DevelopmentSettings,
     trial: EvaluationPolicy | None,
+    *,
+    pilot_configuration: PilotConfiguration | None = None,
 ) -> Iterator[None]:
     """跨分类和角色绑定同一后端。丢失上下文时禁止回落到默认模型。"""
     if provider not in ("codex", "gemma") or not is_current_request(request_id):
         raise ValueError("Agent 请求无效")
-    token = _active.set(_AgentRequest(provider, request_id, test_targets, settings, trial))
+    if pilot_configuration is not None and (provider != "codex" or trial or in_evaluation()):
+        raise ValueError("角色配置仅可用于日常 Pilot 请求")
+    token = _active.set(
+        _AgentRequest(provider, request_id, test_targets, settings, trial, pilot_configuration)
+    )
     try:
         yield
     finally:
@@ -118,8 +135,27 @@ class AgentModel(BaseChatModel):
         if request_id != config.get("jobpilot_request_id") or not is_current_request(request_id):
             raise RuntimeError("Agent 请求编号不一致")
         if request.provider == "codex":
-            model = CodexChatModel(settings=request.settings, role=self.role, cache=False)
-            return model._generate(messages, stop, run_manager, **kwargs)
+            pilot_configuration = request.pilot_configuration
+            if pilot_configuration is not None and self.role is not Role.PILOT:
+                raise ValueError("不能将 Pilot 配置传给其他角色")
+            model = CodexChatModel(
+                settings=request.settings,
+                role=self.role,
+                cache=False,
+                pilot_effort=pilot_configuration.effort if pilot_configuration else None,
+                pilot_model=pilot_configuration.model if pilot_configuration else None,
+            )
+            result = model._generate(messages, stop, run_manager, **kwargs)
+            if pilot_configuration is not None and pilot_configuration.effort is not None:
+                from workbench.logger.llm_log import log_pilot_role_settings
+
+                log_pilot_role_settings(
+                    request_id,
+                    "pilot",
+                    pilot_configuration.revision,
+                    pilot_configuration.effort,
+                )
+            return result
         if stop or kwargs or self.cache is not False:
             raise ValueError("不支持的本机 Agent 参数")
         if in_evaluation():

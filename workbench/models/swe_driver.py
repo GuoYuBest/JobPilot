@@ -36,6 +36,7 @@ from workbench.tools.file_snapshot import read_snapshot
 from workbench.tools.read_metrics import current_read_requests
 from workbench.tools.search_delivery import filter_search_results
 from workbench.tools.tool_reply import ToolBody, decode_reply
+from workbench.workflow.agent_settings import RoleEffort
 from workbench.workflow.intent.execution_report import ExecutionReport
 from workbench.workflow.intent.output_schema import parse_role_output
 from workbench.workflow.intent.task_state import (
@@ -68,13 +69,17 @@ PILOT_SANDBOX_MODE = "danger-full-access"
 PILOT_PERMISSION_PROFILE = ":danger-full-access"
 
 
-def codex_effort(native_role: bool) -> str:
-    """日常工作台角色固定使用中档，其余 Codex 调用沿用低档。"""
+def codex_effort(native_role: bool, pilot_effort: RoleEffort | None = None) -> str:
+    """保留现有默认档，可信 Pilot 调用可显式指定常规档位。"""
+    if pilot_effort is not None:
+        if not native_role or pilot_effort not in ("low", "medium", "high"):
+            raise ValueError("Pilot 推理档位仅适用于日常角色")
+        return pilot_effort
     return "medium" if native_role else CODEX_EFFORT
 
 
-def codex_effort_option(native_role: bool) -> str:
-    return f'model_reasoning_effort="{codex_effort(native_role)}"'
+def codex_effort_option(native_role: bool, pilot_effort: RoleEffort | None = None) -> str:
+    return f'model_reasoning_effort="{codex_effort(native_role, pilot_effort)}"'
 
 
 _READ_WINDOW_SECONDS = 0.040
@@ -164,6 +169,7 @@ class _Session:
         evaluation_effort: str | None = CODEX_EFFORT,
         is_parent: bool = False,
         native_role: bool = False,
+        pilot_effort: RoleEffort | None = None,
     ) -> None:
         # 只消费宿主 codex_command 生成的参数，拒绝不认识的新开关。
         if (
@@ -197,8 +203,12 @@ class _Session:
                 options[flag] = value
             else:
                 raise ValueError("不支持的 SWE 参数")
-        self.effort = codex_effort(native_role)
-        if evaluation_effort != CODEX_EFFORT or efforts != [codex_effort_option(native_role)]:
+        if pilot_effort is not None and events.role is not Role.PILOT:
+            raise ValueError("非 Pilot 会话不能覆盖推理档位")
+        self.effort = codex_effort(native_role, pilot_effort)
+        if evaluation_effort != CODEX_EFFORT or efforts != [
+            codex_effort_option(native_role, pilot_effort)
+        ]:
             raise ValueError(f"Codex 推理档位必须唯一指定为 {self.effort}")
         self.cwd = cwd
         self.evaluation = evaluation
@@ -1530,6 +1540,7 @@ def run_metered(
     runtime_root: Path | None = None,
     evaluation_effort: str | None = CODEX_EFFORT,
     native_role: bool = False,
+    pilot_effort: RoleEffort | None = None,
     development_recovery_budget: int | None = None,
     test_receipt_recovery: bool = False,
 ) -> None:
@@ -1549,6 +1560,7 @@ def run_metered(
             runtime_root=runtime_root,
             evaluation_effort=evaluation_effort,
             native_role=native_role,
+            pilot_effort=pilot_effort,
         )
         if session.profile == PILOT_PERMISSION_PROFILE:
             session.args.extend(_pilot_mcp_overrides(session.args, cwd, env, timeout))

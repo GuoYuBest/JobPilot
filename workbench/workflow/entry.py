@@ -30,7 +30,12 @@ from workbench.logger import (
     request_context,
 )
 from workbench.logger.llm_log import PILOT_REQUEST_ID, log_pilot_stage
-from workbench.models.agent_runtime import AgentModel, AgentProvider, agent_session
+from workbench.models.agent_runtime import (
+    AgentModel,
+    AgentProvider,
+    PilotConfiguration,
+    agent_session,
+)
 from workbench.models.material_selection import use_gemma_material
 from workbench.workflow.intent import RouteResult
 from workbench.workflow.intent.output_schema import parse_role_output
@@ -40,6 +45,7 @@ from workbench.workflow.intent.task_state import (
     UnconfirmedResultError,
 )
 
+from .agent_settings import get_task_agent_settings
 from .chat_request import ChatRequest
 from .pilot_developer import (
     PilotDeveloperRun,
@@ -50,8 +56,8 @@ from .pilot_developer import (
     record_pilot_developer_stage,
     reserve_direct_route,
     save_pilot_developer_review,
-    verify_pilot_developer_launch,
 )
+from .pilot_developer import verify_pilot_developer_launch as _verify_pilot_developer_launch
 from .pilot_repair import (
     PilotRepairReview,
     find_pilot_repair_history,
@@ -147,6 +153,15 @@ def run_pilot(text: str, *, task_id: str) -> PilotDecision:
     return _invoke_pilot(text, task_id=task_id)
 
 
+def verify_pilot_developer_launch(*, run: PilotDeveloperRun, authorized: bool) -> tuple[str, ...]:
+    """为未定制角色的桌面按名启动提供写入清单。"""
+    from .pilot_native_run import require_unconfigured_native_launch
+
+    paths = _verify_pilot_developer_launch(run=run, authorized=authorized)
+    require_unconfigured_native_launch(run.task_id, "developer")
+    return paths
+
+
 def begin_pilot_planning(
     text: str, *, task_id: str, submission_id: str
 ) -> PilotDecision | PilotSubmission:
@@ -156,7 +171,8 @@ def begin_pilot_planning(
     validate_submission_id(submission_id)
     snapshot = _validate_pilot_call(text)
     owner = get_pilot_owner()
-    existing = reserve_pilot_submission(owner, submission_id, task_id)
+    with use_development_snapshot(snapshot):
+        existing = reserve_pilot_submission(owner, submission_id, task_id)
     if existing is not None:
         return existing
     try:
@@ -214,6 +230,9 @@ def review_pilot_manager(
 
     allowed = {"stop"}
     if manager is not None:
+        from .pilot_native_run import verify_pilot_manager_settings
+
+        verify_pilot_manager_settings(dispatch.task_id, report)
         if manager.status in ("ready", "clarify"):
             allowed.add("clarify")
         if manager.status == "ready":
@@ -406,8 +425,22 @@ def _invoke_pilot(
         try:
             if not is_request_tracked(request_id):
                 raise MonitoringInterruptedError("无法记录本次 Pilot 调用")
+            frozen = get_task_agent_settings(planning_request_id) if planning_request_id else None
+            role_settings = frozen.for_role("pilot") if frozen is not None else None
+            pilot_configuration = (
+                PilotConfiguration(frozen.revision, role_settings.effort, role_settings.model)
+                if frozen is not None and role_settings is not None
+                else None
+            )
             with (
-                agent_session("codex", request_id, (), settings, None),
+                agent_session(
+                    "codex",
+                    request_id,
+                    (),
+                    settings,
+                    None,
+                    pilot_configuration=pilot_configuration,
+                ),
                 agent_call_context(request_id, Role.PILOT),
             ):
                 pilot = get_agent(Role.PILOT, _get_service().model)

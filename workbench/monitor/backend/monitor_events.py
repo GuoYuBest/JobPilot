@@ -22,9 +22,15 @@ from workbench.logger.llm_log import (
     PILOT_NATIVE_FIELDS,
     PILOT_NATIVE_MESSAGES,
     PILOT_REQUEST_ID,
+    PILOT_ROLE_SETTINGS_EVENT,
+    PILOT_ROLE_SETTINGS_FIELDS,
+    PILOT_ROLE_SETTINGS_MESSAGE,
+    PILOT_SETTINGS_EFFORTS,
+    PILOT_SETTINGS_ROLES,
     PILOT_STAGE_MESSAGES,
     REQUEST_ID_PATTERN,
     checked_pilot_native_metrics,
+    checked_pilot_role_settings,
     is_agent_call_event,
     is_event_label,
 )
@@ -37,6 +43,7 @@ _MESSAGES = {
     **dict(DESKTOP_FAILURES.values()),
     **PILOT_STAGE_MESSAGES,
     **PILOT_NATIVE_MESSAGES,
+    PILOT_ROLE_SETTINGS_EVENT: PILOT_ROLE_SETTINGS_MESSAGE,
     **{event: SKIP_MESSAGES[reason] for event, reason in SKIP_EVENTS.items()},
     "log.unavailable": "开发日志文件不可用",
     "config.failed": "开发配置加载失败",
@@ -196,6 +203,14 @@ class MonitorEvent(BaseModel):
     failed_tool_count: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
     native_complete: bool | None = Field(default=None, exclude_if=lambda v: v is None)
     native_round: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    settings_role: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    settings_revision: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    settings_effort: str | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @field_validator("settings_role", "settings_revision", "settings_effort", mode="before")
+    @classmethod
+    def limit_settings_evidence(cls, value: object, info: ValidationInfo) -> object:
+        return value if info.data.get("event") == PILOT_ROLE_SETTINGS_EVENT else None
 
     @field_validator(
         "input_tokens",
@@ -247,6 +262,13 @@ class MonitorEvent(BaseModel):
 
     @override
     def model_post_init(self, context: object) -> None:
+        if self.event == PILOT_ROLE_SETTINGS_EVENT:
+            fields = {name: getattr(self, name) for name in PILOT_ROLE_SETTINGS_FIELDS}
+            checked_pilot_role_settings(fields)
+            fixed = {"event", "request_id", "timestamp", "level"} | PILOT_ROLE_SETTINGS_FIELDS
+            for name in type(self).model_fields.keys() - fixed:
+                object.__setattr__(self, name, None)
+            return
         if self.event in PILOT_NATIVE_MESSAGES:
             fields = {name: getattr(self, name) for name in PILOT_NATIVE_FIELDS}
             # 既有耗时字段在 API 上为浮点数，原生入口只接受整数毫秒。
@@ -300,7 +322,9 @@ class MonitorEvent(BaseModel):
         if value not in _MESSAGES:
             raise ValueError("事件类型不在白名单中")
         if (
-            value in PILOT_STAGE_MESSAGES or value in PILOT_NATIVE_MESSAGES
+            value in PILOT_STAGE_MESSAGES
+            or value in PILOT_NATIVE_MESSAGES
+            or value == PILOT_ROLE_SETTINGS_EVENT
         ) and not PILOT_REQUEST_ID.fullmatch(info.data.get("request_id", "")):
             raise ValueError("总控阶段事件需使用本轮规划编号")
         return value
@@ -347,6 +371,10 @@ class MonitorEvent(BaseModel):
 
     @computed_field
     def message(self) -> str:
+        if self.event == PILOT_ROLE_SETTINGS_EVENT and self.settings_role is not None:
+            role = PILOT_SETTINGS_ROLES[self.settings_role]
+            effort = PILOT_SETTINGS_EFFORTS.get(self.settings_effort or "", "未核实")
+            return f"{role} · 配置版本 {self.settings_revision} · 推理强度 {effort}"
         message = _MESSAGES[self.event]
         label = self.request_summary or self.tool_action or self.tool_name
         return " · ".join(

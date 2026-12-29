@@ -11,6 +11,7 @@ from workbench.logger.llm_log import PILOT_REQUEST_ID
 from workbench.models.codex_workspace import CHILD_MARKER, in_evaluation
 from workbench.monitor import get_monitor_url
 
+from .agent_settings import freeze_task_agent_settings
 from .task_store import TaskConflictError, lock_task_store, read_task_store
 
 type PlanningStatus = Literal["unconfirmed", "decision_recorded", "failed"]
@@ -120,6 +121,7 @@ def reserve_pilot_submission(
             "INSERT INTO pilot_submissions VALUES (?, ?, ?, 'unconfirmed')",
             (task_id, owner, submission_id),
         )
+        freeze_task_agent_settings(db, task_id)
     return None
 
 

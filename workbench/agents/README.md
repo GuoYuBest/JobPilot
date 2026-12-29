@@ -16,6 +16,8 @@
 
 [项目经理提示词](prompts/pilot-manager.md)由[同步命令](prompts/README.md#维护方式)写入 [pilot-manager.toml](pilot-manager.toml)。该配置还保存原生角色的能力限制。[PilotManagerReport](pilot_manager.py) 校验规划回执。[项目级 Codex 配置](../../.codex/config.toml) 将角色名 `pilot_manager` 注册到这份定义。
 
+首次登记会冻结角色管理中的显式档位。宿主读取 [`get_task_agent_settings`](../workflow/agent_settings.py) 确认该角色是否使用显式档位。项目经理设置了档位时，使用 [`run_pilot_native_role`](../workflow/README.md#原生角色运行与计量) 的 `stage="manager"`，传入本轮 `dispatch` 并使用原样返回的回执。开发或测试角色设置了档位时，同一入口接收已认领的 `run`，按原阶段回调签收。独测和返修可由 `--pilot-workflow` 在原宿主会话内推进。默认档位沿用按名派发；显式档位由可信宿主核对实际子角色的模型、档位和身份。
+
 范围明确、已获本轮修改授权的新开发任务先经过下列规划流程。使用 `Pilot 规划 ` 时，宿主只汇报规划和缺口。
 
 1. 首次接受这项工作时，宿主为该次提交生成 `uuid4().hex`，将它与本聊天中的发起请求绑定并保留为 `submission_id`。只有明确的新工作生成新标识。补充、重复提交和结果未确认时沿用该标识，不能确认原标识时先核对原任务。调用 [`begin_pilot_planning(text, task_id=task_id, submission_id=submission_id)`](../workflow/entry.py)，其中 `task_id` 是拟分配的任务 UUID。仅首次调用返回同一编号和 `plan` 决策时继续委派。收到 `PilotSubmission` 重复提交回执时，用其中的原编号查状态，不再派发。只需查询时，调用 `find_pilot_submission(submission_id=submission_id)`。

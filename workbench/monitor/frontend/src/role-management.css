@@ -22,6 +22,7 @@
   border-bottom: 0;
 }
 .role-list th:first-child,
+.role-list :is(th, td):nth-child(3),
 .role-list :is(th, td):last-child {
   width: 1%;
   white-space: nowrap;
@@ -37,4 +38,48 @@
 }
 .role-message p {
   margin: 0 0 12px;
+}
+
+.role-configuration {
+  margin-block: 20px;
+  padding: 20px;
+}
+
+.role-configuration-header,
+.role-configuration-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.role-configuration-header {
+  justify-content: space-between;
+}
+
+.role-configuration form {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  margin-block-start: 16px;
+}
+
+.role-configuration select {
+  min-width: 200px;
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.role-configuration small {
+  color: var(--sub);
+}
+
+.role-configuration form p {
+  margin: 0;
+}
+
+.role-configuration-actions {
+  margin-block-start: 4px;
 }

@@ -29,6 +29,7 @@ from workbench.logger import (
     shutdown_llm_logging,
 )
 from workbench.logger.event_labels import MATERIAL_FAILURES, RECEIPT_ISSUES
+from workbench.logger.llm_log import log_pilot_role_settings
 from workbench.monitor.backend.monitor_events import MonitorEvent
 
 
@@ -41,6 +42,32 @@ def _reset_logging() -> Iterator[None]:
 
 def _read_events(directory: Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in (directory / "llm.jsonl").read_text("utf-8").splitlines()]
+
+
+def test_role_settings_evidence_only_projects_the_confirmed_version(tmp_path: Path) -> None:
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    task_id = "a" * 32
+    log_pilot_role_settings(task_id, "pilot_developer", 3, "high")
+    log_pilot_role_settings(task_id, "pilot_tester", 3, "low")
+    log_pilot_role_settings(task_id, "pilot_reviewer", 3, "medium")
+    with pytest.raises(ValueError, match="证据无效"):
+        log_pilot_role_settings(task_id, "原始补充文字", 3, "high")
+    rows = _read_events(tmp_path)
+    assert len(rows) == 3
+    assert rows[0]["settings_revision"] == 3 and rows[0]["settings_effort"] == "high"
+    assert rows[1]["settings_effort"] == "low"
+    reviewer = MonitorEvent.model_validate_json(json.dumps(rows[2]))
+    assert reviewer.model_dump()["message"] == "只读审查 Agent · 配置版本 3 · 推理强度 中"
+    raw = rows[0] | {"message": "模拟原始补充文字", "supplement": "模拟原始补充文字"}
+    projected = MonitorEvent.model_validate_json(json.dumps(raw))
+    assert projected.request_id == task_id
+    assert projected.model_dump()["message"] == "开发 Agent · 配置版本 3 · 推理强度 高"
+    assert "模拟原始补充文字" not in projected.model_dump_json()
+    invalid = {key: value for key, value in rows[1].items() if key != "settings_effort"}
+    with pytest.raises(ValueError, match="证据无效"):
+        MonitorEvent.model_validate_json(json.dumps(invalid))
+    unrelated = MonitorEvent.model_validate_json(json.dumps(rows[0] | {"event": "request.started"}))
+    assert unrelated.settings_revision is None
 
 
 def test_material_reasons_are_scoped_to_failed_selections(tmp_path: Path) -> None:

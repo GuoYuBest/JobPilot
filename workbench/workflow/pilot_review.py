@@ -382,7 +382,12 @@ def verify_pilot_review_candidate(
 
 def record_pilot_review_started(run: PilotReviewRun) -> None:
     """仅在可信宿主核实独立角色已启动后签收。"""
+    from .pilot_native_run import require_verified_native_launch
+
     require_pilot_host()
+    if not isinstance(run, PilotReviewRun):
+        raise ValueError("须提供原只读审查调用")
+    require_verified_native_launch(run.task_id, "reviewer", run.call_id)
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         _verify_stage(db, run, "claimed")

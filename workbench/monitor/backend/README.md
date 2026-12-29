@@ -85,7 +85,9 @@ POST `/api/cases/review` 限 32 KiB，按[严格契约](../../capture/cases.py)�
 
 ## 角色管理
 
-`GET /api/roles` 复用本机同源访问校验，按 `{id, name, description, can_execute}` 返回 Pilot、原生项目经理、开发 Agent 和测试 Agent。项目经理和开发 Agent 的公开描述来自[项目 Codex 注册](../../../.codex/config.toml)。测试 Agent 的公开描述来自与宿主注册参数共用的[固定 TOML](../../agents/pilot-tester.toml)。开发和测试角色的 `can_execute` 分别表示执行开发和测试的职责，角色的实际可选及权限由宿主核实。接口只读且不接受查询参数，响应不包含提示词或工具权限。见[监测接口回归](../../../tests/test_monitor_api.py)。
+`GET /api/roles` 复用本机同源访问校验，按 `{id, name, description, can_execute}` 返回 Pilot、原生项目经理、开发 Agent、测试 Agent 和只读审查 Agent。项目经理、开发和只读审查 Agent 的公开描述来自[项目 Codex 注册](../../../.codex/config.toml)。测试 Agent 的公开描述来自与宿主注册参数共用的[固定 TOML](../../agents/pilot-tester.toml)。角色的实际可选及执行权限由宿主核实。见[监测接口回归](../../../tests/test_monitor_api.py)。
+
+`GET /api/agent-settings` 返回当前版本、各角色的有效模型能力和已保存档位。`POST /api/agent-settings` 接收一个角色的 `role`、`revision`、`effort` 和设置时核实的 `expected_model`，使用 `effort: null` 恢复默认。接口复用本机同源和 JSON 限长校验。版本或模型变化返回 409；当前模型支持且符合项目策略的低、中、高档可以保存。独立日志服务禁用设置读写。保存只写角色偏好，新工作台任务在首次登记时固定配置版本。见[设置与快照回归](../../../tests/test_agent_settings.py)。
 
 同号原生测试阶段复用现有事件白名单，`pilot.tester.*` 只返回固定状态文案和时间。真实请求画布在有效开发回执之后凭测试认领和阶段事件展示测试节点。通过显示待只读审查，缺少终态显示未确认。
 

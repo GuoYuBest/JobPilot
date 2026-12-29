@@ -12,7 +12,11 @@ from workbench.monitor.backend.json_body import parse_unique_json
 
 from .intent.task_state import UnconfirmedResultError
 from .pilot_developer import PilotDeveloperRun
-from .pilot_native_run import PilotNativeRunError, run_pilot_native_role
+from .pilot_native_run import (
+    PilotNativeRunError,
+    require_unconfigured_native_launch,
+    run_pilot_native_role,
+)
 from .pilot_quality import PilotDefect, pilot_quality_repair_paths, run_pilot_quality_loop
 from .pilot_review import PilotAuditDefect, PilotReviewRetry
 from .pilot_submissions import require_pilot_host
@@ -90,12 +94,14 @@ class _Host:
         return report
 
     def test(self, run: PilotTesterRun, mailbox: str, on_started: Callable[[], None]) -> str:
+        require_unconfigured_native_launch(run.task_id, "tester")
         self.emit("launch_tester", run=run.model_dump(), mailbox=mailbox)
         return self.receipt(run.call_id, on_started)
 
     def repair(
         self, run: PilotDeveloperRun, defect: PilotDefect, on_started: Callable[[], None]
     ) -> str:
+        require_unconfigured_native_launch(run.task_id, "developer")
         self.emit(
             "launch_repair",
             run=run.model_dump(),
@@ -200,6 +206,9 @@ def serve_pilot_quality(
         )
         return
     request = _Start.model_validate_json(start)
+    if not native_tester:
+        require_unconfigured_native_launch(request.developer_run.task_id, "tester")
+    require_unconfigured_native_launch(request.developer_run.task_id, "developer")
     result = run_pilot_quality_loop(
         developer_run=request.developer_run,
         checks=request.checks,

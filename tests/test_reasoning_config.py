@@ -11,14 +11,25 @@ from langchain_core.messages import HumanMessage, SystemMessage, get_buffer_stri
 from langchain_core.runnables.config import set_config_context
 from pydantic import ValidationError
 
-from backend.config import DevelopmentLogSettings, DevelopmentSettings, ReasoningSettings
+from backend.config import (
+    DevelopmentLogSettings,
+    DevelopmentSettings,
+    DevelopmentSnapshot,
+    ReasoningSettings,
+)
 from workbench.agents import ROLE_PROMPTS, Role
+from workbench.agents.pilot import PilotDecision
 from workbench.agents.prompts.shared_rules import CODE_QUALITY_RULES, COMMON_RULES, WORKBENCH_RULES
 from workbench.agents.role_agents import PROJECT_PREFIX_CHARS, WORKBENCH_SCOPE
 from workbench.logger import configure_llm_logging, log_event, request_context, shutdown_llm_logging
-from workbench.logger.swe_usage import measure_trial
+from workbench.logger.codex_events import CodexEvents
+from workbench.logger.llm_log import PILOT_ROLE_SETTINGS_EVENT
+from workbench.logger.swe_usage import TurnMeter, measure_trial
+from workbench.models import swe_driver
 from workbench.models.codex_model import CodexChatModel, _split_warm_rules
-from workbench.models.codex_workspace import CHILD_MARKER, evaluation_workspace
+from workbench.models.codex_workspace import CHILD_MARKER, codex_command, evaluation_workspace
+from workbench.workflow import entry, task_store
+from workbench.workflow.agent_settings import RoleSettings, save_agent_settings
 
 
 @pytest.mark.parametrize("common", [COMMON_RULES, WORKBENCH_RULES[COMMON_RULES]])
@@ -189,3 +200,167 @@ def test_role_command_and_metrics(
         "effort": effort,
         "context_chars": len(prompt),
     }
+
+
+def test_pilot_reads_frozen_effort_and_model_across_calls(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv(CHILD_MARKER, raising=False)
+    monkeypatch.setenv("CODEX_THREAD_ID", "f" * 32)
+    monkeypatch.setattr(task_store, "_get_task_path", lambda: tmp_path / "tasks.db")
+    settings = DevelopmentSettings(
+        enabled=True, role_model="gpt-synthetic", logging=DevelopmentLogSettings(directory=tmp_path)
+    )
+    dev_snapshot = DevelopmentSnapshot(development=settings, local_models=None)
+    monkeypatch.setattr(entry, "capture_development_snapshot", lambda: dev_snapshot)
+    monkeypatch.setattr("workbench.models.codex_model.resolve_codex_cli", lambda _: sys.executable)
+    monkeypatch.setattr(
+        "workbench.models.codex_catalog.agent_effort_options",
+        lambda _: ("gpt-synthetic", ("low", "high")),
+    )
+    monkeypatch.setattr(
+        "workbench.agents.role_agents.load_project_documents",
+        lambda *args, **kwargs: ["虚构项目规则"],
+    )
+    task, next_task = "a" * 32, "b" * 32
+    first = RoleSettings(effort="high", model="gpt-synthetic")
+    second = RoleSettings(effort="low", model="gpt-synthetic")
+    calls = iter(((task, "plan", first), (task, "stop", first), (next_task, "plan", second)))
+
+    def mock_transport(command: list[str], **kwargs: object) -> None:
+        task_id, action, frozen = next(calls)
+        effort = frozen.effort
+        assert command[command.index("--model") + 1] == frozen.model
+        assert [item for item in command if item.startswith("model_reasoning_effort=")] == [
+            f'model_reasoning_effort="{effort}"'
+        ]
+        assert kwargs["pilot_effort"] == effort
+        payload = kwargs["prompt"]
+        assert isinstance(payload, bytes)
+        text = payload.decode()
+        assert ROLE_PROMPTS[Role.PILOT] in text
+        reply = Path(command[command.index("--output-last-message") + 1])
+        reply.write_text(
+            json.dumps({"task_id": task_id, "action": action, "reason": "模拟决定"}),
+            encoding="utf-8",
+        )
+
+    try:
+        save_agent_settings("pilot", first, revision=0)
+        with patch("workbench.models.codex_process.run_metered", side_effect=mock_transport):
+            decision = entry.begin_pilot_planning("首轮", task_id=task, submission_id="c" * 32)
+            assert isinstance(decision, PilotDecision) and decision.action == "plan"
+            save_agent_settings("pilot", second, revision=1)
+            assert (
+                entry.review_pilot_manager("复核", dispatch=decision, report=None).action == "stop"
+            )
+            next_decision = entry.begin_pilot_planning(
+                "下一轮", task_id=next_task, submission_id="d" * 32
+            )
+            assert isinstance(next_decision, PilotDecision) and next_decision.action == "plan"
+        with pytest.raises(StopIteration):
+            next(calls)
+    finally:
+        shutdown_llm_logging()
+    events_text = (tmp_path / "llm.jsonl").read_text(encoding="utf-8")
+    recorded = [
+        event
+        for event in map(json.loads, events_text.splitlines())
+        if event["event"] == PILOT_ROLE_SETTINGS_EVENT
+    ]
+    assert [
+        (
+            event["request_id"],
+            event["settings_role"],
+            event["settings_revision"],
+            event["settings_effort"],
+        )
+        for event in recorded
+    ] == [(task, "pilot", 1, "high"), (task, "pilot", 1, "high"), (next_task, "pilot", 2, "low")]
+
+
+def test_pilot_frozen_effort_cannot_override_live_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv(CHILD_MARKER, raising=False)
+    monkeypatch.setenv("CODEX_THREAD_ID", "f" * 32)
+    monkeypatch.setattr(task_store, "_get_task_path", lambda: tmp_path / "tasks.db")
+    settings = DevelopmentSettings(
+        enabled=True, role_model="gpt-current", logging=DevelopmentLogSettings(directory=tmp_path)
+    )
+    monkeypatch.setattr(
+        entry,
+        "capture_development_snapshot",
+        lambda: DevelopmentSnapshot(development=settings, local_models=None),
+    )
+    monkeypatch.setattr("workbench.models.codex_model.resolve_codex_cli", lambda _: sys.executable)
+    monkeypatch.setattr(
+        "workbench.models.codex_catalog.agent_effort_options",
+        lambda _: ("gpt-current", ("low", "high")),
+    )
+    monkeypatch.setattr(
+        "workbench.agents.role_agents.load_project_documents",
+        lambda *args, **kwargs: ["虚构项目规则"],
+    )
+    save_agent_settings("pilot", RoleSettings(effort="high", model="gpt-old"), revision=0)
+
+    try:
+        with patch("workbench.models.codex_process.run_metered") as run:
+            with pytest.raises(ValueError, match="模型.*冻结"):
+                entry.begin_pilot_planning("首轮", task_id="a" * 32, submission_id="b" * 32)
+            run.assert_not_called()
+    finally:
+        shutdown_llm_logging()
+
+
+@pytest.mark.parametrize("fault", [None, "effort", "model"])
+def test_pilot_configured_turn_requires_matching_handshake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str | None
+) -> None:
+    monkeypatch.setattr("workbench.models.codex_workspace._PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(task_store, "_get_task_path", lambda: tmp_path / "tasks.db")
+    monkeypatch.setattr(swe_driver, "is_request_tracked", lambda _: True)
+    _, command = codex_command("codex", False, native_role=True, pilot=True, pilot_effort="high")
+    with request_context("a" * 32):
+        driver = swe_driver._Session(
+            [*command, "--model", "gpt-synthetic", "-"],
+            tmp_path,
+            b"synthetic prompt",
+            CodexEvents(Role.PILOT),
+            TurnMeter("pilot"),
+            evaluation=False,
+            native_role=True,
+            pilot_effort="high",
+        )
+        driver.receive(b'{"id":1,"result":{}}')
+        driver.receive(b'{"id":7,"result":{"config":{"mcp_servers":{}}}}')
+        thread_request = json.loads(driver.pending.splitlines()[-1])
+        assert thread_request["method"] == "thread/start"
+        assert thread_request["params"]["model"] == "gpt-synthetic"
+        handshake = {
+            "activePermissionProfile": {"id": ":danger-full-access"},
+            "approvalPolicy": "never",
+            "model": "gpt-synthetic" if fault != "model" else "wrong-model",
+            "modelProvider": "test",
+            "reasoningEffort": "high" if fault != "effort" else "medium",
+            "cwd": str(tmp_path),
+            "runtimeWorkspaceRoots": [str(tmp_path)],
+            "sandbox": {"type": "dangerFullAccess"},
+            "thread": {
+                "ephemeral": True,
+                "id": "019a93a2-0000-7000-8000-000000000001",
+                "status": {"type": "idle"},
+                "cwd": str(tmp_path),
+                "canAcceptDirectInput": True,
+                "turns": [],
+            },
+        }
+        payload = json.dumps({"id": 2, "result": handshake}).encode()
+        if fault is not None:
+            with pytest.raises(ValueError, match="无法确认"):
+                driver.receive(payload)
+            assert b"turn/start" not in driver.pending
+            return
+        driver.receive(payload)
+        turn = json.loads(driver.pending.splitlines()[-1])
+        assert turn["method"] == "turn/start" and turn["params"]["effort"] == "high"
