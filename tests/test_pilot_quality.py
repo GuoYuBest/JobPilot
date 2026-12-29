@@ -9,13 +9,26 @@ from unittest.mock import Mock
 import pytest
 from test_pilot_developer import _CHECKS, _OTHER, _PATH, _TASK_ID, _ready_test_worktree, _receipt
 from test_pilot_developer import developer_project as developer_project
-from test_pilot_repair import _APPROVED_CHECKS, _REPAIR, _STOP
+from test_pilot_repair import (
+    _APPROVED_CHECKS,
+    _REPAIR,
+    _STOP,
+    _claim_repair,
+    _first_test,
+    _record_failed,
+)
 
-from workbench.workflow import entry
+from backend.config import get_development_settings
+from workbench.workflow import entry, pilot_developer
 from workbench.workflow import pilot_test_checks as mailbox
 from workbench.workflow.intent.task_state import UnconfirmedResultError
 from workbench.workflow.pilot_developer import PilotDeveloperRun
-from workbench.workflow.pilot_quality import PilotDefect, PilotQualityResult, run_pilot_quality_loop
+from workbench.workflow.pilot_quality import (
+    PilotDefect,
+    PilotQualityResult,
+    _repair_candidate,
+    run_pilot_quality_loop,
+)
 from workbench.workflow.pilot_tester import PilotTesterRun, PilotTesterSnapshot
 from workbench.workflow.task_store import TaskConflictError
 
@@ -98,6 +111,28 @@ def _run_quality(
         run_repair=repair,
         diagnose_failure=diagnosis,
     )
+
+
+def test_external_repair_rechecks_write_access_before_dispatch(
+    developer_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tested = _first_test(developer_project)
+    _record_failed(tested)
+    monkeypatch.setattr(entry, "_invoke_pilot", Mock(return_value=_REPAIR))
+    entry.review_pilot_test_failure(
+        test_run=tested, diagnosis=_DEFECT.summary, authorized=True, execution_stopped=True
+    )
+    repair = _claim_repair(tested)
+    settings = get_development_settings().model_copy(update={"allow_writes": False})
+    monkeypatch.setattr(pilot_developer, "get_development_settings", lambda: settings)
+    dispatch = Mock()
+
+    with pytest.raises(PermissionError, match="写入权限未启用"):
+        _repair_candidate(repair, _DEFECT, dispatch)
+
+    dispatch.assert_not_called()
+    assert entry.find_pilot_developer_run(task_id=repair.task_id) == repair
+    assert entry.find_pilot_repair_history(task_id=repair.task_id)[-1].state == "claimed"
 
 
 def test_verified_failure_runs_same_task_repair_and_stops_at_readonly_review(

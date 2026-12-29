@@ -28,9 +28,11 @@
 
 没有规划回执且宿主已确认原生项目经理失败或中断时，可分别以 `manager_outcome="failed"` 或 `manager_outcome="interrupted"` 随 `report=None` 调用 `review_pilot_manager`。运行结果未知时省略此字段。总控仅收到固定状态，只有停止交接这一项复核动作可用。
 
-可信桌面宿主完成用户授权、版本、范围和原聊天的核对并实际接手后，调用 [`record_pilot_codex_stage(decision=decision, status="started", authorized=True)`](entry.py)，其中 `decision` 是本轮复核原样返回的 `PilotDecision`。完成现有开发交付验证后记录 `completed`，确知受阻、失败或中断分别记录 `blocked`、`failed`、`interrupted`。仅规划、未实际接手或结果未知时保留已有事件。入口只接受固定状态和同轮规划编号，由原聊天宿主验证事件来源和授权，无浏览器写入入口。结束记录须结合原编号的复核通过和接手记录理解，日志缺失时不补写。
+可信桌面宿主在开始写入前调用 [`record_pilot_codex_stage`](entry.py)，传入 `status="started"`、`authorized=True`、本轮原样的 `decision` 和 `manager_report`，以及已核实的 `handoff`。新接手须与原会话已登记的复核摘要、同号回执、批准路径及当前 Git 基线一致，并核对工作台允许写入且工作区没有受管写入占用。直接接手登记不持有新的长期工作区占用。完成验证后记录 `completed`，确知受阻、失败或中断分别记录 `blocked`、`failed`、`interrupted`。历史直连终态仍可核对。无桌面会话标识的旧遥测入口仅写历史格式的事件，由桌面宿主验证来源和授权，禁止据此启动角色或发放写入凭据。
 
 原生开发 Agent 的开工入口只接受当前本机桌面会话、真实通过的本轮规划及宿主本次确认的授权与写入清单。认领与写入占用通过既有任务库和 SQLite 事务同时登记。宿主跨调用持有占用，直到有退出证据和适用的验收结果。未知时保留认领和占用。原宿主和子进程已停止时可按[现有人工释放入口](workspace_write.py)核实并释放占用，原次认领仍保留。工作区内直接文件权限依赖实际桌面沙箱。
+
+宿主在认领或直接接手前构建 [`PilotDevelopmentHandoff`](pilot_developer.py)。填写原任务编号、核对时的完整 `baseline_commit`、用户确认的 `goal` 和 `scope`、本次复核回执的 `acceptance`、实际仓库入口 `entry_paths`、关键调用方 `caller_paths` 与核准的 `allowed_paths`。入口及调用方须为现有仓库文件，范围内未来创建的普通文件可列入允许路径。宿主对照用户原话和代码核对文字实质及路径授权，Pydantic 检查结构，任务库对齐回执摘要、基线与历史状态。桌面宿主按名启动、App Server 启动和外部返修派发前共用 [`verify_pilot_developer_launch`](entry.py)，纯读取核对已认领状态、工作区占用、HEAD、核准路径和当前写入开关。正式签收 `started` 时在事务内再核对。返修沿用原范围，咨询总控前和批准后认领时也检查写入开关。已开工记录的后续签收沿用原证据。
 
 原生回执复用 Pydantic 验证和现有角色回执解析。宿主核对同一原生调用、Git 差异和测试审查证据。记录 `claimed`、`started`、`ready` 和终态时只写 `pilot.developer.*` 的固定阶段日志。`ready` 表示自检回执已核对，`completed` 需要独立测试和只读审查通过及当前有效提交。LangChain 继续用于 Pilot 规划调用及计量；模型回调无法确认桌面原生子角色的派发、独测、审查或 Git 提交。
 
@@ -73,6 +75,10 @@ uv run --locked python -X utf8 -m workbench.workflow.pilot_quality_bridge --pilo
 
 #### 同候选只读续审
 
+若首次只读审查在当前宿主调用中正常退出并签收为 `output_truncated`，宿主会尝试同候选自动续审。通过独测的候选须匹配原审查和固定 Git 命令，发布给该角色的命令事件须来自已核实的子轮次且成功退出，聚合输出须与宿主重取的完整补丁一致或是其严格前段。当前 Windows PowerShell 登录时一条已核实的固定诊断可从聚合输出移除后再比对。完整聚合证明固定命令读取的对象，角色的同次回执用于确认可见工具输出是否截断。
+
+自动补证只处理可安全分段、UTF-8 补丁不超过 16 KiB 的 Windows 候选。续审角色先执行原固定 Git 命令，再按宿主给出的固定读取命令获取同一差异的有界分段。分段命令直接从原 Git 基线和候选树取证，补丁只在宿主与只读子角色的临时取证中处理。通过或缺陷签收前，宿主核对已绑定的只读子角色在同一轮次成功执行完整固定命令，且每段的工作目录、命令和内容均与宿主取证逐字对应。第一次受阻记录保持原样，新调用使用既有的续审认领和 `retry_of` 关联。只自动续审初次审查一次。旧会话已退出但无本轮原始证据、结果未知、候选漂移、预算超限、其他技术原因或再次截断时，保留原状态并按下述人工核验处理。
+
 原宿主核实只读角色已退出、签收的技术阻塞与现场证据一致、对应取证条件已经恢复后，可在 `--pilot-workflow` 首条 JSON 加入 `review_retry`。原始审查保持 `blocked`，新只读调用沿用同一任务、已通过的独测调用、检查清单及 Git 候选树。
 
 | 字段 | 核对要求 |
@@ -86,7 +92,7 @@ uv run --locked python -X utf8 -m workbench.workflow.pilot_quality_bridge --pilo
 
 因截断取得的新审查调用收到结构化申请里的输出预算。首次单独执行固定差异命令时，审查角色使用同一数值作为工具参数 `max_output_tokens`，Git 命令保持原样。工具不支持此参数或取证仍不完整时保持受阻。普通审查及后续返修的不同候选沿用各自的取证条件。
 
-审查历史迁移复用 SQLite 即时事务并保留原序号、编号和终态。续审返回的 `review.retry_of` 指向原审查。保留 LangChain Core 的现有验收分支，Pydantic 验证结构，宿主与 SQLite 核对证据、防重及候选，不增加模型权限或分文件取证路径。
+审查历史迁移复用 SQLite 即时事务并保留原序号、编号和终态。续审返回的 `review.retry_of` 指向原审查。LangChain Core 保持现有验收分支，Pydantic 验证结构，宿主与 SQLite 核对证据、防重及候选。分段读取复用现有只读 Shell 和 Git，使用宿主锁定的 Python 解释器以隔离模式调用标准库读取 Git 字节，每段最多 2560 字节。Windows 只读沙箱无法为 PowerShell 的子进程输出捕获建立所需管道，隔离 Python 使用经过实机核对的读取方式。
 
 #### 兼容的验收入口
 
@@ -113,7 +119,7 @@ Python 宿主可用 [`run_pilot_quality_loop`](pilot_quality.py) 提供相同的
 
 原聊天的可信宿主可用 [`run_pilot_native_role`](pilot_native_run.py) 启动一个临时 App Server 并观测同号的单个角色。`stage="manager"` 传入首次规划的 `dispatch`。`stage="developer"`、`stage="tester"` 或 `stage="reviewer"` 传入已经认领的 `run`。宿主核实用户授权后传 `authorized=True`，并在 `message` 中提供本轮任务材料。开发路径和候选标识取自原认领。审查在只读沙箱运行，通过或缺陷回执须有固定候选差异的成功读取证据。每次认领只派发一次，结果不明时回查原记录。
 
-项目经理使用只读配置并禁用 Shell。开发和独测的临时运行入口默认限于工作区，显式传入 `permission_profile=":danger-full-access"` 需要本轮完全访问授权。协调进程继承同一个权限配置。`--native-tester` 使用默认工作区权限。可信宿主须有角色的实时事件来源才能记录原生指标。复用 Codex CLI 的 MCP 禁用参数，在 App Server 回读核实 MCP 状态、实际权限和沙箱类型。
+项目经理使用只读配置并禁用 Shell。开发和独测的临时运行入口默认限于工作区。显式传入 `permission_profile=":danger-full-access"` 时，原宿主须已经核实本轮有完全访问授权并传入 `full_access_authorized=True`。协调进程继承同一个权限配置。`--native-tester` 使用默认工作区权限。可信宿主须有角色的实时事件来源才能记录原生指标。复用 Codex CLI 的 MCP 禁用参数，在 App Server 回读核实 MCP 状态、实际权限和沙箱类型。
 
 该调用在实际子线程和角色校验后同步执行一次 `on_started`。宿主在回调中记录实际启动，测试阶段随后激活信箱。成功返回子角色原始回执文本，此时已观察到子轮结束且 App Server 正常退出。宿主仍需核对回执、子进程退出和后续验收再独立签收。`PilotNativeRunError` 表示现场或结果仍需核实，保留原认领和工作区占用。
 

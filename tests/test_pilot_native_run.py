@@ -8,9 +8,11 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
+from unittest.mock import Mock
 
 import pytest
 
+from workbench.workflow import pilot_developer
 from workbench.workflow import pilot_native_run as native
 from workbench.workflow.pilot_developer import PilotDeveloperRun
 from workbench.workflow.pilot_test_checks import PILOT_CHECK_COMMAND
@@ -458,7 +460,27 @@ def test_read_only_roles_never_accept_full_access(
             authorized=True,
             on_started=lambda: None,
             permission_profile=":danger-full-access",
+            full_access_authorized=True,
         )
+
+
+@pytest.mark.parametrize("stage", ["developer", "tester"])
+def test_general_authorization_does_not_permit_full_access(
+    monkeypatch: pytest.MonkeyPatch, stage: Literal["developer", "tester"]
+) -> None:
+    approved_context = Mock()
+    monkeypatch.setattr(native, "require_pilot_host", lambda: None)
+    monkeypatch.setattr(native, "_approved_context", approved_context)
+    with pytest.raises(ValueError, match="缺少有效授权"):
+        native.run_pilot_native_role(
+            "a" * 32,
+            stage=stage,
+            message="任务",
+            authorized=True,
+            on_started=lambda: None,
+            permission_profile=":danger-full-access",
+        )
+    approved_context.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["passed", "failed", "timeout"])
@@ -615,3 +637,170 @@ def test_no_registered_host_task_never_launches(monkeypatch: pytest.MonkeyPatch)
         native.run_pilot_native_role(
             "a" * 32, stage="tester", message="任务", authorized=True, on_started=lambda: None
         )
+
+
+def test_developer_start_rechecks_writes_after_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    run = PilotDeveloperRun(task_id="a" * 32, call_id="b" * 32)
+    launch = Mock()
+    monkeypatch.setattr(native, "require_pilot_host", lambda: None)
+    monkeypatch.setattr(native, "_approved_context", lambda *args: {})
+    monkeypatch.setattr(native, "_native_round", lambda _: 0)
+    monkeypatch.setattr(
+        native,
+        "get_development_settings",
+        lambda: SimpleNamespace(enabled=True, allow_writes=False),
+    )
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    with pytest.raises(PermissionError, match="写入"):
+        native.run_pilot_native_role(
+            run.task_id,
+            stage="developer",
+            message="任务",
+            authorized=True,
+            on_started=Mock(),
+            run=run,
+        )
+    launch.assert_not_called()
+
+
+def test_native_developer_context_uses_the_shared_launch_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = PilotDeveloperRun(task_id="a" * 32, call_id="b" * 32)
+    check = Mock(return_value=("README.md",))
+    monkeypatch.setattr(pilot_developer, "verify_pilot_developer_launch", check)
+    assert native._approved_context(run.task_id, "developer", run, None) == (
+        run.model_dump() | {"allowed_paths": ["README.md"]}
+    )
+    check.assert_called_once_with(run=run, authorized=True)
+    check.side_effect = PermissionError("工作台开发写入权限未启用")
+    with pytest.raises(PermissionError, match="写入"):
+        native._approved_context(run.task_id, "developer", run, None)
+
+
+@pytest.mark.parametrize(
+    ("output_complete", "segments_sent", "should_accept"),
+    [
+        (False, "complete", False),
+        (True, "missing", False),
+        (True, "duplicate", False),
+        (True, "wrong_output", False),
+        (True, "wrong_cwd", False),
+        (True, "wrong_command", False),
+        (True, "wrong_exit_code", False),
+        (True, "complete", True),
+    ],
+)
+def test_reviewer_recovery_requires_exact_full_bound_evidence(
+    output_complete: bool,
+    segments_sent: str,
+    should_accept: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _start(stage="reviewer")
+    patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+candidate\n"
+    monkeypatch.setattr(native, "_MAX_SEGMENT_BYTES", 36)
+    segments = native._review_segments(_REVIEW_COMMAND, patch)
+    assert segments is not None and len(segments) == 2
+    session.review_patch = patch
+    session.recovery_segments = segments
+    _bind(session, role="pilot_reviewer")
+    _item(
+        session,
+        "item/completed",
+        root=True,
+        id="material",
+        type="userMessage",
+        content=[{"type": "text", "text": f"approved material: BEGIN\n{patch}END"}],
+    )
+    _item(
+        session,
+        "item/completed",
+        id="tool",
+        type="commandExecution",
+        status="completed",
+        cwd=str(native._ROOT),
+        exitCode=0,
+        command=_REVIEW_COMMAND,
+        aggregatedOutput=(
+            native._POWERSHELL_LOGIN_DIAGNOSTIC + patch if output_complete else patch[:23]
+        ),
+    )
+    first, second = segments.items()
+    if segments_sent == "duplicate":
+        second = first
+    for index, (command, output) in enumerate((first, second)):
+        if index == 1:
+            if segments_sent == "missing":
+                continue
+            if segments_sent == "wrong_output":
+                output = output[:-2]
+            if segments_sent == "wrong_command":
+                command += " | Out-Null"
+        _item(
+            session,
+            "item/completed",
+            id=f"segment-{index}",
+            type="commandExecution",
+            status="completed",
+            cwd=(
+                str(native._ROOT.parent)
+                if index == 1 and segments_sent == "wrong_cwd"
+                else str(native._ROOT)
+            ),
+            exitCode=1 if index == 1 and segments_sent == "wrong_exit_code" else 0,
+            command=f'powershell.exe -NoProfile -Command "{command}"',
+            aggregatedOutput=output.replace("\n", "\r\n"),
+        )
+    _item(
+        session,
+        "item/completed",
+        id="report",
+        type="agentMessage",
+        phase="final_answer",
+        text='{"status":"passed"}',
+    )
+    _finish(session)
+    assert session.review_output_complete is output_complete
+    assert session.review_output_incomplete is not output_complete
+    if should_accept:
+        assert session.report() == '{"status":"passed"}'
+    else:
+        with pytest.raises(native.PilotNativeRunError, match="Git 差异"):
+            session.report()
+
+
+def test_reviewer_segments_use_complete_utf8_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(native, "_MAX_SEGMENT_BYTES", 14)
+    patch = "diff\n中文\n\nsecond line\n"
+    segments = native._review_segments(_REVIEW_COMMAND, patch)
+    assert segments is not None
+    assert tuple(segments.values()) == ("diff\n中文\n\n", "second line\n")
+    assert [
+        command.removesuffix(f" {_REVIEW_COMMAND}").rsplit("' ", 1)[1] for command in segments
+    ] == [
+        "0 13",
+        "13 25",
+    ]
+    assert native._review_segments(_REVIEW_COMMAND, "中文" * 3 + "\n") is None
+    assert native._review_segments(_REVIEW_COMMAND, "missing final newline") is None
+    monkeypatch.setattr(native, "_MAX_REVIEW_SEGMENTS", 1)
+    assert native._review_segments(_REVIEW_COMMAND, patch) is None
+
+
+@pytest.mark.parametrize("size", [100, 16_384, 16_385])
+def test_recovery_material_has_a_utf8_byte_limit(
+    size: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    header = b"diff --git a/a b/a\n"
+    data = header + b"+" * (size - len(header))
+    read = Mock(return_value=SimpleNamespace(returncode=0, stdout=data, stderr=b""))
+    monkeypatch.setattr(native, "_git_commit", read)
+    patch = native._complete_review_patch("a" * 40, "b" * 40)
+    if size <= 16_384:
+        assert patch == data.decode("utf-8")
+    else:
+        assert patch is None
+    read.assert_called_once_with(
+        "diff", "--no-ext-diff", "--no-textconv", "a" * 40, "b" * 40, root=native._ROOT
+    )

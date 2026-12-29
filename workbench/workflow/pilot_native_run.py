@@ -8,6 +8,8 @@ import sys
 import tomllib
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from math import ceil
 from pathlib import Path
 from threading import Lock
@@ -34,7 +36,7 @@ from workbench.monitor.backend.json_body import parse_unique_json
 from . import pilot_developer as developer
 from .confirm_delivery import _git_commit
 from .pilot_repair import find_pilot_repair_history
-from .pilot_review import PilotReviewRun, verify_pilot_review_candidate
+from .pilot_review import PilotReviewRun, find_pilot_review, verify_pilot_review_candidate
 from .pilot_submissions import (
     get_pilot_owner,
     has_recorded_submission,
@@ -44,7 +46,6 @@ from .pilot_submissions import (
 from .pilot_test_checks import PILOT_CHECK_COMMAND, probe_pilot_check_mailbox
 from .pilot_tester import PilotTesterRun, verify_pilot_tester_candidate
 from .task_store import read_task_store
-from .workspace_write import workspace_scope
 
 _ROOT = Path(__file__).resolve().parents[2]
 type _RoleStage = PilotNativeStage | Literal["reviewer"]
@@ -75,6 +76,20 @@ _NON_TOOLS = {"userMessage", "agentMessage", "reasoning", "plan", "contextCompac
 _NATIVE_READING_TYPES = {"imageView", "imageGeneration", "sleep"}
 _TOKEN_FIELDS = ("inputTokens", "cachedInputTokens", "outputTokens", "totalTokens")
 _MAX_REPORT = 16_384
+_MAX_RECOVERY_BYTES = 16_384
+_MAX_SEGMENT_BYTES = 2560
+_MAX_REVIEW_SEGMENTS = 16
+_REVIEW_SEGMENT_SCRIPT = (
+    "import subprocess, sys; "
+    "patch = subprocess.run(sys.argv[3:], stdout=subprocess.PIPE, check=True).stdout; "
+    "patch = patch.replace(bytes((13, 10)), bytes((10,))); "
+    "sys.stdout.buffer.write(patch[int(sys.argv[1]):int(sys.argv[2])])"
+)
+_POWERSHELL_LOGIN_DIAGNOSTIC = (
+    "profile.ps1: Cannot dot-source this command because it was defined "
+    "in a different language mode. "
+    "To invoke this command without importing its contents, omit the '.' operator.\n"
+)
 _MAX_TOOLS = 4096
 _RUN_LOCK = Lock()
 type _Object = dict[str, Any]
@@ -82,6 +97,62 @@ type _Object = dict[str, Any]
 
 class PilotNativeRunError(RuntimeError):
     """协议或结束状态无法核实。原宿主应保留原任务占用并核对现场。"""
+
+
+@dataclass(frozen=True, slots=True)
+class PilotReviewEvidence:
+    """原生调用退出后核实的同候选完整补丁，仅在宿主进程内传递。"""
+
+    run: PilotReviewRun
+    patch: str = dataclass_field(repr=False)
+
+    @property
+    def output_token_budget(self) -> int:
+        # UTF-8 字节数给出保守的补丁 token 上界，另留工具包装余量。
+        return len(self.patch.encode("utf-8")) + 1024
+
+
+def _complete_review_patch(baseline: str, tree: str) -> str | None:
+    try:
+        result = _git_commit("diff", "--no-ext-diff", "--no-textconv", baseline, tree, root=_ROOT)
+        if result.returncode or result.stderr or not 0 < len(result.stdout) <= _MAX_RECOVERY_BYTES:
+            return None
+        patch = result.stdout.decode("utf-8")
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return None
+    return patch if patch.startswith("diff --git ") else None
+
+
+def _review_segments(command: str, patch: str) -> dict[str, str] | None:
+    """在 Windows 宿主预先固定每条分段读取命令和应返回的完整内容。"""
+    normalized = patch.replace("\r\n", "\n")
+    if not normalized.endswith("\n") or any(char in normalized for char in "\r\0\x1b"):
+        return None
+    bounds = [0]
+    offset = 0
+    size = 0
+    for line in normalized[:-1].split("\n"):
+        line_size = len(line.encode("utf-8")) + 1
+        if line_size > _MAX_SEGMENT_BYTES:
+            return None
+        if size + line_size > _MAX_SEGMENT_BYTES:
+            bounds.append(offset)
+            size = 0
+        size += line_size
+        offset += line_size
+    bounds.append(offset)
+    if len(bounds) - 1 > _MAX_REVIEW_SEGMENTS:
+        return None
+    data = normalized.encode("utf-8")
+    # 使用宿主解释器且禁用候选导入。真实只读沙箱支持 Python 的重定向，
+    # PowerShell 直接捕获 Git 进程的输出则会被管道权限拦截。
+    python = Path(sys.executable).resolve().as_posix().replace("'", "''")
+    return {
+        f"& '{python}' -I -S -c '{_REVIEW_SEGMENT_SCRIPT}' {start} {end} {command}": (
+            data[start:end].decode("utf-8")
+        )
+        for start, end in zip(bounds[:-1], bounds[1:], strict=True)
+    }
 
 
 def preflight_pilot_tester() -> bool:
@@ -139,7 +210,7 @@ def _raw_report(value: object) -> str | None:
     return value if isinstance(value, str) and value.strip() and len(value) <= _MAX_REPORT else None
 
 
-def _observed_review_diff(item: _Object, expected: str) -> bool:
+def _review_command_output(item: _Object) -> tuple[str, str] | None:
     if (
         item.get("type") != "commandExecution"
         or item.get("status") != "completed"
@@ -150,14 +221,15 @@ def _observed_review_diff(item: _Object, expected: str) -> bool:
         or not isinstance(item.get("command"), str)
         or len(item["command"]) > 4096
         or not isinstance(item.get("aggregatedOutput"), str)
-        or "diff --git " not in item["aggregatedOutput"]
     ):
-        return False
+        return None
     try:
         _, body = _unwrap_shell(item["command"].strip())
     except ValueError:
-        return False
-    return re.sub(r"[ \t]+", " ", body.strip(" \t")) == expected
+        return None
+    command = re.sub(r"[ \t]+", " ", body.strip(" \t"))
+    output: str = item["aggregatedOutput"].replace("\r\n", "\n")
+    return command, output.removeprefix(_POWERSHELL_LOGIN_DIAGNOSTIC)
 
 
 class _ChildTurn:
@@ -288,6 +360,8 @@ class _Session:
         on_started: Callable[[], None],
         *,
         review_command: str | None = None,
+        review_patch: str | None = None,
+        recovery_segments: dict[str, str] | None = None,
     ) -> None:
         self.role = _ROLES[stage]
         self.profile, self.message, self.on_started = profile, message, on_started
@@ -302,6 +376,11 @@ class _Session:
         self.error: Exception | None = None
         self.review_command = review_command
         self.review_diff_read = False
+        self.review_patch = review_patch
+        self.review_output_incomplete = False
+        self.review_output_complete = False
+        self.recovery_segments = recovery_segments or {}
+        self.recovery_segments_seen: set[str] = set()
         self.lines = EventLines(self.receive)
         self.send(
             "initialize",
@@ -469,12 +548,26 @@ class _Session:
             self.send("thread/read", {"threadId": key, "includeTurns": False}, 5)
         elif self.turn is not None:
             self.turn.observe(method, params, when_ns, bound=self.bound)
-            if self.review_command and self.bound and method == "item/completed":
-                self.review_diff_read |= _observed_review_diff(
-                    _obj(params.get("item")), self.review_command
-                )
+            if self.review_command and method == "item/completed":
+                self.observe_review_output(_obj(params.get("item")))
         else:
             raise PilotNativeRunError("原生子角色计量早于轮次启动")
+
+    def observe_review_output(self, item: _Object) -> None:
+        if not self.bound or not self.review_command:
+            return
+        observed = _review_command_output(item)
+        if observed is None:
+            return
+        command, output = observed
+        if command == self.review_command and "diff --git " in output:
+            self.review_diff_read = True
+            if self.review_patch is not None:
+                expected = self.review_patch.replace("\r\n", "\n")
+                self.review_output_complete |= output == expected
+                self.review_output_incomplete |= output != expected and expected.startswith(output)
+        elif self.review_output_complete and self.recovery_segments.get(command) == output:
+            self.recovery_segments_seen.add(command)
 
     def observe_root(self, method: str, params: _Object) -> None:
         if method in ("turn/started", "turn/completed"):
@@ -543,7 +636,16 @@ class _Session:
             report = self.waited_report[1]
         else:
             raise PilotNativeRunError("未获得匹配子角色的实际最终回执")
-        if self.review_command and not self.review_diff_read:
+        if self.review_command and (
+            not self.review_diff_read
+            or self.review_output_incomplete
+            and not self.review_output_complete
+            or self.recovery_segments
+            and not (
+                self.review_output_complete
+                and self.recovery_segments_seen == self.recovery_segments.keys()
+            )
+        ):
             try:
                 blocked = _obj(parse_unique_json(report)).get("status") == "blocked"
             except (ValueError, RecursionError):
@@ -570,6 +672,8 @@ def _exchange(child: subprocess.Popen[bytes], session: _Session, timeout_seconds
             session.lines.finish()
             if session.error is not None:
                 raise session.error
+            if session.lines.has_dropped_lines:
+                raise PilotNativeRunError("原生协议存在缺失事件")
             if child.wait(timeout=max(0.01, deadline - monotonic())) != 0 or not session.done:
                 raise PilotNativeRunError("原生进程提前关闭或非正常退出")
             return
@@ -607,6 +711,14 @@ def _approved_context(
     run: _RoleRun | None,
     dispatch: PilotDecision | None,
 ) -> _Object:
+    if (
+        stage == "developer"
+        and dispatch is None
+        and isinstance(run, developer.PilotDeveloperRun)
+        and run.task_id == task_id
+    ):
+        paths = developer.verify_pilot_developer_launch(run=run, authorized=True)
+        return run.model_dump() | {"allowed_paths": list(paths)}
     owner = get_pilot_owner()
     with read_task_store() as db:
         if db is None or not has_recorded_submission(db, task_id, owner):
@@ -614,31 +726,6 @@ def _approved_context(
         if stage == "manager" and run is None and isinstance(dispatch, PilotDecision):
             if dispatch.task_id == task_id and dispatch.action == "plan":
                 return {"task_id": task_id}
-        elif (
-            stage == "developer"
-            and dispatch is None
-            and isinstance(run, developer.PilotDeveloperRun)
-        ):
-            if run.task_id == task_id and developer._has_runs(db):
-                row = db.execute(
-                    "SELECT allowed_paths, baseline_commit FROM pilot_developer_runs "
-                    "WHERE task_id=? AND call_id=? AND state='claimed'",
-                    (task_id, run.call_id),
-                ).fetchone()
-                writer = db.execute(
-                    "SELECT request_id FROM workspace_writers WHERE scope=?",
-                    (workspace_scope(_ROOT),),
-                ).fetchone()
-                if (
-                    row is not None
-                    and writer == (task_id,)
-                    and developer._current_commit() == row[1]
-                ):
-                    paths = developer._checked_paths(
-                        developer._PATHS.validate_json(row[0], strict=True)
-                    )
-                    if paths:
-                        return run.model_dump() | {"allowed_paths": sorted(paths)}
         elif (
             stage == "tester"
             and dispatch is None
@@ -686,7 +773,10 @@ def run_pilot_native_role(
     run: _RoleRun | None = None,
     dispatch: PilotDecision | None = None,
     permission_profile: Literal[":danger-full-access"] | None = None,
+    full_access_authorized: bool = False,
     timeout_seconds: float = 600,
+    on_truncated_review: Callable[[PilotReviewEvidence], None] | None = None,
+    review_recovery: PilotReviewEvidence | None = None,
 ) -> str:
     """原宿主同步发起一次调用，成功返回已核对来源的原始角色回执。"""
     require_pilot_host()
@@ -695,8 +785,16 @@ def run_pilot_native_role(
         authorized is not True
         or stage not in _ROLES
         or (
+            stage != "reviewer" and (on_truncated_review is not None or review_recovery is not None)
+        )
+        or (on_truncated_review is not None and not callable(on_truncated_review))
+        or (
             permission_profile is not None
-            and (permission_profile != PILOT_PERMISSION_PROFILE or stage in ("manager", "reviewer"))
+            and (
+                permission_profile != PILOT_PERMISSION_PROFILE
+                or stage in ("manager", "reviewer")
+                or full_access_authorized is not True
+            )
         )
         or not callable(on_started)
         or not isinstance(message, str)
@@ -714,11 +812,45 @@ def run_pilot_native_role(
         settings = get_development_settings()
         if not settings.enabled:
             raise PermissionError("工作台开发调用未启用")
+        if stage == "developer":
+            developer.require_pilot_write_access(settings)
         configure_llm_logging(settings.logging)
         executable = resolve_codex_cli(settings)
         profile = permission_profile or (
             ":read-only" if stage in ("manager", "reviewer") else _WORKSPACE_PROFILE
         )
+        patch = None
+        segments = None
+        recovery_note = ""
+        if isinstance(run, PilotReviewRun) and (
+            on_truncated_review is not None or review_recovery is not None
+        ):
+            patch = _complete_review_patch(context["baseline_commit"], run.candidate_tree)
+            if patch is not None and os.name == "nt":
+                segments = _review_segments(context["immutable_diff_command"], patch)
+            if review_recovery is not None:
+                claim = find_pilot_review(run.task_id, call_id=run.call_id)
+                if (
+                    patch is None
+                    or segments is None
+                    or patch != review_recovery.patch
+                    or claim is None
+                    or claim.retry_of != review_recovery.run.call_id
+                    or run.model_copy(update={"call_id": review_recovery.run.call_id})
+                    != review_recovery.run
+                    or run.call_id == review_recovery.run.call_id
+                ):
+                    raise PilotNativeRunError("续审完整取证与原候选不一致")
+                context["recovery_read_commands"] = list(segments)
+                recovery_note = (
+                    "\n同候选续审的只读取证顺序。先原样单独运行 immutable_diff_command。"
+                    "随后逐条单独执行 recovery_read_commands 中的所有宿主固定分段读取命令。"
+                    "这些命令只用隔离解释器的标准库读取相同 Git 树的固定字节区间，不运行候选代码。"
+                    "不得改写、合并或省略任何命令。每个分段最多 2560 UTF-8 字节，支持工具参数时"
+                    "对每条分段命令使用 max_output_tokens=4096 和 login=false。"
+                    "完成所有分段并核对分段内容与固定 Git 差异，再提交审查回执。"
+                    "分段命令或取证受阻时按实际原因返回 blocked。"
+                )
         prompt = (
             f"你是协调进程。只通过原生 spawn_agent 启动一名 {_ROLES[stage]}，"
             "agent_type 必须精确匹配，"
@@ -728,9 +860,16 @@ def run_pilot_native_role(
             + json.dumps(context, ensure_ascii=False)
             + "\n原始任务材料\n"
             + message
+            + recovery_note
         )
         session = _Session(
-            stage, profile, prompt, on_started, review_command=context.get("immutable_diff_command")
+            stage,
+            profile,
+            prompt,
+            on_started,
+            review_command=context.get("immutable_diff_command"),
+            review_patch=patch,
+            recovery_segments=segments if review_recovery is not None else None,
         )
         args = [
             executable,
@@ -802,6 +941,19 @@ def run_pilot_native_role(
                         child.wait()
             report = session.report()
             clean_finish = True
+            if (
+                on_truncated_review is not None
+                and isinstance(run, PilotReviewRun)
+                and patch is not None
+                and segments is not None
+                and (session.review_output_incomplete or session.review_output_complete)
+            ):
+                returned = _obj(parse_unique_json(report))
+                if (
+                    returned.get("status") == "blocked"
+                    and returned.get("summary") == "output_truncated"
+                ):
+                    on_truncated_review(PilotReviewEvidence(run, patch))
             return report
         except (OSError, subprocess.SubprocessError):
             raise PilotNativeRunError("无法核实原生进程运行或退出") from None

@@ -177,8 +177,7 @@ def reserve_pilot_repair(
             raise ValueError("须提供一行可定位的脱敏缺陷说明")
     elif not isinstance(audit_run, PilotReviewRun) or diagnosis is not None:
         raise ValueError("审查返修须使用已签收的原审查缺陷说明")
-    if not get_development_settings().enabled:
-        raise PermissionError("工作台开发调用未启用")
+    developer.require_pilot_write_access(get_development_settings())
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         snapshot, baseline, reported, allowed, defect = _read_repair_candidate(
@@ -297,8 +296,7 @@ def claim_pilot_repair(
         )
     ):
         raise ValueError("须提供原测试调用及同号总控返修决定")
-    if not get_development_settings().enabled:
-        raise PermissionError("工作台开发调用未启用")
+    developer.require_pilot_write_access(get_development_settings())
     run = developer.PilotDeveloperRun(task_id=test_run.task_id, call_id=uuid4().hex)
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")

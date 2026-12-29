@@ -22,6 +22,7 @@ from workbench.agents.pilot_tester import (
 from workbench.logger import shutdown_llm_logging
 from workbench.workflow.entry import (
     PilotDeveloperRun,
+    PilotDevelopmentHandoff,
     PilotTesterRun,
     claim_pilot_developer,
     claim_pilot_tester,
@@ -31,8 +32,10 @@ from workbench.workflow.entry import (
     record_pilot_developer_stage,
     record_pilot_tester_stage,
     review_pilot_manager,
+    verify_pilot_developer_launch,
 )
 from workbench.workflow.intent.task_state import WorkspaceBusyError
+from workbench.workflow.pilot_developer import _current_commit
 from workbench.workflow.pilot_submissions import (
     record_pilot_planning_status,
     reserve_pilot_submission,
@@ -101,7 +104,9 @@ def developer_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterat
     monkeypatch.setattr("workbench.workflow.pilot_developer._ROOT", root)
     monkeypatch.setattr(
         "backend.config._development",
-        DevelopmentSettings(enabled=True, logging=DevelopmentLogSettings(directory=tmp_path)),
+        DevelopmentSettings(
+            enabled=True, allow_writes=True, logging=DevelopmentLogSettings(directory=tmp_path)
+        ),
     )
     monkeypatch.delenv("JOBPILOT_CODEX_CHILD", raising=False)
     monkeypatch.setenv("CODEX_THREAD_ID", _OWNER)
@@ -133,6 +138,30 @@ def _claim(
         authorized=authorized,
         role_available=role_available,
         allowed_paths=(_PATH,),
+        handoff=_handoff(),
+    )
+
+
+def _handoff(allowed_paths: tuple[str, ...] = (_PATH,)) -> PilotDevelopmentHandoff:
+    return PilotDevelopmentHandoff(
+        task_id=_TASK_ID,
+        baseline_commit=_current_commit(),
+        goal="模拟目标",
+        scope="更正已授权文档",
+        acceptance=("检查已授权文档",),
+        entry_paths=(_PATH,),
+        caller_paths=(_PATH,),
+        allowed_paths=allowed_paths,
+    )
+
+
+def _direct(decision: PilotDecision, handoff: PilotDevelopmentHandoff) -> None:
+    record_pilot_codex_stage(
+        decision=decision,
+        status="started",
+        authorized=True,
+        manager_report=_MANAGER,
+        handoff=handoff,
     )
 
 
@@ -295,8 +324,8 @@ def test_developer_receipt_and_delivery_need_actual_stage_and_new_commit(
     assert find_pilot_developer_run(task_id=_TASK_ID) == run
     with pytest.raises(TaskConflictError, match="接手"):
         _claim(decision)
-    with pytest.raises(TaskConflictError, match="认领"):
-        record_pilot_codex_stage(decision=decision, status="started", authorized=True)
+    with pytest.raises(WorkspaceBusyError):
+        _direct(decision, _handoff())
     with pytest.raises(WorkspaceBusyError), workspace_write(developer_project, _OTHER):
         pytest.fail("开发认领后不能启动其他工作区写入")
     with pytest.raises(TaskConflictError, match="阶段"):
@@ -528,6 +557,7 @@ def test_tester_can_bind_deleted_and_untracked_files_and_record_blocked(
         authorized=True,
         role_available=True,
         allowed_paths=(_PATH, "replacement.md"),
+        handoff=_handoff((_PATH, "replacement.md")),
     )
     record_pilot_developer_stage(run=run, status="started")
     (developer_project / _PATH).unlink()
@@ -600,11 +630,115 @@ def test_developer_missing_launch_log_preserves_claim_and_requires_confirmed_rel
         _claim(decision)
 
 
+def test_developer_launch_requires_live_owner_call_and_write_authorization(
+    developer_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _claim(_approve())
+    with pytest.raises(PermissionError, match="授权"):
+        verify_pilot_developer_launch(run=run, authorized=False)
+    with monkeypatch.context() as other:
+        other.setenv("CODEX_THREAD_ID", _OTHER)
+        with pytest.raises(PermissionError, match="归属"):
+            verify_pilot_developer_launch(run=run, authorized=True)
+    with pytest.raises(TaskConflictError, match="原调用"):
+        verify_pilot_developer_launch(
+            run=run.model_copy(update={"call_id": _OTHER}), authorized=True
+        )
+    with monkeypatch.context() as off:
+        off.setattr("backend.config._development", DevelopmentSettings(enabled=True))
+        with pytest.raises(PermissionError, match="写入"):
+            verify_pilot_developer_launch(run=run, authorized=True)
+        with pytest.raises(PermissionError, match="写入"):
+            record_pilot_developer_stage(run=run, status="started")
+    assert verify_pilot_developer_launch(run=run, authorized=True) == (_PATH,)
+    record_pilot_developer_stage(run=run, status="started")
+    with pytest.raises(TaskConflictError, match="阶段"):
+        verify_pilot_developer_launch(run=run, authorized=True)
+
+
+@pytest.mark.parametrize("drift", ("head", "path", "lease"))
+def test_developer_launch_and_started_reject_drift_after_claim(
+    developer_project: Path, drift: str
+) -> None:
+    run = _claim(_approve())
+    assert verify_pilot_developer_launch(run=run, authorized=True) == (_PATH,)
+    error: type[Exception]
+    if drift == "head":
+        _commit_file(developer_project, _PATH, "different revision")
+        error, match = TaskConflictError, "版本"
+    elif drift == "path":
+        approved_file = developer_project / _PATH
+        approved_file.unlink()
+        approved_file.mkdir()
+        error, match = ValueError, "普通文件"
+    else:
+        with lock_task_store() as db:
+            db.execute(
+                "UPDATE workspace_writers SET request_id=? WHERE request_id=?",
+                (_OTHER, run.task_id),
+            )
+        error, match = TaskConflictError, "工作区占用"
+
+    with pytest.raises(error, match=match):
+        verify_pilot_developer_launch(run=run, authorized=True)
+    with pytest.raises(error, match=match):
+        record_pilot_developer_stage(run=run, status="started")
+    with lock_task_store() as db:
+        stage = db.execute(
+            "SELECT state FROM pilot_developer_runs WHERE task_id=? AND call_id=?",
+            (run.task_id, run.call_id),
+        ).fetchone()
+        writer = db.execute("SELECT request_id FROM workspace_writers").fetchone()
+    assert stage == ("claimed",)
+    assert writer == (_OTHER if drift == "lease" else run.task_id,)
+
+
 def test_developer_cannot_claim_after_original_direct_route(developer_project: Path) -> None:
     decision = _approve()
-    record_pilot_codex_stage(decision=decision, status="started", authorized=True)
+    _direct(decision, _handoff())
     with pytest.raises(TaskConflictError, match="接手"):
         _claim(decision)
+
+
+def test_forged_direct_route_and_invalid_handoff_leave_no_claim(
+    developer_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(TaskConflictError, match="复核"):
+        _direct(_FINISH, _handoff())
+    decision = _approve()
+
+    def attempt(handoff: PilotDevelopmentHandoff | None = None) -> PilotDeveloperRun:
+        return claim_pilot_developer(
+            decision=decision,
+            manager_report=_MANAGER,
+            authorized=True,
+            role_available=True,
+            allowed_paths=(_PATH,),
+            handoff=handoff,
+        )
+
+    with pytest.raises(ValueError, match="交接"):
+        attempt()
+    with pytest.raises(ValueError, match="验收"):
+        attempt(_handoff().model_copy(update={"acceptance": ("其他验收",)}))
+    with pytest.raises(ValueError, match="入口"):
+        attempt(_handoff().model_copy(update={"entry_paths": ("missing.md",)}))
+    with pytest.raises(PermissionError, match="范围"):
+        attempt(_handoff(("another.md",)))
+    with pytest.raises(TaskConflictError, match="版本"):
+        attempt(_handoff().model_copy(update={"baseline_commit": "f" * 40}))
+    with pytest.raises(TaskConflictError, match="复核"):
+        _direct(decision.model_copy(update={"reason": "伪造复核"}), _handoff())
+    with monkeypatch.context() as off:
+        off.setattr("backend.config._development", DevelopmentSettings(enabled=True))
+        with pytest.raises(PermissionError, match="写入"):
+            _direct(decision, _handoff())
+        with pytest.raises(PermissionError, match="写入"):
+            attempt(_handoff())
+    assert find_pilot_developer_run(task_id=_TASK_ID) is None
+    with workspace_write(developer_project, _OTHER), pytest.raises(WorkspaceBusyError):
+        _direct(decision, _handoff())
+    assert _claim(decision).task_id == _TASK_ID
 
 
 def test_developer_blocked_report_releases_workspace_but_does_not_reopen_task(
@@ -635,7 +769,8 @@ from pathlib import Path
 from unittest.mock import patch
 from backend.config import DevelopmentLogSettings, DevelopmentSettings
 from workbench.agents.pilot import PilotDecision
-from workbench.workflow.entry import claim_pilot_developer
+from workbench.workflow.entry import PilotDevelopmentHandoff, claim_pilot_developer
+from workbench.workflow.pilot_developer import _current_commit
 from workbench.workflow.task_store import TaskConflictError
 
 directory, root = map(Path, sys.argv[1:3])
@@ -644,7 +779,7 @@ with (
     patch("workbench.workflow.task_store._get_task_path", return_value=directory / "tasks.sqlite3"),
     patch("workbench.workflow.pilot_developer._ROOT", root),
     patch("backend.config._development", DevelopmentSettings(
-        enabled=True, logging=DevelopmentLogSettings(directory=directory)
+        enabled=True, allow_writes=True, logging=DevelopmentLogSettings(directory=directory)
     )),
 ):
     if sys.stdin.read() != "go":
@@ -653,6 +788,11 @@ with (
         run = claim_pilot_developer(
             decision=decision, manager_report=sys.argv[4],
             authorized=True, role_available=True, allowed_paths=("README.md",),
+            handoff=PilotDevelopmentHandoff(
+                task_id=decision.task_id, baseline_commit=_current_commit(), goal="fixture",
+                scope="documentation", acceptance=("检查已授权文档",), entry_paths=("README.md",),
+                caller_paths=("README.md",), allowed_paths=("README.md",),
+            ),
         )
         print(run.model_dump_json())
     except TaskConflictError:

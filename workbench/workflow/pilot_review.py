@@ -278,10 +278,12 @@ def _verify_candidate(db: sqlite3.Connection, run: PilotReviewRun) -> tuple[str,
 
 
 def claim_pilot_review(
-    test: PilotTesterRun, *, retry: PilotReviewRetry | None = None
+    test: PilotTesterRun, *, retry: PilotReviewRetry | None = None, is_automatic: bool = False
 ) -> tuple[PilotReviewSnapshot, bool]:
     """在派发前持久绑定只读审查，重复调用只返回原认领。"""
     require_pilot_host()
+    if is_automatic and retry is None:
+        raise ValueError("自动续审须提供原受阻审查的补证依据")
     run = PilotReviewRun(
         task_id=test.task_id,
         developer_call_id=test.developer_call_id,
@@ -298,7 +300,9 @@ def claim_pilot_review(
         retry_of = None
         if retry is not None:
             retry_of = retry.blocked_call_id
-            if already_claimed := _verify_review_retry(db, run, existing, retry):
+            if already_claimed := _verify_review_retry(
+                db, run, existing, retry, is_automatic=is_automatic
+            ):
                 return already_claimed, False
         elif existing is not None:
             if existing.run != run.model_copy(update={"call_id": existing.run.call_id}):
@@ -327,6 +331,8 @@ def _verify_review_retry(
     run: PilotReviewRun,
     latest: PilotReviewSnapshot | None,
     retry: PilotReviewRetry,
+    *,
+    is_automatic: bool,
 ) -> PilotReviewSnapshot | None:
     previous = _get_review(db, run.task_id, call_id=retry.blocked_call_id)
     if (
@@ -336,6 +342,8 @@ def _verify_review_retry(
         or previous.run != run.model_copy(update={"call_id": retry.blocked_call_id})
         or retry.test_call_id != run.test_call_id
         or retry.candidate_tree != run.candidate_tree
+        or is_automatic
+        and (previous.retry_of is not None or retry.reason != "output_truncated")
     ):
         raise TaskConflictError("须对应同一候选且已核实技术原因的受阻审查")
     existing = db.execute(

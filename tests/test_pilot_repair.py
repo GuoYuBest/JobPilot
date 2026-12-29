@@ -20,6 +20,7 @@ from test_pilot_developer import (
     _commit_file,
     _complete,
     _git,
+    _handoff,
     _pass_test,
     _ready_test_worktree,
     _receipt,
@@ -28,6 +29,7 @@ from test_pilot_developer import (
 )
 from test_pilot_developer import developer_project as developer_project
 
+from backend.config import DevelopmentSettings, get_development_settings
 from workbench.agents.pilot import PilotDecision
 from workbench.agents.pilot_tester import PilotTestResult
 from workbench.workflow import entry
@@ -104,6 +106,30 @@ def _claim_repair(run: PilotTesterRun, decision: PilotDecision = _REPAIR) -> Pil
     )
 
 
+def test_repair_permission_is_checked_before_review_and_after_approval(
+    developer_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _first_test(developer_project)
+    _record_failed(run)
+    original = get_development_settings()
+    no_writes: DevelopmentSettings = original.model_copy(update={"allow_writes": False})
+    decide = Mock(return_value=_REPAIR)
+    monkeypatch.setattr(entry, "_invoke_pilot", decide)
+    with monkeypatch.context() as settings:
+        settings.setattr("backend.config._development", no_writes)
+        with pytest.raises(PermissionError, match="写入"):
+            _review(run)
+    decide.assert_not_called()
+    assert _review(run) == _REPAIR
+    with monkeypatch.context() as settings:
+        settings.setattr("backend.config._development", no_writes)
+        with pytest.raises(PermissionError, match="写入"):
+            _claim_repair(run)
+    snapshot = entry.find_pilot_tester_run(task_id=run.task_id)
+    assert snapshot is not None and snapshot.state == "failed"
+    assert _claim_repair(run).task_id == run.task_id
+
+
 def _publish_repair(root: Path, run: PilotDeveloperRun, fixed_text: str) -> None:
     entry.record_pilot_developer_stage(run=run, status="started")
     (root / _PATH).write_text(fixed_text, encoding="utf-8")
@@ -129,6 +155,7 @@ def _start_multi_file_repair(
         authorized=True,
         role_available=True,
         allowed_paths=allowed,
+        handoff=_handoff(allowed),
     )
     entry.record_pilot_developer_stage(run=first, status="started")
     for path in initial:

@@ -30,8 +30,8 @@
 
 桌面宿主通过原生协作工具选择 [`pilot_developer`](pilot-developer.toml)。先核对角色可选、用户本轮授权和已有工作区差异，列出本任务可写的具体仓库相对路径。无法按名选择时先报告受阻。角色沿用当前桌面沙箱；单独定义的职责和工具开关不能将完全访问会话变成文件系统隔离。
 
-1. 用原复核决定和本轮实际项目经理回执调用 [`claim_pilot_developer(decision=decision, manager_report=report, authorized=True, role_available=True, allowed_paths=paths)`](../workflow/entry.py)。仅承认本轮真实审批和原桌面会话。返回的 `run.task_id` 与 `run.call_id` 关联唯一一次开发调用。监测状态为已认领、启动待核实。
-2. 用原生工具按名启动一名 `pilot_developer`。交付已核实的目标、步骤、验收条件、允许修改的路径与两个编号。保存原生调用句柄，确认原生角色确实启动后用 [`record_pilot_developer_stage(run=run, status="started")`](../workflow/entry.py) 登记。工具结果未知时查原句柄和原状态，保留占用，不重复派发。需要回查关联编号时可用 `find_pilot_developer_run(task_id=...)`。
+1. 对照本轮授权、实际入口和关键调用方填好 [`PilotDevelopmentHandoff`](../workflow/README.md#请求追踪与交付)。用原复核决定和本轮实际项目经理回执调用 [`claim_pilot_developer(decision=decision, manager_report=report, authorized=True, role_available=True, allowed_paths=paths, handoff=handoff)`](../workflow/entry.py)。核对批准路径、当前 HEAD、写入配置和原桌面会话后，返回的 `run.task_id` 与 `run.call_id` 关联唯一一次开发调用。监测状态为已认领、启动待核实。
+2. 实际按名启动前，调用 [`verify_pilot_developer_launch(run=run, authorized=True)`](../workflow/entry.py) 复核原认领、当前写入许可、占用、Git 基线与文件路径。校验通过才用原生工具启动一名 `pilot_developer`，交付已核实的目标、步骤、验收条件、预检返回的允许修改路径与两个编号。保存原生调用句柄，确认原生角色确实启动后用 [`record_pilot_developer_stage(run=run, status="started")`](../workflow/entry.py) 再次核验并登记。两次核验之间如有漂移，保留认领及占用，由原宿主核实现场。工具结果未知时查原句柄和原状态，保留占用，不重复派发。需要回查关联编号时可用 `find_pilot_developer_run(task_id=...)`。
 3. 拿到该调用实际返回的 JSON 后核对两个编号、返回角色、自检和[复用记录](../workflow/intent/README.md#执行回执)，并查看真实 Git 差异。确认子角色停止且与授权范围一致后，将原回执传给 `record_pilot_developer_stage(run=run, status=回执状态, report=原JSON, execution_stopped=True)`。自检通过的 `ready` 仅进入待验收。结果无从确认则保留原状态。已核实退出但没有可信回执的调用，可按证据登记失败或中断。
 4. 主聊天按下述流程交给原生测试角色。通过后由另一人只读审查。主聊天核对交付内容、提交和证据后登记 `status="completed"`，提供 `execution_stopped=True`、`independent_tests_passed=True`、`review_passed=True` 和实际的 `commit_id`。新认领的任务还要求任务库中有通过的独测回执，交付提交树须与测试候选树相同。
 

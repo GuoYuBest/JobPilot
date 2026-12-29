@@ -29,7 +29,7 @@ from workbench.workflow import pilot_quality_bridge as bridge
 from workbench.workflow import pilot_test_checks as checks
 from workbench.workflow.intent.task_state import UnconfirmedResultError
 from workbench.workflow.pilot_developer import PilotDeveloperRun
-from workbench.workflow.pilot_native_run import PilotNativeRunError
+from workbench.workflow.pilot_native_run import PilotNativeRunError, PilotReviewEvidence
 from workbench.workflow.pilot_quality import PilotDefect
 from workbench.workflow.pilot_review import (
     PilotReviewRetry,
@@ -87,6 +87,75 @@ def _retry_request(run: PilotReviewRun) -> dict[str, object]:
         "recovery_verified": True,
         "output_token_budget": 83_217,
     }
+
+
+@pytest.mark.parametrize("outcome", ["passed", "blocked", "unknown", "candidate_drift"])
+def test_pilot_automatically_reuses_formal_review_only_with_live_evidence(
+    developer_project: Path,
+    ready: PilotDeveloperRun,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    calls: list[PilotReviewRun] = []
+
+    def review(
+        _task_id: str,
+        *,
+        run: PilotReviewRun,
+        on_started: Callable[[], None],
+        on_truncated_review: Callable[[PilotReviewEvidence], None] | None,
+        review_recovery: PilotReviewEvidence | None,
+        **_: object,
+    ) -> str:
+        calls.append(run)
+        on_started()
+        if review_recovery is None:
+            if outcome == "unknown":
+                raise PilotNativeRunError("无法核实角色结束")
+            assert on_truncated_review is not None
+            on_truncated_review(PilotReviewEvidence(run, "diff --git a/a b/a\n+candidate\n"))
+            status, summary = "blocked", "output_truncated"
+        else:
+            assert review_recovery.run == calls[0]
+            assert on_truncated_review is None
+            status, summary = (
+                ("passed", "已核对完整证据")
+                if outcome == "passed"
+                else ("blocked", "output_truncated")
+            )
+        return json.dumps(run.model_dump() | {"status": status, "summary": summary})
+
+    reviewer = Mock(side_effect=review)
+    if outcome == "candidate_drift":
+
+        def drift(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("is_automatic"):
+                (developer_project / _PATH).write_text("drift", encoding="utf-8")
+            return claim_pilot_review(*args, **kwargs)
+
+        monkeypatch.setattr(pilot_workflow, "claim_pilot_review", drift)
+    monkeypatch.setattr(pilot_workflow, "preflight_pilot_tester", lambda: True)
+    monkeypatch.setattr(pilot_workflow, "run_pilot_native_role", reviewer)
+    tester = _fake_tester(monkeypatch, developer_project)
+
+    result = _call(ready)
+    expected = (
+        "review_unknown"
+        if outcome == "unknown"
+        else ("review_passed" if outcome == "passed" else "review_blocked")
+    )
+    assert result["status"] == expected
+    tester.assert_called_once()
+    if outcome != "candidate_drift":
+        assert _call(ready) == result
+    if outcome in ("unknown", "candidate_drift"):
+        assert len(calls) == 1
+        return
+    initial, retried = calls
+    assert initial == retried.model_copy(update={"call_id": initial.call_id})
+    assert result["review"]["retry_of"] == initial.call_id
+    old = find_pilot_review(ready.task_id, call_id=initial.call_id)
+    assert old is not None and old.state == "blocked" and old.block_reason == "output_truncated"
 
 
 def _fake_tester(
@@ -205,6 +274,7 @@ def test_pilot_dispatches_review_after_durable_test_and_never_redelivers(
         authorized: bool,
         message: str,
         on_started: Callable[[], None],
+        **_: object,
     ) -> str:
         assert (
             stage == "reviewer" and authorized is True and task_id == ready.task_id == run.task_id
@@ -550,6 +620,7 @@ def test_pilot_workflow_repairs_review_defect_via_single_line_cli(
         authorized: bool,
         message: str,
         on_started: Callable[[], None],
+        **_: object,
     ) -> str:
         assert (
             authorized is True and task_id == run.task_id == ready.task_id and stage == "reviewer"

@@ -43,11 +43,14 @@ from workbench.workflow.intent.task_state import (
 from .chat_request import ChatRequest
 from .pilot_developer import (
     PilotDeveloperRun,
+    PilotDevelopmentHandoff,
     claim_pilot_developer,
     find_pilot_developer_run,
+    parse_pilot_developer_plan,
     record_pilot_developer_stage,
     reserve_direct_route,
     save_pilot_developer_review,
+    verify_pilot_developer_launch,
 )
 from .pilot_repair import (
     PilotRepairReview,
@@ -87,6 +90,7 @@ from .task_store import (
 __all__ = [
     "ChatRequest",
     "DevelopmentTask",
+    "PilotDevelopmentHandoff",
     "PilotDeveloperRun",
     "PilotSubmission",
     "PilotTesterRun",
@@ -112,6 +116,7 @@ __all__ = [
     "review_pilot_test_failure",
     "run_development",
     "run_pilot",
+    "verify_pilot_developer_launch",
 ]
 
 _lock = Lock()
@@ -318,7 +323,12 @@ def _parse_pilot_manager(report: str | None, task_id: str) -> PilotManagerReport
 
 
 def record_pilot_codex_stage(
-    *, decision: PilotDecision, status: _CodexStage, authorized: bool
+    *,
+    decision: PilotDecision,
+    status: _CodexStage,
+    authorized: bool,
+    manager_report: str | None = None,
+    handoff: PilotDevelopmentHandoff | None = None,
 ) -> None:
     """由核对本轮写入授权且已实际接手的原聊天桌面宿主记录当前阶段。"""
     require_pilot_host()
@@ -332,7 +342,8 @@ def record_pilot_codex_stage(
     if status not in ("started", "completed", "blocked", "failed", "interrupted"):
         raise ValueError("未知的桌面 Codex 阶段状态")
     require_pilot_submission_owner(decision.task_id)
-    reserve_direct_route(decision.task_id, starts=status == "started")
+    manager = parse_pilot_developer_plan(manager_report) if manager_report is not None else None
+    reserve_direct_route(decision, starts=status == "started", manager=manager, handoff=handoff)
     configure_llm_logging(capture_development_snapshot().development.logging)
     log_pilot_stage(f"pilot.codex.{status}", request_id=decision.task_id)
 

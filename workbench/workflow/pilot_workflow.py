@@ -15,7 +15,12 @@ from . import entry, pilot_developer
 from .intent.task_state import MonitoringInterruptedError, UnconfirmedResultError
 from .intent.work_plan import MAX_REPAIR_ROUNDS
 from .pilot_developer import PilotDeveloperRun
-from .pilot_native_run import PilotNativeRunError, preflight_pilot_tester, run_pilot_native_role
+from .pilot_native_run import (
+    PilotNativeRunError,
+    PilotReviewEvidence,
+    preflight_pilot_tester,
+    run_pilot_native_role,
+)
 from .pilot_quality import (
     _UNCERTAIN,
     PilotQualityResult,
@@ -63,15 +68,25 @@ class PilotWorkflowResult:
 
 
 def _run_review(
-    quality: PilotQualityResult, review_scope: str, retry: PilotReviewRetry | None
+    quality: PilotQualityResult,
+    review_scope: str,
+    retry: PilotReviewRetry | None,
+    *,
+    recovery: PilotReviewEvidence | None = None,
 ) -> PilotWorkflowResult:
     test = quality.test_run
     if test is None:
         raise TaskConflictError("独立测试通过状态缺少原测试调用")
-    snapshot, created = claim_pilot_review(test, retry=retry)
+    snapshot, created = claim_pilot_review(test, retry=retry, is_automatic=recovery is not None)
     if not created:
         return PilotWorkflowResult(quality, snapshot, is_retry_replay=retry is not None)
     run = snapshot.run
+    evidence: PilotReviewEvidence | None = None
+
+    def observe_truncation(result: PilotReviewEvidence) -> None:
+        nonlocal evidence
+        evidence = result
+
     budget = retry.output_token_budget if retry is not None else None
     budget_instruction = (
         f"宿主已核实输出预算为 {budget}。第一次单独执行宿主给出的 immutable_diff_command 时，"
@@ -80,6 +95,8 @@ def _run_review(
         if budget is not None
         else ""
     )
+    if recovery is not None:
+        budget_instruction += "如工具支持 login=false，请使用该参数省略登录配置输出。\n"
     try:
         report = run_pilot_native_role(
             run.task_id,
@@ -98,6 +115,8 @@ def _run_review(
                 f"本轮已批准的目标与验收范围：\n{review_scope}"
             ),
             on_started=lambda: record_pilot_review_started(run),
+            on_truncated_review=observe_truncation if retry is None else None,
+            review_recovery=recovery,
         )
         snapshot = record_pilot_review_returned(run, report)
     except (
@@ -111,6 +130,27 @@ def _run_review(
         # 保留原认领，重新进入 Workflow 时只回查。
         latest = find_pilot_review(run.task_id, call_id=run.call_id)
         return PilotWorkflowResult(quality, latest or snapshot)
+    if (
+        evidence is not None
+        and evidence.run == run
+        and snapshot.state == "blocked"
+        and snapshot.block_reason == "output_truncated"
+    ):
+        automatic = PilotReviewRetry(
+            blocked_call_id=run.call_id,
+            test_call_id=run.test_call_id,
+            candidate_tree=run.candidate_tree,
+            reason="output_truncated",
+            recovery_step="output_budget_raised",
+            execution_stopped=True,
+            recovery_verified=True,
+            output_token_budget=evidence.output_token_budget,
+        )
+        try:
+            return _run_review(quality, review_scope, automatic, recovery=evidence)
+        except (TaskConflictError, ValueError):
+            # 候选漂移或新的状态冲突仍按原阻塞回查。
+            return PilotWorkflowResult(quality, snapshot)
     return PilotWorkflowResult(quality, snapshot)
 
 
