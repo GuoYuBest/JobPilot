@@ -30,6 +30,7 @@ from .pilot_quality import (
 from .pilot_repair import PilotRepairLimitError, _has_repairs
 from .pilot_review import (
     PilotAuditDefect,
+    PilotReviewRetry,
     PilotReviewSnapshot,
     claim_pilot_review,
     find_pilot_review,
@@ -38,7 +39,7 @@ from .pilot_review import (
     require_pilot_workflow_review,
 )
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
-from .pilot_test_checks import PilotApprovedCheck
+from .pilot_test_checks import PilotApprovedCheck, verify_pilot_check_plan
 from .task_store import TaskConflictError, read_task_store
 
 type _AuditRepair = Callable[[PilotDeveloperRun, PilotAuditDefect, _OnStarted], str]
@@ -50,6 +51,7 @@ class PilotWorkflowResult:
 
     quality: PilotQualityResult
     review: PilotReviewSnapshot | None = None
+    is_retry_replay: bool = False
 
     @property
     def status(self) -> str:
@@ -60,14 +62,24 @@ class PilotWorkflowResult:
         return f"review_{self.review.state}"
 
 
-def _run_review(quality: PilotQualityResult, review_scope: str) -> PilotWorkflowResult:
+def _run_review(
+    quality: PilotQualityResult, review_scope: str, retry: PilotReviewRetry | None
+) -> PilotWorkflowResult:
     test = quality.test_run
     if test is None:
         raise TaskConflictError("独立测试通过状态缺少原测试调用")
-    snapshot, created = claim_pilot_review(test)
+    snapshot, created = claim_pilot_review(test, retry=retry)
     if not created:
-        return PilotWorkflowResult(quality, snapshot)
+        return PilotWorkflowResult(quality, snapshot, is_retry_replay=retry is not None)
     run = snapshot.run
+    budget = retry.output_token_budget if retry is not None else None
+    budget_instruction = (
+        f"宿主已核实输出预算为 {budget}。第一次单独执行宿主给出的 immutable_diff_command 时，"
+        "将这个数值传给工具参数 max_output_tokens，保持 Git 命令原样。"
+        "工具不支持此参数或证据仍不完整时，返回对应原因的 blocked。\n"
+        if budget is not None
+        else ""
+    )
     try:
         report = run_pilot_native_role(
             run.task_id,
@@ -79,6 +91,10 @@ def _run_review(quality: PilotQualityResult, review_scope: str) -> PilotWorkflow
                 "若返回 defects，summary 使用「仓库相对路径 | 单行可定位缺陷」格式。"
                 "路径须与本次实际改动的文件名一致，行号及触发条件和影响写在缺陷说明中。"
                 "只返回脱敏的定位说明，禁止附带源码、日志原文或命令。\n"
+                "仅当实际观察到对应的技术阻塞且返回 blocked 时，summary 原样填写 "
+                "output_truncated（输出截断）、tool_unavailable（工具故障）或 "
+                "evidence_unavailable（证据不可读）；无法核实原因时如实报告。\n"
+                f"{budget_instruction}"
                 f"本轮已批准的目标与验收范围：\n{review_scope}"
             ),
             on_started=lambda: record_pilot_review_started(run),
@@ -182,6 +198,7 @@ def run_pilot_workflow(
     run_audit_repair: _AuditRepair,
     diagnose_failure: _Diagnose,
     preflight_tester: Callable[[], bool] | None = None,
+    review_retry: PilotReviewRetry | None = None,
 ) -> PilotWorkflowResult:
     """从可信宿主签收的开发回执推进验收，审查缺陷进入同号返修。"""
     require_pilot_host()
@@ -192,17 +209,28 @@ def run_pilot_workflow(
     if not isinstance(developer_run, PilotDeveloperRun) or not callable(run_audit_repair):
         raise ValueError("须提供原开发调用及可信审查返修执行器")
     current, state = _current_workflow_run(developer_run)
+    if review_retry is not None and (
+        not isinstance(review_retry, PilotReviewRetry) or state != "ready"
+    ):
+        raise TaskConflictError("续审必须对应待验收的原开发调用")
     if state in ("claimed", "started"):
         return PilotWorkflowResult(PilotQualityResult("unknown", current, None))
     if state in ("blocked", "failed", "interrupted"):
         return PilotWorkflowResult(
             PilotQualityResult(cast(PilotQualityStatus, state), current, None)
         )
-    require_pilot_workflow_review(current)
+    if review_retry is None:
+        require_pilot_workflow_review(current)
     configure_llm_logging(get_development_settings().logging)
     preflight = preflight_pilot_tester if preflight_tester is None else preflight_tester
 
     def quality(run: PilotDeveloperRun) -> PilotQualityResult:
+        if review_retry is not None:
+            tested = entry.find_pilot_tester_run(task_id=run.task_id)
+            if tested is None or tested.state != "passed":
+                raise TaskConflictError("续审须对应已通过的原独测，不重新派发独测")
+            verify_pilot_check_plan(tested.run, checks)
+            return PilotQualityResult("passed_waiting_review", run, tested.run)
         result = run_pilot_quality_loop(
             developer_run=run,
             checks=checks,
@@ -223,7 +251,9 @@ def run_pilot_workflow(
         return result.status == "passed_waiting_review"
 
     def review(result: PilotQualityResult) -> PilotWorkflowResult:
-        return _run_review(result, review_scope)
+        nonlocal review_retry
+        retry, review_retry = review_retry, None
+        return _run_review(result, review_scope, retry)
 
     chain = RunnableLambda(quality, name="pilot_quality") | RunnableBranch(
         (needs_review, RunnableLambda(review, name="pilot_read_only_review")),
@@ -232,7 +262,8 @@ def run_pilot_workflow(
     while True:
         result: PilotWorkflowResult = chain.invoke(current)
         if (
-            result.review is None
+            result.is_retry_replay
+            or result.review is None
             or result.review.state != "defects"
             or result.review.defect is None
         ):

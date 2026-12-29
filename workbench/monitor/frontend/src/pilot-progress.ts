@@ -30,12 +30,13 @@ const repairClaims: ReadonlyMap<string, number> = new Map([
 const repairReview = 'pilot.repair.reviewing'
 const repairStop = 'pilot.repair.stopped'
 const repairExhausted = 'pilot.repair.exhausted'
-const auditStatuses = new Map<string, StageStatus & { after?: string }>([
-  ['pilot.audit.claimed', { state: 'unknown', label: '只读审查已认领，等待确认接手' }],
-  ['pilot.audit.started', { state: 'running', label: '正在只读审查', after: 'pilot.audit.claimed' }],
-  ['pilot.audit.passed', { state: 'unknown', label: '只读审查已通过，待交付', after: 'pilot.audit.started' }],
-  ['pilot.audit.blocked', { state: 'blocked', label: '只读审查受阻', after: 'pilot.audit.started' }],
-  ['pilot.audit.defects', { state: 'failed', label: '只读审查发现缺陷', after: 'pilot.audit.started' }],
+const auditStatuses = new Map<string, StageStatus & { after: (string | undefined)[] }>([
+  ['pilot.audit.claimed', { state: 'unknown', label: '只读审查已认领，等待确认接手', after: [undefined] }],
+  ['pilot.audit.retry_claimed', { state: 'unknown', label: '同候选只读续审已认领，等待确认接手', after: ['pilot.audit.blocked'] }],
+  ['pilot.audit.started', { state: 'running', label: '正在只读审查', after: ['pilot.audit.claimed', 'pilot.audit.retry_claimed'] }],
+  ['pilot.audit.passed', { state: 'unknown', label: '只读审查已通过，待交付', after: ['pilot.audit.started'] }],
+  ['pilot.audit.blocked', { state: 'blocked', label: '只读审查受阻', after: ['pilot.audit.started'] }],
+  ['pilot.audit.defects', { state: 'failed', label: '只读审查发现缺陷', after: ['pilot.audit.started'] }],
 ])
 
 const statuses: ReadonlyMap<string, readonly [StageKey, State, string]> = new Map([
@@ -150,7 +151,7 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
     const nextAudit = auditStatuses.get(event.event)
     if (nextAudit) {
       if (developerEvent === 'pilot.developer.ready' && testerEvent === 'pilot.tester.passed' &&
-        nextAudit.after === audit?.event) {
+        nextAudit.after.includes(audit?.event)) {
         audit = event
         auditRequired = true
         acceptedEvents.push(event)

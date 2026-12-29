@@ -14,7 +14,7 @@ from .intent.task_state import UnconfirmedResultError
 from .pilot_developer import PilotDeveloperRun
 from .pilot_native_run import PilotNativeRunError, run_pilot_native_role
 from .pilot_quality import PilotDefect, pilot_quality_repair_paths, run_pilot_quality_loop
-from .pilot_review import PilotAuditDefect
+from .pilot_review import PilotAuditDefect, PilotReviewRetry
 from .pilot_submissions import require_pilot_host
 from .pilot_test_checks import PilotApprovedCheck
 from .pilot_tester import PilotTesterRun, PilotTesterSnapshot
@@ -37,6 +37,7 @@ class _WorkflowStart(_Start):
     review_scope: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)
     ]
+    review_retry: PilotReviewRetry | None = None
 
 
 class PilotQualityProtocolError(RuntimeError):
@@ -183,6 +184,7 @@ def serve_pilot_quality(
             tester_available=workflow_request.tester_available,
             developer_available=workflow_request.developer_available,
             review_scope=workflow_request.review_scope,
+            review_retry=workflow_request.review_retry,
             run_tester=_run_native_tester,
             run_repair=_run_native_repair,
             run_audit_repair=_run_native_repair,

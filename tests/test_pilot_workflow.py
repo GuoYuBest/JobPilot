@@ -3,6 +3,7 @@
 import json
 import sys
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -30,9 +31,15 @@ from workbench.workflow.intent.task_state import UnconfirmedResultError
 from workbench.workflow.pilot_developer import PilotDeveloperRun
 from workbench.workflow.pilot_native_run import PilotNativeRunError
 from workbench.workflow.pilot_quality import PilotDefect
-from workbench.workflow.pilot_review import PilotReviewRun, find_pilot_review
+from workbench.workflow.pilot_review import (
+    PilotReviewRetry,
+    PilotReviewRun,
+    claim_pilot_review,
+    find_pilot_review,
+    record_pilot_review_started,
+)
 from workbench.workflow.pilot_tester import PilotTesterRun, PilotTesterSnapshot
-from workbench.workflow.task_store import TaskConflictError
+from workbench.workflow.task_store import TaskConflictError, lock_task_store
 
 _TARGET = "tests/test_example.py"
 _SCOPE = "核对已获批准的说明文件改动及其验收条件"
@@ -61,12 +68,25 @@ def _request(run: PilotDeveloperRun, **updates: object) -> StringIO:
     )
 
 
-def _call(run: PilotDeveloperRun) -> dict[str, Any]:
+def _call(run: PilotDeveloperRun, **updates: object) -> dict[str, Any]:
     stdout = StringIO()
-    bridge.serve_pilot_quality(_request(run), stdout, pilot_workflow=True)
+    bridge.serve_pilot_quality(_request(run, **updates), stdout, pilot_workflow=True)
     result: dict[str, Any] = json.loads(stdout.getvalue())
     assert result["event"] == "finished"
     return result
+
+
+def _retry_request(run: PilotReviewRun) -> dict[str, object]:
+    return {
+        "blocked_call_id": run.call_id,
+        "test_call_id": run.test_call_id,
+        "candidate_tree": run.candidate_tree,
+        "reason": "output_truncated",
+        "recovery_step": "output_budget_raised",
+        "execution_stopped": True,
+        "recovery_verified": True,
+        "output_token_budget": 83_217,
+    }
 
 
 def _fake_tester(
@@ -75,6 +95,7 @@ def _fake_tester(
     *,
     exercise_mailbox: bool = True,
     drift: bool = False,
+    prior_review: PilotReviewRun | None = None,
 ) -> Mock:
     def fixed_check(project_root: Path, targets: list[str]) -> str:
         assert project_root == root
@@ -93,7 +114,8 @@ def _fake_tester(
         assert stage == "tester" and authorized is True and task_id == run.task_id
         (mailbox,) = (root / "output/tests").glob("pilot-sandbox-*")
         assert mailbox.name in message and run.check_ids == ("fixed",)
-        assert find_pilot_review(task_id) is None
+        audit = find_pilot_review(task_id)
+        assert (audit.run if audit else None) == prior_review
         on_started()
         if exercise_mailbox:
             output = StringIO()
@@ -224,6 +246,8 @@ def test_pilot_dispatches_review_after_durable_test_and_never_redelivers(
     }
     assert (persisted.state, result["status"]) == expected_states[review_result]
     assert _call(ready) == result
+    with pytest.raises(TaskConflictError):
+        _call(ready, review_retry=_retry_request(persisted.run))
     before_test.assert_called_once_with()
     run_test.assert_called_once()
     run_review.assert_called_once()
@@ -237,6 +261,182 @@ def test_pilot_dispatches_review_after_durable_test_and_never_redelivers(
     else:
         with pytest.raises(TaskConflictError, match="独立只读审查通过回执"):
             _complete(ready, commit)
+
+
+@pytest.mark.parametrize("retry_status", ["passed", "blocked"])
+def test_pilot_cli_retries_same_candidate_after_confirmed_review_block(
+    developer_project: Path,
+    ready: PilotDeveloperRun,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    retry_status: str,
+) -> None:
+    reviews: list[PilotReviewRun] = []
+
+    def review(run: PilotReviewRun, on_started: Callable[[], None], **_: object) -> str:
+        reviews.append(run)
+        on_started()
+        if len(reviews) == 1:
+            outcome = {"status": "blocked", "summary": "output_truncated"}
+        elif retry_status == "blocked":
+            outcome = {"status": "blocked", "summary": "tool_unavailable"}
+        else:
+            outcome = {"status": "passed", "summary": "已核对完整证据"}
+        return json.dumps(run.model_dump() | outcome)
+
+    launch = Mock(side_effect=lambda _task, **kwargs: review(**kwargs))
+    monkeypatch.setattr(pilot_workflow, "preflight_pilot_tester", lambda: True)
+    monkeypatch.setattr(pilot_workflow, "run_pilot_native_role", launch)
+    tester = _fake_tester(monkeypatch, developer_project)
+
+    blocked = _call(ready)
+    assert blocked["status"] == "review_blocked"
+    assert blocked["review"]["block_reason"] == "output_truncated"
+    assert _call(ready) == blocked
+    previous = reviews[0]
+    retry = _retry_request(previous)
+    with pytest.raises(ValueError):
+        _call(ready, review_retry=retry | {"recovery_verified": False})
+    without_budget = {key: value for key, value in retry.items() if key != "output_token_budget"}
+    with pytest.raises(ValueError):
+        _call(ready, review_retry=without_budget)
+    for invalid_budget in (None, True, "83217", 83217.0, 0, -1, 100_001):
+        with pytest.raises(ValueError):
+            _call(ready, review_retry=retry | {"output_token_budget": invalid_budget})
+    for reason, action in (
+        ("tool_unavailable", "tool_restored"),
+        ("evidence_unavailable", "evidence_restored"),
+    ):
+        other_recovery = without_budget | {"reason": reason, "recovery_step": action}
+        assert PilotReviewRetry.model_validate(other_recovery).output_token_budget is None
+        for unwanted_budget in (83_217, None):
+            with pytest.raises(ValueError):
+                _call(ready, review_retry=other_recovery | {"output_token_budget": unwanted_budget})
+    for changes in (
+        {"blocked_call_id": "b" * 32},
+        {"candidate_tree": "c" * 40},
+        {"test_call_id": "d" * 32},
+    ):
+        with pytest.raises(TaskConflictError):
+            _call(ready, review_retry=retry | changes)
+    with pytest.raises(TaskConflictError):
+        _call(
+            ready,
+            review_retry=without_budget
+            | {"reason": "tool_unavailable", "recovery_step": "tool_restored"},
+        )
+    with monkeypatch.context() as foreign_host:
+        foreign_host.setenv("CODEX_THREAD_ID", "1" * 32)
+        with pytest.raises(PermissionError):
+            _call(ready, review_retry=retry)
+    changed_file = developer_project / _PATH
+    original = changed_file.read_bytes()
+    changed_file.write_bytes(original + b"\ncandidate drift\n")
+    with pytest.raises(TaskConflictError):
+        _call(ready, review_retry=retry)
+    changed_file.write_bytes(original)
+    launch.assert_called_once()
+    completed = _call(ready, review_retry=retry)
+    assert completed["status"] == f"review_{retry_status}"
+    assert completed["test_run"] == blocked["test_run"]
+    assert completed["review"]["retry_of"] == previous.call_id
+    assert reviews[1].call_id != previous.call_id
+    assert reviews[1] == previous.model_copy(update={"call_id": reviews[1].call_id})
+    historical = find_pilot_review(ready.task_id, call_id=previous.call_id)
+    assert historical is not None and historical.state == "blocked"
+    assert _call(ready, review_retry=retry) == completed
+    assert _call(ready) == completed
+    tester.assert_called_once()
+    assert launch.call_count == 2
+    initial_message, retry_message = (call.kwargs["message"] for call in launch.call_args_list)
+    assert "max_output_tokens" not in initial_message
+    assert "输出预算为 83217" in retry_message
+    assert "immutable_diff_command" in retry_message
+    assert "工具参数 max_output_tokens，保持 Git 命令原样" in retry_message
+    events = [
+        json.loads(line)["event"]
+        for line in (tmp_path / "llm.jsonl").read_text("utf-8").splitlines()
+    ]
+    assert [event for event in events if event.startswith("pilot.audit.")] == [
+        "pilot.audit.claimed",
+        "pilot.audit.started",
+        "pilot.audit.blocked",
+        "pilot.audit.retry_claimed",
+        "pilot.audit.started",
+        f"pilot.audit.{retry_status}",
+    ]
+    _git(developer_project, "add", "--", _PATH)
+    _git(developer_project, "commit", "-m", "reviewed fixture")
+    commit = _git(developer_project, "rev-parse", "HEAD")
+    if retry_status == "passed":
+        _complete(ready, commit)
+    else:
+        assert completed["review"]["block_reason"] == "tool_unavailable"
+        with pytest.raises(TaskConflictError, match="独立只读审查通过回执"):
+            _complete(ready, commit)
+
+
+def test_review_retry_migrates_history_and_claims_once(
+    developer_project: Path, ready: PilotDeveloperRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with lock_task_store() as db, db:
+        db.execute("""CREATE TABLE pilot_audit_history (
+            sequence INTEGER PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES pilot_developer_runs(task_id),
+            developer_call_id TEXT NOT NULL,
+            test_call_id TEXT NOT NULL UNIQUE,
+            call_id TEXT NOT NULL UNIQUE,
+            candidate_tree TEXT NOT NULL,
+            state TEXT NOT NULL,
+            defect TEXT
+        ) STRICT""")
+        db.execute("CREATE INDEX pilot_audit_task ON pilot_audit_history(task_id)")
+        db.execute(
+            "INSERT INTO pilot_audit_history VALUES (7, ?, ?, ?, ?, ?, 'blocked', NULL)",
+            (ready.task_id, ready.call_id, "a" * 32, "b" * 32, "c" * 40),
+        )
+    old = find_pilot_review(ready.task_id, call_id="b" * 32)
+    assert old is not None and old.state == "blocked" and old.block_reason is None
+
+    def blocked(run: PilotReviewRun, on_started: Callable[[], None], **_: object) -> str:
+        on_started()
+        return json.dumps(run.model_dump() | {"status": "blocked", "summary": "output_truncated"})
+
+    monkeypatch.setattr(pilot_workflow, "preflight_pilot_tester", lambda: True)
+    monkeypatch.setattr(
+        pilot_workflow, "run_pilot_native_role", lambda _task, **kwargs: blocked(**kwargs)
+    )
+    _fake_tester(monkeypatch, developer_project, prior_review=old.run)
+    assert _call(ready)["status"] == "review_blocked"
+    assert find_pilot_review(ready.task_id, call_id=old.run.call_id) == old
+    with lock_task_store() as db:
+        assert db.execute(
+            "SELECT sequence FROM pilot_audit_history WHERE call_id=?", (old.run.call_id,)
+        ).fetchone() == (7,)
+    latest = find_pilot_review(ready.task_id)
+    tested = entry.find_pilot_tester_run(task_id=ready.task_id)
+    assert latest is not None and tested is not None
+    with pytest.raises(TaskConflictError):
+        claim_pilot_review(
+            tested.run,
+            retry=PilotReviewRetry.model_validate(
+                _retry_request(latest.run) | {"blocked_call_id": old.run.call_id}
+            ),
+        )
+    retry = PilotReviewRetry.model_validate(_retry_request(latest.run))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = [
+            future.result()
+            for future in (
+                pool.submit(claim_pilot_review, tested.run, retry=retry),
+                pool.submit(claim_pilot_review, tested.run, retry=retry),
+            )
+        ]
+    assert first[0] == second[0] and sorted((first[1], second[1])) == [False, True]
+    assert first[0].retry_of == latest.run.call_id
+    with pytest.raises(TaskConflictError):
+        record_pilot_review_started(latest.run)
+    assert claim_pilot_review(tested.run) == (first[0], False)
 
 
 @pytest.mark.parametrize("failure", ["missing_evidence", "candidate_drift"])

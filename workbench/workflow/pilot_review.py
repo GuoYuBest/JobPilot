@@ -1,10 +1,18 @@
 """同号原生只读审查的认领、候选核验和回执。"""
 
 import sqlite3
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from backend.config import get_development_settings
 from workbench.agents.pilot_developer import PilotRunId
@@ -22,6 +30,44 @@ from .workspace_write import workspace_scope
 
 type PilotReviewOutcome = Literal["passed", "blocked", "defects"]
 type _ReviewState = Literal["claimed", "started", "passed", "blocked", "defects"]
+type PilotReviewBlockReason = Literal[
+    "output_truncated", "tool_unavailable", "evidence_unavailable"
+]
+type ReviewRecoveryStep = Literal["output_budget_raised", "tool_restored", "evidence_restored"]
+_RECOVERY_STEPS: dict[str, str] = {
+    "output_truncated": "output_budget_raised",
+    "tool_unavailable": "tool_restored",
+    "evidence_unavailable": "evidence_restored",
+}
+
+
+class PilotReviewRetry(BaseModel):
+    """原宿主显式确认技术阻塞已处理后，申请对同一候选续审。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, hide_input_in_errors=True)
+    blocked_call_id: PilotRunId
+    test_call_id: PilotRunId
+    candidate_tree: PilotCandidateTree
+    reason: PilotReviewBlockReason
+    recovery_step: ReviewRecoveryStep
+    execution_stopped: StrictBool
+    recovery_verified: StrictBool
+    output_token_budget: Annotated[int, Field(gt=0, le=100_000)] | None = None
+
+    @model_validator(mode="after")
+    def _check_recovery(self) -> Self:
+        if (
+            self.execution_stopped is not True
+            or self.recovery_verified is not True
+            or _RECOVERY_STEPS[self.reason] != self.recovery_step
+        ):
+            raise ValueError("须核实原审查已退出及对应的补证条件")
+        if self.recovery_step == "output_budget_raised":
+            if self.output_token_budget is None:
+                raise ValueError("输出截断续审须提供已核实的工具输出预算")
+        elif "output_token_budget" in self.model_fields_set:
+            raise ValueError("仅提高输出预算的续审可以提供输出预算")
+        return self
 
 
 class PilotReviewRun(BaseModel):
@@ -48,6 +94,10 @@ class PilotReviewSnapshot(BaseModel):
     run: PilotReviewRun
     state: _ReviewState
     defect: PilotAuditDefect | None = Field(default=None, exclude_if=lambda value: value is None)
+    block_reason: PilotReviewBlockReason | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    retry_of: PilotRunId | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class _Report(PilotReviewRun):
@@ -63,20 +113,42 @@ class _Report(PilotReviewRun):
 
 
 def _ensure_review_history(db: sqlite3.Connection) -> None:
-    if _has_review_history(db):
+    has_history = _has_review_history(db)
+    if has_history and _has_review_retry(db):
         return
+    if has_history:
+        db.execute("ALTER TABLE pilot_audit_history RENAME TO pilot_audit_previous")
     db.execute("""CREATE TABLE pilot_audit_history (
         sequence INTEGER PRIMARY KEY,
         task_id TEXT NOT NULL REFERENCES pilot_developer_runs(task_id),
         developer_call_id TEXT NOT NULL,
-        test_call_id TEXT NOT NULL UNIQUE,
+        test_call_id TEXT NOT NULL,
         call_id TEXT NOT NULL UNIQUE,
         candidate_tree TEXT NOT NULL,
         state TEXT NOT NULL CHECK(state IN ('claimed', 'started', 'passed', 'blocked', 'defects')),
-        defect TEXT CHECK(defect IS NULL OR state='defects')
+        defect TEXT CHECK(defect IS NULL OR state='defects'),
+        block_reason TEXT CHECK(block_reason IS NULL OR (
+            state='blocked' AND block_reason IN (
+                'output_truncated', 'tool_unavailable', 'evidence_unavailable'
+            )
+        )),
+        retry_of TEXT UNIQUE REFERENCES pilot_audit_history(call_id)
     ) STRICT""")
+    if has_history:
+        db.execute(
+            "INSERT INTO pilot_audit_history "
+            "(sequence, task_id, developer_call_id, test_call_id, call_id, "
+            "candidate_tree, state, defect) "
+            "SELECT sequence, task_id, developer_call_id, test_call_id, call_id, "
+            "candidate_tree, state, defect FROM pilot_audit_previous"
+        )
+        db.execute("DROP TABLE pilot_audit_previous")
     db.execute("CREATE INDEX pilot_audit_task ON pilot_audit_history(task_id)")
-    if _has_legacy_reviews(db):
+    db.execute(
+        "CREATE UNIQUE INDEX pilot_audit_initial ON pilot_audit_history(test_call_id) "
+        "WHERE retry_of IS NULL"
+    )
+    if not has_history and _has_legacy_reviews(db):
         db.execute(
             "INSERT INTO pilot_audit_history "
             "(task_id, developer_call_id, test_call_id, call_id, candidate_tree, state, defect) "
@@ -89,6 +161,15 @@ def _has_review_history(db: sqlite3.Connection) -> bool:
     return (
         db.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_audit_history'"
+        ).fetchone()
+        is not None
+    )
+
+
+def _has_review_retry(db: sqlite3.Connection) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM pragma_table_info('pilot_audit_history') WHERE name='retry_of'"
         ).fetchone()
         is not None
     )
@@ -113,15 +194,18 @@ def _get_review(
     args = (task_id, call_id, call_id, test_call_id, test_call_id)
     row = None
     if _has_review_history(db):
+        retry_fields = "block_reason, retry_of" if _has_review_retry(db) else "NULL, NULL"
         row = db.execute(
-            "SELECT developer_call_id, test_call_id, call_id, candidate_tree, state, defect "
+            "SELECT developer_call_id, test_call_id, call_id, candidate_tree, state, defect, "
+            f"{retry_fields} "
             "FROM pilot_audit_history WHERE task_id=? AND (? IS NULL OR call_id=?) "
             "AND (? IS NULL OR test_call_id=?) ORDER BY sequence DESC LIMIT 1",
             args,
         ).fetchone()
     elif _has_legacy_reviews(db):
         row = db.execute(
-            "SELECT developer_call_id, test_call_id, call_id, candidate_tree, state, NULL "
+            "SELECT developer_call_id, test_call_id, call_id, candidate_tree, state, "
+            "NULL, NULL, NULL "
             "FROM pilot_audit_runs WHERE task_id=? AND (? IS NULL OR call_id=?) "
             "AND (? IS NULL OR test_call_id=?)",
             args,
@@ -138,6 +222,8 @@ def _get_review(
         ),
         state=row[4],
         defect=PilotAuditDefect.model_validate_json(row[5]) if row[5] is not None else None,
+        block_reason=row[6],
+        retry_of=row[7],
     )
 
 
@@ -191,7 +277,9 @@ def _verify_candidate(db: sqlite3.Connection, run: PilotReviewRun) -> tuple[str,
     return baseline, developer._PATHS.validate_json(reported, strict=True)
 
 
-def claim_pilot_review(test: PilotTesterRun) -> tuple[PilotReviewSnapshot, bool]:
+def claim_pilot_review(
+    test: PilotTesterRun, *, retry: PilotReviewRetry | None = None
+) -> tuple[PilotReviewSnapshot, bool]:
     """在派发前持久绑定只读审查，重复调用只返回原认领。"""
     require_pilot_host()
     run = PilotReviewRun(
@@ -207,18 +295,60 @@ def claim_pilot_review(test: PilotTesterRun) -> tuple[PilotReviewSnapshot, bool]
         _verify_candidate(db, run)
         _ensure_review_history(db)
         existing = _get_review(db, run.task_id, test_call_id=run.test_call_id)
-        if existing is not None:
+        retry_of = None
+        if retry is not None:
+            retry_of = retry.blocked_call_id
+            if already_claimed := _verify_review_retry(db, run, existing, retry):
+                return already_claimed, False
+        elif existing is not None:
             if existing.run != run.model_copy(update={"call_id": existing.run.call_id}):
                 raise TaskConflictError("只读审查已绑定其他候选")
             return existing, False
         db.execute(
             "INSERT INTO pilot_audit_history "
-            "(task_id, developer_call_id, test_call_id, call_id, candidate_tree, state) "
-            "VALUES (?, ?, ?, ?, ?, 'claimed')",
-            (run.task_id, run.developer_call_id, run.test_call_id, run.call_id, run.candidate_tree),
+            "(task_id, developer_call_id, test_call_id, call_id, candidate_tree, state, retry_of) "
+            "VALUES (?, ?, ?, ?, ?, 'claimed', ?)",
+            (
+                run.task_id,
+                run.developer_call_id,
+                run.test_call_id,
+                run.call_id,
+                run.candidate_tree,
+                retry_of,
+            ),
         )
-    log_pilot_stage("pilot.audit.claimed", request_id=run.task_id)
-    return PilotReviewSnapshot(run=run, state="claimed"), True
+    event = "pilot.audit.retry_claimed" if retry_of is not None else "pilot.audit.claimed"
+    log_pilot_stage(event, request_id=run.task_id)
+    return PilotReviewSnapshot(run=run, state="claimed", retry_of=retry_of), True
+
+
+def _verify_review_retry(
+    db: sqlite3.Connection,
+    run: PilotReviewRun,
+    latest: PilotReviewSnapshot | None,
+    retry: PilotReviewRetry,
+) -> PilotReviewSnapshot | None:
+    previous = _get_review(db, run.task_id, call_id=retry.blocked_call_id)
+    if (
+        previous is None
+        or previous.state != "blocked"
+        or previous.block_reason != retry.reason
+        or previous.run != run.model_copy(update={"call_id": retry.blocked_call_id})
+        or retry.test_call_id != run.test_call_id
+        or retry.candidate_tree != run.candidate_tree
+    ):
+        raise TaskConflictError("须对应同一候选且已核实技术原因的受阻审查")
+    existing = db.execute(
+        "SELECT call_id FROM pilot_audit_history WHERE retry_of=?", (retry.blocked_call_id,)
+    ).fetchone()
+    if existing is not None:
+        found = _get_review(db, run.task_id, call_id=existing[0])
+        if found is None:
+            raise TaskConflictError("无法核实已认领的续审")
+        return found
+    if latest != previous:
+        raise TaskConflictError("仅可续审当前受阻的审查")
+    return None
 
 
 def _verify_stage(
@@ -226,7 +356,7 @@ def _verify_stage(
 ) -> tuple[str, tuple[str, ...]]:
     candidate = _verify_candidate(db, run)
     stored = _get_review(db, run.task_id, call_id=run.call_id)
-    if stored != PilotReviewSnapshot(run=run, state=state):
+    if stored is None or stored.run != run or stored.state != state:
         raise TaskConflictError("无法核实原只读审查调用或阶段")
     return candidate
 
@@ -264,15 +394,20 @@ def record_pilot_review_returned(run: PilotReviewRun, report: str) -> PilotRevie
     parsed = _Report.model_validate_json(report)
     if PilotReviewRun.model_validate(parsed.model_dump(exclude={"status", "summary"})) != run:
         raise ValueError("只读审查回执与原调用不一致")
+    reason = (
+        parsed.summary if parsed.status == "blocked" and parsed.summary in _RECOVERY_STEPS else None
+    )
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         _, reported = _verify_stage(db, run, "started")
         defect = _defect_from_report(parsed, reported)
         _ensure_review_history(db)
         db.execute(
-            "UPDATE pilot_audit_history SET state=?, defect=? WHERE call_id=?",
-            (parsed.status, defect.model_dump_json() if defect else None, run.call_id),
+            "UPDATE pilot_audit_history SET state=?, defect=?, block_reason=? WHERE call_id=?",
+            (parsed.status, defect.model_dump_json() if defect else None, reason, run.call_id),
         )
+        snapshot = _get_review(db, run.task_id, call_id=run.call_id)
+        assert snapshot is not None
         exhausted = defect is not None and is_last_pilot_repair(
             db,
             developer.PilotDeveloperRun(task_id=run.task_id, call_id=run.developer_call_id),
@@ -280,7 +415,7 @@ def record_pilot_review_returned(run: PilotReviewRun, report: str) -> PilotRevie
     log_pilot_stage(f"pilot.audit.{parsed.status}", request_id=run.task_id)
     if exhausted:
         log_pilot_stage("pilot.repair.exhausted", request_id=run.task_id)
-    return PilotReviewSnapshot(run=run, state=parsed.status, defect=defect)
+    return snapshot
 
 
 def _defect_from_report(report: _Report, paths: tuple[str, ...]) -> PilotAuditDefect | None:

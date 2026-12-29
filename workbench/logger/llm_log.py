@@ -112,6 +112,7 @@ PILOT_STAGE_MESSAGES: dict[LiteralString, LiteralString] = {
     "pilot.tester.interrupted": "独立测试已中断",
     "pilot.workflow.preflight.blocked": "独测环境预检受阻，固定检查入口未就绪",
     "pilot.audit.claimed": "只读审查已认领，启动待核实",
+    "pilot.audit.retry_claimed": "已认领同候选只读续审，启动待核实",
     "pilot.audit.started": "独立只读审查已接手",
     "pilot.audit.passed": "独立只读审查通过",
     "pilot.audit.blocked": "独立只读审查受阻",

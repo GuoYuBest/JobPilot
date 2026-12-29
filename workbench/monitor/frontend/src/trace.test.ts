@@ -400,6 +400,68 @@ test('意图链实际失败时仍显示失败', () => {
   assert.equal(trace.steps.find(step => step.kind === 'result')?.state, 'failed')
 })
 
+const firstAudit = [
+  'request.started', 'pilot.plan.dispatched', 'pilot.manager.ready', 'pilot.review.completed',
+  'pilot.developer.claimed', 'pilot.developer.started', 'pilot.developer.ready',
+  'pilot.tester.claimed', 'pilot.tester.started', 'pilot.tester.passed',
+  'pilot.audit.claimed', 'pilot.audit.started',
+].map((name, index) => row(name, index))
+
+test('同候选续审保留受阻记录，并在新审查通过后显示交付', () => {
+  const blocked = row('pilot.audit.blocked', 12)
+  const retry = row('pilot.audit.retry_claimed', 13)
+  const duplicate = row(retry.event, 14)
+  const restarted = row('pilot.audit.started', 15)
+  const passed = row('pilot.audit.passed', 16)
+  const delivered = row('pilot.developer.completed', 17)
+  const claimedEvents = [...firstAudit, blocked, retry, duplicate]
+  const [claimed] = buildTraces(claimedEvents, base + 20)
+  assert.equal(claimed.pilot?.state, 'unknown')
+  assert.match(claimed.pilot?.label ?? '', /同候选只读续审已认领/)
+  assert.deepEqual(claimed.pilot?.events.slice(-2), [blocked, retry])
+
+  const [running] = buildTraces([...claimedEvents, restarted], base + 20)
+  assert.equal(running.pilot?.state, 'running')
+  const [finished] = buildTraces([...claimedEvents, restarted, passed, delivered], base + 20)
+  assert.equal(finished.pilot?.state, 'success')
+  assert.equal(finished.pilot?.repairRound, 0)
+  assert.equal(finished.pilot?.current.event, delivered)
+  assert.deepEqual(finished.pilot?.events.slice(-5), [blocked, retry, restarted, passed, delivered])
+  assert.ok(finished.events.includes(blocked))
+})
+
+test('续审忽略非法前驱和异号事件，仍要求审查启动和通过才可交付', () => {
+  const blocked = row('pilot.audit.blocked', 12)
+  const defects = row('pilot.audit.defects', 12)
+  const retry = row('pilot.audit.retry_claimed', 13)
+  const passed = row('pilot.audit.passed', 14)
+  const delivered = row('pilot.developer.completed', 15)
+  const invalidSequences = [
+    [...firstAudit, retry],
+    [...firstAudit, defects, retry, passed],
+    [...firstAudit, blocked, { ...retry, request_id: 'other' }, passed],
+  ]
+  for (const sequence of invalidSequences) {
+    const pilot = buildTraces([...sequence, delivered], base + 20).find(trace => trace.id === 'a')?.pilot
+    assert.ok(pilot)
+    assert.ok(!pilot.events.some(event => event.event === retry.event))
+    assert.ok(!pilot.events.includes(delivered))
+  }
+
+  const [pending] = buildTraces([...firstAudit, blocked, retry, passed, delivered], base + 20)
+  assert.equal(pending.pilot?.state, 'unknown')
+  assert.ok(!pending.pilot?.events.includes(passed))
+  assert.ok(!pending.pilot?.events.includes(delivered))
+
+  const restarted = row('pilot.audit.started', 14)
+  const failedAgain = row('pilot.audit.defects', 15)
+  const repair = row('pilot.repair.1.claimed', 16)
+  const [repairing] = buildTraces([...firstAudit, blocked, retry, restarted, failedAgain, repair], base + 20)
+  assert.equal(repairing.pilot?.repairRound, 1)
+  assert.equal(repairing.pilot?.current.event, repair)
+  assert.ok(repairing.pilot?.events.includes(failedAgain))
+})
+
 test('有编号的残缺请求保留证据，无编号事件不参与请求投影', () => {
   assert.deepEqual(buildTraces([]), [])
   const result = buildTraces(
