@@ -105,7 +105,7 @@ def _request(run: PilotDeveloperRun, **updates: object) -> StringIO:
 
 
 def _call(
-    run: PilotDeveloperRun, *, use_langgraph: bool = False, **updates: object
+    run: PilotDeveloperRun, *, use_langgraph: bool = True, **updates: object
 ) -> dict[str, Any]:
     stdout = StringIO()
     bridge.serve_pilot_quality(

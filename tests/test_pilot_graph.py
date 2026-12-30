@@ -12,14 +12,15 @@ from unittest.mock import Mock
 import pytest
 from langgraph.config import get_config
 from test_pilot_codex import direct as direct
-from test_pilot_developer import _OTHER, _git, _test_report
+from test_pilot_developer import _OTHER, _PATH, _git, _test_report
 from test_pilot_developer import developer_project as developer_project
+from test_pilot_repair import _REPAIR, _claim_repair, _publish_repair, _review
 from test_pilot_test_checks import _CHECK, _TEST, _record_passed
 from test_pilot_workflow import _fake_tester, _request, _retry_request
 from test_pilot_workflow import ready as ready
 
 from backend.config import get_development_settings
-from workbench.workflow import entry, pilot_workflow
+from workbench.workflow import entry, pilot_graph, pilot_quality, pilot_workflow
 from workbench.workflow import pilot_quality_bridge as bridge
 from workbench.workflow import pilot_test_checks as checks
 from workbench.workflow.pilot_developer import PilotDeveloperRun
@@ -70,7 +71,12 @@ def test_state_separates_persisted_progress_from_receipts(
 
 
 def _call(
-    run: PilotDeveloperRun, mode: str = "--pilot-workflow", *, exit_code: int = 0, **updates: object
+    run: PilotDeveloperRun,
+    mode: str = "--pilot-workflow",
+    *,
+    engine: str = "",
+    exit_code: int = 0,
+    **updates: object,
 ) -> dict[str, Any]:
     payload = json.loads(_request(run, **updates).read())
     if mode != "--pilot-workflow":
@@ -78,7 +84,7 @@ def _call(
     output = StringIO()
     with pytest.MonkeyPatch.context() as patch, redirect_stdout(output):
         patch.setattr(sys, "stdin", StringIO(json.dumps(payload) + "\n"))
-        assert bridge.main(["--langgraph", *([mode] if mode else [])]) == exit_code
+        assert bridge.main([flag for flag in (mode, engine) if flag]) == exit_code
     if exit_code:
         assert not output.getvalue()
         return {}
@@ -88,12 +94,20 @@ def _call(
 
 
 @pytest.fixture
-def roles(developer_project: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, Mock, Mock]:
+def engine() -> str:
+    return ""
+
+
+@pytest.fixture
+def roles(
+    developer_project: Path, monkeypatch: pytest.MonkeyPatch, engine: str
+) -> tuple[Mock, Mock, Mock]:
     tester = _fake_tester(monkeypatch, developer_project)
     native = tester.side_effect
 
     def test(*args: object, **kwargs: object) -> str:
-        assert get_config()["metadata"]["langgraph_node"] == "tester"
+        if engine != "--no-langgraph":
+            assert get_config()["metadata"]["langgraph_node"] == "tester"
         return str(native(*args, **kwargs))
 
     def review(
@@ -104,7 +118,8 @@ def roles(developer_project: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Moc
         on_started: Callable[[], None],
         **_: object,
     ) -> str:
-        assert get_config()["metadata"]["langgraph_node"] == "review"
+        if engine != "--no-langgraph":
+            assert get_config()["metadata"]["langgraph_node"] == "review"
         test = entry.find_pilot_tester_run(task_id=task_id)
         assert stage == "reviewer" and test and test.state == "passed"
         assert (
@@ -123,20 +138,26 @@ def roles(developer_project: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Moc
 
 
 @pytest.mark.parametrize("mode", ["", "--native-tester", "--pilot-workflow"])
-def test_graph_preserves_entry_scope_and_never_redispatches(
+@pytest.mark.parametrize("engine", ["", "--langgraph", "--no-langgraph"])
+def test_cli_preserves_entry_scope_and_never_redispatches(
     developer_project: Path,
     ready: PilotDeveloperRun,
     roles: tuple[Mock, Mock, Mock],
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
+    engine: str,
 ) -> None:
     probe, tester, reviewer = roles
+    forbidden = Mock(side_effect=AssertionError("旧流程的内外层都不能进入验收图"))
+    if engine == "--no-langgraph":
+        monkeypatch.setattr(pilot_graph, "run_quality_graph", forbidden)
     (developer_project / ".git/info/exclude").write_text(
         "/output/tests/*\n/output/temp/*\n", encoding="utf-8"
     )
 
     def stdio(run: PilotTesterRun, mailbox: str, on_started: Callable[[], None]) -> str:
-        assert get_config()["metadata"]["langgraph_node"] == "tester"
+        if engine != "--no-langgraph":
+            assert get_config()["metadata"]["langgraph_node"] == "tester"
         on_started()
         with redirect_stdout(StringIO()):
             assert checks.main((mailbox, "fixed")) == 0
@@ -144,15 +165,81 @@ def test_graph_preserves_entry_scope_and_never_redispatches(
 
     host = Mock(side_effect=stdio)
     monkeypatch.setattr(bridge._Host, "test", host)
-    _call(ready, mode, exit_code=1, authorized=False)
+    _call(ready, mode, engine=engine, exit_code=1, authorized=False)
     assert not read_pilot_state(ready).test
-    result = _call(ready, mode)
-    assert _call(ready, mode) == result
+    result = _call(ready, mode, engine=engine)
+    assert _call(ready, mode, engine=engine) == result
     full = mode == "--pilot-workflow"
     assert result["status"] == ("review_passed" if full else "passed_waiting_review")
     assert read_pilot_state(ready).phase == ("delivery" if full else "review")
     assert host.call_count == int(not mode) and tester.call_count == int(bool(mode))
     assert probe.call_count == reviewer.call_count == int(full)
+    forbidden.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "flags", [("--langgraph", "--no-langgraph"), ("--no-langgraph", "--langgraph")]
+)
+def test_cli_rejects_conflicting_engines_before_serving(
+    flags: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serve = Mock()
+    monkeypatch.setattr(bridge, "serve_pilot_quality", serve)
+    with pytest.raises(SystemExit) as error:
+        bridge.main(flags)
+    assert error.value.code == 2
+    serve.assert_not_called()
+
+
+@pytest.mark.parametrize("options", [{}, {"use_langgraph": True}, {"use_langgraph": False}])
+def test_python_entry_points_select_engine_without_fallback(
+    ready: PilotDeveloperRun,
+    roles: tuple[Mock, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, Any],
+) -> None:
+    probe, tester, reviewer = roles
+    probe.return_value = False
+    graph = Mock(side_effect=RuntimeError("模拟验收图异常"))
+    monkeypatch.setattr(pilot_graph, "run_quality_graph", graph)
+    request = bridge._WorkflowStart.model_validate_json(_request(ready).read())
+    arguments: dict[str, Any] = dict(
+        developer_run=ready,
+        checks=request.checks,
+        authorized=True,
+        tester_available=True,
+        developer_available=True,
+        run_tester=tester,
+        run_repair=Mock(),
+        diagnose_failure=Mock(),
+        **options,
+    )
+
+    def quality() -> str:
+        return pilot_quality.run_pilot_quality_loop(preflight_tester=probe, **arguments).status
+
+    def workflow() -> str:
+        return pilot_workflow.run_pilot_workflow(
+            review_scope=request.review_scope, run_audit_repair=Mock(), **arguments
+        ).status
+
+    def serve() -> str:
+        output = StringIO()
+        bridge.serve_pilot_quality(_request(ready), output, pilot_workflow=True, **options)
+        return str(json.loads(output.getvalue())["status"])
+
+    for invoke in (quality, workflow, serve):
+        if options.get("use_langgraph", True):
+            with pytest.raises(RuntimeError, match="模拟验收图异常"):
+                invoke()
+            graph.assert_called_once()
+            graph.reset_mock()
+            probe.assert_not_called()
+        else:
+            assert invoke() == "preflight_blocked"
+            graph.assert_not_called()
+    tester.assert_not_called()
+    reviewer.assert_not_called()
 
 
 def test_graph_blocked_preflight_cannot_claim(
@@ -169,6 +256,41 @@ def test_graph_blocked_preflight_cannot_claim(
     probe.assert_called_once()
     tester.assert_not_called()
     reviewer.assert_not_called()
+
+
+def test_graph_rejects_repair_drift_without_binding_preflight(
+    developer_project: Path,
+    ready: PilotDeveloperRun,
+    roles: tuple[Mock, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, tester, reviewer = roles
+    with monkeypatch.context() as failure:
+        _fake_tester(failure, developer_project, fails=True)
+        failure.setattr(bridge._Host, "diagnose", Mock(return_value=None))
+        assert _call(ready)["status"] == "needs_diagnosis"
+        failed = entry.find_pilot_tester_run(task_id=ready.task_id)
+        assert failed and failed.state == "failed"
+        failure.setattr(entry, "_invoke_pilot", Mock(return_value=_REPAIR))
+        assert _review(failed.run) == _REPAIR
+        repair = _claim_repair(failed.run)
+
+    _publish_repair(developer_project, repair, "signed repair")
+    signed = read_pilot_state(repair)
+    assert signed.repair_round == 1 and signed.recovery is None
+    changed = developer_project / _PATH
+    changed.write_text("drift after ready", encoding="utf-8")
+    _call(repair, exit_code=1)
+    tester.assert_not_called()
+    reviewer.assert_not_called()
+
+    changed.write_text("signed repair", encoding="utf-8")
+    assert read_pilot_state(repair) == signed
+    result = _call(repair)
+    assert result["status"] == "review_passed" and _call(repair) == result
+    assert result["test_run"]["candidate_tree"] == signed.candidate_tree
+    tester.assert_called_once()
+    reviewer.assert_called_once()
 
 
 def test_graph_revalidates_preflight_after_exit_before_claim(

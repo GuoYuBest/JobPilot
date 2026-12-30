@@ -213,7 +213,7 @@ def serve_pilot_quality(
     *,
     native_tester: bool = False,
     pilot_workflow: bool = False,
-    use_langgraph: bool = False,
+    use_langgraph: bool = True,
 ) -> None:
     """连接限定于原桌面宿主，角色报告和工具输出不写协议日志。"""
     require_pilot_host()
@@ -280,7 +280,13 @@ def serve_pilot_quality(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--langgraph", action="store_true", help="按本次入口的职责使用验收状态图")
+    engine = parser.add_mutually_exclusive_group()
+    engine.add_argument(
+        "--langgraph", action="store_true", default=True, help="使用 LangGraph 验收状态图（默认）"
+    )
+    engine.add_argument(
+        "--no-langgraph", dest="langgraph", action="store_false", help="仅本次使用旧验收流程"
+    )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--native-tester", action="store_true", help="由当前宿主直接运行独测")
     modes.add_argument(

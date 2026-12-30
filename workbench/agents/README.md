@@ -10,7 +10,7 @@
 
 宿主通过 [`run_pilot(text, task_id=...)`](../workflow/entry.py) 单独调用 Pilot。输入是本轮目标和已核实的阶段材料，返回包含 `task_id`、`action`、`reason` 的[决策建议](pilot.py)。调用沿用角色的 LangChain 提示模板、Codex 适配器和 Pydantic 输出校验。Codex 适配器使用 `:danger-full-access`，继续禁用 Shell 和外部操作工具。编号用于核对回执归属。结果未知、工具失败或执行中断应建议暂停并保留现有证据。
 
-单独调用 Pilot 时返回决策建议。开发回执已签收后，可信桌面宿主可调用 [Pilot 验收工作流](../workflow/README.md#可信桌面验收编排)，由 LangChain 编排固定检查和独立只读审查。普通意图路由、原任务恢复和独立评测沿用原有角色范围。
+单独调用 Pilot 时返回决策建议。开发回执已签收后，可信桌面宿主可调用 [Pilot 验收工作流](../workflow/README.md#可信桌面验收编排)，默认由 LangGraph 编排固定检查和独立只读审查。验收命令加 `--no-langgraph` 可单次使用旧流程。普通意图路由、原任务恢复和独立评测沿用原有角色范围。
 
 ## Pilot 项目经理
 

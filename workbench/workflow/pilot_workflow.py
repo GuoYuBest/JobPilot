@@ -247,7 +247,7 @@ def run_pilot_workflow(
     preflight_tester: _Preflight | None = None,
     review_retry: PilotReviewRetry | None = None,
     test_retry: PilotTestRetry | None = None,
-    use_langgraph: bool = False,
+    use_langgraph: bool = True,
 ) -> PilotWorkflowResult:
     """从可信宿主签收的开发回执推进验收，审查缺陷进入同号返修。"""
     require_pilot_host()
@@ -311,6 +311,7 @@ def run_pilot_workflow(
             preflight_tester=preflight,
             sandbox_mailbox=True,
             test_retry=retry,
+            use_langgraph=False,
         )
 
     def needs_review(result: PilotQualityResult) -> bool:

@@ -15,7 +15,13 @@ from .intent.output_schema import parse_role_output
 from .intent.task_state import MonitoringInterruptedError, UnconfirmedResultError
 from .intent.work_plan import MAX_REPAIR_ROUNDS
 from .pilot_native_run import PilotNativeProtocolError, PilotNativeRunError, PilotNativeStorageError
-from .pilot_repair import PilotRepairLimitError, PilotRepairRecord, PilotRepairReview, _has_repairs
+from .pilot_repair import (
+    PilotRepairLimitError,
+    PilotRepairRecord,
+    PilotRepairReview,
+    _has_repairs,
+    require_pilot_repair_checks,
+)
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
 from .pilot_test_checks import (
     PilotApprovedCheck,
@@ -330,7 +336,7 @@ def prepare_quality_steps(
     from .pilot_codex import is_codex_candidate
     from .pilot_state import verify_preflight_checkpoint
     from .pilot_test_checks import bind_check_plan, verify_pilot_check_plan
-    from .pilot_tester import _RESULTS
+    from .pilot_tester import _IDS, _RESULTS
     from .task_store import lock_task_store
 
     require_pilot_host()
@@ -366,75 +372,66 @@ def prepare_quality_steps(
         preflight_tree = None
         snapshot = entry.find_pilot_tester_run(task_id=task_id)
         if snapshot is None or test_retry is not None:
+            # 无探针的入口也要先校验，避免首次成功检查点绑定无效清单。
+            check_ids = _IDS.validate_python(
+                tuple(item.check_id for item in approved_checks), strict=True
+            )
+            _validate_checks(developer._ROOT, check_ids, approved_checks)
             early_checks = (
                 tuple(check for check in approved_checks if check.before_tester_claim)
                 if snapshot is None
                 else ()
             )
+            with read_task_store() as db:
+                if db is None:
+                    raise TaskConflictError("无法读取原开发调用")
+                baseline, reported = _ready_development(db, task_id, current.call_id)
+                tree = _candidate_tree(db, task_id, current.call_id, baseline, reported)
+                preflight_tree = tree
+                if test_retry is not None:
+                    previous = _blocked_test_for_retry(db, current, test_retry)
+                    if tree != previous.run.candidate_tree:
+                        raise TaskConflictError("原独测候选内容已变化")
+                    verify_pilot_test_retry_plan(db, previous, approved_checks)
+                else:
+                    verify_preflight_checkpoint(db, current, tree, approved_checks)
+                    verify_preflight_check_plan(db, task_id, approved_checks)
+                    require_pilot_repair_checks(db, current, check_ids, tree)
+            if preflight_tester is not None:
+                probe = preflight_tester()
+                if probe is not True:
+                    _configure_test_logging()
+                    failure = probe if isinstance(probe, str) else None
+                    stage = "retry" if test_retry else "initial"
+                    reason = describe_test_block((), failure)
+                    log_pilot_stage(f"pilot.preflight.{stage}.{reason}.blocked", request_id=task_id)
+                    return PilotQualityResult(
+                        "preflight_blocked", current, None, preflight_reason=failure
+                    )
+            if snapshot is None:
+                _configure_test_launch()
             if preflight_tester is not None or early_checks:
-                _validate_checks(
-                    developer._ROOT,
-                    tuple(check.check_id for check in approved_checks),
-                    approved_checks,
-                )
+                results = tuple(_execute_check(developer._ROOT, check) for check in early_checks)
                 with read_task_store() as db:
                     if db is None:
-                        raise TaskConflictError("无法读取原开发调用")
-                    baseline, reported = _ready_development(db, task_id, current.call_id)
-                    tree = _candidate_tree(db, task_id, current.call_id, baseline, reported)
-                    preflight_tree = tree
-                    if snapshot is None:
-                        verify_preflight_checkpoint(db, current, tree, approved_checks)
-                    if test_retry is not None:
-                        previous = _blocked_test_for_retry(db, current, test_retry)
-                        if tree != previous.run.candidate_tree:
-                            raise TaskConflictError("原独测候选内容已变化")
-                        verify_pilot_test_retry_plan(db, previous, approved_checks)
-                    elif early_checks:
-                        verify_preflight_check_plan(db, task_id, approved_checks)
-                if preflight_tester is not None:
-                    probe = preflight_tester()
-                    if probe is not True:
-                        _configure_test_logging()
-                        failure = probe if isinstance(probe, str) else None
-                        stage = "retry" if test_retry else "initial"
-                        reason = describe_test_block((), failure)
-                        log_pilot_stage(
-                            f"pilot.preflight.{stage}.{reason}.blocked", request_id=task_id
-                        )
-                        return PilotQualityResult(
-                            "preflight_blocked", current, None, preflight_reason=failure
-                        )
-                if early_checks:
-                    _configure_test_launch()
-                    results = tuple(
-                        _execute_check(developer._ROOT, check) for check in early_checks
-                    )
-                    with read_task_store() as db:
-                        if db is None:
-                            raise TaskConflictError("无法核实前置检查后的候选")
-                        if (
-                            _candidate_tree(db, task_id, current.call_id, baseline, reported)
-                            != tree
-                        ):
-                            raise TaskConflictError("候选在前置检查期间变化")
-                    if any(result.outcome != "passed" for result in results):
-                        failed = any(item.outcome == "failed" for item in results)
-                        if direct and failed:
-                            with lock_task_store() as db, db:
-                                db.execute("BEGIN IMMEDIATE")
-                                _ready_development(db, task_id, current.call_id)
-                                bind_check_plan(db, task_id, approved_checks)
-                                db.execute(
-                                    "UPDATE pilot_codex_candidates SET preflight=? "
-                                    "WHERE call_id=? AND tree=?",
-                                    (_RESULTS.dump_json(results).decode(), current.call_id, tree),
-                                )
-                        reason = describe_test_block(results)
-                        log_pilot_stage(
-                            f"pilot.preflight.initial.{reason}.blocked", request_id=task_id
-                        )
-                        return PilotQualityResult("preflight_blocked", current, None, results)
+                        raise TaskConflictError("无法核实前置检查后的候选")
+                    if _candidate_tree(db, task_id, current.call_id, baseline, reported) != tree:
+                        raise TaskConflictError("候选在前置检查期间变化")
+                if any(result.outcome != "passed" for result in results):
+                    failed = any(item.outcome == "failed" for item in results)
+                    if direct and failed:
+                        with lock_task_store() as db, db:
+                            db.execute("BEGIN IMMEDIATE")
+                            _ready_development(db, task_id, current.call_id)
+                            bind_check_plan(db, task_id, approved_checks)
+                            db.execute(
+                                "UPDATE pilot_codex_candidates SET preflight=? "
+                                "WHERE call_id=? AND tree=?",
+                                (_RESULTS.dump_json(results).decode(), current.call_id, tree),
+                            )
+                    reason = describe_test_block(results)
+                    log_pilot_stage(f"pilot.preflight.initial.{reason}.blocked", request_id=task_id)
+                    return PilotQualityResult("preflight_blocked", current, None, results)
         return PreparedTest(snapshot, preflight_tree)
 
     def test(
@@ -537,7 +534,7 @@ def run_pilot_quality_loop(
     preflight_tester: _Preflight | None = None,
     sandbox_mailbox: bool = False,
     test_retry: PilotTestRetry | None = None,
-    use_langgraph: bool = False,
+    use_langgraph: bool = True,
 ) -> PilotQualityResult:
     """可信宿主接手整轮质量流程，原生回调核实角色、启动、回执来源和实际退出。
 

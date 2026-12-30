@@ -108,14 +108,20 @@
 [统一状态](pilot_state.py)按原测试调用读取返修决定。等待总控回执时只核实原调用，已批准沿用原决定，已停止不再提示返修。普通或人工接回成功后均提示提交新候选。带桌面会话的直连终态必须对应原开工记录。
 
 1. [统一状态](pilot_state.py)由原桌面宿主调用 `entry.read_pilot_state(run)`。同一 SQLite 快照关联任务和开发调用、基线、候选树、清单和预算摘要、返修轮次、当前阶段、受阻原因、恢复条件及独测和审查回执。`progress` 仅表示已落库的工具结果，不能代替角色签收。只读查询不会认领角色。
-2. [状态图](pilot_graph.py)使用已锁定的 LangGraph `StateGraph` 与条件边调度恢复、预检、独测、审查和返修。给 [CLI](pilot_quality_bridge.py) 增加 `--langgraph` 仅对本次调用启用。默认保留原调用方式。两种路径共用同一套质量步骤和权限校验。
+2. [状态图](pilot_graph.py)使用已锁定的 LangGraph `StateGraph` 与条件边调度恢复、预检、独测、审查和返修。[验收命令](pilot_quality_bridge.py)默认使用 LangGraph，兼容显式 `--langgraph`。追加 `--no-langgraph` 仅本次使用旧流程，包括完整工作流内部的独测步骤。两个选项互斥，运行失败不会自动切换或重派。两种路径共用同一套质量步骤和权限校验。
 3. 宿主重启后使用原编号和已核准的原请求重新进入。图从任务库重建当前状态，按下表核实下一步。正常重入不重复执行已认领的角色。
 
-| 参数 | 独测通过后的行为 |
+Python 宿主的 `serve_pilot_quality`、[run_pilot_quality_loop](pilot_quality.py) 和 [run_pilot_workflow](pilot_workflow.py) 同样默认启用。传 `use_langgraph=False` 切回旧流程，传 `True` 或省略均使用图。
+
+首次绑定前校验 1 至 32 项检查及目标。返修复验须与签收的候选树和原清单一致，续测须核实原独测调用及预算。误传续测编号、无效清单或签收后内容变化均不会写入成功检查点，更正后可沿用原任务。切换流程不解除已有记录的约束。
+
+验收由原宿主按任务启动，沿用原有标准输入协议。新进程自动采用默认值，无需在监测台另起服务。可用 `uv run --locked python -m workbench.workflow.pilot_quality_bridge --help` 查看参数。
+
+| 入口参数 | 独测通过后的行为 |
 | --- | --- |
-| `--langgraph` | 外部宿主执行独测，停在待审 |
-| `--native-tester --langgraph` | 原生独测，停在待审 |
-| `--pilot-workflow --langgraph` | 核实独测签收、清单和候选后才允许同号只读审查 |
+| 省略模式参数 | 外部宿主执行独测，停在待审 |
+| `--native-tester` | 原生独测，停在待审 |
+| `--pilot-workflow` | 核实独测签收、清单和候选后才允许同号只读审查 |
 
 | 重入位置 | 处理方式 |
 | --- | --- |
@@ -134,7 +140,7 @@
 uv run --locked python -X utf8 -m workbench.workflow.pilot_quality_bridge --pilot-workflow
 ```
 
-首条 JSON 沿用本节的开发调用、检查清单和宿主凭据，另提供 `review_scope`，填写本轮已核实的目标及审查验收条件。Pilot 通过 LangChain Core 的 `RunnableLambda` 和 `RunnableBranch` 调用现有质量循环，只有已签收的同号独测通过才能推进到独立只读审查。正常阶段推进沿用任务库与候选校验，需要判断是否返修时继续使用现有 Pilot 决策入口。
+首条 JSON 沿用本节的开发调用、检查清单和宿主凭据，另提供 `review_scope`，填写本轮已核实的目标及审查验收条件。默认由 LangGraph 编排。命令末尾加 `--no-langgraph` 时，旧入口通过 LangChain Core 的 `RunnableLambda` 和 `RunnableBranch` 调用原质量循环。两种流程中，只有已签收的同号独测通过才能推进到独立只读审查。正常阶段推进沿用任务库与候选校验，需要判断是否返修时继续使用现有 Pilot 决策入口。
 
 - 原生测试尚未认领时，先用相同工作区沙箱和固定检查入口探测信箱写入与回显。测试命令使用已准备的锁定环境，关闭用户缓存和依赖同步。预检受阻返回 `preflight_blocked`，并在原请求日志记录固定原因。
 - 在批准检查清单中，可为最多三个关键 pytest 用例设置 `before_tester_claim: true`。每项须指定单个精确测试节点。宿主复用正式独测的固定工具，在同一候选树上先运行这些用例，失败或缺证时返回 `preflight_blocked` 和结构化结果，尚不认领测试 Agent。通过后认领绑定预检的树，正式独测继续执行已批准的完整清单。已有同树技术续测继续使用原回执。
@@ -142,7 +148,7 @@ uv run --locked python -X utf8 -m workbench.workflow.pilot_quality_bridge --pilo
 - 审查发现代码缺陷时，用现有回执摘要提供仓库相对路径和简短的脱敏定位理由。宿主核对改动范围和同一候选后让 Pilot 作出返修或停止决定。Pilot 批准后，工作流在同一任务启动开发 Agent，沿用原检查清单验证新候选并重新派发审查。缺少可核验定位或结果未知时，保留原记录等待核对。
 - `finished` 的 `review` 包含审查调用与状态。原宿主可用 [`find_pilot_review`](pilot_review.py) 只读回查。在 Workflow 下验收的任务须取得最新受测候选的审查通过回执才可交付。原宿主继续验证并登记实际提交。
 
-从 [CLI 回归](../../tests/test_pilot_workflow.py) 核对预检、独测证据、审查签收与重复调用。LangChain 负责编排步骤。原生 App Server、Pydantic、固定工具和 SQLite 继续核实实际权限、证据和状态。
+从 [CLI 回归](../../tests/test_pilot_workflow.py) 核对预检、独测证据、审查签收与重复调用。切换和回退见[入口测试](../../tests/test_pilot_graph.py)。原生 App Server、Pydantic、固定工具和 SQLite 继续核实实际权限、证据和状态。
 
 #### 同候选只读续审
 

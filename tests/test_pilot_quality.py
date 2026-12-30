@@ -147,6 +147,62 @@ def test_external_repair_rechecks_write_access_before_dispatch(
     assert entry.find_pilot_repair_history(task_id=repair.task_id)[-1].state == "claimed"
 
 
+def test_retry_without_original_call_does_not_bind_preflight(
+    ready: PilotDeveloperRun, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    initial = entry.read_pilot_state(ready)
+    tester, repair, diagnosis = _test_executor(capsys), Mock(), Mock()
+    with pytest.raises(TaskConflictError, match="原独测受阻调用"):
+        run_pilot_quality_loop(
+            developer_run=ready,
+            checks=_APPROVED_CHECKS[:1],
+            authorized=True,
+            tester_available=True,
+            developer_available=True,
+            run_tester=tester,
+            run_repair=repair,
+            diagnose_failure=diagnosis,
+            test_retry=PilotTestRetry(
+                blocked_call_id=ready.call_id, execution_stopped=True, recovery_verified=True
+            ),
+        )
+    tester.assert_not_called()
+    assert entry.read_pilot_state(ready) == initial
+    _mock_outcomes(monkeypatch, Mock(return_value="passed"))
+    corrected = _run_quality(ready, tester=tester, repair=repair, diagnosis=diagnosis)
+    assert corrected.status == "passed_waiting_review"
+    tester.assert_called_once()
+
+
+def test_probe_cannot_bind_a_changed_candidate(
+    ready: PilotDeveloperRun, developer_project: Path
+) -> None:
+    initial = entry.read_pilot_state(ready)
+    candidate = developer_project / _PATH
+    original = candidate.read_bytes()
+    tester = Mock()
+
+    def probe() -> bool:
+        candidate.write_bytes(original + b"\ndrift")
+        return True
+
+    with pytest.raises(TaskConflictError, match="前置检查期间变化"):
+        run_pilot_quality_loop(
+            developer_run=ready,
+            checks=_APPROVED_CHECKS,
+            authorized=True,
+            tester_available=True,
+            developer_available=True,
+            run_tester=tester,
+            run_repair=Mock(),
+            diagnose_failure=Mock(),
+            preflight_tester=probe,
+        )
+    tester.assert_not_called()
+    candidate.write_bytes(original)
+    assert entry.read_pilot_state(ready) == initial
+
+
 def test_technical_retry_runs_only_blocked_check_on_same_candidate(
     ready: PilotDeveloperRun, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -519,10 +575,21 @@ def test_wrong_native_report_cannot_prompt_pilot_or_relaunch_active_tester(
     diagnosis.assert_not_called()
 
 
-def test_invalid_check_plan_leaves_initial_tester_unclaimed(ready: PilotDeveloperRun) -> None:
+@pytest.mark.parametrize("oversized", [False, True])
+def test_invalid_check_plan_leaves_initial_tester_unclaimed(
+    ready: PilotDeveloperRun,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    oversized: bool,
+) -> None:
     tester, repair, diagnosis = Mock(), Mock(), Mock()
-    checks = (mailbox.PilotApprovedCheck("bad", "frontend_tests", ("unapproved.ts",)),)
-    with pytest.raises(ValueError, match="目标"):
+    checks = (
+        tuple(mailbox.PilotApprovedCheck(f"f{i}", "frontend_tests") for i in range(33))
+        if oversized
+        else (mailbox.PilotApprovedCheck("bad", "frontend_tests", ("unapproved.ts",)),)
+    )
+    initial = entry.read_pilot_state(ready)
+    with pytest.raises(ValueError, match="32" if oversized else "目标"):
         run_pilot_quality_loop(
             developer_run=ready,
             checks=checks,
@@ -537,3 +604,9 @@ def test_invalid_check_plan_leaves_initial_tester_unclaimed(ready: PilotDevelope
     tester.assert_not_called()
     repair.assert_not_called()
     diagnosis.assert_not_called()
+    assert entry.read_pilot_state(ready) == initial
+    _mock_outcomes(monkeypatch, Mock(return_value="passed"))
+    corrected = _run_quality(
+        ready, tester=_test_executor(capsys), repair=repair, diagnosis=diagnosis
+    )
+    assert corrected.status == "passed_waiting_review"
