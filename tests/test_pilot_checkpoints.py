@@ -21,6 +21,7 @@ from test_pilot_lifecycle import (
     _REPORT,
     _TASK,
     _advance,
+    _designed_handoff,
     _query,
     _submit,
 )
@@ -133,7 +134,7 @@ _resume_manager(Path(sys.argv[1]))
         assert consumed and consumed.pending_writes
         assert (writer, "__resume__", ["review_plan"]) in consumed.pending_writes
     _read_wait(waiting, "approved")
-    handoff = dev._handoff().model_copy(update={"task_id": _TASK, "goal": _SUMMARY})
+    handoff = _designed_handoff(_MANAGER).model_copy(update={"goal": _SUMMARY})
     assert _advance(event=Development(_APPROVAL, _MANAGER, handoff)).phase == "developing"
     _read_wait(waiting, "developing")
     pilot.assert_called_once()
@@ -204,7 +205,7 @@ def test_approval_survives_lock_after_review(waiting: Path, pilot: Mock) -> None
         _advance(event=_RETURN)
     assert _advance(event=_PLAN) == _query()
     _read_wait(waiting, "approved")
-    handoff = dev._handoff().model_copy(update={"task_id": _TASK, "goal": _SUMMARY})
+    handoff = _designed_handoff(_MANAGER).model_copy(update={"goal": _SUMMARY})
     event = Development(caught.value.decision, _MANAGER, handoff)
     assert _advance(event=event).phase == "developing"
     assert pilot.call_count == 2

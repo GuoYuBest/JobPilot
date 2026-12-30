@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from backend.config import get_development_settings
 from workbench.agents.pilot import PilotDecision
 from workbench.agents.pilot_developer import PilotRunId
+from workbench.agents.pilot_investigation import PilotInvestigation
 from workbench.agents.pilot_tester import (
     PilotCandidateTree,
     PilotCheckId,
@@ -19,6 +20,7 @@ from workbench.logger.llm_log import PILOT_REQUEST_ID
 
 from . import pilot_developer as developer
 from .intent.work_plan import MAX_REPAIR_ROUNDS
+from .pilot_investigation import native_investigation_requirements, sign_investigation
 from .pilot_review import (
     PilotAuditDefect,
     PilotReviewRun,
@@ -364,16 +366,19 @@ def sign_pilot_repair_candidate(
     baseline: str,
     allowed_paths: frozenset[str],
     reported_paths: frozenset[str],
+    investigation: PilotInvestigation | None = None,
 ) -> tuple[str, ...] | None:
     """同一签收事务内将返修回执与实际变更、最终候选绑定。"""
-    if not _has_repairs(db):
-        return None
-    row = db.execute(
-        "SELECT reviewed_tree, candidate_tree FROM pilot_repair_runs "
-        "WHERE task_id=? AND repair_call_id=? AND state='claimed'",
-        (run.task_id, run.call_id),
-    ).fetchone()
+    row = None
+    if _has_repairs(db):
+        row = db.execute(
+            "SELECT reviewed_tree, candidate_tree FROM pilot_repair_runs "
+            "WHERE task_id=? AND repair_call_id=? AND state='claimed'",
+            (run.task_id, run.call_id),
+        ).fetchone()
     if row is None:
+        if investigation is not None:
+            raise ValueError("首次开发不接受返修排查回执")
         return None
     reviewed_tree, failed_tree = row
     tree, paths = _snapshot_candidate(baseline, allowed_paths=allowed_paths)
@@ -385,6 +390,11 @@ def sign_pilot_repair_candidate(
     if reported_paths not in (round_paths, paths):
         raise ValueError("返修回执与本轮或原基线的实际变更范围不符")
     _create_repairs(db)
+    required = native_investigation_requirements(db, run.task_id, run.call_id)
+    if required:
+        sign_investigation(db, run.task_id, run.call_id, tree, required, investigation)
+    elif investigation is not None:
+        raise ValueError("本次返修没有同类排查要求")
     db.execute(
         "UPDATE pilot_repair_runs SET ready_candidate_tree=? WHERE task_id=? AND repair_call_id=?",
         (tree, run.task_id, run.call_id),

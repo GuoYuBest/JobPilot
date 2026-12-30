@@ -43,6 +43,7 @@ from workbench.monitor.backend.json_body import parse_unique_json
 
 from . import pilot_developer as developer
 from .confirm_delivery import _git_commit, _resolve_git
+from .pilot_design import DESIGN_INSTRUCTIONS, DESIGN_MESSAGE, PilotDesignRun, consume_design_launch
 from .pilot_repair import find_pilot_repair_history
 from .pilot_review import PilotReviewRun, find_pilot_review, verify_pilot_review_candidate
 from .pilot_submissions import (
@@ -59,14 +60,17 @@ if TYPE_CHECKING:
     from .agent_settings import RoleId, RoleSettings
 
 _ROOT = Path(__file__).resolve().parents[2]
-type _RoleStage = PilotNativeStage | Literal["reviewer"]
-type _RoleRun = developer.PilotDeveloperRun | PilotTesterRun | PilotReviewRun
+type _RoleStage = PilotNativeStage | Literal["reviewer", "design"]
+type _RoleRun = developer.PilotDeveloperRun | PilotTesterRun | PilotReviewRun | PilotDesignRun
 _ROLES: dict[_RoleStage, RoleId] = {
     "manager": "pilot_manager",
     "developer": "pilot_developer",
     "tester": "pilot_tester",
+    "design": "pilot_tester",
     "reviewer": "pilot_reviewer",
 }
+_DESIGN_DESCRIPTION = "仅根据已批准的验收条件独立设计边界或失败场景。"
+_READ_ONLY_STAGES = ("manager", "reviewer", "design")
 _WORKSPACE_PROFILE = ":workspace"
 _LOCAL_ONLY = "sandbox_workspace_write.network_access=false"
 _REVIEWER_FILE = _ROOT / "workbench" / "agents" / "pilot-reviewer.toml"
@@ -217,7 +221,7 @@ def _toml_string(value: str) -> str:
 
 
 def _write_role_override(
-    stage: _RoleStage, settings: RoleSettings, directory: Path
+    stage: _RoleStage, settings: RoleSettings | None, directory: Path
 ) -> tuple[Path, bool]:
     """Render a temporary copy of the role definition, preserving its feature settings."""
     try:
@@ -244,15 +248,21 @@ def _write_role_override(
         )
     ):
         raise PilotNativeRunError("原生角色模板无法安全应用配置")
+    if stage == "design":
+        if any(features.values()):
+            raise PilotNativeRunError("场景设计不允许启用额外工具")
+        fields["description"] = _DESIGN_DESCRIPTION
+        fields["developer_instructions"] = DESIGN_INSTRUCTIONS
+        features.update(shell_tool=False, view_image=False)
     inherits_model = "model" not in fields
-    if settings.effort is not None:
+    if settings is not None and settings.effort is not None:
         if settings.model is None:
             raise PilotNativeRunError("无法核实保存的原生模型型号")
         if not inherits_model and fields["model"] != settings.model:
             raise PilotNativeRunError("原生角色模型与任务冻结的模型不匹配")
         fields["model_reasoning_effort"] = settings.effort
     lines = [f"{key} = {_toml_string(value)}" for key, value in fields.items()]
-    if "features" in baseline:
+    if "features" in baseline or features:
         lines.append("[features]")
         lines.extend(f"{key} = {str(value).lower()}" for key, value in features.items())
         fields["features"] = features
@@ -596,6 +606,7 @@ class _Session:
         expected_effort: str | None = None,
     ) -> None:
         self.role = _ROLES[stage]
+        self.is_design = stage == "design"
         self.profile, self.message, self.on_started = profile, message, on_started
         self.outgoing = bytearray()
         self.pending: set[int] = set()
@@ -691,6 +702,8 @@ class _Session:
                 role_file = _obj(registrations.get(self.role)).get("config_file")
                 if not isinstance(role_file, str) or Path(role_file) != self.expected_role_file:
                     raise PilotNativeRunError("原生会话没有注册已冻结的角色配置")
+            if self.is_design and _obj(cfg.get("features")).get("shell_tool") is not False:
+                raise PilotNativeRunError("无法核实场景设计已禁用 Shell")
             self.send(
                 "thread/start",
                 {
@@ -810,6 +823,8 @@ class _Session:
             self.send("thread/read", {"threadId": key, "includeTurns": False}, 5)
         elif self.turn is not None:
             self.turn.observe(method, params, when_ns, bound=self.bound)
+            if self.is_design and (self.turn.tools or not self.turn.valid_tools):
+                raise PilotNativeRunError("场景设计角色不得调用工具")
             if self.review_command and method == "item/completed":
                 self.observe_review_output(_obj(params.get("item")))
         else:
@@ -984,6 +999,13 @@ def _approved_context(
     dispatch: PilotDecision | None,
 ) -> _Object:
     if (
+        stage == "design"
+        and dispatch is None
+        and isinstance(run, PilotDesignRun)
+        and run.task_id == task_id
+    ):
+        return consume_design_launch(run)
+    if (
         stage == "developer"
         and dispatch is None
         and isinstance(run, developer.PilotDeveloperRun)
@@ -1054,6 +1076,9 @@ def run_pilot_native_role(
         authorized is not True
         or stage not in _ROLES
         or (
+            stage == "design" and (message != DESIGN_MESSAGE or full_access_authorized is not False)
+        )
+        or (
             stage != "reviewer" and (on_truncated_review is not None or review_recovery is not None)
         )
         or (on_truncated_review is not None and not callable(on_truncated_review))
@@ -1061,7 +1086,7 @@ def run_pilot_native_role(
             permission_profile is not None
             and (
                 permission_profile != PILOT_PERMISSION_PROFILE
-                or stage in ("manager", "reviewer")
+                or stage in _READ_ONLY_STAGES
                 or full_access_authorized is not True
             )
         )
@@ -1090,7 +1115,9 @@ def run_pilot_native_role(
                 require_agent_effort(_ROLES[stage], role_settings.model, role_settings.effort)
             except ValueError as error:
                 raise PilotNativeRunError(str(error)) from None
-        round_number = 0 if isinstance(run, PilotReviewRun) else _native_round(run)
+        round_number = (
+            0 if isinstance(run, (PilotReviewRun, PilotDesignRun)) else _native_round(run)
+        )
         settings = get_development_settings()
         if not settings.enabled:
             raise PermissionError("工作台开发调用未启用")
@@ -1099,7 +1126,7 @@ def run_pilot_native_role(
         configure_llm_logging(settings.logging)
         executable = resolve_codex_cli(settings)
         profile = permission_profile or (
-            ":read-only" if stage in ("manager", "reviewer") else _WORKSPACE_PROFILE
+            ":read-only" if stage in _READ_ONLY_STAGES else _WORKSPACE_PROFILE
         )
         patch = None
         segments = None
@@ -1240,9 +1267,14 @@ def run_pilot_native_role(
             "request_permissions_tool",
         ):
             args.extend(("--disable", feature))
-        if stage == "manager":
+        if stage in ("manager", "design"):
             args.extend(("--disable", "shell_tool"))
-        if stage == "tester":
+        if stage == "design":
+            args.extend(("--disable", "view_image"))
+            args.extend(
+                ("-c", f"agents.pilot_tester.description={_toml_string(_DESIGN_DESCRIPTION)}")
+            )
+        elif stage == "tester":
             tester_args = pilot_tester_role_args()
             args.extend(tester_args[:2] if configured else tester_args)
         elif stage == "reviewer":
@@ -1260,13 +1292,13 @@ def run_pilot_native_role(
         clean_finish = False
         try:
             with ExitStack() as resources:
-                if configured and role_settings is not None:
+                if configured or stage == "design":
                     temp = resources.enter_context(TemporaryDirectory(prefix="jobpilot-role-"))
                     override_file, inherits_model = _write_role_override(
                         stage, role_settings, Path(temp)
                     )
                     session.expected_role_file = override_file
-                    if inherits_model:
+                    if inherits_model and role_settings is not None:
                         session.expected_parent_model = role_settings.model
                     config_file = _toml_string(override_file.as_posix())
                     args.extend(("-c", f"agents.{session.role}.config_file={config_file}"))
@@ -1325,7 +1357,12 @@ def run_pilot_native_role(
         except (OSError, subprocess.SubprocessError):
             raise PilotNativeRunError("无法核实原生进程运行或退出") from None
         finally:
-            if stage != "reviewer" and session.bound and session.turn is not None:
+            if (
+                stage != "reviewer"
+                and stage != "design"
+                and session.bound
+                and session.turn is not None
+            ):
                 metrics = session.turn.metrics(clean_finish=clean_finish)
                 metrics["native_round"] = round_number
                 try:

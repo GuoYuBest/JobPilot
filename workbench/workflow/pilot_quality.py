@@ -9,6 +9,7 @@ from subprocess import TimeoutExpired
 from typing import Literal, LiteralString
 
 from workbench.agents.pilot_developer import PilotDeveloperReport
+from workbench.agents.pilot_investigation import PilotInvestigation
 from workbench.agents.pilot_tester import PilotTestReason, PilotTestResult
 from workbench.logger.llm_log import log_pilot_stage
 
@@ -85,6 +86,10 @@ type _Preflight = Callable[[], bool | PilotTestReason]
 type _Tester = Callable[[PilotTesterRun, str, _OnStarted], str]
 type _Repair = Callable[[developer.PilotDeveloperRun, PilotDefect, _OnStarted], str]
 type _Diagnose = Callable[[PilotTesterSnapshot], PilotDefect | None]
+type _InvestigationObserver = Callable[[developer.PilotDeveloperRun, PilotInvestigation], None]
+_signed_investigation: ContextVar[_InvestigationObserver | None] = ContextVar(
+    "signed_investigation", default=None
+)
 _UNCERTAIN = (MonitoringInterruptedError, TimeoutExpired, UnconfirmedResultError)
 
 
@@ -199,11 +204,14 @@ def _repair_candidate[Defect](
     report = run_repair(run, defect, started)
     if not isinstance(report, str) or len(report) > 16_384:
         raise ValueError("原生开发 Agent 回执格式无效")
-    status = parse_role_output(PilotDeveloperReport, report).status
+    parsed = parse_role_output(PilotDeveloperReport, report)
     entry.record_pilot_developer_stage(
-        run=run, status=status, report=report, execution_stopped=True
+        run=run, status=parsed.status, report=report, execution_stopped=True
     )
-    return status
+    observer = _signed_investigation.get()
+    if observer is not None and parsed.status == "ready" and parsed.investigation is not None:
+        observer(run, parsed.investigation)
+    return parsed.status
 
 
 def pilot_quality_repair_paths(run: developer.PilotDeveloperRun) -> tuple[str, ...]:

@@ -26,6 +26,8 @@ Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。
 
 ## 开发角色、路由与上下文预算
 
+开工与返修回归运行 `uv run --locked pytest tests/test_pilot_design.py tests/test_pilot_scenarios.py tests/test_pilot_investigation.py tests/test_pilot_lifecycle.py tests/test_pilot_checkpoints.py`。使用隔离工作区、任务库和模拟原生回执，覆盖设计权限、逐项场景、预检重送、批量缺陷、跨进程恢复与同候选证据。旧任务兼容性另查 [开发交接](test_pilot_developer.py) 和 [验收关联](test_pilot_acceptance.py)。
+
 角色、调度与回执回归用 `uv run --locked pytest tests/test_development.py tests/test_role_agents.py tests/test_intent_router.py tests/test_context_compression.py tests/test_codex_timeout.py tests/test_project_context.py tests/test_work_plan.py tests/test_monitor_api.py -k "not swe and not evaluation"`。
 
 [项目资料检索](../workbench/agents/README.md#按章节检索)运行 `uv run --locked pytest tests/test_project_context.py tests/test_role_agents.py tests/test_development.py::test_independent_context_test_fits_original_budget_with_complete_contract -s`。用同一份模拟独立测试输入比较整份资料与章节原文，核对来源、跨章引用、文件限制、并发隔离和更新。输出为包含 XML 转义与回执契约的估算值。历史压缩和摘要追溯另见下方专项测试。

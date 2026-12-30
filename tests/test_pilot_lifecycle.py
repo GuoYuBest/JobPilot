@@ -8,7 +8,7 @@ from functools import partial
 from io import StringIO
 from pathlib import Path
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import test_pilot_developer as dev
@@ -16,6 +16,8 @@ from test_pilot_developer import developer_project as developer_project
 from test_pilot_graph import roles as roles
 from test_pilot_workflow import _SCOPE, _TARGET, _fake_tester
 
+from workbench.agents.pilot_investigation import PilotInvestigation, PilotInvestigationItem
+from workbench.agents.pilot_scenarios import PilotScenario, PilotScenarioMatrix
 from workbench.tools.tool_scope import ToolError
 from workbench.workflow import entry, pilot_test_checks
 from workbench.workflow.pilot_codex import (
@@ -23,7 +25,12 @@ from workbench.workflow.pilot_codex import (
     find_manual_repair,
     submit_codex_candidate,
 )
-from workbench.workflow.pilot_developer import PilotDeveloperRun
+from workbench.workflow.pilot_design import (
+    PilotDesignRun,
+    consume_design_launch,
+    design_pilot_scenarios,
+)
+from workbench.workflow.pilot_developer import PilotDeveloperRun, PilotDevelopmentHandoff
 from workbench.workflow.pilot_lifecycle import (
     Deliver,
     Development,
@@ -46,9 +53,62 @@ _PLAN = PlanRequest("更新项目说明")
 _DISPATCH = dev._DISPATCH.model_copy(update={"task_id": _TASK})
 _APPROVAL = dev._FINISH.model_copy(update={"task_id": _TASK})
 _REPORT = json.dumps(json.loads(dev._MANAGER) | {"task_id": _TASK})
-_CHECKS = (PilotApprovedCheck("fixed", "pytest", (_TARGET,)),)
+_CASES = (
+    PilotScenario(
+        criterion="A1", kind="normal", when="文档存在", action="按范围修改", expected="内容更新"
+    ),
+    PilotScenario(
+        criterion="A1", kind="boundary", when="只改末行", action="保存文档", expected="其余行不变"
+    ),
+    PilotScenario(
+        criterion="A1", kind="failure", when="没有授权", action="尝试保存", expected="文件未变"
+    ),
+)
+_CHECKS = (
+    PilotApprovedCheck(
+        "fixed", "pytest", (_TARGET,), acceptance=("检查已授权文档",), scenarios=_CASES
+    ),
+)
 _query = partial(run_pilot_lifecycle, task_id=_TASK, submission_id=_SUBMISSION)
 _advance = partial(_query, authorized=True, tester_available=True)
+
+
+def _designed_handoff(report: str = _REPORT) -> PilotDevelopmentHandoff:
+    def design(
+        task_id: str, *, run: PilotDesignRun, on_started: Callable[[], None], **kwargs: object
+    ) -> str:
+        consume_design_launch(run)
+        on_started()
+        return json.dumps(
+            {"task_id": task_id, "call_id": run.call_id, "cases": [_CASES[-1].model_dump()]}
+        )
+
+    with patch("workbench.workflow.pilot_native_run.run_pilot_native_role", side_effect=design):
+        proposal = design_pilot_scenarios(
+            decision=_APPROVAL, manager_report=report, authorized=True
+        )
+    matrix = PilotScenarioMatrix(
+        design=proposal, selected=(1,), cases=_CASES[:2], check_ids=("fixed",) * 3
+    )
+    return dev._handoff().model_copy(update={"task_id": _TASK, "matrix": matrix})
+
+
+def _revision(development: Development, previous: PilotDeveloperRun, *ids: str) -> Submit:
+    findings = PilotInvestigation(
+        developer_call_id=previous.call_id,
+        items=tuple(
+            PilotInvestigationItem(
+                defect_id=key,
+                scope="文档首行、末行和所有示例",
+                evidence="逐段比对读写入口字段与默认值",
+                outcome="none_found",
+                action="未见其他遗漏，保持其余段落",
+                verification="复核样例并重跑 fixed",
+            )
+            for key in ids
+        ),
+    )
+    return Submit(development, True, previous, investigation=findings)
 
 
 @pytest.fixture
@@ -71,8 +131,7 @@ def approved(pilot: Mock) -> Development:
     result = _advance(event=ManagerReturn(_PLAN.text, first.decision, _REPORT))
     assert result.phase == "approved" and result.decision == _APPROVAL
     assert _query().decision is None and pilot.call_count == 2
-    handoff = dev._handoff().model_copy(update={"task_id": _TASK})
-    return Development(result.decision, _REPORT, handoff)
+    return Development(result.decision, _REPORT, _designed_handoff())
 
 
 @pytest.fixture
@@ -87,6 +146,72 @@ def _submit(development: Development) -> PilotDeveloperRun:
     assert result.phase == "preflight" and result.run is not None
     assert result.run.task_id == _TASK and _query().run == result.run
     return result.run
+
+
+def test_native_receipt_requires_activated_mailbox(
+    approved: Development, developer_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from workbench.agents.pilot_tester import PilotTestResult
+    from workbench.workflow.task_store import lock_task_store
+
+    developer = dev._claim(
+        approved.decision, manager_report=approved.manager_report, handoff=approved.handoff
+    )
+    entry.record_pilot_developer_stage(run=developer, status="started")
+    (developer_project / dev._PATH).write_text("candidate", encoding="utf-8")
+    dev._status(developer, "ready")
+    run = entry.claim_pilot_tester(
+        developer_run=developer,
+        check_ids=("fixed",),
+        checks=_CHECKS,
+        authorized=True,
+        role_available=True,
+    )
+    timeout = pilot_test_checks._effective_timeout(_CHECKS[0])
+    passed = PilotTestResult(check_id="fixed", outcome="passed", timeout_seconds=timeout)
+    failed = PilotTestResult(check_id="fixed", outcome="failed", timeout_seconds=timeout)
+
+    def finish(result: PilotTestResult) -> None:
+        assert result.outcome in ("passed", "failed")
+        entry.record_pilot_tester_stage(
+            run=run,
+            status=result.outcome,
+            execution_stopped=True,
+            report_origin_verified=True,
+            verified_results=(result,),
+            report=dev._test_report(
+                run,
+                status=result.outcome,
+                results=[{"check_id": result.check_id, "outcome": result.outcome}],
+            ),
+        )
+
+    monkeypatch.setitem(pilot_test_checks._PYTHON, "pytest", lambda *_: f"{_TARGET}: 1 passed")
+    with pilot_test_checks.open_pilot_test_checks(run, _CHECKS, sandbox_mailbox=True) as session:
+        entry.record_pilot_tester_stage(run=run, status="started")
+        for item in (passed, failed):
+            with pytest.raises(TaskConflictError, match="信箱"):
+                finish(item)
+        # 同样核对读路径，伪造的历史结果不能变成可复用的通过依据。
+        with lock_task_store() as db, db:
+            from workbench.workflow.pilot_tester import _RESULTS, _read_run
+
+            db.execute("SAVEPOINT receipt")
+            db.execute(
+                "UPDATE pilot_tester_runs SET state='passed',results=? WHERE call_id=?",
+                (_RESULTS.dump_json((passed,)).decode(), run.call_id),
+            )
+            with pytest.raises(TaskConflictError, match="信箱"):
+                _read_run(db, run.task_id)
+            db.execute("ROLLBACK TO receipt")
+        session.activate()
+        with pytest.raises(ValueError, match="逐项证据"):
+            finish(passed)
+        assert pilot_test_checks.main((session.name, "fixed")) == 0
+    assert session.verified_results == (passed,)
+    finish(session.verified_results[0])
+    saved = entry.find_pilot_tester_run(task_id=run.task_id)
+    assert saved and saved.state == "passed" and saved.results == (passed,)
 
 
 def test_lifecycle_repeated_plan_returns_original_task(pilot: Mock) -> None:
@@ -214,6 +339,10 @@ def test_lifecycle_rejects_invalid_transitions(
     with pytest.raises(TaskConflictError):
         _advance(event=Submit(development, True))
     assert _query().phase == "approved"
+    with pytest.raises(ValueError, match="矩阵"):
+        _advance(event=development)
+    assert _query().phase == "approved"
+    development = replace(development, handoff=_designed_handoff())
     _advance(event=development)
     with pytest.raises(PermissionError):
         _advance(event=Submit(development, False))
@@ -268,7 +397,7 @@ def test_lifecycle_repairs_verified_failures(
         _advance(event=Repair(candidate, True))
     with pytest.raises(TaskConflictError):
         _advance(event=verify)
-    revision = Submit(developing, True, candidate)
+    revision = _revision(developing, candidate, *(("fixed",) if test_failed else ("D1", "D2")))
     with pytest.raises(TaskConflictError):
         _advance(event=revision)
     (developer_project / dev._PATH).write_text("revised", encoding="utf-8")
@@ -402,7 +531,7 @@ def test_lifecycle_repair_limit(
         with pytest.raises(TaskConflictError):
             _advance(event=repair)
         (developer_project / dev._PATH).write_text(f"revision {number + 1}", encoding="utf-8")
-        submitted = _advance(event=Submit(developing, True, run))
+        submitted = _advance(event=_revision(developing, run, "fixed" if failed else "D1"))
         assert submitted.phase == "preflight" and submitted.run and submitted.run != run
         run = submitted.run
 
@@ -512,7 +641,7 @@ def test_direct_resubmission_requires_latest_returned_call(
             with pytest.raises(TaskConflictError):
                 submit(expected_call_id=first.call_id)
         assert _query() == returned and path.read_text(encoding="utf-8") == text
-        updated = _advance(event=Submit(developing, True, current))
+        updated = _advance(event=_revision(developing, current, "fixed"))
         assert updated.phase == "preflight" and updated.run and updated.run != current
         current = updated.run
     assert tester.call_count == 2
@@ -669,7 +798,7 @@ def test_verification_cannot_follow_concurrent_resubmission(
         assert _advance(event=Repair(run, True)).phase == "revising"
         if race == "resubmit":
             (developer_project / dev._PATH).write_text("changed", encoding="utf-8")
-            assert _advance(event=Submit(developing, True, run)).phase == "preflight"
+            assert _advance(event=_revision(developing, run, "fixed")).phase == "preflight"
         return original
 
     if race == "resubmit":
@@ -703,9 +832,7 @@ def test_codex_preflight_is_exclusive_and_failure_stays_bound(
     run = _submit(developing)
     original = _query().state
     assert original and original.candidate_tree
-    checks = (
-        PilotApprovedCheck("fixed", "pytest", (_TARGET + "::test_one",), before_tester_claim=True),
-    )
+    checks = (replace(_CHECKS[0], targets=(_TARGET + "::test_one",), before_tester_claim=True),)
     request = pilot_quality_bridge._Start(
         developer_run=run, checks=checks, authorized=True, tester_available=True
     ).model_dump_json()
@@ -761,7 +888,7 @@ def test_split_submit_cannot_return_another_revision(
         assert _advance(event=Verify(first, _CHECKS, _SCOPE)).phase == "repair"
         assert _advance(event=Repair(first, True)).phase == "revising"
         (developer_project / dev._PATH).write_text("another tree", encoding="utf-8")
-        assert _advance(event=Submit(developing, True, first)).phase == "preflight"
+        assert _advance(event=_revision(developing, first, "fixed")).phase == "preflight"
         return first
 
     monkeypatch.setattr(pilot_lifecycle, "submit_codex_candidate", resubmit)

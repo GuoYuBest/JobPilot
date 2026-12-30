@@ -18,8 +18,8 @@
 | --- | --- |
 | `PlanRequest(text)` | 登记需求并调用 Pilot。仅首次返回的 `plan` 决定允许宿主按原角色配置交给一位项目经理。重复请求返回首次登记的任务编号和状态 |
 | `ManagerReturn(text, dispatch, report)` | 核对首次决定、原任务与经理回执。复核成功停在 `approved` 等待开发授权。澄清或停止不能开工 |
-| `Development(decision, manager_report, handoff)` | 核对批准、基线、路径、写入开关及工作区，交给桌面 Codex。原宿主在图外实施、自检、停写 |
-| `Submit(development, execution_stopped, previous, checks, review_scope)` | 首次 `previous=None`，修订时填刚退回的开发调用。宿主已确认测试和审查角色可用、已批准检查范围时，传入检查与审查范围，并在图入口显式传入 `tester_available=True`，送验节点自动进入验收图。两者都省略则停在预检前 |
+| `Development(decision, manager_report, handoff)` | 新任务先完成[开工验收矩阵](#开工验收矩阵)。核对批准、矩阵、基线、路径、写入开关及工作区后，交给桌面 Codex。原宿主在图外实施、自检、停写 |
+| `Submit(development, execution_stopped, previous, checks, review_scope, investigation)` | 首次 `previous=None`，新任务修订时填刚退回的开发调用和[同类排查](#逐轮同类排查)。宿主已确认测试和审查角色可用、已批准检查范围时，传入检查与审查范围，并在图入口显式传入 `tester_available=True`，送验节点自动进入验收图。两者都省略则停在预检前 |
 | `Verify(run, checks, review_scope)` | 分开送验或原号再次进入时，同样须由宿主核实并在图入口传入 `tester_available=True`。按已签收状态核对，只有明确核实恢复条件时才额外传入原续测或续审凭据 |
 | `Repair(run, execution_stopped, manual)` | 确认独测失败或已定位审查缺陷后退回原 Codex。三轮后另核对本次人工授权。回到 `revising` 等待新候选，不重复接回 |
 | `Deliver(run, commit_id, execution_stopped)` | 原宿主核实停写、独测和审查通过，提交同树后传入提交号。交付验证通过才释放占用。查询 `completed` 可核对提交号 |
@@ -33,6 +33,23 @@
 原宿主提交已授权事件后，先核对[任务凭据](pilot_state.py)、允许的动作和原中断编号，复读未变才可进入宿主执行节点。宿主接受并核实状态变化后，用 `Command(resume=...)` 确认该中断，再记录下一等待点。错号、缺少权限、角色不可用或原地回查都保留原中断。超过三轮只能从 `manual_approval` 等待点经本次人工授权恢复，原任务库仍在事务中检查调用、候选、签收和审批编号，审批不能重复使用。工作台验收的进程退出或外部调用结果未知时，仅可查询原记录或按已核实的恢复条件续测。检查点不能证明角色已经停止，也不能单独授权写入。
 
 [原任务库](pilot_submissions.py)保留执行证据。LangChain 继续负责 Pilot 调用和计量。模型回调及进程内检查点无法在调用前跨进程互斥。新任务在同一事务记录首次动作和决定摘要，`pilot_planning` 在调用复核前认领，决策与开发批准同事务签收，不保存需求正文。项目经理回执内的验收项重复时，在消耗复核机会前拒绝，可原号核对并提交正确的原始回执。定制经理已冻结的原回执不得改写或重派。复核回执已确认格式或动作错误时返回 `review_failed`，不得授权开发或重新派发。进程退出后只见 `reviewing` 时核实原调用，禁止重发。历史任务缺少首次摘要时不能从日志重建派发决定。
+
+## 开工验收矩阵
+
+首次登记时冻结是否要求矩阵，升级前已登记的任务沿用原证据。新任务在 `approved` 等待点由原桌面宿主完成下列操作。直连 `Development` 和原生 `claim_pilot_developer` 在同一开工事务内核验。此前仅核对工作区的只读预检不算开工。
+
+1. 核对同号规划、可执行授权和角色可用性，调用 [design_pilot_scenarios(decision=批准决定, manager_report=经理原文, authorized=True)](pilot_design.py)。只认领一次。使用冻结的测试角色与独立的只读设计指令，核对真实调用和回执来源。未签收时用 `find_pilot_design(task_id=...)` 查原状态，不重发、不补造提案。
+2. 宿主按经理验收条件顺序使用 A1 至 A8，核对 [PilotScenario](../agents/pilot_scenarios.py) 的 `criterion`、`kind`、`when`、`action`、`expected`。每项覆盖正常、边界和失败，并选入至少一个经核实的独立异常场景。用 `PilotScenarioMatrix(design=原提案, selected=选中序号元组, cases=宿主补充元组, check_ids=逐行检查编号元组)` 填入 `handoff.matrix`。H1 起为宿主场景，T1 起为原提案序号，检查编号先对应全部 H 行，再按 selected 顺序对应 T 行。全表最多 32 行。逐行查漏、去重，补齐后在原号开工。
+3. 交接和直连送验保留原矩阵。宿主核实实际目标及断言后，以 `PilotApprovedCheck(..., acceptance=相应原验收条件元组, scenarios=matrix.scenarios_for(check_id))` 提交检查。只接受明确关联该验收项的 pytest 或 frontend_tests。可让多个场景指向同一组测试，审查时仍逐行核实测试能识别预期错误。角色不提供执行参数。后续验收沿用原清单、顺序、预算与候选核验。
+4. [场景存证](pilot_scenarios.py)仅存有序类别、来源、编号和摘要。手工认领和验收图均核对宿主重交的正文，审查者通过 [review_criteria](pilot_acceptance.py) 核对场景和断言。签收后 `acceptance_evidence` 中的 `scenarios` 展示各行对应检查的实际结果。它只证明对应检查组的结果，不能单凭绿色检查断定断言完整。未执行、未核实、失败或旧候选均不能交付。
+
+## 逐轮同类排查
+
+直连修订含前置断言失败后同号重送，均用 `Submit(..., previous=原调用, investigation=排查回执)`。原生返修的两种桥接提供 `investigation_required`，含 `developer_call_id`、`defect_ids` 及指导，开发者在 ready 回执中填写 `investigation`。正式独测失败按所有已确认失败的 check_id 报告，批量审查按原顺序 D1、D2 逐条报告，同文件也不能合并遗漏。
+
+[PilotInvestigation](../agents/pilot_investigation.py) 使用原失败开发调用号和 `items`。每项含 `defect_id`、排查范围 `scope`、依据 `evidence`、处置结果 `outcome`、发现与措施 `action`、复验说明 `verification`。同类已修用 fixed，未发现用 none_found 并说明依据，范围外只报告用 reported。原问题未解决不能送验。宿主可用 [find_pilot_investigations](pilot_investigation.py) 按任务读取各轮开发调用号、修订号、候选树、缺陷编号及处置结论。保留脱敏原件，用 [matches_pilot_investigation](pilot_investigation.py) 按 task_id、修订 call_id、新候选 tree 和原件 investigation 回查。签收仅存编号、处置结果与摘要。技术受阻不计入已确认缺陷，保留三轮自动返修上限和原人工接回要求。修订后重新独测，通过后只读审查。
+
+复用已有原生角色、Pydantic 严格回执、SQLite 事务及 LangGraph 等待点。旧 AcceptanceCase 含预检与交付指示，且不区分提案来源和逐项操作。新场景只描述行为。LangChain 的提示模板和宽松 JSON 解析无法验证原生子角色身份、唯一派发及候选树，故保留原生宿主和严格完整 JSON 校验，未引入依赖。
 
 ## 原任务恢复
 
@@ -131,7 +148,7 @@
 
 ### 逐项验收
 
-[验收关联](pilot_acceptance.py)按原顺序编号。检查的 `acceptance` 数组填原验收文字。多项须逐项关联 pytest 或前端测试。单项默认整表，续测须保留原映射。核实入口和断言后通过摘要以全部编号开头，如 `A1,A2 | 均已核实`。各入口对多项或直连返回 `finished.acceptance`。用 SQLite、Pydantic 和 Git 绑定同树证据，LangChain 回调不能核实。
+[验收关联](pilot_acceptance.py)按原顺序编号。检查的 `acceptance` 数组填原验收文字。新任务即使只有一项，也须显式填写原验收文字及对应的 `scenarios`，逐项关联 pytest 或 frontend_tests。仅升级前已登记的单项任务可以沿用原有隐式映射。续测保留原映射和场景。核实入口和断言后通过摘要以全部编号开头，如 `A1,A2 | 均已核实`。各入口对新任务、旧多项或直连返回 `finished.acceptance`。用 SQLite、Pydantic 和 Git 绑定同树证据，LangChain 回调不能核实。
 
 ### LangGraph 分阶段接入
 
@@ -177,6 +194,7 @@ uv run --locked python -X utf8 -m workbench.workflow.pilot_quality_bridge --pilo
 - 在批准检查清单中，可为最多三个关键 pytest 用例设置 `before_tester_claim: true`。每项须指定单个精确测试节点。宿主复用正式独测的固定工具，在同一候选树上先运行这些用例，失败或缺证时返回 `preflight_blocked` 和结构化结果，尚不认领测试 Agent。通过后认领绑定预检的树，正式独测继续执行已批准的完整清单。已有同树技术续测继续使用原回执。
 - 通过独测后，在原任务下认领并启动专用只读审查角色。审查绑定开发调用、测试调用和候选树。只有核实角色启动才登记接手，原回执核实且候选一致后才签收。认领或运行结果未知时，重复调用回查原记录，禁止重派。
 - 审查发现代码缺陷时，用现有回执摘要提供仓库相对路径和简短的脱敏定位理由。宿主核对改动范围和同一候选后让 Pilot 作出返修或停止决定。Pilot 批准后，工作流在同一任务启动开发 Agent，沿用原检查清单验证新候选并重新派发审查。缺少可核验定位或结果未知时，保留原记录等待核对。
+- 自动返修时，原宿主从 `run_native_workflow(...).investigations` 或 `--pilot-workflow` 的 `finished.investigations` 接收本次签收的逐轮排查原件。每条含 `task_id`、修订 `call_id`、`candidate_tree` 和 `investigation`。仅在原会话核对与保留，禁止输出到日志或监测台。没有新签收时 JSON 不附带该字段。原件丢失时只能回查摘要和结论，不能重发返修或由摘要推测正文。
 - `finished` 的 `review` 包含审查调用与状态。原宿主可用 [`find_pilot_review`](pilot_review.py) 只读回查。在 Workflow 下验收的任务须取得最新受测候选的审查通过回执才可交付。原宿主继续验证并登记实际提交。
 
 从 [CLI 回归](../../tests/test_pilot_workflow.py) 核对预检、独测证据、审查签收与重复调用。三种模式的范围和失败保护见[入口测试](../../tests/test_pilot_graph.py)。原生 App Server、Pydantic、固定工具和 SQLite 继续核实实际权限、证据和状态。
@@ -216,13 +234,13 @@ Windows 上可安全分段的 UTF-8 补丁超过 16 KiB、至多 192 KiB 时，�
 uv run --locked python -X utf8 -m workbench.workflow.pilot_quality_bridge --native-tester
 ```
 
-该进程由原桌面宿主独占标准输入输出。每条消息是以换行结束的一个 JSON 对象。首条输入包括原 `developer_run`、按批准顺序列出的 `checks`（每项含 `check_id`、`operation`、`targets`），以及宿主已核实的 `authorized`、`tester_available`、`developer_available` 三项布尔凭据。
+该进程由原桌面宿主独占标准输入输出。每条消息是以换行结束的一个 JSON 对象。首条输入包括原 `developer_run`、按批准顺序列出的 `checks`（每项含 `check_id`、`operation`、`targets`，新任务行为检查按[矩阵](#开工验收矩阵)提供 `acceptance` 和 `scenarios`），以及宿主已核实的 `authorized`、`tester_available`、`developer_available` 三项布尔凭据。
 
 `--native-tester` 下，宿主核实真实测试角色后才激活信箱。临时 App Server 退出后，编排关闭检查会话，使用同一测试调用的原始回执和逐项结果签收，并从任务库读回状态。宿主收到 `verify_defect` 或 `launch_repair` 时仍按下述协议处理。独测结果未知时回查原调用和工作区占用。
 
 省略该选项时，使用由外部桌面宿主启动测试 Agent 的标准输入输出协议：
 
-1. 收到 `launch_tester` 或 `launch_repair`，用桌面原生角色入口按名启动对应角色。把编排给出的当次 `run` 和测试信箱名，或缺陷和允许写入路径，随已批准任务材料一同传给角色。
+1. 收到 `launch_tester` 或 `launch_repair`，用桌面原生角色入口按名启动对应角色。把编排给出的当次 `run` 和测试信箱名，或缺陷、允许写入路径和本轮 `investigation_required`，随已批准任务材料一同传给角色。外部宿主须保存原始返修回执以核验各轮排查。
 2. 核实原生角色和调用后发送 `{"event":"started","call_id":"<当次调用>","origin_verified":true}`。编排签收阶段，测试时激活信箱，然后回 `started_ack`。核实同一角色的原始回执和进程退出后发送 `{"event":"returned","call_id":"<当次调用>","origin_verified":true,"execution_stopped":true,"report":"<原始回执>"}`。
 3. 收到 `verify_defect` 时，只核实已失败的检查是否指向原授权内、当前候选上的真实代码缺陷。回复 `{"event":"diagnosis","call_id":"<失败独测调用>","defect":{"check_id":"<失败检查>","path":"<仓库相对路径>","summary":"<脱敏单行诊断>"}}`，证据不足时回复 `defect:null`。确认缺陷后，编排自行向总控请求决定，获准才发出下一轮 `launch_repair`。
 4. 收到 `finished` 后读取状态。独测通过时继续只读审查。总控停止、额度耗尽或证据不足时在原编号报告。连接中断或角色结果未知时只回查当前状态，已认领的原生调用不能重发。
@@ -241,20 +259,26 @@ Python 宿主可用 [`run_pilot_quality_loop`](pilot_quality.py) 提供相同的
 
 ### 原生独测检查会话
 
-下例仅用于原生开发候选。直连候选须通过验收图，不能手工认领。原聊天的可信宿主从 [pilot_test_checks.py](pilot_test_checks.py) 导入 `PilotApprovedCheck` 和 `open_pilot_test_checks`。在一个持续运行的宿主进程内认领、准备、启动、等待和结束会话。调用顺序如下。
+下例仅用于原生开发候选，假设原 `handoff.matrix` 中全部场景均已明确指向 `python`，且宿主已核对下方测试目标覆盖这些场景。直连候选须通过验收图，不能手工认领。原聊天的可信宿主从 [pilot_test_checks.py](pilot_test_checks.py) 导入 `PilotApprovedCheck` 和 `open_pilot_test_checks`。在一个持续运行的宿主进程内认领、准备、启动、等待和结束会话。调用顺序如下。
 
 ```python
 from workbench.workflow.entry import claim_pilot_tester, record_pilot_tester_stage
 from workbench.workflow.pilot_native_run import run_pilot_native_role
 from workbench.workflow.pilot_test_checks import PilotApprovedCheck, open_pilot_test_checks
 
+matrix = handoff.matrix
+assert matrix is not None
 checks = (
-    PilotApprovedCheck("python", "pytest", ("tests/test_pilot_test_checks.py",)),
+    PilotApprovedCheck(
+        "python", "pytest", ("tests/test_pilot_test_checks.py",),
+        acceptance=handoff.acceptance, scenarios=matrix.scenarios_for("python"),
+    ),
     PilotApprovedCheck("lint", "ruff", ("workbench/workflow/pilot_test_checks.py",)),
 )
 test_run = claim_pilot_tester(
     developer_run=developer_run,
     check_ids=tuple(check.check_id for check in checks),
+    checks=checks,
     authorized=True,
     role_available=True,
 )
@@ -284,7 +308,7 @@ record_pilot_tester_stage(
 )
 ```
 
-批准清单与认领的检查 ID 顺序一致。固定操作 `pytest`、`ruff`、`mypy` 分别复用 [run_tests、run_lint 和 type_check](../tools/check_tools.py)，目标为一到八个规范的仓库相对文件或受支持的 pytest 节点。固定操作 `frontend_tests`、`frontend_types`、`frontend_build` 各复用 [verify_frontend](../tools/frontend_check.py) 的相应阶段，无目标参数。只批准必要的操作和目标。pytest 整项只有通过计数方可通过，混合跳过或预期失败记未验证，已核实的测试失败记失败。工具不可用、超时及缺少证据记未验证。
+新任务在认领时提交完整批准清单，检查 ID 顺序须与清单一致。激活信箱后每项实际执行结果均须与持久化证据一致，未激活或缺少逐项证据不能靠填写结果通过签收。固定操作 `pytest`、`ruff`、`mypy` 分别复用 [run_tests、run_lint 和 type_check](../tools/check_tools.py)，目标为一到八个规范的仓库相对文件或受支持的 pytest 节点。固定操作 `frontend_tests`、`frontend_types`、`frontend_build` 各复用 [verify_frontend](../tools/frontend_check.py) 的相应阶段，无目标参数。只批准必要的操作和目标。pytest 整项只有通过计数方可通过，混合跳过或预期失败记未验证，已核实的测试失败记失败。工具不可用、超时及缺少证据记未验证。
 
 工作区沙箱通过既有 `output/tests/pilot-sandbox-<随机编号>/` 使用继承权限的临时信箱。外部宿主持有的检查会话使用 `output/temp/pilot-checks-<随机编号>/`。固定名称的空请求文件和空回显文件分别供角色投递和读取。宿主按批准清单逐项消费一次，并在运行每项检查前后核实原宿主、运行阶段、原调用及未提交工作树候选。CLI 仅接受会话名和检查 ID，等待限时 240 秒，宿主激活后最多接收一小时的请求。关闭会话停止接收，等待在途检查退回，再清理本次目录。检查工具继续负责各自子进程的超时。异常目录内容导致无法安全清理时以固定异常报告。
 

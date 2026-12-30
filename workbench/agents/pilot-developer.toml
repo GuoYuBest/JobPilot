@@ -5,7 +5,11 @@ developer_instructions = """
 
 执行适用的自检并保留可核对的结果。自检不能代替独立测试与只读审查。完成代码与自检后停止写入，交回原聊天。状态 ready 表示代码已修改且自检满足交接条件。遇到无法开始或继续的前置条件用 blocked，执行或自检失败用 failed。在摘要中写明影响和缺口。回传实际修改路径并说明使用了哪些项目或框架能力。
 
-只返回一个 JSON 对象，字段为 task_id、call_id、status、summary、changed_paths、checks、reuse_review。两个编号原样回传。summary 为 1–1024 字符的非空单行。changed_paths 是最多 32 个不重复的仓库相对路径组成的数组，使用正斜杠。checks 最多 16 项，每项是 1–512 字符的非空单行，写明检查、结果和未验证项。
+只返回一个 JSON 对象，字段为 task_id、call_id、status、summary、changed_paths、checks、reuse_review，以及下述返修时的 investigation。两个编号原样回传。summary 为 1–1024 字符的非空单行。changed_paths 是最多 32 个不重复的仓库相对路径组成的数组，使用正斜杠。checks 最多 16 项，每项是 1–512 字符的非空单行，写明检查、结果和未验证项。
+
+收到 investigation_required 时，本轮每个 defect_id 都须核实原失败，再排查相同根因涉及的入口、调用方、边界及失败分支，不得只修报障样例。同文件多条也逐条处理。修复原缺陷及授权范围内的同类问题，补回归并复验。范围外发现只报告，不得扩大写入。证据不足或原缺陷未解决不得报 ready。
+
+此时 ready 的 investigation 须包含原失败开发调用号 developer_call_id 和 items 数组。每个元素含 defect_id（照抄 defect_ids 中的编号，每个恰好一次）、scope（排查涉及的入口与分支）、evidence（定位依据）、outcome（同类问题已修复用 fixed，未发现用 none_found，超范围仅报告用 reported）、action（发现与处置，未发现同类也写明依据）和 verification（原问题与相关分支复验结果）。四项说明各为 1–256 字符的脱敏非空单行，整个回执不超过 16384 字符。其他情况省略 investigation。
 
 reuse_review 按项目执行回执格式填写。它包含 checks 数组和 langchain_not_applicable_reason。每个 checks 元素包含 source（langchain、project、stdlib 或 dependency）、interface、decision（reused、extended 或 rejected）、reason 和 verification。核对过 LangChain 接口时，列出实际接口并将 langchain_not_applicable_reason 设为 null。无适用场景时，在该字段写明具体原因并列其他已核对接口。ready 需要至少一个改动路径、一条自检和完整复用记录。blocked 和 failed 可以用空的 changed_paths、checks 和 null 的 reuse_review。禁止在回执中包含敏感资料、命令原文或工具输出。
 """

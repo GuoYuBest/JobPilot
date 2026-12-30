@@ -5,16 +5,19 @@ import json
 import sqlite3
 import sys
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import Annotated, Literal, TextIO
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from workbench.agents.pilot_investigation import PilotInvestigation
 from workbench.monitor.backend.json_body import parse_unique_json
 
 from .intent.task_state import UnconfirmedResultError
 from .pilot_acceptance import acceptance_evidence
 from .pilot_codex import is_codex_candidate
 from .pilot_developer import PilotDeveloperRun
+from .pilot_investigation import confirmed_pilot_investigation, native_investigation_requirements
 from .pilot_native_run import (
     PilotNativeRunError,
     require_unconfigured_native_launch,
@@ -24,6 +27,7 @@ from .pilot_quality import (
     PilotDefect,
     PilotQualityResult,
     _Diagnose,
+    _signed_investigation,
     pilot_quality_repair_paths,
     run_pilot_quality_loop,
 )
@@ -129,6 +133,7 @@ class _Host:
             run=run.model_dump(),
             allowed_paths=pilot_quality_repair_paths(run),
             defect={"check_id": defect.check_id, "path": defect.path, "summary": defect.summary},
+            **_investigation_request(run),
         )
         return self.receipt(run.call_id, on_started)
 
@@ -160,6 +165,27 @@ def _run_native_tester(run: PilotTesterRun, mailbox: str, on_started: Callable[[
     )
 
 
+def _investigation_request(run: PilotDeveloperRun) -> dict[str, object]:
+    """仅在原生返修路径及权限已核准后，向两种宿主传递同一份逐项排查要求。"""
+    with read_task_store() as db:
+        if db is None or not (
+            required := native_investigation_requirements(db, run.task_id, run.call_id)
+        ):
+            return {}
+    previous, ids = required
+    return {
+        "investigation_required": {
+            "developer_call_id": previous,
+            "defect_ids": ids,
+            "instruction": (
+                "逐项核对所有失败编号。审查缺陷按原顺序从 D1 编号，同文件也不合并。"
+                "排查相关入口、调用方和异常分支，在授权范围内修复并复验。"
+                "ready 回执须按开发角色契约填写 investigation。"
+            ),
+        }
+    }
+
+
 def _run_native_repair(
     run: PilotDeveloperRun,
     defect: PilotDefect | PilotAuditDefect,
@@ -179,6 +205,7 @@ def _run_native_repair(
         }
     else:
         evidence = {"source": "只读审查缺陷", **evidence}
+    evidence.update(_investigation_request(run))
     try:
         return run_pilot_native_role(
             run.task_id,
@@ -216,19 +243,41 @@ def _test_evidence(result: PilotQualityResult) -> dict[str, object]:
 
 def run_native_workflow(request: _WorkflowStart, diagnose: _Diagnose) -> PilotWorkflowResult:
     """标准输入和原宿主研发图共用同一条原生验收路径。"""
-    return run_pilot_workflow(
-        developer_run=request.developer_run,
-        checks=request.checks,
-        authorized=request.authorized,
-        tester_available=request.tester_available,
-        developer_available=request.developer_available,
-        review_scope=request.review_scope,
-        review_retry=request.review_retry,
-        test_retry=request.test_retry,
-        run_tester=_run_native_tester,
-        run_repair=_run_native_repair,
-        run_audit_repair=_run_native_repair,
-        diagnose_failure=diagnose,
+    task_id = request.developer_run.task_id
+    pending: dict[str, PilotInvestigation] = {}
+
+    def collect(run: PilotDeveloperRun, investigation: PilotInvestigation) -> None:
+        if run.task_id != task_id or run.call_id in pending:
+            raise TaskConflictError("自动返修调用错号或重复")
+        pending[run.call_id] = investigation
+
+    # 仅收集当前调用已签收的返修，图状态和监测记录均不携带正文。
+    token = _signed_investigation.set(collect)
+    try:
+        workflow = run_pilot_workflow(
+            developer_run=request.developer_run,
+            checks=request.checks,
+            authorized=request.authorized,
+            tester_available=request.tester_available,
+            developer_available=request.developer_available,
+            review_scope=request.review_scope,
+            review_retry=request.review_retry,
+            test_retry=request.test_retry,
+            run_tester=_run_native_tester,
+            run_repair=_run_native_repair,
+            run_audit_repair=_run_native_repair,
+            diagnose_failure=diagnose,
+        )
+    finally:
+        _signed_investigation.reset(token)
+    if not pending:
+        return workflow
+    return replace(
+        workflow,
+        investigations=tuple(
+            confirmed_pilot_investigation(task_id, call_id, report)
+            for call_id, report in pending.items()
+        ),
     )
 
 
@@ -250,13 +299,16 @@ def serve_pilot_quality(
         workflow_request = _WorkflowStart.model_validate_json(start)
         workflow = run_native_workflow(workflow_request, host.diagnose)
         quality = workflow.quality
+        evidence = _test_evidence(quality)
+        if workflow.investigations:
+            evidence["investigations"] = [item.model_dump() for item in workflow.investigations]
         host.emit(
             "finished",
             status=workflow.status,
             developer_run=quality.developer_run.model_dump(),
             test_run=quality.test_run.model_dump() if quality.test_run else None,
             review=workflow.review.model_dump(exclude={"defect"}) if workflow.review else None,
-            **_test_evidence(quality),
+            **evidence,
         )
         return
     request = _Start.model_validate_json(start)

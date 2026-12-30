@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict
 from backend.config import get_development_settings
 from workbench.agents.pilot import PilotDecision
 from workbench.agents.pilot_developer import PilotRunId
+from workbench.agents.pilot_investigation import PilotInvestigation
 from workbench.logger import configure_llm_logging
 from workbench.logger.llm_log import log_pilot_stage
 
@@ -49,8 +50,11 @@ def submit_codex_candidate(
     authorized: bool,
     execution_stopped: bool,
     expected_call_id: str | None = None,
+    investigation: PilotInvestigation | None = None,
 ) -> developer.PilotDeveloperRun:
     """原宿主停写后同号送验。仅首次可省略调用号，修订必须绑定刚退回的调用。"""
+    from .pilot_investigation import sign_codex_investigation
+    from .pilot_scenarios import verify_scenarios
     from .pilot_tester import _snapshot_candidate, require_pilot_tester
 
     require_pilot_host()
@@ -81,6 +85,7 @@ def submit_codex_candidate(
             if expected_call_id != row[1]:
                 raise TaskConflictError("送验前原开发调用已变化")
         with developer.launch_check(task_id, "baseline"):
+            verify_scenarios(db, task_id, handoff.matrix)
             if row[2] != handoff.baseline_commit:
                 raise TaskConflictError("与开工基线不符")
             developer._verify_handoff_head(handoff.baseline_commit)
@@ -131,6 +136,7 @@ def submit_codex_candidate(
             "WHERE task_id=?",
             (run.call_id, developer._PATHS.dump_json(tuple(sorted(paths))).decode(), task_id),
         )
+        sign_codex_investigation(db, task_id, expected_call_id, run.call_id, tree, investigation)
         require_pilot_tester(db, run)
     log_pilot_stage("pilot.codex.ready", request_id=task_id)
     return run

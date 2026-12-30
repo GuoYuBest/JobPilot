@@ -6,6 +6,7 @@ import sqlite3
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
+from .pilot_scenarios import check_scenarios, scenario_rows
 from .task_store import TaskConflictError, table_exists
 
 if TYPE_CHECKING:
@@ -105,7 +106,11 @@ def check_coverage(
 ) -> dict[str, list[str]]:
     keys, stored = _criteria(db, task_id)
     explicit = any(check.acceptance for check in checks)
+    cases = scenario_rows(db, task_id)
+    if cases and not explicit:
+        raise AcceptanceCoverageError("须显式关联每个场景的验收条件和行为测试")
     if not keys and not explicit:
+        check_scenarios(cases, checks, {})
         return {}
     links: dict[str, list[str]] = {key: [] for key in keys}
     for check in checks:
@@ -123,10 +128,11 @@ def check_coverage(
             return {}
         links[keys[0]] = [check.check_id for check in checks]
     else:
-        cases = {c.check_id for c in checks if c.operation in ("pytest", "frontend_tests")}
-        if any(not cases.intersection(ids) for ids in links.values()):
+        behavior = {c.check_id for c in checks if c.operation in ("pytest", "frontend_tests")}
+        if any(not behavior.intersection(ids) for ids in links.values()):
             raise AcceptanceCoverageError("每条验收要求须对应至少一个已批准的测试")
     mapping = {f"A{index}": ids for index, ids in enumerate(links.values(), 1)}
+    check_scenarios(cases, checks, mapping)
     approved = [c.check_id for c in checks]
     plan: dict[str, object] = {**mapping, "approved": approved}
     if not explicit:
@@ -182,6 +188,16 @@ def review_criteria(
         for check in checks
         if check.acceptance
     )
+    scenarios = scenario_rows(db, task_id)
+    if scenarios:
+        cases = {_key(case.model_dump_json()): case for check in checks for case in check.scenarios}
+        rows.append("逐行核实测试断言能识别场景中的错误。T 为独立测试者提出，H 为宿主补充。")
+        for row in scenarios:
+            case = cases[row.digest]
+            rows.append(
+                f"{row.origin} {row.criterion} {row.kind} {row.check_id} "
+                f"{case.when} → {case.action} → {case.expected}"
+            )
     if len(mapping) > 1:
         rows.append(f"逐项通过的 passed summary 须以「{','.join(mapping)} | 」开头，后接单行依据。")
     return "\n".join(rows)
@@ -198,6 +214,8 @@ def verify_review_coverage(
     if test is None:
         raise TaskConflictError("缺少同候选独测")
     mapping = _bindings(db, run.task_id, test.run.check_ids)
+    if scenario_rows(db, run.task_id) and not mapping:
+        raise TaskConflictError("缺少原场景的验收关联")
     if len(mapping) > 1:
         labels, _, evidence = summary.partition(" | ")
         if labels != ",".join(mapping) or not evidence.strip():
@@ -220,8 +238,10 @@ def acceptance_evidence(
     if not delivery and (test is None or test.run != run):
         return {}
     mapping = _bindings(db, run.task_id, run.check_ids)
+    scenarios = scenario_rows(db, run.task_id)
     if len(mapping) <= 1 and not is_codex_candidate(db, run.task_id):
-        return {}
+        if not scenarios:
+            return {}
     if test is None or test.run != run or not mapping:
         raise TaskConflictError("缺少本次候选的验收证据")
     review = _get_review(db, run.task_id)
@@ -251,6 +271,21 @@ def acceptance_evidence(
         label: {
             "checks": {key: outcomes.get(key, "unverified") for key in ids},
             "review_passed": passed,
+            **(
+                {
+                    "scenarios": {
+                        row.origin: {
+                            "kind": row.kind,
+                            "check_id": row.check_id,
+                            "outcome": outcomes.get(row.check_id, "unverified"),
+                        }
+                        for row in scenarios
+                        if row.criterion == label
+                    }
+                }
+                if scenarios
+                else {}
+            ),
         }
         for label, ids in mapping.items()
     }

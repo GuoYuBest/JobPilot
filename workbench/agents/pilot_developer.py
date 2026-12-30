@@ -6,7 +6,9 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 from workbench.workflow.intent.execution_report import ReuseReview
 
-PilotRunId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+from .pilot_investigation import PilotInvestigation
+from .pilot_investigation import PilotRunId as PilotRunId
+
 _LINE = r"^[^\r\n\u2028\u2029]+$"
 _Summary = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1024, pattern=_LINE)
@@ -28,6 +30,9 @@ class PilotDeveloperReport(BaseModel):
     changed_paths: tuple[_Path, ...] = Field(max_length=32)
     checks: tuple[_Check, ...] = Field(max_length=16)
     reuse_review: ReuseReview | None
+    investigation: PilotInvestigation | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def check_report(self) -> Self:

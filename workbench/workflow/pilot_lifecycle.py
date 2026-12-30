@@ -6,6 +6,7 @@ from typing import Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from workbench.agents.pilot import PilotDecision
+from workbench.agents.pilot_investigation import PilotInvestigation
 
 from . import entry, pilot_developer
 from .pilot_checkpoint import route_handoff
@@ -58,6 +59,7 @@ class Submit:
     previous: PilotDeveloperRun | None = None
     checks: tuple[PilotApprovedCheck, ...] = ()
     review_scope: str = ""
+    investigation: PilotInvestigation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,6 +295,7 @@ def run_pilot_lifecycle(
             authorized=authorized,
             execution_stopped=event.execution_stopped,
             expected_call_id=event.previous.call_id if event.previous else None,
+            investigation=event.investigation,
         )
         expected = run
         if event.checks:

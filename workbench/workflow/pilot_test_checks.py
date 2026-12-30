@@ -18,6 +18,7 @@ from time import monotonic, sleep
 from typing import Literal, LiteralString
 from uuid import uuid4
 
+from workbench.agents.pilot_scenarios import PilotScenario
 from workbench.agents.pilot_tester import PilotTestReason, PilotTestResult
 from workbench.logger.llm_log import log_pilot_stage
 from workbench.tools import check_tools
@@ -27,7 +28,12 @@ from workbench.tools.tool_scope import ToolError
 
 from . import pilot_developer
 from .confirm_delivery import _git_commit
-from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
+from .pilot_submissions import (
+    get_pilot_owner,
+    has_recorded_submission,
+    require_pilot_host,
+    requires_scenarios,
+)
 from .pilot_tester import (
     _RESULTS,
     PilotTesterRun,
@@ -84,6 +90,7 @@ class PilotApprovedCheck:
     timeout_seconds: int | None = None
     before_tester_claim: bool = False
     acceptance: tuple[str, ...] = ()
+    scenarios: tuple[PilotScenario, ...] = ()
 
 
 def _stored_check_manifest(db: sqlite3.Connection, task_id: str) -> tuple[bytes] | None:
@@ -107,6 +114,11 @@ def _check_manifest(approved: tuple[PilotApprovedCheck, ...]) -> bytes:
     manifest: object = (canonical, early_checks) if early_checks else canonical
     if any(check.acceptance for check in approved):
         manifest = (manifest, [check.acceptance for check in approved])
+    if any(check.scenarios for check in approved):
+        manifest = (
+            manifest,
+            [[case.model_dump() for case in check.scenarios] for check in approved],
+        )
     return hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).digest()
 
 
@@ -151,6 +163,8 @@ def verify_result_budget(
     progress: tuple[bytes, tuple[PilotTestResult, ...] | None] | None,
 ) -> None:
     """签收和回读均按原检查顺序重算实际预算，旧版未绑定的记录沿用原门禁。"""
+    if requires_scenarios(db, run.task_id) and (progress is None or progress[1] != results):
+        raise TaskConflictError("缺少本轮已激活信箱的对应逐项证据")
     if progress is None:
         return
     budget, saved = progress

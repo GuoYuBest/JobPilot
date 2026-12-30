@@ -14,6 +14,7 @@ from .intent.work_plan import MAX_REPAIR_ROUNDS
 from .pilot_acceptance import AcceptanceCoverageError, review_criteria
 from .pilot_codex import is_codex_candidate
 from .pilot_developer import PilotDeveloperRun
+from .pilot_investigation import PilotInvestigationReceipt
 from .pilot_native_run import (
     PilotNativeRunError,
     PilotReviewEvidence,
@@ -59,6 +60,7 @@ class PilotWorkflowResult:
     review: PilotReviewSnapshot | None = None
     is_retry_replay: bool = False
     direct_state: PilotState | None = field(default=None, repr=False, compare=False)
+    investigations: tuple[PilotInvestigationReceipt, ...] = field(default=(), repr=False)
 
     @property
     def status(self) -> str:

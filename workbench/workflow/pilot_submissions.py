@@ -55,6 +55,25 @@ def _has_submissions(db: sqlite3.Connection) -> bool:
     return table_exists(db, "pilot_submissions")
 
 
+def _has_scenario_policy(db: sqlite3.Connection) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM pragma_table_info('pilot_submissions') WHERE name='scenario_required'"
+        ).fetchone()
+        is not None
+    )
+
+
+def requires_scenarios(db: sqlite3.Connection, task_id: str) -> bool:
+    """按首次提交时的规则核验，不让旧任务在升级后被迫更换已冻结清单。"""
+    if not _has_scenario_policy(db):
+        return False
+    row = db.execute(
+        "SELECT scenario_required FROM pilot_submissions WHERE task_id=?", (task_id,)
+    ).fetchone()
+    return bool(row and row[0] == 1)
+
+
 def has_recorded_submission(db: sqlite3.Connection, task_id: str, owner: str) -> bool:
     return (
         _has_submissions(db)
@@ -130,8 +149,15 @@ def reserve_pilot_submission(
             is not None
         ):
             raise TaskConflictError("Pilot 任务编号已被使用")
+        if not _has_scenario_policy(db):
+            db.execute(
+                "ALTER TABLE pilot_submissions ADD COLUMN scenario_required INTEGER "
+                "NOT NULL DEFAULT 0 CHECK(scenario_required IN (0,1))"
+            )
         db.execute(
-            "INSERT INTO pilot_submissions VALUES (?, ?, ?, 'unconfirmed')",
+            "INSERT INTO pilot_submissions"
+            "(task_id,owner,submission_id,planning_status,scenario_required) "
+            "VALUES (?, ?, ?, 'unconfirmed', 1)",
             (task_id, owner, submission_id),
         )
         freeze_task_agent_settings(db, task_id, verified_snapshot=snapshot)

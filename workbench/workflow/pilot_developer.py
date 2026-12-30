@@ -16,6 +16,7 @@ from backend.config import DevelopmentSettings, get_development_settings
 from workbench.agents.pilot import PilotDecision
 from workbench.agents.pilot_developer import PilotDeveloperReport, PilotRunId
 from workbench.agents.pilot_manager import PilotManagerReport
+from workbench.agents.pilot_scenarios import PilotScenarioMatrix
 from workbench.logger import configure_llm_logging
 from workbench.logger.llm_log import PILOT_REQUEST_ID, log_pilot_stage
 from workbench.monitor.backend.json_body import parse_unique_json
@@ -85,6 +86,7 @@ class PilotDevelopmentHandoff(BaseModel):
     goal: _HandoffLine
     scope: _HandoffLine
     acceptance: Annotated[tuple[_HandoffLine, ...], Field(min_length=1, max_length=8)]
+    matrix: PilotScenarioMatrix | None = None
     entry_paths: Annotated[tuple[str, ...], Field(min_length=1, max_length=8)]
     caller_paths: Annotated[tuple[str, ...], Field(min_length=1, max_length=8)]
     allowed_paths: Annotated[tuple[str, ...], Field(min_length=1, max_length=32)]
@@ -350,7 +352,14 @@ def reserve_direct_route(
         )
         if updated.rowcount != 1:
             raise TaskConflictError("Codex 接手缺少已核实的复核，或任务已接手")
-        save_acceptance(db, handoff.task_id, handoff.acceptance)
+        _save_requirements(db, handoff)
+
+
+def _save_requirements(db: sqlite3.Connection, handoff: PilotDevelopmentHandoff) -> None:
+    from .pilot_scenarios import save_scenarios
+
+    save_scenarios(db, handoff.task_id, handoff.matrix, len(handoff.acceptance))
+    save_acceptance(db, handoff.task_id, handoff.acceptance)
 
 
 def _checked_paths(paths: tuple[str, ...]) -> frozenset[str]:
@@ -550,7 +559,7 @@ def claim_pilot_developer(
         )
         if updated.rowcount != 1:
             raise TaskConflictError("开发 Agent 缺少已核实的复核，或任务已接手")
-        save_acceptance(db, handoff.task_id, handoff.acceptance)
+        _save_requirements(db, handoff)
         _record_handoff_references(db, run, handoff)
         with launch_check(run.task_id, "workspace"):
             reserve_workspace_writer(db, scope, run.task_id)
@@ -728,7 +737,9 @@ def record_pilot_developer_stage(
             raise ValueError("开发回执包含核准范围外的文件")
         final_paths = None
         if status == "ready" and parsed is not None:
-            final_paths = sign_pilot_repair_candidate(db, run, baseline, allowed_paths, changed)
+            final_paths = sign_pilot_repair_candidate(
+                db, run, baseline, allowed_paths, changed, investigation=parsed.investigation
+            )
             if final_paths is None:
                 final_paths = parsed.changed_paths
         if commit_id is not None:
