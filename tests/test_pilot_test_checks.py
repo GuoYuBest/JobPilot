@@ -1,6 +1,7 @@
 """原生独测的宿主检查、文件信箱和阶段证据回归。"""
 
 import os
+import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Literal
@@ -26,7 +27,11 @@ from workbench.workflow.entry import (
     find_pilot_tester_run,
     record_pilot_tester_stage,
 )
-from workbench.workflow.pilot_tester import PilotTestRetry, claim_pilot_test_retry
+from workbench.workflow.pilot_tester import (
+    PilotTestRetry,
+    claim_pilot_test_retry,
+    find_pilot_test_progress,
+)
 from workbench.workflow.task_store import TaskConflictError
 
 _TEST = "tests/test_example.py"
@@ -114,6 +119,10 @@ def test_approved_cli_request_is_checked_once_and_supplies_stage_evidence(
         session.activate()
         assert checks.main((session.name, _CHECK.check_id)) == 0
         assert capsys.readouterr().out == "passed\n"
+        progress = find_pilot_test_progress(task_id=run.task_id)
+        assert [(item.check_id, item.outcome) for item in progress] == [("python", "passed")]
+        active = find_pilot_tester_run(task_id=run.task_id)
+        assert active is not None and active.state == "started" and active.results is None
         (directory / f"request-{_CHECK.check_id.encode().hex()}").unlink()
         assert checks.main((session.name, _CHECK.check_id)) == 0
         assert checks.main((session.name, _CHECK.check_id)) == 2
@@ -123,6 +132,32 @@ def test_approved_cli_request_is_checked_once_and_supplies_stage_evidence(
     snapshot = find_pilot_tester_run(task_id=run.task_id)
     assert snapshot is not None and snapshot.state == "passed"
     assert snapshot.results == session.verified_results
+
+
+def test_storage_failure_cannot_echo_a_pass_or_sign_it(
+    run: PilotTesterRun,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    def unavailable(*args: object, **kwargs: object) -> None:
+        raise sqlite3.OperationalError("private storage detail")
+
+    monkeypatch.setitem(checks._PYTHON, "pytest", lambda *_: f"{_TEST}: 1 passed")
+    with checks.open_pilot_test_checks(run, (_CHECK,)) as session:
+        record_pilot_tester_stage(run=run, status="started")
+        session.activate()
+        monkeypatch.setattr(checks, "_save_check_result", unavailable)
+        assert checks.main((session.name, _CHECK.check_id)) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "unverified\n" and "private storage detail" not in captured.err
+    log = (tmp_path / "llm.jsonl").read_text(encoding="utf-8")
+    assert "pilot.tester.storage.unconfirmed" in log and "private storage detail" not in log
+    assert not find_pilot_test_progress(task_id=run.task_id)
+    with pytest.raises((ValueError, TaskConflictError)):
+        _record_passed(run, session)
+    active = find_pilot_tester_run(task_id=run.task_id)
+    assert active is not None and active.state == "started"
 
 
 def test_unknown_requests_and_forged_echo_cannot_supply_host_evidence(

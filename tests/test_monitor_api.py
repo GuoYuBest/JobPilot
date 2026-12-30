@@ -86,7 +86,12 @@ def test_native_developer_and_tester_stage_events_expose_only_fixed_messages(
         + _line("pilot.developer.ready", request_id=task_id, message="internal text")
         + _line("pilot.tester.claimed", request_id=task_id)
         + _line("pilot.tester.started", request_id=task_id)
+        + _line("pilot.tester.check.passed", request_id=task_id, message="private tool output")
+        + _line("pilot.tester.report.unconfirmed", request_id=task_id, message="private error")
+        + _line("pilot.tester.recovery_claimed", request_id=task_id)
+        + _line("pilot.tester.started", request_id=task_id)
         + _line("pilot.tester.passed", request_id=task_id, message="private check output")
+        + _line("pilot.audit.disabled", request_id=task_id, message="private settings")
         + _line("pilot.tester.passed", request_id="bad-request")
         + _line("pilot.developer.completed", request_id="bad-request")
     )
@@ -100,10 +105,19 @@ def test_native_developer_and_tester_stage_events_expose_only_fixed_messages(
         "pilot.developer.ready",
         "pilot.tester.claimed",
         "pilot.tester.started",
+        "pilot.tester.check.passed",
+        "pilot.tester.report.unconfirmed",
+        "pilot.tester.recovery_claimed",
+        "pilot.tester.started",
         "pilot.tester.passed",
+        "pilot.audit.disabled",
     ]
+    assert "private" not in str(body)
+    assert body["events"][5]["message"] == "已保存一项通过证据，整轮待签收"
+    assert body["events"][6]["message"] == "独测回执格式校验失败"
     assert body["events"][2]["message"] == "开发 Agent 已回传，等待独立验收"
-    assert body["events"][-1]["message"] == "独立测试已通过，等待只读审查"
+    assert body["events"][-2]["message"] == "独立测试已通过，等待只读审查"
+    assert body["events"][-1]["message"] == "工作台已关闭，未认领只读审查"
 
 
 def test_native_metrics_whitelist_at_write_and_monitor_boundaries(tmp_path: Path) -> None:

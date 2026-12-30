@@ -19,7 +19,13 @@ from workbench.logger.llm_log import PILOT_REQUEST_ID
 
 from . import pilot_developer as developer
 from .intent.work_plan import MAX_REPAIR_ROUNDS
-from .pilot_review import PilotAuditDefect, PilotReviewRun, _get_review, require_pilot_audit_defect
+from .pilot_review import (
+    PilotAuditDefect,
+    PilotReviewRun,
+    _get_review,
+    _read_ready_scope,
+    require_pilot_audit_defect,
+)
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
 from .pilot_tester import (
     _IDS,
@@ -29,7 +35,6 @@ from .pilot_tester import (
     _candidate_tree,
     _changed_tree_paths,
     _read_run,
-    _ready_development,
     _snapshot_candidate,
     require_pilot_tester,
 )
@@ -126,7 +131,7 @@ def _read_repair_candidate(
     test_run: PilotTesterRun,
     audit_run: PilotReviewRun | None = None,
 ) -> tuple[PilotTesterSnapshot, str, str, str, PilotAuditDefect | None]:
-    baseline, reported = _ready_development(db, test_run.task_id, test_run.developer_call_id)
+    baseline, reported, allowed = _read_ready_scope(db, test_run)
     snapshot = _read_run(db, test_run.task_id)
     if snapshot is None or snapshot.run != test_run:
         raise TaskConflictError("返修须有原候选的测试回执")
@@ -135,17 +140,6 @@ def _read_repair_candidate(
         or not any(item.outcome == "failed" for item in snapshot.results or ())
     ):
         raise TaskConflictError("返修只接受原候选已签收且有失败检查的独测回执")
-    row = db.execute(
-        "SELECT allowed_paths FROM pilot_developer_runs WHERE task_id=? AND call_id=?",
-        (test_run.task_id, test_run.developer_call_id),
-    ).fetchone()
-    allowed = row[0]
-    authorized_paths = developer._checked_paths(
-        developer._PATHS.validate_json(allowed, strict=True)
-    )
-    reported_paths = developer._checked_paths(developer._PATHS.validate_json(reported, strict=True))
-    if not reported_paths or not reported_paths <= authorized_paths:
-        raise TaskConflictError("返修候选超出原开发回执或原授权范围")
     defect = require_pilot_audit_defect(db, test_run, audit_run) if audit_run else None
     return snapshot, baseline, reported, allowed, defect
 
@@ -160,6 +154,7 @@ def reserve_pilot_repair(
     audit_run: PilotReviewRun | None = None,
 ) -> PilotRepairReview:
     """在咨询总控前唯一登记一次，调用结果未知时保留登记。"""
+    from .pilot_codex import is_codex_candidate
     from .pilot_test_checks import require_pilot_check_manifest
 
     require_pilot_host()
@@ -180,11 +175,13 @@ def reserve_pilot_repair(
     developer.require_pilot_write_access(get_development_settings())
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
+        if is_codex_candidate(db, test_run.task_id):
+            raise TaskConflictError("Codex 验收候选须由原宿主处理，不能认领工作台返修")
         snapshot, baseline, reported, allowed, defect = _read_repair_candidate(
             db, test_run, audit_run
         )
         if defect is not None:
-            diagnosis = f"{defect.path} | {defect.summary}"
+            diagnosis = defect.diagnosis
         assert diagnosis is not None  # 独测诊断或审查证据已核实。
         _create_repairs(db)
         if (
@@ -257,7 +254,9 @@ def record_pilot_repair_decision(review: PilotRepairReview, decision: PilotDecis
         raise ValueError("总控返修决定或所属任务不符")
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
-        _read_repair_candidate(db, review.test_run, review.audit_run)
+        *_, defect = _read_repair_candidate(db, review.test_run, review.audit_run)
+        if defect is not None and defect.diagnosis != review.diagnosis:
+            raise TaskConflictError("只读审查缺陷与本轮总控复核材料不一致")
         if not _has_repairs(db):
             raise TaskConflictError("找不到本次独测的返修登记")
         updated = db.execute(
@@ -296,7 +295,7 @@ def claim_pilot_repair(
         )
     ):
         raise ValueError("须提供原测试调用及同号总控返修决定")
-    developer.require_pilot_write_access(get_development_settings())
+    developer.verify_pilot_launch_settings(test_run.task_id, direct=False)
     run = developer.PilotDeveloperRun(task_id=test_run.task_id, call_id=uuid4().hex)
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -305,7 +304,7 @@ def claim_pilot_repair(
         _create_repairs(db)
         record = db.execute(
             "SELECT reviewed_tree, baseline_commit, allowed_paths, reported_paths, "
-            "decision_digest, audit_call_id FROM pilot_repair_runs "
+            "decision_digest, audit_call_id, round_number, review_digest FROM pilot_repair_runs "
             "WHERE task_id=? AND test_call_id=? AND state='approved'",
             (test_run.task_id, test_run.call_id),
         ).fetchone()
@@ -322,11 +321,21 @@ def claim_pilot_repair(
         )
         if record[5] is not None and audit is None:
             raise TaskConflictError("无法核实原审查缺陷的返修依据")
-        _, baseline, reported, allowed, _ = _read_repair_candidate(
+        _, baseline, reported, allowed, defect = _read_repair_candidate(
             db,
             test_run,
             audit.run if audit else None,
         )
+        if defect is not None:
+            expected = PilotRepairReview(
+                test_run=test_run,
+                round_number=record[6],
+                failed_check_ids=(),
+                diagnosis=defect.diagnosis,
+                audit_run=audit.run if audit else None,
+            )
+            if developer._digest(expected) != record[7]:
+                raise TaskConflictError("恢复时的审查缺陷与总控已核实的缺陷不一致")
         if record[1:4] != (baseline, allowed, reported) or (
             decision is not None and record[4] != developer._digest(decision)
         ):
@@ -420,6 +429,10 @@ def require_pilot_repair_checks(
 
 def is_last_pilot_repair(db: sqlite3.Connection, run: developer.PilotDeveloperRun) -> bool:
     """区分最后一轮已认领返修与首次交付。"""
+    from .pilot_codex import count_codex_repairs, is_codex_candidate
+
+    if is_codex_candidate(db, run.task_id):
+        return count_codex_repairs(db, run.task_id, run.call_id) >= MAX_REPAIR_ROUNDS
     return (
         _has_repairs(db)
         and db.execute(

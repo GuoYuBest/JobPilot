@@ -4,7 +4,10 @@ import hashlib
 import os
 import re
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from subprocess import TimeoutExpired
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -19,9 +22,16 @@ from workbench.logger.llm_log import PILOT_REQUEST_ID, log_pilot_stage
 from workbench.monitor.backend.json_body import parse_unique_json
 from workbench.tools.tool_scope import ToolError, normalize_path
 
+from .agent_settings import (
+    RoleSettings,
+    TaskAgentSettings,
+    get_task_agent_settings,
+    verify_agent_settings,
+)
 from .confirm_delivery import _check_commit, _git_commit
 from .intent.output_schema import parse_role_output
 from .intent.task_state import WorkspaceBusyError
+from .pilot_acceptance import _criteria, save_acceptance
 from .pilot_submissions import (
     _has_submissions,
     get_pilot_owner,
@@ -84,6 +94,87 @@ def require_pilot_write_access(settings: DevelopmentSettings) -> None:
         raise PermissionError("工作台开发调用未启用")
     if not settings.allow_writes:
         raise PermissionError("工作台开发写入权限未启用")
+
+
+@contextmanager
+def launch_check(
+    task_id: str, reason: Literal["paths", "permission", "settings", "workspace", "baseline"]
+) -> Iterator[None]:
+    """只向原宿主的同号任务记录固定原因，日志不可用时仍抛出原检查异常。"""
+    try:
+        yield
+    except (OSError, ValueError, TaskConflictError, WorkspaceBusyError, TimeoutExpired) as error:
+        try:
+            with read_task_store() as db:
+                is_owned = db is not None and has_recorded_submission(
+                    db, task_id, get_pilot_owner()
+                )
+            if is_owned:
+                configure_llm_logging(get_development_settings().logging)
+                log_pilot_stage(f"pilot.launch.{reason}.blocked", request_id=task_id)
+        except (RuntimeError, OSError, ValueError, sqlite3.Error):
+            error.add_note("开工受阻事件未确认写入")
+        raise
+
+
+def verify_pilot_launch_settings(task_id: str, *, direct: bool) -> None:
+    """锁外核实接下来实际使用的角色。旧任务和默认档位沿用原路径。"""
+    with launch_check(task_id, "permission"):
+        require_pilot_write_access(get_development_settings())
+    with launch_check(task_id, "settings"):
+        snapshot = get_task_agent_settings(task_id)
+        if snapshot is None:
+            return
+        roles = {"pilot_tester", "pilot_reviewer"}
+        if not direct:
+            roles.add("pilot_developer")
+        verify_agent_settings(
+            TaskAgentSettings(
+                revision=snapshot.revision,
+                roles={
+                    role: settings if role in roles else RoleSettings()
+                    for role, settings in snapshot.roles.items()
+                },
+            )
+        )
+
+
+def _require_free_workspace(db: sqlite3.Connection, task_id: str) -> None:
+    with launch_check(task_id, "workspace"):
+        if (
+            db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_writers'"
+            ).fetchone()
+            and db.execute(
+                "SELECT 1 FROM workspace_writers WHERE scope=?", (workspace_scope(_ROOT),)
+            ).fetchone()
+        ):
+            raise WorkspaceBusyError("工作区有尚未核实的执行占用")
+
+
+def preflight_pilot_development(*, handoff: PilotDevelopmentHandoff, direct: bool = False) -> None:
+    """规划复核前只读检查开工条件。"""
+    require_pilot_host()
+    if not isinstance(handoff, PilotDevelopmentHandoff) or not isinstance(direct, bool):
+        raise ValueError("须提供本轮开工交接依据和开发方式")
+    handoff = PilotDevelopmentHandoff.model_validate(handoff)
+    task_id = handoff.task_id
+    owner = get_pilot_owner()
+    with read_task_store() as db:
+        if db is None or not has_recorded_submission(db, task_id, owner):
+            raise PermissionError("无法核实原工作台提交或宿主")
+        with launch_check(task_id, "workspace"):
+            if (
+                _has_runs(db)
+                and db.execute(
+                    "SELECT 1 FROM pilot_developer_runs WHERE task_id=? AND state!='approved'",
+                    (task_id,),
+                ).fetchone()
+            ):
+                raise TaskConflictError("任务已接手，请核实原调用")
+        _require_free_workspace(db, task_id)
+    _verify_handoff_paths(handoff)
+    verify_pilot_launch_settings(task_id, direct=direct)
 
 
 def _has_runs(db: sqlite3.Connection) -> bool:
@@ -154,16 +245,23 @@ def save_pilot_developer_review(
 def reserve_direct_route(
     decision: PilotDecision,
     *,
-    starts: bool,
+    status: Literal["started", "completed", "blocked", "failed", "interrupted"],
     manager: PilotManagerReport | None = None,
     handoff: PilotDevelopmentHandoff | None = None,
 ) -> None:
     """延续原直连状态记录，避免在已认领原生开发的任务上混写阶段。"""
     task_id = decision.task_id
-    if not starts:
+    has_session = "CODEX_THREAD_ID" in os.environ
+    if status != "started":
+        from .pilot_codex import is_codex_candidate
+
         with read_task_store() as read:
             if read is None:
+                if has_session:
+                    raise TaskConflictError("无法核实原 Codex 开工及复核")
                 return
+            if is_codex_candidate(read, task_id):
+                raise TaskConflictError("已送验的 Codex 候选须按原验收流程签收")
             row = (
                 read.execute(
                     "SELECT state, decision_digest FROM pilot_developer_runs WHERE task_id=?",
@@ -173,7 +271,7 @@ def reserve_direct_route(
                 else None
             )
             if row is None:
-                if (
+                if has_session or (
                     _has_submissions(read)
                     and read.execute(
                         "SELECT 1 FROM pilot_submissions WHERE task_id=?", (task_id,)
@@ -183,29 +281,33 @@ def reserve_direct_route(
                 return
             if row[0] != "direct" or (row[1] is not None and row[1] != _digest(decision)):
                 raise TaskConflictError("无法核实原 Codex 开工及复核")
-            return
-    if "CODEX_THREAD_ID" not in os.environ:
+        # 与首次送验竞争时只允许一个入口从 direct 推进。
+        with lock_task_store() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if status == "completed" and _criteria(db, task_id)[0]:
+                raise TaskConflictError("已登记验收要求的 Codex 任务须先送验，按同一候选签收")
+            if not db.execute(
+                "UPDATE pilot_developer_runs SET state=? WHERE task_id=? AND state='direct' "
+                "AND call_id IS NULL AND decision_digest IS ?",
+                (status, task_id, row[1]),
+            ).rowcount:
+                raise TaskConflictError("直连任务已结束或送验")
+        return
+    if not has_session:
         # 旧宿主的事件兼容不登记认领或写入凭据。
         return
-    require_pilot_write_access(get_development_settings())
     handoff = _verify_handoff(decision, manager, handoff)
     assert manager is not None
     owner = get_pilot_owner()
+    verify_pilot_launch_settings(task_id, direct=True)
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         if not has_recorded_submission(db, task_id, owner) or not _has_runs(db):
             raise TaskConflictError("无法核实本轮 Pilot 提交与规划复核")
+        with launch_check(task_id, "permission"):
+            require_pilot_write_access(get_development_settings())
         _verify_handoff_paths(handoff)
-        has_writers = db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_writers'"
-        ).fetchone()
-        if (
-            has_writers
-            and db.execute(
-                "SELECT 1 FROM workspace_writers WHERE scope=?", (workspace_scope(_ROOT),)
-            ).fetchone()
-        ):
-            raise WorkspaceBusyError("工作区有尚未核实的执行占用")
+        _require_free_workspace(db, task_id)
         updated = db.execute(
             "UPDATE pilot_developer_runs SET state='direct', allowed_paths=?, baseline_commit=? "
             "WHERE task_id=? AND state='approved' AND decision_digest=? AND manager_digest=?",
@@ -219,6 +321,7 @@ def reserve_direct_route(
         )
         if updated.rowcount != 1:
             raise TaskConflictError("Codex 接手缺少已核实的复核，或任务已接手")
+        save_acceptance(db, handoff.task_id, handoff.acceptance)
 
 
 def _checked_paths(paths: tuple[str, ...]) -> frozenset[str]:
@@ -299,9 +402,11 @@ def _verify_handoff_references(entry_paths: tuple[str, ...], caller_paths: tuple
 
 
 def _verify_handoff_paths(handoff: PilotDevelopmentHandoff) -> None:
-    _verify_handoff_head(handoff.baseline_commit)
-    _checked_launch_paths(handoff.allowed_paths)
-    _verify_handoff_references(handoff.entry_paths, handoff.caller_paths)
+    with launch_check(handoff.task_id, "baseline"):
+        _verify_handoff_head(handoff.baseline_commit)
+    with launch_check(handoff.task_id, "paths"):
+        _checked_launch_paths(handoff.allowed_paths)
+        _verify_handoff_references(handoff.entry_paths, handoff.caller_paths)
 
 
 def _record_handoff_references(
@@ -371,31 +476,35 @@ def claim_pilot_developer(
 
     require_pilot_host()
     if (
-        authorized is not True
-        or role_available is not True
-        or not isinstance(decision, PilotDecision)
+        not isinstance(decision, PilotDecision)
         or decision.action != "finish"
         or not PILOT_REQUEST_ID.fullmatch(decision.task_id)
     ):
         raise ValueError("须核实本轮规划复核、授权和原生开发角色")
-    if not _checked_paths(allowed_paths):
-        raise ValueError("开发范围不得为空")
+    with launch_check(decision.task_id, "permission" if authorized is not True else "settings"):
+        if authorized is not True or role_available is not True:
+            raise ValueError("须核实本轮规划复核、授权和原生开发角色")
+    with launch_check(decision.task_id, "paths"):
+        if not _checked_paths(allowed_paths):
+            raise ValueError("开发范围不得为空")
     manager = parse_pilot_developer_plan(manager_report)
     if manager.task_id != decision.task_id or manager.status != "ready":
         raise ValueError("须提供本轮复核使用的项目经理规划回执")
     owner = get_pilot_owner()
-    settings = get_development_settings()
-    require_pilot_write_access(settings)
     handoff = _verify_handoff(decision, manager, handoff)
-    if allowed_paths != handoff.allowed_paths:
-        raise PermissionError("开发认领的文件与宿主核准范围不符")
-    configure_llm_logging(settings.logging)
+    with launch_check(decision.task_id, "paths"):
+        if allowed_paths != handoff.allowed_paths:
+            raise PermissionError("开发认领的文件与宿主核准范围不符")
+    verify_pilot_launch_settings(decision.task_id, direct=False)
+    configure_llm_logging(get_development_settings().logging)
     run = PilotDeveloperRun(task_id=decision.task_id, call_id=uuid4().hex)
     scope = workspace_scope(_ROOT)
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         if not has_recorded_submission(db, run.task_id, owner) or not _has_runs(db):
             raise PermissionError("无法核实本轮工作台复核和任务归属")
+        with launch_check(run.task_id, "permission"):
+            require_pilot_write_access(get_development_settings())
         _verify_handoff_paths(handoff)
         updated = db.execute(
             "UPDATE pilot_developer_runs SET state='claimed', call_id=?, allowed_paths=?, "
@@ -412,8 +521,10 @@ def claim_pilot_developer(
         )
         if updated.rowcount != 1:
             raise TaskConflictError("开发 Agent 缺少已核实的复核，或任务已接手")
+        save_acceptance(db, handoff.task_id, handoff.acceptance)
         _record_handoff_references(db, run, handoff)
-        reserve_workspace_writer(db, scope, run.task_id)
+        with launch_check(run.task_id, "workspace"):
+            reserve_workspace_writer(db, scope, run.task_id)
         require_pilot_tester(db, run)
     log_pilot_stage("pilot.developer.claimed", request_id=run.task_id)
     return run
@@ -454,15 +565,24 @@ def _require_developer_stage(
     writer = db.execute(
         "SELECT request_id FROM workspace_writers WHERE scope=?", (scope,)
     ).fetchone()
-    if writer != (run.task_id,):
-        raise TaskConflictError("无法核实开发 Agent 的工作区占用")
+    with launch_check(run.task_id, "workspace") if states == ("claimed",) else nullcontext():
+        if writer != (run.task_id,):
+            raise TaskConflictError("无法核实开发 Agent 的工作区占用")
     return row
 
 
 def _verify_launch_paths(
     db: sqlite3.Connection, run: PilotDeveloperRun, paths_json: str, baseline_commit: str
 ) -> frozenset[str]:
-    _verify_handoff_head(baseline_commit)
+    with launch_check(run.task_id, "baseline"):
+        _verify_handoff_head(baseline_commit)
+    with launch_check(run.task_id, "paths"):
+        return _read_launch_paths(db, run, paths_json)
+
+
+def _read_launch_paths(
+    db: sqlite3.Connection, run: PilotDeveloperRun, paths_json: str
+) -> frozenset[str]:
     paths = _checked_launch_paths(_PATHS.validate_json(paths_json, strict=True))
     if not paths:
         raise TaskConflictError("无法核实开发 Agent 的核准路径")
@@ -485,9 +605,12 @@ def _verify_launch_paths(
 def verify_pilot_developer_launch(*, run: PilotDeveloperRun, authorized: bool) -> tuple[str, ...]:
     """原宿主在实际启动前复核已有认领，返回可交给该角色的核准文件。"""
     require_pilot_host()
-    if authorized is not True or not isinstance(run, PilotDeveloperRun):
+    if not isinstance(run, PilotDeveloperRun):
         raise PermissionError("须核实本轮开发 Agent 的启动授权及原调用")
-    require_pilot_write_access(get_development_settings())
+    with launch_check(run.task_id, "permission"):
+        if authorized is not True:
+            raise PermissionError("须核实本轮开发 Agent 的启动授权及原调用")
+    verify_pilot_launch_settings(run.task_id, direct=False)
     owner = get_pilot_owner()
     scope = workspace_scope(_ROOT)
     with read_task_store() as db:
@@ -533,7 +656,9 @@ def record_pilot_developer_stage(
     if status == "started":
         from .pilot_native_run import require_verified_native_launch
 
-        require_verified_native_launch(run.task_id, "developer", run.call_id)
+        with launch_check(run.task_id, "settings"):
+            require_verified_native_launch(run.task_id, "developer", run.call_id)
+        verify_pilot_launch_settings(run.task_id, direct=False)
     if status != "started" and execution_stopped is not True:
         raise ValueError("须先核实开发 Agent 及其写入操作已结束")
     if report is None and status in ("ready", "blocked"):
@@ -556,10 +681,12 @@ def record_pilot_developer_stage(
     scope = workspace_scope(_ROOT)
     settings = get_development_settings()
     configure_llm_logging(settings.logging)
+    event = f"pilot.developer.{status}"
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         if status == "started":
-            require_pilot_write_access(get_development_settings())
+            with launch_check(run.task_id, "permission"):
+                require_pilot_write_access(get_development_settings())
         stage, paths_json, baseline, reported_paths = _require_developer_stage(
             db, run, owner, scope, _TRANSITIONS[status]
         )
@@ -586,8 +713,13 @@ def record_pilot_developer_stage(
                 raise ValueError("交付提交范围与已签收的开发回执不符")
         if status not in ("started", "ready"):
             verify_tester_before_developer_transition(db, run, commit_id)
-        if status == "completed":
-            verify_review_before_delivery(db, run)
+        if status in ("completed", "failed"):
+            from .pilot_codex import is_codex_candidate
+
+            if status == "completed":
+                verify_review_before_delivery(db, run)
+            if is_codex_candidate(db, run.task_id):
+                event = f"pilot.codex.{status}"
         db.execute(
             "UPDATE pilot_developer_runs SET state=?, commit_id=?, "
             "reported_paths=coalesce(?, reported_paths) WHERE task_id=?",
@@ -602,7 +734,7 @@ def record_pilot_developer_stage(
             db.execute(
                 "DELETE FROM workspace_writers WHERE scope=? AND request_id=?", (scope, run.task_id)
             )
-    log_pilot_stage(f"pilot.developer.{status}", request_id=run.task_id)
+    log_pilot_stage(event, request_id=run.task_id)
 
 
 def stop_pilot_developer_on_release(db: sqlite3.Connection, task_id: str) -> bool:

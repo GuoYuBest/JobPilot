@@ -1,17 +1,21 @@
 """从 Pilot 命令验证同号预检、独测和只读审查。"""
 
 import json
+import subprocess
 import sys
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from dataclasses import asdict, replace
 from io import StringIO
 from pathlib import Path
 from subprocess import TimeoutExpired
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
+import test_pilot_test_retry as retry
 from test_pilot_developer import (
     _PATH,
     _complete,
@@ -23,9 +27,11 @@ from test_pilot_developer import (
 from test_pilot_developer import developer_project as developer_project
 from test_pilot_repair import _REPAIR, _STOP
 
+from backend.config import get_development_settings
 from workbench.agents.pilot_tester import PilotTestResult
 from workbench.tools.check_tools import DEFAULT_PYTHON_CHECK_TIMEOUT_SECONDS
-from workbench.workflow import entry, pilot_workflow
+from workbench.tools.tool_scope import ToolError
+from workbench.workflow import entry, pilot_native_run, pilot_workflow
 from workbench.workflow import pilot_quality_bridge as bridge
 from workbench.workflow import pilot_test_checks as checks
 from workbench.workflow.intent.task_state import UnconfirmedResultError
@@ -44,6 +50,35 @@ from workbench.workflow.task_store import TaskConflictError, lock_task_store
 
 _TARGET = "tests/test_example.py"
 _SCOPE = "核对已获批准的说明文件改动及其验收条件"
+
+
+def test_compact_review_checks_every_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    native = pilot_native_run
+    full = b"diff --git a/a b/a\n@@ -1,3 +1,3 @@\n context\n end\n---old\n+++new\n"
+    short = full.replace(b" context\n", b"").replace(b"1,3", b"2,2")
+    monkeypatch.setattr(native, "_MAX_REVIEW_BYTES", len(short))
+    context: dict[str, Any] = {}
+    read = Mock()
+    monkeypatch.setattr(native, "_git_commit", read)
+
+    def load(original: bytes, reduced: bytes, code: int = 0) -> str | None:
+        context.clear()
+        read.side_effect = [
+            subprocess.CompletedProcess([], 0, original, b""),
+            subprocess.CompletedProcess([], code, reduced, b""),
+        ]
+        return native._complete_review_patch("a" * 40, "b" * 40, context)
+
+    assert load(full, short) == short.decode()
+    command = context["immutable_diff_command"]
+    assert " -U1 " in command and "-U1" in read.call_args.args
+    plan = native._review_segments(command, short.decode())
+    assert plan and " -U1 " in plan.command_template
+    assert "".join(plan.commands.values()) == short.decode()
+    for bad in (full, short.replace(b"old", b"bad"), short.replace(b"a/a", b"a/b"), short[:-7]):
+        assert load(full, bad) is None and not context
+    assert load(full, short, 1) is None and not context
+    assert load(full + b"\xff", short) is None and not context
 
 
 @pytest.fixture
@@ -69,9 +104,13 @@ def _request(run: PilotDeveloperRun, **updates: object) -> StringIO:
     )
 
 
-def _call(run: PilotDeveloperRun, **updates: object) -> dict[str, Any]:
+def _call(
+    run: PilotDeveloperRun, *, use_langgraph: bool = False, **updates: object
+) -> dict[str, Any]:
     stdout = StringIO()
-    bridge.serve_pilot_quality(_request(run, **updates), stdout, pilot_workflow=True)
+    bridge.serve_pilot_quality(
+        _request(run, **updates), stdout, pilot_workflow=True, use_langgraph=use_langgraph
+    )
     result: dict[str, Any] = json.loads(stdout.getvalue())
     assert result["event"] == "finished"
     return result
@@ -166,10 +205,15 @@ def _fake_tester(
     exercise_mailbox: bool = True,
     drift: bool = False,
     prior_review: PilotReviewRun | None = None,
+    fails: bool = False,
 ) -> Mock:
+    outcome = "failed" if fails else "passed"
+
     def fixed_check(project_root: Path, targets: list[str]) -> str:
         assert project_root == root
         assert targets == [_TARGET]
+        if fails:
+            raise ToolError("check_failed", "1 failed", 1)
         return f"{_TARGET}: 1 passed"
 
     def native(
@@ -191,10 +235,12 @@ def _fake_tester(
             output = StringIO()
             with redirect_stdout(output):
                 assert checks.main((mailbox.name, "fixed")) == 0
-            assert output.getvalue() == "passed\n"
+            assert output.getvalue() == f"{outcome}\n"
         if drift:
             (root / _PATH).write_text("changed after the fixed check", encoding="utf-8")
-        return _test_report(run, results=[{"check_id": "fixed", "outcome": "passed"}])
+        return _test_report(
+            run, status=outcome, results=[{"check_id": "fixed", "outcome": outcome}]
+        )
 
     monkeypatch.setitem(checks._PYTHON, "pytest", fixed_check)
     runner = Mock(side_effect=native)
@@ -202,17 +248,75 @@ def _fake_tester(
     return runner
 
 
+@pytest.mark.parametrize(
+    ("phase", "reason"),
+    [
+        ("initial", "environment"),
+        ("initial", "disabled"),
+        ("retry", "disabled"),
+        ("initial", "timeout"),
+        ("initial", "stream"),
+        ("retry", "timeout"),
+        ("retry", "stream"),
+        ("retry", "evidence"),
+        ("retry", "tool"),
+    ],
+)
 def test_pilot_cli_blocks_before_claim_when_preflight_cannot_start(
+    developer_project: Path,
     ready: PilotDeveloperRun,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
+    phase: str,
+    reason: str,
 ) -> None:
-    preflight, tester, reviewer = Mock(return_value=False), Mock(), Mock()
+    options: dict[str, object] = {}
+    if phase == "retry":
+        passed = replace(retry._CHECKS[0], before_tester_claim=True)
+        blocked = entry.claim_pilot_tester(
+            developer_run=ready,
+            check_ids=(passed.check_id, retry._TIMEOUT.check_id),
+            authorized=True,
+            role_available=True,
+            checks=(passed, retry._CHECKS[-1]),
+        )
+        entry.record_pilot_tester_stage(run=blocked, status="started")
+        retry._record(blocked, (retry._PASSED[0], retry._TIMEOUT))
+        options.update(
+            checks=[asdict(passed), asdict(retry._RETRY_CHECKS[-1])],
+            test_retry={
+                "blocked_call_id": blocked.call_id,
+                "execution_stopped": True,
+                "recovery_verified": True,
+            },
+        )
+    before = entry.find_pilot_tester_run(task_id=ready.task_id)
+    tester, reviewer = Mock(), Mock()
+    probe = Mock(return_value=subprocess.CompletedProcess([], 0, b"unexpected"))
+    probe.side_effect = {
+        "timeout": TimeoutExpired("fixture", 20),
+        "stream": BrokenPipeError(),
+        "tool": FileNotFoundError(),
+    }.get(reason)
+    preflight = Mock(wraps=pilot_native_run.probe_pilot_tester)
+    if reason == "environment":
+        preflight.return_value = False
+    if reason == "disabled":
+        settings = get_development_settings().model_copy(update={"enabled": False})
+        monkeypatch.setattr("backend.config._development", settings)
     monkeypatch.setattr(pilot_workflow, "preflight_pilot_tester", preflight)
+    monkeypatch.setattr(pilot_native_run, "_ROOT", developer_project)
+    monkeypatch.setattr(pilot_native_run, "resolve_codex_cli", lambda _: "fake-codex")
+    monkeypatch.setattr(pilot_native_run, "build_child_environment", lambda: {})
+    process = SimpleNamespace(**vars(subprocess))
+    process.run = probe
+    monkeypatch.setattr(pilot_native_run, "subprocess", process)
+    early = Mock()
+    monkeypatch.setattr("workbench.workflow.pilot_quality._execute_check", early)
     monkeypatch.setattr(bridge, "run_pilot_native_role", tester)
     monkeypatch.setattr(pilot_workflow, "run_pilot_native_role", reviewer)
-    monkeypatch.setattr(sys, "stdin", _request(ready))
+    monkeypatch.setattr(sys, "stdin", _request(ready, **options))
 
     assert bridge.main(["--pilot-workflow"]) == 0
     assert json.loads(capsys.readouterr().out) == {
@@ -222,16 +326,30 @@ def test_pilot_cli_blocks_before_claim_when_preflight_cannot_start(
         "test_run": None,
         "review": None,
     }
-    assert entry.find_pilot_tester_run(task_id=ready.task_id) is None
+    if reason == "disabled":
+        # 验收映射缺失早于探针，也必须能记录受阻，不能消耗续测。
+        bad = json.loads(_request(ready, **options).getvalue())["checks"]
+        bad[0]["acceptance"] = ["不属于本次规划"]
+        rejected = _call(ready, test_retry=options.get("test_retry"), checks=bad)
+        assert rejected["status"] == "preflight_blocked"
+    assert entry.find_pilot_tester_run(task_id=ready.task_id) == before
     assert find_pilot_review(ready.task_id) is None
     preflight.assert_called_once_with()
+    assert probe.call_count == int(reason not in ("disabled", "environment"))
+    early.assert_not_called()
     tester.assert_not_called()
     reviewer.assert_not_called()
     events = [json.loads(line) for line in (tmp_path / "llm.jsonl").read_text("utf-8").splitlines()]
-    assert events[-1]["event"] == "pilot.workflow.preflight.blocked"
+    if reason == "disabled":
+        assert events.pop()["event"] == f"pilot.preflight.{phase}.coverage.blocked"
+        reason = "environment"
+    assert events[-1]["event"] == f"pilot.preflight.{phase}.{reason}.blocked"
     assert events[-1]["level"] == "WARNING"
     assert events[-1]["request_id"] == ready.task_id
-    assert not any(event["event"] == "pilot.tester.claimed" for event in events)
+    assert not any(event["event"] == "pilot.tester.retry_claimed" for event in events)
+    assert sum(event["event"] == "pilot.tester.claimed" for event in events) == int(
+        phase == "retry"
+    )
 
 
 @pytest.mark.parametrize("updates", [{"authorized": False}, {"review_scope": "  "}])
@@ -560,6 +678,7 @@ def test_pilot_does_not_review_unverified_or_changed_candidate(
         ("foreign_path", "review_defects", (1, 1, 0, 0)),
     ],
 )
+@pytest.mark.parametrize("use_langgraph", [False, True])
 def test_pilot_workflow_repairs_review_defect_via_single_line_cli(
     developer_project: Path,
     ready: PilotDeveloperRun,
@@ -568,6 +687,7 @@ def test_pilot_workflow_repairs_review_defect_via_single_line_cli(
     scenario: str,
     expected_status: str,
     expected_calls: tuple[int, int, int, int],
+    use_langgraph: bool,
 ) -> None:
     tester_runs: list[PilotTesterRun] = []
     reviewer_runs: list[PilotReviewRun] = []
@@ -679,12 +799,25 @@ def test_pilot_workflow_repairs_review_defect_via_single_line_cli(
             raise UnconfirmedResultError("模拟已签收但返回中断")
 
         monkeypatch.setattr(entry, "review_pilot_audit_defect", lose_decision_response)
-        assert _call(ready)["status"] == "unknown"
+        assert _call(ready, use_langgraph=use_langgraph)["status"] == "unknown"
         assert not repair_runs
+        approved = entry.read_pilot_state(ready)
+        assert approved.phase == "repair" and approved.reason == "repair_approved"
+        assert approved.recovery == "claim_approved_repair" and approved.repair_round == 1
 
-    result = _call(ready)
+    result = _call(ready, use_langgraph=use_langgraph)
     assert result["status"] == expected_status
-    assert _call(ready) == result
+    assert _call(ready, use_langgraph=use_langgraph) == result
+    if scenario in ("stop", "pilot_unknown"):
+        decision = entry.read_pilot_state(ready)
+        assert decision.phase == "repair" and decision.repair_round == 1
+        if scenario == "stop":
+            assert decision.reason == "repair_stopped" and decision.recovery is None
+        else:
+            assert (
+                decision.reason == "decision_pending"
+                and decision.recovery == "verify_original_call"
+            )
     assert (
         len(tester_runs),
         len(reviewer_runs),

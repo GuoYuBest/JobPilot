@@ -1,4 +1,4 @@
-import { pilotProgress, type PilotProgress } from './pilot-progress.ts'
+import { isCodexRepair, pilotProgress, type PilotProgress } from './pilot-progress.ts'
 
 export type LogEvent = {
   timestamp: string
@@ -343,6 +343,7 @@ function addPilotMetrics(trace: Trace) {
   const expected = new Map<NativeSlot, { stage: NativeStage; round: number }>()
   const measurements = new Map<NativeSlot, LogEvent | undefined>()
   const accepted = new Set(trace.pilot?.events)
+  const hasCodexStage = trace.pilot?.stages.some(item => item.key === 'codex')
   let round = 0
   let uncertainClaim = false
   let invalidMeasurement = false
@@ -350,6 +351,12 @@ function addPilotMetrics(trace: Trace) {
     'tool_count', 'failed_tool_count', 'native_complete'] as const
   const expect = (stage: NativeStage) => expected.set(`${round}:${stage}`, { stage, round })
   for (const row of trace.events) {
+    if (isCodexRepair(row.event) && accepted.has(row)) {
+      // Codex 返修只切换轮次，不产生原生开发计量。
+      round++
+      uncertainClaim = false
+      continue
+    }
     const claim = /^pilot\.repair\.([123])\.claimed$/.exec(row.event)
     if (claim) {
       // 只有流程投影已经接受的认领证据才能把后续同名阶段归入新轮次。
@@ -367,14 +374,14 @@ function addPilotMetrics(trace: Trace) {
     if ((!round && !uncertainClaim) || accepted.has(row)) {
       if (!round && (row.event === 'pilot.plan.dispatched' || row.event.startsWith('pilot.manager.')))
         expect('manager')
-      if (row.event.startsWith('pilot.developer.')) expect('developer')
+      if (!hasCodexStage && row.event.startsWith('pilot.developer.')) expect('developer')
       if (row.event.startsWith('pilot.tester.')) expect('tester')
     }
     const stage = nativeStage(row.event)
     if (!stage) continue
     const measuredRound = row.native_round === undefined ? 0 : row.native_round
     const slot: NativeSlot = `${round}:${stage}`
-    if (uncertainClaim || measuredRound !== round || (round && (stage === 'manager' || !expected.has(slot)))) {
+    if (round > 3 || uncertainClaim || measuredRound !== round || (round && (stage === 'manager' || !expected.has(slot)))) {
       invalidMeasurement = true
       continue
     }

@@ -221,6 +221,118 @@ test('真实独测节点展示原请求回传、右栏详情及阶段日志', as
   assert.match(edges.textContent, /测试 Agent → 总控 Agent.*独测已通过，待只读审查/)
 })
 
+test('逐项进度和异常不产生结果连线，恢复后清除旧提示并保留同号记录', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now })
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  const { page, pushEvents } = await mountMonitor(t, id)
+  const caption = () => page.one('figcaption').textContent
+  const detail = () => page.all('div').find(item => item.attributes.get('class') === 'pilot-role-details')!.textContent
+  const logs = () => page.all('section').find(item => item.attributes.get('id') === 'events')!.one('table').textContent
+  const passed = event('pilot.tester.check.passed', { message: '模拟原始输出' })
+  await pushEvents([start, dispatched, ready, reviewed, accepted, event('pilot.codex.ready'), testerClaimed,
+    testerStarted, passed, event('pilot.tester.check.unverified')])
+  assert.match(caption(), /已记录 2 项.*通过 1.*未核实 1.*整轮待签收/)
+  assert.match(detail(), /逐项检查.*已记录 2 项/)
+  await pushEvents([event('pilot.tester.storage.unconfirmed', { message: '模拟错误正文' }),
+    event('pilot.tester.communication.unconfirmed')], true)
+  assert.match(caption(), /签收未确认.*读写.*通信.*原宿主.*退出.*授权/)
+  assert.match(detail(), /当前阻碍.*读写.*恢复条件.*原编号.*最多一次/)
+  assert.doesNotMatch(page.one('figure').textContent, /正在独立测试|独测结果回传|独测已通过/)
+  assert.doesNotMatch(caption() + detail() + logs(), /模拟原始输出|模拟错误正文/)
+  await pushEvents([event('pilot.tester.recovery_claimed'), testerPassed], true)
+  assert.match(detail(), /恢复续测已认领.*原任务接手未确认/)
+  assert.doesNotMatch(caption() + detail(), /通信|读写|已记录 2 项|独测已通过/)
+  assert.match(logs(), /pilot\.tester\.storage\.unconfirmed/)
+  await pushEvents([testerStarted, passed, testerPassed], true)
+  assert.match(caption(), /独测已通过.*已记录 1 项.*通过 1.*未核实 0/)
+  assert.doesNotMatch(detail(), /整轮待签收|恢复条件/)
+  assert.match(page.one('figure').textContent, /独测结果回传/)
+})
+
+test('原请求在开工、首次独测和续测预检受阻时展示恢复条件，认领后清除提示', async t => {
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  const { page, pushEvents } = await mountMonitor(t, id)
+  const caption = () => page.one('figcaption').textContent
+  const detail = () => page.all('div').find(item => item.attributes.get('class') === 'pilot-role-details')!.textContent
+  const testing = () => page.all('button').find(item => item.attributes.get('aria-label')?.startsWith('测试 Agent ·'))
+  await pushEvents([start, dispatched, event('pilot.launch.paths.blocked')])
+  assert.match(caption(), /开工受阻.*路径.*批准范围/)
+  assert.match(detail(), /恢复条件.*批准范围/)
+  assert.doesNotMatch(page.one('figure').textContent, /交接给|候选交接/)
+
+  await pushEvents([ready, reviewed, accepted, event('pilot.codex.ready'), event('pilot.preflight.initial.timeout.blocked')], true)
+  assert.match(caption(), /首次独测预检受阻.*超时.*首次独测尚未认领.*时限/)
+  assert.match(page.one('aside').textContent, /首次独测预检受阻/)
+  assert.doesNotMatch(caption(), /开工受阻/)
+  assert.equal(testing(), undefined)
+  await pushEvents([testerClaimed, testerStarted, event('pilot.tester.timeout.blocked')], true)
+  assert.match(caption(), /独立测试受阻.*超时.*提高.*时限/)
+  assert.doesNotMatch(caption(), /预检/)
+  await pushEvents([event('pilot.preflight.retry.stream.blocked')], true)
+  assert.match(caption(), /续测预检受阻.*断流.*续测尚未认领.*回执/)
+  assert.match(testing()!.textContent, /独立测试受阻/)
+  await pushEvents([event('pilot.tester.retry_claimed')], true)
+  assert.doesNotMatch(caption(), /预检|断流/)
+  assert.match(detail(), /同候选续测已认领.*原任务接手未确认/)
+  assert.doesNotMatch(page.one('figure').textContent, /独测结果回传/)
+  await pushEvents([testerStarted, testerPassed, event('pilot.audit.claimed'), event('pilot.audit.started'),
+    event('pilot.audit.defects')], true)
+  assert.match(detail(), /独测已通过.*只读审查发现缺陷/)
+  assert.doesNotMatch(detail(), /待只读审查/)
+  await pushEvents([event('pilot.codex.repair.started')], true)
+  assert.equal(testing(), undefined)
+  assert.match(detail(), /Codex 已接手返修/)
+  assert.doesNotMatch(detail(), /只读审查发现缺陷/)
+  await pushEvents([event('pilot.codex.ready'), testerClaimed, testerStarted, testerPassed,
+    event('pilot.audit.claimed'), event('pilot.audit.started'), event('pilot.audit.passed'), finished], true)
+  assert.match(caption(), /Codex 开发已完成/)
+  assert.match(detail(), /独测已通过.*只读审查已通过/)
+  assert.doesNotMatch(page.one('figure').textContent, /开发 Agent|尚未认领|预检受阻/)
+})
+
+test('直连返修仅计本轮有据的原生测试，拒绝旧轮指标且不生成开发 Agent', () => {
+  const metrics = event('pilot.native.tester.metrics', { native_round: 0, input_tokens: 12 })
+  const candidate = [event('pilot.codex.ready'), testerClaimed, testerStarted]
+  const [trace] = buildTraces([start, dispatched, ready, reviewed, accepted,
+    ...candidate, metrics, event('pilot.tester.failed'), event('pilot.codex.repair.started'),
+    ...candidate, { ...metrics }, { ...metrics, native_round: 1, input_tokens: 9 }, testerPassed], now)
+  assert.equal(trace.inputTokens, 21)
+  assert.equal(trace.pilotMetrics?.partial, true)
+  assert.deepEqual(trace.pilotMetrics?.stages.map(({ stage, round }) => [stage, round]),
+    [['manager', 0], ['tester', 0], ['tester', 1]])
+})
+
+test('人工释放须先结束在途独测', async t => {
+  const direct = [start, dispatched, ready, reviewed, accepted]
+  const submitted = [...direct, event('pilot.codex.ready')]
+  const testing = [...submitted, testerClaimed, testerStarted]
+  const stopped = event('pilot.developer.interrupted')
+  for (const before of [direct, [...submitted, testerClaimed], testing]) {
+    const [ignored] = buildTraces([...before, stopped], now)
+    assert.equal(ignored.pilot?.events.includes(stopped), false)
+  }
+  const released = [...testing, event('pilot.tester.interrupted'), stopped]
+  for (const events of [[...submitted, stopped], released]) {
+    const [trace] = buildTraces([...events, testerClaimed, finished], now)
+    assert.equal(trace.pilot?.current.event, stopped)
+    assert.equal(trace.pilot?.current.key, 'codex')
+    assert.equal(trace.pilot?.state, 'failed')
+    assert.equal(trace.pilotMetrics?.stages.some(item => item.stage === 'developer'), false)
+  }
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  const { page, pushEvents, fire } = await mountMonitor(t, id)
+  const detail = () => page.all('div').find(item => item.attributes.get('class') === 'pilot-role-details')!.textContent
+  await pushEvents([...testing, testerPassed, event('pilot.audit.claimed'), event('pilot.audit.started')])
+  assert.match(detail(), /只读审查/)
+  await pushEvents([stopped], true)
+  assert.doesNotMatch(detail(), /只读审查/)
+  assert.match(page.one('figcaption').textContent, /Codex 送验已中断/)
+  await fire(page.one('button', '中断上报'))
+  const edge = page.all('section').find(item => item.attributes.get('aria-label') === '连线详情')!
+  assert.match(edge.textContent, /Codex 送验已中断/)
+  assert.doesNotMatch(edge.textContent, /开发 Agent/)
+})
+
 test('请求历史按卡片显示有据的统计，详情保留复制、布局复位和日志筛选', async t => {
   const old = 'c'.repeat(32)
   const summaries = { [id]: '检查请求统计', [other]: '部分日志', [old]: '旧任务' }

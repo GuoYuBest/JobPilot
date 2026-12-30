@@ -1,6 +1,6 @@
 import { Activity, Bot, ClipboardCheck, Terminal } from 'lucide-react'
 import { clockTime, roleName } from './labels'
-import { pilotRoundEvents } from './pilot-progress'
+import { pilotRoundEvents, pilotTesterEvents } from './pilot-progress'
 import type { PilotProgress } from './pilot-progress'
 import './pilot-role-details.css'
 
@@ -28,17 +28,24 @@ function roleEvidence(progress: PilotProgress, stage: StageKey): DetailRow[] {
     return { title, value: entry?.label ?? '未记录', timestamp: entry?.event?.timestamp }
   }
   const roundEvents = pilotRoundEvents(progress)
-  const codexHandoff = roundEvents.find(event => event.event === 'pilot.codex.started')
+  const codexHandoff = roundEvents.find(event => event.event === 'pilot.codex.started' ||
+    event === progress.repairClaim && event.event.startsWith('pilot.codex.'))
   const developerHandoff = roundEvents.find(event => event.event === 'pilot.developer.started')
+  const audit = progress.audit
+  const review = audit ? [{ title: '只读审查', value: audit.label, timestamp: audit.event.timestamp }] : []
   if (stage === 'manager') return [
     status('manager', '规划回执'),
     { title: '需求文档', value: '阶段日志未记录' },
     { title: '任务拆分', value: '阶段日志未记录' },
   ]
   if (stage === 'codex') return [
-    { title: '原聊天接手', value: codexHandoff ? 'Codex 已接手' : '未记录', timestamp: codexHandoff?.timestamp },
+    { title: '原聊天接手', value: progress.repairRound > 3 ? '人工授权返修' :
+      codexHandoff ? (progress.repairClaim ? 'Codex 已接手返修' : 'Codex 已接手') : '未记录',
+      timestamp: codexHandoff?.timestamp },
     status('codex', '交付状态'),
-    { title: '独立测试明细', value: '阶段日志未记录' },
+    progress.stages.some(item => item.key === 'tester') ? status('tester', '独测结果')
+      : { title: '独立测试明细', value: '阶段日志未记录' },
+    ...review,
     { title: '提交版本', value: '阶段日志未记录' },
   ]
   if (stage === 'developer') {
@@ -50,11 +57,12 @@ function roleEvidence(progress: PilotProgress, stage: StageKey): DetailRow[] {
     ]
   }
   if (stage === 'tester') {
-    const handoff = roundEvents.find(event => event.event === 'pilot.tester.started')
+    const handoff = pilotTesterEvents(roundEvents).find(event => event.event === 'pilot.tester.started')
     return [
       { title: '原任务接手', value: handoff ? '测试 Agent 已接手' : '未确认', timestamp: handoff?.timestamp },
       status('tester', '独测结果'),
-      { title: '逐项检查', value: '由原聊天宿主核对' },
+      ...review,
+      { title: '逐项检查', value: progress.checkSummary ?? '由原聊天宿主核对' },
     ]
   }
   const plan = progress.stages.find(item => item.key === 'plan')
@@ -67,10 +75,11 @@ function roleEvidence(progress: PilotProgress, stage: StageKey): DetailRow[] {
   ]
 }
 
-export function PilotRoleDetails({ progress, stage }: {
+export function PilotRoleDetails({ progress, stage: selected }: {
   progress: PilotProgress
   stage: StageKey
 }) {
+  const stage = progress.stages.some(item => item.key === selected) ? selected : progress.current.key
   const { name, topic, icon: Icon, kind } = roleDetails[stage]
   const current = progress.stages.find(item => item.key === stage)
   return (
@@ -81,6 +90,10 @@ export function PilotRoleDetails({ progress, stage }: {
         <span className={`pill ${current?.state ?? 'unknown'}`}>{current?.label ?? '未记录'}</span>
       </div>
       <dl>
+        {progress.recovery && stage === progress.current.key && <>
+          <div><dt>当前阻碍</dt><dd>{progress.label}</dd></div>
+          <div><dt>恢复条件</dt><dd>{progress.recovery}</dd></div>
+        </>}
         {roleEvidence(progress, stage).map(({ title, value, timestamp }) => (
           <div key={title}>
             <dt>{title}</dt>

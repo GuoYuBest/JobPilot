@@ -1,9 +1,11 @@
 """可信桌面宿主交接协议的隔离测试。"""
 
 import json
+import sqlite3
+import subprocess
 import sys
 from collections.abc import Callable
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,10 +14,12 @@ from typing import Any
 import pytest
 from test_pilot_developer import _ready_test_worktree, _test_report
 from test_pilot_developer import developer_project as developer_project
+from test_pilot_native_run import _bind, _start
 
 from workbench.agents.pilot_tester import PilotTestResult
 from workbench.tools.check_tools import DEFAULT_PYTHON_CHECK_TIMEOUT_SECONDS
 from workbench.workflow import entry
+from workbench.workflow import pilot_native_run as native_run
 from workbench.workflow import pilot_quality_bridge as bridge
 from workbench.workflow import pilot_test_checks as checks
 from workbench.workflow.pilot_developer import PilotDeveloperRun
@@ -236,3 +240,166 @@ def test_native_tester_cli_signs_only_host_evidence_and_never_relaunches(
     assert repeated["test_run"] == run.model_dump(mode="json")
     assert repeated["status"] == ("passed_waiting_review" if scenario == "passed" else "unknown")
     assert calls == [run]
+
+
+@pytest.mark.parametrize(
+    ("fault", "category"),
+    [("malformed", "communication"), ("pipe", "communication"), ("activate", "storage")],
+)
+def test_native_tester_preserves_protocol_and_activation_errors(
+    developer_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fault: str,
+    category: str,
+) -> None:
+    (developer_project / ".git/info/exclude").write_text("/output/tests/*\n", encoding="utf-8")
+    developer = _ready_test_worktree(developer_project)
+    request = _INITIAL | {"developer_run": developer.model_dump()}
+    secret = "dummy-sensitive-protocol-data"
+    launches = 0
+
+    def fail_storage(*args: object) -> None:
+        raise sqlite3.OperationalError(secret)
+
+    def exchange(child: object, session: native_run._Session, timeout: float) -> None:
+        nonlocal launches
+        launches += 1
+        bound = _start(session.on_started)
+        _bind(bound)
+        if fault == "pipe":
+            raise BrokenPipeError(secret)
+        if fault == "malformed":
+            bound.receive(secret.encode())
+        assert bound.error is not None
+        raise bound.error
+
+    if fault == "activate":
+        monkeypatch.setattr(checks, "_save_check_result", fail_storage)
+    # 只替换原生进程，保留宿主核验候选使用的 Git。
+    monkeypatch.setattr(native_run, "resolve_codex_cli", lambda _: "fake-codex")
+    monkeypatch.setattr(native_run, "_pilot_mcp_overrides", lambda *args: [])
+    monkeypatch.setattr(native_run, "build_child_environment", dict)
+    monkeypatch.setattr(
+        native_run,
+        "subprocess",
+        SimpleNamespace(
+            PIPE=subprocess.PIPE,
+            DEVNULL=subprocess.DEVNULL,
+            SubprocessError=subprocess.SubprocessError,
+            Popen=lambda *args, **kw: nullcontext(SimpleNamespace(poll=lambda: 0)),
+        ),
+    )
+    monkeypatch.setattr(native_run, "_exchange", exchange)
+    for _ in range(2):
+        output = StringIO()
+        bridge.serve_pilot_quality(_input(request), output, native_tester=True)
+        pending = json.loads(output.getvalue())
+        assert pending["status"] == "unknown" and "test_results" not in pending
+        snapshot = entry.find_pilot_tester_run(task_id=developer.task_id)
+        assert snapshot and snapshot.state == "started" and snapshot.results is None
+        assert pending["test_run"] == snapshot.run.model_dump(mode="json")
+        assert secret not in output.getvalue()
+    log = (tmp_path / "llm.jsonl").read_text("utf-8")
+    captured = capsys.readouterr()
+    assert launches == 1 and secret not in log + captured.out + captured.err
+    failures = [json.loads(line)["event"] for line in log.splitlines() if ".unconfirmed" in line]
+    assert failures == [f"pilot.tester.{category}.unconfirmed"]
+
+
+@pytest.mark.parametrize(
+    ("fault", "event"),
+    [
+        ("disconnect", "communication"),
+        ("storage", "storage"),
+        ("invalid_report", "report"),
+        ("wrong_call", "receipt"),
+        ("lost_exit", "execution"),
+    ],
+)
+def test_recover_after_check_without_publishing_unsigned_results(
+    developer_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fault: str,
+    event: str,
+) -> None:
+    (developer_project / ".git/info/exclude").write_text("/output/tests/*\n", encoding="utf-8")
+    developer = _ready_test_worktree(developer_project)
+    request = _INITIAL | {
+        "developer_run": developer.model_dump(),
+        "checks": [
+            {"check_id": name, "operation": "pytest", "targets": ["tests/test_example.py"]}
+            for name in ("first", "last")
+        ],
+    }
+    calls: list[PilotTesterRun] = []
+    executed: list[str] = []
+    secret = "dummy-sensitive-tool-output"
+
+    def check(root: Path, plan: checks.PilotApprovedCheck) -> PilotTestResult:
+        assert root == developer_project
+        executed.append(plan.check_id)
+        return PilotTestResult(
+            check_id=plan.check_id,
+            outcome="passed",
+            timeout_seconds=DEFAULT_PYTHON_CHECK_TIMEOUT_SECONDS,
+        )
+
+    def native(
+        task_id: str, *, on_started: Callable[[], None], run: PilotTesterRun, **_: object
+    ) -> str:
+        assert task_id == developer.task_id
+        calls.append(run)
+        on_started()
+        (box,) = (developer_project / "output/tests").glob("pilot-sandbox-*")
+        results = []
+        for key in run.check_ids:
+            echo = StringIO()
+            with redirect_stdout(echo):
+                assert checks.main((box.name, key)) == 0
+            assert echo.getvalue() == "passed\n"
+            results.append({"check_id": key, "outcome": "passed"})
+            if len(calls) == 1:
+                if fault == "lost_exit":
+                    raise PilotNativeRunError(secret)
+                if fault == "storage":
+                    raise sqlite3.OperationalError(secret)
+                if fault == "disconnect":
+                    raise BrokenPipeError(secret)
+                if fault == "wrong_call":
+                    return _test_report(run, call_id="e" * 32, results=results)
+                return secret
+        return _test_report(run, results=results)
+
+    monkeypatch.setattr(checks, "_execute_check", check)
+    monkeypatch.setattr(bridge, "run_pilot_native_role", native)
+    monkeypatch.setattr(sys, "stdin", _input(request))
+    assert bridge.main(["--native-tester"]) == (0 if fault == "lost_exit" else 1)
+    captured = capsys.readouterr()
+    log = (tmp_path / "llm.jsonl").read_text("utf-8")
+    assert secret not in captured.out + captured.err + log
+    assert f"pilot.tester.{event}.unconfirmed" in log
+    assert log.count("pilot.tester.check.passed") == 1
+    (old,) = calls
+    snapshot = entry.find_pilot_tester_run(task_id=developer.task_id)
+    assert snapshot and snapshot.state == "started" and snapshot.results is None
+    output = StringIO()
+    bridge.serve_pilot_quality(_input(request), output, native_tester=True)
+    pending = json.loads(output.getvalue())
+    assert pending["status"] == "unknown" and "test_results" not in pending
+    assert [item["check_id"] for item in pending["check_progress"]] == ["first"]
+    assert calls == [old] and executed == ["first"]
+    retry = dict(
+        blocked_call_id=old.call_id,
+        execution_stopped=True,
+        recovery_verified=True,
+        recover_interrupted=True,
+    )
+    output = StringIO()
+    bridge.serve_pilot_quality(_input(request | {"test_retry": retry}), output, native_tester=True)
+    assert json.loads(output.getvalue())["status"] == "passed_waiting_review"
+    assert executed == ["first", "last"]
+    assert len(calls) == 2 and calls[-1].call_id != old.call_id

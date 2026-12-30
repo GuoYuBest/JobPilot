@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tomllib
@@ -24,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from backend.config import get_development_settings
 from workbench.agents.pilot import PilotDecision
-from workbench.agents.pilot_tester import pilot_tester_role_args
+from workbench.agents.pilot_tester import PilotTestReason, pilot_tester_role_args
 from workbench.logger import configure_llm_logging
 from workbench.logger.command_labels import _unwrap_shell
 from workbench.logger.llm_log import PilotNativeStage, log_pilot_native_metrics
@@ -114,6 +115,14 @@ type _Object = dict[str, Any]
 
 class PilotNativeRunError(RuntimeError):
     """协议或结束状态无法核实。原宿主应保留原任务占用并核对现场。"""
+
+
+class PilotNativeProtocolError(PilotNativeRunError):
+    """原生通信中断或协议不完整，不携带原始事件。"""
+
+
+class PilotNativeStorageError(PilotNativeRunError):
+    """启动回调的任务库操作失败，不携带数据库错误正文。"""
 
 
 def _task_role_settings(task_id: str, stage: _RoleStage) -> tuple[int | None, RoleSettings | None]:
@@ -274,18 +283,35 @@ class PilotReviewEvidence:
         return min(_MAX_REVIEW_OUTPUT_TOKENS, len(self.patch.encode("utf-8")) + 1024)
 
 
-def _complete_review_patch(baseline: str, tree: str) -> str | None:
+def _review_delta(patch: str) -> list[str]:
+    # 只忽略未修改的上下文和块标题。保留文件头、增删及末行换行标记。
+    return [line for line in patch.split("\n") if not line.startswith((" ", "@@ "))]
+
+
+def _complete_review_patch(baseline: str, tree: str, context: _Object | None = None) -> str | None:
+    args = ("diff", "--no-ext-diff", "--no-textconv")
     try:
-        result = _git_commit("diff", "--no-ext-diff", "--no-textconv", baseline, tree, root=_ROOT)
-        if result.returncode or result.stderr or not 0 < len(result.stdout) <= _MAX_REVIEW_BYTES:
+        result = _git_commit(*args, baseline, tree, root=_ROOT)
+        if result.returncode or result.stderr or not result.stdout.startswith(b"diff --git "):
             return None
         patch = result.stdout.decode("utf-8")
+        if len(result.stdout) <= _MAX_REVIEW_BYTES:
+            return patch
+        if context is None or not patch.endswith("\n") or "\x00" in patch:
+            return None
+        result = _git_commit(*args, "-U1", baseline, tree, root=_ROOT)
+        if result.returncode or result.stderr or not 0 < len(result.stdout) <= _MAX_REVIEW_BYTES:
+            return None
+        compact = result.stdout.decode("utf-8")
+        if not compact.startswith("diff --git ") or _review_delta(patch) != _review_delta(compact):
+            return None
+        context["immutable_diff_command"] = _immutable_review_diff(baseline, tree, compact=True)
+        return compact
     except (OSError, UnicodeError, subprocess.SubprocessError):
         return None
-    return patch if patch.startswith("diff --git ") else None
 
 
-def _immutable_review_diff(baseline: str, tree: str) -> str:
+def _immutable_review_diff(baseline: str, tree: str, *, compact: bool = False) -> str:
     executable = _resolve_git(_ROOT).as_posix()
     if os.name == "nt":
         executable = "& '" + executable.replace("'", "''") + "'"
@@ -293,7 +319,7 @@ def _immutable_review_diff(baseline: str, tree: str) -> str:
         executable = shlex.quote(executable)
     return (
         f"{executable} --no-pager --no-replace-objects diff --no-ext-diff --no-textconv "
-        f"{baseline} {tree}"
+        f"{'-U1 ' if compact else ''}{baseline} {tree}"
     )
 
 
@@ -351,6 +377,11 @@ def _review_segments(command: str, patch: str) -> _ReviewSegments | None:
 
 
 def preflight_pilot_tester() -> bool:
+    """保留只判断信箱可用性的布尔入口。"""
+    return probe_pilot_tester() is True
+
+
+def probe_pilot_tester() -> bool | PilotTestReason:
     """认领前用相同工作区沙箱和固定入口核对信箱读写，不启动模型。"""
     require_pilot_host()
     settings = get_development_settings()
@@ -358,6 +389,9 @@ def preflight_pilot_tester() -> bool:
         return False
     try:
         executable = resolve_codex_cli(settings)
+    except (RuntimeError, OSError):
+        return "tool_unavailable"
+    try:
         env = build_child_environment()
 
         def run_probe(name: str, check_id: str) -> bool:
@@ -386,7 +420,13 @@ def preflight_pilot_tester() -> bool:
             )
             return completed.returncode == 0 and completed.stdout.strip() == b"passed"
 
-        return probe_pilot_check_mailbox(_ROOT, run_probe)
+        return probe_pilot_check_mailbox(_ROOT, run_probe) or "evidence_unavailable"
+    except (subprocess.TimeoutExpired, TimeoutError):
+        return "timeout"
+    except (BrokenPipeError, ConnectionResetError, EOFError):
+        return "stream_interrupted"
+    except FileNotFoundError:
+        return "tool_unavailable"
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return False
 
@@ -617,15 +657,25 @@ class _Session:
                     or "error" in message
                     or not isinstance(message.get("result"), dict)
                 ):
-                    raise PilotNativeRunError("原生运行出现未知应答、审批或宿主工具请求")
+                    raise PilotNativeProtocolError("原生运行出现未知应答、审批或宿主工具请求")
                 self.pending.remove(rpc_id)
                 self.response(rpc_id, message["result"])
             elif isinstance(method, str):
                 self.notify(method, _obj(message.get("params")), monotonic_ns())
             else:
-                raise PilotNativeRunError("原生协议缺少消息类型")
+                raise PilotNativeProtocolError("原生协议缺少消息类型")
         except PilotNativeRunError as error:
             self.error = error
+        except sqlite3.Error:
+            self.error = PilotNativeStorageError("原生启动回调无法核实任务库记录")
+        except (
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+            RecursionError,
+            ConnectionError,
+            EOFError,
+        ):
+            self.error = PilotNativeProtocolError("原生协议消息无法读取")
         except Exception:
             self.error = PilotNativeRunError("无法处理原生协议或启动回调")
 
@@ -880,7 +930,7 @@ class _Session:
 def _exchange(child: subprocess.Popen[bytes], session: _Session, timeout_seconds: float) -> None:
     source, target = child.stdout, child.stdin
     if source is None or target is None:
-        raise PilotNativeRunError("原生进程缺少执行管道")
+        raise PilotNativeProtocolError("原生进程缺少执行管道")
     os.set_blocking(source.fileno(), False)
     os.set_blocking(target.fileno(), False)
     deadline = monotonic() + timeout_seconds
@@ -895,14 +945,14 @@ def _exchange(child: subprocess.Popen[bytes], session: _Session, timeout_seconds
             if session.error is not None:
                 raise session.error
             if session.lines.has_dropped_lines:
-                raise PilotNativeRunError("原生协议存在缺失事件")
+                raise PilotNativeProtocolError("原生协议存在缺失事件")
             if child.wait(timeout=max(0.01, deadline - monotonic())) != 0 or not session.done:
                 raise PilotNativeRunError("原生进程提前关闭或非正常退出")
             return
         if session.error is not None:
             raise session.error
         if session.lines.has_dropped_lines:
-            raise PilotNativeRunError("原生协议存在缺失事件")
+            raise PilotNativeProtocolError("原生协议存在缺失事件")
         if session.done and not target.closed:
             target.close()
         if session.outgoing:
@@ -914,9 +964,15 @@ def _exchange(child: subprocess.Popen[bytes], session: _Session, timeout_seconds
 
 
 def _native_round(run: developer.PilotDeveloperRun | PilotTesterRun | None) -> int:
+    from .pilot_codex import count_codex_repairs, is_codex_candidate
+
     if run is None:
         return 0
     developer_call = run.developer_call_id if isinstance(run, PilotTesterRun) else run.call_id
+    if isinstance(run, PilotTesterRun):
+        with read_task_store() as db:
+            if db is not None and is_codex_candidate(db, run.task_id):
+                return count_codex_repairs(db, run.task_id, developer_call)
     return next(
         (
             record.round_number
@@ -1056,7 +1112,7 @@ def run_pilot_native_role(
         is_large_review = False
         recovery_note = ""
         if isinstance(run, PilotReviewRun):
-            patch = _complete_review_patch(context["baseline_commit"], run.candidate_tree)
+            patch = _complete_review_patch(context["baseline_commit"], run.candidate_tree, context)
             is_large_review = patch is not None and len(patch.encode("utf-8")) > _SMALL_REVIEW_BYTES
             if (
                 patch is not None
@@ -1270,6 +1326,8 @@ def run_pilot_native_role(
                 ):
                     on_truncated_review(PilotReviewEvidence(run, patch))
             return report
+        except (ConnectionError, EOFError):
+            raise PilotNativeProtocolError("无法核实原生进程通信") from None
         except (OSError, subprocess.SubprocessError):
             raise PilotNativeRunError("无法核实原生进程运行或退出") from None
         finally:

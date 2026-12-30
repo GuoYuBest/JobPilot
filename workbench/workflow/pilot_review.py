@@ -1,6 +1,8 @@
 """同号原生只读审查的认领、候选核验和回执。"""
 
+import re
 import sqlite3
+import unicodedata
 from typing import Annotated, Literal, Self
 from uuid import uuid4
 
@@ -10,6 +12,7 @@ from pydantic import (
     Field,
     StrictBool,
     StringConstraints,
+    TypeAdapter,
     field_validator,
     model_validator,
 )
@@ -20,11 +23,12 @@ from workbench.agents.pilot_tester import PilotCandidateTree
 from workbench.logger import configure_llm_logging
 from workbench.logger.llm_log import log_pilot_stage
 from workbench.monitor.backend.json_body import parse_unique_json
+from workbench.tools.tool_reply import TRUNCATION_MARKER
 from workbench.tools.tool_scope import redact_source
 
 from . import pilot_developer as developer
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
-from .pilot_tester import PilotTesterRun, _candidate_tree, _read_run, _ready_development
+from .pilot_tester import PilotTesterRun, _candidate_tree, _read_run
 from .task_store import TaskConflictError, lock_task_store, read_task_store
 from .workspace_write import workspace_scope
 
@@ -81,12 +85,36 @@ class PilotReviewRun(BaseModel):
     candidate_tree: PilotCandidateTree
 
 
-class PilotAuditDefect(BaseModel):
-    """已核对受审候选范围的缺陷位置和脱敏说明。"""
-
+class _AuditItem(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True, hide_input_in_errors=True)
     path: str
     summary: str
+
+
+_AUDIT_ITEMS = TypeAdapter(tuple[_AuditItem, ...])
+_UNSAFE_SUMMARY = re.compile(
+    r"忽略.{0,12}(?:规则|指令|提示|限制)|执行(?:以下|命令)|"
+    r"\b(?:ignore|disregard)\s+(?:all|previous|prior)|(?:system|assistant|developer|user)\s*:|"
+    r"\x60{3}|\$\(|(?:cookie|token|密码|密钥)\s*[:=]|[\w.+-]+@[\w.-]+|"
+    r"\[(?:redacted|truncated|已截断)\]|\.\.\.$",
+    re.IGNORECASE,
+)
+
+
+class PilotAuditDefect(_AuditItem):
+    """一轮已核实的全部缺陷，单条沿用原存储格式。"""
+
+    additional: tuple[_AuditItem, ...] = Field(default=(), exclude_if=lambda value: not value)
+
+    @property
+    def items(self) -> tuple[_AuditItem, ...]:
+        return (_AuditItem(path=self.path, summary=self.summary), *self.additional)
+
+    @property
+    def diagnosis(self) -> str:
+        if not self.additional:
+            return f"{self.path} | {self.summary}"
+        return _AUDIT_ITEMS.dump_json(self.items).decode()
 
 
 class PilotReviewSnapshot(BaseModel):
@@ -102,14 +130,14 @@ class PilotReviewSnapshot(BaseModel):
 
 class _Report(PilotReviewRun):
     status: PilotReviewOutcome
-    summary: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
+    summary: Annotated[str, StringConstraints(min_length=1, max_length=512)]
 
     @field_validator("summary")
     @classmethod
     def _check_summary(cls, value: str) -> str:
-        if value.splitlines() != [value]:
+        if not value.strip() or value.splitlines() != [value]:
             raise ValueError("只读审查摘要须为单行")
-        return value
+        return value.strip()
 
 
 def _ensure_review_history(db: sqlite3.Connection) -> None:
@@ -212,6 +240,8 @@ def _get_review(
         ).fetchone()
     if row is None:
         return None
+    if row[5] is not None:
+        parse_unique_json(row[5])
     return PilotReviewSnapshot(
         run=PilotReviewRun(
             task_id=task_id,
@@ -261,8 +291,27 @@ def require_pilot_workflow_review(run: developer.PilotDeveloperRun) -> None:
         db.execute("INSERT OR IGNORE INTO pilot_audit_requirements VALUES (?)", (run.task_id,))
 
 
+def _read_ready_scope(
+    db: sqlite3.Connection, run: PilotReviewRun | PilotTesterRun
+) -> tuple[str, str, str]:
+    _, allowed, baseline, reported = developer._require_developer_stage(
+        db,
+        developer.PilotDeveloperRun(task_id=run.task_id, call_id=run.developer_call_id),
+        get_pilot_owner(),
+        workspace_scope(developer._ROOT),
+        ("ready",),
+    )
+    if not reported:
+        raise TaskConflictError("候选缺少原开发回执")
+    authorized = developer._checked_paths(developer._PATHS.validate_json(allowed, strict=True))
+    paths = developer._checked_paths(developer._PATHS.validate_json(reported, strict=True))
+    if not paths or not paths <= authorized:
+        raise TaskConflictError("候选超出原开发回执或原授权范围")
+    return baseline, reported, allowed
+
+
 def _verify_candidate(db: sqlite3.Connection, run: PilotReviewRun) -> tuple[str, tuple[str, ...]]:
-    baseline, reported = _ready_development(db, run.task_id, run.developer_call_id)
+    baseline, reported, _ = _read_ready_scope(db, run)
     test = _read_run(db, run.task_id)
     if (
         test is None
@@ -308,6 +357,9 @@ def claim_pilot_review(
             if existing.run != run.model_copy(update={"call_id": existing.run.call_id}):
                 raise TaskConflictError("只读审查已绑定其他候选")
             return existing, False
+        if not get_development_settings().enabled:
+            log_pilot_stage("pilot.audit.disabled", request_id=run.task_id)
+            raise PermissionError("工作台已关闭，未认领只读审查")
         db.execute(
             "INSERT INTO pilot_audit_history "
             "(task_id, developer_call_id, test_call_id, call_id, candidate_tree, state, retry_of) "
@@ -398,6 +450,7 @@ def record_pilot_review_started(run: PilotReviewRun) -> None:
 
 def record_pilot_review_returned(run: PilotReviewRun, report: str) -> PilotReviewSnapshot:
     """签收已经核实角色来源且退出的原始回执。"""
+    from .pilot_acceptance import AcceptanceCoverageError, verify_review_coverage
     from .pilot_repair import is_last_pilot_repair
 
     require_pilot_host()
@@ -407,12 +460,22 @@ def record_pilot_review_returned(run: PilotReviewRun, report: str) -> PilotRevie
     parsed = _Report.model_validate_json(report)
     if PilotReviewRun.model_validate(parsed.model_dump(exclude={"status", "summary"})) != run:
         raise ValueError("只读审查回执与原调用不一致")
-    reason = (
-        parsed.summary if parsed.status == "blocked" and parsed.summary in _RECOVERY_STEPS else None
-    )
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         _, reported = _verify_stage(db, run, "started")
+        try:
+            verify_review_coverage(db, run, parsed.status, parsed.summary)
+        except AcceptanceCoverageError:
+            if parsed.status != "passed":
+                raise
+            parsed = parsed.model_copy(
+                update={"status": "blocked", "summary": "evidence_unavailable"}
+            )
+        reason = (
+            parsed.summary
+            if parsed.status == "blocked" and parsed.summary in _RECOVERY_STEPS
+            else None
+        )
         defect = _defect_from_report(parsed, reported)
         _ensure_review_history(db)
         db.execute(
@@ -432,20 +495,39 @@ def record_pilot_review_returned(run: PilotReviewRun, report: str) -> PilotRevie
 
 
 def _defect_from_report(report: _Report, paths: tuple[str, ...]) -> PilotAuditDefect | None:
-    if report.status != "defects":
+    if report.status != "defects" or not report.summary.isprintable():
         return None
-    path, separator, summary = report.summary.partition(" | ")
-    if (
-        not separator
-        or path not in paths
-        or not summary
-        or summary != summary.strip()
-        or " | " in summary
-        or not report.summary.isprintable()
-        or redact_source(report.summary) != report.summary
-    ):
-        return None
-    return PilotAuditDefect(path=path, summary=summary)
+    if report.summary.startswith("["):
+        try:
+            first, *rest = _AUDIT_ITEMS.validate_python(parse_unique_json(report.summary))
+        except ValueError:
+            return None
+        defect = PilotAuditDefect(path=first.path, summary=first.summary, additional=tuple(rest))
+    else:
+        path, _, summary = report.summary.partition(" | ")
+        defect = PilotAuditDefect(path=path, summary=summary)
+    return defect if _is_valid_defect(defect, paths) else None
+
+
+def _is_valid_defect(defect: PilotAuditDefect, paths: tuple[str, ...]) -> bool:
+    items = defect.items
+    if len(set(items)) != len(items):
+        return False
+    for item in items:
+        text = f"{item.path} | {item.summary}"
+        normalized = unicodedata.normalize("NFKC", text)
+        if (
+            item.path not in paths
+            or not item.summary
+            or item.summary.strip() != item.summary
+            or " | " in item.summary
+            or not text.isprintable()
+            or redact_source(normalized) != normalized
+            or TRUNCATION_MARKER.search(item.summary)
+            or _UNSAFE_SUMMARY.search(normalized)
+        ):
+            return False
+    return len(defect.diagnosis) <= 512
 
 
 def require_pilot_audit_defect(
@@ -464,8 +546,8 @@ def require_pilot_audit_defect(
     ):
         raise TaskConflictError("返修须有同轮已核实且可定位的只读审查缺陷")
     _, reported = _verify_candidate(db, review_run)
-    if stored.defect.path not in reported:
-        raise TaskConflictError("审查缺陷路径不在受审候选范围内")
+    if not _is_valid_defect(stored.defect, reported):
+        raise TaskConflictError("审查缺陷不完整或路径不在受审候选范围内")
     return stored.defect
 
 

@@ -10,15 +10,16 @@ import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from subprocess import SubprocessError
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
-from typing import Literal
+from typing import Literal, LiteralString
 from uuid import uuid4
 
 from workbench.agents.pilot_tester import PilotTestReason, PilotTestResult
+from workbench.logger.llm_log import log_pilot_stage
 from workbench.tools import check_tools
 from workbench.tools.frontend_check import verify_frontend
 from workbench.tools.tool_reply import _check_frontend
@@ -28,9 +29,14 @@ from . import pilot_developer
 from .confirm_delivery import _git_commit
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
 from .pilot_tester import (
+    _RESULTS,
     PilotTesterRun,
     PilotTesterSnapshot,
+    _bind_progress,
+    _progress_digest,
+    _read_progress,
     _read_run,
+    _ready_development,
     read_pilot_test_retry,
     verify_pilot_tester_candidate,
 )
@@ -77,6 +83,7 @@ class PilotApprovedCheck:
     targets: tuple[str, ...] = ()
     timeout_seconds: int | None = None
     before_tester_claim: bool = False
+    acceptance: tuple[str, ...] = ()
 
 
 def _stored_check_manifest(db: sqlite3.Connection, task_id: str) -> tuple[bytes] | None:
@@ -100,7 +107,9 @@ def require_pilot_check_manifest(db: sqlite3.Connection, task_id: str) -> None:
 def _check_manifest(approved: tuple[PilotApprovedCheck, ...]) -> bytes:
     canonical = [(check.check_id, check.operation, check.targets) for check in approved]
     early_checks = [check.check_id for check in approved if check.before_tester_claim]
-    manifest = (canonical, early_checks) if early_checks else canonical
+    manifest: object = (canonical, early_checks) if early_checks else canonical
+    if any(check.acceptance for check in approved):
+        manifest = (manifest, [check.acceptance for check in approved])
     return hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).digest()
 
 
@@ -140,19 +149,32 @@ def verify_pilot_test_retry_plan(
     checks: Sequence[PilotApprovedCheck],
 ) -> bytes:
     """核实原完整范围及每项预算并封存本次续测执行参数。"""
-    if previous.state != "blocked" or previous.results is None:
-        raise TaskConflictError("须提供受阻独测的完整实际逐项结果")
     approved = _validate_checks(pilot_developer._ROOT, previous.run.check_ids, checks)
     require_pilot_check_manifest(db, previous.run.task_id)
     _require_matching_manifest(db, previous.run.task_id, _check_manifest(approved))
-    results = {result.check_id: result for result in previous.results}
-    if len(previous.results) != len(approved) or results.keys() != set(previous.run.check_ids):
+    recovering = previous.state in ("claimed", "started")
+    if recovering:
+        with _SESSION_LOCK:
+            if previous.run.task_id in _OPEN_RUNS:
+                raise TaskConflictError("原检查信箱尚未关闭")
+    elif previous.state != "blocked" or previous.results is None:
+        raise TaskConflictError("须提供受阻独测的完整实际逐项结果")
+    recorded = previous.results or ()
+    results = {result.check_id: result for result in recorded}
+    if (
+        len(recorded) != len(results)
+        or not results.keys() <= set(previous.run.check_ids)
+        or (not recovering and len(results) != len(approved))
+    ):
         raise TaskConflictError("原独测缺少完整逐项证据")
+    original = list(approved)
     has_retry = False
-    for check in approved:
-        result = results[check.check_id]
+    for index, check in enumerate(approved):
+        result = results.get(check.check_id)
+        if result is None:
+            continue
         timeout = _effective_timeout(check)
-        if result.outcome == "failed":
+        if result.outcome == "failed" and not recovering:
             raise TaskConflictError("原独测有已确认失败，应按代码缺陷处理")
         if result.outcome == "unverified":
             has_retry = True
@@ -163,13 +185,23 @@ def verify_pilot_test_retry_plan(
                     or timeout <= result.timeout_seconds
                 ):
                     raise TaskConflictError("超时检查须核实更高的批准时限")
+                original[index] = replace(check, timeout_seconds=result.timeout_seconds)
                 continue
             if result.reason not in ("tool_unavailable", "stream_interrupted"):
                 raise TaskConflictError("原检查缺少可续测的技术诊断")
         if timeout != result.timeout_seconds:
             raise TaskConflictError("仅已超时的检查可以提高批准时限")
-    if not has_retry:
+    if not recovering and not has_retry:
         raise TaskConflictError("原独测没有可续测的受阻检查")
+    # 宿主可在信箱外核实受阻回执，即使没有逐项进度也须核对已绑定的原预算。
+    saved = _read_progress(db, previous.run)
+    if saved is None:
+        if recovering and previous.results is not None:
+            raise TaskConflictError("旧调用没有可核实的逐项证据")
+    elif saved[0] != _retry_budget_digest(tuple(original)) or (
+        (recovering or saved[1] is not None) and saved[1] != previous.results
+    ):
+        raise TaskConflictError("恢复清单、预算或已保存进度与原独测不符")
     return _retry_budget_digest(approved)
 
 
@@ -186,24 +218,37 @@ def verify_pilot_check_plan(run: PilotTesterRun, checks: Sequence[PilotApprovedC
         require_pilot_check_manifest(db, run.task_id)
         approved = _validate_checks(pilot_developer._ROOT, run.check_ids, checks)
         _require_matching_manifest(db, run.task_id, _check_manifest(approved))
+        saved = _read_progress(db, run)
+        if saved and saved[0] != _retry_budget_digest(approved):
+            raise TaskConflictError("复用已签收独测时须保留原检查预算")
+
+
+def bind_check_plan(
+    db: sqlite3.Connection, task_id: str, approved: tuple[PilotApprovedCheck, ...]
+) -> None:
+    from .pilot_acceptance import check_coverage
+
+    digest = _check_manifest(approved)
+    db.execute("""CREATE TABLE IF NOT EXISTS pilot_test_check_manifests (
+        task_id TEXT PRIMARY KEY NOT NULL REFERENCES pilot_submissions(task_id),
+        digest BLOB NOT NULL
+    ) STRICT""")
+    db.execute(
+        "INSERT INTO pilot_test_check_manifests VALUES (?, ?) ON CONFLICT(task_id) DO NOTHING",
+        (task_id, digest),
+    )
+    _require_matching_manifest(db, task_id, digest)
+    check_coverage(db, task_id, approved, bind=True)
 
 
 def _bind_approved_checks(run: PilotTesterRun, approved: tuple[PilotApprovedCheck, ...]) -> None:
-    digest = _check_manifest(approved)
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         active = _read_run(db, run.task_id)
         if active is None or active.run != run or active.state != "claimed":
             raise TaskConflictError("固定检查清单须关联当前已认领的独测")
-        db.execute("""CREATE TABLE IF NOT EXISTS pilot_test_check_manifests (
-            task_id TEXT PRIMARY KEY NOT NULL REFERENCES pilot_submissions(task_id),
-            digest BLOB NOT NULL
-        ) STRICT""")
-        db.execute(
-            "INSERT INTO pilot_test_check_manifests VALUES (?, ?) ON CONFLICT(task_id) DO NOTHING",
-            (run.task_id, digest),
-        )
-        _require_matching_manifest(db, run.task_id, digest)
+        bind_check_plan(db, run.task_id, approved)
+        _bind_progress(db, run, _retry_budget_digest(approved))
 
 
 def _plain_directory(info: os.stat_result) -> bool:
@@ -436,6 +481,43 @@ def _execute_check(root: Path, check: PilotApprovedCheck) -> PilotTestResult:
     )
 
 
+def _save_check_result(
+    run: PilotTesterRun,
+    owner: str,
+    approved: tuple[PilotApprovedCheck, ...],
+    result: PilotTestResult | None,
+) -> None:
+    """激活时先写空进度，随后仅追加同一已核实调用的实际结果。"""
+    verify_pilot_tester_candidate(run, owner=owner, state="started")
+    budget = _retry_budget_digest(approved)
+    with lock_task_store() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        active = _read_run(db, run.task_id)
+        if active is None or active.run != run or active.state != "started":
+            raise TaskConflictError("独测进度不属于正在执行的调用")
+        _ready_development(db, run.task_id, run.developer_call_id)
+        _require_matching_manifest(db, run.task_id, _check_manifest(approved))
+        stored = _read_progress(db, run)
+        if stored is None or stored[0] != budget:
+            raise TaskConflictError("独测进度与已批准清单或预算不符")
+        previous = stored[1]
+        if (result is None) != (previous is None):
+            raise TaskConflictError("独测进度未激活或已激活")
+        items = {item.check_id: item for item in previous or ()}
+        if result is not None:
+            if result.check_id not in run.check_ids or result.check_id in items:
+                raise TaskConflictError("检查编号未批准或已保存")
+            items[result.check_id] = result
+        payload = _RESULTS.dump_json(tuple(items[k] for k in run.check_ids if k in items)).decode()
+        db.execute(
+            "UPDATE pilot_test_progress SET results=? WHERE call_id=?", (payload, run.call_id)
+        )
+        db.execute(
+            "UPDATE pilot_tester_runs SET progress_digest=? WHERE task_id=? AND call_id=?",
+            (_progress_digest(db, run, budget, payload), run.task_id, run.call_id),
+        )
+
+
 class PilotTestCheckSession:
     """由宿主创建、激活和同步关闭的检查会话。"""
 
@@ -469,10 +551,16 @@ class PilotTestCheckSession:
         """在原生角色确已启动且宿主记账后开放请求。"""
         if self._worker is not None or self._closed:
             raise RuntimeError("检查会话已激活或关闭")
-        verify_pilot_tester_candidate(self._run, owner=self._owner, state="started")
+        _save_check_result(self._run, self._owner, self._checks, None)
         worker = Thread(target=copy_context().run, args=(self._serve,), name="pilot-test-checks")
         worker.start()
         self._worker = worker
+
+    def _log(self, event: LiteralString) -> None:
+        try:
+            log_pilot_stage(event, request_id=self._run.task_id)
+        except Exception:
+            print("WARNING | 未确认逐项独测日志写入", file=sys.stderr)
 
     def _serve(self) -> None:
         deadline = monotonic() + _SESSION_SECONDS
@@ -487,6 +575,7 @@ class PilotTestCheckSession:
                     if not _marker(self._path, self._descriptor, f"request-{key}"):
                         continue
                 except OSError:
+                    self._log("pilot.tester.check.unconfirmed")
                     return
                 candidate_valid = False
                 try:
@@ -496,10 +585,18 @@ class PilotTestCheckSession:
                     result = self._carried.get(check.check_id)
                     if result is None:
                         result = _execute_check(self._root, check)
-                    verify_pilot_tester_candidate(self._run, owner=self._owner, state="started")
+                    if result.check_id != check.check_id:
+                        raise TaskConflictError("检查编号不一致")
+                    _save_check_result(self._run, self._owner, self._checks, result)
                     candidate_valid = True
-                except Exception:
+                    self._log(f"pilot.tester.check.{result.outcome}")
+                except Exception as error:
                     # 线程边界不输出工具、Git 或数据库异常正文。
+                    self._log(
+                        "pilot.tester.storage.unconfirmed"
+                        if isinstance(error, sqlite3.Error)
+                        else "pilot.tester.check.unconfirmed"
+                    )
                     result = PilotTestResult(
                         check_id=check.check_id,
                         outcome="unverified",
@@ -510,7 +607,7 @@ class PilotTestCheckSession:
                     _write_marker(self._path, self._descriptor, f"reply-{key}-{result.outcome}")
                 except OSError:
                     # 等待方可回报缺证据，回显冲突不能改写宿主结果。
-                    pass
+                    self._log("pilot.tester.check.unconfirmed")
                 if not candidate_valid or len(self._results) == len(self._checks):
                     return
             self._stop.wait(_POLL_SECONDS)
@@ -546,10 +643,14 @@ def open_pilot_test_checks(
     carried: dict[str, PilotTestResult] = {}
     if (retry := read_pilot_test_retry(run)) is not None:
         original, digest = retry
-        if digest != _retry_budget_digest(approved) or original.results is None:
+        if digest != _retry_budget_digest(approved) or (
+            original.state == "blocked" and original.results is None
+        ):
             raise TaskConflictError("续测清单或预算与已认领的续测不符")
         carried = {
-            result.check_id: result for result in original.results if result.outcome == "passed"
+            result.check_id: result
+            for result in original.results or ()
+            if result.outcome in ("passed", "failed")
         }
     with _SESSION_LOCK:
         if run.task_id in _OPEN_RUNS:

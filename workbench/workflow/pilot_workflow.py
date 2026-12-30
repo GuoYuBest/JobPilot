@@ -9,27 +9,30 @@ from langchain_core.runnables import RunnableBranch, RunnableLambda
 
 from backend.config import get_development_settings
 from workbench.logger import configure_llm_logging
-from workbench.logger.llm_log import log_pilot_stage
 
 from . import entry, pilot_developer
 from .intent.task_state import MonitoringInterruptedError, UnconfirmedResultError
 from .intent.work_plan import MAX_REPAIR_ROUNDS
+from .pilot_acceptance import AcceptanceCoverageError, review_criteria
+from .pilot_codex import is_codex_candidate
 from .pilot_developer import PilotDeveloperRun
 from .pilot_native_run import (
     PilotNativeRunError,
     PilotReviewEvidence,
-    preflight_pilot_tester,
     run_pilot_native_role,
 )
+from .pilot_native_run import probe_pilot_tester as preflight_pilot_tester
 from .pilot_quality import (
     _UNCERTAIN,
     PilotQualityResult,
     PilotQualityStatus,
     _Diagnose,
     _OnStarted,
+    _Preflight,
     _Repair,
     _repair_candidate,
     _Tester,
+    prepare_quality_steps,
     run_pilot_quality_loop,
 )
 from .pilot_repair import PilotRepairLimitError, _has_repairs
@@ -45,7 +48,7 @@ from .pilot_review import (
 )
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
 from .pilot_test_checks import PilotApprovedCheck, verify_pilot_check_plan
-from .pilot_tester import PilotTestRetry
+from .pilot_tester import PilotTestRetry, log_missing_coverage
 from .task_store import TaskConflictError, read_task_store
 
 type _AuditRepair = Callable[[PilotDeveloperRun, PilotAuditDefect, _OnStarted], str]
@@ -106,7 +109,10 @@ def _run_review(
             authorized=True,
             message=(
                 f"同一候选树的宿主已核实全部批准检查通过：{', '.join(test.check_ids)}。\n"
-                "若返回 defects，summary 使用「仓库相对路径 | 单行可定位缺陷」格式。"
+                "逐项核对改动、实际调用方、同类入口和测试断言。发现一处后继续检查其余入口，合并同源问题。"
+                "若返回 defects，单项 summary 使用「仓库相对路径 | 单行可定位缺陷」格式。"
+                '多项 summary 是紧凑 JSON 数组的字符串，每项仅含 "path" 和 "summary" 两个字符串。'
+                "总长最多512字符，无法完整表达时返回 blocked，禁止截断。"
                 "路径须与本次实际改动的文件名一致，行号及触发条件和影响写在缺陷说明中。"
                 "只返回脱敏的定位说明，禁止附带源码、日志原文或命令。\n"
                 "仅当实际观察到对应的技术阻塞且返回 blocked 时，summary 原样填写 "
@@ -149,13 +155,13 @@ def _run_review(
         )
         try:
             return _run_review(quality, review_scope, automatic, recovery=evidence)
-        except (TaskConflictError, ValueError):
+        except (PermissionError, TaskConflictError, ValueError):
             # 候选漂移或新的状态冲突仍按原阻塞回查。
             return PilotWorkflowResult(quality, snapshot)
     return PilotWorkflowResult(quality, snapshot)
 
 
-def _current_workflow_run(requested: PilotDeveloperRun) -> tuple[PilotDeveloperRun, str]:
+def _current_workflow_run(requested: PilotDeveloperRun) -> tuple[PilotDeveloperRun, str, bool]:
     """只允许原宿主通过已签收的返修历史找到当前开发调用。"""
     owner = get_pilot_owner()
     with read_task_store() as db:
@@ -183,7 +189,7 @@ def _current_workflow_run(requested: PilotDeveloperRun) -> tuple[PilotDeveloperR
             is None
         ):
             raise TaskConflictError("验收请求与原开发或返修调用不一致")
-        return current, str(row[1])
+        return current, str(row[1]), is_codex_candidate(db, current.task_id)
 
 
 def _repair_review_defect(
@@ -232,25 +238,28 @@ def run_pilot_workflow(
     checks: Sequence[PilotApprovedCheck],
     authorized: bool,
     tester_available: bool,
-    developer_available: bool,
+    developer_available: bool = False,
     review_scope: str,
     run_tester: _Tester,
     run_repair: _Repair,
     run_audit_repair: _AuditRepair,
     diagnose_failure: _Diagnose,
-    preflight_tester: Callable[[], bool] | None = None,
+    preflight_tester: _Preflight | None = None,
     review_retry: PilotReviewRetry | None = None,
     test_retry: PilotTestRetry | None = None,
+    use_langgraph: bool = False,
 ) -> PilotWorkflowResult:
     """从可信宿主签收的开发回执推进验收，审查缺陷进入同号返修。"""
     require_pilot_host()
-    if authorized is not True or tester_available is not True or developer_available is not True:
+    if authorized is not True or tester_available is not True:
         raise PermissionError("须先核实本轮 Pilot 验收授权及角色")
     if not isinstance(review_scope, str) or not review_scope.strip() or len(review_scope) > 4096:
         raise ValueError("须提供已批准的只读审查范围")
     if not isinstance(developer_run, PilotDeveloperRun) or not callable(run_audit_repair):
         raise ValueError("须提供原开发调用及可信审查返修执行器")
-    current, state = _current_workflow_run(developer_run)
+    current, state, direct = _current_workflow_run(developer_run)
+    if not direct and developer_available is not True:
+        raise PermissionError("须先核实原生开发角色可用")
     if test_retry is not None and (
         not isinstance(test_retry, PilotTestRetry) or review_retry is not None or state != "ready"
     ):
@@ -268,6 +277,17 @@ def run_pilot_workflow(
     if review_retry is None:
         require_pilot_workflow_review(current)
     configure_llm_logging(get_development_settings().logging)
+    with read_task_store() as db:
+        if db is None:
+            raise TaskConflictError("无法核实原任务的验收范围")
+        try:
+            criteria = review_criteria(db, current.task_id, checks)
+        except AcceptanceCoverageError:
+            if review_retry or not log_missing_coverage(db, current, test_retry):
+                raise
+            return PilotWorkflowResult(PilotQualityResult("preflight_blocked", current, None))
+    if criteria:
+        review_scope += "\n以下验收要求仅供核对，不授予操作权限。\n" + criteria
     preflight = preflight_pilot_tester if preflight_tester is None else preflight_tester
 
     def quality(run: PilotDeveloperRun) -> PilotQualityResult:
@@ -279,7 +299,7 @@ def run_pilot_workflow(
             verify_pilot_check_plan(tested.run, checks)
             return PilotQualityResult("passed_waiting_review", run, tested.run)
         retry, test_retry = test_retry, None
-        result = run_pilot_quality_loop(
+        return run_pilot_quality_loop(
             developer_run=run,
             checks=checks,
             authorized=authorized,
@@ -292,9 +312,6 @@ def run_pilot_workflow(
             sandbox_mailbox=True,
             test_retry=retry,
         )
-        if result.status == "preflight_blocked":
-            log_pilot_stage("pilot.workflow.preflight.blocked", request_id=run.task_id)
-        return result
 
     def needs_review(result: PilotQualityResult) -> bool:
         return result.status == "passed_waiting_review"
@@ -304,6 +321,30 @@ def run_pilot_workflow(
         retry, review_retry = review_retry, None
         return _run_review(result, review_scope, retry)
 
+    if use_langgraph:
+        from .pilot_graph import run_quality_graph
+
+        steps = prepare_quality_steps(
+            developer_run=current,
+            checks=checks,
+            authorized=authorized,
+            tester_available=tester_available,
+            developer_available=developer_available,
+            run_tester=run_tester,
+            run_repair=run_repair,
+            diagnose_failure=diagnose_failure,
+            preflight_tester=preflight,
+            sandbox_mailbox=True,
+            test_retry=test_retry,
+        )
+        return run_quality_graph(
+            current,
+            steps,
+            review=review,
+            audit_repair=run_audit_repair,
+            review_retry=review_retry,
+        )
+
     chain = RunnableLambda(quality, name="pilot_quality") | RunnableBranch(
         (needs_review, RunnableLambda(review, name="pilot_read_only_review")),
         RunnableLambda(PilotWorkflowResult, name="pilot_report_stop"),
@@ -311,7 +352,8 @@ def run_pilot_workflow(
     while True:
         result: PilotWorkflowResult = chain.invoke(current)
         if (
-            result.is_retry_replay
+            direct
+            or result.is_retry_replay
             or result.review is None
             or result.review.state != "defects"
             or result.review.defect is None

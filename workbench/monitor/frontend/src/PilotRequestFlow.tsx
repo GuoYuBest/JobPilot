@@ -2,7 +2,7 @@ import { useId } from 'react'
 import { Activity, Bot, ClipboardCheck, Terminal } from 'lucide-react'
 
 import { clockTime, roleName } from './labels'
-import { pilotEventName, pilotRoundEvents } from './pilot-progress'
+import { pilotEventName, pilotRoundEvents, pilotTesterEvents } from './pilot-progress'
 import type { PilotProgress } from './pilot-progress'
 import type { LogEvent } from './trace'
 import type { WorkflowEdgeControls, WorkflowEdgeDetail } from './WorkflowEdgeDetails'
@@ -70,7 +70,7 @@ export function buildPilotRequestEdges(progress: PilotProgress): PilotRequestEdg
   const execution = stages.find(stage => stage.key === 'developer' || stage.key === 'codex')
   if (!execution) return edges
   const roundEvents = pilotRoundEvents(progress)
-  const executionEvents = roundEvents.filter(event => event === repairClaim ||
+  const executionEvents = roundEvents.filter(event => event === repairClaim || event === execution.event ||
     event.event.startsWith(`pilot.${execution.key}.`))
   const handoff = executionEvents.filter(event => event.event.endsWith('.claimed') || event.event.endsWith('.started'))
   const started = handoff.some(event => event.event.endsWith('.started'))
@@ -84,11 +84,14 @@ export function buildPilotRequestEdges(progress: PilotProgress): PilotRequestEdg
 
   const result = execution.event
   const resultLabels: Readonly<Record<string, string>> = {
+    'pilot.codex.ready': 'Codex 送验',
     'pilot.codex.completed': '开发结果回传',
     'pilot.developer.ready': '开发回执待验收',
     'pilot.developer.completed': '开发交付已核验',
-    [`pilot.${execution.key}.interrupted`]: '中断上报',
-    [`pilot.${execution.key}.failed`]: '失败上报',
+    'pilot.codex.interrupted': '中断上报',
+    'pilot.developer.interrupted': '中断上报',
+    'pilot.codex.failed': '失败上报',
+    'pilot.developer.failed': '失败上报',
     [`pilot.${execution.key}.blocked`]: '受阻上报',
   }
   const resultLabel = result && resultLabels[result.event]
@@ -96,15 +99,17 @@ export function buildPilotRequestEdges(progress: PilotProgress): PilotRequestEdg
     const warning = execution.state === 'failed' || execution.state === 'blocked'
     edges.push({
       id: 'codex-report', label: resultLabel, from: execution.name, to: controller, warning,
-      entries: executionEvents.filter(event => event === result || event.event === 'pilot.developer.ready')
-        .map(event => ({ ...eventEntry(event), detail: warning && event === result ? '阶段日志仅记录状态和时间。' : undefined })),
+      entries: executionEvents.filter(event => event === result || event.event.endsWith('.ready'))
+        .map(event => event === result && warning
+          ? { title: `${execution.name} · ${execution.label}`, timestamp: event.timestamp, detail: '阶段日志仅记录状态和时间。' }
+          : eventEntry(event)),
       path: 'M640 176 V236 Q640 246 630 246 H62 Q52 246 52 236 V177', x: 346, y: 246,
     })
   }
   const tester = stages.find(stage => stage.key === 'tester')
   if (tester?.event) {
-    const testerEvents = roundEvents.filter(event => event.event.startsWith('pilot.tester.'))
-    const testHandoff = testerEvents.filter(event => event.event.endsWith('.claimed') || event.event.endsWith('.started'))
+    const testHandoff = pilotTesterEvents(roundEvents)
+      .filter(event => event.event.endsWith('claimed') || event.event.endsWith('.started'))
     edges.push({
       id: 'test-handoff', label: '候选交接', from: execution.name, to: tester.name,
       entries: testHandoff.map(eventEntry), path: 'M724 124 H836', x: 780, y: 124,
@@ -113,7 +118,7 @@ export function buildPilotRequestEdges(progress: PilotProgress): PilotRequestEdg
       edges.push({
         id: 'test-report', label: '独测结果回传', from: tester.name, to: controller,
         warning: tester.state === 'failed' || tester.state === 'blocked',
-        entries: [tester.event].map(eventEntry),
+        entries: [{ title: tester.label, timestamp: tester.event.timestamp }],
         path: 'M920 176 V268 Q920 278 910 278 H36 Q26 278 26 268 V177', x: 473, y: 278,
       })
     }
@@ -142,7 +147,10 @@ export default function PilotRequestFlow({ requestId, progress, edges, selected,
       <figcaption>
         <span>总控进度</span>
         <span className={`pill ${state}`} aria-live="polite">{label}</span>
-        {repairRound > 0 && <span className="pill">第 {repairRound} 轮返修</span>}
+        {progress.checkSummary && <span aria-live="polite">{progress.checkSummary}</span>}
+        {progress.recovery && <span role="status">{progress.recovery}</span>}
+        {repairRound > 0 && <span className="pill">{repairRound > 3
+          ? '人工授权返修 · 计量不完整' : `第 ${repairRound} 轮返修`}</span>}
         {review?.event && <button type="button" className={`pill ${review.state}`}
           aria-pressed={selected === 'review'} aria-label={`${review.label} · 查看规划复核日志`}
           onClick={() => onSelect('review')}>{review.label}</button>}

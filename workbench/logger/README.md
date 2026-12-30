@@ -1,5 +1,9 @@
 # 开发 LLM 日志
 
+`pilot.audit.disabled` 表示工作台关闭，初审或续审尚未认领。保留原签收和受阻记录，仅在实际认领时创建新调用。
+
+[log_pilot_stage](llm_log.py) 记录直连阶段。开工、送验受阻用 `pilot.launch.*.blocked`，预检用 `pilot.preflight.initial`、`pilot.preflight.retry`，正式独测用 `pilot.tester`。仅记固定原因，不写路径或输出。LangChain 回调不能确认认领。见[监测回归](../monitor/frontend/src/pilot-repair-progress.test.ts)。
+
 监测台 `verify_frontend` 复用[标准工具分类](tool_names.py)，按一次请求记录测试、类型和构建三个子类。子类代表请求范围，是否全部执行由宿主核实三步回执。LangChain 回调不能判定沙箱实际结果。日志不写命令、测试内容和产物摘要。
 
 `knowledge.unavailable` 表示[开发知识](../knowledge/README.md)向量检索降级，`knowledge.failed` 表示引用或回执不可用，不记录检索正文或命中内容。
@@ -66,6 +70,7 @@ Get-Content -LiteralPath $log -Encoding UTF8 | ConvertFrom-Json |
 | 意图匹配 | `intent.matched` 的 `intent` 和 `role` 给出意图和通过校验的候选角色。即使匹配成功，也可能在授权校验或前一角色处理时中断 |
 | Agent 生命周期 | 只根据 `agent.started` 的 `role` 确认实际调用。`agent.created` 和 `agent.reused` 只表示实例已准备好。多角色请求会先准备所有实例，再逐一调用 |
 | 总控流程 | `pilot.plan.*`、`pilot.manager.*`、`pilot.review.*` 和 `pilot.codex.*` 使用同一个规划 UUID 和固定文案。项目经理由同号校验后的回执提供状态。桌面接手和结束事件由真实执行的宿主独立写入，不登记为模型调用。见[请求追踪与交付](../workflow/README.md#请求追踪与交付) |
+| 独测进度与异常 | `pilot.tester.check.{passed,failed,unverified}` 表示已保存单项结果。`pilot.tester.*.unconfirmed` 中的 `check`、`storage`、`communication`、`execution`、`report`、`receipt` 分别表示检查会话、存储、通信、执行或退出、回执格式、签收异常。沿用阶段日志与监测台共用的固定文案，不记异常原文。按原编号[回查和恢复](../workflow/README.md#独测进程退出或回执丢失)，显式恢复另记 `pilot.tester.recovery_claimed`。|
 | 模型 | `codex.requested` 和 `gemma.requested` 可带 `model` 与 `model_source`，前者还记录请求的 `sandbox`。`turn.completed` 记录已上报的 Token 用量。`model.completed` 和 `chain.completed` 分别给出模型与包含该模型的链耗时，两者有重叠 |
 | 工具 | `tool` 给出类型，`tool_name` 是可识别的工具名，`tool_action` 是可识别的命令操作。按请求、角色和可用的 `item_id` 对照 `tool.started`、`tool.completed`、`tool.failed`、`tool.unconfirmed`。部分工具只上报结束事件，结果未确认时不能推断成功 |
 | 工具失败原因 | `tool.failed` 记录 `failure_reason`。例如 `tool_name=uv`、`tool_action=uv run python -m pytest`、`failure_reason=权限不足`。按 [rg 退出码约定](https://github.com/BurntSushi/ripgrep/blob/master/crates/core/flags/doc/template.rg.1)，仅对明确的单条 `rg`、退出码 1、汇总输出确认为空且无错误信息的事件标记「检索无匹配」。沿用 CLI 事件解析和命令词表，LangChain 回调无法获知子命令退出原因。保留原始失败事件，证据不足时写入「原因未识别」，旧记录不补写 |

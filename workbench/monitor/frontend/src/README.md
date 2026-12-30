@@ -165,3 +165,13 @@ Node 的类型擦除不支持 TSX，也没有浏览器 DOM。[测试页面](moni
 继续消费 [LangChain 监听器](../../../logger/langchain_events.py) 通过 `Runnable.with_listeners` 和 `Run.latency` 产生的事件和耗时。`langchain-core` 1.9.5 的 `Runnable.astream_events` 会执行链，流中可含输入和输出，无法用于浏览器只读观察。这里不涉及提示词、文档加载、HTML 解析、转换、切分、检索或模型调用。
 
 [阶段测试](development-progress.test.ts)和[执行图测试](execution-flow.test.ts)使用虚构日志和可选流程数据检查跨请求隔离、回执、只读角色、错误、快照替换、增量更新、返工顺序、当前步骤和拖动间距。桌面操作见[查看执行流程](../README.md#查看执行流程)。
+
+## Pilot 送验
+
+[阶段](pilot-progress.ts)按[固定事件](../../../logger/llm_log.py)展示预检原因和恢复条件。阻塞保留回执和轮次，推进后清除。正式独测缺证或混含失败不可续测。直连只验收，失败回 Codex，不计原生开发。[人工释放](../../../workflow/workspace_write.py)结束送验或返修，不再显示审查运行。见[回归](pilot-repair-progress.test.ts)。
+
+工作台关闭时，只有独测已通过且待审或原审查受阻时才显示审查未认领。启用后实际认领清除提示，已签收证据沿用原记录。
+
+独测接手后，[总控栏](PilotRequestFlow.tsx)和[测试详情](PilotRoleDetails.tsx)按本次调用已记录的逐项事件统计通过、失败和未核实数量。没有清单总数时不推断完成比例。逐项记录只表示进度，整轮结果以正式回执为准。证据读写、检查、通信、回执解析、签收或执行异常只展示固定原因和恢复条件，保留原认领或接手记录，不展示工具输出或异常正文。
+
+未签收的认领或接手可在[原宿主核实](../../../workflow/pilot_tester.py)后收到 `pilot.tester.recovery_claimed`，即使原进程退出前没有写出异常事件。须确认原进程及子进程已退出、故障已排除，核对原编号、同一候选树、原检查清单、预算和授权，由原宿主明确决定。监测台不派发续测。恢复和受阻后的 `pilot.tester.retry_claimed` 共用同一候选的一次机会。新认领清空本次计数和提示，等待接手，旧事件保留在同号日志。调用归属和迟到回执由宿主按调用编号核实。

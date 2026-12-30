@@ -13,6 +13,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from itertools import combinations
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from threading import RLock
@@ -103,7 +104,15 @@ PILOT_STAGE_MESSAGES: dict[LiteralString, LiteralString] = {
     "pilot.review.failed": "总控 Agent 规划复核失败",
     "pilot.review.interrupted": "总控 Agent 规划复核中断",
     "pilot.review.unconfirmed": "总控 Agent 规划复核待核实",
+    "pilot.launch.paths.blocked": "开工受阻，核对计划路径与批准范围",
+    "pilot.launch.permission.blocked": "开工受阻，核实本轮写入授权与权限",
+    "pilot.launch.settings.blocked": "开工受阻，核对角色设置与可用配置",
+    "pilot.launch.workspace.blocked": "开工受阻，核实工作区占用与原任务状态",
+    "pilot.launch.baseline.blocked": "开工受阻，重新核对工作区与批准基线",
     "pilot.codex.started": "原聊天的 Codex 已接手开发",
+    "pilot.codex.ready": "原聊天的 Codex 已送验，等待工作台独测",
+    "pilot.codex.manual.started": "原聊天的 Codex 已获人工授权接回本轮返修",
+    "pilot.codex.repair.started": "原聊天的 Codex 已接手返修",
     "pilot.codex.completed": "原聊天的 Codex 已完成开发和交付验证",
     "pilot.codex.blocked": "原聊天的 Codex 开发受阻",
     "pilot.codex.failed": "原聊天的 Codex 开发失败",
@@ -117,12 +126,43 @@ PILOT_STAGE_MESSAGES: dict[LiteralString, LiteralString] = {
     "pilot.developer.interrupted": "开发 Agent 开发中断",
     "pilot.tester.claimed": "测试 Agent 已认领，启动待核实",
     "pilot.tester.retry_claimed": "同候选独测续测已认领，启动待核实",
+    "pilot.tester.recovery_claimed": "同候选独测恢复已认领，启动待核实",
+    "pilot.tester.check.passed": "已保存一项通过证据，整轮待签收",
+    "pilot.tester.check.failed": "已保存一项失败证据，整轮待签收",
+    "pilot.tester.check.unverified": "已保存一项未核实结果，整轮待签收",
+    "pilot.tester.check.unconfirmed": "独测检查会话或候选核验异常",
+    "pilot.tester.storage.unconfirmed": "独测证据读写未确认",
+    "pilot.tester.communication.unconfirmed": "独测通信中断或回执协议异常",
+    "pilot.tester.report.unconfirmed": "独测回执格式校验失败",
+    "pilot.tester.receipt.unconfirmed": "独测回执与签收证据未核实",
+    "pilot.tester.execution.unconfirmed": "独测执行或进程退出未确认",
     "pilot.tester.started": "测试 Agent 已接手独立测试",
     "pilot.tester.passed": "独立测试已通过，等待只读审查",
     "pilot.tester.failed": "独立测试失败",
     "pilot.tester.blocked": "独立测试受阻",
+    "pilot.tester.timeout.blocked": "独测超时，核实退出与获批时限",
+    "pilot.tester.limit.blocked": "独测超时，无法提高时限续测",
+    "pilot.tester.stream.blocked": "独测断流，核对原调用和回执",
+    "pilot.tester.tool.blocked": "独测工具不可用，核实恢复条件",
+    "pilot.tester.evidence.blocked": "独测缺证，不可直接续测",
+    "pilot.tester.mixed.blocked": "独立测试受阻，含已确认失败",
     "pilot.tester.interrupted": "独立测试已中断",
     "pilot.workflow.preflight.blocked": "正式独测前的环境或关键验收检查受阻",
+    "pilot.preflight.initial.environment.blocked": "首次独测预检受阻，核实检查环境",
+    "pilot.preflight.initial.timeout.blocked": "首次独测预检超时，核实执行状态与获批时限",
+    "pilot.preflight.initial.tool.blocked": "首次独测预检工具异常，核实工具可用性",
+    "pilot.preflight.initial.stream.blocked": "首次独测预检断流，核实调用状态和回执",
+    "pilot.preflight.initial.evidence.blocked": "首次独测预检缺证，补齐可核验的检查结果",
+    "pilot.preflight.initial.failed.blocked": "首次独测预检断言失败，修复后重新核验",
+    "pilot.preflight.initial.coverage.blocked": "首次独测预检受阻，补齐验收项与检查的对应关系",
+    "pilot.preflight.retry.environment.blocked": "续测预检受阻，核实检查环境",
+    "pilot.preflight.retry.timeout.blocked": "续测预检超时，核实执行状态与获批时限",
+    "pilot.preflight.retry.tool.blocked": "续测预检工具异常，核实工具可用性",
+    "pilot.preflight.retry.stream.blocked": "续测预检断流，核实调用状态和回执",
+    "pilot.preflight.retry.evidence.blocked": "续测预检缺证，补齐可核验的检查结果",
+    "pilot.preflight.retry.failed.blocked": "续测预检断言失败，修复后重新核验",
+    "pilot.preflight.retry.coverage.blocked": "续测预检受阻，补齐验收项与检查的对应关系",
+    "pilot.audit.disabled": "工作台已关闭，未认领只读审查",
     "pilot.audit.claimed": "只读审查已认领，启动待核实",
     "pilot.audit.retry_claimed": "已认领同候选只读续审，启动待核实",
     "pilot.audit.started": "独立只读审查已接手",
@@ -136,6 +176,17 @@ PILOT_STAGE_MESSAGES: dict[LiteralString, LiteralString] = {
     "pilot.repair.2.claimed": "开发 Agent 已认领第 2 轮返修",
     "pilot.repair.3.claimed": "开发 Agent 已认领第 3 轮返修",
 }
+
+# 多项受阻仍是一条阶段事件。仅组合既有白名单，不接收动态诊断正文。
+for _prefix, _causes in (
+    ("pilot.tester", ("evidence", "limit", "mixed", "stream", "timeout", "tool")),
+    ("pilot.preflight.initial", ("evidence", "failed", "stream", "timeout", "tool")),
+):
+    for _count in range(2, len(_causes) + 1):
+        for _group in combinations(_causes, _count):
+            PILOT_STAGE_MESSAGES[f"{_prefix}.{'.'.join(_group)}.blocked"] = "。".join(
+                PILOT_STAGE_MESSAGES[f"{_prefix}.{cause}.blocked"] for cause in _group
+            )
 
 
 @dataclass(slots=True)

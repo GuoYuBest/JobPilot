@@ -54,6 +54,8 @@
 
 Pilot 在核实独测通过后启动 [`pilot_reviewer`](pilot-reviewer.toml)。临时会话使用只读沙箱，输入绑定已通过独测的 Git 树、开发基线和本轮批准的审查范围。通过和缺陷回执须有真实审查角色成功读取该基线到候选树的固定 Git 差异事件。原任务继续沿用既有交付核验。
 
+逐项核对调用方及测试。缺证按[同候选续审](../workflow/README.md#同候选只读续审)处理。`defects` 的 `summary` 为单行 512 字以内的 `相对路径 | 原因` 或 JSON 数组字符串，只含 `path`、`summary`。合并重复项，列不全报受阻。LangChain 解析器可补全残缺 JSON，[宿主](../workflow/pilot_review.py)用 `parse_unique_json`、Pydantic 和脱敏校验，越权或无效整组拒绝。整批认领一次，[恢复](../workflow/pilot_repair.py)核对原证据。
+
 ## 工作台资料隔离
 
 Pilot 复用 LangChain 的提示模板和现有只读 Codex 调用。工作台传入通用根规则和当前架构，其他任务和历史快照通过受控读取入口查询。

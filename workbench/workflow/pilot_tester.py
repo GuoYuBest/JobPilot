@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 import stat
 from collections.abc import Sequence
@@ -18,6 +19,7 @@ from workbench.agents.pilot_tester import (
     PilotCandidateTree,
     PilotCheckIds,
     PilotTesterReport,
+    PilotTestReason,
     PilotTestResult,
 )
 from workbench.logger import configure_llm_logging
@@ -74,6 +76,7 @@ class PilotTestRetry(BaseModel):
     blocked_call_id: PilotRunId
     execution_stopped: Literal[True]
     recovery_verified: Literal[True]
+    recover_interrupted: bool = False
 
 
 def require_pilot_tester(db: sqlite3.Connection, run: developer.PilotDeveloperRun) -> None:
@@ -119,7 +122,7 @@ def _read_run(db: sqlite3.Connection, task_id: str) -> PilotTesterSnapshot | Non
     ).fetchone()
     if row is None:
         return None
-    return PilotTesterSnapshot(
+    snapshot = PilotTesterSnapshot(
         run=PilotTesterRun(
             task_id=task_id,
             developer_call_id=row[0],
@@ -130,6 +133,142 @@ def _read_run(db: sqlite3.Connection, task_id: str) -> PilotTesterSnapshot | Non
         state=row[4],
         results=_RESULTS.validate_json(row[5], strict=True) if row[5] is not None else None,
     )
+    ids = snapshot.run.check_ids
+    results = snapshot.results or ()
+    reported = {item.check_id for item in results}
+    if (
+        len(set(ids)) != len(ids)
+        or len(reported) != len(results)
+        or not reported.issubset(ids)
+        or (
+            snapshot.state == "passed"
+            and (reported != set(ids) or any(item.outcome != "passed" for item in results))
+        )
+    ):
+        raise TaskConflictError("已存独测证据重复或与原检查不符")
+    if snapshot.results is not None:
+        progress = _read_progress(db, snapshot.run)
+        if progress and progress[1] is not None and snapshot.results != progress[1]:
+            raise TaskConflictError("已存独测回执与逐项进度不一致")
+    return snapshot
+
+
+def _progress_digest(
+    db: sqlite3.Connection, run: PilotTesterRun, budget: bytes, payload: str | None
+) -> bytes:
+    digest = hashlib.sha256(run.model_dump_json().encode() + budget + (payload or "null").encode())
+    # 续测可跳过原有通过项，因此必须把原始快照（包括空证据）一起绑定。
+    if archive := _read_retry_archive(db, run):
+        digest.update(archive[0].encode() + archive[1])
+    return digest.digest()
+
+
+def _has_progress_anchor(db: sqlite3.Connection) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM pragma_table_info('pilot_tester_runs') WHERE name='progress_digest'"
+        ).fetchone()
+        is not None
+    )
+
+
+def _read_progress(
+    db: sqlite3.Connection, run: PilotTesterRun
+) -> tuple[bytes, tuple[PilotTestResult, ...] | None] | None:
+    """仅核实当前独测调用。未绑定进度的旧记录不提供可复用结果。"""
+    if not _has_progress_anchor(db):
+        return None
+    row = db.execute(
+        "SELECT r.progress_digest,p.budget,p.results FROM pilot_tester_runs r "
+        "LEFT JOIN pilot_test_progress p ON p.call_id=r.call_id "
+        "AND p.task_id=r.task_id AND p.developer_call_id=r.developer_call_id "
+        "AND p.candidate_tree=r.candidate_tree "
+        "WHERE r.task_id=? AND r.call_id=?",
+        (run.task_id, run.call_id),
+    ).fetchone()
+    if row == (None, None, None):
+        return None
+    if row is None or row[1] is None or row[0] != _progress_digest(db, run, row[1], row[2]):
+        raise TaskConflictError("独测进度与原调用不一致")
+    return row[1], _RESULTS.validate_json(row[2], strict=True) if row[2] is not None else None
+
+
+def _bind_progress(db: sqlite3.Connection, run: PilotTesterRun, budget: bytes) -> None:
+    """认领时绑定批准预算。仅打开信箱时才提供清单的宿主在首次打开时绑定。"""
+    if not _has_progress_anchor(db):
+        db.execute("ALTER TABLE pilot_tester_runs ADD COLUMN progress_digest BLOB")
+    db.execute("""CREATE TABLE IF NOT EXISTS pilot_test_progress (
+        call_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES pilot_submissions(task_id),
+        developer_call_id TEXT NOT NULL, candidate_tree TEXT NOT NULL,
+        budget BLOB NOT NULL CHECK(length(budget)=32), results TEXT
+    ) STRICT""")
+    if existing := _read_progress(db, run):
+        if existing != (budget, None):
+            raise TaskConflictError("独测清单或时限与原认领不一致")
+        return
+    db.execute(
+        "INSERT INTO pilot_test_progress VALUES (?,?,?,?,?,NULL)",
+        (run.call_id, run.task_id, run.developer_call_id, run.candidate_tree, budget),
+    )
+    db.execute(
+        "UPDATE pilot_tester_runs SET progress_digest=? WHERE task_id=? AND call_id=?",
+        (_progress_digest(db, run, budget, None), run.task_id, run.call_id),
+    )
+
+
+def find_pilot_test_progress(
+    *, task_id: str, run: PilotTesterRun | None = None
+) -> tuple[PilotTestResult, ...]:
+    """只读回查原宿主已持久化的当前进度，不能代替正式独测签收。"""
+    require_pilot_host()
+    if not isinstance(task_id, str) or not PILOT_REQUEST_ID.fullmatch(task_id):
+        raise ValueError("须提供完整的工作台任务编号")
+    owner = get_pilot_owner()
+    with read_task_store() as db:
+        if db is None or not has_recorded_submission(db, task_id, owner):
+            raise PermissionError("无法核实原测试宿主")
+        current = _read_run(db, task_id)
+        if run is not None and (current is None or current.run != run):
+            raise TaskConflictError("独测调用与原进度不符")
+        if current and (saved := _read_progress(db, current.run)):
+            return saved[1] or ()
+        return ()
+
+
+def describe_test_block(
+    results: Sequence[PilotTestResult],
+    fallback: PilotTestReason | None = None,
+    *,
+    expected: int | None = None,
+) -> str:
+    """按固定顺序返回整批原因，正式独测还需区分不可提额和缺证。"""
+    from .pilot_test_checks import _MAX_CHECK_TIMEOUT_SECONDS
+
+    labels = {
+        "timeout": "timeout",
+        "tool_unavailable": "tool",
+        "stream_interrupted": "stream",
+        "evidence_unavailable": "evidence",
+    }
+    causes = {labels[fallback]} if fallback else set()
+    if expected is not None and len(results) != expected:
+        causes.add("evidence")
+    for item in results:
+        if item.outcome == "failed":
+            causes.add("mixed" if expected is not None else "failed")
+        elif item.outcome == "unverified":
+            if (
+                expected is not None
+                and item.reason == "timeout"
+                and (
+                    item.timeout_seconds is None
+                    or item.timeout_seconds >= _MAX_CHECK_TIMEOUT_SECONDS
+                )
+            ):
+                causes.add("limit")
+            else:
+                causes.add(labels[item.reason or "evidence_unavailable"])
+    return ".".join(sorted(causes)) or ("evidence" if expected is not None else "environment")
 
 
 def _ready_development(db: sqlite3.Connection, task_id: str, call_id: str) -> tuple[str, str]:
@@ -185,6 +324,7 @@ def _candidate_tree(
     reported: str,
 ) -> str:
     """按被核对的开发调用选择候选规则，包括作为下一轮返修起点时。"""
+    from .pilot_codex import is_codex_candidate, verify_codex_tree
     from .pilot_repair import _has_repairs
 
     repair = None
@@ -200,7 +340,14 @@ def _candidate_tree(
         else None
     )
     paths = developer._checked_paths(developer._PATHS.validate_json(reported, strict=True))
+    if is_codex_candidate(db, task_id):
+        original = db.execute(
+            "SELECT allowed_paths FROM pilot_developer_runs WHERE task_id=? AND call_id=?",
+            (task_id, call_id),
+        ).fetchone()
+        allowed = developer._checked_paths(developer._PATHS.validate_json(original[0], strict=True))
     tree, _ = _snapshot_candidate(baseline, expected_paths=paths, allowed_paths=allowed)
+    verify_codex_tree(db, task_id, call_id, tree)
     return tree
 
 
@@ -314,6 +461,11 @@ def _require_test_launch(
         raise ValueError("须核实原开发编号、测试授权和原生测试角色")
 
 
+def _configure_test_logging() -> None:
+    """预检受阻时只配置日志，工作台已关闭也要保留原因。"""
+    configure_llm_logging(get_development_settings().logging)
+
+
 def _configure_test_launch() -> None:
     settings = get_development_settings()
     if not settings.enabled:
@@ -328,18 +480,35 @@ def claim_pilot_tester(
     authorized: bool,
     role_available: bool,
     preflight_tree: str | None = None,
+    checks: tuple[PilotApprovedCheck, ...] = (),
 ) -> PilotTesterRun:
     """原宿主核对独立角色和检查授权后认领一次，工作区仍由原任务占用。"""
+    from .pilot_acceptance import check_coverage
+    from .pilot_codex import is_codex_candidate
     from .pilot_repair import require_pilot_repair_checks
+    from .pilot_state import verify_preflight_checkpoint
+    from .pilot_test_checks import (
+        _retry_budget_digest,
+        _validate_checks,
+        bind_check_plan,
+        verify_preflight_check_plan,
+    )
 
     _require_test_launch(developer_run, authorized, role_available)
     _IDS.validate_python(check_ids, strict=True)
     if len(set(check_ids)) != len(check_ids):
         raise ValueError("批准的测试检查编号重复")
     _configure_test_launch()
+    if checks:
+        _validate_checks(developer._ROOT, check_ids, checks)
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         baseline, reported = _ready_development(db, developer_run.task_id, developer_run.call_id)
+        if not checks and is_codex_candidate(db, developer_run.task_id):
+            raise ValueError("Codex 送验须核实批准检查")
+        check_coverage(db, developer_run.task_id, checks)
+        if checks:
+            verify_preflight_check_plan(db, developer_run.task_id, checks)
         require_pilot_tester(db, developer_run)
         existing = db.execute(
             "SELECT state FROM pilot_tester_runs WHERE task_id=? AND developer_call_id=?",
@@ -358,7 +527,10 @@ def claim_pilot_tester(
         )
         if preflight_tree is not None and run.candidate_tree != preflight_tree:
             raise TaskConflictError("候选与前置检查版本不一致")
+        verify_preflight_checkpoint(db, developer_run, run.candidate_tree, checks)
         require_pilot_repair_checks(db, developer_run, check_ids, run.candidate_tree)
+        if checks:
+            bind_check_plan(db, run.task_id, checks)
         db.execute(
             "UPDATE pilot_tester_runs SET call_id=?, candidate_tree=?, check_ids=?, "
             "state='claimed' WHERE task_id=? AND developer_call_id=?",
@@ -370,21 +542,45 @@ def claim_pilot_tester(
                 run.developer_call_id,
             ),
         )
+        if checks:
+            _bind_progress(db, run, _retry_budget_digest(checks))
     log_pilot_stage("pilot.tester.claimed", request_id=run.task_id)
     return run
+
+
+def log_missing_coverage(
+    db: sqlite3.Connection, run: developer.PilotDeveloperRun, retry: PilotTestRetry | None
+) -> bool:
+    if retry is not None:
+        _blocked_test_for_retry(db, run, retry)
+        if retry.execution_stopped is not True or retry.recovery_verified is not True:
+            return False
+    elif _read_run(db, run.task_id) is not None:
+        return False
+    _configure_test_logging()
+    stage = "retry" if retry else "initial"
+    log_pilot_stage(f"pilot.preflight.{stage}.coverage.blocked", request_id=run.task_id)
+    return True
 
 
 def _blocked_test_for_retry(
     db: sqlite3.Connection, developer_run: developer.PilotDeveloperRun, retry: PilotTestRetry
 ) -> PilotTesterSnapshot:
     previous = _read_run(db, developer_run.task_id)
+    states = ("claimed", "started") if retry.recover_interrupted else ("blocked",)
     if (
         previous is None
-        or previous.state != "blocked"
+        or previous.state not in states
+        or type(retry.recover_interrupted) is not bool
         or previous.run.call_id != retry.blocked_call_id
         or previous.run.developer_call_id != developer_run.call_id
     ):
         raise TaskConflictError("无法核实同一开发候选的原独测受阻调用")
+    if retry.recover_interrupted:
+        if previous.results is not None:
+            raise TaskConflictError("未签收调用不应含有正式结果")
+        if progress := _read_progress(db, previous.run):
+            previous = previous.model_copy(update={"results": progress[1]})
     return previous
 
 
@@ -396,7 +592,7 @@ def claim_pilot_test_retry(
     authorized: bool,
     role_available: bool,
 ) -> PilotTesterRun:
-    """在原候选不变时留存技术受阻回执，认领一次新独测调用。"""
+    """同树仅认领一次续测，归档原受阻回执或已确认停机的未签收调用。"""
     from .pilot_test_checks import verify_pilot_test_retry_plan
 
     _require_test_launch(developer_run, authorized, role_available)
@@ -438,18 +634,27 @@ def claim_pilot_test_retry(
         )
         if stored.rowcount != 1:
             raise TaskConflictError("原开发候选已认领技术续测")
+        if _has_progress_anchor(db):
+            db.execute(
+                "UPDATE pilot_tester_runs SET progress_digest=NULL WHERE task_id=?",
+                (run.task_id,),
+            )
         db.execute(
             "UPDATE pilot_tester_runs SET call_id=?, state='claimed', results=NULL "
             "WHERE task_id=? AND call_id=?",
             (run.call_id, run.task_id, previous.run.call_id),
         )
-    log_pilot_stage("pilot.tester.retry_claimed", request_id=run.task_id)
+        _bind_progress(db, run, attempt_digest)
+    log_pilot_stage(
+        "pilot.tester.recovery_claimed"
+        if retry.recover_interrupted
+        else "pilot.tester.retry_claimed",
+        request_id=run.task_id,
+    )
     return run
 
 
-def _read_pilot_test_retry(
-    db: sqlite3.Connection, run: PilotTesterRun
-) -> tuple[PilotTesterSnapshot, bytes] | None:
+def _read_retry_archive(db: sqlite3.Connection, run: PilotTesterRun) -> tuple[str, bytes] | None:
     if (
         db.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_test_retries'"
@@ -457,16 +662,25 @@ def _read_pilot_test_retry(
         is None
     ):
         return None
-    row = db.execute(
+    row: tuple[str, bytes] | None = db.execute(
         "SELECT original_snapshot, attempt_digest FROM pilot_test_retries "
         "WHERE task_id=? AND developer_call_id=? AND retry_call_id=?",
         (run.task_id, run.developer_call_id, run.call_id),
     ).fetchone()
+    return row
+
+
+def _read_pilot_test_retry(
+    db: sqlite3.Connection, run: PilotTesterRun
+) -> tuple[PilotTesterSnapshot, bytes] | None:
+    if (active := _read_run(db, run.task_id)) is not None and active.run == run:
+        _read_progress(db, run)
+    row = _read_retry_archive(db, run)
     if row is None:
         return None
     snapshot = PilotTesterSnapshot.model_validate_json(row[0])
     if (
-        snapshot.state != "blocked"
+        snapshot.state not in ("blocked", "claimed", "started")
         or snapshot.run.model_copy(update={"call_id": run.call_id}) != run
     ):
         raise TaskConflictError("续测调用与存档的原独测候选不一致")
@@ -594,14 +808,26 @@ def record_pilot_tester_stage(
         if report is not None and stored.state != "started":
             raise TaskConflictError("测试 Agent 原调用尚未核实启动")
         retry_evidence = _read_pilot_test_retry(db, run) if results is not None else None
+        if results is not None:
+            progress = _read_progress(db, run)
+            if progress and progress[1] is not None:
+                if results != progress[1]:
+                    raise ValueError("回执与持久化逐项证据不符")
+            elif retry_evidence and retry_evidence[0].state in ("claimed", "started"):
+                raise TaskConflictError("中断恢复必须核实本次独测信箱的逐项证据")
         if retry_evidence is not None and results is not None:
             carried = {
                 item.check_id: item
                 for item in retry_evidence[0].results or ()
-                if item.outcome == "passed"
+                if item.outcome in ("passed", "failed")
             }
             if any(item != carried.get(item.check_id, item) for item in results):
                 raise ValueError("续测回执与原已通过的逐项证据不一致")
+            if any(
+                item.outcome == "failed" and (item not in results or status != "failed")
+                for item in carried.values()
+            ):
+                raise ValueError("中断恢复不能覆盖已确认失败")
         if (
             status in ("started", "passed")
             and _candidate_tree(db, run.task_id, run.developer_call_id, baseline, reported)
@@ -624,7 +850,11 @@ def record_pilot_tester_stage(
                 db, developer.PilotDeveloperRun(task_id=run.task_id, call_id=run.developer_call_id)
             )
         )
-    log_pilot_stage(f"pilot.tester.{status}", request_id=run.task_id)
+    event = f"pilot.tester.{status}"
+    if status == "blocked":
+        reason = describe_test_block(results or (), expected=len(run.check_ids))
+        event = f"pilot.tester.{reason}.blocked"
+    log_pilot_stage(event, request_id=run.task_id)
     if exhausted:
         log_pilot_stage("pilot.repair.exhausted", request_id=run.task_id)
 
@@ -634,14 +864,23 @@ def verify_tester_before_developer_transition(
     run: developer.PilotDeveloperRun,
     commit_id: str | None,
 ) -> None:
-    if not _has_runs(db):
-        return
-    row = db.execute(
-        "SELECT state, candidate_tree FROM pilot_tester_runs "
-        "WHERE task_id=? AND developer_call_id=?",
-        (run.task_id, run.call_id),
-    ).fetchone()
+    from .pilot_acceptance import _criteria, acceptance_evidence
+    from .pilot_codex import is_codex_candidate
+
+    row = (
+        db.execute(
+            "SELECT state, candidate_tree FROM pilot_tester_runs "
+            "WHERE task_id=? AND developer_call_id=?",
+            (run.task_id, run.call_id),
+        ).fetchone()
+        if _has_runs(db)
+        else None
+    )
     if row is None:
+        if commit_id is not None and (
+            is_codex_candidate(db, run.task_id) or _criteria(db, run.task_id)[0]
+        ):
+            raise TaskConflictError("送验缺少独测")
         return
     state, candidate_tree = row
     if state in ("claimed", "started"):
@@ -652,6 +891,10 @@ def verify_tester_before_developer_transition(
         tree = _git_commit("rev-parse", "--verify", f"{commit_id}^{{tree}}", root=developer._ROOT)
         if tree.returncode or tree.stdout.strip() != candidate_tree.encode("ascii"):
             raise ValueError("交付提交内容与独立测试候选树不符")
+        test = _read_run(db, run.task_id)
+        if test is None:
+            raise TaskConflictError("缺少交付独测")
+        acceptance_evidence(db, test.run, delivery=True)
 
 
 def stop_pilot_tester_on_release(db: sqlite3.Connection, task_id: str) -> bool:

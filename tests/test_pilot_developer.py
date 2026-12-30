@@ -2,17 +2,19 @@
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tomllib
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import Literal
 from unittest.mock import patch
 
 import pytest
 
-from backend.config import DevelopmentLogSettings, DevelopmentSettings
+from backend.config import DevelopmentLogSettings, DevelopmentSettings, get_development_settings
 from workbench.agents.pilot import PilotDecision
 from workbench.agents.pilot_tester import (
     PilotTestResult,
@@ -20,7 +22,9 @@ from workbench.agents.pilot_tester import (
     pilot_tester_role_args,
 )
 from workbench.logger import shutdown_llm_logging
+from workbench.models import codex_catalog
 from workbench.workflow import pilot_developer
+from workbench.workflow.agent_settings import RoleId, RoleSettings, get_task_agent_settings
 from workbench.workflow.entry import (
     PilotDeveloperRun,
     PilotDevelopmentHandoff,
@@ -30,6 +34,7 @@ from workbench.workflow.entry import (
     claim_pilot_tester,
     find_pilot_developer_run,
     find_pilot_tester_run,
+    preflight_pilot_development,
     record_pilot_codex_stage,
     record_pilot_developer_stage,
     record_pilot_tester_stage,
@@ -287,6 +292,128 @@ def test_project_codex_registers_both_execution_roles() -> None:
     assert roles["pilot_tester"]["description"] == pilot_tester_description()
 
 
+def _disable_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 保留夹具的隔离日志目录。
+    settings = get_development_settings().model_copy(update={"allow_writes": False})
+    monkeypatch.setattr("backend.config._development", settings)
+
+
+def _freeze_roles(*roles: RoleId) -> None:
+    """仅替换夹具快照，当前设置保持默认。"""
+    frozen = get_task_agent_settings(_TASK_ID)
+    assert frozen
+    frozen.roles.update(dict.fromkeys(roles, RoleSettings(model="gpt-test", effort="high")))
+    with lock_task_store() as db, db:
+        db.execute(
+            "UPDATE pilot_agent_settings SET snapshot=? WHERE task_id=?",
+            (frozen.model_dump_json(), _TASK_ID),
+        )
+
+
+def test_preflight_before_review_checks_paths_without_claim_or_approval(
+    developer_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handoff = _handoff(("workbench/workflow/planned.md",))
+
+    def check(**updates: object) -> None:
+        preflight_pilot_development(handoff=handoff.model_copy(update=updates))
+
+    with lock_task_store() as db:
+        before = tuple(db.iterdump())
+    check()
+    assert not (developer_project / "workbench").exists()
+    with pytest.raises(ValueError, match="仓库相对文件"):
+        check(allowed_paths=("workbench/docs/planned.md",))
+    with pytest.raises(ValueError, match="实际入口或调用方"):
+        check(entry_paths=("lost.md",))
+    with pytest.raises(TaskConflictError, match="版本"):
+        check(baseline_commit="0" * 40)
+    with monkeypatch.context() as other, pytest.raises(PermissionError):
+        other.setenv("CODEX_THREAD_ID", _OTHER)
+        check()
+    with monkeypatch.context() as disabled, pytest.raises(PermissionError, match="写入"):
+        _disable_writes(disabled)
+        preflight_pilot_development(handoff=handoff, direct=True)
+    with lock_task_store() as db:
+        assert tuple(db.iterdump()) == before
+    with workspace_write(developer_project, _OTHER), pytest.raises(WorkspaceBusyError):
+        check()
+    with pytest.raises(PermissionError, match="复核"):
+        _claim()
+    log_text = (tmp_path / "llm.jsonl").read_text("utf-8")
+    rows = [json.loads(line) for line in log_text.splitlines()]
+    assert [(row["request_id"], row["event"]) for row in rows] == [
+        (_TASK_ID, f"pilot.launch.{reason}.blocked")
+        for reason in ("paths", "paths", "baseline", "permission", "workspace")
+    ]
+    assert all(text not in log_text for text in ("planned.md", "lost.md", handoff.goal, _OTHER))
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_frozen_effort_drift_blocks_only_required_roles_outside_write_transaction(
+    developer_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direct: bool
+) -> None:
+    decision = _approve()
+    _freeze_roles("pilot_manager", "pilot_developer", "pilot_tester", "pilot_reviewer")
+    calls: set[str] = set()
+    unavailable = "pilot_reviewer" if direct else "pilot_developer"
+
+    def options(role: str) -> tuple[str, tuple[str, ...]]:
+        with closing(sqlite3.connect(tmp_path / "tasks.sqlite3", timeout=0)) as probe:
+            probe.execute("BEGIN IMMEDIATE")
+            probe.rollback()
+        calls.add(role)
+        return "gpt-test", () if role == unavailable else ("high",)
+
+    monkeypatch.setattr(codex_catalog, "agent_effort_options", options)
+    with pytest.raises(ValueError, match=unavailable):
+        preflight_pilot_development(handoff=_handoff(), direct=direct)
+
+    def start() -> None:
+        if direct:
+            _direct(decision, _handoff())
+        else:
+            _claim(decision)
+
+    with pytest.raises(ValueError, match=unavailable):
+        start()
+    with lock_task_store() as db:
+        assert db.execute("SELECT state FROM pilot_developer_runs").fetchone() == ("approved",)
+        assert not db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name='pilot_acceptance'"
+        ).fetchone()
+    with workspace_write(developer_project, _OTHER):
+        pass
+    unavailable = "pilot_manager"
+    start()
+    assert calls == {"pilot_tester", "pilot_reviewer"} | (set() if direct else {"pilot_developer"})
+    with lock_task_store() as db:
+        task, criteria = db.execute("SELECT task_id, criteria FROM pilot_acceptance").fetchone()
+        assert task == _TASK_ID and len(json.loads(criteria)) == 1
+        assert "检查已授权文档" not in criteria
+    rows = (tmp_path / "llm.jsonl").read_text("utf-8").splitlines()
+    assert [json.loads(row)["event"] for row in rows[:2]] == ["pilot.launch.settings.blocked"] * 2
+
+
+def test_launch_rechecks_frozen_tester_and_preserves_claim_on_model_drift(
+    developer_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _freeze_roles("pilot_tester")
+    model = "gpt-test"
+    monkeypatch.setattr(codex_catalog, "agent_effort_options", lambda role: (model, ("high",)))
+    run = _claim(_approve())
+    model = "gpt-other"
+    with pytest.raises(ValueError, match="pilot_tester"):
+        verify_pilot_developer_launch(run=run, authorized=True)
+    with pytest.raises(ValueError, match="pilot_tester"):
+        record_pilot_developer_stage(run=run, status="started")
+    with pytest.raises(WorkspaceBusyError), workspace_write(developer_project, _OTHER):
+        pytest.fail("启动检查受阻不能释放占用")
+    model = "gpt-test"
+    assert verify_pilot_developer_launch(run=run, authorized=True) == (_PATH,)
+    record_pilot_developer_stage(run=run, status="started")
+
+
 def test_developer_claim_refuses_missing_and_unmatched_review(
     developer_project: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -385,6 +512,7 @@ def test_developer_receipt_and_delivery_need_actual_stage_and_new_commit(
         (_TASK_ID, f"pilot.{stage}")
         for stage in (
             "developer.claimed",
+            "launch.workspace.blocked",
             "developer.started",
             "developer.ready",
             "tester.claimed",
@@ -541,9 +669,16 @@ def test_new_developer_requires_tester_while_legacy_ready_can_opt_in(
     commit = _commit_file(developer_project, _PATH, "candidate")
     with pytest.raises(ValueError, match="同号原生独立测试"):
         _complete(developer, commit)
-    # Simulate an existing ready row from before the tester table was introduced.
     with lock_task_store() as db:
         db.execute("DELETE FROM pilot_tester_runs WHERE task_id=?", (_TASK_ID,))
+    with pytest.raises(TaskConflictError, match="缺少独测"):
+        _complete(developer, commit)
+    # A legacy ready row predates both the tester requirement and the acceptance digest.
+    with lock_task_store() as db, db:
+        db.execute("DELETE FROM pilot_acceptance WHERE task_id=?", (_TASK_ID,))
+        db.execute(
+            "UPDATE pilot_developer_runs SET acceptance_digest=NULL WHERE task_id=?", (_TASK_ID,)
+        )
     if opt_in:
         _git(developer_project, "reset", "--mixed", base)
         tester = _claim_test(developer)
@@ -636,7 +771,7 @@ def test_developer_missing_launch_log_preserves_claim_and_requires_confirmed_rel
 
 
 def test_developer_launch_requires_live_owner_call_and_write_authorization(
-    developer_project: Path, monkeypatch: pytest.MonkeyPatch
+    developer_project: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     run = _claim(_approve())
     with pytest.raises(PermissionError, match="授权"):
@@ -650,11 +785,16 @@ def test_developer_launch_requires_live_owner_call_and_write_authorization(
             run=run.model_copy(update={"call_id": _OTHER}), authorized=True
         )
     with monkeypatch.context() as off:
-        off.setattr("backend.config._development", DevelopmentSettings(enabled=True))
+        _disable_writes(off)
         with pytest.raises(PermissionError, match="写入"):
             verify_pilot_developer_launch(run=run, authorized=True)
         with pytest.raises(PermissionError, match="写入"):
             record_pilot_developer_stage(run=run, status="started")
+    rows = (tmp_path / "llm.jsonl").read_text("utf-8").splitlines()
+    assert [json.loads(row)["event"] for row in rows] == [
+        "pilot.developer.claimed",
+        *(["pilot.launch.permission.blocked"] * 3),
+    ]
     assert verify_pilot_developer_launch(run=run, authorized=True) == (_PATH,)
     record_pilot_developer_stage(run=run, status="started")
     with pytest.raises(TaskConflictError, match="阶段"):
@@ -745,14 +885,18 @@ def test_older_developer_claim_can_start_without_handoff_table(developer_project
     run = _claim(_approve(), handoff=handoff)
     with lock_task_store() as db:
         db.execute("DROP TABLE pilot_developer_handoffs")
+        db.execute("DROP TABLE pilot_agent_settings")
     (developer_project / "entry.py").unlink()
     assert verify_pilot_developer_launch(run=run, authorized=True) == (_PATH,)
     record_pilot_developer_stage(run=run, status="started")
 
 
 def test_repair_can_start_after_original_entry_removed_within_scope(
-    developer_project: Path,
+    developer_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _freeze_roles("pilot_reviewer")
+    efforts = ("high",)
+    monkeypatch.setattr(codex_catalog, "agent_effort_options", lambda role: ("gpt-test", efforts))
     (developer_project / ".git/info/exclude").write_text("/output/temp/*\n", encoding="utf-8")
     first = _claim(_approve())
     record_pilot_developer_stage(run=first, status="started")
@@ -782,6 +926,13 @@ def test_repair_can_start_after_original_entry_removed_within_scope(
         review_pilot_test_failure(
             test_run=test, diagnosis="模拟入口缺失缺陷", execution_stopped=True, authorized=True
         )
+    efforts = ("low",)
+    with pytest.raises(ValueError, match="pilot_reviewer"):
+        claim_pilot_repair(test_run=test, decision=decision, authorized=True, role_available=True)
+    assert find_pilot_developer_run(task_id=first.task_id) == first
+    previous = find_pilot_tester_run(task_id=first.task_id)
+    assert previous and previous.run == test and previous.state == "failed"
+    efforts = ("high",)
     repair = claim_pilot_repair(
         test_run=test, decision=decision, authorized=True, role_available=True
     )
@@ -865,7 +1016,7 @@ def test_forged_direct_route_and_invalid_handoff_leave_no_claim(
     with pytest.raises(TaskConflictError, match="复核"):
         _direct(decision.model_copy(update={"reason": "伪造复核"}), _handoff())
     with monkeypatch.context() as off:
-        off.setattr("backend.config._development", DevelopmentSettings(enabled=True))
+        _disable_writes(off)
         with pytest.raises(PermissionError, match="写入"):
             _direct(decision, _handoff())
         with pytest.raises(PermissionError, match="写入"):

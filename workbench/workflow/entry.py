@@ -2,6 +2,7 @@
 
 from asyncio import CancelledError
 from collections.abc import Callable
+from contextlib import nullcontext
 from sqlite3 import Error as SQLiteError
 from subprocess import TimeoutExpired
 from threading import Lock
@@ -52,7 +53,9 @@ from .pilot_developer import (
     PilotDevelopmentHandoff,
     claim_pilot_developer,
     find_pilot_developer_run,
+    launch_check,
     parse_pilot_developer_plan,
+    preflight_pilot_development,
     record_pilot_developer_stage,
     reserve_direct_route,
     save_pilot_developer_review,
@@ -66,6 +69,7 @@ from .pilot_repair import (
 )
 from .pilot_repair import claim_pilot_repair as _claim_pilot_repair
 from .pilot_review import PilotReviewRun
+from .pilot_state import PilotState, read_pilot_state
 from .pilot_submissions import (
     PilotSubmission,
     get_pilot_owner,
@@ -80,6 +84,7 @@ from .pilot_tester import (
     PilotTesterRun,
     PilotTesterSnapshot,
     claim_pilot_tester,
+    find_pilot_test_progress,
     find_pilot_tester_run,
     record_pilot_tester_stage,
 )
@@ -98,6 +103,7 @@ __all__ = [
     "DevelopmentTask",
     "PilotDevelopmentHandoff",
     "PilotDeveloperRun",
+    "PilotState",
     "PilotSubmission",
     "PilotTesterRun",
     "PilotTesterSnapshot",
@@ -110,9 +116,12 @@ __all__ = [
     "find_pilot_developer_run",
     "find_pilot_repair_history",
     "find_pilot_submission",
+    "find_pilot_test_progress",
     "find_pilot_tester_run",
     "get_development_task",
     "list_development_task_ids",
+    "preflight_pilot_development",
+    "read_pilot_state",
     "record_pilot_codex_stage",
     "record_pilot_developer_stage",
     "record_pilot_tester_stage",
@@ -158,7 +167,8 @@ def verify_pilot_developer_launch(*, run: PilotDeveloperRun, authorized: bool) -
     from .pilot_native_run import require_unconfigured_native_launch
 
     paths = _verify_pilot_developer_launch(run=run, authorized=authorized)
-    require_unconfigured_native_launch(run.task_id, "developer")
+    with launch_check(run.task_id, "settings"):
+        require_unconfigured_native_launch(run.task_id, "developer")
     return paths
 
 
@@ -355,14 +365,16 @@ def record_pilot_codex_stage(
         not isinstance(decision, PilotDecision)
         or decision.action != "finish"
         or not PILOT_REQUEST_ID.fullmatch(decision.task_id)
-        or authorized is not True
     ):
         raise ValueError("桌面 Codex 须核对同次规划复核和本轮开发授权")
+    with launch_check(decision.task_id, "permission") if status == "started" else nullcontext():
+        if authorized is not True:
+            raise ValueError("桌面 Codex 须核对同次规划复核和本轮开发授权")
     if status not in ("started", "completed", "blocked", "failed", "interrupted"):
         raise ValueError("未知的桌面 Codex 阶段状态")
     require_pilot_submission_owner(decision.task_id)
     manager = parse_pilot_developer_plan(manager_report) if manager_report is not None else None
-    reserve_direct_route(decision, starts=status == "started", manager=manager, handoff=handoff)
+    reserve_direct_route(decision, status=status, manager=manager, handoff=handoff)
     configure_llm_logging(capture_development_snapshot().development.logging)
     log_pilot_stage(f"pilot.codex.{status}", request_id=decision.task_id)
 
