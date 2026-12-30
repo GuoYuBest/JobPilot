@@ -270,8 +270,11 @@ matrix = handoff.matrix
 assert matrix is not None
 checks = (
     PilotApprovedCheck(
-        "python", "pytest", ("tests/test_pilot_test_checks.py",),
-        acceptance=handoff.acceptance, scenarios=matrix.scenarios_for("python"),
+        "python",
+        "pytest",
+        ("tests/test_pilot_test_checks.py",),
+        acceptance=handoff.acceptance,
+        scenarios=matrix.scenarios_for("python"),
     ),
     PilotApprovedCheck("lint", "ruff", ("workbench/workflow/pilot_test_checks.py",)),
 )
