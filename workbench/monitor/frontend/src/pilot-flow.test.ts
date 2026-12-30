@@ -54,6 +54,17 @@ for (const label of ['规划复核通过，未记录开发接手', '规划复核
   })
 }
 
+test('桌面已交付但没有直连事件时，详情把缺失范围限定为日志', async t => {
+  const label = '桌面 Codex 已交付'
+  const { page, pushEvents, details } = await monitorWithStatus(t, { stage: 'codex', state: 'success', label })
+  await pushEvents([start, dispatched, ready, reviewed])
+  assert.ok(page.one('figcaption').textContent.includes(label))
+  assert.ok(details().textContent.includes(label))
+  assert.match(details().textContent, /接手日志未记录.*直连日志未记录/)
+  assert.doesNotMatch(details().textContent, /交付状态未记录|原聊天接手未记录/)
+  assert.equal(details().all('time').length, 0)
+})
+
 test('新轮次待人工批准不引用旧完成时间、交接连线和上轮错误，日志仍可查', async t => {
   const { page, pushEvents, details } = await monitorWithStatus(t, {
     stage: 'codex', state: 'blocked', label: '待人工批准', recovery: '请核实本次批准',

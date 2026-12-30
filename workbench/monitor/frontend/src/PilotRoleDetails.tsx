@@ -45,11 +45,11 @@ function roleEvidence(progress: PilotProgress, stage: StageKey): DetailRow[] {
     { title: '任务拆分', value: '阶段日志未记录' },
   ]
   if (stage === 'codex') return [
-    { title: '原聊天接手', value: codexHandoff?.event === 'pilot.codex.manual.started' ? '人工授权返修' :
+    { title: '接手日志', value: codexHandoff?.event === 'pilot.codex.manual.started' ? '人工授权返修' :
       codexHandoff ? (progress.repairClaim ? 'Codex 已接手返修' : 'Codex 已接手') : '未记录',
       timestamp: codexHandoff?.timestamp },
     ...(repairLabel ? [{ title: '返修记录', value: repairLabel }] : []),
-    status('codex', '交付状态'),
+    status('codex', '直连日志'),
     logged.some(item => item.key === 'tester') ? status('tester', '独测结果')
       : { title: '独立测试明细', value: '阶段日志未记录' },
     ...review,
