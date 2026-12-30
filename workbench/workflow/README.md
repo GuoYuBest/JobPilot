@@ -2,9 +2,37 @@
 
 [Pilot 工作流改进指南](workflow-improvements.md)对照近期返修记录和四个开源项目，说明如何提前核对验收覆盖、减少重复返修并验证改进效果。
 
+## 任务库只读检查
+
+研发流程、桌面登记和监测状态统一使用 [task_store](task_store.py) 的 `table_exists(db, name)` 检查已打开的 SQLite 主库。复用参数化的 `sqlite_schema` 查询，不把视图当表。缺表沿用调用方原有语义，数据库异常向上报告。跨表状态通过 `read_store_snapshot()` 固定同一快照，不建库、不结束外层事务。LangGraph 保存器管理独立的图检查点，不承担任务表的识别和授权。见[任务库回归](../../tests/test_task_store.py)。
+
 ## 在 Codex 中使用
 
 范围明确且本轮已授权修改的新任务，按 [Pilot 项目经理流程](../agents/README.md#pilot-项目经理)先做需求分析、任务拆分和规划复核。用户选择工作台开发时，原聊天宿主按[开发 Agent 交接](../agents/README.md#开发-agent)启动开发角色并负责验收。用 `Pilot 规划 ` 发起规划时，只汇报结果。
+
+## Codex 直连研发图
+
+原桌面宿主调用 [run_pilot_lifecycle](pilot_lifecycle.py)，全程使用首次生成的 `task_id` 和 `submission_id`。省略 `event` 在同一数据库快照只查原候选与当前阶段，不读取工作区建树。验收执行前仍核对实际文件。执行事件必须由宿主核实本轮授权并传入 `authorized=True`。从宿主收到的新材料只能用于核验，图不自行授权、改文件或创建提交。
+
+| 宿主事件 | 图的动作和暂停位置 |
+| --- | --- |
+| `PlanRequest(text)` | 登记需求并调用 Pilot。仅首次返回的 `plan` 决定允许宿主按原角色配置交给一位项目经理。重复请求返回首次登记的任务编号和状态 |
+| `ManagerReturn(text, dispatch, report)` | 核对首次决定、原任务与经理回执。复核成功停在 `approved` 等待开发授权。澄清或停止不能开工 |
+| `Development(decision, manager_report, handoff)` | 核对批准、基线、路径、写入开关及工作区，交给桌面 Codex。原宿主在图外实施、自检、停写 |
+| `Submit(development, execution_stopped, previous, checks, review_scope)` | 首次 `previous=None`，修订时填刚退回的开发调用。宿主已确认测试和审查角色可用、已批准检查范围时，传入检查与审查范围，并在图入口显式传入 `tester_available=True`，送验节点自动进入验收图。两者都省略则停在预检前 |
+| `Verify(run, checks, review_scope)` | 分开送验或原号再次进入时，同样须由宿主核实并在图入口传入 `tester_available=True`。按已签收状态核对，只有明确核实恢复条件时才额外传入原续测或续审凭据 |
+| `Repair(run, execution_stopped, manual)` | 确认独测失败或已定位审查缺陷后退回原 Codex。三轮后另核对本次人工授权。回到 `revising` 等待新候选，不重复接回 |
+| `Deliver(run, commit_id, execution_stopped)` | 原宿主核实停写、独测和审查通过，提交同树后传入提交号。交付验证通过才释放占用。查询 `completed` 可核对提交号 |
+
+结果的 `state` 提供同号验收状态、原因和恢复要求，`failed_checks` 归集正式失败项或已核实的前置断言失败，`defects` 仅列已签收的审查缺陷。正式回执同时含断言失败和技术受阻或缺项时，宿主核实逐项证据后将角色报告的 `failed` 和 `blocked` 统一视为受阻，仍列出已签收的失败项，整轮保持受阻并须人工核实，禁止直接返修或自动重试。原生和直连共用[签收判断](pilot_tester.py)。回查历史数据按相同规则读取，不改原记录。验收图复用已签收的结果前，用[检查清单](pilot_test_checks.py)核实目标、顺序和预算，缺证或更换参数均不能沿用。未签收进度不能作为返修依据。三个入口共用已有的 SQLite 独立文件锁，防止直连验收在正式认领前并发执行前置检查，不在任务库事务内等待角色。直连候选初测及续测都只允许验收图在当次预检通过后正式认领。初测事务核对原调用、检查点和预算。续测事务按本轮开发调用及恢复凭据复核原测试调用和预算，手工认领不能消耗续测机会。直连验收在释放候选锁前读取本轮状态。返回前若同一调用已出现其他预检原因、签收结果或修订，须回查原号。正式失败或缺陷签收后，若第一次读状态时已经被接回，也拒绝把后续返修当成本次验收结果。确认前置断言失败后禁止同树绕过，状态查询和研发图都按原树提示修订重新送验。原生开发仍由其授权宿主管理，直连图不能接管原生开发调用。
+
+[交接检查点](pilot_checkpoint.py)使用 LangGraph 1.3.3 的 `StateGraph`、`interrupt` 和官方 `SqliteSaver`。规划派发后、规划复核后、开发、送验、验收及返修后的宿主等待点存入原任务库旁的 `*.graph.sqlite3`。仅保存阶段、动作和绑定摘要，摘要关联宿主、提交标识、任务、候选、调用和签收状态。正文、授权内容、真实角色调用和 Git 操作都在可重放节点之外。查询不创建或改写检查点。首次接入、已消费但尚未转入下一阶段时，按原任务证据建立等待，不从已执行的节点重放。库损坏、等待内容错配时停止并回查。
+
+规划或复核的决定已签收，随后回读或检查点写入失败时，原宿主须接住 [PilotHandoffError](pilot_lifecycle.py) 并保管其 `decision`。异常文本和检查点不含决定正文。先停止派发，按原号查询阶段。排除故障后，原宿主可用已登记的相同 `PlanRequest` 核对或补建当前等待点，不再调用规划或复核。确认阶段与原决定相符后才可携带原凭据继续。旧等待点不能覆盖已签收的新阶段。丢失原决定时禁止凭摘要重建或重发。
+
+原宿主提交已授权事件后，先核对[任务凭据](pilot_state.py)、允许的动作和原中断编号，复读未变才可进入宿主执行节点。宿主接受并核实状态变化后，用 `Command(resume=...)` 确认该中断，再记录下一等待点。错号、缺少权限、角色不可用或原地回查都保留原中断。超过三轮只能从 `manual_approval` 等待点经本次人工授权恢复，原任务库仍在事务中检查调用、候选、签收和审批编号，审批不能重复使用。工作台验收的进程退出或外部调用结果未知时，仅可查询原记录或按已核实的恢复条件续测。检查点不能证明角色已经停止，也不能单独授权写入。
+
+[原任务库](pilot_submissions.py)保留执行证据。LangChain 继续负责 Pilot 调用和计量。模型回调及进程内检查点无法在调用前跨进程互斥。新任务在同一事务记录首次动作和决定摘要，`pilot_planning` 在调用复核前认领，决策与开发批准同事务签收，不保存需求正文。项目经理回执内的验收项重复时，在消耗复核机会前拒绝，可原号核对并提交正确的原始回执。定制经理已冻结的原回执不得改写或重派。复核回执已确认格式或动作错误时返回 `review_failed`，不得授权开发或重新派发。进程退出后只见 `reviewing` 时核实原调用，禁止重发。历史任务缺少首次摘要时不能从日志重建派发决定。
 
 ## 原任务恢复
 
@@ -62,7 +90,7 @@
 {"blocked_call_id":"原独测调用编号","execution_stopped":true,"recovery_verified":true,"recover_interrupted":true}
 ```
 
-新调用归档原状态和已存证据。每个检查仍要通过正式信箱核对。已确认通过或失败的项原样回显，失败不可改判为通过。缺项重新执行。已记录的未核实项只接受工具不可用、断流或满足提时限条件的超时，缺证和无法提高时限的项不能续测。原候选没有进度的旧版调用必须能核实原检查清单，原宿主另核时限，全部重测。已绑定的进度丢失或不一致时拒绝恢复。原技术续测与本入口共用每个开发候选一次的额度。恢复后仍须完整独测、只读审查和提交树核对。
+新调用归档原状态和已存证据。每个检查仍要通过正式信箱核对。已确认通过或失败的项原样回显，失败不可改判为通过。已激活检查会话的续测回显原失败，另有检查未执行或超时时，签收为受阻并保留已证实的失败，转人工核实。缺项重新执行。已记录的未核实项只接受工具不可用、断流或满足提时限条件的超时，缺证和无法提高时限的项不能续测。原候选没有进度的旧版调用必须能核实原检查清单，原宿主另核时限，全部重测。已绑定的进度丢失或不一致时拒绝恢复。原技术续测与本入口共用每个开发候选一次的额度。恢复后仍须完整独测、只读审查和提交树核对。
 
 #### 已签收受阻回执
 
@@ -88,16 +116,18 @@
 
 [预检](entry.py) `preflight_pilot_development` 核实路径、基线、权限、档位和占用。开工重查，锁外查档位。直连省略 `developer_available`，禁派开发。
 
-1. 停写后向 [submit_codex_candidate](pilot_codex.py) 提交原 `decision`、`manager_report`、`handoff`，`authorized`、`execution_stopped` 须为真。终态禁送。
+1. 停写后向 [submit_codex_candidate](pilot_codex.py) 提交原 `decision`、`manager_report`、`handoff`，`authorized`、`execution_stopped` 须为真。仅首次省略 `expected_call_id`，修订必须显式传入刚退回或前置断言失败的开发调用号，在原事务内核验。终态禁送。
 2. 用 `developer_run` 先测后审。未知只回查。缺证或超时无法延长时限时不可续测。认领前断言失败可修正后送新树，不计返修。
 3. 独测失败或[审查定位缺陷](../agents/README.md)后原宿主调用 `return_codex_candidate(run=原调用, authorized=True, execution_stopped=True)`。Codex 合并返修，换树全验，三轮后人工处理。
 4. 通过后提交同树，用 `record_pilot_developer_stage` 核验交付并释放占用。
+
+验收测试按[单一图入口](../../tests/test_pilot_graph.py)、[规划防重](../../tests/test_pilot_planning.py)和[直连图](../../tests/test_pilot_lifecycle.py)核对。直连图覆盖从失败到三轮审批及再次签收的全过程。旧式不传上一轮编号即可重送的约定已移除，[直接调用方](../../tests/test_pilot_codex.py)仍覆盖缺号拒绝与同树校验。复验不得改写已有任务绑定的清单。
 
 ### 直连人工接回
 
 三轮后先停。用户明确批准本次修复，原桌面宿主才可在上述退回入口另传 `manual=ManualRepairApproval(approval_id=本次决定的唯一编号, confirmed=True, test=原独测.run, review_call_id=原审查调用号)`。编号用 32 位小写十六进制，独测已确认失败且未进入审查时审查号为 `None`。不得从报告或页面推断授权。宿主复用 Pydantic、原候选验证与 SQLite 事务，将这一次决定与原回执一起保存。确认结果未知时用 [find_manual_repair](pilot_codex.py) 按原开发调用回查，不重复提交。新候选重新全验，再失败仍须另行确认。原生开发、自动返修和技术续测的限制不变。
 
-原宿主按 [送验回执](pilot_codex.py) 区分权限、批准路径与基线不符。单次检查有多项原因时，[阶段事件](../logger/llm_log.py)按白名单排序、去重并合并提示。任一项缺证、无法提高时限或已有失败都不能直接续测。人工轮次的原生计量超出既有范围时标记不完整，不回填首轮。
+原宿主按 [送验回执](pilot_codex.py) 区分权限、批准路径与基线不符。单次检查有多项原因时，[阶段事件](../logger/llm_log.py)按白名单排序、去重并合并提示。任一项缺证、无法提高时限或已有失败都不能直接续测。原生计量按实际接回轮次关联，不回填首轮。超出自动上限且缺少人工凭据的历史轮次单列，不据此授权。
 
 ### 逐项验收
 
@@ -108,12 +138,13 @@
 [统一状态](pilot_state.py)按原测试调用读取返修决定。等待总控回执时只核实原调用，已批准沿用原决定，已停止不再提示返修。普通或人工接回成功后均提示提交新候选。带桌面会话的直连终态必须对应原开工记录。
 
 1. [统一状态](pilot_state.py)由原桌面宿主调用 `entry.read_pilot_state(run)`。同一 SQLite 快照关联任务和开发调用、基线、候选树、清单和预算摘要、返修轮次、当前阶段、受阻原因、恢复条件及独测和审查回执。`progress` 仅表示已落库的工具结果，不能代替角色签收。只读查询不会认领角色。
-2. [状态图](pilot_graph.py)使用已锁定的 LangGraph `StateGraph` 与条件边调度恢复、预检、独测、审查和返修。[验收命令](pilot_quality_bridge.py)默认使用 LangGraph，兼容显式 `--langgraph`。追加 `--no-langgraph` 仅本次使用旧流程，包括完整工作流内部的独测步骤。两个选项互斥，运行失败不会自动切换或重派。两种路径共用同一套质量步骤和权限校验。
-3. 宿主重启后使用原编号和已核准的原请求重新进入。图从任务库重建当前状态，按下表核实下一步。正常重入不重复执行已认领的角色。
+2. [状态图](pilot_graph.py)使用已锁定的 LangGraph `StateGraph` 与条件边调度恢复、预检、独测、审查和返修。[验收命令](pilot_quality_bridge.py)统一由图编排。运行失败不切换引擎或重派，权限由原宿主核验。
+3. [审批与恢复回归](../../tests/test_pilot_checkpoints.py)跨进程核实真实等待点、脱敏、损坏和只读回查。签收时与历史回读时均核对已绑定的逐项实际时限，按获批顺序重建预算摘要，不能只看重入参数。图外不能通过拼装预检结果消耗续测机会。
+4. 宿主重启后使用原编号和已核准的原请求重新进入。图从任务库重建当前状态，按下表核实下一步。正常重入不重复执行已认领的角色。
 
-Python 宿主的 `serve_pilot_quality`、[run_pilot_quality_loop](pilot_quality.py) 和 [run_pilot_workflow](pilot_workflow.py) 同样默认启用。传 `use_langgraph=False` 切回旧流程，传 `True` 或省略均使用图。
+Python 宿主的 `serve_pilot_quality`、[run_pilot_quality_loop](pilot_quality.py) 和 [run_pilot_workflow](pilot_workflow.py) 共用该图，仅按宿主选择的范围执行。
 
-首次绑定前校验 1 至 32 项检查及目标。返修复验须与签收的候选树和原清单一致，续测须核实原独测调用及预算。误传续测编号、无效清单或签收后内容变化均不会写入成功检查点，更正后可沿用原任务。切换流程不解除已有记录的约束。
+首次绑定前校验 1 至 32 项检查及目标。返修复验须与签收的候选树和原清单一致，续测须核实原独测调用及预算。误传续测编号、无效清单或签收后内容变化均不会写入成功检查点，更正后可沿用原任务。
 
 验收由原宿主按任务启动，沿用原有标准输入协议。新进程自动采用默认值，无需在监测台另起服务。可用 `uv run --locked python -m workbench.workflow.pilot_quality_bridge --help` 查看参数。
 
@@ -130,7 +161,7 @@ Python 宿主的 `serve_pilot_quality`、[run_pilot_quality_loop](pilot_quality.
 | 独测已签收 | 复核原回执、清单和已绑定的检查预算。完整入口可接续审查，已有审查认领时沿用原调用。独测与审查发现的缺陷共用三轮额度，直连退回 Codex |
 | 审查已通过 | 原宿主仍须核验同树实际提交，图本身不签收交付 |
 
-检查工具在回复前把逐项结果存入原任务库。LangGraph 的进程内存储无法跨进程恢复，锁定环境没有独立 SQLite 检查点包。这里直接复用 [任务库](task_store.py) 和角色认领、签收及续测事务作为持久检查点，避免重复保存模型输出、执行器和异常。图每次重新构建，不依赖序列化的执行栈。原工作台关闭时仍可记录预检受阻，实际认领须通过启用校验。
+检查工具在回复前把逐项结果存入原[任务库](task_store.py)。宿主交接使用官方 SQLite 保存器。验收执行复用原角色认领、签收及续测事务，避免重复保存模型输出、执行器和异常。图每次重新构建，不依赖序列化的执行栈。原工作台关闭时仍可记录预检受阻，实际认领须通过启用校验。
 
 ### 可信桌面验收编排
 
@@ -140,7 +171,7 @@ Python 宿主的 `serve_pilot_quality`、[run_pilot_quality_loop](pilot_quality.
 uv run --locked python -X utf8 -m workbench.workflow.pilot_quality_bridge --pilot-workflow
 ```
 
-首条 JSON 沿用本节的开发调用、检查清单和宿主凭据，另提供 `review_scope`，填写本轮已核实的目标及审查验收条件。默认由 LangGraph 编排。命令末尾加 `--no-langgraph` 时，旧入口通过 LangChain Core 的 `RunnableLambda` 和 `RunnableBranch` 调用原质量循环。两种流程中，只有已签收的同号独测通过才能推进到独立只读审查。正常阶段推进沿用任务库与候选校验，需要判断是否返修时继续使用现有 Pilot 决策入口。
+首条 JSON 沿用本节的开发调用、检查清单和宿主凭据，另提供 `review_scope`，填写本轮已核实的目标及审查验收条件。由 LangGraph 编排，只有已签收的同号独测通过才能推进到独立只读审查。正常阶段推进沿用任务库与候选校验，需要判断是否返修时继续使用现有 Pilot 决策入口。
 
 - 原生测试尚未认领时，先用相同工作区沙箱和固定检查入口探测信箱写入与回显。测试命令使用已准备的锁定环境，关闭用户缓存和依赖同步。预检受阻返回 `preflight_blocked`，并在原请求日志记录固定原因。
 - 在批准检查清单中，可为最多三个关键 pytest 用例设置 `before_tester_claim: true`。每项须指定单个精确测试节点。宿主复用正式独测的固定工具，在同一候选树上先运行这些用例，失败或缺证时返回 `preflight_blocked` 和结构化结果，尚不认领测试 Agent。通过后认领绑定预检的树，正式独测继续执行已批准的完整清单。已有同树技术续测继续使用原回执。
@@ -148,7 +179,7 @@ uv run --locked python -X utf8 -m workbench.workflow.pilot_quality_bridge --pilo
 - 审查发现代码缺陷时，用现有回执摘要提供仓库相对路径和简短的脱敏定位理由。宿主核对改动范围和同一候选后让 Pilot 作出返修或停止决定。Pilot 批准后，工作流在同一任务启动开发 Agent，沿用原检查清单验证新候选并重新派发审查。缺少可核验定位或结果未知时，保留原记录等待核对。
 - `finished` 的 `review` 包含审查调用与状态。原宿主可用 [`find_pilot_review`](pilot_review.py) 只读回查。在 Workflow 下验收的任务须取得最新受测候选的审查通过回执才可交付。原宿主继续验证并登记实际提交。
 
-从 [CLI 回归](../../tests/test_pilot_workflow.py) 核对预检、独测证据、审查签收与重复调用。切换和回退见[入口测试](../../tests/test_pilot_graph.py)。原生 App Server、Pydantic、固定工具和 SQLite 继续核实实际权限、证据和状态。
+从 [CLI 回归](../../tests/test_pilot_workflow.py) 核对预检、独测证据、审查签收与重复调用。三种模式的范围和失败保护见[入口测试](../../tests/test_pilot_graph.py)。原生 App Server、Pydantic、固定工具和 SQLite 继续核实实际权限、证据和状态。
 
 #### 同候选只读续审
 
@@ -210,7 +241,7 @@ Python 宿主可用 [`run_pilot_quality_loop`](pilot_quality.py) 提供相同的
 
 ### 原生独测检查会话
 
-原聊天的可信宿主从 [pilot_test_checks.py](pilot_test_checks.py) 导入 `PilotApprovedCheck` 和 `open_pilot_test_checks`。在一个持续运行的宿主进程内认领、准备、启动、等待和结束会话。调用顺序如下。
+下例仅用于原生开发候选。直连候选须通过验收图，不能手工认领。原聊天的可信宿主从 [pilot_test_checks.py](pilot_test_checks.py) 导入 `PilotApprovedCheck` 和 `open_pilot_test_checks`。在一个持续运行的宿主进程内认领、准备、启动、等待和结束会话。调用顺序如下。
 
 ```python
 from workbench.workflow.entry import claim_pilot_tester, record_pilot_tester_stage

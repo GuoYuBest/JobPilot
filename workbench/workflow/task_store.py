@@ -272,6 +272,28 @@ def read_task_store() -> Iterator[sqlite3.Connection | None]:
             yield db
 
 
+def table_exists(db: sqlite3.Connection, name: str) -> bool:
+    """只查当前任务库的表，缺表与读取失败分别处理。"""
+    return (
+        db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone()
+        is not None
+    )
+
+
+@contextmanager
+def read_store_snapshot() -> Iterator[sqlite3.Connection | None]:
+    """固定跨表读取的同一快照，已有事务由外层负责结束。"""
+    with read_task_store() as db:
+        if db is None or db.in_transaction:
+            yield db
+            return
+        db.execute("BEGIN")
+        try:
+            yield db
+        finally:
+            db.rollback()
+
+
 def read_task_snapshot(request_id: str) -> DevelopmentTask | None:
     _check_request_id(request_id)
     with read_task_store() as db:

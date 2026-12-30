@@ -160,7 +160,7 @@ export function History({ traces, taskIds, taskStates, count, truncated, current
           return (
             <div key={trace.id}>
               {(!previous || !('events' in previous) || previous.startedAt.slice(0, 10) !== day) && (
-                <div className="day">{day}</div>
+                <div className="day">{day || '日志窗口外'}</div>
               )}
               <button
                 className="history-item"
@@ -180,7 +180,7 @@ export function History({ traces, taskIds, taskStates, count, truncated, current
                 <span className="history-metrics" title={nativeDetails || undefined}>
                   <span>耗时 {duration(trace.elapsedMs)}</span>
                   <span>{formatCount(tokens(trace))} Token</span>
-                  <span>工具 {formatCount(metrics ? metrics.toolCount : trace.toolCount)} 次</span>
+                  {trace.events.length > 0 && <span>工具 {formatCount(metrics ? metrics.toolCount : trace.toolCount)} 次</span>}
                   {metrics?.nativeElapsedMs !== undefined && <span>原生 {duration(metrics.nativeElapsedMs)}</span>}
                   {metrics?.partial && <span>部分计量</span>}
                 </span>

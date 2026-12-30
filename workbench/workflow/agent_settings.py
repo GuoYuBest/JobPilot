@@ -8,7 +8,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from backend.config import REASONING_EFFORTS, get_development_settings
 from backend.config.settings import CodexModel
 
-from .task_store import TaskConflictError, _check_request_id, lock_task_store, read_task_store
+from .task_store import (
+    TaskConflictError,
+    _check_request_id,
+    lock_task_store,
+    read_task_store,
+    table_exists,
+)
 
 type RoleId = Literal["pilot", "pilot_manager", "pilot_developer", "pilot_tester", "pilot_reviewer"]
 type RoleEffort = Literal["low", "medium", "high"]
@@ -58,15 +64,8 @@ class TaskAgentSettings(BaseModel):
         return self.roles[role]
 
 
-def _table_exists(db: sqlite3.Connection, name: str) -> bool:
-    return (
-        db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone()
-        is not None
-    )
-
-
 def _current(db: sqlite3.Connection | None) -> TaskAgentSettings:
-    if db is not None and _table_exists(db, "agent_settings"):
+    if db is not None and table_exists(db, "agent_settings"):
         row = db.execute("SELECT snapshot FROM agent_settings WHERE singleton=1").fetchone()
         if row is not None:
             return TaskAgentSettings.model_validate_json(row[0])
@@ -149,7 +148,7 @@ def get_task_agent_settings(task_id: str) -> TaskAgentSettings | None:
     _check_request_id(task_id)
     require_pilot_host()
     with read_task_store() as db:
-        if db is None or not _table_exists(db, "pilot_agent_settings"):
+        if db is None or not table_exists(db, "pilot_agent_settings"):
             return None
         row = db.execute(
             "SELECT submission.owner, settings.snapshot FROM pilot_agent_settings AS settings "

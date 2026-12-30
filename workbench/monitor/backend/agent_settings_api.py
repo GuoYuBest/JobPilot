@@ -38,7 +38,7 @@ class _Selection(BaseModel):
 
 class _Capabilities(BaseModel):
     model: str | None
-    efforts: tuple[str, ...]
+    efforts: tuple[RoleEffort, ...]
 
 
 class _AgentSettingsReply(BaseModel):
@@ -64,7 +64,7 @@ def _resolve(selection: _Selection | None = None) -> _AgentSettingsReply:
         capabilities = {}
         for role in ROLE_IDS:
             model, efforts = agent_effort_options(role)
-            capabilities[role] = _Capabilities(model=model, efforts=efforts)
+            capabilities[role] = _Capabilities.model_validate({"model": model, "efforts": efforts})
         if selection is None:
             snapshot = read_agent_settings()
         else:

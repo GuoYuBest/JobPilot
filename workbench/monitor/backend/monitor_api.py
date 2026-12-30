@@ -45,6 +45,7 @@ from .gemma_api import GEMMA_PATH, GemmaDashboard, read_gemma_dashboard
 from .knowledge_api import KNOWLEDGE_ROUTES, create_knowledge_router
 from .model_settings_api import MODEL_SETTINGS_PATH, create_model_settings_router
 from .monitor_events import EventBatch
+from .pilot_status import PilotStatus, read_pilot_status
 from .quiz_api import QUIZ_ROUTES, create_quiz_router
 from .rag_comparison import COMPARISON_PATH, RagComparison, read_rag_comparison
 from .rag_effects import Effects, read_effects
@@ -66,11 +67,13 @@ _logger = logging.getLogger("uvicorn.monitor")
 _DAILY_DETAIL_ROUTE = DAILY_PATH + "/{request_id}"
 _DAILY_DETAIL_PATH = re.compile(rf"{DAILY_PATH}/{TASK_ID_PATTERN}")
 _ROLES_PATH = "/api/roles"
+_PILOT_STATUS_PATH = "/api/pilot/status"
 _CODEX_CONFIG = Path(__file__).resolve().parents[3] / ".codex" / "config.toml"
 _JSON_ROUTES = (
     COMPARISON_PATH,
     DAILY_PATH,
     _ROLES_PATH,
+    _PILOT_STATUS_PATH,
     AGENT_SETTINGS_PATH,
     "/api/rag/effects",
     *KNOWLEDGE_ROUTES,
@@ -242,6 +245,16 @@ def create_app(
         ]
         roles.extend(_read_native_roles())
         return roles
+
+    @app.get(_PILOT_STATUS_PATH)
+    def get_pilot_status() -> list[PilotStatus]:
+        if not use_workspace:
+            raise HTTPException(503, "独立日志服务不访问 Pilot 任务。")
+        try:
+            return read_pilot_status()
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            _logger.error("Pilot 状态不可用 | type=%s", type(error).__name__)
+            raise HTTPException(503, "无法读取 Pilot 状态，请检查本机任务库。") from None
 
     @app.get("/api/events", response_model_exclude_none=True)
     def get_events() -> EventBatch:

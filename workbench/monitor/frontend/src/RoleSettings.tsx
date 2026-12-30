@@ -3,23 +3,20 @@ import { request, validText } from './json-request'
 import { useTaskRead } from './use-task-read'
 import { isObject } from './workflow'
 
+import {
+  roleIds, roleEfforts, type RoleId, type RoleEffort as Effort, type RoleSettings as RoleSetting,
+  type Capabilities, type AgentSettingsReply as Settings, type Selection,
+} from './pilot-contracts'
+
 const settingsPath = '/api/agent-settings'
-const labels = { low: '低', medium: '中', high: '高' }
-const roleIds = ['pilot', 'pilot_manager', 'pilot_developer', 'pilot_tester', 'pilot_reviewer'] as const
-type Effort = keyof typeof labels
-type RoleId = typeof roleIds[number]
-type RoleSetting = { effort: Effort | null; model: string | null }
-type Capabilities = { model: string | null; efforts: Effort[] }
-type Settings = {
-  revision: number; capabilities: Record<RoleId, Capabilities>; roles: Record<RoleId, RoleSetting>
-}
+const labels = { low: '低', medium: '中', high: '高' } satisfies Record<Effort, string>
 
 export function isConfigurableRole(value: string): value is RoleId {
   return roleIds.some(role => role === value)
 }
 
 function isEffort(value: unknown): value is Effort {
-  return value === 'low' || value === 'medium' || value === 'high'
+  return roleEfforts.some(effort => effort === value)
 }
 
 function isRoleSetting(value: unknown): value is RoleSetting {
@@ -92,7 +89,7 @@ export function RoleSettings({ role, name, saving, onSavingChange, onClose }: Ro
       const expectedModel = choice === null ? null : capability?.model
       const result = await request(settingsPath, isSettings,
         AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
-        { role, revision: config.revision, effort: choice, expected_model: expectedModel })
+        { role, revision: config.revision, effort: choice, expected_model: expectedModel } satisfies Selection)
       if (controller.signal.aborted) return
       if (result.revision <= config.revision || result.roles[role].effort !== choice
         || result.roles[role].model !== expectedModel) throw new Error('无法确认保存结果，请重新读取。')

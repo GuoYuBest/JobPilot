@@ -171,9 +171,7 @@ def test_native_metrics_whitelist_at_write_and_monitor_boundaries(tmp_path: Path
             )
         )
         writer.write(_line("pilot.native.manager.metrics", request_id="bad-request", **metrics))
-        writer.write(
-            _line("pilot.native.tester.metrics", request_id=request_id, native_round=4, **metrics)
-        )
+        writer.write(_line("pilot.repair.4.claimed", request_id=request_id))
         writer.write(_line("turn.completed", request_id=request_id, native_round=2, **metrics))
     with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
         body = client.get("/api/events").json()
@@ -190,6 +188,46 @@ def test_native_metrics_whitelist_at_write_and_monitor_boundaries(tmp_path: Path
     assert "native_round" not in events["pilot.native.manager.metrics"]
     assert "tool_count" not in events["turn.completed"]
     assert "native_round" not in events["turn.completed"]
+
+
+def test_manual_tester_round_preserves_only_safe_measured_values(tmp_path: Path) -> None:
+    request_id = "a" * 32
+    rounds = (0, 3, 4, 5, 2**53 - 1)
+    invalid = (-1, True, 4.5, "4", 2**53)
+    metrics = dict(
+        input_tokens=9,
+        cached_input_tokens=3,
+        output_tokens=1,
+        elapsed_ms=12,
+        tool_count=1,
+        failed_tool_count=0,
+        native_complete=True,
+    )
+    configure_llm_logging(DevelopmentLogSettings(directory=tmp_path))
+    try:
+        for number in (*rounds, *invalid):
+            log_pilot_native_metrics(request_id, "tester", {**metrics, "native_round": number})
+        log_pilot_native_metrics(request_id, "tester", {"native_round": 4, "elapsed_ms": 0})
+    finally:
+        shutdown_llm_logging()
+    with (tmp_path / "llm.jsonl").open("ab") as writer:
+        for number in invalid:
+            writer.write(
+                _line("pilot.native.tester.metrics", request_id=request_id, native_round=number)
+            )
+    with TestClient(create_app(tmp_path), base_url=_ORIGIN) as client:
+        body = client.get("/api/events").json()
+    assert body["skipped"] == len(invalid)
+    events = body["events"]
+    assert len(events) == len(rounds) + len(invalid) + 1
+    for number, event in zip(rounds, events[: len(rounds)], strict=True):
+        assert event["native_round"] == number
+        assert {name: event[name] for name in metrics} == metrics
+    for event in events[len(rounds) : -1]:
+        assert "native_round" not in event and event["native_complete"] is False
+        assert event.get("input_tokens") is None
+    assert events[-1]["native_round"] == 4 and events[-1]["elapsed_ms"] == 0
+    assert events[-1]["native_complete"] is False
 
 
 def test_workflow_rejects_raw_text_bad_references_and_forged_identity(tmp_path: Path) -> None:

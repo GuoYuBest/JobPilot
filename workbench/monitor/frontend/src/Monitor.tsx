@@ -24,6 +24,7 @@ import { buildPilotRequestEdges } from './PilotRequestFlow'
 import { PilotRoleDetails } from './PilotRoleDetails'
 import WorkflowEdgeDetails, { type WorkflowEdgeSelection } from './WorkflowEdgeDetails'
 import { workflowOverviewEdges } from './WorkflowOverview'
+import { readPilotStatus, applyPilotStatus } from './pilot-status'
 import type { PilotProgress } from './pilot-progress'
 import { LogPanel, allLogs, type LogFilter } from './LogPanel'
 import { mergeHistory, readRequestPin, requestHash, selectTrace } from './request-link'
@@ -123,7 +124,7 @@ function RequestView({ trace, traces, workflow, task, connected, pin, notices, t
   const [modes, setModes] = useState<GroupModes>({})
   const [filters, setFilters] = useState(allLogs)
   const [expanded, setExpanded] = useState(false)
-  const [tab, setTab] = useState<DetailTab>(task?.requires_execution_authorization ? 'request' : 'node')
+  const [tab, setTab] = useState<DetailTab>('node')
   const [planLink, setPlanLink] = useState<{ id: PlanSection }>()
   const [pilotStage, setPilotStage] = useState<PilotStage>()
   const [edgeSelection, setEdgeSelection] = useState<WorkflowEdgeSelection>()
@@ -311,7 +312,9 @@ export function Monitor() {
   const index = useTaskRead(readTaskIds, 15000, refreshKey, !monitoring)
   const summaries = useTaskRead(readTaskHistory, 15000, refreshKey, !monitoring)
   const taskIds = new Set([...(index.data ?? []), ...(summaries.data?.states?.keys() ?? [])])
-  const history = mergeHistory(traces, taskIds, summaries.data?.summaries)
+  const status = useTaskRead(readPilotStatus, 5000, refreshKey, !monitoring)
+  const visible = applyPilotStatus(traces, status.data, status.failed)
+  const history = mergeHistory(visible, taskIds, summaries.data?.summaries)
   const current = selectTrace(history, pinned)
   const trace = current && 'events' in current ? current : undefined
   const hasTask = current && taskIds.has(current.id)
@@ -360,6 +363,10 @@ export function Monitor() {
   }, [])
   const requestNotices = <>
     {notice}
+    {status.failed && <div className="notice row" role="alert">
+      无法核实研发进度，当前仅保留历史证据。
+      <button className="link" disabled={status.loading} onClick={status.refresh}>重新核实</button>
+    </div>}
     {summaries.failed && <div className="notice" role="status">
       暂时无法更新历史摘要，已保存的任务仍可单独查看。
     </div>}
@@ -512,7 +519,7 @@ export function Monitor() {
             />
           </>
         ) : pinned === null ||
-          (pinned !== undefined && connection === 'connected' && !unavailable && index.data) ? (
+          (pinned !== undefined && connection === 'connected' && !unavailable && index.data && status.data && !status.failed) ? (
           <>{requestNotices}<div className="empty" role="status">
             <FileClock size={36} />
             <h2>{pinned === null ? '请求链接无效' : '任务列表和当前日志窗口内未找到此请求'}</h2>
@@ -526,7 +533,7 @@ export function Monitor() {
           <>{requestNotices}<div className="empty">
             <FileClock size={36} />
             <h2>
-              {index.loading
+              {index.loading || status.loading
                 ? '正在读取任务列表'
                 : unavailable
                   ? '无法读取开发日志'
@@ -578,10 +585,10 @@ export function Monitor() {
             可按原摘要、角色、工具名、编号或来源搜索。旧请求没有保存原摘要时显示日志摘要。
             仅开始处理的角色计入实际调用，创建或复用实例只表示准备就绪。
           </p>
-          <h3>在原任务上答复</h3>
+          <h3>核对任务状态</h3>
           <p>
-            补充说明只保存答复。确认澄清后将只读规划，核对计划并勾选授权才能执行。
-            取消任务会停止后续步骤，已执行的操作不会回滚。遇到连接中断，请先重新读取任务并核对人工操作时间线。
+            当前进度和恢复提示来自本机任务记录。旧任务仅供查阅，可核对历史回执和人工操作时间线。
+            授权和恢复请回到原聊天处理。状态读取失败时先重新核实。
           </p>
           <h3>定位工具失败</h3>
           <p>

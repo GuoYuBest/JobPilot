@@ -99,7 +99,7 @@ test('缓存汇总按本侧明细统计首响，旧报告仍按阶段展示命�
   } }
   const replies = [[example, oldCase], [example], [{ ...example, platform: warmed }], [oldCase]]
   t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
-    if (path === '/api/tasks') return Response.json([])
+    if (path === '/api/tasks' || path === '/api/pilot/status') return Response.json([])
     assert.equal(options.method, 'GET')
     const current = { ...report, cases: replies.shift() }
     return Response.json({ report: current, reports: [current], skipped: 0 })

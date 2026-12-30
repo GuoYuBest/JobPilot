@@ -6,7 +6,7 @@ import sqlite3
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-from .task_store import TaskConflictError
+from .task_store import TaskConflictError, table_exists
 
 if TYPE_CHECKING:
     from .pilot_review import PilotReviewRun
@@ -83,9 +83,7 @@ def _criteria(db: sqlite3.Connection, task_id: str) -> tuple[list[str], str | No
         if _has_anchor(db)
         else None
     )
-    if db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_acceptance'"
-    ).fetchone():
+    if table_exists(db, "pilot_acceptance"):
         row = db.execute(
             "SELECT criteria,bindings FROM pilot_acceptance WHERE task_id=?", (task_id,)
         ).fetchone()

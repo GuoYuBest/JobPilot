@@ -2,7 +2,7 @@
 
 import re
 
-from .task_store import TASK_ID_PATTERN, lock_task_store, read_task_store
+from .task_store import TASK_ID_PATTERN, lock_task_store, read_task_store, table_exists
 
 _LIMIT = 4000
 
@@ -28,12 +28,7 @@ def save_request_summary(request_id: str, summary: str) -> None:
 
 def read_request_summaries() -> dict[str, str]:
     with read_task_store() as db:
-        if (
-            db is None
-            or not db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='request_summaries'"
-            ).fetchone()
-        ):
+        if db is None or not table_exists(db, "request_summaries"):
             return {}
         return {
             key: text

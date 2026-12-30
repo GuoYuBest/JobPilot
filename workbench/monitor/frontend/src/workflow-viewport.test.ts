@@ -6,7 +6,7 @@ import { mountMonitor } from './monitor-test-page.ts'
 import { id, other, timestamp } from './task-fixtures.ts'
 
 test('两张流程图共用缩放、适应画布和滚轮，切图后恢复初始视口', async t => {
-  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' || path === '/api/pilot/status' ? [] : {}))
   const { page, pushEvents, fire } = await mountMonitor(t, id)
   await pushEvents([{
     event: 'request.started', request_id: id, timestamp, level: 'INFO', message: '规划开始', role: 'pilot',
@@ -42,7 +42,7 @@ test('两张流程图共用缩放、适应画布和滚轮，切图后恢复初�
 })
 
 test('实时阶段替换按下的卡片后，视口捕获拖动并在外部释放后响应滚轮', async t => {
-  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' || path === '/api/pilot/status' ? [] : {}))
   const { page, browser, pushEvents } = await mountMonitor(t, id)
   const key = `jobpilot.monitor.viewport.v1.pilot.${id}`
   const saves: string[] = []
@@ -62,7 +62,8 @@ test('实时阶段替换按下的卡片后，视口捕获拖动并在外部释�
     setPointerCapture: capture,
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 600, height: 300 }),
   })
-  const formerCard = viewport.all('div').find(item => hasClass('workflow-node', item))!
+  const formerCard = viewport.all('div').find(item => hasClass('workflow-node', item))
+  assert.ok(formerCard, '待接手的节点必须在阶段变化前可见')
   const pointer = (type: string, clientX: number, clientY: number, pointerId = 7) =>
     Object.assign(new Event(type, { bubbles: true }), { button: 0, clientX, clientY, pointerId, isPrimary: true })
   await act(() => {
@@ -86,7 +87,7 @@ test('实时阶段替换按下的卡片后，视口捕获拖动并在外部释�
 })
 
 test('自定义画布在刷新后按请求和图类型恢复，适应画布清除旧视口', async t => {
-  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' || path === '/api/pilot/status' ? [] : {}))
   const { browser, page, pushEvents, refresh, fire } = await mountMonitor(t, id)
   const preferences = new Map<string, string>()
   Object.assign(localStorage, {

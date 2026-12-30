@@ -612,7 +612,9 @@ def checked_pilot_native_metrics(fields: dict[str, object]) -> dict[str, int | b
     """只保留固定的计量字段。相互依赖的数字必须同时通过校验。"""
     data: dict[str, int | bool] = {}
     round_number = fields.get("native_round")
-    if round_number is not None and (type(round_number) is not int or not 0 <= round_number <= 3):
+    if round_number is not None and (
+        type(round_number) is not int or not 0 <= round_number < 2**53
+    ):
         return {"native_complete": False}
     for name in PILOT_NATIVE_COUNTERS:
         value = fields.get(name)

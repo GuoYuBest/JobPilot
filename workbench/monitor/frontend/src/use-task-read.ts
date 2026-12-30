@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 
-// 只用于同源读取。切换页面或任务、重连、提交决定时丢弃在途旧快照，避免覆盖新版本。
+// 只用于同源读取。切换页面或任务、重连时丢弃在途旧快照，避免覆盖新版本。
 export function useTaskRead<T>(
   read: (signal: AbortSignal) => Promise<T>,
   intervalMs: number | ((data: T) => number),

@@ -9,7 +9,7 @@ import pytest
 import test_pilot_developer as dev
 from test_pilot_codex import _accept
 from test_pilot_developer import developer_project as developer_project
-from test_pilot_test_retry import _PASSED, _TIMEOUT, _blocked_run, _record, _retry
+from test_pilot_test_retry import _CHECKS, _PASSED, _TIMEOUT, _blocked_run, _record, _retry
 from test_pilot_workflow import _TARGET, _call, _fake_tester
 
 from workbench.monitor.backend.monitor_events import MonitorEvent
@@ -230,8 +230,15 @@ def test_coverage_binds_actual_results_and_review(
 def test_timeout_is_visible_before_retry(
     developer_project: Path, tmp_path: Path, seconds: int | None
 ) -> None:
+    check = (
+        PilotApprovedCheck("case4", "frontend_tests")
+        if seconds is None
+        else PilotApprovedCheck("case4", "pytest", _CHECKS[-1].targets, timeout_seconds=seconds)
+    )
     _blocked_run(
-        developer_project, (*_PASSED, _TIMEOUT.model_copy(update={"timeout_seconds": seconds}))
+        developer_project,
+        (*_PASSED, _TIMEOUT.model_copy(update={"timeout_seconds": seconds})),
+        checks=(*_CHECKS[:-1], check),
     )
     reason = "timeout" if seconds == 90 else "limit"
     assert f"pilot.tester.{reason}.blocked" in (tmp_path / "llm.jsonl").read_text("utf-8")

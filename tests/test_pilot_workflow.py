@@ -16,6 +16,7 @@ from unittest.mock import Mock
 
 import pytest
 import test_pilot_test_retry as retry
+from langgraph.config import get_config
 from test_pilot_developer import (
     _PATH,
     _complete,
@@ -104,13 +105,9 @@ def _request(run: PilotDeveloperRun, **updates: object) -> StringIO:
     )
 
 
-def _call(
-    run: PilotDeveloperRun, *, use_langgraph: bool = True, **updates: object
-) -> dict[str, Any]:
+def _call(run: PilotDeveloperRun, **updates: object) -> dict[str, Any]:
     stdout = StringIO()
-    bridge.serve_pilot_quality(
-        _request(run, **updates), stdout, pilot_workflow=True, use_langgraph=use_langgraph
-    )
+    bridge.serve_pilot_quality(_request(run, **updates), stdout, pilot_workflow=True)
     result: dict[str, Any] = json.loads(stdout.getvalue())
     assert result["event"] == "finished"
     return result
@@ -678,7 +675,6 @@ def test_pilot_does_not_review_unverified_or_changed_candidate(
         ("foreign_path", "review_defects", (1, 1, 0, 0)),
     ],
 )
-@pytest.mark.parametrize("use_langgraph", [False, True])
 def test_pilot_workflow_repairs_review_defect_via_single_line_cli(
     developer_project: Path,
     ready: PilotDeveloperRun,
@@ -687,7 +683,6 @@ def test_pilot_workflow_repairs_review_defect_via_single_line_cli(
     scenario: str,
     expected_status: str,
     expected_calls: tuple[int, int, int, int],
-    use_langgraph: bool,
 ) -> None:
     tester_runs: list[PilotTesterRun] = []
     reviewer_runs: list[PilotReviewRun] = []
@@ -702,7 +697,11 @@ def test_pilot_workflow_repairs_review_defect_via_single_line_cli(
     def execute(project: Path, check: checks.PilotApprovedCheck) -> PilotTestResult:
         assert project == developer_project
         assert check.targets == (_TARGET,) and check.check_id == "fixed"
-        return PilotTestResult(check_id=check.check_id, outcome=next(check_outcomes))
+        return PilotTestResult(
+            check_id=check.check_id,
+            outcome=next(check_outcomes),
+            timeout_seconds=DEFAULT_PYTHON_CHECK_TIMEOUT_SECONDS,
+        )
 
     def test_or_repair(
         task_id: str,
@@ -714,6 +713,8 @@ def test_pilot_workflow_repairs_review_defect_via_single_line_cli(
         on_started: Callable[[], None],
     ) -> str:
         assert authorized is True and task_id == run.task_id == ready.task_id
+        node = "tester" if isinstance(run, PilotTesterRun) else "repair"
+        assert get_config()["metadata"]["langgraph_node"] == node
         if isinstance(run, PilotDeveloperRun) and scenario == "repair_unstarted":
             repair_runs.append(run)
             raise PilotNativeRunError("模拟开发角色尚未确认启动")
@@ -799,15 +800,15 @@ def test_pilot_workflow_repairs_review_defect_via_single_line_cli(
             raise UnconfirmedResultError("模拟已签收但返回中断")
 
         monkeypatch.setattr(entry, "review_pilot_audit_defect", lose_decision_response)
-        assert _call(ready, use_langgraph=use_langgraph)["status"] == "unknown"
+        assert _call(ready)["status"] == "unknown"
         assert not repair_runs
         approved = entry.read_pilot_state(ready)
         assert approved.phase == "repair" and approved.reason == "repair_approved"
         assert approved.recovery == "claim_approved_repair" and approved.repair_round == 1
 
-    result = _call(ready, use_langgraph=use_langgraph)
+    result = _call(ready)
     assert result["status"] == expected_status
-    assert _call(ready, use_langgraph=use_langgraph) == result
+    assert _call(ready) == result
     if scenario in ("stop", "pilot_unknown"):
         decision = entry.read_pilot_state(ready)
         assert decision.phase == "repair" and decision.repair_round == 1

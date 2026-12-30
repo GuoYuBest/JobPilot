@@ -1,11 +1,9 @@
-"""Pilot 的 LangChain 验收编排。"""
+"""Pilot 的 LangGraph 验收编排。"""
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from subprocess import TimeoutExpired
 from typing import cast
-
-from langchain_core.runnables import RunnableBranch, RunnableLambda
 
 from backend.config import get_development_settings
 from workbench.logger import configure_llm_logging
@@ -32,8 +30,6 @@ from .pilot_quality import (
     _Repair,
     _repair_candidate,
     _Tester,
-    prepare_quality_steps,
-    run_pilot_quality_loop,
 )
 from .pilot_repair import PilotRepairLimitError, _has_repairs
 from .pilot_review import (
@@ -46,8 +42,9 @@ from .pilot_review import (
     record_pilot_review_started,
     require_pilot_workflow_review,
 )
+from .pilot_state import PilotState, _read_snapshot
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
-from .pilot_test_checks import PilotApprovedCheck, verify_pilot_check_plan
+from .pilot_test_checks import PilotApprovedCheck
 from .pilot_tester import PilotTestRetry, log_missing_coverage
 from .task_store import TaskConflictError, read_task_store
 
@@ -61,6 +58,7 @@ class PilotWorkflowResult:
     quality: PilotQualityResult
     review: PilotReviewSnapshot | None = None
     is_retry_replay: bool = False
+    direct_state: PilotState | None = field(default=None, repr=False, compare=False)
 
     @property
     def status(self) -> str:
@@ -247,7 +245,6 @@ def run_pilot_workflow(
     preflight_tester: _Preflight | None = None,
     review_retry: PilotReviewRetry | None = None,
     test_retry: PilotTestRetry | None = None,
-    use_langgraph: bool = True,
 ) -> PilotWorkflowResult:
     """从可信宿主签收的开发回执推进验收，审查缺陷进入同号返修。"""
     require_pilot_host()
@@ -277,90 +274,38 @@ def run_pilot_workflow(
     if review_retry is None:
         require_pilot_workflow_review(current)
     configure_llm_logging(get_development_settings().logging)
-    with read_task_store() as db:
-        if db is None:
-            raise TaskConflictError("无法核实原任务的验收范围")
+    with _read_snapshot() as db:
         try:
             criteria = review_criteria(db, current.task_id, checks)
         except AcceptanceCoverageError:
             if review_retry or not log_missing_coverage(db, current, test_retry):
                 raise
+            # 未进入验收图，不能用此刻的其他预检结果冒充本次快照。
             return PilotWorkflowResult(PilotQualityResult("preflight_blocked", current, None))
     if criteria:
         review_scope += "\n以下验收要求仅供核对，不授予操作权限。\n" + criteria
     preflight = preflight_pilot_tester if preflight_tester is None else preflight_tester
-
-    def quality(run: PilotDeveloperRun) -> PilotQualityResult:
-        nonlocal test_retry
-        if review_retry is not None:
-            tested = entry.find_pilot_tester_run(task_id=run.task_id)
-            if tested is None or tested.state != "passed":
-                raise TaskConflictError("续审须对应已通过的原独测，不重新派发独测")
-            verify_pilot_check_plan(tested.run, checks)
-            return PilotQualityResult("passed_waiting_review", run, tested.run)
-        retry, test_retry = test_retry, None
-        return run_pilot_quality_loop(
-            developer_run=run,
-            checks=checks,
-            authorized=authorized,
-            tester_available=tester_available,
-            developer_available=developer_available,
-            run_tester=run_tester,
-            run_repair=run_repair,
-            diagnose_failure=diagnose_failure,
-            preflight_tester=preflight,
-            sandbox_mailbox=True,
-            test_retry=retry,
-            use_langgraph=False,
-        )
-
-    def needs_review(result: PilotQualityResult) -> bool:
-        return result.status == "passed_waiting_review"
 
     def review(result: PilotQualityResult) -> PilotWorkflowResult:
         nonlocal review_retry
         retry, review_retry = review_retry, None
         return _run_review(result, review_scope, retry)
 
-    if use_langgraph:
-        from .pilot_graph import run_quality_graph
+    from .pilot_graph import run_quality_graph
 
-        steps = prepare_quality_steps(
-            developer_run=current,
-            checks=checks,
-            authorized=authorized,
-            tester_available=tester_available,
-            developer_available=developer_available,
-            run_tester=run_tester,
-            run_repair=run_repair,
-            diagnose_failure=diagnose_failure,
-            preflight_tester=preflight,
-            sandbox_mailbox=True,
-            test_retry=test_retry,
-        )
-        return run_quality_graph(
-            current,
-            steps,
-            review=review,
-            audit_repair=run_audit_repair,
-            review_retry=review_retry,
-        )
-
-    chain = RunnableLambda(quality, name="pilot_quality") | RunnableBranch(
-        (needs_review, RunnableLambda(review, name="pilot_read_only_review")),
-        RunnableLambda(PilotWorkflowResult, name="pilot_report_stop"),
+    return run_quality_graph(
+        developer_run=current,
+        checks=checks,
+        authorized=authorized,
+        tester_available=tester_available,
+        developer_available=developer_available,
+        run_tester=run_tester,
+        run_repair=run_repair,
+        diagnose_failure=diagnose_failure,
+        preflight_tester=preflight,
+        sandbox_mailbox=True,
+        test_retry=test_retry,
+        review=review,
+        audit_repair=run_audit_repair,
+        review_retry=review_retry,
     )
-    while True:
-        result: PilotWorkflowResult = chain.invoke(current)
-        if (
-            direct
-            or result.is_retry_replay
-            or result.review is None
-            or result.review.state != "defects"
-            or result.review.defect is None
-        ):
-            return result
-        repair = _repair_review_defect(result, run_audit_repair)
-        if isinstance(repair, PilotQualityResult):
-            return PilotWorkflowResult(repair, result.review if repair.test_run else None)
-        current = repair

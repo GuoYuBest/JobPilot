@@ -228,7 +228,7 @@ test('代码评测可直达、刷新只发 GET，区分无报告和失败，保�
     { reports: [{ ...report, cases: [measured] }], skipped: 0 }, {}, {},
   ]
   t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
-    if (path === '/api/tasks') return Response.json([])
+    if (path === '/api/tasks' || path === '/api/pilot/status') return Response.json([])
     assert.equal(options.method, 'GET')
     reads.push(path)
     return Response.json(replies.shift())
@@ -304,7 +304,7 @@ test('以左侧为基准，仅右侧显示数值大小箭头，相等时隐藏',
   } }] }
   let reads = 0
   t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
-    if (path === '/api/tasks') return Response.json([])
+    if (path === '/api/tasks' || path === '/api/pilot/status') return Response.json([])
     assert.equal(options.method, 'GET')
     assert.equal(path, '/api/swe/history')
     reads++
@@ -673,7 +673,7 @@ test('Gemma 辅助跟随工作台，区分实测、补读、静态、缺测与�
 
 test('历史接口不可用时显示最新报告和明确提示', async t => {
   t.mock.method(globalThis, 'fetch', async (path: string) => {
-    if (path === '/api/tasks') return Response.json([])
+    if (path === '/api/tasks' || path === '/api/pilot/status') return Response.json([])
     if (path === '/api/swe/history') return Response.json({}, { status: 503 })
     return Response.json({ report })
   })
@@ -699,7 +699,7 @@ test('两侧候选按来源显示完整本地时间，独立选择后刷新与�
   let history: (typeof all)[number][] = all
   let reads = 0
   t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
-    if (path === '/api/tasks') return Response.json([])
+    if (path === '/api/tasks' || path === '/api/pilot/status') return Response.json([])
     assert.equal(options.method, 'GET')
     assert.equal(path, '/api/swe/history')
     reads++

@@ -1,4 +1,4 @@
-import { useEffect, useState, type SyntheticEvent } from 'react'
+import { useState, type SyntheticEvent } from 'react'
 import { FileText, ListOrdered } from 'lucide-react'
 import { DispatchDetails, ProposedEffort } from './DispatchDetails'
 import { planRows, visibleResult } from './development-progress'
@@ -72,11 +72,8 @@ function Subtasks({
   )
 }
 
-function useSectionState(authorization?: number) {
-  const [open, setOpen] = useState(!!authorization)
-  useEffect(() => {
-    if (authorization) setOpen(true)
-  }, [authorization])
+function useSectionState() {
+  const [open, setOpen] = useState(false)
   return { open, onToggle: (event: SyntheticEvent<HTMLDetailsElement>) => setOpen(event.currentTarget.open) }
 }
 
@@ -93,9 +90,8 @@ export function usePlanDetails({ task, workflow, idleSince, live, readNotice }: 
 }) {
   const doc = planDocument(task, workflow)
   const rows = task ? planRows(task, live ? workflow : undefined) : workflow?.tasks ?? []
-  const authorization = task?.requires_execution_authorization ? task.revision : undefined
-  const documentSection = useSectionState(authorization)
-  const taskSection = useSectionState(authorization)
+  const documentSection = useSectionState()
+  const taskSection = useSectionState()
   const notice = readNotice ?? (!task && workflow === null ? '流程数据无效，暂时无法核实。' : undefined)
   return <>
     <details id="plan-document" {...documentSection}>

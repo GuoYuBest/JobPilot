@@ -30,7 +30,7 @@ from . import pilot_developer as developer
 from .confirm_delivery import _git_commit
 from .intent.output_schema import parse_role_output
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
-from .task_store import TaskConflictError, lock_task_store, read_task_store
+from .task_store import TaskConflictError, lock_task_store, read_task_store, table_exists
 from .workspace_write import workspace_scope
 
 if TYPE_CHECKING:
@@ -69,6 +69,19 @@ class PilotTesterSnapshot(BaseModel):
     results: tuple[PilotTestResult, ...] | None
 
 
+def _has_incomplete_results(results: tuple[PilotTestResult, ...], expected: int) -> bool:
+    return len(results) != expected or any(item.outcome == "unverified" for item in results)
+
+
+def resolve_test_state(
+    status: TesterState, results: tuple[PilotTestResult, ...] | None, *, expected: int
+) -> TesterState:
+    """签收的失败项与未核实项或缺项混合时，不能仅凭报告总状态进入返修。"""
+    if status == "failed" and results is not None and _has_incomplete_results(results, expected):
+        return "blocked"
+    return status
+
+
 class PilotTestRetry(BaseModel):
     """原宿主已核实退出与技术恢复的续测请求。"""
 
@@ -104,12 +117,7 @@ def require_pilot_tester(db: sqlite3.Connection, run: developer.PilotDeveloperRu
 
 
 def _has_runs(db: sqlite3.Connection) -> bool:
-    return (
-        db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_tester_runs'"
-        ).fetchone()
-        is not None
-    )
+    return table_exists(db, "pilot_tester_runs")
 
 
 def _read_run(db: sqlite3.Connection, task_id: str) -> PilotTesterSnapshot | None:
@@ -122,16 +130,18 @@ def _read_run(db: sqlite3.Connection, task_id: str) -> PilotTesterSnapshot | Non
     ).fetchone()
     if row is None:
         return None
+    verified = _RESULTS.validate_json(row[5], strict=True) if row[5] is not None else None
+    check_ids = _IDS.validate_json(row[3], strict=True)
     snapshot = PilotTesterSnapshot(
         run=PilotTesterRun(
             task_id=task_id,
             developer_call_id=row[0],
             call_id=row[1],
             candidate_tree=row[2],
-            check_ids=_IDS.validate_json(row[3], strict=True),
+            check_ids=check_ids,
         ),
-        state=row[4],
-        results=_RESULTS.validate_json(row[5], strict=True) if row[5] is not None else None,
+        state=resolve_test_state(row[4], verified, expected=len(check_ids)),
+        results=verified,
     )
     ids = snapshot.run.check_ids
     results = snapshot.results or ()
@@ -147,9 +157,12 @@ def _read_run(db: sqlite3.Connection, task_id: str) -> PilotTesterSnapshot | Non
     ):
         raise TaskConflictError("已存独测证据重复或与原检查不符")
     if snapshot.results is not None:
+        from .pilot_test_checks import verify_result_budget
+
         progress = _read_progress(db, snapshot.run)
         if progress and progress[1] is not None and snapshot.results != progress[1]:
             raise TaskConflictError("已存独测回执与逐项进度不一致")
+        verify_result_budget(db, snapshot.run, snapshot.results, progress)
     return snapshot
 
 
@@ -593,6 +606,8 @@ def claim_pilot_test_retry(
     role_available: bool,
 ) -> PilotTesterRun:
     """同树仅认领一次续测，归档原受阻回执或已确认停机的未签收调用。"""
+    from .pilot_codex import is_codex_candidate
+    from .pilot_quality import is_claiming_candidate
     from .pilot_test_checks import verify_pilot_test_retry_plan
 
     _require_test_launch(developer_run, authorized, role_available)
@@ -606,6 +621,10 @@ def claim_pilot_test_retry(
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         baseline, reported = _ready_development(db, developer_run.task_id, developer_run.call_id)
+        if is_codex_candidate(db, developer_run.task_id) and not is_claiming_candidate(
+            developer_run, retry
+        ):
+            raise TaskConflictError("直连续测须由验收图在本次预检通过后认领")
         previous = _blocked_test_for_retry(db, developer_run, retry)
         if (
             _candidate_tree(db, developer_run.task_id, developer_run.call_id, baseline, reported)
@@ -655,12 +674,7 @@ def claim_pilot_test_retry(
 
 
 def _read_retry_archive(db: sqlite3.Connection, run: PilotTesterRun) -> tuple[str, bytes] | None:
-    if (
-        db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_test_retries'"
-        ).fetchone()
-        is None
-    ):
+    if not table_exists(db, "pilot_test_retries"):
         return None
     row: tuple[str, bytes] | None = db.execute(
         "SELECT original_snapshot, attempt_digest FROM pilot_test_retries "
@@ -779,6 +793,7 @@ def record_pilot_tester_stage(
 ) -> None:
     """独立测试宿主按原生句柄、实际逐项工具证据及已退出状态记账。"""
     from .pilot_repair import is_last_pilot_repair
+    from .pilot_test_checks import verify_result_budget
 
     require_pilot_host()
     if not isinstance(run, PilotTesterRun) or status not in _TRANSITIONS:
@@ -808,8 +823,8 @@ def record_pilot_tester_stage(
         if report is not None and stored.state != "started":
             raise TaskConflictError("测试 Agent 原调用尚未核实启动")
         retry_evidence = _read_pilot_test_retry(db, run) if results is not None else None
+        progress = _read_progress(db, run) if results is not None else None
         if results is not None:
-            progress = _read_progress(db, run)
             if progress and progress[1] is not None:
                 if results != progress[1]:
                     raise ValueError("回执与持久化逐项证据不符")
@@ -823,35 +838,39 @@ def record_pilot_tester_stage(
             }
             if any(item != carried.get(item.check_id, item) for item in results):
                 raise ValueError("续测回执与原已通过的逐项证据不一致")
-            if any(
-                item.outcome == "failed" and (item not in results or status != "failed")
-                for item in carried.values()
+            failed = [item for item in carried.values() if item.outcome == "failed"]
+            if failed and (
+                not all(item in results for item in failed)
+                or (status != "failed" and not _has_incomplete_results(results, len(run.check_ids)))
             ):
                 raise ValueError("中断恢复不能覆盖已确认失败")
+        if results is not None:
+            verify_result_budget(db, run, results, progress)
         if (
             status in ("started", "passed")
             and _candidate_tree(db, run.task_id, run.developer_call_id, baseline, reported)
             != run.candidate_tree
         ):
             raise ValueError("测试候选内容已变化")
+        effective = resolve_test_state(status, results, expected=len(run.check_ids))
         db.execute(
             "UPDATE pilot_tester_runs SET state=?, results=? WHERE task_id=? AND call_id=?",
             (
-                status,
+                effective,
                 _RESULTS.dump_json(results).decode() if results is not None else None,
                 run.task_id,
                 run.call_id,
             ),
         )
         exhausted = (
-            status == "failed"
+            effective == "failed"
             and any(item.outcome == "failed" for item in results or ())
             and is_last_pilot_repair(
                 db, developer.PilotDeveloperRun(task_id=run.task_id, call_id=run.developer_call_id)
             )
         )
-    event = f"pilot.tester.{status}"
-    if status == "blocked":
+    event = f"pilot.tester.{effective}"
+    if effective == "blocked":
         reason = describe_test_block(results or (), expected=len(run.check_ids))
         event = f"pilot.tester.{reason}.blocked"
     log_pilot_stage(event, request_id=run.task_id)

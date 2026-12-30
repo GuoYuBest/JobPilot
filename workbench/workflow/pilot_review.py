@@ -29,7 +29,7 @@ from workbench.tools.tool_scope import redact_source
 from . import pilot_developer as developer
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
 from .pilot_tester import PilotTesterRun, _candidate_tree, _read_run
-from .task_store import TaskConflictError, lock_task_store, read_task_store
+from .task_store import TaskConflictError, lock_task_store, read_task_store, table_exists
 from .workspace_write import workspace_scope
 
 type PilotReviewOutcome = Literal["passed", "blocked", "defects"]
@@ -186,12 +186,7 @@ def _ensure_review_history(db: sqlite3.Connection) -> None:
 
 
 def _has_review_history(db: sqlite3.Connection) -> bool:
-    return (
-        db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_audit_history'"
-        ).fetchone()
-        is not None
-    )
+    return table_exists(db, "pilot_audit_history")
 
 
 def _has_review_retry(db: sqlite3.Connection) -> bool:
@@ -204,12 +199,7 @@ def _has_review_retry(db: sqlite3.Connection) -> bool:
 
 
 def _has_legacy_reviews(db: sqlite3.Connection) -> bool:
-    return (
-        db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_audit_runs'"
-        ).fetchone()
-        is not None
-    )
+    return table_exists(db, "pilot_audit_runs")
 
 
 def _get_review(
@@ -558,10 +548,7 @@ def verify_review_before_delivery(
     review = _get_review(db, developer_run.task_id)
     if review is None:
         if (
-            db.execute(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_audit_requirements'"
-            ).fetchone()
-            is not None
+            table_exists(db, "pilot_audit_requirements")
             and db.execute(
                 "SELECT 1 FROM pilot_audit_requirements WHERE task_id=?", (developer_run.task_id,)
             ).fetchone()

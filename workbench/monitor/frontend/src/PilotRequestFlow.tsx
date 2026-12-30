@@ -2,7 +2,7 @@ import { useId } from 'react'
 import { Activity, Bot, ClipboardCheck, Terminal } from 'lucide-react'
 
 import { clockTime, roleName } from './labels'
-import { pilotEventName, pilotRoundEvents, pilotTesterEvents } from './pilot-progress'
+import { pilotEventName, pilotRepairLabel, pilotRoundEvents, pilotTesterEvents } from './pilot-progress'
 import type { PilotProgress } from './pilot-progress'
 import type { LogEvent } from './trace'
 import type { WorkflowEdgeControls, WorkflowEdgeDetail } from './WorkflowEdgeDetails'
@@ -39,7 +39,8 @@ const eventEntry = (event: LogEvent) => ({
 })
 
 export function buildPilotRequestEdges(progress: PilotProgress): PilotRequestEdge[] {
-  const { events, stages, repairClaim } = progress
+  const { events, repairClaim } = progress
+  const stages = progress.loggedStages ?? progress.stages
   const controller = roles.plan.name
   const manager = roles.manager.name
   const edges: PilotRequestEdge[] = []
@@ -135,12 +136,20 @@ export default function PilotRequestFlow({ requestId, progress, edges, selected,
   onSelect: (stage: StageKey) => void
 }) {
   const arrow = useId()
-  const { stages, current, state, label, repairRound } = progress
+  const { stages, current, state, label } = progress
+  const repairLabel = pilotRepairLabel(progress)
   const review = stages.find(stage => stage.key === 'review')
   const stageRoles = stages.filter(stage => stage.key !== 'review')
+  // 规划复核与分派共用总控节点。没有分派日志时，仍可单独显示已核实的总控状态。
+  if (current.key === 'review' && !current.event) {
+    if (stageRoles[0]?.key === 'plan') stageRoles[0] = current
+    else stageRoles.unshift(current)
+  }
   const width = roleWidth + roleStep * (stageRoles.length - 1)
   const height = stageRoles.some(stage => stage.key === 'tester') ? 304 : 268
-  const active = stages.some(stage => stage.key === selected && stage.event) ? selected : current.key
+  const canSelect = (stage: PilotProgress['current']) => !!stage.event ||
+    (progress.loggedStages && (stage === current || progress.loggedStages.some(item => item.key === stage.key && item.event)))
+  const active = stages.some(stage => stage.key === selected && canSelect(stage)) ? selected : current.key
 
   return (
     <figure className="workflow-overview pilot-request-flow" aria-label="请求执行流程">
@@ -149,8 +158,7 @@ export default function PilotRequestFlow({ requestId, progress, edges, selected,
         <span className={`pill ${state}`} aria-live="polite">{label}</span>
         {progress.checkSummary && <span aria-live="polite">{progress.checkSummary}</span>}
         {progress.recovery && <span role="status">{progress.recovery}</span>}
-        {repairRound > 0 && <span className="pill">{repairRound > 3
-          ? '人工授权返修 · 计量不完整' : `第 ${repairRound} 轮返修`}</span>}
+        {repairLabel && <span className="pill">{repairLabel}</span>}
         {review?.event && <button type="button" className={`pill ${review.state}`}
           aria-pressed={selected === 'review'} aria-label={`${review.label} · 查看规划复核日志`}
           onClick={() => onSelect('review')}>{review.label}</button>}
@@ -179,7 +187,8 @@ export default function PilotRequestFlow({ requestId, progress, edges, selected,
           style={{ top: rowTop, gap: roleStep - roleWidth }}>
           {stageRoles.map(stage => {
             const { icon: Icon, kind } = roles[stage.key]
-            const name = stage.key === 'plan' || stage.key === 'manager' ? roles[stage.key].name : stage.name
+            const name = stage.key === 'plan' || stage.key === 'review' || stage.key === 'manager'
+              ? roles[stage.key].name : stage.name
             const timestamp = stage.event?.timestamp
             const live = stage.event && stage.state === 'running' ? ' live' : ''
             const className = `stage workflow-node ${stage.state}${live}${stage.key === active ? ' active' : ''}`
@@ -194,8 +203,8 @@ export default function PilotRequestFlow({ requestId, progress, edges, selected,
             return <li className="workflow-role" key={stage.key}
               style={{ width: roleWidth, height: rowBottom - rowTop }}
               aria-current={stage.key === current.key ? 'step' : undefined}>
-              {stage.event ? <button type="button" className={className}
-                aria-pressed={stage.key === active} aria-label={`${name} · ${stage.label} · 查看阶段日志`}
+              {canSelect(stage) ? <button type="button" className={className}
+                aria-pressed={stage.key === active} aria-label={`${name} · ${stage.label} · ${stage.event ? '查看阶段日志' : '查看角色详情'}`}
                 onClick={() => onSelect(stage.key)}>{card}</button> : <div className={className}>{card}</div>}
             </li>
           })}

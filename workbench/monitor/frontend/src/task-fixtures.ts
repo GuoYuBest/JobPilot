@@ -26,9 +26,9 @@ export const waiting: TaskView = {
   repair_rounds: 0,
   defect_batches: [],
   timeline: [],
-  actions: ['confirm', 'supplement', 'cancel'],
+  actions: [],
   requires_execution_authorization: false,
-  decision_token: 'fixture',
+  decision_token: null,
 }
 export const plan: TaskView = {
   ...waiting,
@@ -58,20 +58,18 @@ export const plan: TaskView = {
     { action: 'confirm', expected_revision: 3, authorized: false, timestamp },
   ],
   task_id: 2,
-  actions: ['confirm', 'cancel'],
-  requires_execution_authorization: true,
 }
 
 // 首测退回，复测通过后才第一次审查。审查再次退回，第二轮修复后通过。
 export function repairHistory() {
   const task: TaskView = {
     ...structuredClone(plan), revision: 26, phase: 'delivery', status: 'completed', completed_ids: [2, 1],
-    task_id: null, repair_rounds: 2, question: null, actions: [], decision_token: null,
+    task_id: null, repair_rounds: 2, question: null,
     defect_batches: [
       { test_id: 1, target_ids: [2], pending_ids: [] },
       { test_id: null, target_ids: [2], pending_ids: [] },
     ],
-    requires_execution_authorization: false, dispatch_runs: [], receipts: [],
+    dispatch_runs: [], receipts: [],
   }
   const events: LogEvent[] = []
   function record(event: string, fields: Partial<LogEvent> = {}) {
@@ -120,7 +118,7 @@ export function blockedReview(): TaskView {
   const closed = { test_id: 1, target_ids: [2], pending_ids: [] }
   return {
     ...plan, revision: 24, repair_rounds: 3, stop_reason: 'repair_limit',
-    question: '三轮修复后仍需人工核查。', actions: ['cancel'], requires_execution_authorization: false,
+    question: '三轮修复后仍需人工核查。',
     tasks: [
       { ...plan.tasks[0], dependsOn: [2, 3] }, plan.tasks[1],
       { ...plan.tasks[1], id: 3, role: 'backend_developer', title: '返回日期' },

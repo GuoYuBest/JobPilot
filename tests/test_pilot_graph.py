@@ -4,8 +4,10 @@ import json
 import sys
 from collections.abc import Callable
 from contextlib import redirect_stdout
+from contextvars import Context, copy_context
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -20,14 +22,15 @@ from test_pilot_workflow import _fake_tester, _request, _retry_request
 from test_pilot_workflow import ready as ready
 
 from backend.config import get_development_settings
-from workbench.workflow import entry, pilot_graph, pilot_quality, pilot_workflow
+from workbench.workflow import entry, pilot_graph, pilot_quality, pilot_tester, pilot_workflow
 from workbench.workflow import pilot_quality_bridge as bridge
 from workbench.workflow import pilot_test_checks as checks
 from workbench.workflow.pilot_developer import PilotDeveloperRun
 from workbench.workflow.pilot_native_run import PilotNativeRunError
 from workbench.workflow.pilot_review import PilotReviewRun
 from workbench.workflow.pilot_state import read_pilot_state
-from workbench.workflow.pilot_tester import PilotTesterRun, read_pilot_test_retry
+from workbench.workflow.pilot_tester import PilotTesterRun, PilotTestRetry, read_pilot_test_retry
+from workbench.workflow.task_store import TaskConflictError
 
 
 def test_state_separates_persisted_progress_from_receipts(
@@ -74,7 +77,6 @@ def _call(
     run: PilotDeveloperRun,
     mode: str = "--pilot-workflow",
     *,
-    engine: str = "",
     exit_code: int = 0,
     **updates: object,
 ) -> dict[str, Any]:
@@ -84,7 +86,7 @@ def _call(
     output = StringIO()
     with pytest.MonkeyPatch.context() as patch, redirect_stdout(output):
         patch.setattr(sys, "stdin", StringIO(json.dumps(payload) + "\n"))
-        assert bridge.main([flag for flag in (mode, engine) if flag]) == exit_code
+        assert bridge.main([mode] if mode else []) == exit_code
     if exit_code:
         assert not output.getvalue()
         return {}
@@ -94,20 +96,12 @@ def _call(
 
 
 @pytest.fixture
-def engine() -> str:
-    return ""
-
-
-@pytest.fixture
-def roles(
-    developer_project: Path, monkeypatch: pytest.MonkeyPatch, engine: str
-) -> tuple[Mock, Mock, Mock]:
+def roles(developer_project: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, Mock, Mock]:
     tester = _fake_tester(monkeypatch, developer_project)
     native = tester.side_effect
 
     def test(*args: object, **kwargs: object) -> str:
-        if engine != "--no-langgraph":
-            assert get_config()["metadata"]["langgraph_node"] == "tester"
+        assert get_config()["metadata"]["langgraph_node"] == "tester"
         return str(native(*args, **kwargs))
 
     def review(
@@ -118,8 +112,7 @@ def roles(
         on_started: Callable[[], None],
         **_: object,
     ) -> str:
-        if engine != "--no-langgraph":
-            assert get_config()["metadata"]["langgraph_node"] == "review"
+        assert get_config()["metadata"]["langgraph_node"] == "review"
         test = entry.find_pilot_tester_run(task_id=task_id)
         assert stage == "reviewer" and test and test.state == "passed"
         assert (
@@ -138,26 +131,20 @@ def roles(
 
 
 @pytest.mark.parametrize("mode", ["", "--native-tester", "--pilot-workflow"])
-@pytest.mark.parametrize("engine", ["", "--langgraph", "--no-langgraph"])
 def test_cli_preserves_entry_scope_and_never_redispatches(
     developer_project: Path,
     ready: PilotDeveloperRun,
     roles: tuple[Mock, Mock, Mock],
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
-    engine: str,
 ) -> None:
     probe, tester, reviewer = roles
-    forbidden = Mock(side_effect=AssertionError("旧流程的内外层都不能进入验收图"))
-    if engine == "--no-langgraph":
-        monkeypatch.setattr(pilot_graph, "run_quality_graph", forbidden)
     (developer_project / ".git/info/exclude").write_text(
         "/output/tests/*\n/output/temp/*\n", encoding="utf-8"
     )
 
     def stdio(run: PilotTesterRun, mailbox: str, on_started: Callable[[], None]) -> str:
-        if engine != "--no-langgraph":
-            assert get_config()["metadata"]["langgraph_node"] == "tester"
+        assert get_config()["metadata"]["langgraph_node"] == "tester"
         on_started()
         with redirect_stdout(StringIO()):
             assert checks.main((mailbox, "fixed")) == 0
@@ -165,38 +152,33 @@ def test_cli_preserves_entry_scope_and_never_redispatches(
 
     host = Mock(side_effect=stdio)
     monkeypatch.setattr(bridge._Host, "test", host)
-    _call(ready, mode, engine=engine, exit_code=1, authorized=False)
+    _call(ready, mode, exit_code=1, authorized=False)
     assert not read_pilot_state(ready).test
-    result = _call(ready, mode, engine=engine)
-    assert _call(ready, mode, engine=engine) == result
+    result = _call(ready, mode)
+    assert _call(ready, mode) == result
     full = mode == "--pilot-workflow"
     assert result["status"] == ("review_passed" if full else "passed_waiting_review")
     assert read_pilot_state(ready).phase == ("delivery" if full else "review")
     assert host.call_count == int(not mode) and tester.call_count == int(bool(mode))
     assert probe.call_count == reviewer.call_count == int(full)
-    forbidden.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "flags", [("--langgraph", "--no-langgraph"), ("--no-langgraph", "--langgraph")]
-)
-def test_cli_rejects_conflicting_engines_before_serving(
-    flags: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("flag", ["--langgraph", "--no-langgraph"])
+def test_cli_rejects_removed_flags_before_serving(
+    flag: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     serve = Mock()
     monkeypatch.setattr(bridge, "serve_pilot_quality", serve)
     with pytest.raises(SystemExit) as error:
-        bridge.main(flags)
+        bridge.main([flag])
     assert error.value.code == 2
     serve.assert_not_called()
 
 
-@pytest.mark.parametrize("options", [{}, {"use_langgraph": True}, {"use_langgraph": False}])
-def test_python_entry_points_select_engine_without_fallback(
+def test_python_entry_points_require_graph_without_fallback(
     ready: PilotDeveloperRun,
     roles: tuple[Mock, Mock, Mock],
     monkeypatch: pytest.MonkeyPatch,
-    options: dict[str, Any],
 ) -> None:
     probe, tester, reviewer = roles
     probe.return_value = False
@@ -212,32 +194,29 @@ def test_python_entry_points_select_engine_without_fallback(
         run_tester=tester,
         run_repair=Mock(),
         diagnose_failure=Mock(),
-        **options,
     )
 
-    def quality() -> str:
-        return pilot_quality.run_pilot_quality_loop(preflight_tester=probe, **arguments).status
+    def quality(**options: Any) -> None:
+        pilot_quality.run_pilot_quality_loop(preflight_tester=probe, **arguments, **options)
 
-    def workflow() -> str:
-        return pilot_workflow.run_pilot_workflow(
-            review_scope=request.review_scope, run_audit_repair=Mock(), **arguments
-        ).status
+    def workflow(**options: Any) -> None:
+        pilot_workflow.run_pilot_workflow(
+            review_scope=request.review_scope, run_audit_repair=Mock(), **arguments, **options
+        )
 
-    def serve() -> str:
-        output = StringIO()
-        bridge.serve_pilot_quality(_request(ready), output, pilot_workflow=True, **options)
-        return str(json.loads(output.getvalue())["status"])
+    def serve(**options: Any) -> None:
+        bridge.serve_pilot_quality(_request(ready), StringIO(), pilot_workflow=True, **options)
 
     for invoke in (quality, workflow, serve):
-        if options.get("use_langgraph", True):
-            with pytest.raises(RuntimeError, match="模拟验收图异常"):
-                invoke()
-            graph.assert_called_once()
-            graph.reset_mock()
-            probe.assert_not_called()
-        else:
-            assert invoke() == "preflight_blocked"
-            graph.assert_not_called()
+        for value in (True, False):
+            with pytest.raises(TypeError, match="use_langgraph"):
+                invoke(use_langgraph=value)
+        graph.assert_not_called()
+        with pytest.raises(RuntimeError, match="模拟验收图异常"):
+            invoke()
+        graph.assert_called_once()
+        graph.reset_mock()
+        probe.assert_not_called()
     tester.assert_not_called()
     reviewer.assert_not_called()
 
@@ -256,6 +235,94 @@ def test_graph_blocked_preflight_cannot_claim(
     probe.assert_called_once()
     tester.assert_not_called()
     reviewer.assert_not_called()
+
+
+def test_direct_graph_rejects_caller_supplied_steps_and_snapshots(
+    direct: PilotDeveloperRun, roles: tuple[Mock, Mock, Mock]
+) -> None:
+    before = read_pilot_state(direct)
+    approved = bridge._WorkflowStart.model_validate_json(_request(direct).read()).checks
+    forged = SimpleNamespace(snapshot=None, tree=before.candidate_tree)
+    callbacks = SimpleNamespace(
+        direct=True,
+        checks=approved,
+        retry=None,
+        preflight=Mock(return_value=forged),
+        test=Mock(return_value=pilot_quality.PilotQualityResult("failed", direct, None)),
+    )
+    with pytest.raises(TypeError):
+        Mock(wraps=pilot_graph.run_quality_graph)(direct, callbacks)
+    callbacks.preflight.assert_not_called()
+    callbacks.test.assert_not_called()
+    assert read_pilot_state(direct) == before
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_claim_context_expires_on_interruption_before_initial_or_retry_claim(
+    direct: PilotDeveloperRun,
+    roles: tuple[Mock, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    recover: bool,
+) -> None:
+    probe, tester, reviewer = roles
+    request = bridge._WorkflowStart.model_validate_json(_request(direct).read())
+    retry = None
+    if recover:
+        native = tester.side_effect
+        tester.side_effect = PilotNativeRunError("模拟角色失联")
+        assert _call(direct)["status"] == "unknown"
+        tester.side_effect = native
+        previous = read_pilot_state(direct).test
+        assert previous and previous.state == "claimed"
+        retry = PilotTestRetry(
+            blocked_call_id=previous.run.call_id,
+            execution_stopped=True,
+            recovery_verified=True,
+            recover_interrupted=True,
+        )
+    retry_payload = retry.model_dump() if retry else None
+    captured: list[Context] = []
+
+    def interrupt(*_: object) -> None:
+        assert get_config()["metadata"]["langgraph_node"] == "tester"
+        captured.append(copy_context())
+        raise RuntimeError("模拟认领前宿主中断")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pilot_tester, "_require_test_launch", interrupt)
+        _call(direct, exit_code=1, test_retry=retry_payload)
+    (stale,) = captured
+    before = read_pilot_state(direct)
+
+    def deny_replay() -> bool:
+        with pytest.raises(TaskConflictError, match="验收图"):
+            if retry:
+                stale.run(
+                    pilot_tester.claim_pilot_test_retry,
+                    developer_run=direct,
+                    checks=request.checks,
+                    retry=retry,
+                    authorized=True,
+                    role_available=True,
+                )
+            else:
+                stale.run(
+                    entry.claim_pilot_tester,
+                    developer_run=direct,
+                    check_ids=("fixed",),
+                    checks=request.checks,
+                    authorized=True,
+                    role_available=True,
+                )
+        assert read_pilot_state(direct) == before
+        return True
+
+    deny_replay()
+    probe.side_effect = deny_replay
+    assert _call(direct, test_retry=retry_payload)["status"] == "review_passed"
+    assert tester.call_count == 1 + int(recover)
+    assert probe.call_count == 2 + int(recover)
+    reviewer.assert_called_once()
 
 
 def test_graph_rejects_repair_drift_without_binding_preflight(

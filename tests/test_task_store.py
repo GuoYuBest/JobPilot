@@ -5,6 +5,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -24,8 +25,10 @@ from workbench.workflow.task_store import (
     TaskConflictError,
     TaskSession,
     open_task_store,
+    read_store_snapshot,
     read_task_snapshot,
     read_task_summaries,
+    table_exists,
 )
 
 
@@ -135,6 +138,8 @@ def test_read_snapshot_never_initializes_storage(task_path: Path) -> None:
     assert not list_development_task_ids()
     assert read_task_summaries() == ({}, 0)
     assert read_request_summaries() == {}
+    with read_store_snapshot() as snapshot:
+        assert snapshot is None
     assert not task_path.exists()
     with open_task_store() as db:
         with patch("sqlite3.connect") as connect:
@@ -144,6 +149,60 @@ def test_read_snapshot_never_initializes_storage(task_path: Path) -> None:
     with patch("sqlite3.connect", wraps=sqlite3.connect) as connect:
         assert read_task_snapshot(task.request_id) is None
         connect.assert_called_once_with(task_path.as_uri() + "?mode=ro", uri=True)
+
+
+def test_table_exists_checks_literal_table_names_and_propagates_errors(task_path: Path) -> None:
+    with open_task_store() as db:
+        db.execute("""CREATE TABLE "team's tasks" (id INTEGER)""")
+        db.execute("CREATE VIEW task_view AS SELECT request_id FROM tasks")
+        assert table_exists(db, "team's tasks")
+        assert not table_exists(db, "task_view")
+        assert not table_exists(db, "missing' OR 1=1 --")
+    with pytest.raises(sqlite3.ProgrammingError):
+        table_exists(db, "tasks")
+
+
+def test_store_snapshot_keeps_one_version_across_tables(task_path: Path) -> None:
+    with closing(sqlite3.connect(task_path, isolation_level=None)) as writer:
+        # 仅临时库使用 WAL，使另一连接能在两次读取之间完成提交。
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE runs (id INTEGER)")
+        writer.execute("CREATE TABLE receipts (id INTEGER)")
+        with read_store_snapshot() as db:
+            assert db is not None
+            assert db.execute("SELECT * FROM runs").fetchall() == []
+            with writer:
+                writer.execute("BEGIN")
+                writer.execute("INSERT INTO runs VALUES (1)")
+                writer.execute("INSERT INTO receipts VALUES (1)")
+            assert db.execute("SELECT * FROM receipts").fetchall() == []
+        with read_store_snapshot() as fresh:
+            assert fresh is not None
+            assert fresh.execute("SELECT * FROM receipts").fetchall() == [(1,)]
+            assert not table_exists(fresh, "tasks")
+
+
+@pytest.mark.parametrize("has_outer_transaction", [False, True])
+def test_store_snapshot_only_ends_its_own_transaction(
+    task_path: Path, has_outer_transaction: bool
+) -> None:
+    with open_task_store() as db:
+        if has_outer_transaction:
+            db.execute("BEGIN")
+        with read_store_snapshot() as snapshot:
+            assert snapshot is db and db.in_transaction
+            # 在复用的可写连接模拟误写，验证退出时不会提交。
+            db.execute("CREATE TABLE pending (id INTEGER)")
+        assert db.in_transaction == has_outer_transaction
+        assert table_exists(db, "pending") == has_outer_transaction
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            with read_store_snapshot() as snapshot:
+                assert snapshot is db and db.in_transaction
+                db.execute("SELECT * FROM missing")
+        assert db.in_transaction == has_outer_transaction
+        assert table_exists(db, "pending") == has_outer_transaction
+        db.rollback()
+        assert not table_exists(db, "pending")
 
 
 @pytest.mark.parametrize("missing", ["timestamp", "authorized", "history"])

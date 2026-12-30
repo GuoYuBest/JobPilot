@@ -3,7 +3,7 @@ import type { LogEvent, State } from './trace'
 const planningStages = ['plan', 'manager', 'review'] as const
 type StageKey = typeof planningStages[number] | 'codex' | 'developer' | 'tester'
 
-const stageLabels: Record<StageKey, string> = {
+export const stageLabels: Record<StageKey, string> = {
   plan: '接收与分派',
   manager: '项目经理',
   review: '规划复核',
@@ -16,10 +16,16 @@ type StageStatus = { state: State; label: string }
 type PilotStage = StageStatus & { key: StageKey; name: string; event?: LogEvent }
 export type PilotProgress = StageStatus & {
   stages: PilotStage[]
+  // 任务库快照没有事件时间。同轮日志单独供详情与连线取证。
+  loggedStages?: readonly PilotStage[]
   current: PilotStage
   events: readonly LogEvent[]
   repairRound: number
+  automaticRepairs?: number
+  manualRepairs?: number
+  unclassifiedRepairs?: number
   repairClaim?: LogEvent
+  checkCounts?: string
   checkSummary?: string
   recovery?: string
   audit?: StageStatus & { event: LogEvent }
@@ -234,6 +240,18 @@ export function pilotRoundEvents({ events, repairClaim }: PilotProgress): readon
   return repairClaim ? events.slice(events.lastIndexOf(repairClaim)) : events
 }
 
+export function pilotRepairLabel({
+  repairRound, automaticRepairs, manualRepairs, unclassifiedRepairs,
+}: PilotProgress) {
+  if (!repairRound) return
+  if (!manualRepairs && !unclassifiedRepairs) return `第 ${repairRound} 轮返修`
+  const parts = []
+  if (automaticRepairs !== undefined) parts.push(`自动返修 ${automaticRepairs} 轮`)
+  if (manualRepairs !== undefined) parts.push(`人工授权 ${manualRepairs} 次`)
+  if (unclassifiedRepairs) parts.push(`历史未分类 ${unclassifiedRepairs} 轮`)
+  return parts.join(' · ')
+}
+
 export function pilotTesterEvents(roundEvents: readonly LogEvent[]): readonly LogEvent[] {
   const tests = roundEvents.filter(row => row.event.startsWith('pilot.tester.'))
   const retry = tests.findIndex(row => isContinuation(row.event))
@@ -250,6 +268,7 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
   let isPilot = false
   let latest: PilotStage | undefined
   let repairRound = 0
+  let manualRepairs = 0
   let repairClaim: LogEvent | undefined
   let repairControl: LogEvent | undefined
   let audit: LogEvent | undefined
@@ -342,6 +361,7 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
       if (nextRound) {
         if (nextRound !== repairRound + 1 || (nextRound > repairClaims.size) !== authorized) continue
         repairRound = nextRound
+        if (authorized) manualRepairs++
         repairClaim = event
         repairControl = undefined
         audit = undefined
@@ -431,10 +451,12 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
     label: staleAudit ? '只读审查结果未确认' : ended && audit.event === 'pilot.audit.passed' ? '只读审查已通过' : auditStatus.label,
   }
   if (tester?.state === 'success' && (auditEvidence || execution?.state === 'failed')) tester.label = '独测已通过'
-  const checkSummary = checks && `本次已记录 ${checks.passed + checks.failed + checks.unverified} 项` +
-    ` · 通过 ${checks.passed} · 失败 ${checks.failed} · 未核实 ${checks.unverified}` +
+  const checkCounts = checks && `本次已记录 ${checks.passed + checks.failed + checks.unverified} 项` +
+    ` · 通过 ${checks.passed} · 失败 ${checks.failed} · 未核实 ${checks.unverified}`
+  const checkSummary = checkCounts && checkCounts +
     (tester?.event?.event === 'pilot.tester.started' ? ' · 整轮待签收' : '')
-  const progress = { stages, current, events: acceptedEvents, repairRound, repairClaim, audit: auditEvidence, checkSummary }
+  const progress = { stages, current, events: acceptedEvents, repairRound, repairClaim,
+    automaticRepairs: repairRound - manualRepairs, manualRepairs, audit: auditEvidence, checkCounts, checkSummary }
   const block = blocks.get(acceptedEvents.at(-1)?.event ?? '')
   if (block?.phase === 'launch' && current === tester && execution?.key === 'codex' && repairRound >= repairClaims.size)
     return { ...progress, state: 'blocked', label: block.label.replace('开工', '人工接回'),

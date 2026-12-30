@@ -1,6 +1,5 @@
 """桌面宿主认领、追踪并核验原生开发 Agent 的同号执行。"""
 
-import hashlib
 import os
 import re
 import sqlite3
@@ -33,12 +32,14 @@ from .intent.output_schema import parse_role_output
 from .intent.task_state import WorkspaceBusyError
 from .pilot_acceptance import _criteria, save_acceptance
 from .pilot_submissions import (
+    _create_planning,
     _has_submissions,
     get_pilot_owner,
     has_recorded_submission,
     require_pilot_host,
 )
-from .task_store import TaskConflictError, lock_task_store, read_task_store
+from .pilot_submissions import _digest as _digest
+from .task_store import TaskConflictError, lock_task_store, read_task_store, table_exists
 from .workspace_write import reserve_workspace_writer, workspace_scope
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -142,9 +143,7 @@ def verify_pilot_launch_settings(task_id: str, *, direct: bool) -> None:
 def _require_free_workspace(db: sqlite3.Connection, task_id: str) -> None:
     with launch_check(task_id, "workspace"):
         if (
-            db.execute(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_writers'"
-            ).fetchone()
+            table_exists(db, "workspace_writers")
             and db.execute(
                 "SELECT 1 FROM workspace_writers WHERE scope=?", (workspace_scope(_ROOT),)
             ).fetchone()
@@ -178,12 +177,7 @@ def preflight_pilot_development(*, handoff: PilotDevelopmentHandoff, direct: boo
 
 
 def _has_runs(db: sqlite3.Connection) -> bool:
-    return (
-        db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_developer_runs'"
-        ).fetchone()
-        is not None
-    )
+    return table_exists(db, "pilot_developer_runs")
 
 
 def _create_runs(db: sqlite3.Connection) -> None:
@@ -203,43 +197,78 @@ def _create_runs(db: sqlite3.Connection) -> None:
     ) STRICT""")
 
 
-def _digest(record: BaseModel) -> bytes:
-    return hashlib.sha256(record.model_dump_json().encode("utf-8")).digest()
+def reserve_pilot_manager_review(dispatch: PilotDecision) -> None:
+    """模型调用前抢占同号复核。旧登记没有首次决定，仅保留本次复核所用的摘要。"""
+    owner = get_pilot_owner()
+    task_id = dispatch.task_id
+    with lock_task_store() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if not has_recorded_submission(db, task_id, owner):
+            raise TaskConflictError("无法核实本轮 Pilot 提交")
+        if (
+            _has_runs(db)
+            and db.execute(
+                "SELECT 1 FROM pilot_developer_runs WHERE task_id=?", (task_id,)
+            ).fetchone()
+        ):
+            raise TaskConflictError("本次规划已复核，请核实原登记")
+        _create_planning(db)
+        claimed = db.execute(
+            "INSERT INTO pilot_planning(task_id, dispatch_digest, review_status) "
+            "VALUES (?, ?, 'reviewing') ON CONFLICT(task_id) DO UPDATE "
+            "SET review_status='reviewing' "
+            "WHERE initial_action='plan' AND dispatch_digest=excluded.dispatch_digest "
+            "AND review_status IS NULL",
+            (task_id, _digest(dispatch)),
+        )
+        if claimed.rowcount != 1:
+            raise TaskConflictError("首次规划决定不符或复核已受理，请核实原登记")
+
+
+def _close_manager_review(
+    db: sqlite3.Connection, dispatch: PilotDecision, status: str, digest: bytes | None
+) -> None:
+    if not has_recorded_submission(db, dispatch.task_id, get_pilot_owner()):
+        raise TaskConflictError("无法核实本轮 Pilot 提交")
+    updated = db.execute(
+        "UPDATE pilot_planning SET review_status=?, review_digest=? "
+        "WHERE task_id=? AND dispatch_digest=? AND review_status='reviewing'",
+        (status, digest, dispatch.task_id, _digest(dispatch)),
+    )
+    if updated.rowcount != 1:
+        raise TaskConflictError("复核决定与原登记不符或已签收")
+
+
+def record_pilot_manager_review_failure(dispatch: PilotDecision) -> None:
+    """仅签收已确认失败的复核，不生成决策或开发批准。"""
+    with lock_task_store() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        _close_manager_review(db, dispatch, "review_failed", None)
 
 
 def save_pilot_developer_review(
-    decision: PilotDecision, manager: PilotManagerReport | None
+    decision: PilotDecision, manager: PilotManagerReport | None, *, dispatch: PilotDecision
 ) -> None:
-    """只由校验并成功记录本轮复核的宿主入口调用。"""
-    with read_task_store() as read:
-        if read is None:
-            return
-        try:
-            owner = get_pilot_owner()
-        except PermissionError:
-            # 部署前记录只兼容原桌面直连，不发放原生角色认领。
-            return
-        if not has_recorded_submission(read, decision.task_id, owner):
-            return
+    """同一事务签收复核和开发批准。未知结果保留复核认领，不能再次调用模型。"""
+    if (
+        decision.task_id != dispatch.task_id
+        or (manager is not None and manager.task_id != dispatch.task_id)
+        or decision.action not in ("finish", "clarify", "stop")
+    ):
+        raise TaskConflictError("复核决定与原任务不符")
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
-        if not has_recorded_submission(db, decision.task_id, owner):
-            raise TaskConflictError("无法核实本轮 Pilot 提交")
+        _close_manager_review(db, dispatch, decision.action, _digest(decision))
+        if decision.action != "finish":
+            return
+        if manager is None or manager.status != "ready":
+            raise TaskConflictError("缺少本轮可交接的项目经理回执")
         _create_runs(db)
-        if decision.action == "finish" and manager is not None and manager.status == "ready":
-            db.execute(
-                "INSERT INTO pilot_developer_runs(task_id, decision_digest, manager_digest, state) "
-                "VALUES (?, ?, ?, 'approved') ON CONFLICT(task_id) DO UPDATE "
-                "SET decision_digest=excluded.decision_digest, "
-                "manager_digest=excluded.manager_digest "
-                "WHERE pilot_developer_runs.state='approved'",
-                (decision.task_id, _digest(decision), _digest(manager)),
-            )
-        else:
-            db.execute(
-                "DELETE FROM pilot_developer_runs WHERE task_id=? AND state='approved'",
-                (decision.task_id,),
-            )
+        db.execute(
+            "INSERT INTO pilot_developer_runs(task_id, decision_digest, manager_digest, state) "
+            "VALUES (?, ?, ?, 'approved')",
+            (decision.task_id, _digest(decision), _digest(manager)),
+        )
 
 
 def reserve_direct_route(
@@ -586,9 +615,7 @@ def _read_launch_paths(
     paths = _checked_launch_paths(_PATHS.validate_json(paths_json, strict=True))
     if not paths:
         raise TaskConflictError("无法核实开发 Agent 的核准路径")
-    if db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_developer_handoffs'"
-    ).fetchone():
+    if table_exists(db, "pilot_developer_handoffs"):
         handoff = db.execute(
             "SELECT entry_paths, caller_paths FROM pilot_developer_handoffs "
             "WHERE task_id=? AND call_id=?",

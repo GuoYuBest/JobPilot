@@ -3,12 +3,9 @@ import { test } from 'node:test'
 import { developmentProgress } from './development-progress.ts'
 import { mergeHistory, readRequestPin, requestHash, selectTrace } from './request-link.ts'
 import {
-  clarificationLength,
-  makeDecision,
   readTask,
   readTaskIds,
   readTaskSummaries,
-  sendDecision,
   TaskReadError,
   type TaskView,
 } from './task-api.ts'
@@ -26,7 +23,7 @@ test('开工核验只接受当前开发项的唯一布尔状态，旧接口仍�
     checks = valid
     const task = await readTask(id, signal)
     assert.deepEqual(task.preflight_checks, valid)
-    assert.deepEqual(makeDecision(task, 'confirm', '', true), makeDecision(plan, 'confirm', '', true))
+    assert.deepEqual(task.actions, [])
   }
   for (const invalid of [null, [{ task_id: 1, verified: true }], [{ task_id: 3, verified: true }],
     [{ task_id: 2, verified: 'true' }], [{ task_id: 2, verified: true, proof: {} }],
@@ -51,7 +48,7 @@ test('拒绝错位的调度建议和不可信的读取计数，建议不参与�
   let extra: Record<string, unknown> = { dispatch_runs: [run, review] }
   t.mock.method(globalThis, 'fetch', async () => Response.json({ ...plan, ...extra }))
   const task = await readTask(id, signal)
-  assert.deepEqual(makeDecision(task, 'confirm', '', true), makeDecision(plan, 'confirm', '', true))
+  assert.deepEqual(task.dispatch_runs, [run, review])
   const measured = { ...run, read_stats: stats, read_quality: quality }
   const linked = { ...run, agent_call_id: other }
   const receipt = { task_id: 1, kind: 'test', round: 0, message: '通过', agent_call_id: other }
@@ -245,8 +242,6 @@ test('刷新读取当前文档、依赖、已完成回执编号、时间线和�
     status: 'unconfirmed',
     task_id: 1,
     completed_ids: [2],
-    actions: ['cancel'],
-    requires_execution_authorization: false,
   }
   const get = t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
     assert.equal(path, '/api/tasks/' + id)
@@ -258,11 +253,8 @@ test('刷新读取当前文档、依赖、已完成回执编号、时间线和�
   assert.deepEqual(await readTask(id, signal), snapshot)
   snapshot.status = 'cancel_requested'
   snapshot.revision++
-  snapshot.actions = []
-  snapshot.decision_token = null
   assert.deepEqual(await readTask(id, signal), snapshot)
   assert.equal(get.mock.callCount(), 2)
-  assert.equal(makeDecision(snapshot, 'confirm', '', true), undefined)
   snapshot.delivery_commit = 'a'.repeat(40)
   await assert.rejects(readTask(id, signal))
   snapshot.status = 'completed'
@@ -287,11 +279,8 @@ test('拒绝跨任务、版本、角色、进度、授权、空值与依赖不�
     { revision: '7' },
     { status: 'unknown' },
     { pending_clarification: '旧答复' },
-    { decision_token: null },
-    { actions: ['other'] },
     { question: null },
     { scope: '' },
-    { requires_execution_authorization: false },
     { completed_ids: [2] },
     { task_id: 4 },
     { repair_rounds: 4 },
@@ -330,132 +319,47 @@ test('退回批次与修复轮数、角色和当前待修编号一致，达上�
   }
 })
 
-test('答复与补充的权限隔离，含已有补充、换行及 Unicode 字符计数', () => {
-  assert.equal(makeDecision(waiting, 'confirm', '  ', false), undefined)
-  assert.equal(makeDecision(waiting, 'supplement', '  ', false), undefined)
-  assert.deepEqual(makeDecision(waiting, 'supplement', ' 日期 ', true), {
-    action: 'supplement',
-    expected_revision: 2,
-    clarification: '日期',
-  })
-  assert.deepEqual(makeDecision(waiting, 'confirm', '日期', true), {
-    action: 'confirm',
-    expected_revision: 2,
-    authorize_execution: false,
-    clarification: '日期',
-  })
-  const saved = { ...waiting, pending_clarification: '字'.repeat(4094) }
-  assert.equal(clarificationLength(saved, '📅'), 4096)
-  assert.ok(makeDecision(saved, 'supplement', '📅', false))
-  assert.equal(makeDecision(saved, 'supplement', '日期', false), undefined)
-  assert.equal(makeDecision(saved, 'confirm', '新', false), undefined)
-  assert.deepEqual(makeDecision(saved, 'confirm', '', false), {
-    action: 'confirm',
-    expected_revision: 2,
-    authorize_execution: false,
-  })
-})
-
-test('保存后重读原任务才显示新时间线和待确认答复，旧授权不复用', async (t) => {
-  const stored: TaskView = {
-    ...waiting,
-    revision: 3,
-    pending_clarification: '城市',
-    decision_token: 'new-fixture',
-    timeline: [{ action: 'supplement', expected_revision: 2, timestamp, authorized: false }],
-  }
-  const calls: string[] = []
-  t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
-    calls.push(path)
-    if (!options.method) return Response.json(stored)
-    assert.deepEqual(JSON.parse(String(options.body)), {
-      action: 'supplement',
-      expected_revision: 2,
-      clarification: '城市',
-    })
-    return Response.json({
-      request_id: id,
-      action: 'supplement',
-      revision: 3,
-      status: 'waiting_confirmation',
-    })
-  })
-  assert.equal((await sendDecision(waiting, 'supplement', '城市', false)).error, false)
-  assert.equal(waiting.timeline.length, 0)
-  const fresh = await readTask(id, signal)
-  assert.deepEqual(calls, ['/api/tasks/' + id + '/decisions', '/api/tasks/' + id])
-  assert.deepEqual(fresh, stored)
-  assert.deepEqual(makeDecision(fresh, 'confirm', '', true), {
-    action: 'confirm',
-    expected_revision: 3,
-    authorize_execution: false,
-  })
-})
-
-test('执行需本版明确勾选，只传授权布尔值与版本，202 仅表示受理', async (t) => {
-  const post = t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
-    assert.equal(path, '/api/tasks/' + id + '/decisions')
-    assert.equal(options.method, 'POST')
+test('只接受历史只读契约，拒绝缺字段、授权标记、决策令牌和旧操作列表', async t => {
+  let payload: unknown = waiting
+  const reads = t.mock.method(globalThis, 'fetch', async (path: string, options: RequestInit) => {
+    assert.equal(path, '/api/tasks/' + id)
+    assert.equal(options.method, undefined)
+    assert.equal(options.headers, undefined)
+    assert.equal(options.body, undefined)
     assert.equal(options.mode, 'same-origin')
     assert.equal(options.redirect, 'error')
-    assert.deepEqual(options.headers, {
-      'Content-Type': 'application/json',
-      'X-JobPilot-Decision': 'fixture',
-    })
-    assert.deepEqual(JSON.parse(String(options.body)), {
-      action: 'confirm',
-      expected_revision: 7,
-      authorize_execution: true,
-    })
-    return Response.json({ action: 'confirm', request_id: id, revision: 8, status: 'ready' }, { status: 202 })
+    assert.equal(options.cache, 'no-store')
+    return Response.json(payload)
   })
-  await assert.rejects(sendDecision(plan, 'confirm', '', false))
-  await assert.rejects(sendDecision(plan, 'confirm', '不允许附带内容', true))
-  await assert.rejects(sendDecision(plan, 'supplement', '额外文字', true))
-  assert.equal(post.mock.callCount(), 0)
-  const result = await sendDecision(plan, 'confirm', '', true)
-  assert.match(result.text, /已受理/)
-  assert.doesNotMatch(result.text, /已完成/)
-  assert.equal(post.mock.callCount(), 1)
-})
-
-test('计划执行前取消不会夹带文字和权限，按已取消回执提示不回滚', async (t) => {
-  t.mock.method(globalThis, 'fetch', async (_: string, options: RequestInit) => {
-    assert.deepEqual(JSON.parse(String(options.body)), { action: 'cancel', expected_revision: 7 })
-    return Response.json({ action: 'cancel', request_id: id, revision: 8, status: 'cancelled' })
-  })
-  const result = await sendDecision(plan, 'cancel', '草稿', true)
-  assert.match(result.text, /不会回滚/)
-})
-
-test('状态冲突、令牌失效、无效回执和连接中断均不自动重发，不回显错误正文', async (t) => {
-  let code = 409
-  const post = t.mock.method(globalThis, 'fetch', async () => {
-    if (!code) throw Error('中断')
-    return Response.json(
-      { request_id: other, action: 'confirm', revision: 8, status: 'ready', detail: '私密' },
-      { status: code },
-    )
-  })
-  const errors = new Map([
-    [400, '请求格式错误'],
-    [403, '来源、版本令牌或权限不允许此次操作'],
-    [404, '未找到原任务'],
-    [409, '版本、答复或任务状态已冲突'],
-    [415, '请求格式不支持'],
-    [422, '请核对操作与必填内容'],
-  ])
-  for (code of [...errors.keys(), 503, 202, 0]) {
-    const previous = post.mock.callCount()
-    const submission = sendDecision(plan, 'confirm', '', true)
-    const reason = errors.get(code)
-    if (!reason) await assert.rejects(submission)
-    else {
-      const result = await submission
-      assert.ok(result.error)
-      assert.ok(result.text.includes(reason))
-      assert.doesNotMatch(result.text, /私密/)
+  const invalid = [
+    ...[undefined, null, {}, ['confirm'], ['cancel'], ['supplement'], ['other']].map(actions => ({ actions })),
+    ...[undefined, false, '', 'old-token'].map(decision_token => ({ decision_token })),
+    ...[undefined, null, true, 0, 'false'].map(requires_execution_authorization => ({ requires_execution_authorization })),
+    { actions: ['confirm', 'supplement', 'cancel'], decision_token: 'old-token' },
+    { actions: ['confirm', 'cancel'], decision_token: 'old-token', requires_execution_authorization: true },
+  ]
+  for (const view of [waiting, plan]) {
+    payload = view
+    assert.deepEqual(await readTask(id, signal), view)
+    for (const change of invalid) {
+      payload = { ...view, ...change }
+      await assert.rejects(readTask(id, signal))
     }
-    assert.equal(post.mock.callCount(), previous + 1)
   }
+  assert.equal(reads.mock.callCount(), 2 * (invalid.length + 1))
+})
+
+test('操作记录按版本升序回读，拒绝伪造动作、重复版本和越权历史', async t => {
+  const confirmed = { action: 'confirm', expected_revision: 7, timestamp, authorized: true }
+  const cancelled = { action: 'cancel', expected_revision: 11, timestamp, authorized: false }
+  let timeline = [...plan.timeline, confirmed, cancelled]
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    ...plan, status: 'cancelled', question: null, revision: 12, timeline,
+  }))
+  assert.deepEqual((await readTask(id, signal)).timeline, timeline)
+  for (timeline of [
+    [confirmed, confirmed], [cancelled, confirmed],
+    [{ ...confirmed, expected_revision: 12 }], [{ ...confirmed, timestamp: 'invalid' }],
+    [{ ...cancelled, authorized: true }], [{ ...cancelled, action: 'resume' }],
+  ]) await assert.rejects(readTask(id, signal))
 })

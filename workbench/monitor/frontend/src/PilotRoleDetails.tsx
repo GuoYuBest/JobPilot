@@ -1,6 +1,6 @@
 import { Activity, Bot, ClipboardCheck, Terminal } from 'lucide-react'
 import { clockTime, roleName } from './labels'
-import { pilotRoundEvents, pilotTesterEvents } from './pilot-progress'
+import { pilotRepairLabel, pilotRoundEvents, pilotTesterEvents } from './pilot-progress'
 import type { PilotProgress } from './pilot-progress'
 import './pilot-role-details.css'
 
@@ -23,27 +23,34 @@ type DetailRow = {
 }
 
 function roleEvidence(progress: PilotProgress, stage: StageKey): DetailRow[] {
+  const logged = progress.loggedStages ?? progress.stages
   const status = (key: StageKey, title: string): DetailRow => {
-    const entry = progress.stages.find(stage => stage.key === key)
+    const entry = logged.find(stage => stage.key === key)
     return { title, value: entry?.label ?? '未记录', timestamp: entry?.event?.timestamp }
   }
   const roundEvents = pilotRoundEvents(progress)
+  const repairLabel = pilotRepairLabel(progress)
   const codexHandoff = roundEvents.find(event => event.event === 'pilot.codex.started' ||
     event === progress.repairClaim && event.event.startsWith('pilot.codex.'))
   const developerHandoff = roundEvents.find(event => event.event === 'pilot.developer.started')
   const audit = progress.audit
-  const review = audit ? [{ title: '只读审查', value: audit.label, timestamp: audit.event.timestamp }] : []
+  const review = audit ? [{
+    title: '只读审查',
+    value: progress.loggedStages && audit.event.event === 'pilot.audit.started' ? '只读审查已开始' : audit.label,
+    timestamp: audit.event.timestamp,
+  }] : []
   if (stage === 'manager') return [
     status('manager', '规划回执'),
     { title: '需求文档', value: '阶段日志未记录' },
     { title: '任务拆分', value: '阶段日志未记录' },
   ]
   if (stage === 'codex') return [
-    { title: '原聊天接手', value: progress.repairRound > 3 ? '人工授权返修' :
+    { title: '原聊天接手', value: codexHandoff?.event === 'pilot.codex.manual.started' ? '人工授权返修' :
       codexHandoff ? (progress.repairClaim ? 'Codex 已接手返修' : 'Codex 已接手') : '未记录',
       timestamp: codexHandoff?.timestamp },
+    ...(repairLabel ? [{ title: '返修记录', value: repairLabel }] : []),
     status('codex', '交付状态'),
-    progress.stages.some(item => item.key === 'tester') ? status('tester', '独测结果')
+    logged.some(item => item.key === 'tester') ? status('tester', '独测结果')
       : { title: '独立测试明细', value: '阶段日志未记录' },
     ...review,
     { title: '提交版本', value: '阶段日志未记录' },
@@ -53,7 +60,7 @@ function roleEvidence(progress: PilotProgress, stage: StageKey): DetailRow[] {
     return [
       { title: '开发接手', value: developerHandoff ? '开发 Agent 已接手' : '未确认', timestamp: developerHandoff?.timestamp },
       { title: '开发自检', value: receipt ? '自检已回传' : '未记录', timestamp: receipt?.timestamp },
-      status('developer', '当前进度'),
+      status('developer', progress.loggedStages ? '开发日志' : '当前进度'),
     ]
   }
   if (stage === 'tester') {
@@ -65,7 +72,7 @@ function roleEvidence(progress: PilotProgress, stage: StageKey): DetailRow[] {
       { title: '逐项检查', value: progress.checkSummary ?? '由原聊天宿主核对' },
     ]
   }
-  const plan = progress.stages.find(item => item.key === 'plan')
+  const plan = logged.find(item => item.key === 'plan')
   return [
     status('plan', '调度决策'),
     { title: '委派对象', value: plan?.event?.event === 'pilot.plan.dispatched' ? roleDetails.manager.name : '未记录' },

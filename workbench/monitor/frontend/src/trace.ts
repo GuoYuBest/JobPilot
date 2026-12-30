@@ -342,7 +342,8 @@ function buildSteps(trace: Trace, now: number) {
 function addPilotMetrics(trace: Trace) {
   const expected = new Map<NativeSlot, { stage: NativeStage; round: number }>()
   const measurements = new Map<NativeSlot, LogEvent | undefined>()
-  const accepted = new Set(trace.pilot?.events)
+  const accepted = trace.pilot?.events ?? []
+  let nextAccepted = 0
   const hasCodexStage = trace.pilot?.stages.some(item => item.key === 'codex')
   let round = 0
   let uncertainClaim = false
@@ -351,7 +352,10 @@ function addPilotMetrics(trace: Trace) {
     'tool_count', 'failed_tool_count', 'native_complete'] as const
   const expect = (stage: NativeStage) => expected.set(`${round}:${stage}`, { stage, round })
   for (const row of trace.events) {
-    if (isCodexRepair(row.event) && accepted.has(row)) {
+    // 投影按原顺序保留有效事件。重复出现同一对象时，只消费实际接受的次数。
+    const observed = accepted[nextAccepted] === row
+    if (observed) nextAccepted++
+    if (isCodexRepair(row.event) && observed) {
       // Codex 返修只切换轮次，不产生原生开发计量。
       round++
       uncertainClaim = false
@@ -361,7 +365,7 @@ function addPilotMetrics(trace: Trace) {
     if (claim) {
       // 只有流程投影已经接受的认领证据才能把后续同名阶段归入新轮次。
       const claimedRound = Number(claim[1])
-      if (claimedRound === round + 1 && accepted.has(row)) {
+      if (claimedRound === round + 1 && observed) {
         round = claimedRound
         uncertainClaim = false
         expect('developer')
@@ -371,7 +375,7 @@ function addPilotMetrics(trace: Trace) {
       }
       continue
     }
-    if ((!round && !uncertainClaim) || accepted.has(row)) {
+    if ((!round && !uncertainClaim) || observed) {
       if (!round && (row.event === 'pilot.plan.dispatched' || row.event.startsWith('pilot.manager.')))
         expect('manager')
       if (!hasCodexStage && row.event.startsWith('pilot.developer.')) expect('developer')
@@ -381,7 +385,8 @@ function addPilotMetrics(trace: Trace) {
     if (!stage) continue
     const measuredRound = row.native_round === undefined ? 0 : row.native_round
     const slot: NativeSlot = `${round}:${stage}`
-    if (round > 3 || uncertainClaim || measuredRound !== round || (round && (stage === 'manager' || !expected.has(slot)))) {
+    if (!Number.isSafeInteger(measuredRound) || uncertainClaim || measuredRound !== round ||
+        (round && (stage === 'manager' || !expected.has(slot)))) {
       invalidMeasurement = true
       continue
     }

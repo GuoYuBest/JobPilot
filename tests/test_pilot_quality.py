@@ -3,6 +3,7 @@
 import json
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from subprocess import TimeoutExpired
 from unittest.mock import Mock
@@ -17,10 +18,12 @@ from test_pilot_repair import (
     _claim_repair,
     _first_test,
     _record_failed,
+    _review,
 )
 
 from backend.config import get_development_settings
 from workbench.agents.pilot_tester import PilotTestResult
+from workbench.tools.tool_scope import ToolError
 from workbench.workflow import entry, pilot_developer, pilot_quality, pilot_tester
 from workbench.workflow import pilot_test_checks as mailbox
 from workbench.workflow.intent.task_state import UnconfirmedResultError
@@ -110,11 +113,12 @@ def _run_quality(
     tester: Mock,
     repair: Mock,
     diagnosis: Mock,
+    checks: tuple[mailbox.PilotApprovedCheck, ...] = _APPROVED_CHECKS,
     test_retry: PilotTestRetry | None = None,
 ) -> PilotQualityResult:
     return run_pilot_quality_loop(
         developer_run=ready,
-        checks=_APPROVED_CHECKS,
+        checks=checks,
         authorized=True,
         tester_available=True,
         developer_available=True,
@@ -238,6 +242,58 @@ def test_technical_retry_runs_only_blocked_check_on_same_candidate(
     diagnosis.assert_not_called()
 
 
+def test_native_failed_report_with_timeout_blocks_repair_and_binds_signed_checks(
+    ready: PilotDeveloperRun, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failed = mailbox.PilotApprovedCheck(
+        _DEFECT.check_id, "pytest", ("tests/test_case.py::test_failure",), timeout_seconds=60
+    )
+    slow = mailbox.PilotApprovedCheck(
+        "slow", "pytest", ("tests/test_case.py::test_slow",), timeout_seconds=90
+    )
+    check = Mock(side_effect=[ToolError("check_failed", "1 failed", 1), ToolError("timeout")])
+    monkeypatch.setitem(mailbox._PYTHON, "pytest", check)
+    record = Mock(wraps=entry.record_pilot_tester_stage)
+    monkeypatch.setattr(entry, "record_pilot_tester_stage", record)
+    pilot = Mock(return_value=_REPAIR)
+    monkeypatch.setattr(entry, "_invoke_pilot", pilot)
+    tester, repair, diagnosis = _test_executor(capsys), Mock(), Mock(return_value=_DEFECT)
+    run = partial(_run_quality, ready, tester=tester, repair=repair, diagnosis=diagnosis)
+
+    blocked = run(checks=(failed, slow))
+    assert record.call_args.kwargs["status"] == "failed"
+    assert blocked.status == "blocked" and blocked.test_run is not None
+    saved = entry.read_pilot_state(ready)
+    assert saved.test and saved.test.state == "blocked" and saved.test.run == blocked.test_run
+    expected = (
+        PilotTestResult(check_id=failed.check_id, outcome="failed", timeout_seconds=60),
+        PilotTestResult(
+            check_id=slow.check_id, outcome="unverified", reason="timeout", timeout_seconds=90
+        ),
+    )
+    assert saved.test.results == blocked.test_results == expected
+    assert saved.reason == "mixed.timeout" and saved.recovery == "manual_check"
+    with pytest.raises(TaskConflictError):
+        _review(blocked.test_run)
+    longer = replace(slow, timeout_seconds=180)
+    for changed in (replace(slow, targets=("tests/test_case.py::test_other",)), longer):
+        with pytest.raises(TaskConflictError):
+            run(checks=(failed, changed))
+    retry = PilotTestRetry(
+        blocked_call_id=blocked.test_run.call_id, execution_stopped=True, recovery_verified=True
+    )
+    with pytest.raises(TaskConflictError, match="已确认失败"):
+        run(checks=(failed, longer), test_retry=retry)
+    assert run(checks=(failed, slow)) == blocked
+    assert entry.read_pilot_state(ready) == saved
+    assert entry.find_pilot_repair_history(task_id=ready.task_id) == ()
+    assert check.call_count == 2
+    tester.assert_called_once()
+    diagnosis.assert_not_called()
+    pilot.assert_not_called()
+    repair.assert_not_called()
+
+
 @pytest.mark.parametrize("passes", [True, False])
 def test_approved_acceptance_runs_before_formal_claim(
     ready: PilotDeveloperRun,
@@ -248,7 +304,11 @@ def test_approved_acceptance_runs_before_formal_claim(
     early = mailbox.PilotApprovedCheck(
         _CHECKS[0], "pytest", ("tests/test_case.py::test_acceptance",), before_tester_claim=True
     )
-    outcome = PilotTestResult(check_id=early.check_id, outcome="passed" if passes else "failed")
+    outcome = PilotTestResult(
+        check_id=early.check_id,
+        outcome="passed" if passes else "failed",
+        timeout_seconds=mailbox._effective_timeout(early),
+    )
 
     def preflight(_root: Path, check: mailbox.PilotApprovedCheck) -> PilotTestResult:
         assert check == early and entry.find_pilot_tester_run(task_id=ready.task_id) is None
@@ -256,7 +316,11 @@ def test_approved_acceptance_runs_before_formal_claim(
 
     monkeypatch.setattr(pilot_quality, "_execute_check", preflight)
     formal = Mock(
-        side_effect=lambda _root, check: PilotTestResult(check_id=check.check_id, outcome="passed")
+        side_effect=lambda _root, check: PilotTestResult(
+            check_id=check.check_id,
+            outcome="passed",
+            timeout_seconds=mailbox._effective_timeout(check),
+        )
     )
     monkeypatch.setattr(mailbox, "_execute_check", formal)
     tester = _test_executor(capsys)

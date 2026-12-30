@@ -77,14 +77,11 @@ def release_stopped_workspace(root: Path, request_id: str) -> bool:
     scope = workspace_scope(root)
     with _lock_workspace(scope), task_store.lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
-        table = db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_writers'"
-        ).fetchone()
         owner = (
             db.execute(
                 "SELECT request_id FROM workspace_writers WHERE scope=?", (scope,)
             ).fetchone()
-            if table
+            if task_store.table_exists(db, "workspace_writers")
             else None
         )
         if owner is not None and owner[0] != request_id:

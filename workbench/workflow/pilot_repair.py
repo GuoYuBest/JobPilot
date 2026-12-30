@@ -38,7 +38,7 @@ from .pilot_tester import (
     _snapshot_candidate,
     require_pilot_tester,
 )
-from .task_store import TaskConflictError, lock_task_store, read_task_store
+from .task_store import TaskConflictError, lock_task_store, read_task_store, table_exists
 
 type _RoundNumber = Annotated[int, Field(ge=1, le=MAX_REPAIR_ROUNDS)]
 type _RepairState = Literal["reserved", "approved", "stopped", "claimed"]
@@ -79,12 +79,7 @@ class PilotRepairRecord(BaseModel):
 
 
 def _has_repairs(db: sqlite3.Connection) -> bool:
-    return (
-        db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_repair_runs'"
-        ).fetchone()
-        is not None
-    )
+    return table_exists(db, "pilot_repair_runs")
 
 
 def _create_repairs(db: sqlite3.Connection) -> None:

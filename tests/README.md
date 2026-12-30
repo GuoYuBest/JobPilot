@@ -84,7 +84,9 @@ Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。
 
     uv run --locked pytest tests/test_task_store.py tests/test_task_decisions.py tests/test_development.py tests/test_monitor_api.py tests/test_intent_router.py tests/test_work_plan.py tests/test_llm_logger.py tests/test_context_store.py tests/test_context_compression.py tests/test_settings.py tests/test_codex_timeout.py
 
-- [原任务人工决策](acceptance.md#原任务人工决策)由[任务库测试](test_task_store.py)跨进程读取快照，[决策测试](test_task_decisions.py)用 FastAPI TestClient 检查同源及版本、角色和需求范围变更后的令牌失效。
+- [原任务人工决策](acceptance.md#原任务人工决策)由[任务库测试](test_task_store.py)跨进程读取快照，[决策测试](test_task_decisions.py)用 FastAPI TestClient 检查同源、旧决定入口返回 410 及历史只读边界。
+- [研发流程](test_pilot_lifecycle.py)、[跨进程中断](test_pilot_checkpoints.py)和[验收图](test_pilot_graph.py)覆盖已持久化交接、重复提交与授权边界。[预算回归](test_pilot_test_retry.py)对照实际签收的逐项时限。
+- [状态投影](test_pilot_status.py)、[前后端契约](test_monitor_contracts.py)与[页面状态](../workbench/monitor/frontend/src/pilot-status.test.ts)分别核验数据库快照、生成结果及历史降级。
 - [上下文存储测试](test_context_store.py)核对[原文、摘要与调用双向查询](../workbench/context/README.md#上下文存储与追溯)、多次压缩、会话和工作区隔离、版本竞争、中断回滚、任务兼容及脱敏。
 - [压缩测试](test_context_compression.py)覆盖[完整输入预算与自动摘要](../workbench/context/README.md#调用前上下文压缩)、原文保护、分批分段、父级与使用记录、并发隔离、授权清除和失败停机。
 - [最终输入及使用记录](../workbench/context/README.md#最终输入与摘要使用记录)检查动态项目资料、XML、输出契约、严格预算、只读权限、跨请求复用、多阶段调用编号及反查，覆盖取消、超时、失败事件、无答复、写入回滚和日志脱敏。

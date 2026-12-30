@@ -16,15 +16,13 @@ from .intent.work_plan import MAX_REPAIR_ROUNDS
 from .pilot_acceptance import acceptance_evidence, save_acceptance
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
 from .pilot_tester import PilotTesterRun
-from .task_store import TaskConflictError, lock_task_store, read_task_store
+from .task_store import TaskConflictError, lock_task_store, read_task_store, table_exists
 from .workspace_write import reserve_workspace_writer, workspace_scope
 
 
 def is_codex_candidate(db: sqlite3.Connection, task_id: str) -> bool:
     return bool(
-        db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_codex_candidates'"
-        ).fetchone()
+        table_exists(db, "pilot_codex_candidates")
         and db.execute(
             "SELECT 1 FROM pilot_codex_candidates WHERE task_id=?", (task_id,)
         ).fetchone()
@@ -50,8 +48,9 @@ def submit_codex_candidate(
     handoff: developer.PilotDevelopmentHandoff,
     authorized: bool,
     execution_stopped: bool,
+    expected_call_id: str | None = None,
 ) -> developer.PilotDeveloperRun:
-    """原宿主停写后同号送验。"""
+    """原宿主停写后同号送验。仅首次可省略调用号，修订必须绑定刚退回的调用。"""
     from .pilot_tester import _snapshot_candidate, require_pilot_tester
 
     require_pilot_host()
@@ -79,6 +78,8 @@ def submit_codex_candidate(
             developer.require_pilot_write_access(get_development_settings())
             if row is None:
                 raise TaskConflictError("送验与原规划不符")
+            if expected_call_id != row[1]:
+                raise TaskConflictError("送验前原开发调用已变化")
         with developer.launch_check(task_id, "baseline"):
             if row[2] != handoff.baseline_commit:
                 raise TaskConflictError("与开工基线不符")
@@ -166,9 +167,7 @@ def find_manual_repair(run: developer.PilotDeveloperRun) -> ManualRepairApproval
     with read_task_store() as db:
         if db is None or not has_recorded_submission(db, run.task_id, get_pilot_owner()):
             raise PermissionError("无法核实原 Codex 宿主")
-        if not db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_manual_repairs'"
-        ).fetchone():
+        if not table_exists(db, "pilot_manual_repairs"):
             return None
         row = db.execute(
             "SELECT receipt FROM pilot_manual_repairs WHERE task_id=? AND call_id=?",

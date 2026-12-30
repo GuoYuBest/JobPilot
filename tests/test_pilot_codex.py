@@ -42,7 +42,11 @@ from workbench.workflow.workspace_write import workspace_write
 
 
 def _submit(
-    *, authorized: bool = True, stopped: bool = True, **updates: object
+    *,
+    previous: PilotDeveloperRun | None = None,
+    authorized: bool = True,
+    stopped: bool = True,
+    **updates: object,
 ) -> PilotDeveloperRun:
     return submit_codex_candidate(
         decision=_FINISH,
@@ -50,6 +54,7 @@ def _submit(
         handoff=_handoff().model_copy(update=updates),
         authorized=authorized,
         execution_stopped=stopped,
+        expected_call_id=previous.call_id if previous else None,
     )
 
 
@@ -217,7 +222,7 @@ def test_codex_blocks_drift_and_duplicate_claims(
 
 
 @pytest.mark.parametrize("mode", ["workflow", "native", "stdio"])
-def test_codex_preflight_failure_allows_fixed_tree_before_claim(
+def test_preflight_revision_binds_previous_call(
     mode: str,
     direct: PilotDeveloperRun,
     developer_project: Path,
@@ -244,7 +249,10 @@ def test_codex_preflight_failure_allows_fixed_tree_before_claim(
     log = (tmp_path / "llm.jsonl").read_text("utf-8")
     assert log.count("pilot.preflight.initial.failed.blocked") == 1
     (developer_project / _PATH).write_text("new tree", encoding="utf-8")
-    updated = _submit()
+    with pytest.raises(TaskConflictError, match="调用已变化"):
+        _submit()
+    assert entry.find_pilot_developer_run(task_id=direct.task_id) == direct
+    updated = _submit(previous=direct)
     assert direct.task_id == updated.task_id and direct.call_id != updated.call_id
     with pytest.raises(TaskConflictError):
         _call(updated)
@@ -259,7 +267,7 @@ def _assert_returned(run: PilotDeveloperRun) -> None:
 
 @pytest.mark.parametrize("test_failed", [True, False])
 @pytest.mark.parametrize("exhaust", [True, False])
-def test_codex_repair_requires_fresh_test_and_review(
+def test_bound_revision_rechecks_authorization_and_evidence(
     direct: PilotDeveloperRun,
     developer_project: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -293,7 +301,7 @@ def test_codex_repair_requires_fresh_test_and_review(
             return_codex_candidate(run=direct, authorized=True, execution_stopped=True)
             _assert_returned(direct)
             (developer_project / _PATH).write_text(str(n), "utf8")
-            direct = _submit()
+            direct = _submit(previous=direct)
     tester = _fake_tester(monkeypatch, developer_project, fails=test_failed)
     _freeze_roles("pilot_developer")
     if not test_failed:
@@ -402,7 +410,7 @@ def test_codex_repair_requires_fresh_test_and_review(
         assert log.read_text("utf8") == returned
         assert entry.find_pilot_tester_run(task_id=direct.task_id) == old
         (developer_project / _PATH).write_text("revised", "utf8")
-        updated = _submit()
+        updated = _submit(previous=direct)
         _fake_tester(
             monkeypatch, developer_project, fails=True, prior_review=audit.run if audit else None
         )
@@ -428,13 +436,15 @@ def test_codex_repair_requires_fresh_test_and_review(
     with pytest.raises(TaskConflictError):
         return_codex_candidate(run=direct, authorized=True, execution_stopped=True)
     with pytest.raises(TaskConflictError, match="同候选"):
-        _submit()
+        _submit(previous=direct)
     (developer_project / _PATH).write_text("fixed", encoding="utf-8")
     with pytest.raises(PermissionError):
         _submit(stopped=False)
     assert "pilot.launch.permission.blocked" in log.read_text("utf8").splitlines()[-1]
     assert entry.find_pilot_tester_run(task_id=direct.task_id) == old
-    repaired = _submit()
+    with pytest.raises(TaskConflictError, match="调用已变化"):
+        _submit()
+    repaired = _submit(previous=direct)
     assert repaired.task_id == direct.task_id and repaired.call_id != direct.call_id
     with pytest.raises(TaskConflictError):
         _call(direct)

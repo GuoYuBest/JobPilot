@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { mountMonitor } from './monitor-test-page.ts'
-import { pilotEventName, pilotRoundEvents, pilotTesterEvents } from './pilot-progress.ts'
+import { pilotEventName, pilotRepairLabel, pilotRoundEvents, pilotTesterEvents } from './pilot-progress.ts'
 import { id, other, timestamp } from './task-fixtures.ts'
 import { buildTraces, type LogEvent } from './trace.ts'
 
@@ -74,6 +74,7 @@ test('独测逐项记录只更新本次进度，正式签收前不触发审查�
   assert.equal(pending.repairRound, 0)
   assert.equal(pending.audit, undefined)
   assert.deepEqual(pending.events.slice(-4), items)
+  assert.equal(pending.checkCounts, '本次已记录 4 项 · 通过 2 · 失败 1 · 未核实 1')
   assert.match(pending.checkSummary!, /已记录 4 项.*通过 2.*失败 1.*未核实 1.*整轮待签收/)
   for (const item of items) assert.match(pilotEventName(item.event)!, /整轮待签收/)
   const recent = [...initial, event(recorded.event, 300_000)]
@@ -82,6 +83,7 @@ test('独测逐项记录只更新本次进度，正式签收前不触发审查�
   assert.equal(stale.state, 'unknown')
   assert.match(stale.recovery!, /原宿主核实.*静默不能确认进程已退出/)
   const signed = progress([...observing, testFailed])
+  assert.equal(signed.checkSummary, pending.checkCounts)
   assert.equal(signed.state, 'failed')
   assert.doesNotMatch(signed.checkSummary!, /待签收/)
   assert.equal(progress([...observing, testFailed, first]).checkSummary, undefined)
@@ -388,6 +390,8 @@ test('Codex 三轮返修', () => {
     }
     const held = [...final, ...tail, exhausted, manual, manual]
     assert.equal(progress(held).repairRound, 4)
+    assert.equal(progress(held).automaticRepairs, 3)
+    assert.equal(progress(held).manualRepairs, 1)
     assert.equal(progress([...final, ...tail, manual]).current.event, manual)
     assert.match(progress([...held, event('pilot.launch.paths.blocked')]).label, /送验受阻/)
     const nextTest = [...held, ready, ...testing]
@@ -413,9 +417,53 @@ test('Codex 三轮返修', () => {
     const [trace] = buildTraces([...nextTest, { ...metrics, native_round: 4, input_tokens: 9 },
       testPassed, auditClaimed, auditStarted, auditPassed, completed], startedAt)
     assert.equal(trace.pilot?.state, 'success')
-    assert.equal(trace.inputTokens, undefined)
+    assert.equal(trace.inputTokens, 9)
+    assert.equal(trace.pilotMetrics?.partial, true)
+    assert.equal(trace.pilotMetrics?.stages.at(-1)?.round, 4)
     assert.ok(trace.pilotMetrics?.stages.every(item => item.stage !== 'developer'))
   }
+})
+
+test('历史未分类轮次保留原分类，不能从累计轮次推断人工授权', () => {
+  const saved = { ...progress(direct), repairRound: 13, automaticRepairs: 3, manualRepairs: 2, unclassifiedRepairs: 8 }
+  assert.equal(pilotRepairLabel(saved), '自动返修 3 轮 · 人工授权 2 次 · 历史未分类 8 轮')
+  assert.equal(pilotRepairLabel({ ...saved, automaticRepairs: undefined, manualRepairs: undefined, unclassifiedRepairs: 13 }),
+    '历史未分类 13 轮')
+})
+
+test('连续人工返修只计入已接回且有同轮独测证据的用量，保留直连缺测提示', async t => {
+  const manual = event('pilot.codex.manual.started')
+  const attempt = [testFailed, repair, ready, ...testing]
+  const final = [...testingDirect, ...attempt, ...attempt, ...attempt, testFailed, exhausted]
+  const fourth = { ...event('pilot.native.tester.metrics'), native_round: 4,
+    input_tokens: 9, cached_input_tokens: 1, output_tokens: 5, elapsed_ms: 12,
+    tool_count: 2, failed_tool_count: 0, native_complete: true }
+  const fifth = { ...fourth, native_round: 5, input_tokens: 11 }
+  const rows = [...final, fourth, manual, fourth, ready, ...testing, fourth, { ...fourth },
+    testFailed, exhausted, manual, ready, ...testing, fourth, fifth,
+    { ...fifth, event: 'pilot.native.developer.metrics' }, { ...fifth, request_id: other },
+    { ...fifth, native_round: Number.MAX_SAFE_INTEGER + 1 }, testPassed]
+  const getTrace = (events: LogEvent[]) => buildTraces(events, startedAt).find(trace => trace.id === id)!
+  const trace = getTrace(rows)
+  assert.equal(trace.inputTokens, 20)
+  assert.equal(trace.pilotMetrics?.toolCount, 4)
+  assert.equal(trace.pilotMetrics?.nativeElapsedMs, 24)
+  assert.equal(trace.pilotMetrics?.partial, true)
+  assert.deepEqual(trace.pilotMetrics?.stages.filter(stage => stage.row).map(stage => stage.round), [4, 5])
+  assert.equal(trace.pilot?.repairRound, 5)
+  assert.equal(trace.pilot?.automaticRepairs, 3)
+  assert.equal(trace.pilot?.manualRepairs, 2)
+  assert.equal(getTrace([...rows, { ...fifth, input_tokens: 3 }]).inputTokens, 9)
+  assert.equal(getTrace([...final, repair, ready, ...testing, fourth]).inputTokens, undefined)
+
+  t.mock.method(globalThis, 'fetch', async () => Response.json([]))
+  const { page, pushEvents, fire } = await mountMonitor(t, id)
+  await pushEvents(rows.filter(row => row.request_id === id))
+  assert.match(page.one('figcaption').textContent, /自动返修 3 轮.*人工授权 2 次/)
+  assert.doesNotMatch(page.one('figcaption').textContent, /计量不完整/)
+  await fire(page.all('button').find(item => item.attributes.get('aria-label')?.startsWith('Codex 直连 ·'))!)
+  const details = page.all('div').find(item => item.attributes.get('class') === 'pilot-role-details')!
+  assert.match(details.textContent, /自动返修 3 轮.*人工授权 2 次/)
 })
 
 test('返修认领在原任务保留失败证据并重置当前独测，复测通过等待只读审查', () => {
@@ -520,7 +568,8 @@ test('独测和审查缺陷交替使用同一个三轮返修计数', () => {
 })
 
 test('返修流程图沿用一条请求历史，右侧使用本轮开发和独测回执', async t => {
-  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  t.mock.method(globalThis, 'fetch', async (path: string) =>
+    Response.json(path === '/api/tasks' || path === '/api/pilot/status' ? [] : {}))
   const { page, pushEvents, fire } = await mountMonitor(t, id)
   const findNode = (role: string) => page.all('button').find(button =>
     button.attributes.get('aria-label')?.startsWith(`${role} ·`) &&

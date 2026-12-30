@@ -1,5 +1,8 @@
+import { count } from './json-request.ts'
 import { roles } from './labels.ts'
 import { isObject } from './workflow.ts'
+
+export { count }
 
 export const cacheRoles = {
   direct: 'Codex 直连', intent: '意图识别', warmup: '公共预热', project_manager: roles.project_manager,
@@ -14,9 +17,6 @@ export type CacheCall = {
   input_tokens: number; cached_input_tokens: number; cache_write_input_tokens: number | null
   prompt_chars: number | null; prefix_chars: number | null; repeated_chars: number | null
 }
-
-export const count = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 
 export const validRole = (role: unknown, side: 'direct' | 'platform'): role is CacheCall['role'] =>
   typeof role === 'string' && Object.hasOwn(cacheRoles, role) && (role === 'direct') === (side === 'direct')

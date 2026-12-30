@@ -1,20 +1,22 @@
 """桌面宿主在原工作台任务内串接独测、Pilot 复核和有限返修。"""
 
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from subprocess import TimeoutExpired
 from typing import Literal, LiteralString
 
 from workbench.agents.pilot_developer import PilotDeveloperReport
-from workbench.agents.pilot_tester import PilotTesterReport, PilotTestReason, PilotTestResult
+from workbench.agents.pilot_tester import PilotTestReason, PilotTestResult
 from workbench.logger.llm_log import log_pilot_stage
 
 from . import pilot_developer as developer
 from .intent.output_schema import parse_role_output
 from .intent.task_state import MonitoringInterruptedError, UnconfirmedResultError
 from .intent.work_plan import MAX_REPAIR_ROUNDS
-from .pilot_native_run import PilotNativeProtocolError, PilotNativeRunError, PilotNativeStorageError
+from .pilot_native_run import PilotNativeProtocolError, PilotNativeStorageError
 from .pilot_repair import (
     PilotRepairLimitError,
     PilotRepairRecord,
@@ -22,12 +24,12 @@ from .pilot_repair import (
     _has_repairs,
     require_pilot_repair_checks,
 )
+from .pilot_state import PilotState
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
 from .pilot_test_checks import (
     PilotApprovedCheck,
     _execute_check,
     _validate_checks,
-    open_pilot_test_checks,
     verify_pilot_test_retry_plan,
     verify_preflight_check_plan,
 )
@@ -40,7 +42,6 @@ from .pilot_tester import (
     _configure_test_launch,
     _configure_test_logging,
     _ready_development,
-    claim_pilot_test_retry,
     describe_test_block,
     log_missing_coverage,
 )
@@ -112,78 +113,16 @@ def _log_test_error(run: PilotTesterRun, event: LiteralString, error: Exception)
         error.add_note("独测异常分类未确认写入")
 
 
-def _test_candidate(
-    developer_run: developer.PilotDeveloperRun,
-    checks: tuple[PilotApprovedCheck, ...],
-    run_tester: _Tester,
-    *,
-    sandbox_mailbox: bool,
-    retry: PilotTestRetry | None = None,
-    preflight_tree: str | None = None,
-) -> PilotTesterSnapshot:
-    from . import entry
+type _ConsumeClaim = Callable[[developer.PilotDeveloperRun, PilotTestRetry | None], bool]
+_claiming: ContextVar[_ConsumeClaim | None] = ContextVar("claiming", default=None)
 
-    check_ids = tuple(check.check_id for check in checks)
-    _validate_checks(developer._ROOT, check_ids, checks)
-    if retry is None:
-        test_run = entry.claim_pilot_tester(
-            developer_run=developer_run,
-            check_ids=check_ids,
-            authorized=True,
-            role_available=True,
-            preflight_tree=preflight_tree,
-            checks=checks,
-        )
-    else:
-        test_run = claim_pilot_test_retry(
-            developer_run=developer_run,
-            checks=checks,
-            retry=retry,
-            authorized=True,
-            role_available=True,
-        )
-    failure: LiteralString = "pilot.tester.check.unconfirmed"
-    try:
-        mailbox = (
-            open_pilot_test_checks(test_run, checks, sandbox_mailbox=True)
-            if sandbox_mailbox
-            else open_pilot_test_checks(test_run, checks)
-        )
-        with mailbox as session:
 
-            def started() -> None:
-                nonlocal failure
-                entry.record_pilot_tester_stage(run=test_run, status="started")
-                failure = "pilot.tester.check.unconfirmed"
-                session.activate()
-                failure = "pilot.tester.execution.unconfirmed"
-
-            failure = "pilot.tester.execution.unconfirmed"
-            report = run_tester(test_run, session.name, started)
-            failure = "pilot.tester.check.unconfirmed"
-
-        failure = "pilot.tester.report.unconfirmed"
-        if not isinstance(report, str) or len(report) > 16_384:
-            raise ValueError("原生测试 Agent 回执格式无效")
-        status = parse_role_output(PilotTesterReport, report).status
-        failure = "pilot.tester.receipt.unconfirmed"
-        entry.record_pilot_tester_stage(
-            run=test_run,
-            status=status,
-            report=report,
-            report_origin_verified=True,
-            execution_stopped=True,
-            verified_results=session.verified_results,
-        )
-        snapshot = entry.find_pilot_tester_run(task_id=test_run.task_id)
-        if snapshot is None or snapshot.run != test_run or snapshot.state != status:
-            raise TaskConflictError("无法回查本次独测签收状态")
-        return snapshot
-    except Exception as error:
-        _log_test_error(test_run, failure, error)
-        if isinstance(error, PilotNativeRunError):
-            raise UnconfirmedResultError("原生测试调用结果待核实") from None
-        raise
+def is_claiming_candidate(
+    run: developer.PilotDeveloperRun, retry: PilotTestRetry | None = None
+) -> bool:
+    """认领事务只消费当前验收图 tester 节点的一次许可。"""
+    consume = _claiming.get()
+    return consume is not None and consume(run, retry)
 
 
 def _verify_defect(
@@ -295,29 +234,35 @@ def pilot_quality_repair_paths(run: developer.PilotDeveloperRun) -> tuple[str, .
 
 
 @dataclass(frozen=True, slots=True)
-class PreparedTest:
-    snapshot: PilotTesterSnapshot | None
-    tree: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class QualitySteps:
-    """当前请求的宿主回调，不能作为图状态持久化。"""
+class _QualitySteps:
+    """当前请求的预检与返修回调，不接受外部传入的独测快照。"""
 
     checks: tuple[PilotApprovedCheck, ...]
     direct: bool
-    retry: PilotTestRetry | None
-    preflight: Callable[[developer.PilotDeveloperRun], PreparedTest | PilotQualityResult]
-    test: Callable[
-        [developer.PilotDeveloperRun, PreparedTest], PilotTesterSnapshot | PilotQualityResult
-    ]
+    preflight: Callable[[PilotState, PilotTestRetry | None], PilotQualityResult | None]
     repair: Callable[
         [developer.PilotDeveloperRun, PilotTesterSnapshot],
         developer.PilotDeveloperRun | PilotQualityResult,
     ]
 
+    @contextmanager
+    def guard_candidate(self) -> Iterator[None]:
+        """直连共用独立文件锁，避免两个入口在认领前重复检查。进程退出即释放。"""
+        from .intent.task_state import WorkspaceBusyError
+        from .workspace_write import _lock_workspace, workspace_scope
 
-def prepare_quality_steps(
+        if not self.direct:
+            yield
+            return
+        scope = f"verify/{workspace_scope(developer._ROOT)}"
+        try:
+            with _lock_workspace(scope):
+                yield
+        except WorkspaceBusyError as error:
+            raise TaskConflictError("已有直连验收在执行，请回查原任务") from error
+
+
+def _prepare_quality_steps(
     *,
     developer_run: developer.PilotDeveloperRun,
     checks: Sequence[PilotApprovedCheck],
@@ -328,15 +273,14 @@ def prepare_quality_steps(
     run_repair: _Repair,
     diagnose_failure: _Diagnose,
     preflight_tester: _Preflight | None = None,
-    sandbox_mailbox: bool = False,
     test_retry: PilotTestRetry | None = None,
-) -> QualitySteps:
+) -> _QualitySteps:
     from . import entry
     from .pilot_acceptance import AcceptanceCoverageError, check_coverage
     from .pilot_codex import is_codex_candidate
-    from .pilot_state import verify_preflight_checkpoint
-    from .pilot_test_checks import bind_check_plan, verify_pilot_check_plan
-    from .pilot_tester import _IDS, _RESULTS
+    from .pilot_state import validate_preflight
+    from .pilot_test_checks import bind_check_plan
+    from .pilot_tester import _IDS, _RESULTS, _read_run
     from .task_store import lock_task_store
 
     require_pilot_host()
@@ -346,7 +290,14 @@ def prepare_quality_steps(
         not isinstance(developer_run, developer.PilotDeveloperRun)
         or not all(callable(callback) for callback in (run_tester, run_repair, diagnose_failure))
         or (preflight_tester is not None and not callable(preflight_tester))
-        or (test_retry is not None and not isinstance(test_retry, PilotTestRetry))
+        or (
+            test_retry is not None
+            and (
+                not isinstance(test_retry, PilotTestRetry)
+                or test_retry.execution_stopped is not True
+                or test_retry.recovery_verified is not True
+            )
+        )
     ):
         raise ValueError("质量交接须提供原开发调用和可信宿主回调")
     approved_checks = tuple(checks)
@@ -368,110 +319,78 @@ def prepare_quality_steps(
             log_missing_coverage(db, developer_run, test_retry)
             raise
 
-    def preflight(current: developer.PilotDeveloperRun) -> PreparedTest | PilotQualityResult:
-        preflight_tree = None
-        snapshot = entry.find_pilot_tester_run(task_id=task_id)
-        if snapshot is None or test_retry is not None:
-            # 无探针的入口也要先校验，避免首次成功检查点绑定无效清单。
-            check_ids = _IDS.validate_python(
-                tuple(item.check_id for item in approved_checks), strict=True
-            )
-            _validate_checks(developer._ROOT, check_ids, approved_checks)
-            early_checks = (
-                tuple(check for check in approved_checks if check.before_tester_claim)
-                if snapshot is None
-                else ()
-            )
-            with read_task_store() as db:
-                if db is None:
-                    raise TaskConflictError("无法读取原开发调用")
-                baseline, reported = _ready_development(db, task_id, current.call_id)
-                tree = _candidate_tree(db, task_id, current.call_id, baseline, reported)
-                preflight_tree = tree
-                if test_retry is not None:
-                    previous = _blocked_test_for_retry(db, current, test_retry)
-                    if tree != previous.run.candidate_tree:
-                        raise TaskConflictError("原独测候选内容已变化")
-                    verify_pilot_test_retry_plan(db, previous, approved_checks)
-                else:
-                    verify_preflight_checkpoint(db, current, tree, approved_checks)
-                    verify_preflight_check_plan(db, task_id, approved_checks)
-                    require_pilot_repair_checks(db, current, check_ids, tree)
-            if preflight_tester is not None:
-                probe = preflight_tester()
-                if probe is not True:
-                    _configure_test_logging()
-                    failure = probe if isinstance(probe, str) else None
-                    stage = "retry" if test_retry else "initial"
-                    reason = describe_test_block((), failure)
-                    log_pilot_stage(f"pilot.preflight.{stage}.{reason}.blocked", request_id=task_id)
-                    return PilotQualityResult(
-                        "preflight_blocked", current, None, preflight_reason=failure
-                    )
-            if snapshot is None:
-                _configure_test_launch()
-            if preflight_tester is not None or early_checks:
-                results = tuple(_execute_check(developer._ROOT, check) for check in early_checks)
-                with read_task_store() as db:
-                    if db is None:
-                        raise TaskConflictError("无法核实前置检查后的候选")
-                    if _candidate_tree(db, task_id, current.call_id, baseline, reported) != tree:
-                        raise TaskConflictError("候选在前置检查期间变化")
-                if any(result.outcome != "passed" for result in results):
-                    failed = any(item.outcome == "failed" for item in results)
-                    if direct and failed:
-                        with lock_task_store() as db, db:
-                            db.execute("BEGIN IMMEDIATE")
-                            _ready_development(db, task_id, current.call_id)
-                            bind_check_plan(db, task_id, approved_checks)
-                            db.execute(
-                                "UPDATE pilot_codex_candidates SET preflight=? "
-                                "WHERE call_id=? AND tree=?",
-                                (_RESULTS.dump_json(results).decode(), current.call_id, tree),
-                            )
-                    reason = describe_test_block(results)
-                    log_pilot_stage(f"pilot.preflight.initial.{reason}.blocked", request_id=task_id)
-                    return PilotQualityResult("preflight_blocked", current, None, results)
-        return PreparedTest(snapshot, preflight_tree)
-
-    def test(
-        current: developer.PilotDeveloperRun, prepared: PreparedTest
-    ) -> PilotTesterSnapshot | PilotQualityResult:
-        nonlocal test_retry
-        snapshot = prepared.snapshot
-        if snapshot is None or test_retry is not None:
-            try:
-                retry, test_retry = test_retry, None
-                snapshot = _test_candidate(
-                    current,
-                    approved_checks,
-                    run_tester,
-                    sandbox_mailbox=sandbox_mailbox,
-                    retry=retry,
-                    preflight_tree=prepared.tree,
+    def preflight(saved: PilotState, retry: PilotTestRetry | None) -> PilotQualityResult | None:
+        current = saved.developer_run
+        # 无探针的入口也要先校验，避免首次成功检查点绑定无效清单。
+        check_ids = _IDS.validate_python(
+            tuple(item.check_id for item in approved_checks), strict=True
+        )
+        _validate_checks(developer._ROOT, check_ids, approved_checks)
+        early_checks = (
+            tuple(check for check in approved_checks if check.before_tester_claim)
+            if retry is None
+            else ()
+        )
+        with read_task_store() as db:
+            if db is None:
+                raise TaskConflictError("无法读取原开发调用")
+            baseline, reported = _ready_development(db, task_id, current.call_id)
+            tree = _candidate_tree(db, task_id, current.call_id, baseline, reported)
+            if retry is not None:
+                previous = _blocked_test_for_retry(db, current, retry)
+                if (
+                    not saved.test
+                    or previous.run != saved.test.run
+                    or previous.state != saved.test.state
+                ):
+                    raise TaskConflictError("预检期间独测调用发生变化")
+                if tree != previous.run.candidate_tree:
+                    raise TaskConflictError("原独测候选内容已变化")
+                verify_pilot_test_retry_plan(db, previous, approved_checks)
+            else:
+                if tree != saved.candidate_tree or _read_run(db, task_id) is not None:
+                    raise TaskConflictError("预检期间独测调用或候选发生变化")
+                validate_preflight(db, current, tree, approved_checks)
+                verify_preflight_check_plan(db, task_id, approved_checks)
+                require_pilot_repair_checks(db, current, check_ids, tree)
+        if preflight_tester is not None:
+            probe = preflight_tester()
+            if probe is not True:
+                _configure_test_logging()
+                failure = probe if isinstance(probe, str) else None
+                stage = "retry" if retry else "initial"
+                reason = describe_test_block((), failure)
+                log_pilot_stage(f"pilot.preflight.{stage}.{reason}.blocked", request_id=task_id)
+                return PilotQualityResult(
+                    "preflight_blocked", current, None, preflight_reason=failure
                 )
-            except _UNCERTAIN:
-                pending = entry.find_pilot_tester_run(task_id=task_id)
-                return PilotQualityResult("unknown", current, pending.run if pending else None)
-        test_run = snapshot.run
-        if test_run.developer_call_id != current.call_id:
-            raise TaskConflictError("测试调用与本次开发交接不一致")
-        if snapshot.state in ("claimed", "started"):
-            return PilotQualityResult("unknown", current, test_run)
-        if snapshot.state == "passed":
-            verify_pilot_check_plan(test_run, approved_checks)
+        if retry is None:
+            _configure_test_launch()
+        if preflight_tester is not None or early_checks:
+            results = tuple(_execute_check(developer._ROOT, check) for check in early_checks)
             with read_task_store() as db:
                 if db is None:
-                    raise TaskConflictError("无法读取已通过独测的候选")
-                _verify_tested_tree(db, test_run)
-            return PilotQualityResult("passed_waiting_review", current, test_run)
-        if snapshot.state != "failed":
-            status: PilotQualityStatus = "blocked" if snapshot.state == "blocked" else "failed"
-            return PilotQualityResult(status, current, test_run, snapshot.results)
-        if direct or not any(item.outcome == "failed" for item in snapshot.results or ()):
-            return PilotQualityResult("failed", current, test_run, snapshot.results)
-
-        return snapshot
+                    raise TaskConflictError("无法核实前置检查后的候选")
+                if _candidate_tree(db, task_id, current.call_id, baseline, reported) != tree:
+                    raise TaskConflictError("候选在前置检查期间变化")
+            if any(result.outcome != "passed" for result in results):
+                failed = any(item.outcome == "failed" for item in results)
+                if direct and failed:
+                    with lock_task_store() as db, db:
+                        db.execute("BEGIN IMMEDIATE")
+                        _ready_development(db, task_id, current.call_id)
+                        if _read_run(db, task_id) is not None:
+                            raise TaskConflictError("已认领独测，不能覆盖原预检")
+                        bind_check_plan(db, task_id, approved_checks)
+                        db.execute(
+                            "UPDATE pilot_codex_candidates SET preflight=? "
+                            "WHERE call_id=? AND tree=?",
+                            (_RESULTS.dump_json(results).decode(), current.call_id, tree),
+                        )
+                reason = describe_test_block(results)
+                log_pilot_stage(f"pilot.preflight.initial.{reason}.blocked", request_id=task_id)
+                return PilotQualityResult("preflight_blocked", current, None, results)
+        return None
 
     def repair(
         current: developer.PilotDeveloperRun, snapshot: PilotTesterSnapshot
@@ -485,7 +404,6 @@ def prepare_quality_steps(
         if record is None and len(history) >= MAX_REPAIR_ROUNDS:
             return PilotQualityResult("exhausted", current, test_run)
 
-        verify_pilot_check_plan(test_run, approved_checks)
         defect = diagnose_failure(snapshot)
         if defect is None:
             return PilotQualityResult("needs_diagnosis", current, test_run)
@@ -518,7 +436,7 @@ def prepare_quality_steps(
             return PilotQualityResult(repair_status, current, None)
         return current
 
-    return QualitySteps(approved_checks, direct, test_retry, preflight, test, repair)
+    return _QualitySteps(approved_checks, direct, preflight, repair)
 
 
 def run_pilot_quality_loop(
@@ -534,14 +452,15 @@ def run_pilot_quality_loop(
     preflight_tester: _Preflight | None = None,
     sandbox_mailbox: bool = False,
     test_retry: PilotTestRetry | None = None,
-    use_langgraph: bool = True,
 ) -> PilotQualityResult:
     """可信宿主接手整轮质量流程，原生回调核实角色、启动、回执来源和实际退出。
 
     执行器只能返回已核实的原始角色回执。结果不明须抛出 UnconfirmedResultError，
     回读原调用后才能继续。诊断由原宿主对受测版本和实际失败项核实。
     """
-    steps = prepare_quality_steps(
+    from .pilot_graph import run_quality_graph
+
+    return run_quality_graph(
         developer_run=developer_run,
         checks=checks,
         authorized=authorized,
@@ -553,21 +472,4 @@ def run_pilot_quality_loop(
         preflight_tester=preflight_tester,
         sandbox_mailbox=sandbox_mailbox,
         test_retry=test_retry,
-    )
-    if use_langgraph:
-        from .pilot_graph import run_quality_graph
-
-        return run_quality_graph(developer_run, steps).quality
-
-    current = developer_run
-    while True:
-        prepared = steps.preflight(current)
-        if isinstance(prepared, PilotQualityResult):
-            return prepared
-        result = steps.test(current, prepared)
-        if isinstance(result, PilotQualityResult):
-            return result
-        repaired = steps.repair(current, result)
-        if isinstance(repaired, PilotQualityResult):
-            return repaired
-        current = repaired
+    ).quality

@@ -86,7 +86,7 @@ Get-Content -LiteralPath $log -Encoding UTF8 | ConvertFrom-Json |
 
 `pilot.native.manager.metrics`、`pilot.native.developer.metrics`、`pilot.native.tester.metrics` 各对应一个经过原宿主核对的原生角色。事件使用原 `request_id`，计入同一子轮次的最新累计输入、缓存输入、输出 Token，按工具条目编号计调用及已核实的失败次数，耗时取子轮次开始至结束。缓存输入已包含在输入量内。固定检查信箱的宿主执行与角色发出的 CLI 调用共享一次工具计数口径。无充分证据的字段留空，零计量可保留。`native_complete` 表示本次观察齐全。写入和监测 API 按相同的固定指标交叉校验。
 
-`native_round` 由宿主从原认领绑定，首次调用为 0，返修为 1 至 3。旧指标无此字段时按首次记录解释。同一任务下按角色和返修轮次对照已核实的阶段证据去重，缺测轮次保留部分计量状态。
+`native_round` 由宿主按原认领绑定。首次调用为 0，旧指标无此字段时按首次记录解释。原生开发和自动返修仍限三轮。直连在三轮后每次获人工授权接回，独测沿用累计轮号。日志与[监测接口](../monitor/backend/monitor_events.py)接受 0 至 `2**53 - 1` 的整数，只将轮号用于计量。LangChain 回调无法核实宿主的接回与角色启动，故[前端](../monitor/frontend/src/trace.ts)按同号、已接受的接回和对应阶段归集，重复指标只计一次，冲突或缺测保留部分计量。见[接口回归](../../tests/test_monitor_api.py)与[连续人工返修回归](../monitor/frontend/src/pilot-repair-progress.test.ts)。
 
 历史卡片同号汇总 Pilot 的轮次用量与原生指标，保留原请求耗时并独立显示已测原生耗时之和。缺失角色或指标时标为部分计量，悬停可看已记录、部分与未记录的原生阶段。
 

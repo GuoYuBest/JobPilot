@@ -1,5 +1,8 @@
 import { isObject } from './workflow.ts'
 
+export const count = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+
 export function validText(value: unknown, max: number): value is string {
   return typeof value === 'string' && !!value.trim() && [...value].length <= max
 }

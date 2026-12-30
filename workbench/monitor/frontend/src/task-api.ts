@@ -2,7 +2,7 @@ import { isDispatchPlan, isDispatchRun, type DispatchPlan, type DispatchRun } fr
 import { hasValidDependencies, isObject, isPlannedTask, isTaskId, type PlannedTask } from './workflow.ts'
 
 export const taskStatuses = {
-  ready: '可继续',
+  ready: '已就绪',
   waiting_confirmation: '等待用户确认',
   unconfirmed: '当前步骤待核实',
   cancel_requested: '已取消后续步骤，当前结果待核实',
@@ -29,7 +29,7 @@ export const stopReasons = {
   preflight_unsupported: '当前角色或工具通道无法签收开工测试，已停止后续执行',
   preflight_unverified: '宿主无法核实开工测试时序，独测回执已保留',
 }
-export type DecisionAction = keyof typeof actionNames
+type DecisionAction = keyof typeof actionNames
 export const receiptKinds = {
   development: '开发回执',
   test: '测试回执',
@@ -73,14 +73,14 @@ export type TaskView = {
   stop_reason: keyof typeof stopReasons | null
   timeline: DecisionRecord[]
   question: string | null
-  pending_clarification: string | null
+  pending_clarification: null
   goal: string | null
   scope: string | null
   acceptance: string | null
   tasks: PlannedTask[]
-  actions: DecisionAction[]
-  requires_execution_authorization: boolean
-  decision_token: string | null
+  actions: []
+  requires_execution_authorization: false
+  decision_token: null
   recent_call?: string | null
   execution_handoff?: {
     accepted_revision: number
@@ -180,7 +180,7 @@ function validPreflightChecks(value: unknown, developerIds: Set<number>) {
   ) && new Set(value.map(check => check.task_id)).size === value.length)
 }
 
-// 决策只绑定完整编号与本次快照。日志里的角色、状态和摘要均不参与授权。
+// 历史操作仅保留在时间线中，拒绝仍携带执行权限或待提交答复的快照。
 function isTaskView(value: unknown, id: string): value is TaskView {
   if (!isObject(value) || value.request_id !== id) return false
   const { revision, status, phase, actions, tasks, timeline, question, completed_ids, task_id } = value
@@ -197,7 +197,8 @@ function isTaskView(value: unknown, id: string): value is TaskView {
     (value.delivery_commit !== null &&
       (status !== 'completed' || phase !== 'delivery' || typeof value.delivery_commit !== 'string'
        || !/^[0-9a-f]{40}$/.test(value.delivery_commit))) ||
-    ![question, value.pending_clarification, value.goal, value.scope, value.acceptance].every(
+    value.pending_clarification !== null ||
+    ![question, value.goal, value.scope, value.acceptance].every(
       (text) => text === null || typeof text === 'string',
     ) ||
     (status === 'waiting_confirmation'
@@ -209,7 +210,9 @@ function isTaskView(value: unknown, id: string): value is TaskView {
     !Array.isArray(completed_ids) ||
     !completed_ids.every(isTaskId) ||
     !Array.isArray(actions) ||
-    !actions.every(isAction) ||
+    actions.length !== 0 ||
+    value.requires_execution_authorization !== false ||
+    value.decision_token !== null ||
     !Array.isArray(timeline) ||
     !timeline.every(isDecisionRecord) ||
     typeof value.repair_rounds !== 'number' ||
@@ -237,8 +240,7 @@ function isTaskView(value: unknown, id: string): value is TaskView {
     validBatches(value.defect_batches, tasks, value.repair_rounds, task_id, completed_ids,
       value.stop_reason === 'repair_limit') &&
     (value.defect_batches.length === value.repair_rounds || phase === 'task') &&
-    (value.stop_reason !== 'repair_limit' ||
-      (['waiting_confirmation', 'cancelled'].includes(status) && actions.every(action => action === 'cancel'))) &&
+    (value.stop_reason !== 'repair_limit' || ['waiting_confirmation', 'cancelled'].includes(status)) &&
     completed_ids.every((number) => ids.has(number)) &&
     new Set(completed_ids).size === completed_ids.length &&
     (task_id === null
@@ -249,17 +251,8 @@ function isTaskView(value: unknown, id: string): value is TaskView {
         entry.expected_revision < revision &&
         (!i || entry.expected_revision > timeline[i - 1].expected_revision),
     ) &&
-    new Set(actions).size === actions.length &&
-    (!actions.includes('confirm') || status === 'waiting_confirmation' || status === 'ready') &&
-    (!actions.includes('supplement') || (status === 'waiting_confirmation' && !tasks.length)) &&
-    (!actions.includes('cancel') || ['waiting_confirmation', 'ready', 'unconfirmed'].includes(status)) &&
-    (value.pending_clarification === null || actions.includes('supplement')) &&
-    value.requires_execution_authorization === (actions.includes('confirm') && tasks.length > 0) &&
     (!tasks.length ||
-      [value.goal, value.scope, value.acceptance].every((s) => typeof s === 'string' && s.trim())) &&
-    (actions.length
-      ? typeof value.decision_token === 'string' && !!value.decision_token.trim()
-      : value.decision_token === null)
+      [value.goal, value.scope, value.acceptance].every((s) => typeof s === 'string' && s.trim()))
   )
 }
 
@@ -339,73 +332,4 @@ export async function readTask(id: string, signal: AbortSignal) {
   const view: unknown = await response.json()
   if (!isTaskView(view, id)) throw Error()
   return view
-}
-
-export function clarificationLength(task: TaskView, draft: string) {
-  return Array.from([task.pending_clarification, draft.trim()].filter(Boolean).join('\n')).length
-}
-
-export function makeDecision(task: TaskView, action: DecisionAction, draft: string, authorized: boolean) {
-  if (!task.actions.includes(action) || !task.decision_token) return
-  const base = { action, expected_revision: task.revision }
-  if (action === 'cancel') return base
-  const clarification = draft.trim()
-  if (clarificationLength(task, draft) > 4096) return
-  if (action === 'supplement') return clarification ? { ...base, clarification } : undefined
-  if (task.requires_execution_authorization) {
-    return authorized && !clarification ? { ...base, authorize_execution: true } : undefined
-  }
-  // 已有补充时，新增文字须先追加保存。不能忽略草稿或把两份答复同时提交。
-  if (clarification && (task.pending_clarification || !task.question)) return
-  if (task.question && !task.pending_clarification && !clarification) return
-  return { ...base, authorize_execution: false, ...(clarification && { clarification }) }
-}
-
-const rejected: Record<number, string> = {
-  400: '请求格式错误',
-  403: '来源、版本令牌或权限不允许此次操作',
-  404: '未找到原任务',
-  409: '版本、答复或任务状态已冲突',
-  415: '请求格式不支持',
-  422: '请核对操作与必填内容',
-}
-
-export async function sendDecision(
-  task: TaskView,
-  action: DecisionAction,
-  draft: string,
-  authorized: boolean,
-) {
-  const body = makeDecision(task, action, draft, authorized)
-  if (!isTaskKey(task.request_id) || !body || !task.decision_token) throw Error()
-  const response = await fetch('/api/tasks/' + task.request_id + '/decisions', {
-    ...readOptions,
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-JobPilot-Decision': task.decision_token },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(15000),
-  })
-  // 不回显后端错误正文。超时、存储异常或回执不符都不能判为操作未发生。
-  if (rejected[response.status])
-    return { error: true, text: '操作失败，' + rejected[response.status] + '。请核对原任务。' }
-  if (response.status !== (action === 'confirm' ? 202 : 200)) throw Error()
-  const receipt: unknown = await response.json()
-  if (
-    !isObject(receipt) ||
-    receipt.request_id !== task.request_id ||
-    receipt.action !== action ||
-    receipt.revision !== task.revision + 1 ||
-    !(action === 'confirm'
-      ? receipt.status === 'ready'
-      : action === 'supplement'
-        ? receipt.status === 'waiting_confirmation'
-        : receipt.status === 'cancelled' || receipt.status === 'cancel_requested')
-  )
-    throw Error()
-  const text = {
-    confirm: '确认已受理，请以原任务后续进度为准。',
-    supplement: '补充已保存，仍需确认才能继续。',
-    cancel: '已取消后续步骤，已执行的操作不会回滚。',
-  }
-  return { error: false, text: text[action] }
 }

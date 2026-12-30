@@ -35,6 +35,7 @@ from .task_store import (
     lock_task_store,
     read_task_snapshots,
     read_task_store,
+    table_exists,
 )
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -184,15 +185,8 @@ def _decode_delivery(commit_id: bytes, snapshot: bytes, digest: bytes) -> Deskto
     return delivery
 
 
-def _has_table(db: sqlite3.Connection, name: str) -> bool:
-    return (
-        db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
-        is not None
-    )
-
-
 def _read_deliveries(db: sqlite3.Connection) -> tuple[list[DesktopDelivery], int]:
-    if not _has_table(db, "desktop_deliveries"):
+    if not table_exists(db, "desktop_deliveries"):
         return [], 0
     rows = db.execute(
         "SELECT CAST(commit_id AS BLOB), CAST(snapshot AS BLOB), digest "
@@ -257,7 +251,7 @@ def _read_activity(
     db: sqlite3.Connection,
 ) -> tuple[list[DesktopDelivery], list[DesktopTask], int]:
     deliveries, skipped = _read_deliveries(db)
-    if not _has_table(db, "desktop_tasks"):
+    if not table_exists(db, "desktop_tasks"):
         return deliveries, [], skipped
     by_commit = {receipt.commit_id.encode(): receipt for receipt in deliveries}
     linked_commits = set()
@@ -303,7 +297,7 @@ def _create_desktop_tasks(db: sqlite3.Connection) -> None:
 
 
 def _fetch_desktop_task(db: sqlite3.Connection, task_id: str, owner: str) -> DesktopTask | None:
-    if not _has_table(db, "desktop_tasks"):
+    if not table_exists(db, "desktop_tasks"):
         return None
     values = db.execute(
         f"SELECT {_TASK_COLUMNS} FROM desktop_tasks WHERE task_id = ?", (task_id,)

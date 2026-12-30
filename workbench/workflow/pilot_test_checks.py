@@ -40,7 +40,7 @@ from .pilot_tester import (
     read_pilot_test_retry,
     verify_pilot_tester_candidate,
 )
-from .task_store import TaskConflictError, lock_task_store, read_task_store
+from .task_store import TaskConflictError, lock_task_store, read_task_store, table_exists
 
 type CheckOperation = Literal[
     "pytest", "ruff", "mypy", "frontend_tests", "frontend_types", "frontend_build"
@@ -87,10 +87,7 @@ class PilotApprovedCheck:
 
 
 def _stored_check_manifest(db: sqlite3.Connection, task_id: str) -> tuple[bytes] | None:
-    table = db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_test_check_manifests'"
-    ).fetchone()
-    if table is None:
+    if not table_exists(db, "pilot_test_check_manifests"):
         return None
     row: tuple[bytes] | None = db.execute(
         "SELECT digest FROM pilot_test_check_manifests WHERE task_id=?", (task_id,)
@@ -138,9 +135,35 @@ def _effective_timeout(check: PilotApprovedCheck) -> int | None:
     )
 
 
+def _budget_digest(manifest: bytes, budgets: list[int | None]) -> bytes:
+    return hashlib.sha256(manifest + json.dumps(budgets).encode()).digest()
+
+
 def _retry_budget_digest(approved: tuple[PilotApprovedCheck, ...]) -> bytes:
     budgets = [_effective_timeout(check) for check in approved]
-    return hashlib.sha256(_check_manifest(approved) + json.dumps(budgets).encode()).digest()
+    return _budget_digest(_check_manifest(approved), budgets)
+
+
+def verify_result_budget(
+    db: sqlite3.Connection,
+    run: PilotTesterRun,
+    results: tuple[PilotTestResult, ...],
+    progress: tuple[bytes, tuple[PilotTestResult, ...] | None] | None,
+) -> None:
+    """签收和回读均按原检查顺序重算实际预算，旧版未绑定的记录沿用原门禁。"""
+    if progress is None:
+        return
+    budget, saved = progress
+    by_id = {item.check_id: item.timeout_seconds for item in results}
+    if by_id.keys() != set(run.check_ids):
+        # 部分结果只有在执行时已逐项核实且与信箱进度完全一致，才有预算依据。
+        if results == saved:
+            return
+        raise TaskConflictError("缺少完整逐项证据，无法核实原检查预算")
+    manifest = _stored_check_manifest(db, run.task_id)
+    budgets = [by_id[check_id] for check_id in run.check_ids]
+    if manifest is None or budget != _budget_digest(manifest[0], budgets):
+        raise TaskConflictError("独测回执的逐项时限与绑定的检查预算不符")
 
 
 def verify_pilot_test_retry_plan(
@@ -206,20 +229,24 @@ def verify_pilot_test_retry_plan(
 
 
 def verify_pilot_check_plan(run: PilotTesterRun, checks: Sequence[PilotApprovedCheck]) -> None:
-    """同号返修开工前再次确认原宿主和固定检查计划，纯读取。"""
+    """复用任何签收结果前，确认原宿主、调用、固定检查计划和预算。"""
     require_pilot_host()
     owner = get_pilot_owner()
     with read_task_store() as db:
         if db is None or not has_recorded_submission(db, run.task_id, owner):
             raise PermissionError("无法确认原独测宿主")
         active = _read_run(db, run.task_id)
-        if active is None or active.run != run or active.state not in ("failed", "passed"):
+        if (
+            active is None
+            or active.run != run
+            or active.state not in ("failed", "passed", "blocked")
+        ):
             raise TaskConflictError("无法核对当前的独测回执")
         require_pilot_check_manifest(db, run.task_id)
         approved = _validate_checks(pilot_developer._ROOT, run.check_ids, checks)
         _require_matching_manifest(db, run.task_id, _check_manifest(approved))
         saved = _read_progress(db, run)
-        if saved and saved[0] != _retry_budget_digest(approved):
+        if not saved or saved[0] != _retry_budget_digest(approved):
             raise TaskConflictError("复用已签收独测时须保留原检查预算")
 
 
@@ -507,6 +534,9 @@ def _save_check_result(
         if result is not None:
             if result.check_id not in run.check_ids or result.check_id in items:
                 raise TaskConflictError("检查编号未批准或已保存")
+            check = approved[run.check_ids.index(result.check_id)]
+            if result.timeout_seconds != _effective_timeout(check):
+                raise TaskConflictError("逐项进度的时限与批准的检查预算不符")
             items[result.check_id] = result
         payload = _RESULTS.dump_json(tuple(items[k] for k in run.check_ids if k in items)).decode()
         db.execute(

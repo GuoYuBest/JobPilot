@@ -23,6 +23,7 @@ from .pilot_native_run import (
 from .pilot_quality import (
     PilotDefect,
     PilotQualityResult,
+    _Diagnose,
     pilot_quality_repair_paths,
     run_pilot_quality_loop,
 )
@@ -36,27 +37,33 @@ from .pilot_tester import (
     PilotTestRetry,
     find_pilot_test_progress,
 )
-from .pilot_workflow import run_pilot_workflow
+from .pilot_workflow import PilotWorkflowResult, run_pilot_workflow
 from .task_store import TaskConflictError, read_task_store
 
 _MAX_LINE = 32_768
 
 
-class _Start(BaseModel):
+class _Checks(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    developer_run: PilotDeveloperRun
     checks: Annotated[tuple[PilotApprovedCheck, ...], Field(min_length=1, max_length=32)]
+
+
+class _Start(_Checks):
+    developer_run: PilotDeveloperRun
     authorized: Literal[True]
     tester_available: Literal[True]
     developer_available: bool = False
     test_retry: PilotTestRetry | None = None
 
 
-class _WorkflowStart(_Start):
+class WorkflowChecks(_Checks):
     review_scope: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)
     ]
+
+
+class _WorkflowStart(_Start, WorkflowChecks):
     review_retry: PilotReviewRetry | None = None
 
 
@@ -207,13 +214,30 @@ def _test_evidence(result: PilotQualityResult) -> dict[str, object]:
     return details
 
 
+def run_native_workflow(request: _WorkflowStart, diagnose: _Diagnose) -> PilotWorkflowResult:
+    """标准输入和原宿主研发图共用同一条原生验收路径。"""
+    return run_pilot_workflow(
+        developer_run=request.developer_run,
+        checks=request.checks,
+        authorized=request.authorized,
+        tester_available=request.tester_available,
+        developer_available=request.developer_available,
+        review_scope=request.review_scope,
+        review_retry=request.review_retry,
+        test_retry=request.test_retry,
+        run_tester=_run_native_tester,
+        run_repair=_run_native_repair,
+        run_audit_repair=_run_native_repair,
+        diagnose_failure=diagnose,
+    )
+
+
 def serve_pilot_quality(
     source: TextIO,
     target: TextIO,
     *,
     native_tester: bool = False,
     pilot_workflow: bool = False,
-    use_langgraph: bool = True,
 ) -> None:
     """连接限定于原桌面宿主，角色报告和工具输出不写协议日志。"""
     require_pilot_host()
@@ -224,21 +248,7 @@ def serve_pilot_quality(
     parse_unique_json(start)
     if pilot_workflow:
         workflow_request = _WorkflowStart.model_validate_json(start)
-        workflow = run_pilot_workflow(
-            use_langgraph=use_langgraph,
-            developer_run=workflow_request.developer_run,
-            checks=workflow_request.checks,
-            authorized=workflow_request.authorized,
-            tester_available=workflow_request.tester_available,
-            developer_available=workflow_request.developer_available,
-            review_scope=workflow_request.review_scope,
-            review_retry=workflow_request.review_retry,
-            test_retry=workflow_request.test_retry,
-            run_tester=_run_native_tester,
-            run_repair=_run_native_repair,
-            run_audit_repair=_run_native_repair,
-            diagnose_failure=host.diagnose,
-        )
+        workflow = run_native_workflow(workflow_request, host.diagnose)
         quality = workflow.quality
         host.emit(
             "finished",
@@ -257,7 +267,6 @@ def serve_pilot_quality(
     if not direct:
         require_unconfigured_native_launch(request.developer_run.task_id, "developer")
     result = run_pilot_quality_loop(
-        use_langgraph=use_langgraph,
         developer_run=request.developer_run,
         checks=request.checks,
         authorized=request.authorized,
@@ -280,13 +289,6 @@ def serve_pilot_quality(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    engine = parser.add_mutually_exclusive_group()
-    engine.add_argument(
-        "--langgraph", action="store_true", default=True, help="使用 LangGraph 验收状态图（默认）"
-    )
-    engine.add_argument(
-        "--no-langgraph", dest="langgraph", action="store_false", help="仅本次使用旧验收流程"
-    )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--native-tester", action="store_true", help="由当前宿主直接运行独测")
     modes.add_argument(
@@ -299,7 +301,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stdout,
             native_tester=args.native_tester,
             pilot_workflow=args.pilot_workflow,
-            use_langgraph=args.langgraph,
         )
     except Exception as error:
         # 未核实的输入及外部异常不允许进入诊断文案。

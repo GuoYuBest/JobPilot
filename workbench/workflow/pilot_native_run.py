@@ -53,7 +53,7 @@ from .pilot_submissions import (
 )
 from .pilot_test_checks import PILOT_CHECK_COMMAND, probe_pilot_check_mailbox
 from .pilot_tester import PilotTesterRun, verify_pilot_tester_candidate
-from .task_store import lock_task_store, read_task_store
+from .task_store import lock_task_store, read_task_store, table_exists
 
 if TYPE_CHECKING:
     from .agent_settings import RoleId, RoleSettings
@@ -160,13 +160,7 @@ def verify_pilot_manager_settings(task_id: str, report: str | None) -> None:
         return
     with read_task_store() as db:
         row = None
-        if (
-            db is not None
-            and db.execute(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' "
-                "AND name='pilot_manager_settings_receipts'"
-            ).fetchone()
-        ):
+        if db is not None and table_exists(db, "pilot_manager_settings_receipts"):
             row = db.execute(
                 "SELECT digest FROM pilot_manager_settings_receipts WHERE task_id=?",
                 (task_id,),

@@ -40,7 +40,7 @@
 
 工作台失败草稿可附只读 `repair_assessment`。`business_defect` 表示当前配对的独测或审查回执确认缺陷，且原任务已达到返修上限。`workbench_blocker` 依据宿主明确记录的签收能力冲突。`evidence_pending` 表示还需核实，包含原任务结果未知的情况。该字段仅说明处理方向，不创建或续跑任务，也不改变审核、资料取用及训练资格。
 
-当前工作台案例详情可附 `repair_request_id`，仅展示由[可信入口](../../workflow/README.md#建立关联修复任务)已经登记并与同一原请求、案例编号匹配的关联任务。关联任务的详情可附 `repair_source_request_id` 返回原请求。页面只读取和定位已有记录，仍通过原任务决策接口完成只读定稿和当前版本的执行授权。
+当前工作台案例详情可附 `repair_request_id`，仅展示由[可信入口](../../workflow/README.md#建立关联修复任务)已经登记并与同一原请求、案例编号匹配的关联任务。关联任务的详情可附 `repair_source_request_id` 返回原请求。页面只读取和定位已有记录，不接受执行授权。
 
 [历史汇总](case_history.py)复用 iter_history、MonitorEvent、read_swe_history 和 read_issue_history，按原请求合并，缺失请求时分开保留各轮次、题号与执行组，匿名日志按事件分列。来源不全时返回 incomplete，单次请求最多展示 512 条监测及评测事件，超限提示缺口。日志 l- 和评测 e- 编号仅供查询，时间或原请求可能为空。只读投影不加入样本、复盘或 RAG，不复制评测原文。LangChain Core 1.9.5 的回调不覆盖离线归档和宿主错误，沿用现有 Pydantic 校验和标准库计数，不新增模型调用。
 
@@ -73,7 +73,7 @@ POST `/api/cases/review` 限 32 KiB，按[严格契约](../../capture/cases.py)�
 
 ## 事件与任务
 
-服务在[监测入口](../README.md)启动，仅供本机同源浏览器访问[开发日志](../../logger/README.md)、[前端构建产物](../frontend/README.md)和原任务。事件接口只读。人工决定交给[可信开发入口](../../workflow/README.md#原任务恢复)校验及调度，页面不能直接访问 CLI、模型、工具或数据库。
+服务在[监测入口](../README.md)启动，仅供本机同源浏览器访问[开发日志](../../logger/README.md)、[前端构建产物](../frontend/README.md)和原任务。事件接口只读。旧任务按[历史查询](../../workflow/README.md#原任务恢复)处理，页面不能直接访问 CLI、模型、工具或数据库。
 
 ## 入口与边界
 
@@ -273,6 +273,10 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 
 ## 原任务历史
 
+[研发状态](pilot_status.py)复用[研发图的阶段读取](../../workflow/pilot_state.py)，在同一个只读事务中按任务编号核对阶段、恢复条件和实际接回记录。只输出固定说明和计数。无记录返回空列表，单条无法核实显示待核实。服务不可用返回 503。监测接口不读取图的恢复凭据，也不认领任务。
+
+[契约生成](monitor_contracts.py)从 Pydantic 的校验或序列化 JSON Schema 导出角色设置与研发状态声明。项目锁定工具没有 TypeScript 契约生成器，LangChain 的结构化输出也不负责浏览器声明。仅转换这三份模型使用的类型，新增类型须核对后端和前端运行时校验。
+
 监测页面以原任务状态、阶段和已完成项为准。返回的 `recent_call` 只在原任务仍等待回执、能从同一 [事件窗口](event_feed.py) 核对当前轮启动与角色且五分钟内有实际活动时提供调用编号。该编号仅定位近期调用，执行结果仍待核实。已有回执、停止、取消、缺少起点或日志损坏均清空近期调用线索。`execution_handoff` 按当前原任务记录显示接受、接手和占用退回。
 
 历史列表发送 `Accept: application/vnd.jobpilot.task-history+json` 时，摘要接口在同一次只读快照扫描中附上最近 4000 个原任务的版本、状态和交付确认标记。有任务编号但无可核实快照时显示待核实。纯日志请求沿用事件状态。旧客户端收到原摘要字典。
@@ -281,6 +285,7 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 
 | 路由 | 成功响应 |
 | --- | --- |
+| `GET /api/pilot/status` | 同源只读返回研发记录，不含令牌、用户正文或角色回执原文 |
 | `GET /api/tasks` | 按创建顺序从新到旧返回完整编号的 JSON 数组。空库为 `[]`。按编号与日志历史合并，日志轮转不影响定位 |
 | `GET /api/tasks/summaries` | 返回按请求编号索引的原摘要。各读取最近 4000 条请求摘要和任务快照，同编号优先任务摘要。个别损坏快照跳过并记录数量，存储不可用返回 503 |
 | `GET /api/tasks/{request_id}` | 返回下表中的 `TaskView`。编号为 32 位小写十六进制字符串 |

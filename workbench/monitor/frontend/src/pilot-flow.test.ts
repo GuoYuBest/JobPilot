@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { act } from 'react'
 import { clockTime, resultTitle, roleName, sandboxName } from './labels.ts'
 import { mountMonitor } from './monitor-test-page.ts'
+import type { PilotStatus } from './pilot-contracts.ts'
 import { id, other, timestamp, waiting } from './task-fixtures.ts'
 import { buildTraces, type LogEvent } from './trace.ts'
 
@@ -25,6 +26,75 @@ const testerClaimed = event('pilot.tester.claimed')
 const testerStarted = event('pilot.tester.started')
 const testerPassed = event('pilot.tester.passed')
 const now = Date.parse(timestamp)
+
+async function monitorWithStatus(t: TestContext, status: Partial<PilotStatus>) {
+  const record: PilotStatus = {
+    request_id: id, stage: 'review', state: 'unknown', label: '规划复核通过，未记录开发接手', recovery: null,
+    automatic_repairs: 0, manual_repairs: 0, unclassified_repairs: 0, ...status,
+  }
+  t.mock.method(globalThis, 'fetch', async (path: string) =>
+    Response.json(path === '/api/pilot/status' ? [record] : path === '/api/tasks' ? [] : {}))
+  const monitor = await mountMonitor(t, id)
+  const details = () => monitor.page.all('div').find(item => item.attributes.get('class') === 'pilot-role-details')!
+  return { ...monitor, details }
+}
+
+for (const label of ['规划复核通过，未记录开发接手', '规划复核结果待核实']) {
+  test(`无日志的「${label}」仍显示可查看的总控节点`, async t => {
+    const { page, fire, details } = await monitorWithStatus(t, { label })
+    const diagram = page.all('div').find(item => item.attributes.get('class') === 'pilot-request-diagram')!
+    assert.ok(Number.parseFloat(Reflect.get(diagram.style, 'width')) > 0)
+    const node = diagram.one('ol').one('li').one('button')
+    assert.ok(node.textContent.includes('总控 Agent') && node.textContent.includes(label))
+    assert.equal(diagram.all('time').length, 0)
+    assert.equal(diagram.all('button').length, 1)
+    await fire(node)
+    assert.ok(details().textContent.includes(label))
+    assert.equal(details().all('time').length, 0)
+  })
+}
+
+test('新轮次待人工批准不引用旧完成时间、交接连线和上轮错误，日志仍可查', async t => {
+  const { page, pushEvents, details } = await monitorWithStatus(t, {
+    stage: 'codex', state: 'blocked', label: '待人工批准', recovery: '请核实本次批准',
+    automatic_repairs: 3, manual_repairs: 2, unclassified_repairs: 8,
+  })
+  for (const prior of [finished, event('pilot.codex.failed')]) {
+    await pushEvents([dispatched, ready, reviewed, accepted, { ...prior, timestamp: new Date(now + 14000).toISOString() }])
+    const flow = page.one('figure')
+    assert.match(flow.textContent, /待人工批准.*自动返修 3 轮.*人工授权 2 次.*历史未分类 8 轮/)
+    assert.doesNotMatch(flow.textContent, /交接给 Codex|开发结果回传|失败上报/)
+    assert.match(details().textContent, /待人工批准.*请核实本次批准/)
+    assert.doesNotMatch(details().textContent, /Codex 已接手|开发已完成|开发失败/)
+    assert.equal(details().all('time').length, 0)
+    assert.ok(page.all('section').find(item => item.attributes.get('id') === 'events')!.textContent.includes(prior.event))
+  }
+})
+
+test('同轮只读审查待核实与独测通过各自保留来源，回传连线只用独测记录', async t => {
+  const label = '只读审查结果待核实'
+  const { page, pushEvents, fire, details } = await monitorWithStatus(t, { stage: 'tester', label })
+  const passed = { ...testerPassed, timestamp: new Date(now + 17000).toISOString() }
+  const audit = event('pilot.audit.started', { timestamp: new Date(now + 19000).toISOString() })
+  await pushEvents([dispatched, ready, reviewed, accepted, event('pilot.codex.ready'), testerClaimed,
+    testerStarted, passed, event('pilot.audit.claimed', { timestamp: new Date(now + 18000).toISOString() }), audit])
+  const node = page.all('button').find(item => item.attributes.get('aria-label')?.startsWith('测试 Agent ·'))!
+  assert.ok(node.textContent.includes(label))
+  assert.equal(node.all('time').length, 0)
+  await fire(node)
+  const evidence = details().all('dd')
+  assert.ok(details().textContent.includes(label))
+  assert.ok(evidence.some(item => item.textContent.includes('独测已通过') &&
+    item.one('time').attributes.get('title') === passed.timestamp))
+  assert.ok(evidence.some(item => item.textContent.includes('只读审查') &&
+    item.one('time').attributes.get('title') === audit.timestamp))
+  for (const item of evidence) if (item.textContent.includes(label)) assert.equal(item.all('time').length, 0)
+  await fire(page.one('button', '独测结果回传'))
+  const edge = page.all('section').find(item => item.attributes.get('aria-label') === '连线详情')!
+  assert.match(edge.textContent, /独测已通过/)
+  assert.ok(!edge.textContent.includes(label))
+  assert.equal(edge.one('time').textContent, clockTime(passed.timestamp))
+})
 
 test('完全访问、历史沙箱和未知权限使用可区分的标签', () => {
   assert.equal(sandboxName('danger-full-access'), '完全访问')
@@ -198,7 +268,7 @@ test('独测节点接受同号且有开发回执的测试链，历史开发不�
 })
 
 test('真实独测节点展示原请求回传、右栏详情及阶段日志', async t => {
-  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' || path === '/api/pilot/status' ? [] : {}))
   const { page, pushEvents, fire } = await mountMonitor(t, id)
   const node = () => page.all('button').find(item =>
     item.attributes.get('aria-label')?.startsWith('测试 Agent ·'))
@@ -223,7 +293,7 @@ test('真实独测节点展示原请求回传、右栏详情及阶段日志', as
 
 test('逐项进度和异常不产生结果连线，恢复后清除旧提示并保留同号记录', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now })
-  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' || path === '/api/pilot/status' ? [] : {}))
   const { page, pushEvents } = await mountMonitor(t, id)
   const caption = () => page.one('figcaption').textContent
   const detail = () => page.all('div').find(item => item.attributes.get('class') === 'pilot-role-details')!.textContent
@@ -250,7 +320,7 @@ test('逐项进度和异常不产生结果连线，恢复后清除旧提示并�
 })
 
 test('原请求在开工、首次独测和续测预检受阻时展示恢复条件，认领后清除提示', async t => {
-  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' || path === '/api/pilot/status' ? [] : {}))
   const { page, pushEvents } = await mountMonitor(t, id)
   const caption = () => page.one('figcaption').textContent
   const detail = () => page.all('div').find(item => item.attributes.get('class') === 'pilot-role-details')!.textContent
@@ -319,7 +389,7 @@ test('人工释放须先结束在途独测', async t => {
     assert.equal(trace.pilot?.state, 'failed')
     assert.equal(trace.pilotMetrics?.stages.some(item => item.stage === 'developer'), false)
   }
-  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' || path === '/api/pilot/status' ? [] : {}))
   const { page, pushEvents, fire } = await mountMonitor(t, id)
   const detail = () => page.all('div').find(item => item.attributes.get('class') === 'pilot-role-details')!.textContent
   await pushEvents([...testing, testerPassed, event('pilot.audit.claimed'), event('pilot.audit.started')])
@@ -337,6 +407,7 @@ test('请求历史按卡片显示有据的统计，详情保留复制、布局�
   const old = 'c'.repeat(32)
   const summaries = { [id]: '检查请求统计', [other]: '部分日志', [old]: '旧任务' }
   t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path === '/api/pilot/status') return Response.json([])
     if (path === '/api/tasks') return Response.json([old])
     if (path === '/api/tasks/summaries') return Response.json(summaries)
     assert.equal(path, '/api/tasks/' + old)
@@ -519,7 +590,7 @@ test('同一请求按首次和返修分别累加，重复事件只计入各自�
 
 test('开发 Agent 在原请求内显示接手和待验收，回传与交付继续使用右栏详情', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now })
-  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' || path === '/api/pilot/status' ? [] : {}))
   const { page, pushEvents, fire } = await mountMonitor(t, id)
   const node = () => page.all('button').find(item => item.attributes.get('aria-label')?.startsWith('开发 Agent ·')
     && item.attributes.get('aria-label')?.endsWith('查看阶段日志'))!
@@ -561,7 +632,7 @@ test('开发 Agent 在原请求内显示接手和待验收，回传与交付继�
 
 test('规划调用已结束后，开发接手静默超时仍更新为结果未确认', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now })
-  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' || path === '/api/pilot/status' ? [] : {}))
   const { page, pushEvents } = await mountMonitor(t, id)
   await pushEvents([start, dispatched, ready, reviewed, finishCall, developerClaimed, developerStarted])
   const progress = () => page.one('figure').one('figcaption').textContent
@@ -600,7 +671,7 @@ test('停止复核时总控保留已观察到的项目经理问题，直连失�
 
 
 test('整体流程各条连线可查看示例详情，切回实际流程保留角色选择和日志', async t => {
-  const fetch = t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  const fetch = t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' || path === '/api/pilot/status' ? [] : {}))
   const { page, pushEvents, fire } = await mountMonitor(t, id)
   const overview = () => page.all('figure').find(item => item.attributes.get('aria-label') === '整体流程画布')
   const details = () => page.all('section').find(item => item.attributes.get('class') === 'panel dock-detail')!
@@ -653,7 +724,7 @@ test('整体流程各条连线可查看示例详情，切回实际流程保留�
 })
 
 test('真实连线只刷新右栏，保留当前画布与日志筛选，并读取同一连线的最新记录', async t => {
-  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' || path === '/api/pilot/status' ? [] : {}))
   const { page, browser, pushEvents, fire } = await mountMonitor(t, id)
   const details = () => page.all('section').find(item => item.attributes.get('class') === 'panel dock-detail')!
   const edgeDetails = () => details().all('section').find(item => item.attributes.get('aria-label') === '连线详情')
@@ -715,7 +786,7 @@ test('真实连线只刷新右栏，保留当前画布与日志筛选，并读�
 })
 
 test('真实请求的连线只展示有据的交接和中断，详情不混入示例', async t => {
-  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' || path === '/api/pilot/status' ? [] : {}))
   const { page, pushEvents, fire } = await mountMonitor(t, id)
   const flow = () => page.all('section').find(item => item.attributes.get('class')?.includes('flow-panel'))!
   const panel = () => page.all('section').find(item => item.attributes.get('aria-label') === '连线详情')
@@ -743,7 +814,7 @@ test('真实请求的连线只展示有据的交接和中断，详情不混入�
 })
 
 test('真实 Pilot 节点切换专属详情，完成事件不能补出独立测试和提交', async t => {
-  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' ? [] : {}))
+  t.mock.method(globalThis, 'fetch', async (path: string) => Response.json(path === '/api/tasks' || path === '/api/pilot/status' ? [] : {}))
   const { page, pushEvents, fire } = await mountMonitor(t, id)
   await pushEvents([start, dispatched, ready, reviewed, accepted, finished])
   const detail = () => page.all('div').find(item => item.attributes.get('class') === 'pilot-role-details')!
@@ -760,4 +831,19 @@ test('真实 Pilot 节点切换专属详情，完成事件不能补出独立测�
   await fire(card('Codex 直连'))
   assert.match(detail().textContent, /实施与交付.*Codex 开发已完成/)
   assert.match(detail().textContent, /独立测试明细阶段日志未记录.*提交版本阶段日志未记录/)
+})
+
+test('同号任务已中断时覆盖日志中的完成状态，保留日志供核对', async t => {
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path === '/api/pilot/status') return Response.json([{
+      request_id: id, stage: 'codex', state: 'failed', label: '开发已中断', recovery: null,
+      automatic_repairs: 3, manual_repairs: 2, unclassified_repairs: 8,
+    }])
+    return Response.json(path === '/api/tasks' ? [] : {})
+  })
+  const { page, pushEvents } = await mountMonitor(t, id)
+  await pushEvents([start, dispatched, ready, reviewed, accepted, finished])
+  assert.match(page.one('aside').textContent, /开发已中断/)
+  assert.match(page.one('figcaption').textContent, /开发已中断.*自动返修 3 轮.*人工授权 2 次.*历史未分类 8 轮/)
+  assert.doesNotMatch(page.one('figcaption').textContent, /开发已完成/)
 })

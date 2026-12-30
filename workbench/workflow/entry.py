@@ -4,7 +4,7 @@ from asyncio import CancelledError
 from collections.abc import Callable
 from contextlib import nullcontext
 from sqlite3 import Error as SQLiteError
-from subprocess import TimeoutExpired
+from subprocess import CalledProcessError, TimeoutExpired
 from threading import Lock
 from time import perf_counter
 from typing import Literal
@@ -43,6 +43,7 @@ from workbench.workflow.intent.output_schema import parse_role_output
 from workbench.workflow.intent.task_state import (
     MonitoringInterruptedError,
     TaskCancelledError,
+    TaskPersistenceError,
     UnconfirmedResultError,
 )
 
@@ -57,7 +58,9 @@ from .pilot_developer import (
     parse_pilot_developer_plan,
     preflight_pilot_development,
     record_pilot_developer_stage,
+    record_pilot_manager_review_failure,
     reserve_direct_route,
+    reserve_pilot_manager_review,
     save_pilot_developer_review,
 )
 from .pilot_developer import verify_pilot_developer_launch as _verify_pilot_developer_launch
@@ -197,7 +200,7 @@ def begin_pilot_planning(
         except (OSError, SQLiteError, TaskConflictError):
             error.add_note("Pilot 规划失败状态未确认登记")
         raise
-    record_pilot_planning_status(owner, task_id, "decision_recorded")
+    record_pilot_planning_status(owner, task_id, "decision_recorded", decision=decision)
     return decision
 
 
@@ -247,15 +250,28 @@ def review_pilot_manager(
             allowed.add("clarify")
         if manager.status == "ready":
             allowed.add("finish")
-    decision = _invoke_pilot(
-        text,
-        task_id=dispatch.task_id,
-        planning_request_id=dispatch.task_id,
-        manager=manager,
-        manager_outcome=manager_outcome,
-        allowed_actions=frozenset(allowed),
-    )
-    save_pilot_developer_review(decision, manager)
+    snapshot = _validate_pilot_call(text)
+    reserve_pilot_manager_review(dispatch)
+    try:
+        decision = _invoke_pilot(
+            text,
+            task_id=dispatch.task_id,
+            planning_request_id=dispatch.task_id,
+            manager=manager,
+            manager_outcome=manager_outcome,
+            allowed_actions=frozenset(allowed),
+            snapshot=snapshot,
+        )
+    except (TaskPersistenceError, UnconfirmedResultError):
+        # 两者都是 RuntimeError，无法核实回执时保留原认领。
+        raise
+    except (ValueError, CalledProcessError, RuntimeError) as error:
+        try:
+            record_pilot_manager_review_failure(dispatch)
+        except (OSError, SQLiteError, TaskConflictError):
+            error.add_note("Pilot 复核失败状态未确认登记")
+        raise
+    save_pilot_developer_review(decision, manager, dispatch=dispatch)
     return decision
 
 
@@ -340,14 +356,11 @@ def claim_pilot_repair(
 def _parse_pilot_manager(report: str | None, task_id: str) -> PilotManagerReport | None:
     if report is None:
         return None
-    if not isinstance(report, str) or len(report) > 16_384:
-        raise ValueError("项目经理规划回执格式无效")
-    try:
-        manager = parse_role_output(PilotManagerReport, report)
-    except ValidationError:
-        raise ValueError("项目经理规划回执格式无效") from None
+    manager = parse_pilot_developer_plan(report)
     if manager.task_id != task_id:
         raise ValueError("项目经理规划回执的任务编号不一致")
+    if len(set(manager.acceptance)) != len(manager.acceptance):
+        raise ValueError("项目经理规划回执验收项重复")
     return manager
 
 

@@ -1,5 +1,6 @@
 """按可信桌面会话登记 Pilot 的首次提交。"""
 
+import hashlib
 import os
 import sqlite3
 from typing import Literal
@@ -7,6 +8,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
+from workbench.agents.pilot import PilotDecision
 from workbench.logger.llm_log import PILOT_REQUEST_ID
 from workbench.models.codex_workspace import CHILD_MARKER, in_evaluation
 from workbench.monitor import get_monitor_url
@@ -16,7 +18,7 @@ from .agent_settings import (
     read_agent_settings,
     verify_agent_settings,
 )
-from .task_store import TaskConflictError, lock_task_store, read_task_store
+from .task_store import TaskConflictError, lock_task_store, read_task_store, table_exists
 
 type PlanningStatus = Literal["unconfirmed", "decision_recorded", "failed"]
 
@@ -50,12 +52,7 @@ def validate_submission_id(submission_id: str) -> None:
 
 
 def _has_submissions(db: sqlite3.Connection) -> bool:
-    return (
-        db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pilot_submissions'"
-        ).fetchone()
-        is not None
-    )
+    return table_exists(db, "pilot_submissions")
 
 
 def has_recorded_submission(db: sqlite3.Connection, task_id: str, owner: str) -> bool:
@@ -141,10 +138,51 @@ def reserve_pilot_submission(
     return None
 
 
+def _digest(record: BaseModel) -> bytes:
+    return hashlib.sha256(record.model_dump_json().encode("utf-8")).digest()
+
+
+def _create_planning(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS pilot_planning (
+        task_id TEXT PRIMARY KEY NOT NULL REFERENCES pilot_submissions(task_id),
+        initial_action TEXT,
+        dispatch_digest BLOB NOT NULL,
+        review_status TEXT CHECK(review_status IN (
+            'reviewing', 'review_failed', 'finish', 'clarify', 'stop'
+        )),
+        review_digest BLOB,
+        CHECK((review_status IS NULL OR review_status IN ('reviewing', 'review_failed'))
+              = (review_digest IS NULL))
+    ) STRICT""")
+
+
+def read_planning_step(db: sqlite3.Connection, task_id: str) -> str | None:
+    """在宿主已核实的任务库快照上读取进度，不补写历史任务或重建可派发决定。"""
+    if not table_exists(db, "pilot_planning"):
+        return None
+    row = db.execute(
+        "SELECT initial_action, review_status FROM pilot_planning WHERE task_id=?",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    initial_action, review_status = row
+    if review_status is not None:
+        return str(review_status)
+    if initial_action is None:
+        return None
+    return {"plan": "manager", "clarify": "clarify"}.get(initial_action, "stop")
+
+
 def record_pilot_planning_status(
-    owner: str, task_id: str, status: Literal["decision_recorded", "failed"]
+    owner: str,
+    task_id: str,
+    status: Literal["decision_recorded", "failed"],
+    *,
+    decision: PilotDecision | None = None,
 ) -> None:
-    with lock_task_store() as db:
+    with lock_task_store() as db, db:
+        db.execute("BEGIN IMMEDIATE")
         updated = db.execute(
             "UPDATE pilot_submissions SET planning_status=? "
             "WHERE owner=? AND task_id=? AND planning_status='unconfirmed'",
@@ -152,6 +190,15 @@ def record_pilot_planning_status(
         )
         if updated.rowcount != 1:
             raise TaskConflictError("无法核实原 Pilot 规划登记")
+        if decision is not None:
+            if status != "decision_recorded" or decision.task_id != task_id:
+                raise TaskConflictError("首次规划决定与原任务不符")
+            _create_planning(db)
+            db.execute(
+                "INSERT INTO pilot_planning(task_id, initial_action, dispatch_digest) "
+                "VALUES (?, ?, ?)",
+                (task_id, decision.action, _digest(decision)),
+            )
 
 
 def require_pilot_submission_owner(task_id: str) -> None:

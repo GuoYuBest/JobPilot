@@ -202,7 +202,7 @@ class MonitorEvent(BaseModel):
     tool_count: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
     failed_tool_count: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
     native_complete: bool | None = Field(default=None, exclude_if=lambda v: v is None)
-    native_round: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    native_round: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
     settings_role: str | None = Field(default=None, exclude_if=lambda v: v is None)
     settings_revision: int | None = Field(default=None, exclude_if=lambda v: v is None)
     settings_effort: str | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -230,8 +230,6 @@ class MonitorEvent(BaseModel):
             if name == "native_complete":
                 return value is True
             if name == "native_round":
-                if value is not None and (type(value) is not int or not 0 <= value <= 3):
-                    raise ValueError("原生计量轮次无效")
                 return value
             if name in PILOT_NATIVE_COUNTERS and type(value) is int and 0 <= value < 2**53:
                 return value
