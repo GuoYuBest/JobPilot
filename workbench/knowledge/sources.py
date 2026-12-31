@@ -27,6 +27,9 @@ ROOT = Path(__file__).resolve().parents[2]
 _GUIDE = Path(__file__).with_name("lessons.md")
 # 逐条固定经复核的规范化内容，工作树的文档变更不能自行扩充引用范围。
 _REVIEWED = {
+    "只读审查受阻后查不到缺证原因": (
+        "de7b6e2f0dab6cbe37a7c2b64493ef8d516bc1702bf617936f19f87263078324"
+    ),
     "测试指南新增段落后章节压缩失效": (
         "15fb352aa557fa966814a0ab3470edde42f21f4a43fe3e1017b0fcdb2949cb69"
     ),
