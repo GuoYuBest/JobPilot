@@ -12,6 +12,15 @@
 
 [独测有效性与审查分级](acceptance.md#独测有效性与审查分级)用[观察对照](test_check_effectiveness.py)、[逐点注错](test_controlled_errors.py)、[续测签收](test_recovery_evidence.py)、[历史口径](test_history_evidence.py)、[审查意见](test_review_grades.py)和[交付核对](test_delivery_check.py)分组验证。使用临时 Git、SQLite 和虚构角色回执，重跑时按原批准清单保留前两阶段与交付流程回归。
 
+## 第四阶段验证
+
+按 [V4 逐项清单](acceptance.md#返修治理与经验积累) 检查正常、边界和错误场景。[清单核对](test_trial_coverage.py) 只检查编号、节点、入口和配置记录的完整性。运行前按 [工作台流程](../workbench/workflow/README.md#跨轮返修核对) 核对本次真实配置和权限，不能用清单代替行为验证。
+
+1. 节点一用[跨轮原件](test_repair_evidence.py)及[返修控制](test_repair_controls.py)核对关联与动作次数。连同[预检排查](test_pilot_investigation.py)、[直连上限](test_pilot_lifecycle.py)、[技术恢复](test_recovery_evidence.py)回放。临时库和虚构角色不触发真实审批。
+2. 节点二用[复用契约](test_reuse_contracts.py)和[知识提示](test_advisory.py)检查隔离读写、提示次数和真实反馈约束。已签经验的变更和检索故障仅在夹具中模拟。
+3. 节点三用[效果复评](test_trial_outcomes.py)核对分层、成本转移、各项分母和未知。固定样例与新反例分别计数，模拟成本不可外推。实际任务另核窗口与原件。
+4. 合并后验证前序自主纠错、方案凭据失效、独测和交付的保护。只提交批准范围内的同树变更。
+
 ## 测试临时目录
 
 Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。优先 `output/temp/`，拒写时用 `output/tests/`。随机创建并移除空目录探测权限，避免将拒写当作重名反复尝试。用 `pytest.MonkeyPatch` 让本次 pytest 随机目录内的新目录继承父权限，避免 Python 仅属主权限阻止受限进程读写自建数据。退出还原，不改既有文件、角色权限或用户配置。用 `-p no:cacheprovider` 避免缓存写入。

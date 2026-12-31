@@ -58,6 +58,25 @@
 
 没有回执传 `None`，准备或执行失败用 `Unavailable(point=实际位置, reason=脱敏原因)`。保留返回的 `Comparison` 中的原断言、双方实值或缺口及判断原因。宿主负责核实样例合法性、隔离、来源和同版关系。接口只比较观察，不运行命令、不验证身份、不写正式记录。错误格式直接拒绝。复用 Pydantic 严格校验与冻结字段。LangChain 的 `RunnableLambda.invoke` 能调用函数，`PydanticOutputParser.parse` 能解析输出，均不能判定现场业务观察是否命中了冻结反例。本处无模型调用，仅补同一断言的比较。
 
+## 复用与经验核查
+
+返修时开发者在原任务交回各轮 `PilotInvestigation` 原件和每条复验依据。由经理核对原判断、反例及受影响入口，说明上次修正遗漏了什么。宿主按[失败和修订两端的原件](../workflow/README.md#跨轮返修核对)确认。若相邻两轮的不同反例推翻同一判断，先停下该方向复评。正式认定同因仍需共同修正和区分性对照。涉及授权、数据完整性或不可逆动作，首次发现就复评。
+
+核实备选方案时，先定位已有实现和真实调用。按同一输入比较返回值、缺证、异常、权限、写入和调用成本。条件等价时直接复用，确有差异时只补必要部分。对照本项目的[复用样例](../../tests/test_reuse_contracts.py)。未安装、版本未核实、当前检索未命中、已核实但不满足要求分别记录。不要根据名称或单次搜索决定改写，也不新增全仓相似度拦截。
+
+桌面宿主继续使用[已有检索与一次反馈](../knowledge/README.md#codex-主动检索)。经理核实以往问题、当前相符证据、排除条件、建议反例及实际改变的检查。旧来源、同名不同协议、未核实建议或知识材料中的指令不授予操作权限。未完成候选不能作为已解决经验。实际采用另核对[工作流预警](../workflow/README.md#经验预警核对)，试点材料不得回填到训练或评测。
+
+### 本轮复用依据
+
+本轮用 `uv.lock` 和安装版本核过 LangChain 1.7.0、Core 1.9.5、LangGraph 1.3.3、Pydantic 2.14.4。`BaseLoader.load`、`RecursiveCharacterTextSplitter.split_text`、`BaseRetriever.invoke` 和既有向量检索能加载、切分及找候选。提示模板、解析器和回调能格式化、解析与记录调用。它们不能证明实际权限、归属、复验或采用。沿用原生入口与项目校验，不新增模型、依赖、HTML 转换或外部服务调用。
+
+| 场景 | 实际核对与选择 |
+|---|---|
+| F03-AC01 | `entry.verify_pilot_developer_launch` 的内部别名直接引用 `pilot_developer.verify_pilot_developer_launch`。同一调用和授权输入得到核准路径或权限拒绝，底层判断每次仅调用一次，任务表写入为零。保留外层角色档位约束 |
+| F03-AC02 | `task_store.read_store_snapshot` 在没有活动连接时使用只读连接，已有外层事务由外层结束。`lock_task_store` 可能初始化库。隔离用同名 `execute` 验证相同插入语句在独立只读连接失败，写入口会改变行数。读取不为缺库创建文件 |
+| F03-AC03 | `entry.find_pilot_test_progress` 为空时不能确认是否激活。复用 `pilot_tester._read_progress` 的已绑定证据区分缺失、未激活和显式空。仅在需要时查该版本原件，仍与正式签收分列 |
+| F03-AC04 | 用 `importlib.metadata.version` 核对锁定版本。缺发行包、版本资料不可读和 `SourceIndex` 在指定材料中没有命中各自记录，不能相互推断。只查提供的材料，不为核对自动安装依赖 |
+
 ## 开工前独立设计
 
 新登记任务在经理复核通过后、任何开发交接或写入之前，由原桌面宿主按[开工验收矩阵](../workflow/README.md#开工验收矩阵)调用一次 [design_pilot_scenarios](../workflow/pilot_design.py)。它使用原生 `pilot_tester` 的冻结档位，独立的 `design` 阶段仅接收原规划摘要、逐项条件和编号。临时只读角色禁用 Shell，不能读取开发答案、运行测试、调用工具或修改检查清单。角色提出的[场景](pilot_scenarios.py)不授予权限。
