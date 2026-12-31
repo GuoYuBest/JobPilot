@@ -142,8 +142,26 @@ def test_role_test_guide_preserves_commands_and_unknown_versions(newline: str) -
         if command.startswith(("uv run ", "npm test")):
             assert f"`{command}`" in brief
     assert compact_test_guide(original, title) == original
+    assert compact_test_guide(original, "查 tests/README.md") == original
+    assert "\r" not in brief
+    revised = original.replace("隔离工作区", "独立工作区", 1)
+    assert revised != original
+    assert compact_test_guide(revised, "检查调用轮数") == revised
     changed = original.replace("回归用", "更新后回归用")
     assert compact_test_guide(changed, "检查调用轮数") == changed
+
+
+def test_previous_role_guide_does_not_gain_new_pilot_commands() -> None:
+    raw = Path(__file__).with_name("README.md").read_text("utf-8")
+    section = raw[raw.index("## 开发角色、路由与上下文预算") : raw.index("## 开发日志与工具监测")]
+    previous = (
+        section[: section.index("开工与返修回归运行")]
+        + section[section.index("角色、调度与回执回归用") :]
+    )
+    brief = compact_test_guide(previous, "检查调用轮数")
+    assert len(brief) < len(previous) / 2
+    assert "test_pilot_design.py" not in brief
+    assert "tests/test_role_agents.py" in brief
 
 
 def test_guide_preserves_named_or_changed_sections() -> None:

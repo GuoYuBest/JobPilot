@@ -173,26 +173,36 @@ _QUALITY_TABLES = {
 }
 _OTHER_CASE = re.compile(r"^\| Q0[1-579] \|.*", re.M)
 
+_ROLE_GUIDE = (
+    "角色、调度与回执回归用 `uv run --locked pytest tests/test_development.py "
+    "tests/test_role_agents.py tests/test_intent_router.py tests/test_context_compression.py "
+    "tests/test_codex_timeout.py tests/test_project_context.py tests/test_work_plan.py "
+    'tests/test_monitor_api.py -k "not swe and not evaluation"`。\n'
+    "资料检索用 `uv run --locked pytest tests/test_project_context.py "
+    "tests/test_role_agents.py tests/test_development.py::"
+    "test_independent_context_test_fits_original_budget_with_complete_contract -s`。"
+    "按含 XML 和回执契约的估算量比较整份与章节输入。核对来源、跨章引用、文件限制、"
+    "角色指令、即时更新、并发隔离和单例。\n"
+    "用 LangChain 模拟模型、模拟 CLI 和进程内接口验证意图与能力、需求案例、任务合并、"
+    "依赖与权限、复用依据、交接、自检、返修、独立验证和异常停止。核对预算边界、"
+    "授权隔离、摘要追溯与恢复，保留澄清与验收原文，超限保留回执并停止。"
+    "test_codex_events.py 和 test_monitor_api.py 核对事件归属、回执、SSE 与重连。"
+    "在 workbench/monitor/frontend/ 执行 `npm test` 查分类和首轮通过率。"
+    "test_codex_timeout.py 用模拟时钟和本地子进程核验超时、活动与回收。"
+    "检查脱敏、请求号与监测链接，监测未确认不执行，已返回回执保留。"
+    "入口回归使用隔离配置和模拟渠道。模拟不能证明实际模型、沙箱、浏览器或耗时结果。"
+)
+
 _TEST_GUIDES = {
     "2610244bae3f47184426f9d9ec516e94862b0cef8dae74c025ca9fdc9887d708": (_TEMP_GUIDE,),
-    "a57a17058091ae0106f34d722036b2103a0676f69a4f339381b453a0ed8952d9": (
-        "角色、调度与回执回归用 `uv run --locked pytest tests/test_development.py "
-        "tests/test_role_agents.py tests/test_intent_router.py tests/test_context_compression.py "
-        "tests/test_codex_timeout.py tests/test_project_context.py tests/test_work_plan.py "
-        'tests/test_monitor_api.py -k "not swe and not evaluation"`。\n'
-        "资料检索用 `uv run --locked pytest tests/test_project_context.py "
-        "tests/test_role_agents.py tests/test_development.py::"
-        "test_independent_context_test_fits_original_budget_with_complete_contract -s`。"
-        "按含 XML 和回执契约的估算量比较整份与章节输入。核对来源、跨章引用、文件限制、"
-        "角色指令、即时更新、并发隔离和单例。\n"
-        "用 LangChain 模拟模型、模拟 CLI 和进程内接口验证意图与能力、需求案例、任务合并、"
-        "依赖与权限、复用依据、交接、自检、返修、独立验证和异常停止。核对预算边界、"
-        "授权隔离、摘要追溯与恢复，保留澄清与验收原文，超限保留回执并停止。"
-        "test_codex_events.py 和 test_monitor_api.py 核对事件归属、回执、SSE 与重连。"
-        "在 workbench/monitor/frontend/ 执行 `npm test` 查分类和首轮通过率。"
-        "test_codex_timeout.py 用模拟时钟和本地子进程核验超时、活动与回收。"
-        "检查脱敏、请求号与监测链接，监测未确认不执行，已返回回执保留。"
-        "入口回归使用隔离配置和模拟渠道。模拟不能证明实际模型、沙箱、浏览器或耗时结果。",
+    "a57a17058091ae0106f34d722036b2103a0676f69a4f339381b453a0ed8952d9": (_ROLE_GUIDE,),
+    "e0bf5ed53cee6ebe6f63da547ca48937636741d4397a953388d4cad9b203edd7": (
+        "开工与返修回归用 `uv run --locked pytest tests/test_pilot_design.py "
+        "tests/test_pilot_scenarios.py tests/test_pilot_investigation.py "
+        "tests/test_pilot_lifecycle.py tests/test_pilot_checkpoints.py`。"
+        "隔离工作区和任务库，以模拟原生回执核对设计权限、场景、预检重送、批量缺陷、"
+        "跨进程恢复和同候选证据。旧任务另查 test_pilot_developer.py 和 test_pilot_acceptance.py。\n"
+        + _ROLE_GUIDE,
     ),
     "ea3b4b204d1bb78d3a6aa340715e34b53a040616d4a72f794c3b08e53611e366": _MONITOR_TOPICS,
 }
