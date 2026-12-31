@@ -18,7 +18,7 @@ from test_pilot_lifecycle import approved as approved
 from test_pilot_lifecycle import developing as developing
 from test_pilot_lifecycle import pilot as pilot
 from test_pilot_repair import _audit_report, _encode_batch
-from test_pilot_workflow import _SCOPE
+from test_pilot_workflow import _SCOPE, _TARGET
 
 from workbench.agents.pilot_investigation import PilotInvestigation
 from workbench.agents.pilot_tester import PilotTestResult
@@ -42,6 +42,12 @@ from workbench.workflow.repair_evidence import (
     compare_repairs,
 )
 from workbench.workflow.task_store import lock_task_store
+
+_CHECKS = (
+    lifecycle._behavior_check(_TARGET + "::test_initial"),
+    lifecycle._behavior_check(_TARGET + "::test_default", check_id="D1"),
+)
+_PREFLIGHT_CHECKS = (replace(_CHECKS[0], before_tester_claim=True), _CHECKS[1])
 
 
 def _finding(
@@ -241,6 +247,7 @@ def _check_concurrent_commit(first: RepairFinding, last: RepairFinding, sql: str
         assert (during.relation, after.relation) == ("same", "insufficient")
 
 
+@pytest.mark.parametrize("approved", [_PREFLIGHT_CHECKS], indirect=True)
 def test_direct_repair_history(
     developer_project: Path,
     developing: Development,
@@ -249,14 +256,7 @@ def test_direct_repair_history(
 ) -> None:
     _, tester, reviewer = roles
     current = lifecycle._submit(developing)
-    original = lifecycle._CHECKS[0]
-    first = replace(
-        original, targets=(original.targets[0] + "::test_initial",), before_tester_claim=True
-    )
-    second = replace(
-        original, check_id="D1", targets=(original.targets[0] + "::test_default",), scenarios=()
-    )
-    checks = (first, second)
+    checks = _PREFLIGHT_CHECKS
     # 首版仅前置失败，下一版正式退回。被修订总次数不能作为正式返修轮数。
     initial = Mock(
         side_effect=[PilotTestResult(check_id="fixed", outcome="failed")]
@@ -313,6 +313,7 @@ def test_direct_repair_history(
     )
 
 
+@pytest.mark.parametrize("approved", [investigation._FRONTEND_CHECKS], indirect=True)
 def test_native_two_audits_remain_distinct(
     developer_project: Path,
     native_ready: PilotDeveloperRun,
@@ -454,6 +455,7 @@ def _check_mixed_repair(
             )
 
 
+@pytest.mark.parametrize("approved", [_CHECKS], indirect=True)
 def test_direct_mixed_repair(
     developer_project: Path,
     developing: Development,
@@ -462,13 +464,7 @@ def test_direct_mixed_repair(
 ) -> None:
     _, tester, reviewer = roles
     current = lifecycle._submit(developing)
-    original = lifecycle._CHECKS[0]
-    checks = (
-        replace(original, targets=(original.targets[0] + "::test_initial",)),
-        replace(
-            original, check_id="D1", targets=(original.targets[0] + "::test_default",), scenarios=()
-        ),
-    )
+    checks = _CHECKS
     outcomes = iter(("passed", "failed", "passed", "passed", "passed", "failed"))
     monkeypatch.setattr(pilot_test_checks, "_check_outcome", lambda *_: next(outcomes))
 
@@ -505,6 +501,7 @@ def test_direct_mixed_repair(
     _check_mixed_repair(*records, native=False)
 
 
+@pytest.mark.parametrize("approved", [investigation._FRONTEND_CHECKS], indirect=True)
 def test_native_mixed_repair(
     developer_project: Path,
     native_ready: PilotDeveloperRun,

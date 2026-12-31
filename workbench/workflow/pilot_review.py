@@ -27,6 +27,7 @@ from workbench.tools.tool_reply import TRUNCATION_MARKER
 from workbench.tools.tool_scope import redact_source
 
 from . import pilot_developer as developer
+from .pilot_pages import require_page_evidence
 from .pilot_review_detail import ReviewBlockDetail, describe_block
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
 from .pilot_tester import PilotTesterRun, _candidate_tree, _read_run
@@ -340,6 +341,7 @@ def _verify_candidate(db: sqlite3.Connection, run: PilotReviewRun) -> tuple[str,
         != run.candidate_tree
     ):
         raise TaskConflictError("只读审查须对应当前已经通过独测的候选")
+    require_page_evidence(db, test.run)
     return baseline, developer._PATHS.validate_json(reported, strict=True)
 
 
@@ -594,8 +596,11 @@ def verify_review_before_delivery(
     """已进入 Pilot 审查的任务须有受测候选对应的通过回执。"""
     review = _get_review(db, developer_run.task_id)
     if review is None:
+        from .pilot_submissions import requires_targets
+
         if (
-            table_exists(db, "pilot_audit_requirements")
+            requires_targets(db, developer_run.task_id)
+            or table_exists(db, "pilot_audit_requirements")
             and db.execute(
                 "SELECT 1 FROM pilot_audit_requirements WHERE task_id=?", (developer_run.task_id,)
             ).fetchone()
@@ -613,3 +618,4 @@ def verify_review_before_delivery(
         or test.run.candidate_tree != review.run.candidate_tree
     ):
         raise TaskConflictError("只读审查与交付候选不一致")
+    require_page_evidence(db, test.run)

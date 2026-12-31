@@ -33,7 +33,7 @@ from workbench.workflow.pilot_acceptance import (
 from workbench.workflow.pilot_lifecycle import Development, Submit, Verify
 from workbench.workflow.pilot_quality_bridge import WorkflowChecks
 from workbench.workflow.pilot_scenarios import scenario_rows
-from workbench.workflow.pilot_submissions import requires_scenarios
+from workbench.workflow.pilot_submissions import requires_scenarios, requires_targets
 from workbench.workflow.task_store import TaskConflictError, lock_task_store, table_exists
 from workbench.workflow.workspace_write import workspace_scope, workspace_write
 
@@ -104,8 +104,11 @@ def test_matrix_required_before_each_route(approved: Development, native: bool) 
 
     with lock_task_store() as db:
         assert requires_scenarios(db, _TASK) and not requires_scenarios(db, dev._TASK_ID)
+        assert requires_targets(db, _TASK) and not requires_targets(db, dev._TASK_ID)
     with pytest.raises(ValueError, match="矩阵"):
         launch(None)
+    with pytest.raises(ValueError, match="验证目标.*A1"):
+        launch(matrix.model_copy(update={"targets": ()}))
     local_failure = _CASES[2].model_copy(update={"when": "保存时失去权限"})
     for cases, selected, size, message in (
         (_CASES[:1], (1,), 2, "A1 boundary"),
@@ -204,7 +207,12 @@ def test_native_single_item_cannot_implicitly_pass(
     entry.record_pilot_developer_stage(run=run, status="started")
     (developer_project / dev._PATH).write_text("candidate", encoding="utf-8")
     dev._status(run, "ready")
-    for checks in ((), (replace(_CHECKS[0], acceptance=()),), (replace(_CHECKS[0], scenarios=()),)):
+    for checks in (
+        (),
+        (replace(_CHECKS[0], acceptance=()),),
+        (replace(_CHECKS[0], scenarios=()),),
+        (replace(_CHECKS[0], assertions=()),),
+    ):
         with pytest.raises(AcceptanceCoverageError):
             entry.claim_pilot_tester(
                 developer_run=run,
@@ -222,6 +230,7 @@ def test_native_single_item_cannot_implicitly_pass(
         "outcome": "passed",
     }
     assert "T1 A1 failure fixed" in roles[2].call_args.kwargs["message"]
+    assert "tests/test_example.py L1 版本 v1 断言 内容更新" in roles[2].call_args.kwargs["message"]
     for case in _CASES:
         assert case.expected in roles[2].call_args.kwargs["message"]
 
@@ -241,6 +250,8 @@ def test_cannot_replace_planned_cases_or_claim_missing_assertions(
     check = _CHECKS[0]
     invalid = (
         replace(check, check_id="new"),
+        replace(check, assertions=()),
+        replace(check, targets=("tests/test_example.py::test_one",)),
         replace(check, scenarios=_CASES[:2]),
         replace(check, scenarios=(*_CASES, _CASES[0])),
         replace(

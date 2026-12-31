@@ -229,10 +229,14 @@ def run_quality_graph(
         if snapshot.results is not None or snapshot.state == "passed":
             verify_pilot_check_plan(test, steps.checks)
         if snapshot.state == "passed":
+            from .pilot_pages import page_statuses
+
             with read_task_store() as db:
                 if db is None:
                     raise TaskConflictError("无法读取已通过独测的候选")
                 _verify_tested_tree(db, test)
+                if any(item.pending for item in page_statuses(db, test)):
+                    return stop(PilotQualityResult("passed_waiting_review", run, test))
             result = PilotWorkflowResult(PilotQualityResult("passed_waiting_review", run, test))
             return _Flow(run=run, next_node="review" if review is not None else END)
         if saved.phase == "repair" and not steps.direct:

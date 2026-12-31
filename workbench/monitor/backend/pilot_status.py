@@ -12,6 +12,7 @@ from workbench.workflow.desktop_delivery import _fetch_delivery
 from workbench.workflow.intent.work_plan import MAX_REPAIR_ROUNDS
 from workbench.workflow.pilot_codex import is_codex_candidate
 from workbench.workflow.pilot_developer import _COMMIT
+from workbench.workflow.pilot_pages import page_statuses
 from workbench.workflow.pilot_review import PilotReviewSnapshot, read_interrupted_review
 from workbench.workflow.pilot_review_detail import ReviewBlockDetail
 from workbench.workflow.pilot_state import PilotStage, PilotState, read_recorded_stage
@@ -174,6 +175,18 @@ def _progress(
     if planning not in ("unconfirmed", "decision_recorded"):
         return _UNKNOWN
     if saved.state:
+        state = saved.state
+        if state.phase == "review" and not state.review and state.test:
+            pages = page_statuses(db, state.test.run)
+            missing = sorted({p.criterion for p in pages if p.pending})
+            if missing:
+                return _Progress(
+                    "tester",
+                    "blocked",
+                    "独测已通过，待页面验证",
+                    "验收项 " + "、".join(missing) + " 缺少目标产物关联的直达与刷新实测。"
+                    "请原桌面宿主核实并交回浏览器证据，再送审。",
+                )
         return _acceptance(saved.state, developer)
     if phase in ("clarify", "stop"):
         reviewed = db.execute(

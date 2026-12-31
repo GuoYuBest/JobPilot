@@ -36,9 +36,8 @@ from workbench.workflow.pilot_tester import PilotTesterRun, PilotTestRetry, read
 from workbench.workflow.task_store import TaskConflictError, lock_task_store, read_task_store
 
 _FIRST = lifecycle._CHECKS[0]
-_SECOND = mailbox.PilotApprovedCheck(
-    "second", "pytest", (_TARGET + "::test_second",), acceptance=_FIRST.acceptance
-)
+_SECOND = lifecycle._behavior_check(_TARGET + "::test_second", check_id="second")
+pytestmark = pytest.mark.parametrize("approved", [(_FIRST, _SECOND)], indirect=True)
 _FAILED = PilotTestResult(check_id="fixed", outcome="failed", timeout_seconds=90)
 _PASSED = PilotTestResult(check_id="second", outcome="passed", timeout_seconds=90)
 _TIMEOUT = PilotTestResult(

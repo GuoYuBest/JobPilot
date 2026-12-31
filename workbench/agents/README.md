@@ -83,6 +83,8 @@
 
 宿主逐条核对原要求、提案和反例，明确选取异常场景并补齐其余场景。将矩阵原文随核准的计划交给开发者，保留原件用于送验。未签收时只回查原调用。正式测试仍在候选冻结后独立启动，按原信箱执行。审查者对照场景逐项核查断言。
 
+新登记任务按[验收目标和页面实测](../workflow/README.md#验收目标和页面实测)填写 `matrix.targets`。宿主开工前核对目标版本和用例断言，送验时重读候选上的实际断言。浏览器实测由原桌面宿主在独测通过后、审查认领前逐项交接。角色不能用工具、检查组结果或发布承诺代签。
+
 返修时开发者逐条提交[同类排查](pilot_investigation.py)。以宿主提供的失败编号为准，覆盖同类调用方、备用分支和关联入口，说明发现、处置和复验。超出授权范围只报告。自检结果仍须经同号独测和只读审查核实。
 
 ## 送验前自主纠错
@@ -111,8 +113,11 @@
 from workbench.agents.development_check import Counterexample, SelfCheck
 
 check = SelfCheck(
-    source="self_check", is_paused=False, has_unknown_effect=False,
-    impact="local", has_new_evidence=True,
+    source="self_check",
+    is_paused=False,
+    has_unknown_effect=False,
+    impact="local",
+    has_new_evidence=True,
     previous=Counterexample(case_id="progress", assumption_id="any_result_is_complete"),
     current=Counterexample(case_id="missing", assumption_id="any_result_is_complete"),
 )

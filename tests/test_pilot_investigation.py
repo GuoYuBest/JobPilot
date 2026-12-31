@@ -18,7 +18,7 @@ from test_pilot_lifecycle import approved as approved
 from test_pilot_lifecycle import developing as developing
 from test_pilot_lifecycle import pilot as pilot
 from test_pilot_repair import _REPAIR, _audit_report, _encode_batch
-from test_pilot_workflow import _SCOPE, _fake_tester
+from test_pilot_workflow import _SCOPE, _TARGET, _fake_tester
 
 from workbench.agents.pilot_investigation import PilotInvestigation, PilotInvestigationItem
 from workbench.agents.pilot_tester import PilotTestResult
@@ -49,6 +49,17 @@ _ITEM = PilotInvestigationItem(
     outcome="none_found",
     action="其余示例均提供默认值，未发现同类问题",
     verification="重跑原断言和相邻示例检查，均通过",
+)
+_EARLY_CHECKS = (
+    lifecycle._behavior_check(_TARGET + "::test_first", before_tester_claim=True),
+    PilotApprovedCheck("other", "pytest", (_TARGET + "::test_second",), before_tester_claim=True),
+)
+_FRONTEND_CHECKS = (
+    lifecycle._behavior_check(
+        "workbench/monitor/frontend/src/example.test.ts", operation="frontend_tests"
+    ),
+    PilotApprovedCheck("types", "frontend_types"),
+    PilotApprovedCheck("build", "frontend_build"),
 )
 
 
@@ -140,24 +151,17 @@ def test_direct_investigations_bind_each_round_and_exclude_text(
     assert _ITEM.evidence not in (developer_project.parent / "llm.jsonl").read_text("utf-8")
 
 
+@pytest.mark.parametrize("approved", [_EARLY_CHECKS], indirect=True)
 def test_direct_preflight_requires_all_failed_ids_without_consuming_round(
     developing: Development, developer_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     current = lifecycle._submit(developing)
-    first = replace(
-        lifecycle._CHECKS[0],
-        targets=("tests/test_example.py::test_first",),
-        before_tester_claim=True,
-    )
-    other = replace(
-        first, check_id="other", targets=("tests/test_example.py::test_second",), scenarios=()
-    )
     monkeypatch.setattr(
         pilot_quality,
         "_execute_check",
         lambda root, check: PilotTestResult(check_id=check.check_id, outcome="failed"),
     )
-    failure = lifecycle._advance(event=Verify(current, (first, other), _SCOPE))
+    failure = lifecycle._advance(event=Verify(current, _EARLY_CHECKS, _SCOPE))
     assert failure.failed_checks == ("fixed", "other")
     (developer_project / dev._PATH).write_text("both revised", encoding="utf-8")
     for ids in (("fixed",), ("fixed", "wrong"), ("fixed", "other", "extra")):
@@ -181,11 +185,7 @@ def _mailbox_report(mailbox: str, test: PilotTesterRun) -> str:
 
 
 def _test_native(run: PilotDeveloperRun, *, fails: bool) -> PilotTesterRun:
-    checks = (
-        replace(lifecycle._CHECKS[0], operation="frontend_tests", targets=()),
-        PilotApprovedCheck("types", "frontend_types"),
-        PilotApprovedCheck("build", "frontend_build"),
-    )
+    checks = _FRONTEND_CHECKS
     test = entry.claim_pilot_tester(
         developer_run=run,
         check_ids=tuple(c.check_id for c in checks),
@@ -251,6 +251,7 @@ def native_ready(
     return first
 
 
+@pytest.mark.parametrize("approved", [_FRONTEND_CHECKS], indirect=True)
 def test_native_bridges_require_all_checks_then_same_file_audit_batch(
     native_ready: PilotDeveloperRun, developer_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

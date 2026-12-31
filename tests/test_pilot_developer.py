@@ -122,7 +122,10 @@ def developer_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterat
     assert reserve_pilot_submission(_OWNER, _SUBMISSION, _TASK_ID) is None
     # 这条无初始决定的历史登记用于升级兼容回归。研发图另行登记新任务，执行完整场景签收。
     with lock_task_store() as db, db:
-        db.execute("UPDATE pilot_submissions SET scenario_required=0 WHERE task_id=?", (_TASK_ID,))
+        db.execute(
+            "UPDATE pilot_submissions SET scenario_required=0,targets_required=0 WHERE task_id=?",
+            (_TASK_ID,),
+        )
     record_pilot_planning_status(_OWNER, _TASK_ID, "decision_recorded")
     try:
         yield root

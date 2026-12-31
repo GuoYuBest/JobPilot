@@ -7,7 +7,7 @@ from dataclasses import replace
 from functools import partial
 from io import StringIO
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from unittest.mock import Mock, patch
 
 import pytest
@@ -17,7 +17,12 @@ from test_pilot_graph import roles as roles
 from test_pilot_workflow import _SCOPE, _TARGET, _fake_tester
 
 from workbench.agents.pilot_investigation import PilotInvestigation, PilotInvestigationItem
-from workbench.agents.pilot_scenarios import PilotScenario, PilotScenarioMatrix
+from workbench.agents.pilot_scenarios import (
+    PilotAssertion,
+    PilotScenario,
+    PilotScenarioMatrix,
+    PilotTarget,
+)
 from workbench.tools.tool_scope import ToolError
 from workbench.workflow import entry, pilot_test_checks
 from workbench.workflow.pilot_codex import (
@@ -64,31 +69,74 @@ _CASES = (
         criterion="A1", kind="failure", when="没有授权", action="尝试保存", expected="文件未变"
     ),
 )
-_CHECKS = (
-    PilotApprovedCheck(
-        "fixed", "pytest", (_TARGET,), acceptance=("检查已授权文档",), scenarios=_CASES
-    ),
-)
+_ACCEPTANCE = "检查已授权文档"
+
+
+def _behavior_check(
+    test: str,
+    *,
+    check_id: str = "fixed",
+    operation: Literal["pytest", "frontend_tests"] = "pytest",
+    before_tester_claim: bool = False,
+) -> PilotApprovedCheck:
+    assertion = PilotAssertion(
+        criterion="A1", check_id=check_id, test=test, line=1, version="v1", expected="内容更新"
+    )
+    return PilotApprovedCheck(
+        check_id,
+        operation,
+        (test,) if operation == "pytest" else (),
+        before_tester_claim=before_tester_claim,
+        acceptance=(_ACCEPTANCE,),
+        scenarios=_CASES if check_id == "fixed" else (),
+        assertions=(assertion,),
+    )
+
+
+_CHECKS = (_behavior_check(_TARGET),)
+_EARLY = (_behavior_check(_TARGET + "::test_one", before_tester_claim=True),)
 _query = partial(run_pilot_lifecycle, task_id=_TASK, submission_id=_SUBMISSION)
 _advance = partial(_query, authorized=True, tester_available=True)
 
 
-def _designed_handoff(report: str = _REPORT) -> PilotDevelopmentHandoff:
+def _designed_handoff(
+    report: str = _REPORT,
+    *,
+    checks: tuple[PilotApprovedCheck, ...] = _CHECKS,
+    failures: tuple[PilotScenario, ...] = (_CASES[-1],),
+) -> PilotDevelopmentHandoff:
     def design(
         task_id: str, *, run: PilotDesignRun, on_started: Callable[[], None], **kwargs: object
     ) -> str:
         consume_design_launch(run)
         on_started()
         return json.dumps(
-            {"task_id": task_id, "call_id": run.call_id, "cases": [_CASES[-1].model_dump()]}
+            {
+                "task_id": task_id,
+                "call_id": run.call_id,
+                "cases": [c.model_dump() for c in failures],
+            }
         )
 
     with patch("workbench.workflow.pilot_native_run.run_pilot_native_role", side_effect=design):
         proposal = design_pilot_scenarios(
             decision=_APPROVAL, manager_report=report, authorized=True
         )
+    target = PilotTarget(
+        criterion="A1",
+        acceptance=_ACCEPTANCE,
+        version="v1",
+        expected="内容更新",
+        counterexample="内容未更新",
+        checks=tuple(assertion for check in checks for assertion in check.assertions),
+        pages=(),
+    )
     matrix = PilotScenarioMatrix(
-        design=proposal, selected=(1,), cases=_CASES[:2], check_ids=("fixed",) * 3
+        design=proposal,
+        selected=(1,),
+        cases=_CASES[:2],
+        check_ids=("fixed",) * 3,
+        targets=(target,),
     )
     return dev._handoff().model_copy(update={"task_id": _TASK, "matrix": matrix})
 
@@ -122,7 +170,7 @@ def pilot(
 
 
 @pytest.fixture
-def approved(pilot: Mock) -> Development:
+def approved(pilot: Mock, request: pytest.FixtureRequest) -> Development:
     first = _advance(event=_PLAN)
     assert first.phase == "manager" and first.decision == _DISPATCH
     repeated = _advance(event=_PLAN)
@@ -131,7 +179,9 @@ def approved(pilot: Mock) -> Development:
     result = _advance(event=ManagerReturn(_PLAN.text, first.decision, _REPORT))
     assert result.phase == "approved" and result.decision == _APPROVAL
     assert _query().decision is None and pilot.call_count == 2
-    return Development(result.decision, _REPORT, _designed_handoff())
+    # 用例选择器及额外断言须在开工前冻结，送验不能再缩小范围。
+    checks = getattr(request, "param", _CHECKS)
+    return Development(result.decision, _REPORT, _designed_handoff(checks=checks))
 
 
 @pytest.fixture
@@ -820,6 +870,7 @@ def test_verification_cannot_follow_concurrent_resubmission(
     tester.assert_called_once()
 
 
+@pytest.mark.parametrize("approved", [_EARLY], indirect=True)
 def test_codex_preflight_is_exclusive_and_failure_stays_bound(
     developer_project: Path,
     developing: Development,
@@ -832,7 +883,7 @@ def test_codex_preflight_is_exclusive_and_failure_stays_bound(
     run = _submit(developing)
     original = _query().state
     assert original and original.candidate_tree
-    checks = (replace(_CHECKS[0], targets=(_TARGET + "::test_one",), before_tester_claim=True),)
+    checks = _EARLY
     request = pilot_quality_bridge._Start(
         developer_run=run, checks=checks, authorized=True, tester_available=True
     ).model_dump_json()
@@ -899,6 +950,7 @@ def test_split_submit_cannot_return_another_revision(
 
 
 @pytest.mark.parametrize("assertion", [True, False])
+@pytest.mark.parametrize("approved", [_EARLY], indirect=True)
 def test_missing_coverage_cannot_inherit_concurrent_preflight(
     developing: Development,
     roles: tuple[Mock, Mock, Mock],
@@ -916,14 +968,12 @@ def test_missing_coverage_cannot_inherit_concurrent_preflight(
 
     def other_preflight(*args: object) -> object:
         monkeypatch.setattr(pilot_lifecycle, "run_native_workflow", run_native_workflow)
-        early = replace(_CHECKS[0], targets=(_TARGET + "::test_one",), before_tester_claim=True)
-        checks = (early,)
-        second = _advance(event=Verify(run, checks, _SCOPE))
+        second = _advance(event=Verify(run, _EARLY, _SCOPE))
         assert second.phase == ("revising" if assertion else "preflight")
         return Mock(wraps=run_native_workflow)(*args)
 
     monkeypatch.setattr(pilot_lifecycle, "run_native_workflow", other_preflight)
-    invalid = replace(_CHECKS[0], acceptance=("unapproved",))
+    invalid = replace(_EARLY[0], acceptance=("unapproved",))
     with pytest.raises(TaskConflictError, match="验收期间调用已变化"):
         _advance(event=Verify(run, (invalid,), _SCOPE))
     state = _query().state
@@ -934,7 +984,12 @@ def test_missing_coverage_cannot_inherit_concurrent_preflight(
     reviewer.assert_not_called()
 
 
-@pytest.mark.parametrize("later", ["delivery", "assertion", "timeout"])
+@pytest.mark.parametrize(
+    ("later", "approved"),
+    [("delivery", _CHECKS), ("assertion", _EARLY), ("timeout", _CHECKS)],
+    indirect=["approved"],
+    ids=["delivery", "assertion", "timeout"],
+)
 def test_unclaimed_preflight_does_not_mix_later_receipts(
     developing: Development,
     roles: tuple[Mock, Mock, Mock],
@@ -945,10 +1000,8 @@ def test_unclaimed_preflight_does_not_mix_later_receipts(
     from workbench.workflow.pilot_quality_bridge import run_native_workflow
 
     run = _submit(developing)
-    request = Verify(run, _CHECKS, _SCOPE)
+    request = Verify(run, _EARLY if later == "assertion" else _CHECKS, _SCOPE)
     if later == "assertion":
-        early = replace(_CHECKS[0], targets=(_TARGET + "::test_one",), before_tester_claim=True)
-        request = replace(request, checks=(early,))
         check = Mock(side_effect=ToolError("check_failed", "1 failed", 1))
         monkeypatch.setitem(pilot_test_checks._PYTHON, "pytest", check)
     probe, tester, reviewer = roles

@@ -55,10 +55,10 @@ def _has_submissions(db: sqlite3.Connection) -> bool:
     return table_exists(db, "pilot_submissions")
 
 
-def _has_scenario_policy(db: sqlite3.Connection) -> bool:
+def _has_scenario_policy(db: sqlite3.Connection, column: str = "scenario_required") -> bool:
     return (
         db.execute(
-            "SELECT 1 FROM pragma_table_info('pilot_submissions') WHERE name='scenario_required'"
+            "SELECT 1 FROM pragma_table_info('pilot_submissions') WHERE name=?", (column,)
         ).fetchone()
         is not None
     )
@@ -70,6 +70,15 @@ def requires_scenarios(db: sqlite3.Connection, task_id: str) -> bool:
         return False
     row = db.execute(
         "SELECT scenario_required FROM pilot_submissions WHERE task_id=?", (task_id,)
+    ).fetchone()
+    return bool(row and row[0] == 1)
+
+
+def requires_targets(db: sqlite3.Connection, task_id: str) -> bool:
+    if not _has_scenario_policy(db, "targets_required"):
+        return False
+    row = db.execute(
+        "SELECT targets_required FROM pilot_submissions WHERE task_id=?", (task_id,)
     ).fetchone()
     return bool(row and row[0] == 1)
 
@@ -154,10 +163,15 @@ def reserve_pilot_submission(
                 "ALTER TABLE pilot_submissions ADD COLUMN scenario_required INTEGER "
                 "NOT NULL DEFAULT 0 CHECK(scenario_required IN (0,1))"
             )
+        if not _has_scenario_policy(db, "targets_required"):
+            db.execute(
+                "ALTER TABLE pilot_submissions ADD COLUMN targets_required INTEGER "
+                "NOT NULL DEFAULT 0 CHECK(targets_required IN (0,1))"
+            )
         db.execute(
             "INSERT INTO pilot_submissions"
-            "(task_id,owner,submission_id,planning_status,scenario_required) "
-            "VALUES (?, ?, ?, 'unconfirmed', 1)",
+            "(task_id,owner,submission_id,planning_status,scenario_required,targets_required) "
+            "VALUES (?, ?, ?, 'unconfirmed', 1, 1)",
             (task_id, owner, submission_id),
         )
         freeze_task_agent_settings(db, task_id, verified_snapshot=snapshot)

@@ -18,7 +18,7 @@ from time import monotonic, sleep
 from typing import Literal, LiteralString
 from uuid import uuid4
 
-from workbench.agents.pilot_scenarios import PilotScenario
+from workbench.agents.pilot_scenarios import PilotAssertion, PilotScenario
 from workbench.agents.pilot_tester import PilotTestReason, PilotTestResult
 from workbench.logger.llm_log import log_pilot_stage
 from workbench.tools import check_tools
@@ -91,6 +91,7 @@ class PilotApprovedCheck:
     before_tester_claim: bool = False
     acceptance: tuple[str, ...] = ()
     scenarios: tuple[PilotScenario, ...] = ()
+    assertions: tuple[PilotAssertion, ...] = ()
 
 
 def _stored_check_manifest(db: sqlite3.Connection, task_id: str) -> tuple[bytes] | None:
@@ -119,6 +120,8 @@ def _check_manifest(approved: tuple[PilotApprovedCheck, ...]) -> bytes:
             manifest,
             [[case.model_dump() for case in check.scenarios] for check in approved],
         )
+    if any(check.assertions for check in approved):
+        manifest = (manifest, [[a.model_dump() for a in c.assertions] for c in approved])
     return hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).digest()
 
 

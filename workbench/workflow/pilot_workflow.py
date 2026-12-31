@@ -81,6 +81,8 @@ def _run_review(
     test = quality.test_run
     if test is None:
         raise TaskConflictError("独立测试通过状态缺少原测试调用")
+    if len(review_scope) + len(", ".join(test.check_ids)) > 30_000:
+        raise TaskConflictError("只读审查材料过长，须在认领前精简审查范围")
     snapshot, created = claim_pilot_review(test, retry=retry, is_automatic=recovery is not None)
     if not created:
         return PilotWorkflowResult(quality, snapshot, is_retry_replay=retry is not None)

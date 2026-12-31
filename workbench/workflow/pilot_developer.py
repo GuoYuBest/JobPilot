@@ -358,7 +358,7 @@ def reserve_direct_route(
 def _save_requirements(db: sqlite3.Connection, handoff: PilotDevelopmentHandoff) -> None:
     from .pilot_scenarios import save_scenarios
 
-    save_scenarios(db, handoff.task_id, handoff.matrix, len(handoff.acceptance))
+    save_scenarios(db, handoff.task_id, handoff.matrix, handoff.acceptance, handoff.allowed_paths)
     save_acceptance(db, handoff.task_id, handoff.acceptance)
 
 

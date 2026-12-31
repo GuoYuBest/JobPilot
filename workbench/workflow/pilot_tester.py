@@ -853,6 +853,10 @@ def record_pilot_tester_stage(
         ):
             raise ValueError("测试候选内容已变化")
         effective = resolve_test_state(status, results, expected=len(run.check_ids))
+        if effective == "passed":
+            from .pilot_pages import open_page_checks
+
+            open_page_checks(db, run)
         db.execute(
             "UPDATE pilot_tester_runs SET state=?, results=? WHERE task_id=? AND call_id=?",
             (

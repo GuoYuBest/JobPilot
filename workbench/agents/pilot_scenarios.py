@@ -22,9 +22,68 @@ _Line = Annotated[
 ]
 
 
+Criterion = Annotated[str, StringConstraints(pattern=r"^A[1-8]$")]
+Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+PageLayer = Literal["preview", "build", "service"]
+Entry = Annotated[
+    str, StringConstraints(pattern=r"^/(?:[a-zA-Z0-9_/-]*)(?:#[a-zA-Z0-9_-]+)?$", max_length=96)
+]
+Metric = Annotated[int, Field(ge=0, le=10000000)]
+
+
+class PageReading(BaseModel):
+    """页面文本只接收摘要。计数和布局测值不能用通过标记代替。"""
+
+    model_config = _CONFIG
+    title: Digest
+    rows: Metric
+    controls: Metric
+    gap_px: Metric
+
+
+class PilotPage(BaseModel):
+    model_config = _CONFIG
+    layer: PageLayer
+    entry: Entry
+    artifact: Digest | Literal["candidate"]
+    expected: PageReading
+    phase: Literal["before_review", "after_release"]
+
+    @model_validator(mode="after")
+    def check_page(self) -> Self:
+        if "//" in self.entry or (self.phase == "after_release" and self.layer != "service"):
+            raise ValueError("须使用站内入口，发布后仅核对实际服务")
+        return self
+
+
+class PilotAssertion(BaseModel):
+    """宿主阅读用例核实的断言。开工时尚待补写的用例无行号。"""
+
+    model_config = _CONFIG
+    criterion: Criterion
+    check_id: PilotCheckId
+    test: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+    line: Annotated[int, Field(ge=1, le=1000000)] | None
+    version: PilotCheckId
+    expected: _Line
+
+
+class PilotTarget(BaseModel):
+    """每个验收项必须显式区分源码独测与桌面实测，发布后事项另列。"""
+
+    model_config = _CONFIG
+    criterion: Criterion
+    acceptance: Annotated[str, StringConstraints(min_length=1, max_length=512)]
+    version: PilotCheckId
+    expected: _Line
+    counterexample: _Line
+    checks: tuple[PilotAssertion, ...] = Field(min_length=1, max_length=32)
+    pages: tuple[PilotPage, ...] = Field(max_length=8)
+
+
 class PilotScenario(BaseModel):
     model_config = _CONFIG
-    criterion: Annotated[str, StringConstraints(pattern=r"^A[1-8]$")]
+    criterion: Criterion
     kind: Literal["normal", "boundary", "failure"]
     when: _Line
     action: _Line
@@ -57,6 +116,7 @@ class PilotScenarioMatrix(BaseModel):
     selected: tuple[Annotated[int, Field(ge=1, le=8)], ...] = Field(max_length=8)
     cases: tuple[PilotScenario, ...] = Field(max_length=31)
     check_ids: tuple[PilotCheckId, ...] = Field(max_length=32)
+    targets: tuple[PilotTarget, ...] = Field(default=(), max_length=8, exclude_if=lambda v: not v)
 
     @model_validator(mode="after")
     def check_selection(self) -> Self:

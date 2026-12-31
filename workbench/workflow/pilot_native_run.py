@@ -1046,7 +1046,10 @@ def _approved_context(
                 raise PilotNativeRunError("无法核实基线的只读审查角色配置") from None
             if current != original:
                 raise PilotNativeRunError("候选包含未生效的只读审查角色配置")
+            from .pilot_pages import review_page_context
+
             return run.model_dump() | {
+                **review_page_context(run),
                 "baseline_commit": baseline,
                 "changed_paths": reviewed_paths,
                 "immutable_diff_command": _immutable_review_diff(baseline, run.candidate_tree),

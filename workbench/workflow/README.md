@@ -84,7 +84,19 @@ review.verify_current(current_basis, decision, proposal=current_proposal, eviden
 1. 核对同号规划、可执行授权和角色可用性，调用 [design_pilot_scenarios(decision=批准决定, manager_report=经理原文, authorized=True)](pilot_design.py)。只认领一次。使用冻结的测试角色与独立的只读设计指令，核对真实调用和回执来源。未签收时用 `find_pilot_design(task_id=...)` 查原状态，不重发、不补造提案。
 2. 宿主按经理验收条件顺序使用 A1 至 A8，核对 [PilotScenario](../agents/pilot_scenarios.py) 的 `criterion`、`kind`、`when`、`action`、`expected`。每项覆盖正常、边界和失败，并选入至少一个经核实的独立异常场景。用 `PilotScenarioMatrix(design=原提案, selected=选中序号元组, cases=宿主补充元组, check_ids=逐行检查编号元组)` 填入 `handoff.matrix`。H1 起为宿主场景，T1 起为原提案序号，检查编号先对应全部 H 行，再按 selected 顺序对应 T 行。全表最多 32 行。逐行查漏、去重，补齐后在原号开工。
 3. 交接和直连送验保留原矩阵。宿主核实实际目标及断言后，以 `PilotApprovedCheck(..., acceptance=相应原验收条件元组, scenarios=matrix.scenarios_for(check_id))` 提交检查。只接受明确关联该验收项的 pytest 或 frontend_tests。可让多个场景指向同一组测试，审查时仍逐行核实测试能识别预期错误。角色不提供执行参数。后续验收沿用原清单、顺序、预算与候选核验。
-4. [场景存证](pilot_scenarios.py)仅存有序类别、来源、编号和摘要。手工认领和验收图均核对宿主重交的正文，审查者通过 [review_criteria](pilot_acceptance.py) 核对场景和断言。签收后 `acceptance_evidence` 中的 `scenarios` 展示各行对应检查的实际结果。它只证明对应检查组的结果，不能单凭绿色检查断定断言完整。未执行、未核实、失败或旧候选均不能交付。
+4. [场景存证](pilot_scenarios.py)保存有序类别、来源、编号、测试定位、页面目标和正文摘要。手工认领和验收图均核对宿主重交的正文，审查者通过 [review_criteria](pilot_acceptance.py) 核对场景和断言。签收后 `acceptance_evidence` 中的 `scenarios` 展示各行对应检查的实际结果。它只证明对应检查组的结果，不能单凭绿色检查断定断言完整。未执行、未核实、失败或旧候选均不能交付。
+
+### 验收目标和页面实测
+
+新登记任务在第 2 步按原条件顺序填入 `matrix.targets`，旧任务保留登记时的要求。每个 [PilotTarget](../agents/pilot_scenarios.py) 填原验收编号与原文、目标版本、正常场景中的预期、能识别错误的反例、行为断言和页面清单。宿主先核实有可用的验证环境及权限。原生与直连使用相同校验，版本或预期冲突时留在开工前，先核实原件。
+
+- 源码由宿主逐项读实际用例，确认在目标版本能识别反例。每个关联的行为检查填一条 `PilotAssertion`，含验收编号、检查编号、版本、预期、批准的 pytest 目标或前端测试文件及断言行号。计划新增的用例开工时行号可为 `None`。第 3 步在候选上重读并通过 `PilotApprovedCheck.assertions` 交回实际行号。后端复用测试目标规范化、检查清单和候选核验。文件名、摘要和模型判断都不能替宿主证明语义覆盖。
+- 计划新增用例的文件须已获写入授权。只读核对已有断言不会扩大写入范围。跨验收项共享检查编号时只能对应同一种操作，全表最多 32 个不同的检查编号。核对同一文件行时忽略文件名大小写与 pytest 节点别名。宿主把反例写进交接场景或审查范围，便于审查者核实。
+- 仅验源码时显式填 `pages=()`。需要浏览器验证时按隔离预览 `preview`、目标构建 `build`、运行服务 `service` 分列 `PilotPage`。只填无参数的站内入口，指定产物 SHA-256 或声明 `candidate` 等待本候选构建。同版本同入口的构建与服务须对应同一产物，即使分列在不同验收项。提前约定标题文本的 UTF-8 SHA-256、数据行数、目标控件数和空白高度（像素）。仅发布后可验的服务填 `after_release`，单列为未验证，不授权发布。
+- 同一候选独测通过后，原宿主保留并核实构建来源、页面实测原件与读数。按每个 `before_review` 目标调用 [record_page_evidence(evidence, authorized=True)](pilot_pages.py)。`PageEvidence` 携原 `PilotTesterRun`、验收编号、层级、入口、版本、原宿主编号、候选树、产物摘要、构建和本次实测原件各自的 SHA-256 引用。直达和随后刷新分别提供实际产物摘要、带时区的访问时间及 `PageReading`。不得上交截图、原始网页或凭据。接口只校验关联与观测值，不根据摘要下载原件、发起访问或发布。
+- 缺少送审前实测时保留独测结果，监测台提示责任方和验收编号。错误读数拒签，仍显示缺证，由宿主保留失败原件。补齐后原号重交同一 `Verify` 或按原生流程认领审查，结果不明先查原件。认领审查、审查上下文和交付前重新逐项核对。证据不跨独测调用复用。`acceptance_evidence` 的 `pages` 分层标记已验证、缺证或发布后未验证，交付代码不代表运行服务已生效。
+
+Pydantic 负责结构校验，SQLite 沿用任务事务，LangChain 回调不能确认浏览器实际访问的产物。回归见[开工与送验](../../tests/test_pilot_targets.py)及[证据交接与交付](../../tests/test_pilot_pages.py)。
 
 ## 逐轮同类排查
 

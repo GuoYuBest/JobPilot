@@ -6,7 +6,7 @@ import sqlite3
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-from .pilot_scenarios import check_scenarios, scenario_rows
+from .pilot_scenarios import _read_plan, check_assertions, check_scenarios, scenario_rows
 from .task_store import TaskConflictError, table_exists
 
 if TYPE_CHECKING:
@@ -106,7 +106,7 @@ def check_coverage(
 ) -> dict[str, list[str]]:
     keys, stored = _criteria(db, task_id)
     explicit = any(check.acceptance for check in checks)
-    cases = scenario_rows(db, task_id)
+    _, cases, targets = _read_plan(db, task_id)
     if cases and not explicit:
         raise AcceptanceCoverageError("须显式关联每个场景的验收条件和行为测试")
     if not keys and not explicit:
@@ -133,6 +133,7 @@ def check_coverage(
             raise AcceptanceCoverageError("每条验收要求须对应至少一个已批准的测试")
     mapping = {f"A{index}": ids for index, ids in enumerate(links.values(), 1)}
     check_scenarios(cases, checks, mapping)
+    check_assertions(targets, checks, mapping)
     approved = [c.check_id for c in checks]
     plan: dict[str, object] = {**mapping, "approved": approved}
     if not explicit:
@@ -200,6 +201,11 @@ def review_criteria(
             )
     if len(mapping) > 1:
         rows.append(f"逐项通过的 passed summary 须以「{','.join(mapping)} | 」开头，后接单行依据。")
+    rows.extend(
+        f"{a.criterion} {a.check_id} 宿主核对 {a.test} L{a.line} 版本 {a.version} 断言 {a.expected}"
+        for check in checks
+        for a in check.assertions
+    )
     return "\n".join(rows)
 
 
@@ -231,6 +237,7 @@ def acceptance_evidence(
     db: sqlite3.Connection, run: "PilotTesterRun", *, delivery: bool = False
 ) -> dict[str, object]:
     from .pilot_codex import is_codex_candidate
+    from .pilot_pages import page_statuses, require_page_evidence
     from .pilot_review import _get_review
     from .pilot_tester import _read_run
 
@@ -267,10 +274,34 @@ def acceptance_evidence(
         or any(not set(ids) <= outcomes.keys() for ids in mapping.values())
     ):
         raise TaskConflictError("交付缺少逐项通过的同候选独测或只读审查证据")
+    pages = (
+        (require_page_evidence(db, run) if delivery else page_statuses(db, run))
+        if test.state == "passed"
+        else ()
+    )
     return {
         label: {
             "checks": {key: outcomes.get(key, "unverified") for key in ids},
             "review_passed": passed,
+            **(
+                {
+                    "pages": [
+                        {
+                            "layer": item.page.layer,
+                            "phase": item.page.phase,
+                            "status": "verified"
+                            if item.evidence
+                            else "missing"
+                            if item.pending
+                            else "not_verified",
+                        }
+                        for item in pages
+                        if item.criterion == label
+                    ]
+                }
+                if pages
+                else {}
+            ),
             **(
                 {
                     "scenarios": {
