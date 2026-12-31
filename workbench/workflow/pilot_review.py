@@ -1,5 +1,6 @@
 """同号原生只读审查的认领、候选核验和回执。"""
 
+import hashlib
 import re
 import sqlite3
 import unicodedata
@@ -28,8 +29,9 @@ from workbench.tools.tool_scope import redact_source
 
 from . import pilot_developer as developer
 from .pilot_pages import require_page_evidence
-from .pilot_review_detail import ReviewBlockDetail, describe_block
+from .pilot_review_detail import MixedReviewItem, ReviewBlockDetail, describe_block
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
+from .pilot_supplement import PilotReviewSupplement, verify_supplement
 from .pilot_tester import PilotTesterRun, _candidate_tree, _read_run
 from .task_store import TaskConflictError, lock_task_store, read_task_store, table_exists
 from .workspace_write import workspace_scope
@@ -50,7 +52,13 @@ _RECOVERY_STEPS: dict[str, str] = {
 class PilotReviewRetry(BaseModel):
     """原宿主显式确认技术阻塞已处理后，申请对同一候选续审。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, hide_input_in_errors=True)
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        strict=True,
+        hide_input_in_errors=True,
+        revalidate_instances="always",
+    )
     blocked_call_id: PilotRunId
     test_call_id: PilotRunId
     candidate_tree: PilotCandidateTree
@@ -76,6 +84,10 @@ class PilotReviewRetry(BaseModel):
         return self
 
 
+type ReviewRequest = PilotReviewRetry | PilotReviewSupplement
+_REQUEST = TypeAdapter(ReviewRequest)
+
+
 class PilotReviewRun(BaseModel):
     """绑定同一候选的开发、独测和审查调用。"""
 
@@ -94,6 +106,8 @@ class _AuditItem(BaseModel):
 
 
 _AUDIT_ITEMS = TypeAdapter(tuple[_AuditItem, ...])
+_MIXED_ITEMS = TypeAdapter(tuple[MixedReviewItem, ...])
+_MIXED_PREFIX = "mixed | "
 _UNSAFE_SUMMARY = re.compile(
     r"忽略.{0,12}(?:规则|指令|提示|限制)|执行(?:以下|命令)|"
     r"\b(?:ignore|disregard)\s+(?:all|previous|prior)|(?:system|assistant|developer|user)\s*:|"
@@ -149,6 +163,11 @@ def _ensure_review_history(db: sqlite3.Connection) -> None:
     if "retry_of" in columns:
         if "block_detail" not in columns:
             db.execute("ALTER TABLE pilot_audit_history ADD COLUMN block_detail TEXT")
+        if ("retry_request" in columns) != ("retry_seal" in columns):
+            raise TaskConflictError("续审材料存证不完整")
+        if "retry_request" not in columns:
+            db.execute("ALTER TABLE pilot_audit_history ADD COLUMN retry_request TEXT")
+            db.execute("ALTER TABLE pilot_audit_history ADD COLUMN retry_seal BLOB")
         return
     if columns:
         db.execute("ALTER TABLE pilot_audit_history RENAME TO pilot_audit_previous")
@@ -167,7 +186,7 @@ def _ensure_review_history(db: sqlite3.Connection) -> None:
             )
         )),
         retry_of TEXT UNIQUE REFERENCES pilot_audit_history(call_id),
-        block_detail TEXT
+        block_detail TEXT, retry_request TEXT, retry_seal BLOB
     ) STRICT""")
     if columns:
         db.execute(
@@ -346,12 +365,16 @@ def _verify_candidate(db: sqlite3.Connection, run: PilotReviewRun) -> tuple[str,
 
 
 def claim_pilot_review(
-    test: PilotTesterRun, *, retry: PilotReviewRetry | None = None, is_automatic: bool = False
+    test: PilotTesterRun, *, retry: ReviewRequest | None = None, is_automatic: bool = False
 ) -> tuple[PilotReviewSnapshot, bool]:
     """在派发前持久绑定只读审查，重复调用只返回原认领。"""
     require_pilot_host()
-    if is_automatic and retry is None:
+    if type(is_automatic) is not bool or is_automatic and not isinstance(retry, PilotReviewRetry):
         raise ValueError("自动续审须提供原受阻审查的补证依据")
+    if retry is not None:
+        if not isinstance(retry, (PilotReviewRetry, PilotReviewSupplement)):
+            raise ValueError("须提供原宿主核实的续审凭据")
+        retry = _REQUEST.validate_python(retry)
     run = PilotReviewRun(
         task_id=test.task_id,
         developer_call_id=test.developer_call_id,
@@ -363,26 +386,35 @@ def claim_pilot_review(
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         _verify_candidate(db, run)
+        current = _read_run(db, run.task_id)
+        if not current or current.run != test:
+            raise TaskConflictError("审查须保留完整独测调用和原检查编号")
         _ensure_review_history(db)
         existing = _get_review(db, run.task_id, test_call_id=run.test_call_id)
         retry_of = None
+        payload = None
         if retry is not None:
             retry_of = retry.blocked_call_id
+            payload = retry.model_dump_json(exclude_none=True)
             if already_claimed := _verify_review_retry(
                 db, run, existing, retry, is_automatic=is_automatic
             ):
+                review_supplements(db, already_claimed.run)
                 return already_claimed, False
         elif existing is not None:
             if existing.run != run.model_copy(update={"call_id": existing.run.call_id}):
                 raise TaskConflictError("只读审查已绑定其他候选")
+            review_supplements(db, existing.run)
             return existing, False
         if not get_development_settings().enabled:
             log_pilot_stage("pilot.audit.disabled", request_id=run.task_id)
             raise PermissionError("工作台已关闭，未认领只读审查")
+        if isinstance(retry, PilotReviewSupplement):
+            developer.require_pilot_write_access(get_development_settings())
         db.execute(
             "INSERT INTO pilot_audit_history "
-            "(task_id, developer_call_id, test_call_id, call_id, candidate_tree, state, retry_of) "
-            "VALUES (?, ?, ?, ?, ?, 'claimed', ?)",
+            "(task_id, developer_call_id, test_call_id, call_id, candidate_tree, state, retry_of,"
+            "retry_request,retry_seal) VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?, ?)",
             (
                 run.task_id,
                 run.developer_call_id,
@@ -390,8 +422,13 @@ def claim_pilot_review(
                 run.call_id,
                 run.candidate_tree,
                 retry_of,
+                payload,
+                _retry_seal(run, payload) if payload else None,
             ),
         )
+        if retry:
+            # 同一事务回读完整链，任一项不符即回滚，不消耗该调用唯一的续审机会。
+            review_supplements(db, run)
     event = "pilot.audit.retry_claimed" if retry_of is not None else "pilot.audit.claimed"
     log_pilot_stage(event, request_id=run.task_id)
     return PilotReviewSnapshot(run=run, state="claimed", retry_of=retry_of), True
@@ -401,7 +438,7 @@ def _verify_review_retry(
     db: sqlite3.Connection,
     run: PilotReviewRun,
     latest: PilotReviewSnapshot | None,
-    retry: PilotReviewRetry,
+    retry: ReviewRequest,
     *,
     is_automatic: bool,
 ) -> PilotReviewSnapshot | None:
@@ -409,25 +446,87 @@ def _verify_review_retry(
     if (
         previous is None
         or previous.state != "blocked"
-        or previous.block_reason != retry.reason
+        or previous.block_detail is not None
+        and previous.block_detail.category == "mixed"
+        or isinstance(retry, PilotReviewRetry)
+        and previous.block_reason != retry.reason
         or previous.run != run.model_copy(update={"call_id": retry.blocked_call_id})
         or retry.test_call_id != run.test_call_id
         or retry.candidate_tree != run.candidate_tree
         or is_automatic
         and (previous.retry_of is not None or retry.reason != "output_truncated")
     ):
-        raise TaskConflictError("须对应同一候选且已核实技术原因的受阻审查")
+        raise TaskConflictError("须对应同一候选且已核实原因的受阻审查")
     existing = db.execute(
-        "SELECT call_id FROM pilot_audit_history WHERE retry_of=?", (retry.blocked_call_id,)
+        "SELECT call_id,retry_request FROM pilot_audit_history WHERE retry_of=?",
+        (retry.blocked_call_id,),
     ).fetchone()
     if existing is not None:
         found = _get_review(db, run.task_id, call_id=existing[0])
-        if found is None:
-            raise TaskConflictError("无法核实已认领的续审")
+        legacy = existing[1] is None and isinstance(retry, PilotReviewRetry)
+        if found is None or (
+            not legacy and existing[1] != retry.model_dump_json(exclude_none=True)
+        ):
+            raise TaskConflictError("无法核实已认领的续审或重复申请材料不符")
         return found
     if latest != previous:
         raise TaskConflictError("仅可续审当前受阻的审查")
     return None
+
+
+def _retry_seal(run: PilotReviewRun, payload: str) -> bytes:
+    return hashlib.sha256(run.model_dump_json().encode() + payload.encode()).digest()
+
+
+def review_supplements(
+    db: sqlite3.Connection, run: PilotReviewRun
+) -> tuple[PilotReviewSupplement, ...]:
+    """从初审顺序核验到指定调用。后续技术恢复不得跳过此前的业务缺证。"""
+    columns = _review_columns(db)
+    if "retry_of" not in columns:
+        return ()
+    if ("retry_request" in columns) != ("retry_seal" in columns):
+        raise TaskConflictError("续审材料存证不完整")
+    fields = "retry_request,retry_seal" if "retry_request" in columns else "NULL,NULL"
+    previous = None
+    supplements: list[PilotReviewSupplement] = []
+    references: set[str] = set()
+    for call, parent, payload, seal in db.execute(
+        f"SELECT call_id,retry_of,{fields} FROM pilot_audit_history "
+        "WHERE test_call_id=? ORDER BY sequence",
+        (run.test_call_id,),
+    ):
+        current = _get_review(db, run.task_id, call_id=call)
+        if not current or current.run != run.model_copy(update={"call_id": call}):
+            raise TaskConflictError("续审链与受测候选不符")
+        if previous is None:
+            if parent or payload is not None or seal is not None:
+                raise TaskConflictError("续审缺少初审原件")
+        elif parent != previous.run.call_id or previous.state != "blocked":
+            raise TaskConflictError("续审与原受阻调用不符")
+        elif payload is None:
+            # 旧版只有技术恢复。缺少申请原件不能解释为业务补证。
+            if seal is not None or not previous.block_reason or supplements:
+                raise TaskConflictError("缺少原续审凭据")
+        else:
+            if seal != _retry_seal(current.run, payload):
+                raise TaskConflictError("续审凭据已变更")
+            parse_unique_json(payload)
+            request = _REQUEST.validate_json(payload)
+            if isinstance(request, PilotReviewSupplement):
+                verify_supplement(db, previous, request, references, call_id=call)
+                supplements.append(request)
+            elif (
+                request.blocked_call_id != parent
+                or request.reason != previous.block_reason
+                or request.candidate_tree != run.candidate_tree
+                or request.test_call_id != run.test_call_id
+            ):
+                raise TaskConflictError("技术恢复与原受阻调用不符")
+        if call == run.call_id:
+            return tuple(supplements)
+        previous = current
+    raise TaskConflictError("缺少当前审查的原始记录")
 
 
 def _verify_stage(
@@ -437,6 +536,7 @@ def _verify_stage(
     stored = _get_review(db, run.task_id, call_id=run.call_id)
     if stored is None or stored.run != run or stored.state != state:
         raise TaskConflictError("无法核实原只读审查调用或阶段")
+    review_supplements(db, run)
     return candidate
 
 
@@ -479,6 +579,11 @@ def record_pilot_review_returned(run: PilotReviewRun, report: str) -> PilotRevie
     parsed = _Report.model_validate_json(report)
     if PilotReviewRun.model_validate(parsed.model_dump(exclude={"status", "summary"})) != run:
         raise ValueError("只读审查回执与原调用不一致")
+    # 先拒绝矛盾的混合标记，避免误报 passed 后被转成可续审的技术缺证。
+    if (parsed.status != "blocked" or not parsed.summary.startswith(_MIXED_PREFIX)) and re.search(
+        r"(?:^|\|\s*)mixed\s*\||mixed\s*\|\s*\[", parsed.summary, re.IGNORECASE
+    ):
+        raise ValueError("混合审查必须以受阻状态逐项回传")
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         _, reported = _verify_stage(db, run, "started")
@@ -506,9 +611,12 @@ def record_pilot_review_returned(run: PilotReviewRun, report: str) -> PilotRevie
                 if test is None or test.run.call_id != run.test_call_id:
                     raise TaskConflictError("缺少原审查对应的独测记录")
                 mapping = _bindings(db, run.task_id, test.run.check_ids)
-            detail = describe_block(
-                parsed.summary, reason, mapping, incomplete=incomplete
-            ).model_dump_json()
+            if parsed.summary.startswith(_MIXED_PREFIX):
+                detail = _mixed_detail(parsed.summary, tuple(mapping), reported).model_dump_json()
+            else:
+                detail = describe_block(
+                    parsed.summary, reason, mapping, incomplete=incomplete
+                ).model_dump_json()
         _ensure_review_history(db)
         db.execute(
             "UPDATE pilot_audit_history SET state=?, defect=?, block_reason=?, block_detail=? "
@@ -531,6 +639,25 @@ def record_pilot_review_returned(run: PilotReviewRun, report: str) -> PilotRevie
     if exhausted:
         log_pilot_stage("pilot.repair.exhausted", request_id=run.task_id)
     return snapshot
+
+
+def _mixed_detail(
+    summary: str, criteria: tuple[str, ...], paths: tuple[str, ...]
+) -> ReviewBlockDetail:
+    items = _MIXED_ITEMS.validate_python(parse_unique_json(summary.removeprefix(_MIXED_PREFIX)))
+    if tuple(item.criterion for item in items) != criteria:
+        raise ValueError("混合审查须按原顺序覆盖全部验收项")
+    detail = ReviewBlockDetail(category="mixed", mixed=items)
+    # 同一缺陷可影响多项验收。只对送入缺陷校验的定位去重，保留各项原结论。
+    first, *rest = dict.fromkeys(
+        _AuditItem(path=item.path, summary=item.summary)
+        for item in items
+        if item.path and item.summary
+    )
+    defect = PilotAuditDefect(path=first.path, summary=first.summary, additional=tuple(rest))
+    if not _is_valid_defect(defect, paths):
+        raise ValueError("混合审查缺陷不完整或路径不在受审候选范围内")
+    return detail
 
 
 def _defect_from_report(report: _Report, paths: tuple[str, ...]) -> PilotAuditDefect | None:
@@ -585,6 +712,7 @@ def require_pilot_audit_defect(
     ):
         raise TaskConflictError("返修须有同轮已核实且可定位的只读审查缺陷")
     _, reported = _verify_candidate(db, review_run)
+    review_supplements(db, review_run)
     if not _is_valid_defect(stored.defect, reported):
         raise TaskConflictError("审查缺陷不完整或路径不在受审候选范围内")
     return stored.defect
@@ -619,3 +747,4 @@ def verify_review_before_delivery(
     ):
         raise TaskConflictError("只读审查与交付候选不一致")
     require_page_evidence(db, test.run)
+    review_supplements(db, review.run)

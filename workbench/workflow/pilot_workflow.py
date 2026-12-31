@@ -37,6 +37,7 @@ from .pilot_review import (
     PilotAuditDefect,
     PilotReviewRetry,
     PilotReviewSnapshot,
+    ReviewRequest,
     claim_pilot_review,
     find_pilot_review,
     record_pilot_review_returned,
@@ -45,6 +46,7 @@ from .pilot_review import (
 )
 from .pilot_state import PilotState, _read_snapshot
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
+from .pilot_supplement import PilotReviewSupplement
 from .pilot_test_checks import PilotApprovedCheck
 from .pilot_tester import PilotTestRetry, log_missing_coverage
 from .task_store import TaskConflictError, read_task_store
@@ -74,7 +76,7 @@ class PilotWorkflowResult:
 def _run_review(
     quality: PilotQualityResult,
     review_scope: str,
-    retry: PilotReviewRetry | None,
+    retry: ReviewRequest | None,
     *,
     recovery: PilotReviewEvidence | None = None,
 ) -> PilotWorkflowResult:
@@ -93,7 +95,7 @@ def _run_review(
         nonlocal evidence
         evidence = result
 
-    budget = retry.output_token_budget if retry is not None else None
+    budget = retry.output_token_budget if isinstance(retry, PilotReviewRetry) else None
     budget_instruction = (
         f"宿主已核实输出预算为 {budget}。第一次单独执行宿主给出的 immutable_diff_command 时，"
         "将这个数值传给工具参数 max_output_tokens，保持 Git 命令原样。"
@@ -114,7 +116,14 @@ def _run_review(
                 "逐项核对改动、实际调用方、同类入口和测试断言。发现一处后继续检查其余入口，合并同源问题。\n"
                 "对照验收编号和反例，按原承诺与证据判断。核对实际断言和观察值。"
                 "适用对照时，合法样例通过且错误样例在预定业务断言失败才算检出，超时、环境失败或错位失败均未验证。\n"
-                "违反明确要求、必要保护或验收的可定位问题报 defects，即使标为建议或限制也不得降级。"
+                "同次审查既有可定位失败又有缺项或技术阻塞时，优先报 blocked。"
+                '此时 summary 为单行字符串，例如 mixed | [{"criterion":"A1","path":"sample.py",'
+                '"summary":"第3行空输入仍写入"},{"criterion":"A2","reason":"missing_test"}]。'
+                "按绑定顺序每个验收编号恰好一项。失败填实际改动路径 path 和脱敏定位 summary，"
+                "缺项或技术阻塞填下述对应原因码 reason，同项并存时三者都填。"
+                "通过项填 reason 为 passed。超512字符或无法核实编号时报 blocked 和 unconfirmed。\n"
+                "仅有违反明确要求、必要保护或验收的可定位问题"
+                "报 defects，即使标为建议或限制也不得降级。"
                 "缺关键证据不得通过，按实情报 blocked，不为业务分歧伪造技术原因。"
                 "限制须事前声明在范围外、可安全识别且有证据证明不影响承诺。说明影响和替代核实依据，由宿主核验后决定能否后置。"
                 "不影响要求、正确性、授权和必要证据的改进可另记收益，不强制返修。"
@@ -124,13 +133,17 @@ def _run_review(
                 "总长最多512字符，无法完整表达时返回 blocked，禁止截断。"
                 "路径须与本次实际改动的文件名一致，行号及触发条件和影响写在缺陷说明中。"
                 "只返回脱敏的定位说明，禁止附带源码、日志原文或命令。\n"
-                "仅当实际观察到对应的技术阻塞且返回 blocked 时，summary 原样填写 "
+                "仅有技术阻塞且实际观察到对应原因时，返回 blocked，summary 原样填写 "
                 "output_truncated（输出截断）、tool_unavailable（工具故障）或 "
                 "evidence_unavailable（证据不可读）。技术码不得附加文字。\n"
-                "非技术受阻时，summary 只填缺失类型、空格竖线空格和本次验收编号。"
+                "仅有非技术受阻时，summary 只填缺失类型、空格竖线空格和本次验收编号。"
                 "类型为 missing_test（测试覆盖不足）、missing_runtime（缺运行证据）"
                 "或 missing_evidence（其他验收缺证），例如 missing_runtime | A1,A2。"
                 "仅列实际受影响的编号，无法核实原因或编号时只填 unconfirmed。\n"
+                "如有 review_supplements，逐项核实原验证与补证材料。全部通过时 "
+                "summary 依次写全部验收编号、逐项通过结论、本次 supplement_digest 原值、"
+                "单行简短核对依据，各段用空格竖线空格分隔。编号与结论均按验收顺序用英文逗号"
+                "连接，每项结论写编号后接 =passed。缺项仍报 blocked。\n"
                 f"{budget_instruction}"
                 f"本轮已批准的目标与验收范围：\n{review_scope}"
             ),
@@ -258,7 +271,7 @@ def run_pilot_workflow(
     run_audit_repair: _AuditRepair,
     diagnose_failure: _Diagnose,
     preflight_tester: _Preflight | None = None,
-    review_retry: PilotReviewRetry | None = None,
+    review_retry: ReviewRequest | None = None,
     test_retry: PilotTestRetry | None = None,
 ) -> PilotWorkflowResult:
     """从可信宿主签收的开发回执推进验收，审查缺陷进入同号返修。"""
@@ -277,7 +290,9 @@ def run_pilot_workflow(
     ):
         raise TaskConflictError("续测须对应待验收的原开发调用，且不能同时续审")
     if review_retry is not None and (
-        not isinstance(review_retry, PilotReviewRetry) or state != "ready"
+        not isinstance(review_retry, (PilotReviewRetry, PilotReviewSupplement))
+        or state != "ready"
+        or current != developer_run
     ):
         raise TaskConflictError("续审必须对应待验收的原开发调用")
     if state in ("claimed", "started"):

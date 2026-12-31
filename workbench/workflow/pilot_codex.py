@@ -31,9 +31,11 @@ def is_codex_candidate(db: sqlite3.Connection, task_id: str) -> bool:
 
 
 def verify_codex_tree(db: sqlite3.Connection, task_id: str, call_id: str, tree: str) -> None:
-    if (
-        is_codex_candidate(db, task_id)
-        and not db.execute(
+    from .pilot_coverage import pending_coverage
+
+    if is_codex_candidate(db, task_id) and (
+        pending_coverage(db, task_id, call_id)
+        or not db.execute(
             "SELECT 1 FROM pilot_codex_candidates WHERE task_id=? AND call_id=? "
             "AND tree=? AND returned IS NULL",
             (task_id, call_id, tree),
@@ -53,6 +55,7 @@ def submit_codex_candidate(
     investigation: PilotInvestigation | None = None,
 ) -> developer.PilotDeveloperRun:
     """原宿主停写后同号送验。仅首次可省略调用号，修订必须绑定刚退回的调用。"""
+    from .pilot_coverage import pending_coverage, sign_coverage_revision
     from .pilot_investigation import sign_codex_investigation
     from .pilot_scenarios import verify_scenarios
     from .pilot_tester import _snapshot_candidate, require_pilot_tester
@@ -98,12 +101,13 @@ def submit_codex_candidate(
             call_id TEXT PRIMARY KEY, tree TEXT NOT NULL, returned TEXT, preflight TEXT,
             UNIQUE(task_id,tree)
         ) STRICT""")
+        coverage = pending_coverage(db, task_id, expected_call_id)
         if row[:2] == ("direct", None):
             with developer.launch_check(task_id, "workspace"):
                 reserve_workspace_writer(db, scope, task_id)
-        elif (
-            row[0] == "ready"
-            and db.execute(
+        elif row[0] == "ready" and (
+            coverage
+            or db.execute(
                 "SELECT 1 FROM pilot_codex_candidates WHERE task_id=? AND call_id=? "
                 "AND (returned IS NOT NULL OR (preflight IS NOT NULL AND EXISTS ("
                 "SELECT 1 FROM pilot_tester_runs WHERE developer_call_id=? AND state='required')))",
@@ -124,7 +128,20 @@ def submit_codex_candidate(
         else:
             raise TaskConflictError("只允许原 Codex 首次送验或已退回的返修")
         with developer.launch_check(task_id, "paths"):
-            tree, paths = _snapshot_candidate(handoff.baseline_commit, allowed_paths=allowed)
+            if coverage:
+                signed = sign_coverage_revision(
+                    db,
+                    run,
+                    handoff.baseline_commit,
+                    allowed,
+                    previous=expected_call_id,
+                    investigation=investigation,
+                )
+                if signed is None:
+                    raise TaskConflictError("缺少补测接回记录")
+                tree, paths = signed
+            else:
+                tree, paths = _snapshot_candidate(handoff.baseline_commit, allowed_paths=allowed)
         if not db.execute(
             "INSERT OR IGNORE INTO pilot_codex_candidates(task_id,call_id,tree) VALUES (?,?,?)",
             (task_id, run.call_id, tree),
@@ -136,7 +153,10 @@ def submit_codex_candidate(
             "WHERE task_id=?",
             (run.call_id, developer._PATHS.dump_json(tuple(sorted(paths))).decode(), task_id),
         )
-        sign_codex_investigation(db, task_id, expected_call_id, run.call_id, tree, investigation)
+        if not coverage:
+            sign_codex_investigation(
+                db, task_id, expected_call_id, run.call_id, tree, investigation
+            )
         require_pilot_tester(db, run)
     log_pilot_stage("pilot.codex.ready", request_id=task_id)
     return run

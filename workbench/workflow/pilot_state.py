@@ -100,8 +100,10 @@ def validate_preflight(
     recording_block: bool = False,
 ) -> _Preflight | None:
     """预检已通过但尚未认领时，恢复和并发认领须保留获批范围与时限。"""
+    from .pilot_coverage import verify_coverage_candidate
     from .pilot_test_checks import _retry_budget_digest
 
+    verify_coverage_candidate(db, run, tree, checks)
     if (
         not recording_block
         and is_codex_candidate(db, run.task_id)
@@ -325,6 +327,11 @@ def _read_state(
         _, reported = _ready_development(db, run.task_id, run.call_id)
         tree = _candidate_tree(db, run.task_id, run.call_id, baseline, reported)
     phase, reason, recovery = _next_step(status, test, review, rounds, retry is not None)
+    if direct and phase == "review" and review and review.state == "blocked":
+        from .pilot_coverage import pending_coverage
+
+        if pending_coverage(db, run.task_id, run.call_id):
+            reason, recovery = "coverage_returned", "submit_new_candidate"
     if phase == "repair" and test and (decision := _repair_step(db, test, direct, rounds)):
         reason, recovery, rounds = decision
     budget = saved[0] if saved else None

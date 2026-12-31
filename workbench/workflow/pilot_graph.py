@@ -27,7 +27,7 @@ from .pilot_quality import (
     _Tester,
     _verify_tested_tree,
 )
-from .pilot_review import PilotReviewRetry
+from .pilot_review import ReviewRequest
 from .pilot_state import PilotState, read_pilot_state, save_preflight
 from .pilot_test_checks import PilotApprovedCheck, open_pilot_test_checks, verify_pilot_check_plan
 from .pilot_tester import (
@@ -62,7 +62,7 @@ def run_quality_graph(
     test_retry: PilotTestRetry | None,
     review: Callable[[PilotQualityResult], PilotWorkflowResult] | None = None,
     audit_repair: _AuditRepair | None = None,
-    review_retry: PilotReviewRetry | None = None,
+    review_retry: ReviewRequest | None = None,
 ) -> PilotWorkflowResult:
     """在图内核实原宿主的授权，图状态不接收执行回调和外部快照。"""
     steps = _prepare_quality_steps(

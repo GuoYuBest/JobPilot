@@ -612,10 +612,13 @@ def _require_developer_stage(
 def _verify_launch_paths(
     db: sqlite3.Connection, run: PilotDeveloperRun, paths_json: str, baseline_commit: str
 ) -> frozenset[str]:
+    from .pilot_coverage import coverage_launch_paths
+
     with launch_check(run.task_id, "baseline"):
         _verify_handoff_head(baseline_commit)
     with launch_check(run.task_id, "paths"):
-        return _read_launch_paths(db, run, paths_json)
+        paths = _read_launch_paths(db, run, paths_json)
+        return coverage_launch_paths(db, run, baseline_commit, paths)
 
 
 def _read_launch_paths(
@@ -682,6 +685,7 @@ def record_pilot_developer_stage(
     commit_id: str | None = None,
 ) -> None:
     """只由原宿主按已核实的子角色状态、独立验收和交付记录推进。"""
+    from .pilot_coverage import sign_coverage_revision, verify_coverage_report_paths
     from .pilot_repair import sign_pilot_repair_candidate
     from .pilot_review import verify_review_before_delivery
     from .pilot_tester import verify_tester_before_developer_transition
@@ -735,10 +739,24 @@ def record_pilot_developer_stage(
         )
         if changed and not changed <= allowed_paths:
             raise ValueError("开发回执包含核准范围外的文件")
+        if changed and status in ("blocked", "failed"):
+            verify_coverage_report_paths(db, run, changed)
         final_paths = None
         if status == "ready" and parsed is not None:
-            final_paths = sign_pilot_repair_candidate(
-                db, run, baseline, allowed_paths, changed, investigation=parsed.investigation
+            coverage = sign_coverage_revision(
+                db,
+                run,
+                baseline,
+                allowed_paths,
+                changed=changed,
+                investigation=parsed.investigation,
+            )
+            final_paths = (
+                tuple(sorted(coverage[1]))
+                if coverage
+                else sign_pilot_repair_candidate(
+                    db, run, baseline, allowed_paths, changed, investigation=parsed.investigation
+                )
             )
             if final_paths is None:
                 final_paths = parsed.changed_paths

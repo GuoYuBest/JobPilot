@@ -342,22 +342,34 @@ def claim_pilot_repair(
             != record[0]
         ):
             raise TaskConflictError("工作区候选在总控复核期间发生变化")
-        db.execute(
-            "DELETE FROM pilot_tester_runs WHERE task_id=? AND call_id=?",
-            (test_run.task_id, test_run.call_id),
-        )
-        db.execute(
-            "UPDATE pilot_developer_runs SET call_id=?, state='claimed', "
-            "reported_paths=NULL WHERE task_id=?",
-            (run.call_id, run.task_id),
-        )
-        require_pilot_tester(db, run)
+        replace_native_candidate(db, test_run, run)
         db.execute(
             "UPDATE pilot_repair_runs SET state='claimed', repair_call_id=? "
             "WHERE task_id=? AND test_call_id=?",
             (run.call_id, run.task_id, test_run.call_id),
         )
     return run
+
+
+def replace_native_candidate(
+    db: sqlite3.Connection, test: PilotTesterRun, run: developer.PilotDeveloperRun
+) -> None:
+    """在原事务已归档旧轮后，移动开发调用并要求重新完整独测。"""
+    if (
+        test.task_id != run.task_id
+        or not db.execute(
+            "DELETE FROM pilot_tester_runs WHERE task_id=? AND developer_call_id=? AND call_id=?",
+            (test.task_id, test.developer_call_id, test.call_id),
+        ).rowcount
+    ):
+        raise TaskConflictError("原独测调用已变化")
+    if not db.execute(
+        "UPDATE pilot_developer_runs SET call_id=?,state='claimed',reported_paths=NULL "
+        "WHERE task_id=? AND call_id=? AND state='ready'",
+        (run.call_id, run.task_id, test.developer_call_id),
+    ).rowcount:
+        raise TaskConflictError("原开发调用已变化")
+    require_pilot_tester(db, run)
 
 
 def sign_pilot_repair_candidate(

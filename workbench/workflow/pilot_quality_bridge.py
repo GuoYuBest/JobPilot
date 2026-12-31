@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Annotated, Literal, TextIO
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 from workbench.agents.pilot_investigation import PilotInvestigation
 from workbench.monitor.backend.json_body import parse_unique_json
@@ -32,7 +32,7 @@ from .pilot_quality import (
     run_pilot_quality_loop,
 )
 from .pilot_quality import PilotQualityProtocolError as PilotQualityProtocolError
-from .pilot_review import PilotAuditDefect, PilotReviewRetry
+from .pilot_review import PilotAuditDefect, ReviewRequest
 from .pilot_submissions import require_pilot_host
 from .pilot_test_checks import PilotApprovedCheck
 from .pilot_tester import (
@@ -60,6 +60,14 @@ class _Start(_Checks):
     developer_available: bool = False
     test_retry: PilotTestRetry | None = None
 
+    @field_validator("authorized", "tester_available", mode="before")
+    @classmethod
+    def _require_confirmation(cls, value: object) -> Literal[True]:
+        # Literal[True] 在严格 JSON 模式下仍会接收数值 1。
+        if value is not True:
+            raise ValueError("须明确确认宿主授权与测试角色可用")
+        return value
+
 
 class WorkflowChecks(_Checks):
     review_scope: Annotated[
@@ -68,7 +76,7 @@ class WorkflowChecks(_Checks):
 
 
 class _WorkflowStart(_Start, WorkflowChecks):
-    review_retry: PilotReviewRetry | None = None
+    review_retry: ReviewRequest | None = None
 
 
 class _Host:
@@ -225,11 +233,15 @@ def _run_native_repair(
         raise UnconfirmedResultError("原生返修调用结果待核实") from None
 
 
-def _test_evidence(result: PilotQualityResult) -> dict[str, object]:
+def _test_evidence(
+    result: PilotQualityResult, *, review_call_id: str | None = None
+) -> dict[str, object]:
     details: dict[str, object] = {}
     if result.test_run is not None:
         with read_task_store() as db:
-            if db is not None and (coverage := acceptance_evidence(db, result.test_run)):
+            if db is not None and (
+                coverage := acceptance_evidence(db, result.test_run, review_call_id=review_call_id)
+            ):
                 details["acceptance"] = coverage
     if result.status in ("blocked", "preflight_blocked") and result.test_results is not None:
         details["test_results"] = [r.model_dump(exclude_none=True) for r in result.test_results]
@@ -299,7 +311,9 @@ def serve_pilot_quality(
         workflow_request = _WorkflowStart.model_validate_json(start)
         workflow = run_native_workflow(workflow_request, host.diagnose)
         quality = workflow.quality
-        evidence = _test_evidence(quality)
+        evidence = _test_evidence(
+            quality, review_call_id=workflow.review.run.call_id if workflow.review else None
+        )
         if workflow.investigations:
             evidence["investigations"] = [item.model_dump() for item in workflow.investigations]
         host.emit(

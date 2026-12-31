@@ -629,6 +629,11 @@ def test_review_retry_migrates_history_and_claims_once(
     with pytest.raises(TaskConflictError):
         record_pilot_review_started(latest.run)
     assert claim_pilot_review(tested.run) == (first[0], False)
+    # 旧任务已认领技术续审，但当时没有续审材料列。原关联仍可回查，不能再次派发。
+    with lock_task_store() as db:
+        db.execute("ALTER TABLE pilot_audit_history DROP COLUMN retry_request")
+        db.execute("ALTER TABLE pilot_audit_history DROP COLUMN retry_seal")
+    assert claim_pilot_review(tested.run, retry=retry) == (first[0], False)
 
 
 @pytest.mark.parametrize("failure", ["missing_evidence", "candidate_drift"])

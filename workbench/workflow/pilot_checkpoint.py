@@ -26,7 +26,7 @@ _ACTIONS = {
     "revising": ("submit",),
     "preflight": ("verify",),
     "tester": ("verify",),
-    "review": ("verify",),
+    "review": ("verify", "revise_tests"),
     "repair": ("repair",),
     "manual_approval": ("approve_repair",),
     "delivery": ("verify", "deliver"),

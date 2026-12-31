@@ -214,6 +214,8 @@ def verify_review_coverage(
 ) -> None:
     if status != "passed":
         return
+    from .pilot_review import review_supplements
+    from .pilot_supplement import supplement_digest
     from .pilot_tester import _read_run
 
     test = _read_run(db, run.task_id)
@@ -222,7 +224,12 @@ def verify_review_coverage(
     mapping = _bindings(db, run.task_id, test.run.check_ids)
     if scenario_rows(db, run.task_id) and not mapping:
         raise TaskConflictError("缺少原场景的验收关联")
-    if len(mapping) > 1:
+    if supplements := review_supplements(db, run):
+        verdicts = ",".join(f"{label}=passed" for label in mapping)
+        prefix = f"{','.join(mapping)} | {verdicts} | {supplement_digest(run, supplements)} | "
+        if not mapping or not summary.startswith(prefix) or not summary[len(prefix) :].strip():
+            raise AcceptanceCoverageError("补证后须独立核实全部验收项并逐项通过")
+    elif len(mapping) > 1:
         labels, _, evidence = summary.partition(" | ")
         if labels != ",".join(mapping) or not evidence.strip():
             raise AcceptanceCoverageError("只读审查未逐项核实全部验收要求")
@@ -234,11 +241,15 @@ def verify_review_coverage(
 
 
 def acceptance_evidence(
-    db: sqlite3.Connection, run: "PilotTesterRun", *, delivery: bool = False
+    db: sqlite3.Connection,
+    run: "PilotTesterRun",
+    *,
+    delivery: bool = False,
+    review_call_id: str | None = None,
 ) -> dict[str, object]:
     from .pilot_codex import is_codex_candidate
     from .pilot_pages import page_statuses, require_page_evidence
-    from .pilot_review import _get_review
+    from .pilot_review import _get_review, review_supplements
     from .pilot_tester import _read_run
 
     test = _read_run(db, run.task_id)
@@ -258,6 +269,8 @@ def acceptance_evidence(
     passed = (
         review is not None
         and review.state == "passed"
+        # 重放历史调用时不能附上后续通过结论。交付始终还要匹配最新签收。
+        and (review_call_id is None or review.run.call_id == review_call_id)
         and (
             review.run.developer_call_id,
             review.run.test_call_id,
@@ -266,6 +279,8 @@ def acceptance_evidence(
         )
         == (run.developer_call_id, run.call_id, run.candidate_tree, reviewed[0])
     )
+    if passed and review:
+        review_supplements(db, review.run)
     outcomes = {item.check_id: item.outcome for item in test.results or ()}
     if delivery and (
         not passed

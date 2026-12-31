@@ -160,6 +160,7 @@ def record_page_evidence(evidence: PageEvidence, *, authorized: bool) -> None:
     from .pilot_developer import require_pilot_write_access
     from .pilot_quality import _verify_tested_tree
     from .pilot_review import _get_review
+    from .pilot_supplement import has_supplement_reference
 
     require_pilot_host()
     if authorized is not True or not isinstance(evidence, PageEvidence):
@@ -187,6 +188,14 @@ def record_page_evidence(evidence: PageEvidence, *, authorized: bool) -> None:
                 _verify(evidence, run, target, page, owner, opened)
                 if (
                     old is not None
+                    or any(
+                        has_supplement_reference(db, value)
+                        for value in (
+                            evidence.reference,
+                            evidence.build_reference,
+                            evidence.artifact,
+                        )
+                    )
                     or db.execute(
                         "SELECT 1 FROM pilot_page_checks WHERE reference=?", (evidence.reference,)
                     ).fetchone()
@@ -256,7 +265,8 @@ def require_page_evidence(db: sqlite3.Connection, run: PilotTesterRun) -> tuple[
 
 def review_page_context(review: "PilotReviewRun") -> dict[str, object]:
     """核准的只读上下文。由原生角色入口在每次初审和续审重新提取。"""
-    from .pilot_review import _get_review
+    from .pilot_review import _get_review, review_supplements
+    from .pilot_supplement import supplement_digest
 
     require_pilot_host()
     with read_store_snapshot() as db:
@@ -275,10 +285,15 @@ def review_page_context(review: "PilotReviewRun") -> dict[str, object]:
         ):
             raise TaskConflictError("缺少同候选独测原件")
         rows = require_page_evidence(db, test.run)
-        if not rows:
-            return {}
-        return {
-            "page_evidence": [
+        context: dict[str, object] = {}
+        if supplements := review_supplements(db, review):
+            context["review_supplements"] = [
+                request.model_dump(mode="json", include={"blocked_call_id", "reason", "items"})
+                for request in supplements
+            ]
+            context["supplement_digest"] = supplement_digest(review, supplements)
+        if rows:
+            context["page_evidence"] = [
                 {
                     "criterion": row.criterion,
                     "target": row.page.model_dump(),
@@ -288,4 +303,4 @@ def review_page_context(review: "PilotReviewRun") -> dict[str, object]:
                 }
                 for row in rows
             ]
-        }
+        return context

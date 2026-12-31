@@ -345,6 +345,48 @@ Windows 上可安全分段的 UTF-8 补丁超过 16 KiB、至多 192 KiB 时，�
 
 审查历史迁移复用 SQLite 即时事务并保留原序号、编号和终态。续审返回的 `review.retry_of` 指向原审查。LangChain Core 保持现有验收分支，Pydantic 验证结构，宿主与 SQLite 核对证据、防重及候选。分段读取复用只读 Shell、Git 和隔离的宿主 Python 解释器。宿主、固定差异命令和分段都使用经过核对的仓库外 Git 可执行文件。大候选单段上限 8192 字节，最多 32 段。小候选的续审继续要求完整聚合证据，每段最多 2560 字节。固定分段只读取宿主验证过的 Git 字节，补丁不写入任务记录。
 
+#### 按原因核对和补证
+
+测试与审查发现的可定位缺陷沿用原授权、三轮合计额度及直连逐次人工接回要求。断言失败同时缺项或遇技术阻塞时，原独测保留已确认失败与未验证项，交人工核对。结果未知、说明已过滤、未分类或历史缺因均只查原件。以上情形不能用补证代替返修、补测或核实原调用。
+
+同次只读审查同时发现已定位失败和缺项或技术阻塞时，优先返回 `blocked`。单行摘要使用 `mixed | ` 后接 JSON 数组。按原顺序每个验收编号一项。失败填候选实际改动路径和脱敏定位，缺项或技术阻塞填原分类码，同项并存时均填。通过项用 `"reason":"passed"`。下例中 A1 存在缺陷，A2 缺少测试。
+
+```text
+mixed | [{"criterion":"A1","path":"sample.py","summary":"第3行空输入仍写入"},{"criterion":"A2","reason":"missing_test"}]
+```
+
+宿主用 `find_pilot_review(task_id, call_id=原审查号)` 的 `block_detail.mixed` 核对各项。监测仅展示编号和固定类别。混合记录保留人工核对状态，禁止自动重试、技术续审、补证、接回补测、直接返修或交付。越权、错号或不完整的混合回执不能签收。回查先前续审时，逐项通过标记须匹配该次审查调用，不套用后轮结论。
+
+原宿主在当前候选调用 [record_review_note(run, note, authorized=True)](pilot_supplement.py) 独立记账，用 `find_review_notes(run)` 回查。使用同一原件 SHA-256 `reference` 的相同记录不重复写入。两种记录均不改变审查结果、权限或派发次数。
+
+- 对 `missing_test`，测试者指出缺失场景，宿主核对后用 `CoverageReview` 逐项列出 `CoverageGap(criterion, scenario, action)` 对应的验收编号、原矩阵 H/T 编号及决定。决定可为 `change_test`、`change_plan`、`change_both` 或 `manual_check`。变更测试文件要按新候选重新完整独测。更换清单不能继承通过结论，须另核开工与检查授权。记录本身不能解锁原清单或启动返修。
+- 已通过审查的无损建议可用 `DeferredSuggestion` 记录影响类别 `impact` 和预期收益 `benefit`。宿主须核实不影响正确性、验收与必要保护，明确填写 `no_loss_confirmed=true`。不保存意见正文，不从角色摘要自动推定无损。
+
+**同号接回补测。** 仅在当前审查单纯缺测试覆盖、原独测通过且原宿主确认审查退出后，由宿主另行批准。先用 `record_review_note` 为每项缺口指定 `change_test`，再将该核对记录的 `reference` 和原 `PilotReviewRun` 交给[补测入口](pilot_coverage.py)。仅允许修改原开工已获准、且由缺失场景对应检查绑定的测试文件。缺少文件权限、需要改清单或仍需人工核对时停止，不能凭旧结果改变检查范围。
+
+1. 直连通过[研发图](pilot_lifecycle.py)提交 `ReviseTests(run, review, reference, execution_stopped=True)`，核对处于 `revising` 后修改。原宿主停写后以 `Submit(development, True, previous=run)` 交回新候选。
+2. 原生使用 `claim_coverage_revision(review, reference, authorized=True, execution_stopped=True, role_available=True)`，沿用开发角色的启动复核、实际启动和阶段签收。按返回的新开发调用办理，启动范围和本轮回执只列需改动的测试文件。受阻或失败可报空清单或已改的子集。不得另行接手直连。
+3. 两条路径都须核对原树到新树的实际差异，新候选按原完整清单和时限重测，再单独只读审查。即使只改一项，也不跳过先前通过的检查。不得把补测作为缺陷返修提交排查凭据。原测试通过记录用 `find_coverage_test(review)` 回查，旧审查和补测决定按原审查号保留。
+
+补测复用 SQLite 即时事务、原生开发调用切换、Git 候选快照和 LangGraph 等待点。既有缺陷返修要求正式失败，不能表达已通过独测却发现遗漏的用例。因此单独绑定一次补测关联、核准文件、旧独测与新树，保留原三轮额度。LangChain 输出解析器无法核对文件授权与树差异。见[接回回归](../../tests/test_pilot_coverage_revision.py)和[混合审查回归](../../tests/test_pilot_mixed_review.py)。
+
+对于**已经做过验证、缺可复核凭据**的受阻审查，原宿主先核实原件，保留现场和首次受阻记录。在 `Verify.review_retry` 或 `--pilot-workflow` 的 `review_retry` 提交 [PilotReviewSupplement](pilot_supplement.py)。技术原因仍只使用前述 `PilotReviewRetry`。核对如下字段。
+
+| 字段 | 原宿主核对内容 |
+|---|---|
+| `task_id`、`developer_call_id`、`test_call_id`、`candidate_tree`、`blocked_call_id` | 原受阻记录的任务、开发、独测、候选树和审查调用 |
+| `check_manifest`、`budget_digest` | [read_pilot_state](pilot_state.py) 中本次已通过独测的原清单与预算摘要。仍须交回原批准检查 |
+| `authorized`、`execution_stopped`、`verification_completed`、`originals_verified` | 原宿主逐一确认本次授权、原调用退出、验证已完成及补充原件已核实。均须布尔值 true |
+| `reason`、`items` | 与原受阻分类和全部受影响验收编号精确匹配，每项有 `criterion`、`version` 和补充原件的独立 SHA-256 `reference` |
+| `missing_runtime` | 每项为 `source=page`，按已签收审前实测填 `layer`、`entry`、`artifact` 和原实测的 `observation_reference`。不得补写页面、挪用发布后事项或把旧引用当补充原件 |
+| `missing_evidence` | 每项为 `source=check`，`check_id` 须对应已正式通过并绑定该验收目标的行为断言 |
+
+原件引用按任务库核对。补证与实测在签收事务中用 SQLite 的 JSON 查询检查已登记的原件。换树换独测后仍须提交新的独立补证，不能把别轮的补证或页面材料作为新原件。相同请求回查不产生新认领。
+
+补证沿用 LangGraph 原验收节点、独立只读配置和固定差异核验，不能自动发起。原生上下文中的 `review_supplements` 列出各轮受阻调用、来源、对象和引用，`supplement_digest` 关联当次审查和全部补证。包括后续技术恢复在内，每次通过时按原验收顺序填写单行摘要，依次为全部编号、逐项通过结论、本次补证摘要、简短核对依据，以 ` | ` 分隔。前两段例如 `A1,A2 | A1=passed,A2=passed`。不得复制上一轮凭据或只交模板。缺项保持受阻。宿主核实材料真实性，后端校验关联和逐项结论，不下载原件或授权外部访问。
+
+Pydantic 严格重验输入。SQLite 即时事务在原审查历史保存 `retry_request`、`retry_seal`，按 `retry_of` 唯一认领。同请求只回查，换材料拒绝。原技术续审和业务补证按申请类型分别记录，均不占用代码返修额度。后续认领、启动、签收和交付沿原调用链检查补证，技术恢复条件及自动次数不变。旧技术续审未存申请时只按原关联回查。LangChain 输出解析器不能核实宿主身份、跨进程去重或原件归属。见 [V2 隔离回归](../../tests/test_pilot_supplement.py)。
+
 #### 兼容的验收入口
 
 使用工作台原生开发时，原宿主签收开发 `ready` 后，可在同一个宿主进程启动测试角色、收集固定检查结果并签收原回执：

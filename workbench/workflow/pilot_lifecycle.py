@@ -15,9 +15,10 @@ from .pilot_codex import (
     return_codex_candidate,
     submit_codex_candidate,
 )
+from .pilot_coverage import return_coverage_candidate
 from .pilot_developer import PilotDeveloperRun, PilotDevelopmentHandoff
 from .pilot_quality_bridge import WorkflowChecks, _WorkflowStart, run_native_workflow
-from .pilot_review import PilotReviewRetry, _AuditItem
+from .pilot_review import PilotReviewRun, ReviewRequest, _AuditItem
 from .pilot_state import PilotState, _read_snapshot, read_pilot_state, read_recorded_stage
 from .pilot_submissions import (
     _find_submission,
@@ -68,7 +69,15 @@ class Verify:
     checks: tuple[PilotApprovedCheck, ...]
     review_scope: str
     test_retry: PilotTestRetry | None = None
-    review_retry: PilotReviewRetry | None = None
+    review_retry: ReviewRequest | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReviseTests:
+    run: PilotDeveloperRun
+    review: PilotReviewRun
+    reference: str
+    execution_stopped: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +94,9 @@ class Deliver:
     execution_stopped: bool
 
 
-type PilotEvent = PlanRequest | ManagerReturn | Development | Submit | Verify | Repair | Deliver
+type PilotEvent = (
+    PlanRequest | ManagerReturn | Development | Submit | Verify | ReviseTests | Repair | Deliver
+)
 
 
 class PilotHandoffError(TaskConflictError):
@@ -180,7 +191,7 @@ def _handoff(
 
 
 def _action(current: LifecycleResult, event: PilotEvent) -> str:
-    if isinstance(event, (Verify, Repair, Deliver)) and event.run != current.run:
+    if isinstance(event, (Verify, ReviseTests, Repair, Deliver)) and event.run != current.run:
         raise TaskConflictError("事件与当前候选调用不一致")
     if isinstance(event, ManagerReturn):
         if event.dispatch.task_id != current.task_id:
@@ -196,6 +207,8 @@ def _action(current: LifecycleResult, event: PilotEvent) -> str:
         return "submit"
     if isinstance(event, Verify):
         return "verify"
+    if isinstance(event, ReviseTests):
+        return "revise_tests"
     if isinstance(event, Repair):
         return "approve_repair" if event.manual is not None else "repair"
     if isinstance(event, Deliver):
@@ -223,7 +236,7 @@ def run_pilot_lifecycle(
     decision: PilotDecision | None = None
     verification: PilotWorkflowResult | None = None
     check = event if isinstance(event, Verify) else None
-    expected = event.run if isinstance(event, (Verify, Repair, Deliver)) else None
+    expected = event.run if isinstance(event, (Verify, ReviseTests, Repair, Deliver)) else None
 
     before: PilotState | None = None
 
@@ -319,6 +332,17 @@ def run_pilot_lifecycle(
         verification = run_native_workflow(request, lambda _: None)
         return {"node": END}
 
+    def revise_tests(state: _Route) -> _Route:
+        assert isinstance(event, ReviseTests)
+        return_coverage_candidate(
+            event.run,
+            event.review,
+            event.reference,
+            authorized=authorized,
+            execution_stopped=event.execution_stopped,
+        )
+        return {"node": END}
+
     def repair(state: _Route) -> _Route:
         assert isinstance(event, Repair)
         return_codex_candidate(
@@ -344,7 +368,7 @@ def run_pilot_lifecycle(
 
     # 有副作用的宿主操作与可重放的等待节点隔离。联合送验只在本次进程显式获批时验收。
     graph = StateGraph(_Route)
-    nodes = (plan, review_plan, develop, submit, verify, repair, deliver)
+    nodes = (plan, review_plan, develop, submit, verify, revise_tests, repair, deliver)
     for step in nodes:
         graph.add_node(step.__name__, step)
         if step is not submit:
@@ -379,11 +403,16 @@ def run_pilot_lifecycle(
                 current.run != quality.developer_run
                 or latest is None
                 # 直连验收从不自行接回。签收后即使第一次读快照时已被接回，也属于下一次事件。
-                or latest.reason == "codex_returned"
+                or latest.reason in ("codex_returned", "coverage_returned")
                 or latest != snapshot
                 or (quality.test_run is None and (test != prior_test or review != prior_review))
                 or (quality.test_run is not None and (not test or test.run != quality.test_run))
-                or (verification.review is not None and review != verification.review)
+                # 明确重放可以回查原轮，外层阶段仍须对应未变化的最新签收。
+                or (
+                    verification.review is not None
+                    and review != verification.review
+                    and not (verification.is_retry_replay and latest == previous)
+                )
                 or (verification.review is None and review != prior_review)
                 or (
                     quality.status == "unknown"

@@ -70,7 +70,18 @@ def _review_message(review: PilotReviewSnapshot, recovery: str | None) -> str:
     if detail is None and review.block_reason:
         detail = ReviewBlockDetail(category=review.block_reason)
     reason = detail.describe() if detail else "历史记录未保存原因，需人工核实。"
+    if detail and detail.category == "mixed":
+        return reason + "请原宿主人工核对同次审查的失败与受阻项，不可直接续审、补证或返修。"
     step = _AUDIT_RECOVERY.get(recovery or "")
+    if recovery == "manual_check" and detail:
+        if detail.category == "missing_test":
+            return (
+                reason + "请原宿主按场景记录补测核对，测试文件变更后须重新完整独测，不可直接续审。"
+            )
+        if detail.category in ("missing_evidence", "missing_runtime"):
+            return (
+                reason + "不可直接续审。原宿主须确认退出，核实同候选已完成的验证与原件后按项补证。"
+            )
     if step:
         return reason + step + "核对原授权、调用和候选，满足条件后可续审。"
     return reason + "请人工核实原审查和已有回执，不可直接续审。"
@@ -132,6 +143,13 @@ def _acceptance(state: PilotState, developer: _Stage) -> _Progress:
         )
         return _Progress("tester", "blocked", "独立测试受阻", message + "。" + step)
     if phase == "review":
+        if reason == "coverage_returned":
+            return _Progress(
+                developer,
+                "unknown",
+                "已接回补测，待重新送验",
+                "仅修改核准测试文件，停写后同号完整独测并重新审查。",
+            )
         if not state.review:
             return _Progress("tester", "unknown", "独测已通过，待只读审查")
         if reason == "unknown":
