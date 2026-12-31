@@ -12,6 +12,8 @@ from workbench.workflow.desktop_delivery import _fetch_delivery
 from workbench.workflow.intent.work_plan import MAX_REPAIR_ROUNDS
 from workbench.workflow.pilot_codex import is_codex_candidate
 from workbench.workflow.pilot_developer import _COMMIT
+from workbench.workflow.pilot_review import PilotReviewSnapshot, read_interrupted_review
+from workbench.workflow.pilot_review_detail import ReviewBlockDetail
 from workbench.workflow.pilot_state import PilotStage, PilotState, read_recorded_stage
 from workbench.workflow.task_store import (
     TASK_ID_PATTERN,
@@ -60,6 +62,17 @@ _AUDIT_RECOVERY = {
     "tool_restored": "核实原审查已退出，检查工具已恢复。",
     "evidence_restored": "核实原审查已退出，补齐同一候选的审查证据。",
 }
+
+
+def _review_message(review: PilotReviewSnapshot, recovery: str | None) -> str:
+    detail = review.block_detail
+    if detail is None and review.block_reason:
+        detail = ReviewBlockDetail(category=review.block_reason)
+    reason = detail.describe() if detail else "历史记录未保存原因，需人工核实。"
+    step = _AUDIT_RECOVERY.get(recovery or "")
+    if step:
+        return reason + step + "核对原授权、调用和候选，满足条件后可续审。"
+    return reason + "请人工核实原审查和已有回执，不可直接续审。"
 
 
 def _desktop_progress(db: sqlite3.Connection, task_id: str) -> _Progress | None:
@@ -124,8 +137,9 @@ def _acceptance(state: PilotState, developer: _Stage) -> _Progress:
             return _Progress("tester", "unknown", "只读审查结果待核实", _VERIFY)
         if reason == "review_defects":
             return _Progress("tester", "blocked", "审查缺陷待核实", "请人工核实缺陷定位。")
-        step = _AUDIT_RECOVERY.get(recovery or "", "请人工核实原审查和已有回执。")
-        return _Progress("tester", "blocked", "只读审查受阻", step)
+        return _Progress(
+            "tester", "blocked", "只读审查受阻", _review_message(state.review, recovery)
+        )
     if phase == "repair":
         if reason == "codex_returned":
             return _Progress("codex", "running", "已退回 Codex 修订", _RESUBMIT)
@@ -186,7 +200,9 @@ def _progress(
     if phase in ("started", "developing"):
         return _Progress(developer, "unknown", "开发已接手，结果待核实", _VERIFY)
     if phase == "interrupted":
-        return _Progress(developer, "failed", "开发已中断")
+        audit = read_interrupted_review(db, saved.run) if saved.run else None
+        message = "历史审查受阻。" + _review_message(audit, None) if audit else None
+        return _Progress(developer, "failed", "开发已中断", message)
     if phase == "blocked":
         return _Progress(developer, "blocked", "开发受阻")
     if phase == "failed":

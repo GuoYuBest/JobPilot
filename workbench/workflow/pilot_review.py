@@ -27,6 +27,7 @@ from workbench.tools.tool_reply import TRUNCATION_MARKER
 from workbench.tools.tool_scope import redact_source
 
 from . import pilot_developer as developer
+from .pilot_review_detail import ReviewBlockDetail, describe_block
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
 from .pilot_tester import PilotTesterRun, _candidate_tree, _read_run
 from .task_store import TaskConflictError, lock_task_store, read_task_store, table_exists
@@ -126,6 +127,8 @@ class PilotReviewSnapshot(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
     retry_of: PilotRunId | None = Field(default=None, exclude_if=lambda value: value is None)
+    # 仅供同号回查和只读监测使用，保持原验收桥回执不变。
+    block_detail: ReviewBlockDetail | None = Field(default=None, exclude=True)
 
 
 class _Report(PilotReviewRun):
@@ -141,10 +144,12 @@ class _Report(PilotReviewRun):
 
 
 def _ensure_review_history(db: sqlite3.Connection) -> None:
-    has_history = _has_review_history(db)
-    if has_history and _has_review_retry(db):
+    columns = _review_columns(db)
+    if "retry_of" in columns:
+        if "block_detail" not in columns:
+            db.execute("ALTER TABLE pilot_audit_history ADD COLUMN block_detail TEXT")
         return
-    if has_history:
+    if columns:
         db.execute("ALTER TABLE pilot_audit_history RENAME TO pilot_audit_previous")
     db.execute("""CREATE TABLE pilot_audit_history (
         sequence INTEGER PRIMARY KEY,
@@ -160,9 +165,10 @@ def _ensure_review_history(db: sqlite3.Connection) -> None:
                 'output_truncated', 'tool_unavailable', 'evidence_unavailable'
             )
         )),
-        retry_of TEXT UNIQUE REFERENCES pilot_audit_history(call_id)
+        retry_of TEXT UNIQUE REFERENCES pilot_audit_history(call_id),
+        block_detail TEXT
     ) STRICT""")
-    if has_history:
+    if columns:
         db.execute(
             "INSERT INTO pilot_audit_history "
             "(sequence, task_id, developer_call_id, test_call_id, call_id, "
@@ -176,7 +182,7 @@ def _ensure_review_history(db: sqlite3.Connection) -> None:
         "CREATE UNIQUE INDEX pilot_audit_initial ON pilot_audit_history(test_call_id) "
         "WHERE retry_of IS NULL"
     )
-    if not has_history and _has_legacy_reviews(db):
+    if not columns and _has_legacy_reviews(db):
         db.execute(
             "INSERT INTO pilot_audit_history "
             "(task_id, developer_call_id, test_call_id, call_id, candidate_tree, state, defect) "
@@ -185,17 +191,8 @@ def _ensure_review_history(db: sqlite3.Connection) -> None:
         )
 
 
-def _has_review_history(db: sqlite3.Connection) -> bool:
-    return table_exists(db, "pilot_audit_history")
-
-
-def _has_review_retry(db: sqlite3.Connection) -> bool:
-    return (
-        db.execute(
-            "SELECT 1 FROM pragma_table_info('pilot_audit_history') WHERE name='retry_of'"
-        ).fetchone()
-        is not None
-    )
+def _review_columns(db: sqlite3.Connection) -> set[str]:
+    return {row[1] for row in db.execute("PRAGMA table_info(pilot_audit_history)")}
 
 
 def _has_legacy_reviews(db: sqlite3.Connection) -> bool:
@@ -211,11 +208,12 @@ def _get_review(
 ) -> PilotReviewSnapshot | None:
     args = (task_id, call_id, call_id, test_call_id, test_call_id)
     row = None
-    if _has_review_history(db):
-        retry_fields = "block_reason, retry_of" if _has_review_retry(db) else "NULL, NULL"
+    if columns := _review_columns(db):
+        retry_fields = "block_reason, retry_of" if "retry_of" in columns else "NULL, NULL"
+        detail = "block_detail" if "block_detail" in columns else "NULL"
         row = db.execute(
             "SELECT developer_call_id, test_call_id, call_id, candidate_tree, state, defect, "
-            f"{retry_fields} "
+            f"{retry_fields}, {detail} "
             "FROM pilot_audit_history WHERE task_id=? AND (? IS NULL OR call_id=?) "
             "AND (? IS NULL OR test_call_id=?) ORDER BY sequence DESC LIMIT 1",
             args,
@@ -223,7 +221,7 @@ def _get_review(
     elif _has_legacy_reviews(db):
         row = db.execute(
             "SELECT developer_call_id, test_call_id, call_id, candidate_tree, state, "
-            "NULL, NULL, NULL "
+            "NULL, NULL, NULL, NULL "
             "FROM pilot_audit_runs WHERE task_id=? AND (? IS NULL OR call_id=?) "
             "AND (? IS NULL OR test_call_id=?)",
             args,
@@ -232,6 +230,16 @@ def _get_review(
         return None
     if row[5] is not None:
         parse_unique_json(row[5])
+    block_detail = None
+    if row[8] is not None:
+        parse_unique_json(row[8])
+        block_detail = ReviewBlockDetail.model_validate_json(row[8])
+        category = block_detail.category
+        if category == "incomplete_coverage":
+            category = "evidence_unavailable"
+        expected_reason = category if category in _RECOVERY_STEPS else None
+        if row[4] != "blocked" or row[6] != expected_reason:
+            raise TaskConflictError("审查说明与签收状态不符")
     return PilotReviewSnapshot(
         run=PilotReviewRun(
             task_id=task_id,
@@ -244,6 +252,7 @@ def _get_review(
         defect=PilotAuditDefect.model_validate_json(row[5]) if row[5] is not None else None,
         block_reason=row[6],
         retry_of=row[7],
+        block_detail=block_detail,
     )
 
 
@@ -255,6 +264,24 @@ def find_pilot_review(task_id: str, *, call_id: str | None = None) -> PilotRevie
         if db is None or not has_recorded_submission(db, task_id, owner):
             return None
         return _get_review(db, task_id, call_id=call_id)
+
+
+def read_interrupted_review(
+    db: sqlite3.Connection, run: developer.PilotDeveloperRun
+) -> PilotReviewSnapshot | None:
+    """中断不撤销已签收的审查。仅显示本开发调用最后一次独测对应的受阻记录。"""
+    test = _read_run(db, run.task_id)
+    if not test or test.state != "passed" or test.run.developer_call_id != run.call_id:
+        return None
+    review = _get_review(db, run.task_id, test_call_id=test.run.call_id)
+    if (
+        review
+        and review.state == "blocked"
+        and review.run.developer_call_id == run.call_id
+        and review.run.candidate_tree == test.run.candidate_tree
+    ):
+        return review
+    return None
 
 
 def require_pilot_workflow_review(run: developer.PilotDeveloperRun) -> None:
@@ -440,7 +467,7 @@ def record_pilot_review_started(run: PilotReviewRun) -> None:
 
 def record_pilot_review_returned(run: PilotReviewRun, report: str) -> PilotReviewSnapshot:
     """签收已经核实角色来源且退出的原始回执。"""
-    from .pilot_acceptance import AcceptanceCoverageError, verify_review_coverage
+    from .pilot_acceptance import AcceptanceCoverageError, _bindings, verify_review_coverage
     from .pilot_repair import is_last_pilot_repair
 
     require_pilot_host()
@@ -453,11 +480,13 @@ def record_pilot_review_returned(run: PilotReviewRun, report: str) -> PilotRevie
     with lock_task_store() as db, db:
         db.execute("BEGIN IMMEDIATE")
         _, reported = _verify_stage(db, run, "started")
+        incomplete = False
         try:
             verify_review_coverage(db, run, parsed.status, parsed.summary)
         except AcceptanceCoverageError:
             if parsed.status != "passed":
                 raise
+            incomplete = True
             parsed = parsed.model_copy(
                 update={"status": "blocked", "summary": "evidence_unavailable"}
             )
@@ -467,10 +496,28 @@ def record_pilot_review_returned(run: PilotReviewRun, report: str) -> PilotRevie
             else None
         )
         defect = _defect_from_report(parsed, reported)
+        detail = None
+        if parsed.status == "blocked":
+            mapping = {}
+            if " | " in parsed.summary:
+                test = _read_run(db, run.task_id)
+                if test is None or test.run.call_id != run.test_call_id:
+                    raise TaskConflictError("缺少原审查对应的独测记录")
+                mapping = _bindings(db, run.task_id, test.run.check_ids)
+            detail = describe_block(
+                parsed.summary, reason, mapping, incomplete=incomplete
+            ).model_dump_json()
         _ensure_review_history(db)
         db.execute(
-            "UPDATE pilot_audit_history SET state=?, defect=?, block_reason=? WHERE call_id=?",
-            (parsed.status, defect.model_dump_json() if defect else None, reason, run.call_id),
+            "UPDATE pilot_audit_history SET state=?, defect=?, block_reason=?, block_detail=? "
+            "WHERE call_id=?",
+            (
+                parsed.status,
+                defect.model_dump_json() if defect else None,
+                reason,
+                detail,
+                run.call_id,
+            ),
         )
         snapshot = _get_review(db, run.task_id, call_id=run.call_id)
         assert snapshot is not None

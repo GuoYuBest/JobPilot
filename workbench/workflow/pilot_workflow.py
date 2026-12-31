@@ -124,7 +124,11 @@ def _run_review(
                 "只返回脱敏的定位说明，禁止附带源码、日志原文或命令。\n"
                 "仅当实际观察到对应的技术阻塞且返回 blocked 时，summary 原样填写 "
                 "output_truncated（输出截断）、tool_unavailable（工具故障）或 "
-                "evidence_unavailable（证据不可读）；无法核实原因时如实报告。\n"
+                "evidence_unavailable（证据不可读）。技术码不得附加文字。\n"
+                "非技术受阻时，summary 只填缺失类型、空格竖线空格和本次验收编号。"
+                "类型为 missing_test（测试覆盖不足）、missing_runtime（缺运行证据）"
+                "或 missing_evidence（其他验收缺证），例如 missing_runtime | A1,A2。"
+                "仅列实际受影响的编号，无法核实原因或编号时只填 unconfirmed。\n"
                 f"{budget_instruction}"
                 f"本轮已批准的目标与验收范围：\n{review_scope}"
             ),
