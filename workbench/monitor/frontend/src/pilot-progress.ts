@@ -45,7 +45,8 @@ const codexRepair = 'pilot.codex.repair.started'
 const mixed = 'pilot.tester.mixed.blocked'
 const retryClaim = 'pilot.tester.retry_claimed'
 const recoveryClaim = 'pilot.tester.recovery_claimed'
-const isContinuation = (name: string) => name === retryClaim || name === recoveryClaim
+export const isContinuation = (name: string) => name === retryClaim || name === recoveryClaim
+export const coverageClaim = 'pilot.coverage.claimed'
 const retryUsed = '同候选已续测一次，不能再次续测，请原宿主核实原调用和回执。'
 const recoveryConditions = '原宿主须确认原进程及子进程已退出、故障已排除，核对原编号、同一候选树、原检查清单、预算和授权，再明确决定是否续测，最多一次。'
 const testingLabel = '正在独立测试'
@@ -227,6 +228,7 @@ export function pilotEventName(event: string) {
   if (block) return block.phase === 'tester' ? block.label : `${block.label} · ${block.recovery}`
   const round = repairClaims.get(event)
   if (round) return `开发 Agent · 已认领第 ${round} 轮返修`
+  if (event === coverageClaim) return '开发 Agent · 已认领同轮补测'
   if (event === repairReview) return '总控 Agent · 核对返修依据'
   if (event === repairStop) return '总控 Agent · 已停止自动返修'
   if (event === repairExhausted) return '总控 Agent · 三轮返修额度已用尽'
@@ -237,7 +239,10 @@ export function pilotEventName(event: string) {
 }
 
 export function pilotRoundEvents({ events, repairClaim }: PilotProgress): readonly LogEvent[] {
-  return repairClaim ? events.slice(events.lastIndexOf(repairClaim)) : events
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i] === repairClaim || events[i].event === coverageClaim) return events.slice(i)
+  }
+  return events
 }
 
 export function pilotRepairLabel({
@@ -280,7 +285,8 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
   for (const event of events) {
     if (event.role === 'pilot') isPilot = true
     const activeDeveloper = observed.get('developer')?.event
-    const developerEvent = repairClaim && activeDeveloper === repairClaim ? 'pilot.developer.claimed' : activeDeveloper?.event
+    const developerEvent = activeDeveloper && (activeDeveloper === repairClaim || activeDeveloper.event === coverageClaim)
+      ? 'pilot.developer.claimed' : activeDeveloper?.event
     const codexEvent = observed.get('codex')?.event?.event
     const ready = developerEvent === 'pilot.developer.ready' || codexEvent === 'pilot.codex.ready'
     const test = observed.get('tester')
@@ -353,6 +359,18 @@ export function pilotProgress(events: LogEvent[], now: number, idleMs: number): 
       continue
     }
     const directRepair = isCodexRepair(event.event)
+    if (event.event === coverageClaim) {
+      // 补测须有同一候选的独测通过、审查受阻和新认领。计量本身不能推进流程。
+      if (codexEvent || !ready || testerEvent !== 'pilot.tester.passed' || audit?.event !== 'pilot.audit.blocked') continue
+      audit = undefined
+      observed.delete('tester')
+      testerRetried = false
+      checks = undefined
+      latest = { key: 'developer', name: stageLabels.developer, state: 'unknown', label: '补测已认领，等待确认接手', event }
+      observed.set('developer', latest)
+      acceptedEvents.push(event)
+      continue
+    }
     const nextRound = directRepair ? repairRound + 1 : repairClaims.get(event.event)
     if (nextRound || event.event === repairReview || event.event === repairStop || event.event === repairExhausted) {
       const authorized = event.event === manual

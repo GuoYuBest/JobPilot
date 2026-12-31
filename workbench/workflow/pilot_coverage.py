@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
+from contextlib import suppress
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from backend.config import get_development_settings
+from workbench.logger.llm_log import configure_llm_logging, log_pilot_stage
 from workbench.monitor.backend.json_body import parse_unique_json
 
 from . import pilot_developer as developer
@@ -153,9 +156,42 @@ def claim_coverage_revision(
     """仅认领一次原生开发调用。实际启动和回执沿用开发角色门禁。"""
     if role_available is not True:
         raise PermissionError("须确认原生开发角色可用")
-    return _reserve_revision(
+    run = _reserve_revision(
         review, reference, authorized=authorized, execution_stopped=execution_stopped, direct=False
     )
+    # 认领事务已提交，计量阶段日志缺失不能让宿主重派或丢失本次调用。
+    try:
+        configure_llm_logging(get_development_settings().logging)
+        log_pilot_stage("pilot.coverage.claimed", request_id=run.task_id)
+    except (OSError, RuntimeError, ValueError):
+        with suppress(OSError, ValueError):
+            print("WARNING | 未确认补测计量阶段日志写入", file=sys.stderr)
+    return run
+
+
+def coverage_origin(db: sqlite3.Connection, task: str, call: str) -> tuple[str, int] | None:
+    """沿同号补测归档回到本轮开发。仅供计量，断链或环路不能作为首轮依据。"""
+    seen: set[str] = set()
+    if table_exists(db, "pilot_coverage_revisions"):
+        while row := db.execute(
+            "SELECT source_call,original_test FROM pilot_coverage_revisions "
+            "WHERE task_id=? AND revision_call=?",
+            (task, call),
+        ).fetchone():
+            if call in seen:
+                return None
+            seen.add(call)
+            call, original = row
+            try:
+                test = PilotTesterSnapshot.model_validate_json(original)
+            except ValueError:
+                return None
+            if test.state != "passed" or (test.run.task_id, test.run.developer_call_id) != (
+                task,
+                call,
+            ):
+                return None
+    return call, len(seen)
 
 
 def return_coverage_candidate(

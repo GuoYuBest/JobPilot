@@ -53,8 +53,19 @@ from .pilot_submissions import (
     validate_submission_id,
 )
 from .pilot_test_checks import PILOT_CHECK_COMMAND, probe_pilot_check_mailbox
-from .pilot_tester import PilotTesterRun, verify_pilot_tester_candidate
-from .task_store import lock_task_store, read_task_store, table_exists
+from .pilot_tester import (
+    PilotTesterRun,
+    _read_pilot_test_retry,
+    _read_run,
+    verify_pilot_tester_candidate,
+)
+from .task_store import (
+    TaskConflictError,
+    lock_task_store,
+    read_store_snapshot,
+    read_task_store,
+    table_exists,
+)
 
 if TYPE_CHECKING:
     from .agent_settings import RoleId, RoleSettings
@@ -972,24 +983,94 @@ def _exchange(child: subprocess.Popen[bytes], session: _Session, timeout_seconds
             sleep(0.01)
 
 
-def _native_round(run: developer.PilotDeveloperRun | PilotTesterRun | None) -> int:
-    from .pilot_codex import count_codex_repairs, is_codex_candidate
-
+def _native_round(run: developer.PilotDeveloperRun | PilotTesterRun | None) -> int | None:
+    """回查已绑定的轮次。只有旧版历史查询兼容缺少首次交接记录的情况。"""
     if run is None:
         return 0
-    developer_call = run.developer_call_id if isinstance(run, PilotTesterRun) else run.call_id
+    task = run.task_id
+    with read_store_snapshot() as db:
+        if (
+            db is not None
+            and table_exists(db, "pilot_developer_runs")
+            and db.execute("SELECT 1 FROM pilot_developer_runs WHERE task_id=?", (task,)).fetchone()
+        ):
+            return _native_binding(db, run).get("native_round")
+    call = run.developer_call_id if isinstance(run, PilotTesterRun) else run.call_id
+    history = find_pilot_repair_history(task_id=task)
+    legacy_initial = 0 if history and isinstance(run, developer.PilotDeveloperRun) else None
+    return next((r.round_number for r in history if r.repair_call_id == call), legacy_initial)
+
+
+def _native_binding(
+    db: sqlite3.Connection, run: developer.PilotDeveloperRun | PilotTesterRun
+) -> dict[str, int]:
+    """在同一只读快照内查明轮次、补测和续测，不将调用编号传入日志。"""
+    from .pilot_codex import count_codex_repairs, is_codex_candidate
+    from .pilot_coverage import coverage_origin
+
+    task = run.task_id
+    call = run.developer_call_id if isinstance(run, PilotTesterRun) else run.call_id
+    origin = coverage_origin(db, task, call)
+    if origin is None:
+        return {}
+    source, revision = origin
+    if is_codex_candidate(db, task):
+        if (
+            not isinstance(run, PilotTesterRun)
+            or not db.execute(
+                "SELECT 1 FROM pilot_codex_candidates WHERE task_id=? AND call_id=?",
+                (task, source),
+            ).fetchone()
+        ):
+            return {}
+        number = count_codex_repairs(db, task, source)
+    elif (
+        table_exists(db, "pilot_developer_handoffs")
+        and db.execute(
+            "SELECT 1 FROM pilot_developer_handoffs WHERE task_id=? AND call_id=?",
+            (task, source),
+        ).fetchone()
+    ):
+        number = 0
+    elif table_exists(db, "pilot_repair_runs") and (
+        repair := db.execute(
+            "SELECT round_number FROM pilot_repair_runs "
+            "WHERE task_id=? AND repair_call_id=? AND state='claimed'",
+            (task, source),
+        ).fetchone()
+    ):
+        number = repair[0]
+    else:
+        return {}
+    fields = {"native_round": number, "native_revision": revision}
     if isinstance(run, PilotTesterRun):
-        with read_task_store() as db:
-            if db is not None and is_codex_candidate(db, run.task_id):
-                return count_codex_repairs(db, run.task_id, developer_call)
-    return next(
-        (
-            record.round_number
-            for record in find_pilot_repair_history(task_id=run.task_id)
-            if record.repair_call_id == developer_call
-        ),
-        0,
-    )
+        if not (test := _read_run(db, task)) or test.run != run:
+            return {}
+        try:
+            retry = _read_pilot_test_retry(db, run)
+        except (TaskConflictError, ValueError):
+            return {}
+        if (
+            retry is None
+            and table_exists(db, "pilot_test_retries")
+            and db.execute(
+                "SELECT 1 FROM pilot_test_retries WHERE task_id=? AND developer_call_id=?",
+                (task, call),
+            ).fetchone()
+        ):
+            # 同候选有续测记录却未匹配当前调用，不能冒认初测。
+            return {}
+        fields["native_attempt"] = int(retry is not None)
+    return fields
+
+
+def _meter_fields(run: _RoleRun | None) -> dict[str, int]:
+    if run is None:
+        return {"native_round": 0}
+    if isinstance(run, (PilotReviewRun, PilotDesignRun)):
+        return {}
+    with read_store_snapshot() as db:
+        return _native_binding(db, run) if db is not None else {}
 
 
 def _approved_context(
@@ -1118,14 +1199,12 @@ def run_pilot_native_role(
                 require_agent_effort(_ROLES[stage], role_settings.model, role_settings.effort)
             except ValueError as error:
                 raise PilotNativeRunError(str(error)) from None
-        round_number = (
-            0 if isinstance(run, (PilotReviewRun, PilotDesignRun)) else _native_round(run)
-        )
         settings = get_development_settings()
         if not settings.enabled:
             raise PermissionError("工作台开发调用未启用")
         if stage == "developer":
             developer.require_pilot_write_access(settings)
+        binding = _meter_fields(run)
         configure_llm_logging(settings.logging)
         executable = resolve_codex_cli(settings)
         profile = permission_profile or (
@@ -1366,8 +1445,8 @@ def run_pilot_native_role(
                 and session.bound
                 and session.turn is not None
             ):
-                metrics = session.turn.metrics(clean_finish=clean_finish)
-                metrics["native_round"] = round_number
+                metrics = session.turn.metrics(clean_finish=clean_finish) if binding else {}
+                metrics.update(binding)
                 try:
                     log_pilot_native_metrics(task_id, stage, metrics)
                 except Exception:

@@ -203,6 +203,8 @@ class MonitorEvent(BaseModel):
     failed_tool_count: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
     native_complete: bool | None = Field(default=None, exclude_if=lambda v: v is None)
     native_round: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
+    native_revision: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
+    native_attempt: Counter | None = Field(default=None, exclude_if=lambda v: v is None)
     settings_role: str | None = Field(default=None, exclude_if=lambda v: v is None)
     settings_revision: int | None = Field(default=None, exclude_if=lambda v: v is None)
     settings_effort: str | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -221,6 +223,8 @@ class MonitorEvent(BaseModel):
         "failed_tool_count",
         "native_complete",
         "native_round",
+        "native_revision",
+        "native_attempt",
         mode="before",
     )
     @classmethod
@@ -229,12 +233,19 @@ class MonitorEvent(BaseModel):
         if info.data.get("event") in PILOT_NATIVE_MESSAGES:
             if name == "native_complete":
                 return value is True
-            if name == "native_round":
+            if name in ("native_round", "native_revision", "native_attempt"):
                 return value
             if name in PILOT_NATIVE_COUNTERS and type(value) is int and 0 <= value < 2**53:
                 return value
             return None
-        if name in ("tool_count", "failed_tool_count", "native_complete", "native_round"):
+        if name in (
+            "tool_count",
+            "failed_tool_count",
+            "native_complete",
+            "native_round",
+            "native_revision",
+            "native_attempt",
+        ):
             return None
         return value
 
@@ -268,11 +279,13 @@ class MonitorEvent(BaseModel):
                 object.__setattr__(self, name, None)
             return
         if self.event in PILOT_NATIVE_MESSAGES:
-            fields = {name: getattr(self, name) for name in PILOT_NATIVE_FIELDS}
+            fields = {
+                name: getattr(self, name) for name in PILOT_NATIVE_FIELDS & self.model_fields_set
+            }
             # 既有耗时字段在 API 上为浮点数，原生入口只接受整数毫秒。
             if self.elapsed_ms is not None:
                 fields["elapsed_ms"] = int(self.elapsed_ms)
-            checked = checked_pilot_native_metrics(fields)
+            checked = checked_pilot_native_metrics(fields, event=self.event)
             fixed = {"event", "request_id", "timestamp", "level"}
             for name in type(self).model_fields.keys() - fixed:
                 object.__setattr__(self, name, checked.get(name))

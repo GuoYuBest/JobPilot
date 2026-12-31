@@ -90,6 +90,8 @@ Get-Content -LiteralPath $log -Encoding UTF8 | ConvertFrom-Json |
 
 历史卡片同号汇总 Pilot 的轮次用量与原生指标，保留原请求耗时并独立显示已测原生耗时之和。缺失角色或指标时标为部分计量，悬停可看已记录、部分与未记录的原生阶段。
 
+同一返修轮内，开发和独测还写入 `native_revision`。原候选为 0，每次补测递增。独测另有 `native_attempt`，初测为 0，技术续测为 1。序号由[原生宿主](../workflow/pilot_native_run.py)核实，不记录角色调用号和授权凭据。新版归属字段必须齐全，补测序号和轮号遵循相同的整数范围。通用日志入口和[事件接口](../monitor/backend/monitor_events.py)共用 `checked_pilot_native_metrics`，非法归属丢弃用量并标记缺测。见[日志与接口回归](../../tests/test_monitor_meter.py)。
+
 ## 开发流程统计
 
 仅 `request.started` 接受 `build_id`。写入和读取时均只允许 16 位小写十六进制字符，来源见[开发入口](../workflow/README.md#请求追踪与交付)。[本地评测](../monitor/backend/README.md#质量评测接口)沿用现有链、角色、工具和轮次事件，旧请求缺少标识时保持未知。日志轮转不删除已汇总的本地统计。

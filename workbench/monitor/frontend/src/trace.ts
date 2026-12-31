@@ -1,4 +1,4 @@
-import { isCodexRepair, pilotProgress, type PilotProgress } from './pilot-progress.ts'
+import { coverageClaim, isCodexRepair, isContinuation, pilotProgress, type PilotProgress } from './pilot-progress.ts'
 
 export type LogEvent = {
   timestamp: string
@@ -35,6 +35,8 @@ export type LogEvent = {
   failed_tool_count?: number
   native_complete?: boolean
   native_round?: number
+  native_revision?: number
+  native_attempt?: number
 }
 
 const nativeEvents = {
@@ -48,9 +50,9 @@ export function nativeStage(event: string) {
 }
 
 type NativeStage = typeof nativeEvents[keyof typeof nativeEvents]
-type NativeSlot = `${number}:${NativeStage}`
+type NativeSlot = { stage: NativeStage; round: number; revision: number; attempt: number }
 type PilotMetrics = {
-  stages: { stage: NativeStage; round: number; row?: LogEvent }[]
+  stages: (NativeSlot & { row?: LogEvent })[]
   nativeElapsedMs?: number
   toolCount?: number
   partial: boolean
@@ -339,25 +341,69 @@ function buildSteps(trace: Trace, now: number) {
   }
 }
 
+const counters = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'elapsed_ms',
+  'tool_count', 'failed_tool_count'] as const
+const validCount = (value?: number): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+
+function combineMeasurements(rows: LogEvent[]): LogEvent | undefined {
+  const first = rows[0]
+  if (!first) return
+  // 旧版没有调用归属。冲突时无法分辨多次执行或同次改报，沿用整项未知。
+  if (rows.every(row => row.native_revision === undefined) && rows.some(row =>
+    first.native_complete !== row.native_complete || counters.some(key => first[key] !== row[key]))) return
+  const result = { ...first, native_complete: rows.every(row => row.native_complete === true) }
+  for (const key of counters) {
+    const values = new Set(rows.map(row => row[key]).filter(validCount))
+    if (values.size === 1) result[key] = [...values][0]
+    else delete result[key]
+    if (values.size !== 1 || rows.some(row => !validCount(row[key]))) result.native_complete = false
+  }
+  if (result.cached_input_tokens != null && (result.input_tokens == null ||
+    result.cached_input_tokens > result.input_tokens)) {
+    delete result.cached_input_tokens
+    result.native_complete = false
+  }
+  if (result.failed_tool_count != null && (result.tool_count == null ||
+    result.failed_tool_count > result.tool_count)) {
+    delete result.failed_tool_count
+    result.native_complete = false
+  }
+  return result
+}
+
 function addPilotMetrics(trace: Trace) {
-  const expected = new Map<NativeSlot, { stage: NativeStage; round: number }>()
-  const measurements = new Map<NativeSlot, LogEvent | undefined>()
+  const expected = new Map<string, NativeSlot & { rows: LogEvent[] }>()
+  const explicit: LogEvent[] = []
   const accepted = trace.pilot?.events ?? []
   let nextAccepted = 0
   const hasCodexStage = trace.pilot?.stages.some(item => item.key === 'codex')
   let round = 0
+  let revision = 0
+  let attempt = 0
   let uncertainClaim = false
   let invalidMeasurement = false
-  const fields = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'elapsed_ms',
-    'tool_count', 'failed_tool_count', 'native_complete'] as const
-  const expect = (stage: NativeStage) => expected.set(`${round}:${stage}`, { stage, round })
+  function expect(stage: NativeStage, number = round, version = revision, test = 0) {
+    const id = `${number}:${version}:${stage}:${test}`
+    const slot = expected.get(id) ?? { stage, round: number, revision: version, attempt: test, rows: [] }
+    expected.set(id, slot)
+    return slot
+  }
   for (const row of trace.events) {
     // 投影按原顺序保留有效事件。重复出现同一对象时，只消费实际接受的次数。
     const observed = accepted[nextAccepted] === row
     if (observed) nextAccepted++
+    if (row.event === coverageClaim && observed) {
+      revision++
+      attempt = 0
+      expect('developer')
+      continue
+    }
+    if (observed && isContinuation(row.event)) attempt = 1
     if (isCodexRepair(row.event) && observed) {
       // Codex 返修只切换轮次，不产生原生开发计量。
       round++
+      revision = attempt = 0
       uncertainClaim = false
       continue
     }
@@ -367,6 +413,7 @@ function addPilotMetrics(trace: Trace) {
       const claimedRound = Number(claim[1])
       if (claimedRound === round + 1 && observed) {
         round = claimedRound
+        revision = attempt = 0
         uncertainClaim = false
         expect('developer')
       } else if (claimedRound > round) {
@@ -377,26 +424,58 @@ function addPilotMetrics(trace: Trace) {
     }
     if ((!round && !uncertainClaim) || observed) {
       if (!round && (row.event === 'pilot.plan.dispatched' || row.event.startsWith('pilot.manager.')))
-        expect('manager')
+        expect('manager', 0, 0)
       if (!hasCodexStage && row.event.startsWith('pilot.developer.')) expect('developer')
-      if (row.event.startsWith('pilot.tester.')) expect('tester')
+      if (row.event.startsWith('pilot.tester.')) expect('tester', round, revision, attempt)
     }
     const stage = nativeStage(row.event)
     if (!stage) continue
-    const measuredRound = row.native_round === undefined ? 0 : row.native_round
-    const slot: NativeSlot = `${round}:${stage}`
-    if (!Number.isSafeInteger(measuredRound) || uncertainClaim || measuredRound !== round ||
-        (round && (stage === 'manager' || !expected.has(slot)))) {
+    if (hasCodexStage && stage === 'developer') {
       invalidMeasurement = true
       continue
     }
-    expect(stage)
-    const prior = measurements.get(slot)
-    if (!measurements.has(slot)) measurements.set(slot, row)
-    else if (prior && fields.some(field => prior[field] !== row[field])) measurements.set(slot, undefined)
+    if (row.native_revision !== undefined || row.native_attempt !== undefined) {
+      explicit.push(row)
+      continue
+    }
+    const measuredRound = row.native_round === undefined ? 0 : row.native_round
+    // 经理只在首轮调用，宿主仅绑定轮号，迟到或重播不受当前返修位置影响。
+    const matchesStage = stage === 'manager' ? measuredRound === 0 :
+      !uncertainClaim && measuredRound === round && (!round || expected.has(`${round}:0:${stage}:0`))
+    if (!validCount(measuredRound) || !matchesStage || !counters.some(key => validCount(row[key]))) {
+      invalidMeasurement = true
+      continue
+    }
+    expect(stage, measuredRound, 0).rows.push(row)
+  }
+  // 新指标可乱序到达，归属来自宿主绑定。只有已接受的认领可以开启返修轮。
+  // 缺项占位不能成为下一条指标的阶段凭据。
+  const confirmed = new Set(expected.keys())
+  for (const row of explicit) {
+    const stage = nativeStage(row.event)!
+    const { native_round: number, native_revision: version, native_attempt: test } = row
+    if (!validCount(number) || number > round || !validCount(version) || stage === 'manager' ||
+      (stage === 'tester' ? test !== 0 && test !== 1 : test !== undefined) ||
+      (number && !confirmed.has(`${number}:0:${stage}:0`))) {
+      invalidMeasurement = true
+      continue
+    }
+    expect(stage, number, version, test).rows.push(row)
+    if (test) expect('tester', number, version)
+    if (version) {
+      // 补测前已完成上一候选的独测。只标记相邻缺口，不能按外部序号创建任意多项。
+      if (!hasCodexStage) {
+        expect('developer', number, version)
+        expect('developer', number, version - 1)
+      }
+      expect('tester', number, version - 1)
+    }
   }
   if (!trace.pilot && !expected.size && !invalidMeasurement) return
-  const stages = [...expected].map(([slot, reference]) => ({ ...reference, row: measurements.get(slot) }))
+  const order = { manager: 0, developer: 1, tester: 2 }
+  const stages = [...expected.values()].sort((a, b) => a.round - b.round || a.revision - b.revision ||
+    order[a.stage] - order[b.stage] || a.attempt - b.attempt)
+    .map(({ rows, ...slot }) => ({ ...slot, row: combineMeasurements(rows) }))
   const hasRequestStart = trace.events.some(row => row.event === 'request.started')
   const hasUnmeasuredDirectRun = trace.events.some(row => row.event.startsWith('pilot.codex.'))
   // Pilot 自身禁用执行工具。只有受监测的原生阶段全部齐全、且无旧直连分支时，

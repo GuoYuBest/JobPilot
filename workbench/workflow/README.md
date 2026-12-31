@@ -418,6 +418,10 @@ Python 宿主可用 [`run_pilot_quality_loop`](pilot_quality.py) 提供相同的
 
 入口复用 Codex CLI 环境、`EventLines` 有界 JSONL、`TurnMeter` 累计去重和 `ToolReading` 固定工具分类。校验角色时仅从同一临时进程读取当前子线程元数据。未使用聊天存档或轮次历史。LangChain 回调看不到原生子线程的身份、工具和实际用量通知。日志只保留[白名单计量](../logger/README.md)，独测信箱中的实际检查只用于既有验收证据。
 
+宿主完成原认领校验后，在同一只读快照内按开发调用查[补测归档](pilot_coverage.py)。每回溯一次同号的 `revision_call` 到 `source_call`，补测序号增加一。来源须能与原独测、首次交接或已认领返修对应。独测按开发调用定位，直连沿用已送验候选的接回次数。核对[同候选续测记录](pilot_tester.py)后区分初测和唯一一次技术续测。断链、循环、异号及缺少依据的记录保留缺测，不按首轮统计。
+
+同轮补测认领后记录 `pilot.coverage.claimed`，不增加返修轮次。序号仅用于计量，不能据此启动、签收或接回。见[隔离任务回归](../../tests/test_pilot_native_meter.py)。
+
 ### 原生独测检查会话
 
 下例仅用于原生开发候选，假设原 `handoff.matrix` 中全部场景均已明确指向 `python`，且宿主已核对下方测试目标覆盖这些场景。直连候选须通过验收图，不能手工认领。原聊天的可信宿主从 [pilot_test_checks.py](pilot_test_checks.py) 导入 `PilotApprovedCheck` 和 `open_pilot_test_checks`。在一个持续运行的宿主进程内认领、准备、启动、等待和结束会话。调用顺序如下。

@@ -70,7 +70,12 @@ PILOT_NATIVE_COUNTERS = frozenset(
         "failed_tool_count",
     }
 )
-PILOT_NATIVE_FIELDS = PILOT_NATIVE_COUNTERS | {"native_complete", "native_round"}
+PILOT_NATIVE_FIELDS = PILOT_NATIVE_COUNTERS | {
+    "native_complete",
+    "native_round",
+    "native_revision",
+    "native_attempt",
+}
 PILOT_ROLE_SETTINGS_EVENT = "pilot.role.settings"
 PILOT_ROLE_SETTINGS_MESSAGE = "已记录角色运行配置"
 PILOT_SETTINGS_ROLES = {
@@ -118,6 +123,7 @@ PILOT_STAGE_MESSAGES: dict[LiteralString, LiteralString] = {
     "pilot.codex.failed": "原聊天的 Codex 开发失败",
     "pilot.codex.interrupted": "原聊天的 Codex 开发中断",
     "pilot.developer.claimed": "开发 Agent 已认领，启动待核实",
+    "pilot.coverage.claimed": "开发 Agent 已认领同轮补测，启动待核实",
     "pilot.developer.started": "开发 Agent 已接手开发",
     "pilot.developer.ready": "开发 Agent 已回传，等待独立验收",
     "pilot.developer.completed": "开发 Agent 交付已验收",
@@ -608,14 +614,28 @@ def _write_standalone_event(
         _request.reset(token)
 
 
-def checked_pilot_native_metrics(fields: dict[str, object]) -> dict[str, int | bool]:
+def checked_pilot_native_metrics(fields: dict[str, object], *, event: str) -> dict[str, int | bool]:
     """只保留固定的计量字段。相互依赖的数字必须同时通过校验。"""
     data: dict[str, int | bool] = {}
     round_number = fields.get("native_round")
-    if round_number is not None and (
+    if "native_round" in fields and (
         type(round_number) is not int or not 0 <= round_number < 2**53
     ):
         return {"native_complete": False}
+    revision, attempt = fields.get("native_revision"), fields.get("native_attempt")
+    if "native_revision" in fields or "native_attempt" in fields:
+        if (
+            type(round_number) is not int
+            or type(revision) is not int
+            or not 0 <= revision < 2**53
+            or event == PILOT_NATIVE_EVENTS["manager"][0]
+            or (event == PILOT_NATIVE_EVENTS["developer"][0] and "native_attempt" in fields)
+            or (
+                event == PILOT_NATIVE_EVENTS["tester"][0]
+                and (type(attempt) is not int or attempt not in (0, 1))
+            )
+        ):
+            return {"native_complete": False}
     for name in PILOT_NATIVE_COUNTERS:
         value = fields.get(name)
         if type(value) is int and 0 <= value < 2**53:
@@ -635,6 +655,10 @@ def checked_pilot_native_metrics(fields: dict[str, object]) -> dict[str, int | b
     )
     if type(round_number) is int:
         data["native_round"] = round_number
+    if type(revision) is int:
+        data["native_revision"] = revision
+    if type(attempt) is int:
+        data["native_attempt"] = attempt
     return data
 
 
@@ -645,7 +669,7 @@ def log_pilot_native_metrics(
         raise ValueError("原生计量需使用本轮规划编号")
     event, message = PILOT_NATIVE_EVENTS[stage]
     _write_standalone_event(
-        task_id, event, message, logging.INFO, **checked_pilot_native_metrics(metrics)
+        task_id, event, message, logging.INFO, **checked_pilot_native_metrics(metrics, event=event)
     )
 
 
@@ -697,7 +721,7 @@ def log_event(
             return
         message = PILOT_NATIVE_MESSAGES[event]
         exc_info = False
-        fields = dict(checked_pilot_native_metrics(dict(fields)))
+        fields = dict(checked_pilot_native_metrics(dict(fields), event=event))
     elif event == PILOT_ROLE_SETTINGS_EVENT:
         if not PILOT_REQUEST_ID.fullmatch(get_request_id()):
             return

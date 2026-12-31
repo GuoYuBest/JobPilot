@@ -270,6 +270,8 @@ export function logMessage(e: LogEvent, trace?: Trace, owner?: Step) {
 export function logFacts(e: LogEvent) {
   return [
     e.native_round && nativeStage(e.event) && `第 ${e.native_round} 轮返修`,
+    e.native_revision && nativeStage(e.event) && `补测 ${e.native_revision}`,
+    e.native_attempt === 1 && '技术续测',
     e.native_complete != null && (e.native_complete ? '计量已记' : '部分计量'),
     e.authorized != null && (e.authorized ? '已授权执行' : '未授权执行'),
     modelName(e) && (e.model_source === 'configured' ? '配置 ' : '模型 ') + e.model,

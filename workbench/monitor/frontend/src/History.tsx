@@ -151,8 +151,9 @@ export function History({ traces, taskIds, taskStates, count, truncated, current
           const stateLabel = known?.label ?? (trace.pilot || trace.status === 'waiting_confirmation' ||
             trace.status === 'cancel_requested' ? resultTitle(trace) : undefined)
           const metrics = trace.pilotMetrics
-          const nativeDetails = metrics && metrics.stages.map(({ stage, round, row }) =>
-            (round ? `第 ${round} 轮返修 · ` : '') + nativeStageName(stage) + ' · ' +
+          const nativeDetails = metrics && metrics.stages.map(({ stage, round, revision, attempt, row }) =>
+            (round ? `第 ${round} 轮返修 · ` : '') + (revision ? `补测 ${revision} · ` : '') +
+            nativeStageName(stage) + (attempt ? '续测 · ' : ' · ') +
             (row?.native_complete ? '已记' : row ? '部分' : '未记录') +
             (row ? ` · ${duration(row.elapsed_ms)} · ${formatCount(row.input_tokens === undefined ||
               row.output_tokens === undefined ? undefined : row.input_tokens + row.output_tokens)} Token` +

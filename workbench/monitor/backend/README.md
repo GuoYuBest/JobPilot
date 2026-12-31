@@ -339,6 +339,8 @@ LangChain 的 `BaseLoader`、`BaseDocumentTransformer` 和文本切分器面向�
 
 ## 事件接口
 
+原生计量沿用[开发日志白名单](../../logger/README.md)。开发与独测通过 `native_round`、`native_revision` 区分返修和同轮补测。独测再由 `native_attempt` 区分初测与续测。旧记录不回填序号。新序号须符合角色、范围并成组提供。非法归属按现有契约判缺或跳过无效行，缺工具次数不补零。额外字段不透传。快照和增量复用同一个 `MonitorEvent` 校验，见[事件回归](../../../tests/test_monitor_meter.py)。
+
 - `GET /api/events` 返回 JSON 快照。事件按日志写入顺序从旧到新排列。
 - `GET /api/stream` 使用 [FastAPI 的 SSE 支持](https://fastapi.tiangolo.com/tutorial/server-sent-events/)发送事件、维持心跳并在断开时取消任务。每次连接和重连先发 `snapshot`，随后每秒检查增量。遇到 `snapshot` 替换整个窗口，遇到 `append` 追加并保留最近 4000 条。轮转、截断、归档变化、遗漏多个版本或需要校正丢弃行数时重新发送快照。
 
