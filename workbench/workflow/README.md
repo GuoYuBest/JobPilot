@@ -39,6 +39,20 @@ review.verify_current(current_basis, decision, proposal=current_proposal, eviden
 - 送验前宿主逐项审查完整候选差异及配置，核对调用、写入与真实副作用，调用 `review.verify_candidate(current_basis, decision, proposal=current_proposal, evidence=current_facts, reviewed_tree=tree, actual_effects=effects)`。未知传 `None`，确认无副作用才传 `()`。复用 `_checked_paths` 和 [`_snapshot_candidate`](pilot_tester.py) 核对基线、路径及同一棵树。后者可写 Git 对象和临时索引，不改工作文件或用户暂存区。差异无法核实或超出方案就停止送验。候选换树仍需独测与只读审查。
 - 试点只提供进程内对照。材料变更或会话结束后不能从历史文本恢复通过状态。没有自动语义判定、持久化或新的调度入口。LangChain 用于经理消息，版本比对与 Git 校验沿用宿主确定性接口。
 
+## 审查分级与交付核对
+
+[验收流程](pilot_workflow.py) 的 `_run_review` 在独测通过后向初审和续审下发同一组固定要求。核对验收编号、反例、实际观察值、同类消费者和[测试辨别力](../agents/README.md#独立测试有效性)，合并同源问题。固定指令沿用已有原生调用，无新增模板变量、模型或工具。LangChain `PromptTemplate.from_template` 可格式化提示，不能证明意见成立。
+
+- 违反承诺、必要保护或验收且可以定位的缺陷仍报 `defects`，说明位置、触发条件和影响。即使挂着建议标签也保留正式缺陷。反证由审查者另核，维持原返修及重验要求。
+- 仅当限制事先在范围外、能安全识别、可说明替代验证方式且证明不影响本轮要求时，宿主才可后置。纯顺序等建议另记潜在收益，不触发强制返修。
+- 缺关键证据不得放行。按实际原因使用现有 `blocked` 及证据不足等原因，不伪造工具故障。只有完整核实且无阻塞才可 `passed`。沿用原回执格式和逐项覆盖检查，程序不能替代审查者判断意见的事实依据。
+
+提交前原宿主可显式调用 [verify_delivery](delivery_check.py)，传原开发 `run`、`direct=True`（直连）或 `False`（原生）、本轮完整批准 `checks` 及 `developer`、`tester`、`reviewer` 三份 `DeliveryExecution`。每份使用原任务号、对应调用号、候选树、全部实际执行者的稳定 UUID 集合，以及同一可信事件序列中的启动和结束次序。身份、来源、执行顺序与记录完整性须由宿主独立核实，不能用角色名、调用号或临时生成的编号代替。缺资料就保留未验证。
+
+该核对拒绝参与者重叠或顺序不明。复用 `verify_pilot_check_plan`、`verify_review_before_delivery`、`acceptance_evidence(delivery=True)`、`check_coverage` 和 `_verify_tested_tree`，核对原宿主、路径、开发与独测调用、审查引用、原清单和预算、逐项证据及当前树。缺少逐项映射的旧记录也不能据此通过。成功返回 `None`，缺项或不符抛出异常。仅补原回执不能表达的独立执行材料核对，Pydantic 校验输入，LangChain 的输出解析无法核实身份和仓库状态。此入口不自动运行、不签收、不授予交付权限。相关变动后须对新树重新完整独测、再审，原交付流程继续核对提交树和登记。
+
+[续测对照](../../tests/acceptance.md#独测有效性与审查分级)分别检查正式结果、进度、回读、验收和展示数据。`pilot_quality_bridge._test_evidence` 将已签受阻中保留的失败与未签收进度分列。监测台沿用既有展示，本轮只验证相关数据，不据此声称浏览器已联测。历史归属和预算只在隔离样例对照目标口径，不更新历史库或生成生产统计。
+
 ## Codex 直连研发图
 
 原桌面宿主调用 [run_pilot_lifecycle](pilot_lifecycle.py)，全程使用首次生成的 `task_id` 和 `submission_id`。省略 `event` 在同一数据库快照只查原候选与当前阶段，不读取工作区建树。验收执行前仍核对实际文件。执行事件必须由宿主核实本轮授权并传入 `authorized=True`。从宿主收到的新材料只能用于核验，图不自行授权、改文件或创建提交。

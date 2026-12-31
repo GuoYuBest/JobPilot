@@ -10,6 +10,8 @@
 
 [技术评审试点](acceptance.md#技术评审试点)由 [经理契约](test_technical_review.py)、[宿主核对](test_proposal_review.py)和[影响证据](test_review_impact.py)覆盖。与原有独测签收、两条开工入口和候选交付回归一起核对。经理回复用虚构数据，动态分派只执行测试自带样例。
 
+[独测有效性与审查分级](acceptance.md#独测有效性与审查分级)用[观察对照](test_check_effectiveness.py)、[逐点注错](test_controlled_errors.py)、[续测签收](test_recovery_evidence.py)、[历史口径](test_history_evidence.py)、[审查意见](test_review_grades.py)和[交付核对](test_delivery_check.py)分组验证。使用临时 Git、SQLite 和虚构角色回执，重跑时按原批准清单保留前两阶段与交付流程回归。
+
 ## 测试临时目录
 
 Windows 工作台子角色（`JOBPILOT_CODEX_CHILD=1`）仅在项目内测试。优先 `output/temp/`，拒写时用 `output/tests/`。随机创建并移除空目录探测权限，避免将拒写当作重名反复尝试。用 `pytest.MonkeyPatch` 让本次 pytest 随机目录内的新目录继承父权限，避免 Python 仅属主权限阻止受限进程读写自建数据。退出还原，不改既有文件、角色权限或用户配置。用 `-p no:cacheprovider` 避免缓存写入。

@@ -41,6 +41,23 @@
 
 [消息与回执](technical_review.py)复用 LangChain `PromptTemplate` 和项目的 `render_role_schema`、`parse_role_output`。先用 `parse_unique_json` 拒绝重名字段和截断输入。试点单条消息最多 32768 字符，回执最多 16384 字符，最多 32 个条件。超限须收窄材料并保留关键证据，不能截断或假定未见部分已通过。
 
+## 独立测试有效性
+
+在看到候选运行结果前，由独立测试者按验收编号固定触发输入、合法样例、一个能推翻承诺的受控错误、预期值和具体观察点。宿主对照真实入口、适用保护与[验收示例](../../tests/acceptance.md#独测有效性与审查分级)列出验证方法。只有文档、无法定位消费者或取不到原件时写明待查项。开发者可据此补回归。正式验收仍由不同执行者依次独测、只读审查。
+
+在隔离库和模拟渠道运行两组相同输入，一次只替换一个行为，保留两次观察、候选前后差异、动作与拦截次数。不得改正式候选制造错误，不向真实库或外部服务发起尝试。检查每项批准目标、顺序、预算和场景，禁止根据结果改预期或减少检查。
+
+宿主可显式使用 [BusinessAssertion](check_effectiveness.py) 逐点比较。例如批准甲乙，仅甲失败时，先建 `BusinessAssertion(point="reopened", expected="blocked", fault="failed")`。用同一回读入口实测正确实现和只按返回数量判断的错误实现，分别传 `Reading(point="reopened", value=实际状态)` 给 `compare(control, variant)`。计数使用整数，布尔值不能代替次数。
+
+| 观察 | 结论和处理 |
+|---|---|
+| 合法通过，仅错误样例在指定位置给出预定偏差 | `detected`，只证明能识别这一处错误 |
+| 两组均通过 | `missed`，补查真实结果或动作次数 |
+| 合法样例也被拒绝 | `false_rejection`，先核对样例及断言，保留合法倒序等对照 |
+| 环境失败、超时、缺证、错位置、类型不符或错误样例出现其他偏差 | `unverified`，保留原因，不能计作检出或通过 |
+
+没有回执传 `None`，准备或执行失败用 `Unavailable(point=实际位置, reason=脱敏原因)`。保留返回的 `Comparison` 中的原断言、双方实值或缺口及判断原因。宿主负责核实样例合法性、隔离、来源和同版关系。接口只比较观察，不运行命令、不验证身份、不写正式记录。错误格式直接拒绝。复用 Pydantic 严格校验与冻结字段。LangChain 的 `RunnableLambda.invoke` 能调用函数，`PydanticOutputParser.parse` 能解析输出，均不能判定现场业务观察是否命中了冻结反例。本处无模型调用，仅补同一断言的比较。
+
 ## 开工前独立设计
 
 新登记任务在经理复核通过后、任何开发交接或写入之前，由原桌面宿主按[开工验收矩阵](../workflow/README.md#开工验收矩阵)调用一次 [design_pilot_scenarios](../workflow/pilot_design.py)。它使用原生 `pilot_tester` 的冻结档位，独立的 `design` 阶段仅接收原规划摘要、逐项条件和编号。临时只读角色禁用 Shell，不能读取开发答案、运行测试、调用工具或修改检查清单。角色提出的[场景](pilot_scenarios.py)不授予权限。
