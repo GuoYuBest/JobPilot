@@ -24,6 +24,7 @@ from test_pilot_workflow import _SCOPE, _call
 
 from workbench.agents.pilot_scenarios import PilotScenarioDesign, PilotScenarioMatrix
 from workbench.workflow import entry
+from workbench.workflow.intent.task_state import WorkspaceBusyError
 from workbench.workflow.pilot_acceptance import (
     AcceptanceCoverageError,
     acceptance_evidence,
@@ -33,7 +34,8 @@ from workbench.workflow.pilot_lifecycle import Development, Submit, Verify
 from workbench.workflow.pilot_quality_bridge import WorkflowChecks
 from workbench.workflow.pilot_scenarios import scenario_rows
 from workbench.workflow.pilot_submissions import requires_scenarios
-from workbench.workflow.task_store import TaskConflictError, lock_task_store
+from workbench.workflow.task_store import TaskConflictError, lock_task_store, table_exists
+from workbench.workflow.workspace_write import workspace_scope, workspace_write
 
 
 def test_matrix_limits_and_selection() -> None:
@@ -78,6 +80,19 @@ def test_matrix_limits_and_selection() -> None:
         )
 
 
+def _start_development(approved: Development, *, native: bool, authorized: bool) -> None:
+    if native:
+        run = dev._claim(
+            approved.decision,
+            manager_report=approved.manager_report,
+            handoff=approved.handoff,
+            authorized=authorized,
+        )
+        assert entry.find_pilot_developer_run(task_id=_TASK) == run
+    else:
+        assert _advance(event=approved, authorized=authorized).phase == "developing"
+
+
 @pytest.mark.parametrize("native", [True, False])
 def test_matrix_required_before_each_route(approved: Development, native: bool) -> None:
     matrix = approved.handoff.matrix
@@ -85,10 +100,7 @@ def test_matrix_required_before_each_route(approved: Development, native: bool) 
 
     def launch(value: PilotScenarioMatrix | None) -> None:
         handoff = approved.handoff.model_copy(update={"matrix": value})
-        if native:
-            dev._claim(approved.decision, manager_report=approved.manager_report, handoff=handoff)
-        else:
-            _advance(event=replace(approved, handoff=handoff))
+        _start_development(replace(approved, handoff=handoff), native=native, authorized=True)
 
     with lock_task_store() as db:
         assert requires_scenarios(db, _TASK) and not requires_scenarios(db, dev._TASK_ID)
@@ -138,6 +150,49 @@ def test_matrix_required_before_each_route(approved: Development, native: bool) 
     with lock_task_store() as db:
         assert [row.origin for row in scenario_rows(db, _TASK)] == ["H1", "H2", "T1"]
         assert _CASES[-1].when not in "\n".join(db.iterdump())
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_approved_matrix_still_requires_authorization_and_free_workspace(
+    approved: Development, developer_project: Path, native: bool
+) -> None:
+    def assert_writer(owner: str | None) -> None:
+        with lock_task_store() as db:
+            if not table_exists(db, "workspace_writers"):
+                assert owner is None
+                return
+            writer = db.execute(
+                "SELECT request_id FROM workspace_writers WHERE scope=?",
+                (workspace_scope(developer_project),),
+            ).fetchone()
+            assert writer == ((owner,) if owner else None)
+
+    def assert_not_started() -> None:
+        assert _query().phase == "approved"
+        assert entry.find_pilot_developer_run(task_id=_TASK) is None
+        assert (developer_project / dev._PATH).read_text("utf-8") == "before"
+        with lock_task_store() as db, pytest.raises(TaskConflictError, match="无法核实原开工场景"):
+            scenario_rows(db, _TASK)
+
+    # 同一份已复核的经理回执和已签收的场景设计不能代替宿主本轮授权。
+    with pytest.raises(ValueError if native else PermissionError, match="授权"):
+        _start_development(approved, native=native, authorized=False)
+    assert_not_started()
+    assert_writer(None)
+
+    with workspace_write(developer_project, dev._TASK_ID):
+        with pytest.raises(WorkspaceBusyError):
+            _start_development(approved, native=native, authorized=True)
+        assert_not_started()
+        assert_writer(dev._TASK_ID)
+    log = (developer_project.parent / "llm.jsonl").read_text("utf-8")
+    for event in ("pilot.codex.started", "pilot.developer.claimed", "pilot.developer.started"):
+        assert event not in log
+
+    _start_development(approved, native=native, authorized=True)
+    assert_writer(_TASK if native else None)
+    with lock_task_store() as db:
+        assert [row.origin for row in scenario_rows(db, _TASK)] == ["H1", "H2", "T1"]
 
 
 def test_native_single_item_cannot_implicitly_pass(

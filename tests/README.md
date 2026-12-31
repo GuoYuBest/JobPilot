@@ -2,6 +2,8 @@
 
 [工作台分派、评测、错误案例与候选联测](workbench-cases.md)
 
+[送验前自主纠错](acceptance.md#送验前自主纠错)用[决策对照](test_development_check.py)核对两条开发指令、隔离反例、暂停和正式结果边界。用[矩阵与开工](test_pilot_scenarios.py)、[直连研发图](test_pilot_lifecycle.py)及[验收流程](test_pilot_workflow.py)检查实际门禁和同树交付。建议本身不代表已执行。
+
 [工具](../workbench/workflow/README.md#固定组合与复用边界)离线回归用 `uv run --locked pytest tests -k tool`。
 
 监测台前端工具离线回归用 `uv run --locked pytest tests/test_frontend_check.py tests/test_frontend_tests.py tests/test_frontend_build.py tests/test_execution_evidence.py`。覆盖角色权限、分步中断、输入变化、JUnit 计数、严格类型、构建摘要与签收。真实沙箱另与[桌面构建](../workbench/monitor/frontend/README.md#受限环境验证)比较测试计数和产物摘要。
