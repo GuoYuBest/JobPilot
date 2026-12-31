@@ -6,6 +6,28 @@
 
 [工作台目录](../README.md) · [代码定位](code_search.py)和 [AST 索引](code_index.py)
 
+## S2 只读影响核对
+
+[ImpactIndex](impact.py) 只接收宿主核准的内存 Python 快照。版本摘要覆盖全部相对路径和原文。
+`leads(target, limit)` 用 [SourceIndex.related](index.py) 返回限定名和静态关系类型。
+结果受索引能力和数量上限约束，空结果也要核对必查路径。它不读取文件、导入被分析模块或运行源码。
+
+宿主用 `Site` 固定使用方、从 1 开始的调用行、目标和分支。限定名写作 `file.py:outer.inner`。
+同一作用域一行有多个调用时，须补 `column`，即调用表达式从 0 开始的 UTF-8 字节列号，
+与 Python AST 的 `col_offset` 一致。观察与待查位置须完全一致。名称不能区分别名调用，
+链式调用若连起始行列也相同，仍返回 `unknown`。
+宿主独立核对同版原件后提供 `Observation`，包括所见实际目标和可回查的引用。分支未核实或观察冲突时将
+`actual` 留为 `None`。经理意见、开发提案和静态线索均不能充当观察。程序不能验证人工引用的真实性。
+
+`assess` 只确认或排除该次分派。版本或位置不符、定义缺失或重复、调用行无法区分、没有实证时返回
+`unknown` 和补证要求。既有索引没有函数内定义和完整的词法作用域，LangChain 的
+`BaseRetriever.invoke` 返回文档，`PythonCodeTextSplitter` 依分隔符切分，两者都无法验证调用归属。
+对涉及的快照以标准库 AST 补查显式调用。仅看语法上的包含关系会漏掉在外层求值的默认参数和生成器首个迭代源。
+用 `compile` 在内存中生成代码对象，不运行源码。按限定名选定唯一的代码对象，用 `dis.get_instructions`
+把当前解释器的调用指令与 AST 的完整起止位置对照。作用域、行列范围或指令无法核对时降为待查。
+结论限于与当前 Python 编译语义相符的原件。编译位置不证明分支执行或动态绑定。宿主仍须核实返回值的使用、
+其他入口、持久化和副作用，另核写入权限。见[分派对照](../../tests/test_review_impact.py)。
+
 ## 真实请求的 A–F 采集
 
 仅在[本机采集会话](../capture/session.py)允许时记录。[检索模型](../models/query_features.py)复用 LangChain 消息、Ollama 的 AIMessage 用量、原有计量与严格校验。[采集接口](../capture/decisions.py)按序保留任务与候选原文、送模消息、实际文本答复以及校验通过的结果。LangChain 的模型和检索回调无法核实快照、缓存、角色选材或工具交付，因此采用情况由对应宿主记录。

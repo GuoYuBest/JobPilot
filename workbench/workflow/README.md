@@ -10,6 +10,35 @@
 
 范围明确且本轮已授权修改的新任务，按 [Pilot 项目经理流程](../agents/README.md#pilot-项目经理)先做需求分析、任务拆分和规划复核。用户选择工作台开发时，原聊天宿主按[开发 Agent 交接](../agents/README.md#开发-agent)启动开发角色并负责验收。用 `Pilot 规划 ` 发起规划时，只汇报结果。
 
+## 技术评审试点
+
+按[经理两步协议](../agents/README.md#技术方案评审)显式试用。原桌面宿主在同一任务的内存中顺序使用一个 [ProposalReview](proposal_review.py)。它不派发、不写任务库、不申请权限。现有研发图和原生流程不自动调用它。未选用时按原流程工作。
+
+**准备材料。** 宿主核对 `PilotDevelopmentHandoff`、当前基线、生效配置版本及[获准源码快照](../retrieval/impact.py)。把配置标识、`ImpactIndex.revision`、允许的实际副作用和 `Focus` 放入 `ReviewBasis`。不得传密钥或未脱敏资料。独立列出正常、恢复、持久化、回读、展示及路由，标明不存在的路径及依据。每个关键点记录位置、分支、必要性和对应验收。只读关联、提案路径和许可路径各自核实。不得用提案反推必查清单，首轮信息须去掉提案和答案。
+
+宿主为每条事实提供稳定、可定位的独立引用。同一文件覆盖多个条件时，分清原始记录及位置。跨轮只能原样沿用上一版仍有效的同项证据。已撤下的引用、其他项的证据、用户取舍和修订说明均不能移作本项事实。宿主必须核实是否只是给旧材料换了个名字。
+
+**交接示意。** 以下变量由可信宿主从原件取得。两次发送均由宿主在收到上一条有效结果后显式进行，不能让角色自报身份或核实结论。
+
+```python
+from workbench.workflow.proposal_review import ProposalReview
+
+review = ProposalReview(basis, index, author=author_id)
+first = review.initial_message()
+# 独立经理收到 first，宿主核实来源、独立性和内容后固定原件。
+conditions = review.freeze(raw_conditions, manager=manager_id, independent=verified)
+second = review.propose(proposal, basis=current_basis, evidence=facts)
+# 原经理收到 second，宿主核实本次原始回复。
+decision = review.record(raw_opinions, manager=manager_id, basis=current_basis)
+review.verify_current(current_basis, decision, proposal=current_proposal, evidence=current_facts)
+```
+
+- `Proposal` 按编号说明做法、验证方法、复用取舍、改动文件和副作用。`Evidence` 使用本次 `review.review_id`、必查编号和已核实的原件引用。实际调用还需同版、同位置、同分支的 `Observation`。找不到原件时不填证据。`global` 单独注明反查全部入口的依据。程序核对关联与已知缺项，引用真实性、语义、分支是否生效和证据充分性由宿主检查。任何关键未知都不能算作通过。
+- 查看 `decision.findings` 的全部问题。修订调用 `propose` 时带上 `parent=decision`，按原经理每条未决意见提供 `resolutions`，关联原会话、原版、编号及核实过的新引用。受阻需同项新证据，澄清需用户原答，修订需对应实质改动。宿主对比原件后才能提交，换措辞或替换引用名不算解决。确定性缺口会重新计算。`history` 保留各版提案、依据和意见。重复回执仅返回旧件，不能激活旧版。
+- `verify_current` 只核对技术意见。直连 `Development` 和原生认领前均须重新取得当前依据、提案和证据。各入口先核对材料变化，再校验决定身份。待回复或通过后发现提案变化、证据改变或撤回、同源原件冲突，停用本轮。单纯证据重排不影响内容。若失效，停止依赖旧意见，回到受影响条件。只有排版变化且确认语义相同时，记下依据再用同一结构化内容。继续执行仍须通过各自原有的矩阵、身份、权限、基线和占用检查。
+- 送验前宿主逐项审查完整候选差异及配置，核对调用、写入与真实副作用，调用 `review.verify_candidate(current_basis, decision, proposal=current_proposal, evidence=current_facts, reviewed_tree=tree, actual_effects=effects)`。未知传 `None`，确认无副作用才传 `()`。复用 `_checked_paths` 和 [`_snapshot_candidate`](pilot_tester.py) 核对基线、路径及同一棵树。后者可写 Git 对象和临时索引，不改工作文件或用户暂存区。差异无法核实或超出方案就停止送验。候选换树仍需独测与只读审查。
+- 试点只提供进程内对照。材料变更或会话结束后不能从历史文本恢复通过状态。没有自动语义判定、持久化或新的调度入口。LangChain 用于经理消息，版本比对与 Git 校验沿用宿主确定性接口。
+
 ## Codex 直连研发图
 
 原桌面宿主调用 [run_pilot_lifecycle](pilot_lifecycle.py)，全程使用首次生成的 `task_id` 和 `submission_id`。省略 `event` 在同一数据库快照只查原候选与当前阶段，不读取工作区建树。验收执行前仍核对实际文件。执行事件必须由宿主核实本轮授权并传入 `authorized=True`。从宿主收到的新材料只能用于核验，图不自行授权、改文件或创建提交。
