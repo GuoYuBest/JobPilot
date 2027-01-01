@@ -357,6 +357,17 @@ mixed | [{"criterion":"A1","path":"sample.py","summary":"第3行空输入仍写�
 
 宿主用 `find_pilot_review(task_id, call_id=原审查号)` 的 `block_detail.mixed` 核对各项。监测仅展示编号和固定类别。混合记录保留人工核对状态，禁止自动重试、技术续审、补证、接回补测、直接返修或交付。越权、错号或不完整的混合回执不能签收。回查先前续审时，逐项通过标记须匹配该次审查调用，不套用后轮结论。
 
+**原生混合初审的人工核准返修。** 仅原桌面宿主可在[独立入口](entry.py)把已核实的缺陷和全部缺测场景交给 Pilot 一并裁决。校验要求当前原生开发仍在待验收，原清单的独测已完整通过，同号最新初审仍是该候选的 `blocked`、`mixed`。每项失败须定位到受审变更，缺项只允许 `missing_test`。保留通过项，同一项可同时需要修复和补测。直连、续审、未绑定原场景的历史任务、缺其他证据或另有阻塞的记录仍由原宿主核实，不进入此入口。
+
+1. 原宿主核对原开发、测试和审查调用、候选树、执行者退出及本轮授权。用 `find_pilot_review` 取得原审查快照，用 `find_pilot_tester_run(task_id=...)` 取得独测快照。按原件 SHA-256 引用组装 [CoverageReview](pilot_supplement.py)，为每项缺测列出全部 `CoverageGap(criterion=..., scenario=..., action="change_test")`。每个验收编号和场景编号组合须唯一。多个场景即使指向同一文件也须逐项填写。程序按原矩阵解析获批的检查和测试文件，并核对原写入范围。不得借此调整检查、补授权或把测试文件当作缺陷代码。
+2. 原宿主对照原场景的输入、操作和预期，逐项核准要补入测试的具体断言。例如 `expected = {("A2", "H4"): "assert accept(9)", ("A2", "T2"): "assert not accept(10)"}`。确认无误后调用 `review_pilot_mixed_repair(test_run=test.run, review=review, coverage=coverage, expected_assertions=expected, originals_verified=True, authorized=True, execution_stopped=True)`。键须与缺口完全一致。同一文件已有或重复的断言在咨询 Pilot 前即拒绝，不占返修轮次。原宿主保留核准原文供开发交接。返修记录 `mixed` 按缺口顺序保存断言摘要及原矩阵、清单和预算的关联，不把断言源码写入数据库、日志或总控材料。旧记录不回填。原审查保持受阻。总控收到逐项定位和缺测目标，决定修复或停止。重复请求不再咨询，结果未知只核对原调用。
+3. 原宿主用 `read_pilot_state(run, recorded_only=True)` 和 `find_pilot_repair_history(task_id=...)` 核对状态。`reserved` 等待核实，`stopped` 保持停止，仅 `approved` 可按[同号返修](#同号独测返修)认领一次。与其他原生返修合计最多三轮。按原测试调用认领后，核对同号历史的 `repair_call_id` 和 `mixed.obligations()`。按[开发角色交接](../agents/README.md#开发-agent)核验启动，交给角色全部缺陷、缺测和 `investigation_required`，后者包含原失败开发调用号及 `mixed.defect_ids`。定位按验收顺序从 `D1` 编号，同文件不合并。
+4. 签收按归档原件核实逐项排查，比较原受审树与新候选。每个定位文件须有内容变更。对每个补测目标，原树中可识别的直接断言条件必须保留，同时补入每个缺测场景核准的断言。只改一方、遗漏条件、删掉测试文件或仅改权限均不签收。被拒时仍可在同一开发调用内修正。新候选按原完整清单和时限独测，重新只读审查并核对同树提交。
+
+核验时从 Git 树读取源码，不导入候选模块。Python 复用标准库 `ast` 比较测试函数或测试类方法直接书写的 `assert` 条件，遵守 pytest 选定节点。pytest 收集会导入测试，签收阶段只认可普通函数与无基类、无自定义构造器的普通测试类，不采信显式赋值的 `__test__`、`pytestmark` 或被重新赋值的测试。TypeScript 沿用[宿主源码索引](../retrieval/typescript.py)的隔离方式和已安装的 TypeScript Compiler API。现有索引不提供断言参数，这里用 `createSourceFile` 核对顶层 `test(name, callback)` 回调内的直接 `assert.ok`、相等、深比较和匹配断言。消息和排版不算新增。核准时选用可静态核实的直接断言，装饰器、间接调用和动态生成用例不能单独作为依据。工具不可用、旧归档缺断言或静态核对不符时均不放行。原矩阵只保存场景摘要，场景语义与断言是否相符由原宿主核准，实际收集范围与执行效果仍由独测和审查判断。
+
+[混合返修](pilot_mixed_repair.py)沿用 Pydantic 严格校验、SQLite 即时事务、Git 候选快照与原生签收，复用 LangChain 的 `invoke_role` 消息组装及原 Pilot 决策契约。模型不掌握任务归属、文件授权和 Git 树，只由工作流核对原件和实际变更。验收见[混合审查人工核准](../../tests/acceptance.md#混合审查人工核准)。
+
 原宿主在当前候选调用 [record_review_note(run, note, authorized=True)](pilot_supplement.py) 独立记账，用 `find_review_notes(run)` 回查。使用同一原件 SHA-256 `reference` 的相同记录不重复写入。两种记录均不改变审查结果、权限或派发次数。
 
 - 对 `missing_test`，测试者指出缺失场景，宿主核对后用 `CoverageReview` 逐项列出 `CoverageGap(criterion, scenario, action)` 对应的验收编号、原矩阵 H/T 编号及决定。决定可为 `change_test`、`change_plan`、`change_both` 或 `manual_check`。变更测试文件要按新候选重新完整独测。更换清单不能继承通过结论，须另核开工与检查授权。记录本身不能解锁原清单或启动返修。

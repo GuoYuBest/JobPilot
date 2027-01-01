@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, mode
 
 from backend.config import get_development_settings
 from workbench.agents.pilot_developer import PilotRunId
-from workbench.agents.pilot_scenarios import Criterion, Digest, Entry, PageLayer
+from workbench.agents.pilot_scenarios import Criterion, Digest, Entry, PageLayer, PilotAssertion
 from workbench.agents.pilot_tester import PilotCandidateTree, PilotCheckId
 from workbench.monitor.backend.json_body import parse_unique_json
 
@@ -46,6 +46,23 @@ class CoverageGap(_Record):
 class CoverageReview(_Record):
     reference: Digest
     gaps: tuple[CoverageGap, ...] = Field(min_length=1, max_length=32)
+
+
+def coverage_assertions(
+    db: sqlite3.Connection, task: str, gaps: tuple[CoverageGap, ...]
+) -> tuple[PilotAssertion, ...]:
+    """按原场景逐项取获批断言，同一文件保留多个场景。"""
+    cases = {(r.criterion, r.origin): r.check_id for r in scenario_rows(db, task)}
+    targets = {
+        (a.criterion, a.check_id): a for target in scenario_targets(db, task) for a in target.checks
+    }
+    assertions = []
+    for gap in gaps:
+        check = cases.get((gap.criterion, gap.scenario))
+        if not check or not (target := targets.get((gap.criterion, check))):
+            raise TaskConflictError("缺失场景未绑定获批的测试文件")
+        assertions.append(target)
+    return tuple(assertions)
 
 
 class DeferredSuggestion(_Record):

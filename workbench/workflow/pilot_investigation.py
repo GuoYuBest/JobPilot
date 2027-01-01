@@ -81,6 +81,8 @@ def native_investigation_requirements(
     db: sqlite3.Connection, task_id: str, call_id: str
 ) -> tuple[str, tuple[str, ...]] | None:
     """原生返修派发与签收共用已认领的原轮证据，旧任务沿用原约定。"""
+    from .pilot_repair import claimed_mixed_repair
+
     if not requires_scenarios(db, task_id):
         return None
     row = db.execute(
@@ -91,6 +93,8 @@ def native_investigation_requirements(
     if not row:
         raise TaskConflictError("缺少本轮返修的原失败记录")
     previous, tree, test, audit, results = row
+    if mixed := claimed_mixed_repair(db, task_id, call_id):
+        return previous, mixed[1].defect_ids
     if audit is not None:
         return previous, _audit_ids(db, task_id, previous, tree, test, audit)
     return previous, _failed_ids(_RESULTS.validate_json(results, strict=True))

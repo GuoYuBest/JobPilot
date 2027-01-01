@@ -645,9 +645,18 @@ def _mixed_detail(
     summary: str, criteria: tuple[str, ...], paths: tuple[str, ...]
 ) -> ReviewBlockDetail:
     items = _MIXED_ITEMS.validate_python(parse_unique_json(summary.removeprefix(_MIXED_PREFIX)))
-    if tuple(item.criterion for item in items) != criteria:
-        raise ValueError("混合审查须按原顺序覆盖全部验收项")
     detail = ReviewBlockDetail(category="mixed", mixed=items)
+    mixed_review_defect(detail, criteria, paths)
+    return detail
+
+
+def mixed_review_defect(
+    detail: ReviewBlockDetail, criteria: tuple[str, ...], paths: tuple[str, ...]
+) -> PilotAuditDefect:
+    """签收和人工核对共用定位校验，不能据此将受阻审查改判为缺陷。"""
+    items = detail.mixed
+    if detail.category != "mixed" or tuple(item.criterion for item in items) != criteria:
+        raise ValueError("混合审查须按原顺序覆盖全部验收项")
     # 同一缺陷可影响多项验收。只对送入缺陷校验的定位去重，保留各项原结论。
     first, *rest = dict.fromkeys(
         _AuditItem(path=item.path, summary=item.summary)
@@ -657,7 +666,7 @@ def _mixed_detail(
     defect = PilotAuditDefect(path=first.path, summary=first.summary, additional=tuple(rest))
     if not _is_valid_defect(defect, paths):
         raise ValueError("混合审查缺陷不完整或路径不在受审候选范围内")
-    return detail
+    return defect
 
 
 def _defect_from_report(report: _Report, paths: tuple[str, ...]) -> PilotAuditDefect | None:

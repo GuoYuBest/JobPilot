@@ -64,6 +64,7 @@ from .pilot_developer import (
     save_pilot_developer_review,
 )
 from .pilot_developer import verify_pilot_developer_launch as _verify_pilot_developer_launch
+from .pilot_mixed_repair import MixedVerification
 from .pilot_repair import (
     PilotRepairReview,
     find_pilot_repair_history,
@@ -71,7 +72,7 @@ from .pilot_repair import (
     reserve_pilot_repair,
 )
 from .pilot_repair import claim_pilot_repair as _claim_pilot_repair
-from .pilot_review import PilotReviewRun
+from .pilot_review import PilotReviewRun, PilotReviewSnapshot
 from .pilot_state import PilotState, read_pilot_state
 from .pilot_submissions import (
     PilotSubmission,
@@ -83,6 +84,7 @@ from .pilot_submissions import (
     reserve_pilot_submission,
     validate_submission_id,
 )
+from .pilot_supplement import CoverageReview
 from .pilot_tester import (
     PilotTesterRun,
     PilotTesterSnapshot,
@@ -131,6 +133,7 @@ __all__ = [
     "resume_development",
     "review_pilot_audit_defect",
     "review_pilot_manager",
+    "review_pilot_mixed_repair",
     "review_pilot_test_failure",
     "run_development",
     "run_pilot",
@@ -315,9 +318,50 @@ def review_pilot_audit_defect(
     return _decide_pilot_repair(review, snapshot)
 
 
+def review_pilot_mixed_repair(
+    *,
+    test_run: PilotTesterRun,
+    review: PilotReviewSnapshot,
+    coverage: CoverageReview,
+    expected_assertions: dict[tuple[str, str], str],
+    originals_verified: bool,
+    authorized: bool,
+    execution_stopped: bool,
+) -> PilotDecision:
+    """原宿主显式核对混合原件及全部缺测场景后，单独提交同号裁决。"""
+    snapshot = _validate_pilot_call("核对混合审查的缺陷及缺测场景")
+    if originals_verified is not True:
+        raise PermissionError("须由原宿主核实混合审查原件")
+    if (
+        not isinstance(review, PilotReviewSnapshot)
+        or review.state != "blocked"
+        or review.retry_of
+        or review.block_reason
+        or review.defect
+        or not review.block_detail
+        or review.block_detail.category != "mixed"
+        or not isinstance(coverage, CoverageReview)
+    ):
+        raise ValueError("须提供当前受阻的混合初审和逐项缺测核对")
+    verification = MixedVerification(
+        originals_verified=originals_verified, detail=review.block_detail, coverage=coverage
+    )
+    request = reserve_pilot_repair(
+        test_run,
+        authorized=authorized,
+        execution_stopped=execution_stopped,
+        audit_run=review.run,
+        verification=verification,
+        expected_assertions=expected_assertions,
+    )
+    return _decide_pilot_repair(request, snapshot)
+
+
 def _decide_pilot_repair(review: PilotRepairReview, snapshot: DevelopmentSnapshot) -> PilotDecision:
     task_id = review.test_run.task_id
     source = "只读审查" if review.audit_run else "独测失败"
+    if review.mixed:
+        source = "混合审查的全部缺陷和缺测场景（须同时修复与补测）"
     decision = _invoke_pilot(
         f"根据本轮{source}和宿主核实的缺陷判断是否返修。缺陷证据不足时停止。",
         task_id=task_id,
@@ -484,6 +528,8 @@ def _invoke_pilot(
                     }
                     if repair.audit_run is not None:
                         repair_material["audit_call_id"] = repair.audit_run.call_id
+                    if repair.mixed:
+                        repair_material.update(repair.mixed.obligations())
                     material["repair_review"] = repair_material
                 reply = invoke_role(
                     pilot,

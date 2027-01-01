@@ -17,7 +17,7 @@ from .pilot_investigation import (
     _failed_ids,
     _rows,
 )
-from .pilot_repair import _has_repair_column, _has_repairs
+from .pilot_repair import _has_repair_column, _has_repairs, claimed_mixed_repair
 from .pilot_review import PilotReviewSnapshot, _get_review
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
 from .pilot_test_checks import verify_result_budget
@@ -193,6 +193,9 @@ def _verify_test(db: sqlite3.Connection, task: str, record: _Round) -> tuple[str
         or any(i.outcome != "passed" for i in results)
     ):
         raise TaskConflictError("独测与审查来源不一致")
+    if record.review.state == "blocked" and not is_codex_candidate(db, task):
+        if mixed := claimed_mixed_repair(db, task, record.revision):
+            return mixed[1].defect_ids
     return _audit_ids(
         db, task, run.developer_call_id, run.candidate_tree, run.call_id, record.review.run.call_id
     )

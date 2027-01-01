@@ -13,7 +13,8 @@ from workbench.agents.pilot_tester import PilotTestResult
 from .intent.work_plan import MAX_REPAIR_ROUNDS
 from .pilot_codex import count_codex_repairs, is_codex_candidate
 from .pilot_developer import PilotDeveloperRun, _has_runs
-from .pilot_repair import _has_repairs
+from .pilot_mixed_repair import read_mixed_repair
+from .pilot_repair import _has_repair_column, _has_repairs, claimed_mixed_repair
 from .pilot_review import _RECOVERY_STEPS, PilotReviewSnapshot, _get_review
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
 from .pilot_tester import (
@@ -104,6 +105,9 @@ def validate_preflight(
     from .pilot_test_checks import _retry_budget_digest
 
     verify_coverage_candidate(db, run, tree, checks)
+    mixed = claimed_mixed_repair(db, run.task_id, run.call_id)
+    if mixed and mixed[1].budget_digest != _retry_budget_digest(checks).hex():
+        raise TaskConflictError("混合返修须按原完整检查清单和时限复验")
     if (
         not recording_block
         and is_codex_candidate(db, run.task_id)
@@ -225,7 +229,11 @@ def _next_step(
 
 
 def _repair_step(
-    db: sqlite3.Connection, test: PilotTesterSnapshot, direct: bool, round_number: int
+    db: sqlite3.Connection,
+    test: PilotTesterSnapshot,
+    direct: bool,
+    round_number: int,
+    mixed: PilotReviewSnapshot | None = None,
 ) -> tuple[str, str | None, int] | None:
     run = test.run
     if direct:
@@ -236,8 +244,11 @@ def _repair_step(
         ).fetchone():
             return "codex_returned", "submit_new_candidate", round_number + 1
     elif _has_repairs(db):
+        if mixed and not _has_repair_column(db, "mixed"):
+            return None
+        fields = ",audit_call_id,mixed" if mixed else ""
         row = db.execute(
-            "SELECT state,round_number FROM pilot_repair_runs WHERE task_id=? "
+            f"SELECT state,round_number{fields} FROM pilot_repair_runs WHERE task_id=? "
             "AND developer_call_id=? AND test_call_id=? AND candidate_tree=?",
             (run.task_id, run.developer_call_id, run.call_id, run.candidate_tree),
         ).fetchone()
@@ -246,6 +257,14 @@ def _repair_step(
                 case "reserved":
                     return "decision_pending", "verify_original_call", row[1]
                 case "approved":
+                    if mixed and (
+                        row[2] != mixed.run.call_id
+                        or not (saved := read_mixed_repair(row[3]))
+                        or not saved.has_pins
+                        or saved.verification.detail != mixed.block_detail
+                        or _get_review(db, run.task_id) != mixed
+                    ):
+                        return None
                     return "repair_approved", "claim_approved_repair", row[1]
                 case "stopped":
                     return "repair_stopped", None, row[1]
@@ -332,7 +351,19 @@ def _read_state(
 
         if pending_coverage(db, run.task_id, run.call_id):
             reason, recovery = "coverage_returned", "submit_new_candidate"
-    if phase == "repair" and test and (decision := _repair_step(db, test, direct, rounds)):
+    mixed = (
+        not direct
+        and phase == "review"
+        and review
+        and review.block_detail
+        and review.block_detail.category == "mixed"
+    )
+    if (
+        (phase == "repair" or mixed)
+        and test
+        and (decision := _repair_step(db, test, direct, rounds, review if mixed else None))
+    ):
+        phase = "repair"
         reason, recovery, rounds = decision
     budget = saved[0] if saved else None
     if phase == "preflight" and (checkpoint := _read_preflight(db, run)):

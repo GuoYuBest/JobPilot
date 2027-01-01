@@ -15,11 +15,10 @@ from workbench.monitor.backend.json_body import parse_unique_json
 from . import pilot_developer as developer
 from .pilot_codex import is_codex_candidate
 from .pilot_developer import PilotDeveloperRun
-from .pilot_repair import replace_native_candidate
+from .pilot_repair import claimed_mixed_repair, replace_native_candidate
 from .pilot_review import PilotReviewRun, _get_review, _verify_candidate, review_supplements
-from .pilot_scenarios import scenario_rows, scenario_targets
 from .pilot_submissions import get_pilot_owner, has_recorded_submission, require_pilot_host
-from .pilot_supplement import CoverageReview
+from .pilot_supplement import CoverageReview, coverage_assertions
 from .pilot_test_checks import require_pilot_check_manifest
 from .pilot_tester import (
     PilotTesterSnapshot,
@@ -59,18 +58,7 @@ def _test_paths(db: sqlite3.Connection, review: PilotReviewRun, reference: str) 
         or any(gap.action != "change_test" for gap in note.gaps)
     ):
         raise TaskConflictError("补测须逐项明确批准修改测试，不能变更检查清单")
-    cases = {(r.criterion, r.origin): r.check_id for r in scenario_rows(db, review.task_id)}
-    targets = {
-        (a.criterion, a.check_id): a.test.partition("::")[0]
-        for target in scenario_targets(db, review.task_id)
-        for a in target.checks
-    }
-    paths = set()
-    for gap in note.gaps:
-        check = cases.get((gap.criterion, gap.scenario))
-        if not check or not (path := targets.get((gap.criterion, check))):
-            raise TaskConflictError("缺失场景未绑定获批的测试文件")
-        paths.add(path)
+    paths = {a.test.partition("::")[0] for a in coverage_assertions(db, review.task_id, note.gaps)}
     return developer._checked_launch_paths(tuple(paths))
 
 
@@ -283,6 +271,9 @@ def coverage_launch_paths(
 ) -> frozenset[str]:
     pending = _pending_files(db, run)
     if not pending:
+        mixed = claimed_mixed_repair(db, run.task_id, run.call_id)
+        if mixed and _snapshot_candidate(baseline, allowed_paths=allowed)[0] != mixed[0]:
+            raise TaskConflictError("混合返修启动前原候选发生变化")
         return allowed
     tree, files = pending
     if not files <= allowed or _snapshot_candidate(baseline, allowed_paths=allowed)[0] != tree:

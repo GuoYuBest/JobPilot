@@ -12,6 +12,8 @@
 
 [独测有效性与审查分级](acceptance.md#独测有效性与审查分级)用[观察对照](test_check_effectiveness.py)、[逐点注错](test_controlled_errors.py)、[续测签收](test_recovery_evidence.py)、[历史口径](test_history_evidence.py)、[审查意见](test_review_grades.py)和[交付核对](test_delivery_check.py)分组验证。使用临时 Git、SQLite 和虚构角色回执，重跑时按原批准清单保留前两阶段与交付流程回归。
 
+[混合审查人工核准](acceptance.md#混合审查人工核准)按[人工入口](test_pilot_mixed_recovery.py)、[原件与认领](test_pilot_mixed_binding.py)、[修订和交付](test_pilot_mixed_delivery.py)分组。隔离库和临时 Git 仓库使用模拟 Pilot、角色及固定检查结果。修订组另以独立 Python 进程实际执行两份虚构边界测试。联查[默认拒绝](test_pilot_mixed_review.py)、[普通返修](test_pilot_repair.py)、[补测](test_pilot_coverage_revision.py)及[逐项调查](test_pilot_investigation.py)。
+
 ## 第四阶段验证
 
 按 [V4 逐项清单](acceptance.md#返修治理与经验积累) 检查正常、边界和错误场景。[清单核对](test_trial_coverage.py) 只检查编号、节点、入口和配置记录的完整性。运行前按 [工作台流程](../workbench/workflow/README.md#跨轮返修核对) 核对本次真实配置和权限，不能用清单代替行为验证。
